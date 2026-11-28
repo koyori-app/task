@@ -7,7 +7,7 @@ import { useHydrated } from '@/composables/useHydrated';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
 import type { components } from '@/generated/api';
-import { useMeQuery, useProjectsQuery } from '@/lib/api-vue-query';
+import { useProjectsQuery } from '@/lib/api-vue-query';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 
 /**
@@ -26,7 +26,6 @@ const projectsQuery = useProjectsQuery(tenantId);
 const projects = computed<components['schemas']['ProjectResponse'][]>(
   () => projectsQuery.data.value ?? [],
 );
-const me = useMeQuery();
 const hydrated = useHydrated();
 const queryClient = useQueryClient();
 
@@ -65,7 +64,6 @@ function onCreated() {
     v-model:open="open"
     :tenant-id="tenantId"
     :projects="projects"
-    :current-user-id="me.data.value?.id"
     :initial-project-id="initialProjectId"
     @created="onCreated"
   />

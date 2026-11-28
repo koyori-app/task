@@ -18,7 +18,6 @@ const props = defineProps<{
   tenantId: TenantUuid;
   projects: components['schemas']['ProjectResponse'][];
   /** 担当者の初期値にする利用者（ホームでは自分） */
-  currentUserId?: string | null;
   /** 開いたときに選んでおくプロジェクト。一覧に無ければ先頭を選ぶ */
   initialProjectId?: string;
 }>();
@@ -146,7 +145,6 @@ function onCreated(task: CreatedTask, options: { keepOpen: boolean }) {
     :members="members.data.value"
     :members-loading="members.isLoading.value"
     :members-error="members.isError.value && !members.data.value"
-    :initial-assignee-ids="currentUserId ? [currentUserId] : []"
     @update:open="emit('update:open', $event)"
     @retry-labels="labels.refetch()"
     @retry-task-types="taskTypes.refetch()"

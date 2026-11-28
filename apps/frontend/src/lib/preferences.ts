@@ -25,6 +25,11 @@ export const PREFERENCE_TABLE = {
       'プロジェクトのタスク一覧の List 表示で、親タスクの行の下にサブタスクを開いた状態で出します。行の矢印で個別に閉じられます。',
     default: false,
   },
+  assignSelfOnCreate: {
+    name: 'タスク作成時に自分を担当者にする',
+    description: '新しくタスクを作るとき、最初から自分を担当者に入れます。作成する前に外せます。',
+    default: false,
+  },
   ganttProgressLine: {
     name: 'ガントに稲妻線を出す',
     description:

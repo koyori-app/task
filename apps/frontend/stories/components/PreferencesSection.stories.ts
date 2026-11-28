@@ -38,6 +38,19 @@ export const Default: Story = {
   },
 };
 
+export const AssignSelfOnCreate: Story = {
+  beforeEach: () => {
+    setActivePinia(createPinia());
+    usePreferencesStore().set('assignSelfOnCreate', true);
+  },
+  play: async ({ canvasElement }) => {
+    const toggle = await within(canvasElement).findByRole('switch', {
+      name: 'タスク作成時に自分を担当者にする',
+    });
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'));
+  },
+};
+
 export const ExperimentsShown: Story = {
   beforeEach: () => {
     setActivePinia(createPinia());

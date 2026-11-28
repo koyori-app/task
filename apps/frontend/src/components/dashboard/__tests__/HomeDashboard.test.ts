@@ -278,14 +278,6 @@ describe('HomeDashboard', () => {
     expect(wrapper.find('[role="status"] a').exists()).toBe(false);
   });
 
-  it('現在のユーザーを作成画面へ渡す', async () => {
-    const { wrapper } = setup((req) => respond(req, fixture()));
-    await flushPromises();
-    expect(wrapper.getComponent({ name: 'DashboardCreateTask' }).props('currentUserId')).toBe(
-      'user',
-    );
-  });
-
   it('T でタスク作成モーダルを開く', async () => {
     const { wrapper } = setup((req) => respond(req, fixture()));
     await flushPromises();
