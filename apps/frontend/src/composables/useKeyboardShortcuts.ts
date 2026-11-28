@@ -10,6 +10,13 @@ const EDITABLE_SELECTOR =
  */
 const primaryBindings = new Set<Record<string, () => void>>();
 
+function hasOpenDialog(): boolean {
+  for (const dialog of document.querySelectorAll('[role="dialog"], dialog[open]')) {
+    if (!dialog.closest('[hidden], dialog:not([open])')) return true;
+  }
+  return false;
+}
+
 /** 判定だけの純粋関数 */
 function shouldIgnoreShortcut(event: KeyboardEvent): boolean {
   if (event.defaultPrevented || event.repeat) return true;
@@ -19,7 +26,7 @@ function shouldIgnoreShortcut(event: KeyboardEvent): boolean {
   if (event.isComposing || event.keyCode === 229) return true;
   if (event.target instanceof Element && event.target.closest(EDITABLE_SELECTOR)) return true;
   // タスク詳細オーバーレイや確認ダイアログの上に重ねない
-  return !!document.querySelector('[role="dialog"], dialog[open]');
+  return hasOpenDialog();
 }
 
 /**
