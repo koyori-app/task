@@ -16,6 +16,8 @@ const showImage = computed(
     :src="label.icon_url!"
     alt=""
     decoding="async"
+    loading="lazy"
+    referrerpolicy="no-referrer"
     aria-hidden="true"
     class="size-3.5 shrink-0 rounded-xs object-cover"
     @error="failedSrc = label.icon_url ?? ''"
