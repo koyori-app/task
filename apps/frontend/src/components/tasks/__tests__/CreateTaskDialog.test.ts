@@ -125,7 +125,7 @@ const members: AssignableUser[] = [
 
 type MountOptions = {
   open?: boolean;
-  labels?: typeof labels;
+  labels?: InstanceType<typeof CreateTaskDialog>['$props']['labels'];
   labelsLoading?: boolean;
   labelsError?: boolean;
   taskTypes?: typeof taskTypes;
@@ -169,13 +169,8 @@ function mountDialog(queryClient: QueryClient, options: MountOptions = {}) {
   });
 }
 
-/** ラベルのメニューの項目を表示名で引く */
-function menuItem(name: string) {
-  const item = [...document.body.querySelectorAll('[role="menuitemcheckbox"]')].find(
-    (el) => el.textContent?.trim() === name,
-  );
-  if (!item) throw new Error(`menu item ${name} not found`);
-  return item as HTMLButtonElement;
+function labelOption(name: string) {
+  return pickerOption(pickerTrigger(document.body, 'ラベル'), name);
 }
 
 function getTitleInput() {
@@ -742,9 +737,7 @@ describe('CreateTaskDialog discard confirmation', () => {
   it('ラベルだけ選んでも確認する', async () => {
     const wrapper = mountDialog(queryClient, { labels });
     await nextTick();
-    document.body.querySelector<HTMLButtonElement>('button[aria-label^="ラベル"]')!.click();
-    await nextTick();
-    menuItem('bug').click();
+    labelOption('bug').click();
     await nextTick();
 
     pressEscape();
@@ -1452,7 +1445,43 @@ describe('CreateTaskDialog label selection', () => {
     document.body.innerHTML = '';
   });
 
-  const labelButton = menuItem;
+  it('ラベルの画像・絵文字・色の丸を選択肢に表示し、選択後はチップにも表示する', async () => {
+    const iconUrl = '/label.png';
+    const wrapper = mountDialog(queryClient, {
+      labels: [
+        { ...labels[0], icon_emoji: '🐛' },
+        { ...labels[1], icon_url: iconUrl },
+        { ...labels[1], id: 'label-docs', name: 'docs' },
+      ],
+    });
+    await nextTick();
+
+    const bug = labelOption('bug');
+    const feature = labelOption('feature');
+    const docs = labelOption('docs');
+    expect(
+      [...bug.querySelectorAll('[aria-hidden="true"]')].map((element) => element.textContent),
+    ).toContain('🐛');
+    expect(feature.querySelector('img[aria-hidden="true"]')?.getAttribute('src')).toBe(iconUrl);
+    expect(docs.querySelectorAll('[style*="background-color"]')).toHaveLength(1);
+    expect(docs.querySelector('[style*="background-color"]')?.getAttribute('aria-hidden')).toBe(
+      'true',
+    );
+    expect(bug.querySelector('[style*="background-color"]')).toBeNull();
+    expect(feature.querySelector('[style*="background-color"]')).toBeNull();
+    expect([bug, feature, docs].map(accessibleText)).toEqual(['bug', 'feature', 'docs']);
+
+    bug.click();
+    await nextTick();
+    labelOption('feature').click();
+    await nextTick();
+    expect(labelOption('bug').getAttribute('aria-selected')).toBe('true');
+    expect(labelOption('feature').getAttribute('aria-selected')).toBe('true');
+    const chip = document.getElementById('task-labels-value')!;
+    expect(chip.querySelector('img')?.getAttribute('src')).toBe(iconUrl);
+    expect(chip.textContent).toContain('🐛');
+    wrapper.unmount();
+  });
 
   it('選択したラベルの label_ids を作成リクエストに含める', async () => {
     const wrapper = mountDialog(queryClient, { labels });
@@ -1460,9 +1489,9 @@ describe('CreateTaskDialog label selection', () => {
     await new DOMWrapper(getTitleInput()).setValue('ラベル付きで作成');
     expect(document.getElementById('task-labels-value')?.textContent?.trim()).toBe('ラベル');
 
-    labelButton('feature').click();
+    labelOption('feature').click();
     await nextTick();
-    expect(labelButton('feature').getAttribute('aria-checked')).toBe('true');
+    expect(labelOption('feature').getAttribute('aria-selected')).toBe('true');
     // 選んだラベルは欄の中にも出る
     expect(document.getElementById('task-labels-value')?.textContent).toContain('feature');
 
@@ -1492,11 +1521,11 @@ describe('CreateTaskDialog label selection', () => {
     await nextTick();
     await new DOMWrapper(getTitleInput()).setValue('トグル確認');
 
-    labelButton('bug').click();
+    labelOption('bug').click();
     await nextTick();
-    labelButton('bug').click();
+    labelOption('bug').click();
     await nextTick();
-    expect(labelButton('bug').getAttribute('aria-checked')).toBe('false');
+    expect(labelOption('bug').getAttribute('aria-selected')).toBe('false');
 
     getForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await flushPromises();
@@ -1508,7 +1537,7 @@ describe('CreateTaskDialog label selection', () => {
   it('projectId が変わったら旧プロジェクトのラベル選択を持ち越さない', async () => {
     const wrapper = mountDialog(queryClient, { labels });
     await nextTick();
-    labelButton('bug').click();
+    labelOption('bug').click();
     await nextTick();
 
     const otherLabels = [
@@ -1524,7 +1553,7 @@ describe('CreateTaskDialog label selection', () => {
     await wrapper.setProps({ projectId: 'other-project-uuid', labels: otherLabels });
     await nextTick();
 
-    expect(labelButton('campaign').getAttribute('aria-checked')).toBe('false');
+    expect(labelOption('campaign').getAttribute('aria-selected')).toBe('false');
     await new DOMWrapper(getTitleInput()).setValue('切替後の作成');
     getForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await flushPromises();
@@ -1539,8 +1568,9 @@ describe('CreateTaskDialog label selection', () => {
     const wrapper = mountDialog(queryClient, { labels });
     await nextTick();
     await new DOMWrapper(getTitleInput()).setValue('削除済みラベル');
-    labelButton('bug').click();
-    labelButton('feature').click();
+    labelOption('bug').click();
+    await nextTick();
+    labelOption('feature').click();
     await nextTick();
 
     await wrapper.setProps({ labels: labels.filter((label) => label.id !== 'label-bug') });
@@ -1557,7 +1587,7 @@ describe('CreateTaskDialog label selection', () => {
     const wrapper = mountDialog(queryClient, { labels });
     await nextTick();
     await new DOMWrapper(getTitleInput()).setValue('取得中の選択保持');
-    labelButton('feature').click();
+    labelOption('feature').click();
     await nextTick();
 
     await wrapper.setProps({ labels: undefined, labelsLoading: true });
@@ -1565,7 +1595,7 @@ describe('CreateTaskDialog label selection', () => {
     await wrapper.setProps({ labels, labelsLoading: false });
     await nextTick();
 
-    expect(labelButton('feature').getAttribute('aria-checked')).toBe('true');
+    expect(labelOption('feature').getAttribute('aria-selected')).toBe('true');
     getForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await flushPromises();
 
@@ -1604,7 +1634,7 @@ describe('CreateTaskDialog labels query states', () => {
     const group = labelsGroup();
     expect(group).not.toBeNull();
     expect(group?.textContent).toContain('ラベルを読み込み中');
-    expect(group?.querySelector('[role="menuitemcheckbox"]')).toBeNull();
+    expect(group?.querySelector('button')).toBeNull();
     wrapper.unmount();
   });
 
@@ -1624,20 +1654,11 @@ describe('CreateTaskDialog labels query states', () => {
     wrapper.unmount();
   });
 
-  it('ラベルのメニューは本文のスクロール領域で切れないようトップレイヤーに出す', async () => {
-    const wrapper = mountDialog(queryClient, { labels });
+  it('優先度・ステータス・担当者・ラベルの一覧をトップレイヤーに出す', async () => {
+    const wrapper = mountDialog(queryClient, { members, labels });
     await nextTick();
 
-    const trigger = labelsGroup()!.querySelector('button[aria-haspopup="menu"]')!;
-    expect(trigger.closest('[data-menu-top-layer]')).not.toBeNull();
-    wrapper.unmount();
-  });
-
-  it('優先度・ステータス・担当者の一覧も本文のスクロール領域で切れないようトップレイヤーに出す', async () => {
-    const wrapper = mountDialog(queryClient, { members });
-    await nextTick();
-
-    for (const name of ['優先度', 'ステータス', '担当者']) {
+    for (const name of ['優先度', 'ステータス', '担当者', 'ラベル']) {
       // 選択中の値があると読み上げ名は「優先度: 中」の形になる
       const trigger = document.body.querySelector(`button[aria-label^="${name}"]`);
       expect(trigger, name).not.toBeNull();

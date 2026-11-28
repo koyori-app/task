@@ -1,13 +1,26 @@
 <script setup lang="ts">
-/**
- * ラベル名の前に置く印。絵文字を持つラベルは絵文字を、持たないラベルは色の丸を出す。
- * 名前は読み上げられるので、印は装飾として隠す。
- */
-defineProps<{ label: { color: string; icon_emoji?: string | null } }>();
+import { computed, ref } from 'vue';
+
+const props = defineProps<{
+  label: { color: string; icon_url?: string | null; icon_emoji?: string | null };
+}>();
+const failedSrc = ref('');
+const showImage = computed(
+  () => !!props.label.icon_url && failedSrc.value !== props.label.icon_url,
+);
 </script>
 
 <template>
-  <span v-if="label.icon_emoji" aria-hidden="true" class="shrink-0 leading-none">{{
+  <img
+    v-if="showImage"
+    :src="label.icon_url!"
+    alt=""
+    decoding="async"
+    aria-hidden="true"
+    class="size-3.5 shrink-0 rounded-xs object-cover"
+    @error="failedSrc = label.icon_url ?? ''"
+  />
+  <span v-else-if="label.icon_emoji" aria-hidden="true" class="shrink-0 leading-none">{{
     label.icon_emoji
   }}</span>
   <span
