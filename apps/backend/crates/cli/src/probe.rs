@@ -20,6 +20,31 @@ pub struct ProbeAttempt {
     pub outcome: String,
 }
 
+/// 表示用に、URL のユーザー名とパスワードを落とす。
+///
+/// 保存済みの `api_url` は、`--no-verify` や以前の版で資格情報付きのまま入っていることがある。
+/// http(s) の URL として読めないのに `@` を含む値（`user:pass@host` は `user` という scheme の
+/// URL として読めてしまう）は、資格情報かどうか分からないので中身を出さない。
+pub fn display_url(input: &str) -> String {
+    match Url::parse(input) {
+        Ok(mut url) if !url.username().is_empty() || url.password().is_some() => {
+            if url.set_username("").is_err() || url.set_password(None).is_err() {
+                return "(hidden)".to_string();
+            }
+            let shown = url.to_string();
+            // 根だけの URL は `Url` が末尾に `/` を足すので、入力の形に合わせて落とす
+            if input.ends_with('/') {
+                shown
+            } else {
+                shown.trim_end_matches('/').to_string()
+            }
+        }
+        Ok(url) if matches!(url.scheme(), "http" | "https") => input.to_string(),
+        _ if input.contains('@') => "(hidden)".to_string(),
+        _ => input.to_string(),
+    }
+}
+
 /// 確かめる候補。入力そのまま、入力 + `/api` の順。入力が既に `/api` で終わるなら 1 つだけ。
 ///
 /// 前後の空白と末尾の `/` は落とす。`http` / `https` の URL として読めない入力と、
@@ -155,6 +180,19 @@ pub async fn probe_api_url(input: &str, hint: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_url_drops_the_username_and_password() {
+        assert_eq!(display_url("https://alice:secret@h/api"), "https://h/api");
+        assert_eq!(display_url("https://alice@h"), "https://h");
+        assert_eq!(display_url("https://:secret@h/"), "https://h/");
+        // 資格情報の無い URL はそのまま
+        assert_eq!(display_url("https://h/api"), "https://h/api");
+        assert_eq!(display_url("https://h"), "https://h");
+        // URL として読めない値は、`@` を含めば中身を出さない
+        assert_eq!(display_url("alice:secret@h"), "(hidden)");
+        assert_eq!(display_url("not a url"), "not a url");
+    }
 
     #[test]
     fn tries_the_input_and_then_the_api_path_below_it() {

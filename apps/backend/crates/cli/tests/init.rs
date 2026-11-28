@@ -791,6 +791,40 @@ async fn only_the_missing_half_of_the_connection_is_added() {
     assert!(init.requests().await.is_empty());
 }
 
+/// 保存済みの `api_url` に資格情報が入っていても、`--api-url` の不一致のエラーに出さない。
+#[tokio::test]
+async fn a_mismatched_api_url_does_not_print_saved_credentials() {
+    let init = Init::unconfigured(Some(ORIGIN)).await;
+    init.store()
+        .save(&TaskConfig {
+            api_url: Some("https://alice:secret@saved.invalid/api".into()),
+            token: Some("token-1".into()),
+            tenant_id: Some(TENANT.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let err = init
+        .run(&[
+            "task",
+            "init",
+            "--api-url",
+            "https://other.invalid",
+            "--yes",
+        ])
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code, 2, "{}", err.message);
+    assert!(
+        err.message
+            .contains("already set to https://saved.invalid/api;"),
+        "{}",
+        err.message
+    );
+    assert!(!err.message.contains("secret"), "{}", err.message);
+    assert!(!err.message.contains("alice"), "{}", err.message);
+    assert!(init.requests().await.is_empty());
+}
+
 /// `--profile` を付けるとそのプロファイルへ書き、`.koyori-task.yaml` に `profile` も入れる。
 #[tokio::test]
 async fn the_profile_flag_chooses_where_the_connection_is_saved() {

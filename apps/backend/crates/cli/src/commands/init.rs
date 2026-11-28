@@ -169,7 +169,7 @@ fn profile_arg(profile: Option<&str>) -> String {
 }
 
 /// `--api-url` は接続が未設定のときにだけ使う。設定済みの値と違えば、黙って無視せずに止める
-/// （既にある値は `init` では変えない）。
+/// （既にある値は `init` では変えない）。エラーの文に出す設定済みの値からは、資格情報を落とす。
 fn check_api_url_flag(flag: Option<&str>, current: &str, profile: Option<&str>) -> Result<()> {
     let Some(flag) = flag else {
         return Ok(());
@@ -182,7 +182,8 @@ fn check_api_url_flag(flag: Option<&str>, current: &str, profile: Option<&str>) 
         return Ok(());
     }
     Err(CliError::validation(format!(
-        "api_url is already set to {current}; --api-url is used only when it is not set. Change it with `task config set{} api_url <url>`.",
+        "api_url is already set to {}; --api-url is used only when it is not set. Change it with `task config set{} api_url <url>`.",
+        probe::display_url(current),
         profile_arg(profile)
     )))
 }
