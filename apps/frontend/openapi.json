@@ -28859,6 +28859,133 @@
           }
         }
       }
+    },
+    "/v1/users/me/reviews/pull-requests": {
+      "get": {
+        "tags": ["Reviews"],
+        "operationId": "list_cross_tenant_reviewed_pull_requests",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "description": "PR の状態（カンマ区切り。open、closed、merged、unknown）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "unresolved",
+            "in": "query",
+            "description": "未解決の指摘の有無",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "description": "PR の作成者（大文字小文字を区別しない）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "取得件数（既定 50、1〜200 に丸める）",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "description": "読み飛ばす件数（既定 0）",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "アクセスできるプロジェクトのレビュー済み PR 一覧",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CrossTenantReviewedPullRequestsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "クエリの指定が無効です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -30317,6 +30444,45 @@
           }
         ],
         "description": "作成時の応答。secret を平文で返すのはこのときだけ。"
+      },
+      "CrossTenantReviewedPullRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ReviewedPullRequest"
+          },
+          {
+            "type": "object",
+            "required": ["tenant", "project"],
+            "properties": {
+              "latest_head_sha": {
+                "type": ["string", "null"]
+              },
+              "project": {
+                "$ref": "#/components/schemas/ReviewProjectSummary"
+              },
+              "tenant": {
+                "$ref": "#/components/schemas/ReviewTenantSummary"
+              }
+            }
+          }
+        ]
+      },
+      "CrossTenantReviewedPullRequestsResponse": {
+        "type": "object",
+        "required": ["pull_requests", "total"],
+        "properties": {
+          "pull_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CrossTenantReviewedPullRequest"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
       },
       "CustomFieldDefinitionSummary": {
         "type": "object",
@@ -32740,6 +32906,22 @@
         "description": "PR のマージ判定の表示区分（仕様 §5）。\n\n判定は `service::reviews::review_gate`。`mergeable` と違い、鮮度（レビュー後に\nコミットが積まれたか）まで見る片道降格の結果。",
         "enum": ["unlinked", "unreviewed", "blocked", "stale_unknown", "outdated", "ready"]
       },
+      "ReviewProjectSummary": {
+        "type": "object",
+        "required": ["id", "key", "name"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "key": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
       "ReviewResponse": {
         "type": "object",
         "required": [
@@ -32900,6 +33082,22 @@
             "type": "integer",
             "format": "int32",
             "description": "これまでに走ったラウンド数（R1, R2, … の最大値）"
+          }
+        }
+      },
+      "ReviewTenantSummary": {
+        "type": "object",
+        "required": ["id", "display_id", "name"],
+        "properties": {
+          "display_id": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
           }
         }
       },

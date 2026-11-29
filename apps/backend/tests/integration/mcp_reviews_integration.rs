@@ -15,6 +15,86 @@ use uuid::Uuid;
 const HEAD: &str = "60cdd77a1b2c3d4e5f60718293a4b5c6d7e8f901";
 const LIMITS: &str = "review does not satisfy the API's limits:";
 
+#[tokio::test]
+async fn reviewed_pull_requests_across_pat_tenants() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let second = app.insert_tenant_project(fx.user.id).await;
+    let db = &app.state.db;
+    for project in [&fx.tp, &second] {
+        super::cross_tenant_reviews_integration::review(project.project_id, fx.user.id, 5)
+            .insert(db)
+            .await
+            .unwrap();
+    }
+    let scopes = [fx.tp.tenant_id, second.tenant_id];
+    let token = app
+        .insert_pat_in_tenants(fx.user.id, &scopes, vec![Scope::ReadReview], None)
+        .await;
+    let tool = "list_reviewed_pull_requests";
+    let both = call(&app, &token, tool, json!({})).await.json();
+    assert_eq!(both["total"], 2);
+    let one = call(
+        &app,
+        &token,
+        tool,
+        json!({"project": second.project_id, "state": ["unknown"], "unresolved": false}),
+    )
+    .await
+    .json();
+    assert_eq!(one["total"], 1);
+    assert_eq!(
+        one["pull_requests"][0]["tenant"]["id"],
+        second.tenant_id.to_string()
+    );
+    let none = call(
+        &app,
+        &token,
+        tool,
+        json!({"project": second.project_id, "unresolved": true}),
+    )
+    .await
+    .json();
+    assert_eq!(none["total"], 0);
+
+    let named_token = app
+        .insert_pat_in_tenants(
+            fx.user.id,
+            &scopes,
+            vec![Scope::ReadReview, Scope::ReadTenant, Scope::ReadProject],
+            None,
+        )
+        .await;
+    let slug = both["pull_requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["tenant"]["id"] == fx.tp.tenant_id.to_string())
+        .unwrap()["tenant"]["display_id"]
+        .clone();
+    let named = call(
+        &app,
+        &named_token,
+        tool,
+        json!({"tenant": slug, "project": fx.project_key}),
+    )
+    .await
+    .json();
+    assert_eq!(named["total"], 1);
+    assert_eq!(
+        named["pull_requests"][0]["project"]["id"],
+        fx.tp.project_id.to_string()
+    );
+
+    let denied = app
+        .insert_pat_in_tenants(fx.user.id, &scopes, vec![Scope::ReadTask], None)
+        .await;
+    assert_eq!(
+        call(&app, &denied, tool, json!({})).await.error(),
+        "403 forbidden"
+    );
+}
+
 fn finding(severity: &str, title: &str) -> Value {
     json!({ "severity": severity, "title": title, "body": "本文" })
 }

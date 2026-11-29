@@ -20,7 +20,7 @@ use uuid::Uuid;
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 /// docs/dev/features/mcp.md の API の表にあるツール。増減したら `tools_list_returns_every_tool` が落ちる
-const TOOL_NAMES: [&str; 33] = [
+const TOOL_NAMES: [&str; 34] = [
     "add_task_comment",
     "bulk_create_tasks",
     "carry_over_review",
@@ -39,6 +39,7 @@ const TOOL_NAMES: [&str; 33] = [
     "list_projects",
     "list_review_findings",
     "list_review_rounds",
+    "list_reviewed_pull_requests",
     "list_task_comments",
     "list_task_pull_requests",
     "list_tasks",
@@ -419,6 +420,7 @@ async fn tools_list_returns_every_tool() {
     assert_eq!(read_only("search_documents"), Some(true));
     assert_ne!(read_only("create_task"), Some(true));
     assert_eq!(read_only("list_review_findings"), Some(true));
+    assert_eq!(read_only("list_reviewed_pull_requests"), Some(true));
     assert_ne!(read_only("submit_review"), Some(true));
     assert_eq!(read_only("list_my_tasks"), Some(true));
     assert_ne!(read_only("delete_task"), Some(true));

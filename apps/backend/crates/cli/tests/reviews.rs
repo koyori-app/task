@@ -13,8 +13,159 @@ mod common;
 
 use common::*;
 use serde_json::json;
-use wiremock::matchers::{body_json, method, path, query_param};
+use wiremock::matchers::{body_json, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, ResponseTemplate};
+
+const CROSS_TENANT_REVIEWS: &str = "/v1/users/me/reviews/pull-requests";
+
+#[tokio::test]
+async fn pull_requests_ignores_configured_tenant() {
+    let harness = harness_with(Some("configured-slug"), &[]).await;
+    Mock::given(method("GET"))
+        .and(path(CROSS_TENANT_REVIEWS))
+        .and(query_param_is_missing("tenant_id"))
+        .and(query_param_is_missing("project_id"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"pull_requests": [], "total": 0})),
+        )
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    assert_eq!(
+        harness
+            .run(&["task", "review", "pull-requests"])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(harness.server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pull_requests_resolves_explicit_tenant_and_project_names() {
+    let harness = harness_with(None, &[]).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/tenants"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": TENANT, "display_id": "acme"},
+        ])))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    mount_project_lookup(&harness).await;
+    Mock::given(method("GET"))
+        .and(path(CROSS_TENANT_REVIEWS))
+        .and(query_param("tenant_id", TENANT))
+        .and(query_param("project_id", PROJECT_ID))
+        .and(query_param("state", "open,unknown"))
+        .and(query_param("unresolved", "false"))
+        .and(query_param("author", "Alice"))
+        .and(query_param("limit", "25"))
+        .and(query_param("offset", "50"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"pull_requests": [], "total": 0})),
+        )
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    assert_eq!(
+        harness
+            .run(&[
+                "task",
+                "review",
+                "pull-requests",
+                "--tenant",
+                "acme",
+                "--project",
+                "APP",
+                "--state",
+                "open, unknown",
+                "--unresolved=false",
+                "--author",
+                "Alice",
+                "--limit",
+                "25",
+                "--page",
+                "3"
+            ])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(harness.calls_to("/v1/personal_tokens/me").await, 0);
+}
+
+#[tokio::test]
+async fn pull_requests_accepts_uuids_without_lookup_scopes() {
+    let harness = harness_with(None, &[]).await;
+    Mock::given(method("GET"))
+        .and(path(CROSS_TENANT_REVIEWS))
+        .and(query_param("tenant_id", TENANT))
+        .and(query_param("project_id", PROJECT_ID))
+        .and(query_param("unresolved", "true"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"pull_requests": [], "total": 0})),
+        )
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    assert_eq!(
+        harness
+            .run(&[
+                "task",
+                "review",
+                "pull-requests",
+                "--tenant",
+                TENANT,
+                "--project",
+                PROJECT_ID,
+                "--unresolved"
+            ])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(harness.server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pull_requests_rejects_invalid_options_before_contacting_server() {
+    let harness = harness().await;
+    for (flag, value) in [
+        ("--state", "invalid"),
+        ("--limit", "0"),
+        ("--limit", "201"),
+        ("--page", "0"),
+    ] {
+        let error = harness
+            .run(&["task", "review", "pull-requests", flag, value])
+            .await
+            .unwrap_err();
+        assert_eq!(error.exit_code, 2, "{flag} {value}: {error:?}");
+    }
+    assert!(harness.sent_nothing().await);
+}
+
+#[tokio::test]
+async fn pull_requests_explains_missing_tenant_lookup_scope() {
+    let harness = harness().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/tenants"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "forbidden"})))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    let error = harness
+        .run(&["task", "review", "pull-requests", "--tenant", "acme"])
+        .await
+        .unwrap_err();
+    assert_eq!(error.exit_code, 4);
+    assert_eq!(
+        error.message,
+        "Cannot look up the tenant \"acme\" by name: the token needs the read:tenant scope. Use the tenant UUID instead."
+    );
+    assert_eq!(harness.calls_to(CROSS_TENANT_REVIEWS).await, 0);
+}
 
 async fn mount_project_lookup(harness: &Harness) {
     Mock::given(method("GET"))

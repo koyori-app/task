@@ -1752,6 +1752,74 @@ async fn tasks_needs_a_project_when_the_reference_is_a_uuid() {
     assert!(harness.sent_nothing().await);
 }
 
+/// 横断一覧では環境変数のテナントと作業ディレクトリのプロジェクトを絞り込みに使わない。
+#[tokio::test]
+async fn reviewed_pull_requests_ignores_environment_and_repository_tenant_defaults() {
+    let server = MockServer::start().await;
+    let path_to_reviews = "/v1/users/me/reviews/pull-requests";
+    let body = json!({
+        "pull_requests": [{
+            "tenant": {"id": TENANT, "display_id": "acme", "name": "Acme"},
+            "project": {"id": PROJECT_ID, "key": "APP", "name": "App"},
+            "pr_number": 12,
+            "rounds": 2,
+            "state": "open",
+            "pr_title": "new\nline\ttab",
+            "unresolved": 2,
+            "blocking": 1,
+            "blocking_fixed": 0,
+            "unresolved_fixed": 0,
+            "repository": "acme/app",
+            "latest_head_sha": HEAD_SHA,
+        }],
+        "total": 51,
+    });
+    Mock::given(method("GET"))
+        .and(path(path_to_reviews))
+        .and(query_param_is_missing("tenant_id"))
+        .and(query_param_is_missing("project_id"))
+        .and(query_param("limit", "50"))
+        .and(query_param("offset", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&body))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir(repo.path().join(".git")).unwrap();
+    std::fs::write(repo.path().join(".koyori-task.yaml"), "project: TASK\n").unwrap();
+
+    let (ok, stdout, stderr) = run_binary_in(
+        &server,
+        "",
+        &["task", "review", "pull-requests"],
+        None,
+        Some(repo.path().into()),
+    )
+    .await;
+    assert!(ok, "{stderr}");
+    assert!(
+        stdout.contains(
+            "acme/APP\tPR #12\topen\tR2\tunresolved=2\tblocking=1\tfixed=0\tacme/app\tnew line tab"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("全 51 件（--page 2 で続き）"), "{stdout}");
+
+    let (ok, stdout, stderr) = run_binary_in(
+        &server,
+        "",
+        &["task", "review", "pull-requests", "--json"],
+        None,
+        Some(repo.path().into()),
+    )
+    .await;
+    assert!(ok, "{stderr}");
+    let response: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(response["pull_requests"][0]["latest_head_sha"], HEAD_SHA);
+    assert_eq!(response["total"], 51);
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
 /// 実プロセスは cwd から `.koyori-task.yaml` を探す。既定値の由来は標準エラーにだけ出し、
 /// `--json` の標準出力は JSON のまま変えない。
 #[tokio::test]

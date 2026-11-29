@@ -442,7 +442,7 @@ pub enum ReviewGate {
 }
 
 /// レビューのある PR の一覧行。画面の PR 一覧が使う。
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReviewedPullRequest {
     pub pr_number: i32,
     /// これまでのラウンド数
@@ -488,6 +488,91 @@ pub struct ReviewedPullRequest {
     /// 自然キー（プロジェクト・リポジトリ・番号）で結んだ PR 行。無ければ null
     #[schema(value_type = Option<String>, format = "uuid")]
     pub pull_request_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewedPrState {
+    Open,
+    Closed,
+    Merged,
+    Unknown,
+}
+
+impl ReviewedPrState {
+    pub const ALL: [Self; 4] = [Self::Open, Self::Closed, Self::Merged, Self::Unknown];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Merged => "merged",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::str::FromStr for ReviewedPrState {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|state| state.as_str() == value)
+            .ok_or(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReviewTenantSummary {
+    pub id: Uuid,
+    pub display_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReviewProjectSummary {
+    pub id: Uuid,
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CrossTenantReviewedPullRequest {
+    pub tenant: ReviewTenantSummary,
+    pub project: ReviewProjectSummary,
+    pub latest_head_sha: Option<String>,
+    #[serde(flatten)]
+    pub pull_request: ReviewedPullRequest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CrossTenantReviewedPullRequestsResponse {
+    pub pull_requests: Vec<CrossTenantReviewedPullRequest>,
+    pub total: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListCrossTenantReviewedPullRequestsQuery {
+    pub tenant_id: Option<Uuid>,
+    pub project_id: Option<Uuid>,
+    /// PR の状態（カンマ区切り。open、closed、merged、unknown）
+    pub state: Option<String>,
+    /// 未解決の指摘の有無
+    pub unresolved: Option<bool>,
+    /// PR の作成者（大文字小文字を区別しない）
+    pub author: Option<String>,
+    /// 取得件数（既定 50、1〜200 に丸める）
+    #[serde(default = "default_cross_tenant_pr_limit")]
+    pub limit: u64,
+    /// 読み飛ばす件数（既定 0）
+    #[serde(default)]
+    pub offset: u64,
+}
+
+fn default_cross_tenant_pr_limit() -> u64 {
+    50
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema, serde::Deserialize)]

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{cmp::Reverse, collections::HashMap};
 
 use axum::{
     Json,
@@ -685,6 +685,109 @@ pub async fn list_reviewed_pull_requests(
         )
         .await?,
     ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/me/reviews/pull-requests",
+    operation_id = "list_cross_tenant_reviewed_pull_requests",
+    tag = "Reviews",
+    params(ListCrossTenantReviewedPullRequestsQuery),
+    responses(
+        (status = 200, description = "アクセスできるプロジェクトのレビュー済み PR 一覧", body = CrossTenantReviewedPullRequestsResponse),
+        (status = 400, description = "クエリの指定が無効です", body = ServerError),
+        (status = 401, description = "ログインまたはセッションが必要です", body = ServerError),
+        (status = 403, description = "この操作は許可されていません", body = ServerError),
+        (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
+    )
+)]
+pub async fn list_cross_tenant_reviewed_pull_requests(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ListCrossTenantReviewedPullRequestsQuery>,
+) -> Result<Json<CrossTenantReviewedPullRequestsResponse>, AppError> {
+    auth.require_scope(Scope::ReadReview)?;
+    let states = parse_csv::<ReviewedPrState>("state", query.state.as_deref())?;
+    let author = query
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (projects, tenants) =
+        crate::auth_helpers::accessible_projects_across_tenants(&state.db, auth.user_id).await?;
+    let projects: HashMap<_, _> = projects
+        .into_iter()
+        .filter(|project| {
+            query.tenant_id.is_none_or(|id| id == project.tenant_id)
+                && query.project_id.is_none_or(|id| id == project.id)
+                && auth
+                    .ensure_token_binding(project.tenant_id, Some(project.id))
+                    .is_ok()
+        })
+        .map(|project| (project.id, project))
+        .collect();
+    let ids: Vec<_> = projects.keys().copied().collect();
+    let mut items: Vec<_> = service::reviews::reviewed_pull_requests_for_projects(&state.db, &ids)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            let pr = &row.pull_request;
+            states
+                .as_ref()
+                .is_none_or(|states| states.iter().any(|state| state.as_str() == pr.state))
+                && query
+                    .unresolved
+                    .is_none_or(|unresolved| unresolved == (pr.unresolved > 0))
+                && author.is_none_or(|author| {
+                    pr.pr_author
+                        .as_deref()
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(author))
+                })
+        })
+        .map(|row| {
+            let project = &projects[&row.project_id];
+            let tenant = &tenants[&project.tenant_id];
+            CrossTenantReviewedPullRequest {
+                tenant: ReviewTenantSummary {
+                    id: tenant.id,
+                    display_id: tenant.display_id.clone(),
+                    name: tenant.name.clone(),
+                },
+                project: ReviewProjectSummary {
+                    id: project.id,
+                    key: project.key.clone(),
+                    name: project.name.clone(),
+                },
+                latest_head_sha: row.latest_head_sha,
+                pull_request: row.pull_request,
+            }
+        })
+        .collect();
+    items.sort_unstable_by(|a, b| {
+        let a_key = (
+            Reverse(a.pull_request.last_reviewed_at),
+            &a.tenant.display_id,
+            &a.project.key,
+            Reverse(a.pull_request.pr_number),
+        );
+        let b_key = (
+            Reverse(b.pull_request.last_reviewed_at),
+            &b.tenant.display_id,
+            &b.project.key,
+            Reverse(b.pull_request.pr_number),
+        );
+        a_key.cmp(&b_key)
+    });
+    let total = items.len() as u64;
+    let pull_requests = items
+        .into_iter()
+        .skip(usize::try_from(query.offset).unwrap_or(usize::MAX))
+        .take(query.limit.clamp(1, 200) as usize)
+        .collect();
+    Ok(Json(CrossTenantReviewedPullRequestsResponse {
+        pull_requests,
+        total,
+    }))
 }
 
 #[axum::debug_handler]

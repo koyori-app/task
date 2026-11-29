@@ -3,13 +3,17 @@
 //! 認可（handler）と通知の宛先抽出（service）が同じルールを見る必要があるため、
 //! ここに一本化する。handler 側は `auth_helpers` が再公開している。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, prelude::Uuid};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, QueryTrait,
+    prelude::Uuid,
+};
 
 use crate::drive::is_tenant_owner;
 use common::error::AppError;
-use entity::{project_members, projects, tenant_members, tenants};
+use entity::{project_members, projects, tenant_members, tenants, users};
+use sea_orm::sea_query::Expr;
 
 /// テナントメンバーかどうか（オーナーは含まない）。
 pub async fn is_tenant_member<C: ConnectionTrait>(
@@ -154,6 +158,112 @@ pub fn tenant_member_can_enter(
         return project.personal_owner_id == Some(user_id);
     }
     project.inherit_tenant_members
+}
+
+/// 単一プロジェクトの所属と 2FA の判定を、横断一覧に必要な集合へ適用する。
+/// トークンの束縛は認証情報を持つ呼び出し側で適用する。
+pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<(Vec<projects::Model>, HashMap<Uuid, tenants::Model>), AppError> {
+    let tenant_memberships = tenant_members::Entity::find()
+        .filter(tenant_members::Column::UserId.eq(user_id))
+        .select_only()
+        .column(tenant_members::Column::TenantId);
+    let member_tenants: HashSet<_> = tenant_memberships
+        .clone()
+        .into_tuple::<Uuid>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+
+    let project_memberships = project_members::Entity::find()
+        .filter(project_members::Column::UserId.eq(user_id))
+        .select_only()
+        .column(project_members::Column::ProjectId);
+    let explicit: HashSet<_> = project_memberships
+        .clone()
+        .into_tuple::<Uuid>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+
+    let shared_projects = projects::Entity::find()
+        .filter(projects::Column::IsPersonal.eq(false))
+        .filter(projects::Column::Id.in_subquery(project_memberships.into_query()));
+    let related_tenants = Condition::any()
+        .add(tenants::Column::OwnerId.eq(user_id))
+        .add(tenants::Column::Id.in_subquery(tenant_memberships.into_query()))
+        .add(
+            tenants::Column::Id.in_subquery(
+                shared_projects
+                    .clone()
+                    .select_only()
+                    .column(projects::Column::TenantId)
+                    .into_query(),
+            ),
+        );
+    let mut tenants: HashMap<_, _> = tenants::Entity::find()
+        .filter(related_tenants)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|tenant| (tenant.id, tenant))
+        .collect();
+
+    if tenants.values().any(|tenant| tenant.require_2fa) {
+        let is_bot = users::Entity::find_by_id(user_id)
+            .one(db)
+            .await?
+            .is_some_and(|user| user.is_bot());
+        if !is_bot && !crate::login_session::user_satisfies_2fa(db, user_id).await? {
+            tenants.retain(|_, tenant| !tenant.require_2fa);
+        }
+    }
+    if tenants.is_empty() {
+        return Ok((Vec::new(), tenants));
+    }
+
+    let owned_or_member = tenants
+        .values()
+        .filter(|tenant| tenant.owner_id == user_id || member_tenants.contains(&tenant.id))
+        .map(|tenant| tenant.id)
+        .collect::<Vec<_>>();
+    let projects = projects::Entity::find()
+        .filter(
+            Condition::any()
+                .add(Expr::cust_with_values(
+                    "tenant_id = ANY($1)",
+                    [owned_or_member],
+                ))
+                .add(
+                    projects::Column::Id.in_subquery(
+                        shared_projects
+                            .select_only()
+                            .column(projects::Column::Id)
+                            .into_query(),
+                    ),
+                ),
+        )
+        .all(db)
+        .await?
+        .into_iter()
+        .filter(|project| {
+            let Some(tenant) = tenants.get(&project.tenant_id) else {
+                return false;
+            };
+            let listed = explicit.contains(&project.id);
+            tenant.owner_id == user_id
+                || if member_tenants.contains(&tenant.id) {
+                    tenant_member_can_enter(project, user_id, listed)
+                } else {
+                    !project.is_personal && listed
+                }
+        })
+        .collect();
+    Ok((projects, tenants))
 }
 
 /// プロジェクト単位のアクセス可否。**テナントに入れることは呼び出し側で確認済みの前提。**

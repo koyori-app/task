@@ -13,7 +13,7 @@ backend は MCP（Model Context Protocol）のサーバーを `POST /mcp` で公
 Claude Code などの MCP クライアントは、URL と PAT を設定するか、OAuth で接続を許可すると、タスクを読み書きでき、ドライブの Markdown の文書を検索して読める。
 CLI を入れにくい環境で、CLI の代わりに使うためのものである。
 OAuth の認可サーバーも backend が兼ね、claude.ai、Claude Code、ChatGPT、Codex からコネクタとして接続できる。
-ツールは 33 個で、タスクを実装する流れで使うもの、レビュー指摘を扱うもの、タスクの一括作成と削除、自分のタスク、スプリント、通知、テナントの一覧、ドライブの文書を読むものがある。
+ツールは 34 個で、タスクを実装する流れで使うもの、レビュー指摘とレビュー済み PR を扱うもの、タスクの一括作成と削除、自分のタスク、スプリント、通知、テナントの一覧、ドライブの文書を読むものがある。
 
 ## 用語
 
@@ -354,6 +354,7 @@ UUID は確かめずに API へ渡す。
 | `link_pull_request` | `task`、`project`、`number`、`closes` | `POST …/tasks/{task}/forge/pull-requests` |
 | `list_review_findings` | `project`、`pr`、`repo`、`state`、`severity` | `GET …/projects/{project}/review-findings` |
 | `list_review_rounds` | `project`、`pr`、`repo` | `GET …/projects/{project}/reviews` |
+| `list_reviewed_pull_requests` | `tenant`、`project`、`state`、`unresolved`、`author`、`limit`、`offset`（すべて任意） | `GET /v1/users/me/reviews/pull-requests` |
 | `get_review_summary` | `project`、`pr`、`repo` | `GET …/reviews/summary` |
 | `submit_review` | `project`、`pr`、`head_sha`、`summary`、`findings` | `POST …/projects/{project}/reviews` |
 | `update_review_finding` | `project`、`finding_id`、`state`、`note` | `PATCH …/review-findings/{finding_id}` |
@@ -385,7 +386,8 @@ UUID は確かめずに API へ渡す。
 `soft_deadline` と `hard_deadline` は RFC 3339 か `YYYY-MM-DD` で渡し、`YYYY-MM-DD` はその日の始まりの UTC として読む。
 `priority` の値は API が検証する。
 
-レビューのツールは PR を番号の `pr` で指す。規則は[レビュー指摘](/dev/features/review-findings)にある。
+個別の PR を扱うツールは番号の `pr` で指す。規則は[レビュー指摘](/dev/features/review-findings)にある。
+`list_reviewed_pull_requests` は `tenant` と `project` を省略すると束縛された全テナントを横断する。`state` は配列で渡す。テナントとプロジェクトの指定には UUID を使え、名前やキーの解決にはそれぞれ `read:tenant`、`read:project` が要る。
 `list_review_findings` の `state` と `severity` は配列で渡す。
 `submit_review` の `findings` の各要素は `severity`、`title`、`body`、`file`、`line` を持つ。
 `submit_review` は API を呼ぶ前に、`head_sha` が 40 桁の小文字 16 進であること、`title` と `body` が空白だけでないこと、起票の上限と範囲を確かめる。`head_sha` の前後の空白は落として読む。
@@ -430,7 +432,7 @@ OAuth で接続したとき、`whoami` は許可の ID と、クライアント�
 | `list_project_options` の `milestones` | PAT か許可の持ち主 | `read:milestone` |
 | `list_project_options` の `sprints` | PAT か許可の持ち主 | `read:sprint` |
 | `list_project_options` の `assignable_users` | PAT か許可の持ち主 | `write:task` |
-| `list_review_findings`、`list_review_rounds`、`get_review_summary` | PAT か許可の持ち主 | `read:review` |
+| `list_review_findings`、`list_review_rounds`、`list_reviewed_pull_requests`、`get_review_summary` | PAT か許可の持ち主 | `read:review` |
 | `submit_review`、`update_review_finding`、`carry_over_review` | PAT か許可の持ち主 | `write:review` |
 | `list_tenants` | PAT か許可の持ち主 | `read:tenant` |
 | `list_my_tasks`、`get_notification_settings` | PAT か許可の持ち主 | `read:task` |
@@ -592,3 +594,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-11-21 | `get_document` は既存の本文の配信 API を呼び直す | ツールでできる操作を、PAT で REST API を直接呼んだときと同じに保つ。検索と同じ範囲に絞るには別の API が要り、認可の規則が 2 箇所に分かれる |
 | 2026-11-21 | OAuth で渡せる scope に `read:drive` を足す | 2 つのツールが要る。同意画面で利用者がチェックを外せば、ドライブを渡さずに接続できる |
 | 2026-11-21 | 既存の許可の scope は書き換えず、接続し直しを求める | 許可は利用者が画面で選んだ scope を持つ。自動で足すと、同意していないドライブの本文を外部のクライアントに渡すことになる |
+| 2026-11-28 | `list_reviewed_pull_requests` を追加する（TASK-604） | 複数テナントに束縛された同じトークンで、テナントを選び直さずにレビュー済み PR を探せる |

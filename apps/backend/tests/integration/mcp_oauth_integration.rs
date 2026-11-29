@@ -755,6 +755,49 @@ async fn oauth_grant_with_read_review_can_list_findings() {
 }
 
 #[tokio::test]
+async fn reviewed_pull_requests_across_oauth_tenants() {
+    use sea_orm::ActiveModelTrait;
+
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let other = app.insert_tenant_project(fx.user.id).await;
+    for tp in [&fx.tp, &other] {
+        super::cross_tenant_reviews_integration::review(tp.project_id, fx.user.id, 5)
+            .insert(&app.state.db)
+            .await
+            .unwrap();
+    }
+    let bound = [fx.tp.tenant_id, other.tenant_id];
+    let oauth = connect(&app, &bound, &["read:review"]).await;
+    let response = call(
+        &app,
+        &oauth.access,
+        "list_reviewed_pull_requests",
+        json!({}),
+    )
+    .await
+    .json();
+    assert_eq!(response["total"], 2);
+    let res = app
+        .get_with_bearer("/v1/users/me/reviews/pull-requests", &oauth.access)
+        .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    let tasks_only = connect(&app, &bound, &["read:task"]).await;
+    assert_eq!(
+        call(
+            &app,
+            &tasks_only.access,
+            "list_reviewed_pull_requests",
+            json!({})
+        )
+        .await
+        .error(),
+        "403 forbidden"
+    );
+}
+
+#[tokio::test]
 async fn consent_binds_the_grant_to_the_chosen_tenants() {
     let mut app = TestApp::new().await;
     let fx = fixture(&mut app).await;

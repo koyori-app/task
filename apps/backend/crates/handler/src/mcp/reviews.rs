@@ -6,7 +6,8 @@
 use axum::http::request::Parts;
 use entity::review_findings::{FindingSeverity, FindingState};
 use payload::reviews::{
-    CarryOverReviewRequest, CreateFindingInput, CreateReviewRequest, UpdateFindingStateRequest,
+    CarryOverReviewRequest, CreateFindingInput, CreateReviewRequest, ReviewedPrState,
+    UpdateFindingStateRequest,
 };
 use rmcp::{
     ErrorData,
@@ -81,6 +82,48 @@ impl From<StateArg> for FindingState {
 impl StateArg {
     fn as_str(self) -> &'static str {
         FindingState::from(self).as_str()
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ListReviewedPullRequestsArgs {
+    /// Tenant name or UUID. Omit to list across tenants
+    #[serde(default, deserialize_with = "blank_as_none")]
+    tenant: Option<String>,
+    /// Project UUID or key. A key needs a tenant to resolve it
+    #[serde(default, deserialize_with = "blank_as_none")]
+    project: Option<String>,
+    /// Filter by PR state
+    state: Option<Vec<PrStateArg>>,
+    /// Filter by whether the PR has unresolved findings
+    unresolved: Option<bool>,
+    /// Filter by PR author handle
+    author: Option<String>,
+    /// Results to return (default: 50, clamped to the range 1 to 200)
+    limit: Option<u64>,
+    /// Results to skip (default: 0)
+    offset: Option<u64>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(rename_all = "snake_case")]
+enum PrStateArg {
+    Open,
+    Closed,
+    Merged,
+    Unknown,
+}
+
+impl PrStateArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => ReviewedPrState::Open,
+            Self::Closed => ReviewedPrState::Closed,
+            Self::Merged => ReviewedPrState::Merged,
+            Self::Unknown => ReviewedPrState::Unknown,
+        }
+        .as_str()
     }
 }
 
@@ -303,6 +346,40 @@ fn describe(violation: &ValidationError) -> String {
 }
 
 impl TaskMcp {
+    async fn run_list_reviewed_pull_requests(
+        &self,
+        parts: &Parts,
+        args: ListReviewedPullRequestsArgs,
+    ) -> Result<Value, ToolFailure> {
+        let api = self.inner(parts)?;
+        let (tenant_id, project_id) = match (args.tenant.as_deref(), args.project.as_deref()) {
+            (None, None) => (None, None),
+            (Some(tenant), None) => (Some(resolve::tenant_id(&api, Some(tenant)).await?), None),
+            (None, Some(project)) if uuid::Uuid::parse_str(project).is_ok() => {
+                (None, Some(project.to_owned()))
+            }
+            (tenant, Some(project)) => {
+                let tenant_id = resolve::tenant_id(&api, tenant).await?;
+                let project_id = resolve::project_id(&api, &tenant_id, project).await?;
+                (Some(tenant_id), Some(project_id))
+            }
+        };
+        let query: Vec<_> = [
+            ("tenant_id", tenant_id),
+            ("project_id", project_id),
+            ("state", csv(args.state, PrStateArg::as_str)),
+            ("unresolved", args.unresolved.map(|value| value.to_string())),
+            ("author", args.author),
+            ("limit", args.limit.map(|value| value.to_string())),
+            ("offset", args.offset.map(|value| value.to_string())),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect();
+        api.get(&["v1", "users", "me", "reviews", "pull-requests"], &query)
+            .await
+    }
+
     async fn run_list_review_findings(
         &self,
         parts: &Parts,
@@ -470,6 +547,18 @@ impl TaskMcp {
 #[tool_router(router = review_router, vis = "pub(super)")]
 impl TaskMcp {
     #[tool(
+        description = "List reviewed pull requests across accessible tenants and projects. Needs the read:review scope.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_reviewed_pull_requests(
+        &self,
+        Parameters(args): Parameters<ListReviewedPullRequestsArgs>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        finish(self.run_list_reviewed_pull_requests(&parts, args).await)
+    }
+
+    #[tool(
         description = "List the review findings of a pull request. Needs the read:review scope.",
         annotations(read_only_hint = true)
     )]
@@ -584,6 +673,16 @@ mod tests {
         let entity: Vec<&str> = FindingState::iter().map(FindingState::as_str).collect();
         assert_eq!(spelled(&states), entity);
         assert_eq!(states.map(StateArg::as_str).to_vec(), entity);
+
+        let pr_states = [
+            PrStateArg::Open,
+            PrStateArg::Closed,
+            PrStateArg::Merged,
+            PrStateArg::Unknown,
+        ];
+        let states = ReviewedPrState::ALL.map(ReviewedPrState::as_str);
+        assert_eq!(spelled(&pr_states), states);
+        assert_eq!(pr_states.map(PrStateArg::as_str), states);
     }
 
     #[test]
