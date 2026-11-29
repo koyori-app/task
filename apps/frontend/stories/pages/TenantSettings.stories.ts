@@ -229,15 +229,20 @@ export const ClearIconIsSaved: Story = {
   },
 };
 
-export const IconPanelHasNoImageTab: Story = {
-  name: 'アイコンのパネルに「画像」のタブは無い',
+export const IconPanelImageTab: Story = {
+  name: 'テナントアイコンの画像を選べる',
   beforeEach: mockFetch(),
   play: async ({ canvasElement }) => {
     const user = userEvent.setup();
     const panel = await openIconPanel(canvasElement, user);
-    await expect(within(panel).queryByRole('tab')).not.toBeInTheDocument();
-    // 絵文字も画像も無いので「なしにする」は押せない
-    await expect(within(panel).getByRole('button', { name: 'なしにする' })).toBeDisabled();
+    await user.click(within(panel).getByRole('tab', { name: '画像' }));
+    await waitFor(() =>
+      expect(within(panel).getByRole('button', { name: '画像を選ぶ' })).toBeVisible(),
+    );
+    await expect(canvasElement.querySelector('input[type="file"]')).toHaveAttribute(
+      'accept',
+      'image/png,image/jpeg',
+    );
   },
 };
 

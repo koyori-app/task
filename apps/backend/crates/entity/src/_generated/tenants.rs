@@ -16,6 +16,8 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub icon_url: String,
     pub icon_emoji: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub icon_storage_key: Option<String>,
     pub owner_id: Uuid,
     pub drive_quota_bytes: Option<i64>,
     pub require_2fa: bool,

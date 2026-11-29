@@ -68,6 +68,13 @@ pub struct UpdateTenantRequest {
     pub clear_icon_emoji: bool,
 }
 
+/// テナントアイコンの multipart リクエスト。
+#[derive(ToSchema)]
+pub struct TenantIconUpload {
+    #[schema(value_type = String, format = Binary)]
+    pub file: Vec<u8>,
+}
+
 /// テナントとの関わり方（オーナー・メンバー・ゲスト）。テナント一覧では閲覧者の、プロフィールでは対象の利用者の関わり方を表す。
 /// `TenantRole` と同じ流儀（PascalCase の文字列）で返す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

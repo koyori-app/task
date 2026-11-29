@@ -1,0 +1,184 @@
+import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import { flushPromises, shallowMount } from '@vue/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent } from 'vue';
+
+import TenantIconPicker from '../TenantIconPicker.vue';
+import TenantSettingsGeneral from '../TenantSettingsGeneral.vue';
+
+const { update, loadTenants, user } = vi.hoisted(() => ({
+  update: vi.fn(),
+  loadTenants: vi.fn(),
+  user: { value: { id: 'owner' } },
+}));
+
+vi.mock('@/lib/api-vue-query', () => ({
+  apiClient: { useMutation: () => ({ mutateAsync: update }) },
+  useMeQuery: () => ({ data: user, isPending: { value: false } }),
+}));
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({}) }));
+vi.mock('@/stores/tenant', () => ({ useTenantStore: () => ({ loadTenants }) }));
+vi.mock('vike/client/router', () => ({ navigate: vi.fn() }));
+
+const tenant = {
+  id: 'alpha',
+  display_id: 'alpha',
+  owner_id: 'owner',
+  name: 'Alpha',
+  description: 'Description',
+  icon_url: 'https://example.test/old.png',
+  require_2fa: false,
+};
+const uploaded = { ...tenant, icon_url: 'https://example.test/new.png' };
+const file = new File(['image'], 'icon.png', { type: 'image/png' });
+const Button = defineComponent({
+  props: { label: String, disabled: Boolean },
+  template: '<button :disabled="disabled">{{ label }}</button>',
+});
+const Field = defineComponent({ template: '<div><slot /></div>' });
+const Input = defineComponent({
+  props: { onValueChange: Function },
+  template: '<input @input="onValueChange?.($event.target.value)" />',
+});
+
+const upload = vi.fn();
+const createPreview = vi.fn(() => 'blob:preview');
+const revokePreview = vi.fn();
+let wrapper: ReturnType<typeof mountGeneral> | undefined;
+
+function mountGeneral() {
+  return shallowMount(TenantSettingsGeneral, {
+    props: { tenant },
+    global: {
+      plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]],
+      stubs: { Button, Field, Input },
+    },
+  });
+}
+
+function button(label: string) {
+  return wrapper!.findAll('button').find((item) => item.text() === label);
+}
+
+function picker() {
+  return wrapper!.getComponent(TenantIconPicker);
+}
+
+async function save() {
+  await button('変更を保存')!.trigger('click');
+  await flushPromises();
+}
+
+describe('TenantSettingsGeneral', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    user.value = { id: 'owner' };
+    vi.stubGlobal('fetch', upload);
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(createPreview);
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(revokePreview);
+    createPreview.mockReturnValue('blob:preview');
+    update.mockResolvedValue(tenant);
+    upload.mockResolvedValue(Response.json(uploaded));
+    wrapper = mountGeneral();
+  });
+
+  afterEach(() => {
+    wrapper?.unmount();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps a preview through a same-tenant refresh and discards without writing', async () => {
+    picker().props('onImageSelect')(file);
+    await wrapper!.setProps({ tenant: { ...tenant, name: 'Refetched' } });
+    expect(picker().props('imageUrl')).toBe('blob:preview');
+    await button('取り消す')!.trigger('click');
+    expect(picker().props('imageUrl')).toBe(tenant.icon_url);
+    expect(revokePreview).toHaveBeenCalledWith('blob:preview');
+    expect(update).not.toHaveBeenCalled();
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('uploads multipart only on save and releases the preview on success', async () => {
+    picker().props('onImageSelect')(file);
+    await flushPromises();
+    expect(upload).not.toHaveBeenCalled();
+    await save();
+    const [url, request] = upload.mock.calls[0]!;
+    expect(url).toMatch(/\/v1\/tenants\/alpha\/icon$/);
+    expect(request.method).toBe('POST');
+    expect(request.body.get('file')).toBe(file);
+    expect(update).not.toHaveBeenCalled();
+    expect(revokePreview).toHaveBeenCalledWith('blob:preview');
+    expect(picker().props('imageUrl')).toBe(uploaded.icon_url);
+  });
+
+  it('clears an existing image via PUT', async () => {
+    picker().props('onImageRemove')();
+    update.mockResolvedValue({ ...tenant, icon_url: '' });
+    await flushPromises();
+    await save();
+    expect(update).toHaveBeenCalledWith({
+      params: { path: { id: tenant.id } },
+      body: { icon_url: '' },
+    });
+  });
+
+  it('retries only the upload when the name was already saved', async () => {
+    await wrapper!.get('input').setValue('New name');
+    picker().props('onImageSelect')(file);
+    update.mockResolvedValue({ ...tenant, name: 'New name' });
+    upload.mockResolvedValueOnce(new Response(null, { status: 500 }));
+    await flushPromises();
+    await save();
+    expect(update).toHaveBeenCalledWith({
+      params: { path: { id: tenant.id } },
+      body: { name: 'New name' },
+    });
+    expect(picker().props('imageUrl')).toBe('blob:preview');
+    await save();
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(upload).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a late upload response after switching tenants', async () => {
+    let finish!: (response: Response) => void;
+    upload.mockReturnValueOnce(new Promise<Response>((resolve) => (finish = resolve)));
+    picker().props('onImageSelect')(file);
+    await flushPromises();
+    await save();
+    expect(button('変更を保存')!.attributes()).toHaveProperty('disabled');
+    await wrapper!.setProps({ tenant: { ...tenant, id: 'beta', icon_url: '' } });
+    finish(Response.json(uploaded));
+    await flushPromises();
+    expect(revokePreview).toHaveBeenCalledWith('blob:preview');
+    expect(picker().props('imageUrl')).toBe('');
+    expect(loadTenants).not.toHaveBeenCalled();
+  });
+
+  it('releases an unsent image when the settings unmount during PUT', async () => {
+    let finish!: (response: typeof tenant) => void;
+    update.mockReturnValueOnce(new Promise<typeof tenant>((resolve) => (finish = resolve)));
+    await wrapper!.get('input').setValue('New name');
+    picker().props('onImageSelect')(file);
+    await flushPromises();
+    await save();
+    wrapper!.unmount();
+    wrapper = undefined;
+    finish({ ...tenant, name: 'New name' });
+    await flushPromises();
+    expect(revokePreview).toHaveBeenCalledWith('blob:preview');
+    expect(upload).not.toHaveBeenCalled();
+  });
+
+  it('prevents non-owners from changing the image', async () => {
+    wrapper!.unmount();
+    user.value = { id: 'member' };
+    wrapper = mountGeneral();
+    expect(picker().props('disabled')).toBe(true);
+    picker().props('onImageSelect')(file);
+    await flushPromises();
+    expect(createPreview).not.toHaveBeenCalled();
+    expect(button('変更を保存')).toBeUndefined();
+  });
+});

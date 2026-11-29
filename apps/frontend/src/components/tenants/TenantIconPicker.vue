@@ -9,26 +9,22 @@ const props = defineProps<{
   /** 未設定は null */
   emoji: string | null;
   disabled?: boolean;
+  onImageSelect: (file: File) => void;
+  onImageRemove: () => void;
 }>();
 
 const emit = defineEmits<{
   'update:emoji': [value: string | null];
-  'update:imageUrl': [value: string];
 }>();
 
-/*
- * 画像のアップロードは専用 API の実装後に使える。それまでは onImageSelect を渡さないので、
- * IconPicker は「画像」のタブを出さない。
- * 絵文字を選ぶと画像は外れ、「なしにする」は絵文字と画像の両方を外す。
- */
 function selectEmoji(emoji: string) {
+  props.onImageRemove();
   emit('update:emoji', emoji);
-  emit('update:imageUrl', '');
 }
 
 function clear() {
+  props.onImageRemove();
   emit('update:emoji', null);
-  emit('update:imageUrl', '');
 }
 </script>
 
@@ -41,5 +37,9 @@ function clear() {
     :disabled="props.disabled"
     :on-emoji-change="selectEmoji"
     :on-clear="clear"
+    accept="image/png,image/jpeg"
+    image-hint="PNG・JPEG、2 MiB まで"
+    :on-image-select="props.onImageSelect"
+    :on-image-remove="props.onImageRemove"
   />
 </template>

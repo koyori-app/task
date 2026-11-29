@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useQueryClient } from '@tanstack/vue-query';
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
 import { navigate } from 'vike/client/router';
 
 import TenantIconPicker from '@/components/tenants/TenantIconPicker.vue';
@@ -15,6 +15,7 @@ type TenantResponse = Omit<components['schemas']['TenantListItemResponse'], 'mem
 
 const LIST_TENANTS_PATH = '/v1/tenants' as const;
 const TENANT_PATH = '/v1/tenants/{id}' as const;
+const apiBase = (import.meta.env.VITE_API_BASE ?? '/api').replace(/\/$/, '');
 
 const props = defineProps<{ tenant: TenantResponse }>();
 
@@ -30,77 +31,147 @@ const canEditGeneral = computed(
   () => !!currentUserId.value && currentUserId.value === props.tenant.owner_id,
 );
 
-/**
- * 保存はページ下の固定バーからまとめて行う。
- * どれか 1 つでも変わったら出す必要があるので、編集中の値は 1 つの箱に集める。
- */
-const draft = reactive({
-  name: props.tenant.name,
-  description: props.tenant.description,
-  iconUrl: props.tenant.icon_url,
-  emoji: props.tenant.icon_emoji ?? null,
-});
+function editableValues(tenant: TenantResponse) {
+  return {
+    name: tenant.name,
+    description: tenant.description,
+    iconUrl: tenant.icon_url,
+    emoji: tenant.icon_emoji ?? null,
+  };
+}
 
-/** テナントを切り替えたら編集中の値も差し替える（前のテナントの入力を持ち越さない）。 */
+const saved = shallowRef(editableValues(props.tenant));
+const draft = reactive({ ...saved.value });
+const image = shallowRef<{ file: File; preview: string } | null>(null);
+const imageError = ref<string>();
+const saving = ref(false);
+let editSession = 0;
+
+function releaseImage() {
+  if (image.value) URL.revokeObjectURL(image.value.preview);
+  image.value = null;
+  imageError.value = undefined;
+}
+
+function selectImage(file: File) {
+  if (!canEditGeneral.value || saving.value) return;
+  if (file.size > 2 * 1024 * 1024) {
+    imageError.value = '画像のサイズは 2 MiB までです。';
+    return;
+  }
+  releaseImage();
+  image.value = { file, preview: URL.createObjectURL(file) };
+  submitError.value = null;
+}
+
+function removeImage() {
+  if (!canEditGeneral.value || saving.value) return;
+  releaseImage();
+  draft.iconUrl = '';
+}
+
+function receiveSaved(tenant: TenantResponse) {
+  const next = editableValues(tenant);
+  for (const field of ['name', 'description'] as const) {
+    if (draft[field] === saved.value[field]) draft[field] = next[field];
+  }
+  if (draft.iconUrl === saved.value.iconUrl && draft.emoji === saved.value.emoji) {
+    draft.iconUrl = next.iconUrl;
+    draft.emoji = next.emoji;
+  }
+  saved.value = next;
+}
+
 watch(
   () => props.tenant,
-  (tenant) => {
-    draft.name = tenant.name;
-    draft.description = tenant.description;
-    draft.iconUrl = tenant.icon_url;
-    draft.emoji = tenant.icon_emoji ?? null;
+  (tenant, previous) => {
+    if (tenant.id !== previous.id) {
+      editSession++;
+      saving.value = false;
+      saved.value = editableValues(tenant);
+      discard();
+    } else if (!saving.value) {
+      receiveSaved(tenant);
+    }
   },
 );
 
-/**
- * 絵文字は変わったときだけ body に載せる（名前だけ直した保存で絵文字を書き換えない）。
- * 未設定は null で持つ。
- */
-const isEmojiChanged = computed(() => draft.emoji !== (props.tenant.icon_emoji ?? null));
+onBeforeUnmount(() => {
+  editSession++;
+  releaseImage();
+});
 
-const isDirty = computed(
-  () =>
-    draft.name !== props.tenant.name ||
-    draft.description !== props.tenant.description ||
-    draft.iconUrl !== props.tenant.icon_url ||
-    isEmojiChanged.value,
-);
+const changes = computed<components['schemas']['UpdateTenantRequest']>(() => {
+  const body: components['schemas']['UpdateTenantRequest'] = {};
+  if (draft.name !== saved.value.name) body.name = draft.name.trim();
+  if (draft.description !== saved.value.description) body.description = draft.description;
+  if (!image.value) {
+    if (draft.iconUrl !== saved.value.iconUrl) body.icon_url = draft.iconUrl;
+    if (draft.emoji !== saved.value.emoji) {
+      if (!draft.iconUrl) body.icon_url = '';
+      if (draft.emoji) body.icon_emoji = draft.emoji;
+      else body.clear_icon_emoji = true;
+    }
+  }
+  return body;
+});
+const isDirty = computed(() => !!image.value || Object.keys(changes.value).length > 0);
 
 const canSave = computed(
-  () => canEditGeneral.value && isDirty.value && draft.name.trim().length > 0,
+  () => canEditGeneral.value && !saving.value && isDirty.value && draft.name.trim().length > 0,
 );
 
 const updateMutation = apiClient.useMutation('put', TENANT_PATH);
 
 function discard() {
-  draft.name = props.tenant.name;
-  draft.description = props.tenant.description;
-  draft.iconUrl = props.tenant.icon_url;
-  draft.emoji = props.tenant.icon_emoji ?? null;
+  releaseImage();
+  Object.assign(draft, saved.value);
   submitError.value = null;
 }
 
 async function save() {
   if (!canSave.value) return;
+  const { id } = props.tenant;
+  const session = editSession;
+  const isCurrent = () => session === editSession && id === props.tenant.id;
+  const body = changes.value;
+  const file = image.value?.file;
+  saving.value = true;
   submitError.value = null;
   try {
-    await updateMutation.mutateAsync({
-      params: { path: { id: props.tenant.id } },
-      body: {
-        name: draft.name.trim(),
-        description: draft.description,
-        icon_url: draft.iconUrl,
-        ...(isEmojiChanged.value
-          ? draft.emoji
-            ? { icon_emoji: draft.emoji }
-            : { clear_icon_emoji: true }
-          : {}),
-      },
-    });
+    if (Object.keys(body).length > 0) {
+      const updated = await updateMutation.mutateAsync({ params: { path: { id } }, body });
+      if (!isCurrent()) return;
+      saved.value = editableValues(updated);
+      Object.assign(draft, saved.value);
+    }
+    if (file) {
+      const form = new FormData();
+      form.append('file', file);
+      const response = await fetch(`${apiBase}/v1/tenants/${id}/icon`, {
+        method: 'POST',
+        credentials: 'include',
+        body: form,
+      });
+      if (!response.ok) {
+        if (isCurrent() && (response.status === 400 || response.status === 413)) {
+          submitError.value = 'PNG・JPEG（2 MiB まで）の画像を選んでください。';
+          return;
+        }
+        throw new Error(`Icon upload failed (${response.status})`);
+      }
+      const updated = (await response.json()) as TenantResponse;
+      if (!isCurrent()) return;
+      saved.value = editableValues(updated);
+      Object.assign(draft, saved.value);
+      releaseImage();
+    }
     await queryClient.invalidateQueries({ queryKey: ['get', LIST_TENANTS_PATH] });
-    await tenantStore.loadTenants(props.tenant.display_id);
+    if (isCurrent()) await tenantStore.loadTenants();
   } catch {
-    submitError.value = 'テナントを更新できませんでした';
+    if (isCurrent()) submitError.value = 'テナントを更新できませんでした';
+  } finally {
+    if (isCurrent()) saving.value = false;
   }
 }
 
@@ -112,7 +183,7 @@ async function onDeleted(deletedTenant: Pick<TenantResponse, 'id'>) {
 
 /**
  * 既定値とアクセス。API に持ち場がまだ無いので、画面の形だけを先に作る。
- * 保存対象にも入れていない（`isDirty` が見ているのは API に送る 3 項目だけ）。
+ * 保存対象には含めない。
  */
 const defaults = reactive({
   timezone: 'Asia/Tokyo (JST)',
@@ -178,19 +249,24 @@ const ACCESS_FLAGS = [
               <div class="mb-1.5 text-[13px] font-medium">アイコン</div>
               <TenantIconPicker
                 v-model:emoji="draft.emoji"
-                v-model:image-url="draft.iconUrl"
-                :disabled="!canEditGeneral"
+                :image-url="image?.preview ?? draft.iconUrl"
+                :disabled="!canEditGeneral || saving"
+                :on-image-select="selectImage"
+                :on-image-remove="removeImage"
               />
             </div>
             <Field id="tenant-name" label="テナント名" class="min-w-0 flex-1">
               <Input
                 placeholder="Acme Inc"
-                :disabled="!canEditGeneral"
+                :disabled="!canEditGeneral || saving"
                 :value="draft.name"
                 :on-value-change="(v: string) => (draft.name = v)"
               />
             </Field>
           </div>
+          <p v-if="imageError" role="alert" class="mb-4 text-sm text-destructive">
+            {{ imageError }}
+          </p>
 
           <Field
             id="tenant-slug"
@@ -207,7 +283,7 @@ const ACCESS_FLAGS = [
             <Textarea
               :rows="2"
               placeholder="このテナントの用途"
-              :disabled="!canEditGeneral"
+              :disabled="!canEditGeneral || saving"
               :value="draft.description"
               :on-value-change="(v: string) => (draft.description = v)"
             />
@@ -302,7 +378,13 @@ const ACCESS_FLAGS = [
                 プロジェクト・タスク・メンバーの権限をすべて消します。
               </span>
             </span>
-            <Button variant="danger" class="shrink-0" label="削除" @click="isDeleteOpen = true" />
+            <Button
+              variant="danger"
+              class="shrink-0"
+              label="削除"
+              :disabled="saving"
+              @click="isDeleteOpen = true"
+            />
           </div>
         </section>
       </div>
@@ -319,12 +401,8 @@ const ACCESS_FLAGS = [
       >
         {{ submitError ?? '保存されていない変更があります' }}
       </span>
-      <Button variant="tertiary" label="取り消す" @click="discard" />
-      <Button
-        :disabled="!canSave || updateMutation.isPending.value"
-        label="変更を保存"
-        @click="save"
-      />
+      <Button variant="tertiary" label="取り消す" :disabled="saving" @click="discard" />
+      <Button :disabled="!canSave" label="変更を保存" @click="save" />
     </div>
 
     <DeleteTenantDialog

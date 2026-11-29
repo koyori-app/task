@@ -42,6 +42,10 @@ pub fn create_routes() -> OpenApiRouter<AppState> {
                     OpenApiRouter::new().routes(routes!(crate::handlers::avatars::get_avatar)),
                 )
                 .nest(
+                    "/tenant-icons",
+                    OpenApiRouter::new().routes(routes!(crate::handlers::tenants::get_tenant_icon)),
+                )
+                .nest(
                     "/favicons",
                     OpenApiRouter::new().routes(routes!(crate::handlers::favicons::get_favicon)),
                 ),

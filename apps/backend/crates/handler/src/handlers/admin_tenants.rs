@@ -118,6 +118,9 @@ pub async fn delete_tenant(
     service::auth::unbind_tenant_from_tokens(&txn, id).await?;
     tenants::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
+    if let Some(key) = tenant.icon_storage_key {
+        service::tenant_icon::delete_object(state.storage.as_ref(), &key).await;
+    }
 
     Ok(StatusCode::NO_CONTENT)
 }

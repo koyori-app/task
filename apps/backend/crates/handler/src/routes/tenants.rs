@@ -1,4 +1,4 @@
-use axum::middleware;
+use axum::{extract::DefaultBodyLimit, middleware};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -16,6 +16,11 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(crate::handlers::tenants::create_tenant))
         .routes(routes!(crate::handlers::tenants::get_tenant))
         .routes(routes!(crate::handlers::tenants::update_tenant))
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(crate::handlers::tenants::upload_tenant_icon))
+                .layer(DefaultBodyLimit::max(service::tenant_icon::BODY_LIMIT)),
+        )
         .routes(routes!(crate::handlers::tenants::delete_tenant))
         .routes(routes!(crate::handlers::auth_2fa::set_tenant_require_2fa))
         .routes(routes!(crate::handlers::tenant_members::get_user_profile))
