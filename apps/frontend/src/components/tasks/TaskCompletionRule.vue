@@ -134,7 +134,7 @@ const scrollable = computed(() => others.value.length > VISIBLE_ROWS);
             <button
               v-if="!mine.completed_at"
               type="button"
-              class="inline-flex size-6 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:border-transparent hover:bg-[var(--koyori-color-success)] hover:text-white disabled:opacity-50"
+              class="inline-flex size-6 items-center justify-center rounded-md border text-muted-foreground transition-colors enabled:hover:bg-muted enabled:hover:text-foreground disabled:opacity-50"
               aria-label="自分の分を完了にする"
               :disabled="updating"
               @click="emit('complete')"
