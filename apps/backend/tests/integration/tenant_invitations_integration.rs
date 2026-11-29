@@ -346,6 +346,18 @@ async fn recipient_lists_accepts_and_declines_invitations() {
         .get_with_session(&invitations_path(second.tenant_id))
         .await;
     assert_eq!(list.json::<Value>().await.unwrap(), json!([]));
+
+    let too_soon = invite(&app, second.tenant_id, &recipient.email, "Member").await;
+    assert_eq!(too_soon.status(), StatusCode::TOO_MANY_REQUESTS);
+    clear_send_slot(&app, second.tenant_id, &recipient.email).await;
+    let reissued = invite_ok(&app, second.tenant_id, &recipient.email, "Member").await;
+    assert_ne!(reissued, declined);
+    login(&mut app, &recipient).await;
+    let list = app.get_with_session("/v1/invitations").await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list: Vec<Value> = list.json().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["id"], reissued.to_string());
 }
 
 #[tokio::test]
