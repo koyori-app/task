@@ -79,6 +79,7 @@ beforeEach(() => {
           '/v1/auth/me',
           { id: 'user-1', email: 'guest@example.com', username: 'guest', email_verified: true },
         ],
+        ['/v1/invitations', []],
         ['/v1/tenants', [tenant]],
         [`/v1/tenants/${tenant.id}/projects`, [project]],
         [`/v1/tenants/${tenant.id}/users/me/tasks`, { tasks: [], total: 0 }],

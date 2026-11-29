@@ -5,14 +5,14 @@
 //! 配信済みのリンクを壊さない。再送・再招待で世代を上げたときだけ前のリンクが通らなくなる。
 //! 平文のトークンは DB にも apalis.jobs にも残らない。
 
-use std::sync::LazyLock;
+use std::{collections::HashMap, sync::LazyLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::prelude::{DateTimeWithTimeZone, Uuid};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use sha2::Sha256;
 
 use crate::notification_email::escape;
@@ -21,6 +21,7 @@ use crate::smtp::SmtpClient;
 use common::cache::redis::RedisConnection;
 use entity::tenant_members::TenantRole;
 use entity::{tenant_invitations, tenant_members, tenants, users};
+use payload::tenant_invitations::ReceivedTenantInvitationResponse;
 
 /// 招待の有効期限（日）。再送で発行し直すと、そこからまた数える。
 pub const TTL_DAYS: i64 = 7;
@@ -76,6 +77,77 @@ pub fn expires_at_from_now() -> DateTimeWithTimeZone {
 
 pub fn is_expired(invitation: &tenant_invitations::Model) -> bool {
     invitation.expires_at <= Utc::now()
+}
+
+pub async fn list_received_invitations<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    email: &str,
+) -> Result<Vec<ReceivedTenantInvitationResponse>, sea_orm::DbErr> {
+    let now: DateTimeWithTimeZone = Utc::now().into();
+    let invitations = tenant_invitations::Entity::find()
+        .filter(tenant_invitations::Column::Email.eq(crate::email::normalize_email(email)))
+        .filter(tenant_invitations::Column::ExpiresAt.gt(now))
+        .order_by_desc(tenant_invitations::Column::CreatedAt)
+        .order_by_desc(tenant_invitations::Column::Id)
+        .all(db)
+        .await?;
+    if invitations.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let tenant_ids: Vec<_> = invitations.iter().map(|invite| invite.tenant_id).collect();
+    let inviter_ids: Vec<_> = invitations.iter().map(|invite| invite.invited_by).collect();
+    let tenants: HashMap<_, _> = tenants::Entity::find()
+        .filter(tenants::Column::Id.is_in(tenant_ids.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|tenant| (tenant.id, tenant))
+        .collect();
+    let inviters: HashMap<_, _> = users::Entity::find()
+        .filter(users::Column::Id.is_in(inviter_ids.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|inviter| (inviter.id, inviter.username))
+        .collect();
+    let members: HashMap<_, _> = tenant_members::Entity::find()
+        .filter(tenant_members::Column::TenantId.is_in(tenant_ids))
+        .filter(tenant_members::Column::UserId.is_in(inviter_ids.into_iter().chain([user_id])))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|member| ((member.tenant_id, member.user_id), member.role))
+        .collect();
+
+    Ok(invitations
+        .into_iter()
+        .filter_map(|invite| {
+            let tenant = tenants.get(&invite.tenant_id)?;
+            let inviter = inviters.get(&invite.invited_by)?;
+            if tenant.owner_id == user_id || members.contains_key(&(tenant.id, user_id)) {
+                return None;
+            }
+            if tenant.owner_id != invite.invited_by
+                && members.get(&(tenant.id, invite.invited_by)) != Some(&TenantRole::Admin)
+            {
+                return None;
+            }
+            Some(ReceivedTenantInvitationResponse {
+                id: invite.id,
+                tenant_id: tenant.id,
+                tenant_name: tenant.name.clone(),
+                tenant_display_id: tenant.display_id.clone(),
+                tenant_icon_url: tenant.icon_url.clone(),
+                tenant_icon_emoji: tenant.icon_emoji.clone(),
+                role: invite.role,
+                invited_by: inviter.clone(),
+                expires_at: invite.expires_at.into(),
+                created_at: invite.created_at.into(),
+            })
+        })
+        .collect())
 }
 
 fn token_mac(id: Uuid, generation: i32, secret: &str) -> Result<Hmac<Sha256>, anyhow::Error> {

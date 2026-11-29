@@ -66,3 +66,22 @@ pub struct InvitationPreviewResponse {
     #[schema(value_type = String, format = "date-time")]
     pub expires_at: DateTime<Utc>,
 }
+
+/// メール確認済みの利用者が画面で扱える、自分宛ての招待。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReceivedTenantInvitationResponse {
+    #[schema(value_type = String, format = "uuid")]
+    pub id: Uuid,
+    #[schema(value_type = String, format = "uuid")]
+    pub tenant_id: Uuid,
+    pub tenant_name: String,
+    pub tenant_display_id: String,
+    pub tenant_icon_url: String,
+    pub tenant_icon_emoji: Option<String>,
+    pub role: TenantRole,
+    pub invited_by: String,
+    #[schema(value_type = String, format = "date-time")]
+    pub expires_at: DateTime<Utc>,
+    #[schema(value_type = String, format = "date-time")]
+    pub created_at: DateTime<Utc>,
+}

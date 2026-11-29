@@ -189,6 +189,7 @@ mod tests {
         ("InvitationPreviewResponse", "role"),
         ("PersonalTokenResponse", "scopes"),
         ("ProjectCustomFieldResponse", "field_type"),
+        ("ReceivedTenantInvitationResponse", "role"),
         ("TenantInvitationResponse", "role"),
         ("TenantListItemResponse", "member_role"),
         ("TenantListItemResponse", "membership"),

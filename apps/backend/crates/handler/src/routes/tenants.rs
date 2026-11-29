@@ -252,9 +252,18 @@ pub fn routes() -> OpenApiRouter<AppState> {
         )
 }
 
-/// 招待の受け手側の口（`/v1/invitations`）。テナントはトークンから決まるので tenant_id を取らない。
+/// 招待の受け手向けエンドポイント（`/v1/invitations`）。
 pub fn invitation_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::<AppState>::new()
+        .routes(routes!(
+            crate::handlers::tenant_invitations::list_my_invitations
+        ))
+        .routes(routes!(
+            crate::handlers::tenant_invitations::accept_my_invitation
+        ))
+        .routes(routes!(
+            crate::handlers::tenant_invitations::decline_invitation
+        ))
         .routes(routes!(
             crate::handlers::tenant_invitations::preview_invitation
         ))
