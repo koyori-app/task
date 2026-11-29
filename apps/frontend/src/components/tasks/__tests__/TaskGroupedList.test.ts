@@ -204,6 +204,33 @@ describe('TaskGroupedList のタスク追加', () => {
     expect(picker.props('selected')).toEqual([]);
   });
 
+  it('再取得に失敗しても、キャッシュ済みの候補に自分が居れば自分を選ぶ', async () => {
+    const pinia = createPinia();
+    useAuthStore(pinia).setUser({
+      id: 'user-1',
+      username: 'yupix',
+      email: 'yupix@example.com',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+    });
+    usePreferencesStore(pinia).set('assignSelfOnCreate', true);
+    const { wrapper } = mountList(undefined, undefined, undefined, { pinia });
+    await wrapper.setProps({ members, membersState: { loading: false, error: true } });
+    await openAddRow(wrapper);
+    const picker = wrapper.getComponent({ name: 'TaskAssigneePicker' });
+    expect(picker.props('selected')).toEqual([members[0]]);
+
+    // 候補が 1 件も無いまま失敗しているなら、選ばない
+    await wrapper.setProps({ members: [], membersState: { loading: false, error: true } });
+    await wrapper.get('input[aria-label="Todo にタスクを追加"]').trigger('keydown', {
+      key: 'Escape',
+    });
+    await openAddRow(wrapper);
+    expect(wrapper.getComponent({ name: 'TaskAssigneePicker' }).props('selected')).toEqual([]);
+  });
+
   it('タイトルだけでも作れる（未指定の項目は送らない）', async () => {
     const { wrapper, onCreate } = mountList();
     await openAddRow(wrapper);

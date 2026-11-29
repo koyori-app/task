@@ -365,10 +365,17 @@ function toggleDraftAssignee(userId: string, checked: boolean) {
     : draftAssigneeIds.value.filter((id) => id !== userId);
 }
 
+/**
+ * 候補がまだ使えないか。再取得の失敗でもキャッシュ済みの候補が残っていれば使える
+ * （作成ダイアログの `membersError` と同じ判定）
+ */
+const draftMembersUnavailable = computed(
+  () =>
+    !!props.membersState?.loading || (!!props.membersState?.error && props.members.length === 0),
+);
+
 function applyDefaultDraftAssignees() {
-  if (addingStatusId.value === null || props.membersState?.loading || props.membersState?.error) {
-    return;
-  }
+  if (addingStatusId.value === null || draftMembersUnavailable.value) return;
   const selected = draftAssigneeIds.value;
   const applied = appliedDraftAssigneeIds.value;
   if (selected.length !== applied.length || !selected.every((id) => applied.includes(id))) return;
@@ -380,15 +387,9 @@ function applyDefaultDraftAssignees() {
 }
 
 watch(
-  () =>
-    [
-      props.members,
-      props.membersState?.loading,
-      props.membersState?.error,
-      defaultDraftAssigneeIds.value,
-    ] as const,
-  ([members, loading, error]) => {
-    if (loading || error) return;
+  () => [props.members, draftMembersUnavailable.value, defaultDraftAssigneeIds.value] as const,
+  ([members, unavailable]) => {
+    if (unavailable) return;
     applyDefaultDraftAssignees();
     const known = new Set(members.map((member) => member.id));
     draftAssigneeIds.value = draftAssigneeIds.value.filter((id) => known.has(id));
