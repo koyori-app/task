@@ -13,7 +13,6 @@ const invitation: components['schemas']['ReceivedTenantInvitationResponse'] = {
   tenant_id: '22222222-2222-4222-8222-222222222222',
   tenant_name: 'プロダクト開発チーム',
   tenant_display_id: 'product-dev',
-  tenant_icon_url: '',
   tenant_icon_emoji: '🛠',
   invited_by: 'rei.tanaka',
   role: 'Member',

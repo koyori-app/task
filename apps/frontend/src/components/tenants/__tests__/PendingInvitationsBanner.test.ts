@@ -16,7 +16,6 @@ const invitation = {
   id: '11111111-1111-4111-8111-111111111111',
   tenant_name: '北極チーム',
   tenant_display_id: 'arctic',
-  tenant_icon_url: '',
   tenant_icon_emoji: '🧊',
   invited_by: 'sato',
   role: 'Admin',
@@ -69,10 +68,13 @@ describe('PendingInvitationsBanner', () => {
 
   it('招待を表示し、承諾すると参加先へ移動する', async () => {
     const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
-    const { wrapper, button, request } = await renderBanner();
+    const { wrapper, button, request } = await renderBanner([
+      { ...invitation, tenant_icon_url: 'https://example.com/tenant-icon.png' },
+    ]);
     expect(wrapper.text()).toContain('北極チーム に招待されています');
     expect(wrapper.text()).toContain('sato さんから · Admin');
     expect(wrapper.text()).toContain('🧊');
+    expect(wrapper.find('img').exists()).toBe(false);
     await button('参加する').trigger('click');
     await flushPromises();
     const req = request.mock.calls[1]![0];

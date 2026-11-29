@@ -1,8 +1,8 @@
-use crate::common::{TestApp, TestUser};
+use crate::common::{TestApp, TestUser, insert_tenant};
 use apalis::prelude::Data;
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
-use entity::{scopes::Scope, tenant_invitations, users};
+use entity::{scopes::Scope, tenant_invitations, tenants, users};
 use job::tenant_invitation_email::{TenantInvitationEmailJob, process};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
@@ -265,6 +265,15 @@ async fn recipient_lists_accepts_and_declines_invitations() {
     let recipient = register_as(&app, &unique_email()).await;
     let first = app.insert_tenant_project(owner.id).await;
     let second = app.insert_tenant_project(owner.id).await;
+    tenants::ActiveModel {
+        id: Set(first.tenant_id),
+        icon_url: Set("https://example.com/tenant-icon.png".into()),
+        icon_emoji: Set(Some("🧊".into())),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .unwrap();
     login(&mut app, &owner).await;
     let accepted = invite_ok(
         &app,
@@ -303,7 +312,8 @@ async fn recipient_lists_accepts_and_declines_invitations() {
     assert_eq!(list[1]["role"], "Admin");
     assert!(list[1]["tenant_name"].is_string());
     assert!(list[1]["tenant_display_id"].is_string());
-    assert!(list[1]["tenant_icon_url"].is_string());
+    assert!(list[1].get("tenant_icon_url").is_none());
+    assert_eq!(list[1]["tenant_icon_emoji"], "🧊");
     let inviter = users::Entity::find_by_id(owner.id)
         .one(&app.state.db)
         .await
@@ -336,6 +346,61 @@ async fn recipient_lists_accepts_and_declines_invitations() {
         .get_with_session(&invitations_path(second.tenant_id))
         .await;
     assert_eq!(list.json::<Value>().await.unwrap(), json!([]));
+}
+
+#[tokio::test]
+async fn recipient_lists_at_most_twenty_eligible_invitations() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let recipient = register_as(&app, &unique_email()).await;
+    login(&mut app, &owner).await;
+
+    let mut ids = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+        ids.push(invite_ok(&app, tenant_id, &recipient.email, "Member").await);
+    }
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let expired_id = invite_ok(&app, tenant_id, &recipient.email, "Member").await;
+    tenant_invitations::ActiveModel {
+        id: Set(expired_id),
+        expires_at: Set((Utc::now() - Duration::seconds(1)).into()),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .unwrap();
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    invite_ok(&app, tenant_id, &recipient.email, "Member").await;
+    let add_member = app
+        .post_json_with_session(
+            &format!("/v1/tenants/{tenant_id}/members"),
+            json!({ "user_id": recipient.id, "role": "Member" }),
+        )
+        .await;
+    assert_eq!(add_member.status(), StatusCode::CREATED);
+
+    login(&mut app, &recipient).await;
+    let list = app.get_with_session("/v1/invitations").await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list: Vec<Value> = list.json().await.unwrap();
+    assert_eq!(list.len(), 20);
+    for (invitation, id) in list.iter().zip(ids[1..].iter().rev()) {
+        assert_eq!(invitation["id"], id.to_string());
+    }
+
+    let newest = ids.last().unwrap();
+    assert_eq!(
+        app.delete_with_session(&format!("/v1/invitations/{newest}"))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT,
+    );
+    let list = app.get_with_session("/v1/invitations").await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list: Vec<Value> = list.json().await.unwrap();
+    assert_eq!(list.len(), 20);
+    assert_eq!(list[19]["id"], ids[0].to_string());
 }
 
 #[tokio::test]

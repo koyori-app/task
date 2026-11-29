@@ -101,7 +101,7 @@ async function decline() {
         <TenantIcon
           :tenant="{
             name: invitation.tenant_name,
-            icon_url: invitation.tenant_icon_url,
+            icon_url: '',
             icon_emoji: invitation.tenant_icon_emoji,
           }"
           :size="24"

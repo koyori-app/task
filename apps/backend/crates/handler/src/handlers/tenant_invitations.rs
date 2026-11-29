@@ -375,7 +375,7 @@ fn ensure_verified_recipient(user: &users::Model) -> Result<String, AppError> {
     tag = "Tenant Invitations",
     summary = "自分宛ての有効な招待を一覧する",
     responses(
-        (status = 200, description = "自分宛ての招待", body = [ReceivedTenantInvitationResponse]),
+        (status = 200, description = "自分宛ての招待（作成日時の降順で最大 20 件）", body = [ReceivedTenantInvitationResponse]),
         (status = 401, description = "ログインが必要です", body = ServerError),
         (status = 403, description = "メール確認済みのセッションが必要です", body = ServerError),
         (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),

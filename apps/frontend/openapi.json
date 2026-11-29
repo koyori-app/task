@@ -5552,7 +5552,7 @@
         "operationId": "list_my_invitations",
         "responses": {
           "200": {
-            "description": "自分宛ての招待",
+            "description": "自分宛ての招待（作成日時の降順で最大 20 件）",
             "content": {
               "application/json": {
                 "schema": {
@@ -32849,7 +32849,6 @@
           "tenant_id",
           "tenant_name",
           "tenant_display_id",
-          "tenant_icon_url",
           "role",
           "invited_by",
           "expires_at",
@@ -32879,9 +32878,6 @@
           },
           "tenant_icon_emoji": {
             "type": ["string", "null"]
-          },
-          "tenant_icon_url": {
-            "type": "string"
           },
           "tenant_id": {
             "type": "string",

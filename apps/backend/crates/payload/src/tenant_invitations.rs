@@ -76,7 +76,6 @@ pub struct ReceivedTenantInvitationResponse {
     pub tenant_id: Uuid,
     pub tenant_name: String,
     pub tenant_display_id: String,
-    pub tenant_icon_url: String,
     pub tenant_icon_emoji: Option<String>,
     pub role: TenantRole,
     pub invited_by: String,

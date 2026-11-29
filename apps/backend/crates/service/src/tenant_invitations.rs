@@ -5,14 +5,17 @@
 //! 配信済みのリンクを壊さない。再送・再招待で世代を上げたときだけ前のリンクが通らなくなる。
 //! 平文のトークンは DB にも apalis.jobs にも残らない。
 
-use std::{collections::HashMap, sync::LazyLock};
+use std::sync::LazyLock;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
-use sea_orm::prelude::{DateTimeWithTimeZone, Uuid};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::prelude::{DateTimeUtc, DateTimeWithTimeZone, Uuid};
+use sea_orm::{
+    ActiveEnum, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
+    QuerySelect, Statement,
+};
 use sha2::Sha256;
 
 use crate::notification_email::escape;
@@ -31,6 +34,7 @@ pub const SEND_COOLDOWN_SECS: u64 = 60;
 /// 宛先を変えながら送り続けてサービスの送信ドメインの評判を落とせないようにする。
 pub const HOURLY_SEND_LIMIT: u32 = 50;
 pub const DAILY_SEND_LIMIT: u32 = 200;
+const RECEIVED_INVITATIONS_LIMIT: i64 = 20;
 
 const KEY_COOLDOWN: &str = "tenant_invite:rl:";
 const KEY_QUOTA: &str = "tenant_invite:quota:";
@@ -79,73 +83,69 @@ pub fn is_expired(invitation: &tenant_invitations::Model) -> bool {
     invitation.expires_at <= Utc::now()
 }
 
+#[derive(FromQueryResult)]
+struct ReceivedInvitationRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    tenant_name: String,
+    tenant_display_id: String,
+    tenant_icon_emoji: Option<String>,
+    role: TenantRole,
+    invited_by: String,
+    expires_at: DateTimeUtc,
+    created_at: DateTimeUtc,
+}
+
 pub async fn list_received_invitations<C: ConnectionTrait>(
     db: &C,
     user_id: Uuid,
     email: &str,
 ) -> Result<Vec<ReceivedTenantInvitationResponse>, sea_orm::DbErr> {
-    let now: DateTimeWithTimeZone = Utc::now().into();
-    let invitations = tenant_invitations::Entity::find()
-        .filter(tenant_invitations::Column::Email.eq(crate::email::normalize_email(email)))
-        .filter(tenant_invitations::Column::ExpiresAt.gt(now))
-        .order_by_desc(tenant_invitations::Column::CreatedAt)
-        .order_by_desc(tenant_invitations::Column::Id)
-        .all(db)
-        .await?;
-    if invitations.is_empty() {
-        return Ok(Vec::new());
-    }
+    let rows = ReceivedInvitationRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"
+        SELECT i.id, i.tenant_id, t.name AS tenant_name, t.display_id AS tenant_display_id,
+               t.icon_emoji AS tenant_icon_emoji, i.role, u.username AS invited_by,
+               i.expires_at, i.created_at
+        FROM tenant_invitations i
+        JOIN tenants t ON t.id = i.tenant_id
+        JOIN users u ON u.id = i.invited_by
+        WHERE i.email = $1 AND i.expires_at > $2
+          AND t.owner_id <> $3
+          AND NOT EXISTS (
+              SELECT 1 FROM tenant_members m
+              WHERE m.tenant_id = i.tenant_id AND m.user_id = $3
+          )
+          AND (t.owner_id = i.invited_by OR EXISTS (
+              SELECT 1 FROM tenant_members m
+              WHERE m.tenant_id = i.tenant_id AND m.user_id = i.invited_by AND m.role = $4
+          ))
+        ORDER BY i.created_at DESC, i.id DESC
+        LIMIT $5
+        "#,
+        [
+            crate::email::normalize_email(email).into(),
+            Utc::now().into(),
+            user_id.into(),
+            TenantRole::Admin.to_value().into(),
+            RECEIVED_INVITATIONS_LIMIT.into(),
+        ],
+    ))
+    .all(db)
+    .await?;
 
-    let tenant_ids: Vec<_> = invitations.iter().map(|invite| invite.tenant_id).collect();
-    let inviter_ids: Vec<_> = invitations.iter().map(|invite| invite.invited_by).collect();
-    let tenants: HashMap<_, _> = tenants::Entity::find()
-        .filter(tenants::Column::Id.is_in(tenant_ids.iter().copied()))
-        .all(db)
-        .await?
+    Ok(rows
         .into_iter()
-        .map(|tenant| (tenant.id, tenant))
-        .collect();
-    let inviters: HashMap<_, _> = users::Entity::find()
-        .filter(users::Column::Id.is_in(inviter_ids.iter().copied()))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|inviter| (inviter.id, inviter.username))
-        .collect();
-    let members: HashMap<_, _> = tenant_members::Entity::find()
-        .filter(tenant_members::Column::TenantId.is_in(tenant_ids))
-        .filter(tenant_members::Column::UserId.is_in(inviter_ids.into_iter().chain([user_id])))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|member| ((member.tenant_id, member.user_id), member.role))
-        .collect();
-
-    Ok(invitations
-        .into_iter()
-        .filter_map(|invite| {
-            let tenant = tenants.get(&invite.tenant_id)?;
-            let inviter = inviters.get(&invite.invited_by)?;
-            if tenant.owner_id == user_id || members.contains_key(&(tenant.id, user_id)) {
-                return None;
-            }
-            if tenant.owner_id != invite.invited_by
-                && members.get(&(tenant.id, invite.invited_by)) != Some(&TenantRole::Admin)
-            {
-                return None;
-            }
-            Some(ReceivedTenantInvitationResponse {
-                id: invite.id,
-                tenant_id: tenant.id,
-                tenant_name: tenant.name.clone(),
-                tenant_display_id: tenant.display_id.clone(),
-                tenant_icon_url: tenant.icon_url.clone(),
-                tenant_icon_emoji: tenant.icon_emoji.clone(),
-                role: invite.role,
-                invited_by: inviter.clone(),
-                expires_at: invite.expires_at.into(),
-                created_at: invite.created_at.into(),
-            })
+        .map(|row| ReceivedTenantInvitationResponse {
+            id: row.id,
+            tenant_id: row.tenant_id,
+            tenant_name: row.tenant_name,
+            tenant_display_id: row.tenant_display_id,
+            tenant_icon_emoji: row.tenant_icon_emoji,
+            role: row.role,
+            invited_by: row.invited_by,
+            expires_at: row.expires_at,
+            created_at: row.created_at,
         })
         .collect())
 }
