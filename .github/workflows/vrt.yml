@@ -175,6 +175,6 @@ jobs:
             echo '| --- | --- |'
             for name in OPTIMIZATION_STATUS FALLBACK_REASON SELECTED_STORIES CAPTURED_STORIES REUSED_STORIES TOTAL_STORIES; do
               key="$(echo "$name" | tr 'A-Z_' 'a-z-')"
-              printf '| `%s` | %s |\n' "$key" "${!name:--}"
+              printf "| \`%s\` | %s |\n" "$key" "${!name:--}"
             done
           } >> "$GITHUB_STEP_SUMMARY"
