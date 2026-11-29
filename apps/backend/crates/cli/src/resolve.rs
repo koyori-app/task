@@ -49,7 +49,11 @@ pub fn parse_task_ref(value: &str) -> Result<TaskRef> {
 }
 
 pub async fn list_projects(api: &ApiClient) -> Result<Vec<ProjectResponse>> {
-    api.get(&["v1", "tenants", api.tenant_id(), "projects"], &[])
+    list_projects_in_tenant(api, api.tenant_id()).await
+}
+
+async fn list_projects_in_tenant(api: &ApiClient, tenant_id: &str) -> Result<Vec<ProjectResponse>> {
+    api.get(&["v1", "tenants", tenant_id, "projects"], &[])
         .await
 }
 
@@ -73,11 +77,19 @@ pub async fn resolve_project(api: &ApiClient, key_or_id: &str) -> Result<Project
             ),
         });
     }
-    list_projects(api)
+    resolve_project_key(api, api.tenant_id(), key_or_id).await
+}
+
+pub(crate) async fn resolve_project_key(
+    api: &ApiClient,
+    tenant_id: &str,
+    key: &str,
+) -> Result<ProjectResponse> {
+    list_projects_in_tenant(api, tenant_id)
         .await?
         .into_iter()
-        .find(|project| project.key.eq_ignore_ascii_case(key_or_id))
-        .ok_or_else(|| CliError::not_found(format!("Project not found: {key_or_id}")))
+        .find(|project| project.key.eq_ignore_ascii_case(key))
+        .ok_or_else(|| CliError::not_found(format!("Project not found: {key}")))
 }
 
 pub async fn list_statuses(

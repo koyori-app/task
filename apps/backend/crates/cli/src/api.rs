@@ -70,19 +70,9 @@ impl ApiClient {
                 return Ok(self);
             }
             let name = self.tenant_id.clone();
-            let tenants = self.list_tenants().await.map_err(|mut err| {
-                if err.exit_code == 4 {
-                    // 403 は束縛の食い違いではなく、名前を引く権限が無いこと。
-                    // `http_error` が付ける「tenant_id is set by …」の案内は原因が違う
-                    err.message = format!(
-                        "Cannot look up the tenant \"{name}\" by name: the token needs the read:tenant scope. Use the tenant UUID instead."
-                    );
-                }
-                err
-            })?;
-            let picked = pick_tenant(&tenants, &name)?;
+            let picked = self.lookup_tenant(&name).await?;
             self.tenant_id = picked.id.to_string();
-            self.tenant_slug = Some(picked.display_id.clone());
+            self.tenant_slug = Some(picked.display_id);
             return Ok(self);
         }
         let identity: PersonalTokenTenants =
@@ -116,6 +106,25 @@ impl ApiClient {
             }
         };
         Ok(self)
+    }
+
+    pub(crate) async fn resolve_tenant_arg(&self, tenant: &str) -> Result<String> {
+        if crate::resolve::is_uuid(tenant) {
+            return Ok(tenant.to_string());
+        }
+        Ok(self.lookup_tenant(tenant).await?.id.to_string())
+    }
+
+    async fn lookup_tenant(&self, name: &str) -> Result<TenantRef> {
+        let tenants = self.list_tenants().await.map_err(|mut err| {
+            if err.exit_code == 4 {
+                err.message = format!(
+                    "Cannot look up the tenant \"{name}\" by name: the token needs the read:tenant scope. Use the tenant UUID instead."
+                );
+            }
+            err
+        })?;
+        pick_tenant(&tenants, name).cloned()
     }
 
     /// トークンが特定のプロジェクトに限られていると分かっているか（`resolve_tenant` が `/me` を読んだときだけ）。

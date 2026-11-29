@@ -9,6 +9,8 @@
 （直せるのはその指摘のラウンドの作成者だけで、`open` の間だけ。重大度は直せない）。
 コマンドの仕様は `docs/dev/features/review-findings/index.md` の「CLI」が正。
 
+`task review pull-requests --state open,unknown --unresolved` は、トークンが読めるテナントを横断してレビュー済み PR を一覧にする。テナント・プロジェクトを絞るときは `--tenant`・`--project` を明示する。`--project` にキーを渡す場合は対象テナントと `read:project` が必要で、テナントを名前で渡す場合は `read:tenant` が必要になる。未解決の指摘がない PR は `--unresolved=false` で絞れる。ページの指定には `--limit`・`--page` を使う。
+
 ## 導入
 
 `v*` タグを push すると GitHub Release にバイナリが添付される

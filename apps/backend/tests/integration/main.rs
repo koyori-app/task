@@ -10,6 +10,7 @@ mod apalis_supervise_integration;
 mod auth_2fa_integration;
 mod auth_deps_compat_integration;
 mod avatar_upload_integration;
+mod cross_tenant_reviews_integration;
 mod custom_fields_integration;
 mod dashboard_integration;
 mod deadline_soon_integration;

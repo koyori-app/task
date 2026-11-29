@@ -6,9 +6,9 @@ use entity::tenant_members::{self, TenantRole};
 // 所属・公開範囲の問い合わせは service::access の実装を再公開する（同一実装の重複を作らない）。
 // 操作認可の `require_*` はこのモジュールに置く。
 pub use service::access::{
-    explicit_member_project_ids, guest_tenant_ids, is_project_member,
-    is_shared_project_explicit_member, is_tenant_member, project_is_open_or_member,
-    require_project_access, visible_project_ids,
+    accessible_projects_across_tenants, explicit_member_project_ids, guest_tenant_ids,
+    is_project_member, is_shared_project_explicit_member, is_tenant_member,
+    project_is_open_or_member, require_project_access, visible_project_ids,
 };
 pub use service::drive::is_tenant_owner;
 

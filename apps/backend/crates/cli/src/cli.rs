@@ -17,6 +17,12 @@ macro_rules! sprint_status_hint {
     };
 }
 
+macro_rules! reviewed_pr_state_hint {
+    () => {
+        "open, closed, merged, unknown"
+    };
+}
+
 #[derive(Debug, Parser)]
 // 版はビルド時に決まる（`build.rs`。タグからのリリースではタグの版になる）
 #[command(name = "task", version = env!("TASK_CLI_VERSION"), about = "Task management CLI")]
@@ -695,6 +701,29 @@ pub enum ReviewCommand {
         #[arg(long = "from-repo", value_name = "owner/name")]
         from_repo: Option<String>,
     },
+    /// List reviewed pull requests across the tenants this token can access
+    PullRequests {
+        /// Filter by tenant name or UUID
+        #[arg(long)]
+        tenant: Option<String>,
+        /// Filter by project key or UUID (ignores project in .koyori-task.yaml)
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, help = concat!("Filter by comma-separated PR states (", reviewed_pr_state_hint!(), ")"))]
+        state: Option<String>,
+        /// Filter by whether the PR has unresolved findings
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
+        unresolved: Option<bool>,
+        /// Filter by PR author handle
+        #[arg(long)]
+        author: Option<String>,
+        /// Results per page (1–200)
+        #[arg(long, default_value_t = 50)]
+        limit: u64,
+        /// Page number (starting at 1)
+        #[arg(long, default_value_t = 1)]
+        page: u64,
+    },
     /// List findings for a PR
     List {
         /// Project key or UUID (default: `project` in .koyori-task.yaml)
@@ -806,6 +835,12 @@ mod tests {
 
         assert_eq!(priority_hint!(), TaskPriority::values().join(", "));
         assert_eq!(sprint_status_hint!(), SprintStatus::values().join(", "));
+        assert_eq!(
+            reviewed_pr_state_hint!(),
+            payload::reviews::ReviewedPrState::ALL
+                .map(|state| state.as_str())
+                .join(", ")
+        );
     }
 
     #[test]

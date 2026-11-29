@@ -332,7 +332,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 
 ## API
 
-パスは既存規約どおりテナント・プロジェクト配下に置く。
+個別の PR や指摘の操作はテナント・プロジェクト配下に置く。テナント横断の一覧は利用者自身のパスに置く。
 
 | メソッド | パス | 動作 |
 |---|---|---|
@@ -341,6 +341,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 | GET | `/v1/tenants/{t}/projects/{p}/reviews?pr=618` | ラウンドの一覧。指摘の件数つき |
 | GET | `/v1/tenants/{t}/projects/{p}/reviews/{id}` | ラウンドの詳細。指摘を含み、各指摘に `available_actions` |
 | GET | `/v1/tenants/{t}/projects/{p}/reviews/pull-requests` | レビューのある PR の一覧。画面の PR 一覧が使う |
+| GET | `/v1/users/me/reviews/pull-requests` | 利用者が読めるレビュー済み PR の横断一覧 |
 | GET | `/v1/tenants/{t}/projects/{p}/reviews/summary?pr=618` | PR 単位の集計。重大度 × 状態の件数、ラウンド数、最新ラウンドの `head_sha`、集計対象のリポジトリ、オーナー代行での棄却件数、「マージ可否」、表示用の判定 `gate` |
 | GET | `/v1/tenants/{t}/projects/{p}/review-findings?pr=618&state=&severity=` | PR の指摘一覧。状態・重大度で絞り込み、各指摘に `available_actions`。CLI の `review list` と UI の一覧が使う |
 | PATCH | `/v1/tenants/{t}/projects/{p}/review-findings/{id}` | 状態遷移（`state` と任意のコメント）。応答の指摘にも遷移後の `available_actions` |
@@ -349,7 +350,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 PR 単位の読み取りの規則は次のとおりである。
 
 - ラウンド一覧・集計・指摘一覧は共通して `pr` と、任意の `repo=owner/name` を受ける。`repo` の空文字は連携を張る前のラウンドを指し、形式が違えば 400 を返す
-- `/reviews/pull-requests` はクエリを取らず、現在の連携先だけを見る
+- プロジェクト配下の `/reviews/pull-requests` はクエリを取らず、現在の連携先だけを見る
 - 読み取りは既定で現在の連携先のラウンドだけを見る。過去の連携先や連携前のラウンドは `repo` で明示して読む
 - 絞り込みクエリに未知の値が混ざっていたら 400 を返す
 
@@ -359,6 +360,15 @@ PR 単位の読み取りの規則は次のとおりである。
 - ラウンド数とホスト上の PR の状態 `state`（`open` / `closed` / `merged` / `unknown`）を持つ
 - `repository` は集計対象のリポジトリ（`owner/name`）で、GitHub 連携が無ければ null である
 - PR 行（`forge_pull_requests`）から `state`・`merged_at`・`merge_effects_processed_at`・`pull_request_id`・`host`・`html_url` を返す。PR 行とは自然キー `(project_id, repo_owner, repo_name, pr_number)` で結ぶ。PR 行が無ければ `state = unknown`、他は null である。`html_url` は、ラウンドの起票で用意した PR 行が webhook を受けるまでも null である
+
+### テナント横断の PR 一覧
+
+`GET /v1/users/me/reviews/pull-requests` は各プロジェクトの現在の連携先を集計し、`pull_requests` と絞り込み後の全件数 `total` を返す。各行にはテナントの `id`・`display_id`・`name`、プロジェクトの `id`・`key`・`name`、および最新ラウンドの `latest_head_sha` を添える。引き継ぎの写しだけの PR は、ラウンド数が 0、`last_reviewed_at` と `latest_head_sha` が null になる。指摘の本文を取得するには、応答のテナント ID・プロジェクト ID と PR 番号で指摘一覧を呼ぶ。
+
+- `tenant_id` と `project_id` は UUID で指定する。アクセスできない UUID や存在しない UUID を指定すると空の一覧が返る
+- `state` はカンマ区切りの PR 状態、`unresolved` は未解決の指摘の有無、`author` は PR 作成者のハンドルで絞る。作成者は前後の空白を除き、ASCII の大文字小文字を区別しない
+- 最新レビュー日時の降順（日時なしは末尾）、テナントの表示 ID とプロジェクトキーの昇順、PR 番号の降順に並べる。`offset` の既定は 0、`limit` の既定は 50 で、1〜200 に丸める
+- CLI は `task review pull-requests`、MCP は `list_reviewed_pull_requests` を使う。テナントやプロジェクトを省略すると、トークンで読める範囲を横断する
 
 起票と遷移の規則は次のとおりである。
 
@@ -390,6 +400,7 @@ PR 単位の読み取りの規則は次のとおりである。
 | 操作 | 誰が | スコープ |
 |---|---|---|
 | 閲覧 | プロジェクトに入れる人全員 | `read:review` |
+| テナント横断一覧 | プロジェクト単位の閲覧と同じ。所属と 2FA をリクエストごとに確認する | `read:review` |
 | 起票・状態遷移 | [状態遷移](#状態遷移)の主体の規則に従う | `write:review` |
 | 内容の直し | その指摘を含むラウンドの作成者。`open` の間だけ | `write:review` |
 | 引き継ぎ | プロジェクトに入れる人全員。引き継いだ人は写しの指摘の `rejected` / `verified` の権限を得ない | `write:review` |

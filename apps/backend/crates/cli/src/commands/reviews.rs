@@ -11,8 +11,8 @@ use std::process::Stdio;
 use entity::review_findings::{FindingSeverity, FindingState};
 use payload::reviews::{
     CarryOverReviewRequest, CarryOverReviewResponse, CreateFindingInput, CreateReviewRequest,
-    FindingResponse, ReviewDetailResponse, ReviewResponse, ReviewSummaryResponse,
-    UpdateFindingContentRequest, UpdateFindingStateRequest,
+    CrossTenantReviewedPullRequestsResponse, FindingResponse, ReviewDetailResponse, ReviewResponse,
+    ReviewSummaryResponse, ReviewedPrState, UpdateFindingContentRequest, UpdateFindingStateRequest,
 };
 use sea_orm::Iterable;
 use serde::Serialize;
@@ -21,14 +21,105 @@ use validator::{Validate, ValidationError, ValidationErrors, ValidationErrorsKin
 
 use crate::Context;
 use crate::cli::ReviewCommand;
+use crate::commands::tasks::{check_limit, offset_for, page_summary};
 use crate::error::{CliError, Result};
 use crate::output::{OutputOptions, print};
-use crate::resolve::resolve_project;
+use crate::resolve::{is_uuid, resolve_project, resolve_project_key};
 use crate::text_input::resolve_body;
 
 /// 実行後に呼び出し側へ返す終了コード。ゲートは通してよい理由が揃わなければ 1 で終わる。
 pub async fn run(context: &Context, command: ReviewCommand, output: OutputOptions) -> Result<i32> {
     match command {
+        ReviewCommand::PullRequests {
+            tenant,
+            project,
+            state,
+            unresolved,
+            author,
+            limit,
+            page,
+        } => {
+            let state = validate_csv(state.as_deref(), &ReviewedPrState::ALL, "state")?;
+            let limit = check_limit(limit, 200)?;
+            let offset = offset_for(page, limit)?;
+            let (api, tenant_id, project_id) = match (tenant, project) {
+                (None, Some(key)) if !is_uuid(&key) => {
+                    let api = context.connect().await?;
+                    let project = resolve_project(&api, &key).await?;
+                    let tenant_id = api.tenant_id().to_owned();
+                    (api, Some(tenant_id), Some(project.id.to_string()))
+                }
+                (tenant, project) => {
+                    let api = context.connect_token_only()?;
+                    let tenant_id = match tenant {
+                        Some(tenant) => Some(api.resolve_tenant_arg(&tenant).await?),
+                        None => None,
+                    };
+                    let project_id = match (&tenant_id, project) {
+                        (Some(tenant_id), Some(key)) if !is_uuid(&key) => Some(
+                            resolve_project_key(&api, tenant_id, &key)
+                                .await?
+                                .id
+                                .to_string(),
+                        ),
+                        (_, project) => project,
+                    };
+                    (api, tenant_id, project_id)
+                }
+            };
+            let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+            query.extend(
+                [
+                    ("tenant_id", tenant_id),
+                    ("project_id", project_id),
+                    ("state", state),
+                    ("unresolved", unresolved.map(|value| value.to_string())),
+                    ("author", author),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, value?))),
+            );
+            let response: CrossTenantReviewedPullRequestsResponse = api
+                .get(&["v1", "users", "me", "reviews", "pull-requests"], &query)
+                .await?;
+            if output.json {
+                print(&response, output);
+            } else {
+                let shown = response.pull_requests.len();
+                for row in response.pull_requests {
+                    let pr = row.pull_request;
+                    let rounds = if pr.rounds == 0 {
+                        "-".to_string()
+                    } else {
+                        format!("R{}", pr.rounds)
+                    };
+                    let title = pr
+                        .pr_title
+                        .unwrap_or_default()
+                        .replace(['\r', '\n', '\t'], " ");
+                    println!(
+                        "{}/{}\tPR #{}\t{}\t{rounds}\tunresolved={}\tblocking={}\tfixed={}\t{}\t{title}",
+                        row.tenant.display_id,
+                        row.project.key,
+                        pr.pr_number,
+                        pr.state,
+                        pr.unresolved,
+                        pr.blocking,
+                        pr.unresolved_fixed,
+                        pr.repository.as_deref().unwrap_or("-"),
+                    );
+                }
+                println!(
+                    "{}",
+                    page_summary(
+                        shown,
+                        response.total,
+                        page,
+                        offset.saturating_add(shown as u64) < response.total
+                    )
+                );
+            }
+        }
         ReviewCommand::Submit { file, project, pr } => {
             let pr = pr.as_deref().map(parse_pr_number).transpose()?;
             let payload = parse_submit_payload(&read_json_input(&file)?, pr)?;
@@ -766,6 +857,12 @@ impl Spelled for FindingSeverity {
 }
 
 impl Spelled for FindingState {
+    fn spelling(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl Spelled for ReviewedPrState {
     fn spelling(&self) -> &'static str {
         self.as_str()
     }

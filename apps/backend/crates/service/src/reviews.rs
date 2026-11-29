@@ -9,6 +9,8 @@
 // - 拒否系: `rejected` の主体はその指摘を出した本人に限る
 // - 遷移表と重大度制約、`gate` の判定順
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult,
@@ -1420,13 +1422,75 @@ pub async fn reviewed_pull_requests<C: ConnectionTrait>(
         .order_by_asc(reviews::Column::Round)
         .all(db)
         .await?;
+    let repos = HashMap::from([(project_id, repo.clone())]);
+    let mut out: Vec<_> = aggregate_reviewed_pull_requests(db, &repos, rounds)
+        .await?
+        .into_iter()
+        .map(|row| row.pull_request)
+        .collect();
+    // 新しくレビューされた PR を上に
+    out.sort_by_key(|pr| std::cmp::Reverse(pr.last_reviewed_at));
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectReviewedPullRequest {
+    pub project_id: Uuid,
+    pub latest_head_sha: Option<String>,
+    pub pull_request: ReviewedPullRequest,
+}
+
+/// 指定プロジェクトの現在の連携先だけを、プロジェクト数に依らない往復で集計する。
+pub async fn reviewed_pull_requests_for_projects<C: ConnectionTrait>(
+    db: &C,
+    project_ids: &[Uuid],
+) -> Result<Vec<ProjectReviewedPullRequest>, sea_orm::DbErr> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let integrations: HashMap<_, _> = github_integrations::Entity::find()
+        .filter(Expr::cust_with_values(
+            "project_id = ANY($1)",
+            [project_ids.to_vec()],
+        ))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| (row.project_id, row))
+        .collect();
+    let repos: HashMap<_, _> = project_ids
+        .iter()
+        .map(|id| (*id, RepoRef::from_integration(integrations.get(id))))
+        .collect();
+    let mut rounds = reviews::Entity::find()
+        .filter(Expr::cust_with_values(
+            "project_id = ANY($1)",
+            [project_ids.to_vec()],
+        ))
+        .order_by_asc(reviews::Column::ProjectId)
+        .order_by_asc(reviews::Column::PrNumber)
+        .order_by_asc(reviews::Column::Round)
+        .all(db)
+        .await?;
+    rounds.retain(|round| {
+        let repo = &repos[&round.project_id];
+        round.repo_owner == repo.owner && round.repo_name == repo.name
+    });
+    aggregate_reviewed_pull_requests(db, &repos, rounds).await
+}
+
+async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
+    db: &C,
+    repos: &HashMap<Uuid, RepoRef>,
+    rounds: Vec<reviews::Model>,
+) -> Result<Vec<ProjectReviewedPullRequest>, sea_orm::DbErr> {
     if rounds.is_empty() {
         return Ok(Vec::new());
     }
 
     let review_ids: Vec<Uuid> = rounds.iter().map(|r| r.id).collect();
     let findings: Vec<(Uuid, FindingSeverity, FindingState)> = review_findings::Entity::find()
-        .filter(review_findings::Column::ReviewId.is_in(review_ids))
+        .filter(Expr::cust_with_values("review_id = ANY($1)", [review_ids]))
         .select_only()
         .column(review_findings::Column::ReviewId)
         .column(review_findings::Column::Severity)
@@ -1435,55 +1499,65 @@ pub async fn reviewed_pull_requests<C: ConnectionTrait>(
         .all(db)
         .await?;
 
-    let pr_of_review: std::collections::HashMap<Uuid, i32> =
-        rounds.iter().map(|r| (r.id, r.pr_number)).collect();
+    let pr_of_review: HashMap<_, _> = rounds
+        .iter()
+        .map(|r| (r.id, (r.project_id, r.pr_number)))
+        .collect();
 
-    let repository = repo
-        .is_linked()
-        .then(|| format!("{}/{}", repo.owner, repo.name));
-    let mut by_pr: std::collections::BTreeMap<i32, ReviewedPullRequest> =
-        std::collections::BTreeMap::new();
-    for round in &rounds {
-        let entry = by_pr
-            .entry(round.pr_number)
-            .or_insert_with(|| ReviewedPullRequest {
-                pr_number: round.pr_number,
-                rounds: 0,
-                pr_title: None,
-                pr_author: None,
-                unresolved: 0,
-                blocking: 0,
-                blocking_fixed: 0,
-                unresolved_fixed: 0,
-                repository: repository.clone(),
-                host: None,
-                html_url: None,
-                last_reviewed_at: None,
-                state: "unknown".into(),
-                merged_at: None,
-                merge_effects_processed_at: None,
-                pull_request_id: None,
+    let mut by_pr = BTreeMap::new();
+    for round in rounds {
+        let row = by_pr
+            .entry((round.project_id, round.pr_number))
+            .or_insert_with(|| {
+                let repo = &repos[&round.project_id];
+                ProjectReviewedPullRequest {
+                    project_id: round.project_id,
+                    latest_head_sha: None,
+                    pull_request: ReviewedPullRequest {
+                        pr_number: round.pr_number,
+                        rounds: 0,
+                        pr_title: None,
+                        pr_author: None,
+                        unresolved: 0,
+                        blocking: 0,
+                        blocking_fixed: 0,
+                        unresolved_fixed: 0,
+                        repository: repo
+                            .is_linked()
+                            .then(|| format!("{}/{}", repo.owner, repo.name)),
+                        host: None,
+                        html_url: None,
+                        last_reviewed_at: None,
+                        state: "unknown".into(),
+                        merged_at: None,
+                        merge_effects_processed_at: None,
+                        pull_request_id: None,
+                    },
+                }
             });
+        let entry = &mut row.pull_request;
         // ラウンドは round 昇順なので、最後に見たものが最新
         if round.carried_by.is_none() {
             entry.rounds = round.round;
             entry.last_reviewed_at = Some(round.created_at.with_timezone(&chrono::Utc));
+            row.latest_head_sha = Some(round.head_sha);
         }
         if round.pr_title.is_some() {
-            entry.pr_title = round.pr_title.clone();
+            entry.pr_title = round.pr_title;
         }
         if round.pr_author.is_some() {
-            entry.pr_author = round.pr_author.clone();
+            entry.pr_author = round.pr_author;
         }
     }
 
     for (review_id, severity, state) in findings {
-        let Some(pr_number) = pr_of_review.get(&review_id) else {
+        let Some(row) = pr_of_review
+            .get(&review_id)
+            .and_then(|key| by_pr.get_mut(key))
+        else {
             continue;
         };
-        let Some(entry) = by_pr.get_mut(pr_number) else {
-            continue;
-        };
+        let entry = &mut row.pull_request;
         if state.counts_as_unresolved() {
             entry.unresolved += 1;
             if state == FindingState::Fixed {
@@ -1499,15 +1573,26 @@ pub async fn reviewed_pull_requests<C: ConnectionTrait>(
     }
 
     // PR 行とは自然キーで結ぶ。shortcut: host を見ていない（PR 行は GitHub のみ）。GitLab 対応時に host も含める
+    let project_ids: HashSet<_> = by_pr.keys().map(|(project_id, _)| *project_id).collect();
+    let pr_numbers: HashSet<_> = by_pr.keys().map(|(_, number)| *number).collect();
     let pull_requests = forge_pull_requests::Entity::find()
-        .filter(forge_pull_requests::Column::ProjectId.eq(project_id))
-        .filter(forge_pull_requests::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(forge_pull_requests::Column::RepoName.eq(repo.name.clone()))
-        .filter(forge_pull_requests::Column::Number.is_in(by_pr.keys().copied()))
+        .filter(Expr::cust_with_values(
+            "project_id = ANY($1)",
+            [project_ids.into_iter().collect::<Vec<_>>()],
+        ))
+        .filter(Expr::cust_with_values(
+            "number = ANY($1)",
+            [pr_numbers.into_iter().collect::<Vec<_>>()],
+        ))
         .all(db)
         .await?;
     for row in pull_requests {
-        if let Some(entry) = by_pr.get_mut(&row.number) {
+        let repo = &repos[&row.project_id];
+        if row.repo_owner == repo.owner
+            && row.repo_name == repo.name
+            && let Some(aggregate) = by_pr.get_mut(&(row.project_id, row.number))
+        {
+            let entry = &mut aggregate.pull_request;
             entry.state = row.state;
             entry.host = Some(row.host);
             // レビューの起票で作った行は、webhook が届くまで URL が空
@@ -1520,10 +1605,7 @@ pub async fn reviewed_pull_requests<C: ConnectionTrait>(
         }
     }
 
-    let mut out: Vec<ReviewedPullRequest> = by_pr.into_values().collect();
-    // 新しくレビューされた PR を上に
-    out.sort_by_key(|pr| std::cmp::Reverse(pr.last_reviewed_at));
-    Ok(out)
+    Ok(by_pr.into_values().collect())
 }
 
 /// ラウンドを作る PR の行を `state = unknown` で用意する（docs/dev/features/tasks/github-tasks/index.md の「CLI との合流」）。

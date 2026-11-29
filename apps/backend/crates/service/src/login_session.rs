@@ -9,7 +9,8 @@ use axum_session_redispool::SessionRedisPool;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter,
+    QuerySelect, RelationTrait,
 };
 
 use common::error::AppError;
@@ -18,7 +19,7 @@ use payload::auth_2fa::Login2faResponse;
 
 use crate::auth::AuthError;
 
-async fn user_has_active_2fa(db: &DatabaseConnection, user_id: Uuid) -> Result<bool, AuthError> {
+async fn user_has_active_2fa<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<bool, AuthError> {
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -35,7 +36,10 @@ async fn user_has_active_2fa(db: &DatabaseConnection, user_id: Uuid) -> Result<b
 /// テナントの 2FA 強制（`require_2fa`）を満たすか。TOTP が有効か、パスキーを登録済みなら満たす
 /// （パスキー自体が MFA。docs/dev/features/auth/2fa.md の「テナントの強制」）。
 /// テナントの所属判定と強制の有効化で使うので、handler の `AppError` で返す。
-pub async fn user_satisfies_2fa(db: &DatabaseConnection, user_id: Uuid) -> Result<bool, AppError> {
+pub async fn user_satisfies_2fa<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
     if user_has_active_2fa(db, user_id)
         .await
         .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?
