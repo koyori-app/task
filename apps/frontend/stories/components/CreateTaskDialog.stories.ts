@@ -137,8 +137,8 @@ async function fillAll(canvas: Canvas, user: User) {
   await user.click(titleInput);
 
   await user.click(canvas.getByRole('button', { name: /^ラベル/ }));
-  await user.click(await canvas.findByRole('menuitemcheckbox', { name: 'bug' }));
-  await user.click(await canvas.findByRole('menuitemcheckbox', { name: 'feature' }));
+  await user.click(await canvas.findByRole('option', { name: 'bug' }));
+  await user.click(await canvas.findByRole('option', { name: 'feature' }));
   await user.click(titleInput);
 
   await pickDate(user, canvas, 'plannedStartOn', '2026-07-13');
@@ -360,6 +360,40 @@ export const PriorityMenuOpen: Story = {
     // 高の色（PRIORITY_CONFIG の --priority-high）。配色で替わる変数のまま style に載る
     const flag = high.querySelector<SVGElement>('svg[aria-hidden="true"]');
     await expect(flag?.style.color).toBe('var(--priority-high)');
+  },
+};
+
+const labelImageUrl =
+  'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 fill=%22%232563eb%22/%3E%3Cpath d=%22M8 3v10M3 8h10%22 stroke=%22white%22 stroke-width=%222%22/%3E%3C/svg%3E';
+
+/** ラベルの一覧を開いたまま、画像・絵文字・色の丸と選択状態を表示する */
+export const LabelMenuOpen: Story = {
+  args: {
+    labels: [
+      { ...labels[0], icon_emoji: '🐛' },
+      { ...labels[1], icon_url: labelImageUrl },
+      { ...labels[1], id: 'label-docs', name: 'docs', color: '#64748b' },
+    ],
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await user.click(await canvas.findByRole('button', { name: 'ラベル' }));
+    const search = await canvas.findByLabelText('ラベルを検索');
+    await user.type(search, 'bug');
+    await expect(canvas.queryByRole('option', { name: 'feature' })).toBeNull();
+    const bug = await canvas.findByRole('option', { name: 'bug' });
+    await expect(bug).toHaveTextContent('🐛');
+    await user.clear(search);
+    await user.click(await canvas.findByRole('option', { name: 'bug' }));
+    await expect(canvas.getByRole('option', { name: 'bug' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    const image = canvas.getByRole('option', { name: 'feature' }).querySelector('img');
+    await expect(image).toHaveAttribute('src', labelImageUrl);
+    const docs = canvas.getByRole('option', { name: 'docs' });
+    await expect(docs.querySelectorAll('[style*="background-color"]')).toHaveLength(1);
   },
 };
 

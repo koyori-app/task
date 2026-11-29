@@ -23,10 +23,9 @@ import {
   Checkbox,
   ConfirmDialog,
   Dialog,
-  Dropdown,
   Picker,
   Spinner,
-  type DropdownItem,
+  type PickerItem,
 } from '@koyori-app/ui-vue';
 import UserSelector from '@/components/users/UserSelector.vue';
 import LabelMark from '@/components/tasks/LabelMark.vue';
@@ -220,12 +219,11 @@ const selectedTaskType = computed(() =>
 const selectedLabels = computed(() =>
   (props.labels ?? []).filter((label) => selectedLabelIds.value.includes(label.id)),
 );
-const labelItems = computed<DropdownItem[]>(() =>
+const labelItems = computed<PickerItem[]>(() =>
   (props.labels ?? []).map((label) => ({
     value: label.id,
     label: label.name,
-    kind: 'checkbox',
-    checked: selectedLabelIds.value.includes(label.id),
+    icon: label,
   })),
 );
 // 候補で自分を先頭に置く。pinia の無い所（試験）でも組めるよう、在る時だけ引く。
@@ -423,12 +421,6 @@ function closeDialog() {
   // resetForm は冪等なので watch と二重に走っても問題ない
   resetForm();
   emit('update:open', false);
-}
-
-function toggleLabel(labelId: string) {
-  selectedLabelIds.value = selectedLabelIds.value.includes(labelId)
-    ? selectedLabelIds.value.filter((id) => id !== labelId)
-    : [...selectedLabelIds.value, labelId];
 }
 
 function resetForm() {
@@ -639,7 +631,7 @@ async function submit(event: SubmitEvent) {
         <!--
           チップ列は本文の外（スクロールしない位置）に置く。説明が長くてもチップが隠れず、DOM も 1 本で済む。
           狭い画面は 1 行で横にスクロールさせ、右端をフェードで示す（最後のチップが隠れたままにならないよう右を空ける）。
-          横スクロールの器で一覧が切れないよう、Picker / Dropdown / UserSelector は top-layer で出す
+          横スクロールの器で一覧が切れないよう、Picker / UserSelector は top-layer で出す
         -->
         <div
           class="relative shrink-0 max-md:border-t max-md:after:pointer-events-none max-md:after:absolute max-md:after:inset-y-0 max-md:after:right-0 max-md:after:w-10 max-md:after:bg-linear-to-r max-md:after:from-transparent max-md:after:to-(--koyori-color-surface-raised)"
@@ -824,15 +816,25 @@ async function submit(event: SubmitEvent) {
                   @click="emit('retryLabels')"
                 />
               </div>
-              <Dropdown
+              <Picker
                 v-else
                 top-layer
+                label="ラベル"
                 :icon="null"
-                :label="`ラベル ${selectedLabels.map((label) => label.name).join(' ')}`.trim()"
+                selection-mode="multiple"
+                search-label="ラベルを検索"
+                search-placeholder="ラベルを検索"
+                no-results-message="一致するラベルがありません"
                 :items="labelItems"
-                :on-select="toggleLabel"
+                :selected-values="selectedLabelIds"
+                :on-selection-change="(values: string[]) => (selectedLabelIds = values)"
                 :class="chipTrigger(!selectedLabels.length)"
               >
+                <template #item-icon="{ item }">
+                  <span class="inline-flex size-4 items-center justify-center">
+                    <LabelMark :label="item.icon" />
+                  </span>
+                </template>
                 <template #trigger>
                   <span id="task-labels-value" class="flex items-center gap-1.5">
                     <template v-if="selectedLabels.length">
@@ -852,7 +854,7 @@ async function submit(event: SubmitEvent) {
                     </template>
                   </span>
                 </template>
-              </Dropdown>
+              </Picker>
             </div>
 
             <!--
