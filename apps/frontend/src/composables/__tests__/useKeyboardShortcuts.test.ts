@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, h } from 'vue';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
+import SidebarUserPanel from '@/components/sidebar/SidebarUserPanel.vue';
 import { useKeyboardShortcuts } from '../useKeyboardShortcuts';
 
 enableAutoUnmount(afterEach);
@@ -97,6 +98,73 @@ describe('useKeyboardShortcuts', () => {
     dialog.remove();
     press();
     expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it('role="dialog" の hidden の切り替えに合わせて発火を切り替える', () => {
+    const { handler } = setup();
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    dialog.hidden = true;
+    document.body.append(dialog);
+
+    press();
+    expect(handler).toHaveBeenCalledOnce();
+    dialog.hidden = false;
+    press();
+    expect(handler).toHaveBeenCalledOnce();
+    dialog.hidden = true;
+    press();
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('hidden の祖先の中にある role="dialog" は発火を妨げない', () => {
+    const { handler } = setup();
+    const host = document.createElement('div');
+    host.innerHTML = '<div hidden><div role="dialog"></div></div>';
+    document.body.append(host);
+
+    press();
+    expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it('閉じた dialog があっても発火し、開くと発火しない', () => {
+    const { handler } = setup();
+    const host = document.createElement('div');
+    host.innerHTML = '<dialog><div role="dialog"></div></dialog><dialog role="dialog"></dialog>';
+    document.body.append(host);
+
+    press();
+    expect(handler).toHaveBeenCalledOnce();
+    host.getElementsByTagName('dialog')[0]!.open = true;
+    press();
+    expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it('サイドバーのアカウントカードが開いている間だけ発火を止める', async () => {
+    const { handler } = setup();
+    const panel = mount(SidebarUserPanel, {
+      attachTo: document.body,
+      props: { user: { name: 'Alice', email: 'alice@example.test', avatar: '' } },
+      global: {
+        provide: {
+          'vike-vue:usePageContext': { urlPathname: '/alpha', routeParams: {} },
+        },
+      },
+    });
+    const trigger = panel.get('button[aria-haspopup="dialog"]');
+    const card = panel.get('[role="dialog"][aria-label="アカウント"]');
+
+    expect(card.attributes('hidden')).toBeDefined();
+    press();
+    expect(handler).toHaveBeenCalledOnce();
+    await trigger.trigger('click');
+    expect(card.attributes('hidden')).toBeUndefined();
+    press();
+    expect(handler).toHaveBeenCalledOnce();
+    await trigger.trigger('click');
+    expect(card.attributes('hidden')).toBeDefined();
+    press();
+    expect(handler).toHaveBeenCalledTimes(2);
   });
 
   it('unmount 後は呼ばない', () => {
