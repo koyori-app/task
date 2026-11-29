@@ -825,6 +825,44 @@ async fn a_mismatched_api_url_does_not_print_saved_credentials() {
     assert!(init.requests().await.is_empty());
 }
 
+/// 保存済みの `api_url` に資格情報が入っていて、トークンが無いとき、トークンの作り方の案内
+/// （標準エラー）に資格情報を出さない。案内は標準エラーなので実バイナリで見る。
+#[tokio::test]
+async fn the_token_hint_does_not_print_saved_credentials() {
+    let home = tempfile::tempdir().unwrap();
+    ConfigStore::from_home(home.path())
+        .save(&TaskConfig {
+            api_url: Some("https://alice:secret@saved.invalid/api".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let repo = git_repo(Some(ORIGIN));
+    let cwd = repo.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_task"))
+            .args(["init", "--yes"])
+            .current_dir(&cwd)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("TASK_NO_UPDATE_CHECK", "1")
+            // トークンを渡さない（端末でもない）ので、案内を出したあと終了コード 2 で止まる
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("Create a personal access token at https://saved.invalid/settings/tokens"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("secret"), "{stderr}");
+    assert!(!stderr.contains("alice"), "{stderr}");
+}
+
 /// `--profile` を付けるとそのプロファイルへ書き、`.koyori-task.yaml` に `profile` も入れる。
 #[tokio::test]
 async fn the_profile_flag_chooses_where_the_connection_is_saved() {
