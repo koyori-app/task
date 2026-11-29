@@ -7,6 +7,26 @@ use validator::Validate;
 use entity::tenant_invitations;
 use entity::tenant_members::TenantRole;
 
+pub const DEFAULT_RECEIVED_INVITATIONS_LIMIT: u64 = 20;
+pub const MAX_RECEIVED_INVITATIONS_LIMIT: u64 = 100;
+
+#[derive(Debug, Default, Deserialize, ToSchema, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListReceivedInvitationsQuery {
+    /// 1 回で返す件数。既定は 20、範囲は 1〜100。
+    pub limit: Option<u64>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReceivedTenantInvitationListResponse {
+    pub invitations: Vec<ReceivedTenantInvitationResponse>,
+    /// カーソルの位置にかかわらず、一覧の対象となる招待の総数。
+    pub total: u64,
+    #[schema(required, nullable)]
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct CreateTenantInvitationRequest {
     #[schema(value_type = String, format = "email")]

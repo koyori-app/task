@@ -140,7 +140,14 @@ async fn assert_recipient_routes_rejected(
     message: &str,
 ) {
     for (method, path) in [
-        (reqwest::Method::GET, "/v1/invitations".to_owned()),
+        (
+            reqwest::Method::GET,
+            "/v1/invitations?cursor=broken".to_owned(),
+        ),
+        (
+            reqwest::Method::GET,
+            "/v1/invitations?limit=invalid".to_owned(),
+        ),
         (
             reqwest::Method::POST,
             format!("/v1/invitations/{invitation_id}/accept"),
@@ -245,7 +252,10 @@ async fn recipient_routes_require_a_verified_interactive_account() {
     account.update(&app.state.db).await.unwrap();
     let list = app.get_with_session("/v1/invitations").await;
     assert_eq!(list.status(), StatusCode::OK);
-    assert_eq!(list.json::<Value>().await.unwrap()[0]["id"], id.to_string());
+    assert_eq!(
+        list.json::<Value>().await.unwrap()["invitations"][0]["id"],
+        id.to_string()
+    );
     assert_eq!(
         app.post_json_with_session(&format!("/v1/invitations/{id}/accept"), json!(null))
             .await
@@ -289,7 +299,10 @@ async fn recipient_lists_accepts_and_declines_invitations() {
 
     let list = app.get_with_session("/v1/invitations").await;
     assert_eq!(list.status(), StatusCode::OK);
-    assert_eq!(list.json::<Value>().await.unwrap(), json!([]));
+    assert_eq!(
+        list.json::<Value>().await.unwrap(),
+        json!({"invitations": [], "total": 0, "next_cursor": null})
+    );
     assert_eq!(
         app.post_json_with_session(&accept_path, json!(null))
             .await
@@ -304,7 +317,10 @@ async fn recipient_lists_accepts_and_declines_invitations() {
     login(&mut app, &recipient).await;
     let list = app.get_with_session("/v1/invitations").await;
     assert_eq!(list.status(), StatusCode::OK);
-    let list: Vec<Value> = list.json().await.unwrap();
+    let page: Value = list.json().await.unwrap();
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["next_cursor"], Value::Null);
+    let list = page["invitations"].as_array().unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["id"], declined.to_string());
     assert_eq!(list[1]["id"], accepted.to_string());
@@ -340,7 +356,10 @@ async fn recipient_lists_accepts_and_declines_invitations() {
     run_job(&app, declined, generation).await;
     assert_eq!(app.sent_mails().len(), mails_before);
     let list = app.get_with_session("/v1/invitations").await;
-    assert_eq!(list.json::<Value>().await.unwrap(), json!([]));
+    assert_eq!(
+        list.json::<Value>().await.unwrap(),
+        json!({"invitations": [], "total": 0, "next_cursor": null})
+    );
     login(&mut app, &owner).await;
     let list = app
         .get_with_session(&invitations_path(second.tenant_id))
@@ -355,23 +374,40 @@ async fn recipient_lists_accepts_and_declines_invitations() {
     login(&mut app, &recipient).await;
     let list = app.get_with_session("/v1/invitations").await;
     assert_eq!(list.status(), StatusCode::OK);
-    let list: Vec<Value> = list.json().await.unwrap();
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["id"], reissued.to_string());
+    let page: Value = list.json().await.unwrap();
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["next_cursor"], Value::Null);
+    assert_eq!(page["invitations"].as_array().unwrap().len(), 1);
+    assert_eq!(page["invitations"][0]["id"], reissued.to_string());
 }
 
 #[tokio::test]
-async fn recipient_lists_at_most_twenty_eligible_invitations() {
+async fn recipient_paginates_received_invitations_with_cursor() {
     let mut app = TestApp::new().await;
     let owner = app.insert_user(false, false).await;
     let recipient = register_as(&app, &unique_email()).await;
     login(&mut app, &owner).await;
 
-    let mut ids = Vec::with_capacity(21);
-    for _ in 0..21 {
+    let mut ids = Vec::with_capacity(22);
+    for _ in 0..22 {
         let tenant_id = insert_tenant(&app.state.db, owner.id).await;
         ids.push(invite_ok(&app, tenant_id, &recipient.email, "Member").await);
     }
+    let tied_at = tenant_invitations::Entity::find_by_id(ids[1])
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .created_at;
+    tenant_invitations::ActiveModel {
+        id: Set(ids[2]),
+        created_at: Set(tied_at),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .unwrap();
+    ids[1..=2].sort_unstable();
     let tenant_id = insert_tenant(&app.state.db, owner.id).await;
     let expired_id = invite_ok(&app, tenant_id, &recipient.email, "Member").await;
     tenant_invitations::ActiveModel {
@@ -392,27 +428,156 @@ async fn recipient_lists_at_most_twenty_eligible_invitations() {
         .await;
     assert_eq!(add_member.status(), StatusCode::CREATED);
 
+    let former_admin = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+    let demoted = invite_ok(&app, tenant_id, &recipient.email, "Member").await;
+    let add_member = app
+        .post_json_with_session(
+            &format!("/v1/tenants/{tenant_id}/members"),
+            json!({ "user_id": former_admin.id, "role": "Member" }),
+        )
+        .await;
+    assert_eq!(add_member.status(), StatusCode::CREATED);
+    tenant_invitations::ActiveModel {
+        id: Set(demoted),
+        invited_by: Set(former_admin.id),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .unwrap();
+
     login(&mut app, &recipient).await;
+    for query in ["cursor=broken", "cursor=", "limit=invalid"] {
+        let response = app
+            .get_with_session(&format!("/v1/invitations?{query}"))
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.json::<Value>().await.unwrap()["message"].is_string());
+    }
     let list = app.get_with_session("/v1/invitations").await;
     assert_eq!(list.status(), StatusCode::OK);
-    let list: Vec<Value> = list.json().await.unwrap();
+    let page: Value = list.json().await.unwrap();
+    assert_eq!(page["total"], 22);
+    let cursor = page["next_cursor"].as_str().expect("next cursor");
+    let next_page = app
+        .get_with_session(&format!("/v1/invitations?cursor={cursor}"))
+        .await;
+    assert_eq!(next_page.status(), StatusCode::OK);
+    let next_page: Value = next_page.json().await.unwrap();
+    assert_eq!(next_page["total"], 22);
+    assert_eq!(next_page["invitations"].as_array().unwrap().len(), 2);
+    assert_eq!(next_page["invitations"][0]["id"], ids[1].to_string());
+    assert_eq!(next_page["invitations"][1]["id"], ids[0].to_string());
+    assert_eq!(next_page["next_cursor"], Value::Null);
+    let list = page["invitations"].as_array().unwrap();
     assert_eq!(list.len(), 20);
-    for (invitation, id) in list.iter().zip(ids[1..].iter().rev()) {
+    for (invitation, id) in list.iter().zip(ids[2..].iter().rev()) {
         assert_eq!(invitation["id"], id.to_string());
     }
 
-    let newest = ids.last().unwrap();
+    let boundary = list.last().unwrap()["id"].as_str().unwrap();
+    let before_tie = app.get_with_session("/v1/invitations?limit=19").await;
+    assert_eq!(before_tie.status(), StatusCode::OK);
+    let before_tie: Value = before_tie.json().await.unwrap();
+    let before_tie = before_tie["next_cursor"].as_str().unwrap();
+    let first_tied = app
+        .get_with_session(&format!("/v1/invitations?limit=1&cursor={before_tie}"))
+        .await;
+    assert_eq!(first_tied.status(), StatusCode::OK);
+    let first_tied: Value = first_tied.json().await.unwrap();
+    assert_eq!(first_tied["invitations"][0]["id"], ids[2].to_string());
+    assert_eq!(first_tied["next_cursor"], cursor);
+    let single = app
+        .get_with_session(&format!("/v1/invitations?limit=0&cursor={cursor}"))
+        .await;
+    assert_eq!(single.status(), StatusCode::OK);
+    let single: Value = single.json().await.unwrap();
+    assert_eq!(single["invitations"].as_array().unwrap().len(), 1);
+    assert_eq!(single["invitations"][0]["id"], ids[1].to_string());
+    let next = single["next_cursor"].as_str().unwrap();
+    let single = app
+        .get_with_session(&format!("/v1/invitations?limit=1&cursor={next}"))
+        .await;
+    assert_eq!(single.status(), StatusCode::OK);
+    let single: Value = single.json().await.unwrap();
+    assert_eq!(single["invitations"].as_array().unwrap().len(), 1);
+    assert_eq!(single["invitations"][0]["id"], ids[0].to_string());
+    assert_eq!(single["next_cursor"], Value::Null);
+
     assert_eq!(
-        app.delete_with_session(&format!("/v1/invitations/{newest}"))
+        app.post_json_with_session(&format!("/v1/invitations/{}/accept", ids[0]), json!(null))
+            .await
+            .status(),
+        StatusCode::CREATED,
+    );
+    let list = app.get_with_session("/v1/invitations?limit=100").await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let page: Value = list.json().await.unwrap();
+    assert_eq!(page["total"], 21);
+    let listed: Vec<_> = page["invitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|invitation| invitation["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        ids[1..]
+            .iter()
+            .rev()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+    );
+
+    assert_eq!(
+        app.delete_with_session(&format!("/v1/invitations/{boundary}"))
             .await
             .status(),
         StatusCode::NO_CONTENT,
     );
-    let list = app.get_with_session("/v1/invitations").await;
+    let list = app
+        .get_with_session(&format!("/v1/invitations?cursor={cursor}"))
+        .await;
     assert_eq!(list.status(), StatusCode::OK);
-    let list: Vec<Value> = list.json().await.unwrap();
-    assert_eq!(list.len(), 20);
-    assert_eq!(list[19]["id"], ids[0].to_string());
+    let page: Value = list.json().await.unwrap();
+    assert_eq!(page["total"], 20);
+    assert_eq!(page["invitations"].as_array().unwrap().len(), 1);
+    assert_eq!(page["invitations"][0]["id"], ids[1].to_string());
+    assert_eq!(page["next_cursor"], Value::Null);
+}
+
+#[tokio::test]
+async fn recipient_invitation_page_size_is_capped_at_one_hundred() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let recipient = register_as(&app, &unique_email()).await;
+    let now = Utc::now();
+    let mut invitations = Vec::with_capacity(101);
+    for _ in 0..101 {
+        let tenant_id = insert_tenant(&app.state.db, owner.id).await;
+        invitations.push(tenant_invitations::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            tenant_id: Set(tenant_id),
+            email: Set(recipient.email.clone()),
+            role: Set(entity::tenant_members::TenantRole::Member),
+            invited_by: Set(owner.id),
+            generation: Set(1),
+            expires_at: Set((now + Duration::days(1)).into()),
+            created_at: Set(now.into()),
+        });
+    }
+    tenant_invitations::Entity::insert_many(invitations)
+        .exec(&app.state.db)
+        .await
+        .unwrap();
+    login(&mut app, &recipient).await;
+    let list = app.get_with_session("/v1/invitations?limit=500").await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let page: Value = list.json().await.unwrap();
+    assert_eq!(page["total"], 101);
+    assert_eq!(page["invitations"].as_array().unwrap().len(), 100);
+    assert!(page["next_cursor"].is_string());
 }
 
 #[tokio::test]
@@ -529,7 +694,7 @@ async fn expired_revoked_and_reissued_tokens_are_rejected() {
             .await
             .json::<Value>()
             .await
-            .unwrap(),
+            .unwrap()["invitations"],
         json!([])
     );
     assert_eq!(
@@ -963,7 +1128,7 @@ async fn invitations_from_a_demoted_admin_can_no_longer_be_accepted() {
             .await
             .json::<Value>()
             .await
-            .unwrap(),
+            .unwrap()["invitations"],
         json!([])
     );
     assert_eq!(
@@ -1043,7 +1208,7 @@ async fn resending_a_demoted_admins_invitation_makes_it_usable_again() {
             .await
             .json::<Value>()
             .await
-            .unwrap()[0]["id"],
+            .unwrap()["invitations"][0]["id"],
         invitation_id.to_string(),
     );
     assert_eq!(
@@ -1081,7 +1246,7 @@ async fn invitations_to_someone_who_already_joined_are_neither_sent_nor_resent()
             .await
             .json::<Value>()
             .await
-            .unwrap(),
+            .unwrap()["invitations"],
         json!([])
     );
     let joined = app

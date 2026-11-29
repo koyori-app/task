@@ -16,15 +16,22 @@ use sea_orm::{
     ActiveEnum, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
     QuerySelect, Statement,
 };
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::notification_email::escape;
 use crate::settings::Settings;
 use crate::smtp::SmtpClient;
 use common::cache::redis::RedisConnection;
+use common::cursor::{decode_cursor, encode_cursor};
+use common::error::AppError;
 use entity::tenant_members::TenantRole;
 use entity::{tenant_invitations, tenant_members, tenants, users};
-use payload::tenant_invitations::ReceivedTenantInvitationResponse;
+use payload::tenant_invitations::{
+    DEFAULT_RECEIVED_INVITATIONS_LIMIT, ListReceivedInvitationsQuery,
+    MAX_RECEIVED_INVITATIONS_LIMIT, ReceivedTenantInvitationListResponse,
+    ReceivedTenantInvitationResponse,
+};
 
 /// 招待の有効期限（日）。再送で発行し直すと、そこからまた数える。
 pub const TTL_DAYS: i64 = 7;
@@ -34,7 +41,6 @@ pub const SEND_COOLDOWN_SECS: u64 = 60;
 /// 宛先を変えながら送り続けてサービスの送信ドメインの評判を落とせないようにする。
 pub const HOURLY_SEND_LIMIT: u32 = 50;
 pub const DAILY_SEND_LIMIT: u32 = 200;
-const RECEIVED_INVITATIONS_LIMIT: i64 = 20;
 
 const KEY_COOLDOWN: &str = "tenant_invite:rl:";
 const KEY_QUOTA: &str = "tenant_invite:quota:";
@@ -96,17 +102,33 @@ struct ReceivedInvitationRow {
     created_at: DateTimeUtc,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ReceivedInvitationCursor {
+    created_at: DateTimeUtc,
+    id: Uuid,
+}
+
+#[derive(FromQueryResult)]
+struct CountRow {
+    total: i64,
+}
+
 pub async fn list_received_invitations<C: ConnectionTrait>(
     db: &C,
     user_id: Uuid,
     email: &str,
-) -> Result<Vec<ReceivedTenantInvitationResponse>, sea_orm::DbErr> {
-    let rows = ReceivedInvitationRow::find_by_statement(Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        r#"
-        SELECT i.id, i.tenant_id, t.name AS tenant_name, t.display_id AS tenant_display_id,
-               t.icon_emoji AS tenant_icon_emoji, i.role, u.username AS invited_by,
-               i.expires_at, i.created_at
+    query: &ListReceivedInvitationsQuery,
+) -> Result<ReceivedTenantInvitationListResponse, AppError> {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_RECEIVED_INVITATIONS_LIMIT)
+        .clamp(1, MAX_RECEIVED_INVITATIONS_LIMIT);
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(decode_cursor::<ReceivedInvitationCursor>)
+        .transpose()?;
+    let filters = r#"
         FROM tenant_invitations i
         JOIN tenants t ON t.id = i.tenant_id
         JOIN users u ON u.id = i.invited_by
@@ -120,21 +142,59 @@ pub async fn list_received_invitations<C: ConnectionTrait>(
               SELECT 1 FROM tenant_members m
               WHERE m.tenant_id = i.tenant_id AND m.user_id = i.invited_by AND m.role = $4
           ))
-        ORDER BY i.created_at DESC, i.id DESC
-        LIMIT $5
-        "#,
-        [
-            crate::email::normalize_email(email).into(),
-            Utc::now().into(),
-            user_id.into(),
-            TenantRole::Admin.to_value().into(),
-            RECEIVED_INVITATIONS_LIMIT.into(),
-        ],
+        "#;
+    let filter_values = [
+        crate::email::normalize_email(email).into(),
+        Utc::now().into(),
+        user_id.into(),
+        TenantRole::Admin.to_value().into(),
+    ];
+    let mut page_values = filter_values.to_vec();
+    page_values.push(((limit + 1) as i64).into());
+    let boundary = if let Some(cursor) = &cursor {
+        page_values.extend([cursor.created_at.into(), cursor.id.into()]);
+        "AND (i.created_at, i.id) < ($6, $7)"
+    } else {
+        ""
+    };
+    let mut rows = ReceivedInvitationRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        format!(
+            "SELECT i.id, i.tenant_id, t.name AS tenant_name, t.display_id AS tenant_display_id,
+                    t.icon_emoji AS tenant_icon_emoji, i.role, u.username AS invited_by,
+                    i.expires_at, i.created_at
+             {filters}
+             {boundary}
+             ORDER BY i.created_at DESC, i.id DESC LIMIT $5"
+        ),
+        page_values,
     ))
     .all(db)
     .await?;
 
-    Ok(rows
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let next_cursor = rows.last().filter(|_| has_more).map(|row| {
+        encode_cursor(&ReceivedInvitationCursor {
+            created_at: row.created_at,
+            id: row.id,
+        })
+    });
+    let total = if cursor.is_none() && !has_more {
+        rows.len() as u64
+    } else {
+        let count = CountRow::find_by_statement(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            format!("SELECT COUNT(*) AS total {filters}"),
+            filter_values,
+        ))
+        .one(db)
+        .await?
+        .ok_or(sea_orm::DbErr::RecordNotFound("invitation count".into()))?;
+        count.total.max(0) as u64
+    };
+
+    let invitations = rows
         .into_iter()
         .map(|row| ReceivedTenantInvitationResponse {
             id: row.id,
@@ -147,7 +207,12 @@ pub async fn list_received_invitations<C: ConnectionTrait>(
             expires_at: row.expires_at,
             created_at: row.created_at,
         })
-        .collect())
+        .collect();
+    Ok(ReceivedTenantInvitationListResponse {
+        invitations,
+        total,
+        next_cursor,
+    })
 }
 
 fn token_mac(id: Uuid, generation: i32, secret: &str) -> Result<Hmac<Sha256>, anyhow::Error> {

@@ -9,7 +9,10 @@ impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
             .get_connection()
-            .execute_unprepared("CREATE INDEX idx_tenant_invitations_email ON tenant_invitations (email)")
+            .execute_unprepared(
+                "CREATE INDEX idx_tenant_invitations_email
+                 ON tenant_invitations (email, created_at DESC, id DESC)",
+            )
             .await?;
         Ok(())
     }

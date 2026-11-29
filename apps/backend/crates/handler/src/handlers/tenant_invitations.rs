@@ -5,7 +5,7 @@
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
 };
 use axum_valid::Valid;
@@ -374,8 +374,10 @@ fn ensure_verified_recipient(user: &users::Model) -> Result<String, AppError> {
     path = "/",
     tag = "Tenant Invitations",
     summary = "自分宛ての有効な招待を一覧する",
+    params(ListReceivedInvitationsQuery),
     responses(
-        (status = 200, description = "自分宛ての招待（作成日時の降順で最大 20 件）", body = [ReceivedTenantInvitationResponse]),
+        (status = 200, description = "自分宛ての招待（作成日時の降順、既定 20 件・最大 100 件）", body = ReceivedTenantInvitationListResponse),
+        (status = 400, description = "一覧のクエリが不正です", body = ServerError),
         (status = 401, description = "ログインが必要です", body = ServerError),
         (status = 403, description = "メール確認済みのセッションが必要です", body = ServerError),
         (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
@@ -384,10 +386,12 @@ fn ensure_verified_recipient(user: &users::Model) -> Result<String, AppError> {
 pub async fn list_my_invitations(
     State(state): State<AppState>,
     user: CurrentUser,
-) -> Result<Json<Vec<ReceivedTenantInvitationResponse>>, AppError> {
+    query: Result<Query<ListReceivedInvitationsQuery>, QueryRejection>,
+) -> Result<Json<ReceivedTenantInvitationListResponse>, AppError> {
     let email = ensure_verified_recipient(&user)?;
+    let Query(query) = query.map_err(|_| AppError::BadRequest)?;
     Ok(Json(
-        list_received_invitations(&state.db, user.id, &email).await?,
+        list_received_invitations(&state.db, user.id, &email, &query).await?,
     ))
 }
 

@@ -29,10 +29,18 @@ const meta = {
       setup() {
         setActivePinia(createPinia());
         const queryClient = new QueryClient();
-        queryClient.setQueryData(
-          ['get', MY_INVITATIONS_PATH],
-          context.parameters.empty ? [] : [invitation],
-        );
+        const invitations = context.parameters.empty ? [] : [invitation];
+        if (context.parameters.multiple) {
+          invitations.push({
+            ...invitation,
+            id: '33333333-3333-4333-8333-333333333333',
+            tenant_name: '品質保証チーム',
+          });
+        }
+        queryClient.setQueryData(['get', MY_INVITATIONS_PATH], {
+          pages: [{ invitations, total: invitations.length, next_cursor: null }],
+          pageParams: [null],
+        });
         provide(VUE_QUERY_CLIENT, queryClient);
       },
       template: '<story />',
@@ -46,6 +54,18 @@ type Story = StoryObj<typeof meta>;
 export const Pending: Story = {};
 
 export const Empty: Story = { parameters: { empty: true } };
+
+export const MultiplePending: Story = {
+  parameters: { multiple: true },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getAllByRole('listitem')).toHaveLength(1);
+    await userEvent.click(canvas.getByRole('button', { name: '他 1 件の招待を表示' }));
+    await expect(canvas.getAllByRole('listitem')).toHaveLength(2);
+    await userEvent.click(canvas.getByRole('button', { name: '折りたたむ' }));
+    await expect(canvas.getAllByRole('listitem')).toHaveLength(1);
+  },
+};
 
 export const ConfirmDecline: Story = {
   play: async ({ canvasElement }) => {
