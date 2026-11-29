@@ -5545,6 +5545,86 @@
         }
       }
     },
+    "/v1/invitations": {
+      "get": {
+        "tags": ["Tenant Invitations"],
+        "summary": "自分宛ての有効な招待を一覧する",
+        "operationId": "list_my_invitations",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 回で返す件数。既定は 20、範囲は 1〜100。",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "自分宛ての招待（作成日時の降順、既定 20 件・最大 100 件）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceivedTenantInvitationListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "一覧のクエリが不正です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "メール確認済みのセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/invitations/accept": {
       "post": {
         "tags": ["Tenant Invitations"],
@@ -5664,6 +5744,161 @@
           },
           "404": {
             "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "招待の期限が切れている",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/invitations/{invitation_id}": {
+      "delete": {
+        "tags": ["Tenant Invitations"],
+        "summary": "自分宛ての招待を辞退する",
+        "operationId": "decline_invitation",
+        "parameters": [
+          {
+            "name": "invitation_id",
+            "in": "path",
+            "description": "招待 ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "辞退しました"
+          },
+          "401": {
+            "description": "ログインが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "メール確認済みのセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "招待が無い",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/invitations/{invitation_id}/accept": {
+      "post": {
+        "tags": ["Tenant Invitations"],
+        "summary": "自分宛ての招待を承諾する",
+        "operationId": "accept_my_invitation",
+        "parameters": [
+          {
+            "name": "invitation_id",
+            "in": "path",
+            "description": "招待 ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "加わったメンバー",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantMemberResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "メール確認済みのセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "使える招待が無い",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "既にテナントのメンバー（already-member）",
             "content": {
               "application/json": {
                 "schema": {
@@ -32797,6 +33032,74 @@
             "format": "int64",
             "description": "有効期間の長さ（秒）。本人確認をした後、この間は再認証を求めない",
             "minimum": 0
+          }
+        }
+      },
+      "ReceivedTenantInvitationListResponse": {
+        "type": "object",
+        "required": ["invitations", "total", "next_cursor"],
+        "properties": {
+          "invitations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReceivedTenantInvitationResponse"
+            }
+          },
+          "next_cursor": {
+            "type": ["string", "null"]
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "カーソルの位置にかかわらず、一覧の対象となる招待の総数。",
+            "minimum": 0
+          }
+        }
+      },
+      "ReceivedTenantInvitationResponse": {
+        "type": "object",
+        "description": "メール確認済みの利用者が画面で扱える、自分宛ての招待。",
+        "required": [
+          "id",
+          "tenant_id",
+          "tenant_name",
+          "tenant_display_id",
+          "role",
+          "invited_by",
+          "expires_at",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "invited_by": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/TenantRole"
+          },
+          "tenant_display_id": {
+            "type": "string"
+          },
+          "tenant_icon_emoji": {
+            "type": ["string", "null"]
+          },
+          "tenant_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "tenant_name": {
+            "type": "string"
           }
         }
       },

@@ -61,6 +61,7 @@ function mountLayout(urlPathname: string, queryClient = newQueryClient()) {
         AppSidebar: true,
         AppSidebarSkeleton: true,
         AppBreadcrumbs: true,
+        PendingInvitationsBanner: true,
       },
     },
   });
@@ -103,6 +104,7 @@ describe('+Layout', () => {
 
     expect(wrapper.text()).toContain('ページ本体');
     expect(wrapper.text()).not.toContain('読み込み中…');
+    expect(wrapper.find('pending-invitations-banner-stub').exists()).toBe(false);
   });
 
   it('通常のページは認証の解決を待つ', async () => {
@@ -122,6 +124,7 @@ describe('+Layout', () => {
 
     // 画面の高さに固定した外枠が、ナビと本文を横に並べる
     const scrollContainer = wrapper.get('main');
+    expect(scrollContainer.find('pending-invitations-banner-stub').exists()).toBe(true);
     const shell = scrollContainer.element.parentElement!;
     expect([...shell.classList]).toEqual(
       expect.arrayContaining(['flex', 'h-svh', 'overflow-hidden']),
@@ -228,6 +231,7 @@ describe('+Layout', () => {
     const wrapper = mountLayout('/my-tasks', queryClient);
     await flushPromises();
     expect(wrapper.text()).toContain(unverified.email);
+    expect(wrapper.find('pending-invitations-banner-stub').exists()).toBe(false);
     expect(wrapper.find('app-tenant-rail-stub').exists()).toBe(false);
 
     // 再試行の待ち（指数バックオフ）を飛ばして、最終的な失敗まで進める

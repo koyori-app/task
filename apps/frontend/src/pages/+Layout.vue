@@ -6,6 +6,7 @@ import AppBreadcrumbs from '@/components/AppBreadcrumbs.vue';
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs';
 import AppTenantRail from '@/components/tenant-rail/AppTenantRail.vue';
 import TenantIcon from '@/components/tenant-rail/TenantIcon.vue';
+import PendingInvitationsBanner from '@/components/tenants/PendingInvitationsBanner.vue';
 import { tenantStatusLabel } from '@/lib/tenant-status-label';
 import { useTenantStore } from '@/stores/tenant';
 import { Alert, Button, Drawer, Toaster } from '@koyori-app/ui-vue';
@@ -167,6 +168,7 @@ const AppSidebar = defineAsyncComponent(() => import('@/components/sidebar/AppSi
         </div>
       </header>
       <div class="flex flex-1 flex-col gap-4 p-4 pt-0">
+        <PendingInvitationsBanner />
         <slot />
       </div>
     </main>

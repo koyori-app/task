@@ -1,13 +1,15 @@
 import createFetchClient, { type Middleware } from 'openapi-fetch';
 import { createClient } from '@koyori-app/openapi-vue-query';
 import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
-import { useQuery } from '@tanstack/vue-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
 /** Session /me cache duration — auth source of truth refresh interval. */
 export const AUTH_ME_STALE_TIME_MS = 60_000;
 export const TASK_SEARCH_STALE_TIME_MS = 30_000;
+export const MY_INVITATIONS_PATH = '/v1/invitations' as const;
+const MY_INVITATIONS_PAGE_SIZE = 20;
 
 export const LIST_PROJECTS_PATH = '/v1/tenants/{tenant_id}/projects' as const;
 export const TASK_SEARCH_PATH =
@@ -228,6 +230,40 @@ export function useMeQuery(options?: { enabled?: MaybeRefOrGetter<boolean> }) {
     retryDelay: meRetryDelay,
     ...(options?.enabled !== undefined ? { enabled: options.enabled } : {}),
   });
+}
+
+export function useMyInvitationsQuery(options?: { enabled?: MaybeRefOrGetter<boolean> }) {
+  return useInfiniteQuery({
+    queryKey: ['get', MY_INVITATIONS_PATH],
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam, signal }) => {
+      const { data, error, response } = await fetchClient.GET(MY_INVITATIONS_PATH, {
+        params: { query: { limit: MY_INVITATIONS_PAGE_SIZE, cursor: pageParam ?? undefined } },
+        signal,
+      });
+      if (!response.ok || !data) {
+        throw Object.assign(new Error(error?.message ?? 'Invitation list unavailable'), {
+          status: response.status,
+        });
+      }
+      return data;
+    },
+    getNextPageParam: (lastPage) =>
+      typeof lastPage.next_cursor === 'string' && lastPage.next_cursor.length > 0
+        ? lastPage.next_cursor
+        : undefined,
+    staleTime: AUTH_ME_STALE_TIME_MS,
+    retry: false,
+    enabled: () => toValue(options?.enabled) ?? true,
+  });
+}
+
+export function useAcceptMyInvitationMutation() {
+  return apiClient.useMutation('post', '/v1/invitations/{invitation_id}/accept');
+}
+
+export function useDeclineInvitationMutation() {
+  return apiClient.useMutation('delete', '/v1/invitations/{invitation_id}');
 }
 
 /** 有効な OAuth ログインプロバイダー一覧（backend 起動時に固定されるため長めにキャッシュ）。 */
