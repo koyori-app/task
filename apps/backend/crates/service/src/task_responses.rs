@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, prelude::Uuid};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter, Statement,
+    prelude::Uuid,
+};
 
 use crate::error::AppError;
 use entity::{labels, project_task_types, task_assignees, task_labels, tasks, users};
 use payload::labels::LabelResponse;
 use payload::task_types::TaskTypeResponse;
-use payload::tasks::{TaskAssigneeSummary, TaskResponse};
+use payload::tasks::{TaskAssigneeSummary, TaskBlockerRef, TaskResponse};
 use payload::users::UserSummary;
 
 fn sort_task_labels(task_labels: &mut [LabelResponse]) {
@@ -15,7 +18,7 @@ fn sort_task_labels(task_labels: &mut [LabelResponse]) {
 }
 
 /// tasks::Model の集合からユーザー情報（作成者・担当者）とラベル・種別を埋め込んだ
-/// TaskResponse を組み立てる。関連はバッチ取得（追加クエリ5本）。
+/// TaskResponse を組み立てる。関連はバッチ取得（追加クエリ7本）。
 pub async fn build_task_responses<C: ConnectionTrait>(
     db: &C,
     task_models: Vec<tasks::Model>,
@@ -31,7 +34,7 @@ pub async fn build_task_responses<C: ConnectionTrait>(
         .await?;
 
     let task_label_rows = task_labels::Entity::find()
-        .filter(task_labels::Column::TaskId.is_in(task_ids))
+        .filter(task_labels::Column::TaskId.is_in(task_ids.clone()))
         .all(db)
         .await?;
     let label_map: HashMap<Uuid, LabelResponse> = labels::Entity::find()
@@ -89,6 +92,8 @@ pub async fn build_task_responses<C: ConnectionTrait>(
         }
     }
 
+    let (mut blockers_by_task, blocking_counts) = block_relations(db, &task_ids).await?;
+
     Ok(task_models
         .into_iter()
         .map(|t| {
@@ -101,9 +106,88 @@ pub async fn build_task_responses<C: ConnectionTrait>(
             let task_type = t
                 .task_type_id
                 .and_then(|id| task_type_map.get(&id).cloned());
-            TaskResponse::from_parts(t, created_by, assignees, task_labels, task_type)
+            let blockers = blockers_by_task.remove(&t.id).unwrap_or_default();
+            let blocking_count = blocking_counts.get(&t.id).copied().unwrap_or(0);
+            TaskResponse::from_parts(
+                t,
+                created_by,
+                assignees,
+                task_labels,
+                task_type,
+                blockers,
+                blocking_count,
+            )
         })
         .collect())
+}
+
+#[derive(FromQueryResult)]
+struct BlockerRow {
+    blocked_task_id: Uuid,
+    id: Uuid,
+    seq_id: i32,
+}
+
+#[derive(FromQueryResult)]
+struct BlockingCountRow {
+    blocker_task_id: Uuid,
+    total: i64,
+}
+
+/// 条件式の `is:blocked` / `is:blocking`（task_query::filter）と同じ定義で、
+/// 未完了の blocker の参照と、止めている未完了タスクの件数を数える。
+async fn block_relations<C: ConnectionTrait>(
+    db: &C,
+    task_ids: &[Uuid],
+) -> Result<(HashMap<Uuid, Vec<TaskBlockerRef>>, HashMap<Uuid, u64>), AppError> {
+    let blocker_rows = BlockerRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT r.blocked_task_id, o.id, o.seq_id
+         FROM task_relations r
+         JOIN tasks t ON t.id = r.blocked_task_id
+         JOIN project_statuses ts ON ts.id = t.status_id
+         JOIN tasks o ON o.id = r.blocker_task_id
+         JOIN project_statuses os ON os.id = o.status_id
+         WHERE r.blocked_task_id = ANY($1) AND ts.is_done_state = false
+           AND o.project_id = t.project_id AND o.deleted_at IS NULL
+           AND o.is_archived = false AND os.is_done_state = false
+         ORDER BY r.blocked_task_id ASC, o.seq_id ASC, o.id ASC",
+        [task_ids.to_vec().into()],
+    ))
+    .all(db)
+    .await?;
+    let mut blockers: HashMap<Uuid, Vec<TaskBlockerRef>> = HashMap::new();
+    for row in blocker_rows {
+        blockers
+            .entry(row.blocked_task_id)
+            .or_default()
+            .push(TaskBlockerRef {
+                id: row.id,
+                seq_id: row.seq_id,
+            });
+    }
+
+    let count_rows = BlockingCountRow::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT r.blocker_task_id, COUNT(*) AS total
+         FROM task_relations r
+         JOIN tasks t ON t.id = r.blocker_task_id
+         JOIN project_statuses ts ON ts.id = t.status_id
+         JOIN tasks o ON o.id = r.blocked_task_id
+         JOIN project_statuses os ON os.id = o.status_id
+         WHERE r.blocker_task_id = ANY($1) AND ts.is_done_state = false
+           AND o.project_id = t.project_id AND o.deleted_at IS NULL
+           AND o.is_archived = false AND os.is_done_state = false
+         GROUP BY r.blocker_task_id",
+        [task_ids.to_vec().into()],
+    ))
+    .all(db)
+    .await?;
+    let counts = count_rows
+        .into_iter()
+        .map(|row| (row.blocker_task_id, row.total.max(0) as u64))
+        .collect();
+    Ok((blockers, counts))
 }
 
 pub async fn build_task_response<C: ConnectionTrait>(

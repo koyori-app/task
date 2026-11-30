@@ -44,6 +44,8 @@ pub enum FilterValue {
     NoAssignee,
     NoLabel,
     Subtask,
+    Blocked,
+    Blocking,
 }
 #[derive(Debug)]
 pub struct FilterTerm {
@@ -198,7 +200,10 @@ pub fn parse(input: &str) -> Result<ParsedTaskQuery, Vec<TaskQueryError>> {
                     }
                 }
                 Key::No => matches!(lower.as_str(), "assignee" | "label"),
-                Key::Is => matches!(lower.as_str(), "archived" | "subtask"),
+                Key::Is => matches!(
+                    lower.as_str(),
+                    "archived" | "subtask" | "blocked" | "blocking"
+                ),
                 Key::In => matches!(lower.as_str(), "title" | "comment"),
                 Key::Sort => sort_spec(&lower).is_some(),
             };
@@ -227,7 +232,11 @@ pub fn parse(input: &str) -> Result<ParsedTaskQuery, Vec<TaskQueryError>> {
                     parsed.archived.push(!negated);
                     continue;
                 }
-                FilterValue::Subtask
+                match values[0].to_ascii_lowercase().as_str() {
+                    "blocked" => FilterValue::Blocked,
+                    "blocking" => FilterValue::Blocking,
+                    _ => FilterValue::Subtask,
+                }
             }
             Key::In => {
                 if !scoped {
@@ -277,6 +286,11 @@ mod tests {
             "author:@me",
             "is:archived",
             "is:archived -is:archived",
+            "is:blocked",
+            "-is:blocked",
+            "is:blocking",
+            "-is:blocking",
+            "IS:BLOCKED",
         ] {
             assert!(parse(q).is_ok(), "{q}");
         }
@@ -287,6 +301,8 @@ mod tests {
             "due:<+1d",
             "no:x",
             "is:archived,subtask",
+            "is:blocked,blocking",
+            "is:",
             "in:description",
             "sort:created-asc",
             "sort:updated-asc",
@@ -317,5 +333,24 @@ mod tests {
             [true, false]
         );
         assert!(parse("通知").unwrap().archived.is_empty());
+    }
+    #[test]
+    fn blocked_and_blocking_become_filters() {
+        let parsed = parse("is:blocked -IS:Blocking").unwrap();
+        assert!(matches!(
+            parsed.filters.as_slice(),
+            [
+                FilterTerm {
+                    value: FilterValue::Blocked,
+                    negated: false,
+                    ..
+                },
+                FilterTerm {
+                    value: FilterValue::Blocking,
+                    negated: true,
+                    ..
+                },
+            ]
+        ));
     }
 }

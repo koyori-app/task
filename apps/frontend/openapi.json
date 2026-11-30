@@ -34084,6 +34084,21 @@
           }
         }
       },
+      "TaskBlockerRef": {
+        "type": "object",
+        "description": "一覧の行に出す blocker の参照。表示名は一覧側のプロジェクトキーと `seq_id` から作る",
+        "required": ["id", "seq_id"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "seq_id": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "TaskCommentResponse": {
         "type": "object",
         "required": ["id", "task_id", "user_id", "body", "created_at", "updated_at"],
@@ -34771,6 +34786,19 @@
             "items": {
               "$ref": "#/components/schemas/TaskAssigneeSummary"
             }
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskBlockerRef"
+            },
+            "description": "このタスクを止めている未完了の blocker（`seq_id` 昇順）。`is:blocked` に当たるタスクだけ\n非空になる。タスク自身が完了なら空。古いサーバーの応答には無いので、無ければ空"
+          },
+          "blocking_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "このタスクが止めている未完了タスクの件数。`is:blocking` に当たるタスクだけ 1 以上。\n古いサーバーの応答には無いので、無ければ 0",
+            "minimum": 0
           },
           "completed_at": {
             "type": ["string", "null"],
