@@ -81,6 +81,20 @@ export const ExpandSubtasksInListEnabled: Story = {
   },
 };
 
+/** タスク一覧にブロック関係の印を出す設定。既定は有効 */
+export const TaskListBlockMarks: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const toggle = await canvas.findByRole('switch', {
+      name: 'タスク一覧にブロック関係の印を出す',
+    });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    await expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await userEvent.click(toggle);
+    await expect(toggle).toHaveAttribute('aria-checked', 'false');
+  },
+};
+
 /** 表示を無効にしたまま有効のフラグが残る時は、働き続けていることを画面で知らせる。 */
 export const HiddenFlagStillEnabled: Story = {
   beforeEach: () => {

@@ -34,6 +34,8 @@ const props = defineProps<{
    * 読み込み中の表示も出さない（行ごとに並ぶため）。失敗は出す
    */
   implicit?: boolean;
+  /** 環境設定「タスク一覧にブロック関係の印を出す」 */
+  showBlockMarks?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -49,6 +51,7 @@ const emit = defineEmits<{
   'update:softDeadline': [task: TaskResponse, iso: string | null];
   'toggle:assignee': [task: TaskResponse, userId: string, checked: boolean];
   'toggle:label': [task: TaskResponse, labelId: string, checked: boolean];
+  editBlocking: [task: TaskResponse];
 }>();
 
 /** 暗黙の枝の取得結果を新鮮とみなす時間 */
@@ -141,6 +144,8 @@ function createSubtask(title: string) {
         :comment-pending="!!commentPendingTaskIds?.[subtask.id]"
         :show-subtask-toggle="false"
         :depth="1"
+        :show-block-marks="showBlockMarks"
+        @edit-blocking="emit('editBlocking', subtask)"
         :on-comment="(body: string) => onComment(subtask, body)"
         @open="emit('open', subtask)"
         @update:status="(statusId) => emit('update:status', subtask, statusId)"

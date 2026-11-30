@@ -153,7 +153,7 @@ watch(
 </script>
 
 <template>
-  <div class="border-t pt-5" data-task-blocking>
+  <div id="blocking" class="border-t pt-5" data-task-blocking>
     <div class="mb-1 flex min-h-8 items-center gap-2">
       <h2 class="text-sm font-medium text-muted-foreground">ブロック関係</h2>
       <span

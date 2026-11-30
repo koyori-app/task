@@ -6,6 +6,7 @@ import {
   clampPage,
   useTaskListUrlSync,
   useLegacyLabelMigration,
+  DEFAULT_TASK_LIST_QUERY,
 } from '../task-list-url-state';
 describe('condition expression URL state', () => {
   it('restores expressions and converts the first legacy sort', () => {
@@ -24,15 +25,36 @@ describe('condition expression URL state', () => {
   });
   it.each(['__proto__', 'constructor', 'toString', 'valueOf', 'labels', 'unknown'])(
     'rejects unsafe legacy column %s',
-    (id) => expect(parseTaskListUrlState({ sort: `${id}:asc` }).q).toBe(''),
+    (id) => expect(parseTaskListUrlState({ q: '', sort: `${id}:asc` }).q).toBe(''),
   );
   it.each(['key', 'status', 'title', 'priority', 'assignee', 'due_date'])(
     'keeps supported legacy sort %s',
     (id) =>
-      expect(parseTaskListUrlState({ sort: `${id}:desc` }).q).toBe(
+      expect(parseTaskListUrlState({ q: '', sort: `${id}:desc` }).q).toBe(
         `sort:${id === 'due_date' ? 'due' : id}-desc`,
       ),
   );
+  it('hides blocked tasks by default only when the URL has no q', () => {
+    expect(parseTaskListUrlState({}).q).toBe(DEFAULT_TASK_LIST_QUERY);
+    expect(parseTaskListUrlState(undefined).q).toBe('-is:blocked');
+    expect(parseTaskListUrlState({ q: '' }).q).toBe('');
+    expect(parseTaskListUrlState({ q: '  ' }).q).toBe('');
+    expect(parseTaskListUrlState({ q: 'label:bug' }).q).toBe('label:bug');
+  });
+  it('omits the default q and keeps an empty q in the URL', () => {
+    const base = new URL('http://localhost/tasks?q=label%3Abug');
+    const hidden = applyTaskListUrlState(base, {
+      q: DEFAULT_TASK_LIST_QUERY,
+      page: 1,
+      view: 'list',
+    });
+    expect(hidden.searchParams.has('q')).toBe(false);
+    const all = applyTaskListUrlState(base, { q: '', page: 1, view: 'list' });
+    expect(all.searchParams.get('q')).toBe('');
+    expect(all.search).toBe('?q=');
+    // 再読み込みでも全件表示のまま
+    expect(parseTaskListUrlState({ q: all.searchParams.get('q') ?? undefined }).q).toBe('');
+  });
   it('writes q and removes legacy fields, preserving selection', () => {
     const url = applyTaskListUrlState(
       new URL('http://localhost/tasks?label=x&sort=x&selected=ENG-1'),

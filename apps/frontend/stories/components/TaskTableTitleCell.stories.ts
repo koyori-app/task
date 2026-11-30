@@ -7,12 +7,24 @@ const ROWS = [
   { seqId: 1, title: 'OAuth 対応を実装する', priority: 'High' as const },
   { seqId: 12345, title: 'ログイン画面のエラー表示を直す', priority: 'Medium' as const },
 ];
+/** ブロック関係のチップを持つ行（TASK-610） */
+const BLOCK_ROWS = [
+  { ...ROWS[0]!, blockers: [{ id: 'task-52', seq_id: 52 }], blockingCount: 0 },
+  {
+    ...ROWS[1]!,
+    blockers: [
+      { id: 'task-52', seq_id: 52 },
+      { id: 'task-53', seq_id: 53 },
+    ],
+    blockingCount: 3,
+  },
+];
 
 /** 幅 320px の表に 2 行。狭い形は prop で決めるので、画面幅に依らない */
-function renderTable(narrow: boolean) {
+function renderTable(narrow: boolean, rows: typeof ROWS | typeof BLOCK_ROWS = ROWS) {
   return () => ({
     components: { TaskTableTitleCell },
-    setup: () => ({ rows: ROWS, narrow }),
+    setup: () => ({ rows, narrow, blocks: rows === BLOCK_ROWS }),
     template: `
       <table style="width: 320px; border-collapse: collapse">
         <tbody>
@@ -25,6 +37,10 @@ function renderTable(narrow: boolean) {
                 :title="row.title"
                 :priority="row.priority"
                 :narrow="narrow"
+                :task-id="'task-' + row.seqId"
+                :blockers="row.blockers"
+                :blocking-count="row.blockingCount"
+                :show-block-marks="blocks"
               />
             </td>
           </tr>
@@ -99,6 +115,43 @@ export const Wide: Story = {
       await expect(
         hitAt(cell.right - 4, linkBox.top + linkBox.height / 2)?.closest('a[data-task-seq-key]'),
       ).toBeNull();
+    }
+  },
+};
+
+/**
+ * ブロック関係のチップ（TASK-610）。狭い形は ID の段に並べて的（after）より上に置き、押すと
+ * チップに当たる。広い形はタイトルの下の段に出す。書体は既定のまま測る
+ */
+export const BlockMarks: Story = {
+  render: () => ({
+    components: { Narrow: renderTable(true, BLOCK_ROWS)(), Wide: renderTable(false, BLOCK_ROWS)() },
+    template:
+      '<div class="flex flex-col gap-4"><Narrow data-shape="narrow" /><Wide data-shape="wide" /></div>',
+  }),
+  play: async ({ canvasElement }) => {
+    await waitFor(() => {
+      if (canvasElement.querySelectorAll('[data-task-block-mark]').length !== 6)
+        throw new Error('チップがまだ出ていない');
+    });
+    for (const shape of ['narrow', 'wide']) {
+      const table = canvasElement.querySelector(`[data-shape="${shape}"]`)!;
+      for (const mark of table.querySelectorAll<HTMLElement>('[data-task-block-mark]')) {
+        mark.scrollIntoView({ block: 'center' });
+        const box = mark.getBoundingClientRect();
+        await expect(box.width).toBeGreaterThan(0);
+        await expect(
+          hitAt(box.left + box.width / 2, box.top + box.height / 2)?.closest(
+            '[data-task-block-mark]',
+          ),
+          `${shape}: ${mark.textContent}`,
+        ).toBe(mark);
+        // 広い形はタイトルの下の段
+        if (shape === 'wide') {
+          const link = mark.closest('td')!.querySelector('a[data-task-seq-key]')!;
+          await expect(box.top).toBeGreaterThanOrEqual(link.getBoundingClientRect().bottom - 0.5);
+        }
+      }
     }
   },
 };

@@ -23,10 +23,16 @@ export type TaskListUrlState = {
   q: string;
 };
 
+/**
+ * 開いた時点の検索条件。ブロック中のタスクを隠す。URL では `q` を省いた状態がこれで、
+ * 隠すのをやめた全件表示は `?q=`（空）として URL に残す
+ */
+export const DEFAULT_TASK_LIST_QUERY = '-is:blocked';
+
 const DEFAULT_TASK_LIST_URL_STATE: TaskListUrlState = {
   view: 'list',
   page: 1,
-  q: '',
+  q: DEFAULT_TASK_LIST_QUERY,
 };
 
 function parsePage(raw: string | undefined): number {
@@ -94,7 +100,6 @@ export function applyTaskListUrlState(
   const entries: [string, string][] = [
     ['view', state.view === DEFAULT_TASK_LIST_URL_STATE.view ? '' : state.view],
     ['page', state.page > 1 ? String(state.page) : ''],
-    ['q', state.q],
     ...(legacyLabelPending ? [] : ([['label', '']] as [string, string][])),
     ['sort', ''],
   ];
@@ -102,6 +107,9 @@ export function applyTaskListUrlState(
     if (value) next.searchParams.set(key, value);
     else next.searchParams.delete(key);
   }
+  // 既定の条件は省き、空の条件（全件表示）は `?q=` として残す
+  if (state.q === DEFAULT_TASK_LIST_QUERY) next.searchParams.delete('q');
+  else next.searchParams.set('q', state.q);
   return next;
 }
 
@@ -189,7 +197,7 @@ export function useTaskListUrlSync(params: {
 }
 
 function legacyQuery(search: Record<string, string | undefined> | undefined): string {
-  const q = search?.q?.trim() ?? '';
+  const q = search?.q === undefined ? DEFAULT_TASK_LIST_QUERY : search.q.trim();
   if (qualifierValues(q, 'sort').length) return q;
   const entry = search?.sort?.split(',')[0];
   if (!entry) return q;

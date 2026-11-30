@@ -235,7 +235,8 @@ describe('条件式のエラーと消去', () => {
     expect(wrapper.findAll('button').some((b) => b.text() === '再試行')).toBe(false);
     await wrapper.get('[role="alert"] button').trigger('click');
     await findTaskLink(wrapper);
-    expect(new URL(window.location.href).searchParams.has('q')).toBe(false);
+    // 条件をすべて消した状態（既定の -is:blocked も外した全件表示）は ?q= として残す
+    expect(new URL(window.location.href).searchParams.get('q')).toBe('');
   });
   it('500 は通常の一覧の再試行を出す', async () => {
     stubFetch({ status: 500, body: { message: 'server-error' } });
@@ -277,7 +278,8 @@ describe('旧 ?label= の移行', () => {
     await vi.waitFor(() => expect(wrapper.text()).toContain('label:bug'));
     await vi.waitFor(() => {
       const params = new URL(window.location.href).searchParams;
-      expect(params.get('q')).toBe('label:bug');
+      // q の無い URL なので、既定の -is:blocked に合成する
+      expect(params.get('q')).toBe('-is:blocked label:bug');
       expect(params.has('label')).toBe(false);
     });
   });

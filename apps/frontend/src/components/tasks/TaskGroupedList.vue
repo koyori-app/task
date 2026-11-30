@@ -79,6 +79,8 @@ const props = defineProps<{
   sorting: TaskListSortingState;
   /** 環境設定「タスク一覧でサブタスクを最初から展開する」。true なら上書きの無い親行を展開して描く */
   expandSubtasks?: boolean;
+  /** 環境設定「タスク一覧にブロック関係の印を出す」 */
+  showBlockMarks?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -90,6 +92,7 @@ const emit = defineEmits<{
   'toggle:assignee': [task: TaskResponse, userId: string, checked: boolean];
   'toggle:label': [task: TaskResponse, labelId: string, checked: boolean];
   'update:sorting': [sorting: TaskListSortingState];
+  editBlocking: [task: TaskResponse];
 }>();
 
 // ---- 群のあいだの DnD（@formkit/drag-and-drop） ----
@@ -554,6 +557,8 @@ async function commitAdding(statusId: string) {
                     (userId, checked) => emit('toggle:assignee', task, userId, checked)
                   "
                   @toggle:label="(labelId, checked) => emit('toggle:label', task, labelId, checked)"
+                  :show-block-marks="showBlockMarks"
+                  @edit-blocking="emit('editBlocking', task)"
                   :members-state="membersState"
                   :on-comment="(body: string) => onComment(task, body)"
                 />
@@ -577,6 +582,8 @@ async function commitAdding(statusId: string) {
                   :comment-pending-task-ids="commentPendingTaskIds"
                   :on-comment="onComment"
                   :implicit="isImplicitBranch(task)"
+                  :show-block-marks="showBlockMarks"
+                  @edit-blocking="emit('editBlocking', $event)"
                   @empty="(empty) => setBranchEmpty(group.status.id, task, empty)"
                   @collapse="expandedTaskIds = { ...expandedTaskIds, [task.id]: false }"
                   @open="emit('open', $event)"

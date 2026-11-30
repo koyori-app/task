@@ -39,6 +39,9 @@ type RowCase = {
   /** 本物のサブタスクの行（TaskSubtaskBranch）は矢印を出さない */
   showSubtaskToggle?: boolean;
   noDeadline?: boolean;
+  /** ブロック関係（TASK-610）。待っている blocker の seq_id と、止めている件数 */
+  blockers?: number[];
+  blockingCount?: number;
 };
 
 /** 2 段目の左の群が詰まる境の行。総当たりではなく、それぞれ 1 つの境を受け持つ */
@@ -149,6 +152,8 @@ function taskOf(row: RowCase): TaskResponse {
     soft_deadline: row.noDeadline ? null : '2026-07-20T00:00:00Z',
     assignees: (row.assignees ?? []) as TaskResponse['assignees'],
     labels: (row.labels ?? []) as TaskResponse['labels'],
+    blockers: (row.blockers ?? []).map((seq) => ({ id: `blocker-${seq}`, seq_id: seq })),
+    blocking_count: row.blockingCount ?? 0,
     created_at: '2026-06-01T00:00:00Z',
     updated_at: '2026-06-01T00:00:00Z',
   };
@@ -156,9 +161,10 @@ function taskOf(row: RowCase): TaskResponse {
 
 const onOpen = fn();
 const onSelect = fn();
+const onEditBlocking = fn();
 
 /** 枠の幅ごとに行を並べる。列の切り替えは一覧（@container）の幅で決まるので、画面幅に依らない */
-function renderRows(widths: number[], rows: RowCase[]) {
+function renderRows(widths: number[], rows: RowCase[], showBlockMarks = false) {
   return () => ({
     components: { TaskGroupedRow },
     setup: () => ({
@@ -169,6 +175,8 @@ function renderRows(widths: number[], rows: RowCase[]) {
       status,
       onOpen,
       onSelect,
+      onEditBlocking,
+      showBlockMarks,
     }),
     template: `
       <div class="flex flex-col gap-4">
@@ -191,8 +199,10 @@ function renderRows(widths: number[], rows: RowCase[]) {
             :depth="row.depth ?? 0"
             :show-subtask-toggle="row.showSubtaskToggle ?? true"
             :on-comment="async () => true"
+            :show-block-marks="showBlockMarks"
             @open="onOpen"
             @select="onSelect"
+            @edit-blocking="onEditBlocking"
           />
         </div>
       </div>`,
@@ -342,6 +352,74 @@ export const Copied: Story = {
 
     await expect(layout()).toEqual(before);
     await expect(copy.querySelector('svg')).toBeNull();
+    await expect(onOpen).not.toHaveBeenCalled();
+    await expect(onSelect).not.toHaveBeenCalled();
+  },
+};
+
+/** ブロック関係のチップを持つ行（TASK-610）。待ち 1 件・複数件・止めている・両方 */
+const BLOCK_ROWS: RowCase[] = [
+  { name: 'p 1 件待ち', projectKey: 'ENG', seqId: 1, blockers: [52] },
+  {
+    name: 'q 複数件待ちと達成率',
+    projectKey: 'TASK',
+    seqId: 123,
+    checklist: true,
+    blockers: [52, 53, 54, 55, 56, 57, 58, 59],
+  },
+  { name: 'r 止めている', projectKey: 'ENG', seqId: 7, blockingCount: 5 },
+  {
+    name: 's 両方とラベル',
+    projectKey: 'ABCDEFGHIJ',
+    seqId: 12345,
+    blockers: [52],
+    blockingCount: 12,
+    labels: [label('l1', 'UX改善', '#10b981')],
+  },
+];
+
+/**
+ * 狭い幅の 2 段目のチップ。書体は既定のまま測る。どの枠・どの行でも、チップは左の群に丸ごと出るか
+ * 見えない 2 行目へ回り、ID の行を押し出さない。見えているチップの上は詳細ではなくチップに当たり、
+ * 押すとブロック関係を開く（詳細も選択も起きない）。広い幅（736px）では 2 段目の ID の並びに出る
+ */
+export const BlockMarks: Story = {
+  render: renderRows(WIDTHS, BLOCK_ROWS, true),
+  play: async ({ canvasElement }) => {
+    onOpen.mockClear();
+    onSelect.mockClear();
+    onEditBlocking.mockClear();
+    const all = await summaries(canvasElement, WIDTHS.length * BLOCK_ROWS.length);
+    const visible: Record<string, number> = {};
+    for (const summary of all) {
+      const row = summary.closest<HTMLElement>('[data-case]')!;
+      const where = `${row.closest('[data-frame]')!.getAttribute('data-frame')}px ${row.dataset.case}`;
+      const left = summary.querySelector<HTMLElement>('[data-row-summary-left]')!;
+      const leftBox = left.getBoundingClientRect();
+      const copy = left.querySelector<HTMLElement>('[data-task-id-copy]')!;
+      await expect(within(copy.getBoundingClientRect(), leftBox), `${where}: ID が群を越える`).toBe(
+        true,
+      );
+      const group = left.querySelector('[data-task-block-mark]')!.parentElement!;
+      const box = group.getBoundingClientRect();
+      const shown = within(box, leftBox);
+      await expect(shown || box.top >= leftBox.bottom - 0.5, `${where}: チップが半端に出る`).toBe(
+        true,
+      );
+      if (!shown) continue;
+      const frame = row.closest('[data-frame]')!.getAttribute('data-frame')!;
+      visible[frame] = (visible[frame] ?? 0) + 1;
+      for (const mark of group.querySelectorAll<HTMLElement>('[data-task-block-mark]')) {
+        await expect(
+          hitAtCenter(mark)?.closest('[data-task-block-mark]'),
+          `${where}: チップの上が詳細に当たる`,
+        ).toBe(mark);
+        await userEvent.click(mark);
+      }
+    }
+    // 一覧が 736px あればどの行もチップが見える
+    await expect(visible['736']).toBe(BLOCK_ROWS.length);
+    await expect(onEditBlocking).toHaveBeenCalled();
     await expect(onOpen).not.toHaveBeenCalled();
     await expect(onSelect).not.toHaveBeenCalled();
   },

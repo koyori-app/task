@@ -235,6 +235,48 @@ describe('useTaskBlocking', () => {
     });
   });
 
+  describe('一覧の行のブロック関係の印と絞り込み', () => {
+    const listKey = [
+      'get',
+      '/v1/tenants/{tenant_id}/projects/{project_id}/tasks',
+      { params: { query: { q: '-is:blocked' } } },
+    ];
+    const taskKey = ['get', '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}', {}];
+    const seed = () => {
+      queryClient.setQueryData(listKey, { tasks: [], total: 0 });
+      queryClient.setQueryData(taskKey, {});
+    };
+    const invalidated = () => [
+      queryClient.getQueryState(listKey)?.isInvalidated,
+      queryClient.getQueryState(taskKey)?.isInvalidated,
+    ];
+
+    it('関係を足すと一覧と詳細を取り直す', async () => {
+      mountHost();
+      await flushPromises();
+      seed();
+      await expect(blocking.addRelation('blocks', 'other-1')).resolves.toBe(true);
+      expect(invalidated()).toEqual([true, true]);
+    });
+
+    it('関係を外すと一覧と詳細を取り直す', async () => {
+      mountHost();
+      await flushPromises();
+      seed();
+      await expect(blocking.removeRelation('rel-1')).resolves.toBe(true);
+      expect(invalidated()).toEqual([true, true]);
+    });
+
+    it('外そうとした関係が既に無い（404）時も一覧と詳細を取り直す', async () => {
+      mountHost();
+      await flushPromises();
+      seed();
+      control.failStatus = 404;
+      await expect(blocking.removeRelation('rel-1')).resolves.toBe(false);
+      expect(invalidated()).toEqual([true, true]);
+    });
+  });
+
   it('削除の失敗は文言を出し false で、relations は取り直さない', async () => {
     mountHost();
     await flushPromises();

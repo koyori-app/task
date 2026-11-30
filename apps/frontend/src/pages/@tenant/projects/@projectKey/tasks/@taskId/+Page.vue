@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Paperclip } from '@lucide/vue';
-import { computed, inject, ref, useTemplateRef } from 'vue';
+import { computed, inject, nextTick, ref, useTemplateRef, watch } from 'vue';
 import { navigate } from 'vike/client/router';
 import { useData } from 'vike-vue/useData';
 import { usePageContext } from 'vike-vue/usePageContext';
@@ -121,6 +121,17 @@ const {
     }
   },
 });
+
+// 一覧の「ブロック関係を編集」（狭い画面・修飾クリック）は #blocking 付きで来る。読み込みを待って送る
+watch(
+  () => !!displayTask.value,
+  async (loaded) => {
+    if (!loaded || typeof window === 'undefined' || window.location.hash !== '#blocking') return;
+    await nextTick();
+    document.getElementById('blocking')?.scrollIntoView({ block: 'start' });
+  },
+  { immediate: true },
+);
 
 // コメントは client 取得（SSR 一回契約の対象外）。読み込み失敗はコメント節の中で
 // 倒し、タスク詳細本体には影響させない

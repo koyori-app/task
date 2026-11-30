@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Paperclip, X } from '@lucide/vue';
-import { computed, ref, useTemplateRef } from 'vue';
+import { computed, nextTick, ref, useTemplateRef, watch } from 'vue';
 
 import TaskActivityFilter from '@/components/tasks/TaskActivityFilter.vue';
 import TaskAttachments from '@/components/tasks/TaskAttachments.vue';
@@ -45,11 +45,14 @@ const props = withDefaults(
     layout?: 'page' | 'pane';
     /** 器が閉じる手段を持つ場合（オーバーレイの × など）は自前の閉じるボタンを出さない */
     showCloseButton?: boolean;
+    /** 正の値で、読み込み後にブロック関係の欄へ送る。値を進めるたびに送り直す */
+    focusBlockingNonce?: number;
   }>(),
   { layout: 'pane', showCloseButton: true },
 );
 
 const profileHref = (userId: string) => userProfileHref(props.tenantDisplayId, userId);
+const paneRoot = ref<HTMLElement | null>(null);
 
 const emit = defineEmits<{
   close: [];
@@ -133,6 +136,17 @@ const {
     emit('close');
   },
 });
+
+// 一覧のブロック関係のチップから開いたとき、読み込みを待ってブロック関係の欄へ送る
+watch(
+  [() => !!displayTask.value, () => props.focusBlockingNonce],
+  async ([loaded, nonce]) => {
+    if (!loaded || !nonce) return;
+    await nextTick();
+    paneRoot.value?.querySelector('[data-task-blocking]')?.scrollIntoView({ block: 'start' });
+  },
+  { immediate: true },
+);
 
 // アクティビティ（コメント）。詳細ページと同じ composable を使い、
 // オーバーレイでも本文と同じ画面でやり取りできるようにする
@@ -299,7 +313,7 @@ function onDeleteDialogCancel(event: Event) {
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-col" @click="onTaskRefClick">
+  <div ref="paneRoot" class="flex h-full min-h-0 flex-col" @click="onTaskRefClick">
     <!--
       横の余白はここで付けない。アクティビティ列の境界線と入力欄の帯を
       器の端まで通すため、余白は本文・列のそれぞれが持つ（TaskDetailHub）。

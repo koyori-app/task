@@ -151,8 +151,10 @@ describe('PreferencesSection（環境設定の画面）', () => {
     const html = await renderToString(app);
 
     expect(html).toContain('aria-checked="false"');
-    // 既定で点けの設定（ガントの依存の矢印、日付の行の自動送り）だけが点け。残った showExperiments は読まぬ
-    expect(html.match(/aria-checked="true"/g) ?? []).toHaveLength(2);
+    // 既定で点けの設定（一覧のブロック関係の印、ガントの依存の矢印、日付の行の自動送り）だけが点け。
+    // 残った showExperiments は読まぬ
+    expect(html.match(/aria-checked="true"/g) ?? []).toHaveLength(3);
+    expect(html).toMatch(/data-setting="taskListBlockMarks"[^]*?aria-checked="true"/);
     expect(html).toMatch(/data-setting="ganttDependencies"[^]*?aria-checked="true"/);
     expect(html).toMatch(/data-setting="advanceDateRowOnPick"[^]*?aria-checked="true"/);
     expect(html).toMatch(/<button[^>]*role="switch"[^>]*disabled/);
@@ -230,6 +232,7 @@ describe('PreferencesSection（環境設定の画面）', () => {
       showExperiments: true,
       emojiFont: 'os',
       expandSubtasksInList: false,
+      taskListBlockMarks: true,
       ganttProgressLine: false,
       ganttDependencies: true,
       advanceDateRowOnPick: true,
