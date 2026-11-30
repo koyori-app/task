@@ -149,6 +149,7 @@ async fn block_relations<C: ConnectionTrait>(
          JOIN tasks o ON o.id = r.blocker_task_id
          JOIN project_statuses os ON os.id = o.status_id
          WHERE r.blocked_task_id = ANY($1) AND ts.is_done_state = false
+           AND t.is_archived = false AND t.deleted_at IS NULL
            AND o.project_id = t.project_id AND o.deleted_at IS NULL
            AND o.is_archived = false AND os.is_done_state = false
          ORDER BY r.blocked_task_id ASC, o.seq_id ASC, o.id ASC",
@@ -176,6 +177,7 @@ async fn block_relations<C: ConnectionTrait>(
          JOIN tasks o ON o.id = r.blocked_task_id
          JOIN project_statuses os ON os.id = o.status_id
          WHERE r.blocker_task_id = ANY($1) AND ts.is_done_state = false
+           AND t.is_archived = false AND t.deleted_at IS NULL
            AND o.project_id = t.project_id AND o.deleted_at IS NULL
            AND o.is_archived = false AND os.is_done_state = false
          GROUP BY r.blocker_task_id",

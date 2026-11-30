@@ -939,6 +939,24 @@ async fn task_query_blocked_and_blocking_follow_open_relations() {
     edit_task(&app, &blocker, |m| m.status_id = Set(done)).await;
     assert_eq!(query(&app, &tp, "is:blocking").await["total"], 0);
     assert_eq!(query(&app, &tp, "is:blocked").await["total"], 0);
+
+    // 自分がアーカイブ済みなら、相手から見たときと同じく関係を数えない
+    let waiter = task(&app, &tp, &status, "archived waiter").await;
+    let stopper = task(&app, &tp, &status, "archived stopper").await;
+    block(&app, &tp, &stopper, &waiter).await;
+    edit_task(&app, &waiter, |m| m.is_archived = Set(true)).await;
+    assert_eq!(query(&app, &tp, "is:archived is:blocked").await["total"], 0);
+    let body = query(&app, &tp, "-is:blocked is:archived").await;
+    assert!(ids(&body).contains(&waiter));
+    assert!(blocker_ids(&body, &waiter).is_empty());
+    edit_task(&app, &waiter, |m| m.is_archived = Set(false)).await;
+    edit_task(&app, &stopper, |m| m.is_archived = Set(true)).await;
+    assert_eq!(
+        query(&app, &tp, "is:archived is:blocking").await["total"],
+        0
+    );
+    let body = query(&app, &tp, "is:archived").await;
+    assert_eq!(row(&body, &stopper)["blocking_count"], 0);
 }
 
 /// 31 件以上の関係でも、行の blockers・blocking_count と relations が欠けない。

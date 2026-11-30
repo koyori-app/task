@@ -110,7 +110,7 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                     // NULL の期限は false に寄せる。否定（-due:overdue など）では期限なしのタスクが残る。
                     Condition::all().add(Expr::expr(any).if_null(false))
                 }
-                // 自分も相手も未完了で、相手が同じプロジェクトの未削除・非アーカイブのときだけ数える。
+                // 自分も相手も未完了・未削除・非アーカイブで、相手が同じプロジェクトのときだけ数える。
                 // task_responses の blockers / blocking_count と同じ定義。否定は NOT EXISTS になる。
                 FilterValue::Blocked => Condition::all().add(Expr::cust(
                     "EXISTS (SELECT 1 FROM task_relations r \
@@ -118,6 +118,7 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                      JOIN tasks o ON o.id = r.blocker_task_id \
                      JOIN project_statuses os ON os.id = o.status_id \
                      WHERE r.blocked_task_id = tasks.id AND ts.is_done_state = false \
+                     AND tasks.is_archived = false AND tasks.deleted_at IS NULL \
                      AND o.project_id = tasks.project_id AND o.deleted_at IS NULL \
                      AND o.is_archived = false AND os.is_done_state = false)",
                 )),
@@ -127,6 +128,7 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                      JOIN tasks o ON o.id = r.blocked_task_id \
                      JOIN project_statuses os ON os.id = o.status_id \
                      WHERE r.blocker_task_id = tasks.id AND ts.is_done_state = false \
+                     AND tasks.is_archived = false AND tasks.deleted_at IS NULL \
                      AND o.project_id = tasks.project_id AND o.deleted_at IS NULL \
                      AND o.is_archived = false AND os.is_done_state = false)",
                 )),
