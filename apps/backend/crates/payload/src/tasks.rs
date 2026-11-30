@@ -56,6 +56,14 @@ pub struct TaskResponse {
     #[serde(default)]
     #[schema(nullable)]
     pub task_type: Option<TaskTypeResponse>,
+    /// このタスクを止めている未完了の blocker（`seq_id` 昇順）。`is:blocked` に当たるタスクだけ
+    /// 非空になる。タスク自身が完了なら空。古いサーバーの応答には無いので、無ければ空
+    #[serde(default)]
+    pub blockers: Vec<TaskBlockerRef>,
+    /// このタスクが止めている未完了タスクの件数。`is:blocking` に当たるタスクだけ 1 以上。
+    /// 古いサーバーの応答には無いので、無ければ 0
+    #[serde(default)]
+    pub blocking_count: u64,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: DateTime<Utc>,
     #[schema(value_type = String, format = "date-time")]
@@ -64,6 +72,14 @@ pub struct TaskResponse {
     pub completed_at: Option<DateTime<Utc>>,
     #[schema(value_type = Option<String>, format = "date-time", nullable)]
     pub deleted_at: Option<DateTime<Utc>>,
+}
+
+/// 一覧の行に出す blocker の参照。表示名は一覧側のプロジェクトキーと `seq_id` から作る
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TaskBlockerRef {
+    #[schema(value_type = String, format = "uuid")]
+    pub id: Uuid,
+    pub seq_id: i32,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema, serde::Deserialize)]
@@ -83,6 +99,8 @@ impl TaskResponse {
         assignees: Vec<TaskAssigneeSummary>,
         labels: Vec<LabelResponse>,
         task_type: Option<TaskTypeResponse>,
+        blockers: Vec<TaskBlockerRef>,
+        blocking_count: u64,
     ) -> Self {
         Self {
             id: model.id,
@@ -106,6 +124,8 @@ impl TaskResponse {
             assignees,
             labels,
             task_type,
+            blockers,
+            blocking_count,
             created_at: model.created_at.with_timezone(&Utc),
             updated_at: model.updated_at.with_timezone(&Utc),
             completed_at: model.completed_at.map(|dt| dt.with_timezone(&Utc)),
@@ -490,6 +510,9 @@ mod tests {
         assert!(!task.require_all_assignees_done);
         // 種別を知らない古いサーバーの応答も読める
         assert!(task.task_type.is_none());
+        // ブロック関係を知らない古いサーバーの応答も読める
+        assert!(task.blockers.is_empty());
+        assert_eq!(task.blocking_count, 0);
     }
 
     /// `task_type` を埋め込んだ応答は、種別の定義ごと読める。

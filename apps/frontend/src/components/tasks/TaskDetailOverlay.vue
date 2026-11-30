@@ -20,6 +20,8 @@ defineProps<{
   projectKey: string;
   /** URL と同じ seq key 形式（例: "ENG-42"） */
   taskId: string;
+  /** 正の値で、読み込み後にブロック関係の欄へ送る（TaskDetailPane へ渡す） */
+  focusBlockingNonce?: number;
 }>();
 
 const emit = defineEmits<{
@@ -79,6 +81,7 @@ function onClose() {
         :tenant-display-id="tenantDisplayId"
         :project-key="projectKey"
         :task-id="taskId"
+        :focus-blocking-nonce="focusBlockingNonce"
         @close="emit('update:open', false)"
         @open-task="emit('open-task', $event)"
         @open-task-ref="emit('open-task-ref', $event)"

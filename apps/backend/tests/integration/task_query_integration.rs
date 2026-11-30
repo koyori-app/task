@@ -783,3 +783,224 @@ async fn task_query_words_do_not_match_across_mention_markers() {
         }
     }
 }
+
+async fn block(app: &TestApp, tp: &TestTenantProject, blocker: &str, blocked: &str) {
+    let r = app
+        .post_json_with_session(
+            &format!("{}/{blocker}/relations", base(tp)),
+            json!({"type":"blocks","target_task_id":blocked}),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::CREATED);
+}
+async fn edit_task(app: &TestApp, id: &str, f: impl FnOnce(&mut entity::tasks::ActiveModel)) {
+    use sea_orm::{ActiveModelTrait, EntityTrait};
+    let mut model: entity::tasks::ActiveModel =
+        entity::tasks::Entity::find_by_id(id.parse::<uuid::Uuid>().unwrap())
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+    f(&mut model);
+    model.update(&app.state.db).await.unwrap();
+}
+async fn done_status(app: &TestApp, tp: &TestTenantProject) -> uuid::Uuid {
+    let r = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/statuses",
+                tp.tenant_id, tp.project_id
+            ),
+            json!({"name":"Done","color":"#336699","position":2,"is_done_state":true}),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let b: Value = r.json().await.unwrap();
+    b["id"].as_str().unwrap().parse().unwrap()
+}
+fn sorted_ids(body: &Value) -> Vec<String> {
+    let mut found = ids(body);
+    found.sort();
+    found
+}
+fn sorted(ids: &[&String]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+    ids.sort();
+    ids
+}
+fn row<'a>(body: &'a Value, id: &str) -> &'a Value {
+    body["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap_or_else(|| panic!("{id} is not in the list"))
+}
+fn blocker_ids(body: &Value, id: &str) -> Vec<String> {
+    row(body, id)["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `is:blocked` / `is:blocking` と行の `blockers` / `blocking_count` は、未完了の相手だけを数え、
+/// 完了・アーカイブ・削除で外れる。完了したタスク自身はどちらの否定でも残る。
+#[tokio::test]
+async fn task_query_blocked_and_blocking_follow_open_relations() {
+    use sea_orm::ActiveValue::Set;
+    let (app, tp, status) = fixture().await;
+    let done = done_status(&app, &tp).await;
+    let blocked = task(&app, &tp, &status, "blocked").await;
+    let first = task(&app, &tp, &status, "first blocker").await;
+    let second = task(&app, &tp, &status, "second blocker").await;
+    let free = task(&app, &tp, &status, "free").await;
+    let finished = task(&app, &tp, &status, "finished but blocked").await;
+    let deleted = task(&app, &tp, &status, "deleted blocker").await;
+    // 後から足した方が seq_id は小さい
+    block(&app, &tp, &second, &blocked).await;
+    block(&app, &tp, &first, &blocked).await;
+    block(&app, &tp, &first, &finished).await;
+    edit_task(&app, &finished, |m| m.status_id = Set(done)).await;
+    block(&app, &tp, &deleted, &free).await;
+    edit_task(&app, &deleted, |m| {
+        m.deleted_at = Set(Some(chrono::Utc::now().into()))
+    })
+    .await;
+
+    let body = query(&app, &tp, "is:blocked").await;
+    assert_eq!(ids(&body), std::slice::from_ref(&blocked));
+    assert_eq!(
+        blocker_ids(&body, &blocked),
+        [first.clone(), second.clone()]
+    );
+    let body = query(&app, &tp, "-is:blocked").await;
+    assert_eq!(
+        sorted_ids(&body),
+        sorted(&[&first, &second, &free, &finished])
+    );
+    assert!(blocker_ids(&body, &finished).is_empty());
+    assert!(blocker_ids(&body, &free).is_empty());
+
+    let body = query(&app, &tp, "is:blocking").await;
+    assert_eq!(sorted_ids(&body), sorted(&[&first, &second]));
+    // 完了した finished は数えない
+    assert_eq!(row(&body, &first)["blocking_count"], 1);
+    assert_eq!(row(&body, &second)["blocking_count"], 1);
+    let body = query(&app, &tp, "-is:blocking").await;
+    assert_eq!(sorted_ids(&body), sorted(&[&blocked, &free, &finished]));
+    assert_eq!(row(&body, &blocked)["blocking_count"], 0);
+
+    for expr in ["is:blocked -is:blocked", "is:blocking -is:blocking"] {
+        assert_eq!(query(&app, &tp, expr).await["total"], 0, "{expr}");
+    }
+
+    // blocker の 1 つが完了: 残りの 1 つで止まったまま
+    edit_task(&app, &first, |m| m.status_id = Set(done)).await;
+    let body = query(&app, &tp, "is:blocked").await;
+    assert_eq!(ids(&body), std::slice::from_ref(&blocked));
+    assert_eq!(blocker_ids(&body, &blocked), std::slice::from_ref(&second));
+    let body = query(&app, &tp, "is:blocking").await;
+    assert_eq!(ids(&body), std::slice::from_ref(&second));
+    let body = query(&app, &tp, "-is:blocking").await;
+    assert_eq!(row(&body, &first)["blocking_count"], 0);
+
+    // 残りの blocker をアーカイブ: 外れる
+    edit_task(&app, &second, |m| m.is_archived = Set(true)).await;
+    assert_eq!(query(&app, &tp, "is:blocked").await["total"], 0);
+    assert_eq!(query(&app, &tp, "is:blocking").await["total"], 0);
+    let body = query(&app, &tp, "-is:blocked").await;
+    assert!(blocker_ids(&body, &blocked).is_empty());
+
+    // 止めている側から見て、相手がアーカイブ・削除・完了になると外れる
+    let blocker = task(&app, &tp, &status, "blocker").await;
+    let target = task(&app, &tp, &status, "target").await;
+    block(&app, &tp, &blocker, &target).await;
+    assert_eq!(
+        ids(&query(&app, &tp, "is:blocking").await),
+        std::slice::from_ref(&blocker)
+    );
+    edit_task(&app, &target, |m| m.is_archived = Set(true)).await;
+    assert_eq!(query(&app, &tp, "is:blocking").await["total"], 0);
+    edit_task(&app, &target, |m| m.is_archived = Set(false)).await;
+    assert_eq!(
+        ids(&query(&app, &tp, "is:blocked").await),
+        std::slice::from_ref(&target)
+    );
+    edit_task(&app, &target, |m| {
+        m.deleted_at = Set(Some(chrono::Utc::now().into()))
+    })
+    .await;
+    assert_eq!(query(&app, &tp, "is:blocking").await["total"], 0);
+    edit_task(&app, &target, |m| m.deleted_at = Set(None)).await;
+    // 自分が完了なら止めていることにしない
+    edit_task(&app, &blocker, |m| m.status_id = Set(done)).await;
+    assert_eq!(query(&app, &tp, "is:blocking").await["total"], 0);
+    assert_eq!(query(&app, &tp, "is:blocked").await["total"], 0);
+
+    // 自分がアーカイブ済みなら、相手から見たときと同じく関係を数えない
+    let waiter = task(&app, &tp, &status, "archived waiter").await;
+    let stopper = task(&app, &tp, &status, "archived stopper").await;
+    block(&app, &tp, &stopper, &waiter).await;
+    edit_task(&app, &waiter, |m| m.is_archived = Set(true)).await;
+    assert_eq!(query(&app, &tp, "is:archived is:blocked").await["total"], 0);
+    let body = query(&app, &tp, "-is:blocked is:archived").await;
+    assert!(ids(&body).contains(&waiter));
+    assert!(blocker_ids(&body, &waiter).is_empty());
+    edit_task(&app, &waiter, |m| m.is_archived = Set(false)).await;
+    edit_task(&app, &stopper, |m| m.is_archived = Set(true)).await;
+    assert_eq!(
+        query(&app, &tp, "is:archived is:blocking").await["total"],
+        0
+    );
+    let body = query(&app, &tp, "is:archived").await;
+    assert_eq!(row(&body, &stopper)["blocking_count"], 0);
+}
+
+/// 31 件以上の関係でも、行の blockers・blocking_count と relations が欠けない。
+#[tokio::test]
+async fn task_block_counts_do_not_truncate_past_a_page() {
+    let (app, tp, status) = fixture().await;
+    let hub = task(&app, &tp, &status, "hub").await;
+    let sink = task(&app, &tp, &status, "sink").await;
+    let mut middles = Vec::new();
+    for i in 0..32 {
+        let middle = task(&app, &tp, &status, &format!("middle {i}")).await;
+        block(&app, &tp, &hub, &middle).await;
+        block(&app, &tp, &middle, &sink).await;
+        middles.push(middle);
+    }
+    let r = app
+        .get_with_session(&format!("{}?limit=200", base(&tp)))
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(row(&body, &hub)["blocking_count"], 32);
+    assert_eq!(blocker_ids(&body, &sink), middles);
+    assert_eq!(blocker_ids(&body, &middles[0]), std::slice::from_ref(&hub));
+
+    let relations = |id: String| {
+        let path = format!("{}/{id}/relations", base(&tp));
+        let app = &app;
+        async move {
+            let r = app.get_with_session(&path).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let hub_rel = relations(hub.clone()).await;
+    let blocks: Vec<&str> = hub_rel["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        blocks,
+        middles.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+    let sink_rel = relations(sink.clone()).await;
+    assert_eq!(sink_rel["blocked_by"].as_array().unwrap().len(), 32);
+}

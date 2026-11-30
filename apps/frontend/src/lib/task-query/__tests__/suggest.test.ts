@@ -6,7 +6,15 @@ import {
   applySuggestion,
   normalizeQueryValue,
 } from '../suggest';
-import { toggleFlag } from '../edit';
+import {
+  hasNonDefaultFilter,
+  hasQualifierValue,
+  hiddenBlockedCountQuery,
+  removeQualifierValue,
+  toggleFlag,
+  toggleSignedFlag,
+} from '../edit';
+import { serializeTaskQuery, tokenizeTaskQuery } from '../tokenize';
 import { describeTaskQueryError, taskQueryErrorsOf } from '../errors';
 describe('normalizeQueryValue', () => {
   it('drops @ from usernames but keeps it on @me, which only the backend reads as myself', () => {
@@ -142,4 +150,85 @@ it('keeps members starting with "me" while @me is typed, with @me first', () => 
     members: [{ id: '1', username: 'meg' }],
   }).map((c) => c.value);
   expect(values.slice(0, 2)).toEqual(['@me', 'meg']);
+});
+
+describe('blocked conditions', () => {
+  it('suggests blocked and blocking after is: and -is:', () => {
+    for (const draft of ['is:', '-is:']) {
+      const context = suggestionContext(draft, draft.length);
+      expect(context).toMatchObject({ kind: 'values', key: 'is' });
+      const values = valueCandidates('is', '', {}).map((c) => c.value);
+      expect(values).toEqual(expect.arrayContaining(['blocked', 'blocking']));
+    }
+  });
+  it('removes only the term with the requested sign', () => {
+    expect(removeQualifierValue('-is:blocked is:subtask', 'is', 'blocked', true)).toBe(
+      'is:subtask',
+    );
+    expect(removeQualifierValue('-is:blocked is:subtask', 'is', 'blocked')).toBe(
+      '-is:blocked is:subtask',
+    );
+    expect(hasQualifierValue('-IS:Blocked', 'is', 'blocked', true)).toBe(true);
+    expect(hasQualifierValue('-is:blocked', 'is', 'blocked')).toBe(false);
+  });
+  it('switches -is:blocked and is:blocked exclusively', () => {
+    expect(toggleSignedFlag('-is:blocked', 'is', 'blocked', false, true)).toBe('is:blocked');
+    expect(toggleSignedFlag('is:blocked label:a', 'is', 'blocked', true, true)).toBe(
+      'label:a -is:blocked',
+    );
+    expect(toggleSignedFlag('-is:blocked is:blocking', 'is', 'blocked', true, false)).toBe(
+      'is:blocking',
+    );
+    expect(toggleSignedFlag('', 'is', 'blocking', false, true)).toBe('is:blocking');
+  });
+  it('treats the default -is:blocked and sort as no filter', () => {
+    expect(hasNonDefaultFilter('-is:blocked')).toBe(false);
+    expect(hasNonDefaultFilter('-is:blocked sort:title')).toBe(false);
+    expect(hasNonDefaultFilter('')).toBe(false);
+    expect(hasNonDefaultFilter('is:blocked')).toBe(true);
+    expect(hasNonDefaultFilter('-is:blocked label:a')).toBe(true);
+    expect(hasNonDefaultFilter('-is:blocking')).toBe(true);
+  });
+  it('builds the hidden blocked count query only while blocked tasks are hidden', () => {
+    expect(hiddenBlockedCountQuery('-is:blocked')).toBe('is:blocked');
+    expect(hiddenBlockedCountQuery('label:a -is:blocked sort:title')).toBe('label:a is:blocked');
+    expect(hiddenBlockedCountQuery('')).toBeNull();
+    expect(hiddenBlockedCountQuery('is:blocked')).toBeNull();
+    expect(hiddenBlockedCountQuery('-is:blocked is:blocked')).toBeNull();
+  });
+  it('keeps other terms intact for random sequences', () => {
+    const pool = [
+      'label:a',
+      '-label:b',
+      'is:subtask',
+      '-is:blocked',
+      'is:blocked',
+      'is:blocking',
+      '"two words"',
+      'word',
+      'sort:title',
+      'status:"In Progress"',
+    ];
+    let seed = 42;
+    const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+    for (let i = 0; i < 200; i++) {
+      const terms = Array.from({ length: next() % 6 }, () => pool[next() % pool.length]!);
+      const expr = terms.join(' ');
+      // 往復で崩れない
+      const once = serializeTaskQuery(tokenizeTaskQuery(expr));
+      expect(serializeTaskQuery(tokenizeTaskQuery(once))).toBe(once);
+      // 付けたら逆符号は消え、ほかの項は残る（並びは serialize が整える）
+      const on = toggleSignedFlag(expr, 'is', 'blocked', true, true);
+      expect(hasQualifierValue(on, 'is', 'blocked', true)).toBe(true);
+      expect(hasQualifierValue(on, 'is', 'blocked')).toBe(false);
+      const others = (q: string) =>
+        tokenizeTaskQuery(q)
+          .filter(
+            (t) => !(t.kind === 'qualifier' && t.key === 'is' && t.values.includes('blocked')),
+          )
+          .map((t) => serializeTaskQuery([t]))
+          .sort();
+      expect(others(on)).toEqual(others(expr));
+    }
+  });
 });

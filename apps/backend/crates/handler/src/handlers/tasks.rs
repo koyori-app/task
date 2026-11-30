@@ -1994,7 +1994,7 @@ pub async fn list_relations(
             .into_iter()
             .map(|t| (t.id, t))
             .collect();
-    let blocks: Vec<RelationEntry> = blocks_rels
+    let mut blocks: Vec<RelationEntry> = blocks_rels
         .into_iter()
         .filter_map(|rel| {
             blocked_tasks
@@ -2027,7 +2027,7 @@ pub async fn list_relations(
             .into_iter()
             .map(|t| (t.id, t))
             .collect();
-    let blocked_by: Vec<RelationEntry> = blocked_rels
+    let mut blocked_by: Vec<RelationEntry> = blocked_rels
         .into_iter()
         .filter_map(|rel| {
             blocker_tasks
@@ -2038,6 +2038,16 @@ pub async fn list_relations(
                 })
         })
         .collect();
+
+    // 一覧の行の blockers（seq_id 昇順）とホバーカードの並びを揃える
+    for entries in [&mut blocks, &mut blocked_by] {
+        entries.sort_by(|a, b| {
+            a.task
+                .seq_id
+                .cmp(&b.task.seq_id)
+                .then(a.relation_id.cmp(&b.relation_id))
+        });
+    }
 
     Ok(Json(TaskRelationsResponse {
         parent: match parent {

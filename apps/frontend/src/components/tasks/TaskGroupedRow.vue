@@ -23,6 +23,7 @@ import type { TaskRowField } from '@/composables/useTaskRowMutations';
 import { TASK_ROW_GRID } from '@/components/tasks/task-grouped-columns';
 import TaskAssigneePicker from '@/components/tasks/TaskAssigneePicker.vue';
 import LabelMark from '@/components/tasks/LabelMark.vue';
+import TaskBlockMark from '@/components/tasks/TaskBlockMark.vue';
 import TaskChecklistProgress from '@/components/tasks/TaskChecklistProgress.vue';
 import TaskIdCopyButton from '@/components/tasks/TaskIdCopyButton.vue';
 import UserAvatar from '@/components/UserAvatar.vue';
@@ -55,6 +56,8 @@ const props = withDefaults(
     showSubtaskToggle?: boolean;
     /** 一覧では 1 段だけネスト表示する。 */
     depth?: 0 | 1;
+    /** ブロック関係のチップを出すか（環境設定 taskListBlockMarks） */
+    showBlockMarks?: boolean;
     /** コメントの追加。成功したときだけ下書きを捨てるので、成否を返してもらう */
     onComment: (body: string) => Promise<boolean>;
   }>(),
@@ -75,6 +78,7 @@ const emit = defineEmits<{
   'update:softDeadline': [iso: string | null];
   'toggle:assignee': [userId: string, checked: boolean];
   'toggle:label': [labelId: string, checked: boolean];
+  editBlocking: [];
 }>();
 
 // 表示（並び・ラベル・色・アイコン）はテーブル表示と同じ定義を使う。
@@ -348,6 +352,16 @@ function selectFromKeyboard(event: KeyboardEvent) {
               :done="checklist.done"
               :total="checklist.total"
             />
+            <TaskBlockMark
+              v-if="showBlockMarks"
+              class="mr-1"
+              :task-id="task.id"
+              :seq-id="task.seq_id"
+              :project-key="projectKey"
+              :blockers="task.blockers"
+              :blocking-count="task.blocking_count"
+              @edit="emit('editBlocking')"
+            />
             <span
               v-for="label in task.labels"
               :key="label.id"
@@ -411,6 +425,17 @@ function selectFromKeyboard(event: KeyboardEvent) {
                 class="font-mono"
                 :done="checklist.done"
                 :total="checklist.total"
+              />
+              <!-- 的（after）より上に置き、押したら詳細ではなくブロック関係を開く -->
+              <TaskBlockMark
+                v-if="showBlockMarks"
+                class="relative z-10"
+                :task-id="task.id"
+                :seq-id="task.seq_id"
+                :project-key="projectKey"
+                :blockers="task.blockers"
+                :blocking-count="task.blocking_count"
+                @edit="emit('editBlocking')"
               />
               <!-- ラベルは 1 つの塊。64px 以上残れば 1 行目に入って残りの幅まで伸び、名前を省略する -->
               <span

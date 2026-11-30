@@ -102,3 +102,51 @@ describe('buttons unselect what they show as selected', () => {
     w.unmount();
   });
 });
+
+describe('ブロック関係の段', () => {
+  const item = (w: ReturnType<typeof setup>, text: string) =>
+    w.findAll('[role="menuitemcheckbox"]').find((e) => e.text() === text)!;
+  it('その他に「ブロック関係」の見出しと 3 項目を出す', () => {
+    const w = setup('');
+    expect(w.text()).toContain('ブロック関係');
+    for (const text of ['着手できる', 'ブロック中', '他を止めている'])
+      expect(item(w, text).exists()).toBe(true);
+    w.unmount();
+  });
+  it('-is:blocked は「以外」を付けずに「着手できる」と出し、チェックが付く', () => {
+    const w = setup('-is:blocked');
+    expect(w.text()).toContain('その他: 着手できる');
+    expect(w.text()).not.toContain('以外');
+    expect(item(w, '着手できる').attributes('aria-checked')).toBe('true');
+    expect(item(w, 'ブロック中').attributes('aria-checked')).toBe('false');
+    w.unmount();
+  });
+  it('複数選んだら件数を出す', () => {
+    const w = setup('-is:blocked is:blocking');
+    expect(w.text()).toContain('その他: 2 件');
+    w.unmount();
+  });
+  it('既定の -is:blocked の後ろに足した除外も数える', () => {
+    const w = setup('-is:blocked -is:archived');
+    expect(w.text()).toContain('その他: 2 件');
+    w.unmount();
+  });
+  it('着手できるからブロック中へ切り替えると -is:blocked を外して is:blocked にする', async () => {
+    const w = setup('label:保留 -is:blocked');
+    await item(w, 'ブロック中').trigger('click');
+    expect(w.emitted('update:modelValue')!.at(-1)).toEqual(['label:保留 is:blocked']);
+    await w.setProps({ modelValue: 'label:保留 is:blocked' });
+    await item(w, '着手できる').trigger('click');
+    expect(w.emitted('update:modelValue')!.at(-1)).toEqual(['label:保留 -is:blocked']);
+    w.unmount();
+  });
+  it('他を止めているを付け外しする', async () => {
+    const w = setup('-is:blocked');
+    await item(w, '他を止めている').trigger('click');
+    expect(w.emitted('update:modelValue')!.at(-1)).toEqual(['-is:blocked is:blocking']);
+    await w.setProps({ modelValue: '-is:blocked is:blocking' });
+    await item(w, '他を止めている').trigger('click');
+    expect(w.emitted('update:modelValue')!.at(-1)).toEqual(['-is:blocked']);
+    w.unmount();
+  });
+});

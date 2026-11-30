@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import { PRIORITY_QUERY_LABELS, normalizeQueryValue as normalize } from '@/lib/task-query/suggest';
-import { Dropdown, type DropdownItem } from '@koyori-app/ui-vue';
+import { Dropdown, type DropdownItem, type DropdownSection } from '@koyori-app/ui-vue';
 import {
+  hasQualifierValue,
   qualifierValues,
   removeQualifierValue,
   setQualifierValues,
   toggleFlag,
+  toggleSignedFlag,
 } from '@/lib/task-query/edit';
 import { tokenizeTaskQuery, type TaskQueryKey } from '@/lib/task-query/tokenize';
 const props = defineProps<{
@@ -50,14 +52,44 @@ function relatedActive(key: (typeof keys)[number]) {
         (key === 'is' && ['author', 'in'].includes(t.key))),
   );
 }
+/** 「その他」のブロック関係の段。`-is:blocked` は「以外」を付けずに「着手できる」と読む */
+const blockChoices = [
+  { value: 'blocked', negated: true, label: '着手できる' },
+  { value: 'blocked', negated: false, label: 'ブロック中' },
+  { value: 'blocking', negated: false, label: '他を止めている' },
+] as const;
+const otherChoices = [
+  ['archived', 'アーカイブ済み'],
+  ['subtask', 'サブタスクだけ'],
+] as const;
+function otherCaption() {
+  const chosen = [
+    ...blockChoices
+      .filter((c) => hasQualifierValue(props.modelValue, 'is', c.value, c.negated))
+      .map((c) => c.label),
+    ...otherChoices.filter(([value]) => selected('is', value)).map(([, label]) => label),
+    // 手入力の除外（`-is:archived` など）は「以外」を付ける
+    // 既定の `-is:blocked` の後ろに足した項も数えるよう、除外の `is` 項をすべて見る
+    ...tokenizeTaskQuery(props.modelValue)
+      .flatMap((t) => (t.kind === 'qualifier' && t.key === 'is' && t.negated ? t.values : []))
+      .filter((v) => normalize('is', v) !== 'blocked')
+      .map(
+        (v) =>
+          `${[...otherChoices, ['blocking', '他を止めている'] as const].find(([value]) => value === normalize('is', v))?.[1] ?? v}以外`,
+      ),
+  ];
+  if (!chosen.length) return names.is;
+  return `${names.is}: ${chosen.length > 1 ? `${chosen.length} 件` : chosen[0]}`;
+}
 function caption(key: (typeof keys)[number]) {
+  if (key === 'is') return otherCaption();
   if ((key === 'label' || key === 'assignee') && selected('no', key))
     return `${names[key]}: ${key === 'label' ? 'ラベルなし' : '担当者なし'}`;
   const positive = qualifierValues(props.modelValue, key);
   const excluded = qualifierValues(props.modelValue, key, true);
   const values = positive.length ? positive : excluded;
   return values.length
-    ? `${names[key]}: ${values.length > 1 ? `${values.length} 件` : (options(key).find((o) => normalize(key, JSON.parse(String(o.value))[1]) === normalize(key, values[0]!))?.label ?? values[0])}${!positive.length ? '以外' : ''}`
+    ? `${names[key]}: ${values.length > 1 ? `${values.length} 件` : ((options(key) as DropdownItem[]).find((o) => normalize(key, JSON.parse(String(o.value))[1]) === normalize(key, values[0]!))?.label ?? values[0])}${!positive.length ? '以外' : ''}`
     : names[key];
 }
 function toggle(key: TaskQueryKey, value: string) {
@@ -71,7 +103,7 @@ function toggle(key: TaskQueryKey, value: string) {
         ]),
   );
 }
-function options(key: (typeof keys)[number]): DropdownItem[] {
+function options(key: (typeof keys)[number]): DropdownItem[] | DropdownSection[] {
   const choices =
     key === 'status'
       ? props.statuses.map((v) => [v.name, v.name])
@@ -89,10 +121,7 @@ function options(key: (typeof keys)[number]): DropdownItem[] {
                   ['<7d', '7 日以内'],
                   ['<30d', '30 日以内'],
                 ]
-              : [
-                  ['archived', 'アーカイブ済み'],
-                  ['subtask', 'サブタスクだけ'],
-                ];
+              : otherChoices;
   const items: DropdownItem[] = choices.map(([value, label]) => ({
     value: JSON.stringify([key, value!]),
     label: label!,
@@ -120,6 +149,19 @@ function options(key: (typeof keys)[number]): DropdownItem[] {
         checked: selected(k as TaskQueryKey, v!),
       });
     }
+  if (key === 'is')
+    return [
+      {
+        heading: 'ブロック関係',
+        items: blockChoices.map((c) => ({
+          value: JSON.stringify(['is', c.value, c.negated]),
+          label: c.label,
+          kind: 'checkbox',
+          checked: hasQualifierValue(props.modelValue, 'is', c.value, c.negated),
+        })),
+      },
+      { items },
+    ];
   return items;
 }
 const menus = computed(() =>
@@ -131,8 +173,19 @@ const menus = computed(() =>
   })),
 );
 function select(_key: (typeof keys)[number], encoded: string) {
-  const [key, value] = JSON.parse(encoded) as [TaskQueryKey, string];
-  if (key === 'due')
+  const [key, value, negated] = JSON.parse(encoded) as [TaskQueryKey, string, boolean?];
+  if (negated !== undefined)
+    emit(
+      'update:modelValue',
+      toggleSignedFlag(
+        props.modelValue,
+        key,
+        value,
+        negated,
+        !hasQualifierValue(props.modelValue, key, value, negated),
+      ),
+    );
+  else if (key === 'due')
     emit('update:modelValue', setQualifierValues(props.modelValue, key, value ? [value] : []));
   else if (['no', 'is', 'author', 'in'].includes(key))
     emit('update:modelValue', toggleFlag(props.modelValue, key, value, !selected(key, value)));

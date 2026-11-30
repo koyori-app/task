@@ -5,7 +5,10 @@ import TaskTableTitleCell from '../TaskTableTitleCell.vue';
 
 enableAutoUnmount(afterEach);
 
-function mountCell(narrow: boolean) {
+function mountCell(
+  narrow: boolean,
+  extra: { showBlockMarks?: boolean; blockers?: { id: string; seq_id: number }[] } = {},
+) {
   return mount(TaskTableTitleCell, {
     props: {
       tenantDisplayId: 'acme',
@@ -14,6 +17,8 @@ function mountCell(narrow: boolean) {
       title: 'タイトル',
       priority: 'High',
       narrow,
+      taskId: 't-42',
+      ...extra,
     },
   });
 }
@@ -52,5 +57,38 @@ describe('TaskTableTitleCell', () => {
     await wrapper.get('a[data-task-seq-key]').trigger('click', { button: 0 });
     expect(wrapper.emitted('select')).toEqual([[42]]);
     delete (navigator as { clipboard?: unknown }).clipboard;
+  });
+
+  describe('ブロック関係のチップ', () => {
+    const blockers = [
+      { id: 'b-52', seq_id: 52 },
+      { id: 'b-60', seq_id: 60 },
+    ];
+    it.each([true, false])(
+      'narrow=%s でもチップを出し、押すと select ではなく editBlocking',
+      async (narrow) => {
+        const wrapper = mountCell(narrow, { showBlockMarks: true, blockers });
+        const mark = wrapper.get('[data-task-block-mark="blocked"]');
+        expect(mark.text()).toBe('ENG-52 ほか 1 件待ち');
+        expect(mark.attributes('data-task-id')).toBe('t-42');
+        await mark.trigger('click');
+        expect(wrapper.emitted('editBlocking')).toEqual([[42]]);
+        expect(wrapper.emitted('select')).toBeUndefined();
+      },
+    );
+    it('narrow ではチップを的（after）より上に置く', () => {
+      const wrapper = mountCell(true, { showBlockMarks: true, blockers });
+      expect(wrapper.get('[data-task-block-mark]').element.parentElement!.className).toContain(
+        'z-10',
+      );
+    });
+    it('環境設定がオフならチップを出さない', () => {
+      for (const narrow of [true, false])
+        expect(
+          mountCell(narrow, { showBlockMarks: false, blockers })
+            .find('[data-task-block-mark]')
+            .exists(),
+        ).toBe(false);
+    });
   });
 });

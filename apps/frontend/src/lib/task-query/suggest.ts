@@ -96,7 +96,7 @@ const fixed: Partial<Record<TaskQueryKey, string[]>> = {
   priority: ['critical_fire', 'critical', 'high', 'medium', 'low', 'trivial'],
   due: ['overdue', '<1d', '<7d', '<30d'],
   no: ['assignee', 'label'],
-  is: ['archived', 'subtask'],
+  is: ['blocked', 'blocking', 'archived', 'subtask'],
   in: ['title', 'comment'],
   sort: ['created', 'updated', 'key', 'status', 'title', 'assignee', 'priority', 'due'],
 };

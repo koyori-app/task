@@ -1,7 +1,7 @@
 ---
 title: URL
 description: フロントエンドの URL と識別子、それを定義する Vike のページファイルの対応
-updated: 2026-11-28
+updated: 2026-11-30
 sidebar:
   order: 1
 ---
@@ -89,7 +89,7 @@ sidebar:
 
 | URL | 説明 |
 |-----|------|
-| `/{tenant}/projects/{key}/tasks` | タスク一覧。`?view=table`（既定は List）、`?page=`、`?q=条件式`、`?selected=KEY-N`（分割ビューで選択中のタスク）を持ち、既定値は URL から省く。URL は replaceState で書く |
+| `/{tenant}/projects/{key}/tasks` | タスク一覧。`?view=table`（既定は List）、`?page=`、`?q=条件式`、`?selected=KEY-N`（分割ビューで選択中のタスク）を持ち、既定値は URL から省く。`q` の既定はブロック中を隠す `-is:blocked` で、`q` が無い URL はこの条件で開く。条件を空にした全件表示は `?q=` として残す。URL は replaceState で書く |
 | `/{tenant}/projects/{key}/tasks/{KEY-N}` | タスク詳細 |
 | `/{tenant}/projects/{key}/docs` | ドキュメント一覧（[Drive](/dev/features/drive)のドキュメント画面）。`?q=` でタイトル検索 |
 | `/{tenant}/projects/{key}/docs/{file_id}` | ドキュメント詳細。`{file_id}` は Drive ファイルの UUID。`?edit=1` で編集モード |

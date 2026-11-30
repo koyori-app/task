@@ -9,6 +9,8 @@ import type { components } from '@/generated/api';
 
 const TASK_RELATION_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/relations/{relation_id}' as const;
+const LIST_TASKS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks' as const;
+const GET_TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
 
 export type RelationEntry = components['schemas']['RelationEntry'];
 export type BlockingRelationType = 'blocks' | 'blocked_by';
@@ -94,6 +96,9 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
       queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] }),
+      // 一覧の行のブロック関係の印・`is:blocked` の絞り込み・隠した件数も変わる
+      queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
+      queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
     ]);
   }
 
@@ -139,6 +144,8 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
             queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] }),
+            queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
+            queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
           ]);
         }
         return false;

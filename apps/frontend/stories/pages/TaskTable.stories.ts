@@ -536,7 +536,13 @@ function createMockFetch(
       .filter((t) => t.kind !== 'qualifier' && !t.negated)
       .map((t) => (t.kind !== 'qualifier' ? t.text : ''));
     function filterQuery<
-      T extends { title?: string; status_id?: string; labels?: { id?: string; name?: string }[] },
+      T extends {
+        title?: string;
+        status_id?: string;
+        labels?: { id?: string; name?: string }[];
+        blockers?: unknown[];
+        blocking_count?: number;
+      },
     >(tasks: T[]): T[] {
       return tasks.filter((task) =>
         tokens.every((t) => {
@@ -554,6 +560,9 @@ function createMockFetch(
                   l.name ?? sampleLabels.find((label) => label.id === l.id)?.name ?? '',
                 ),
               ) ?? false;
+          // 一覧の既定の -is:blocked（TASK-610）。blocker の無いタスクは残る
+          else if (t.key === 'is' && t.values.includes('blocked')) match = !!task.blockers?.length;
+          else if (t.key === 'is' && t.values.includes('blocking')) match = !!task.blocking_count;
           return t.negated ? !match : match;
         }),
       );

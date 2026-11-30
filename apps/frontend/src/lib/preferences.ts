@@ -25,6 +25,12 @@ export const PREFERENCE_TABLE = {
       'プロジェクトのタスク一覧の List 表示で、親タスクの行の下にサブタスクを開いた状態で出します。行の矢印で個別に閉じられます。',
     default: false,
   },
+  taskListBlockMarks: {
+    name: 'タスク一覧にブロック関係の印を出す',
+    description:
+      'プロジェクトのタスク一覧の List と Table で、ほかのタスクを待っている行と、ほかのタスクを止めている行に印を出します。印に重ねると相手のタスクを一覧で出します。',
+    default: true,
+  },
   assignSelfOnCreate: {
     name: 'タスク作成時に自分を担当者にする',
     description: '新しくタスクを作るとき、最初から自分を担当者に入れます。作成する前に外せます。',

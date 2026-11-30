@@ -63,6 +63,7 @@ import { buildTasksListQueryParams, taskListPlaceholderData } from './task-list-
 import { keepTaskListFocusAcrossSplit } from './task-list-split-focus';
 import { popOverlayParent, pushOverlayParent } from '@/components/tasks/overlay-parent-stack';
 import {
+  DEFAULT_TASK_LIST_QUERY,
   parseTaskListUrlState,
   useTaskListUrlSync,
   useLegacyLabelMigration,
@@ -72,13 +73,20 @@ import TaskGroupedList from '@/components/tasks/TaskGroupedList.vue';
 import TaskGroupQuery from '@/components/tasks/TaskGroupQuery.vue';
 import type { TaskGroup } from '@/components/tasks/task-grouped-columns';
 import TaskDetailOverlay from '@/components/tasks/TaskDetailOverlay.vue';
+import TaskBlockHoverCard from '@/components/tasks/TaskBlockHoverCard.vue';
 import { useTaskRowMutations } from '@/composables/useTaskRowMutations';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
 import { type TaskListSortingState } from '@/components/tasks/task-list-sort';
 
 import TaskQueryField from '@/components/tasks/query/TaskQueryField.vue';
 import TaskFilterBar from '@/components/tasks/query/TaskFilterBar.vue';
-import { sortOf, setSort, hasFilter } from '@/lib/task-query/edit';
+import {
+  sortOf,
+  setSort,
+  hasNonDefaultFilter,
+  hiddenBlockedCountQuery,
+  removeQualifierValue,
+} from '@/lib/task-query/edit';
 import type { SuggestData } from '@/lib/task-query/suggest';
 import { taskQueryErrorsOf, describeTaskQueryError } from '@/lib/task-query/errors';
 // ---- 定数 ----
@@ -106,6 +114,8 @@ interface TaskRow {
   labels: TaskLabel[];
   due_date?: string;
   completed_at?: string;
+  blockers: TaskResponse['blockers'];
+  blocking_count: TaskResponse['blocking_count'];
 }
 
 // ---- ページコンテキスト ----
@@ -203,6 +213,32 @@ function onSelectRow(seqId: number) {
   selectedTaskId.value = taskSeqKey(projectKey.value, seqId);
 }
 
+/**
+ * 行のブロック関係のチップと、そのホバーカードの「ブロック関係を編集」。
+ * 広い画面は詳細（List はオーバーレイ、Table は右ペイン）で開いてブロック関係へ送り、
+ * 狭い画面は詳細ページの `#blocking` へ遷移する。同じタスクでも nonce を進めて送り直す
+ */
+const focusBlocking = ref<{ key: string; nonce: number } | null>(null);
+const focusBlockingNonce = computed(() =>
+  focusBlocking.value && focusBlocking.value.key === selectedTaskId.value
+    ? focusBlocking.value.nonce
+    : 0,
+);
+// 別のタスクへ移ったら（行・子タスク・参照・閉じる・プロジェクトの切り替えのどれでも）送り先を捨てる。
+// 残すと同じタスクへ戻ったときに作り直した詳細がまたブロック関係へ送る
+watch(selectedTaskId, (key) => {
+  if (focusBlocking.value?.key !== key) focusBlocking.value = null;
+});
+function openBlockingSection(seqId: number) {
+  if (!canInline.value) {
+    void navigate(`${taskDetailHref(tenantDisplayId.value, projectKey.value, seqId)}#blocking`);
+    return;
+  }
+  const nonce = (focusBlocking.value?.nonce ?? 0) + 1;
+  onSelectRow(seqId);
+  focusBlocking.value = { key: taskSeqKey(projectKey.value, seqId), nonce };
+}
+
 function closeDetail() {
   selectedTaskId.value = null;
 }
@@ -221,13 +257,16 @@ const view = ref<TaskListView>(initialListState.view);
 const isListView = computed(() => view.value === 'list');
 // 環境設定。true なら List 表示の親行を、サブタスクを開いた状態で描く
 const expandSubtasks = usePreference('expandSubtasksInList');
+// 環境設定。行のブロック関係のチップとホバーカードだけを切り替える（既定の -is:blocked は変えない）
+const showBlockMarks = usePreference('taskListBlockMarks');
 
 const query = ref(initialListState.q);
-const filtering = computed(() => hasFilter(query.value));
+// 既定の -is:blocked だけなら絞り込み扱いにせず、List の親子と空のステータス群を保つ
+const filtering = computed(() => hasNonDefaultFilter(query.value));
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 const queryOpened = ref(false);
 watch(projectKey, () => {
-  query.value = '';
+  query.value = DEFAULT_TASK_LIST_QUERY;
   queryOpened.value = false;
 });
 // ---- サーバーサイドページネーション ----
@@ -515,6 +554,35 @@ const queryErrors = computed(() =>
     ? (taskGroups.value.find((g) => g.queryErrors)?.queryErrors ?? null)
     : taskQueryErrorsOf(tasksQuery.error.value),
 );
+// ---- 既定の -is:blocked で隠したブロック中のタスクの件数 ----
+// 並び順を外した条件で数えるので、並び替えでは取り直さない。キーは一覧と同じ接頭辞なので、
+// タスクの更新・ブロック関係の変更・SSE の無効化で一覧と一緒に取り直す
+const hiddenBlockedQuery = computed(() => hiddenBlockedCountQuery(query.value));
+const hiddenBlockedParams = computed(() => ({
+  params: {
+    path: { tenant_id: tenantId.value!, project_id: projectId.value! },
+    query: { limit: 1, q: hiddenBlockedQuery.value ?? '', timezone },
+  },
+}));
+const hiddenBlockedCount = useQuery({
+  queryKey: computed(() => ['get', LIST_TASKS_PATH, hiddenBlockedParams.value]),
+  queryFn: async ({ signal }) => {
+    const { data, error } = await fetchClient.GET(LIST_TASKS_PATH, {
+      ...hiddenBlockedParams.value,
+      signal,
+    });
+    if (error) throw error;
+    return data;
+  },
+  enabled: computed(() => !!tenantId.value && !!projectId.value && !!hiddenBlockedQuery.value),
+  retry: false,
+});
+const hiddenBlockedTotal = computed(() =>
+  hiddenBlockedQuery.value && !queryErrors.value ? (hiddenBlockedCount.data.value?.total ?? 0) : 0,
+);
+function showBlockedTasks() {
+  query.value = removeQualifierValue(query.value, 'is', 'blocked', true);
+}
 const filteredTotal = computed(() =>
   isListView.value
     ? taskGroups.value.length === workflowStatuses.value.length &&
@@ -554,6 +622,8 @@ const taskRows = computed<TaskRow[]>(() => {
       labels: t.labels,
       due_date: t.soft_deadline ?? undefined,
       completed_at: t.completed_at ?? undefined,
+      blockers: t.blockers,
+      blocking_count: t.blocking_count,
     };
   });
 });
@@ -679,6 +749,11 @@ const columns: ColumnDef<TaskTableFeatures, TaskRow>[] = [
         segments: matches.value[task.id]?.title ?? undefined,
         snippets: matches.value[task.id]?.snippets ?? [],
         onSelect: onSelectRow,
+        taskId: task.id,
+        blockers: task.blockers,
+        blockingCount: task.blocking_count,
+        showBlockMarks: showBlockMarks.value,
+        onEditBlocking: openBlockingSection,
       });
     },
   },
@@ -993,6 +1068,15 @@ const columnItems = computed<DropdownItem[]>(() =>
             />
           </div>
 
+          <div
+            v-if="hiddenBlockedTotal > 0"
+            class="flex items-center gap-2 text-xs text-muted-foreground"
+            data-hidden-blocked
+          >
+            <span>ブロック中の {{ hiddenBlockedTotal }} 件を隠しています</span
+            ><Button variant="ghost" label="表示する" @click="showBlockedTasks" />
+          </div>
+
           <!-- 表示形式の切り替え。既定は List -->
           <div class="flex items-center gap-1 border-b" role="tablist" aria-label="表示形式">
             <button
@@ -1101,7 +1185,9 @@ const columnItems = computed<DropdownItem[]>(() =>
               :create-errors="rowMutations.createErrors.value"
               :sorting="sorting"
               :expand-subtasks="expandSubtasks"
+              :show-block-marks="showBlockMarks"
               @open="openOverlay"
+              @edit-blocking="(task) => openBlockingSection(task.seq_id)"
               @more="loadMoreInGroup"
               @update:status="(task, statusId) => rowMutations.setStatus(task, statusId)"
               @update:priority="(task, priority) => rowMutations.setPriority(task, priority)"
@@ -1162,6 +1248,17 @@ const columnItems = computed<DropdownItem[]>(() =>
               </DataListRow>
             </DataList>
           </div>
+          <TaskBlockHoverCard
+            :container="taskListScroller"
+            :tenant-id="tenantId"
+            :project-id="projectId"
+            :project-key="projectKey"
+            :tenant-display-id="tenantDisplayId"
+            :statuses="workflowStatuses"
+            :disabled="!showBlockMarks"
+            @edit-blocking="openBlockingSection"
+            @open-task="onSelectRow"
+          />
 
           <!-- ページネーション（API total 連動のサーバーサイド）。
                List 表示はステータスごとに「もっと見る」で伸ばすのでページャは出さない -->
@@ -1213,6 +1310,7 @@ const columnItems = computed<DropdownItem[]>(() =>
             :tenant-display-id="tenantDisplayId"
             :project-key="projectKey"
             :task-id="selectedTaskId ?? ''"
+            :focus-blocking-nonce="focusBlockingNonce"
             @close="closeDetail"
             @open-task="openOverlay"
             @open-task-ref="openTaskRefInPane"
@@ -1232,6 +1330,7 @@ const columnItems = computed<DropdownItem[]>(() =>
       :tenant-display-id="tenantDisplayId"
       :project-key="projectKey"
       :task-id="overlayRenderedTaskSeqKey"
+      :focus-blocking-nonce="focusBlockingNonce"
       @open-task="openTaskFromOverlay"
       @open-task-ref="openTaskRefFromOverlay"
       @update:open="onOverlayOpenChange"
