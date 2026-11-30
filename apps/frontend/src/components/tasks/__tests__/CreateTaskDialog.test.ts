@@ -65,6 +65,7 @@ import {
 import { PRIORITY_CONFIG } from '@/lib/task-display';
 import { DEADLINE_ORDER_MESSAGE } from '@/lib/task-date';
 import { usePreferencesStore } from '@/stores/preferences';
+import { useAuthStore } from '@/stores/auth';
 
 // 「続けて作成」はブラウザに覚えさせるので、テストの間で持ち越さない
 beforeEach(() => localStorage.clear());
@@ -2141,6 +2142,7 @@ describe('CreateTaskDialog initialAssigneeIds', () => {
   });
 
   afterEach(() => {
+    setActivePinia(undefined);
     document.body.innerHTML = '';
   });
 
@@ -2150,6 +2152,64 @@ describe('CreateTaskDialog initialAssigneeIds', () => {
     getForm().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await flushPromises();
   };
+
+  function selfAssignmentPinia(enabled: boolean) {
+    const pinia = createPinia();
+    useAuthStore(pinia).setUser({
+      id: 'user-1',
+      username: 'yupix',
+      email: 'yupix@example.com',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+    });
+    usePreferencesStore(pinia).set('assignSelfOnCreate', enabled);
+    return pinia;
+  }
+
+  it('環境設定が有効なら hydrate 後に自分を選び、続けて作成しても自分を送る', async () => {
+    isHydrated.value = false;
+    const wrapper = mountDialog(queryClient, { members, plugins: [selfAssignmentPinia(true)] });
+    await nextTick();
+    expect(assigneeTrigger().textContent).not.toContain('yupix');
+    isHydrated.value = true;
+    await nextTick();
+    expect(assigneeTrigger().textContent).toContain('yupix');
+    const keepOpen = [
+      ...document.body.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    ].find((input) => input.closest('label')?.textContent?.includes('続けて作成'))!;
+    await new DOMWrapper(keepOpen).setValue(true);
+
+    for (const title of ['1 件目', '2 件目']) {
+      await new DOMWrapper(getTitleInput()).setValue(title);
+      await submit();
+    }
+
+    expect(wrapper.emitted('created')).toHaveLength(2);
+    expect(mutateAsync.mock.calls.map(([input]) => input.body.assignees)).toEqual([
+      [{ user_id: 'user-1', role: 'primary' }],
+      [{ user_id: 'user-1', role: 'primary' }],
+    ]);
+    wrapper.unmount();
+  });
+
+  it.each([
+    { enabled: false, candidates: members, initialAssigneeIds: undefined },
+    { enabled: true, candidates: members.slice(1), initialAssigneeIds: undefined },
+    { enabled: true, candidates: undefined, initialAssigneeIds: undefined },
+    { enabled: true, candidates: members, initialAssigneeIds: [] },
+  ])('環境設定・候補・明示指定に従って未割当で作成できる %#', async (options) => {
+    const wrapper = mountDialog(queryClient, {
+      members: options.candidates,
+      initialAssigneeIds: options.initialAssigneeIds,
+      plugins: [selfAssignmentPinia(options.enabled)],
+    });
+    await new DOMWrapper(getTitleInput()).setValue('未割当');
+    await submit();
+    expect(mutateAsync.mock.calls[0][0].body.assignees).toBeUndefined();
+    wrapper.unmount();
+  });
 
   it('初期担当者を assignees として送る', async () => {
     const wrapper = mountDialog(queryClient, { members, initialAssigneeIds: ['user-1'] });
@@ -2166,8 +2226,9 @@ describe('CreateTaskDialog initialAssigneeIds', () => {
   });
 
   it('初期担当者のままなら確認せずに閉じる', async () => {
-    const wrapper = mountDialog(queryClient, { members, initialAssigneeIds: ['user-1'] });
+    const wrapper = mountDialog(queryClient, { members, plugins: [selfAssignmentPinia(true)] });
     await nextTick();
+    expect(assigneeTrigger().textContent).toContain('yupix');
 
     pressEscape();
     await nextTick();
@@ -2178,10 +2239,11 @@ describe('CreateTaskDialog initialAssigneeIds', () => {
   });
 
   it('初期担当者を外すと確認し、送信では assignees を送らない', async () => {
-    const wrapper = mountDialog(queryClient, { members, initialAssigneeIds: ['user-1'] });
+    const wrapper = mountDialog(queryClient, { members, plugins: [selfAssignmentPinia(true)] });
     await nextTick();
-    pickerOption(assigneeTrigger(), 'yupix').click();
-    await nextTick();
+    pickerOption(assigneeTrigger(), 'yupix（自分）').click();
+    await wrapper.setProps({ members: [...members] });
+    expect(assigneeTrigger().textContent).not.toContain('yupix');
 
     pressEscape();
     await nextTick();

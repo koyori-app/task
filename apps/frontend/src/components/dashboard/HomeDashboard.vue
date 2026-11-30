@@ -601,7 +601,6 @@ async function complete(item: DashboardTask) {
         v-model:open="createOpen"
         :tenant-id="tenantId"
         :projects="data.projects.map((p) => p.project)"
-        :current-user-id="me.data.value?.id"
         @created="onCreated"
       />
     </template>

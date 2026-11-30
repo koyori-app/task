@@ -41,7 +41,6 @@ const otherProject = {
 function setup(
   response: (request: Request) => Response,
   extra: {
-    currentUserId?: string;
     projects?: (typeof project)[];
     initialProjectId?: string;
   } = {},
@@ -118,25 +117,14 @@ describe('DashboardCreateTask', () => {
       expectedKey,
     );
   });
-  it('現在のユーザーを担当者の初期値として渡す。未指定なら空', async () => {
-    const respond = (req: Request) => json(req.url.endsWith('/statuses') ? [status] : []);
-    const withMe = setup(respond, { currentUserId: 'me' });
+  it('担当者の初期値は作成ダイアログに委ねる', async () => {
+    const wrapper = setup((req) => json(req.url.endsWith('/statuses') ? [status] : []));
     await flushPromises();
     button('次へ').click();
     await flushPromises();
-    expect(withMe.getComponent({ name: 'CreateTaskDialog' }).props('initialAssigneeIds')).toEqual([
-      'me',
-    ]);
-    withMe.unmount();
-    document.body.innerHTML = '';
-
-    const without = setup(respond);
-    await flushPromises();
-    button('次へ').click();
-    await flushPromises();
-    expect(without.getComponent({ name: 'CreateTaskDialog' }).props('initialAssigneeIds')).toEqual(
-      [],
-    );
+    expect(
+      wrapper.getComponent({ name: 'CreateTaskDialog' }).props('initialAssigneeIds'),
+    ).toBeUndefined();
   });
   it('ステータスの取得失敗を再試行でき、0件の場合は作成を始めない', async () => {
     let failed = true;

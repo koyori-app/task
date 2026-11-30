@@ -57,6 +57,17 @@ describe('PreferencesSection（環境設定の画面）', () => {
     expect(toggle.attributes('aria-checked')).toBe('false');
   });
 
+  it('作成時の自動割当は既定で無効で、切り替えると保存される', async () => {
+    const { wrapper, pinia } = await mountSection();
+    const toggle = wrapper.get('[data-setting="assignSelfOnCreate"] [role="switch"]');
+    expect(toggle.attributes('aria-checked')).toBe('false');
+
+    await toggle.trigger('click');
+
+    expect(usePreferencesStore(pinia).values.assignSelfOnCreate).toBe(true);
+    expect(JSON.parse(localStorage.getItem('preferences')!).values.assignSelfOnCreate).toBe(true);
+  });
+
   it('切り替えると store と localStorage に残る', async () => {
     const { wrapper, pinia } = await mountSection();
 
@@ -230,6 +241,7 @@ describe('PreferencesSection（環境設定の画面）', () => {
       showExperiments: true,
       emojiFont: 'os',
       expandSubtasksInList: false,
+      assignSelfOnCreate: false,
       ganttProgressLine: false,
       ganttDependencies: true,
       advanceDateRowOnPick: true,
