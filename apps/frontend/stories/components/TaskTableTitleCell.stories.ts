@@ -20,13 +20,13 @@ const BLOCK_ROWS = [
   },
 ];
 
-/** 幅 320px の表に 2 行。狭い形は prop で決めるので、画面幅に依らない */
+/** 幅 320px の表に 2 行（チップは一覧のタイトル列の最小幅 184px）。狭い形は prop で決めるので、画面幅に依らない */
 function renderTable(narrow: boolean, rows: typeof ROWS | typeof BLOCK_ROWS = ROWS) {
   return () => ({
     components: { TaskTableTitleCell },
     setup: () => ({ rows, narrow, blocks: rows === BLOCK_ROWS }),
     template: `
-      <table style="width: 320px; border-collapse: collapse">
+      <table :style="{ width: blocks ? '184px' : '320px', borderCollapse: 'collapse', tableLayout: 'fixed' }">
         <tbody>
           <tr v-for="row in rows" :key="row.seqId" :data-row="row.seqId">
             <td style="padding: 4px 8px; border-bottom: 1px solid #ccc">
@@ -140,6 +140,10 @@ export const BlockMarks: Story = {
         mark.scrollIntoView({ block: 'center' });
         const box = mark.getBoundingClientRect();
         await expect(box.width).toBeGreaterThan(0);
+        // 2 つ並んでも折り返して、右の列へはみ出さない
+        await expect(box.right, `${shape}: ${mark.textContent}`).toBeLessThanOrEqual(
+          mark.closest('td')!.getBoundingClientRect().right + 0.5,
+        );
         await expect(
           hitAt(box.left + box.width / 2, box.top + box.height / 2)?.closest(
             '[data-task-block-mark]',

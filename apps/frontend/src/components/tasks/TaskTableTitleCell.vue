@@ -51,12 +51,12 @@ const hasBlockMark = computed(
       @select="emit('select', $event)"
     />
     <TaskMatchSnippets :snippets="snippets ?? []" />
-    <div class="mt-0.5 flex min-w-0 items-center gap-1.5">
+    <div class="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5">
       <TaskIdCopyButton class="relative z-10" compact :project-key="projectKey" :seq-id="seqId" />
       <component :is="pc.icon" class="size-4 shrink-0" :style="{ color: pc.color }" />
       <TaskBlockMark
         v-if="showBlockMarks"
-        class="relative z-10"
+        class="relative z-10 max-w-full flex-wrap"
         :task-id="taskId"
         :seq-id="seqId"
         :project-key="projectKey"
@@ -81,6 +81,7 @@ const hasBlockMark = computed(
     </div>
     <div v-if="hasBlockMark" class="mt-0.5 flex flex-wrap items-center gap-1">
       <TaskBlockMark
+        class="max-w-full flex-wrap"
         :task-id="taskId"
         :seq-id="seqId"
         :project-key="projectKey"
