@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { defineComponent, nextTick, type Component } from 'vue';
+import { createPinia, setActivePinia, type Pinia } from 'pinia';
+import { useAuthStore } from '@/stores/auth';
+import { usePreferencesStore } from '@/stores/preferences';
 
 // 実物の TaskSubtaskBranch を使う試験のため、取得だけをリアクティブな値に差し替える
 const subtasksState = await vi.hoisted(async () => {
@@ -25,6 +28,7 @@ import type { components } from '@/generated/api';
 import type { CreateTaskInput } from '@/composables/useTaskRowMutations';
 
 enableAutoUnmount(afterEach);
+afterEach(() => setActivePinia(undefined));
 
 type StatusResponse = components['schemas']['ProjectStatusResponse'];
 type LabelResponse = components['schemas']['LabelResponse'];
@@ -97,10 +101,10 @@ function mountList(
   onCreate = vi.fn(async (_input: CreateTaskInput) => true),
   groups: TaskGroup[] = [group],
   statuses: StatusResponse[] = [status],
-  options: { expandSubtasks?: boolean; stubs?: Record<string, Component> } = {},
+  options: { expandSubtasks?: boolean; stubs?: Record<string, Component>; pinia?: Pinia } = {},
 ) {
   const wrapper = mount(TaskGroupedList, {
-    global: options.stubs ? { stubs: options.stubs } : undefined,
+    global: { stubs: options.stubs, plugins: options.pinia ? [options.pinia] : [] },
     props: {
       expandSubtasks: options.expandSubtasks,
       groups,
@@ -157,6 +161,76 @@ describe('TaskGroupedList の列の見出し', () => {
 });
 
 describe('TaskGroupedList のタスク追加', () => {
+  it('候補の取得後に自分を選び、連続追加でも初期選択し、外した選択を保持する', async () => {
+    const pinia = createPinia();
+    useAuthStore(pinia).setUser({
+      id: 'user-1',
+      username: 'yupix',
+      email: 'yupix@example.com',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+    });
+    usePreferencesStore(pinia).set('assignSelfOnCreate', true);
+    const { wrapper, onCreate } = mountList(undefined, undefined, undefined, { pinia });
+    await wrapper.setProps({ members: [], membersState: { loading: true } });
+    await openAddRow(wrapper);
+    const picker = wrapper.getComponent({ name: 'TaskAssigneePicker' });
+    expect(picker.props('selected')).toEqual([]);
+    await wrapper.setProps({ members, membersState: { loading: false } });
+    expect(picker.props('selected')).toEqual([members[0]]);
+
+    const save = wrapper.findAll('button').find((b) => b.text().includes('保存'))!;
+    for (const title of ['1 件目', '2 件目']) {
+      await wrapper.get('input[aria-label="Todo にタスクを追加"]').setValue(title);
+      await save.trigger('click');
+      await flushPromises();
+      expect(picker.props('selected')).toEqual([members[0]]);
+    }
+
+    picker.vm.$emit('toggle', 'user-1', false);
+    await wrapper.setProps({ members: [...members] });
+    await wrapper.get('input[aria-label="Todo にタスクを追加"]').setValue('3 件目');
+    await save.trigger('click');
+    expect(onCreate.mock.calls.map(([input]) => input.assigneeIds)).toEqual([
+      ['user-1'],
+      ['user-1'],
+      [],
+    ]);
+
+    await flushPromises();
+    await wrapper.setProps({ members: members.slice(1) });
+    expect(picker.props('selected')).toEqual([]);
+  });
+
+  it('再取得に失敗しても、キャッシュ済みの候補に自分が居れば自分を選ぶ', async () => {
+    const pinia = createPinia();
+    useAuthStore(pinia).setUser({
+      id: 'user-1',
+      username: 'yupix',
+      email: 'yupix@example.com',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+    });
+    usePreferencesStore(pinia).set('assignSelfOnCreate', true);
+    const { wrapper } = mountList(undefined, undefined, undefined, { pinia });
+    await wrapper.setProps({ members, membersState: { loading: false, error: true } });
+    await openAddRow(wrapper);
+    const picker = wrapper.getComponent({ name: 'TaskAssigneePicker' });
+    expect(picker.props('selected')).toEqual([members[0]]);
+
+    // 候補が 1 件も無いまま失敗しているなら、選ばない
+    await wrapper.setProps({ members: [], membersState: { loading: false, error: true } });
+    await wrapper.get('input[aria-label="Todo にタスクを追加"]').trigger('keydown', {
+      key: 'Escape',
+    });
+    await openAddRow(wrapper);
+    expect(wrapper.getComponent({ name: 'TaskAssigneePicker' }).props('selected')).toEqual([]);
+  });
+
   it('タイトルだけでも作れる（未指定の項目は送らない）', async () => {
     const { wrapper, onCreate } = mountList();
     await openAddRow(wrapper);

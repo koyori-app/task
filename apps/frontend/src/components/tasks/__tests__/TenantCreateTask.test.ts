@@ -45,7 +45,6 @@ function setup(
     vi.fn(async (request: Request) => {
       const pathname = new URL(request.url, 'http://localhost').pathname.replace(/^\/api/, '');
       const replies = new Map<string, unknown>([
-        ['/v1/auth/me', { id: 'user-1', email: 'a@example.com', username: 'a' }],
         ['/v1/tenants', [tenant]],
         [`/v1/tenants/${tenant.id}/projects`, projects],
       ]);
@@ -98,7 +97,6 @@ describe('TenantCreateTask', () => {
       open: true,
       tenantId: tenant.id,
       projects: [koy, eng],
-      currentUserId: 'user-1',
       initialProjectId: undefined,
     });
   });

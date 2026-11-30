@@ -2,9 +2,12 @@ import type { Meta, StoryObj } from '@storybook/vue3-vite';
 import { expect, fn, userEvent, waitFor, within } from 'storybook/test';
 import { provide } from 'vue';
 import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
+import { createPinia, getActivePinia, setActivePinia } from 'pinia';
 
 import { DEADLINE_ORDER_MESSAGE } from '@/lib/task-date';
 import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
+import { useAuthStore } from '@/stores/auth';
+import { usePreferencesStore } from '@/stores/preferences';
 
 const statuses = [
   {
@@ -231,6 +234,32 @@ export const Default: Story = {
     // 説明欄の CodeMirror が候補の器を dialog 直下に置いても、dialog 自体はスクロールしない（TASK-505）
     const dialog = canvasElement.ownerDocument.querySelector('dialog[open]')!;
     await waitFor(() => expect(dialog.scrollHeight).toBe(dialog.clientHeight));
+  },
+};
+
+export const AssignSelfOnCreateEnabled: Story = {
+  beforeEach() {
+    const previousPinia = getActivePinia();
+    const pinia = createPinia();
+    setActivePinia(pinia);
+    useAuthStore(pinia).setUser({
+      id: 'user-1',
+      username: 'yupix',
+      email: 'yupix@example.com',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+    });
+    usePreferencesStore(pinia).set('assignSelfOnCreate', true);
+    return () => {
+      setActivePinia(previousPinia);
+    };
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement.ownerDocument.body);
+    const assignee = await canvas.findByRole('button', { name: /^担当者/ });
+    await waitFor(() => expect(assignee).toHaveTextContent('yupix'));
   },
 };
 

@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
 import { expect, fn, userEvent, within } from 'storybook/test';
+import { ref } from 'vue';
 
 import TaskCompletionRule from '@/components/tasks/TaskCompletionRule.vue';
 
@@ -106,6 +107,39 @@ export const OnTwo: Story = {
 
     await userEvent.click(complete);
     await expect(onComplete).toHaveBeenCalled();
+  },
+};
+
+export const OnTwoToggleCompletion: Story = {
+  name: 'オン 2 人（自分の完了と取り消し）',
+  render: (args) => ({
+    components: { TaskCompletionRule },
+    setup() {
+      const task = ref({
+        require_all_assignees_done: true,
+        assignees: [assignee(me), assignee(tanaka)],
+      });
+      const setCompleted = (completed: boolean) => {
+        task.value.assignees = [assignee(me, completed), assignee(tanaka)];
+      };
+      return { args, task, setCompleted };
+    },
+    template: `
+      <TaskCompletionRule
+        v-bind="args"
+        :task="task"
+        @complete="setCompleted(true)"
+        @reopen="setCompleted(false)"
+      />
+    `,
+  }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const complete = () => canvas.getByRole('button', { name: '自分の分を完了にする' });
+
+    await userEvent.click(complete());
+    await userEvent.click(canvas.getByRole('button', { name: '自分の完了を取り消す' }));
+    await expect(complete()).toBeVisible();
   },
 };
 

@@ -500,6 +500,27 @@ describe('DocumentDetail 通信の失敗', () => {
     expect((wrapper.get('input').element as HTMLInputElement).value).toBe('新しい仕様');
   });
 
+  it('作成ダイアログを開いてから担当者候補を取得する', async () => {
+    const member = { id: 'user-1', username: 'yupix', avatar_url: null };
+    const originalFetch = globalThis.fetch;
+    const assignableUsers = vi.fn(() => Response.json([member]));
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      input instanceof Request && new URL(input.url).pathname.endsWith('/assignable-users')
+        ? Promise.resolve(assignableUsers())
+        : originalFetch(input, init),
+    );
+    const wrapper = mountDetail();
+    await flushPromises();
+    expect(assignableUsers).not.toHaveBeenCalled();
+
+    const create = wrapper.findAll('button').find((button) => button.text() === 'タスクを作成')!;
+    await create.trigger('click');
+    await vi.waitFor(() => {
+      expect(assignableUsers).toHaveBeenCalledTimes(1);
+      expect(wrapper.getComponent({ name: 'CreateTaskDialog' }).props('members')).toEqual([member]);
+    });
+  });
+
   it('タスク作成後の結び付けで通信が切れたら、タスクは作成済みと分かるエラーを出す', async () => {
     failRequest('POST', '/tasks/task-9/attachments');
     const wrapper = mountDetail();

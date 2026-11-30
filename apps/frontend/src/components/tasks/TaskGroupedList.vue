@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch, type Ref } from 'vue';
+import { getActivePinia } from 'pinia';
 import {
   handleNodePointerdown,
   isDragState,
@@ -27,6 +28,8 @@ import {
 import TaskAssigneePicker from '@/components/tasks/TaskAssigneePicker.vue';
 import { TASK_HEADER_GRID } from '@/components/tasks/task-grouped-columns';
 import TaskListSortHeader from '@/components/tasks/TaskListSortHeader.vue';
+import { usePreference } from '@/composables/useLocalSettings';
+import { useAuthStore } from '@/stores/auth';
 import {
   TASK_LIST_SORT_COLUMNS,
   type TaskListSortingState,
@@ -341,6 +344,13 @@ function focusDraft(target: InputRef | InputRef[] | null) {
 const draftInputRef = ref<InputRef | InputRef[] | null>(null);
 /** 作成時にその場で決める項目。行と同じピッカーを使う */
 const draftAssigneeIds = ref<string[]>([]);
+const appliedDraftAssigneeIds = ref<string[]>([]);
+const authStore = getActivePinia() ? useAuthStore() : null;
+const assignSelfOnCreate = usePreference('assignSelfOnCreate');
+const defaultDraftAssigneeIds = computed(() => {
+  const userId = authStore?.user?.id;
+  return assignSelfOnCreate.value && userId ? [userId] : [];
+});
 const draftDeadline = ref('');
 const draftPriority = ref<TaskPriority | null>(null);
 const draftLabelIds = ref<string[]>([]);
@@ -357,6 +367,37 @@ function toggleDraftAssignee(userId: string, checked: boolean) {
     ? [...draftAssigneeIds.value, userId]
     : draftAssigneeIds.value.filter((id) => id !== userId);
 }
+
+/**
+ * 候補がまだ使えないか。再取得の失敗でもキャッシュ済みの候補が残っていれば使える
+ * （作成ダイアログの `membersError` と同じ判定）
+ */
+const draftMembersUnavailable = computed(
+  () =>
+    !!props.membersState?.loading || (!!props.membersState?.error && props.members.length === 0),
+);
+
+function applyDefaultDraftAssignees() {
+  if (addingStatusId.value === null || draftMembersUnavailable.value) return;
+  const selected = draftAssigneeIds.value;
+  const applied = appliedDraftAssigneeIds.value;
+  if (selected.length !== applied.length || !selected.every((id) => applied.includes(id))) return;
+  const ids = defaultDraftAssigneeIds.value.filter((id) =>
+    props.members.some((member) => member.id === id),
+  );
+  appliedDraftAssigneeIds.value = ids;
+  draftAssigneeIds.value = ids;
+}
+
+watch(
+  () => [props.members, draftMembersUnavailable.value, defaultDraftAssigneeIds.value] as const,
+  ([members, unavailable]) => {
+    if (unavailable) return;
+    applyDefaultDraftAssignees();
+    const known = new Set(members.map((member) => member.id));
+    draftAssigneeIds.value = draftAssigneeIds.value.filter((id) => known.has(id));
+  },
+);
 
 const draftPriorityItems = computed<DropdownItem[]>(() =>
   (Object.keys(PRIORITY_CONFIG) as TaskPriority[]).map((value) => ({
@@ -402,6 +443,8 @@ let draftGeneration = 0;
 function resetDraft() {
   draftTitle.value = '';
   draftAssigneeIds.value = [];
+  appliedDraftAssigneeIds.value = [];
+  applyDefaultDraftAssignees();
   draftDeadline.value = '';
   draftPriority.value = null;
   draftLabelIds.value = [];

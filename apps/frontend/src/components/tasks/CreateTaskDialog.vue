@@ -42,7 +42,6 @@ import { apiClient, TASK_SEARCH_PATH } from '@/lib/api-vue-query';
 import { PRIORITY_CONFIG, taskDetailHref, taskSeqKey } from '@/lib/task-display';
 import { chipTrigger } from '@/lib/task-chip';
 import { isImeKeydown } from '@/lib/ime-keydown-guard';
-import { PREFERENCE_TABLE } from '@/lib/preferences';
 import { DEADLINE_ORDER_MESSAGE, softNotBeforeHard, toIsoDate } from '@/lib/task-date';
 import { useAuthStore } from '@/stores/auth';
 
@@ -165,10 +164,10 @@ function sameIds(a: string[], b: string[]) {
  * 選択が入れた値のままの間（利用者がまだ触っていない間）だけ入れ直す。触ったあとは上書きしない
  */
 function applyInitialAssignees() {
-  if (!props.open || !props.members) return;
+  if (!props.open || !props.members || props.membersLoading || props.membersError) return;
   if (!sameIds(selectedAssigneeIds.value, appliedAssigneeIds.value)) return;
   const known = new Set(props.members.map((user) => user.id));
-  const ids = (props.initialAssigneeIds ?? []).filter((id) => known.has(id));
+  const ids = defaultAssigneeIds.value.filter((id) => known.has(id));
   appliedAssigneeIds.value = ids;
   selectedAssigneeIds.value = [...ids];
 }
@@ -229,10 +228,14 @@ const labelItems = computed<PickerItem[]>(() =>
 // 候補で自分を先頭に置く。pinia の無い所（試験）でも組めるよう、在る時だけ引く。
 const authStore = getActivePinia() ? useAuthStore() : null;
 const currentUserId = computed(() => authStore?.user?.id ?? null);
-// 日付パネルで開始予定日を選んだら期限→最終期限の行へ進めるか。pinia の無い所（試験）では既定値
-const advanceDateRow = getActivePinia()
-  ? usePreference('advanceDateRowOnPick')
-  : computed(() => PREFERENCE_TABLE.advanceDateRowOnPick.default);
+const assignSelfOnCreate = usePreference('assignSelfOnCreate');
+const defaultAssigneeIds = computed(
+  () =>
+    props.initialAssigneeIds ??
+    (assignSelfOnCreate.value && currentUserId.value ? [currentUserId.value] : []),
+);
+// 日付パネルで開始予定日を選んだら期限→最終期限の行へ進めるか
+const advanceDateRow = usePreference('advanceDateRowOnPick');
 
 const selectedAssignees = computed(() =>
   (props.members ?? []).filter((user) => selectedAssigneeIds.value.includes(user.id)),
@@ -332,9 +335,10 @@ watch(
 
 // 候補の正常取得後、初期担当者を入れ（触っていなければ入れ直し）、外れた ID を選択から落とす（ラベルと同じ理由）
 watch(
-  () => props.members,
-  (members) => {
-    if (!members) return;
+  () =>
+    [props.members, props.membersLoading, props.membersError, defaultAssigneeIds.value] as const,
+  ([members, loading, error]) => {
+    if (!members || loading || error) return;
     applyInitialAssignees();
     const ids = new Set(members.map((user) => user.id));
     selectedAssigneeIds.value = selectedAssigneeIds.value.filter((id) => ids.has(id));

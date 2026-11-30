@@ -30,6 +30,10 @@ export const PREFERENCE_TABLE = {
     description:
       'プロジェクトのタスク一覧の List と Table で、ほかのタスクを待っている行と、ほかのタスクを止めている行に印を出します。印に重ねると相手のタスクを一覧で出します。',
     default: true,
+  assignSelfOnCreate: {
+    name: 'タスク作成時に自分を担当者にする',
+    description: '新しくタスクを作るとき、最初から自分を担当者に入れます。作成する前に外せます。',
+    default: false,
   },
   ganttProgressLine: {
     name: 'ガントに稲妻線を出す',

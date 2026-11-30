@@ -143,13 +143,19 @@ describe('TaskCompletionRule（担当者の欄）', () => {
     expect(wrapper.get('[data-completion-assignees] li').classes('pr-2')).toBe(!scrollable);
   });
 
-  it('自分の分が未完了なら ✓ で complete を emit する', async () => {
+  it('自分の分が未完了ならホバー中も枠と中立色を使い、押すと complete を emit する', async () => {
     const wrapper = mountRule({
       require_all_assignees_done: true,
-      assignees: [assignee(alpha)],
+      assignees: [assignee(alpha), assignee(beta)],
     });
 
-    await button(wrapper, '自分の分を完了にする').trigger('click');
+    const complete = button(wrapper, '自分の分を完了にする');
+    expect(complete.classes()).toEqual(
+      expect.arrayContaining(['border', 'enabled:hover:bg-muted', 'enabled:hover:text-foreground']),
+    );
+    expect(complete.classes()).not.toContain('hover:bg-[var(--koyori-color-success)]');
+    expect(complete.classes()).not.toContain('hover:border-transparent');
+    await complete.trigger('click');
     expect(wrapper.emitted('complete')).toHaveLength(1);
   });
 
@@ -160,7 +166,9 @@ describe('TaskCompletionRule（担当者の欄）', () => {
     });
 
     expect(button(wrapper, '自分の分を完了にする').exists()).toBe(false);
-    await button(wrapper, '自分の完了を取り消す').trigger('click');
+    const reopen = button(wrapper, '自分の完了を取り消す');
+    expect(reopen.classes()).toContain('bg-[var(--koyori-color-success)]');
+    await reopen.trigger('click');
     expect(wrapper.emitted('reopen')).toHaveLength(1);
   });
 

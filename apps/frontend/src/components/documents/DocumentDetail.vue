@@ -24,6 +24,7 @@ import {
   driveFileTasksQueryOptions,
   fetchClient,
   projectRootFoldersQueryOptions,
+  useAssignableUsersQuery,
 } from '@/lib/api-vue-query';
 import {
   documentFileName,
@@ -380,6 +381,11 @@ const statusesQuery = useQuery(
   })),
 );
 
+const membersQuery = useAssignableUsersQuery(
+  () => props.tenantId,
+  () => (createTaskOpen.value ? props.projectId : null),
+);
+
 function openCreateTask() {
   createTaskTitle.value = selectionTitle(window.getSelection(), bodyElement.value);
   linkError.value = null;
@@ -600,7 +606,11 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
       :project-id="projectId"
       :project-key="projectKey"
       :statuses="statusesQuery.data.value ?? []"
+      :members="membersQuery.data.value"
+      :members-loading="membersQuery.isLoading.value"
+      :members-error="membersQuery.isError.value && !membersQuery.data.value"
       :initial-title="createTaskTitle"
+      @retry-members="membersQuery.refetch()"
       @created="onTaskCreated"
     />
   </div>
