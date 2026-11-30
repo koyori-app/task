@@ -1865,9 +1865,10 @@ export const ProjectSwitch: Story = {
     await userEvent.click(await canvas.findByRole('button', { name: '新規タスク' }));
     const dialog = await screen.findByRole('dialog');
     await userEvent.click(await within(dialog).findByRole('button', { name: /^ラベル/ }));
-    const bugItem = await screen.findByRole('menuitemcheckbox', { name: /bug/ });
+    // 作成ダイアログのラベルは Picker なので、候補は option で選択は aria-selected に出る
+    const bugItem = await screen.findByRole('option', { name: /bug/ });
     await userEvent.click(bugItem);
-    await expect(bugItem).toHaveAttribute('aria-checked', 'true');
+    await expect(bugItem).toHaveAttribute('aria-selected', 'true');
     await userEvent.keyboard('{Escape}');
 
     if (!reactivePageContext) {
@@ -1896,9 +1897,9 @@ export const ProjectSwitch: Story = {
       within(dialogAfter).findByText('MKT にタスクを追加します'),
     ).resolves.toBeInTheDocument();
     await userEvent.click(await within(dialogAfter).findByRole('button', { name: /^ラベル/ }));
-    const campaignItem = await screen.findByRole('menuitemcheckbox', { name: /campaign/ });
-    await expect(campaignItem).toHaveAttribute('aria-checked', 'false');
-    await expect(screen.queryByRole('menuitemcheckbox', { name: /bug/ })).not.toBeInTheDocument();
+    const campaignItem = await screen.findByRole('option', { name: /campaign/ });
+    await expect(campaignItem).toHaveAttribute('aria-selected', 'false');
+    await expect(screen.queryByRole('option', { name: /bug/ })).not.toBeInTheDocument();
     await userEvent.keyboard('{Escape}');
     await userEvent.click(await within(dialogAfter).findByRole('button', { name: '閉じる' }));
 
