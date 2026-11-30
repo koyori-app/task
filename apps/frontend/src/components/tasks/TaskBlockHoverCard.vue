@@ -29,9 +29,12 @@ const props = defineProps<{
 
 const emit = defineEmits<{ editBlocking: [seqId: number]; openTask: [seqId: number] }>();
 
-// 閉じても最後の起点を持ち続け、閉じる途中で中身を消さない
+// 閉じても最後の起点を持ち続け、閉じる途中で中身を消さない。
+// 取得は開いている間だけにし、閉じた後の無効化やプロジェクトの切り替えで取り直さない
 const trigger = ref<Trigger | null>(null);
+const isOpen = ref(false);
 function onOpenChange(open: boolean, el: HTMLElement) {
+  isOpen.value = open;
   if (!open) return;
   const taskId = el.dataset.taskId;
   const seqId = Number(el.dataset.taskSeqId);
@@ -43,36 +46,24 @@ function onOpenChange(open: boolean, el: HTMLElement) {
 }
 
 const relationsQuery = useQuery(
-  computed(() => ({
-    queryKey: [
-      'get',
-      TASK_RELATIONS_PATH,
-      {
-        params: {
-          path: {
-            tenant_id: props.tenantId ?? '',
-            project_id: props.projectId ?? '',
-            id: trigger.value?.taskId ?? '',
-          },
-        },
+  computed(() => {
+    const path = {
+      tenant_id: props.tenantId ?? '',
+      project_id: props.projectId ?? '',
+      id: trigger.value?.taskId ?? '',
+    };
+    return {
+      queryKey: ['get', TASK_RELATIONS_PATH, { params: { path } }] as const,
+      queryFn: async () => {
+        const { data, error } = await fetchClient.GET(TASK_RELATIONS_PATH, { params: { path } });
+        if (error) throw error;
+        return data;
       },
-    ] as const,
-    queryFn: async () => {
-      const { data, error } = await fetchClient.GET(TASK_RELATIONS_PATH, {
-        params: {
-          path: {
-            tenant_id: props.tenantId!,
-            project_id: props.projectId!,
-            id: trigger.value!.taskId,
-          },
-        },
-      });
-      if (error) throw error;
-      return data;
-    },
-    enabled: !!props.tenantId && !!props.projectId && !!trigger.value,
-    retry: false,
-  })),
+      enabled:
+        isOpen.value && !props.disabled && !!path.tenant_id && !!path.project_id && !!path.id,
+      retry: false,
+    };
+  }),
 );
 
 const statusById = computed(() => new Map(props.statuses.map((s) => [s.id, s])));

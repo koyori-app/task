@@ -128,6 +128,18 @@ it('修飾キー付きのクリックはリンクに任せる', async () => {
   expect(wrapper.emitted('editBlocking')).toBeUndefined();
 });
 
+it('閉じた後は無効化されてもプロジェクトが替わっても取り直さない', async () => {
+  const { wrapper, fetch, client } = mountCard(ok);
+  await wrapper.get('[data-open]').trigger('click');
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+  const onOpenChange = wrapper.findComponent(HoverCard).props('onOpenChange');
+  onOpenChange(false, document.createElement('button'));
+  await client.invalidateQueries();
+  await wrapper.setProps({ projectId: 'other' });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
 it('disabled を HoverCard へ渡す', () => {
   const { wrapper } = mountCard(ok);
   expect(wrapper.get('[data-disabled]').attributes('data-disabled')).toBe('false');
