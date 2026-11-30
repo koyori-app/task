@@ -134,18 +134,7 @@ impl ApiClient {
 
     /// 画面の URL。`api_url` が `<画面の URL>/api` の形のときだけ分かる（API は画面の URL を返さない）。
     pub(crate) fn web_base(&self) -> Option<Url> {
-        let mut url = self.base.clone();
-        url.set_query(None);
-        url.set_fragment(None);
-        {
-            let mut path = url.path_segments_mut().ok()?;
-            path.pop_if_empty();
-        }
-        if url.path_segments()?.next_back()? != "api" {
-            return None;
-        }
-        url.path_segments_mut().ok()?.pop();
-        Some(url)
+        web_base_of(&self.base)
     }
 
     /// タスクの画面の URL を組み立てるのに要るもの。作る前に引いておく
@@ -332,6 +321,26 @@ impl WebLocation {
     }
 }
 
+/// `api_url` から画面の URL を引く。`<画面の URL>/api` の形でなければ `None`。
+/// 返す URL は画面に出すので、`api_url` に入っていた資格情報（username と password）は落とす。
+pub(crate) fn web_base_of(api_url: &Url) -> Option<Url> {
+    let mut url = api_url.clone();
+    url.set_query(None);
+    url.set_fragment(None);
+    // http(s) の URL では失敗しない。失敗する形（host の無い URL）なら画面の URL は出さない
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    {
+        let mut path = url.path_segments_mut().ok()?;
+        path.pop_if_empty();
+    }
+    if url.path_segments()?.next_back()? != "api" {
+        return None;
+    }
+    url.path_segments_mut().ok()?.pop();
+    Some(url)
+}
+
 /// 名前（slug）に合うテナント。完全一致を優先し、無ければ大文字小文字を無視して照合する
 /// （プロジェクトや状態の名前解決と同じ優先）。無視した照合で複数に合うなら、選ばずに候補を示す。
 fn pick_tenant<'a>(tenants: &'a [TenantRef], name: &str) -> Result<&'a TenantRef> {
@@ -487,6 +496,20 @@ mod tests {
         assert_eq!(base("https://h"), None);
         assert_eq!(base("https://h/v2"), None);
         assert_eq!(base("https://h/api/v2"), None);
+    }
+
+    #[test]
+    fn the_web_base_drops_the_username_and_password() {
+        let base = |url: &str| client(url).web_base().map(|url| url.to_string());
+        assert_eq!(
+            base("https://alice:secret@h/api").as_deref(),
+            Some("https://h/")
+        );
+        assert_eq!(
+            base("https://alice@h/x/api").as_deref(),
+            Some("https://h/x")
+        );
+        assert_eq!(base("https://:secret@h/api").as_deref(), Some("https://h/"));
     }
 
     #[test]
