@@ -1,7 +1,9 @@
 use axum::{
     Json,
-    extract::{Path, State},
-    http::StatusCode,
+    body::{Body, Bytes},
+    extract::{FromRequest, Multipart, Path, Request, State},
+    http::{StatusCode, header},
+    response::Response,
 };
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
@@ -14,13 +16,15 @@ use crate::AppState;
 use std::collections::HashMap;
 
 use crate::auth_helpers::guest_tenant_ids;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AuthMethod;
 use crate::extractors::AuthUser;
 use crate::openapi::{CrudErrors, TenantCreateErrors};
 use entity::{scopes::Scope, tenant_members, tenant_members::TenantRole, tenants};
 use payload::tenants::*;
 use service::auth;
+use service::storage::StorageError;
+use service::tenant_icon;
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -50,6 +54,7 @@ pub async fn create_tenant(
         icon_url: Set(payload.icon_url),
         // 作成時は選ばせない。未設定のまま返し、画面が既定の絵文字を出す
         icon_emoji: Set(None),
+        icon_storage_key: Set(None),
         owner_id: Set(auth.user_id),
         drive_quota_bytes: Set(None),
         require_2fa: Set(false),
@@ -194,25 +199,105 @@ pub async fn update_tenant(
     // プロジェクトメンバーによる誤操作を防ぐ。
     auth.require_session()?;
     auth.require_scope(Scope::WriteTenant)?;
-    let tenant = auth.ensure_tenant_owner(&state, id).await?;
-
-    let mut active: tenants::ActiveModel = tenant.into();
-    if let Some(name) = payload.name {
-        active.name = Set(name);
-    }
-    if let Some(description) = payload.description {
-        active.description = Set(description);
-    }
-    if let Some(icon_url) = payload.icon_url {
-        active.icon_url = Set(icon_url);
-    }
-    if payload.clear_icon_emoji {
-        active.icon_emoji = Set(None);
-    } else if let Some(icon_emoji) = payload.icon_emoji {
-        active.icon_emoji = Set(Some(icon_emoji));
-    }
-    let updated = active.update(&state.db).await?;
+    auth.ensure_tenant_owner(&state, id).await?;
+    let updated =
+        tenant_icon::update_tenant(&state.db, state.storage.as_ref(), id, auth.user_id, payload)
+            .await?;
     Ok(Json(updated.into()))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    post,
+    path = "/{id}/icon",
+    tag = "Tenants",
+    summary = "テナントのアイコン画像をアップロード",
+    description = "オーナーが multipart の file フィールドで PNG または JPEG（2 MiB 以下）を送ります。",
+    params(("id" = Uuid, Path, description = "テナントID")),
+    request_body(content = inline(TenantIconUpload), content_type = "multipart/form-data"),
+    responses(
+        (status = 200, description = "更新後のテナント", body = TenantResponse),
+        (status = 400, description = "file がないか、対応していない形式です", body = ServerError),
+        (status = 413, description = "ファイルまたはリクエストが上限を超えています", body = ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn upload_tenant_icon(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<Uuid>,
+    request: Request,
+) -> Result<Json<TenantResponse>, AppError> {
+    auth.require_session()?;
+    auth.require_scope(Scope::WriteTenant)?;
+    auth.ensure_tenant_owner(&state, id).await?;
+
+    // 枠や終端の後に続くデータも本文上限に含める。
+    let (parts, body) = request.into_parts();
+    let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), &state)
+        .await
+        .map_err(|error| match error.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => AppError::ContentTooLarge,
+            _ => AppError::BadRequest,
+        })?;
+    let mut multipart =
+        Multipart::from_request(Request::from_parts(parts, Body::from(bytes)), &state)
+            .await
+            .map_err(|_| AppError::BadRequest)?;
+    let mut file = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| AppError::BadRequest)?
+    {
+        if field.name() == Some("file") && file.is_none() {
+            file = Some(field.bytes().await.map_err(|_| AppError::BadRequest)?);
+        }
+    }
+    let updated = tenant_icon::upload(
+        &state.db,
+        state.storage.as_ref(),
+        &state.oauth_settings.app_base_url,
+        id,
+        auth.user_id,
+        file.ok_or(AppError::BadRequest)?,
+    )
+    .await?;
+    Ok(Json(updated.into()))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    get,
+    path = "/{key}",
+    tag = "Tenants",
+    summary = "テナントのアイコン画像を取得",
+    params(("key" = String, Path, description = "画像キー（tenant-icon-{uuid}.{png|jpg}）")),
+    responses(
+        (status = 200, description = "画像バイナリ", content(("image/png"), ("image/jpeg"))),
+        (status = 404, description = "キーの形式が不正か、画像がありません", body = ServerError),
+    )
+)]
+pub async fn get_tenant_icon(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Result<Response, AppError> {
+    let mime = tenant_icon::key_mime(&key).ok_or(AppError::NotFound)?;
+    let stream = state
+        .storage
+        .get_stream(&key)
+        .await
+        .map_err(|error| match error {
+            StorageError::NotFound => AppError::NotFound,
+            error => AppError::Internal(error.into()),
+        })?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::CONTENT_DISPOSITION, "inline")
+        .body(Body::from_stream(stream))
+        .map_err(|error| AppError::Internal(error.into()))
 }
 
 #[axum::debug_handler]
@@ -242,13 +327,12 @@ pub async fn delete_tenant(
     // しないと、行が `revoked = false` で残って単体取得だけが空の束縛で返る。
     // 先にテナント行をロックし、一括失効（テナント行 → 束縛行）と同じ順で取る（逆順だとデッドロックする）
     let txn = state.db.begin().await?;
-    tenants::Entity::find_by_id(id)
-        .lock_exclusive()
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let tenant = tenant_icon::lock_owned_tenant(&txn, id, auth.user_id).await?;
     auth::unbind_tenant_from_tokens(&txn, id).await?;
     tenants::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
+    if let Some(key) = tenant.icon_storage_key {
+        tenant_icon::delete_object(state.storage.as_ref(), &key).await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }

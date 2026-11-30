@@ -586,6 +586,7 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
             description: Set(String::new()),
             icon_url: Set(String::new()),
             icon_emoji: Set(None),
+            icon_storage_key: Set(None),
             owner_id: Set(owner.id),
             drive_quota_bytes: Set(None),
             require_2fa: Set(true),

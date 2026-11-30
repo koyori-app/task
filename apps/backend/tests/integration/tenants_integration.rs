@@ -1,6 +1,288 @@
 use crate::common::{TestApp, TestTenantProject, TestUser, ensure_tenant_member_for_project};
 use axum::http::StatusCode;
+use entity::{scopes::Scope, tenants};
+use reqwest::multipart::{Form, Part};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 use uuid::Uuid;
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG: &[u8] = b"\xff\xd8\xff";
+
+async fn upload_icon(app: &TestApp, id: Uuid, bytes: &[u8]) -> reqwest::Response {
+    app.session_client()
+        .post(format!("{}/v1/tenants/{id}/icon", app.base_url))
+        .multipart(icon_form(bytes))
+        .send()
+        .await
+        .unwrap()
+}
+
+fn icon_form(bytes: &[u8]) -> Form {
+    Form::new().part("file", Part::bytes(bytes.to_vec()).file_name("icon.png"))
+}
+
+async fn icon_url(response: reqwest::Response) -> String {
+    assert_eq!(response.status(), StatusCode::OK);
+    let tenant: serde_json::Value = response.json().await.unwrap();
+    assert!(tenant["icon_emoji"].is_null());
+    tenant["icon_url"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn tenant_icon_is_public_and_replaced_objects_are_deleted() {
+    let (app, _owner, tp) = app_with_fox_tenant().await;
+    let client = reqwest::Client::new();
+    let first = icon_url(upload_icon(&app, tp.tenant_id, PNG).await).await;
+    let response = client.get(&first).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/png");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), PNG);
+    let second = icon_url(upload_icon(&app, tp.tenant_id, JPEG).await).await;
+    assert_ne!(first, second);
+    assert_eq!(
+        client.get(first).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let response = client.get(second).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/jpeg");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), JPEG);
+}
+
+#[tokio::test]
+async fn tenant_icon_rejects_missing_unsupported_and_oversize_images() {
+    let (app, _, tp) = app_with_fox_tenant().await;
+    let url = format!("{}/v1/tenants/{}/icon", app.base_url, tp.tenant_id);
+    let missing = app
+        .session_client()
+        .post(&url)
+        .multipart(Form::new().text("other", "missing"));
+    assert_eq!(
+        missing.send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    for bytes in [
+        b"".as_slice(),
+        b"not png",
+        b"GIF89a",
+        b"RIFF\x00\x00\x00\x00WEBP",
+    ] {
+        assert_eq!(
+            upload_icon(&app, tp.tenant_id, bytes).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let mut limit = PNG.to_vec();
+    limit.resize(2 * 1024 * 1024, 0);
+    let current = icon_url(upload_icon(&app, tp.tenant_id, &limit).await).await;
+    limit.push(0);
+    assert_eq!(
+        upload_icon(&app, tp.tenant_id, &limit).await.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let over_body = app
+        .session_client()
+        .post(&url)
+        .multipart(icon_form(PNG).text("padding", "x".repeat(2 * 1024 * 1024 + 64 * 1024)));
+    assert_eq!(
+        over_body.send().await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    let response = app
+        .get_with_session(&format!("/v1/tenants/{}", tp.tenant_id))
+        .await;
+    let tenant: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(tenant["icon_url"], current);
+}
+
+#[tokio::test]
+async fn tenant_icon_requires_the_same_auth_as_tenant_settings() {
+    let (mut app, owner, tp) = app_with_fox_tenant().await;
+    let id = tp.tenant_id;
+    let path = format!("/v1/tenants/{id}");
+    let put = format!("{}{path}", app.base_url);
+    let post = format!("{put}/icon");
+    let pat = app
+        .insert_pat(owner.id, id, vec![Scope::WriteTenant], None)
+        .await;
+    let client = reqwest::Client::new();
+    for token in [None, Some(pat)] {
+        let mut put_req = client
+            .put(&put)
+            .json(&serde_json::json!({ "name": "Denied" }));
+        let mut post_req = client.post(&post).multipart(icon_form(PNG));
+        let expected = if let Some(token) = token {
+            put_req = put_req.bearer_auth(&token);
+            post_req = post_req.bearer_auth(&token);
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(put_req.send().await.unwrap().status(), expected);
+        assert_eq!(post_req.send().await.unwrap().status(), expected);
+    }
+
+    let member = app.insert_user_default().await;
+    ensure_tenant_member_for_project(&app.state.db, tp.project_id, member.id).await;
+    app.reset_session_client();
+    app.login_session_no_content(&member.email, &member.password)
+        .await;
+    assert_eq!(
+        upload_icon(&app, id, PNG).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.put_json_with_session(&path, serde_json::json!({ "name": "Denied" }))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    tenants::ActiveModel {
+        id: Set(id),
+        require_2fa: Set(true),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .unwrap();
+    let put = app
+        .put_json_with_session(&path, serde_json::json!({ "name": "Denied" }))
+        .await;
+    let post = upload_icon(&app, id, PNG).await;
+    assert_eq!(put.status(), StatusCode::FORBIDDEN);
+    assert_eq!(post.status(), put.status());
+    assert_eq!(post.text().await.unwrap(), put.text().await.unwrap());
+}
+
+#[tokio::test]
+async fn tenant_icon_update_and_delete_only_clean_up_owned_keys() {
+    let (mut app, owner, tp) = app_with_fox_tenant().await;
+    let path = format!("/v1/tenants/{}", tp.tenant_id);
+    let other = app.insert_tenant_project(owner.id).await;
+    let other_url = icon_url(upload_icon(&app, other.tenant_id, PNG).await).await;
+    let first = icon_url(upload_icon(&app, tp.tenant_id, PNG).await).await;
+    let public = reqwest::Client::new();
+
+    for changes in [
+        serde_json::json!({ "name": "Renamed" }),
+        serde_json::json!({ "icon_url": first }),
+    ] {
+        assert_eq!(
+            icon_url(app.put_json_with_session(&path, changes).await).await,
+            first
+        );
+        assert_eq!(
+            public.get(&first).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    let response = app
+        .put_json_with_session(
+            &path,
+            serde_json::json!({
+                "icon_url": "", "icon_emoji": "🐱"
+            }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tenant: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(tenant["icon_url"], "");
+    assert_eq!(tenant["icon_emoji"], "🐱");
+    assert_eq!(
+        public.get(first).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let own = icon_url(upload_icon(&app, tp.tenant_id, JPEG).await).await;
+    // URL が別テナントの管理対象を指していても、そのテナントだけがキーを持つ。
+    assert_eq!(
+        icon_url(
+            app.put_json_with_session(&path, serde_json::json!({ "icon_url": other_url }))
+                .await
+        )
+        .await,
+        other_url
+    );
+    assert_eq!(
+        public.get(own).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.delete_with_session(&path).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        public.get(&other_url).send().await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let own = app.insert_tenant_project(owner.id).await;
+    let own_url = icon_url(upload_icon(&app, own.tenant_id, PNG).await).await;
+    assert_eq!(
+        app.delete_with_session(&format!("/v1/tenants/{}", own.tenant_id))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        public.get(own_url).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let admin = app.insert_user(true, false).await;
+    app.reset_session_client();
+    app.login_session_no_content(&admin.email, &admin.password)
+        .await;
+    assert_eq!(
+        app.delete_with_session(&format!("/v1/admin/tenants/{}", other.tenant_id))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        public.get(other_url).send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn concurrent_tenant_icon_uploads_keep_only_the_final_object() {
+    let (app, _, tp) = app_with_fox_tenant().await;
+    let id = tp.tenant_id;
+    let (png, jpeg) = tokio::join!(upload_icon(&app, id, PNG), upload_icon(&app, id, JPEG));
+    let png = icon_url(png).await;
+    let jpeg = icon_url(jpeg).await;
+    assert_ne!(png, jpeg);
+    let current = icon_url(app.get_with_session(&format!("/v1/tenants/{id}")).await).await;
+    assert!(current == png || current == jpeg);
+    let client = reqwest::Client::new();
+    for url in [png, jpeg] {
+        let status = client.get(&url).send().await.unwrap().status();
+        assert_eq!(
+            status,
+            if url == current {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            }
+        );
+    }
+    let key = current.rsplit('/').next().unwrap();
+    let avatar = key.replacen("tenant-icon-", "avatar-", 1);
+    assert_eq!(
+        client
+            .get(format!("{}/v1/tenant-icons/{avatar}", app.base_url))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
 
 #[tokio::test]
 async fn updated_tenant_emoji_is_returned_in_the_tenant_list() {
