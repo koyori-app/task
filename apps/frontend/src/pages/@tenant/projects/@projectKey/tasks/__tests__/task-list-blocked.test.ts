@@ -239,6 +239,20 @@ describe('ブロック関係を編集', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
+  it('子タスクへ移ってから戻ると、ブロック関係へは送り直さない', async () => {
+    stubFetch();
+    const w = mountPage({});
+    await vi.waitFor(() => expect(marks(w).length).toBeGreaterThan(0));
+    await marks(w)[0]!.trigger('click');
+    const overlay = () => w.getComponent({ name: 'TaskDetailOverlay' });
+    await vi.waitFor(() => expect(overlay().props('focusBlockingNonce')).toBeGreaterThan(0));
+    overlay().vm.$emit('open-task', { seq_id: 2 });
+    await vi.waitFor(() => expect(overlay().props('taskId')).toBe('ENG-2'));
+    overlay().vm.$emit('update:open', false);
+    await vi.waitFor(() => expect(overlay().props('taskId')).toBe('ENG-1'));
+    expect(overlay().props('focusBlockingNonce')).toBe(0);
+  });
+
   it('広い Table では右ペインで開き、ブロック関係へ送る', async () => {
     stubFetch();
     const w = mountPage({ view: 'table' });

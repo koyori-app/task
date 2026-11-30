@@ -126,6 +126,11 @@ describe('ブロック関係の段', () => {
     expect(w.text()).toContain('その他: 2 件');
     w.unmount();
   });
+  it('既定の -is:blocked の後ろに足した除外も数える', () => {
+    const w = setup('-is:blocked -is:archived');
+    expect(w.text()).toContain('その他: 2 件');
+    w.unmount();
+  });
   it('着手できるからブロック中へ切り替えると -is:blocked を外して is:blocked にする', async () => {
     const w = setup('label:保留 -is:blocked');
     await item(w, 'ブロック中').trigger('click');

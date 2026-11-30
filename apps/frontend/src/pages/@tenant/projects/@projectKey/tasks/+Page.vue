@@ -205,7 +205,6 @@ watch(projectKey, () => {
  * 飛ぶ（右ペインは出ているのに一覧のクリックだけ遷移する形で本番で発生した）。
  */
 function onSelectRow(seqId: number) {
-  focusBlocking.value = null;
   if (!canInline.value) {
     void navigate(taskDetailHref(tenantDisplayId.value, projectKey.value, seqId));
     return;
@@ -225,6 +224,11 @@ const focusBlockingNonce = computed(() =>
     ? focusBlocking.value.nonce
     : 0,
 );
+// 別のタスクへ移ったら（行・子タスク・参照・閉じる・プロジェクトの切り替えのどれでも）送り先を捨てる。
+// 残すと同じタスクへ戻ったときに作り直した詳細がまたブロック関係へ送る
+watch(selectedTaskId, (key) => {
+  if (focusBlocking.value?.key !== key) focusBlocking.value = null;
+});
 function openBlockingSection(seqId: number) {
   if (!canInline.value) {
     void navigate(`${taskDetailHref(tenantDisplayId.value, projectKey.value, seqId)}#blocking`);

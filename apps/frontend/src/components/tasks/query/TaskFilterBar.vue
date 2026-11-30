@@ -69,7 +69,9 @@ function otherCaption() {
       .map((c) => c.label),
     ...otherChoices.filter(([value]) => selected('is', value)).map(([, label]) => label),
     // 手入力の除外（`-is:archived` など）は「以外」を付ける
-    ...qualifierValues(props.modelValue, 'is', true)
+    // 既定の `-is:blocked` の後ろに足した項も数えるよう、除外の `is` 項をすべて見る
+    ...tokenizeTaskQuery(props.modelValue)
+      .flatMap((t) => (t.kind === 'qualifier' && t.key === 'is' && t.negated ? t.values : []))
       .filter((v) => normalize('is', v) !== 'blocked')
       .map(
         (v) =>
