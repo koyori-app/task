@@ -138,9 +138,12 @@ async function save() {
   const file = image.value?.file;
   saving.value = true;
   submitError.value = null;
+  // 後の画像のアップロードが失敗しても、保存できた変更は一覧へ反映する
+  let persisted = false;
   try {
     if (Object.keys(body).length > 0) {
       const updated = await updateMutation.mutateAsync({ params: { path: { id } }, body });
+      persisted = true;
       if (!isCurrent()) return;
       saved.value = editableValues(updated);
       Object.assign(draft, saved.value);
@@ -161,16 +164,23 @@ async function save() {
         throw new Error(`Icon upload failed (${response.status})`);
       }
       const updated = (await response.json()) as TenantResponse;
+      persisted = true;
       if (!isCurrent()) return;
       saved.value = editableValues(updated);
       Object.assign(draft, saved.value);
       releaseImage();
     }
-    await queryClient.invalidateQueries({ queryKey: ['get', LIST_TENANTS_PATH] });
-    if (isCurrent()) await tenantStore.loadTenants();
   } catch {
     if (isCurrent()) submitError.value = 'テナントを更新できませんでした';
   } finally {
+    if (persisted) {
+      try {
+        await queryClient.invalidateQueries({ queryKey: ['get', LIST_TENANTS_PATH] });
+        if (isCurrent()) await tenantStore.loadTenants();
+      } catch {
+        if (isCurrent()) submitError.value ??= 'テナントを更新できませんでした';
+      }
+    }
     if (isCurrent()) saving.value = false;
   }
 }

@@ -136,6 +136,8 @@ describe('TenantSettingsGeneral', () => {
       body: { name: 'New name' },
     });
     expect(picker().props('imageUrl')).toBe('blob:preview');
+    // 画像だけ失敗しても、保存済みの名前は一覧へ反映する
+    expect(loadTenants).toHaveBeenCalledTimes(1);
     await save();
     expect(update).toHaveBeenCalledTimes(1);
     expect(upload).toHaveBeenCalledTimes(2);
