@@ -216,7 +216,7 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 - 環境設定で「実験的機能を表示する」を有効にしたときだけ、区切り線の下に「実験的機能」（`/settings/experiments`）が加わる。この設定はナビの項目を出すだけで、機能ごとの有効・無効はそのページのフラグで切り替える（現在のフラグは「ガントチャート」（`koyoriArcIntegration`）だけ）
 - 項目は `apps/frontend/src/components/settings/AccountSettingsNav.vue` の `items` に定義する。`href` を足すとその項目が有効になる
 
-環境設定（`/settings/preferences`）と実験的機能の値はブラウザの localStorage に保存する。アカウントには保存しないので、ほかの端末や別のブラウザには引き継がれない。環境設定の項目は「実験的機能を表示する」「絵文字の字」「タスク一覧でサブタスクを最初から展開する」「タスク作成時に自分を担当者にする」「タスク一覧にブロック関係の印を出す」「ガントに稲妻線を出す」「ガントに依存の矢印を出す」「タスクの作成で、日付を選んだら次の行へ進む」の 7 つで、定義は `apps/frontend/src/lib/preferences.ts` の `PREFERENCE_TABLE` に置く。
+環境設定（`/settings/preferences`）と実験的機能の値はブラウザの localStorage に保存する。アカウントには保存しないので、ほかの端末や別のブラウザには引き継がれない。環境設定の項目は「実験的機能を表示する」「絵文字の字」「タスク一覧でサブタスクを最初から展開する」「タスク一覧にブロック関係の印を出す」「タスク作成時に自分を担当者にする」「ガントに稲妻線を出す」「ガントに依存の矢印を出す」「タスクの作成で、日付を選んだら次の行へ進む」の 8 つで、定義は `apps/frontend/src/lib/preferences.ts` の `PREFERENCE_TABLE` に置く。
 
 テーマ（`/settings/theme`）は、画面の配色（ライト／ダーク）を `ThemeSwitch` で切り替える。選んだ値は localStorage の `koyori-theme` に残し、アカウントには保存しない。まだ選んでいなければ OS の配色に合わせる。head の `themeScript`（`apps/frontend/src/pages/+Head.vue`）が、描画の前に `html` の `data-theme` を `light` か `dark` に決める。
 
