@@ -155,14 +155,25 @@ export const LoginSuccess: Story = {
   beforeEach() {
     stubLocationAssign();
     const original = globalThis.fetch;
+    // 開いた時点の /me はまだ 401 にする。最初から 200 を返すと、ログイン済みの戻り先へ進める処理
+    // （useSignedInRedirect）が location.replace でページを移し、iframe ごと読み直してしまう
+    let signedIn = false;
     globalThis.fetch = fn().mockImplementation((input, init) => {
       const { url, method } = getRequestInfo(input, init);
       if (method === 'POST' && url.includes('/v1/auth/login')) {
+        signedIn = true;
         locationAssignSpy('/');
         return Promise.resolve(new Response(null, { status: 204 }));
       }
       if (method === 'GET' && url.includes('/v1/auth/me')) {
-        return Promise.resolve(meResponse());
+        return Promise.resolve(
+          signedIn
+            ? meResponse()
+            : new Response(JSON.stringify({ message: 'Unauthorized' }), {
+                status: 401,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+        );
       }
       return Promise.resolve(
         new Response(JSON.stringify({ message: 'not found' }), { status: 404 }),
