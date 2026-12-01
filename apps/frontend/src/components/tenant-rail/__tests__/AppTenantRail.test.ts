@@ -1,3 +1,4 @@
+import { navigate } from 'vike/client/router';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -88,6 +89,8 @@ describe('AppTenantRail', () => {
       'fetch',
       vi.fn(() => new Promise(() => {})),
     );
+    tenantStoreStub.isLoading = false;
+    tenantStoreStub.error = null;
     tenantStoreStub.tenants = [alpha, beta];
     tenantStoreStub.selectedTenantId = alpha.id;
     tenantStoreStub.selectedTenant = alpha;
@@ -110,14 +113,31 @@ describe('AppTenantRail', () => {
     });
   });
 
-  it('switches to another tenant with a full page load', () => {
+  it('keeps the existing rail visible while refreshing tenants', () => {
+    tenantStoreStub.isLoading = true;
+    const { rail } = mountRail();
+
+    expect(rail.props('loading')).toBe(false);
+    expect(rail.props('tenants')).toEqual([alpha, beta]);
+  });
+
+  it('shows the initial loading state when no tenants are available', () => {
+    tenantStoreStub.isLoading = true;
+    tenantStoreStub.tenants = [];
+    const { rail } = mountRail();
+
+    expect(rail.props('loading')).toBe(true);
+  });
+
+  it('switches to another tenant with client navigation', () => {
     const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     const { wrapper, rail } = mountRail('alpha');
 
     rail.vm.$emit('select', beta);
 
     expect(tenantStoreStub.selectTenant).toHaveBeenCalledWith(beta);
-    expect(assign).toHaveBeenCalledWith('/beta');
+    expect(navigate).toHaveBeenCalledExactlyOnceWith('/beta');
+    expect(assign).not.toHaveBeenCalled();
     // 狭い画面では Drawer を閉じる
     expect(wrapper.emitted('close')).toHaveLength(1);
   });
@@ -130,6 +150,7 @@ describe('AppTenantRail', () => {
 
     expect(tenantStoreStub.selectTenant).toHaveBeenCalledWith(alpha);
     expect(assign).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it('retries loading the tenants of the URL', () => {
