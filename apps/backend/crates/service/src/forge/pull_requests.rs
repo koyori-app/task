@@ -23,7 +23,7 @@ use crate::task_activities::{record_activity, record_activity_once};
 pub const PULL_REQUEST_LINKED_EVENT: &str = "forge_pull_request_linked";
 pub const PULL_REQUEST_UNLINKED_EVENT: &str = "forge_pull_request_unlinked";
 
-/// PR がタスクに対して持つ役割。表示の分け方だけに使い、マージ時の自動完了（`closes`）とは別に持つ。
+/// PR がタスクに対して持つ役割。表示とレビュー待ちへの自動移動に使い、マージ時の自動完了（`closes`）とは別に持つ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PullRequestRole {
     /// そのタスクを実装する PR
@@ -85,6 +85,7 @@ pub struct PullRequestSnapshot {
     pub author_handle: String,
     /// `open` / `closed`
     pub state: String,
+    pub draft: Option<bool>,
     pub merged_at: Option<DateTime<Utc>>,
     pub head_sha: String,
     pub head_branch: String,
@@ -113,6 +114,7 @@ pub async fn apply_pull_request<F, Fut>(
     repo: &ForgeRepo,
     number: i32,
     event: PullRequestSnapshot,
+    requests_review: bool,
     fetch_current: F,
 ) -> Result<bool, anyhow::Error>
 where
@@ -136,6 +138,8 @@ where
         .filter(forge_pull_requests::Column::Number.eq(number))
         .one(&txn)
         .await?;
+    let is_new = existing.is_none();
+    let previous_draft = existing.as_ref().and_then(|row| row.draft);
     let was_merged = existing.as_ref().is_some_and(|row| row.state == "merged");
     let known = existing
         .and_then(|row| row.host_updated_at)
@@ -161,10 +165,11 @@ where
                                               merged_at, host_updated_at, merge_effects_processed_at,
                                               merge_effects_acknowledged_by, commits_complete,
                                               created_at, updated_at, head_branch,
-                                              head_repo_owner, head_repo_name)
+                                              head_repo_owner, head_repo_name, draft)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, NULL, false,
-                     now(), now(), $15, $16, $17)
+                     now(), now(), $15, $16, $17, $18)
              ON CONFLICT (project_id, host, host_url, repo_owner, repo_name, number) DO UPDATE SET
+                 draft = COALESCE(EXCLUDED.draft, forge_pull_requests.draft),
                  title = EXCLUDED.title,
                  head_branch = EXCLUDED.head_branch,
                  head_repo_owner = EXCLUDED.head_repo_owner,
@@ -197,6 +202,7 @@ where
                 snapshot.head_branch.clone().into(),
                 snapshot.head_repo.as_ref().map(|r| r.owner.clone()).into(),
                 snapshot.head_repo.as_ref().map(|r| r.name.clone()).into(),
+                snapshot.draft.into(),
             ],
         ))
         .await?
@@ -286,6 +292,18 @@ where
         crate::notifications::notify_pull_request_merged(&txn, pull_request_id).await?;
     }
 
+    // PR の世代判定・リンク更新・レビュー遷移をまとめて確定する。
+    let became_reviewable =
+        is_new || previous_draft == Some(true) || (previous_draft.is_none() && requests_review);
+    if became_reviewable && state == "open" && snapshot.draft == Some(false) {
+        super::review_effects::apply_ready_for_review(
+            &txn,
+            pull_request_id,
+            project.tenant_id,
+            &snapshot.title,
+        )
+        .await?;
+    }
     txn.commit().await?;
     Ok(true)
 }

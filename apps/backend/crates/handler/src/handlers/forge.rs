@@ -370,6 +370,7 @@ pub async fn link_task_pull_request(
                 &repo,
                 body.number,
                 snapshot.clone(),
+                false,
                 || async { Ok(snapshot) },
             )
             .await?;

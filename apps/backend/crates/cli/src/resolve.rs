@@ -434,6 +434,7 @@ mod tests {
             is_default,
             is_done_state,
             is_default_done: false,
+            is_review_state: false,
             created_at: Utc::now(),
         }
     }

@@ -35,6 +35,7 @@ const todo = {
   is_default: true,
   is_done_state: false,
   is_default_done: false,
+  is_review_state: false,
 };
 const done = {
   ...todo,
@@ -44,6 +45,7 @@ const done = {
   is_default: false,
   is_done_state: true,
   is_default_done: true,
+  is_review_state: false,
 };
 
 // 期限は遠い過去に置き、今が何日でも未完了の物は超過になるようにする

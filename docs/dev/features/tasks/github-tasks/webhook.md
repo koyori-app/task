@@ -2,7 +2,7 @@
 title: Git ホスティング連携の Webhook
 description: ホストの Webhook を受け、正規化して PR・コミット・ブランチのリンクとマージ時の自動完了へつなぐ処理
 status: partial
-updated: 2026-11-04
+updated: 2026-12-01
 slug: dev/features/tasks/github-tasks/webhook
 sidebar:
   order: 1
@@ -27,7 +27,7 @@ sidebar:
 | イベント | 持つもの |
 |---|---|
 | `Push` | `repo: ForgeRepo` / `ref_name` / `forced` / `before: Option<String>` / `after` / `commits_truncated` / `commits: Vec<ForgeCommit>` |
-| `PullRequest` | `repo: ForgeRepo` / `action: PrAction` / `number` / `title` / `body` / `author_handle` / `state` / `merged_at` / `head_sha` / `head_branch` / `head_repo`（head のブランチがあるリポジトリの `owner` / `name`。フォークが消えた PR では無い）/ `html_url` / `updated_at`。`action` は `Opened` / `Edited` / `Synchronize` / `Closed { merged }` / `Reopened` |
+| `PullRequest` | `repo: ForgeRepo` / `action: PrAction` / `number` / `title` / `body` / `author_handle` / `state` / `draft: Option<bool>` / `merged_at` / `head_sha` / `head_branch` / `head_repo`（head のブランチがあるリポジトリの `owner` / `name`。フォークが消えた PR では無い）/ `html_url` / `updated_at`。`action` は `Opened` / `ReadyForReview` / `ConvertedToDraft` / `Edited` / `Synchronize` / `Closed { merged }` / `Reopened` |
 | `BranchCreated` | `repo: ForgeRepo` / `branch` / `html_url` |
 | `BranchDeleted` | `repo: ForgeRepo` / `branch` |
 
@@ -92,7 +92,9 @@ apalis のキューは同じ Postgres（`apalis.jobs`）なので、受信記録
 | イベント | 処理内容 |
 |---|---|
 | `Push` | 切り詰められていれば欠けたコミットを取り直したうえで、`commits[]` ごとにメッセージをパースし、リンク先があれば `forge_commits` を UPSERT してリンクとアクティビティを作る。リンク先が 1 件も無いコミットは積まない。`forced` でも新 SHA を積むだけである |
-| `PullRequest / Opened` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[コミット集合の同期](#pr-のコミット集合の同期) |
+| `PullRequest / ConvertedToDraft` | [PR イベント共通の前処理](#pr-イベント共通の前処理)。タスクの状態は戻さない |
+| `PullRequest / ReadyForReview` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[レビュー待ちへの移動](#レビュー待ちへの移動) |
+| `PullRequest / Opened` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[コミット集合の同期](#pr-のコミット集合の同期)。非ドラフトなら[レビュー待ちへの移動](#レビュー待ちへの移動)も行う |
 | `PullRequest / Edited` | [PR イベント共通の前処理](#pr-イベント共通の前処理) |
 | `PullRequest / Synchronize` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[コミット集合の同期](#pr-のコミット集合の同期) |
 | `PullRequest / Closed { merged: true }` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[マージ時副作用](#マージ時副作用)。古いイベントでも副作用が未処理なら一度だけ実行する |
@@ -207,6 +209,17 @@ GitHub の「PR のコミット一覧」は 250 件が上限で、それを超�
 ### コミットの取り込みの範囲
 
 コミットの取り込み経路は 2 つで、webhook の `Push` と、`Opened` / `Synchronize` を契機に引く PR のコミット一覧である。後者は `Push` を受けていないコミットの実体・タスクリンク・アクティビティも作る。どちらも「webhook を受けた PR / push」の範囲に限り、連携開始時にリポジトリ全体を遡る処理は無い。`POST /github/import` は Issue 専用である。
+
+### レビュー待ちへの移動
+
+PR を初めて非ドラフト・open の状態で観測したときと、保存済みのドラフト状態が true から false に変わったとき、PR が「実装」するタスクを各タスクのプロジェクトの `is_review_state` ステータスへ移す。GitHub の `ready_for_review` より後の push が先に届いた場合も、そのスナップショットで解除を検出する。手で指定した役割を優先し、指定がなければクローズキーワードと題の末尾の `(KEY-N)` から判定する。言及だけのタスクは動かさない。
+
+- 移動先がないプロジェクト、削除・アーカイブ済みのタスク、完了済みのタスクは動かさない
+- 既にレビュー待ちのタスクと、並び順でレビュー待ち以降にあるタスクは動かさない
+- PR の更新時刻が古ければ移動せず、同じ時刻なら API から取得した現在の非ドラフト・open 状態を確かめる
+- PR 行とリンクの更新、タスクの遷移、`status_changed` の履歴、ステータス変更通知を同じトランザクションで確定する。操作した利用者は未指定となる
+- ドラフトへ戻してもタスクを戻さない。過去のジョブでドラフト状態が不明なものは自動移動しない
+- 既存の PR 行でドラフト状態が不明な場合、最初の `opened` / `ready_for_review` 以外の観測ではタスクを動かさず、以降の変化を追跡する
 
 ## 未実装と既知の制限
 

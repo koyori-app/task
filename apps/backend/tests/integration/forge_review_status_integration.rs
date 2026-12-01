@@ -1,0 +1,312 @@
+//! TASK-611: レビュー可能な PR は実装対象のみを前方へ移す。古いイベント・再送・完了・言及は移さない。
+use crate::common::TestApp;
+use crate::forge_commit_links_integration::{insert_project, insert_status, insert_task, setup};
+use crate::forge_pull_request_links_integration::{deliver, github_mock, pr_payload, pr_row};
+use entity::{forge_pull_request_roles, project_statuses, task_activities, tasks};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use uuid::Uuid;
+
+async fn review_status(
+    app: &TestApp,
+    project_id: Uuid,
+    name: &str,
+    position: i16,
+    done: bool,
+) -> Uuid {
+    project_statuses::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id),
+        name: Set(name.into()),
+        color: Set("#a855f7".into()),
+        position: Set(position),
+        is_default: Set(false),
+        is_done_state: Set(done),
+        is_default_done: Set(done),
+        is_review_state: Set(name == "Review"),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap()
+    .id
+}
+async fn status(app: &TestApp, task_id: Uuid) -> Uuid {
+    tasks::Entity::find_by_id(task_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .status_id
+}
+fn clear_mock() {
+    // SAFETY: このファイルの全テストは serial で実行する。
+    unsafe {
+        std::env::remove_var("GITHUB_API_BASE_URL");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn ready_for_review_moves_implementations_and_not_mentions_or_finished_tasks() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let qa = review_status(&app, fx.tp.project_id, "QA", 3, false).await;
+    let done = review_status(&app, fx.tp.project_id, "Done", 4, true).await;
+    let mut ids = Vec::new();
+    for seq in 1..=7 {
+        let initial = match seq {
+            4 => qa,
+            5 => done,
+            6 => review,
+            _ => fx.status_id,
+        };
+        ids.push(insert_task(&app, fx.tp.project_id, initial, fx.owner_id, seq).await);
+    }
+    let body = format!(
+        "Closes {0}-1\n{0}-2\nCloses {0}-3\nCloses {0}-4\nCloses {0}-5\nCloses {0}-6\n{0}-7",
+        fx.key
+    );
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        611,
+        "draft",
+        Some(&body),
+        "2026-12-01T10:00:00Z",
+    );
+    event["pull_request"]["draft"] = true.into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, ids[0]).await, fx.status_id);
+    let pr = pr_row(&app, fx.tp.project_id, 611).await;
+    for (index, role) in [(2, "mention"), (6, "implementation")] {
+        forge_pull_request_roles::ActiveModel {
+            pull_request_id: Set(pr.id),
+            task_id: Set(ids[index]),
+            role: Set(role.into()),
+            set_by: Set(Some(fx.owner_id)),
+            created_at: Set(chrono::Utc::now().into()),
+            updated_at: Set(chrono::Utc::now().into()),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+    }
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["draft"] = false.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T10:00:01Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    for (index, expected) in [review, fx.status_id, fx.status_id, qa, done, review, review]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(status(&app, ids[index]).await, expected, "task {index}");
+    }
+    let activities = task_activities::Entity::find()
+        .filter(task_activities::Column::TaskId.is_in(ids.clone()))
+        .filter(task_activities::Column::EventType.eq("status_changed"))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(activities.len(), 2);
+    assert!(activities.iter().all(|activity| activity.user_id.is_none()));
+    // 別配信で同じイベントを再送しても、既にレビュー待ちなので履歴は増えない。
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/backend/pulls/611"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(event["pull_request"].clone()))
+        .mount(&_mock)
+        .await;
+    deliver(&app, &fx, &event).await.unwrap();
+    let repeated = task_activities::Entity::find()
+        .filter(task_activities::Column::TaskId.is_in(ids))
+        .filter(task_activities::Column::EventType.eq("status_changed"))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(repeated.len(), 2);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn review_opened_uses_each_tasks_project_and_skips_missing_review_and_old_events() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let other_project = insert_project(&app, fx.tp.tenant_id, "REV").await;
+    let other_todo = insert_status(&app, other_project).await;
+    let other_task = insert_task(&app, other_project, other_todo, fx.owner_id, 1).await;
+    let body = format!("Closes {}-1\nCloses REV-1", fx.key);
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        612,
+        "ready",
+        Some(&body),
+        "2026-12-01T11:00:00Z",
+    );
+    event["pull_request"]["draft"] = false.into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
+    assert_eq!(status(&app, other_task).await, other_todo);
+    let other_review = review_status(&app, other_project, "Review", 2, false).await;
+    event["action"] = "converted_to_draft".into();
+    event["pull_request"]["draft"] = true.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T11:00:00.500Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    event["pull_request"]["draft"] = false.into();
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["updated_at"] = "2026-12-01T11:00:01Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, other_task).await, other_review);
+    // 後続イベントの後に届いた古いレビュー依頼は、手で戻したタスクを動かさない。
+    event["action"] = "edited".into();
+    event["pull_request"]["updated_at"] = "2026-12-01T11:00:03Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    let mut active: tasks::ActiveModel = tasks::Entity::find_by_id(task)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    active.status_id = Set(fx.status_id);
+    active.update(&app.state.db).await.unwrap();
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["updated_at"] = "2026-12-01T11:00:02Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, fx.status_id);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn review_rechecks_current_draft_and_ignores_closed_deleted_and_archived() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let archived = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    let deleted = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 3).await;
+    for (id, is_archived) in [(archived, true), (deleted, false)] {
+        let mut active: tasks::ActiveModel = tasks::Entity::find_by_id(id)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        if is_archived {
+            active.is_archived = Set(true);
+        } else {
+            active.deleted_at = Set(Some(chrono::Utc::now().into()));
+        }
+        active.update(&app.state.db).await.unwrap();
+    }
+    let body = format!("Closes {0}-1\nCloses {0}-2\nCloses {0}-3", fx.key);
+    let mut event = pr_payload(
+        fx.installation_id,
+        "closed",
+        613,
+        "ready",
+        Some(&body),
+        "2026-12-01T12:00:00Z",
+    );
+    event["pull_request"]["draft"] = false.into();
+    deliver(&app, &fx, &event).await.unwrap();
+    // 同じ秒のレビュー依頼でも、API の現在状態がドラフトなら移さない。
+    let mut current = event["pull_request"].clone();
+    current["state"] = "open".into();
+    current["draft"] = true.into();
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/backend/pulls/613"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(current))
+        .mount(&mock)
+        .await;
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["state"] = "open".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, fx.status_id);
+    event["pull_request"]["updated_at"] = "2026-12-01T12:00:01Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
+    assert_eq!(status(&app, archived).await, fx.status_id);
+    assert_eq!(status(&app, deleted).await, fx.status_id);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn newer_snapshot_observes_draft_release_before_delayed_ready_event() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let title = format!("Implementation ({}-1)", fx.key);
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        614,
+        &title,
+        None,
+        "2026-12-01T13:00:00Z",
+    );
+    event["pull_request"]["draft"] = true.into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, fx.status_id);
+    // ready_for_review より後の更新が先に届いても、draft の変化をここで拾う。
+    event["action"] = "synchronize".into();
+    event["pull_request"]["draft"] = false.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T13:00:02Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
+    let mut active: tasks::ActiveModel = tasks::Entity::find_by_id(task)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    active.status_id = Set(fx.status_id);
+    active.update(&app.state.db).await.unwrap();
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["updated_at"] = "2026-12-01T13:00:01Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, fx.status_id);
+    event["action"] = "edited".into();
+    event["pull_request"]["updated_at"] = "2026-12-01T13:00:03Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, fx.status_id);
+    // 旧データの draft=NULL は通常の更新ではタスクを移さない。
+    let legacy = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    let legacy_title = format!("Implementation ({}-2)", fx.key);
+    let mut old = pr_payload(
+        fx.installation_id,
+        "edited",
+        615,
+        &legacy_title,
+        None,
+        "2026-12-01T14:00:00Z",
+    );
+    deliver(&app, &fx, &old).await.unwrap();
+    old["pull_request"]["draft"] = false.into();
+    old["pull_request"]["updated_at"] = "2026-12-01T14:00:01Z".into();
+    // NULL から false になる最初の通常更新では動かない。
+    deliver(&app, &fx, &old).await.unwrap();
+    assert_eq!(status(&app, legacy).await, fx.status_id);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}

@@ -35,6 +35,7 @@ pub struct Model {
     pub head_branch: Option<String>,
     pub head_repo_owner: Option<String>,
     pub head_repo_name: Option<String>,
+    pub draft: Option<bool>,
     #[sea_orm(has_many)]
     pub forge_pull_request_links: HasMany<super::forge_pull_request_links::Entity>,
     #[sea_orm(has_many)]

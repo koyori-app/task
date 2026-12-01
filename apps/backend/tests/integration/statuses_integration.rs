@@ -1056,3 +1056,91 @@ async fn leaving_done_state_clears_assignee_completions() {
         );
     }
 }
+
+#[tokio::test]
+async fn review_state_is_optional_unique_and_incompatible_with_done() {
+    let (app, tp, done, first, _, _) = setup().await;
+    let second = create_status(&app, &tp, "QA", false, false).await;
+    let url = format!(
+        "/v1/tenants/{}/projects/{}/statuses",
+        tp.tenant_id, tp.project_id
+    );
+    for id in [first, second] {
+        let response = app
+            .put_json_with_session(
+                &format!("{url}/{id}"),
+                serde_json::json!({"is_review_state": true}),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["is_review_state"],
+            true
+        );
+    }
+    let created = app
+        .post_json_with_session(
+            &url,
+            serde_json::json!({
+                "name": "Review", "color": "#123456", "position": 4, "is_review_state": true
+            }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value = created.json().await.unwrap();
+    let created_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
+    let rows = project_statuses(&app, &tp).await;
+    assert_eq!(rows.iter().filter(|row| row.is_review_state).count(), 1);
+    assert!(
+        rows.iter()
+            .find(|row| row.id == created_id)
+            .unwrap()
+            .is_review_state
+    );
+    assert_eq!(
+        app.put_json_with_session(
+            &format!("{url}/{second}"),
+            serde_json::json!({"is_review_state": true})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let rows = project_statuses(&app, &tp).await;
+    assert_eq!(rows.iter().filter(|row| row.is_review_state).count(), 1);
+    assert!(
+        rows.iter()
+            .find(|row| row.id == second)
+            .unwrap()
+            .is_review_state
+    );
+    for (id, body) in [
+        (done, serde_json::json!({"is_review_state": true})),
+        (second, serde_json::json!({"is_done_state": true})),
+    ] {
+        assert_eq!(
+            app.put_json_with_session(&format!("{url}/{id}"), body)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(app.post_json_with_session(&url, serde_json::json!({
+        "name": "Invalid", "color": "#123456", "position": 5, "is_done_state": true, "is_review_state": true
+    })).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        app.put_json_with_session(
+            &format!("{url}/{second}"),
+            serde_json::json!({"is_review_state": false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert!(
+        !project_statuses(&app, &tp)
+            .await
+            .iter()
+            .any(|row| row.is_review_state)
+    );
+}

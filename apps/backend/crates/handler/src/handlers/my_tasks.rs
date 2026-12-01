@@ -38,6 +38,7 @@ async fn seed_personal_project_defaults<C: ConnectionTrait>(
         is_default: Set(true),
         is_done_state: Set(false),
         is_default_done: Set(false),
+        is_review_state: Set(false),
         created_at: Set(Utc::now().into()),
     }
     .insert(db)
@@ -52,6 +53,7 @@ async fn seed_personal_project_defaults<C: ConnectionTrait>(
         is_default: Set(false),
         is_done_state: Set(true),
         is_default_done: Set(true),
+        is_review_state: Set(false),
         created_at: Set(Utc::now().into()),
     }
     .insert(db)

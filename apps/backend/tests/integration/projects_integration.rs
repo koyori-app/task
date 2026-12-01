@@ -33,7 +33,19 @@ async fn create_project_seeds_default_statuses() {
         .unwrap();
 
     let names: Vec<&str> = statuses.iter().filter_map(|s| s["name"].as_str()).collect();
-    assert_eq!(names, vec!["Backlog", "Todo", "In Progress", "Done"]);
+    assert_eq!(
+        names,
+        vec!["Backlog", "Todo", "In Progress", "In Review", "Done"]
+    );
+
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| status["is_review_state"] == true)
+            .map(|status| status["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["In Review"]
+    );
 
     let default: Vec<&str> = statuses
         .iter()
@@ -180,7 +192,7 @@ async fn create_project_regenerates_colliding_generated_key() {
         .json()
         .await
         .unwrap();
-    assert_eq!(statuses.len(), 4);
+    assert_eq!(statuses.len(), 5);
 
     let explicit = app
         .post_json_with_session(&url, serde_json::json!({ "name": name, "key": name }))

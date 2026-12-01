@@ -97,7 +97,9 @@ pub async fn create_status(
         .await?;
     // 完了ステータスは複数持てる。既定の完了（「完了にする」操作の移動先）だけが
     // プロジェクト内で 1 つに限られ、完了ステータスにしか付けられない。
-    if payload.is_default_done && !payload.is_done_state {
+    if (payload.is_default_done && !payload.is_done_state)
+        || (payload.is_review_state && payload.is_done_state)
+    {
         return Err(AppError::BadRequest);
     }
     let txn = state.db.begin().await?;
@@ -132,6 +134,13 @@ pub async fn create_status(
             .exec(&txn)
             .await?;
     }
+    if payload.is_review_state {
+        project_statuses::Entity::update_many()
+            .col_expr(project_statuses::Column::IsReviewState, Expr::value(false))
+            .filter(project_statuses::Column::ProjectId.eq(project_id))
+            .exec(&txn)
+            .await?;
+    }
     let status = project_statuses::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),
@@ -141,6 +150,7 @@ pub async fn create_status(
         is_default: Set(payload.is_default),
         is_done_state: Set(payload.is_done_state),
         is_default_done: Set(is_default_done),
+        is_review_state: Set(payload.is_review_state),
         created_at: Set(chrono::Utc::now().into()),
     }
     .insert(&txn)
@@ -194,6 +204,19 @@ pub async fn update_status(
         .cloned()
         .ok_or(AppError::NotFound)?;
     let old_is_done_state = status.is_done_state;
+    if payload.is_review_state.unwrap_or(status.is_review_state)
+        && payload.is_done_state.unwrap_or(status.is_done_state)
+    {
+        return Err(AppError::BadRequest);
+    }
+    if payload.is_review_state == Some(true) {
+        project_statuses::Entity::update_many()
+            .col_expr(project_statuses::Column::IsReviewState, Expr::value(false))
+            .filter(project_statuses::Column::ProjectId.eq(project_id))
+            .filter(project_statuses::Column::Id.ne(id))
+            .exec(&txn)
+            .await?;
+    }
     if payload.is_default == Some(false) && status.is_default {
         return Err(AppError::BadRequest);
     }
@@ -270,6 +293,9 @@ pub async fn update_status(
     }
     if let Some(v) = payload.is_default {
         active.is_default = Set(v);
+    }
+    if let Some(v) = payload.is_review_state {
+        active.is_review_state = Set(v);
     }
     if let Some(v) = payload.is_done_state {
         active.is_done_state = Set(v);

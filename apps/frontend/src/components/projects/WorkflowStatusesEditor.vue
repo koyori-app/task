@@ -151,6 +151,15 @@ async function setUniqueFlag(status: ProjectStatus, flag: 'is_default' | 'is_def
   });
 }
 
+async function toggleReviewState(status: ProjectStatus) {
+  await run('レビュー待ちを変更できませんでした', () =>
+    updateMutation.mutateAsync({
+      params: { path: { ...pathParams.value, id: status.id } },
+      body: { is_review_state: !status.is_review_state },
+    }),
+  );
+}
+
 /** 完了ステータスは複数持てる。ただし 0 個にはできない。 */
 async function toggleDoneState(status: ProjectStatus) {
   if (status.is_done_state && doneStatuses.value.length <= 1) {
@@ -161,7 +170,10 @@ async function toggleDoneState(status: ProjectStatus) {
   await run('ステータスの種別を変更できませんでした', async () => {
     await updateMutation.mutateAsync({
       params: { path: { ...pathParams.value, id: status.id } },
-      body: { is_done_state: !status.is_done_state },
+      body: {
+        is_done_state: !status.is_done_state,
+        ...(!status.is_done_state ? { is_review_state: false } : {}),
+      },
     });
   });
 }
@@ -224,6 +236,10 @@ async function moveStatus(index: number, offset: -1 | 1) {
   <section aria-labelledby="workflow-statuses-heading">
     <div class="mb-5 border-b pb-4">
       <h2 id="workflow-statuses-heading" class="text-xl font-semibold">ワークフローステータス</h2>
+      <p class="text-sm text-muted-foreground">
+        レビュー待ちを指定すると、PR
+        のドラフト解除・非ドラフトでの作成時に実装対象のタスクを自動で移します。指定は1つまでで、外すと自動移動を停止します。
+      </p>
       <p class="mt-1 text-sm text-muted-foreground">
         タスクの進行段階、色、既定値、完了状態を管理します。完了状態は複数のステータスに付けられ、「完了にする」操作では「既定の完了」に印を付けたものへ移ります。
       </p>
@@ -315,6 +331,13 @@ async function moveStatus(index: number, offset: -1 | 1) {
                 :checked="status.is_done_state"
                 :disabled="isMutating"
                 :on-checked-change="() => toggleDoneState(status)"
+              />
+              <Checkbox
+                v-if="!status.is_done_state"
+                label="レビュー待ち"
+                :checked="status.is_review_state"
+                :disabled="isMutating"
+                :on-checked-change="() => toggleReviewState(status)"
               />
               <Checkbox
                 v-if="status.is_done_state"

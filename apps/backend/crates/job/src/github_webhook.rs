@@ -148,6 +148,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         body,
         author_handle,
         state: pr_state,
+        draft,
         merged_at,
         head_sha,
         head_branch,
@@ -161,6 +162,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             body: body.clone(),
             author_handle: author_handle.clone(),
             state: pr_state.clone(),
+            draft: *draft,
             merged_at: *merged_at,
             head_sha: head_sha.clone(),
             head_branch: head_branch.clone(),
@@ -174,6 +176,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             repo,
             *number,
             event.clone(),
+            matches!(action, PrAction::ReadyForReview | PrAction::Opened),
             || async {
                 let github = state
                     .settings
@@ -518,6 +521,7 @@ mod tests {
                 body: "Closes TASK-1".into(),
                 author_handle: "yupix".into(),
                 state: "closed".into(),
+                draft: Some(false),
                 merged_at: Some(chrono::Utc::now()),
                 head_sha: "a3f92c1".into(),
                 head_branch: "feat/TASK-1".into(),
@@ -527,12 +531,24 @@ mod tests {
             }),
         };
         let value = serde_json::to_value(&job).expect("serialize job");
+        let mut legacy = value.clone();
+        legacy["forge_event"]
+            .as_object_mut()
+            .unwrap()
+            .remove("draft");
+        let legacy: GithubWebhookJob = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            legacy.forge_event,
+            Some(ForgeEvent::PullRequest { draft: None, .. })
+        ));
+
         assert_eq!(
             sorted_keys(&value["forge_event"]),
             vec![
                 "action",
                 "author_handle",
                 "body",
+                "draft",
                 "head_branch",
                 "head_repo",
                 "head_sha",

@@ -18,6 +18,7 @@ const status = (id: string, name: string, color: string, done = false): StatusRe
   is_default: false,
   is_done_state: done,
   is_default_done: false,
+  is_review_state: false,
   project_id: 'project-1',
   created_at: '2026-06-01T00:00:00Z',
 });

@@ -2,11 +2,13 @@
 title: Git ホスティング連携
 description: PR・コミット・ブランチとタスクの自動リンクと、マージ時のタスクの自動完了（GitHub / GitLab / Forgejo）
 status: partial
-updated: 2026-11-22
+updated: 2026-12-01
 slug: dev/features/tasks/github-tasks
 sidebar:
   order: 9
 ---
+
+レビュー待ちを指定したプロジェクトでは、PR のドラフト解除と非ドラフトPRの初回観測時に、実装対象のタスクを自動でレビュー待ちへ移す。詳細は[レビュー待ちへの移動](/dev/features/tasks/github-tasks/webhook#レビュー待ちへの移動)に従う。
 
 ## 概要
 
@@ -19,7 +21,7 @@ sidebar:
 | ホスト | GitHub / GitLab / Forgejo のいずれか。`host` と `host_url` の組で識別する |
 | `KEY-N` | プロジェクトキーとタスクの連番（`seq_id`）を繋いだ表記 |
 | 参照元 | リンクの由来。`forge_pull_request_links.source` の `title` / `body` / `branch` / `manual` |
-| 役割 | PR がタスクに対して持つ位置づけ。そのタスクを実装する PR は `implementation`（実装）、触れているだけの PR は `mention`（言及）である。表示の分け方だけに使う |
+| 役割 | PR がタスクに対して持つ位置づけ。そのタスクを実装する PR は `implementation`（実装）、触れているだけの PR は `mention`（言及）である。表示とレビュー待ちへの自動移動に使う |
 | 自然キー | PR を指す列の組。`project_id` / `host` / `host_url` / `repo_owner` / `repo_name` / `number` |
 
 ## 振る舞い
@@ -171,6 +173,7 @@ PR / MR の実体である。`UNIQUE (project_id, host, host_url, repo_owner, re
 | `merge_effects_acknowledged_by` | UUID | NULLABLE, FK→users SET NULL | 副作用を実行しないまま「確認済み」にした操作者。実際に副作用を処理した場合は NULL |
 | `head_branch` | VARCHAR | NULLABLE | head のブランチ名。PR イベントの共通処理が入れる。この列を足す前に受けた PR は、次の PR イベントまで NULL である |
 | `head_repo_owner` / `head_repo_name` | VARCHAR | NULLABLE | head のブランチがあるリポジトリ。フォークからの PR では `repo_owner` / `repo_name`（送り先）と違う。PR イベントの共通処理が入れ、フォークが消えた PR と、この列を足す前に受けた PR（次の PR イベントまで）は NULL である |
+| `draft` | BOOLEAN | NULLABLE | PR イベントの共通処理が保存するドラフト状態。不明な値では上書きしない。列を追加する前の行と古いジョブでは NULL である |
 | `commits_complete` | BOOLEAN | NOT NULL DEFAULT false | PR のコミット一覧を読み切れたか。false のあいだ[コミット集合の同期](/dev/features/tasks/github-tasks/webhook#pr-のコミット集合の同期)の削除を行わず、画面の表示にも使う。同期が一度も走っていない行（`Opened` / `Synchronize` を受けていない PR）も既定の false のままである |
 | `created_at` / `updated_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() | |
 
@@ -664,3 +667,4 @@ PR 詳細 API の設計は次のとおりである。
 | 2026-11-24 | 役割の手の入れ替えは `forge_pull_request_roles` に持ち、PR イベントでは戻さず、リンクを外す操作で一緒に消す | 自動の判定で戻ると、利用者が直した分類が PR の更新のたびに消える。手で外した後まで残すと、自動リンクが戻ったときに前の入れ替えが生き返る。PR イベントがリンクを消したときは残る |
 | 2026-11-24 | 役割は表示だけに使い、マージ時の自動完了は変えない | 1 つのタスクにタイトルの末尾が `(KEY-N)` の PR が複数あると（スタック PR）、最初のマージでタスクが完了してしまう |
 | 2026-11-28 | プロジェクトの応答（一覧・単体・作成・更新・個人プロジェクト・ダッシュボード）に現在の連携先 `repository` を載せ、`read:project` の PAT でも読めるようにする（TASK-371） | CLI が git remote からプロジェクトを引くために要る。連携先は PR のリンクで、プロジェクトに入れる人には既に見えている |
+| 2026-12-01 | PR の実装対象をレビュー待ちへ自動移動する（TASK-611） | 言及だけのタスクを動かさず、完了時のクローズ指定とは区別する |

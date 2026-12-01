@@ -152,15 +152,16 @@ pub async fn create_project(
 
 /// 新規プロジェクトに既定のワークフローステータスを seed する（#368）。
 /// personal project 側（my_tasks の seed_personal_project_defaults）と異なり、
-/// 通常プロジェクトはカンバン前提の 4 ステータスを用意する。
+/// 通常プロジェクトはカンバン前提の 5 ステータスを用意する。
 async fn seed_default_statuses(
     txn: &sea_orm::DatabaseTransaction,
     project_id: Uuid,
 ) -> Result<(), AppError> {
-    let defaults: [(&str, &str, bool, bool); 4] = [
+    let defaults: [(&str, &str, bool, bool); 5] = [
         ("Backlog", "#94a3b8", false, false),
         ("Todo", "#3b82f6", true, false),
         ("In Progress", "#f59e0b", false, false),
+        ("In Review", "#a855f7", false, false),
         ("Done", "#22c55e", false, true),
     ];
     for (position, (name, color, is_default, is_done_state)) in defaults.into_iter().enumerate() {
@@ -174,6 +175,7 @@ async fn seed_default_statuses(
             is_default: Set(is_default),
             is_done_state: Set(is_done_state),
             is_default_done: Set(is_done_state),
+            is_review_state: Set(name == "In Review"),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(txn)

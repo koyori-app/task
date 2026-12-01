@@ -349,6 +349,7 @@ async fn first_project_task(app: &TestApp, project_id: Uuid, created_by: Uuid) -
         is_default: Set(true),
         is_done_state: Set(false),
         is_default_done: Set(false),
+        is_review_state: Set(false),
         created_at: Set(Utc::now().into()),
     }
     .insert(&app.state.db)
