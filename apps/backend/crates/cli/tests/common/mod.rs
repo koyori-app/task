@@ -155,6 +155,8 @@ pub fn status_json(
         "is_default": is_default,
         "is_done_state": is_done_state,
         "is_default_done": is_default_done,
+        "is_review_state": false,
+        "is_in_progress_state": false,
         "created_at": "2026-01-01T00:00:00Z",
     })
 }

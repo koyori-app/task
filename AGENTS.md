@@ -7,6 +7,7 @@
 - `apps/backend` — Rust (axum + SeaORM + apalis)。Cargo ワークスペース。CLI（`task`）もこの中
 - `apps/frontend` — Vike + Vue 3 (Pinia + TanStack Query)。`openapi.json` から API 型を生成
   - UI 部品は `@koyori-app/ui-vue`（koyori-app/ui）。新しい部品は向こうに足す
+  - デザイン変更時に koyori-app/ui 側のバグや、同リポジトリに追加すべきものに気付いたら、内容をユーザーに伝えて対応の判断を仰ぐ
 - `docs` — 仕様書サイト（Nimbus）。ワークスペースは別で、手順は `docs/README.md`
 - `coder` — 開発用ワークスペースの Coder テンプレート（Docker）。手順は `coder/README.md`
 

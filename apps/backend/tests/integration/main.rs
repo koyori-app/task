@@ -132,3 +132,5 @@ fn every_integration_file_is_declared() {
 }
 
 mod task_query_integration;
+
+mod forge_review_status_integration;

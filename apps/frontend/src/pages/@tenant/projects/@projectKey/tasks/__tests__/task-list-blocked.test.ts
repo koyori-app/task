@@ -31,6 +31,8 @@ const status = (id: string, name: string, position: number) => ({
   is_default: position === 0,
   is_done_state: false,
   is_default_done: false,
+  is_review_state: false,
+  is_in_progress_state: false,
 });
 const statuses = [status('status-1', '未着手', 0), status('status-2', '進行中', 1)];
 const task = {
