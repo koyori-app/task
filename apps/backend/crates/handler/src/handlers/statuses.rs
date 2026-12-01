@@ -99,6 +99,7 @@ pub async fn create_status(
     // プロジェクト内で 1 つに限られ、完了ステータスにしか付けられない。
     if (payload.is_default_done && !payload.is_done_state)
         || (payload.is_review_state && payload.is_done_state)
+        || (payload.is_in_progress_state && (payload.is_review_state || payload.is_done_state))
     {
         return Err(AppError::BadRequest);
     }
@@ -134,6 +135,16 @@ pub async fn create_status(
             .exec(&txn)
             .await?;
     }
+    if payload.is_in_progress_state {
+        project_statuses::Entity::update_many()
+            .col_expr(
+                project_statuses::Column::IsInProgressState,
+                Expr::value(false),
+            )
+            .filter(project_statuses::Column::ProjectId.eq(project_id))
+            .exec(&txn)
+            .await?;
+    }
     if payload.is_review_state {
         project_statuses::Entity::update_many()
             .col_expr(project_statuses::Column::IsReviewState, Expr::value(false))
@@ -151,6 +162,7 @@ pub async fn create_status(
         is_done_state: Set(payload.is_done_state),
         is_default_done: Set(is_default_done),
         is_review_state: Set(payload.is_review_state),
+        is_in_progress_state: Set(payload.is_in_progress_state),
         created_at: Set(chrono::Utc::now().into()),
     }
     .insert(&txn)
@@ -204,6 +216,25 @@ pub async fn update_status(
         .cloned()
         .ok_or(AppError::NotFound)?;
     let old_is_done_state = status.is_done_state;
+    if payload
+        .is_in_progress_state
+        .unwrap_or(status.is_in_progress_state)
+        && (payload.is_review_state.unwrap_or(status.is_review_state)
+            || payload.is_done_state.unwrap_or(status.is_done_state))
+    {
+        return Err(AppError::BadRequest);
+    }
+    if payload.is_in_progress_state == Some(true) {
+        project_statuses::Entity::update_many()
+            .col_expr(
+                project_statuses::Column::IsInProgressState,
+                Expr::value(false),
+            )
+            .filter(project_statuses::Column::ProjectId.eq(project_id))
+            .filter(project_statuses::Column::Id.ne(id))
+            .exec(&txn)
+            .await?;
+    }
     if payload.is_review_state.unwrap_or(status.is_review_state)
         && payload.is_done_state.unwrap_or(status.is_done_state)
     {
@@ -293,6 +324,9 @@ pub async fn update_status(
     }
     if let Some(v) = payload.is_default {
         active.is_default = Set(v);
+    }
+    if let Some(v) = payload.is_in_progress_state {
+        active.is_in_progress_state = Set(v);
     }
     if let Some(v) = payload.is_review_state {
         active.is_review_state = Set(v);

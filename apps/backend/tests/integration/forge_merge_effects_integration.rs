@@ -51,6 +51,7 @@ async fn insert_done_statuses(app: &TestApp, project_id: Uuid) -> (Uuid, Uuid) {
             is_done_state: Set(true),
             is_default_done: Set(is_default_done),
             is_review_state: Set(false),
+            is_in_progress_state: Set(false),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(&app.state.db)

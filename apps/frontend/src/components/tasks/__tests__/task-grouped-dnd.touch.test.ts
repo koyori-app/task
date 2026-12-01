@@ -39,6 +39,7 @@ const todo: StatusResponse = {
   is_done_state: false,
   is_default_done: false,
   is_review_state: false,
+  is_in_progress_state: false,
   project_id: 'project-1',
   created_at: '2026-06-01T00:00:00Z',
 };

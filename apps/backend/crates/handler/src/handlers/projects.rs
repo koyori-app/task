@@ -176,6 +176,7 @@ async fn seed_default_statuses(
             is_done_state: Set(is_done_state),
             is_default_done: Set(is_done_state),
             is_review_state: Set(name == "In Review"),
+            is_in_progress_state: Set(name == "In Progress"),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(txn)

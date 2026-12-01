@@ -151,6 +151,7 @@ async fn seed_statuses(app: &TestApp, project_id: Uuid) -> (Uuid, Uuid) {
             is_done_state: Set(is_done),
             is_default_done: Set(is_done),
             is_review_state: Set(false),
+            is_in_progress_state: Set(false),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(&app.state.db)
@@ -873,6 +874,7 @@ async fn github_issue_sync_suite() {
             is_done_state: Set(false),
             is_default_done: Set(false),
             is_review_state: Set(false),
+            is_in_progress_state: Set(false),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(&app.state.db)

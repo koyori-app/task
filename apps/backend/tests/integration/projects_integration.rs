@@ -47,6 +47,15 @@ async fn create_project_seeds_default_statuses() {
         vec!["In Review"]
     );
 
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|status| status["is_in_progress_state"] == true)
+            .map(|status| status["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["In Progress"]
+    );
+
     let default: Vec<&str> = statuses
         .iter()
         .filter(|s| s["is_default"] == true)

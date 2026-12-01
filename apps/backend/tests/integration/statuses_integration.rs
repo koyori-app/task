@@ -1144,3 +1144,89 @@ async fn review_state_is_optional_unique_and_incompatible_with_done() {
             .any(|row| row.is_review_state)
     );
 }
+
+#[tokio::test]
+async fn in_progress_state_is_unique_optional_and_excludes_review_and_done() {
+    let (app, tp, done, first, _, _) = setup().await;
+    let second = create_status(&app, &tp, "Second", false, false).await;
+    let url = format!(
+        "/v1/tenants/{}/projects/{}/statuses",
+        tp.tenant_id, tp.project_id
+    );
+    for id in [first, second] {
+        assert_eq!(
+            app.put_json_with_session(
+                &format!("{url}/{id}"),
+                serde_json::json!({"is_in_progress_state": true})
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+    let rows = project_statuses(&app, &tp).await;
+    assert_eq!(
+        rows.iter().filter(|row| row.is_in_progress_state).count(),
+        1
+    );
+    assert!(
+        rows.iter()
+            .find(|row| row.id == second)
+            .unwrap()
+            .is_in_progress_state
+    );
+    for (id, body) in [
+        (done, serde_json::json!({"is_in_progress_state": true})),
+        (second, serde_json::json!({"is_review_state": true})),
+        (second, serde_json::json!({"is_done_state": true})),
+    ] {
+        assert_eq!(
+            app.put_json_with_session(&format!("{url}/{id}"), body)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for incompatible in ["is_done_state", "is_review_state"] {
+        let mut body = serde_json::json!({"name":"Invalid", "color":"#123456", "position":5, "is_in_progress_state":true});
+        body[incompatible] = true.into();
+        assert_eq!(
+            app.post_json_with_session(&url, body).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let created = app.post_json_with_session(&url, serde_json::json!({"name":"Progress", "color":"#123456", "position":5, "is_in_progress_state":true})).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(
+        project_statuses(&app, &tp)
+            .await
+            .iter()
+            .filter(|row| row.is_in_progress_state)
+            .count(),
+        1
+    );
+    assert_eq!(
+        app.put_json_with_session(
+            &format!("{url}/{second}"),
+            serde_json::json!({"is_in_progress_state":true})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.put_json_with_session(
+            &format!("{url}/{second}"),
+            serde_json::json!({"is_in_progress_state":false})
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert!(
+        !project_statuses(&app, &tp)
+            .await
+            .iter()
+            .any(|row| row.is_in_progress_state)
+    );
+}

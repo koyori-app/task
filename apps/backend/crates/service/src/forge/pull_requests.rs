@@ -293,14 +293,24 @@ where
     }
 
     // PR の世代判定・リンク更新・レビュー遷移をまとめて確定する。
-    let became_reviewable =
-        is_new || previous_draft == Some(true) || (previous_draft.is_none() && requests_review);
-    if became_reviewable && state == "open" && snapshot.draft == Some(false) {
-        super::review_effects::apply_ready_for_review(
+    // requests_review は Opened / ReadyForReview の明示的な初回イベントでも真になる。
+    let first_observed = is_new || (previous_draft.is_none() && requests_review);
+    let target_status = match snapshot.draft {
+        Some(false) if first_observed || previous_draft == Some(true) => {
+            Some(entity::project_statuses::Column::IsReviewState)
+        }
+        Some(true) if first_observed => Some(entity::project_statuses::Column::IsInProgressState),
+        _ => None,
+    };
+    if state == "open"
+        && let Some(target_status) = target_status
+    {
+        super::review_effects::advance_implementation_tasks(
             &txn,
             pull_request_id,
             project.tenant_id,
             &snapshot.title,
+            target_status,
         )
         .await?;
     }

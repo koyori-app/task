@@ -207,6 +207,7 @@ async fn override_survives_pull_request_events_and_does_not_change_merge_effects
         is_done_state: Set(true),
         is_default_done: Set(true),
         is_review_state: Set(false),
+        is_in_progress_state: Set(false),
         created_at: Set(chrono::Utc::now().into()),
     }
     .insert(&app.state.db)

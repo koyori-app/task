@@ -151,11 +151,26 @@ async function setUniqueFlag(status: ProjectStatus, flag: 'is_default' | 'is_def
   });
 }
 
+async function toggleInProgressState(status: ProjectStatus) {
+  await run('作業中を変更できませんでした', () =>
+    updateMutation.mutateAsync({
+      params: { path: { ...pathParams.value, id: status.id } },
+      body: {
+        is_in_progress_state: !status.is_in_progress_state,
+        ...(!status.is_in_progress_state ? { is_review_state: false } : {}),
+      },
+    }),
+  );
+}
+
 async function toggleReviewState(status: ProjectStatus) {
   await run('レビュー待ちを変更できませんでした', () =>
     updateMutation.mutateAsync({
       params: { path: { ...pathParams.value, id: status.id } },
-      body: { is_review_state: !status.is_review_state },
+      body: {
+        is_review_state: !status.is_review_state,
+        ...(!status.is_review_state ? { is_in_progress_state: false } : {}),
+      },
     }),
   );
 }
@@ -172,7 +187,7 @@ async function toggleDoneState(status: ProjectStatus) {
       params: { path: { ...pathParams.value, id: status.id } },
       body: {
         is_done_state: !status.is_done_state,
-        ...(!status.is_done_state ? { is_review_state: false } : {}),
+        ...(!status.is_done_state ? { is_review_state: false, is_in_progress_state: false } : {}),
       },
     });
   });
@@ -236,6 +251,9 @@ async function moveStatus(index: number, offset: -1 | 1) {
   <section aria-labelledby="workflow-statuses-heading">
     <div class="mb-5 border-b pb-4">
       <h2 id="workflow-statuses-heading" class="text-xl font-semibold">ワークフローステータス</h2>
+      <p class="text-sm text-muted-foreground">
+        作業中を指定すると、ドラフトPRの作成時に実装対象のタスクを自動で移します。
+      </p>
       <p class="text-sm text-muted-foreground">
         レビュー待ちを指定すると、PR
         のドラフト解除・非ドラフトでの作成時に実装対象のタスクを自動で移します。指定は1つまでで、外すと自動移動を停止します。
@@ -331,6 +349,13 @@ async function moveStatus(index: number, offset: -1 | 1) {
                 :checked="status.is_done_state"
                 :disabled="isMutating"
                 :on-checked-change="() => toggleDoneState(status)"
+              />
+              <Checkbox
+                v-if="!status.is_done_state"
+                label="作業中"
+                :checked="status.is_in_progress_state"
+                :disabled="isMutating"
+                :on-checked-change="() => toggleInProgressState(status)"
               />
               <Checkbox
                 v-if="!status.is_done_state"

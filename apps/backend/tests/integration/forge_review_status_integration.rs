@@ -23,6 +23,7 @@ async fn review_status(
         is_done_state: Set(done),
         is_default_done: Set(done),
         is_review_state: Set(name == "Review"),
+        is_in_progress_state: Set(name == "Progress"),
         created_at: Set(chrono::Utc::now().into()),
     }
     .insert(&app.state.db)
@@ -307,6 +308,94 @@ async fn newer_snapshot_observes_draft_release_before_delayed_ready_event() {
     // NULL から false になる最初の通常更新では動かない。
     deliver(&app, &fx, &old).await.unwrap();
     assert_eq!(status(&app, legacy).await, fx.status_id);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn draft_creation_advances_only_implementations_and_never_moves_tasks_back() {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let progress = review_status(&app, fx.tp.project_id, "Progress", 1, false).await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let done = review_status(&app, fx.tp.project_id, "Done", 3, true).await;
+    let mut ids = Vec::new();
+    for (index, initial) in [fx.status_id, fx.status_id, review, done]
+        .into_iter()
+        .enumerate()
+    {
+        ids.push(
+            insert_task(
+                &app,
+                fx.tp.project_id,
+                initial,
+                fx.owner_id,
+                (index + 1) as i32,
+            )
+            .await,
+        );
+    }
+    let body = format!("Closes {0}-1\n{0}-2\nCloses {0}-3\nCloses {0}-4", fx.key);
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        616,
+        "draft",
+        Some(&body),
+        "2026-12-01T15:00:00Z",
+    );
+    // 古いジョブに相当する、ドラフト状態不明の初回観測では動かさない。
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, ids[0]).await, fx.status_id);
+    event["pull_request"]["draft"] = true.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T15:00:01Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    for (id, expected) in ids.iter().zip([progress, fx.status_id, review, done]) {
+        assert_eq!(status(&app, *id).await, expected);
+    }
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/backend/pulls/616"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(event["pull_request"].clone()))
+        .mount(&mock)
+        .await;
+    deliver(&app, &fx, &event).await.unwrap();
+    let activities = task_activities::Entity::find()
+        .filter(task_activities::Column::TaskId.eq(ids[0]))
+        .filter(task_activities::Column::EventType.eq("status_changed"))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(activities.len(), 1);
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["draft"] = false.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T15:00:02Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, ids[0]).await, review);
+    let mut active: tasks::ActiveModel = tasks::Entity::find_by_id(ids[0])
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    active.status_id = Set(fx.status_id);
+    active.update(&app.state.db).await.unwrap();
+    event["action"] = "converted_to_draft".into();
+    event["pull_request"]["draft"] = true.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T15:00:03Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, ids[0]).await, fx.status_id);
+    assert_eq!(status(&app, ids[2]).await, review);
+    // 先にレビュー依頼を処理した後、古いドラフト作成が届いても後退しない。
+    event["action"] = "opened".into();
+    event["pull_request"]["updated_at"] = "2026-12-01T15:00:01Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, ids[0]).await, fx.status_id);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }

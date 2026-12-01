@@ -35,6 +35,7 @@ const status = {
   is_done_state: false,
   is_default_done: false,
   is_review_state: false,
+  is_in_progress_state: false,
 };
 const task = {
   id: 'task-1',

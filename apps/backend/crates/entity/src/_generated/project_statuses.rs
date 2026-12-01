@@ -19,6 +19,7 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,
     pub is_default_done: bool,
     pub is_review_state: bool,
+    pub is_in_progress_state: bool,
     #[sea_orm(
         belongs_to,
         from = "project_id",

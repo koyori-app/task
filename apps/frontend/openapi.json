@@ -30643,6 +30643,9 @@
           "is_done_state": {
             "type": "boolean"
           },
+          "is_in_progress_state": {
+            "type": "boolean"
+          },
           "is_review_state": {
             "type": "boolean"
           },
@@ -32990,6 +32993,7 @@
           "is_default",
           "is_done_state",
           "is_review_state",
+          "is_in_progress_state",
           "is_default_done",
           "created_at"
         ],
@@ -33013,6 +33017,9 @@
             "description": "「完了にする」操作で使う完了ステータス（プロジェクト内で 1 つ）。"
           },
           "is_done_state": {
+            "type": "boolean"
+          },
+          "is_in_progress_state": {
             "type": "boolean"
           },
           "is_review_state": {
@@ -35747,6 +35754,9 @@
             "type": ["boolean", "null"]
           },
           "is_done_state": {
+            "type": ["boolean", "null"]
+          },
+          "is_in_progress_state": {
             "type": ["boolean", "null"]
           },
           "is_review_state": {

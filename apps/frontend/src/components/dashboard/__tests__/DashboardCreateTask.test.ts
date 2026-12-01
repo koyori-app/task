@@ -31,6 +31,7 @@ const status = {
   is_done_state: false,
   is_default_done: false,
   is_review_state: false,
+  is_in_progress_state: false,
   created_at: '2026-09-22T00:00:00Z',
 };
 const otherProject = {

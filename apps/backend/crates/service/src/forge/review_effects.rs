@@ -1,4 +1,4 @@
-//! レビュー可能になった PR の実装対象を、そのプロジェクトのレビュー待ちへ移す。
+//! PR の実装対象を、そのプロジェクトの作業中・レビュー待ちへ進める。
 //! 呼び出し側の PR ロック・トランザクション内で実行する。
 
 use super::pull_requests::{PullRequestRole, pull_request_role};
@@ -19,11 +19,12 @@ struct Target {
     role_override: Option<String>,
 }
 
-pub async fn apply_ready_for_review(
+pub async fn advance_implementation_tasks(
     txn: &DatabaseTransaction,
     pull_request_id: Uuid,
     tenant_id: Uuid,
     title: &str,
+    target_status: project_statuses::Column,
 ) -> Result<(), anyhow::Error> {
     let targets = Target::find_by_statement(Statement::from_sql_and_values(
         txn.get_database_backend(),
@@ -69,7 +70,7 @@ pub async fn apply_ready_for_review(
         };
         let Some(review) = project_statuses::Entity::find()
             .filter(project_statuses::Column::ProjectId.eq(task.project_id))
-            .filter(project_statuses::Column::IsReviewState.eq(true))
+            .filter(target_status.eq(true))
             .filter(project_statuses::Column::IsDoneState.eq(false))
             .order_by_asc(project_statuses::Column::Position)
             .one(txn)
