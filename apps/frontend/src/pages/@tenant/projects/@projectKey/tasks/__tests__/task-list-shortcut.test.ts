@@ -37,6 +37,8 @@ const status = {
   is_default: true,
   is_done_state: false,
   is_default_done: false,
+  is_review_state: false,
+  is_in_progress_state: false,
 };
 const projectBase = `/v1/tenants/${tenant.id}/projects/${project.id}`;
 

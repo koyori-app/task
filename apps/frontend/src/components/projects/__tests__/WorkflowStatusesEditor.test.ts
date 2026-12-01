@@ -53,6 +53,8 @@ const baseStatuses: ProjectStatus[] = [
     is_default: true,
     is_done_state: false,
     is_default_done: false,
+    is_review_state: false,
+    is_in_progress_state: false,
     created_at: '2026-01-01T00:00:00Z',
   },
   {
@@ -64,6 +66,8 @@ const baseStatuses: ProjectStatus[] = [
     is_default: false,
     is_done_state: false,
     is_default_done: false,
+    is_review_state: false,
+    is_in_progress_state: false,
     created_at: '2026-01-01T00:00:00Z',
   },
   {
@@ -75,6 +79,8 @@ const baseStatuses: ProjectStatus[] = [
     is_default: false,
     is_done_state: true,
     is_default_done: true,
+    is_review_state: false,
+    is_in_progress_state: false,
     created_at: '2026-01-01T00:00:00Z',
   },
 ];
@@ -83,7 +89,10 @@ let statuses: ProjectStatus[];
 let wrapper: VueWrapper;
 let queryClient: QueryClient;
 
-function checkbox(statusName: string, label: 'Default' | 'Done state' | '既定の完了') {
+function checkbox(
+  statusName: string,
+  label: 'Default' | 'Done state' | '既定の完了' | 'レビュー待ち' | '作業中',
+) {
   const row = wrapper
     .findAll('li')
     .find((item) => item.find(`input[aria-label="${statusName}の名前"]`).exists());
@@ -165,6 +174,42 @@ describe('WorkflowStatusesEditor', () => {
     });
   });
 
+  it.each([false, true])('作業中を %s から切り替えられる', async (selected) => {
+    await mountEditor(
+      baseStatuses.map((status) => ({
+        ...status,
+        is_in_progress_state: status.id === PROGRESS_ID && selected,
+      })),
+    );
+    await checkbox('In Progress', '作業中').trigger('click');
+    await flushPromises();
+    expect(updateMutateAsync).toHaveBeenCalledWith({
+      params: { path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID } },
+      body: { is_in_progress_state: !selected, ...(!selected ? { is_review_state: false } : {}) },
+    });
+  });
+
+  it.each([false, true])('レビュー待ちを %s から切り替えられる', async (selected) => {
+    await mountEditor(
+      baseStatuses.map((status) => ({
+        ...status,
+        is_review_state: status.id === PROGRESS_ID && selected,
+      })),
+    );
+    await checkbox('In Progress', 'レビュー待ち').trigger('click');
+    await flushPromises();
+    expect(updateMutateAsync).toHaveBeenCalledWith({
+      params: { path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID } },
+      body: { is_review_state: !selected, ...(!selected ? { is_in_progress_state: false } : {}) },
+    });
+    expect(
+      wrapper
+        .findAll('li')
+        .find((item) => item.find('input[aria-label="Doneの名前"]').exists())!
+        .text(),
+    ).not.toContain('レビュー待ち');
+  });
+
   it('Default と Done state の切替はいずれも新対象への単発 PUT になる', async () => {
     await mountEditor();
 
@@ -185,7 +230,7 @@ describe('WorkflowStatusesEditor', () => {
       params: {
         path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID },
       },
-      body: { is_done_state: true },
+      body: { is_done_state: true, is_review_state: false, is_in_progress_state: false },
     });
   });
 

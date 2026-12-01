@@ -94,6 +94,8 @@ async fn setup() -> Fixture {
             is_default: Set(is_default),
             is_done_state: Set(is_done),
             is_default_done: Set(is_done),
+            is_review_state: Set(false),
+            is_in_progress_state: Set(false),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(&app.state.db)

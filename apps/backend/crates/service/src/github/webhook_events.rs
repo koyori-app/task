@@ -126,6 +126,8 @@ pub(crate) struct GithubPullRequest {
     user: PushOwner,
     state: String,
     #[serde(default)]
+    draft: Option<bool>,
+    #[serde(default)]
     merged_at: Option<DateTime<Utc>>,
     head: GithubPullRequestHead,
     html_url: String,
@@ -155,6 +157,7 @@ impl GithubPullRequest {
             body: self.body.unwrap_or_default(),
             author_handle: self.user.login,
             state: self.state,
+            draft: self.draft,
             merged_at: self.merged_at,
             head_sha: self.head.sha.to_ascii_lowercase(),
             head_branch: self.head.ref_name,
@@ -181,6 +184,8 @@ pub fn pull_request_event(
     // 処理しない action のペイロードは形を問わない（解釈できなくても 400 にしない）
     let action = match payload.get("action").and_then(|a| a.as_str()) {
         Some("opened") => PrAction::Opened,
+        Some("ready_for_review") => PrAction::ReadyForReview,
+        Some("converted_to_draft") => PrAction::ConvertedToDraft,
         Some("edited") => PrAction::Edited,
         Some("synchronize") => PrAction::Synchronize,
         Some("reopened") => PrAction::Reopened,
@@ -212,6 +217,7 @@ pub fn pull_request_event(
         body: pr.body,
         author_handle: pr.author_handle,
         state: pr.state,
+        draft: pr.draft,
         merged_at: pr.merged_at,
         head_sha: pr.head_sha,
         head_branch: pr.head_branch,
@@ -480,6 +486,7 @@ mod tests {
             body: "Closes TASK-43".into(),
             author_handle: "yupix".into(),
             state: state.into(),
+            draft: None,
             merged_at: merged_at.map(|at| at.parse().unwrap()),
             head_sha: "a3f92c1e7b81d4000000000000000000000000aa".into(),
             head_branch: "feat/TASK-42-oauth".into(),
@@ -495,9 +502,25 @@ mod tests {
     }
 
     #[test]
+    fn draft_is_preserved() {
+        for draft in [true, false] {
+            let mut payload = pull_request_fixture("opened");
+            payload["pull_request"]["draft"] = draft.into();
+            let Some(ForgeEvent::PullRequest { draft: actual, .. }) =
+                pull_request_event(&payload).unwrap()
+            else {
+                panic!("expected PR");
+            };
+            assert_eq!(actual, Some(draft));
+        }
+    }
+
+    #[test]
     fn pull_request_actions_become_normalized_events() {
         for (action, expected) in [
             ("opened", PrAction::Opened),
+            ("ready_for_review", PrAction::ReadyForReview),
+            ("converted_to_draft", PrAction::ConvertedToDraft),
             ("edited", PrAction::Edited),
             ("synchronize", PrAction::Synchronize),
             ("reopened", PrAction::Reopened),

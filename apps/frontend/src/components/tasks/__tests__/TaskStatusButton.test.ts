@@ -17,6 +17,8 @@ function status(id: string, position: number, overrides: Partial<Status> = {}): 
     is_default: false,
     is_done_state: false,
     is_default_done: false,
+    is_review_state: false,
+    is_in_progress_state: false,
     created_at: '2026-01-01T00:00:00Z',
     ...overrides,
   } as Status;

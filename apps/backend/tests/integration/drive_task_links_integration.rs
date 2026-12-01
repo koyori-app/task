@@ -44,6 +44,8 @@ async fn project(app: &TestApp, project_id: Uuid) -> Project {
         is_default: Set(true),
         is_done_state: Set(false),
         is_default_done: Set(false),
+        is_review_state: Set(false),
+        is_in_progress_state: Set(false),
         created_at: Set(Utc::now().into()),
     }
     .insert(&app.state.db)

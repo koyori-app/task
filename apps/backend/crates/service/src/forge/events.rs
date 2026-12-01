@@ -56,6 +56,8 @@ pub enum ForgeEvent {
         author_handle: String,
         /// `open` / `closed`（マージ済みかは `merged_at` で表す）
         state: String,
+        #[serde(default)]
+        draft: Option<bool>,
         merged_at: Option<DateTime<Utc>>,
         /// 小文字 16 進
         head_sha: String,
@@ -85,6 +87,8 @@ pub enum ForgeEvent {
 #[serde(rename_all = "snake_case")]
 pub enum PrAction {
     Opened,
+    ReadyForReview,
+    ConvertedToDraft,
     Edited,
     Synchronize,
     Reopened,

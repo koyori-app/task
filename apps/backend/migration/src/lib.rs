@@ -43,6 +43,9 @@ mod m20261124000000_label_icon_emoji;
 mod m20261129000000_tenant_invitations_email_index;
 mod m20261129010000_tenant_icon_storage_key;
 
+mod m20261201000000_review_status;
+mod m20261201010000_in_progress_status;
+
 pub struct Migrator;
 
 #[async_trait::async_trait]
@@ -91,6 +94,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261124000000_label_icon_emoji::Migration),
             Box::new(m20261129000000_tenant_invitations_email_index::Migration),
             Box::new(m20261129010000_tenant_icon_storage_key::Migration),
+            Box::new(m20261201000000_review_status::Migration),
+            Box::new(m20261201010000_in_progress_status::Migration),
         ]
     }
 }

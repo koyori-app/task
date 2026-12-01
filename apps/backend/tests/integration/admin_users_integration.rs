@@ -205,6 +205,8 @@ async fn admin_users_integration_suite() {
             is_default: Set(true),
             is_done_state: Set(false),
             is_default_done: Set(false),
+            is_review_state: Set(false),
+            is_in_progress_state: Set(false),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(&app.state.db)

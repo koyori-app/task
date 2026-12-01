@@ -19,6 +19,8 @@ const status = (
   position,
   is_default: position === 0,
   is_done_state: done,
+  is_review_state: false,
+  is_in_progress_state: false,
   is_default_done: defaultDone,
   project_id: PROJECT_UUID,
   created_at: '2026-07-15T00:00:00Z',

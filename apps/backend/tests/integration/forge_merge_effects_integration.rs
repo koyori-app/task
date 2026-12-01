@@ -50,6 +50,8 @@ async fn insert_done_statuses(app: &TestApp, project_id: Uuid) -> (Uuid, Uuid) {
             is_default: Set(false),
             is_done_state: Set(true),
             is_default_done: Set(is_default_done),
+            is_review_state: Set(false),
+            is_in_progress_state: Set(false),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(&app.state.db)
@@ -326,6 +328,7 @@ async fn concurrent_merge_effects_run_once() {
 
     let at = "2026-10-01T00:10:00Z".parse().expect("timestamp");
     let event = PullRequestSnapshot {
+        draft: Some(false),
         title: "feat".into(),
         body,
         author_handle: "yupix".into(),
