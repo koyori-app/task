@@ -12,6 +12,7 @@ export const useTenantStore = defineStore(
     const selectedTenantId = ref<string | null>(null);
     const isLoading = ref(false);
     const error = ref<string | null>(null);
+    let latestRouteTenant: string | undefined;
 
     const selectedTenant = computed(
       () => tenants.value.find((tenant) => tenant.id === selectedTenantId.value) ?? null,
@@ -22,6 +23,8 @@ export const useTenantStore = defineStore(
     }
 
     async function loadTenants(routeTenant?: string) {
+      // 一覧取得は共有し、応答時の選択だけ最新の URL に合わせる。
+      latestRouteTenant = routeTenant;
       if (isLoading.value) return;
 
       isLoading.value = true;
@@ -31,9 +34,10 @@ export const useTenantStore = defineStore(
         if (response.error) throw response.error;
         tenants.value = Array.isArray(response.data) ? response.data : [];
 
-        const nextTenant = routeTenant
+        const nextTenant = latestRouteTenant
           ? tenants.value.find(
-              (tenant) => tenant.display_id === routeTenant || tenant.id === routeTenant,
+              (tenant) =>
+                tenant.display_id === latestRouteTenant || tenant.id === latestRouteTenant,
             )
           : (tenants.value.find((tenant) => tenant.id === selectedTenantId.value) ??
             tenants.value[0]);

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ContextMenu } from '@koyori-app/ui-vue';
+import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
 import { computed, ref, watch } from 'vue';
 
@@ -27,8 +28,7 @@ function selectTenant(tenant: Tenant) {
   emit('close');
   tenantStore.selectTenant(tenant);
   if (tenant.display_id !== tenantSlug.value) {
-    // テナントに紐づく状態を残さないためフルページ遷移にする
-    window.location.assign(`/${tenant.display_id}`);
+    void navigate(`/${tenant.display_id}`);
   }
 }
 
@@ -63,7 +63,7 @@ function onMenuSelect(value: string) {
     <TenantRail
       :tenants="tenantStore.tenants"
       :selected-tenant-id="tenantStore.selectedTenantId"
-      :loading="tenantStore.isLoading"
+      :loading="tenantStore.isLoading && tenantStore.tenants.length === 0"
       :error="tenantStore.error"
       :menu-tenant-id="menu?.tenant.id ?? null"
       @select="selectTenant"

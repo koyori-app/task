@@ -101,24 +101,32 @@ describe('tenant store', () => {
     expect(store.selectedTenant).toBeNull();
   });
 
-  it('does not issue another tenant request while one is already loading', async () => {
-    let resolveRequest: ((value: { data: Tenant[]; response: Response }) => void) | undefined;
-    vi.mocked(apiClient.GET).mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveRequest = resolve;
-        }),
-    );
-    const store = useTenantStore();
+  it.each(['beta', 'tenant-2', 'missing', undefined])(
+    'uses the latest route %s while sharing an in-flight tenant request',
+    async (latestRoute) => {
+      let resolveRequest: ((value: { data: Tenant[]; response: Response }) => void) | undefined;
+      vi.mocked(apiClient.GET).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveRequest = resolve;
+          }),
+      );
+      const store = useTenantStore();
 
-    const firstRequest = store.loadTenants('alpha');
-    await store.loadTenants('beta');
+      const firstRequest = store.loadTenants('alpha');
+      store.selectTenant(tenants[1]);
+      await store.loadTenants(latestRoute);
+      expect(store.isLoading).toBe(true);
 
-    expect(apiClient.GET).toHaveBeenCalledTimes(1);
-    resolveRequest?.({ data: tenants, response: new Response() });
-    await firstRequest;
-    expect(store.selectedTenant?.display_id).toBe('alpha');
-  });
+      expect(apiClient.GET).toHaveBeenCalledTimes(1);
+      resolveRequest?.({ data: tenants, response: new Response() });
+      await firstRequest;
+      expect(store.selectedTenant?.display_id ?? null).toBe(
+        latestRoute === 'missing' ? null : 'beta',
+      );
+      expect(store.isLoading).toBe(false);
+    },
+  );
 
   it('uses the first tenant when there is no route or persisted selection', async () => {
     vi.mocked(apiClient.GET).mockResolvedValue({ data: tenants, response: new Response() });

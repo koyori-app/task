@@ -43,13 +43,10 @@ export function useTenantMenu(tenant: MaybeRefOrGetter<Tenant | null>): {
 
   function go(target: Tenant, path: string) {
     const href = `/${target.display_id}${path}`;
-    if (target.display_id === pageContext.routeParams.tenant) {
-      void navigate(href);
-      return;
+    if (target.display_id !== pageContext.routeParams.tenant) {
+      tenantStore.selectTenant(target);
     }
-    // テナントに紐づく状態を残さないため、別テナントへはフルページ遷移にする
-    tenantStore.selectTenant(target);
-    window.location.assign(href);
+    void navigate(href);
   }
 
   async function copyDisplayId(target: Tenant) {

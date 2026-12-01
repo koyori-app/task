@@ -128,16 +128,19 @@ describe('useTenantMenu', () => {
     expect(assign).not.toHaveBeenCalled();
   });
 
-  it('switches the tenant and loads the page for another tenant', () => {
+  it.each([
+    ['settings', '/beta/settings'],
+    ['members', '/beta/settings/members'],
+  ])('switches the tenant with client navigation for %s', (item, href) => {
     const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     const menu = setup(beta, 'owner-1');
 
-    menu.onSelect('settings');
+    menu.onSelect(item);
 
-    // テナントに紐づく状態を残さないため、store を更新してからフルページ遷移にする
+    // 選択を更新し、共通レイアウトを保ったまま移動する
     expect(useTenantStore().selectedTenantId).toBe('tenant-2');
-    expect(assign).toHaveBeenCalledWith('/beta/settings');
-    expect(navigate).not.toHaveBeenCalled();
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(href);
+    expect(assign).not.toHaveBeenCalled();
   });
 
   it('copies the display id and says so', async () => {

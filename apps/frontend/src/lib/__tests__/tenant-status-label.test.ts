@@ -15,9 +15,15 @@ const alpha: Tenant = {
 
 describe('tenantStatusLabel', () => {
   it('says it is loading while the list is loading', () => {
+    expect(tenantStatusLabel({ loading: true, error: null, tenants: [], selected: null })).toBe(
+      'テナントを読み込み中…',
+    );
+  });
+
+  it('keeps the selected tenant name while refreshing the list', () => {
     expect(
       tenantStatusLabel({ loading: true, error: null, tenants: [alpha], selected: alpha }),
-    ).toBe('テナントを読み込み中…');
+    ).toBe('Alpha');
   });
 
   it('says the tenant is not found when the URL tenant is not in the list', () => {
