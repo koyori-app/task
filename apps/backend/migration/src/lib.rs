@@ -42,6 +42,7 @@ mod m20261124000000_forge_pull_request_roles;
 mod m20261124000000_label_icon_emoji;
 mod m20261129000000_tenant_invitations_email_index;
 mod m20261129010000_tenant_icon_storage_key;
+mod m20261201000000_project_icon_storage_key;
 
 pub struct Migrator;
 
@@ -91,6 +92,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261124000000_label_icon_emoji::Migration),
             Box::new(m20261129000000_tenant_invitations_email_index::Migration),
             Box::new(m20261129010000_tenant_icon_storage_key::Migration),
+            Box::new(m20261201000000_project_icon_storage_key::Migration),
         ]
     }
 }

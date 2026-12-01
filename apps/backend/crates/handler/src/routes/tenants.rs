@@ -66,6 +66,11 @@ pub fn routes() -> OpenApiRouter<AppState> {
                 .routes(routes!(crate::handlers::projects::get_project))
                 .routes(routes!(crate::handlers::projects::update_project))
                 .routes(routes!(crate::handlers::projects::delete_project))
+                .merge(
+                    OpenApiRouter::new()
+                        .routes(routes!(crate::handlers::projects::upload_project_icon))
+                        .layer(DefaultBodyLimit::max(service::icon_image::BODY_LIMIT)),
+                )
                 .nest(
                     "/{project_id}/reviews",
                     crate::routes::reviews::review_routes(),

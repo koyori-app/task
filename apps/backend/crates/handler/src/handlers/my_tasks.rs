@@ -142,6 +142,7 @@ pub(crate) async fn get_or_create_personal_project(
             tenant_id: Set(tenant_id),
             icon_emoji: Set(None),
             icon_url: Set(None),
+            icon_storage_key: Set(None),
             key: Set(key.clone()),
             is_personal: Set(true),
             personal_owner_id: Set(Some(user_id)),

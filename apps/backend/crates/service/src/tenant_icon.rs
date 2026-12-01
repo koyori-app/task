@@ -1,49 +1,29 @@
-use std::sync::LazyLock;
-
 use bytes::Bytes;
 use common::error::AppError;
 use entity::tenants;
 use payload::tenants::UpdateTenantRequest;
-use regex::Regex;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, DatabaseConnection, DatabaseTransaction, EntityTrait,
     QuerySelect, TransactionTrait, prelude::Uuid,
 };
 
-use crate::avatar::detect_image_format;
-use crate::storage::{StorageBackend, StorageError};
+use crate::icon_image;
+use crate::storage::StorageBackend;
 
-pub const MAX_BYTES: usize = 2 * 1024 * 1024;
-pub const BODY_LIMIT: usize = MAX_BYTES + 64 * 1024;
+pub use crate::icon_image::{BODY_LIMIT, MAX_BYTES};
 
-static KEY_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\Atenant-icon-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg)\z",
-    )
-    .expect("tenant icon key pattern")
-});
+const PREFIX: &str = "tenant-icon";
 
 pub fn new_key(ext: &str) -> String {
-    format!("tenant-icon-{}.{ext}", Uuid::new_v4())
+    icon_image::new_key(PREFIX, ext)
 }
 
 pub fn key_mime(key: &str) -> Option<&'static str> {
-    match KEY_PATTERN.captures(key)?.get(1)?.as_str() {
-        "png" => Some("image/png"),
-        "jpg" => Some("image/jpeg"),
-        _ => None,
-    }
+    icon_image::key_mime(PREFIX, key)
 }
 
 pub async fn delete_object(storage: &dyn StorageBackend, key: &str) {
-    if key_mime(key).is_none() {
-        tracing::warn!(%key, "invalid tenant icon storage key");
-        return;
-    }
-    match storage.delete(key).await {
-        Ok(()) | Err(StorageError::NotFound) => {}
-        Err(error) => tracing::warn!(%key, %error, "failed to delete tenant icon"),
-    }
+    icon_image::delete_object(storage, PREFIX, key).await;
 }
 
 pub async fn lock_owned_tenant(
@@ -107,26 +87,7 @@ pub async fn upload(
     owner_id: Uuid,
     bytes: Bytes,
 ) -> Result<tenants::Model, AppError> {
-    if bytes.len() > MAX_BYTES {
-        return Err(AppError::ContentTooLarge);
-    }
-    let (ext, mime) = detect_image_format(&bytes)
-        .filter(|(ext, _)| matches!(*ext, "png" | "jpg"))
-        .ok_or(AppError::BadRequest)?;
-    let key = new_key(ext);
-    let len = bytes.len() as u64;
-    if let Err(error) = storage
-        .upload(
-            &key,
-            Box::pin(futures::stream::iter([Ok(bytes)])),
-            Some(len),
-            mime,
-        )
-        .await
-    {
-        delete_object(storage, &key).await;
-        return Err(AppError::Internal(error.into()));
-    }
+    let key = icon_image::store(storage, PREFIX, bytes).await?;
 
     let staged = async {
         let txn = db.begin().await?;

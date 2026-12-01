@@ -29,6 +29,7 @@ async fn insert_second_project(db: &DatabaseConnection, tenant_id: Uuid) -> Uuid
         tenant_id: Set(tenant_id),
         icon_emoji: Set(None),
         icon_url: Set(None),
+        icon_storage_key: Set(None),
         // テナントごとに一意なキー。project key 制約 ^[A-Z][A-Z0-9]{1,9}$ を満たす
         key: Set(format!("Q{}", suffix.to_uppercase())),
         is_personal: Set(false),

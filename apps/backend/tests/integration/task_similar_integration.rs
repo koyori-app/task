@@ -113,6 +113,7 @@ async fn returns_similar_titles_in_score_order_within_project() {
         tenant_id: Set(tp.tenant_id),
         icon_emoji: Set(None),
         icon_url: Set(None),
+        icon_storage_key: Set(None),
         key: Set(format!(
             "S{}",
             other_project.to_string()[..8].to_uppercase()
