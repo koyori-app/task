@@ -161,4 +161,69 @@ describe('tenant store', () => {
     expect(store.selectedTenantId).toBeNull();
     expect(store.error).toBe('テナント一覧を取得できませんでした');
   });
+
+  describe('removeTenant', () => {
+    function deferredList() {
+      const requests: {
+        resolve: (value: unknown) => void;
+        reject: (reason: unknown) => void;
+      }[] = [];
+      vi.mocked(apiClient.GET).mockImplementation(
+        () => new Promise((resolve, reject) => requests.push({ resolve, reject })) as never,
+      );
+      return requests;
+    }
+
+    it.each([
+      { remove: 'tenant-1', selected: 0, left: ['tenant-2'], next: 'tenant-2' },
+      { remove: 'tenant-1', selected: 1, left: ['tenant-2'], next: 'tenant-2' },
+      { remove: 'missing', selected: 0, left: ['tenant-1', 'tenant-2'], next: 'tenant-1' },
+    ])('removes $remove with tenant $selected selected', ({ remove, selected, left, next }) => {
+      const store = useTenantStore();
+      store.tenants = tenants;
+      store.selectTenant(tenants[selected]);
+
+      store.removeTenant(remove);
+
+      expect(store.tenants.map((tenant) => tenant.id)).toEqual(left);
+      expect(store.selectedTenantId).toBe(next);
+    });
+
+    it('clears the selection when the last tenant is removed', () => {
+      const store = useTenantStore();
+      store.tenants = [tenants[0]];
+      store.selectTenant(tenants[0]);
+
+      store.removeTenant('tenant-1');
+
+      expect(store.tenants).toEqual([]);
+      expect(store.selectedTenantId).toBeNull();
+    });
+
+    it.each(['success', 'failure'])(
+      'ignores a %s that started before the removal and reloads for the latest route',
+      async (outcome) => {
+        const requests = deferredList();
+        const store = useTenantStore();
+        store.tenants = tenants;
+        store.selectTenant(tenants[0]);
+        const loading = store.loadTenants('alpha');
+        store.removeTenant('tenant-1');
+        await store.loadTenants('beta');
+
+        if (outcome === 'success') requests[0].resolve({ data: tenants, response: new Response() });
+        else requests[0].reject(new Error('offline'));
+        await vi.waitFor(() => expect(requests).toHaveLength(2));
+
+        expect(store.tenants.map((tenant) => tenant.id)).toEqual(['tenant-2']);
+        expect(store.selectedTenantId).toBe('tenant-2');
+        expect(store.error).toBeNull();
+
+        requests[1].resolve({ data: [tenants[1]], response: new Response() });
+        await loading;
+        expect(store.selectedTenant?.display_id).toBe('beta');
+        expect(store.isLoading).toBe(false);
+      },
+    );
+  });
 });
