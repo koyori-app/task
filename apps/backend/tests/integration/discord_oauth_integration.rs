@@ -2,15 +2,19 @@
 
 use crate::common::{TestApp, TestUser, is_redirect};
 use axum::http::StatusCode;
-use entity::oauth_connections;
+use chrono::{Duration, Utc};
+use entity::{oauth_connections, users};
 use reqwest::{Client, Response};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
+    QueryFilter, QuerySelect, Statement, TransactionTrait,
+};
 use serde_json::{Value, json};
 use service::oauth::{consume_state, store_state};
 use std::collections::HashMap;
 use url::Url;
 use uuid::Uuid;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{body_string_contains, header, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
 const START: &str = "/v1/auth/oauth/discord";
@@ -350,6 +354,61 @@ async fn discord_callback_rejects_a_session_that_became_half_authenticated() {
 }
 
 #[tokio::test]
+async fn discord_callback_rejects_a_revoked_session_and_a_suspended_user() {
+    let mut app = TestApp::new().await;
+    let user = signed_in_user(&mut app).await;
+    let id = snowflake();
+    set_discord(&app, &id, "nelly").await;
+    let client = app.session_client();
+
+    // 開始した後に凍結された
+    let (_, state) = start(&app, &client).await;
+    set_suspended(&app, &user, true).await;
+    let suspended = callback(&app, &client, &state).await;
+    assert_error(suspended, StatusCode::FORBIDDEN, "account-suspended").await;
+    set_suspended(&app, &user, false).await;
+
+    // 対照: 凍結が解ければ、同じセッションで認可画面から進める
+    let (_, state) = start(&app, &client).await;
+
+    // 開始した後に、パスワードの変更などでほかのセッションを失効させた
+    users::ActiveModel {
+        id: Set(user.id),
+        sessions_revoked_at: Set(Some((Utc::now() + Duration::seconds(1)).into())),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("revoke sessions");
+    let revoked = callback(&app, &client, &state).await;
+    assert_error(revoked, StatusCode::UNAUTHORIZED, "unauthorized").await;
+
+    // トークンを交換しておらず、連携も無く、セッションも有効に戻っていない
+    let requests = app.discord.received_requests().await.expect("requests");
+    assert!(requests.is_empty(), "{requests:?}");
+    assert_eq!(app.count_connections_for_user(user.id).await, 0);
+    assert_eq!(
+        get(&app, &client, "/v1/auth/oauth/connections")
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    app.cleanup_user(user.id).await;
+}
+
+async fn set_suspended(app: &TestApp, user: &TestUser, suspended: bool) {
+    users::ActiveModel {
+        id: Set(user.id),
+        is_suspended: Set(suspended),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("set suspended");
+}
+
+#[tokio::test]
 async fn a_discord_state_is_used_only_once() {
     let mut app = TestApp::new().await;
     let user = signed_in_user(&mut app).await;
@@ -503,4 +562,102 @@ async fn concurrent_links_of_one_discord_account_leave_one_owner() {
 
     app.cleanup_user(a.id).await;
     app.cleanup_user(b.id).await;
+}
+
+#[tokio::test]
+async fn concurrent_links_of_two_discord_accounts_leave_one_for_the_user() {
+    let mut app = TestApp::new().await;
+    let user = signed_in_user(&mut app).await;
+    let a_client = app.session_client();
+    let b_client = sign_in_elsewhere(&mut app, &user).await;
+    let ids = [snowflake(), snowflake()];
+
+    // code ごとに別の Discord アカウントを返す
+    app.discord.reset().await;
+    for id in &ids {
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains(format!("code=code-{id}&")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": format!("token-{id}"),
+                "token_type": "Bearer",
+                "expires_in": 604800,
+            })))
+            .mount(&app.discord)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/@me"))
+            .and(header("authorization", format!("Bearer token-{id}")))
+            .respond_with(user_ok(id, &format!("name-{id}")))
+            .mount(&app.discord)
+            .await;
+    }
+
+    // 利用者の行を押さえ、両方の callback が保存の手前で待つまで放さない
+    let lock = app.state.db.begin().await.expect("begin");
+    users::Entity::find_by_id(user.id)
+        .lock_exclusive()
+        .one(&lock)
+        .await
+        .expect("lock user");
+    let pid: i32 = lock
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("backend pid")
+        .expect("row")
+        .try_get("", "pid")
+        .expect("pid");
+    let (_, a_state) = start(&app, &a_client).await;
+    let (_, b_state) = start(&app, &b_client).await;
+    let path = |id: &str, state: &str| format!("{START}/callback?code=code-{id}&state={state}");
+    let (a_path, b_path) = (path(&ids[0], &a_state), path(&ids[1], &b_state));
+    let (a_done, b_done, ()) = tokio::join!(
+        get(&app, &a_client, &a_path),
+        get(&app, &b_client, &b_path),
+        async {
+            let mut waiting = 0;
+            for _ in 0..500 {
+                waiting = waiting_for(&app, pid).await;
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            lock.commit().await.expect("release lock");
+            assert_eq!(waiting, 2, "both callbacks must reach the lock");
+        }
+    );
+
+    let mut statuses = [a_done.status(), b_done.status()];
+    statuses.sort_by_key(|status| status.as_u16());
+    assert!(is_redirect(statuses[0]), "{statuses:?}");
+    assert_eq!(statuses[1], StatusCode::CONFLICT);
+    assert_eq!(app.count_connections_for_user(user.id).await, 1);
+
+    app.cleanup_user(user.id).await;
+}
+
+/// `pid` の接続が放すのを、直接または列の後ろで待っている接続の数。
+/// `pg_stat_activity` はトランザクションの中では値が変わらないので、ロックの外の接続で数える。
+async fn waiting_for(app: &TestApp, pid: i32) -> i64 {
+    app.state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "WITH RECURSIVE waiting AS (
+                 SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+                 UNION
+                 SELECT a.pid FROM pg_stat_activity a
+                 JOIN waiting w ON w.pid = ANY(pg_blocking_pids(a.pid))
+             ) SELECT count(*) AS n FROM waiting",
+            [pid.into()],
+        ))
+        .await
+        .expect("count waiters")
+        .expect("row")
+        .try_get("", "n")
+        .expect("count")
 }

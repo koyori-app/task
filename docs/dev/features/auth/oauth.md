@@ -226,8 +226,8 @@ flowchart TD
 ログイン済みの利用者は次の順に OAuth を接続する。
 
 1. ログイン済みで `GET /v1/auth/oauth/{provider}` をリクエストする。直近 300 秒以内の本人確認（[再認証](/dev/features/auth/passkeys#再認証)）が要り、満たさなければ `403`（`reauth-required`）を返す。連携専用のプロバイダー（`github_app`・`discord`）は、ログインにも再認証にも使えず、足しても再認証の手段が増えないので要らない。開始者の `link_user_id` を state に保存する
-2. コールバックは、セッションの利用者が `link_user_id` と同じかを確かめる。違えば `400 invalid-oauth-state` を返す
-3. 現在のセッションの利用者に `oauth_connections` の行を追加する
+2. コールバックは、セッションの利用者が `link_user_id` と同じかを確かめる。違えば `400 invalid-oauth-state` を返す。開始の後にセッションが失効していれば `401 unauthorized`、利用者が凍結されていれば `403 account-suspended` を返し、どちらもトークンを交換しない
+3. 現在のセッションの利用者に `oauth_connections` の行を追加する。利用者の行をロックしたトランザクションの中で重複を確かめて追加する
 
 重複の扱いは次のとおりである。
 
@@ -258,7 +258,7 @@ flowchart TD
 
 ### ログイン名の保存
 
-`provider_login` はログイン・連携のたびに `ProviderUserInfo.username` を小文字にして保存し直す。本人の識別には `provider_user_id` を使う。`provider_login` はコミット作者を Task の利用者に解決する用途（[Git ホスティングとタスクの連携](/dev/features/tasks/github-tasks)のアクティビティ）と、レビュー画面の「自分が作成した PR」の判定（[レビュー指摘管理](/dev/features/review-findings)の画面）に使う。
+`provider_login` はログイン・連携のたびに `ProviderUserInfo.username` を小文字にして保存し直す。本人の識別には `provider_user_id` を使う。`provider_login` はコミット作者を Task の利用者に解決する用途（[Git ホスティングとタスクの連携](/dev/features/tasks/github-tasks)のアクティビティ）、レビュー画面の「自分が作成した PR」の判定（[レビュー指摘管理](/dev/features/review-findings)の画面）、設定画面での Discord のユーザー名の表示に使う。
 
 列を足す前からある接続は空のまま残るので、連携一覧（`GET /v1/auth/oauth/connections`）を開いたときに保存済みのアクセストークンでプロバイダーに問い合わせて補完する。補完の規則は次のとおりである。
 

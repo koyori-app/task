@@ -11,13 +11,13 @@ use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect,
+    QuerySelect, TransactionTrait,
 };
 use thiserror::Error;
 use tracing::{debug, warn};
 
 use crate::error::{ServerError, internal_server_error};
-use crate::extractors::{AuthUser, CurrentUser, OptionalAuthUser};
+use crate::extractors::{AuthUser, CurrentUser, OptionalAuthUser, user_from_session};
 use crate::openapi::OAuthErrors;
 use auth_core::client::{TokenResponse, exchange_code};
 use auth_core::crypto::{decrypt_token, encrypt_token};
@@ -463,6 +463,10 @@ pub async fn oauth_callback(
         if session_user_id != Some(link_user_id) {
             return Err(OAuthError::InvalidState);
         }
+        // 開始の後に失効したセッションへ結ぶと、下の establish_login_session で有効に戻ってしまう
+        if user_from_session(&session, &state).await?.is_suspended {
+            return Err(OAuthError::AccountSuspended);
+        }
     }
     if payload.reauth
         && (payload.link_user_id.is_none()
@@ -879,15 +883,23 @@ async fn resolve_user_and_connection(
     }
 
     if let Some(link_user_id) = link_user_id {
+        // 別々のアカウントを同時に結んでも 1 件になるよう、利用者の行で直列にする
+        let txn = state.db.begin().await?;
+        users::Entity::find_by_id(link_user_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(OAuthError::Unauthorized)?;
         ensure_no_provider_conflict(
-            &state.db,
+            &txn,
             link_user_id,
             db_provider,
             normalized_instance.as_deref(),
         )
         .await?;
-        insert_connection(
+        insert_connection_txn(
             state,
+            &txn,
             link_user_id,
             db_provider,
             normalized_instance.as_deref(),
@@ -895,6 +907,7 @@ async fn resolve_user_and_connection(
             token,
         )
         .await?;
+        txn.commit().await?;
         return Ok(link_user_id);
     }
 
@@ -972,7 +985,7 @@ async fn find_connection(
 }
 
 async fn ensure_no_provider_conflict(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
     user_id: Uuid,
     provider: &str,
     instance_url: Option<&str>,
@@ -991,26 +1004,6 @@ async fn ensure_no_provider_conflict(
     }
 
     Ok(())
-}
-
-async fn insert_connection(
-    state: &AppState,
-    user_id: Uuid,
-    provider: &str,
-    instance_url: Option<&str>,
-    provider_info: &ProviderUserInfo,
-    token: &TokenResponse,
-) -> Result<(), OAuthError> {
-    insert_connection_txn(
-        state,
-        &state.db,
-        user_id,
-        provider,
-        instance_url,
-        provider_info,
-        token,
-    )
-    .await
 }
 
 async fn insert_connection_txn(
