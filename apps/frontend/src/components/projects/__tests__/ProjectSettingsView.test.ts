@@ -26,6 +26,7 @@ vi.mock('@/lib/api-vue-query', async (importOriginal) => {
   };
 });
 
+import EmojiIconPicker from '../EmojiIconPicker.vue';
 import ProjectSettingsView from '../ProjectSettingsView.vue';
 import type { components } from '@/generated/api';
 
@@ -48,7 +49,9 @@ const sampleProject: ProjectResponse = {
   personal_owner_id: null,
 };
 
-function mountView(options: { searchSection?: string; canManage?: boolean } = {}) {
+function mountView(
+  options: { searchSection?: string; canManage?: boolean; project?: ProjectResponse } = {},
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -56,7 +59,7 @@ function mountView(options: { searchSection?: string; canManage?: boolean } = {}
     props: {
       tenantId: TENANT_UUID,
       tenantSlug: 'acme',
-      project: sampleProject,
+      project: options.project ?? sampleProject,
       canManage: options.canManage ?? true,
     },
     global: {
@@ -425,6 +428,122 @@ describe('ProjectSettingsView', () => {
 
       expect(document.body.querySelector('#name')).not.toBeNull();
       expect(navLabels()).toContain('削除');
+    });
+  });
+  describe('アイコンの画像', () => {
+    const uploadedUrl = 'https://task.example/api/v1/project-icons/project-icon-1.png';
+    const file = new File(['image'], 'icon.png', { type: 'image/png' });
+    let upload: ReturnType<typeof vi.fn>;
+
+    function picker(wrapper: ReturnType<typeof mountView>) {
+      return wrapper.getComponent(EmojiIconPicker);
+    }
+
+    beforeEach(() => {
+      upload = vi.fn(async () =>
+        Response.json({ ...sampleProject, icon_emoji: null, icon_url: uploadedUrl }),
+      );
+      vi.stubGlobal('fetch', upload);
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
+      vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+      updateMutateAsync.mockResolvedValue(sampleProject);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('選んだ画像は保存のときに PUT の後で multipart で送り、PUT では絵文字を変えない', async () => {
+      const wrapper = mountView();
+      await flushPromises();
+      picker(wrapper).props('onImageSelect')!(file);
+      await flushPromises();
+      expect(picker(wrapper).props('imageUrl')).toBe('blob:preview');
+      expect(upload).not.toHaveBeenCalled();
+
+      await formEl().trigger('submit');
+      await flushPromises();
+
+      expect(updateMutateAsync).toHaveBeenCalledWith({
+        params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
+        body: { name: 'Team Alpha', description: 'Shared project' },
+      });
+      const [url, request] = upload.mock.calls[0]!;
+      expect(url).toMatch(
+        new RegExp(`/v1/tenants/${TENANT_UUID}/projects/${sampleProject.id}/icon$`),
+      );
+      expect(request.method).toBe('POST');
+      expect(request.body.get('file')).toBe(file);
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview');
+      expect(picker(wrapper).props('imageUrl')).toBe(uploadedUrl);
+      expect(document.body.textContent).toContain('変更を保存しました');
+    });
+
+    it('画像を外して保存すると clear_icon_url を送る', async () => {
+      const wrapper = mountView({ project: { ...sampleProject, icon_url: uploadedUrl } });
+      await flushPromises();
+      expect(picker(wrapper).props('imageUrl')).toBe(uploadedUrl);
+      picker(wrapper).props('onImageRemove')!();
+      await formEl().trigger('submit');
+      await flushPromises();
+      expect(updateMutateAsync).toHaveBeenCalledWith({
+        params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
+        body: { name: 'Team Alpha', description: 'Shared project', clear_icon_url: true },
+      });
+      expect(upload).not.toHaveBeenCalled();
+    });
+
+    it('絵文字を選ぶと、選んでいた画像と保存済みの画像を外す', async () => {
+      const wrapper = mountView({ project: { ...sampleProject, icon_url: uploadedUrl } });
+      await flushPromises();
+      picker(wrapper).props('onImageSelect')!(file);
+      picker(wrapper).vm.$emit('update:modelValue', '🚀');
+      await flushPromises();
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview');
+      expect(picker(wrapper).props('imageUrl')).toBeNull();
+
+      await formEl().trigger('submit');
+      await flushPromises();
+      expect(updateMutateAsync).toHaveBeenCalledWith({
+        params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
+        body: {
+          name: 'Team Alpha',
+          description: 'Shared project',
+          icon_emoji: '🚀',
+          clear_icon_url: true,
+        },
+      });
+      expect(upload).not.toHaveBeenCalled();
+    });
+
+    it('2 MiB ちょうどは選べ、1 バイトでも超えると選べない', async () => {
+      const wrapper = mountView();
+      await flushPromises();
+      const limit = 2 * 1024 * 1024;
+      picker(wrapper).props('onImageSelect')!(new File([new Uint8Array(limit + 1)], 'big.png'));
+      await flushPromises();
+      expect(document.body.textContent).toContain('画像のサイズは 2 MiB までです。');
+      expect(picker(wrapper).props('imageUrl')).toBeNull();
+
+      picker(wrapper).props('onImageSelect')!(new File([new Uint8Array(limit)], 'ok.png'));
+      await flushPromises();
+      expect(document.body.textContent).not.toContain('画像のサイズは 2 MiB までです。');
+      expect(picker(wrapper).props('imageUrl')).toBe('blob:preview');
+    });
+
+    it('アップロードが 413 なら形式と大きさを案内し、保存済みとは出さない', async () => {
+      upload.mockResolvedValueOnce(new Response(null, { status: 413 }));
+      const wrapper = mountView();
+      await flushPromises();
+      picker(wrapper).props('onImageSelect')!(file);
+      await formEl().trigger('submit');
+      await flushPromises();
+      expect(document.body.textContent).toContain(
+        'PNG・JPEG（2 MiB まで）の画像を選んでください。',
+      );
+      expect(document.body.textContent).not.toContain('変更を保存しました');
+      // 選んだ画像は残し、もう一度保存できる
+      expect(picker(wrapper).props('imageUrl')).toBe('blob:preview');
     });
   });
 });

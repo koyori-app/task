@@ -61,6 +61,7 @@ mod personal_tokens_multi_tenant_integration;
 mod profile_update_integration;
 mod project_events_integration;
 mod project_guest_access_integration;
+mod project_icons_integration;
 mod project_member_inheritance_integration;
 mod project_members_integration;
 mod projects_integration;

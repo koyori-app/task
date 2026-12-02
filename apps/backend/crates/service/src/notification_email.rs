@@ -325,6 +325,7 @@ mod tests {
             tenant_id: Uuid::new_v4(),
             icon_emoji: None,
             icon_url: None,
+            icon_storage_key: None,
             key: "KOY".into(),
             is_personal: false,
             personal_owner_id: None,

@@ -75,6 +75,13 @@ pub struct CreateProjectRequest {
     pub key: Option<String>,
 }
 
+/// プロジェクトアイコンの multipart リクエスト。
+#[derive(ToSchema)]
+pub struct ProjectIconUpload {
+    #[schema(value_type = String, format = Binary)]
+    pub file: Vec<u8>,
+}
+
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct UpdateProjectRequest {
     #[validate(length(min = 1))]

@@ -232,35 +232,14 @@ pub async fn upload_tenant_icon(
     auth.require_scope(Scope::WriteTenant)?;
     auth.ensure_tenant_owner(&state, id).await?;
 
-    // 枠や終端の後に続くデータも本文上限に含める。
-    let (parts, body) = request.into_parts();
-    let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), &state)
-        .await
-        .map_err(|error| match error.status() {
-            StatusCode::PAYLOAD_TOO_LARGE => AppError::ContentTooLarge,
-            _ => AppError::BadRequest,
-        })?;
-    let mut multipart =
-        Multipart::from_request(Request::from_parts(parts, Body::from(bytes)), &state)
-            .await
-            .map_err(|_| AppError::BadRequest)?;
-    let mut file = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| AppError::BadRequest)?
-    {
-        if field.name() == Some("file") && file.is_none() {
-            file = Some(field.bytes().await.map_err(|_| AppError::BadRequest)?);
-        }
-    }
+    let file = read_icon_file(&state, request).await?;
     let updated = tenant_icon::upload(
         &state.db,
         state.storage.as_ref(),
         &state.oauth_settings.app_base_url,
         id,
         auth.user_id,
-        file.ok_or(AppError::BadRequest)?,
+        file,
     )
     .await?;
     Ok(Json(updated.into()))
@@ -283,21 +262,7 @@ pub async fn get_tenant_icon(
     Path(key): Path<String>,
 ) -> Result<Response, AppError> {
     let mime = tenant_icon::key_mime(&key).ok_or(AppError::NotFound)?;
-    let stream = state
-        .storage
-        .get_stream(&key)
-        .await
-        .map_err(|error| match error {
-            StorageError::NotFound => AppError::NotFound,
-            error => AppError::Internal(error.into()),
-        })?;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-        .header(header::CONTENT_DISPOSITION, "inline")
-        .body(Body::from_stream(stream))
-        .map_err(|error| AppError::Internal(error.into()))
+    icon_response(&state, &key, mime).await
 }
 
 #[axum::debug_handler]
@@ -329,10 +294,64 @@ pub async fn delete_tenant(
     let txn = state.db.begin().await?;
     let tenant = tenant_icon::lock_owned_tenant(&txn, id, auth.user_id).await?;
     auth::unbind_tenant_from_tokens(&txn, id).await?;
+    // プロジェクトも Cascade で消えるので、その画像も消す
+    let project_icon_keys = service::project_icon::lock_tenant_icon_keys(&txn, id).await?;
     tenants::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
     if let Some(key) = tenant.icon_storage_key {
         tenant_icon::delete_object(state.storage.as_ref(), &key).await;
     }
+    for key in project_icon_keys {
+        service::project_icon::delete_object(state.storage.as_ref(), &key).await;
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// アイコン画像の multipart から `file` を読む。枠や終端の後に続くデータも本文上限に含める。
+pub(crate) async fn read_icon_file(state: &AppState, request: Request) -> Result<Bytes, AppError> {
+    let (parts, body) = request.into_parts();
+    let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+        .await
+        .map_err(|error| match error.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => AppError::ContentTooLarge,
+            _ => AppError::BadRequest,
+        })?;
+    let mut multipart =
+        Multipart::from_request(Request::from_parts(parts, Body::from(bytes)), state)
+            .await
+            .map_err(|_| AppError::BadRequest)?;
+    let mut file = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| AppError::BadRequest)?
+    {
+        if field.name() == Some("file") && file.is_none() {
+            file = Some(field.bytes().await.map_err(|_| AppError::BadRequest)?);
+        }
+    }
+    file.ok_or(AppError::BadRequest)
+}
+
+/// 検査済みのキーのアイコン画像を返す。キーは画像ごとに変わるので、長く保存させる。
+pub(crate) async fn icon_response(
+    state: &AppState,
+    key: &str,
+    mime: &'static str,
+) -> Result<Response, AppError> {
+    let stream = state
+        .storage
+        .get_stream(key)
+        .await
+        .map_err(|error| match error {
+            StorageError::NotFound => AppError::NotFound,
+            error => AppError::Internal(error.into()),
+        })?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::CONTENT_DISPOSITION, "inline")
+        .body(Body::from_stream(stream))
+        .map_err(|error| AppError::Internal(error.into()))
 }

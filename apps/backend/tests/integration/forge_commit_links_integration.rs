@@ -151,6 +151,7 @@ pub(crate) async fn insert_project(app: &TestApp, tenant_id: Uuid, key: &str) ->
         tenant_id: Set(tenant_id),
         icon_emoji: Set(None),
         icon_url: Set(None),
+        icon_storage_key: Set(None),
         key: Set(key.into()),
         is_personal: Set(false),
         personal_owner_id: Set(None),

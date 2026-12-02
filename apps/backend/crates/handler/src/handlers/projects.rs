@@ -1,7 +1,8 @@
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::StatusCode,
+    response::Response,
 };
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
@@ -14,13 +15,15 @@ use crate::AppState;
 use crate::auth_helpers::{
     is_tenant_owner, require_tenant_admin, require_tenant_owner, visible_project_ids,
 };
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::project_members::{lock_membership_changes, require_project_admin};
+use crate::handlers::tenants::{icon_response, read_icon_file};
 use crate::openapi::CrudErrors;
 use entity::{drive_folders, project_members, project_statuses, projects, scopes::Scope};
 use payload::projects::*;
 use service::db::is_postgres_unique_violation;
+use service::project_icon;
 
 /// プロジェクト本体の更新・削除を許す人。共有プロジェクトはオーナー + テナント `Admin`、
 /// 個人プロジェクト（Inbox）はオーナーのみ。テナント `Admin` は明示 ACE で他人の Inbox に
@@ -111,6 +114,7 @@ pub async fn create_project(
             tenant_id: Set(tenant_id),
             icon_emoji: Set(payload.icon_emoji.clone()),
             icon_url: Set(payload.icon_url.clone()),
+            icon_storage_key: Set(None),
             key: Set(key.clone()),
             is_personal: Set(false),
             personal_owner_id: Set(None),
@@ -329,11 +333,9 @@ pub async fn update_project(
     }
 
     let txn = state.db.begin().await?;
-    let is_personal = project.is_personal;
-    let mut active: projects::ActiveModel = project.into();
     if let Some(inherit) = payload.inherit_tenant_members {
         // 個人プロジェクトは継承の対象外（本人だけが入れる）
-        if is_personal {
+        if project.is_personal {
             return Err(AppError::BadRequestDetail(
                 "personal-project-inheritance".into(),
             ));
@@ -353,6 +355,13 @@ pub async fn update_project(
                 "inheritance-needs-members".into(),
             ));
         }
+    }
+    // テナントの行（上の lock_membership_changes）の後に取る。テナントの削除と同じ順
+    let project = project_icon::lock_project(&txn, tenant_id, id).await?;
+    let old_icon_url = project.icon_url.clone();
+    let old_icon_key = project.icon_storage_key.clone();
+    let mut active: projects::ActiveModel = project.into();
+    if let Some(inherit) = payload.inherit_tenant_members {
         active.inherit_tenant_members = Set(inherit);
     }
     if let Some(name) = payload.name {
@@ -366,13 +375,23 @@ pub async fn update_project(
     } else if let Some(icon_emoji) = payload.icon_emoji {
         active.icon_emoji = Set(Some(icon_emoji));
     }
-    if payload.clear_icon_url {
-        active.icon_url = Set(None);
-    } else if let Some(icon_url) = payload.icon_url {
-        active.icon_url = Set(Some(icon_url));
+    let icon_url = if payload.clear_icon_url {
+        None
+    } else {
+        payload.icon_url.or_else(|| old_icon_url.clone())
+    };
+    // 画像を外すか別の URL にしたら、アップロードした画像は確定の後に消す
+    let mut stale_icon_key = None;
+    if icon_url != old_icon_url {
+        active.icon_url = Set(icon_url);
+        active.icon_storage_key = Set(None);
+        stale_icon_key = old_icon_key;
     }
     let updated = active.update(&txn).await?;
     txn.commit().await?;
+    if let Some(key) = stale_icon_key {
+        project_icon::delete_object(state.storage.as_ref(), &key).await;
+    }
     Ok(Json(
         service::project_responses::build_project_response(&state.db, updated).await?,
     ))
@@ -408,6 +427,83 @@ pub async fn delete_project(
         .await?
         .ok_or(AppError::NotFound)?;
     require_project_manager(&state.db, &project, auth.user_id).await?;
-    projects::Entity::delete_by_id(id).exec(&state.db).await?;
+    // 画像の差し替えと競っても、消す行が持っていた画像を消せるよう、行をロックして読み直す
+    let txn = state.db.begin().await?;
+    let project = project_icon::lock_project(&txn, tenant_id, id).await?;
+    projects::Entity::delete_by_id(id).exec(&txn).await?;
+    txn.commit().await?;
+    if let Some(key) = project.icon_storage_key {
+        project_icon::delete_object(state.storage.as_ref(), &key).await;
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    post,
+    path = "/{id}/icon",
+    tag = "Projects",
+    summary = "プロジェクトのアイコン画像をアップロード",
+    description = "名前・説明・アイコンを変更できる人（共有プロジェクトはテナントのオーナーと Admin、個人プロジェクトはテナントのオーナー）が、multipart の file フィールドで PNG または JPEG（2 MiB 以下）を送ります。絵文字は外れます。",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("id" = Uuid, Path, description = "プロジェクトID"),
+    ),
+    request_body(content = inline(ProjectIconUpload), content_type = "multipart/form-data"),
+    responses(
+        (status = 200, description = "更新後のプロジェクト", body = ProjectResponse),
+        (status = 400, description = "file がないか、対応していない形式です", body = ServerError),
+        (status = 413, description = "ファイルまたはリクエストが上限を超えています", body = ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn upload_project_icon(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+    request: Request,
+) -> Result<Json<ProjectResponse>, AppError> {
+    auth.require_scope(Scope::WriteProject)?;
+    auth.ensure_tenant_access(&state, tenant_id, Some(id))
+        .await?;
+    let project = projects::Entity::find_by_id(id)
+        .filter(projects::Column::TenantId.eq(tenant_id))
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    // 本文を読む前に、名前・説明・アイコンを変えられる人か確かめる
+    require_project_manager(&state.db, &project, auth.user_id).await?;
+    let file = read_icon_file(&state, request).await?;
+    let updated = project_icon::upload(
+        &state.db,
+        state.storage.as_ref(),
+        &state.oauth_settings.app_base_url,
+        tenant_id,
+        id,
+        file,
+    )
+    .await?;
+    Ok(Json(
+        service::project_responses::build_project_response(&state.db, updated).await?,
+    ))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    get,
+    path = "/{key}",
+    tag = "Projects",
+    summary = "プロジェクトのアイコン画像を取得",
+    params(("key" = String, Path, description = "画像キー（project-icon-{uuid}.{png|jpg}）")),
+    responses(
+        (status = 200, description = "画像バイナリ", content(("image/png"), ("image/jpeg"))),
+        (status = 404, description = "キーの形式が不正か、画像がありません", body = ServerError),
+    )
+)]
+pub async fn get_project_icon(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Result<Response, AppError> {
+    let mime = project_icon::key_mime(&key).ok_or(AppError::NotFound)?;
+    icon_response(&state, &key, mime).await
 }

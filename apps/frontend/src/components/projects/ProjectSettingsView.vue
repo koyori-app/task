@@ -15,7 +15,7 @@ import {
 } from '@phosphor-icons/vue';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
-import { computed, ref, watch, type Component } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, watch, type Component } from 'vue';
 import { Button, Field, Input, Textarea } from '@koyori-app/ui-vue';
 import DeleteProjectDialog from '@/components/sidebar/DeleteProjectDialog.vue';
 import CustomFieldsSection from '@/components/projects/CustomFieldsSection.vue';
@@ -33,6 +33,8 @@ type ProjectResponse = components['schemas']['ProjectResponse'];
 
 const LIST_PROJECTS_PATH = '/v1/tenants/{tenant_id}/projects' as const;
 const PROJECT_PATH = '/v1/tenants/{tenant_id}/projects/{id}' as const;
+const apiBase = (import.meta.env.VITE_API_BASE ?? '/api').replace(/\/$/, '');
+const MAX_ICON_BYTES = 2 * 1024 * 1024;
 
 /** 設定セクション。残りは増分で追加 */
 type SettingsSection =
@@ -60,6 +62,40 @@ const submitError = ref<string | null>(null);
 const saveDone = ref(false);
 const isDeleteOpen = ref(false);
 const icon = ref<string | null>(props.project.icon_emoji ?? null);
+/** 保存済みの画像の URL。画像を外すと null にし、保存で clear_icon_url を送る */
+const iconUrl = ref<string | null>(props.project.icon_url ?? null);
+/** 選んだがまだ送っていない画像。保存のときに PUT の後でアップロードする */
+const image = shallowRef<{ file: File; preview: string } | null>(null);
+const imageError = ref<string>();
+const uploading = ref(false);
+
+function releaseImage() {
+  if (image.value) URL.revokeObjectURL(image.value.preview);
+  image.value = null;
+  imageError.value = undefined;
+}
+
+function selectImage(file: File) {
+  if (file.size > MAX_ICON_BYTES) {
+    imageError.value = '画像のサイズは 2 MiB までです。';
+    return;
+  }
+  releaseImage();
+  image.value = { file, preview: URL.createObjectURL(file) };
+}
+
+function removeImage() {
+  releaseImage();
+  iconUrl.value = null;
+}
+
+/** 絵文字を選ぶ・なしにすると画像は外れる（表示は画像が優先なので、残すと絵文字が見えない） */
+function selectEmoji(emoji: string | null) {
+  removeImage();
+  icon.value = emoji;
+}
+
+onBeforeUnmount(releaseImage);
 
 /**
  * アイコンは section ごとに持たせる。テンプレート側で key を条件分岐していたときは
@@ -124,24 +160,58 @@ const form = useForm({
   onSubmit: async ({ value }) => {
     submitError.value = null;
     saveDone.value = false;
+    const { id } = props.project;
+    const file = image.value?.file;
+    const originalIcon = props.project.icon_emoji ?? null;
+    // 画像を送るときは絵文字と URL を PUT で変えない。アップロードが絵文字を外し、URL を差し替える
+    // （アップロードだけ失敗したときに、絵文字も画像も無くならないようにする）
+    const iconChanges = file
+      ? {}
+      : {
+          ...(icon.value && icon.value !== originalIcon ? { icon_emoji: icon.value } : {}),
+          ...(!icon.value && originalIcon ? { clear_icon_emoji: true } : {}),
+          ...(!iconUrl.value && props.project.icon_url ? { clear_icon_url: true } : {}),
+        };
     try {
-      const originalIcon = props.project.icon_emoji ?? null;
       await updateMutation.mutateAsync({
-        params: { path: { tenant_id: props.tenantId, id: props.project.id } },
+        params: { path: { tenant_id: props.tenantId, id } },
         body: {
           name: value.name.trim(),
           description: value.description.trim(),
-          ...(icon.value && icon.value !== originalIcon ? { icon_emoji: icon.value } : {}),
-          ...(!icon.value && originalIcon ? { clear_icon_emoji: true } : {}),
+          ...iconChanges,
         },
       });
-      await queryClient.invalidateQueries({ queryKey: ['get', LIST_PROJECTS_PATH] });
+      if (file) {
+        uploading.value = true;
+        const form = new FormData();
+        form.append('file', file);
+        const response = await fetch(
+          `${apiBase}/v1/tenants/${props.tenantId}/projects/${id}/icon`,
+          { method: 'POST', credentials: 'include', body: form },
+        );
+        if (!response.ok) {
+          submitError.value =
+            response.status === 400 || response.status === 413
+              ? 'PNG・JPEG（2 MiB まで）の画像を選んでください。'
+              : 'アイコンの画像をアップロードできませんでした';
+          return;
+        }
+        const updated = (await response.json()) as ProjectResponse;
+        if (id !== props.project.id) return;
+        releaseImage();
+        iconUrl.value = updated.icon_url ?? null;
+        icon.value = updated.icon_emoji ?? null;
+      }
       saveDone.value = true;
     } catch (error) {
       submitError.value =
         queryErrorStatus(error) === 403
           ? 'プロジェクトの設定を変更できるのは、テナントのオーナーと Admin だけです。'
           : 'プロジェクトを更新できませんでした';
+    } finally {
+      uploading.value = false;
+      // アップロードだけ失敗しても、PUT で保存できた変更はサイドバーへ反映する
+      await queryClient.invalidateQueries({ queryKey: ['get', LIST_PROJECTS_PATH] });
     }
   },
 });
@@ -160,6 +230,8 @@ watch(
     submitError.value = null;
     saveDone.value = false;
     icon.value = props.project.icon_emoji ?? null;
+    iconUrl.value = props.project.icon_url ?? null;
+    releaseImage();
     form.reset({
       name: props.project.name,
       description: props.project.description,
@@ -167,7 +239,7 @@ watch(
   },
 );
 
-const isPending = computed(() => updateMutation.isPending.value);
+const isPending = computed(() => updateMutation.isPending.value || uploading.value);
 
 function onDeleted() {
   void navigate(`/${props.tenantSlug}/my-tasks`);
@@ -223,9 +295,17 @@ function onDeleted() {
         <div v-if="activeSection === 'general' && !canManage">
           <h2 class="mb-6 border-b pb-4 text-xl font-semibold">一般</h2>
           <dl class="mb-5 flex flex-col gap-4 text-sm">
-            <div v-if="project.icon_emoji">
+            <div v-if="project.icon_url || project.icon_emoji">
               <dt class="mb-1 text-xs font-medium text-muted-foreground">アイコン</dt>
-              <dd class="text-2xl leading-none">{{ project.icon_emoji }}</dd>
+              <dd class="text-2xl leading-none">
+                <img
+                  v-if="project.icon_url"
+                  :src="project.icon_url"
+                  alt=""
+                  class="size-8 rounded-md object-cover"
+                />
+                <template v-else>{{ project.icon_emoji }}</template>
+              </dd>
             </div>
             <div>
               <dt class="mb-1 text-xs font-medium text-muted-foreground">名前</dt>
@@ -252,7 +332,14 @@ function onDeleted() {
           <div class="mb-5 flex items-start gap-4">
             <div class="shrink-0">
               <span class="mb-1.5 block text-sm font-medium">アイコン</span>
-              <EmojiIconPicker v-model="icon" />
+              <EmojiIconPicker
+                :model-value="icon"
+                :image-url="image?.preview ?? iconUrl"
+                :disabled="isPending"
+                :on-image-select="selectImage"
+                :on-image-remove="removeImage"
+                @update:model-value="selectEmoji"
+              />
             </div>
             <div class="min-w-0 flex-1">
               <form.Field name="name">
@@ -278,6 +365,10 @@ function onDeleted() {
               </form.Field>
             </div>
           </div>
+
+          <p v-if="imageError" role="alert" class="mb-4 text-sm text-destructive">
+            {{ imageError }}
+          </p>
 
           <div class="mb-5 max-w-[220px]">
             <Field

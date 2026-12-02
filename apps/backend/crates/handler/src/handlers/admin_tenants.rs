@@ -116,10 +116,15 @@ pub async fn delete_tenant(
     .await?;
     // 束縛が尽きた PAT を、束縛の Cascade より先に同じトランザクションで取り消す（`tenants::delete_tenant` と同じ）
     service::auth::unbind_tenant_from_tokens(&txn, id).await?;
+    // プロジェクトも Cascade で消えるので、その画像も消す
+    let project_icon_keys = service::project_icon::lock_tenant_icon_keys(&txn, id).await?;
     tenants::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
     if let Some(key) = tenant.icon_storage_key {
         service::tenant_icon::delete_object(state.storage.as_ref(), &key).await;
+    }
+    for key in project_icon_keys {
+        service::project_icon::delete_object(state.storage.as_ref(), &key).await;
     }
 
     Ok(StatusCode::NO_CONTENT)

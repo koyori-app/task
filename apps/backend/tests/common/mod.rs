@@ -1348,6 +1348,7 @@ impl TestApp {
             tenant_id: Set(tenant_id),
             icon_emoji: Set(None),
             icon_url: Set(None),
+            icon_storage_key: Set(None),
             // テナントごとに一意なキー。project key 制約 ^[A-Z][A-Z0-9]{1,9}$ を満たす。
             // 全テスト共通の "GHUB" 固定だと、同一 DB を共有する複数テストバイナリ間で衝突する。
             key: Set(format!("P{}", suffix.to_uppercase())),
@@ -2045,6 +2046,7 @@ pub async fn insert_extra_project(app: &TestApp, tenant_id: Uuid) -> Uuid {
         tenant_id: Set(tenant_id),
         icon_emoji: Set(None),
         icon_url: Set(None),
+        icon_storage_key: Set(None),
         key: Set(format!("Q{}", suffix.to_uppercase())),
         is_personal: Set(false),
         personal_owner_id: Set(None),
