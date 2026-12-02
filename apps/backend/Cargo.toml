@@ -5,11 +5,12 @@ exclude = ["migration"]
 [workspace.dependencies]
 anyhow = "1.0.102"
 # OAuth / Git ホスティング連携の土台。別リポジトリへ切り出して他プロジェクトと共有する。
-auth-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "4dd42b3898f5af4b370eb518e8a38dc5924c8ee5" }
-auth-core-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "4dd42b3898f5af4b370eb518e8a38dc5924c8ee5" }
-auth-core-gitlab = { git = "https://github.com/koyori-app/auth-core.git", rev = "4dd42b3898f5af4b370eb518e8a38dc5924c8ee5" }
-forge-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "4dd42b3898f5af4b370eb518e8a38dc5924c8ee5" }
-forge-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "4dd42b3898f5af4b370eb518e8a38dc5924c8ee5" }
+auth-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
+auth-core-discord = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
+auth-core-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
+auth-core-gitlab = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
+forge-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
+forge-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
 axum = { version = "0.8.8", features = ["macros"] }
 config = "0.15.22"
 dotenvy = "0.15"
@@ -74,6 +75,7 @@ workspace-hack = { version = "0.1", path = "crates/workspace-hack" }
 [dev-dependencies]
 anyhow = { workspace = true }
 sentry = { version = "0.49.6", default-features = false, features = ["test"] }
+service = { path = "crates/service", features = ["test-support"] }
 # job と同じ版・feature。監督の統合テストで keep_alive などを短縮した storage を組む
 apalis-postgres = { version = "1.1.0", default-features = false, features = ["migrate", "tokio-comp"] }
 auth-core = { workspace = true }

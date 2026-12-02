@@ -1,6 +1,6 @@
 //! provider slug から [`OAuthProvider`] 実装を解決する。
 //!
-//! GitHub / GitLab は専用クレートの実装を使う。Google と汎用 OIDC は
+//! GitHub / GitLab / Discord は専用クレートの実装を使う。Google と汎用 OIDC は
 //! `auth_core` の OIDC 機構（discovery + 標準 userinfo）に薄くかぶせるだけなので
 //! ここに置く。GitHub App のユーザー認可（`github_app`）も、アプリ固有の用途
 //! （PR を本人名義で Approve する）なのでここに置く。
@@ -11,12 +11,13 @@ use auth_core::client::fetch_oidc_user;
 use auth_core::provider::{
     OAuthProvider, ProviderConfig, ProviderEndpoints, ProviderUserInfo, fetch_oidc_discovery,
 };
+use auth_core_discord::DiscordProvider;
 use auth_core_github::GithubProvider;
 use auth_core_gitlab::{GitlabProvider, GitlabSelfHostedProvider};
 use reqwest::Client;
 use serde::Deserialize;
 
-use super::settings::{GITHUB_APP_PROVIDER, OAuthSettings};
+use super::settings::{DISCORD_PROVIDER, GITHUB_APP_PROVIDER, OAuthSettings};
 use crate::github::client::{api_base, oauth_base};
 
 /// GitHub API に送る User-Agent。
@@ -168,6 +169,14 @@ pub fn resolve_provider(
             Ok(Box::new(OidcProvider { issuer_url }))
         }
         GITHUB_APP_PROVIDER => Ok(Box::new(GithubAppProvider)),
+        #[cfg(feature = "test-support")]
+        DISCORD_PROVIDER if settings.discord_test_endpoints.is_some() => {
+            let endpoints = settings.discord_test_endpoints.clone();
+            Ok(Box::new(test_support::RedirectedDiscord::new(
+                endpoints.expect("checked by the guard"),
+            )?))
+        }
+        DISCORD_PROVIDER => Ok(Box::new(DiscordProvider)),
         other => anyhow::bail!("unsupported oauth provider: {other}"),
     }
 }
@@ -207,7 +216,72 @@ pub fn get_credentials(
             .github_app
             .clone()
             .ok_or_else(|| anyhow::anyhow!("github_app provider not configured")),
+        DISCORD_PROVIDER => settings
+            .discord
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("discord provider not configured")),
         other => anyhow::bail!("unsupported oauth provider: {other}"),
+    }
+}
+
+/// 統合テスト用。宛先だけをモックへ向け、応答の解釈は本物の [`DiscordProvider`] に任せる。
+#[cfg(feature = "test-support")]
+mod test_support {
+    use super::*;
+
+    pub(super) struct RedirectedDiscord(ProviderEndpoints);
+
+    impl RedirectedDiscord {
+        /// 資格情報を外へ送らないよう、同じ origin の loopback（http）だけを受ける。
+        pub(super) fn new(endpoints: ProviderEndpoints) -> Result<Self, Error> {
+            let urls = [
+                &endpoints.authorize_url,
+                &endpoints.token_url,
+                &endpoints.userinfo_url,
+            ]
+            .map(|raw| url::Url::parse(raw));
+            let [authorize, token, userinfo] = urls;
+            let urls = [authorize?, token?, userinfo?];
+            for url in &urls {
+                let loopback = match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    _ => false,
+                };
+                anyhow::ensure!(
+                    url.scheme() == "http"
+                        && loopback
+                        && url.origin() == urls[0].origin()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.fragment().is_none(),
+                    "discord test endpoint must be a plain loopback URL: {url}"
+                );
+            }
+            Ok(Self(endpoints))
+        }
+    }
+
+    #[async_trait]
+    impl OAuthProvider for RedirectedDiscord {
+        fn slug(&self) -> &str {
+            DISCORD_PROVIDER
+        }
+
+        async fn endpoints(&self, _http: &Client) -> Result<ProviderEndpoints, Error> {
+            Ok(self.0.clone())
+        }
+
+        async fn fetch_user_info(
+            &self,
+            http: &Client,
+            endpoints: &ProviderEndpoints,
+            access_token: &str,
+        ) -> Result<ProviderUserInfo, Error> {
+            DiscordProvider
+                .fetch_user_info(http, endpoints, access_token)
+                .await
+        }
     }
 }
 
@@ -226,6 +300,9 @@ mod tests {
             google: None,
             oidc: None,
             github_app: None,
+            discord: None,
+            #[cfg(feature = "test-support")]
+            discord_test_endpoints: None,
         }
     }
 
@@ -304,6 +381,70 @@ mod tests {
         );
         assert!(get_credentials("gitlab_selfhosted", &s, Some("http://localhost:8081")).is_err());
         assert!(get_credentials("gitlab_selfhosted", &s, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn discord_uses_the_fixed_endpoints_and_its_own_credentials() {
+        let mut s = settings();
+        assert!(!s.is_provider_configured("discord"));
+        assert!(get_credentials("discord", &s, None).is_err());
+
+        s.discord = Some(ProviderConfig {
+            client_id: "discord-id".into(),
+            client_secret: "discord-secret".into(),
+        });
+        assert!(s.is_provider_configured("discord"));
+        assert_eq!(s.db_provider_key("discord").as_deref(), Some("discord"));
+        // 連携専用なので、ログイン用のプロバイダーが在ることにはならない
+        assert!(!OAuthSettings::is_sign_in_provider("discord"));
+        assert!(!s.has_any_provider());
+        assert_eq!(
+            get_credentials("discord", &s, None).unwrap().client_id,
+            "discord-id"
+        );
+
+        let provider = resolve_provider("discord", &s, None).unwrap();
+        assert_eq!(provider.slug(), "discord");
+        let endpoints = provider.endpoints(&Client::new()).await.unwrap();
+        assert_eq!(endpoints.token_url, "https://discord.com/api/oauth2/token");
+        assert_eq!(endpoints.scopes, ["identify"]);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn discord_test_endpoints_must_share_one_loopback_origin() {
+        let resolve = |authorize: &str, token: &str, userinfo: &str| {
+            let s = OAuthSettings {
+                discord_test_endpoints: Some(ProviderEndpoints {
+                    authorize_url: authorize.into(),
+                    token_url: token.into(),
+                    userinfo_url: userinfo.into(),
+                    scopes: vec!["identify"],
+                    use_oidc_id_token: false,
+                }),
+                ..settings()
+            };
+            resolve_provider("discord", &s, None).is_ok()
+        };
+        let (a, t, u) = (
+            "http://127.0.0.1:9/a",
+            "http://127.0.0.1:9/t",
+            "http://127.0.0.1:9/u",
+        );
+        assert!(resolve(a, t, u));
+        for bad in [
+            "https://discord.com/api/oauth2/token",
+            "https://127.0.0.1:9/t",
+            "http://localhost:9/t",
+            "http://10.0.0.1:9/t",
+            "http://127.0.0.1:10/t",
+            "http://user@127.0.0.1:9/t",
+            "http://127.0.0.1:9/t#x",
+            "not a url",
+        ] {
+            assert!(!resolve(a, bad, u), "{bad}");
+        }
+        assert!(!resolve("http://10.0.0.1:9/a", t, u));
     }
 
     #[test]

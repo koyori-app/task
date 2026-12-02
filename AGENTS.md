@@ -46,7 +46,7 @@ OAuth 認証と Git ホスティング連携の土台。VRT ツールなど他�
 | クレート | 置くもの |
 |---|---|
 | `auth-core` | OAuth 2.0 / OIDC のプロトコル層（PKCE / state / トークン暗号化 / SSRF ガード / `OAuthProvider` trait） |
-| `auth-core-github` / `auth-core-gitlab` | 各ホストの OAuth ログインプロバイダー実装 |
+| `auth-core-github` / `auth-core-gitlab` / `auth-core-discord` | 各サービスの OAuth プロバイダー実装（Discord は連携専用） |
 | `forge-core` | ホスト中立の連携抽象（`TokenProvider` trait / `Repository` 型） |
 | `forge-github` | GitHub App API クライアント。`Installation` 系の GitHub 固有語彙はこの中に閉じる |
 
@@ -54,7 +54,7 @@ OAuth 認証と Git ホスティング連携の土台。VRT ツールなど他�
   「1 プロジェクト = 1 リポジトリ」前提のリポジトリ選定、環境変数の読み込みは
   `service::oauth` / `service::github` に置く
 - 向こうを直したら `rev` を上げる必要がある。ワークスペースの `[workspace.dependencies]`
-  に 5 クレート分まとめてあるので、そこを書き換える
+  に 6 クレート分まとめてあるので、そこを書き換える
 
 ## 検証（backend、コミット前に必ず）
 
