@@ -22,6 +22,7 @@ use super::inner::{InnerApi, ToolFailure, ok};
 use super::resolve;
 
 mod notifications;
+mod relations;
 mod sprints;
 mod task_ops;
 
@@ -53,6 +54,7 @@ impl TaskMcp {
         Self::tool_router()
             + Self::review_router()
             + Self::task_ops_router()
+            + Self::relations_router()
             + Self::sprints_router()
             + Self::notifications_router()
             + Self::document_tools()

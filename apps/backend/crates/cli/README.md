@@ -236,6 +236,24 @@ UUID でなく名前で書ける。`description_file` は無く、未知のキ�
   途中のコマンドが失敗して空のファイルができても、本文は消えない。本文を消すのは `--clear-description` だけ。
   `tasks create` も同じ（本文なしで作るなら、どちらも付けない）
 
+### 依存関係
+
+同じプロジェクトのタスクの間で、どちらがどちらを止めるかを一覧・追加・削除する
+（仕様は `docs/dev/features/tasks/1.core.md` の「依存関係」）。
+
+```bash
+task tasks relations list TASK-181                              # 親・サブタスク・止めているタスク・止められているタスク
+task tasks relations add TASK-181 TASK-190 --type blocks        # TASK-181 が TASK-190 を止める
+task tasks relations add TASK-181 TASK-170 --type blocked_by    # TASK-170 が TASK-181 を止める
+task tasks relations remove TASK-181 <relation_id>              # relation_id は list に出る UUID
+```
+
+- `list` は `関係<TAB>キー<TAB>relation_id<TAB>タイトル` を 1 行ずつ出す。関係は `parent`・`subtask`・`blocks`・
+  `blocked_by` で、親子には `relation_id` が無い（`-`）。`--json` は API の形のまま（`relation_id` は `blocks` と
+  `blocked_by` の要素に付く）で、本文のメンションの印は `tasks list` と同じく id を出さない句に置き換える
+- 相手は同じプロジェクトのタスクに限り、`KEY-N` か UUID で指す。重複と循環は API が 409 で断る（終了コード 1）
+- 親子は `remove` で外せない。親は `tasks update --parent` と `--clear-parent` で変える
+
 ### PR との連携
 
 タスクに結ばれた PR を一覧し、PR 番号で手動リンク・解除する

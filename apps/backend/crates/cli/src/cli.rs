@@ -470,6 +470,46 @@ pub enum TasksCommand {
         #[command(subcommand)]
         command: TaskPrCommand,
     },
+    /// Blocking relations between tasks of the same project
+    Relations {
+        #[command(subcommand)]
+        command: TaskRelationsCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TaskRelationsCommand {
+    /// List the parent, subtasks, blocked tasks and blockers of a task
+    List {
+        /// Task ref (KEY-N or UUID)
+        task_ref: String,
+        /// Project key when using UUID (default: `project` in .koyori-task.yaml)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Add a blocking relation to another task of the same project
+    Add {
+        /// Task ref (KEY-N or UUID)
+        task_ref: String,
+        /// The other task (KEY-N or UUID)
+        target: String,
+        /// blocks: the task blocks the other task; blocked_by: the other task blocks the task
+        #[arg(long = "type", value_parser = ["blocks", "blocked_by"])]
+        relation_type: String,
+        /// Project key when using UUID (default: `project` in .koyori-task.yaml)
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Remove a blocking relation (the relation ID is in `tasks relations list`)
+    Remove {
+        /// Task ref (KEY-N or UUID)
+        task_ref: String,
+        /// Relation ID (UUID)
+        relation_id: uuid::Uuid,
+        /// Project key when using UUID (default: `project` in .koyori-task.yaml)
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
