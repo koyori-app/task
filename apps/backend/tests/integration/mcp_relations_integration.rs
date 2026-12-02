@@ -11,7 +11,7 @@
 //! `read:project` が要り、拒否の原因が混ざる）。
 
 use crate::common::{TestApp, insert_extra_project};
-use crate::mcp_integration::{Fixture, api_pat, call, create_task, fixture};
+use crate::mcp_integration::{Fixture, api_pat, call, create_task, fixture, project_key};
 use entity::scopes::Scope;
 use serde_json::{Value, json};
 
@@ -65,14 +65,13 @@ async fn relations_are_added_in_both_directions_listed_and_removed() {
     .json();
     assert_eq!(blocks["blocker_task_id"], task_id.as_str());
     assert_eq!(blocks["blocked_task_id"], next_id.as_str());
-    // project の UUID の綴りが違っても、同じプロジェクトの相手として扱う
     let blocked_by = call(
         &app,
         &token,
         "add_task_relation",
         json!({
             "task": task_id,
-            "project": fx.tp.project_id.to_string().to_uppercase(),
+            "project": fx.tp.project_id.to_string(),
             "target": before,
             "type": "blocked_by",
         }),
@@ -90,6 +89,11 @@ async fn relations_are_added_in_both_directions_listed_and_removed() {
     )
     .await
     .json();
+    let child_ref = format!("{}-{}", fx.project_key, child["seq_id"]);
+    assert_eq!(
+        list(&app, &token, &child_ref).await["parent"]["id"],
+        task_id.as_str()
+    );
     let listed = list(&app, &token, &task).await;
     assert_eq!(listed["subtasks"][0]["id"], child["id"]);
     let blocks_id = blocks["id"].as_str().expect("id").to_string();
@@ -144,22 +148,9 @@ async fn invalid_relations_are_refused() {
 
     // 別プロジェクトの相手
     let elsewhere = insert_extra_project(&app, fx.tp.tenant_id).await;
-    let projects = call(&app, &token, "list_projects", json!({})).await.json();
-    let key = projects
-        .as_array()
-        .expect("projects")
-        .iter()
-        .find(|project| project["id"] == elsewhere.to_string())
-        .expect("project")["key"]
-        .as_str()
-        .expect("key")
-        .to_string();
-    let foreign = format!("{key}-1");
+    let foreign = format!("{}-1", project_key(&app, elsewhere).await);
     let outcome = call(&app, &token, "add_task_relation", add(&task, &foreign)).await;
-    assert_eq!(
-        outcome.error(),
-        format!("target must be in the same project as task: {foreign}")
-    );
+    assert_eq!(outcome.error(), "404 not-found");
 
     // 関係に入っていないタスクからは外せない。UUID でない relation_id は呼ぶ前に断る
     let id = relation["id"].as_str().expect("id");
@@ -188,7 +179,7 @@ async fn relation_tools_follow_the_scopes_and_the_project_binding() {
     let fx = fixture(&mut app).await;
     let api = api_pat(&app, &fx).await;
     let (_, task_id) = create_task(&app, &api, &fx, "本体").await;
-    let (_, next_id) = create_task(&app, &api, &fx, "後").await;
+    let (next, next_id) = create_task(&app, &api, &fx, "後").await;
     let project = fx.tp.project_id.to_string();
     let add = json!({ "task": task_id, "project": project, "target": next_id, "type": "blocks" });
     let listing = json!({ "task": task_id, "project": project });
@@ -211,6 +202,26 @@ async fn relation_tools_follow_the_scopes_and_the_project_binding() {
     assert_eq!(outcome.error(), "403 forbidden");
     let outcome = call(&app, &writer, "remove_task_relation", remove).await;
     assert!(!outcome.is_error, "{}", outcome.text);
+
+    // プロジェクトの一覧を引けない PAT（`read:project` が無い、プロジェクトを絞った）でも、
+    // 相手は KEY-N で指せる
+    let by_key = json!({ "task": task_id, "project": project, "target": next, "type": "blocks" });
+    let limited = app
+        .insert_pat(
+            fx.user.id,
+            fx.tp.tenant_id,
+            vec![Scope::Api],
+            Some(vec![fx.tp.project_id]),
+        )
+        .await;
+    for token in [&writer, &limited] {
+        let relation = call(&app, token, "add_task_relation", by_key.clone())
+            .await
+            .json();
+        let remove = json!({ "task": task_id, "project": project, "relation_id": relation["id"] });
+        let outcome = call(&app, token, "remove_task_relation", remove).await;
+        assert!(!outcome.is_error, "{}", outcome.text);
+    }
 
     // タスクの scope が無ければ一覧も読めない
     let stranger = pat(&app, &fx, vec![Scope::ReadProject]).await;

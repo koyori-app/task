@@ -181,7 +181,7 @@ pub(crate) async fn fixture(app: &mut TestApp) -> Fixture {
     }
 }
 
-async fn project_key(app: &TestApp, project_id: Uuid) -> String {
+pub(crate) async fn project_key(app: &TestApp, project_id: Uuid) -> String {
     projects::Entity::find_by_id(project_id)
         .one(&app.state.db)
         .await

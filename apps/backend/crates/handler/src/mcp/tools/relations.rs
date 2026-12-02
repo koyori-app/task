@@ -64,27 +64,21 @@ struct RemoveTaskRelationArgs {
     tenant: Option<String>,
 }
 
-/// 相手のタスクの UUID。UUID はそのまま使い、何も呼ばない。`KEY-N` は `task` と同じ規則で引き、
-/// 別のプロジェクトの相手は断る（API は同じプロジェクトの相手しか受けない）
+/// 相手のタスクの UUID。UUID はそのまま使い、何も呼ばない。`KEY-N` は `task` のプロジェクトの中で引く
+/// （別のプロジェクトのキーは API が 404 で断る）。プロジェクトの一覧を引かないので、`read:project` は要らない
 async fn target_task_id(
     api: &InnerApi,
     path: &TaskPath,
     target: &str,
 ) -> Result<Uuid, ToolFailure> {
-    if let resolve::TaskRef::Uuid(uuid) = resolve::parse_task_ref(target)? {
-        return Ok(uuid);
-    }
-    let (project_id, task_id) = resolve::task_location(api, &path.tenant_id, target, None).await?;
-    // 利用者が渡した UUID は綴りが揺れる（大文字など）ので、文字列では比べない
-    if parse_uuid("project", &project_id)? != parse_uuid("project", &path.project_id)? {
-        return Err(ToolFailure::new(format!(
-            "target must be in the same project as task: {target}"
-        )));
-    }
+    let resolve::TaskRef::Seq { task_id, .. } = resolve::parse_task_ref(target)? else {
+        return parse_uuid("target", target);
+    };
     let other = TaskPath {
         tenant_id: path.tenant_id.clone(),
-        project_id,
-        task_id,
+        project_id: path.project_id.clone(),
+        // キーは大文字と数字だけ。API は綴りで照合するので、小文字で渡されても通るように揃える
+        task_id: task_id.to_ascii_uppercase(),
     };
     let found = api.get(&other.segments(&[]), &[]).await?;
     parse_uuid("target", found["id"].as_str().unwrap_or_default())
@@ -147,7 +141,7 @@ impl TaskMcp {
     }
 
     #[tool(
-        description = "Add a blocking relation between two tasks of the same project. type blocks: task blocks target; blocked_by: target blocks task. A duplicate or a cycle is refused with 409. Needs the write:task scope; a target given as KEY-N also needs read:project."
+        description = "Add a blocking relation between two tasks of the same project. type blocks: task blocks target; blocked_by: target blocks task. A duplicate or a cycle is refused with 409. Needs the write:task scope."
     )]
     async fn add_task_relation(
         &self,
