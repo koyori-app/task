@@ -7,8 +7,8 @@
 //! - scope と束縛: `read:task` だけでは変えられず、`write:task` だけで UUID 指定の追加と削除が通る。
 //!   束縛の外のプロジェクトは 403
 //!
-//! scope を絞った PAT の試験では、`project` と `task` を UUID で渡す（`KEY-N` の解決は
-//! `read:project` が要り、拒否の原因が混ざる）。
+//! scope を絞った PAT の試験では、`project` と `task` を UUID で渡す（`task` の `KEY-N` の解決は
+//! `read:project` が要り、拒否の原因が混ざる。`target` の `KEY-N` には要らない）。
 
 use crate::common::{TestApp, insert_extra_project};
 use crate::mcp_integration::{Fixture, api_pat, call, create_task, fixture, project_key};
