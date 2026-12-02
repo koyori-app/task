@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { useQueryClient } from '@tanstack/vue-query';
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue';
-import { navigate } from 'vike/client/router';
 
 import TenantIconPicker from '@/components/tenants/TenantIconPicker.vue';
 import { Button, Field, Input, Picker, Textarea } from '@koyori-app/ui-vue';
@@ -183,12 +182,6 @@ async function save() {
     }
     if (isCurrent()) saving.value = false;
   }
-}
-
-async function onDeleted(deletedTenant: Pick<TenantResponse, 'id'>) {
-  await tenantStore.loadTenants();
-  const nextTenant = tenantStore.tenants.find((tenant) => tenant.id !== deletedTenant.id);
-  await navigate(nextTenant ? `/${nextTenant.display_id}/my-tasks` : '/settings/profile');
 }
 
 /**
@@ -415,11 +408,6 @@ const ACCESS_FLAGS = [
       <Button :disabled="!canSave" label="変更を保存" @click="save" />
     </div>
 
-    <DeleteTenantDialog
-      v-if="canEditGeneral"
-      v-model:open="isDeleteOpen"
-      :tenant="props.tenant"
-      @deleted="onDeleted"
-    />
+    <DeleteTenantDialog v-if="canEditGeneral" v-model:open="isDeleteOpen" :tenant="props.tenant" />
   </div>
 </template>
