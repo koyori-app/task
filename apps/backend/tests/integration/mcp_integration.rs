@@ -20,8 +20,9 @@ use uuid::Uuid;
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 /// docs/dev/features/mcp.md の API の表にあるツール。増減したら `tools_list_returns_every_tool` が落ちる
-const TOOL_NAMES: [&str; 34] = [
+const TOOL_NAMES: [&str; 37] = [
     "add_task_comment",
+    "add_task_relation",
     "bulk_create_tasks",
     "carry_over_review",
     "complete_sprint",
@@ -42,10 +43,12 @@ const TOOL_NAMES: [&str; 34] = [
     "list_reviewed_pull_requests",
     "list_task_comments",
     "list_task_pull_requests",
+    "list_task_relations",
     "list_tasks",
     "list_tenants",
     "mark_all_notifications_read",
     "mark_notification_read",
+    "remove_task_relation",
     "search_documents",
     "search_tasks",
     "start_sprint",
@@ -178,7 +181,7 @@ pub(crate) async fn fixture(app: &mut TestApp) -> Fixture {
     }
 }
 
-async fn project_key(app: &TestApp, project_id: Uuid) -> String {
+pub(crate) async fn project_key(app: &TestApp, project_id: Uuid) -> String {
     projects::Entity::find_by_id(project_id)
         .one(&app.state.db)
         .await
@@ -424,6 +427,9 @@ async fn tools_list_returns_every_tool() {
     assert_ne!(read_only("submit_review"), Some(true));
     assert_eq!(read_only("list_my_tasks"), Some(true));
     assert_ne!(read_only("delete_task"), Some(true));
+    assert_eq!(read_only("list_task_relations"), Some(true));
+    assert_ne!(read_only("add_task_relation"), Some(true));
+    assert_ne!(read_only("remove_task_relation"), Some(true));
 
     // `create_task` の項目は一括作成と共有する構造体を flatten したもの。入力スキーマは平らなまま
     let properties = tools

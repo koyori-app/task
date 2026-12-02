@@ -2,7 +2,7 @@
 title: MCP サーバー
 description: MCP クライアントが PAT か OAuth でタスクを読み書きし、ドライブの Markdown を読めるエンドポイント
 status: partial
-updated: 2026-11-21
+updated: 2026-12-02
 sidebar:
   order: 7
 ---
@@ -13,7 +13,7 @@ backend は MCP（Model Context Protocol）のサーバーを `POST /mcp` で公
 Claude Code などの MCP クライアントは、URL と PAT を設定するか、OAuth で接続を許可すると、タスクを読み書きでき、ドライブの Markdown の文書を検索して読める。
 CLI を入れにくい環境で、CLI の代わりに使うためのものである。
 OAuth の認可サーバーも backend が兼ね、claude.ai、Claude Code、ChatGPT、Codex からコネクタとして接続できる。
-ツールは 34 個で、タスクを実装する流れで使うもの、レビュー指摘とレビュー済み PR を扱うもの、タスクの一括作成と削除、自分のタスク、スプリント、通知、テナントの一覧、ドライブの文書を読むものがある。
+ツールは 37 個で、タスクを実装する流れで使うもの、レビュー指摘とレビュー済み PR を扱うもの、タスクの一括作成と削除、依存関係、自分のタスク、スプリント、通知、テナントの一覧、ドライブの文書を読むものがある。
 
 ## 用語
 
@@ -363,6 +363,9 @@ UUID は確かめずに API へ渡す。
 | `bulk_create_tasks` | `project`、`tasks`（`create_task` と同じ項目の配列）、`status` | `POST …/projects/{project}/tasks/bulk-create` |
 | `delete_task` | `task`、`project` | `DELETE …/tasks/{task}` |
 | `unlink_pull_request` | `task`、`project`、`number` | `GET …/tasks/{task}/forge`、`DELETE …/tasks/{task}/forge/pull-requests/{id}` |
+| `list_task_relations` | `task`、`project` | `GET …/tasks/{task}/relations` |
+| `add_task_relation` | `task`、`target`、`type`、`project` | `target` が `KEY-N` なら `GET …/tasks/{target}`、`POST …/tasks/{task}/relations` |
+| `remove_task_relation` | `task`、`relation_id`、`project` | `DELETE …/tasks/{task}/relations/{relation_id}` |
 | `list_my_tasks` | `filter`、`done`、`limit`、`offset` | `GET /v1/tenants/{tenant}/users/me/tasks` |
 | `get_sprint` | `project`、`sprint_id` | `GET …/projects/{project}/sprints/{id}` |
 | `start_sprint` | `project`、`sprint_id` | `POST …/sprints/{id}/start` |
@@ -408,6 +411,10 @@ UUID は確かめずに API へ渡す。
 PR の行は残るので、`link_pull_request` でつなぎ直せる。タイトルか本文に `KEY-N` が残っていれば、次の PR のイベントでつながり直す。
 リンクの行ごと消すので、`closes` もなくなる。つなぎ直すときに `closes` を渡し直す。
 
+`add_task_relation` の `type` は、`blocks` なら `task` が `target` を止め、`blocked_by` なら `target` が `task` を止める。
+`target` は `task` と同じプロジェクトのタスクで、`KEY-N` か UUID で渡す。`KEY-N` は `task` のプロジェクトの中で引くので `read:project` は要らず、別のプロジェクトのキーは `404 not-found` になる。重複と循環は `409 conflict` になる。
+`remove_task_relation` の `relation_id` には、`list_task_relations` の `blocks` か `blocked_by` の要素の `relation_id` を渡す。親子の関係は扱わない。
+
 `update_notification_settings` は、渡さなかった側の一覧を今の値のまま送り直す。空の配列を渡すと、その側の通知をすべて止める。
 
 次の操作は戻せない。
@@ -426,7 +433,7 @@ OAuth で接続したとき、`whoami` は許可の ID と、クライアント�
 |---|---|---|
 | `whoami` | PAT か許可の持ち主 | なし |
 | `list_projects` | PAT か許可の持ち主 | `read:project` |
-| `list_tasks`、`search_tasks`、`get_task`、`list_task_comments`、`list_task_pull_requests` | PAT か許可の持ち主 | `read:task` |
+| `list_tasks`、`search_tasks`、`get_task`、`list_task_comments`、`list_task_pull_requests`、`list_task_relations` | PAT か許可の持ち主 | `read:task` |
 | `create_task`、`update_task`、`add_task_comment`、`link_pull_request` | PAT か許可の持ち主 | `write:task` |
 | `list_project_options` の `statuses`、`labels`、`task_types` | PAT か許可の持ち主 | `read:task` |
 | `list_project_options` の `milestones` | PAT か許可の持ち主 | `read:milestone` |
@@ -438,14 +445,14 @@ OAuth で接続したとき、`whoami` は許可の ID と、クライアント�
 | `list_my_tasks`、`get_notification_settings` | PAT か許可の持ち主 | `read:task` |
 | `list_notifications` | PAT か許可の持ち主 | `read:task` か `read:review` |
 | `mark_notification_read`、`mark_all_notifications_read` | PAT か許可の持ち主 | `write:task` か `write:review` |
-| `bulk_create_tasks`、`unlink_pull_request`、`update_notification_settings` | PAT か許可の持ち主 | `write:task` |
+| `bulk_create_tasks`、`unlink_pull_request`、`add_task_relation`、`remove_task_relation`、`update_notification_settings` | PAT か許可の持ち主 | `write:task` |
 | `delete_task` | タスクの作成者かテナントのオーナー | `write:task` |
 | `get_sprint` | PAT か許可の持ち主 | `read:sprint` |
 | `start_sprint` | PAT の持ち主 | `write:sprint` |
 | `complete_sprint` | PAT の持ち主 | `write:sprint` と `write:task` |
 | `search_documents`、`get_document` | PAT か許可の持ち主 | `read:drive` |
 
-`write:task` は `read:task` を含むので、`unlink_pull_request` と `update_notification_settings` が先に読む一覧も `write:task` で読める。
+`write:task` は `read:task` を含むので、`unlink_pull_request` と `update_notification_settings` が先に読む一覧と、`add_task_relation` が先に読む `target` も `write:task` で読める。
 PAT と許可での通知の一覧と既読は、持つ scope に応じた種別に限る。`read:task` か `write:task` でタスクの通知を、`read:review` か `write:review` でレビューの通知を扱う。
 
 引数を名前で渡すと、ID を引くための scope が追加で要る。
@@ -595,3 +602,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-11-21 | OAuth で渡せる scope に `read:drive` を足す | 2 つのツールが要る。同意画面で利用者がチェックを外せば、ドライブを渡さずに接続できる |
 | 2026-11-21 | 既存の許可の scope は書き換えず、接続し直しを求める | 許可は利用者が画面で選んだ scope を持つ。自動で足すと、同意していないドライブの本文を外部のクライアントに渡すことになる |
 | 2026-11-28 | `list_reviewed_pull_requests` を追加する（TASK-604） | 複数テナントに束縛された同じトークンで、テナントを選び直さずにレビュー済み PR を探せる |
+| 2026-12-02 | 依存関係のツールを 3 個足す（TASK-616） | REST API にある一覧、追加、削除を、CLI と MCP からも行えるようにする。`target` は `KEY-N` でも受ける。相手は同じプロジェクトに限るので、プロジェクトの一覧からではなく `task` のプロジェクトの中で引く |

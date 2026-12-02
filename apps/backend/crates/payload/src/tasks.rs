@@ -419,7 +419,7 @@ impl From<task_assignees::Model> for TaskAssigneeResponse {
     }
 }
 
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TaskRelationResponse {
     #[schema(value_type = String, format = "uuid")]
     pub id: Uuid,
@@ -442,14 +442,14 @@ impl From<task_relations::Model> for TaskRelationResponse {
     }
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct RelationEntry {
     pub relation_id: Uuid,
     #[serde(flatten)]
     pub task: TaskResponse,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct TaskRelationsResponse {
     #[schema(required, nullable)]
     pub parent: Option<TaskResponse>,
@@ -458,7 +458,7 @@ pub struct TaskRelationsResponse {
     pub blocked_by: Vec<RelationEntry>,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct AddRelationRequest {
     #[serde(rename = "type")]
     pub relation_type: String,

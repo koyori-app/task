@@ -8,8 +8,9 @@ use payload::statuses::ProjectStatusResponse;
 use payload::task_comments::{CommentListResponse, CreateCommentRequest, TaskCommentResponse};
 use payload::task_extensions::SearchTasksResponse;
 use payload::tasks::{
-    AssigneeInput, BulkCreateTasksRequest, BulkCreateTasksResponse, CreateTaskRequest,
-    TaskDetailResponse, TaskListResponse, TaskResponse, UpdateTaskRequest,
+    AddRelationRequest, AssigneeInput, BulkCreateTasksRequest, BulkCreateTasksResponse,
+    CreateTaskRequest, RelationEntry, TaskDetailResponse, TaskListResponse, TaskRelationResponse,
+    TaskRelationsResponse, TaskResponse, UpdateTaskRequest,
 };
 use sea_orm::ActiveEnum;
 use serde::Serialize;
@@ -18,7 +19,7 @@ use uuid::Uuid;
 
 use crate::Context;
 use crate::api::{ApiClient, WebLocation};
-use crate::cli::{TaskClearArgs, TaskFieldArgs, TaskPrCommand, TasksCommand};
+use crate::cli::{TaskClearArgs, TaskFieldArgs, TaskPrCommand, TaskRelationsCommand, TasksCommand};
 use crate::commands::projects::single_line;
 use crate::error::{CliError, Result};
 use crate::output::{OutputOptions, print};
@@ -164,7 +165,7 @@ pub async fn run(
             if let Some(reference) = &parent {
                 // 親は `KEY-N` でも指せるようにする。API は UUID を要求するので、
                 // 詳細を 1 度引いて ID に直す
-                let id = resolve_parent_task_id(api, &project, reference).await?;
+                let id = resolve_task_id(api, &project, reference).await?;
                 query.push(("parent_task_id", id.to_string()));
             }
             if let Some(date) = planned_start_from {
@@ -465,6 +466,7 @@ pub async fn run(
             }
         }
         TasksCommand::Pr { command } => run_pull_requests(context, command, output).await?,
+        TasksCommand::Relations { command } => run_relations(context, command, output).await?,
     }
     Ok(0)
 }
@@ -532,6 +534,106 @@ async fn run_pull_requests(
         }
     }
     Ok(())
+}
+
+/// タスクの依存関係（docs/dev/features/tasks/1.core.md の「依存関係」）。
+async fn run_relations(
+    context: &Context,
+    command: TaskRelationsCommand,
+    output: OutputOptions,
+) -> Result<()> {
+    match command {
+        TaskRelationsCommand::List { task_ref, project } => {
+            let target = check_task_target(context, &task_ref, project)?;
+            let api = &context.connect().await?;
+            let (project, task_id) = resolve_task_target(api, target).await?;
+            let relations: TaskRelationsResponse = api
+                .get(&borrow(&relations_path(api, project.id, &task_id)), &[])
+                .await?;
+            let relations = relations_for_display(relations);
+            if output.json {
+                print(&relations, output);
+            } else {
+                for line in relation_lines(&project, &relations) {
+                    println!("{line}");
+                }
+            }
+        }
+        TaskRelationsCommand::Add {
+            task_ref,
+            target: other_ref,
+            relation_type,
+            project,
+        } => {
+            let target = check_task_target(context, &task_ref, project)?;
+            // 形の誤りは接続の前に返す
+            parse_task_ref(&other_ref)?;
+            let api = &context.connect().await?;
+            let (project, task_id) = resolve_task_target(api, target).await?;
+            let target_task_id = resolve_task_id(api, &project, &other_ref).await?;
+            let body = AddRelationRequest {
+                relation_type,
+                target_task_id,
+            };
+            let relation: TaskRelationResponse = api
+                .post(&borrow(&relations_path(api, project.id, &task_id)), &body)
+                .await?;
+            if output.json {
+                print(&relation, output);
+            } else {
+                println!(
+                    "Added {}: {task_id} {} {other_ref}",
+                    relation.id, body.relation_type
+                );
+            }
+        }
+        TaskRelationsCommand::Remove {
+            task_ref,
+            relation_id,
+            project,
+        } => {
+            let target = check_task_target(context, &task_ref, project)?;
+            let api = &context.connect().await?;
+            let (project, task_id) = resolve_task_target(api, target).await?;
+            let mut segments = relations_path(api, project.id, &task_id);
+            segments.push(relation_id.to_string());
+            api.delete(&borrow(&segments)).await?;
+            if output.json {
+                print(&json!({ "removed": relation_id }), output);
+            } else {
+                println!("Removed {relation_id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn relations_path(api: &ApiClient, project_id: Uuid, task_id: &str) -> Vec<String> {
+    let mut segments = task_path(api, project_id, task_id);
+    segments.push("relations".into());
+    segments
+}
+
+/// `{関係}\t{key}\t{関係の ID|-}\t{title}`。親子は関係の ID を持たない（`remove` で外せない）。
+fn relation_lines(project: &ProjectResponse, relations: &TaskRelationsResponse) -> Vec<String> {
+    let row = |kind: &str, task: &TaskResponse, id: Option<Uuid>| {
+        format!(
+            "{kind}\t{}\t{}\t{}",
+            task_key(project, task.seq_id),
+            id.map_or_else(|| "-".to_string(), |id| id.to_string()),
+            single_line(&task.title)
+        )
+    };
+    let entry = |kind, entry: &RelationEntry| row(kind, &entry.task, Some(entry.relation_id));
+    let mut lines = Vec::new();
+    lines.extend(relations.parent.iter().map(|t| row("parent", t, None)));
+    lines.extend(relations.subtasks.iter().map(|t| row("subtask", t, None)));
+    lines.extend(relations.blocks.iter().map(|e| entry("blocks", e)));
+    lines.extend(relations.blocked_by.iter().map(|e| entry("blocked_by", e)));
+    if lines.is_empty() {
+        lines.push("No relations".to_string());
+    }
+    lines
 }
 
 fn task_forge_path(api: &ApiClient, project_id: Uuid, task_id: &str) -> Vec<String> {
@@ -1052,7 +1154,7 @@ impl<'a> FieldResolver<'a> {
         if let Some(id) = self.parents.get(reference) {
             return Ok(*id);
         }
-        let id = resolve_parent_task_id(self.api, self.project, reference).await?;
+        let id = resolve_task_id(self.api, self.project, reference).await?;
         self.parents.insert(reference.to_string(), id);
         Ok(id)
     }
@@ -1137,8 +1239,8 @@ async fn resolve_fields_with(
     Ok(resolved)
 }
 
-/// 親タスクは `KEY-N` でも指せる。API は UUID を要求するので詳細を 1 度引く。
-async fn resolve_parent_task_id(
+/// API が UUID を要求する親タスクと依存の相手は、`KEY-N` でも指せる。`KEY-N` なら詳細を 1 度引く。
+async fn resolve_task_id(
     api: &ApiClient,
     project: &ProjectResponse,
     reference: &str,
@@ -1670,14 +1772,26 @@ fn task_for_show(detail: TaskDetailResponse, raw: bool) -> TaskDetailResponse {
 
 /// 一覧は説明文の `mentions` の表を持たぬので、印は id を出さぬ定型の句に落とす。
 fn tasks_for_display(mut list: TaskListResponse) -> TaskListResponse {
-    let none = payload::mentions::MentionMap::new();
-    for task in &mut list.tasks {
-        task.description = task
-            .description
-            .take()
-            .map(|body| payload::mentions::to_plain(&body, &none));
-    }
+    list.tasks.iter_mut().for_each(hide_mentions);
     list
+}
+
+/// 依存関係の応答も `mentions` の表を持たないので、一覧と同じく印を落とす。
+fn relations_for_display(mut relations: TaskRelationsResponse) -> TaskRelationsResponse {
+    relations.parent.iter_mut().for_each(hide_mentions);
+    relations.subtasks.iter_mut().for_each(hide_mentions);
+    for entry in relations.blocks.iter_mut().chain(&mut relations.blocked_by) {
+        hide_mentions(&mut entry.task);
+    }
+    relations
+}
+
+fn hide_mentions(task: &mut TaskResponse) {
+    let none = payload::mentions::MentionMap::new();
+    task.description = task
+        .description
+        .take()
+        .map(|body| payload::mentions::to_plain(&body, &none));
 }
 
 #[cfg(test)]
@@ -2405,6 +2519,48 @@ mod tests {
         assert_eq!(
             shown.tasks[0].description.as_deref(),
             Some("@（不明な利用者） 確認")
+        );
+    }
+
+    #[test]
+    fn relation_lines_carry_the_relation_id_and_never_a_description_marker() {
+        let task = |seq_id: i32, title: &str| {
+            let mut task = task_json(title);
+            task["seq_id"] = json!(seq_id);
+            task["description"] = json!(format!("<@{}> 確認", uuid(5)));
+            task
+        };
+        let entry = |seq_id: i32, title: &str, id: u128| {
+            let mut task = task(seq_id, title);
+            task["relation_id"] = json!(uuid(id));
+            task
+        };
+        let relations = relations_for_display(
+            serde_json::from_value(json!({
+                "parent": task(1, "親"),
+                "subtasks": [task(2, "子")],
+                "blocks": [entry(3, "後\tタブ", 30)],
+                "blocked_by": [entry(4, "先", 40)],
+            }))
+            .unwrap(),
+        );
+
+        let out = serde_json::to_string(&relations).unwrap();
+        assert!(!out.contains("<@"), "{out}");
+        assert_eq!(
+            relation_lines(&project_for("APP"), &relations),
+            [
+                "parent\tAPP-1\t-\t親".to_string(),
+                "subtask\tAPP-2\t-\t子".to_string(),
+                format!("blocks\tAPP-3\t{}\t後 タブ", uuid(30)),
+                format!("blocked_by\tAPP-4\t{}\t先", uuid(40)),
+            ]
+        );
+
+        let empty = json!({ "parent": null, "subtasks": [], "blocks": [], "blocked_by": [] });
+        assert_eq!(
+            relation_lines(&project_for("APP"), &serde_json::from_value(empty).unwrap()),
+            ["No relations"]
         );
     }
 

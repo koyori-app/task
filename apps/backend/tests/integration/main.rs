@@ -43,6 +43,7 @@ mod mcp_documents_integration;
 mod mcp_integration;
 mod mcp_more_tools_integration;
 mod mcp_oauth_integration;
+mod mcp_relations_integration;
 mod mcp_reviews_integration;
 mod my_tasks_integration;
 mod notification_email_integration;
