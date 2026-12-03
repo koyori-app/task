@@ -468,10 +468,12 @@ pub async fn oauth_callback(
             return Err(OAuthError::AccountSuspended);
         }
     }
+    // 連携の追加と再認証は完全認証のセッションだけ。開始の後に入り直して半認証になったら断る
+    if payload.link_user_id.is_some() && session.get::<bool>("half_authed").unwrap_or(false) {
+        return Err(OAuthError::InvalidState);
+    }
     if payload.reauth
-        && (payload.link_user_id.is_none()
-            || !OAuthSettings::is_sign_in_provider(&provider)
-            || session.get::<bool>("half_authed").unwrap_or(false))
+        && (payload.link_user_id.is_none() || !OAuthSettings::is_sign_in_provider(&provider))
     {
         return Err(OAuthError::InvalidState);
     }
@@ -560,14 +562,19 @@ pub async fn oauth_callback(
         return Err(OAuthError::AccountSuspended);
     }
 
-    let twofa_required = establish_login_session(&session, &state.db, &user_model)
-        .await
-        .map_err(OAuthError::from)?;
-
-    // 連携の追加（link）では印を立てぬ。盗まれたセッションで自分の連携を足して、再認証を満たせてしまう
-    if twofa_required.is_none() && payload.link_user_id.is_none() {
-        mark_reauthed(&session);
-    }
+    // 連携の追加（link）はログイン中のセッションに足すだけで、作り直さない（半認証に落とさない）。
+    // 印も立てぬ。盗まれたセッションで自分の連携を足して、再認証を満たせてしまう
+    let twofa_required = if payload.link_user_id.is_some() {
+        None
+    } else {
+        let twofa_required = establish_login_session(&session, &state.db, &user_model)
+            .await
+            .map_err(OAuthError::from)?;
+        if twofa_required.is_none() {
+            mark_reauthed(&session);
+        }
+        twofa_required
+    };
 
     if twofa_required.is_some() {
         let twofa_redirect = format!(
