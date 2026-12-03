@@ -756,7 +756,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "auth-core"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca#d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1#2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -778,7 +778,7 @@ dependencies = [
 [[package]]
 name = "auth-core-discord"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca#d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1#2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -790,7 +790,7 @@ dependencies = [
 [[package]]
 name = "auth-core-github"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca#d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1#2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -802,7 +802,7 @@ dependencies = [
 [[package]]
 name = "auth-core-gitlab"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca#d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1#2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2239,7 +2239,7 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 [[package]]
 name = "forge-core"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca#d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1#2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2248,7 +2248,7 @@ dependencies = [
 [[package]]
 name = "forge-github"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca#d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1#2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -5,12 +5,12 @@ exclude = ["migration"]
 [workspace.dependencies]
 anyhow = "1.0.102"
 # OAuth / Git ホスティング連携の土台。別リポジトリへ切り出して他プロジェクトと共有する。
-auth-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
-auth-core-discord = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
-auth-core-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
-auth-core-gitlab = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
-forge-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
-forge-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "d9b58cb78a056fa2d69d0e8e4cb99f244d5763ca" }
+auth-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1" }
+auth-core-discord = { git = "https://github.com/koyori-app/auth-core.git", rev = "2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1" }
+auth-core-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1" }
+auth-core-gitlab = { git = "https://github.com/koyori-app/auth-core.git", rev = "2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1" }
+forge-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1" }
+forge-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "2cdb244ce4a61d0e288ee5eac4c5f55c2aa27ff1" }
 axum = { version = "0.8.8", features = ["macros"] }
 config = "0.15.22"
 dotenvy = "0.15"
