@@ -104,8 +104,9 @@ pub async fn password_reset_complete(
     State(state): State<AppState>,
     Valid(Json(payload)): Valid<Json<PasswordResetCompleteBody>>,
 ) -> Result<Json<MessageResponse>, AuthError> {
-    // lookup でトークン有効性を確認し、DB 更新を先に commit してから consume する。
-    // consume を commit 前に実行すると DB 失敗時にトークンだけ失効し再試行不能になる。
+    // lookup（消費しない）で無効なトークンをハッシュの前に弾く。消費は users の行ロックを
+    // 持ったままコミットの直前に行う。同時リクエストは行ロックで直列になり、消費できた 1 件だけが
+    // コミットする。消費より前の失敗ではトークンが残るので、同じトークンで再試行できる。
     let user_id = password_reset::lookup_token_user_id(&state.redis_client, &payload.token)
         .await
         .map_err(AuthError::Internal)?
@@ -140,14 +141,9 @@ pub async fn password_reset_complete(
         .exec(&txn)
         .await?
         .rows_affected;
-    txn.commit()
-        .await
-        .map_err(|e| AuthError::Internal(e.into()))?;
-    if detached > 0 {
-        tracing::info!(user_id = %user_id, detached, "password reset detached oauth connections");
-    }
 
-    // commit 成功後にトークンを消費。Redis 失敗時もパスワードは既に変更済み（許容）。
+    // 消費できなければ txn を drop してロールバックする。消費の後にコミットが失敗すると、
+    // パスワードは変わらずトークンだけが失効する（利用者はリセットメールを取り直す）。
     let consumed_id = password_reset::consume_token(&state.redis_client, &payload.token)
         .await
         .map_err(AuthError::Internal)?
@@ -156,6 +152,12 @@ pub async fn password_reset_complete(
         return Err(AuthError::Internal(anyhow::anyhow!(
             "token user_id mismatch"
         )));
+    }
+    txn.commit()
+        .await
+        .map_err(|e| AuthError::Internal(e.into()))?;
+    if detached > 0 {
+        tracing::info!(user_id = %user_id, detached, "password reset detached oauth connections");
     }
 
     password_reset_log::reset_completed(user_id);
