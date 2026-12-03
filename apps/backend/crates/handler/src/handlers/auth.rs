@@ -18,8 +18,9 @@ use crate::openapi::{
 };
 use crate::{
     AppState,
+    client_ip::ClientIp,
     error::{AppError, ServerError},
-    handlers::{admin_audit::record_audit, client_key},
+    handlers::admin_audit::record_audit,
 };
 use entity::{system_settings, users};
 use job::AlreadyRegisteredEmailJob;
@@ -58,7 +59,7 @@ use service::storage::StorageError;
 pub async fn login(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
-    headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<LoginRequest>>,
 ) -> Result<impl IntoResponse, AuthError> {
     let LoginRequest { email, password } = payload;
@@ -67,7 +68,7 @@ pub async fn login(
         return Err(AuthError::Forbidden);
     }
     // 利用者の検索より前に予約し、429 がメールの登録の有無で変わらないようにする
-    let client = client_key(&headers);
+    let client = client_ip.rate_limit_key();
     password_attempts::reserve_login_attempt(&state.redis_client, &email, &client).await?;
 
     let user = users::Entity::find()
@@ -357,6 +358,7 @@ pub async fn update_me(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<UpdateProfileRequest>>,
 ) -> Result<Json<UserResponse>, AuthError> {
     let UpdateProfileRequest {
@@ -428,6 +430,7 @@ pub async fn update_me(
                     },
                 })),
                 &headers,
+                &client_ip,
             )
             .await?;
             Ok(updated)
@@ -474,6 +477,7 @@ pub async fn upload_avatar(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     mut multipart: Multipart,
 ) -> Result<Json<UserResponse>, AppError> {
     let mut file = None;
@@ -532,6 +536,7 @@ pub async fn upload_avatar(
                     },
                 })),
                 &headers,
+                &client_ip,
             )
             .await?;
             Ok(updated)

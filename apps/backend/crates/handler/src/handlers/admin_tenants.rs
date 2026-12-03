@@ -11,8 +11,8 @@ use common::db::table_exists;
 use entity::{projects, tenants};
 
 use crate::{
-    AppState, error::AppError, extractors::AdminUser, handlers::admin_audit::record_audit,
-    openapi::CrudErrors,
+    AppState, client_ip::ClientIp, error::AppError, extractors::AdminUser,
+    handlers::admin_audit::record_audit, openapi::CrudErrors,
 };
 use payload::admin_tenants::*;
 use payload::tenants::TenantResponse;
@@ -86,6 +86,7 @@ pub async fn delete_tenant(
     State(state): State<AppState>,
     admin: AdminUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     // 監査ログを削除より先に書き、同じトランザクションで確定する。
@@ -112,6 +113,7 @@ pub async fn delete_tenant(
             "tenant_name": tenant.name,
         })),
         &headers,
+        &client_ip,
     )
     .await?;
     // 束縛が尽きた PAT を、束縛の Cascade より先に同じトランザクションで取り消す（`tenants::delete_tenant` と同じ）

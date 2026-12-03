@@ -5,7 +5,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
 };
 use axum_valid::Valid;
 use chrono::Utc;
@@ -14,8 +14,8 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
 };
 
-use super::client_key;
 use crate::AppState;
+use crate::client_ip::ClientIp;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser};
 use crate::openapi::{CrudErrors, DesktopAuthTokenErrors, SessionAuthErrors};
@@ -71,10 +71,12 @@ pub async fn create_desktop_auth_code(
 )]
 pub async fn exchange_desktop_auth_token(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<DesktopAuthTokenRequest>>,
 ) -> Result<(StatusCode, Json<DesktopAuthTokenResponse>), AuthError> {
-    if !desktop_auth::try_acquire_token_attempt(&state.redis_client, &client_key(&headers)).await? {
+    if !desktop_auth::try_acquire_token_attempt(&state.redis_client, &client_ip.rate_limit_key())
+        .await?
+    {
         return Err(AuthError::TooManyRequests);
     }
     // GETDEL で先に消費するので、verifier の不一致でも code は二度と使えない

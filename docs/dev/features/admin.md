@@ -206,7 +206,7 @@ flowchart TD
 | `resource_id` | VARCHAR | NOT NULL | 対象の ID（UUID の文字列など） |
 | `tenant_id` | UUID | NULL 可, FK tenants SET NULL | テナントスコープの操作のみ設定する |
 | `metadata` | JSONB | NULL 可 | 変更前後・補足情報など |
-| `ip_address` | VARCHAR(45) | NULL 可 | `X-Forwarded-For` の先頭、無ければ `X-Real-IP` |
+| `ip_address` | VARCHAR(45) | NULL 可 | `TRUSTED_PROXY_HOPS` で決まる接続元。0 なら TCP の接続元、1 以上なら `X-Forwarded-For` の右からその番目。IP として読めなければ NULL |
 | `user_agent` | VARCHAR | NULL 可 | |
 | `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() | |
 
@@ -366,3 +366,4 @@ flowchart TD
 | 2026-11-04 | `AdminUser` は有効な Bearer を `401` でなく `403` にする | Desktop は Device Token への `401` を失効とみなしてログアウトする |
 | 2026-11-04 | `tenant.delete` の監査ログを削除と同じトランザクションで、削除より前に INSERT する | 削除の後に同じ `tenant_id` で挿入すると外部キー違反で失敗し、削除が成立したまま `500` になってログも残らない。先に挿入すれば `ON DELETE SET NULL` で確定後に `tenant_id` が NULL になるだけで済む |
 | 2026-11-07 | 管理者向けに対象の認証方法を返す API（`GET /v1/admin/users/{id}/auth-methods`）を足し、秘密値を返さない | パスキーの削除と OAuth 連携の解除には `passkey_id` と `provider` が要るが、管理者が対象の値を知る手段が無かった |
+| 2026-12-03 | 監査ログの接続元を `X-Forwarded-For` の先頭から、信用するプロキシの段数（`TRUSTED_PROXY_HOPS`、既定 0）で右から数えた値に変え、`X-Real-IP` を読まない | 先頭はクライアントが書けるので偽装できた。IP として読めない値は NULL にし、45 文字を超える値で INSERT が失敗しないようにする |

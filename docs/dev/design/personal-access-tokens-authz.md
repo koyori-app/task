@@ -247,7 +247,7 @@ Desktop                                   Browser / Web              Backend
 | PKCE | S256 のみ。`code_challenge` は base64url の 43〜128 文字。`BASE64URL(SHA256(code_verifier))` が一致しなければ 401 で、code は GETDEL 済みなので二度と使えない |
 | 発行のエンドポイント | セッション専用。2FA 途中のセッション・PAT・Device Token は 403 |
 | 交換のエンドポイント | 未認証（code が資格）。不一致・期限切れ・再利用・発行時刻を持たない旧コード・停止中の利用者はすべて 401。`sessions_revoked_at` がコード発行時刻以降なら未交換でも拒否する |
-| レート制限 | 交換のエンドポイントに接続元（`X-Forwarded-For`、無ければ `X-Real-IP`）ごと 10 回/分。超えたら 429。ヘッダは偽装できるので多重防御の 1 つである（code は 256 bit で総当たりは成立しない） |
+| レート制限 | 交換のエンドポイントに接続元ごと 10 回/分。超えたら 429。接続元は `TRUSTED_PROXY_HOPS` で決める（0 なら TCP の接続元、1 以上なら `X-Forwarded-For` の右からその番目。IP として読めなければ `unknown`）。多重防御の 1 つである（code は 256 bit で総当たりは成立しない） |
 | redirect | loopback（`http://127.0.0.1:{port}/callback`）のみ。Web の承認画面は `port` を 1024〜65535 の整数に限る。Custom URI Scheme は使わない（Linux で登録が要り、Windows でレジストリ書き込みが要り、他アプリに奪われ得る） |
 | ログ | code / code_verifier / token を出さない（リクエストログはパスのみ） |
 

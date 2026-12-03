@@ -1,4 +1,5 @@
 use crate::AppState;
+use crate::client_ip::ClientIp;
 use crate::error::AppError;
 use crate::extractors::AdminUser;
 use crate::handlers::admin_audit::record_audit;
@@ -74,6 +75,7 @@ pub async fn update_system_settings(
     admin: AdminUser,
     State(state): State<AppState>,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Json(payload): Json<UpdateSystemSettingsRequest>,
 ) -> Result<Json<SystemSettingsResponse>, AppError> {
     let before = load_singleton(&state.db).await?;
@@ -136,6 +138,7 @@ pub async fn update_system_settings(
         None,
         Some(metadata),
         &headers,
+        &client_ip,
     )
     .await?;
 

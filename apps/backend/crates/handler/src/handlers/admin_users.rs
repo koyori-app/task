@@ -1,6 +1,7 @@
 //! 管理者専用 — ユーザー管理 API（`/v1/admin/users`）
 
 use crate::AppState;
+use crate::client_ip::ClientIp;
 use crate::error::AppError;
 use crate::extractors::AdminUser;
 use crate::handlers::admin_audit::record_audit;
@@ -232,6 +233,7 @@ pub async fn create_user(
     State(state): State<AppState>,
     admin: AdminUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<AdminCreateUserRequest>>,
 ) -> Result<(StatusCode, Json<UserResponse>), AppError> {
     let email = normalize_email(&payload.email);
@@ -278,6 +280,7 @@ pub async fn create_user(
             "is_admin": model.is_admin,
         })),
         &headers,
+        &client_ip,
     )
     .await?;
 
@@ -302,6 +305,7 @@ pub async fn update_user(
     admin: AdminUser,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<AdminUpdateUserRequest>>,
 ) -> Result<Json<UserResponse>, AppError> {
     if payload.is_admin == Some(false) && admin.user_id == id {
@@ -358,6 +362,7 @@ pub async fn update_user(
             None,
             Some(serde_json::json!({ "before": before_admin, "after": is_admin })),
             &headers,
+            &client_ip,
         )
         .await?;
     }
@@ -379,6 +384,7 @@ pub async fn update_user(
             None,
             Some(serde_json::json!({ "before": before_suspended, "after": is_suspended })),
             &headers,
+            &client_ip,
         )
         .await?;
     }
@@ -403,6 +409,7 @@ pub async fn delete_user(
     admin: AdminUser,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
+    client_ip: ClientIp,
 ) -> Result<StatusCode, AppError> {
     if admin.user_id == id {
         return Err(AppError::Forbidden);
@@ -434,6 +441,7 @@ pub async fn delete_user(
         None,
         Some(serde_json::json!({ "email": user.email })),
         &headers,
+        &client_ip,
     )
     .await?;
 
@@ -512,6 +520,7 @@ pub async fn password_reset(
     admin: AdminUser,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<AdminPasswordResetRequest>>,
 ) -> Result<Json<AdminPasswordResetResponse>, AppError> {
     let user = users::Entity::find_by_id(id)
@@ -558,6 +567,7 @@ pub async fn password_reset(
         None,
         Some(serde_json::json!({ "reset_email": send_to })),
         &headers,
+        &client_ip,
     )
     .await?;
 
@@ -583,6 +593,7 @@ pub async fn reset_2fa(
     admin: AdminUser,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
+    client_ip: ClientIp,
 ) -> Result<StatusCode, AppError> {
     let user = users::Entity::find_by_id(id)
         .one(&state.db)
@@ -603,6 +614,7 @@ pub async fn reset_2fa(
         None,
         None,
         &headers,
+        &client_ip,
     )
     .await?;
 
@@ -628,6 +640,7 @@ pub async fn delete_passkey(
     admin: AdminUser,
     Path((id, passkey_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
+    client_ip: ClientIp,
 ) -> Result<StatusCode, AppError> {
     let user = users::Entity::find_by_id(id)
         .one(&state.db)
@@ -661,6 +674,7 @@ pub async fn delete_passkey(
         None,
         Some(serde_json::json!({ "passkey_id": passkey_id })),
         &headers,
+        &client_ip,
     )
     .await?;
 
@@ -684,6 +698,7 @@ pub async fn delete_oauth(
     admin: AdminUser,
     Path((id, provider)): Path<(Uuid, String)>,
     headers: HeaderMap,
+    client_ip: ClientIp,
 ) -> Result<StatusCode, AppError> {
     let user = users::Entity::find_by_id(id)
         .one(&state.db)
@@ -717,6 +732,7 @@ pub async fn delete_oauth(
         None,
         Some(serde_json::json!({ "provider": provider })),
         &headers,
+        &client_ip,
     )
     .await?;
 
