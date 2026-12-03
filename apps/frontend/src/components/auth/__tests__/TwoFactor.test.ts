@@ -174,13 +174,41 @@ describe('TwoFactor 検証（設定済み）', () => {
     }
   });
 
-  it('キャンセルはサインインへ戻す', async () => {
+  it('キャンセルはログアウトしてからサインインへ戻す', async () => {
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
-    stubApi(verifyEnabled);
+    const calls = stubApi({
+      ...verifyEnabled,
+      'POST /v1/auth/logout': () => {
+        expect(assignSpy).not.toHaveBeenCalled();
+        return new Response(null, { status: 204 });
+      },
+    });
     const wrapper = await mountPage();
 
     const cancel = wrapper.findAll('button').find((b) => b.text().includes('キャンセル'));
     await cancel!.trigger('click');
+    await flushPromises();
+
+    expect(calls.some((c) => c.key === 'POST /v1/auth/logout')).toBe(true);
+    expect(assignSpy).toHaveBeenCalledWith('/signin');
+  });
+
+  it.each([
+    ['403', () => json({ message: 'forbidden' }, 403)],
+    [
+      'ネットワークの失敗',
+      () => {
+        throw new TypeError('network');
+      },
+    ],
+  ] as const)('ログアウトが %s でもサインインへ戻す', async (_, logout) => {
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    stubApi({ ...verifyEnabled, 'POST /v1/auth/logout': logout });
+    const wrapper = await mountPage();
+
+    const cancel = wrapper.findAll('button').find((b) => b.text().includes('キャンセル'));
+    await cancel!.trigger('click');
+    await flushPromises();
 
     expect(assignSpy).toHaveBeenCalledWith('/signin');
   });

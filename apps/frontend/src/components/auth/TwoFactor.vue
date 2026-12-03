@@ -146,11 +146,12 @@ async function onSetupSubmit(code: string) {
 }
 
 /**
- * 半認証のセッションは /v1/auth/logout が 403 になる（AuthUser が半認証を拒むため）ので、
- * サーバー側では終了できない。サインイン画面へ戻り、入れ直しで置き換える。
+ * 半認証のセッションをサーバー側で終えてからサインイン画面へ戻る。
+ * キャンセルはリカバリーコードの表示中（完全認証の後）には出ない。ログアウトに失敗しても戻す。
  */
-function cancel() {
+async function cancel() {
   recoveryCodes.value = [];
+  await fetchClient.POST('/v1/auth/logout').catch(() => undefined);
   window.location.assign('/signin');
 }
 </script>
