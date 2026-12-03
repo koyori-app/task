@@ -32,6 +32,11 @@ pub enum CredentialErrors {
     )]
     EmailNotVerified(#[to_schema] ServerError),
     #[response(
+        status = 429,
+        description = "試行が多すぎます。時間をおいて再度お試しください"
+    )]
+    TooManyRequests(#[to_schema] ServerError),
+    #[response(
         status = 500,
         description = "サーバー側で問題が発生しました。時間をおいて再度お試しください"
     )]
@@ -279,6 +284,11 @@ pub enum PasswordChangeErrors {
     Unauthorized(#[to_schema] ServerError),
     #[response(status = 400, description = "リクエストが不正です")]
     BadRequest(#[to_schema] ServerError),
+    #[response(
+        status = 429,
+        description = "試行が多すぎます。時間をおいて再度お試しください"
+    )]
+    TooManyRequests(#[to_schema] ServerError),
     #[response(status = 500, description = "サーバー側で問題が発生しました")]
     Internal(#[to_schema] ServerError),
 }

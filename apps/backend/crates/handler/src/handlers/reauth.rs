@@ -13,6 +13,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use webauthn_rs::prelude::{PublicKeyCredential, WebauthnError};
 
 use crate::AppState;
+use crate::error::ServerError;
 use crate::extractors::CurrentUser;
 use crate::handlers::passkeys::finish_passkey_authentication;
 use crate::openapi::SessionAuthErrors;
@@ -23,6 +24,7 @@ use service::passkey_challenges;
 use service::passkeys::{
     client_data_is_same_origin, count_user_passkeys, find_by_credential_id, load_user_passkeys,
 };
+use service::password_attempts;
 use service::reauth::{REAUTH_SESSION_KEY, fresh_until, mark_reauthed, remaining_secs};
 
 type AppSession = Session<SessionRedisPool>;
@@ -92,12 +94,13 @@ pub async fn reauth_status(
     request_body = ReauthPasswordRequest,
     responses(
         (status = 204, description = "再認証に成功"),
+        (status = 429, description = "試行が多すぎます。時間をおいて再度お試しください", body = ServerError),
         SessionAuthErrors,
     )
 )]
 pub async fn reauth_password(
     session: AppSession,
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     user: CurrentUser,
     Valid(Json(payload)): Valid<Json<ReauthPasswordRequest>>,
 ) -> Result<StatusCode, AuthError> {
@@ -105,9 +108,11 @@ pub async fn reauth_password(
         .password_hash
         .as_deref()
         .ok_or(AuthError::PasswordNotSet)?;
+    password_attempts::reserve_password_check(&state.redis_client, user.id).await?;
     if !verify_password(&payload.password, hash)? {
         return Err(AuthError::InvalidCurrentPassword);
     }
+    password_attempts::clear_password_checks(&state.redis_client, user.id).await?;
     mark_reauthed(&session);
     Ok(StatusCode::NO_CONTENT)
 }
