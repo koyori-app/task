@@ -18,10 +18,9 @@ use crate::error::AppError;
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use entity::sprints::SprintStatus;
-use entity::{project_statuses, sprints, tasks};
+use entity::{project_statuses, projects, sprints, tasks};
 use payload::sprints::*;
 use payload::tasks::TaskResponse;
-use service::db::is_postgres_unique_violation;
 
 fn validate_date_range(start: NaiveDate, end: NaiveDate) -> Result<(), AppError> {
     if start > end {
@@ -411,6 +410,14 @@ pub async fn start_sprint(
 
     let txn = state.db.begin().await?;
 
+    // The sprint row cannot be the mutex: another start locks a different sprint.
+    // Serialize on the project row; NO KEY UPDATE so task FK checks (KEY SHARE) don't wait.
+    projects::Entity::find_by_id(project_id)
+        .lock(LockType::NoKeyUpdate)
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
     let sprint = sprints::Entity::find_by_id(id)
         .filter(sprints::Column::ProjectId.eq(project_id))
         .lock(LockType::Update)
@@ -433,11 +440,7 @@ pub async fn start_sprint(
     let mut active: sprints::ActiveModel = sprint.into();
     active.status = Set(SprintStatus::Active);
     active.updated_at = Set(chrono::Utc::now().into());
-    let updated = match active.update(&txn).await {
-        Ok(model) => model,
-        Err(e) if is_postgres_unique_violation(&e) => return Err(AppError::Conflict),
-        Err(e) => return Err(e.into()),
-    };
+    let updated = active.update(&txn).await?;
     txn.commit().await?;
     Ok(Json(updated.into()))
 }
