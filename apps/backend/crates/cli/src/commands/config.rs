@@ -1,121 +1,155 @@
-//! `~/.config/task/config.yaml` の操作。
+//! `~/.config/task/config.yaml` の既定値（`default_host`・`default_tenant`）の操作。
+//! トークンは `auth login` / `auth logout` だけが触る。
+
+use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::json;
 
+use crate::Context;
 use crate::cli::ConfigCommand;
-use crate::config::{CONFIG_KEYS, ConfigStore, profile_label};
+use crate::config::{self, CONFIG_KEYS};
 use crate::error::{CliError, Result};
 use crate::output::{OutputOptions, print};
 use crate::probe;
 
-/// `config list`（`--profile` なし）の出力。プロファイルは名前だけを出す。
+/// `config list` の出力。トークンは出さない（画面やログに残さない）。
 #[derive(Serialize)]
 struct ConfigListing<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    api_url: Option<&'a String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    token: Option<&'a String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tenant_id: Option<&'a String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    profiles: Vec<&'a str>,
+    default_host: Option<&'a String>,
+    hosts: BTreeMap<&'a String, HostListing<'a>>,
 }
 
-/// 確かめられなかった `api_url` を、そのまま保存する手段の案内。
-const NO_VERIFY_HINT: &str =
-    "Use `task config set api_url <url> --no-verify` to save it without checking.";
+#[derive(Serialize)]
+struct HostListing<'a> {
+    logged_in: bool,
+    default_tenant: Option<&'a String>,
+}
 
-/// `profile` は対象（`None` はトップレベル）。`TASK_PROFILE` と `.koyori-task.yaml` は見ない。
+/// 確かめられなかった `default_host` を、そのまま保存する手段の案内。
+const NO_VERIFY_HINT: &str =
+    "Use `task config set default_host <url> --no-verify` to save it without checking.";
+
+/// `default_tenant` は、行き先の `api_url`（`--api-url` > `TASK_API_URL` > `.koyori-task.yaml` >
+/// `default_host`）の登録に書く。
 ///
-/// 外へ出るのは `set api_url`（`--no-verify` なし）だけ。認証なしの要求で、トークンは送らない。
-pub async fn run(
-    command: ConfigCommand,
-    store: &ConfigStore,
-    profile: Option<&str>,
-    output: OutputOptions,
-) -> Result<i32> {
+/// 外へ出るのは `set default_host`（`--no-verify` なし）だけ。認証なしの要求で、トークンは送らない。
+pub async fn run(command: ConfigCommand, context: &Context, output: OutputOptions) -> Result<i32> {
+    let store = context.store();
     let path = store.path();
-    let label = profile_label(profile);
     match command {
         ConfigCommand::List => {
             let config = store.load()?;
-            match profile {
-                None => print(
-                    &ConfigListing {
-                        api_url: config.api_url.as_ref(),
-                        token: config.token.as_ref(),
-                        tenant_id: config.tenant_id.as_ref(),
-                        profiles: config.profile_names(),
-                    },
-                    output,
-                ),
-                Some(name) => {
-                    // 無い名前は `value` と同じエラーにする
-                    config.value(Some(name), "api_url", &path)?;
-                    print(&config.profiles[name], output);
-                }
-            }
+            print(
+                &ConfigListing {
+                    default_host: config.default_host.as_ref(),
+                    hosts: config
+                        .hosts
+                        .iter()
+                        .map(|(url, entry)| {
+                            (
+                                url,
+                                HostListing {
+                                    logged_in: entry.token.is_some(),
+                                    default_tenant: entry.default_tenant.as_ref(),
+                                },
+                            )
+                        })
+                        .collect(),
+                },
+                output,
+            );
         }
         ConfigCommand::Get { key } => {
-            let key = check_key(&key)?;
-            let config = store.load()?;
-            let value = config.value(profile, key, &path)?;
+            let value = match check_key(&key)? {
+                "default_host" => store.load()?.default_host,
+                _ => {
+                    let (api_url, config) = target_host(context)?;
+                    config
+                        .host(&api_url)
+                        .and_then(|entry| entry.default_tenant.clone())
+                }
+            };
             if output.json {
                 print(&json!({ "key": key, "value": value }), output);
             } else {
-                println!("{}", value.map(String::as_str).unwrap_or_default());
+                println!("{}", value.unwrap_or_default());
             }
         }
         ConfigCommand::Set {
             key,
             value,
             no_verify,
-        } => {
-            let key = check_key(&key)?;
-            // 確認は load より前に置く。確かめられなければ、ファイルを読みも書きもしない
-            let verified = if key == "api_url" && !no_verify {
-                Some(probe::probe_api_url(&value, NO_VERIFY_HINT).await?)
-            } else {
-                None
-            };
-            let mut config = store.load()?;
-            // プロファイルを作れるのはここだけ（不完全でよい。完全性は接続時に見る）
-            config.set_value(
-                profile,
-                key,
-                Some(verified.clone().unwrap_or(value)),
-                true,
-                &path,
-            )?;
-            store.save(&config)?;
-            match verified {
+        } => match check_key(&key)? {
+            "default_host" => {
+                // 確認は load より前に置く。確かめられなければ、ファイルを読みも書きもしない
+                let saved = if no_verify {
+                    probe::normalize_api_url(&value)?
+                } else {
+                    probe::probe_api_url(&value, NO_VERIFY_HINT).await?
+                };
+                let mut config = store.load()?;
+                config.default_host = Some(saved.clone());
+                store.save(&config)?;
                 // 入力に `/api` を足した形になることがあるので、保存した値を出す
-                Some(saved) => println!(
-                    "Set {key} to {saved} in {} (profile: {label})",
-                    path.display()
-                ),
-                // ほかのキーは値を出さない（トークンを画面に出さない）
-                None => println!("Set {key} in {} (profile: {label})", path.display()),
+                println!("Set default_host to {saved} in {}", path.display());
             }
-        }
-        ConfigCommand::Unset { key } => {
-            let key = check_key(&key)?;
-            let mut config = store.load()?;
-            // 空になってもプロファイルは残す（`work: {}`）
-            config.set_value(profile, key, None, false, &path)?;
-            store.save(&config)?;
-            println!("Removed {key} from {} (profile: {label})", path.display());
-        }
+            _ => {
+                let value = value.trim().to_string();
+                if value.is_empty() {
+                    return Err(CliError::validation("default_tenant must not be empty"));
+                }
+                let (api_url, mut config) = target_host(context)?;
+                config.host_mut(&api_url).default_tenant = Some(value.clone());
+                store.save(&config)?;
+                println!(
+                    "Set default_tenant to {value} for {api_url} in {}",
+                    path.display()
+                );
+            }
+        },
+        ConfigCommand::Unset { key } => match check_key(&key)? {
+            "default_host" => {
+                let mut config = store.load()?;
+                config.default_host = None;
+                store.save(&config)?;
+                println!("Removed default_host from {}", path.display());
+            }
+            _ => {
+                let (api_url, mut config) = target_host(context)?;
+                config.host_mut(&api_url).default_tenant = None;
+                config.drop_empty_hosts();
+                store.save(&config)?;
+                println!(
+                    "Removed default_tenant for {api_url} from {}",
+                    path.display()
+                );
+            }
+        },
     }
     Ok(0)
+}
+
+/// `default_tenant` を読み書きする登録の `api_url`。
+fn target_host(context: &Context) -> Result<(String, config::TaskConfig)> {
+    let (api_url, config) = context.api_url()?;
+    let (api_url, _) = api_url.ok_or_else(config::no_api_url_error)?;
+    Ok((api_url, config))
 }
 
 fn check_key(key: &str) -> Result<&'static str> {
     CONFIG_KEYS
         .into_iter()
         .find(|allowed| *allowed == key)
-        .ok_or_else(|| CliError::validation(format!("Unknown config key: {key}")))
+        .ok_or_else(|| {
+            let hint = match key {
+                "api_url" | "token" | "tenant_id" => {
+                    " (use `task auth login` for the token, and api_url / tenant in .koyori-task.yaml)"
+                }
+                _ => "",
+            };
+            CliError::validation(format!("Unknown config key: {key}{hint}"))
+        })
 }
 
 #[cfg(test)]
@@ -127,6 +161,13 @@ mod tests {
         let err = check_key("api-url").unwrap_err();
         assert!(err.message.contains("Unknown config key: api-url"));
         assert_eq!(err.exit_code, 2);
+        // 旧いキーには、代わりの手段を添える
+        assert!(
+            check_key("token")
+                .unwrap_err()
+                .message
+                .contains("task auth login")
+        );
     }
 
     #[test]

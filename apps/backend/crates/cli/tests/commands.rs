@@ -113,12 +113,7 @@ async fn auth_whoami_works_without_tenant_id() {
     let home = tempfile::tempdir().unwrap();
     let store = task_cli::config::ConfigStore::from_home(home.path());
     store
-        .save(&task_cli::config::TaskConfig {
-            api_url: Some(server.uri()),
-            token: Some("token-1".into()),
-            tenant_id: None,
-            ..Default::default()
-        })
+        .save(&common::logged_in(&server.uri(), "token-1", None))
         .unwrap();
 
     Mock::given(method("GET"))
@@ -146,14 +141,15 @@ async fn auth_whoami_works_without_tenant_id() {
 async fn auth_whoami_without_a_token_does_not_call_the_api() {
     let harness = harness().await;
     let mut config = harness.store().load().unwrap();
-    config.token = None;
+    config.host_mut(&harness.server.uri()).token = None;
     harness.store().save(&config).unwrap();
 
     let err = harness.run(&["task", "auth", "whoami"]).await.unwrap_err();
 
     assert_eq!(err.exit_code, 2);
     assert!(
-        err.message.contains("token (TASK_TOKEN)"),
+        err.message
+            .starts_with(&format!("Not logged in to {}", harness.server.uri())),
         "{}",
         err.message
     );
@@ -161,90 +157,98 @@ async fn auth_whoami_without_a_token_does_not_call_the_api() {
 }
 
 #[tokio::test]
-async fn config_set_persists_the_selected_key_without_calling_the_api() {
+async fn config_set_persists_the_default_tenant_of_the_host_without_calling_the_api() {
     let harness = harness().await;
 
     assert_eq!(
         harness
-            .run(&["task", "config", "set", "tenant_id", "tenant-2"])
+            .run(&["task", "config", "set", "default_tenant", "tenant-2"])
             .await
             .unwrap(),
         0
     );
 
-    assert_eq!(
-        harness.store().load().unwrap().tenant_id.as_deref(),
-        Some("tenant-2")
-    );
+    let config = harness.store().load().unwrap();
+    let host = config.host(&harness.server.uri()).unwrap();
+    assert_eq!(host.default_tenant.as_deref(), Some("tenant-2"));
+    // トークンは触らない
+    assert_eq!(host.token.as_deref(), Some("token-1"));
     assert!(harness.sent_nothing().await);
 }
 
-/// config が完全でも、env の URL とトークンの片方だけでは接続しない。
-/// 補うと config のトークンが env の送り先へ（または env のトークンが config の送り先へ）飛ぶ。
+/// `TASK_API_URL` だけを渡しても、保存したトークンはその URL の登録にあるときだけ使う。
+/// 未登録の URL へは要求を送らない（別のホストへトークンが漏れない）。
 #[tokio::test]
-async fn a_url_or_token_alone_in_the_environment_stops_before_any_request() {
-    let one_sided: [&'static [(&str, &str)]; 2] = [
-        &[("TASK_API_URL", "http://127.0.0.1:9")],
-        &[("TASK_TOKEN", "token-2")],
-    ];
-    for env in one_sided {
-        let harness = harness_with(Some(TENANT), env).await;
-
-        for args in [
-            &["task", "projects", "list"][..],
-            &["task", "auth", "whoami"],
-        ] {
-            let err = harness.run(args).await.unwrap_err();
-
-            assert_eq!(err.exit_code, 2, "{env:?} {args:?}: {}", err.message);
-            assert!(
-                err.message.contains("is set without"),
-                "{env:?} {args:?}: {}",
-                err.message
-            );
-        }
-        assert!(harness.sent_nothing().await, "{env:?}");
+async fn the_api_url_alone_in_the_environment_uses_only_the_token_saved_for_it() {
+    let harness = harness_with(Some(TENANT), &[("TASK_API_URL", "http://127.0.0.1:9")]).await;
+    for args in [
+        &["task", "projects", "list"][..],
+        &["task", "auth", "whoami"],
+    ] {
+        let err = harness.run(args).await.unwrap_err();
+        assert_eq!(err.exit_code, 2, "{args:?}: {}", err.message);
+        assert_eq!(
+            err.message,
+            "Not logged in to http://127.0.0.1:9; run `task auth login --api-url http://127.0.0.1:9`",
+            "{args:?}"
+        );
     }
+
+    // 登録済みの URL なら（表記の揺れも正規化して）そのトークンを使う
+    let server = MockServer::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let store = task_cli::config::ConfigStore::from_home(home.path());
+    let mut config = common::logged_in("http://127.0.0.1:9", "other-token", None);
+    config.host_mut(&server.uri()).token = Some("token-1".into());
+    store.save(&config).unwrap();
+    let url = format!("{}/", server.uri().replace("http://", "HTTP://"));
+    Mock::given(method("GET"))
+        .and(path("/v1/personal_tokens/me"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer token-1",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_identity_json()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let context = task_cli::Context::new(store, move |key| {
+        (key == "TASK_API_URL").then(|| url.clone())
+    });
+    assert_eq!(
+        task_cli::run(parse(&["task", "auth", "whoami"]), &context)
+            .await
+            .unwrap(),
+        0
+    );
 }
 
-/// 手元の設定だけを触るコマンドは接続設定を読まないので、片側 env でも動く。
-/// `config set api_url` の疎通確認は `--no-verify` で止める（確認そのものは `tests/config_set.rs`）。
+/// 手元の設定だけを触るコマンドは API を呼ばない。
 #[tokio::test]
-async fn local_commands_work_with_a_url_or_token_alone_in_the_environment() {
-    let one_sided: [&'static [(&str, &str)]; 2] = [
+async fn local_commands_do_not_call_the_api() {
+    let envs: [&'static [(&str, &str)]; 2] = [
         &[("TASK_API_URL", "http://127.0.0.1:9")],
         &[("TASK_TOKEN", "token-2")],
     ];
-    for env in one_sided {
+    for env in envs {
         let harness = harness_with(Some(TENANT), env).await;
 
         for args in [
             &["task", "config", "list"][..],
-            &["task", "config", "get", "api_url"],
-            &["task", "auth", "token", "token-3"],
+            &["task", "config", "get", "default_host"],
+            &["task", "config", "get", "default_tenant"],
             &["task", "auth", "logout"],
             &[
                 "task",
                 "config",
                 "set",
-                "--profile",
-                "work",
-                "api_url",
-                "http://127.0.0.1:9",
-                "--no-verify",
-            ],
-            &[
-                "task",
-                "config",
-                "set",
-                "api_url",
+                "default_host",
                 "http://127.0.0.1:9",
                 "--no-verify",
             ],
         ] {
             assert_eq!(harness.run(args).await.unwrap(), 0, "{env:?} {args:?}");
         }
-        assert_eq!(harness.store().load().unwrap().token, None, "{env:?}");
         assert!(harness.sent_nothing().await, "{env:?}");
     }
 }
@@ -2150,4 +2154,33 @@ async fn tasks_bulk_create_resolves_each_elements_type_with_one_lookup() {
     assert_eq!(tasks[0]["task_type_id"], BUG_TYPE);
     assert_eq!(tasks[1]["task_type_id"], FEATURE_TYPE);
     assert!(tasks[2]["task_type_id"].is_null());
+}
+
+/// `auth status --json` は、行き先とトークンの由来を標準出力の JSON 1 つで出す。
+#[tokio::test]
+async fn auth_status_prints_the_sources_as_json() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/personal_tokens/me"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(token_identity_json()))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let (ok, stdout) = run_binary(&server, &["task", "auth", "status", "--json"]).await;
+
+    assert!(ok, "{stdout}");
+    let status: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        status["api_url"],
+        json!({ "value": server.uri(), "source": "TASK_API_URL" })
+    );
+    assert_eq!(
+        status["tenant"],
+        json!({ "value": TENANT, "source": "TASK_TENANT" })
+    );
+    assert_eq!(status["project"], json!(null));
+    assert_eq!(status["token"]["source"], "TASK_TOKEN");
+    assert_eq!(status["token"]["username"], "yupix");
+    assert_eq!(status["token"]["scopes"], json!(["read:task"]));
 }

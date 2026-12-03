@@ -1,4 +1,4 @@
-//! `task config set api_url` の疎通確認。
+//! `task config set default_host` の疎通確認。
 //!
 //! 保存の前に、認証なしの要求で API が答えるかを確かめる。確かめられなければ何も保存しない。
 //! 外へ出るのはこの確認だけで、トークンは送らない。
@@ -81,26 +81,23 @@ async fn answer_as_api(server: &MockServer, prefix: &str) {
 async fn saves_the_api_path_found_below_the_given_url() {
     let local = Local::new().await.env(&[("TASK_TOKEN", "env-token")]);
     answer_as_api(&local.server, "/api").await;
-    local
-        .store()
-        .save(&TaskConfig {
-            token: Some("config-token".into()),
-            ..Default::default()
-        })
-        .unwrap();
+    let mut saved = TaskConfig::default();
+    saved.host_mut("https://other.invalid").token = Some("config-token".into());
+    local.store().save(&saved).unwrap();
     let uri = local.server.uri();
 
     assert_eq!(
         local
-            .run(&["task", "config", "set", "api_url", &uri])
+            .run(&["task", "config", "set", "default_host", &uri])
             .await
             .unwrap(),
         0
     );
 
     let config = local.store().load().unwrap();
-    assert_eq!(config.api_url, Some(format!("{uri}/api")));
-    assert_eq!(config.token.as_deref(), Some("config-token"));
+    assert_eq!(config.default_host, Some(format!("{uri}/api")));
+    // トークンは触らない
+    assert_eq!(config.hosts, saved.hosts);
     let requests = local.requests().await;
     let paths: Vec<&str> = requests.iter().map(|request| request.url.path()).collect();
     assert_eq!(paths, [ME, "/api/v1/personal_tokens/me"]);
@@ -123,12 +120,15 @@ async fn keeps_a_url_that_already_answers_and_sends_one_request() {
     for input in [api.clone(), format!("{api}/")] {
         assert_eq!(
             local
-                .run(&["task", "config", "set", "api_url", &input])
+                .run(&["task", "config", "set", "default_host", &input])
                 .await
                 .unwrap(),
             0
         );
-        assert_eq!(local.store().load().unwrap().api_url, Some(api.clone()));
+        assert_eq!(
+            local.store().load().unwrap().default_host,
+            Some(api.clone())
+        );
     }
     assert_eq!(local.requests().await.len(), 2, "1 回の実行につき 1 本");
 
@@ -138,12 +138,12 @@ async fn keeps_a_url_that_already_answers_and_sends_one_request() {
     let uri = local.server.uri();
     assert_eq!(
         local
-            .run(&["task", "config", "set", "api_url", &format!("{uri}/")])
+            .run(&["task", "config", "set", "default_host", &format!("{uri}/")])
             .await
             .unwrap(),
         0
     );
-    assert_eq!(local.store().load().unwrap().api_url, Some(uri));
+    assert_eq!(local.store().load().unwrap().default_host, Some(uri));
     assert_eq!(local.requests().await.len(), 1);
 }
 
@@ -196,7 +196,7 @@ async fn saves_nothing_when_no_candidate_answers_as_the_api() {
     ] {
         let uri = local.server.uri();
         let err = local
-            .run(&["task", "config", "set", "api_url", &uri])
+            .run(&["task", "config", "set", "default_host", &uri])
             .await
             .unwrap_err();
         assert_eq!(err.exit_code, 2, "{name}: {}", err.message);
@@ -216,14 +216,16 @@ async fn saves_nothing_when_no_candidate_answers_as_the_api() {
 
     // 閉じたポート。既にある config は実行前のまま
     let closed = Local::new().await;
-    let before = TaskConfig {
-        api_url: Some("https://old.invalid/api".into()),
-        token: Some("config-token".into()),
-        ..Default::default()
-    };
+    let before = logged_in("https://old.invalid/api", "config-token", None);
     closed.store().save(&before).unwrap();
     let err = closed
-        .run(&["task", "config", "set", "api_url", "http://127.0.0.1:9"])
+        .run(&[
+            "task",
+            "config",
+            "set",
+            "default_host",
+            "http://127.0.0.1:9",
+        ])
         .await
         .unwrap_err();
     assert_eq!(err.exit_code, 2, "{}", err.message);
@@ -242,7 +244,7 @@ async fn rejects_a_value_that_is_not_an_http_url_without_sending() {
     let local = Local::new().await;
     for value in ["task.example.com", "ftp://task.example.com", ""] {
         let err = local
-            .run(&["task", "config", "set", "api_url", value])
+            .run(&["task", "config", "set", "default_host", value])
             .await
             .unwrap_err();
         assert_eq!(err.exit_code, 2, "{value:?}");
@@ -266,7 +268,7 @@ async fn rejects_a_url_with_credentials_without_sending() {
     for userinfo in ["alice:secret@", "alice@", ":secret@"] {
         let value = uri.replace("://", &format!("://{userinfo}"));
         let err = local
-            .run(&["task", "config", "set", "api_url", &value])
+            .run(&["task", "config", "set", "default_host", &value])
             .await
             .unwrap_err();
         assert_eq!(err.exit_code, 2, "{userinfo}");
@@ -282,7 +284,7 @@ async fn rejects_a_url_with_credentials_without_sending() {
     assert!(!local.config_file_exists());
 }
 
-/// `--no-verify` は今までと同じく、値をそのまま保存して何も送らない。
+/// `--no-verify` は値を（正規化して）保存し、何も送らない。
 #[tokio::test]
 async fn no_verify_saves_the_value_as_given_without_sending() {
     let local = Local::new().await;
@@ -290,11 +292,14 @@ async fn no_verify_saves_the_value_as_given_without_sending() {
     let uri = format!("{}/", local.server.uri());
 
     for args in [
-        &["task", "config", "set", "api_url", &uri, "--no-verify"][..],
-        &["task", "config", "set", "--no-verify", "api_url", &uri],
+        &["task", "config", "set", "default_host", &uri, "--no-verify"][..],
+        &["task", "config", "set", "--no-verify", "default_host", &uri],
     ] {
         assert_eq!(local.run(args).await.unwrap(), 0);
-        assert_eq!(local.store().load().unwrap().api_url, Some(uri.clone()));
+        assert_eq!(
+            local.store().load().unwrap().default_host,
+            Some(local.server.uri())
+        );
     }
     assert_eq!(
         local
@@ -302,7 +307,7 @@ async fn no_verify_saves_the_value_as_given_without_sending() {
                 "task",
                 "config",
                 "set",
-                "api_url",
+                "default_host",
                 "http://127.0.0.1:9",
                 "--no-verify"
             ])
@@ -311,75 +316,46 @@ async fn no_verify_saves_the_value_as_given_without_sending() {
         0
     );
     assert_eq!(
-        local.store().load().unwrap().api_url.as_deref(),
+        local.store().load().unwrap().default_host.as_deref(),
         Some("http://127.0.0.1:9")
     );
     assert!(local.requests().await.is_empty());
 }
 
-/// 新しいプロファイルは、確認が通ったときだけできる。
-#[tokio::test]
-async fn creates_a_profile_only_when_the_url_is_confirmed() {
-    let local = Local::new().await;
-    answer_as_api(&local.server, "/api").await;
-    let uri = local.server.uri();
-    let top = TaskConfig {
-        api_url: Some("https://top.invalid/api".into()),
-        token: Some("top-token".into()),
-        ..Default::default()
-    };
-    local.store().save(&top).unwrap();
-
-    let err = local
-        .run(&[
-            "task",
-            "config",
-            "set",
-            "--profile",
-            "gone",
-            "api_url",
-            "http://127.0.0.1:9",
-        ])
-        .await
-        .unwrap_err();
-    assert_eq!(err.exit_code, 2);
-    assert_eq!(local.store().load().unwrap(), top, "プロファイルを作らない");
-
-    assert_eq!(
-        local
-            .run(&["task", "config", "set", "--profile", "new", "api_url", &uri])
-            .await
-            .unwrap(),
-        0
-    );
-    let config = local.store().load().unwrap();
-    assert_eq!(config.profiles["new"].api_url, Some(format!("{uri}/api")));
-    assert_eq!(config.profiles["new"].token, None);
-    assert_eq!(config.api_url, top.api_url, "トップレベルは変えない");
-}
-
-/// `api_url` 以外のキーは、`--no-verify` の有無を問わず何も送らない。
+/// `default_host` 以外は、`--no-verify` の有無を問わず何も送らない。トークンは `config` では書けない。
 #[tokio::test]
 async fn other_keys_are_never_checked() {
     let local = Local::new().await;
     let uri = local.server.uri();
     for args in [
-        &["task", "config", "set", "tenant_id", TENANT][..],
-        &["task", "config", "set", "tenant_id", TENANT, "--no-verify"],
-        &["task", "config", "set", "token", &uri],
-        &["task", "config", "set", "token", &uri, "--no-verify"],
-        &["task", "config", "get", "api_url"],
+        &["task", "config", "set", "default_host", &uri, "--no-verify"][..],
+        &["task", "config", "set", "default_tenant", TENANT],
+        &[
+            "task",
+            "config",
+            "set",
+            "default_tenant",
+            TENANT,
+            "--no-verify",
+        ],
+        &["task", "config", "get", "default_tenant"],
         &["task", "config", "list"],
-        &["task", "config", "unset", "tenant_id"],
-        &["task", "auth", "token", "token-2"],
+        &["task", "config", "unset", "default_tenant"],
         &["task", "auth", "logout"],
     ] {
         assert_eq!(local.run(args).await.unwrap(), 0, "{args:?}");
     }
+    for key in ["token", "api_url", "tenant_id"] {
+        let err = local
+            .run(&["task", "config", "set", key, &uri])
+            .await
+            .unwrap_err();
+        assert_eq!(err.exit_code, 2, "{key}");
+    }
     assert!(local.requests().await.is_empty());
 }
 
-/// 接続設定（env・`.koyori-task.yaml`）を読まないので、片側 env でも、壊れたファイルがあっても動く。
+/// `default_host` は env と `.koyori-task.yaml` を読まないので、壊れたファイルがあっても動く。
 #[tokio::test]
 async fn ignores_the_environment_and_the_repository_file() {
     let repo = git_repo(None);
@@ -396,7 +372,6 @@ async fn ignores_the_environment_and_the_repository_file() {
             ("TASK_API_URL", "http://127.0.0.1:9"),
             ("TASK_TOKEN", "env-token"),
         ],
-        &[("TASK_PROFILE", "gone")],
     ] {
         let mut local = Local::new().await.env(env);
         local.repo_dir = Some(repo.path().to_path_buf());
@@ -405,15 +380,14 @@ async fn ignores_the_environment_and_the_repository_file() {
 
         assert_eq!(
             local
-                .run(&["task", "config", "set", "api_url", &uri])
+                .run(&["task", "config", "set", "default_host", &uri])
                 .await
                 .unwrap(),
             0,
             "{env:?}"
         );
         let config = local.store().load().unwrap();
-        assert_eq!(config.api_url, Some(format!("{uri}/api")), "{env:?}");
-        assert!(config.profiles.is_empty(), "{env:?}: トップレベルへ書く");
+        assert_eq!(config.default_host, Some(format!("{uri}/api")), "{env:?}");
         for request in local.requests().await {
             assert!(!request.headers.contains_key("authorization"), "{env:?}");
         }
