@@ -8,21 +8,32 @@ use crate::webauthn_integration::{soft_register_finish, webauthn_origin};
 use axum::http::StatusCode;
 use entity::{totp_credentials, users};
 use sea_orm::EntityTrait;
-use service::totp::{mark_totp_verified, replace_unverified_totp_secret};
+use service::totp::{mark_totp_verified, replace_unverified_totp_secret, verify_totp_code};
 use std::time::Duration;
 use webauthn_authenticator_rs::prelude::WebauthnAuthenticator;
 use webauthn_authenticator_rs::softtoken::SoftToken;
 use webauthn_rs::prelude::RequestChallengeResponse;
 
-/// セットアップを始め、返った秘密の今のコードを返す。
-async fn start_setup(app: &TestApp, user: &TestUser) -> String {
+/// セットアップを始め、返った秘密を返す。
+async fn start_setup_secret(app: &TestApp) -> String {
     let setup = app
         .post_json_with_session("/v1/auth/2fa/totp/setup", serde_json::json!({}))
         .await;
     assert_eq!(setup.status(), StatusCode::OK, "totp setup");
     let body: serde_json::Value = setup.json().await.expect("setup json");
-    let secret = secret_from_otpauth_uri(body["otpauth_uri"].as_str().expect("otpauth_uri"));
+    secret_from_otpauth_uri(body["otpauth_uri"].as_str().expect("otpauth_uri"))
+}
+
+/// セットアップを始め、返った秘密の今のコードを返す。
+async fn start_setup(app: &TestApp, user: &TestUser) -> String {
+    let secret = start_setup_secret(app).await;
     current_totp_code(&secret, &app.state.settings.totp_issuer, &user.email)
+}
+
+/// サーバーと同じ照合（前後 1 ステップの窓）で、コードがその秘密に通るか。
+fn accepts(app: &TestApp, user: &TestUser, secret: &str, code: &str) -> bool {
+    verify_totp_code(secret, &app.state.settings.totp_issuer, &user.email, code)
+        .expect("verify totp code")
 }
 
 async fn credential(app: &TestApp, user_id: uuid::Uuid) -> Option<totp_credentials::Model> {
@@ -149,9 +160,21 @@ async fn concurrent_setup_and_verify_setup_keep_totp_consistent() {
                     .await
             },
         );
-        let (verify, setup) = (verify.status(), setup.status());
+        let (verify, setup_body) = (verify.status(), setup);
+        let setup = setup_body.status();
         let row = credential(&app, user.id).await;
         let enabled = totp_enabled(&app, user.id).await;
+
+        // setup が先に秘密を替え、古いコードが新しい秘密の照合窓でも偶然通った回は、正しい有効化なので確かめない
+        if verify == StatusCode::OK && setup == StatusCode::OK {
+            let body: serde_json::Value = setup_body.json().await.expect("setup json");
+            let replaced =
+                secret_from_otpauth_uri(body["otpauth_uri"].as_str().expect("otpauth_uri"));
+            if accepts(&app, &user, &replaced, &code) {
+                app.cleanup_user(user.id).await;
+                continue;
+            }
+        }
 
         if verify == StatusCode::OK {
             let row = row.as_ref().expect("verified row");
@@ -190,8 +213,10 @@ async fn sequential_resetup_rejects_the_old_code() {
         .await;
 
     let old_code = start_setup(&app, &user).await;
-    let new_code = start_setup(&app, &user).await;
-    if old_code != new_code {
+    let new_secret = start_setup_secret(&app).await;
+    let new_code = current_totp_code(&new_secret, &app.state.settings.totp_issuer, &user.email);
+    // 古いコードが新しい秘密の照合窓でも偶然通るときは、拒否を確かめられない
+    if !accepts(&app, &user, &new_secret, &old_code) {
         let old = app
             .post_json_with_session(
                 "/v1/auth/2fa/totp/verify-setup",
