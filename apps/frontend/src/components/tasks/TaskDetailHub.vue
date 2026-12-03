@@ -739,9 +739,12 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
         ペイン表示と lg 未満は 1 列に積むので、ここが唯一のスクロール容器になる。
         親（SplitPane のペイン / オーバーレイの Dialog）は高さを固定するため、
         ここに overflow を持たせないと、はみ出した分に到達できなくなる。
+        スクロールする器（この div・本文の main・履歴の列）は relative にする。sr-only などの absolute の
+        要素の基準が器の外（Dialog など）になると、列の奥の要素が外の器のはみ出しになり、
+        Dialog ごとスクロールする（TASK-615）
       -->
       <div
-        class="flex min-h-0 flex-1 flex-col overflow-y-auto"
+        class="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
         :class="layout === 'pane' ? 'gap-6 px-4 py-4' : 'lg:flex-row lg:overflow-hidden'"
       >
         <div class="flex min-w-0 flex-col" :class="layout === 'pane' ? '' : 'lg:min-h-0 lg:flex-1'">
@@ -793,7 +796,9 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
           <main
             class="flex min-w-0 flex-col gap-5"
             :class="
-              layout === 'pane' ? '' : 'lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:px-6 lg:py-5'
+              layout === 'pane'
+                ? ''
+                : 'lg:relative lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:px-6 lg:py-5'
             "
           >
             <!--

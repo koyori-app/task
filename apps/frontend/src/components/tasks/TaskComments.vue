@@ -328,10 +328,11 @@ async function deleteThread(threadId: string) {
     <!--
       少ないときは下端へ寄せる。justify-end は上へ溢れた分へスクロールできないブラウザーがあるので、
       中身の margin-top: auto で寄せる。
+      relative は、履歴の行の sr-only（absolute）をこの列に収め、Dialog のはみ出しにしないため（TASK-615）
     -->
     <div
       ref="feed"
-      class="-mx-4 flex min-h-0 flex-1 flex-col overflow-y-auto p-2"
+      class="relative -mx-4 flex min-h-0 flex-1 flex-col overflow-y-auto p-2"
       data-activity-feed
       @scroll.passive="onFeedScroll"
     >

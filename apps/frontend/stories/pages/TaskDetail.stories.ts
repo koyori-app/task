@@ -2096,6 +2096,82 @@ export const DialogScrollsOnlyInsideColumns: Story = {
   },
 };
 
+/** 本文・ブロック関係・60 行の履歴がそろい、列の奥まで描き終わるのを待つ */
+async function waitForLongContent(canvasElement: HTMLElement) {
+  const canvas = within(canvasElement);
+  await expect(
+    canvas.findByRole('heading', { name: 'OAuth 対応を実装する' }),
+  ).resolves.toBeInTheDocument();
+  await canvas.findByText('OAuth のクライアント登録を済ませる');
+  await waitFor(() =>
+    expect(canvasElement.querySelectorAll('[data-activity-line]')).toHaveLength(60),
+  );
+}
+
+/**
+ * 本文と履歴が列の高さを越えて長くても、Dialog 自体はスクロールしない。履歴の行やブロック関係の札は
+ * 読み上げ用の `sr-only`（position: absolute）を持ち、列の外の要素を基準に置かれると、列の奥に
+ * あるものが Dialog のはみ出しになって Dialog ごとスクロールする（TASK-615）。
+ */
+export const DialogScrollsOnlyInsideColumnsWithLongContent: Story = {
+  name: 'Dialog 自体はスクロールしない（長い本文と履歴）',
+  beforeEach: () =>
+    createMockFetch({
+      task: {
+        ...sampleTaskDetail,
+        description: Array.from({ length: 80 }, (_, i) => `${i + 1} 行目の説明`).join('\n\n'),
+      },
+      relations: {
+        blocked_by: [
+          {
+            ...sampleSubtask,
+            id: 'task-30',
+            seq_id: 30,
+            title: 'OAuth のクライアント登録を済ませる',
+            parent_task_id: null,
+            relation_id: 'relation-30',
+          },
+        ],
+      },
+      activities: Array.from({ length: 60 }, (_, i) =>
+        sampleActivity(`a${i}`, '2026-06-12T05:03:00Z', 'status_changed', {
+          from: 'Todo',
+          to: 'Done',
+        }),
+      ),
+    }),
+  render: reactionDialogRender,
+  play: async ({ canvasElement }) => {
+    await waitForLongContent(canvasElement);
+    // 既定の幅（1200px）は 2 列（lg）。外側の器は overflow: hidden で、列だけがスクロールする。
+    // 器がはみ出すと、フォーカスの移動や scrollIntoView で 2 列がまとめて上へずれる
+    const outer = canvasElement.querySelector<HTMLElement>('[data-task-detail-hub] > div')!;
+    await expect(getComputedStyle(outer).overflowY).toBe('hidden');
+    await expect(outer.scrollHeight).toBe(outer.clientHeight);
+    const dialog = canvasElement.querySelector('dialog')!;
+    await expect(dialog.scrollHeight).toBe(dialog.clientHeight);
+  },
+};
+
+/** 同じ確かめを 1 列（lg 未満）の幅で行う。外側の器がスクロールし、absolute の要素を収める */
+export const DialogScrollsOnlyInsideColumnsWithLongContentNarrow: Story = {
+  ...DialogScrollsOnlyInsideColumnsWithLongContent,
+  name: 'Dialog 自体はスクロールしない（長い本文と履歴・1 列）',
+  parameters: {
+    viewport: {
+      options: { narrow390: { name: '390', styles: { width: '390px', height: '844px' } } },
+    },
+  },
+  globals: { viewport: { value: 'narrow390', isRotated: false } },
+  play: async ({ canvasElement }) => {
+    await waitForLongContent(canvasElement);
+    const outer = canvasElement.querySelector<HTMLElement>('[data-task-detail-hub] > div')!;
+    await expect(getComputedStyle(outer).overflowY).toBe('auto');
+    const dialog = canvasElement.querySelector('dialog')!;
+    await expect(dialog.scrollHeight).toBe(dialog.clientHeight);
+  },
+};
+
 /**
  * ピッカーと一覧はタスク詳細の Dialog（`<dialog showModal>`）の中でも、自分だけを閉じる。
  * play の keydown は合成イベントで Chromium の cancel を起こさないので、Dialog を止めている
