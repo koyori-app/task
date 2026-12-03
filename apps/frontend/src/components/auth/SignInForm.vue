@@ -77,6 +77,8 @@ const form = useForm({
       const err = e as { response?: { status?: number }; error?: { message?: string } };
       if (err.response?.status === 403 && err.error?.message === 'email-not-verified') {
         unverifiedEmail.value = value.email;
+      } else if (err.response?.status === 429) {
+        submitError.value = '試行回数が上限に達しました。しばらくしてから再度お試しください。';
       } else {
         submitError.value = 'メールアドレスまたはパスワードが正しくありません。';
       }
