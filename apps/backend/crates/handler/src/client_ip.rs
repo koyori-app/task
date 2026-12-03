@@ -17,13 +17,15 @@ pub fn resolve_client_ip(headers: &HeaderMap, peer: Option<IpAddr>, hops: u8) ->
     let ip = if hops == 0 {
         peer?
     } else {
-        // 読めない行も 1 要素として数え、段数をずらさない
-        let entries: Vec<&str> = headers
+        // バイト列のまま割り、左の要素の非 ASCII が右の要素や段数を崩さないようにする
+        let entries: Vec<&[u8]> = headers
             .get_all("x-forwarded-for")
             .iter()
-            .flat_map(|v| v.to_str().unwrap_or("").split(','))
+            .flat_map(|v| v.as_bytes().split(|&b| b == b','))
             .collect();
-        let raw = entries.iter().rev().nth(usize::from(hops) - 1)?.trim();
+        let raw = std::str::from_utf8(entries.iter().rev().nth(usize::from(hops) - 1)?)
+            .ok()?
+            .trim();
         raw.parse::<IpAddr>()
             .or_else(|_| raw.parse::<SocketAddr>().map(|s| s.ip()))
             .ok()?
@@ -140,6 +142,26 @@ mod tests {
             resolve_client_ip(&HeaderMap::new(), Some(ip("::ffff:1.2.3.4")), 0),
             Some(ip("1.2.3.4"))
         );
+    }
+
+    #[test]
+    fn non_ascii_element_does_not_hide_others() {
+        let raw = |b: &[u8]| HeaderValue::from_bytes(b).unwrap();
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", raw(b"\x80, 203.0.113.42"));
+        assert_eq!(resolve_client_ip(&h, None, 1), Some(ip("203.0.113.42")));
+
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", raw(b"1.2.3.4, \x80"));
+        assert_eq!(resolve_client_ip(&h, None, 1), None);
+
+        // 複数行でも要素数は変わらず、選んだ位置より左の値を拾わない
+        let mut h = HeaderMap::new();
+        h.append("x-forwarded-for", raw(b"1.1.1.1"));
+        h.append("x-forwarded-for", raw(b"x\x80, 2.2.2.2"));
+        h.append("x-forwarded-for", raw(b"3.3.3.3"));
+        assert_eq!(resolve_client_ip(&h, None, 2), Some(ip("2.2.2.2")));
+        assert_eq!(resolve_client_ip(&h, None, 3), None);
     }
 
     #[test]

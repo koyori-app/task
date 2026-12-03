@@ -97,7 +97,9 @@ services:
       # 外部 Webhook の loopback 宛てを許す。開発・テスト用で、本番では false のままにする
       WEBHOOK_ALLOW_LOOPBACK: ${WEBHOOK_ALLOW_LOOPBACK:-false}
       # X-Forwarded-For に接続元を足すプロキシの段数。監査ログとレート制限の接続元を右からこの番目で決める。
-      # Traefik の 1 段（frontend は足さない）。手前に CDN を置いたら 2。実際より大きくすると偽装できる
+      # Traefik の 1 段（frontend は足さない）。実際より大きくすると偽装できる。
+      # 手前に CDN を置いて 2 にするのは、Traefik へ CDN を通らずに届く経路を閉じたときだけ
+      # （閉じないと、その経路ではクライアントが書いた値を接続元として信用する）
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
       # MCP の OAuth で受けるクライアントの client_id（カンマ区切り）。空なら既定の 4 つ
       # （claude.ai・Claude Code・ChatGPT・Codex）。* で任意、none で全部拒否
