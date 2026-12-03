@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
-import { defineComponent, h } from 'vue';
+import { defineComponent, h, nextTick } from 'vue';
 
 const { put } = vi.hoisted(() => ({ put: vi.fn() }));
 vi.mock('@/lib/api-vue-query', () => ({ fetchClient: { PUT: put } }));
@@ -141,23 +141,34 @@ describe('CalendarTimeline', () => {
   });
 
   it('山にキーボードでフォーカスすると内訳を出す', async () => {
-    const wrapper = mountTimeline([
-      task({
-        planned_start_on: '2026-10-14',
-        soft_deadline: '2026-10-14T00:00:00Z',
-        estimated_minutes: 420,
-        title: '設計レビュー',
-      }),
-    ]);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const wrapper = mountTimeline(
+      [
+        task({
+          planned_start_on: '2026-10-14',
+          soft_deadline: '2026-10-14T00:00:00Z',
+          estimated_minutes: 420,
+          title: '設計レビュー',
+        }),
+      ],
+      undefined,
+      undefined,
+      host,
+    );
     const load = wrapper.get(`[data-member-row="${ALICE.id}"] [data-load-date="2026-10-14"]`);
     expect(load.attributes('tabindex')).toBe('0');
     const tooltip = wrapper.get(`[id="${load.attributes('aria-describedby')}"]`);
     expect(tooltip.attributes('role')).toBe('tooltip');
     expect(tooltip.attributes('hidden')).toBeDefined();
-    await load.trigger('focusin');
+    // Tooltip はキーボードのフォーカス（直前の操作がキーで、:focus-visible が付く）でだけ出る
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
+    (load.element as HTMLElement).focus();
+    await nextTick();
     expect(tooltip.attributes('hidden')).toBeUndefined();
     expect(tooltip.text()).toBe('2026-10-14 の残り 7h（上限 6h を超過）\nENG-1 設計レビュー 7h');
     wrapper.unmount();
+    host.remove();
   });
 
   it('上限以内の日は警告色の棒を出さず、高さは上限に対する比率にする', () => {
