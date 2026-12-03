@@ -23,11 +23,33 @@ pub const USER_MAX: i64 = 5;
 
 const KEY_PREFIX: &str = "pw_attempts:";
 
-/// 鍵があるときだけ 1 戻す。鍵が無いときに `DECR` すると TTL の無い負の鍵が残る。
+/// KEYS[i] の数が ARGV[i] の上限に 1 つでも達していれば、どれも増やさず 0 を返す。
+/// 全部が上限未満のときだけ全部を 1 増やして 1 を返す。拒否した試行で、もう一方の鍵の残りを減らさない。
+/// 最後の ARGV は窓（秒）。
+static RESERVE_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r#"
+        local window = ARGV[#KEYS + 1]
+        for i, key in ipairs(KEYS) do
+            if tonumber(redis.call('GET', key) or '0') >= tonumber(ARGV[i]) then
+                return 0
+            end
+        end
+        for _, key in ipairs(KEYS) do
+            redis.call('INCR', key)
+            redis.call('EXPIRE', key, window, 'NX')
+        end
+        return 1
+        "#,
+    )
+});
+
+/// 数が正のときだけ 1 戻す。鍵が無い・0 以下のときに `DECR` すると負の数が残る
+/// （窓が切り替わった後の払い戻しで起きる）。
 static REFUND_SCRIPT: LazyLock<Script> = LazyLock::new(|| {
     Script::new(
         r#"
-        if redis.call('EXISTS', KEYS[1]) == 1 then
+        if tonumber(redis.call('GET', KEYS[1]) or '0') > 0 then
             redis.call('DECR', KEYS[1])
         end
         return 0
@@ -51,7 +73,8 @@ fn redis_err(what: &str, e: impl std::fmt::Display) -> AuthError {
     AuthError::Internal(anyhow::anyhow!("redis {what}: {e}"))
 }
 
-/// ログインの試行を、メールと接続元の両方に 1 回分予約する。どちらかが上限を超えたら 429。
+/// ログインの試行を、メールと接続元の両方に 1 回分予約する。どちらかが上限に達していたら、
+/// どちらも数えずに 429。
 /// 利用者の検索より前に呼ぶので、429 はメールの登録の有無で変わらない。
 pub async fn reserve_login_attempt(
     redis: &RedisConnection,
@@ -65,24 +88,16 @@ pub async fn reserve_login_attempt(
         .acquire()
         .await
         .map_err(|e| redis_err("acquire", e))?;
-    let (email_count, _, client_count, _): (i64, i64, i64, i64) = redis::pipe()
-        .atomic()
-        .cmd("INCR")
-        .arg(&email_key)
-        .cmd("EXPIRE")
-        .arg(&email_key)
+    let reserved: i64 = RESERVE_SCRIPT
+        .key(&email_key)
+        .key(&client_key)
+        .arg(LOGIN_EMAIL_MAX)
+        .arg(LOGIN_CLIENT_MAX)
         .arg(WINDOW_SECS)
-        .arg("NX")
-        .cmd("INCR")
-        .arg(&client_key)
-        .cmd("EXPIRE")
-        .arg(&client_key)
-        .arg(WINDOW_SECS)
-        .arg("NX")
-        .query_async(&mut conn)
+        .invoke_async(&mut conn)
         .await
         .map_err(|e| redis_err("login attempt reserve", e))?;
-    if email_count > LOGIN_EMAIL_MAX || client_count > LOGIN_CLIENT_MAX {
+    if reserved == 0 {
         return Err(AuthError::TooManyRequests);
     }
     Ok(())
@@ -124,18 +139,14 @@ pub async fn reserve_password_check(
         .acquire()
         .await
         .map_err(|e| redis_err("acquire", e))?;
-    let (count, _): (i64, i64) = redis::pipe()
-        .atomic()
-        .cmd("INCR")
-        .arg(&key)
-        .cmd("EXPIRE")
-        .arg(&key)
+    let reserved: i64 = RESERVE_SCRIPT
+        .key(&key)
+        .arg(USER_MAX)
         .arg(WINDOW_SECS)
-        .arg("NX")
-        .query_async(&mut conn)
+        .invoke_async(&mut conn)
         .await
         .map_err(|e| redis_err("password check reserve", e))?;
-    if count > USER_MAX {
+    if reserved == 0 {
         return Err(AuthError::TooManyRequests);
     }
     Ok(())

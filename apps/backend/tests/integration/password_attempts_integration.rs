@@ -8,7 +8,9 @@ use axum::http::StatusCode;
 use entity::users;
 use reqwest::Client;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
-use service::password_attempts::{LOGIN_CLIENT_MAX, LOGIN_EMAIL_MAX, USER_MAX, login_email_key};
+use service::password_attempts::{
+    LOGIN_CLIENT_MAX, LOGIN_EMAIL_MAX, USER_MAX, login_client_key, login_email_key,
+};
 use uuid::Uuid;
 
 const WRONG: &str = "WrongPassword123!";
@@ -337,6 +339,95 @@ async fn reauth_without_password_is_not_counted() {
         let body = res.text().await.expect("body");
         assert!(body.contains("password-not-set"), "attempt {i}: {body}");
     }
+
+    app.cleanup_user(user.id).await;
+}
+
+#[tokio::test]
+async fn locked_email_does_not_consume_client_budget() {
+    let app = TestApp::new().await;
+    let client = Client::new();
+    let victim = format!("victim-{}@example.com", Uuid::new_v4());
+    let ip = unique_ip();
+
+    for _ in 0..LOGIN_EMAIL_MAX {
+        login(&client, &app.base_url, &unique_ip(), &victim, WRONG).await;
+    }
+    // メールの上限で止められた試行は、接続元の数を減らさない
+    for i in 0..LOGIN_CLIENT_MAX {
+        assert_too_many(
+            login_res(&client, &app.base_url, &ip, &victim, WRONG).await,
+            &format!("locked email attempt {i}"),
+        )
+        .await;
+    }
+    let other = format!("other-{}@example.com", Uuid::new_v4());
+    let status = login(&client, &app.base_url, &ip, &other, WRONG).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "client budget is intact");
+}
+
+#[tokio::test]
+async fn locked_client_does_not_consume_email_budget() {
+    let app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    let client = Client::new();
+    let ip = unique_ip();
+
+    for i in 0..LOGIN_CLIENT_MAX {
+        let email = format!("spray-{i}-{}@example.com", Uuid::new_v4());
+        login(&client, &app.base_url, &ip, &email, WRONG).await;
+    }
+    // 接続元の上限で止められた試行は、被害者のメールの数を増やさない
+    for i in 0..LOGIN_EMAIL_MAX {
+        assert_too_many(
+            login_res(&client, &app.base_url, &ip, &user.email, WRONG).await,
+            &format!("locked client attempt {i}"),
+        )
+        .await;
+    }
+    let status = login(
+        &client,
+        &app.base_url,
+        &unique_ip(),
+        &user.email,
+        &user.password,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "victim can still log in");
+
+    app.cleanup_user(user.id).await;
+}
+
+#[tokio::test]
+async fn refund_does_not_go_negative() {
+    let app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    let client = Client::new();
+    let ip = unique_ip();
+    let key = login_client_key(&ip);
+
+    // 窓が切り替わり、他の要求の成功で 0 まで戻された新しい窓の鍵を真似る
+    let mut conn = app
+        .state
+        .redis_client
+        .conn
+        .acquire()
+        .await
+        .expect("redis acquire");
+    let _: () = redis::cmd("SET")
+        .arg(&key)
+        .arg(-1)
+        .arg("EX")
+        .arg(900)
+        .query_async(&mut conn)
+        .await
+        .expect("redis set");
+    drop(conn);
+
+    let status = login(&client, &app.base_url, &ip, &user.email, &user.password).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "correct login");
+    let count: i64 = redis_query(&app, "GET", &key).await;
+    assert_eq!(count, 0, "refund must not push the count below zero");
 
     app.cleanup_user(user.id).await;
 }
