@@ -224,11 +224,21 @@ describe('TwoFactor 初期判定', () => {
     expect(calls.some((c) => c.key.includes('/2fa/'))).toBe(false);
   });
 
-  it('未ログイン（401）なら再サインインを案内する', async () => {
-    stubApi({ 'GET /v1/auth/me': () => json({ message: 'unauthorized' }, 401) });
+  it('未ログイン（401）なら再サインインを案内し、ログアウトせずにサインインへ戻す', async () => {
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    const calls = stubApi({ 'GET /v1/auth/me': () => json({ message: 'unauthorized' }, 401) });
     const wrapper = await mountPage();
 
     expect(wrapper.text()).toContain('セッションの有効期限が切れました');
+    // 別のタブで入り直したセッションを、古いタブのボタンで消さない
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text() === 'サインインへ')!
+      .trigger('click');
+    await flushPromises();
+
+    expect(calls.some((c) => c.key === 'POST /v1/auth/logout')).toBe(false);
+    expect(assignSpy).toHaveBeenCalledWith('/signin');
   });
 });
 
@@ -289,6 +299,49 @@ describe('TwoFactor セットアップ（未設定・強制）', () => {
     const reopened = await mountPage();
     expect(reopened.text()).not.toContain('AAAA-BBBB-CCCC');
     expect(reopened.find('[data-testid="recovery-codes"]').exists()).toBe(false);
+  });
+
+  it('初回コードの送信中はキャンセルできず、発行されたリカバリーコードを見せる', async () => {
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    let respond!: (r: Response) => void;
+    const calls = stubApi({
+      ...setupNeeded,
+      'POST /v1/auth/2fa/totp/verify-setup': () => new Promise((r) => (respond = r)),
+      'POST /v1/auth/logout': () => new Response(null, { status: 204 }),
+    });
+    const wrapper = await mountPage();
+
+    await submitCode(wrapper, '123456');
+    const cancel = wrapper.findAll('button').find((b) => b.text().includes('キャンセル'))!;
+    expect(cancel.attributes('disabled')).toBeDefined();
+    await cancel.trigger('click');
+    respond(json({ recovery_codes: CODES }));
+    await flushPromises();
+
+    expect(calls.some((c) => c.key === 'POST /v1/auth/logout')).toBe(false);
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="recovery-codes"]').text()).toContain('AAAA-BBBB-CCCC');
+  });
+
+  it('キャンセルのログアウト中は初回コードを送らない', async () => {
+    vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    let respond!: (r: Response) => void;
+    const calls = stubApi({
+      ...setupNeeded,
+      'POST /v1/auth/logout': () => new Promise((r) => (respond = r)),
+      'POST /v1/auth/2fa/totp/verify-setup': () => json({ recovery_codes: CODES }),
+    });
+    const wrapper = await mountPage();
+
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('キャンセル'))!
+      .trigger('click');
+    await submitCode(wrapper, '123456');
+    respond(new Response(null, { status: 204 }));
+    await flushPromises();
+
+    expect(calls.some((c) => c.key === 'POST /v1/auth/2fa/totp/verify-setup')).toBe(false);
   });
 
   it('初回コードが違えば理由を出し、リカバリーコードは出さない', async () => {

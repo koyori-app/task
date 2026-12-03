@@ -31,6 +31,8 @@ const setupData = ref<{ otpauth_uri: string; qr_code_png: string } | null>(null)
 const recoveryCodes = ref<string[]>([]);
 const submitError = ref<string | null>(null);
 const locked = ref(false);
+// 送信からその後の遷移までと、キャンセルからサインインへ戻るまでは、互いに受け付けない
+const busy = ref(false);
 // 429 後に送信を止める時間。制限そのものは backend（900 秒）が守るので、画面は連打を防ぐだけ
 const LOCK_MS = 30_000;
 let lockTimer: ReturnType<typeof setTimeout> | undefined;
@@ -123,10 +125,13 @@ async function init() {
 onMounted(init);
 
 async function onVerify(input: { code: string } | { recovery_code: string }) {
+  if (busy.value) return;
+  busy.value = true;
   submitError.value = null;
   try {
     await verifyMutation.mutateAsync({ body: input });
   } catch (e) {
+    busy.value = false;
     if (handleCodeFailure(e) === 'recheck') await init();
     return;
   }
@@ -134,6 +139,8 @@ async function onVerify(input: { code: string } | { recovery_code: string }) {
 }
 
 async function onSetupSubmit(code: string) {
+  if (busy.value) return;
+  busy.value = true;
   submitError.value = null;
   try {
     const result = await verifySetupMutation.mutateAsync({ body: { code } });
@@ -142,6 +149,8 @@ async function onSetupSubmit(code: string) {
     phase.value = 'recovery';
   } catch (e) {
     if (handleCodeFailure(e) === 'recheck') await init();
+  } finally {
+    busy.value = false;
   }
 }
 
@@ -150,8 +159,15 @@ async function onSetupSubmit(code: string) {
  * キャンセルはリカバリーコードの表示中（完全認証の後）には出ない。ログアウトに失敗しても戻す。
  */
 async function cancel() {
+  if (busy.value) return;
+  busy.value = true;
   recoveryCodes.value = [];
   await fetchClient.POST('/v1/auth/logout').catch(() => undefined);
+  window.location.assign('/signin');
+}
+
+/** 期限切れの画面から戻る。別のタブで入り直したセッションを消さないよう、ログアウトはしない。 */
+function toSignin() {
   window.location.assign('/signin');
 }
 </script>
@@ -169,7 +185,7 @@ async function cancel() {
         </p>
         <TwoFactorVerifyForm
           v-else-if="phase === 'verify'"
-          :pending="verifyMutation.isPending.value"
+          :pending="busy"
           :error="submitError"
           :locked="locked"
           @submit="onVerify"
@@ -178,7 +194,7 @@ async function cancel() {
           v-else-if="phase === 'setup' && setupData"
           :otpauth-uri="setupData.otpauth_uri"
           :qr-code-png="setupData.qr_code_png"
-          :pending="verifySetupMutation.isPending.value"
+          :pending="busy"
           :error="submitError"
           :locked="locked"
           @submit="onSetupSubmit"
@@ -191,7 +207,7 @@ async function cancel() {
         <div v-else-if="phase === 'expired'" class="flex flex-col gap-4 text-center">
           <h1 class="text-xl font-bold">セッションの有効期限が切れました</h1>
           <p class="text-muted-foreground text-sm">もう一度サインインしてください。</p>
-          <Button class="w-full" label="サインインへ" @click="cancel" />
+          <Button class="w-full" label="サインインへ" @click="toSignin" />
         </div>
         <div v-else class="flex flex-col gap-4 text-center">
           <h1 class="text-xl font-bold">2 段階認証を開始できません</h1>
@@ -203,6 +219,7 @@ async function cancel() {
         <button
           v-if="phase === 'verify' || phase === 'setup' || phase === 'error'"
           type="button"
+          :disabled="busy"
           class="text-muted-foreground text-center text-sm underline underline-offset-4"
           @click="cancel"
         >
