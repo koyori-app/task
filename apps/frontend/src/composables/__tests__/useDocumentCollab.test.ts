@@ -135,7 +135,9 @@ class FakeServer {
         this.updates.push(fromBase64(update));
         this.seq += 1;
         const seq = this.seq;
-        for (const source of [...this.sources]) source.emit('update', { seq, data: update });
+        for (const source of [...this.sources]) {
+          source.emit('update', { epoch: this.epoch, seq, data: update });
+        }
         return Response.json({ seq });
       }
       case 'awareness':
@@ -324,6 +326,35 @@ describe('createCollabSession', () => {
     expect(server.body).toBe('external\n');
   });
 
+  it('reset の後に届いた古い世代の更新は当てず、新しい世代の seq を取りこぼさない', async () => {
+    const a = open().session;
+    await a.start();
+    await connectLast();
+    const oldEpoch = server.epoch;
+    server.externalUpdate('external\n');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.epoch).not.toBe(oldEpoch);
+
+    const stale = new Y.Doc();
+    const paragraph = new Y.XmlElement('paragraph');
+    paragraph.insert(0, [new Y.XmlText('stale')]);
+    stale.getXmlFragment('default').push([paragraph]);
+    server.sources[0]!.emit('update', {
+      epoch: oldEpoch,
+      seq: 1,
+      data: toBase64(Y.encodeStateAsUpdate(stale)),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const b = open({ id: 'user-b' }).session;
+    await b.start();
+    await connectLast();
+    type(b, 'fresh');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(paragraphText(a)).toContain('fresh');
+    expect(paragraphText(a)).not.toContain('stale');
+  });
+
   it('409 で行の版が自分より高ければ outdated にして送るのをやめる', async () => {
     const { session } = open();
     await session.start();
@@ -369,7 +400,11 @@ describe('createCollabSession', () => {
     await session.start();
     await connectLast();
     const gets = server.routes('get').length;
-    server.sources[0]!.emit('update', { seq: 3, data: toBase64(new Uint8Array([0, 0])) });
+    server.sources[0]!.emit('update', {
+      epoch: server.epoch,
+      seq: 3,
+      data: toBase64(new Uint8Array([0, 0])),
+    });
     await vi.advanceTimersByTimeAsync(1000);
     expect(server.routes('get').length).toBe(gets + 1);
   });

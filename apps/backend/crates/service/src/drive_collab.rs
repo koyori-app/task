@@ -51,8 +51,8 @@ pub struct FlushMark {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CollabEvent {
-    /// 受け付けた更新（`data` は base64）
-    Update { seq: i64, data: String },
+    /// 受け付けた更新（`data` は base64）。受け手は `epoch` が手元と違えば当てない
+    Update { epoch: Uuid, seq: i64, data: String },
     /// awareness の更新（`data` は base64）。保存しない
     Awareness { data: String },
     /// 状態が消えた（外部の本文更新）。受け手は状態を取り直す
@@ -386,13 +386,15 @@ mod tests {
 
     #[test]
     fn collab_event_json_shape() {
+        let epoch = Uuid::nil();
         let update = CollabEvent::Update {
+            epoch,
             seq: 3,
             data: "AAE=".to_string(),
         };
         assert_eq!(
             serde_json::to_value(&update).unwrap(),
-            serde_json::json!({"kind": "update", "seq": 3, "data": "AAE="})
+            serde_json::json!({"kind": "update", "epoch": epoch, "seq": 3, "data": "AAE="})
         );
         assert_eq!(update.name(), "update");
         assert_eq!(

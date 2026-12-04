@@ -187,6 +187,7 @@ pub async fn post_collab_update(
     .await?;
     txn.commit().await?;
     let event = CollabEvent::Update {
+        epoch: payload.epoch,
         seq,
         data: payload.update,
     };

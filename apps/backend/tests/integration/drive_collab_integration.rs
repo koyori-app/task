@@ -536,6 +536,7 @@ async fn events_stream_updates_awareness_and_reset() {
     let ua = paragraph_update(&base, 2, "A");
     a.update_ok(&epoch, &ua).await;
     let event = next_event(&mut stream, &mut buf, "update").await;
+    assert_eq!(event["epoch"], epoch.as_str());
     assert_eq!(event["seq"], 1);
     assert_eq!(event["data"], b64(&ua));
 

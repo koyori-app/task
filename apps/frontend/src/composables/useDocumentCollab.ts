@@ -524,10 +524,20 @@ export function createCollabSession(options: CollabSessionOptions) {
     // 購読が成立する前の更新は届かないので、つなぐたびに状態を取り直す
     events.addEventListener('open', () => void resync());
     events.addEventListener('update', (event) => {
-      const { seq, data } = JSON.parse((event as MessageEvent<string>).data) as {
+      const {
+        epoch: eventEpoch,
+        seq,
+        data,
+      } = JSON.parse((event as MessageEvent<string>).data) as {
+        epoch: string;
         seq: number;
         data: string;
       };
+      // 別の世代の更新は当てない（reset の後に古い世代の発行が届き得る）。手元が古ければ取り直す
+      if (eventEpoch !== epoch) {
+        if (epoch !== null) void resync();
+        return;
+      }
       if (seq > contiguous && !ahead.has(seq)) {
         Y.applyUpdate(snapshot.doc, fromBase64(data), REMOTE);
       }
