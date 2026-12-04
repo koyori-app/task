@@ -26,6 +26,7 @@ import remarkParse from 'remark-parse';
 import remarkStringify, { type Options as StringifyOptions } from 'remark-stringify';
 import { unified } from 'unified';
 
+import { parseEmbed } from '@/lib/remark-kfm-embed/_parse';
 import { remarkGfm } from '@/lib/remark-gfm';
 import { MARKER_RE } from '@/lib/remark-koyori-alerts';
 import { ALERT_KINDS, type AlertKind, documentExtensions } from './schema';
@@ -100,6 +101,20 @@ function inline(nodes: PhrasingContent[], marks: Mark[]): JSONContent[] {
   return out;
 }
 
+/**
+ * 埋め込める URL だけの段落（素の URL と `<URL>`）を埋め込みにする。`[URL](URL)` はリンクのまま。
+ * 描画の remark-kfm-embed と同じ判定にする
+ */
+function embed(node: Paragraph, source: string): JSONContent | null {
+  const [link] = node.children;
+  if (node.children.length !== 1 || link?.type !== 'link' || link.title) return null;
+  const [text] = link.children;
+  if (link.children.length !== 1 || text?.type !== 'text' || text.value !== link.url) return null;
+  const start = link.position?.start.offset;
+  if (start !== undefined && source[start] === '[') return null;
+  return parseEmbed(link.url) ? { type: 'embed', attrs: { url: link.url } } : null;
+}
+
 function paragraph(node: Paragraph): JSONContent {
   const content = inline(node.children, []);
   return content.length ? { type: 'paragraph', content } : { type: 'paragraph' };
@@ -142,7 +157,10 @@ function alertBody(node: Blockquote): (BlockContent | DefinitionContent)[] {
 }
 
 function listItem(item: ListItem, source: string, task: boolean): JSONContent {
-  const content = item.children.map((child) => block(child, source));
+  // 項目の先頭の段落は埋め込みにしない（描画もリンクのまま。項目は段落で始まる）
+  const content = item.children.map((child, index) =>
+    index === 0 && child.type === 'paragraph' ? paragraph(child) : block(child, source),
+  );
   if (content[0]?.type !== 'paragraph') content.unshift({ type: 'paragraph' });
   return task
     ? { type: 'taskItem', attrs: { checked: item.checked === true }, content }
@@ -183,7 +201,7 @@ function table(node: Table): JSONContent {
 function block(node: RootContent, source: string): JSONContent {
   switch (node.type) {
     case 'paragraph':
-      return paragraph(node);
+      return embed(node, source) ?? paragraph(node);
     case 'heading':
       return {
         type: 'heading',
@@ -345,6 +363,18 @@ function textOf(node: JSONContent): string {
   return (node.content ?? []).map((child) => child.text ?? '').join('');
 }
 
+/**
+ * 埋め込める URL だけのリンクの段落は `[URL](URL)` で書く。`<URL>` で書くと埋め込みに読まれる
+ */
+function keepEmbeddableLink(children: PhrasingContent[]): PhrasingContent[] {
+  const [link] = children;
+  if (children.length !== 1 || link?.type !== 'link' || !parseEmbed(link.url)) return children;
+  const [text] = link.children;
+  if (link.children.length !== 1 || text?.type !== 'text' || text.value !== link.url)
+    return children;
+  return [{ ...link, type: 'resourceLink' } as unknown as PhrasingContent];
+}
+
 function toBlocks(nodes: JSONContent[] | undefined): RootContent[] {
   return (nodes ?? []).flatMap((node) => toBlock(node));
 }
@@ -370,7 +400,18 @@ function toBlock(node: JSONContent): RootContent[] {
     case 'paragraph': {
       const children = phrasing(withoutTrailingBreaks(node.content));
       // 空の段落は落とす
-      return children.length ? [{ type: 'paragraph', children }] : [];
+      if (!children.length) return [];
+      return [{ type: 'paragraph', children: keepEmbeddableLink(children) }];
+    }
+    case 'embed': {
+      const url = String(node.attrs?.url ?? '');
+      if (!url) return [];
+      return [
+        {
+          type: 'paragraph',
+          children: [{ type: 'link', url, children: [{ type: 'text', value: url }] }],
+        },
+      ];
     }
     case 'heading':
       return [
@@ -447,6 +488,20 @@ function toBlock(node: JSONContent): RootContent[] {
   }
 }
 
+type Handlers = NonNullable<StringifyOptions['handlers']>;
+type LinkHandle = NonNullable<Handlers['link']>;
+
+/** keepEmbeddableLink の印。この link だけ autolink にせず `[URL](URL)` で書く */
+const resourceLink: LinkHandle = (node, parent, state, info) => {
+  const previous = state.options.resourceLink;
+  state.options.resourceLink = true;
+  try {
+    return state.handle({ ...node, type: 'link' }, parent, state, info);
+  } finally {
+    state.options.resourceLink = previous;
+  }
+};
+
 export function docToMarkdown(doc: JSONContent): string {
   const root: Root = { type: 'root', children: toBlocks(doc.content) };
   const out = unified()
@@ -458,6 +513,7 @@ export function docToMarkdown(doc: JSONContent): string {
       rule: '-',
       fences: true,
       handlers: {
+        ...({ resourceLink } as Handlers),
         // 語の中の `_` は強調にならないので escape しない（`snake_case` をそのまま出す）
         text: (node, _parent, state, info) =>
           state.safe(node.value, info).replace(INTRAWORD_ESCAPED_UNDERSCORE, '_'),

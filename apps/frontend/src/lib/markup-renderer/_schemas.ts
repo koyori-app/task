@@ -15,6 +15,7 @@ import { kfmLinkFaviconSanitizeSchema } from '@/lib/rehype-kfm-link-favicon/sche
 import { starryNightSanitizeSchema } from '@/lib/rehype-starry-night/schema';
 import { gfmSanitizeSchema } from '@/lib/remark-gfm';
 import { kfmMermaidSanitizeSchema } from '@/lib/remark-kfm-mermaid';
+import { kfmEmbedSanitizeSchema } from '@/lib/remark-kfm-embed';
 import { kfmPermalinkSanitizeSchema } from '@/lib/remark-kfm-permalink';
 import { kfmMentionSanitizeSchema } from '@/lib/remark-kfm-mention';
 import { kfmTaskRefSanitizeSchema } from '@/lib/remark-kfm-task-ref';
@@ -29,6 +30,7 @@ export const kfmSanitizeSchemas: readonly SanitizeSchema[] = [
   kfmCodeSanitizeSchema,
   kfmMermaidSanitizeSchema,
   kfmPermalinkSanitizeSchema,
+  kfmEmbedSanitizeSchema,
   kfmTaskRefSanitizeSchema,
   kfmMentionSanitizeSchema,
   kfmLinkFaviconSanitizeSchema,

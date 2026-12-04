@@ -20,7 +20,7 @@ import {
 import { TableCell, TableHeader, TableKit } from '@tiptap/extension-table';
 import { StarterKit } from '@tiptap/starter-kit';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const ALERT_KINDS = ['note', 'tip', 'important', 'warning', 'caution'] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
@@ -44,6 +44,36 @@ const CodeBlockTitle = Extension.create({
   addGlobalAttributes: () => [
     { types: ['codeBlock'], attributes: { title: { default: null, rendered: false } } },
   ],
+});
+
+/**
+ * 埋め込み（YouTube・X など。URL だけの段落）。Markdown では `<URL>` だけの段落になる。
+ * 中身は URL だけで、iframe は描画（kfm-embed）が組む
+ */
+export const Embed = Node.create({
+  name: 'embed',
+  group: 'block',
+  atom: true,
+  draggable: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      url: {
+        default: '',
+        parseHTML: (element) => element.getAttribute('data-url') ?? '',
+        renderHTML: (attributes) => ({ 'data-url': attributes.url }),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'div[data-embed]' }];
+  },
+
+  renderHTML({ HTMLAttributes, node }) {
+    return ['div', mergeAttributes(HTMLAttributes, { 'data-embed': '' }), String(node.attrs.url)];
+  },
 });
 
 /** GitHub のアラート（`> [!NOTE]`）。見た目は KFM と同じ class */
@@ -106,7 +136,9 @@ export const RawBlock = Node.create({
 });
 
 /** エディタが NodeView つきのものに差し替えるノード（名前と属性は同じにする） */
-export type NodeOverrides = Partial<Record<'codeBlock' | 'image' | 'rawBlock', AnyExtension>>;
+export type NodeOverrides = Partial<
+  Record<'codeBlock' | 'image' | 'rawBlock' | 'embed', AnyExtension>
+>;
 
 export function documentExtensions(overrides: NodeOverrides = {}): Extensions {
   return [
@@ -145,6 +177,7 @@ export function documentExtensions(overrides: NodeOverrides = {}): Extensions {
     overrides.image ?? Image.configure({ inline: true }),
     KfmAlert,
     overrides.rawBlock ?? RawBlock,
+    overrides.embed ?? Embed,
     ...(overrides.codeBlock ? [overrides.codeBlock] : []),
     CodeBlockTitle,
   ];

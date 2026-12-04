@@ -60,6 +60,14 @@ import {
 import { shouldUploadPaste, uploadedFileLink } from '@/lib/paste-upload-extension';
 import { KFM_CONTENT_CLASS } from '@/lib/remark-gfm/content-class';
 import DocumentSlashMenu from './DocumentSlashMenu.vue';
+import {
+  applyEmbedChoice,
+  EMBED_CHOICES,
+  EmbedPaste,
+  type EmbedChoice,
+  type EmbedPasteState,
+} from '@/lib/documents/editor/embed-paste';
+import type { EditorView } from '@tiptap/pm/view';
 
 const OUTLINE_DELAY_MS = 300;
 
@@ -154,6 +162,35 @@ const SlashCommand = Extension.create({
   },
 });
 
+// ---- 埋め込める URL を貼ったときのメニュー ----
+type EmbedMenu = {
+  items: { id: EmbedChoice; label: string }[];
+  selected: number;
+  clientRect: () => DOMRect | null;
+};
+const embedMenu = shallowRef<EmbedMenu | null>(null);
+function onEmbedPaste(state: EmbedPasteState | null, view: EditorView) {
+  if (!state) {
+    embedMenu.value = null;
+    return;
+  }
+  const labels: Record<EmbedChoice, string> = {
+    embed: `${state.label} を埋め込む`,
+    link: 'リンクのまま',
+  };
+  embedMenu.value = {
+    items: EMBED_CHOICES.map((id) => ({ id, label: labels[id] })),
+    selected: state.selected,
+    clientRect: () => {
+      if (view.isDestroyed) return null;
+      const { left, top, bottom } = view.coordsAtPos(
+        Math.min(state.to, view.state.doc.content.size),
+      );
+      return new DOMRect(left, top, 0, bottom - top);
+    },
+  };
+}
+
 // ---- ファイルの添付 ----
 const fileInput = useTemplateRef<HTMLInputElement>('fileInput');
 const uploading = ref(0);
@@ -227,6 +264,7 @@ const editor = useEditor({
     RemotePointers.configure({ awareness }),
     TaskRefDecorations.configure({ tenant: props.tenant, tasks: () => props.tasks }),
     SlashCommand,
+    EmbedPaste.configure({ onChange: onEmbedPaste }),
   ],
   editorProps: {
     attributes: {
@@ -588,6 +626,15 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
       @select="slash.command($event)"
     />
 
+    <DocumentSlashMenu
+      v-if="embedMenu && editor"
+      :items="embedMenu.items"
+      :selected="embedMenu.selected"
+      :client-rect="embedMenu.clientRect"
+      label="貼り付けた URL の出し方"
+      @select="applyEmbedChoice(editor.view, $event.id)"
+    />
+
     <input ref="fileInput" type="file" multiple hidden @change="onFileInput" />
   </div>
 </template>
@@ -626,6 +673,16 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
 
 .doc-editor__content a.doc-task-ref {
   cursor: pointer;
+}
+
+.doc-embed {
+  margin: 0.5rem 0;
+  border-radius: 0.375rem;
+}
+
+.doc-embed.ProseMirror-selectednode {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
 
 .doc-task-ref-proxy {

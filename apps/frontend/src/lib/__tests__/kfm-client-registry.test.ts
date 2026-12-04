@@ -34,10 +34,11 @@ describe('registerKfmCustomElements (🔴 client ガード)', () => {
     expect(second).toEqual({ skipped: false, defined: 0 });
   });
 
-  it('既定の登録タグは kfm-code / kfm-mermaid / kfm-media / kfm-permalink の 4 件', () => {
+  it('既定の登録タグは kfm-code / kfm-mermaid / kfm-media / kfm-permalink / kfm-embed の 5 件', () => {
     const result = registerKfmCustomElements();
-    expect(result).toEqual({ skipped: false, defined: 4 });
+    expect(result).toEqual({ skipped: false, defined: 5 });
     expect(customElements.get('kfm-permalink')).toBeTypeOf('function');
+    expect(customElements.get('kfm-embed')).toBeTypeOf('function');
     expect(customElements.get('kfm-code')).toBeTypeOf('function');
     expect(customElements.get('kfm-mermaid')).toBeTypeOf('function');
     expect(customElements.get('kfm-media')).toBeTypeOf('function');

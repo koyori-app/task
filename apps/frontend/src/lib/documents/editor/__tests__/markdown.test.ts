@@ -173,6 +173,50 @@ describe('markdownToDoc / docToMarkdown', () => {
     });
   });
 
+  describe('埋め込み', () => {
+    const URL = 'https://youtu.be/dQw4w9WgXcQ';
+
+    it.each([URL, `<${URL}>`])(
+      '埋め込める URL だけの段落（%s）は embed にし、<URL> で書く',
+      (md) => {
+        const doc = markdownToDoc(`${md}\n`);
+        expect(doc.content).toEqual([{ type: 'embed', attrs: { url: URL } }]);
+        expect(docToMarkdown(doc)).toBe(`<${URL}>\n`);
+      },
+    );
+
+    it('[URL](URL) はリンクのまま、書き戻しても [URL](URL) のまま（<URL> にすると埋め込みになる）', () => {
+      const markdown = `[${URL}](${URL})\n`;
+      expect(markdownToDoc(markdown).content![0]!.type).toBe('paragraph');
+      expect(roundTrip(markdown)).toBe(markdown);
+      // エディタでリンクにした段落も同じ形で書く
+      const doc = {
+        type: 'doc',
+        content: [
+          {
+            type: 'paragraph',
+            content: [{ type: 'text', text: URL, marks: [{ type: 'link', attrs: { href: URL } }] }],
+          },
+        ],
+      };
+      expect(docToMarkdown(doc)).toBe(markdown);
+    });
+
+    it('埋め込めない URL・文中の URL・リストの項目の先頭は今までどおり', () => {
+      expect(roundTrip('<https://example.com>\n')).toBe('<https://example.com>\n');
+      expect(markdownToDoc(`見て ${URL}\n`).content![0]!.type).toBe('paragraph');
+      const list = markdownToDoc(`- ${URL}\n`);
+      expect(list.content![0]!.content![0]!.content![0]!.type).toBe('paragraph');
+    });
+
+    it('描画と同じ判定にする', async () => {
+      for (const md of [URL, `<${URL}>`, `[${URL}](${URL})`, `- ${URL}`, `> ${URL}`]) {
+        const embedded = (await html(`${md}\n`)).includes('<kfm-embed>');
+        expect(JSON.stringify(markdownToDoc(`${md}\n`)).includes('"embed"'), md).toBe(embedded);
+      }
+    });
+  });
+
   it('空の本文は空の段落 1 つ', () => {
     expect(markdownToDoc('')).toEqual({ type: 'doc', content: [{ type: 'paragraph' }] });
     expect(docToMarkdown(markdownToDoc(''))).toBe('');

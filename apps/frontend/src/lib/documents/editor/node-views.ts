@@ -11,12 +11,13 @@ import { Decoration, DecorationSet, type NodeView, type ViewMutationRecord } fro
 import { common, createLowlight } from 'lowlight';
 import { driveContentProxyPath, driveMediaKind } from '@/lib/rehype-kfm-drive-url';
 import { KFM_MEDIA_TAG } from '@/lib/rehype-kfm-drive-url/_tag';
+import { KFM_EMBED_TAG } from '@/lib/remark-kfm-embed/_tag';
 import { KFM_MERMAID_TAG } from '@/lib/remark-kfm-mermaid/_tag';
 import { parseGithubPermalink } from '@/lib/remark-kfm-permalink/_parse';
 import { KFM_PERMALINK_TAG } from '@/lib/remark-kfm-permalink/_tag';
 import { deleteIndent, indent, newlineAndIndent, outdent } from './code-indent';
 import { codeTitle } from './markdown';
-import { RawBlock, documentExtensions } from './schema';
+import { Embed, RawBlock, documentExtensions } from './schema';
 
 export const RENDER_DELAY_MS = 500;
 
@@ -314,6 +315,32 @@ function rawBlockView(context: EditorContext) {
   });
 }
 
+/** 埋め込みは閲覧と同じ `kfm-embed`（中のリンクから iframe を組む）で出す */
+const EmbedView = Embed.extend({
+  addNodeView() {
+    return ({ node }): NodeView => {
+      const dom = document.createElement('div');
+      dom.className = 'doc-embed';
+      dom.contentEditable = 'false';
+      const element = document.createElement(KFM_EMBED_TAG);
+      const link = document.createElement('a');
+      const url = String(node.attrs.url);
+      link.href = url;
+      link.textContent = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      element.append(link);
+      dom.append(element);
+      return {
+        dom,
+        // URL が変わったら作り直す（iframe は最初の接続で組むため）
+        update: (next) => next.type === node.type && next.attrs.url === node.attrs.url,
+        ignoreMutation: () => true,
+      };
+    };
+  },
+});
+
 /** エディタと履歴の表示に渡す拡張。`documentExtensions()` と同じスキーマ */
 export function editorExtensions(context: EditorContext = {}): Extensions {
   return [
@@ -321,6 +348,7 @@ export function editorExtensions(context: EditorContext = {}): Extensions {
       codeBlock: MermaidCodeBlock,
       image: MediaImage,
       rawBlock: rawBlockView(context),
+      embed: EmbedView,
     }),
     PermalinkPreview,
   ];
