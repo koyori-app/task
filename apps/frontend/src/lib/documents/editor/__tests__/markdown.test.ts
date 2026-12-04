@@ -93,6 +93,32 @@ describe('markdownToDoc / docToMarkdown', () => {
     expect(docToMarkdown(doc)).toBe('a\n');
   });
 
+  it('段落と見出しの末尾の改行は落ちる（`\\` の字にならない）', () => {
+    const doc = {
+      type: 'doc',
+      content: [
+        {
+          type: 'heading',
+          attrs: { level: 2 },
+          content: [{ type: 'text', text: 'h' }, { type: 'hardBreak' }],
+        },
+        {
+          type: 'paragraph',
+          content: [
+            { type: 'text', text: 'foo' },
+            { type: 'hardBreak' },
+            { type: 'text', text: 'bar', marks: [{ type: 'bold' }] },
+            { type: 'hardBreak', marks: [{ type: 'bold' }] },
+          ],
+        },
+        { type: 'paragraph', content: [{ type: 'text', text: 'next' }] },
+      ],
+    };
+    const markdown = docToMarkdown(doc);
+    expect(markdown).toBe('## h\n\nfoo\\\n**bar**\n\nnext\n');
+    expect(docToMarkdown(markdownToDoc(markdown))).toBe(markdown);
+  });
+
   it('表のセルの中の改行は空白になる', () => {
     const doc = markdownToDoc('| a |\n|---|\n| b |\n');
     const cell = doc.content![0]!.content![1]!.content![0]!.content![0]!;

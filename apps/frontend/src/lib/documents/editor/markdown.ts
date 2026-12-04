@@ -347,10 +347,17 @@ function toListItems(node: JSONContent, spread: boolean): ListItem[] {
   }));
 }
 
+/** 末尾の改行は落とす。CommonMark では段落の最後の `\` が字になり、書き戻すたびに残る */
+function withoutTrailingBreaks(nodes: JSONContent[] = []): JSONContent[] {
+  let end = nodes.length;
+  while (end > 0 && nodes[end - 1]!.type === 'hardBreak') end -= 1;
+  return nodes.slice(0, end);
+}
+
 function toBlock(node: JSONContent): RootContent[] {
   switch (node.type) {
     case 'paragraph': {
-      const children = phrasing(node.content ?? []);
+      const children = phrasing(withoutTrailingBreaks(node.content));
       // 空の段落は落とす
       return children.length ? [{ type: 'paragraph', children }] : [];
     }
@@ -359,7 +366,7 @@ function toBlock(node: JSONContent): RootContent[] {
         {
           type: 'heading',
           depth: Number(node.attrs?.level ?? 1) as 1 | 2 | 3 | 4 | 5 | 6,
-          children: phrasing(node.content ?? []),
+          children: phrasing(withoutTrailingBreaks(node.content)),
         },
       ];
     case 'horizontalRule':
