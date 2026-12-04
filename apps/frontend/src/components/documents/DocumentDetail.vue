@@ -348,26 +348,34 @@ watch(
   { flush: 'post' },
 );
 
-// いま読んでいる見出し。画面の上端から少し下を越えた最後の見出しとする。本文の見出しの要素は
+// いま読んでいる見出し。画面の上端から少し下を越えた最後の見出しとする。下端までスクロールしたら、
+// 上端に届かない末尾の見出しもあるので、画面に入っている最後の見出しとする。本文の見出しの要素は
 // 目次の項目と同じ順に並ぶ（どちらも空の見出しを飛ばす）ので、添字で対応させる
 const activeOutline = ref(-1);
 let outlineFrame = 0;
+let scroller: Element | null = null;
 function updateActiveOutline() {
   outlineFrame = 0;
   const headings = Array.from(
     bodyElement.value?.querySelectorAll('h1, h2, h3, h4, h5, h6') ?? [],
   ).filter((heading) => heading.textContent?.trim());
+  const atBottom =
+    scroller !== null && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+  const limit = atBottom ? window.innerHeight : 96;
   let active = headings.length > 0 ? 0 : -1;
   for (const [index, heading] of headings.entries()) {
-    if (heading.getBoundingClientRect().top > 96) break;
+    if (heading.getBoundingClientRect().top > limit) break;
     active = index;
   }
   activeOutline.value = active;
 }
-function scheduleActiveOutline() {
+function scheduleActiveOutline(event?: Event) {
+  const target = event?.target;
+  if (target instanceof Element) scroller = target;
+  else if (target === document) scroller = document.scrollingElement;
   outlineFrame ||= requestAnimationFrame(updateActiveOutline);
 }
-watch(outline, () => void nextTick(scheduleActiveOutline));
+watch(outline, () => void nextTick(() => scheduleActiveOutline()));
 onMounted(() =>
   window.addEventListener('scroll', scheduleActiveOutline, { capture: true, passive: true }),
 );
