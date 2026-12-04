@@ -81,8 +81,8 @@ importers:
         specifier: 'catalog:'
         version: 1.2.5
       '@lucide/vue':
-        specifier: 1.78.0
-        version: 1.78.0(vue@3.5.45(typescript@6.0.3))
+        specifier: 1.87.0
+        version: 1.87.0(vue@3.5.45(typescript@6.0.3))
       '@phosphor-icons/vue':
         specifier: 2.2.1
         version: 2.2.1(vue@3.5.45(typescript@6.0.3))
@@ -1402,8 +1402,8 @@ packages:
   '@lezer/markdown@1.7.2':
     resolution: {integrity: sha512-iTkYvoVcKt3WkeL7qUDyXHONZEwLio4wj8KTNi2dnjQEXBZKMV63BpQrPqfsM+OkvuRbiSTAcycYAsQzLhRNoQ==}
 
-  '@lucide/vue@1.78.0':
-    resolution: {integrity: sha512-yIh9Fv8cuPRuUmo6fTBlhWfUdl8v9IEnV9Fge29d79WEpbWOMu5XfcwAveLfjFe47HfAfNcJF10sXAzwaZfWRg==}
+  '@lucide/vue@1.87.0':
+    resolution: {integrity: sha512-eQZMGUzcm7fZE3Mto3t9q/pMA5/kYK1xF87SGXm6Po/RlY6FowyhrWN3kav/0V/jERe7dhARrXxHkQhCwRJkAQ==}
     peerDependencies:
       vue: '>=3.0.1'
 
@@ -9324,7 +9324,7 @@ snapshots:
       '@lezer/common': 1.5.2
       '@lezer/highlight': 1.2.5
 
-  '@lucide/vue@1.78.0(vue@3.5.45(typescript@6.0.3))':
+  '@lucide/vue@1.87.0(vue@3.5.45(typescript@6.0.3))':
     dependencies:
       vue: 3.5.45(typescript@6.0.3)
 
