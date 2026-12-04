@@ -7,7 +7,7 @@
  * ノードを足す・属性を変えるときは `SCHEMA_VERSION` を上げる。y-tiptap は知らないノードを
  * Y の文書から消すので、サーバーは版の低いクライアントの更新を 409 で断る。
  */
-import { type Extensions, Node, mergeAttributes } from '@tiptap/core';
+import { type AnyExtension, type Extensions, Node, mergeAttributes } from '@tiptap/core';
 import { Image } from '@tiptap/extension-image';
 import {
   BulletList,
@@ -97,9 +97,13 @@ export const RawBlock = Node.create({
   },
 });
 
-export function documentExtensions(): Extensions {
+/** エディタが NodeView つきのものに差し替えるノード（名前と属性は同じにする） */
+export type NodeOverrides = Partial<Record<'codeBlock' | 'image' | 'rawBlock', AnyExtension>>;
+
+export function documentExtensions(overrides: NodeOverrides = {}): Extensions {
   return [
     StarterKit.configure({
+      ...(overrides.codeBlock ? { codeBlock: false } : {}),
       undoRedo: false,
       underline: false,
       bulletList: false,
@@ -130,8 +134,9 @@ export function documentExtensions(): Extensions {
     }),
     TableCell.extend({ content: 'paragraph' }),
     TableHeader.extend({ content: 'paragraph' }),
-    Image.configure({ inline: true }),
+    overrides.image ?? Image.configure({ inline: true }),
     KfmAlert,
-    RawBlock,
+    overrides.rawBlock ?? RawBlock,
+    ...(overrides.codeBlock ? [overrides.codeBlock] : []),
   ];
 }

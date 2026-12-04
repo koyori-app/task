@@ -1,0 +1,239 @@
+/**
+ * 編集中の描画（NodeView と装飾）。スキーマは schema.ts と同じで、見た目だけを足す。
+ * Vue を使わず DOM で組む。カスタム要素は `_client-registry.ts` が登録したものを使う。
+ */
+import { type Extensions, Extension } from '@tiptap/core';
+import { CodeBlockLowlight } from '@tiptap/extension-code-block-lowlight';
+import { Image } from '@tiptap/extension-image';
+import type { Node as PMNode } from '@tiptap/pm/model';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Decoration, DecorationSet, type NodeView, type ViewMutationRecord } from '@tiptap/pm/view';
+import { common, createLowlight } from 'lowlight';
+import { driveContentProxyPath, driveMediaKind } from '@/lib/rehype-kfm-drive-url';
+import { KFM_MEDIA_TAG } from '@/lib/rehype-kfm-drive-url/_tag';
+import { KFM_MERMAID_TAG } from '@/lib/remark-kfm-mermaid/_tag';
+import { parseGithubPermalink } from '@/lib/remark-kfm-permalink/_parse';
+import { KFM_PERMALINK_TAG } from '@/lib/remark-kfm-permalink/_tag';
+import { RawBlock, documentExtensions } from './schema';
+
+export const RENDER_DELAY_MS = 500;
+
+export type EditorContext = {
+  /** Markdown を閲覧と同じ KFM の HTML（サニタイズ済み）にする。無ければソースのブロックは描かない */
+  renderMarkdown?: (markdown: string) => Promise<string | null>;
+};
+
+/** 描画の部分だけを持つ要素。中の変化を ProseMirror に読ませない */
+function preview(className: string): HTMLElement {
+  const element = document.createElement('div');
+  element.className = className;
+  element.contentEditable = 'false';
+  return element;
+}
+
+const insidePreview = (preview: HTMLElement | null, mutation: ViewMutationRecord) =>
+  !!preview && mutation.target instanceof Node && preview.contains(mutation.target);
+
+/** 言語が mermaid なら、ソースの下に図を出すコードブロック。着色は lowlight */
+export const MermaidCodeBlock = CodeBlockLowlight.extend({
+  addNodeView() {
+    return ({ node }): NodeView => {
+      const language = node.attrs.language as string | null;
+      const dom = document.createElement('div');
+      dom.className = 'doc-code-block';
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      if (language) code.className = `language-${language}`;
+      pre.append(code);
+      dom.append(pre);
+      const isMermaid = language?.toLowerCase() === 'mermaid';
+      const diagram = isMermaid ? preview('doc-code-block__diagram') : null;
+      let source = node.textContent;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // 要素は接続時に 1 度だけ描くので、ソースが変わったら作り直す
+      const draw = () => {
+        const element = document.createElement(KFM_MERMAID_TAG);
+        element.textContent = source;
+        diagram?.replaceChildren(element);
+      };
+      if (diagram) {
+        draw();
+        dom.append(diagram);
+      }
+      return {
+        dom,
+        contentDOM: code,
+        update: (next) => {
+          if (next.type !== node.type || next.attrs.language !== language) return false;
+          if (diagram && next.textContent !== source) {
+            source = next.textContent;
+            clearTimeout(timer);
+            timer = setTimeout(draw, RENDER_DELAY_MS);
+          }
+          return true;
+        },
+        ignoreMutation: (mutation) => insidePreview(diagram, mutation),
+        destroy: () => clearTimeout(timer),
+      };
+    };
+  },
+}).configure({ lowlight: createLowlight(common) });
+
+/** Drive のファイルは閲覧と同じ `kfm-media`（動画・音声・画像）、他は `img` で出す */
+export const MediaImage = Image.extend({
+  addNodeView() {
+    return ({ node }): NodeView => {
+      const src = String(node.attrs.src ?? '');
+      const alt = String(node.attrs.alt ?? '');
+      const proxied = driveContentProxyPath(src);
+      if (proxied === undefined) {
+        const img = document.createElement('img');
+        img.src = src;
+        img.alt = alt;
+        if (node.attrs.title) img.title = String(node.attrs.title);
+        return { dom: img };
+      }
+      const kind = driveMediaKind(alt) ?? 'image';
+      const media = document.createElement(KFM_MEDIA_TAG);
+      media.dataset.kind = kind;
+      media.contentEditable = 'false';
+      if (kind === 'image') {
+        const img = document.createElement('img');
+        img.src = proxied;
+        img.alt = alt;
+        media.append(img);
+      } else {
+        const element = document.createElement(kind);
+        Object.assign(element, { src: proxied, controls: true, preload: 'metadata', title: alt });
+        if (element instanceof HTMLVideoElement) element.playsInline = true;
+        media.append(element);
+      }
+      const download = document.createElement('a');
+      download.hidden = true;
+      download.href = proxied;
+      download.download = '';
+      download.textContent = alt || 'ダウンロード';
+      media.append(download);
+      return { dom: media, ignoreMutation: () => true };
+    };
+  },
+}).configure({ inline: true });
+
+const permalinkKey = new PluginKey<DecorationSet>('permalinkPreview');
+
+/** 段落がリンク 1 つだけ（文字が URL そのもの）で GitHub のパーマリンクなら、その URL */
+function permalinkOf(paragraph: PMNode): string | null {
+  if (paragraph.childCount !== 1) return null;
+  const text = paragraph.firstChild!;
+  const link = text.marks.find((mark) => mark.type.name === 'link');
+  if (!text.isText || !link || link.attrs.href !== text.text) return null;
+  return parseGithubPermalink(text.text!) ? text.text! : null;
+}
+
+function permalinkDecorations(doc: PMNode): DecorationSet {
+  const decorations: Decoration[] = [];
+  doc.descendants((node, pos, parent, index) => {
+    if (node.type.name !== 'paragraph') return !node.isTextblock;
+    // タスクリストの項目の先頭の段落は閲覧でも抜粋にしない（remark-kfm-permalink と同じ）
+    if (parent?.type.name === 'taskItem' && index === 0) return false;
+    const href = permalinkOf(node);
+    if (href) {
+      decorations.push(
+        Decoration.widget(
+          pos + node.nodeSize,
+          () => {
+            const wrapper = preview('doc-permalink-preview');
+            const element = document.createElement(KFM_PERMALINK_TAG);
+            const link = document.createElement('a');
+            link.href = href;
+            link.textContent = href;
+            element.append(link);
+            wrapper.append(element);
+            return wrapper;
+          },
+          { key: `permalink:${href}`, side: 1, ignoreSelection: true },
+        ),
+      );
+    }
+    return false;
+  });
+  return DecorationSet.create(doc, decorations);
+}
+
+/** GitHub のパーマリンクだけの段落の後に、閲覧と同じ抜粋を出す */
+export const PermalinkPreview = Extension.create({
+  name: 'permalinkPreview',
+  addProseMirrorPlugins: () => [
+    new Plugin<DecorationSet>({
+      key: permalinkKey,
+      state: {
+        init: (_, state) => permalinkDecorations(state.doc),
+        apply: (tr, set) => (tr.docChanged ? permalinkDecorations(tr.doc) : set),
+      },
+      props: { decorations: (state) => permalinkKey.getState(state) },
+    }),
+  ],
+});
+
+/** ソースのブロック: 「Markdown」の札と等幅のソース、その下に閲覧と同じ描画 */
+export function rawBlockView(context: EditorContext) {
+  return RawBlock.extend({
+    addNodeView() {
+      return ({ node }): NodeView => {
+        const dom = document.createElement('div');
+        dom.className = 'doc-raw-block-view';
+        const label = document.createElement('span');
+        label.className = 'doc-raw-block-view__label';
+        label.contentEditable = 'false';
+        label.textContent = 'Markdown';
+        const pre = document.createElement('pre');
+        pre.className = 'doc-raw-block';
+        const code = document.createElement('code');
+        pre.append(code);
+        const rendered = context.renderMarkdown ? preview('doc-raw-block-view__preview') : null;
+        dom.append(label, pre, ...(rendered ? [rendered] : []));
+        let source = node.textContent;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let sequence = 0;
+        const draw = async () => {
+          const current = ++sequence;
+          const html = await context.renderMarkdown!(source).catch(() => null);
+          // 遅れて届いた古い結果で上書きしない。HTML はサーバーでサニタイズ済み（閲覧の v-html と同じ）
+          if (current === sequence && rendered) rendered.innerHTML = html ?? '';
+        };
+        if (rendered) void draw();
+        return {
+          dom,
+          contentDOM: code,
+          update: (next) => {
+            if (next.type !== node.type) return false;
+            if (rendered && next.textContent !== source) {
+              source = next.textContent;
+              clearTimeout(timer);
+              timer = setTimeout(() => void draw(), RENDER_DELAY_MS);
+            }
+            return true;
+          },
+          ignoreMutation: (mutation) =>
+            insidePreview(rendered, mutation) || insidePreview(label, mutation),
+          destroy: () => {
+            clearTimeout(timer);
+            sequence += 1;
+          },
+        };
+      };
+    },
+  });
+}
+
+/** エディタと履歴の表示に渡す拡張。`documentExtensions()` と同じスキーマ */
+export function editorExtensions(context: EditorContext = {}): Extensions {
+  return [
+    ...documentExtensions({
+      codeBlock: MermaidCodeBlock,
+      image: MediaImage,
+      rawBlock: rawBlockView(context),
+    }),
+    PermalinkPreview,
+  ];
+}

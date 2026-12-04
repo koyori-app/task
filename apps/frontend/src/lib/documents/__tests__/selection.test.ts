@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { MAX_SELECTION_TITLE_LENGTH, selectionTitle } from '../selection';
+import { MAX_SELECTION_TITLE_LENGTH, selectionTitle, selectionTitleFromText } from '../selection';
 
 function setup(html: string) {
   document.body.innerHTML = html;
@@ -71,5 +71,25 @@ describe('selectionTitle', () => {
 
     const title = selectionTitle(select(text, 0, text, emoji.length), doc);
     expect(title).toBe('😀'.repeat(MAX_SELECTION_TITLE_LENGTH));
+  });
+});
+
+describe('selectionTitleFromText', () => {
+  it('改行と連続する空白を 1 つに畳み、前後を落とす', () => {
+    expect(selectionTitleFromText('  ログイン画面の\n\t エラー表示を直す \n')).toBe(
+      'ログイン画面の エラー表示を直す',
+    );
+    expect(selectionTitleFromText(' \n ')).toBe('');
+  });
+
+  it('120 文字ちょうどはそのまま、121 文字は 120 文字に切る', () => {
+    const exact = 'あ'.repeat(MAX_SELECTION_TITLE_LENGTH);
+    expect(selectionTitleFromText(exact)).toBe(exact);
+    expect(selectionTitleFromText(`${exact}い`)).toBe(exact);
+  });
+
+  it('サロゲートペアを途中で割らない', () => {
+    const emoji = '😀'.repeat(MAX_SELECTION_TITLE_LENGTH + 1);
+    expect(selectionTitleFromText(emoji)).toBe('😀'.repeat(MAX_SELECTION_TITLE_LENGTH));
   });
 });

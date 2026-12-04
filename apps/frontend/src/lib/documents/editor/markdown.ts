@@ -23,7 +23,7 @@ import type {
   TableCell,
 } from 'mdast';
 import remarkParse from 'remark-parse';
-import remarkStringify from 'remark-stringify';
+import remarkStringify, { type Options as StringifyOptions } from 'remark-stringify';
 import { unified } from 'unified';
 
 import { remarkGfm } from '@/lib/remark-gfm';
@@ -314,7 +314,7 @@ function phrasing(nodes: JSONContent[], inTable = false): PhrasingContent[] {
     const children = phrasing(inner, inTable);
     switch (outer.type) {
       case 'link':
-        out.push({ type: 'link', url: String(outer.attrs?.href ?? ''), children });
+        out.push({ type: 'link', url: (outer.attrs?.href as string | undefined) ?? '', children });
         break;
       case 'bold':
         out.push({ type: 'strong', children });
@@ -444,13 +444,12 @@ export function docToMarkdown(doc: JSONContent): string {
       fences: true,
       handlers: {
         // 語の中の `_` は強調にならないので escape しない（`snake_case` をそのまま出す）
-        text: (node: { value: string }, _parent: unknown, state: SafeState, info: unknown) =>
+        text: (node, _parent, state, info) =>
           state.safe(node.value, info).replace(INTRAWORD_ESCAPED_UNDERSCORE, '_'),
       },
-    })
+    } satisfies StringifyOptions)
     .stringify(root as Nodes as Root);
   return out;
 }
 
-type SafeState = { safe: (value: string, info: unknown) => string };
 const INTRAWORD_ESCAPED_UNDERSCORE = /(?<=[\p{L}\p{N}])\\_(?=[\p{L}\p{N}])/gu;
