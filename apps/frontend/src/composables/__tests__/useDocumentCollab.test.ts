@@ -69,8 +69,8 @@ class FakeServer {
   calls: { route: Route; body: unknown }[] = [];
   /** 次の要求の応答を差し替える（null は通信の失敗） */
   overrides = new Map<Route, (number | null)[]>();
-  /** flush の応答までの時間（ms） */
-  flushLatency = 0;
+  /** 経路ごとの応答までの時間（ms）。待った後で overrides と epoch を見る */
+  latency = new Map<Route, number>();
 
   merged() {
     return Y.mergeUpdates([this.state!, ...this.updates]);
@@ -113,6 +113,8 @@ class FakeServer {
     const route = this.route(request);
     const body = request.method === 'POST' ? await request.json() : null;
     this.calls.push({ route, body });
+    const delay = this.latency.get(route);
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     const override = this.overrides.get(route);
     if (override?.length) {
       const status = override.shift()!;
@@ -148,9 +150,6 @@ class FakeServer {
         return new Response(null, { status: 204 });
       case 'flush': {
         const { epoch, seq, markdown } = body as { epoch: string; seq: number; markdown: string };
-        if (this.flushLatency > 0) {
-          await new Promise((resolve) => setTimeout(resolve, this.flushLatency));
-        }
         if (epoch !== this.epoch) return Response.json({}, { status: 409 });
         if (seq > this.flushedSeq) {
           this.flushedSeq = seq;
@@ -283,7 +282,7 @@ describe('createCollabSession', () => {
     const { session } = open();
     await session.start();
     await connectLast();
-    server.flushLatency = 3000;
+    server.latency.set('flush', 3000);
     type(session, 'first');
     await vi.advanceTimersByTimeAsync(2000);
     // 1 回目の flush が応答を待っているあいだに入力する
@@ -349,20 +348,127 @@ describe('createCollabSession', () => {
     },
   );
 
-  it('画面を離れるときに送れなかった更新は送信待ちに戻し、後で送り直す', async () => {
+  it('画面を離れるときの送信は送信待ちを消さず、後の再送と重なっても文字は 1 回だけ入る', async () => {
     const { session } = open();
     await session.start();
     await connectLast();
-    server.overrides.set('updates', [null, null]);
+    server.overrides.set('updates', [null]);
     type(session, 'x');
     await vi.advanceTimersByTimeAsync(0);
     session.leave();
     await vi.advanceTimersByTimeAsync(0);
-    expect(server.routes('updates')).toHaveLength(2);
+    expect(server.updates).toHaveLength(1);
     expect(session.hasUnsaved()).toBe(true);
     await vi.advanceTimersByTimeAsync(5000);
+    expect(server.updates).toHaveLength(2);
+    expect(server.body).toBe('hello\n\nx\n');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it.each([
+    ['409', 409],
+    ['通信の失敗', null],
+  ] as const)(
+    '遅れて %s になった離脱送信は、新しい世代の送信に古い更新を混ぜない',
+    async (_label, status) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set('updates', [null]);
+      type(session, 'old');
+      await vi.advanceTimersByTimeAsync(0);
+      server.latency.set('updates', 3000);
+      session.leave();
+      await vi.advanceTimersByTimeAsync(0);
+      server.latency.delete('updates');
+      server.externalUpdate('external\n');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(paragraphText(session)).toBe('external\n');
+      // 遅れた離脱送信が、新しい世代のサーバーに届いて失敗する（409 は epoch の食い違い）
+      if (status === null) server.overrides.set('updates', [null]);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(server.routes('updates').length).toBeGreaterThanOrEqual(2);
+
+      const typed: Uint8Array[] = [];
+      session.snapshot.doc.on('update', (update: Uint8Array) => typed.push(update));
+      type(session, 'new');
+      await vi.advanceTimersByTimeAsync(0);
+      const sent = server.routes('updates').at(-1)!.body as { epoch: string; update: string };
+      expect(sent.epoch).toBe(server.epoch);
+      expect(sent.update).toBe(toBase64(typed[0]!));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(server.body).toBe('external\n\nnew\n');
+    },
+  );
+
+  it('離脱送信が遅れて失敗しても、予約していた再送が送信待ちを送る', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('updates', [null]);
+    type(session, 'x');
+    // 送信が失敗し、1 秒後の再送を予約する
+    await vi.advanceTimersByTimeAsync(0);
+    server.latency.set('updates', 3000);
+    server.overrides.set('updates', [null]);
+    session.leave();
+    await vi.advanceTimersByTimeAsync(0);
+    server.latency.delete('updates');
+    // 入力も SSE の open も起こさずに待つ
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(server.body).toBe('hello\n\nx\n');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('応答を待つ間に世代が変わっても、新しい世代の入力はすぐ送る', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.latency.set('updates', 3000);
+    type(session, 'old');
+    await vi.advanceTimersByTimeAsync(0);
+    server.latency.delete('updates');
+    server.externalUpdate('external\n');
+    await vi.advanceTimersByTimeAsync(0);
+    type(session, 'new');
+    // 古い世代の応答（409）が届いた後は、入力しない
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(server.body).toBe('external\n\nnew\n');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('更新と flush が続けて失敗しても、更新の再送の予約は消えない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.latency.set('flush', 500);
+    server.overrides.set('flush', [null]);
+    type(session, 'first');
+    // flush を送って応答を待つ間に入力し、その更新の送信も失敗させる
+    await vi.advanceTimersByTimeAsync(2000);
+    server.overrides.set('updates', [null]);
+    type(session, 'second');
+    await vi.advanceTimersByTimeAsync(0);
+    // 更新の再送（1 秒後）より先に flush が失敗する。以後は入力も open も起こさない
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(server.body).toBe('hello\n\nfirst\n\nsecond\n');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('bfcache から戻ったら SSE を開き直し、送信待ちを送る', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('updates', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    // bfcache に入った間に、error を出さずに閉じられた
+    server.sources[0]!.close();
+    session.reconnect();
+    expect(server.sources).toHaveLength(1);
+    // 再送の予約（1 秒後）より先に、つなぎ直しの resync が送る
+    await connectLast();
     expect(server.updates).toHaveLength(1);
-    expect(server.body).toContain('x');
   });
 
   it('keepalive は 64 KiB に収まる本文にだけ付ける', () => {

@@ -234,6 +234,9 @@ export function createCollabSession(options: CollabSessionOptions) {
     );
     awareness.on('change', refreshParticipants);
     pending = [];
+    // 旧世代の応答は待たない（応答は世代の番号で見分けて捨てる）
+    sending = false;
+    flushing = false;
     awarenessDirty = new Set();
     epoch = null;
     contiguous = 0;
@@ -303,13 +306,22 @@ export function createCollabSession(options: CollabSessionOptions) {
     set({ status: next });
   }
 
-  function offline(retry: () => void) {
+  /** 再送の予約。足すだけで、ある失敗の予約が別の失敗の予約を消さない */
+  const retries = new Set<() => unknown>();
+
+  function offline(retry: () => unknown) {
     set({
       status: snapshot.status === 'connecting' ? 'connecting' : 'offline',
       saveState: 'unsaved',
     });
-    clearTimeout(timers.retry);
-    timers.retry = setTimeout(retry, retryDelay);
+    retries.add(retry);
+    if (timers.retry !== undefined) return;
+    timers.retry = setTimeout(() => {
+      timers.retry = undefined;
+      const due = [...retries];
+      retries.clear();
+      for (const run of due) void run();
+    }, retryDelay);
     retryDelay = Math.min(retryDelay * 2, timing.retryMax);
   }
 
@@ -334,7 +346,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       .queryFn({ signal: new AbortController().signal })
       .catch(() => null);
     if (!content || !codec) {
-      offline(() => void resync());
+      offline(resync);
       return null;
     }
     const state = codec.toInitialState(content.body);
@@ -350,13 +362,13 @@ export function createCollabSession(options: CollabSessionOptions) {
       .then(unavailable)
       .catch(() => null);
     if (!result) {
-      offline(() => void resync());
+      offline(resync);
       return null;
     }
     if (result.data) return result.data;
     // 409: 本文が変わった・版が古い。取り直して見分ける
     if (result.response.status === 409) {
-      offline(() => void resync());
+      offline(resync);
       return null;
     }
     fail(result.response.status);
@@ -375,7 +387,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     if (stopped()) return;
     const result = await fetchCollab();
     if (!result) {
-      offline(() => void resync());
+      offline(resync);
       return;
     }
     if (!result.data) {
@@ -419,24 +431,25 @@ export function createCollabSession(options: CollabSessionOptions) {
   async function pump() {
     if (sending || !epoch || stopped() || pending.length === 0) return;
     sending = true;
+    const generation = snapshot.generation;
     const count = pending.length;
     const update = count === 1 ? pending[0]! : Y.mergeUpdates(pending.slice(0, count));
-    const sentEpoch = epoch;
     let result;
     try {
       result = await fetchClient
         .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
           params: { path },
-          body: { epoch: sentEpoch, schema: options.schemaVersion, update: toBase64(update) },
+          body: { epoch, schema: options.schemaVersion, update: toBase64(update) },
         })
         .then(unavailable)
         .catch(() => null);
     } finally {
-      sending = false;
+      if (snapshot.generation === generation) sending = false;
     }
-    if (disposed || epoch !== sentEpoch) return;
+    // 旧世代の応答は何も変えない
+    if (disposed || snapshot.generation !== generation) return;
     if (!result) {
-      offline(() => void pump());
+      offline(pump);
       return;
     }
     if (result.data) {
@@ -480,7 +493,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       return;
     }
     flushing = true;
-    const sentEpoch = epoch;
+    const generation = snapshot.generation;
     const markdown = codec.toMarkdown(snapshot.doc);
     let result;
     try {
@@ -488,7 +501,7 @@ export function createCollabSession(options: CollabSessionOptions) {
         .POST(DRIVE_FILE_COLLAB_FLUSH_PATH, {
           params: { path },
           body: {
-            epoch: sentEpoch,
+            epoch,
             schema: options.schemaVersion,
             seq,
             markdown,
@@ -497,11 +510,11 @@ export function createCollabSession(options: CollabSessionOptions) {
         .then(unavailable)
         .catch(() => null);
     } finally {
-      flushing = false;
+      if (snapshot.generation === generation) flushing = false;
     }
-    if (disposed || epoch !== sentEpoch) return;
+    if (disposed || snapshot.generation !== generation) return;
     if (!result) {
-      offline(() => void flush());
+      offline(flush);
       return;
     }
     if (result.data) {
@@ -622,7 +635,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     const result = await fetchCollab();
     if (disposed) return;
     if (!result) {
-      offline(() => void start());
+      offline(start);
       return;
     }
     // 読むだけの人（403）・編集できないファイル（400）は、保存済みの本文の描画に留まる
@@ -644,20 +657,19 @@ export function createCollabSession(options: CollabSessionOptions) {
     connect();
   }
 
-  /** 画面を離れる。送信待ちは keepalive で送り、送り終えていれば flush する */
+  /**
+   * 画面を離れる。送信待ちの写しを送り、無くて未 flush なら flush する。
+   * 状態を読むだけで書かず、応答も見ない（送信待ちを消すのは受理の応答を見た pump だけ）
+   */
   function leave() {
     if (!epoch || !codec || stopped()) return;
     if (pending.length > 0) {
-      // flush は送った更新の seq が要るので、ここでは送るだけ（次に開いた人が flush する）
-      const sent = pending;
-      // 届かなければ送信待ちに戻す（bfcache から戻ったら送り直す。同じ更新の重複は収束する）
-      const restore = () => {
-        pending = [...sent, ...pending];
-      };
+      // flush は送った更新の seq が要るので、ここでは送るだけ（次に開いた人が flush する）。
+      // ページが残れば pump が同じ更新をもう一度送り、重複は収束する
       const body = {
         epoch,
         schema: options.schemaVersion,
-        update: toBase64(Y.mergeUpdates(sent)),
+        update: toBase64(Y.mergeUpdates(pending)),
       };
       void fetchClient
         .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
@@ -665,11 +677,7 @@ export function createCollabSession(options: CollabSessionOptions) {
           body,
           keepalive: fitsKeepalive(body),
         })
-        .then((result) => {
-          if (!result.data) restore();
-        })
-        .catch(restore);
-      pending = [];
+        .catch(() => undefined);
     } else if (!sending && ahead.size === 0 && contiguous > flushedSeq) {
       const body = {
         epoch,
@@ -697,6 +705,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     disposed = true;
     closeSource();
     for (const timer of Object.values(timers)) clearTimeout(timer);
+    retries.clear();
     visibility?.removeEventListener('visibilitychange', onVisibilityChange);
     snapshot.awareness?.destroy();
     snapshot.doc.destroy();
@@ -707,6 +716,10 @@ export function createCollabSession(options: CollabSessionOptions) {
     start,
     dispose,
     leave,
+    /** bfcache から戻った。閉じられたまま error の出ない SSE を開き直す（open → resync → pump） */
+    reconnect: () => {
+      if (!paused) connect();
+    },
     hasUnsaved,
     /** ⌘S。送信待ちを送り切ってから flush する */
     flushNow: () => scheduleFlush(0),
@@ -755,14 +768,20 @@ export function useDocumentCollab(options: {
     session?.leave();
   }
 
+  function onPageShow(event: PageTransitionEvent) {
+    if (event.persisted) session?.reconnect();
+  }
+
   onMounted(() => {
     mounted = true;
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
     begin();
   });
   watch([() => toValue(options.enabled), () => toValue(options.user)], begin);
   onBeforeUnmount(() => {
     window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('pageshow', onPageShow);
     session?.dispose();
     session = null;
   });
