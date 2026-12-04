@@ -14,8 +14,8 @@ use sea_orm::{
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
 };
 use serde::{Deserialize, Serialize};
-use yrs::Update;
 use yrs::updates::decoder::Decode;
+use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
 
 use crate::error::AppError;
 use entity::{drive_file_collab, drive_file_collab_updates, drive_files};
@@ -76,12 +76,21 @@ pub fn validate_update(bytes: &[u8]) -> Result<(), AppError> {
         .map_err(|_| AppError::BadRequestDetail("Yjs の更新として読めません".to_string()))
 }
 
+/// 状態に更新を畳む。型を宣言しない `Doc` に当てて符号化し直すので、消した内容は GC で落ちる
+/// （`merge_updates_v1` は GC をせず、編集の総量で状態が増え続ける）。依存の欠けた更新も残る
 fn merge(state: &[u8], updates: &[Vec<u8>]) -> Result<Vec<u8>, AppError> {
     if updates.is_empty() {
         return Ok(state.to_vec());
     }
-    let parts = std::iter::once(state).chain(updates.iter().map(Vec::as_slice));
-    yrs::merge_updates_v1(parts).map_err(|e| AppError::Internal(anyhow::anyhow!("yrs merge: {e}")))
+    let broken = |e: &dyn std::fmt::Display| AppError::Internal(anyhow::anyhow!("yrs merge: {e}"));
+    let doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    for part in std::iter::once(state).chain(updates.iter().map(Vec::as_slice)) {
+        let update = Update::decode_v1(part).map_err(|e| broken(&e))?;
+        txn.apply_update(update).map_err(|e| broken(&e))?;
+    }
+    txn.commit();
+    Ok(txn.encode_state_as_update_v1(&StateVector::default()))
 }
 
 fn editor_ids(json: &serde_json::Value) -> Vec<Uuid> {
@@ -400,6 +409,37 @@ mod tests {
         );
         let back: CollabEvent = serde_json::from_str(r#"{"kind":"reset"}"#).unwrap();
         assert_eq!(back, CollabEvent::Reset);
+    }
+
+    /// 入れて消した文字は畳んだ状態に残らない。残ると編集の総量で 8 MiB に届く
+    #[test]
+    fn merge_drops_deleted_content() {
+        use yrs::{GetString, Text};
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("t");
+        let empty = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let mut updates = Vec::new();
+        // 入れる更新と、入れた分を 1 字だけ残して消す更新を別々に送る
+        let mut send = |edit: &dyn Fn(&mut yrs::TransactionMut)| {
+            let before = doc.transact().state_vector();
+            edit(&mut doc.transact_mut());
+            updates.push(doc.transact().encode_state_as_update_v1(&before));
+        };
+        for _ in 0..4 {
+            send(&|txn| text.insert(txn, 0, &"x".repeat(64 * 1024)));
+            send(&|txn| text.remove_range(txn, 0, 64 * 1024 - 1));
+        }
+        let merged = merge(&empty, &updates).unwrap();
+        assert!(merged.len() < 1024, "畳んだ状態が {} バイト", merged.len());
+
+        let back = Doc::new();
+        let text = back.get_or_insert_text("t");
+        back.transact_mut()
+            .apply_update(Update::decode_v1(&merged).unwrap())
+            .unwrap();
+        assert_eq!(text.get_string(&back.transact()), "x".repeat(4));
     }
 
     #[test]
