@@ -5,6 +5,7 @@ import { toInitialState, toMarkdown } from '@/lib/documents/editor/codec';
 import { SCHEMA_VERSION } from '@/lib/documents/editor/schema';
 import {
   createCollabSession,
+  fitsKeepalive,
   fromBase64,
   toBase64,
   type CollabSession,
@@ -347,6 +348,29 @@ describe('createCollabSession', () => {
       expect(server.body).toContain('x');
     },
   );
+
+  it('画面を離れるときに送れなかった更新は送信待ちに戻し、後で送り直す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('updates', [null, null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    session.leave();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('updates')).toHaveLength(2);
+    expect(session.hasUnsaved()).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(server.updates).toHaveLength(1);
+    expect(server.body).toContain('x');
+  });
+
+  it('keepalive は 64 KiB に収まる本文にだけ付ける', () => {
+    expect(fitsKeepalive({ update: 'a'.repeat(1024) })).toBe(true);
+    expect(fitsKeepalive({ update: 'a'.repeat(64 * 1024) })).toBe(false);
+    // 文字数ではなく UTF-8 のバイト数で見る
+    expect(fitsKeepalive({ markdown: 'あ'.repeat(30 * 1024) })).toBe(false);
+  });
 
   it('reset を受けたら文書を捨てて作り直し、送信待ちも捨てる', async () => {
     const { session } = open();

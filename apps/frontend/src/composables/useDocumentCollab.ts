@@ -98,6 +98,14 @@ export function fromBase64(value: string): Uint8Array {
   return bytes;
 }
 
+/**
+ * keepalive の本文は同時に送るもの全部で 64 KiB まで（awareness の分を残す）。超えると送る前に
+ * reject されるので、超える本文は keepalive を付けずに送る（画面内の遷移なら届く）
+ */
+export function fitsKeepalive(body: unknown): boolean {
+  return new TextEncoder().encode(JSON.stringify(body)).length <= 60 * 1024;
+}
+
 /** 手元の変更が自分のものでないことの印（送信待ちに入れない） */
 const REMOTE = Symbol('remote');
 
@@ -641,29 +649,39 @@ export function createCollabSession(options: CollabSessionOptions) {
     if (!epoch || !codec || stopped()) return;
     if (pending.length > 0) {
       // flush は送った更新の seq が要るので、ここでは送るだけ（次に開いた人が flush する）
+      const sent = pending;
+      // 届かなければ送信待ちに戻す（bfcache から戻ったら送り直す。同じ更新の重複は収束する）
+      const restore = () => {
+        pending = [...sent, ...pending];
+      };
+      const body = {
+        epoch,
+        schema: options.schemaVersion,
+        update: toBase64(Y.mergeUpdates(sent)),
+      };
       void fetchClient
         .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
           params: { path },
-          body: {
-            epoch,
-            schema: options.schemaVersion,
-            update: toBase64(Y.mergeUpdates(pending)),
-          },
-          keepalive: true,
+          body,
+          keepalive: fitsKeepalive(body),
         })
-        .catch(() => undefined);
+        .then((result) => {
+          if (!result.data) restore();
+        })
+        .catch(restore);
       pending = [];
     } else if (!sending && ahead.size === 0 && contiguous > flushedSeq) {
+      const body = {
+        epoch,
+        schema: options.schemaVersion,
+        seq: contiguous,
+        markdown: codec.toMarkdown(snapshot.doc),
+      };
       void fetchClient
         .POST(DRIVE_FILE_COLLAB_FLUSH_PATH, {
           params: { path },
-          body: {
-            epoch,
-            schema: options.schemaVersion,
-            seq: contiguous,
-            markdown: codec.toMarkdown(snapshot.doc),
-          },
-          keepalive: true,
+          body,
+          keepalive: fitsKeepalive(body),
         })
         .catch(() => undefined);
     }
