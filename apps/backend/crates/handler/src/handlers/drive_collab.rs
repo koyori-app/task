@@ -166,8 +166,18 @@ pub async fn post_collab_update(
 ) -> Result<Json<CollabUpdateResponse>, AppError> {
     authorize(&state, &auth, tenant_id, id).await?;
     let update = decode(&payload.update)?;
+    // 状態が本文の定義元なので、flush と同じくファイル行のロックの内側で認可をやり直す。
+    // 共有ロックで、更新どうしは待たせずにファイルの移動とだけ順番をつける
+    let txn = state.db.begin().await?;
+    let locked = drive_files::Entity::find_by_id(id)
+        .filter(drive_files::Column::TenantId.eq(tenant_id))
+        .lock_shared()
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    authorize_file_write(&txn, &locked, &auth).await?;
     let seq = drive_collab::append_update(
-        &state.db,
+        &txn,
         id,
         payload.epoch,
         payload.schema,
@@ -175,6 +185,7 @@ pub async fn post_collab_update(
         update,
     )
     .await?;
+    txn.commit().await?;
     let event = CollabEvent::Update {
         seq,
         data: payload.update,

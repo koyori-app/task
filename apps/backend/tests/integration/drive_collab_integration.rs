@@ -11,6 +11,7 @@ use chrono::Utc;
 use reqwest::Response;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    TransactionTrait,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -796,6 +797,76 @@ async fn collab_requires_write_access() {
     assert_eq!(outsider.get("/revisions").await.status(), StatusCode::OK);
 
     fx.cleanup(&[&member_user, &outsider_user]).await;
+}
+
+/// 更新の保存を待っているあいだにファイルが入れないプロジェクトへ移ったら、更新は拒む。
+/// 入口の認可だけだと、古い認可のまま状態（本文の定義元）へ入り、移動先の人の flush で本文に出る。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn update_re_authorizes_after_waiting_for_the_file_row() {
+    let fx = Fixture::new("base\n").await;
+    let base = full_state(&base_doc());
+    let epoch = fx.owner().await.open(&base).await;
+    let (member_user, member) = fx.member().await;
+    // 対照: 移していなければ送れる
+    member
+        .update_ok(&epoch, &paragraph_update(&base, 2, "A"))
+        .await;
+
+    // 移動先は、別の人だけが入る閉じたプロジェクト
+    let project_b = crate::common::insert_extra_project(&fx.app, fx.tenant_id).await;
+    let stranger = fx.app.insert_user(false, false).await;
+    project_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_b),
+        user_id: Set(stranger.id),
+        role: Set(project_members::ProjectRole::Member),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .unwrap();
+    crate::common::stop_inheriting(&fx.app.state.db, project_b).await;
+
+    let blocker = fx.app.state.db.begin().await.unwrap();
+    crate::common::execute_sql(
+        &blocker,
+        "SELECT id FROM drive_files WHERE id = $1 FOR UPDATE",
+        vec![fx.file_id.into()],
+    )
+    .await;
+    let waiting = Client {
+        http: member.http.clone(),
+        base: member.base.clone(),
+        token: member.token.clone(),
+        file: member.file.clone(),
+    };
+    let update = paragraph_update(&base, 3, "B");
+    let pending = tokio::spawn({
+        let epoch = epoch.clone();
+        async move { waiting.update(&epoch, 1, &update).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !pending.is_finished(),
+        "ファイル行のロックを待たずに更新が通っている"
+    );
+
+    crate::common::execute_sql(
+        &blocker,
+        "UPDATE drive_files SET project_id = $1 WHERE id = $2",
+        vec![project_b.into(), fx.file_id.into()],
+    )
+    .await;
+    blocker.commit().await.unwrap();
+
+    let res = tokio::time::timeout(EVENT_TIMEOUT, pending)
+        .await
+        .expect("ロックが解けたら終わる")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(update_rows(&fx.app, fx.file_id).await, 1);
+
+    fx.cleanup(&[&member_user, &stranger]).await;
 }
 
 /// 編集できない MIME は 400。

@@ -217,9 +217,10 @@ async fn lock_row<C: ConnectionTrait>(
     Ok(row)
 }
 
-/// 更新を預かり、振った番号を返す。発行は呼び出し側がコミットの後に行う
-pub async fn append_update(
-    db: &DatabaseConnection,
+/// 更新を預かり、振った番号を返す。ファイル行のロックと認可のやり直しの後に、同じトランザクションで呼ぶ。
+/// コミットと発行は呼び出し側が行う
+pub async fn append_update<C: ConnectionTrait>(
+    txn: &C,
     file_id: Uuid,
     epoch: Uuid,
     schema: i32,
@@ -230,8 +231,7 @@ pub async fn append_update(
         return Err(AppError::ContentTooLarge);
     }
     validate_update(&update)?;
-    let txn = db.begin().await?;
-    let row = lock_row(&txn, file_id, epoch).await?;
+    let row = lock_row(txn, file_id, epoch).await?;
     let raise = check_schema(&row, schema)?;
     let total = row.state.len() as i64 + row.pending_bytes + update.len() as i64;
     if total > MAX_STATE_BYTES as i64 {
@@ -248,7 +248,7 @@ pub async fn append_update(
         seq: Set(seq),
         update: Set(update),
     }
-    .insert(&txn)
+    .insert(txn)
     .await?;
     let mut active: drive_file_collab::ActiveModel = row.into();
     if raise {
@@ -258,8 +258,7 @@ pub async fn append_update(
     active.pending_bytes = Set(pending);
     active.editor_ids = Set(serde_json::json!(editors));
     active.updated_at = Set(Utc::now().into());
-    active.update(&txn).await?;
-    txn.commit().await?;
+    active.update(txn).await?;
     Ok(seq)
 }
 
