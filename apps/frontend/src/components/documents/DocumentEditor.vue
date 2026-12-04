@@ -645,6 +645,35 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   outline: none;
 }
 
+/* タスクリスト。Tiptap は li の中に label（チェックボックス）と div（本文）を並べるので、横並びにして黒丸を消す */
+.doc-editor__content ul[data-type='taskList'] {
+  padding-left: 0;
+}
+.doc-editor__content li[data-type='taskItem'] {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5em;
+  list-style: none;
+}
+.doc-editor__content li[data-type='taskItem'] > label {
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 1lh;
+  user-select: none;
+}
+.doc-editor__content li[data-type='taskItem'] > label input {
+  margin: 0;
+  cursor: pointer;
+}
+.doc-editor__content li[data-type='taskItem'] > div {
+  flex: 1;
+  min-width: 0;
+}
+.doc-editor__content li[data-type='taskItem'] > div > :first-child {
+  margin-top: 0;
+}
+
 .doc-editor__content .collaboration-carets__caret {
   position: relative;
   margin-inline: -1px;
