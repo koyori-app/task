@@ -6,6 +6,7 @@ import { Extension } from '@tiptap/core';
 import type { Node as PMNode } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet, type EditorView } from '@tiptap/pm/view';
+import { navigate } from 'vike/client/router';
 import type { components } from '@/generated/api';
 import { TASK_REF_RE } from '@/lib/remark-kfm-task-ref';
 
@@ -104,12 +105,28 @@ export const TaskRefDecorations = Extension.create<TaskRefOptions>({
           apply: (tr, set) =>
             tr.docChanged || tr.getMeta(taskRefKey) ? buildDecorations(tr.doc, options) : set,
         },
-        props: { decorations: (state) => taskRefKey.getState(state) },
+        props: {
+          decorations: (state) => taskRefKey.getState(state),
+          // 参照はリンクとして開く。修飾キーつきは新しいタブ（ブラウザのリンクと同じ）
+          handleClick: (_view, _pos, event) => {
+            const href = linkOf(event.target)?.getAttribute('href');
+            if (!href || event.button !== 0) return false;
+            if (event.metaKey || event.ctrlKey || event.shiftKey) {
+              window.open(href, '_blank', 'noopener');
+            } else {
+              void navigate(href);
+            }
+            return true;
+          },
+        },
         view: hoverProxy,
       }),
     ];
   },
 });
+
+const linkOf = (target: EventTarget | null) =>
+  target instanceof Element ? target.closest(`a.${EDITOR_TASK_REF_CLASS}`) : null;
 
 /**
  * 本文の参照にマウスが乗ったら、本文に重ねた層の同じ位置へ `a.kfm-task-ref` を置き、
@@ -133,9 +150,6 @@ function hoverProxy(view: EditorView) {
         relatedTarget: event.relatedTarget,
       }),
     );
-  const linkOf = (target: EventTarget | null) =>
-    target instanceof Element ? target.closest(`a.${EDITOR_TASK_REF_CLASS}`) : null;
-
   const onOver = (event: PointerEvent) => {
     const link = linkOf(event.target);
     if (!link || link === current || !host) return;

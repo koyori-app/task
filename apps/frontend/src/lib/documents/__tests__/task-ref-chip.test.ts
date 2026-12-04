@@ -1,5 +1,6 @@
 import { Editor } from '@tiptap/core';
-import { afterEach, describe, expect, it } from 'vitest';
+import { navigate } from 'vike/client/router';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { renderDescription } from '@/lib/markup-renderer';
 import { docToMarkdown, markdownToDoc } from '../editor/markdown';
@@ -12,6 +13,8 @@ import {
   taskChipElement,
 } from '../task-ref-chip';
 import { TASK_REF_CARD_SELECTOR } from '@/lib/task-ref-card';
+
+vi.mock('vike/client/router', () => ({ navigate: vi.fn() }));
 
 const task = (seqKey: string, title: string, color = '#22c55e'): DriveFileTaskLink =>
   ({
@@ -143,5 +146,27 @@ describe('TaskRefDecorations', () => {
     expect(editor.view.dom.contains(link)).toBe(true);
     editor.destroy();
     expect(host.querySelector(TASK_REF_CARD_SELECTOR)).toBeNull();
+  });
+
+  it('参照のクリックでタスクを開き、修飾キーつきは新しいタブで開く', () => {
+    const { editor } = editorOf('前 TASK-1 後\n');
+    const link = editor.view.dom.querySelector('a.doc-task-ref')!;
+    const click = (init: MouseEventInit) => {
+      const event = new MouseEvent('click', { bubbles: true, button: 0, ...init });
+      link.dispatchEvent(event);
+      return editor.view.someProp('handleClick', (f) => f(editor.view, 3, event));
+    };
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+
+    expect(click({})).toBe(true);
+    expect(navigate).toHaveBeenCalledWith('/acme/projects/TASK/tasks/TASK-1');
+    expect(click({ metaKey: true })).toBe(true);
+    expect(open).toHaveBeenCalledWith('/acme/projects/TASK/tasks/TASK-1', '_blank', 'noopener');
+
+    // 参照の外のクリックは横取りしない
+    const outside = new MouseEvent('click', { bubbles: true, button: 0 });
+    editor.view.dom.querySelector('p')!.dispatchEvent(outside);
+    expect(editor.view.someProp('handleClick', (f) => f(editor.view, 1, outside))).toBeFalsy();
+    open.mockRestore();
   });
 });

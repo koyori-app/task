@@ -624,6 +624,10 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   position: relative;
 }
 
+.doc-editor__content a.doc-task-ref {
+  cursor: pointer;
+}
+
 .doc-task-ref-proxy {
   position: absolute;
   pointer-events: none;
