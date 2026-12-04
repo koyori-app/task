@@ -68,6 +68,8 @@ class FakeServer {
   calls: { route: Route; body: unknown }[] = [];
   /** 次の要求の応答を差し替える（null は通信の失敗） */
   overrides = new Map<Route, (number | null)[]>();
+  /** flush の応答までの時間（ms） */
+  flushLatency = 0;
 
   merged() {
     return Y.mergeUpdates([this.state!, ...this.updates]);
@@ -145,6 +147,9 @@ class FakeServer {
         return new Response(null, { status: 204 });
       case 'flush': {
         const { epoch, seq, markdown } = body as { epoch: string; seq: number; markdown: string };
+        if (this.flushLatency > 0) {
+          await new Promise((resolve) => setTimeout(resolve, this.flushLatency));
+        }
         if (epoch !== this.epoch) return Response.json({}, { status: 409 });
         if (seq > this.flushedSeq) {
           this.flushedSeq = seq;
@@ -271,6 +276,20 @@ describe('createCollabSession', () => {
       await vi.advanceTimersByTimeAsync(1000);
     }
     expect(server.routes('flush').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('flush の最中に受理された入力も、flush が終わった後に flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.flushLatency = 3000;
+    type(session, 'first');
+    await vi.advanceTimersByTimeAsync(2000);
+    // 1 回目の flush が応答を待っているあいだに入力する
+    type(session, 'second');
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(server.body).toContain('second');
+    expect(session.snapshot.saveState).toBe('saved');
   });
 
   it('開いたとき seq > flushed_seq なら、すぐ flush する', async () => {

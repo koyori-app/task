@@ -489,6 +489,8 @@ export function createCollabSession(options: CollabSessionOptions) {
       options.onFlushed?.(result.data.file, markdown);
       const done = pending.length === 0 && flushedSeq >= lastOwnSeq;
       if (done) unflushedSince = null;
+      // flush の間に受理された更新のタイマーは、flushing で空振りしている
+      else scheduleFlush();
       if (snapshot.status === 'offline') snapshot.status = 'synced';
       set({ saveState: done ? 'saved' : 'saving' });
       return;
