@@ -26,6 +26,7 @@ import {
   MessageSquareWarning,
   Paperclip,
   SquareCode,
+  SquarePlay,
   Strikethrough,
   Table,
   TextQuote,
@@ -39,7 +40,15 @@ import DragHandle from '@tiptap/extension-drag-handle-vue-3';
 import { Suggestion } from '@tiptap/suggestion';
 import { EditorContent, useEditor } from '@tiptap/vue-3';
 import { BubbleMenu } from '@tiptap/vue-3/menus';
-import { onBeforeUnmount, ref, shallowRef, toRaw, useTemplateRef, watch } from 'vue';
+import {
+  type Component,
+  onBeforeUnmount,
+  ref,
+  shallowRef,
+  toRaw,
+  useTemplateRef,
+  watch,
+} from 'vue';
 import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
 
@@ -164,7 +173,7 @@ const SlashCommand = Extension.create({
 
 // ---- 埋め込める URL を貼ったときのメニュー ----
 type EmbedMenu = {
-  items: { id: EmbedChoice; label: string }[];
+  items: { id: EmbedChoice; label: string; icon: Component }[];
   selected: number;
   clientRect: () => DOMRect | null;
 };
@@ -174,12 +183,12 @@ function onEmbedPaste(state: EmbedPasteState | null, view: EditorView) {
     embedMenu.value = null;
     return;
   }
-  const labels: Record<EmbedChoice, string> = {
-    embed: `${state.label} を埋め込む`,
-    link: 'リンクのまま',
+  const labels: Record<EmbedChoice, { label: string; icon: Component }> = {
+    embed: { label: `${state.label} を埋め込む`, icon: SquarePlay },
+    link: { label: 'リンクのまま', icon: Link },
   };
   embedMenu.value = {
-    items: EMBED_CHOICES.map((id) => ({ id, label: labels[id] })),
+    items: EMBED_CHOICES.map((id) => ({ id, ...labels[id] })),
     selected: state.selected,
     clientRect: () => {
       if (view.isDestroyed) return null;
