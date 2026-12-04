@@ -554,6 +554,24 @@ async fn events_stream_updates_awareness_and_reset() {
     fx.cleanup(&[&user_b]).await;
 }
 
+/// つないだらすぐに最初のバイトを流す。キープアライブ（5 秒）まで何も流れないと、
+/// 最初のバイトまで応答を溜める中継の先でブラウザの接続が開かない。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn events_send_first_bytes_immediately() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let mut stream = connect(&a).await;
+    let chunk = tokio::time::timeout(Duration::from_secs(1), stream.chunk())
+        .await
+        .expect("first bytes within 1s")
+        .expect("read stream")
+        .expect("stream ended");
+    assert!(std::str::from_utf8(&chunk).unwrap().starts_with(':'));
+
+    fx.cleanup(&[]).await;
+}
+
 /// 接続中にメンバーから外すと、次の認可のやり直しで流れが閉じる。
 #[tokio::test]
 #[serial_test::serial(drive)]

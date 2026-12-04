@@ -344,7 +344,7 @@ pub async fn stream_collab_events(
     let interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
 
     // 内容を流すので、接続中も認可をやり直す（メンバーから外された・ファイルが移された）
-    let stream = futures::stream::unfold(
+    let events = futures::stream::unfold(
         (messages, interval, state, auth),
         move |(mut messages, mut interval, state, auth)| async move {
             loop {
@@ -363,11 +363,15 @@ pub async fn stream_collab_events(
                 }
             }
         },
-    )
-    // 終わらない応答が残ると graceful shutdown が完了せず、ワーカーの停止まで進まない
-    .take_until(async move {
-        let _ = shutdown.wait_for(|stop| *stop).await;
-    });
+    );
+    // 最初のバイトまで応答を溜める中継（frontend の /api など）があると、キープアライブまで
+    // ブラウザの接続が開かず、編集を始められない。つないだらすぐにコメントを 1 つ流す
+    let stream = futures::stream::once(async { Ok(Event::default().comment("connected")) })
+        .chain(events)
+        // 終わらない応答が残ると graceful shutdown が完了せず、ワーカーの停止まで進まない
+        .take_until(async move {
+            let _ = shutdown.wait_for(|stop| *stop).await;
+        });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE_INTERVAL)))
 }
