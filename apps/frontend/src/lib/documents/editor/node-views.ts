@@ -41,6 +41,7 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
       const language = node.attrs.language as string | null;
       const dom = document.createElement('div');
       dom.className = 'doc-code-block';
+      dom.dataset.lang = language || 'text';
       const pre = document.createElement('pre');
       const code = document.createElement('code');
       if (language) code.className = `language-${language}`;

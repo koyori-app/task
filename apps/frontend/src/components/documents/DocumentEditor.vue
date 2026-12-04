@@ -691,6 +691,37 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   white-space: pre-wrap;
 }
 
+/* 閲覧時の kfm-code と同じ枠・地色・言語の帯 */
+.doc-code-block {
+  margin: 0.5rem 0 1rem;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--card);
+}
+
+.doc-code-block::before {
+  content: attr(data-lang);
+  display: block;
+  padding: 0.375rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  user-select: none;
+}
+
+.doc-code-block > pre {
+  margin: 0;
+  padding: 0.75rem;
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
 /* lowlight（highlight.js の class）の配色。編集中のコードブロックだけで使う */
 .doc-code-block .hljs-comment,
 .doc-code-block .hljs-quote {
