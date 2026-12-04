@@ -926,11 +926,12 @@ async fn read_revision_base(
     if file.size as usize > MAX_DOC_BYTES || drive_revisions::has_any(&state.db, id).await? {
         return Ok(None);
     }
-    let mut stream = state
-        .storage
-        .get_stream(&file.storage_key)
-        .await
-        .map_err(storage_to_app_error)?;
+    let mut stream = match state.storage.get_stream(&file.storage_key).await {
+        Ok(stream) => stream,
+        // 実体が無ければ残す本文も無い。版のために書き込みを止めない
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(e) => return Err(storage_to_app_error(e)),
+    };
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
         bytes.extend_from_slice(&chunk.map_err(storage_to_app_error)?);
