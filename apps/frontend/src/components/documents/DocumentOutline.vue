@@ -25,15 +25,15 @@ const minLevel = computed(() => Math.min(...props.items.map((item) => item.level
     >
       <TableOfContents :size="14" aria-hidden="true" />目次
     </h2>
-    <ul class="flex flex-col border-l border-border text-sm">
+    <ul class="flex flex-col text-sm">
       <li v-for="(item, index) in items" :key="`${index}:${item.pos}`">
         <button
           type="button"
-          class="-ml-px block w-full truncate border-l-2 py-1 pr-2 text-left leading-5 transition-colors"
+          class="block w-full truncate border-l-2 py-1 pr-2 text-left leading-5 transition-colors"
           :class="
             index === active
               ? 'border-primary font-medium text-foreground'
-              : 'border-transparent text-muted-foreground hover:border-muted-foreground/40 hover:text-foreground'
+              : 'border-muted-foreground/40 text-muted-foreground hover:border-muted-foreground/70 hover:text-foreground'
           "
           :style="{ paddingInlineStart: `${0.75 + (item.level - minLevel) * 0.75}rem` }"
           :title="item.text"
