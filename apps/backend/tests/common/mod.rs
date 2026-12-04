@@ -1072,7 +1072,12 @@ impl TestApp {
         let mut settings = settings::load_settings().expect("load settings");
         pin_test_endpoints(&mut settings, endpoints);
         settings.email_verification_app_url = "http://localhost:3000".to_string();
-        Self::build_with_session_config(settings, config, DriveConfig::from_env()).await
+        Box::pin(Self::build_with_session_config(
+            settings,
+            config,
+            DriveConfig::from_env(),
+        ))
+        .await
     }
 
     /// Drive の設定（共同編集の認可のやり直しの間隔・版の窓など）を差し替えて起こす。
@@ -1084,12 +1089,23 @@ impl TestApp {
         settings.email_verification_app_url = "http://localhost:3000".to_string();
         let mut drive_config = DriveConfig::from_env();
         configure(&mut drive_config);
-        Self::build_with_session_config(settings, test_session_config(), drive_config).await
+        Box::pin(Self::build_with_session_config(
+            settings,
+            test_session_config(),
+            drive_config,
+        ))
+        .await
     }
 
+    // 起動の future は大きいのでヒープに置く。大きな試験の future と合わさると、
+    // テストのスレッドの既定のスタック（2 MiB）を越える（github_issue_sync_suite で実発生）
     async fn build(settings: settings::Settings) -> Self {
-        Self::build_with_session_config(settings, test_session_config(), DriveConfig::from_env())
-            .await
+        Box::pin(Self::build_with_session_config(
+            settings,
+            test_session_config(),
+            DriveConfig::from_env(),
+        ))
+        .await
     }
 
     async fn build_with_session_config(
