@@ -11,6 +11,7 @@ import {
   TaskRefDecorations,
   taskChipElement,
 } from '../task-ref-chip';
+import { TASK_REF_CARD_SELECTOR } from '@/lib/task-ref-card';
 
 const task = (seqKey: string, title: string, color = '#22c55e'): DriveFileTaskLink =>
   ({
@@ -41,8 +42,8 @@ function editorOf(markdown: string, tasks: DriveFileTaskLink[] = []) {
   return { editor, list };
 }
 
-const refsIn = (root: Element) =>
-  [...root.querySelectorAll('a.kfm-task-ref')].map((a) => [a.textContent, a.getAttribute('href')]);
+const refsIn = (root: Element, selector = 'a.kfm-task-ref') =>
+  [...root.querySelectorAll(selector)].map((a) => [a.textContent, a.getAttribute('href')]);
 
 describe('taskChipElement', () => {
   it('題を文字として入れ、要素にしない', () => {
@@ -93,7 +94,7 @@ describe('TaskRefDecorations', () => {
     const rendered = document.createElement('div');
     rendered.innerHTML = await renderDescription(markdown, { taskRef: { tenant: 'acme' } });
     const { editor } = editorOf(markdown);
-    expect(refsIn(editor.view.dom)).toEqual(refsIn(rendered));
+    expect(refsIn(editor.view.dom, 'a.doc-task-ref')).toEqual(refsIn(rendered));
   });
 
   it('関連タスクに札を付け、文書の文字は変えない', () => {
@@ -109,5 +110,38 @@ describe('TaskRefDecorations', () => {
     refreshTaskRefs(editor.view);
     expect(editor.view.dom.querySelectorAll('.doc-task-chip')).toHaveLength(2);
     expect(docToMarkdown(editor.getJSON())).toBe(markdown);
+  });
+
+  it('参照に乗ると、本文の外の代わりのリンクへ pointerover / pointerout を送る', async () => {
+    const { editor } = editorOf('前 TASK-1 後\n');
+    const host = editor.view.dom.parentElement!;
+    // ホバーカードの引き金（a.kfm-task-ref）は本文の中に無い。本文を書き換えると描き直されるため
+    expect(editor.view.dom.querySelector(TASK_REF_CARD_SELECTOR)).toBeNull();
+    const proxy = host.querySelector<HTMLAnchorElement>(TASK_REF_CARD_SELECTOR)!;
+    expect(editor.view.dom.contains(proxy)).toBe(false);
+    const seen: string[] = [];
+    host.addEventListener('pointerover', (e) => e.target === proxy && seen.push('over'));
+    host.addEventListener('pointerout', (e) => e.target === proxy && seen.push('out'));
+
+    const link = editor.view.dom.querySelector('a.doc-task-ref')!;
+    link.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    expect(proxy.getAttribute('href')).toBe('/acme/projects/TASK/tasks/TASK-1');
+    // 同じリンクの中を動いても送り直さない
+    link.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    link.dispatchEvent(
+      new PointerEvent('pointerout', {
+        bubbles: true,
+        pointerType: 'mouse',
+        relatedTarget: editor.view.dom,
+      }),
+    );
+    expect(seen).toEqual(['over', 'out']);
+
+    // 代わりのリンクを書き換えても本文の参照は残る
+    proxy.setAttribute('aria-details', 'card');
+    await Promise.resolve();
+    expect(editor.view.dom.contains(link)).toBe(true);
+    editor.destroy();
+    expect(host.querySelector(TASK_REF_CARD_SELECTOR)).toBeNull();
   });
 });

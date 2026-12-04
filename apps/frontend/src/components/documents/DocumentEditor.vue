@@ -624,6 +624,11 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   position: relative;
 }
 
+.doc-task-ref-proxy {
+  position: absolute;
+  pointer-events: none;
+}
+
 .doc-remote-pointers {
   position: absolute;
   inset: 0;
