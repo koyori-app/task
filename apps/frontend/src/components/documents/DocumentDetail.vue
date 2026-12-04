@@ -348,6 +348,34 @@ watch(
   { flush: 'post' },
 );
 
+// いま読んでいる見出し。画面の上端から少し下を越えた最後の見出しとする。本文の見出しの要素は
+// 目次の項目と同じ順に並ぶ（どちらも空の見出しを飛ばす）ので、添字で対応させる
+const activeOutline = ref(-1);
+let outlineFrame = 0;
+function updateActiveOutline() {
+  outlineFrame = 0;
+  const headings = Array.from(
+    bodyElement.value?.querySelectorAll('h1, h2, h3, h4, h5, h6') ?? [],
+  ).filter((heading) => heading.textContent?.trim());
+  let active = headings.length > 0 ? 0 : -1;
+  for (const [index, heading] of headings.entries()) {
+    if (heading.getBoundingClientRect().top > 96) break;
+    active = index;
+  }
+  activeOutline.value = active;
+}
+function scheduleActiveOutline() {
+  outlineFrame ||= requestAnimationFrame(updateActiveOutline);
+}
+watch(outline, () => void nextTick(scheduleActiveOutline));
+onMounted(() =>
+  window.addEventListener('scroll', scheduleActiveOutline, { capture: true, passive: true }),
+);
+onBeforeUnmount(() => {
+  window.removeEventListener('scroll', scheduleActiveOutline, { capture: true });
+  cancelAnimationFrame(outlineFrame);
+});
+
 function selectOutline(item: OutlineItem) {
   if (showEditor.value) {
     editorRef.value?.scrollTo(item.pos);
@@ -553,8 +581,10 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
         />
       </article>
 
-      <div class="flex flex-col gap-6">
-        <DocumentOutline :items="outline" @select="selectOutline" />
+      <div
+        class="flex flex-col gap-6 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto"
+      >
+        <DocumentOutline :items="outline" :active="activeOutline" @select="selectOutline" />
         <aside aria-labelledby="document-linked-tasks" class="flex flex-col gap-2">
           <h2 id="document-linked-tasks" class="text-sm font-semibold">関連タスク</h2>
           <p v-if="tasksQuery.isPending.value" class="text-xs text-muted-foreground">読み込み中…</p>
