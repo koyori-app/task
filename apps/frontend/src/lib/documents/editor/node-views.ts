@@ -15,6 +15,7 @@ import { KFM_MERMAID_TAG } from '@/lib/remark-kfm-mermaid/_tag';
 import { parseGithubPermalink } from '@/lib/remark-kfm-permalink/_parse';
 import { KFM_PERMALINK_TAG } from '@/lib/remark-kfm-permalink/_tag';
 import { deleteIndent, indent, newlineAndIndent, outdent } from './code-indent';
+import { codeTitle } from './markdown';
 import { RawBlock, documentExtensions } from './schema';
 
 export const RENDER_DELAY_MS = 500;
@@ -35,6 +36,60 @@ function preview(className: string): HTMLElement {
 const insidePreview = (preview: HTMLElement | null, mutation: ViewMutationRecord) =>
   !!preview && mutation.target instanceof Node && preview.contains(mutation.target);
 
+const lowlight = createLowlight(common);
+/** 言語の選択肢。lowlight で着色できるものと、図にする mermaid */
+const LANGUAGES = [...new Set([...lowlight.listLanguages(), 'mermaid'])].sort();
+
+/** コードブロックの帯。言語の選択とファイル名の入力。文書の変更は `change` に任せる */
+function codeBlockHeader(
+  node: PMNode,
+  editable: boolean,
+  change: (attrs: { language?: string | null; title?: string | null }) => void,
+  focusCode: () => void,
+) {
+  const element = preview('doc-code-block__header');
+  const select = document.createElement('select');
+  select.className = 'doc-code-block__language';
+  select.setAttribute('aria-label', 'コードの言語');
+  const language = (node.attrs.language as string | null) || '';
+  const options = ['', ...LANGUAGES];
+  if (language && !options.includes(language)) options.push(language);
+  for (const value of options) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value || 'text';
+    select.append(option);
+  }
+  select.value = language;
+  select.addEventListener('change', () => change({ language: select.value || null }));
+
+  const title = document.createElement('input');
+  title.className = 'doc-code-block__title';
+  title.type = 'text';
+  title.placeholder = 'ファイル名';
+  title.setAttribute('aria-label', 'ファイル名');
+  title.spellcheck = false;
+  title.value = (node.attrs.title as string | null) ?? '';
+  title.addEventListener('input', () => change({ title: codeTitle(title.value) }));
+  // Enter でコードへ戻る
+  title.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' || event.isComposing) return;
+    event.preventDefault();
+    focusCode();
+  });
+
+  select.disabled = title.disabled = !editable;
+  element.append(select, title);
+  return {
+    element,
+    update(next: PMNode) {
+      const value = (next.attrs.title as string | null) ?? '';
+      // 入力中は打った文字（`"` を含み得る）を残し、他の人の変更だけを映す
+      if (document.activeElement !== title && title.value !== value) title.value = value;
+    },
+  };
+}
+
 /** 言語が mermaid なら、ソースの下に図を出すコードブロック。着色は lowlight */
 const MermaidCodeBlock = CodeBlockLowlight.extend({
   addKeyboardShortcuts() {
@@ -49,16 +104,31 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
     };
   },
   addNodeView() {
-    return ({ node }): NodeView => {
+    return ({ node, editor, getPos }): NodeView => {
+      let current = node;
       const language = node.attrs.language as string | null;
       const dom = document.createElement('div');
       dom.className = 'doc-code-block';
-      dom.dataset.lang = language || 'text';
+      const header = codeBlockHeader(
+        node,
+        editor.isEditable,
+        (attrs) => {
+          const pos = getPos();
+          if (pos === undefined || !editor.isEditable) return;
+          editor.view.dispatch(
+            editor.state.tr.setNodeMarkup(pos, undefined, { ...current.attrs, ...attrs }),
+          );
+        },
+        () => {
+          const pos = getPos();
+          if (pos !== undefined) editor.commands.focus(pos + 1);
+        },
+      );
       const pre = document.createElement('pre');
       const code = document.createElement('code');
       if (language) code.className = `language-${language}`;
       pre.append(code);
-      dom.append(pre);
+      dom.append(header.element, pre);
       const isMermaid = language?.toLowerCase() === 'mermaid';
       const diagram = isMermaid ? preview('doc-code-block__diagram') : null;
       let source = node.textContent;
@@ -78,6 +148,8 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
         contentDOM: code,
         update: (next) => {
           if (next.type !== node.type || next.attrs.language !== language) return false;
+          current = next;
+          header.update(next);
           if (diagram && next.textContent !== source) {
             source = next.textContent;
             clearTimeout(timer);
@@ -85,12 +157,15 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
           }
           return true;
         },
-        ignoreMutation: (mutation) => insidePreview(diagram, mutation),
+        ignoreMutation: (mutation) =>
+          insidePreview(diagram, mutation) || insidePreview(header.element, mutation),
+        // 帯の入力欄のキー操作・クリックはエディタに渡さない
+        stopEvent: (event) => event.target instanceof Node && header.element.contains(event.target),
         destroy: () => clearTimeout(timer),
       };
     };
   },
-}).configure({ lowlight: createLowlight(common) });
+}).configure({ lowlight });
 
 /** Drive のファイルは閲覧と同じ `kfm-media`（動画・音声・画像）、他は `img` で出す */
 const MediaImage = Image.extend({

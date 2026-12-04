@@ -52,6 +52,62 @@ describe('MermaidCodeBlock', () => {
   });
 });
 
+describe('コードブロックの帯', () => {
+  const header = (editor: Editor) => ({
+    select: editor.view.dom.querySelector<HTMLSelectElement>('.doc-code-block__language')!,
+    title: editor.view.dom.querySelector<HTMLInputElement>('.doc-code-block__title')!,
+  });
+
+  it('言語を選び直すと言語が変わり、着色も変わる', () => {
+    const editor = editorOf('```ts title="a.ts"\nconst a = 1;\n```\n');
+    const { select, title } = header(editor);
+    expect(select.value).toBe('ts');
+    expect(title.value).toBe('a.ts');
+
+    select.value = 'python';
+    select.dispatchEvent(new Event('change'));
+    expect(docToMarkdown(editor.getJSON())).toBe('```python title="a.ts"\nconst a = 1;\n```\n');
+    expect(editor.view.dom.querySelector('code.language-python')).not.toBeNull();
+
+    // 「text」は言語なし（ファイル名があるので書き出しは text）
+    header(editor).select.value = '';
+    header(editor).select.dispatchEvent(new Event('change'));
+    expect(editor.state.doc.firstChild!.attrs.language).toBeNull();
+  });
+
+  it('ファイル名を打つと属性に入り、空にすると消える', () => {
+    const editor = editorOf('```js\nx\n```\n');
+    const { title } = header(editor);
+    title.value = 'src/main.js';
+    title.dispatchEvent(new Event('input'));
+    expect(docToMarkdown(editor.getJSON())).toBe('```js title="src/main.js"\nx\n```\n');
+    title.value = '  ';
+    title.dispatchEvent(new Event('input'));
+    expect(docToMarkdown(editor.getJSON())).toBe('```js\nx\n```\n');
+  });
+
+  it('他の人がファイル名を変えたら、帯の入力欄に映す', () => {
+    const editor = editorOf('```js\nx\n```\n');
+    editor.commands.command(({ tr }) => {
+      tr.setNodeMarkup(0, undefined, { language: 'js', title: 'b.js' });
+      return true;
+    });
+    expect(header(editor).title.value).toBe('b.js');
+  });
+
+  it('編集できないときは帯を触れない', () => {
+    const editor = new Editor({
+      element: document.createElement('div'),
+      extensions: editorExtensions({}),
+      content: markdownToDoc('```js\nx\n```\n'),
+      editable: false,
+    });
+    editors.push(editor);
+    expect(header(editor).select.disabled).toBe(true);
+    expect(header(editor).title.disabled).toBe(true);
+  });
+});
+
 describe('MediaImage', () => {
   it.each([
     ['clip.mp4', 'video'],

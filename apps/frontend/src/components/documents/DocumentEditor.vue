@@ -700,17 +700,44 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   background: var(--card);
 }
 
-.doc-code-block::before {
-  content: attr(data-lang);
-  display: block;
-  padding: 0.375rem 0.75rem;
+.doc-code-block__header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.5rem;
   border-bottom: 1px solid var(--border);
   background: var(--muted);
-  color: var(--muted-foreground);
   font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
   font-size: 0.75rem;
   line-height: 1.25rem;
-  user-select: none;
+}
+
+.doc-code-block__language,
+.doc-code-block__title {
+  border: 1px solid transparent;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--muted-foreground);
+  font: inherit;
+}
+
+.doc-code-block__language {
+  padding: 0 0.25rem;
+}
+
+.doc-code-block__title {
+  flex: 1;
+  min-width: 0;
+  padding: 0 0.375rem;
+}
+
+.doc-code-block__language:hover:not(:disabled),
+.doc-code-block__title:hover:not(:disabled),
+.doc-code-block__language:focus-visible,
+.doc-code-block__title:focus-visible {
+  border-color: var(--border);
+  outline: none;
+  color: var(--foreground);
 }
 
 .doc-code-block > pre {

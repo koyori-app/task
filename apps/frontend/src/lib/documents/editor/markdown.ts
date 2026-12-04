@@ -38,6 +38,15 @@ export function documentSchema(): Schema {
 /** 変換の表に無い mdast ノード。ブロック全体を rawBlock にする合図 */
 class Unsupported extends Error {}
 
+/** 情報文字列が `title="…"` だけのとき、そのファイル名 */
+const CODE_TITLE_RE = /^\s*title="([^"\n]*)"\s*$/;
+
+/** 属性のファイル名を Markdown に書ける形にする。`"` と改行は書けないので落とす */
+export function codeTitle(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  return value.replace(/["\r\n]/g, '').trim() || null;
+}
+
 type Mark = { type: string; attrs?: Record<string, unknown> };
 
 // ---- Markdown → 文書 ----
@@ -198,14 +207,16 @@ function block(node: RootContent, source: string): JSONContent {
     }
     case 'list':
       return list(node, source);
-    case 'code':
-      // meta（`ts title=x` の `title=x`）は表せない
-      if (node.meta) throw new Unsupported('code meta');
+    case 'code': {
+      // 情報文字列は言語と `title="…"` だけを表せる。他の語があればソースのブロックにする
+      const title = node.meta ? CODE_TITLE_RE.exec(node.meta)?.[1] : undefined;
+      if (node.meta && title === undefined) throw new Unsupported('code meta');
       return {
         type: 'codeBlock',
-        attrs: { language: node.lang ?? null },
+        attrs: { language: node.lang ?? null, title: title || null },
         ...(node.value ? { content: [{ type: 'text', text: node.value }] } : {}),
       };
+    }
     case 'table':
       return table(node);
     default:
@@ -401,15 +412,12 @@ function toBlock(node: JSONContent): RootContent[] {
         },
       ];
     }
-    case 'codeBlock':
-      return [
-        {
-          type: 'code',
-          lang: (node.attrs?.language as string | null) || null,
-          meta: null,
-          value: textOf(node),
-        },
-      ];
+    case 'codeBlock': {
+      const title = codeTitle(node.attrs?.title);
+      // 言語が無いと `title="…"` が言語に読まれるので、ファイル名があれば text にする
+      const lang = (node.attrs?.language as string | null) || (title ? 'text' : null);
+      return [{ type: 'code', lang, meta: title ? `title="${title}"` : null, value: textOf(node) }];
+    }
     case 'table': {
       const rows = node.content ?? [];
       const align = (rows[0]?.content ?? []).map(

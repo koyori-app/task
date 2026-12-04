@@ -139,12 +139,38 @@ describe('markdownToDoc / docToMarkdown', () => {
     ],
     ['参照形式のリンク', '[文字][ref]\n\n[ref]: https://example.com\n', '[文字][ref]'],
     ['code の meta', '```ts title=a.ts\nx\n```\n', '```ts title=a.ts\nx\n```'],
+    [
+      'title の他に語がある code の meta',
+      '```ts title="a.ts" {1}\nx\n```\n',
+      '```ts title="a.ts" {1}\nx\n```',
+    ],
     ['一部だけタスクのリスト', '- [ ] a\n- b\n', '- [ ] a\n- b'],
   ])('%s は rawBlock になり、元の文字列のまま出る', (_name, markdown, raw) => {
     const doc = markdownToDoc(markdown);
     const blocks = doc.content!.filter((node) => node.type === 'rawBlock');
     expect(blocks.map((node) => node.content?.[0]?.text)).toContain(raw);
     expect(roundTrip(markdown)).toContain(raw);
+  });
+
+  it('コードブロックのファイル名（title="…"）を属性で持ち、同じ形で書き戻す', () => {
+    const markdown = '```ts title="src/a.ts"\nconst a = 1;\n```\n';
+    const doc = markdownToDoc(markdown);
+    expect(doc.content![0]).toMatchObject({
+      type: 'codeBlock',
+      attrs: { language: 'ts', title: 'src/a.ts' },
+    });
+    expect(roundTrip(markdown)).toBe(markdown);
+  });
+
+  it('言語の無いファイル名つきコードブロックは text にし、書けない文字は落とす', () => {
+    const doc = markdownToDoc('```\nx\n```\n');
+    doc.content![0]!.attrs = { language: null, title: ' a"b\n.txt ' };
+    const markdown = docToMarkdown(doc);
+    expect(markdown).toBe('```text title="ab.txt"\nx\n```\n');
+    expect(markdownToDoc(markdown).content![0]!.attrs).toMatchObject({
+      language: 'text',
+      title: 'ab.txt',
+    });
   });
 
   it('空の本文は空の段落 1 つ', () => {

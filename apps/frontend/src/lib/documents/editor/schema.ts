@@ -7,7 +7,7 @@
  * ノードを足す・属性を変えるときは `SCHEMA_VERSION` を上げる。y-tiptap は知らないノードを
  * Y の文書から消すので、サーバーは版の低いクライアントの更新を 409 で断る。
  */
-import { type AnyExtension, type Extensions, Node, mergeAttributes } from '@tiptap/core';
+import { type AnyExtension, type Extensions, Extension, Node, mergeAttributes } from '@tiptap/core';
 import { Image } from '@tiptap/extension-image';
 import {
   BulletList,
@@ -20,7 +20,7 @@ import {
 import { TableCell, TableHeader, TableKit } from '@tiptap/extension-table';
 import { StarterKit } from '@tiptap/starter-kit';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const ALERT_KINDS = ['note', 'tip', 'important', 'warning', 'caution'] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
@@ -37,6 +37,14 @@ const ALERT_TITLES: Record<AlertKind, string> = {
 const spreadAttribute = {
   spread: { default: false, rendered: false },
 };
+
+/** コードブロックのファイル名（```ts title="src/a.ts"）。帯に出すだけで DOM の属性には出さない */
+const CodeBlockTitle = Extension.create({
+  name: 'codeBlockTitle',
+  addGlobalAttributes: () => [
+    { types: ['codeBlock'], attributes: { title: { default: null, rendered: false } } },
+  ],
+});
 
 /** GitHub のアラート（`> [!NOTE]`）。見た目は KFM と同じ class */
 const KfmAlert = Node.create({
@@ -138,5 +146,6 @@ export function documentExtensions(overrides: NodeOverrides = {}): Extensions {
     KfmAlert,
     overrides.rawBlock ?? RawBlock,
     ...(overrides.codeBlock ? [overrides.codeBlock] : []),
+    CodeBlockTitle,
   ];
 }
