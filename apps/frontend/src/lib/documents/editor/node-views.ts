@@ -35,7 +35,7 @@ const insidePreview = (preview: HTMLElement | null, mutation: ViewMutationRecord
   !!preview && mutation.target instanceof Node && preview.contains(mutation.target);
 
 /** 言語が mermaid なら、ソースの下に図を出すコードブロック。着色は lowlight */
-export const MermaidCodeBlock = CodeBlockLowlight.extend({
+const MermaidCodeBlock = CodeBlockLowlight.extend({
   addNodeView() {
     return ({ node }): NodeView => {
       const language = node.attrs.language as string | null;
@@ -80,7 +80,7 @@ export const MermaidCodeBlock = CodeBlockLowlight.extend({
 }).configure({ lowlight: createLowlight(common) });
 
 /** Drive のファイルは閲覧と同じ `kfm-media`（動画・音声・画像）、他は `img` で出す */
-export const MediaImage = Image.extend({
+const MediaImage = Image.extend({
   addNodeView() {
     return ({ node }): NodeView => {
       const src = String(node.attrs.src ?? '');
@@ -161,7 +161,7 @@ function permalinkDecorations(doc: PMNode): DecorationSet {
 }
 
 /** GitHub のパーマリンクだけの段落の後に、閲覧と同じ抜粋を出す */
-export const PermalinkPreview = Extension.create({
+const PermalinkPreview = Extension.create({
   name: 'permalinkPreview',
   addProseMirrorPlugins: () => [
     new Plugin<DecorationSet>({
@@ -176,7 +176,7 @@ export const PermalinkPreview = Extension.create({
 });
 
 /** ソースのブロック: 「Markdown」の札と等幅のソース、その下に閲覧と同じ描画 */
-export function rawBlockView(context: EditorContext) {
+function rawBlockView(context: EditorContext) {
   return RawBlock.extend({
     addNodeView() {
       return ({ node }): NodeView => {

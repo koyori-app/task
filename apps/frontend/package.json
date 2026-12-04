@@ -43,7 +43,6 @@
     "@tanstack/vue-query": "5.104.0",
     "@tanstack/vue-table": "9.3.1",
     "@tiptap/core": "catalog:",
-    "@tiptap/extension-bubble-menu": "catalog:",
     "@tiptap/extension-code-block-lowlight": "catalog:",
     "@tiptap/extension-collaboration": "catalog:",
     "@tiptap/extension-collaboration-caret": "catalog:",

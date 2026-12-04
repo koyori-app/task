@@ -39,7 +39,7 @@ const spreadAttribute = {
 };
 
 /** GitHub のアラート（`> [!NOTE]`）。見た目は KFM と同じ class */
-export const KfmAlert = Node.create({
+const KfmAlert = Node.create({
   name: 'kfmAlert',
   group: 'block',
   content: 'block+',

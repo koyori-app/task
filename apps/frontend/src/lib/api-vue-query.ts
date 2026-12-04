@@ -535,8 +535,7 @@ export function usePasswordChangeMutation() {
 export const DRIVE_FOLDERS_PATH = '/v1/tenants/{tenant_id}/drive/folders' as const;
 export const DRIVE_FILES_PATH = '/v1/tenants/{tenant_id}/drive/files' as const;
 export const DRIVE_FILE_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}' as const;
-export const DRIVE_FILE_CONTENT_UPDATE_PATH =
-  '/v1/tenants/{tenant_id}/drive/files/{id}/content' as const;
+const DRIVE_FILE_CONTENT_UPDATE_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/content' as const;
 const DRIVE_FILE_TASKS_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/tasks' as const;
 const DRIVE_FILE_CONTENT_PATH = '/v1/drive/files/{id}/content' as const;
 // ドキュメントの共同編集（docs/dev/design/document-collab.md）

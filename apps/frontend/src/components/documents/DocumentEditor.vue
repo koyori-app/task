@@ -1,0 +1,728 @@
+<script setup lang="ts">
+/**
+ * ドキュメントの共同編集のエディタ（Tiptap）。文書は渡された Y.Doc に結び、保存は
+ * セッション（useDocumentCollab）が行う。DocumentDetail から defineAsyncComponent で読む。
+ */
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  BetweenHorizontalEnd,
+  BetweenHorizontalStart,
+  BetweenVerticalEnd,
+  BetweenVerticalStart,
+  Bold,
+  Code,
+  GripVertical,
+  Heading1,
+  Heading2,
+  Heading3,
+  Italic,
+  Link,
+  List,
+  ListOrdered,
+  ListPlus,
+  ListTodo,
+  MessageSquareWarning,
+  Paperclip,
+  SquareCode,
+  Strikethrough,
+  Table,
+  TextQuote,
+  Trash2,
+} from '@lucide/vue';
+import { Button } from '@koyori-app/ui-vue';
+import { type Editor, Extension } from '@tiptap/core';
+import { Collaboration } from '@tiptap/extension-collaboration';
+import { CollaborationCaret } from '@tiptap/extension-collaboration-caret';
+import DragHandle from '@tiptap/extension-drag-handle-vue-3';
+import { Suggestion } from '@tiptap/suggestion';
+import { EditorContent, useEditor } from '@tiptap/vue-3';
+import { BubbleMenu } from '@tiptap/vue-3/menus';
+import { onBeforeUnmount, ref, shallowRef, toRaw, useTemplateRef, watch } from 'vue';
+import type { Awareness } from 'y-protocols/awareness';
+import type * as Y from 'yjs';
+
+import type { CollabUser } from '@/composables/useDocumentCollab';
+import type { UploadedFile } from '@/lib/drive-upload';
+import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
+import { RemotePointers } from '@/lib/documents/editor/collab-pointer';
+import { docToMarkdown, markdownToDoc } from '@/lib/documents/editor/markdown';
+import { editorExtensions } from '@/lib/documents/editor/node-views';
+import { filterSlashItems, type SlashItem, slashItems } from '@/lib/documents/editor/slash-items';
+import { type OutlineItem, outlineFromDoc } from '@/lib/documents/outline';
+import { selectionTitleFromText } from '@/lib/documents/selection';
+import {
+  type DriveFileTaskLink,
+  refreshTaskRefs,
+  TaskRefDecorations,
+} from '@/lib/documents/task-ref-chip';
+import { shouldUploadPaste, uploadedFileLink } from '@/lib/paste-upload-extension';
+import { KFM_CONTENT_CLASS } from '@/lib/remark-gfm/content-class';
+import DocumentSlashMenu from './DocumentSlashMenu.vue';
+
+const OUTLINE_DELAY_MS = 300;
+
+const props = defineProps<{
+  doc: Y.Doc;
+  awareness: Awareness;
+  user: CollabUser;
+  disabled: boolean;
+  uploadFile: ((file: File, signal: AbortSignal) => Promise<UploadedFile>) | undefined;
+  /** タスク参照のリンク先のテナント（URL の表示 ID） */
+  tenant: string;
+  tasks: readonly DriveFileTaskLink[];
+  /** ソースのブロックの描画（閲覧と同じ KFM の HTML） */
+  renderMarkdown?: (markdown: string) => Promise<string | null>;
+}>();
+
+const emit = defineEmits<{
+  'update:uploading': [uploading: boolean];
+  outline: [items: OutlineItem[]];
+  'create-task': [];
+}>();
+
+// ---- `/` のメニュー ----
+type SlashState = {
+  items: SlashItem[];
+  command: (item: SlashItem) => void;
+  clientRect: (() => DOMRect | null) | null;
+};
+const slash = shallowRef<SlashState | null>(null);
+const slashSelected = ref(0);
+const ALL_SLASH_ITEMS = slashItems();
+const slashContext = { attachFile: () => fileInput.value?.click() };
+
+const SlashCommand = Extension.create({
+  name: 'slashCommand',
+  addProseMirrorPlugins() {
+    return [
+      Suggestion<SlashItem, SlashItem>({
+        editor: this.editor,
+        char: '/',
+        // 変換中の日本語入力と、コードの中では開かない
+        allow: ({ editor, state, range }) =>
+          !editor.view.composing && !state.doc.resolve(range.from).parent.type.spec.code,
+        items: ({ query }) => filterSlashItems(ALL_SLASH_ITEMS, query),
+        command: ({ editor, range, props: item }) => item.run(editor, range, slashContext),
+        render: () => {
+          const show = (next: {
+            items: SlashItem[];
+            command: (item: SlashItem) => void;
+            clientRect?: (() => DOMRect | null) | null;
+          }) => {
+            slash.value = {
+              items: next.items,
+              command: next.command,
+              clientRect: next.clientRect ?? null,
+            };
+          };
+          return {
+            onStart: (next) => {
+              slashSelected.value = 0;
+              show(next);
+            },
+            onUpdate: (next) => {
+              slashSelected.value = 0;
+              show(next);
+            },
+            onExit: () => {
+              slash.value = null;
+            },
+            onKeyDown: ({ event }) => {
+              const current = slash.value;
+              if (!current) return false;
+              const count = current.items.length;
+              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                if (count === 0) return true;
+                const step = event.key === 'ArrowDown' ? 1 : -1;
+                slashSelected.value = (slashSelected.value + step + count) % count;
+                return true;
+              }
+              if (event.key === 'Enter') {
+                const item = current.items[slashSelected.value];
+                if (!item) return false;
+                current.command(item);
+                return true;
+              }
+              return false;
+            },
+          };
+        },
+      }),
+    ];
+  },
+});
+
+// ---- ファイルの添付 ----
+const fileInput = useTemplateRef<HTMLInputElement>('fileInput');
+const uploading = ref(0);
+const uploadError = ref<string | null>(null);
+const controllers = new Set<AbortController>();
+
+watch(
+  () => uploading.value > 0,
+  (value) => emit('update:uploading', value),
+);
+
+function insertUploaded(file: UploadedFile) {
+  const { url, embed } = uploadedFileLink(file);
+  editor.value
+    ?.chain()
+    .focus()
+    .insertContent(
+      embed
+        ? { type: 'image', attrs: { src: url, alt: file.name } }
+        : { type: 'text', text: file.name, marks: [{ type: 'link', attrs: { href: url } }] },
+    )
+    .run();
+}
+
+async function uploadFiles(files: readonly File[]) {
+  const upload = props.uploadFile;
+  if (!upload || props.disabled || files.length === 0) return;
+  uploadError.value = null;
+  for (const file of files) {
+    const controller = new AbortController();
+    controllers.add(controller);
+    uploading.value += 1;
+    try {
+      insertUploaded(await upload(file, controller.signal));
+    } catch {
+      if (!controller.signal.aborted) uploadError.value = `${file.name} を添付できませんでした`;
+    } finally {
+      controllers.delete(controller);
+      uploading.value -= 1;
+    }
+  }
+}
+
+function onFileInput(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = [...(input.files ?? [])];
+  input.value = '';
+  void uploadFiles(files);
+}
+
+// ---- エディタ ----
+let outlineTimer: ReturnType<typeof setTimeout> | undefined;
+function scheduleOutline(target: Editor) {
+  clearTimeout(outlineTimer);
+  outlineTimer = setTimeout(
+    () => emit('outline', outlineFromDoc(target.state.doc)),
+    OUTLINE_DELAY_MS,
+  );
+}
+
+// 親が reactive に入れていても、Y と awareness は素の物で渡す（Proxy だと y-tiptap が型を見失う）
+const doc = toRaw(props.doc);
+const awareness = toRaw(props.awareness);
+
+const editor = useEditor({
+  editable: !props.disabled,
+  extensions: [
+    ...editorExtensions({ renderMarkdown: props.renderMarkdown }),
+    Collaboration.configure({ document: doc, field: COLLAB_FIELD }),
+    CollaborationCaret.configure({ provider: { awareness }, user: { ...props.user } }),
+    RemotePointers.configure({ awareness }),
+    TaskRefDecorations.configure({ tenant: props.tenant, tasks: () => props.tasks }),
+    SlashCommand,
+  ],
+  editorProps: {
+    attributes: {
+      class: `${KFM_CONTENT_CLASS} doc-editor__content`,
+      'aria-label': '本文',
+      'data-document-editor': '',
+    },
+    handlePaste: (_view, event) => {
+      if (!props.uploadFile || !shouldUploadPaste(event.clipboardData)) return false;
+      void uploadFiles([...event.clipboardData!.files]);
+      return true;
+    },
+    handleDrop: (view, event, _slice, moved) => {
+      const files = [...(event.dataTransfer?.files ?? [])];
+      if (moved || files.length === 0 || !props.uploadFile) return false;
+      const hit = view.posAtCoords({ left: event.clientX, top: event.clientY });
+      if (hit) editor.value?.commands.setTextSelection(hit.pos);
+      void uploadFiles(files);
+      return true;
+    },
+  },
+  onCreate: ({ editor: created }) => emit('outline', outlineFromDoc(created.state.doc)),
+  onUpdate: ({ editor: updated }) => scheduleOutline(updated),
+});
+
+watch(
+  () => props.disabled,
+  (disabled) => editor.value?.setEditable(!disabled),
+);
+watch(
+  () => props.tasks,
+  () => {
+    if (editor.value && !editor.value.isDestroyed) refreshTaskRefs(editor.value.view);
+  },
+);
+
+onBeforeUnmount(() => {
+  clearTimeout(outlineTimer);
+  for (const controller of controllers) controller.abort();
+});
+
+// ---- バブルメニューと表のメニュー ----
+const showTextMenu = ({ editor: target, from, to }: { editor: Editor; from: number; to: number }) =>
+  target.isEditable && from !== to && !target.isActive('codeBlock');
+const showTableMenu = ({ editor: target }: { editor: Editor }) =>
+  target.isEditable && target.isActive('table');
+
+function toggleLink() {
+  const target = editor.value;
+  if (!target) return;
+  if (target.isActive('link')) {
+    target.chain().focus().unsetLink().run();
+    return;
+  }
+  const href = window.prompt('リンクの URL')?.trim();
+  if (href) target.chain().focus().setLink({ href }).run();
+}
+
+/** カーソルのあるセルの位置。見出しの行（GFM の表の先頭行）かどうかも返す */
+function currentCell(target: Editor) {
+  const { $from } = target.state.selection;
+  for (let depth = $from.depth; depth > 2; depth -= 1) {
+    const node = $from.node(depth);
+    if (node.type.name === 'tableCell' || node.type.name === 'tableHeader') {
+      return { depth, column: $from.index(depth - 1), headerRow: $from.index(depth - 2) === 0 };
+    }
+  }
+  return null;
+}
+
+const inHeaderRow = () => (editor.value ? (currentCell(editor.value)?.headerRow ?? false) : false);
+
+/** GFM の桁そろえは列ごとなので、列のセルを全部そろえる */
+function alignColumn(align: 'left' | 'center' | 'right') {
+  const target = editor.value;
+  const cell = target && currentCell(target);
+  if (!target || !cell) return;
+  const { $from } = target.state.selection;
+  const tableDepth = cell.depth - 2;
+  const table = $from.node(tableDepth);
+  const tableStart = $from.start(tableDepth);
+  const tr = target.state.tr;
+  table.forEach((row, rowOffset) => {
+    row.forEach((node, cellOffset, index) => {
+      if (index !== cell.column) return;
+      tr.setNodeMarkup(tableStart + rowOffset + 1 + cellOffset, undefined, {
+        ...node.attrs,
+        align,
+      });
+    });
+  });
+  target.view.dispatch(tr);
+  target.commands.focus();
+}
+
+// ---- 外へ出す操作 ----
+function getMarkdown(): string {
+  return editor.value ? docToMarkdown(editor.value.getJSON()) : '';
+}
+
+function selectionText(): string {
+  const target = editor.value;
+  if (!target) return '';
+  const { from, to } = target.state.selection;
+  return selectionTitleFromText(target.state.doc.textBetween(from, to, ' '));
+}
+
+function focus() {
+  editor.value?.commands.focus();
+}
+
+function scrollTo(pos: number) {
+  const target = editor.value;
+  if (!target) return;
+  target
+    .chain()
+    .setTextSelection(pos + 1)
+    .focus()
+    .run();
+  (target.view.nodeDOM(pos) as HTMLElement | null)?.scrollIntoView?.({ block: 'start' });
+}
+
+/** 版へ戻す。文書の中身を置き換える 1 つの編集として送られ、取り消せる */
+function setMarkdown(markdown: string) {
+  editor.value?.commands.setContent(markdownToDoc(markdown));
+}
+
+defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
+</script>
+
+<template>
+  <div class="doc-editor flex flex-col gap-2">
+    <div
+      v-if="editor && !disabled"
+      role="toolbar"
+      aria-label="書式"
+      class="sticky top-0 z-10 flex flex-wrap items-center gap-1 border-b bg-background py-1"
+    >
+      <Button
+        v-for="level in [1, 2, 3] as const"
+        :key="level"
+        variant="ghost"
+        :ariaLabel="`見出し ${level}`"
+        :ariaPressed="editor.isActive('heading', { level }) ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleHeading({ level }).run()"
+      >
+        <template #icon>
+          <Heading1 v-if="level === 1" class="size-4" />
+          <Heading2 v-else-if="level === 2" class="size-4" />
+          <Heading3 v-else class="size-4" />
+        </template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="箇条書き"
+        :ariaPressed="editor.isActive('bulletList') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleBulletList().run()"
+      >
+        <template #icon><List class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="番号つきリスト"
+        :ariaPressed="editor.isActive('orderedList') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleOrderedList().run()"
+      >
+        <template #icon><ListOrdered class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="タスクリスト"
+        :ariaPressed="editor.isActive('taskList') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleTaskList().run()"
+      >
+        <template #icon><ListTodo class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="引用"
+        :ariaPressed="editor.isActive('blockquote') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleBlockquote().run()"
+      >
+        <template #icon><TextQuote class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="コードブロック"
+        :ariaPressed="editor.isActive('codeBlock') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleCodeBlock().run()"
+      >
+        <template #icon><SquareCode class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="表"
+        @click="editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()"
+      >
+        <template #icon><Table class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="アラート"
+        :ariaPressed="editor.isActive('kfmAlert') ? 'true' : 'false'"
+        @click="
+          editor.isActive('kfmAlert')
+            ? editor.chain().focus().lift('kfmAlert').run()
+            : editor.chain().focus().wrapIn('kfmAlert', { kind: 'note' }).run()
+        "
+      >
+        <template #icon><MessageSquareWarning class="size-4" /></template>
+      </Button>
+      <Button
+        v-if="uploadFile"
+        variant="ghost"
+        ariaLabel="ファイルを添付"
+        @click="fileInput?.click()"
+      >
+        <template #icon><Paperclip class="size-4" /></template>
+      </Button>
+      <span v-if="uploading > 0" class="text-xs text-muted-foreground" role="status">
+        添付中…
+      </span>
+      <span v-else-if="uploadError" class="text-xs text-destructive" role="alert">
+        {{ uploadError }}
+      </span>
+    </div>
+
+    <EditorContent :editor="editor" class="doc-editor__body" />
+
+    <BubbleMenu
+      v-if="editor"
+      :editor="editor"
+      plugin-key="docTextMenu"
+      :should-show="showTextMenu"
+      class="flex items-center gap-0.5 rounded-md border bg-popover p-1 shadow-md"
+    >
+      <Button
+        variant="ghost"
+        ariaLabel="太字"
+        :ariaPressed="editor.isActive('bold') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleBold().run()"
+      >
+        <template #icon><Bold class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="斜体"
+        :ariaPressed="editor.isActive('italic') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleItalic().run()"
+      >
+        <template #icon><Italic class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="取り消し線"
+        :ariaPressed="editor.isActive('strike') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleStrike().run()"
+      >
+        <template #icon><Strikethrough class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="コード"
+        :ariaPressed="editor.isActive('code') ? 'true' : 'false'"
+        @click="editor.chain().focus().toggleCode().run()"
+      >
+        <template #icon><Code class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="リンク"
+        :ariaPressed="editor.isActive('link') ? 'true' : 'false'"
+        @click="toggleLink"
+      >
+        <template #icon><Link class="size-4" /></template>
+      </Button>
+      <Button variant="ghost" label="タスクを作成" @click="emit('create-task')">
+        <template #icon><ListPlus class="size-4" /></template>
+      </Button>
+    </BubbleMenu>
+
+    <BubbleMenu
+      v-if="editor"
+      :editor="editor"
+      plugin-key="docTableMenu"
+      :should-show="showTableMenu"
+      :options="{ placement: 'bottom' }"
+      class="flex flex-wrap items-center gap-0.5 rounded-md border bg-popover p-1 shadow-md"
+      data-table-menu
+    >
+      <Button
+        variant="ghost"
+        ariaLabel="上に行を足す"
+        :disabled="inHeaderRow()"
+        @click="editor.chain().focus().addRowBefore().run()"
+      >
+        <template #icon><BetweenHorizontalStart class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="下に行を足す"
+        @click="editor.chain().focus().addRowAfter().run()"
+      >
+        <template #icon><BetweenHorizontalEnd class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="左に列を足す"
+        @click="editor.chain().focus().addColumnBefore().run()"
+      >
+        <template #icon><BetweenVerticalStart class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        ariaLabel="右に列を足す"
+        @click="editor.chain().focus().addColumnAfter().run()"
+      >
+        <template #icon><BetweenVerticalEnd class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        label="行を消す"
+        :disabled="inHeaderRow()"
+        @click="editor.chain().focus().deleteRow().run()"
+      />
+      <Button
+        variant="ghost"
+        label="列を消す"
+        @click="editor.chain().focus().deleteColumn().run()"
+      />
+      <Button variant="ghost" ariaLabel="左にそろえる" @click="alignColumn('left')">
+        <template #icon><AlignLeft class="size-4" /></template>
+      </Button>
+      <Button variant="ghost" ariaLabel="中央にそろえる" @click="alignColumn('center')">
+        <template #icon><AlignCenter class="size-4" /></template>
+      </Button>
+      <Button variant="ghost" ariaLabel="右にそろえる" @click="alignColumn('right')">
+        <template #icon><AlignRight class="size-4" /></template>
+      </Button>
+      <Button
+        variant="ghost"
+        tone="danger"
+        ariaLabel="表を消す"
+        @click="editor.chain().focus().deleteTable().run()"
+      >
+        <template #icon><Trash2 class="size-4" /></template>
+      </Button>
+    </BubbleMenu>
+
+    <DragHandle v-if="editor && !disabled" :editor="editor" class="doc-editor__drag-handle">
+      <GripVertical class="size-4" aria-hidden="true" />
+    </DragHandle>
+
+    <DocumentSlashMenu
+      v-if="slash"
+      :items="slash.items"
+      :selected="slashSelected"
+      :client-rect="slash.clientRect"
+      @select="slash.command($event)"
+    />
+
+    <input ref="fileInput" type="file" multiple hidden @change="onFileInput" />
+  </div>
+</template>
+
+<style>
+.doc-editor__content {
+  min-height: 12rem;
+  outline: none;
+}
+
+.doc-editor__content .collaboration-carets__caret {
+  position: relative;
+  margin-inline: -1px;
+  border-inline: 1px solid;
+  pointer-events: none;
+  word-break: normal;
+}
+
+.doc-editor__content .collaboration-carets__label {
+  position: absolute;
+  top: -1.4em;
+  left: -1px;
+  padding: 0 0.25rem;
+  border-radius: 3px 3px 3px 0;
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: normal;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.doc-remote-pointer {
+  position: relative;
+  display: inline-block;
+  width: 0;
+  height: 0;
+}
+
+.doc-remote-pointer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-style: solid;
+  border-width: 0 0 12px 8px;
+  border-color: transparent transparent transparent var(--pointer-color, #3b82f6);
+}
+
+.doc-remote-pointer__name {
+  position: absolute;
+  top: 12px;
+  left: 6px;
+  padding: 0 0.25rem;
+  border-radius: 3px;
+  background: var(--pointer-color, #3b82f6);
+  color: #fff;
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
+.doc-editor__drag-handle {
+  display: flex;
+  align-items: center;
+  cursor: grab;
+  color: var(--muted-foreground, #888);
+}
+
+.doc-code-block__diagram,
+.doc-permalink-preview,
+.doc-raw-block-view__preview {
+  user-select: none;
+}
+
+.doc-raw-block-view {
+  position: relative;
+}
+
+.doc-raw-block-view__label {
+  font-size: 0.7rem;
+  color: var(--muted-foreground, #888);
+}
+
+.doc-raw-block {
+  font-family: var(--font-mono, monospace);
+  white-space: pre-wrap;
+}
+
+/* lowlight（highlight.js の class）の配色。編集中のコードブロックだけで使う */
+.doc-code-block .hljs-comment,
+.doc-code-block .hljs-quote {
+  color: #6a737d;
+}
+.doc-code-block .hljs-keyword,
+.doc-code-block .hljs-selector-tag,
+.doc-code-block .hljs-built_in {
+  color: #d73a49;
+}
+.doc-code-block .hljs-string,
+.doc-code-block .hljs-attr,
+.doc-code-block .hljs-regexp {
+  color: #032f62;
+}
+.doc-code-block .hljs-number,
+.doc-code-block .hljs-literal,
+.doc-code-block .hljs-variable {
+  color: #005cc5;
+}
+.doc-code-block .hljs-title,
+.doc-code-block .hljs-section,
+.doc-code-block .hljs-type {
+  color: #6f42c1;
+}
+:root:not([data-theme='light']) .doc-code-block .hljs-comment,
+:root:not([data-theme='light']) .doc-code-block .hljs-quote {
+  color: #8b949e;
+}
+:root:not([data-theme='light']) .doc-code-block .hljs-keyword,
+:root:not([data-theme='light']) .doc-code-block .hljs-selector-tag,
+:root:not([data-theme='light']) .doc-code-block .hljs-built_in {
+  color: #ff7b72;
+}
+:root:not([data-theme='light']) .doc-code-block .hljs-string,
+:root:not([data-theme='light']) .doc-code-block .hljs-attr,
+:root:not([data-theme='light']) .doc-code-block .hljs-regexp {
+  color: #a5d6ff;
+}
+:root:not([data-theme='light']) .doc-code-block .hljs-number,
+:root:not([data-theme='light']) .doc-code-block .hljs-literal,
+:root:not([data-theme='light']) .doc-code-block .hljs-variable {
+  color: #79c0ff;
+}
+:root:not([data-theme='light']) .doc-code-block .hljs-title,
+:root:not([data-theme='light']) .doc-code-block .hljs-section,
+:root:not([data-theme='light']) .doc-code-block .hljs-type {
+  color: #d2a8ff;
+}
+</style>

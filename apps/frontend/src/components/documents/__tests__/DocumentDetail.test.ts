@@ -1,12 +1,39 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import type { Editor } from '@tiptap/core';
+import { shallowRef, type ShallowRef } from 'vue';
+import { Awareness } from 'y-protocols/awareness';
+import * as Y from 'yjs';
+
+import type { CollabSnapshot } from '@/composables/useDocumentCollab';
+import { toInitialState } from '@/lib/documents/editor/codec';
 
 /*
- * MarkdownEditor (CodeMirror) は happy-dom では起動できないため textarea の代役に差し替える。
+ * 共同編集のセッション（fetch と EventSource の手順）は useDocumentCollab.test.ts で確かめる。
+ * ここでは状態を外から与え、画面の出し分けだけを見る。
  */
-vi.mock('@/components/markdown/MarkdownEditor.vue', async () => ({
-  default: (await import('@/components/markdown/__tests__/markdown-editor-stub')).default,
+const collab = vi.hoisted(() => ({
+  state: null as unknown as ShallowRef<CollabSnapshot | null>,
+  options: null as unknown as {
+    enabled: () => boolean;
+    onFlushed?: (file: unknown, markdown: string) => void;
+  },
+  unsaved: false,
+  flushNow: vi.fn(),
+  dismissReset: vi.fn(),
+}));
+vi.mock('@/composables/useDocumentCollab', () => ({
+  useDocumentCollab: (options: typeof collab.options) => {
+    collab.options = options;
+    collab.state = shallowRef(null);
+    return {
+      state: collab.state,
+      hasUnsaved: () => collab.unsaved,
+      flushNow: collab.flushNow,
+      dismissReset: collab.dismissReset,
+    };
+  },
 }));
 
 import DocumentDetail from '../DocumentDetail.vue';
@@ -28,37 +55,36 @@ const meta = {
   etag: ETAG,
 };
 
-type Put = { ifMatch: string | null; body: unknown };
-
-let putStatus: number;
-let puts: Put[];
 let patches: unknown[];
-/** メタデータの応答のファイル名。他の人の改名を表す */
-let metaName: string;
+let taskFetches: number;
 let queryClient: QueryClient;
 let content: string;
-/** 本文の応答に付く ETag。既定はメタデータと同じ */
-let contentEtag: string;
 
 beforeEach(() => {
   window.history.replaceState(null, '', '/acme/projects/ENG/docs/file-1');
-  putStatus = 200;
-  puts = [];
   patches = [];
-  metaName = meta.name;
+  taskFetches = 0;
   queryClient = new QueryClient();
   content = '旧い本文';
-  contentEtag = ETAG;
+  collab.unsaved = false;
+  collab.flushNow.mockReset();
+  collab.dismissReset.mockReset();
   vi.stubGlobal('fetch', async (input: Request | string, init?: RequestInit) => {
     if (typeof input === 'string') {
-      // POST /internal/render-description
+      // POST /internal/render-description。KEY-N は描画と同じくリンクにする
       const { description } = JSON.parse(init?.body as string) as { description: string };
-      return Response.json({ html: `<p>${description}</p>` });
+      const linked = description.replace(
+        /ENG-\d+/g,
+        (ref) => `<a class="kfm-task-ref" href="/acme/projects/ENG/tasks/${ref}">${ref}</a>`,
+      );
+      return Response.json({ html: `<p>${linked}</p>` });
     }
     const url = new URL(input.url);
     const path = url.pathname;
+    if (path.endsWith('/auth/me')) return Response.json({ id: 'user-1', username: 'hanako' });
     if (path.endsWith('/drive/folders')) return Response.json([{ id: 'root-1' }]);
     if (path.endsWith('/drive/files/file-1/tasks')) {
+      taskFetches += 1;
       return Response.json({
         tasks: [
           {
@@ -80,19 +106,37 @@ beforeEach(() => {
         ],
       });
     }
-    if (path === '/api/v1/drive/files/file-1/content') {
-      return new Response(content, { headers: { ETag: contentEtag } });
+    if (path.endsWith('/drive/files/file-1/revisions')) {
+      return Response.json({
+        revisions: [
+          {
+            id: 'rev-1',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-01T00:00:00Z',
+            editors: [],
+            size: 20,
+          },
+        ],
+      });
     }
-    if (path.endsWith('/drive/files/file-1/content') && input.method === 'PUT') {
-      puts.push({ ifMatch: input.headers.get('If-Match'), body: await input.json() });
-      if (putStatus !== 200) return Response.json({ message: 'x' }, { status: putStatus });
-      return Response.json({ ...meta, etag: '"sha256:new"' });
+    if (path.endsWith('/drive/files/file-1/revisions/rev-1')) {
+      return Response.json({
+        id: 'rev-1',
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-01T00:00:00Z',
+        editors: [],
+        body: '# 昔の版\n',
+      });
+    }
+    if (path === '/api/v1/drive/files/file-1/content') {
+      return new Response(content, { headers: { ETag: ETAG } });
     }
     if (path.endsWith('/drive/files/file-1') && input.method === 'PATCH') {
-      patches.push(await input.json());
-      return Response.json({ ...meta, name: metaName });
+      const body = (await input.json()) as { name: string };
+      patches.push(body);
+      return Response.json({ ...meta, name: body.name });
     }
-    if (path.endsWith('/drive/files/file-1')) return Response.json({ ...meta, name: metaName });
+    if (path.endsWith('/drive/files/file-1')) return Response.json(meta);
     return Response.json({ message: 'not found' }, { status: 404 });
   });
 });
@@ -102,7 +146,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-function mountDetail(options: { editing?: boolean } = {}) {
+function mountDetail() {
   return mount(DocumentDetail, {
     props: {
       tenantId: 'tenant-1' as TenantUuid,
@@ -110,7 +154,6 @@ function mountDetail(options: { editing?: boolean } = {}) {
       projectId: 'project-1' as ProjectUuid,
       projectKey: 'ENG',
       fileId: 'file-1',
-      initialEditing: options.editing ?? false,
       initialHtml: null,
       initialSource: null,
     },
@@ -122,9 +165,39 @@ function mountDetail(options: { editing?: boolean } = {}) {
   });
 }
 
-async function editBody(wrapper: ReturnType<typeof mountDetail>, text: string) {
-  await wrapper.get('textarea').setValue(text);
+const collabEnabled = () => collab.options?.enabled() ?? false;
+
+/** セッションの状態を差し替える。文書は保存済みの本文から作る */
+function setCollab(patch: Partial<CollabSnapshot> = {}) {
+  const current = collab.state.value;
+  let doc = current?.doc;
+  if (!doc) {
+    doc = new Y.Doc();
+    Y.applyUpdate(doc, toInitialState(content));
+  }
+  collab.state.value = {
+    status: 'synced',
+    saveState: 'saved',
+    generation: 1,
+    doc,
+    awareness: current?.awareness ?? new Awareness(doc),
+    participants: [{ clientId: doc.clientID, name: 'hanako', color: '#ef4444', self: true }],
+    reset: false,
+    ...current,
+    ...patch,
+  } as CollabSnapshot;
 }
+
+async function synced(patch: Partial<CollabSnapshot> = {}) {
+  setCollab({ status: 'synced', ...patch });
+  // エディタは非同期のコンポーネント
+  await vi.waitFor(() => {
+    if (!document.querySelector('[data-document-editor]')) throw new Error('editor not mounted');
+  });
+}
+
+const editorOf = (wrapper: ReturnType<typeof mountDetail>) =>
+  (wrapper.get('[data-document-editor]').element as unknown as { editor: Editor }).editor;
 
 describe('DocumentDetail 読み込みの失敗', () => {
   function failMeta(status: number) {
@@ -233,222 +306,259 @@ describe('DocumentDetail 閲覧', () => {
       }
       return original(input, init);
     });
-    const wrapper = mountDetail({ editing: true });
+    const wrapper = mountDetail();
     await flushPromises();
 
     expect(wrapper.text()).toContain('ドキュメントが見つかりません');
-    expect(wrapper.find('form').exists()).toBe(false);
+    expect(collabEnabled()).toBe(false);
   });
 });
 
-describe('DocumentDetail 編集', () => {
-  it('保存は読み込んだ時点の ETag を If-Match に付けて本文を送り、閲覧へ戻る', async () => {
-    const wrapper = mountDetail({ editing: true });
+describe('DocumentDetail 共同編集', () => {
+  it('synced までは保存済みの本文を描画し、その後エディタに替える', async () => {
+    const wrapper = mountDetail();
     await flushPromises();
-    await editBody(wrapper, '新しい本文');
+    expect(collabEnabled()).toBe(true);
+    expect(wrapper.get('[data-document-body] .kfm-content').html()).toContain('<p>旧い本文</p>');
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(false);
 
-    await wrapper.get('form').trigger('submit');
+    setCollab({ status: 'connecting' });
     await flushPromises();
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(false);
 
-    expect(puts).toEqual([{ ifMatch: ETAG, body: { content: '新しい本文' } }]);
-    expect(wrapper.find('form').exists()).toBe(false);
-    expect(window.location.search).toBe('');
+    await synced();
+    expect(wrapper.get('[data-document-editor]').text()).toContain('旧い本文');
+    expect(wrapper.find('h1').exists()).toBe(false);
+    expect((wrapper.get('#document-title').element as HTMLInputElement).value).toBe('仕様');
   });
 
-  it('If-Match は本文の応答の ETag で、メタデータの ETag が新しくても使わない', async () => {
-    // メタデータと本文は別々に取る。その間に他の人が保存するとメタデータの ETag だけが新しくなる
-    contentEtag = '"sha256:body"';
-    const wrapper = mountDetail({ editing: true });
+  it('readonly では閲覧のままで、タイトルは見出しのまま', async () => {
+    const wrapper = mountDetail();
     await flushPromises();
-    await editBody(wrapper, '新しい本文');
-
-    await wrapper.get('form').trigger('submit');
+    setCollab({ status: 'readonly' });
     await flushPromises();
-
-    expect(puts).toEqual([{ ifMatch: '"sha256:body"', body: { content: '新しい本文' } }]);
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(false);
+    expect(wrapper.get('h1').text()).toBe('仕様');
+    expect(wrapper.find('#document-title').exists()).toBe(false);
+    expect(wrapper.find('[data-save-state]').exists()).toBe(false);
   });
 
-  async function submitConflict(wrapper: ReturnType<typeof mountDetail>) {
-    putStatus = 412;
+  it('エディタの選択を「タスクを作成」の題にする', async () => {
+    const wrapper = mountDetail();
     await flushPromises();
-    await editBody(wrapper, '自分の編集');
-    await wrapper.get('form').trigger('submit');
+    await synced();
+    const editor = editorOf(wrapper);
+    editor.commands.setTextSelection({ from: 1, to: 3 });
+
+    const create = wrapper.findAll('button').find((button) => button.text() === 'タスクを作成')!;
+    await create.trigger('click');
     await flushPromises();
-
-    const alert = wrapper.get('[role="alert"]');
-    expect(alert.text()).toContain('他の人が更新しました');
-    expect(wrapper.find('form').exists()).toBe(true);
-    // 他の人の保存で本文と ETag が進んでいる
-    content = '他の人の本文';
-    contentEtag = '"sha256:theirs"';
-    return alert;
-  }
-
-  it('412 のあと「最新を読み込む」は下書きを捨てて最新の本文から編集し直す', async () => {
-    const wrapper = mountDetail({ editing: true });
-    const alert = await submitConflict(wrapper);
-
-    await alert.get('button').trigger('click');
-    await flushPromises();
-
-    expect(wrapper.text()).not.toContain('他の人が更新しました');
-    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe('他の人の本文');
-    expect(puts).toHaveLength(1);
+    const dialog = wrapper.getComponent({ name: 'CreateTaskDialog' });
+    expect(dialog.props('open')).toBe(true);
+    expect(dialog.props('initialTitle')).toBe('旧い');
   });
 
-  it('412 のあと「自分の下書きで上書き」だけが新しい ETag で下書きを送る', async () => {
-    const wrapper = mountDetail({ editing: true });
-    const alert = await submitConflict(wrapper);
-
-    putStatus = 200;
-    await alert.findAll('button')[1]!.trigger('click');
+  it('保存の状態を出す', async () => {
+    const wrapper = mountDetail();
     await flushPromises();
-
-    expect(puts).toEqual([
-      { ifMatch: ETAG, body: { content: '自分の編集' } },
-      { ifMatch: '"sha256:theirs"', body: { content: '自分の編集' } },
-    ]);
-    expect(wrapper.find('form').exists()).toBe(false);
-  });
-
-  it('本文だけを直して上書きしても、他の人が変えたタイトルを下書きの名前へ戻さない', async () => {
-    const wrapper = mountDetail({ editing: true });
-    const alert = await submitConflict(wrapper);
-    // 412 の間に他の人がタイトルも変えた
-    metaName = '改名後.md';
-
-    putStatus = 200;
-    await alert.findAll('button')[1]!.trigger('click');
+    await synced({ saveState: 'saving' });
+    expect(wrapper.get('[data-save-state]').text()).toBe('保存中…');
+    setCollab({ saveState: 'saved' });
     await flushPromises();
-
-    expect(puts).toHaveLength(2);
-    expect(patches).toEqual([]);
-  });
-
-  it('メタデータを取り直して名前が変わっても、タイトルに触れていなければ未保存の変更にしない', async () => {
-    const confirm = vi.fn(() => false);
-    vi.stubGlobal('confirm', confirm);
-    const wrapper = mountDetail({ editing: true });
+    expect(wrapper.get('[data-save-state]').text()).toBe('保存済み');
+    setCollab({ saveState: 'quota' });
     await flushPromises();
-    metaName = '改名後.md';
-    await queryClient.refetchQueries();
-    await flushPromises();
-
-    const cancel = wrapper.findAll('button').find((button) => button.text() === 'キャンセル')!;
-    await cancel.trigger('click');
-
-    expect(confirm).not.toHaveBeenCalled();
-    expect(wrapper.find('form').exists()).toBe(false);
-    // 取り直した名前が出ている（取り直しが効いている）
-    expect(wrapper.get('h1').text()).toBe('改名後');
-  });
-
-  it('タイトルを変えたときだけ改名を送る', async () => {
-    const wrapper = mountDetail({ editing: true });
-    await flushPromises();
-    await wrapper.get('input').setValue('新しい仕様');
-
-    await wrapper.get('form').trigger('submit');
-    await flushPromises();
-
-    expect(puts).toEqual([]);
-    expect(patches).toEqual([{ name: '新しい仕様.md' }]);
+    expect(wrapper.get('[data-save-state]').text()).toBe('保存容量の上限を超えています');
   });
 
   it.each([
-    ['Cmd+S', { metaKey: true }],
-    ['Ctrl+S', { ctrlKey: true }],
-  ])('%s で保存する', async (_label, modifier) => {
-    const wrapper = mountDetail({ editing: true });
+    ['offline', '接続が切れています。つながり次第保存します'],
+    ['forbidden', 'このドキュメントを編集できなくなりました'],
+    ['outdated', '画面が古くなりました。再読み込みしてください'],
+  ] as const)('%s ではエディタを残して編集を止め、知らせる', async (status, message) => {
+    const wrapper = mountDetail();
     await flushPromises();
-    await editBody(wrapper, 'ショートカットで保存');
+    await synced();
+    setCollab({ status });
+    await flushPromises();
+    expect(wrapper.text()).toContain(message);
+    expect(editorOf(wrapper).isEditable).toBe(false);
+  });
 
-    const event = new KeyboardEvent('keydown', { key: 's', cancelable: true, ...modifier });
+  it('大きすぎる本文は閲覧の描画のまま知らせる', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    setCollab({ status: 'too-large' });
+    await flushPromises();
+    expect(wrapper.text()).toContain('このドキュメントは大きすぎて共同編集できません');
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(false);
+    expect(wrapper.get('[data-document-body] .kfm-content').html()).toContain('旧い本文');
+  });
+
+  it('reset を知らせ、閉じると dismissReset を呼ぶ', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced({ reset: true });
+    expect(wrapper.text()).toContain('最新の本文を読み込みました');
+    const close = wrapper.findAll('button').find((button) => button.text() === '閉じる')!;
+    await close.trigger('click');
+    expect(collab.dismissReset).toHaveBeenCalledOnce();
+  });
+
+  it('⌘S / Ctrl+S で flushNow を呼ぶ。修飾キーなしの s では呼ばない', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', cancelable: true }));
+    expect(collab.flushNow).not.toHaveBeenCalled();
+    const event = new KeyboardEvent('keydown', { key: 's', ctrlKey: true, cancelable: true });
     window.dispatchEvent(event);
-    await flushPromises();
-
+    expect(collab.flushNow).toHaveBeenCalledOnce();
     expect(event.defaultPrevented).toBe(true);
-    expect(puts).toHaveLength(1);
-    expect(puts[0]!.body).toEqual({ content: 'ショートカットで保存' });
+    wrapper.unmount();
   });
 
-  it('修飾キーなしの s では保存しない', async () => {
-    const wrapper = mountDetail({ editing: true });
+  it('flush が本文を書いたら、本文とメタデータを置き換え、関連タスクを取り直す', async () => {
+    mountDetail();
     await flushPromises();
-    await editBody(wrapper, '変更');
-
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's' }));
+    await synced();
+    const before = taskFetches;
+    collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, '新しい本文\n');
     await flushPromises();
-
-    expect(puts).toHaveLength(0);
+    const cached = queryClient
+      .getQueryCache()
+      .findAll()
+      .map((query) => query.state.data)
+      .find((data) => (data as { body?: string } | undefined)?.body !== undefined);
+    expect(cached).toEqual({ body: '新しい本文\n', etag: '"sha256:new"' });
+    expect(taskFetches).toBe(before + 1);
   });
 
-  it('未保存でキャンセルするときは確認し、断れば編集を続ける', async () => {
+  it('未保存の変更がある間は、離脱とリンクの移動を確認する', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    collab.unsaved = true;
+    const unload = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(unload);
+    expect(unload.defaultPrevented).toBe(true);
+
     const confirm = vi.fn(() => false);
     vi.stubGlobal('confirm', confirm);
-    const wrapper = mountDetail({ editing: true });
-    await flushPromises();
-    await editBody(wrapper, '未保存');
-
-    const cancel = wrapper.findAll('button').find((button) => button.text() === 'キャンセル')!;
-    await cancel.trigger('click');
-
+    const link = wrapper.get('aside a').element as HTMLAnchorElement;
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true });
+    link.dispatchEvent(click);
     expect(confirm).toHaveBeenCalled();
-    expect(wrapper.find('form').exists()).toBe(true);
+    expect(click.defaultPrevented).toBe(true);
+
+    collab.unsaved = false;
+    const clean = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(clean);
+    expect(clean.defaultPrevented).toBe(false);
+  });
+});
+
+describe('DocumentDetail タイトル', () => {
+  it('フォーカスが外れたときと Enter で改名を送り、変えていなければ送らない', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const input = wrapper.get('#document-title');
+
+    await input.trigger('blur');
+    await flushPromises();
+    expect(patches).toEqual([]);
+
+    await input.setValue('新しい仕様');
+    await input.trigger('blur');
+    await flushPromises();
+    expect(patches).toEqual([{ name: '新しい仕様.md' }]);
+
+    await input.setValue('もっと新しい仕様');
+    await input.trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(patches).toEqual([{ name: '新しい仕様.md' }, { name: 'もっと新しい仕様.md' }]);
   });
 
-  it('本文の入力欄が貼り付けたファイルを上げている間は保存を止め、終われば保存できる', async () => {
-    const wrapper = mountDetail({ editing: true });
+  it('空のタイトルは送らずに知らせる', async () => {
+    const wrapper = mountDetail();
     await flushPromises();
-    await editBody(wrapper, '画像つきの本文');
-    const editor = wrapper.getComponent({ name: 'MarkdownEditorStub' });
-    expect(typeof editor.props('uploadFile')).toBe('function');
-    expect(editor.props('uploadScope')).toBe('file-1');
-    const saveButton = wrapper.get('button[type="submit"]');
-    expect(saveButton.attributes('disabled')).toBeUndefined();
+    await synced();
+    const input = wrapper.get('#document-title');
+    await input.setValue('  ');
+    await input.trigger('blur');
+    await flushPromises();
+    expect(patches).toEqual([]);
+    expect(wrapper.get('[role="alert"]').text()).toBe('タイトルを入力してください');
+  });
+});
 
-    editor.vm.$emit('update:uploading', true);
+describe('DocumentDetail タスクの札', () => {
+  it('閲覧の本文の参照に、関連タスクの札とホバーのカードを付ける', async () => {
+    content = 'ENG-1 と ENG-9 を参照';
+    const wrapper = mountDetail();
     await flushPromises();
-    expect(saveButton.attributes('disabled')).toBeDefined();
-    // ボタンを押さない経路（form の submit・Cmd+S）でも保存しない
-    await wrapper.get('form').trigger('submit');
-    window.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 's', metaKey: true, cancelable: true }),
+    setCollab({ status: 'readonly' });
+    await flushPromises();
+    const chips = wrapper.findAll('[data-document-body] .doc-task-chip');
+    expect(chips.map((chip) => chip.text())).toEqual(['手で結んだタスク']);
+    expect(wrapper.findComponent({ name: 'TaskRefHoverCard' }).exists()).toBe(true);
+  });
+
+  it('エディタの参照にも札を付ける', async () => {
+    content = 'ENG-2 を参照';
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    await flushPromises();
+    expect(wrapper.get('[data-document-editor] .doc-task-chip').text()).toBe(
+      '本文から結んだタスク',
     );
-    await flushPromises();
-    expect(puts).toEqual([]);
+  });
+});
 
-    editor.vm.$emit('update:uploading', false);
+describe('DocumentDetail 変更履歴', () => {
+  it('「履歴」で履歴を出し、版に戻すとエディタの本文が変わる', async () => {
+    const wrapper = mountDetail();
     await flushPromises();
-    expect(saveButton.attributes('disabled')).toBeUndefined();
-    await wrapper.get('form').trigger('submit');
+    await synced();
+    const history = wrapper.findAll('button').find((button) => button.text() === '履歴')!;
+    await history.trigger('click');
+    await vi.waitFor(() => {
+      if (!wrapper.find('[data-revision]').exists()) throw new Error('history not loaded');
+    });
+    // エディタは隠すだけで残す
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+    await wrapper.get('[data-revision]').trigger('click');
     await flushPromises();
-    expect(puts).toEqual([{ ifMatch: ETAG, body: { content: '画像つきの本文' } }]);
+    await vi.waitFor(() => {
+      const restore = wrapper.findAll('button').find((button) => button.text() === 'この版に戻す');
+      if (!restore || restore.attributes('disabled') !== undefined) throw new Error('not ready');
+    });
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'この版に戻す')!
+      .trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-revision]').exists()).toBe(false);
+    expect(editorOf(wrapper).getText().trim()).toBe('昔の版');
   });
 
-  it('保存の応答を待つ間はタイトルと本文を編集できない', async () => {
-    // 待つ間の追記は送った本文に入らず、成功で下書きごと閉じて失われる
-    let release!: () => void;
-    const original = globalThis.fetch;
-    vi.stubGlobal('fetch', async (input: Request | string, init?: RequestInit) => {
-      if (typeof input !== 'string' && input.method === 'PUT') {
-        await new Promise<void>((resolve) => (release = resolve));
-      }
-      return original(input, init);
+  it('読むだけの人は履歴を見られるが、戻す操作は無い', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    setCollab({ status: 'readonly' });
+    await flushPromises();
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '履歴')!
+      .trigger('click');
+    await vi.waitFor(() => {
+      if (!wrapper.find('[data-revision]').exists()) throw new Error('history not loaded');
     });
-    const wrapper = mountDetail({ editing: true });
+    await wrapper.get('[data-revision]').trigger('click');
     await flushPromises();
-    await editBody(wrapper, '送る本文');
-
-    await wrapper.get('form').trigger('submit');
-    await flushPromises();
-
-    expect(wrapper.get('input').attributes('disabled')).toBeDefined();
-    expect(wrapper.get('textarea').attributes('disabled')).toBeDefined();
-
-    release();
-    await flushPromises();
-    expect(puts).toEqual([{ ifMatch: ETAG, body: { content: '送る本文' } }]);
+    expect(wrapper.text()).not.toContain('この版に戻す');
   });
 });
 
@@ -467,38 +577,6 @@ describe('DocumentDetail 通信の失敗', () => {
       return original(input, init);
     });
   }
-
-  it('本文の保存で通信が切れたら、下書きを残してエラーを出す', async () => {
-    failRequest('PUT', '/drive/files/file-1/content');
-    const wrapper = mountDetail({ editing: true });
-    await flushPromises();
-    await editBody(wrapper, '送れなかった本文');
-
-    await wrapper.get('form').trigger('submit');
-    await flushPromises();
-
-    expect(wrapper.get('[role="alert"]').text()).toBe('保存できませんでした');
-    const textarea = wrapper.get('textarea');
-    expect((textarea.element as HTMLTextAreaElement).value).toBe('送れなかった本文');
-    expect(textarea.attributes('disabled')).toBeUndefined();
-  });
-
-  it('改名で通信が切れたら、本文は保存済みと分かるエラーを出して編集を続ける', async () => {
-    failRequest('PATCH', '/drive/files/file-1');
-    const wrapper = mountDetail({ editing: true });
-    await flushPromises();
-    await editBody(wrapper, '新しい本文');
-    await wrapper.get('input').setValue('新しい仕様');
-
-    await wrapper.get('form').trigger('submit');
-    await flushPromises();
-
-    expect(puts).toHaveLength(1);
-    expect(wrapper.get('[role="alert"]').text()).toBe(
-      '本文は保存しましたが、タイトルを変更できませんでした',
-    );
-    expect((wrapper.get('input').element as HTMLInputElement).value).toBe('新しい仕様');
-  });
 
   it('作成ダイアログを開いてから担当者候補を取得する', async () => {
     const member = { id: 'user-1', username: 'yupix', avatar_url: null };
@@ -541,7 +619,7 @@ describe('DocumentDetail のタスク作成', () => {
   /** 本文の文字を選んで T で開く。作成ダイアログの initialTitle に選択範囲が入る */
   async function openWithSelection(wrapper: ReturnType<typeof mountDetail>) {
     await flushPromises();
-    const body = wrapper.get({ ref: 'body' }).element;
+    const body = wrapper.get('[data-document-body]').element;
     window.getSelection()!.selectAllChildren(body);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', cancelable: true }));
     await flushPromises();
@@ -624,11 +702,14 @@ describe('DocumentDetail の T ショートカット', () => {
     expect(createOpen(wrapper)).toBe(true);
   });
 
-  it('編集中は T で開かない', async () => {
-    const wrapper = mountDetail({ editing: true });
+  it('焦点がエディタにあるときは T で開かない', async () => {
+    const wrapper = mountDetail();
     await flushPromises();
-    expect(wrapper.find('form').exists()).toBe(true);
-    pressT();
+    await synced();
+    const editor = wrapper.get('[data-document-editor]').element;
+    editor.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 't', bubbles: true, cancelable: true }),
+    );
     await flushPromises();
     expect(createOpen(wrapper)).toBe(false);
   });

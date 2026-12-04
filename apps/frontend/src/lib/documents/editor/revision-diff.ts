@@ -31,10 +31,19 @@ export function diffDocs(prev: PMNode, next: PMNode): DocDiff {
 
 function removedElement(slice: Slice, serializer: DOMSerializer): HTMLElement {
   const inline = slice.content.firstChild?.isInline ?? true;
-  const element = document.createElement(inline ? 'span' : 'div');
+  // ブロックの途中で切れた範囲は、空の見出しや段落にならないよう字だけを出す
+  const whole = !inline && slice.openStart === 0 && slice.openEnd === 0;
+  const element = document.createElement(whole ? 'div' : 'span');
   element.className = 'doc-diff-removed';
   element.contentEditable = 'false';
-  element.append(serializer.serializeFragment(slice.content));
+  if (whole) {
+    element.append(serializer.serializeFragment(slice.content));
+    for (const empty of element.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+      if (!empty.textContent?.trim()) empty.remove();
+    }
+  } else {
+    element.textContent = slice.content.textBetween(0, slice.content.size, ' ');
+  }
   return element;
 }
 

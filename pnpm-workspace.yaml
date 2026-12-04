@@ -21,7 +21,6 @@ catalog:
   '@koyori-app/ui-vue': 0.15.0
   '@lezer/highlight': 1.2.5
   '@tiptap/core': 3.35.1
-  '@tiptap/extension-bubble-menu': 3.35.1
   '@tiptap/extension-code-block-lowlight': 3.35.1
   '@tiptap/extension-collaboration': 3.35.1
   '@tiptap/extension-collaboration-caret': 3.35.1

@@ -4,7 +4,7 @@
 import type { Editor, Range } from '@tiptap/core';
 import { ALERT_KINDS, type AlertKind } from './schema';
 
-export type SlashContext = {
+type SlashContext = {
   /** ファイルを選ぶダイアログを開く（選んだ後のアップロードはエディタが行う） */
   attachFile: () => void;
 };

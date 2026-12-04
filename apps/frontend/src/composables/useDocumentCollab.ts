@@ -33,7 +33,7 @@ import {
 type DriveFile = components['schemas']['DriveFileResponse'];
 type CollabState = components['schemas']['CollabStateResponse'];
 
-export type CollabStatus =
+type CollabStatus =
   | 'connecting'
   | 'readonly'
   | 'synced'
@@ -42,15 +42,15 @@ export type CollabStatus =
   | 'gone'
   | 'too-large'
   | 'outdated';
-export type SaveState = 'saved' | 'saving' | 'unsaved' | 'quota';
+type SaveState = 'saved' | 'saving' | 'unsaved' | 'quota';
 export type CollabUser = { name: string; color: string };
-export type Participant = CollabUser & { clientId: number; self: boolean };
+type Participant = CollabUser & { clientId: number; self: boolean };
 export type CollabCodec = {
   toInitialState: (markdown: string) => Uint8Array;
   toMarkdown: (doc: Y.Doc) => string;
 };
 
-export const COLLAB_TIMING = {
+const COLLAB_TIMING = {
   /** 自分の更新が受理されてから flush するまで */
   flushDelay: 2000,
   /** 入力が続いても、この間隔で 1 回は flush する */
@@ -77,7 +77,7 @@ const COLORS = [
   '#d6409f',
 ];
 
-export function userColor(userId: string): string {
+function userColor(userId: string): string {
   let hash = 0;
   for (const char of userId) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
   return COLORS[hash % COLORS.length]!;
@@ -112,7 +112,7 @@ export type CollabSessionOptions = {
   /** 状態が変わるたびに呼ぶ */
   onChange?: () => void;
   /** flush が本文を書いた（または書き済みを確かめた）ときに呼ぶ */
-  onFlushed?: (file: DriveFile) => void;
+  onFlushed?: (file: DriveFile, markdown: string) => void;
   timing?: Partial<typeof COLLAB_TIMING>;
   visibility?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>;
 };
@@ -240,7 +240,7 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   function scheduleAwareness() {
     if (timers.awareness !== undefined || !epoch || stopped()) return;
-    const wait = Math.max(0, awarenessSentAt + timing.awarenessThrottle - Date.now());
+    const wait = Math.max(0, awarenessSentAt + timing.awarenessThrottle - performance.now());
     timers.awareness = setTimeout(() => {
       timers.awareness = undefined;
       void sendAwareness();
@@ -252,7 +252,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     const clients = [...awarenessDirty].filter((id) => snapshot.awareness.meta.has(id));
     awarenessDirty = new Set();
     if (clients.length === 0) return;
-    awarenessSentAt = Date.now();
+    awarenessSentAt = performance.now();
     const update = encodeAwarenessUpdate(snapshot.awareness, clients);
     // 届かなくても受け手が 30 秒で消すので、失敗は捨てる
     await fetchClient
@@ -424,7 +424,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       pending.splice(0, count);
       lastOwnSeq = Math.max(lastOwnSeq, result.data.seq);
       markSeen(result.data.seq);
-      unflushedSince ??= Date.now();
+      unflushedSince ??= performance.now();
       retryDelay = 1000;
       if (snapshot.status === 'offline') set({ status: 'synced' });
       scheduleFlush();
@@ -440,9 +440,10 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   function scheduleFlush(delay?: number) {
     clearTimeout(timers.flush);
-    const since = unflushedSince ?? Date.now();
+    const since = unflushedSince ?? performance.now();
     const wait =
-      delay ?? Math.min(timing.flushDelay, Math.max(0, timing.flushMax - (Date.now() - since)));
+      delay ??
+      Math.min(timing.flushDelay, Math.max(0, timing.flushMax - (performance.now() - since)));
     timers.flush = setTimeout(() => void flush(), wait);
   }
 
@@ -461,6 +462,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     flushing = true;
     const sentEpoch = epoch;
+    const markdown = codec.toMarkdown(snapshot.doc);
     let result;
     try {
       result = await fetchClient
@@ -470,7 +472,7 @@ export function createCollabSession(options: CollabSessionOptions) {
             epoch: sentEpoch,
             schema: options.schemaVersion,
             seq,
-            markdown: codec.toMarkdown(snapshot.doc),
+            markdown,
           },
         })
         .catch(() => null);
@@ -484,7 +486,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     if (result.data) {
       flushedSeq = Math.max(flushedSeq, result.data.flushed_seq);
-      options.onFlushed?.(result.data.file);
+      options.onFlushed?.(result.data.file, markdown);
       const done = pending.length === 0 && flushedSeq >= lastOwnSeq;
       if (done) unflushedSince = null;
       if (snapshot.status === 'offline') snapshot.status = 'synced';
@@ -682,7 +684,7 @@ export function useDocumentCollab(options: {
   user: MaybeRefOrGetter<{ id: string; name: string } | null>;
   schemaVersion: number;
   loadCodec: () => Promise<CollabCodec>;
-  onFlushed?: (file: DriveFile) => void;
+  onFlushed?: (file: DriveFile, markdown: string) => void;
 }) {
   const state = shallowRef<CollabSnapshot | null>(null);
   let session: CollabSession | null = null;
