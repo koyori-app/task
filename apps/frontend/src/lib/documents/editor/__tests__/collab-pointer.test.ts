@@ -18,8 +18,9 @@ function setup() {
   const doc = new Y.Doc();
   Y.applyUpdate(doc, toInitialState('一行目の段落\n\n二行目\n'));
   const awareness = new Awareness(doc);
+  const host = document.createElement('div');
   const editor = new Editor({
-    element: document.createElement('div'),
+    element: host,
     extensions: [
       ...documentExtensions(),
       Collaboration.configure({ document: doc, field: COLLAB_FIELD }),
@@ -30,45 +31,70 @@ function setup() {
   const remote = new Awareness(new Y.Doc());
   const relay = () =>
     applyAwarenessUpdate(awareness, encodeAwarenessUpdate(remote, [remote.clientID]), 'remote');
-  const pointerAt = (pos: number) => {
+  const pointerAt = (pos: number, dx = 0, dy = 0) => {
     const sync = ySyncPluginKey.getState(editor.state)!;
-    return Y.relativePositionToJSON(
-      absolutePositionToRelativePosition(pos, sync.type, sync.binding.mapping),
-    );
+    return {
+      pos: Y.relativePositionToJSON(
+        absolutePositionToRelativePosition(pos, sync.type, sync.binding.mapping),
+      ),
+      dx,
+      dy,
+    };
   };
-  return { editor, awareness, remote, relay, pointerAt };
+  return { editor, host, awareness, remote, relay, pointerAt };
 }
 
-const pointers = (editor: Editor) => [...editor.view.dom.querySelectorAll('.doc-remote-pointer')];
+const pointers = (host: HTMLElement) => [...host.querySelectorAll('.doc-remote-pointer')];
 
 describe('RemotePointers', () => {
-  it('他の人の pointer で矢印と名前が出て、null で消える', () => {
-    const { editor, remote, relay, pointerAt } = setup();
+  it('他の人の pointer で矢印と名前が本文の外の層に出て、null で消える', () => {
+    const { editor, host, remote, relay, pointerAt } = setup();
+    const before = editor.view.dom.innerHTML;
     remote.setLocalState({
       user: { name: '<b>花子</b>', color: '#ef4444' },
-      [POINTER_FIELD]: pointerAt(3),
+      [POINTER_FIELD]: pointerAt(3, 5, 2),
     });
     relay();
 
-    const [pointer] = pointers(editor);
+    const [pointer] = pointers(host);
     expect(pointer).toBeDefined();
     expect(pointer!.getAttribute('aria-hidden')).toBe('true');
     expect(pointer!.textContent).toBe('<b>花子</b>');
     expect(pointer!.querySelector('b')).toBeNull();
-    // 一行目の段落の 2 文字目の後に出る
-    expect(pointer!.previousSibling?.textContent).toBe('一行');
+    expect((pointer as HTMLElement).style.transform).toMatch(/^translate\(/);
+    // 本文の DOM には何も差し込まない（行がずれない）
+    expect(editor.view.dom.contains(pointer!)).toBe(false);
+    expect(editor.view.dom.innerHTML).toBe(before);
 
     remote.setLocalStateField(POINTER_FIELD, null);
     relay();
-    expect(pointers(editor)).toHaveLength(0);
+    expect(pointers(host)).toHaveLength(0);
+  });
+
+  it('色でない値は使わず既定の色にする', () => {
+    const { host, remote, relay, pointerAt } = setup();
+    remote.setLocalState({
+      user: { name: 'x', color: 'url(https://example.com/a.png)' },
+      [POINTER_FIELD]: pointerAt(3),
+    });
+    relay();
+    const [pointer] = pointers(host) as HTMLElement[];
+    expect(pointer!.style.getPropertyValue('--pointer-color')).toBe('');
+  });
+
+  it('エディターを破棄すると層も消える', () => {
+    const { editor, host } = setup();
+    expect(host.querySelector('.doc-remote-pointers')).not.toBeNull();
+    editor.destroy();
+    expect(host.querySelector('.doc-remote-pointers')).toBeNull();
   });
 
   it('自分の pointer は出さない', () => {
-    const { editor, awareness, pointerAt } = setup();
+    const { editor, host, awareness, pointerAt } = setup();
     awareness.setLocalStateField('user', { name: '自分', color: '#000000' });
     awareness.setLocalStateField(POINTER_FIELD, pointerAt(3));
     editor.view.dispatch(editor.state.tr);
-    expect(pointers(editor)).toHaveLength(0);
+    expect(pointers(host)).toHaveLength(0);
   });
 
   it('マウスが出たら自分の pointer を null にする', () => {

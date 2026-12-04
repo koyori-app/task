@@ -620,33 +620,48 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   user-select: none;
 }
 
-.doc-remote-pointer {
+.doc-editor__body {
   position: relative;
-  display: inline-block;
-  width: 0;
-  height: 0;
 }
 
-.doc-remote-pointer::before {
-  content: '';
+.doc-remote-pointers {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.doc-remote-pointer {
+  --pointer-color: #3b82f6;
   position: absolute;
   top: 0;
   left: 0;
-  border-style: solid;
-  border-width: 0 0 12px 8px;
-  border-color: transparent transparent transparent var(--pointer-color, #3b82f6);
+  color: var(--pointer-color);
+  transition: transform 120ms linear;
+  user-select: none;
+}
+
+.doc-remote-pointer svg {
+  display: block;
 }
 
 .doc-remote-pointer__name {
   position: absolute;
-  top: 12px;
-  left: 6px;
+  top: 16px;
+  left: 10px;
   padding: 0 0.25rem;
   border-radius: 3px;
-  background: var(--pointer-color, #3b82f6);
+  background: var(--pointer-color);
   color: #fff;
   font-size: 0.7rem;
+  line-height: 1.4;
   white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .doc-remote-pointer {
+    transition: none;
+  }
 }
 
 .doc-editor__drag-handle {
