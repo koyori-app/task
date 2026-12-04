@@ -20,6 +20,12 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
     pub content_hash: Option<String>,
+    #[sea_orm(has_one)]
+    pub drive_file_collab: HasOne<super::drive_file_collab::Entity>,
+    #[sea_orm(has_many)]
+    pub drive_file_revisions: HasMany<super::drive_file_revisions::Entity>,
+    #[sea_orm(has_many)]
+    pub drive_file_sections: HasMany<super::drive_file_sections::Entity>,
     #[sea_orm(
         belongs_to,
         from = "folder_id",
@@ -28,8 +34,6 @@ pub struct Model {
         on_delete = "SetNull"
     )]
     pub drive_folders: HasOne<super::drive_folders::Entity>,
-    #[sea_orm(has_many)]
-    pub drive_file_sections: HasMany<super::drive_file_sections::Entity>,
     #[sea_orm(
         belongs_to,
         from = "project_id",

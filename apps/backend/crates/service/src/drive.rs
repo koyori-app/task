@@ -2,6 +2,7 @@
 
 use std::env;
 use std::path::Path;
+use std::time::Duration;
 
 use common::cache::redis::RedisConnection;
 use sea_orm::prelude::Uuid;
@@ -19,6 +20,10 @@ pub struct DriveConfig {
     pub default_quota_bytes: i64,
     /// `0` = 天井なし
     pub system_max_quota_bytes: i64,
+    /// 共同編集の SSE が認可をやり直す間隔（`DRIVE_COLLAB_REAUTH_SECS`、既定 30 秒）
+    pub collab_reauth_interval: Duration,
+    /// 共同編集の flush が同じ版を上書きする窓（`DRIVE_REVISION_ROLL_SECS`、既定 10 分）
+    pub revision_roll_window: Duration,
 }
 
 impl DriveConfig {
@@ -31,6 +36,11 @@ impl DriveConfig {
             upload_max_bytes: upload_max_mb.saturating_mul(1024 * 1024),
             default_quota_bytes: mb_to_bytes(default_quota_mb),
             system_max_quota_bytes: mb_to_bytes(system_max_mb),
+            collab_reauth_interval: Duration::from_secs(env_u64("DRIVE_COLLAB_REAUTH_SECS", 30)),
+            revision_roll_window: Duration::from_secs(env_u64(
+                "DRIVE_REVISION_ROLL_SECS",
+                crate::drive_revisions::ROLL_WINDOW.as_secs(),
+            )),
         }
     }
 
