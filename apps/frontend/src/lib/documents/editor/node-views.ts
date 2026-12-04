@@ -14,6 +14,7 @@ import { KFM_MEDIA_TAG } from '@/lib/rehype-kfm-drive-url/_tag';
 import { KFM_MERMAID_TAG } from '@/lib/remark-kfm-mermaid/_tag';
 import { parseGithubPermalink } from '@/lib/remark-kfm-permalink/_parse';
 import { KFM_PERMALINK_TAG } from '@/lib/remark-kfm-permalink/_tag';
+import { deleteIndent, indent, newlineAndIndent, outdent } from './code-indent';
 import { RawBlock, documentExtensions } from './schema';
 
 export const RENDER_DELAY_MS = 500;
@@ -36,6 +37,17 @@ const insidePreview = (preview: HTMLElement | null, mutation: ViewMutationRecord
 
 /** 言語が mermaid なら、ソースの下に図を出すコードブロック。着色は lowlight */
 const MermaidCodeBlock = CodeBlockLowlight.extend({
+  addKeyboardShortcuts() {
+    const parent = this.parent?.() ?? {};
+    return {
+      ...parent,
+      Tab: () => indent(this.editor, this.name),
+      'Shift-Tab': () => outdent(this.editor, this.name),
+      // 3 回目の Enter で抜ける既定の動きを先に試す
+      Enter: (props) => parent.Enter?.(props) || newlineAndIndent(this.editor, this.name),
+      Backspace: (props) => parent.Backspace?.(props) || deleteIndent(this.editor, this.name),
+    };
+  },
   addNodeView() {
     return ({ node }): NodeView => {
       const language = node.attrs.language as string | null;
