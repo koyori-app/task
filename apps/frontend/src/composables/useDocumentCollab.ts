@@ -305,10 +305,19 @@ export function createCollabSession(options: CollabSessionOptions) {
     retryDelay = Math.min(retryDelay * 2, timing.retryMax);
   }
 
+  /** サーバーの一時的な失敗（5xx・429）は、通信の失敗と同じく null にして送り直させる */
+  function unavailable<T extends { response: Response }>(result: T): T | null {
+    const status = result.response.status;
+    return status >= 500 || status === 429 ? null : result;
+  }
+
   // ---- 状態の取得・作成 ----
 
   async function fetchCollab() {
-    return fetchClient.GET(DRIVE_FILE_COLLAB_PATH, { params: { path } }).catch(() => null);
+    return fetchClient
+      .GET(DRIVE_FILE_COLLAB_PATH, { params: { path } })
+      .then(unavailable)
+      .catch(() => null);
   }
 
   /** 状態が無いので、本文から作って出す。作れなければ null */
@@ -330,6 +339,7 @@ export function createCollabSession(options: CollabSessionOptions) {
           etag: content.etag ?? '',
         },
       })
+      .then(unavailable)
       .catch(() => null);
     if (!result) {
       offline(() => void resync());
@@ -411,6 +421,7 @@ export function createCollabSession(options: CollabSessionOptions) {
           params: { path },
           body: { epoch: sentEpoch, schema: options.schemaVersion, update: toBase64(update) },
         })
+        .then(unavailable)
         .catch(() => null);
     } finally {
       sending = false;
@@ -475,6 +486,7 @@ export function createCollabSession(options: CollabSessionOptions) {
             markdown,
           },
         })
+        .then(unavailable)
         .catch(() => null);
     } finally {
       flushing = false;

@@ -327,6 +327,27 @@ describe('createCollabSession', () => {
     expect(session.snapshot.status).toBe('synced');
   });
 
+  it.each(['updates', 'flush', 'get'] as const)(
+    '%s の 5xx は通信の失敗と同じく送り直し、gone にしない',
+    async (route) => {
+      const { session } = open();
+      if (route === 'get') server.overrides.set('get', [503]);
+      await session.start();
+      if (route === 'get') {
+        expect(session.snapshot.status).toBe('connecting');
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+      await connectLast();
+      if (route !== 'get') server.overrides.set(route, [503]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).not.toBe('gone');
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(server.body).toContain('x');
+    },
+  );
+
   it('reset を受けたら文書を捨てて作り直し、送信待ちも捨てる', async () => {
     const { session } = open();
     await session.start();
