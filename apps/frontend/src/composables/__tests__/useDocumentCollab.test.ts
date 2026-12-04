@@ -1,0 +1,416 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as Y from 'yjs';
+
+import { toInitialState, toMarkdown } from '@/lib/documents/editor/codec';
+import { SCHEMA_VERSION } from '@/lib/documents/editor/schema';
+import {
+  createCollabSession,
+  fromBase64,
+  toBase64,
+  type CollabSession,
+} from '../useDocumentCollab';
+
+const codec = { toInitialState, toMarkdown };
+const FILE = {
+  id: 'file-1',
+  name: 'a.md',
+  size: 6,
+  mime_type: 'text/markdown',
+  url: '/v1/drive/files/file-1/content',
+  folder_id: 'root',
+  created_at: '2026-12-01T00:00:00Z',
+  updated_at: '2026-12-01T00:00:00Z',
+  etag: '"e0"',
+};
+
+class FakeEventSource {
+  readyState = 0;
+  closed = false;
+  private listeners = new Map<string, ((event: MessageEvent) => void)[]>();
+  constructor(
+    readonly url: string,
+    private server: FakeServer,
+  ) {
+    server.sources.push(this);
+  }
+  addEventListener(name: string, listener: (event: MessageEvent) => void) {
+    this.listeners.set(name, [...(this.listeners.get(name) ?? []), listener]);
+  }
+  emit(name: string, data: unknown = {}) {
+    if (this.closed) return;
+    for (const listener of this.listeners.get(name) ?? []) {
+      listener(new MessageEvent(name, { data: JSON.stringify(data) }));
+    }
+  }
+  open() {
+    this.readyState = 1;
+    this.emit('open');
+  }
+  close() {
+    this.closed = true;
+    this.readyState = 2;
+    this.server.sources = this.server.sources.filter((source) => source !== this);
+  }
+}
+
+type Route = 'get' | 'init' | 'updates' | 'awareness' | 'flush' | 'content';
+
+/** サーバーの代役。seq を振って全員の SSE へ流す */
+class FakeServer {
+  state: Uint8Array | null = null;
+  updates: Uint8Array[] = [];
+  epoch = 'epoch-1';
+  schema = SCHEMA_VERSION;
+  seq = 0;
+  flushedSeq = 0;
+  body = 'hello\n';
+  sources: FakeEventSource[] = [];
+  calls: { route: Route; body: unknown }[] = [];
+  /** 次の要求の応答を差し替える（null は通信の失敗） */
+  overrides = new Map<Route, (number | null)[]>();
+
+  merged() {
+    return Y.mergeUpdates([this.state!, ...this.updates]);
+  }
+
+  collab() {
+    return this.state
+      ? {
+          epoch: this.epoch,
+          schema: this.schema,
+          state: toBase64(this.merged()),
+          seq: this.seq,
+          flushed_seq: this.flushedSeq,
+        }
+      : null;
+  }
+
+  /** 外部の本文更新（状態を消して reset を流す） */
+  externalUpdate(body: string) {
+    this.body = body;
+    this.state = null;
+    this.updates = [];
+    this.seq = 0;
+    this.flushedSeq = 0;
+    this.epoch = `epoch-${Math.random()}`;
+    for (const source of [...this.sources]) source.emit('reset', { kind: 'reset' });
+  }
+
+  route(request: Request): Route {
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/content')) return 'content';
+    if (path.endsWith('/collab/updates')) return 'updates';
+    if (path.endsWith('/collab/awareness')) return 'awareness';
+    if (path.endsWith('/collab/flush')) return 'flush';
+    return request.method === 'GET' ? 'get' : 'init';
+  }
+
+  fetch = async (input: Request | string): Promise<Response> => {
+    const request = input as Request;
+    const route = this.route(request);
+    const body = request.method === 'POST' ? await request.json() : null;
+    this.calls.push({ route, body });
+    const override = this.overrides.get(route);
+    if (override?.length) {
+      const status = override.shift()!;
+      if (status === null) throw new TypeError('Failed to fetch');
+      return Response.json({ message: 'x' }, { status });
+    }
+    switch (route) {
+      case 'content':
+        return new Response(this.body, { headers: { ETag: '"e0"' } });
+      case 'get':
+        return Response.json({ collab: this.collab(), file: FILE });
+      case 'init': {
+        const { state, schema } = body as { state: string; schema: number };
+        if (!this.state) {
+          this.state = fromBase64(state);
+          this.schema = schema;
+        }
+        return Response.json(this.collab());
+      }
+      case 'updates': {
+        const { epoch, update } = body as { epoch: string; update: string };
+        if (epoch !== this.epoch || !this.state) return Response.json({}, { status: 409 });
+        this.updates.push(fromBase64(update));
+        this.seq += 1;
+        const seq = this.seq;
+        for (const source of [...this.sources]) source.emit('update', { seq, data: update });
+        return Response.json({ seq });
+      }
+      case 'awareness':
+        for (const source of [...this.sources]) source.emit('awareness', { data: body.update });
+        return new Response(null, { status: 204 });
+      case 'flush': {
+        const { epoch, seq, markdown } = body as { epoch: string; seq: number; markdown: string };
+        if (epoch !== this.epoch) return Response.json({}, { status: 409 });
+        if (seq > this.flushedSeq) {
+          this.flushedSeq = seq;
+          this.body = markdown;
+        }
+        return Response.json({ file: FILE, flushed_seq: this.flushedSeq });
+      }
+    }
+  };
+
+  routes(route: Route) {
+    return this.calls.filter((call) => call.route === route);
+  }
+}
+
+class FakeVisibility {
+  visibilityState: DocumentVisibilityState = 'visible';
+  private listeners: (() => void)[] = [];
+  addEventListener(_name: string, listener: () => void) {
+    this.listeners.push(listener);
+  }
+  removeEventListener() {}
+  set(state: DocumentVisibilityState) {
+    this.visibilityState = state;
+    for (const listener of this.listeners) listener();
+  }
+}
+
+let server: FakeServer;
+const sessions: CollabSession[] = [];
+
+function open(options: { visibility?: FakeVisibility; id?: string } = {}) {
+  const flushed: unknown[] = [];
+  const session = createCollabSession({
+    tenantId: 'tenant-1',
+    fileId: 'file-1',
+    user: { id: options.id ?? 'user-a', name: options.id ?? 'A' },
+    schemaVersion: SCHEMA_VERSION,
+    loadCodec: async () => codec,
+    apiBase: '/api',
+    createEventSource: (url) => new FakeEventSource(url, server) as unknown as EventSource,
+    visibility: options.visibility as unknown as Document,
+    onFlushed: (file) => flushed.push(file),
+  });
+  sessions.push(session);
+  return { session, flushed };
+}
+
+/** 最後に開いた SSE をつなぐ */
+async function connectLast() {
+  await vi.advanceTimersByTimeAsync(0);
+  server.sources.at(-1)!.open();
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+function paragraphText(session: CollabSession) {
+  return toMarkdown(session.snapshot.doc);
+}
+
+/** 手元の文書の末尾に段落を足す（エディタの入力の代わり） */
+function type(session: CollabSession, text: string) {
+  const fragment = session.snapshot.doc.getXmlFragment('default');
+  const paragraph = new Y.XmlElement('paragraph');
+  paragraph.insert(0, [new Y.XmlText(text)]);
+  fragment.push([paragraph]);
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  server = new FakeServer();
+  vi.stubGlobal('fetch', server.fetch);
+});
+
+afterEach(() => {
+  for (const session of sessions.splice(0)) session.dispose();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('createCollabSession', () => {
+  it('GET /collab が 403 なら readonly で、SSE も POST /collab も呼ばない', async () => {
+    server.overrides.set('get', [403]);
+    const { session } = open();
+    await session.start();
+    expect(session.snapshot.status).toBe('readonly');
+    expect(server.sources).toHaveLength(0);
+    expect(server.routes('init')).toHaveLength(0);
+  });
+
+  it('状態が無ければ本文から作って出し、synced になる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    expect(server.routes('init')).toHaveLength(1);
+    expect(server.routes('init')[0]!.body).toMatchObject({ schema: SCHEMA_VERSION, etag: '"e0"' });
+    expect(session.snapshot.status).toBe('synced');
+    expect(paragraphText(session)).toBe('hello\n');
+  });
+
+  it('入力を送り、2 秒後に flush して保存済みになる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'world');
+    expect(session.snapshot.saveState).toBe('saving');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('updates')).toHaveLength(1);
+    expect(server.routes('flush')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(server.routes('flush')[0]!.body).toMatchObject({ seq: 1, markdown: 'hello\n\nworld\n' });
+    expect(server.body).toBe('hello\n\nworld\n');
+    expect(session.snapshot.saveState).toBe('saved');
+    expect(flushed).toHaveLength(1);
+    expect(session.hasUnsaved()).toBe(false);
+  });
+
+  it('入力が続いても 10 秒に 1 回は flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    for (let i = 0; i < 12; i += 1) {
+      type(session, `t${i}`);
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(server.routes('flush').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('開いたとき seq > flushed_seq なら、すぐ flush する', async () => {
+    server.state = toInitialState('hello\n');
+    const other = new Y.Doc();
+    Y.applyUpdate(other, server.state);
+    const before = Y.encodeStateVector(other);
+    const paragraph = new Y.XmlElement('paragraph');
+    paragraph.insert(0, [new Y.XmlText('left over')]);
+    other.getXmlFragment('default').push([paragraph]);
+    server.updates.push(Y.encodeStateAsUpdate(other, before));
+    server.seq = 1;
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(server.body).toBe('hello\n\nleft over\n');
+  });
+
+  it('通信が失敗したら送信待ちを残し、間隔を空けて送り直す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('updates', [null, null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('offline');
+    expect(session.snapshot.saveState).toBe('unsaved');
+    expect(session.hasUnsaved()).toBe(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.routes('updates')).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.routes('updates')).toHaveLength(3);
+    expect(server.updates).toHaveLength(1);
+    expect(session.snapshot.status).toBe('synced');
+  });
+
+  it('reset を受けたら文書を捨てて作り直し、送信待ちも捨てる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    const generation = session.snapshot.generation;
+    server.overrides.set('updates', [null]);
+    type(session, 'lost');
+    await vi.advanceTimersByTimeAsync(0);
+    server.externalUpdate('external\n');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.generation).toBe(generation + 1);
+    expect(session.snapshot.reset).toBe(true);
+    expect(paragraphText(session)).toBe('external\n');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(server.updates).toHaveLength(0);
+    expect(server.body).toBe('external\n');
+  });
+
+  it('409 で行の版が自分より高ければ outdated にして送るのをやめる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.schema = SCHEMA_VERSION + 1;
+    server.overrides.set('updates', [409]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('outdated');
+    type(session, 'y');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(server.routes('updates')).toHaveLength(1);
+  });
+
+  it.each([
+    [403, 'forbidden'],
+    [404, 'gone'],
+    [413, 'too-large'],
+  ] as const)('開いた後の %i は %s にして送るのをやめる', async (status, expected) => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('updates', [status]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe(expected);
+    expect(server.sources).toHaveLength(0);
+  });
+
+  it('flush の 413 は保存容量の超過として出し、編集は続けられる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [413]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('quota');
+    expect(session.snapshot.status).toBe('synced');
+  });
+
+  it('seq の欠番が埋まらなければ状態を取り直す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    const gets = server.routes('get').length;
+    server.sources[0]!.emit('update', { seq: 3, data: toBase64(new Uint8Array([0, 0])) });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.routes('get').length).toBe(gets + 1);
+  });
+
+  it('タブが隠れて 60 秒で SSE を閉じ、見えたらつなぎ直す（送信待ちがある間は閉じない）', async () => {
+    const visibility = new FakeVisibility();
+    const { session } = open({ visibility });
+    await session.start();
+    await connectLast();
+    server.overrides.set('updates', Array(20).fill(null));
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    visibility.set('hidden');
+    await vi.advanceTimersByTimeAsync(60_000);
+    // 送れていない間は閉じない
+    expect(server.sources).toHaveLength(1);
+    server.overrides.delete('updates');
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(server.sources).toHaveLength(0);
+    visibility.set('visible');
+    expect(server.sources).toHaveLength(1);
+    const gets = server.routes('get').length;
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('get').length).toBe(gets + 1);
+  });
+
+  it('2 つのセッションの同時の入力が同じ文書に収束し、カーソルの相手が見える', async () => {
+    const a = open({ id: 'user-a' }).session;
+    await a.start();
+    await connectLast();
+    const b = open({ id: 'user-b' }).session;
+    await b.start();
+    await connectLast();
+    type(a, 'from A');
+    type(b, 'from B');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(paragraphText(a)).toBe(paragraphText(b));
+    expect(paragraphText(a)).toContain('from A');
+    expect(paragraphText(a)).toContain('from B');
+    await vi.advanceTimersByTimeAsync(200);
+    expect(a.snapshot.participants.map((p) => p.name).sort()).toEqual(['user-a', 'user-b']);
+  });
+});
