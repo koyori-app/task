@@ -649,28 +649,28 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
 .doc-editor__content ul[data-type='taskList'] {
   padding-left: 0;
 }
-.doc-editor__content li[data-type='taskItem'] {
+.doc-editor__content ul[data-type='taskList'] > li {
   display: flex;
   align-items: flex-start;
   gap: 0.5em;
   list-style: none;
 }
-.doc-editor__content li[data-type='taskItem'] > label {
+.doc-editor__content ul[data-type='taskList'] > li > label {
   display: flex;
   flex: none;
   align-items: center;
   height: 1lh;
   user-select: none;
 }
-.doc-editor__content li[data-type='taskItem'] > label input {
+.doc-editor__content ul[data-type='taskList'] > li > label input {
   margin: 0;
   cursor: pointer;
 }
-.doc-editor__content li[data-type='taskItem'] > div {
+.doc-editor__content ul[data-type='taskList'] > li > div {
   flex: 1;
   min-width: 0;
 }
-.doc-editor__content li[data-type='taskItem'] > div > :first-child {
+.doc-editor__content ul[data-type='taskList'] > li > div > :first-child {
   margin-top: 0;
 }
 
