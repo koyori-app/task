@@ -51,6 +51,11 @@ pub async fn has_any<C: ConnectionTrait>(conn: &C, file_id: Uuid) -> Result<bool
         > 0)
 }
 
+/// 版に残せる本文か。NUL は TEXT に入らず、除くと戻したときに本文が変わるので版にしない
+fn storable(body: &str) -> bool {
+    body.len() <= MAX_DOC_BYTES && !body.contains('\0')
+}
+
 async fn insert<C: ConnectionTrait>(
     txn: &C,
     file_id: Uuid,
@@ -77,7 +82,7 @@ async fn insert<C: ConnectionTrait>(
 /// - `base`: 版が 1 つも無ければ、先に書く前の本文を版にする
 /// - `roll`: 共同編集の flush が前回作った版。`window` 以内に作ったものなら上書きする
 ///
-/// 本文が共同編集できる大きさ（1 MiB）を超えるときは版にせず `None`。
+/// 本文が共同編集できる大きさ（1 MiB）を超えるか NUL を含むときは版にせず `None`。
 pub async fn record<C: ConnectionTrait>(
     txn: &C,
     file_id: Uuid,
@@ -87,10 +92,11 @@ pub async fn record<C: ConnectionTrait>(
     base: Option<Base>,
     window: Duration,
 ) -> Result<Option<Uuid>, AppError> {
-    if body.len() > MAX_DOC_BYTES {
+    if !storable(body) {
         return Ok(None);
     }
     if let Some(base) = base
+        && storable(&base.body)
         && !has_any(txn, file_id).await?
     {
         insert(txn, file_id, base.body, &[base.editor], base.at).await?;
