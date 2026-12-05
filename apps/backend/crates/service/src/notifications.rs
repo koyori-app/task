@@ -4,7 +4,7 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
     prelude::Uuid,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::error::AppError;
 use entity::review_findings::{FindingSeverity, FindingState};
@@ -82,6 +82,123 @@ async fn email_enabled<C: ConnectionTrait>(
         }))
 }
 
+/// 宛先の通知設定を 1 本で読む（TASK-648）。行の無い宛先は含まない（既定の扱いは
+/// [`in_app_allows`] / [`email_allows`] が持つ。明示の空配列と行の欠落は区別する）。
+async fn settings_for<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    user_ids: &[Uuid],
+) -> Result<HashMap<Uuid, notification_settings::Model>, AppError> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut out = HashMap::new();
+    for chunk in user_ids.chunks(BATCH_ROWS) {
+        out.extend(
+            notification_settings::Entity::find()
+                .filter(notification_settings::Column::ProjectId.eq(project_id))
+                .filter(notification_settings::Column::UserId.is_in(chunk.iter().copied()))
+                .all(db)
+                .await?
+                .into_iter()
+                .map(|row| (row.user_id, row)),
+        );
+    }
+    Ok(out)
+}
+
+/// [`in_app_enabled`] と同じ決まり（行が無ければ `DEFAULT_IN_APP_EVENTS`）
+fn in_app_allows(settings: Option<&notification_settings::Model>, event_type: &str) -> bool {
+    match settings {
+        Some(s) => s.in_app_events.iter().any(|e| e == event_type),
+        None => DEFAULT_IN_APP_EVENTS.contains(&event_type),
+    }
+}
+
+/// [`email_enabled`] と同じ決まり（行が無ければ無効。`review_round_any` はラウンドの起票だけ）
+fn email_allows(settings: Option<&notification_settings::Model>, event_type: &str) -> bool {
+    settings.is_some_and(|s| {
+        s.email_events.iter().any(|e| {
+            e == event_type
+                || (event_type == TYPE_REVIEW_ROUND_CREATED && e == TYPE_REVIEW_ROUND_ANY)
+        })
+    })
+}
+
+/// 1 文に載せる行数。notifications は 1 行 11 個の bind なので、上限（65535）に余裕がある
+const BATCH_ROWS: usize = 1000;
+
+/// これから作る通知 1 件。種別と payload は呼び出しで共通
+struct NewNotification {
+    user_id: Uuid,
+    project_id: Uuid,
+    task_id: Option<Uuid>,
+    email: bool,
+}
+
+/// 通知をまとめて INSERT する。空なら何もしない。呼び出し元の接続（トランザクション）の上で行う
+async fn insert_notifications<C: ConnectionTrait>(
+    db: &C,
+    notification_type: &str,
+    payload: &Json,
+    rows: Vec<NewNotification>,
+) -> Result<(), AppError> {
+    let now = chrono::Utc::now();
+    let models: Vec<notifications::ActiveModel> = rows
+        .into_iter()
+        .map(|row| notifications::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            user_id: Set(row.user_id),
+            task_id: Set(row.task_id),
+            project_id: Set(Some(row.project_id)),
+            notification_type: Set(notification_type.to_string()),
+            payload: Set(payload.clone()),
+            read_at: Set(None),
+            created_at: Set(now.into()),
+            email_queued_at: Set(row.email.then(|| now.into())),
+            emailed_at: Set(None),
+            email_attempts: Set(0),
+        })
+        .collect();
+    for chunk in models.chunks(BATCH_ROWS) {
+        notifications::Entity::insert_many(chunk.to_vec())
+            .exec_without_returning(db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 宛先（重複なし・順序どおり）のうち in-app が有効な人へ通知を作り、作った宛先を返す。
+/// `always_in_app` に入っている人は in-app の設定を見ない（`review_round_any` の購読者）
+async fn notify_users_if_enabled<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    task_id: Option<Uuid>,
+    user_ids: &[Uuid],
+    always_in_app: &HashSet<Uuid>,
+    notification_type: &str,
+    payload: &Json,
+) -> Result<Vec<Uuid>, AppError> {
+    let settings = settings_for(db, project_id, user_ids).await?;
+    let mut notified = Vec::new();
+    let mut rows = Vec::new();
+    for user_id in user_ids {
+        let row = settings.get(user_id);
+        if !always_in_app.contains(user_id) && !in_app_allows(row, notification_type) {
+            continue;
+        }
+        notified.push(*user_id);
+        rows.push(NewNotification {
+            user_id: *user_id,
+            project_id,
+            task_id,
+            email: email_allows(row, notification_type),
+        });
+    }
+    insert_notifications(db, notification_type, payload, rows).await?;
+    Ok(notified)
+}
+
 /// `project_id` は通知の可視性の判定に使う（読み取り API が「入れないプロジェクトの
 /// 通知」を落とす）。タスクに紐づかないレビュー通知も判定できるよう、`task_id` とは別に持つ。
 ///
@@ -128,18 +245,17 @@ async fn notify_user_if_enabled<C: ConnectionTrait>(
     notification_type: &str,
     payload: Json,
 ) -> Result<(), AppError> {
-    if !in_app_enabled(db, user_id, project_id, notification_type).await? {
-        return Ok(());
-    }
-    create_notification(
+    notify_users_if_enabled(
         db,
-        user_id,
-        Some(project_id),
+        project_id,
         Some(task_id),
+        &[user_id],
+        &HashSet::new(),
         notification_type,
-        payload,
+        &payload,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 pub async fn notify_assigned<C: ConnectionTrait>(
@@ -208,24 +324,24 @@ pub async fn notify_watchers<C: ConnectionTrait>(
     let exclude_set: HashSet<Uuid> = exclude.iter().copied().collect();
     let notifiable = notifiable_user_ids(db, project_id).await?;
 
-    let watchers = task_watchers::Entity::find()
+    let recipients: Vec<Uuid> = task_watchers::Entity::find()
         .filter(task_watchers::Column::TaskId.eq(task_id))
         .all(db)
-        .await?;
-    for watcher in watchers {
-        if exclude_set.contains(&watcher.user_id) || !notifiable.contains(&watcher.user_id) {
-            continue;
-        }
-        notify_user_if_enabled(
-            db,
-            watcher.user_id,
-            project_id,
-            task_id,
-            notification_type,
-            payload.clone(),
-        )
-        .await?;
-    }
+        .await?
+        .into_iter()
+        .map(|watcher| watcher.user_id)
+        .filter(|user_id| !exclude_set.contains(user_id) && notifiable.contains(user_id))
+        .collect();
+    notify_users_if_enabled(
+        db,
+        project_id,
+        Some(task_id),
+        &recipients,
+        &HashSet::new(),
+        notification_type,
+        &payload,
+    )
+    .await?;
     Ok(())
 }
 
@@ -298,27 +414,43 @@ async fn send_mentions<C: ConnectionTrait>(
     author_id: Uuid,
     payload: Json,
 ) -> Result<Vec<Uuid>, AppError> {
-    let mut notified = Vec::new();
-    for user_id in mentioned_user_ids {
-        if *user_id == author_id {
-            continue;
-        }
-        // メンション = 関心あり → notify_assigned と同様にウォッチャーへ自動追加
-        ensure_watcher(db, task_id, *user_id).await?;
-        if in_app_enabled(db, *user_id, project_id, TYPE_MENTIONED).await? {
-            create_notification(
-                db,
-                *user_id,
-                Some(project_id),
-                Some(task_id),
-                TYPE_MENTIONED,
-                payload.clone(),
-            )
-            .await?;
-            notified.push(*user_id);
-        }
+    let mut seen = HashSet::new();
+    let recipients: Vec<Uuid> = mentioned_user_ids
+        .iter()
+        .copied()
+        .filter(|user_id| *user_id != author_id && seen.insert(*user_id))
+        .collect();
+    if recipients.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(notified)
+    // メンション = 関心あり → notify_assigned と同様にウォッチャーへ自動追加（通知の設定に関わらず）
+    let now = chrono::Utc::now();
+    for chunk in recipients.chunks(BATCH_ROWS) {
+        task_watchers::Entity::insert_many(chunk.iter().map(|user_id| {
+            task_watchers::ActiveModel {
+                task_id: Set(task_id),
+                user_id: Set(*user_id),
+                created_at: Set(now.into()),
+            }
+        }))
+        .on_conflict(
+            OnConflict::columns([task_watchers::Column::TaskId, task_watchers::Column::UserId])
+                .do_nothing()
+                .to_owned(),
+        )
+        .exec_without_returning(db)
+        .await?;
+    }
+    notify_users_if_enabled(
+        db,
+        project_id,
+        Some(task_id),
+        &recipients,
+        &HashSet::new(),
+        TYPE_MENTIONED,
+        &payload,
+    )
+    .await
 }
 
 pub async fn notify_comment_added<C: ConnectionTrait>(
@@ -503,25 +635,21 @@ pub async fn notify_review_round_created<C: ConnectionTrait>(
     let notifiable = notifiable_user_ids(db, review.project_id).await?;
     let payload = review_round_payload(db, review, findings).await?;
 
-    for user_id in participants.union(&subscribers).copied() {
-        if user_id == actor_id || !notifiable.contains(&user_id) {
-            continue;
-        }
-        if !subscribers.contains(&user_id)
-            && !in_app_enabled(db, user_id, review.project_id, TYPE_REVIEW_ROUND_CREATED).await?
-        {
-            continue;
-        }
-        create_notification(
-            db,
-            user_id,
-            Some(review.project_id),
-            None,
-            TYPE_REVIEW_ROUND_CREATED,
-            payload.clone(),
-        )
-        .await?;
-    }
+    let recipients: Vec<Uuid> = participants
+        .union(&subscribers)
+        .copied()
+        .filter(|user_id| *user_id != actor_id && notifiable.contains(user_id))
+        .collect();
+    notify_users_if_enabled(
+        db,
+        review.project_id,
+        None,
+        &recipients,
+        &subscribers,
+        TYPE_REVIEW_ROUND_CREATED,
+        &payload,
+    )
+    .await?;
     Ok(())
 }
 
@@ -584,23 +712,21 @@ pub async fn notify_review_finding_changed<C: ConnectionTrait>(
     let notifiable = notifiable_user_ids(db, review.project_id).await?;
     let payload = review_finding_payload(db, review, finding, from, to, actor_id, note).await?;
 
-    for user_id in crate::reviews::review_participants(db, review).await? {
-        if user_id == actor_id || !notifiable.contains(&user_id) {
-            continue;
-        }
-        if !in_app_enabled(db, user_id, review.project_id, TYPE_REVIEW_FINDING_CHANGED).await? {
-            continue;
-        }
-        create_notification(
-            db,
-            user_id,
-            Some(review.project_id),
-            None,
-            TYPE_REVIEW_FINDING_CHANGED,
-            payload.clone(),
-        )
-        .await?;
-    }
+    let recipients: Vec<Uuid> = crate::reviews::review_participants(db, review)
+        .await?
+        .into_iter()
+        .filter(|user_id| *user_id != actor_id && notifiable.contains(user_id))
+        .collect();
+    notify_users_if_enabled(
+        db,
+        review.project_id,
+        None,
+        &recipients,
+        &HashSet::new(),
+        TYPE_REVIEW_FINDING_CHANGED,
+        &payload,
+    )
+    .await?;
     Ok(())
 }
 
@@ -708,35 +834,41 @@ pub async fn notify_pull_request_merged<C: ConnectionTrait>(
             .map(|round| (round.reviewer_id, pr.project_id, None)),
     );
 
-    let mut notifiable_by_project: std::collections::HashMap<Uuid, HashSet<Uuid>> =
-        std::collections::HashMap::new();
+    // プロジェクトごとに宛先になれる人と通知設定を 1 回ずつ読む
+    let mut users_by_project: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for (user_id, project_id, _) in &candidates {
+        users_by_project
+            .entry(*project_id)
+            .or_default()
+            .push(*user_id);
+    }
+    let mut notifiable_by_project = HashMap::new();
+    let mut settings_by_project = HashMap::new();
+    for (project_id, mut user_ids) in users_by_project {
+        user_ids.sort_unstable();
+        user_ids.dedup();
+        notifiable_by_project.insert(project_id, notifiable_user_ids(db, project_id).await?);
+        settings_by_project.insert(project_id, settings_for(db, project_id, &user_ids).await?);
+    }
     let mut notified: HashSet<Uuid> = HashSet::new();
+    let mut rows = Vec::new();
     for (user_id, project_id, task_id) in candidates {
-        if notified.contains(&user_id) {
-            continue;
-        }
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            notifiable_by_project.entry(project_id)
-        {
-            entry.insert(notifiable_user_ids(db, project_id).await?);
-        }
-        if !notifiable_by_project[&project_id].contains(&user_id)
-            || !in_app_enabled(db, user_id, project_id, TYPE_PR_MERGED).await?
+        let settings = settings_by_project[&project_id].get(&user_id);
+        if notified.contains(&user_id)
+            || !notifiable_by_project[&project_id].contains(&user_id)
+            || !in_app_allows(settings, TYPE_PR_MERGED)
         {
             continue;
         }
-        create_notification(
-            db,
+        rows.push(NewNotification {
             user_id,
-            Some(project_id),
+            project_id,
             task_id,
-            TYPE_PR_MERGED,
-            payload.clone(),
-        )
-        .await?;
+            email: email_allows(settings, TYPE_PR_MERGED),
+        });
         notified.insert(user_id);
     }
-    Ok(())
+    insert_notifications(db, TYPE_PR_MERGED, &payload, rows).await
 }
 
 #[cfg(test)]

@@ -1482,3 +1482,208 @@ async fn notification_scope_follows_inheritance_and_membership() {
     app.cleanup_user(member.id).await;
     app.cleanup_user(owner.id).await;
 }
+
+/// 試験用の利用者を `n` 人、1 文でまとめて作る（`template` の写し）。
+async fn bulk_users(app: &TestApp, template: uuid::Uuid, n: usize) -> Vec<uuid::Uuid> {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+    let base = entity::users::Entity::find_by_id(template)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ids = Vec::with_capacity(n);
+    let mut models = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = uuid::Uuid::new_v4();
+        let mut model = base.clone().into_active_model().reset_all();
+        model.id = Set(id);
+        model.email = Set(format!("{id}@example.test"));
+        model.username = Set(format!("u{}", &id.simple().to_string()[..12]));
+        ids.push(id);
+        models.push(model);
+    }
+    for chunk in models.chunks(500) {
+        entity::users::Entity::insert_many(chunk.to_vec())
+            .exec_without_returning(&app.state.db)
+            .await
+            .expect("insert users");
+    }
+    ids
+}
+
+async fn task_for_batch(
+    app: &mut TestApp,
+) -> (
+    crate::common::TestUser,
+    crate::common::TestTenantProject,
+    uuid::Uuid,
+) {
+    let owner = app.insert_user(false, false).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let status: Value = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/statuses",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({"name":"Todo","color":"#aabbcc","position":0,"is_default":true}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let task: Value = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/tasks",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({"title": "batch", "status_id": status["id"]}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let task_id = task["id"].as_str().unwrap().parse().unwrap();
+    (owner, tp, task_id)
+}
+
+/// TASK-648: ウォッチャーへの通知は宛先の人数によらず、設定の SELECT と通知の INSERT が 1 本ずつ。
+/// 設定の欠落（既定）・明示の空・メールだけの購読を、人数が増えても同じに扱う。
+/// 修正前は宛先 1 人ごとに設定を 2 回読み、1 行ずつ INSERT していた — 赤。
+#[tokio::test]
+async fn watcher_notifications_take_constant_queries() {
+    use sea_orm::{ColumnTrait, QueryFilter};
+    let mut app = TestApp::new().await;
+    let (owner, tp, task_id) = task_for_batch(&mut app).await;
+    let users = bulk_users(&app, owner.id, 20).await;
+    for user_id in &users {
+        crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, *user_id)
+            .await;
+        crate::common::execute_sql(
+            &app.state.db,
+            "INSERT INTO task_watchers (task_id, user_id, created_at) VALUES ($1, $2, now())",
+            vec![task_id.into(), (*user_id).into()],
+        )
+        .await;
+    }
+    // 0: 明示の空（何も受けない）、1: メールも受ける、残り: 行なし（既定で in-app だけ）
+    crate::common::execute_sql(
+        &app.state.db,
+        "INSERT INTO notification_settings (user_id, project_id, in_app_events, email_events)
+         VALUES ($1, $3, '{}', '{}'), ($2, $3, '{status_changed}', '{status_changed}')",
+        vec![users[0].into(), users[1].into(), tp.project_id.into()],
+    )
+    .await;
+
+    app.clear_sql_log();
+    service::notifications::notify_status_changed(
+        &app.state.db,
+        tp.project_id,
+        task_id,
+        Some(owner.id),
+        "Todo",
+        "Done",
+    )
+    .await
+    .expect("notify");
+    let sql = app.sql_since_clear();
+    let count = |needle: &str| sql.iter().filter(|s| s.contains(needle)).count();
+    assert_eq!(count(r#"FROM "notification_settings""#), 1, "{sql:#?}");
+    assert_eq!(count(r#"INSERT INTO "notifications""#), 1, "{sql:#?}");
+
+    let rows = entity::notifications::Entity::find()
+        .filter(entity::notifications::Column::TaskId.eq(task_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    let by_user: std::collections::HashMap<_, _> = rows
+        .iter()
+        .map(|n| (n.user_id, n.email_queued_at.is_some()))
+        .collect();
+    assert!(!by_user.contains_key(&users[0]), "明示の空は受けない");
+    assert_eq!(by_user.get(&users[1]), Some(&true), "メールも受ける");
+    assert_eq!(by_user.get(&users[2]), Some(&false), "既定は in-app だけ");
+    assert_eq!(rows.len(), 19);
+}
+
+/// TASK-648: 1001 人へのメンションは 1000 行ずつに分けて全員に届き、二重の名指しは 1 通にまとまる。
+/// 同じトランザクションで後段が失敗すれば、ウォッチャーも通知も残らない。
+#[tokio::test]
+async fn mentions_to_many_users_are_chunked_and_rolled_back_together() {
+    use sea_orm::TransactionTrait;
+    let mut app = TestApp::new().await;
+    let (owner, tp, task_id) = task_for_batch(&mut app).await;
+    let mut users = bulk_users(&app, owner.id, 1001).await;
+    users.push(users[0]);
+
+    let notified = service::notifications::notify_description_mentioned(
+        &app.state.db,
+        tp.project_id,
+        task_id,
+        &users,
+        owner.id,
+    )
+    .await
+    .expect("notify");
+    assert_eq!(notified.len(), 1001, "二重の名指しは 1 回");
+    assert_eq!(notified, users[..1001], "入力の順");
+    let count = |table: &'static str| {
+        let db = app.state.db.clone();
+        async move {
+            sea_orm::ConnectionTrait::query_one_raw(
+                &db,
+                sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DbBackend::Postgres,
+                    format!("SELECT count(*) AS n FROM {table} WHERE task_id = $1"),
+                    [task_id.into()],
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap()
+        }
+    };
+    assert_eq!(count("notifications").await, 1001);
+    // 作成者のウォッチ行 + 1001 人
+    let watchers_before = count("task_watchers").await;
+    assert!(watchers_before >= 1001);
+
+    // 後段の失敗（存在しない利用者）でトランザクションごと戻る
+    let (_o2, tp2, task2) = {
+        app.reset_session_client();
+        task_for_batch(&mut app).await
+    };
+    let txn = app.state.db.begin().await.unwrap();
+    let mut bad = users[..5].to_vec();
+    bad.push(uuid::Uuid::new_v4());
+    let result = service::notifications::notify_description_mentioned(
+        &txn,
+        tp2.project_id,
+        task2,
+        &bad,
+        owner.id,
+    )
+    .await;
+    assert!(result.is_err(), "外部キー違反で失敗する");
+    txn.rollback().await.unwrap();
+    let left: i64 = sea_orm::ConnectionTrait::query_one_raw(
+        &app.state.db,
+        sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT (SELECT count(*) FROM notifications WHERE task_id = $1)
+                  + (SELECT count(*) FROM task_watchers WHERE task_id = $1 AND user_id = ANY($2)) AS n",
+            [task2.into(), users[..5].to_vec().into()],
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "n")
+    .unwrap();
+    assert_eq!(left, 0, "何も残らない");
+}
