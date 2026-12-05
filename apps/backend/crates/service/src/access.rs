@@ -486,6 +486,44 @@ pub async fn visible_project_ids<C: ConnectionTrait>(
         .collect())
 }
 
+/// オーナーかテナントメンバーとして入れるプロジェクトの `(tenant_id, project_id)`（通知の視界。TASK-645）。
+///
+/// オーナーのテナントは全プロジェクト、メンバーのテナントは [`tenant_member_can_enter`] と同じ決まり
+/// （明示所属・個人プロジェクトの本人・継承）を SQL に移したもの。project-only の客分は含めない。
+/// 2FA を強制するテナントは、本人が 2FA（`totp_enabled` かつ検証済み TOTP、またはパスキー）を
+/// 満たすまで外す。BOT の例外は設けない（通知一覧の従来の扱い）。1 往復で返す。
+pub async fn owned_or_member_visible_projects<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    totp_enabled: bool,
+) -> Result<Vec<(Uuid, Uuid)>, AppError> {
+    use sea_orm::{DbBackend, Statement};
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"SELECT p.tenant_id, p.id
+            FROM tenants t
+            JOIN projects p ON p.tenant_id = t.id
+            WHERE (t.owner_id = $1
+                   OR EXISTS (SELECT 1 FROM tenant_members tm
+                              WHERE tm.tenant_id = t.id AND tm.user_id = $1))
+              AND (NOT t.require_2fa
+                   OR ($2 AND EXISTS (SELECT 1 FROM totp_credentials tc
+                                      WHERE tc.user_id = $1 AND tc.is_verified))
+                   OR EXISTS (SELECT 1 FROM passkeys pk WHERE pk.user_id = $1))
+              AND (t.owner_id = $1
+                   OR EXISTS (SELECT 1 FROM project_members pm
+                              WHERE pm.project_id = p.id AND pm.user_id = $1)
+                   OR (p.is_personal AND p.personal_owner_id = $1)
+                   OR (NOT p.is_personal AND p.inherit_tenant_members))"#,
+            [user_id.into(), totp_enabled.into()],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| Ok((row.try_get("", "tenant_id")?, row.try_get("", "id")?)))
+        .collect()
+}
+
 /// そのプロジェクトに入れる利用者（テナントオーナーは含まない）。
 ///
 /// 通知やメンションの宛先を絞るために使う。`project_is_open_or_member` と同じルールで、

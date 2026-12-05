@@ -1,6 +1,7 @@
 use crate::common::TestApp;
 use axum::http::StatusCode;
 use entity::scopes::Scope;
+use sea_orm::EntityTrait;
 use serde_json::Value;
 
 #[tokio::test]
@@ -1320,4 +1321,164 @@ async fn self_assignment_does_not_notify_actor() {
     let body: Value = notif.json::<Value>().await.expect("json");
     assert_eq!(body["unread_count"].as_u64(), Some(1));
     assert_eq!(body["notifications"][0]["notification_type"], "assigned");
+}
+
+/// TASK-645: 通知一覧の視界は 1 往復で出し、tenants / projects を認可のために読み直さない。
+/// 要約に使うタスクの列は id / seq_id / title だけで、本文（description）を転送しない。
+/// 修正前は tenants を 2 回、projects を候補・可視判定で別々に、tasks を SELECT * で引いていた — 赤。
+#[tokio::test]
+async fn list_notifications_reads_scope_once_and_task_summary_columns_only() {
+    use sea_orm::ActiveModelTrait;
+    use sea_orm::ActiveValue::Set;
+
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let status: Value = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/statuses",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({"name":"Todo","color":"#aabbcc","position":0,"is_default":true}),
+        )
+        .await
+        .json()
+        .await
+        .expect("json");
+    let task: Value = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/tasks",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({"title": "要約", "status_id": status["id"], "description": "本文"}),
+        )
+        .await
+        .json()
+        .await
+        .expect("json");
+    let task_id: uuid::Uuid = task["id"].as_str().unwrap().parse().unwrap();
+    let id = insert_notification(&app, owner.id, Some(tp.project_id), "assigned").await;
+    let row = entity::notifications::Entity::find_by_id(id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: entity::notifications::ActiveModel = row.into();
+    active.task_id = Set(Some(task_id));
+    active.update(&app.state.db).await.unwrap();
+
+    app.clear_sql_log();
+    let body: Value = app
+        .get_with_session("/v1/users/me/notifications")
+        .await
+        .json()
+        .await
+        .expect("json");
+    let sql = app.sql_since_clear();
+    let item = body["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == id.to_string())
+        .expect("通知が見える");
+    assert_eq!(item["task"]["title"], "要約");
+    assert_eq!(item["project"]["tenant_id"], tp.tenant_id.to_string());
+    assert!(
+        !sql.iter().any(|s| s.contains(r#"FROM "tenants""#)),
+        "tenants を個別に読まない: {sql:#?}"
+    );
+    assert_eq!(
+        sql.iter()
+            .filter(|s| s.contains(r#"FROM "projects""#))
+            .count(),
+        1,
+        "projects は要約の 1 回だけ: {sql:#?}"
+    );
+    assert!(
+        !sql.iter().any(|s| s.contains(r#""tasks"."description""#)),
+        "タスクの本文を転送しない: {sql:#?}"
+    );
+
+    app.cleanup_user(owner.id).await;
+}
+
+/// TASK-645: SQL に移した視界の決まりはプロジェクトの入場の決まりと同じ。
+/// テナントメンバーには、継承するプロジェクトと明示指定のプロジェクトの通知が見え、
+/// 継承しない未指定のプロジェクトと、テナントを去った後のプロジェクトの通知は見えない。
+#[tokio::test]
+async fn notification_scope_follows_inheritance_and_membership() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let member = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, member.id).await;
+    let closed = crate::common::insert_extra_project(&app, tp.tenant_id).await;
+    crate::common::stop_inheriting(&app.state.db, closed).await;
+    let listed = crate::common::insert_extra_project(&app, tp.tenant_id).await;
+    crate::common::stop_inheriting(&app.state.db, listed).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let added = app
+        .post_json_with_session(
+            &format!("/v1/tenants/{}/projects/{listed}/members", tp.tenant_id),
+            serde_json::json!({"user_id": member.id, "role": "Member"}),
+        )
+        .await;
+    assert_eq!(added.status(), StatusCode::CREATED);
+
+    let open_n = insert_notification(&app, member.id, Some(tp.project_id), "assigned").await;
+    let closed_n = insert_notification(&app, member.id, Some(closed), "assigned").await;
+    let listed_n = insert_notification(&app, member.id, Some(listed), "assigned").await;
+
+    app.reset_session_client();
+    app.login_session_no_content(&member.email, &member.password)
+        .await;
+    let ids = |body: Value| -> Vec<String> {
+        body["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let seen = ids(app
+        .get_with_session("/v1/users/me/notifications")
+        .await
+        .json()
+        .await
+        .unwrap());
+    assert!(seen.contains(&open_n.to_string()), "継承するプロジェクト");
+    assert!(
+        seen.contains(&listed_n.to_string()),
+        "明示指定のプロジェクト"
+    );
+    assert!(
+        !seen.contains(&closed_n.to_string()),
+        "継承しない未指定は見えない"
+    );
+
+    // テナントから外すと、明示指定の行が残っても通知の視界からは消える（客分は含めない）
+    sea_orm::ConnectionTrait::execute_unprepared(
+        &app.state.db,
+        &format!(
+            "DELETE FROM tenant_members WHERE tenant_id = '{}' AND user_id = '{}'",
+            tp.tenant_id, member.id
+        ),
+    )
+    .await
+    .unwrap();
+    let seen = ids(app
+        .get_with_session("/v1/users/me/notifications")
+        .await
+        .json()
+        .await
+        .unwrap());
+    assert!(seen.is_empty(), "退出者には見えない: {seen:?}");
+
+    app.cleanup_user(member.id).await;
+    app.cleanup_user(owner.id).await;
 }
