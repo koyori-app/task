@@ -578,6 +578,15 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
           <Button variant="tertiary" label="閉じる" @click="collab.dismissReset()" />
         </p>
 
+        <!-- 狭い画面では右の欄が本文の下に回るので、目次は本文の上に折りたたんで出す -->
+        <DocumentOutline
+          v-if="!historyOpen"
+          collapsible
+          class="mb-4 lg:hidden"
+          :items="outline"
+          :active="activeOutline"
+          @select="selectOutline"
+        />
         <DocumentHistory
           v-if="historyOpen"
           :tenant-id="tenantId"
@@ -625,7 +634,12 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
       <div
         class="flex flex-col gap-6 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto"
       >
-        <DocumentOutline :items="outline" :active="activeOutline" @select="selectOutline" />
+        <DocumentOutline
+          class="max-lg:hidden"
+          :items="outline"
+          :active="activeOutline"
+          @select="selectOutline"
+        />
         <aside aria-labelledby="document-linked-tasks" class="flex flex-col gap-2">
           <h2 id="document-linked-tasks" class="text-sm font-semibold">関連タスク</h2>
           <p v-if="tasksQuery.isPending.value" class="text-xs text-muted-foreground">読み込み中…</p>

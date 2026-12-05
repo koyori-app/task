@@ -25,3 +25,13 @@ it('いま読んでいる見出しだけに aria-current を付け、いちば�
 it('見出しが無ければ何も出さない', () => {
   expect(mount(DocumentOutline, { props: { items: [] } }).html()).toBe('<!--v-if-->');
 });
+
+it('collapsible では折りたたみにし、項目を押したら閉じる', async () => {
+  const wrapper = mount(DocumentOutline, { props: { items, collapsible: true } });
+  const details = wrapper.get('details').element as HTMLDetailsElement;
+  expect(wrapper.get('summary').text()).toContain('目次');
+  details.open = true;
+  await wrapper.findAll('button')[1]!.trigger('click');
+  expect(details.open).toBe(false);
+  expect(wrapper.emitted('select')?.[0]).toEqual([items[1]]);
+});
