@@ -10,7 +10,7 @@
 //! scope を絞った PAT の試験では、`project` と `task` を UUID で渡す（`task` の `KEY-N` の解決は
 //! `read:project` が要り、拒否の原因が混ざる。`target` の `KEY-N` には要らない）。
 
-use crate::common::{TestApp, insert_extra_project};
+use crate::common::{TestApp, execute_sql, insert_extra_project};
 use crate::mcp_integration::{Fixture, api_pat, call, create_task, fixture, project_key};
 use entity::scopes::Scope;
 use serde_json::{Value, json};
@@ -242,4 +242,67 @@ async fn relation_tools_follow_the_scopes_and_the_project_binding() {
     assert_eq!(outcome.error(), "403 forbidden");
     let outcome = call(&app, &narrowed, "add_task_relation", add).await;
     assert_eq!(outcome.error(), "403 forbidden");
+}
+
+/// TASK-647: 循環の判定は再帰 CTE 1 本で行い、プロジェクトの全タスクを読まない。
+/// 多段の循環は拒み、削除済みのタスク経由の辺は辿らず、既存の循環があっても止まる。
+#[tokio::test]
+async fn cycle_check_follows_live_edges_with_one_recursive_query() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let mut tasks = Vec::new();
+    for title in ["a", "b", "c", "d", "p", "q", "r"] {
+        tasks.push(create_task(&app, &token, &fx, title).await);
+    }
+    let key = |i: usize| tasks[i].0.clone();
+    let id = |i: usize| tasks[i].1.clone();
+    let add =
+        |from: usize, to: usize| json!({ "task": key(from), "target": key(to), "type": "blocks" });
+    let (a, b, c, d, p, q, r) = (0, 1, 2, 3, 4, 5, 6);
+
+    for (from, to) in [(a, b), (b, c), (p, q), (q, r)] {
+        let outcome = call(&app, &token, "add_task_relation", add(from, to)).await;
+        assert!(outcome.json()["id"].is_string(), "{from} -> {to}");
+    }
+    // 多段の循環: c → a は a → b → c に戻る
+    let outcome = call(&app, &token, "add_task_relation", add(c, a)).await;
+    assert_eq!(outcome.error(), "409 conflict");
+
+    // 既存の循環（c → b を直に挿す）があっても、届かない相手なら止まって通る
+    execute_sql(
+        &app.state.db,
+        "INSERT INTO task_relations (id, blocker_task_id, blocked_task_id, created_at)
+         VALUES (gen_random_uuid(), $1::uuid, $2::uuid, now())",
+        vec![id(c).into(), id(b).into()],
+    )
+    .await;
+    app.clear_sql_log();
+    let outcome = call(&app, &token, "add_task_relation", add(d, a)).await;
+    assert!(outcome.json()["id"].is_string(), "d → a は循環しない");
+    let sql = app.sql_since_clear();
+    assert_eq!(
+        sql.iter()
+            .filter(|s| s.contains("WITH RECURSIVE reachable"))
+            .count(),
+        1,
+        "判定は 1 本: {sql:#?}"
+    );
+    assert!(
+        !sql.iter().any(|s| s.contains(r#"FROM "task_relations""#)),
+        "関係を丸ごと読まない: {sql:#?}"
+    );
+
+    // 削除済みの q を経由する p → q → r は辿らないので、r → p は通る
+    execute_sql(
+        &app.state.db,
+        "UPDATE tasks SET deleted_at = now() WHERE id = $1::uuid",
+        vec![id(q).into()],
+    )
+    .await;
+    let outcome = call(&app, &token, "add_task_relation", add(r, p)).await;
+    assert!(
+        outcome.json()["id"].is_string(),
+        "削除済み経由は循環に数えない"
+    );
 }

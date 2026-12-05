@@ -17,7 +17,7 @@ use sea_orm::{
     TransactionTrait,
     prelude::{DateTimeWithTimeZone, Uuid},
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
 use crate::auth_helpers::{is_tenant_owner, require_project_access};
@@ -233,59 +233,35 @@ async fn record_task_field_activities<C: ConnectionTrait>(
     Ok(())
 }
 
-// ─── BFS cycle detection ─────────────────────────────────────────────────
+// ─── Cycle detection ─────────────────────────────────────────────────────
 
+/// `blocker → blocked` を足すと循環になるか（`blocked` から依存を辿って `blocker` に届くか）。
+/// 同じプロジェクトの削除されていないタスクだけを辿る。再帰 CTE 1 本で判定し、
+/// UNION の重複除去が id 単位なので、既存の循環や菱形があっても止まる（TASK-647）。
 async fn would_create_cycle<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     blocker: Uuid,
     blocked: Uuid,
 ) -> Result<bool, AppError> {
-    let project_task_ids: HashSet<Uuid> = tasks::Entity::find()
-        .filter(tasks::Column::ProjectId.eq(project_id))
-        .filter(tasks::Column::DeletedAt.is_null())
-        .all(db)
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            r#"WITH RECURSIVE reachable(id) AS (
+                SELECT t.id FROM tasks t
+                WHERE t.id = $3 AND t.project_id = $1 AND t.deleted_at IS NULL
+                UNION
+                SELECT n.id FROM reachable r
+                JOIN task_relations rel ON rel.blocker_task_id = r.id
+                JOIN tasks n ON n.id = rel.blocked_task_id
+                    AND n.project_id = $1 AND n.deleted_at IS NULL
+            )
+            SELECT EXISTS (SELECT 1 FROM reachable WHERE id = $2) AS cycle"#,
+            [project_id.into(), blocker.into(), blocked.into()],
+        ))
         .await?
-        .into_iter()
-        .map(|t| t.id)
-        .collect();
-    let task_id_vec: Vec<Uuid> = project_task_ids.iter().copied().collect();
-    if task_id_vec.is_empty() {
-        return Ok(false);
-    }
-    let all_rels = task_relations::Entity::find()
-        .filter(
-            Condition::any()
-                .add(task_relations::Column::BlockerTaskId.is_in(task_id_vec.clone()))
-                .add(task_relations::Column::BlockedTaskId.is_in(task_id_vec)),
-        )
-        .all(db)
-        .await?;
-    let mut graph: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
-    for rel in &all_rels {
-        if project_task_ids.contains(&rel.blocker_task_id)
-            && project_task_ids.contains(&rel.blocked_task_id)
-        {
-            graph
-                .entry(rel.blocker_task_id)
-                .or_default()
-                .push(rel.blocked_task_id);
-        }
-    }
-    let mut visited: HashSet<Uuid> = HashSet::new();
-    let mut queue: VecDeque<Uuid> = VecDeque::new();
-    queue.push_back(blocked);
-    while let Some(cur) = queue.pop_front() {
-        if cur == blocker {
-            return Ok(true);
-        }
-        if visited.insert(cur)
-            && let Some(nexts) = graph.get(&cur)
-        {
-            queue.extend(nexts);
-        }
-    }
-    Ok(false)
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("cycle check returned no row")))?;
+    Ok(row.try_get("", "cycle")?)
 }
 
 // ─── Parent hierarchy cycle detection ────────────────────────────────────
