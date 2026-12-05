@@ -19,7 +19,7 @@
 import type { Link, Root, Text } from 'mdast';
 import { SKIP, visit } from 'unist-util-visit';
 
-const TASK_REF_RE = /(?<![\w/-])([A-Z][A-Z0-9]{1,9})-(\d+)(?![\w-])/g;
+export const TASK_REF_RE = /(?<![\w/-])([A-Z][A-Z0-9]{1,9})-(\d+)(?![\w-])/g;
 const TENANT_RE = /^[a-z0-9][a-z0-9-]{0,62}$/i;
 const SKIP_TYPES = new Set(['code', 'inlineCode', 'link', 'linkReference', 'definition', 'html']);
 

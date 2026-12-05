@@ -8,7 +8,8 @@ import { PRIORITY_CONFIG, type ApiPriority } from '@/lib/task-display';
 import type { TaskRefCardStatus } from '@/lib/task-ref-card';
 /**
  * タスクのホバーカード。取得は親に委ね、ready のときだけタスクの属性を表示する。
- * 状態はアイコンで出し、名前は読み上げにだけ渡す。
+ * 状態はアイコンで出し、名前は読み上げにだけ渡す。取得できたときだけカード全体をタスクへのリンクにする
+ * （404・403 などは行き先が無いのでリンクにしない）。
  */
 const props = defineProps<{
   state: 'loading' | 'ready' | 'unavailable' | 'error';
@@ -27,7 +28,13 @@ const props = defineProps<{
 const priorityInfo = computed(() => (props.priority ? PRIORITY_CONFIG[props.priority] : null));
 </script>
 <template>
-  <div class="task-ref-card" data-detail-hover-card data-task-ref-card>
+  <component
+    :is="state === 'ready' ? 'a' : 'div'"
+    :href="state === 'ready' ? href : undefined"
+    class="task-ref-card"
+    data-detail-hover-card
+    data-task-ref-card
+  >
     <div class="head">
       <template v-if="state === 'ready' && status">
         <TaskStatusIcon :status="status" :fill="status.fill" />
@@ -80,7 +87,7 @@ const priorityInfo = computed(() => (props.priority ? PRIORITY_CONFIG[props.prio
     </p>
     <p v-else-if="state === 'error'">タスクの情報を取得できませんでした。</p>
     <p v-else>読み込み中…</p>
-  </div>
+  </component>
 </template>
 <style scoped>
 .task-ref-card {
@@ -92,6 +99,13 @@ const priorityInfo = computed(() => (props.priority ? PRIORITY_CONFIG[props.prio
   color: var(--koyori-color-text);
   font-size: 13px;
   line-height: 18px;
+  text-decoration: none;
+}
+a.task-ref-card {
+  cursor: pointer;
+}
+a.task-ref-card:hover {
+  background: var(--koyori-color-surface-hover);
 }
 .head {
   display: flex;

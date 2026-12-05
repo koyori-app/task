@@ -1098,16 +1098,46 @@ impl TestApp {
         let mut settings = settings::load_settings().expect("load settings");
         pin_test_endpoints(&mut settings, endpoints);
         settings.email_verification_app_url = "http://localhost:3000".to_string();
-        Self::build_with_session_config(settings, config).await
+        Box::pin(Self::build_with_session_config(
+            settings,
+            config,
+            DriveConfig::from_env(),
+        ))
+        .await
     }
 
+    /// Drive の設定（共同編集の認可のやり直しの間隔・版の窓など）を差し替えて起こす。
+    pub async fn new_with_drive_config(configure: impl FnOnce(&mut DriveConfig)) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        let mut drive_config = DriveConfig::from_env();
+        configure(&mut drive_config);
+        Box::pin(Self::build_with_session_config(
+            settings,
+            test_session_config(),
+            drive_config,
+        ))
+        .await
+    }
+
+    // 起動の future は大きいのでヒープに置く。大きな試験の future と合わさると、
+    // テストのスレッドの既定のスタック（2 MiB）を越える（github_issue_sync_suite で実発生）
     async fn build(settings: settings::Settings) -> Self {
-        Self::build_with_session_config(settings, test_session_config()).await
+        Box::pin(Self::build_with_session_config(
+            settings,
+            test_session_config(),
+            DriveConfig::from_env(),
+        ))
+        .await
     }
 
     async fn build_with_session_config(
         settings: settings::Settings,
         session_config: SessionConfig,
+        drive_config: DriveConfig,
     ) -> Self {
         // Each #[tokio::test] owns a separate runtime. Keep runtime-bound
         // connection pools scoped to the TestApp created on that runtime.
@@ -1213,7 +1243,7 @@ impl TestApp {
             tenant_invitation_email_storage,
             review_summary_storage,
             storage,
-            drive_config: DriveConfig::from_env(),
+            drive_config,
             oauth_settings,
             http_client,
             webauthn,

@@ -973,7 +973,11 @@ async fn backfill_skips_a_file_updated_after_it_was_read() {
         let blocked: Option<i64> = drive_files::Entity::find()
             .select_only()
             .column_as(
-                sea_orm::sea_query::Expr::cust("(SELECT COUNT(*) FROM pg_locks WHERE NOT granted)"),
+                // pg_locks はサーバー全体なので、並列に走る他の試験（別の DB）の待ちを数えない
+                sea_orm::sea_query::Expr::cust(
+                    "(SELECT COUNT(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid \
+                     WHERE NOT l.granted AND a.datname = current_database())",
+                ),
                 "blocked",
             )
             .into_tuple()

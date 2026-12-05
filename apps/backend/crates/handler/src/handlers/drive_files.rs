@@ -39,13 +39,15 @@ use service::drive::{
     is_tenant_owner, lock_tenant_drive, source_mime_override, tenant_used_bytes,
     try_acquire_public_share_request,
 };
+use service::drive_collab::{self, CollabEvent, MAX_DOC_BYTES};
+use service::drive_revisions;
 use service::drive_task_links::{is_markdown, sync_body_links, unlink_body_outside_project};
 use service::storage::{ByteStream, StorageError};
 use std::collections::{HashMap, HashSet};
 
 const MAX_LIST_LIMIT: u32 = 200;
 
-async fn load_tenant_file(
+pub(crate) async fn load_tenant_file(
     state: &AppState,
     tenant_id: Uuid,
     file_id: Uuid,
@@ -194,7 +196,7 @@ async fn can_access_file_content(
 /// プロジェクトファイルのメタデータ読み取り権限を確認する。
 /// project_id が NULL（テナントレベルファイル）は常に許可。
 /// プロジェクトファイルはテナントオーナー、プロジェクトメンバー、フォルダ共有受信者のみ許可。
-async fn authorize_file_access(
+pub(crate) async fn authorize_file_access(
     state: &AppState,
     file: &drive_files::Model,
     user: &AuthUser,
@@ -221,7 +223,7 @@ async fn authorize_file_access(
 /// ロックを取ったトランザクションからも呼べるように接続を受け取る。移動を伴う経路は
 /// ロックの内側で読み直したファイルを渡すこと（外で認可すると、ロック待ちのあいだの
 /// 移動を見落とす）。
-async fn authorize_file_write<C: ConnectionTrait>(
+pub(crate) async fn authorize_file_write<C: ConnectionTrait>(
     conn: &C,
     file: &drive_files::Model,
     user: &AuthUser,
@@ -887,7 +889,77 @@ pub async fn update_file_content(
         )));
     }
 
-    let bytes = Bytes::from(payload.content.into_bytes());
+    let saved = replace_file_content(
+        &state,
+        &auth,
+        tenant_id,
+        id,
+        payload.content,
+        ContentGuard::IfMatch(&headers),
+    )
+    .await?
+    // If-Match の書き込みは追い越されない（None は flush だけが返す）
+    .ok_or_else(|| AppError::Internal(anyhow::anyhow!("content write was skipped")))?;
+    Ok(Json(saved.into()))
+}
+
+/// 本文の書き込みに掛ける条件。ファイル行のロックと認可のやり直しの直後に見る
+pub(crate) enum ContentGuard<'a> {
+    /// 外部の本文更新。`If-Match` が今の ETag と違えば 412。書いたら共同編集の状態を消す
+    IfMatch(&'a HeaderMap),
+    /// 共同編集の flush。`seq` が書き済みの番号より新しいときだけ書く
+    CollabFlush { epoch: Uuid, schema: i32, seq: i64 },
+}
+
+/// 版が 1 つも無いファイルの、書く前の本文。ストレージはロックの外で読む。
+/// 返す `storage_key` と、ロックの内側で読み直したファイルのものが違えば使わない
+async fn read_revision_base(
+    state: &AppState,
+    tenant_id: Uuid,
+    id: Uuid,
+    new_size: u64,
+) -> Result<Option<(String, drive_revisions::Base)>, AppError> {
+    if new_size as usize > MAX_DOC_BYTES {
+        return Ok(None);
+    }
+    let file = load_tenant_file(state, tenant_id, id).await?;
+    if file.size as usize > MAX_DOC_BYTES || drive_revisions::has_any(&state.db, id).await? {
+        return Ok(None);
+    }
+    let mut stream = match state.storage.get_stream(&file.storage_key).await {
+        Ok(stream) => stream,
+        // 実体が無ければ残す本文も無い。版のために書き込みを止めない
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(e) => return Err(storage_to_app_error(e)),
+    };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        bytes.extend_from_slice(&chunk.map_err(storage_to_app_error)?);
+        if bytes.len() > MAX_DOC_BYTES {
+            return Ok(None);
+        }
+    }
+    Ok(Some((
+        file.storage_key,
+        drive_revisions::Base {
+            body: String::from_utf8_lossy(&bytes).into_owned(),
+            at: file.updated_at,
+            editor: file.uploader_id,
+        },
+    )))
+}
+
+/// 本文を差し替え、版を残す。`None` は「flush が追い越されたので書かなかった」。
+/// 呼び出し側は認可と MIME の検査を済ませておく（認可はロックの内側でやり直す）
+pub(crate) async fn replace_file_content(
+    state: &AppState,
+    auth: &AuthUser,
+    tenant_id: Uuid,
+    id: Uuid,
+    content: String,
+    guard: ContentGuard<'_>,
+) -> Result<Option<drive_files::Model>, AppError> {
+    let bytes = Bytes::from(content.into_bytes());
     // 参照の抽出用（Bytes の複製は参照カウントだけ）
     let body = bytes.clone();
     let new_size = bytes.len() as u64;
@@ -896,8 +968,10 @@ pub async fn update_file_content(
         return Err(AppError::ContentTooLarge);
     }
 
+    let file = load_tenant_file(state, tenant_id, id).await?;
     // mime_type はファイルの不変属性なのでロック外で読んだ値で構わない。
     let mime_type = file.mime_type.clone();
+    let base = read_revision_base(state, tenant_id, id, new_size).await?;
 
     // 既存キーを直接上書きすると、書き込み途中で失敗したときに元の内容が壊れる
     // （ローカルバックエンドの upload は File::create で切り詰めるため）。
@@ -918,7 +992,7 @@ pub async fn update_file_content(
     // 互いの旧サイズを差し引いて実クォータ超過を許したり、同じ旧キーを二重削除して
     // 先行処理の中間キーを孤児化する。
     let new_key_for_update = new_storage_key.clone();
-    let result: Result<(drive_files::Model, String), AppError> = async {
+    let result: Result<Option<(drive_files::Model, String, bool)>, AppError> = async {
         let txn = state.db.begin().await?;
         let tenant = tenants::Entity::find_by_id(tenant_id)
             .lock_exclusive()
@@ -935,12 +1009,29 @@ pub async fn update_file_content(
         // あいだに別のリクエストがこのファイルを呼び出し元の入れないプロジェクトへ移しても、
         // 本文とストレージキーを差し替えられる（窓はロック待ちではなくアップロード完走ぶん）。
         // ここで弾いた場合はアップロード済みの新キーが下の Err 枝で消える
-        authorize_file_write(&txn, &locked, &auth).await?;
-        // ロック後の値と比べる。ロック前に比べると、同じ ETag を持った並行更新が
-        // 両方とも通って後勝ちになる
-        if header_matches(&headers, header::IF_MATCH, &file_etag(&locked)) == Some(false) {
-            return Err(AppError::PreconditionFailed);
-        }
+        authorize_file_write(&txn, &locked, auth).await?;
+        let (discarded, flush) = match guard {
+            ContentGuard::IfMatch(headers) => {
+                // ロック後の値と比べる。ロック前に比べると、同じ ETag を持った並行更新が
+                // 両方とも通って後勝ちになる
+                if header_matches(headers, header::IF_MATCH, &file_etag(&locked)) == Some(false) {
+                    return Err(AppError::PreconditionFailed);
+                }
+                // 外部の更新が勝つ。共同編集の状態は捨て、編集中の人は本文から作り直す
+                (drive_collab::discard(&txn, id).await?, None)
+            }
+            ContentGuard::CollabFlush { epoch, schema, seq } => {
+                match drive_collab::mark_flushed(&txn, id, epoch, schema, seq).await? {
+                    Some(mark) => (false, Some(mark)),
+                    // 新しい番号の flush が先に書いている
+                    None => return Ok(None),
+                }
+            }
+        };
+        // 読んだ後に本文が変わっていれば、その書き込みが自分で版を作っている
+        let base = base
+            .filter(|(key, _)| *key == locked.storage_key)
+            .map(|(_, base)| base);
         let old_storage_key = locked.storage_key.clone();
         let used_now = tenant_used_bytes(&txn, tenant_id).await?;
         // 差し替え後の使用量 = 現在の合計 − ロック時点の旧サイズ + 新サイズ
@@ -967,16 +1058,50 @@ pub async fn update_file_content(
         if auth.require_scope(Scope::WriteTask).is_ok() {
             sync_body_links(&txn, &saved, auth.user_id, &text).await?;
         }
+        // 版の編集者は、flush ならその間に更新を送った人（flush した人だけではない）
+        let (editors, roll) = match &flush {
+            Some(mark) if !mark.editor_ids.is_empty() => {
+                (mark.editor_ids.clone(), mark.revision_id)
+            }
+            Some(mark) => (vec![auth.user_id], mark.revision_id),
+            None => (vec![auth.user_id], None),
+        };
+        let revision = drive_revisions::record(
+            &txn,
+            id,
+            &text,
+            &editors,
+            roll,
+            base,
+            state.drive_config.revision_roll_window,
+        )
+        .await?;
+        if flush.is_some()
+            && let Some(revision) = revision
+        {
+            drive_collab::after_revision(&txn, id, revision).await?;
+        }
         txn.commit().await?;
-        Ok((saved, old_storage_key))
+        Ok(Some((saved, old_storage_key, discarded)))
     }
     .await;
 
     match result {
-        Ok((saved, old_storage_key)) => {
+        Ok(Some((saved, old_storage_key, discarded))) => {
             // DB は新キーを指しているので旧データは不要。削除に失敗しても更新自体は成立している。
             let _ = state.storage.delete(&old_storage_key).await;
-            Ok(Json(saved.into()))
+            if discarded
+                && let Err(e) =
+                    drive_collab::publish(&state.redis_client, id, &CollabEvent::Reset).await
+            {
+                // 受け手は次の POST の 409 か再接続で気づく
+                tracing::warn!(file_id = %id, error = %e, "drive collab reset publish failed");
+            }
+            Ok(Some(saved))
+        }
+        Ok(None) => {
+            let _ = state.storage.delete(&new_storage_key).await;
+            Ok(None)
         }
         Err(e) => {
             let _ = state.storage.delete(&new_storage_key).await;

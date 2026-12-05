@@ -2,6 +2,9 @@
 
 pub mod audit_logs;
 pub mod device_tokens;
+pub mod drive_file_collab;
+pub mod drive_file_collab_updates;
+pub mod drive_file_revisions;
 pub mod drive_file_sections;
 pub mod drive_files;
 pub mod drive_folder_shares;

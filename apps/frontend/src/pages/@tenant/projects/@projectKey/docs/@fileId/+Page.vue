@@ -15,7 +15,6 @@ const data = useData<Data>() as Data | undefined;
 const tenantDisplayId = computed(() => String(pageContext.routeParams.tenant ?? ''));
 const projectKey = computed(() => String(pageContext.routeParams.projectKey ?? ''));
 const fileId = computed(() => String(pageContext.routeParams.fileId ?? ''));
-const initialEditing = computed(() => pageContext.urlParsed?.search?.edit === '1');
 
 const {
   tenantId,
@@ -47,7 +46,7 @@ const {
   >
     プロジェクトが見つかりません
   </p>
-  <!-- 別のドキュメントへのクライアント遷移で編集状態や下書きを持ち越さない -->
+  <!-- 別のドキュメントへのクライアント遷移で共同編集のセッションを持ち越さない -->
   <DocumentDetail
     v-else-if="tenantId && projectId"
     :key="fileId"
@@ -56,7 +55,6 @@ const {
     :project-id="projectId"
     :project-key="projectKey"
     :file-id="fileId"
-    :initial-editing="initialEditing"
     :initial-html="data?.descriptionHtml ?? null"
     :initial-source="data?.descriptionSource ?? null"
   />

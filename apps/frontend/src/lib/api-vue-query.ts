@@ -535,10 +535,23 @@ export function usePasswordChangeMutation() {
 export const DRIVE_FOLDERS_PATH = '/v1/tenants/{tenant_id}/drive/folders' as const;
 export const DRIVE_FILES_PATH = '/v1/tenants/{tenant_id}/drive/files' as const;
 export const DRIVE_FILE_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}' as const;
-export const DRIVE_FILE_CONTENT_UPDATE_PATH =
-  '/v1/tenants/{tenant_id}/drive/files/{id}/content' as const;
+const DRIVE_FILE_CONTENT_UPDATE_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/content' as const;
 const DRIVE_FILE_TASKS_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/tasks' as const;
 const DRIVE_FILE_CONTENT_PATH = '/v1/drive/files/{id}/content' as const;
+// ドキュメントの共同編集（docs/dev/design/document-collab.md）
+export const DRIVE_FILE_COLLAB_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/collab' as const;
+export const DRIVE_FILE_COLLAB_UPDATES_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/collab/updates' as const;
+export const DRIVE_FILE_COLLAB_AWARENESS_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/collab/awareness' as const;
+export const DRIVE_FILE_COLLAB_FLUSH_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/collab/flush' as const;
+/** SSE。EventSource で開くので fetchClient は通さない */
+export const DRIVE_FILE_COLLAB_EVENTS_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/collab/events' as const;
+const DRIVE_FILE_REVISIONS_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/revisions' as const;
+const DRIVE_FILE_REVISION_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/revisions/{revision_id}' as const;
 
 /** ドキュメント一覧の取得件数（API の上限）。 */
 export const DOCUMENT_LIST_LIMIT = 200;
@@ -585,6 +598,25 @@ export const driveFileTasksQueryOptions = (
 ) =>
   apiClient.queryOptions('get', DRIVE_FILE_TASKS_PATH, {
     params: { path: { tenant_id: tenantId ?? '', id: fileId } },
+  });
+
+/** ドキュメントの版の一覧（新しい順、本文なし） */
+export const driveFileRevisionsQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  fileId: string,
+) =>
+  apiClient.queryOptions('get', DRIVE_FILE_REVISIONS_PATH, {
+    params: { path: { tenant_id: tenantId ?? '', id: fileId } },
+  });
+
+/** ドキュメントの 1 つの版（本文つき）。版は書き換わらないこともあるが、窓の中は上書きされる */
+export const driveFileRevisionQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  fileId: string,
+  revisionId: string,
+) =>
+  apiClient.queryOptions('get', DRIVE_FILE_REVISION_PATH, {
+    params: { path: { tenant_id: tenantId ?? '', id: fileId, revision_id: revisionId } },
   });
 
 /**

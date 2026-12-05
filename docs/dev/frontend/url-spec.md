@@ -1,7 +1,7 @@
 ---
 title: URL
 description: フロントエンドの URL と識別子、それを定義する Vike のページファイルの対応
-updated: 2026-11-30
+updated: 2026-12-04
 sidebar:
   order: 1
 ---
@@ -92,7 +92,7 @@ sidebar:
 | `/{tenant}/projects/{key}/tasks` | タスク一覧。`?view=table`（既定は List）、`?page=`、`?q=条件式`、`?selected=KEY-N`（分割ビューで選択中のタスク）を持ち、既定値は URL から省く。`q` の既定はブロック中を隠す `-is:blocked` で、`q` が無い URL はこの条件で開く。条件を空にした全件表示は `?q=` として残す。URL は replaceState で書く |
 | `/{tenant}/projects/{key}/tasks/{KEY-N}` | タスク詳細 |
 | `/{tenant}/projects/{key}/docs` | ドキュメント一覧（[Drive](/dev/features/drive)のドキュメント画面）。`?q=` でタイトル検索 |
-| `/{tenant}/projects/{key}/docs/{file_id}` | ドキュメント詳細。`{file_id}` は Drive ファイルの UUID。`?edit=1` で編集モード |
+| `/{tenant}/projects/{key}/docs/{file_id}` | ドキュメント詳細。`{file_id}` は Drive ファイルの UUID。書き込める人は開くと編集できる |
 | `/{tenant}/projects/{key}/settings` | プロジェクト設定。メンバー管理もこの画面の節である |
 | `/{tenant}/projects/{key}/gantt` | プロジェクトのガントチャート。テナントのガントと同じ画面を、そのプロジェクトのタスクに絞って出す。サイドバーのプロジェクトの入口は、テナントのガントと同じ実験的機能を有効にしたときだけ出る。クエリはテナントのガントと同じ |
 | `/{tenant}/projects/{key}/reviews` | [レビュー指摘](/dev/features/review-findings)の PR の一覧。`?q=`（検索語）、`?pr_state=`（選んだ PR の状態。選んでいなければ載せない）、`?author=`、`?unresolved=`、`?reviewed=`、`?mine=1`、`?sort=`、`?page=` を持ち、既定値は URL から省く。旧 URL の `?pr=618` は PR の詳細へ転送する |

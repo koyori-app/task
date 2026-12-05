@@ -188,10 +188,11 @@ function story(mode: Mode, light = false): Story {
           await expect(description.scrollHeight).toBeGreaterThan(description.clientHeight);
         }
       }
-      // 幅は 320px。開くリンクと「Esc で閉じる」の行は持たない
+      // 幅は 320px。取得できたカードは全体が起点と同じ行き先へのリンクになる。「Esc で閉じる」の行は持たない
       await expect(dialog.getBoundingClientRect().width).toBe(320);
       await expect(getComputedStyle(dialog).borderRadius).toBe('6px');
-      await expect(card.queryByRole('link')).toBeNull();
+      if (mode === 'failed') await expect(card.queryByRole('link')).toBeNull();
+      else await expect(card.getByRole('link')).toHaveAttribute('href', link.getAttribute('href'));
       await expect(card.queryByText(/Esc/)).toBeNull();
       await userEvent.unhover(link);
       await waitFor(() => expect(canvas.queryByRole('dialog')).toBeNull());
@@ -236,7 +237,7 @@ export const Keyboard: Story = {
     await userEvent.tab();
     await expect(link).toHaveFocus();
     await canvas.findByRole('dialog', { name: 'TASK-58 のタスク' });
-    // カードの中に操作は無い（開くのは起点のリンク）。Esc で閉じる
+    // Esc で閉じる
     await userEvent.keyboard('{Escape}');
     await waitFor(() => expect(canvas.queryByRole('dialog')).toBeNull());
   },

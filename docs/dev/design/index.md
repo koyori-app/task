@@ -1,7 +1,7 @@
 ---
 title: 設計の記録
-description: 認可・認証・検索・Redis について、判断の理由と比較した案を残すページ
-updated: 2026-11-05
+description: 認可・認証・検索・Redis・共同編集について、判断の理由と比較した案を残すページ
+updated: 2026-12-04
 sidebar:
   group:
     label: 設計の記録
@@ -14,4 +14,5 @@ sidebar:
 - 認証メールとワーカーは[メール認証のフロー](/dev/design/email-verification-flow)、リセットは[パスワードリセットのフロー](/dev/design/password-reset-flow)に書く
 - 検索は[タスクの類似検索](/dev/design/task-similarity-search)、Redis の扱いは [Redis の信頼境界](/dev/design/redis-trust-boundary)に書く
 - タスクの変更を画面へ伝える仕組みは[プロジェクトのイベント](/dev/design/project-events)に書く
+- ドキュメントの同時編集と版は[ドキュメントの共同編集](/dev/design/document-collab)に書く
 - BOT アカウントの認証と管理は[テナント BOT の認証と管理](/dev/design/tenant-bots)に書く

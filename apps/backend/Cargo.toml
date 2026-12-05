@@ -86,6 +86,8 @@ hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 cookie = "0.18"
 hmac = "0.13"
+yrs = "0.28.2"
+base64 = "0.23.0"
 http-body-util = "0.1"
 redis = { workspace = true }
 redis_pool = { workspace = true }

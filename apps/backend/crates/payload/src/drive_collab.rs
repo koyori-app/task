@@ -1,0 +1,75 @@
+//! ドキュメントの共同編集の DTO（docs/dev/design/document-collab.md）。
+//! バイト列（Yjs の状態・更新・awareness）は base64（標準、パディングあり）で運ぶ。
+
+use sea_orm::prelude::Uuid;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::drive_files::DriveFileResponse;
+
+/// 共同編集の状態。`state` は「状態 + まだ畳んでいない更新」を 1 つに合わせた Yjs の更新
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CollabStateResponse {
+    #[schema(value_type = String, format = "uuid")]
+    pub epoch: Uuid,
+    /// エディタのノード定義の版
+    pub schema: i32,
+    /// Yjs の更新（base64）
+    pub state: String,
+    /// 受け付けた最後の更新の番号
+    pub seq: i64,
+    /// ファイル本文へ書いた最後の番号
+    pub flushed_seq: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollabOpenResponse {
+    /// 状態がまだ無ければ `null`（本文から作って `POST .../collab` で出す）
+    pub collab: Option<CollabStateResponse>,
+    pub file: DriveFileResponse,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollabInitRequest {
+    /// 本文から作った Yjs の更新（base64）
+    pub state: String,
+    pub schema: i32,
+    /// 変換の元にした本文の ETag。今の ETag と違えば 409
+    pub etag: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollabUpdateRequest {
+    #[schema(value_type = String, format = "uuid")]
+    pub epoch: Uuid,
+    pub schema: i32,
+    /// Yjs の更新（base64）
+    pub update: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollabUpdateResponse {
+    pub seq: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollabAwarenessRequest {
+    /// y-protocols の awareness の更新（base64）。保存せず中継だけする
+    pub update: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollabFlushRequest {
+    #[schema(value_type = String, format = "uuid")]
+    pub epoch: Uuid,
+    pub schema: i32,
+    /// `markdown` を作った時点で手元にあった最大の番号
+    pub seq: i64,
+    pub markdown: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CollabFlushResponse {
+    pub file: DriveFileResponse,
+    pub flushed_seq: i64,
+}
