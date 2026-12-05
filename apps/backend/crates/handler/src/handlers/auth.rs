@@ -11,7 +11,7 @@ use sea_orm::prelude::Uuid;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
 use sea_orm::{ColumnTrait, QueryFilter};
 
-use crate::extractors::{AuthUser, CurrentUser};
+use crate::extractors::{AuthUser, CurrentUser, LoggedInUser};
 use crate::openapi::{
     CredentialErrors, RegisterErrors, ResendVerificationErrors, SessionAuthErrors,
     UnauthorizedErrors, VerifyEmailErrors,
@@ -567,7 +567,8 @@ pub async fn upload_avatar(
 pub async fn logout(
     session: Session<SessionRedisPool>,
     State(_): State<AppState>,
-    _auth: AuthUser,
+    // 半認証のまま離れるセッションも終えられるように、半認証も受ける
+    _user: LoggedInUser,
 ) -> Result<StatusCode, AuthError> {
     session.remove("user_id");
     session.remove("half_authed");

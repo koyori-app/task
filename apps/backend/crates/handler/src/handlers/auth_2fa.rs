@@ -29,8 +29,9 @@ use service::login_session::{user_in_require_2fa_tenant, user_satisfies_2fa};
 use service::reauth::mark_reauthed;
 use service::totp::{
     self, clear_2fa_attempts, decrypt_totp_secret, encrypt_totp_secret, generate_recovery_codes,
-    generate_totp_secret_base32, hash_recovery_code, normalize_recovery_code, otpauth_uri,
-    qr_code_png_data_uri, recovery_code_matches, verify_totp_code,
+    generate_totp_secret_base32, hash_recovery_code, mark_totp_verified, normalize_recovery_code,
+    otpauth_uri, qr_code_png_data_uri, recovery_code_matches, replace_unverified_totp_secret,
+    verify_totp_code,
 };
 
 async fn load_user(state: &AppState, user_id: Uuid) -> Result<users::Model, AuthError> {
@@ -166,21 +167,11 @@ pub async fn totp_setup(
 
     let secret_plain = generate_totp_secret_base32()?;
     let secret_enc = encrypt_totp_secret(&secret_plain, &state.settings.totp_encryption_key)?;
-    let now = Utc::now();
 
-    totp_credentials::Entity::delete_many()
-        .filter(totp_credentials::Column::UserId.eq(user.user_id))
-        .exec(&state.db)
-        .await?;
-
-    totp_credentials::ActiveModel {
-        user_id: Set(user.user_id),
-        secret_enc: Set(secret_enc),
-        is_verified: Set(false),
-        created_at: Set(now.into()),
+    // 先の確認の後に verify-setup が検証済みにしていれば、その行を消さずに断る
+    if !replace_unverified_totp_secret(&state.db, user.user_id, &secret_enc).await? {
+        return Err(AuthError::TwoFactorAlreadyEnabled);
     }
-    .insert(&state.db)
-    .await?;
 
     let uri = otpauth_uri(
         &secret_plain,
@@ -241,9 +232,11 @@ pub async fn totp_verify_setup(
     let codes = generate_recovery_codes();
     let txn = state.db.begin().await?;
 
-    let mut cred_active: totp_credentials::ActiveModel = cred.into();
-    cred_active.is_verified = Set(true);
-    cred_active.update(&txn).await?;
+    // 検証の間に setup が秘密を入れ替えたか、同時の verify-setup が先に通っていれば有効にしない
+    if !mark_totp_verified(&txn, user.user_id, &cred.secret_enc).await? {
+        txn.rollback().await?;
+        return Err(attempt.failure());
+    }
 
     recovery_codes::Entity::delete_many()
         .filter(recovery_codes::Column::UserId.eq(user.user_id))

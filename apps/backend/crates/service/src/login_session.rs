@@ -127,16 +127,25 @@ pub async fn establish_login_session(
         return Err(AuthError::Forbidden);
     }
     let (requires_2fa, requires_2fa_setup) = login_2fa_flags(db, user).await?;
+    if !(requires_2fa || requires_2fa_setup) {
+        establish_full_session(session, user.id);
+        return Ok(None);
+    }
     session.renew();
     session.set("issued_at_ms", Utc::now().timestamp_millis());
     session.set("user_id", user.id);
-    if requires_2fa || requires_2fa_setup {
-        session.set("half_authed", true);
-        return Ok(Some(Login2faResponse {
-            requires_2fa,
-            requires_2fa_setup,
-        }));
-    }
+    session.set("half_authed", true);
+    Ok(Some(Login2faResponse {
+        requires_2fa,
+        requires_2fa_setup,
+    }))
+}
+
+/// 2FA の要らないログイン（パスキーなど）のセッションを確立する。
+/// `renew` はデータを引き継ぐので、前のログインの半認証を残さないよう `half_authed` を必ず書く。
+pub fn establish_full_session(session: &Session<SessionRedisPool>, user_id: Uuid) {
+    session.renew();
+    session.set("issued_at_ms", Utc::now().timestamp_millis());
+    session.set("user_id", user_id);
     session.set("half_authed", false);
-    Ok(None)
 }
