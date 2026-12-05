@@ -423,9 +423,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-postgres"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b1630d896d136a7dbd799b3104d5c88ea6a9dedec2489c3bd69ff2a41d7e235"
+checksum = "ce1500d858cb460fa9ec10ea00b277fdb73216aecc7789ae4fe11fd3bf56d5b9"
 dependencies = [
  "apalis-codec",
  "apalis-core",
