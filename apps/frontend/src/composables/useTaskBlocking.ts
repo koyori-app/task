@@ -6,11 +6,19 @@ import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { fetchClient } from '@/lib/api-vue-query';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
 import type { components } from '@/generated/api';
+import { invalidateTaskLists, selfCovers, type MutationScope } from '@/lib/task-list-invalidation';
+import { trackMutation } from '@/lib/task-mutation-ids';
 
 const TASK_RELATION_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/relations/{relation_id}' as const;
-const LIST_TASKS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks' as const;
 const GET_TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
+/** 関係の追加・解除のあと、一覧のほかに自分で取り直すもの */
+const MUTATION_PATHS = [
+  TASK_RELATIONS_PATH,
+  ACTIVITIES_PATH,
+  SCHEDULE_RELATIONS_PATH,
+  GET_TASK_PATH,
+];
 
 export type RelationEntry = components['schemas']['RelationEntry'];
 export type BlockingRelationType = 'blocks' | 'blocked_by';
@@ -90,16 +98,41 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
   }
 
   // 相手側のタスクの relations も変わるので、キーは prefix で無効化する。
-  // ガントの依存の矢印は別の口（予定の関係）から引くので、それも落とす
-  async function invalidateAfterMutation() {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] }),
-      // 一覧の行のブロック関係の印・`is:blocked` の絞り込み・隠した件数も変わる
-      queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
+  // ガントの依存の矢印は別の口（予定の関係）から引くので、それも落とす。
+  // 一覧の行のブロック関係の印・`is:blocked` の絞り込み・隠した件数も変わるので、
+  // 送った先のプロジェクトの一覧を全部取り直す
+  function invalidateAfterMutation(scope: MutationScope) {
+    return Promise.all([
+      ...MUTATION_PATHS.map((key) => queryClient.invalidateQueries({ queryKey: ['get', key] })),
+      invalidateTaskLists(queryClient, scope, { kind: 'project' }),
     ]);
+  }
+
+  /**
+   * 関係の追加・解除を送る。要求には変更の ID を付け、同じ変更の SSE の合図では
+   * 一覧と自分で取り直したキーを飛ばす。拒否（`error`）は ID を覆わず、呼び出し側が扱う
+   */
+  async function send(
+    request: (headers: Record<string, string>) => Promise<{ error?: unknown; response: Response }>,
+  ) {
+    const scope = { tenantId: tenantId.value, projectId: projectId.value };
+    const tracked = trackMutation(scope.projectId, selfCovers(MUTATION_PATHS));
+    try {
+      const result = await request(tracked.next());
+      if (result.error) {
+        tracked.fail();
+        return { scope, status: result.response.status };
+      }
+      const refresh = invalidateAfterMutation(scope);
+      tracked.done();
+      await refresh;
+      return { scope, status: null };
+    } catch (error) {
+      tracked.fail();
+      // 通信が切れた（確定したか分からない）ときは、成功と同じ範囲を取り直す
+      void invalidateAfterMutation(scope);
+      throw error;
+    }
   }
 
   async function addRelation(type: BlockingRelationType, targetTaskId: string): Promise<boolean> {
@@ -110,15 +143,17 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
     pending.value = true;
     mutationError.value = null;
     try {
-      const { error, response } = await fetchClient.POST(TASK_RELATIONS_PATH, {
-        params: { path: path.value },
-        body: { type, target_task_id: targetTaskId },
-      });
-      if (error) {
-        reportError(generation, addErrorMessage(response.status));
+      const { status } = await send((headers) =>
+        fetchClient.POST(TASK_RELATIONS_PATH, {
+          params: { path: path.value },
+          body: { type, target_task_id: targetTaskId },
+          headers,
+        }),
+      );
+      if (status !== null) {
+        reportError(generation, addErrorMessage(status));
         return false;
       }
-      await invalidateAfterMutation();
       return true;
     } catch {
       reportError(generation, 'ブロック関係を更新できませんでした');
@@ -134,23 +169,25 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
     pending.value = true;
     mutationError.value = null;
     try {
-      const { error, response } = await fetchClient.DELETE(TASK_RELATION_PATH, {
-        params: { path: { ...path.value, relation_id: relationId } },
-      });
-      if (error) {
-        reportError(generation, removeErrorMessage(response.status));
+      const { scope, status } = await send((headers) =>
+        fetchClient.DELETE(TASK_RELATION_PATH, {
+          params: { path: { ...path.value, relation_id: relationId } },
+          headers,
+        }),
+      );
+      if (status !== null) {
+        reportError(generation, removeErrorMessage(status));
         // 既に外されていた場合、手元の一覧には消えたはずの行が残っている。取り直して揃える
-        if (response.status === 404) {
+        if (status === 404) {
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
             queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] }),
-            queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
+            invalidateTaskLists(queryClient, scope, { kind: 'project' }),
             queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
           ]);
         }
         return false;
       }
-      await invalidateAfterMutation();
       return true;
     } catch {
       reportError(generation, 'ブロック関係を外せませんでした');

@@ -19,15 +19,33 @@ import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
+import { invalidateTaskLists, selfCovers, type MutationScope } from '@/lib/task-list-invalidation';
+import { trackMutation } from '@/lib/task-mutation-ids';
 
 export { GET_TASK_PATH } from '@/lib/task-query';
 import { GET_TASK_PATH, fetchTask } from '@/lib/task-query';
 export const LIST_STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
-const LIST_TASKS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks' as const;
 const LIST_LABELS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/labels' as const;
 const LIST_TASK_TYPES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/task-types' as const;
 // カレンダー（オーバーレイで詳細を開いたまま裏に残る）の帯も同じタスクを持つ
 const SCHEDULE_PATH = '/v1/tenants/{tenant_id}/schedule' as const;
+/** 更新のあと、一覧のほかに自分で取り直すもの（`invalidateAfterTaskMutation`） */
+const TASK_MUTATION_PATHS = [
+  TASK_SEARCH_PATH,
+  ACTIVITIES_PATH,
+  TASK_RELATIONS_PATH,
+  SCHEDULE_PATH,
+  UNSCHEDULED_PATH,
+  SCHEDULE_RELATIONS_PATH,
+];
+/** 削除のあと、一覧のほかに自分で取り直すもの（`invalidateAfterTaskDelete`） */
+const TASK_DELETE_PATHS = [
+  TASK_SEARCH_PATH,
+  TASK_RELATIONS_PATH,
+  SCHEDULE_PATH,
+  UNSCHEDULED_PATH,
+  SCHEDULE_RELATIONS_PATH,
+];
 /** 「保存しました」を出しておく時間（ミリ秒） */
 const SAVED_NOTICE_MS = 2000;
 
@@ -276,9 +294,9 @@ export function useTaskDetail(params: UseTaskDetailParams) {
    * `task_activities` を積むので、ここで取り直さないとアクティビティ欄だけが
    * 古いまま残る（画面上は更新できているので気づきにくい）。
    */
-  function invalidateAfterTaskMutation() {
+  function invalidateAfterTaskMutation(scope: MutationScope) {
     return Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
+      invalidateTaskLists(queryClient, scope, { kind: 'project' }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
@@ -296,7 +314,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
    * `invalidateQueries` は表示中のクエリの再取得を待つため、ここで履歴を混ぜると
    * 「消したタスクの履歴を取り終わるまで一覧へ戻れない」ことになる（遷移が遅れる）。
    */
-  function invalidateAfterTaskDelete() {
+  function invalidateAfterTaskDelete(scope: MutationScope) {
     // 親側で開いているサブタスク一覧も更新する。ただし削除対象自身の relations query も
     // active なため、これを待つと消したタスクの再取得が終わるまで一覧へ戻れない。
     void queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] });
@@ -306,22 +324,12 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // 消した課題の関係も消える
     void queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] });
     return Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
+      invalidateTaskLists(queryClient, scope, { kind: 'project' }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
     ]);
   }
 
-  const deleteTaskMutation = apiClient.useMutation('delete', GET_TASK_PATH, {
-    onSuccess: async () => {
-      deleteError.value = null;
-      queryClient.removeQueries({ queryKey: taskQueryKey.value, exact: true });
-      await invalidateAfterTaskDelete();
-      onAfterDelete(listHref.value);
-    },
-    onError: () => {
-      deleteError.value = 'タスクの削除に失敗しました';
-    },
-  });
+  const deleteTaskMutation = apiClient.useMutation('delete', GET_TASK_PATH);
 
   function rollbackOptimistic(field: MutatingField, revision: number, error: unknown) {
     if (pendingFieldRevisions.value[field] !== revision) return;
@@ -446,20 +454,29 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // 破棄されるため、unmount 後も完走する mutateAsync の Promise 側で
     // キャッシュ更新と invalidate を行う。query key も開始時点で固定する。
     const queryKey = taskQueryKey.value;
+    const scope = { tenantId: tenantId.value, projectId: projectId.value };
+    // ステータスの変更は要求に変更の ID を付け、同じ変更の SSE の合図で一覧を取り直さない
+    const tracked =
+      field === 'status_id'
+        ? trackMutation(scope.projectId, selfCovers(TASK_MUTATION_PATHS))
+        : null;
     updateTaskMutation
       .mutateAsync({
         params: {
           path: {
-            tenant_id: tenantId.value,
-            project_id: projectId.value,
+            tenant_id: scope.tenantId,
+            project_id: scope.projectId,
             id: taskId.value,
           },
         },
         body,
+        ...(tracked && { headers: tracked.next() }),
       })
       .then((data: TaskDetail) => {
         applyMutationSuccess(field, revision, data, queryKey);
-        void invalidateAfterTaskMutation();
+        // 古い revision の成功でも一覧は取り直す（revision は表示の更新だけを決める）
+        void invalidateAfterTaskMutation(scope);
+        tracked?.done();
         // 親の変更は元の親と新しい親にも及ぶので、タスク本体も prefix 一致で取り直す
         if (field === 'parent_task_id') {
           void queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] });
@@ -467,6 +484,11 @@ export function useTaskDetail(params: UseTaskDetailParams) {
         params.onAfterFieldSaved?.(field);
       })
       .catch((error: unknown) => {
+        if (tracked) {
+          tracked.fail();
+          // 通信が切れた（確定したか分からない）ときは、成功と同じ範囲を取り直す
+          if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskMutation(scope);
+        }
         rollbackOptimistic(field, revision, error);
         // ラベルは task.labels 全量を送るため、削除済みラベルが混ざると 400 になる。
         // タスクとラベル一覧を再取得して古いキャッシュを解消し、再操作できる状態に戻す
@@ -624,15 +646,40 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   function confirmDelete() {
     if (!tenantId.value || !projectId.value || !taskId.value) return;
     deleteError.value = null;
-    deleteTaskMutation.mutate({
-      params: {
-        path: {
-          tenant_id: tenantId.value,
-          project_id: projectId.value,
-          id: taskId.value,
+    // 要求の時点のタスクのキー。応答までに別のタスクを開いても、そちらを消さない
+    const scope = { tenantId: tenantId.value, projectId: projectId.value };
+    const queryKey = taskQueryKey.value;
+    const deletedPath = queryKey[2].params.path;
+    // 消したタスク自身の詳細は合図で読み直さない（他のタスクの詳細は合図で取り直す）
+    const tracked = trackMutation(
+      scope.projectId,
+      selfCovers(TASK_DELETE_PATHS, (key) => {
+        const path = (key[2] as (typeof queryKey)[2] | undefined)?.params?.path;
+        return (
+          key[1] === GET_TASK_PATH &&
+          path?.tenant_id === deletedPath.tenant_id &&
+          path.project_id === deletedPath.project_id &&
+          path.id === deletedPath.id
+        );
+      }),
+    );
+    deleteTaskMutation
+      .mutateAsync({ params: { path: { ...deletedPath } }, headers: tracked.next() })
+      .then(
+        async () => {
+          deleteError.value = null;
+          queryClient.removeQueries({ queryKey, exact: true });
+          const refresh = invalidateAfterTaskDelete(scope);
+          tracked.done();
+          await refresh;
+          onAfterDelete(listHref.value);
         },
-      },
-    });
+        (error: unknown) => {
+          tracked.fail();
+          if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskDelete(scope);
+          deleteError.value = 'タスクの削除に失敗しました';
+        },
+      );
   }
 
   const isLoading = computed(

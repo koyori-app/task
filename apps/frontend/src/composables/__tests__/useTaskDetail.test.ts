@@ -3,6 +3,7 @@ import { defineComponent, ref, type MaybeRefOrGetter } from 'vue';
 import { mount, flushPromises } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
+import { coveredBy, resetMutationIds, type MutationCovers } from '@/lib/task-mutation-ids';
 import { useTaskDetail } from '../useTaskDetail';
 
 const GET_TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
@@ -23,6 +24,7 @@ const {
   labelsControl,
   typesControl,
   taskGetControl,
+  writeControl,
   fetchMock,
 } = vi.hoisted(() => {
   const TENANT_ID = 'tenant-1';
@@ -78,10 +80,22 @@ const {
   const typesControl: { data: unknown[] } = { data: [] };
   // タスクの GET を返さずに止め、渡された signal を控える（移ったら中断されるかを見る）
   const taskGetControl: { hold: boolean; signals: AbortSignal[] } = { hold: false, signals: [] };
+  // 書き込みに付いた変更の ID（X-Task-Mutation-Id）。DELETE は hold で応答を止められる
+  const writeControl: {
+    ids: { method: string; id: string | null }[];
+    holdDelete: boolean;
+    releaseDelete?: () => void;
+  } = { ids: [], holdDelete: false };
 
   const fetchMock = async (input: Request) => {
     const url = input.url;
     const method = input.method.toUpperCase();
+    if (method !== 'GET') {
+      writeControl.ids.push({ method, id: input.headers.get('X-Task-Mutation-Id') });
+    }
+    if (method === 'DELETE' && writeControl.holdDelete) {
+      await new Promise<void>((resolve) => (writeControl.releaseDelete = resolve));
+    }
 
     if (method === 'GET' && url.endsWith(`/tasks/${TASK_SEQ_KEY}`)) {
       if (taskGetControl.hold) {
@@ -133,6 +147,7 @@ const {
     labelsControl,
     typesControl,
     taskGetControl,
+    writeControl,
     fetchMock,
   };
 });
@@ -251,6 +266,9 @@ describe('useTaskDetail のキャッシュ同期', () => {
     baseTask.parent_task_id = null;
     taskGetControl.hold = false;
     taskGetControl.signals = [];
+    writeControl.ids = [];
+    writeControl.holdDelete = false;
+    resetMutationIds();
   });
 
   afterEach(() => {
@@ -1072,6 +1090,87 @@ describe('useTaskDetail のキャッシュ同期', () => {
     expect(queryClient.getQueryState(searchQueryKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(scheduleQueryKey)?.isInvalidated).toBe(true);
     expect(onAfterDelete).toHaveBeenCalledWith('/acme/projects/ENG/tasks');
+  });
+
+  describe('変更の ID（SSE の合図との照合）', () => {
+    const otherProjectList = [
+      'get',
+      LIST_TASKS_PATH,
+      { params: { path: { tenant_id: TENANT_ID, project_id: 'project-2' } } },
+    ] as const;
+
+    it('ステータスの変更に ID を付け、古い revision の成功でも一覧を取り直して覆う', async () => {
+      mountHost();
+      await flushPromises();
+      detail.onStatusChange('status-2');
+      await flushPromises();
+      const resolveFirst = putControl.resolve!;
+      detail.onStatusChange('status-3');
+      await flushPromises();
+      putControl.resolve!({ ...baseTask, status_id: 'status-3' });
+      await flushPromises();
+      queryClient.setQueryData(listQueryKey, { tasks: [] });
+      queryClient.setQueryData(otherProjectList, { tasks: [] });
+
+      resolveFirst({ ...baseTask, status_id: 'status-2' });
+      await flushPromises();
+
+      expect(queryClient.getQueryState(listQueryKey)?.isInvalidated).toBe(true);
+      // 送った先のプロジェクトの一覧だけを取り直す
+      expect(queryClient.getQueryState(otherProjectList)?.isInvalidated).toBe(false);
+      const [first] = writeControl.ids;
+      const covers = coveredBy(first.id!, PROJECT_ID) as MutationCovers;
+      expect(covers(listQueryKey)).toBe(true);
+      expect(covers(searchQueryKey)).toBe(true);
+      // 他のタスクの詳細（依存の相手など）は合図で取り直す
+      expect(covers(otherTaskQueryKey)).toBe(false);
+    });
+
+    it('ステータス以外の更新と、失敗したステータスの変更は ID で覆わない', async () => {
+      mountHost();
+      await flushPromises();
+      detail.onSaveTitle('新しいタイトル');
+      await flushPromises();
+      putControl.resolve!({ ...baseTask, title: '新しいタイトル' });
+      await flushPromises();
+      detail.onStatusChange('status-2');
+      await flushPromises();
+      putControl.fail!(409, 'conflict');
+      await flushPromises();
+
+      expect(writeControl.ids[0].id).toBeNull();
+      expect(coveredBy(writeControl.ids[1].id!, PROJECT_ID)).toBeNull();
+    });
+
+    it('削除は ID を付け、消したタスクの詳細と一覧を覆い、他のタスクの詳細は覆わない', async () => {
+      mountHost();
+      await flushPromises();
+      detail.confirmDelete();
+      await flushPromises();
+
+      const covers = coveredBy(writeControl.ids[0].id!, PROJECT_ID) as MutationCovers;
+      expect(covers(listQueryKey)).toBe(true);
+      expect(covers(taskQueryKey)).toBe(true);
+      expect(covers(otherTaskQueryKey)).toBe(false);
+    });
+
+    it('削除の応答までに別のタスクへ移っても、要求したタスクの詳細だけを捨てる', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      expect(queryClient.getQueryData(otherTaskQueryKey)).toBeDefined();
+
+      writeControl.releaseDelete!();
+      await flushPromises();
+
+      expect(queryClient.getQueryState(taskQueryKey)).toBeUndefined();
+      expect(queryClient.getQueryData(otherTaskQueryKey)).toBeDefined();
+    });
   });
 
   describe('ガントの期間なしの数', () => {

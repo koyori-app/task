@@ -4,7 +4,8 @@ import { mount, flushPromises } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 import { coveredBy, resetMutationIds, type MutationCovers } from '@/lib/task-mutation-ids';
-import { isListAffected, useTaskRowMutations } from '../useTaskRowMutations';
+import { isListAffected } from '@/lib/task-list-invalidation';
+import { useTaskRowMutations } from '../useTaskRowMutations';
 import { useTaskActivities } from '../useTaskActivities';
 import { useTaskComments } from '../useTaskComments';
 
@@ -440,7 +441,7 @@ describe('useTaskRowMutations', () => {
     const refetched = (calls: Record<string, number>) =>
       Object.keys(calls).filter((name) => calls[name] > 1);
 
-    it('ステータスの変わらない更新は、その行のグループ・親の枝・条件の無い一覧だけを取り直す', async () => {
+    it('ステータスの変わらない更新は、その行の親とステータスの指定を満たす一覧だけを取り直す', async () => {
       const { calls } = mountLists(lists);
       mountHost();
       await flushPromises();
@@ -449,26 +450,17 @@ describe('useTaskRowMutations', () => {
       await mutations.setPriority(task, 'High');
       await flushPromises();
 
-      expect(refetched(calls)).toEqual(['groupA', 'hiddenBlocked', 'parentP']);
+      // parentP は同じ親でもステータスの指定（status-c）が合わないので外す
+      expect(refetched(calls)).toEqual(['groupA', 'hiddenBlocked']);
     });
 
-    it('ステータスの変更は旧・新のグループを取り直す', async () => {
+    it('ステータスの変更は、ブロック関係が見えなくても相手の行が変わりうるので一覧を全部取り直す', async () => {
       const { calls } = mountLists(lists);
       mountHost();
       await flushPromises();
 
+      // 完了した行は blockers・blocking_count が空でも、再開すると依存の相手が待ちに戻る
       await mutations.setStatus(task, 'status-b');
-      await flushPromises();
-
-      expect(refetched(calls)).toEqual(['groupA', 'groupB', 'hiddenBlocked', 'parentP']);
-    });
-
-    it('ブロック関係のある行のステータス変更は、相手の行も変わるので一覧を全部取り直す', async () => {
-      const { calls } = mountLists(lists);
-      mountHost();
-      await flushPromises();
-
-      await mutations.setStatus({ ...(task as object), blocking_count: 2 } as never, 'status-b');
       await flushPromises();
 
       expect(refetched(calls)).toEqual(
@@ -507,11 +499,15 @@ describe('useTaskRowMutations', () => {
 
     it('送信を始めた時点のプロジェクトへ送り、その一覧を取り直す', () => {
       const scope = { tenantId: 'tenant-1', projectId: 'project-1' };
-      expect(isListAffected(lists.groupA, scope, null, ['status-a'])).toBe(true);
-      expect(isListAffected(lists.otherProject, scope, null, ['status-a'])).toBe(false);
-      expect(isListAffected(lists.parentQ, scope, 'parent-p', ['status-c'])).toBe(false);
+      const row = (statusId: string, parentId: string | null) =>
+        ({ kind: 'row', statusId, parentId }) as const;
+      expect(isListAffected(lists.groupA, scope, row('status-a', null))).toBe(true);
+      expect(isListAffected(lists.otherProject, scope, row('status-a', null))).toBe(false);
+      expect(isListAffected(lists.otherProject, scope, { kind: 'project' })).toBe(false);
+      expect(isListAffected(lists.parentQ, scope, row('status-c', 'parent-p'))).toBe(false);
+      expect(isListAffected(lists.parentP, scope, row('status-c', 'parent-p'))).toBe(true);
       // 形の分からないキーは取り直す側に倒す
-      expect(isListAffected(['get', LIST], scope, null, [])).toBe(true);
+      expect(isListAffected(['get', LIST], scope, row('status-a', null))).toBe(true);
     });
   });
 
