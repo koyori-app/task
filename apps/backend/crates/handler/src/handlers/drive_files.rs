@@ -22,8 +22,8 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 
-use super::client_key;
 use crate::AppState;
+use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, OptionalAuthUser};
 use crate::openapi::CrudErrors;
@@ -1071,10 +1071,12 @@ pub async fn get_file_content(
     Path(id): Path<Uuid>,
     Query(query): Query<ContentQuery>,
     headers: HeaderMap,
+    client_ip: ClientIp,
 ) -> Result<Response, AppError> {
     // 共有トークンの枝（can_access_file_content と同じ判定）だけ数える。認証済みの経路は対象外
     if let Some(token) = query.token.as_deref().filter(|t| !t.is_empty()) {
-        try_acquire_public_share_request(&state.redis_client, &client_key(&headers), token).await?;
+        try_acquire_public_share_request(&state.redis_client, &client_ip.rate_limit_key(), token)
+            .await?;
     }
     let file = drive_files::Entity::find_by_id(id)
         .one(&state.db)

@@ -6,6 +6,8 @@ use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait};
 
 use entity::audit_logs;
 
+use crate::client_ip::ClientIp;
+
 /// 監査ログを 1 行挿入する。対象操作と同一トランザクションに載せたい場合は
 /// `DatabaseTransaction` を渡す（`ConnectionTrait` なのでどちらも受けられる）。
 #[allow(clippy::too_many_arguments)]
@@ -18,12 +20,10 @@ pub async fn record_audit<C: ConnectionTrait>(
     tenant_id: Option<Uuid>,
     metadata: Option<serde_json::Value>,
     headers: &HeaderMap,
+    client_ip: &ClientIp,
 ) -> Result<(), sea_orm::DbErr> {
-    let ip_address = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string());
+    // IpAddr の文字列なので ip_address（VARCHAR(45)）を超えない
+    let ip_address = client_ip.0.map(|ip| ip.to_string());
     let user_agent = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())

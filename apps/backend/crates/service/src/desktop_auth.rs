@@ -93,9 +93,8 @@ pub async fn take_code(
 
 /// 交換エンドポイントの試行を 1 回数え、窓内の上限以内なら true。
 ///
-/// `client_key` は接続元の識別子（プロキシが付ける X-Forwarded-For 等）。
-/// ponytail: ヘッダは偽装できるので回避は可能。code は 256 bit で総当たりは成立せず、
-/// これは多重の守りの 1 枚。信頼できるプロキシ設定が入ったらその値に差し替える
+/// `client_key` は `TRUSTED_PROXY_HOPS` で決まる接続元の IP（`handler::client_ip`）。
+/// code は 256 bit で総当たりは成立せず、これは多重の守りの 1 枚。
 pub async fn try_acquire_token_attempt(
     redis: &RedisConnection,
     client_key: &str,
