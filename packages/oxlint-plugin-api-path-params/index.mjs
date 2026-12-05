@@ -8,7 +8,7 @@ const RAW_ROUTE_NAME = /(?:DisplayId|displayId|Key|Slug)$/;
 function propertyName(node) {
   if (!node || node.computed) return undefined;
   if (node.key?.type === 'Identifier') return node.key.name;
-  if (node.key?.type === 'Literal') return node.key.value;
+  if (node.key?.type === 'Literal' && typeof node.key.value === 'string') return node.key.value;
   return undefined;
 }
 

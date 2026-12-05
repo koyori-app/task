@@ -3,14 +3,7 @@
  * 書き手の URL をそのまま iframe に渡さない（Figma だけは公式の形どおり URL を引数で渡す）。
  * client（要素とエディタ）と remark 層の両方から使うので、依存を持たない。
  */
-export type EmbedProvider =
-  | 'youtube'
-  | 'vimeo'
-  | 'x'
-  | 'figma'
-  | 'googleMaps'
-  | 'spotify'
-  | 'codepen';
+type EmbedProvider = 'youtube' | 'vimeo' | 'x' | 'figma' | 'googleMaps' | 'spotify' | 'codepen';
 
 export type Embed = {
   provider: EmbedProvider;

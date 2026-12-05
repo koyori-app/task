@@ -5,7 +5,7 @@
 import type { Editor } from '@tiptap/core';
 import { TextSelection, type EditorState, type Transaction } from '@tiptap/pm/state';
 
-export const INDENT = '  ';
+const INDENT = '  ';
 const OPENERS: Record<string, string> = { '{': '}', '[': ']', '(': ')' };
 
 type Block = { start: number; text: string; from: number; to: number };

@@ -22,7 +22,7 @@ const MAX_OFFSET_PX = 400;
 const SAFE_COLOR = /^(#[0-9a-f]{3,8}|(rgb|hsl|oklch)a?\([\d\s.,%/-]+\))$/i;
 
 type RemoteUser = { name?: unknown; color?: unknown };
-export type PointerState = { pos: unknown; dx: number; dy: number };
+type PointerState = { pos: unknown; dx: number; dy: number };
 
 const pointerKey = new PluginKey('remotePointers');
 const ARROW_SVG =

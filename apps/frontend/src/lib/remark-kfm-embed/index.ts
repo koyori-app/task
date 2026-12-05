@@ -18,7 +18,7 @@ import { parseEmbed } from './_parse';
 import { KFM_EMBED_TAG } from './_tag';
 
 export { KFM_EMBED_TAG } from './_tag';
-export { parseEmbed, type Embed } from './_parse';
+export { parseEmbed } from './_parse';
 
 declare module 'mdast' {
   interface Data {
