@@ -22,11 +22,10 @@ beforeAll(async () => {
   await import('@/lib/markup-renderer');
 }, 30_000);
 
-// 描画はサーバの口（本物のプラグイン）で答える
-let render: ReturnType<typeof stubRenderServer>;
+// 描画はサーバと同じ描画で答える
 beforeEach(() => {
   resetRenderedComments();
-  render = stubRenderServer();
+  stubRenderServer();
 });
 afterEach(() => vi.unstubAllGlobals());
 
@@ -230,7 +229,7 @@ describe('CommentBody のタスク参照カード', () => {
   ] as const)('本文 %s のリンクとカード', async (body, mentionTenant, tenantId, links, cards) => {
     // 描画の口のほかには問い合わせない（カードは開くまで取りに行かない）
     const other = vi.fn(async () => new Response(null, { status: 500 }));
-    render = stubRenderServer(other);
+    stubRenderServer(other);
     const wrapper = mount(CommentBody, {
       props: { body, commentId: 'boundary', mentionTenant, tenantId, mentions },
       attachTo: document.body,

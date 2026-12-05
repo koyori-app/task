@@ -48,7 +48,7 @@ type KeyParams = {
  * キーがこのテナント・プロジェクトのものか。テナント横断のキー（スケジュールなど）は、
  * プロジェクトで絞っていないか、絞った中にこのプロジェクトがあれば含める。形の分からないキーは含める。
  */
-export function isInProjectScope(queryKey: readonly unknown[], scope: Scope): boolean {
+function isInProjectScope(queryKey: readonly unknown[], scope: Scope): boolean {
   const params = (queryKey[2] as KeyParams | undefined)?.params;
   if (!params?.path) return true;
   if (params.path.tenant_id !== scope.tenant) return false;
@@ -176,7 +176,7 @@ export function useProjectEvents(
       generation += 1;
       resetPending();
       opened = false;
-      connectStartedAt = Date.now();
+      connectStartedAt = new Date().getTime();
       scope = tenant && project ? { tenant, project } : null;
     }
     if (!scope) return;

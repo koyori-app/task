@@ -13,7 +13,7 @@ export function stubRenderServer(other: (request: Request) => Promise<Response> 
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input instanceof Request ? input.url : input);
     if (url.endsWith('/internal/render-description')) {
-      const body = JSON.parse(String(init?.body)) as { items: RenderInput[] };
+      const body = JSON.parse(init?.body as string) as { items: RenderInput[] };
       renders.push(body);
       return Response.json({ items: await renderBatch(body.items) });
     }

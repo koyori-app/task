@@ -19,7 +19,7 @@ function stubServer() {
     'fetch',
     (_url: string, init: RequestInit) =>
       new Promise<Response>((resolve) => {
-        const { items } = JSON.parse(String(init.body)) as { items: RenderItem[] };
+        const { items } = JSON.parse(init.body as string) as { items: RenderItem[] };
         calls.push({
           items,
           reply: (status, htmls) =>

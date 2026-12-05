@@ -5,9 +5,9 @@
  * 自分で取り直しを始めた変更の合図を、ここで見分けて二重の取り直しを避ける。
  * 表はタブの中だけに持ち、期限と件数で区切る（別のタブの ID は載らない）。
  */
-export const MUTATION_ID_HEADER = 'X-Task-Mutation-Id';
+const MUTATION_ID_HEADER = 'X-Task-Mutation-Id';
 /** 合図が届くまで待つ上限。過ぎた ID は表から落とし、合図は通常どおり扱う */
-export const MUTATION_ID_TTL_MS = 30_000;
+const MUTATION_ID_TTL_MS = 30_000;
 const MAX_ENTRIES = 200;
 
 type Entry = {
@@ -48,7 +48,7 @@ export function trackMutation(projectId: string, covers: MutationCovers) {
   return {
     /** 次の要求に付けるヘッダー */
     next(): Record<string, string> {
-      const now = Date.now();
+      const now = performance.now();
       prune(now);
       const id = crypto.randomUUID();
       entries.set(id, {
@@ -82,12 +82,15 @@ export function coveredBy(
   projectId: string,
 ): MutationCovers | null | Promise<MutationCovers | null> {
   if (!id) return null;
-  prune(Date.now());
+  prune(performance.now());
   const entry = entries.get(id);
   if (!entry || entry.projectId !== projectId) return null;
   if (entry.done) return entry.covers;
   return new Promise((resolve) => {
-    const timer = setTimeout(() => settle(id, false), Math.max(0, entry.expiresAt - Date.now()));
+    const timer = setTimeout(
+      () => settle(id, false),
+      Math.max(0, entry.expiresAt - performance.now()),
+    );
     entry.waiters.push((covered) => {
       clearTimeout(timer);
       resolve(covered ? entry.covers : null);

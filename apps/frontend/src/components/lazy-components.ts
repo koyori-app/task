@@ -20,8 +20,10 @@ export const LazyMarkdownEditor = defineAsyncComponent(
 /** 先に読み込んでおく。読み込み済みの部品は、開いたその描画で同期に出る（試験もこれで待たずに済む） */
 export function preloadLazyComponents(...components: Component[]) {
   return Promise.all(
-    components.map((component) =>
-      (component as { __asyncLoader?: () => Promise<unknown> }).__asyncLoader?.(),
+    components.map(
+      (component) =>
+        (component as { __asyncLoader?: () => Promise<unknown> }).__asyncLoader?.() ??
+        Promise.resolve(),
     ),
   );
 }

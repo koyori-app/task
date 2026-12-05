@@ -33,7 +33,7 @@ describe('ReviewFindingBody の描画の競り合い', () => {
       'fetch',
       (_url: string, init: RequestInit) =>
         new Promise<Response>((resolve, reject) => {
-          const { items } = JSON.parse(String(init.body)) as { items: { tenant: string }[] };
+          const { items } = JSON.parse(init.body as string) as { items: { tenant: string }[] };
           pending.push({
             tenant: items[0].tenant,
             resolve: (html) => resolve(Response.json({ items: [{ html }] })),

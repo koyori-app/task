@@ -116,7 +116,7 @@ function flush() {
 }
 
 /** 覚えている描画結果。無ければ undefined */
-export function cachedComment(item: RenderItem): string | null | undefined {
+function cachedComment(item: RenderItem): string | null | undefined {
   return cache.get(JSON.stringify(item));
 }
 

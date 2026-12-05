@@ -219,7 +219,7 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
     errors.value = { ...errors.value, [taskId]: undefined };
     const mutation = trackMutation(scope.projectId, rowEditCovers(scope, task, statusIds));
     try {
-      const updated = await action(scope, mutation.next);
+      const updated = await action(scope, () => mutation.next());
       const settled = field !== 'status_id' && updated?.id === taskId ? updated : null;
       if (settled) {
         queryClient.setQueriesData({ queryKey: ['get', LIST_TASKS_PATH] }, (data: unknown) =>
