@@ -156,6 +156,20 @@ export const RawBlock = Node.create({
   code: true,
   defining: true,
 
+  addKeyboardShortcuts() {
+    return {
+      // 中が文字なので gap cursor を置けない。コードブロックの exitOnArrowDown と同じく、
+      // 最後のブロックの末尾の ↓ で後ろに段落を作る（trailingNode を切っているため）
+      ArrowDown: ({ editor }) => {
+        const { $from, empty } = editor.state.selection;
+        if (!empty || $from.parent.type !== this.type) return false;
+        if ($from.parentOffset !== $from.parent.content.size) return false;
+        if (editor.state.doc.nodeAt($from.after())) return false;
+        return editor.commands.exitCode();
+      },
+    };
+  },
+
   parseHTML() {
     return [{ tag: 'pre[data-raw-block]', preserveWhitespace: 'full' }];
   },

@@ -222,6 +222,24 @@ describe('RawBlockView', () => {
     expect(renderMarkdown.mock.calls[1]![0]).toContain('追記');
   });
 
+  it('文書の最後のソースのブロックの末尾で ↓ を押すと、後ろに段落を作って移る', () => {
+    const editor = editorOf('<details>\n<summary>要約</summary>\n</details>\n');
+    const press = () =>
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+      );
+    // 末尾でなければ文書を変えない
+    editor.commands.setTextSelection(2);
+    press();
+    expect(editor.state.doc.childCount).toBe(1);
+
+    editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+    press();
+    expect(editor.state.doc.childCount).toBe(2);
+    expect(editor.state.doc.lastChild!.type.name).toBe('paragraph');
+    expect(editor.state.selection.$from.parent.type.name).toBe('paragraph');
+  });
+
   it('描画の関数が無ければ描画を出さない', () => {
     const editor = editorOf('<details>\n<summary>要約</summary>\n</details>\n');
     expect(editor.view.dom.querySelector('.doc-raw-block-view')).not.toBeNull();
