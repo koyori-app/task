@@ -56,7 +56,11 @@ import TaskTableTitleCell from '@/components/tasks/TaskTableTitleCell.vue';
 import { usePreference } from '@/composables/useLocalSettings';
 import { useResolvedProjectId } from '@/composables/useResolvedProjectId';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
-import { fetchClient, useAssignableUsersQuery } from '@/lib/api-vue-query';
+import {
+  fetchClient,
+  PROJECT_SETTINGS_STALE_TIME_MS,
+  useAssignableUsersQuery,
+} from '@/lib/api-vue-query';
 import { PRIORITY_CONFIG, formatDeadline, taskDetailHref, taskSeqKey } from '@/lib/task-display';
 import type { components } from '@/generated/api';
 import { buildTasksListQueryParams, taskListPlaceholderData } from './task-list-query';
@@ -347,6 +351,7 @@ const statusesQuery = useQuery({
     return data;
   },
   enabled: computed(() => !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
 });
 
 // ---- クエリ④: ラベル一覧（フィルタ用） ----
@@ -365,6 +370,7 @@ const labelsQuery = useQuery({
     return data;
   },
   enabled: computed(() => !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
 });
 
 // ---- クエリ④': 種別一覧（作成ダイアログの候補） ----
@@ -382,7 +388,9 @@ const taskTypesQuery = useQuery({
     if (error) throw error;
     return data;
   },
-  enabled: computed(() => !!tenantId.value && !!projectId.value),
+  // 作成ダイアログの候補にしか使わないので、開いたときだけ取る
+  enabled: computed(() => isCreateDialogOpen.value && !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
 });
 
 // ラベルも未取得を null で区別する（表示用は空配列へ畳む）

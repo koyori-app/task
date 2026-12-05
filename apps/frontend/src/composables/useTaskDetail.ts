@@ -6,7 +6,12 @@ import { navigate } from 'vike/client/router';
 import type { EditableField, MutatingField } from '@/components/tasks/editable-field';
 import { useResolvedProjectId } from '@/composables/useResolvedProjectId';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
-import { fetchClient, apiClient, TASK_SEARCH_PATH } from '@/lib/api-vue-query';
+import {
+  fetchClient,
+  apiClient,
+  PROJECT_SETTINGS_STALE_TIME_MS,
+  TASK_SEARCH_PATH,
+} from '@/lib/api-vue-query';
 import { isTenantOwner as isOwnerOf } from '@/lib/tenant-permissions';
 import { clampProgressPct, localDateInputToIso, taskListHref } from '@/lib/task-display';
 import type { components } from '@/generated/api';
@@ -188,6 +193,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       return data;
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value),
+    staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
   });
 
   const labelsQuery = useQuery({
@@ -205,6 +211,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       return data;
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value),
+    staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
   });
 
   const taskTypesQuery = useQuery({
@@ -222,6 +229,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       return data;
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value),
+    staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
   });
 
   watch(
