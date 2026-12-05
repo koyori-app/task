@@ -121,9 +121,9 @@ backend は起動時に SeaORM の schema sync（`get_schema_registry("entity::*
 - `labels_project_name_unique`
 - `idx_sprints_active_per_project`
 
-削除は `apps/backend/docker/run-migration.sh` と `e2e/scripts/start-backend.sh` で行う。統合テストのハーネスは `idx_sprints_active_per_project` だけを削除し、sync の後に作り直す。
+削除は `apps/backend/docker/run-migration.sh` と `e2e/scripts/start-backend.sh` で行う。統合テストのハーネスは `idx_sprints_active_per_project` だけを削除する。
 
-`idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は、エンティティに対応する `unique_key` が無いので sync でも作られない。したがって Compose で動かす環境にこの部分 UNIQUE インデックスは残らず、「プロジェクトで有効なスプリントは一つ」という規則はスプリント開始のハンドラーの確認だけで守っている。
+`idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は、エンティティに対応する `unique_key` が無いので sync でも作られない。したがって Compose で動かす環境にこの部分 UNIQUE インデックスは残らず、「プロジェクトで有効なスプリントは一つ」という規則はスプリント開始のハンドラーがプロジェクトの行をロックして守っている。
 
 エンティティの 1 列に付けられる `unique_key` は 1 つだけなので、同じ列を含む複合 UNIQUE を二つは表せない。複合の列の一部にだけ `unique_key` を付けると、sync はその列だけの狭い UNIQUE を作る。`projects` はエンティティで `(tenant_id, key)`（`projects_key_tenant_unique`）を表し、「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `get_or_create_personal_project` のアドバイザリロックで守っている。
 
