@@ -38,9 +38,13 @@ pub struct Cli {
     )]
     pub json: Option<String>,
 
-    /// Connection profile from config.yaml. config and auth token/logout act on this profile, or on the top level when omitted (TASK_PROFILE and .koyori-task.yaml are not used for them)
-    #[arg(long, global = true, value_name = "NAME")]
-    pub profile: Option<String>,
+    /// API URL to connect to (default: TASK_API_URL, then api_url in .koyori-task.yaml, then default_host in ~/.config/task/config.yaml)
+    #[arg(long, global = true, value_name = "URL")]
+    pub api_url: Option<String>,
+
+    /// Tenant name or UUID (default: TASK_TENANT, then tenant in .koyori-task.yaml, then the host's default_tenant). `review pull-requests` uses only this flag
+    #[arg(long, global = true, value_name = "NAME|UUID")]
+    pub tenant: Option<String>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -58,6 +62,9 @@ pub struct JsonRequest {
 /// 位置引数を持つコマンドで `--json key` と書くと、`key` が位置引数か項目か決められない。
 const FIELD_COMMANDS: [[&str; 2]; 1] = [["tasks", "list"]];
 
+/// 値を空白で区切って取る global オプション。
+const GLOBAL_VALUE_OPTIONS: [&str; 2] = ["--api-url", "--tenant"];
+
 /// `tasks list --json key,title` を `--json=key,title` に直す。
 ///
 /// `--json` の値は `=` 付きだけを clap に渡す（`require_equals`）。値なしの `--json` が後ろの
@@ -66,13 +73,16 @@ const FIELD_COMMANDS: [[&str; 2]; 1] = [["tasks", "list"]];
 /// `FIELD_COMMANDS` に限り、ここで `=` 付きにまとめる。ほかは一切変えない。
 pub fn normalize_json_fields(args: Vec<String>) -> Vec<String> {
     // `-` で始まらない最初の 2 語がコマンドの道筋（`task tasks list`）。
-    // 値を空白で区切って取る global オプション（`--profile work`）の値は数えない
+    // 値を空白で区切って取る global オプション（`--tenant acme`）の値は数えない
     let path: Vec<(usize, &String)> = args
         .iter()
         .enumerate()
         .skip(1)
         .filter(|(index, arg)| {
-            !arg.starts_with('-') && args.get(index - 1).is_none_or(|prev| prev != "--profile")
+            !arg.starts_with('-')
+                && args
+                    .get(index - 1)
+                    .is_none_or(|prev| !GLOBAL_VALUE_OPTIONS.contains(&prev.as_str()))
         })
         .take(2)
         .collect();
@@ -194,9 +204,6 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Instance URL or API URL. Used only when the connection is not set up yet
-    #[arg(long, value_name = "URL")]
-    pub api_url: Option<String>,
     /// Project key or UUID to write, instead of matching the origin remote or choosing from the list
     #[arg(long, value_name = "KEY|UUID")]
     pub project: Option<String>,
@@ -213,39 +220,39 @@ pub enum TenantsCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
-    /// Show the personal access token in use and its holder (tenant_ids lists the tenants it can be used in)
-    Whoami,
-    /// Save personal access token to config (top level unless --profile is given)
-    Token {
-        /// Token value (omit to read from stdin)
-        token: Option<String>,
-    },
-    /// Remove token from local config (top level unless --profile is given)
+    /// Log in to an API URL (--api-url, TASK_API_URL or api_url in .koyori-task.yaml) and save its token. Reads the token from stdin when stdin is not a terminal
+    #[command(alias = "token")]
+    Login,
+    /// Remove the saved token of the API URL in use
     Logout,
+    /// Show the API URL, tenant and project in use, where each comes from, and the token's holder and scopes
+    Status,
+    /// Show the raw identity of the token in use (tenant_ids lists the tenants it can be used in)
+    Whoami,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCommand {
-    /// List top-level values and profile names (with --profile: that profile's values)
+    /// List default_host and the logged-in hosts with their default_tenant (tokens are not shown)
     List,
-    /// Get a config value
+    /// Get a config value (default_tenant is that of the API URL in use)
     Get {
-        /// api_url | token | tenant_id
+        /// default_host | default_tenant
         key: String,
     },
-    /// Set a config value (api_url is checked against the server first)
+    /// Set a config value (default_host is checked against the server first). Use `task auth login` for tokens
     Set {
-        /// api_url | token | tenant_id
+        /// default_host | default_tenant
         key: String,
         /// Value to store
         value: String,
-        /// Save api_url without checking that it answers (other keys are never checked)
+        /// Save default_host without checking that it answers (default_tenant is never checked)
         #[arg(long)]
         no_verify: bool,
     },
     /// Remove a config value
     Unset {
-        /// api_url | token | tenant_id
+        /// default_host | default_tenant
         key: String,
     },
 }
@@ -759,11 +766,8 @@ pub enum ReviewCommand {
         #[arg(long = "from-repo", value_name = "owner/name")]
         from_repo: Option<String>,
     },
-    /// List reviewed pull requests across the tenants this token can access
+    /// List reviewed pull requests across the tenants this token can access (filter by tenant with the global --tenant; TASK_TENANT and tenant in .koyori-task.yaml are not used)
     PullRequests {
-        /// Filter by tenant name or UUID
-        #[arg(long)]
-        tenant: Option<String>,
         /// Filter by project key or UUID (ignores project in .koyori-task.yaml)
         #[arg(long)]
         project: Option<String>,
@@ -918,15 +922,55 @@ mod tests {
     }
 
     #[test]
-    fn accepts_the_profile_flag_before_or_after_the_subcommand() {
+    fn accepts_the_global_flags_before_or_after_the_subcommand() {
         for argv in [
-            vec!["task", "--profile", "work", "projects", "list"],
-            vec!["task", "projects", "list", "--profile", "work"],
-            vec!["task", "projects", "--profile=work", "list"],
+            vec![
+                "task",
+                "--tenant",
+                "acme",
+                "--api-url",
+                "https://h",
+                "projects",
+                "list",
+            ],
+            vec![
+                "task",
+                "projects",
+                "list",
+                "--tenant",
+                "acme",
+                "--api-url=https://h",
+            ],
+            vec![
+                "task",
+                "review",
+                "--tenant=acme",
+                "pull-requests",
+                "--api-url",
+                "https://h",
+            ],
         ] {
             let cli = Cli::try_parse_from(&argv).unwrap();
-            assert_eq!(cli.profile.as_deref(), Some("work"), "{argv:?}");
+            assert_eq!(cli.tenant.as_deref(), Some("acme"), "{argv:?}");
+            assert_eq!(cli.api_url.as_deref(), Some("https://h"), "{argv:?}");
         }
+    }
+
+    /// `--profile` は廃止した。黙って無視せず clap で弾く。
+    #[test]
+    fn rejects_the_removed_profile_flag() {
+        assert!(Cli::try_parse_from(["task", "--profile", "work", "projects", "list"]).is_err());
+    }
+
+    #[test]
+    fn auth_token_is_an_alias_of_login() {
+        let cli = Cli::try_parse_from(["task", "auth", "token"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Auth {
+                command: AuthCommand::Login
+            }
+        ));
     }
 
     fn args(words: &[&str]) -> Vec<String> {
@@ -1000,12 +1044,12 @@ mod tests {
                 &["task", "projects", "list", "--json", "x"][..],
                 &["task", "projects", "list", "--json", "x"][..],
             ),
-            // `--profile` の値はコマンドの道筋に数えない
+            // global オプションの値はコマンドの道筋に数えない
             (
                 &[
                     "task",
-                    "--profile",
-                    "work",
+                    "--tenant",
+                    "acme",
                     "tasks",
                     "list",
                     "--json",
@@ -1013,16 +1057,35 @@ mod tests {
                 ][..],
                 &[
                     "task",
-                    "--profile",
-                    "work",
+                    "--tenant",
+                    "acme",
                     "tasks",
                     "list",
                     "--json=key,title",
                 ][..],
             ),
             (
-                &["task", "--profile=work", "tasks", "list", "--json", "key"][..],
-                &["task", "--profile=work", "tasks", "list", "--json=key"][..],
+                &[
+                    "task",
+                    "--api-url",
+                    "https://h",
+                    "tasks",
+                    "list",
+                    "--json",
+                    "key",
+                ][..],
+                &[
+                    "task",
+                    "--api-url",
+                    "https://h",
+                    "tasks",
+                    "list",
+                    "--json=key",
+                ][..],
+            ),
+            (
+                &["task", "--tenant=acme", "tasks", "list", "--json", "key"][..],
+                &["task", "--tenant=acme", "tasks", "list", "--json=key"][..],
             ),
         ] {
             assert_eq!(
@@ -1269,19 +1332,19 @@ mod tests {
     }
 
     #[test]
-    fn init_takes_its_options_and_the_profile_flag() {
+    fn init_takes_its_options_and_the_global_api_url() {
         let init_of = |argv: &[&str]| {
             let cli = Cli::try_parse_from(argv).unwrap();
             let Command::Init(args) = cli.command else {
                 panic!("expected init");
             };
-            (cli.profile, args)
+            (cli.api_url, args)
         };
-        let (profile, args) = init_of(&["task", "init"]);
-        assert_eq!(profile, None);
-        assert_eq!((args.api_url, args.project, args.yes), (None, None, false));
+        let (api_url, args) = init_of(&["task", "init"]);
+        assert_eq!(api_url, None);
+        assert_eq!((args.project, args.yes), (None, false));
 
-        let (_, args) = init_of(&[
+        let (api_url, args) = init_of(&[
             "task",
             "init",
             "--api-url",
@@ -1290,12 +1353,9 @@ mod tests {
             "TASK",
             "--yes",
         ]);
-        assert_eq!(args.api_url.as_deref(), Some("https://task.example.com"));
+        assert_eq!(api_url.as_deref(), Some("https://task.example.com"));
         assert_eq!(args.project.as_deref(), Some("TASK"));
         assert!(args.yes);
-
-        let (profile, _) = init_of(&["task", "--profile", "work", "init"]);
-        assert_eq!(profile.as_deref(), Some("work"));
     }
 
     #[test]
@@ -1307,14 +1367,14 @@ mod tests {
             else {
                 panic!("expected config set");
             };
-            assert_eq!(key, "api_url");
+            assert_eq!(key, "default_host");
             no_verify
         };
         assert!(no_verify_of(&[
             "task",
             "config",
             "set",
-            "api_url",
+            "default_host",
             "X",
             "--no-verify"
         ]));
@@ -1323,9 +1383,15 @@ mod tests {
             "config",
             "set",
             "--no-verify",
-            "api_url",
+            "default_host",
             "X"
         ]));
-        assert!(!no_verify_of(&["task", "config", "set", "api_url", "X"]));
+        assert!(!no_verify_of(&[
+            "task",
+            "config",
+            "set",
+            "default_host",
+            "X"
+        ]));
     }
 }

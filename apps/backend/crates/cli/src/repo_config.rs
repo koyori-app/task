@@ -1,6 +1,7 @@
 //! リポジトリ内の設定ファイル（`.koyori-task.yaml`）の探索と解析。
 //!
-//! 出力（未知のキーの警告・既定値の由来）と `profile` の扱いはここに置かない。
+//! 行き先（`api_url`・`tenant`・`project`）だけを書く。資格情報はホームの設定に置く。
+//! 出力（未知のキーの警告・既定値の由来）はここに置かない。
 //! `task init` が既存のファイルを示すのにも同じ関数を使うため、読む側は純粋な読み取りだけにする。
 //! 書くのは `task init` の `write_new` だけで、既にあるファイルは書き換えない。
 
@@ -17,23 +18,27 @@ pub const FILE_NAME: &str = ".koyori-task.yaml";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoConfig {
     pub path: PathBuf,
+    /// 正規化済み
+    pub api_url: Option<String>,
+    /// 名前（slug）か UUID
+    pub tenant: Option<String>,
     pub project: Option<String>,
-    pub profile: Option<String>,
     /// 知らないキー（名前の昇順）。値は読まない
     pub unknown_keys: Vec<String>,
 }
 
 impl RepoConfig {
-    /// 既定値のプロジェクトをどこから取ったかの 1 行（標準エラーに出す）。
-    pub fn project_source_line(&self, project: &str) -> String {
-        format!("project: {project} (from {})", self.path.display())
+    /// 既定値をどこから取ったかの 1 行（標準エラーに出す）。
+    pub fn source_line(&self, key: &str, value: &str) -> String {
+        format!("{key}: {value} (from {})", self.path.display())
     }
 }
 
 #[derive(Deserialize)]
 struct Raw {
+    api_url: Option<String>,
+    tenant: Option<String>,
     project: Option<String>,
-    profile: Option<String>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_yaml_ng::Value>,
 }
@@ -95,11 +100,19 @@ pub fn parse(path: &Path, raw: &str) -> Result<RepoConfig> {
     let Some(raw) = raw else {
         return Ok(RepoConfig {
             path: path.to_path_buf(),
+            api_url: None,
+            tenant: None,
             project: None,
-            profile: None,
             unknown_keys: Vec::new(),
         });
     };
+    // 旧い版の `profile` は黙って無視すると、別の接続先へ送りかねない。明示的に止める
+    if raw.unknown.contains_key("profile") {
+        return Err(CliError::validation(format!(
+            "profile in {} is no longer supported: replace it with `api_url: <API URL>` (and `tenant: <name or UUID>` if needed), then run `task auth login` once for that URL",
+            path.display()
+        )));
+    }
     let value = |key: &str, value: Option<String>| -> Result<Option<String>> {
         match value.map(|value| value.trim().to_string()) {
             Some(value) if value.is_empty() => Err(CliError::validation(format!(
@@ -109,10 +122,18 @@ pub fn parse(path: &Path, raw: &str) -> Result<RepoConfig> {
             other => Ok(other),
         }
     };
+    let api_url = value("api_url", raw.api_url)?
+        .map(|url| {
+            crate::probe::normalize_api_url(&url).map_err(|err| {
+                CliError::validation(format!("api_url in {}: {}", path.display(), err.message))
+            })
+        })
+        .transpose()?;
     Ok(RepoConfig {
         path: path.to_path_buf(),
+        api_url,
+        tenant: value("tenant", raw.tenant)?,
         project: value("project", raw.project)?,
-        profile: value("profile", raw.profile)?,
         unknown_keys: raw.unknown.into_keys().collect(),
     })
 }
@@ -120,17 +141,40 @@ pub fn parse(path: &Path, raw: &str) -> Result<RepoConfig> {
 /// `task init` が書く中身。`parse` で同じ値に戻る形にする。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RepoFileBody {
+    pub api_url: String,
+    /// UUID（slug の変更や `read:tenant` の無いトークンでも壊れない）
+    pub tenant: String,
     pub project: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
+    /// `tenant` の行に添える slug（読む側は使わない）
+    #[serde(skip)]
+    pub tenant_slug: Option<String>,
 }
 
 impl RepoFileBody {
     /// ファイルに書く文字列。手で組まず YAML として直列化する
     /// （`NO` や `NULL` のようなキーを、読む側が文字列のまま読めるようにする）
     pub fn to_yaml(&self) -> Result<String> {
-        serde_yaml_ng::to_string(self)
-            .map_err(|err| CliError::new(format!("Cannot serialize {FILE_NAME}: {err}")))
+        let yaml = serde_yaml_ng::to_string(self)
+            .map_err(|err| CliError::new(format!("Cannot serialize {FILE_NAME}: {err}")))?;
+        // slug は API が返した値。コメントを壊す文字（改行・`#` など）を含むなら添えない
+        let Some(slug) = self.tenant_slug.as_deref().filter(|slug| {
+            !slug.is_empty()
+                && slug
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        }) else {
+            return Ok(yaml);
+        };
+        Ok(yaml
+            .lines()
+            .map(|line| {
+                if line.starts_with("tenant:") {
+                    format!("{line}  # {slug}\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect())
     }
 }
 
@@ -224,12 +268,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         write(&dir.path().join(FILE_NAME), "project: ROOT\n");
-        write(&dir.path().join("sub").join(FILE_NAME), "profile: work\n");
+        write(&dir.path().join("sub").join(FILE_NAME), "tenant: acme\n");
 
         let config = load(&dir.path().join("sub")).unwrap().unwrap();
         assert_eq!(config.path, dir.path().join("sub").join(FILE_NAME));
         assert_eq!(config.project, None);
-        assert_eq!(config.profile.as_deref(), Some("work"));
+        assert_eq!(config.tenant.as_deref(), Some("acme"));
     }
 
     #[test]
@@ -281,20 +325,17 @@ mod tests {
     #[test]
     fn parses_the_keys() {
         let empty = parsed("").unwrap();
-        assert_eq!((empty.project, empty.profile), (None, None));
+        assert_eq!(
+            (empty.api_url, empty.tenant, empty.project),
+            (None, None, None)
+        );
         assert!(empty.unknown_keys.is_empty());
 
-        let only_project = parsed("project: APP\n").unwrap();
-        assert_eq!(only_project.project.as_deref(), Some("APP"));
-        assert_eq!(only_project.profile, None);
-
-        let only_profile = parsed("profile: work\n").unwrap();
-        assert_eq!(only_profile.project, None);
-        assert_eq!(only_profile.profile.as_deref(), Some("work"));
-
-        let both = parsed("project: APP\nprofile: work\n").unwrap();
-        assert_eq!(both.project.as_deref(), Some("APP"));
-        assert_eq!(both.profile.as_deref(), Some("work"));
+        let all =
+            parsed("api_url: HTTPS://Task.invalid:443/api/\ntenant: acme\nproject: APP\n").unwrap();
+        assert_eq!(all.api_url.as_deref(), Some("https://task.invalid/api"));
+        assert_eq!(all.tenant.as_deref(), Some("acme"));
+        assert_eq!(all.project.as_deref(), Some("APP"));
 
         let unknown = parsed("zeta: 1\nproject: APP\nalpha: [x]\n").unwrap();
         assert_eq!(unknown.unknown_keys, ["alpha", "zeta"]);
@@ -302,8 +343,8 @@ mod tests {
         let trimmed = parsed("project: '  APP  '\n").unwrap();
         assert_eq!(trimmed.project.as_deref(), Some("APP"));
 
-        let null = parsed("project: null\nprofile: ~\n").unwrap();
-        assert_eq!((null.project, null.profile), (None, None));
+        let null = parsed("project: null\ntenant: ~\n").unwrap();
+        assert_eq!((null.project, null.tenant), (None, None));
     }
 
     #[test]
@@ -314,8 +355,12 @@ mod tests {
                 "project in /repo/.koyori-task.yaml must not be empty",
             ),
             (
-                "profile: ''\n",
-                "profile in /repo/.koyori-task.yaml must not be empty",
+                "tenant: ''\n",
+                "tenant in /repo/.koyori-task.yaml must not be empty",
+            ),
+            (
+                "api_url: https://h?x=1\n",
+                "api_url in /repo/.koyori-task.yaml: Invalid api_url",
             ),
             ("project: [broken\n", "Cannot parse /repo/.koyori-task.yaml"),
             ("- project\n- APP\n", "Cannot parse /repo/.koyori-task.yaml"),
@@ -330,31 +375,59 @@ mod tests {
         }
     }
 
+    /// 旧い版の `profile` は未知のキーとして無視せず止める（値が空でも）。
     #[test]
-    fn the_source_line_names_the_project_and_the_file() {
+    fn rejects_the_removed_profile_key() {
+        for raw in ["profile: work\n", "project: APP\nprofile:\n"] {
+            let err = parsed(raw).unwrap_err();
+            assert_eq!(err.exit_code, 2, "{raw:?}");
+            assert!(
+                err.message.starts_with(
+                    "profile in /repo/.koyori-task.yaml is no longer supported: replace it with `api_url"
+                ),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn the_source_line_names_the_value_and_the_file() {
         let config = parsed("project: APP\n").unwrap();
         assert_eq!(
-            config.project_source_line("APP"),
+            config.source_line("project", "APP"),
             "project: APP (from /repo/.koyori-task.yaml)"
         );
     }
 
-    fn body(project: &str, profile: Option<&str>) -> RepoFileBody {
+    fn body(project: &str, tenant_slug: Option<&str>) -> RepoFileBody {
         RepoFileBody {
+            api_url: "https://task.invalid/api".into(),
+            tenant: "99999999-9999-4999-8999-999999999999".into(),
             project: project.into(),
-            profile: profile.map(Into::into),
+            tenant_slug: tenant_slug.map(Into::into),
         }
     }
 
     /// 書いたものを読むと同じ値に戻る。
-    fn round_trip(project: &str, profile: Option<&str>) {
+    fn round_trip(project: &str, tenant_slug: Option<&str>) {
         let dir = tempfile::tempdir().unwrap();
-        let path = write_new(dir.path(), &body(project, profile)).unwrap();
+        let written = body(project, tenant_slug);
+        let path = write_new(dir.path(), &written).unwrap();
         assert_eq!(path, dir.path().join(FILE_NAME));
         let raw = std::fs::read_to_string(&path).unwrap();
         let read = parse(&path, &raw).unwrap_or_else(|err| panic!("{raw:?}: {}", err.message));
         assert_eq!(read.project.as_deref(), Some(project), "{raw:?}");
-        assert_eq!(read.profile.as_deref(), profile, "{raw:?}");
+        assert_eq!(
+            read.tenant.as_deref(),
+            Some(written.tenant.as_str()),
+            "{raw:?}"
+        );
+        assert_eq!(
+            read.api_url.as_deref(),
+            Some(written.api_url.as_str()),
+            "{raw:?}"
+        );
         assert!(read.unknown_keys.is_empty(), "{raw:?}");
     }
 
@@ -368,10 +441,12 @@ mod tests {
             round_trip(key, None);
         }
         round_trip("11111111-1111-4111-8111-111111111111", None);
-        round_trip("00000000-0000-4000-8000-000000000000", Some("work-1_a"));
+        round_trip("TASK", Some("acme"));
         round_trip("TASK", Some("null"));
-        round_trip("TASK", Some("123"));
         round_trip("TASK", Some("1e3"));
+        // コメントを壊す slug は添えない
+        round_trip("TASK", Some("a # b"));
+        round_trip("TASK", Some("a\nproject: EVIL"));
     }
 
     /// プロジェクトのキーの規則（先頭が大文字英字、残りが大文字英数、2〜10 文字）に沿った
@@ -403,12 +478,16 @@ mod tests {
     }
 
     #[test]
-    fn omits_the_profile_line_when_there_is_no_profile() {
-        assert_eq!(body("TASK", None).to_yaml().unwrap(), "project: TASK\n");
+    fn writes_the_three_keys_and_the_slug_as_a_comment() {
         assert_eq!(
-            body("TASK", Some("work")).to_yaml().unwrap(),
-            "project: TASK\nprofile: work\n"
+            body("TASK", Some("acme")).to_yaml().unwrap(),
+            "api_url: https://task.invalid/api\ntenant: 99999999-9999-4999-8999-999999999999  # acme\nproject: TASK\n"
         );
+        assert_eq!(
+            body("TASK", None).to_yaml().unwrap(),
+            "api_url: https://task.invalid/api\ntenant: 99999999-9999-4999-8999-999999999999\nproject: TASK\n"
+        );
+        assert!(!body("TASK", Some("a\nb")).to_yaml().unwrap().contains('#'));
     }
 
     #[test]

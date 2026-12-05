@@ -9,7 +9,7 @@ use reqwest::{Method, StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::config::{RuntimeConfig, TenantSource};
+use crate::config::{RuntimeConfig, Source};
 use crate::error::{CliError, Result};
 
 pub struct ApiClient {
@@ -17,14 +17,12 @@ pub struct ApiClient {
     base: Url,
     tenant_id: String,
     /// 明示した tenant の由来。自動解決・tenant 無しの口では `None`
-    tenant_source: Option<TenantSource>,
+    tenant_source: Option<Source>,
     /// テナントを名前（slug）で指したときの、その slug。ID に直した結果と並べて持つ
     tenant_slug: Option<String>,
     /// トークンが特定のプロジェクトに限られているか。tenant を `/me` から引いたときだけ分かる
     /// （明示した経路は `/me` を読まないので `false` のまま）
     project_restricted: bool,
-    /// 接続を取った名前付きプロファイル。案内文で `--profile <名前>` を出すのに使う
-    profile: Option<String>,
 }
 
 impl ApiClient {
@@ -52,7 +50,6 @@ impl ApiClient {
             tenant_source,
             tenant_slug: None,
             project_restricted: false,
-            profile: config.profile,
         })
     }
 
@@ -63,9 +60,10 @@ impl ApiClient {
     /// - 明示なし: トークンの束縛先を `/me` から引く。束縛が 1 つならそれを使う。複数なら、
     ///   黙って 1 つを選ぶと別のテナントへ書き込みかねないので、明示を求めて止まる（要求は送らない）。
     ///
-    /// config には書かない。トークンを替えたときに古いテナントが残るため
+    /// 設定には書かない。トークンを替えたときに古いテナントが残るため
     pub(crate) async fn resolve_tenant(mut self) -> Result<Self> {
         if self.tenant_source.is_some() {
+            self.tenant_id = self.tenant_id.trim().to_string();
             if crate::resolve::is_uuid(&self.tenant_id) {
                 return Ok(self);
             }
@@ -93,14 +91,8 @@ impl ApiClient {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                let config_hint = match &self.profile {
-                    Some(name) => format!(
-                        "run `task config set --profile {name} tenant_id <name or tenant_id>`"
-                    ),
-                    None => "run `task config set tenant_id <name or tenant_id>` when api_url and token also come from the config".to_string(),
-                };
                 return Err(CliError::validation(format!(
-                    "This token can be used in {} tenants: {candidates}. Choose one with TASK_TENANT=<name or tenant_id>, or {config_hint}.",
+                    "This token can be used in {} tenants: {candidates}. Choose one with --tenant <name or UUID>, TASK_TENANT, `tenant` in .koyori-task.yaml (`task init` writes it), or `task config set default_tenant <name or UUID>`.",
                     many.len()
                 )));
             }
@@ -147,24 +139,27 @@ impl ApiClient {
         let Some(base) = self.web_base() else {
             return Ok(None);
         };
-        let tenant_slug = match &self.tenant_slug {
-            Some(slug) => slug.clone(),
-            None => {
-                let tenants = match self.list_tenants().await {
-                    Ok(tenants) => tenants,
-                    Err(err) if err.exit_code == 4 => return Ok(None),
-                    Err(err) => return Err(err),
-                };
-                match tenants
-                    .into_iter()
-                    .find(|tenant| tenant.id.to_string() == self.tenant_id)
-                {
-                    Some(tenant) => tenant.display_id,
-                    None => return Ok(None),
-                }
-            }
+        Ok(self
+            .tenant_slug()
+            .await?
+            .map(|tenant_slug| WebLocation { base, tenant_slug }))
+    }
+
+    /// 行き先のテナントの slug。名前で指したならその slug、無ければ `GET /v1/tenants` で引く。
+    /// `read:tenant` が無い（403）か一覧に無ければ `None`。ほかの失敗は返す。
+    pub(crate) async fn tenant_slug(&self) -> Result<Option<String>> {
+        if let Some(slug) = &self.tenant_slug {
+            return Ok(Some(slug.clone()));
+        }
+        let tenants = match self.list_tenants().await {
+            Ok(tenants) => tenants,
+            Err(err) if err.exit_code == 4 => return Ok(None),
+            Err(err) => return Err(err),
         };
-        Ok(Some(WebLocation { base, tenant_slug }))
+        Ok(tenants
+            .into_iter()
+            .find(|tenant| tenant.id.to_string() == self.tenant_id)
+            .map(|tenant| tenant.display_id))
     }
 
     /// このトークンで使えるテナント（`GET /v1/tenants`）。scope `read:tenant` が要る。
@@ -267,12 +262,8 @@ impl ApiClient {
     /// 自動解決した tenant はトークンの束縛先そのものなので添えない
     fn http_error(&self, status: StatusCode, body: &str) -> CliError {
         let mut err = CliError::http(status.as_u16(), body);
-        if let (StatusCode::FORBIDDEN, Some(source)) = (status, self.tenant_source) {
-            err.message = format!(
-                "{}\n{}",
-                err.message,
-                source.forbidden_hint(self.profile.as_deref())
-            );
+        if let (StatusCode::FORBIDDEN, Some(source)) = (status, &self.tenant_source) {
+            err.message = format!("{}\n{}", err.message, source.forbidden_hint());
         }
         err
     }
@@ -384,8 +375,10 @@ mod tests {
         ApiClient::new(RuntimeConfig {
             api_url: api_url.into(),
             token: "token-1".into(),
-            tenant: Some(("tenant-1".into(), TenantSource::Config)),
-            profile: None,
+            tenant: Some((
+                "tenant-1".into(),
+                Source::HomeConfig("/home/me/.config/task/config.yaml".into()),
+            )),
         })
         .unwrap()
     }

@@ -53,6 +53,7 @@ mod notification_email_integration;
 mod oauth_instances_integration;
 mod oauth_integration;
 mod passkey_reauth_integration;
+mod password_attempts_integration;
 mod password_reset_integration;
 mod pat_revoke_all_integration;
 mod pat_scope_integration;
@@ -138,3 +139,7 @@ fn every_integration_file_is_declared() {
 mod task_query_integration;
 
 mod forge_review_status_integration;
+
+mod auth_state_transitions_integration;
+
+mod client_ip_integration;

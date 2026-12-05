@@ -80,6 +80,10 @@ pub struct Settings {
     /// 開発・テスト用に外部 Webhook の loopback 宛てを許可する（既定は拒否）。
     #[serde(default)]
     pub webhook_allow_loopback: bool,
+    /// backend の手前で `X-Forwarded-For` に接続元を足すプロキシの段数（`TRUSTED_PROXY_HOPS`）。
+    /// 0 はヘッダーを見ず TCP の接続元を使う。実際より大きくすると接続元を偽装できる。
+    #[serde(default)]
+    pub trusted_proxy_hops: u8,
     /// 登録済みメールアドレス通知（#26）Apalis ワーカーの並列度
     #[validate(range(
         min = 1,
@@ -384,6 +388,7 @@ mod tests {
             password_reset_worker_concurrency: 1,
             github_webhook_worker_concurrency: 1,
             webhook_allow_loopback: false,
+            trusted_proxy_hops: 0,
             already_registered_email_worker_concurrency: 1,
             notification_retention_days: 90,
             personal_token_secret: "a".repeat(32),

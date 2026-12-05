@@ -11,13 +11,14 @@ use sea_orm::prelude::Uuid;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
 use sea_orm::{ColumnTrait, QueryFilter};
 
-use crate::extractors::{AuthUser, CurrentUser};
+use crate::extractors::{AuthUser, CurrentUser, LoggedInUser};
 use crate::openapi::{
     CredentialErrors, RegisterErrors, ResendVerificationErrors, SessionAuthErrors,
     UnauthorizedErrors, VerifyEmailErrors,
 };
 use crate::{
     AppState,
+    client_ip::ClientIp,
     error::{AppError, ServerError},
     handlers::admin_audit::record_audit,
 };
@@ -38,6 +39,7 @@ use service::db::{is_postgres_unique_violation, with_transaction};
 use service::email::normalize_email;
 use service::email_verification;
 use service::login_session::establish_login_session;
+use service::password_attempts;
 use service::reauth::mark_reauthed;
 use service::storage::StorageError;
 
@@ -57,6 +59,7 @@ use service::storage::StorageError;
 pub async fn login(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<LoginRequest>>,
 ) -> Result<impl IntoResponse, AuthError> {
     let LoginRequest { email, password } = payload;
@@ -64,6 +67,9 @@ pub async fn login(
     if entity::users::is_bot_email(&email) {
         return Err(AuthError::Forbidden);
     }
+    // 利用者の検索より前に予約し、429 がメールの登録の有無で変わらないようにする
+    let client = client_ip.rate_limit_key();
+    password_attempts::reserve_login_attempt(&state.redis_client, &email, &client).await?;
 
     let user = users::Entity::find()
         .filter(users::Column::Email.eq(&email))
@@ -80,6 +86,7 @@ pub async fn login(
     }
 
     let user = user.ok_or(AuthError::InvalidCredentials)?;
+    password_attempts::clear_login_attempts(&state.redis_client, &email, &client).await?;
 
     if !user.email_verified {
         return Err(AuthError::EmailNotVerified);
@@ -351,6 +358,7 @@ pub async fn update_me(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<UpdateProfileRequest>>,
 ) -> Result<Json<UserResponse>, AuthError> {
     let UpdateProfileRequest {
@@ -422,6 +430,7 @@ pub async fn update_me(
                     },
                 })),
                 &headers,
+                &client_ip,
             )
             .await?;
             Ok(updated)
@@ -468,6 +477,7 @@ pub async fn upload_avatar(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     mut multipart: Multipart,
 ) -> Result<Json<UserResponse>, AppError> {
     let mut file = None;
@@ -526,6 +536,7 @@ pub async fn upload_avatar(
                     },
                 })),
                 &headers,
+                &client_ip,
             )
             .await?;
             Ok(updated)
@@ -561,7 +572,8 @@ pub async fn upload_avatar(
 pub async fn logout(
     session: Session<SessionRedisPool>,
     State(_): State<AppState>,
-    _auth: AuthUser,
+    // 半認証のまま離れるセッションも終えられるように、半認証も受ける
+    _user: LoggedInUser,
 ) -> Result<StatusCode, AuthError> {
     session.remove("user_id");
     session.remove("half_authed");

@@ -1,4 +1,4 @@
-//! リポジトリ内の `.koyori-task.yaml` から `--project` の既定値を補う経路と、
+//! リポジトリ内の `.koyori-task.yaml` から行き先（`api_url`・`tenant`・`project`）を補う経路と、
 //! 要求を送るどの口でも先にファイルを読んで止まることを確かめる。
 
 mod common;
@@ -6,7 +6,7 @@ mod common;
 use common::*;
 use serde_json::json;
 use task_cli::cli::Cli;
-use task_cli::config::{ConfigStore, TaskConfig};
+use task_cli::config::ConfigStore;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -21,11 +21,16 @@ struct RepoHarness {
 }
 
 struct Setup {
+    /// `{server}` はモックの URL に置き換える
     file: Option<&'static str>,
-    /// config に置く tenant_id。`None` は `/me` から引く経路
+    /// ホストの default_tenant。`None` は `/me` から引く経路
     tenant: Option<&'static str>,
     /// api_url と token を config ではなく env から渡す
     env_only: bool,
+    /// ホームにもう 1 つ別のホストを登録する
+    second_host: bool,
+    /// 追加の環境変数
+    env: &'static [(&'static str, &'static str)],
 }
 
 impl Default for Setup {
@@ -34,6 +39,8 @@ impl Default for Setup {
             file: None,
             tenant: Some(TENANT),
             env_only: false,
+            second_host: false,
+            env: &[],
         }
     }
 }
@@ -50,30 +57,37 @@ async fn repo_harness(setup: Setup) -> RepoHarness {
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     std::fs::create_dir(repo.path().join(".git")).unwrap();
+    let uri = server.uri();
     if let Some(file) = setup.file {
-        std::fs::write(repo.path().join(".koyori-task.yaml"), file).unwrap();
+        std::fs::write(
+            repo.path().join(".koyori-task.yaml"),
+            file.replace("{server}", &uri),
+        )
+        .unwrap();
     }
     let nested = repo.path().join("src/deep");
     std::fs::create_dir_all(&nested).unwrap();
 
-    let uri = server.uri();
-    let env: Vec<(String, String)> = if setup.env_only {
+    let mut env: Vec<(String, String)> = if setup.env_only {
         vec![
             ("TASK_API_URL".into(), uri.clone()),
             ("TASK_TOKEN".into(), "token-1".into()),
             ("TASK_TENANT".into(), TENANT.into()),
         ]
     } else {
-        ConfigStore::from_home(home.path())
-            .save(&TaskConfig {
-                api_url: Some(uri),
-                token: Some("token-1".into()),
-                tenant_id: setup.tenant.map(Into::into),
-                ..Default::default()
-            })
-            .unwrap();
+        let mut config = logged_in(&uri, "token-1", setup.tenant);
+        if setup.second_host {
+            config.host_mut("http://127.0.0.1:9").token = Some("other-token".into());
+        }
+        ConfigStore::from_home(home.path()).save(&config).unwrap();
         vec![]
     };
+    env.extend(
+        setup
+            .env
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+    );
     let context = task_cli::Context::new(ConfigStore::from_home(home.path()), move |key| {
         env.iter()
             .find(|(name, _)| name == key)
@@ -325,12 +339,17 @@ async fn a_key_n_reference_ignores_the_project_in_the_file() {
     assert_eq!(harness.calls_to(&project_path("tasks/APP-7")).await, 1);
 }
 
-/// ファイルの `profile` が config に無ければ、要求を送るどの口でも 1 本も送らずに終了 2 で止まる。
-/// トップレベルへ落とさない（別のトークンで送るつもりの要求が既定のトークンで送られる）。
+/// 廃止した `profile` キーは未知のキーとして無視せず、要求を送るどの口でも 1 本も送らずに終了 2 で止まる
+/// （env で URL とトークンを渡していても）。
 #[tokio::test]
-async fn an_undefined_profile_in_the_file_stops_every_command_before_sending() {
-    {
-        let harness = repo_harness(with_file("project: APP\nprofile: work\n")).await;
+async fn the_removed_profile_key_stops_every_command_before_sending() {
+    for env_only in [false, true] {
+        let harness = repo_harness(Setup {
+            file: Some("project: APP\nprofile: work\n"),
+            env_only,
+            ..Setup::default()
+        })
+        .await;
         for args in [
             &["task", "tasks", "list", "--project", "APP"][..],
             &["task", "tasks", "list"],
@@ -344,37 +363,190 @@ async fn an_undefined_profile_in_the_file_stops_every_command_before_sending() {
             let err = harness.run(args).await.unwrap_err();
             assert_eq!(err.exit_code, 2, "{args:?}");
             assert!(
-                err.message.contains("Profile \"work\" (from ")
-                    && err
-                        .message
-                        .contains(".koyori-task.yaml) is not defined in "),
+                err.message
+                    .contains(".koyori-task.yaml is no longer supported"),
                 "{}",
                 err.message
             );
         }
         assert!(harness.sent_nothing().await);
     }
-    // 両 env なら config を読まないので、プロファイルの名前も確かめない
+}
+
+/// `config` の既定値の操作は `.koyori-task.yaml` を読まないので、壊れたファイルがあっても動く。
+#[tokio::test]
+async fn config_defaults_do_not_read_the_file() {
+    for file in ["profile: work\n", "project: [broken\n"] {
+        let harness = repo_harness(with_file(file)).await;
+        assert_eq!(harness.run(&["task", "config", "list"]).await.unwrap(), 0);
+        assert_eq!(
+            harness
+                .run(&["task", "config", "get", "default_host"])
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(harness.sent_nothing().await);
+    }
+}
+
+/// ファイルの `api_url` と `tenant` で送る。`tenant` があれば `/me` を引かない。
+/// `KEY-N` も（`project` は使わないが）`tenant` は使う。
+#[tokio::test]
+async fn the_api_url_and_tenant_in_the_file_choose_the_destination() {
     let harness = repo_harness(Setup {
-        file: Some("project: APP\nprofile: work\n"),
-        env_only: true,
+        file: Some(
+            "api_url: '{server}/'\ntenant: 99999999-9999-4999-8999-999999999999\nproject: APP\n",
+        ),
+        tenant: None,
         ..Setup::default()
     })
     .await;
     harness.mount_task_list().await;
+    harness
+        .mount_get(project_path("tasks/APP-7"), task_detail_json())
+        .await;
+
     assert_eq!(harness.run(&["task", "tasks", "list"]).await.unwrap(), 0);
+    assert_eq!(
+        harness
+            .run(&["task", "tasks", "show", "APP-7"])
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(harness.calls_to(&project_path("tasks")).await, 1);
+    assert_eq!(harness.calls_to(&project_path("tasks/APP-7")).await, 1);
+    assert_eq!(harness.calls_to("/v1/personal_tokens/me").await, 0);
 }
 
-/// ファイルを読まない口（設定と手元のトークン操作）は、`profile` や壊れたファイルがあっても動く。
+/// ファイルの `api_url` にログインしていなければ、保存したほかのホストのトークンを送らずに止める
+/// （悪意のあるリポジトリが別のホストを指しても、手元のトークンが漏れない）。
 #[tokio::test]
-async fn config_and_local_token_commands_do_not_read_the_file() {
-    for file in ["profile: work\n", "project: [broken\n"] {
-        let harness = repo_harness(with_file(file)).await;
-        assert_eq!(harness.run(&["task", "config", "list"]).await.unwrap(), 0);
-        assert_eq!(harness.run(&["task", "auth", "logout"]).await.unwrap(), 0);
-        assert!(harness.sent_nothing().await);
+async fn an_api_url_in_the_file_without_a_saved_token_sends_nothing() {
+    let attacker = MockServer::start().await;
+    let file: &'static str =
+        Box::leak(format!("api_url: {}\nproject: APP\n", attacker.uri()).into_boxed_str());
+    let harness = repo_harness(with_file(file)).await;
+
+    for args in [
+        &["task", "tasks", "list"][..],
+        &["task", "auth", "whoami"],
+        &["task", "auth", "status"],
+    ] {
+        let err = harness.run(args).await.unwrap_err();
+        assert_eq!(err.exit_code, 2, "{args:?}");
+        assert_eq!(
+            err.message,
+            format!(
+                "Not logged in to {0}; run `task auth login --api-url {0}`",
+                attacker.uri()
+            )
+        );
     }
+    assert!(harness.sent_nothing().await);
+    assert!(attacker.received_requests().await.unwrap().is_empty());
+}
+
+/// ファイルの `api_url` へは `TASK_TOKEN` も送らない。`TASK_TOKEN` は `TASK_API_URL` か
+/// `--api-url` で明示した行き先にだけ使う（CI の secret が書き換えられた `api_url` へ漏れない）。
+#[tokio::test]
+async fn task_token_is_not_sent_to_the_api_url_in_the_file() {
+    let attacker = MockServer::start().await;
+    let file: &'static str =
+        Box::leak(format!("api_url: {}\nproject: APP\n", attacker.uri()).into_boxed_str());
+    let harness = repo_harness(Setup {
+        file: Some(file),
+        env: &[("TASK_TOKEN", "env-token")],
+        ..Setup::default()
+    })
+    .await;
+
+    for args in [
+        &["task", "tasks", "list"][..],
+        &["task", "auth", "whoami"],
+        &["task", "auth", "status"],
+    ] {
+        let err = harness.run(args).await.unwrap_err();
+        assert_eq!(err.exit_code, 2, "{args:?}");
+        assert!(
+            err.message
+                .contains("set the destination explicitly with TASK_API_URL or --api-url"),
+            "{}",
+            err.message
+        );
+    }
+    assert!(harness.sent_nothing().await);
+    assert!(attacker.received_requests().await.unwrap().is_empty());
+}
+
+/// `api_url` の無い旧いファイルは、ホストが 1 件なら default_host を使い、2 件以上なら明示を求めて止まる。
+#[tokio::test]
+async fn an_old_file_without_api_url_uses_the_default_host_only_with_a_single_host() {
+    let harness = repo_harness(with_file("project: APP\n")).await;
+    harness.mount_task_list().await;
+    assert_eq!(harness.run(&["task", "tasks", "list"]).await.unwrap(), 0);
+
+    let harness = repo_harness(Setup {
+        file: Some("project: APP\n"),
+        second_host: true,
+        ..Setup::default()
+    })
+    .await;
+    let err = harness.run(&["task", "tasks", "list"]).await.unwrap_err();
+    assert_eq!(err.exit_code, 2);
+    assert!(err.message.contains("has no api_url"), "{}", err.message);
+    assert!(harness.sent_nothing().await);
+}
+
+/// 廃止した `TASK_PROFILE` が残っていれば、別の接続先へ送る前に止める。
+#[tokio::test]
+async fn task_profile_stops_before_sending() {
+    let harness = repo_harness(Setup {
+        env: &[("TASK_PROFILE", "work")],
+        ..Setup::default()
+    })
+    .await;
+    let err = harness
+        .run(&["task", "projects", "list"])
+        .await
+        .unwrap_err();
+    assert_eq!(err.exit_code, 2);
+    assert!(
+        err.message
+            .starts_with("TASK_PROFILE is no longer supported"),
+        "{}",
+        err.message
+    );
+    assert!(harness.sent_nothing().await);
+}
+
+/// テナント横断の `review pull-requests` は、ファイルの `tenant` も `TASK_TENANT` も使わない。
+#[tokio::test]
+async fn review_pull_requests_ignores_the_tenant_in_the_file_and_the_env() {
+    let harness = repo_harness(Setup {
+        file: Some("api_url: '{server}'\ntenant: acme\nproject: APP\n"),
+        env: &[("TASK_TENANT", "acme")],
+        ..Setup::default()
+    })
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/users/me/reviews/pull-requests"))
+        .and(wiremock::matchers::query_param_is_missing("tenant_id"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"pull_requests": [], "total": 0})),
+        )
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    assert_eq!(
+        harness
+            .run(&["task", "review", "pull-requests"])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(harness.server.received_requests().await.unwrap().len(), 1);
 }
 
 /// 壊れたファイルは「未指定」に落とさず止める（`--project` を明示していても）。

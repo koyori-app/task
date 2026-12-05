@@ -1,4 +1,4 @@
-//! `task init`。接続の設定（足りない分だけ）と `.koyori-task.yaml` の作成。
+//! `task init`。未ログインならログインを挟み、`.koyori-task.yaml`（`api_url`・`tenant`・`project`）を作る。
 //!
 //! 端末への問い合わせは台本どおりに答える `ScriptedPrompt` に差し替え、git は一時ディレクトリに
 //! 実際のリポジトリを作る。
@@ -10,9 +10,9 @@ use std::rc::Rc;
 
 use common::*;
 use serde_json::{Value, json};
-use task_cli::config::{ConfigStore, Profile, TaskConfig};
+use task_cli::config::{ConfigStore, TaskConfig};
 use task_cli::error::Result;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ME: &str = "/v1/personal_tokens/me";
@@ -32,11 +32,19 @@ struct Init {
 
 impl Init {
     /// 設定を置かない足場。`origin` を渡すと git リポジトリにその remote を足す。
+    /// テナントの一覧は既定で 403（`read:tenant` の無いトークン。slug のコメントを添えない）。
     async fn unconfigured(origin: Option<&str>) -> Self {
         let repo = git_repo(origin);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/v1/tenants$"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": "forbidden"})))
+            .with_priority(10)
+            .mount(&server)
+            .await;
         Self {
             home: tempfile::tempdir().unwrap(),
-            server: MockServer::start().await,
+            server,
             env: Vec::new(),
             cwd: repo.path().to_path_buf(),
             repo,
@@ -44,19 +52,28 @@ impl Init {
         }
     }
 
-    /// 接続が設定済み（`api_url` はモックの根、tenant は明示）の足場。`/me` は答える。
+    /// ログイン済み（`default_host` はモックの根、既定のテナントあり）の足場。`/me` は答える。
     async fn connected(origin: Option<&str>) -> Self {
         let init = Self::unconfigured(origin).await;
         init.store()
-            .save(&TaskConfig {
-                api_url: Some(init.server.uri()),
-                token: Some("token-1".into()),
-                tenant_id: Some(TENANT.into()),
-                ..Default::default()
-            })
+            .save(&logged_in(&init.server.uri(), "token-1", Some(TENANT)))
             .unwrap();
         mount_me(&init.server, "", "token-1", token_identity_json()).await;
         init
+    }
+
+    /// `{server}{prefix}` を指し、`tenant` に `TENANT` を書いたファイルの中身。
+    fn body_at(&self, prefix: &str, project: &str) -> String {
+        body(
+            &format!("{}{prefix}", self.server.uri()),
+            TENANT,
+            None,
+            project,
+        )
+    }
+
+    fn body(&self, project: &str) -> String {
+        self.body_at("", project)
     }
 
     fn prompt(mut self, prompt: Rc<ScriptedPrompt>) -> Self {
@@ -108,6 +125,24 @@ impl Init {
             .filter(|request| request.url.path() == target)
             .count()
     }
+}
+
+/// `task init` が書くファイルの中身。
+fn body(api_url: &str, tenant: &str, slug: Option<&str>, project: &str) -> String {
+    let comment = slug.map(|slug| format!("  # {slug}")).unwrap_or_default();
+    format!("api_url: {api_url}\ntenant: {tenant}{comment}\nproject: {project}\n")
+}
+
+/// テナントの一覧に答える（slug を引ける）。
+async fn mount_tenants(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v1/tenants"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"id": TENANT, "display_id": "acme", "name": "Acme"},
+            {"id": OTHER_TENANT, "display_id": "other", "name": "Other"},
+        ])))
+        .mount(server)
+        .await;
 }
 
 /// そのトークンの `/me` に答える。
@@ -196,13 +231,13 @@ async fn writes_the_given_project_at_the_git_root_from_a_subdirectory() {
         0
     );
 
-    assert_eq!(init.written().as_deref(), Some("project: LIB\n"));
+    assert_eq!(init.written(), Some(init.body("LIB")));
     assert!(!init.cwd.join(FILE).exists(), "実行した階層には作らない");
     assert!(init.prompt.asked().is_empty(), "何も聞かない");
-    // 接続の設定は触らない
+    // ホームの設定は触らない
     assert_eq!(
-        init.store().load().unwrap().token.as_deref(),
-        Some("token-1")
+        init.store().load().unwrap(),
+        logged_in(&init.server.uri(), "token-1", Some(TENANT))
     );
 }
 
@@ -262,7 +297,7 @@ async fn the_one_project_linked_to_the_origin_is_offered() {
         mount_projects(&init.server, "", TENANT, one_match()).await;
 
         assert_eq!(init.run(&["task", "init"]).await.unwrap(), 0, "{answer:?}");
-        assert_eq!(init.written().as_deref(), Some("project: APP\n"));
+        assert_eq!(init.written(), Some(init.body("APP")));
         assert_eq!(init.prompt.asked(), [yes_no()]);
     }
 
@@ -288,7 +323,7 @@ async fn the_one_project_linked_to_the_origin_is_offered() {
         mount_projects(&init.server, "", TENANT, one_match()).await;
 
         assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
-        assert_eq!(init.written().as_deref(), Some("project: APP\n"));
+        assert_eq!(init.written(), Some(init.body("APP")));
         assert!(init.prompt.asked().is_empty());
     }
 
@@ -332,11 +367,7 @@ async fn zero_or_several_matches_are_chosen_from_the_list() {
         mount_projects(&init.server, "", TENANT, projects).await;
 
         assert_eq!(init.run(&["task", "init"]).await.unwrap(), 0, "{answer}");
-        assert_eq!(
-            init.written(),
-            Some(format!("project: {expected}\n")),
-            "{answer}"
-        );
+        assert_eq!(init.written(), Some(init.body(expected)), "{answer}");
         assert_eq!(init.prompt.asked(), ["line:Project (number or key): "]);
     }
 
@@ -385,7 +416,7 @@ async fn a_two_digit_number_picks_from_a_long_list() {
     mount_projects(&init.server, "", TENANT, projects).await;
 
     assert_eq!(init.run(&["task", "init"]).await.unwrap(), 0);
-    assert_eq!(init.written().as_deref(), Some("project: P11\n"));
+    assert_eq!(init.written(), Some(init.body("P11")));
 }
 
 /// github.com 以外の origin と、origin の無いリポジトリは「一致なし」で、一覧から選ぶ。
@@ -403,7 +434,7 @@ async fn other_hosts_and_a_missing_origin_do_not_match() {
         mount_projects(&init.server, "", TENANT, one_match()).await;
 
         assert_eq!(init.run(&["task", "init"]).await.unwrap(), 0, "{origin:?}");
-        assert_eq!(init.written().as_deref(), Some("project: OPS\n"));
+        assert_eq!(init.written(), Some(init.body("OPS")));
         assert_eq!(
             init.prompt.asked(),
             ["line:Project (number or key): "],
@@ -517,12 +548,7 @@ async fn a_project_limited_token_asks_for_the_uuid() {
     let limited = |prompt: Rc<ScriptedPrompt>| async {
         let init = Init::unconfigured(Some(ORIGIN)).await.prompt(prompt);
         init.store()
-            .save(&TaskConfig {
-                api_url: Some(init.server.uri()),
-                token: Some("token-1".into()),
-                tenant_id: Some(TENANT.into()),
-                ..Default::default()
-            })
+            .save(&logged_in(&init.server.uri(), "token-1", Some(TENANT)))
             .unwrap();
         mount_me(&init.server, "", "token-1", restricted()).await;
         Mock::given(method("GET"))
@@ -545,7 +571,7 @@ async fn a_project_limited_token_asks_for_the_uuid() {
     // 端末: UUID を聞く。書くのはキーではなく UUID
     let init = limited(ScriptedPrompt::terminal(&[&allowed], &[])).await;
     assert_eq!(init.run(&["task", "init"]).await.unwrap(), 0);
-    assert_eq!(init.written(), Some(format!("project: {allowed}\n")));
+    assert_eq!(init.written(), Some(init.body(&allowed)));
     assert_eq!(init.prompt.asked(), ["line:Project UUID: "]);
     assert_eq!(
         init.calls_to(&projects_path("", TENANT)).await,
@@ -562,7 +588,7 @@ async fn a_project_limited_token_asks_for_the_uuid() {
             .unwrap(),
         0
     );
-    assert_eq!(init.written(), Some(format!("project: {allowed}\n")));
+    assert_eq!(init.written(), Some(init.body(&allowed)));
 
     // キーは引けない（一覧を叩く前に止める）
     let init = limited(ScriptedPrompt::piped(None)).await;
@@ -589,7 +615,8 @@ async fn a_project_limited_token_asks_for_the_uuid() {
     }
 }
 
-/// 設定が無いとき: URL を確かめ、確かめた URL にだけトークンを送り、`/me` が通ってから保存する。
+/// 未ログインのとき: URL を確かめ、確かめた URL にだけトークンを送り、`/me` が通ってから保存する。
+/// ホームには `hosts.<api_url>.token` と `default_host` だけを書き、既定のテナントは書かない。
 #[tokio::test]
 async fn sets_up_the_connection_before_writing_the_file() {
     let init = Init::unconfigured(Some(ORIGIN)).await;
@@ -603,13 +630,9 @@ async fn sets_up_the_connection_before_writing_the_file() {
 
     assert_eq!(
         init.store().load().unwrap(),
-        TaskConfig {
-            api_url: Some(format!("{uri}/api")),
-            token: Some("good-token".into()),
-            ..Default::default()
-        }
+        logged_in(&format!("{uri}/api"), "good-token", None)
     );
-    assert_eq!(init.written().as_deref(), Some("project: APP\n"));
+    assert_eq!(init.written(), Some(init.body_at("/api", "APP")));
     assert_eq!(
         init.prompt.asked(),
         [
@@ -685,7 +708,7 @@ async fn a_failed_setup_saves_nothing() {
     let err = init.run(&["task", "init"]).await.unwrap_err();
     assert_eq!(err.exit_code, 2, "{}", err.message);
     assert!(err.message.contains("Could not confirm"), "{}", err.message);
-    assert!(err.message.contains("task init"), "{}", err.message);
+    assert!(err.message.contains("Check the URL"), "{}", err.message);
     assert_eq!(init.prompt.asked().len(), 1, "URL だけを聞いた");
     assert!(!init.store().path().exists());
 
@@ -703,7 +726,7 @@ async fn a_failed_setup_saves_nothing() {
     }
 }
 
-/// 保存の後でプロジェクトを選ばずに終えると、確かめた接続だけが残る（再実行で続きから）。
+/// 保存の後でプロジェクトを選ばずに終えると、確かめたトークンだけが残る（再実行で続きから）。
 #[tokio::test]
 async fn an_abandoned_project_choice_keeps_the_verified_connection() {
     let init = Init::unconfigured(None).await;
@@ -717,106 +740,52 @@ async fn an_abandoned_project_choice_keeps_the_verified_connection() {
     assert_eq!(err.exit_code, 2, "{}", err.message);
     assert_eq!(init.written(), None);
     assert_eq!(
-        init.store().load().unwrap().api_url,
-        Some(format!("{uri}/api"))
+        init.store().load().unwrap(),
+        logged_in(&format!("{uri}/api"), "good-token", None)
     );
 }
 
-/// 既にある値は変えない。足りない方だけを足す。
+/// `default_host` にトークンが無ければ、そこへログインする（URL は聞かない）。
 #[tokio::test]
-async fn only_the_missing_half_of_the_connection_is_added() {
-    let half = |prompt: Rc<ScriptedPrompt>| async {
-        let init = Init::unconfigured(Some(ORIGIN)).await.prompt(prompt);
-        let api = format!("{}/api", init.server.uri());
-        init.store()
-            .save(&TaskConfig {
-                api_url: Some(api.clone()),
-                ..Default::default()
-            })
-            .unwrap();
-        mount_me(&init.server, "/api", "good-token", token_identity_json()).await;
-        mount_projects(&init.server, "/api", TENANT, one_match()).await;
-        (init, api)
-    };
-
-    // URL は聞かず（確かめ直しもせず）、トークンだけを足す
-    let (init, api) = half(ScriptedPrompt::terminal(&[], &["good-token"])).await;
-    assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
-    assert_eq!(init.prompt.asked(), ["secret:Token: "]);
-    let config = init.store().load().unwrap();
-    assert_eq!(config.api_url, Some(api.clone()));
-    assert_eq!(config.token.as_deref(), Some("good-token"));
-    for request in init.requests().await {
-        assert!(
-            request.headers.contains_key("authorization"),
-            "疎通は送らない"
-        );
-    }
-
-    // 同じ値の --api-url は通る（`/api` の無い形でも）
-    let (init, _) = half(ScriptedPrompt::terminal(&[], &["good-token"])).await;
-    let uri = init.server.uri();
-    assert_eq!(
-        init.run(&["task", "init", "--yes", "--api-url", &uri])
-            .await
-            .unwrap(),
-        0
-    );
-
-    // 違う値の --api-url は、聞かずに止まる
-    let (init, api) = half(ScriptedPrompt::terminal(&[], &["good-token"])).await;
-    let err = init
-        .run(&["task", "init", "--api-url", "https://other.invalid"])
+async fn a_default_host_without_a_token_is_logged_in_to() {
+    let init = Init::unconfigured(Some(ORIGIN))
         .await
-        .unwrap_err();
-    assert_eq!(err.exit_code, 2, "{}", err.message);
-    assert!(err.message.contains("already set"), "{}", err.message);
-    assert!(init.prompt.asked().is_empty());
-    assert!(init.requests().await.is_empty());
-    assert_eq!(init.store().load().unwrap().api_url, Some(api));
-
-    // 接続が揃っているときも同じ
-    let init = Init::connected(Some(ORIGIN)).await;
-    let err = init
-        .run(&[
-            "task",
-            "init",
-            "--api-url",
-            "https://other.invalid",
-            "--yes",
-        ])
-        .await
-        .unwrap_err();
-    assert_eq!(err.exit_code, 2, "{}", err.message);
-    assert!(init.requests().await.is_empty());
-}
-
-/// 保存済みの `api_url` に資格情報が入っていても、`--api-url` の不一致のエラーに出さない。
-#[tokio::test]
-async fn a_mismatched_api_url_does_not_print_saved_credentials() {
-    let init = Init::unconfigured(Some(ORIGIN)).await;
+        .prompt(ScriptedPrompt::terminal(&[], &["good-token"]));
+    let api = format!("{}/api", init.server.uri());
     init.store()
         .save(&TaskConfig {
-            api_url: Some("https://alice:secret@saved.invalid/api".into()),
-            token: Some("token-1".into()),
-            tenant_id: Some(TENANT.into()),
+            default_host: Some(api.clone()),
             ..Default::default()
         })
         .unwrap();
-    let err = init
-        .run(&[
-            "task",
-            "init",
-            "--api-url",
-            "https://other.invalid",
-            "--yes",
-        ])
-        .await
-        .unwrap_err();
+    answer_as_api(&init.server, "/api").await;
+    mount_me(&init.server, "/api", "good-token", token_identity_json()).await;
+    mount_projects(&init.server, "/api", TENANT, one_match()).await;
+
+    assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
+    assert_eq!(init.prompt.asked(), ["secret:Token: "]);
+    assert_eq!(
+        init.store().load().unwrap(),
+        logged_in(&api, "good-token", None)
+    );
+    assert_eq!(init.written(), Some(init.body_at("/api", "APP")));
+}
+
+/// 資格情報の入った `default_host`（手で書いた設定）は、使う前に止め、値を出さない。
+/// 保存は正規化を通るので、`task` が書いた設定には入らない。
+#[tokio::test]
+async fn a_default_host_with_credentials_stops_without_printing_them() {
+    let init = Init::unconfigured(Some(ORIGIN)).await;
+    init.store()
+        .save(&TaskConfig {
+            default_host: Some("https://alice:secret@saved.invalid/api".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let err = init.run(&["task", "init", "--yes"]).await.unwrap_err();
     assert_eq!(err.exit_code, 2, "{}", err.message);
     assert!(
-        err.message
-            .contains("already set to https://saved.invalid/api;"),
+        err.message.contains("username or password"),
         "{}",
         err.message
     );
@@ -825,197 +794,18 @@ async fn a_mismatched_api_url_does_not_print_saved_credentials() {
     assert!(init.requests().await.is_empty());
 }
 
-/// 保存済みの `api_url` に資格情報が入っていて、トークンが無いとき、トークンの作り方の案内
-/// （標準エラー）に資格情報を出さない。案内は標準エラーなので実バイナリで見る。
-#[tokio::test]
-async fn the_token_hint_does_not_print_saved_credentials() {
-    let home = tempfile::tempdir().unwrap();
-    ConfigStore::from_home(home.path())
-        .save(&TaskConfig {
-            api_url: Some("https://alice:secret@saved.invalid/api".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    let repo = git_repo(Some(ORIGIN));
-    let cwd = repo.path().to_path_buf();
-    let output = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_task"))
-            .args(["init", "--yes"])
-            .current_dir(&cwd)
-            .env_clear()
-            .env("HOME", home.path())
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("TASK_NO_UPDATE_CHECK", "1")
-            // トークンを渡さない（端末でもない）ので、案内を出したあと終了コード 2 で止まる
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap()
-    })
-    .await
-    .unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(
-        stderr.contains("Create a personal access token at https://saved.invalid/settings/tokens"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("secret"), "{stderr}");
-    assert!(!stderr.contains("alice"), "{stderr}");
-}
-
-/// `--profile` を付けるとそのプロファイルへ書き、`.koyori-task.yaml` に `profile` も入れる。
-#[tokio::test]
-async fn the_profile_flag_chooses_where_the_connection_is_saved() {
-    let top = TaskConfig {
-        api_url: Some("https://top.invalid/api".into()),
-        token: Some("top-token".into()),
-        ..Default::default()
-    };
-    let setup = || async {
-        let init = Init::unconfigured(Some(ORIGIN)).await;
-        let uri = init.server.uri();
-        let init = init.prompt(ScriptedPrompt::terminal(&[&uri], &["good-token"]));
-        answer_as_api(&init.server, "/api").await;
-        mount_me(&init.server, "/api", "good-token", token_identity_json()).await;
-        mount_projects(&init.server, "/api", TENANT, one_match()).await;
-        (init, uri)
-    };
-
-    // 未定義の名前: プロファイルを作る。トップレベルは変えない
-    let (init, uri) = setup().await;
-    init.store().save(&top).unwrap();
-    assert_eq!(
-        init.run(&["task", "--profile", "work", "init", "--yes"])
-            .await
-            .unwrap(),
-        0
-    );
-    let config = init.store().load().unwrap();
-    assert_eq!(
-        config.profiles["work"],
-        Profile {
-            api_url: Some(format!("{uri}/api")),
-            token: Some("good-token".into()),
-            tenant_id: None,
-        }
-    );
-    assert_eq!(
-        (config.api_url, config.token),
-        (top.api_url.clone(), top.token.clone())
-    );
-    assert_eq!(
-        init.written().as_deref(),
-        Some("project: APP\nprofile: work\n")
-    );
-    // 書いたファイルを読むと、同じプロファイルで同じプロジェクトに届く
-    let repo = task_cli::repo_config::load(init.repo.path())
-        .unwrap()
-        .unwrap();
-    assert_eq!(repo.profile.as_deref(), Some("work"));
-    assert_eq!(repo.project.as_deref(), Some("APP"));
-
-    // `default` はトップレベル。`profile` は書かない
-    let (init, uri) = setup().await;
-    assert_eq!(
-        init.run(&["task", "--profile", "default", "init", "--yes"])
-            .await
-            .unwrap(),
-        0
-    );
-    let config = init.store().load().unwrap();
-    assert_eq!(config.api_url, Some(format!("{uri}/api")));
-    assert!(config.profiles.is_empty());
-    assert_eq!(init.written().as_deref(), Some("project: APP\n"));
-
-    // 不正な名前は何もせずに止まる
-    let (init, _) = setup().await;
-    let err = init
-        .run(&["task", "--profile", "no/pe", "init"])
-        .await
-        .unwrap_err();
-    assert_eq!(err.exit_code, 2);
-    assert!(init.prompt.asked().is_empty());
-    assert!(!init.store().path().exists());
-}
-
-/// 書く層と読む層が食い違うとき（`TASK_PROFILE`・片側 env）は、聞かずに今のエラーで止まる。
-#[tokio::test]
-async fn does_not_ask_when_the_connection_is_chosen_by_the_environment() {
-    for env in [
-        &[("TASK_PROFILE", "work")][..],
-        &[("TASK_API_URL", "http://127.0.0.1:9")],
-        &[("TASK_TOKEN", "env-token")],
-    ] {
-        let init = Init::unconfigured(Some(ORIGIN))
-            .await
-            .env(env)
-            .prompt(ScriptedPrompt::terminal(&["https://x.invalid"], &["t"]));
-        let err = init
-            .run(&["task", "init", "--api-url", "https://x.invalid"])
-            .await
-            .unwrap_err();
-        assert_eq!(err.exit_code, 2, "{env:?}: {}", err.message);
-        assert!(init.prompt.asked().is_empty(), "{env:?}");
-        assert!(!init.store().path().exists(), "{env:?}");
-        assert!(init.requests().await.is_empty(), "{env:?}");
-        assert_eq!(init.written(), None);
-    }
-}
-
 /// env の組は接続にそのまま使い、ホームの設定は書かない。
 #[tokio::test]
 async fn an_environment_pair_is_used_without_saving() {
     let init = Init::unconfigured(Some(ORIGIN)).await;
     let uri = init.server.uri();
-    let init = init.env(&[
-        ("TASK_API_URL", &uri),
-        ("TASK_TOKEN", "token-1"),
-        ("TASK_PROFILE", "gone"),
-    ]);
-    mount_me(&init.server, "", "token-1", token_identity_json()).await;
-    mount_projects(&init.server, "", TENANT, one_match()).await;
-
-    assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
-    assert_eq!(init.written().as_deref(), Some("project: APP\n"));
-    assert!(!init.store().path().exists());
-}
-
-/// env の組で接続したら、`--profile` を付けても `.koyori-task.yaml` に `profile` を書かない。
-/// 書くと、プロジェクトを確かめた接続と違う接続を指すファイルになる。
-#[tokio::test]
-async fn an_environment_pair_does_not_write_the_profile_flag_into_the_file() {
-    let init = Init::unconfigured(Some(ORIGIN)).await;
-    let uri = init.server.uri();
-    // `work` は別のインスタンスを指す。env の組が勝つので、使われない
-    let config = TaskConfig {
-        profiles: [(
-            "work".to_string(),
-            Profile {
-                api_url: Some("https://work.invalid/api".into()),
-                token: Some("work-token".into()),
-                ..Default::default()
-            },
-        )]
-        .into(),
-        ..Default::default()
-    };
-    init.store().save(&config).unwrap();
     let init = init.env(&[("TASK_API_URL", &uri), ("TASK_TOKEN", "token-1")]);
     mount_me(&init.server, "", "token-1", token_identity_json()).await;
     mount_projects(&init.server, "", TENANT, one_match()).await;
 
-    for name in ["work", "undefined"] {
-        assert_eq!(
-            init.run(&["task", "--profile", name, "init", "--yes"])
-                .await
-                .unwrap(),
-            0,
-            "{name}"
-        );
-        assert_eq!(init.written().as_deref(), Some("project: APP\n"), "{name}");
-        std::fs::remove_file(init.file()).unwrap();
-    }
-    assert_eq!(init.store().load().unwrap(), config);
+    assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
+    assert_eq!(init.written(), Some(init.body("APP")));
+    assert!(!init.store().path().exists());
 }
 
 /// ユーザー名やパスワードの付いた URL は、確かめる前に止める（reqwest が Basic 認証として送る）。
@@ -1061,10 +851,11 @@ async fn takes_the_url_and_the_token_without_a_terminal() {
         0
     );
     assert_eq!(init.prompt.asked(), ["piped:token"], "聞かない");
-    let config = init.store().load().unwrap();
-    assert_eq!(config.api_url, Some(format!("{uri}/api")));
-    assert_eq!(config.token.as_deref(), Some("good-token"));
-    assert_eq!(init.written().as_deref(), Some("project: APP\n"));
+    assert_eq!(
+        init.store().load().unwrap(),
+        logged_in(&format!("{uri}/api"), "good-token", None)
+    );
+    assert_eq!(init.written(), Some(init.body_at("/api", "APP")));
 
     // --api-url が無い
     let init = Init::unconfigured(Some(ORIGIN))
@@ -1105,69 +896,30 @@ fn multi_tenant_identity() -> Value {
     identity
 }
 
-/// 複数のテナントで使えるトークンは、端末で選ばせて、書いてよい層へ `tenant_id` を保存する。
+/// 複数のテナントで使えるトークンは、端末で選ばせて、選んだ UUID を `.koyori-task.yaml` に書く
+/// （ホームの設定には書かない）。
 #[tokio::test]
 async fn a_multi_tenant_token_asks_which_tenant_to_use() {
-    let multi = |profile: Option<&'static str>, prompt: Rc<ScriptedPrompt>| async move {
+    let multi = |default_tenant: Option<&'static str>, prompt: Rc<ScriptedPrompt>| async move {
         let init = Init::unconfigured(Some(ORIGIN)).await.prompt(prompt);
-        let connection = Profile {
-            api_url: Some(init.server.uri()),
-            token: Some("token-1".into()),
-            tenant_id: None,
-        };
-        let config = match profile {
-            None => TaskConfig {
-                api_url: connection.api_url,
-                token: connection.token,
-                ..Default::default()
-            },
-            Some(name) => TaskConfig {
-                profiles: [(name.to_string(), connection)].into(),
-                ..Default::default()
-            },
-        };
+        let config = logged_in(&init.server.uri(), "token-1", default_tenant);
         init.store().save(&config).unwrap();
         mount_me(&init.server, "", "token-1", multi_tenant_identity()).await;
-        Mock::given(method("GET"))
-            .and(path("/v1/tenants"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-                {"id": TENANT, "display_id": "acme", "name": "Acme"},
-                {"id": OTHER_TENANT, "display_id": "other", "name": "Other"},
-            ])))
-            .mount(&init.server)
-            .await;
+        mount_tenants(&init.server).await;
         mount_projects(&init.server, "", TENANT, one_match()).await;
         (init, config)
     };
+    let with_slug = |init: &Init| body(&init.server.uri(), TENANT, Some("acme"), "APP");
 
-    // トップレベル。束縛は昇順（OTHER_TENANT, TENANT）なので 2 番が TENANT
-    let (init, _) = multi(None, ScriptedPrompt::terminal(&["2"], &[])).await;
+    // 束縛は昇順（OTHER_TENANT, TENANT）なので 2 番が TENANT
+    let (init, before) = multi(None, ScriptedPrompt::terminal(&["2"], &[])).await;
     assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
     assert_eq!(init.prompt.asked(), ["line:Tenant [1-2]: "]);
-    assert_eq!(
-        init.store().load().unwrap().tenant_id.as_deref(),
-        Some(TENANT)
-    );
+    assert_eq!(init.store().load().unwrap(), before, "ホームには書かない");
     assert_eq!(init.calls_to(&projects_path("", TENANT)).await, 1);
-    assert_eq!(init.written().as_deref(), Some("project: APP\n"));
+    assert_eq!(init.written(), Some(with_slug(&init)));
 
-    // `--profile work` はそのプロファイルへ。トップレベルは変えない
-    let (init, _) = multi(Some("work"), ScriptedPrompt::terminal(&["2"], &[])).await;
-    assert_eq!(
-        init.run(&["task", "--profile", "work", "init", "--yes"])
-            .await
-            .unwrap(),
-        0
-    );
-    let config = init.store().load().unwrap();
-    assert_eq!(config.profiles["work"].tenant_id.as_deref(), Some(TENANT));
-    assert_eq!(config.tenant_id, None);
-    assert_eq!(
-        init.written().as_deref(),
-        Some("project: APP\nprofile: work\n")
-    );
-
-    // 範囲外・入力なしは保存しない
+    // 範囲外・入力なしは書かない
     for answers in [&["3"][..], &["acme"], &[]] {
         let (init, before) = multi(None, ScriptedPrompt::terminal(answers, &[])).await;
         let err = init.run(&["task", "init", "--yes"]).await.unwrap_err();
@@ -1176,7 +928,7 @@ async fn a_multi_tenant_token_asks_which_tenant_to_use() {
         assert_eq!(init.written(), None);
     }
 
-    // 端末でない: 今の文で止まる
+    // 端末でない: 明示を求めて止まる
     let (init, before) = multi(None, ScriptedPrompt::piped(None)).await;
     let err = init.run(&["task", "init", "--yes"]).await.unwrap_err();
     assert_eq!(err.exit_code, 2, "{}", err.message);
@@ -1188,29 +940,71 @@ async fn a_multi_tenant_token_asks_which_tenant_to_use() {
     assert_eq!(init.store().load().unwrap(), before);
     assert_eq!(init.written(), None);
 
-    // `TASK_PROFILE` で選んだ層と、env の組は、端末でも選ばせない
-    let (init, before) = multi(Some("work"), ScriptedPrompt::terminal(&["2"], &[])).await;
-    let init = init.env(&[("TASK_PROFILE", "work")]);
-    let err = init.run(&["task", "init", "--yes"]).await.unwrap_err();
-    assert_eq!(err.exit_code, 2, "{}", err.message);
-    assert!(init.prompt.asked().is_empty());
-    assert_eq!(init.store().load().unwrap(), before);
-
-    let (init, before) = multi(None, ScriptedPrompt::terminal(&["2"], &[])).await;
-    let uri = init.server.uri();
-    let init = init.env(&[("TASK_API_URL", &uri), ("TASK_TOKEN", "token-1")]);
-    let err = init.run(&["task", "init", "--yes"]).await.unwrap_err();
-    assert_eq!(err.exit_code, 2, "{}", err.message);
-    assert!(init.prompt.asked().is_empty());
-    assert_eq!(init.store().load().unwrap(), before);
-    assert_eq!(init.written(), None);
-
-    // `TASK_TENANT` の明示があれば聞かない
-    let (init, before) = multi(None, ScriptedPrompt::terminal(&["1"], &[])).await;
+    // `TASK_TENANT`・`--tenant`・ホストの default_tenant の明示があれば聞かない
+    let (init, _) = multi(None, ScriptedPrompt::terminal(&["1"], &[])).await;
     let init = init.env(&[("TASK_TENANT", TENANT)]);
     assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
     assert!(init.prompt.asked().is_empty());
+    assert_eq!(init.written(), Some(with_slug(&init)));
+
+    let (init, _) = multi(None, ScriptedPrompt::terminal(&["1"], &[])).await;
+    assert_eq!(
+        init.run(&["task", "init", "--yes", "--tenant", TENANT])
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(init.prompt.asked().is_empty());
+    assert_eq!(init.written(), Some(with_slug(&init)));
+
+    let (init, before) = multi(Some(TENANT), ScriptedPrompt::terminal(&["1"], &[])).await;
+    assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
+    assert!(init.prompt.asked().is_empty());
     assert_eq!(init.store().load().unwrap(), before);
+    assert_eq!(init.written(), Some(with_slug(&init)));
+}
+
+/// テナントの一覧が読めれば、`tenant` の行に slug をコメントで添える（値は UUID のまま）。
+#[tokio::test]
+async fn the_tenant_slug_is_written_as_a_comment() {
+    let init = Init::connected(Some(ORIGIN)).await;
+    mount_tenants(&init.server).await;
+    mount_projects(&init.server, "", TENANT, one_match()).await;
+
+    assert_eq!(init.run(&["task", "init", "--yes"]).await.unwrap(), 0);
+    let written = init.written().unwrap();
+    assert_eq!(
+        written,
+        body(&init.server.uri(), TENANT, Some("acme"), "APP")
+    );
+    // 書いたファイルを読むと、同じ行き先に戻る
+    let repo = task_cli::repo_config::parse(&init.file(), &written).unwrap();
+    assert_eq!(repo.api_url, Some(init.server.uri()));
+    assert_eq!(repo.tenant.as_deref(), Some(TENANT));
+    assert_eq!(repo.project.as_deref(), Some("APP"));
+}
+
+/// `--tenant` の slug は UUID に直して書く（slug の変更で壊れない）。
+#[tokio::test]
+async fn a_tenant_slug_flag_is_written_as_its_uuid() {
+    let init = Init::unconfigured(Some(ORIGIN)).await;
+    init.store()
+        .save(&logged_in(&init.server.uri(), "token-1", None))
+        .unwrap();
+    mount_me(&init.server, "", "token-1", multi_tenant_identity()).await;
+    mount_tenants(&init.server).await;
+    mount_projects(&init.server, "", TENANT, one_match()).await;
+
+    assert_eq!(
+        init.run(&["task", "init", "--tenant", "acme", "--project", "APP"])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        init.written(),
+        Some(body(&init.server.uri(), TENANT, Some("acme"), "APP"))
+    );
 }
 
 /// 実バイナリ。`--json` の標準出力は JSON 1 つで、案内（標準エラー）が混ざらない。
@@ -1219,7 +1013,9 @@ async fn json_output_is_a_single_document_on_stdout() {
     let server = MockServer::start().await;
     mount_me(&server, "", "token-1", token_identity_json()).await;
     mount_projects(&server, "", TENANT, one_match()).await;
+    mount_tenants(&server).await;
     let repo = git_repo(Some(ORIGIN));
+    let expected = body(&server.uri(), TENANT, Some("acme"), "APP");
 
     let uri = server.uri();
     let run = move |args: &'static [&'static str], cwd: PathBuf| {
@@ -1234,14 +1030,15 @@ async fn json_output_is_a_single_document_on_stdout() {
     let file = repo.path().join(FILE);
     let result: Value = serde_json::from_str(&stdout).expect("stdout is one JSON document");
     assert_eq!(result["created"], true);
+    assert_eq!(result["api_url"], server.uri());
+    assert_eq!(result["tenant"], TENANT);
     assert_eq!(result["project"], "APP");
-    assert_eq!(result["profile"], Value::Null);
     assert_eq!(
         std::fs::canonicalize(result["path"].as_str().unwrap()).unwrap(),
         std::fs::canonicalize(&file).unwrap()
     );
     assert!(stderr.contains("Token: review-bot"), "{stderr}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "project: APP\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
 
     // 2 回目は既存のファイルを示すだけ
     let (code, stdout, _) = run(&["--json", "init", "--yes"], repo.path().to_path_buf())

@@ -35,7 +35,7 @@ async fn issue_code(app: &TestApp, verifier: &str) -> String {
 
 /// 未認証のクライアントで交換する。レート制限が他のテストと混ざらないよう接続元を毎回変える。
 async fn exchange(app: &TestApp, code: &str, verifier: &str) -> reqwest::Response {
-    exchange_from(app, code, verifier, &Uuid::new_v4().to_string()).await
+    exchange_from(app, code, verifier, &crate::common::random_test_ip()).await
 }
 
 async fn exchange_from(
@@ -226,7 +226,7 @@ async fn expired_code_is_401() {
 #[tokio::test]
 async fn token_exchange_is_rate_limited() {
     let app = TestApp::new().await;
-    let ip = Uuid::new_v4().to_string();
+    let ip = crate::common::random_test_ip();
 
     for _ in 0..TOKEN_RATE_LIMIT {
         assert_eq!(

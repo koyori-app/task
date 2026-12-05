@@ -215,6 +215,82 @@ async fn oauth_disconnect_removes_connection() {
     app.cleanup_user(user.id).await;
 }
 
+/// TOTP の有効な利用者が連携を足しても、完全認証のセッションは半認証に落ちない。
+#[tokio::test]
+async fn linking_keeps_a_totp_user_fully_authenticated() {
+    let mut app = TestApp::new().await;
+    let unique = uuid::Uuid::new_v4();
+    let user = app.insert_oauth_user(None).await;
+    let enabled = app.enable_2fa(&user).await;
+    app.login_half_authed(&user).await;
+    let verify = app
+        .post_json_with_session(
+            "/v1/auth/2fa/verify",
+            serde_json::json!({ "recovery_code": enabled.recovery_codes[0] }),
+        )
+        .await;
+    assert_eq!(verify.status(), StatusCode::NO_CONTENT);
+
+    app.set_mock_user(MockGitLabUser {
+        id: 200_101,
+        username: format!("linked_totp_{unique}"),
+        email: Some(format!("linked-totp-{unique}@example.com")),
+    });
+    let callback = app.follow_oauth_start(app.oauth_start(true).await).await;
+    assert!(is_redirect(callback.status()), "oauth callback redirect");
+    let location = callback
+        .headers()
+        .get("location")
+        .expect("redirect location")
+        .to_str()
+        .expect("location str");
+    assert!(
+        location.contains("/settings") && !location.contains("/auth/2fa"),
+        "連携の後は redirect_after へ戻る: {location}"
+    );
+    assert_eq!(app.get_me().await.status(), StatusCode::OK);
+    assert_eq!(app.count_connections_for_user(user.id).await, 1);
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 連携を始めた後に同じ cookie で入り直して半認証になったら、コールバックは連携を足さない。
+#[tokio::test]
+async fn link_callback_rejects_a_half_authed_session() {
+    let mut app = TestApp::new().await;
+    let unique = uuid::Uuid::new_v4();
+    let user = app.insert_oauth_user(None).await;
+    let enabled = app.enable_2fa(&user).await;
+    app.login_half_authed(&user).await;
+    let verify = app
+        .post_json_with_session(
+            "/v1/auth/2fa/verify",
+            serde_json::json!({ "recovery_code": enabled.recovery_codes[0] }),
+        )
+        .await;
+    assert_eq!(verify.status(), StatusCode::NO_CONTENT);
+
+    app.set_mock_user(MockGitLabUser {
+        id: 200_102,
+        username: format!("linked_half_{unique}"),
+        email: Some(format!("linked-half-{unique}@example.com")),
+    });
+    let start = app.oauth_start(true).await;
+    app.login_half_authed(&user).await;
+    let callback = app.follow_oauth_start(start).await;
+    assert_eq!(callback.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        callback
+            .text()
+            .await
+            .unwrap_or_default()
+            .contains("invalid-oauth-state")
+    );
+    assert_eq!(app.count_connections_for_user(user.id).await, 0);
+
+    app.cleanup_user(user.id).await;
+}
+
 #[tokio::test]
 async fn oauth_disconnect_not_found_for_unlinked_user() {
     let mut app = TestApp::new().await;
@@ -572,7 +648,7 @@ async fn oauth_provider_error_uses_error_redirect_after() {
 #[tokio::test]
 async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
     for (provider_user_id, project_only) in [(100_007, false), (100_008, true)] {
-        let app = TestApp::new().await;
+        let mut app = TestApp::new().await;
         let unique = uuid::Uuid::new_v4();
         app.set_mock_user(MockGitLabUser {
             id: provider_user_id,
@@ -656,7 +732,9 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
             .expect("insert tenant member");
         }
 
-        // 2 回目のコールバックは 2FA 設定へ飛ばされ、本認証セッションにならない
+        // 2 回目のコールバックは 2FA 設定へ飛ばされ、本認証セッションにならない。
+        // ログイン中に始めると連携の追加になるので、セッションを捨ててログインし直す
+        app.reset_session_client();
         let callback = app.follow_oauth_start(app.oauth_start(false).await).await;
         assert!(is_redirect(callback.status()), "oauth callback redirect");
         let location = callback

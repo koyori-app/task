@@ -1064,7 +1064,7 @@ async fn device_token_cannot_consent() {
         .to_string();
     let res = Client::new()
         .post(format!("{}/v1/desktop/auth/token", app.base_url()))
-        .header("x-forwarded-for", Uuid::new_v4().to_string())
+        .header("x-forwarded-for", crate::common::random_test_ip())
         .json(&json!({ "code": code, "code_verifier": VERIFIER }))
         .send()
         .await

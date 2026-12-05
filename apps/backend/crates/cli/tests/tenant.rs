@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use serde_json::json;
 use std::path::Path;
-use task_cli::config::{ConfigStore, TaskConfig};
+use task_cli::config::ConfigStore;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -119,18 +119,16 @@ async fn list_projects_with_the_env_pair(home: &Path, tenant_env: Option<&'stati
     server.verify().await;
 }
 
-/// URL とトークンが両方 env にあれば、config の tenant_id も見ずにトークンから引く。
-/// env のトークンは別テナントのことが多く、config の tenant_id を残すと毎回 403 になる。
+/// 別のホストの default_tenant は使わない。env の URL の登録に無ければトークンから引く。
 #[tokio::test]
-async fn the_env_url_and_token_ignore_the_config_tenant_and_resolve_it_from_the_token() {
+async fn the_env_url_does_not_take_the_default_tenant_of_another_host() {
     let home = tempfile::tempdir().unwrap();
     ConfigStore::from_home(home.path())
-        .save(&TaskConfig {
-            api_url: Some("http://127.0.0.1:9".into()),
-            token: Some("file-token".into()),
-            tenant_id: Some("88888888-8888-4888-8888-888888888888".into()),
-            ..Default::default()
-        })
+        .save(&logged_in(
+            "http://127.0.0.1:9",
+            "file-token",
+            Some("88888888-8888-4888-8888-888888888888"),
+        ))
         .unwrap();
 
     list_projects_with_the_env_pair(home.path(), None).await;
@@ -144,16 +142,38 @@ async fn an_empty_task_tenant_is_resolved_from_the_token() {
     list_projects_with_the_env_pair(home.path(), Some("")).await;
 }
 
-/// 両方が env にあれば config は読まないので、壊れていても接続できる。
+/// 旧形式の設定は、env で URL とトークンを渡していても読まずに止める（要求は送らない）。
 #[tokio::test]
-async fn the_env_url_and_token_connect_even_when_the_config_is_broken() {
+async fn an_old_format_config_stops_even_with_the_env_url_and_token() {
+    let server = MockServer::start().await;
     let home = tempfile::tempdir().unwrap();
     let store = ConfigStore::from_home(home.path());
     std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-    std::fs::write(store.path(), "tenant_id: [invalid-type]\n").unwrap();
-    assert!(store.load().is_err(), "the config must fail to parse");
+    std::fs::write(store.path(), "api_url: https://old.invalid\ntoken: t\n").unwrap();
 
-    list_projects_with_the_env_pair(home.path(), None).await;
+    let uri = server.uri();
+    let context = task_cli::Context::new(store, move |key| match key {
+        "TASK_API_URL" => Some(uri.clone()),
+        "TASK_TOKEN" => Some("env-token".into()),
+        _ => None,
+    });
+    let err = task_cli::run(parse(&["task", "projects", "list"]), &context)
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code, 2);
+    assert!(
+        err.message.contains("uses the old format"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message
+            .contains("task auth login --api-url https://old.invalid"),
+        "{}",
+        err.message
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 const OTHER_TENANT: &str = "88888888-8888-4888-8888-888888888888";
@@ -391,15 +411,23 @@ async fn a_forbidden_response_names_the_explicit_tenant_to_remove() {
     let cases: [(Harness, &str); 2] = [
         (
             harness_with(Some(TENANT), &[]).await,
-            "tenant_id is set in config; if the token cannot be used in that tenant, run `task config unset tenant_id`",
+            "; if the token cannot be used in that tenant, run `task config unset default_tenant`",
         ),
         // env は config に勝つので、両方あれば env の解除を案内する
         (
             harness_with(Some(TENANT), &[("TASK_TENANT", TENANT)]).await,
-            "tenant_id is set by TASK_TENANT; if the token cannot be used in that tenant, unset it",
+            "The tenant was chosen by TASK_TENANT; if the token cannot be used in that tenant, unset TASK_TENANT",
         ),
     ];
     for (harness, hint) in cases {
+        let hint = if hint.starts_with(';') {
+            format!(
+                "The tenant was chosen by {}{hint}",
+                harness.store().path().display()
+            )
+        } else {
+            hint.to_string()
+        };
         mount_projects(&harness, ResponseTemplate::new(403)).await;
 
         let err = harness
@@ -484,30 +512,20 @@ async fn local_commands_work_without_any_connection_settings() {
 
     for args in [
         &["task", "config", "list"][..],
-        &["task", "config", "set", "tenant_id", TENANT],
-        &["task", "config", "get", "tenant_id"],
-        &["task", "config", "unset", "tenant_id"],
-        &["task", "auth", "token", "token-1"],
+        &["task", "config", "get", "default_host"],
+        &[
+            "task",
+            "config",
+            "set",
+            "default_host",
+            "http://127.0.0.1:9",
+            "--no-verify",
+        ],
+        &["task", "config", "set", "default_tenant", TENANT],
+        &["task", "config", "get", "default_tenant"],
+        &["task", "config", "unset", "default_tenant"],
         &["task", "auth", "logout"],
-        &[
-            "task",
-            "config",
-            "set",
-            "--profile",
-            "work",
-            "api_url",
-            "http://127.0.0.1:9",
-            "--no-verify",
-        ],
-        &[
-            "task",
-            "config",
-            "set",
-            "api_url",
-            "http://127.0.0.1:9",
-            "--no-verify",
-        ],
-        &["task", "config", "get", "--profile", "work", "api_url"],
+        &["task", "config", "unset", "default_host"],
     ] {
         let code = task_cli::run(parse(args), &context).await.unwrap();
         assert_eq!(code, 0, "{args:?}");
@@ -573,7 +591,7 @@ async fn a_tenant_name_without_the_tenant_scope_points_at_the_uuid() {
     assert!(err.message.contains("read:tenant"), "{}", err.message);
     assert!(err.message.contains("UUID"), "{}", err.message);
     assert!(
-        !err.message.contains("tenant_id is set by"),
+        !err.message.contains("The tenant was chosen by"),
         "{}",
         err.message
     );

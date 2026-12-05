@@ -177,7 +177,7 @@ stateDiagram-v2
 
 AI レビュワーの主経路は JSON 一括投入である。CLI（`apps/backend/crates/cli`）は Rust の単一バイナリで、実行にランタイムの用意が要らない。CI では置くだけで使える。`v*` タグの push で GitHub Release に添付され、導入手順は `apps/backend/crates/cli/README.md` にある。投入 JSON の検証と絞り込みの綴りは backend の型（`payload` / `entity` / `common::validation`）をそのまま使う。
 
-`--project` を省くと、リポジトリの根の `.koyori-task.yaml` に書いた `project` を使う（探し方と制約は `apps/backend/crates/cli/README.md` にある）。
+`--project` を省くと、リポジトリの根の `.koyori-task.yaml` に書いた `project` を使う。接続先の `api_url` とテナントの `tenant` も同じファイルから取り、トークンはホームの設定に `api_url` ごとに保存する（探し方と制約は `apps/backend/crates/cli/README.md` にある）。
 
 ```bash
 # レビュー 1 ラウンド分を一括起票（ファイル or `-` で標準入力）
@@ -368,7 +368,7 @@ PR 単位の読み取りの規則は次のとおりである。
 - `tenant_id` と `project_id` は UUID で指定する。アクセスできない UUID や存在しない UUID を指定すると空の一覧が返る
 - `state` はカンマ区切りの PR 状態、`unresolved` は未解決の指摘の有無、`author` は PR 作成者のハンドルで絞る。作成者は前後の空白を除き、ASCII の大文字小文字を区別しない
 - 最新レビュー日時の降順（日時なしは末尾）、テナントの表示 ID とプロジェクトキーの昇順、PR 番号の降順に並べる。`offset` の既定は 0、`limit` の既定は 50 で、1〜200 に丸める
-- CLI は `task review pull-requests`、MCP は `list_reviewed_pull_requests` を使う。テナントやプロジェクトを省略すると、トークンで読める範囲を横断する
+- CLI は `task review pull-requests`、MCP は `list_reviewed_pull_requests` を使う。テナントやプロジェクトを省略すると、トークンで読める範囲を横断する。CLI はテナントの絞り込みに `--tenant` だけを使い、`TASK_TENANT` と `.koyori-task.yaml` の `tenant` は使わない
 
 起票と遷移の規則は次のとおりである。
 
@@ -599,3 +599,4 @@ PR の一覧と PR の詳細の 2 画面である。
 | 2026-11-22 | 取り下げの理由は画面で必須にし、繰り延べの理由は任意にする。API の `note` は任意のまま変えない | 取り下げは指摘を対応しないと決める操作で、理由が無いと後から判断を追えない。CLI と MCP は今も理由なしで遷移を送れる |
 | 2026-11-22 | PR 一覧の行に `unresolved_fixed`・`repository`・`host`・`html_url` を足す | 一覧の High・Medium / Low・Nit / 承認待ちの 3 列を同じ数え方にするには、全重大度の fixed の数が要る。ホストのロゴと PR・コミットへのリンクは PR 行のホストから決める |
 | 2026-11-22 | 指摘を出した人が、`open` の間だけ内容（題・本文・位置）を直せるようにする（TASK-577）。重大度は直せない（送れば 400）。口は状態遷移の PATCH と分けて `…/review-findings/{id}/content` に置き、変わった欄ごとの前後を `review_finding_edits` に残す。応答には `edited_at` を足し、画面は「編集済み」の印だけを出す | 出した後に誤りに気づいても、取り下げて出し直すしかなかった。状態遷移の PATCH は `state` が必須で、主体の規則（`write:review` を持つ誰でも、一部はレビュー側）も直しの主体（その指摘のラウンドの作成者）と違うので、混ぜると要求の型と権限の規則がどちらも濁る。履歴を遷移の表に混ぜると、`from_state` が NULL の行を起票と読む規則が崩れる。`open` に限るのは、着手や修正の宣言の後に中身が変わると記録が食い違うため。重大度を外すのは、マージ可否を決める重さを出し直しの記録を経ずに動かせないようにするため |
+| 2026-12-03 | CLI の接続設定からプロファイルを廃止し、行き先（`api_url`・`tenant`・`project`）は `.koyori-task.yaml`、資格情報はホームの `hosts.<api_url>.token` に分ける（TASK-640）。保存したトークンは保存したときの `api_url` にしか送らない | プロファイルは接続先とトークンを組で選ぶ仕組みで、リポジトリごとの行き先とトークンの置き場が混ざり、新しいメンバーの初期設定と CI の設定が分かりにくかった。リポジトリに行き先だけを書けば `task auth login` 1 回で使い始められ、別のホストを指すリポジトリでも手元のトークンは送られない |

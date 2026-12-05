@@ -45,15 +45,16 @@ pub fn display_url(input: &str) -> String {
     }
 }
 
-/// 確かめる候補。入力そのまま、入力 + `/api` の順。入力が既に `/api` で終わるなら 1 つだけ。
+/// `api_url` を比べられる形にする。
 ///
-/// 前後の空白と末尾の `/` は落とす。`http` / `https` の URL として読めない入力と、
+/// スキームとホストは小文字、既定のポート（http:80 / https:443）は落とす（ここまでは `Url` が行う）。
+/// 前後の空白と末尾の `/` も落とす。`http` / `https` の URL として読めない入力と、
 /// query・fragment の付いた入力は終了コード 2。
 ///
 /// ユーザー名やパスワードの付いた URL（`https://user:pass@host`）も終了コード 2。reqwest は
 /// URL の userinfo を `Authorization: Basic` にして送るので、通すと認証なしの確認にならない。
 /// `@` を含む入力は、エラーの文にも出さない。
-pub fn candidates(input: &str) -> Result<Vec<String>> {
+pub fn normalize_api_url(input: &str) -> Result<String> {
     let invalid = || {
         if input.contains('@') {
             CliError::validation("Invalid api_url: expected an http(s) URL")
@@ -61,8 +62,7 @@ pub fn candidates(input: &str) -> Result<Vec<String>> {
             CliError::validation(format!("Invalid api_url {input}: expected an http(s) URL"))
         }
     };
-    let trimmed = input.trim().trim_end_matches('/');
-    let url = Url::parse(trimmed).map_err(|_| invalid())?;
+    let url = Url::parse(input.trim()).map_err(|_| invalid())?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(CliError::validation(
             "Invalid api_url: a URL with a username or password is not supported",
@@ -75,13 +75,21 @@ pub fn candidates(input: &str) -> Result<Vec<String>> {
     {
         return Err(invalid());
     }
-    let mut candidates = vec![trimmed.to_string()];
-    let ends_with_api = url
-        .path_segments()
-        .and_then(|mut segments| segments.next_back())
-        == Some("api");
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// 確かめる候補。入力そのまま、入力 + `/api` の順。入力が既に `/api` で終わるなら 1 つだけ。
+/// どちらも `normalize_api_url` の形で、検証もそこで行う。
+pub fn candidates(input: &str) -> Result<Vec<String>> {
+    let normalized = normalize_api_url(input)?;
+    let mut candidates = vec![normalized.clone()];
+    // `https://api` のようなホスト名で取り違えないよう、パスの最後の要素で見る
+    let ends_with_api = Url::parse(&normalized)
+        .ok()
+        .and_then(|url| url.path_segments()?.next_back().map(|last| last == "api"))
+        == Some(true);
     if !ends_with_api {
-        candidates.push(format!("{trimmed}/api"));
+        candidates.push(format!("{normalized}/api"));
     }
     Ok(candidates)
 }
@@ -211,7 +219,27 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_the_case_the_default_port_and_the_trailing_slash() {
+        for (input, expected) in [
+            (
+                "HTTPS://Task.Example.COM:443/api/",
+                "https://task.example.com/api",
+            ),
+            ("http://h:80", "http://h"),
+            ("http://h:8080/", "http://h:8080"),
+            ("https://h:80/api", "https://h:80/api"),
+            ("  https://h//  ", "https://h"),
+        ] {
+            assert_eq!(normalize_api_url(input).unwrap(), expected, "{input:?}");
+        }
+    }
+
+    #[test]
     fn an_input_that_already_ends_with_api_is_the_only_candidate() {
+        assert_eq!(
+            candidates("https://api").unwrap(),
+            ["https://api", "https://api/api"]
+        );
         assert_eq!(candidates("https://h/api").unwrap(), ["https://h/api"]);
         assert_eq!(candidates("https://h/api/").unwrap(), ["https://h/api"]);
         assert_eq!(

@@ -1,14 +1,14 @@
 //! Drive folder CRUD, sharing, and public link handlers.
 
-use super::client_key;
 use crate::AppState;
+use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::openapi::{DriveFolderErrors, PublicShareErrors};
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
 };
 use axum_valid::Valid;
 use chrono::Utc;
@@ -595,9 +595,10 @@ pub async fn delete_share(
 pub async fn get_public_share_folder(
     State(state): State<AppState>,
     Path(token): Path<String>,
-    headers: HeaderMap,
+    client_ip: ClientIp,
 ) -> Result<Json<PublicFolderResponse>, AppError> {
-    try_acquire_public_share_request(&state.redis_client, &client_key(&headers), &token).await?;
+    try_acquire_public_share_request(&state.redis_client, &client_ip.rate_limit_key(), &token)
+        .await?;
     let share = load_active_share_by_token(&state, &token).await?;
     let folder = drive_folders::Entity::find_by_id(share.folder_id)
         .one(&state.db)
@@ -632,9 +633,10 @@ pub async fn get_public_share_folder(
 pub async fn list_public_share_files(
     State(state): State<AppState>,
     Path(token): Path<String>,
-    headers: HeaderMap,
+    client_ip: ClientIp,
 ) -> Result<Json<Vec<DriveFileResponse>>, AppError> {
-    try_acquire_public_share_request(&state.redis_client, &client_key(&headers), &token).await?;
+    try_acquire_public_share_request(&state.redis_client, &client_ip.rate_limit_key(), &token)
+        .await?;
     let share = load_active_share_by_token(&state, &token).await?;
     let files = drive_files::Entity::find()
         .filter(drive_files::Column::FolderId.eq(share.folder_id))

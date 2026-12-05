@@ -156,6 +156,16 @@ describe('SignInForm', () => {
     );
   });
 
+  it('429 では試行回数の上限を伝え、パスワードの誤りとは言わない', async () => {
+    stubLogin(429, { message: 'too-many-requests' });
+    await mountAndSubmit();
+
+    expect(document.body.textContent).toContain('試行回数が上限に達しました。');
+    expect(document.body.textContent).not.toContain(
+      'メールアドレスまたはパスワードが正しくありません。',
+    );
+  });
+
   it('401 ではエラーメッセージを表示する', async () => {
     stubLogin(401, { message: 'invalid-credentials' });
     await mountAndSubmit();

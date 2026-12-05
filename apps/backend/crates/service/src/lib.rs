@@ -31,6 +31,7 @@ pub mod oauth;
 pub mod oauth_server;
 pub mod passkey_challenges;
 pub mod passkeys;
+pub mod password_attempts;
 pub mod password_reset;
 pub mod password_reset_delivery;
 pub mod password_reset_email_delivery;

@@ -568,6 +568,14 @@ fn pin_test_endpoints(settings: &mut settings::Settings, endpoints: &TestEndpoin
     settings.redis_url = endpoints.redis_url.clone();
     // MCP の OAuth で受けるクライアントも、環境や `.env` の値に左右させない
     settings.oauth_allowed_client_ids = TEST_OAUTH_CLIENT.to_string();
+    // 本番の compose と同じく、手前のプロキシ 1 段を信用する（試験は X-Forwarded-For で接続元を分ける）
+    settings.trusted_proxy_hops = 1;
+}
+
+/// 試験ごとに別の接続元にするための IP（`10.x.y.z`）。
+pub fn random_test_ip() -> String {
+    let [a, b, c, ..] = Uuid::new_v4().into_bytes();
+    format!("10.{a}.{b}.{c}")
 }
 
 /// 試験用の OAuth のクライアント（`client_id`）。既定の許可リストはこの 1 件。
@@ -1015,6 +1023,17 @@ impl TestApp {
         Self::build(settings).await
     }
 
+    /// 信用するプロキシの段数（`TRUSTED_PROXY_HOPS`）を差し替えて起こす。
+    pub async fn new_with_trusted_proxy_hops(hops: u8) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.trusted_proxy_hops = hops;
+        Self::build(settings).await
+    }
+
     /// 再認証の有効期間（秒）を縮めて起こす。期限切れを短い待ちで試すため。
     pub async fn new_with_reauth_window(secs: u64) -> Self {
         init_tracing();
@@ -1254,9 +1273,12 @@ impl TestApp {
 
         let app_router = router.clone();
         tokio::spawn(async move {
-            axum::serve(listener, app_router)
-                .await
-                .expect("serve test app");
+            axum::serve(
+                listener,
+                app_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("serve test app");
         });
 
         let client = Client::builder()

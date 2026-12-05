@@ -376,13 +376,16 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     info!("Listening on http://{addr}");
     info!("Apalis board: http://{addr}/");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal_inner().await;
-            let _ = shutdown_tx.send(true);
-            info!("shutting down HTTP server; Apalis workers finishing in-flight jobs");
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal_inner().await;
+        let _ = shutdown_tx.send(true);
+        info!("shutting down HTTP server; Apalis workers finishing in-flight jobs");
+    })
+    .await?;
 
     for handle in [
         email_worker,

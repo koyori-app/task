@@ -24,6 +24,7 @@ use entity::{passkeys as passkey_entity, users};
 use payload::passkeys::*;
 use service::auth::AuthError;
 use service::email::normalize_email;
+use service::login_session::establish_full_session;
 use service::passkey_challenges;
 use service::passkeys::{
     MAX_PASSKEYS_PER_USER, client_data_is_same_origin, count_user_passkeys, credential_id_len_ok,
@@ -406,9 +407,7 @@ pub async fn authentication_finish(
 
         update_passkey_after_authentication(&state.db, stored, &mut passkey, &auth_result).await?;
 
-        session.renew();
-        session.set("issued_at_ms", Utc::now().timestamp_millis());
-        session.set("user_id", user.id);
+        establish_full_session(&session, user.id);
         mark_reauthed(&session);
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -439,9 +438,7 @@ pub async fn authentication_finish(
 
     finish_passkey_authentication(&state, &credential, auth_state, stored).await?;
 
-    session.renew();
-    session.set("issued_at_ms", Utc::now().timestamp_millis());
-    session.set("user_id", user.id);
+    establish_full_session(&session, user.id);
     mark_reauthed(&session);
     Ok(StatusCode::NO_CONTENT)
 }

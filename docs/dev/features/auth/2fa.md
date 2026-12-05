@@ -48,6 +48,8 @@ sequenceDiagram
 
 - TOTP が有効な利用者が呼ぶと `409`（`2fa-already-enabled`）を返す
 - `setup` を呼ばずに `verify-setup` を呼ぶと `400`（`2fa-not-enabled`）を返す
+- `setup` は未検証の秘密だけを 1 文で置き換える。同時に走った `verify-setup` が先に検証済みにしていれば、行を消さずに `409`（`2fa-already-enabled`）を返す
+- `verify-setup` は、読んだ秘密のままの未検証の行だけを検証済みにする。検証の間に `setup` が秘密を入れ替えたか、同時の `verify-setup` が先に通っていれば `401`（`invalid-2fa-code`）を返し、`totp_enabled` を立てない
 - `verify-setup` が成功すると、セッションの `half_authed` を `false` にしてセッション ID を更新する
 - `otpauth` URI は `otpauth://totp/TaskApp:user%40example.com?secret=BASE32SECRET&issuer=TaskApp` の形で、issuer は `TOTP_ISSUER` の値である
 
@@ -80,9 +82,9 @@ sequenceDiagram
 
 `POST /v1/auth/login` の `200` の応答の 2 つの値は別々の条件を表す。`requires_2fa` は TOTP が有効であること、`requires_2fa_setup` は TOTP が未設定で、関わるテナントのいずれかが 2FA を強制していることを表す。
 
-`oauth_callback` は利用者を解決したあとに `establish_login_session` を呼ぶ。TOTP が有効な利用者も、テナントの強制で TOTP の設定が要る利用者も半認証になる。JSON は返さず、半認証なら `{フロントの URL}/auth/2fa?redirect_after=...` へリダイレクトする。
+`oauth_callback` は利用者を解決したあとに `establish_login_session` を呼ぶ。TOTP が有効な利用者も、テナントの強制で TOTP の設定が要る利用者も半認証になる。JSON は返さず、半認証なら `{フロントの URL}/auth/2fa?redirect_after=...` へリダイレクトする。連携の追加のコールバックはこの関数を呼ばず、セッションを作り直さない（[OAuth 認証](/dev/features/auth/oauth)）。
 
-セッションの状態遷移は次のとおりである。パスキーのログインは半認証を経ない。
+セッションの状態遷移は次のとおりである。パスキーのログインは半認証を経ない。半認証の cookie のままパスキーでログインしても、`half_authed=false` を書いて完全認証にする。
 
 ```mermaid
 stateDiagram-v2
@@ -98,7 +100,7 @@ stateDiagram-v2
     half --> full: 2fa/totp/verify-setup に成功
 ```
 
-`POST /v1/auth/logout` は `AuthUser` を使うので、半認証のセッションでは `403` になる。
+`POST /v1/auth/logout` は `LoggedInUser` を使うので、半認証のセッションも終えられる。Bearer は `403` になる。
 
 ### TOTP の検証
 
@@ -258,7 +260,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 | `AuthUser` | セッション / PAT / Device Token | セッションで `true` なら `403` | 通常の保護済み API |
 | `OptionalAuthUser` | `AuthUser` と同じ | `true` のセッションは未認証として扱う | コンテンツ配信・OAuth 開始 |
 | `HalfAuthedUser` | セッションのみ | `true` を必須とする。`false` と Bearer は `403` | `POST /v1/auth/2fa/verify` |
-| `LoggedInUser` | セッションのみ | 問わない | `setup` / `verify-setup` |
+| `LoggedInUser` | セッションのみ | 問わない | `setup` / `verify-setup` / `logout` |
 | `CurrentUser` | セッションのみ | `true` なら `403` | アカウント API |
 | `AdminUser` | セッションのみ | `true` なら `403` | `/v1/admin/**` |
 
@@ -287,7 +289,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 
 ロックアウト（`429`）は案内を出して送信を止める。期限切れ（`invalid-2fa-code` 以外の `401`）は再サインインを案内する。
 
-キャンセルはサインイン画面へ戻すだけである。`POST /v1/auth/logout` は半認証のセッションを `403` で拒むので、サーバー側のセッションは残り、次のサインインで置き換わる。
+キャンセルは `POST /v1/auth/logout` で半認証のセッションを終えてから、サインイン画面へ戻す。ログアウトに失敗しても戻す。キャンセルはリカバリーコードの表示中（完全認証の後）には出さない。コードの送信からその後の遷移までの間はキャンセルを受け付けず、キャンセルのログアウト中はコードを送らない。期限切れの画面の「サインインへ」はログアウトせずに戻す（別のタブで入り直したセッションを消さないため）。
 
 ログイン済みの利用者が自分の 2 段階認証を有効化・無効化し、リカバリーコードを再生成する操作は、アカウント設定の[セキュリティ](/dev/features/account-settings#セキュリティ)の画面にある。上の入力とセットアップの部品を埋め込んで使う。
 
@@ -320,3 +322,6 @@ OAuth を起点に `verify` まで通す統合テストも無い。
 | 2026-11-04 | パスキーのログインには TOTP を要求しない | パスキーは利用者の検証（生体または端末の PIN）を必須にして認証するので、それ自体を多要素認証として扱う |
 | 2026-11-04 | テナントの所属判定は登録済みのパスキーも 2FA を満たす扱いにする | パスキー自体が多要素認証である |
 | 2026-11-04 | 画面のキャンセルはサインインへ戻すだけにし、サーバー側の半認証セッションを消さない | `POST /v1/auth/logout` が半認証のセッションを `403` で拒むので、画面から消せない。次のサインインで置き換わる |
+| 2026-12-03 | `POST /v1/auth/logout` は半認証のセッションも受け、画面のキャンセルで呼ぶ（2026-11-04 のキャンセルの決定を改める） | 半認証のセッションを残したまま画面を離れると、同じ cookie で次に入るまでサーバーに残る |
+| 2026-12-03 | `setup` は検証済みの行を消さず、`verify-setup` は読んだ秘密のままの行だけを検証済みにする | 同時に走ると、利用者が読み込んでいない秘密で 2FA が有効になるか、`totp_enabled` のまま検証済みの行が無くなり 2FA が外れる |
+| 2026-12-03 | パスキーのログインは `half_authed=false` を必ず書く | セッション ID の更新はデータを引き継ぐので、前のログインの半認証が残る |
