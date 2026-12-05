@@ -313,6 +313,39 @@ pub async fn notifiable_user_ids<C: ConnectionTrait>(
     Ok(ids)
 }
 
+/// 1 人が [`notifiable_user_ids`] に入るか（TASK-649）。全員の集合を作らず、
+/// 取得済みのプロジェクト・テナントと EXISTS 1 往復で決める。
+///
+/// テナントオーナーは常に可。個人プロジェクトで明示メンバーが誰もいなければ本人（`personal_owner_id`）だけ。
+/// それ以外はテナントに在籍し、[`crate::access::tenant_member_can_enter`] を満たす人。
+pub async fn is_notifiable_user<C: ConnectionTrait>(
+    db: &C,
+    project: &projects::Model,
+    tenant: &tenants::Model,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
+    if tenant.owner_id == user_id {
+        return Ok(true);
+    }
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT EXISTS (SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2) AS member,
+                    EXISTS (SELECT 1 FROM project_members WHERE project_id = $3 AND user_id = $2) AS listed,
+                    EXISTS (SELECT 1 FROM project_members WHERE project_id = $3) AS any_listed",
+            [tenant.id.into(), user_id.into(), project.id.into()],
+        ))
+        .await?
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("notifiable check returned no row")))?;
+    let member: bool = row.try_get("", "member")?;
+    let listed: bool = row.try_get("", "listed")?;
+    let any_listed: bool = row.try_get("", "any_listed")?;
+    if project.is_personal && !any_listed {
+        return Ok(project.personal_owner_id == Some(user_id));
+    }
+    Ok(member && crate::access::tenant_member_can_enter(project, user_id, listed))
+}
+
 pub async fn notify_watchers<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
