@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
-import { createPinia, setActivePinia } from 'pinia';
-import { h } from 'vue';
+import { QueryClient, VueQueryPlugin, type VueQueryPluginOptions } from '@tanstack/vue-query';
+import { createPinia, getActivePinia, setActivePinia } from 'pinia';
+import { h, type Plugin } from 'vue';
 import { apiClient } from '@/lib/api';
 import CreateTenantDialog from '../CreateTenantDialog.vue';
 
@@ -41,6 +42,11 @@ function submit() {
     .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
 }
 
+const plugins = (): [Plugin, [Plugin, VueQueryPluginOptions]] => [
+  getActivePinia()!,
+  [VueQueryPlugin, { queryClient: new QueryClient() }],
+];
+
 function mountDialog() {
   let wrapper: VueWrapper;
   wrapper = mount(CreateTenantDialog, {
@@ -49,6 +55,7 @@ function mountDialog() {
       'onUpdate:open': (open: boolean) => wrapper.setProps({ open }),
     },
     attachTo: document.body,
+    global: { plugins: plugins() },
   });
   return wrapper;
 }
@@ -60,7 +67,7 @@ async function mountBehindRailInstance() {
     {
       render: () => [h(CreateTenantDialog, { open: false }), h(CreateTenantDialog, { open: true })],
     },
-    { attachTo: document.body },
+    { attachTo: document.body, global: { plugins: plugins() } },
   );
   await flushPromises();
   return document.querySelectorAll('dialog')[1];

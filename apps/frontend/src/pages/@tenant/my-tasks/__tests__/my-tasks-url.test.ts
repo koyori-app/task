@@ -17,7 +17,10 @@ vi.mock('vike/client/router', () => ({ navigate }));
 vi.mock('vike-vue/usePageContext', () => ({ usePageContext: () => pageContext.value }));
 // useResolvedTenantId は本物を使う。テナント一覧が届くまで tenantId は null で、届いて ID になる
 // （再読み込み・共有リンクで開いたときと同じ順）
-vi.mock('@/lib/api-vue-query', () => ({ fetchClient: { GET } }));
+vi.mock('@/lib/api-vue-query', async () => ({
+  fetchClient: { GET },
+  ...(await import('@/composables/__tests__/tenants-query-mock')).tenantsQueryMock(GET),
+}));
 
 import Page from '../+Page.vue';
 

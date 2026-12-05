@@ -329,6 +329,13 @@ export function useCreateDesktopAuthCodeMutation() {
   return apiClient.useMutation('post', '/v1/desktop/auth/codes');
 }
 
+/** テナント一覧の取得の定義。store・URL の解決・画面がこの 1 つを共有する（TASK-653） */
+export const tenantsQueryOptions = () =>
+  apiClient.queryOptions('get', '/v1/tenants', undefined, {
+    staleTime: AUTH_ME_STALE_TIME_MS,
+    retry: false,
+  });
+
 export function useTenantsQuery(options?: { enabled?: MaybeRefOrGetter<boolean> }) {
   return apiClient.useQuery('get', '/v1/tenants', undefined, {
     staleTime: AUTH_ME_STALE_TIME_MS,

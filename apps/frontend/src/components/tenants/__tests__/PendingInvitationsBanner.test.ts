@@ -47,16 +47,19 @@ async function renderBanner(list: unknown = page(), respond?: () => Response | P
   });
   vi.stubGlobal('fetch', request);
   const pinia = createPinia();
-  const loadTenants = vi.spyOn(useTenantStore(pinia), 'loadTenants').mockResolvedValue(undefined);
   const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: 0 } } });
   const wrapper = mount(PendingInvitationsBanner, {
     attachTo: document.body,
     global: { plugins: [pinia, [VueQueryPlugin, { queryClient }]] },
   });
+  // store は QueryClient を読むので、アプリに入った後のものを差し替える
+  const refreshTenants = vi
+    .spyOn(useTenantStore(pinia), 'refreshTenants')
+    .mockResolvedValue(undefined);
   await flushPromises();
   return {
     wrapper,
-    loadTenants,
+    refreshTenants,
     queryClient,
     request,
     setList: (value: unknown) => {
@@ -172,7 +175,7 @@ describe('PendingInvitationsBanner', () => {
     [409, '既にこのテナントのメンバーです。'],
     [410, '招待の期限が切れています。'],
   ])('承諾が %s なら一覧を更新し、理由は閉じるまで残す', async (status, message) => {
-    const { wrapper, button, setList, loadTenants, request } = await renderBanner(page(), () =>
+    const { wrapper, button, setList, refreshTenants, request } = await renderBanner(page(), () =>
       json({}, status),
     );
     setList(page([]));
@@ -182,7 +185,7 @@ describe('PendingInvitationsBanner', () => {
     expect(wrapper.find('li').exists()).toBe(false);
     const alert = wrapper.get('[role="alert"]');
     expect(alert.text()).toContain(message);
-    expect(loadTenants).toHaveBeenCalledTimes(status === 409 ? 1 : 0);
+    expect(refreshTenants).toHaveBeenCalledTimes(status === 409 ? 1 : 0);
     await wrapper.get('button[aria-label="閉じる"]').trigger('click');
     expect(wrapper.text()).toBe('');
   });
