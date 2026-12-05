@@ -186,6 +186,8 @@ mod identity_tests {
                 scopes,
                 expires_at: Some((Utc::now() + Duration::days(30)).into()),
             },
+            is_bot: false,
+            totp_enabled: false,
         }
     }
 
@@ -254,6 +256,8 @@ mod identity_tests {
             user_id: Uuid::new_v4(),
             username: "session-user".into(),
             method: AuthMethod::Session,
+            is_bot: false,
+            totp_enabled: false,
         };
 
         let error = personal_token_identity(auth, "human".into())

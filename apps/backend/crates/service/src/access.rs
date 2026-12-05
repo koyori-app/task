@@ -151,13 +151,129 @@ pub fn tenant_member_can_enter(
     user_id: Uuid,
     listed_in_project: bool,
 ) -> bool {
+    can_enter(
+        project.is_personal,
+        project.personal_owner_id,
+        project.inherit_tenant_members,
+        user_id,
+        listed_in_project,
+    )
+}
+
+fn can_enter(
+    is_personal: bool,
+    personal_owner_id: Option<Uuid>,
+    inherit_tenant_members: bool,
+    user_id: Uuid,
+    listed_in_project: bool,
+) -> bool {
     if listed_in_project {
         return true;
     }
-    if project.is_personal {
-        return project.personal_owner_id == Some(user_id);
+    if is_personal {
+        return personal_owner_id == Some(user_id);
     }
-    project.inherit_tenant_members
+    inherit_tenant_members
+}
+
+/// 要求 1 回分の所属と 2FA の射影（TASK-642）。テナント・在籍・指定プロジェクト・
+/// 明示所属・2FA を 1 本の SELECT（同一スナップショット）で取る。判定の順序は呼び出し側が持つ。
+#[derive(Debug, Clone)]
+pub struct TenantAccessSnapshot {
+    pub owner_id: Uuid,
+    pub require_2fa: bool,
+    pub is_tenant_member: bool,
+    /// 指定したプロジェクトが（どのテナントにでも）実在するときだけ `Some`
+    pub project: Option<ProjectAccessFacts>,
+    /// `login_session::user_satisfies_2fa` と同じ条件（TOTP 有効かつ検証済み、またはパスキー）
+    pub satisfies_2fa: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectAccessFacts {
+    /// プロジェクトが要求のテナントに属するか。別テナントの明示 guest と無関係者を区別する
+    pub in_tenant: bool,
+    pub is_personal: bool,
+    personal_owner_id: Option<Uuid>,
+    inherit_tenant_members: bool,
+    /// `project_members` に明示指定があるか
+    pub listed: bool,
+}
+
+impl ProjectAccessFacts {
+    /// [`tenant_member_can_enter`] と同じ決まり
+    pub fn tenant_member_can_enter(&self, user_id: Uuid) -> bool {
+        can_enter(
+            self.is_personal,
+            self.personal_owner_id,
+            self.inherit_tenant_members,
+            user_id,
+            self.listed,
+        )
+    }
+
+    /// [`is_shared_project_explicit_member`] と同じ決まり
+    pub fn is_shared_explicit_member(&self) -> bool {
+        self.listed && !self.is_personal
+    }
+}
+
+/// [`TenantAccessSnapshot`] を取る。テナントが無ければ `None`。
+/// `totp_enabled` は認証時に読んだ利用者行の値（users を読み直さない）。
+pub async fn tenant_access_snapshot<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    tenant_id: Uuid,
+    project_id: Option<Uuid>,
+    totp_enabled: bool,
+) -> Result<Option<TenantAccessSnapshot>, AppError> {
+    use sea_orm::{DbBackend, Statement};
+    // LEFT JOIN は指定 ID だけで結び、テナント一致は別の真偽で返す
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"SELECT t.owner_id, t.require_2fa,
+                EXISTS (SELECT 1 FROM tenant_members tm
+                        WHERE tm.tenant_id = t.id AND tm.user_id = $2) AS is_tenant_member,
+                p.id AS project_id,
+                p.tenant_id = t.id AS project_in_tenant,
+                p.is_personal, p.personal_owner_id, p.inherit_tenant_members,
+                EXISTS (SELECT 1 FROM project_members pm
+                        WHERE pm.project_id = p.id AND pm.user_id = $2) AS listed,
+                (($4 AND EXISTS (SELECT 1 FROM totp_credentials tc
+                                 WHERE tc.user_id = $2 AND tc.is_verified))
+                 OR EXISTS (SELECT 1 FROM passkeys pk WHERE pk.user_id = $2)) AS satisfies_2fa
+            FROM tenants t
+            LEFT JOIN projects p ON p.id = $3
+            WHERE t.id = $1"#,
+            [
+                tenant_id.into(),
+                user_id.into(),
+                project_id.into(),
+                totp_enabled.into(),
+            ],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let project = match row.try_get::<Option<Uuid>>("", "project_id")? {
+        Some(_) => Some(ProjectAccessFacts {
+            in_tenant: row.try_get("", "project_in_tenant")?,
+            is_personal: row.try_get("", "is_personal")?,
+            personal_owner_id: row.try_get("", "personal_owner_id")?,
+            inherit_tenant_members: row.try_get("", "inherit_tenant_members")?,
+            listed: row.try_get("", "listed")?,
+        }),
+        None => None,
+    };
+    Ok(Some(TenantAccessSnapshot {
+        owner_id: row.try_get("", "owner_id")?,
+        require_2fa: row.try_get("", "require_2fa")?,
+        is_tenant_member: row.try_get("", "is_tenant_member")?,
+        project,
+        satisfies_2fa: row.try_get("", "satisfies_2fa")?,
+    }))
 }
 
 /// 単一プロジェクトの所属と 2FA の判定を、横断一覧に必要な集合へ適用する。

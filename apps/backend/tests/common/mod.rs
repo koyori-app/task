@@ -988,6 +988,8 @@ pub struct TestApp {
     /// サーバーの停止を真似る。`true` を送ると SSE の応答が閉じる。
     pub shutdown_tx: watch::Sender<bool>,
     sent_mails: Arc<Mutex<Vec<SentMail>>>,
+    /// `state.db` が発行した SQL（古い順）。クエリ数の回帰試験が読む
+    sql_log: Arc<Mutex<Vec<String>>>,
     client: Client,
     router: Router,
 }
@@ -1111,10 +1113,17 @@ impl TestApp {
     ) -> Self {
         // Each #[tokio::test] owns a separate runtime. Keep runtime-bound
         // connection pools scoped to the TestApp created on that runtime.
-        let db = sea_orm::Database::connect(&settings.database_url)
+        let mut db = sea_orm::Database::connect(&settings.database_url)
             .await
             .expect("connect database");
         ensure_schema(&db, ensure_test_env()).await;
+        let sql_log = Arc::new(Mutex::new(Vec::new()));
+        let log = sql_log.clone();
+        db.set_metric_callback(move |info| {
+            log.lock()
+                .expect("sql log lock")
+                .push(info.statement.sql.clone());
+        });
 
         // 実 SMTP へは繋がない。送信済みメールは `sent_mails()` で読む
         let (smtp_client, sent_mails) = SmtpClient::capture();
@@ -1264,9 +1273,20 @@ impl TestApp {
             discord,
             shutdown_tx,
             sent_mails,
+            sql_log,
             client,
             router,
         }
+    }
+
+    /// 記録した SQL を捨てる。`sql_since_clear` と組で、1 要求分の SQL を数える
+    pub fn clear_sql_log(&self) {
+        self.sql_log.lock().expect("sql log lock").clear();
+    }
+
+    /// `clear_sql_log` 以降に `state.db` が発行した SQL（古い順）
+    pub fn sql_since_clear(&self) -> Vec<String> {
+        self.sql_log.lock().expect("sql log lock").clone()
     }
 
     /// これまでに送信されたメール（古い順）。

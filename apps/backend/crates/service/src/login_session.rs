@@ -53,6 +53,28 @@ pub async fn user_satisfies_2fa<C: ConnectionTrait>(
         .is_some())
 }
 
+/// [`user_satisfies_2fa`] の、利用者行（`totp_enabled`）を認証時に読み済みの入口向け。
+/// users を読み直さない。TOTP の確認は `totp_enabled` が真のときだけ行う。
+pub async fn user_satisfies_2fa_with<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    totp_enabled: bool,
+) -> Result<bool, AppError> {
+    if totp_enabled
+        && totp_credentials::Entity::find_by_id(user_id)
+            .one(db)
+            .await?
+            .is_some_and(|c| c.is_verified)
+    {
+        return Ok(true);
+    }
+    Ok(passkeys::Entity::find()
+        .filter(passkeys::Column::UserId.eq(user_id))
+        .one(db)
+        .await?
+        .is_some())
+}
+
 /// ユーザーが関わるテナント — テナントオーナー・テナントメンバー・project-only の客分
 /// （`project_members` の明示指定だけで関わる者）— のいずれかで
 /// `require_2fa=true` が設定されているかを判定する。
