@@ -795,62 +795,147 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   white-space: pre-wrap;
 }
 
-/* 閲覧時の kfm-code と同じ枠・地色・言語の帯 */
+/*
+ * コードブロック。上の帯（左にファイル名、右にコピー・折り返し・言語）は、マウスを乗せたときと
+ * カーソルがブロックにあるときだけ出す。帯は場所を取ったまま隠すので、出し入れで本文は動かない
+ */
 .doc-code-block {
-  margin: 0.5rem 0 1rem;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 0.375rem;
-  background: var(--card);
+  --doc-code-font: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+  margin: 0.25rem 0 1rem;
 }
 
 .doc-code-block__header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 0.5rem;
-  padding: 0.25rem 0.5rem;
-  border-bottom: 1px solid var(--border);
-  background: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
-  font-size: 0.75rem;
-  line-height: 1.25rem;
+  min-height: 2.25rem;
+  margin-bottom: 0.375rem;
 }
 
-.doc-code-block__language,
+.doc-code-block__tools {
+  display: flex;
+  align-items: stretch;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--card);
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.doc-code-block:hover .doc-code-block__tools,
+.doc-code-block.is-active .doc-code-block__tools,
+.doc-code-block__header:focus-within .doc-code-block__tools {
+  visibility: visible;
+  opacity: 1;
+}
+
+.doc-code-block__tool,
+.doc-code-block__language {
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 0.875rem;
+}
+
+.doc-code-block__tool {
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  border-right: 1px solid var(--border);
+  cursor: pointer;
+}
+
+.doc-code-block__language {
+  padding: 0 0.5rem 0 0.75rem;
+  cursor: pointer;
+}
+
+.doc-code-block__tool:hover,
+.doc-code-block__language:hover:not(:disabled),
+.doc-code-block__tool[aria-pressed='true'] {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.doc-code-block__tool:focus-visible,
+.doc-code-block__language:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+/* ファイル名は書いてあれば常に出し、空なら帯を出しているときだけ入力欄を見せる */
 .doc-code-block__title {
+  flex: 1;
+  min-width: 0;
+  max-width: 24rem;
+  padding: 0.125rem 0.375rem;
   border: 1px solid transparent;
   border-radius: 0.25rem;
   background: transparent;
   color: var(--muted-foreground);
-  font: inherit;
+  font-family: var(--doc-code-font);
+  font-size: 0.8125rem;
 }
 
-.doc-code-block__language {
-  padding: 0 0.25rem;
+.doc-code-block__title:placeholder-shown {
+  visibility: hidden;
 }
 
-.doc-code-block__title {
-  flex: 1;
-  min-width: 0;
-  padding: 0 0.375rem;
+.doc-code-block:hover .doc-code-block__title,
+.doc-code-block.is-active .doc-code-block__title,
+.doc-code-block__title:focus {
+  visibility: visible;
 }
 
-.doc-code-block__language:hover:not(:disabled),
 .doc-code-block__title:hover:not(:disabled),
-.doc-code-block__language:focus-visible,
 .doc-code-block__title:focus-visible {
   border-color: var(--border);
   outline: none;
   color: var(--foreground);
 }
 
-.doc-code-block > pre {
-  margin: 0;
-  padding: 0.75rem;
-  overflow-x: auto;
-  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
+.doc-code-block__body {
+  display: flex;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--card);
+  font-family: var(--doc-code-font);
   font-size: 0.875rem;
-  line-height: 1.5;
+  line-height: 1.6;
+}
+
+.doc-code-block__gutter {
+  flex: none;
+  min-width: 2.5rem;
+  padding: 0.75rem 0.5rem 0.75rem 0.75rem;
+  color: var(--muted-foreground);
+  text-align: right;
+  white-space: pre;
+  user-select: none;
+  opacity: 0.6;
+}
+
+.doc-code-block.is-wrapped .doc-code-block__gutter {
+  display: none;
+}
+
+.doc-code-block__body > pre {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0.75rem 0.75rem 0.75rem 0.25rem;
+  overflow-x: auto;
+  font: inherit;
+}
+
+.doc-code-block.is-wrapped .doc-code-block__body > pre {
+  padding-left: 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* lowlight（highlight.js の class）の配色。編集中のコードブロックだけで使う */

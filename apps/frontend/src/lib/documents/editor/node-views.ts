@@ -41,28 +41,81 @@ const lowlight = createLowlight(common);
 /** 言語の選択肢。lowlight で着色できるものと、図にする mermaid */
 const LANGUAGES = [...new Set([...lowlight.listLanguages(), 'mermaid'])].sort();
 
-/** コードブロックの帯。言語の選択とファイル名の入力。文書の変更は `change` に任せる */
+/** 選択肢に出す言語の名前。無いものは ID のまま出す */
+const LANGUAGE_LABELS: Record<string, string> = {
+  '': 'Plain text',
+  bash: 'Bash',
+  c: 'C',
+  cpp: 'C++',
+  csharp: 'C#',
+  css: 'CSS',
+  diff: 'Diff',
+  go: 'Go',
+  graphql: 'GraphQL',
+  ini: 'INI',
+  java: 'Java',
+  javascript: 'JavaScript',
+  json: 'JSON',
+  kotlin: 'Kotlin',
+  less: 'Less',
+  lua: 'Lua',
+  makefile: 'Makefile',
+  markdown: 'Markdown',
+  mermaid: 'Mermaid',
+  objectivec: 'Objective-C',
+  perl: 'Perl',
+  php: 'PHP',
+  plaintext: 'Plain text',
+  python: 'Python',
+  r: 'R',
+  ruby: 'Ruby',
+  rust: 'Rust',
+  scss: 'SCSS',
+  shell: 'Shell',
+  sql: 'SQL',
+  swift: 'Swift',
+  typescript: 'TypeScript',
+  vbnet: 'VB.NET',
+  wasm: 'WebAssembly',
+  xml: 'HTML / XML',
+  yaml: 'YAML',
+};
+
+/** lucide の線のアイコン（Vue を使わない DOM なので SVG を直に組む） */
+function icon(paths: string): string {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+}
+const COPY_ICON = icon(
+  '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+);
+const CHECK_ICON = icon('<path d="M20 6 9 17l-5-5"/>');
+const WRAP_ICON = icon(
+  '<path d="m16 16-3 3 3 3"/><path d="M3 12h14.5a1 1 0 0 1 0 7H13"/><path d="M3 19h6"/><path d="M3 5h18"/>',
+);
+
+function toolButton(label: string, svg: string): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'doc-code-block__tool';
+  button.title = label;
+  button.setAttribute('aria-label', label);
+  button.innerHTML = svg;
+  return button;
+}
+
+/**
+ * コードブロックの上の帯。左にファイル名、右にコピー・折り返し・言語の操作をまとめる。
+ * 文書の変更は `change` に任せる。折り返しは見た目だけで、文書には残さない
+ */
 function codeBlockHeader(
   node: PMNode,
   editable: boolean,
   change: (attrs: { language?: string | null; title?: string | null }) => void,
   focusCode: () => void,
+  copy: () => Promise<void>,
+  setWrap: (wrap: boolean) => void,
 ) {
   const element = preview('doc-code-block__header');
-  const select = document.createElement('select');
-  select.className = 'doc-code-block__language';
-  select.setAttribute('aria-label', 'コードの言語');
-  const language = (node.attrs.language as string | null) || '';
-  const options = ['', ...LANGUAGES];
-  if (language && !options.includes(language)) options.push(language);
-  for (const value of options) {
-    const option = document.createElement('option');
-    option.value = value;
-    option.textContent = value || 'text';
-    select.append(option);
-  }
-  select.value = language;
-  select.addEventListener('change', () => change({ language: select.value || null }));
 
   const title = document.createElement('input');
   title.className = 'doc-code-block__title';
@@ -79,8 +132,45 @@ function codeBlockHeader(
     focusCode();
   });
 
+  const tools = document.createElement('div');
+  tools.className = 'doc-code-block__tools';
+
+  const copyButton = toolButton('コピー', COPY_ICON);
+  let copied: ReturnType<typeof setTimeout> | undefined;
+  copyButton.addEventListener('click', () => {
+    void copy().then(() => {
+      copyButton.innerHTML = CHECK_ICON;
+      clearTimeout(copied);
+      copied = setTimeout(() => (copyButton.innerHTML = COPY_ICON), 1500);
+    });
+  });
+
+  const wrapButton = toolButton('折り返す', WRAP_ICON);
+  wrapButton.setAttribute('aria-pressed', 'false');
+  wrapButton.addEventListener('click', () => {
+    const wrap = wrapButton.getAttribute('aria-pressed') !== 'true';
+    wrapButton.setAttribute('aria-pressed', String(wrap));
+    setWrap(wrap);
+  });
+
+  const select = document.createElement('select');
+  select.className = 'doc-code-block__language';
+  select.setAttribute('aria-label', 'コードの言語');
+  const language = (node.attrs.language as string | null) || '';
+  const options = ['', ...LANGUAGES];
+  if (language && !options.includes(language)) options.push(language);
+  for (const value of options) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = LANGUAGE_LABELS[value] ?? value;
+    select.append(option);
+  }
+  select.value = language;
+  select.addEventListener('change', () => change({ language: select.value || null }));
+
   select.disabled = title.disabled = !editable;
-  element.append(select, title);
+  tools.append(copyButton, wrapButton, select);
+  element.append(title, tools);
   return {
     element,
     update(next: PMNode) {
@@ -88,8 +178,12 @@ function codeBlockHeader(
       // 入力中は打った文字（`"` を含み得る）を残し、他の人の変更だけを映す
       if (document.activeElement !== title && title.value !== value) title.value = value;
     },
+    destroy: () => clearTimeout(copied),
   };
 }
+
+const lineNumbers = (text: string) =>
+  Array.from({ length: text.split('\n').length }, (_, i) => i + 1).join('\n');
 
 /** 言語が mermaid なら、ソースの下に図を出すコードブロック。着色は lowlight */
 const MermaidCodeBlock = CodeBlockLowlight.extend({
@@ -124,12 +218,32 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
           const pos = getPos();
           if (pos !== undefined) editor.commands.focus(pos + 1);
         },
+        () => navigator.clipboard.writeText(current.textContent),
+        (wrap) => dom.classList.toggle('is-wrapped', wrap),
       );
+      // 行番号は左の欄に並べる。折り返している間は行とずれるので CSS で隠す
+      // shortcut: 折り返した行には番号を合わせない。要るなら行ごとの装飾で番号を付ける
+      const gutter = preview('doc-code-block__gutter');
+      gutter.setAttribute('aria-hidden', 'true');
+      gutter.textContent = lineNumbers(node.textContent);
       const pre = document.createElement('pre');
       const code = document.createElement('code');
       if (language) code.className = `language-${language}`;
       pre.append(code);
-      dom.append(header.element, pre);
+      const body = document.createElement('div');
+      body.className = 'doc-code-block__body';
+      body.append(gutter, pre);
+      dom.append(header.element, body);
+      // カーソルがこのブロックにある間は帯を出す
+      const markActive = () => {
+        const pos = getPos();
+        const { from, to } = editor.state.selection;
+        dom.classList.toggle(
+          'is-active',
+          pos !== undefined && from > pos && to < pos + current.nodeSize,
+        );
+      };
+      editor.on('selectionUpdate', markActive);
       const isMermaid = language?.toLowerCase() === 'mermaid';
       const diagram = isMermaid ? preview('doc-code-block__diagram') : null;
       let source = node.textContent;
@@ -151,6 +265,8 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
           if (next.type !== node.type || next.attrs.language !== language) return false;
           current = next;
           header.update(next);
+          const numbers = lineNumbers(next.textContent);
+          if (gutter.textContent !== numbers) gutter.textContent = numbers;
           if (diagram && next.textContent !== source) {
             source = next.textContent;
             clearTimeout(timer);
@@ -159,10 +275,17 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
           return true;
         },
         ignoreMutation: (mutation) =>
-          insidePreview(diagram, mutation) || insidePreview(header.element, mutation),
+          insidePreview(diagram, mutation) ||
+          insidePreview(header.element, mutation) ||
+          insidePreview(gutter, mutation) ||
+          (mutation.type === 'attributes' && mutation.target === dom),
         // 帯の入力欄のキー操作・クリックはエディタに渡さない
         stopEvent: (event) => event.target instanceof Node && header.element.contains(event.target),
-        destroy: () => clearTimeout(timer),
+        destroy: () => {
+          clearTimeout(timer);
+          header.destroy();
+          editor.off('selectionUpdate', markActive);
+        },
       };
     };
   },

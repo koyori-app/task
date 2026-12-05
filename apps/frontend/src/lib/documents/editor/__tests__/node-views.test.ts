@@ -95,6 +95,45 @@ describe('コードブロックの帯', () => {
     expect(header(editor).title.value).toBe('b.js');
   });
 
+  it('行番号を左の欄に出し、行を足すと増やす', () => {
+    const editor = editorOf('```js\na\nb\n```\n');
+    const gutter = () => editor.view.dom.querySelector('.doc-code-block__gutter')!;
+    expect(gutter().textContent).toBe('1\n2');
+    expect(gutter().getAttribute('aria-hidden')).toBe('true');
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, '\nc');
+    expect(gutter().textContent).toBe('1\n2\n3');
+  });
+
+  it('折り返しのボタンは見た目だけを切り替え、文書は変えない', () => {
+    const editor = editorOf('```js\nx\n```\n');
+    const block = editor.view.dom.querySelector('.doc-code-block')!;
+    const wrap = editor.view.dom.querySelector<HTMLButtonElement>('[aria-label="折り返す"]')!;
+    wrap.click();
+    expect(block.classList.contains('is-wrapped')).toBe(true);
+    expect(wrap.getAttribute('aria-pressed')).toBe('true');
+    expect(docToMarkdown(editor.getJSON())).toBe('```js\nx\n```\n');
+    wrap.click();
+    expect(block.classList.contains('is-wrapped')).toBe(false);
+  });
+
+  it('コピーのボタンはコードの本文をクリップボードへ入れる', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const editor = editorOf('```js\nconst a = 1;\n```\n');
+    editor.view.dom.querySelector<HTMLButtonElement>('[aria-label="コピー"]')!.click();
+    expect(writeText).toHaveBeenCalledWith('const a = 1;');
+  });
+
+  it('カーソルがブロックにある間だけ is-active を付ける', () => {
+    const editor = editorOf('前\n\n```js\nx\n```\n');
+    const block = editor.view.dom.querySelector('.doc-code-block')!;
+    editor.commands.setTextSelection(1);
+    expect(block.classList.contains('is-active')).toBe(false);
+    // 段落「前」（0〜3）の後のコードブロックの中
+    editor.commands.setTextSelection(4);
+    expect(block.classList.contains('is-active')).toBe(true);
+  });
+
   it('編集できないときは帯を触れない', () => {
     const editor = new Editor({
       element: document.createElement('div'),
