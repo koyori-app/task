@@ -465,6 +465,12 @@ export const Narrow390: Story = {
     // 説明の冒頭はスクロールの中なので、本文の領域は内容より低い
     const body = chips.parentElement!.previousElementSibling as HTMLElement;
     await expect(body.scrollHeight).toBeGreaterThan(body.clientHeight);
+    // チップ列が横に長く溢れても（担当者を何人も選んだときなど）、列の奥の sr-only（absolute）は
+    // 列に収まり、dialog は横にずれない（TASK-615）。先頭のチップを広げて長い列を作る
+    (chips.firstElementChild as HTMLElement).style.minWidth = '900px';
+    await expect(chips.scrollWidth).toBeGreaterThan(900);
+    const dialog = doc.querySelector('dialog[open]')!;
+    await expect(dialog.scrollWidth).toBe(dialog.clientWidth);
   },
 };
 

@@ -642,7 +642,7 @@ async function submit(event: SubmitEvent) {
         >
           <div
             data-task-chips
-            class="flex items-center gap-1.5 px-4 py-2.5 max-md:overflow-x-auto max-md:pr-10 max-md:[scrollbar-width:none] md:flex-wrap md:px-6 md:pt-0 md:pb-4"
+            class="flex items-center gap-1.5 px-4 py-2.5 max-md:relative max-md:overflow-x-auto max-md:pr-10 max-md:[scrollbar-width:none] md:flex-wrap md:px-6 md:pt-0 md:pb-4"
           >
             <div
               v-if="taskTypesLoading || taskTypesError || taskTypes?.length"
