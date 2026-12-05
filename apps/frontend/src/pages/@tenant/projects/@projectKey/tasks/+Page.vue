@@ -1,4 +1,9 @@
 <script setup lang="ts">
+import {
+  LazyTaskDetailPane as TaskDetailPane,
+  LazyCreateTaskDialog as CreateTaskDialog,
+  LazyTaskDetailOverlay as TaskDetailOverlay,
+} from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { Loader2 } from '@lucide/vue';
 import type {
@@ -49,8 +54,7 @@ import {
   type DataListProps,
   type DropdownItem,
 } from '@koyori-app/ui-vue';
-import TaskDetailPane, { type TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
-import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
+import type { TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
 import TaskListSortMenu from '@/components/tasks/TaskListSortMenu.vue';
 import TaskTableTitleCell from '@/components/tasks/TaskTableTitleCell.vue';
 import { usePreference } from '@/composables/useLocalSettings';
@@ -76,7 +80,6 @@ import {
 import TaskGroupedList from '@/components/tasks/TaskGroupedList.vue';
 import TaskGroupQuery from '@/components/tasks/TaskGroupQuery.vue';
 import type { TaskGroup } from '@/components/tasks/task-grouped-columns';
-import TaskDetailOverlay from '@/components/tasks/TaskDetailOverlay.vue';
 import TaskBlockHoverCard from '@/components/tasks/TaskBlockHoverCard.vue';
 import { useTaskRowMutations } from '@/composables/useTaskRowMutations';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
@@ -334,6 +337,11 @@ const fetchedTaskTotal = computed(() => tasksQuery.data.value?.total ?? null);
 /** 表示用。未取得は 0 件として出す */
 const taskTotal = computed(() => fetchedTaskTotal.value ?? 0);
 const isCreateDialogOpen = ref(false);
+/** 作成ダイアログは初めて開くときに mount する。以後は閉じる演出のために open で開閉する */
+const createDialogMounted = ref(false);
+watch(isCreateDialogOpen, (open) => {
+  if (open) createDialogMounted.value = true;
+});
 
 // ---- クエリ③: ステータス一覧 ----
 const statusesQuery = useQuery({
@@ -1117,7 +1125,7 @@ const columnItems = computed<DropdownItem[]>(() =>
             />
           </div>
           <CreateTaskDialog
-            v-if="tenantId && projectId"
+            v-if="tenantId && projectId && createDialogMounted"
             v-model:open="isCreateDialogOpen"
             :tenant-id="tenantId"
             :project-id="projectId"

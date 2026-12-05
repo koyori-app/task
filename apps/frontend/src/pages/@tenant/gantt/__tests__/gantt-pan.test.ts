@@ -62,6 +62,8 @@ vi.mock('@koyori-app/arc-vue/style.css', () => ({}));
 vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
   const { defineComponent, h } = await import('vue');
   return {
+    // 遅延読み込み（defineAsyncComponent）が default を取り出せるよう、モジュールと示す
+    __esModule: true,
     default: defineComponent({
       name: 'TaskDetailOverlay',
       props: ['open', 'tenantDisplayId', 'projectKey', 'taskId'],

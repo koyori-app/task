@@ -1,4 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import {
+  LazyTaskDetailPane,
+  LazyTaskDetailOverlay,
+  LazyCreateTaskDialog,
+  preloadLazyComponents,
+} from '@/components/lazy-components';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { createPinia, setActivePinia, type Pinia } from 'pinia';
@@ -137,6 +143,11 @@ const searchQuery = (w: ReturnType<typeof mountPage>) =>
 const urlQ = () => new URL(window.location.href).searchParams.get('q');
 const banner = (w: ReturnType<typeof mountPage>) => w.find('[data-hidden-blocked]');
 const marks = (w: ReturnType<typeof mountPage>) => w.findAll('[data-task-block-mark]');
+
+// 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
+beforeAll(() =>
+  preloadLazyComponents(LazyTaskDetailPane, LazyTaskDetailOverlay, LazyCreateTaskDialog),
+);
 
 describe('開いた時点でブロック中を隠す', () => {
   it('URL に q が無ければ -is:blocked を検索欄に出し、URL には書かない', async () => {

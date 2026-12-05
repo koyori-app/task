@@ -1,4 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import {
+  LazyCreateTaskDialog,
+  LazyMarkdownEditor,
+  preloadLazyComponents,
+} from '@/components/lazy-components';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
@@ -6,6 +11,8 @@ import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
  * MarkdownEditor (CodeMirror) は happy-dom では起動できないため textarea の代役に差し替える。
  */
 vi.mock('@/components/markdown/MarkdownEditor.vue', async () => ({
+  // 遅延読み込み（defineAsyncComponent）が default を取り出せるよう、モジュールと示す
+  __esModule: true,
   default: (await import('@/components/markdown/__tests__/markdown-editor-stub')).default,
 }));
 
@@ -125,6 +132,9 @@ function mountDetail(options: { editing?: boolean } = {}) {
 async function editBody(wrapper: ReturnType<typeof mountDetail>, text: string) {
   await wrapper.get('textarea').setValue(text);
 }
+
+// 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
+beforeAll(() => preloadLazyComponents(LazyMarkdownEditor, LazyCreateTaskDialog));
 
 describe('DocumentDetail 読み込みの失敗', () => {
   function failMeta(status: number) {
@@ -525,6 +535,11 @@ describe('DocumentDetail 通信の失敗', () => {
     failRequest('POST', '/tasks/task-9/attachments');
     const wrapper = mountDetail();
     await flushPromises();
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'タスクを作成')!
+      .trigger('click');
+    await flushPromises();
 
     wrapper
       .findComponent({ name: 'CreateTaskDialog' })
@@ -613,8 +628,11 @@ describe('DocumentDetail のタスク作成', () => {
 describe('DocumentDetail の T ショートカット', () => {
   const pressT = () =>
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', cancelable: true }));
-  const createOpen = (wrapper: ReturnType<typeof mountDetail>) =>
-    wrapper.getComponent({ name: 'CreateTaskDialog' }).props('open');
+  // 作成ダイアログは初めて開くまで mount しない（まだ無ければ閉じている）
+  const createOpen = (wrapper: ReturnType<typeof mountDetail>) => {
+    const dialog = wrapper.findComponent({ name: 'CreateTaskDialog' });
+    return dialog.exists() && dialog.props('open');
+  };
 
   it('閲覧中は T で作成ダイアログを開く', async () => {
     const wrapper = mountDetail();

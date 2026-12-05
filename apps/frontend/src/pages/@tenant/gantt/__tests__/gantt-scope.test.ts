@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { LazyTaskDetailOverlay, preloadLazyComponents } from '@/components/lazy-components';
 import { reactive, ref } from 'vue';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
@@ -59,6 +60,8 @@ vi.mock('@koyori-app/arc-vue/style.css', () => ({}));
 vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
   const { defineComponent, h } = await import('vue');
   return {
+    // 遅延読み込み（defineAsyncComponent）が default を取り出せるよう、モジュールと示す
+    __esModule: true,
     default: defineComponent({
       name: 'TaskDetailOverlay',
       props: ['open', 'tenantDisplayId', 'projectKey', 'taskId'],
@@ -148,6 +151,9 @@ function mountPage({
     ...(attachTo ? { attachTo } : {}),
   });
 }
+
+// 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
+beforeAll(() => preloadLazyComponents(LazyTaskDetailOverlay));
 
 describe('テナントのガント', () => {
   it('プロジェクトで絞らず、テナントのすべてのプロジェクトのタスクを出す', async () => {
