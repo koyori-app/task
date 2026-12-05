@@ -827,7 +827,7 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
 
 .doc-code-block:hover .doc-code-block__tools,
 .doc-code-block.is-active .doc-code-block__tools,
-.doc-code-block__header:focus-within .doc-code-block__tools {
+.doc-code-block__header:has(:focus-visible) .doc-code-block__tools {
   visibility: visible;
   opacity: 1;
 }
@@ -908,7 +908,8 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   line-height: 1.6;
 }
 
-.doc-code-block__gutter {
+/* ProseMirror の既定（編集できない要素は white-space: normal）に勝つよう属性まで指す */
+.doc-code-block__body > .doc-code-block__gutter[contenteditable] {
   flex: none;
   min-width: 2.5rem;
   padding: 0.75rem 0.5rem 0.75rem 0.75rem;
@@ -919,7 +920,7 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   opacity: 0.6;
 }
 
-.doc-code-block.is-wrapped .doc-code-block__gutter {
+.doc-code-block.is-wrapped .doc-code-block__body > .doc-code-block__gutter[contenteditable] {
   display: none;
 }
 
