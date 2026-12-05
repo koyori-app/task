@@ -351,18 +351,18 @@ dependencies = [
 
 [[package]]
 name = "apalis-board"
-version = "1.2.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "321752ec82db1cbd68724066d3378187fd01c01114a90adb2883becb57ebc345"
+checksum = "e56bc4b290bea26f15221729afbdea85723b85d13f8ba4dac0ac0580b54cea0f"
 dependencies = [
  "apalis-board-api",
 ]
 
 [[package]]
 name = "apalis-board-api"
-version = "1.2.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f5bc0e26a90347788bb9f434884ccd6244d656e6abdae5a2313c784201979bc"
+checksum = "4fff76e4bac8e54e33f730750f8ba872e59cdf489b8ab7d4e6a60f3b30a14bb8"
 dependencies = [
  "apalis-board-types",
  "apalis-core",
@@ -380,9 +380,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-board-types"
-version = "1.2.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0d523166319162b6990ea18b153e3ccd5cf0ebaa00088b5b706cac00459fcc9"
+checksum = "fc0418a44e5afb735ff45d7454c8ea596a277f4480b561e849266dd05ae65c54"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2095,7 +2095,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4517,7 +4517,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4964,7 +4964,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5023,7 +5023,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6226,10 +6226,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7372,7 +7372,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
