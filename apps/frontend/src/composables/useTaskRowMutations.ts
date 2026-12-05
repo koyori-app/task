@@ -8,6 +8,7 @@ import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
+import { trackMutation } from '@/lib/task-mutation-ids';
 
 const GET_TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
 const LIST_TASKS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks' as const;
@@ -19,6 +20,17 @@ const ASSIGNEES_PATH =
 const ASSIGNEE_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/assignees/{user_id}' as const;
 const COMMENTS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments' as const;
+/** 1 行の更新のあと、一覧のほかに全部落とすもの */
+const ROW_EDIT_PATHS = [
+  TASK_SEARCH_PATH,
+  GET_TASK_PATH,
+  TASK_RELATIONS_PATH,
+  SIMILAR_TASKS_PATH,
+  ACTIVITIES_PATH,
+  SCHEDULE_PATH,
+  UNSCHEDULED_PATH,
+  SCHEDULE_RELATIONS_PATH,
+] as const;
 
 type TaskResponse = components['schemas']['TaskResponse'];
 type UpdateTaskRequest = components['schemas']['UpdateTaskRequest'];
@@ -156,24 +168,34 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
    * ブロック関係を持つ行のステータスが変わると、相手の行の「ブロック中」も変わるので、
    * そのプロジェクトの一覧を全部落とす（ブロック関係は同じプロジェクトの中にしか張れない）。
    */
-  function invalidateAfterRowEdit(scope: Scope, task: TaskResponse, statusIds: string[]) {
+  function rowEditLists(scope: Scope, task: TaskResponse, statusIds: string[]) {
     const related =
       statusIds.length > 1 && (!!task.blockers?.length || (task.blocking_count ?? 0) > 0);
+    return (key: readonly unknown[]) =>
+      isListAffected(key, scope, task.parent_task_id, related ? null : statusIds);
+  }
+
+  function invalidateAfterRowEdit(scope: Scope, task: TaskResponse, statusIds: string[]) {
+    const listAffected = rowEditLists(scope, task, statusIds);
     return Promise.all([
       queryClient.invalidateQueries({
         queryKey: ['get', LIST_TASKS_PATH],
-        predicate: (query) =>
-          isListAffected(query.queryKey, scope, task.parent_task_id, related ? null : statusIds),
+        predicate: (query) => listAffected(query.queryKey),
       }),
-      queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', SIMILAR_TASKS_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', UNSCHEDULED_PATH] }),
-      queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] }),
+      ...ROW_EDIT_PATHS.map((path) => queryClient.invalidateQueries({ queryKey: ['get', path] })),
     ]);
+  }
+
+  /**
+   * 行の更新の合図（SSE）のうち、`invalidateAfterRowEdit` が取り直すキー。
+   * ここに入らないキー（コメント・添付など）は合図を受けて取り直す
+   */
+  function rowEditCovers(scope: Scope, task: TaskResponse, statusIds: string[]) {
+    const listAffected = rowEditLists(scope, task, statusIds);
+    return (key: readonly unknown[]) =>
+      key[1] === LIST_TASKS_PATH
+        ? listAffected(key)
+        : (ROW_EDIT_PATHS as readonly unknown[]).includes(key[1]);
   }
 
   /**
@@ -181,11 +203,12 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
    * 取り直しを待たずに行の操作を戻す（置き換えた行から次の編集を組み立てられる）。
    * 行を返さない更新（担当者）と、行がグループを移るステータスの変更は、取り直しが済むまで
    * 行を止めておく（DnD は確定を待って一覧を引き直すので、先に戻すと行が元の群へ一度戻る）。
+   * 要求には `headers()` で変更の ID を付ける。同じ変更の SSE の合図は、ここで取り直すキーを飛ばす。
    */
   async function run(
     task: TaskResponse,
     field: TaskRowField,
-    action: (scope: Scope) => Promise<TaskResponse | void>,
+    action: (scope: Scope, headers: () => Record<string, string>) => Promise<TaskResponse | void>,
     statusIds: string[] = [task.status_id],
   ) {
     const taskId = task.id;
@@ -194,8 +217,9 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
     const scope = currentScope();
     pending.value = { ...pending.value, [taskId]: field };
     errors.value = { ...errors.value, [taskId]: undefined };
+    const mutation = trackMutation(scope.projectId, rowEditCovers(scope, task, statusIds));
     try {
-      const updated = await action(scope);
+      const updated = await action(scope, mutation.next);
       const settled = field !== 'status_id' && updated?.id === taskId ? updated : null;
       if (settled) {
         queryClient.setQueriesData({ queryKey: ['get', LIST_TASKS_PATH] }, (data: unknown) =>
@@ -203,8 +227,10 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
         );
       }
       const refresh = invalidateAfterRowEdit(scope, task, statusIds);
+      mutation.done();
       if (!settled) await refresh;
     } catch (error) {
+      mutation.fail();
       // 失敗は行の下に出すだけ。ここで throw すると一覧全体がエラー表示になる
       const notDone = (error as { message?: unknown } | null)?.message === 'assignees-not-done';
       errors.value = {
@@ -218,10 +244,16 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
     }
   }
 
-  async function patchTask(scope: Scope, taskId: string, body: UpdateTaskRequest) {
+  async function patchTask(
+    scope: Scope,
+    taskId: string,
+    body: UpdateTaskRequest,
+    headers: Record<string, string>,
+  ) {
     const { data, error } = await fetchClient.PUT(GET_TASK_PATH, {
       params: { path: pathParams(scope, taskId) },
       body,
+      headers,
     });
     if (error) throw error;
     return data as TaskResponse | undefined;
@@ -229,21 +261,30 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
 
   function setStatus(task: TaskResponse, statusId: string) {
     if (task.status_id === statusId) return Promise.resolve();
-    return run(task, 'status_id', (scope) => patchTask(scope, task.id, { status_id: statusId }), [
-      task.status_id,
-      statusId,
-    ]);
+    return run(
+      task,
+      'status_id',
+      (scope, headers) => patchTask(scope, task.id, { status_id: statusId }, headers()),
+      [task.status_id, statusId],
+    );
   }
 
   function setPriority(task: TaskResponse, priority: TaskResponse['priority']) {
     if (task.priority === priority) return Promise.resolve();
-    return run(task, 'priority', (scope) => patchTask(scope, task.id, { priority }));
+    return run(task, 'priority', (scope, headers) =>
+      patchTask(scope, task.id, { priority }, headers()),
+    );
   }
 
   /** `null` で期限を外す。API は値と clear フラグを別に持つ。 */
   function setSoftDeadline(task: TaskResponse, iso: string | null) {
-    return run(task, 'soft_deadline', (scope) =>
-      patchTask(scope, task.id, iso ? { soft_deadline: iso } : { clear_soft_deadline: true }),
+    return run(task, 'soft_deadline', (scope, headers) =>
+      patchTask(
+        scope,
+        task.id,
+        iso ? { soft_deadline: iso } : { clear_soft_deadline: true },
+        headers(),
+      ),
     );
   }
 
@@ -258,17 +299,21 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
     const current = task.labels.map((label) => label.id);
     if (checked === current.includes(labelId)) return Promise.resolve();
     const next = checked ? [...current, labelId] : current.filter((id) => id !== labelId);
-    return run(task, 'label_ids', (scope) => patchTask(scope, task.id, { label_ids: next }));
+    return run(task, 'label_ids', (scope, headers) =>
+      patchTask(scope, task.id, { label_ids: next }, headers()),
+    );
   }
 
   async function sendAssigneeChange(
     scope: Scope,
     taskId: string,
     { userId, checked }: AssigneeChange,
+    headers: Record<string, string>,
   ) {
     if (checked) {
       const { error } = await fetchClient.POST(ASSIGNEES_PATH, {
         params: { path: pathParams(scope, taskId) },
+        headers,
         // role はタスク作成時と同じ既定値。レビュアー等の役割はこの口で扱わない
         body: { user_id: userId, role: 'assignee' },
       });
@@ -277,6 +322,7 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
     }
     const { error } = await fetchClient.DELETE(ASSIGNEE_PATH, {
       params: { path: { ...pathParams(scope, taskId), user_id: userId } },
+      headers,
     });
     if (error) throw error;
   }
@@ -302,11 +348,11 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
     }
     const changes = [{ userId, checked }];
     assigneeChanges.set(task.id, changes);
-    return run(task, 'assignees', async (scope) => {
+    return run(task, 'assignees', async (scope, headers) => {
       let failure: unknown;
       // 配列をそのまま回すので、送信中に足された変更も拾う
       for (const change of changes) {
-        await sendAssigneeChange(scope, task.id, change).catch((error: unknown) => {
+        await sendAssigneeChange(scope, task.id, change, headers()).catch((error: unknown) => {
           failure = error;
         });
       }

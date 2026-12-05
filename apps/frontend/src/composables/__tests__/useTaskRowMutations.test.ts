@@ -3,6 +3,7 @@ import { defineComponent } from 'vue';
 import { mount, flushPromises } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
+import { coveredBy, resetMutationIds, type MutationCovers } from '@/lib/task-mutation-ids';
 import { isListAffected, useTaskRowMutations } from '../useTaskRowMutations';
 import { useTaskActivities } from '../useTaskActivities';
 import { useTaskComments } from '../useTaskComments';
@@ -37,12 +38,15 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
     putResponse: null,
   };
 
-  const requestLog: { method: string; url: string; body?: unknown }[] = [];
+  type Entry = { method: string; url: string; body?: unknown; mutationId?: string };
+  const requestLog: Entry[] = [];
 
   const fetchMock = async (input: Request) => {
     const url = input.url;
     const method = input.method.toUpperCase();
-    const entry: { method: string; url: string; body?: unknown } = { method, url };
+    const entry: Entry = { method, url };
+    const mutationId = input.headers.get('X-Task-Mutation-Id');
+    if (mutationId) entry.mutationId = mutationId;
     if (method === 'POST' || method === 'PUT') entry.body = await input.clone().json();
     requestLog.push(entry);
 
@@ -130,6 +134,7 @@ describe('useTaskRowMutations', () => {
     control.conflictMessage = null;
     control.putResponse = null;
     requestLog.length = 0;
+    resetMutationIds();
   });
 
   it('コメント追加の失敗を行のエラーとして残し、false を返す', async () => {
@@ -507,6 +512,63 @@ describe('useTaskRowMutations', () => {
       expect(isListAffected(lists.parentQ, scope, 'parent-p', ['status-c'])).toBe(false);
       // 形の分からないキーは取り直す側に倒す
       expect(isListAffected(['get', LIST], scope, null, [])).toBe(true);
+    });
+  });
+
+  describe('変更の ID（SSE の合図との照合）', () => {
+    const LIST = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks';
+    const path = { tenant_id: 'tenant-1', project_id: 'project-1' };
+    const groupKey = (status: string) => [
+      'get',
+      LIST,
+      { params: { path, query: { status_id: status } } },
+    ];
+    const task = {
+      id: 'task-1',
+      status_id: 'status-a',
+      parent_task_id: null,
+      assignees: [],
+      labels: [],
+    } as never;
+    const writes = () => requestLog.filter((entry) => entry.method !== 'GET');
+
+    it('要求ごとに別の ID を付け、成功したら自分で取り直したキーだけを覆う', async () => {
+      mountHost();
+      await mutations.setPriority(task, 'High');
+      const first = mutations.toggleAssignee(task, 'user-1', true);
+      void mutations.toggleAssignee(
+        { ...(task as object), assignees: [] } as never,
+        'user-2',
+        true,
+      );
+      await first;
+
+      const ids = writes().map((entry) => entry.mutationId);
+      expect(ids).toHaveLength(3);
+      expect(new Set(ids).size).toBe(3);
+      for (const id of ids) {
+        const covers = coveredBy(id, 'project-1') as MutationCovers;
+        expect(covers).toBeTypeOf('function');
+        expect(covers(groupKey('status-a'))).toBe(true);
+        expect(
+          covers(['get', `${LIST}/{id}`, { params: { path: { ...path, id: 'task-1' } } }]),
+        ).toBe(true);
+        // 行の更新では落とさない一覧とコメントは、合図を受けて取り直す
+        expect(covers(groupKey('status-z'))).toBe(false);
+        expect(covers(['get', `${LIST}/{id}/comments`, {}])).toBe(false);
+      }
+      expect(coveredBy(ids[0], 'project-2')).toBeNull();
+    });
+
+    it('失敗した要求の ID は覆わない（合図で全部取り直す）', async () => {
+      mountHost();
+      control.rejectPost = true;
+
+      await mutations.setPriority(task, 'High');
+
+      const [put] = writes();
+      expect(put.mutationId).toBeDefined();
+      expect(coveredBy(put.mutationId, 'project-1')).toBeNull();
     });
   });
 });
