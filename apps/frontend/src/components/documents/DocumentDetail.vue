@@ -16,7 +16,7 @@ import {
 
 import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
 import TaskRefHoverCard from '@/components/tasks/TaskRefHoverCard.vue';
-import { AvatarGroup, Button, Input } from '@koyori-app/ui-vue';
+import { AvatarGroup, Button } from '@koyori-app/ui-vue';
 import { useDocumentCollab } from '@/composables/useDocumentCollab';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
 import { useProjectFileUpload } from '@/composables/useProjectFileUpload';
@@ -488,25 +488,31 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
 
     <div v-else-if="isReady && meta" class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem]">
       <article class="min-w-0">
-        <header class="mb-4 flex flex-wrap items-start gap-2">
+        <header class="mt-4 mb-6 flex flex-wrap items-start gap-2">
           <div class="min-w-0 flex-1">
-            <!-- 書き込める人は見出しの位置で改名できる（フォーカスが外れたときと Enter で送る） -->
-            <div v-if="canWrite" class="max-w-xl" @keydown="onTitleKeydown">
-              <Input
-                id="document-title"
-                ariaLabel="タイトル"
-                autocomplete="off"
-                :value="titleDraft"
-                :on-value-change="(v: string) => (titleDraft = v)"
-                :on-blur="() => void commitTitle()"
-              />
-            </div>
-            <h1 v-else class="text-2xl font-semibold break-words">{{ title }}</h1>
-            <p class="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+            <!-- 書き込める人は見出しをそのまま書き換えて改名できる（フォーカスが外れたときと Enter で送る）。
+                 枠を付けず、閲覧の見出しと同じ大きさで出す -->
+            <input
+              v-if="canWrite"
+              id="document-title"
+              aria-label="タイトル"
+              autocomplete="off"
+              placeholder="無題"
+              class="doc-title w-full bg-transparent outline-none placeholder:text-muted-foreground/50"
+              :value="titleDraft"
+              @input="titleDraft = ($event.target as HTMLInputElement).value"
+              @blur="void commitTitle()"
+              @keydown="onTitleKeydown"
+            />
+            <h1 v-else class="doc-title break-words">{{ title }}</h1>
+            <p class="mt-2 flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
               <span>
                 更新 <time :datetime="meta.updated_at">{{ formatTaskDate(meta.updated_at) }}</time>
               </span>
-              <span v-if="saveLabel" role="status" data-save-state>{{ saveLabel }}</span>
+              <template v-if="saveLabel">
+                <span aria-hidden="true">·</span>
+                <span role="status" data-save-state>{{ saveLabel }}</span>
+              </template>
             </p>
             <p v-if="titleError" role="alert" class="text-sm text-destructive">{{ titleError }}</p>
           </div>
@@ -652,6 +658,14 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
 </template>
 
 <style>
+/* ドキュメントの題。入力欄と閲覧の見出しで同じ大きさにする */
+.doc-title {
+  font-size: 2.25rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
 /* 本文のタスク参照の後ろに付ける、関連タスクの状態と題の札（閲覧とエディタで同じ） */
 .doc-task-chip {
   display: inline-flex;
