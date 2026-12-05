@@ -32,7 +32,7 @@ async fn admin_auth_methods_returns_no_secrets_and_rejects_non_admin() {
         id: Set(Uuid::new_v4()),
         user_id: Set(target.id),
         provider: Set("github".into()),
-        provider_user_id: Set("SECRET-PROVIDER-UID".into()),
+        provider_user_id: Set(format!("SECRET-PROVIDER-UID-{}", Uuid::new_v4())),
         provider_email: Set(Some("gh@example.com".into())),
         instance_url: Set(None),
         access_token_enc: Set(Some("SECRET-ACCESS-TOKEN".into())),

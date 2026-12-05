@@ -1,15 +1,15 @@
 ---
 title: OAuth ログイン
-description: GitHub・GitLab・Google・汎用 OIDC によるログインと新規登録、アカウントの連携
+description: GitHub・GitLab・Google・汎用 OIDC によるログインと新規登録、Discord を含むアカウントの連携
 status: implemented
-updated: 2026-11-19
+updated: 2026-12-02
 sidebar:
   order: 2
 ---
 
 ## 概要
 
-メール + パスワード認証（Argon2id）に加えて、GitHub・GitLab・Google・汎用 OIDC でのログインと新規登録ができる。Authorization Code + PKCE のみを使い、セッションは既存の Redis セッションと共通である。メール/パスワードの利用者は後から OAuth を連携でき、逆もできる。パスワードの無い OAuth 専用の利用者も許容する。PKCE や state、トークン暗号化といったプロトコル層は外部クレート `auth-core` に置き、プロバイダーの解決と利用者の照合はこのリポジトリの `service::oauth` と `handler::handlers::oauth` が担う。MCP クライアント向けの OAuth の認可サーバーは別物で、[MCP サーバーの OAuth での接続](/dev/features/mcp#oauth-での接続)に書く。
+メール + パスワード認証（Argon2id）に加えて、GitHub・GitLab・Google・汎用 OIDC でのログインと新規登録ができる。Discord のアカウントは、ログインには使わず連携だけできる。Authorization Code + PKCE のみを使い、セッションは既存の Redis セッションと共通である。メール/パスワードの利用者は後から OAuth を連携でき、逆もできる。パスワードの無い OAuth 専用の利用者も許容する。PKCE や state、トークン暗号化といったプロトコル層は外部クレート `auth-core` に置き、プロバイダーの解決と利用者の照合はこのリポジトリの `service::oauth` と `handler::handlers::oauth` が担う。MCP クライアント向けの OAuth の認可サーバーは別物で、[MCP サーバーの OAuth での接続](/dev/features/mcp#oauth-での接続)に書く。
 
 ## 振る舞い
 
@@ -25,6 +25,7 @@ sidebar:
 | Google | `google` | `google` | OIDC | `openid email profile` |
 | 汎用 OIDC | `oidc:{issuer}` | `oidc` | OIDC Discovery | `openid email profile`。Okta・Entra ID・Keycloak などを想定する。設定できる issuer は 1 つだけである |
 | GitHub（PR 承認用） | `github_app` | `github_app` | GitHub App のユーザー認可 | サインインには使わない連携専用 |
+| Discord | `discord` | `discord` | OAuth 2.0 | `identify`。サインインには使わない連携専用 |
 
 ### プロバイダーの設定
 
@@ -40,20 +41,35 @@ sidebar:
 | `OAUTH_GOOGLE_CLIENT_ID` / `OAUTH_GOOGLE_CLIENT_SECRET` | Google の資格情報 |
 | `OAUTH_OIDC_ISSUER_URL` | 汎用 OIDC の issuer。例は `https://accounts.example.com` |
 | `OAUTH_OIDC_CLIENT_ID` / `OAUTH_OIDC_CLIENT_SECRET` | 汎用 OIDC の資格情報 |
-| `OAUTH_ENCRYPTION_KEY` | トークンの暗号鍵の元。ログイン用プロバイダーを 1 つでも有効にするなら必須で、32 文字以上 |
+| `OAUTH_DISCORD_CLIENT_ID` / `OAUTH_DISCORD_CLIENT_SECRET` | Discord の資格情報。[連携専用](#連携専用のプロバイダー)である |
+| `OAUTH_ENCRYPTION_KEY` | トークンの暗号鍵の元。ログイン用プロバイダーか Discord を 1 つでも有効にするなら必須で、32 文字以上 |
 | `OAUTH_DEFAULT_REDIRECT_PATH` | `redirect_after` の省略時の戻り先。既定は `/dashboard` |
 | `GITHUB_APP_CLIENT_ID` / `GITHUB_APP_CLIENT_SECRET` | `github_app` の資格情報。App 連携と同じ値を使う |
+
+### 連携専用のプロバイダー
+
+`github_app` と `discord` は、ログイン済みの利用者のアカウントに結ぶだけで、サインインにも再認証にも使わない。
+
+- ログイン中の利用者にだけ結べる。開始・コールバックとも `link_user_id` が無ければ拒み、これで利用者を作ったりログインしたりはしない。コールバックの時点で半認証になったセッションは `400 invalid-oauth-state` で拒む
+- `list_providers` は `sign_in: false` で返し、サインイン画面（`OAuthButtons.vue`）には出さない
+- ログイン手段には数えない。連携一覧（`/oauth/connections`）も連携ごとに `sign_in: false` を返し、設定画面はこれで数える
+
+### Discord の連携
+
+`discord` は、利用者の Discord アカウントを Task の利用者に紐づける連携である。
+
+- scope は `identify` だけで、メールアドレスは受け取らない。`provider_user_id` に Discord の利用者 ID、`provider_login` に Discord のユーザー名（小文字）を保存する
+- 1 つの Discord アカウントを結べるのは 1 人で、1 人が結べる Discord アカウントは 1 つである
+- 設定画面は、連携一覧の `provider_login` を Discord のユーザー名として出す
 
 ### PR 承認用の連携
 
 `github_app` は、レビュー済みの PR に、レビュワー本人の名義で Approve（マージ可のとき）と変更要求（未解決の High / Medium があるとき）を出すための連携である（[レビュー指摘管理](/dev/features/review-findings)の GitHub 要約コメント）。
 
-- ログイン中の利用者にだけ結べる。開始・コールバックとも `link_user_id` が無ければ拒み、これで利用者を作ったりログインしたりはしない
-- `list_providers` は `sign_in: false` で返し、サインイン画面（`OAuthButtons.vue`）には出さない
+- [連携専用](#連携専用のプロバイダー)である
 - 資格情報は `GITHUB_APP_CLIENT_ID` / `GITHUB_APP_CLIENT_SECRET` である。`OAUTH_ENCRYPTION_KEY` が無ければ有効にしない
 - トークンの権限は「App の権限 ∩ 本人の権限」で、scope は無い。`/user` だけを読み、App の Email addresses 権限が要る `/user/emails` は読まない
 - トークンは既定で 8 時間で切れる。使う側（要約ジョブ）が期限の近いトークンをリフレッシュトークンで更新し、回転した新しいトークンを保存し直す（`service::oauth::github_app`）
-- ログイン手段には数えない。連携一覧（`/oauth/connections`）も連携ごとに `sign_in: false` を返し、設定画面はこれで数える
 
 ### GitLab self-hosted
 
@@ -104,6 +120,7 @@ self-hosted の利用には、対象インスタンスに管理者がシステ�
 | compose の環境変数 | `backend.environment` に列挙したキーしかコンテナへ渡らない。Dokploy の Environment に入れるだけでは足りず、`docker-compose.prod.yml` 側にも書く |
 | Redirect URI | `{APP_ORIGIN}/api/v1/auth/oauth/{provider}/callback`。`/api` を含める |
 | `github_app` の Callback URL | GitHub App の設定に `{APP_ORIGIN}/api/v1/auth/oauth/github_app/callback` を足す。App の Callback URL は複数登録できるので、インストール時のユーザー認可の URL は残す |
+| `discord` の Redirect URI | Discord Developer Portal の OAuth2 の Redirects に `{APP_ORIGIN}/api/v1/auth/oauth/discord/callback` を登録する |
 | `APP_BASE_URL` | compose で `${APP_ORIGIN}/api` を渡す |
 | `EMAIL_VERIFICATION_APP_URL` | `APP_ORIGIN` と同じ値。コールバック後に利用者を戻す先を `build_frontend_redirect` がこれから組む。`/api` は付かない |
 | `OAUTH_ENCRYPTION_KEY` | 32 文字以上の文字列。実際の鍵は `auth_core::crypto` の HKDF が導出する。生成の例は `openssl rand -base64 48` である |
@@ -208,9 +225,9 @@ flowchart TD
 
 ログイン済みの利用者は次の順に OAuth を接続する。
 
-1. ログイン済みで `GET /v1/auth/oauth/{provider}` をリクエストする。直近 300 秒以内の本人確認（[再認証](/dev/features/auth/passkeys#再認証)）が要り、満たさなければ `403`（`reauth-required`）を返す。連携専用の `github_app` は、ログインにも再認証にも使えず、足しても再認証の手段が増えないので要らない。開始者の `link_user_id` を state に保存する
-2. コールバックは、セッションの利用者が `link_user_id` と同じかを確かめる。違えば `400 invalid-oauth-state` を返す
-3. 現在のセッションの利用者に `oauth_connections` の行を追加する
+1. ログイン済みで `GET /v1/auth/oauth/{provider}` をリクエストする。直近 300 秒以内の本人確認（[再認証](/dev/features/auth/passkeys#再認証)）が要り、満たさなければ `403`（`reauth-required`）を返す。連携専用のプロバイダー（`github_app`・`discord`）は、ログインにも再認証にも使えず、足しても再認証の手段が増えないので要らない。開始者の `link_user_id` を state に保存する
+2. コールバックは、セッションの利用者が `link_user_id` と同じかを確かめる。違えば `400 invalid-oauth-state` を返す。開始の後にセッションが失効していれば `401 unauthorized`、利用者が凍結されていれば `403 account-suspended` を返し、どちらもトークンを交換しない
+3. 現在のセッションの利用者に `oauth_connections` の行を追加する。利用者の行をロックしたトランザクションの中で重複を確かめて追加する
 
 重複の扱いは次のとおりである。
 
@@ -226,7 +243,7 @@ flowchart TD
 
 `GET /v1/auth/oauth/{provider}?reauth=true` は、ログイン済みの利用者が、既に結んだ連携で本人確認する。パスキーの追加と削除の前に求める再認証の一手段である（[パスキー認証](/dev/features/auth/passkeys#再認証)）。
 
-- ログインしていない、半認証、ログインに使えないプロバイダー（`github_app`）は `401`。
+- ログインしていない、半認証、ログインに使えないプロバイダー（`github_app`・`discord`）は `401`。
 - コールバックは、プロバイダーの利用者が、本人に結んだ連携と一致した時だけ、セッションに本人確認の時刻を残す。一致しなければ時刻を残さず、`error_redirect_after` へ `?oauth_error=` を付けて戻す（JSON の頁で止めない）。利用者も連携も作らない。
 - 連携は足さず、セッションも作り直さない。`gitlab`・`gitlab_selfhosted`・`oidc` の認可 URL には `prompt=login` を付ける。
 - 連携の追加（`link`）は、再認証として数えない。連携の追加自体にも再認証を求める（[連携の追加](#連携の追加)）。連携が再認証の手段なので、cookie だけで足せると、盗んだ者が自分の連携で再認証を満たしてしまう。
@@ -235,13 +252,13 @@ flowchart TD
 
 `DELETE /v1/auth/oauth/connections/{provider}` の `{provider}` には開始用 slug か DB の `provider` の値を指定する。`gitlab_selfhosted` はクエリの `instance_url` が必須で、無ければ `400` を返す。接続が無ければ `404 oauth-connection-not-found` を返す。
 
-最後の認証手段は解除できない。ログイン用の連携が 1 件以下で、パスワードが無く、パスキーも無いときの解除を `403 oauth-last-auth-method` で拒む。判定は利用者の行をロックしたトランザクションの中で行う。`github_app` の連携は件数に数えず、`github_app` 自体の解除はこの判定にかけない。
+最後の認証手段は解除できない。ログイン用の連携が 1 件以下で、パスワードが無く、パスキーも無いときの解除を `403 oauth-last-auth-method` で拒む。判定は利用者の行をロックしたトランザクションの中で行う。連携専用のプロバイダー（`github_app`・`discord`）の連携は件数に数えず、それ自体の解除はこの判定にかけない。
 
 パスワードが NULL の利用者へのパスワード認証は `401 invalid-credentials` を返す。
 
 ### ログイン名の保存
 
-`provider_login` はログイン・連携のたびに `ProviderUserInfo.username` を小文字にして保存し直す。本人の識別には `provider_user_id` を使う。`provider_login` はコミット作者を Task の利用者に解決する用途（[Git ホスティングとタスクの連携](/dev/features/tasks/github-tasks)のアクティビティ）と、レビュー画面の「自分が作成した PR」の判定（[レビュー指摘管理](/dev/features/review-findings)の画面）に使う。
+`provider_login` はログイン・連携のたびに `ProviderUserInfo.username` を小文字にして保存し直す。本人の識別には `provider_user_id` を使う。`provider_login` はコミット作者を Task の利用者に解決する用途（[Git ホスティングとタスクの連携](/dev/features/tasks/github-tasks)のアクティビティ）、レビュー画面の「自分が作成した PR」の判定（[レビュー指摘管理](/dev/features/review-findings)の画面）、設定画面での Discord のユーザー名の表示に使う。
 
 列を足す前からある接続は空のまま残るので、連携一覧（`GET /v1/auth/oauth/connections`）を開いたときに保存済みのアクセストークンでプロバイダーに問い合わせて補完する。補完の規則は次のとおりである。
 
@@ -274,7 +291,7 @@ flowchart TD
 |---|---|---|---|
 | `id` | UUID | PK | |
 | `user_id` | UUID | NOT NULL, FK users CASCADE | |
-| `provider` | VARCHAR | NOT NULL | `github` / `gitlab` / `gitlab_selfhosted` / `google` / `oidc:{issuer}` / `github_app` |
+| `provider` | VARCHAR | NOT NULL | `github` / `gitlab` / `gitlab_selfhosted` / `google` / `oidc:{issuer}` / `github_app` / `discord` |
 | `provider_user_id` | VARCHAR | NOT NULL | プロバイダー側の不変の利用者 ID |
 | `provider_email` | VARCHAR | NULL 可 | プロバイダーが返したメール。参照用で、主キーとして使わない |
 | `instance_url` | VARCHAR | NULL 可 | GitLab self-hosted のインスタンス URL（例: `https://gitlab.example.com`）。クラウド版は NULL |
@@ -308,7 +325,7 @@ flowchart TD
 | 操作 | 誰が | スコープ |
 |---|---|---|
 | プロバイダー一覧・コールバック | 誰でも | 認証不要。コールバックは公開エンドポイントである |
-| 認可の開始 | 誰でも。`github_app` はログイン中の利用者のみ | 認証不要 |
+| 認可の開始 | 誰でも。連携専用のプロバイダー（`github_app`・`discord`）はログイン中の利用者のみ | 認証不要 |
 | 連携一覧・解除 | ログイン中の本人 | セッション専用 |
 | パスワードの新規設定 | ログイン中の本人 | セッション専用 |
 
@@ -349,3 +366,5 @@ flowchart TD
 | 2026-11-04 | `gitlab_selfhosted` の `email_verified` は採らず `false` で作る | 記録なし |
 | 2026-11-04 | 設定画面は連携一覧の `sign_in` でログイン手段を数える | プロバイダー一覧の `sign_in` で引くと、GitHub App の設定を外した後に残った連携をログイン手段に数えてしまう |
 | 2026-11-04 | `APP_BASE_URL` に `${APP_ORIGIN}/api` を渡す | `${APP_ORIGIN}` にすると、認可画面から `/v1/auth/...` へ戻されて frontend のルーティングに落ち、コールバックが届かない |
+| 2026-12-02 | Discord は連携専用にし、サインインと再認証に使わない（TASK-618） | 求めているのは Discord アカウントと利用者の紐づけで、ログイン手段を増やすことではない |
+| 2026-12-02 | Discord の scope は `identify` だけにする（TASK-618） | 紐づけに要るのは利用者 ID とユーザー名だけである |

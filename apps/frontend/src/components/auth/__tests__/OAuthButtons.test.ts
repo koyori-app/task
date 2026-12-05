@@ -66,10 +66,11 @@ describe('OAuthButtons', () => {
     expect(bodyButton('GitLab (セルフホスト) で続ける')).toBeTruthy();
   });
 
-  it('サインインに使えない連携専用のプロバイダー（PR 承認用の GitHub）は出さない', async () => {
+  it('サインインに使えない連携専用のプロバイダー（PR 承認用の GitHub と Discord）は出さない', async () => {
     stubProviders([
       { provider: 'github', requires_instance_url: false, sign_in: true },
       { provider: 'github_app', requires_instance_url: false, sign_in: false },
+      { provider: 'discord', requires_instance_url: false, sign_in: false },
     ]);
     mountButtons();
     await flushPromises();
@@ -77,6 +78,7 @@ describe('OAuthButtons', () => {
     expect(bodyButton('GitHub で続ける')).toBeTruthy();
     expect(bodyButton('GitHub（PR 承認用） で続ける')).toBeUndefined();
     expect(document.body.textContent).not.toContain('PR 承認用');
+    expect(document.body.textContent).not.toContain('Discord');
   });
 
   it('連携専用のプロバイダーしか無ければ区切りも描画しない', async () => {

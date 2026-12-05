@@ -239,10 +239,10 @@ async fn oauth_connection_count<C: ConnectionTrait>(
     // 2 つの判定は直列にならない。パスキー削除のコミット前に解除の側がパスキーの件数を読むと、
     // 判定を通ったあと、このロックの解放を待って連携を削除し、認証手段がゼロになる余地が残る。
     //
-    // 連携専用のプロバイダー（PR 承認用の GitHub）はログイン手段に数えない
+    // 連携専用のプロバイダーはログイン手段に数えない
     let rows = oauth_connections::Entity::find()
         .filter(oauth_connections::Column::UserId.eq(user_id))
-        .filter(oauth_connections::Column::Provider.ne(crate::oauth::GITHUB_APP_PROVIDER))
+        .filter(oauth_connections::Column::Provider.is_not_in(crate::oauth::LINK_ONLY_PROVIDERS))
         .lock_exclusive()
         .all(db)
         .await?;

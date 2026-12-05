@@ -11,13 +11,13 @@ use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect,
+    QuerySelect, TransactionTrait,
 };
 use thiserror::Error;
 use tracing::{debug, warn};
 
 use crate::error::{ServerError, internal_server_error};
-use crate::extractors::{AuthUser, CurrentUser, OptionalAuthUser};
+use crate::extractors::{AuthUser, CurrentUser, OptionalAuthUser, user_from_session};
 use crate::openapi::OAuthErrors;
 use auth_core::client::{TokenResponse, exchange_code};
 use auth_core::crypto::{decrypt_token, encrypt_token};
@@ -34,8 +34,8 @@ use service::db::{is_postgres_unique_violation, with_transaction};
 use service::email::normalize_email;
 use service::login_session::establish_login_session;
 use service::oauth::{
-    GITHUB_APP_PROVIDER, OAuthSettings, OAuthStatePayload, consume_state, get_credentials,
-    resolve_provider, store_state,
+    DISCORD_PROVIDER, GITHUB_APP_PROVIDER, LINK_ONLY_PROVIDERS, OAuthSettings, OAuthStatePayload,
+    consume_state, get_credentials, resolve_provider, store_state,
 };
 use service::passkeys::count_user_passkeys;
 use service::reauth::{mark_reauthed, require_recent_auth};
@@ -281,7 +281,7 @@ pub async fn oauth_start(
     }
     // ログイン中の開始は、連携を足す操作になる。cookie だけで通すと、盗んだ者が自分の外部アカウントを
     // 結び、その連携で再認証を満たせてしまう（再認証の手段を足す操作なので、再認証を要する）。
-    // 連携専用のプロバイダー（github_app）は、ログインにも再認証にも使えず、足しても手段は増えないので求めない
+    // 連携専用のプロバイダーは、ログインにも再認証にも使えず、足しても手段は増えないので求めない
     if !reauth && optional_auth.0.is_some() && OAuthSettings::is_sign_in_provider(&provider) {
         require_recent_auth(&session, state.settings.reauth_window_secs)?;
     }
@@ -450,8 +450,11 @@ pub async fn oauth_callback(
     if payload.provider != provider {
         return Err(OAuthError::InvalidState);
     }
-    // 開始時に弾いているが、state を作った後にログアウトされても利用者を作らない
-    if !OAuthSettings::is_sign_in_provider(&provider) && payload.link_user_id.is_none() {
+    // 開始時に弾いているが、state を作った後にログアウトされても利用者を作らず、
+    // 2FA の前まで戻ったセッションにも結ばない
+    if !OAuthSettings::is_sign_in_provider(&provider)
+        && (payload.link_user_id.is_none() || session.get::<bool>("half_authed").unwrap_or(false))
+    {
         return Err(OAuthError::InvalidState);
     }
 
@@ -459,6 +462,10 @@ pub async fn oauth_callback(
         let session_user_id: Option<Uuid> = session.get("user_id");
         if session_user_id != Some(link_user_id) {
             return Err(OAuthError::InvalidState);
+        }
+        // 開始の後に失効したセッションへ結ぶと、下の establish_login_session で有効に戻ってしまう
+        if user_from_session(&session, &state).await?.is_suspended {
+            return Err(OAuthError::AccountSuspended);
         }
     }
     if payload.reauth
@@ -633,13 +640,14 @@ async fn finish_oauth_reauth(
 }
 
 /// discovery で列挙する OAuth プロバイダー slug と、self-hosted インスタンス URL 入力の要否。
-const OAUTH_PROVIDER_SLUGS: [(&str, bool); 6] = [
+const OAUTH_PROVIDER_SLUGS: [(&str, bool); 7] = [
     ("github", false),
     ("gitlab", false),
     ("gitlab_selfhosted", true),
     ("google", false),
     ("oidc", false),
     (GITHUB_APP_PROVIDER, false),
+    (DISCORD_PROVIDER, false),
 ];
 
 #[axum::debug_handler]
@@ -765,10 +773,10 @@ pub async fn disconnect_connection(
 
             // 連携専用のプロバイダーはログイン手段に数えない（それだけ残るとログインできない）。
             // 解除してもログイン手段は減らないので、最後の手段の検査はログイン用の連携だけにかける
-            if connection.provider != GITHUB_APP_PROVIDER {
+            if OAuthSettings::is_sign_in_provider(&connection.provider) {
                 let connection_count = oauth_connections::Entity::find()
                     .filter(oauth_connections::Column::UserId.eq(auth.user_id))
-                    .filter(oauth_connections::Column::Provider.ne(GITHUB_APP_PROVIDER))
+                    .filter(oauth_connections::Column::Provider.is_not_in(LINK_ONLY_PROVIDERS))
                     .count(txn)
                     .await?;
 
@@ -875,15 +883,23 @@ async fn resolve_user_and_connection(
     }
 
     if let Some(link_user_id) = link_user_id {
+        // 別々のアカウントを同時に結んでも 1 件になるよう、利用者の行で直列にする
+        let txn = state.db.begin().await?;
+        users::Entity::find_by_id(link_user_id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or(OAuthError::Unauthorized)?;
         ensure_no_provider_conflict(
-            &state.db,
+            &txn,
             link_user_id,
             db_provider,
             normalized_instance.as_deref(),
         )
         .await?;
-        insert_connection(
+        insert_connection_txn(
             state,
+            &txn,
             link_user_id,
             db_provider,
             normalized_instance.as_deref(),
@@ -891,6 +907,7 @@ async fn resolve_user_and_connection(
             token,
         )
         .await?;
+        txn.commit().await?;
         return Ok(link_user_id);
     }
 
@@ -968,7 +985,7 @@ async fn find_connection(
 }
 
 async fn ensure_no_provider_conflict(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
     user_id: Uuid,
     provider: &str,
     instance_url: Option<&str>,
@@ -987,26 +1004,6 @@ async fn ensure_no_provider_conflict(
     }
 
     Ok(())
-}
-
-async fn insert_connection(
-    state: &AppState,
-    user_id: Uuid,
-    provider: &str,
-    instance_url: Option<&str>,
-    provider_info: &ProviderUserInfo,
-    token: &TokenResponse,
-) -> Result<(), OAuthError> {
-    insert_connection_txn(
-        state,
-        &state.db,
-        user_id,
-        provider,
-        instance_url,
-        provider_info,
-        token,
-    )
-    .await
 }
 
 async fn insert_connection_txn(

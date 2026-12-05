@@ -22,6 +22,11 @@ pub struct OAuthSettings {
     /// GitHub App のユーザー認可（PR を利用者本人の名義で Approve するための連携）。
     /// ログインには使わない（[`OAuthSettings::is_sign_in_provider`]）
     pub github_app: Option<ProviderConfig>,
+    /// Discord アカウントの連携。ログインには使わない（[`OAuthSettings::is_sign_in_provider`]）
+    pub discord: Option<ProviderConfig>,
+    /// 統合テストのモックの宛先。環境変数からは入らない
+    #[cfg(feature = "test-support")]
+    pub discord_test_endpoints: Option<auth_core::provider::ProviderEndpoints>,
 }
 
 /// 運用者が許した GitLab self-hosted の instance と、その instance に登録した OAuth app の資格情報。
@@ -41,6 +46,12 @@ struct InstanceCredentials {
 
 /// GitHub App のユーザー認可の provider slug。DB の `provider` も同じ値。
 pub const GITHUB_APP_PROVIDER: &str = "github_app";
+
+/// Discord の provider slug。DB の `provider` も同じ値。
+pub const DISCORD_PROVIDER: &str = auth_core_discord::SLUG;
+
+/// 既存の利用者への連携専用で、ログインにも再認証にも使わないプロバイダー。
+pub const LINK_ONLY_PROVIDERS: [&str; 2] = [GITHUB_APP_PROVIDER, DISCORD_PROVIDER];
 
 #[derive(Clone, Debug)]
 pub struct OidcConfig {
@@ -96,11 +107,17 @@ impl OAuthSettings {
             _ => None,
         };
 
+        let discord = pair_config(
+            env_var("OAUTH_DISCORD_CLIENT_ID"),
+            env_var("OAUTH_DISCORD_CLIENT_SECRET"),
+        );
+
         let has_providers = github.is_some()
             || gitlab.is_some()
             || !gitlab_selfhosted_instances.is_empty()
             || google.is_some()
-            || oidc.is_some();
+            || oidc.is_some()
+            || discord.is_some();
 
         let encryption_key =
             parse_encryption_key(env_var("OAUTH_ENCRYPTION_KEY").as_deref(), has_providers)?;
@@ -127,6 +144,9 @@ impl OAuthSettings {
             google,
             oidc,
             github_app,
+            discord,
+            #[cfg(feature = "test-support")]
+            discord_test_endpoints: None,
         })
     }
 
@@ -153,16 +173,18 @@ impl OAuthSettings {
             "google" => self.google.is_some(),
             "oidc" => self.oidc.is_some(),
             GITHUB_APP_PROVIDER => self.github_app.is_some(),
+            DISCORD_PROVIDER => self.discord.is_some(),
             _ => false,
         }
     }
 
-    /// サインインに使えるプロバイダーか。`github_app` は既存の利用者への連携専用で、
+    /// サインインに使えるプロバイダーか。[`LINK_ONLY_PROVIDERS`] は既存の利用者への連携専用で、
     /// これで新しくログインしたり利用者を作ったりはしない。
     pub fn is_sign_in_provider(provider_slug: &str) -> bool {
-        provider_slug != GITHUB_APP_PROVIDER
+        !LINK_ONLY_PROVIDERS.contains(&provider_slug)
     }
 
+    /// ログインに使えるプロバイダーが 1 つでも在るか。
     pub fn has_any_provider(&self) -> bool {
         self.github.is_some()
             || self.gitlab.is_some()
@@ -172,7 +194,7 @@ impl OAuthSettings {
     }
 
     /// 結んだ連携（DB の provider キーと instance）で再認証を始められるなら、開始用の slug を返す。
-    /// ログインに使えぬ連携（`github_app`）、設定から外したプロバイダー、許可の一覧から外した instance、
+    /// ログインに使えぬ連携（[`LINK_ONLY_PROVIDERS`]）、設定から外したプロバイダー、許可の一覧から外した instance、
     /// issuer を替える前の OIDC の連携は、再認証に使えぬので `None`。
     pub fn reauth_provider_slug(
         &self,
@@ -202,9 +224,8 @@ impl OAuthSettings {
     /// DB に保存する provider キー（汎用 OIDC は `oidc:{issuer}`）。
     pub fn db_provider_key(&self, provider_slug: &str) -> Option<String> {
         match provider_slug {
-            "github" | "gitlab" | "gitlab_selfhosted" | "google" | GITHUB_APP_PROVIDER => {
-                Some(provider_slug.to_string())
-            }
+            "github" | "gitlab" | "gitlab_selfhosted" | "google" | GITHUB_APP_PROVIDER
+            | DISCORD_PROVIDER => Some(provider_slug.to_string()),
             "oidc" => self.oidc.as_ref().map(|c| format!("oidc:{}", c.issuer_url)),
             _ => None,
         }
@@ -367,6 +388,9 @@ mod tests {
             gitlab_selfhosted_instances: Vec::new(),
             google: None,
             github_app: None,
+            discord: None,
+            #[cfg(feature = "test-support")]
+            discord_test_endpoints: None,
             oidc: Some(OidcConfig {
                 issuer_url: "https://idp.example.com".to_string(),
                 client_id: "id".to_string(),
@@ -403,6 +427,9 @@ mod tests {
             .unwrap(),
             google: None,
             github_app: Some(config("app")),
+            discord: Some(config("discord")),
+            #[cfg(feature = "test-support")]
+            discord_test_endpoints: None,
             oidc: Some(OidcConfig {
                 issuer_url: "https://idp.example.com".to_string(),
                 client_id: "id".to_string(),
@@ -415,6 +442,8 @@ mod tests {
         );
         // 連携専用の GitHub App はログインにも再認証にも使えない
         assert_eq!(settings.reauth_provider_slug("github_app", None), None);
+        // 連携専用の Discord も同じ
+        assert_eq!(settings.reauth_provider_slug("discord", None), None);
         // 設定に無いプロバイダーは開始できない
         assert_eq!(settings.reauth_provider_slug("gitlab", None), None);
         assert_eq!(settings.reauth_provider_slug("google", None), None);
@@ -568,6 +597,9 @@ mod tests {
             google: None,
             oidc: None,
             github_app: None,
+            discord: None,
+            #[cfg(feature = "test-support")]
+            discord_test_endpoints: None,
         };
         assert!(settings.is_provider_configured("gitlab_selfhosted"));
         assert!(

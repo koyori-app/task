@@ -42,7 +42,10 @@ async fn session_from_parts(parts: &mut Parts, state: &AppState) -> Result<Sessi
         .map_err(|_| AuthError::Internal(anyhow::anyhow!("session layer missing")))
 }
 
-async fn user_from_session(session: &Session, state: &AppState) -> Result<users::Model, AuthError> {
+pub(crate) async fn user_from_session(
+    session: &Session,
+    state: &AppState,
+) -> Result<users::Model, AuthError> {
     let user_id = session
         .get::<Uuid>("user_id")
         .ok_or(AuthError::Unauthorized)?;

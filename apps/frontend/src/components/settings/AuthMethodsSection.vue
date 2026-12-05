@@ -2,6 +2,7 @@
 import { useQueryClient } from '@tanstack/vue-query';
 import {
   PhCheckCircle,
+  PhDiscordLogo,
   PhGithubLogo,
   PhGitlabLogoSimple,
   PhGoogleLogo,
@@ -281,6 +282,7 @@ const PROVIDER_ICONS: Record<string, Component> = {
   gitlab_selfhosted: PhGitlabLogoSimple,
   google: PhGoogleLogo,
   oidc: PhShieldCheck,
+  discord: PhDiscordLogo,
 };
 
 function providerIcon(provider: string): Component {
@@ -288,6 +290,7 @@ function providerIcon(provider: string): Component {
 }
 
 function providerHint(provider: OAuthProvider): string {
+  if (provider.provider === 'discord') return 'Discord アカウントを連携します';
   if (!provider.requires_instance_url) {
     return `${providerLabel(provider.provider)} アカウントでサインインできるようにします`;
   }
@@ -302,7 +305,7 @@ async function onLink(provider: OAuthProvider, resumedInstanceUrl?: string) {
     : undefined;
   if (provider.requires_instance_url && (!instanceUrl || instanceAlreadyLinked(provider))) return;
   // ログインに使える連携を足すには、直近の本人確認が要る。全画面で移る前に問い、要れば先に確かめる
-  // （連携専用の GitHub App は再認証の手段にならないので要らない）
+  // （連携専用のプロバイダーは再認証の手段にならないので要らない）
   if (
     provider.sign_in &&
     !(await gate({
@@ -328,6 +331,15 @@ async function onLink(provider: OAuthProvider, resumedInstanceUrl?: string) {
     errorRedirectAfter: SECURITY_PATH,
     instanceUrl,
   });
+}
+
+function unlinkWarning(connection: OAuthConnection): string {
+  if (connection.sign_in) {
+    return `${connectionProviderLabel(connection.provider)} でサインインできなくなります。`;
+  }
+  return connection.provider === 'discord'
+    ? 'Discord アカウントとの紐づけを解除します。'
+    : 'レビューした PR を、あなたの名義で Approve・変更要求しなくなります。';
 }
 
 function askUnlink(key: string) {
@@ -431,6 +443,12 @@ async function onPasswordSet() {
             <p v-if="item.connection.provider_email" class="text-muted-foreground text-xs">
               {{ item.connection.provider_email }}
             </p>
+            <p
+              v-if="item.connection.provider === 'discord' && item.connection.provider_login"
+              class="text-muted-foreground text-xs"
+            >
+              {{ item.connection.provider_login }}
+            </p>
             <p class="text-muted-foreground text-xs">
               接続日時 {{ formatConnectedAt(item.connection.connected_at) }}
             </p>
@@ -462,11 +480,7 @@ async function onPasswordSet() {
             <p class="min-w-52 flex-1 text-sm">
               <strong class="font-semibold">{{ item.label }}</strong>
               の連携を解除しますか？
-              {{
-                item.signIn
-                  ? `${item.label} でサインインできなくなります。`
-                  : 'レビューした PR を、あなたの名義で Approve・変更要求しなくなります。'
-              }}
+              {{ unlinkWarning(item.connection) }}
             </p>
             <Button
               type="button"
