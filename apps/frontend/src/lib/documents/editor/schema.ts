@@ -20,7 +20,7 @@ import {
 import { TableCell, TableHeader, TableKit } from '@tiptap/extension-table';
 import { StarterKit } from '@tiptap/starter-kit';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const ALERT_KINDS = ['note', 'tip', 'important', 'warning', 'caution'] as const;
 export type AlertKind = (typeof ALERT_KINDS)[number];
@@ -73,6 +73,40 @@ export const Embed = Node.create({
 
   renderHTML({ HTMLAttributes, node }) {
     return ['div', mergeAttributes(HTMLAttributes, { 'data-embed': '' }), String(node.attrs.url)];
+  },
+});
+
+/**
+ * メンション（`<@利用者ID>`）。属性は利用者 ID だけで、名前は持たない（表示は node-views.ts が
+ * その時点の名前で出す）。Markdown では KFM と同じ `<@ID>` の印になる
+ */
+export const Mention = Node.create({
+  name: 'mention',
+  group: 'inline',
+  inline: true,
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      id: {
+        default: '',
+        parseHTML: (element) => element.getAttribute('data-id') ?? '',
+        renderHTML: (attributes) => ({ 'data-id': attributes.id }),
+      },
+    };
+  },
+
+  parseHTML() {
+    return [{ tag: 'span[data-mention]' }];
+  },
+
+  renderHTML({ HTMLAttributes, node }) {
+    return [
+      'span',
+      mergeAttributes(HTMLAttributes, { 'data-mention': '' }),
+      `<@${String(node.attrs.id)}>`,
+    ];
   },
 });
 
@@ -137,7 +171,7 @@ export const RawBlock = Node.create({
 
 /** エディタが NodeView つきのものに差し替えるノード（名前と属性は同じにする） */
 export type NodeOverrides = Partial<
-  Record<'codeBlock' | 'image' | 'rawBlock' | 'embed', AnyExtension>
+  Record<'codeBlock' | 'image' | 'rawBlock' | 'embed' | 'mention', AnyExtension>
 >;
 
 export function documentExtensions(overrides: NodeOverrides = {}): Extensions {
@@ -178,6 +212,7 @@ export function documentExtensions(overrides: NodeOverrides = {}): Extensions {
     KfmAlert,
     overrides.rawBlock ?? RawBlock,
     overrides.embed ?? Embed,
+    overrides.mention ?? Mention,
     ...(overrides.codeBlock ? [overrides.codeBlock] : []),
     CodeBlockTitle,
   ];

@@ -578,7 +578,7 @@ describe('DocumentDetail 通信の失敗', () => {
     });
   }
 
-  it('作成ダイアログを開いてから担当者候補を取得する', async () => {
+  it('担当者候補は 1 度だけ取得し、作成ダイアログでも使う', async () => {
     const member = { id: 'user-1', username: 'yupix', avatar_url: null };
     const originalFetch = globalThis.fetch;
     const assignableUsers = vi.fn(() => Response.json([member]));
@@ -589,7 +589,6 @@ describe('DocumentDetail 通信の失敗', () => {
     );
     const wrapper = mountDetail();
     await flushPromises();
-    expect(assignableUsers).not.toHaveBeenCalled();
 
     const create = wrapper.findAll('button').find((button) => button.text() === 'タスクを作成')!;
     await create.trigger('click');

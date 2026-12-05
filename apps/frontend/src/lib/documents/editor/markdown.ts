@@ -26,6 +26,7 @@ import remarkParse from 'remark-parse';
 import remarkStringify, { type Options as StringifyOptions } from 'remark-stringify';
 import { unified } from 'unified';
 
+import { findMarkers } from '@/lib/comment-mention';
 import { parseEmbed } from '@/lib/remark-kfm-embed/_parse';
 import { remarkGfm } from '@/lib/remark-gfm';
 import { MARKER_RE } from '@/lib/remark-koyori-alerts';
@@ -54,10 +55,22 @@ type Mark = { type: string; attrs?: Record<string, unknown> };
 
 function inline(nodes: PhrasingContent[], marks: Mark[]): JSONContent[] {
   const out: JSONContent[] = [];
-  const pushText = (text: string, extra: Mark[] = []) => {
+  const pushPlain = (text: string, all: Mark[]) => {
     if (text === '') return;
-    const all = [...marks, ...extra];
     out.push(all.length ? { type: 'text', text, marks: all } : { type: 'text', text });
+  };
+  // メンションの印（`<@ID>`）はメンションのノードにする。コードの中は字のまま
+  const pushText = (text: string, extra: Mark[] = []) => {
+    const all = [...marks, ...extra];
+    if (all.some((mark) => mark.type === 'code')) return pushPlain(text, all);
+    let last = 0;
+    for (const marker of findMarkers(text)) {
+      pushPlain(text.slice(last, marker.from), all);
+      const mention: JSONContent = { type: 'mention', attrs: { id: marker.id } };
+      out.push(all.length ? { ...mention, marks: all } : mention);
+      last = marker.to;
+    }
+    pushPlain(text.slice(last), all);
   };
   for (const node of nodes) {
     switch (node.type) {
@@ -301,6 +314,10 @@ function leaf(node: JSONContent, inTable: boolean): PhrasingContent[] {
         return [{ type: 'inlineCode', value: node.text ?? '' }];
       }
       return textLeaves(node.text ?? '', inTable);
+    case 'mention': {
+      const id = String(node.attrs?.id ?? '');
+      return findMarkers(`<@${id}>`).length === 1 ? [{ type: 'html', value: `<@${id}>` }] : [];
+    }
     case 'hardBreak':
       // GFM の表のセルは 1 行
       return inTable ? [{ type: 'text', value: ' ' }] : [{ type: 'break' }];

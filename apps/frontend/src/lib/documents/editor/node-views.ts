@@ -2,6 +2,7 @@
  * 編集中の描画（NodeView と装飾）。スキーマは schema.ts と同じで、見た目だけを足す。
  * Vue を使わず DOM で組む。カスタム要素は `_client-registry.ts` が登録したものを使う。
  */
+import { mentionClassNames } from '@koyori-app/ui-vue';
 import { type Extensions, Extension } from '@tiptap/core';
 import { CodeBlockLowlight } from '@tiptap/extension-code-block-lowlight';
 import { Image } from '@tiptap/extension-image';
@@ -9,6 +10,7 @@ import type { Node as PMNode } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet, type NodeView, type ViewMutationRecord } from '@tiptap/pm/view';
 import { common, createLowlight } from 'lowlight';
+import { mentionChip, mentionLabel } from '@/lib/comment-mention';
 import { driveContentProxyPath, driveMediaKind } from '@/lib/rehype-kfm-drive-url';
 import { KFM_MEDIA_TAG } from '@/lib/rehype-kfm-drive-url/_tag';
 import { KFM_EMBED_TAG } from '@/lib/remark-kfm-embed/_tag';
@@ -17,13 +19,16 @@ import { parseGithubPermalink } from '@/lib/remark-kfm-permalink/_parse';
 import { KFM_PERMALINK_TAG } from '@/lib/remark-kfm-permalink/_tag';
 import { deleteIndent, indent, newlineAndIndent, outdent } from './code-indent';
 import { codeTitle } from './markdown';
-import { Embed, RawBlock, documentExtensions } from './schema';
+import type { MentionSource } from './mention';
+import { Embed, Mention, RawBlock, documentExtensions } from './schema';
 
 export const RENDER_DELAY_MS = 500;
 
 export type EditorContext = {
   /** Markdown を閲覧と同じ KFM の HTML（サニタイズ済み）にする。無ければソースのブロックは描かない */
   renderMarkdown?: (markdown: string) => Promise<string | null>;
+  /** メンションの名前の引き表。無ければ札は「不明な利用者」になる */
+  mentions?: MentionSource;
 };
 
 /** 描画の部分だけを持つ要素。中の変化を ProseMirror に読ませない */
@@ -464,6 +469,41 @@ const EmbedView = Embed.extend({
   },
 });
 
+/**
+ * メンションの札。閲覧の remark-kfm-mention と同じ class と字（`@今の名`）で出す。
+ * 名前の表が替わったら（候補の取得が後から終わったときなど）描き直す
+ */
+function mentionView(source: MentionSource | undefined) {
+  return Mention.extend({
+    // 文字としてのコピー・タスクの題への流用では `@名` にする（ID を出さない）
+    renderText: ({ node }) => mentionLabel(source?.lookup(String(node.attrs.id))),
+    addNodeView() {
+      return ({ node }): NodeView => {
+        const id = String(node.attrs.id);
+        const dom = document.createElement('span');
+        dom.dataset.mention = '';
+        dom.dataset.id = id;
+        const label = document.createElement('span');
+        label.className = 'koyori-mention-label';
+        dom.append(label);
+        const draw = () => {
+          const chip = mentionChip(source?.lookup(id), id, source?.currentUserId());
+          dom.className = ['doc-mention', ...mentionClassNames(chip.state, chip.self)].join(' ');
+          label.textContent = chip.label;
+        };
+        draw();
+        const unsubscribe = source?.subscribe(draw);
+        return {
+          dom,
+          update: (next) => next.type === node.type && next.attrs.id === id,
+          ignoreMutation: () => true,
+          destroy: () => unsubscribe?.(),
+        };
+      };
+    },
+  });
+}
+
 /** エディタと履歴の表示に渡す拡張。`documentExtensions()` と同じスキーマ */
 export function editorExtensions(context: EditorContext = {}): Extensions {
   return [
@@ -472,6 +512,7 @@ export function editorExtensions(context: EditorContext = {}): Extensions {
       image: MediaImage,
       rawBlock: rawBlockView(context),
       embed: EmbedView,
+      mention: mentionView(context.mentions),
     }),
     PermalinkPreview,
   ];

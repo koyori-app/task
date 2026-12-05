@@ -47,6 +47,8 @@ import { type OutlineItem, outlineFromElement } from '@/lib/documents/outline';
 import { selectionTitle } from '@/lib/documents/selection';
 import { decorateTaskRefs } from '@/lib/documents/task-ref-chip';
 import { formatTaskDate, taskSeqKey } from '@/lib/task-display';
+import { findMarkers, lookup, toPlainText } from '@/lib/comment-mention';
+import { nameTableOf } from '@/lib/comment-mention-extensions';
 import DocumentOutline from './DocumentOutline.vue';
 // KFM のサイドカー CSS（タスク詳細の TaskDetailHub と同じ組）
 import '@/lib/remark-gfm/style.css';
@@ -224,6 +226,7 @@ function renderMarkdown(markdown: string) {
     description: markdown,
     scope: `doc-${props.fileId}`,
     tenant: props.tenantSlug,
+    mentions: mentionTable.value,
   }).then((rendered) => rendered.html);
 }
 
@@ -301,24 +304,51 @@ onBeforeUnmount(() => {
   window.removeEventListener('click', onLinkClick, true);
 });
 
+// 担当者候補。タスクの作成と、本文のメンション（`@` の候補と札の名前）に使う
+const membersQuery = useAssignableUsersQuery(
+  () => props.tenantId,
+  () => props.projectId,
+);
+const mentionCandidates = computed(() => membersQuery.data.value ?? []);
+// 札の名前の引き表。本文にメンションがあれば、候補を読み終える（失敗も含む）まで閲覧の描画を待つ
+const mentionTable = computed(() => nameTableOf(mentionCandidates.value, {}));
+const mentionsReady = computed(
+  () => !membersQuery.isPending.value || findMarkers(content.value ?? '').length === 0,
+);
+// 描画が出るまでの素の表示。メンションの印は ID を含むので `@名` に直す
+const plainContent = computed(() =>
+  toPlainText(content.value ?? '', (id) => lookup(mentionTable.value, id)),
+);
+
 // ---- 本文の描画（閲覧） ----
 const renderSource = computed(() => content.value);
+// サーバーが先に描いた HTML は名前の表を持たないので、メンションのある本文では使わない
 const useInitialHtml = computed(
-  () => !!props.initialHtml && props.initialSource === renderSource.value,
+  () =>
+    !!props.initialHtml &&
+    props.initialSource === renderSource.value &&
+    findMarkers(renderSource.value ?? '').length === 0,
 );
 const renderedQuery = useQuery(
   computed(() => {
     const text = renderSource.value ?? '';
     return {
-      queryKey: ['render-description', `doc-${props.fileId}`, props.tenantSlug, text] as const,
+      queryKey: [
+        'render-description',
+        `doc-${props.fileId}`,
+        props.tenantSlug,
+        text,
+        mentionTable.value,
+      ] as const,
       queryFn: () =>
         renderOnServer({
           description: text,
           scope: `doc-${props.fileId}`,
           tenant: props.tenantSlug,
+          mentions: mentionTable.value,
         }),
       // エディタが出ている間は、保存のたびに描き直さない
-      enabled: !!text && !useInitialHtml.value && !showEditor.value,
+      enabled: !!text && !useInitialHtml.value && !showEditor.value && mentionsReady.value,
       staleTime: Infinity,
       gcTime: 5 * 60 * 1000,
       retry: TRANSIENT_FAILURE_RETRIES,
@@ -419,11 +449,6 @@ const statusesQuery = useQuery(
     }),
     enabled: createTaskOpen.value,
   })),
-);
-
-const membersQuery = useAssignableUsersQuery(
-  () => props.tenantId,
-  () => (createTaskOpen.value ? props.projectId : null),
 );
 
 function openCreateTask() {
@@ -577,13 +602,15 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
             :tenant="tenantSlug"
             :tasks="linkedTasks"
             :render-markdown="renderMarkdown"
+            :mention-candidates="mentionCandidates"
+            :current-user-id="me?.id ?? null"
             @update:uploading="bodyUploading = $event"
             @outline="outline = $event"
             @create-task="openCreateTask"
           />
           <div v-else ref="view">
             <div v-if="html" class="kfm-content" v-html="html" />
-            <p v-else-if="content" class="text-sm whitespace-pre-wrap">{{ content }}</p>
+            <p v-else-if="content" class="text-sm whitespace-pre-wrap">{{ plainContent }}</p>
             <p v-else class="text-sm text-muted-foreground">本文はまだありません</p>
           </div>
         </div>

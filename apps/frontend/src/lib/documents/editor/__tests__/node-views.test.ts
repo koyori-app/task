@@ -2,6 +2,7 @@ import { Editor } from '@tiptap/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { docToMarkdown, markdownToDoc } from '../markdown';
+import { createMentionSource } from '../mention';
 import { editorExtensions, type EditorContext, RENDER_DELAY_MS } from '../node-views';
 
 const FILE = '/v1/drive/files/0b6f3d4e-1c2a-4f5b-8d9e-0a1b2c3d4e5f/content';
@@ -144,6 +145,24 @@ describe('コードブロックの帯', () => {
     editors.push(editor);
     expect(header(editor).select.disabled).toBe(true);
     expect(header(editor).title.disabled).toBe(true);
+  });
+});
+
+describe('メンションの札', () => {
+  const ID = '01234567-89ab-cdef-0123-456789abcdef';
+
+  it('名前の表が届いたら札を描き直し、文字としては `@名` で出す', () => {
+    const mentions = createMentionSource();
+    const editor = editorOf(`<@${ID}> さん\n`, { mentions });
+    const chip = () => editor.view.dom.querySelector<HTMLElement>('[data-mention]')!;
+    expect(chip().textContent).toBe('@（不明な利用者）');
+
+    mentions.set({ [ID]: { status: 'member', name: 'yupix' } }, ID);
+    expect(chip().textContent).toBe('@yupix');
+    expect(chip().dataset.id).toBe(ID);
+    expect(editor.getText()).toBe('@yupix さん');
+    // 印は名前ではなく ID のまま残る
+    expect(docToMarkdown(editor.getJSON())).toBe(`<@${ID}> さん\n`);
   });
 });
 

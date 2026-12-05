@@ -33,17 +33,21 @@ import {
   Trash2,
 } from '@lucide/vue';
 import { Button } from '@koyori-app/ui-vue';
-import { type Editor, Extension } from '@tiptap/core';
+import { type Editor, Extension, type Range } from '@tiptap/core';
 import { Collaboration } from '@tiptap/extension-collaboration';
 import { CollaborationCaret } from '@tiptap/extension-collaboration-caret';
 import DragHandle from '@tiptap/extension-drag-handle-vue-3';
 import { Suggestion } from '@tiptap/suggestion';
 import { EditorContent, useEditor } from '@tiptap/vue-3';
 import { BubbleMenu } from '@tiptap/vue-3/menus';
+import { PluginKey, type EditorState } from '@tiptap/pm/state';
 import {
   type Component,
+  h,
   onBeforeUnmount,
+  type Ref,
   ref,
+  type ShallowRef,
   shallowRef,
   toRaw,
   useTemplateRef,
@@ -57,6 +61,7 @@ import type { UploadedFile } from '@/lib/drive-upload';
 import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
 import { RemotePointers } from '@/lib/documents/editor/collab-pointer';
 import { docToMarkdown, markdownToDoc } from '@/lib/documents/editor/markdown';
+import { createMentionSource } from '@/lib/documents/editor/mention';
 import { editorExtensions } from '@/lib/documents/editor/node-views';
 import { filterSlashItems, type SlashItem, slashItems } from '@/lib/documents/editor/slash-items';
 import { type OutlineItem, outlineFromDoc } from '@/lib/documents/outline';
@@ -68,6 +73,9 @@ import {
 } from '@/lib/documents/task-ref-chip';
 import { shouldUploadPaste, uploadedFileLink } from '@/lib/paste-upload-extension';
 import { KFM_CONTENT_CLASS } from '@/lib/remark-gfm/content-class';
+import UserAvatar from '@/components/UserAvatar.vue';
+import { filterCandidates, type MentionCandidate } from '@/lib/comment-mention';
+import { nameTableOf } from '@/lib/comment-mention-extensions';
 import DocumentSlashMenu from './DocumentSlashMenu.vue';
 import {
   applyEmbedChoice,
@@ -91,6 +99,9 @@ const props = defineProps<{
   tasks: readonly DriveFileTaskLink[];
   /** ソースのブロックの描画（閲覧と同じ KFM の HTML） */
   renderMarkdown?: (markdown: string) => Promise<string | null>;
+  /** `@` で出すメンションの候補（担当者候補と同じ集合） */
+  mentionCandidates?: readonly MentionCandidate[];
+  currentUserId?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -99,13 +110,67 @@ const emit = defineEmits<{
   'create-task': [];
 }>();
 
-// ---- `/` のメニュー ----
-type SlashState = {
-  items: SlashItem[];
-  command: (item: SlashItem) => void;
+// ---- `/` と `@` の候補のメニュー（キー操作は同じ） ----
+type MenuState<T> = {
+  items: T[];
+  command: (item: T) => void;
   clientRect: (() => DOMRect | null) | null;
 };
-const slash = shallowRef<SlashState | null>(null);
+
+function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref<number>) {
+  return () => {
+    const show = (next: {
+      items: T[];
+      command: (item: T) => void;
+      clientRect?: (() => DOMRect | null) | null;
+    }) => {
+      selected.value = 0;
+      state.value = {
+        items: next.items,
+        command: next.command,
+        clientRect: next.clientRect ?? null,
+      };
+    };
+    return {
+      onStart: show,
+      onUpdate: show,
+      onExit: () => {
+        state.value = null;
+      },
+      onKeyDown: ({ event }: { event: KeyboardEvent }) => {
+        const current = state.value;
+        if (!current) return false;
+        const count = current.items.length;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          if (count === 0) return true;
+          const step = event.key === 'ArrowDown' ? 1 : -1;
+          selected.value = (selected.value + step + count) % count;
+          return true;
+        }
+        if (event.key === 'Enter') {
+          const item = current.items[selected.value];
+          if (!item) return false;
+          current.command(item);
+          return true;
+        }
+        return false;
+      },
+    };
+  };
+}
+
+// 変換中の日本語入力と、コードの中では開かない
+const allowSuggestion = ({
+  editor: target,
+  state,
+  range,
+}: {
+  editor: Editor;
+  state: EditorState;
+  range: Range;
+}) => !target.view.composing && !state.doc.resolve(range.from).parent.type.spec.code;
+
+const slash = shallowRef<MenuState<SlashItem> | null>(null);
 const slashSelected = ref(0);
 const ALL_SLASH_ITEMS = slashItems();
 const slashContext = { attachFile: () => fileInput.value?.click() };
@@ -117,55 +182,57 @@ const SlashCommand = Extension.create({
       Suggestion<SlashItem, SlashItem>({
         editor: this.editor,
         char: '/',
-        // 変換中の日本語入力と、コードの中では開かない
-        allow: ({ editor, state, range }) =>
-          !editor.view.composing && !state.doc.resolve(range.from).parent.type.spec.code,
+        allow: allowSuggestion,
         items: ({ query }) => filterSlashItems(ALL_SLASH_ITEMS, query),
         command: ({ editor, range, props: item }) => item.run(editor, range, slashContext),
-        render: () => {
-          const show = (next: {
-            items: SlashItem[];
-            command: (item: SlashItem) => void;
-            clientRect?: (() => DOMRect | null) | null;
-          }) => {
-            slash.value = {
-              items: next.items,
-              command: next.command,
-              clientRect: next.clientRect ?? null,
-            };
-          };
-          return {
-            onStart: (next) => {
-              slashSelected.value = 0;
-              show(next);
-            },
-            onUpdate: (next) => {
-              slashSelected.value = 0;
-              show(next);
-            },
-            onExit: () => {
-              slash.value = null;
-            },
-            onKeyDown: ({ event }) => {
-              const current = slash.value;
-              if (!current) return false;
-              const count = current.items.length;
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                if (count === 0) return true;
-                const step = event.key === 'ArrowDown' ? 1 : -1;
-                slashSelected.value = (slashSelected.value + step + count) % count;
-                return true;
-              }
-              if (event.key === 'Enter') {
-                const item = current.items[slashSelected.value];
-                if (!item) return false;
-                current.command(item);
-                return true;
-              }
-              return false;
-            },
-          };
-        },
+        render: suggestionMenu(slash, slashSelected),
+      }),
+    ];
+  },
+});
+
+// ---- `@` のメンション ----
+// 名前の引き表。候補の取得が後から終わったら、入っている札を描き直す
+const mentionSource = createMentionSource();
+watch(
+  () => [props.mentionCandidates, props.currentUserId] as const,
+  ([candidates, currentUserId]) =>
+    mentionSource.set(nameTableOf(candidates ?? [], {}), currentUserId ?? null),
+  { immediate: true },
+);
+
+type MentionItem = { id: string; label: string; icon: Component };
+const mention = shallowRef<MenuState<MentionItem> | null>(null);
+const mentionSelected = ref(0);
+
+const MentionSuggestion = Extension.create({
+  name: 'mentionSuggestion',
+  addProseMirrorPlugins() {
+    return [
+      Suggestion<MentionItem, MentionItem>({
+        editor: this.editor,
+        char: '@',
+        pluginKey: new PluginKey('mentionSuggestion'),
+        // 英数字の直後（メールアドレスなど）では開かない
+        allowedPrefixes: [' ', '\u3000', '(', '（', '「', '『'],
+        allow: allowSuggestion,
+        items: ({ query }) =>
+          filterCandidates(props.mentionCandidates ?? [], query, 8).map((user) => ({
+            id: user.id,
+            label: user.username,
+            icon: () => h(UserAvatar, { user, size: 'xs', decorative: true }),
+          })),
+        command: ({ editor: target, range, props: item }) =>
+          target
+            .chain()
+            .focus()
+            .deleteRange(range)
+            .insertContent([
+              { type: 'mention', attrs: { id: item.id.toLowerCase() } },
+              { type: 'text', text: ' ' },
+            ])
+            .run(),
+        render: suggestionMenu(mention, mentionSelected),
       }),
     ];
   },
@@ -267,12 +334,13 @@ const awareness = toRaw(props.awareness);
 const editor = useEditor({
   editable: !props.disabled,
   extensions: [
-    ...editorExtensions({ renderMarkdown: props.renderMarkdown }),
+    ...editorExtensions({ renderMarkdown: props.renderMarkdown, mentions: mentionSource }),
     Collaboration.configure({ document: doc, field: COLLAB_FIELD }),
     CollaborationCaret.configure({ provider: { awareness }, user: { ...props.user } }),
     RemotePointers.configure({ awareness }),
     TaskRefDecorations.configure({ tenant: props.tenant, tasks: () => props.tasks }),
     SlashCommand,
+    MentionSuggestion,
     EmbedPaste.configure({ onChange: onEmbedPaste }),
   ],
   editorProps: {
@@ -633,6 +701,15 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
       :selected="slashSelected"
       :client-rect="slash.clientRect"
       @select="slash.command($event)"
+    />
+
+    <DocumentSlashMenu
+      v-if="mention"
+      :items="mention.items"
+      :selected="mentionSelected"
+      :client-rect="mention.clientRect"
+      label="メンションする人"
+      @select="mention.command($event)"
     />
 
     <DocumentSlashMenu

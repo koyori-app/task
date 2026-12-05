@@ -81,6 +81,22 @@ describe('markdownToDoc / docToMarkdown', () => {
     expect(roundTrip(text)).toBe(text);
   });
 
+  it('メンションの印はメンションのノードになり、コードの中は字のまま', () => {
+    const id = '01234567-89ab-cdef-0123-456789abcdef';
+    const doc = markdownToDoc(`**<@${id.toUpperCase()}>** さん \`<@${id}>\`\n`);
+    const [mention, , code] = doc.content![0]!.content!;
+    expect(mention).toEqual({ type: 'mention', attrs: { id }, marks: [{ type: 'bold' }] });
+    expect(code).toMatchObject({ type: 'text', marks: [{ type: 'code' }] });
+    expect(docToMarkdown(doc)).toBe(`**<@${id}>** さん \`<@${id}>\`\n`);
+    // 形の崩れた ID のノードは書き出さない
+    expect(
+      docToMarkdown({
+        type: 'doc',
+        content: [{ type: 'paragraph', content: [{ type: 'mention', attrs: { id: 'x>' } }] }],
+      }),
+    ).toBe('');
+  });
+
   it('空の段落は落ちる', () => {
     const doc = {
       type: 'doc',
