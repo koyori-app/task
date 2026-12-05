@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { nextTick } from 'vue';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
 import type { components } from '@/generated/api';
 import TaskStatusButton from '../TaskStatusButton.vue';
@@ -106,6 +107,19 @@ describe('TaskStatusButton', () => {
 
     await done.trigger('click');
     expect(wrapper.emitted('update:statusId')).toBeUndefined();
+  });
+
+  // スマホでも ✓ をタップすれば押せない理由が読める（TASK-608 でタップ後のフォーカスを表示の対象から外したため）
+  it('完了条件を満たしていない ✓ をタップすると理由のツールチップを出す', async () => {
+    const wrapper = mountButton({ doneBlocked: true, remainingAssignees: 2 });
+    const done = doneButton(wrapper).element as HTMLElement;
+    const tooltip = () => document.querySelector<HTMLElement>('[role="tooltip"]');
+    expect(tooltip()!.hidden).toBe(true);
+
+    done.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' }));
+    done.focus();
+    await nextTick();
+    expect(tooltip()!.hidden).toBe(false);
   });
 
   it('完了条件を満たしていない間は、メニューの完了扱いの項目も選べない', () => {
