@@ -750,15 +750,19 @@ async fn build_task_detail_response(
     task: tasks::Model,
     viewer_id: Uuid,
 ) -> Result<TaskDetailResponse, AppError> {
-    let custom_field_values = load_task_custom_field_values(&state.db, project_id, task.id).await?;
-    // 説明文の印（`<@利用者ID>`）から id → 表示情報を引く（コメントの `mentions` と同じ形）
-    let mentions =
-        service::mentions::resolve_in_bodies(&state.db, project_id, task.description.as_deref())
-            .await?;
-    let reactions = service::reactions::summaries_for_task(&state.db, task.id, viewer_id).await?;
-    let attachments = service::task_attachments::list_for_task(&state.db, task.id).await?;
+    let task_id = task.id;
+    let description = task.description.clone();
+    // 互いに独立なので並べて引く
+    let (custom_field_values, mentions, reactions, attachments, task) = tokio::try_join!(
+        async { load_task_custom_field_values(&state.db, project_id, task_id).await },
+        // 説明文の印（`<@利用者ID>`）から id → 表示情報を引く（コメントの `mentions` と同じ形）
+        service::mentions::resolve_in_bodies(&state.db, project_id, description.as_deref()),
+        service::reactions::summaries_for_task(&state.db, task_id, viewer_id),
+        service::task_attachments::list_for_task(&state.db, task_id),
+        build_task_response(&state.db, task),
+    )?;
     Ok(TaskDetailResponse {
-        task: build_task_response(&state.db, task).await?,
+        task,
         custom_field_values,
         mentions,
         reactions,
@@ -923,7 +927,7 @@ pub async fn list_tasks(
         .map(TaskSort::from_spec)
         .unwrap_or_else(|| TaskSort::parse(q.sort.as_deref()));
     let limit = q.limit.clamp(1, 200);
-    let total = query.clone().count(&state.db).await?;
+    let total = query.clone().count(&state.db);
 
     // カーソルは並びのキーを持ち回るので、`offset` と混ぜると起点が二重になる。
     // 黙って片方を捨てると呼び出し側の間違いが表に出ないので弾く
@@ -965,11 +969,9 @@ pub async fn list_tasks(
 
     // 「まだ残っているか」は総数との比較ではなく 1 件多く引いて確かめる。
     // 総数は取得中に動くので、比較では終わらない「もっと見る」が残る
-    let mut rows = query
-        .offset(q.offset)
-        .limit(limit + 1)
-        .all(&state.db)
-        .await?;
+    let page = query.offset(q.offset).limit(limit + 1).all(&state.db);
+    // 総数とページは独立なので並べる
+    let (total, mut rows) = tokio::try_join!(total, page)?;
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     let tasks = build_task_responses(&state.db, rows).await?;

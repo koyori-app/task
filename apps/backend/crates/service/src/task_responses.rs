@@ -18,7 +18,9 @@ fn sort_task_labels(task_labels: &mut [LabelResponse]) {
 }
 
 /// tasks::Model の集合からユーザー情報（作成者・担当者）とラベル・種別を埋め込んだ
-/// TaskResponse を組み立てる。関連はバッチ取得（追加クエリ7本）。
+/// TaskResponse を組み立てる。関連はバッチ取得で、互いに独立な取得は 2 波に分けて並べる
+/// （第 1 波: 担当・ラベル付け・種別・blocker・blocking 数、第 2 波: ラベル・利用者）。
+/// 空の ID 集合では問い合わせない。同じ接続（トランザクション）の上で動き、別の接続を使わない。
 pub async fn build_task_responses<C: ConnectionTrait>(
     db: &C,
     task_models: Vec<tasks::Model>,
@@ -28,22 +30,73 @@ pub async fn build_task_responses<C: ConnectionTrait>(
     }
 
     let task_ids: Vec<Uuid> = task_models.iter().map(|t| t.id).collect();
-    let assignee_rows = task_assignees::Entity::find()
-        .filter(task_assignees::Column::TaskId.is_in(task_ids.clone()))
-        .all(db)
-        .await?;
+    let task_type_ids: HashSet<Uuid> = task_models.iter().filter_map(|t| t.task_type_id).collect();
+    let (assignee_rows, task_label_rows, task_type_map, (mut blockers_by_task, blocking_counts)) =
+        tokio::try_join!(
+            async {
+                Ok::<_, AppError>(
+                    task_assignees::Entity::find()
+                        .filter(task_assignees::Column::TaskId.is_in(task_ids.clone()))
+                        .all(db)
+                        .await?,
+                )
+            },
+            async {
+                Ok::<_, AppError>(
+                    task_labels::Entity::find()
+                        .filter(task_labels::Column::TaskId.is_in(task_ids.clone()))
+                        .all(db)
+                        .await?,
+                )
+            },
+            async {
+                if task_type_ids.is_empty() {
+                    return Ok(HashMap::new());
+                }
+                Ok::<_, AppError>(
+                    project_task_types::Entity::find()
+                        .filter(project_task_types::Column::Id.is_in(task_type_ids))
+                        .all(db)
+                        .await?
+                        .into_iter()
+                        .map(|t| (t.id, TaskTypeResponse::from(t)))
+                        .collect::<HashMap<_, _>>(),
+                )
+            },
+            block_relations(db, &task_ids),
+        )?;
 
-    let task_label_rows = task_labels::Entity::find()
-        .filter(task_labels::Column::TaskId.is_in(task_ids.clone()))
-        .all(db)
-        .await?;
-    let label_map: HashMap<Uuid, LabelResponse> = labels::Entity::find()
-        .filter(labels::Column::Id.is_in(task_label_rows.iter().map(|tl| tl.label_id)))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|l| (l.id, l.into()))
-        .collect();
+    let label_ids: HashSet<Uuid> = task_label_rows.iter().map(|tl| tl.label_id).collect();
+    let mut user_ids: HashSet<Uuid> = task_models.iter().map(|t| t.created_by).collect();
+    user_ids.extend(assignee_rows.iter().map(|a| a.user_id));
+    let (label_map, user_map) = tokio::try_join!(
+        async {
+            if label_ids.is_empty() {
+                return Ok(HashMap::new());
+            }
+            Ok::<_, AppError>(
+                labels::Entity::find()
+                    .filter(labels::Column::Id.is_in(label_ids))
+                    .all(db)
+                    .await?
+                    .into_iter()
+                    .map(|l| (l.id, LabelResponse::from(l)))
+                    .collect::<HashMap<_, _>>(),
+            )
+        },
+        async {
+            Ok::<_, AppError>(
+                users::Entity::find()
+                    .filter(users::Column::Id.is_in(user_ids))
+                    .all(db)
+                    .await?
+                    .into_iter()
+                    .map(|u| (u.id, UserSummary::from(u)))
+                    .collect::<HashMap<_, _>>(),
+            )
+        },
+    )?;
+
     let mut labels_by_task: HashMap<Uuid, Vec<LabelResponse>> = HashMap::new();
     for tl in task_label_rows {
         if let Some(label) = label_map.get(&tl.label_id) {
@@ -58,26 +111,6 @@ pub async fn build_task_responses<C: ConnectionTrait>(
         sort_task_labels(task_labels);
     }
 
-    let task_type_map: HashMap<Uuid, TaskTypeResponse> = project_task_types::Entity::find()
-        .filter(
-            project_task_types::Column::Id.is_in(task_models.iter().filter_map(|t| t.task_type_id)),
-        )
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|t| (t.id, t.into()))
-        .collect();
-
-    let mut user_ids: HashSet<Uuid> = task_models.iter().map(|t| t.created_by).collect();
-    user_ids.extend(assignee_rows.iter().map(|a| a.user_id));
-    let user_map: HashMap<Uuid, UserSummary> = users::Entity::find()
-        .filter(users::Column::Id.is_in(user_ids))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|u| (u.id, u.into()))
-        .collect();
-
     let mut assignees_by_task: HashMap<Uuid, Vec<TaskAssigneeSummary>> = HashMap::new();
     for a in assignee_rows {
         if let Some(user) = user_map.get(&a.user_id) {
@@ -91,8 +124,6 @@ pub async fn build_task_responses<C: ConnectionTrait>(
                 });
         }
     }
-
-    let (mut blockers_by_task, blocking_counts) = block_relations(db, &task_ids).await?;
 
     Ok(task_models
         .into_iter()
@@ -155,19 +186,7 @@ async fn block_relations<C: ConnectionTrait>(
          ORDER BY r.blocked_task_id ASC, o.seq_id ASC, o.id ASC",
         [task_ids.to_vec().into()],
     ))
-    .all(db)
-    .await?;
-    let mut blockers: HashMap<Uuid, Vec<TaskBlockerRef>> = HashMap::new();
-    for row in blocker_rows {
-        blockers
-            .entry(row.blocked_task_id)
-            .or_default()
-            .push(TaskBlockerRef {
-                id: row.id,
-                seq_id: row.seq_id,
-            });
-    }
-
+    .all(db);
     let count_rows = BlockingCountRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "SELECT r.blocker_task_id, COUNT(*) AS total
@@ -183,8 +202,19 @@ async fn block_relations<C: ConnectionTrait>(
          GROUP BY r.blocker_task_id",
         [task_ids.to_vec().into()],
     ))
-    .all(db)
-    .await?;
+    .all(db);
+    let (blocker_rows, count_rows) = tokio::try_join!(blocker_rows, count_rows)?;
+    let mut blockers: HashMap<Uuid, Vec<TaskBlockerRef>> = HashMap::new();
+    for row in blocker_rows {
+        blockers
+            .entry(row.blocked_task_id)
+            .or_default()
+            .push(TaskBlockerRef {
+                id: row.id,
+                seq_id: row.seq_id,
+            });
+    }
+
     let counts = count_rows
         .into_iter()
         .map(|row| (row.blocker_task_id, row.total.max(0) as u64))
