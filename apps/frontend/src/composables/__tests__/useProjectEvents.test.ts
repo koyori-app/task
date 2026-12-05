@@ -205,7 +205,7 @@ describe('useProjectEvents', () => {
   });
 
   describe('open', () => {
-    it('最初の open では、接続を始める前から残るキャッシュだけを取り直す', () => {
+    it('最初の open では、接続中に取ったキャッシュも含めて全部取り直す', () => {
       const queryClient = new QueryClient();
       queryClient.setQueryData([...KEYS.list], { tasks: [] });
       vi.advanceTimersByTime(10);
@@ -218,6 +218,7 @@ describe('useProjectEvents', () => {
         }),
         { global: { plugins: [[VueQueryPlugin, { queryClient }]] } },
       );
+      // 接続を始めた後、購読の成立より前に取り終えた（その後の他の人の変更を持たない）キャッシュ
       vi.advanceTimersByTime(10);
       queryClient.setQueryData([...KEYS.task], { tasks: [] });
 
@@ -225,7 +226,7 @@ describe('useProjectEvents', () => {
       vi.advanceTimersByTime(300);
 
       expect(queryClient.getQueryState([...KEYS.list])?.isInvalidated).toBe(true);
-      expect(queryClient.getQueryState([...KEYS.task])?.isInvalidated).toBe(false);
+      expect(queryClient.getQueryState([...KEYS.task])?.isInvalidated).toBe(true);
     });
 
     it('ブラウザの再接続の open では、新しいキャッシュも全部取り直す', () => {
@@ -258,7 +259,7 @@ describe('useProjectEvents', () => {
       expect(invalidated()).toEqual(IN_SCOPE);
     });
 
-    it('プロジェクトを変えたら、新しい購読の最初の open として扱う', async () => {
+    it('プロジェクトを変えたら、新しいプロジェクトのキーを取り直す', async () => {
       const projectId = ref<ProjectUuid | null>(PROJECT);
       const { seed, invalidated } = mountComposable(projectId);
       latestSource().emit('open');
@@ -267,11 +268,11 @@ describe('useProjectEvents', () => {
       projectId.value = 'project-2' as ProjectUuid;
       await nextTick();
       vi.advanceTimersByTime(1);
-      seed('otherProject');
+      seed('list', 'otherProject');
       latestSource().emit('open');
       vi.advanceTimersByTime(300);
 
-      expect(invalidated()).toEqual([]);
+      expect(invalidated()).toEqual(['otherProject']);
     });
   });
 

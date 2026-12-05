@@ -82,24 +82,18 @@ export function useProjectEvents(
   let scope: Scope | null = null;
   /** 購読の世代。テナント・プロジェクトが変わるか破棄で進め、古い世代の保留を捨てる */
   let generation = 0;
-  /** この世代で open したことがあるか。2 回目以降の open は再接続 */
-  let opened = false;
-  let connectStartedAt = 0;
 
   // ---- 300ms のまとめの中身 ----
-  /** 他のタブ・他の人・再接続の合図。対象のキーを全部取り直す */
+  /** 他のタブ・他の人・open の合図。対象のキーを全部取り直す */
   let pendingFull = false;
   /** 自分の変更の合図。全部の変更が覆うキーだけ飛ばす */
   let pendingSelf: MutationCovers[] = [];
-  /** 最初の open。この時刻より前に取ったキャッシュだけ取り直す */
-  let pendingStaleBefore: number | null = null;
 
   function resetPending() {
     clearTimeout(invalidateTimer);
     invalidateTimer = undefined;
     pendingFull = false;
     pendingSelf = [];
-    pendingStaleBefore = null;
   }
 
   function flush() {
@@ -107,17 +101,12 @@ export function useProjectEvents(
     const current = scope;
     const full = pendingFull;
     const self = pendingSelf;
-    const staleBefore = pendingStaleBefore;
     pendingFull = false;
     pendingSelf = [];
-    pendingStaleBefore = null;
     if (!current) return;
     const predicate = (query: Query) => {
       if (!isInProjectScope(query.queryKey, current)) return false;
-      if (full) return true;
-      if (self.length && !self.every((covers) => covers(query.queryKey))) return true;
-      const updatedAt = query.state.dataUpdatedAt;
-      return staleBefore !== null && updatedAt > 0 && updatedAt < staleBefore;
+      return full || !self.every((covers) => covers(query.queryKey));
     };
     for (const path of INVALIDATED_PATHS) {
       void queryClient.invalidateQueries({ queryKey: ['get', path], predicate });
@@ -150,14 +139,9 @@ export function useProjectEvents(
   }
 
   function onOpen() {
-    if (opened) {
-      // 再接続。切れていた間の変更には合図が来ないので、必ず取り直す
-      pendingFull = true;
-    } else {
-      // 購読の成立より前に取ったキャッシュには、その間の変更が入っていないことがある
-      opened = true;
-      pendingStaleBefore = connectStartedAt;
-    }
+    // 購読の成立より前（初回は接続中、再接続は切れていた間）の変更には合図が来ない。
+    // 接続中に取り終えたキャッシュもその変更を持たないことがあるので、初回も全部取り直す
+    pendingFull = true;
     schedule();
   }
 
@@ -175,8 +159,6 @@ export function useProjectEvents(
     if (scope?.tenant !== tenant || scope?.project !== project) {
       generation += 1;
       resetPending();
-      opened = false;
-      connectStartedAt = new Date().getTime();
       scope = tenant && project ? { tenant, project } : null;
     }
     if (!scope) return;
