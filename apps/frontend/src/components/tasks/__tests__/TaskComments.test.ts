@@ -9,6 +9,8 @@ import { createPinia, setActivePinia } from 'pinia';
 import TaskComments from '../TaskComments.vue';
 import { useAuthStore } from '@/stores/auth';
 import { resetCommentDrafts } from '@/composables/useCommentDrafts';
+import { stubRenderServer } from '@/composables/__tests__/render-server-stub';
+import { resetRenderedComments } from '@/composables/useRenderedComment';
 import { openMentionPickerSpy } from './comment-editor-stub';
 import type { CommentThread } from '@/composables/useTaskComments';
 import type { ActivityItem } from '@/lib/task-activity';
@@ -1134,6 +1136,12 @@ describe('TaskComments', () => {
 
 describe('TaskComments のメンション', () => {
   const ALICE = '11111111-1111-4111-8111-111111111111';
+  // 本文の描画はサーバの口で行う。同じ描画で答える代役に替える
+  beforeEach(() => {
+    resetRenderedComments();
+    stubRenderServer();
+  });
+  afterEach(() => vi.unstubAllGlobals());
 
   it('本文の <@id> を、対応表の名の札に描く（一覧でも返信でも id は出さない）', async () => {
     const wrapper = mountComments({

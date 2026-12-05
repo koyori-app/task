@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watchEffect } from 'vue';
+import { computed, ref } from 'vue';
 
 import TaskRefHoverCard from '@/components/tasks/TaskRefHoverCard.vue';
 import { hasTaskRefCards } from '@/lib/task-ref-card';
@@ -7,6 +7,7 @@ import MentionHoverCard from '@/components/tasks/MentionHoverCard.vue';
 import type { MentionTable } from '@/lib/comment-mention';
 import { lookup, toPlainText } from '@/lib/comment-mention';
 import { hasMentionCards } from '@/lib/mention-card';
+import { mentionsUsedIn, useRenderedComment } from '@/composables/useRenderedComment';
 import { KFM_CONTENT_CLASS } from '@/lib/remark-gfm/content-class';
 import '@/lib/remark-gfm/style.css';
 import '@/lib/remark-koyori-alerts/style.css';
@@ -20,7 +21,7 @@ import '@/lib/remark-kfm-mermaid/style.css';
  * コメント本文の唯一の描画境界。
  *
  * `v-html` へ渡すのは説明文と同じ markup-renderer が sanitize した HTML だけにする。
- * client 取得のコメントなので描画器は必要になった時に動的 import し、描画中・失敗時は
+ * 描画はサーバ（render-description）で行い、画面のコメントをまとめて送る。描画中・失敗時は
  * UUID を露出しないプレーンテキストへ倒す。
  */
 const props = defineProps<{
@@ -43,38 +44,22 @@ const props = defineProps<{
  */
 const MAX_RENDER_LENGTH = 65_536;
 
-const html = ref<string | null>(null);
 /** v-html の容れ物。札のカード（HoverCard）の委譲先。client で mount した後に入る */
 const bodyEl = ref<HTMLElement | null>(null);
-let renderVersion = 0;
 const plainBody = computed(() => toPlainText(props.body, (id) => lookup(props.mentions ?? {}, id)));
 
-watchEffect(async () => {
-  const version = ++renderVersion;
-  const source = props.body;
-  if (source.length > MAX_RENDER_LENGTH) {
-    html.value = null;
-    return;
-  }
-  const commentId = props.commentId;
-  const mentionsProp = props.mentions;
-  const mentions = mentionsProp ?? {};
-  const currentUserId = props.currentUserId ?? null;
-  const mentionTenant = props.mentionTenant;
-  try {
-    const { renderDescription } = await import('@/lib/markup-renderer');
-    const rendered = await renderDescription(source, {
-      scope: `comment-${commentId}`,
-      profile: 'comment',
-      mentions,
-      currentUserId,
-      mentionTenant,
-      ...(mentionTenant ? { taskRef: { tenant: mentionTenant } } : {}),
-    });
-    if (version === renderVersion) html.value = rendered;
-  } catch {
-    if (version === renderVersion) html.value = null;
-  }
+const html = useRenderedComment(() => {
+  if (props.body.length > MAX_RENDER_LENGTH) return null;
+  return {
+    description: props.body,
+    scope: `comment-${props.commentId}`,
+    profile: 'comment',
+    // 札の表は本文が使う分だけ送る。表が無くても空の表を渡す（印を「不明な利用者」の札にする）
+    mentions: mentionsUsedIn(props.body, props.mentions ?? {}),
+    currentUserId: props.currentUserId ?? null,
+    // KEY-N と札のリンク先。無ければどちらもリンクにしない
+    ...(props.mentionTenant ? { tenant: props.mentionTenant } : {}),
+  };
 });
 </script>
 
