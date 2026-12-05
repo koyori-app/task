@@ -19,7 +19,7 @@ use job::{PasswordResetEmailJob, password_reset_email};
 use payload::password_reset::*;
 use service::auth::{AuthError, create_password_hash, verify_password};
 use service::email::normalize_email;
-use service::{password_reset, password_reset_log};
+use service::{password_attempts, password_reset, password_reset_log};
 
 type AuthSession = axum_session::Session<SessionRedisPool>;
 
@@ -203,9 +203,11 @@ pub async fn password_change(
         .password_hash
         .as_deref()
         .ok_or(AuthError::PasswordNotSet)?;
+    password_attempts::reserve_password_check(&state.redis_client, user.id).await?;
     if !verify_password(&payload.current_password, current_hash)? {
         return Err(AuthError::InvalidCurrentPassword);
     }
+    password_attempts::clear_password_checks(&state.redis_client, user.id).await?;
     let user_id = user.id;
     let password_hash = create_password_hash(&payload.new_password)?;
     let mut active: users::ActiveModel = user.0.into();

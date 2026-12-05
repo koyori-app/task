@@ -19,7 +19,7 @@ use crate::openapi::{
 use crate::{
     AppState,
     error::{AppError, ServerError},
-    handlers::admin_audit::record_audit,
+    handlers::{admin_audit::record_audit, client_key},
 };
 use entity::{system_settings, users};
 use job::AlreadyRegisteredEmailJob;
@@ -38,6 +38,7 @@ use service::db::{is_postgres_unique_violation, with_transaction};
 use service::email::normalize_email;
 use service::email_verification;
 use service::login_session::establish_login_session;
+use service::password_attempts;
 use service::reauth::mark_reauthed;
 use service::storage::StorageError;
 
@@ -57,6 +58,7 @@ use service::storage::StorageError;
 pub async fn login(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Valid(Json(payload)): Valid<Json<LoginRequest>>,
 ) -> Result<impl IntoResponse, AuthError> {
     let LoginRequest { email, password } = payload;
@@ -64,6 +66,9 @@ pub async fn login(
     if entity::users::is_bot_email(&email) {
         return Err(AuthError::Forbidden);
     }
+    // 利用者の検索より前に予約し、429 がメールの登録の有無で変わらないようにする
+    let client = client_key(&headers);
+    password_attempts::reserve_login_attempt(&state.redis_client, &email, &client).await?;
 
     let user = users::Entity::find()
         .filter(users::Column::Email.eq(&email))
@@ -80,6 +85,7 @@ pub async fn login(
     }
 
     let user = user.ok_or(AuthError::InvalidCredentials)?;
+    password_attempts::clear_login_attempts(&state.redis_client, &email, &client).await?;
 
     if !user.email_verified {
         return Err(AuthError::EmailNotVerified);

@@ -128,7 +128,7 @@ sequenceDiagram
 
 | 手段 | 呼び出し | 失敗 |
 |---|---|---|
-| パスワード | `POST /v1/auth/reauth/password`（`password`）。成功は `204` | パスワードを持たない利用者は `400`（`password-not-set`）、誤りは `400`（`invalid-current-password`） |
+| パスワード | `POST /v1/auth/reauth/password`（`password`）。成功は `204` | パスワードを持たない利用者は `400`（`password-not-set`）、誤りは `400`（`invalid-current-password`）。6 回目からは `429`（`too-many-requests`。[パスワードの試行回数の制限](/dev/features/auth/password-reset#パスワードの試行回数の制限)） |
 | 既存のパスキー | `POST /v1/auth/reauth/passkey/start`、続けて `POST /v1/auth/reauth/passkey/finish`（`credential`）。自分のパスキーに限る。challenge は Redis に利用者ごとに 1 つ持ち、`GETDEL` で使い捨てにする。成功は `204` | パスキーが無ければ start が `404`（`passkey-not-found`）。他人のパスキーは `401`、start の無い finish は `400` |
 | 結んだ OAuth の連携 | `GET /v1/auth/oauth/{provider}?reauth=true`（ログイン済みの利用者のみ）。コールバックで、プロバイダーの利用者が、本人に結んだ連携と一致したら立てる。連携は足さず、セッションも作り直さない | ログインしていなければ開始が `401`。ログインに使えないプロバイダー（`github_app`・`discord`）は `401`。別の利用者の連携は、時刻を残さずに `error_redirect_after` へ `?oauth_error=` を付けて戻し、利用者も連携も増えない |
 
