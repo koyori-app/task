@@ -5,7 +5,12 @@ import { computed, ref } from 'vue';
 import UserAvatar from '@/components/UserAvatar.vue';
 import UserSelector from '@/components/users/UserSelector.vue';
 import { Button, Dialog, Field, Picker, Switch } from '@koyori-app/ui-vue';
-import { LIST_PROJECTS_PATH, apiClient, useMeQuery } from '@/lib/api-vue-query';
+import {
+  ASSIGNABLE_USERS_PATH,
+  LIST_PROJECTS_PATH,
+  apiClient,
+  useMeQuery,
+} from '@/lib/api-vue-query';
 import { rolesForAccount } from '@/lib/bot-roles';
 import type { components } from '@/generated/api';
 
@@ -116,10 +121,12 @@ function isSelf(member: ProjectMemberResponse) {
  *
  * どちらもプロジェクト一覧の中身が変わるので、メンバーだけでなく一覧も無効化する
  * （しないと、サイドバーや設定の他セクションが古い権限のまま操作できる顔で残る）。
+ * 担当者の候補も同じ集合から作るので落とす。
  */
 async function invalidateMembers() {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ['get', MEMBERS_PATH] }),
+    queryClient.invalidateQueries({ queryKey: ['get', ASSIGNABLE_USERS_PATH] }),
     queryClient.invalidateQueries({ queryKey: ['get', LIST_PROJECTS_PATH] }),
     queryClient.invalidateQueries({ queryKey: ['get', PROJECT_PATH] }),
   ]);

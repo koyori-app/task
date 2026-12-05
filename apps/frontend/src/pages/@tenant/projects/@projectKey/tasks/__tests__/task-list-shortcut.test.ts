@@ -1,4 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import {
+  LazyTaskDetailPane,
+  LazyTaskDetailOverlay,
+  LazyCreateTaskDialog,
+  preloadLazyComponents,
+} from '@/components/lazy-components';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { createPinia } from 'pinia';
@@ -94,6 +100,11 @@ function mountPage() {
 const pressT = () =>
   window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', cancelable: true }));
 
+// 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
+beforeAll(() =>
+  preloadLazyComponents(LazyTaskDetailPane, LazyTaskDetailOverlay, LazyCreateTaskDialog),
+);
+
 describe('タスク一覧の T ショートカット', () => {
   it('一覧を表示していれば T で作成ダイアログを開く', async () => {
     stubFetch(() => Response.json([status]));
@@ -123,7 +134,8 @@ describe('タスク一覧の T ショートカット', () => {
     await vi.waitFor(() =>
       expect(wrapper.find('input[aria-label="タスクを検索"]').exists()).toBe(true),
     );
-    expect(wrapper.getComponent({ name: 'CreateTaskDialog' }).props('open')).toBe(false);
+    // 作成ダイアログは初めて開くまで mount しない
+    expect(wrapper.findComponent({ name: 'CreateTaskDialog' }).exists()).toBe(false);
   });
 
   it('取得に失敗していれば T で開かない', async () => {

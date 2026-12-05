@@ -7,7 +7,7 @@ import { PhArrowClockwise, PhEnvelopeSimple, PhPaperPlaneTilt, PhX } from '@phos
 import { computed, ref, useId } from 'vue';
 
 import { Button, Dialog, Field, Input, Picker } from '@koyori-app/ui-vue';
-import { apiClient, useMeQuery } from '@/lib/api-vue-query';
+import { ASSIGNABLE_USERS_PATH, apiClient, useMeQuery } from '@/lib/api-vue-query';
 import { userProfileHref } from '@/lib/task-display';
 import { MEMBER_AVATAR_COLORS } from '@/lib/user-avatar';
 import type { components } from '@/generated/api';
@@ -98,7 +98,11 @@ const canManageMembers = computed(() => {
 });
 
 async function invalidateMembers() {
-  await queryClient.invalidateQueries({ queryKey: ['get', MEMBERS_PATH] });
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['get', MEMBERS_PATH] }),
+    // 継承するプロジェクトの担当者の候補はテナントのメンバーから作る
+    queryClient.invalidateQueries({ queryKey: ['get', ASSIGNABLE_USERS_PATH] }),
+  ]);
 }
 
 // 招待の一覧は管理者にしか開かない（API も 403 を返す）

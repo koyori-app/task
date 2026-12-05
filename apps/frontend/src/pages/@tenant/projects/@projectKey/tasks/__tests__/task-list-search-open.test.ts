@@ -1,4 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import {
+  LazyTaskDetailPane,
+  LazyTaskDetailOverlay,
+  LazyCreateTaskDialog,
+  preloadLazyComponents,
+} from '@/components/lazy-components';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { createPinia } from 'pinia';
@@ -155,6 +161,11 @@ function click(link: Element) {
   document.removeEventListener('click', reachedDocument);
   return { event, reachedDocument };
 }
+
+// 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
+beforeAll(() =>
+  preloadLazyComponents(LazyTaskDetailPane, LazyTaskDetailOverlay, LazyCreateTaskDialog),
+);
 
 describe('タスク一覧のリンクからタスクを開く', () => {
   it('広い画面の List 表示で検索結果を開くと、オーバーレイに出してページ遷移しない', async () => {

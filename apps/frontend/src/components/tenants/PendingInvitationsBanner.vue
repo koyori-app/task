@@ -80,7 +80,7 @@ async function accept(invitation: Invitation) {
         break;
       case 409:
         actionError.value = '既にこのテナントのメンバーです。';
-        void tenantStore.loadTenants();
+        void tenantStore.refreshTenants();
         break;
       case 410:
         actionError.value = '招待の期限が切れています。招待した人に送り直してもらってください。';

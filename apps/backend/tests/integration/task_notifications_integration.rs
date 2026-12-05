@@ -1,6 +1,7 @@
 use crate::common::TestApp;
 use axum::http::StatusCode;
 use entity::scopes::Scope;
+use sea_orm::EntityTrait;
 use serde_json::Value;
 
 #[tokio::test]
@@ -1320,4 +1321,369 @@ async fn self_assignment_does_not_notify_actor() {
     let body: Value = notif.json::<Value>().await.expect("json");
     assert_eq!(body["unread_count"].as_u64(), Some(1));
     assert_eq!(body["notifications"][0]["notification_type"], "assigned");
+}
+
+/// TASK-645: 通知一覧の視界は 1 往復で出し、tenants / projects を認可のために読み直さない。
+/// 要約に使うタスクの列は id / seq_id / title だけで、本文（description）を転送しない。
+/// 修正前は tenants を 2 回、projects を候補・可視判定で別々に、tasks を SELECT * で引いていた — 赤。
+#[tokio::test]
+async fn list_notifications_reads_scope_once_and_task_summary_columns_only() {
+    use sea_orm::ActiveModelTrait;
+    use sea_orm::ActiveValue::Set;
+
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let status: Value = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/statuses",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({"name":"Todo","color":"#aabbcc","position":0,"is_default":true}),
+        )
+        .await
+        .json()
+        .await
+        .expect("json");
+    let task: Value = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/tasks",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({"title": "要約", "status_id": status["id"], "description": "本文"}),
+        )
+        .await
+        .json()
+        .await
+        .expect("json");
+    let task_id: uuid::Uuid = task["id"].as_str().unwrap().parse().unwrap();
+    let id = insert_notification(&app, owner.id, Some(tp.project_id), "assigned").await;
+    let row = entity::notifications::Entity::find_by_id(id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: entity::notifications::ActiveModel = row.into();
+    active.task_id = Set(Some(task_id));
+    active.update(&app.state.db).await.unwrap();
+
+    app.clear_sql_log();
+    let body: Value = app
+        .get_with_session("/v1/users/me/notifications")
+        .await
+        .json()
+        .await
+        .expect("json");
+    let sql = app.sql_since_clear();
+    let item = body["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == id.to_string())
+        .expect("通知が見える");
+    assert_eq!(item["task"]["title"], "要約");
+    assert_eq!(item["project"]["tenant_id"], tp.tenant_id.to_string());
+    assert!(
+        !sql.iter().any(|s| s.contains(r#"FROM "tenants""#)),
+        "tenants を個別に読まない: {sql:#?}"
+    );
+    assert_eq!(
+        sql.iter()
+            .filter(|s| s.contains(r#"FROM "projects""#))
+            .count(),
+        1,
+        "projects は要約の 1 回だけ: {sql:#?}"
+    );
+    assert!(
+        !sql.iter().any(|s| s.contains(r#""tasks"."description""#)),
+        "タスクの本文を転送しない: {sql:#?}"
+    );
+
+    app.cleanup_user(owner.id).await;
+}
+
+/// TASK-645: SQL に移した視界の決まりはプロジェクトの入場の決まりと同じ。
+/// テナントメンバーには、継承するプロジェクトと明示指定のプロジェクトの通知が見え、
+/// 継承しない未指定のプロジェクトと、テナントを去った後のプロジェクトの通知は見えない。
+#[tokio::test]
+async fn notification_scope_follows_inheritance_and_membership() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let member = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, member.id).await;
+    let closed = crate::common::insert_extra_project(&app, tp.tenant_id).await;
+    crate::common::stop_inheriting(&app.state.db, closed).await;
+    let listed = crate::common::insert_extra_project(&app, tp.tenant_id).await;
+    crate::common::stop_inheriting(&app.state.db, listed).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let added = app
+        .post_json_with_session(
+            &format!("/v1/tenants/{}/projects/{listed}/members", tp.tenant_id),
+            serde_json::json!({"user_id": member.id, "role": "Member"}),
+        )
+        .await;
+    assert_eq!(added.status(), StatusCode::CREATED);
+
+    let open_n = insert_notification(&app, member.id, Some(tp.project_id), "assigned").await;
+    let closed_n = insert_notification(&app, member.id, Some(closed), "assigned").await;
+    let listed_n = insert_notification(&app, member.id, Some(listed), "assigned").await;
+
+    app.reset_session_client();
+    app.login_session_no_content(&member.email, &member.password)
+        .await;
+    let ids = |body: Value| -> Vec<String> {
+        body["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let seen = ids(app
+        .get_with_session("/v1/users/me/notifications")
+        .await
+        .json()
+        .await
+        .unwrap());
+    assert!(seen.contains(&open_n.to_string()), "継承するプロジェクト");
+    assert!(
+        seen.contains(&listed_n.to_string()),
+        "明示指定のプロジェクト"
+    );
+    assert!(
+        !seen.contains(&closed_n.to_string()),
+        "継承しない未指定は見えない"
+    );
+
+    // テナントから外すと、明示指定の行が残っても通知の視界からは消える（客分は含めない）
+    sea_orm::ConnectionTrait::execute_unprepared(
+        &app.state.db,
+        &format!(
+            "DELETE FROM tenant_members WHERE tenant_id = '{}' AND user_id = '{}'",
+            tp.tenant_id, member.id
+        ),
+    )
+    .await
+    .unwrap();
+    let seen = ids(app
+        .get_with_session("/v1/users/me/notifications")
+        .await
+        .json()
+        .await
+        .unwrap());
+    assert!(seen.is_empty(), "退出者には見えない: {seen:?}");
+
+    app.cleanup_user(member.id).await;
+    app.cleanup_user(owner.id).await;
+}
+
+/// 試験用の利用者を `n` 人、1 文でまとめて作る（`template` の写し）。
+async fn bulk_users(app: &TestApp, template: uuid::Uuid, n: usize) -> Vec<uuid::Uuid> {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set, IntoActiveModel};
+    let base = entity::users::Entity::find_by_id(template)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ids = Vec::with_capacity(n);
+    let mut models = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = uuid::Uuid::new_v4();
+        let mut model = base.clone().into_active_model().reset_all();
+        model.id = Set(id);
+        model.email = Set(format!("{id}@example.test"));
+        model.username = Set(format!("u{}", &id.simple().to_string()[..12]));
+        ids.push(id);
+        models.push(model);
+    }
+    for chunk in models.chunks(500) {
+        entity::users::Entity::insert_many(chunk.to_vec())
+            .exec_without_returning(&app.state.db)
+            .await
+            .expect("insert users");
+    }
+    ids
+}
+
+async fn task_for_batch(
+    app: &mut TestApp,
+) -> (
+    crate::common::TestUser,
+    crate::common::TestTenantProject,
+    uuid::Uuid,
+) {
+    let owner = app.insert_user(false, false).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let status: Value = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/statuses",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({"name":"Todo","color":"#aabbcc","position":0,"is_default":true}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let task: Value = app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/tasks",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({"title": "batch", "status_id": status["id"]}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let task_id = task["id"].as_str().unwrap().parse().unwrap();
+    (owner, tp, task_id)
+}
+
+/// TASK-648: ウォッチャーへの通知は宛先の人数によらず、設定の SELECT と通知の INSERT が 1 本ずつ。
+/// 設定の欠落（既定）・明示の空・メールだけの購読を、人数が増えても同じに扱う。
+/// 修正前は宛先 1 人ごとに設定を 2 回読み、1 行ずつ INSERT していた — 赤。
+#[tokio::test]
+async fn watcher_notifications_take_constant_queries() {
+    use sea_orm::{ColumnTrait, QueryFilter};
+    let mut app = TestApp::new().await;
+    let (owner, tp, task_id) = task_for_batch(&mut app).await;
+    let users = bulk_users(&app, owner.id, 20).await;
+    for user_id in &users {
+        crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, *user_id)
+            .await;
+        crate::common::execute_sql(
+            &app.state.db,
+            "INSERT INTO task_watchers (task_id, user_id, created_at) VALUES ($1, $2, now())",
+            vec![task_id.into(), (*user_id).into()],
+        )
+        .await;
+    }
+    // 0: 明示の空（何も受けない）、1: メールも受ける、残り: 行なし（既定で in-app だけ）
+    crate::common::execute_sql(
+        &app.state.db,
+        "INSERT INTO notification_settings (user_id, project_id, in_app_events, email_events)
+         VALUES ($1, $3, '{}', '{}'), ($2, $3, '{status_changed}', '{status_changed}')",
+        vec![users[0].into(), users[1].into(), tp.project_id.into()],
+    )
+    .await;
+
+    app.clear_sql_log();
+    service::notifications::notify_status_changed(
+        &app.state.db,
+        tp.project_id,
+        task_id,
+        Some(owner.id),
+        "Todo",
+        "Done",
+    )
+    .await
+    .expect("notify");
+    let sql = app.sql_since_clear();
+    let count = |needle: &str| sql.iter().filter(|s| s.contains(needle)).count();
+    assert_eq!(count(r#"FROM "notification_settings""#), 1, "{sql:#?}");
+    assert_eq!(count(r#"INSERT INTO "notifications""#), 1, "{sql:#?}");
+
+    let rows = entity::notifications::Entity::find()
+        .filter(entity::notifications::Column::TaskId.eq(task_id))
+        .all(&app.state.db)
+        .await
+        .unwrap();
+    let by_user: std::collections::HashMap<_, _> = rows
+        .iter()
+        .map(|n| (n.user_id, n.email_queued_at.is_some()))
+        .collect();
+    assert!(!by_user.contains_key(&users[0]), "明示の空は受けない");
+    assert_eq!(by_user.get(&users[1]), Some(&true), "メールも受ける");
+    assert_eq!(by_user.get(&users[2]), Some(&false), "既定は in-app だけ");
+    assert_eq!(rows.len(), 19);
+}
+
+/// TASK-648: 1001 人へのメンションは 1000 行ずつに分けて全員に届き、二重の名指しは 1 通にまとまる。
+/// 同じトランザクションで後段が失敗すれば、ウォッチャーも通知も残らない。
+#[tokio::test]
+async fn mentions_to_many_users_are_chunked_and_rolled_back_together() {
+    use sea_orm::TransactionTrait;
+    let mut app = TestApp::new().await;
+    let (owner, tp, task_id) = task_for_batch(&mut app).await;
+    let mut users = bulk_users(&app, owner.id, 1001).await;
+    users.push(users[0]);
+
+    let notified = service::notifications::notify_description_mentioned(
+        &app.state.db,
+        tp.project_id,
+        task_id,
+        &users,
+        owner.id,
+    )
+    .await
+    .expect("notify");
+    assert_eq!(notified.len(), 1001, "二重の名指しは 1 回");
+    assert_eq!(notified, users[..1001], "入力の順");
+    let count = |table: &'static str| {
+        let db = app.state.db.clone();
+        async move {
+            sea_orm::ConnectionTrait::query_one_raw(
+                &db,
+                sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DbBackend::Postgres,
+                    format!("SELECT count(*) AS n FROM {table} WHERE task_id = $1"),
+                    [task_id.into()],
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap()
+        }
+    };
+    assert_eq!(count("notifications").await, 1001);
+    // 作成者のウォッチ行 + 1001 人
+    let watchers_before = count("task_watchers").await;
+    assert!(watchers_before >= 1001);
+
+    // 後段の失敗（存在しない利用者）でトランザクションごと戻る
+    let (_o2, tp2, task2) = {
+        app.reset_session_client();
+        task_for_batch(&mut app).await
+    };
+    let txn = app.state.db.begin().await.unwrap();
+    let mut bad = users[..5].to_vec();
+    bad.push(uuid::Uuid::new_v4());
+    let result = service::notifications::notify_description_mentioned(
+        &txn,
+        tp2.project_id,
+        task2,
+        &bad,
+        owner.id,
+    )
+    .await;
+    assert!(result.is_err(), "外部キー違反で失敗する");
+    txn.rollback().await.unwrap();
+    let left: i64 = sea_orm::ConnectionTrait::query_one_raw(
+        &app.state.db,
+        sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT (SELECT count(*) FROM notifications WHERE task_id = $1)
+                  + (SELECT count(*) FROM task_watchers WHERE task_id = $1 AND user_id = ANY($2)) AS n",
+            [task2.into(), users[..5].to_vec().into()],
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get("", "n")
+    .unwrap();
+    assert_eq!(left, 0, "何も残らない");
 }

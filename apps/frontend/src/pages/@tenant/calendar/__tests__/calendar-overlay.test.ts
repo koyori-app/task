@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { LazyTaskDetailOverlay, preloadLazyComponents } from '@/components/lazy-components';
 import { reactive, ref } from 'vue';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
@@ -33,6 +34,8 @@ vi.mock('@vueuse/core', async (importOriginal) => ({
 vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
   const { defineComponent, h } = await import('vue');
   return {
+    // 遅延読み込み（defineAsyncComponent）が default を取り出せるよう、モジュールと示す
+    __esModule: true,
     default: defineComponent({
       name: 'TaskDetailOverlay',
       props: ['open', 'tenantDisplayId', 'projectKey', 'taskId'],
@@ -81,6 +84,9 @@ function mountPage() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return mount(Page, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
 }
+
+// 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
+beforeAll(() => preloadLazyComponents(LazyTaskDetailOverlay));
 
 describe('カレンダーのタスク詳細（TASK-303）', () => {
   it('帯のクリックはページ遷移せずオーバーレイで開き、中の KEY-N・子タスクは積んで閉じると戻る', async () => {

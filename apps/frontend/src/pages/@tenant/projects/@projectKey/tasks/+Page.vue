@@ -1,4 +1,9 @@
 <script setup lang="ts">
+import {
+  LazyTaskDetailPane as TaskDetailPane,
+  LazyCreateTaskDialog as CreateTaskDialog,
+  LazyTaskDetailOverlay as TaskDetailOverlay,
+} from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { Loader2 } from '@lucide/vue';
 import type {
@@ -49,14 +54,17 @@ import {
   type DataListProps,
   type DropdownItem,
 } from '@koyori-app/ui-vue';
-import TaskDetailPane, { type TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
-import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
+import type { TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
 import TaskListSortMenu from '@/components/tasks/TaskListSortMenu.vue';
 import TaskTableTitleCell from '@/components/tasks/TaskTableTitleCell.vue';
 import { usePreference } from '@/composables/useLocalSettings';
 import { useResolvedProjectId } from '@/composables/useResolvedProjectId';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
-import { fetchClient, useAssignableUsersQuery } from '@/lib/api-vue-query';
+import {
+  fetchClient,
+  PROJECT_SETTINGS_STALE_TIME_MS,
+  useAssignableUsersQuery,
+} from '@/lib/api-vue-query';
 import { PRIORITY_CONFIG, formatDeadline, taskDetailHref, taskSeqKey } from '@/lib/task-display';
 import type { components } from '@/generated/api';
 import { buildTasksListQueryParams, taskListPlaceholderData } from './task-list-query';
@@ -72,7 +80,6 @@ import {
 import TaskGroupedList from '@/components/tasks/TaskGroupedList.vue';
 import TaskGroupQuery from '@/components/tasks/TaskGroupQuery.vue';
 import type { TaskGroup } from '@/components/tasks/task-grouped-columns';
-import TaskDetailOverlay from '@/components/tasks/TaskDetailOverlay.vue';
 import TaskBlockHoverCard from '@/components/tasks/TaskBlockHoverCard.vue';
 import { useTaskRowMutations } from '@/composables/useTaskRowMutations';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
@@ -330,6 +337,11 @@ const fetchedTaskTotal = computed(() => tasksQuery.data.value?.total ?? null);
 /** 表示用。未取得は 0 件として出す */
 const taskTotal = computed(() => fetchedTaskTotal.value ?? 0);
 const isCreateDialogOpen = ref(false);
+/** 作成ダイアログは初めて開くときに mount する。以後は閉じる演出のために open で開閉する */
+const createDialogMounted = ref(false);
+watch(isCreateDialogOpen, (open) => {
+  if (open) createDialogMounted.value = true;
+});
 
 // ---- クエリ③: ステータス一覧 ----
 const statusesQuery = useQuery({
@@ -347,6 +359,7 @@ const statusesQuery = useQuery({
     return data;
   },
   enabled: computed(() => !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
 });
 
 // ---- クエリ④: ラベル一覧（フィルタ用） ----
@@ -365,6 +378,7 @@ const labelsQuery = useQuery({
     return data;
   },
   enabled: computed(() => !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
 });
 
 // ---- クエリ④': 種別一覧（作成ダイアログの候補） ----
@@ -382,7 +396,9 @@ const taskTypesQuery = useQuery({
     if (error) throw error;
     return data;
   },
-  enabled: computed(() => !!tenantId.value && !!projectId.value),
+  // 作成ダイアログの候補にしか使わないので、開いたときだけ取る
+  enabled: computed(() => isCreateDialogOpen.value && !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
 });
 
 // ラベルも未取得を null で区別する（表示用は空配列へ畳む）
@@ -1109,7 +1125,7 @@ const columnItems = computed<DropdownItem[]>(() =>
             />
           </div>
           <CreateTaskDialog
-            v-if="tenantId && projectId"
+            v-if="tenantId && projectId && createDialogMounted"
             v-model:open="isCreateDialogOpen"
             :tenant-id="tenantId"
             :project-id="projectId"

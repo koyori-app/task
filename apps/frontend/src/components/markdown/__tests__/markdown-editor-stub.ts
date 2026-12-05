@@ -11,6 +11,8 @@ import { defineComponent, h } from 'vue';
  *
  * 使い方 (import より前に置くこと。vi.mock は巻き上げられる):
  *   vi.mock('@/components/markdown/MarkdownEditor.vue', async () => ({
+ *     // 遅延読み込み（defineAsyncComponent）が default を取り出せるよう、モジュールと示す
+ *     __esModule: true,
  *     default: (await import('@/components/markdown/__tests__/markdown-editor-stub')).default,
  *   }));
  */

@@ -224,3 +224,46 @@ async fn server_shutdown_closes_the_stream() {
     .await;
     assert!(closed.is_ok(), "stream stayed open after shutdown");
 }
+
+/// TASK-651: 要求が `X-Task-Mutation-Id` で名乗った UUID を合図の `mutation_id` に引き継ぐ。
+/// UUID でない値は捨てて従来の形で送る（ヘッダーの無い要求も従来どおり）。
+#[tokio::test]
+async fn mutation_id_header_is_carried_into_the_event() {
+    let (app, _owner, tp) = setup().await;
+    let path = project_path(&tp);
+    let status = create_status(&app, &path).await;
+    let task_id = create_task(&app, &path, &status).await;
+    let mut stream = connect(&app, &path).await;
+    let task_path = format!("{}{path}/tasks/{task_id}", app.base_url());
+
+    let mutation_id = Uuid::new_v4();
+    let response = app
+        .session_client()
+        .put(&task_path)
+        .header("X-Task-Mutation-Id", mutation_id.to_string())
+        .json(&json!({ "title": "renamed" }))
+        .send()
+        .await
+        .expect("put");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        next_event(&mut stream).await,
+        format!(
+            "event: tasks\ndata: {{\"kind\":\"tasks_changed\",\"mutation_id\":\"{mutation_id}\"}}\n\n"
+        )
+    );
+
+    let response = app
+        .session_client()
+        .put(&task_path)
+        .header("X-Task-Mutation-Id", "not-a-uuid")
+        .json(&json!({ "title": "again" }))
+        .send()
+        .await
+        .expect("put");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        next_event(&mut stream).await,
+        "event: tasks\ndata: {\"kind\":\"tasks_changed\"}\n\n"
+    );
+}

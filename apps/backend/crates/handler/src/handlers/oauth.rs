@@ -29,7 +29,7 @@ use auth_core::state::{
 use auth_core::url_guard::normalize_instance_url;
 use entity::{oauth_connections, system_settings, users};
 use job::{VerificationEmailJob, verification_email};
-use service::auth::{AuthError, create_password_hash};
+use service::auth::{AuthError, create_password_hash_async};
 use service::db::{is_postgres_unique_violation, with_transaction};
 use service::email::normalize_email;
 use service::login_session::establish_login_session;
@@ -840,7 +840,9 @@ pub async fn set_initial_password(
         return Err(OAuthError::PasswordAlreadySet);
     }
 
-    let password_hash = create_password_hash(&payload.password).map_err(OAuthError::from)?;
+    let password_hash = create_password_hash_async(payload.password.clone())
+        .await
+        .map_err(OAuthError::from)?;
 
     let mut active: users::ActiveModel = user.into();
     active.password_hash = Set(Some(password_hash));

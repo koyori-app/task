@@ -137,7 +137,9 @@ describe('タスク一覧の分割ペインの開閉とフォーカス', () => {
     expect(link().element).not.toBe(before);
     expect(document.activeElement).toBe(link().element);
 
-    // 詳細ペインの閉じるボタンで閉じると、閉じたタスクのリンクへ戻る
+    // 詳細ペインは開いてから読み込む（一覧の初期 JS に入れない）。読み込み後に閉じるボタンで閉じると、
+    // 閉じたタスクのリンクへ戻る
+    await vi.waitFor(() => expect(wrapper.findComponent(TaskDetailPaneStub).exists()).toBe(true));
     const close = wrapper.getComponent(TaskDetailPaneStub).get('button');
     close.element.focus();
     await close.trigger('click');

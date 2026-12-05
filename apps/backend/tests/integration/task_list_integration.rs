@@ -1290,3 +1290,32 @@ async fn task_list_filters_by_planned_start_range() {
         .expect("assigned task in my tasks");
     assert_eq!(item["planned_start_on"], "2026-10-01");
 }
+
+/// TASK-646: ラベルも種別も無いタスクの一覧・詳細では、labels / project_task_types を
+/// 空の IN で問い合わせない（修正前は `1 = 2` の条件で毎回発行していた — 赤）。
+#[tokio::test]
+async fn task_responses_skip_empty_in_queries() {
+    let mut app = TestApp::new().await;
+    let (_user, tp) = setup_project(&mut app).await;
+    let status_id = create_status(&app, &tp).await;
+    let base = tasks_base(&tp);
+    let task = create_task(&app, &base, status_id, "素のタスク", None).await;
+    let task_id = task["id"].as_str().expect("id");
+
+    for path in [base.clone(), format!("{base}/{task_id}")] {
+        app.clear_sql_log();
+        let res = app.get_with_session(&path).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        let sql = app.sql_since_clear();
+        assert!(
+            !sql.iter()
+                .any(|s| s.contains(r#"FROM "labels""#)
+                    || s.contains(r#"FROM "project_task_types""#)),
+            "空の IN を出さない（{path}）: {sql:#?}"
+        );
+        assert!(
+            sql.iter().any(|s| s.contains(r#"FROM "task_labels""#)),
+            "ラベル付けの取得は残る（{path}）"
+        );
+    }
+}

@@ -15,7 +15,6 @@ afterEach(() => {
 function setup(data: unknown, selected: string | null = null, status = 200) {
   const pinia = createPinia();
   setActivePinia(pinia);
-  useTenantStore().selectedTenantId = selected;
   vi.stubGlobal(
     'fetch',
     vi.fn(
@@ -27,12 +26,15 @@ function setup(data: unknown, selected: string | null = null, status = 200) {
     ),
   );
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return mount(Page, {
+  const wrapper = mount(Page, {
     global: {
       plugins: [pinia, [VueQueryPlugin, { queryClient: client }]],
       stubs: { CreateTenantDialog: true },
     },
   });
+  // 保存済みの選択（一覧が届く前に復元される）。store は QueryClient を読むのでアプリに入った後に触る
+  useTenantStore().selectedTenantId = selected;
+  return wrapper;
 }
 describe('トップページ', () => {
   it.each([

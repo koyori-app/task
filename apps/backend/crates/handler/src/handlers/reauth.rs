@@ -19,7 +19,7 @@ use crate::handlers::passkeys::finish_passkey_authentication;
 use crate::openapi::SessionAuthErrors;
 use entity::oauth_connections;
 use payload::reauth::*;
-use service::auth::{AuthError, verify_password};
+use service::auth::{AuthError, verify_password_async};
 use service::passkey_challenges;
 use service::passkeys::{
     client_data_is_same_origin, count_user_passkeys, find_by_credential_id, load_user_passkeys,
@@ -106,10 +106,10 @@ pub async fn reauth_password(
 ) -> Result<StatusCode, AuthError> {
     let hash = user
         .password_hash
-        .as_deref()
+        .clone()
         .ok_or(AuthError::PasswordNotSet)?;
     password_attempts::reserve_password_check(&state.redis_client, user.id).await?;
-    if !verify_password(&payload.password, hash)? {
+    if !verify_password_async(payload.password, Some(hash)).await? {
         return Err(AuthError::InvalidCurrentPassword);
     }
     password_attempts::clear_password_checks(&state.redis_client, user.id).await?;

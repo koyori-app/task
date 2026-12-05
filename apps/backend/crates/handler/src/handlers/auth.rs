@@ -30,7 +30,7 @@ use job::verification_email;
 use payload::auth::*;
 use payload::auth_2fa::Login2faResponse;
 use payload::users::{UpdateProfileRequest, UserResponse};
-use service::auth::{AuthError, create_password_hash, dummy_password_hash, verify_password};
+use service::auth::{AuthError, create_password_hash_async, verify_password_async};
 use service::avatar::{
     AVATAR_MAX_BYTES, avatar_url as avatar_public_url, delete_avatar_object, detect_image_format,
     new_avatar_key,
@@ -76,12 +76,8 @@ pub async fn login(
         .one(&state.db)
         .await?;
 
-    let password_hash = match user.as_ref().and_then(|u| u.password_hash.as_deref()) {
-        Some(hash) => hash,
-        None => dummy_password_hash()?,
-    };
-
-    if !verify_password(&password, password_hash)? {
+    let password_hash = user.as_ref().and_then(|u| u.password_hash.clone());
+    if !verify_password_async(password, password_hash).await? {
         return Err(AuthError::InvalidCredentials);
     }
 
@@ -154,7 +150,7 @@ pub async fn register(
         return Err(AuthError::TooManyRequests);
     }
 
-    let password_hash = create_password_hash(&password)?;
+    let password_hash = create_password_hash_async(password).await?;
 
     let user = users::ActiveModel {
         account_kind: Set("human".to_string()),

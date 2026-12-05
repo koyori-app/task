@@ -7,6 +7,11 @@ import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
 /** Session /me cache duration — auth source of truth refresh interval. */
 export const AUTH_ME_STALE_TIME_MS = 60_000;
+/**
+ * プロジェクトの設定から引く一覧（ステータス・ラベル・種別・担当者候補）の staleTime。
+ * 設定の画面が変更のたびに invalidate するので、その間の取り直しは要らない
+ */
+export const PROJECT_SETTINGS_STALE_TIME_MS = 60_000;
 export const TASK_SEARCH_STALE_TIME_MS = 30_000;
 export const MY_INVITATIONS_PATH = '/v1/invitations' as const;
 const MY_INVITATIONS_PAGE_SIZE = 20;
@@ -138,7 +143,7 @@ export function useProjectsQuery(tenantId: MaybeRefOrGetter<TenantUuid | null | 
   );
 }
 
-const ASSIGNABLE_USERS_PATH =
+export const ASSIGNABLE_USERS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/assignable-users' as const;
 
 /**
@@ -172,6 +177,7 @@ export function useAssignableUsersQuery(
           return data;
         },
         enabled: !!tenantUuid && !!projectUuid,
+        staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
       };
     }),
   );
@@ -328,6 +334,13 @@ export function useRevokeDeviceMutation() {
 export function useCreateDesktopAuthCodeMutation() {
   return apiClient.useMutation('post', '/v1/desktop/auth/codes');
 }
+
+/** テナント一覧の取得の定義。store・URL の解決・画面がこの 1 つを共有する（TASK-653） */
+export const tenantsQueryOptions = () =>
+  apiClient.queryOptions('get', '/v1/tenants', undefined, {
+    staleTime: AUTH_ME_STALE_TIME_MS,
+    retry: false,
+  });
 
 export function useTenantsQuery(options?: { enabled?: MaybeRefOrGetter<boolean> }) {
   return apiClient.useQuery('get', '/v1/tenants', undefined, {

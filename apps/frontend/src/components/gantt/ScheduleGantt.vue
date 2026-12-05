@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { LazyTaskDetailOverlay as TaskDetailOverlay } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { ChevronDown, ChevronLeft, ChevronRight, Loader2 } from '@lucide/vue';
 import { computed, onErrorCaptured, ref, shallowRef, useTemplateRef, watch } from 'vue';
@@ -10,7 +11,6 @@ import { GanttChart, type GanttTask } from '@koyori-app/arc-vue';
 import '@koyori-app/arc-vue/style.css';
 
 import { popOverlayParent, pushOverlayParent } from '@/components/tasks/overlay-parent-stack';
-import TaskDetailOverlay from '@/components/tasks/TaskDetailOverlay.vue';
 import type { TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
 import {
   Avatar,

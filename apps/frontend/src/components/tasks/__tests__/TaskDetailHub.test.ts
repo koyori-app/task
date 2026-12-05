@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { LazyMarkdownEditor, preloadLazyComponents } from '@/components/lazy-components';
 import { config, enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, useQuery, VueQueryPlugin } from '@tanstack/vue-query';
 import { defineComponent, nextTick } from 'vue';
@@ -14,6 +15,8 @@ import type { components } from '@/generated/api';
  * 実物の CodeMirror は実ブラウザで動く story (TaskDetail.stories.ts の説明編集) が見る。
  */
 vi.mock('@/components/markdown/MarkdownEditor.vue', async () => ({
+  // 遅延読み込み（defineAsyncComponent）が default を取り出せるよう、モジュールと示す
+  __esModule: true,
   default: (await import('@/components/markdown/__tests__/markdown-editor-stub')).default,
 }));
 
@@ -118,6 +121,9 @@ const taskTypes: TaskTypeOption[] = [
   { id: 'type-bug', project_id: 'project-id', name: 'バグ', color: '#ef4444', position: 1 },
   { id: 'type-feature', project_id: 'project-id', name: '機能', color: '#3b82f6', position: 2 },
 ];
+
+// 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
+beforeAll(() => preloadLazyComponents(LazyMarkdownEditor));
 
 describe('TaskDetailHub の種別', () => {
   function mountWithTaskType(extra: Record<string, unknown> = {}) {

@@ -1,30 +1,20 @@
 import { computed, type MaybeRefOrGetter, toValue } from 'vue';
-import { useQuery } from '@tanstack/vue-query';
 
-import { fetchClient } from '@/lib/api-vue-query';
+import { useTenantsQuery } from '@/lib/api-vue-query';
 import type { TenantUuid } from '@/lib/api-ids';
 import type { components } from '@/generated/api';
 
-const LIST_TENANTS_PATH = '/v1/tenants' as const;
 type TenantResponse = components['schemas']['TenantListItemResponse'];
 
 /** Route param (display_id) を GET /v1/tenants で UUID に解決する。 */
 export function useResolvedTenantId(tenantDisplayId: MaybeRefOrGetter<string>) {
   const displayId = computed(() => String(toValue(tenantDisplayId) ?? ''));
 
-  const tenantsQuery = useQuery({
-    queryKey: ['get', LIST_TENANTS_PATH],
-    queryFn: async ({ signal }) => {
-      const { data, error } = await fetchClient.GET(LIST_TENANTS_PATH, { signal });
-      if (error) throw error;
-      return (data ?? []) as TenantResponse[];
-    },
-    enabled: computed(() => !!displayId.value),
-    staleTime: 60_000,
-  });
+  // store と同じ定義（キー・取得・staleTime）で、取得を 1 本に共有する
+  const tenantsQuery = useTenantsQuery({ enabled: computed(() => !!displayId.value) });
 
   const resolvedTenant = computed<TenantResponse | null>(() => {
-    const data = tenantsQuery.data.value;
+    const data = tenantsQuery.data.value as TenantResponse[] | undefined;
     if (!data || !displayId.value) return null;
     return data.find((t) => t.display_id === displayId.value) ?? null;
   });

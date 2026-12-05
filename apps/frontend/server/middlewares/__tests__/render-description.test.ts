@@ -3,6 +3,7 @@ import { Elysia } from 'elysia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  MAX_BATCH_ITEMS,
   MAX_DESCRIPTION_LENGTH,
   MAX_REQUEST_BODY_BYTES,
   renderDescriptionPlugin,
@@ -337,5 +338,155 @@ describe('POST /internal/render-description の入口', () => {
     // 呼び出し側は !response.ok を html: null に畳むので、表示は今と変わらない
     expect(response.ok).toBe(false);
     expect(response.status).toBeGreaterThanOrEqual(400);
+  });
+});
+
+describe('POST /internal/render-description のまとめて描く形', () => {
+  const ME = '11111111-1111-4111-8111-111111111111';
+  const OTHER = '22222222-2222-4222-8222-222222222222';
+  const item = (n: number, extra: Record<string, unknown> = {}) => ({
+    description: `本文 ${n}[^1]\n\n[^1]: 注記`,
+    scope: `comment-${n}`,
+    profile: 'comment',
+    ...extra,
+  });
+  const htmls = async (response: Response) =>
+    ((await response.json()) as { items: { html: string | null }[] }).items.map((i) => i.html);
+
+  it('入力と同じ順に、要素ごとの scope で描いて返す', async () => {
+    const response = await post({ items: [item(1), item(2), item(3)] });
+
+    expect(response.status).toBe(200);
+    const [first, second, third] = await htmls(response);
+    expect(first).toContain('本文 1');
+    expect(first).toContain('user-content-comment-1-');
+    expect(second).toContain('user-content-comment-2-');
+    expect(third).toContain('user-content-comment-3-');
+    expect(second).not.toContain('comment-1-');
+  });
+
+  it('要素ごとの表・本人・テナントを混ぜない', async () => {
+    const body = `<@${ME}> <@${OTHER}> TASK-58`;
+    const table = {
+      [ME]: { status: 'member', name: '田中' },
+      [OTHER]: { status: 'member', name: 'bob' },
+    };
+    const response = await post({
+      items: [
+        {
+          description: body,
+          scope: 'comment-a',
+          profile: 'comment',
+          mentions: table,
+          currentUserId: ME,
+          tenant: 'acme',
+        },
+        {
+          description: body,
+          scope: 'comment-b',
+          profile: 'comment',
+          mentions: table,
+          currentUserId: OTHER,
+          tenant: 'beta',
+        },
+        // 表を渡さない要素では印は札にならない
+        { description: body, scope: 'comment-c', profile: 'comment' },
+      ],
+    });
+
+    const [a, b, c] = await htmls(response);
+    const self = (html: string | null) =>
+      html?.match(/koyori-mention-self[^>]*>[^@]*@([^<]+)/)?.[1];
+    expect(self(a)).toBe('田中');
+    expect(self(b)).toBe('bob');
+    expect(a).toContain('href="/acme/projects/TASK/tasks/TASK-58"');
+    expect(a).toContain(`href="/acme/users/${ME}"`);
+    expect(b).toContain('href="/beta/projects/TASK/tasks/TASK-58"');
+    expect(b).not.toContain('/acme/');
+    expect(c).not.toContain('koyori-mention');
+    expect(c).not.toContain('kfm-task-ref');
+  });
+
+  it('comment profile は単一改行を <br> にする（説明文の既定 profile とは違う）', async () => {
+    const response = await post({
+      items: [
+        item(1, { description: '一行目\n二行目' }),
+        item(2, { description: '一行目\n二行目', profile: undefined }),
+      ],
+    });
+
+    const [comment, description] = await htmls(response);
+    expect(comment).toContain('<br>');
+    expect(description).not.toContain('<br>');
+  });
+
+  it('空の本文と scope の不正な要素だけを null にし、他は描く', async () => {
+    const response = await post({
+      items: [
+        item(1, { description: '' }),
+        item(2, { scope: 'bad scope' }),
+        item(3, { scope: 'a'.repeat(65) }),
+        item(4),
+      ],
+    });
+
+    expect(response.status).toBe(200);
+    const result = await htmls(response);
+    expect(result.slice(0, 3)).toEqual([null, null, null]);
+    expect(result[3]).toContain('本文 4');
+  });
+
+  it(`${MAX_BATCH_ITEMS} 件までは描き、それを超えたら 422`, async () => {
+    const ok = await post({ items: Array.from({ length: MAX_BATCH_ITEMS }, (_, n) => item(n)) });
+    expect(ok.status).toBe(200);
+    expect(await htmls(ok)).toHaveLength(MAX_BATCH_ITEMS);
+
+    const over = await post({
+      items: Array.from({ length: MAX_BATCH_ITEMS + 1 }, (_, n) => item(n)),
+    });
+    expect(over.status).toBe(422);
+  });
+
+  it('本文の合計が上限ちょうどなら描き、超えたら 413', async () => {
+    const half = MAX_DESCRIPTION_LENGTH / 2;
+    const ok = await post({
+      items: [
+        item(1, { description: 'a'.repeat(half) }),
+        item(2, { description: 'b'.repeat(half) }),
+      ],
+    });
+    expect(ok.status).toBe(200);
+
+    const over = await post({
+      items: [
+        item(1, { description: 'a'.repeat(half) }),
+        item(2, { description: 'b'.repeat(half + 1) }),
+      ],
+    });
+    expect(over.status).toBe(413);
+  });
+
+  it('空の items は 422', async () => {
+    expect((await post({ items: [] })).status).toBe(422);
+  });
+
+  it('本人の id が UUID でない・表の状態が範囲外なら 422（単発と同じ表の縛り）', async () => {
+    expect((await post({ items: [item(1, { currentUserId: 'me' })] })).status).toBe(422);
+    const table = (status: string) => ({ [ME]: { status, name: 'x' } });
+    expect((await post({ items: [item(1, { mentions: table('admin') })] })).status).toBe(422);
+    expect((await post({ items: [item(1, { mentions: table('member') })] })).status).toBe(200);
+  });
+
+  it('ログインしていなければ 401、宣言した長さが大きすぎれば 413', async () => {
+    authOk = false;
+    expect((await post({ items: [item(1)] })).status).toBe(401);
+    authOk = true;
+    expect(
+      (await post({ items: [item(1)] }, { contentLength: MAX_REQUEST_BODY_BYTES + 1 })).status,
+    ).toBe(413);
+  });
+
+  it('単発の形で本文が無ければ 422（items の形を足しても単発の必須は変わらない）', async () => {
+    expect((await post({ scope: 'task-x' })).status).toBe(422);
   });
 });

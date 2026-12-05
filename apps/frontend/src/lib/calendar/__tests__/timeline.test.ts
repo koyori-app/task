@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { addDays, clipSpan, dateInZone, isDateString, mondayOf, pack, taskSpan } from '../timeline';
 
@@ -182,5 +182,59 @@ describe('pack', () => {
 
   it('空なら段も無い', () => {
     expect(pack([])).toEqual([]);
+  });
+});
+
+describe('dateInZone の formatter の使い回し（TASK-656）', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  // 33 個を超える分のタイムゾーン（Etc/GMT-14..+12 の 27 個と主要都市）
+  const zones = [
+    ...Array.from({ length: 27 }, (_, i) => {
+      const offset = i - 14;
+      return offset === 0 ? 'Etc/GMT' : `Etc/GMT${offset > 0 ? '+' : ''}${offset}`;
+    }),
+    'Europe/London',
+    'Africa/Cairo',
+    'Australia/Sydney',
+    'Asia/Kolkata',
+    'Europe/Paris',
+    'America/Sao_Paulo',
+  ];
+
+  it('同じタイムゾーンを 1000 回使っても 1 回しか作らない', () => {
+    const spy = vi.spyOn(Intl, 'DateTimeFormat');
+    for (let i = 0; i < 1000; i++) {
+      expect(dateInZone('2026-10-16T15:30:00Z', 'Asia/Tokyo')).toBe('2026-10-17');
+    }
+    expect(
+      spy.mock.calls.filter(([, o]) => o?.timeZone === 'Asia/Tokyo').length,
+    ).toBeLessThanOrEqual(1);
+  });
+
+  it('33 個目を入れると最も古いものから捨て、次に使うと作り直す', () => {
+    // この試験の外で使っていない 33 個。32 個で表が埋まり、33 個目で先頭が捨てられる
+    const fresh = zones.slice(0, 33);
+    for (const zone of fresh) dateInZone('2026-10-16T00:00:00Z', zone);
+    const spy = vi.spyOn(Intl, 'DateTimeFormat');
+    for (const zone of fresh.slice(1)) dateInZone('2026-10-16T00:00:00Z', zone);
+    expect(spy).not.toHaveBeenCalled();
+    // 先頭は捨てられている
+    dateInZone('2026-10-16T00:00:00Z', fresh[0]!);
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('不正なタイムゾーンは毎回 RangeError', () => {
+    expect(() => dateInZone('2026-10-16T00:00:00Z', 'Not/AZone')).toThrow(RangeError);
+    expect(() => dateInZone('2026-10-16T00:00:00Z', 'Not/AZone')).toThrow(RangeError);
+  });
+
+  it('日付の境目と夏時間の切り替えは従来どおり', () => {
+    expect(dateInZone('2026-03-08T06:59:59Z', 'America/New_York')).toBe('2026-03-08');
+    expect(dateInZone('2026-03-08T07:00:00Z', 'America/New_York')).toBe('2026-03-08');
+    expect(dateInZone('2026-11-01T04:30:00Z', 'America/New_York')).toBe('2026-11-01');
+    expect(dateInZone('2026-10-16T14:59:59Z', 'Asia/Tokyo')).toBe('2026-10-16');
+    expect(dateInZone('2026-10-16T15:00:00Z', 'Asia/Tokyo')).toBe('2026-10-17');
+    expect(dateInZone(new Date('2026-12-31T23:59:59Z'), 'UTC')).toBe('2026-12-31');
   });
 });

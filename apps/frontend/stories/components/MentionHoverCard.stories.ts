@@ -7,7 +7,7 @@ import { provide } from 'vue';
 import CommentBody from '@/components/tasks/CommentBody.vue';
 import type { MentionTable } from '@/lib/comment-mention';
 import '@/lib/remark-gfm/style.css';
-import { useTenantStore, type Tenant } from '@/stores/tenant';
+import type { Tenant } from '@/stores/tenant';
 
 /**
  * メンションの札のプロフィールカード（koyori の HoverCard）。コメント本文の札にポインターを載せると開く。
@@ -100,12 +100,17 @@ const profiles: Record<string, Record<string, unknown>> = {
   },
 };
 
-/** 閲覧者のテナントでの関わり方。カードはゲストの閲覧者に、プロフィールを取りに行かぬ */
+let queryClient: QueryClient;
+
+/** 閲覧者のテナントでの関わり方。カードはゲストの閲覧者に、プロフィールを取りに行かぬ。
+ * テナント一覧は store が読む QueryClient のキャッシュに置く */
 function setViewer(membership: Tenant['membership']) {
   return () => {
     setActivePinia(createPinia());
-    useTenantStore().$patch({
-      tenants: [
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(
+      ['get', '/v1/tenants'],
+      [
         {
           id: TENANT,
           display_id: 'acme',
@@ -115,8 +120,7 @@ function setViewer(membership: Tenant['membership']) {
           membership,
         } as Tenant,
       ],
-      selectedTenantId: TENANT,
-    });
+    );
   };
 }
 
@@ -182,10 +186,7 @@ const meta = {
   decorators: [
     () => ({
       setup() {
-        provide(
-          VUE_QUERY_CLIENT,
-          new QueryClient({ defaultOptions: { queries: { retry: false } } }),
-        );
+        provide(VUE_QUERY_CLIENT, queryClient);
       },
       template: '<story />',
     }),

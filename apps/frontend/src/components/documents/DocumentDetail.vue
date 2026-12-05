@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import {
+  LazyCreateTaskDialog as CreateTaskDialog,
+  LazyMarkdownEditor as MarkdownEditor,
+} from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { ListPlus, Loader2, Pencil, RefreshCw } from '@lucide/vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
@@ -6,8 +10,6 @@ import { OpenApiVueQueryError } from '@koyori-app/openapi-vue-query';
 import { refDebounced } from '@vueuse/core';
 import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
 
-import MarkdownEditor from '@/components/markdown/MarkdownEditor.vue';
-import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
 import { Button, Field, Input, Spinner } from '@koyori-app/ui-vue';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
 import { useProjectFileUpload } from '@/composables/useProjectFileUpload';
@@ -368,6 +370,11 @@ const html = computed(() => {
 // ---- 選択範囲からタスクを作る ----
 const bodyElement = useTemplateRef<HTMLElement>('body');
 const createTaskOpen = ref(false);
+/** 作成ダイアログ（本文の編集器を含む）は初めて開くときに読んで mount する。以後は open で開閉する */
+const createTaskMounted = ref(false);
+watch(createTaskOpen, (open) => {
+  if (open) createTaskMounted.value = true;
+});
 const createTaskTitle = ref('');
 const linkError = ref<string | null>(null);
 
@@ -601,6 +608,7 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
     </div>
 
     <CreateTaskDialog
+      v-if="createTaskMounted"
       v-model:open="createTaskOpen"
       :tenant-id="tenantId"
       :project-id="projectId"
