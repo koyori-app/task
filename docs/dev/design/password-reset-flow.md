@@ -51,8 +51,10 @@ sequenceDiagram
 
     U->>F: 新パスワード
     F->>B: POST /v1/auth/password-reset/complete
-    B->>R: consume_token → user_id
-    B->>B: password_hash / sessions_revoked_at / PAT revoke
+    B->>R: lookup（消費しない）→ user_id
+    B->>B: password_hash / sessions_revoked_at / PAT revoke（トランザクション）
+    B->>R: consume_token
+    B->>B: commit
     B->>F: 200
 ```
 

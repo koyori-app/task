@@ -15,6 +15,7 @@ mod custom_fields_integration;
 mod dashboard_integration;
 mod deadline_soon_integration;
 mod desktop_auth_integration;
+mod discord_oauth_integration;
 mod drive_collab_integration;
 mod drive_document_search_integration;
 mod drive_file_content_integration;

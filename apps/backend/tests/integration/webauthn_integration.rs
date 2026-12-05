@@ -151,9 +151,9 @@ async fn webauthn_integration_suite() {
         app.cleanup_user(user.id).await;
     }
 
-    // PR 承認用の GitHub 連携はログイン手段に数えない: それだけ残る削除は 403、
+    // 連携専用の連携はログイン手段に数えない: それだけ残る削除は 403、
     // ログイン用の連携があれば 204（対照）
-    {
+    for link_only in ["github_app", "discord"] {
         let mut app = TestApp::new().await;
         let user = app
             .insert_passkey_user(true, Some("TestPassword123!"))
@@ -181,10 +181,10 @@ async fn webauthn_integration_suite() {
             updated_at: Set(Utc::now().into()),
             ..Default::default()
         };
-        insert_connection("github_app")
+        insert_connection(link_only)
             .insert(&app.state.db)
             .await
-            .expect("insert github_app connection");
+            .expect("insert link-only connection");
 
         let passkey = passkeys::Entity::find()
             .filter(passkeys::Column::UserId.eq(user.id))

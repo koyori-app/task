@@ -309,7 +309,7 @@ OAuth 連携は次のとおりである。
 
 「連携しました」「パスワードを変更しました」は、URL のクエリではなく `lib/one-time-notice.ts` のマーカー（sessionStorage）を根拠に出す。マーカーは操作を始める側が置き、戻ってきた画面が 1 回だけ消費する。連携についてはさらに、`GET /v1/auth/oauth/connections` にその接続が実際に入っていることまで確かめてから出す。マーカーにはプロバイダー名だけでなく `connection_provider` とインスタンス URL も入れて、開始したその接続が入ったことを確かめる。
 
-backend は「その連携がログイン用の最後の 1 件 かつ パスワード無し かつ パスキー無し」のとき解除を `403 oauth-last-auth-method` で拒む。PR 承認用の連携（`sign_in: false`）は数えない。画面はこの判定を先取りして注意書きを出すだけで、可否はサーバーの応答に従う。先取りの数え方（`countAuthMethods`）は backend と揃えてパスキーも数えるので、この画面は件数を見る目的で `GET /v1/auth/passkeys` も呼ぶ。
+backend は「その連携がログイン用の最後の 1 件 かつ パスワード無し かつ パスキー無し」のとき解除を `403 oauth-last-auth-method` で拒む。連携専用のプロバイダー（PR 承認用の GitHub と Discord。`sign_in: false`）の連携は数えない。画面はこの判定を先取りして注意書きを出すだけで、可否はサーバーの応答に従う。先取りの数え方（`countAuthMethods`）は backend と揃えてパスキーも数えるので、この画面は件数を見る目的で `GET /v1/auth/passkeys` も呼ぶ。
 
 認証方法の下に 2 段階認証の欄を置く。`GET /v1/auth/me` の `totp_enabled` で出す操作を変える。
 

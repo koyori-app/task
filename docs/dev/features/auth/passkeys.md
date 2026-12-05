@@ -2,7 +2,7 @@
 title: パスキー認証
 description: WebAuthn/FIDO2 によるパスワードなしのログインと、認証手段の追加
 status: partial
-updated: 2026-11-04
+updated: 2026-12-02
 sidebar:
   order: 3
 ---
@@ -108,7 +108,7 @@ sequenceDiagram
 
 | 操作 | 再認証 | 理由 |
 |---|---|---|
-| OAuth の連携の追加（ログイン中の `GET /v1/auth/oauth/{provider}`。`reauth=true` でないもの） | 要る。開始で断る。連携専用の `github_app` は要らない | 連携は、再認証の手段になる。`github_app` はログインにも再認証にも使えないので、足しても手段は増えない |
+| OAuth の連携の追加（ログイン中の `GET /v1/auth/oauth/{provider}`。`reauth=true` でないもの） | 要る。開始で断る。連携専用のプロバイダー（`github_app`・`discord`）は要らない | 連携は、再認証の手段になる。連携専用のプロバイダーはログインにも再認証にも使えないので、足しても手段は増えない |
 | パスワードの初回設定（`POST /v1/auth/password`） | 要る | パスワードは、再認証の手段になる |
 | TOTP の登録（`setup` と `verify-setup`） | 要らない | TOTP は再認証の手段ではなく、登録で印も立たない。2FA の検証は半認証のセッション専用で、ログイン済みの cookie では呼べない |
 
@@ -130,7 +130,7 @@ sequenceDiagram
 |---|---|---|
 | パスワード | `POST /v1/auth/reauth/password`（`password`）。成功は `204` | パスワードを持たない利用者は `400`（`password-not-set`）、誤りは `400`（`invalid-current-password`） |
 | 既存のパスキー | `POST /v1/auth/reauth/passkey/start`、続けて `POST /v1/auth/reauth/passkey/finish`（`credential`）。自分のパスキーに限る。challenge は Redis に利用者ごとに 1 つ持ち、`GETDEL` で使い捨てにする。成功は `204` | パスキーが無ければ start が `404`（`passkey-not-found`）。他人のパスキーは `401`、start の無い finish は `400` |
-| 結んだ OAuth の連携 | `GET /v1/auth/oauth/{provider}?reauth=true`（ログイン済みの利用者のみ）。コールバックで、プロバイダーの利用者が、本人に結んだ連携と一致したら立てる。連携は足さず、セッションも作り直さない | ログインしていなければ開始が `401`。ログインに使えないプロバイダー（`github_app`）は `401`。別の利用者の連携は、時刻を残さずに `error_redirect_after` へ `?oauth_error=` を付けて戻し、利用者も連携も増えない |
+| 結んだ OAuth の連携 | `GET /v1/auth/oauth/{provider}?reauth=true`（ログイン済みの利用者のみ）。コールバックで、プロバイダーの利用者が、本人に結んだ連携と一致したら立てる。連携は足さず、セッションも作り直さない | ログインしていなければ開始が `401`。ログインに使えないプロバイダー（`github_app`・`discord`）は `401`。別の利用者の連携は、時刻を残さずに `error_redirect_after` へ `?oauth_error=` を付けて戻し、利用者も連携も増えない |
 
 #### 要否を先に問う
 
@@ -144,13 +144,13 @@ sequenceDiagram
 | `window_secs` | 有効期間の長さ（秒） |
 | `methods.password` | パスワードを持つか |
 | `methods.passkey` | パスキーを持つか |
-| `methods.oauth` | 再認証に使える連携（開始用の `provider`、連携一覧と同じ `connection_provider`、self-hosted の `instance_url`）。`github_app`、設定から外したプロバイダー、許可の一覧から外した instance、issuer を替える前の OIDC の連携は含まない |
+| `methods.oauth` | 再認証に使える連携（開始用の `provider`、連携一覧と同じ `connection_provider`、self-hosted の `instance_url`）。連携専用のプロバイダー（`github_app`・`discord`）、設定から外したプロバイダー、許可の一覧から外した instance、issuer を替える前の OIDC の連携は含まない |
 
 問うだけでは時刻を立てない。権限は他の再認証の API と同じく、ログイン中の本人（`CurrentUser`）である。
 
 画面（設定の「認証方法」）の流れは次のとおりである。
 
-1. 連携の追加（`github_app` を除く）と、パスワードの初回設定の欄を開く前に、`GET /v1/auth/reauth` を引く。残りの秒数（`remaining_secs`）が 15 秒以下なら、切れたとみなす。端末の時計は使わない。
+1. 連携の追加（`github_app`・`discord` を除く）と、パスワードの初回設定の欄を開く前に、`GET /v1/auth/reauth` を引く。残りの秒数（`remaining_secs`）が 15 秒以下なら、切れたとみなす。端末の時計は使わない。
 2. 要れば、本人確認の dialog（`ReauthDialog`）を開く。使える手段を同じ重さで並べ、選んだ手段だけをその場で開く。手段が無ければ、サインインし直す道を示す（サインインで時刻が立つ）。
 3. パスワードかパスキーで確かめたら、dialog を閉じ、押し直さずに元の操作を続ける。
 4. 連携で確かめる時は、続ける操作の種類と確かめに使った連携を sessionStorage に置いてから移る（パスワードなどの秘密は置かない）。戻った画面は、その記録があれば元の操作を続ける。`?oauth_error=` で戻れば、dialog を開き直して知らせる。
@@ -175,7 +175,7 @@ WebAuthn の設定と検証の規則は次のとおりである。
 | challenge の TTL | Redis で 5 分。`GETDEL` で取り出すので使い捨てである |
 | crossOrigin と topOrigin | 登録と認証の応答の `clientDataJSON` が `crossOrigin: true` か `topOrigin` を持つか、JSON として読めなければ `400`（`webauthn-error`）。`webauthn-rs` 0.5.5 は登録でしか見ないので、認証の分は task が検める。frame の中から呼ばれた操作を断る。断る時は challenge を取り出す前なので、challenge は消えず（登録ではロックも残る）、同じ challenge に正しい応答を送り直せる |
 | credential ID の長さ | 1023 byte を超える credential ID の登録は `400`（`bad-request`）（WebAuthn Level 3 の [Registering a New Credential](https://www.w3.org/TR/webauthn-3/#sctn-registering-a-new-credential) の検証の手順） |
-| 最後の認証手段の削除 | パスキーが 1 件で、`password_hash IS NULL` で、ログイン用の `oauth_connections` が 0 件なら `403`（`last-auth-method`）。`github_app` の連携はログインに使えないので数えない |
+| 最後の認証手段の削除 | パスキーが 1 件で、`password_hash IS NULL` で、ログイン用の `oauth_connections` が 0 件なら `403`（`last-auth-method`）。連携専用のプロバイダー（`github_app`・`discord`）の連携はログインに使えないので数えない |
 | メール未確認 | 未確認の利用者は登録できず（`403`）、認証も通らない（`401`） |
 | 再認証 | 追加（`registration/start`・`registration/finish`）と削除、OAuth の連携の追加、パスワードの初回設定は、直近 300 秒以内の本人確認を要する。満たさなければ `403`（`reauth-required`）。[再認証](#再認証)を参照 |
 

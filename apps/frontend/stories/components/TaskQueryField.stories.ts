@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
-import { expect, userEvent, within } from 'storybook/test';
+import { expect, userEvent, waitFor, within } from 'storybook/test';
 import TaskQueryField from '@/components/tasks/query/TaskQueryField.vue';
 const meta = {
   title: 'Components/TaskQueryField',
@@ -41,7 +41,8 @@ export const MultiValuePick: Story = {
     await userEvent.type(input, 'label:b');
     await userEvent.keyboard('{ArrowDown}{Enter}');
     await expect(input).toHaveValue('label:bug,');
-    await expect(await canvas.findByRole('option', { name: /backend/ })).toBeVisible();
+    // 候補の一覧は位置を決めるまで隠れているので、見えるまで待つ
+    await waitFor(() => expect(canvas.getByRole('option', { name: /backend/ })).toBeVisible());
   },
 };
 export const ManyChips: Story = {

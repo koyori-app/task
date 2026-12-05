@@ -14,6 +14,8 @@ const PROVIDER_LABELS: Record<string, string> = {
   oidc: 'OIDC',
   // サインインには使わず、PR をレビュワー本人の名義で Approve するための連携
   github_app: 'GitHub（PR 承認用）',
+  // サインインには使わず、アカウントを紐づけるだけの連携
+  discord: 'Discord',
 };
 
 export function providerLabel(provider: string): string {

@@ -418,10 +418,9 @@ async fn github_app_link_requires_a_signed_in_user() {
     app.cleanup_user(user.id).await;
 }
 
-/// PR 承認用の連携はログイン手段に数えない。それだけ残るとログインできなくなるので、
-/// 最後のログイン用の連携は解除できない（対照: 承認用の連携そのものは解除できる）。
-#[tokio::test]
-async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
+/// 連携専用の連携はログイン手段に数えない。それだけ残るとログインできなくなるので、
+/// 最後のログイン用の連携は解除できない（対照: 連携専用の連携そのものは解除できる）。
+async fn a_link_only_connection_is_not_counted_as_a_sign_in_method(provider: &str) {
     let app = TestApp::new().await;
     let unique = uuid::Uuid::new_v4();
     app.set_mock_user(MockGitLabUser {
@@ -438,15 +437,15 @@ async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
     oauth_connections::ActiveModel {
         id: Set(uuid::Uuid::new_v4()),
         user_id: Set(user_id),
-        provider: Set("github_app".into()),
-        provider_user_id: Set("9002".into()),
+        provider: Set(provider.into()),
+        provider_user_id: Set(unique.to_string()),
         created_at: Set(chrono::Utc::now().into()),
         updated_at: Set(chrono::Utc::now().into()),
         ..Default::default()
     }
     .insert(&app.state.db)
     .await
-    .expect("insert github_app connection");
+    .expect("insert link-only connection");
 
     // 連携一覧は連携ごとにログイン手段かを返す（GitHub App の設定の有無に左右されない）
     let listed: serde_json::Value = app
@@ -465,7 +464,7 @@ async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
             .as_bool()
     };
     assert_eq!(sign_in_of("gitlab_selfhosted"), Some(true));
-    assert_eq!(sign_in_of("github_app"), Some(false));
+    assert_eq!(sign_in_of(provider), Some(false));
 
     let blocked = app
         .delete_with_session(&format!(
@@ -478,12 +477,22 @@ async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
     assert!(body.contains("oauth-last-auth-method"), "{body}");
 
     let unlinked = app
-        .delete_with_session("/v1/auth/oauth/connections/github_app")
+        .delete_with_session(&format!("/v1/auth/oauth/connections/{provider}"))
         .await;
     assert_eq!(unlinked.status(), StatusCode::NO_CONTENT);
     assert_eq!(app.count_connections_for_user(user_id).await, 1);
 
     app.cleanup_user(user_id).await;
+}
+
+#[tokio::test]
+async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
+    a_link_only_connection_is_not_counted_as_a_sign_in_method("github_app").await;
+}
+
+#[tokio::test]
+async fn a_discord_link_is_not_counted_as_a_sign_in_method() {
+    a_link_only_connection_is_not_counted_as_a_sign_in_method("discord").await;
 }
 
 #[tokio::test]
