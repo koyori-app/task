@@ -230,6 +230,7 @@ impl Context {
         let (api_url, api_url_source) = api_url.ok_or_else(config::no_api_url_error)?;
         let (token, _) = config::resolve_token(
             &api_url,
+            &api_url_source,
             &|key| (self.env)(key),
             &config,
             &self.store.path(),

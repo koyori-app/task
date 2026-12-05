@@ -210,6 +210,7 @@ async fn status(context: &Context, output: OutputOptions) -> Result<()> {
     let (api_url, api_url_source) = api_url.ok_or_else(config::no_api_url_error)?;
     let (token, token_source) = config::resolve_token(
         &api_url,
+        &api_url_source,
         &|key| context.env_var(key),
         &config,
         &context.store().path(),

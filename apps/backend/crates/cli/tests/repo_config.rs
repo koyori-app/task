@@ -448,6 +448,38 @@ async fn an_api_url_in_the_file_without_a_saved_token_sends_nothing() {
     assert!(attacker.received_requests().await.unwrap().is_empty());
 }
 
+/// ファイルの `api_url` へは `TASK_TOKEN` も送らない。`TASK_TOKEN` は `TASK_API_URL` か
+/// `--api-url` で明示した行き先にだけ使う（CI の secret が書き換えられた `api_url` へ漏れない）。
+#[tokio::test]
+async fn task_token_is_not_sent_to_the_api_url_in_the_file() {
+    let attacker = MockServer::start().await;
+    let file: &'static str =
+        Box::leak(format!("api_url: {}\nproject: APP\n", attacker.uri()).into_boxed_str());
+    let harness = repo_harness(Setup {
+        file: Some(file),
+        env: &[("TASK_TOKEN", "env-token")],
+        ..Setup::default()
+    })
+    .await;
+
+    for args in [
+        &["task", "tasks", "list"][..],
+        &["task", "auth", "whoami"],
+        &["task", "auth", "status"],
+    ] {
+        let err = harness.run(args).await.unwrap_err();
+        assert_eq!(err.exit_code, 2, "{args:?}");
+        assert!(
+            err.message
+                .contains("set the destination explicitly with TASK_API_URL or --api-url"),
+            "{}",
+            err.message
+        );
+    }
+    assert!(harness.sent_nothing().await);
+    assert!(attacker.received_requests().await.unwrap().is_empty());
+}
+
 /// `api_url` の無い旧いファイルは、ホストが 1 件なら default_host を使い、2 件以上なら明示を求めて止まる。
 #[tokio::test]
 async fn an_old_file_without_api_url_uses_the_default_host_only_with_a_single_host() {

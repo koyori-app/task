@@ -40,13 +40,19 @@ pub async fn run(context: &Context, args: InitArgs, output: OutputOptions) -> Re
     // 2. 接続。行き先（--api-url > TASK_API_URL > default_host）にトークンが無ければログインする
     let (api_url, config) = context.api_url()?;
     let token = match &api_url {
-        Some((url, _)) => config::resolve_token(
+        Some((url, source)) => config::resolve_token(
             url,
+            source,
             &|key| context.env_var(key),
             &config,
             &context.store().path(),
         )
-        .ok(),
+        .map(Some)
+        // TASK_TOKEN を default_host へ送らない案内は、ログインに流さずにそのまま返す
+        .or_else(|err| match context.env_var("TASK_TOKEN") {
+            Some(value) if !value.trim().is_empty() => Err(err),
+            _ => Ok(None),
+        })?,
         None => None,
     };
     let (api_url, token, identity) = match (api_url, token) {
