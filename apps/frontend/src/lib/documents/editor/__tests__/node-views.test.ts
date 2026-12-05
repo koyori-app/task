@@ -228,3 +228,34 @@ describe('RawBlockView', () => {
     expect(editor.view.dom.querySelector('.doc-raw-block-view__preview')).toBeNull();
   });
 });
+
+describe('文書を変えない操作', () => {
+  it('末尾が段落でない文書は、カーソルを置いても段落が増えない', () => {
+    const editor = editorOf('# 題\n');
+    editor.commands.setTextSelection(1);
+    expect(editor.state.doc.childCount).toBe(1);
+  });
+});
+
+describe('埋め込み', () => {
+  function embedLink(url: string) {
+    const editor = new Editor({
+      element: document.createElement('div'),
+      extensions: editorExtensions({}),
+      content: { type: 'doc', content: [{ type: 'embed', attrs: { url } }] },
+    });
+    editors.push(editor);
+    return editor.view.dom.querySelector<HTMLAnchorElement>('.doc-embed a')!;
+  }
+
+  it('埋め込める URL はリンクにする', () => {
+    const url = 'https://www.youtube.com/watch?v=CAf2WEKzrfI';
+    expect(embedLink(url).getAttribute('href')).toBe(url);
+  });
+
+  it('埋め込みとして通らない URL はリンクにせず文字で出す', () => {
+    const link = embedLink('javascript:alert(1)');
+    expect(link.hasAttribute('href')).toBe(false);
+    expect(link.textContent).toBe('javascript:alert(1)');
+  });
+});

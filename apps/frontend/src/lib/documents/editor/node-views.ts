@@ -14,6 +14,7 @@ import { mentionChip, mentionLabel } from '@/lib/comment-mention';
 import { driveContentProxyPath, driveMediaKind } from '@/lib/rehype-kfm-drive-url';
 import { KFM_MEDIA_TAG } from '@/lib/rehype-kfm-drive-url/_tag';
 import { KFM_EMBED_TAG } from '@/lib/remark-kfm-embed/_tag';
+import { parseEmbed } from '@/lib/remark-kfm-embed/_parse';
 import { KFM_MERMAID_TAG } from '@/lib/remark-kfm-mermaid/_tag';
 import { parseGithubPermalink } from '@/lib/remark-kfm-permalink/_parse';
 import { KFM_PERMALINK_TAG } from '@/lib/remark-kfm-permalink/_tag';
@@ -453,10 +454,13 @@ const EmbedView = Embed.extend({
       const element = document.createElement(KFM_EMBED_TAG);
       const link = document.createElement('a');
       const url = String(node.attrs.url);
-      link.href = url;
       link.textContent = url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
+      // Y の更新はサーバーが中身を見ないので、埋め込みとして通らない URL（javascript: など）はリンクにしない
+      if (parseEmbed(url)) {
+        link.href = url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      }
       element.append(link);
       dom.append(element);
       return {

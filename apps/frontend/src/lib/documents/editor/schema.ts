@@ -184,6 +184,8 @@ export function documentExtensions(overrides: NodeOverrides = {}): Extensions {
       orderedList: false,
       listItem: false,
       listKeymap: false,
+      // 末尾に空の段落を足すと、開いてクリックしただけで Y の更新と flush が走る
+      trailingNode: false,
       link: { openOnClick: false, autolink: true },
     }),
     BulletList.extend({

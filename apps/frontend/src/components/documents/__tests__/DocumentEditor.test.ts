@@ -37,6 +37,10 @@ function mountEditor(
   return { wrapper, dom, editor, exposed: wrapper.vm as unknown as Exposed };
 }
 
+// Tiptap の Vue 版は選択の変化を 2 フレーム後に描画へ伝える
+const nextFrames = () =>
+  new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
 const docOf = (markdown: string) => {
   const doc = new Y.Doc();
   Y.applyUpdate(doc, toInitialState(markdown));
@@ -130,14 +134,14 @@ describe('DocumentEditor', () => {
 
     // 見出しの行の中
     editor().commands.setTextSelection(3);
-    await flushPromises();
+    await nextFrames();
     expect(button('行を消す').disabled).toBe(true);
     expect(button('上に行を足す').disabled).toBe(true);
 
     // 本文の行の中
     const bodyCell = editor().state.doc.content.size - 4;
     editor().commands.setTextSelection(bodyCell);
-    await flushPromises();
+    await nextFrames();
     expect(button('行を消す').disabled).toBe(false);
     button('下に行を足す').click();
     expect(rows()).toBe(4);
