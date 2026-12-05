@@ -31,7 +31,6 @@ use crate::text_input::resolve_body;
 pub async fn run(context: &Context, command: ReviewCommand, output: OutputOptions) -> Result<i32> {
     match command {
         ReviewCommand::PullRequests {
-            tenant,
             project,
             state,
             unresolved,
@@ -42,6 +41,9 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             let state = validate_csv(state.as_deref(), &ReviewedPrState::ALL, "state")?;
             let limit = check_limit(limit, 200)?;
             let offset = offset_for(page, limit)?;
+            // テナント横断の一覧なので、絞り込みは明示の `--tenant` だけ（TASK_TENANT と
+            // `.koyori-task.yaml` の `tenant` は使わない）
+            let tenant = context.tenant_flag().map(str::to_owned);
             let (api, tenant_id, project_id) = match (tenant, project) {
                 (None, Some(key)) if !is_uuid(&key) => {
                     let api = context.connect().await?;

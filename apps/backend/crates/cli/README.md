@@ -138,7 +138,7 @@ cargo build --release -p task-cli   # apps/backend/target/release/task
 
 ## タスクを扱う
 
-リポジトリに `.koyori-task.yaml` を置けば `--project` を省ける（[リポジトリの既定のプロジェクト](#リポジトリの既定のプロジェクトkoyori-taskyaml)）。
+リポジトリに `.koyori-task.yaml` を置けば `--project` を省ける（[リポジトリの設定](#リポジトリの設定koyori-taskyaml)）。
 
 一覧・検索は既定で 50 件（検索は 20 件）ずつ返る。総件数と続きの有無は出力の最後に出る。
 
@@ -274,153 +274,158 @@ task tasks pr unlink TASK-181 87
 
 ## 設定
 
-`~/.config/task/config.yaml`（トークンを含むので `0600` で保存する）。環境変数が優先される。
+設定は 2 か所に分ける。
 
-| 設定 | 環境変数 | 環境変数の効き方 |
-|---|---|---|
-| `api_url` | `TASK_API_URL` | `TASK_TOKEN` と組で渡す |
-| `token` | `TASK_TOKEN` | `TASK_API_URL` と組で渡す |
-| `tenant_id` | `TASK_TENANT` | 単独で上書きできる。UUID か名前（slug） |
+- リポジトリの `.koyori-task.yaml` には行き先だけを書く（`api_url`・`tenant`・`project`）。チームで共有する
+- ホームの `~/.config/task/config.yaml` には資格情報だけを書く（`hosts.<api_url>.token` と任意の既定値）。トークンを含むので `0600` で保存する
+
+トークンは、保存したときの `api_url` にしか送らない。リポジトリが別のホストを指していても、
+そのホストにログインしていなければ要求を送らずに終了コード 2 で止まる
+（`Not logged in to <api_url>; run task auth login --api-url <api_url>`）。
+
+### 使い始める
 
 ```bash
-task config set api_url https://task.example.com/api
-task auth token < token.txt        # 引数を省くと標準入力から読む
-task auth whoami                   # 使用中の鍵と持ち主・scope・有効期限・使えるテナント（tenant_ids）が出る
+git clone ... && cd repo
+task auth login                    # .koyori-task.yaml の api_url にログインする（端末でトークンを聞く）
+task auth status                   # 使う api_url・tenant・project とその由来、トークンの持ち主と scope
+task tasks list
+```
+
+リポジトリに `.koyori-task.yaml` がまだ無ければ `task init` で作る（[初期設定](#初期設定task-init)）。
+
+### ログインとログアウト（task auth）
+
+```bash
+task auth login --api-url https://task.example.com        # 端末で、トークンの発行ページを案内して聞く
+task auth login --api-url https://task.example.com < token.txt   # 端末でないときは標準入力から読む
+task auth logout                   # 使う api_url のトークンを消す
+task auth status [--json]          # 解決される行き先とその由来、トークンの名前・持ち主・scope
+task auth whoami                   # トークンの素性をそのまま出す（tenant_ids に使えるテナント）
 task tenants list                  # 使えるテナントの ID・名前（slug）・表示名（read:tenant が要る）
 ```
 
-`task config set api_url` は、保存の前に API が答えるかを確かめる。送るのは認証なしの要求 1 種類
-（`GET <URL>/v1/personal_tokens/me`）で、トークンは送らない。`https://task.example.com` と書けば
-`/api` を足した形も試し、答えた方を保存して、保存した値を出力に出す。どちらも答えなければ終了コード 2 で
-止まり、config は変えない。届かない環境で先に書いておくなら `--no-verify` を付ける（値をそのまま保存し、何も送らない）。
-`api_url` 以外のキーは確かめない。
+- `auth login` の行き先は `--api-url` > `TASK_API_URL` > `.koyori-task.yaml` の `api_url` の順で決める。
+  どれも無ければ端末で聞く（端末でなければ終了コード 2）
+- 保存の前に、API が答えるかを認証なしの要求 1 種類（`GET <URL>/v1/personal_tokens/me`）で確かめる。
+  `https://task.example.com` と書けば `/api` を足した形も試し、答えた方に保存する。
+  次に、確かめた URL にだけトークンを送り、`/me` が通ってから `hosts.<api_url>.token` に保存する。
+  通らなければ何も保存しない。`default_host` が未設定なら同時に設定する
+- トークンの入力は画面に出ない。旧い `auth token` は `auth login` の別名として残す（引数でトークンは渡せない）
+- ユーザー名やパスワードの付いた URL（`https://user:pass@host`）は送らずに終了コード 2 で止める
+- `auth logout` の対象は `--api-url` > `TASK_API_URL` > `.koyori-task.yaml` > `default_host`
+- `auth status` はトークンを送るので、その `api_url` にログインしている（または `TASK_TOKEN` がある）必要がある
+
+トークンは Web のアカウント設定（アクセストークン）で発行する。CLI のすべての操作を使うなら
+`api`、読むだけなら `read_api` を付ける。資源ごとに絞るなら `read:task` / `write:review` の
+ように並べる（`write:*` は対の `read:*` を含む）。
+
+### ホームの設定（~/.config/task/config.yaml）
+
+```yaml
+default_host: https://task.example.com/api   # リポジトリの外で使う既定の接続先
+hosts:
+  https://task.example.com/api:
+    token: kt_...
+    default_tenant: 0190...                  # 任意。リポジトリの外で複数テナントのトークンを使うとき
+```
+
+```bash
+task config list                                   # default_host と、ホストごとのログイン有無・default_tenant（トークンは出さない）
+task config set default_host https://task.example.com   # 疎通を確かめてから保存する（--no-verify で省ける）
+task config set default_tenant acme                # 使う api_url の登録に書く
+task config unset default_tenant
+```
+
+- `config` が扱うキーは `default_host` と `default_tenant` だけ。トークンの書き込みと削除は `auth login` / `auth logout` だけが行う
+- `default_tenant` を書く登録は、`auth logout` と同じ順で決めた `api_url` のもの
+- `api_url` は比べる前に正規化する。スキームとホストを小文字にし、既定のポート（http:80 / https:443）と末尾の `/` を落とす。
+  資格情報・クエリ・フラグメントの付いた URL は受け付けない
+
+旧い形式（トップレベルの `api_url` / `token` / `tenant_id` と `profiles`）のファイルは読まずに終了コード 2 で止まる。
+自動では移さないので、表示される案内どおりにファイルを退避して `task auth login --api-url <url>` でログインし直す。
+
+### 解決の順番
+
+行き先の 3 項目は、すべて「フラグ > 環境変数 > `.koyori-task.yaml` > ホームの既定」の順で決める。
+
+| 項目 | 順番 |
+|---|---|
+| `api_url` | `--api-url` > `TASK_API_URL` > `.koyori-task.yaml` の `api_url` > `default_host` |
+| `tenant` | `--tenant` > `TASK_TENANT` > `.koyori-task.yaml` の `tenant` > `hosts.<api_url>.default_tenant` > トークンの束縛先（1 つのときだけ） |
+| `project` | `--project` > `.koyori-task.yaml` の `project` |
+| トークン | `TASK_TOKEN` > `hosts.<api_url>.token` |
+
+- `--api-url` と `--tenant` はどのコマンドにも付けられる
+- 空文字の環境変数（`TASK_TOKEN=` や `TASK_TENANT=`）は未設定として扱う
+- `TASK_API_URL` だけを渡しても、ホームにその `api_url` の登録があればそのトークンを使う。無ければ未ログインで止まる
+- `.koyori-task.yaml` と、リポジトリの中で `default_host` を使ったときは、`api_url: ... (from ...)` のように由来を標準エラーに 1 行出す（`tenant`・`project` も同じ）。`--json` の標準出力は変えない
+- `api_url` の無い旧い `.koyori-task.yaml` の中では、ホームの登録が 1 件ならその `default_host` を使い、2 件以上なら `api_url` の明示を求めて終了コード 2 で止まる
+- `auth whoami`・`tenants list`・通知の `list` / `read` / `read-all` はテナントを使わず、`api_url` とトークンだけを決める
+- `KEY-N` の参照は `project` を使わないが、`tenant` は使う
+- `review pull-requests`（テナント横断の一覧）は、テナントの絞り込みに `--tenant` だけを使う。`TASK_TENANT` と `.koyori-task.yaml` の `tenant` は使わない
+
+テナントは、トークンが使えるテナントが 1 つなら書かなくてよい。複数のテナントで使えるトークンは
+自動では選ばず、指定を求めて終了コード 2 で止まる。このとき使えるテナントを ID と名前（slug）で並べる
+（名前は `read:tenant` があるときだけ。無ければ ID だけ）。
+
+テナントは UUID のほか、名前（slug。`task tenants list` で調べる）でも書ける。
+名前は完全一致を優先し、無ければ大文字小文字を無視して照合する。無視した照合で複数に合うときは、候補（名前と UUID）を並べて終了コード 2 で止まる。
+名前のときは `GET /v1/tenants` を 1 回叩いて ID に直すので、トークンに `read:tenant` が要る
+（無ければ終了コード 4 で止まり、UUID を使う案内を出す）。見つからなければ使える名前を並べて終了コード 2 で止まる。
+UUID のときは何も叩かない。明示したテナントで 403 が返ったときは、どこで決まったか（`--tenant`・`TASK_TENANT`・
+`.koyori-task.yaml`・`default_tenant`）と外し方を添える。
+
+### プロファイルの廃止
+
+以前の版の名前付きプロファイル（`--profile`・`TASK_PROFILE`・`.koyori-task.yaml` の `profile`・ホームの `profiles`）は廃止した。
+どれも黙って無視すると別の接続先へ送りかねないので、要求を送る前に終了コード 2 で止まる。
+
+- `--profile` は引数の解析で弾く
+- 空でない `TASK_PROFILE` は、どのコマンドでも止まる。外して `--api-url` / `--tenant` か `.koyori-task.yaml` に置き換える
+- `.koyori-task.yaml` の `profile` は、`api_url`（必要なら `tenant`）に書き換える
 
 ### 初期設定（task init）
 
-`task init` は、接続の設定とリポジトリの `.koyori-task.yaml` をまとめて用意する。
+`task init` は、ログインとリポジトリの `.koyori-task.yaml` をまとめて用意する。
 
 ```bash
 task init                          # 端末で、足りないものだけを聞く
 task init --api-url https://task.example.com --project TASK < token.txt   # 端末でないとき
 ```
 
-- 接続（`api_url` と `token`）が未設定なら、インスタンスの URL を聞いて `config set api_url` と同じ方法で確かめ、
-  確かめた URL にだけトークンを送る。`GET /v1/personal_tokens/me` が通ってから、両方を 1 回で保存する。
-  通らなければ何も保存しない。片方だけ設定済みなら足りない方だけを足し、既にある値は変えない
-- ユーザー名やパスワードの付いた URL（`https://user:pass@host`）は、`init` も `config set api_url` も送らずに終了コード 2 で止める
-- トークンの入力は画面に出ない
-- 書く先はトップレベルで、`--profile work` を付けるとそのプロファイル（無ければ作る）。
-  `TASK_PROFILE` で選んだプロファイルの設定が足りないときと、環境変数を片方だけ渡した状態では、聞かずに終了コード 2 で止まる。
-  `TASK_API_URL` と `TASK_TOKEN` を両方渡したときは、それを接続に使い、config には書かない
-- 複数のテナントで使えるトークンは、端末でテナントを選ばせて `tenant_id` を同じ層へ保存する。
-  端末でないときと、接続を環境変数か `TASK_PROFILE` から取るときは、選ばせずに終了コード 2 で止まる
+- 行き先は `--api-url` > `TASK_API_URL` > `default_host`。決まらないか、その `api_url` のトークンが無ければ
+  （`TASK_TOKEN` も無ければ）、`auth login` と同じ手順でログインしてから進む
+- テナントは `--tenant` > `TASK_TENANT` > `default_tenant` > トークンの束縛先（1 つのとき）。複数のテナントで
+  使えるトークンは、端末なら番号で選ばせる。端末でなければ終了コード 2 で止まる。選んだテナントはホームには書かない
 - git リポジトリの中なら、`origin` の remote（`github.com` の URL だけ）とプロジェクトの連携先を照合する。
   一致が 1 つならそれを確かめ（`--yes` で省ける）、0 個か複数なら一覧から番号かキーで選ぶ。
   `--project <キーか UUID>` を渡すと照合と選択を飛ばす
-- 決まったプロジェクトを、リポジトリの根の `.koyori-task.yaml` に書く。`--profile` を付けたときは `profile` も書く
-  （`TASK_API_URL` と `TASK_TOKEN` で接続したときは、プロファイルを使っていないので書かない）。
+- リポジトリの根の `.koyori-task.yaml` に `api_url`・`tenant`・`project` の 3 つを書く。`tenant` は UUID で書き
+  （`read:tenant` の無いトークンでも、slug を変えても壊れない）、slug が引ければ `# acme` のようにコメントで添える。
   カレントディレクトリから根までのどこかに既に `.koyori-task.yaml` があれば、作らずにその場所と中身を出して終わる
-  （壊れたファイルでも上書きしない）。git の外では接続の設定だけを行う
+  （壊れたファイルでも上書きしない）。git の外ではログインだけを行う
 - 特定のプロジェクトに限ったトークンは一覧を引けないので、プロジェクトの UUID を聞く（または `--project <UUID>`）。
   ファイルにも UUID を書く
 - 端末でないときは 1 つも聞かない。足りない入力（`--api-url`、標準入力のトークン、`--project` か `--yes`）があれば
   終了コード 2 で止まる。選ばずに終えたとき・API が失敗したときは `.koyori-task.yaml` を作らない
 - 問いと案内は標準エラーに出す。`--json` の標準出力は結果の JSON 1 つ
 
-### 設定の優先順位
-
-API の URL とトークンは組で決める。片方ずつ config から補うと、あるインスタンスの
-トークンを別のインスタンスへ送ってしまうため。
-
-1. `TASK_API_URL` と `TASK_TOKEN` が両方あれば、両方とも環境変数を使う。config は `tenant_id` も含めて読まない
-   （環境変数のトークンは別テナントのことが多いため。config が無くても壊れていても動く）。
-   テナントは `TASK_TENANT` があればそれ、無ければトークンから引く。プロファイルの指定は見ない（無い名前でも止まらない）
-2. どちらも無ければ、両方とも config を使う。選ばれたプロファイル（[プロファイル](#プロファイル)）があればそこから、無ければトップレベルから取る
-3. 片方だけなら、config が揃っていても終了コード 2 で止まり、API には何も送らない
-
-空文字の環境変数（`TASK_TOKEN=` や `TASK_TENANT=`）は未設定として扱う。`config *` / `auth token` / `auth logout`
-は接続設定を読まないので、片方だけの状態でも動く。外へ出るのは `config set api_url` の確認だけで、
-トークンは送らない（`--no-verify` を付ければ何も送らない）。
-
-以前は項目ごとに環境変数が優先されたので、`TASK_TOKEN` だけを渡して URL は config から
-読ませる使い方ができた。今はエラーになるので、次のどちらかに揃える。
-
-```bash
-# 両方を環境変数で渡す
-export TASK_API_URL=https://task.example.com/api
-export TASK_TOKEN=...
-
-# 両方を解除して config に揃える
-unset TASK_API_URL TASK_TOKEN
-task config set api_url https://task.example.com/api
-task auth token < token.txt
-```
-
-`tenant_id` は、トークンが使えるテナントが 1 つなら任意。未設定ならそのテナントを
-`GET /v1/personal_tokens/me` から引く（config には書かない）。複数のテナントで使えるトークンは
-自動では選ばず、`TASK_TENANT` か `tenant_id` の指定を求めて終了コード 2 で止まる。
-このとき使えるテナントを ID と名前（slug）で並べる（名前は `read:tenant` があるときだけ。無ければ ID だけ）。
-
-`TASK_TENANT` と `tenant_id` には UUID のほか、名前（slug。`task tenants list` で調べる）も書ける。
-名前は完全一致を優先し、無ければ大文字小文字を無視して照合する。無視した照合で複数に合うときは、候補（名前と UUID）を並べて終了コード 2 で止まる。
-名前のときは `GET /v1/tenants` を 1 回叩いて ID に直すので、トークンに `read:tenant` が要る
-（無ければ終了コード 4 で止まり、UUID を使う案内を出す）。見つからなければ使える名前を並べて終了コード 2 で止まる。
-UUID のときは何も叩かない。
-設定していればそちらを使うので、使えないテナントのトークンに替えたら
-`task config unset tenant_id`（環境変数なら `TASK_TENANT` の解除）で外す。外さないと 403 になる。
-
-トークンは Web のアカウント設定（アクセストークン）で発行する。CLI のすべての操作を使うなら
-`api`、読むだけなら `read_api` を付ける。資源ごとに絞るなら `read:task` / `write:review` の
-ように並べる（`write:*` は対の `read:*` を含む）。
-
-### プロファイル
-
-別のインスタンスやテナントのトークンは、名前付きのプロファイルとして `profiles` に置ける。
+### リポジトリの設定（.koyori-task.yaml）
 
 ```yaml
-api_url: https://task.example.com/api   # トップレベル（プロファイルを選ばないとき）
-token: ...
-profiles:
-  work:
-    api_url: https://task.work.example/api
-    token: ...
-    tenant_id: acme                      # 任意。複数テナントのトークンならここで選ぶ
-```
-
-```bash
-task config set --profile work api_url https://task.work.example/api   # 無ければ作る
-task auth token --profile work < work-token.txt
-task --profile work tasks list --project APP
-```
-
-- 選ぶ順は `--profile` > `TASK_PROFILE` > `.koyori-task.yaml` の `profile` > トップレベル。上位があれば下位の名前は確かめない。空文字の `TASK_PROFILE` は未設定として扱う
-- `default` はトップレベルを指す予約名。`--profile default` で、`TASK_PROFILE` や `.koyori-task.yaml` の指定を外してトップレベルを使う。`profiles.default` は作れない
-- プロファイルは丸ごと選ぶ。`api_url` / `token` / `tenant_id` をトップレベルから補わない。選んだ名前が無い、または `api_url` か `token` が欠けていれば、終了コード 2 で止まり、API には何も送らない
-- テナントは `TASK_TENANT` > プロファイルの `tenant_id` > トークンから引く、の順。トップレベルの `tenant_id` は使わない
-- `TASK_API_URL` と `TASK_TOKEN` が両方あれば、プロファイルの指定は見ない（[設定の優先順位](#設定の優先順位)）
-- `config set|get|unset|list` / `auth token` / `auth logout` の対象は `--profile` かトップレベルだけで、`TASK_PROFILE` と `.koyori-task.yaml` は見ない。`TASK_PROFILE=work` のまま引数なしで `task auth logout` すると、トップレベルのトークンが消える。対象は出力の末尾に `(profile: work)` / `(profile: default)` で出す
-- プロファイルを作れるのは `config set --profile` だけ。ほかの書く操作は、無い名前で終了コード 2 になり、ファイルを書かない。値を全部外してもプロファイルは `work: {}` として残る
-- `config list` はトップレベルの値と、プロファイルがあれば名前の一覧（`profiles`）を出す。`config list --profile work` はそのプロファイルの値を出す
-- 名前に使えるのは英数字・`_`・`-` の 1〜64 文字
-- プロファイルを知らない古い版の CLI で `config set` などを実行すると、`profiles` が消える
-
-### リポジトリの既定のプロジェクト（.koyori-task.yaml）
-
-リポジトリの根に `.koyori-task.yaml` を置くと、`--project` を省いたときにその `project` を使う。
-`task init` で作れる（[初期設定](#初期設定task-init)）。
-
-```yaml
-project: TASK   # キーか UUID
+api_url: https://task.example.com/api
+tenant: 0190a1b2-...   # acme
+project: TASK          # キーか UUID
 ```
 
 - 探すのはカレントディレクトリから上へ、`.git`（ディレクトリでもファイルでも）のある階層まで。それより上は見ない。`.git` が見つからなければ読まない
 - 採用するのは最も近い 1 ファイルだけで、上の階層のファイルとは合成しない
-- プロジェクトは `--project` > `.koyori-task.yaml` の `project` の順で決める。どちらも無ければ終了コード 2 で止まり、API には何も送らない
-- `KEY-N` の参照には使わない（参照内のキーを使う）。タスク UUID の参照には使う
-- ファイルの値を使ったときは、`project: TASK (from /path/.koyori-task.yaml)` を標準エラーに 1 行出す。`--json` の標準出力は変えない
-- `profile: work` と書くと、接続にそのプロファイルを使う（`--profile` と `TASK_PROFILE` が優先。[プロファイル](#プロファイル)）。使ったときは `profile: work (from /path/.koyori-task.yaml)` を標準エラーに 1 行出す
+- `tenant` は UUID でも名前（slug）でもよい。`api_url` は読むときに正規化する
+- `project` は `--project` を省いたときに使う。どちらも無ければ終了コード 2 で止まり、API には何も送らない。
+  `KEY-N` の参照には使わない（参照内のキーを使う）。タスク UUID の参照には使う
 - 知らないキーは標準エラーに警告を出して無視する
-- 壊れたファイル（YAML として読めない・空の値）は、`--project` を明示していても API を叩くコマンドを終了コード 2 で止める。`config *` / `auth token` / `auth logout` / `self-update` はファイルを読まないので、壊れていても動く
+- 壊れたファイル（YAML として読めない・空の値・不正な `api_url`・廃止した `profile`）は、`--project` を明示していても API を叩くコマンドを終了コード 2 で止める。`config` と `self-update` はファイルを読まないので、壊れていても動く
 
 特定のプロジェクトに限ったトークンはプロジェクトの一覧を引けないので、キーではなくプロジェクトの UUID を
 `--project` か `project` に書き、タスクも UUID で指す（トークンに `read:project` も要る）。tenant を

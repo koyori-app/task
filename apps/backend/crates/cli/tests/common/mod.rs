@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 use task_cli::cli::Cli;
-use task_cli::config::{ConfigStore, TaskConfig};
+use task_cli::config::{ConfigStore, HostEntry, TaskConfig};
 use task_cli::error::Result;
 use wiremock::MockServer;
 
@@ -26,7 +26,22 @@ pub async fn harness() -> Harness {
     harness_with(Some(TENANT), &[]).await
 }
 
-/// config の tenant_id と、環境変数を選べる足場。tenant の解決経路を確かめる。
+/// `api_url` を `default_host` にし、その登録にトークンと `default_tenant` を置いた設定。
+pub fn logged_in(api_url: &str, token: &str, default_tenant: Option<&str>) -> TaskConfig {
+    TaskConfig {
+        default_host: Some(api_url.into()),
+        hosts: [(
+            api_url.to_string(),
+            HostEntry {
+                token: Some(token.into()),
+                default_tenant: default_tenant.map(Into::into),
+            },
+        )]
+        .into(),
+    }
+}
+
+/// ホストの default_tenant と、環境変数を選べる足場。tenant の解決経路を確かめる。
 pub async fn harness_with(
     tenant_id: Option<&str>,
     env: &'static [(&'static str, &'static str)],
@@ -35,12 +50,7 @@ pub async fn harness_with(
     let home = tempfile::tempdir().unwrap();
     let store = ConfigStore::from_home(home.path());
     store
-        .save(&TaskConfig {
-            api_url: Some(server.uri()),
-            token: Some("token-1".into()),
-            tenant_id: tenant_id.map(Into::into),
-            ..Default::default()
-        })
+        .save(&logged_in(&server.uri(), "token-1", tenant_id))
         .unwrap();
 
     let context = task_cli::Context::new(ConfigStore::from_home(home.path()), |key| {
