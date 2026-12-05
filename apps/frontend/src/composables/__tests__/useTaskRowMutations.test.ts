@@ -532,7 +532,7 @@ describe('useTaskRowMutations', () => {
     } as never;
     const writes = () => requestLog.filter((entry) => entry.method !== 'GET');
 
-    it('要求ごとに別の ID を付け、成功したら自分で取り直したキーだけを覆う', async () => {
+    it('要求ごとに別の ID を付け、成功したら一覧と行の更新で取り直すキーを覆い、コメントは覆わない', async () => {
       mountHost();
       await mutations.setPriority(task, 'High');
       const first = mutations.toggleAssignee(task, 'user-1', true);
@@ -553,8 +553,8 @@ describe('useTaskRowMutations', () => {
         expect(
           covers(['get', `${LIST}/{id}`, { params: { path: { ...path, id: 'task-1' } } }]),
         ).toBe(true);
-        // 行の更新では落とさない一覧とコメントは、合図を受けて取り直す
-        expect(covers(groupKey('status-z'))).toBe(false);
+        // 行が出入りしない一覧は自分の変更では変わらないので飛ばし、コメントは合図を受けて取り直す
+        expect(covers(groupKey('status-z'))).toBe(true);
         expect(covers(['get', `${LIST}/{id}/comments`, {}])).toBe(false);
       }
       expect(coveredBy(ids[0], 'project-2')).toBeNull();

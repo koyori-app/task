@@ -187,16 +187,11 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
   }
 
   /**
-   * 行の更新の合図（SSE）のうち、`invalidateAfterRowEdit` が取り直すキー。
-   * ここに入らないキー（コメント・添付など）は合図を受けて取り直す
+   * 行の更新の合図（SSE）で飛ばすキー。`invalidateAfterRowEdit` が取り直すキーと、
+   * そこで外した一覧（その行が出入りしない一覧）。コメント・添付などは合図を受けて取り直す
    */
-  function rowEditCovers(scope: Scope, task: TaskResponse, statusIds: string[]) {
-    const listAffected = rowEditLists(scope, task, statusIds);
-    return (key: readonly unknown[]) =>
-      key[1] === LIST_TASKS_PATH
-        ? listAffected(key)
-        : (ROW_EDIT_PATHS as readonly unknown[]).includes(key[1]);
-  }
+  const rowEditCovers = (key: readonly unknown[]) =>
+    key[1] === LIST_TASKS_PATH || (ROW_EDIT_PATHS as readonly unknown[]).includes(key[1]);
 
   /**
    * 行の 1 項目を送る。`action` が更新後のタスクを返したら一覧の行をそれで置き換え、
@@ -217,7 +212,7 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
     const scope = currentScope();
     pending.value = { ...pending.value, [taskId]: field };
     errors.value = { ...errors.value, [taskId]: undefined };
-    const mutation = trackMutation(scope.projectId, rowEditCovers(scope, task, statusIds));
+    const mutation = trackMutation(scope.projectId, rowEditCovers);
     try {
       const updated = await action(scope, () => mutation.next());
       const settled = field !== 'status_id' && updated?.id === taskId ? updated : null;
