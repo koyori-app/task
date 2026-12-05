@@ -85,7 +85,7 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: 'v3.1.4'
+          cosign-release: 'v3.1.6'
 
       # push したイメージの digest へ keyless 署名する。tag は動かせるが digest は
       # 中身そのものを指すので、署名は tag ではなく digest に付ける
