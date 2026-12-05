@@ -1,4 +1,6 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, OnceLock};
+
+use tokio::sync::Semaphore;
 
 use argon2::{
     Argon2,
@@ -400,6 +402,51 @@ pub fn verify_password(password: &str, password_hash: &str) -> Result<bool, Auth
         .is_ok())
 }
 
+/// Argon2 の計算をプロセス全体で同時 2 件に抑える枠（TASK-644）。
+/// 本番のコスト（128 MiB）で 2 件なら、計算中のメモリは合わせて 256 MiB に収まる。
+static ARGON2_PERMITS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
+
+/// `f` を枠の内側で blocking のスレッドに回す。枠を待つ間に要求が取り消されれば枠は取らない。
+/// 取った枠はクロージャへ移すので、待っていた要求が切断されても計算が終わるまで返らない。
+async fn run_blocking_with_permit<T, F>(permits: &Arc<Semaphore>, f: F) -> Result<T, AuthError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AuthError> + Send + 'static,
+{
+    let permit = permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| AuthError::Internal(anyhow::anyhow!("argon2 permits closed: {e}")))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| AuthError::Internal(anyhow::anyhow!("argon2 task: {e}")))?
+}
+
+/// [`create_password_hash`] を枠の内側の blocking スレッドで行う。HTTP の入口はこちらを使う。
+pub async fn create_password_hash_async(password: String) -> Result<String, AuthError> {
+    run_blocking_with_permit(&ARGON2_PERMITS, move || create_password_hash(&password)).await
+}
+
+/// [`verify_password`] を枠の内側の blocking スレッドで行う。`hash` が `None`（未知の利用者や
+/// パスワード未設定）でもダミーのハッシュで同じだけ計算し、結果に関わらず `false` を返す。
+pub async fn verify_password_async(
+    password: String,
+    hash: Option<String>,
+) -> Result<bool, AuthError> {
+    run_blocking_with_permit(&ARGON2_PERMITS, move || match hash {
+        Some(hash) => verify_password(&password, &hash),
+        None => {
+            verify_password(&password, dummy_password_hash()?)?;
+            Ok(false)
+        }
+    })
+    .await
+}
+
 /// メール認証用トークンを生成する。
 pub fn generate_email_verification_token() -> String {
     let mut buf = [0u8; 32];
@@ -674,6 +721,89 @@ pub async fn authenticate_device_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 枠 2 に 3 件入れると 2 件だけ走り、待つ間も単一 worker の他の future は進む。
+    /// 走っている 1 件の待ち手を abort しても枠は計算が終わるまで返らず、終われば 3 件目が始まる。
+    #[tokio::test]
+    async fn argon2_permits_bound_blocking_work_and_survive_abort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let permits = Arc::new(Semaphore::new(2));
+        let started = Arc::new(AtomicUsize::new(0));
+        let mut gates = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let (tx, rx) = mpsc::channel::<()>();
+            gates.push(tx);
+            let permits = permits.clone();
+            let started = started.clone();
+            tasks.push(tokio::spawn(async move {
+                run_blocking_with_permit(&permits, move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    rx.recv().ok();
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        let wait_started = |n: usize| {
+            let started = started.clone();
+            async move {
+                for _ in 0..500 {
+                    if started.load(Ordering::SeqCst) >= n {
+                        return;
+                    }
+                    // 単一 worker の軽い future が進むことの確認も兼ねる
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                panic!("{n} 件目が始まらない");
+            }
+        };
+        wait_started(2).await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 2, "3 件目は枠を待つ");
+
+        // 走っている 1 件目の待ち手を切る。枠は計算の終わりまで返らない
+        let first = tasks.remove(0);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 2, "abort では枠が返らない");
+
+        gates[0].send(()).unwrap();
+        wait_started(3).await;
+        gates[1].send(()).unwrap();
+        gates[2].send(()).unwrap();
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(permits.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn async_password_api_matches_sync_and_handles_unknown_user() {
+        let hash = create_password_hash_async("correct horse".into())
+            .await
+            .unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(
+            verify_password_async("correct horse".into(), Some(hash.clone()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !verify_password_async("wrong".into(), Some(hash))
+                .await
+                .unwrap()
+        );
+        // 未知の利用者はダミーで計算し、合っていても認証しない
+        assert!(
+            !verify_password_async("test-dummy-password".into(), None)
+                .await
+                .unwrap()
+        );
+    }
 
     #[test]
     fn last_used_is_stale_respects_the_write_interval() {

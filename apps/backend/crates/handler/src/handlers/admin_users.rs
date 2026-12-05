@@ -24,7 +24,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 use service::auth::AuthError;
-use service::auth::{create_password_hash, generate_email_verification_token};
+use service::auth::{create_password_hash_async, generate_email_verification_token};
 use service::db::is_postgres_unique_violation;
 use service::email::normalize_email;
 use service::password_reset;
@@ -240,7 +240,9 @@ pub async fn create_user(
     if users::is_bot_email(&email) {
         return Err(AppError::BadRequest);
     }
-    let password_hash = create_password_hash(&payload.password).map_err(auth_error_to_app)?;
+    let password_hash = create_password_hash_async(payload.password.clone())
+        .await
+        .map_err(auth_error_to_app)?;
     let user_id = Uuid::new_v4();
 
     let user = users::ActiveModel {

@@ -17,7 +17,7 @@ use crate::openapi::{
 use entity::{oauth_connections, users};
 use job::{PasswordResetEmailJob, password_reset_email};
 use payload::password_reset::*;
-use service::auth::{AuthError, create_password_hash, verify_password};
+use service::auth::{AuthError, create_password_hash_async, verify_password_async};
 use service::email::normalize_email;
 use service::{password_attempts, password_reset, password_reset_log};
 
@@ -111,7 +111,7 @@ pub async fn password_reset_complete(
         .await
         .map_err(AuthError::Internal)?
         .ok_or(AuthError::InvalidPasswordResetToken)?;
-    let password_hash = create_password_hash(&payload.new_password)?;
+    let password_hash = create_password_hash_async(payload.new_password.clone()).await?;
 
     let txn = state
         .db
@@ -201,15 +201,15 @@ pub async fn password_change(
 ) -> Result<Json<MessageResponse>, AuthError> {
     let current_hash = user
         .password_hash
-        .as_deref()
+        .clone()
         .ok_or(AuthError::PasswordNotSet)?;
     password_attempts::reserve_password_check(&state.redis_client, user.id).await?;
-    if !verify_password(&payload.current_password, current_hash)? {
+    if !verify_password_async(payload.current_password, Some(current_hash)).await? {
         return Err(AuthError::InvalidCurrentPassword);
     }
     password_attempts::clear_password_checks(&state.redis_client, user.id).await?;
     let user_id = user.id;
-    let password_hash = create_password_hash(&payload.new_password)?;
+    let password_hash = create_password_hash_async(payload.new_password).await?;
     let mut active: users::ActiveModel = user.0.into();
     active.password_hash = Set(Some(password_hash));
     active.sessions_revoked_at = Set(Some(Utc::now().into()));
