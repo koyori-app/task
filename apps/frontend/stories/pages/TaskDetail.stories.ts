@@ -2166,7 +2166,10 @@ export const DialogScrollsOnlyInsideColumnsWithLongContentNarrow: Story = {
   play: async ({ canvasElement }) => {
     await waitForLongContent(canvasElement);
     const outer = canvasElement.querySelector<HTMLElement>('[data-task-detail-hub] > div')!;
-    await expect(getComputedStyle(outer).overflowY).toBe('auto');
+    // VRT は iframe.html を固定幅で直接開き、globals.viewport が効かない。実際の幅で期待値を分ける（lg = 1024px）
+    await expect(getComputedStyle(outer).overflowY).toBe(
+      window.innerWidth < 1024 ? 'auto' : 'hidden',
+    );
     const dialog = canvasElement.querySelector('dialog')!;
     await expect(dialog.scrollHeight).toBe(dialog.clientHeight);
   },
