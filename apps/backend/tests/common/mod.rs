@@ -749,10 +749,6 @@ CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON recovery_codes(user_id);
         r#"
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sprint_id UUID REFERENCES sprints(id) ON DELETE SET NULL;
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sprints_active_per_project
-    ON sprints(project_id)
-    WHERE status = 'active';
 "#,
     )
     .await
@@ -795,6 +791,15 @@ ALTER TABLE system_settings
     db.execute_unprepared("ALTER TABLE task_attachments ALTER COLUMN source SET DEFAULT 'manual';")
         .await
         .expect("prepare task_attachments defaults");
+
+    // sync() の UNIQUE は NULL どうしを別の値として扱う。マイグレーション
+    // （m20260520000000_initial_schema.rs）と同じく、instance_url が NULL でも一意にする。
+    db.execute_unprepared(
+        "CREATE UNIQUE INDEX IF NOT EXISTS oauth_connections_identity_not_distinct
+             ON oauth_connections (provider, provider_user_id, instance_url) NULLS NOT DISTINCT;",
+    )
+    .await
+    .expect("prepare oauth_connections unique index");
 
     // search_vector は GENERATED ALWAYS AS の tsvector カラムで entity 定義に無いため
     // sync() が作らない。手動で追加する。
@@ -970,6 +975,8 @@ pub struct TestApp {
     pub state: AppState,
     pub base_url: String,
     pub mock: MockOAuthHandle,
+    /// Discord の token / userinfo の宛先（`/token`・`/users/@me`）
+    pub discord: wiremock::MockServer,
     /// サーバーの停止を真似る。`true` を送ると SSE の応答が閉じる。
     pub shutdown_tx: watch::Sender<bool>,
     sent_mails: Arc<Mutex<Vec<SentMail>>>,
@@ -1130,6 +1137,8 @@ impl TestApp {
         })
         .await;
 
+        let discord = wiremock::MockServer::start().await;
+
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test listener");
@@ -1157,6 +1166,17 @@ impl TestApp {
             github_app: Some(ProviderConfig {
                 client_id: TEST_OAUTH_CLIENT_ID.to_string(),
                 client_secret: TEST_OAUTH_CLIENT_SECRET.to_string(),
+            }),
+            discord: Some(ProviderConfig {
+                client_id: TEST_OAUTH_CLIENT_ID.to_string(),
+                client_secret: TEST_OAUTH_CLIENT_SECRET.to_string(),
+            }),
+            discord_test_endpoints: Some(auth_core::provider::ProviderEndpoints {
+                authorize_url: format!("{}/authorize", discord.uri()),
+                token_url: format!("{}/token", discord.uri()),
+                userinfo_url: format!("{}/users/@me", discord.uri()),
+                scopes: vec!["identify"],
+                use_oidc_id_token: false,
             }),
         };
 
@@ -1219,6 +1239,7 @@ impl TestApp {
             state,
             base_url,
             mock,
+            discord,
             shutdown_tx,
             sent_mails,
             client,
@@ -1408,6 +1429,11 @@ impl TestApp {
 
     pub fn session_client(&self) -> Client {
         self.client.clone()
+    }
+
+    /// `session_client` で控えたセッションへ戻す。
+    pub fn use_session_client(&mut self, client: Client) {
+        self.client = client;
     }
 
     pub fn base_url(&self) -> &str {

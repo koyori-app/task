@@ -11,7 +11,7 @@ const props = withDefaults(defineProps<{ redirectAfter?: string; errorRedirectAf
 });
 
 const { data } = useOAuthProvidersQuery();
-// 連携専用のプロバイダー（PR 承認用の GitHub）はサインインに使えないので出さない
+// 連携専用のプロバイダー（PR 承認用の GitHub と Discord）はサインインに使えないので出さない
 const signInProviders = computed(() => data.value?.providers.filter((p) => p.sign_in) ?? []);
 const instanceUrls = ref<Record<string, string>>({});
 const showOAuthError = ref(false);

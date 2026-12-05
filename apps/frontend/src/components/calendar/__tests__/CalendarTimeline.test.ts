@@ -141,8 +141,6 @@ describe('CalendarTimeline', () => {
   });
 
   it('山にキーボードでフォーカスすると内訳を出す', async () => {
-    const host = document.createElement('div');
-    document.body.append(host);
     const wrapper = mountTimeline(
       [
         task({
@@ -152,23 +150,22 @@ describe('CalendarTimeline', () => {
           title: '設計レビュー',
         }),
       ],
-      undefined,
-      undefined,
-      host,
+      [ALICE, BOB],
+      {},
+      document.body,
     );
     const load = wrapper.get(`[data-member-row="${ALICE.id}"] [data-load-date="2026-10-14"]`);
     expect(load.attributes('tabindex')).toBe('0');
     const tooltip = wrapper.get(`[id="${load.attributes('aria-describedby')}"]`);
     expect(tooltip.attributes('role')).toBe('tooltip');
     expect(tooltip.attributes('hidden')).toBeDefined();
-    // Tooltip はキーボードのフォーカス（直前の操作がキーで、:focus-visible が付く）でだけ出る
+    // Tooltip はキーボードで移したフォーカス（:focus-visible）で開く
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
     (load.element as HTMLElement).focus();
     await nextTick();
     expect(tooltip.attributes('hidden')).toBeUndefined();
     expect(tooltip.text()).toBe('2026-10-14 の残り 7h（上限 6h を超過）\nENG-1 設計レビュー 7h');
     wrapper.unmount();
-    host.remove();
   });
 
   it('上限以内の日は警告色の棒を出さず、高さは上限に対する比率にする', () => {

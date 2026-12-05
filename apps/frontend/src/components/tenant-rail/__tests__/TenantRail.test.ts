@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
+import { nextTick } from 'vue';
 
 import type { Tenant } from '@/stores/tenant';
 import TenantRail from '../TenantRail.vue';
@@ -45,6 +46,25 @@ describe('TenantRail', () => {
     const wrapper = mountRail();
 
     expect(wrapper.find('nav[aria-label="テナント"]').exists()).toBe(true);
+  });
+
+  // スマホでタップして開いた Drawer は先頭の項目へフォーカスを移す。それでツールチップが出たままにならない（TASK-608）
+  it('shows the tooltip for keyboard focus but not for focus that follows a tap', async () => {
+    const wrapper = mountRail();
+    const tooltip = () =>
+      document.querySelector<HTMLElement>(`#tenant-rail-${alpha.id}[role="tooltip"]`);
+    expect(tooltip()).not.toBeNull();
+
+    document.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    (item(wrapper, 'Alpha').element as HTMLElement).focus();
+    await nextTick();
+    expect(tooltip()!.hidden).toBe(true);
+
+    (item(wrapper, 'Alpha').element as HTMLElement).blur();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    (item(wrapper, 'Alpha').element as HTMLElement).focus();
+    await nextTick();
+    expect(tooltip()!.hidden).toBe(false);
   });
 
   it('emits the clicked tenant', async () => {

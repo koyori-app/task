@@ -192,7 +192,7 @@ function provider(slug: string, connectionProvider = slug): Provider {
     provider: slug,
     connection_provider: connectionProvider,
     requires_instance_url: slug === 'gitlab_selfhosted',
-    sign_in: slug !== 'github_app',
+    sign_in: slug !== 'github_app' && slug !== 'discord',
   };
 }
 
@@ -532,6 +532,42 @@ describe('AuthMethodsSection の OAuth 連携', () => {
     ).toBe(2);
   });
 
+  it('Discord の連携は名前を出し、認証方法に数えず、紐づけの解除として確かめる', async () => {
+    const { deleted } = stubFetch({
+      connections: [
+        connection({ provider: 'github' }),
+        connection({
+          provider: 'discord',
+          provider_email: null,
+          provider_login: 'nelly',
+          sign_in: false,
+        }),
+      ],
+      providers: [provider('github'), provider('discord')],
+    });
+    mountSection(false);
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('nelly');
+    // 注意はログイン用の GitHub の行にだけ出る
+    expect(
+      document.body.textContent?.split('これが最後の認証方法の可能性があります。').length,
+    ).toBe(2);
+
+    const unlinkButtons = [...document.body.querySelectorAll('button')].filter(
+      (b) => b.textContent?.trim() === '解除',
+    );
+    unlinkButtons[1].click();
+    await flushPromises();
+    expect(document.body.textContent).toContain('Discord アカウントとの紐づけを解除します。');
+    expect(document.body.textContent).not.toContain('Approve・変更要求しなくなります');
+
+    clickBodyButton('解除する');
+    await flushPromises();
+    expect(deleted).toHaveLength(1);
+    expect(deleted[0]).toContain('/auth/oauth/connections/discord');
+  });
+
   /** 連携専用かは連携ごとの値で決める。プロバイダー一覧から引くと、設定が外れた後に数え直してしまう。 */
   it('GitHub App の設定が外れても、残った PR 承認用の連携を認証方法に数えない', async () => {
     stubFetch({
@@ -847,6 +883,28 @@ describe('AuthMethodsSection の本人確認', () => {
 
     expect(assignSpy).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain('本人確認の状態を確かめられませんでした。');
+  });
+
+  it('Discord の連携は本人確認を問わずに移り、サインイン用の文言を出さない', async () => {
+    const { reauthQueries } = stubFetch({
+      connections: [connection()],
+      providers: [provider('discord')],
+      reauth: stale(),
+    });
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    mountSection(true);
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('Discord アカウントを連携します');
+    expect(document.body.textContent).not.toContain('Discord アカウントでサインイン');
+
+    clickBodyButton('連携する');
+    await flushPromises();
+
+    expect(reauthQueries).toHaveLength(0);
+    expect(assignSpy).toHaveBeenCalledWith(
+      '/api/v1/auth/oauth/discord?redirect_after=%2Fsettings%2Fsecurity&error_redirect_after=%2Fsettings%2Fsecurity',
+    );
   });
 
   it('GitHub App の連携は本人確認を問わずに移る', async () => {
