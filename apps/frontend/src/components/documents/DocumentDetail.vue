@@ -514,7 +514,8 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
     <div v-else-if="isReady && meta" class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem]">
       <article class="min-w-0">
         <header class="mt-4 mb-6 flex flex-wrap items-start gap-2">
-          <div class="min-w-0 flex-1">
+          <!-- 狭い画面では題を 1 行使い、ボタンは下の行へ回す -->
+          <div class="min-w-0 flex-1 basis-full sm:basis-0">
             <!-- 書き込める人は見出しをそのまま書き換えて改名できる（フォーカスが外れたときと Enter で送る）。
                  枠を付けず、閲覧の見出しと同じ大きさで出す -->
             <input
