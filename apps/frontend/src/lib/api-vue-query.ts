@@ -632,7 +632,7 @@ export const driveFileRevisionQueryOptions = (
     params: { path: { tenant_id: tenantId ?? '', id: fileId, revision_id: revisionId } },
   });
 
-export const TASK_DESCRIPTION_REVISIONS_PATH =
+const TASK_DESCRIPTION_REVISIONS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions' as const;
 export const TASK_DESCRIPTION_REVISION_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions/{revision_id}' as const;
