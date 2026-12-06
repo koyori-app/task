@@ -95,6 +95,9 @@ const COPY_ICON = icon(
   '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
 );
 const CHECK_ICON = icon('<path d="M20 6 9 17l-5-5"/>');
+const HIDE_DIAGRAM_ICON = icon(
+  '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>',
+);
 const WRAP_ICON = icon(
   '<path d="m16 16-3 3 3 3"/><path d="M3 12h14.5a1 1 0 0 1 0 7H13"/><path d="M3 19h6"/><path d="M3 5h18"/>',
 );
@@ -120,6 +123,8 @@ function codeBlockHeader(
   focusCode: () => void,
   copy: () => Promise<void>,
   setWrap: (wrap: boolean) => void,
+  /** mermaid のときだけ渡す。図を隠すボタンを出す */
+  setDiagramHidden?: (hidden: boolean) => void,
 ) {
   const element = preview('doc-code-block__header');
 
@@ -175,7 +180,18 @@ function codeBlockHeader(
   select.addEventListener('change', () => change({ language: select.value || null }));
 
   select.disabled = title.disabled = !editable;
-  tools.append(copyButton, wrapButton, select);
+  tools.append(copyButton, wrapButton);
+  if (setDiagramHidden) {
+    const hideButton = toolButton('図を隠す', HIDE_DIAGRAM_ICON);
+    hideButton.setAttribute('aria-pressed', 'false');
+    hideButton.addEventListener('click', () => {
+      const hidden = hideButton.getAttribute('aria-pressed') !== 'true';
+      hideButton.setAttribute('aria-pressed', String(hidden));
+      setDiagramHidden(hidden);
+    });
+    tools.append(hideButton);
+  }
+  tools.append(select);
   element.append(title, tools);
   return {
     element,
@@ -210,6 +226,19 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
       const language = node.attrs.language as string | null;
       const dom = document.createElement('div');
       dom.className = 'doc-code-block';
+      const isMermaid = language?.toLowerCase() === 'mermaid';
+      const diagram = isMermaid ? preview('doc-code-block__diagram') : null;
+      let source = node.textContent;
+      let drawn: string | null = null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      // 要素は接続時に 1 度だけ描くので、ソースが変わったら作り直す。隠している間は描かない
+      const draw = () => {
+        if (!diagram || diagram.hidden || drawn === source) return;
+        drawn = source;
+        const element = document.createElement(KFM_MERMAID_TAG);
+        element.textContent = source;
+        diagram.replaceChildren(element);
+      };
       const header = codeBlockHeader(
         node,
         editor.isEditable,
@@ -226,6 +255,14 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
         },
         () => navigator.clipboard.writeText(current.textContent),
         (wrap) => dom.classList.toggle('is-wrapped', wrap),
+        // 見た目だけで、文書には残さない（折り返しと同じ）
+        diagram
+          ? (hidden) => {
+              diagram.hidden = hidden;
+              clearTimeout(timer);
+              draw();
+            }
+          : undefined,
       );
       // 行番号は左の欄に並べる。折り返している間は行とずれるので CSS で隠す
       // shortcut: 折り返した行には番号を合わせない。要るなら行ごとの装飾で番号を付ける
@@ -250,16 +287,6 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
         );
       };
       editor.on('selectionUpdate', markActive);
-      const isMermaid = language?.toLowerCase() === 'mermaid';
-      const diagram = isMermaid ? preview('doc-code-block__diagram') : null;
-      let source = node.textContent;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      // 要素は接続時に 1 度だけ描くので、ソースが変わったら作り直す
-      const draw = () => {
-        const element = document.createElement(KFM_MERMAID_TAG);
-        element.textContent = source;
-        diagram?.replaceChildren(element);
-      };
       if (diagram) {
         draw();
         dom.append(diagram);
@@ -276,7 +303,7 @@ const MermaidCodeBlock = CodeBlockLowlight.extend({
           if (diagram && next.textContent !== source) {
             source = next.textContent;
             clearTimeout(timer);
-            timer = setTimeout(draw, RENDER_DELAY_MS);
+            if (!diagram.hidden) timer = setTimeout(draw, RENDER_DELAY_MS);
           }
           return true;
         },

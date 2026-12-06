@@ -44,6 +44,31 @@ describe('MermaidCodeBlock', () => {
     expect(second.textContent).toBe('graph TD; A-->B;B-->C');
   });
 
+  it('図を隠すボタンは見た目だけを切り替え、隠している間は描かず、出すと今のソースで描く', async () => {
+    const editor = editorOf('```mermaid\ngraph TD; A-->B\n```\n');
+    const diagram = editor.view.dom.querySelector<HTMLElement>('.doc-code-block__diagram')!;
+    const hide = editor.view.dom.querySelector<HTMLButtonElement>('[aria-label="図を隠す"]')!;
+    const first = diagram.querySelector('kfm-mermaid')!;
+
+    hide.click();
+    expect(diagram.hidden).toBe(true);
+    expect(hide.getAttribute('aria-pressed')).toBe('true');
+    expect(docToMarkdown(editor.getJSON())).toBe('```mermaid\ngraph TD; A-->B\n```\n');
+
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, ';B-->C');
+    await vi.advanceTimersByTimeAsync(RENDER_DELAY_MS);
+    expect(diagram.querySelector('kfm-mermaid')).toBe(first);
+
+    hide.click();
+    expect(diagram.hidden).toBe(false);
+    expect(diagram.querySelector('kfm-mermaid')?.textContent).toBe('graph TD; A-->B;B-->C');
+  });
+
+  it('mermaid でなければ図を隠すボタンは出さない', () => {
+    const editor = editorOf('```js\nx\n```\n');
+    expect(editor.view.dom.querySelector('[aria-label="図を隠す"]')).toBeNull();
+  });
+
   it('他の言語には図を付けず、lowlight で着色する', () => {
     const editor = editorOf('```ts\nconst a = 1;\n```\n');
     expect(editor.view.dom.querySelector('kfm-mermaid')).toBeNull();
