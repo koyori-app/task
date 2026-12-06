@@ -2,7 +2,7 @@
 title: Drive のファイル
 description: Drive のファイルのアップロード・一覧・本文の更新と配信、タスクへの添付と本文からの参照、本文の索引と検索
 status: partial
-updated: 2026-11-21
+updated: 2026-12-04
 slug: dev/features/drive/files
 sidebar:
   order: 1
@@ -69,6 +69,8 @@ S3 では次の順に処理する。
 - 空文字列は許可する
 - UTF-8 のバイト数がファイルサイズ上限を超える場合、または差し替え後のテナント使用量がクォータを超える場合は `413` を返す
 - 新しいストレージキーへ保存してから DB を更新し、成功後に旧キーの削除を試みる
+- 共同編集の状態があれば消し、コミットの後に開いている人へ `reset` を流す。外部の更新が共同編集より優先される（[ドキュメントの共同編集](/dev/design/document-collab#外部の本文更新)）
+- 書いた本文を版（`drive_file_revisions`）に残す。版が 1 つも無いファイルでは、書く前の本文も版にする。刻みと保持は[ドキュメントの共同編集の版](/dev/design/document-collab#版)に書く
 
 `If-Match` ヘッダーで楽観ロックできる。
 
@@ -233,6 +235,19 @@ NUL 文字（`U+0000`）は索引に入れる前に除く。ストレージの�
 
 `(drive_file_id, position)` は一意である。`tenant_id` と `project_id` は持たない。版と差分も持たず、保存のたびにそのファイルの行を入れ直す。定義は [m20261121000000_drive_file_sections.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261121000000_drive_file_sections.rs) にある。
 
+`drive_file_revisions` はファイルの版で、列は次のとおりである。共同編集の状態の表（`drive_file_collab`・`drive_file_collab_updates`）は[ドキュメントの共同編集のデータ](/dev/design/document-collab#データ)に書く。
+
+| 列 | 型 | 制約 | 説明 |
+|---|---|---|---|
+| `id` | UUID | PK | |
+| `file_id` | UUID | NOT NULL, FK drive_files CASCADE | |
+| `body` | TEXT | NOT NULL | 版の本文 |
+| `editor_ids` | JSONB | NOT NULL | 編集者の利用者 ID の配列 |
+| `created_at` | TIMESTAMPTZ | NOT NULL | |
+| `updated_at` | TIMESTAMPTZ | NOT NULL | 共同編集の flush が版を上書きすると変わる |
+
+`(file_id, created_at)` に索引を張る。版の本文は Drive の保存容量に数えない。定義は [m20261204000000_drive_file_collab.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261204000000_drive_file_collab.rs) にある。
+
 ## API
 
 ファイルのエンドポイントは次のとおりである。
@@ -246,9 +261,13 @@ NUL 文字（`U+0000`）は索引に入れる前に除く。ストレージの�
 | PUT | `/v1/tenants/{tenant_id}/drive/files/{id}/content` | 編集可能なテキストファイルの本文の更新 |
 | DELETE | `/v1/tenants/{tenant_id}/drive/files/{id}` | ファイルの削除 |
 | GET | `/v1/tenants/{tenant_id}/drive/files/{id}/tasks` | ファイルに結び付いたタスクの一覧 |
+| GET | `/v1/tenants/{tenant_id}/drive/files/{id}/revisions` | 版の一覧（新しい順に 100 件まで。本文は含まない） |
+| GET | `/v1/tenants/{tenant_id}/drive/files/{id}/revisions/{revision_id}` | 版の本文と編集者 |
 | GET | `/v1/drive/files/{id}/content` | ファイルの内容の配信（ローカル・S3 プロキシ） |
 | GET | `/v1/drive/files/{id}/content?token={token}` | 公開リンクのトークンによるファイルの配信 |
 | GET | `/v1/tenants/{tenant_id}/projects/{project_id}/documents/search` | プロジェクトの Markdown ファイルの本文検索 |
+
+共同編集のエンドポイント（`.../files/{id}/collab` の下）は[ドキュメントの共同編集](/dev/design/document-collab#エンドポイント)に書く。
 
 タスク添付のエンドポイントは次のとおりである。
 
@@ -267,6 +286,8 @@ NUL 文字（`U+0000`）は索引に入れる前に除く。ストレージの�
 | 添付の解除 | 添付を作成した利用者またはテナントオーナー | `write:task` |
 | 結び付いたタスクの一覧 | メタデータの取得（`GET .../drive/files/{id}`）と同じ判定を通る人。閲覧できなければ `403` / `404` | `read:drive` と `read:task` |
 | `body` 行の同期 | 保存した利用者 | `write:task` がなければ同期を飛ばす |
+| 版の一覧と本文 | メタデータの取得と同じ判定を通る人 | `read:drive` |
+| 共同編集 | 本文の更新（`PUT .../content`）と同じ判定を通る人。SSE は 30 秒ごとに判定し直す | `write:drive` |
 | 本文の検索 | そのプロジェクトに入れる人（テナントに所属し、プロジェクトの公開規則を満たす人）とテナントオーナー。PAT はテナントとプロジェクトの束縛も満たすこと | `read:drive` |
 
 本文の検索は、ファイルの閲覧より狭い。次の人は本文を読めても検索はできない。

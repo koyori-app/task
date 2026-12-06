@@ -6,7 +6,7 @@ sidebar:
   order: 4
 ---
 
-KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラである。Phase 1 の実体は GFM、GitHub alerts、コードブロック着色（starry-night）、サニタイズから成る、GitHub の描画を再現するレンダラ（github profile）である。これに task 固有の拡張として、タスク参照とメンションのチップ、Mermaid の図、コードブロックの枠、外部リンクの favicon、GitHub のパーマリンクが指すコードの抜粋を加えている。
+KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラである。Phase 1 の実体は GFM、GitHub alerts、コードブロック着色（starry-night）、サニタイズから成る、GitHub の描画を再現するレンダラ（github profile）である。これに task 固有の拡張として、タスク参照とメンションのチップ、Mermaid の図、コードブロックの枠、外部リンクの favicon、GitHub のパーマリンクが指すコードの抜粋、YouTube や X などの埋め込みを加えている。
 
 このページは現在の実装を説明する。設計判断の根拠は別管理の設計書を定義元とする。
 
@@ -59,6 +59,7 @@ apps/frontend/src/lib/
     _tag.ts                    タグ名
     style.css                  JS 無効/描画失敗時のソース表示フォールバック
   remark-kfm-permalink/        GitHub のパーマリンク → コードの抜粋を出す custom element
+  remark-kfm-embed/            YouTube・X などの URL だけの段落 → iframe を組む custom element
     index.ts                   remark 変換と sanitize スキーマ
     element.ts                 抜粋の取得・着色の依頼・差し込み
     _parse.ts                  URL の解釈と、抜粋を包むコードフェンスの組み立て
@@ -223,6 +224,34 @@ http / https の絶対 URL を持つリンクの先頭に、リンク先サイ�
 - 取れないとき（未連携、権限なし、ファイルなし、通信の失敗）は中のリンクをそのまま残し、理由は表示しない。JS が無効のときも同じ表示になる
 - 完了シグナルは `data-kfm-permalink` の二値（`rendered` / `unavailable`）で、属性なしは未処理である
 - 取れた抜粋は client のメモリに、取得の開始から 5 分だけ覚える。同じ抜粋の取得はその間 1 回にまとまり、期限を過ぎた表示は backend の認可を通り直す。失敗した取得は覚えない。ブラウザーの HTTP キャッシュは使わない（fetch は `cache: 'no-store'`、backend の応答も `no-store`）。理由は [GitHub App 基盤](/dev/features/tasks/github-app)のコードの抜粋に書く
+
+## 埋め込み（remark-kfm-embed）
+
+段落が埋め込める URL だけのとき、その段落を `<kfm-embed>` に替える。client の custom element が中のリンクから iframe を組み、リンクは iframe の下に小さく残す。SSR の出力は次の形である。
+
+```html
+<kfm-embed><a href="https://youtu.be/dQw4w9WgXcQ">…</a></kfm-embed>
+```
+
+- 対象のサービスと iframe の src は次のとおりである。src は URL から取り出した ID で組み、書き手の URL を iframe へそのまま渡さない（Figma は公式の形どおり URL を引数で渡す）
+
+  | サービス | URL | iframe |
+  |---|---|---|
+  | YouTube | `youtube.com/watch?v=`、`youtu.be/`、`/shorts/`、`/embed/`、`/live/` | `www.youtube-nocookie.com/embed/{id}`。`t` と `start` は `?start=` の秒にする。16:9 |
+  | Vimeo | `vimeo.com/{id}`、`vimeo.com/{id}/{hash}` | `player.vimeo.com/video/{id}`。16:9 |
+  | X | `x.com` と `twitter.com` の `/{user}/status/{id}` | `platform.twitter.com/embed/Tweet.html?id={id}&dnt=true`。高さは中から届く通知で合わせる |
+  | Figma | `figma.com` の `/file/`、`/design/`、`/proto/`、`/board/`、`/slides/` | `www.figma.com/embed?embed_host=koyori&url=…`。16:9 |
+  | Google マップ | `google.*/maps/place/…`、`/maps/@緯度,経度,倍率z`、`?q=` | `maps.google.com/maps?q=…&output=embed`。短縮 URL（`maps.app.goo.gl`）は対象にしない |
+  | Spotify | `open.spotify.com` の曲・アルバム・プレイリスト・エピソード・番組・アーティスト | `open.spotify.com/embed/{type}/{id}` |
+  | CodePen | `codepen.io/{user}/pen/{id}` | `codepen.io/{user}/embed/{id}?default-tab=result` |
+
+- 素の URL と `<URL>` の autolink が段落の唯一の中身であるときだけ替える。`[文字](URL)` は、文字が URL と同じ `[URL](URL)` も含めてリンクのまま残す。エディタで「リンクのまま」を選んだ段落はこの形で書く
+- リストの項目の先頭の段落は替えない。エディタはリストの項目の先頭にブロックを置けないので、描画とエディタの判定を揃える
+- サーバーは iframe を HTML に入れず、sanitize も iframe を許さないままにする
+- iframe には `sandbox`（`allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-presentation allow-forms`）、`referrerpolicy="strict-origin-when-cross-origin"`、`loading="lazy"` を付ける
+- X の高さは `https://platform.twitter.com` から、その iframe が送った `twttr.private.resize` の通知だけで合わせ、2,000px で抑える。外部の script（`widgets.js`）はページに読み込まない
+- 完了シグナルは `data-kfm-embed` の二値（`rendered` / `unavailable`）で、属性なしは未処理である
+- URL の解釈は `_parse.ts` の `parseEmbed` が持ち、remark 層、custom element、エディタが同じ関数で読む。パーマリンクの URL とは重ならない
 
 ## Mermaid の図（remark-kfm-mermaid）
 
@@ -476,4 +505,7 @@ KFM の Storybook story (`stories/kfm/*`) は、本番と同じ「サーバー�
 | 2026-11-17 | GitHub のパーマリンクが指すコードを SSR の HTML に入れず、client の custom element が backend から取る | 描画結果は L1 キャッシュに本文をキーとして載り、同じ本文を送れば誰でも同じ HTML を得る。非公開リポジトリのコードを入れると、権限の無い利用者にも渡る |
 | 2026-11-17 | 抜粋の着色を client に持たず、既存の `POST /internal/render-description` に送る | 着色を client に持つと約 417.5 KB raw が増える。着色に失敗しても無着色で表示できるので、サーバーの描画を再利用する |
 | 2026-11-17 | 抜粋にするのは段落がパーマリンクだけのときに限る | 文の途中にブロックを差し込むと文が切れる。URL だけの行に限れば、既存の本文の表示が意図せず変わる範囲も狭い |
+| 2026-12-04 | 埋め込みの iframe を SSR の HTML に入れず、client の custom element が URL から組む | sanitize に iframe を許すと、本文に書かれた任意の iframe も通る経路ができる。src を ID から組めば、行き先を対象のサービスに限れる |
+| 2026-12-04 | X の投稿は `widgets.js` を使わず、埋め込み用のページを iframe で出す | 外部の script がページで動かず、閲覧の情報も X に渡りにくい |
+| 2026-12-04 | `[URL](URL)` は埋め込まない | エディタで「リンクのまま」を選んだ URL だけの段落を書く形が要る。`<URL>` と書き分けられ、GitHub でも同じリンクになる |
 | 2026-12-05 | コメントとレビュー指摘の本文をブラウザで描かず、`POST /internal/render-description` にまとめて送る | ブラウザで描くと KFM 一式と starry-night の onig.wasm（外部 CDN）を読み、件数ぶんの描画がメインスレッドで走る。サーバーで描けば L1 キャッシュも共有できる |

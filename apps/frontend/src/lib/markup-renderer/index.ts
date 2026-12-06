@@ -52,6 +52,7 @@ import { rehypeKfmLinkFavicon } from '@/lib/rehype-kfm-link-favicon';
 import { rehypeKfmTaskOffset, remarkKfmTaskOffset } from '@/lib/rehype-kfm-task-offset';
 import { remarkGfm } from '@/lib/remark-gfm';
 import { remarkKfmMermaid } from '@/lib/remark-kfm-mermaid';
+import { remarkKfmEmbed } from '@/lib/remark-kfm-embed';
 import { remarkKfmPermalink } from '@/lib/remark-kfm-permalink';
 import { remarkKfmRawHtml } from '@/lib/remark-kfm-raw-html';
 import { remarkKfmMention } from '@/lib/remark-kfm-mention';
@@ -117,6 +118,7 @@ export const renderDescription = createRenderer({
       // remarkKfmTaskRef は GFM の後ろ (autolink 済みの link の内側を触らない) かつ alerts の
       // 後ろ (alerts は先頭 text の position で原文照合するため、先に分割すると alert 化しない)。
       // remarkKfmPermalink は GFM の後ろ (素の URL が autolink で link になった後の段落を見る)。
+      // remarkKfmEmbed も同じ理由で GFM の後ろ。対象の URL はパーマリンクと重ならない。
       // remarkKfmTaskOffset は他の層が段落や text を触る前の構文木から位置を取るため先頭に置く。
       // remarkKfmMention も同じ位置（印は text ノードの分割で札にする。表が渡されぬ描画では何もしない）。
       remarkPlugins: [
@@ -126,6 +128,7 @@ export const renderDescription = createRenderer({
         remarkKoyoriAlerts,
         remarkKfmMermaid,
         remarkKfmPermalink,
+        remarkKfmEmbed,
         remarkKfmTaskRef,
         remarkKfmMention,
       ],
@@ -154,6 +157,7 @@ export const renderDescription = createRenderer({
         remarkKoyoriAlerts,
         remarkKfmMermaid,
         remarkKfmPermalink,
+        remarkKfmEmbed,
         remarkKfmTaskRef,
         remarkKfmMention,
         remarkBreaks,

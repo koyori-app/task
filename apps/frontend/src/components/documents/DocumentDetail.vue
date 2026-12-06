@@ -1,16 +1,23 @@
 <script setup lang="ts">
-import {
-  LazyCreateTaskDialog as CreateTaskDialog,
-  LazyMarkdownEditor as MarkdownEditor,
-} from '@/components/lazy-components';
+import { LazyCreateTaskDialog as CreateTaskDialog } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
-import { ListPlus, Loader2, Pencil, RefreshCw } from '@lucide/vue';
+import { History, ListPlus, Loader2 } from '@lucide/vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 import { OpenApiVueQueryError } from '@koyori-app/openapi-vue-query';
-import { refDebounced } from '@vueuse/core';
-import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
+import {
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  useTemplateRef,
+  watch,
+} from 'vue';
 
-import { Button, Field, Input, Spinner } from '@koyori-app/ui-vue';
+import TaskRefHoverCard from '@/components/tasks/TaskRefHoverCard.vue';
+import { AvatarGroup, Button } from '@koyori-app/ui-vue';
+import { useDocumentCollab } from '@/composables/useDocumentCollab';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
 import { useProjectFileUpload } from '@/composables/useProjectFileUpload';
 import { renderOnServer, TRANSIENT_FAILURE_RETRIES } from '@/composables/useRenderedDescription';
@@ -18,40 +25,58 @@ import type { components } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 import {
   apiClient,
-  DRIVE_FILE_CONTENT_UPDATE_PATH,
   DRIVE_FILE_PATH,
   DRIVE_FILES_PATH,
   driveFileContentQueryOptions,
   driveFileQueryOptions,
+  driveFileRevisionsQueryOptions,
   driveFileTasksQueryOptions,
   fetchClient,
   projectRootFoldersQueryOptions,
   useAssignableUsersQuery,
+  useMeQuery,
 } from '@/lib/api-vue-query';
+import { SCHEMA_VERSION } from '@/lib/documents/editor/schema';
 import {
   documentFileName,
   documentTitle,
   isDocumentFile,
   MAX_DOCUMENT_TITLE_LENGTH,
 } from '@/lib/documents/name';
+import { type OutlineItem, outlineFromElement } from '@/lib/documents/outline';
 import { selectionTitle } from '@/lib/documents/selection';
+import { decorateTaskRefs } from '@/lib/documents/task-ref-chip';
 import { formatTaskDate, taskSeqKey } from '@/lib/task-display';
+import { findMarkers, lookup, toPlainText } from '@/lib/comment-mention';
+import { nameTableOf } from '@/lib/comment-mention-extensions';
+import DocumentOutline from './DocumentOutline.vue';
 // KFM のサイドカー CSS（タスク詳細の TaskDetailHub と同じ組）
 import '@/lib/remark-gfm/style.css';
 import '@/lib/remark-koyori-alerts/style.css';
 import '@/lib/rehype-starry-night/style.css';
 import '@/lib/rehype-kfm-code/style.css';
+import '@/lib/remark-kfm-embed/style.css';
 import '@/lib/remark-kfm-permalink/style.css';
 import '@/lib/rehype-kfm-link-favicon/style.css';
 import '@/lib/remark-kfm-mermaid/style.css';
 
+// エディタ（Tiptap と yjs）と履歴は、書き込める人が開いたときだけ読む
+const DocumentEditor = defineAsyncComponent(() => import('./DocumentEditor.vue'));
+const DocumentHistory = defineAsyncComponent(() => import('./DocumentHistory.vue'));
+
 type CreatedTask = components['schemas']['TaskDetailResponse'];
+type DriveFile = components['schemas']['DriveFileResponse'];
+type EditorHandle = {
+  getMarkdown: () => string;
+  focus: () => void;
+  selectionText: () => string;
+  scrollTo: (pos: number) => void;
+  setMarkdown: (markdown: string) => void;
+};
 
 const ATTACHMENTS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/attachments' as const;
 const STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
-/** 編集中のプレビューを描き直すまでの待ち時間 */
-const PREVIEW_DEBOUNCE_MS = 500;
 const LEAVE_CONFIRM = '保存していない変更があります。破棄して移動しますか？';
 
 const props = defineProps<{
@@ -60,8 +85,6 @@ const props = defineProps<{
   projectId: ProjectUuid;
   projectKey: string;
   fileId: string;
-  /** URL の `?edit=1` */
-  initialEditing: boolean;
   /** サーバ（+data.ts）が描画した本文 HTML と、その描画元。描画元が最新本文と一致するときだけ使う */
   initialHtml: string | null;
   initialSource: string | null;
@@ -85,6 +108,7 @@ const contentQuery = useQuery(
 const tasksQuery = useQuery(
   computed(() => driveFileTasksQueryOptions(props.tenantId, props.fileId)),
 );
+const meQuery = useMeQuery();
 
 const meta = computed(() => metaQuery.data.value ?? null);
 const content = computed(() => contentQuery.data.value?.body ?? null);
@@ -115,208 +139,154 @@ const isNotFound = computed(
     (!rootId.value || meta.value.folder_id !== rootId.value || !isDocumentFile(meta.value)),
 );
 
-// ---- 編集 ----
-const editing = ref(props.initialEditing);
-const draftTitle = ref('');
-/** 下書きの元にしたタイトル。改名はここから変えたときだけ送る（取り直したメタデータと比べると、他の人の改名を戻してしまう） */
-const draftBaseTitle = ref('');
-const draftBody = ref('');
-const draftReady = ref(false);
-/** 下書きの元にした本文の ETag。`If-Match` はこれを送る（再取得で差し替えない） */
-const draftBaseEtag = ref<string | null>(null);
-const saving = ref(false);
-// 本文に貼り付けたファイルはプロジェクトの Drive へ上げ、本文に行として入れる
-const uploadFile = useProjectFileUpload(
-  () => props.tenantId,
-  () => props.projectId,
+/** 画面（本文・関連タスク）が出ているか。テンプレートの分岐と T のショートカットで共有する */
+const isReady = computed(
+  () => !isLoading.value && !isError.value && !isNotFound.value && !!meta.value,
 );
-/** 本文の入力欄が貼り付けたファイルを上げている最中か。その間は保存を止める（途中の本文を保存しない） */
-const bodyUploading = ref(false);
-const saveError = ref<string | null>(null);
-const conflict = ref(false);
-const reloading = ref(false);
-
-function resetDraft() {
-  const current = meta.value;
-  const loaded = contentQuery.data.value;
-  if (!current || !loaded) return;
-  draftTitle.value = documentTitle(current.name);
-  draftBaseTitle.value = draftTitle.value;
-  draftBody.value = loaded.body;
-  // 本文と同じ応答の ETag を使う。メタデータと本文は別々に取るので、その間に他の人が
-  // 保存するとメタデータの ETag だけが新しくなり、古い本文の下書きで上書きしてしまう
-  draftBaseEtag.value = loaded.etag ?? current.etag;
-  draftReady.value = true;
-}
-
-watch(
-  [editing, meta, content],
-  () => {
-    if (!editing.value || draftReady.value) return;
-    resetDraft();
-  },
-  { immediate: true },
-);
-
-/** 閲覧画面（「タスクを作成」ボタン）が出ているか。テンプレートの分岐と T のショートカットで共有する */
-const canCreateTask = computed(
-  () =>
-    !isLoading.value &&
-    !isError.value &&
-    !isNotFound.value &&
-    !(editing.value && draftReady.value) &&
-    !!meta.value,
-);
-
-const dirty = computed(
-  () =>
-    editing.value &&
-    draftReady.value &&
-    (draftBody.value !== content.value || draftTitle.value.trim() !== draftBaseTitle.value),
-);
-
-function setEditUrl(on: boolean) {
-  const url = new URL(window.location.href);
-  if (on) url.searchParams.set('edit', '1');
-  else url.searchParams.delete('edit');
-  window.history.replaceState(window.history.state, '', url);
-}
-
-function startEditing() {
-  editing.value = true;
-  setEditUrl(true);
-}
-
-function stopEditing() {
-  editing.value = false;
-  draftReady.value = false;
-  saveError.value = null;
-  conflict.value = false;
-  setEditUrl(false);
-}
-
-function cancel() {
-  if (dirty.value && !window.confirm(LEAVE_CONFIRM)) return;
-  stopEditing();
-}
 
 const metaKey = computed(() => driveFileQueryOptions(props.tenantId, props.fileId).queryKey);
 const tasksKey = computed(() => driveFileTasksQueryOptions(props.tenantId, props.fileId).queryKey);
 
-async function save() {
-  const current = meta.value;
-  if (saving.value || bodyUploading.value || !current || !draftReady.value) return;
-  saveError.value = null;
-  const nextTitle = draftTitle.value.trim();
-  if (!nextTitle) {
-    saveError.value = 'タイトルを入力してください';
+// ---- 共同編集 ----
+// 本文に貼り付けたファイルはプロジェクトの Drive へ上げ、本文に入れる
+const uploadFile = useProjectFileUpload(
+  () => props.tenantId,
+  () => props.projectId,
+);
+const bodyUploading = ref(false);
+
+/** flush が本文を書いた。本文とメタデータのキャッシュを置き換え、関連タスクと版を取り直す */
+function onFlushed(file: DriveFile, markdown: string) {
+  queryClient.setQueryData(metaKey.value, file);
+  queryClient.setQueryData(driveFileContentQueryOptions(props.fileId).queryKey, {
+    body: markdown,
+    etag: file.etag,
+  });
+  void queryClient.invalidateQueries({ queryKey: tasksKey.value });
+  void queryClient.invalidateQueries({
+    queryKey: driveFileRevisionsQueryOptions(props.tenantId, props.fileId).queryKey,
+  });
+}
+
+const me = computed(() => meQuery.data.value ?? null);
+const collab = useDocumentCollab({
+  tenantId: () => props.tenantId,
+  fileId: () => props.fileId,
+  enabled: () => isReady.value,
+  user: () => (me.value ? { id: me.value.id, name: me.value.username } : null),
+  schemaVersion: SCHEMA_VERSION,
+  loadCodec: () => import('@/lib/documents/editor/codec'),
+  onFlushed,
+});
+const session = computed(() => collab.state.value);
+const status = computed(() => session.value?.status ?? 'connecting');
+
+/** 一度 synced になったら、切れても（offline・forbidden など）エディタを残す */
+const everSynced = ref(false);
+watch(status, (value) => {
+  if (value === 'synced') everSynced.value = true;
+});
+const showEditor = computed(
+  () =>
+    everSynced.value &&
+    !!session.value &&
+    status.value !== 'readonly' &&
+    status.value !== 'too-large',
+);
+const canWrite = computed(() => showEditor.value);
+const editorRef = ref<EditorHandle | null>(null);
+const selfUser = computed(() => {
+  const self = session.value?.participants.find((p) => p.self);
+  return self ? { name: self.name, color: self.color } : { name: '', color: '#3b82f6' };
+});
+const participants = computed(() =>
+  (session.value?.participants ?? []).map((p) => ({ name: p.self ? `${p.name}（自分）` : p.name })),
+);
+
+const SAVE_LABELS = {
+  saved: '保存済み',
+  saving: '保存中…',
+  unsaved: '未保存の変更があります',
+  quota: '保存容量の上限を超えています',
+} as const;
+const STATUS_MESSAGES: Partial<Record<string, string>> = {
+  offline: '接続が切れています。つながり次第保存します',
+  forbidden: 'このドキュメントを編集できなくなりました',
+  gone: 'このドキュメントは削除されました',
+  'too-large': 'このドキュメントは大きすぎて共同編集できません',
+  outdated: '画面が古くなりました。再読み込みしてください',
+};
+const statusMessage = computed(() => STATUS_MESSAGES[status.value] ?? null);
+const saveLabel = computed(() =>
+  showEditor.value && session.value ? SAVE_LABELS[session.value.saveState] : null,
+);
+
+function renderMarkdown(markdown: string) {
+  return renderOnServer({
+    description: markdown,
+    scope: `doc-${props.fileId}`,
+    tenant: props.tenantSlug,
+    mentions: mentionTable.value,
+  }).then((rendered) => rendered.html);
+}
+
+// ---- タイトル ----
+const titleDraft = ref('');
+const titleError = ref<string | null>(null);
+watch(title, (value) => (titleDraft.value = value), { immediate: true });
+
+async function commitTitle() {
+  const next = titleDraft.value.trim();
+  titleError.value = null;
+  if (next === title.value) return;
+  if (!next) {
+    titleError.value = 'タイトルを入力してください';
     return;
   }
-  if (Array.from(nextTitle).length > MAX_DOCUMENT_TITLE_LENGTH) {
-    saveError.value = `タイトルは ${MAX_DOCUMENT_TITLE_LENGTH} 文字以内で入力してください`;
+  if (Array.from(next).length > MAX_DOCUMENT_TITLE_LENGTH) {
+    titleError.value = `タイトルは ${MAX_DOCUMENT_TITLE_LENGTH} 文字以内で入力してください`;
     return;
   }
-
-  saving.value = true;
-  try {
-    const path = { tenant_id: props.tenantId, id: props.fileId };
-    let updated = current;
-    if (draftBody.value !== content.value) {
-      const body = draftBody.value;
-      // 下書きの元にした本文の ETag を渡し、その後に他の人が更新していたら 412 で止める
-      const { data, error, response } = await fetchClient.PUT(DRIVE_FILE_CONTENT_UPDATE_PATH, {
-        params: { path, header: { 'If-Match': draftBaseEtag.value ?? current.etag } },
-        body: { content: body },
-      });
-      if (response.status === 412) {
-        conflict.value = true;
-        return;
-      }
-      if (error) {
-        saveError.value =
-          response.status === 413 ? '保存容量の上限を超えています' : '保存できませんでした';
-        return;
-      }
-      updated = data;
-      draftBaseEtag.value = data.etag;
-      queryClient.setQueryData(driveFileContentQueryOptions(props.fileId).queryKey, {
-        body,
-        etag: data.etag,
-      });
-      // 本文の KEY-N から関連タスクが変わる
-      void queryClient.invalidateQueries({ queryKey: tasksKey.value });
-    }
-    if (nextTitle !== draftBaseTitle.value) {
-      // 通信そのものの失敗（null）も改名の失敗と同じに扱う。本文は保存済みなので下の catch に回さない
-      const result = await fetchClient
-        .PATCH(DRIVE_FILE_PATH, {
-          params: { path },
-          body: { name: documentFileName(nextTitle) },
-        })
-        .catch(() => null);
-      if (!result || result.error) {
-        queryClient.setQueryData(metaKey.value, updated);
-        saveError.value = '本文は保存しましたが、タイトルを変更できませんでした';
-        return;
-      }
-      updated = result.data;
-    }
-    queryClient.setQueryData(metaKey.value, updated);
-    void queryClient.invalidateQueries({ queryKey: ['get', DRIVE_FILES_PATH] });
-    stopEditing();
-  } catch {
-    // オフライン・切断で fetch が reject した。下書きは残して編集を続ける
-    saveError.value = '保存できませんでした';
-  } finally {
-    saving.value = false;
+  const result = await fetchClient
+    .PATCH(DRIVE_FILE_PATH, {
+      params: { path: { tenant_id: props.tenantId, id: props.fileId } },
+      body: { name: documentFileName(next) },
+    })
+    .catch(() => null);
+  if (!result || result.error) {
+    titleError.value = 'タイトルを変更できませんでした';
+    return;
   }
+  queryClient.setQueryData(metaKey.value, result.data);
+  void queryClient.invalidateQueries({ queryKey: ['get', DRIVE_FILES_PATH] });
 }
 
-async function refetchLatest() {
-  reloading.value = true;
-  try {
-    await Promise.all([metaQuery.refetch(), contentQuery.refetch()]);
-  } finally {
-    reloading.value = false;
-  }
+function onTitleKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Enter' || event.isComposing) return;
+  event.preventDefault();
+  void commitTitle();
 }
 
-/** 412 の後に最新を取り直し、下書きを捨てて最新の本文から編集し直す */
-async function reloadLatest() {
-  await refetchLatest();
-  resetDraft();
-  conflict.value = false;
-}
-
-/** 412 の後に、他の人の更新を承知のうえで自分の下書きで上書きする（新しい ETag はこのときだけ使う） */
-async function overwriteWithDraft() {
-  // save() は上げている間は何もしない。ここで止めないと、保存せずに衝突の表示だけが消える
-  if (bodyUploading.value) return;
-  await refetchLatest();
-  const latest = contentQuery.data.value;
-  if (!latest) return;
-  draftBaseEtag.value = latest.etag ?? meta.value?.etag ?? null;
-  conflict.value = false;
-  await save();
-}
-
+// ---- 保存と離脱の確認 ----
 function onKeydown(event: KeyboardEvent) {
-  if (!editing.value) return;
+  if (!showEditor.value) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
     event.preventDefault();
-    void save();
+    void collab.flushNow();
   }
 }
 
+const hasUnsaved = () => bodyUploading.value || collab.hasUnsaved();
+
 function onBeforeUnload(event: BeforeUnloadEvent) {
-  if (dirty.value) event.preventDefault();
+  if (hasUnsaved()) event.preventDefault();
 }
 
 // クライアント遷移（リンク）は beforeunload を通らないので、捕捉段階でリンクの
 // クリックを止める。shortcut: ブラウザの戻る（popstate）は止めない。必要になったら
 // vike の遷移フックで扱う
 function onLinkClick(event: MouseEvent) {
-  if (!dirty.value) return;
+  if (!hasUnsaved()) return;
   const anchor = (event.target as Element | null)?.closest?.('a[href]');
   if (!anchor || window.confirm(LEAVE_CONFIRM)) return;
   event.preventDefault();
@@ -334,27 +304,51 @@ onBeforeUnmount(() => {
   window.removeEventListener('click', onLinkClick, true);
 });
 
-// ---- 本文の描画 ----
-const debouncedDraft = refDebounced(draftBody, PREVIEW_DEBOUNCE_MS);
-/** 描画するテキスト。編集中は下書き（デバウンス後）、閲覧中は保存済みの本文 */
-const renderSource = computed(() =>
-  editing.value ? (draftReady.value ? debouncedDraft.value : null) : content.value,
+// 担当者候補。タスクの作成と、本文のメンション（`@` の候補と札の名前）に使う
+const membersQuery = useAssignableUsersQuery(
+  () => props.tenantId,
+  () => props.projectId,
 );
+const mentionCandidates = computed(() => membersQuery.data.value ?? []);
+// 札の名前の引き表。本文にメンションがあれば、候補を読み終える（失敗も含む）まで閲覧の描画を待つ
+const mentionTable = computed(() => nameTableOf(mentionCandidates.value, {}));
+const mentionsReady = computed(
+  () => !membersQuery.isPending.value || findMarkers(content.value ?? '').length === 0,
+);
+// 描画が出るまでの素の表示。メンションの印は ID を含むので `@名` に直す
+const plainContent = computed(() =>
+  toPlainText(content.value ?? '', (id) => lookup(mentionTable.value, id)),
+);
+
+// ---- 本文の描画（閲覧） ----
+const renderSource = computed(() => content.value);
+// サーバーが先に描いた HTML は名前の表を持たないので、メンションのある本文では使わない
 const useInitialHtml = computed(
-  () => !!props.initialHtml && props.initialSource === renderSource.value,
+  () =>
+    !!props.initialHtml &&
+    props.initialSource === renderSource.value &&
+    findMarkers(renderSource.value ?? '').length === 0,
 );
 const renderedQuery = useQuery(
   computed(() => {
     const text = renderSource.value ?? '';
     return {
-      queryKey: ['render-description', `doc-${props.fileId}`, props.tenantSlug, text] as const,
+      queryKey: [
+        'render-description',
+        `doc-${props.fileId}`,
+        props.tenantSlug,
+        text,
+        mentionTable.value,
+      ] as const,
       queryFn: () =>
         renderOnServer({
           description: text,
           scope: `doc-${props.fileId}`,
           tenant: props.tenantSlug,
+          mentions: mentionTable.value,
         }),
-      enabled: !!text && !useInitialHtml.value,
+      // エディタが出ている間は、保存のたびに描き直さない
+      enabled: !!text && !useInitialHtml.value && !showEditor.value && mentionsReady.value,
       staleTime: Infinity,
       gcTime: 5 * 60 * 1000,
       retry: TRANSIENT_FAILURE_RETRIES,
@@ -367,8 +361,82 @@ const html = computed(() => {
   return rendered && rendered.source === renderSource.value ? rendered.html : null;
 });
 
-// ---- 選択範囲からタスクを作る ----
 const bodyElement = useTemplateRef<HTMLElement>('body');
+const viewElement = useTemplateRef<HTMLElement>('view');
+
+// 閲覧の本文に、関連タスクの札を付けて目次を作る（v-html で差し替わるたびに付け直す）
+const outline = ref<OutlineItem[]>([]);
+watch(
+  [html, linkedTasks, viewElement],
+  async () => {
+    await nextTick();
+    const root = viewElement.value;
+    if (!root) return;
+    decorateTaskRefs(root, linkedTasks.value);
+    if (!showEditor.value) outline.value = outlineFromElement(root);
+  },
+  { flush: 'post' },
+);
+
+// いま読んでいる見出し。画面の上端から少し下を越えた最後の見出しとする。下端までスクロールしたら、
+// 上端に届かない末尾の見出しもあるので、画面に入っている最後の見出しとする。本文の見出しの要素は
+// 目次の項目と同じ順に並ぶ（どちらも空の見出しを飛ばす）ので、添字で対応させる
+const activeOutline = ref(-1);
+let outlineFrame = 0;
+let scroller: Element | null = null;
+function updateActiveOutline() {
+  outlineFrame = 0;
+  const headings = Array.from(
+    bodyElement.value?.querySelectorAll('h1, h2, h3, h4, h5, h6') ?? [],
+  ).filter((heading) => heading.textContent?.trim());
+  const atBottom =
+    scroller !== null && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+  const limit = atBottom ? window.innerHeight : 96;
+  let active = headings.length > 0 ? 0 : -1;
+  for (const [index, heading] of headings.entries()) {
+    if (heading.getBoundingClientRect().top > limit) break;
+    active = index;
+  }
+  activeOutline.value = active;
+}
+function scheduleActiveOutline(event?: Event) {
+  const target = event?.target;
+  if (target instanceof Element) scroller = target;
+  else if (target === document) scroller = document.scrollingElement;
+  outlineFrame ||= requestAnimationFrame(updateActiveOutline);
+}
+watch(outline, () => void nextTick(() => scheduleActiveOutline()));
+onMounted(() =>
+  window.addEventListener('scroll', scheduleActiveOutline, { capture: true, passive: true }),
+);
+onBeforeUnmount(() => {
+  window.removeEventListener('scroll', scheduleActiveOutline, { capture: true });
+  cancelAnimationFrame(outlineFrame);
+});
+
+function selectOutline(item: OutlineItem) {
+  if (showEditor.value) {
+    editorRef.value?.scrollTo(item.pos);
+    return;
+  }
+  viewElement.value
+    ?.querySelectorAll('h1, h2, h3, h4, h5, h6')
+    [item.pos]?.scrollIntoView?.({ block: 'start' });
+}
+
+// ---- 変更履歴 ----
+const historyOpen = ref(false);
+const historyCurrent = ref('');
+function openHistory() {
+  historyCurrent.value = editorRef.value?.getMarkdown() ?? content.value ?? '';
+  historyOpen.value = true;
+}
+function restoreRevision(body: string) {
+  editorRef.value?.setMarkdown(body);
+  historyOpen.value = false;
+}
+
+// ---- 選択範囲からタスクを作る ----
 const createTaskOpen = ref(false);
 /** 作成ダイアログ（本文の編集器を含む）は初めて開くときに読んで mount する。以後は open で開閉する */
 const createTaskMounted = ref(false);
@@ -388,20 +456,19 @@ const statusesQuery = useQuery(
   })),
 );
 
-const membersQuery = useAssignableUsersQuery(
-  () => props.tenantId,
-  () => (createTaskOpen.value ? props.projectId : null),
-);
-
 function openCreateTask() {
-  createTaskTitle.value = selectionTitle(window.getSelection(), bodyElement.value);
+  createTaskTitle.value =
+    showEditor.value && editorRef.value
+      ? editorRef.value.selectionText()
+      : selectionTitle(window.getSelection(), bodyElement.value);
   linkError.value = null;
   createTaskOpen.value = true;
 }
 
+// 焦点がエディタや入力欄にあるときは効かない（useKeyboardShortcuts の規則）
 useKeyboardShortcuts({
   t: () => {
-    if (canCreateTask.value) openCreateTask();
+    if (isReady.value) openCreateTask();
   },
 });
 
@@ -449,103 +516,44 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
       ドキュメントが見つかりません
     </p>
 
-    <!-- 編集 -->
-    <form
-      v-else-if="editing && draftReady"
-      class="flex flex-col gap-3"
-      aria-label="ドキュメントを編集"
-      @submit.prevent="save"
-    >
-      <!-- 文字数の上限は保存時に検証する -->
-      <Field id="document-edit-title" label="タイトル">
-        <Input
-          name="title"
-          autocomplete="off"
-          :disabled="saving"
-          :value="draftTitle"
-          :on-value-change="(v: string) => (draftTitle = v)"
-        />
-      </Field>
-
-      <div
-        v-if="conflict"
-        role="alert"
-        class="flex flex-wrap items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-      >
-        他の人が更新しました。最新を読み込んで下書きを捨てるか、自分の下書きで上書きしてください
-        <span class="ml-auto flex gap-2">
-          <Button
-            type="button"
-            variant="tertiary"
-            :disabled="reloading"
-            :label="reloading ? '読み込み中…' : '最新を読み込む'"
-            @click="reloadLatest"
-          >
-            <template #icon>
-              <Spinner v-if="reloading" hide-label />
-              <RefreshCw v-else class="size-4" />
-            </template>
-          </Button>
-          <Button
-            type="button"
-            variant="tertiary"
-            :disabled="reloading || bodyUploading"
-            label="自分の下書きで上書き"
-            @click="overwriteWithDraft"
-          />
-        </span>
-      </div>
-      <p v-if="saveError" role="alert" class="text-sm text-destructive">{{ saveError }}</p>
-
-      <div class="grid gap-4 lg:grid-cols-2">
-        <!-- 保存中の入力は送った内容に入らず、成功で下書きごと閉じて失われるので止める -->
-        <MarkdownEditor
-          v-model="draftBody"
-          :disabled="saving"
-          aria-label="本文"
-          placeholder="Markdown で書けます"
-          min-height-class="min-h-96"
-          :upload-file="uploadFile"
-          :upload-scope="fileId"
-          @update:uploading="bodyUploading = $event"
-        />
-        <section aria-label="プレビュー" class="min-w-0 rounded-md border p-4">
-          <div v-if="html" class="kfm-content" v-html="html" />
-          <p v-else class="text-sm whitespace-pre-wrap text-muted-foreground">
-            {{ debouncedDraft || 'プレビューはここに表示されます' }}
-          </p>
-        </section>
-      </div>
-
-      <div class="flex items-center gap-2">
-        <Button
-          type="submit"
-          :disabled="saving || conflict || bodyUploading"
-          :label="saving ? '保存中…' : '保存'"
-        >
-          <template #icon><Spinner v-if="saving" hide-label /></template>
-        </Button>
-        <Button
-          type="button"
-          variant="tertiary"
-          :disabled="saving"
-          label="キャンセル"
-          @click="cancel"
-        />
-        <span class="text-xs text-muted-foreground">⌘S / Ctrl+S で保存</span>
-      </div>
-    </form>
-
-    <!-- 閲覧 -->
-    <div v-else-if="canCreateTask && meta" class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem]">
+    <div v-else-if="isReady && meta" class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_16rem]">
       <article class="min-w-0">
-        <header class="mb-4 flex flex-wrap items-start gap-2">
-          <div class="min-w-0 flex-1">
-            <h1 class="text-2xl font-semibold break-words">{{ title }}</h1>
-            <p class="text-xs text-muted-foreground">
-              更新 <time :datetime="meta.updated_at">{{ formatTaskDate(meta.updated_at) }}</time>
+        <header class="mt-4 mb-6 flex flex-wrap items-start gap-2">
+          <!-- 狭い画面では題を 1 行使い、ボタンは下の行へ回す -->
+          <div class="min-w-0 flex-1 basis-full sm:basis-0">
+            <!-- 書き込める人は見出しをそのまま書き換えて改名できる（フォーカスが外れたときと Enter で送る）。
+                 枠を付けず、閲覧の見出しと同じ大きさで出す -->
+            <input
+              v-if="canWrite"
+              id="document-title"
+              aria-label="タイトル"
+              autocomplete="off"
+              placeholder="無題"
+              class="doc-title w-full bg-transparent outline-none placeholder:text-muted-foreground/50"
+              :value="titleDraft"
+              @input="titleDraft = ($event.target as HTMLInputElement).value"
+              @blur="void commitTitle()"
+              @keydown="onTitleKeydown"
+            />
+            <h1 v-else class="doc-title break-words">{{ title }}</h1>
+            <p class="mt-2 flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
+              <span>
+                更新 <time :datetime="meta.updated_at">{{ formatTaskDate(meta.updated_at) }}</time>
+              </span>
+              <template v-if="saveLabel">
+                <span aria-hidden="true">·</span>
+                <span role="status" data-save-state>{{ saveLabel }}</span>
+              </template>
             </p>
+            <p v-if="titleError" role="alert" class="text-sm text-destructive">{{ titleError }}</p>
           </div>
+          <AvatarGroup
+            v-if="showEditor && participants.length > 0"
+            label="開いている人"
+            :items="participants"
+            :max="5"
+            :size="24"
+          />
           <Button
             variant="tertiary"
             label="タスクを作成"
@@ -554,57 +562,130 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
           >
             <template #icon><ListPlus class="size-4" /></template>
           </Button>
-          <Button label="編集" @click="startEditing">
-            <template #icon><Pencil class="size-4" /></template>
+          <Button
+            variant="tertiary"
+            label="履歴"
+            :ariaPressed="historyOpen ? 'true' : 'false'"
+            @click="historyOpen ? (historyOpen = false) : openHistory()"
+          >
+            <template #icon><History class="size-4" /></template>
           </Button>
         </header>
         <p v-if="linkError" role="alert" class="mb-2 text-sm text-destructive">{{ linkError }}</p>
-        <div ref="body">
-          <div v-if="html" class="kfm-content" v-html="html" />
-          <p v-else-if="content" class="text-sm whitespace-pre-wrap">{{ content }}</p>
-          <p v-else class="text-sm text-muted-foreground">本文はまだありません</p>
+        <p v-if="statusMessage" role="alert" class="mb-2 text-sm text-destructive">
+          {{ statusMessage }}
+        </p>
+        <p
+          v-if="session?.reset"
+          role="status"
+          class="mb-2 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm"
+        >
+          他の操作で本文が更新されたため、最新の本文を読み込みました
+          <Button variant="tertiary" label="閉じる" @click="collab.dismissReset()" />
+        </p>
+
+        <!-- 狭い画面では右の欄が本文の下に回るので、目次は本文の上に折りたたんで出す -->
+        <DocumentOutline
+          v-if="!historyOpen"
+          collapsible
+          class="mb-4 lg:hidden"
+          :items="outline"
+          :active="activeOutline"
+          @select="selectOutline"
+        />
+        <DocumentHistory
+          v-if="historyOpen"
+          :tenant-id="tenantId"
+          :file-id="fileId"
+          :current="historyCurrent"
+          :can-restore="canWrite && status === 'synced'"
+          :render-markdown="renderMarkdown"
+          @restore="restoreRevision"
+          @close="historyOpen = false"
+        />
+        <!-- 履歴を見ている間もエディタとセッションは残す（他の人の入力を受け続ける） -->
+        <div v-show="!historyOpen" ref="body" data-document-body>
+          <DocumentEditor
+            v-if="showEditor && session"
+            :key="session.generation"
+            ref="editorRef"
+            :doc="session.doc"
+            :awareness="session.awareness"
+            :user="selfUser"
+            :disabled="status !== 'synced'"
+            :upload-file="uploadFile"
+            :tenant="tenantSlug"
+            :tasks="linkedTasks"
+            :render-markdown="renderMarkdown"
+            :mention-candidates="mentionCandidates"
+            :current-user-id="me?.id ?? null"
+            @update:uploading="bodyUploading = $event"
+            @outline="outline = $event"
+            @create-task="openCreateTask"
+          />
+          <div v-else ref="view">
+            <div v-if="html" class="kfm-content" v-html="html" />
+            <p v-else-if="content" class="text-sm whitespace-pre-wrap">{{ plainContent }}</p>
+            <p v-else class="text-sm text-muted-foreground">本文はまだありません</p>
+          </div>
         </div>
+        <TaskRefHoverCard
+          v-if="bodyElement"
+          :container="bodyElement"
+          :tenant-id="tenantId"
+          :tenant-display-id="tenantSlug"
+        />
       </article>
 
-      <aside aria-labelledby="document-linked-tasks" class="flex flex-col gap-2">
-        <h2 id="document-linked-tasks" class="text-sm font-semibold">関連タスク</h2>
-        <p v-if="tasksQuery.isPending.value" class="text-xs text-muted-foreground">読み込み中…</p>
-        <p v-else-if="tasksQuery.isError.value" class="text-xs text-destructive">
-          関連タスクを読み込めませんでした
-        </p>
-        <p v-else-if="linkedTasks.length === 0" class="text-xs text-muted-foreground">
-          本文に KEY-N と書くか「タスクを作成」で結び付きます
-        </p>
-        <ul v-else class="flex flex-col gap-1">
-          <li v-for="task in linkedTasks" :key="task.task_id">
-            <a
-              :href="taskHref(task)"
-              class="flex flex-col gap-0.5 rounded-md px-2 py-1.5 text-sm hover:bg-muted/50"
-            >
-              <span class="flex items-center gap-1.5">
-                <span class="font-mono text-xs text-muted-foreground">{{ task.seq_key }}</span>
-                <span
-                  v-if="task.source === 'manual'"
-                  class="rounded bg-muted px-1 text-[10px] text-muted-foreground"
-                  title="手動で結び付けたタスク"
-                  data-testid="manual-link"
-                >
-                  手動
+      <div
+        class="flex flex-col gap-6 lg:sticky lg:top-4 lg:max-h-[calc(100vh-2rem)] lg:self-start lg:overflow-y-auto"
+      >
+        <DocumentOutline
+          class="max-lg:hidden"
+          :items="outline"
+          :active="activeOutline"
+          @select="selectOutline"
+        />
+        <aside aria-labelledby="document-linked-tasks" class="flex flex-col gap-2">
+          <h2 id="document-linked-tasks" class="text-sm font-semibold">関連タスク</h2>
+          <p v-if="tasksQuery.isPending.value" class="text-xs text-muted-foreground">読み込み中…</p>
+          <p v-else-if="tasksQuery.isError.value" class="text-xs text-destructive">
+            関連タスクを読み込めませんでした
+          </p>
+          <p v-else-if="linkedTasks.length === 0" class="text-xs text-muted-foreground">
+            本文に KEY-N と書くか「タスクを作成」で結び付きます
+          </p>
+          <ul v-else class="flex flex-col gap-1">
+            <li v-for="task in linkedTasks" :key="task.task_id">
+              <a
+                :href="taskHref(task)"
+                class="flex flex-col gap-0.5 rounded-md px-2 py-1.5 text-sm hover:bg-muted/50"
+              >
+                <span class="flex items-center gap-1.5">
+                  <span class="font-mono text-xs text-muted-foreground">{{ task.seq_key }}</span>
+                  <span
+                    v-if="task.source === 'manual'"
+                    class="rounded bg-muted px-1 text-[10px] text-muted-foreground"
+                    title="手動で結び付けたタスク"
+                    data-testid="manual-link"
+                  >
+                    手動
+                  </span>
                 </span>
-              </span>
-              <span class="truncate">{{ task.title }}</span>
-              <span class="flex items-center gap-1 text-xs text-muted-foreground">
-                <span
-                  class="inline-block size-2 rounded-full"
-                  :style="{ backgroundColor: task.status.color }"
-                  aria-hidden="true"
-                />
-                {{ task.status.name }}
-              </span>
-            </a>
-          </li>
-        </ul>
-      </aside>
+                <span class="truncate">{{ task.title }}</span>
+                <span class="flex items-center gap-1 text-xs text-muted-foreground">
+                  <span
+                    class="inline-block size-2 rounded-full"
+                    :style="{ backgroundColor: task.status.color }"
+                    aria-hidden="true"
+                  />
+                  {{ task.status.name }}
+                </span>
+              </a>
+            </li>
+          </ul>
+        </aside>
+      </div>
     </div>
 
     <CreateTaskDialog
@@ -623,3 +704,43 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
     />
   </div>
 </template>
+
+<style>
+/* ドキュメントの題。入力欄と閲覧の見出しで同じ大きさにする */
+.doc-title {
+  font-size: 2.25rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+
+/* 本文のタスク参照の後ろに付ける、関連タスクの状態と題の札（閲覧とエディタで同じ） */
+.doc-task-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  max-width: 16rem;
+  margin-inline-start: 0.25rem;
+  padding: 0 0.375rem;
+  border-radius: 9999px;
+  background: var(--muted, rgb(0 0 0 / 0.05));
+  color: var(--muted-foreground, #666);
+  font-size: 0.75em;
+  line-height: 1.6;
+  vertical-align: baseline;
+  user-select: none;
+}
+
+.doc-task-chip__dot {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 9999px;
+}
+
+.doc-task-chip__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+</style>

@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { KFM_CODE_TAG } from '../rehype-kfm-code/_tag';
 import { KFM_MERMAID_TAG } from '../remark-kfm-mermaid/_tag';
+import { KFM_EMBED_TAG } from '../remark-kfm-embed/_tag';
 import { KFM_PERMALINK_TAG } from '../remark-kfm-permalink/_tag';
 import { KFM_CONTENT_CLASS } from '../remark-gfm/content-class';
 
@@ -38,6 +39,8 @@ const EMITTED_NAMESPACE_SCOPED_PLUGINS = new Map<
     'remark-kfm-permalink',
     { selectorToken: new RegExp(`(?:^|[\\s>])${KFM_PERMALINK_TAG}(?![\\w-])`) },
   ],
+  // 埋め込みのサイドカーも自身が emit する kfm-embed 要素を起点にする (iframe とリンクはその子)
+  ['remark-kfm-embed', { selectorToken: new RegExp(`(?:^|[\\s>])${KFM_EMBED_TAG}(?![\\w-])`) }],
   // 外部リンクの favicon は自身が emit する img.kfm-link-favicon だけを指す
   ['rehype-kfm-link-favicon', { selectorToken: /\.kfm-link-favicon(?![\w-])/ }],
   [
