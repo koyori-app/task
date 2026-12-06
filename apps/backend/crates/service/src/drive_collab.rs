@@ -1,0 +1,452 @@
+//! ドキュメントの共同編集の状態（Yjs）と、その中継（Redis pub/sub）。
+//! 規則は docs/dev/design/document-collab.md。
+//!
+//! サーバーは Yjs の中身を読まない。届いた更新を番号（seq）を振って預かり、畳み、中継するだけ。
+//! ファイル本文（Markdown）への書き出しはクライアントが flush で送る。
+
+use std::future::ready;
+
+use chrono::Utc;
+use common::cache::redis::RedisConnection;
+use futures::{Stream, StreamExt};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
+};
+use serde::{Deserialize, Serialize};
+use yrs::updates::decoder::Decode;
+use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
+
+use crate::error::AppError;
+use entity::{drive_file_collab, drive_file_collab_updates, drive_files};
+use payload::drive_files::file_etag;
+
+/// 共同編集できる本文と、flush の Markdown の上限
+pub const MAX_DOC_BYTES: usize = 1 << 20;
+/// 1 回の更新の上限
+pub const MAX_UPDATE_BYTES: usize = 512 << 10;
+/// 状態と、まだ畳んでいない更新の合計の上限
+pub const MAX_STATE_BYTES: usize = 8 << 20;
+/// awareness 1 回の上限
+pub const MAX_AWARENESS_BYTES: usize = 16 << 10;
+
+/// 「状態 + まだ畳んでいない更新」を 1 つに合わせたもの
+#[derive(Debug, Clone)]
+pub struct CollabState {
+    pub epoch: Uuid,
+    pub schema: i32,
+    pub state: Vec<u8>,
+    pub seq: i64,
+    pub flushed_seq: i64,
+}
+
+/// flush でファイルへ書くと決まったときに、版へ移すもの
+#[derive(Debug, Clone)]
+pub struct FlushMark {
+    pub editor_ids: Vec<Uuid>,
+    pub revision_id: Option<Uuid>,
+}
+
+/// SSE で流すイベント。`kind` がイベント名になる
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CollabEvent {
+    /// 受け付けた更新（`data` は base64）。受け手は `epoch` が手元と違えば当てない
+    Update { epoch: Uuid, seq: i64, data: String },
+    /// awareness の更新（`data` は base64）。保存しない
+    Awareness { data: String },
+    /// 状態が消えた（外部の本文更新）。受け手は状態を取り直す
+    Reset,
+}
+
+impl CollabEvent {
+    pub fn name(&self) -> &'static str {
+        match self {
+            CollabEvent::Update { .. } => "update",
+            CollabEvent::Awareness { .. } => "awareness",
+            CollabEvent::Reset => "reset",
+        }
+    }
+}
+
+/// Yjs の更新として読めるかを確かめる。読めなければ 400
+pub fn validate_update(bytes: &[u8]) -> Result<(), AppError> {
+    Update::decode_v1(bytes)
+        .map(|_| ())
+        .map_err(|_| AppError::BadRequestDetail("Yjs の更新として読めません".to_string()))
+}
+
+/// 状態に更新を畳む。型を宣言しない `Doc` に当てて符号化し直すので、消した内容は GC で落ちる
+/// （`merge_updates_v1` は GC をせず、編集の総量で状態が増え続ける）。依存の欠けた更新も残る
+fn merge(state: &[u8], updates: &[Vec<u8>]) -> Result<Vec<u8>, AppError> {
+    if updates.is_empty() {
+        return Ok(state.to_vec());
+    }
+    let broken = |e: &dyn std::fmt::Display| AppError::Internal(anyhow::anyhow!("yrs merge: {e}"));
+    let doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    for part in std::iter::once(state).chain(updates.iter().map(Vec::as_slice)) {
+        let update = Update::decode_v1(part).map_err(|e| broken(&e))?;
+        txn.apply_update(update).map_err(|e| broken(&e))?;
+    }
+    txn.commit();
+    Ok(txn.encode_state_as_update_v1(&StateVector::default()))
+}
+
+fn editor_ids(json: &serde_json::Value) -> Vec<Uuid> {
+    serde_json::from_value(json.clone()).unwrap_or_default()
+}
+
+/// 版が低いクライアントは 409。高ければ行の版を上げる（返り値が真）
+fn check_schema(row: &drive_file_collab::Model, schema: i32) -> Result<bool, AppError> {
+    if schema < row.schema {
+        return Err(AppError::ConflictDetail(
+            "エディタの版が古いです".to_string(),
+        ));
+    }
+    Ok(schema > row.schema)
+}
+
+async fn pending_updates<C: ConnectionTrait>(
+    conn: &C,
+    file_id: Uuid,
+) -> Result<Vec<Vec<u8>>, AppError> {
+    Ok(drive_file_collab_updates::Entity::find()
+        .filter(drive_file_collab_updates::Column::FileId.eq(file_id))
+        .order_by_asc(drive_file_collab_updates::Column::Seq)
+        .all(conn)
+        .await?
+        .into_iter()
+        .map(|u| u.update)
+        .collect())
+}
+
+async fn compose<C: ConnectionTrait>(
+    conn: &C,
+    row: drive_file_collab::Model,
+) -> Result<CollabState, AppError> {
+    let updates = pending_updates(conn, row.file_id).await?;
+    Ok(CollabState {
+        state: merge(&row.state, &updates)?,
+        epoch: row.epoch,
+        schema: row.schema,
+        seq: row.seq,
+        flushed_seq: row.flushed_seq,
+    })
+}
+
+/// 今の状態を返す。行は書き換えない
+pub async fn load(db: &DatabaseConnection, file_id: Uuid) -> Result<Option<CollabState>, AppError> {
+    let txn = db.begin().await?;
+    // 畳む処理（行の排他ロック）と同時に読むと、古い状態と消えた後の更新を組み合わせてしまう
+    let Some(row) = drive_file_collab::Entity::find_by_id(file_id)
+        .lock_shared()
+        .one(&txn)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let state = compose(&txn, row).await?;
+    txn.commit().await?;
+    Ok(Some(state))
+}
+
+/// 最初の状態を出す。ファイル行のロックの内側から呼ぶ。既にあれば出されたものを捨てて既存を返す
+pub async fn init<C: ConnectionTrait>(
+    txn: &C,
+    file: &drive_files::Model,
+    state: Vec<u8>,
+    schema: i32,
+    etag: &str,
+) -> Result<CollabState, AppError> {
+    validate_update(&state)?;
+    if let Some(row) = drive_file_collab::Entity::find_by_id(file.id)
+        .lock_exclusive()
+        .one(txn)
+        .await?
+    {
+        let row = if check_schema(&row, schema)? {
+            let mut active: drive_file_collab::ActiveModel = row.into();
+            active.schema = Set(schema);
+            active.update(txn).await?
+        } else {
+            row
+        };
+        return compose(txn, row).await;
+    }
+    if etag != file_etag(file) {
+        return Err(AppError::ConflictDetail("本文が変わっています".to_string()));
+    }
+    if file.size as usize > MAX_DOC_BYTES || state.len() > MAX_STATE_BYTES {
+        return Err(AppError::ContentTooLarge);
+    }
+    let now = Utc::now();
+    let row = drive_file_collab::ActiveModel {
+        file_id: Set(file.id),
+        epoch: Set(Uuid::new_v4()),
+        schema: Set(schema),
+        state: Set(state),
+        seq: Set(0),
+        flushed_seq: Set(0),
+        pending_bytes: Set(0),
+        editor_ids: Set(serde_json::json!([])),
+        revision_id: Set(None),
+        created_at: Set(now.into()),
+        updated_at: Set(now.into()),
+    }
+    .insert(txn)
+    .await?;
+    compose(txn, row).await
+}
+
+async fn lock_row<C: ConnectionTrait>(
+    txn: &C,
+    file_id: Uuid,
+    epoch: Uuid,
+) -> Result<drive_file_collab::Model, AppError> {
+    let row = drive_file_collab::Entity::find_by_id(file_id)
+        .lock_exclusive()
+        .one(txn)
+        .await?
+        .ok_or_else(|| AppError::ConflictDetail("共同編集の状態がありません".to_string()))?;
+    if row.epoch != epoch {
+        return Err(AppError::ConflictDetail(
+            "共同編集の状態が作り直されています".to_string(),
+        ));
+    }
+    Ok(row)
+}
+
+/// 更新を預かり、振った番号を返す。ファイル行のロックと認可のやり直しの後に、同じトランザクションで呼ぶ。
+/// コミットと発行は呼び出し側が行う
+pub async fn append_update<C: ConnectionTrait>(
+    txn: &C,
+    file_id: Uuid,
+    epoch: Uuid,
+    schema: i32,
+    user_id: Uuid,
+    update: Vec<u8>,
+) -> Result<i64, AppError> {
+    if update.len() > MAX_UPDATE_BYTES {
+        return Err(AppError::ContentTooLarge);
+    }
+    validate_update(&update)?;
+    let row = lock_row(txn, file_id, epoch).await?;
+    let raise = check_schema(&row, schema)?;
+    let total = row.state.len() as i64 + row.pending_bytes + update.len() as i64;
+    if total > MAX_STATE_BYTES as i64 {
+        return Err(AppError::ContentTooLarge);
+    }
+    let seq = row.seq + 1;
+    let mut editors = editor_ids(&row.editor_ids);
+    if !editors.contains(&user_id) {
+        editors.push(user_id);
+    }
+    let pending = row.pending_bytes + update.len() as i64;
+    drive_file_collab_updates::ActiveModel {
+        file_id: Set(file_id),
+        seq: Set(seq),
+        update: Set(update),
+    }
+    .insert(txn)
+    .await?;
+    let mut active: drive_file_collab::ActiveModel = row.into();
+    if raise {
+        active.schema = Set(schema);
+    }
+    active.seq = Set(seq);
+    active.pending_bytes = Set(pending);
+    active.editor_ids = Set(serde_json::json!(editors));
+    active.updated_at = Set(Utc::now().into());
+    active.update(txn).await?;
+    Ok(seq)
+}
+
+/// まだ畳んでいない更新を状態へ畳む
+pub async fn compact(db: &DatabaseConnection, file_id: Uuid, epoch: Uuid) -> Result<(), AppError> {
+    let txn = db.begin().await?;
+    let row = lock_row(&txn, file_id, epoch).await?;
+    let updates = pending_updates(&txn, file_id).await?;
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let state = merge(&row.state, &updates)?;
+    drive_file_collab_updates::Entity::delete_many()
+        .filter(drive_file_collab_updates::Column::FileId.eq(file_id))
+        .exec(&txn)
+        .await?;
+    let mut active: drive_file_collab::ActiveModel = row.into();
+    active.state = Set(state);
+    active.pending_bytes = Set(0);
+    active.updated_at = Set(Utc::now().into());
+    active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// flush の番号を確かめて記録する。ファイル行のロックの内側から呼ぶ。
+/// 既に同じか新しい番号が書かれていれば `None`（書かない）
+pub async fn mark_flushed<C: ConnectionTrait>(
+    txn: &C,
+    file_id: Uuid,
+    epoch: Uuid,
+    schema: i32,
+    seq: i64,
+) -> Result<Option<FlushMark>, AppError> {
+    let row = lock_row(txn, file_id, epoch).await?;
+    let raise = check_schema(&row, schema)?;
+    if seq > row.seq {
+        return Err(AppError::BadRequestDetail(
+            "seq が受け付けた更新より先です".to_string(),
+        ));
+    }
+    if row.flushed_seq >= seq {
+        return Ok(None);
+    }
+    let mark = FlushMark {
+        editor_ids: editor_ids(&row.editor_ids),
+        revision_id: row.revision_id,
+    };
+    let mut active: drive_file_collab::ActiveModel = row.into();
+    if raise {
+        active.schema = Set(schema);
+    }
+    active.flushed_seq = Set(seq);
+    active.update(txn).await?;
+    Ok(Some(mark))
+}
+
+/// 版を作った・上書きした後に、貯めた編集者を空にして版を結ぶ
+pub async fn after_revision<C: ConnectionTrait>(
+    txn: &C,
+    file_id: Uuid,
+    revision_id: Uuid,
+) -> Result<(), AppError> {
+    drive_file_collab::ActiveModel {
+        file_id: Set(file_id),
+        editor_ids: Set(serde_json::json!([])),
+        revision_id: Set(Some(revision_id)),
+        ..Default::default()
+    }
+    .update(txn)
+    .await?;
+    Ok(())
+}
+
+/// 状態を消す。消した行があれば真
+pub async fn discard<C: ConnectionTrait>(txn: &C, file_id: Uuid) -> Result<bool, AppError> {
+    let res = drive_file_collab::Entity::delete_by_id(file_id)
+        .exec(txn)
+        .await?;
+    Ok(res.rows_affected > 0)
+}
+
+fn channel(file_id: Uuid) -> String {
+    format!("drive-collab:{file_id}")
+}
+
+pub async fn publish(
+    redis: &RedisConnection,
+    file_id: Uuid,
+    event: &CollabEvent,
+) -> anyhow::Result<()> {
+    let mut conn = redis
+        .conn
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
+    let _: i64 = redis::cmd("PUBLISH")
+        .arg(channel(file_id))
+        .arg(serde_json::to_string(event)?)
+        .query_async(&mut conn)
+        .await?;
+    Ok(())
+}
+
+/// 購読を済ませてから返す。返った後の発行は取りこぼさない。
+/// Redis との接続が切れるとストリームは終わる（再購読はしない）。
+pub async fn subscribe(
+    redis: &RedisConnection,
+    file_id: Uuid,
+) -> anyhow::Result<impl Stream<Item = CollabEvent> + Send + use<>> {
+    let mut pubsub = redis.conn.factory().get_async_pubsub().await?;
+    pubsub.subscribe(channel(file_id)).await?;
+    Ok(pubsub.into_on_message().filter_map(|msg| {
+        ready(
+            msg.get_payload::<String>()
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collab_event_json_shape() {
+        let epoch = Uuid::nil();
+        let update = CollabEvent::Update {
+            epoch,
+            seq: 3,
+            data: "AAE=".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&update).unwrap(),
+            serde_json::json!({"kind": "update", "epoch": epoch, "seq": 3, "data": "AAE="})
+        );
+        assert_eq!(update.name(), "update");
+        assert_eq!(
+            serde_json::to_value(CollabEvent::Awareness {
+                data: "AQ==".to_string()
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "awareness", "data": "AQ=="})
+        );
+        assert_eq!(
+            serde_json::to_value(CollabEvent::Reset).unwrap(),
+            serde_json::json!({"kind": "reset"})
+        );
+        let back: CollabEvent = serde_json::from_str(r#"{"kind":"reset"}"#).unwrap();
+        assert_eq!(back, CollabEvent::Reset);
+    }
+
+    /// 入れて消した文字は畳んだ状態に残らない。残ると編集の総量で 8 MiB に届く
+    #[test]
+    fn merge_drops_deleted_content() {
+        use yrs::{GetString, Text};
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("t");
+        let empty = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let mut updates = Vec::new();
+        // 入れる更新と、入れた分を 1 字だけ残して消す更新を別々に送る
+        let mut send = |edit: &dyn Fn(&mut yrs::TransactionMut)| {
+            let before = doc.transact().state_vector();
+            edit(&mut doc.transact_mut());
+            updates.push(doc.transact().encode_state_as_update_v1(&before));
+        };
+        for _ in 0..4 {
+            send(&|txn| text.insert(txn, 0, &"x".repeat(64 * 1024)));
+            send(&|txn| text.remove_range(txn, 0, 64 * 1024 - 1));
+        }
+        let merged = merge(&empty, &updates).unwrap();
+        assert!(merged.len() < 1024, "畳んだ状態が {} バイト", merged.len());
+
+        let back = Doc::new();
+        let text = back.get_or_insert_text("t");
+        back.transact_mut()
+            .apply_update(Update::decode_v1(&merged).unwrap())
+            .unwrap();
+        assert_eq!(text.get_string(&back.transact()), "x".repeat(4));
+    }
+
+    #[test]
+    fn broken_update_is_rejected() {
+        assert!(validate_update(&[0xff, 0xff, 0xff]).is_err());
+        // 空の更新（構造体 0・削除 0）は読める
+        assert!(validate_update(&[0, 0]).is_ok());
+    }
+}

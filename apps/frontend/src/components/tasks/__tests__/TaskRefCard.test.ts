@@ -40,8 +40,10 @@ it('タスクの属性を表示する。状態はアイコンで出し、名前�
   expect(wrapper.get('[data-task-status-icon]').attributes('data-fill')).toBe('partial');
   // 説明は 2 行で切る（CSS の line-clamp。中身は全部渡す）
   expect(wrapper.get('[data-task-ref-description]').classes()).toContain('description');
-  // プロジェクト名と「タスクを開く / Esc で閉じる」の行は出さない
-  expect(wrapper.find('a').exists()).toBe(false);
+  // カード全体がタスクへのリンクになる。「タスクを開く / Esc で閉じる」の行は出さない
+  expect(wrapper.element.tagName).toBe('A');
+  expect(wrapper.attributes('href')).toBe(base.href);
+  expect(wrapper.findAll('a')).toHaveLength(1);
   expect(wrapper.text()).not.toContain('Esc');
 });
 it('絵文字を持つラベルは色の丸の代わりに絵文字を出す', () => {
@@ -101,3 +103,8 @@ it.each(['loading', 'unavailable', 'error'] as const)(
     expect(wrapper.text()).not.toContain('アーカイブ済み');
   },
 );
+it.each(['loading', 'unavailable', 'error'] as const)('%s のカードはリンクにしない', (state) => {
+  const wrapper = mount(TaskRefCard, { props: { ...base, state } });
+  expect(wrapper.element.tagName).toBe('DIV');
+  expect(wrapper.find('a').exists()).toBe(false);
+});

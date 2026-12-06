@@ -410,9 +410,18 @@ export function uploadMarkdown(file: UploadedFile): string {
     .replace(/[\r\n]+/g, ' ')
     .replace(/[\\[\]*`<&~]/g, '\\$&')
     .replace(/(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/gu, '\\_');
+  const { url, embed } = uploadedFileLink(file);
+  return `${embed ? '!' : ''}[${name}](${url})`;
+}
+
+/**
+ * 上げたファイルの本文での URL と、埋め込むか（画像・動画・音声）。ドキュメントのエディタも使う。
+ * URL は API の相対パスで、web は描画時に `/api` を足す。
+ */
+export function uploadedFileLink(file: UploadedFile): { url: string; embed: boolean } {
   const mime = file.mimeType.split(';')[0].trim().toLowerCase();
   const embed = mime.startsWith('image/') || driveMediaKind(file.name) !== undefined;
-  return `${embed ? '!' : ''}[${name}](/v1/drive/files/${file.id}/content)`;
+  return { url: `/v1/drive/files/${file.id}/content`, embed };
 }
 
 /** `files` を上げ始める。拡張が無い・読み取り専用・ファイルが無いなら何もせず false */

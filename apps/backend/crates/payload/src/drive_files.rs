@@ -81,7 +81,7 @@ pub enum DriveFileSort {
     UpdatedAtDesc,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct DriveFileResponse {
     #[schema(value_type = String, format = "uuid")]
     pub id: Uuid,

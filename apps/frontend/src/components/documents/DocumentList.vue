@@ -75,7 +75,7 @@ function documentHref(file: DriveFile) {
 
 function onCreated(file: DriveFile) {
   createOpen.value = false;
-  void navigate(`${documentHref(file)}?edit=1`);
+  void navigate(documentHref(file));
 }
 </script>
 

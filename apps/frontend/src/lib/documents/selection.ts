@@ -12,6 +12,14 @@ export function selectionTitle(selection: Selection | null, container: Node | nu
   const { anchorNode, focusNode } = selection;
   if (!anchorNode || !focusNode) return '';
   if (!container.contains(anchorNode) || !container.contains(focusNode)) return '';
-  const text = selection.toString().replace(/\s+/g, ' ').trim();
-  return Array.from(text).slice(0, MAX_SELECTION_TITLE_LENGTH).join('').trim();
+  return selectionTitleFromText(selection.toString());
+}
+
+/**
+ * 選択した文字列をタイトルにする。改行や連続する空白は 1 つの空白に畳み、120 文字
+ * （コードポイント単位）で切る。エディタの選択（`textBetween`）もここを通す。
+ */
+export function selectionTitleFromText(text: string): string {
+  const folded = text.replace(/\s+/g, ' ').trim();
+  return Array.from(folded).slice(0, MAX_SELECTION_TITLE_LENGTH).join('').trim();
 }
