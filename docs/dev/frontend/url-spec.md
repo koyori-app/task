@@ -1,7 +1,7 @@
 ---
 title: URL
 description: フロントエンドの URL と識別子、それを定義する Vike のページファイルの対応
-updated: 2026-12-04
+updated: 2026-12-06
 sidebar:
   order: 1
 ---
@@ -53,6 +53,14 @@ sidebar:
 | `/settings/preferences` | 環境設定 |
 | `/settings/theme` | テーマ（配色の切り替え） |
 | `/settings/experiments` | 実験的機能の設定 |
+
+### 通知（テナント外）
+
+通知は利用者単位で、所属するテナントをまたいで並ぶため、`/{tenant}` の外に置く。
+
+| URL | 説明 |
+|-----|------|
+| `/notifications` | 自分あての通知の一覧と既読の操作（[通知・ウォッチャー](/dev/features/tasks/notifications#通知の画面)） |
 
 ### 管理者画面（テナント外）
 
@@ -119,6 +127,7 @@ sidebar:
 | `/settings/preferences` | `settings/preferences/+Page.vue` |
 | `/settings/theme` | `settings/theme/+Page.vue` |
 | `/settings/experiments` | `settings/experiments/+Page.vue` |
+| `/notifications` | `notifications/+Page.vue` |
 | `/admin/users` | `admin/users/+Page.vue` |
 | `/admin/users/{id}` | `admin/users/@userId/+Page.vue` |
 | `/admin/settings` | `admin/settings/+Page.vue` |
