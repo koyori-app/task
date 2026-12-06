@@ -786,6 +786,12 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   position: relative;
 }
 
+/* 表のセルの選択（CellSelection）。ProseMirror は選択を描かず、このクラスだけを付ける。
+   文字の選択と同じ系統の色にする（墨の配色のアクセントは灰色で、暗い地では見分けられない） */
+.doc-editor__content .selectedCell {
+  background: color-mix(in srgb, Highlight 40%, transparent);
+}
+
 .doc-editor__content a.doc-task-ref {
   cursor: pointer;
 }
