@@ -1145,4 +1145,50 @@ async fn github_issue_sync_suite() {
         app.reset_session_client();
         app.cleanup_user(owner.id).await;
     }
+
+    // Issue の本文の取り込みで説明文が上書きされたら、取り込み前の本文を版から戻せる
+    // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
+    Box::pin(async {
+        use entity::task_description_revisions;
+
+        let owner = app.insert_user(false, false).await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        seed_statuses(&app, tp.project_id).await;
+        insert_integration(&app, tp.project_id, owner.id).await;
+        import_project(
+            &app.state.db,
+            &app.state.http_client,
+            &github,
+            tp.project_id,
+        )
+        .await
+        .expect("import");
+        let task_id = link_for_number(&app, tp.project_id, 1).await.task_id;
+
+        apply_issue_event(
+            &app.state.db,
+            tp.project_id,
+            &serde_json::json!({
+                "action": "edited",
+                "issue": issue_json(1, "ログインできない", Some("書き換えた本文"), "open", T_EVENT),
+            }),
+        )
+        .await
+        .expect("apply edited");
+
+        let revisions = task_description_revisions::Entity::find()
+            .filter(task_description_revisions::Column::TaskId.eq(task_id))
+            .order_by_desc(task_description_revisions::Column::CreatedAt)
+            .all(&app.state.db)
+            .await
+            .expect("query revisions");
+        let bodies: Vec<(&str, Option<Uuid>)> = revisions
+            .iter()
+            .map(|r| (r.body.as_str(), r.editor_id))
+            .collect();
+        assert_eq!(bodies, [("書き換えた本文", None), ("再現手順", None)]);
+
+        app.cleanup_user(owner.id).await;
+    })
+    .await;
 }
