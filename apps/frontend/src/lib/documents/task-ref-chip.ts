@@ -19,7 +19,7 @@ const CHIP_CLASS = 'doc-task-chip';
  * ProseMirror が段落を描き直して引き金が外れ、カードが開かない。カードには本文に重ねた
  * 代わりのリンク（`TaskRefHoverProxy`）を渡す
  */
-const EDITOR_TASK_REF_CLASS = 'doc-task-ref';
+export const EDITOR_TASK_REF_CLASS = 'doc-task-ref';
 const SKIP_NODES = new Set(['codeBlock', 'rawBlock']);
 const SKIP_MARKS = new Set(['code', 'link']);
 

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 
+import { pendingExternal } from '@/composables/useExternalLinkGuard';
 import { toInitialState } from '@/lib/documents/editor/codec';
 import DocumentEditor from '../DocumentEditor.vue';
 
@@ -184,6 +185,36 @@ describe('DocumentEditor', () => {
     expect(columns()).toBe(2);
     button('中央にそろえる').click();
     expect(exposed.getMarkdown().split('\n')[1]).toMatch(/:-+:/);
+  });
+
+  it('リンクの中にカーソルがあると、URL と開くボタンのバブルを出す', async () => {
+    const { wrapper, editor } = mountEditor(docOf('前 [外部のリンク](https://example.com/x) 後\n'));
+    await flushPromises();
+    const menu = () => (wrapper.element as HTMLElement).querySelector('[data-link-menu]');
+
+    editor().commands.setTextSelection(6);
+    await nextFrames();
+    expect(menu()?.textContent).toContain('https://example.com/x');
+    const open = menu()!.querySelector<HTMLButtonElement>('[aria-label="リンクを開く"]')!;
+    expect(open.disabled).toBe(false);
+    open.click();
+    expect(pendingExternal.value?.host).toBe('example.com');
+    pendingExternal.value = null;
+
+    // 範囲を選んでいる間は書式のバブルだけを出す
+    // 選択の変化はバブルへ間を置いて（updateDelay）届く
+    editor().commands.setTextSelection({ from: 5, to: 7 });
+    await vi.waitFor(() => expect(menu()).toBeNull());
+  });
+
+  it('disabled ではリンクのバブルを出さない', async () => {
+    const { wrapper, editor } = mountEditor(docOf('[外部のリンク](https://example.com/x)\n'), {
+      disabled: true,
+    });
+    await flushPromises();
+    editor().commands.setTextSelection(3);
+    await nextFrames();
+    expect(wrapper.find('[data-link-menu]').exists()).toBe(false);
   });
 
   it('disabled では編集できず、ツールバーを出さない', async () => {

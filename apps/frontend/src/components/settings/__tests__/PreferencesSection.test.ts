@@ -266,4 +266,16 @@ describe('PreferencesSection（環境設定の画面）', () => {
     // 何も選ばれていない select は最初の選び肢を出すので、最初は OS の既定であること
     expect(html).toMatch(/<select[^>]*id="setting-emojiFont"[^>]*>(<!--\[-->)?<option value="os">/);
   });
+
+  it('確認せずに開くドメインの件数を出し、すべて消せる', async () => {
+    localStorage.setItem('external-link-trusted-hosts', '["a.example","b.example"]');
+    const { wrapper } = await mountSection();
+    const block = wrapper.get('[data-trusted-hosts]');
+    expect(block.text()).toContain('2 件');
+
+    await block.get('button').trigger('click');
+    expect(block.text()).toContain('0 件');
+    expect(block.get('button').element.disabled).toBe(true);
+    expect(localStorage.getItem('external-link-trusted-hosts')).toBeNull();
+  });
 });

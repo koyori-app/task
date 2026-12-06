@@ -13,6 +13,7 @@ import {
   BetweenVerticalStart,
   Bold,
   Code,
+  ExternalLink,
   GripVertical,
   Heading1,
   Heading2,
@@ -62,6 +63,7 @@ import { COLLAB_FIELD } from '@/lib/documents/editor/codec';
 import { RemotePointers } from '@/lib/documents/editor/collab-pointer';
 import { docToMarkdown, markdownToDoc } from '@/lib/documents/editor/markdown';
 import { createMentionSource } from '@/lib/documents/editor/mention';
+import { LinkOpen } from '@/lib/documents/editor/link-open';
 import { editorExtensions } from '@/lib/documents/editor/node-views';
 import { filterSlashItems, type SlashItem, slashItems } from '@/lib/documents/editor/slash-items';
 import { type OutlineItem, outlineFromDoc } from '@/lib/documents/outline';
@@ -72,7 +74,9 @@ import {
   TaskRefDecorations,
 } from '@/lib/documents/task-ref-chip';
 import { shouldUploadPaste, uploadedFileLink } from '@/lib/paste-upload-extension';
+import { classifyLink } from '@/lib/external-link';
 import { KFM_CONTENT_CLASS } from '@/lib/remark-gfm/content-class';
+import { openLink } from '@/composables/useExternalLinkGuard';
 import UserAvatar from '@/components/UserAvatar.vue';
 import { filterCandidates, type MentionCandidate } from '@/lib/comment-mention';
 import { nameTableOf } from '@/lib/comment-mention-extensions';
@@ -352,6 +356,7 @@ const editor = useEditor({
     SlashCommand,
     MentionSuggestion,
     EmbedPaste.configure({ onChange: onEmbedPaste }),
+    LinkOpen,
   ],
   editorProps: {
     attributes: {
@@ -398,6 +403,10 @@ const showTextMenu = ({ editor: target, from, to }: { editor: Editor; from: numb
   target.isEditable && from !== to && !target.isActive('codeBlock');
 const showTableMenu = ({ editor: target }: { editor: Editor }) =>
   target.isEditable && target.isActive('table');
+const showLinkMenu = ({ editor: target, from, to }: { editor: Editor; from: number; to: number }) =>
+  target.isEditable && from === to && target.isActive('link');
+const linkHref = (target: Editor): string => target.getAttributes('link').href ?? '';
+const canOpenLink = (href: string) => classifyLink(href, location.href) !== null;
 
 function toggleLink() {
   const target = editor.value;
@@ -630,6 +639,27 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
       </Button>
       <Button variant="ghost" label="タスクを作成" @click="emit('create-task')">
         <template #icon><ListPlus class="size-4" /></template>
+      </Button>
+    </BubbleMenu>
+
+    <BubbleMenu
+      v-if="editor"
+      :editor="editor"
+      plugin-key="docLinkMenu"
+      :should-show="showLinkMenu"
+      class="flex items-center gap-0.5 rounded-md border bg-popover p-1 shadow-md"
+      data-link-menu
+    >
+      <span class="max-w-xs truncate px-1 text-xs" :title="linkHref(editor)">
+        {{ linkHref(editor) }}
+      </span>
+      <Button
+        variant="ghost"
+        ariaLabel="リンクを開く"
+        :disabled="!canOpenLink(linkHref(editor))"
+        @click="openLink(linkHref(editor))"
+      >
+        <template #icon><ExternalLink class="size-4" /></template>
       </Button>
     </BubbleMenu>
 

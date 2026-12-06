@@ -455,6 +455,27 @@ describe('DocumentDetail 共同編集', () => {
     expect(confirm).toHaveBeenCalled();
     expect(click.defaultPrevented).toBe(true);
 
+    // 本文の外部リンクと編集中の本文のリンクは新しいタブで開くので、聞かない
+    confirm.mockClear();
+    const body = document.createElement('div');
+    body.innerHTML =
+      '<div class="kfm-content"><a href="https://example.com/">外</a></div>' +
+      '<div contenteditable="true"><a href="/acme">中</a></div>';
+    document.body.append(body);
+    // happy-dom にリンクの移動をさせない（location が変わる）
+    body.addEventListener('click', (event) => event.preventDefault());
+    for (const anchor of body.querySelectorAll('a')) {
+      anchor.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    }
+    expect(confirm).not.toHaveBeenCalled();
+    // 外部リンクでも本文の外なら聞く
+    body.innerHTML = '<a href="https://example.com/">外</a>';
+    body
+      .querySelector('a')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(confirm).toHaveBeenCalledOnce();
+    body.remove();
+
     collab.unsaved = false;
     const clean = new Event('beforeunload', { cancelable: true });
     window.dispatchEvent(clean);
