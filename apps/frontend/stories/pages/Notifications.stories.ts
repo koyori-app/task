@@ -275,6 +275,28 @@ export const LoadMore: Story = {
   },
 };
 
+export const LoadMoreFails: Story = {
+  name: 'もっと見るの失敗は一覧を残す',
+  beforeEach: withMock({ rows: () => Array.from({ length: 31 }, (_, i) => row(i + 1)) }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByText('FE-30 タスク 30');
+    activeMock!.setListStatus(500);
+    await userEvent.click(canvas.getByRole('button', { name: 'もっと見る' }));
+
+    await expect(canvas.findByRole('alert')).resolves.toHaveTextContent(
+      '続きを読み込めませんでした',
+    );
+    await expect(canvas.getAllByTestId('notification-row')).toHaveLength(PAGE_SIZE);
+    await expect(canvas.queryByText('通知の読み込みに失敗しました')).toBeNull();
+
+    activeMock!.setListStatus(200);
+    await userEvent.click(canvas.getByRole('button', { name: 'もう一度読み込む' }));
+    await expect(canvas.findByText('FE-31 タスク 31')).resolves.toBeInTheDocument();
+    await expect(canvas.queryByRole('alert')).toBeNull();
+  },
+};
+
 export const MarkReadFails: Story = {
   name: '既読の失敗',
   beforeEach: withMock({ markStatus: 500 }),

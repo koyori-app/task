@@ -100,7 +100,7 @@ async function onMarkAllRead() {
     </div>
 
     <LoadErrorState
-      v-else-if="notificationsQuery.isError.value"
+      v-else-if="notificationsQuery.isError.value && !notifications.length"
       message="通知の読み込みに失敗しました"
       @retry="notificationsQuery.refetch()"
     />
@@ -159,7 +159,20 @@ async function onMarkAllRead() {
         </li>
       </ul>
 
-      <div v-if="notificationsQuery.hasNextPage.value" class="flex justify-center pt-2">
+      <div
+        v-if="notificationsQuery.isFetchNextPageError.value"
+        class="flex flex-col items-center gap-2 pt-2"
+      >
+        <p role="alert" class="text-destructive text-sm">続きを読み込めませんでした</p>
+        <Button
+          variant="tertiary"
+          label="もう一度読み込む"
+          :disabled="notificationsQuery.isFetchingNextPage.value"
+          @click="notificationsQuery.fetchNextPage()"
+        />
+      </div>
+
+      <div v-else-if="notificationsQuery.hasNextPage.value" class="flex justify-center pt-2">
         <Button
           variant="tertiary"
           :disabled="notificationsQuery.isFetchingNextPage.value"
