@@ -56,7 +56,7 @@ const COLLAB_TIMING = {
   /** 入力が続いても、この間隔で 1 回は flush する */
   flushMax: 10_000,
   /** awareness を送る最短の間隔 */
-  awarenessThrottle: 100,
+  awarenessThrottle: 250,
   /** タブが隠れてから SSE を閉じるまで */
   hiddenClose: 60_000,
   /** 送り直しの間隔の上限（1・2・4…秒） */

@@ -1,7 +1,7 @@
 import { Editor } from '@tiptap/core';
 import { Collaboration } from '@tiptap/extension-collaboration';
 import { absolutePositionToRelativePosition, ySyncPluginKey } from '@tiptap/y-tiptap';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyAwarenessUpdate, Awareness, encodeAwarenessUpdate } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 
@@ -95,6 +95,41 @@ describe('RemotePointers', () => {
     awareness.setLocalStateField(POINTER_FIELD, pointerAt(3));
     editor.view.dispatch(editor.state.tr);
     expect(pointers(host)).toHaveLength(0);
+  });
+
+  it('マウスの位置は間隔を空けて送り、同じ位置なら送り直さない', () => {
+    vi.useFakeTimers();
+    try {
+      const { editor, awareness } = setup();
+      vi.spyOn(editor.view, 'posAtCoords').mockReturnValue({ pos: 3, inside: 2, affinity: 1 });
+      vi.spyOn(editor.view, 'coordsAtPos').mockReturnValue({
+        left: 10,
+        right: 10,
+        top: 20,
+        bottom: 30,
+      });
+      let sent = 0;
+      awareness.on('update', (_: unknown, origin: unknown) => {
+        if (origin === 'local') sent += 1;
+      });
+      const move = (x: number) =>
+        editor.view.dom.dispatchEvent(new MouseEvent('mousemove', { clientX: x, clientY: 25 }));
+
+      // 間隔の中で何度動いても、送るのは 1 回
+      for (let x = 11; x < 20; x += 1) move(x);
+      vi.advanceTimersByTime(300);
+      expect(sent).toBe(1);
+
+      move(19);
+      vi.advanceTimersByTime(300);
+      expect(sent).toBe(1);
+
+      move(30);
+      vi.advanceTimersByTime(300);
+      expect(sent).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('マウスが出たら自分の pointer を null にする', () => {
