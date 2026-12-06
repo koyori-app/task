@@ -37,6 +37,8 @@ import {
   useMeQuery,
 } from '@/lib/api-vue-query';
 import { SCHEMA_VERSION } from '@/lib/documents/editor/schema';
+import { classifyLink } from '@/lib/external-link';
+import { KFM_CONTENT_CLASS } from '@/lib/remark-gfm/content-class';
 import {
   documentFileName,
   documentTitle,
@@ -45,7 +47,7 @@ import {
 } from '@/lib/documents/name';
 import { type OutlineItem, outlineFromElement } from '@/lib/documents/outline';
 import { selectionTitle } from '@/lib/documents/selection';
-import { decorateTaskRefs } from '@/lib/documents/task-ref-chip';
+import { decorateTaskRefs, EDITOR_TASK_REF_CLASS } from '@/lib/documents/task-ref-chip';
 import { formatTaskDate, taskSeqKey } from '@/lib/task-display';
 import { findMarkers, lookup, toPlainText } from '@/lib/comment-mention';
 import { nameTableOf } from '@/lib/comment-mention-extensions';
@@ -284,11 +286,16 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
 
 // クライアント遷移（リンク）は beforeunload を通らないので、捕捉段階でリンクの
 // クリックを止める。shortcut: ブラウザの戻る（popstate）は止めない。必要になったら
-// vike の遷移フックで扱う
+// vike の遷移フックで扱う。編集中の本文のリンク（タスク参照を除く）と本文の外部リンクは
+// 新しいタブで開くので聞かない
 function onLinkClick(event: MouseEvent) {
   if (!hasUnsaved()) return;
-  const anchor = (event.target as Element | null)?.closest?.('a[href]');
-  if (!anchor || window.confirm(LEAVE_CONFIRM)) return;
+  const anchor = (event.target as Element | null)?.closest?.<HTMLElement>('a[href]');
+  if (!anchor) return;
+  if (anchor.isContentEditable && !anchor.classList.contains(EDITOR_TASK_REF_CLASS)) return;
+  const external = classifyLink(anchor.getAttribute('href')!, location.href)?.kind === 'external';
+  if (external && anchor.closest(`.${KFM_CONTENT_CLASS}`)) return;
+  if (window.confirm(LEAVE_CONFIRM)) return;
   event.preventDefault();
   event.stopPropagation();
 }
