@@ -707,6 +707,11 @@ DROP INDEX IF EXISTS "idx-projects-projects_key_tenant_unique";
                     "ALTER TABLE IF EXISTS projects ADD COLUMN IF NOT EXISTS inherit_tenant_members BOOLEAN NOT NULL DEFAULT true",
                 )
                 .await;
+    let _ = db
+        .execute_unprepared(
+            "ALTER TABLE IF EXISTS users ADD COLUMN IF NOT EXISTS developer_mode BOOLEAN NOT NULL DEFAULT false",
+        )
+        .await;
 
     db.get_schema_registry("entity::*")
         .sync(db)
@@ -727,6 +732,8 @@ DROP INDEX IF EXISTS "idx-projects-projects_key_tenant_unique";
     db.execute_unprepared(
         r#"
 ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT false;
+-- sync() は既定値を作らないので、m20261206000000_user_developer_mode と同じ既定値を置く
+ALTER TABLE users ALTER COLUMN developer_mode SET DEFAULT false;
 ALTER TABLE tenants ADD COLUMN IF NOT EXISTS require_2fa BOOLEAN NOT NULL DEFAULT false;
 UPDATE users SET totp_enabled = false WHERE totp_enabled IS NULL;
 ALTER TABLE users ALTER COLUMN totp_enabled SET NOT NULL;
