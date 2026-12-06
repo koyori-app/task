@@ -1,6 +1,14 @@
 import type { Preview } from '@storybook/vue3-vite';
 import { configure } from 'storybook/test';
 import '@/assets/css/tailwind.css';
+import { setRenderTransport } from '@/composables/useRenderedComment';
+
+// コメント・指摘の本文は本番ではサーバの口（/internal/render-description）で描く。Storybook には
+// その口が無いので、同じ描画（render-batch）をブラウザで呼ぶ。fetch のモックを替える story があっても
+// 描画は fetch を通らないので影響を受けない
+setRenderTransport(async (items) =>
+  (await import('../server/middlewares/render-batch')).renderBatch(items),
+);
 
 // VRT 全体の並列描画による負荷に備え、全 story の findBy* / waitFor に適用する。
 // 既定の 1 秒では、個々の story が正常でも応答が間に合わないことがある。

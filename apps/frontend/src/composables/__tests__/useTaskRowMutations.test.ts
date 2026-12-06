@@ -3,6 +3,8 @@ import { defineComponent } from 'vue';
 import { mount, flushPromises } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
+import { coveredBy, resetMutationIds, type MutationCovers } from '@/lib/task-mutation-ids';
+import { isListAffected } from '@/lib/task-list-invalidation';
 import { useTaskRowMutations } from '../useTaskRowMutations';
 import { useTaskActivities } from '../useTaskActivities';
 import { useTaskComments } from '../useTaskComments';
@@ -26,21 +28,27 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
     rejectAssigneeId: string | null;
     /** 書き込みを 409 でこの message で拒む */
     conflictMessage: string | null;
+    /** PUT（行の 1 項目の更新）が返すタスク */
+    putResponse: unknown;
   } = {
     holdPost: false,
     held: [],
     rejectPost: false,
     rejectAssigneeId: null,
     conflictMessage: null,
+    putResponse: null,
   };
 
-  const requestLog: { method: string; url: string; body?: unknown }[] = [];
+  type Entry = { method: string; url: string; body?: unknown; mutationId?: string };
+  const requestLog: Entry[] = [];
 
   const fetchMock = async (input: Request) => {
     const url = input.url;
     const method = input.method.toUpperCase();
-    const entry: { method: string; url: string; body?: unknown } = { method, url };
-    if (method === 'POST') entry.body = await input.clone().json();
+    const entry: Entry = { method, url };
+    const mutationId = input.headers.get('X-Task-Mutation-Id');
+    if (mutationId) entry.mutationId = mutationId;
+    if (method === 'POST' || method === 'PUT') entry.body = await input.clone().json();
     requestLog.push(entry);
 
     if (method === 'GET') {
@@ -60,6 +68,7 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
       return jsonResponse({ message: 'boom' }, 409);
     }
 
+    if (method === 'PUT' && control.putResponse) return jsonResponse(control.putResponse);
     if (url.endsWith('/comments')) {
       return jsonResponse({ id: 'c-new' }, 201);
     }
@@ -124,7 +133,9 @@ describe('useTaskRowMutations', () => {
     control.rejectPost = false;
     control.rejectAssigneeId = null;
     control.conflictMessage = null;
+    control.putResponse = null;
     requestLog.length = 0;
+    resetMutationIds();
   });
 
   it('コメント追加の失敗を行のエラーとして残し、false を返す', async () => {
@@ -374,5 +385,186 @@ describe('useTaskRowMutations', () => {
     await expect(mutations.createTask({ title: 'X', statusId: 'status-a' })).resolves.toBe(false);
     expect(mutations.createErrors.value['status-a']).toBe('タスクを作成できませんでした');
     expect(mutations.createErrors.value['status-b']).toBeUndefined();
+  });
+  describe('行の更新で取り直す一覧を絞る', () => {
+    const LIST = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks';
+    const key = (query: Record<string, unknown>, projectId = 'project-1') => [
+      'get',
+      LIST,
+      { params: { path: { tenant_id: 'tenant-1', project_id: projectId }, query } },
+    ];
+    /** 一覧の各キーを表示中にし、取得の回数を数える。`hold` のキーは応答を保留する */
+    function mountLists(keys: Record<string, unknown[]>, hold: string[] = []) {
+      const calls: Record<string, number> = {};
+      const held: (() => void)[] = [];
+      const Lists = defineComponent({
+        setup() {
+          for (const [name, queryKey] of Object.entries(keys)) {
+            calls[name] = 0;
+            useQuery({
+              queryKey,
+              queryFn: () => {
+                calls[name] += 1;
+                const data = queryClient.getQueryData(queryKey) ?? { tasks: [], total: 0 };
+                if (calls[name] > 1 && hold.includes(name)) {
+                  return new Promise((resolve) => held.push(() => resolve(data)));
+                }
+                return data;
+              },
+            });
+          }
+          return () => null;
+        },
+      });
+      mount(Lists, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
+      return { calls, held };
+    }
+    const lists = {
+      groupA: key({ status_id: 'status-a', q: 'priority:high' }),
+      groupB: key({ status_id: 'status-b' }),
+      groupC: key({ status_id: 'status-c' }),
+      otherProject: key({ status_id: 'status-a' }, 'project-2'),
+      hiddenBlocked: key({ limit: 1, q: 'is:blocked' }),
+      parentP: [...key({ parent_task_id: 'parent-p', status_id: 'status-c' }), 'subtasks'],
+      parentQ: [...key({ parent_task_id: 'parent-q' }), 'subtasks'],
+    };
+    const task = {
+      id: 'task-1',
+      status_id: 'status-a',
+      parent_task_id: 'parent-p',
+      priority: 'Low',
+      labels: [],
+      assignees: [],
+      blockers: [],
+      blocking_count: 0,
+    } as never;
+    const refetched = (calls: Record<string, number>) =>
+      Object.keys(calls).filter((name) => calls[name] > 1);
+
+    it('ステータスの変わらない更新は、その行の親とステータスの指定を満たす一覧だけを取り直す', async () => {
+      const { calls } = mountLists(lists);
+      mountHost();
+      await flushPromises();
+
+      // groupA は priority:high の条件付き。キャッシュに行が無くても、条件へ入りうるので取り直す
+      await mutations.setPriority(task, 'High');
+      await flushPromises();
+
+      // parentP は同じ親でもステータスの指定（status-c）が合わないので外す
+      expect(refetched(calls)).toEqual(['groupA', 'hiddenBlocked']);
+    });
+
+    it('ステータスの変更は、ブロック関係が見えなくても相手の行が変わりうるので一覧を全部取り直す', async () => {
+      const { calls } = mountLists(lists);
+      mountHost();
+      await flushPromises();
+
+      // 完了した行は blockers・blocking_count が空でも、再開すると依存の相手が待ちに戻る
+      await mutations.setStatus(task, 'status-b');
+      await flushPromises();
+
+      expect(refetched(calls)).toEqual(
+        Object.keys(lists).filter((name) => name !== 'otherProject'),
+      );
+    });
+
+    it('取り直しを待たずに行を戻し、応答で置き換えた行から次の編集を組み立てる', async () => {
+      const row = { ...(task as object), labels: [] as { id: string }[] };
+      queryClient.setQueryData(lists.groupA, { tasks: [row], total: 1 });
+      const { held } = mountLists({ groupA: lists.groupA }, ['groupA']);
+      mountHost();
+      await flushPromises();
+      control.putResponse = { ...row, labels: [{ id: 'label-1' }] };
+
+      await mutations.toggleLabel(row as never, 'label-1', true);
+      await flushPromises();
+
+      // 一覧の取り直しは保留中のまま、行は応答の中身になり操作できる
+      expect(held).toHaveLength(1);
+      expect(mutations.pending.value['task-1']).toBeUndefined();
+      const cached = queryClient.getQueryData<{ tasks: { labels: { id: string }[] }[] }>(
+        lists.groupA,
+      )!.tasks[0];
+      expect(cached.labels.map((label) => label.id)).toEqual(['label-1']);
+
+      control.putResponse = { ...row, labels: [{ id: 'label-1' }, { id: 'label-2' }] };
+      await mutations.toggleLabel(cached as never, 'label-2', true);
+      const puts = requestLog.filter((entry) => entry.method === 'PUT');
+      expect(puts.map((entry) => entry.body)).toEqual([
+        { label_ids: ['label-1'] },
+        { label_ids: ['label-1', 'label-2'] },
+      ]);
+      for (const release of held) release();
+    });
+
+    it('送信を始めた時点のプロジェクトへ送り、その一覧を取り直す', () => {
+      const scope = { tenantId: 'tenant-1', projectId: 'project-1' };
+      const row = (statusId: string, parentId: string | null) =>
+        ({ kind: 'row', statusId, parentId }) as const;
+      expect(isListAffected(lists.groupA, scope, row('status-a', null))).toBe(true);
+      expect(isListAffected(lists.otherProject, scope, row('status-a', null))).toBe(false);
+      expect(isListAffected(lists.otherProject, scope, { kind: 'project' })).toBe(false);
+      expect(isListAffected(lists.parentQ, scope, row('status-c', 'parent-p'))).toBe(false);
+      expect(isListAffected(lists.parentP, scope, row('status-c', 'parent-p'))).toBe(true);
+      // 形の分からないキーは取り直す側に倒す
+      expect(isListAffected(['get', LIST], scope, row('status-a', null))).toBe(true);
+    });
+  });
+
+  describe('変更の ID（SSE の合図との照合）', () => {
+    const LIST = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks';
+    const path = { tenant_id: 'tenant-1', project_id: 'project-1' };
+    const groupKey = (status: string) => [
+      'get',
+      LIST,
+      { params: { path, query: { status_id: status } } },
+    ];
+    const task = {
+      id: 'task-1',
+      status_id: 'status-a',
+      parent_task_id: null,
+      assignees: [],
+      labels: [],
+    } as never;
+    const writes = () => requestLog.filter((entry) => entry.method !== 'GET');
+
+    it('要求ごとに別の ID を付け、成功したら一覧と行の更新で取り直すキーを覆い、コメントは覆わない', async () => {
+      mountHost();
+      await mutations.setPriority(task, 'High');
+      const first = mutations.toggleAssignee(task, 'user-1', true);
+      void mutations.toggleAssignee(
+        { ...(task as object), assignees: [] } as never,
+        'user-2',
+        true,
+      );
+      await first;
+
+      const ids = writes().map((entry) => entry.mutationId);
+      expect(ids).toHaveLength(3);
+      expect(new Set(ids).size).toBe(3);
+      for (const id of ids) {
+        const covers = coveredBy(id, 'project-1') as MutationCovers;
+        expect(covers).toBeTypeOf('function');
+        expect(covers(groupKey('status-a'))).toBe(true);
+        expect(
+          covers(['get', `${LIST}/{id}`, { params: { path: { ...path, id: 'task-1' } } }]),
+        ).toBe(true);
+        // 行が出入りしない一覧は自分の変更では変わらないので飛ばし、コメントは合図を受けて取り直す
+        expect(covers(groupKey('status-z'))).toBe(true);
+        expect(covers(['get', `${LIST}/{id}/comments`, {}])).toBe(false);
+      }
+      expect(coveredBy(ids[0], 'project-2')).toBeNull();
+    });
+
+    it('失敗した要求の ID は覆わない（合図で全部取り直す）', async () => {
+      mountHost();
+      control.rejectPost = true;
+
+      await mutations.setPriority(task, 'High');
+
+      const [put] = writes();
+      expect(put.mutationId).toBeDefined();
+      expect(coveredBy(put.mutationId, 'project-1')).toBeNull();
+    });
   });
 });

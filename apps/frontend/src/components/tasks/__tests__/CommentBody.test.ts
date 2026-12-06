@@ -1,10 +1,12 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { config, enableAutoUnmount, mount } from '@vue/test-utils';
 import { createPinia } from 'pinia';
 
 import CommentBody from '../CommentBody.vue';
 import type { MentionTable } from '@/lib/comment-mention';
+import { stubRenderServer } from '@/composables/__tests__/render-server-stub';
+import { resetRenderedComments } from '@/composables/useRenderedComment';
 
 enableAutoUnmount(afterEach);
 
@@ -19,6 +21,13 @@ beforeAll(async () => {
   };
   await import('@/lib/markup-renderer');
 }, 30_000);
+
+// 描画はサーバと同じ描画で答える
+beforeEach(() => {
+  resetRenderedComments();
+  stubRenderServer();
+});
+afterEach(() => vi.unstubAllGlobals());
 
 async function waitForKfm(wrapper: ReturnType<typeof mount>) {
   await vi.waitFor(() => expect(wrapper.find('.kfm-content').exists()).toBe(true), {
@@ -202,7 +211,6 @@ describe('CommentBody', () => {
 });
 
 describe('CommentBody のタスク参照カード', () => {
-  afterEach(() => vi.unstubAllGlobals());
   it('コメントの KEY-N をリンクにする', async () => {
     const wrapper = mount(CommentBody, {
       props: { body: 'TASK-58 を見て', commentId: 'task-ref', mentionTenant: 'acme' },
@@ -219,8 +227,9 @@ describe('CommentBody のタスク参照カード', () => {
     ['TASK-58', 'acme', undefined, 1, 0],
     [`TASK-58 <@${ME}>`, 'acme', ME, 1, 2],
   ] as const)('本文 %s のリンクとカード', async (body, mentionTenant, tenantId, links, cards) => {
-    const fetch = vi.fn();
-    vi.stubGlobal('fetch', fetch);
+    // 描画の口のほかには問い合わせない（カードは開くまで取りに行かない）
+    const other = vi.fn(async () => new Response(null, { status: 500 }));
+    stubRenderServer(other);
     const wrapper = mount(CommentBody, {
       props: { body, commentId: 'boundary', mentionTenant, tenantId, mentions },
       attachTo: document.body,
@@ -228,6 +237,6 @@ describe('CommentBody のタスク参照カード', () => {
     await waitForKfm(wrapper);
     await vi.waitFor(() => expect(wrapper.findAll('a.kfm-task-ref')).toHaveLength(links));
     await vi.waitFor(() => expect(wrapper.findAll('[role="dialog"]')).toHaveLength(cards));
-    expect(fetch).not.toHaveBeenCalled();
+    expect(other).not.toHaveBeenCalled();
   });
 });

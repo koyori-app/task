@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { LazyCreateTaskDialog, preloadLazyComponents } from '@/components/lazy-components';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import type { Editor } from '@tiptap/core';
@@ -198,6 +199,9 @@ async function synced(patch: Partial<CollabSnapshot> = {}) {
 
 const editorOf = (wrapper: ReturnType<typeof mountDetail>) =>
   (wrapper.get('[data-document-editor]').element as unknown as { editor: Editor }).editor;
+
+// 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
+beforeAll(() => preloadLazyComponents(LazyCreateTaskDialog));
 
 describe('DocumentDetail 読み込みの失敗', () => {
   function failMeta(status: number) {
@@ -602,6 +606,11 @@ describe('DocumentDetail 通信の失敗', () => {
     failRequest('POST', '/tasks/task-9/attachments');
     const wrapper = mountDetail();
     await flushPromises();
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'タスクを作成')!
+      .trigger('click');
+    await flushPromises();
 
     wrapper
       .findComponent({ name: 'CreateTaskDialog' })
@@ -690,8 +699,11 @@ describe('DocumentDetail のタスク作成', () => {
 describe('DocumentDetail の T ショートカット', () => {
   const pressT = () =>
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', cancelable: true }));
-  const createOpen = (wrapper: ReturnType<typeof mountDetail>) =>
-    wrapper.getComponent({ name: 'CreateTaskDialog' }).props('open');
+  // 作成ダイアログは初めて開くまで mount しない（まだ無ければ閉じている）
+  const createOpen = (wrapper: ReturnType<typeof mountDetail>) => {
+    const dialog = wrapper.findComponent({ name: 'CreateTaskDialog' });
+    return dialog.exists() && dialog.props('open');
+  };
 
   it('閲覧中は T で作成ダイアログを開く', async () => {
     const wrapper = mountDetail();

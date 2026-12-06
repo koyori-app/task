@@ -24,6 +24,7 @@ const {
 }));
 
 vi.mock('@/lib/api-vue-query', () => ({
+  ASSIGNABLE_USERS_PATH: '/v1/tenants/{tenant_id}/projects/{project_id}/assignable-users',
   apiClient: {
     useQuery: (_method: string, path: string) => ({
       data: path.endsWith('/invitations') ? invitationsData : membersData,

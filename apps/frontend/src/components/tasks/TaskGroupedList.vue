@@ -1,5 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch, type Ref } from 'vue';
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+  type Ref,
+} from 'vue';
 import { getActivePinia } from 'pinia';
 import {
   handleNodePointerdown,
@@ -315,6 +324,106 @@ function setBranchEmpty(statusId: string, task: TaskResponse, empty: boolean) {
   emptyBranchIds.value = { ...emptyBranchIds.value, [key]: true };
 }
 
+// ---- 暗黙の枝は、親行が画面（の近く）に入ってから mount する ----
+// 自動展開を有効にすると親行ごとに子の取得が走る（100 行なら 100 本）。行がスクロール領域の
+// 200px 手前まで来たものから取る。利用者が矢印で開いた枝は待たずに mount する。
+// IntersectionObserver が無い環境（SSR を含む）では、mount の後に全部の枝を出す（従来どおり）
+const listRoot = ref<HTMLElement | null>(null);
+const isMounted = ref(false);
+/** 画面に入ったことのある行（キーは branchKey）。一度入れば、スクロールで外れても枝は残す */
+const seenRows = ref<Record<string, boolean>>({});
+/** 見張っている行の要素 → キー。行の差し替えで外れた要素の通知は、ここに無いので捨てる */
+const rowKeyOf = new Map<Element, string>();
+const rowElementOf = new Map<string, Element>();
+let rowObserver: IntersectionObserver | null = null;
+
+/** 一番近いスクロール領域。無ければ viewport */
+function scrollParentOf(el: HTMLElement | null): HTMLElement | null {
+  for (let node = el?.parentElement ?? null; node; node = node.parentElement) {
+    const { overflowY } = getComputedStyle(node);
+    if (overflowY === 'auto' || overflowY === 'scroll') return node;
+  }
+  return null;
+}
+
+function forgetRow(key: string) {
+  const el = rowElementOf.get(key);
+  if (!el) return;
+  rowElementOf.delete(key);
+  rowKeyOf.delete(el);
+  rowObserver?.unobserve(el);
+}
+
+/** 行の function ref。描き直しのたびに古い ref が null で、新しい ref が要素で呼ばれる */
+function observeRow(statusId: string, task: TaskResponse, target: unknown) {
+  const key = branchKey(statusId, task);
+  const el = (target as { $el?: unknown } | null)?.$el;
+  if (!(el instanceof Element)) {
+    forgetRow(key);
+    return;
+  }
+  if (seenRows.value[key] || rowElementOf.get(key) === el) return;
+  forgetRow(key);
+  rowElementOf.set(key, el);
+  rowKeyOf.set(el, key);
+  rowObserver?.observe(el);
+}
+
+onMounted(() => {
+  isMounted.value = true;
+  if (typeof IntersectionObserver === 'undefined') return;
+  rowObserver = new IntersectionObserver(
+    (entries) => {
+      const keys = entries
+        .filter((entry) => entry.isIntersecting)
+        .map((entry) => rowKeyOf.get(entry.target))
+        .filter((key): key is string => !!key);
+      if (!keys.length) return;
+      const next = { ...seenRows.value };
+      for (const key of keys) {
+        next[key] = true;
+        forgetRow(key);
+      }
+      seenRows.value = next;
+    },
+    { root: scrollParentOf(listRoot.value), rootMargin: '200px 0px' },
+  );
+  for (const el of rowKeyOf.keys()) rowObserver.observe(el);
+});
+onBeforeUnmount(() => rowObserver?.disconnect());
+
+/**
+ * 枝を mount するか。閉じたグループの中では mount しない（開閉のアニメーションは外側の枠が持つ）。
+ * 明示的に開いた枝はすぐ、暗黙の枝は行が画面に入ってから
+ */
+function shouldMountBranch(statusId: string, task: TaskResponse): boolean {
+  if (!isBranchOpen(task) || collapsed.value[statusId]) return false;
+  if (!isImplicitBranch(task)) return true;
+  if (!rowObserver) return isMounted.value;
+  return !!seenRows.value[branchKey(statusId, task)];
+}
+
+// プロジェクトが変わったら、行の記録と子の有無を捨てる
+watch(
+  () => [props.tenantId, props.projectId],
+  () => {
+    seenRows.value = {};
+    emptyBranchIds.value = {};
+  },
+);
+// 一覧から消えた行の記録を捨てる（残った行は描き直しても見張り直さない）
+watch(
+  () => props.groups,
+  (groups) => {
+    const live = new Set(
+      groups.flatMap((g) => g.tasks.map((task) => branchKey(g.status.id, task))),
+    );
+    const kept = Object.keys(seenRows.value).filter((key) => live.has(key));
+    if (kept.length === Object.keys(seenRows.value).length) return;
+    seenRows.value = Object.fromEntries(kept.map((key) => [key, true]));
+  },
+);
+
 // 設定を切り替えたら、利用者が個別に変えた行も含めて全行を設定に従わせる。
 // 子の有無（emptyBranchIds）は枝が再マウントされず通知し直さないので残す。
 // 枝が消えるとき（閉じる・行の移動）は枝が false を返して自分のキーの記録だけを消す
@@ -490,7 +599,7 @@ async function commitAdding(statusId: string) {
 </script>
 
 <template>
-  <div class="@container flex flex-col">
+  <div ref="listRoot" class="@container flex flex-col">
     <!-- 行の 2 段と列の切り替えは、この根の幅で決める（task-grouped-columns.ts） -->
     <!-- 群どうしの余白も落とし先に含めるので、gap ではなく群の padding で空ける -->
     <section
@@ -577,6 +686,7 @@ async function commitAdding(statusId: string) {
             <div :ref="(el) => registerDndGroup(group.status.id, el)">
               <template v-for="task in dndTasksOf(group)" :key="task.id">
                 <TaskGroupedRow
+                  :ref="(el) => observeRow(group.status.id, task, el)"
                   data-dnd-task
                   :project-key="projectKey"
                   :task="task"
@@ -606,7 +716,7 @@ async function commitAdding(statusId: string) {
                   :on-comment="(body: string) => onComment(task, body)"
                 />
                 <TaskSubtaskBranch
-                  v-if="!flat && isBranchOpen(task)"
+                  v-if="!flat && shouldMountBranch(group.status.id, task)"
                   :project-key="projectKey"
                   :parent-task="task"
                   :filters="{

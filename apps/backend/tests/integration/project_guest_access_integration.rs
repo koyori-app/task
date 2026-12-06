@@ -1,7 +1,7 @@
 use crate::common::{TestApp, TestUser, insert_passkey};
 use axum::http::StatusCode;
 use entity::{projects, scopes::Scope};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -609,6 +609,148 @@ async fn guest_cannot_disable_totp_under_require_2fa() {
     );
 
     app.cleanup_user(guest2.id).await;
+    app.cleanup_user(s.guest.id).await;
+    app.cleanup_user(s.stranger.id).await;
+    app.cleanup_user(s.owner.id).await;
+}
+
+/// TASK-642: 認証後のプロジェクト認可は所属と 2FA を 1 往復で取り、users を読み直さない。
+///
+/// require_2fa テナントの TOTP 済みメンバーが PAT でプロジェクトの API を叩く。
+/// 修正前は users を 3 回（認証・BOT 判定・TOTP 判定）、tenants と projects を
+/// SeaORM の find で別々に読んでいた — 赤。
+#[tokio::test]
+async fn project_authz_reads_membership_in_one_round_trip() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let member = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+
+    app.reset_session_client();
+    app.login_session(&owner.email, &owner.password).await;
+    let added = app
+        .post_json_with_session(
+            &format!("/v1/tenants/{}/members", tp.tenant_id),
+            serde_json::json!({ "user_id": member.id, "role": "Member" }),
+        )
+        .await;
+    assert_eq!(added.status(), StatusCode::CREATED);
+    app.reset_session_client();
+    app.enable_2fa(&member).await;
+    let tenant = entity::tenants::Entity::find_by_id(tp.tenant_id)
+        .one(&app.state.db)
+        .await
+        .expect("tenant query")
+        .expect("tenant");
+    let mut active: entity::tenants::ActiveModel = tenant.into();
+    active.require_2fa = Set(true);
+    active
+        .update(&app.state.db)
+        .await
+        .expect("enable require_2fa");
+
+    let token = app
+        .insert_pat(member.id, tp.tenant_id, vec![Scope::ReadTask], None)
+        .await;
+    let path = format!(
+        "/v1/tenants/{}/projects/{}/labels",
+        tp.tenant_id, tp.project_id
+    );
+    app.clear_sql_log();
+    let res = app.get_with_bearer(&path, &token).await;
+    assert_eq!(res.status(), StatusCode::OK, "TOTP 済みメンバーは通る");
+    let sql = app.sql_since_clear();
+    let users_reads = sql.iter().filter(|s| s.contains(r#"FROM "users""#)).count();
+    assert_eq!(users_reads, 1, "users は認証の 1 回だけ: {sql:#?}");
+    assert!(
+        !sql.iter()
+            .any(|s| s.contains(r#"FROM "tenants""#) || s.contains(r#"FROM "projects""#)),
+        "tenants / projects を個別に読まない: {sql:#?}"
+    );
+    assert_eq!(
+        sql.iter()
+            .filter(|s| s.contains("LEFT JOIN projects p"))
+            .count(),
+        1,
+        "所属と 2FA は 1 往復: {sql:#?}"
+    );
+
+    app.cleanup_user(member.id).await;
+    app.cleanup_user(owner.id).await;
+}
+
+/// TASK-642: 1 本にまとめた所属判定でも、403 と 404 の境界は従来どおり。
+/// 別テナントのプロジェクトの明示客分は 404、無関係者は 403（tenant-membership-missing）、
+/// 存在しないプロジェクトは、メンバーには 404・無関係者には 403。
+#[tokio::test]
+async fn combined_authz_keeps_403_404_boundaries() {
+    let mut app = TestApp::new().await;
+    let s = setup_guest(&mut app).await;
+    let other_tenant = app.insert_tenant_project(s.owner.id).await;
+    let missing = Uuid::new_v4();
+
+    let guest_token = app
+        .insert_pat(
+            s.guest.id,
+            other_tenant.tenant_id,
+            vec![Scope::ReadTask],
+            None,
+        )
+        .await;
+    let stranger_token = app
+        .insert_pat(
+            s.stranger.id,
+            other_tenant.tenant_id,
+            vec![Scope::ReadTask],
+            None,
+        )
+        .await;
+    let owner_token = app
+        .insert_pat(
+            s.owner.id,
+            other_tenant.tenant_id,
+            vec![Scope::ReadTask],
+            None,
+        )
+        .await;
+    // 要求のテナントは other_tenant、プロジェクトは guest が明示客分の別テナントのもの
+    let cross = format!(
+        "/v1/tenants/{}/projects/{}/labels",
+        other_tenant.tenant_id, s.own_project_id
+    );
+    let missing_path = format!(
+        "/v1/tenants/{}/projects/{missing}/labels",
+        other_tenant.tenant_id
+    );
+    assert_eq!(
+        app.get_with_bearer(&cross, &guest_token).await.status(),
+        StatusCode::NOT_FOUND,
+        "別テナントの明示客分は 404"
+    );
+    let res = app.get_with_bearer(&cross, &stranger_token).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "無関係者は 403");
+    let body: Value = res.json().await.expect("json");
+    assert_eq!(body["message"], "tenant-membership-missing");
+    assert_eq!(
+        app.get_with_bearer(&missing_path, &stranger_token)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN,
+        "無関係者には存在しないプロジェクトも 403"
+    );
+    assert_eq!(
+        app.get_with_bearer(&cross, &owner_token).await.status(),
+        StatusCode::NOT_FOUND,
+        "オーナーでもテナント外のプロジェクトは 404"
+    );
+    assert_eq!(
+        app.get_with_bearer(&missing_path, &owner_token)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND,
+        "オーナーには存在しないプロジェクトは 404"
+    );
+
     app.cleanup_user(s.guest.id).await;
     app.cleanup_user(s.stranger.id).await;
     app.cleanup_user(s.owner.id).await;

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent, nextTick, ref, type Ref } from 'vue';
-import { mount } from '@vue/test-utils';
+import { flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
@@ -8,6 +8,7 @@ import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 import { TASK_SEARCH_PATH } from '@/lib/api-vue-query';
 import { SCHEDULE_PATH, SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
+import { resetMutationIds, trackMutation } from '@/lib/task-mutation-ids';
 import { useProjectEvents } from '../useProjectEvents';
 
 class MockEventSource {
@@ -16,7 +17,7 @@ class MockEventSource {
 
   readyState = 1;
   close = vi.fn();
-  private listeners = new Map<string, Array<() => void>>();
+  private listeners = new Map<string, Array<(event?: { data: string }) => void>>();
 
   constructor(
     readonly url: string,
@@ -25,12 +26,13 @@ class MockEventSource {
     MockEventSource.instances.push(this);
   }
 
-  addEventListener(type: string, listener: () => void) {
+  addEventListener(type: string, listener: (event?: { data: string }) => void) {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
   }
 
-  emit(type: string) {
-    for (const listener of this.listeners.get(type) ?? []) listener();
+  emit(type: string, data?: unknown) {
+    const event = data === undefined ? undefined : { data: JSON.stringify(data) };
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
   }
 }
 
@@ -41,9 +43,33 @@ function latestSource() {
   return MockEventSource.instances.at(-1)!;
 }
 
+const LIST = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks';
+const GET_TASK = `${LIST}/{id}`;
+const path = { tenant_id: TENANT, project_id: PROJECT };
+const KEYS = {
+  list: ['get', LIST, { params: { path } }],
+  task: ['get', GET_TASK, { params: { path: { ...path, id: 'task-1' } } }],
+  otherProject: ['get', LIST, { params: { path: { ...path, project_id: 'project-2' } } }],
+  otherTenant: ['get', LIST, { params: { path: { ...path, tenant_id: 'tenant-2' } } }],
+  // テナント横断の予定。プロジェクトで絞っていないものと、絞った中にこのプロジェクトがあるもの
+  schedule: ['get', SCHEDULE_PATH, { params: { path: { tenant_id: TENANT } } }],
+  scheduleOfProject: [
+    'get',
+    SCHEDULE_PATH,
+    { params: { path: { tenant_id: TENANT }, query: { project_id: [PROJECT, 'project-2'] } } },
+  ],
+  scheduleOfOther: [
+    'get',
+    SCHEDULE_PATH,
+    { params: { path: { tenant_id: TENANT }, query: { project_id: 'project-2' } } },
+  ],
+} as const;
+type KeyName = keyof typeof KEYS;
+const IN_SCOPE: KeyName[] = ['list', 'task', 'schedule', 'scheduleOfProject'];
+
 function mountComposable(projectId: Ref<ProjectUuid | null> = ref(PROJECT)) {
   const queryClient = new QueryClient();
-  const invalidate = vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue();
+  const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
   const wrapper = mount(
     defineComponent({
       setup() {
@@ -55,12 +81,28 @@ function mountComposable(projectId: Ref<ProjectUuid | null> = ref(PROJECT)) {
   );
   const invalidatedPaths = () =>
     invalidate.mock.calls.map(([filters]) => (filters as { queryKey: unknown[] }).queryKey[1]);
-  return { wrapper, invalidate, invalidatedPaths };
+  /** キャッシュに入れる（いまの時刻で取ったことにする） */
+  const seed = (...names: KeyName[]) => {
+    for (const name of names) queryClient.setQueryData([...KEYS[name]], { tasks: [] });
+  };
+  const seedAll = () => seed(...(Object.keys(KEYS) as KeyName[]));
+  /** 取り直しの印が付いたキー */
+  const invalidated = () =>
+    (Object.keys(KEYS) as KeyName[]).filter(
+      (name) => queryClient.getQueryState([...KEYS[name]])?.isInvalidated,
+    );
+  /** 印を消す（同じデータを取り直したことにする） */
+  const refetched = () => {
+    vi.advanceTimersByTime(1);
+    seedAll();
+  };
+  return { wrapper, invalidate, invalidatedPaths, seed, seedAll, invalidated, refetched };
 }
 
 describe('useProjectEvents', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    resetMutationIds();
     MockEventSource.instances = [];
     vi.stubGlobal('EventSource', MockEventSource);
   });
@@ -138,20 +180,210 @@ describe('useProjectEvents', () => {
     expect(invalidate).toHaveBeenCalledTimes(callsPerInvalidation * 2);
   });
 
-  it('open のたびに無効化する（初回も）', () => {
-    const { invalidate } = mountComposable();
+  it('他の人の合図では、このテナント・プロジェクトのキーだけを取り直す', () => {
+    const { seedAll, invalidated } = mountComposable();
+    seedAll();
 
-    latestSource().emit('open');
+    latestSource().emit('tasks', { kind: 'tasks_changed' });
     vi.advanceTimersByTime(300);
-    const callsPerInvalidation = invalidate.mock.calls.length;
-    expect(callsPerInvalidation).toBeGreaterThan(0);
 
-    latestSource().emit('error');
-    expect(invalidate).toHaveBeenCalledTimes(callsPerInvalidation);
+    expect(invalidated()).toEqual(IN_SCOPE);
+  });
 
-    latestSource().emit('open');
+  it.each([
+    ['旧い payload', undefined],
+    ['壊れた payload', 'not-json'],
+    ['別のタブの ID', { kind: 'tasks_changed', mutation_id: 'other-tab' }],
+  ])('%s は他の人の合図として扱う', (_label, data) => {
+    const { seedAll, invalidated } = mountComposable();
+    seedAll();
+
+    latestSource().emit('tasks', data);
     vi.advanceTimersByTime(300);
-    expect(invalidate).toHaveBeenCalledTimes(callsPerInvalidation * 2);
+
+    expect(invalidated()).toEqual(IN_SCOPE);
+  });
+
+  describe('open', () => {
+    it('最初の open では、接続中に取ったキャッシュも含めて全部取り直す', () => {
+      const queryClient = new QueryClient();
+      queryClient.setQueryData([...KEYS.list], { tasks: [] });
+      vi.advanceTimersByTime(10);
+      mount(
+        defineComponent({
+          setup() {
+            useProjectEvents(TENANT, PROJECT);
+            return () => null;
+          },
+        }),
+        { global: { plugins: [[VueQueryPlugin, { queryClient }]] } },
+      );
+      // 接続を始めた後、購読の成立より前に取り終えた（その後の他の人の変更を持たない）キャッシュ
+      vi.advanceTimersByTime(10);
+      queryClient.setQueryData([...KEYS.task], { tasks: [] });
+
+      latestSource().emit('open');
+      vi.advanceTimersByTime(300);
+
+      expect(queryClient.getQueryState([...KEYS.list])?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState([...KEYS.task])?.isInvalidated).toBe(true);
+    });
+
+    it('ブラウザの再接続の open では、新しいキャッシュも全部取り直す', () => {
+      const { invalidated, refetched } = mountComposable();
+      latestSource().emit('open');
+      vi.advanceTimersByTime(300);
+      refetched();
+
+      latestSource().emit('error');
+      latestSource().emit('open');
+      vi.advanceTimersByTime(300);
+
+      expect(invalidated()).toEqual(IN_SCOPE);
+    });
+
+    it('閉じたあとの開き直し（30 秒後）の open も再接続として全部取り直す', () => {
+      const { invalidated, refetched } = mountComposable();
+      const first = latestSource();
+      first.emit('open');
+      vi.advanceTimersByTime(300);
+      refetched();
+
+      first.readyState = MockEventSource.CLOSED;
+      first.emit('error');
+      vi.advanceTimersByTime(30_000);
+      expect(MockEventSource.instances).toHaveLength(2);
+      latestSource().emit('open');
+      vi.advanceTimersByTime(300);
+
+      expect(invalidated()).toEqual(IN_SCOPE);
+    });
+
+    it('プロジェクトを変えたら、新しいプロジェクトのキーを取り直す', async () => {
+      const projectId = ref<ProjectUuid | null>(PROJECT);
+      const { seed, invalidated } = mountComposable(projectId);
+      latestSource().emit('open');
+      vi.advanceTimersByTime(300);
+
+      projectId.value = 'project-2' as ProjectUuid;
+      await nextTick();
+      vi.advanceTimersByTime(1);
+      seed('list', 'otherProject');
+      latestSource().emit('open');
+      vi.advanceTimersByTime(300);
+
+      expect(invalidated()).toEqual(['otherProject']);
+    });
+  });
+
+  describe('自分の変更の合図', () => {
+    // 自分の取り直しが一覧だけを覆う変更
+    const coversList = (key: readonly unknown[]) => key[1] === LIST;
+
+    function sendMutation(projectId: string = PROJECT) {
+      const mutation = trackMutation(projectId, coversList);
+      const id = mutation.next()['X-Task-Mutation-Id'];
+      return { mutation, id };
+    }
+
+    it('応答の後に届いた合図は、自分が取り直したキーを飛ばす', () => {
+      const { seedAll, invalidated } = mountComposable();
+      seedAll();
+      const { mutation, id } = sendMutation();
+      mutation.done();
+
+      latestSource().emit('tasks', { kind: 'tasks_changed', mutation_id: id });
+      vi.advanceTimersByTime(300);
+
+      expect(invalidated()).toEqual(['task', 'schedule', 'scheduleOfProject']);
+    });
+
+    it('応答より先に届いた合図は、応答の処理まで待ってから飛ばす', async () => {
+      const { seedAll, invalidated } = mountComposable();
+      seedAll();
+      const { mutation, id } = sendMutation();
+
+      latestSource().emit('tasks', { kind: 'tasks_changed', mutation_id: id });
+      vi.advanceTimersByTime(1000);
+      expect(invalidated()).toEqual([]);
+
+      mutation.done();
+      await flushPromises();
+      vi.advanceTimersByTime(300);
+      expect(invalidated()).toEqual(['task', 'schedule', 'scheduleOfProject']);
+    });
+
+    it('待っている間に要求が失敗したら、全部取り直す', async () => {
+      const { seedAll, invalidated } = mountComposable();
+      seedAll();
+      const { mutation, id } = sendMutation();
+
+      latestSource().emit('tasks', { kind: 'tasks_changed', mutation_id: id });
+      mutation.fail();
+      await flushPromises();
+      vi.advanceTimersByTime(300);
+
+      expect(invalidated()).toEqual(IN_SCOPE);
+    });
+
+    it('応答が期限（30 秒）までに来なければ、全部取り直す', async () => {
+      const { seedAll, invalidated } = mountComposable();
+      seedAll();
+      sendMutation();
+      const { id } = sendMutation();
+
+      latestSource().emit('tasks', { kind: 'tasks_changed', mutation_id: id });
+      vi.advanceTimersByTime(29_999);
+      await flushPromises();
+      expect(invalidated()).toEqual([]);
+      vi.advanceTimersByTime(1);
+      await flushPromises();
+      vi.advanceTimersByTime(300);
+
+      expect(invalidated()).toEqual(IN_SCOPE);
+    });
+
+    it('同じまとめの中に他の人の合図があれば、それを消さずに全部取り直す', () => {
+      const { seedAll, invalidated } = mountComposable();
+      seedAll();
+      const { mutation, id } = sendMutation();
+      mutation.done();
+
+      latestSource().emit('tasks', { kind: 'tasks_changed', mutation_id: id });
+      latestSource().emit('tasks', { kind: 'tasks_changed' });
+      latestSource().emit('tasks', { kind: 'tasks_changed', mutation_id: id });
+      vi.advanceTimersByTime(300);
+
+      expect(invalidated()).toEqual(IN_SCOPE);
+    });
+
+    it('別のプロジェクトで記録した ID は自分の変更として扱わない', () => {
+      const { seedAll, invalidated } = mountComposable();
+      seedAll();
+      const { mutation, id } = sendMutation('project-2');
+      mutation.done();
+
+      latestSource().emit('tasks', { kind: 'tasks_changed', mutation_id: id });
+      vi.advanceTimersByTime(300);
+
+      expect(invalidated()).toEqual(IN_SCOPE);
+    });
+
+    it('待っている間にプロジェクトを変えたら、前のプロジェクトの合図は捨てる', async () => {
+      const projectId = ref<ProjectUuid | null>(PROJECT);
+      const { seedAll, invalidate } = mountComposable(projectId);
+      seedAll();
+      const { mutation, id } = sendMutation();
+      latestSource().emit('tasks', { kind: 'tasks_changed', mutation_id: id });
+
+      projectId.value = 'project-2' as ProjectUuid;
+      await nextTick();
+      mutation.fail();
+      await flushPromises();
+      vi.advanceTimersByTime(300);
+
+      expect(invalidate).not.toHaveBeenCalled();
+    });
   });
 
   it('ブラウザが再接続を諦めたら 30 秒後に開き直し、open で無効化する', () => {

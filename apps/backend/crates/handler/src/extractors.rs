@@ -6,25 +6,23 @@ use axum::{
 };
 use axum_session_redispool::SessionRedisPool;
 use sea_orm::{
-    ColumnTrait, EntityTrait, QueryFilter,
+    EntityTrait,
     prelude::{DateTimeWithTimeZone, Uuid},
 };
 
-use entity::{projects, scopes::Scope, tenants, users};
+use entity::{scopes::Scope, tenants, users};
 
 use std::collections::HashSet;
 
-use crate::auth_helpers::{
-    explicit_member_project_ids, is_shared_project_explicit_member, is_tenant_member,
-    project_is_open_or_member,
-};
+use crate::auth_helpers::explicit_member_project_ids;
 use crate::middlewares::sentry_context;
 use crate::{AppState, error::AppError};
+use service::access::{TenantAccessSnapshot, tenant_access_snapshot};
 use service::auth::{
     AuthError, DEVICE_TOKEN_PREFIX, authenticate_device_token, authenticate_personal_token,
     personal_token_tenant_ids,
 };
-use service::login_session::user_satisfies_2fa;
+use service::login_session::user_satisfies_2fa_with;
 use service::oauth_server::ACCESS_TOKEN_PREFIX;
 use service::oauth_server::grant::authenticate_access_token;
 
@@ -107,6 +105,9 @@ pub struct AuthUser {
     pub user_id: Uuid,
     pub username: String,
     pub method: AuthMethod,
+    /// 認証時に読んだ利用者行の値。認可で users を読み直さないために持つ（TASK-642）
+    pub is_bot: bool,
+    pub totp_enabled: bool,
 }
 
 impl AuthUser {
@@ -155,7 +156,7 @@ impl AuthUser {
         let tenant = self
             .ensure_tenant_owner_skipping_2fa(state, tenant_id)
             .await?;
-        ensure_tenant_2fa(state, &tenant, self.user_id).await?;
+        ensure_tenant_2fa(state, &tenant, self).await?;
         Ok(tenant)
     }
 
@@ -203,7 +204,7 @@ impl AuthUser {
             .one(&state.db)
             .await?
             .ok_or(AppError::NotFound)?;
-        ensure_tenant_2fa(state, &tenant, self.user_id).await
+        ensure_tenant_2fa(state, &tenant, self).await
     }
 
     /// テナント / プロジェクト境界チェック。
@@ -218,7 +219,15 @@ impl AuthUser {
         // PAT のバインドは「どのテナントを触れるか」の制限であって、所属の証明ではない。
         // テナントから外した利用者のトークンが読み取りを保持しないよう、
         // 所属判定はセッションと同じ経路に通す。
-        has_tenant_access(state, self.user_id, tenant_id, project_id).await
+        tenant_access(
+            state,
+            self.user_id,
+            self.is_bot,
+            self.totp_enabled,
+            tenant_id,
+            project_id,
+        )
+        .await
     }
 
     /// PAT の束縛（`tenant_ids` / `allowed_project_ids`）だけを突き合わせる。所属判定はしない。
@@ -283,25 +292,24 @@ impl AuthUser {
     }
 }
 
-async fn verify_project_in_tenant(
+/// テナントに入れるか（＋プロジェクト指定時はその中に入れるか）。
+/// 利用者 ID しか持たない入口（連携・PAT 発行）向けの互換口。利用者行を 1 回読んで
+/// [`tenant_access`] へ渡す。リクエスト元の認可は `AuthUser::ensure_tenant_access` を使う。
+pub(crate) async fn has_tenant_access(
     state: &AppState,
+    user_id: Uuid,
     tenant_id: Uuid,
-    project_id: Uuid,
+    project_id: Option<Uuid>,
 ) -> Result<(), AppError> {
-    let exists = projects::Entity::find_by_id(project_id)
-        .filter(projects::Column::TenantId.eq(tenant_id))
+    let (is_bot, totp_enabled) = users::Entity::find_by_id(user_id)
         .one(&state.db)
         .await?
-        .is_some();
-    if exists {
-        Ok(())
-    } else {
-        Err(AppError::NotFound)
-    }
+        .map_or((false, false), |user| (user.is_bot(), user.totp_enabled));
+    tenant_access(state, user_id, is_bot, totp_enabled, tenant_id, project_id).await
 }
 
-/// テナントに入れるか（＋プロジェクト指定時はその中に入れるか）。
-/// セッションと PAT の双方が通る唯一の所属判定。
+/// セッションと PAT の双方が通る唯一の所属判定。所属と 2FA は
+/// `tenant_access_snapshot` の 1 往復で取り、判定の順序はここで保つ。
 ///
 /// project にだけ参加しテナントに参加しない客分（project-only guest）は、
 /// 名指しされたプロジェクトの中だけ通る。名指しの無いテナント全体の口は従来どおり 403
@@ -311,19 +319,22 @@ async fn verify_project_in_tenant(
 ///
 /// 所属があっても、テナントが 2FA を強制していて利用者が 2FA を満たさなければ 403
 /// （`2fa-setup-required`）。強制前に得たセッション・PAT・Device Token もここで止める。
-pub(crate) async fn has_tenant_access(
+async fn tenant_access(
     state: &AppState,
     user_id: Uuid,
+    is_bot: bool,
+    totp_enabled: bool,
     tenant_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<(), AppError> {
-    let tenant = tenants::Entity::find_by_id(tenant_id)
-        .one(&state.db)
+    let snapshot = tenant_access_snapshot(&state.db, user_id, tenant_id, project_id, totp_enabled)
         .await?
         .ok_or(AppError::NotFound)?;
     // 2FA は所属が決まった後に見る（無関係な利用者へテナントの強制設定を漏らさない）
-    has_tenant_membership(state, &tenant, user_id, project_id).await?;
-    ensure_tenant_2fa(state, &tenant, user_id).await?;
+    check_tenant_membership(&snapshot, user_id, project_id)?;
+    if snapshot.require_2fa && !is_bot && !snapshot.satisfies_2fa {
+        return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
+    }
     sentry_context::set_tenant(tenant_id);
     Ok(())
 }
@@ -335,38 +346,37 @@ pub(crate) async fn has_tenant_access(
 /// セッション限りであるため）、セッションにも入れない。2FA は人の対話のサインインを守る物で、
 /// BOT は PAT でしか入らない。BOT の PAT を発行できるのは 2FA を満たした人の Admin だけ
 /// （`handlers::bots`）なので、強制の意図は発行の所で保たれる。人の PAT は従来どおり止める。
-pub(crate) async fn ensure_tenant_2fa(
+async fn ensure_tenant_2fa(
     state: &AppState,
     tenant: &tenants::Model,
-    user_id: Uuid,
+    auth: &AuthUser,
 ) -> Result<(), AppError> {
-    if !tenant.require_2fa || is_bot_user(state, user_id).await? {
+    if !tenant.require_2fa || auth.is_bot {
         return Ok(());
     }
-    if !user_satisfies_2fa(&state.db, user_id).await? {
+    if !user_satisfies_2fa_with(&state.db, auth.user_id, auth.totp_enabled).await? {
         return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
     }
     Ok(())
 }
 
-async fn is_bot_user(state: &AppState, user_id: Uuid) -> Result<bool, AppError> {
-    Ok(users::Entity::find_by_id(user_id)
-        .one(&state.db)
-        .await?
-        .is_some_and(|user| user.is_bot()))
-}
-
-/// `has_tenant_access` の所属判定（オーナー・テナントメンバー・客分）。
-async fn has_tenant_membership(
-    state: &AppState,
-    tenant: &tenants::Model,
+/// 所属判定（オーナー・テナントメンバー・客分）。順序と 403 / 404 の境界は従来と同じ。
+fn check_tenant_membership(
+    snapshot: &TenantAccessSnapshot,
     user_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<(), AppError> {
-    let tenant_id = tenant.id;
-    if tenant.owner_id == user_id {
-        if let Some(pid) = project_id {
-            verify_project_in_tenant(state, tenant_id, pid).await?;
+    // 指定プロジェクトが要求のテナントに無ければ 404
+    let project_in_tenant = || {
+        snapshot
+            .project
+            .as_ref()
+            .filter(|project| project.in_tenant)
+            .ok_or(AppError::NotFound)
+    };
+    if snapshot.owner_id == user_id {
+        if project_id.is_some() {
+            project_in_tenant()?;
         }
         return Ok(());
     }
@@ -377,19 +387,21 @@ async fn has_tenant_membership(
     // (プロジェクト非公開・スコープ不足) と見分けられないと「PAT が全 API で 403」の
     // 原因へ利用者が辿り着けない。権限は一切広げない — status は 403 のまま、body の
     // message だけを tenant-membership-missing にする
-    if !is_tenant_member(&state.db, tenant_id, user_id).await? {
+    if !snapshot.is_tenant_member {
         // project-only の客分: テナントに行が無くても、名指しされたプロジェクトの
         // `project_members` に明示指定があればそのプロジェクトの中だけ通す。
         // 「メンバー未指定＝テナント全体に開放」の規則はテナントメンバー限りなので
-        // 公開規則（`project_is_open_or_member`）ではなく明示指定だけを見る。
-        // 個人プロジェクト（Inbox）の自動生成行は客分の口にならない
-        // （`is_shared_project_explicit_member` の doc）。
+        // 公開規則ではなく明示指定だけを見る。個人プロジェクト（Inbox）の自動生成行は
+        // 客分の口にならない（`is_shared_project_explicit_member` の doc）。
         // 存在探りを許さないため、明示指定の確認をプロジェクト実在確認より先に行う
         // （無関係な利用者への応答は従来どおり 403 のまま変わらない）
-        if let Some(pid) = project_id
-            && is_shared_project_explicit_member(&state.db, pid, user_id).await?
+        if project_id.is_some()
+            && snapshot
+                .project
+                .as_ref()
+                .is_some_and(|project| project.is_shared_explicit_member())
         {
-            verify_project_in_tenant(state, tenant_id, pid).await?;
+            project_in_tenant()?;
             return Ok(());
         }
         return Err(AppError::ForbiddenDetail(
@@ -397,12 +409,10 @@ async fn has_tenant_membership(
         ));
     }
 
-    let Some(pid) = project_id else {
+    if project_id.is_none() {
         return Ok(());
-    };
-    verify_project_in_tenant(state, tenant_id, pid).await?;
-
-    if project_is_open_or_member(&state.db, pid, user_id).await? {
+    }
+    if project_in_tenant()?.tenant_member_can_enter(user_id) {
         Ok(())
     } else {
         Err(AppError::Forbidden)
@@ -481,6 +491,8 @@ async fn authenticate(parts: &mut Parts, state: &AppState) -> Result<AuthUser, A
             user_id: user.id,
             username: user.username,
             method: AuthMethod::Session,
+            is_bot: false,
+            totp_enabled: user.totp_enabled,
         })
     }
 }
@@ -507,6 +519,7 @@ async fn personal_token_user(
     if user.is_bot() && user.bot_tenant_id.map(|id| vec![id]).as_ref() != Some(&tenant_ids) {
         return Err(AuthError::Forbidden);
     }
+    let is_bot = user.is_bot();
     let allowed_project_ids = match record.allowed_project_ids.as_ref() {
         None => None,
         Some(v) => entity::personal_tokens::parse_allowed_project_ids(v).map_err(|e| {
@@ -526,6 +539,8 @@ async fn personal_token_user(
             scopes: record.scopes,
             expires_at: record.expires_at,
         },
+        is_bot,
+        totp_enabled: user.totp_enabled,
     })
 }
 
@@ -552,6 +567,8 @@ async fn device_token_user(state: &AppState, token: &str) -> Result<AuthUser, Au
         method: AuthMethod::DeviceToken {
             token_id: record.id,
         },
+        is_bot: false,
+        totp_enabled: user.totp_enabled,
     })
 }
 

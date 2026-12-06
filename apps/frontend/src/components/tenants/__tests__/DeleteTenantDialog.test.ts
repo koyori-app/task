@@ -1,8 +1,8 @@
 import { QueryClient, useQuery, VueQueryPlugin } from '@tanstack/vue-query';
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils';
-import { createPinia, setActivePinia } from 'pinia';
+import { createPinia, getActivePinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { computed, defineComponent, h } from 'vue';
+import { computed, defineComponent, h, type MaybeRefOrGetter } from 'vue';
 
 import { useTenantStore, type Tenant } from '@/stores/tenant';
 import DeleteTenantDialog from '../DeleteTenantDialog.vue';
@@ -14,11 +14,21 @@ const { deleteTenant, fetchTenants, navigate, pageContext } = vi.hoisted(() => (
   pageContext: { routeParams: { tenant: 'alpha' } as Record<string, string> },
 }));
 
-vi.mock('@/lib/api-vue-query', () => ({
-  apiClient: {
-    useMutation: () => ({ mutateAsync: deleteTenant, isPending: { value: false } }),
-  },
-}));
+vi.mock('@/lib/api-vue-query', () => {
+  const tenantsQueryOptions = () => ({
+    queryKey: ['get', '/v1/tenants'],
+    queryFn: fetchTenants,
+    staleTime: Infinity,
+  });
+  return {
+    apiClient: {
+      useMutation: () => ({ mutateAsync: deleteTenant, isPending: { value: false } }),
+    },
+    tenantsQueryOptions,
+    useTenantsQuery: (options?: { enabled?: MaybeRefOrGetter<boolean> }) =>
+      useQuery({ ...tenantsQueryOptions(), enabled: options?.enabled ?? true }),
+  };
+});
 vi.mock('@/lib/api', () => ({ apiClient: { GET: vi.fn() } }));
 vi.mock('vike/client/router', () => ({ navigate }));
 vi.mock('vike-vue/usePageContext', () => ({ usePageContext: () => pageContext }));
@@ -76,15 +86,15 @@ let queryClient: QueryClient;
 
 function mountPage(tenants: Tenant[]) {
   queryClient.setQueryData(listKey, tenants);
-  const store = useTenantStore();
-  store.tenants = tenants;
-  store.selectTenant(alpha);
   wrapper = mount(Page, {
     global: {
-      plugins: [[VueQueryPlugin, { queryClient }]],
+      plugins: [getActivePinia()!, [VueQueryPlugin, { queryClient }]],
       stubs: { Dialog, Button, Field, Input },
     },
   });
+  // store は一覧を QueryClient から読むので、アプリに入れた後に作る
+  const store = useTenantStore();
+  store.selectTenant(alpha);
   return store;
 }
 
@@ -147,7 +157,9 @@ describe('DeleteTenantDialog', () => {
     request.resolve();
     await flushPromises();
 
-    expect(store.tenants.map((item) => item.id)).toEqual([beta.id]);
+    // store はキャッシュ（削除後の取り直し）と同じ一覧を見る
+    expect(store.tenants.map((item) => item.id)).toEqual(cachedIds());
+    expect(cachedIds()).not.toContain(alpha.id);
     expect(navigate).toHaveBeenCalledExactlyOnceWith('/beta/my-tasks', {
       overwriteLastHistoryEntry: true,
     });
@@ -176,7 +188,7 @@ describe('DeleteTenantDialog', () => {
     request.resolve();
     await flushPromises();
 
-    expect(store.tenants.map((item) => item.id)).toEqual([beta.id]);
+    expect(store.tenants.map((item) => item.id)).toEqual(cachedIds());
     expect(navigate).not.toHaveBeenCalled();
     expect(cachedIds()).not.toContain(alpha.id);
   });

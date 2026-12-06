@@ -19,89 +19,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
-use crate::auth_helpers::visible_project_ids;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser};
 use crate::handlers::tasks::resolve_task;
 use crate::openapi::CrudErrors;
 use common::cursor::{decode_cursor, encode_cursor};
 use entity::scopes::Scope;
-use entity::{
-    notification_settings, notifications, projects, task_watchers, tasks, tenant_members, tenants,
-    users,
-};
+use entity::{notification_settings, notifications, projects, task_watchers, tasks, users};
 use payload::task_notifications::*;
-use service::login_session::user_satisfies_2fa;
+use service::access::owned_or_member_visible_projects;
 use service::notifications::{DEFAULT_IN_APP_EVENTS, ensure_watcher};
-
-/// ユーザーがアクセス可能なプロジェクトID一覧を返す（メンバー or テナントオーナー）。
-/// list / count / read-all / read-one で共用するアクセス制御ロジック。
-async fn accessible_project_ids(
-    db: &sea_orm::DatabaseConnection,
-    user_id: Uuid,
-) -> Result<HashSet<Uuid>, AppError> {
-    let mut owned_tenant_ids: Vec<Uuid> = tenants::Entity::find()
-        .filter(tenants::Column::OwnerId.eq(user_id))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|t| t.id)
-        .collect();
-    let mut joined_tenant_ids: Vec<Uuid> = tenant_members::Entity::find()
-        .filter(tenant_members::Column::UserId.eq(user_id))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|m| m.tenant_id)
-        .collect();
-    // 2FA を強制するテナントは、本人が 2FA を満たすまで外す（docs/dev/features/auth/2fa.md の「テナントの強制」。
-    // テナントの口の `has_tenant_access` と同じ規則）
-    let enforcing_tenant_ids: HashSet<Uuid> = tenants::Entity::find()
-        .filter(
-            tenants::Column::Id.is_in(owned_tenant_ids.iter().chain(&joined_tenant_ids).copied()),
-        )
-        .filter(tenants::Column::Require2fa.eq(true))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|t| t.id)
-        .collect();
-    if !enforcing_tenant_ids.is_empty() && !user_satisfies_2fa(db, user_id).await? {
-        owned_tenant_ids.retain(|id| !enforcing_tenant_ids.contains(id));
-        joined_tenant_ids.retain(|id| !enforcing_tenant_ids.contains(id));
-    }
-
-    let owner_project_ids: HashSet<Uuid> = if owned_tenant_ids.is_empty() {
-        HashSet::new()
-    } else {
-        projects::Entity::find()
-            .filter(projects::Column::TenantId.is_in(owned_tenant_ids))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|p| p.id)
-            .collect()
-    };
-
-    // 所属テナントのプロジェクトのうち、メンバー未指定のものと自分が指定されたもの（#568）
-    let member_project_ids: HashSet<Uuid> = if joined_tenant_ids.is_empty() {
-        HashSet::new()
-    } else {
-        let candidate_ids: Vec<Uuid> = projects::Entity::find()
-            .filter(projects::Column::TenantId.is_in(joined_tenant_ids))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
-        visible_project_ids(db, candidate_ids, user_id).await?
-    };
-
-    Ok(member_project_ids
-        .into_iter()
-        .chain(owner_project_ids)
-        .collect())
-}
 
 /// 通知の視界。list / read / read-all / unread_count はすべてこれ 1 つで絞る。
 struct NotificationScope {
@@ -132,7 +59,7 @@ const PAT_REVIEW_NOTIFICATION_TYPES: [&str; 2] =
 /// セッションと Device Token は本人が入れるプロジェクトすべて（Device Token はテナントに
 /// 束縛しない。docs/dev/design/personal-access-tokens-authz.md の Desktop 認証）。
 /// PAT は「PAT が束縛されたテナントのプロジェクト ∩ `allowed_project_ids`」まで絞る（バインドは
-/// 所属の証明ではないので、所属判定込みの `accessible_project_ids` との積を取る）。
+/// 所属の証明ではないので、所属判定込みの視界との積を取る）。
 async fn notification_scope_for(
     db: &sea_orm::DatabaseConnection,
     auth: &AuthUser,
@@ -144,11 +71,12 @@ async fn notification_scope_for(
     if !allow_tasks && !allow_reviews {
         return Err(AppError::Forbidden);
     }
-    let mut project_ids = accessible_project_ids(db, auth.user_id).await?;
+    // オーナー・テナントメンバーとして入れるプロジェクト（2FA 強制のテナントは満たすまで外す）
+    let visible = owned_or_member_visible_projects(db, auth.user_id, auth.totp_enabled).await?;
     let (tenant_ids, allowed_project_ids) = match &auth.method {
         AuthMethod::Session | AuthMethod::DeviceToken { .. } => {
             return Ok(NotificationScope {
-                project_ids,
+                project_ids: visible.into_iter().map(|(_, id)| id).collect(),
                 include_unscoped: true,
                 notification_types: None,
             });
@@ -160,19 +88,17 @@ async fn notification_scope_for(
         } => (tenant_ids, allowed_project_ids),
     };
 
-    let tenant_project_ids: HashSet<Uuid> = projects::Entity::find()
-        .filter(projects::Column::TenantId.is_in(tenant_ids.iter().copied()))
-        .all(db)
-        .await?
+    // バインドは所属の証明ではないので、所属込みの視界との積を取る
+    let project_ids = visible
         .into_iter()
-        .map(|p| p.id)
+        .filter(|(tenant_id, id)| {
+            tenant_ids.contains(tenant_id)
+                && allowed_project_ids
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(id))
+        })
+        .map(|(_, id)| id)
         .collect();
-    project_ids.retain(|id| {
-        tenant_project_ids.contains(id)
-            && allowed_project_ids
-                .as_ref()
-                .is_none_or(|allowed| allowed.contains(id))
-    });
     let mut notification_types = Vec::new();
     if allow_tasks {
         notification_types.extend(PAT_TASK_NOTIFICATION_TYPES);
@@ -301,48 +227,60 @@ async fn notification_items(
     db: &sea_orm::DatabaseConnection,
     rows: Vec<notifications::Model>,
 ) -> Result<Vec<NotificationItem>, AppError> {
-    let task_ids: Vec<Uuid> = rows.iter().filter_map(|n| n.task_id).collect();
-    let tasks_map: HashMap<Uuid, tasks::Model> = if task_ids.is_empty() {
-        HashMap::new()
-    } else {
-        tasks::Entity::find()
-            .filter(tasks::Column::Id.is_in(task_ids))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|t| (t.id, t))
-            .collect()
-    };
+    let task_ids: HashSet<Uuid> = rows.iter().filter_map(|n| n.task_id).collect();
     let project_ids: HashSet<Uuid> = rows.iter().filter_map(|n| n.project_id).collect();
-    let projects_map: HashMap<Uuid, projects::Model> = if project_ids.is_empty() {
-        HashMap::new()
-    } else {
-        projects::Entity::find()
-            .filter(projects::Column::Id.is_in(project_ids))
+    // 要約に使う列だけを、空でなければ並べて引く（本文などは転送しない）
+    let tasks_fut = async {
+        if task_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, i32, String)> = tasks::Entity::find()
+            .filter(tasks::Column::Id.is_in(task_ids))
+            .select_only()
+            .columns([
+                tasks::Column::Id,
+                tasks::Column::SeqId,
+                tasks::Column::Title,
+            ])
+            .into_tuple()
             .all(db)
-            .await?
-            .into_iter()
-            .map(|p| (p.id, p))
-            .collect()
+            .await?;
+        Ok::<_, AppError>(
+            rows.into_iter()
+                .map(|(id, seq_id, title)| (id, NotificationTaskSummary { id, seq_id, title }))
+                .collect::<HashMap<_, _>>(),
+        )
     };
+    let projects_fut = async {
+        if project_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows: Vec<(Uuid, Uuid, String)> = projects::Entity::find()
+            .filter(projects::Column::Id.is_in(project_ids))
+            .select_only()
+            .columns([
+                projects::Column::Id,
+                projects::Column::TenantId,
+                projects::Column::Key,
+            ])
+            .into_tuple()
+            .all(db)
+            .await?;
+        Ok::<_, AppError>(
+            rows.into_iter()
+                .map(|(id, tenant_id, key)| (id, NotificationProjectSummary { tenant_id, id, key }))
+                .collect::<HashMap<_, _>>(),
+        )
+    };
+    let (tasks_map, projects_map) = tokio::try_join!(tasks_fut, projects_fut)?;
 
     Ok(rows
         .into_iter()
         .map(|row| {
-            let task = row.task_id.and_then(|tid| {
-                tasks_map.get(&tid).map(|t| NotificationTaskSummary {
-                    id: t.id,
-                    seq_id: t.seq_id,
-                    title: t.title.clone(),
-                })
-            });
-            let project = row.project_id.and_then(|pid| {
-                projects_map.get(&pid).map(|p| NotificationProjectSummary {
-                    tenant_id: p.tenant_id,
-                    id: p.id,
-                    key: p.key.clone(),
-                })
-            });
+            let task = row.task_id.and_then(|tid| tasks_map.get(&tid).cloned());
+            let project = row
+                .project_id
+                .and_then(|pid| projects_map.get(&pid).cloned());
             NotificationItem {
                 id: row.id,
                 cursor: row_cursor(&row),
@@ -379,12 +317,11 @@ pub async fn list_notifications(
         ));
     }
 
-    let unread_count: u64 = notifications::Entity::find()
+    let unread_count = notifications::Entity::find()
         .filter(notifications::Column::UserId.eq(auth.user_id))
         .filter(notifications::Column::ReadAt.is_null())
         .filter(accessible_notification_condition(&scope))
-        .count(&state.db)
-        .await?;
+        .count(&state.db);
 
     let limit = q
         .limit
@@ -442,12 +379,12 @@ pub async fn list_notifications(
     let order = if newer { Order::Asc } else { Order::Desc };
 
     // 「まだ残っているか」は 1 件多く引いて確かめる
-    let mut rows = query
+    let page = query
         .order_by(notifications::Column::CreatedAt, order.clone())
         .order_by(notifications::Column::Id, order)
         .limit(limit + 1)
-        .all(&state.db)
-        .await?;
+        .all(&state.db);
+    let (unread_count, mut rows) = tokio::try_join!(unread_count, page)?;
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
     let next_cursor = if has_more {

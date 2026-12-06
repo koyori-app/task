@@ -1,6 +1,8 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
+import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
 import { createPinia, setActivePinia } from 'pinia';
 import { expect, fn, userEvent, within } from 'storybook/test';
+import { provide } from 'vue';
 import CreateTenantDialog from '@/components/tenant-rail/CreateTenantDialog.vue';
 import { useTenantStore } from '@/stores/tenant';
 
@@ -23,6 +25,15 @@ const meta = {
   title: 'Sidebar/CreateTenantDialog',
   component: CreateTenantDialog,
   parameters: { layout: 'fullscreen' },
+  // テナントの store は一覧を QueryClient から読む
+  decorators: [
+    () => ({
+      setup() {
+        provide(VUE_QUERY_CLIENT, new QueryClient());
+      },
+      template: '<story />',
+    }),
+  ],
 } satisfies Meta<typeof CreateTenantDialog>;
 
 export default meta;

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { LazyMarkdownEditor as MarkdownEditor } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import ReactionBar from '@/components/reactions/ReactionBar.vue';
 import { copyTaskIdLabel, useCopyTaskId } from '@/composables/useCopyTaskId';
@@ -45,7 +46,6 @@ import {
   type DropdownItem,
   type DropdownSection,
 } from '@koyori-app/ui-vue';
-import MarkdownEditor from '@/components/markdown/MarkdownEditor.vue';
 import { lookup, toPlainText } from '@/lib/comment-mention';
 import { countChecklist } from '@/lib/task-checklist';
 import { setChecklistHtmlChecked, toggleChecklistAt } from '@/lib/task-checklist-toggle';
@@ -296,6 +296,13 @@ const uploadFile = useProjectFileUpload(
 /** 説明の入力欄が貼り付けたファイルを上げている最中か。その間は保存を止める（途中の本文を保存しない） */
 const descriptionUploading = ref(false);
 const editingControlRef = ref<HTMLElement | ComponentPublicInstance | null>(null);
+/** 編集に入った時点で読み込み中だった編集器。ref が付いたらフォーカスする */
+let focusWhenReady: EditableField | null = null;
+watch(editingControlRef, (control) => {
+  if (!control || !focusWhenReady || focusWhenReady !== editingField.value) return;
+  focusWhenReady = null;
+  focusEditingControl();
+});
 
 /**
  * 保存に送った下書き。失敗表示が出ている間だけ「編集を再開」でここから書き直せる。
@@ -481,6 +488,7 @@ async function startEditing(field: EditableField) {
     return;
   }
   editingField.value = field;
+  focusWhenReady = null;
   switch (field) {
     case 'title':
       draftValue.value = props.task.title;
@@ -505,6 +513,12 @@ async function startEditing(field: EditableField) {
   discardDraft(field);
   if (failed !== undefined && fieldError(field)) draftValue.value = failed;
   await nextTick();
+  // 遅れて読む編集器は、まだ ref が無い。付いたときに watch がフォーカスする
+  if (!editingControlRef.value) focusWhenReady = field;
+  else focusEditingControl();
+}
+
+function focusEditingControl() {
   const control = editingControlRef.value;
   // MarkdownEditor は器の div を focus しても効かない (実体は CodeMirror の
   // contenteditable)。expose された focus() を優先し、素の要素だけ DOM の focus へ落とす

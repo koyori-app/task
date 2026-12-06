@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { LazyTaskDetailOverlay as TaskDetailOverlay } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { ChevronLeft, ChevronRight, Loader2 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
@@ -9,7 +10,6 @@ import { usePageContext } from 'vike-vue/usePageContext';
 
 import CalendarTimeline from '@/components/calendar/CalendarTimeline.vue';
 import { popOverlayParent, pushOverlayParent } from '@/components/tasks/overlay-parent-stack';
-import TaskDetailOverlay from '@/components/tasks/TaskDetailOverlay.vue';
 import type { TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
 import { Button, Dropdown, type DropdownItem } from '@koyori-app/ui-vue';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';

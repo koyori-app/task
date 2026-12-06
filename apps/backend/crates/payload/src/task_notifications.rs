@@ -30,7 +30,7 @@ pub struct WatcherListResponse {
 
 // 通知の応答 DTO は CLI（`task notifications`）が読むので `Deserialize` を付ける。
 // 設定更新は CLI が送るので `Serialize` も要る（AGENTS.md の DTO 規則）。
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct NotificationTaskSummary {
     #[schema(value_type = String, format = "uuid")]
     pub id: Uuid,
@@ -39,7 +39,7 @@ pub struct NotificationTaskSummary {
 }
 
 /// 通知が属するプロジェクトの要約。API パスと画面 URL の組み立てに使う。
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct NotificationProjectSummary {
     #[schema(value_type = String, format = "uuid")]
     pub tenant_id: Uuid,

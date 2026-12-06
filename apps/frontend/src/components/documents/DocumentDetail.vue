@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { LazyCreateTaskDialog as CreateTaskDialog } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { History, ListPlus, Loader2 } from '@lucide/vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
@@ -14,7 +15,6 @@ import {
   watch,
 } from 'vue';
 
-import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
 import TaskRefHoverCard from '@/components/tasks/TaskRefHoverCard.vue';
 import { AvatarGroup, Button } from '@koyori-app/ui-vue';
 import { useDocumentCollab } from '@/composables/useDocumentCollab';
@@ -438,6 +438,11 @@ function restoreRevision(body: string) {
 
 // ---- 選択範囲からタスクを作る ----
 const createTaskOpen = ref(false);
+/** 作成ダイアログ（本文の編集器を含む）は初めて開くときに読んで mount する。以後は open で開閉する */
+const createTaskMounted = ref(false);
+watch(createTaskOpen, (open) => {
+  if (open) createTaskMounted.value = true;
+});
 const createTaskTitle = ref('');
 const linkError = ref<string | null>(null);
 
@@ -684,6 +689,7 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
     </div>
 
     <CreateTaskDialog
+      v-if="createTaskMounted"
       v-model:open="createTaskOpen"
       :tenant-id="tenantId"
       :project-id="projectId"

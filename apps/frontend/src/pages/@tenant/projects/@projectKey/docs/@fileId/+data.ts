@@ -31,7 +31,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 async function fetchOk(url: string, cookie: string | undefined, signal: AbortSignal) {
   const response = await fetch(url, { headers: cookie ? { cookie } : undefined, signal });
-  return response.ok ? response : null;
+  if (response.ok) return response;
+  // 読まない本文は解放する（接続を握ったままにしない）
+  await response.body?.cancel().catch(() => {});
+  return null;
 }
 
 function toTenantList(data: unknown): TenantResponse[] {
@@ -46,8 +49,15 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
   const cookie = pageContext.headers?.cookie;
   if (!tenantDisplayId || !UUID_RE.test(fileId)) return EMPTY;
 
-  // 失敗は throw せず EMPTY へ倒す。KFM 表示は付加価値で、ページ本体はクライアントの取得で出る
-  const signal = AbortSignal.timeout(SSR_FETCH_BUDGET_MS);
+  // 失敗は throw せず EMPTY へ倒す。KFM 表示は付加価値で、ページ本体はクライアントの取得で出る。
+  // 本文はテナントの解決を待たずに始める（3 秒の予算は共有）。この要求専用の controller で、
+  // どの出口でも finally が止める。拒否は始めた時点で回収し、未処理の rejection を残さない
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(SSR_FETCH_BUDGET_MS)]);
+  const content = fetchOk(`${API_BASE}/v1/drive/files/${fileId}/content`, cookie, signal).catch(
+    () => null,
+  );
+  let contentConsumed = false;
   try {
     const tenantsResponse = await fetchOk(`${API_BASE}/v1/tenants`, cookie, signal);
     const tenantId = toTenantList(await tenantsResponse?.json()).find(
@@ -55,14 +65,18 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
     )?.id;
     if (!tenantId) return EMPTY;
 
-    const [metaResponse, contentResponse] = await Promise.all([
-      fetchOk(`${API_BASE}/v1/tenants/${tenantId}/drive/files/${fileId}`, cookie, signal),
-      fetchOk(`${API_BASE}/v1/drive/files/${fileId}/content`, cookie, signal),
-    ]);
+    const metaResponse = await fetchOk(
+      `${API_BASE}/v1/tenants/${tenantId}/drive/files/${fileId}`,
+      cookie,
+      signal,
+    );
     const meta = (await metaResponse?.json()) as DriveFile | undefined;
-    // 表示側（DocumentDetail）と同じ条件。ルート直下でも .md 以外はドキュメントとして描画しない
+    // 表示側（DocumentDetail）と同じ条件。ルート直下でも .md 以外はドキュメントとして描画しない。
+    // .md と確かめるまで本文は読まない
     if (!meta || !isDocumentFile(meta)) return EMPTY;
     const title = documentTitle(meta.name);
+    contentConsumed = true;
+    const contentResponse = await content;
     const body = contentResponse ? await contentResponse.text() : '';
     if (!body || body.length > MAX_DESCRIPTION_LENGTH) return { ...EMPTY, title };
 
@@ -77,5 +91,11 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
   } catch (error) {
     console.error('[document-data] SSR data failed', error);
     return EMPTY;
+  } finally {
+    controller.abort();
+    // 届いた（遅れて届く）まま読まなかった本文は解放する
+    if (!contentConsumed) {
+      void content.then((response) => response?.body?.cancel().catch(() => {}));
+    }
   }
 }

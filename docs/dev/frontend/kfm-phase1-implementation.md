@@ -19,8 +19,8 @@ KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラ�
 | タスク詳細（`tasks/@taskId/+data.ts` から `TaskDetailHub`） | サーバー | github | `task-<uuid>` | あり | あり | 100,000 |
 | 分割ビューとオーバーレイ（`TaskDetailPane`） | サーバー（内部エンドポイント） | github | `task-<uuid>` | あり | あり | 65,536 |
 | ドキュメント詳細（`docs/@fileId/+data.ts`、編集プレビューは内部エンドポイント） | サーバー | github | `doc-<file_id>` | あり | なし | 65,536 |
-| コメント（`CommentBody`。[コメントとアクティビティ](/dev/features/tasks/collaboration)） | ブラウザ | comment | `comment-<id>` | あり | あり | 65,536 |
-| レビュー指摘（`ReviewFindingBody`） | ブラウザ | comment | `finding-<id>` | あり | なし | なし |
+| コメント（`CommentBody`。[コメントとアクティビティ](/dev/features/tasks/collaboration)） | サーバー（内部エンドポイント） | comment | `comment-<id>` | あり | あり | 65,536 |
+| レビュー指摘（`ReviewFindingBody`） | サーバー（内部エンドポイント） | comment | `finding-<id>` | あり | なし | 65,536 |
 
 `comment` profile は github profile に `remark-breaks` を足したもので、空行を挟まない単一の改行を `<br>` として出す（GitHub のコメント欄の流儀）。
 
@@ -364,7 +364,7 @@ scope 付き描画では脚注 id（`fn-*` / `fnref-*`）に加え、`footnote-l
 
 ## クライアントからの描画（POST /internal/render-description）
 
-選択がクライアント操作の画面（タスク一覧の分割ビュー）や入力中のプレビュー（ドキュメントの編集）は、`+data.ts` が追従できない。これらは Elysia の内部エンドポイント（`apps/frontend/server/middlewares/render-description.ts`）へ本文を送り、HTML だけを受け取る。KFM 一式を client bundle へ載せない（+417.5 KB）ためのエンドポイントである。
+選択がクライアント操作の画面（タスク一覧の分割ビュー）や入力中のプレビュー（ドキュメントの編集）、クライアントで取得するコメントとレビュー指摘は、`+data.ts` が追従できない。これらは Elysia の内部エンドポイント（`apps/frontend/server/middlewares/render-description.ts`）へ本文を送り、HTML だけを受け取る。KFM 一式を client bundle へ載せない（+417.5 KB）ためのエンドポイントである。
 
 入口では描画の前に二つを確認する。CPU を使う処理を誰でも実行できる状態にしないためである。
 
@@ -379,6 +379,17 @@ scope 付き描画では脚注 id（`fn-*` / `fnref-*`）に加え、`footnote-l
 - `mentions` は任意で、チップを描くための表である（200 件まで）
 - 旧形式の `{ description, taskId }`（`scope = task-<taskId>`）も受ける
 - 呼び出し側（`composables/useRenderedDescription.ts` の `renderOnServer`）は `400` / `411` / `413` / `422` を「その入力では通らない」として `html: null` で記憶し、`401` と `5xx` は再試行する
+
+コメントとレビュー指摘は、画面に並ぶ本文をまとめて送る。
+
+- 受け取るのは `{ items: [{ description, scope, profile?, tenant?, mentions?, currentUserId? }] }` で、返すのは入力と同じ順の `{ items: [{ html }] }` である。`profile` は `comment` だけを受ける
+- 件数は 32 件まで（超えれば `422`）、本文の合計は 65,536 文字まで（超えれば `413`）。入口の確認（`411` / `413` / `401`）は一件の形と同じである
+- 各要素の `tenant` と `mentions` は一件の形と同じ規則で検査する。`mentions` はチップの画像（`avatar_url`）も受ける。`currentUserId` は UUID だけを受ける
+- `scope` が `[A-Za-z0-9_-]{1,64}` に合わない要素と空の本文は、その要素だけ `html: null` にする
+- 要素は順に描く。描画の結果は一件の形と同じ L1 キャッシュに載る
+- 描画の本体は `server/middlewares/render-batch.ts` に置く。Elysia を読まないので、Storybook はこれをブラウザで呼ぶ（`useRenderedComment` の `setRenderTransport`）
+- 呼び出し側（`composables/useRenderedComment.ts`）は、同じ tick に mount した本文を 1 回の要求にまとめる。件数・合計文字数・要求のバイト数（本文上限の 8 倍）の上限で分け、一件で上限を超える本文は送らずに素の文字で出す。チップの表は本文が使うメンションの分だけ送る
+- 呼び出し側は描いた結果を 500 件まで覚え、開き直した画面ではすぐに出す。失敗は覚えずに素の文字で出し、次の mount で描き直す。本文が変わったら描き上がるまで前の HTML を出し、遅れて届いた古い結果は捨てる
 
 ## 利用方法
 
@@ -497,3 +508,4 @@ KFM の Storybook story (`stories/kfm/*`) は、本番と同じ「サーバー�
 | 2026-12-04 | 埋め込みの iframe を SSR の HTML に入れず、client の custom element が URL から組む | sanitize に iframe を許すと、本文に書かれた任意の iframe も通る経路ができる。src を ID から組めば、行き先を対象のサービスに限れる |
 | 2026-12-04 | X の投稿は `widgets.js` を使わず、埋め込み用のページを iframe で出す | 外部の script がページで動かず、閲覧の情報も X に渡りにくい |
 | 2026-12-04 | `[URL](URL)` は埋め込まない | エディタで「リンクのまま」を選んだ URL だけの段落を書く形が要る。`<URL>` と書き分けられ、GitHub でも同じリンクになる |
+| 2026-12-05 | コメントとレビュー指摘の本文をブラウザで描かず、`POST /internal/render-description` にまとめて送る | ブラウザで描くと KFM 一式と starry-night の onig.wasm（外部 CDN）を読み、件数ぶんの描画がメインスレッドで走る。サーバーで描けば L1 キャッシュも共有できる |
