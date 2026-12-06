@@ -2,6 +2,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
 
 import UserAvatar from '@/components/UserAvatar.vue';
+import { idCopyMenu } from '@/composables/useIdCopyMenu';
+import { useAuthStore } from '@/stores/auth';
+import { createPinia, setActivePinia } from 'pinia';
 
 enableAutoUnmount(afterEach);
 
@@ -155,5 +158,63 @@ describe('UserAvatar の BOT 表示', () => {
     const badge = wrapper.get('[aria-label="BOT アカウント"]');
     expect(badge.attributes('aria-hidden')).toBeUndefined();
     expect(badge.element.closest('[aria-hidden="true"]')).toBeNull();
+  });
+});
+
+describe('UserAvatar の開発者モード', () => {
+  function signIn(developer_mode: boolean) {
+    setActivePinia(createPinia());
+    useAuthStore().setUser({
+      id: 'me',
+      email: 'me@example.com',
+      username: 'me',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+      developer_mode,
+    });
+  }
+
+  function rightClick(wrapper: ReturnType<typeof mount>) {
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    wrapper.element.dispatchEvent(event);
+    return event;
+  }
+
+  afterEach(() => {
+    idCopyMenu.value = null;
+  });
+
+  it.each([
+    ['人', undefined],
+    ['BOT', 'bot'],
+  ])('有効なら%sの右クリックでユーザー ID のメニューを開く', (_, account_kind) => {
+    signIn(true);
+    const wrapper = mount(UserAvatar, {
+      props: { user: { id: 'user-uuid', username: 'yupix', account_kind } },
+    });
+    const event = rightClick(wrapper);
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(idCopyMenu.value).toMatchObject({ kind: 'user', id: 'user-uuid', name: 'yupix' });
+  });
+
+  it('id の無い利用者では標準のメニューを残す', () => {
+    signIn(true);
+    const event = rightClick(mount(UserAvatar, { props: { user: { username: 'yupix' } } }));
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(idCopyMenu.value).toBeNull();
+  });
+
+  it('無効なら標準のメニューを残す', () => {
+    signIn(false);
+    const event = rightClick(
+      mount(UserAvatar, { props: { user: { id: 'user-uuid', username: 'yupix' } } }),
+    );
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(idCopyMenu.value).toBeNull();
   });
 });
