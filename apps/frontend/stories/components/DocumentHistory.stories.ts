@@ -4,6 +4,8 @@ import { provide } from 'vue';
 import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
 
 import DocumentHistory from '@/components/documents/DocumentHistory.vue';
+import type { TenantUuid } from '@/lib/api-ids';
+import { driveFileRevisionQueryOptions } from '@/lib/api-vue-query';
 
 /** ドキュメントの変更履歴。版の一覧と、1 つ前の版との文字単位の差分 */
 const TENANT = '11111111-1111-4111-8111-111111111111';
@@ -71,11 +73,17 @@ function render(canRestore: boolean) {
   return () => ({
     components: { DocumentHistory },
     setup: () => ({
-      TENANT,
+      revisions: REVISIONS.map((r) => ({
+        id: r.id,
+        at: r.updated_at,
+        by: r.editors.map((e) => e.username).join('、'),
+      })),
+      revisionOptions: (id: string) =>
+        driveFileRevisionQueryOptions(TENANT as TenantUuid, 'file-1', id),
       canRestore,
       current: '# 設計\n\n今日は雨です。\n\n- 決めたこと\n- 足したこと\n',
     }),
-    template: `<div class="p-4"><DocumentHistory :tenant-id="TENANT" file-id="file-1" :current="current" :can-restore="canRestore" /></div>`,
+    template: `<div class="p-4"><DocumentHistory :revisions="revisions" :list-error="false" :revision-options="revisionOptions" :current="current" :can-restore="canRestore" /></div>`,
   });
 }
 

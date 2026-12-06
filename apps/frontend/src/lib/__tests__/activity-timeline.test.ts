@@ -394,6 +394,7 @@ describe('activityLine', () => {
     ['task_created', {}, 'タスクを作成'],
     ['archived', {}, 'タスクをアーカイブ'],
     ['comment_edited', {}, 'コメントを編集'],
+    ['description_revision_deleted', { revision_id: 'r1' }, '説明の変更履歴から版を削除'],
     [
       'github_issue_synced',
       { repo_owner: 'acme', repo_name: 'backend', issue_number: 42 },

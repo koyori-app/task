@@ -1,52 +1,67 @@
 <script setup lang="ts">
 /**
  * ドキュメントの変更履歴。左に選んだ版を編集できないエディタで出し、1 つ前の版との文字単位の
- * 差分を重ねる。右は版の一覧（先頭は「現在」）。DocumentDetail から defineAsyncComponent で読む。
+ * 差分を重ねる。右は版の一覧（先頭は「現在」）。DocumentDetail と TaskDescriptionHistory から
+ * defineAsyncComponent で読む。版の取得元は使う側が渡す。
  */
 import { Button } from '@koyori-app/ui-vue';
-import { useQuery } from '@tanstack/vue-query';
+import { Trash2 } from '@lucide/vue';
+import { useQuery, type QueryFunction, type QueryKey } from '@tanstack/vue-query';
 import { Editor } from '@tiptap/core';
 import { computed, onBeforeUnmount, ref, shallowRef, useTemplateRef, watch } from 'vue';
 
-import type { components } from '@/generated/api';
-import type { TenantUuid } from '@/lib/api-ids';
-import { driveFileRevisionQueryOptions, driveFileRevisionsQueryOptions } from '@/lib/api-vue-query';
 import { documentSchema, markdownToDoc } from '@/lib/documents/editor/markdown';
 import { editorExtensions } from '@/lib/documents/editor/node-views';
 import { RevisionDiff } from '@/lib/documents/editor/revision-diff';
 import { KFM_CONTENT_CLASS } from '@/lib/remark-gfm/content-class';
 
-type Revision = components['schemas']['FileRevisionSummary'];
+type Revision = {
+  id: string;
+  /** 版の時刻（ISO 8601） */
+  at: string;
+  /** 書いた人の表示名。空なら出さない */
+  by: string;
+  /** true の行にだけ削除ボタンを出す */
+  canDelete?: boolean;
+};
 
 const CURRENT = 'current';
 
 const props = defineProps<{
-  tenantId: TenantUuid;
-  fileId: string;
+  /** 新しい順 */
+  revisions: Revision[];
+  listError: boolean;
+  /** 1 つの版（本文つき）を取る query options */
+  revisionOptions: (id: string) => {
+    queryKey: QueryKey;
+    queryFn: QueryFunction<{ body: string }>;
+  };
   /** 今の本文（「現在」の行に出す） */
   current: string;
   canRestore: boolean;
   renderMarkdown?: (markdown: string) => Promise<string | null>;
 }>();
 
-const emit = defineEmits<{ restore: [body: string]; close: [] }>();
+const emit = defineEmits<{ restore: [body: string]; close: []; delete: [id: string] }>();
 
-const listQuery = useQuery(
-  computed(() => driveFileRevisionsQueryOptions(props.tenantId, props.fileId)),
-);
-const revisions = computed<Revision[]>(() => listQuery.data.value?.revisions ?? []);
+const revisions = computed(() => props.revisions);
 
 const selected = ref<string>(CURRENT);
 const selectedIndex = computed(() =>
   selected.value === CURRENT ? -1 : revisions.value.findIndex((r) => r.id === selected.value),
 );
+// 選んでいた版が一覧から消えたら（削除・刈り込み）「現在」に戻す
+watch(revisions, (list) => {
+  if (selected.value !== CURRENT && !list.some((r) => r.id === selected.value))
+    selected.value = CURRENT;
+});
 /** 比べる相手は 1 つ古い版。「現在」は最新の版と比べる */
 const previousId = computed(() => revisions.value[selectedIndex.value + 1]?.id ?? null);
 
 const revisionQuery = (id: () => string | null) =>
   useQuery(
     computed(() => ({
-      ...driveFileRevisionQueryOptions(props.tenantId, props.fileId, id() ?? ''),
+      ...props.revisionOptions(id() ?? ''),
       enabled: !!id(),
       staleTime: 60_000,
     })),
@@ -100,8 +115,6 @@ const formatAt = (iso: string) => {
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? '' : formatter.format(date);
 };
-const editorNames = (revision: Revision) =>
-  revision.editors.map((editor) => editor.username).join('、');
 
 function restore() {
   if (selected.value !== CURRENT && selectedBody.value !== null)
@@ -129,9 +142,7 @@ function restore() {
         <div ref="viewer" class="doc-history__viewer" />
       </div>
       <nav aria-label="版の一覧">
-        <p v-if="listQuery.isError.value" class="text-xs text-destructive">
-          履歴を読み込めませんでした
-        </p>
+        <p v-if="listError" class="text-xs text-destructive">履歴を読み込めませんでした</p>
         <ul class="flex flex-col gap-1 text-sm">
           <li>
             <button
@@ -144,20 +155,30 @@ function restore() {
               現在
             </button>
           </li>
-          <li v-for="revision in revisions" :key="revision.id">
+          <li v-for="revision in revisions" :key="revision.id" class="flex items-start gap-1">
             <button
               type="button"
               :aria-current="selected === revision.id ? 'true' : undefined"
-              class="flex w-full flex-col rounded px-2 py-1 text-left"
+              class="flex min-w-0 flex-1 flex-col rounded px-2 py-1 text-left"
               :class="selected === revision.id ? 'bg-accent' : 'hover:bg-accent/60'"
               data-revision
               @click="selected = revision.id"
             >
-              <time :datetime="revision.updated_at">{{ formatAt(revision.updated_at) }}</time>
-              <span class="truncate text-xs text-muted-foreground">{{
-                editorNames(revision)
+              <time :datetime="revision.at">{{ formatAt(revision.at) }}</time>
+              <span v-if="revision.by" class="truncate text-xs text-muted-foreground">{{
+                revision.by
               }}</span>
             </button>
+            <Button
+              v-if="revision.canDelete"
+              type="button"
+              variant="ghost"
+              ariaLabel="この版を削除"
+              data-revision-delete
+              @click="emit('delete', revision.id)"
+            >
+              <template #icon><Trash2 class="size-4" aria-hidden="true" /></template>
+            </Button>
           </li>
         </ul>
       </nav>
