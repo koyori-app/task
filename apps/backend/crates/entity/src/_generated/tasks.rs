@@ -99,6 +99,8 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub task_comments: HasMany<super::task_comments::Entity>,
     #[sea_orm(has_many)]
+    pub task_description_revisions: HasMany<super::task_description_revisions::Entity>,
+    #[sea_orm(has_many)]
     pub task_timers: HasMany<super::task_timers::Entity>,
     #[sea_orm(has_many)]
     pub task_watchers: HasMany<super::task_watchers::Entity>,

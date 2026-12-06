@@ -183,9 +183,12 @@ pub async fn apply_issue(
         let completed_at = task.completed_at;
 
         let linked_task_id = task.id;
+        let before_description = task.description.clone();
+        let before_at = task.updated_at;
+        let after_description = description_of(&content.body);
         let mut active: tasks::ActiveModel = task.into();
         active.title = Set(content.title.clone());
-        active.description = Set(description_of(&content.body));
+        active.description = Set(after_description.clone());
         active.status_id = Set(status_id);
         active.completed_at = Set(if content.closed {
             completed_at.or_else(|| Some(chrono::Utc::now().into()))
@@ -194,6 +197,15 @@ pub async fn apply_issue(
         });
         active.updated_at = Set(chrono::Utc::now().into());
         active.update(&txn).await?;
+        crate::task_description_revisions::record(
+            &txn,
+            linked_task_id,
+            before_description.as_deref(),
+            before_at,
+            after_description.as_deref(),
+            None,
+        )
+        .await?;
         // ロック順は「タスク行 → 担当者行」。担当者の削除・取り消しがこの順で取るので、
         // 担当者行の更新はタスク行の更新より後に置く（逆順だとデッドロックする）
         if reopened {

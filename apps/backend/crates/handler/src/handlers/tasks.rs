@@ -1486,6 +1486,15 @@ pub async fn update_task(
         &payload,
     )
     .await?;
+    service::task_description_revisions::record(
+        &txn,
+        task_id,
+        task_snapshot.description.as_deref(),
+        task_snapshot.updated_at,
+        updated.description.as_deref(),
+        Some(auth.user_id),
+    )
+    .await?;
     if let Some(ref values) = payload.custom_field_values {
         upsert_task_custom_field_values(&txn, project_id, task_id, values).await?;
     }
