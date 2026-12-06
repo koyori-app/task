@@ -55,6 +55,37 @@ function link(a: Y.Doc, b: Y.Doc) {
 }
 
 describe('DocumentEditor', () => {
+  it('スラッシュのメニューで選んだ項目は、他の人が上で入力しても先頭へ戻らない', async () => {
+    const a = docOf('上\n\n下\n');
+    const b = new Y.Doc();
+    link(a, b);
+    const first = mountEditor(a);
+    const second = mountEditor(b);
+    await flushPromises();
+    const end = first.editor().state.doc.content.size - 1;
+    first.editor().chain().focus().setTextSelection(end).splitBlock().insertContent('/').run();
+    await flushPromises();
+    const selectedLabel = () =>
+      document.body.querySelector('[role="option"][aria-selected="true"]')?.textContent?.trim();
+    const top = selectedLabel();
+    first.editor().view.dom.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }));
+    await flushPromises();
+    const chosen = selectedLabel();
+    expect(chosen).not.toBe(top);
+
+    const counts: number[] = [];
+    const observer = new MutationObserver(() =>
+      counts.push(document.body.querySelectorAll('[role="option"]').length),
+    );
+    observer.observe(document.body, { childList: true, subtree: true });
+    second.editor().chain().setTextSelection(1).insertContent('追記').run();
+    await flushPromises();
+    observer.disconnect();
+    expect(counts).not.toContain(0);
+    expect(first.exposed.getMarkdown()).toContain('追記上');
+    expect(selectedLabel()).toBe(chosen);
+  });
+
   it('同じ文書に結んだ 2 つのエディタで、片方の入力がもう片方に出る', async () => {
     const a = docOf('# 題\n\n本文\n');
     const b = new Y.Doc();
