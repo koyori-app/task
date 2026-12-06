@@ -1390,6 +1390,7 @@ impl TestApp {
             is_suspended: Set(false),
             sessions_revoked_at: Set(None),
             totp_enabled: Set(false),
+            developer_mode: Set(false),
         }
         .insert(&self.state.db)
         .await
@@ -1902,6 +1903,7 @@ pub async fn insert_user(db: &DatabaseConnection, is_admin: bool, is_suspended: 
         is_suspended: Set(is_suspended),
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
+        developer_mode: Set(false),
     }
     .insert(db)
     .await
@@ -1944,6 +1946,7 @@ pub async fn insert_passkey_user(
             Some(password_hash)
         }),
         totp_enabled: Set(false),
+        developer_mode: Set(false),
         is_admin: Set(false),
         is_suspended: Set(false),
         sessions_revoked_at: Set(None),

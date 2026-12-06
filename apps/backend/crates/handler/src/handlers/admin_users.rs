@@ -260,6 +260,7 @@ pub async fn create_user(
         is_suspended: Set(false),
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
+        developer_mode: Set(false),
     };
 
     let model = user.insert(&state.db).await.map_err(|e| {
