@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
 import { expect, fireEvent, waitFor, within } from 'storybook/test';
+import { Dialog } from '@koyori-app/ui-vue';
 import { createPinia, setActivePinia } from 'pinia';
 
 import IdCopyMenu from '@/components/IdCopyMenu.vue';
@@ -52,5 +53,27 @@ export const OnAvatar: Story = {
     await waitFor(() =>
       expect(within(menu).getByRole('menuitem', { name: 'ユーザー ID をコピー' })).toBeVisible(),
     );
+  },
+};
+
+/** モーダルの Dialog の外は inert なので、メニューは Dialog の中に出て、項目へフォーカスが移る */
+export const InModalDialog: Story = {
+  name: 'モーダルの Dialog の中のアバター',
+  render: () => ({
+    components: { Dialog, IdCopyMenu, UserAvatar },
+    setup: () => ({
+      user: { id: '00000000-0000-4000-8000-00000000000b', username: 'alice' },
+    }),
+    template:
+      '<Dialog :open="true" title="タスクの詳細"><UserAvatar :user="user" /></Dialog><IdCopyMenu />',
+  }),
+  play: async () => {
+    const dialog = await within(document.body).findByRole('dialog', { name: 'タスクの詳細' });
+    await fireEvent.contextMenu(within(dialog).getByRole('img', { name: 'alice' }), {
+      clientX: 40,
+      clientY: 40,
+    });
+    const item = await within(dialog).findByRole('menuitem', { name: 'ユーザー ID をコピー' });
+    await waitFor(() => expect(item).toHaveFocus());
   },
 };

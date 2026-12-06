@@ -36,13 +36,15 @@ function onSelect() {
 </script>
 
 <template>
-  <ContextMenu
-    :open="idCopyMenu !== null"
-    :x="idCopyMenu?.x ?? 0"
-    :y="idCopyMenu?.y ?? 0"
-    :label="idCopyMenu ? `${idCopyMenu.name} のメニュー` : 'ID のメニュー'"
-    :items="items"
-    :on-select="onSelect"
-    :on-close="close"
-  />
+  <Teleport :to="idCopyMenu?.container ?? 'body'" :disabled="!idCopyMenu?.container">
+    <ContextMenu
+      :open="idCopyMenu !== null"
+      :x="idCopyMenu?.x ?? 0"
+      :y="idCopyMenu?.y ?? 0"
+      :label="idCopyMenu ? `${idCopyMenu.name} のメニュー` : 'ID のメニュー'"
+      :items="items"
+      :on-select="onSelect"
+      :on-close="close"
+    />
+  </Teleport>
 </template>

@@ -67,7 +67,22 @@ describe('openIdCopyMenu', () => {
     const event = contextmenu();
     openIdCopyMenu(event, target);
     expect(event.defaultPrevented).toBe(true);
-    expect(idCopyMenu.value).toEqual({ ...target, x: 12, y: 34 });
+    expect(idCopyMenu.value).toEqual({ ...target, x: 12, y: 34, container: null });
+  });
+
+  it('開いた dialog の中で開いたら、その dialog をメニューの置き場にする', () => {
+    signIn(true);
+    const dialog = document.createElement('dialog');
+    dialog.setAttribute('open', '');
+    const avatar = dialog.appendChild(document.createElement('span'));
+    document.body.append(dialog);
+    const event = contextmenu();
+    Object.defineProperty(event, 'target', { value: avatar });
+
+    openIdCopyMenu(event, target);
+
+    expect(idCopyMenu.value?.container).toBe(dialog);
+    dialog.remove();
   });
 
   it('内側の対象が先に取ったイベントは無視する', () => {
