@@ -119,14 +119,23 @@ type MenuState<T> = {
 
 function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref<number>) {
   return () => {
+    let query: string | null = null;
     const show = (next: {
+      query: string;
       items: T[];
       command: (item: T) => void;
       clientRect?: (() => DOMRect | null) | null;
     }) => {
-      selected.value = 0;
+      // 他の人の入力でも onUpdate は来る（項目を取り直す間は 0 件で来る）ので、
+      // 打った文字が変わったときだけ先頭へ戻す
+      const same = next.query === query;
+      if (!same) selected.value = 0;
+      else if (next.items.length > 0 && selected.value >= next.items.length) selected.value = 0;
+      query = next.query;
+      // 同じ文字なら項目も同じなので、取り直す間の 0 件は出さない
+      const items = same && next.items.length === 0 && state.value ? state.value.items : next.items;
       state.value = {
-        items: next.items,
+        items,
         command: next.command,
         clientRect: next.clientRect ?? null,
       };
@@ -135,6 +144,7 @@ function suggestionMenu<T>(state: ShallowRef<MenuState<T> | null>, selected: Ref
       onStart: show,
       onUpdate: show,
       onExit: () => {
+        query = null;
         state.value = null;
       },
       onKeyDown: ({ event }: { event: KeyboardEvent }) => {
@@ -818,7 +828,8 @@ defineExpose({ getMarkdown, focus, selectionText, scrollTo, setMarkdown });
   top: 0;
   left: 0;
   color: var(--pointer-color);
-  transition: transform 120ms linear;
+  /* 送る間隔（collab-pointer の SEND_INTERVAL_MS）と同じ長さで補う */
+  transition: transform 250ms linear;
   user-select: none;
 }
 

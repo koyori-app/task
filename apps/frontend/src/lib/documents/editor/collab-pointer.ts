@@ -15,7 +15,7 @@ import type { Awareness } from 'y-protocols/awareness';
 import * as Y from 'yjs';
 
 export const POINTER_FIELD = 'pointer';
-const SEND_INTERVAL_MS = 100;
+const SEND_INTERVAL_MS = 250;
 /** 相手の画面幅の違いで遠くへ飛ばないよう、文字からのずれをこの範囲に収める */
 const MAX_OFFSET_PX = 400;
 /** 相手が送る色。url() などを CSS に入れないよう、色の書き方だけを通す */
@@ -133,6 +133,7 @@ export const RemotePointers = Extension.create<{ awareness: Awareness | null }>(
           let last = 0;
           let pending: ReturnType<typeof setTimeout> | undefined;
           let latest: { x: number; y: number } | null = null;
+          let sent = 'null';
           const send = () => {
             pending = undefined;
             last = performance.now();
@@ -149,6 +150,10 @@ export const RemotePointers = Extension.create<{ awareness: Awareness | null }>(
                 dy: Math.round(latest.y - coords.top),
               };
             }
+            // 同じ位置なら送らない（setLocalStateField は変わらなくても送信を起こす）
+            const key = JSON.stringify(pointer);
+            if (key === sent) return;
+            sent = key;
             awareness.setLocalStateField(POINTER_FIELD, pointer);
           };
           const onMove = (event: MouseEvent) => {
@@ -160,6 +165,7 @@ export const RemotePointers = Extension.create<{ awareness: Awareness | null }>(
             clearTimeout(pending);
             pending = undefined;
             latest = null;
+            sent = 'null';
             awareness.setLocalStateField(POINTER_FIELD, null);
           };
           awareness.on('change', refresh);
