@@ -436,6 +436,32 @@ async fn first_initial_state_wins() {
     fx.cleanup(&[]).await;
 }
 
+/// 中継が弱めた ETag（`W/"..."`）でも初期化できる。違う本文の弱い ETag・`*`・空文字は 409。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn init_accepts_weak_etag() {
+    let fx = Fixture::new("base\n").await;
+    let a = fx.owner().await;
+    let etag = a.collab().await["file"]["etag"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let state = full_state(&base_doc());
+
+    // `*` と空文字（ヘッダーが消された古いフロント）は本文を確かめられないので通さない
+    for bad in ["W/\"sha256:0\"", "*", ""] {
+        let res = a.init(&state, 1, bad).await;
+        assert_eq!(res.status(), StatusCode::CONFLICT, "{bad}");
+    }
+    assert!(a.collab().await["collab"].is_null());
+
+    let res = a.init(&state, 1, &format!("W/{etag}")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!a.collab().await["collab"].is_null());
+
+    fx.cleanup(&[]).await;
+}
+
 /// 更新を重複・逆順で送っても同じ文書になる。
 #[tokio::test]
 #[serial_test::serial(drive)]

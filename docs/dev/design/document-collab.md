@@ -19,7 +19,7 @@ sidebar:
 | メソッドとパス | 本文 | 応答 |
 |---|---|---|
 | `GET /collab` | | `{ collab: 状態 \| null, file }`。状態が無ければ `null` |
-| `POST /collab` | `{ state, schema, etag }` | 状態。既にあれば出されたものを捨てて既存を返す。`etag` が今の本文と違えば 409 |
+| `POST /collab` | `{ state, schema, etag }` | 状態。既にあれば出されたものを捨てて既存を返す。`etag` は `GET /collab` の `file.etag`（中継が書き換える `ETag` ヘッダーは使わない）。今の本文と違えば 409 |
 | `POST /collab/updates` | `{ epoch, schema, update }` | `{ seq }` |
 | `POST /collab/awareness` | `{ update }` | 204。保存せず中継だけする |
 | `POST /collab/flush` | `{ epoch, schema, seq, markdown }` | `{ file, flushed_seq }` |

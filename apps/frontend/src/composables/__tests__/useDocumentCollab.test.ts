@@ -123,7 +123,8 @@ class FakeServer {
     }
     switch (route) {
       case 'content':
-        return new Response(this.body, { headers: { ETag: '"e0"' } });
+        // 本番の Cloudflare は圧縮時に ETag を弱める。init はこれでなく GET の JSON の etag を送る
+        return new Response(this.body, { headers: { ETag: 'W/"e0"' } });
       case 'get':
         return Response.json({ collab: this.collab(), file: FILE });
       case 'init': {
