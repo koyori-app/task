@@ -128,15 +128,10 @@ const props = withDefaults(
     error?: boolean;
     deleteDisabled?: boolean;
     /**
-     * 'page'（既定）はフルページ用に広画面で 3 カラムへ展開する。
-     * 'pane' は分割ビューの狭い右ペイン用に常に 1 カラムで縦積みにする。
-     */
-    layout?: 'page' | 'pane';
-    /**
      * サーバ (+data.ts) の renderDescription 出力。descriptionSource が最新の
      * task.description と厳密一致するときだけ KFM HTML として v-html 表示する。
      * null / 未指定・不一致はプレーンテキスト表示へフォールバックする
-     * (分割ビューのペイン等、サーバ生成 HTML を持たない消費側)。
+     * (オーバーレイのペイン等、サーバ生成 HTML を持たない消費側)。
      * v-html に入れてよいのはこの prop だけ — task.description (生テキスト) を
      * v-html へ流す経路を作ってはならない (SSR/sanitize 契約: @/lib/markup-renderer)。
      */
@@ -149,7 +144,7 @@ const props = withDefaults(
      */
     descriptionSource?: string | null;
     /**
-     * 器が右上に閉じるボタンを重ねるか（既定 true。オーバーレイと分割ビューのペイン）。
+     * 器が右上に閉じるボタンを重ねるか（既定 true。オーバーレイ）。
      * true の間は、上部バーと右の列の見出しの右端を閉じるボタンの分だけ空ける。フルページは false を渡し、
      * 上部バーの右端を本文の右端に、見出しの右端をコメント欄の右端にそろえる。
      */
@@ -751,29 +746,25 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
       <!--
         スクロールする器はこの div。左右 2 列に割るのは lg 以上だけで、そこでは
         本文と履歴がそれぞれ内側でスクロールする（親は lg:overflow-hidden で止める）。
-        ペイン表示と lg 未満は 1 列に積むので、ここが唯一のスクロール容器になる。
-        親（SplitPane のペイン / オーバーレイの Dialog）は高さを固定するため、
+        lg 未満は 1 列に積むので、ここが唯一のスクロール容器になる。
+        親（オーバーレイの Dialog など）は高さを固定するため、
         ここに overflow を持たせないと、はみ出した分に到達できなくなる。
         スクロールする器（この div・本文の main・履歴の列）は relative にする。sr-only などの absolute の
         要素の基準が器の外（Dialog など）になると、列の奥の要素が外の器のはみ出しになり、
         Dialog ごとスクロールする（TASK-615）
       -->
       <div
-        class="relative flex min-h-0 flex-1 flex-col overflow-y-auto"
-        :class="layout === 'pane' ? 'gap-6 px-4 py-4' : 'lg:flex-row lg:overflow-hidden'"
+        class="relative flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden"
       >
-        <div class="flex min-w-0 flex-col" :class="layout === 'pane' ? '' : 'lg:min-h-0 lg:flex-1'">
+        <div class="flex min-w-0 flex-col lg:min-h-0 lg:flex-1">
           <!--
           上部バー。共有は対応する機能がまだ無いので disabled で置く（押せるのに何も起きない状態にはしない）。
-          右端は本文の右端にそろえる。器が閉じるボタンを重ねる間は、1 列に積む幅（lg 未満・ペイン）でだけ
+          右端は本文の右端にそろえる。器が閉じるボタンを重ねる間は、1 列に積む幅（lg 未満）でだけ
           その分を空ける。2 列では閉じるボタンは右の列の上にある。
         -->
           <header
-            class="flex h-12 shrink-0 items-center gap-1 border-b px-3"
-            :class="[
-              layout === 'pane' ? '' : 'lg:px-6',
-              reserveClose ? (layout === 'pane' ? 'pr-12' : 'pr-12 lg:pr-6') : '',
-            ]"
+            class="flex h-12 shrink-0 items-center gap-1 border-b px-3 lg:px-6"
+            :class="reserveClose ? 'pr-12 lg:pr-6' : ''"
             data-task-detail-topbar
           >
             <div class="ml-auto flex items-center gap-1">
@@ -809,12 +800,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
           </header>
 
           <main
-            class="flex min-w-0 flex-col gap-5"
-            :class="
-              layout === 'pane'
-                ? ''
-                : 'lg:relative lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:px-6 lg:py-5'
-            "
+            class="flex min-w-0 flex-col gap-5 lg:relative lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:px-6 lg:py-5"
           >
             <!--
               題の上の行。種別のチップと、消費側が足す札（実装の PR のピル）を 1 行に並べる。
@@ -1548,20 +1534,11 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
           </main>
         </div>
 
-        <aside
-          class="flex min-w-0 flex-col"
-          :class="
-            layout === 'pane'
-              ? 'gap-3 border-t pt-4'
-              : 'lg:min-h-0 lg:w-[19rem] lg:shrink-0 lg:border-l'
-          "
-        >
+        <aside class="flex min-w-0 flex-col lg:min-h-0 lg:w-[19rem] lg:shrink-0 lg:border-l">
           <!-- 列の見出し。左の上部バーと高さを揃える。器が閉じるボタンを重ねる間だけ、右端をその分空ける -->
           <div
-            class="flex items-center gap-1"
-            :class="
-              layout === 'pane' ? '' : ['h-12 shrink-0 border-b px-4', reserveClose ? 'pr-12' : '']
-            "
+            class="flex h-12 shrink-0 items-center gap-1 border-b px-4"
+            :class="reserveClose ? 'pr-12' : ''"
             data-task-activity-heading
           >
             <h2 class="text-sm font-semibold">アクティビティ</h2>
@@ -1570,10 +1547,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
             </div>
           </div>
 
-          <div
-            class="flex min-h-0 flex-1 flex-col"
-            :class="layout === 'pane' ? '' : 'lg:px-4 lg:pt-3'"
-          >
+          <div class="flex min-h-0 flex-1 flex-col lg:px-4 lg:pt-3">
             <slot name="sidebar" />
           </div>
         </aside>

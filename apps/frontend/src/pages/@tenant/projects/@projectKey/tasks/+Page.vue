@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import {
-  LazyTaskDetailPane as TaskDetailPane,
   LazyCreateTaskDialog as CreateTaskDialog,
   LazyTaskDetailOverlay as TaskDetailOverlay,
 } from '@/components/lazy-components';
@@ -29,16 +28,11 @@ import {
   useTable,
 } from '@tanstack/vue-table';
 import { PhRows, PhTable } from '@phosphor-icons/vue';
-import { computed, h, onMounted, ref, watch, type Component } from 'vue';
+import { computed, h, ref, watch, type Component } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
-import {
-  StorageSerializers,
-  createReusableTemplate,
-  useLocalStorage,
-  useMediaQuery,
-} from '@vueuse/core';
+import { useMediaQuery } from '@vueuse/core';
 
 import {
   AvatarGroup,
@@ -49,7 +43,6 @@ import {
   DataListRow,
   Dropdown,
   Pagination,
-  SplitPane,
   type DataListColumn,
   type DataListProps,
   type DropdownItem,
@@ -68,7 +61,6 @@ import {
 import { PRIORITY_CONFIG, formatDeadline, taskDetailHref, taskSeqKey } from '@/lib/task-display';
 import type { components } from '@/generated/api';
 import { buildTasksListQueryParams, taskListPlaceholderData } from './task-list-query';
-import { keepTaskListFocusAcrossSplit } from './task-list-split-focus';
 import { popOverlayParent, pushOverlayParent } from '@/components/tasks/overlay-parent-stack';
 import {
   DEFAULT_TASK_LIST_QUERY,
@@ -144,7 +136,7 @@ const {
   projectsQuery,
 } = useResolvedProjectId(tenantId, projectKey);
 
-// ---- 分割ビュー: 選択タスクと詳細ペイン ----
+// ---- 選択タスクと詳細のオーバーレイ ----
 // selectedTaskId は URL/詳細ページと同形の seq key（例: "ENG-42"）を保持する。
 // これにより詳細クエリのキャッシュがフルページ詳細（@taskId）と共有される。
 const selectedTaskId = ref<string | null>(null);
@@ -152,37 +144,12 @@ const selectedTaskId = ref<string | null>(null);
 // 一覧の行・タスク作成・プロジェクト切替のように外から選択が変わったら捨てる。
 const overlayParentStack = ref<string[]>([]);
 
-// 広い画面でのみ inline 分割を出す。狭い画面は従来どおり詳細ページへ遷移させる。
+// 広い画面では表示形式（List / Table）によらず詳細をオーバーレイ（overlayTaskSeqKey）で開く。
+// 狭い画面は従来どおり詳細ページへ遷移させる。
 const canInline = useMediaQuery('(min-width: 1024px)');
 // Table と検索結果の列を畳む幅。サイドバーをドロワーに替える境目（+Layout.vue）に揃える
 const isNarrow = useMediaQuery('(max-width: 768px)');
-// Table 表示だけが右ペインを出す。List 表示の詳細はオーバーレイ（overlayTaskSeqKey）。
-const showDetail = computed(() => canInline.value && !!selectedTaskId.value && !isListView.value);
-
-// 一覧は詳細の開閉で SplitPane の内と外を行き来するので、テンプレートを 1 か所で定義して使い回す。
-const [DefineTaskList, ReuseTaskList] = createReusableTemplate();
-const pageRoot = ref<HTMLElement | null>(null);
-const taskListEl = ref<HTMLElement | null>(null);
 const taskListScroller = ref<HTMLElement | null>(null);
-keepTaskListFocusAcrossSplit(
-  () => (showDetail.value ? selectedTaskId.value : null),
-  pageRoot,
-  taskListEl,
-  taskListScroller,
-);
-// 一覧ペインの幅（px）。境界を動かした値だけを残し、無ければ mount 時の親の幅の 60%。
-const savedListPaneSize = useLocalStorage<number | null>('tasks-split-view', null, {
-  serializer: StorageSerializers.number,
-});
-const listPaneSize = ref<number>();
-onMounted(() => {
-  listPaneSize.value =
-    savedListPaneSize.value ?? Math.round((pageRoot.value?.clientWidth ?? 0) * 0.6);
-});
-function onListPaneSizeChange(size: number) {
-  listPaneSize.value = size;
-  savedListPaneSize.value = size;
-}
 
 // 一覧の状態（選択・ページ・検索語・ラベル・並び替え）を URL クエリから読む
 // （クライアントのみ）。復元先の ref はこの後で定義するので、値だけ先に取る。
@@ -203,13 +170,13 @@ watch(projectKey, () => {
 });
 
 /**
- * 行のクリック。広い画面では右ペインで開き、狭い画面は詳細ページへ送る。
+ * 行のクリック。広い画面ではオーバーレイで開き、狭い画面は詳細ページへ送る。
  *
  * **判定は描画時ではなくクリック時に読む。** `useMediaQuery` は
  * `useSupported`（内部で `useMounted`）に依存するためマウント前は必ず false で、
  * マウント後に true へ変わる。この値を列定義の `cell` へ焼き込むと、TanStack の
  * `FlexRender` がセルを描き直さず false のまま固まり、広い画面なのに詳細ページへ
- * 飛ぶ（右ペインは出ているのに一覧のクリックだけ遷移する形で本番で発生した）。
+ * 飛ぶ（詳細は開けるのに一覧のクリックだけ遷移する形で本番で発生した）。
  */
 function onSelectRow(seqId: number) {
   if (!canInline.value) {
@@ -222,7 +189,7 @@ function onSelectRow(seqId: number) {
 
 /**
  * 行のブロック関係のチップと、そのホバーカードの「ブロック関係を編集」。
- * 広い画面は詳細（List はオーバーレイ、Table は右ペイン）で開いてブロック関係へ送り、
+ * 広い画面は詳細のオーバーレイで開いてブロック関係へ送り、
  * 狭い画面は詳細ページの `#blocking` へ遷移する。同じタスクでも nonce を進めて送り直す
  */
 const focusBlocking = ref<{ key: string; nonce: number } | null>(null);
@@ -244,10 +211,6 @@ function openBlockingSection(seqId: number) {
   const nonce = (focusBlocking.value?.nonce ?? 0) + 1;
   onSelectRow(seqId);
   focusBlocking.value = { key: taskSeqKey(projectKey.value, seqId), nonce };
-}
-
-function closeDetail() {
-  selectedTaskId.value = null;
 }
 
 function isRowActive(seqId: number) {
@@ -465,14 +428,12 @@ const rowMutations = useTaskRowMutations({
   tenantId: () => tenantId.value,
   projectId: () => projectId.value,
 });
-// ---- List 表示: 詳細のオーバーレイ ----
+// ---- 詳細のオーバーレイ ----
 //
-// 選択は表示形式によらず selectedTaskId に一本化し、List 表示のときだけ
+// 選択は表示形式によらず selectedTaskId に一本化し、広い画面ではそのまま
 // オーバーレイとして読み替える。ここを別の ref に分けると、検索結果のクリックや
-// タスク作成のように selectedTaskId しか触らない経路が List 表示で無反応になる。
-const overlayTaskSeqKey = computed(() =>
-  isListView.value && canInline.value ? selectedTaskId.value : null,
-);
+// タスク作成のように selectedTaskId しか触らない経路が無反応になる。
+const overlayTaskSeqKey = computed(() => (canInline.value ? selectedTaskId.value : null));
 
 /**
  * 閉じても最後に開いたタスクを持ち続け、オーバーレイを外さずに open だけを false にする。
@@ -506,12 +467,6 @@ function openTaskRefFromOverlay(ref: TaskRefLink) {
   // 一覧と ?selected= は 1 プロジェクト分なので、別プロジェクトのタスクは詳細ページへ送る
   if (ref.projectKey !== projectKey.value) return void navigate(ref.href);
   openInOverlay(ref.seqKey);
-}
-
-/** 分割ビューの説明の KEY-N。子タスクと同じく右ペインの選択を差し替える */
-function openTaskRefInPane(ref: TaskRefLink) {
-  if (ref.projectKey !== projectKey.value) return void navigate(ref.href);
-  selectedTaskId.value = ref.seqKey;
 }
 
 function openInOverlay(next: string) {
@@ -713,7 +668,7 @@ function onTaskCreated(task: CreatedTask, { keepOpen }: { keepOpen: boolean }) {
   // 続けて作成するときは開いたままにする（一覧はダイアログが invalidate する）
   if (keepOpen) return;
   isCreateDialogOpen.value = false;
-  // 分割ビューが出せる画面では作成タスクを右ペインで開く。狭い画面は詳細ページへ遷移。
+  // 広い画面では作成タスクをオーバーレイで開く。狭い画面は詳細ページへ遷移。
   if (canInline.value) {
     overlayParentStack.value = [];
     selectedTaskId.value = taskSeqKey(projectKey.value, task.seq_id);
@@ -1019,7 +974,7 @@ const columnItems = computed<DropdownItem[]>(() =>
 </script>
 
 <template>
-  <div ref="pageRoot" class="flex min-h-0 flex-1 flex-col gap-3">
+  <div class="flex min-h-0 flex-1 flex-col gap-3">
     <!-- ローディング / エラー表示 -->
     <div v-if="isInitialLoading" class="flex justify-center py-8">
       <Loader2 class="h-6 w-6 animate-spin text-muted-foreground" />
@@ -1045,10 +1000,10 @@ const columnItems = computed<DropdownItem[]>(() =>
       プロジェクトが見つかりません
     </div>
 
-    <!-- 一覧（左）＋ 詳細ペイン（右）の分割ビュー。詳細が閉じているときは一覧だけ -->
+    <!-- 一覧。詳細はオーバーレイで開く -->
     <template v-else-if="canCreate">
-      <DefineTaskList>
-        <div ref="taskListEl" class="@container flex h-full min-h-0 flex-col gap-3">
+      <div class="flex min-h-0 flex-1 flex-col">
+        <div class="@container flex h-full min-h-0 flex-col gap-3">
           <div class="flex items-center gap-2">
             <TaskQueryField
               v-model="query"
@@ -1304,41 +1259,10 @@ const columnItems = computed<DropdownItem[]>(() =>
             />
           </div>
         </div>
-      </DefineTaskList>
-
-      <!-- text-base: SplitPane のルートが付ける koyori の文字サイズを、一覧・詳細では使わない -->
-      <SplitPane
-        v-if="showDetail"
-        label="タスク一覧と詳細"
-        primary-id="task-list-pane"
-        :size="listPaneSize"
-        :min-size="320"
-        :min-secondary-size="280"
-        :on-size-change="onListPaneSizeChange"
-        class="min-h-0 flex-1 text-base"
-      >
-        <template #primary>
-          <ReuseTaskList />
-        </template>
-        <template #secondary>
-          <TaskDetailPane
-            :key="selectedTaskId ?? ''"
-            :tenant-display-id="tenantDisplayId"
-            :project-key="projectKey"
-            :task-id="selectedTaskId ?? ''"
-            :focus-blocking-nonce="focusBlockingNonce"
-            @close="closeDetail"
-            @open-task="openOverlay"
-            @open-task-ref="openTaskRefInPane"
-          />
-        </template>
-      </SplitPane>
-      <div v-else class="flex min-h-0 flex-1 flex-col">
-        <ReuseTaskList />
       </div>
     </template>
 
-    <!-- List 表示の詳細は分割ではなくオーバーレイ -->
+    <!-- 詳細は表示形式によらずオーバーレイ -->
     <TaskDetailOverlay
       v-if="overlayRenderedTaskSeqKey"
       :key="overlayRenderedTaskSeqKey"

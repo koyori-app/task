@@ -17,7 +17,7 @@ KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラ�
 | 描画する箇所 | 描画する場所 | profile | scope | KEY-N のリンク | メンションのチップ | 本文の上限（文字数） |
 |---|---|---|---|---|---|---|
 | タスク詳細（`tasks/@taskId/+data.ts` から `TaskDetailHub`） | サーバー | github | `task-<uuid>` | あり | あり | 100,000 |
-| 分割ビューとオーバーレイ（`TaskDetailPane`） | サーバー（内部エンドポイント） | github | `task-<uuid>` | あり | あり | 65,536 |
+| オーバーレイ（`TaskDetailPane`） | サーバー（内部エンドポイント） | github | `task-<uuid>` | あり | あり | 65,536 |
 | ドキュメント詳細（`docs/@fileId/+data.ts`、編集プレビューは内部エンドポイント） | サーバー | github | `doc-<file_id>` | あり | なし | 65,536 |
 | コメント（`CommentBody`。[コメントとアクティビティ](/dev/features/tasks/collaboration)） | サーバー（内部エンドポイント） | comment | `comment-<id>` | あり | あり | 65,536 |
 | レビュー指摘（`ReviewFindingBody`） | サーバー（内部エンドポイント） | comment | `finding-<id>` | あり | なし | 65,536 |
@@ -160,7 +160,7 @@ GitHub 互換の境界仕様をテストで固定している。
 
 ### クリックの扱い
 
-分割ビューとオーバーレイ（`TaskDetailPane`）の中では、修飾キーなしの左クリックを横取りし、ページ遷移せず同じ領域の中で開く（`open-task-ref`）。規則は次のとおりである。
+オーバーレイ（`TaskDetailPane`）の中では、修飾キーなしの左クリックを横取りし、ページ遷移せず同じ領域の中で開く（`open-task-ref`）。規則は次のとおりである。
 
 - オーバーレイは子タスクと同じく戻り先を積む
 - タスク一覧は 1 プロジェクト分なので、別プロジェクトの KEY-N は詳細ページへ移動する
@@ -364,7 +364,7 @@ scope 付き描画では脚注 id（`fn-*` / `fnref-*`）に加え、`footnote-l
 
 ## クライアントからの描画（POST /internal/render-description）
 
-選択がクライアント操作の画面（タスク一覧の分割ビュー）や入力中のプレビュー（ドキュメントの編集）、クライアントで取得するコメントとレビュー指摘は、`+data.ts` が追従できない。これらは Elysia の内部エンドポイント（`apps/frontend/server/middlewares/render-description.ts`）へ本文を送り、HTML だけを受け取る。KFM 一式を client bundle へ載せない（+417.5 KB）ためのエンドポイントである。
+選択がクライアント操作の画面（タスク一覧のオーバーレイ）や入力中のプレビュー（ドキュメントの編集）、クライアントで取得するコメントとレビュー指摘は、`+data.ts` が追従できない。これらは Elysia の内部エンドポイント（`apps/frontend/server/middlewares/render-description.ts`）へ本文を送り、HTML だけを受け取る。KFM 一式を client bundle へ載せない（+417.5 KB）ためのエンドポイントである。
 
 入口では描画の前に二つを確認する。CPU を使う処理を誰でも実行できる状態にしないためである。
 
