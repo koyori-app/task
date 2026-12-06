@@ -18,6 +18,7 @@ import { parseEmbed } from '@/lib/remark-kfm-embed/_parse';
 import { KFM_MERMAID_TAG } from '@/lib/remark-kfm-mermaid/_tag';
 import { parseGithubPermalink } from '@/lib/remark-kfm-permalink/_parse';
 import { KFM_PERMALINK_TAG } from '@/lib/remark-kfm-permalink/_tag';
+import { MarkdownClipboard, TableSelectAll } from './clipboard';
 import { deleteIndent, indent, newlineAndIndent, outdent } from './code-indent';
 import { codeTitle } from './markdown';
 import type { MentionSource } from './mention';
@@ -519,5 +520,7 @@ export function editorExtensions(context: EditorContext = {}): Extensions {
       mention: mentionView(context.mentions),
     }),
     PermalinkPreview,
+    TableSelectAll,
+    MarkdownClipboard,
   ];
 }
