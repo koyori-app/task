@@ -340,8 +340,12 @@ export function createCollabSession(options: CollabSessionOptions) {
       .catch(() => null);
   }
 
-  /** 状態が無いので、本文から作って出す。作れなければ null */
-  async function initialize(): Promise<CollabState | null> {
+  /**
+   * 状態が無いので、本文から作って出す。作れなければ null。
+   * etag は本文より先に取った GET の JSON のもの。中継（Cloudflare）が ETag ヘッダーを
+   * 弱めたり消したりしても変わらず、本文がその後に変わればサーバーが 409 にする
+   */
+  async function initialize(etag: string): Promise<CollabState | null> {
     const content = await driveFileContentQueryOptions(options.fileId)
       .queryFn({ signal: new AbortController().signal })
       .catch(() => null);
@@ -356,7 +360,7 @@ export function createCollabSession(options: CollabSessionOptions) {
         body: {
           state: toBase64(state),
           schema: options.schemaVersion,
-          etag: content.etag ?? '',
+          etag,
         },
       })
       .then(unavailable)
@@ -406,7 +410,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       snapshot.reset = true;
     }
     if (!collab) {
-      collab = await initialize();
+      collab = await initialize(result.data.file.etag);
       if (!collab) return;
     }
     if (epoch !== null && collab.epoch !== epoch) {

@@ -174,7 +174,8 @@ pub async fn init<C: ConnectionTrait>(
         };
         return compose(txn, row).await;
     }
-    if etag != file_etag(file) {
+    // 中継（Cloudflare）が弱めた `W/"..."` も同じ本文として扱う。本文の ETag は内容のハッシュなので弱い比較で足りる
+    if etag.strip_prefix("W/").unwrap_or(etag) != file_etag(file) {
         return Err(AppError::ConflictDetail("本文が変わっています".to_string()));
     }
     if file.size as usize > MAX_DOC_BYTES || state.len() > MAX_STATE_BYTES {
