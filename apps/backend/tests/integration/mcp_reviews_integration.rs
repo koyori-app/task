@@ -259,7 +259,7 @@ async fn submit_review_rejects_malformed_input_without_creating() {
     .await;
     assert_eq!(
         outcome.error(),
-        "`head_sha` must be the full 40-character commit SHA (got: 60cdd77)"
+        "`head_sha` must be the full commit SHA (40 or 64 lowercase hex characters) (got: 60cdd77)"
     );
 
     let outcome = submit(
@@ -726,7 +726,7 @@ async fn submit_review_reads_head_sha_without_the_surrounding_whitespace() {
     .json();
     assert_eq!(created["head_sha"], HEAD, "{created}");
 
-    // 空白を落としても 40 桁でなければ弾く
+    // 空白を落としても 40 桁か 64 桁でなければ弾く
     let outcome = call(
         &app,
         &token,
@@ -736,6 +736,50 @@ async fn submit_review_reads_head_sha_without_the_surrounding_whitespace() {
     .await;
     assert_eq!(
         outcome.error(),
-        "`head_sha` must be the full 40-character commit SHA (got: 60cdd77)"
+        "`head_sha` must be the full commit SHA (40 or 64 lowercase hex characters) (got: 60cdd77)"
     );
+}
+
+/// SHA-256 の repo の 64 桁も受け、その前後の桁数・大文字は弾く（TASK-129）
+#[tokio::test]
+async fn submit_review_takes_a_sha_256_head_sha() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let digits = HEAD.repeat(2);
+
+    let sha256 = &digits[..64];
+    let created = call(
+        &app,
+        &token,
+        "submit_review",
+        json!({ "project": fx.project_key, "pr": 6, "head_sha": format!("{sha256}\n") }),
+    )
+    .await
+    .json();
+    assert_eq!(created["head_sha"], sha256, "{created}");
+
+    for sha in [
+        digits[..39].to_string(),
+        digits[..41].to_string(),
+        digits[..63].to_string(),
+        digits[..65].to_string(),
+        sha256.to_uppercase(),
+    ] {
+        let outcome = call(
+            &app,
+            &token,
+            "submit_review",
+            json!({ "project": fx.project_key, "pr": 6, "head_sha": sha }),
+        )
+        .await;
+        assert_eq!(
+            outcome.error(),
+            format!(
+                "`head_sha` must be the full commit SHA (40 or 64 lowercase hex characters) (got: {sha})"
+            ),
+            "{} 桁",
+            sha.len()
+        );
+    }
 }

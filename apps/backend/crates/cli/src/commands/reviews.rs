@@ -551,7 +551,8 @@ pub fn parse_submit_payload(
             .and_then(Value::as_str)
             .unwrap_or_default();
         return Err(CliError::validation(format!(
-            "`head_sha` must be the full 40-character commit SHA (got: {raw})"
+            "`head_sha` must be {} (got: {raw})",
+            common::validation::COMMIT_SHA_EXPECTED
         )));
     }
 
@@ -885,7 +886,7 @@ mod tests {
     use payload::reviews::SeverityStateCount;
     use serde_json::json;
 
-    /// 40 桁の小文字 16 進。ゲートが厳密一致で比べるので、短縮 SHA は投入時に弾かれる。
+    /// 40 桁の小文字 16 進（SHA-1）。ゲートが厳密一致で比べるので、短縮 SHA は投入時に弾かれる。
     const HEAD_SHA: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
 
     fn valid_round() -> Value {
@@ -925,6 +926,21 @@ mod tests {
         assert_eq!(payload.findings[0].line, Some(42));
     }
 
+    /// SHA-256 の repo の 64 桁も受ける。前後の空白（`git rev-parse` の改行など）は落とす
+    #[test]
+    fn accepts_a_sha_256_head_sha_and_trims_it() {
+        let sha256 = HEAD_SHA.repeat(2)[..64].to_string();
+        for raw in [
+            sha256.clone(),
+            format!("{sha256}\n"),
+            format!("{HEAD_SHA}\n"),
+        ] {
+            let payload = parse_submit_payload(&json!({ "pr": 1, "head_sha": raw }), None)
+                .unwrap_or_else(|err| panic!("{raw:?}: {}", err.message));
+            assert_eq!(payload.head_sha, raw.trim(), "{raw:?}");
+        }
+    }
+
     #[test]
     fn accepts_a_round_with_no_findings_and_no_summary() {
         // 「指摘なし」の記録も 1 ラウンドとして正当
@@ -955,17 +971,27 @@ mod tests {
     /// なので書き間違えやすく、通してしまうとそのラウンドは指摘を全部解消しても
     /// 抜けられない（「同じ commit に見えるのに再レビューが要る」と出る）。
     #[test]
-    fn rejects_a_head_sha_that_is_not_forty_lowercase_hex_digits() {
-        for sha in [
+    fn rejects_a_head_sha_that_is_not_40_or_64_lowercase_hex_digits() {
+        let digits = |len: usize| HEAD_SHA.repeat(2)[..len].to_string();
+        let mut cases: Vec<String> = [
             "60cdd77",                                   // 短縮 SHA
             "60CDD7795F94FA4E4148CE996C2EFB4C363E3F5E",  // 大文字
             "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e0", // 41 桁
             "zzcdd7795f94fa4e4148ce996c2efb4c363e3f5e",  // 16 進でない文字
-        ] {
+        ]
+        .iter()
+        .map(|sha| sha.to_string())
+        .collect();
+        // SHA-1 と SHA-256 の桁数の前後
+        cases.extend([39, 41, 63, 65].map(digits));
+        cases.push(digits(64).to_uppercase());
+        // 二つの SHA が改行で区切られたものは、前後の空白を落としても一つの SHA ではない
+        cases.push(format!("{HEAD_SHA}\n{HEAD_SHA}"));
+        for sha in cases {
             let err = parse_submit_payload(&json!({ "pr": 1, "head_sha": sha }), None).unwrap_err();
             assert!(
                 err.message
-                    .contains("must be the full 40-character commit SHA"),
+                    .contains("must be the full commit SHA (40 or 64 lowercase hex characters)"),
                 "{sha}: {}",
                 err.message
             );

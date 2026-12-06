@@ -268,7 +268,7 @@ const rounds: Round[] = [3, 2, 1].map((round) => ({
   project_id: PROJECT_UUID,
   pr_number: 231,
   round,
-  // API は 40 桁の小文字 16 進しか受け付けない。短縮 SHA をモックに置くと、
+  // API は 40 桁か 64 桁の小文字 16 進しか受け付けない。短縮 SHA をモックに置くと、
   // 実データでは起きない見え方（表示側の slice 前提など）を通してしまう
   head_sha: round === 3 ? HEAD_SHA : `${round}7bd214c8e0198a7b6c5d4e3f2a1b0c9d8e7f6a5`,
   reviewer,

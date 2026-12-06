@@ -58,6 +58,8 @@ describe('parseGithubPermalink', () => {
   it.each([
     ['ブランチ名', 'https://github.com/acme/backend/blob/main/src/a.rs#L3'],
     ['短縮 SHA', `https://github.com/acme/backend/blob/${SHA.slice(0, 7)}/src/a.rs#L3`],
+    // GitHub の repo は SHA-1 だけを持つ。64 桁（SHA-256）は GitHub のパーマリンクではない
+    ['64 桁の SHA', `https://github.com/acme/backend/blob/${SHA}${SHA.slice(0, 24)}/src/a.rs#L3`],
     ['行の指定なし', `${BASE}/src/a.rs`],
     ['行でない fragment', `${BASE}/README.md#usage`],
     ['end < start', `${BASE}/src/a.rs#L10-L3`],
