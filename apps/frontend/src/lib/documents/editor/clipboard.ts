@@ -9,7 +9,7 @@ import { CellSelection, TableMap, findTable } from '@tiptap/pm/tables';
 import { docToMarkdown } from './markdown';
 
 /** 表の中なら、その表の全セルを選ぶ。既に全セルを選んでいれば false（文書の全体の選択に任せる） */
-export function selectTable(editor: Editor): boolean {
+function selectTable(editor: Editor): boolean {
   const { selection } = editor.state;
   const table = findTable(selection.$from);
   if (!table) return false;
@@ -46,7 +46,7 @@ function mentionsToText(fragment: Fragment): Fragment {
  * 選んだ範囲の Markdown。1 つのブロックの中だけを選んだときは行頭の記号を付けず、
  * コードの中だけなら生の文字にする。変換できない形は空文字（既定の文字の取り出しに任せる）
  */
-export function sliceToMarkdown(slice: Slice): string {
+function sliceToMarkdown(slice: Slice): string {
   let content = mentionsToText(slice.content);
   let { openStart, openEnd } = slice;
   let parent: PMNode | null = null;
