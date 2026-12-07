@@ -13,7 +13,7 @@ use wiremock::MockServer;
 
 pub const TENANT: &str = "99999999-9999-4999-8999-999999999999";
 pub const PROJECT_ID: &str = "11111111-1111-4111-8111-111111111111";
-/// 40 桁の小文字 16 進。ゲートが厳密一致で比べるので、短縮 SHA は投入時に弾かれる。
+/// 40 桁の小文字 16 進（SHA-1）。ゲートが厳密一致で比べるので、短縮 SHA は投入時に弾かれる。
 pub const HEAD_SHA: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
 
 pub struct Harness {

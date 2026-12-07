@@ -14,7 +14,7 @@ path = "src/lib.rs"
 [dependencies]
 # API の型は backend と共有する。二重に持つと綴りとフィールド名が黙って食い違う。
 entity = { path = "../entity" }
-# 送信前の検証は backend と同じ規則を使う（40 桁の commit SHA など）。
+# 送信前の検証は backend と同じ規則を使う（40 桁か 64 桁の commit SHA など）。
 common = { path = "../common" }
 payload = { path = "../payload" }
 chrono = { version = "0.4", default-features = false, features = ["serde"] }

@@ -258,7 +258,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 }
 ```
 
-`head_sha` は 40 桁の小文字 16 進で書く。CLI（終了コード 2）と API（400）の両方で弾く。
+`head_sha` は 40 桁（SHA-1）か 64 桁（SHA-256 の repo）の小文字 16 進で書く。CLI（終了コード 2）と API（400）の両方で弾く。
 
 終了コードは失敗の理由を区別する。
 
@@ -292,7 +292,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 | `integration_id` / `repo_owner` / `repo_name` | ラウンドを出した時点の GitHub 連携と、その連携先リポジトリの保存値。連携が無ければ `integration_id` は NULL、`repo_owner` / `repo_name` は空文字列 |
 | `pr_number` | PR 番号 |
 | `round` | PR 内の連番（1 始まり） |
-| `head_sha` | レビュー時点の PR head（裏取りした commit の記録）。40 桁の小文字 16 進のみ受け付ける |
+| `head_sha` | レビュー時点の PR head（裏取りした commit の記録）。40 桁か 64 桁の小文字 16 進のみ受け付ける。列は長さを縛らない `VARCHAR` で、64 桁も切らずに保存する |
 | `reviewer_id` | ラウンドを作成した利用者（PAT の持ち主。AI もこの利用者として動く） |
 | `summary` | 総評（markdown） |
 | `pr_title` / `pr_author` | 表示用の PR メタ。要約コメント投稿ジョブが GitHub から取得してキャッシュする。連携なし・取得失敗時は空のままで PR 番号だけ表示する |
@@ -600,3 +600,4 @@ PR の一覧と PR の詳細の 2 画面である。
 | 2026-11-22 | PR 一覧の行に `unresolved_fixed`・`repository`・`host`・`html_url` を足す | 一覧の High・Medium / Low・Nit / 承認待ちの 3 列を同じ数え方にするには、全重大度の fixed の数が要る。ホストのロゴと PR・コミットへのリンクは PR 行のホストから決める |
 | 2026-11-22 | 指摘を出した人が、`open` の間だけ内容（題・本文・位置）を直せるようにする（TASK-577）。重大度は直せない（送れば 400）。口は状態遷移の PATCH と分けて `…/review-findings/{id}/content` に置き、変わった欄ごとの前後を `review_finding_edits` に残す。応答には `edited_at` を足し、画面は「編集済み」の印だけを出す | 出した後に誤りに気づいても、取り下げて出し直すしかなかった。状態遷移の PATCH は `state` が必須で、主体の規則（`write:review` を持つ誰でも、一部はレビュー側）も直しの主体（その指摘のラウンドの作成者）と違うので、混ぜると要求の型と権限の規則がどちらも濁る。履歴を遷移の表に混ぜると、`from_state` が NULL の行を起票と読む規則が崩れる。`open` に限るのは、着手や修正の宣言の後に中身が変わると記録が食い違うため。重大度を外すのは、マージ可否を決める重さを出し直しの記録を経ずに動かせないようにするため |
 | 2026-12-03 | CLI の接続設定からプロファイルを廃止し、行き先（`api_url`・`tenant`・`project`）は `.koyori-task.yaml`、資格情報はホームの `hosts.<api_url>.token` に分ける（TASK-640）。保存したトークンは保存したときの `api_url` にしか送らない | プロファイルは接続先とトークンを組で選ぶ仕組みで、リポジトリごとの行き先とトークンの置き場が混ざり、新しいメンバーの初期設定と CI の設定が分かりにくかった。リポジトリに行き先だけを書けば `task auth login` 1 回で使い始められ、別のホストを指すリポジトリでも手元のトークンは送られない |
+| 2026-12-07 | `head_sha` は 40 桁に加えて 64 桁（SHA-256 の repo）も受ける（TASK-129）。規則は `common::validation::COMMIT_SHA_PATTERN` の一か所に置き、API の schema、CLI、MCP、画面は同じ字を使う | Forgejo と GitLab の repo は SHA-256 を持ちうる。どちらの形かは repo の性質で決まるので、forge を見分けずに両方を受ける。短縮 SHA を弾く理由（ゲートが `latest_head_sha` を厳密一致で比べる）は変わらず、64 桁も 64 桁のまま比べる |

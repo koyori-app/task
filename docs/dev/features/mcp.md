@@ -393,7 +393,7 @@ UUID は確かめずに API へ渡す。
 `list_reviewed_pull_requests` は `tenant` と `project` を省略すると束縛された全テナントを横断する。`state` は配列で渡す。テナントとプロジェクトの指定には UUID を使え、名前やキーの解決にはそれぞれ `read:tenant`、`read:project` が要る。
 `list_review_findings` の `state` と `severity` は配列で渡す。
 `submit_review` の `findings` の各要素は `severity`、`title`、`body`、`file`、`line` を持つ。
-`submit_review` は API を呼ぶ前に、`head_sha` が 40 桁の小文字 16 進であること、`title` と `body` が空白だけでないこと、起票の上限と範囲を確かめる。`head_sha` の前後の空白は落として読む。
+`submit_review` は API を呼ぶ前に、`head_sha` が 40 桁か 64 桁の小文字 16 進であること、`title` と `body` が空白だけでないこと、起票の上限と範囲を確かめる。`head_sha` の前後の空白は落として読む。
 `update_review_finding` は API を呼ぶ前に、`note` の上限を確かめる。
 `get_review_summary` は API の集計をそのまま返す。PR の HEAD との照合は、呼び出し側が `latest_head_sha` で行う。
 
@@ -603,3 +603,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-11-21 | 既存の許可の scope は書き換えず、接続し直しを求める | 許可は利用者が画面で選んだ scope を持つ。自動で足すと、同意していないドライブの本文を外部のクライアントに渡すことになる |
 | 2026-11-28 | `list_reviewed_pull_requests` を追加する（TASK-604） | 複数テナントに束縛された同じトークンで、テナントを選び直さずにレビュー済み PR を探せる |
 | 2026-12-02 | 依存関係のツールを 3 個足す（TASK-616） | REST API にある一覧、追加、削除を、CLI と MCP からも行えるようにする。`target` は `KEY-N` でも受ける。相手は同じプロジェクトに限るので、プロジェクトの一覧からではなく `task` のプロジェクトの中で引く |
+| 2026-12-07 | `submit_review` の `head_sha` は 64 桁（SHA-256 の repo）も受ける（TASK-129） | 規則は API と同じ `common::validation::COMMIT_SHA_REGEX` を使い、断る文面も CLI と同じ句（`COMMIT_SHA_EXPECTED`）にする |

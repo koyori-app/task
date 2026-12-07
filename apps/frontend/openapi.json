@@ -5412,7 +5412,7 @@
           {
             "name": "sha",
             "in": "query",
-            "description": "40 桁のコミット SHA（ブランチ名・短縮 SHA は受けない）",
+            "description": "40 桁（SHA-1）のコミット SHA（ブランチ名・短縮 SHA・64 桁の SHA-256 は受けない）",
             "required": true,
             "schema": {
               "type": "string"
@@ -32403,8 +32403,8 @@
           },
           "head_sha": {
             "type": "string",
-            "description": "レビューした commit。裏取りした head の記録として必須\n\n40 桁の小文字 16 進のみ。ゲートは `latest_head_sha` を厳密一致で比べるので、\n短縮 SHA を受け取るとそのラウンドは永久に通らなくなる（仕様 §5）",
-            "pattern": "^[0-9a-f]{40}$"
+            "description": "レビューした commit。裏取りした head の記録として必須\n\n40 桁（SHA-1）か 64 桁（SHA-256）の小文字 16 進のみ。\nゲートは `latest_head_sha` を厳密一致で比べるので、短縮 SHA を受け取るとそのラウンドは永久に通らなくなる（仕様 §5）",
+            "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
           },
           "pr_number": {
             "type": "integer",

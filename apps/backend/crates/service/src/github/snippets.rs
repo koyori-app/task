@@ -81,7 +81,7 @@ const MAX_OWNER_LEN: usize = 39;
 pub struct SnippetRequest {
     pub owner: String,
     pub repo: String,
-    /// 小文字の 40 桁
+    /// 小文字の 40 桁（SHA-1）
     pub sha: String,
     pub path: String,
     pub start: u32,
@@ -175,7 +175,11 @@ pub fn parse_request(query: &GithubSnippetQuery) -> Option<SnippetRequest> {
     if !valid_owner(&query.owner) || !valid_repo(&query.repo) || !valid_path(&query.path) {
         return None;
     }
-    if query.sha.len() != 40 || !query.sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    // GitHub の repo は SHA-1 だけを持つので、64 桁（SHA-256）の SHA は GitHub の
+    // パーマリンクではない。抜粋を取りに行かず、展開しない側に倒す
+    if query.sha.len() != common::validation::SHA1_HEX_LEN
+        || !query.sha.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let end = query.end.unwrap_or(query.start);
@@ -782,6 +786,9 @@ mod tests {
         let cases = [
             query("acme", "backend", "main", "a.rs", 1, None),
             query("acme", "backend", &SHA[..7], "a.rs", 1, None),
+            // SHA-256 の 64 桁は GitHub の SHA ではない
+            query("acme", "backend", &SHA.repeat(2)[..64], "a.rs", 1, None),
+            query("acme", "backend", &SHA.repeat(2)[..41], "a.rs", 1, None),
             query(
                 "acme",
                 "backend",

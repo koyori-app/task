@@ -45,6 +45,17 @@ async fn indexdefs(db: &DatabaseConnection) -> Vec<(String, String)> {
     out
 }
 
+/// この migration を戻すのに要る down の数（後に足された migration も一緒に戻す）。
+/// 末に migration が足されても、down(1) が別の migration を戻さないようにする
+fn steps_back_to_target() -> u32 {
+    let migrations = Migrator::migrations();
+    let at = migrations
+        .iter()
+        .position(|migration| migration.name() == "m20261205000000_query_indexes")
+        .expect("m20261205000000_query_indexes が登録されている");
+    (migrations.len() - at) as u32
+}
+
 #[tokio::test]
 async fn up_down_up_manages_exactly_the_eight_indexes() {
     let base = std::env::var("TEST_DATABASE_URL")
@@ -74,7 +85,9 @@ async fn up_down_up_manages_exactly_the_eight_indexes() {
     }
     let total_before: i64 = count_indexes(&db).await;
 
-    Migrator::down(&db, Some(1)).await.expect("down");
+    Migrator::down(&db, Some(steps_back_to_target()))
+        .await
+        .expect("down");
     assert!(indexdefs(&db).await.is_empty(), "down で 8 本とも消える");
     assert_eq!(
         count_indexes(&db).await,

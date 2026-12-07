@@ -47,9 +47,14 @@ export function pullRequestHref(target: ForgeTarget, prNumber: number): string |
     : `${repo.url}/pull/${prNumber}`;
 }
 
-/** ホスト上のコミットの URL。組めなければ null。 */
+/**
+ * ホスト上のコミットの URL。組めなければ null。
+ *
+ * 7 桁から 64 桁（SHA-256 の repo の完全な SHA）までの 16 進を受ける。短縮 SHA も
+ * ホストが解決するので、リンクには使える。
+ */
 export function commitHref(target: ForgeTarget, sha: string): string | null {
   const repo = repositoryUrl(target);
-  if (!repo || !/^[0-9a-f]{7,40}$/i.test(sha)) return null;
+  if (!repo || !/^[0-9a-f]{7,64}$/i.test(sha)) return null;
   return repo.kind === 'gitlab' ? `${repo.url}/-/commit/${sha}` : `${repo.url}/commit/${sha}`;
 }

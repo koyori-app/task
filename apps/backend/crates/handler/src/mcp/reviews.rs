@@ -180,7 +180,7 @@ struct SubmitReviewArgs {
     project: String,
     /// Pull request number
     pr: i32,
-    /// Full 40-character SHA of the reviewed commit
+    /// Full SHA of the reviewed commit (40 lowercase hex characters, or 64 for a SHA-256 repository)
     head_sha: String,
     /// Overall comment of the round (Markdown)
     summary: Option<String>,
@@ -252,7 +252,8 @@ fn check_submit(request: &CreateReviewRequest) -> Result<(), ToolFailure> {
     // `head_sha` は `run_submit_review` が前後の空白を落としてから渡す（CLI と同じ）
     if !common::validation::COMMIT_SHA_REGEX.is_match(&request.head_sha) {
         return Err(ToolFailure::new(format!(
-            "`head_sha` must be the full 40-character commit SHA (got: {})",
+            "`head_sha` must be {} (got: {})",
+            common::validation::COMMIT_SHA_EXPECTED,
             request.head_sha
         )));
     }
@@ -446,7 +447,7 @@ impl TaskMcp {
     ) -> Result<Value, ToolFailure> {
         let request = CreateReviewRequest {
             pr_number: args.pr,
-            // 末尾に改行の付いた 40 桁は、弾いても文面から理由が読めない
+            // 末尾に改行の付いた完全な SHA は、弾いても文面から理由が読めない
             head_sha: args.head_sha.trim().to_string(),
             summary: args.summary.unwrap_or_default(),
             findings: args
@@ -818,10 +819,25 @@ mod tests {
         let short = request(0, "60cdd77", vec![finding(" ", "b", None)]);
         assert_eq!(
             check_submit(&short).unwrap_err().message,
-            "`head_sha` must be the full 40-character commit SHA (got: 60cdd77)"
+            "`head_sha` must be the full commit SHA (40 or 64 lowercase hex characters) (got: 60cdd77)"
         );
         let upper = request(1, &HEAD.to_uppercase(), Vec::new());
         assert!(check_submit(&upper).is_err());
+        // 64 桁（SHA-256 の repo）は通し、その前後の桁数は弾く
+        let sha256 = HEAD.repeat(2)[..64].to_string();
+        assert!(check_submit(&request(1, &sha256, Vec::new())).is_ok());
+        for len in [39, 41, 63, 65] {
+            let sha = HEAD.repeat(2)[..len].to_string();
+            assert_eq!(
+                check_submit(&request(1, &sha, Vec::new()))
+                    .unwrap_err()
+                    .message,
+                format!(
+                    "`head_sha` must be the full commit SHA (40 or 64 lowercase hex characters) (got: {sha})"
+                ),
+                "{len} 桁"
+            );
+        }
 
         let blank_title = request(
             1,

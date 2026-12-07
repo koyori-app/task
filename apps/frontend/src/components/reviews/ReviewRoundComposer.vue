@@ -3,6 +3,7 @@ import { PhPlus, PhX } from '@phosphor-icons/vue';
 import { computed, ref, watch } from 'vue';
 import { Button, ConfirmDialog, Field, Input, Picker, Textarea } from '@koyori-app/ui-vue';
 import { useCreateReviewMutation } from '@/lib/api-vue-query';
+import { COMMIT_SHA } from '@/lib/commit-sha';
 import { SEVERITIES, SEVERITY_LABELS, type FindingSeverity } from '@/lib/review-findings';
 
 const props = defineProps<{
@@ -48,21 +49,14 @@ function emptyDraft(): StagedFinding {
   return { severity: 'medium', title: '', body: '', file: '', line: '' };
 }
 
-/**
- * commit SHA（40 桁の小文字 16 進）。CLI の `reviews.ts` と同じ形で、backend の
- * `COMMIT_SHA_REGEX` と対。
- *
- * ゲートは `latest_head_sha` を厳密一致で比べるので、短縮 SHA で確定したラウンドは
- * 指摘を全部解消しても通らなくなる。`git log --oneline` が見せるのは短縮 SHA なので
- * 画面から貼るときに起こりやすく、サーバーの 400 は「どの項目が何桁必要か」を
- * 伝えられないため、ここで形を見る。
- */
-const COMMIT_SHA = /^[0-9a-f]{40}$/;
-
+// ゲートは `latest_head_sha` を厳密一致で比べるので、短縮 SHA で確定したラウンドは
+// 指摘を全部解消しても通らなくなる。`git log --oneline` が見せるのは短縮 SHA なので
+// 画面から貼るときに起こりやすく、サーバーの 400 は「どの項目が何桁必要か」を
+// 伝えられないため、ここで形を見る（`COMMIT_SHA` は backend の規則の写し）。
 const headShaError = computed(() =>
   headSha.value.trim() === '' || COMMIT_SHA.test(headSha.value.trim())
     ? null
-    : '40 桁の commit SHA を入力してください（git rev-parse HEAD）。',
+    : '40 桁か 64 桁の commit SHA を入力してください（git rev-parse HEAD）。',
 );
 /** 入力欄に書いたまま「下書きに追加」されていない指摘（確定しても送られない） */
 const hasPendingInput = computed(
@@ -157,7 +151,7 @@ async function commit() {
       <Field
         id="composer-head"
         label="レビュー対象の head SHA"
-        description="40 桁の commit SHA（git rev-parse HEAD）"
+        description="40 桁か 64 桁の commit SHA（git rev-parse HEAD）"
         required
         required-mark="asterisk"
         description-position="bottom"
@@ -301,7 +295,7 @@ async function commit() {
             ? pendingInputMessage
             : canCommit
               ? undefined
-              : '40 桁の commit SHA を入力してください'
+              : '40 桁か 64 桁の commit SHA を入力してください'
         "
         :label="createReview.isPending.value ? '確定中…' : `確定（${staged.length} 件）`"
         @click="commit"

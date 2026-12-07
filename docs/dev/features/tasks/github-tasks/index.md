@@ -165,7 +165,7 @@ PR / MR の実体である。`UNIQUE (project_id, host, host_url, repo_owner, re
 | `title` | VARCHAR | NOT NULL DEFAULT `''` | 表示用。webhook / API で取得できたときだけ埋まる |
 | `author_handle` | VARCHAR | NOT NULL DEFAULT `''` | ホスト上のアカウント名。webhook / API で取得できたときだけ埋まる |
 | `state` | VARCHAR | NOT NULL DEFAULT `'unknown'` | `open` / `closed` / `merged` / `unknown`。`unknown` はレビューラウンドの起票か、ホストから取得できなかった手動リンクだけで作られ、まだ webhook を受けていない行である |
-| `head_sha` | VARCHAR(40) | NULLABLE | 最後に観測した head。表示用の補助で、`review summary` のゲートの根拠にしない |
+| `head_sha` | VARCHAR(64) | NULLABLE | 最後に観測した head（40 桁か、SHA-256 の repo では 64 桁）。表示用の補助で、`review summary` のゲートの根拠にしない |
 | `html_url` | VARCHAR | NOT NULL DEFAULT `''` | |
 | `merged_at` | TIMESTAMPTZ | NULLABLE | |
 | `host_updated_at` | TIMESTAMPTZ | NULLABLE | ホスト側で PR が最後に更新された時刻。ホスト側の更新時刻（GitHub / Forgejo の `pull_request.updated_at`、GitLab の `object_attributes.updated_at`）をそのまま入れる世代で、[PR イベント共通の前処理](/dev/features/tasks/github-tasks/webhook#pr-イベント共通の前処理)で比較する |
@@ -225,7 +225,7 @@ PR の役割を手で入れ替えた結果である。`PRIMARY KEY (pull_request
 | `id` | UUID | PK | |
 | `project_id` | UUID | NOT NULL, FK→projects CASCADE | リンク先タスクのプロジェクト。webhook を受けた連携のプロジェクトではない |
 | `host` / `host_url` / `repo_owner` / `repo_name` | VARCHAR | NOT NULL | 共通列 |
-| `sha` | VARCHAR(40) | NOT NULL | 小文字 16 進 |
+| `sha` | VARCHAR(64) | NOT NULL | 小文字 16 進（40 桁か、SHA-256 の repo では 64 桁） |
 | `message` | TEXT | NOT NULL | 全文。表示は先頭行 |
 | `author_handle` | VARCHAR | NOT NULL DEFAULT `''` | ホスト上のアカウントに解決できたとき |
 | `author_name` | VARCHAR | NOT NULL | git の author 名。解決できないときの表示用 |
@@ -668,3 +668,4 @@ PR 詳細 API の設計は次のとおりである。
 | 2026-11-24 | 役割は表示だけに使い、マージ時の自動完了は変えない | 1 つのタスクにタイトルの末尾が `(KEY-N)` の PR が複数あると（スタック PR）、最初のマージでタスクが完了してしまう |
 | 2026-11-28 | プロジェクトの応答（一覧・単体・作成・更新・個人プロジェクト・ダッシュボード）に現在の連携先 `repository` を載せ、`read:project` の PAT でも読めるようにする（TASK-371） | CLI が git remote からプロジェクトを引くために要る。連携先は PR のリンクで、プロジェクトに入れる人には既に見えている |
 | 2026-12-01 | PR の実装対象をレビュー待ちへ自動移動する（TASK-611） | 言及だけのタスクを動かさず、完了時のクローズ指定とは区別する |
+| 2026-12-07 | `forge_commits.sha` と `forge_pull_requests.head_sha` を `VARCHAR(64)` に広げる（TASK-129） | Forgejo と GitLab の SHA-256 の repo の commit は 64 桁で、40 桁の列には書けない。広げるだけなので既存の行は変わらない。戻す時は 40 桁を超える行があれば断る（切り詰めると別の commit を指す） |
