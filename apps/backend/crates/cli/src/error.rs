@@ -59,7 +59,7 @@ impl CliError {
             },
             // API の語のままだと何を直せばよいか読めない。語は検索できるよう残す
             409 if extract_api_message(body) == "github-integration-missing" => Self::new(
-                "This project is not connected to a GitHub repository; connect one in the project settings first (github-integration-missing)",
+                "This project is not connected to a GitHub or Forgejo repository; connect one in the project settings first (github-integration-missing)",
             ),
             _ => Self {
                 message: json!({
@@ -122,7 +122,8 @@ mod tests {
     fn explains_a_missing_github_integration_and_leaves_other_conflicts_as_they_are() {
         let err = CliError::http(409, r#"{"message":"github-integration-missing"}"#);
         assert!(
-            err.message.contains("not connected to a GitHub repository"),
+            err.message
+                .contains("not connected to a GitHub or Forgejo repository"),
             "{}",
             err.message
         );
