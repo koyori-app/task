@@ -142,8 +142,9 @@ impl From<&GithubIssue> for IssueUpdate {
 
 /// Issue 1 件をタスクへ反映する（リンク済みなら更新、未リンクなら作成）。
 ///
-/// - `generation` が `Some` なら、その連携行を同じトランザクションで共有ロックし、行が
-///   もう無ければ（解除・繋ぎ直しの後）何も書かない（`integration::hold_generation`）
+/// - `integration` の行を同じトランザクションで共有ロックし、行がもう無ければ（解除・
+///   繋ぎ直し・別ホストへの切り替えの後）何も書かない（`integration::hold_generation`）。
+///   リンクの表はホスト共通なので、古い連携の結果が新しい連携のリンクを書き換えないようにする
 /// - リンク行を行ロックして並行適用を直列化する
 /// - Issue の `updated_at` が最後に適用した時刻以前なら何もしない（古いイベントの巻き戻し防止）
 /// - 直前に同期した内容と同じなら、内容は触らず時刻と版だけ進める
@@ -151,14 +152,13 @@ pub async fn apply_issue(
     db: &DatabaseConnection,
     integration: &Integration,
     issue: &IssueUpdate,
-    generation: Option<Uuid>,
 ) -> Result<(), anyhow::Error> {
     let project_id = integration.project_id();
     let content = &issue.content;
     let hash = content.hash();
 
     let txn = db.begin().await?;
-    if !integration::hold_generation(&txn, generation).await? {
+    if !integration::hold_generation(&txn, Some(integration.id())).await? {
         txn.rollback().await?;
         return Ok(());
     }
@@ -339,7 +339,7 @@ pub async fn apply_issue_event(
         return Ok(false);
     }
     let integration = Integration::Github(require_integration(db, project_id).await?);
-    apply_issue(db, &integration, &IssueUpdate::from(&issue), None).await?;
+    apply_issue(db, &integration, &IssueUpdate::from(&issue)).await?;
     Ok(true)
 }
 
@@ -368,7 +368,7 @@ pub async fn import_project(
         let fetched = batch.len() as u32;
 
         for issue in batch.iter().filter(|i| !i.is_pull_request()) {
-            apply_issue(db, &integration, &IssueUpdate::from(issue), None).await?;
+            apply_issue(db, &integration, &IssueUpdate::from(issue)).await?;
             imported += 1;
         }
 

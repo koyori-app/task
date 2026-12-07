@@ -464,10 +464,42 @@ async fn issues_webhook_creates_updates_and_closes_tasks() {
     )
     .await;
     fx.run_webhook_jobs().await;
-    assert_eq!(
-        fx.link(9).await.expect("issue 9").integration_id,
-        reconnected.id
+    let link9 = fx.link(9).await.expect("issue 9");
+    assert_eq!(link9.integration_id, reconnected.id);
+
+    // 解除済みの GitHub の連携で読んだ結果（取り込みの途中で Forgejo へ切り替えた）は、
+    // 同じ番号の Forgejo のリンクを書き換えない
+    let stale_github = service::forge::integration::Integration::Github(
+        service::forge::integration::GithubIntegration {
+            id: Uuid::new_v4(),
+            project_id: fx.tp.project_id,
+            installation_id: 1,
+            repo_owner: OWNER.into(),
+            repo_name: NAME.into(),
+            access_token_enc: String::new(),
+            token_expires_at: chrono::Utc::now().into(),
+            created_by: fx.owner_id,
+            created_at: chrono::Utc::now().into(),
+        },
     );
+    service::github::sync::apply_issue(
+        &fx.app.state.db,
+        &stale_github,
+        &service::github::sync::IssueUpdate {
+            number: 9,
+            content: service::github::sync::SyncedContent {
+                title: "GitHub の題".into(),
+                body: String::new(),
+                closed: true,
+            },
+            updated_at: "2026-12-02T00:00:00Z".parse().unwrap(),
+        },
+    )
+    .await
+    .expect("stale apply is a no-op");
+    let after = fx.link(9).await.expect("issue 9");
+    assert_eq!(after.github_updated_at, link9.github_updated_at);
+    assert_eq!(fx.task(after.task_id).await.title, "繋ぎ直した後");
 }
 
 #[tokio::test]

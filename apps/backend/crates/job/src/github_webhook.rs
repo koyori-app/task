@@ -439,7 +439,6 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             &state.db,
             &integration::Integration::Forgejo(row),
             &issue,
-            generation,
         )
         .await?;
         tracing::info!(
