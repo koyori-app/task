@@ -49,10 +49,7 @@ fn normalize(review: &PullReview) -> PullRequestReview {
         }),
         commit_id: Some(review.commit_id.clone()),
         state: Some(state.to_owned()),
-        // shortcut: forge_forgejo::PullReview は本文を持たないので、task の目印付きの変更要求を
-        // 人の変更要求と見分けられない（どれも人のものとして扱い、承認し直さない）。
-        // auth-core の PullReview に body を足したら Some(review.body.clone()) にする
-        body: None,
+        body: Some(review.body.clone()),
     }
 }
 
