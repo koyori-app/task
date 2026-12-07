@@ -15,7 +15,8 @@ use reqwest::Client;
 use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
+    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
+    TransactionTrait, prelude::Uuid,
 };
 use sha2::{Digest, Sha256};
 
@@ -145,42 +146,86 @@ impl From<&GithubIssue> for IssueUpdate {
 /// - `integration` の行を同じトランザクションで共有ロックし、行がもう無ければ（解除・
 ///   繋ぎ直し・別ホストへの切り替えの後）何も書かない（`integration::hold_generation`）。
 ///   リンクの表はホスト共通なので、古い連携の結果が新しい連携のリンクを書き換えないようにする
-/// - リンク行を行ロックして並行適用を直列化する
 /// - Issue の `updated_at` が最後に適用した時刻以前なら何もしない（古いイベントの巻き戻し防止）
-/// - 直前に同期した内容と同じなら、内容は触らず時刻と版だけ進める
+///
+/// ロックの外で取った内容（GitHub の配信・取り込みの一覧）はこちらを通す。
 pub async fn apply_issue(
     db: &DatabaseConnection,
     integration: &Integration,
     issue: &IssueUpdate,
 ) -> Result<(), anyhow::Error> {
-    let project_id = integration.project_id();
-    let content = &issue.content;
-    let hash = content.hash();
-
     let txn = db.begin().await?;
     if !integration::hold_generation(&txn, Some(integration.id())).await? {
         txn.rollback().await?;
         return Ok(());
     }
+    apply_issue_in(&txn, integration, issue, Freshness::Snapshot).await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// 反映する Issue の内容が、ほかの経路と比べてどれだけ新しいか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// ロックの外で取った写し。水位（`updated_at`）以前なら捨てる
+    Snapshot,
+    /// Issue のロック（[`lock_issue`]）の中で取り直した今の内容。水位と比べずに採る
+    Current,
+}
+
+/// 同じ Issue の「取り直し → 反映」と「書き戻し → リンクの更新」を 1 件ずつにする
+/// トランザクションのロック。連携行の共有ロック（`hold_generation`）の後に取る。
+/// リンクの行ロックと違い、外部の HTTP の間も持ってタスクの保存を待たせないために advisory にする
+pub async fn lock_issue(
+    txn: &DatabaseTransaction,
+    integration_id: Uuid,
+    number: i32,
+) -> Result<(), sea_orm::DbErr> {
+    txn.execute_raw(Statement::from_sql_and_values(
+        txn.get_database_backend(),
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        [format!("forge_issue:{integration_id}:{number}").into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// [`apply_issue`] の本体。連携行の確認は呼び出し側が同じトランザクションで済ませておく。
+///
+/// - リンク行を行ロックして並行適用を直列化する
+/// - `Snapshot` なら、Issue の `updated_at` が最後に適用した時刻以前のものを捨てる
+/// - 直前に同期した内容と同じなら、内容は触らず時刻と版だけ進める
+/// - 水位は後退させない
+pub async fn apply_issue_in(
+    txn: &DatabaseTransaction,
+    integration: &Integration,
+    issue: &IssueUpdate,
+    freshness: Freshness,
+) -> Result<(), anyhow::Error> {
+    let project_id = integration.project_id();
+    let content = &issue.content;
+    let hash = content.hash();
+
     let link = github_issue_links::Entity::find()
         .filter(github_issue_links::Column::ProjectId.eq(project_id))
         .filter(github_issue_links::Column::GithubNumber.eq(issue.number))
         .lock(LockType::Update)
-        .one(&txn)
+        .one(txn)
         .await?;
 
     let (task_id, event_type) = if let Some(link) = link {
-        if issue.updated_at <= link.github_updated_at.with_timezone(&chrono::Utc) {
+        let watermark = link.github_updated_at.with_timezone(&chrono::Utc);
+        if freshness == Freshness::Snapshot && issue.updated_at <= watermark {
             // すでに新しい内容を適用済み。遅延・再送された古いイベントは捨てる。
             // GitHub の updated_at は秒精度なので、書き戻しと同じ秒に起きた対向編集も
             // ここで落ちる。受理する側（`<`）に倒すと、今度は書き戻し前の編集を拾って
             // 巻き戻すため、取りこぼす側に倒している。
-            txn.rollback().await?;
             return Ok(());
         }
+        let updated_at = issue.updated_at.max(watermark);
         if link.synced_hash == hash {
             let mut link_active: github_issue_links::ActiveModel = link.into();
-            link_active.github_updated_at = Set(issue.updated_at.into());
+            link_active.github_updated_at = Set(updated_at.into());
             // 列追加前に同期した行（unknown）も、ここで埋まる
             link_active.github_state = Set(content.github_state().to_owned());
             link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
@@ -188,27 +233,26 @@ pub async fn apply_issue(
             // push_task が「自分が読んだときのまま」と判断して条件付き更新を通し、
             // ここで進めた github_updated_at を PATCH 時点の時刻へ後退させてしまう。
             link_active.updated_at = Set(chrono::Utc::now().into());
-            link_active.update(&txn).await?;
-            txn.commit().await?;
+            link_active.update(txn).await?;
             return Ok(());
         }
         // 説明文は行ロックの下で読む。読んだ後に利用者が書き換えて版を消すと、古い本文を
         // 版に補完し直してしまう（削除した版が復活する）
         let task = tasks::Entity::find_by_id(link.task_id)
             .lock(LockType::Update)
-            .one(&txn)
+            .one(txn)
             .await?
             .ok_or_else(|| anyhow::anyhow!("linked task {} is gone", link.task_id))?;
         // Issue のタイトル・本文編集では、タスク固有のワークフロー状態を保持する。
         // 開閉状態が実際に変わったときだけ、対応するステータスへ移動させる。
         let current_status = project_statuses::Entity::find_by_id(task.status_id)
-            .one(&txn)
+            .one(txn)
             .await?;
         // 完了から未完了へ戻すときは、担当者ごとの完了も消す（close 側は止めない）
         let reopened = !content.closed && current_status.as_ref().is_some_and(|s| s.is_done_state);
         let status_id = match current_status {
             Some(status) if status.is_done_state == content.closed => task.status_id,
-            _ => resolve_status(&txn, project_id, content.closed).await?.id,
+            _ => resolve_status(txn, project_id, content.closed).await?.id,
         };
         // 完了済みのまま再同期されたときに完了日時を上書きしない。
         let completed_at = task.completed_at;
@@ -227,9 +271,9 @@ pub async fn apply_issue(
             None
         });
         active.updated_at = Set(chrono::Utc::now().into());
-        active.update(&txn).await?;
+        active.update(txn).await?;
         crate::task_description_revisions::record(
-            &txn,
+            txn,
             linked_task_id,
             before_description.as_deref(),
             before_at,
@@ -240,21 +284,21 @@ pub async fn apply_issue(
         // ロック順は「タスク行 → 担当者行」。担当者の削除・取り消しがこの順で取るので、
         // 担当者行の更新はタスク行の更新より後に置く（逆順だとデッドロックする）
         if reopened {
-            crate::task_completion::reset_assignee_completions(&txn, linked_task_id).await?;
+            crate::task_completion::reset_assignee_completions(txn, linked_task_id).await?;
         }
 
         let task_id = link.task_id;
         let mut link_active: github_issue_links::ActiveModel = link.into();
         link_active.synced_hash = Set(hash);
-        link_active.github_updated_at = Set(issue.updated_at.into());
+        link_active.github_updated_at = Set(updated_at.into());
         link_active.github_state = Set(content.github_state().to_owned());
         link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
         link_active.updated_at = Set(chrono::Utc::now().into());
-        link_active.update(&txn).await?;
+        link_active.update(txn).await?;
         (task_id, "github_issue_synced")
     } else {
-        let status = resolve_status(&txn, project_id, content.closed).await?;
-        let seq_id = crate::tasks::next_seq_id(&txn, project_id).await?;
+        let status = resolve_status(txn, project_id, content.closed).await?;
+        let seq_id = crate::tasks::next_seq_id(txn, project_id).await?;
         let now = chrono::Utc::now();
         let task = tasks::ActiveModel {
             id: Set(Uuid::new_v4()),
@@ -281,7 +325,7 @@ pub async fn apply_issue(
             completed_at: Set(content.closed.then(|| now.into())),
             deleted_at: Set(None),
         }
-        .insert(&txn)
+        .insert(txn)
         .await?;
 
         github_issue_links::ActiveModel {
@@ -297,7 +341,7 @@ pub async fn apply_issue(
             github_state: Set(content.github_state().to_owned()),
             last_synced_at: Set(Some(now.into())),
         }
-        .insert(&txn)
+        .insert(txn)
         .await?;
         (task.id, "github_issue_imported")
     };
@@ -311,9 +355,8 @@ pub async fn apply_issue(
     if integration.host() != GITHUB_HOST {
         payload["host"] = integration.host().into();
     }
-    crate::task_activities::record_activity(&txn, task_id, None, event_type, payload).await?;
+    crate::task_activities::record_activity(txn, task_id, None, event_type, payload).await?;
 
-    txn.commit().await?;
     Ok(())
 }
 
@@ -414,8 +457,8 @@ pub async fn find_pending_push_tasks(db: &DatabaseConnection) -> Result<Vec<Uuid
 
 /// 書き戻し要求（`pending_push`）を下ろす。読み取った後に版が進んでいれば（新しい要求が
 /// 立っていれば）触らない。
-async fn clear_pending_push(
-    db: &DatabaseConnection,
+async fn clear_pending_push<C: ConnectionTrait>(
+    db: &C,
     link: &github_issue_links::Model,
 ) -> Result<(), sea_orm::DbErr> {
     github_issue_links::Entity::update_many()
@@ -432,6 +475,11 @@ async fn clear_pending_push(
 }
 
 /// タスク側の変更を、リンクを作った連携のホストの Issue へ書き戻す。リンクが無いタスクは対象外。
+///
+/// 1 つのトランザクションで、連携行の共有ロック → Issue のロック（[`lock_issue`]）→ 読み直し →
+/// `PATCH` → リンクの条件付き更新を行う。解除・繋ぎ直しが先に確定していれば書かず、書き戻しが
+/// 先なら解除はこのコミットを待つ。同じ Issue の取り直しのジョブも、書き戻しの完了を待つ。
+/// タスクの保存（リンク行の `pending_push`）は待たせない
 pub async fn push_task(
     db: &DatabaseConnection,
     http: &Client,
@@ -446,26 +494,37 @@ pub async fn push_task(
         return Ok(());
     };
 
+    let txn = db.begin().await?;
+    if !integration::hold_generation(&txn, Some(link.integration_id)).await? {
+        tracing::warn!(%task_id, "issue link outlived its integration; skipping push");
+        return Ok(());
+    }
+    lock_issue(&txn, link.integration_id, link.github_number).await?;
+
+    // ロックを待つ間に反映・書き戻しが進んでいるので、ここから読み直す
+    let Some(link) = github_issue_links::Entity::find_by_id(link.id)
+        .one(&txn)
+        .await?
+    else {
+        return Ok(());
+    };
     let Some(task) = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::DeletedAt.is_null())
-        .one(db)
+        .one(&txn)
         .await?
     else {
         return Ok(());
     };
 
     let status = project_statuses::Entity::find_by_id(task.status_id)
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} points at a missing status"))?;
 
-    // リンクを作った連携が今も現役であることを必須にする。連携解除は FK カスケードで
-    // リンクごと消えるが、解除〜再連携の隙間に走るジョブが別リポジトリを触らないための守り。
-    let Some(integration) = integration::find_for_project(db, link.project_id)
+    let Some(integration) = integration::find_for_project(&txn, link.project_id)
         .await?
         .filter(|row| row.id() == link.integration_id)
     else {
-        tracing::warn!(%task_id, "issue link outlived its integration; skipping push");
         return Ok(());
     };
 
@@ -474,7 +533,7 @@ pub async fn push_task(
     let mut task = task;
     if let Some(description) = task.description.take() {
         task.description = Some(
-            crate::mentions::plain_body(db, task.project_id, &description)
+            crate::mentions::plain_body(&txn, task.project_id, &description)
                 .await
                 .map_err(|e| anyhow::anyhow!("resolving mentions for task {task_id}: {e:?}"))?,
         );
@@ -483,7 +542,8 @@ pub async fn push_task(
     let hash = content.hash();
     if link.synced_hash == hash {
         if link.pending_push {
-            clear_pending_push(db, &link).await?;
+            clear_pending_push(&txn, &link).await?;
+            txn.commit().await?;
         }
         return Ok(());
     }
@@ -522,7 +582,8 @@ pub async fn push_task(
                         status,
                         "forgejo rejected the issue push; dropping the pending push"
                     );
-                    clear_pending_push(db, &link).await?;
+                    clear_pending_push(&txn, &link).await?;
+                    txn.commit().await?;
                     return Ok(());
                 }
             }
@@ -565,8 +626,9 @@ pub async fn push_task(
         )
         .filter(github_issue_links::Column::Id.eq(link.id))
         .filter(github_issue_links::Column::UpdatedAt.eq(link.updated_at))
-        .exec(db)
+        .exec(&txn)
         .await?;
+    txn.commit().await?;
     Ok(())
 }
 

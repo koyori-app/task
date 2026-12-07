@@ -223,16 +223,12 @@ pub fn branch_event(host_url: &str, created: bool, payload: RefPayload) -> Optio
     })
 }
 
-/// `issues` イベント（hook は `issues_only` なので PR は来ない）。番号が i32 を越えれば捨てる
+/// `issues` イベント（hook は `issues_only` なので PR は来ない）。番号が i32 を越えれば捨てる。
+/// 本文は途中の状態なので番号だけを運び、ジョブが Issue を取り直す
 pub fn issue_event(host_url: &str, payload: IssuePayload) -> Option<ForgeEvent> {
-    let issue = payload.issue;
     Some(ForgeEvent::Issue {
         repo: repo(host_url, &payload.repository),
-        number: i32::try_from(issue.number).ok()?,
-        closed: issue.state == "closed",
-        title: issue.title,
-        body: issue.body,
-        updated_at: issue.updated_at,
+        number: i32::try_from(payload.issue.number).ok()?,
     })
 }
 
@@ -430,14 +426,8 @@ mod tests {
 
     #[test]
     fn issues_events_become_issue_events_and_deleted_is_dropped() {
-        let Some(ForgeEvent::Issue {
-            repo,
-            number,
-            title,
-            body,
-            closed,
-            ..
-        }) = normalize(HOST_URL, "issues", &issues("closed", "closed")).unwrap()
+        let Some(ForgeEvent::Issue { repo, number }) =
+            normalize(HOST_URL, "issues", &issues("closed", "closed")).unwrap()
         else {
             panic!("expected an issue event");
         };
@@ -446,10 +436,7 @@ mod tests {
             (repo.repo_owner.as_str(), repo.repo_name.as_str()),
             ("org", "app")
         );
-        assert_eq!(
-            (number, title.as_str(), body.as_str(), closed),
-            (12, "ログインが落ちる", "手順", true)
-        );
+        assert_eq!(number, 12);
 
         for action in ["deleted", "assigned", "label_updated"] {
             assert_eq!(
