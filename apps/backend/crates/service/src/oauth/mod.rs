@@ -4,6 +4,7 @@
 //! 設定（環境変数の読み込み・プロバイダー slug の一覧）と、state payload の型、
 //! そして Redis を使った [`auth_core::state::StateStore`] の実装。
 
+pub mod forgejo;
 pub mod github_app;
 pub mod registry;
 pub mod settings;
