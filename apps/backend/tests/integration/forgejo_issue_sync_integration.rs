@@ -149,6 +149,65 @@ impl Fx {
             .await;
     }
 
+    /// `GET .../issues/{n}`（配信のジョブの取り直し）に 1 回だけ `response` を返す。
+    /// 先に積んだものから順に使われる
+    async fn serve_issue(&self, number: i64, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(
+                self.mock
+                    .api(&format!("/repos/{OWNER}/{NAME}/issues/{number}")),
+            ))
+            .and(header("authorization", bot_auth().as_str()))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .mount(&self.mock.server)
+            .await;
+    }
+
+    async fn serve_issue_json(&self, issue: Value) {
+        let number = issue["number"].as_i64().expect("number");
+        self.serve_issue(number, ResponseTemplate::new(200).set_body_json(issue))
+            .await;
+    }
+
+    /// `PATCH .../issues/{number}` を `delay` だけ遅らせて 200 で返す
+    async fn mount_slow_edit_issue(&self, number: i64, delay: std::time::Duration) {
+        Mock::given(method("PATCH"))
+            .and(path(
+                self.mock
+                    .api(&format!("/repos/{OWNER}/{NAME}/issues/{number}")),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(issue(
+                        &self.mock,
+                        number,
+                        "edited",
+                        "open",
+                        "2026-12-02T00:00:00Z",
+                    ))
+                    .set_delay(delay),
+            )
+            .mount(&self.mock.server)
+            .await;
+    }
+
+    /// Issue の `GET` / `PATCH` を受けた順（`"GET"` / `"PATCH"`）
+    async fn issue_calls(&self, number: i64) -> Vec<String> {
+        let target = self
+            .mock
+            .api(&format!("/repos/{OWNER}/{NAME}/issues/{number}"));
+        self.mock
+            .server
+            .received_requests()
+            .await
+            .expect("received requests")
+            .into_iter()
+            .filter(|r| r.url.path() == target)
+            .map(|r| r.method.to_string())
+            .collect()
+    }
+
     async fn post_issue_event(&self, action: &str, issue: Value) -> u16 {
         let body = serde_json::to_vec(&json!({
             "action": action,
@@ -352,20 +411,15 @@ async fn import_pages_through_issues_and_rejects_duplicates() {
 async fn issues_webhook_creates_updates_and_closes_tasks() {
     let fx = setup().await;
 
-    assert_eq!(
-        fx.post_issue_event(
-            "opened",
-            issue(
-                &fx.mock,
-                7,
-                "ログインが落ちる",
-                "open",
-                "2026-12-01T00:00:00Z"
-            )
-        )
-        .await,
-        200
+    let opened = issue(
+        &fx.mock,
+        7,
+        "ログインが落ちる",
+        "open",
+        "2026-12-01T00:00:00Z",
     );
+    fx.serve_issue_json(opened.clone()).await;
+    assert_eq!(fx.post_issue_event("opened", opened).await, 200);
     fx.run_webhook_jobs().await;
     let link = fx.link(7).await.expect("issue 7 is linked");
     assert_eq!(link.integration_id, fx.row.id);
@@ -375,47 +429,92 @@ async fn issues_webhook_creates_updates_and_closes_tasks() {
         ("ログインが落ちる", fx.todo)
     );
 
-    fx.post_issue_event(
-        "edited",
-        issue(
-            &fx.mock,
-            7,
-            "ログインが落ちる（Safari）",
-            "open",
-            "2026-12-01T00:01:00Z",
-        ),
-    )
-    .await;
+    let edited = issue(
+        &fx.mock,
+        7,
+        "ログインが落ちる（Safari）",
+        "open",
+        "2026-12-01T00:01:00Z",
+    );
+    fx.serve_issue_json(edited.clone()).await;
+    fx.post_issue_event("edited", edited).await;
     fx.run_webhook_jobs().await;
     assert_eq!(
         fx.task(link.task_id).await.title,
         "ログインが落ちる（Safari）"
     );
 
-    fx.post_issue_event(
+    // 1 回の PATCH の途中の配信（新しい題・まだ open）でも、取り直した最終の状態を採る
+    fx.serve_issue_json(issue(
+        &fx.mock,
+        7,
+        "ログインが落ちる（Safari 17）",
         "closed",
+        "2026-12-01T00:02:00Z",
+    ))
+    .await;
+    fx.post_issue_event(
+        "edited",
         issue(
             &fx.mock,
             7,
-            "ログインが落ちる（Safari）",
-            "closed",
+            "ログインが落ちる（Safari 17）",
+            "open",
             "2026-12-01T00:02:00Z",
         ),
     )
     .await;
     fx.run_webhook_jobs().await;
     let closed = fx.task(link.task_id).await;
+    assert_eq!(closed.title, "ログインが落ちる（Safari 17）");
     assert_eq!(closed.status_id, fx.done);
     assert!(closed.completed_at.is_some());
 
-    // 遅れて届いた古いイベントは巻き戻さない
+    // 同じ秒の 3 通（題 → 本文 → 状態の順に更新した 1 回の PATCH）。1 通目の取り直しが
+    // 途中の状態でも、水位と同じ秒の 2 通目以降の取り直しで最終の状態になる
+    let at = "2026-12-01T00:03:00Z";
+    let with_body = |title: &str, body: &str, state: &str| {
+        let mut value = issue(&fx.mock, 7, title, state, at);
+        value["body"] = body.into();
+        value
+    };
+    let deliveries = [
+        with_body("最終の題", "本文 7", "closed"),
+        with_body("最終の題", "最終の本文", "closed"),
+        with_body("最終の題", "最終の本文", "open"),
+    ];
+    fx.serve_issue_json(deliveries[0].clone()).await;
+    for _ in 0..2 {
+        fx.serve_issue_json(deliveries[2].clone()).await;
+    }
+    for delivery in deliveries {
+        fx.post_issue_event("edited", delivery).await;
+    }
+    fx.run_webhook_jobs().await;
+    let last = fx.task(link.task_id).await;
+    assert_eq!(
+        (
+            last.title.as_str(),
+            last.description.as_deref(),
+            last.status_id
+        ),
+        ("最終の題", Some("最終の本文"), fx.todo)
+    );
+
+    // 遅れて届いた古いイベントの本文は使わない（取り直した今の内容のまま）
+    fx.serve_issue_json(with_body("最終の題", "最終の本文", "open"))
+        .await;
     fx.post_issue_event(
-        "reopened",
-        issue(&fx.mock, 7, "古い題", "open", "2026-12-01T00:00:30Z"),
+        "closed",
+        issue(&fx.mock, 7, "古い題", "closed", "2026-12-01T00:00:30Z"),
     )
     .await;
     fx.run_webhook_jobs().await;
-    assert_eq!(fx.task(link.task_id).await.status_id, fx.done);
+    let unchanged = fx.task(link.task_id).await;
+    assert_eq!(
+        (unchanged.title.as_str(), unchanged.status_id),
+        ("最終の題", fx.todo)
+    );
 
     // 削除はタスクに触らない（受信も記録しない）
     assert_eq!(
@@ -452,18 +551,18 @@ async fn issues_webhook_creates_updates_and_closes_tasks() {
     .await;
     fx.run_webhook_jobs().await;
     assert!(fx.link(9).await.is_none(), "前の世代のジョブは書かない");
+    assert!(fx.issue_calls(9).await.is_empty(), "取り直しもしない");
     assert!(
         fx.link(7).await.is_none(),
         "解除で Issue のリンクも消えている"
     );
 
     // 対照: 今の世代の配信は反映する
-    fx.post_issue_event(
-        "opened",
-        issue(&fx.mock, 9, "繋ぎ直した後", "open", "2026-12-01T00:05:00Z"),
-    )
-    .await;
+    let after = issue(&fx.mock, 9, "繋ぎ直した後", "open", "2026-12-01T00:05:00Z");
+    fx.serve_issue_json(after.clone()).await;
+    fx.post_issue_event("opened", after).await;
     fx.run_webhook_jobs().await;
+    assert_eq!(fx.issue_calls(9).await, ["GET"]);
     let link9 = fx.link(9).await.expect("issue 9");
     assert_eq!(link9.integration_id, reconnected.id);
 
@@ -596,4 +695,168 @@ async fn task_updates_push_back_and_permanent_rejections_drop_the_request() {
         .await
         .expect("pending tasks");
     assert!(pending.contains(&flaky.task_id));
+}
+
+#[tokio::test]
+async fn issue_refresh_failures_and_import_keep_the_newer_content() {
+    let fx = setup().await;
+    let current = issue(
+        &fx.mock,
+        1,
+        "配信で取った題",
+        "open",
+        "2026-12-01T00:00:00Z",
+    );
+    fx.serve_issue_json(current.clone()).await;
+    fx.post_issue_event("opened", current.clone()).await;
+    fx.run_webhook_jobs().await;
+    let link = fx.link(1).await.expect("issue 1");
+
+    // 取り直しの 404・403 は再試行しても直らないので、何も書かずに成功で終える
+    for status in [404, 403] {
+        fx.serve_issue(1, ResponseTemplate::new(status)).await;
+        fx.post_issue_event(
+            "edited",
+            issue(&fx.mock, 1, "届かない", "closed", "2026-12-01T00:05:00Z"),
+        )
+        .await;
+        fx.run_webhook_jobs().await;
+        let after = fx.link(1).await.expect("issue 1");
+        assert_eq!(after.github_updated_at, link.github_updated_at, "{status}");
+        assert_eq!(fx.task(link.task_id).await.title, "配信で取った題");
+    }
+
+    // 対照: 503 はジョブを失敗にして再試行させる
+    fx.serve_issue(1, ResponseTemplate::new(503)).await;
+    fx.post_issue_event("edited", current.clone()).await;
+    let jobs = queued_jobs(&fx.app, fx.tp.project_id).await;
+    assert_eq!(jobs.len(), 1);
+    for job in jobs {
+        assert!(
+            job::github_webhook::process(job, Data::new(job_state(&fx.app)))
+                .await
+                .is_err()
+        );
+    }
+
+    // 取り込みの一覧はロックの外で取った写しなので、配信のジョブが反映したのと同じ秒の
+    // 項目（題が違う）では巻き戻さない
+    fx.mount_issues(3).await;
+    fx.run(GithubIssueSyncJob::Import {
+        project_id: fx.tp.project_id,
+        lock_token: None,
+    })
+    .await
+    .expect("import job");
+    assert_eq!(fx.task(link.task_id).await.title, "配信で取った題");
+    assert_eq!(fx.links().await.len(), 3);
+}
+
+/// 取り込み済みの Issue 1 のタスクを、セッションで `title` と `description` に書き換える。
+async fn import_and_edit_task(fx: &mut Fx) -> Uuid {
+    fx.mount_issues(1).await;
+    fx.run(GithubIssueSyncJob::Import {
+        project_id: fx.tp.project_id,
+        lock_token: None,
+    })
+    .await
+    .expect("import job");
+    let task_id = fx.link(1).await.expect("link 1").task_id;
+    fx.app
+        .login_session(&fx.owner_email.clone(), &fx.owner_password.clone())
+        .await;
+    let response = fx
+        .app
+        .put_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/tasks/{task_id}",
+                fx.tp.tenant_id, fx.tp.project_id
+            ),
+            json!({ "title": "書き戻す題", "description": "新しい本文" }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    task_id
+}
+
+#[tokio::test]
+async fn deliveries_during_a_push_wait_and_do_not_roll_back_the_task() {
+    let mut fx = setup().await;
+    let task_id = import_and_edit_task(&mut fx).await;
+    fx.mount_slow_edit_issue(1, std::time::Duration::from_millis(1500))
+        .await;
+    // 書き戻しの跳ね返りの取り直しは、書き戻した内容を返す
+    let mut pushed = issue(&fx.mock, 1, "書き戻す題", "open", "2026-12-02T00:00:00Z");
+    pushed["body"] = "新しい本文".into();
+    fx.serve_issue_json(pushed).await;
+
+    let (push, ()) = tokio::join!(fx.run(GithubIssueSyncJob::Push { task_id }), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // PATCH の途中の配信（新しい題・古い本文）
+        let mut midway = issue(&fx.mock, 1, "書き戻す題", "open", "2026-12-02T00:00:00Z");
+        midway["body"] = "本文 1".into();
+        fx.post_issue_event("edited", midway).await;
+        fx.run_webhook_jobs().await;
+    });
+    push.expect("push job");
+
+    let task = fx.task(task_id).await;
+    assert_eq!(
+        (task.title.as_str(), task.description.as_deref()),
+        ("書き戻す題", Some("新しい本文")),
+        "利用者の保存を古い本文へ戻さない"
+    );
+    assert!(!fx.link(1).await.expect("link 1").pending_push);
+    assert_eq!(fx.issue_calls(1).await, ["PATCH", "GET"]);
+}
+
+#[tokio::test]
+async fn a_push_does_not_write_after_the_disconnect_commits() {
+    use sea_orm::TransactionTrait;
+    let mut fx = setup().await;
+    let task_id = import_and_edit_task(&mut fx).await;
+    fx.mount_edit_issue(1, 200).await;
+
+    // 解除が先に行ロックを取り、書き戻しが始まった後で確定する
+    let txn = fx.app.state.db.begin().await.expect("begin");
+    forge_integrations::Entity::delete_by_id(fx.row.id)
+        .exec(&txn)
+        .await
+        .expect("delete integration");
+    let (push, ()) = tokio::join!(fx.run(GithubIssueSyncJob::Push { task_id }), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        txn.commit().await.expect("commit disconnect");
+    });
+    push.expect("push job");
+    assert!(
+        fx.issue_calls(1).await.is_empty(),
+        "解除した旧リポジトリへ書かない"
+    );
+}
+
+#[tokio::test]
+async fn a_disconnect_waits_for_the_running_push() {
+    let mut fx = setup().await;
+    let task_id = import_and_edit_task(&mut fx).await;
+    fx.mount_slow_edit_issue(1, std::time::Duration::from_millis(1500))
+        .await;
+    let integration_path = format!(
+        "/v1/tenants/{}/projects/{}/forgejo/integration",
+        fx.tp.tenant_id, fx.tp.project_id
+    );
+
+    let (push, (status, waited)) =
+        tokio::join!(fx.run(GithubIssueSyncJob::Push { task_id }), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let started = std::time::Instant::now();
+            let status = fx.app.delete_with_session(&integration_path).await.status();
+            (status, started.elapsed())
+        });
+    push.expect("push job");
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(
+        waited >= std::time::Duration::from_millis(900),
+        "解除は書き戻しの完了を待つ（{waited:?}）"
+    );
+    assert_eq!(fx.issue_calls(1).await, ["PATCH"]);
 }

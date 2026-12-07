@@ -4,10 +4,12 @@
 use common::settings::ForgejoSettings;
 use forge_core::Repository;
 use forge_forgejo::{EditIssue, ForgejoError, Issue};
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, TransactionTrait};
 
-use crate::forge::integration::{ForgejoIntegration, Integration};
-use crate::github::sync::{IssueUpdate, SyncedContent, apply_issue};
+use crate::forge::integration::{ForgejoIntegration, Integration, hold_generation};
+use crate::github::sync::{
+    Freshness, IssueUpdate, SyncedContent, apply_issue, apply_issue_in, lock_issue,
+};
 
 use super::client::bot_client;
 
@@ -56,6 +58,53 @@ pub async fn import_project(
         page += 1;
     }
     Ok(imported)
+}
+
+/// `issues` の配信を受けて、Bot で Issue を取り直して反映する。
+///
+/// 配信の本文は使わない。Forgejo の 1 回の `PATCH` は題・本文・状態を順に更新して更新ごとに
+/// 配信を出すので、配信の本文は途中の状態で、`updated_at` も同じ秒になる。連携行の共有ロック →
+/// Issue のロック（書き戻しと同じ鍵）の中で取り直すので、取った内容はそれまでに反映したどれより
+/// 新しく、水位と比べずに採る。取り直しの `403` / `404` は再試行しても直らないので警告して終える
+pub async fn refresh_issue(
+    db: &DatabaseConnection,
+    settings: &ForgejoSettings,
+    row: &ForgejoIntegration,
+    number: i32,
+) -> Result<(), anyhow::Error> {
+    let txn = db.begin().await?;
+    if !hold_generation(&txn, Some(row.id)).await? {
+        return Ok(());
+    }
+    lock_issue(&txn, row.id, number).await?;
+    let client = bot_client(settings, &row.host_url)?;
+    let issue = match client.issue(&repository(row), i64::from(number)).await {
+        Ok(issue) => issue,
+        Err(error) => match error.status() {
+            Some(status @ (403 | 404)) => {
+                tracing::warn!(
+                    project_id = %row.project_id,
+                    number,
+                    status,
+                    "forgejo refused to return the issue; skipping the event"
+                );
+                return Ok(());
+            }
+            _ => return Err(error.into()),
+        },
+    };
+    let Some(issue) = issue_update(&issue) else {
+        return Ok(());
+    };
+    apply_issue_in(
+        &txn,
+        &Integration::Forgejo(row.clone()),
+        &issue,
+        Freshness::Current,
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 /// 書き戻しの結果

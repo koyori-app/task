@@ -1303,4 +1303,97 @@ async fn github_issue_sync_suite() {
         app.cleanup_user(owner.id).await;
     })
     .await;
+
+    // 10. 書き戻しと解除の直列化（suite の future が大きくなりすぎるので別の関数にする）
+    Box::pin(push_and_disconnect_are_serialized(
+        &app,
+        &mock_server,
+        &github,
+    ))
+    .await;
+}
+
+/// 解除が先に確定したら PATCH せず、書き戻しが先なら解除が待つ。
+async fn push_and_disconnect_are_serialized(
+    app: &TestApp,
+    mock_server: &MockServer,
+    github: &common::settings::GithubAppSettings,
+) {
+    for disconnect_first in [true, false] {
+        use sea_orm::TransactionTrait;
+        let owner = app.insert_user(false, false).await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        seed_statuses(app, tp.project_id).await;
+        let integration = insert_integration(app, tp.project_id, owner.id).await;
+        import_project(&app.state.db, &app.state.http_client, github, tp.project_id)
+            .await
+            .expect("import");
+        let task_id = link_for_number(app, tp.project_id, 1).await.task_id;
+        let task = tasks::Entity::find_by_id(task_id)
+            .one(&app.state.db)
+            .await
+            .expect("query task")
+            .expect("task");
+        let mut active: tasks::ActiveModel = task.into();
+        active.title = Set("解除と競る書き戻し".into());
+        active.update(&app.state.db).await.expect("update task");
+        mark_pending_push(&app.state.db, task_id)
+            .await
+            .expect("mark pending");
+        let before_patches = patch_count(mock_server).await;
+        let push = push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task_id,
+        );
+
+        if disconnect_first {
+            let txn = app.state.db.begin().await.expect("begin");
+            forge_integrations::Entity::delete_by_id(integration.id)
+                .exec(&txn)
+                .await
+                .expect("delete integration");
+            let (pushed, ()) = tokio::join!(push, async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                txn.commit().await.expect("commit disconnect");
+            });
+            pushed.expect("push");
+            assert_eq!(
+                patch_count(mock_server).await,
+                before_patches,
+                "解除した旧リポジトリへ書かない"
+            );
+        } else {
+            Mock::given(method("PATCH"))
+                .and(path_regex(r"^/repos/acme/backend/issues/\d+$"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(issue_json(1, "書き戻し後", None, "open", T_PUSH))
+                        .set_delay(std::time::Duration::from_millis(1500)),
+                )
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(mock_server)
+                .await;
+            let db = app.state.db.clone();
+            let (pushed, waited) = tokio::join!(push, async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let started = std::time::Instant::now();
+                forge_integrations::Entity::delete_by_id(integration.id)
+                    .exec(&db)
+                    .await
+                    .expect("delete integration");
+                started.elapsed()
+            });
+            pushed.expect("push");
+            assert!(
+                waited >= std::time::Duration::from_millis(900),
+                "解除は書き戻しの完了を待つ（{waited:?}）"
+            );
+            assert_eq!(patch_count(mock_server).await, before_patches + 1);
+        }
+
+        app.cleanup_user(owner.id).await;
+    }
 }
