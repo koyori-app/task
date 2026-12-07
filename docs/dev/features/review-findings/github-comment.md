@@ -1,8 +1,8 @@
 ---
 title: 要約コメントと Approve
-description: レビュー指摘の要約を GitHub の PR にコメント 1 本で出し、マージ可になったらレビュワー本人の名義で Approve し、未解決の High / Medium があれば指摘を出した本人の名義で変更要求を出す
+description: レビュー指摘の要約を GitHub・Forgejo の PR にコメント 1 本で出し、マージ可になったらレビュワー本人の名義で Approve し、未解決の High / Medium があれば指摘を出した本人の名義で変更要求を出す
 status: implemented
-updated: 2026-11-15
+updated: 2026-12-07
 slug: dev/features/review-findings/github-comment
 sidebar:
   order: 1
@@ -118,6 +118,19 @@ head が新しく、High / Medium の未解決指摘があるとき、指摘を�
 - ロックはランダムなトークンを値に置き、TTL 付きで取る。解放はそのトークンが現在値と一致するときだけ行う（`service::github::import_lock` と同じ形）
 - TTL はワーカーが投稿中に落ちた場合の保険で、ジョブ 1 回分の GitHub API 往復（トークン取得・PR メタ・コメント探索・投稿）が最悪ケースで収まる長さにする
 
+### Forgejo
+
+Forgejo と連携したプロジェクトでも、流れと判定は GitHub と同じである。違うのは資格情報と API の値だけである。
+
+- 要約コメントは、連携先のインスタンスの Bot（`FORGEJO_BOT_TOKEN`、`Authorization: token`）が書く。持ち主は Bot の数値のユーザー ID で見分ける（GitHub の `[bot]` の種別は無い）。コメントの一覧はページングが無く、全件を 1 回で読む
+- 承認・変更要求は、レビュワーが Forgejo の OAuth で保存したトークン（provider `forgejo`、連携先と同じ `instance_url`）で出す。サインインしただけの利用者も、サインインの時点でトークンが保存されるので対象になる。連携の無いレビュワーは飛ばす
+- トークンの更新は GitHub App と同じく、連携の行を `FOR UPDATE` でロックして直列にし、回転したトークンを保存し直す
+- 投稿の `event` は `APPROVED` / `REQUEST_CHANGES` である。`APPROVE` は受理されるが保留のレビューになるので、応答の `state` が送った値と違えばジョブを失敗にして再試行する。ほかの失敗は GitHub と同じくログに残すだけである
+- 人による取り下げは `state` ではなく `dismissed: true` で表れる。判定の前に GitHub の語彙（`DISMISSED`）に直す
+- `commit_id` は GitHub と同じく判定した head を必ず送る
+- PR 作者本人の承認・変更要求は Forgejo が `422` で拒む。GitHub と同じく、作者が本人と分かっていれば試みず、`422` はスキップとしてログに残す
+- レビュー一覧は 50 件 × 10 ページまで読む
+
 ### 定数の現在値
 
 | 定数 | 値 |
@@ -135,6 +148,8 @@ head が新しく、High / Medium の未解決指摘があるとき、指摘を�
 - 人が task の変更要求を取り下げた（dismiss）commit は、マージ可になっても承認しない。`DISMISSED` は承認の取り下げと区別できず、人の判断と争わないため
 - PR 作者がレビュワーのときは GitHub が 422 で拒むので、Approve も変更要求も出さない。作者でない他のレビュワーには、その人の名義で出す
 - 再レビュー待ちは要約コメント（と承認）にだけ反映する。集計 API の `gate` と CLI のマージ前ゲートは、GitHub を呼ばない方針（[マージ可否](/dev/features/review-findings#マージ可否)）なので反映しない。待ちの間も `ready` になりうる
+- Forgejo では、task が出した変更要求と人の変更要求を見分けられない。Forgejo のクライアント（auth-core の `forge-forgejo`）がレビューの本文を読まず、目印を確かめられないため。task が取り消した承認はマージ可に戻っても承認し直さず、再レビュー待ちも出ない。レビュワーが Forgejo 上で承認し直す
+- Forgejo のレビュー一覧が古い順に返ること、`APPROVE` が保留になることは実機で確かめていない（試験は mock だけ）
 - 複数レビュワーの承認が無い。承認するのは最新ラウンドの作成者だけで、同じ head に複数人がラウンドを出しても、それ以前の作成者は承認しない。必須承認が 2 名以上のリポジトリでは足りない
 
 次の受け入れ条件はテストが無い。
