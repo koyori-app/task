@@ -30,6 +30,7 @@ mod drive_usage_integration;
 mod favicons_integration;
 mod forge_branches_commit_sync_integration;
 mod forge_commit_links_integration;
+mod forge_integrations_integration;
 mod forge_manual_pull_request_links_integration;
 mod forge_merge_effects_integration;
 mod forge_pull_request_links_integration;

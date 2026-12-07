@@ -2962,6 +2962,102 @@ async fn github_http_integration_suite() {
 
     // 18. プロジェクト Admin の解除は、GitHub 側の App を外さない（TASK-595）
     project_admin_disconnect_scenarios(&mut app, &mock_server).await;
+
+    // 19. GitHub の連携 API は Forgejo と連携中のプロジェクトを未連携として扱う（TASK-667）
+    forgejo_project_scenarios(&mut app).await;
+}
+
+/// シナリオ 19: 連携の表は GitHub と Forgejo で 1 つ（1 プロジェクトに連携は 1 つ）。
+/// GitHub の連携 API は Forgejo の行を「未連携」として答え、触らない。GitHub の接続は 409 で断る
+async fn forgejo_project_scenarios(app: &mut TestApp) {
+    let user = app.insert_user(false, false).await;
+    let source = app.insert_tenant_project(user.id).await;
+    let forgejo = insert_project_in_tenant(app, source.tenant_id).await;
+    let empty = insert_project_in_tenant(app, source.tenant_id).await;
+    app.login_session(&user.email, &user.password).await;
+
+    let shared_id = unique_multi_repo_installation_id();
+    let source_row = insert_integration(app, &source, user.id, shared_id, "repo-1").await;
+    let forgejo_row = crate::common::insert_forgejo_integration(
+        &app.state.db,
+        forgejo.project_id,
+        "https://code.example.org",
+        "acme",
+        "repo-3",
+        3,
+        user.id,
+    )
+    .await;
+    let forgejo_row_now = || async {
+        forge_integrations::Entity::find_by_id(forgejo_row.id)
+            .one(&app.state.db)
+            .await
+            .expect("query forgejo row")
+    };
+
+    // 状態は未連携で、Forgejo の行の中身を返さない
+    let body = integration_body(app, &forgejo).await;
+    assert_eq!(body["connected"], false);
+    assert!(body["repo_owner"].is_null() && body["repo_name"].is_null());
+
+    // 解除・取り込みは 404 で、行は残る
+    assert_eq!(
+        app.delete_with_session(&integration_path(&forgejo))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.post_json_with_session(&import_path(&forgejo), serde_json::json!({}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(forgejo_row_now().await, Some(forgejo_row.clone()));
+
+    // GitHub の接続は 409 で、行に触らない
+    let token = reuse_token(app, &forgejo, source_row.id).await;
+    let response = connect(app, &forgejo, &token, "repo-3").await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: serde_json::Value = response.json().await.expect("conflict json");
+    assert_eq!(body["message"], "integration-already-connected");
+    assert_eq!(forgejo_row_now().await, Some(forgejo_row.clone()));
+
+    // 対照: 未連携のプロジェクトへの接続は今までどおり通る
+    let token = reuse_token(app, &empty, source_row.id).await;
+    assert_eq!(
+        connect(app, &empty, &token, "repo-3").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let first = find_integration(app, &empty).await.expect("connected");
+
+    // リポジトリを変える再接続は行を更新し、id（接続の世代）は変えない
+    let token = reuse_token(app, &empty, source_row.id).await;
+    assert_eq!(
+        connect(app, &empty, &token, "repo-2").await.status(),
+        StatusCode::NO_CONTENT
+    );
+    let second = find_integration(app, &empty).await.expect("reconnected");
+    assert_eq!(second.id, first.id);
+    assert_eq!(second.repo_name, "repo-2");
+
+    // インストールのトークンの書き戻しは GitHub の行だけに当たる
+    let written = service::forge::integration::update_github(
+        &app.state.db,
+        forgejo_row.id,
+        shared_id,
+        "acme",
+        "repo-2",
+        "enc".into(),
+        chrono::Utc::now().into(),
+    )
+    .await
+    .expect("update github");
+    assert_eq!(written, 0);
+    assert_eq!(forgejo_row_now().await, Some(forgejo_row));
+
+    app.cleanup_user(user.id).await;
+    app.reset_session_client();
 }
 
 fn import_path(tp: &TestTenantProject) -> String {

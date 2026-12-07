@@ -37,6 +37,8 @@ cargo run -- status
 
 Docker Compose では `migration` サービスが `/app/run-migration.sh` を実行し、`up` と[起動時の schema sync と UNIQUE インデックス](#起動時の-schema-sync-と-unique-インデックス)の節のインデックス削除を行う。
 
+表を改名する migration（`m20261207005000_forge_integrations` は `github_integrations` を `forge_integrations` に改名する）を含む版では、backend を起動する前に必ず `up` を流す。先に起動すると、起動時の schema sync が空の新しい表を作り、旧い表の行が見えなくなる。その後の `up` も新しい表が既にあるので失敗する。Compose の順序（`migration` が成功してから backend）なら手で何もしなくてよい。
+
 > [!WARNING]
 > `fresh` は全テーブルを DROP し、`refresh` と `reset` は全マイグレーションをロールバックする。どれもデータを失う操作なので、本番や共有の DB には流さず、捨ててよい DB に向けて実行する。
 > `fresh` は `apalis` スキーマ（ジョブの表と、apalis の適用記録 `apalis._sqlx_migrations`）には触れない。apalis-postgres 1.0.0-rc.8 以前では、適用記録が `public` にあったので `fresh` で消え、backend が `42P06`（schema "apalis" already exists）で起動できなくなったが、1.0.0-rc.9 以降では起きない。Compose で初期化するときは `docker compose run --rm migration /app/migration fresh` を手動で実行する。
