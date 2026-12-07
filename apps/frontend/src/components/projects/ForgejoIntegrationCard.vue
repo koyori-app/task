@@ -220,7 +220,7 @@ function resetImport() {
 }
 
 // 解除・繋ぎ直しは別タブからも起きるので、連携先の変化で前の結果表示を捨てる
-watch(repoFullName, resetImport);
+watch(() => `${props.integration.host_url}/${repoFullName.value}`, resetImport);
 onBeforeUnmount(resetImport);
 
 async function startImport() {
