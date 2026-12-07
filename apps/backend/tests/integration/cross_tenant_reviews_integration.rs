@@ -23,6 +23,8 @@ pub(super) fn review(project_id: Uuid, reviewer_id: Uuid, pr_number: i32) -> rev
         project_id: Set(project_id),
         repo_owner: Set(String::new()),
         repo_name: Set(String::new()),
+        host: Set(String::new()),
+        host_url: Set(String::new()),
         reviewer_id: Set(reviewer_id),
         pr_number: Set(pr_number),
         round: Set(1),
@@ -324,6 +326,8 @@ async fn cross_tenant_reviews_filters_current_repository_and_pages_aggregates() 
         let mut row = review(tp.project_id, user.id, pr);
         row.repo_owner = Set("acme".into());
         row.repo_name = Set("current".into());
+        row.host = Set("github".into());
+        row.host_url = Set("https://github.com".into());
         row.created_at = Set(now.into());
         if pr == 1 {
             row.carried_by = Set(Some(user.id));
@@ -335,6 +339,8 @@ async fn cross_tenant_reviews_filters_current_repository_and_pages_aggregates() 
     let mut old = review(tp.project_id, user.id, 206);
     old.repo_owner = Set("acme".into());
     old.repo_name = Set("old".into());
+    old.host = Set("github".into());
+    old.host_url = Set("https://github.com".into());
     rounds.push(old);
     reviews::Entity::insert_many(rounds).exec(db).await.unwrap();
     review_findings::ActiveModel {
