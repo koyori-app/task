@@ -2,7 +2,7 @@
 title: Git ホスティング連携の Webhook
 description: ホストの Webhook を受け、正規化して PR・コミット・ブランチのリンクとマージ時の自動完了へつなぐ処理
 status: partial
-updated: 2026-12-01
+updated: 2026-12-07
 slug: dev/features/tasks/github-tasks/webhook
 sidebar:
   order: 1
@@ -10,7 +10,7 @@ sidebar:
 
 ## 概要
 
-[Git ホスティング連携](/dev/features/tasks/github-tasks)のうち、ホストの Webhook を受けてタスク側の処理へ渡す部分を書く。受信エンドポイントで署名検証と正規化を行い、受信記録とジョブ投入を 1 トランザクションで確定し、ジョブが PR・コミット・ブランチのリンクとマージ時の自動完了を処理する。実装済みのホストは GitHub である。列の定義と判断の理由は親ページの[データ](/dev/features/tasks/github-tasks#データ)と[決定の記録](/dev/features/tasks/github-tasks#決定の記録)の節に書く。
+[Git ホスティング連携](/dev/features/tasks/github-tasks)のうち、ホストの Webhook を受けてタスク側の処理へ渡す部分を書く。受信エンドポイントで署名検証と正規化を行い、受信記録とジョブ投入を 1 トランザクションで確定し、ジョブが PR・コミット・ブランチのリンクとマージ時の自動完了を処理する。実装済みのホストは GitHub と Forgejo である。列の定義と判断の理由は親ページの[データ](/dev/features/tasks/github-tasks#データ)と[決定の記録](/dev/features/tasks/github-tasks#決定の記録)の節に書く。
 
 ## 振る舞い
 
@@ -21,6 +21,7 @@ sidebar:
 | ホスト | エンドポイント | 署名検証 | 備考 |
 |---|---|---|---|
 | GitHub | `POST /v1/github/webhook` | `X-Hub-Signature-256` HMAC | `X-GitHub-Event` が `push` / `pull_request` / `create` / `delete` なら正規化する。`issues` はペイロードのままジョブへ積み、ジョブがタスクへ反映する |
+| Forgejo | `POST /v1/forgejo/webhook` | `X-Forgejo-Signature` HMAC（連携ごとの秘密鍵） | `X-Forgejo-Event` が `push` / `pull_request` / `pull_request_sync` / `create` / `delete` なら正規化する。処理しない event・action は `200` を返して捨て、ジョブを積まない |
 
 正規化イベント（`service::forge::events`）は次の 4 種類である。
 
@@ -38,6 +39,17 @@ sidebar:
 - `PullRequest` のイベントはホスト側の更新時刻 `updated_at` を必ず持つ。受信エンドポイントがペイロードから取り出して詰める。GitHub は `pull_request.updated_at` である
 - GitHub の `issues` イベントは[GitHub App 基盤](/dev/features/tasks/github-app)のとおりで、正規化の対象外である
 
+Forgejo の受信は次の順に処理する。
+
+1. ペイロードの `repository.html_url` から、許可の一覧のどの instance かを決める。一覧に無ければ `403` を返す
+2. その instance の `repo_id` を持つ連携のうち、保存した秘密鍵で `X-Forgejo-Signature` が一致する行だけを対象にする。1 行も無ければ `403` を返す
+3. 正規化し、改名・移管で `owner` / `name` が変わっていれば対象の行に書き戻す。`repo_id` は変わらないので照合には使い続けられる
+4. 対象の行ごとにジョブを積む
+
+Forgejo の PR の action のうち処理するのは `opened` / `synchronized` / `edited` / `reopened` / `closed` である。Forgejo には `ready_for_review` / `converted_to_draft` が無く、ドラフトの解除とドラフト化は `edited` で届く。ワーカーは保存済みの `draft` と届いた `draft` の差で判定する。`pull_request` の event でも同期（push）が届くので、処理は本文の `action` で決める。
+
+ワーカーは処理の前に、ジョブが持つ連携の行がまだあるかを確かめる。解除や再接続で行が消えたり入れ替わったりしていれば、何も書かずに終える。
+
 ### 切り詰められた push
 
 ホストは push の `commits` に上限を設ける。GitHub は [2048 件](https://docs.github.com/en/webhooks/webhook-events-and-payloads#push)で、載るのは古い側で新しい側が欠ける。ペイロードに総件数を示すフィールドは無いので、受信エンドポイントは「上限ちょうどで届いたか」を `commits_truncated` に落とし、範囲として `before`（push 前の ref の先頭。ブランチを作った push では `None`）と `after`（push 後の ref の先頭）を持たせる。
@@ -50,13 +62,25 @@ sidebar:
 - 取り直せなければジョブを成功させず再試行する。配信 ID は受信時点で記録済みで、成功にすると欠けたコミットは二度と処理されない
 - 続きの投入は `backfill:{配信 ID}:{連携 ID}:{プロジェクト ID}:{after}:{ページ}` を鍵として受信記録（`forge_webhook_deliveries`）へ入れ、取れたときだけ行う。鍵の INSERT とジョブ投入は受信時と同じく 1 トランザクションで確定する
 
+Forgejo の push は総件数 `total_commits` を持つので、`commits` の件数がそれより少なければ切り詰めとみなす。取り直しは Bot のトークンで行う（`service::forgejo::commits`）。既存ブランチへの push は `compare/{before}...{after}` を 1 回引いて返ったコミットを全部使い、ブランチを作った push は `after` から履歴を 50 件ずつ辿る。compare の結果も Forgejo 側で切り詰められていれば、取りこぼした件数を警告のログに残す。force push で `before` のコミットが消えていると compare は `404` を返す。このときは取り直さずにジョブを成功させ、届いた分のコミットだけを処理する。
+
 ### 登録
 
 GitHub は登録が要らない。App の webhook は App 側の設定 1 つで、インストール先リポジトリのイベントは自動で届く。必要な権限と購読イベントは [GitHub App 基盤](/dev/features/tasks/github-app)の GitHub App の権限に書く。権限を増やした後は、既存インストールのオーナーが承認するまで新しいイベントは届かない。
 
+Forgejo は連携の確定時に、リポジトリへ hook を 1 つ登録する（[GitHub App 基盤の Forgejo の連携](/dev/features/tasks/github-app#forgejo-の連携)）。秘密鍵は連携ごとに作る。購読する event は次のとおりである。
+
+| event | 用途 |
+|---|---|
+| `push` | コミットのリンク |
+| `create` / `delete` | ブランチのリンク |
+| `issues_only` | Issue の同期（受信はするが、今の版では捨てる） |
+| `pull_request_only` | PR のリンクとマージ時の自動完了 |
+| `pull_request_sync` | PR への push |
+
 ### 冪等性
 
-ホストは障害時に同一イベントを複数回送信することがある。配信固有 ID（GitHub は `X-GitHub-Delivery`）で二重処理を防ぐ。受信記録は Postgres に置き、ジョブ投入と同じトランザクションで確定する。受信記録を作るのは署名検証を通った後である。
+ホストは障害時に同一イベントを複数回送信することがある。配信固有 ID（GitHub は `X-GitHub-Delivery`、Forgejo は `X-Forgejo-Delivery`）で二重処理を防ぐ。Forgejo は同じリポジトリを連携したプロジェクトごとに別の hook から配信するので、受信記録の鍵は `{連携 ID}:{配信 ID}` にする。受信記録は Postgres に置き、ジョブ投入と同じトランザクションで確定する。受信記録を作るのは署名検証を通った後である。
 
 受信エンドポイントは、署名検証、ペイロードの正規化、対象の連携の検索の順に進み、最後に受信記録とジョブを 1 トランザクションで確定する。
 

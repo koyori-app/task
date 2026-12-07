@@ -1,10 +1,13 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import {
   forgetAuthorizeToken,
+  forgetForgejoSelectToken,
   forgetSelectToken,
+  keepForgejoSelectToken,
   keepSelectToken,
   stashSelectTokenFromUrl,
   takeAuthorizeToken,
+  takeForgejoSelectToken,
   takeSelectToken,
 } from '../github-select-token';
 
@@ -23,6 +26,8 @@ function clearStashes() {
   forgetSelectToken(OTHER_PROJECT_ID);
   forgetAuthorizeToken(PROJECT_ID);
   forgetAuthorizeToken(OTHER_PROJECT_ID);
+  forgetForgejoSelectToken(PROJECT_ID);
+  forgetForgejoSelectToken(OTHER_PROJECT_ID);
 }
 
 beforeEach(() => {
@@ -277,5 +282,41 @@ describe('認可トークン', () => {
 
     expect(window.location.hash).toBe('');
     expect(takeAuthorizeToken(PROJECT_ID)).toBe('auth-1');
+  });
+});
+
+describe('Forgejo の選択トークン', () => {
+  it('#forgejo_select を GitHub の選択トークンと別に退避し、URL から落とす', () => {
+    visit(SETTINGS_PATH, '#forgejo_select=fj-1');
+
+    stashSelectTokenFromUrl();
+
+    expect(window.location.hash).toBe('');
+    expect(takeSelectToken(PROJECT_ID)).toBeNull();
+    expect(takeForgejoSelectToken(PROJECT_ID)).toBe('fj-1');
+    // 引き取った後も同じプロジェクトなら読める
+    expect(takeForgejoSelectToken(PROJECT_ID)).toBe('fj-1');
+  });
+
+  it('着地ページと違うパスでは引き取らない', () => {
+    visit(SETTINGS_PATH, '#forgejo_select=fj-1');
+    stashSelectTokenFromUrl();
+
+    visit('/koyori/projects/OTHER/settings');
+    expect(takeForgejoSelectToken(OTHER_PROJECT_ID)).toBeNull();
+  });
+
+  it('捨てても GitHub の選択トークンは残り、保持し直せる', () => {
+    visit(SETTINGS_PATH, '#github_select=gh-1&forgejo_select=fj-1');
+    stashSelectTokenFromUrl();
+    expect(takeSelectToken(PROJECT_ID)).toBe('gh-1');
+    expect(takeForgejoSelectToken(PROJECT_ID)).toBe('fj-1');
+
+    forgetForgejoSelectToken(PROJECT_ID);
+    expect(takeForgejoSelectToken(PROJECT_ID)).toBeNull();
+    expect(takeSelectToken(PROJECT_ID)).toBe('gh-1');
+
+    keepForgejoSelectToken(PROJECT_ID, 'fj-2');
+    expect(takeForgejoSelectToken(PROJECT_ID)).toBe('fj-2');
   });
 });

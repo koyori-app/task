@@ -4,7 +4,11 @@ import { provide } from 'vue';
 import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
 
 import IntegrationsSection from '@/components/projects/IntegrationsSection.vue';
-import { forgetAuthorizeToken, forgetSelectToken } from '@/lib/github-select-token';
+import {
+  forgetAuthorizeToken,
+  forgetForgejoSelectToken,
+  forgetSelectToken,
+} from '@/lib/github-select-token';
 
 const TENANT_UUID = '11111111-1111-1111-1111-111111111111';
 const PROJECT_UUID = '00000000-0000-4000-8000-000000000010';
@@ -40,7 +44,15 @@ type MockOptions = {
   authorized?: boolean;
   /** POST /github/authorized-installations/select を、この本文の 403 で失敗させる */
   authorizedSelectForbidden?: string;
+  /** Forgejo の連携の状態。省略時は Forgejo を設定していない環境（404） */
+  forgejo?: 'connected' | 'not-connected';
+  /** Forgejo の認可から戻った状態にする（選択トークンをフラグメントで渡す） */
+  forgejoSelect?: boolean;
+  /** POST /forgejo/connect を、この本文の 409 で失敗させる */
+  forgejoConnectConflict?: string;
 };
+
+const FORGEJO_URL = 'https://code.example.org';
 
 const AUTHORIZE_TOKEN = 'story-authorize-token';
 const authorizedInstallations = [
@@ -54,6 +66,10 @@ function mockFetch(options: MockOptions = {}) {
   return () => {
     const original = globalThis.fetch;
     let connected = options.connected ?? false;
+    let forgejoConnected = options.forgejo === 'connected';
+    if (options.forgejoSelect) {
+      window.history.replaceState(window.history.state, '', '#forgejo_select=story-forgejo-token');
+    }
     if (options.authorized) {
       // callback はトークンをフラグメントで返す。セクションがマウント時に退避して URL から落とす。
       window.history.replaceState(
@@ -99,6 +115,35 @@ function mockFetch(options: MockOptions = {}) {
           ],
         });
       }
+      if (options.forgejo && pathname.endsWith('/forgejo/integration')) {
+        if (method === 'DELETE') {
+          forgejoConnected = false;
+          return new Response(null, { status: 204 });
+        }
+        return jsonResponse({
+          connected: forgejoConnected,
+          host_url: forgejoConnected ? FORGEJO_URL : null,
+          repo_owner: forgejoConnected ? 'koyori-app' : null,
+          repo_name: forgejoConnected ? 'task' : null,
+          connected_at: forgejoConnected ? '2026-12-01T09:00:00Z' : null,
+          can_manage: options.canManage ?? true,
+          instances: [FORGEJO_URL],
+        });
+      }
+      if (options.forgejo && method === 'GET' && pathname.endsWith('/forgejo/repositories')) {
+        return jsonResponse({
+          repositories: [
+            { owner: 'koyori-app', name: 'task' },
+            { owner: 'koyori-app', name: 'ui' },
+          ],
+        });
+      }
+      if (options.forgejo && method === 'POST' && pathname.endsWith('/forgejo/connect')) {
+        if (options.forgejoConnectConflict)
+          return jsonResponse({ message: options.forgejoConnectConflict }, 409);
+        forgejoConnected = true;
+        return new Response(null, { status: 204 });
+      }
       return jsonResponse({ message: 'not-found' }, 404);
     });
     globalThis.fetch = fetchSpy;
@@ -108,6 +153,7 @@ function mockFetch(options: MockOptions = {}) {
       // トークンはタブ内に退避されるので、次のストーリーへ持ち越さない
       forgetAuthorizeToken(PROJECT_UUID);
       forgetSelectToken(PROJECT_UUID);
+      forgetForgejoSelectToken(PROJECT_UUID);
     };
   };
 }
@@ -138,6 +184,7 @@ const meta = {
         component:
           'プロジェクト設定の連携セクション。GitHub 連携の状態表示・解除・Issue の取り込み開始を fetch モックで検証。' +
           'GitHub へ進むボタン（インストール・ユーザー認可）は外部 URL へ実遷移するため story では押さず、ユニットテストで担保。' +
+          'Forgejo のカードは、Forgejo を設定した環境（GET /forgejo/integration が 404 でない）でだけ出る。' +
           'Slack / Figma カードは API 実装後に追加予定。',
       },
     },
@@ -350,5 +397,81 @@ export const LoadError: Story = {
     const canvas = within(canvasElement);
     await expect(canvas.findByText('連携状態を取得できませんでした')).resolves.toBeInTheDocument();
     await expect(canvas.findByRole('button', { name: '再試行' })).resolves.toBeInTheDocument();
+  },
+};
+
+export const ForgejoNotConnected: Story = {
+  name: 'Forgejo を設定した環境（GitHub と Forgejo のカード）',
+  beforeEach: mockFetch({ forgejo: 'not-connected' }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findByText('Forgejo')).resolves.toBeInTheDocument();
+    await waitFor(async () => {
+      await expect(canvas.getAllByRole('button', { name: '連携する' })).toHaveLength(2);
+    });
+  },
+};
+
+export const ForgejoSelectRepository: Story = {
+  name: 'Forgejo のリポジトリの選択（認可から戻った直後）',
+  beforeEach: mockFetch({ forgejo: 'not-connected', forgejoSelect: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    await expect(
+      canvas.findByText('連携する Forgejo のリポジトリを選択'),
+    ).resolves.toBeInTheDocument();
+    await expect(canvas.findByText('koyori-app/task')).resolves.toBeInTheDocument();
+
+    await user.click(canvas.getAllByRole('button', { name: '選択' })[0]!);
+    await expect(
+      canvas.findByText(`${FORGEJO_URL}/koyori-app/task`, { exact: false }),
+    ).resolves.toBeInTheDocument();
+  },
+};
+
+export const ForgejoBotAccessMissing: Story = {
+  name: 'Forgejo の Bot が書き込めないリポジトリ（招待の案内）',
+  beforeEach: mockFetch({
+    forgejo: 'not-connected',
+    forgejoSelect: true,
+    forgejoConnectConflict: 'forgejo-bot-access-missing',
+  }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    await canvas.findByText('koyori-app/task');
+    await user.click(canvas.getAllByRole('button', { name: '選択' })[0]!);
+    await expect(
+      canvas.findByText(/Bot アカウントをこのリポジトリに書き込み権限で招いて/),
+    ).resolves.toBeInTheDocument();
+  },
+};
+
+export const ForgejoConnected: Story = {
+  name: 'Forgejo と連携中（GitHub の「連携する」は押せない）',
+  beforeEach: mockFetch({ forgejo: 'connected' }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      canvas.findByText(/Forgejo と連携中です。GitHub に切り替えるには/),
+    ).resolves.toBeInTheDocument();
+    await expect(canvas.getByRole('button', { name: '連携する' })).toBeDisabled();
+    await expect(canvas.getByRole('button', { name: '連携を解除' })).toBeEnabled();
+  },
+};
+
+export const ForgejoDisconnectDialog: Story = {
+  name: 'Forgejo の解除ダイアログ（Webhook が残りうる旨）',
+  beforeEach: mockFetch({ forgejo: 'connected' }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await user.click(await canvas.findByRole('button', { name: '連携を解除' }));
+    await expect(page.findByText('Forgejo 連携を解除しますか？')).resolves.toBeInTheDocument();
+    await expect(
+      page.findByText(/Forgejo 側に Webhook が残ることがあります/),
+    ).resolves.toBeInTheDocument();
   },
 };
