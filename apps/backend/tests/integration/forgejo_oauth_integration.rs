@@ -9,6 +9,8 @@ use reqwest::StatusCode;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use url::Url;
 use uuid::Uuid;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, ResponseTemplate};
 
 fn unique_forgejo_id() -> i64 {
     (Uuid::new_v4().as_u128() % 1_000_000_000) as i64 + 1
@@ -230,6 +232,31 @@ async fn an_instance_outside_the_allowlist_is_never_contacted() {
             .await
             .unwrap_or_default()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_redirect_from_the_allowed_instance_is_not_followed() {
+    let (app, mock) = setup().await;
+    let elsewhere = ForgejoMock::start().await;
+    Mock::given(method("POST"))
+        .and(path("/git/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(307).insert_header(
+            "location",
+            format!("{}/login/oauth/access_token", elsewhere.url),
+        ))
+        .mount(&mock.server)
+        .await;
+    let callback = run_oauth(&app, &mock.url, "").await;
+    assert_eq!(callback.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        elsewhere
+            .server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty(),
+        "転送先へ client secret を送らない"
     );
 }
 

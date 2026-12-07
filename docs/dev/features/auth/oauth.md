@@ -296,7 +296,7 @@ flowchart TD
 | トークンの漏洩 | `access_token` / `refresh_token` は AES-256-GCM で暗号化して保存する。鍵は `OAUTH_ENCRYPTION_KEY` から HKDF で導出する。API の応答では返さない |
 | メールの偽装 | プロバイダーのメールが一致しても自動マージしない。セッションなしのときは `409` を返す |
 | オープンリダイレクト | `redirect_after` を相対パスに限り、組み立て時に同一 origin を確かめる |
-| SSRF | self-hosted と Forgejo は運用者の許可の一覧に限り、URL 検証も通す。汎用 OIDC の issuer も同じ URL 検証を通す |
+| SSRF | self-hosted と Forgejo は運用者の許可の一覧に限り、URL 検証も通す。汎用 OIDC の issuer も同じ URL 検証を通す。Forgejo への通信（トークンの交換・利用者の情報）はリダイレクトを追わない |
 | Forgejo のトークンの漏洩 | Forgejo のトークンにはスコープが無く、漏れるとそのアカウントで何でもできる。保存は暗号化した形だけで、使うのは PR の承認と変更要求の投稿だけである。保存をやめたい利用者は連携を解除する。ただし最後の認証手段なら解除できない |
 | `provider_user_id` の衝突 | 接続は `provider` を含む複合 UNIQUE で識別するので、プロバイダーをまたいで ID が同じでも別の接続になる |
 | 最後の認証手段の削除 | 解除前にパスワード・ログイン用の連携の件数・パスキーの件数を確かめる |

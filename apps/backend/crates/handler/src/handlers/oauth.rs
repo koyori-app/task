@@ -303,7 +303,7 @@ pub async fn oauth_start(
     let provider_impl = resolve_provider(&provider, settings, instance_url.as_deref())
         .map_err(OAuthError::Internal)?;
     let endpoints = provider_impl
-        .endpoints(&state.http_client)
+        .endpoints(provider_http(&state, &provider))
         .await
         .map_err(OAuthError::Internal)?;
     let credentials = get_credentials(&provider, settings, instance_url.as_deref())
@@ -493,8 +493,9 @@ pub async fn oauth_callback(
     }
     let provider_impl =
         resolve_provider(&provider, settings, instance_url).map_err(OAuthError::Internal)?;
+    let http = provider_http(&state, &provider);
     let endpoints = provider_impl
-        .endpoints(&state.http_client)
+        .endpoints(http)
         .await
         .map_err(OAuthError::Internal)?;
     let credentials =
@@ -502,7 +503,7 @@ pub async fn oauth_callback(
     let redirect_uri = settings.callback_url(&provider);
 
     let token = exchange_code(
-        &state.http_client,
+        http,
         &endpoints,
         &credentials,
         &code,
@@ -513,7 +514,7 @@ pub async fn oauth_callback(
     .map_err(OAuthError::Internal)?;
 
     let provider_info = provider_impl
-        .fetch_user_info(&state.http_client, &endpoints, &token.access_token)
+        .fetch_user_info(http, &endpoints, &token.access_token)
         .await
         .map_err(OAuthError::Internal)?;
 
@@ -986,6 +987,16 @@ fn provider_email_verified(provider_slug: &str, provider_info: &ProviderUserInfo
     }
 }
 
+/// provider へ送る HTTP クライアント。Forgejo はリダイレクトを追わない（許可の一覧の instance が
+/// 一覧の外や内部のアドレスへ転送しても、そこへ client secret やトークンを送らない）。
+fn provider_http<'a>(state: &'a AppState, provider_slug: &str) -> &'a reqwest::Client {
+    if provider_slug == FORGEJO_PROVIDER {
+        service::forgejo::client::http()
+    } else {
+        &state.http_client
+    }
+}
+
 async fn find_connection(
     db: &sea_orm::DatabaseConnection,
     provider: &str,
@@ -1149,9 +1160,10 @@ async fn backfill_provider_login(
     };
     let info = tokio::time::timeout(BACKFILL_TIMEOUT, async {
         let access_token = decrypt_token(&state.oauth_settings.encryption_key, &access_token_enc)?;
-        let endpoints = provider.endpoints(&state.http_client).await?;
+        let http = provider_http(state, &row.provider);
+        let endpoints = provider.endpoints(http).await?;
         provider
-            .fetch_user_info(&state.http_client, &endpoints, &access_token)
+            .fetch_user_info(http, &endpoints, &access_token)
             .await
     })
     .await;
