@@ -382,12 +382,14 @@ pub async fn connect_forgejo_repository(
     else {
         return Err(AppError::BadRequest);
     };
+    let taken_at = std::time::Instant::now();
+    // 戻すときは、取り上げてからの経過時間を引いた残りにする（有効期限を延ばさない）
     let restore = || async {
         if let Err(error) = install_state::restore_select_token(
             &state.redis_client,
             &body.select_token,
             &taken,
-            ttl,
+            ttl - taken_at.elapsed().as_millis() as i64,
         )
         .await
         {
@@ -580,7 +582,7 @@ pub async fn delete_forgejo_integration(
     auth: AuthUser,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
-    let forgejo = state.settings.require_forgejo()?;
+    // 設定を外した後も解除できるようにする（hook の削除だけを省く）
     require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
     let import_lock_token =
@@ -601,28 +603,7 @@ pub async fn delete_forgejo_integration(
     integration::delete(&txn, row.id).await?;
     txn.commit().await?;
 
-    let user_token = match saved_user_token(
-        &state.db,
-        &state.oauth_settings,
-        &row.host_url,
-        auth.user_id,
-    )
-    .await
-    {
-        Ok(token) => token,
-        Err(error) => {
-            tracing::warn!(error = %error, "read saved forgejo token failed; trying the bot");
-            None
-        }
-    };
-    delete_webhook_best_effort(
-        forgejo,
-        user_token.as_deref(),
-        &row.host_url,
-        &Repository::new(&row.repo_owner, &row.repo_name),
-        row.webhook_id,
-    )
-    .await;
+    delete_project_webhook(&state, auth.user_id, &row).await;
 
     if let Some(import_lock_token) = import_lock_token
         && let Err(e) = service::github::release_import_slot(

@@ -409,7 +409,7 @@ async fn only_session_project_admins_can_manage() {
 }
 
 #[tokio::test]
-async fn forgejo_routes_are_404_when_forgejo_is_not_configured() {
+async fn forgejo_routes_are_404_but_disconnect_works_when_forgejo_is_not_configured() {
     let mut app = TestApp::new().await;
     let owner = app.insert_user(false, false).await;
     let tp = app.insert_tenant_project(owner.id).await;
@@ -421,6 +421,25 @@ async fn forgejo_routes_are_404_when_forgejo_is_not_configured() {
             .status(),
         StatusCode::NOT_FOUND
     );
+
+    // 設定を外す前に繋いだ連携は、解除できる（hook の削除だけを省く）
+    crate::common::insert_forgejo_integration(
+        &app.state.db,
+        tp.project_id,
+        "https://code.example.com",
+        OWNER,
+        NAME,
+        REPO_ID,
+        owner.id,
+    )
+    .await;
+    assert_eq!(
+        app.delete_with_session(&format!("{}/integration", base(&tp)))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert!(rows(&app, tp.project_id).await.is_empty());
 }
 
 #[tokio::test]
@@ -506,6 +525,23 @@ async fn github_wins_the_race(compensating_delete: u16) {
         )
         .await;
     assert_eq!(deleted.len(), 1, "作った hook を消しに行く");
+    // 戻したトークンの期限は延びない（hook の作成で待った 1.5 秒ぶん短い）
+    let mut conn = s
+        .app
+        .state
+        .redis_client
+        .conn
+        .acquire()
+        .await
+        .expect("redis");
+    let pttl: i64 = redis::cmd("PTTL")
+        .arg(format!("forgejo_select:{token}"))
+        .query_async(&mut conn)
+        .await
+        .expect("pttl");
+    drop(conn);
+    let issued_ttl = service::forgejo::install_state::TTL_SECS as i64 * 1000;
+    assert!(pttl > 0 && pttl <= issued_ttl - 1500, "{pttl}");
     // 選択トークンは戻り、同じトークンで一覧が読める
     assert_eq!(list_repositories(&s, &token).await.status(), StatusCode::OK);
     let left = rows(&s.app, s.tp.project_id).await;
