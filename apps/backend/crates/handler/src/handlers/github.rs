@@ -49,7 +49,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// 選ばせてよいかは、連携を変えてよいかとは別の問いで、プロジェクト `Admin` の ACE は
 /// GitHub 側の組織について何も言っていない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IntegrationAccess {
+pub(crate) enum IntegrationAccess {
     /// オーナー、またはそのプロジェクトに入れるテナント `Admin`。テナントが使っている
     /// インストールを、テナントの信頼で任せられる。
     TenantTrusted,
@@ -81,7 +81,7 @@ async fn integration_access(
 /// （Webhook 管理と同じ式。docs/dev/design/tenant-project-authz.md）。セッション専用。
 ///
 /// 戻り値は、その人が連携先を選べる根拠。連携先を選ばない口は捨ててよい。
-async fn require_integration_manager(
+pub(crate) async fn require_integration_manager(
     state: &AppState,
     auth: &AuthUser,
     tenant_id: Uuid,
@@ -166,9 +166,9 @@ fn authorize_redirect_url(github: &GithubAppSettings, state: &str) -> String {
 /// インストール完了後に戻す frontend の設定ページ URL。
 /// frontend のルートは display_id / プロジェクトキー基準（`/{display_id}/projects/{key}/settings`）
 /// のため、UUID から引き直して組み立てる（UUID 直書きの旧 URL は実在せず 404 になっていた）。
-async fn settings_redirect_url(
+pub(crate) async fn settings_redirect_url(
     db: &sea_orm::DatabaseConnection,
-    github: &GithubAppSettings,
+    frontend_base_url: &str,
     tenant_id: Uuid,
     project_id: Uuid,
 ) -> Result<String, AppError> {
@@ -180,7 +180,7 @@ async fn settings_redirect_url(
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    let base = github.github_app_frontend_base_url.trim_end_matches('/');
+    let base = frontend_base_url.trim_end_matches('/');
     Ok(format!(
         "{base}/{}/projects/{}/settings?section=integrations",
         tenant.display_id, project.key
@@ -377,19 +377,24 @@ pub async fn github_callback(
 
     let app = github_app(&state.http_client, github);
     // GitHub からの着地点なので、以降の失敗は素のエラーではなく設定画面へ理由付きで戻す。
-    let redirect_to =
-        match settings_redirect_url(&state.db, github, payload.tenant_id, payload.project_id).await
-        {
-            Ok(url) => url,
-            Err(e) => {
-                tracing::warn!(
-                    tenant_id = %payload.tenant_id,
-                    project_id = %payload.project_id,
-                    "github callback: failed to build the settings redirect url"
-                );
-                return Err(e);
-            }
-        };
+    let redirect_to = match settings_redirect_url(
+        &state.db,
+        &github.github_app_frontend_base_url,
+        payload.tenant_id,
+        payload.project_id,
+    )
+    .await
+    {
+        Ok(url) => url,
+        Err(e) => {
+            tracing::warn!(
+                tenant_id = %payload.tenant_id,
+                project_id = %payload.project_id,
+                "github callback: failed to build the settings redirect url"
+            );
+            return Err(e);
+        }
+    };
     // TODO(調査用ログ): 切り分けが済んだら削除する
     tracing::info!(redirect_to = %redirect_to, "github callback: redirect target resolved");
 
@@ -931,7 +936,7 @@ async fn upsert_integration(
 }
 
 /// プロジェクトが別のホストと連携中（または同時の接続に負けた）
-fn integration_already_connected() -> AppError {
+pub(crate) fn integration_already_connected() -> AppError {
     AppError::ConflictDetail("integration-already-connected".into())
 }
 
@@ -1878,7 +1883,7 @@ pub async fn delete_github_integration(
 /// `pending_push`（`service::github::sync::mark_pending_push`）として永続化済み。
 /// ここでの登録失敗は API エラーにせず、定期スイープに回収を任せる。
 pub(crate) async fn enqueue_issue_push(state: &AppState, task_id: Uuid) {
-    if !state.settings.github_app_enabled() {
+    if !state.settings.any_forge_issue_sync_enabled() {
         return;
     }
     if let Err(e) = github_issue_sync::enqueue(

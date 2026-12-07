@@ -18,6 +18,7 @@ pub mod drive_revisions;
 pub mod favicons;
 pub mod forge;
 pub mod forge_merge_effects;
+pub mod forgejo;
 pub mod github;
 pub mod github_snippets;
 pub mod labels;

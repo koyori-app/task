@@ -888,7 +888,13 @@ async fn notify_pr_author<C: ConnectionTrait>(
     let Some(login) = meta.user.as_ref().map(|u| u.login.as_str()) else {
         return Ok(());
     };
-    let Some(author_id) = service::forge::identity::user_id_for_login(db, "github", login).await?
+    let Some(author_id) = service::forge::identity::user_id_for_login(
+        db,
+        service::forge::integration::GITHUB_HOST,
+        service::forge::integration::GITHUB_HOST_URL,
+        login,
+    )
+    .await?
     else {
         return Ok(());
     };

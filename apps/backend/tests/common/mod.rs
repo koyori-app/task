@@ -1236,6 +1236,8 @@ impl TestApp {
                 client_id: TEST_OAUTH_CLIENT_ID.to_string(),
                 client_secret: TEST_OAUTH_CLIENT_SECRET.to_string(),
             }),
+            forgejo_instances: service::oauth::forgejo_instances(settings.forgejo.as_ref())
+                .expect("forgejo allowlist"),
             discord_test_endpoints: Some(auth_core::provider::ProviderEndpoints {
                 authorize_url: format!("{}/authorize", discord.uri()),
                 token_url: format!("{}/token", discord.uri()),

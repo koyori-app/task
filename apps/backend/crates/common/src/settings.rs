@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use config::{Config, Environment};
 use serde::Deserialize;
 use validator::Validate;
@@ -26,6 +28,58 @@ pub struct GithubAppSettings {
     pub github_token_encryption_key: String,
     #[serde(default = "default_github_app_frontend_base_url")]
     pub github_app_frontend_base_url: String,
+}
+
+/// 運用者が許した Forgejo インスタンス 1 つ分の資格情報。
+#[derive(Clone)]
+pub struct ForgejoInstanceSettings {
+    /// 正規化したインスタンスの URL（[`canonical_instance_url`]）。パスを持てる
+    pub url: String,
+    /// このインスタンスに登録した OAuth2 アプリ
+    pub client_id: String,
+    pub client_secret: String,
+    /// 同期・要約コメント・Issue の書き戻しに使う Bot アカウントのアクセストークン
+    pub bot_token: String,
+}
+
+// 資格情報を出さない
+impl std::fmt::Debug for ForgejoInstanceSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgejoInstanceSettings")
+            .field("url", &self.url)
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Forgejo 連携。許可したインスタンスが 1 つも無ければ [`Settings::forgejo`] は `None`。
+#[derive(Clone)]
+pub struct ForgejoSettings {
+    pub instances: Vec<ForgejoInstanceSettings>,
+    /// Webhook の秘密鍵と選択トークン内の利用者のトークンを暗号化する鍵材料
+    pub token_encryption_key: String,
+    /// 連携の callback から戻す frontend のベース URL
+    pub frontend_base_url: String,
+    /// Forgejo に登録する hook の宛先
+    pub webhook_url: String,
+}
+
+impl std::fmt::Debug for ForgejoSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForgejoSettings")
+            .field("instances", &self.instances)
+            .field("frontend_base_url", &self.frontend_base_url)
+            .field("webhook_url", &self.webhook_url)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ForgejoSettings {
+    /// 許可の一覧に在るインスタンス。`raw` は正規化してから完全一致で突き合わせる
+    pub fn instance(&self, raw: &str) -> Option<&ForgejoInstanceSettings> {
+        let url = canonical_instance_url(raw).ok()?;
+        self.instances.iter().find(|instance| instance.url == url)
+    }
 }
 
 #[derive(Clone, Deserialize, Validate)]
@@ -131,6 +185,9 @@ pub struct Settings {
     /// GitHub App 連携。`GITHUB_APP_ID` 未設定時は `None`（他機能は起動可能）。
     #[serde(default, skip_deserializing)]
     pub github_app: Option<GithubAppSettings>,
+    /// Forgejo 連携。`OAUTH_FORGEJO_INSTANCE_URLS` が空なら `None`（他機能は起動可能）。
+    #[serde(default, skip_deserializing)]
+    pub forgejo: Option<ForgejoSettings>,
 }
 
 /// `OAUTH_ALLOWED_CLIENT_IDS` が未設定・空のときに受ける `client_id`。
@@ -208,6 +265,21 @@ impl Settings {
         self.github_app
             .as_ref()
             .ok_or(crate::error::AppError::NotFound)
+    }
+
+    pub fn forgejo_enabled(&self) -> bool {
+        self.forgejo.is_some()
+    }
+
+    pub fn require_forgejo(&self) -> Result<&ForgejoSettings, crate::error::AppError> {
+        self.forgejo
+            .as_ref()
+            .ok_or(crate::error::AppError::NotFound)
+    }
+
+    /// Issue の同期を動かせるホストが 1 つでもあるか
+    pub fn any_forge_issue_sync_enabled(&self) -> bool {
+        self.github_app.is_some() || self.forgejo.is_some()
     }
 }
 
@@ -321,12 +393,184 @@ pub fn load_settings() -> Result<Settings, anyhow::Error> {
         .map_err(|e| anyhow::anyhow!("failed to deserialize settings: {e}"))?;
 
     settings.github_app = github_app;
+    settings.forgejo = load_forgejo_settings(&settings)?;
 
     settings
         .validate()
         .map_err(|e| anyhow::anyhow!("invalid settings: {e}"))?;
 
     Ok(settings)
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// インスタンスの URL を比べられる形に揃える。
+///
+/// scheme と host を小文字にし、既定の port（https の 443・http の 80）と末尾の `/` を落とす。
+/// パスは残す（`https://example.org/git`）。資格情報・query・fragment を含む URL は受けない。
+/// 許可の一覧と、利用者が渡す URL の両方をこれに通してから突き合わせる。
+pub fn canonical_instance_url(raw: &str) -> Result<String, anyhow::Error> {
+    let parsed = url::Url::parse(raw.trim())?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        anyhow::bail!("instance URL must use https or http");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("instance URL must not include credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("instance URL must not include a query or fragment");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("instance URL must include a host"))?
+        .to_ascii_lowercase();
+    // url crate は scheme の既定の port を None にする
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let path = parsed.path().trim_end_matches('/');
+    Ok(format!("{scheme}://{host}{port}{path}"))
+}
+
+#[derive(Deserialize)]
+struct ClientCredentials {
+    client_id: String,
+    client_secret: String,
+}
+
+/// URL をキーにした JSON の上書きを、正規化した URL のキーで読む
+fn parse_instance_overrides<T: serde::de::DeserializeOwned>(
+    name: &str,
+    raw: Option<&str>,
+) -> Result<HashMap<String, T>, anyhow::Error> {
+    let Some(raw) = raw else {
+        return Ok(HashMap::new());
+    };
+    let parsed: HashMap<String, T> = serde_json::from_str(raw)
+        .map_err(|e| anyhow::anyhow!("{name} must be a JSON object keyed by instance URL: {e}"))?;
+    parsed
+        .into_iter()
+        .map(|(url, value)| Ok((canonical_instance_url(&url)?, value)))
+        .collect()
+}
+
+/// `OAUTH_FORGEJO_*` と `FORGEJO_*` の生の値。
+#[derive(Default)]
+pub struct ForgejoEnv<'a> {
+    pub instance_urls: Option<&'a str>,
+    pub client_id: Option<&'a str>,
+    pub client_secret: Option<&'a str>,
+    pub instance_credentials: Option<&'a str>,
+    pub bot_token: Option<&'a str>,
+    pub instance_bot_tokens: Option<&'a str>,
+}
+
+/// Forgejo の許可の一覧と、インスタンスごとの資格情報を組む。
+///
+/// OAuth2 アプリと Bot トークンは、共通の既定（`OAUTH_FORGEJO_CLIENT_ID` / `_SECRET`、
+/// `FORGEJO_BOT_TOKEN`）を、URL ごとの JSON（`OAUTH_FORGEJO_INSTANCE_CREDENTIALS`、
+/// `FORGEJO_INSTANCE_BOT_TOKENS`）で上書きできる。どちらかが欠けたインスタンスや、
+/// 一覧に無いインスタンスの上書きは設定の誤りとして起動を止める。
+pub fn parse_forgejo_instances(
+    env: &ForgejoEnv<'_>,
+) -> Result<Vec<ForgejoInstanceSettings>, anyhow::Error> {
+    let mut credentials: HashMap<String, ClientCredentials> = parse_instance_overrides(
+        "OAUTH_FORGEJO_INSTANCE_CREDENTIALS",
+        env.instance_credentials,
+    )?;
+    let mut bot_tokens: HashMap<String, String> =
+        parse_instance_overrides("FORGEJO_INSTANCE_BOT_TOKENS", env.instance_bot_tokens)?;
+    let shared_credentials = env.client_id.zip(env.client_secret);
+
+    let mut instances: Vec<ForgejoInstanceSettings> = Vec::new();
+    for raw in env
+        .instance_urls
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let url = canonical_instance_url(raw)?;
+        if instances.iter().any(|instance| instance.url == url) {
+            continue;
+        }
+        let (client_id, client_secret) = match credentials.remove(&url) {
+            Some(c) => (c.client_id, c.client_secret),
+            None => shared_credentials
+                .map(|(id, secret)| (id.to_string(), secret.to_string()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no OAuth client credentials for Forgejo instance {url}: set OAUTH_FORGEJO_CLIENT_ID/SECRET or OAUTH_FORGEJO_INSTANCE_CREDENTIALS"
+                    )
+                })?,
+        };
+        let bot_token = bot_tokens
+            .remove(&url)
+            .or_else(|| env.bot_token.map(str::to_string))
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no bot token for Forgejo instance {url}: set FORGEJO_BOT_TOKEN or FORGEJO_INSTANCE_BOT_TOKENS"
+                )
+            })?;
+        instances.push(ForgejoInstanceSettings {
+            url,
+            client_id,
+            client_secret,
+            bot_token,
+        });
+    }
+
+    if let Some(url) = credentials.keys().chain(bot_tokens.keys()).next() {
+        anyhow::bail!(
+            "Forgejo instance {url} has credentials but is not in OAUTH_FORGEJO_INSTANCE_URLS"
+        );
+    }
+    Ok(instances)
+}
+
+/// 環境変数から Forgejo 連携の設定を読む。許可したインスタンスが無ければ `None`。
+fn load_forgejo_settings(settings: &Settings) -> Result<Option<ForgejoSettings>, anyhow::Error> {
+    let instance_urls = env_var("OAUTH_FORGEJO_INSTANCE_URLS");
+    let client_id = env_var("OAUTH_FORGEJO_CLIENT_ID");
+    let client_secret = env_var("OAUTH_FORGEJO_CLIENT_SECRET");
+    let instance_credentials = env_var("OAUTH_FORGEJO_INSTANCE_CREDENTIALS");
+    let bot_token = env_var("FORGEJO_BOT_TOKEN");
+    let instance_bot_tokens = env_var("FORGEJO_INSTANCE_BOT_TOKENS");
+    let instances = parse_forgejo_instances(&ForgejoEnv {
+        instance_urls: instance_urls.as_deref(),
+        client_id: client_id.as_deref(),
+        client_secret: client_secret.as_deref(),
+        instance_credentials: instance_credentials.as_deref(),
+        bot_token: bot_token.as_deref(),
+        instance_bot_tokens: instance_bot_tokens.as_deref(),
+    })?;
+    if instances.is_empty() {
+        return Ok(None);
+    }
+    let token_encryption_key = env_var("FORGEJO_TOKEN_ENCRYPTION_KEY")
+        .or_else(|| env_var("OAUTH_ENCRYPTION_KEY"))
+        .unwrap_or_default();
+    if token_encryption_key.len() < 32 {
+        anyhow::bail!(
+            "FORGEJO_TOKEN_ENCRYPTION_KEY (or OAUTH_ENCRYPTION_KEY) must be at least 32 characters when Forgejo is enabled"
+        );
+    }
+    let webhook_url = env_var("FORGEJO_WEBHOOK_URL")
+        .unwrap_or_else(|| format!("{}/api/v1/forgejo/webhook", settings.public_origin()));
+    Ok(Some(ForgejoSettings {
+        instances,
+        token_encryption_key,
+        frontend_base_url: settings
+            .email_verification_app_url
+            .trim_end_matches('/')
+            .to_string(),
+        webhook_url,
+    }))
 }
 
 /// 絶対 URL の http(s) ベースのみ許可（`http:/host` のような scheme 直後1スラッシュは拒否）。
@@ -400,6 +644,7 @@ mod tests {
             reauth_window_secs: 300,
             oauth_allowed_client_ids: String::new(),
             github_app: Some(test_github_app_settings()),
+            forgejo: None,
         }
     }
 
@@ -539,5 +784,84 @@ mod tests {
         ] {
             assert!(!check(url), "{url}");
         }
+    }
+
+    fn forgejo_env<'a>(urls: &'a str) -> ForgejoEnv<'a> {
+        ForgejoEnv {
+            instance_urls: Some(urls),
+            client_id: Some("shared"),
+            client_secret: Some("shared-secret"),
+            bot_token: Some("bot"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn forgejo_instances_are_empty_without_a_list() {
+        assert!(
+            parse_forgejo_instances(&ForgejoEnv::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_forgejo_instances(&forgejo_env(" , "))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn forgejo_instances_keep_the_path_and_take_overrides() {
+        let mut env = forgejo_env(
+            "https://Code.example.com/, https://example.org/git/ ,https://code.example.com",
+        );
+        env.instance_credentials =
+            Some(r#"{"https://example.org/git": {"client_id": "git", "client_secret": "s"}}"#);
+        env.instance_bot_tokens = Some(r#"{"https://code.example.com": "code-bot"}"#);
+        let instances = parse_forgejo_instances(&env).unwrap();
+        let got: Vec<(&str, &str, &str)> = instances
+            .iter()
+            .map(|i| (i.url.as_str(), i.client_id.as_str(), i.bot_token.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("https://code.example.com", "shared", "code-bot"),
+                ("https://example.org/git", "git", "bot"),
+            ]
+        );
+    }
+
+    #[test]
+    fn forgejo_instances_reject_inconsistent_configuration() {
+        // OAuth2 アプリの無いインスタンス
+        let mut env = forgejo_env("https://a.example.com");
+        env.client_id = None;
+        assert!(parse_forgejo_instances(&env).is_err());
+        // Bot トークンの無いインスタンス
+        let mut env = forgejo_env("https://a.example.com");
+        env.bot_token = None;
+        assert!(parse_forgejo_instances(&env).is_err());
+        // 一覧に無いインスタンスの上書き
+        let mut env = forgejo_env("https://a.example.com");
+        env.instance_bot_tokens = Some(r#"{"https://c.example.com": "t"}"#);
+        assert!(parse_forgejo_instances(&env).is_err());
+        // JSON の形の誤り
+        let mut env = forgejo_env("https://a.example.com");
+        env.instance_credentials = Some("not json");
+        assert!(parse_forgejo_instances(&env).is_err());
+    }
+
+    #[test]
+    fn forgejo_instance_lookup_is_exact_after_canonicalization() {
+        let settings = ForgejoSettings {
+            instances: parse_forgejo_instances(&forgejo_env("https://example.org/git")).unwrap(),
+            token_encryption_key: "k".repeat(32),
+            frontend_base_url: String::new(),
+            webhook_url: String::new(),
+        };
+        assert!(settings.instance("https://EXAMPLE.org:443/git/").is_some());
+        assert!(settings.instance("https://example.org").is_none());
+        assert!(settings.instance("https://example.org/git/sub").is_none());
     }
 }

@@ -14,17 +14,27 @@ use entity::oauth_connections;
 /// ログイン名の一意性は保存側の付け替えで保っているので、競合で 2 件あっても決め打ちしない。
 pub async fn user_id_for_login<C: ConnectionTrait>(
     db: &C,
-    provider: &str,
+    host: &str,
+    host_url: &str,
     login: &str,
 ) -> Result<Option<Uuid>, sea_orm::DbErr> {
     if login.is_empty() {
         return Ok(None);
     }
-    // ponytail: クラウド版（instance_url が NULL）の接続だけを見る。セルフホストの GitLab / Forgejo を足すときは host_url と instance_url を突き合わせる
-    let user_ids: Vec<Uuid> = oauth_connections::Entity::find()
-        .filter(oauth_connections::Column::Provider.eq(provider))
-        .filter(oauth_connections::Column::InstanceUrl.is_null())
-        .filter(oauth_connections::Column::ProviderLogin.eq(login.to_lowercase()))
+    // クラウド版の GitHub は instance_url が NULL の接続、セルフホストの Forgejo は
+    // 連携先の host_url と同じ instance_url の接続だけを見る（別のインスタンスの同名を拾わない）
+    let mut query = oauth_connections::Entity::find()
+        .filter(oauth_connections::Column::ProviderLogin.eq(login.to_lowercase()));
+    query = match host {
+        "github" if host_url == crate::forge::integration::GITHUB_HOST_URL => query
+            .filter(oauth_connections::Column::Provider.eq("github"))
+            .filter(oauth_connections::Column::InstanceUrl.is_null()),
+        "forgejo" if !host_url.is_empty() => query
+            .filter(oauth_connections::Column::Provider.eq("forgejo"))
+            .filter(oauth_connections::Column::InstanceUrl.eq(host_url)),
+        _ => return Ok(None),
+    };
+    let user_ids: Vec<Uuid> = query
         .select_only()
         .column(oauth_connections::Column::UserId)
         .limit(2)

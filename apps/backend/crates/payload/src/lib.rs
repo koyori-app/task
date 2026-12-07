@@ -16,6 +16,7 @@ pub mod drive_folder_shares;
 pub mod drive_folders;
 pub mod drive_revisions;
 pub mod forge;
+pub mod forgejo;
 pub mod github;
 pub mod labels;
 pub mod mentions;
