@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { OpenApiVueQueryError } from '@koyori-app/openapi-vue-query';
 import { useQueryClient } from '@tanstack/vue-query';
 import { PhGitFork } from '@phosphor-icons/vue';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Button, Dialog, Field, Input, Picker } from '@koyori-app/ui-vue';
 import type { components } from '@/generated/api';
 import { apiClient, fetchClient } from '@/lib/api-vue-query';
@@ -19,6 +20,9 @@ const FORGEJO_REPOSITORIES_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/forgejo/repositories' as const;
 const FORGEJO_CONNECT_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/forgejo/connect' as const;
+const FORGEJO_IMPORT_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/forgejo/import' as const;
+/** 202 は「ジョブを積んだ」だけなので、成功後はしばらくボタンを塞ぐ（GitHub と同じ） */
+const IMPORT_COOLDOWN_MS = 60_000;
 
 const CALLBACK_ERRORS: Record<string, string> = {
   authorization_denied: 'Forgejo での確認を完了できませんでした。もう一度お試しください。',
@@ -35,6 +39,7 @@ const props = defineProps<{
 
 const queryClient = useQueryClient();
 const disconnectMutation = apiClient.useMutation('delete', FORGEJO_INTEGRATION_PATH);
+const importMutation = apiClient.useMutation('post', FORGEJO_IMPORT_PATH);
 
 const canManage = computed(() => props.integration.can_manage);
 const instances = computed(() => props.integration.instances);
@@ -56,6 +61,16 @@ const connectPending = ref(false);
 const selectError = ref<string | null>(null);
 const isDisconnectOpen = ref(false);
 const disconnectError = ref<string | null>(null);
+const importStarted = ref(false);
+const importError = ref<string | null>(null);
+const importCoolingDown = ref(false);
+let importCooldownTimer: ReturnType<typeof setTimeout> | null = null;
+
+const importLabel = computed(() => {
+  if (importMutation.isPending.value) return '開始中…';
+  if (importCoolingDown.value) return '取り込み中…';
+  return 'Issue を取り込む';
+});
 
 const repoFullName = computed(() => {
   const { connected, repo_owner, repo_name } = props.integration;
@@ -196,6 +211,40 @@ async function connectRepository(owner: string, name: string) {
   }
 }
 
+function resetImport() {
+  if (importCooldownTimer !== null) clearTimeout(importCooldownTimer);
+  importCooldownTimer = null;
+  importCoolingDown.value = false;
+  importStarted.value = false;
+  importError.value = null;
+}
+
+// 解除・繋ぎ直しは別タブからも起きるので、連携先の変化で前の結果表示を捨てる
+watch(repoFullName, resetImport);
+onBeforeUnmount(resetImport);
+
+async function startImport() {
+  if (!canManage.value) return;
+  resetImport();
+  try {
+    await importMutation.mutateAsync({
+      params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
+    });
+    // 取り込みはジョブなので、完了は待たずに開始だけを伝える
+    importStarted.value = true;
+    importCoolingDown.value = true;
+    importCooldownTimer = setTimeout(() => {
+      importCooldownTimer = null;
+      importCoolingDown.value = false;
+    }, IMPORT_COOLDOWN_MS);
+  } catch (error) {
+    importError.value =
+      error instanceof OpenApiVueQueryError && error.response?.status === 409
+        ? 'Issue の取り込みは既に実行中です'
+        : 'Issue の取り込みを開始できませんでした';
+  }
+}
+
 function onDisconnectOpenChange(open: boolean) {
   // 解除リクエスト進行中はダイアログを閉じない（結果の見逃し防止）
   if (!open && disconnectMutation.isPending.value) return;
@@ -238,15 +287,22 @@ async function confirmDisconnect() {
           <template v-else>コミットや Pull Request をタスクに紐付けます。</template>
         </p>
       </div>
-      <Button
-        v-if="integration.connected"
-        type="button"
-        variant="tertiary"
-        class="shrink-0"
-        :disabled="!canManage"
-        label="連携を解除"
-        @click="onDisconnectOpenChange(true)"
-      />
+      <div v-if="integration.connected" class="flex shrink-0 gap-2">
+        <Button
+          type="button"
+          variant="tertiary"
+          :disabled="!canManage || importMutation.isPending.value || importCoolingDown"
+          :label="importLabel"
+          @click="startImport"
+        />
+        <Button
+          type="button"
+          variant="tertiary"
+          :disabled="!canManage"
+          label="連携を解除"
+          @click="onDisconnectOpenChange(true)"
+        />
+      </div>
       <Button
         v-else
         type="button"
@@ -278,6 +334,16 @@ async function confirmDisconnect() {
       {{ authorizeError }}
     </p>
     <p v-if="callbackError" role="alert" class="text-sm text-destructive">{{ callbackError }}</p>
+    <p
+      v-if="integration.connected && importStarted"
+      role="status"
+      class="text-sm text-muted-foreground"
+    >
+      Issue の取り込みを開始しました。タスクに反映されるまで少し時間がかかります。
+    </p>
+    <p v-if="integration.connected && importError" role="alert" class="text-sm text-destructive">
+      {{ importError }}
+    </p>
 
     <!-- Forgejo で確かめた、利用者が管理者のリポジトリから 1 件選ばせる -->
     <div v-if="canManage && (selectToken || selectError)" class="rounded-[10px] border p-4">
