@@ -778,6 +778,47 @@ async fn commit_author_resolves_to_linked_user_who_can_view_the_project() {
     app.cleanup_user(fx.owner_id).await;
 }
 
+/// SHA-256 の repo のコミット（64 桁の SHA）も切らずに保存する（TASK-129）。
+/// 列が 40 桁のままだと長さの違反で書けない。40 桁目までが同じ別のコミットも別の行になる。
+#[tokio::test]
+async fn a_sha_256_commit_is_stored_whole() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let task_id = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+
+    let sha256 = format!("{}{}", sha(), &sha()[..24]);
+    let twin = format!("{}{}", &sha256[..40], "f".repeat(24));
+    assert_ne!(sha256, twin);
+    let commits: Vec<ForgeCommit> = [&sha256, &twin]
+        .iter()
+        .map(|full| {
+            let mut c = commit(&format!("fix: {}-1", fx.key));
+            c.sha = full.to_string();
+            c.html_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/commit/{full}");
+            c
+        })
+        .collect();
+    apply_push(&app.state.db, fx.tp.project_id, &repo(), &commits)
+        .await
+        .expect("apply push");
+
+    let mut stored: Vec<String> = forge_commits::Entity::find()
+        .filter(forge_commits::Column::ProjectId.eq(fx.tp.project_id))
+        .all(&app.state.db)
+        .await
+        .expect("select")
+        .into_iter()
+        .map(|row| row.sha)
+        .collect();
+    stored.sort();
+    let mut expected = vec![sha256.clone(), twin.clone()];
+    expected.sort();
+    assert_eq!(stored, expected);
+    assert_eq!(link_rows(&app, task_id).await, 2);
+
+    app.cleanup_user(fx.owner_id).await;
+}
+
 /// 複数コミット・複数参照はそれぞれリンクし、同じテナントの別プロジェクトにも結ぶ。
 /// キーの無いコミット、存在しないタスク、別テナントのキーはリンクしない。
 #[tokio::test]

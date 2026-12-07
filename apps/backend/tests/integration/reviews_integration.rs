@@ -1758,7 +1758,7 @@ async fn read_apis_reject_a_non_positive_pr_number() {
     fx.app.cleanup_user(fx.developer.id).await;
 }
 
-/// 起票は head_sha が 40 桁の小文字 16 進でなければ 400。
+/// 起票は head_sha が 40 桁か 64 桁の小文字 16 進でなければ 400。
 ///
 /// マージ可否のゲートは `latest_head_sha` を厳密一致で比べる。短縮 SHA を受け取ると、
 /// そのラウンドは指摘を全部解消しても通らなくなり、しかも「同じ commit に見えるのに
@@ -1768,12 +1768,26 @@ async fn a_round_requires_a_full_commit_sha() {
     let mut fx = setup().await;
     fx.login(&fx.reviewer.clone()).await;
 
+    let digits = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e".repeat(2);
+    let around: Vec<String> = [39, 41, 63, 65]
+        .iter()
+        .map(|&len| digits[..len].to_string())
+        .chain([
+            digits[..64].to_uppercase(),    // 64 桁の大文字
+            format!("{}\n", &digits[..40]), // 改行つき
+            format!("{}\n", &digits[..64]),
+        ])
+        .collect();
     for sha in [
         "60cdd77",                                   // 短縮（git log --oneline の形）
         "60CDD7795F94FA4E4148CE996C2EFB4C363E3F5E",  // 大文字
         "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e0", // 41 桁
         "zzcdd7795f94fa4e4148ce996c2efb4c363e3f5e",  // 16 進でない
-    ] {
+    ]
+    .iter()
+    .map(|sha| sha.to_string())
+    .chain(around)
+    {
         let res = fx
             .app
             .post_json_with_session(
@@ -1792,7 +1806,7 @@ async fn a_round_requires_a_full_commit_sha() {
         );
     }
 
-    // 対照: 40 桁の小文字 16 進なら通る（過剰拒否でない）
+    // 対照: 40 桁の小文字 16 進なら通る（過剰拒否でない）。64 桁は別の試験で見る
     let res = fx
         .app
         .post_json_with_session(
@@ -1805,6 +1819,52 @@ async fn a_round_requires_a_full_commit_sha() {
         )
         .await;
     assert_eq!(res.status(), StatusCode::CREATED);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// SHA-256 の repo の 64 桁の head_sha も受け、切らずに保存し、ゲートは 64 桁のまま
+/// 厳密一致で比べる（TASK-129）。40 桁で切れば、40 桁目までが同じ別の commit を
+/// 同じと見て、レビューの後に積まれた commit を見落とす。
+#[tokio::test]
+async fn a_sha_256_round_is_kept_whole_and_its_gate_compares_all_64_digits() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    link_repo(&fx, "acme", "sha256").await;
+    let reviewed = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e".repeat(2)[..64].to_string();
+
+    let (review_id, _) = submit_round_with(&fx, 812, &reviewed, &[]).await;
+
+    // DB に 64 桁がそのまま入る
+    let row = reviews::Entity::find_by_id(review_id.parse::<Uuid>().expect("uuid"))
+        .one(&fx.app.state.db)
+        .await
+        .expect("select")
+        .expect("review");
+    assert_eq!(row.head_sha, reviewed);
+    assert_eq!(row.head_sha.len(), 64);
+
+    // 現在の HEAD が同じ 64 桁なら ready
+    set_cached_head(&fx, &review_id, &reviewed).await;
+    assert_eq!(gate(&fx, 812).await, "ready");
+    let summary = json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr=812", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(summary["latest_head_sha"], reviewed.as_str(), "{summary}");
+    assert_eq!(
+        summary["cached_pr_head_sha"],
+        reviewed.as_str(),
+        "{summary}"
+    );
+
+    // 40 桁目までが同じで残りが違う SHA は別の commit
+    let twin = format!("{}{}", &reviewed[..40], "f".repeat(24));
+    set_cached_head(&fx, &review_id, &twin).await;
+    assert_eq!(gate(&fx, 812).await, "outdated");
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
