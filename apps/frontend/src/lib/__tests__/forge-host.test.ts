@@ -27,6 +27,14 @@ describe('forge host', () => {
     expect(commitHref(gitlab, SHA)).toBe(`https://gitlab.com/koyori-app/task/-/commit/${SHA}`);
   });
 
+  it('SHA-256 の repo の 64 桁の SHA でもコミットの URL を組む', () => {
+    const sha256 = `${SHA}${SHA}`.slice(0, 64);
+    expect(commitHref(gitlab, sha256)).toBe(
+      `https://gitlab.com/koyori-app/task/-/commit/${sha256}`,
+    );
+    expect(commitHref(github, sha256)).toBe(`https://github.com/koyori-app/task/commit/${sha256}`);
+  });
+
   it('html_url があれば PR の URL にそれを使い、コミットの URL はその origin から組む', () => {
     const target: ForgeTarget = {
       host: 'github',
@@ -50,5 +58,7 @@ describe('forge host', () => {
     expect(commitHref({ ...github, repository: null }, SHA)).toBeNull();
     expect(commitHref({ ...github, host: 'forgejo' }, SHA)).toBeNull();
     expect(commitHref(github, '../../evil')).toBeNull();
+    expect(commitHref(github, SHA.slice(0, 6))).toBeNull();
+    expect(commitHref(gitlab, `${SHA}${SHA}`.slice(0, 65))).toBeNull();
   });
 });

@@ -22,10 +22,11 @@ pub struct CreateReviewRequest {
     pub pr_number: i32,
     /// レビューした commit。裏取りした head の記録として必須
     ///
-    /// 40 桁の小文字 16 進のみ。ゲートは `latest_head_sha` を厳密一致で比べるので、
-    /// 短縮 SHA を受け取るとそのラウンドは永久に通らなくなる（仕様 §5）
+    /// 40 桁（SHA-1）か 64 桁（SHA-256）の小文字 16 進のみ。
+    /// ゲートは `latest_head_sha` を厳密一致で比べるので、短縮 SHA を受け取るとそのラウンドは永久に通らなくなる（仕様 §5）
     #[validate(regex(path = "common::validation::COMMIT_SHA_REGEX"))]
-    #[schema(pattern = "^[0-9a-f]{40}$")]
+    // `common::validation::COMMIT_SHA_PATTERN` と同じ字（`schema_pattern_tests` で縛る）
+    #[schema(pattern = "^([0-9a-f]{40}|[0-9a-f]{64})$")]
     pub head_sha: String,
     /// 総評（markdown）
     #[serde(default)]
@@ -609,6 +610,23 @@ fn gate_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
     crate::or_unknown::described_schema::<ReviewGate>(
         "表示用の判定（上から順に最初に当たったもの）。クライアントは再計算しない\n\n権威のゲートは引き続き CLI の `--head` 照合と branch protection。",
     )
+}
+
+#[cfg(test)]
+mod schema_pattern_tests {
+    use super::*;
+    use utoipa::PartialSchema;
+
+    /// schema の `pattern` は literal でしか書けないので、検めの規則と同じ字であることを縛る
+    #[test]
+    fn the_head_sha_pattern_is_the_commit_sha_rule() {
+        let schema = serde_json::to_value(CreateReviewRequest::schema()).expect("schema");
+        assert_eq!(
+            schema["properties"]["head_sha"]["pattern"],
+            common::validation::COMMIT_SHA_PATTERN,
+            "{schema}"
+        );
+    }
 }
 
 #[cfg(test)]

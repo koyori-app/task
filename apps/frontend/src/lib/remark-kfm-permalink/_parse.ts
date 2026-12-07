@@ -11,7 +11,7 @@
 export type GithubPermalink = {
   readonly owner: string;
   readonly repo: string;
-  /** 小文字の 40 桁 */
+  /** 小文字の 40 桁（GitHub の repo は SHA-1 だけを持つので 64 桁は受けない） */
   readonly sha: string;
   readonly path: string;
   /** 1 始まり。両端を含む */

@@ -110,7 +110,7 @@ pub struct GithubConnectRequest {
 pub struct GithubSnippetQuery {
     pub owner: String,
     pub repo: String,
-    /// 40 桁のコミット SHA（ブランチ名・短縮 SHA は受けない）
+    /// 40 桁（SHA-1）のコミット SHA（ブランチ名・短縮 SHA・64 桁の SHA-256 は受けない）
     pub sha: String,
     /// リポジトリ直下からのファイルのパス
     pub path: String,

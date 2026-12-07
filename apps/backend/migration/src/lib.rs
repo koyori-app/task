@@ -48,6 +48,7 @@ mod m20261201010000_in_progress_status;
 mod m20261204000000_drive_file_collab;
 mod m20261205000000_query_indexes;
 mod m20261206000000_user_developer_mode;
+mod m20261207000000_commit_sha_256;
 
 pub struct Migrator;
 
@@ -103,6 +104,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261204000000_drive_file_collab::Migration),
             Box::new(m20261205000000_query_indexes::Migration),
             Box::new(m20261206000000_user_developer_mode::Migration),
+            Box::new(m20261207000000_commit_sha_256::Migration),
         ]
     }
 }
