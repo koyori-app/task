@@ -811,6 +811,63 @@ async fn deliveries_during_a_push_wait_and_do_not_roll_back_the_task() {
 }
 
 #[tokio::test]
+async fn a_save_during_the_push_survives_the_bounce() {
+    let mut fx = setup().await;
+    let task_id = import_and_edit_task(&mut fx).await;
+    fx.mount_slow_edit_issue(1, std::time::Duration::from_millis(1500))
+        .await;
+    // 跳ね返りの取り直しは 1 回目に送った内容を返す（時刻は書き戻しの応答と同じ秒）
+    let mut pushed = issue(&fx.mock, 1, "書き戻す題", "open", "2026-12-02T00:00:00Z");
+    pushed["body"] = "新しい本文".into();
+    fx.serve_issue_json(pushed.clone()).await;
+    let task_path = format!(
+        "/v1/tenants/{}/projects/{}/tasks/{task_id}",
+        fx.tp.tenant_id, fx.tp.project_id
+    );
+
+    let (push, (), status) = tokio::join!(
+        fx.run(GithubIssueSyncJob::Push { task_id }),
+        async {
+            // 配信のジョブは書き戻しの完了を待ち、その後で取り直す
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            fx.post_issue_event("edited", pushed.clone()).await;
+            fx.run_webhook_jobs().await;
+        },
+        async {
+            // PATCH の途中で利用者がもう一度保存する
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            fx.app
+                .put_json_with_session(&task_path, json!({ "title": "保存し直した題" }))
+                .await
+                .status()
+        }
+    );
+    push.expect("push job");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fx.task(task_id).await.title,
+        "保存し直した題",
+        "跳ね返りで保存し直した内容を戻さない"
+    );
+    assert!(fx.link(1).await.expect("link 1").pending_push);
+
+    fx.run(GithubIssueSyncJob::Push { task_id })
+        .await
+        .expect("second push job");
+    assert_eq!(fx.issue_calls(1).await, ["PATCH", "GET", "PATCH"]);
+    let target = fx.mock.api(&format!("/repos/{OWNER}/{NAME}/issues/1"));
+    let requests = fx.mock.server.received_requests().await.expect("requests");
+    let last: Value = requests
+        .iter()
+        .rfind(|r| r.url.path() == target)
+        .expect("last request")
+        .body_json()
+        .expect("patch body");
+    assert_eq!(last["title"], "保存し直した題", "保存し直した内容を送る");
+    assert!(!fx.link(1).await.expect("link 1").pending_push);
+}
+
+#[tokio::test]
 async fn a_push_does_not_write_after_the_disconnect_commits() {
     use sea_orm::TransactionTrait;
     let mut fx = setup().await;
