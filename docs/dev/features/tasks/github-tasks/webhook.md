@@ -21,9 +21,9 @@ sidebar:
 | ホスト | エンドポイント | 署名検証 | 備考 |
 |---|---|---|---|
 | GitHub | `POST /v1/github/webhook` | `X-Hub-Signature-256` HMAC | `X-GitHub-Event` が `push` / `pull_request` / `create` / `delete` なら正規化する。`issues` はペイロードのままジョブへ積み、ジョブがタスクへ反映する |
-| Forgejo | `POST /v1/forgejo/webhook` | `X-Forgejo-Signature` HMAC（連携ごとの秘密鍵） | `X-Forgejo-Event` が `push` / `pull_request` / `pull_request_sync` / `create` / `delete` なら正規化する。処理しない event・action は `200` を返して捨て、ジョブを積まない |
+| Forgejo | `POST /v1/forgejo/webhook` | `X-Forgejo-Signature` HMAC（連携ごとの秘密鍵） | `X-Forgejo-Event` が `push` / `pull_request` / `pull_request_sync` / `create` / `delete` / `issues` なら正規化する。処理しない event・action は `200` を返して捨て、ジョブを積まない |
 
-正規化イベント（`service::forge::events`）は次の 4 種類である。
+正規化イベント（`service::forge::events`）は次の 5 種類である。
 
 | イベント | 持つもの |
 |---|---|
@@ -31,6 +31,7 @@ sidebar:
 | `PullRequest` | `repo: ForgeRepo` / `action: PrAction` / `number` / `title` / `body` / `author_handle` / `state` / `draft: Option<bool>` / `merged_at` / `head_sha` / `head_branch` / `head_repo`（head のブランチがあるリポジトリの `owner` / `name`。フォークが消えた PR では無い）/ `html_url` / `updated_at`。`action` は `Opened` / `ReadyForReview` / `ConvertedToDraft` / `Edited` / `Synchronize` / `Closed { merged }` / `Reopened` |
 | `BranchCreated` | `repo: ForgeRepo` / `branch` / `html_url` |
 | `BranchDeleted` | `repo: ForgeRepo` / `branch` |
+| `Issue` | `repo: ForgeRepo` / `number` / `title` / `body` / `closed` / `updated_at`。作るのは Forgejo の受信だけで、`opened` / `edited` / `closed` / `reopened` に限る（`deleted` は捨てる） |
 
 - `ForgeRepo` は[リポジトリの識別](/dev/features/tasks/github-tasks#リポジトリの識別)の 4 列である。GitHub の `host_url` は `https://github.com` 固定である
 - ホスト固有の語彙（GitHub の `installation`、GitLab の `object_kind` / `iid`、Forgejo の `X-Forgejo-Event`）は受信エンドポイントの外へ出さない
@@ -74,7 +75,7 @@ Forgejo は連携の確定時に、リポジトリへ hook を 1 つ登録する
 |---|---|
 | `push` | コミットのリンク |
 | `create` / `delete` | ブランチのリンク |
-| `issues_only` | Issue の同期（受信はするが、今の版では捨てる） |
+| `issues_only` | Issue の同期（[GitHub App 基盤の Issue の取り込みと同期](/dev/features/tasks/github-app#issue-の取り込みと同期)） |
 | `pull_request_only` | PR のリンクとマージ時の自動完了 |
 | `pull_request_sync` | PR への push |
 
