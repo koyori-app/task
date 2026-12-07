@@ -71,6 +71,8 @@ type ForgejoMock = {
   canManage?: boolean;
   /** POST /forgejo/connect の失敗（status と本文の message） */
   connectError?: { status: number; message: string };
+  /** POST /forgejo/import の状態コード（省略時は 202） */
+  importStatus?: number;
 };
 
 const AUTHORIZE_URL = 'https://github.com/login/oauth/authorize?client_id=Iv1.test&state=abc';
@@ -219,6 +221,12 @@ function stubFetch(state: MockState) {
         return jsonResponse({ message: forgejo.connectError.message }, forgejo.connectError.status);
       forgejo.connected = true;
       return new Response(null, { status: 204 });
+    }
+    if (forgejo && method === 'POST' && pathname.endsWith('/forgejo/import')) {
+      const status = forgejo.importStatus ?? 202;
+      return status === 202
+        ? new Response(null, { status })
+        : jsonResponse({ message: 'error' }, status);
     }
     if (forgejo && method === 'DELETE' && pathname.endsWith('/forgejo/integration')) {
       forgejo.connected = false;
@@ -1838,6 +1846,32 @@ describe('Forgejo の連携カード', () => {
     expect(github).toHaveLength(1);
     expect(github[0]!.disabled).toBe(true);
     expect(document.body.textContent).toContain('Forgejo と連携中です');
+  });
+
+  it('連携中なら「Issue を取り込む」で POST /forgejo/import を呼び、開始を伝えてしばらく塞ぐ', async () => {
+    const fetchMock = stubFetch({ connected: false, forgejo: { connected: true } });
+    mountSection();
+    await flushPromises();
+
+    forgejoButton('Issue を取り込む')!.click();
+    await flushPromises();
+
+    expect(requestsTo(fetchMock, '/forgejo/import').map((r) => r.method)).toEqual(['POST']);
+    expect(requestsTo(fetchMock, '/github/import')).toHaveLength(0);
+    expect(document.body.textContent).toContain('Issue の取り込みを開始しました');
+    expect(forgejoButton('取り込み中…')!.disabled).toBe(true);
+  });
+
+  it('取り込みが実行中（409）ならその旨を出す', async () => {
+    stubFetch({ connected: false, forgejo: { connected: true, importStatus: 409 } });
+    mountSection();
+    await flushPromises();
+
+    forgejoButton('Issue を取り込む')!.click();
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('Issue の取り込みは既に実行中です');
+    expect(forgejoButton('Issue を取り込む')!.disabled).toBe(false);
   });
 
   it('解除のダイアログで Webhook が残りうることを伝え、解除する', async () => {

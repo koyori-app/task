@@ -48,6 +48,16 @@ describe('TaskIssueSourceRow', () => {
     expect(mountWith({ pending_push: true }).text()).toContain('GitHub への反映待ち');
   });
 
+  it('反映待ちはリンクを作った連携のホストの名前で出す', () => {
+    const wrapper = mountWith({
+      host: 'forgejo',
+      html_url: 'https://example.org/git/acme/backend/issues/42',
+      pending_push: true,
+    });
+    expect(wrapper.text()).toContain('Forgejo への反映待ち');
+    expect(wrapper.text()).not.toContain('GitHub');
+  });
+
   it('状態と「取り込み元」は読み上げ専用で、見える文字にしない', () => {
     const wrapper = mountWith();
     expect(wrapper.findAll('.sr-only').map((el) => el.text())).toEqual(

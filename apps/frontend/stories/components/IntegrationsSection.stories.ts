@@ -449,7 +449,7 @@ export const ForgejoBotAccessMissing: Story = {
 };
 
 export const ForgejoConnected: Story = {
-  name: 'Forgejo と連携中（GitHub の「連携する」は押せない）',
+  name: 'Forgejo と連携中（GitHub の「連携する」は押せない・Issue を取り込める）',
   beforeEach: mockFetch({ forgejo: 'connected' }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -458,6 +458,7 @@ export const ForgejoConnected: Story = {
     ).resolves.toBeInTheDocument();
     await expect(canvas.getByRole('button', { name: '連携する' })).toBeDisabled();
     await expect(canvas.getByRole('button', { name: '連携を解除' })).toBeEnabled();
+    await expect(canvas.getByRole('button', { name: 'Issue を取り込む' })).toBeEnabled();
   },
 };
 
