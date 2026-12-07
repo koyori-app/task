@@ -29,17 +29,18 @@ import {
   PR_STATE_FILTERS,
   PR_UNRESOLVED_FILTERS,
   filterPullRequests,
-  hasGithubConnection,
+  hasForgeConnection,
   initialPrStateFilter,
   isMyPullRequest,
   noMatchMessage,
   pageCount,
+  prAuthorHost,
   prStateFilterLabel,
   pullRequestAuthors,
   pullRequestCounts,
   reviewedAgo,
   sortPullRequests,
-  viewerGithubLogin,
+  viewerForgeLogin,
   type PrListFilters,
   type PrReviewedFilter,
   type PrSort,
@@ -92,40 +93,43 @@ const pullRequests = computed<ReviewedPullRequest[]>(() => prsQuery.data.value ?
 
 // --- 自分の PR ---
 //
-// PR の作成者は GitHub のユーザー名なので、連携が無いと見分けられない。
+// PR の作成者は連携先のホスト（GitHub / Forgejo）のユーザー名なので、そのホストとの
+// 連携が無いと見分けられない。
 // 一覧は連携一覧を待たずに出す（連携一覧は外部への問い合わせで遅れることがある）。
 
 const connectionsQuery = useOAuthConnectionsQuery();
+const authorHost = computed(() => prAuthorHost(pullRequests.value));
 /** 連携一覧が取れなければ未連携と同じ扱い（スイッチを無効にする）。 */
-const githubLogin = computed(() =>
-  viewerGithubLogin(connectionsQuery.data.value?.connections ?? []),
+const viewerLogin = computed(() =>
+  viewerForgeLogin(connectionsQuery.data.value?.connections ?? [], authorHost.value),
 );
 /** 連携はあるのにユーザー名が分からない（再連携で直る）。 */
-const githubNeedsRelink = computed(
+const hostNeedsRelink = computed(
   () =>
-    githubLogin.value === null &&
-    hasGithubConnection(connectionsQuery.data.value?.connections ?? []),
+    viewerLogin.value === null &&
+    hasForgeConnection(connectionsQuery.data.value?.connections ?? [], authorHost.value),
 );
 const connectionsFailed = computed(() => connectionsQuery.isError.value);
 /**
  * 実際に作成者で絞っているか。連携一覧の待機中・取得失敗の間は `mineOnly`（URL の mine=1）が
  * 立っていても絞れていないので、文言とボタンはこちらで出し分ける。
  */
-const mineApplied = computed(() => mineOnly.value && githubLogin.value !== null);
+const mineApplied = computed(() => mineOnly.value && viewerLogin.value !== null);
 const myPullRequestCount = computed(
-  () => pullRequests.value.filter((pr) => isMyPullRequest(pr, githubLogin.value)).length,
+  () => pullRequests.value.filter((pr) => isMyPullRequest(pr, viewerLogin.value)).length,
 );
 /** 「自分の PR」が使えない理由。使えるときは null */
 const mineUnavailableReason = computed(() => {
-  if (githubLogin.value) return null;
+  if (viewerLogin.value) return null;
   if (connectionsQuery.isPending.value) return '連携状態を確認しています…';
   if (connectionsFailed.value) {
     return '連携状態を取得できなかったため使えません。時間をおいて開き直してください。';
   }
-  if (githubNeedsRelink.value) {
-    return 'GitHub のユーザー名を確認できませんでした。アカウント設定で GitHub を連携し直すと使えます。';
+  const host = authorHost.value.label;
+  if (hostNeedsRelink.value) {
+    return `${host} のユーザー名を確認できませんでした。アカウント設定で ${host} を連携し直すと使えます。`;
   }
-  return 'GitHub と連携すると使えます。PR の作成者を GitHub のユーザー名で判定するためです。';
+  return `${host} と連携すると使えます。PR の作成者を ${host} のユーザー名で判定するためです。`;
 });
 
 // --- 絞り込み・並べ替え・ページ ---
@@ -134,7 +138,7 @@ const filters = computed<PrListFilters>(() => ({
   q: query.value,
   state: prStateFilter.value,
   author: authorFilter.value,
-  mineLogin: mineOnly.value ? githubLogin.value : null,
+  mineLogin: mineOnly.value ? viewerLogin.value : null,
   unresolved: unresolvedFilter.value,
   reviewed: reviewedFilter.value,
 }));
@@ -212,17 +216,17 @@ function checkUrlState() {
   if (!urlCheckPending || !urlCheckReady.value) return;
   urlCheckPending = false;
   let changed = false;
-  if (mineOnly.value && githubLogin.value === null && connectionsFailed.value) {
+  if (mineOnly.value && viewerLogin.value === null && connectionsFailed.value) {
     // 連携していないとは限らない（一時的な失敗）。共有された mine=1 は URL に残し、
     // 開き直せば効くようにする
     urlWarnings.value.push(
       '連携状態を取得できなかったため、URL の「自分の PR だけ」を適用できませんでした。',
     );
-  } else if (mineOnly.value && githubLogin.value === null) {
+  } else if (mineOnly.value && viewerLogin.value === null) {
     urlWarnings.value.push(
-      githubNeedsRelink.value
-        ? 'GitHub のユーザー名を確認できないため、URL の「自分の PR だけ」は無視しました。'
-        : 'GitHub と連携していないため、URL の「自分の PR だけ」は無視しました。',
+      hostNeedsRelink.value
+        ? `${authorHost.value.label} のユーザー名を確認できないため、URL の「自分の PR だけ」は無視しました。`
+        : `${authorHost.value.label} と連携していないため、URL の「自分の PR だけ」は無視しました。`,
     );
     mineOnly.value = false;
     changed = true;
@@ -493,7 +497,7 @@ function detailHref(pr: ReviewedPullRequest): string {
           <Switch
             label="自分の PR"
             :checked="mineApplied"
-            :disabled="githubLogin === null"
+            :disabled="viewerLogin === null"
             aria-described-by="mine-only-help"
             :on-checked-change="setMineOnly"
             data-testid="mine-only"
@@ -511,7 +515,10 @@ function detailHref(pr: ReviewedPullRequest): string {
           data-testid="mine-only-help"
         >
           <template v-if="mineUnavailableReason">{{ mineUnavailableReason }}</template>
-          <template v-else>GitHub @{{ githubLogin }} で判定 · {{ myPullRequestCount }} 件</template>
+          <template v-else
+            >{{ authorHost.label }} @{{ viewerLogin }} で判定 ·
+            {{ myPullRequestCount }} 件</template
+          >
         </p>
       </div>
 
@@ -521,7 +528,7 @@ function detailHref(pr: ReviewedPullRequest): string {
         data-testid="no-pr-match"
       >
         <p class="text-sm font-semibold">
-          {{ noMatchMessage({ ...filters, mineLogin: mineApplied ? githubLogin : null }) }}
+          {{ noMatchMessage({ ...filters, mineLogin: mineApplied ? viewerLogin : null }) }}
         </p>
         <div
           v-if="mineApplied || prStateFilter !== 'all' || hasConditions"

@@ -563,6 +563,24 @@ describe('ReviewPullRequestDetail', () => {
     expect(open.attributes('href')).toBe('https://git.example.com/acme/app/pulls/618');
   });
 
+  it('Forgejo の PR の URL が無くても、連携先の URL（サブパス付き）からリンクを組む', async () => {
+    stubFetch({
+      pullRequests: [
+        pullRequest({
+          host: 'forgejo',
+          html_url: null,
+          host_url: 'https://example.org/git',
+          repository: 'acme/app',
+        }),
+      ],
+    });
+    const wrapper = mountDetail();
+    await flushPromises();
+    expect(wrapper.get('[data-testid="open-on-host"]').attributes('href')).toBe(
+      'https://example.org/git/acme/app/pulls/618',
+    );
+  });
+
   describe('レビュアーの絞り込みとラウンドの取得', () => {
     it('ラウンドが届くまでは、条件に合う指摘が無いとは言わずに待つ', async () => {
       stubFetch({ findings: sampleFindings(), hangRounds: true });
