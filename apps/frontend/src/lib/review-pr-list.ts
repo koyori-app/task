@@ -36,25 +36,60 @@ export function initialPrStateFilter(
 /** PR 一覧の 1 ページの件数。 */
 export const PR_PAGE_SIZE = 10;
 
+/** 「自分の PR」を判定するホスト。PR の作成者（`pr_author`）はこのホストのユーザー名。 */
+export type PrAuthorHost = {
+  label: 'GitHub' | 'Forgejo';
+  provider: 'github' | 'forgejo';
+  /** Forgejo のインスタンスの URL。GitHub（クラウド版）は null */
+  instanceUrl: string | null;
+};
+
+const GITHUB_AUTHOR_HOST: PrAuthorHost = { label: 'GitHub', provider: 'github', instanceUrl: null };
+
 /**
- * 閲覧者が連携している GitHub（クラウド版）のユーザー名。未連携なら null。
- * PR の作成者（`pr_author`）は GitHub のユーザー名なので、これと突き合わせる。
- * アプリのユーザー名とは一致するとは限らない。
+ * 一覧の行の `host_url`（プロジェクトの連携先）からホストを決める。連携が無ければ GitHub
+ * （連携を外した後に残った PR も、作成者は GitHub のユーザー名として読む）。
  */
-export function viewerGithubLogin(connections: readonly OAuthConnectionItem[]): string | null {
-  const github = connections.find(
-    (c) => c.provider === 'github' && !c.instance_url && !!c.provider_login,
-  );
-  return github?.provider_login ?? null;
+export function prAuthorHost(list: readonly ReviewedPullRequest[]): PrAuthorHost {
+  const hostUrl = list.find((pr) => pr.host_url)?.host_url ?? null;
+  if (!hostUrl || hostUrl === 'https://github.com') return GITHUB_AUTHOR_HOST;
+  return { label: 'Forgejo', provider: 'forgejo', instanceUrl: hostUrl };
+}
+
+function trimSlash(url: string | null | undefined): string {
+  return (url ?? '').replace(/\/+$/, '');
+}
+
+function isHostConnection(c: OAuthConnectionItem, host: PrAuthorHost): boolean {
+  if (c.provider !== host.provider) return false;
+  return host.instanceUrl === null
+    ? !c.instance_url
+    : trimSlash(c.instance_url) === trimSlash(host.instanceUrl);
 }
 
 /**
- * GitHub（クラウド版）と連携しているか。ユーザー名が分からない連携も含む——
+ * 閲覧者が `host` に連携しているユーザー名。未連携なら null。
+ * PR の作成者はホストのユーザー名なので、これと突き合わせる。アプリのユーザー名とは
+ * 一致するとは限らない。GitHub はクラウド版だけ、Forgejo は連携先と同じインスタンスだけを見る。
+ */
+export function viewerForgeLogin(
+  connections: readonly OAuthConnectionItem[],
+  host: PrAuthorHost = GITHUB_AUTHOR_HOST,
+): string | null {
+  const found = connections.find((c) => isHostConnection(c, host) && !!c.provider_login);
+  return found?.provider_login ?? null;
+}
+
+/**
+ * `host` に連携しているか。ユーザー名が分からない連携も含む——
  * 名前を控える前からある連携で、保存済みのトークンでも補完できなかったもの。
  * その場合は未連携と言わず、再連携を案内する。
  */
-export function hasGithubConnection(connections: readonly OAuthConnectionItem[]): boolean {
-  return connections.some((c) => c.provider === 'github' && !c.instance_url);
+export function hasForgeConnection(
+  connections: readonly OAuthConnectionItem[],
+  host: PrAuthorHost = GITHUB_AUTHOR_HOST,
+): boolean {
+  return connections.some((c) => isHostConnection(c, host));
 }
 
 export function isMyPullRequest(pr: ReviewedPullRequest, login: string | null): boolean {
@@ -72,9 +107,9 @@ export type PrListFilters = {
   /** 番号・タイトルの検索語 */
   q: string;
   state: PrStateFilter;
-  /** 作成者（GitHub のユーザー名）。null は絞らない */
+  /** 作成者（ホストのユーザー名）。null は絞らない */
   author: string | null;
-  /** 「自分の PR」で絞るときの、閲覧者の GitHub のユーザー名。null は絞らない */
+  /** 「自分の PR」で絞るときの、閲覧者のホストのユーザー名。null は絞らない */
   mineLogin: string | null;
   unresolved: PrUnresolvedFilter;
   reviewed: PrReviewedFilter;
