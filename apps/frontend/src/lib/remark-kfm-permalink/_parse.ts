@@ -1,10 +1,11 @@
 /**
- * _parse.ts — GitHub のパーマリンクの解釈と、抜粋をコードフェンスに包む処理。
+ * _parse.ts — GitHub・Forgejo のパーマリンクの解釈と、抜粋をコードフェンスに包む処理。
  *
  * 依存を持たない。remark プラグイン (index.ts・SSR 側) と custom element (element.ts・
  * client 側) の両方が import し、「どの URL を抜粋にするか」の判定を 1 か所にする
  * (サーバが抜粋にすると決めた URL を、client が別の規則で読み直さない)。
- * backend の `service::github::snippets::parse_request` も同じ規則で検査する。
+ * backend の `service::github::snippets::parse_request` と
+ * `service::forgejo::snippets::parse_request` も同じ規則で検査する。
  */
 
 /** パーマリンクが指すもの。`path` は復号済みで、区切りは `/`。 */
@@ -50,9 +51,20 @@ export function parseGithubPermalink(href: string): GithubPermalink | null {
   const [owner, repo, kind, sha, ...encodedPath] = (match[1] ?? '').split('/');
   if (owner === undefined || repo === undefined || sha === undefined) return null;
   if (kind !== 'blob' || encodedPath.length === 0) return null;
-  if (!OWNER_RE.test(owner) || !REPO_RE.test(repo) || repo === '.' || repo === '..') return null;
+  if (!OWNER_RE.test(owner) || !validRepo(repo)) return null;
   if (!SHA_RE.test(sha)) return null;
 
+  const path = decodePath(encodedPath);
+  if (path === null) return null;
+  return { owner, repo, sha: sha.toLowerCase(), path, start, end };
+}
+
+function validRepo(repo: string): boolean {
+  return REPO_RE.test(repo) && repo !== '.' && repo !== '..';
+}
+
+/** path の区分を復号してつなぐ。区分か長さが規則に合わなければ null */
+function decodePath(encodedPath: readonly string[]): string | null {
   const segments: string[] = [];
   for (const encoded of encodedPath) {
     let segment: string;
@@ -68,8 +80,66 @@ export function parseGithubPermalink(href: string): GithubPermalink | null {
   }
   const path = segments.join('/');
   if (new TextEncoder().encode(path).length > MAX_PATH_BYTES) return null;
+  return path;
+}
 
-  return { owner, repo, sha: sha.toLowerCase(), path, start, end };
+/** 抜粋を取るホスト。`hostUrl` は backend が許可の一覧と完全一致で照合する */
+export type PermalinkTarget = GithubPermalink & {
+  readonly host: 'github' | 'forgejo';
+  /** インスタンスの URL (サブパスを含む・末尾の `/` なし) */
+  readonly hostUrl: string;
+};
+
+/** Forgejo の owner (ユーザー名・組織名)。GitHub と違い `.` と `_` を持てる。backend の `valid_owner` と同じ */
+const FORGEJO_OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+/** サブパスの区分。復号しない (backend が許可の一覧と照合する) */
+const HOST_PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
+/**
+ * Forgejo のパーマリンクの形。authority は host[:port] だけ (認証情報つきは外れる)。
+ * query は無しか `display=source` だけ。
+ */
+const FORGEJO_PERMALINK_RE =
+  /^https:\/\/([A-Za-z0-9.-]+(?::\d{1,5})?)\/([^?#\s\\]+)(?:\?display=source)?#L(\d{1,7})(?:-L(\d{1,7}))?$/;
+
+/**
+ * GitHub (`/blob/`) と Forgejo (`/src/commit/`) のパーマリンクを読む。
+ * Forgejo は `https://{authority}{サブパス}/{owner}/{repo}/src/commit/{sha}/{path}#L{start}[-L{end}]`。
+ * パスの先頭 2 区分を owner / repo と決め打ちせず、`/src/commit/{sha}/` の直前の 2 区分を owner / repo、
+ * その前までを `hostUrl` にする (`https://example.org/git/o/n/...` は `https://example.org/git` の `o/n`)。
+ * ホストは問わない (許可の一覧に無いホストは backend が外へ通信せずに 404 にする)。
+ */
+export function parsePermalink(href: string): PermalinkTarget | null {
+  const github = parseGithubPermalink(href);
+  if (github !== null) return { ...github, host: 'github', hostUrl: 'https://github.com' };
+
+  const match = FORGEJO_PERMALINK_RE.exec(href);
+  if (match === null) return null;
+  const start = Number(match[3]);
+  const end = match[4] === undefined ? start : Number(match[4]);
+  if (start < 1 || end < start) return null;
+
+  const parts = (match[2] ?? '').split('/');
+  // owner / repo の後ろに `src` `commit` {sha} が来る最初の位置
+  const at = parts.findIndex(
+    (part, i) =>
+      i >= 2 && part === 'src' && parts[i + 1] === 'commit' && SHA_RE.test(parts[i + 2] ?? ''),
+  );
+  if (at === -1) return null;
+  const prefix = parts.slice(0, at - 2);
+  const owner = parts[at - 2]!;
+  const repo = parts[at - 1]!;
+  const sha = parts[at + 2]!;
+  const encodedPath = parts.slice(at + 3);
+  if (encodedPath.length === 0) return null;
+  if (!prefix.every((part) => HOST_PATH_SEGMENT_RE.test(part) && part !== '.' && part !== '..')) {
+    return null;
+  }
+  if (!FORGEJO_OWNER_RE.test(owner) || !validRepo(repo)) return null;
+
+  const path = decodePath(encodedPath);
+  if (path === null) return null;
+  const hostUrl = ['https:/', match[1], ...prefix].join('/');
+  return { host: 'forgejo', hostUrl, owner, repo, sha: sha.toLowerCase(), path, start, end };
 }
 
 /** フェンスの情報文字列に置ける字種 (remark-gfm の language クラスと同じ) */

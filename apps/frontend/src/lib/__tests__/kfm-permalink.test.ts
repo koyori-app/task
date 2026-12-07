@@ -7,6 +7,7 @@ import {
   KFM_PERMALINK_TAG,
   languageFlagForPath,
   parseGithubPermalink,
+  parsePermalink,
 } from '../remark-kfm-permalink';
 import { createKfmPermalinkElement, SNIPPET_CACHE_TTL_MS } from '../remark-kfm-permalink/element';
 
@@ -109,6 +110,180 @@ describe('languageFlagForPath', () => {
   });
 });
 
+describe('parsePermalink', () => {
+  const FORGEJO = `https://code.example/acme/backend/src/commit/${SHA}`;
+
+  it('GitHub の /blob/ は host github で読む', () => {
+    expect(parsePermalink(`${BASE}/src/a.rs#L3-L4`)).toEqual({
+      host: 'github',
+      hostUrl: 'https://github.com',
+      owner: 'acme',
+      repo: 'backend',
+      sha: SHA,
+      path: 'src/a.rs',
+      start: 3,
+      end: 4,
+    });
+  });
+
+  it.each([
+    [`${FORGEJO}/src/a.rs#L3-L10`, 'https://code.example', 'acme', 'backend', 'src/a.rs', 3, 10],
+    [
+      `${FORGEJO}/README.md?display=source#L2`,
+      'https://code.example',
+      'acme',
+      'backend',
+      'README.md',
+      2,
+      2,
+    ],
+    // サブパスに置いた instance: /src/commit/ の直前の 2 区分が owner / repo、その前が hostUrl
+    [
+      `https://example.org/git/o/n/src/commit/${SHA}/a.rs#L1`,
+      'https://example.org/git',
+      'o',
+      'n',
+      'a.rs',
+      1,
+      1,
+    ],
+    [
+      `https://example.org/a/b/o/n/src/commit/${SHA}/a.rs#L1`,
+      'https://example.org/a/b',
+      'o',
+      'n',
+      'a.rs',
+      1,
+      1,
+    ],
+    [
+      `https://code.example:3000/k.app/r_1/src/commit/${SHA}/a%20b/c.md#L5`,
+      'https://code.example:3000',
+      'k.app',
+      'r_1',
+      'a b/c.md',
+      5,
+      5,
+    ],
+    // owner が src・repo が commit でも、その後ろの /src/commit/{sha}/ を区切りにする
+    [
+      `https://code.example/src/commit/src/commit/${SHA}/a.rs#L1`,
+      'https://code.example',
+      'src',
+      'commit',
+      'a.rs',
+      1,
+      1,
+    ],
+  ])('%s を読む', (href, hostUrl, owner, repo, path, start, end) => {
+    expect(parsePermalink(href)).toEqual({
+      host: 'forgejo',
+      hostUrl,
+      owner,
+      repo,
+      sha: SHA,
+      path,
+      start,
+      end,
+    });
+  });
+
+  it('SHA は小文字にそろえる', () => {
+    expect(parsePermalink(`${FORGEJO.replace(SHA, SHA.toUpperCase())}/a.rs#L1`)?.sha).toBe(SHA);
+  });
+
+  it.each([
+    ['ブランチ名', 'https://code.example/acme/backend/src/branch/main/a.rs#L3'],
+    ['commit にブランチ名', 'https://code.example/acme/backend/src/commit/main/a.rs#L3'],
+    ['短縮 SHA', `https://code.example/acme/backend/src/commit/${SHA.slice(0, 7)}/a.rs#L3`],
+    [
+      '64 桁の SHA',
+      `https://code.example/acme/backend/src/commit/${SHA}${SHA.slice(0, 24)}/a.rs#L3`,
+    ],
+    ['.. を含む path', `${FORGEJO}/src/../a.rs#L3`],
+    ['符号化した ..', `${FORGEJO}/src/%2e%2e/a.rs#L3`],
+    ['符号化した /', `${FORGEJO}/src%2Fa.rs#L3`],
+    ['サブパスに ..', `https://example.org/git/../o/n/src/commit/${SHA}/a.rs#L1`],
+    ['サブパスに符号化した文字', `https://example.org/g%2Fit/o/n/src/commit/${SHA}/a.rs#L1`],
+    ['owner / repo が無い', `https://code.example/n/src/commit/${SHA}/a.rs#L1`],
+    ['path なし', `${FORGEJO}#L3`],
+    ['行の指定なし', `${FORGEJO}/a.rs`],
+    ['GitHub 式の列', `${FORGEJO}/a.rs#L3C1`],
+    ['end < start', `${FORGEJO}/a.rs#L10-L3`],
+    ['L0', `${FORGEJO}/a.rs#L0`],
+    ['http', `http://code.example/acme/backend/src/commit/${SHA}/a.rs#L3`],
+    ['認証情報つき', `https://user@code.example/acme/backend/src/commit/${SHA}/a.rs#L3`],
+    ['別の query', `${FORGEJO}/a.rs?raw=true#L3`],
+    ['owner の字種', `https://code.example/-acme/backend/src/commit/${SHA}/a.rs#L3`],
+    [
+      'owner が長すぎる',
+      `https://code.example/${'a'.repeat(41)}/backend/src/commit/${SHA}/a.rs#L3`,
+    ],
+    ['repo が ..', `https://code.example/acme/../src/commit/${SHA}/a.rs#L3`],
+  ])('%s は null', (_label, href) => {
+    expect(parsePermalink(href)).toBeNull();
+  });
+
+  /** 種つきの擬似乱数 (mulberry32)。落ちた試験を同じ入力で再現できるようにする */
+  function random(seed: number): () => number {
+    let state = seed;
+    return () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  it('組み立てた URL を読むと元の値に戻り、壊した URL は読まない (乱数の突き合わせ)', () => {
+    const next = random(667);
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+    const word = (chars: string, min: number, max: number) =>
+      Array.from({ length: min + Math.floor(next() * (max - min + 1)) }, () =>
+        pick([...chars]),
+      ).join('');
+    const alnum = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    for (let i = 0; i < 500; i += 1) {
+      const host = `${word('abcdefghij', 1, 8)}.example${next() < 0.3 ? `:${1 + Math.floor(next() * 65535)}` : ''}`;
+      const prefix = Array.from({ length: Math.floor(next() * 3) }, () =>
+        word(`${alnum}._~-`, 1, 6),
+      ).filter((part) => part !== '.' && part !== '..');
+      const owner = pick([...alnum]) + word(`${alnum}._-`, 0, 39);
+      const repo = word(`${alnum}._-`, 1, 20);
+      const sha = word('0123456789abcdef', 40, 40);
+      const segments = Array.from({ length: 1 + Math.floor(next() * 3) }, () =>
+        word(`${alnum}._- あ日`, 1, 8),
+      ).filter((segment) => segment !== '.' && segment !== '..');
+      const start = 1 + Math.floor(next() * 9_999);
+      const end = start + Math.floor(next() * 100);
+      if (repo === '.' || repo === '..' || segments.length === 0) continue;
+      const base = ['https:/', host, ...prefix, owner, repo, 'src', 'commit', sha].join('/');
+      const encoded = segments.map(encodeURIComponent).join('/');
+      const href = `${base}/${encoded}#L${start}-L${end}`;
+      expect(parsePermalink(href), href).toEqual({
+        host: 'forgejo',
+        hostUrl: ['https:/', host, ...prefix].join('/'),
+        owner,
+        repo,
+        sha,
+        path: segments.join('/'),
+        start,
+        end,
+      });
+
+      // 1 か所だけ壊す: path に ..・符号化した ..・SHA を 1 桁削る・行を 0 / 逆順にする
+      const broken = pick([
+        `${base}/${encoded}/..#L${start}`,
+        `${base}/%2e%2e/${encoded}#L${start}`,
+        `${base.slice(0, -1)}/${encoded}#L${start}`,
+        `${base}/${encoded}#L0`,
+        `${base}/${encoded}#L${end + 1}-L${start}`,
+      ]);
+      expect(parsePermalink(broken), broken).toBeNull();
+    }
+  });
+});
+
 describe('remark-kfm-permalink (SSR / remark 層)', () => {
   const url = `${BASE}/src/a.rs#L3-L10`;
 
@@ -137,6 +312,7 @@ describe('remark-kfm-permalink (SSR / remark 層)', () => {
     ['リスト項目の中', `- 項目\n\n  ${url}\n`],
     ['引用の中', `> ${url}`],
     ['?plain=1 つき', `${BASE}/README.md?plain=1#L1-L2`],
+    ['Forgejo の /src/commit/', `https://example.org/git/o/n/src/commit/${SHA}/a.rs#L1-L2`],
   ])('%s でも抜粋にする', async (_label, source) => {
     expect(permalinksOf(await renderDescription(source))).toHaveLength(1);
   });
@@ -357,6 +533,40 @@ describe('KfmPermalinkElement (client 層)', () => {
     expect(element.querySelectorAll('a')).toHaveLength(1);
     // コピーのボタンは差し込んだ kfm-code が自分で足す
     expect(code?.querySelector('.kfm-code-copy')).not.toBeNull();
+  });
+
+  it('Forgejo のパーマリンクは /api/v1/forgejo/snippet に host_url つきで取りに行く', async () => {
+    const sha = nextSha();
+    const href = `https://example.org/git/o/n/src/commit/${sha}/src/a.rs#L3`;
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.startsWith('/api/v1/forgejo/snippet?')) {
+          return json(200, { ...snippetBody(sha, 3, ['ok']), repo_owner: 'o', repo_name: 'n' });
+        }
+        if (url === '/internal/render-description') return renderHighlight(url, init);
+        throw new Error(`unexpected fetch: ${url}`);
+      }),
+    );
+    const element = mount(href);
+    await vi.waitFor(() => expect(element.dataset.kfmPermalink).toBe('rendered'));
+
+    expect(vi.mocked(fetch).mock.calls[0]?.[1]).toMatchObject({ cache: 'no-store' });
+    const query = new URL(calls[0] ?? '', 'http://localhost').searchParams;
+    expect(Object.fromEntries(query)).toEqual({
+      host_url: 'https://example.org/git',
+      owner: 'o',
+      repo: 'n',
+      sha,
+      path: 'src/a.rs',
+      start: '3',
+      end: '3',
+    });
+    expect(element.querySelector('.kfm-permalink-path')?.textContent).toBe('o/n/src/a.rs');
+    expect(linesOf(element)).toEqual(['ok\n']);
   });
 
   it('1 行の抜粋と、打ち切られた抜粋の行の表示', async () => {
