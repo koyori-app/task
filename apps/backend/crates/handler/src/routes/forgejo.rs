@@ -14,6 +14,7 @@ pub fn tenant_forgejo_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(
             crate::handlers::forgejo::connect_forgejo_repository
         ))
+        .routes(routes!(crate::handlers::forgejo::import_forgejo_issues))
 }
 
 pub fn public_forgejo_routes() -> OpenApiRouter<AppState> {

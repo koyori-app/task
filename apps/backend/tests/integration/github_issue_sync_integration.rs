@@ -723,9 +723,14 @@ async fn github_issue_sync_suite() {
         let before_patches = patch_count(&mock_server).await;
 
         // 変更が無ければ書き戻さない
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push unchanged");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push unchanged");
         assert_eq!(
             patch_count(&mock_server).await,
             before_patches,
@@ -753,9 +758,14 @@ async fn github_issue_sync_suite() {
             "pending_push を立てたら updated_at も進む"
         );
 
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push changed");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push changed");
         assert_eq!(
             patch_count(&mock_server).await,
             before_patches + 1,
@@ -766,9 +776,14 @@ async fn github_issue_sync_suite() {
             "書き戻し後は pending_push が消える"
         );
 
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push again");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push again");
         assert_eq!(
             patch_count(&mock_server).await,
             before_patches + 1,
@@ -963,9 +978,14 @@ async fn github_issue_sync_suite() {
 
         // リンクが消えているので、残っていた書き戻しジョブが走っても GitHub を叩かない
         let before_patches = patch_count(&mock_server).await;
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push after unlink");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push after unlink");
         assert_eq!(
             patch_count(&mock_server).await,
             before_patches,
@@ -995,9 +1015,14 @@ async fn github_issue_sync_suite() {
         let mut active: tasks::ActiveModel = task.clone().into();
         active.title = Set("ローカルで直した".into());
         active.update(&app.state.db).await.expect("update task");
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push");
 
         // 書き戻しより前（T_EVENT）に GitHub 側で起きていた編集の webhook が、遅れて届く
         apply_issue_event(
@@ -1124,9 +1149,14 @@ async fn github_issue_sync_suite() {
             issue["state"], "closed",
             "書き戻すまでは GitHub 側の状態のまま"
         );
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push reopened");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push reopened");
         let issue = get_issue(task.id).await;
         assert_eq!(issue["pending_push"], false);
         assert_eq!(issue["state"], "open");

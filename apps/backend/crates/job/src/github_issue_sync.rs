@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use common::settings::Settings;
+use service::forge::integration::{self, Integration};
 
 use crate::JobState;
 
@@ -65,20 +66,31 @@ pub async fn enqueue(
     Ok(())
 }
 
-pub async fn process(job: GithubIssueSyncJob, state: Data<JobState>) -> Result<(), BoxDynError> {
+/// 取り込みはプロジェクトの今の連携先のホストへ振り分ける。設定の無いホストは読み飛ばす
+async fn import_project(state: &JobState, project_id: Uuid) -> Result<usize, anyhow::Error> {
+    if let Some(Integration::Forgejo(row)) =
+        integration::find_for_project(&state.db, project_id).await?
+    {
+        let Some(forgejo) = state.settings.forgejo.as_ref() else {
+            tracing::warn!(%project_id, "forgejo is not configured; skipping issue import");
+            return Ok(0);
+        };
+        return service::forgejo::sync::import_project(&state.db, forgejo, &row).await;
+    }
     let Some(github) = state.settings.github_app.as_ref() else {
-        tracing::warn!("github app is not configured; skipping issue sync");
-        return Ok(());
+        tracing::warn!(%project_id, "github app is not configured; skipping issue import");
+        return Ok(0);
     };
+    service::github::import_project(&state.db, &state.http_client, github, project_id).await
+}
 
+pub async fn process(job: GithubIssueSyncJob, state: Data<JobState>) -> Result<(), BoxDynError> {
     match job {
         GithubIssueSyncJob::Import {
             project_id,
             lock_token,
         } => {
-            let result =
-                service::github::import_project(&state.db, &state.http_client, github, project_id)
-                    .await;
+            let result = import_project(&state, project_id).await;
             // 成否によらず取り込み枠を返す（失敗のまま塞ぐと、ユーザー自身の
             // やり直しまで TTL のあいだ弾かれる）
             if let Some(lock_token) = lock_token
@@ -95,7 +107,8 @@ pub async fn process(job: GithubIssueSyncJob, state: Data<JobState>) -> Result<(
             tracing::info!(%project_id, imported, "github issue import finished");
         }
         GithubIssueSyncJob::Push { task_id } => {
-            service::github::push_task(&state.db, &state.http_client, github, task_id).await?;
+            service::github::push_task(&state.db, &state.http_client, &state.settings, task_id)
+                .await?;
         }
     }
     Ok(())

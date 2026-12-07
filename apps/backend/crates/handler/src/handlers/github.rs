@@ -1924,6 +1924,14 @@ pub async fn import_github_issues(
         .await?
         .ok_or(AppError::NotFound)?;
 
+    enqueue_import(&state, project_id).await
+}
+
+/// 取り込みジョブを積む。ジョブはプロジェクトの今の連携先のホストから取り込む
+pub(crate) async fn enqueue_import(
+    state: &AppState,
+    project_id: Uuid,
+) -> Result<StatusCode, AppError> {
     // 同じプロジェクトの取り込みが待機中・実行中なら積み直さない。
     // Redis に触れない場合は握り潰して従来どおり積む（重複防止は最適化であって
     // 認可ではないため、ここで API を落とさない）

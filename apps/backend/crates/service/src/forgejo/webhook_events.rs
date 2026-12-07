@@ -8,7 +8,9 @@ use forge_forgejo::PullRequest;
 pub use forge_forgejo::webhook::{
     DELIVERY_HEADER, EVENT_HEADER, SIGNATURE_HEADER, verify_signature,
 };
-use forge_forgejo::webhook::{PullRequestPayload, PushPayload, RefPayload, RepositoryPayload};
+use forge_forgejo::webhook::{
+    IssuePayload, PullRequestPayload, PushPayload, RefPayload, RepositoryPayload,
+};
 use serde::Deserialize;
 
 use crate::forge::events::{ForgeCommit, ForgeEvent, ForgeRepo, PrAction};
@@ -88,6 +90,14 @@ pub fn normalize(
                 host_url,
                 PullRequestPayload::deserialize(&value)?,
             ))
+        }
+        // `deleted` は捨てる（消えた Issue をタスクとして復活させない）
+        "issues" => {
+            let action = value.get("action").and_then(|a| a.as_str());
+            if !matches!(action, Some("opened" | "edited" | "closed" | "reopened")) {
+                return Ok(None);
+            }
+            Ok(issue_event(host_url, IssuePayload::deserialize(&value)?))
         }
         "create" | "delete" => {
             // タグのペイロードは形を問わない
@@ -210,6 +220,19 @@ pub fn branch_event(host_url: &str, created: bool, payload: RefPayload) -> Optio
         }
     } else {
         ForgeEvent::BranchDeleted { repo, branch }
+    })
+}
+
+/// `issues` イベント（hook は `issues_only` なので PR は来ない）。番号が i32 を越えれば捨てる
+pub fn issue_event(host_url: &str, payload: IssuePayload) -> Option<ForgeEvent> {
+    let issue = payload.issue;
+    Some(ForgeEvent::Issue {
+        repo: repo(host_url, &payload.repository),
+        number: i32::try_from(issue.number).ok()?,
+        closed: issue.state == "closed",
+        title: issue.title,
+        body: issue.body,
+        updated_at: issue.updated_at,
     })
 }
 
@@ -386,6 +409,56 @@ mod tests {
         assert!(normalize(HOST_URL, "pull_request", &pull_request("opened", json!({}))).is_err());
         assert!(normalize(HOST_URL, "push", b"not json").is_err());
         assert_eq!(normalize(HOST_URL, "issues", b"{}").unwrap(), None);
+    }
+
+    fn issues(action: &str, state: &str) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "action": action,
+            "issue": {
+                "number": 12,
+                "title": "ログインが落ちる",
+                "body": "手順",
+                "state": state,
+                "html_url": "https://example.org/git/org/app/issues/12",
+                "updated_at": "2026-12-01T00:00:00Z",
+            },
+            "repository": repository(),
+            "sender": user(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn issues_events_become_issue_events_and_deleted_is_dropped() {
+        let Some(ForgeEvent::Issue {
+            repo,
+            number,
+            title,
+            body,
+            closed,
+            ..
+        }) = normalize(HOST_URL, "issues", &issues("closed", "closed")).unwrap()
+        else {
+            panic!("expected an issue event");
+        };
+        assert_eq!(repo.host_url, HOST_URL);
+        assert_eq!(
+            (repo.repo_owner.as_str(), repo.repo_name.as_str()),
+            ("org", "app")
+        );
+        assert_eq!(
+            (number, title.as_str(), body.as_str(), closed),
+            (12, "ログインが落ちる", "手順", true)
+        );
+
+        for action in ["deleted", "assigned", "label_updated"] {
+            assert_eq!(
+                normalize(HOST_URL, "issues", &issues(action, "open")).unwrap(),
+                None
+            );
+        }
+        // 処理する action で項目が欠けるのは誤り
+        assert!(normalize(HOST_URL, "issues", br#"{"action":"opened"}"#).is_err());
     }
 
     fn ref_payload(ref_type: &str, name: &str) -> Vec<u8> {
