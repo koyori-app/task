@@ -628,6 +628,9 @@ async function confirmDisconnect() {
       連携状態を読み込み中…
     </p>
 
+    <!-- GitHub App を設定していない環境は 404。GitHub の欄ごと出さない -->
+    <template v-else-if="isNotFound(integrationQuery.error.value)" />
+
     <div v-else-if="integrationQuery.isError.value" class="flex items-center gap-3">
       <p role="alert" class="text-sm text-destructive">連携状態を取得できませんでした</p>
       <Button
@@ -900,28 +903,6 @@ async function confirmDisconnect() {
         </div>
       </div>
 
-      <ForgejoIntegrationCard
-        v-if="forgejoIntegration"
-        :tenant-id="tenantId"
-        :project-id="projectId"
-        :integration="forgejoIntegration"
-        :github-connected="integration?.connected === true"
-      />
-      <div
-        v-else-if="forgejoQuery.isError.value && !isNotFound(forgejoQuery.error.value)"
-        class="flex items-center gap-3"
-      >
-        <p role="alert" class="text-sm text-destructive">
-          Forgejo の連携状態を取得できませんでした
-        </p>
-        <Button
-          type="button"
-          variant="tertiary"
-          label="再試行"
-          @click="() => forgejoQuery.refetch()"
-        />
-      </div>
-
       <!-- 連携解除後に取り込みの結果表示が残らないよう、連携中だけ出す -->
       <p
         v-if="integration?.connected && importStarted"
@@ -933,6 +914,28 @@ async function confirmDisconnect() {
       <p v-if="integration?.connected && importError" role="alert" class="text-sm text-destructive">
         {{ importError }}
       </p>
+    </div>
+
+    <!-- GitHub の取得の成否（未設定の 404 や一時的な障害）に関わらず出す -->
+    <ForgejoIntegrationCard
+      v-if="forgejoIntegration"
+      class="mt-3"
+      :tenant-id="tenantId"
+      :project-id="projectId"
+      :integration="forgejoIntegration"
+      :github-connected="integration?.connected === true"
+    />
+    <div
+      v-else-if="forgejoQuery.isError.value && !isNotFound(forgejoQuery.error.value)"
+      class="mt-3 flex items-center gap-3"
+    >
+      <p role="alert" class="text-sm text-destructive">Forgejo の連携状態を取得できませんでした</p>
+      <Button
+        type="button"
+        variant="tertiary"
+        label="再試行"
+        @click="() => forgejoQuery.refetch()"
+      />
     </div>
 
     <Dialog

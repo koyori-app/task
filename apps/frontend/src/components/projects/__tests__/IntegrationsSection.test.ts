@@ -1739,6 +1739,19 @@ describe('Forgejo の連携カード', () => {
     expect(document.body.textContent).not.toContain('連携状態を取得できませんでした');
   });
 
+  it.each([
+    { status: 404, githubError: false },
+    { status: 500, githubError: true },
+  ])('GitHub の取得が $status でも Forgejo のカードを出す', async ({ status, githubError }) => {
+    stubFetch({ connected: false, integrationStatus: status, forgejo: { connected: false } });
+    mountSection();
+    await flushPromises();
+
+    expect(forgejoButton('連携する')).toBeTruthy();
+    // GitHub App を設定していない環境（404）は GitHub の欄ごと出さない
+    expect(document.body.textContent?.includes('連携状態を取得できませんでした')).toBe(githubError);
+  });
+
   it('「連携する」でインスタンスを渡して Forgejo の認可画面へ進む', async () => {
     const fetchMock = stubFetch({ connected: false, forgejo: { connected: false } });
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
