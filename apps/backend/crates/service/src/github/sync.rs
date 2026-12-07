@@ -602,8 +602,11 @@ pub async fn push_task(
 
     // 自分が読み取った後に立った pending_push は消さない。条件付き更新に失敗した場合は
     // pending_push を残し、スイープが最新状態を再度書き戻せるようにする。
-    github_issue_links::Entity::update_many()
-        .col_expr(github_issue_links::Column::SyncedHash, Expr::value(hash))
+    let recorded = github_issue_links::Entity::update_many()
+        .col_expr(
+            github_issue_links::Column::SyncedHash,
+            Expr::value(hash.clone()),
+        )
         // 書き戻した開閉状態がそのまま GitHub 側の状態になる。跳ね返りの webhook は
         // ウォーターマークで捨てられるので、ここで控えないと古い状態が残る
         .col_expr(
@@ -628,6 +631,34 @@ pub async fn push_task(
         .filter(github_issue_links::Column::UpdatedAt.eq(link.updated_at))
         .exec(&txn)
         .await?;
+    if recorded.rows_affected == 0 {
+        // PATCH の間に保存されて版が進んだ。要求は残し、送った内容だけを控える。控えないと、
+        // 跳ね返り（取り直し・配信）が送った内容を対向の編集としてタスクへ書き、その保存を消す。
+        // 反映が割り込んでいれば（控えの内容か時刻が動いていれば）触らない
+        github_issue_links::Entity::update_many()
+            .col_expr(github_issue_links::Column::SyncedHash, Expr::value(hash))
+            .col_expr(
+                github_issue_links::Column::GithubState,
+                Expr::value(content.github_state()),
+            )
+            .col_expr(
+                github_issue_links::Column::GithubUpdatedAt,
+                Expr::value(watermark),
+            )
+            .col_expr(
+                github_issue_links::Column::LastSyncedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .col_expr(
+                github_issue_links::Column::UpdatedAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(github_issue_links::Column::Id.eq(link.id))
+            .filter(github_issue_links::Column::SyncedHash.eq(link.synced_hash.clone()))
+            .filter(github_issue_links::Column::GithubUpdatedAt.eq(link.github_updated_at))
+            .exec(&txn)
+            .await?;
+    }
     txn.commit().await?;
     Ok(())
 }
