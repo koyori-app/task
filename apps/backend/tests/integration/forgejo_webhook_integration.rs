@@ -31,7 +31,7 @@ const OWNER: &str = "org";
 const NAME: &str = "app";
 const SECRET: &str = "hook-secret-1";
 
-fn sign(secret: &str, body: &[u8]) -> String {
+pub(crate) fn sign(secret: &str, body: &[u8]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
     mac.update(body);
     hex::encode(mac.finalize().into_bytes())
@@ -55,7 +55,7 @@ struct Fx {
     row: forge_integrations::Model,
 }
 
-async fn insert_state_status(app: &TestApp, project_id: Uuid, review: bool) -> Uuid {
+pub(crate) async fn insert_state_status(app: &TestApp, project_id: Uuid, review: bool) -> Uuid {
     project_statuses::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),
@@ -76,7 +76,7 @@ async fn insert_state_status(app: &TestApp, project_id: Uuid, review: bool) -> U
 }
 
 /// 連携行を入れ、hook の秘密鍵を暗号化して持たせる。
-async fn connect_row(
+pub(crate) async fn connect_row(
     app: &TestApp,
     mock: &ForgejoMock,
     project_id: Uuid,

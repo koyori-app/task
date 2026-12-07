@@ -413,6 +413,45 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         return Ok(());
     }
 
+    // 正規化した Issue を作るのは Forgejo の受信口だけ（世代の行は上で確かめてある）
+    if let Some(ForgeEvent::Issue {
+        number,
+        title,
+        body,
+        closed,
+        updated_at,
+        ..
+    }) = &job.forge_event
+    {
+        let Some(row) = forgejo else {
+            return Ok(());
+        };
+        let issue = service::github::sync::IssueUpdate {
+            number: *number,
+            content: service::github::sync::SyncedContent {
+                title: title.clone(),
+                body: body.clone(),
+                closed: *closed,
+            },
+            updated_at: *updated_at,
+        };
+        service::github::sync::apply_issue(
+            &state.db,
+            &integration::Integration::Forgejo(row),
+            &issue,
+            generation,
+        )
+        .await?;
+        tracing::info!(
+            integration_id = %job.integration_id,
+            project_id = %job.project_id,
+            delivery_id = ?job.delivery_id,
+            number,
+            "forgejo issues event processed"
+        );
+        return Ok(());
+    }
+
     if job.event == "issues" {
         let applied =
             service::github::sync::apply_issue_event(&state.db, job.project_id, &job.payload)
@@ -491,7 +530,8 @@ fn event_repo(event: &ForgeEvent) -> &ForgeRepo {
         ForgeEvent::Push { repo, .. }
         | ForgeEvent::PullRequest { repo, .. }
         | ForgeEvent::BranchCreated { repo, .. }
-        | ForgeEvent::BranchDeleted { repo, .. } => repo,
+        | ForgeEvent::BranchDeleted { repo, .. }
+        | ForgeEvent::Issue { repo, .. } => repo,
     }
 }
 
