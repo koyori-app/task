@@ -7,8 +7,8 @@
 // - 同名のリポジトリを連携しているのが GitHub のプロジェクトだけなら 404 で、Forgejo へ要求が出ない
 // - PAT は 403（対照: 同じ利用者のセッションは 200）
 // - バイナリは 422。sha がブランチ名・owner の字種外は 400
-// - Forgejo の 429 は 503 `forgejo-unavailable` + `Retry-After`。その間は同じ instance の別の抜粋も
-//   取りに行かない
+// - Forgejo の 429・401（Bot のトークンが通らない）は 503 `forgejo-unavailable` + `Retry-After`。
+//   その間は同じ instance の別の抜粋も取りに行かない
 //
 //! Forgejo の連携リポジトリのコードの抜粋（GET /v1/forgejo/snippet）。
 
@@ -308,10 +308,20 @@ async fn binary_is_unprocessable_and_malformed_queries_are_bad_requests() {
 
 #[tokio::test]
 async fn rate_limited_instance_is_paused() {
+    assert_instance_paused_by(429).await;
+}
+
+/// Bot のトークンが通らないのは instance の設定の問題なので、抜粋ごとに「無い」と覚えない
+#[tokio::test]
+async fn unauthorized_bot_pauses_the_instance() {
+    assert_instance_paused_by(401).await;
+}
+
+async fn assert_instance_paused_by(status: u16) {
     let fx = setup().await;
     Mock::given(method("GET"))
         .and(path(fx.contents_path(FILE_PATH)))
-        .respond_with(ResponseTemplate::new(429))
+        .respond_with(ResponseTemplate::new(status))
         .mount(&fx.mock.server)
         .await;
     fx.mount_file("other.rs", file_body(file_text().as_bytes()))

@@ -158,7 +158,10 @@ fn settle_file(
 /// Forgejo の失敗を、インスタンスを止めるか・その要求だけの結果かに分ける。
 fn classify(error: &ForgejoError) -> Resolved {
     match error {
-        ForgejoError::Status { status, .. } if *status == 429 || *status >= 500 => {
+        // 401 は Bot のトークンの失効など instance の設定の問題で、どのファイルでも同じになる
+        ForgejoError::Status { status, .. }
+            if *status == 401 || *status == 429 || *status >= 500 =>
+        {
             tracing::warn!(status, "forgejo contents responded with an error");
             Resolved::Pause { secs: None }
         }
@@ -169,12 +172,18 @@ fn classify(error: &ForgejoError) -> Resolved {
             }
             Resolved::Settled(Cached::NotFound)
         }
-        // 時間内に応答が来ない・本文が途中で切れたのは、そのファイルに固有のこともある
+        // つながらない（接続のタイムアウトを含む。is_timeout() も真になるので先に見る）のは
+        // インスタンス（または経路）の障害
+        ForgejoError::Transport(e) if e.is_connect() => {
+            tracing::warn!(error = %e, "forgejo contents request could not connect");
+            Resolved::Pause { secs: None }
+        }
+        // 応答が時間内に来ない・本文が途中で切れたのは、そのファイルに固有のこともある
         ForgejoError::Transport(e) if e.is_timeout() || e.is_body() || e.is_decode() => {
             tracing::warn!(error = %e, "forgejo contents request timed out");
             Resolved::Settled(Cached::Unavailable)
         }
-        // つながらないのはインスタンス（または経路）の障害
+        // そのほかの通信の失敗もインスタンス（または経路）の障害として扱う
         ForgejoError::Transport(e) => {
             tracing::warn!(error = %e, "forgejo contents request failed");
             Resolved::Pause { secs: None }
