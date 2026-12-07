@@ -7,6 +7,7 @@
 // - 同名のリポジトリを連携しているのが GitHub のプロジェクトだけなら 404 で、Forgejo へ要求が出ない
 // - PAT は 403（対照: 同じ利用者のセッションは 200）
 // - バイナリは 422。sha がブランチ名・owner の字種外は 400
+// - 本文が 2 MiB を超える応答は 422（`size` が小さくても）
 // - Forgejo の 429・401（Bot のトークンが通らない）は 503 `forgejo-unavailable` + `Retry-After`。
 //   その間は同じ instance の別の抜粋も取りに行かない
 //
@@ -20,7 +21,7 @@ use entity::scopes::Scope;
 use reqwest::StatusCode;
 use reqwest::header;
 use service::forgejo::snippets::{CACHE_KEY_PREFIX, PAUSE_KEY_PREFIX};
-use service::github::snippets::DEFAULT_PAUSE_SECS;
+use service::github::snippets::{DEFAULT_PAUSE_SECS, MAX_RESPONSE_BYTES};
 use uuid::Uuid;
 use wiremock::matchers::{header as header_is, method, path};
 use wiremock::{Mock, ResponseTemplate};
@@ -304,6 +305,18 @@ async fn binary_is_unprocessable_and_malformed_queries_are_bad_requests() {
             "{owner} {sha} {file}"
         );
     }
+}
+
+/// 本文が上限を超える応答は、`size` が小さく見えても読み切らずに 422 にする
+#[tokio::test]
+async fn oversized_response_is_unprocessable() {
+    let fx = setup().await;
+    let mut body = file_body(file_text().as_bytes());
+    body["padding"] = serde_json::Value::String("a".repeat(MAX_RESPONSE_BYTES));
+    fx.mount_file(FILE_PATH, body).await;
+
+    let res = fx.app.get(&fx.snippet_url("start=1")).await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]

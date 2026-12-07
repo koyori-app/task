@@ -20,8 +20,8 @@ use sea_orm::{DatabaseConnection, DbErr, prelude::Uuid};
 use super::client::bot_client;
 use crate::forge::integration::{self, FORGEJO_HOST, ForgejoIntegration};
 use crate::github::snippets::{
-    Cached, MAX_FILE_BYTES, Resolved, SnippetOutcome, SnippetRequest, cached_snippet,
-    checked_request, decode_base64_text, find_candidates, settle_text,
+    Cached, MAX_FILE_BYTES, MAX_RESPONSE_BYTES, Resolved, SnippetOutcome, SnippetRequest,
+    cached_snippet, checked_request, decode_base64_text, find_candidates, settle_text,
 };
 
 pub const CACHE_KEY_PREFIX: &str = "forgejo:snippet:v1:";
@@ -117,11 +117,10 @@ async fn resolve(
         return Ok(Resolved::Settled(Cached::NotFound));
     };
     let repo = Repository::new(&integration.repo_owner, &integration.repo_name);
-    // shortcut: forge_forgejo は応答の本文の大きさを制限せず、タイムアウトも Bot のクライアントの
-    // 30 秒になる（GitHub は 2 MiB・10 秒）。許可した instance だけが相手なので受け入れる。
-    // 制限が要るなら forge_forgejo に上限の引数を足す
+    // 本文は GitHub と同じ 2 MiB まで受け取る（base64 にした 1 MiB のファイルが収まる）。
+    // shortcut: タイムアウトは Bot のクライアントの 30 秒（GitHub は 10 秒）、遅い instance で困ったら短くする
     let contents = match client
-        .file_contents(&repo, &request.path, &request.sha)
+        .file_contents_limited(&repo, &request.path, &request.sha, MAX_RESPONSE_BYTES)
         .await
     {
         Ok(contents) => contents,
@@ -190,6 +189,8 @@ fn classify(error: &ForgejoError) -> Resolved {
         }
         // ディレクトリは配列で返り、型に合わない。`.` / `..` の区切りは検査で弾いている
         ForgejoError::Decode(_) | ForgejoError::InvalidPath => Resolved::Settled(Cached::NotFound),
+        // 上限を超える本文は読み切らずに打ち切られる。ファイルが大きすぎて出せないのと同じ
+        ForgejoError::TooLarge { .. } => Resolved::Settled(Cached::NotDisplayable),
     }
 }
 
@@ -312,13 +313,14 @@ mod tests {
             status,
             body: String::new(),
         };
-        for code in [429, 500, 502, 503] {
+        // 401 は Bot のトークンが通らない（instance の設定の問題）
+        for code in [401, 429, 500, 502, 503] {
             assert!(matches!(
                 classify(&status(code)),
                 Resolved::Pause { secs: None }
             ));
         }
-        for code in [400, 401, 403, 404, 422] {
+        for code in [400, 403, 404, 422] {
             assert!(matches!(
                 classify(&status(code)),
                 Resolved::Settled(Cached::NotFound)
@@ -327,6 +329,12 @@ mod tests {
         assert!(matches!(
             classify(&ForgejoError::InvalidPath),
             Resolved::Settled(Cached::NotFound)
+        ));
+        assert!(matches!(
+            classify(&ForgejoError::TooLarge {
+                limit: MAX_RESPONSE_BYTES
+            }),
+            Resolved::Settled(Cached::NotDisplayable)
         ));
     }
 }
