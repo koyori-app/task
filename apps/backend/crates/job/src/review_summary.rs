@@ -658,8 +658,27 @@ impl Forge<'_> {
 /// 承認・変更要求の失敗はふつう再試行しても同じ失敗を繰り返すだけなので warn に留めるが、
 /// Forgejo がレビューを送った値と違う `state`（保留など）で記録したときは、承認したつもりで
 /// 何も効いていない。エラーとして残し、ジョブの再試行に任せる。
-fn must_retry(error: &anyhow::Error) -> bool {
-    error.is::<service::forgejo::pr_comments::ReviewStateMismatch>()
+/// Forgejo の一時的な失敗（5xx・429・接続・タイムアウト。トークン更新を含む）も再試行する。
+/// 再実行しても要約は同じコメントの編集、承認・変更要求は既にあれば送らないので重ならない。
+/// GitHub の経路は従来どおり warn に留める。
+fn must_retry(forge: &Forge<'_>, error: &anyhow::Error) -> bool {
+    use service::forgejo::client::ForgejoError;
+    if error.is::<service::forgejo::pr_comments::ReviewStateMismatch>() {
+        return true;
+    }
+    let transient_status = |s: u16| s >= 500 || s == 429;
+    matches!(forge, Forge::Forgejo { .. })
+        && error.chain().any(|cause| {
+            if let Some(e) = cause.downcast_ref::<ForgejoError>() {
+                matches!(e, ForgejoError::Transport(_)) || e.status().is_some_and(transient_status)
+            } else if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
+                e.is_timeout()
+                    || e.is_connect()
+                    || e.status().is_some_and(|s| transient_status(s.as_u16()))
+            } else {
+                false
+            }
+        })
 }
 
 /// ロックを取った状態で、最新の集計を読んでコメントへ反映する。
@@ -1022,6 +1041,10 @@ async fn approve_as_reviewer(
             tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer has not linked the host for approvals; skipping approval");
             return Ok(());
         }
+        Err(e) if must_retry(forge, &e) => {
+            tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed temporarily");
+            return Err(e.into());
+        }
         Err(e) => {
             tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed");
             return Ok(());
@@ -1057,7 +1080,7 @@ async fn approve_as_reviewer(
         Ok(ApproveOutcome::Unprocessable(body)) => {
             tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, body, "host declined the approval");
         }
-        Err(e) if must_retry(&e) => {
+        Err(e) if must_retry(forge, &e) => {
             tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "approval was not recorded as an approval");
             return Err(e.into());
         }
@@ -1124,6 +1147,10 @@ async fn request_changes_as_reviewers(
                 tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer has not linked the host; skipping change request");
                 continue;
             }
+            Err(e) if must_retry(forge, &e) => {
+                tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed temporarily");
+                return Err(e.into());
+            }
             Err(e) => {
                 tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed");
                 continue;
@@ -1165,7 +1192,7 @@ async fn request_changes_as_reviewers(
             Ok(RequestChangesOutcome::Unprocessable(body)) => {
                 tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, body, "host declined the change request");
             }
-            Err(e) if must_retry(&e) => {
+            Err(e) if must_retry(forge, &e) => {
                 tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "change request was not recorded as a change request");
                 return Err(e.into());
             }

@@ -13,7 +13,7 @@ use entity::oauth_connections;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
 const OWNER: &str = "org";
@@ -87,7 +87,6 @@ async fn mount_bot(fj: &ForgejoMock, author_id: i64) {
         .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(author_id, LATER_HEAD)))
         .mount(&fj.server)
         .await;
-    // 第三者が同じマーカーを書いたコメントは、Bot のものではないので掴まない
     Mock::given(method("GET"))
         .and(path(
             fj.api(&format!("/repos/{OWNER}/{NAME}/issues/{PR}/comments")),
@@ -124,15 +123,44 @@ fn reviews_path(fj: &ForgejoMock) -> String {
     fj.api(&format!("/repos/{OWNER}/{NAME}/pulls/{PR}/reviews"))
 }
 
-/// レビュワーのレビュー一覧（GET）と投稿（POST）。投稿の応答の `state` は `posted_state` が
+/// レビュー一覧（GET）と投稿（POST）。投稿の応答の `state` は `posted_state` が
 /// 決める（`None` なら本物と同じく、`APPROVE` は保留、ほかは送った `event` のまま）。
+///
+/// 一覧はレビュワー（承認・変更要求の前の走査）と Bot（再レビュー待ち）の両方に答え、
+/// 本物と同じく 50 件ずつのページに分けて合計を `X-Total-Count` に載せる。
 async fn mount_reviews(fj: &ForgejoMock, existing: Value, posted: Option<(u16, &'static str)>) {
-    Mock::given(method("GET"))
-        .and(path(reviews_path(fj)))
-        .and(header("authorization", user_auth().as_str()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(existing))
-        .mount(&fj.server)
-        .await;
+    let all = existing.as_array().cloned().unwrap_or_default();
+    let mut pages: Vec<Vec<Value>> = all.chunks(50).map(<[Value]>::to_vec).collect();
+    if pages.is_empty() {
+        pages.push(Vec::new());
+    }
+    for auth in [user_auth(), bot_auth()] {
+        for (i, items) in pages.iter().enumerate() {
+            Mock::given(method("GET"))
+                .and(path(reviews_path(fj)))
+                .and(query_param("page", (i + 1).to_string()))
+                .and(header("authorization", auth.as_str()))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("x-total-count", all.len().to_string())
+                        .set_body_json(items),
+                )
+                .mount(&fj.server)
+                .await;
+        }
+        // 範囲外のページは本物と同じく空配列
+        Mock::given(method("GET"))
+            .and(path(reviews_path(fj)))
+            .and(header("authorization", auth.as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-total-count", all.len().to_string())
+                    .set_body_json(json!([])),
+            )
+            .with_priority(10)
+            .mount(&fj.server)
+            .await;
+    }
     Mock::given(method("POST"))
         .and(path(reviews_path(fj)))
         .and(header("authorization", user_auth().as_str()))
@@ -268,6 +296,19 @@ async fn bot_writes_the_summary_and_the_reviewer_approves_the_judged_head() {
     let fx = setup(&fj).await;
     link_forgejo(&fx, FORGEJO_USER_TOKEN, 3600).await;
     submit_round(&fx, "low").await;
+    let marker = service::github::pr_comments::summary_marker(fx.tp.project_id);
+    // 第三者が本物のマーカーを書いたコメント。作成者が Bot でないので掴まない
+    Mock::given(method("GET"))
+        .and(path(
+            fj.api(&format!("/repos/{OWNER}/{NAME}/issues/{PR}/comments")),
+        ))
+        .and(header("authorization", bot_auth().as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": 1, "body": format!("{marker}\n偽の要約"), "user": { "id": 77, "login": "someone" } }
+        ])))
+        .with_priority(1)
+        .mount(&fj.server)
+        .await;
 
     run_job(&fx).await.expect("summary job");
 
@@ -284,7 +325,6 @@ async fn bot_writes_the_summary_and_the_reviewer_approves_the_judged_head() {
     );
     assert_eq!(authorization(&comments[0]), bot_auth());
     let body: Value = serde_json::from_slice(&comments[0].body).expect("comment json");
-    let marker = service::github::pr_comments::summary_marker(fx.tp.project_id);
     assert!(body["body"].as_str().unwrap_or_default().contains(&marker));
 
     let reviews = posted_reviews(&fj).await;
@@ -514,4 +554,154 @@ async fn a_reviewer_without_forgejo_is_skipped() {
 
     let reviewer = fx.reviewer;
     fx.app.cleanup_user(reviewer).await;
+}
+
+fn review_json(id: i64, user_id: i64, state: &str, body: &str) -> Value {
+    json!({ "id": id, "state": state, "dismissed": false, "body": body,
+            "user": { "id": user_id, "login": format!("user-{user_id}") }, "commit_id": HEAD })
+}
+
+/// 要約コメントの本文（最初の POST）。
+async fn posted_summary(fj: &ForgejoMock) -> String {
+    let comments = fj
+        .requests(
+            "POST",
+            &fj.api(&format!("/repos/{OWNER}/{NAME}/issues/{PR}/comments")),
+        )
+        .await;
+    let body: Value = serde_json::from_slice(&comments[0].body).expect("comment json");
+    body["body"].as_str().unwrap_or_default().to_string()
+}
+
+/// task が取り消した承認は、マージ可に戻れば本人の名義で承認し直す。人が出した変更要求は
+/// 上書きしない。本人の最後の決定は 50 件を越えた 2 ページ目にあり、そこまで読んで決める。
+#[tokio::test]
+async fn an_approval_revoked_by_task_is_restored_but_not_a_human_change_request() {
+    for (by_task, expected) in [(true, 1), (false, 0)] {
+        let fj = ForgejoMock::start().await;
+        mount_bot(&fj, 9999).await;
+        let fx = setup(&fj).await;
+        link_forgejo(&fx, FORGEJO_USER_TOKEN, 3600).await;
+        submit_round(&fx, "low").await;
+
+        let marker = service::github::pr_comments::revoke_marker(fx.tp.project_id);
+        let change_body = if by_task {
+            format!("High の指摘があります\n{marker}")
+        } else {
+            "ここを直してください".to_string()
+        };
+        let mut reviews = vec![review_json(1, REVIEWER_FORGEJO_ID, "APPROVED", "")];
+        reviews.extend((0..50).map(|i| review_json(100 + i, 600 + i, "COMMENT", "")));
+        reviews.push(review_json(
+            2,
+            REVIEWER_FORGEJO_ID,
+            "REQUEST_CHANGES",
+            &change_body,
+        ));
+        mount_reviews(&fj, json!(reviews), None).await;
+
+        run_job(&fx).await.expect("summary job");
+
+        let posted = posted_reviews(&fj).await;
+        assert_eq!(posted.len(), expected, "by_task = {by_task}");
+        if let Some((sent, auth)) = posted.first() {
+            assert_eq!(sent["event"], "APPROVED");
+            assert_eq!(sent["commit_id"], HEAD);
+            assert_eq!(*auth, user_auth());
+        }
+
+        let reviewer = fx.reviewer;
+        fx.app.cleanup_user(reviewer).await;
+    }
+}
+
+/// task が変更を求めた人が今の head にラウンドを出していなければ、要約は再レビュー待ちを出し、
+/// 承認しない。人が出した変更要求では待たない（対照）。
+#[tokio::test]
+async fn a_reviewer_whose_approval_task_revoked_is_awaited() {
+    for by_task in [true, false] {
+        let fj = ForgejoMock::start().await;
+        mount_bot(&fj, 9999).await;
+        let fx = setup(&fj).await;
+        link_forgejo(&fx, FORGEJO_USER_TOKEN, 3600).await;
+        submit_round(&fx, "low").await;
+
+        let marker = service::github::pr_comments::revoke_marker(fx.tp.project_id);
+        let body = if by_task {
+            marker
+        } else {
+            "ここを直してください".to_string()
+        };
+        mount_reviews(
+            &fj,
+            json!([review_json(1, 777, "REQUEST_CHANGES", &body)]),
+            None,
+        )
+        .await;
+
+        run_job(&fx).await.expect("summary job");
+
+        let summary = posted_summary(&fj).await;
+        assert_eq!(
+            summary.contains("`user-777`"),
+            by_task,
+            "by_task = {by_task}: {summary}"
+        );
+        assert_eq!(
+            posted_reviews(&fj).await.len(),
+            usize::from(!by_task),
+            "再レビュー待ちの間は承認しない"
+        );
+
+        let reviewer = fx.reviewer;
+        fx.app.cleanup_user(reviewer).await;
+    }
+}
+
+/// Forgejo の一時的な失敗（投稿の 503・トークン更新の 503）はジョブを失敗にして再試行させ、
+/// 再実行では要約コメントを作り直さずに承認を出す。恒久的な失敗（403・更新の 400）はスキップする。
+#[tokio::test]
+async fn a_temporary_forgejo_failure_fails_the_job_but_a_permanent_one_does_not() {
+    // (承認の投稿の状態, トークン更新の状態, 失敗するか)
+    for (post_status, refresh_status, fails) in [
+        (Some(503), None, true),
+        (None, Some(503), true),
+        (Some(403), None, false),
+        (None, Some(400), false),
+    ] {
+        let fj = ForgejoMock::start().await;
+        mount_bot(&fj, 9999).await;
+        mount_reviews(&fj, json!([]), post_status.map(|s| (s, ""))).await;
+        Mock::given(method("POST"))
+            .and(path("/git/login/oauth/access_token"))
+            .respond_with(ResponseTemplate::new(refresh_status.unwrap_or(500)))
+            .mount(&fj.server)
+            .await;
+        let fx = setup(&fj).await;
+        // トークン更新を試す場合だけ期限を近くする
+        let expires_in = if refresh_status.is_some() { 10 } else { 3600 };
+        link_forgejo(&fx, FORGEJO_USER_TOKEN, expires_in).await;
+        submit_round(&fx, "low").await;
+
+        let result = run_job(&fx).await;
+        assert_eq!(
+            result.is_err(),
+            fails,
+            "post = {post_status:?}, refresh = {refresh_status:?}"
+        );
+
+        if fails && post_status.is_some() {
+            // 再実行: 控えたコメントを編集し、承認を出す
+            fj.reset().await;
+            mount_bot(&fj, 9999).await;
+            mount_reviews(&fj, json!([]), None).await;
+            run_job(&fx).await.expect("retried summary job");
+            let comments = fj.api(&format!("/repos/{OWNER}/{NAME}/issues/{PR}/comments"));
+            assert!(fj.requests("POST", &comments).await.is_empty());
+            assert_eq!(posted_reviews(&fj).await.len(), 1);
+        }
+
+        let reviewer = fx.reviewer;
+        fx.app.cleanup_user(reviewer).await;
+    }
 }
