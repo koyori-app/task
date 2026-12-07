@@ -30,7 +30,7 @@ use crate::common::TestApp;
 use axum::http::StatusCode;
 use entity::scopes::Scope;
 use entity::{
-    github_integrations, project_statuses, review_finding_edits, review_findings, reviews,
+    forge_integrations, project_statuses, review_finding_edits, review_findings, reviews,
     task_assignees, tasks, tenant_members,
 };
 use sea_orm::{
@@ -126,23 +126,17 @@ async fn setup() -> Fixture {
 
 /// プロジェクトを指定のリポジトリへ連携させ、その連携 ID を返す。
 async fn link_repo(fx: &Fixture, owner: &str, name: &str) -> Uuid {
-    let id = Uuid::new_v4();
-    github_integrations::ActiveModel {
-        id: Set(id),
-        project_id: Set(fx.project_id),
+    crate::common::insert_github_integration(
+        &fx.app.state.db,
+        fx.project_id,
         // 他テストと衝突しない範囲で散らす
-        installation_id: Set((Uuid::new_v4().as_u128() % 1_000_000) as i64 + 9_000_000),
-        repo_owner: Set(owner.into()),
-        repo_name: Set(name.into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(fx.reviewer.id),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&fx.app.state.db)
+        (Uuid::new_v4().as_u128() % 1_000_000) as i64 + 9_000_000,
+        owner,
+        name,
+        fx.reviewer.id,
+    )
     .await
-    .expect("insert integration");
-    id
+    .id
 }
 
 async fn json(res: reqwest::Response) -> serde_json::Value {
@@ -754,7 +748,7 @@ async fn rounds_are_scoped_to_the_linked_repository() {
     assert_eq!(rounds.as_array().expect("rounds").len(), 1);
 
     // 連携を別リポジトリへ差し替える
-    github_integrations::Entity::delete_by_id(old_integration)
+    forge_integrations::Entity::delete_by_id(old_integration)
         .exec(&fx.app.state.db)
         .await
         .expect("delete integration");
@@ -862,7 +856,7 @@ async fn the_reviewer_side_is_scoped_to_the_linked_repository() {
     let old_integration = link_repo(&fx, "acme", "old-repo").await;
     submit_round(&fx, 711, "high", "旧リポジトリの指摘").await;
 
-    github_integrations::Entity::delete_by_id(old_integration)
+    forge_integrations::Entity::delete_by_id(old_integration)
         .exec(&fx.app.state.db)
         .await
         .expect("delete integration");
@@ -2654,7 +2648,7 @@ async fn carry_over_reads_the_source_from_a_past_repository() {
     let old_integration = link_repo(&fx, "acme", "old-repo").await;
     submit_round_with(&fx, 711, OLD_HEAD, &[("high", "旧リポジトリの指摘")]).await;
 
-    github_integrations::Entity::delete_by_id(old_integration)
+    forge_integrations::Entity::delete_by_id(old_integration)
         .exec(&fx.app.state.db)
         .await
         .expect("delete integration");

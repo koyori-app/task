@@ -35,7 +35,6 @@ use crate::common::{
 use crate::forge_manual_pull_request_links_integration::forget_github_mock;
 use crate::forge_pull_request_links_integration::github_mock;
 use axum::http::{StatusCode, header};
-use entity::github_integrations;
 use entity::project_members;
 use entity::scopes::Scope;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set};
@@ -79,20 +78,15 @@ async fn setup(app: &TestApp) -> Fixture {
 
 async fn insert_integration(app: &TestApp, project_id: Uuid, repo: &str, created_by: Uuid) -> i64 {
     let installation_id = unique_installation_id();
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        installation_id: Set(installation_id),
-        repo_owner: Set(REPO_OWNER.into()),
-        repo_name: Set(repo.into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(created_by),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
-    .await
-    .expect("insert integration");
+    crate::common::insert_github_integration(
+        &app.state.db,
+        project_id,
+        installation_id,
+        REPO_OWNER,
+        repo,
+        created_by,
+    )
+    .await;
     installation_id
 }
 

@@ -7,6 +7,7 @@ pub mod branches;
 pub mod commits;
 pub mod events;
 pub mod identity;
+pub mod integration;
 pub mod issue_source;
 pub mod merge_effects;
 pub mod pull_request_commits;

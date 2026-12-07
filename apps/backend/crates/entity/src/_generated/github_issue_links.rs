@@ -36,7 +36,7 @@ pub struct Model {
         on_update = "NoAction",
         on_delete = "Cascade"
     )]
-    pub github_integrations: HasOne<super::github_integrations::Entity>,
+    pub forge_integrations: HasOne<super::forge_integrations::Entity>,
     #[sea_orm(
         belongs_to,
         from = "task_id",

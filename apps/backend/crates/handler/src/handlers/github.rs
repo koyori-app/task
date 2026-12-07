@@ -8,8 +8,7 @@ use axum::{
 use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 use sha2::Sha256;
 use std::collections::HashSet;
@@ -23,10 +22,11 @@ use crate::handlers::project_members::{
 };
 use crate::openapi::CrudErrors;
 use crate::settings::GithubAppSettings;
-use entity::{github_integrations, github_issue_links, projects, tenants};
+use entity::{forge_integrations, github_issue_links, projects, tenants};
 use job::github_issue_sync::{self, GithubIssueSyncJob};
 use job::github_webhook::{self, GithubWebhookJob};
 use payload::github::*;
+use service::forge::integration::{self, Integration};
 use service::github::{
     github_app,
     install_state::{
@@ -235,9 +235,7 @@ pub async fn start_github_install(
     let github = state.settings.require_github_app()?;
     require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
-    let existing_installation_id = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(&state.db)
+    let existing_installation_id = integration::find_github_for_project(&state.db, project_id)
         .await?
         .map(|row| row.installation_id);
 
@@ -486,7 +484,7 @@ pub async fn github_callback(
     // 控え」「同じテナントが使用中のインストール（本人がオーナーか入れるテナント Admin で
     // あるプロジェクトのもの）」のいずれか。この所有者確認の導入後に
     // 作られた束縛なら、どれも確認済みの callback からしか生まれない。導入前からある
-    // github_integrations 行は鮮度チェックだけで作られており、この不変条件の対象外。
+    // 連携行（forge_integrations）は鮮度チェックだけで作られており、この不変条件の対象外。
     // ここで code を要求すると、リポジトリを足して戻る・選び直すといった復旧の動線が、
     // GitHub が code を付け直すかどうかに左右される。
     if expected_installation_id.is_none() {
@@ -739,10 +737,8 @@ async fn authorize_callback(
     // 連携済みのプロジェクトは、今のインストールに対する選択トークンしか確定できない
     // （`connect_github_repository`）。選べない候補を出さないよう、今のインストールだけに絞る。
     // それが利用者から見えなければ、この経路で連携先を替えることはできない。
-    if let Some(current) = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(payload.project_id))
-        .one(&state.db)
-        .await?
+    if let Some(current) =
+        integration::find_github_for_project(&state.db, payload.project_id).await?
     {
         installation_ids.retain(|id| *id == current.installation_id);
         if installation_ids.is_empty() {
@@ -831,9 +827,7 @@ async fn upsert_integration(
 
     // ロックすべき「現在行の installation_id」は読むまで分からないので、
     // 事前読み → ロック → 読み直しで確定し、ずれていたら取り直す。
-    let mut previous_installation_id = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(&state.db)
+    let mut previous_installation_id = integration::find_github_for_project(&state.db, project_id)
         .await?
         .map(|m| m.installation_id);
 
@@ -856,11 +850,12 @@ async fn upsert_integration(
         }
 
         // ロック待ちの間に行が変わっていたら、その installation_id のロックを取り直す。
-        let existing = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(project_id))
-            .lock_exclusive()
-            .one(&txn)
-            .await?;
+        // 1 プロジェクトに連携は 1 つなので、Forgejo と連携中なら行に触らずに断る。
+        let existing = match integration::lock_for_project(&txn, project_id).await? {
+            Some(Integration::Github(row)) => Some(row),
+            Some(Integration::Forgejo(_)) => return Err(integration_already_connected()),
+            None => None,
+        };
         if let Some(current) = existing.as_ref().map(|m| m.installation_id)
             && !lock_ids.contains(&current)
         {
@@ -898,31 +893,46 @@ async fn upsert_integration(
                     .exec(&txn)
                     .await?;
             }
-            let mut active: github_integrations::ActiveModel = model.into();
-            active.installation_id = Set(installation_id);
-            active.repo_owner = Set(repo_owner.to_owned());
-            active.repo_name = Set(repo_name.to_owned());
-            active.access_token_enc = Set(token_enc.clone());
-            active.token_expires_at = Set(access.expires_at);
-            active.update(&txn).await?;
-        } else {
-            github_integrations::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                project_id: Set(project_id),
-                installation_id: Set(installation_id),
-                repo_owner: Set(repo_owner.to_owned()),
-                repo_name: Set(repo_name.to_owned()),
-                access_token_enc: Set(token_enc.clone()),
-                token_expires_at: Set(access.expires_at),
-                created_by: Set(user_id),
-                created_at: Set(now.into()),
-            }
-            .insert(&txn)
+            integration::update_github(
+                &txn,
+                model.id,
+                installation_id,
+                repo_owner,
+                repo_name,
+                token_enc,
+                access.expires_at,
+            )
             .await?;
+        } else {
+            // 同時の接続（ほかのホストを含む）とは project_id の UNIQUE で 1 本だけが通る
+            integration::new_github(
+                project_id,
+                installation_id,
+                repo_owner,
+                repo_name,
+                token_enc,
+                access.expires_at,
+                user_id,
+                now.into(),
+            )
+            .insert(&txn)
+            .await
+            .map_err(|e| {
+                if common::db::is_postgres_unique_violation(&e) {
+                    integration_already_connected()
+                } else {
+                    e.into()
+                }
+            })?;
         }
         txn.commit().await?;
         return Ok(Ok(()));
     }
+}
+
+/// プロジェクトが別のホストと連携中（または同時の接続に負けた）
+fn integration_already_connected() -> AppError {
+    AppError::ConflictDetail("integration-already-connected".into())
 }
 
 /// そのテナントのプロジェクトのうち、本人がオーナーか入れるテナント `Admin` であるどれかが、
@@ -933,8 +943,8 @@ async fn installation_used_in_tenant(
     user_id: Uuid,
     installation_id: i64,
 ) -> Result<bool, AppError> {
-    let project_ids = github_integrations::Entity::find()
-        .filter(github_integrations::Column::InstallationId.eq(installation_id))
+    let project_ids = integration::github()
+        .filter(forge_integrations::Column::InstallationId.eq(installation_id))
         .inner_join(projects::Entity)
         .filter(projects::Column::TenantId.eq(tenant_id))
         .all(&state.db)
@@ -1113,10 +1123,7 @@ pub async fn connect_github_repository(
 
     // 別タブに残った古い選択トークンで、連携先が黙って巻き戻るのを防ぐ。
     // 連携済みなら、その installation に対するトークンでなければ受け付けない。
-    if let Some(current) = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(&state.db)
-        .await?
+    if let Some(current) = integration::find_github_for_project(&state.db, project_id).await?
         && current.installation_id != payload.installation_id
     {
         return Err(AppError::BadRequest);
@@ -1215,13 +1222,15 @@ pub async fn list_reusable_github_installations(
 
     // 候補はこのテナントの連携行だけから作る（App 全体のインストール一覧は見せない）。
     // 同じ installation を複数プロジェクトが使っていても 1 件にまとめ、最初の連携行を代表にする。
-    let rows = github_integrations::Entity::find()
-        .inner_join(projects::Entity)
-        .filter(projects::Column::TenantId.eq(tenant_id))
-        .order_by_asc(github_integrations::Column::CreatedAt)
-        .order_by_asc(github_integrations::Column::Id)
-        .all(&state.db)
-        .await?;
+    let rows = integration::github_all(
+        &state.db,
+        integration::github()
+            .inner_join(projects::Entity)
+            .filter(projects::Column::TenantId.eq(tenant_id))
+            .order_by_asc(forge_integrations::Column::CreatedAt)
+            .order_by_asc(forge_integrations::Column::Id),
+    )
+    .await?;
     // 本人がオーナーか入れるテナント Admin であるプロジェクトの行だけを候補にする
     // （オーナーは全部）。ACE だけのプロジェクト（自分の Inbox など）の行は根拠にしない。
     let trusted = tenant_trusted_project_ids(
@@ -1278,12 +1287,15 @@ pub async fn reuse_github_installation(
 
     // installation_id はリクエストで受け取らず、同じテナントの連携行から引く。
     // 信頼する範囲は callback の `installation_used_in_tenant` と同じ。
-    let source = github_integrations::Entity::find_by_id(body.source_integration_id)
-        .inner_join(projects::Entity)
-        .filter(projects::Column::TenantId.eq(tenant_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let source = integration::github_one(
+        &state.db,
+        integration::github()
+            .filter(forge_integrations::Column::Id.eq(body.source_integration_id))
+            .inner_join(projects::Entity)
+            .filter(projects::Column::TenantId.eq(tenant_id)),
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
     // 本人がオーナーでも入れるテナント Admin でもないプロジェクトの連携行は、存在しないのと
     // 同じ応答にする。
     if tenant_trusted_project_ids(&state, tenant_id, auth.user_id, vec![source.project_id])
@@ -1624,13 +1636,13 @@ pub async fn github_webhook(
     });
 
     if let Some(installation_id) = installation_id {
-        let mut query = github_integrations::Entity::find()
-            .filter(github_integrations::Column::InstallationId.eq(installation_id));
+        let mut query = integration::github()
+            .filter(forge_integrations::Column::InstallationId.eq(installation_id));
 
         if let Some((ref owner, ref name)) = repo_filter {
             query = query
-                .filter(github_integrations::Column::RepoOwner.eq(owner.as_str()))
-                .filter(github_integrations::Column::RepoName.eq(name.as_str()));
+                .filter(forge_integrations::Column::RepoOwner.eq(owner.as_str()))
+                .filter(forge_integrations::Column::RepoName.eq(name.as_str()));
         }
 
         let integrations = query.all(&state.db).await?;
@@ -1719,10 +1731,7 @@ pub async fn get_github_integration(
             Err(error) => return Err(error),
         };
 
-    let integration = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(&state.db)
-        .await?;
+    let integration = integration::find_github_for_project(&state.db, project_id).await?;
 
     Ok(Json(match integration {
         Some(row) => GithubIntegrationResponse {
@@ -1762,10 +1771,7 @@ pub async fn delete_github_integration(
     let github = state.settings.require_github_app()?;
     let access = require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
-    let integration = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(&state.db)
-        .await?;
+    let integration = integration::find_github_for_project(&state.db, project_id).await?;
 
     let Some(row) = integration else {
         return Err(AppError::NotFound);
@@ -1798,11 +1804,8 @@ pub async fn delete_github_integration(
 
         // ロック待ちの間に再連携で installation が変わっていたら、新しい ID のロックを
         // 取り直す。古い ID のロック下で新しい installation を解除してはいけない。
-        let Some(locked_row) = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(project_id))
-            .lock_exclusive()
-            .one(&txn)
-            .await?
+        let Some(Integration::Github(locked_row)) =
+            integration::lock_for_project(&txn, project_id).await?
         else {
             return Err(AppError::NotFound);
         };
@@ -1814,9 +1817,9 @@ pub async fn delete_github_integration(
 
         // ロック取得後の最新状態で共有判定する。アンインストールはアカウント単位なので、
         // 他プロジェクトが使っている間は GitHub 側を消さない。
-        let shared = github_integrations::Entity::find()
-            .filter(github_integrations::Column::InstallationId.eq(installation_id))
-            .filter(github_integrations::Column::ProjectId.ne(project_id))
+        let shared = integration::github()
+            .filter(forge_integrations::Column::InstallationId.eq(installation_id))
+            .filter(forge_integrations::Column::ProjectId.ne(project_id))
             .one(&txn)
             .await?
             .is_some();
@@ -1837,8 +1840,7 @@ pub async fn delete_github_integration(
                 })?;
         }
 
-        let active: github_integrations::ActiveModel = locked_row.into();
-        active.delete(&txn).await?;
+        integration::delete(&txn, locked_row.id).await?;
         txn.commit().await?;
         break;
     }
@@ -1913,9 +1915,7 @@ pub async fn import_github_issues(
     state.settings.require_github_app()?;
     require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
-    github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(&state.db)
+    integration::find_github_for_project(&state.db, project_id)
         .await?
         .ok_or(AppError::NotFound)?;
 

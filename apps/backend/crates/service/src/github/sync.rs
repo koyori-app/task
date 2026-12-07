@@ -15,8 +15,9 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::forge::integration::{self, GithubIntegration};
 use common::settings::GithubAppSettings;
-use entity::{github_integrations, github_issue_links, project_statuses, tasks};
+use entity::{forge_integrations, github_issue_links, project_statuses, tasks};
 
 use super::client::github_app;
 use super::issues::{self, GithubIssue, PER_PAGE};
@@ -84,10 +85,8 @@ pub async fn installation_token(
 async fn require_integration(
     db: &DatabaseConnection,
     project_id: Uuid,
-) -> Result<github_integrations::Model, anyhow::Error> {
-    github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(db)
+) -> Result<GithubIntegration, anyhow::Error> {
+    crate::forge::integration::find_github_for_project(db, project_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))
 }
@@ -126,7 +125,7 @@ async fn resolve_status<C: ConnectionTrait>(
 /// - 直前に同期した内容と同じなら、内容は触らず時刻と版だけ進める
 pub async fn apply_issue(
     db: &DatabaseConnection,
-    integration: &github_integrations::Model,
+    integration: &GithubIntegration,
     issue: &GithubIssue,
 ) -> Result<(), anyhow::Error> {
     let project_id = integration.project_id;
@@ -400,10 +399,13 @@ pub async fn push_task(
 
     // リンクを作った連携が今も現役であることを必須にする。連携解除は FK カスケードで
     // リンクごと消えるが、解除〜再連携の隙間に走るジョブが別リポジトリを触らないための守り。
-    let Some(integration) = github_integrations::Entity::find_by_id(link.integration_id)
-        .filter(github_integrations::Column::ProjectId.eq(link.project_id))
-        .one(db)
-        .await?
+    let Some(integration) = integration::github_one(
+        db,
+        integration::github()
+            .filter(forge_integrations::Column::Id.eq(link.integration_id))
+            .filter(forge_integrations::Column::ProjectId.eq(link.project_id)),
+    )
+    .await?
     else {
         tracing::warn!(%task_id, "github issue link outlived its integration; skipping push");
         return Ok(());

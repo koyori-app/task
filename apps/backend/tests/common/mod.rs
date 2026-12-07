@@ -17,7 +17,7 @@ use axum::{
 use axum_session::{SameSite, SessionConfig, SessionLayer, SessionMode, SessionStore};
 use axum_session_redispool::SessionRedisPool;
 use entity::{
-    github_integrations, oauth_connections, passkeys, personal_tokens, projects,
+    forge_integrations, oauth_connections, passkeys, personal_tokens, projects,
     scopes::{Scope, ScopeList},
     tenant_members, tenants, users,
 };
@@ -1845,17 +1845,17 @@ impl TestApp {
             .exec(&self.state.db)
             .await;
 
-        let integrations = github_integrations::Entity::find()
-            .filter(github_integrations::Column::CreatedBy.eq(user_id))
+        let integrations = forge_integrations::Entity::find()
+            .filter(forge_integrations::Column::CreatedBy.eq(user_id))
             .all(&self.state.db)
             .await
-            .expect("list github integrations for cleanup");
+            .expect("list forge integrations for cleanup");
         for row in integrations {
-            let active: github_integrations::ActiveModel = row.into();
+            let active: forge_integrations::ActiveModel = row.into();
             active
                 .delete(&self.state.db)
                 .await
-                .expect("cleanup github integration");
+                .expect("cleanup forge integration");
         }
 
         let owned_tenants = tenants::Entity::find()
@@ -2258,4 +2258,60 @@ pub fn watchdog(waiting_for: &'static str, limit: std::time::Duration) -> Watchd
         }
     });
     Watchdog(tx)
+}
+
+/// GitHub の連携行を DB へ直に入れる。トークンの列はジョブが毎回取り直すので中身は使われない
+pub async fn insert_github_integration(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    installation_id: i64,
+    repo_owner: &str,
+    repo_name: &str,
+    created_by: Uuid,
+) -> forge_integrations::Model {
+    let now = chrono::Utc::now().into();
+    service::forge::integration::new_github(
+        project_id,
+        installation_id,
+        repo_owner,
+        repo_name,
+        "unused".into(),
+        now,
+        created_by,
+        now,
+    )
+    .insert(db)
+    .await
+    .expect("insert github integration")
+}
+
+/// Forgejo の連携行を DB へ直に入れる
+pub async fn insert_forgejo_integration(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    created_by: Uuid,
+) -> forge_integrations::Model {
+    forge_integrations::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id),
+        host: Set("forgejo".into()),
+        host_url: Set(host_url.into()),
+        installation_id: Set(None),
+        repo_owner: Set(repo_owner.into()),
+        repo_name: Set(repo_name.into()),
+        access_token_enc: Set(None),
+        token_expires_at: Set(None),
+        repo_id: Set(Some(repo_id)),
+        webhook_id: Set(Some(repo_id + 1)),
+        webhook_secret_enc: Set(Some("unused".into())),
+        created_by: Set(created_by),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await
+    .expect("insert forgejo integration")
 }

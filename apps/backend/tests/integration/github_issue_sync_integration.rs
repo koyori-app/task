@@ -4,7 +4,7 @@ use backend::utils::github::sync::{
     apply_issue_event, import_project, mark_pending_push, push_task,
 };
 use entity::{
-    github_integrations, github_issue_links, project_statuses, task_activities, task_assignees,
+    forge_integrations, github_issue_links, project_statuses, task_activities, task_assignees,
     tasks,
 };
 use sea_orm::{
@@ -166,22 +166,16 @@ async fn insert_integration(
     app: &TestApp,
     project_id: Uuid,
     created_by: Uuid,
-) -> github_integrations::Model {
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        installation_id: Set(unique_installation_id()),
-        repo_owner: Set(REPO_OWNER.into()),
-        repo_name: Set(REPO_NAME.into()),
-        // ジョブ側はトークンを毎回取り直すため、この列の中身は同期に使われない。
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(created_by),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+) -> forge_integrations::Model {
+    crate::common::insert_github_integration(
+        &app.state.db,
+        project_id,
+        unique_installation_id(),
+        REPO_OWNER,
+        REPO_NAME,
+        created_by,
+    )
     .await
-    .expect("insert integration")
 }
 
 async fn project_tasks(app: &TestApp, project_id: Uuid) -> Vec<tasks::Model> {
@@ -953,7 +947,7 @@ async fn github_issue_sync_suite() {
         .expect("import");
         let task = project_tasks(&app, tp.project_id).await.remove(0);
 
-        github_integrations::Entity::delete_by_id(integration.id)
+        forge_integrations::Entity::delete_by_id(integration.id)
             .exec(&app.state.db)
             .await
             .expect("delete integration");
@@ -1136,7 +1130,7 @@ async fn github_issue_sync_suite() {
         assert!(synced_at(&issue) > applied_at, "書き戻しで最終同期が進む");
 
         // 連携を解除するとリンクごと消え、取り込んでいないタスクと同じく null
-        github_integrations::Entity::delete_by_id(integration.id)
+        forge_integrations::Entity::delete_by_id(integration.id)
             .exec(&app.state.db)
             .await
             .expect("delete integration");

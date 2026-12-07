@@ -7,8 +7,8 @@ use entity::project_members::ProjectRole;
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::scopes::Scope;
 use entity::{
-    forge_pull_requests, github_integrations, project_members, projects, review_findings, reviews,
-    tenant_members, tenants,
+    forge_pull_requests, project_members, projects, review_findings, reviews, tenant_members,
+    tenants,
 };
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
@@ -308,20 +308,15 @@ async fn cross_tenant_reviews_filters_current_repository_and_pages_aggregates() 
         .insert_pat(user.id, tp.tenant_id, vec![Scope::ReadReview], None)
         .await;
     let db = &app.state.db;
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(tp.project_id),
-        installation_id: Set(crate::common::unique_installation_id()),
-        repo_owner: Set("acme".into()),
-        repo_name: Set("current".into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(Utc::now().into()),
-        created_by: Set(user.id),
-        created_at: Set(Utc::now().into()),
-    }
-    .insert(db)
-    .await
-    .unwrap();
+    crate::common::insert_github_integration(
+        db,
+        tp.project_id,
+        crate::common::unique_installation_id(),
+        "acme",
+        "current",
+        user.id,
+    )
+    .await;
 
     let now = Utc::now();
     let mut rounds = Vec::new();

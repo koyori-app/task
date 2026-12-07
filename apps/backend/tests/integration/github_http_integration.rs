@@ -7,7 +7,7 @@ use backend::utils::github::install_state::{
 };
 use entity::project_members::{self, ProjectRole};
 use entity::tenant_members::{self, TenantRole};
-use entity::{github_integrations, projects, scopes::Scope, tenants};
+use entity::{forge_integrations, projects, scopes::Scope, tenants};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, TransactionTrait,
 };
@@ -508,10 +508,8 @@ async fn connect(
 async fn find_integration(
     app: &TestApp,
     tp: &TestTenantProject,
-) -> Option<github_integrations::Model> {
-    github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-        .one(&app.state.db)
+) -> Option<service::forge::integration::GithubIntegration> {
+    service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
         .await
         .expect("query integration")
 }
@@ -547,21 +545,16 @@ async fn insert_integration(
     user_id: Uuid,
     installation_id: i64,
     repo_name: &str,
-) -> github_integrations::Model {
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(tp.project_id),
-        installation_id: Set(installation_id),
-        repo_owner: Set("acme".into()),
-        repo_name: Set(repo_name.into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(user_id),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+) -> forge_integrations::Model {
+    crate::common::insert_github_integration(
+        &app.state.db,
+        tp.project_id,
+        installation_id,
+        "acme",
+        repo_name,
+        user_id,
+    )
     .await
-    .expect("insert github integration")
 }
 
 /// この installation のトークン発行だけ、指定の応答に差し替える（既定のモックより優先）。
@@ -1406,12 +1399,11 @@ async fn github_http_integration_suite() {
             "redirect still uses non-existent uuid route: {location}"
         );
 
-        let row = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration")
-            .expect("integration row");
+        let row =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration")
+                .expect("integration row");
         assert_eq!(row.installation_id, installation_id);
         assert_eq!(row.repo_owner, "acme");
         assert_eq!(row.repo_name, "backend");
@@ -1477,9 +1469,7 @@ async fn github_http_integration_suite() {
             "unexpected redirect location: {location}"
         );
         assert!(
-            github_integrations::Entity::find()
-                .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-                .one(&app.state.db)
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
                 .await
                 .expect("query integration")
                 .is_none()
@@ -1516,11 +1506,10 @@ async fn github_http_integration_suite() {
         let delete = app.delete_with_session(&integration_path(&tp)).await;
         assert_eq!(delete.status(), StatusCode::NO_CONTENT);
 
-        let remaining = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration");
+        let remaining =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration");
         assert!(remaining.is_none());
 
         let reacquired =
@@ -1590,11 +1579,10 @@ async fn github_http_integration_suite() {
         let select_token = select_token_from_location(&location);
 
         // 選択が済むまで連携レコードは作らない
-        let pending = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration");
+        let pending =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration");
         assert!(pending.is_none(), "integration must wait for selection");
 
         // 一覧が取れる（トークンは消費されない）
@@ -1688,12 +1676,11 @@ async fn github_http_integration_suite() {
             .await;
         assert_eq!(connect.status(), StatusCode::NO_CONTENT);
 
-        let row = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration")
-            .expect("integration row");
+        let row =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration")
+                .expect("integration row");
         assert_eq!(row.installation_id, installation_id);
         assert_eq!(row.repo_owner, "acme");
         assert_eq!(row.repo_name, "repo-7");
@@ -1721,8 +1708,8 @@ async fn github_http_integration_suite() {
             )
             .await;
         assert_eq!(reconnect.status(), StatusCode::NO_CONTENT);
-        let rows = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
+        let rows = forge_integrations::Entity::find()
+            .filter(forge_integrations::Column::ProjectId.eq(tp.project_id))
             .all(&app.state.db)
             .await
             .expect("query integrations");
@@ -1756,12 +1743,11 @@ async fn github_http_integration_suite() {
             )
             .await;
         assert_eq!(foreign.status(), StatusCode::BAD_REQUEST);
-        let unchanged = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration")
-            .expect("integration row");
+        let unchanged =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration")
+                .expect("integration row");
         assert_eq!(unchanged.repo_name, "repo-9");
 
         // 確定後のトークンは使い捨て
@@ -1810,11 +1796,10 @@ async fn github_http_integration_suite() {
         );
         assert!(!location.contains("github_select="));
 
-        let row = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration");
+        let row =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration");
         assert!(row.is_none());
 
         app.cleanup_user(user.id).await;
@@ -2080,8 +2065,8 @@ async fn github_http_integration_suite() {
         assert_eq!(delete_first.status(), StatusCode::NO_CONTENT);
         assert_eq!(delete_second.status(), StatusCode::NO_CONTENT);
 
-        let remaining = github_integrations::Entity::find()
-            .filter(github_integrations::Column::InstallationId.eq(installation_id))
+        let remaining = forge_integrations::Entity::find()
+            .filter(forge_integrations::Column::InstallationId.eq(installation_id))
             .all(&app.state.db)
             .await
             .expect("query integrations after concurrent disconnect");
@@ -2185,9 +2170,7 @@ async fn github_http_integration_suite() {
 
         // どの経路でも連携レコードは作られない
         assert!(
-            github_integrations::Entity::find()
-                .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-                .one(&app.state.db)
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
                 .await
                 .expect("query integration")
                 .is_none()
@@ -2203,12 +2186,11 @@ async fn github_http_integration_suite() {
             !ok_location.contains("github_error="),
             "owner callback must not be rejected: {ok_location}"
         );
-        let row = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration")
-            .expect("integration row");
+        let row =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration")
+                .expect("integration row");
         assert_eq!(row.repo_name, "backend");
 
         app.cleanup_user(user.id).await;
@@ -2280,12 +2262,11 @@ async fn github_http_integration_suite() {
             1,
             "トークンを取れなかった側は弾く: {racing_statuses:?}"
         );
-        let racing_row = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration")
-            .expect("integration row");
+        let racing_row =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration")
+                .expect("integration row");
         let winner = if racing_statuses[0] == StatusCode::NO_CONTENT {
             "repo-1"
         } else {
@@ -2494,12 +2475,11 @@ async fn github_http_integration_suite() {
             let second_connect = connect_fut.await;
             assert_eq!(second_connect.status(), StatusCode::NO_CONTENT);
         }
-        let row = github_integrations::Entity::find()
-            .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
-            .one(&app.state.db)
-            .await
-            .expect("query integration")
-            .expect("integration row survives the lock contention");
+        let row =
+            service::forge::integration::find_github_for_project(&app.state.db, tp.project_id)
+                .await
+                .expect("query integration")
+                .expect("integration row survives the lock contention");
         assert_eq!(row.installation_id, installation_id);
         assert_eq!(row.repo_name, "repo-2");
 
@@ -2799,7 +2779,7 @@ async fn github_http_integration_suite() {
                 None,
             )
             .await;
-            github_integrations::Entity::delete_by_id(last_row.id)
+            forge_integrations::Entity::delete_by_id(last_row.id)
                 .exec(&blocker)
                 .await
                 .expect("delete last integration");
