@@ -5,6 +5,7 @@
 //! GitHub のイベントが入る。この表はここの関数からだけ引き、GitHub の経路は必ず
 //! `host = 'github'` で絞る。
 
+use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect,
     Select, prelude::DateTimeWithTimeZone, prelude::Uuid,
@@ -305,7 +306,7 @@ pub async fn update_github<C: ConnectionTrait>(
         .rows_affected)
 }
 
-fn into_forgejo(model: forge_integrations::Model) -> Result<ForgejoIntegration, DbErr> {
+pub fn into_forgejo(model: forge_integrations::Model) -> Result<ForgejoIntegration, DbErr> {
     match Integration::try_from(model)? {
         Integration::Forgejo(row) => Ok(row),
         Integration::Github(row) => Err(DbErr::Custom(format!(
@@ -318,6 +319,24 @@ fn into_forgejo(model: forge_integrations::Model) -> Result<ForgejoIntegration, 
 /// Forgejo の行だけを引く問い合わせ
 fn forgejo() -> Select<forge_integrations::Entity> {
     forge_integrations::Entity::find().filter(forge_integrations::Column::Host.eq(FORGEJO_HOST))
+}
+
+/// コードの抜粋の候補を引く問い合わせ。ホストの `owner/name` を大文字小文字を区別せずに比べる
+/// （GitHub も Forgejo も区別しない）。利用者での絞り込みと件数の上限は呼び出し側が足す
+pub fn by_repo_ci(
+    host: &str,
+    host_url: &str,
+    owner: &str,
+    name: &str,
+) -> Select<forge_integrations::Entity> {
+    let lower = |column: forge_integrations::Column| {
+        Expr::expr(Func::lower(Expr::col((forge_integrations::Entity, column))))
+    };
+    forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::Host.eq(host))
+        .filter(forge_integrations::Column::HostUrl.eq(host_url))
+        .filter(lower(forge_integrations::Column::RepoOwner).eq(owner.to_lowercase()))
+        .filter(lower(forge_integrations::Column::RepoName).eq(name.to_lowercase()))
 }
 
 /// プロジェクトの Forgejo の連携行。GitHub と連携しているプロジェクトは `None`（未連携と同じ）

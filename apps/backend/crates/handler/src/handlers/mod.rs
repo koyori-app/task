@@ -19,6 +19,7 @@ pub mod favicons;
 pub mod forge;
 pub mod forge_merge_effects;
 pub mod forgejo;
+pub mod forgejo_snippets;
 pub mod github;
 pub mod github_snippets;
 pub mod labels;
