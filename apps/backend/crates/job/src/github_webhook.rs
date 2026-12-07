@@ -235,6 +235,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                 repo,
                 *number,
                 &event,
+                generation,
             )
             .await?
         } else {

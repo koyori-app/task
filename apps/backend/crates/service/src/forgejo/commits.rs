@@ -43,7 +43,8 @@ pub struct PushCommitsPage {
 /// Forgejo が切り詰めたら `host_limit_reached` で返す（`after` の履歴を `before` まで辿る代替はしない。
 /// マージを含む履歴では push 前のコミットが混ざる）。`before` が消えている（force push）と
 /// `compare` は `404` で、取り直せないので `Ok(None)`。`before` が無い（ブランチを作った push）
-/// ときは `after` から履歴を 1 ページずつ辿る。
+/// ときは `after` から履歴の 1 ページ目（直近 `PAGE_LIMIT` 件）だけを読む。続きを辿ると、ブランチを
+/// 作るたびに連携前の履歴まで根元まで読むことになるため。
 pub async fn fetch_push_commits_page(
     client: &ForgejoClient,
     repo: &ForgeRepo,
@@ -71,9 +72,9 @@ pub async fn fetch_push_commits_page(
                 .list_commits(&target, after, page, PAGE_LIMIT)
                 .await?;
             Ok(Some(PushCommitsPage {
-                next_page: (fetched.has_next && !fetched.items.is_empty()).then_some(page + 1),
+                next_page: None,
                 commits: fetched.items.into_iter().map(forge_commit).collect(),
-                host_limit_reached: false,
+                host_limit_reached: fetched.has_next,
                 missing: 0,
             }))
         }

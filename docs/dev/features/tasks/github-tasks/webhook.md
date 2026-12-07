@@ -62,7 +62,7 @@ Forgejo の PR の action のうち処理するのは `opened` / `synchronized` 
 - 取り直せなければジョブを成功させず再試行する。配信 ID は受信時点で記録済みで、成功にすると欠けたコミットは二度と処理されない
 - 続きの投入は `backfill:{配信 ID}:{連携 ID}:{プロジェクト ID}:{after}:{ページ}` を鍵として受信記録（`forge_webhook_deliveries`）へ入れ、取れたときだけ行う。鍵の INSERT とジョブ投入は受信時と同じく 1 トランザクションで確定する
 
-Forgejo の push は総件数 `total_commits` を持つので、`commits` の件数がそれより少なければ切り詰めとみなす。取り直しは Bot のトークンで行う（`service::forgejo::commits`）。既存ブランチへの push は `compare/{before}...{after}` を 1 回引いて返ったコミットを全部使い、ブランチを作った push は `after` から履歴を 50 件ずつ辿る。compare の結果も Forgejo 側で切り詰められていれば、取りこぼした件数を警告のログに残す。force push で `before` のコミットが消えていると compare は `404` を返す。このときは取り直さずにジョブを成功させ、届いた分のコミットだけを処理する。
+Forgejo の push は総件数 `total_commits` を持つので、`commits` の件数がそれより少なければ切り詰めとみなす。取り直しは Bot のトークンで行う（`service::forgejo::commits`）。既存ブランチへの push は `compare/{before}...{after}` を 1 回引いて返ったコミットを全部使い、ブランチを作った push は `after` から履歴の直近 50 件（1 ページ）だけを読む。続きを辿ると、ブランチを作るたびに連携より前の履歴まで根元まで読むことになるためである。compare の結果も Forgejo 側で切り詰められていれば、取りこぼした件数を警告のログに残す。force push で `before` のコミットが消えていると compare は `404` を返す。このときは取り直さずにジョブを成功させ、届いた分のコミットだけを処理する。
 
 ### 登録
 

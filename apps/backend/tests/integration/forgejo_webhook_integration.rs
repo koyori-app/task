@@ -20,6 +20,7 @@ use sea_orm::{
 };
 use serde_json::{Value, json};
 use service::forge::events::ForgeRepo;
+use service::forge::merge_effects::apply_merge_effects;
 use service::forge::pull_requests::{PullRequestSnapshot, apply_pull_request};
 use sha2::Sha256;
 use uuid::Uuid;
@@ -512,7 +513,7 @@ async fn jobs_of_a_replaced_generation_write_nothing() {
         fx.tp.project_id,
         &repo,
         5,
-        snapshot,
+        snapshot.clone(),
         true,
         Some(fx.row.id),
         || async { Err(anyhow::anyhow!("取り直さない")) },
@@ -528,6 +529,51 @@ async fn jobs_of_a_replaced_generation_write_nothing() {
     assert_eq!(jobs[0].integration_id, current.id);
     fx.run_jobs().await;
     assert_eq!(fx.commit_links().await, 1);
+
+    // マージ副作用も書き込みの transaction で世代を押さえる（PR 行は今の世代で作っておく）
+    assert!(
+        apply_pull_request(
+            &fx.app.state.db,
+            fx.tp.project_id,
+            &repo,
+            5,
+            snapshot.clone(),
+            false,
+            Some(current.id),
+            || async { Err(anyhow::anyhow!("取り直さない")) },
+        )
+        .await
+        .expect("apply current")
+    );
+    let merged = PullRequestSnapshot {
+        state: "merged".into(),
+        merged_at: Some(chrono::Utc::now()),
+        ..snapshot
+    };
+    let stale = apply_merge_effects(
+        &fx.app.state.db,
+        fx.tp.project_id,
+        &repo,
+        5,
+        &merged,
+        Some(fx.row.id),
+    )
+    .await
+    .expect("stale merge effects");
+    assert!(stale.is_none());
+    assert_ne!(fx.task_status().await, fx.done);
+    let effects = apply_merge_effects(
+        &fx.app.state.db,
+        fx.tp.project_id,
+        &repo,
+        5,
+        &merged,
+        Some(current.id),
+    )
+    .await
+    .expect("merge effects");
+    assert!(effects.is_some());
+    assert_eq!(fx.task_status().await, fx.done);
 }
 
 #[tokio::test]
@@ -569,6 +615,38 @@ async fn a_truncated_push_is_backfilled_with_compare() {
         .await;
     fx.run_jobs().await;
     assert_eq!(fx.commit_links().await, 2);
+
+    // ブランチを作った push（before がゼロ SHA）は履歴の 1 ページ目だけ読み、続きのジョブを積まない
+    let commits_path = fx.mock.api(&format!("/repos/{OWNER}/{NAME}/commits"));
+    Mock::given(method("GET"))
+        .and(path(commits_path.clone()))
+        .and(header("authorization", bot_auth().as_str()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-total-count", "500")
+                .set_body_json(json!([api_commit(
+                    &fx.mock,
+                    &sha(7),
+                    &format!("fix {}-1", fx.key)
+                )])),
+        )
+        .mount(&fx.mock.server)
+        .await;
+    let created = fx.push(&"0".repeat(40), &[(&sha(6), "chore")], 60);
+    assert_eq!(fx.post("push", &created, Some(SECRET)).await, 200);
+    let jobs = queued_jobs(&fx.app, fx.tp.project_id).await;
+    fx.clear_jobs().await;
+    for job in jobs {
+        job::github_webhook::process(job, Data::new(job_state(&fx.app)))
+            .await
+            .expect("process job");
+    }
+    assert_eq!(fx.commit_links().await, 3);
+    assert_eq!(fx.mock.requests("GET", &commits_path).await.len(), 1);
+    assert!(
+        queued_jobs(&fx.app, fx.tp.project_id).await.is_empty(),
+        "続きのページを積まない"
+    );
 }
 
 #[tokio::test]
