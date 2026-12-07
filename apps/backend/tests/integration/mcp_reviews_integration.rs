@@ -481,6 +481,149 @@ async fn blank_repo_is_read_as_omitted() {
     );
 }
 
+/// GitHub から同じ `owner/name` の Forgejo のリポジトリへ移したプロジェクトで、同番 PR の
+/// ラウンドが混ざらない。`repo` だけなら現在の連携先、`host` / `host_url` で旧いホストを読める。
+/// 連携を外して候補のホストが 2 つ残ると、`repo` だけでは決めずに 409 を返す
+#[tokio::test]
+async fn moving_the_host_keeps_rounds_of_the_same_repository_apart() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    const FORGEJO: &str = "https://code.example.org";
+
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let db = &app.state.db;
+    let unlink = || {
+        entity::forge_integrations::Entity::delete_many()
+            .filter(entity::forge_integrations::Column::ProjectId.eq(fx.tp.project_id))
+            .exec(db)
+    };
+
+    link_repo(&app, &fx, "org", "app").await;
+    submit(
+        &app,
+        &token,
+        &fx,
+        10,
+        json!([finding("high", "GitHub の指摘")]),
+    )
+    .await
+    .json();
+    submit(
+        &app,
+        &token,
+        &fx,
+        10,
+        json!([finding("low", "GitHub の R2")]),
+    )
+    .await
+    .json();
+
+    unlink().await.expect("unlink github");
+    crate::common::insert_forgejo_integration(
+        db,
+        fx.tp.project_id,
+        FORGEJO,
+        "org",
+        "app",
+        77,
+        fx.user.id,
+    )
+    .await;
+    let created = submit(
+        &app,
+        &token,
+        &fx,
+        10,
+        json!([finding("medium", "Forgejo の指摘")]),
+    )
+    .await
+    .json();
+    assert_eq!(
+        created["round"], 1,
+        "Forgejo の PR #10 は GitHub の R2 の続きにならない: {created}"
+    );
+
+    let titles = |rows: Vec<Value>| -> Vec<String> {
+        let mut titles: Vec<String> = rows
+            .iter()
+            .map(|row| row["title"].as_str().unwrap().to_owned())
+            .collect();
+        titles.sort();
+        titles
+    };
+    let read = |extra: Value| {
+        let mut arguments = json!({ "project": fx.project_key, "pr": 10, "repo": "org/app" });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        findings(&app, &token, arguments)
+    };
+
+    // repo だけ・省略は現在の連携先（Forgejo）
+    assert_eq!(titles(read(json!({})).await), ["Forgejo の指摘"]);
+    assert_eq!(
+        titles(findings(&app, &token, json!({ "project": fx.project_key, "pr": 10 })).await),
+        ["Forgejo の指摘"]
+    );
+    // ホストを渡せば旧いホストを読める
+    assert_eq!(
+        titles(read(json!({ "host": "github" })).await),
+        ["GitHub の R2", "GitHub の指摘"]
+    );
+    assert_eq!(
+        titles(read(json!({ "host": "forgejo", "host_url": FORGEJO })).await),
+        ["Forgejo の指摘"]
+    );
+    let summary = call(
+        &app,
+        &token,
+        "get_review_summary",
+        json!({ "project": fx.project_key, "pr": 10, "repo": "org/app", "host": "github" }),
+    )
+    .await
+    .json();
+    assert_eq!(summary["rounds"], 2, "{summary}");
+    let listed = call(
+        &app,
+        &token,
+        "list_review_rounds",
+        json!({ "project": fx.project_key, "pr": 10, "repo": "org/app", "host": "github", "host_url": "https://github.com" }),
+    )
+    .await
+    .json();
+    assert_eq!(listed.as_array().expect("rounds").len(), 2, "{listed}");
+
+    // 連携を外すと候補が 2 つ残る。repo だけでは決めない（対照: ホストを渡せば読める）
+    unlink().await.expect("unlink forgejo");
+    let outcome = call(
+        &app,
+        &token,
+        "list_review_findings",
+        json!({ "project": fx.project_key, "pr": 10, "repo": "org/app" }),
+    )
+    .await;
+    assert_eq!(outcome.error(), "409 ambiguous-pull-request-host");
+    assert_eq!(
+        titles(read(json!({ "host": "forgejo" })).await),
+        ["Forgejo の指摘"]
+    );
+
+    // ホストだけを渡しても、現在の連携先へ黙って落とさない
+    let outcome = call(
+        &app,
+        &token,
+        "list_review_findings",
+        json!({ "project": fx.project_key, "pr": 10, "host": "github" }),
+    )
+    .await;
+    assert_eq!(
+        outcome.error(),
+        "400 host / host_url は repo と一緒に指定してください"
+    );
+}
+
 #[tokio::test]
 async fn review_tools_follow_the_review_scopes() {
     let mut app = TestApp::new().await;

@@ -36,6 +36,11 @@ pub struct PrQuery {
     /// 連携を差し替える前のラウンドや、連携を張る前に溜めたラウンド（空文字で指定）を
     /// 読むために使う。無いと「履歴として残る」と言いながら読む手段が無い（仕様 §5）。
     pub repo: Option<String>,
+    /// 見るホスト（`github` / `forgejo`）。`repo` と一緒に使う。省略すると現在の連携先、
+    /// 無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）
+    pub host: Option<String>,
+    /// 見るホストの URL（`https://github.com` など）。`repo` と一緒に使う
+    pub host_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Validate, IntoParams)]
@@ -46,6 +51,10 @@ pub struct FindingListQuery {
     pub pr: i32,
     /// 見るリポジトリ（`owner/name`）。既定は現在の連携先（`PrQuery::repo` と同じ）
     pub repo: Option<String>,
+    /// 見るホスト（`PrQuery::host` と同じ）
+    pub host: Option<String>,
+    /// 見るホストの URL（`PrQuery::host_url` と同じ）
+    pub host_url: Option<String>,
     /// 状態での絞り込み（カンマ区切り。例: `open,fixed`）
     pub state: Option<String>,
     /// 重大度での絞り込み（カンマ区切り。例: `high,medium`）
@@ -56,12 +65,24 @@ pub struct FindingListQuery {
 ///
 /// 指定は `owner/name`。空文字は「連携が無かった頃のラウンド」を指す。
 /// 形式が違えば 400（黙って現在の連携先へ落とすと、読めていないことに気づけない）。
+/// ホストは `host` / `host_url` で指定でき、省略すると
+/// [`service::reviews::resolve_historical_repo_scope`] の規則で決まる。
 async fn resolve_repo_scope(
     state: &AppState,
     project_id: Uuid,
+    pr_number: i32,
     repo: Option<&str>,
+    host: Option<&str>,
+    host_url: Option<&str>,
 ) -> Result<service::reviews::RepoRef, AppError> {
+    let host_given = host.is_some_and(|v| !v.is_empty()) || host_url.is_some_and(|v| !v.is_empty());
     let Some(raw) = repo else {
+        // ホストだけを指定されても、現在の連携先へ黙って落とさない
+        if host_given {
+            return Err(AppError::BadRequestDetail(
+                "host / host_url は repo と一緒に指定してください".into(),
+            ));
+        }
         return Ok(service::reviews::current_repo(&state.db, project_id).await?);
     };
     if raw.is_empty() {
@@ -77,12 +98,10 @@ async fn resolve_repo_scope(
             "repo は owner/name の形で指定してください（受け取った値: {raw}）"
         )));
     }
-    Ok(service::reviews::RepoRef {
-        // 過去の連携の行は残っていないことがあるので、控えの文字列だけで絞る
-        integration_id: None,
-        owner: owner.to_string(),
-        name: name.to_string(),
-    })
+    Ok(service::reviews::resolve_historical_repo_scope(
+        &state.db, project_id, pr_number, owner, name, host, host_url,
+    )
+    .await?)
 }
 
 /// カンマ区切りのクエリを列挙値へ。未知の値が混ざっていたら 400 にする
@@ -300,6 +319,8 @@ pub async fn create_review(
         carried_from_review_id: Set(None),
         carried_by: Set(None),
         created_at: Set(now.into()),
+        host: Set(repo.host.clone()),
+        host_url: Set(repo.host_url.clone()),
     }
     .insert(&txn)
     .await?;
@@ -365,6 +386,8 @@ pub async fn create_review(
         project_id,
         // 鍵の単位はラウンドが見たリポジトリ（連携を差し替えても混ざらない）。
         // ジョブも同じ値を持って走り、実行時に連携が差し替わっていたら降りる
+        &review.host,
+        &review.host_url,
         &review.repo_owner,
         &review.repo_name,
         review.pr_number,
@@ -429,7 +452,15 @@ pub async fn carry_over_review(
 ) -> Result<(StatusCode, Json<CarryOverReviewResponse>), AppError> {
     ensure_write_access(&state, &auth, tenant_id, project_id).await?;
 
-    let from_repo = resolve_repo_scope(&state, project_id, payload.from_repo.as_deref()).await?;
+    let from_repo = resolve_repo_scope(
+        &state,
+        project_id,
+        payload.from_pr_number,
+        payload.from_repo.as_deref(),
+        payload.from_host.as_deref(),
+        payload.from_host_url.as_deref(),
+    )
+    .await?;
 
     let txn = state.db.begin().await?;
     // 引き継ぎ先は常に現在の連携先（起票と同じ）
@@ -465,6 +496,8 @@ pub async fn carry_over_review(
         &state.review_summary_storage,
         &state.redis_client,
         project_id,
+        &to_repo.host,
+        &to_repo.host_url,
         &to_repo.owner,
         &to_repo.name,
         payload.to_pr_number,
@@ -547,11 +580,18 @@ pub async fn list_reviews(
 
     // 一覧が見るのは既定で現在の連携先のラウンドだけ。連携を差し替えた後に旧リポジトリの
     // 同番 PR のラウンドが混ざらないようにする（仕様 §3。`repo` で明示もできる）
-    let repo = resolve_repo_scope(&state, project_id, query.repo.as_deref()).await?;
+    let repo = resolve_repo_scope(
+        &state,
+        project_id,
+        query.pr,
+        query.repo.as_deref(),
+        query.host.as_deref(),
+        query.host_url.as_deref(),
+    )
+    .await?;
     let rounds = reviews::Entity::find()
         .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
+        .filter(repo.condition())
         .filter(reviews::Column::PrNumber.eq(query.pr))
         .order_by_desc(reviews::Column::Round)
         .all(&state.db)
@@ -609,7 +649,15 @@ pub async fn get_review_summary(
 ) -> Result<Json<ReviewSummaryResponse>, AppError> {
     ensure_read_access(&state, &auth, tenant_id, project_id).await?;
 
-    let repo = resolve_repo_scope(&state, project_id, query.repo.as_deref()).await?;
+    let repo = resolve_repo_scope(
+        &state,
+        project_id,
+        query.pr,
+        query.repo.as_deref(),
+        query.host.as_deref(),
+        query.host_url.as_deref(),
+    )
+    .await?;
     let counts =
         service::reviews::severity_state_counts(&state.db, project_id, &repo, query.pr).await?;
     let blocking = service::reviews::blocking_count(&counts);
@@ -896,11 +944,18 @@ pub async fn list_review_findings(
     let states = parse_csv::<FindingState>("state", query.state.as_deref())?;
     let severities = parse_csv::<FindingSeverity>("severity", query.severity.as_deref())?;
 
-    let repo = resolve_repo_scope(&state, project_id, query.repo.as_deref()).await?;
+    let repo = resolve_repo_scope(
+        &state,
+        project_id,
+        query.pr,
+        query.repo.as_deref(),
+        query.host.as_deref(),
+        query.host_url.as_deref(),
+    )
+    .await?;
     let rounds = reviews::Entity::find()
         .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
+        .filter(repo.condition())
         .filter(reviews::Column::PrNumber.eq(query.pr))
         .order_by_asc(reviews::Column::Round)
         .all(&state.db)
@@ -1044,6 +1099,8 @@ pub async fn update_review_finding_state(
         project_id,
         // 鍵の単位はラウンドが見たリポジトリ（連携を差し替えても混ざらない）。
         // ジョブも同じ値を持って走り、実行時に連携が差し替わっていたら降りる
+        &review.host,
+        &review.host_url,
         &review.repo_owner,
         &review.repo_name,
         review.pr_number,
@@ -1126,6 +1183,8 @@ pub async fn update_review_finding_content(
             &state.review_summary_storage,
             &state.redis_client,
             project_id,
+            &review.host,
+            &review.host_url,
             &review.repo_owner,
             &review.repo_name,
             review.pr_number,

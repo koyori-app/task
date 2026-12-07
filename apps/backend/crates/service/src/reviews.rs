@@ -64,6 +64,9 @@ pub enum ReviewError {
     /// 引き継げる指摘が無い（解決済みか、引き継ぎ済み）。
     #[error("pull request #{from_pr} has no findings to carry over to #{to_pr}")]
     NothingToCarryOver { from_pr: i32, to_pr: i32 },
+    /// `repo` だけの指定で、過去のラウンドに同じ `owner/name` のホストが複数ある。
+    #[error("the repository matches review rounds on more than one host")]
+    AmbiguousPullRequestHost,
     #[error(transparent)]
     Db(#[from] sea_orm::DbErr),
 }
@@ -110,6 +113,9 @@ impl From<ReviewError> for common::error::AppError {
             ReviewError::NothingToCarryOver { from_pr, to_pr } => Self::ConflictDetail(format!(
                 "PR #{from_pr} に引き継げる指摘がありません（未解決（open / fixing / fixed）で、PR #{to_pr} へまだ引き継いでいないものが対象です）"
             )),
+            ReviewError::AmbiguousPullRequestHost => {
+                Self::ConflictDetail("ambiguous-pull-request-host".into())
+            }
             ReviewError::Db(err) => err.into(),
         }
     }
@@ -123,24 +129,31 @@ impl From<ReviewError> for common::error::AppError {
 ///
 /// 連携が無いプロジェクトでは空。`NULL` ではなく空文字にするのは、`UNIQUE` が
 /// NULL 同士を別物として扱い、採番の防波堤にならないため。
+///
+/// GitHub と Forgejo で同じ `owner/name` を持てるので、ホスト（`host` / `host_url`）も
+/// キーに含める。未連携は両方とも空。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRef {
     pub integration_id: Option<Uuid>,
+    pub host: String,
+    pub host_url: String,
     pub owner: String,
     pub name: String,
 }
 
 impl RepoRef {
-    /// GitHub 連携の無いプロジェクトのラウンド。
+    /// 連携の無いプロジェクトのラウンド。
     pub fn unlinked() -> Self {
         Self {
             integration_id: None,
+            host: String::new(),
+            host_url: String::new(),
             owner: String::new(),
             name: String::new(),
         }
     }
 
-    /// GitHub へ投稿する先を持つか。
+    /// ホストへ投稿する先を持つか。
     pub fn is_linked(&self) -> bool {
         !self.owner.is_empty() && !self.name.is_empty()
     }
@@ -150,6 +163,8 @@ impl RepoRef {
         integration
             .map(|row| Self {
                 integration_id: Some(row.id()),
+                host: row.host().to_owned(),
+                host_url: row.host_url().to_owned(),
                 owner: row.repo_owner().to_owned(),
                 name: row.repo_name().to_owned(),
             })
@@ -160,9 +175,36 @@ impl RepoRef {
     pub fn of_round(review: &reviews::Model) -> Self {
         Self {
             integration_id: review.integration_id,
+            host: review.host.clone(),
+            host_url: review.host_url.clone(),
             owner: review.repo_owner.clone(),
             name: review.repo_name.clone(),
         }
+    }
+
+    /// ホストとリポジトリが同じか（`integration_id` は見ない）。
+    pub fn same_repo(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.host_url == other.host_url
+            && self.owner == other.owner
+            && self.name == other.name
+    }
+
+    /// そのラウンドがこのリポジトリのものか。
+    pub fn matches_round(&self, review: &reviews::Model) -> bool {
+        review.host == self.host
+            && review.host_url == self.host_url
+            && review.repo_owner == self.owner
+            && review.repo_name == self.name
+    }
+
+    /// `reviews` の検索をこのリポジトリ（ホストを含む）に絞る条件。
+    pub fn condition(&self) -> sea_orm::Condition {
+        sea_orm::Condition::all()
+            .add(reviews::Column::Host.eq(self.host.clone()))
+            .add(reviews::Column::HostUrl.eq(self.host_url.clone()))
+            .add(reviews::Column::RepoOwner.eq(self.owner.clone()))
+            .add(reviews::Column::RepoName.eq(self.name.clone()))
     }
 }
 
@@ -188,6 +230,73 @@ pub async fn current_repo<C: ConnectionTrait>(
     ))
 }
 
+/// 指定した `owner/name`（とホスト）の PR のラウンドを読む視界を決める。
+///
+/// `host` / `host_url` は省略できる（`Some("")` も省略として読む）。決め方の順:
+/// 1. 現在の連携先が同じ `owner/name` で、指定したホストとも合えばそれ
+/// 2. 過去のラウンドの `(host, host_url)` のうち、指定に合うものが 1 件ならそれ。
+///    複数なら [`ReviewError::AmbiguousPullRequestHost`]
+/// 3. 候補が無ければ、指定のホスト（無ければ GitHub）で絞る（読めるラウンドは無い）
+///
+/// ホストを移した後も、`repo` だけを渡す既存の CLI・MCP がそのまま現在の連携先を読める。
+pub async fn resolve_historical_repo_scope<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    pr_number: i32,
+    owner: &str,
+    name: &str,
+    host: Option<&str>,
+    host_url: Option<&str>,
+) -> Result<RepoRef, ReviewError> {
+    let host = host.filter(|value| !value.is_empty());
+    let host_url = host_url.filter(|value| !value.is_empty());
+    let wanted = |candidate_host: &str, candidate_url: &str| {
+        host.is_none_or(|value| value == candidate_host)
+            && host_url.is_none_or(|value| value == candidate_url)
+    };
+
+    let current = current_repo(db, project_id).await?;
+    if current.owner == owner && current.name == name && wanted(&current.host, &current.host_url) {
+        return Ok(current);
+    }
+
+    let mut candidates: Vec<(String, String)> = reviews::Entity::find()
+        .filter(reviews::Column::ProjectId.eq(project_id))
+        .filter(reviews::Column::RepoOwner.eq(owner))
+        .filter(reviews::Column::RepoName.eq(name))
+        .filter(reviews::Column::PrNumber.eq(pr_number))
+        .select_only()
+        .column(reviews::Column::Host)
+        .column(reviews::Column::HostUrl)
+        .distinct()
+        .into_tuple()
+        .all(db)
+        .await?;
+    candidates.retain(|(candidate_host, candidate_url)| wanted(candidate_host, candidate_url));
+
+    let (host, host_url) = match candidates.as_slice() {
+        [(host, host_url)] => (host.clone(), host_url.clone()),
+        [] => {
+            let host = host.unwrap_or(integration::GITHUB_HOST);
+            let host_url = host_url.unwrap_or(if host == integration::GITHUB_HOST {
+                integration::GITHUB_HOST_URL
+            } else {
+                ""
+            });
+            (host.to_owned(), host_url.to_owned())
+        }
+        _ => return Err(ReviewError::AmbiguousPullRequestHost),
+    };
+    Ok(RepoRef {
+        // 過去の連携の行は残っていないことがあるので、控えの文字列だけで絞る
+        integration_id: None,
+        host,
+        host_url,
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
 /// ラウンドの検索を (project, リポジトリ, pr) に絞る。
 fn scoped_rounds(
     project_id: Uuid,
@@ -196,8 +305,7 @@ fn scoped_rounds(
 ) -> sea_orm::Select<reviews::Entity> {
     reviews::Entity::find()
         .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
+        .filter(repo.condition())
         .filter(reviews::Column::PrNumber.eq(pr_number))
 }
 
@@ -216,7 +324,7 @@ fn review_rounds(
 /// PR 内の次のラウンド番号を返す。
 ///
 /// 同じ PR に同時にラウンドを作られると
-/// `UNIQUE (project_id, repo_owner, repo_name, pr_number, round)` にぶつかるため、
+/// `UNIQUE (project_id, repo_owner, repo_name, pr_number, round, host, host_url)` にぶつかるため、
 /// プロジェクト行を NO KEY UPDATE で掴んで採番から挿入までを直列化する。
 /// 互いには競合するが、通知やタスク挿入の FK 検査（KEY SHARE）は妨げない。
 /// レビューの起票は頻度が低く、この粒度で待たせても実害がない。
@@ -273,7 +381,9 @@ pub async fn review_participants<C: ConnectionTrait>(
 
     // PR の作者はホストの API 由来なので通知の根拠にしてよい（`forge::identity` の doc）。
     // 要約ジョブが後から埋めるので、R1 の起票時点ではまだ空のことがある
-    if let Some(login) = rounds.iter().find_map(|round| round.pr_author.as_deref())
+    // shortcut: GitHub のラウンドだけ解決する。Forgejo は identity が host_url を見るようになってから（T3）
+    if repo.host == integration::GITHUB_HOST
+        && let Some(login) = rounds.iter().find_map(|round| round.pr_author.as_deref())
         && let Some(user_id) =
             crate::forge::identity::user_id_for_login(db, "github", login).await?
     {
@@ -301,7 +411,7 @@ fn carry_origin_label(
     round: i32,
 ) -> String {
     let base = format!("PR #{pr_number} R{round}");
-    if from_repo.owner == to_repo.owner && from_repo.name == to_repo.name {
+    if from_repo.same_repo(to_repo) {
         base
     } else if from_repo.is_linked() {
         format!("{}/{} の {base}", from_repo.owner, from_repo.name)
@@ -328,7 +438,7 @@ pub async fn carry_over<C: ConnectionTrait>(
     to_pr: i32,
     actor_id: Uuid,
 ) -> Result<Vec<CarriedRound>, ReviewError> {
-    let same_repo = from_repo.owner == to_repo.owner && from_repo.name == to_repo.name;
+    let same_repo = from_repo.same_repo(to_repo);
     if same_repo && from_pr == to_pr {
         return Err(ReviewError::CarryOverSamePullRequest);
     }
@@ -415,6 +525,8 @@ pub async fn carry_over<C: ConnectionTrait>(
             carried_from_review_id: Set(Some(source.id)),
             carried_by: Set(Some(actor_id)),
             created_at: Set(now.into()),
+            host: Set(to_repo.host.clone()),
+            host_url: Set(to_repo.host_url.clone()),
         }
         .insert(db)
         .await?;
@@ -1232,8 +1344,7 @@ pub async fn severity_state_counts<C: ConnectionTrait>(
     let rows: Vec<(FindingSeverity, FindingState, i64)> = review_findings::Entity::find()
         .inner_join(reviews::Entity)
         .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
+        .filter(repo.condition())
         .filter(reviews::Column::PrNumber.eq(pr_number))
         .select_only()
         .column(review_findings::Column::Severity)
@@ -1336,8 +1447,7 @@ pub async fn reviewer_ids_with_blocking_findings<C: ConnectionTrait>(
     let rows: Vec<(Uuid, FindingSeverity, FindingState)> = review_findings::Entity::find()
         .inner_join(reviews::Entity)
         .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
+        .filter(repo.condition())
         .filter(reviews::Column::PrNumber.eq(pr_number))
         .select_only()
         .column(reviews::Column::ReviewerId)
@@ -1414,8 +1524,7 @@ pub async fn reviewed_pull_requests<C: ConnectionTrait>(
     // PR が一覧へ混ざらないようにする（仕様 §3）
     let rounds = reviews::Entity::find()
         .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
+        .filter(repo.condition())
         .order_by_asc(reviews::Column::PrNumber)
         .order_by_asc(reviews::Column::Round)
         .all(db)
@@ -1465,10 +1574,7 @@ pub async fn reviewed_pull_requests_for_projects<C: ConnectionTrait>(
         .order_by_asc(reviews::Column::Round)
         .all(db)
         .await?;
-    rounds.retain(|round| {
-        let repo = &repos[&round.project_id];
-        round.repo_owner == repo.owner && round.repo_name == repo.name
-    });
+    rounds.retain(|round| repos[&round.project_id].matches_round(round));
     aggregate_reviewed_pull_requests(db, &repos, rounds).await
 }
 
@@ -1519,6 +1625,8 @@ async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
                             .is_linked()
                             .then(|| format!("{}/{}", repo.owner, repo.name)),
                         host: None,
+                        // PR 行（webhook）が無くても画面がリンクを組めるよう、連携先から入れる
+                        host_url: repo.is_linked().then(|| repo.host_url.clone()),
                         html_url: None,
                         last_reviewed_at: None,
                         state: "unknown".into(),
@@ -1565,7 +1673,7 @@ async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
         }
     }
 
-    // PR 行とは自然キーで結ぶ。shortcut: host を見ていない（PR 行は GitHub のみ）。GitLab 対応時に host も含める
+    // PR 行とは自然キー（ホストを含む）で結ぶ
     let project_ids: HashSet<_> = by_pr.keys().map(|(project_id, _)| *project_id).collect();
     let pr_numbers: HashSet<_> = by_pr.keys().map(|(_, number)| *number).collect();
     let pull_requests = forge_pull_requests::Entity::find()
@@ -1581,7 +1689,9 @@ async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
         .await?;
     for row in pull_requests {
         let repo = &repos[&row.project_id];
-        if row.repo_owner == repo.owner
+        if row.host == repo.host
+            && row.host_url == repo.host_url
+            && row.repo_owner == repo.owner
             && row.repo_name == repo.name
             && let Some(aggregate) = by_pr.get_mut(&(row.project_id, row.number))
         {
@@ -1625,8 +1735,8 @@ pub async fn ensure_pull_request_row<C: ConnectionTrait>(
         [
             Uuid::new_v4().into(),
             project_id.into(),
-            "github".into(),
-            crate::github::webhook_events::HOST_URL.into(),
+            repo.host.clone().into(),
+            repo.host_url.clone().into(),
             repo.owner.clone().into(),
             repo.name.clone().into(),
             pr_number.into(),
@@ -1664,7 +1774,8 @@ pub async fn blocking_by_task_pull_request<C: ConnectionTrait>(
         "SELECT DISTINCT p.id AS pull_request_id, f.id AS finding_id, f.severity, f.state
          FROM forge_pull_request_links l
          JOIN forge_pull_requests p ON p.id = l.pull_request_id
-         JOIN reviews r ON r.project_id = p.project_id AND r.repo_owner = p.repo_owner
+         JOIN reviews r ON r.project_id = p.project_id AND r.host = p.host
+                       AND r.host_url = p.host_url AND r.repo_owner = p.repo_owner
                        AND r.repo_name = p.repo_name AND r.pr_number = p.number
          LEFT JOIN review_findings f ON f.review_id = r.id
          WHERE l.task_id = $1 AND p.project_id = $2",
@@ -1941,8 +2052,7 @@ pub async fn cache_pr_meta<C: ConnectionTrait>(
             Expr::value(head_sha.map(|_| chrono::Utc::now())),
         )
         .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
+        .filter(repo.condition())
         .filter(reviews::Column::PrNumber.eq(pr_number))
         .exec(db)
         .await?;
@@ -1983,8 +2093,7 @@ pub async fn cache_summary_comment_id<C: ConnectionTrait>(
             Expr::value(Some(comment_id)),
         )
         .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
+        .filter(repo.condition())
         .filter(reviews::Column::PrNumber.eq(pr_number))
         .exec(db)
         .await?;
@@ -2112,6 +2221,8 @@ mod tests {
     fn carry_origin_names_the_repository_only_when_it_differs() {
         let repo = |owner: &str, name: &str| RepoRef {
             integration_id: None,
+            host: "github".into(),
+            host_url: "https://github.com".into(),
             owner: owner.into(),
             name: name.into(),
         };
@@ -2428,6 +2539,8 @@ mod edit_tests {
             carried_from_review_id: None,
             carried_by: None,
             created_at: chrono::Utc::now().into(),
+            host: String::new(),
+            host_url: String::new(),
         }
     }
 

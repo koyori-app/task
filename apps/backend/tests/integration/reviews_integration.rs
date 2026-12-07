@@ -2852,11 +2852,7 @@ async fn round_numbering_does_not_block_project_foreign_keys() {
     let fx = setup().await;
     let db = &fx.app.state.db;
     let numbering = db.begin().await.unwrap();
-    let repo = service::reviews::RepoRef {
-        owner: String::new(),
-        name: String::new(),
-        integration_id: None,
-    };
+    let repo = service::reviews::RepoRef::unlinked();
     assert_eq!(
         service::reviews::next_round(&numbering, fx.project_id, &repo, 790)
             .await

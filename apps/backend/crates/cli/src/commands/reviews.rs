@@ -178,6 +178,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
                     &CarryOverReviewRequest {
                         from_pr_number: from_pr,
                         from_repo,
+                        from_host: None,
+                        from_host_url: None,
                         to_pr_number: to_pr,
                     },
                 )
@@ -188,6 +190,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             project,
             pr,
             repo,
+            host,
+            host_url,
             state,
             severity,
         } => {
@@ -210,6 +214,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
 
             let mut query = vec![("pr", pr.to_string())];
             push_optional(&mut query, "repo", repo);
+            push_optional(&mut query, "host", host);
+            push_optional(&mut query, "host_url", host_url);
             push_optional(&mut query, "state", state);
             push_optional(&mut query, "severity", severity);
 
@@ -234,7 +240,13 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
                 }
             }
         }
-        ReviewCommand::Rounds { project, pr, repo } => {
+        ReviewCommand::Rounds {
+            project,
+            pr,
+            repo,
+            host,
+            host_url,
+        } => {
             let pr = parse_pr_number(&pr)?;
             let repo = validate_repo(repo.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
@@ -244,6 +256,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
 
             let mut query = vec![("pr", pr.to_string())];
             push_optional(&mut query, "repo", repo);
+            push_optional(&mut query, "host", host);
+            push_optional(&mut query, "host_url", host_url);
 
             let rounds: Vec<ReviewResponse> = api
                 .get(
@@ -349,6 +363,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             project,
             pr,
             repo,
+            host,
+            host_url,
             head,
             no_head_check,
             allow_unlinked,
@@ -362,6 +378,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
 
             let mut query = vec![("pr", pr.to_string())];
             push_optional(&mut query, "repo", repo);
+            push_optional(&mut query, "host", host);
+            push_optional(&mut query, "host_url", host_url);
 
             let summary: ReviewSummaryResponse = api
                 .get(

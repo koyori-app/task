@@ -853,9 +853,11 @@ pub async fn notify_pull_request_merged<C: ConnectionTrait>(
                 .map(|user_id| (user_id, task.project_id, Some(task.id))),
         );
     }
-    // shortcut: レビューとは自然キーで結ぶ（host は見ない。PR 行は GitHub のみ）。FK 付け替え時に pull_request_id へ
+    // shortcut: レビューとは自然キー（ホストを含む）で結ぶ。FK 付け替え時に pull_request_id へ
     let reviewers = reviews::Entity::find()
         .filter(reviews::Column::ProjectId.eq(pr.project_id))
+        .filter(reviews::Column::Host.eq(pr.host.clone()))
+        .filter(reviews::Column::HostUrl.eq(pr.host_url.clone()))
         .filter(reviews::Column::RepoOwner.eq(pr.repo_owner.clone()))
         .filter(reviews::Column::RepoName.eq(pr.repo_name.clone()))
         .filter(reviews::Column::PrNumber.eq(pr.number))
@@ -929,6 +931,8 @@ mod carry_payload_tests {
             carried_from_review_id: None,
             carried_by: None,
             created_at: chrono::Utc::now().into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         };
         let normal = round_created_payload(&source, &[], "reviewer", None);
         assert!(normal.get("carried_by").is_none());

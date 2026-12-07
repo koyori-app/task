@@ -158,6 +158,15 @@ pub struct CarryOverReviewRequest {
     #[serde(default)]
     #[schema(nullable)]
     pub from_repo: Option<String>,
+    /// 引き継ぎ元のホスト（`github` / `forgejo`）。`from_repo` と一緒に使う。
+    /// 省略すると現在の連携先、無ければ過去のラウンドから 1 つに決まるホスト
+    #[serde(default)]
+    #[schema(nullable)]
+    pub from_host: Option<String>,
+    /// 引き継ぎ元のホストの URL（`https://github.com` など）。`from_repo` と一緒に使う
+    #[serde(default)]
+    #[schema(nullable)]
+    pub from_host_url: Option<String>,
     /// 引き継ぎ先の PR 番号（現在の連携先の PR）
     #[validate(range(min = 1))]
     pub to_pr_number: i32,
@@ -472,6 +481,10 @@ pub struct ReviewedPullRequest {
     /// PR 行のホスト（`github` など）。PR 行が無ければ `null`
     #[schema(nullable)]
     pub host: Option<String>,
+    /// 連携先のホストの URL（`https://github.com` など）。連携が無ければ `null`。
+    /// webhook がまだ届かず `html_url` が無くても、PR へのリンクを組むのに使う
+    #[schema(nullable)]
+    pub host_url: Option<String>,
     /// ホスト上の PR の URL。PR 行が無い、または webhook をまだ受けていなければ `null`
     #[schema(nullable)]
     pub html_url: Option<String>,
