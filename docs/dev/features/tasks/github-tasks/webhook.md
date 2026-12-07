@@ -31,7 +31,7 @@ sidebar:
 | `PullRequest` | `repo: ForgeRepo` / `action: PrAction` / `number` / `title` / `body` / `author_handle` / `state` / `draft: Option<bool>` / `merged_at` / `head_sha` / `head_branch` / `head_repo`（head のブランチがあるリポジトリの `owner` / `name`。フォークが消えた PR では無い）/ `html_url` / `updated_at`。`action` は `Opened` / `ReadyForReview` / `ConvertedToDraft` / `Edited` / `Synchronize` / `Closed { merged }` / `Reopened` |
 | `BranchCreated` | `repo: ForgeRepo` / `branch` / `html_url` |
 | `BranchDeleted` | `repo: ForgeRepo` / `branch` |
-| `Issue` | `repo: ForgeRepo` / `number` / `title` / `body` / `closed` / `updated_at`。作るのは Forgejo の受信だけで、`opened` / `edited` / `closed` / `reopened` に限る（`deleted` は捨てる） |
+| `Issue` | `repo: ForgeRepo` / `number`。作るのは Forgejo の受信だけで、`opened` / `edited` / `closed` / `reopened` に限る（`deleted` は捨てる）。配信の本文は途中の状態になりうるので運ばず、ジョブが Bot で Issue を取り直す（[Issue の取り込みと同期](/dev/features/tasks/github-app#issue-の取り込みと同期)） |
 
 - `ForgeRepo` は[リポジトリの識別](/dev/features/tasks/github-tasks#リポジトリの識別)の 4 列である。GitHub の `host_url` は `https://github.com` 固定である
 - ホスト固有の語彙（GitHub の `installation`、GitLab の `object_kind` / `iid`、Forgejo の `X-Forgejo-Event`）は受信エンドポイントの外へ出さない
