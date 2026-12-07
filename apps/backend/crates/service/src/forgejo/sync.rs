@@ -47,7 +47,7 @@ pub async fn import_project(
     loop {
         let batch = client.list_issues(&repo, page, PER_PAGE).await?;
         for issue in batch.items.iter().filter_map(issue_update) {
-            apply_issue(db, &integration, &issue, Some(row.id)).await?;
+            apply_issue(db, &integration, &issue).await?;
             imported += 1;
         }
         if !batch.has_next || batch.items.is_empty() {
