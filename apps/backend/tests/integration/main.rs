@@ -40,6 +40,7 @@ mod forgejo_http_integration;
 mod forgejo_issue_sync_integration;
 mod forgejo_oauth_integration;
 mod forgejo_reviews_integration;
+mod forgejo_snippets_integration;
 mod forgejo_webhook_integration;
 mod github_http_integration;
 mod github_integration;

@@ -62,3 +62,24 @@ pub struct ForgejoConnectRequest {
     pub repo_owner: String,
     pub repo_name: String,
 }
+
+/// `GET /v1/forgejo/snippet` のクエリ。Forgejo のパーマリンク
+/// （`{host_url}/{owner}/{repo}/src/commit/{sha}/{path}#L{start}-L{end}`）を分解した値。
+/// 応答は GitHub と同じ `GithubSnippetResponse`。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ForgejoSnippetQuery {
+    /// インスタンスの URL（サブパスを含む。許可の一覧に在るものだけを読む）
+    pub host_url: String,
+    pub owner: String,
+    pub repo: String,
+    /// 40 桁（SHA-1）のコミット SHA（ブランチ名・短縮 SHA・64 桁の SHA-256 は受けない）
+    pub sha: String,
+    /// リポジトリ直下からのファイルのパス
+    pub path: String,
+    /// 抜粋の最初の行（1 始まり）
+    pub start: u32,
+    /// 抜粋の最後の行。省くと `start` の 1 行だけ
+    #[serde(default)]
+    pub end: Option<u32>,
+}

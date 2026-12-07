@@ -8,5 +8,6 @@ pub mod commits;
 pub mod install_state;
 pub mod pr_comments;
 pub mod repositories;
+pub mod snippets;
 pub mod sync;
 pub mod webhook_events;
