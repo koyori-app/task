@@ -67,6 +67,8 @@ use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
 
+pub mod forgejo;
+
 static SCHEMA_READY: OnceCell<()> = OnceCell::const_new();
 
 fn init_tracing() {
@@ -1096,6 +1098,28 @@ impl TestApp {
             settings.github_app.is_some(),
             "GITHUB_APP_ID must enable github_app in tests"
         );
+        Self::build(settings).await
+    }
+
+    /// Forgejo の instance を `instance_url` だけ許可して起こす（`forgejo::ForgejoMock` と組で使う）。
+    pub async fn new_with_forgejo(instance_url: &str) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.forgejo = Some(common::settings::ForgejoSettings {
+            instances: vec![common::settings::ForgejoInstanceSettings {
+                url: common::settings::canonical_instance_url(instance_url)
+                    .expect("forgejo instance url"),
+                client_id: forgejo::FORGEJO_CLIENT_ID.to_string(),
+                client_secret: forgejo::FORGEJO_CLIENT_SECRET.to_string(),
+                bot_token: forgejo::FORGEJO_BOT_TOKEN.to_string(),
+            }],
+            token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
+            frontend_base_url: "http://localhost:3000".to_string(),
+            webhook_url: forgejo::FORGEJO_WEBHOOK_URL.to_string(),
+        });
         Self::build(settings).await
     }
 
