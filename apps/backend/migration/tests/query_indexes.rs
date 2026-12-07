@@ -83,11 +83,14 @@ async fn up_down_up_manages_exactly_the_eight_indexes() {
         assert!(def.contains("USING btree"), "B-tree: {def}");
         assert!(def.ends_with(tail), "列順と述語: {def}");
     }
+    // 後の migration が自分の down で消すインデックスを数に入れないよう、先にそれらを戻してから数える
+    let later = steps_back_to_target() - 1;
+    if later > 0 {
+        Migrator::down(&db, Some(later)).await.expect("down later");
+    }
     let total_before: i64 = count_indexes(&db).await;
 
-    Migrator::down(&db, Some(steps_back_to_target()))
-        .await
-        .expect("down");
+    Migrator::down(&db, Some(1)).await.expect("down");
     assert!(indexdefs(&db).await.is_empty(), "down で 8 本とも消える");
     assert_eq!(
         count_indexes(&db).await,
