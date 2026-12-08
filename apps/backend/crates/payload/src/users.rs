@@ -29,6 +29,10 @@ pub struct UserResponse {
     pub totp_enabled: bool,
     /// パスワードでサインインできるか。ハッシュを出さずに認証方法の表示を出し分けるために返す。
     pub has_password: bool,
+    /// 開発者モード。有効なとき、画面のメニューに ID のコピーを出す。
+    #[serde(default)]
+    #[schema(required = false)]
+    pub developer_mode: bool,
 }
 
 /// 他リソースのレスポンスに埋め込む軽量なユーザー情報
@@ -116,6 +120,7 @@ impl From<entity::users::Model> for UserResponse {
             is_suspended: model.is_suspended,
             totp_enabled: model.totp_enabled,
             has_password: model.password_hash.is_some(),
+            developer_mode: model.developer_mode,
         }
     }
 }
@@ -155,6 +160,8 @@ pub struct UpdateProfileRequest {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub clear_avatar_url: bool,
+    /// 開発者モード。省略したら変更しない。
+    pub developer_mode: Option<bool>,
 }
 
 /// `membership` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。
@@ -174,7 +181,26 @@ mod tests {
             bio: None,
             avatar_url: avatar_url.map(str::to_owned),
             clear_avatar_url,
+            developer_mode: None,
         }
+    }
+
+    #[test]
+    fn user_response_without_developer_mode_reads_as_false() {
+        let json = serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "username": "alice",
+            "bio": null,
+            "avatar_url": null,
+            "email": "alice@example.com",
+            "email_verified": true,
+            "is_admin": false,
+            "is_suspended": false,
+            "totp_enabled": false,
+            "has_password": true,
+        });
+        let user: UserResponse = serde_json::from_value(json).unwrap();
+        assert!(!user.developer_mode);
     }
 
     #[test]

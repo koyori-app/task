@@ -126,6 +126,20 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 
 このプロフィールは、プロフィールのページのほか、コメント・説明文のメンションのチップのカード（[プロフィールのカード](/dev/features/tasks/collaboration#プロフィールのカード)）にも出る。カードは名前とアバターを先に出し、所属・自己紹介・`membership` から作る「ゲスト」の表示を、このプロフィールが返ってから足す。
 
+### 開発者モード
+
+開発者モードを有効にすると、右クリックのメニューに ID（UUID）をコピーする項目が出る（TASK-639）。API や CLI に ID を渡すときに使う。
+
+| 対象 | 入口 | 項目 |
+|---|---|---|
+| 利用者 | アバター（`UserAvatar`）の右クリック。利用者の `id` を渡している所だけ | 「ユーザー ID をコピー」 |
+| プロジェクト | サイドバーのプロジェクトの見出しの右クリック。中のリンクは除く | 「プロジェクト ID をコピー」 |
+| テナント | レールのアイコンの右クリック・長押しと、サイドバーの見出しの「…」 | 「テナント ID をコピー」 |
+
+- テナントの「表示 ID をコピー」（URL のスラッグ）は、開発者モードに関係なく出す
+- 無効なとき、またはまだ `GET /v1/auth/me` が返っていないときは、利用者とプロジェクトの右クリックに触れず、ブラウザの標準のメニューを出す
+- 値はアカウント（`users.developer_mode`）に保存し、端末をまたいで引き継ぐ。既定は無効である
+
 ## データ
 
 このページで扱う `users` の列は次のとおりである。
@@ -136,8 +150,9 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 | `bio` | 自己紹介。空文字が有効な値である |
 | `avatar_url` | アバターの URL |
 | `avatar_storage_key` | アップロードした画像のキー。URL を指定しているときは `NULL` |
+| `developer_mode` | 開発者モード（`boolean`、既定 `false`） |
 
-`username` / `bio` / `avatar_url` の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs)、`avatar_storage_key` は [m20261016020000_user_avatar_storage_key.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261016020000_user_avatar_storage_key.rs) にある。部署・役職・チームの列は [m20261021000000_tenant_members_org_profile.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261021000000_tenant_members_org_profile.rs)、Device Token は [m20260924010000_device_tokens.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260924010000_device_tokens.rs) にある。
+`username` / `bio` / `avatar_url` の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs)、`avatar_storage_key` は [m20261016020000_user_avatar_storage_key.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261016020000_user_avatar_storage_key.rs) にある。`developer_mode` は [m20261206000000_user_developer_mode.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261206000000_user_developer_mode.rs) にある。部署・役職・チームの列は [m20261021000000_tenant_members_org_profile.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261021000000_tenant_members_org_profile.rs)、Device Token は [m20260924010000_device_tokens.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260924010000_device_tokens.rs) にある。
 
 ## API
 
@@ -164,8 +179,9 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 | `bio` | `string?` | 1000 文字以内 | 変更しない |
 | `avatar_url` | `string?` | 2048 文字以内、`https://` で始まる | 変更しない |
 | `clear_avatar_url` | `bool` | | `false` |
+| `developer_mode` | `bool?` | | 変更しない |
 
-`GET /v1/auth/me`（`UserResponse`）は `has_password: bool` を返す。ハッシュそのものは返さない。
+`GET /v1/auth/me`（`UserResponse`）は `has_password: bool` と `developer_mode: bool` を返す。ハッシュそのものは返さない。`developer_mode` は他の利用者のプロフィール（`UserProfileResponse`）には出さない。
 
 ## 認可
 
@@ -178,7 +194,7 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 | 端末の一覧・失効 | ログイン中の本人 | セッションと Device Token。PAT は `403`。Device Token で失効できるのはその端末自身だけで、別の端末を指定すると `403` |
 | 他の利用者のプロフィール | テナントのオーナー・テナントメンバー | PAT は `read:tenant` を要求する（メンバー一覧と同じ） |
 
-`GET /v1/auth/me` は Desktop の Device Token も通すが、更新は通さない。`CurrentUser` の拒否は次のとおりである。PAT で自分のプロフィールを書き換えられないことは、[個人アクセストークンの認可](/dev/design/personal-access-tokens-authz)の「アカウント API は PAT 非対応」に沿う。
+`GET /v1/auth/me` は Desktop の Device Token も通すが、更新は通さない。開発者モードも同じ `PATCH /v1/auth/me` で変えるので、変えられるのは本人のセッションだけである。`CurrentUser` の拒否は次のとおりである。PAT で自分のプロフィールを書き換えられないことは、[個人アクセストークンの認可](/dev/design/personal-access-tokens-authz)の「アカウント API は PAT 非対応」に沿う。
 
 | 状態 | 応答 |
 |---|---|
@@ -217,6 +233,12 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 - 項目は `apps/frontend/src/components/settings/AccountSettingsNav.vue` の `items` に定義する。`href` を足すとその項目が有効になる
 
 環境設定（`/settings/preferences`）と実験的機能の値はブラウザの localStorage に保存する。アカウントには保存しないので、ほかの端末や別のブラウザには引き継がれない。環境設定の項目は「実験的機能を表示する」「絵文字の字」「タスク一覧でサブタスクを最初から展開する」「タスク一覧にブロック関係の印を出す」「タスク作成時に自分を担当者にする」「ガントに稲妻線を出す」「ガントに依存の矢印を出す」「タスクの作成で、日付を選んだら次の行へ進む」の 8 つで、定義は `apps/frontend/src/lib/preferences.ts` の `PREFERENCE_TABLE` に置く。
+
+環境設定のページの下には、localStorage の一覧とは別に「開発者向け」の欄を置き、開発者モードの切り替えを出す（`DeveloperModeSection.vue`）。この値はアカウントに保存し、ほかの端末にも引き継ぐことを欄の説明に書く。
+
+- 表示は `GET /v1/auth/me` の `developer_mode` に従う。取得前は操作できない
+- 切り替えると `PATCH /v1/auth/me` に `developer_mode` だけを送り、成功したら応答の `UserResponse` で `/v1/auth/me` のクエリと認証ストアを更新してから表示を変える。送信中は操作できない
+- 失敗したら表示は元のままで、「保存できませんでした。時間をおいて再度お試しください。」を出す
 
 テーマ（`/settings/theme`）は、画面の配色（ライト／ダーク）を `ThemeSwitch` で切り替える。選んだ値は localStorage の `koyori-theme` に残し、アカウントには保存しない。まだ選んでいなければ OS の配色に合わせる。head の `themeScript`（`apps/frontend/src/pages/+Head.vue`）が、描画の前に `html` の `data-theme` を `light` か `dark` に決める。
 
@@ -400,3 +422,4 @@ backend は「その連携がログイン用の最後の 1 件 かつ パスワ�
 | 2026-11-25 | タスク作成の日付パネルで行を自動で進めるかは環境設定（localStorage）に置き、既定は有効にする（TASK-588） | 入力の癖の好みなので端末ごとでよい。進めるのは開始予定日を選んだ後だけで、期限だけを入れる流れは変えない |
 | 2026-11-28 | 全幅のヘッダーを廃止し、歯車と利用者メニューをサイドバー下端のユーザーパネルへ移す。押しても何も起きなかった「通知」は出さない（TASK-601） | テナントの切り替えを左端のレールに移すと、ヘッダーに残るのはアカウントの導線だけになる。通知の設定ページはまだ無い |
 | 2026-11-30 | タスク一覧の行のブロック関係のチップを出すかは環境設定（localStorage）に置き、既定は有効にする（TASK-610）。切り替えるのはチップとカードだけで、一覧の既定の `-is:blocked` と隠した件数の表示は変えない | 行の情報量の好みなので端末ごとでよい。既定の絞り込みまで切り替えると、同じ URL を開いた人どうしで一覧の中身が変わる |
+| 2026-12-06 | 開発者モードは `users.developer_mode` に持ち、`PATCH /v1/auth/me` で変える。テナントの「表示 ID をコピー」は残し、UUID のコピーを足す（TASK-639） | 端末をまたいで引き継ぐため、localStorage の環境設定には置かない。本人だけが変える値の入口は `PATCH /v1/auth/me` が既にあり、認証と省略の規則をそのまま使える。スラッグは URL に出ているが、UUID は画面から取れない |

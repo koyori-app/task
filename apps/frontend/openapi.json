@@ -37190,6 +37190,10 @@
           "clear_avatar_url": {
             "type": "boolean"
           },
+          "developer_mode": {
+            "type": ["boolean", "null"],
+            "description": "開発者モード。省略したら変更しない。"
+          },
           "username": {
             "type": ["string", "null"],
             "format": "username"
@@ -37622,6 +37626,10 @@
           },
           "bio": {
             "type": ["string", "null"]
+          },
+          "developer_mode": {
+            "type": "boolean",
+            "description": "開発者モード。有効なとき、画面のメニューに ID のコピーを出す。"
           },
           "email": {
             "type": "string",
