@@ -2,28 +2,36 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, type Ref } from 'vue';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 
-const { navigateSpy, logoutSpy, pageContextStub, projectsControl, tenantStoreStub, meControl } =
-  vi.hoisted(() => ({
-    navigateSpy: vi.fn(),
-    logoutSpy: vi.fn(),
-    meControl: { isAdmin: false },
-    pageContextStub: { routeParams: {} as Record<string, string>, urlPathname: '' },
-    projectsControl: {
-      data: [] as unknown[],
-      isLoading: false,
-      isError: false,
-      tenantId: null as Ref<string | null> | null,
-    },
-    tenantStoreStub: {
-      tenants: [] as unknown[],
-      selectedTenantId: null as string | null,
-      selectedTenant: null as unknown,
-      isLoading: false,
-      error: null as string | null,
-      loadTenants: vi.fn(),
-      selectTenant: vi.fn(),
-    },
-  }));
+const {
+  navigateSpy,
+  logoutSpy,
+  pageContextStub,
+  projectsControl,
+  tenantStoreStub,
+  meControl,
+  unreadControl,
+} = vi.hoisted(() => ({
+  navigateSpy: vi.fn(),
+  unreadControl: { count: 0 },
+  logoutSpy: vi.fn(),
+  meControl: { isAdmin: false },
+  pageContextStub: { routeParams: {} as Record<string, string>, urlPathname: '' },
+  projectsControl: {
+    data: [] as unknown[],
+    isLoading: false,
+    isError: false,
+    tenantId: null as Ref<string | null> | null,
+  },
+  tenantStoreStub: {
+    tenants: [] as unknown[],
+    selectedTenantId: null as string | null,
+    selectedTenant: null as unknown,
+    isLoading: false,
+    error: null as string | null,
+    loadTenants: vi.fn(),
+    selectTenant: vi.fn(),
+  },
+}));
 
 vi.mock('vike/client/router', () => ({ navigate: navigateSpy }));
 
@@ -38,6 +46,7 @@ vi.mock('@/lib/api-vue-query', async (importOriginal) => {
   return {
     ...actual,
     useMeQuery: () => ({ data: computed(() => ({ is_admin: meControl.isAdmin })) }),
+    useUnreadNotificationCountQuery: () => ({ data: computed(() => unreadControl.count) }),
     useProjectsQuery: (tenantId: Ref<string | null>) => {
       projectsControl.tenantId = tenantId;
       return {
@@ -121,6 +130,7 @@ beforeEach(() => {
   projectsControl.isError = false;
   projectsControl.tenantId = null;
   meControl.isAdmin = false;
+  unreadControl.count = 0;
   tenantStoreStub.tenants = [ACME];
   tenantStoreStub.selectedTenant = ACME;
 });
@@ -182,6 +192,29 @@ describe('AppSidebar のナビリンク', () => {
 
     expect(findLink('/acme/my-tasks').getAttribute('aria-current')).toBe('page');
     expect(findLink('/acme').getAttribute('aria-current')).toBeNull();
+  });
+});
+
+describe('AppSidebar の通知', () => {
+  it('通知の一覧へのリンクに未読数を出す', () => {
+    unreadControl.count = 3;
+    mountSidebar(vi.fn());
+
+    expect(findLink('/notifications').textContent?.replace(/\s/g, '')).toBe('通知3');
+  });
+
+  it('未読が 0 件ならバッジを出さない', () => {
+    mountSidebar(vi.fn());
+
+    expect(findLink('/notifications').textContent?.trim()).toBe('通知');
+  });
+
+  it('通知の頁にいる間は現在地として強調する', () => {
+    pageContextStub.urlPathname = '/notifications';
+    pageContextStub.routeParams = {};
+    mountSidebar(vi.fn());
+
+    expect(findLink('/notifications').getAttribute('aria-current')).toBe('page');
   });
 });
 

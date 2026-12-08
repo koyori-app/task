@@ -31,4 +31,19 @@ describe('NavMain', () => {
     expect(findLink(wrapper, 'Labels').attributes('aria-current')).toBe('page');
     expect(findLink(wrapper, 'Tasks').attributes('aria-current')).toBeUndefined();
   });
+
+  it('badge を渡した項目にだけその文字を出す', () => {
+    const wrapper = mount(NavMain, {
+      props: {
+        items: [
+          { title: '通知', url: '/notifications', badge: '3' },
+          { title: 'Tasks', url: '/tenant/projects/proj/tasks' },
+        ],
+      },
+      attachTo: document.body,
+    });
+    const [notifications, tasks] = wrapper.findAll('a');
+    expect(notifications!.text()).toContain('3');
+    expect(tasks!.text()).toBe('Tasks');
+  });
 });
