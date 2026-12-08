@@ -166,6 +166,7 @@ pub async fn create_bot(
         is_suspended: Set(false),
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
+        developer_mode: Set(false),
         bio: Set(None),
         avatar_url: Set(None),
         avatar_storage_key: Set(None),

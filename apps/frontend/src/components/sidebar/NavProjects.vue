@@ -6,6 +6,8 @@ import type { components } from '@/generated/api';
 
 import { Accordion, Button, SidebarLink, Skeleton } from '@koyori-app/ui-vue';
 
+import { openIdCopyMenu } from '@/composables/useIdCopyMenu';
+
 type ProjectNavItem = components['schemas']['ProjectResponse'];
 
 const props = defineProps<{
@@ -32,6 +34,12 @@ const sortedProjects = computed(() =>
     return a.is_personal ? -1 : 1;
   }),
 );
+
+/** 開発者モードのとき、見出しの右クリックで ID のコピーを出す。中のリンクは標準のメニューを残す */
+function onProjectMenu(event: MouseEvent, project: ProjectNavItem) {
+  if ((event.target as Element).closest('a[href]')) return;
+  openIdCopyMenu(event, { kind: 'project', id: project.id, name: project.name });
+}
 
 function projectBaseUrl(project: ProjectNavItem) {
   return `/${props.tenantSlug}/projects/${project.key}`;
@@ -156,6 +164,7 @@ function isChildActive(child: ProjectChild) {
         v-for="project in sortedProjects"
         :key="project.id"
         data-project-group
+        @contextmenu="onProjectMenu($event, project)"
         class="rounded-xl border border-transparent in-data-[sidebar-rail=true]:has-[[aria-expanded=true]]:border-border in-data-[sidebar-rail=true]:has-[[aria-expanded=true]]:bg-sidebar-accent/50 in-data-[sidebar-rail=true]:has-[[aria-expanded=true]]:-mx-1 in-data-[sidebar-rail=true]:has-[[aria-expanded=true]]:p-1"
       >
         <Accordion
