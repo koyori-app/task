@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi, beforeAll } from 'vitest';
 import {
-  LazyTaskDetailPane,
   LazyTaskDetailOverlay,
   LazyCreateTaskDialog,
   preloadLazyComponents,
@@ -73,7 +72,7 @@ function stubFetch(statuses: () => Response | Promise<Response>) {
   );
 }
 
-function mountPage() {
+function mountPage(search: Record<string, string> = {}) {
   const pathname = '/acme/projects/ENG/tasks';
   return mount(ProjectPage, {
     global: {
@@ -88,11 +87,11 @@ function mountPage() {
         'vike-vue:usePageContext': {
           urlPathname: pathname,
           urlOriginal: pathname,
-          urlParsed: { search: {} },
+          urlParsed: { search },
           routeParams: { tenant: 'acme', projectKey: 'ENG' },
         },
       },
-      stubs: { CreateTaskDialog: true, ClientOnly: true, TaskDetailPane: true },
+      stubs: { CreateTaskDialog: true, ClientOnly: true, TaskDetailOverlay: true },
     },
   });
 }
@@ -101,9 +100,7 @@ const pressT = () =>
   window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', cancelable: true }));
 
 // 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
-beforeAll(() =>
-  preloadLazyComponents(LazyTaskDetailPane, LazyTaskDetailOverlay, LazyCreateTaskDialog),
-);
+beforeAll(() => preloadLazyComponents(LazyTaskDetailOverlay, LazyCreateTaskDialog));
 
 describe('タスク一覧の T ショートカット', () => {
   it('一覧を表示していれば T で作成ダイアログを開く', async () => {
@@ -149,7 +146,7 @@ describe('タスク一覧の T ショートカット', () => {
 });
 
 describe('タスク一覧で作成したあと', () => {
-  /** 分割ビューを出せる幅か。useMediaQuery は matchMedia を読む */
+  /** 詳細をオーバーレイで開ける幅か。useMediaQuery は matchMedia を読む */
   function stubWidth(wide: boolean) {
     vi.stubGlobal('matchMedia', (query: string) => ({
       matches: wide,
@@ -162,9 +159,9 @@ describe('タスク一覧で作成したあと', () => {
       dispatchEvent: () => false,
     }));
   }
-  async function openDialog() {
+  async function openDialog(search: Record<string, string> = {}) {
     stubFetch(() => Response.json([status]));
-    const wrapper = mountPage();
+    const wrapper = mountPage(search);
     await vi.waitFor(() =>
       expect(wrapper.find('input[aria-label="タスクを検索"]').exists()).toBe(true),
     );
@@ -179,23 +176,29 @@ describe('タスク一覧で作成したあと', () => {
   it.each([
     ['広い画面', true],
     ['狭い画面', false],
-  ])('続けて作成するときは閉じず、右ペインも遷移もしない（%s）', async (_, wide) => {
+  ])('続けて作成するときは閉じず、オーバーレイも遷移もしない（%s）', async (_, wide) => {
     stubWidth(wide);
     const { wrapper, dialog } = await openDialog();
     dialog.vm.$emit('created', task, { keepOpen: true });
     await flushPromises();
     expect(dialog.props('open')).toBe(true);
-    expect(wrapper.findComponent({ name: 'TaskDetailPane' }).exists()).toBe(false);
+    const overlay = wrapper.findComponent({ name: 'TaskDetailOverlay' });
+    expect(overlay.exists() && overlay.props('open')).toBe(false);
     expect(navigate).not.toHaveBeenCalled();
   });
 
-  it('続けて作成しないときは閉じて、広い画面は右ペインで開く', async () => {
+  it.each([
+    ['List', {}],
+    ['Table', { view: 'table' }],
+  ])('続けて作成しないときは閉じて、広い画面はオーバーレイで開く（%s）', async (_, search) => {
     stubWidth(true);
-    const { wrapper, dialog } = await openDialog();
+    const { wrapper, dialog } = await openDialog(search);
     dialog.vm.$emit('created', task, { keepOpen: false });
     await flushPromises();
     expect(dialog.props('open')).toBe(false);
-    expect(wrapper.getComponent({ name: 'TaskDetailPane' }).props('taskId')).toBe('ENG-12');
+    const overlay = wrapper.getComponent({ name: 'TaskDetailOverlay' });
+    expect(overlay.props('open')).toBe(true);
+    expect(overlay.props('taskId')).toBe('ENG-12');
     expect(navigate).not.toHaveBeenCalled();
   });
 

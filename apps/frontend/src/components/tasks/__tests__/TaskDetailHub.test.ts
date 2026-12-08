@@ -1422,10 +1422,9 @@ describe('TaskDetailHub の上部バーとスロット', () => {
   it.each([
     // 器が閉じるボタンを重ねる: 1 列の幅ではその分を空け、2 列では本文の右端にそろえる
     [{}, ['pr-12', 'lg:pr-6'], ['pr-12']],
-    [{ reserveClose: true, layout: 'pane' }, ['pr-12'], []],
     // フルページ: 閉じるボタンは無い。どちらも空けない
     [{ reserveClose: false }, [], []],
-  ] as const)('reserveClose と layout（%o）で右端の余白を決める', (extra, topbar, heading) => {
+  ] as const)('reserveClose（%o）で右端の余白を決める', (extra, topbar, heading) => {
     const wrapper = mountHub(extra);
 
     const topbarClasses = wrapper.get('[data-task-detail-topbar]').classes();

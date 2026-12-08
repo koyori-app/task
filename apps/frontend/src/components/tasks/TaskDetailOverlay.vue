@@ -8,9 +8,9 @@ import {
 } from '@/components/tasks/overlay-dismiss-guard';
 
 /**
- * タスク一覧の List 表示とカレンダーのタスク詳細。分割ビューではなくページに重ねて出す。
+ * タスク一覧（List・Table 表示）・カレンダー・ガントのタスク詳細。ページに重ねて出す。
  *
- * 中身は分割ビューと同じ {@link TaskDetailPane}（＝ useTaskDetail + TaskDetailHub）で、
+ * 中身は {@link TaskDetailPane}（＝ useTaskDetail + TaskDetailHub）で、
  * 器だけを差し替える。タイトルの変更はここでしかできない導線なので、詳細の機能は
  * 削らずそのまま載せる。
  */
@@ -76,8 +76,6 @@ function onClose() {
       </div>
       <TaskDetailPane
         v-if="open"
-        layout="page"
-        :show-close-button="false"
         :tenant-display-id="tenantDisplayId"
         :project-key="projectKey"
         :task-id="taskId"

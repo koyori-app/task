@@ -8,6 +8,7 @@ describe('パンくずのルート台帳', () => {
     ['/settings/security', 'セキュリティ'],
     ['/settings/tokens', 'API トークン'],
     ['/settings/apps', '連携中のアプリ'],
+    ['/notifications', '通知'],
     ['/acme', 'ホーム'],
     ['/acme/my-tasks', 'My Tasks'],
     ['/acme/calendar', 'カレンダー'],

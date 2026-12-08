@@ -1,7 +1,7 @@
 ---
 title: URL
 description: フロントエンドの URL と識別子、それを定義する Vike のページファイルの対応
-updated: 2026-12-04
+updated: 2026-12-06
 sidebar:
   order: 1
 ---
@@ -54,6 +54,14 @@ sidebar:
 | `/settings/theme` | テーマ（配色の切り替え） |
 | `/settings/experiments` | 実験的機能の設定 |
 
+### 通知（テナント外）
+
+通知は利用者単位で、所属するテナントをまたいで並ぶため、`/{tenant}` の外に置く。
+
+| URL | 説明 |
+|-----|------|
+| `/notifications` | 自分あての通知の一覧と既読の操作（[通知・ウォッチャー](/dev/features/tasks/notifications#通知の画面)） |
+
 ### 管理者画面（テナント外）
 
 `is_admin = true` の利用者だけが使う（[サービス管理者](/dev/features/admin)）。
@@ -89,7 +97,7 @@ sidebar:
 
 | URL | 説明 |
 |-----|------|
-| `/{tenant}/projects/{key}/tasks` | タスク一覧。`?view=table`（既定は List）、`?page=`、`?q=条件式`、`?selected=KEY-N`（分割ビューで選択中のタスク）を持ち、既定値は URL から省く。`q` の既定はブロック中を隠す `-is:blocked` で、`q` が無い URL はこの条件で開く。条件を空にした全件表示は `?q=` として残す。URL は replaceState で書く |
+| `/{tenant}/projects/{key}/tasks` | タスク一覧。`?view=table`（既定は List）、`?page=`、`?q=条件式`、`?selected=KEY-N`（オーバーレイで開いているタスク）を持ち、既定値は URL から省く。`q` の既定はブロック中を隠す `-is:blocked` で、`q` が無い URL はこの条件で開く。条件を空にした全件表示は `?q=` として残す。URL は replaceState で書く |
 | `/{tenant}/projects/{key}/tasks/{KEY-N}` | タスク詳細 |
 | `/{tenant}/projects/{key}/docs` | ドキュメント一覧（[Drive](/dev/features/drive)のドキュメント画面）。`?q=` でタイトル検索 |
 | `/{tenant}/projects/{key}/docs/{file_id}` | ドキュメント詳細。`{file_id}` は Drive ファイルの UUID。書き込める人は開くと編集できる |
@@ -119,6 +127,7 @@ sidebar:
 | `/settings/preferences` | `settings/preferences/+Page.vue` |
 | `/settings/theme` | `settings/theme/+Page.vue` |
 | `/settings/experiments` | `settings/experiments/+Page.vue` |
+| `/notifications` | `notifications/+Page.vue` |
 | `/admin/users` | `admin/users/+Page.vue` |
 | `/admin/users/{id}` | `admin/users/@userId/+Page.vue` |
 | `/admin/settings` | `admin/settings/+Page.vue` |

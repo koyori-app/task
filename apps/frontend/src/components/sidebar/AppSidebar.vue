@@ -4,12 +4,13 @@ import { useExperimentFlag } from '@/composables/useLocalSettings';
 import { useRouteAlignedTenantId } from '@/composables/useRouteAlignedTenantId';
 import { useTenantStore } from '@/stores/tenant';
 import { isTenantAdmin } from '@/lib/tenant-permissions';
-import { useMeQuery, useProjectsQuery } from '@/lib/api-vue-query';
+import { useMeQuery, useProjectsQuery, useUnreadNotificationCountQuery } from '@/lib/api-vue-query';
+import { unreadBadge } from '@/lib/notifications';
 import { usePageContext } from 'vike-vue/usePageContext';
 import { navigate } from 'vike/client/router';
 import { computed, watch } from 'vue';
 
-import { Calendar, ChartGantt, House, ListTodo } from '@lucide/vue';
+import { Bell, Calendar, ChartGantt, House, ListTodo } from '@lucide/vue';
 import NavMain from '@/components/sidebar/NavMain.vue';
 import NavAdmin from '@/components/sidebar/NavAdmin.vue';
 import NavProjects from '@/components/sidebar/NavProjects.vue';
@@ -61,6 +62,7 @@ const projectsQuery = useProjectsQuery(routeAlignedTenantId);
 const canCreateProject = computed(() =>
   isTenantAdmin(tenantStore.tenants.find((tenant) => tenant.id === routeAlignedTenantId.value)),
 );
+const unreadCountQuery = useUnreadNotificationCountQuery();
 const isAdmin = computed(() => meQuery.data.value?.is_admin === true);
 
 const tenantLabel = computed(() =>
@@ -116,6 +118,13 @@ const data = computed(() => ({
       url: myTasksUrl.value,
       icon: ListTodo,
       isActive: pageContext.urlPathname === `/${pageContext.routeParams.tenant}/my-tasks`,
+    },
+    {
+      title: '通知',
+      url: '/notifications',
+      icon: Bell,
+      isActive: pageContext.urlPathname === '/notifications',
+      badge: unreadBadge(unreadCountQuery.data.value ?? 0),
     },
     {
       title: 'カレンダー',
