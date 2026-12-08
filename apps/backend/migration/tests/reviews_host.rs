@@ -1,6 +1,6 @@
 //! m20261207010000_reviews_host（TASK-667）。`reviews` に `host` / `host_url` を足し、
 //! 既存の連携済みラウンドを GitHub で埋め、一意制約をホスト込みに張り替える。down は
-//! ホストだけが違うラウンドが残っていれば断る。
+//! GitHub 以外のラウンドが残っていれば断る。
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
@@ -145,6 +145,15 @@ async fn backfills_github_and_separates_hosts() {
         "インデックスもホスト込みに作り直す"
     );
 
+    // 埋めた後は DEFAULT を外す（ホストを書き忘れた INSERT を通さない）
+    assert!(
+        exec(&db, &insert_round(3, "org", "app", "", "")).await.is_err(),
+        "host を省いた INSERT は断る"
+    );
+    exec(&db, "SET session_replication_role = origin")
+        .await
+        .unwrap();
+
     // 同じ PR の R1 を Forgejo で足せる。同じホストの重複は断る
     let forgejo = ", host, host_url";
     let forgejo_vals = ", 'forgejo', 'https://code.example.org'";
@@ -183,6 +192,21 @@ async fn backfills_github_and_separates_hosts() {
         vec!["reviews_project_repo_pr_round_host_key"],
         "断ったら何も変えない"
     );
+
+    // Forgejo にしかないラウンドでも戻さない（戻すと GitHub のラウンドとして読まれる）
+    exec(&db, "DELETE FROM reviews WHERE host = 'forgejo'")
+        .await
+        .unwrap();
+    exec(&db, &insert_round(3, "org", "app", forgejo, forgejo_vals))
+        .await
+        .expect("forgejo-only R3");
+    exec(&db, "SET session_replication_role = origin")
+        .await
+        .unwrap();
+    let err = Migrator::down(&db, Some(steps_back_to_target()))
+        .await
+        .expect_err("Forgejo だけのラウンドがある間も down を断る");
+    assert!(err.to_string().contains("Forgejo"), "手順を言う: {err}");
 
     // Forgejo のラウンドを消せば戻せる。列が消え、旧い一意制約とインデックスが戻る
     exec(&db, "DELETE FROM reviews WHERE host = 'forgejo'")

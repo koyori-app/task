@@ -149,6 +149,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             from_pr,
             to_pr,
             from_repo,
+            from_host,
+            from_host_url,
         } => {
             let from_pr = parse_pr_flag("--from-pr", &from_pr)?;
             let to_pr = parse_pr_flag("--to-pr", &to_pr)?;
@@ -178,8 +180,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
                     &CarryOverReviewRequest {
                         from_pr_number: from_pr,
                         from_repo,
-                        from_host: None,
-                        from_host_url: None,
+                        from_host,
+                        from_host_url,
                         to_pr_number: to_pr,
                     },
                 )

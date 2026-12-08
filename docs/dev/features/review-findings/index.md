@@ -242,7 +242,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 
 同じ 3 コマンドは `--host`（`github` / `forgejo`）と `--host-url` も受ける。どちらも `--repo` と一緒に使い、`--repo` が無ければ終了コード 2 で弾く。省略したときのホストの決め方は API と同じである（[API](#api) の読み取りの規則）。
 
-`carry-over` は `--from-repo` で元のリポジトリを指す（値の規則は `--repo` と同じ）。PR 番号が 1 未満、`--from-repo` の形式違い、`--from-repo` が無いまま `--from-pr` と `--to-pr` が同じ、のどれも送信前に終了コード 2 で弾く。
+`carry-over` は `--from-repo` で元のリポジトリを指す（値の規則は `--repo` と同じ）。元のホストは `--from-host`（`github` / `forgejo`）と `--from-host-url` で指す（どちらも `--from-repo` と一緒に使う。省くと API が現在の連携先か、その PR の過去のラウンドから 1 つに決まるホストを使う）。PR 番号が 1 未満、`--from-repo` の形式違い、`--from-repo` が無いまま `--from-pr` と `--to-pr` が同じ、のどれも送信前に終了コード 2 で弾く。
 
 `submit` の JSON の例は次のとおりである。
 

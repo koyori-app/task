@@ -540,6 +540,48 @@ async fn carry_over_sends_the_source_repository() {
     assert_eq!(code, 0);
 }
 
+/// 同名リポジトリが GitHub と Forgejo の両方にあるときは、引き継ぎ元のホストも送る。
+#[tokio::test]
+async fn carry_over_sends_the_source_host() {
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    Mock::given(method("POST"))
+        .and(path(project_path("reviews/carry-over")))
+        .and(body_json(json!({
+            "from_pr_number": 711,
+            "from_repo": "acme/old",
+            "from_host": "forgejo",
+            "from_host_url": "https://code.example.com",
+            "to_pr_number": 712,
+        })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(carry_over_response()))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+
+    let code = harness
+        .run(&[
+            "task",
+            "review",
+            "carry-over",
+            "--project",
+            "APP",
+            "--from-pr",
+            "711",
+            "--to-pr",
+            "712",
+            "--from-repo",
+            "acme/old",
+            "--from-host",
+            "forgejo",
+            "--from-host-url",
+            "https://code.example.com",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+}
+
 #[tokio::test]
 async fn carry_over_rejects_bad_arguments_before_sending() {
     let cases: [(&[&str], &str); 4] = [

@@ -28,6 +28,8 @@ impl MigrationTrait for Migration {
                      ADD COLUMN host_url VARCHAR NOT NULL DEFAULT '';
                  UPDATE reviews SET host = 'github', host_url = 'https://github.com'
                   WHERE repo_owner <> '';
+                 ALTER TABLE reviews ALTER COLUMN host DROP DEFAULT,
+                                     ALTER COLUMN host_url DROP DEFAULT;
                  ALTER TABLE reviews DROP CONSTRAINT {OLD_UNIQUE};
                  ALTER TABLE reviews ADD CONSTRAINT {NEW_UNIQUE}
                      UNIQUE (project_id, repo_owner, repo_name, pr_number, round, host, host_url);
@@ -39,24 +41,21 @@ impl MigrationTrait for Migration {
         Ok(())
     }
 
-    /// ホストだけが違うラウンドが残っていれば戻さない（旧い一意制約を張れない）
+    /// GitHub 以外のラウンドが残っていれば戻さない。列を落とすと GitHub のラウンドとして
+    /// 読まれ、再度の up でも GitHub で埋まって元のホストが分からなくなる（重複も防げる）
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let conn = manager.get_connection();
-        let clashes: i64 = conn
+        let others: i64 = conn
             .query_one_raw(Statement::from_string(
                 manager.get_database_backend(),
-                "SELECT count(*) AS n FROM (
-                     SELECT 1 FROM reviews
-                      GROUP BY project_id, repo_owner, repo_name, pr_number, round
-                     HAVING count(*) > 1
-                 ) AS dup",
+                "SELECT count(*) AS n FROM reviews WHERE host NOT IN ('github', '')",
             ))
             .await?
-            .ok_or_else(|| DbErr::Custom("reviews の重複の件数が返らない".into()))?
+            .ok_or_else(|| DbErr::Custom("reviews の件数が返らない".into()))?
             .try_get("", "n")?;
-        if clashes > 0 {
+        if others > 0 {
             return Err(DbErr::Custom(format!(
-                "reviews にホストだけが違う同じラウンドが {clashes} 組あるので戻せない。\
+                "reviews に GitHub 以外のラウンドが {others} 件あるので戻せない。\
                  Forgejo のラウンド（host <> 'github' かつ host <> ''）を消してから down する"
             )));
         }
