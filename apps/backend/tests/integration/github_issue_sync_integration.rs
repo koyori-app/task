@@ -704,7 +704,8 @@ async fn github_issue_sync_suite() {
     }
 
     // 5. 書き戻し — タスク側の変更を PATCH し、同じ内容の再送・跳ね返りでは書かない
-    {
+    // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
+    Box::pin(async {
         let owner = app.insert_user(false, false).await;
         let tp = app.insert_tenant_project(owner.id).await;
         let (_, done_id) = seed_statuses(&app, tp.project_id).await;
@@ -839,7 +840,8 @@ async fn github_issue_sync_suite() {
         assert_issue_activities(&app, tp.project_id, 1, &["github_issue_imported"]).await;
 
         app.cleanup_user(owner.id).await;
-    }
+    })
+    .await;
 
     // 6. 遅延・再送された古いイベントは新しい内容を巻き戻さない
     {
@@ -1029,7 +1031,8 @@ async fn github_issue_sync_suite() {
     }
 
     // 9. GET /tasks/{id}/forge の issue — 取り込み元と同期した開閉状態を返し、リンクが無ければ null
-    {
+    // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
+    Box::pin(async {
         let owner = app.insert_user(false, false).await;
         let tp = app.insert_tenant_project(owner.id).await;
         let (todo_id, _) = seed_statuses(&app, tp.project_id).await;
@@ -1138,7 +1141,8 @@ async fn github_issue_sync_suite() {
 
         app.reset_session_client();
         app.cleanup_user(owner.id).await;
-    }
+    })
+    .await;
 
     // Issue の本文の取り込みで説明文が上書きされたら、取り込み前の本文を版から戻せる
     // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
