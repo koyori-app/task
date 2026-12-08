@@ -106,7 +106,7 @@ flowchart TD
 
 ### 監査ログに記録するアクション
 
-管理者の操作と、本人によるプロフィール更新を記録する。
+管理者の操作と、本人によるプロフィール更新と、タスクの説明の版の削除を記録する。
 
 | アクション | `resource_type` | トリガー |
 |---|---|---|
@@ -123,6 +123,7 @@ flowchart TD
 | `tenant.delete` | `tenant` | テナントの強制削除（管理者のみ） |
 | `system.settings.update` | `system` | システム設定の変更 |
 | `user.profile.update` | `user` | 本人によるユーザー名・アバターの更新 |
+| `task.description_revision.delete` | `task_description_revision` | [タスクの説明の版](/dev/features/tasks/core#説明文)の削除（`resource_id` は版の ID、`tenant_id` つき） |
 
 `metadata` の形は `openapi.json` から読めないので、アクションごとに次に示す。`user.2fa.reset` の `metadata` は NULL である。
 
@@ -160,13 +161,16 @@ flowchart TD
 
 // user.profile.update
 { "changed_fields": ["username"], "username": { "before": "alice", "after": "alice2" } }
+
+// task.description_revision.delete（版の本文は載せない）
+{ "task_id": "uuid", "project_id": "uuid", "revision_created_at": "...", "revision_editor_id": "uuid" }
 ```
 
 ### 記録のタイミング
 
 操作が成功した後に INSERT する。バリデーションエラーなどの失敗した操作は記録しない。
 
-管理者操作では対象の更新と監査ログの INSERT は別のトランザクションなので、INSERT に失敗すると、操作は成立したまま応答が `500` になる。`user.profile.update` と `tenant.delete` だけは対象の更新・削除と同じトランザクションで記録する。`tenant.delete` は削除より前に INSERT する。
+管理者操作では対象の更新と監査ログの INSERT は別のトランザクションなので、INSERT に失敗すると、操作は成立したまま応答が `500` になる。`user.profile.update`・`tenant.delete`・`task.description_revision.delete` だけは対象の更新・削除と同じトランザクションで記録する。`tenant.delete` は削除より前に INSERT する。
 
 監査ログは追記専用である。更新・削除する API は無く、DB では `app_role` というロールが存在する環境に限り `UPDATE` / `DELETE` を剥奪する。`app_role` は外部プロビジョニング前提で、存在しない環境もある。
 

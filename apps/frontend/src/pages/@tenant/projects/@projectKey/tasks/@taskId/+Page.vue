@@ -8,6 +8,7 @@ import { usePageContext } from 'vike-vue/usePageContext';
 import TaskActivityFilter from '@/components/tasks/TaskActivityFilter.vue';
 import TaskAttachments from '@/components/tasks/TaskAttachments.vue';
 import TaskComments from '@/components/tasks/TaskComments.vue';
+import TaskDescriptionHistoryButton from '@/components/tasks/TaskDescriptionHistoryButton.vue';
 import TaskDetailHub from '@/components/tasks/TaskDetailHub.vue';
 import TaskForgeSection from '@/components/tasks/TaskForgeSection.vue';
 import TaskImplementationPullRequests from '@/components/tasks/TaskImplementationPullRequests.vue';
@@ -184,6 +185,11 @@ const rowMutations = useTaskRowMutations({ tenantId, projectId });
 function onRowStatusChange(task: TaskResponse, statusId: string) {
   void rowMutations.setStatus(task, statusId);
 }
+/** 版の原文をそのまま保存する（空の版は clear_description になる） */
+function restoreDescription(body: string) {
+  onSaveDescription(body || null, { preserveWhitespace: true });
+}
+
 /** 添付ファイルの欄。説明の見出しの 📎 からファイルの選択を開く */
 const attachmentsRef = useTemplateRef<InstanceType<typeof TaskAttachments>>('attachments');
 
@@ -410,6 +416,14 @@ const similarQuery = useSimilarTasks({
       >
         <template #icon><Paperclip class="size-4" aria-hidden="true" /></template>
       </Button>
+      <TaskDescriptionHistoryButton
+        :tenant-id="tenantId"
+        :project-id="projectId"
+        :task-id="taskId"
+        :tenant-display-id="tenantDisplayId"
+        :task="displayTask"
+        @restore="restoreDescription"
+      />
     </template>
     <template v-if="displayTask" #attachments>
       <TaskAttachments

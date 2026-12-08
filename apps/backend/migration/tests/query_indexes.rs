@@ -45,15 +45,15 @@ async fn indexdefs(db: &DatabaseConnection) -> Vec<(String, String)> {
     out
 }
 
-/// この migration を戻すのに要る down の数（後に足された migration も一緒に戻す）。
-/// 末に migration が足されても、down(1) が別の migration を戻さないようにする
-fn steps_back_to_target() -> u32 {
+/// この migration より後に足された migration の数。先にそれらを戻してから
+/// この 1 段だけを down し、後の migration のインデックスが数に混ざらないようにする
+fn later_migrations() -> u32 {
     let migrations = Migrator::migrations();
     let at = migrations
         .iter()
         .position(|migration| migration.name() == "m20261205000000_query_indexes")
         .expect("m20261205000000_query_indexes が登録されている");
-    (migrations.len() - at) as u32
+    (migrations.len() - at - 1) as u32
 }
 
 #[tokio::test]
@@ -83,11 +83,13 @@ async fn up_down_up_manages_exactly_the_eight_indexes() {
         assert!(def.contains("USING btree"), "B-tree: {def}");
         assert!(def.ends_with(tail), "列順と述語: {def}");
     }
-    // 後の migration が自分の down で消すインデックスを数に入れないよう、先にそれらを戻してから数える
-    let later = steps_back_to_target() - 1;
+    let later = later_migrations();
     if later > 0 {
-        Migrator::down(&db, Some(later)).await.expect("down later");
+        Migrator::down(&db, Some(later))
+            .await
+            .expect("down later migrations");
     }
+    assert_eq!(indexdefs(&db).await.len(), EXPECTED.len());
     let total_before: i64 = count_indexes(&db).await;
 
     Migrator::down(&db, Some(1)).await.expect("down");

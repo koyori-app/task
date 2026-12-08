@@ -1,10 +1,14 @@
 // テストケースの一覧（docs/dev/features/account-settings.md から移した）
 // - 更新と永続化、省略項目を壊さないこと、`clear_avatar_url`、空 PATCH、スキーム拒否、長さ制限、未ログイン拒否、Bearer 拒否
+// - 開発者モードの切り替えと監査ログ、同じ値・省略で変えないこと、アバターを消さないこと、未ログイン・PAT・型違いの拒否
 
-use crate::common::TestApp;
+use crate::common::{TestApp, insert_tenant};
 use axum::http::StatusCode;
-use entity::audit_logs;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use entity::{audit_logs, scopes::Scope, users};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
+    QueryFilter,
+};
 
 async fn me_json(app: &TestApp) -> serde_json::Value {
     app.get_me()
@@ -303,4 +307,164 @@ async fn rejects_unauthenticated_request() {
         .patch_json_with_session("/v1/auth/me", serde_json::json!({ "username": "renamed" }))
         .await;
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// 開発者モード（TASK-639）: 既定は無効で、本人の PATCH で切り替わり、監査ログに残る。
+/// 同じ値の再送と、省略した PATCH では変わらず、監査ログも増えない。
+#[tokio::test]
+async fn toggles_developer_mode_and_records_audit() {
+    let mut app = TestApp::new().await;
+
+    let user = app.insert_user(false, false).await;
+    app.reset_session_client();
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+
+    assert_eq!(me_json(&app).await["developer_mode"], false, "既定は無効");
+    let audits_before = profile_audit_count(&app, user.id).await;
+
+    let res = app
+        .patch_json_with_session("/v1/auth/me", serde_json::json!({ "developer_mode": true }))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.json::<serde_json::Value>().await.expect("patch body");
+    assert_eq!(body["developer_mode"], true);
+    assert_eq!(
+        me_json(&app).await["developer_mode"],
+        true,
+        "DB に永続化されている"
+    );
+    assert_eq!(profile_audit_count(&app, user.id).await, audits_before + 1);
+
+    let audit = audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("user.profile.update"))
+        .filter(audit_logs::Column::ActorId.eq(Some(user.id)))
+        .one(&app.state.db)
+        .await
+        .expect("query profile audit log")
+        .expect("profile audit log row");
+    assert_eq!(
+        audit.metadata.expect("metadata")["changed_fields"],
+        serde_json::json!(["developer_mode"])
+    );
+
+    let same = app
+        .patch_json_with_session("/v1/auth/me", serde_json::json!({ "developer_mode": true }))
+        .await;
+    assert_eq!(same.status(), StatusCode::OK, "同じ値の再送も成功する");
+    assert_eq!(
+        profile_audit_count(&app, user.id).await,
+        audits_before + 1,
+        "同じ値なら監査ログを増やさない"
+    );
+
+    let omitted = app
+        .patch_json_with_session("/v1/auth/me", serde_json::json!({ "bio": "x" }))
+        .await;
+    assert_eq!(omitted.status(), StatusCode::OK);
+    assert_eq!(
+        me_json(&app).await["developer_mode"],
+        true,
+        "省略した PATCH では変えない"
+    );
+
+    let off = app
+        .patch_json_with_session(
+            "/v1/auth/me",
+            serde_json::json!({ "developer_mode": false }),
+        )
+        .await;
+    assert_eq!(off.status(), StatusCode::OK);
+    assert_eq!(me_json(&app).await["developer_mode"], false, "無効に戻せる");
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 開発者モードだけの変更で、アップロード済みのアバター（storage key）を消さない。
+#[tokio::test]
+async fn developer_mode_change_keeps_uploaded_avatar() {
+    let mut app = TestApp::new().await;
+
+    let user = app.insert_user(false, false).await;
+    app.reset_session_client();
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+
+    let mut row = users::Entity::find_by_id(user.id)
+        .one(&app.state.db)
+        .await
+        .expect("find user")
+        .expect("user row")
+        .into_active_model();
+    row.avatar_url = Set(Some("https://example.com/v1/avatars/avatar-x.png".into()));
+    row.avatar_storage_key = Set(Some("avatar-x.png".into()));
+    row.update(&app.state.db).await.expect("set avatar");
+
+    let res = app
+        .patch_json_with_session("/v1/auth/me", serde_json::json!({ "developer_mode": true }))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let after = users::Entity::find_by_id(user.id)
+        .one(&app.state.db)
+        .await
+        .expect("find user")
+        .expect("user row");
+    assert!(after.developer_mode);
+    assert_eq!(
+        after.avatar_url.as_deref(),
+        Some("https://example.com/v1/avatars/avatar-x.png")
+    );
+    assert_eq!(after.avatar_storage_key.as_deref(), Some("avatar-x.png"));
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 開発者モードを変えられるのは、本人のセッションだけ。未ログイン・PAT・型違いは拒否し、値は変わらない。
+#[tokio::test]
+async fn rejects_developer_mode_change_without_session_or_with_bad_type() {
+    let mut app = TestApp::new().await;
+
+    let user = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, user.id).await;
+    let pat = app
+        .insert_pat(user.id, tenant_id, vec![Scope::WriteTask], None)
+        .await;
+
+    app.reset_session_client();
+    let anonymous = app
+        .patch_json_with_session("/v1/auth/me", serde_json::json!({ "developer_mode": true }))
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    let by_pat = reqwest::Client::new()
+        .patch(format!("{}/v1/auth/me", app.base_url()))
+        .bearer_auth(&pat)
+        .json(&serde_json::json!({ "developer_mode": true }))
+        .send()
+        .await
+        .expect("pat request");
+    assert_eq!(by_pat.status(), StatusCode::FORBIDDEN);
+
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let bad_type = app
+        .patch_json_with_session(
+            "/v1/auth/me",
+            serde_json::json!({ "developer_mode": "yes" }),
+        )
+        .await;
+    assert_eq!(
+        bad_type.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "型違いは本文の読み取りで拒否"
+    );
+
+    assert_eq!(
+        me_json(&app).await["developer_mode"],
+        false,
+        "拒否された要求で値は変わらない"
+    );
+
+    app.cleanup_user(user.id).await;
 }

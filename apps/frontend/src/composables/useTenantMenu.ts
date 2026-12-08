@@ -1,14 +1,14 @@
-import { toast } from '@koyori-app/ui-vue';
 import { usePageContext } from 'vike-vue/usePageContext';
 import { navigate } from 'vike/client/router';
 import { computed, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue';
 
+import { copyIdWithToast } from '@/composables/useIdCopyMenu';
 import { useMeQuery } from '@/lib/api-vue-query';
 import { useAuthStore } from '@/stores/auth';
 import { useTenantStore, type Tenant } from '@/stores/tenant';
 
 export interface TenantMenuItem {
-  value: 'settings' | 'members' | 'copy-id';
+  value: 'settings' | 'members' | 'copy-id' | 'copy-uuid';
   label: string;
 }
 
@@ -38,6 +38,9 @@ export function useTenantMenu(tenant: MaybeRefOrGetter<Tenant | null>): {
     // メンバー一覧は project にだけ招かれた Guest には 403 が返るので、導線を出さない
     if (target.membership !== 'Guest') result.push({ value: 'members', label: 'メンバー' });
     result.push({ value: 'copy-id', label: '表示 ID をコピー' });
+    if (authStore.user?.developer_mode === true) {
+      result.push({ value: 'copy-uuid', label: 'テナント ID をコピー' });
+    }
     return result;
   });
 
@@ -49,22 +52,13 @@ export function useTenantMenu(tenant: MaybeRefOrGetter<Tenant | null>): {
     void navigate(href);
   }
 
-  async function copyDisplayId(target: Tenant) {
-    try {
-      if (!navigator.clipboard) throw new Error('clipboard is unavailable');
-      await navigator.clipboard.writeText(target.display_id);
-      toast.success('コピーしました');
-    } catch {
-      toast.error('コピーできませんでした');
-    }
-  }
-
   function onSelect(value: string) {
     const target = toValue(tenant);
     if (!target) return;
     if (value === 'settings') go(target, '/settings');
     else if (value === 'members') go(target, '/settings/members');
-    else if (value === 'copy-id') void copyDisplayId(target);
+    else if (value === 'copy-id') void copyIdWithToast(target.display_id);
+    else if (value === 'copy-uuid') void copyIdWithToast(target.id);
   }
 
   return { items, onSelect };

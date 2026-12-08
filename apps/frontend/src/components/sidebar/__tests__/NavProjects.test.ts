@@ -4,6 +4,9 @@ import type { components } from '@/generated/api';
 
 type ProjectNavItem = components['schemas']['ProjectResponse'];
 import NavProjects from '../NavProjects.vue';
+import { createPinia, setActivePinia } from 'pinia';
+import { idCopyMenu } from '@/composables/useIdCopyMenu';
+import { useAuthStore } from '@/stores/auth';
 
 enableAutoUnmount(afterEach);
 
@@ -296,5 +299,63 @@ describe('NavProjects', () => {
     expect(gantt.attributes('aria-current')).toBe('page');
     const tasks = findChildLink(wrapper, '/acme/projects/ALPHA/tasks')!;
     expect(tasks.attributes('aria-current')).toBeUndefined();
+  });
+});
+
+describe('NavProjects の開発者モード', () => {
+  function signIn(developer_mode: boolean) {
+    setActivePinia(createPinia());
+    useAuthStore().setUser({
+      id: 'me',
+      email: 'me@example.com',
+      username: 'me',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+      developer_mode,
+    });
+  }
+
+  function rightClick(element: Element) {
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+    element.dispatchEvent(event);
+    return event;
+  }
+
+  afterEach(() => {
+    idCopyMenu.value = null;
+  });
+
+  it('有効なら見出しの右クリックでプロジェクト ID のメニューを開く', () => {
+    signIn(true);
+    const wrapper = mountNavProjects({});
+    const event = rightClick(findRowButton(wrapper, 'Team Alpha')!.element);
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(idCopyMenu.value).toMatchObject({
+      kind: 'project',
+      id: '00000000-0000-4000-8000-000000000010',
+      name: 'Team Alpha',
+    });
+  });
+
+  it('子のリンクでは標準のメニューを残す', async () => {
+    signIn(true);
+    const wrapper = mountNavProjects({});
+    await findRowButton(wrapper, 'Team Alpha')!.trigger('click');
+    const event = rightClick(findChildLink(wrapper, '/acme/projects/ALPHA/tasks')!.element);
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(idCopyMenu.value).toBeNull();
+  });
+
+  it('無効なら見出しでも標準のメニューを残す', () => {
+    signIn(false);
+    const wrapper = mountNavProjects({});
+    const event = rightClick(findRowButton(wrapper, 'Team Alpha')!.element);
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(idCopyMenu.value).toBeNull();
   });
 });

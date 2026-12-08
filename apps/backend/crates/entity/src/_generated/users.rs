@@ -26,6 +26,7 @@ pub struct Model {
     pub totp_enabled: bool,
     #[sea_orm(column_type = "Text", nullable)]
     pub avatar_storage_key: Option<String>,
+    pub developer_mode: bool,
     #[sea_orm(has_many)]
     pub audit_logs: HasMany<super::audit_logs::Entity>,
     #[sea_orm(has_many)]
@@ -68,6 +69,8 @@ pub struct Model {
     pub task_attachments: HasMany<super::task_attachments::Entity>,
     #[sea_orm(has_many)]
     pub task_comments: HasMany<super::task_comments::Entity>,
+    #[sea_orm(has_many)]
+    pub task_description_revisions: HasMany<super::task_description_revisions::Entity>,
     #[sea_orm(has_many)]
     pub task_timers: HasMany<super::task_timers::Entity>,
     #[sea_orm(has_many)]

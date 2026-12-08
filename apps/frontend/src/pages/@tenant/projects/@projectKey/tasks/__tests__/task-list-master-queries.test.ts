@@ -82,7 +82,6 @@ function mountPage(queryClient: QueryClient) {
         CreateTaskDialog: true,
         ClientOnly: true,
         TaskDetailOverlay: true,
-        TaskDetailPane: true,
       },
     },
   });

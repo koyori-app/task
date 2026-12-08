@@ -90,6 +90,7 @@ mod task_comments_integration;
 mod task_completion_integration;
 mod task_description_limit_integration;
 mod task_description_mentions_integration;
+mod task_description_revisions_integration;
 mod task_extensions_integration;
 mod task_labels_integration;
 mod task_list_integration;

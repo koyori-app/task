@@ -14,6 +14,7 @@ import { PhSidebarSimple } from '@phosphor-icons/vue';
 import { defaultDocument, useEventListener, useMediaQuery } from '@vueuse/core';
 import EmailNotVerified from '@/components/auth/EmailNotVerified.vue';
 import ExternalLinkGuard from '@/components/ExternalLinkGuard.vue';
+import IdCopyMenu from '@/components/IdCopyMenu.vue';
 import { useAuthSession } from '@/composables/useAuthSession';
 import { AUTH_PAGE_PATHS } from '@/lib/auth-pages';
 import { ClientOnly } from 'vike-vue/ClientOnly';
@@ -176,4 +177,5 @@ const AppSidebar = defineAsyncComponent(() => import('@/components/sidebar/AppSi
   </div>
   <Toaster />
   <ExternalLinkGuard />
+  <IdCopyMenu @select="drawerOpen = false" />
 </template>

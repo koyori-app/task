@@ -30,7 +30,12 @@ const alpha: Tenant = {
 const beta: Tenant = { ...alpha, id: 'tenant-2', display_id: 'beta', name: 'Beta' };
 
 /** `authUserId` を渡すと、`/me` がまだ返っていない初回描画を再現できる。 */
-function setup(tenant: Tenant | null, authUserId?: string, routeTenant = 'alpha') {
+function setup(
+  tenant: Tenant | null,
+  authUserId?: string,
+  routeTenant = 'alpha',
+  developerMode = false,
+) {
   const pinia = createPinia();
   setActivePinia(pinia);
   if (authUserId) {
@@ -42,6 +47,7 @@ function setup(tenant: Tenant | null, authUserId?: string, routeTenant = 'alpha'
       is_admin: false,
       is_suspended: false,
       totp_enabled: false,
+      ...(developerMode ? { developer_mode: true } : {}),
     });
   }
   let menu!: ReturnType<typeof useTenantMenu>;
@@ -177,5 +183,27 @@ describe('useTenantMenu', () => {
     await flushPromises();
 
     expect(toast.error).toHaveBeenCalledWith('コピーできませんでした');
+  });
+
+  it('adds the tenant UUID copy only in developer mode', () => {
+    expect(values(setup(alpha, 'owner-1'))).not.toContain('copy-uuid');
+    expect(setup(alpha, 'owner-1', 'alpha', true).items.value.at(-1)).toEqual({
+      value: 'copy-uuid',
+      label: 'テナント ID をコピー',
+    });
+  });
+
+  it.each([
+    ['copy-uuid', 'tenant-1'],
+    ['copy-id', 'alpha'],
+  ])('copies the right id for %s', async (item, copied) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    const menu = setup(alpha, 'owner-1', 'alpha', true);
+
+    menu.onSelect(item);
+    await flushPromises();
+
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(copied);
   });
 });

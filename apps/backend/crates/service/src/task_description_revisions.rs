@@ -1,0 +1,162 @@
+//! タスクの説明文の変更履歴（版）。説明文を書き換えるのと同じトランザクションで残す。
+//! 規則は docs/dev/features/tasks/1.core.md の「説明文」。
+
+use chrono::Utc;
+use sea_orm::{
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect,
+    prelude::{DateTimeWithTimeZone, Uuid},
+};
+
+use crate::error::AppError;
+use entity::task_description_revisions;
+
+/// 1 タスクに残す版の上限。越えたら古い順に消す
+pub const MAX_REVISIONS: u64 = 100;
+
+/// 一覧用（本文を読まない）
+#[derive(Debug, Clone, FromQueryResult)]
+pub struct RevisionMeta {
+    pub id: Uuid,
+    pub created_at: DateTimeWithTimeZone,
+    pub editor_id: Option<Uuid>,
+}
+
+async fn insert<C: ConnectionTrait>(
+    txn: &C,
+    task_id: Uuid,
+    body: &str,
+    editor: Option<Uuid>,
+    at: DateTimeWithTimeZone,
+) -> Result<(), AppError> {
+    task_description_revisions::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        task_id: Set(task_id),
+        body: Set(body.to_string()),
+        editor_id: Set(editor),
+        created_at: Set(at),
+    }
+    .insert(txn)
+    .await?;
+    Ok(())
+}
+
+/// 最新の版（`created_at DESC, id DESC` の先頭）
+async fn latest<C: ConnectionTrait>(
+    conn: &C,
+    task_id: Uuid,
+) -> Result<Option<task_description_revisions::Model>, AppError> {
+    Ok(task_description_revisions::Entity::find()
+        .filter(task_description_revisions::Column::TaskId.eq(task_id))
+        .order_by_desc(task_description_revisions::Column::CreatedAt)
+        .order_by_desc(task_description_revisions::Column::Id)
+        .one(conn)
+        .await?)
+}
+
+/// 説明文の書き換えを版に残す。タスク行を書き換えるトランザクションの中から呼ぶ。
+///
+/// 説明文が変わらなければ何もしない（NULL と空文字は同じ）。最新の版が書き換え前の本文と
+/// 違えば（版が無い場合を含む）、先に書き換え前の本文を編集者なし・`before_at` で版にする。
+pub async fn record<C: ConnectionTrait>(
+    txn: &C,
+    task_id: Uuid,
+    before: Option<&str>,
+    before_at: DateTimeWithTimeZone,
+    after: Option<&str>,
+    editor: Option<Uuid>,
+) -> Result<(), AppError> {
+    let before = before.unwrap_or("");
+    let after = after.unwrap_or("");
+    if before == after {
+        return Ok(());
+    }
+    if latest(txn, task_id)
+        .await?
+        .is_none_or(|rev| rev.body != before)
+    {
+        insert(txn, task_id, before, None, before_at).await?;
+    }
+    insert(txn, task_id, after, editor, Utc::now().into()).await?;
+    prune(txn, task_id).await
+}
+
+async fn prune<C: ConnectionTrait>(txn: &C, task_id: Uuid) -> Result<(), AppError> {
+    let stale: Vec<Uuid> = task_description_revisions::Entity::find()
+        .select_only()
+        .column(task_description_revisions::Column::Id)
+        .filter(task_description_revisions::Column::TaskId.eq(task_id))
+        .order_by_desc(task_description_revisions::Column::CreatedAt)
+        .order_by_desc(task_description_revisions::Column::Id)
+        .offset(MAX_REVISIONS)
+        .into_tuple()
+        .all(txn)
+        .await?;
+    if !stale.is_empty() {
+        task_description_revisions::Entity::delete_many()
+            .filter(task_description_revisions::Column::Id.is_in(stale))
+            .exec(txn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// 新しい順
+pub async fn list<C: ConnectionTrait>(
+    conn: &C,
+    task_id: Uuid,
+) -> Result<Vec<RevisionMeta>, AppError> {
+    Ok(task_description_revisions::Entity::find()
+        .select_only()
+        .column(task_description_revisions::Column::Id)
+        .column(task_description_revisions::Column::CreatedAt)
+        .column(task_description_revisions::Column::EditorId)
+        .filter(task_description_revisions::Column::TaskId.eq(task_id))
+        .order_by_desc(task_description_revisions::Column::CreatedAt)
+        .order_by_desc(task_description_revisions::Column::Id)
+        .limit(MAX_REVISIONS)
+        .into_model::<RevisionMeta>()
+        .all(conn)
+        .await?)
+}
+
+pub async fn get<C: ConnectionTrait>(
+    conn: &C,
+    task_id: Uuid,
+    revision_id: Uuid,
+) -> Result<Option<task_description_revisions::Model>, AppError> {
+    Ok(task_description_revisions::Entity::find_by_id(revision_id)
+        .filter(task_description_revisions::Column::TaskId.eq(task_id))
+        .one(conn)
+        .await?)
+}
+
+/// 版を 1 つ消す。最新の版は現在の説明文と同じなので消さない（`ConflictDetail`）。
+///
+/// 呼び出し側はタスク行を `FOR UPDATE` で取ったトランザクションを渡す。`record` と直列にして、
+/// 最新の判定が版の追加とずれないようにするため。
+pub async fn delete<C: ConnectionTrait>(
+    txn: &C,
+    task_id: Uuid,
+    revision_id: Uuid,
+) -> Result<(), AppError> {
+    if latest(txn, task_id)
+        .await?
+        .is_some_and(|rev| rev.id == revision_id)
+    {
+        return Err(AppError::ConflictDetail(
+            "現在の説明と同じ最新の版は削除できません".into(),
+        ));
+    }
+    let result = task_description_revisions::Entity::delete_many()
+        .filter(task_description_revisions::Column::Id.eq(revision_id))
+        .filter(task_description_revisions::Column::TaskId.eq(task_id))
+        .exec(txn)
+        .await?;
+    if result.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}

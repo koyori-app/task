@@ -108,6 +108,8 @@ export function activityText(item: ActivityItem): string {
       return 'コメントを編集しました';
     case 'comment_deleted':
       return 'コメントを削除しました';
+    case 'description_revision_deleted':
+      return '説明の変更履歴から版を削除しました';
     case 'archived':
       return 'タスクをアーカイブしました';
     case 'forge_merge_effects_acknowledged': {

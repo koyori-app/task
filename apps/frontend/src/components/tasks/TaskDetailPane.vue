@@ -5,6 +5,7 @@ import { computed, nextTick, ref, useTemplateRef, watch } from 'vue';
 import TaskActivityFilter from '@/components/tasks/TaskActivityFilter.vue';
 import TaskAttachments from '@/components/tasks/TaskAttachments.vue';
 import TaskComments from '@/components/tasks/TaskComments.vue';
+import TaskDescriptionHistoryButton from '@/components/tasks/TaskDescriptionHistoryButton.vue';
 import TaskDetailHub from '@/components/tasks/TaskDetailHub.vue';
 import TaskForgeSection from '@/components/tasks/TaskForgeSection.vue';
 import TaskImplementationPullRequests from '@/components/tasks/TaskImplementationPullRequests.vue';
@@ -30,26 +31,16 @@ type TaskResponse = components['schemas']['TaskResponse'];
 /** 説明の KEY-N リンク（remark-kfm-task-ref）が指すタスク */
 export type TaskRefLink = { projectKey: string; seqKey: string; href: string };
 
-const props = withDefaults(
-  defineProps<{
-    /** ルートの tenant セグメント（表示ID） */
-    tenantDisplayId: string;
-    /** プロジェクトの key */
-    projectKey: string;
-    /** タスク識別子（URL と同じ seq key 形式。例: "ENG-42"） */
-    taskId: string;
-    /**
-     * 詳細の並び。分割ビューは幅が狭いので 1 カラム（`pane`）、
-     * オーバーレイは広いので詳細ページと同じ 3 カラム（`page`）にする。
-     */
-    layout?: 'page' | 'pane';
-    /** 器が閉じる手段を持つ場合（オーバーレイの × など）は自前の閉じるボタンを出さない */
-    showCloseButton?: boolean;
-    /** 正の値で、読み込み後にブロック関係の欄へ送る。値を進めるたびに送り直す */
-    focusBlockingNonce?: number;
-  }>(),
-  { layout: 'pane', showCloseButton: true },
-);
+const props = defineProps<{
+  /** ルートの tenant セグメント（表示ID） */
+  tenantDisplayId: string;
+  /** プロジェクトの key */
+  projectKey: string;
+  /** タスク識別子（URL と同じ seq key 形式。例: "ENG-42"） */
+  taskId: string;
+  /** 正の値で、読み込み後にブロック関係の欄へ送る。値を進めるたびに送り直す */
+  focusBlockingNonce?: number;
+}>();
 
 const profileHref = (userId: string) => userProfileHref(props.tenantDisplayId, userId);
 const paneRoot = ref<HTMLElement | null>(null);
@@ -293,6 +284,11 @@ const renderedDescription = useRenderedDescription(
   () => displayTask.value?.mentions,
 );
 
+/** 版の原文をそのまま保存する（空の版は clear_description になる） */
+function restoreDescription(body: string) {
+  onSaveDescription(body || null, { preserveWhitespace: true });
+}
+
 const similarQuery = useSimilarTasks({
   tenantId,
   projectId,
@@ -322,7 +318,6 @@ function onDeleteDialogCancel(event: Event) {
       <TaskDetailHub
         :reaction-controller="reactionController"
         :current-user-id="currentUserId"
-        :layout="layout"
         :profile-href="profileHref"
         :tenant-id="tenantId"
         :mention-tenant="tenantDisplayId"
@@ -444,6 +439,14 @@ function onDeleteDialogCancel(event: Event) {
           >
             <template #icon><Paperclip class="size-4" aria-hidden="true" /></template>
           </Button>
+          <TaskDescriptionHistoryButton
+            :tenant-id="tenantId"
+            :project-id="projectId"
+            :task-id="taskId"
+            :tenant-display-id="tenantDisplayId"
+            :task="displayTask"
+            @restore="restoreDescription"
+          />
         </template>
         <template v-if="displayTask" #attachments>
           <TaskAttachments
@@ -505,16 +508,6 @@ function onDeleteDialogCancel(event: Event) {
           </TaskComments>
         </template>
         <template #header-actions>
-          <Button
-            v-if="showCloseButton"
-            type="button"
-            variant="ghost"
-            ariaLabel="詳細を閉じる"
-            title="閉じる"
-            @click="emit('close')"
-          >
-            <template #icon><X class="size-4" /></template>
-          </Button>
           <dialog
             ref="deleteDialogRef"
             class="fixed top-1/2 left-1/2 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-lg border bg-background p-6 shadow-lg backdrop:bg-black/50 open:flex open:flex-col open:gap-4"

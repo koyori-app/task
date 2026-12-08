@@ -167,6 +167,7 @@ pub async fn register(
         is_suspended: Set(false),
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
+        developer_mode: Set(false),
     };
 
     let insert_result = with_transaction::<Uuid, AuthError, _>(&state.db, |txn| {
@@ -362,6 +363,7 @@ pub async fn update_me(
         bio,
         avatar_url,
         clear_avatar_url,
+        developer_mode,
     } = payload;
 
     let current = user.0;
@@ -390,6 +392,12 @@ pub async fn update_me(
     {
         active.avatar_url = Set(Some(avatar_url));
         changed_fields.push("avatar_url");
+    }
+    if let Some(value) = developer_mode
+        && value != current.developer_mode
+    {
+        active.developer_mode = Set(value);
+        changed_fields.push("developer_mode");
     }
 
     // 指定の有無ではなく現在値との差を見て、同じ値の UPDATE と空の監査ログを残さない。

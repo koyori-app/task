@@ -272,6 +272,62 @@ export function useDeclineInvitationMutation() {
   return apiClient.useMutation('delete', '/v1/invitations/{invitation_id}');
 }
 
+/** 一覧とサイドバーの未読数は、この前方一致の queryKey でまとめて invalidate する */
+export const NOTIFICATIONS_PATH = '/v1/users/me/notifications' as const;
+const NOTIFICATIONS_PAGE_SIZE = 30;
+
+async function fetchNotifications(query: { limit: number; cursor?: string }, signal: AbortSignal) {
+  const { data, error, response } = await fetchClient.GET(NOTIFICATIONS_PATH, {
+    params: { query },
+    signal,
+  });
+  if (!response.ok || !data) {
+    throw Object.assign(new Error(error?.message ?? 'Notification list unavailable'), {
+      status: response.status,
+    });
+  }
+  return data;
+}
+
+export function useNotificationsQuery() {
+  return useInfiniteQuery({
+    queryKey: ['get', NOTIFICATIONS_PATH, 'list'],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam, signal }) =>
+      fetchNotifications(
+        { limit: NOTIFICATIONS_PAGE_SIZE, cursor: pageParam ?? undefined },
+        signal,
+      ),
+    getNextPageParam: (lastPage) =>
+      typeof lastPage.next_cursor === 'string' && lastPage.next_cursor.length > 0
+        ? lastPage.next_cursor
+        : undefined,
+    retry: false,
+  });
+}
+
+/** サイドバーの未読数。通知を届ける SSE が無いので 60 秒ごとに取り直す */
+export function useUnreadNotificationCountQuery() {
+  return useQuery({
+    queryKey: ['get', NOTIFICATIONS_PATH, 'unread-count'],
+    queryFn: async ({ signal }) => {
+      const data = await fetchNotifications({ limit: 1 }, signal);
+      return typeof data.unread_count === 'number' ? data.unread_count : 0;
+    },
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useMarkNotificationReadMutation() {
+  return apiClient.useMutation('patch', '/v1/users/me/notifications/{id}/read');
+}
+
+export function useMarkAllNotificationsReadMutation() {
+  return apiClient.useMutation('patch', '/v1/users/me/notifications/read-all');
+}
+
 /** 有効な OAuth ログインプロバイダー一覧（backend 起動時に固定されるため長めにキャッシュ）。 */
 export function useOAuthProvidersQuery() {
   return apiClient.useQuery('get', '/v1/auth/oauth/providers', undefined, {
@@ -630,6 +686,39 @@ export const driveFileRevisionQueryOptions = (
 ) =>
   apiClient.queryOptions('get', DRIVE_FILE_REVISION_PATH, {
     params: { path: { tenant_id: tenantId ?? '', id: fileId, revision_id: revisionId } },
+  });
+
+const TASK_DESCRIPTION_REVISIONS_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions' as const;
+export const TASK_DESCRIPTION_REVISION_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions/{revision_id}' as const;
+
+/** タスクの説明の版の一覧（新しい順、本文なし） */
+export const taskDescriptionRevisionsQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  projectId: ProjectUuid | null | undefined,
+  taskId: string,
+) =>
+  apiClient.queryOptions('get', TASK_DESCRIPTION_REVISIONS_PATH, {
+    params: { path: { tenant_id: tenantId ?? '', project_id: projectId ?? '', id: taskId } },
+  });
+
+/** タスクの説明の 1 つの版（本文つき。版は書き換わらない） */
+export const taskDescriptionRevisionQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  projectId: ProjectUuid | null | undefined,
+  taskId: string,
+  revisionId: string,
+) =>
+  apiClient.queryOptions('get', TASK_DESCRIPTION_REVISION_PATH, {
+    params: {
+      path: {
+        tenant_id: tenantId ?? '',
+        project_id: projectId ?? '',
+        id: taskId,
+        revision_id: revisionId,
+      },
+    },
   });
 
 /**
