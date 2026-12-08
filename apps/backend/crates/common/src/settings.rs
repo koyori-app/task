@@ -276,6 +276,11 @@ impl Settings {
             .as_ref()
             .ok_or(crate::error::AppError::NotFound)
     }
+
+    /// Issue の同期を動かせるホストが 1 つでもあるか
+    pub fn any_forge_issue_sync_enabled(&self) -> bool {
+        self.github_app.is_some() || self.forgejo.is_some()
+    }
 }
 
 /// docker-compose の `${VAR:-}` は未設定を空文字で渡すので、空は未設定として読む。
