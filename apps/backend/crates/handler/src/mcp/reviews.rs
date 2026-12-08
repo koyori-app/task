@@ -136,6 +136,12 @@ struct PrArgs {
     /// Repository to read as owner/name (default: the current integration)
     #[serde(default, deserialize_with = "blank_as_none")]
     repo: Option<String>,
+    /// Host of the repository (github, forgejo). Use with repo (default: the current integration, or the only host with rounds for it)
+    #[serde(default, deserialize_with = "blank_as_none")]
+    host: Option<String>,
+    /// URL of the host (e.g. https://github.com). Use with repo
+    #[serde(default, deserialize_with = "blank_as_none")]
+    host_url: Option<String>,
     /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
     #[serde(default, deserialize_with = "blank_as_none")]
     tenant: Option<String>,
@@ -150,6 +156,12 @@ struct ListReviewFindingsArgs {
     /// Repository to read as owner/name (default: the current integration)
     #[serde(default, deserialize_with = "blank_as_none")]
     repo: Option<String>,
+    /// Host of the repository (github, forgejo). Use with repo (default: the current integration, or the only host with rounds for it)
+    #[serde(default, deserialize_with = "blank_as_none")]
+    host: Option<String>,
+    /// URL of the host (e.g. https://github.com). Use with repo
+    #[serde(default, deserialize_with = "blank_as_none")]
+    host_url: Option<String>,
     /// Filter by state (open, fixing, fixed, verified, deferred, rejected)
     state: Option<Vec<StateArg>>,
     /// Filter by severity (high, medium, low, nit)
@@ -217,6 +229,12 @@ struct CarryOverReviewArgs {
     /// Repository of the source pull request as owner/name (default: the current integration)
     #[serde(default, deserialize_with = "blank_as_none")]
     from_repo: Option<String>,
+    /// Host of the source repository (github, forgejo). Use with from_repo
+    #[serde(default, deserialize_with = "blank_as_none")]
+    from_host: Option<String>,
+    /// URL of the source host (e.g. https://github.com). Use with from_repo
+    #[serde(default, deserialize_with = "blank_as_none")]
+    from_host_url: Option<String>,
     /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
     #[serde(default, deserialize_with = "blank_as_none")]
     tenant: Option<String>,
@@ -394,6 +412,12 @@ impl TaskMcp {
         if let Some(repo) = args.repo {
             query.push(("repo", repo));
         }
+        if let Some(host) = args.host {
+            query.push(("host", host));
+        }
+        if let Some(host_url) = args.host_url {
+            query.push(("host_url", host_url));
+        }
         if let Some(state) = csv(args.state, StateArg::as_str) {
             query.push(("state", state));
         }
@@ -427,6 +451,12 @@ impl TaskMcp {
         let mut query: Vec<(&str, String)> = vec![("pr", args.pr.to_string())];
         if let Some(repo) = args.repo {
             query.push(("repo", repo));
+        }
+        if let Some(host) = args.host {
+            query.push(("host", host));
+        }
+        if let Some(host_url) = args.host_url {
+            query.push(("host_url", host_url));
         }
         let mut segments = vec![
             "v1",
@@ -523,6 +553,8 @@ impl TaskMcp {
         let body = to_body(&CarryOverReviewRequest {
             from_pr_number: args.from_pr,
             from_repo: args.from_repo,
+            from_host: args.from_host,
+            from_host_url: args.from_host_url,
             to_pr_number: args.to_pr,
         })?;
 

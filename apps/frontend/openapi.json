@@ -17455,6 +17455,24 @@
             }
           },
           {
+            "name": "host",
+            "in": "query",
+            "description": "見るホスト（`PrQuery::host` と同じ）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "host_url",
+            "in": "query",
+            "description": "見るホストの URL（`PrQuery::host_url` と同じ）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "state",
             "in": "query",
             "description": "状態での絞り込み（カンマ区切り。例: `open,fixed`）",
@@ -17889,6 +17907,24 @@
             "name": "repo",
             "in": "query",
             "description": "見るリポジトリ（`owner/name`）。既定は現在の連携先\n\n連携を差し替える前のラウンドや、連携を張る前に溜めたラウンド（空文字で指定）を\n読むために使う。無いと「履歴として残る」と言いながら読む手段が無い（仕様 §5）。",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "host",
+            "in": "query",
+            "description": "見るホスト（`github` / `forgejo`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "host_url",
+            "in": "query",
+            "description": "見るホストの URL（`https://github.com` など）。`repo` と一緒に使う",
             "required": false,
             "schema": {
               "type": "string"
@@ -18415,6 +18451,24 @@
             "name": "repo",
             "in": "query",
             "description": "見るリポジトリ（`owner/name`）。既定は現在の連携先\n\n連携を差し替える前のラウンドや、連携を張る前に溜めたラウンド（空文字で指定）を\n読むために使う。無いと「履歴として残る」と言いながら読む手段が無い（仕様 §5）。",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "host",
+            "in": "query",
+            "description": "見るホスト（`github` / `forgejo`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "host_url",
+            "in": "query",
+            "description": "見るホストの URL（`https://github.com` など）。`repo` と一緒に使う",
             "required": false,
             "schema": {
               "type": "string"
@@ -31815,6 +31869,14 @@
         "description": "別の PR の未解決の指摘を、この PR の新しいラウンドへ引き継ぐ（TASK-495）。\n\n元 PR の記録は変えない。引き継ぎ先は現在の連携先に限る。",
         "required": ["from_pr_number", "to_pr_number"],
         "properties": {
+          "from_host": {
+            "type": ["string", "null"],
+            "description": "引き継ぎ元のホスト（`github` / `forgejo`）。`from_repo` と一緒に使う。\n省略すると現在の連携先、無ければ過去のラウンドから 1 つに決まるホスト"
+          },
+          "from_host_url": {
+            "type": ["string", "null"],
+            "description": "引き継ぎ元のホストの URL（`https://github.com` など）。`from_repo` と一緒に使う"
+          },
           "from_pr_number": {
             "type": "integer",
             "format": "int32",
@@ -35549,6 +35611,10 @@
           "host": {
             "type": ["string", "null"],
             "description": "PR 行のホスト（`github` など）。PR 行が無ければ `null`"
+          },
+          "host_url": {
+            "type": ["string", "null"],
+            "description": "連携先のホストの URL（`https://github.com` など）。連携が無ければ `null`。\nwebhook がまだ届かず `html_url` が無くても、PR へのリンクを組むのに使う"
           },
           "html_url": {
             "type": ["string", "null"],

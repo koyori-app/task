@@ -765,6 +765,12 @@ pub enum ReviewCommand {
         /// Repository of the source PR (default: the current integration; "" for rounds recorded before it)
         #[arg(long = "from-repo", value_name = "owner/name")]
         from_repo: Option<String>,
+        /// Host of the source repository (github, forgejo). Needs --from-repo (default: the current integration, or the only host with rounds for it)
+        #[arg(long = "from-host", requires = "from_repo")]
+        from_host: Option<String>,
+        /// URL of the source host (e.g. https://github.com). Needs --from-repo
+        #[arg(long = "from-host-url", value_name = "url", requires = "from_repo")]
+        from_host_url: Option<String>,
     },
     /// List reviewed pull requests across the tenants this token can access (filter by tenant with the global --tenant; TASK_TENANT and tenant in .koyori-task.yaml are not used)
     PullRequests {
@@ -797,6 +803,12 @@ pub enum ReviewCommand {
         /// Repository to read (default: the current integration; "" for rounds recorded before it)
         #[arg(long, value_name = "owner/name")]
         repo: Option<String>,
+        /// Host of the repository (github, forgejo). Needs --repo (default: the current integration, or the only host with rounds for it)
+        #[arg(long, requires = "repo")]
+        host: Option<String>,
+        /// URL of the host (e.g. https://github.com). Needs --repo
+        #[arg(long, value_name = "url", requires = "repo")]
+        host_url: Option<String>,
         /// Filter by state (open,fixing,fixed,verified,deferred,rejected)
         #[arg(long, value_name = "states")]
         state: Option<String>,
@@ -815,6 +827,12 @@ pub enum ReviewCommand {
         /// Repository to read (default: the current integration; "" for rounds recorded before it)
         #[arg(long, value_name = "owner/name")]
         repo: Option<String>,
+        /// Host of the repository (github, forgejo). Needs --repo (default: the current integration, or the only host with rounds for it)
+        #[arg(long, requires = "repo")]
+        host: Option<String>,
+        /// URL of the host (e.g. https://github.com). Needs --repo
+        #[arg(long, value_name = "url", requires = "repo")]
+        host_url: Option<String>,
     },
     /// Move a finding to a new state
     Resolve {
@@ -871,6 +889,12 @@ pub enum ReviewCommand {
         /// Repository to read (default: the current integration; "" for rounds recorded before it)
         #[arg(long, value_name = "owner/name")]
         repo: Option<String>,
+        /// Host of the repository (github, forgejo). Needs --repo (default: the current integration, or the only host with rounds for it)
+        #[arg(long, requires = "repo")]
+        host: Option<String>,
+        /// URL of the host (e.g. https://github.com). Needs --repo
+        #[arg(long, value_name = "url", requires = "repo")]
+        host_url: Option<String>,
         /// Commit to compare with the reviewed HEAD (default: git rev-parse HEAD)
         #[arg(long, value_name = "sha")]
         head: Option<String>,

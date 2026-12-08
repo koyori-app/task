@@ -11,6 +11,8 @@
 
 `task review pull-requests --state open,unknown --unresolved` は、トークンが読めるテナントを横断してレビュー済み PR を一覧にする。テナント・プロジェクトを絞るときは `--tenant`・`--project` を明示する。`--project` にキーを渡す場合は対象テナントと `read:project` が必要で、テナントを名前で渡す場合は `read:tenant` が必要になる。未解決の指摘がない PR は `--unresolved=false` で絞れる。ページの指定には `--limit`・`--page` を使う。
 
+`task review list` / `rounds` / `summary` は、`--repo owner/name` に加えて `--host`（`github` / `forgejo`）と `--host-url` でホストを指せる（どちらも `--repo` と一緒に使う）。`task review carry-over` の引き継ぎ元も、`--from-repo` と一緒に `--from-host` / `--from-host-url` で指せる。`--repo` だけなら現在の連携先が同じ `owner/name` のときそのホスト、無ければその PR の過去のラウンドのホストが 1 つならそれを読み、2 つ以上なら API が 409（`ambiguous-pull-request-host`）を返すので `--host` を足す。
+
 ## 導入
 
 `v*` タグを push すると GitHub Release にバイナリが添付される

@@ -272,6 +272,8 @@ async fn review_summary_comment_is_created_once_and_then_edited() {
             pr_number: PR_NUMBER,
             repo_owner: REPO_OWNER.into(),
             repo_name: REPO_NAME.into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
         apalis::prelude::Data::new(state.clone()),
     )
@@ -340,6 +342,8 @@ async fn an_existing_summary_comment_is_updated_in_place() {
             pr_number: PR_NUMBER,
             repo_owner: REPO_OWNER.into(),
             repo_name: REPO_NAME.into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
         apalis::prelude::Data::new(job_state(&app)),
     )
@@ -444,6 +448,8 @@ async fn consecutive_transitions_coalesce_into_one_summary_update() {
             pr_number: PR_NUMBER,
             repo_owner: REPO_OWNER.into(),
             repo_name: REPO_NAME.into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
         apalis::prelude::Data::new(state.clone()),
     )
@@ -591,6 +597,8 @@ async fn the_pull_request_author_is_notified_once() {
         pr_number: PR_NUMBER,
         repo_owner: REPO_OWNER.into(),
         repo_name: REPO_NAME.into(),
+        host: "github".into(),
+        host_url: "https://github.com".into(),
     };
     let state = job_state(&app);
     let processing = tokio::spawn(async move {
@@ -650,6 +658,8 @@ async fn the_pull_request_author_is_notified_once() {
             pr_number: PR_NUMBER,
             repo_owner: REPO_OWNER.into(),
             repo_name: REPO_NAME.into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
         apalis::prelude::Data::new(job_state(&app)),
     )
@@ -685,6 +695,8 @@ async fn the_pull_request_author_is_notified_once() {
                 pr_number: PR_NUMBER,
                 repo_owner: REPO_OWNER.into(),
                 repo_name: REPO_NAME.into(),
+                host: "github".into(),
+                host_url: "https://github.com".into(),
             },
             apalis::prelude::Data::new(job_state(&app)),
         )
@@ -863,6 +875,8 @@ async fn a_concurrent_summary_update_is_retried_instead_of_overwriting() {
         pr_number: PR_NUMBER,
         repo_owner: REPO_OWNER.into(),
         repo_name: REPO_NAME.into(),
+        host: "github".into(),
+        host_url: "https://github.com".into(),
     };
     let queued_before = queued_summary_jobs(&app, tp.project_id).await;
     job::review_summary::process(job.clone(), apalis::prelude::Data::new(state.clone()))
@@ -982,6 +996,8 @@ async fn a_third_party_marker_does_not_hijack_the_summary_comment() {
             pr_number: PR_NUMBER,
             repo_owner: REPO_OWNER.into(),
             repo_name: REPO_NAME.into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
         apalis::prelude::Data::new(state),
     )
@@ -1045,6 +1061,8 @@ async fn a_project_without_integration_skips_the_comment() {
             // 連携が無いプロジェクトのラウンドは、控えも空文字列になる
             repo_owner: String::new(),
             repo_name: String::new(),
+            host: String::new(),
+            host_url: String::new(),
         },
         apalis::prelude::Data::new(job_state(&app)),
     )
@@ -1139,6 +1157,8 @@ async fn a_job_enqueued_for_another_repository_clears_its_own_pending_flag() {
             pr_number: PR_NUMBER,
             repo_owner: REPO_OWNER.into(),
             repo_name: REPO_NAME.into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
         apalis::prelude::Data::new(job_state(&app)),
     )
@@ -1355,6 +1375,8 @@ async fn scenario(
                 carried_from_review_id: Set(None),
                 carried_by: Set(None),
                 created_at: Set(now.into()),
+                host: Set("github".into()),
+                host_url: Set("https://github.com".into()),
             }
             .insert(&app.state.db)
             .await
@@ -1407,6 +1429,8 @@ async fn scenario(
             pr_number: PR_NUMBER,
             repo_owner: REPO_OWNER.into(),
             repo_name: REPO_NAME.into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
         apalis::prelude::Data::new(job_state(&app)),
     )
@@ -2660,6 +2684,8 @@ async fn a_pull_request_with_only_carried_findings_is_unreviewed_and_not_approve
             pr_number: PR_NUMBER,
             repo_owner: REPO_OWNER.into(),
             repo_name: REPO_NAME.into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
         apalis::prelude::Data::new(job_state(&app)),
     )

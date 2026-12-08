@@ -97,6 +97,8 @@ async fn review_summary_is_enqueued_with_capped_attempts() {
             pr_number: 1,
             repo_owner: "acme".into(),
             repo_name: "backend".into(),
+            host: "github".into(),
+            host_url: "https://github.com".into(),
         },
     )
     .await

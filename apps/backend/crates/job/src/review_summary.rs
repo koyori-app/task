@@ -84,12 +84,39 @@ pub struct ReviewSummaryJob {
     pub repo_owner: String,
     /// 投入時に見ていたリポジトリ名。連携が無ければ空文字列。
     pub repo_name: String,
+    /// 投入時に見ていたホスト（`github` / `forgejo`）。連携が無ければ空文字列。
+    /// これを持たない旧いジョブは、リポジトリがあれば GitHub として読む（[`Self::host`]）
+    #[serde(default)]
+    pub host: String,
+    /// 投入時に見ていたホストの URL。連携が無ければ空文字列
+    #[serde(default)]
+    pub host_url: String,
 }
 
 impl ReviewSummaryJob {
-    /// 印とロックの鍵。投入側 [`enqueue_best_effort`] が使うものと同じ形。
+    /// 投入時のホストと URL。`host` の無い旧いジョブで、リポジトリがあれば GitHub。
+    fn host(&self) -> (&str, &str) {
+        if self.host.is_empty() && !self.repo_owner.is_empty() {
+            (
+                service::forge::integration::GITHUB_HOST,
+                service::forge::integration::GITHUB_HOST_URL,
+            )
+        } else {
+            (&self.host, &self.host_url)
+        }
+    }
+
+    /// 印とロックの鍵。投入側 [`enqueue_best_effort`] も同じものを使う。
+    ///
+    /// GitHub と未連携は今までの形（`owner/name`）のまま。移行をまたいだ印とロックが
+    /// 同じ鍵で効き続ける。ほかのホストは、同名のリポジトリと混ざらないようホストを前に付ける
     fn repo_key(&self) -> String {
-        format!("{}/{}", self.repo_owner, self.repo_name)
+        let repo = format!("{}/{}", self.repo_owner, self.repo_name);
+        match self.host() {
+            ("", _) => repo,
+            (host, _) if host == service::forge::integration::GITHUB_HOST => repo,
+            (host, host_url) => format!("{host}:{host_url}:{repo}"),
+        }
     }
 }
 
@@ -147,10 +174,13 @@ async fn enqueue_after(
 /// 投稿に失敗してもジョブ側の呼び出し元（API）を巻き込まないよう、
 /// enqueue の失敗は警告に留める。合流の判定に使う Redis が落ちている場合も
 /// 同じで、そのときは合流せずに積む（要約が止まるより、多めに書きに行く方がよい）。
+#[allow(clippy::too_many_arguments)]
 pub async fn enqueue_best_effort(
     storage: &ReviewSummaryStorage,
     redis: &RedisConnection,
     project_id: Uuid,
+    host: &str,
+    host_url: &str,
     repo_owner: &str,
     repo_name: &str,
     pr_number: i32,
@@ -158,10 +188,14 @@ pub async fn enqueue_best_effort(
     enqueue_best_effort_after(
         storage,
         redis,
-        project_id,
-        repo_owner,
-        repo_name,
-        pr_number,
+        ReviewSummaryJob {
+            project_id,
+            pr_number,
+            repo_owner: repo_owner.to_owned(),
+            repo_name: repo_name.to_owned(),
+            host: host.to_owned(),
+            host_url: host_url.to_owned(),
+        },
         Duration::ZERO,
     )
     .await
@@ -171,15 +205,13 @@ pub async fn enqueue_best_effort(
 async fn enqueue_best_effort_after(
     storage: &ReviewSummaryStorage,
     redis: &RedisConnection,
-    project_id: Uuid,
-    repo_owner: &str,
-    repo_name: &str,
-    pr_number: i32,
+    job: ReviewSummaryJob,
     delay: Duration,
 ) {
     // 印の鍵とペイロードのリポジトリは必ず同じもとから作る。別々に渡すと、
     // 実行側が「印を立てたのと違うキー」を消しに行く形に戻せてしまう
-    let repo = format!("{repo_owner}/{repo_name}");
+    let repo = job.repo_key();
+    let (project_id, pr_number) = (job.project_id, job.pr_number);
     match service::github::review_summary_queue::try_mark_pending(
         redis, project_id, &repo, pr_number,
     )
@@ -196,18 +228,7 @@ async fn enqueue_best_effort_after(
         }
     }
 
-    if let Err(e) = enqueue_after(
-        storage,
-        ReviewSummaryJob {
-            project_id,
-            pr_number,
-            repo_owner: repo_owner.to_owned(),
-            repo_name: repo_name.to_owned(),
-        },
-        delay,
-    )
-    .await
-    {
+    if let Err(e) = enqueue_after(storage, job, delay).await {
         tracing::warn!(error = %e, %project_id, pr_number, "enqueue review summary failed");
         // 積めなかったフラグを残すと、TTL のあいだ以降の更新まで合流で捨てられる
         if let Err(e) = service::github::review_summary_queue::clear_pending(
@@ -234,12 +255,17 @@ pub async fn process(job: ReviewSummaryJob, state: Data<JobState>) -> Result<(),
     // 投入から実行までの間に連携が差し替わっていたら、このジョブの出番は終わり。
     // 印だけ落として抜ける（残すと、そのリポジトリの以降の遷移が捨てられる）。
     // 新しい連携先ぶんの更新は、そちらの遷移が自前で積む
-    if repo.owner != job.repo_owner || repo.name != job.repo_name {
+    let (job_host, job_host_url) = job.host();
+    if repo.owner != job.repo_owner
+        || repo.name != job.repo_name
+        || repo.host != job_host
+        || repo.host_url != job_host_url
+    {
         tracing::info!(
             project_id = %job.project_id,
             pr = job.pr_number,
             enqueued_for = %repo_key,
-            current = %format!("{}/{}", repo.owner, repo.name),
+            current = %format!("{}:{}:{}/{}", repo.host, repo.host_url, repo.owner, repo.name),
             "linked repository changed since enqueue; skipping"
         );
         if let Err(e) = service::github::review_summary_queue::clear_pending(
@@ -320,10 +346,7 @@ async fn requeue_after_lock_conflict(job: &ReviewSummaryJob, state: &JobState, r
     enqueue_best_effort_after(
         &state.review_summary_storage,
         &state.redis_client,
-        job.project_id,
-        &job.repo_owner,
-        &job.repo_name,
-        job.pr_number,
+        job.clone(),
         Duration::from_secs(LOCK_RETRY_DELAY_SECS),
     )
     .await;
@@ -927,6 +950,8 @@ mod tests {
             pr_number: 618,
             repo_owner: "koyori-app".into(),
             repo_name: "task".into(),
+            host: "forgejo".into(),
+            host_url: "https://code.example.org".into(),
         };
         let value = serde_json::to_value(&job).expect("serialize job");
         let mut keys: Vec<&str> = value
@@ -938,7 +963,58 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            vec!["pr_number", "project_id", "repo_name", "repo_owner"]
+            vec![
+                "host",
+                "host_url",
+                "pr_number",
+                "project_id",
+                "repo_name",
+                "repo_owner"
+            ]
+        );
+    }
+
+    /// `host` の無い旧いジョブ（移行の前に積まれたもの）は GitHub のジョブとして読み、
+    /// 印とロックの鍵も今までの `owner/name` のまま
+    #[test]
+    fn old_payload_without_host_is_read_as_github() {
+        let job: ReviewSummaryJob = serde_json::from_value(serde_json::json!({
+            "project_id": Uuid::nil(),
+            "pr_number": 10,
+            "repo_owner": "org",
+            "repo_name": "app",
+        }))
+        .expect("deserialize old job");
+        assert_eq!(job.host(), ("github", "https://github.com"));
+        assert_eq!(job.repo_key(), "org/app");
+
+        // 未連携のラウンドはホストも空のまま
+        let unlinked: ReviewSummaryJob = serde_json::from_value(serde_json::json!({
+            "project_id": Uuid::nil(),
+            "pr_number": 10,
+            "repo_owner": "",
+            "repo_name": "",
+        }))
+        .expect("deserialize unlinked job");
+        assert_eq!(unlinked.host(), ("", ""));
+        assert_eq!(unlinked.repo_key(), "/");
+    }
+
+    /// 同名のリポジトリでも、GitHub と Forgejo の印・ロックは別の鍵になる
+    #[test]
+    fn repo_key_separates_hosts() {
+        let job = |host: &str, host_url: &str| ReviewSummaryJob {
+            project_id: Uuid::nil(),
+            pr_number: 10,
+            repo_owner: "org".into(),
+            repo_name: "app".into(),
+            host: host.into(),
+            host_url: host_url.into(),
+        };
+        assert_eq!(job("github", "https://github.com").repo_key(), "org/app");
+        assert_eq!(
+            job("forgejo", "https://code.example.org").repo_key(),
+            "forgejo:https://code.example.org:org/app"
         );
     }
 }
