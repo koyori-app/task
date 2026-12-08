@@ -9,7 +9,7 @@ enableAutoUnmount(afterEach);
 afterEach(() => vi.unstubAllGlobals());
 
 // 表（view=table）の期限の列で、完了の状態にある task を期限切れにしないことを確かめる。
-// 頁の組み立ては task-list-split-focus.test.ts と同じ。
+// 頁の組み立ては task-list-blocked.test.ts と同じ。
 const tenant = {
   id: 'tenant-1',
   display_id: 'acme',
@@ -132,7 +132,6 @@ function mountTable() {
         CreateTaskDialog: true,
         ClientOnly: true,
         TaskDetailOverlay: true,
-        TaskDetailPane: true,
       },
     },
   });

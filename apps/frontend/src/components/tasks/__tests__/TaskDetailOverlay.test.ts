@@ -2,19 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, mount } from '@vue/test-utils';
 
 // 器の中身は自前で API を叩くので、下書きの入力欄だけの代役にする。
-// 読み込み中などペインが × を描かない状態と同じく、代役は × を描かない
-const paneProps = vi.hoisted(() => ({ last: null as Record<string, unknown> | null }));
+// ペインは × を描かないので、代役も描かない
 vi.mock('@/components/tasks/TaskDetailPane.vue', async () => {
   const { defineComponent, h } = await import('vue');
   return {
     default: defineComponent({
       name: 'TaskDetailPane',
-      props: { showCloseButton: { type: Boolean, default: true } },
       emits: ['close'],
-      setup: (props) => () => {
-        paneProps.last = { ...props };
-        return h('div', [h('textarea', { id: 'draft' })]);
-      },
+      setup: () => () => h('div', [h('textarea', { id: 'draft' })]),
     }),
   };
 });
@@ -75,12 +70,6 @@ describe('TaskDetailOverlay', () => {
     mountOverlay();
 
     expect(document.querySelectorAll('button[aria-label="詳細を閉じる"]')).toHaveLength(1);
-  });
-
-  it('ペインには showCloseButton: false を渡し、× を二重にしない', () => {
-    mountOverlay();
-
-    expect(paneProps.last).toMatchObject({ showCloseButton: false });
   });
 
   it('閉じている間は閉じるボタンを描かない', () => {

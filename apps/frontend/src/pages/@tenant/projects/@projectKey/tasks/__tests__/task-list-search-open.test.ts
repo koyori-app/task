@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi, beforeAll } from 'vitest';
 import {
-  LazyTaskDetailPane,
   LazyTaskDetailOverlay,
   LazyCreateTaskDialog,
   preloadLazyComponents,
@@ -137,7 +136,6 @@ function mountPage(search: Record<string, string>) {
         CreateTaskDialog: true,
         ClientOnly: true,
         TaskDetailOverlay: true,
-        TaskDetailPane: true,
       },
     },
   });
@@ -163,9 +161,7 @@ function click(link: Element) {
 }
 
 // 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
-beforeAll(() =>
-  preloadLazyComponents(LazyTaskDetailPane, LazyTaskDetailOverlay, LazyCreateTaskDialog),
-);
+beforeAll(() => preloadLazyComponents(LazyTaskDetailOverlay, LazyCreateTaskDialog));
 
 describe('タスク一覧のリンクからタスクを開く', () => {
   it('広い画面の List 表示で検索結果を開くと、オーバーレイに出してページ遷移しない', async () => {
@@ -186,36 +182,60 @@ describe('タスク一覧のリンクからタスクを開く', () => {
   it.each([
     ['検索結果', { view: 'table', q: 'OAuth' }],
     ['通常一覧', { view: 'table' }],
-  ])('広い画面の Table 表示で%sを開くと、右ペインに出してページ遷移しない', async (_, search) => {
-    stubFetch();
-    const wrapper = mountPage(search);
-    if ('q' in search && search.q) {
-      await vi.waitFor(() =>
+  ])(
+    '広い画面の Table 表示で%sを開くと、オーバーレイに出してページ遷移しない',
+    async (_, search) => {
+      stubFetch();
+      const wrapper = mountPage(search);
+      if ('q' in search && search.q) {
+        await vi.waitFor(() =>
+          expect(
+            vi
+              .mocked(fetch)
+              .mock.calls.some(
+                ([r]) =>
+                  String((r as Request).url).includes('/tasks?') &&
+                  new URL((r as Request).url).searchParams.get('q') === 'OAuth',
+              ),
+          ).toBe(true),
+        );
         expect(
           vi
             .mocked(fetch)
-            .mock.calls.some(
-              ([r]) =>
-                String((r as Request).url).includes('/tasks?') &&
-                new URL((r as Request).url).searchParams.get('q') === 'OAuth',
-            ),
-        ).toBe(true),
-      );
-      expect(
-        vi
-          .mocked(fetch)
-          .mock.calls.some(([r]) => String((r as Request).url).includes('/tasks/search')),
-      ).toBe(false);
-    }
+            .mock.calls.some(([r]) => String((r as Request).url).includes('/tasks/search')),
+        ).toBe(false);
+      }
 
-    const { event, reachedDocument } = click(await findTaskLink(wrapper));
+      const { event, reachedDocument } = click(await findTaskLink(wrapper));
 
-    expect(event.defaultPrevented).toBe(true);
-    expect(reachedDocument).not.toHaveBeenCalled();
-    expect(navigate).not.toHaveBeenCalled();
-    await vi.waitFor(() =>
-      expect(wrapper.getComponent({ name: 'TaskDetailPane' }).props('taskId')).toBe('ENG-1'),
-    );
+      expect(event.defaultPrevented).toBe(true);
+      expect(reachedDocument).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+      await vi.waitFor(() => {
+        const overlay = wrapper.getComponent({ name: 'TaskDetailOverlay' });
+        expect(overlay.props('open')).toBe(true);
+        expect(overlay.props('taskId')).toBe('ENG-1');
+      });
+      expect(wrapper.findComponent({ name: 'TaskDetailPane' }).exists()).toBe(false);
+    },
+  );
+
+  it('Table 表示のオーバーレイで子タスクを開くと親を積み、閉じると親へ戻る', async () => {
+    stubFetch();
+    const wrapper = mountPage({ view: 'table' });
+    const overlay = () => wrapper.getComponent({ name: 'TaskDetailOverlay' });
+
+    click(await findTaskLink(wrapper));
+    await vi.waitFor(() => expect(overlay().props('taskId')).toBe('ENG-1'));
+
+    overlay().vm.$emit('open-task', { seq_id: 2 });
+    await vi.waitFor(() => expect(overlay().props('taskId')).toBe('ENG-2'));
+
+    overlay().vm.$emit('update:open', false);
+    await vi.waitFor(() => {
+      expect(overlay().props('open')).toBe(true);
+      expect(overlay().props('taskId')).toBe('ENG-1');
+    });
   });
 
   it('狭い画面で検索結果を開くと、詳細ページへ遷移してオーバーレイは出さない', async () => {

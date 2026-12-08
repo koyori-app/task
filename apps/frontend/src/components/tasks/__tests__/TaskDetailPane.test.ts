@@ -138,13 +138,12 @@ describe('TaskDetailPane', () => {
     expect(capturedParams!.taskId()).toBe('ENG-42');
   });
 
-  it('閉じるタブのクリックで close を emit する', async () => {
+  it('自前の閉じるボタンは描かない（閉じるのは器のオーバーレイ）', () => {
     const wrapper = mountPane();
-    await wrapper.get('button[aria-label="詳細を閉じる"]').trigger('click');
-    expect(wrapper.emitted('close')).toBeTruthy();
+    expect(wrapper.find('button[aria-label="詳細を閉じる"]').exists()).toBe(false);
   });
 
-  // オーバーレイもこのペインを描くので、ここの配線で右ペインとオーバーレイの両方を見る
+  // ペインを描くのはオーバーレイなので、ここの配線でオーバーレイを見る
   it('savedField が parent_task_id のときだけサブタスク欄へ parentSaved を渡す', async () => {
     const wrapper = mountPane();
     expect(wrapper.getComponent(TaskSubtaskPanel).props('parentSaved')).toBe(false);

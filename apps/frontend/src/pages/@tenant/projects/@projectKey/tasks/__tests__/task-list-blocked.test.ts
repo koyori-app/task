@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
 import {
-  LazyTaskDetailPane,
   LazyTaskDetailOverlay,
   LazyCreateTaskDialog,
   preloadLazyComponents,
@@ -131,7 +130,6 @@ function mountPage(search: Record<string, string>, pinia: Pinia = createPinia())
         CreateTaskDialog: true,
         ClientOnly: true,
         TaskDetailOverlay: true,
-        TaskDetailPane: true,
       },
     },
   });
@@ -145,9 +143,7 @@ const banner = (w: ReturnType<typeof mountPage>) => w.find('[data-hidden-blocked
 const marks = (w: ReturnType<typeof mountPage>) => w.findAll('[data-task-block-mark]');
 
 // 開くまで読まない部品を先に読み、開いたその描画で出す（遅延読み込みそのものは別の試験で見る）
-beforeAll(() =>
-  preloadLazyComponents(LazyTaskDetailPane, LazyTaskDetailOverlay, LazyCreateTaskDialog),
-);
+beforeAll(() => preloadLazyComponents(LazyTaskDetailOverlay, LazyCreateTaskDialog));
 
 describe('開いた時点でブロック中を隠す', () => {
   it('URL に q が無ければ -is:blocked を検索欄に出し、URL には書かない', async () => {
@@ -266,15 +262,15 @@ describe('ブロック関係を編集', () => {
     expect(overlay().props('focusBlockingNonce')).toBe(0);
   });
 
-  it('広い Table では右ペインで開き、ブロック関係へ送る', async () => {
+  it('広い Table でもオーバーレイで開き、ブロック関係へ送る', async () => {
     stubFetch();
     const w = mountPage({ view: 'table' });
     await vi.waitFor(() => expect(marks(w).length).toBeGreaterThan(0));
     await marks(w)[0]!.trigger('click');
     await vi.waitFor(() => {
-      const pane = w.getComponent({ name: 'TaskDetailPane' });
-      expect(pane.props('taskId')).toBe('ENG-1');
-      expect(pane.props('focusBlockingNonce')).toBeGreaterThan(0);
+      const overlay = w.getComponent({ name: 'TaskDetailOverlay' });
+      expect(overlay.props('taskId')).toBe('ENG-1');
+      expect(overlay.props('focusBlockingNonce')).toBeGreaterThan(0);
     });
   });
 
