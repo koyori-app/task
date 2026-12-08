@@ -146,6 +146,8 @@ impl From<&GithubIssue> for IssueUpdate {
 /// - `integration` の行を同じトランザクションで共有ロックし、行がもう無ければ（解除・
 ///   繋ぎ直し・別ホストへの切り替えの後）何も書かない（`integration::hold_generation`）。
 ///   リンクの表はホスト共通なので、古い連携の結果が新しい連携のリンクを書き換えないようにする
+/// - 続けて Issue のロック（[`lock_issue`]）を取り、同じ Issue の書き戻しの完了を待つ。書き戻しの
+///   `PATCH` の後・リンクの更新の前に取った写しで、`PATCH` の間に保存し直したタスクを上書きしない
 /// - Issue の `updated_at` が最後に適用した時刻以前なら何もしない（古いイベントの巻き戻し防止）
 ///
 /// ロックの外で取った内容（GitHub の配信・取り込みの一覧）はこちらを通す。
@@ -159,6 +161,7 @@ pub async fn apply_issue(
         txn.rollback().await?;
         return Ok(());
     }
+    lock_issue(&txn, integration.id(), issue.number).await?;
     apply_issue_in(&txn, integration, issue, Freshness::Snapshot).await?;
     txn.commit().await?;
     Ok(())
