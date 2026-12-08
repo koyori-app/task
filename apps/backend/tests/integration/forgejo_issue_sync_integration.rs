@@ -867,6 +867,59 @@ async fn a_save_during_the_push_survives_the_bounce() {
     assert!(!fx.link(1).await.expect("link 1").pending_push);
 }
 
+/// 取り込みも書き戻しと同じ Issue のロックを待つ。PATCH の後・リンクの更新の前に一覧を取っても、
+/// PATCH の途中で保存し直した内容を書き戻した内容で上書きしない。
+#[tokio::test]
+async fn an_import_during_the_push_keeps_the_save() {
+    let mut fx = setup().await;
+    let task_id = import_and_edit_task(&mut fx).await;
+    fx.mount_slow_edit_issue(1, std::time::Duration::from_millis(1500))
+        .await;
+    // 取り込みの一覧は、書き戻した内容（PATCH の応答と同じ時刻）を返す
+    let mut pushed = issue(&fx.mock, 1, "書き戻す題", "open", "2026-12-02T00:00:00Z");
+    pushed["body"] = "新しい本文".into();
+    Mock::given(method("GET"))
+        .and(path(fx.mock.api(&format!("/repos/{OWNER}/{NAME}/issues"))))
+        .and(query_param("type", "issues"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([pushed])))
+        .with_priority(1)
+        .mount(&fx.mock.server)
+        .await;
+    let task_path = format!(
+        "/v1/tenants/{}/projects/{}/tasks/{task_id}",
+        fx.tp.tenant_id, fx.tp.project_id
+    );
+
+    let (push, status, import) = tokio::join!(
+        fx.run(GithubIssueSyncJob::Push { task_id }),
+        async {
+            // PATCH の途中で利用者がもう一度保存する
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            fx.app
+                .put_json_with_session(&task_path, json!({ "title": "保存し直した題" }))
+                .await
+                .status()
+        },
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            fx.run(GithubIssueSyncJob::Import {
+                project_id: fx.tp.project_id,
+                lock_token: None,
+            })
+            .await
+        }
+    );
+    push.expect("push job");
+    import.expect("import job");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fx.task(task_id).await.title,
+        "保存し直した題",
+        "取り込みで保存し直した内容を戻さない"
+    );
+    assert!(fx.link(1).await.expect("link 1").pending_push);
+}
+
 #[tokio::test]
 async fn a_push_does_not_write_after_the_disconnect_commits() {
     use sea_orm::TransactionTrait;
