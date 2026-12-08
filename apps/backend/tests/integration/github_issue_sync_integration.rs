@@ -1188,6 +1188,90 @@ async fn github_issue_sync_suite() {
             .collect();
         assert_eq!(bodies, [("書き換えた本文", None), ("再現手順", None)]);
 
+        // 取り込みの途中で利用者が説明を書き換えて元の版を消しても、取り込みが古い本文を
+        // 版に補完し直さない（取り込みはタスク行をロックしてから説明文を読む）
+        // 1 つの future が大きくなるとスタックが溢れるので、ここも別の future にする
+        let deleted_id = revisions[0].id;
+        Box::pin(async {
+            use sea_orm::{QuerySelect, TransactionTrait, sea_query::LockType};
+            let user_txn = app.state.db.begin().await.expect("begin user txn");
+            let locked = tasks::Entity::find_by_id(task_id)
+                .lock(LockType::Update)
+                .one(&user_txn)
+                .await
+                .expect("lock task")
+                .expect("task");
+            let db = app.state.db.clone();
+            let project_id = tp.project_id;
+            let sync = tokio::spawn(async move {
+                apply_issue_event(
+                    &db,
+                    project_id,
+                    &serde_json::json!({
+                        "action": "edited",
+                        "issue": issue_json(1, "ログインできない", Some("取り込みの本文"), "open", T_PUSH),
+                    }),
+                )
+                .await
+            });
+            // 取り込みがタスク行のロック待ちに入るまで待つ
+            let mut waiting = false;
+            for _ in 0..100 {
+                let row = app
+                    .state
+                    .db
+                    .query_one_raw(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                    ))
+                    .await
+                    .expect("pg_stat_activity")
+                    .expect("row");
+                if row.try_get::<i64>("", "n").expect("n") > 0 {
+                    waiting = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(waiting, "取り込みがタスク行のロックを待つ");
+            let before_at = locked.updated_at;
+            let mut active: tasks::ActiveModel = locked.into();
+            active.description = Set(Some("利用者の本文".into()));
+            active.updated_at = Set(chrono::Utc::now().into());
+            active.update(&user_txn).await.expect("user edit");
+            backend::utils::task_description_revisions::record(
+                &user_txn,
+                task_id,
+                Some("書き換えた本文"),
+                before_at,
+                Some("利用者の本文"),
+                Some(owner.id),
+            )
+            .await
+            .expect("record user edit");
+            backend::utils::task_description_revisions::delete(&user_txn, task_id, deleted_id)
+                .await
+                .expect("delete revision");
+            user_txn.commit().await.expect("commit user txn");
+            sync.await.expect("join").expect("apply during edit");
+
+            let bodies: Vec<String> = task_description_revisions::Entity::find()
+                .filter(task_description_revisions::Column::TaskId.eq(task_id))
+                .order_by_desc(task_description_revisions::Column::CreatedAt)
+                .all(&app.state.db)
+                .await
+                .expect("query revisions")
+                .into_iter()
+                .map(|r| r.body)
+                .collect();
+            assert_eq!(
+                bodies,
+                ["取り込みの本文", "利用者の本文", "再現手順"],
+                "消した版の本文が取り込みで戻らない"
+            );
+        })
+        .await;
+
         app.cleanup_user(owner.id).await;
     })
     .await;

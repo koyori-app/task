@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { History, Paperclip, X } from '@lucide/vue';
+import { Paperclip, X } from '@lucide/vue';
 import { computed, nextTick, ref, useTemplateRef, watch } from 'vue';
 
 import TaskActivityFilter from '@/components/tasks/TaskActivityFilter.vue';
 import TaskAttachments from '@/components/tasks/TaskAttachments.vue';
 import TaskComments from '@/components/tasks/TaskComments.vue';
-import TaskDescriptionHistory from '@/components/tasks/TaskDescriptionHistory.vue';
+import TaskDescriptionHistoryButton from '@/components/tasks/TaskDescriptionHistoryButton.vue';
 import TaskDetailHub from '@/components/tasks/TaskDetailHub.vue';
 import TaskForgeSection from '@/components/tasks/TaskForgeSection.vue';
 import TaskImplementationPullRequests from '@/components/tasks/TaskImplementationPullRequests.vue';
@@ -20,7 +20,7 @@ import { useTaskRowMutations } from '@/composables/useTaskRowMutations';
 import { useTaskActivities } from '@/composables/useTaskActivities';
 import { useReactions } from '@/composables/useReactions';
 import { useTaskComments } from '@/composables/useTaskComments';
-import { renderOnServer, useRenderedDescription } from '@/composables/useRenderedDescription';
+import { useRenderedDescription } from '@/composables/useRenderedDescription';
 import { useTaskDetail } from '@/composables/useTaskDetail';
 import { useSimilarTasks } from '@/composables/useSimilarTasks';
 import { useMeQuery } from '@/lib/api-vue-query';
@@ -284,25 +284,9 @@ const renderedDescription = useRenderedDescription(
   () => displayTask.value?.mentions,
 );
 
-// ---- 説明の変更履歴（初めて開いたときに mount する） ----
-const historyMounted = ref(false);
-const historyOpen = ref(false);
-function openHistory() {
-  historyMounted.value = true;
-  historyOpen.value = true;
-}
-function renderHistoryMarkdown(markdown: string) {
-  return renderOnServer({
-    description: markdown,
-    scope: `task-history-${props.taskId}`,
-    tenant: props.tenantDisplayId,
-    mentions: displayTask.value?.mentions,
-  }).then((rendered) => rendered.html);
-}
 /** 版の原文をそのまま保存する（空の版は clear_description になる） */
 function restoreDescription(body: string) {
   onSaveDescription(body || null, { preserveWhitespace: true });
-  historyOpen.value = false;
 }
 
 const similarQuery = useSimilarTasks({
@@ -455,17 +439,12 @@ function onDeleteDialogCancel(event: Event) {
           >
             <template #icon><Paperclip class="size-4" aria-hidden="true" /></template>
           </Button>
-          <Button type="button" variant="ghost" ariaLabel="説明の変更履歴" @click="openHistory">
-            <template #icon><History class="size-4" aria-hidden="true" /></template>
-          </Button>
-          <TaskDescriptionHistory
-            v-if="historyMounted && tenantId && projectId"
-            v-model:open="historyOpen"
+          <TaskDescriptionHistoryButton
             :tenant-id="tenantId"
             :project-id="projectId"
             :task-id="taskId"
-            :current="displayTask.description ?? ''"
-            :render-markdown="renderHistoryMarkdown"
+            :tenant-display-id="tenantDisplayId"
+            :task="displayTask"
             @restore="restoreDescription"
           />
         </template>

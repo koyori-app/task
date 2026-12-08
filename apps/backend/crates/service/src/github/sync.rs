@@ -164,7 +164,10 @@ pub async fn apply_issue(
             txn.commit().await?;
             return Ok(());
         }
+        // 説明文は行ロックの下で読む。読んだ後に利用者が書き換えて版を消すと、古い本文を
+        // 版に補完し直してしまう（削除した版が復活する）
         let task = tasks::Entity::find_by_id(link.task_id)
+            .lock(LockType::Update)
             .one(&txn)
             .await?
             .ok_or_else(|| anyhow::anyhow!("linked task {} is gone", link.task_id))?;
