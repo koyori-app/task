@@ -3,6 +3,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { TenantUuid } from '@/lib/api-ids';
+import { driveFileRevisionQueryOptions } from '@/lib/api-vue-query';
 import DocumentHistory from '../DocumentHistory.vue';
 
 enableAutoUnmount(afterEach);
@@ -44,11 +45,19 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function mountHistory(canRestore = true) {
+type Row = { id: string; at: string; by: string; canDelete?: boolean };
+const ROWS: Row[] = [
+  { id: 'r2', at: '2026-12-02T01:00:00Z', by: 'hanako' },
+  { id: 'r1', at: '2026-12-01T00:00:00Z', by: '' },
+];
+
+function mountHistory(canRestore = true, revisions: Row[] = ROWS) {
   return mount(DocumentHistory, {
     props: {
-      tenantId: 'tenant-1' as TenantUuid,
-      fileId: 'file-1',
+      revisions,
+      listError: false,
+      revisionOptions: (id: string) =>
+        driveFileRevisionQueryOptions('tenant-1' as TenantUuid, 'file-1', id),
       current: '今日は雨です\n\n追記\n',
       canRestore,
     },
@@ -104,5 +113,42 @@ describe('DocumentHistory', () => {
     await flushPromises();
     expect(viewer(wrapper).querySelector('.doc-diff-added')?.textContent).toBe('雨');
     expect(wrapper.text()).not.toContain('この版に戻す');
+  });
+
+  it('書いた人の無い版は名前の行を出さない', async () => {
+    const wrapper = mountHistory();
+    await flushPromises();
+    const rows = wrapper.findAll('[data-revision]');
+    expect(rows[0]!.findAll('span')).toHaveLength(1);
+    expect(rows[1]!.findAll('span')).toHaveLength(0);
+  });
+
+  it('canDelete の行にだけ削除ボタンを出し、押すと版を選ばずに delete を出す', async () => {
+    const wrapper = mountHistory(true, [
+      { ...ROWS[0]!, canDelete: false },
+      { ...ROWS[1]!, canDelete: true },
+    ]);
+    await flushPromises();
+    const buttons = wrapper.findAll('[data-revision-delete]');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0]!.attributes('aria-label')).toBe('この版を削除');
+    await buttons[0]!.trigger('click');
+    expect(wrapper.emitted('delete')).toEqual([['r1']]);
+    expect(wrapper.findAll('[data-revision]')[1]!.attributes('aria-current')).toBeUndefined();
+  });
+
+  it('canDelete を渡さなければ削除ボタンを出さない（ドキュメントの表示は変わらない）', async () => {
+    const wrapper = mountHistory();
+    await flushPromises();
+    expect(wrapper.find('[data-revision-delete]').exists()).toBe(false);
+  });
+
+  it('選んでいた版が一覧から消えたら「現在」に戻す', async () => {
+    const wrapper = mountHistory();
+    await flushPromises();
+    await wrapper.findAll('[data-revision]')[1]!.trigger('click');
+    await wrapper.setProps({ revisions: [ROWS[0]!] });
+    const current = wrapper.findAll('nav button')[0]!;
+    expect(current.attributes('aria-current')).toBe('true');
   });
 });

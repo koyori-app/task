@@ -29,6 +29,7 @@ import {
   DRIVE_FILES_PATH,
   driveFileContentQueryOptions,
   driveFileQueryOptions,
+  driveFileRevisionQueryOptions,
   driveFileRevisionsQueryOptions,
   driveFileTasksQueryOptions,
   fetchClient,
@@ -68,6 +69,7 @@ const DocumentHistory = defineAsyncComponent(() => import('./DocumentHistory.vue
 
 type CreatedTask = components['schemas']['TaskDetailResponse'];
 type DriveFile = components['schemas']['DriveFileResponse'];
+type FileRevision = components['schemas']['FileRevisionSummary'];
 type EditorHandle = {
   getMarkdown: () => string;
   focus: () => void;
@@ -434,6 +436,19 @@ function selectOutline(item: OutlineItem) {
 // ---- 変更履歴 ----
 const historyOpen = ref(false);
 const historyCurrent = ref('');
+const historyListQuery = useQuery(
+  computed(() => ({
+    ...driveFileRevisionsQueryOptions(props.tenantId, props.fileId),
+    enabled: historyOpen.value,
+  })),
+);
+const historyRevisions = computed(() =>
+  ((historyListQuery.data.value?.revisions ?? []) as FileRevision[]).map((revision) => ({
+    id: revision.id,
+    at: revision.updated_at,
+    by: revision.editors.map((editor) => editor.username).join('、'),
+  })),
+);
 function openHistory() {
   historyCurrent.value = editorRef.value?.getMarkdown() ?? content.value ?? '';
   historyOpen.value = true;
@@ -602,8 +617,9 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
         />
         <DocumentHistory
           v-if="historyOpen"
-          :tenant-id="tenantId"
-          :file-id="fileId"
+          :revisions="historyRevisions"
+          :list-error="historyListQuery.isError.value"
+          :revision-options="(id: string) => driveFileRevisionQueryOptions(tenantId, fileId, id)"
           :current="historyCurrent"
           :can-restore="canWrite && status === 'synced'"
           :render-markdown="renderMarkdown"

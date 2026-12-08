@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { Paperclip } from '@lucide/vue';
+import { Paperclip, X } from '@lucide/vue';
 import { computed, nextTick, ref, useTemplateRef, watch } from 'vue';
 
 import TaskActivityFilter from '@/components/tasks/TaskActivityFilter.vue';
 import TaskAttachments from '@/components/tasks/TaskAttachments.vue';
 import TaskComments from '@/components/tasks/TaskComments.vue';
+import TaskDescriptionHistoryButton from '@/components/tasks/TaskDescriptionHistoryButton.vue';
 import TaskDetailHub from '@/components/tasks/TaskDetailHub.vue';
 import TaskForgeSection from '@/components/tasks/TaskForgeSection.vue';
 import TaskImplementationPullRequests from '@/components/tasks/TaskImplementationPullRequests.vue';
@@ -283,6 +284,11 @@ const renderedDescription = useRenderedDescription(
   () => displayTask.value?.mentions,
 );
 
+/** 版の原文をそのまま保存する（空の版は clear_description になる） */
+function restoreDescription(body: string) {
+  onSaveDescription(body || null, { preserveWhitespace: true });
+}
+
 const similarQuery = useSimilarTasks({
   tenantId,
   projectId,
@@ -433,6 +439,14 @@ function onDeleteDialogCancel(event: Event) {
           >
             <template #icon><Paperclip class="size-4" aria-hidden="true" /></template>
           </Button>
+          <TaskDescriptionHistoryButton
+            :tenant-id="tenantId"
+            :project-id="projectId"
+            :task-id="taskId"
+            :tenant-display-id="tenantDisplayId"
+            :task="displayTask"
+            @restore="restoreDescription"
+          />
         </template>
         <template v-if="displayTask" #attachments>
           <TaskAttachments

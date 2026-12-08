@@ -132,6 +132,15 @@ pub fn routes() -> OpenApiRouter<AppState> {
                         .routes(routes!(crate::handlers::task_comments::update_comment))
                         .routes(routes!(crate::handlers::task_comments::delete_comment))
                         .routes(routes!(crate::handlers::task_comments::list_activities))
+                        .routes(routes!(
+                            crate::handlers::task_description_revisions::list_task_description_revisions
+                        ))
+                        .routes(routes!(
+                            crate::handlers::task_description_revisions::get_task_description_revision
+                        ))
+                        .routes(routes!(
+                            crate::handlers::task_description_revisions::delete_task_description_revision
+                        ))
                         .routes(routes!(crate::handlers::reactions::add_task_reaction))
                         .routes(routes!(crate::handlers::reactions::remove_task_reaction))
                         .routes(routes!(

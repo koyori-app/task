@@ -38,6 +38,7 @@ pub mod schedule;
 pub mod sprints;
 pub mod statuses;
 pub mod task_comments;
+pub mod task_description_revisions;
 pub mod task_extensions;
 pub mod task_notifications;
 pub mod task_types;

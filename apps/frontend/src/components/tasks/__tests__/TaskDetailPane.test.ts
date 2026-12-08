@@ -29,6 +29,7 @@ const task: TaskDetail = {
 
 const confirmDelete = vi.fn();
 const onChangeParent = vi.fn();
+const onSaveDescription = vi.fn();
 const savedFieldRef = ref<string | null>(null);
 // 既定は未解決（他のテストで取得を走らせない）。似ているタスクのテストだけ値を入れる
 const resolvedIds = {
@@ -68,7 +69,7 @@ vi.mock('@/composables/useTaskDetail', () => ({
       isError: computed(() => false),
       onStatusChange: vi.fn(),
       onSaveTitle: vi.fn(),
-      onSaveDescription: vi.fn(),
+      onSaveDescription,
       onSaveProgressPct: vi.fn(),
       onSaveSoftDeadline: vi.fn(),
       onSaveHardDeadline: vi.fn(),
@@ -81,6 +82,7 @@ vi.mock('@/composables/useTaskDetail', () => ({
 }));
 
 import TaskDetailPane from '../TaskDetailPane.vue';
+import TaskDescriptionHistory from '../TaskDescriptionHistory.vue';
 import TaskBlockingPanel from '../TaskBlockingPanel.vue';
 import TaskSubtaskPanel from '../TaskSubtaskPanel.vue';
 
@@ -370,6 +372,48 @@ describe('TaskDetailPane', () => {
       // vike のリンク横取り（document の click）まで届くと詳細ページへ遷移してしまう
       expect(reachedDocument).not.toHaveBeenCalled();
       expect(wrapper.emitted('open-task')).toEqual([[hit]]);
+    });
+  });
+
+  describe('説明の変更履歴', () => {
+    async function openHistory() {
+      resolvedIds.tenantId.value = 'tenant-uuid';
+      resolvedIds.projectId.value = 'project-uuid';
+      onSaveDescription.mockReset();
+      // 履歴以外の欄は 404 で各欄の失敗表示に倒す
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => Response.json({ message: 'not-found' }, { status: 404 })),
+      );
+      const wrapper = mount(TaskDetailPane, {
+        props: { tenantDisplayId: 'acme', projectKey: 'ENG', taskId: 'ENG-42' },
+        global: { plugins: [[VueQueryPlugin, { queryClient }]] },
+        attachTo: document.body,
+      });
+      expect(wrapper.findComponent(TaskDescriptionHistory).exists()).toBe(false);
+      await wrapper.get('button[aria-label="説明の変更履歴"]').trigger('click');
+      const history = wrapper.getComponent(TaskDescriptionHistory);
+      expect(history.props('open')).toBe(true);
+      expect(history.props('taskId')).toBe('ENG-42');
+      // 履歴の表示は遅延読み込み。読み込みの途中で外すと後片付けで通信が切れる
+      await vi.waitFor(() => {
+        if (!wrapper.find('#document-history').exists()) throw new Error('history not loaded');
+      });
+      return { wrapper, history };
+    }
+
+    it('履歴ボタンでダイアログを開き、戻すと版の原文を説明として保存して閉じる', async () => {
+      const { history } = await openHistory();
+      history.vm.$emit('restore', '  前の本文\n');
+      await nextTick();
+      expect(onSaveDescription).toHaveBeenCalledWith('  前の本文\n', { preserveWhitespace: true });
+      expect(history.props('open')).toBe(false);
+    });
+
+    it('空の版に戻すと説明を消す（clear_description になる null で保存する）', async () => {
+      const { history } = await openHistory();
+      history.vm.$emit('restore', '');
+      expect(onSaveDescription).toHaveBeenCalledWith(null, { preserveWhitespace: true });
     });
   });
 

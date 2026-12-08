@@ -48,6 +48,7 @@ pub mod task_assignees;
 pub mod task_attachments;
 pub mod task_comments;
 pub mod task_custom_field_values;
+pub mod task_description_revisions;
 pub mod task_labels;
 pub mod task_relations;
 pub mod task_timers;

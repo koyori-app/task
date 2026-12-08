@@ -688,6 +688,39 @@ export const driveFileRevisionQueryOptions = (
     params: { path: { tenant_id: tenantId ?? '', id: fileId, revision_id: revisionId } },
   });
 
+const TASK_DESCRIPTION_REVISIONS_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions' as const;
+export const TASK_DESCRIPTION_REVISION_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions/{revision_id}' as const;
+
+/** タスクの説明の版の一覧（新しい順、本文なし） */
+export const taskDescriptionRevisionsQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  projectId: ProjectUuid | null | undefined,
+  taskId: string,
+) =>
+  apiClient.queryOptions('get', TASK_DESCRIPTION_REVISIONS_PATH, {
+    params: { path: { tenant_id: tenantId ?? '', project_id: projectId ?? '', id: taskId } },
+  });
+
+/** タスクの説明の 1 つの版（本文つき。版は書き換わらない） */
+export const taskDescriptionRevisionQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  projectId: ProjectUuid | null | undefined,
+  taskId: string,
+  revisionId: string,
+) =>
+  apiClient.queryOptions('get', TASK_DESCRIPTION_REVISION_PATH, {
+    params: {
+      path: {
+        tenant_id: tenantId ?? '',
+        project_id: projectId ?? '',
+        id: taskId,
+        revision_id: revisionId,
+      },
+    },
+  });
+
 /**
  * ファイル本文（テキスト）。配信は `Last-Modified` 付きで `Cache-Control` が無く、
  * ブラウザが経験則で古い本文を返しうるので、毎回 `ETag` で確かめさせる（`no-cache`）。

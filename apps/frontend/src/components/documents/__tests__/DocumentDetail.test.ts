@@ -114,7 +114,7 @@ beforeEach(() => {
             id: 'rev-1',
             created_at: '2026-10-01T00:00:00Z',
             updated_at: '2026-10-01T00:00:00Z',
-            editors: [],
+            editors: [{ id: 'u1', username: 'taro' }],
             size: 20,
           },
         ],
@@ -552,6 +552,10 @@ describe('DocumentDetail 変更履歴', () => {
     await vi.waitFor(() => {
       if (!wrapper.find('[data-revision]').exists()) throw new Error('history not loaded');
     });
+    // 行に版の時刻（updated_at）と編集者が出る
+    const row = wrapper.get('[data-revision]');
+    expect(row.get('time').attributes('datetime')).toBe('2026-10-01T00:00:00Z');
+    expect(row.text()).toContain('taro');
     // エディタは隠すだけで残す
     expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
     await wrapper.get('[data-revision]').trigger('click');

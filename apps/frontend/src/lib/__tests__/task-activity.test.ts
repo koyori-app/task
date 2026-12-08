@@ -17,6 +17,16 @@ describe('activityText', () => {
     expect(text('relation_added', { type, target_seq_id: 55 })).toBe(expected);
   });
 
+  it('説明の版の削除は本文を出さずに文で表示する', () => {
+    expect(
+      text('description_revision_deleted', {
+        revision_id: 'r1',
+        revision_created_at: '2026-12-01T00:00:00Z',
+        revision_editor_id: null,
+      }),
+    ).toBe('説明の変更履歴から版を削除しました');
+  });
+
   it('関係の追加で相手が分からなければ従来の文言を出す', () => {
     expect(text('relation_added', {})).toBe('関連タスクを追加しました');
   });
