@@ -4,20 +4,28 @@ use sea_orm::entity::prelude::*;
 
 #[sea_orm::model]
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "github_integrations")]
+#[sea_orm(table_name = "forge_integrations")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     #[sea_orm(unique)]
     pub project_id: Uuid,
-    pub installation_id: i64,
+    pub installation_id: Option<i64>,
     pub repo_owner: String,
     pub repo_name: String,
-    #[sea_orm(column_type = "Text")]
-    pub access_token_enc: String,
-    pub token_expires_at: DateTimeWithTimeZone,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub access_token_enc: Option<String>,
+    pub token_expires_at: Option<DateTimeWithTimeZone>,
     pub created_by: Uuid,
     pub created_at: DateTimeWithTimeZone,
+    pub host: String,
+    pub host_url: String,
+    pub repo_id: Option<i64>,
+    pub webhook_id: Option<i64>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub webhook_secret_enc: Option<String>,
+    #[sea_orm(has_many)]
+    pub github_issue_links: HasMany<super::github_issue_links::Entity>,
     #[sea_orm(
         belongs_to,
         from = "project_id",
@@ -26,6 +34,8 @@ pub struct Model {
         on_delete = "Cascade"
     )]
     pub projects: HasOne<super::projects::Entity>,
+    #[sea_orm(has_many)]
+    pub reviews: HasMany<super::reviews::Entity>,
     #[sea_orm(
         belongs_to,
         from = "created_by",

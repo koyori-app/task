@@ -59,7 +59,7 @@ flowchart LR
 - Issue はタスクの GitHub 側の写しである（1 対 1、[GitHub App 基盤のデータ](/dev/features/tasks/github-app#データ)）。PR もタスクに結ぶので、Issue との対応はタスク経由で取れる
 - Issue を取り込んでいないプロジェクトでも PR / コミットのリンクは使える
 - [レビュー指摘](/dev/features/review-findings)のラウンド（`reviews`）は PR に付く。レビュー指摘、PR、タスクの順に辿れる。`reviews` は `repo_owner / repo_name / pr_number` の組を持ち、PR 行とは `(project_id, repo_owner, repo_name, pr_number)` で結ぶ
-- `github_issue_links` / `github_integrations` は GitHub 専用の名前のままである。`forge_` で始まる表は連携表への FK を持たない
+- 連携の表は GitHub と Forgejo で共有する `forge_integrations` である。`github_issue_links` は GitHub 専用の名前のままで、ホストはリンクを作った連携行から決める。`forge_` で始まる実体の表は連携表への FK を持たない
 
 ### タスクへの自動リンク
 
@@ -140,7 +140,7 @@ PR タイトル・PR 本文・コミットメッセージ・ブランチ名か�
 
 ### リポジトリの識別
 
-`forge_` で始まる実体の表は次の 5 列でリポジトリを指す。連携表（`github_integrations`）への FK は持たない。API 呼び出しに使う連携は、必要になった時点でプロジェクトの現在の連携先から引く。
+`forge_` で始まる実体の表は次の 5 列でリポジトリを指す。連携表（`forge_integrations`）への FK は持たない。API 呼び出しに使う連携は、必要になった時点でプロジェクトの現在の連携先から引く。
 
 | 列 | 型 | 説明 |
 |---|---|---|
@@ -389,7 +389,7 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 
 - `closes` は省略すると `false` である。`number` は 1 以上で、それ以外は 400 を返す
 - 成功すると 201 で、`GET /tasks/{id}/forge` の `pull_requests[]` と同じ形の PR を 1 件返す。`unresolved` も同じ集計と同じ `null` の条件である
-- リポジトリはプロジェクトの現在の連携先（`github_integrations`）で確定し、`repo` は受け取らない。連携が無ければ 409 `github-integration-missing` を返す。`host` は `github`、`host_url` は `https://github.com` である
+- リポジトリはプロジェクトの現在の連携先（`forge_integrations`）で確定し、`repo` は受け取らない。連携が無ければ 409 `github-integration-missing` を返す。`host` は `github`、`host_url` は `https://github.com` である
 - ホストの PR 取得 API は認可を通ってから呼ぶ。引ければ[共通処理](/dev/features/tasks/github-tasks/webhook#pr-イベント共通の前処理)（PR 行の UPSERT と `title` / `body` / `branch` 由来のリンクの再構築）をそのスナップショットで通してから `manual` 行を足す
 - 引けなければ（404・障害・GitHub App 未設定）5xx にせず、PR 行が無ければ `state = unknown`、`html_url` は `https://github.com/{owner}/{repo}/pull/{number}` で作り、中身は次に届く PR イベントで埋める
 - 同じ PR を付け直すと `manual` 行の `closes` だけを更新する。履歴は増えない
@@ -501,7 +501,7 @@ Pull Requests のタブが空のときは、リンクが 1 件も無ければ「
 | webhook の届き方 | プロジェクト単位に API で登録 | リポジトリ単位に API で登録 |
 | 署名 / イベント形式 | `X-Gitlab-Token` + JSON | `X-Forgejo-Signature`（HMAC）+ JSON |
 
-- `github_issue_links` / `github_integrations` は GitLab を足すときに `forge_integrations` へ寄せる予定である（別仕様）。`forge_` で始まる表はそれを先取りした名前である
+- 連携の表は `forge_integrations` に寄せた。`github_issue_links` は GitHub 専用の名前のままで、改名は別の変更として扱う
 - レビュー側と PR 行の `host` を含めた結合は GitLab 対応時に行う
 
 ### Issue 経由の解決

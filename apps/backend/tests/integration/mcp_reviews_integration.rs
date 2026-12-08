@@ -6,9 +6,8 @@
 
 use super::mcp_integration::{Fixture, ToolOutcome, api_pat, call, fixture};
 use crate::common::TestApp;
-use entity::github_integrations;
 use entity::scopes::Scope;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+use sea_orm::ActiveModelTrait;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -134,21 +133,16 @@ async fn findings(app: &TestApp, token: &str, arguments: Value) -> Vec<Value> {
 
 /// プロジェクトを指定のリポジトリへ連携させる（reviews_integration.rs の `link_repo` と同じ形）。
 async fn link_repo(app: &TestApp, fx: &Fixture, owner: &str, name: &str) {
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(fx.tp.project_id),
+    crate::common::insert_github_integration(
+        &app.state.db,
+        fx.tp.project_id,
         // 他テストと衝突しない範囲で散らす
-        installation_id: Set((Uuid::new_v4().as_u128() % 1_000_000) as i64 + 9_000_000),
-        repo_owner: Set(owner.into()),
-        repo_name: Set(name.into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(fx.user.id),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
-    .await
-    .expect("insert integration");
+        (Uuid::new_v4().as_u128() % 1_000_000) as i64 + 9_000_000,
+        owner,
+        name,
+        fx.user.id,
+    )
+    .await;
 }
 
 #[tokio::test]

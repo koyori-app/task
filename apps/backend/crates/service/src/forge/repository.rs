@@ -1,21 +1,20 @@
-//! プロジェクトの現在の連携先（GitHub だけ）。
+//! プロジェクトの現在の連携先。
 
 use std::collections::HashMap;
 
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, prelude::Uuid};
+use sea_orm::{ConnectionTrait, prelude::Uuid};
 
 use crate::error::AppError;
 use crate::forge::events::ForgeRepo;
-use crate::github::webhook_events::HOST_URL;
-use entity::github_integrations;
+use crate::forge::integration::{self, Integration};
 use payload::forge::TaskForgeRepository;
 
-fn from_integration(integration: github_integrations::Model) -> ForgeRepo {
+fn from_integration(integration: Integration) -> ForgeRepo {
     ForgeRepo {
-        host: "github".into(),
-        host_url: HOST_URL.into(),
-        repo_owner: integration.repo_owner,
-        repo_name: integration.repo_name,
+        host: integration.host().into(),
+        host_url: integration.host_url().into(),
+        repo_owner: integration.repo_owner().into(),
+        repo_name: integration.repo_name().into(),
     }
 }
 
@@ -24,9 +23,7 @@ pub async fn current<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
 ) -> Result<Option<ForgeRepo>, AppError> {
-    Ok(github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(db)
+    Ok(integration::find_for_project(db, project_id)
         .await?
         .map(from_integration))
 }
@@ -36,15 +33,10 @@ pub async fn current_for_projects<C: ConnectionTrait>(
     db: &C,
     project_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, ForgeRepo>, AppError> {
-    if project_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    Ok(github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.is_in(project_ids.iter().copied()))
-        .all(db)
+    Ok(integration::find_for_projects(db, project_ids)
         .await?
         .into_iter()
-        .map(|integration| (integration.project_id, from_integration(integration)))
+        .map(|integration| (integration.project_id(), from_integration(integration)))
         .collect())
 }
 

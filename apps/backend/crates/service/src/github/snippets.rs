@@ -27,14 +27,15 @@ use base64::Engine;
 use reqwest::{Client, Method, StatusCode};
 use sea_orm::sea_query::{Expr, ExprTrait, Func, Query};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, prelude::Uuid,
+    ColumnTrait, Condition, DatabaseConnection, DbErr, QueryFilter, QueryOrder, QuerySelect,
+    prelude::Uuid,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::forge::integration::{self, GithubIntegration};
 use common::cache::redis::RedisConnection;
 use common::settings::GithubAppSettings;
-use entity::{github_integrations, project_members, projects, tenant_members, tenants};
+use entity::{forge_integrations, project_members, projects, tenant_members, tenants};
 use payload::github::{GithubSnippetQuery, GithubSnippetResponse};
 
 use super::client::api_base;
@@ -208,7 +209,7 @@ pub async fn find_integrations(
     user_id: Uuid,
     owner: &str,
     repo: &str,
-) -> Result<Vec<(github_integrations::Model, Uuid)>, DbErr> {
+) -> Result<Vec<(GithubIntegration, Uuid)>, DbErr> {
     let owned_tenants = Query::select()
         .column(tenants::Column::Id)
         .from(tenants::Entity)
@@ -224,7 +225,7 @@ pub async fn find_integrations(
         .from(project_members::Entity)
         .and_where(project_members::Column::UserId.eq(user_id))
         .to_owned();
-    let rows = github_integrations::Entity::find()
+    let rows = integration::github()
         .find_also_related(projects::Entity)
         .filter(
             Condition::any()
@@ -238,35 +239,35 @@ pub async fn find_integrations(
                 )
                 .add(
                     Expr::col((
-                        github_integrations::Entity,
-                        github_integrations::Column::ProjectId,
+                        forge_integrations::Entity,
+                        forge_integrations::Column::ProjectId,
                     ))
                     .in_subquery(member_projects),
                 ),
         )
         .filter(
             Expr::expr(Func::lower(Expr::col((
-                github_integrations::Entity,
-                github_integrations::Column::RepoOwner,
+                forge_integrations::Entity,
+                forge_integrations::Column::RepoOwner,
             ))))
             .eq(owner.to_lowercase()),
         )
         .filter(
             Expr::expr(Func::lower(Expr::col((
-                github_integrations::Entity,
-                github_integrations::Column::RepoName,
+                forge_integrations::Entity,
+                forge_integrations::Column::RepoName,
             ))))
             .eq(repo.to_lowercase()),
         )
-        .order_by_asc(github_integrations::Column::CreatedAt)
-        .order_by_asc(github_integrations::Column::Id)
+        .order_by_asc(forge_integrations::Column::CreatedAt)
+        .order_by_asc(forge_integrations::Column::Id)
         .limit(MAX_CANDIDATES)
         .all(db)
         .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(integration, project)| Some((integration, project?.tenant_id)))
-        .collect())
+    rows.into_iter()
+        .filter_map(|(row, project)| Some((row, project?.tenant_id)))
+        .map(|(row, tenant_id)| Ok((integration::into_github(row)?, tenant_id)))
+        .collect()
 }
 
 /// `text` の `start`〜`end` 行目（1 始まり、両端を含む）を切り出す。
@@ -493,7 +494,7 @@ fn is_github_exchange_failure(error: &anyhow::Error) -> bool {
 }
 
 fn contents_url(
-    integration: &github_integrations::Model,
+    integration: &GithubIntegration,
     request: &SnippetRequest,
 ) -> Result<reqwest::Url, anyhow::Error> {
     let mut url = reqwest::Url::parse(&api_base())?;
@@ -607,7 +608,7 @@ pub async fn snippet_for(
     http: &Client,
     settings: &GithubAppSettings,
     user_id: Uuid,
-    integration: &github_integrations::Model,
+    integration: &GithubIntegration,
     request: &SnippetRequest,
 ) -> Result<SnippetOutcome, anyhow::Error> {
     let key = cache_key(integration.installation_id, request);
@@ -692,7 +693,7 @@ enum Resolved {
 async fn resolve(
     http: &Client,
     settings: &GithubAppSettings,
-    integration: &github_integrations::Model,
+    integration: &GithubIntegration,
     request: &SnippetRequest,
 ) -> Result<Resolved, anyhow::Error> {
     let token = match installation_token(http, settings, integration.installation_id).await {

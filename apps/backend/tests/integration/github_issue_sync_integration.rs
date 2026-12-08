@@ -4,7 +4,7 @@ use backend::utils::github::sync::{
     apply_issue_event, import_project, mark_pending_push, push_task,
 };
 use entity::{
-    github_integrations, github_issue_links, project_statuses, task_activities, task_assignees,
+    forge_integrations, github_issue_links, project_statuses, task_activities, task_assignees,
     tasks,
 };
 use sea_orm::{
@@ -166,22 +166,16 @@ async fn insert_integration(
     app: &TestApp,
     project_id: Uuid,
     created_by: Uuid,
-) -> github_integrations::Model {
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        installation_id: Set(unique_installation_id()),
-        repo_owner: Set(REPO_OWNER.into()),
-        repo_name: Set(REPO_NAME.into()),
-        // ジョブ側はトークンを毎回取り直すため、この列の中身は同期に使われない。
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(created_by),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+) -> forge_integrations::Model {
+    crate::common::insert_github_integration(
+        &app.state.db,
+        project_id,
+        unique_installation_id(),
+        REPO_OWNER,
+        REPO_NAME,
+        created_by,
+    )
     .await
-    .expect("insert integration")
 }
 
 async fn project_tasks(app: &TestApp, project_id: Uuid) -> Vec<tasks::Model> {
@@ -710,7 +704,8 @@ async fn github_issue_sync_suite() {
     }
 
     // 5. 書き戻し — タスク側の変更を PATCH し、同じ内容の再送・跳ね返りでは書かない
-    {
+    // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
+    Box::pin(async {
         let owner = app.insert_user(false, false).await;
         let tp = app.insert_tenant_project(owner.id).await;
         let (_, done_id) = seed_statuses(&app, tp.project_id).await;
@@ -845,7 +840,8 @@ async fn github_issue_sync_suite() {
         assert_issue_activities(&app, tp.project_id, 1, &["github_issue_imported"]).await;
 
         app.cleanup_user(owner.id).await;
-    }
+    })
+    .await;
 
     // 6. 遅延・再送された古いイベントは新しい内容を巻き戻さない
     {
@@ -953,7 +949,7 @@ async fn github_issue_sync_suite() {
         .expect("import");
         let task = project_tasks(&app, tp.project_id).await.remove(0);
 
-        github_integrations::Entity::delete_by_id(integration.id)
+        forge_integrations::Entity::delete_by_id(integration.id)
             .exec(&app.state.db)
             .await
             .expect("delete integration");
@@ -1035,7 +1031,8 @@ async fn github_issue_sync_suite() {
     }
 
     // 9. GET /tasks/{id}/forge の issue — 取り込み元と同期した開閉状態を返し、リンクが無ければ null
-    {
+    // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
+    Box::pin(async {
         let owner = app.insert_user(false, false).await;
         let tp = app.insert_tenant_project(owner.id).await;
         let (todo_id, _) = seed_statuses(&app, tp.project_id).await;
@@ -1136,7 +1133,7 @@ async fn github_issue_sync_suite() {
         assert!(synced_at(&issue) > applied_at, "書き戻しで最終同期が進む");
 
         // 連携を解除するとリンクごと消え、取り込んでいないタスクと同じく null
-        github_integrations::Entity::delete_by_id(integration.id)
+        forge_integrations::Entity::delete_by_id(integration.id)
             .exec(&app.state.db)
             .await
             .expect("delete integration");
@@ -1144,7 +1141,8 @@ async fn github_issue_sync_suite() {
 
         app.reset_session_client();
         app.cleanup_user(owner.id).await;
-    }
+    })
+    .await;
 
     // Issue の本文の取り込みで説明文が上書きされたら、取り込み前の本文を版から戻せる
     // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする

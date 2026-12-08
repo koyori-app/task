@@ -15,7 +15,7 @@
 
 use crate::common::{TEST_OAUTH_ENCRYPTION_KEY, TestApp, unique_installation_id};
 use axum::http::StatusCode;
-use entity::{github_integrations, oauth_connections, project_statuses};
+use entity::{forge_integrations, oauth_connections, project_statuses};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
     TransactionTrait, prelude::Uuid,
@@ -177,21 +177,15 @@ async fn seed_statuses(app: &TestApp, project_id: Uuid) {
 }
 
 async fn link_integration(app: &TestApp, project_id: Uuid, created_by: Uuid) {
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        installation_id: Set(unique_installation_id()),
-        repo_owner: Set(REPO_OWNER.into()),
-        repo_name: Set(REPO_NAME.into()),
-        // ジョブ側はトークンを毎回取り直すため、この列の中身は使われない
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(created_by),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
-    .await
-    .expect("insert integration");
+    crate::common::insert_github_integration(
+        &app.state.db,
+        project_id,
+        unique_installation_id(),
+        REPO_OWNER,
+        REPO_NAME,
+        created_by,
+    )
+    .await;
 }
 
 /// 積まれている要約更新ジョブの件数。ペイロードは JSON なので project_id で絞る
@@ -1123,12 +1117,12 @@ async fn a_job_enqueued_for_another_repository_clears_its_own_pending_flag() {
     .expect("mark pending");
 
     // 実行前に連携先を差し替える
-    github_integrations::Entity::update_many()
+    forge_integrations::Entity::update_many()
         .col_expr(
-            github_integrations::Column::RepoName,
+            forge_integrations::Column::RepoName,
             sea_orm::sea_query::Expr::value("frontend"),
         )
-        .filter(github_integrations::Column::ProjectId.eq(tp.project_id))
+        .filter(forge_integrations::Column::ProjectId.eq(tp.project_id))
         .exec(&app.state.db)
         .await
         .expect("relink integration");

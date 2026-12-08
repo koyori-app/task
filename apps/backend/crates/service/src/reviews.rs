@@ -17,10 +17,11 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Statement, prelude::Uuid,
 };
 
+use crate::forge::integration::{self, Integration};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
-    forge_pull_requests, github_integrations, project_statuses, projects, review_findings, reviews,
-    tasks, tenant_members, tenants,
+    forge_pull_requests, project_statuses, projects, review_findings, reviews, tasks,
+    tenant_members, tenants,
 };
 use payload::reviews::{ReviewGate, ReviewedPullRequest};
 
@@ -145,12 +146,12 @@ impl RepoRef {
     }
 
     /// 連携行から作る。`None` なら [`RepoRef::unlinked`]。
-    pub fn from_integration(integration: Option<&github_integrations::Model>) -> Self {
+    pub fn from_integration(integration: Option<&Integration>) -> Self {
         integration
             .map(|row| Self {
-                integration_id: Some(row.id),
-                owner: row.repo_owner.clone(),
-                name: row.repo_name.clone(),
+                integration_id: Some(row.id()),
+                owner: row.repo_owner().to_owned(),
+                name: row.repo_name().to_owned(),
             })
             .unwrap_or_else(Self::unlinked)
     }
@@ -173,11 +174,8 @@ impl RepoRef {
 pub async fn current_integration<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
-) -> Result<Option<github_integrations::Model>, sea_orm::DbErr> {
-    github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(db)
-        .await
+) -> Result<Option<Integration>, sea_orm::DbErr> {
+    integration::find_for_project(db, project_id).await
 }
 
 /// プロジェクトの現在の連携先。連携が無ければ [`RepoRef::unlinked`]。
@@ -1448,15 +1446,10 @@ pub async fn reviewed_pull_requests_for_projects<C: ConnectionTrait>(
     if project_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let integrations: HashMap<_, _> = github_integrations::Entity::find()
-        .filter(Expr::cust_with_values(
-            "project_id = ANY($1)",
-            [project_ids.to_vec()],
-        ))
-        .all(db)
+    let integrations: HashMap<_, _> = integration::find_for_projects(db, project_ids)
         .await?
         .into_iter()
-        .map(|row| (row.project_id, row))
+        .map(|row| (row.project_id(), row))
         .collect();
     let repos: HashMap<_, _> = project_ids
         .iter()

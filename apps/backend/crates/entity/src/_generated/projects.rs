@@ -33,7 +33,7 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub forge_pull_requests: HasMany<super::forge_pull_requests::Entity>,
     #[sea_orm(has_one)]
-    pub github_integrations: HasOne<super::github_integrations::Entity>,
+    pub forge_integrations: HasOne<super::forge_integrations::Entity>,
     #[sea_orm(has_many)]
     pub labels: HasMany<super::labels::Entity>,
     #[sea_orm(has_many)]

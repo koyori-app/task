@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use common::cache::redis::RedisConnection;
 use common::settings::Settings;
-use entity::github_integrations;
+use service::forge::integration::{GithubIntegration, Integration};
 use service::github::pr_comments::{ApproveOutcome, RequestChangesOutcome};
 
 use crate::JobState;
@@ -336,7 +336,7 @@ async fn requeue_after_lock_conflict(job: &ReviewSummaryJob, state: &JobState, r
 async fn update_summary(
     job: &ReviewSummaryJob,
     state: &JobState,
-    integration: Option<&github_integrations::Model>,
+    integration: Option<&Integration>,
     repo: &service::reviews::RepoRef,
     repo_key: &str,
 ) -> Result<(), BoxDynError> {
@@ -360,7 +360,7 @@ async fn update_summary(
     };
 
     // 連携の無いプロジェクトでは投稿しない（起票・管理自体は task 側で完結する）
-    let Some(integration) = integration else {
+    let Some(Integration::Github(integration)) = integration else {
         tracing::debug!(project_id = %job.project_id, "no github integration; skipping review summary");
         return Ok(());
     };
@@ -604,7 +604,7 @@ async fn update_summary(
 async fn awaiting_rereview(
     job: &ReviewSummaryJob,
     state: &JobState,
-    integration: &github_integrations::Model,
+    integration: &GithubIntegration,
     repo: &service::reviews::RepoRef,
     app_token: &str,
     commit_sha: &str,
@@ -681,7 +681,7 @@ fn is_pr_author(pr_author_github_id: Option<i64>, reviewer_github_id: i64) -> bo
 async fn approve_as_reviewer(
     job: &ReviewSummaryJob,
     state: &JobState,
-    integration: &github_integrations::Model,
+    integration: &GithubIntegration,
     request: &ApproveRequest<'_>,
 ) {
     let ApproveRequest {
@@ -752,7 +752,7 @@ async fn approve_as_reviewer(
 async fn request_changes_as_reviewers(
     job: &ReviewSummaryJob,
     state: &JobState,
-    integration: &github_integrations::Model,
+    integration: &GithubIntegration,
     repo: &service::reviews::RepoRef,
     snapshot: &service::reviews::SummarySnapshot,
     commit_sha: &str,

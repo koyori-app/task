@@ -8,8 +8,8 @@
 use crate::common::{TestApp, TestTenantProject};
 use apalis::prelude::Data;
 use entity::{
-    forge_commit_links, forge_commits, forge_webhook_deliveries, github_integrations,
-    oauth_connections, project_members, project_statuses, projects, task_activities, tasks,
+    forge_commit_links, forge_commits, forge_webhook_deliveries, oauth_connections,
+    project_members, project_statuses, projects, task_activities, tasks,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use job::github_webhook::{GithubWebhookJob, QUEUE_NAME};
@@ -84,20 +84,15 @@ pub(crate) async fn insert_integration(
     installation_id: i64,
     created_by: Uuid,
 ) {
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        installation_id: Set(installation_id),
-        repo_owner: Set(REPO_OWNER.into()),
-        repo_name: Set(REPO_NAME.into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(created_by),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
-    .await
-    .expect("insert integration");
+    crate::common::insert_github_integration(
+        &app.state.db,
+        project_id,
+        installation_id,
+        REPO_OWNER,
+        REPO_NAME,
+        created_by,
+    )
+    .await;
 }
 
 /// Task ユーザーに GitHub を連携させる（OAuth ログインの代わりに接続行を直に入れる）。

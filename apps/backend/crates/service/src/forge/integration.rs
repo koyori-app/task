@@ -1,0 +1,398 @@
+//! プロジェクトの連携行（`forge_integrations`）の読み書き。
+//!
+//! GitHub と Forgejo の連携行は 1 つの表にある。GitHub の Webhook は App 全体で 1 つの
+//! 秘密鍵なので、`(repo_owner, repo_name)` だけで引くと同名の Forgejo 連携のプロジェクトへ
+//! GitHub のイベントが入る。この表はここの関数からだけ引き、GitHub の経路は必ず
+//! `host = 'github'` で絞る。
+
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect,
+    Select, prelude::DateTimeWithTimeZone, prelude::Uuid,
+};
+
+use entity::forge_integrations;
+
+pub const GITHUB_HOST: &str = "github";
+pub const GITHUB_HOST_URL: &str = "https://github.com";
+pub const FORGEJO_HOST: &str = "forgejo";
+
+/// GitHub App の連携行
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubIntegration {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub installation_id: i64,
+    pub repo_owner: String,
+    pub repo_name: String,
+    pub access_token_enc: String,
+    pub token_expires_at: DateTimeWithTimeZone,
+    pub created_by: Uuid,
+    pub created_at: DateTimeWithTimeZone,
+}
+
+/// Forgejo の連携行
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForgejoIntegration {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub host_url: String,
+    pub repo_owner: String,
+    pub repo_name: String,
+    pub repo_id: i64,
+    pub webhook_id: i64,
+    pub webhook_secret_enc: String,
+    pub created_by: Uuid,
+    pub created_at: DateTimeWithTimeZone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Integration {
+    Github(GithubIntegration),
+    Forgejo(ForgejoIntegration),
+}
+
+impl Integration {
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Github(row) => row.id,
+            Self::Forgejo(row) => row.id,
+        }
+    }
+
+    pub fn project_id(&self) -> Uuid {
+        match self {
+            Self::Github(row) => row.project_id,
+            Self::Forgejo(row) => row.project_id,
+        }
+    }
+
+    pub fn host(&self) -> &'static str {
+        match self {
+            Self::Github(_) => GITHUB_HOST,
+            Self::Forgejo(_) => FORGEJO_HOST,
+        }
+    }
+
+    pub fn host_url(&self) -> &str {
+        match self {
+            Self::Github(_) => GITHUB_HOST_URL,
+            Self::Forgejo(row) => &row.host_url,
+        }
+    }
+
+    pub fn repo_owner(&self) -> &str {
+        match self {
+            Self::Github(row) => &row.repo_owner,
+            Self::Forgejo(row) => &row.repo_owner,
+        }
+    }
+
+    pub fn repo_name(&self) -> &str {
+        match self {
+            Self::Github(row) => &row.repo_name,
+            Self::Forgejo(row) => &row.repo_name,
+        }
+    }
+}
+
+fn shape_error(model: &forge_integrations::Model) -> DbErr {
+    DbErr::Custom(format!(
+        "forge_integrations {} の列の組が host = '{}' と合わない",
+        model.id, model.host
+    ))
+}
+
+/// 列の組が合わない行はエラーにする（CHECK があるので通常は起きない）
+impl TryFrom<forge_integrations::Model> for Integration {
+    type Error = DbErr;
+
+    fn try_from(model: forge_integrations::Model) -> Result<Self, DbErr> {
+        match model.host.as_str() {
+            GITHUB_HOST => match (
+                model.installation_id,
+                model.access_token_enc.clone(),
+                model.token_expires_at,
+            ) {
+                (Some(installation_id), Some(access_token_enc), Some(token_expires_at))
+                    if model.host_url == GITHUB_HOST_URL =>
+                {
+                    Ok(Self::Github(GithubIntegration {
+                        id: model.id,
+                        project_id: model.project_id,
+                        installation_id,
+                        repo_owner: model.repo_owner,
+                        repo_name: model.repo_name,
+                        access_token_enc,
+                        token_expires_at,
+                        created_by: model.created_by,
+                        created_at: model.created_at,
+                    }))
+                }
+                _ => Err(shape_error(&model)),
+            },
+            FORGEJO_HOST => match (
+                model.repo_id,
+                model.webhook_id,
+                model.webhook_secret_enc.clone(),
+            ) {
+                (Some(repo_id), Some(webhook_id), Some(webhook_secret_enc)) => {
+                    Ok(Self::Forgejo(ForgejoIntegration {
+                        id: model.id,
+                        project_id: model.project_id,
+                        host_url: model.host_url,
+                        repo_owner: model.repo_owner,
+                        repo_name: model.repo_name,
+                        repo_id,
+                        webhook_id,
+                        webhook_secret_enc,
+                        created_by: model.created_by,
+                        created_at: model.created_at,
+                    }))
+                }
+                _ => Err(shape_error(&model)),
+            },
+            _ => Err(shape_error(&model)),
+        }
+    }
+}
+
+pub fn into_github(model: forge_integrations::Model) -> Result<GithubIntegration, DbErr> {
+    match Integration::try_from(model)? {
+        Integration::Github(row) => Ok(row),
+        Integration::Forgejo(row) => Err(DbErr::Custom(format!(
+            "forge_integrations {} は GitHub の行ではない",
+            row.id
+        ))),
+    }
+}
+
+/// GitHub の行だけを引く問い合わせ。条件を足してから [`github_all`] / [`github_one`] に渡す
+pub fn github() -> Select<forge_integrations::Entity> {
+    forge_integrations::Entity::find().filter(forge_integrations::Column::Host.eq(GITHUB_HOST))
+}
+
+pub async fn github_all<C: ConnectionTrait>(
+    db: &C,
+    query: Select<forge_integrations::Entity>,
+) -> Result<Vec<GithubIntegration>, DbErr> {
+    query.all(db).await?.into_iter().map(into_github).collect()
+}
+
+pub async fn github_one<C: ConnectionTrait>(
+    db: &C,
+    query: Select<forge_integrations::Entity>,
+) -> Result<Option<GithubIntegration>, DbErr> {
+    query.one(db).await?.map(into_github).transpose()
+}
+
+/// プロジェクトの連携行（ホストを問わない）
+pub async fn find_for_project<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+) -> Result<Option<Integration>, DbErr> {
+    forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+        .map(Integration::try_from)
+        .transpose()
+}
+
+/// プロジェクトの連携行を排他ロックして引く（ホストを問わない）
+pub async fn lock_for_project<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+) -> Result<Option<Integration>, DbErr> {
+    forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::ProjectId.eq(project_id))
+        .lock_exclusive()
+        .one(db)
+        .await?
+        .map(Integration::try_from)
+        .transpose()
+}
+
+/// 複数のプロジェクトの連携行を 1 回で引く。連携の無いプロジェクトは結果に入らない
+pub async fn find_for_projects<C: ConnectionTrait>(
+    db: &C,
+    project_ids: &[Uuid],
+) -> Result<Vec<Integration>, DbErr> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::ProjectId.is_in(project_ids.iter().copied()))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(Integration::try_from)
+        .collect()
+}
+
+/// プロジェクトの GitHub の連携行。Forgejo と連携しているプロジェクトは `None`（未連携と同じ）
+pub async fn find_github_for_project<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+) -> Result<Option<GithubIntegration>, DbErr> {
+    github_one(
+        db,
+        github().filter(forge_integrations::Column::ProjectId.eq(project_id)),
+    )
+    .await
+}
+
+/// GitHub の連携行を新しく作る `ActiveModel`。`host` / `host_url` はここで必ず埋める
+#[allow(clippy::too_many_arguments)]
+pub fn new_github(
+    project_id: Uuid,
+    installation_id: i64,
+    repo_owner: &str,
+    repo_name: &str,
+    access_token_enc: String,
+    token_expires_at: DateTimeWithTimeZone,
+    created_by: Uuid,
+    created_at: DateTimeWithTimeZone,
+) -> forge_integrations::ActiveModel {
+    forge_integrations::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id),
+        host: Set(GITHUB_HOST.to_owned()),
+        host_url: Set(GITHUB_HOST_URL.to_owned()),
+        installation_id: Set(Some(installation_id)),
+        repo_owner: Set(repo_owner.to_owned()),
+        repo_name: Set(repo_name.to_owned()),
+        access_token_enc: Set(Some(access_token_enc)),
+        token_expires_at: Set(Some(token_expires_at)),
+        repo_id: Set(None),
+        webhook_id: Set(None),
+        webhook_secret_enc: Set(None),
+        created_by: Set(created_by),
+        created_at: Set(created_at),
+    }
+}
+
+/// GitHub の連携行のリポジトリとインストールのトークンを書き換える。`created_by` /
+/// `created_at` と `id` は変えない。`host = 'github'` の行だけを書き換え、書いた行数を返す
+pub async fn update_github<C: ConnectionTrait>(
+    db: &C,
+    id: Uuid,
+    installation_id: i64,
+    repo_owner: &str,
+    repo_name: &str,
+    access_token_enc: String,
+    token_expires_at: DateTimeWithTimeZone,
+) -> Result<u64, DbErr> {
+    Ok(forge_integrations::Entity::update_many()
+        .set(forge_integrations::ActiveModel {
+            installation_id: Set(Some(installation_id)),
+            repo_owner: Set(repo_owner.to_owned()),
+            repo_name: Set(repo_name.to_owned()),
+            access_token_enc: Set(Some(access_token_enc)),
+            token_expires_at: Set(Some(token_expires_at)),
+            ..Default::default()
+        })
+        .filter(forge_integrations::Column::Id.eq(id))
+        .filter(forge_integrations::Column::Host.eq(GITHUB_HOST))
+        .exec(db)
+        .await?
+        .rows_affected)
+}
+
+/// 連携行を消す（ホストを問わない）
+pub async fn delete<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<(), DbErr> {
+    forge_integrations::Entity::delete_by_id(id)
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn github_model() -> forge_integrations::Model {
+        let now = chrono::Utc::now().into();
+        forge_integrations::Model {
+            id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            installation_id: Some(7),
+            repo_owner: "org".into(),
+            repo_name: "app".into(),
+            access_token_enc: Some("enc".into()),
+            token_expires_at: Some(now),
+            created_by: Uuid::new_v4(),
+            created_at: now,
+            host: GITHUB_HOST.into(),
+            host_url: GITHUB_HOST_URL.into(),
+            repo_id: None,
+            webhook_id: None,
+            webhook_secret_enc: None,
+        }
+    }
+
+    fn forgejo_model() -> forge_integrations::Model {
+        forge_integrations::Model {
+            installation_id: None,
+            access_token_enc: None,
+            token_expires_at: None,
+            host: FORGEJO_HOST.into(),
+            host_url: "https://code.example.org/git".into(),
+            repo_id: Some(42),
+            webhook_id: Some(9),
+            webhook_secret_enc: Some("secret".into()),
+            ..github_model()
+        }
+    }
+
+    #[test]
+    fn github_row_becomes_github_integration() {
+        let model = github_model();
+        let Integration::Github(row) = Integration::try_from(model.clone()).unwrap() else {
+            panic!("GitHub の行になる");
+        };
+        assert_eq!(row.id, model.id);
+        assert_eq!(row.installation_id, 7);
+        assert_eq!(row.access_token_enc, "enc");
+    }
+
+    #[test]
+    fn forgejo_row_becomes_forgejo_integration() {
+        let model = forgejo_model();
+        let integration = Integration::try_from(model.clone()).unwrap();
+        assert_eq!(integration.host(), FORGEJO_HOST);
+        assert_eq!(integration.host_url(), "https://code.example.org/git");
+        let Integration::Forgejo(row) = integration else {
+            panic!("Forgejo の行になる");
+        };
+        assert_eq!((row.repo_id, row.webhook_id), (42, 9));
+        assert!(into_github(model).is_err(), "GitHub の行としては読まない");
+    }
+
+    #[test]
+    fn rows_with_a_wrong_shape_are_errors() {
+        let no_installation = forge_integrations::Model {
+            installation_id: None,
+            ..github_model()
+        };
+        let other_host_url = forge_integrations::Model {
+            host_url: "https://example.org".into(),
+            ..github_model()
+        };
+        let forgejo_without_secret = forge_integrations::Model {
+            webhook_secret_enc: None,
+            ..forgejo_model()
+        };
+        let unknown_host = forge_integrations::Model {
+            host: "gitlab".into(),
+            ..github_model()
+        };
+        for model in [
+            no_installation,
+            other_host_url,
+            forgejo_without_secret,
+            unknown_host,
+        ] {
+            assert!(Integration::try_from(model).is_err());
+        }
+    }
+}

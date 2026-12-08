@@ -35,7 +35,6 @@ use crate::common::{
 use crate::forge_manual_pull_request_links_integration::forget_github_mock;
 use crate::forge_pull_request_links_integration::github_mock;
 use axum::http::{StatusCode, header};
-use entity::github_integrations;
 use entity::project_members;
 use entity::scopes::Scope;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set};
@@ -79,20 +78,15 @@ async fn setup(app: &TestApp) -> Fixture {
 
 async fn insert_integration(app: &TestApp, project_id: Uuid, repo: &str, created_by: Uuid) -> i64 {
     let installation_id = unique_installation_id();
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        installation_id: Set(installation_id),
-        repo_owner: Set(REPO_OWNER.into()),
-        repo_name: Set(repo.into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(created_by),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
-    .await
-    .expect("insert integration");
+    crate::common::insert_github_integration(
+        &app.state.db,
+        project_id,
+        installation_id,
+        REPO_OWNER,
+        repo,
+        created_by,
+    )
+    .await;
     installation_id
 }
 
@@ -1253,6 +1247,44 @@ async fn late_timeout_does_not_replace_a_stored_snippet() {
     let res = app.get(&url).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(contents_requests(&mock_server, &fx.repo).await.len(), 2);
+
+    forget_github_mock();
+}
+
+/// 同名のリポジトリと連携しているのが Forgejo のプロジェクトだけなら候補にならず、
+/// GitHub へ要求を出さない（TASK-667）
+#[serial_test::serial]
+#[tokio::test]
+async fn forgejo_integration_of_the_same_repo_is_not_a_candidate() {
+    let mock_server = github_mock().await;
+    let mut app = TestApp::new_with_github().await;
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let repo = format!("repo-{}", &Uuid::new_v4().simple().to_string()[..12]);
+    crate::common::insert_forgejo_integration(
+        &app.state.db,
+        tp.project_id,
+        "https://code.example.org",
+        REPO_OWNER,
+        &repo,
+        1,
+        owner.id,
+    )
+    .await;
+    mount_file(
+        &mock_server,
+        &repo,
+        FILE_PATH,
+        file_body(file_text().as_bytes()),
+    )
+    .await;
+    login(&mut app, &owner).await;
+
+    let res = app
+        .get(&snippet_url(REPO_OWNER, &repo, SHA, FILE_PATH, "start=1"))
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(contents_requests(&mock_server, &repo).await.is_empty());
 
     forget_github_mock();
 }
