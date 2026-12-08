@@ -1883,7 +1883,7 @@ pub async fn delete_github_integration(
 /// `pending_push`（`service::github::sync::mark_pending_push`）として永続化済み。
 /// ここでの登録失敗は API エラーにせず、定期スイープに回収を任せる。
 pub(crate) async fn enqueue_issue_push(state: &AppState, task_id: Uuid) {
-    if !state.settings.any_forge_issue_sync_enabled() {
+    if !state.settings.github_app_enabled() {
         return;
     }
     if let Err(e) = github_issue_sync::enqueue(

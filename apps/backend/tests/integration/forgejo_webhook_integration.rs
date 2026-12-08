@@ -135,6 +135,15 @@ async fn setup() -> Fx {
 }
 
 impl Fx {
+    async fn repo_names(&self) -> (String, String) {
+        let row = forge_integrations::Entity::find_by_id(self.row.id)
+            .one(&self.app.state.db)
+            .await
+            .expect("query row")
+            .expect("row");
+        (row.repo_owner, row.repo_name)
+    }
+
     fn repository(&self, owner: &str, name: &str) -> Value {
         json!({
             "id": self.repo_id,
@@ -436,18 +445,32 @@ async fn a_draft_turned_ready_by_edited_requests_review_and_unhandled_actions_ar
 #[tokio::test]
 async fn a_renamed_repository_updates_the_integration() {
     let fx = setup().await;
+    fx.mock
+        .mount_bot_repo("new-org", "renamed", fx.repo_id, true)
+        .await;
     let mut body = fx.push(&sha(1), &[(&sha(2), "chore")], 1);
     body["repository"] = fx.repository("new-org", "renamed");
     assert_eq!(fx.post("push", &body, Some(SECRET)).await, 200);
-    let row = forge_integrations::Entity::find_by_id(fx.row.id)
-        .one(&fx.app.state.db)
-        .await
-        .expect("query row")
-        .expect("row");
-    assert_eq!(
-        (row.repo_owner.as_str(), row.repo_name.as_str()),
-        ("new-org", "renamed")
-    );
+    assert_eq!(fx.repo_names().await, ("new-org".into(), "renamed".into()));
+
+    // 改名前の配信が再送されても旧名へ戻さない（旧名の API は今のリポジトリを返さない）
+    let mut stale = fx.push(&sha(3), &[(&sha(4), "chore")], 1);
+    stale["repository"] = fx.repository(OWNER, NAME);
+    assert_eq!(fx.post("push", &stale, Some(SECRET)).await, 200);
+    assert_eq!(fx.repo_names().await, ("new-org".into(), "renamed".into()));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_rename_keeps_the_integration() {
+    let fx = setup().await;
+    // 本文の名前が API で別のリポジトリを指すなら書き換えない
+    fx.mock
+        .mount_bot_repo("new-org", "renamed", fx.repo_id + 1, true)
+        .await;
+    let mut body = fx.push(&sha(1), &[(&sha(2), "chore")], 1);
+    body["repository"] = fx.repository("new-org", "renamed");
+    assert_eq!(fx.post("push", &body, Some(SECRET)).await, 200);
+    assert_eq!(fx.repo_names().await, (OWNER.into(), NAME.into()));
 }
 
 #[tokio::test]

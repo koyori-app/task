@@ -644,6 +644,29 @@ pub(crate) async fn delete_project_webhook(
     .await;
 }
 
+/// 本文の名前で引いたリポジトリが配信と同じ `repo_id` なら、その今の owner / name を返す。
+///
+/// 旧名は 404 かリダイレクトになり（クライアントはリダイレクトを追わない）、失敗は `None`。
+async fn current_repository_names(
+    forgejo: &ForgejoSettings,
+    host_url: &str,
+    repo_id: i64,
+    owner: &str,
+    name: &str,
+) -> Option<(String, String)> {
+    let bot = bot_client(forgejo, host_url)
+        .inspect_err(|error| tracing::warn!(error = %error, "build forgejo bot client failed"))
+        .ok()?;
+    match bot.repository(&Repository::new(owner, name)).await {
+        Ok(info) if info.id == repo_id => Some((info.owner.login, info.name)),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::info!(error = %error, owner, name, "forgejo repository rename not confirmed");
+            None
+        }
+    }
+}
+
 #[axum::debug_handler]
 #[utoipa::path(
     post,
@@ -689,8 +712,15 @@ pub async fn forgejo_webhook(
         return Ok(StatusCode::OK);
     };
 
-    // 改名・移管で owner / name が変わっていたら行に書き戻す（repo_id は変わらない）
-    if let Some((owner, name)) = webhook_events::repository_names(&body) {
+    // 改名・移管で owner / name が変わっていたら行に書き戻す（repo_id は変わらない）。
+    // 本文の名前は改名前の配信の再送でも届くので、そのまま信じず Bot で今の名前を取り直す
+    if let Some((owner, name)) = webhook_events::repository_names(&body)
+        && matched
+            .iter()
+            .any(|row| row.repo_owner != owner || row.repo_name != name)
+        && let Some((owner, name)) =
+            current_repository_names(forgejo, host_url, repository.id, &owner, &name).await
+    {
         for row in matched
             .iter()
             .filter(|row| row.repo_owner != owner || row.repo_name != name)
