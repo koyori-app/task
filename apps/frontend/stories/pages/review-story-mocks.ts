@@ -371,6 +371,11 @@ export function mockReviewFetch(options: ReviewMockOptions = {}) {
       if (method === 'GET' && pathname.endsWith(`/tasks/${DEFERRED_TASK_ID}`)) {
         return jsonResponse({ id: DEFERRED_TASK_ID, seq_id: 512, title: 'URL の組み立てを分ける' });
       }
+      // backend への要求でない物（KFM の描画が読む onig.wasm など）は元の fetch へ渡す。
+      // ここで 404 を返すと、本文のコードブロックの着色の初期化が落ちていた（TASK-729）
+      if (new URL(url, location.href).origin !== location.origin || !pathname.startsWith('/api/')) {
+        return original(req);
+      }
       return jsonResponse({ message: 'not-found' }, 404);
     }) as typeof fetch;
 

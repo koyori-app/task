@@ -1,4 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
+import { signedOutFetch } from './signed-out-fetch';
 import { provide } from 'vue';
 import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
 
@@ -8,6 +9,8 @@ const meta = {
   title: 'Auth/SignUpForm',
   component: SignUpForm,
   tags: ['autodocs'],
+  // 開いた時の /me と OAuth の一覧を、ログインしていない利用者として答える（TASK-729）
+  beforeEach: signedOutFetch,
   parameters: {
     layout: 'centered',
   },
