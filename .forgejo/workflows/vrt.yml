@@ -15,7 +15,9 @@
 #   - runs-on: docker、各 action は GitHub の URL で指す。vrt の CLI のため node:24-trixie の中で走らせる
 #   - VRT_TOKEN は Forgejo のリポジトリの secret に登録しておく
 #   - VRT 側が貼るコミットのステータスと PR のコメントは VRT の GitHub 連携によるもので、
-#     Forgejo へは貼られない（撮影と比較の結果はこのジョブの終了コードと要約で見る）
+#     Forgejo へは貼られない。代わりに、このジョブが比較の結果とレビュー画面の URL を
+#     PR にコメントする（.forgejo/scripts/pr-comment.mjs）。差分があってもジョブは緑のままなので、
+#     差分の知らせはこのコメントだけになる
 
 name: VRT
 
@@ -26,6 +28,7 @@ on:
     paths:
       - apps/frontend/**
       - .forgejo/workflows/vrt.yml
+      - .forgejo/scripts/pr-comment.mjs
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
 
@@ -58,9 +61,8 @@ jobs:
       #   1. 既定では pull_request イベントで「main へのマージコミット」が
       #      checkout される。CLI の差分は `git diff <baseline> HEAD` なので、
       #      マージコミットのままだと main 側の変更まで差分に混ざる。
-      #   2. VRT に記録される commit SHA は GitHub App がコミットステータスを
-      #      貼る先になる。マージコミットは GitHub 上に残らないため、
-      #      PR ブランチに実在する head SHA でなければステータスを貼れない。
+      #   2. VRT に記録される commit SHA を、PR ブランチに実在する head SHA にする。
+      #      マージコミットはリポジトリに残らないので、VRT の画面から辿れない。
       # push イベントでは pull_request コンテキストが空なので github.sha に落ちる。
       - name: Checkout task
         uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,21 +149,37 @@ jobs:
           # 壊れたビルド (failed / rejected) は従来どおり赤のまま
           # (この設定は終了コード 2 には効かない)。
           #
-          # 差分は人の承認待ちであって壊れてはいない。その通知は VRT 側の
-          # commit status (context `vrt`) が 🟡 pending
-          # 「N changes detected, awaiting review」で出し、PR コメントにも
-          # レビュー UI へのリンクが載る——Actions の赤を本物の失敗だけに
+          # 差分は人の承認待ちであって壊れてはいない。Actions の赤を本物の失敗だけに
           # 絞ることで、赤が常態化して本物の失敗を見落とすのを避ける。
           #
-          # 「差分が残っているうちはマージさせない」まで求めるなら、
-          # GitHub の ruleset で `vrt` を required status check にする
-          # (承認すると status は 🟢 success に変わるので、そのまま門になる)。
-          # 現状 main には branch protection / ruleset を掛けていないので、
-          # この設定でゲートが緩むことはない。
+          # Forgejo には VRT の commit status が貼られないので、差分の知らせは
+          # 下の「Comment VRT result on pull request」が PR に書くコメントで出す。
+          # このジョブは差分があっても緑なので、差分が残った PR のマージは止まらない。
+          # 止めるなら、ここを false にして差分ありを赤にする。
           exit-zero-on-changes: true
           # 既定値 latest だと将来の CLI Release 公開で挙動が変わりうるため、
           # 動作確認済みのバージョンに固定する。更新は Action SHA と同様に明示的な PR で行う。
           cli-version: cli-v0.1.3
+
+      # 比較の結果とレビュー画面の URL を PR にコメントする。同じコメントを書き直すので、
+      # 差分が無くなれば「差分あり」は残らない。fork からの PR はジョブごと走らないので、
+      # ここに来るのは自動トークンで書ける PR だけ。コメントを書けなくても合否は変えない。
+      - name: Comment VRT result on pull request
+        if: always() && github.event_name == 'pull_request' && steps.vrt.outputs.result != ''
+        continue-on-error: true
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          VRT_RESULT: ${{ steps.vrt.outputs.result }}
+          VRT_BUILD_URL: ${{ steps.vrt.outputs.build-url }}
+        run: |
+          case "$VRT_RESULT" in
+            changes_detected) line='**見た目の差分があります。** マージの前に、レビュー画面で確かめて承認してください。' ;;
+            passed | approved) line='見た目の差分はありません。' ;;
+            *) line="撮影または比較が失敗しました（\`$VRT_RESULT\`）。" ;;
+          esac
+          printf '### VRT\n\n%s\n\n[VRT のレビュー画面](%s)\n' "$line" "$VRT_BUILD_URL" > "$RUNNER_TEMP/vrt-comment.md"
+          node .forgejo/scripts/pr-comment.mjs vrt "$RUNNER_TEMP/vrt-comment.md"
 
       # 撮影対象の選択の結果を job の要約に残す。vrt-actions も要約を書くが、
       # 六つの output を名前のまま並べ、PR の CI で読み比べられるようにする。
