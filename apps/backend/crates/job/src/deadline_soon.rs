@@ -127,9 +127,19 @@ pub async fn run_sweeper(state: JobState, mut shutdown: watch::Receiver<bool>) {
 /// ロックを取らずに `now` 時点で 1 回走査する。作った件数を返す。
 ///
 /// 対象のタスクは判定時刻 `now` を固定したまま、id の順に [`PAGE_SIZE`] 件ずつ読む（TASK-629）。
+/// 頁の大きさを変えて撃つときは [`send_at_paged`]。
 /// 頁ごとに、担当者・ウォッチャー・送信済みの通知をタスクの id でまとめて読み、通知できる利用者は
 /// プロジェクトごとに一度だけ読む。通知設定と作成は [`create_notifications_if_enabled`] がまとめる。
 pub async fn send_at<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<u64, AppError> {
+    send_at_paged(db, now, PAGE_SIZE).await
+}
+
+/// [`send_at`] と同じ走査を、対象のタスクを `page_size` 件ずつ読んで行う（頁の境界の試験のため）。
+pub async fn send_at_paged<C: ConnectionTrait>(
+    db: &C,
+    now: DateTime<Utc>,
+    page_size: u64,
+) -> Result<u64, AppError> {
     let until = now + WINDOW;
     let in_window = |col: tasks::Column| Condition::all().add(col.gt(now)).add(col.lte(until));
     let mut notifiable: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
@@ -151,13 +161,13 @@ pub async fn send_at<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<u
         }
         let page = query
             .order_by_asc(tasks::Column::Id)
-            .limit(PAGE_SIZE)
+            .limit(page_size)
             .find_also_related(projects::Entity)
             .all(db)
             .await?;
         let Some((last, _)) = page.last() else { break };
         after = Some(last.id);
-        let full = page.len() as u64 == PAGE_SIZE;
+        let full = page.len() as u64 == page_size;
         sent += send_page(db, now, until, page, &mut notifiable).await?;
         if !full {
             break;
