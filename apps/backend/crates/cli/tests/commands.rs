@@ -2156,19 +2156,23 @@ async fn tasks_bulk_create_resolves_each_elements_type_with_one_lookup() {
     assert!(tasks[2]["task_type_id"].is_null());
 }
 
-const ASSIGNEE_LOOKUP_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+const ASSIGNEE_LOOKUP_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
-/// 異なる担当者名を `count` 人並べた一括作成を走らせ、名前の照会（`?username=`）の数と
-/// 所要時間を返す。照会ごとに遅れを付けて、順番に待つのか並行に待つのかを時間に出す。
-async fn bulk_create_with_distinct_assignees(
-    count: usize,
-) -> (usize, std::time::Duration, Vec<serde_json::Value>) {
+/// 要素 i の担当者に `names[i]` を指した一括作成を走らせ、名前の照会（`?username=`）の数、
+/// 同時に待たされた照会の最大数、作成の本文の要素を返す。
+///
+/// 同時数は時間の長さでなく、擬似 API が見た照会の到着の時刻から数える。照会は到着から
+/// `ASSIGNEE_LOOKUP_DELAY` のあいだ応答を待たされるので、その間に別の照会が着けば並行している。
+async fn bulk_create_with_assignees(names: Vec<String>) -> (usize, usize, Vec<serde_json::Value>) {
+    let arrivals = std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::time::Instant>::new()));
     let harness = harness().await;
     mount_project_lookup(&harness).await;
     mount_statuses(&harness).await;
+    let seen = arrivals.clone();
     Mock::given(method("GET"))
         .and(path(project_path("assignable-users")))
-        .respond_with(|request: &wiremock::Request| {
+        .respond_with(move |request: &wiremock::Request| {
+            seen.lock().unwrap().push(std::time::Instant::now());
             let name = request
                 .url
                 .query_pairs()
@@ -2189,19 +2193,20 @@ async fn bulk_create_with_distinct_assignees(
     Mock::given(method("POST"))
         .and(path(project_path("tasks/bulk-create")))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({
-            "tasks": (0..count).map(|_| task_detail_json()).collect::<Vec<_>>(),
+            "tasks": names.iter().map(|_| task_detail_json()).collect::<Vec<_>>(),
         })))
         .expect(1)
         .mount(&harness.server)
         .await;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("tasks.json");
-    let items: Vec<_> = (0..count)
-        .map(|i| json!({ "title": format!("t{i}"), "assignees": [format!("user{i}")] }))
+    let items: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({ "title": format!("t{i}"), "assignees": [name] }))
         .collect();
     std::fs::write(&file, serde_json::Value::Array(items).to_string()).unwrap();
 
-    let started = std::time::Instant::now();
     let code = harness
         .run(&[
             "task",
@@ -2213,47 +2218,63 @@ async fn bulk_create_with_distinct_assignees(
         ])
         .await
         .unwrap();
-    let elapsed = started.elapsed();
     assert_eq!(code, 0);
 
-    let lookups = harness
-        .server
-        .received_requests()
-        .await
-        .unwrap()
+    let arrivals = arrivals.lock().unwrap().clone();
+    let peak = arrivals
         .iter()
-        .filter(|r| r.url.path().ends_with("/assignable-users"))
-        .count();
+        .map(|&at| {
+            arrivals
+                .iter()
+                .filter(|&&other| other <= at && at - other < ASSIGNEE_LOOKUP_DELAY)
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
     let bodies = written_bodies(&harness).await;
     let tasks = bodies[0]["tasks"].as_array().unwrap().clone();
-    (lookups, elapsed, tasks)
+    (arrivals.len(), peak, tasks)
+}
+
+fn assignee_of(name: &str) -> serde_json::Value {
+    let number: u128 = name.trim_start_matches("user").parse().unwrap();
+    json!([{
+        "user_id": uuid::Uuid::from_u128(number + 1).to_string(),
+        "role": "assignee",
+    }])
 }
 
 #[tokio::test]
 async fn tasks_bulk_create_looks_up_distinct_assignees_concurrently() {
     for count in [1usize, 20] {
-        let (lookups, elapsed, tasks) = bulk_create_with_distinct_assignees(count).await;
-        eprintln!(
-            "TASK-627 n={count}: assignable_lookups={lookups} elapsed_ms={}",
-            elapsed.as_millis()
-        );
+        let names: Vec<String> = (0..count).map(|i| format!("user{i}")).collect();
+        let (lookups, peak, tasks) = bulk_create_with_assignees(names.clone()).await;
+        eprintln!("TASK-627 n={count}: assignable_lookups={lookups} peak_concurrent={peak}");
         // 名前ごとに一度だけ照会する（件数は名前の数のまま）
         assert_eq!(lookups, count);
         // 要素の並びと担当者の対応は崩れない
-        for (i, task) in tasks.iter().enumerate() {
-            assert_eq!(
-                task["assignees"],
-                json!([{
-                    "user_id": uuid::Uuid::from_u128(i as u128 + 1).to_string(),
-                    "role": "assignee",
-                }])
+        for (task, name) in tasks.iter().zip(&names) {
+            assert_eq!(task["assignees"], assignee_of(name));
+        }
+        if count == 1 {
+            assert_eq!(peak, 1);
+        } else {
+            // 順番に待つなら 1。並行に待ち、かつ上限の 8 を超えない
+            assert!(
+                peak > 1 && peak <= 8,
+                "n={count}: peak concurrent lookups = {peak}"
             );
         }
-        // 順番に待てば count × 遅れ。並行なら遅れの数倍で済む
-        assert!(
-            elapsed < ASSIGNEE_LOOKUP_DELAY * 10,
-            "n={count}: lookups took {elapsed:?}"
-        );
+    }
+}
+
+#[tokio::test]
+async fn tasks_bulk_create_looks_up_a_repeated_assignee_once() {
+    let names: Vec<String> = (0..15).map(|i| format!("user{}", i % 5)).collect();
+    let (lookups, _, tasks) = bulk_create_with_assignees(names.clone()).await;
+    assert_eq!(lookups, 5);
+    for (task, name) in tasks.iter().zip(&names) {
+        assert_eq!(task["assignees"], assignee_of(name));
     }
 }
 
