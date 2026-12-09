@@ -22,6 +22,7 @@ function harness(distances, nearWithin = 800) {
 			return () => log.push(`commit:${i}`);
 		},
 		isStale: () => stale,
+		fail: (i, error) => log.push(`fail:${i}:${error.message}`),
 	};
 	const flush = () => new Promise((r) => setImmediate(r));
 	return {
@@ -61,6 +62,27 @@ test("待つ間にスクロールされたら、近くなった図を選び直�
 	await h.releaseWait();
 	await done;
 	assert.deepEqual(h.log.slice(4), ["render:0", "commit:0"]);
+});
+
+test("結果を入れる途中で投げた図はエラー表示に倒し、以降の図を描く", async () => {
+	const h = harness([0, 100, 200]);
+	h.plan.render = async (i) => {
+		h.log.push(`render:${i}`);
+		return () => {
+			// wrapDiagram や fitSvgToContents が投げた時の代役
+			if (i === 1) throw new Error("wrap failed");
+			h.log.push(`commit:${i}`);
+		};
+	};
+	await renderNearestFirst(h.plan);
+	assert.deepEqual(h.log, [
+		"render:0",
+		"commit:0",
+		"render:1",
+		"fail:1:wrap failed",
+		"render:2",
+		"commit:2",
+	]);
 });
 
 test("描く途中で世代が替わったら、描き終えた結果を入れず、残りも描かない", async () => {

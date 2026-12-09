@@ -16,6 +16,8 @@ export interface RenderPlan<T> {
 	waitBeforeFar(item: T): Promise<void>;
 	/** 描く。描いた結果を入れる関数を返す（世代が替わっていたら呼ばない） */
 	render(item: T): Promise<() => void>;
+	/** 結果を入れる途中で投げた時に、その図をエラー表示にする（残りの図は続けて描く） */
+	fail(item: T, error: unknown): void;
 	/** 世代が替わったか */
 	isStale(): boolean;
 }
@@ -39,6 +41,10 @@ export async function renderNearestFirst<T>(plan: RenderPlan<T>): Promise<void> 
 		rest.splice(best, 1);
 		const commit = await plan.render(item);
 		if (plan.isStale()) return;
-		commit();
+		try {
+			commit();
+		} catch (e) {
+			plan.fail(item, e);
+		}
 	}
 }

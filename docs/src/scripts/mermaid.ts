@@ -345,6 +345,11 @@ async function render() {
 		nearWithin: window.innerHeight,
 		waitBeforeFar: waitForIdleOrNear,
 		isStale,
+		// DOM へ入れる途中（wrapDiagram・fitSvgToContents など）で投げても、その図をエラー表示にして次の図へ進む
+		fail: (diagram, e) => {
+			showRenderError(diagram);
+			console.error("Mermaid render failed:", e);
+		},
 		render: async (diagram) => {
 			try {
 				const def = diagram.getAttribute("data-diagram") as string;
