@@ -463,9 +463,28 @@ pub async fn visible_project_ids<C: ConnectionTrait>(
         return Ok(HashSet::new());
     }
 
+    let candidates = projects::Entity::find()
+        .filter(projects::Column::Id.is_in(candidate_ids))
+        .all(db)
+        .await?;
+    visible_among_projects(db, &candidates, user_id).await
+}
+
+/// 読み込み済みのプロジェクトのうち、そのユーザーに見えるものを返す。決まりは
+/// [`visible_project_ids`] と同じで、プロジェクトの行を読み直さない（呼び出し側で読んだ行を使う）。
+/// **テナントに入れることは呼び出し側で確認済みの前提。**
+pub async fn visible_among_projects<C: ConnectionTrait>(
+    db: &C,
+    candidates: &[projects::Model],
+    user_id: Uuid,
+) -> Result<HashSet<Uuid>, AppError> {
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+
     // 自分が指定されているもの
     let mine: HashSet<Uuid> = project_members::Entity::find()
-        .filter(project_members::Column::ProjectId.is_in(candidate_ids.clone()))
+        .filter(project_members::Column::ProjectId.is_in(candidates.iter().map(|p| p.id)))
         .filter(project_members::Column::UserId.eq(user_id))
         .select_only()
         .column(project_members::Column::ProjectId)
@@ -476,11 +495,8 @@ pub async fn visible_project_ids<C: ConnectionTrait>(
         .collect();
 
     // 決まりは 1 件ずつの判定と同じ tenant_member_can_enter で見る
-    Ok(projects::Entity::find()
-        .filter(projects::Column::Id.is_in(candidate_ids))
-        .all(db)
-        .await?
-        .into_iter()
+    Ok(candidates
+        .iter()
         .filter(|project| tenant_member_can_enter(project, user_id, mine.contains(&project.id)))
         .map(|project| project.id)
         .collect())
