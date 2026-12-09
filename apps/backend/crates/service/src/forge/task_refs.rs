@@ -115,7 +115,8 @@ pub struct ResolvedTaskRef {
     pub project_id: Uuid,
     pub closes: bool,
     /// 解決した参照のプロジェクトのキーとタスクの番号（複数の本文の参照をまとめて解決した後、
-    /// どの本文の参照かへ割り戻すのに使う）
+    /// どの本文の参照かへ割り戻すのに使う）。まとめて解決したときの `closes` は、渡した参照の
+    /// 値であって、割り戻した先の本文ごとの値ではない（`commits::apply_push` は `closes` を読まない）
     pub key: String,
     pub seq_id: i32,
 }
