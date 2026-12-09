@@ -17,7 +17,7 @@ use auth_core_gitlab::{GitlabProvider, GitlabSelfHostedProvider};
 use reqwest::Client;
 use serde::Deserialize;
 
-use super::settings::{DISCORD_PROVIDER, GITHUB_APP_PROVIDER, OAuthSettings};
+use super::settings::{DISCORD_PROVIDER, FORGEJO_PROVIDER, GITHUB_APP_PROVIDER, OAuthSettings};
 use crate::github::client::{api_base, oauth_base};
 
 /// GitHub API に送る User-Agent。
@@ -158,6 +158,16 @@ pub fn resolve_provider(
             })?;
             Ok(Box::new(GitlabSelfHostedProvider::new(&instance.url)?))
         }
+        FORGEJO_PROVIDER => {
+            let base = instance_url
+                .ok_or_else(|| anyhow::anyhow!("instance_url is required for forgejo"))?;
+            let instance = settings
+                .forgejo_instance(base)
+                .ok_or_else(|| anyhow::anyhow!("forgejo instance is not in the allowlist"))?;
+            Ok(Box::new(auth_core_forgejo::ForgejoProvider::new(
+                &instance.url,
+            )?))
+        }
         "google" => Ok(Box::new(GoogleProvider)),
         "oidc" => {
             let issuer_url = settings
@@ -200,6 +210,10 @@ pub fn get_credentials(
             .and_then(|url| settings.gitlab_selfhosted_instance(url))
             .map(|instance| instance.credentials.clone())
             .ok_or_else(|| anyhow::anyhow!("gitlab_selfhosted instance is not in the allowlist")),
+        FORGEJO_PROVIDER => instance_url
+            .and_then(|url| settings.forgejo_instance(url))
+            .map(|instance| instance.credentials.clone())
+            .ok_or_else(|| anyhow::anyhow!("forgejo instance is not in the allowlist")),
         "google" => settings
             .google
             .clone()
@@ -301,6 +315,7 @@ mod tests {
             oidc: None,
             github_app: None,
             discord: None,
+            forgejo_instances: Vec::new(),
             #[cfg(feature = "test-support")]
             discord_test_endpoints: None,
         }

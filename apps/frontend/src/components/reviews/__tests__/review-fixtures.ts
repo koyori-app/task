@@ -115,6 +115,8 @@ export type MockState = {
   githubLogin?: string | null;
   /** GitHub と連携しているがユーザー名が分からない（名前を控える前からある連携） */
   githubLinkedWithoutLogin?: boolean;
+  /** 連携一覧をそのまま差し替える（Forgejo の連携など） */
+  connections?: unknown[];
   connectionsStatus?: number;
   /** 連携一覧の応答を返さない（外部への問い合わせで遅れている） */
   hangConnections?: boolean;
@@ -152,17 +154,19 @@ export function stubFetch(state: MockState) {
       if (state.connectionsStatus)
         return jsonResponse({ message: 'error' }, state.connectionsStatus);
       return jsonResponse({
-        connections: state.githubLogin
-          ? [
-              {
-                provider: 'github',
-                provider_login: state.githubLogin,
-                connected_at: '2026-08-01T00:00:00Z',
-              },
-            ]
-          : state.githubLinkedWithoutLogin
-            ? [{ provider: 'github', connected_at: '2026-08-01T00:00:00Z' }]
-            : [],
+        connections: state.connections
+          ? state.connections
+          : state.githubLogin
+            ? [
+                {
+                  provider: 'github',
+                  provider_login: state.githubLogin,
+                  connected_at: '2026-08-01T00:00:00Z',
+                },
+              ]
+            : state.githubLinkedWithoutLogin
+              ? [{ provider: 'github', connected_at: '2026-08-01T00:00:00Z' }]
+              : [],
       });
     }
     if (req.method === 'GET' && pathname.endsWith('/reviews/summary')) {

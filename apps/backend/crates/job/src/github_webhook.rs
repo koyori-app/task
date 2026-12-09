@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use common::settings::Settings;
+use sea_orm::TransactionTrait;
 use service::forge::events::{ForgeEvent, ForgeRepo, PrAction};
+use service::forge::integration::{self, FORGEJO_HOST, ForgejoIntegration};
 use service::forge::pull_requests::PullRequestSnapshot;
 
 use crate::JobState;
@@ -140,6 +142,27 @@ fn backfill_schedule_key(job: &GithubWebhookJob, after: &str, page: u32) -> Stri
 /// `issues` はタスクへ反映し、正規化済みの `push` はコミットを、`pull_request` は PR を、
 /// `create` / `delete` はブランチをタスクへリンクする。それ以外は受信をログに残すのみ。
 pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(), BoxDynError> {
+    // Forgejo の接続は繋ぎ直すたびに行の id（世代）が変わる。受信時の世代の行が無ければ、
+    // 解除・切り替えの前に積まれたジョブなので何も書かない
+    let forgejo = match job.forge_event.as_ref().map(event_repo) {
+        Some(repo) if repo.host == FORGEJO_HOST => {
+            match integration::find_forgejo_by_id(&state.db, job.integration_id).await? {
+                Some(row) if row.project_id == job.project_id => Some(row),
+                _ => {
+                    tracing::info!(
+                        integration_id = %job.integration_id,
+                        project_id = %job.project_id,
+                        delivery_id = ?job.delivery_id,
+                        "forgejo webhook job skipped: the integration was disconnected or replaced"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        _ => None,
+    };
+    let generation = forgejo.as_ref().map(|row| row.id);
+
     if let Some(ForgeEvent::PullRequest {
         repo,
         action,
@@ -177,7 +200,13 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             *number,
             event.clone(),
             matches!(action, PrAction::ReadyForReview | PrAction::Opened),
+            generation,
             || async {
+                if let Some(row) = &forgejo {
+                    let client = forgejo_client(&state, row)?;
+                    return service::forgejo::commits::fetch_pull_request(&client, repo, *number)
+                        .await;
+                }
                 let github = state
                     .settings
                     .require_github_app()
@@ -196,7 +225,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         .await?;
         // 古いイベントで共通処理を飛ばしたときも、コミット集合は現在の一覧へ同期する
         if matches!(action, PrAction::Opened | PrAction::Synchronize) {
-            sync_pull_request_commits(&job, &state, repo, *number).await?;
+            sync_pull_request_commits(&job, &state, forgejo.as_ref(), repo, *number).await?;
         }
         // 共通処理とは独立に、古いイベントでも未処理なら一度だけ行う（§5「マージ時副作用の独立処理」）
         let merge_effects = if matches!(action, PrAction::Closed { merged: true }) {
@@ -206,6 +235,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                 repo,
                 *number,
                 &event,
+                generation,
             )
             .await?
         } else {
@@ -249,11 +279,61 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         let page = match job.backfill_page {
             Some(page) => Some(page),
             None => {
-                service::forge::commits::apply_push(&state.db, job.project_id, repo, commits)
-                    .await?;
+                if !apply_push(&state, generation, job.project_id, repo, commits).await? {
+                    return Ok(());
+                }
                 commits_truncated.then_some(1)
             }
         };
+
+        if let (Some(page), Some(row)) = (page, &forgejo) {
+            let client = forgejo_client(&state, row)?;
+            let fetched = service::forgejo::commits::fetch_push_commits_page(
+                &client,
+                repo,
+                before.as_deref(),
+                after,
+                page,
+            )
+            .await?;
+            // force push で `before` が消えていると取り直せない。再試行しても直らないので、
+            // ペイロードのコミットだけで終える
+            let Some(fetched) = fetched else {
+                tracing::warn!(
+                    integration_id = %job.integration_id,
+                    project_id = %job.project_id,
+                    delivery_id = ?job.delivery_id,
+                    "forgejo push backfill skipped: the compare base is gone"
+                );
+                return Ok(());
+            };
+            if !apply_push(&state, generation, job.project_id, repo, &fetched.commits).await? {
+                return Ok(());
+            }
+            if fetched.host_limit_reached {
+                tracing::warn!(
+                    integration_id = %job.integration_id,
+                    project_id = %job.project_id,
+                    delivery_id = ?job.delivery_id,
+                    fetched = fetched.commits.len(),
+                    missing = fetched.missing,
+                    "forgejo push backfill reached the host limit; some commits were not linked"
+                );
+            }
+            if let Some(next_page) = fetched.next_page {
+                enqueue_backfill(&state, &job, repo, after, next_page).await?;
+            }
+            tracing::info!(
+                integration_id = %job.integration_id,
+                project_id = %job.project_id,
+                delivery_id = ?job.delivery_id,
+                page,
+                commits = fetched.commits.len(),
+                next_page = ?fetched.next_page,
+                "forge push backfill page processed"
+            );
+            return Ok(());
+        }
 
         if let Some(page) = page {
             let github = state
@@ -278,27 +358,8 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             service::forge::commits::apply_push(&state.db, job.project_id, repo, &fetched.commits)
                 .await?;
 
-            // 1 ジョブ 1 ページに区切り、続きは新しいジョブへ引き継ぐ。1 回で全部読もうとすると、
-            // 極端に大きな push では何度再試行しても同じ場所で失敗して進まない。
-            //
-            // 投入は鍵の記録と 1 トランザクションで確定する。このジョブの再実行で同じページを
-            // 積み直すと、続きのジョブがページごとに増えていく。
             if let Some(next_page) = fetched.next_page {
-                let scheduled = enqueue_delivery(
-                    &state.pg_pool,
-                    &repo.host,
-                    &repo.host_url,
-                    &backfill_schedule_key(&job, after, next_page),
-                    vec![backfill_continuation(&job, next_page)],
-                )
-                .await?;
-                if !scheduled {
-                    tracing::info!(
-                        project_id = %job.project_id,
-                        next_page,
-                        "forge push backfill continuation already scheduled"
-                    );
-                }
+                enqueue_backfill(&state, &job, repo, after, next_page).await?;
             }
             tracing::info!(
                 integration_id = %job.integration_id,
@@ -328,19 +389,48 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         html_url,
     }) = &job.forge_event
     {
-        service::forge::branches::apply_branch_created(
-            &state.db,
-            job.project_id,
-            repo,
-            branch,
-            html_url,
-        )
-        .await?;
+        let txn = state.db.begin().await?;
+        if integration::hold_generation(&txn, generation).await? {
+            service::forge::branches::apply_branch_created(
+                &txn,
+                job.project_id,
+                repo,
+                branch,
+                html_url,
+            )
+            .await?;
+        }
+        txn.commit().await?;
         return Ok(());
     }
     if let Some(ForgeEvent::BranchDeleted { repo, branch }) = &job.forge_event {
-        service::forge::branches::apply_branch_deleted(&state.db, job.project_id, repo, branch)
-            .await?;
+        let txn = state.db.begin().await?;
+        if integration::hold_generation(&txn, generation).await? {
+            service::forge::branches::apply_branch_deleted(&txn, job.project_id, repo, branch)
+                .await?;
+        }
+        txn.commit().await?;
+        return Ok(());
+    }
+
+    // 正規化した Issue を作るのは Forgejo の受信口だけ（世代の行は上で確かめてある）
+    // 配信の本文は使わず、Bot で取り直す（`refresh_issue`）
+    if let Some(ForgeEvent::Issue { number, .. }) = &job.forge_event {
+        let Some(row) = forgejo else {
+            return Ok(());
+        };
+        let Some(settings) = state.settings.forgejo.as_ref() else {
+            tracing::warn!(project_id = %job.project_id, "forgejo is not configured; skipping issues event");
+            return Ok(());
+        };
+        service::forgejo::sync::refresh_issue(&state.db, settings, &row, *number).await?;
+        tracing::info!(
+            integration_id = %job.integration_id,
+            project_id = %job.project_id,
+            delivery_id = ?job.delivery_id,
+            number,
+            "forgejo issues event processed"
+        );
         return Ok(());
     }
 
@@ -372,9 +462,26 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
 async fn sync_pull_request_commits(
     job: &GithubWebhookJob,
     state: &JobState,
+    forgejo: Option<&ForgejoIntegration>,
     repo: &ForgeRepo,
     number: i32,
 ) -> Result<(), anyhow::Error> {
+    if let Some(row) = forgejo {
+        let client = forgejo_client(state, row)?;
+        return service::forge::pull_request_commits::sync_pull_request_commits(
+            &state.db,
+            job.project_id,
+            repo,
+            number,
+            Some(row.id),
+            |page| {
+                service::forgejo::commits::fetch_pull_request_commits_page(
+                    &client, repo, number, page,
+                )
+            },
+        )
+        .await;
+    }
     let github = state
         .settings
         .require_github_app()
@@ -384,6 +491,7 @@ async fn sync_pull_request_commits(
         job.project_id,
         repo,
         number,
+        None,
         |page| {
             service::github::commits::fetch_pull_request_commits_page(
                 &state.db,
@@ -397,6 +505,79 @@ async fn sync_pull_request_commits(
         },
     )
     .await
+}
+
+fn event_repo(event: &ForgeEvent) -> &ForgeRepo {
+    match event {
+        ForgeEvent::Push { repo, .. }
+        | ForgeEvent::PullRequest { repo, .. }
+        | ForgeEvent::BranchCreated { repo, .. }
+        | ForgeEvent::BranchDeleted { repo, .. }
+        | ForgeEvent::Issue { repo, .. } => repo,
+    }
+}
+
+fn forgejo_client(
+    state: &JobState,
+    row: &ForgejoIntegration,
+) -> Result<service::forgejo::client::ForgejoClient, anyhow::Error> {
+    let settings = state
+        .settings
+        .require_forgejo()
+        .map_err(|e| anyhow::anyhow!("forgejo settings are required: {e}"))?;
+    service::forgejo::client::bot_client(settings, &row.host_url)
+}
+
+/// コミットをタスクへ結ぶ。世代を持つ（Forgejo の）ジョブは、連携行を共有ロックした
+/// トランザクションの中で書き、行がもう無ければ何も書かずに `false` を返す。
+async fn apply_push(
+    state: &JobState,
+    generation: Option<Uuid>,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+    commits: &[service::forge::events::ForgeCommit],
+) -> Result<bool, anyhow::Error> {
+    if generation.is_none() {
+        service::forge::commits::apply_push(&state.db, project_id, repo, commits).await?;
+        return Ok(true);
+    }
+    let txn = state.db.begin().await?;
+    if !integration::hold_generation(&txn, generation).await? {
+        return Ok(false);
+    }
+    service::forge::commits::apply_push(&txn, project_id, repo, commits).await?;
+    txn.commit().await?;
+    Ok(true)
+}
+
+/// 1 ジョブ 1 ページに区切り、続きは新しいジョブへ引き継ぐ。1 回で全部読もうとすると、
+/// 極端に大きな push では何度再試行しても同じ場所で失敗して進まない。
+///
+/// 投入は鍵の記録と 1 トランザクションで確定する。このジョブの再実行で同じページを
+/// 積み直すと、続きのジョブがページごとに増えていく。
+async fn enqueue_backfill(
+    state: &JobState,
+    job: &GithubWebhookJob,
+    repo: &ForgeRepo,
+    after: &str,
+    next_page: u32,
+) -> Result<(), anyhow::Error> {
+    let scheduled = enqueue_delivery(
+        &state.pg_pool,
+        &repo.host,
+        &repo.host_url,
+        &backfill_schedule_key(job, after, next_page),
+        vec![backfill_continuation(job, next_page)],
+    )
+    .await?;
+    if !scheduled {
+        tracing::info!(
+            project_id = %job.project_id,
+            next_page,
+            "forge push backfill continuation already scheduled"
+        );
+    }
+    Ok(())
 }
 
 pub fn worker_concurrency(settings: &Settings) -> usize {
@@ -595,6 +776,34 @@ mod tests {
             vec!["branch", "html_url", "kind", "repo"]
         );
         assert_eq!(value["forge_event"]["kind"], "branch_created");
+    }
+
+    /// Issue の配信は番号だけを運ぶ（本文は途中の状態になりうるのでジョブが取り直す）
+    #[test]
+    fn issue_job_payload_carries_only_the_number() {
+        let job = GithubWebhookJob {
+            integration_id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            event: "issues".into(),
+            delivery_id: Some("delivery".into()),
+            payload: serde_json::Value::Null,
+            backfill_page: None,
+            forge_event: Some(ForgeEvent::Issue {
+                repo: ForgeRepo {
+                    host: "forgejo".into(),
+                    host_url: "https://code.example.org".into(),
+                    repo_owner: "acme".into(),
+                    repo_name: "backend".into(),
+                },
+                number: 7,
+            }),
+        };
+        let value = serde_json::to_value(&job).expect("serialize job");
+        assert_eq!(
+            sorted_keys(&value["forge_event"]),
+            vec!["kind", "number", "repo"]
+        );
+        assert_eq!(value["forge_event"]["kind"], "issue");
     }
 
     /// 切り詰められた push のジョブ（続きが生まれる形）

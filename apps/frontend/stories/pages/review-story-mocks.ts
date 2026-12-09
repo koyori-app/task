@@ -44,7 +44,7 @@ function pullRequest(overrides: Partial<PullRequest> = {}): PullRequest {
 }
 
 /** figma/1 の 6 行と、ページの境界（10 件）を越えるための 6 行 */
-const listPullRequests: PullRequest[] = [
+export const listPullRequests: PullRequest[] = [
   pullRequest({
     pr_number: 236,
     pr_title: 'IconPicker の選択を連動させる',
@@ -286,6 +286,8 @@ export type ReviewMockOptions = {
   summary?: Partial<Summary>;
   /** 閲覧者の GitHub のユーザー名。null は未連携 */
   githubLogin?: string | null;
+  /** 連携一覧をそのまま差し替える（Forgejo の連携など） */
+  connections?: unknown[];
   /** PR の一覧を失敗させる */
   prsStatus?: number;
   /** PR の一覧の応答を返さない（読み込み中のまま） */
@@ -320,8 +322,9 @@ export function mockReviewFetch(options: ReviewMockOptions = {}) {
       }
       if (method === 'GET' && pathname.endsWith('/v1/auth/oauth/connections')) {
         return jsonResponse({
-          connections:
-            options.githubLogin === null
+          connections: options.connections
+            ? options.connections
+            : options.githubLogin === null
               ? []
               : [
                   {

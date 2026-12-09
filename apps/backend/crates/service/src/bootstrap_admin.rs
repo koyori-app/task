@@ -13,7 +13,7 @@ use entity::{audit_logs, oauth_connections, users};
 /// `BOOTSTRAP_ADMIN_EMAIL` 設定時、管理者が 0 人なら対象ユーザーを昇格する。
 ///
 /// 昇格するのは、email が確認済み（`email_verified`）で、その確認の出所が確かな利用者だけ。
-/// `gitlab_selfhosted` の連携を持つ利用者は、確認の印を運用者の外の instance から受け取った
+/// `gitlab_selfhosted` と `forgejo` の連携を持つ利用者は、確認の印を運用者の外の instance から受け取った
 /// ことがありうるゆえ昇格しない（password の登録の確認 mail・GitHub・gitlab.com・Google・
 /// 運用者の OIDC で確かめた email はこれに当たらぬ）。条件を満たさねば何もせず、警告を残す。
 pub async fn bootstrap_admin_email(
@@ -78,12 +78,12 @@ pub async fn bootstrap_ineligibility(
     }
     let selfhosted_connections = oauth_connections::Entity::find()
         .filter(oauth_connections::Column::UserId.eq(user.id))
-        .filter(oauth_connections::Column::Provider.eq("gitlab_selfhosted"))
+        .filter(oauth_connections::Column::Provider.is_in(["gitlab_selfhosted", "forgejo"]))
         .count(db)
         .await?;
     if selfhosted_connections > 0 {
         return Ok(Some(
-            "the matching user has a gitlab_selfhosted connection; verify the email through a password sign-up or another provider",
+            "the matching user has a self-hosted (gitlab_selfhosted / forgejo) connection; verify the email through a password sign-up or another provider",
         ));
     }
     Ok(None)
