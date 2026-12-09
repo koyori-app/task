@@ -43,6 +43,20 @@ describe('parseGithubPermalink', () => {
     expect(parseGithubPermalink(`${BASE}/${encodeURIComponent(`${path}a`)}#L3`)).toBeNull();
   });
 
+  // GitHub の SHA-256 の repo（2026-12 から preview）のパーマリンクは 64 桁
+  it('64 桁の SHA も読み、小文字にそろえる', () => {
+    const sha256 = `${SHA}${SHA.slice(0, 24)}`;
+    const href = `https://github.com/acme/backend/blob/${sha256.toUpperCase()}/src/a.rs#L3-L4`;
+    expect(parseGithubPermalink(href)).toEqual({
+      owner: 'acme',
+      repo: 'backend',
+      sha: sha256,
+      path: 'src/a.rs',
+      start: 3,
+      end: 4,
+    });
+  });
+
   it('SHA は小文字にそろえる', () => {
     const href = `https://github.com/Acme/Back.end/blob/${SHA.toUpperCase()}/a.rs#L1`;
     expect(parseGithubPermalink(href)).toEqual({
@@ -58,8 +72,10 @@ describe('parseGithubPermalink', () => {
   it.each([
     ['ブランチ名', 'https://github.com/acme/backend/blob/main/src/a.rs#L3'],
     ['短縮 SHA', `https://github.com/acme/backend/blob/${SHA.slice(0, 7)}/src/a.rs#L3`],
-    // GitHub の repo は SHA-1 だけを持つ。64 桁（SHA-256）は GitHub のパーマリンクではない
-    ['64 桁の SHA', `https://github.com/acme/backend/blob/${SHA}${SHA.slice(0, 24)}/src/a.rs#L3`],
+    ['39 桁の SHA', `https://github.com/acme/backend/blob/${SHA.slice(0, 39)}/src/a.rs#L3`],
+    ['41 桁の SHA', `https://github.com/acme/backend/blob/${SHA}a/src/a.rs#L3`],
+    ['63 桁の SHA', `https://github.com/acme/backend/blob/${SHA}${SHA.slice(0, 23)}/src/a.rs#L3`],
+    ['65 桁の SHA', `https://github.com/acme/backend/blob/${SHA}${SHA.slice(0, 25)}/src/a.rs#L3`],
     ['行の指定なし', `${BASE}/src/a.rs`],
     ['行でない fragment', `${BASE}/README.md#usage`],
     ['end < start', `${BASE}/src/a.rs#L10-L3`],

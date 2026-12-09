@@ -212,7 +212,7 @@ http / https の絶対 URL を持つリンクの先頭に、リンク先サイ�
 <kfm-permalink><a href="https://github.com/acme/backend/blob/{sha}/src/a.rs#L3-L10">…</a></kfm-permalink>
 ```
 
-- 対象は `https://github.com/{owner}/{repo}/blob/{sha}/{path}#L{start}-L{end}` の形の URL である。`sha` は 40 桁のコミット SHA に限り、ブランチ名と短縮 SHA は対象にしない。`?plain=1` と列の指定（`L3C1`）は受け、列は使わない。行の指定が無い URL は対象にしない
+- 対象は `https://github.com/{owner}/{repo}/blob/{sha}/{path}#L{start}-L{end}` の形の URL である。`sha` は 40 桁（SHA-1）か 64 桁（SHA-256）のコミット SHA に限り、ブランチ名と短縮 SHA は対象にしない。形は `src/lib/commit-sha.ts` の `COMMIT_SHA`（backend の規則の写し）で見る。`?plain=1` と列の指定（`L3C1`）は受け、列は使わない。行の指定が無い URL は対象にしない
 - 素の URL と `<URL>` の autolink が段落の唯一の中身であるときだけ替える。`[文字](URL)` と文中の URL はリンクのまま残す。文の途中にコードのブロックを差し込まないためである
 - タスクリストの項目の先頭の段落（`- [ ] URL`）は替えない。チェックボックスは先頭の `<p>` の中に入るので、替えるとチェックボックスだけの行とコードのブロックに分かれる
 - GFM が素の URL を link にした後の段落を見るので、remark 層の remark-gfm の後ろに置く。段落の `<p>` を `<kfm-permalink>` に替えるだけで、中のリンクは触らない
@@ -509,3 +509,4 @@ KFM の Storybook story (`stories/kfm/*`) は、本番と同じ「サーバー�
 | 2026-12-04 | X の投稿は `widgets.js` を使わず、埋め込み用のページを iframe で出す | 外部の script がページで動かず、閲覧の情報も X に渡りにくい |
 | 2026-12-04 | `[URL](URL)` は埋め込まない | エディタで「リンクのまま」を選んだ URL だけの段落を書く形が要る。`<URL>` と書き分けられ、GitHub でも同じリンクになる |
 | 2026-12-05 | コメントとレビュー指摘の本文をブラウザで描かず、`POST /internal/render-description` にまとめて送る | ブラウザで描くと KFM 一式と starry-night の onig.wasm（外部 CDN）を読み、件数ぶんの描画がメインスレッドで走る。サーバーで描けば L1 キャッシュも共有できる |
+| 2026-12-09 | パーマリンクの `sha` は 64 桁（SHA-256）も受ける（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。64 桁の SHA のパーマリンクの形は公の文書に例が無く、確かめていない |

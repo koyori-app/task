@@ -814,6 +814,42 @@ async fn a_sha_256_commit_is_stored_whole() {
     app.cleanup_user(fx.owner_id).await;
 }
 
+/// GitHub の SHA-256 の repo（2026-12 から preview）の push も、webhook から取り込んで
+/// 64 桁の SHA を切らずに保存する（TASK-129）
+#[tokio::test]
+async fn a_sha_256_push_webhook_is_taken_in_whole() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let task_id = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+
+    let sha256 = format!("{}{}", sha(), &sha()[..24]);
+    assert_eq!(sha256.len(), 64);
+    let message = format!("fix: ログイン修正 {}-1", fx.key);
+    let mut body = push_payload(
+        fx.installation_id,
+        &[(sha256.to_uppercase().as_str(), message.as_str())],
+    );
+    // ブランチを作った push の before は 64 桁のゼロ SHA
+    body["before"] = "0".repeat(64).into();
+    let delivery = Uuid::new_v4().to_string();
+
+    assert_eq!(post_push(&app, &delivery, &body, None).await, 200);
+    let jobs = queued_jobs(&app, fx.tp.project_id).await;
+    assert_eq!(jobs.len(), 1);
+    run_jobs(&app, &jobs).await;
+
+    let commit_row = forge_commits::Entity::find()
+        .filter(forge_commits::Column::ProjectId.eq(fx.tp.project_id))
+        .one(&app.state.db)
+        .await
+        .expect("query commit")
+        .expect("commit row");
+    assert_eq!(commit_row.sha, sha256);
+    assert_eq!(link_rows(&app, task_id).await, 1);
+
+    app.cleanup_user(fx.owner_id).await;
+}
+
 /// 複数コミット・複数参照はそれぞれリンクし、同じテナントの別プロジェクトにも結ぶ。
 /// キーの無いコミット、存在しないタスク、別テナントのキーはリンクしない。
 #[tokio::test]
