@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
@@ -39,6 +39,40 @@ WITH scoped AS (
     WHERE EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = t.id AND a.user_id = $2)
 )
 "#;
+
+/// 表示するタスクの頁に要るステータスだけを 1 本で読む（TASK-631）: 頁のタスクのステータスと、
+/// 頁に出るプロジェクトの既定の完了状態（`is_done_state` かつ `is_default_done`）。頁が空なら読まない。
+/// 返すのは id から行への索引と、プロジェクトから既定の完了状態の id への索引。
+async fn page_statuses<C: ConnectionTrait>(
+    db: &C,
+    page: &[tasks::Model],
+) -> Result<(HashMap<Uuid, project_statuses::Model>, HashMap<Uuid, Uuid>), sea_orm::DbErr> {
+    if page.is_empty() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let status_ids: HashSet<Uuid> = page.iter().map(|t| t.status_id).collect();
+    let project_ids: HashSet<Uuid> = page.iter().map(|t| t.project_id).collect();
+    let rows = project_statuses::Entity::find()
+        .filter(
+            Condition::any()
+                .add(project_statuses::Column::Id.is_in(status_ids))
+                .add(
+                    Condition::all()
+                        .add(project_statuses::Column::ProjectId.is_in(project_ids))
+                        .add(project_statuses::Column::IsDoneState.eq(true))
+                        .add(project_statuses::Column::IsDefaultDone.eq(true)),
+                ),
+        )
+        .all(db)
+        .await?;
+    let mut done = HashMap::new();
+    for status in &rows {
+        if status.is_done_state && status.is_default_done {
+            done.entry(status.project_id).or_insert(status.id);
+        }
+    }
+    Ok((rows.into_iter().map(|s| (s.id, s)).collect(), done))
+}
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -126,26 +160,22 @@ FROM calendar c CROSS JOIN generate_series(0, 6) d(day)
 LEFT JOIN mine t ON t.is_done_state AND (t.completed_at AT TIME ZONE $3)::date = c.week_start + d.day
 GROUP BY c.week_start, d.day ORDER BY d.day
 "#)).await?.into_iter().map(|row| Ok(DashboardDay {date:row.try_get("", "date")?, count:row.try_get("", "count")?})).collect::<Result<Vec<_>, sea_orm::DbErr>>()?;
-    let statuses = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.is_in(project_ids))
-        .all(&state.db)
-        .await?;
-    let statuses: HashMap<_, _> = statuses.into_iter().map(|s| (s.id, s)).collect();
     let project_map: HashMap<_, _> = projects.iter().map(|p| (p.id, p)).collect();
     let mut page_values = values.clone();
     page_values.extend([Value::from(limit as i64), Value::from(offset)]);
     let rows = state.db.query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Postgres, format!("{SCOPED} SELECT t.* FROM mine t CROSS JOIN calendar c WHERE NOT is_done_state AND {predicate} ORDER BY due_date ASC NULLS LAST, id ASC LIMIT $4 OFFSET $5"), page_values)).await?;
-    let mut task_items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let task = tasks::Model::from_query_result(&row, "")?;
+    let page = rows
+        .iter()
+        .map(|row| tasks::Model::from_query_result(row, ""))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (statuses, done_status_ids) = page_statuses(&state.db, &page).await?;
+    let mut task_items = Vec::with_capacity(page.len());
+    for task in page {
         let project = project_map
             .get(&task.project_id)
             .ok_or(AppError::NotFound)?;
         let status = statuses.get(&task.status_id).ok_or(AppError::NotFound)?;
-        let done_status_id = statuses
-            .values()
-            .find(|s| s.project_id == task.project_id && s.is_done_state && s.is_default_done)
-            .map(|s| s.id);
+        let done_status_id = done_status_ids.get(&task.project_id).copied();
         task_items.push(DashboardTask {
             task: super::my_tasks::build_my_task_item(task, project, status),
             done_status_id,
