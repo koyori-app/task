@@ -6,6 +6,7 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
+use common::forge_repo::{OwnerShape, split_repo};
 use sea_orm::sea_query::LockType;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
@@ -63,7 +64,8 @@ pub struct FindingListQuery {
 
 /// 読み取りの視界を決める。`repo` の指定があればそれ、無ければ現在の連携先。
 ///
-/// 指定は `owner/name`。空文字は「連携が無かった頃のラウンド」を指す。
+/// 指定は `owner/name`（`host` が `gitlab` なら owner に入れ子の名前空間を許す）。
+/// 空文字は「連携が無かった頃のラウンド」を指す。
 /// 形式が違えば 400（黙って現在の連携先へ落とすと、読めていないことに気づけない）。
 /// ホストは `host` / `host_url` で指定でき、省略すると
 /// [`service::reviews::resolve_historical_repo_scope`] の規則で決まる。
@@ -88,16 +90,13 @@ async fn resolve_repo_scope(
     if raw.is_empty() {
         return Ok(service::reviews::RepoRef::unlinked());
     }
-    let Some((owner, name)) = raw.split_once('/') else {
+    // owner の形はホストで決まる（GitLab だけ入れ子の名前空間）。最後の `/` で分ける
+    let shape = OwnerShape::for_host(host);
+    let Some((owner, name)) = split_repo(raw, shape) else {
         return Err(AppError::BadRequestDetail(format!(
             "repo は owner/name の形で指定してください（受け取った値: {raw}）"
         )));
     };
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
-        return Err(AppError::BadRequestDetail(format!(
-            "repo は owner/name の形で指定してください（受け取った値: {raw}）"
-        )));
-    }
     Ok(service::reviews::resolve_historical_repo_scope(
         &state.db, project_id, pr_number, owner, name, host, host_url,
     )

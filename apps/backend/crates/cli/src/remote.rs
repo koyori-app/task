@@ -31,7 +31,8 @@ fn is_name(value: &str) -> bool {
 fn owner_and_name(path: &str) -> Option<GithubRepo> {
     let path = path.strip_suffix('/').unwrap_or(path);
     let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, name) = path.split_once('/')?;
+    // 最後の `/` で分け、owner は一段（`is_name` が `/` を断る）
+    let (owner, name) = path.rsplit_once('/')?;
     (is_name(owner) && is_name(name)).then(|| GithubRepo {
         owner: owner.to_string(),
         name: name.to_string(),
