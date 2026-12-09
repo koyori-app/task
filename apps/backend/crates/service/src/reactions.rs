@@ -215,12 +215,61 @@ pub async fn summaries_for_task<C: ConnectionTrait>(
     task_id: Uuid,
     viewer_id: Uuid,
 ) -> Result<Vec<ReactionSummary>, AppError> {
-    let rows = load_rows(db, ReactionTarget::Task(task_id).condition()).await?;
-    let drafts = aggregate(rows.iter(), viewer_id);
-    let names = load_user_names(db, drafts.iter().flat_map(|d| d.shown.iter().copied())).await?;
-    Ok(drafts
+    Ok(summaries_for_tasks(db, &[task_id], viewer_id)
+        .await?
+        .remove(&task_id)
+        .unwrap_or_default())
+}
+
+/// 複数タスク本体のリアクションを、行 1 回・ユーザー 1 回の問い合わせでまとめて引く。
+/// 返すのはタスク id ごとの一覧（各一覧は 1 件ずつ引いた時と同じ並び）。
+/// リアクションの無いタスクは空の一覧になる。タスクが 0 件なら問い合わせない。
+pub async fn summaries_for_tasks<C: ConnectionTrait>(
+    db: &C,
+    task_ids: &[Uuid],
+    viewer_id: Uuid,
+) -> Result<HashMap<Uuid, Vec<ReactionSummary>>, AppError> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = load_rows(
+        db,
+        Condition::all()
+            .add(reactions::Column::TargetType.eq(TARGET_TASK))
+            .add(reactions::Column::TargetId.is_in(task_ids.iter().copied())),
+    )
+    .await?;
+
+    // 行は押した順に届くので、タスクごとに振り分けても各タスクの中の順は保たれる
+    let mut rows_by_task: HashMap<Uuid, Vec<&reactions::Model>> = HashMap::new();
+    for row in &rows {
+        rows_by_task.entry(row.target_id).or_default().push(row);
+    }
+    let drafts_by_task: HashMap<Uuid, Vec<Draft>> = rows_by_task
         .into_iter()
-        .map(|draft| draft.into_summary(&names))
+        .map(|(task_id, rows)| (task_id, aggregate(rows, viewer_id)))
+        .collect();
+
+    let names = load_user_names(
+        db,
+        drafts_by_task
+            .values()
+            .flatten()
+            .flat_map(|d| d.shown.iter().copied()),
+    )
+    .await?;
+    let mut drafts_by_task = drafts_by_task;
+    Ok(task_ids
+        .iter()
+        .map(|task_id| {
+            let summaries = drafts_by_task
+                .remove(task_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|draft| draft.into_summary(&names))
+                .collect();
+            (*task_id, summaries)
+        })
         .collect())
 }
 

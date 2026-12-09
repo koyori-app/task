@@ -435,3 +435,85 @@ async fn bulk_create_does_not_deadlock_with_sprint_complete() {
         }
     }
 }
+
+/// 作った後に、各タスクの詳細を組み立てるための読み取りが、件数に比例して増えない（TASK-623）。
+/// 説明文に利用者の印を入れ、メンション・カスタムフィールド・リアクション・添付・担当などの
+/// 読み取りが全て走る形で、1 件と 20 件の SQL を比べる。
+#[tokio::test]
+async fn bulk_create_response_reads_do_not_grow_with_the_task_count() {
+    let fx = setup().await;
+    let url = format!("{}/bulk-create", fx.base);
+    let mention = format!("<@{}>", fx.owner.id);
+    let make = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                json!({
+                    "title": format!("bulk {i}"),
+                    "status_id": fx.status_id,
+                    "description": format!("{mention} 説明 {i}"),
+                })
+            })
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for n in [1_usize, 20] {
+        fx.app.clear_sql_log();
+        let res = fx
+            .app
+            .post_json_with_session(&url, json!({"tasks": make(n)}))
+            .await;
+        assert_eq!(res.status(), StatusCode::CREATED, "n={n}");
+        let body: Value = res.json().await.unwrap();
+        let created = body["tasks"].as_array().unwrap();
+        assert_eq!(created.len(), n);
+        // 応答の形と並びは 1 件ずつ組んだ時と同じ: 入力順で、各タスクが自分の説明文の印だけを持つ
+        for (i, task) in created.iter().enumerate() {
+            assert_eq!(task["title"], format!("bulk {i}"), "n={n} i={i}");
+            assert_eq!(
+                task["description"],
+                format!("{mention} 説明 {i}"),
+                "n={n} i={i}"
+            );
+            let mentions = task["mentions"].as_object().unwrap();
+            assert_eq!(mentions.len(), 1, "n={n} i={i}");
+            assert!(
+                mentions.contains_key(&fx.owner.id.to_string()),
+                "n={n} i={i}"
+            );
+            assert_eq!(task["reactions"], json!([]), "n={n} i={i}");
+            assert_eq!(task["attachments"], json!([]), "n={n} i={i}");
+        }
+        let sql = fx.app.sql_since_clear();
+        let last_write = sql
+            .iter()
+            .rposition(|s| !s.trim_start().to_ascii_uppercase().starts_with("SELECT"))
+            .map_or(0, |i| i + 1);
+        let reads_after_write = sql.len() - last_write;
+        let by_table = |table: &str| {
+            sql.iter()
+                .filter(|s| s.contains(&format!(r#"FROM "{table}""#)))
+                .count()
+        };
+        eprintln!(
+            "TASK-623 n={n}: total={} reads_after_last_write={reads_after_write} \
+             custom_fields={} cf_values={} reactions={} attachments={} users={}",
+            sql.len(),
+            by_table("project_custom_fields"),
+            by_table("task_custom_field_values"),
+            by_table("reactions"),
+            by_table("task_attachments"),
+            by_table("users"),
+        );
+        seen.push((
+            reads_after_write,
+            by_table("project_custom_fields"),
+            by_table("task_custom_field_values"),
+            by_table("reactions"),
+            by_table("task_attachments"),
+        ));
+    }
+    assert_eq!(
+        seen[0], seen[1],
+        "作成後の詳細の読み取りが件数で増えている (1 件, 20 件): {seen:?}"
+    );
+}
