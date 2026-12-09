@@ -1,7 +1,11 @@
 # frontend の検証（fmt / lint / knip / typecheck / unit test / build）を Forgejo Actions で回す。
 #
-# GitHub 側（.github/workflows/frontend-*.yml）と同じ内容。ジョブを分けないのは、
-# runner が 1 台の構成では pnpm install を 6 回やり直す方が高くつくため。
+# GitHub 側（.github/workflows/frontend-*.yml、api-path-param-gate.yml、
+# frontend-coverage.yml）と同じ内容。ジョブを分けないのは、
+# runner が 1 台の構成では pnpm install を何度もやり直す方が高くつくため。
+#
+# カバレッジは単体試験と同じ回で取り、同じリポジトリからの PR には合計の表を
+# コメントで書く（fork からの PR は自動トークンが読み取りだけなので書かない）。
 #
 # 順序に意味がある: fmt:check は生成物（src/generated/api.d.ts）が無い状態で走らせる。
 # lint 以降は生成された型が要るので、その手前で openapi:generate を挟む。
@@ -13,15 +17,23 @@ on:
     branches: [main]
     paths:
       - 'apps/frontend/**'
+      - 'packages/**'
+      - 'scripts/api-path-params/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - '.forgejo/workflows/frontend.yml'
+      - '.forgejo/scripts/coverage-summary.mjs'
+      - '.forgejo/scripts/pr-comment.mjs'
   pull_request:
     paths:
       - 'apps/frontend/**'
+      - 'packages/**'
+      - 'scripts/api-path-params/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - '.forgejo/workflows/frontend.yml'
+      - '.forgejo/scripts/coverage-summary.mjs'
+      - '.forgejo/scripts/pr-comment.mjs'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -85,9 +97,50 @@ jobs:
         run: pnpm vue-tsc --noEmit
         working-directory: apps/frontend
 
-      - name: Run unit tests
-        run: pnpm test:unit
+      # 生の route ID を API のパスに埋める書き方を拒む。lint の規則と grep の検査が、
+      # それぞれ悪い例を拒み良い例を通すことを先に確かめてから、本体のソースを見る
+      - name: Self-test Oxlint rule fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixtures="$GITHUB_WORKSPACE/scripts/api-path-params/fixtures"
+          pnpm --dir apps/frontend exec vp lint "$fixtures/frontend-safe/src"
+
+          set +e
+          anti_output=$(pnpm --dir apps/frontend exec vp lint "$fixtures/frontend-anti-pattern/src" 2>&1)
+          anti_status=$?
+          set -e
+          printf '%s\n' "$anti_output"
+          if [[ $anti_status -eq 0 ]]; then
+            echo "expected Oxlint to reject the frontend anti-pattern fixture" >&2
+            exit 1
+          fi
+          grep -F 'api-path-params(no-raw-route-id-in-api-path)' <<<"$anti_output"
+          grep -F '1 error' <<<"$anti_output"
+
+      - name: Self-test grep gate fixtures
+        run: bash scripts/api-path-params/check-api-path-params.test.sh
+
+      - name: Scan frontend production sources
+        run: bash scripts/api-path-params/check-api-path-params.sh apps/frontend/src
+
+      # test:unit と同じ試験に --coverage を足したもの
+      - name: Run unit tests with coverage
+        run: pnpm exec vp test --project unit --run --coverage
         working-directory: apps/frontend
+
+      - name: Comment coverage on pull request
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          node .forgejo/scripts/coverage-summary.mjs apps/frontend/coverage/coverage-summary.json > "$RUNNER_TEMP/coverage.md"
+          cat "$RUNNER_TEMP/coverage.md" >> "$GITHUB_STEP_SUMMARY"
+          node .forgejo/scripts/pr-comment.mjs frontend-coverage "$RUNNER_TEMP/coverage.md"
 
       - name: Build
         run: pnpm build

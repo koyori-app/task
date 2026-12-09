@@ -1,0 +1,108 @@
+# PR の前後で frontend のバンドルの大きさを比べ、PR にコメントで書く。
+#
+# GitHub 側は 2 本（.github/workflows/frontend-bundle-diagnostics.inspect.yml と .comment.yml）に
+# 分け、書き込みの権限を持つ方では PR のコードを動かさないようにしていた。Forgejo は
+# workflow_run も、別の run の artifact を読むことも無いので、1 本にまとめる。
+# そのぶん、同じリポジトリからの PR に限ってコメントを書く（fork からの PR は
+# 自動トークンが読み取りだけなので書かない）。
+# レポート本文（frontend-bundle-diagnostics-report.md）は PR 側のビルド出力であり内容は信頼できない。
+
+name: Frontend bundle diagnostics
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'apps/frontend/**'
+      - 'packages/oxlint-plugin-api-path-params/**'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - '.github/scripts/frontend-bundle-diagnostics.*.mts'
+      - '.forgejo/workflows/frontend-bundle-diagnostics.yml'
+      - '.forgejo/scripts/pr-comment.mjs'
+
+concurrency:
+  group: frontend-bundle-diagnostics-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  report:
+    runs-on: docker
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout base
+        uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: before
+
+      - name: Checkout pull request
+        uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: after
+
+      - name: Setup Node.js
+        uses: https://github.com/actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Setup pnpm
+        uses: https://github.com/pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: after/apps/frontend/package.json
+
+      - name: Prepare report output
+        run: mkdir -p "$RUNNER_TEMP/frontend-bundle-report"
+
+      - name: Build base bundle stats
+        working-directory: before/apps/frontend
+        env:
+          FRONTEND_BUNDLE_VISUALIZER: 'true'
+          FRONTEND_BUNDLE_VISUALIZER_FILE: ${{ runner.temp }}/frontend-bundle-report/before-stats.json
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm openapi:generate
+          pnpm exec vp build
+
+      - name: Build pull request bundle stats
+        working-directory: after/apps/frontend
+        env:
+          FRONTEND_BUNDLE_VISUALIZER: 'true'
+          FRONTEND_BUNDLE_VISUALIZER_FILE: ${{ runner.temp }}/frontend-bundle-report/after-stats.json
+          FRONTEND_BUNDLE_VISUALIZER_HTML_FILE: ${{ runner.temp }}/frontend-bundle-report/frontend-bundle-visualizer.html
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm openapi:generate
+          pnpm exec vp build
+
+      - name: Upload bundle visualizer
+        uses: https://code.forgejo.org/forgejo/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # v4.3.1
+        with:
+          name: frontend-bundle-visualizer
+          path: ${{ runner.temp }}/frontend-bundle-report/frontend-bundle-visualizer.html
+          if-no-files-found: error
+          retention-days: 7
+
+      # treemap の HTML は上の artifact にあるので、run のページへ案内する
+      - name: Generate report markdown
+        env:
+          FRONTEND_BUNDLE_REPORT_ARTIFACT_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          REPORT_DIR="$RUNNER_TEMP/frontend-bundle-report"
+          node after/.github/scripts/frontend-bundle-diagnostics.render-md.mts "$REPORT_DIR/before-stats.json" "$REPORT_DIR/after-stats.json" "$REPORT_DIR/frontend-bundle-diagnostics-report.md"
+          test -s "$REPORT_DIR/before-stats.json"
+          test -s "$REPORT_DIR/after-stats.json"
+          test -s "$REPORT_DIR/frontend-bundle-diagnostics-report.md"
+          cat "$REPORT_DIR/frontend-bundle-diagnostics-report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on pull request
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node after/.forgejo/scripts/pr-comment.mjs frontend-bundle-diagnostics "$RUNNER_TEMP/frontend-bundle-report/frontend-bundle-diagnostics-report.md"

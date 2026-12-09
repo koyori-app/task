@@ -1,0 +1,104 @@
+# PR の openapi.json の差分を PR にコメントで書く。GitHub 側（.github/workflows/report-api-diff.yml）を
+# Forgejo の API で書くように移したもの。
+#
+# GitHub 側との違い:
+#   - コメントは .forgejo/scripts/pr-comment.mjs が書く（thollander/actions-comment-pull-request は
+#     GitHub の API に書くため）
+#   - 長い差分は artifact に上げず、ジョブのログに全文を出す（コメントからはログへ案内する）
+#   - fork からの PR は自動トークンが読み取りだけなので、コメントを書かない（ジョブは通す）
+
+name: Report OpenAPI Diff
+
+on:
+  pull_request:
+    paths:
+      - 'apps/backend/**'
+      - 'apps/frontend/openapi.json'
+      - '.forgejo/workflows/report-api-diff.yml'
+      - '.forgejo/scripts/pr-comment.mjs'
+
+concurrency:
+  group: report-openapi-diff-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  report-diff:
+    runs-on: docker
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: https://github.com/actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Build diff comment
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          DIFF_FILE="$RUNNER_TEMP/openapi.json.diff"
+
+          set +e
+          git diff --exit-code -u "${BASE_REF}"...HEAD -- apps/frontend/openapi.json > "${DIFF_FILE}"
+          DIFF_EXIT=$?
+          set -e
+
+          if [ "${DIFF_EXIT}" -gt 1 ]; then
+            echo "git diff failed with exit code ${DIFF_EXIT}" >&2
+            exit "${DIFF_EXIT}"
+          fi
+
+          {
+            echo '## OpenAPI diff (apps/frontend/openapi.json)'
+            echo ''
+            if [ "${DIFF_EXIT}" -eq 0 ]; then
+              echo '差分はありません。'
+            else
+              DIFF_BYTES="$(wc -c < "${DIFF_FILE}" | tr -d ' ')"
+              if [ "${DIFF_BYTES}" -gt 60000 ]; then
+                echo "> 差分が長いため先頭 60KB のみ表示します。全文は [Workflow のログ](${RUN_URL}) を参照してください。"
+                echo ''
+                echo '<details>'
+                echo '<summary>openapi.json の差分（先頭 60KB）</summary>'
+                echo ''
+                echo '```diff'
+                head -c 60000 "${DIFF_FILE}" | sed '$d'
+                echo ''
+                echo '... (truncated)'
+                echo '```'
+                echo '</details>'
+                echo '::group::openapi.json の差分（全文）' >&2
+                cat "${DIFF_FILE}" >&2
+                echo '::endgroup::' >&2
+              else
+                echo '```diff'
+                cat "${DIFF_FILE}"
+                echo '```'
+              fi
+            fi
+          } > "$RUNNER_TEMP/comment.md"
+
+      - name: Comment on pull request
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node .forgejo/scripts/pr-comment.mjs openapi_diff "$RUNNER_TEMP/comment.md"
+
+      - name: Comment failure on pull request
+        if: failure() && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
+        run: |
+          printf 'openapi.json の差分コメント作成中にエラーが発生しました。\n詳細は [Workflow のログ](%s) を確認してください。\n' "$RUN_URL" > "$RUNNER_TEMP/error.md"
+          node .forgejo/scripts/pr-comment.mjs openapi_diff_error "$RUNNER_TEMP/error.md"
