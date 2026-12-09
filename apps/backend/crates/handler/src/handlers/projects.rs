@@ -430,10 +430,15 @@ pub async fn delete_project(
     // 画像の差し替えと競っても、消す行が持っていた画像を消せるよう、行をロックして読み直す
     let txn = state.db.begin().await?;
     let project = project_icon::lock_project(&txn, tenant_id, id).await?;
+    // Forgejo の hook は消した後に片付ける（連携行は CASCADE で消える）
+    let forgejo = service::forge::integration::find_forgejo_for_project(&txn, id).await?;
     projects::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
     if let Some(key) = project.icon_storage_key {
         project_icon::delete_object(state.storage.as_ref(), &key).await;
+    }
+    if let Some(row) = forgejo {
+        crate::handlers::forgejo::delete_project_webhook(&state, auth.user_id, &row).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

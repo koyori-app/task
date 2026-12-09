@@ -402,6 +402,11 @@ describe('activityLine', () => {
     ],
     ['github_issue_synced', null, 'GitHub Issueからタスクを同期'],
     [
+      'github_issue_imported',
+      { repo_owner: 'acme', repo_name: 'backend', issue_number: 42, host: 'forgejo' },
+      'Forgejo Issue（acme/backend#42）からタスクを作成',
+    ],
+    [
       'forge_merge_effects_acknowledged',
       { number: 87 },
       'PR #87 の自動完了を未適用のまま確認済みに',

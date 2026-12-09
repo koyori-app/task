@@ -325,12 +325,16 @@ export const NarrowTabs: Story = {
 export const SourceBesideTabsAtAnyWidth: Story = {
   name: '取り込み元は、セクションがどの幅でもタブに重ならない',
   beforeEach: mockFetch({
-    // 件数が 2 桁のタブと、長い参照・反映待ち（縮まない文字）の組み合わせ
+    // 件数が 2 桁のタブと、長い参照・反映待ち（縮まない文字）の組み合わせ。
+    // 反映待ちはホストの名前が長い Forgejo で確かめる
     pullRequests: Array.from({ length: 12 }, (_, i) => pullRequest(40 + i)),
     commits: Array.from({ length: 12 }, (_, i) => commit(`a3f92c${i}`, 'fix: 期限の比較')),
     branches: [branch],
     issue: {
       ...issue,
+      host: 'forgejo',
+      html_url:
+        'https://code.example.org/koyori-application-platform/task-tracker-backend-services/issues/12345',
       repo_owner: 'koyori-application-platform',
       repo_name: 'task-tracker-backend-services',
       number: 12345,
@@ -359,7 +363,7 @@ export const SourceBesideTabsAtAnyWidth: Story = {
       );
       // 行の中の反映待ち（ホバーカードの中のものではない）
       const pending = source.querySelector<HTMLElement>(':scope > .shrink-0')!;
-      await expect(pending).toHaveTextContent('GitHub への反映待ち');
+      await expect(pending).toHaveTextContent('Forgejo への反映待ち');
       await expect(pending).toBeVisible();
     }
     canvasElement.style.width = '';

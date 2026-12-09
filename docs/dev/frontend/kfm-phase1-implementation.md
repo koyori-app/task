@@ -6,7 +6,7 @@ sidebar:
   order: 4
 ---
 
-KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラである。Phase 1 の実体は GFM、GitHub alerts、コードブロック着色（starry-night）、サニタイズから成る、GitHub の描画を再現するレンダラ（github profile）である。これに task 固有の拡張として、タスク参照とメンションのチップ、Mermaid の図、コードブロックの枠、外部リンクの favicon、GitHub のパーマリンクが指すコードの抜粋、YouTube や X などの埋め込みを加えている。
+KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラである。Phase 1 の実体は GFM、GitHub alerts、コードブロック着色（starry-night）、サニタイズから成る、GitHub の描画を再現するレンダラ（github profile）である。これに task 固有の拡張として、タスク参照とメンションのチップ、Mermaid の図、コードブロックの枠、外部リンクの favicon、GitHub・Forgejo のパーマリンクが指すコードの抜粋、YouTube や X などの埋め込みを加えている。
 
 このページは現在の実装を説明する。設計判断の根拠は別管理の設計書を定義元とする。
 
@@ -58,7 +58,7 @@ apps/frontend/src/lib/
     element.ts                 遅延ロード・SVG 描画・再接続処理
     _tag.ts                    タグ名
     style.css                  JS 無効/描画失敗時のソース表示フォールバック
-  remark-kfm-permalink/        GitHub のパーマリンク → コードの抜粋を出す custom element
+  remark-kfm-permalink/        GitHub・Forgejo のパーマリンク → コードの抜粋を出す custom element
   remark-kfm-embed/            YouTube・X などの URL だけの段落 → iframe を組む custom element
     index.ts                   remark 変換と sanitize スキーマ
     element.ts                 抜粋の取得・着色の依頼・差し込み
@@ -206,19 +206,20 @@ http / https の絶対 URL を持つリンクの先頭に、リンク先サイ�
 
 ## コードの抜粋（remark-kfm-permalink）
 
-段落が GitHub のパーマリンクだけのとき、その段落を `<kfm-permalink>` に替える。client の custom element が連携リポジトリから行を取り、リンクをコードの抜粋に差し替える。SSR の出力は次の形である。
+段落が GitHub か Forgejo のパーマリンクだけのとき、その段落を `<kfm-permalink>` に替える。client の custom element が連携リポジトリから行を取り、リンクをコードの抜粋に差し替える。SSR の出力は次の形である。
 
 ```html
 <kfm-permalink><a href="https://github.com/acme/backend/blob/{sha}/src/a.rs#L3-L10">…</a></kfm-permalink>
 ```
 
 - 対象は `https://github.com/{owner}/{repo}/blob/{sha}/{path}#L{start}-L{end}` の形の URL である。`sha` は 40 桁のコミット SHA に限り、ブランチ名と短縮 SHA は対象にしない。`?plain=1` と列の指定（`L3C1`）は受け、列は使わない。行の指定が無い URL は対象にしない
+- Forgejo は `https://{host[:port]}{サブパス}/{owner}/{repo}/src/commit/{sha}/{path}#L{start}-L{end}` の形の URL を対象にする。`/src/commit/{sha}/` の直前の 2 区分を `owner` / `repo`、その前までを instance の URL（`https://example.org/git` など）として読む。`sha` は 40 桁に限り、`/src/branch/` は対象にしない。query は `?display=source` だけを受ける。ホストは問わず、許可の一覧に無い instance の URL は backend が外へ通信せずに 404 にする
 - 素の URL と `<URL>` の autolink が段落の唯一の中身であるときだけ替える。`[文字](URL)` と文中の URL はリンクのまま残す。文の途中にコードのブロックを差し込まないためである
 - タスクリストの項目の先頭の段落（`- [ ] URL`）は替えない。チェックボックスは先頭の `<p>` の中に入るので、替えるとチェックボックスだけの行とコードのブロックに分かれる
 - GFM が素の URL を link にした後の段落を見るので、remark 層の remark-gfm の後ろに置く。段落の `<p>` を `<kfm-permalink>` に替えるだけで、中のリンクは触らない
 - サーバーはコードを HTML に入れない。描画結果は L1 キャッシュに本文をキーとして載り、全利用者で共有されるので、見る人の権限で変わる中身を入れられない
-- URL の解釈は `_parse.ts` の `parseGithubPermalink` が持ち、remark 層と custom element の両方が同じ関数で読む。backend の `service::github::snippets::parse_request` も同じ規則で検査する
-- custom element は `GET /v1/github/snippet` で行を取る（[GitHub App 基盤](/dev/features/tasks/github-app)）。取れた行をコードフェンスに包んで `POST /internal/render-description` に送り、返った HTML の `<kfm-code>` を差し込む。着色を client に持たないためである。フェンスは行の中の最長のバッククォートの連続より 1 本長くする
+- URL の解釈は `_parse.ts` の `parsePermalink` が持ち、remark 層、custom element、エディタが同じ関数で読む。backend の `service::github::snippets::parse_request` と `service::forgejo::snippets::parse_request` も同じ規則で検査する
+- custom element は GitHub なら `GET /v1/github/snippet`、Forgejo なら `GET /v1/forgejo/snippet`（`host_url` つき）で行を取る（[GitHub App 基盤](/dev/features/tasks/github-app)）。取れた行をコードフェンスに包んで `POST /internal/render-description` に送り、返った HTML の `<kfm-code>` を差し込む。着色を client に持たないためである。フェンスは行の中の最長のバッククォートの連続より 1 本長くする
 - 着色に失敗したとき、または着色後の行数が抜粋の行数と合わないとき（行の途中に `\r` があると Markdown が改行と読み、行番号がずれる）は、行を `textContent` で入れた無着色の `<kfm-code>` を DOM で組む
 - 行番号は抜粋の最初の行から振る。`rehype-kfm-code/style.css` の counter を CSSOM で上書きし、`style` 属性は HTML に出さない
 - 取れないとき（未連携、権限なし、ファイルなし、通信の失敗）は中のリンクをそのまま残し、理由は表示しない。JS が無効のときも同じ表示になる

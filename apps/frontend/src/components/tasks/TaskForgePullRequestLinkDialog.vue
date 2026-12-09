@@ -59,7 +59,7 @@ const form = useForm({
     } catch (error) {
       submitError.value =
         error instanceof OpenApiVueQueryError && error.response?.status === 409
-          ? 'このプロジェクトは GitHub と連携していません'
+          ? 'このプロジェクトはリポジトリと連携していません'
           : 'PR をリンクできませんでした';
     }
   },

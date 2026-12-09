@@ -34,8 +34,8 @@ use service::db::{is_postgres_unique_violation, with_transaction};
 use service::email::normalize_email;
 use service::login_session::establish_login_session;
 use service::oauth::{
-    DISCORD_PROVIDER, GITHUB_APP_PROVIDER, LINK_ONLY_PROVIDERS, OAuthSettings, OAuthStatePayload,
-    consume_state, get_credentials, resolve_provider, store_state,
+    DISCORD_PROVIDER, FORGEJO_PROVIDER, GITHUB_APP_PROVIDER, LINK_ONLY_PROVIDERS, OAuthSettings,
+    OAuthStatePayload, consume_state, get_credentials, resolve_provider, store_state,
 };
 use service::passkeys::count_user_passkeys;
 use service::reauth::{mark_reauthed, require_recent_auth};
@@ -234,7 +234,7 @@ impl IntoResponse for OAuthError {
     tag = "Auth",
     summary = "OAuth 認可 URL へリダイレクト",
     params(
-        ("provider" = String, Path, description = "github | gitlab | gitlab_selfhosted | google | oidc"),
+        ("provider" = String, Path, description = "github | gitlab | gitlab_selfhosted | forgejo | google | oidc"),
         ("redirect_after" = Option<String>, Query, description = "ログイン後のフロント相対パス"),
         ("error_redirect_after" = Option<String>, Query, description = "プロバイダーエラー時の戻り先（OAuth ボタンのあるページ）"),
         ("instance_url" = Option<String>, Query, description = "GitLab self-hosted インスタンス URL"),
@@ -286,25 +286,24 @@ pub async fn oauth_start(
         require_recent_auth(&session, state.settings.reauth_window_secs)?;
     }
 
-    let instance_url = match provider.as_str() {
-        "gitlab_selfhosted" => {
-            let raw = query
-                .instance_url
-                .as_deref()
-                .ok_or(OAuthError::BadRequest)?;
-            // 運用者の許可の一覧に在る instance だけを受ける。一覧の形（正規化した URL）で控える
-            let instance = settings
-                .gitlab_selfhosted_instance(raw)
-                .ok_or(OAuthError::InstanceNotAllowed)?;
-            Some(normalize_instance_url(&instance.url).map_err(OAuthError::Internal)?)
-        }
-        _ => None,
+    let instance_url = if OAuthSettings::is_self_hosted_provider(&provider) {
+        let raw = query
+            .instance_url
+            .as_deref()
+            .ok_or(OAuthError::BadRequest)?;
+        // 運用者の許可の一覧に在る instance だけを受ける。一覧の形（正規化した URL）で控える
+        let instance = settings
+            .allowed_instance_url(&provider, raw)
+            .ok_or(OAuthError::InstanceNotAllowed)?;
+        Some(normalize_instance_url(instance).map_err(OAuthError::Internal)?)
+    } else {
+        None
     };
 
     let provider_impl = resolve_provider(&provider, settings, instance_url.as_deref())
         .map_err(OAuthError::Internal)?;
     let endpoints = provider_impl
-        .endpoints(&state.http_client)
+        .endpoints(provider_http(&state, &provider))
         .await
         .map_err(OAuthError::Internal)?;
     let credentials = get_credentials(&provider, settings, instance_url.as_deref())
@@ -362,7 +361,12 @@ pub async fn oauth_start(
     );
     // 再認証では、プロバイダー側にも認証を促す。OIDC 標準の `prompt=login` を解する物に限る
     // （GitHub と Google には、再認証を強いる手段が無い。連携先の本人でなければ、下の照合で断る）
-    if reauth && matches!(provider.as_str(), "gitlab" | "gitlab_selfhosted" | "oidc") {
+    if reauth
+        && matches!(
+            provider.as_str(),
+            "gitlab" | "gitlab_selfhosted" | FORGEJO_PROVIDER | "oidc"
+        )
+    {
         authorize_url.push_str("&prompt=login");
     }
 
@@ -376,7 +380,7 @@ pub async fn oauth_start(
     tag = "Auth",
     summary = "OAuth コールバック",
     params(
-        ("provider" = String, Path, description = "github | gitlab | gitlab_selfhosted | google | oidc"),
+        ("provider" = String, Path, description = "github | gitlab | gitlab_selfhosted | forgejo | google | oidc"),
         ("code" = String, Query, description = "認可コード"),
         ("state" = String, Query, description = "CSRF state")
     ),
@@ -480,17 +484,18 @@ pub async fn oauth_callback(
 
     let instance_url = payload.instance_url.as_deref();
     // 開始の後に許可の一覧から外れた instance とも、トークンの交換をしない（client secret を送らぬ）
-    if provider == "gitlab_selfhosted"
+    if OAuthSettings::is_self_hosted_provider(&provider)
         && instance_url
-            .and_then(|url| settings.gitlab_selfhosted_instance(url))
+            .and_then(|url| settings.allowed_instance_url(&provider, url))
             .is_none()
     {
         return Err(OAuthError::InstanceNotAllowed);
     }
     let provider_impl =
         resolve_provider(&provider, settings, instance_url).map_err(OAuthError::Internal)?;
+    let http = provider_http(&state, &provider);
     let endpoints = provider_impl
-        .endpoints(&state.http_client)
+        .endpoints(http)
         .await
         .map_err(OAuthError::Internal)?;
     let credentials =
@@ -498,7 +503,7 @@ pub async fn oauth_callback(
     let redirect_uri = settings.callback_url(&provider);
 
     let token = exchange_code(
-        &state.http_client,
+        http,
         &endpoints,
         &credentials,
         &code,
@@ -509,7 +514,7 @@ pub async fn oauth_callback(
     .map_err(OAuthError::Internal)?;
 
     let provider_info = provider_impl
-        .fetch_user_info(&state.http_client, &endpoints, &token.access_token)
+        .fetch_user_info(http, &endpoints, &token.access_token)
         .await
         .map_err(OAuthError::Internal)?;
 
@@ -525,6 +530,7 @@ pub async fn oauth_callback(
             &db_provider,
             instance_url,
             &provider_info,
+            &token,
         )
         .await;
         // 照合が違えば、印を立てずに元の画面へ戻す（JSON の頁で止めない）。画面は戻った後に本人確認を出し直す
@@ -604,6 +610,9 @@ pub async fn oauth_callback(
 
 /// 再認証のコールバック。結んでおる連携が本人の物と照合できた時だけ、印を立てる。
 /// 連携は足さず、セッションも作り直さぬ（`resolve_user_and_connection` を通さぬ）。
+///
+/// 照合できたら、交換したトークンを照合した連携の行へ保存してから印を立てる（保存できなければ
+/// 再認証も成り立たせない）。照合が違えば行に触らない。
 async fn finish_oauth_reauth(
     state: &AppState,
     session: &Session<SessionRedisPool>,
@@ -611,6 +620,7 @@ async fn finish_oauth_reauth(
     db_provider: &str,
     instance_url: Option<&str>,
     provider_info: &ProviderUserInfo,
+    token: &TokenResponse,
 ) -> Result<Redirect, OAuthError> {
     let user_id = payload.link_user_id.ok_or(OAuthError::InvalidState)?;
     let normalized_instance = match instance_url {
@@ -624,9 +634,9 @@ async fn finish_oauth_reauth(
         normalized_instance.as_deref(),
     )
     .await?;
-    if connection.map(|c| c.user_id) != Some(user_id) {
+    let Some(connection) = connection.filter(|c| c.user_id == user_id) else {
         return Err(OAuthError::ReauthMismatch);
-    }
+    };
     let user = users::Entity::find_by_id(user_id)
         .one(&state.db)
         .await?
@@ -634,6 +644,7 @@ async fn finish_oauth_reauth(
     if user.is_bot() || user.is_suspended {
         return Err(OAuthError::AccountSuspended);
     }
+    update_connection_tokens(state, connection, provider_info, token).await?;
     mark_reauthed(session);
     let frontend_redirect = build_frontend_redirect(
         &state.settings.email_verification_app_url,
@@ -647,10 +658,11 @@ async fn finish_oauth_reauth(
 }
 
 /// discovery で列挙する OAuth プロバイダー slug と、self-hosted インスタンス URL 入力の要否。
-const OAUTH_PROVIDER_SLUGS: [(&str, bool); 7] = [
+const OAUTH_PROVIDER_SLUGS: [(&str, bool); 8] = [
     ("github", false),
     ("gitlab", false),
     ("gitlab_selfhosted", true),
+    (FORGEJO_PROVIDER, true),
     ("google", false),
     ("oidc", false),
     (GITHUB_APP_PROVIDER, false),
@@ -752,7 +764,7 @@ pub async fn disconnect_connection(
 
     let db_provider = resolve_disconnect_provider(&state.oauth_settings, &provider)?;
 
-    if db_provider == "gitlab_selfhosted" && query.instance_url.is_none() {
+    if OAuthSettings::is_self_hosted_provider(&db_provider) && query.instance_url.is_none() {
         return Err(OAuthError::BadRequest);
     }
 
@@ -965,13 +977,23 @@ async fn user_registration_enabled(db: &sea_orm::DatabaseConnection) -> Result<b
 
 /// provider が知らせる email の確認済みの印を、そのまま採ってよいか。
 ///
-/// `gitlab_selfhosted` の instance は運用者の外に在りうるゆえ、その印は採らず、通常の確認
+/// `gitlab_selfhosted` と `forgejo` の instance は運用者の外に在りうるゆえ、その印は採らず、通常の確認
 /// mail で確かめる。他の provider は、その provider 自身（または運用者が設定した OIDC の
 /// issuer）が確かめた印を採る。
 fn provider_email_verified(provider_slug: &str, provider_info: &ProviderUserInfo) -> bool {
     match provider_slug {
-        "gitlab_selfhosted" => false,
+        "gitlab_selfhosted" | FORGEJO_PROVIDER => false,
         _ => provider_info.email_verified.unwrap_or(false),
+    }
+}
+
+/// provider へ送る HTTP クライアント。Forgejo はリダイレクトを追わない（許可の一覧の instance が
+/// 一覧の外や内部のアドレスへ転送しても、そこへ client secret やトークンを送らない）。
+fn provider_http<'a>(state: &'a AppState, provider_slug: &str) -> &'a reqwest::Client {
+    if provider_slug == FORGEJO_PROVIDER {
+        service::forgejo::client::http()
+    } else {
+        &state.http_client
     }
 }
 
@@ -1138,9 +1160,10 @@ async fn backfill_provider_login(
     };
     let info = tokio::time::timeout(BACKFILL_TIMEOUT, async {
         let access_token = decrypt_token(&state.oauth_settings.encryption_key, &access_token_enc)?;
-        let endpoints = provider.endpoints(&state.http_client).await?;
+        let http = provider_http(state, &row.provider);
+        let endpoints = provider.endpoints(http).await?;
         provider
-            .fetch_user_info(&state.http_client, &endpoints, &access_token)
+            .fetch_user_info(http, &endpoints, &access_token)
             .await
     })
     .await;

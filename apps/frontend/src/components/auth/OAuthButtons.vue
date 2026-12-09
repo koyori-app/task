@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue';
 import { Button, Field, Input } from '@koyori-app/ui-vue';
 import { useSignedInRedirect } from '@/composables/useSignedInRedirect';
 import { useOAuthProvidersQuery } from '@/lib/api-vue-query';
-import { providerLabel, startOAuth } from '@/lib/oauth-providers';
+import { instanceUrlPlaceholder, providerLabel, startOAuth } from '@/lib/oauth-providers';
 
 const props = withDefaults(defineProps<{ redirectAfter?: string; errorRedirectAfter?: string }>(), {
   redirectAfter: '/',
@@ -56,7 +56,7 @@ async function onStart(provider: string, requiresInstanceUrl: boolean) {
           <Input
             type="url"
             input-mode="url"
-            placeholder="https://gitlab.example.com"
+            :placeholder="instanceUrlPlaceholder(provider.provider)"
             :value="instanceUrls[provider.provider] ?? ''"
             :on-value-change="(v: string) => (instanceUrls[provider.provider] = v)"
           />

@@ -1,7 +1,7 @@
 //! ブランチ名の `KEY-N` によるタスクとのリンク（docs/dev/features/tasks/github-tasks/webhook.md の
 //! `BranchCreated` / `BranchDeleted`）。アクティビティは積まない。
 
-use sea_orm::{ConnectionTrait, DatabaseConnection, EntityTrait, Statement, prelude::Uuid};
+use sea_orm::{ConnectionTrait, EntityTrait, Statement, prelude::Uuid};
 
 use entity::projects;
 
@@ -10,8 +10,8 @@ use super::task_refs;
 
 /// `project_id` は webhook を受けた連携のプロジェクト。`KEY-N` はそのテナント内で解決し、
 /// リンク行はリンク先タスクのプロジェクトに置く（コミットと同じ規則）。
-pub async fn apply_branch_created(
-    db: &DatabaseConnection,
+pub async fn apply_branch_created<C: ConnectionTrait>(
+    db: &C,
     project_id: Uuid,
     repo: &ForgeRepo,
     branch: &str,
@@ -46,8 +46,8 @@ pub async fn apply_branch_created(
 }
 
 /// 消すのは webhook を受けた連携のテナントのリンクだけ（他テナントの行は、そのテナントの連携に届く同じイベントで消える）。
-pub async fn apply_branch_deleted(
-    db: &DatabaseConnection,
+pub async fn apply_branch_deleted<C: ConnectionTrait>(
+    db: &C,
     project_id: Uuid,
     repo: &ForgeRepo,
     branch: &str,

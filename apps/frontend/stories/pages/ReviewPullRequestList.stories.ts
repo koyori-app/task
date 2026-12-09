@@ -7,6 +7,7 @@ import { DEFAULT_REVIEW_LIST_URL_STATE } from '@/lib/review-url-state';
 import {
   PROJECT_UUID,
   TENANT_UUID,
+  listPullRequests,
   mockReviewFetch,
   queryClientDecorator,
 } from './review-story-mocks';
@@ -119,5 +120,27 @@ export const MineUnavailable: Story = {
       ),
     ).resolves.toBeInTheDocument();
     await expect(canvas.getByRole('switch', { name: '自分の PR' })).toBeDisabled();
+  },
+};
+
+const FORGEJO_URL = 'https://code.example.org/git';
+
+export const MineOnForgejo: Story = {
+  name: '「自分の PR」を Forgejo のユーザー名で判定',
+  beforeEach: mockReviewFetch({
+    pullRequests: listPullRequests.map((pr) => ({ ...pr, host_url: FORGEJO_URL })),
+    connections: [
+      {
+        provider: 'forgejo',
+        provider_login: 'yupix',
+        instance_url: FORGEJO_URL,
+        connected_at: '2026-06-01T00:00:00Z',
+      },
+    ],
+  }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findByText(/^Forgejo @yupix で判定/)).resolves.toBeInTheDocument();
+    await expect(canvas.getByRole('switch', { name: '自分の PR' })).toBeEnabled();
   },
 };
