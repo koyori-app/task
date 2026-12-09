@@ -21,7 +21,7 @@ const STATIC_API_PREFIXES = ['/api/v1/favicons/', '/api/v1/drive/files/'];
 
 /** starry-night（`lib/get-oniguruma.default.js`）が既定で取りに行く WASM と、その手元の写し */
 const ONIG_WASM_REMOTE = 'https://esm.sh/vscode-oniguruma@2/release/onig.wasm';
-export const ONIG_WASM_LOCAL = '/vendor/vscode-oniguruma/onig.wasm';
+const ONIG_WASM_LOCAL = '/vendor/vscode-oniguruma/onig.wasm';
 
 const unregistered: string[] = [];
 
