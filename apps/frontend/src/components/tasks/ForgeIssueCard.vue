@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useNow } from '@/composables/useNow';
 import type { components } from '@/generated/api';
+import { forgeHost } from '@/lib/forge-host';
 import { relativeTime } from '@/lib/task-activity';
 
 /**
@@ -29,7 +30,7 @@ const now = useNow();
     </div>
     <p v-if="title" class="text-sm font-semibold break-words">{{ title }}</p>
     <p v-if="issue.pending_push" class="text-xs text-[var(--koyori-color-warning)]">
-      GitHub への反映待ち
+      {{ forgeHost(issue.host)?.label ?? 'GitHub' }} への反映待ち
     </p>
     <!-- 同期の時刻を控える前の行は null。版の時刻で埋めると同期していないのに新しく見える -->
     <p v-if="issue.last_synced_at" class="text-xs text-muted-foreground">

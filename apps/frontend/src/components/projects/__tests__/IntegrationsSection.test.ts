@@ -71,6 +71,10 @@ type ForgejoMock = {
   canManage?: boolean;
   /** POST /forgejo/connect の失敗（status と本文の message） */
   connectError?: { status: number; message: string };
+  /** POST /forgejo/import の状態コード（省略時は 202） */
+  importStatus?: number;
+  /** 連携先の instance（省略時は FORGEJO_URL） */
+  hostUrl?: string;
 };
 
 const AUTHORIZE_URL = 'https://github.com/login/oauth/authorize?client_id=Iv1.test&state=abc';
@@ -200,7 +204,7 @@ function stubFetch(state: MockState) {
     if (forgejo && method === 'GET' && pathname.endsWith('/forgejo/integration')) {
       return jsonResponse({
         connected: forgejo.connected,
-        host_url: forgejo.connected ? FORGEJO_URL : null,
+        host_url: forgejo.connected ? (forgejo.hostUrl ?? FORGEJO_URL) : null,
         repo_owner: forgejo.connected ? 'org' : null,
         repo_name: forgejo.connected ? 'app' : null,
         connected_at: forgejo.connected ? '2026-12-01T00:00:00Z' : null,
@@ -219,6 +223,12 @@ function stubFetch(state: MockState) {
         return jsonResponse({ message: forgejo.connectError.message }, forgejo.connectError.status);
       forgejo.connected = true;
       return new Response(null, { status: 204 });
+    }
+    if (forgejo && method === 'POST' && pathname.endsWith('/forgejo/import')) {
+      const status = forgejo.importStatus ?? 202;
+      return status === 202
+        ? new Response(null, { status })
+        : jsonResponse({ message: 'error' }, status);
     }
     if (forgejo && method === 'DELETE' && pathname.endsWith('/forgejo/integration')) {
       forgejo.connected = false;
@@ -1838,6 +1848,50 @@ describe('Forgejo の連携カード', () => {
     expect(github).toHaveLength(1);
     expect(github[0]!.disabled).toBe(true);
     expect(document.body.textContent).toContain('Forgejo と連携中です');
+  });
+
+  it('連携中なら「Issue を取り込む」で POST /forgejo/import を呼び、開始を伝えてしばらく塞ぐ', async () => {
+    const fetchMock = stubFetch({ connected: false, forgejo: { connected: true } });
+    mountSection();
+    await flushPromises();
+
+    forgejoButton('Issue を取り込む')!.click();
+    await flushPromises();
+
+    expect(requestsTo(fetchMock, '/forgejo/import').map((r) => r.method)).toEqual(['POST']);
+    expect(requestsTo(fetchMock, '/github/import')).toHaveLength(0);
+    expect(document.body.textContent).toContain('Issue の取り込みを開始しました');
+    expect(forgejoButton('取り込み中…')!.disabled).toBe(true);
+  });
+
+  it('同じ owner/name の別の instance へ繋ぎ直されたら、取り込みの表示と待ちを捨てる', async () => {
+    const forgejo: ForgejoMock = { connected: true };
+    stubFetch({ connected: false, forgejo });
+    const { queryClient } = mountSection();
+    await flushPromises();
+
+    forgejoButton('Issue を取り込む')!.click();
+    await flushPromises();
+    expect(document.body.textContent).toContain('Issue の取り込みを開始しました');
+
+    forgejo.hostUrl = 'https://other.example.org';
+    await queryClient.refetchQueries();
+    await flushPromises();
+
+    expect(document.body.textContent).not.toContain('Issue の取り込みを開始しました');
+    expect(forgejoButton('Issue を取り込む')!.disabled).toBe(false);
+  });
+
+  it('取り込みが実行中（409）ならその旨を出す', async () => {
+    stubFetch({ connected: false, forgejo: { connected: true, importStatus: 409 } });
+    mountSection();
+    await flushPromises();
+
+    forgejoButton('Issue を取り込む')!.click();
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('Issue の取り込みは既に実行中です');
+    expect(forgejoButton('Issue を取り込む')!.disabled).toBe(false);
   });
 
   it('解除のダイアログで Webhook が残りうることを伝え、解除する', async () => {

@@ -23,7 +23,8 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
 use crate::handlers::github::{
-    integration_already_connected, require_integration_manager, settings_redirect_url,
+    enqueue_import, integration_already_connected, require_integration_manager,
+    settings_redirect_url,
 };
 use crate::handlers::project_members::require_project_admin;
 use crate::openapi::CrudErrors;
@@ -617,6 +618,37 @@ pub async fn delete_forgejo_integration(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    post,
+    path = "/import",
+    tag = "Forgejo",
+    summary = "Forgejo Issue の取り込みを開始",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("project_id" = Uuid, Path, description = "プロジェクトID"),
+    ),
+    responses(
+        (status = 202, description = "取り込みジョブを登録しました"),
+        (status = 409, description = "取り込みは既に実行中です", body = crate::error::ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn import_forgejo_issues(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, AppError> {
+    state.settings.require_forgejo()?;
+    require_integration_manager(&state, &auth, tenant_id, project_id).await?;
+
+    integration::find_forgejo_for_project(&state.db, project_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    enqueue_import(&state, project_id).await
 }
 
 /// プロジェクトの削除の後に、Forgejo の hook を消してみる（削除前に読んだ連携行を渡す）。

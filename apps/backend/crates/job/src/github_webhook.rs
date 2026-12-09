@@ -413,6 +413,27 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         return Ok(());
     }
 
+    // 正規化した Issue を作るのは Forgejo の受信口だけ（世代の行は上で確かめてある）
+    // 配信の本文は使わず、Bot で取り直す（`refresh_issue`）
+    if let Some(ForgeEvent::Issue { number, .. }) = &job.forge_event {
+        let Some(row) = forgejo else {
+            return Ok(());
+        };
+        let Some(settings) = state.settings.forgejo.as_ref() else {
+            tracing::warn!(project_id = %job.project_id, "forgejo is not configured; skipping issues event");
+            return Ok(());
+        };
+        service::forgejo::sync::refresh_issue(&state.db, settings, &row, *number).await?;
+        tracing::info!(
+            integration_id = %job.integration_id,
+            project_id = %job.project_id,
+            delivery_id = ?job.delivery_id,
+            number,
+            "forgejo issues event processed"
+        );
+        return Ok(());
+    }
+
     if job.event == "issues" {
         let applied =
             service::github::sync::apply_issue_event(&state.db, job.project_id, &job.payload)
@@ -491,7 +512,8 @@ fn event_repo(event: &ForgeEvent) -> &ForgeRepo {
         ForgeEvent::Push { repo, .. }
         | ForgeEvent::PullRequest { repo, .. }
         | ForgeEvent::BranchCreated { repo, .. }
-        | ForgeEvent::BranchDeleted { repo, .. } => repo,
+        | ForgeEvent::BranchDeleted { repo, .. }
+        | ForgeEvent::Issue { repo, .. } => repo,
     }
 }
 
@@ -754,6 +776,34 @@ mod tests {
             vec!["branch", "html_url", "kind", "repo"]
         );
         assert_eq!(value["forge_event"]["kind"], "branch_created");
+    }
+
+    /// Issue の配信は番号だけを運ぶ（本文は途中の状態になりうるのでジョブが取り直す）
+    #[test]
+    fn issue_job_payload_carries_only_the_number() {
+        let job = GithubWebhookJob {
+            integration_id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            event: "issues".into(),
+            delivery_id: Some("delivery".into()),
+            payload: serde_json::Value::Null,
+            backfill_page: None,
+            forge_event: Some(ForgeEvent::Issue {
+                repo: ForgeRepo {
+                    host: "forgejo".into(),
+                    host_url: "https://code.example.org".into(),
+                    repo_owner: "acme".into(),
+                    repo_name: "backend".into(),
+                },
+                number: 7,
+            }),
+        };
+        let value = serde_json::to_value(&job).expect("serialize job");
+        assert_eq!(
+            sorted_keys(&value["forge_event"]),
+            vec!["kind", "number", "repo"]
+        );
+        assert_eq!(value["forge_event"]["kind"], "issue");
     }
 
     /// 切り詰められた push のジョブ（続きが生まれる形）

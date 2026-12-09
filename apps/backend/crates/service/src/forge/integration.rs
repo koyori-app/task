@@ -93,6 +93,13 @@ impl Integration {
             Self::Forgejo(row) => &row.repo_name,
         }
     }
+
+    pub fn created_by(&self) -> Uuid {
+        match self {
+            Self::Github(row) => row.created_by,
+            Self::Forgejo(row) => row.created_by,
+        }
+    }
 }
 
 fn shape_error(model: &forge_integrations::Model) -> DbErr {
