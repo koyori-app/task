@@ -405,3 +405,39 @@ async fn sweep_reads_recipients_and_sent_notices_in_batches() {
     assert_eq!(count(&sql, r#"INSERT INTO "notifications""#), 0, "{sql:#?}");
     assert_eq!(count(&sql, r#"FROM "task_assignees""#), 1, "{sql:#?}");
 }
+
+/// TASK-629: 頁の境界。対象を 2 件ずつの頁で読み、件数が頁の倍数のとき（4 件）とそうでないとき
+/// （5 件）の両方で、全ての対象に一度ずつ届き（取りこぼし 0・重複 0）、再走査では送らない。
+#[tokio::test]
+async fn paged_sweep_notifies_every_target_once_across_page_boundaries() {
+    let fx = setup().await;
+    // 二つの場合を同じ DB で撃つので、判定時刻をずらして窓を分ける（他の試験のタスクも窓に入らない）
+    for (year, targets) in [(2100, 4), (2101, 5)] {
+        let now: DateTime<Utc> = format!("{year}-01-01T00:00:00Z").parse().unwrap();
+        let mut expected = std::collections::BTreeSet::new();
+        for _ in 0..targets {
+            let t = task(&fx, fx.open, Some(now + Duration::hours(6)), None).await;
+            assign(&fx, t.id, fx.member.id).await;
+            expected.insert(t.id);
+        }
+        let sent = job::deadline_soon::send_at_paged(&fx.app.state.db, now, 2)
+            .await
+            .unwrap();
+        assert_eq!(sent, targets, "{targets} 件");
+
+        let notices: Vec<Uuid> = deadline_notices(&fx, fx.member.id)
+            .await
+            .into_iter()
+            .filter(|n| expected.contains(&n.task_id.unwrap()))
+            .map(|n| n.task_id.unwrap())
+            .collect();
+        assert_eq!(notices.len(), expected.len(), "重複なし: {targets} 件");
+        let got: std::collections::BTreeSet<Uuid> = notices.into_iter().collect();
+        assert_eq!(got, expected, "取りこぼしなし: {targets} 件");
+
+        let again = job::deadline_soon::send_at_paged(&fx.app.state.db, now, 2)
+            .await
+            .unwrap();
+        assert_eq!(again, 0, "再走査: {targets} 件");
+    }
+}
