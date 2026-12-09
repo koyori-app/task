@@ -1,7 +1,8 @@
-// 作成ダイアログ（エディターを連れてくる）は「次へ」で作成に進んだ時に初めて読む。
-// 実物のダイアログで、初回に開いた直後のフォーカス・入力・閉じてからの開き直しを確かめる
+// 作成ダイアログ（エディターを連れてくる）は idle で先に読む。このファイルは idle が来る前に「次へ」を押した時を見る:
+// 読み終わるまで選ぶ段のダイアログを残し（何も出ない間を作らない）、実物のダイアログで
+// 初回に開いた直後のフォーカス・入力・閉じてからの開き直しを確かめる。idle で読む方は .prefetch.test.ts
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ref } from 'vue';
+import { nextTick, ref } from 'vue';
 import { createPinia } from 'pinia';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
@@ -61,6 +62,10 @@ const json = (data: unknown) =>
   new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } });
 const button = (text: string) =>
   [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text)!;
+const selectDialogOpen = () =>
+  [...document.querySelectorAll('dialog')].some(
+    (d) => d.open && d.textContent?.includes('タスクを追加するプロジェクトを選んでください'),
+  );
 const titleInput = () => document.querySelector<HTMLInputElement>('input[name="title"]');
 
 async function goNext() {
@@ -70,8 +75,11 @@ async function goNext() {
   await flushPromises();
 }
 
-describe('DashboardCreateTask の作成ダイアログの読み込み', () => {
-  it('作成に進むまで読まず、初回に開いた直後からタイトルに入力でき、開き直しても同じ', async () => {
+describe('DashboardCreateTask の作成ダイアログの読み込み（idle の前に押す）', () => {
+  it('読み終わるまで選ぶ段を残し、初回に開いた直後からタイトルに入力でき、開き直しても同じ', async () => {
+    // idle が来ない環境にする（先読みは走らない）
+    vi.stubGlobal('requestIdleCallback', () => 1);
+    vi.stubGlobal('cancelIdleCallback', () => {});
     vi.stubGlobal(
       'fetch',
       vi.fn(async (req: Request) => json(req.url.endsWith('/statuses') ? [status] : [])),
@@ -86,11 +94,19 @@ describe('DashboardCreateTask の作成ダイアログの読み込み', () => {
       },
     });
     await flushPromises();
-    // プロジェクトを選ぶ段ではダイアログを読まない
+    // idle の前なのでまだ読んでいない
     expect(loads.dialog).toBe(0);
     expect(titleInput()).toBeNull();
+    expect(selectDialogOpen()).toBe(true);
 
-    await goNext();
+    // 押した直後（読み込みの最中）も選ぶ段のダイアログは開いたまま
+    button('次へ').click();
+    await nextTick();
+    expect(titleInput()).toBeNull();
+    expect(selectDialogOpen()).toBe(true);
+    await vi.dynamicImportSettled();
+    await flushPromises();
+    expect(selectDialogOpen()).toBe(false);
     expect(loads.dialog).toBe(1);
     const first = titleInput();
     expect(first).not.toBeNull();
