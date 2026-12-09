@@ -1,0 +1,40 @@
+# docs の文体の検査を Forgejo Actions で回す。GitHub 側（.github/workflows/docs-lint.yml）と同じ内容。
+
+name: docs-lint
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - '.forgejo/workflows/docs-lint.yml'
+  pull_request:
+    paths:
+      - 'docs/**'
+      - '.forgejo/workflows/docs-lint.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  style:
+    runs-on: docker
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: https://github.com/actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      - name: docs/STYLE.md の規則を検査する
+        run: node docs/scripts/lint-style.mjs
+
+      - name: 検査スクリプト自体のテスト
+        run: node --test docs/scripts/lint-style.test.mjs

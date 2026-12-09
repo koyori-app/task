@@ -1,0 +1,205 @@
+# VRT (Visual Regression Testing) ワークフロー
+#
+# apps/frontend の Storybook をビルドし、VRT (https://vrt.koyori.app) に
+# アップロードして baseline スナップショットと比較する。
+# 差分があると VRT 側で検出され、UI 上でレビューできる。
+#
+# 必要なシークレット:
+#   VRT_TOKEN
+#     VRT の UI の Settings -> Personal access tokens で発行する。
+#     スコープは `write:build` と `read:build` の両方が必要。
+#     (アップロードに write:build、結果を待つために read:build が要る)
+#     トークンは vrt-actions 側でログに出さない実装になっている。
+#
+# Forgejo 版（.github/workflows/vrt.yml を移したもの）。GitHub 側との違い:
+#   - runs-on: docker、各 action は GitHub の URL で指す。vrt の CLI のため node:24-trixie の中で走らせる
+#   - VRT_TOKEN は Forgejo のリポジトリの secret に登録しておく
+#   - VRT 側が貼るコミットのステータスと PR のコメントは VRT の GitHub 連携によるもので、
+#     Forgejo へは貼られない。代わりに、このジョブが比較の結果とレビュー画面の URL を
+#     PR にコメントする（.forgejo/scripts/pr-comment.mjs）。差分があってもジョブは緑のままなので、
+#     差分の知らせはこのコメントだけになる
+
+name: VRT
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - apps/frontend/**
+      - .forgejo/workflows/vrt.yml
+      - .forgejo/scripts/pr-comment.mjs
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vrt:
+    # fork 由来の PR には repository secret (VRT_TOKEN) が渡らないため、
+    # 実行しても必ず失敗する。fork PR ではジョブごと skip する。
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: docker
+    timeout-minutes: 30
+    # vrt の CLI は glibc 2.39 以上を要る。runner の既定のイメージ（bookworm）は 2.36 なので、
+    # 新しい glibc のイメージで走らせる
+    container:
+      image: node@sha256:7d914ef53d195fe50cf52f47cf5c3db456b81979a83ebee005f89c88ec2a63e6 # 24-trixie
+
+    steps:
+      # task リポジトリを checkout。
+      #
+      # fetch-depth: 0 は VRT の `--only-changed` が baseline コミットまでの
+      # git 履歴を辿って差分撮影を判定するために必須。shallow clone だと
+      # 履歴が足りず全撮影にフォールバックしてしまう。
+      #
+      # ref に PR の head コミットを明示するのは 2 つの理由から:
+      #   1. 既定では pull_request イベントで「main へのマージコミット」が
+      #      checkout される。CLI の差分は `git diff <baseline> HEAD` なので、
+      #      マージコミットのままだと main 側の変更まで差分に混ざる。
+      #   2. VRT に記録される commit SHA を、PR ブランチに実在する head SHA にする。
+      #      マージコミットはリポジトリに残らないので、VRT の画面から辿れない。
+      # push イベントでは pull_request コンテキストが空なので github.sha に落ちる。
+      - name: Checkout task
+        uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: https://github.com/pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: apps/frontend/package.json
+
+      - name: Setup Node.js
+        uses: https://github.com/actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: apps/frontend
+
+      # 生成証跡（vrt-provenance.json）を作るため、build を vrt stamp に通す。
+      # only-changed は、成果物がその commit で build された証（stamp の証跡）が
+      # 無いと全撮影へ倒れる。CLI は upload の段の vrt-actions も落とすが、
+      # build はその前に走るので、ここで同じ版を先に落とす。
+      #
+      # 固定値の sha256 で検める（Release の .sha256 と同じ場所から取ると、
+      # Release 自体の差し替えを防げない）。版は下の cli-version と揃える。
+      - name: Download vrt CLI
+        env:
+          VRT_CLI_TAG: cli-v0.1.3
+          VRT_CLI_SHA256: 11f32a1a229487ec620a1b70267dfccb7cf746a086df9503e18f42672adf211b
+        run: |
+          dir="$RUNNER_TEMP/vrt-cli"
+          mkdir -p "$dir"
+          asset=vrt-x86_64-unknown-linux-gnu.tar.gz
+          curl -sSLf -o "$dir/$asset" \
+            "https://github.com/koyori-app/vrt/releases/download/${VRT_CLI_TAG}/${asset}"
+          echo "${VRT_CLI_SHA256}  $dir/$asset" | sha256sum -c -
+          tar -xzf "$dir/$asset" -C "$dir"
+          "$dir/vrt" --version
+          echo "VRT_CLI=$dir/vrt" >> "$GITHUB_ENV"
+
+      # Storybook の build を vrt stamp に通し、--stats-json で preview-stats.json を出す。
+      #
+      # build は repo の根から撃つ（-c で apps/frontend/.storybook を指す）。
+      # vrt CLI は stats のモジュール名を CLI を撃った場所からの相対で読み、
+      # vrt-actions は CLI を repo の根で撃つ。apps/frontend で build すると
+      # stats の名が apps/frontend 相対になり、変えた file が依存グラフに
+      # 見つからず全撮影へ倒れる。
+      #
+      # stamp は build の前後で HEAD が同じで、追跡中の file が汚れていないことを
+      # 確かめ、古い成果物を消してから build する。VRT の token はこの段に渡さない。
+      - name: Build Storybook
+        run: >-
+          "$VRT_CLI" stamp --dir apps/frontend/storybook-static --
+          apps/frontend/node_modules/.bin/storybook build
+          -c apps/frontend/.storybook -o apps/frontend/storybook-static --stats-json
+
+      # vrt-actions で Storybook を VRT にアップロードする。
+      # only-changed: preview-stats.json + git 履歴から変更分だけ撮影
+      #   (baseline 未存在・package.json/lockfile 変更・.storybook/ 配下変更などは
+      #    自動的に全撮影へ安全側フォールバックする)
+      # wait: 比較完了まで待ち、結果を終了コードで返す
+      #   passed=0 / changes_detected=1 / failed=2
+      # branch と commit は vrt-actions が PR の head 情報を優先して解決する。
+      - name: Upload to VRT
+        id: vrt
+        uses: https://github.com/koyori-app/vrt-actions@0bba57c2a831da5a5fb2cf1f64dcf7c1f3bbcbf2 # v1.1.0
+        with:
+          token: ${{ secrets.VRT_TOKEN }}
+          project: koyori/task
+          url: https://vrt.koyori.app/api
+          mode: storybook
+          dir: apps/frontend/storybook-static
+          only-changed: true
+          stats-json: apps/frontend/storybook-static/preview-stats.json
+          wait: true
+          # 差分あり (changes_detected) はこのジョブを赤にしない。
+          # このジョブが表すのは「撮影と比較が問題なく走ったか」で、
+          # 壊れたビルド (failed / rejected) は従来どおり赤のまま
+          # (この設定は終了コード 2 には効かない)。
+          #
+          # 差分は人の承認待ちであって壊れてはいない。Actions の赤を本物の失敗だけに
+          # 絞ることで、赤が常態化して本物の失敗を見落とすのを避ける。
+          #
+          # Forgejo には VRT の commit status が貼られないので、差分の知らせは
+          # 下の「Comment VRT result on pull request」が PR に書くコメントで出す。
+          # このジョブは差分があっても緑なので、差分が残った PR のマージは止まらない。
+          # 止めるなら、ここを false にして差分ありを赤にする。
+          exit-zero-on-changes: true
+          # 既定値 latest だと将来の CLI Release 公開で挙動が変わりうるため、
+          # 動作確認済みのバージョンに固定する。更新は Action SHA と同様に明示的な PR で行う。
+          cli-version: cli-v0.1.3
+
+      # 比較の結果とレビュー画面の URL を PR にコメントする。同じコメントを書き直すので、
+      # 差分が無くなれば「差分あり」は残らない。fork からの PR はジョブごと走らないので、
+      # ここに来るのは自動トークンで書ける PR だけ。コメントを書けなくても合否は変えない。
+      - name: Comment VRT result on pull request
+        if: always() && github.event_name == 'pull_request' && steps.vrt.outputs.result != ''
+        continue-on-error: true
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          VRT_RESULT: ${{ steps.vrt.outputs.result }}
+          VRT_BUILD_URL: ${{ steps.vrt.outputs.build-url }}
+        run: |
+          case "$VRT_RESULT" in
+            changes_detected) line='**見た目の差分があります。** マージの前に、レビュー画面で確かめて承認してください。' ;;
+            passed | approved) line='見た目の差分はありません。' ;;
+            *) line="撮影または比較が失敗しました（\`$VRT_RESULT\`）。" ;;
+          esac
+          printf '### VRT\n\n%s\n\n[VRT のレビュー画面](%s)\n' "$line" "$VRT_BUILD_URL" > "$RUNNER_TEMP/vrt-comment.md"
+          node .forgejo/scripts/pr-comment.mjs vrt "$RUNNER_TEMP/vrt-comment.md"
+
+      # 撮影対象の選択の結果を job の要約に残す。vrt-actions も要約を書くが、
+      # 六つの output を名前のまま並べ、PR の CI で読み比べられるようにする。
+      - name: Show VRT selection
+        if: always() && steps.vrt.outcome != 'skipped'
+        env:
+          OPTIMIZATION_STATUS: ${{ steps.vrt.outputs.optimization-status }}
+          FALLBACK_REASON: ${{ steps.vrt.outputs.fallback-reason }}
+          SELECTED_STORIES: ${{ steps.vrt.outputs.selected-stories }}
+          CAPTURED_STORIES: ${{ steps.vrt.outputs.captured-stories }}
+          REUSED_STORIES: ${{ steps.vrt.outputs.reused-stories }}
+          TOTAL_STORIES: ${{ steps.vrt.outputs.total-stories }}
+        run: |
+          {
+            echo '### VRT の撮影対象'
+            echo
+            echo '| output | 値 |'
+            echo '| --- | --- |'
+            for name in OPTIMIZATION_STATUS FALLBACK_REASON SELECTED_STORIES CAPTURED_STORIES REUSED_STORIES TOTAL_STORIES; do
+              key="$(echo "$name" | tr 'A-Z_' 'a-z-')"
+              printf "| \`%s\` | %s |\n" "$key" "${!name:--}"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
