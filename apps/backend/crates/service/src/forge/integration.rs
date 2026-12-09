@@ -1,6 +1,6 @@
 //! プロジェクトの連携行（`forge_integrations`）の読み書き。
 //!
-//! GitHub と Forgejo の連携行は 1 つの表にある。GitHub の Webhook は App 全体で 1 つの
+//! GitHub・Forgejo・GitLab の連携行は 1 つの表にある。GitHub の Webhook は App 全体で 1 つの
 //! 秘密鍵なので、`(repo_owner, repo_name)` だけで引くと同名の Forgejo 連携のプロジェクトへ
 //! GitHub のイベントが入る。この表はここの関数からだけ引き、GitHub の経路は必ず
 //! `host = 'github'` で絞る。
@@ -15,6 +15,7 @@ use entity::forge_integrations;
 pub const GITHUB_HOST: &str = "github";
 pub const GITHUB_HOST_URL: &str = "https://github.com";
 pub const FORGEJO_HOST: &str = "forgejo";
+pub use common::forge_repo::GITLAB_HOST;
 
 /// GitHub App の連携行
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,10 +46,27 @@ pub struct ForgejoIntegration {
     pub created_at: DateTimeWithTimeZone,
 }
 
+/// GitLab の連携行。列の組は Forgejo と同じで、`repo_owner` は入れ子の group を含む名前空間
+/// （`group/sub`）、`repo_id` は GitLab の project id
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitlabIntegration {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub host_url: String,
+    pub repo_owner: String,
+    pub repo_name: String,
+    pub repo_id: i64,
+    pub webhook_id: i64,
+    pub webhook_secret_enc: String,
+    pub created_by: Uuid,
+    pub created_at: DateTimeWithTimeZone,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Integration {
     Github(GithubIntegration),
     Forgejo(ForgejoIntegration),
+    Gitlab(GitlabIntegration),
 }
 
 impl Integration {
@@ -56,6 +74,7 @@ impl Integration {
         match self {
             Self::Github(row) => row.id,
             Self::Forgejo(row) => row.id,
+            Self::Gitlab(row) => row.id,
         }
     }
 
@@ -63,6 +82,7 @@ impl Integration {
         match self {
             Self::Github(row) => row.project_id,
             Self::Forgejo(row) => row.project_id,
+            Self::Gitlab(row) => row.project_id,
         }
     }
 
@@ -70,6 +90,7 @@ impl Integration {
         match self {
             Self::Github(_) => GITHUB_HOST,
             Self::Forgejo(_) => FORGEJO_HOST,
+            Self::Gitlab(_) => GITLAB_HOST,
         }
     }
 
@@ -77,6 +98,7 @@ impl Integration {
         match self {
             Self::Github(_) => GITHUB_HOST_URL,
             Self::Forgejo(row) => &row.host_url,
+            Self::Gitlab(row) => &row.host_url,
         }
     }
 
@@ -84,6 +106,7 @@ impl Integration {
         match self {
             Self::Github(row) => &row.repo_owner,
             Self::Forgejo(row) => &row.repo_owner,
+            Self::Gitlab(row) => &row.repo_owner,
         }
     }
 
@@ -91,6 +114,7 @@ impl Integration {
         match self {
             Self::Github(row) => &row.repo_name,
             Self::Forgejo(row) => &row.repo_name,
+            Self::Gitlab(row) => &row.repo_name,
         }
     }
 }
@@ -151,6 +175,29 @@ impl TryFrom<forge_integrations::Model> for Integration {
                 }
                 _ => Err(shape_error(&model)),
             },
+            GITLAB_HOST => match (
+                model.repo_id,
+                model.webhook_id,
+                model.webhook_secret_enc.clone(),
+            ) {
+                (Some(repo_id), Some(webhook_id), Some(webhook_secret_enc))
+                    if !model.host_url.is_empty() =>
+                {
+                    Ok(Self::Gitlab(GitlabIntegration {
+                        id: model.id,
+                        project_id: model.project_id,
+                        host_url: model.host_url,
+                        repo_owner: model.repo_owner,
+                        repo_name: model.repo_name,
+                        repo_id,
+                        webhook_id,
+                        webhook_secret_enc,
+                        created_by: model.created_by,
+                        created_at: model.created_at,
+                    }))
+                }
+                _ => Err(shape_error(&model)),
+            },
             _ => Err(shape_error(&model)),
         }
     }
@@ -159,9 +206,9 @@ impl TryFrom<forge_integrations::Model> for Integration {
 pub fn into_github(model: forge_integrations::Model) -> Result<GithubIntegration, DbErr> {
     match Integration::try_from(model)? {
         Integration::Github(row) => Ok(row),
-        Integration::Forgejo(row) => Err(DbErr::Custom(format!(
+        other => Err(DbErr::Custom(format!(
             "forge_integrations {} は GitHub の行ではない",
-            row.id
+            other.id()
         ))),
     }
 }
@@ -344,6 +391,33 @@ mod tests {
         }
     }
 
+    fn gitlab_model() -> forge_integrations::Model {
+        forge_integrations::Model {
+            host: GITLAB_HOST.into(),
+            host_url: "https://gitlab.example.org/gl".into(),
+            repo_owner: "group/sub".into(),
+            ..forgejo_model()
+        }
+    }
+
+    #[test]
+    fn gitlab_row_becomes_gitlab_integration() {
+        let model = gitlab_model();
+        let integration = Integration::try_from(model.clone()).unwrap();
+        assert_eq!(integration.host(), "gitlab");
+        assert_eq!(integration.host_url(), "https://gitlab.example.org/gl");
+        assert_eq!(integration.repo_owner(), "group/sub");
+        assert_eq!(integration.repo_name(), "app");
+        assert_eq!(integration.id(), model.id);
+        assert_eq!(integration.project_id(), model.project_id);
+        let Integration::Gitlab(row) = integration else {
+            panic!("GitLab の行になる");
+        };
+        assert_eq!((row.repo_id, row.webhook_id), (42, 9));
+        assert_eq!(row.webhook_secret_enc, "secret");
+        assert!(into_github(model).is_err(), "GitHub の行としては読まない");
+    }
+
     #[test]
     fn github_row_becomes_github_integration() {
         let model = github_model();
@@ -383,14 +457,29 @@ mod tests {
             ..forgejo_model()
         };
         let unknown_host = forge_integrations::Model {
-            host: "gitlab".into(),
+            host: "bitbucket".into(),
             ..github_model()
+        };
+        let gitlab_without_secret = forge_integrations::Model {
+            webhook_secret_enc: None,
+            ..gitlab_model()
+        };
+        let gitlab_without_repo_id = forge_integrations::Model {
+            repo_id: None,
+            ..gitlab_model()
+        };
+        let gitlab_with_empty_host_url = forge_integrations::Model {
+            host_url: String::new(),
+            ..gitlab_model()
         };
         for model in [
             no_installation,
             other_host_url,
             forgejo_without_secret,
             unknown_host,
+            gitlab_without_secret,
+            gitlab_without_repo_id,
+            gitlab_with_empty_host_url,
         ] {
             assert!(Integration::try_from(model).is_err());
         }

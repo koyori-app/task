@@ -223,7 +223,7 @@ async fn renames_the_table_and_keeps_github_rows() {
             "SET session_replication_role = replica;
              INSERT INTO forge_integrations (id, project_id, host, host_url, repo_owner, repo_name,
                                              repo_id, webhook_id, webhook_secret_enc, created_by)
-             VALUES (gen_random_uuid(), gen_random_uuid(), 'gitlab', 'https://gitlab.com', 'o', 'n',
+             VALUES (gen_random_uuid(), gen_random_uuid(), 'bitbucket', 'https://bitbucket.org', 'o', 'n',
                      1, 1, 's', '{USER}')"
         ),
         // host を省いた（DEFAULT を外したので GitHub の行にならない）

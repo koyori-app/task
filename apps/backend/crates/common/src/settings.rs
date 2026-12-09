@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use config::{Config, Environment};
 use serde::Deserialize;
 use validator::Validate;
@@ -26,6 +28,52 @@ pub struct GithubAppSettings {
     pub github_token_encryption_key: String,
     #[serde(default = "default_github_app_frontend_base_url")]
     pub github_app_frontend_base_url: String,
+}
+
+/// 運用者が許した GitLab インスタンス 1 つ分の資格情報（連携用）。
+///
+/// ログインの `OAUTH_GITLAB_SELFHOSTED_*` とは別の設定で、持ち主も範囲も違う
+/// （連携は利用者の認可で project の管理権を確かめ、bot の token で同期する）。
+#[derive(Clone)]
+pub struct GitlabInstanceSettings {
+    /// 正規化したインスタンスの URL（[`canonical_instance_url`]）。https だけで、パスを持てる
+    pub url: String,
+    /// このインスタンスに登録した連携用の OAuth アプリ
+    pub client_id: String,
+    pub client_secret: String,
+    /// 同期・要約・Issue の書き込みに使う bot のアクセストークン
+    pub bot_token: String,
+}
+
+// 資格情報と token を出さない
+impl std::fmt::Debug for GitlabInstanceSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitlabInstanceSettings")
+            .field("url", &self.url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// GitLab 連携の設定。許したインスタンスが 1 つも無ければ [`Settings::gitlab`] は `None`。
+#[derive(Clone)]
+pub struct GitlabIntegrationSettings {
+    pub instances: Vec<GitlabInstanceSettings>,
+}
+
+impl std::fmt::Debug for GitlabIntegrationSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitlabIntegrationSettings")
+            .field("instances", &self.instances)
+            .finish()
+    }
+}
+
+impl GitlabIntegrationSettings {
+    /// 許可の一覧に在るインスタンス。`raw` は正規化してから完全一致で突き合わせる
+    pub fn instance(&self, raw: &str) -> Option<&GitlabInstanceSettings> {
+        let url = canonical_instance_url(raw).ok()?;
+        self.instances.iter().find(|instance| instance.url == url)
+    }
 }
 
 #[derive(Clone, Deserialize, Validate)]
@@ -131,6 +179,9 @@ pub struct Settings {
     /// GitHub App 連携。`GITHUB_APP_ID` 未設定時は `None`（他機能は起動可能）。
     #[serde(default, skip_deserializing)]
     pub github_app: Option<GithubAppSettings>,
+    /// GitLab 連携。`GITLAB_INSTANCE_URLS` が空なら `None`（他機能は起動可能）。
+    #[serde(default, skip_deserializing)]
+    pub gitlab: Option<GitlabIntegrationSettings>,
 }
 
 /// `OAUTH_ALLOWED_CLIENT_IDS` が未設定・空のときに受ける `client_id`。
@@ -308,6 +359,171 @@ fn load_github_app_settings(config: &Config) -> Result<Option<GithubAppSettings>
     Ok(Some(gh))
 }
 
+/// instance の URL を比べられる形に揃える。
+///
+/// scheme と host を小文字にし、既定の port（https の 443・http の 80）と末尾の `/` を落とす。
+/// 資格情報・query・fragment を含む URL は受けない。許可の一覧と、利用者が渡す URL の両方を
+/// これに通してから突き合わせる。
+pub fn canonical_instance_url(raw: &str) -> Result<String, anyhow::Error> {
+    let parsed = url::Url::parse(raw.trim())?;
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        anyhow::bail!("instance URL must use https or http");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("instance URL must not include credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("instance URL must not include a query or fragment");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("instance URL must include a host"))?
+        .to_ascii_lowercase();
+    // url crate は scheme の既定の port を None にする
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let path = parsed.path().trim_end_matches('/');
+    Ok(format!("{scheme}://{host}{port}{path}"))
+}
+
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// 連携用の GitLab の URL を正規化する。ログインの側（[`canonical_instance_url`] だけ）は
+/// http も通すが、連携は bot の token・OAuth の資格・Webhook の秘密を送るので https だけを許す。
+pub fn canonical_gitlab_instance_url(raw: &str) -> Result<String, anyhow::Error> {
+    let url = canonical_instance_url(raw)?;
+    if !url.starts_with("https://") {
+        anyhow::bail!("GitLab instance URL must use https: {url}");
+    }
+    Ok(url)
+}
+
+/// `{"<url>": …}` の JSON を、URL を正規化した表にする。
+fn parse_instance_overrides<T: serde::de::DeserializeOwned>(
+    name: &str,
+    raw: Option<&str>,
+) -> Result<HashMap<String, T>, anyhow::Error> {
+    let Some(raw) = raw else {
+        return Ok(HashMap::new());
+    };
+    let parsed: HashMap<String, T> = serde_json::from_str(raw).map_err(|_| {
+        // 資格情報を含みうるので、serde の誤り（入力の一部を含みうる）は出さない
+        anyhow::anyhow!("{name} must be a JSON object keyed by instance URL")
+    })?;
+    parsed
+        .into_iter()
+        .map(|(url, value)| Ok((canonical_gitlab_instance_url(&url)?, value)))
+        .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct GitlabClientCredentials {
+    client_id: String,
+    client_secret: String,
+}
+
+/// `GITLAB_*` の生の値。
+#[derive(Default)]
+pub struct GitlabEnv<'a> {
+    pub instance_urls: Option<&'a str>,
+    pub client_id: Option<&'a str>,
+    pub client_secret: Option<&'a str>,
+    pub instance_credentials: Option<&'a str>,
+    pub bot_token: Option<&'a str>,
+    pub instance_bot_tokens: Option<&'a str>,
+}
+
+/// GitLab の許可の一覧と、インスタンスごとの資格情報を組む。
+///
+/// OAuth アプリと bot の token は、共通の既定（`GITLAB_CLIENT_ID` / `_SECRET`、
+/// `GITLAB_BOT_TOKEN`）を、URL ごとの JSON（`GITLAB_INSTANCE_CREDENTIALS`、
+/// `GITLAB_INSTANCE_BOT_TOKENS`）で上書きできる。gitlab.com も一覧の一つで、特別扱いしない。
+/// http の URL・どちらかが欠けたインスタンス・一覧に無いインスタンスの上書きは、
+/// 設定の誤りとして起動を止める。誤りの文に資格情報と token は入れない。
+pub fn parse_gitlab_instances(
+    env: &GitlabEnv<'_>,
+) -> Result<Vec<GitlabInstanceSettings>, anyhow::Error> {
+    let mut credentials: HashMap<String, GitlabClientCredentials> =
+        parse_instance_overrides("GITLAB_INSTANCE_CREDENTIALS", env.instance_credentials)?;
+    let mut bot_tokens: HashMap<String, String> =
+        parse_instance_overrides("GITLAB_INSTANCE_BOT_TOKENS", env.instance_bot_tokens)?;
+    let shared_credentials = env.client_id.zip(env.client_secret);
+
+    let mut instances: Vec<GitlabInstanceSettings> = Vec::new();
+    for raw in env
+        .instance_urls
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let url = canonical_gitlab_instance_url(raw)?;
+        if instances.iter().any(|instance| instance.url == url) {
+            continue;
+        }
+        let (client_id, client_secret) = match credentials.remove(&url) {
+            Some(c) => (c.client_id, c.client_secret),
+            None => shared_credentials
+                .map(|(id, secret)| (id.to_string(), secret.to_string()))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no OAuth client credentials for GitLab instance {url}: set GITLAB_CLIENT_ID/SECRET or GITLAB_INSTANCE_CREDENTIALS"
+                    )
+                })?,
+        };
+        if client_id.trim().is_empty() || client_secret.trim().is_empty() {
+            anyhow::bail!("empty OAuth client credentials for GitLab instance {url}");
+        }
+        let bot_token = bot_tokens
+            .remove(&url)
+            .or_else(|| env.bot_token.map(str::to_string))
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no bot token for GitLab instance {url}: set GITLAB_BOT_TOKEN or GITLAB_INSTANCE_BOT_TOKENS"
+                )
+            })?;
+        instances.push(GitlabInstanceSettings {
+            url,
+            client_id,
+            client_secret,
+            bot_token,
+        });
+    }
+
+    if let Some(url) = credentials.keys().chain(bot_tokens.keys()).next() {
+        anyhow::bail!("GitLab instance {url} has credentials but is not in GITLAB_INSTANCE_URLS");
+    }
+    Ok(instances)
+}
+
+/// 環境変数から GitLab 連携の設定を読む。許したインスタンスが無ければ `None`。
+fn load_gitlab_settings() -> Result<Option<GitlabIntegrationSettings>, anyhow::Error> {
+    let instance_urls = env_var("GITLAB_INSTANCE_URLS");
+    let client_id = env_var("GITLAB_CLIENT_ID");
+    let client_secret = env_var("GITLAB_CLIENT_SECRET");
+    let instance_credentials = env_var("GITLAB_INSTANCE_CREDENTIALS");
+    let bot_token = env_var("GITLAB_BOT_TOKEN");
+    let instance_bot_tokens = env_var("GITLAB_INSTANCE_BOT_TOKENS");
+    let instances = parse_gitlab_instances(&GitlabEnv {
+        instance_urls: instance_urls.as_deref(),
+        client_id: client_id.as_deref(),
+        client_secret: client_secret.as_deref(),
+        instance_credentials: instance_credentials.as_deref(),
+        bot_token: bot_token.as_deref(),
+        instance_bot_tokens: instance_bot_tokens.as_deref(),
+    })?;
+    if instances.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(GitlabIntegrationSettings { instances }))
+}
+
 pub fn load_settings() -> Result<Settings, anyhow::Error> {
     dotenvy::dotenv().ok();
     let config = Config::builder()
@@ -315,12 +531,14 @@ pub fn load_settings() -> Result<Settings, anyhow::Error> {
         .build()?;
 
     let github_app = load_github_app_settings(&config)?;
+    let gitlab = load_gitlab_settings()?;
 
     let mut settings: Settings = config
         .try_deserialize()
         .map_err(|e| anyhow::anyhow!("failed to deserialize settings: {e}"))?;
 
     settings.github_app = github_app;
+    settings.gitlab = gitlab;
 
     settings
         .validate()
@@ -400,6 +618,7 @@ mod tests {
             reauth_window_secs: 300,
             oauth_allowed_client_ids: String::new(),
             github_app: Some(test_github_app_settings()),
+            gitlab: None,
         }
     }
 
@@ -539,5 +758,192 @@ mod tests {
         ] {
             assert!(!check(url), "{url}");
         }
+    }
+
+    fn gitlab_env(urls: &str) -> GitlabEnv<'_> {
+        GitlabEnv {
+            instance_urls: Some(urls),
+            client_id: Some("shared-id"),
+            client_secret: Some("shared-secret"),
+            instance_credentials: None,
+            bot_token: Some("shared-bot"),
+            instance_bot_tokens: None,
+        }
+    }
+
+    #[test]
+    fn canonical_instance_url_folds_case_default_port_and_trailing_slash() {
+        for raw in [
+            "https://gitlab.example.com",
+            "https://GitLab.Example.COM/",
+            "HTTPS://gitlab.example.com:443",
+            " https://gitlab.example.com// ",
+        ] {
+            assert_eq!(
+                canonical_instance_url(raw).unwrap(),
+                "https://gitlab.example.com",
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            canonical_instance_url("https://gitlab.example.com:8443/gl/").unwrap(),
+            "https://gitlab.example.com:8443/gl"
+        );
+    }
+
+    #[test]
+    fn gitlab_instances_are_empty_without_a_list() {
+        assert!(
+            parse_gitlab_instances(&GitlabEnv::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_gitlab_instances(&gitlab_env(" , "))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gitlab_instances_fold_url_and_treat_gitlab_com_like_any_other() {
+        let instances = parse_gitlab_instances(&gitlab_env(
+            "https://GitLab.com/, https://code.example.org:443/gl/ ,https://gitlab.com",
+        ))
+        .unwrap();
+        // 重複は 1 つにまとまり、gitlab.com も一覧の一つ（特別な扱いは無い）
+        let urls: Vec<&str> = instances.iter().map(|i| i.url.as_str()).collect();
+        assert_eq!(urls, ["https://gitlab.com", "https://code.example.org/gl"]);
+        assert!(instances.iter().all(|i| i.client_id == "shared-id"
+            && i.client_secret == "shared-secret"
+            && i.bot_token == "shared-bot"));
+    }
+
+    #[test]
+    fn gitlab_instances_reject_http() {
+        for urls in [
+            "http://gitlab.example.com",
+            "https://gitlab.com,http://localhost:8080/gl",
+        ] {
+            let err = parse_gitlab_instances(&gitlab_env(urls)).unwrap_err();
+            assert!(err.to_string().contains("https"), "{urls}: {err}");
+        }
+        // 上書きの JSON の URL も同じ
+        let mut env = gitlab_env("https://gitlab.com");
+        env.instance_bot_tokens = Some(r#"{"http://gitlab.com": "t"}"#);
+        assert!(parse_gitlab_instances(&env).is_err());
+        // ログインの側の正規化は http を通す（連携の側だけが断る）
+        assert!(canonical_instance_url("http://gitlab.example.com").is_ok());
+    }
+
+    #[test]
+    fn gitlab_instances_override_per_url() {
+        let mut env = gitlab_env("https://a.example.com,https://b.example.com/gl");
+        env.instance_credentials = Some(
+            r#"{"https://B.example.com/gl/": {"client_id": "b-id", "client_secret": "b-secret"}}"#,
+        );
+        env.instance_bot_tokens = Some(r#"{"https://a.example.com:443": "a-bot"}"#);
+        let instances = parse_gitlab_instances(&env).unwrap();
+        let a = &instances[0];
+        let b = &instances[1];
+        assert_eq!(
+            (a.client_id.as_str(), a.bot_token.as_str()),
+            ("shared-id", "a-bot")
+        );
+        assert_eq!(
+            (
+                b.client_id.as_str(),
+                b.client_secret.as_str(),
+                b.bot_token.as_str()
+            ),
+            ("b-id", "b-secret", "shared-bot")
+        );
+    }
+
+    #[test]
+    fn gitlab_instances_reject_inconsistent_configuration() {
+        // OAuth アプリの無いインスタンス
+        let mut env = gitlab_env("https://a.example.com");
+        env.client_id = None;
+        assert!(parse_gitlab_instances(&env).is_err());
+        let mut env = gitlab_env("https://a.example.com");
+        env.client_secret = None;
+        assert!(parse_gitlab_instances(&env).is_err());
+        // bot の token の無いインスタンス（空白だけも無いのと同じ）
+        let mut env = gitlab_env("https://a.example.com");
+        env.bot_token = None;
+        assert!(parse_gitlab_instances(&env).is_err());
+        env.bot_token = Some("  ");
+        assert!(parse_gitlab_instances(&env).is_err());
+        // 上書きで空にしても通らない
+        let mut env = gitlab_env("https://a.example.com");
+        env.instance_credentials =
+            Some(r#"{"https://a.example.com": {"client_id": "", "client_secret": "s"}}"#);
+        assert!(parse_gitlab_instances(&env).is_err());
+        // 一覧に無いインスタンスの上書き
+        let mut env = gitlab_env("https://a.example.com");
+        env.instance_bot_tokens = Some(r#"{"https://c.example.com": "t"}"#);
+        assert!(parse_gitlab_instances(&env).is_err());
+        let mut env = gitlab_env("https://a.example.com");
+        env.instance_credentials =
+            Some(r#"{"https://c.example.com": {"client_id": "i", "client_secret": "s"}}"#);
+        assert!(parse_gitlab_instances(&env).is_err());
+        // JSON の形の誤り
+        let mut env = gitlab_env("https://a.example.com");
+        env.instance_credentials = Some("not json");
+        assert!(parse_gitlab_instances(&env).is_err());
+    }
+
+    #[test]
+    fn gitlab_errors_and_debug_do_not_leak_secrets() {
+        // 設定の誤りの文に、渡した資格情報も token も出ない
+        let mut env = gitlab_env("https://a.example.com");
+        env.instance_credentials = Some(r#"{"https://a.example.com": {"client_id": "LEAK-ID""#);
+        let err = parse_gitlab_instances(&env).unwrap_err().to_string();
+        assert!(!err.contains("LEAK"), "{err}");
+        let mut env = gitlab_env("https://a.example.com");
+        env.instance_bot_tokens = Some(r#"{"https://c.example.com": "LEAK-BOT"}"#);
+        let err = parse_gitlab_instances(&env).unwrap_err().to_string();
+        assert!(!err.contains("LEAK"), "{err}");
+
+        // Debug に資格情報と token は出ない（URL は出る）
+        let settings = GitlabIntegrationSettings {
+            instances: parse_gitlab_instances(&GitlabEnv {
+                instance_urls: Some("https://a.example.com"),
+                client_id: Some("ID-VALUE"),
+                client_secret: Some("SECRET-VALUE"),
+                bot_token: Some("BOT-VALUE"),
+                ..GitlabEnv::default()
+            })
+            .unwrap(),
+        };
+        let debug = format!("{settings:?}");
+        for secret in ["ID-VALUE", "SECRET-VALUE", "BOT-VALUE"] {
+            assert!(
+                !debug.contains(secret),
+                "{secret} が Debug に出ている: {debug}"
+            );
+        }
+        assert!(debug.contains("https://a.example.com"));
+    }
+
+    #[test]
+    fn gitlab_instance_lookup_is_exact_after_canonicalization() {
+        let settings = GitlabIntegrationSettings {
+            instances: parse_gitlab_instances(&gitlab_env("https://example.org/gitlab")).unwrap(),
+        };
+        assert!(
+            settings
+                .instance("https://EXAMPLE.org:443/gitlab/")
+                .is_some()
+        );
+        assert!(settings.instance("https://example.org").is_none());
+        assert!(
+            settings
+                .instance("https://example.org/gitlab/sub")
+                .is_none()
+        );
+        // http は一覧に在る URL と同じ host でも別物
+        assert!(settings.instance("http://example.org/gitlab").is_none());
     }
 }

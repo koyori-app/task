@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use auth_core::provider::ProviderConfig;
+pub use common::settings::canonical_instance_url;
 use serde::Deserialize;
 
 #[derive(Clone, Debug)]
@@ -247,33 +248,6 @@ fn pair_config(client_id: Option<String>, client_secret: Option<String>) -> Opti
         }),
         _ => None,
     }
-}
-
-/// instance の URL を比べられる形に揃える。
-///
-/// scheme と host を小文字にし、既定の port（https の 443・http の 80）と末尾の `/` を落とす。
-/// 資格情報・query・fragment を含む URL は受けない。許可の一覧と、利用者が渡す URL の両方を
-/// これに通してから突き合わせる。
-pub fn canonical_instance_url(raw: &str) -> Result<String, anyhow::Error> {
-    let parsed = url::Url::parse(raw.trim())?;
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        anyhow::bail!("instance URL must use https or http");
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        anyhow::bail!("instance URL must not include credentials");
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        anyhow::bail!("instance URL must not include a query or fragment");
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| anyhow::anyhow!("instance URL must include a host"))?
-        .to_ascii_lowercase();
-    // url crate は scheme の既定の port を None にする
-    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let path = parsed.path().trim_end_matches('/');
-    Ok(format!("{scheme}://{host}{port}{path}"))
 }
 
 /// GitLab self-hosted の許可の一覧と、instance ごとの資格情報を組む。

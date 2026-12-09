@@ -52,6 +52,7 @@ mod m20261206000000_user_developer_mode;
 mod m20261207000000_commit_sha_256;
 mod m20261207005000_forge_integrations;
 mod m20261207010000_reviews_host;
+mod m20261209000000_forge_integrations_gitlab;
 
 pub struct Migrator;
 
@@ -111,6 +112,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261207000000_commit_sha_256::Migration),
             Box::new(m20261207005000_forge_integrations::Migration),
             Box::new(m20261207010000_reviews_host::Migration),
+            Box::new(m20261209000000_forge_integrations_gitlab::Migration),
         ]
     }
 }

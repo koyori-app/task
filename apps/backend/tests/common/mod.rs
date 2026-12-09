@@ -2295,6 +2295,37 @@ pub async fn insert_github_integration(
     .expect("insert github integration")
 }
 
+/// GitLab の連携行を DB へ直に入れる。`repo_owner` は入れ子の group を含みうる
+pub async fn insert_gitlab_integration(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    created_by: Uuid,
+) -> forge_integrations::Model {
+    forge_integrations::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id),
+        host: Set("gitlab".into()),
+        host_url: Set(host_url.into()),
+        installation_id: Set(None),
+        repo_owner: Set(repo_owner.into()),
+        repo_name: Set(repo_name.into()),
+        access_token_enc: Set(None),
+        token_expires_at: Set(None),
+        repo_id: Set(Some(repo_id)),
+        webhook_id: Set(Some(repo_id + 1)),
+        webhook_secret_enc: Set(Some("unused".into())),
+        created_by: Set(created_by),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await
+    .expect("insert gitlab integration")
+}
+
 /// Forgejo の連携行を DB へ直に入れる
 pub async fn insert_forgejo_integration(
     db: &sea_orm::DatabaseConnection,
