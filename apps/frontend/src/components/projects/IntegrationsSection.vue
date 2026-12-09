@@ -5,6 +5,7 @@ import { OpenApiVueQueryError } from '@koyori-app/openapi-vue-query';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Button, Dialog, Input } from '@koyori-app/ui-vue';
 import { apiClient, fetchClient } from '@/lib/api-vue-query';
+import ForgejoIntegrationCard from '@/components/projects/ForgejoIntegrationCard.vue';
 import {
   forgetAuthorizeToken as discardAuthorizeToken,
   forgetSelectToken as discardSelectToken,
@@ -30,6 +31,8 @@ const GITHUB_AUTHORIZED_INSTALLATIONS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/github/authorized-installations' as const;
 const GITHUB_AUTHORIZED_SELECT_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/github/authorized-installations/select' as const;
+const FORGEJO_INTEGRATION_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/forgejo/integration' as const;
 
 /** 認可トークンが切れた（または使えなくなった）ときの案内 */
 const AUTHORIZE_EXPIRED_MESSAGE =
@@ -131,6 +134,23 @@ const disconnectMutation = apiClient.useMutation('delete', GITHUB_INTEGRATION_PA
 const importMutation = apiClient.useMutation('post', GITHUB_IMPORT_PATH);
 
 const integration = computed(() => integrationQuery.data.value);
+
+function isNotFound(error: unknown): boolean {
+  return error instanceof OpenApiVueQueryError && error.response?.status === 404;
+}
+
+// Forgejo を設定していない環境では 404 になり、カードを出さない
+const forgejoQuery = useQuery(
+  computed(() => ({
+    ...apiClient.queryOptions('get', FORGEJO_INTEGRATION_PATH, {
+      params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
+    }),
+    retry: (count: number, error: unknown) => !isNotFound(error) && count < 3,
+  })),
+);
+const forgejoIntegration = computed(() => forgejoQuery.data.value);
+/** 連携は 1 プロジェクトに 1 つ。Forgejo と連携中なら GitHub は繋げない */
+const forgejoConnected = computed(() => forgejoIntegration.value?.connected === true);
 
 /**
  * 連携を変えられるか。式は backend が持ち、ここでは答えだけを使う。
@@ -350,7 +370,7 @@ async function startInstall() {
  * 取得に失敗しても GitHub へは自動で転送しない。
  */
 async function loadCandidates() {
-  if (!canManage.value) return;
+  if (!canManage.value || forgejoConnected.value) return;
   await fetchCandidates();
 }
 
@@ -608,6 +628,9 @@ async function confirmDisconnect() {
       連携状態を読み込み中…
     </p>
 
+    <!-- GitHub App を設定していない環境は 404。GitHub の欄ごと出さない -->
+    <template v-else-if="isNotFound(integrationQuery.error.value)" />
+
     <div v-else-if="integrationQuery.isError.value" class="flex items-center gap-3">
       <p role="alert" class="text-sm text-destructive">連携状態を取得できませんでした</p>
       <Button
@@ -659,11 +682,14 @@ async function confirmDisconnect() {
           v-else
           type="button"
           class="shrink-0"
-          :disabled="!canManage || candidatesPending"
+          :disabled="!canManage || candidatesPending || forgejoConnected"
           :label="candidatesPending ? '読み込み中…' : '連携する'"
           @click="loadCandidates"
         />
       </div>
+      <p v-if="!integration?.connected && forgejoConnected" class="text-sm text-muted-foreground">
+        Forgejo と連携中です。GitHub に切り替えるには、先に Forgejo の連携を解除してください。
+      </p>
       <p v-if="!canManage" class="text-sm text-muted-foreground">
         連携の設定を変えられるのは、テナントのオーナーと Admin、プロジェクトの Admin です。
       </p>
@@ -888,6 +914,28 @@ async function confirmDisconnect() {
       <p v-if="integration?.connected && importError" role="alert" class="text-sm text-destructive">
         {{ importError }}
       </p>
+    </div>
+
+    <!-- GitHub の取得の成否（未設定の 404 や一時的な障害）に関わらず出す -->
+    <ForgejoIntegrationCard
+      v-if="forgejoIntegration"
+      class="mt-3"
+      :tenant-id="tenantId"
+      :project-id="projectId"
+      :integration="forgejoIntegration"
+      :github-connected="integration?.connected === true"
+    />
+    <div
+      v-else-if="forgejoQuery.isError.value && !isNotFound(forgejoQuery.error.value)"
+      class="mt-3 flex items-center gap-3"
+    >
+      <p role="alert" class="text-sm text-destructive">Forgejo の連携状態を取得できませんでした</p>
+      <Button
+        type="button"
+        variant="tertiary"
+        label="再試行"
+        @click="() => forgejoQuery.refetch()"
+      />
     </div>
 
     <Dialog

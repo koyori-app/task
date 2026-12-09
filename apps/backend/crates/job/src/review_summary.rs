@@ -5,7 +5,9 @@
 //! （仕様 `docs/dev/features/review-findings/github-comment.md`）。
 //!
 //! 失敗はベストエフォート: 投稿・編集に失敗しても API 側の起票・遷移は
-//! 巻き戻さない。GitHub 連携の無いプロジェクトでは何もしない。
+//! 巻き戻さない。GitHub・Forgejo の連携の無いプロジェクトでは何もしない。
+//! Forgejo では要約コメントをインスタンスの Bot が書き、承認・変更要求はレビュワーが
+//! Forgejo の OAuth で保存したトークンで出す（流れと判定は GitHub と同じ。[`Forge`]）。
 //!
 //! マージ可（[`service::reviews::SummarySnapshot::merge_ready`]）になったら、
 //! 最新ラウンドのレビュワー本人の名義（GitHub App のユーザー認可で得たトークン）で、
@@ -30,8 +32,10 @@ use uuid::Uuid;
 
 use common::cache::redis::RedisConnection;
 use common::settings::Settings;
-use service::forge::integration::{GithubIntegration, Integration};
-use service::github::pr_comments::{ApproveOutcome, RequestChangesOutcome};
+use service::forge::integration::{ForgejoIntegration, GithubIntegration, Integration};
+use service::github::pr_comments::{
+    ApproveOutcome, ApproveTarget, RequestChangesOutcome, RequestChangesTarget, RevokedReviewer,
+};
 
 use crate::JobState;
 
@@ -352,6 +356,331 @@ async fn requeue_after_lock_conflict(job: &ReviewSummaryJob, state: &JobState, r
     .await;
 }
 
+/// 投稿先のホストごとの操作。判定と流れは共通で、API の呼び方と資格情報だけが違う。
+///
+/// GitHub は App のインストールのトークンと App の bot、Forgejo はインスタンスの Bot の
+/// トークンで読み書きし、承認と変更要求はどちらもレビュワー本人のトークンで出す。
+enum Forge<'a> {
+    Github {
+        integration: &'a GithubIntegration,
+        app_token: String,
+        /// 要約コメントの持ち主（`{app-name}[bot]`）
+        bot_login: String,
+    },
+    Forgejo {
+        integration: &'a ForgejoIntegration,
+        bot: service::forgejo::client::ForgejoClient,
+        /// 要約コメントの持ち主（Bot のユーザー ID）
+        bot_user_id: i64,
+    },
+}
+
+/// 投稿の前に読む PR の状態。
+struct PrMeta {
+    title: String,
+    author_login: Option<String>,
+    /// 作者のホスト上のユーザー ID。改名しても変わらないので、レビュワー本人との照合に使う
+    author_id: Option<i64>,
+    head_sha: Option<String>,
+    open: bool,
+}
+
+/// レビュワー本人のトークンと、そのホスト上のユーザー ID。
+struct ReviewerToken {
+    access_token: String,
+    user_id: i64,
+}
+
+impl Forge<'_> {
+    fn host_name(&self) -> &'static str {
+        match self {
+            Self::Github { .. } => "GitHub",
+            Self::Forgejo { .. } => "Forgejo",
+        }
+    }
+
+    fn owner(&self) -> &str {
+        match self {
+            Self::Github { integration, .. } => &integration.repo_owner,
+            Self::Forgejo { integration, .. } => &integration.repo_owner,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Github { integration, .. } => &integration.repo_name,
+            Self::Forgejo { integration, .. } => &integration.repo_name,
+        }
+    }
+
+    /// PR の作者の task のユーザーを引くときのホスト。
+    fn identity(&self) -> (&str, &str) {
+        match self {
+            Self::Github { .. } => (
+                service::forge::integration::GITHUB_HOST,
+                service::forge::integration::GITHUB_HOST_URL,
+            ),
+            Self::Forgejo { integration, .. } => (
+                service::forge::integration::FORGEJO_HOST,
+                &integration.host_url,
+            ),
+        }
+    }
+
+    async fn fetch_pull_request(
+        &self,
+        state: &JobState,
+        number: i32,
+    ) -> Result<PrMeta, anyhow::Error> {
+        match self {
+            Self::Github { app_token, .. } => {
+                let meta = service::github::pr_comments::fetch_pull_request(
+                    &state.http_client,
+                    app_token,
+                    self.owner(),
+                    self.name(),
+                    number,
+                )
+                .await?;
+                Ok(PrMeta {
+                    author_login: meta.user.as_ref().map(|u| u.login.clone()),
+                    author_id: meta.user.as_ref().and_then(|u| u.id),
+                    head_sha: meta.head.map(|h| h.sha),
+                    open: meta.state.as_deref() == Some("open"),
+                    title: meta.title,
+                })
+            }
+            Self::Forgejo { bot, .. } => {
+                let pr = service::forgejo::pr_comments::fetch_pull_request(
+                    bot,
+                    self.owner(),
+                    self.name(),
+                    number,
+                )
+                .await?;
+                Ok(PrMeta {
+                    author_login: Some(pr.user.login),
+                    author_id: Some(pr.user.id),
+                    head_sha: Some(pr.head.sha),
+                    open: pr.state == "open",
+                    title: pr.title,
+                })
+            }
+        }
+    }
+
+    async fn upsert_summary_comment(
+        &self,
+        state: &JobState,
+        number: i32,
+        marker: &str,
+        known_comment_id: Option<i64>,
+        body: &str,
+    ) -> Result<i64, anyhow::Error> {
+        match self {
+            Self::Github {
+                app_token,
+                bot_login,
+                ..
+            } => {
+                service::github::pr_comments::upsert_summary_comment(
+                    &state.http_client,
+                    app_token,
+                    &service::github::pr_comments::SummaryCommentTarget {
+                        owner: self.owner(),
+                        repo: self.name(),
+                        number,
+                        marker,
+                        bot_login,
+                        known_comment_id,
+                        body,
+                    },
+                )
+                .await
+            }
+            Self::Forgejo {
+                bot, bot_user_id, ..
+            } => Ok(service::forgejo::pr_comments::upsert_summary_comment(
+                bot,
+                &service::forgejo::pr_comments::SummaryCommentTarget {
+                    owner: self.owner(),
+                    repo: self.name(),
+                    number,
+                    marker,
+                    bot_user_id: *bot_user_id,
+                    known_comment_id,
+                    body,
+                },
+            )
+            .await?),
+        }
+    }
+
+    async fn revoked_reviewers(
+        &self,
+        state: &JobState,
+        number: i32,
+        marker: &str,
+    ) -> Result<Option<Vec<RevokedReviewer>>, anyhow::Error> {
+        match self {
+            Self::Github { app_token, .. } => {
+                service::github::pr_comments::revoked_reviewers(
+                    &state.http_client,
+                    app_token,
+                    self.owner(),
+                    self.name(),
+                    number,
+                    marker,
+                )
+                .await
+            }
+            Self::Forgejo { bot, .. } => Ok(service::forgejo::pr_comments::revoked_reviewers(
+                bot,
+                self.owner(),
+                self.name(),
+                number,
+                marker,
+            )
+            .await?),
+        }
+    }
+
+    /// `user_ids` のうち、このホストと連携している人のホスト上のユーザー ID。
+    async fn linked_user_ids(
+        &self,
+        state: &JobState,
+        user_ids: &[Uuid],
+    ) -> Result<Vec<i64>, anyhow::Error> {
+        match self {
+            Self::Github { .. } => {
+                service::oauth::github_app::github_app_user_ids(&state.db, user_ids).await
+            }
+            Self::Forgejo { integration, .. } => {
+                service::oauth::forgejo::forgejo_user_ids(
+                    &state.db,
+                    &integration.host_url,
+                    user_ids,
+                )
+                .await
+            }
+        }
+    }
+
+    /// レビュワー本人のトークン。連携が無ければ `None`。期限が近ければ更新して保存し直す。
+    async fn reviewer_token(
+        &self,
+        state: &JobState,
+        reviewer_id: Uuid,
+    ) -> Result<Option<ReviewerToken>, anyhow::Error> {
+        match self {
+            Self::Github { .. } => Ok(service::oauth::github_app::github_app_user_token(
+                &state.db,
+                &state.http_client,
+                &state.oauth_settings,
+                reviewer_id,
+            )
+            .await?
+            .map(|t| ReviewerToken {
+                access_token: t.access_token,
+                user_id: t.github_user_id,
+            })),
+            Self::Forgejo { integration, .. } => Ok(service::oauth::forgejo::forgejo_user_token(
+                &state.db,
+                &state.oauth_settings,
+                &integration.host_url,
+                reviewer_id,
+            )
+            .await?
+            .map(|t| ReviewerToken {
+                access_token: t.access_token,
+                user_id: t.forgejo_user_id,
+            })),
+        }
+    }
+
+    /// 本人の名義で投稿する Forgejo のクライアント。
+    fn user_client(
+        state: &JobState,
+        integration: &ForgejoIntegration,
+        token: &str,
+    ) -> Result<service::forgejo::client::ForgejoClient, anyhow::Error> {
+        let settings = state
+            .settings
+            .forgejo
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("forgejo is not configured"))?;
+        service::forgejo::client::user_client(settings, &integration.host_url, token)
+    }
+
+    async fn approve(
+        &self,
+        state: &JobState,
+        token: &str,
+        target: &ApproveTarget<'_>,
+    ) -> Result<ApproveOutcome, anyhow::Error> {
+        match self {
+            Self::Github { .. } => {
+                service::github::pr_comments::approve_pull_request(
+                    &state.http_client,
+                    token,
+                    target,
+                )
+                .await
+            }
+            Self::Forgejo { integration, .. } => {
+                let client = Self::user_client(state, integration, token)?;
+                service::forgejo::pr_comments::approve_pull_request(&client, target).await
+            }
+        }
+    }
+
+    async fn request_changes(
+        &self,
+        state: &JobState,
+        token: &str,
+        target: &RequestChangesTarget<'_>,
+    ) -> Result<RequestChangesOutcome, anyhow::Error> {
+        match self {
+            Self::Github { .. } => {
+                service::github::pr_comments::request_changes(&state.http_client, token, target)
+                    .await
+            }
+            Self::Forgejo { integration, .. } => {
+                let client = Self::user_client(state, integration, token)?;
+                service::forgejo::pr_comments::request_changes(&client, target).await
+            }
+        }
+    }
+}
+
+/// 投稿の失敗のうち、ジョブを失敗にして再試行するもの。
+///
+/// 承認・変更要求の失敗はふつう再試行しても同じ失敗を繰り返すだけなので warn に留めるが、
+/// Forgejo がレビューを送った値と違う `state`（保留など）で記録したときは、承認したつもりで
+/// 何も効いていない。エラーとして残し、ジョブの再試行に任せる。
+/// Forgejo の一時的な失敗（5xx・429・接続・タイムアウト。トークン更新を含む）も再試行する。
+/// 再実行しても要約は同じコメントの編集、承認・変更要求は既にあれば送らないので重ならない。
+/// GitHub の経路は従来どおり warn に留める。
+fn must_retry(forge: &Forge<'_>, error: &anyhow::Error) -> bool {
+    use service::forgejo::client::ForgejoError;
+    if error.is::<service::forgejo::pr_comments::ReviewStateMismatch>() {
+        return true;
+    }
+    let transient_status = |s: u16| s >= 500 || s == 429;
+    matches!(forge, Forge::Forgejo { .. })
+        && error.chain().any(|cause| {
+            if let Some(e) = cause.downcast_ref::<ForgejoError>() {
+                matches!(e, ForgejoError::Transport(_)) || e.status().is_some_and(transient_status)
+            } else if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
+                e.is_timeout()
+                    || e.is_connect()
+                    || e.status().is_some_and(|s| transient_status(s.as_u16()))
+            } else {
+                false
+            }
+        })
+}
+
 /// ロックを取った状態で、最新の集計を読んでコメントへ反映する。
 ///
 /// `integration` は [`process`] が 1 回だけ引いた行。ここで引き直すと、その間に
@@ -377,39 +706,51 @@ async fn update_summary(
         tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "clear review summary pending failed");
     }
 
-    let Some(github) = state.settings.github_app.as_ref() else {
-        tracing::warn!("github app is not configured; skipping review summary");
-        return Ok(());
-    };
-
     // 連携の無いプロジェクトでは投稿しない（起票・管理自体は task 側で完結する）
-    let Some(Integration::Github(integration)) = integration else {
-        tracing::debug!(project_id = %job.project_id, "no github integration; skipping review summary");
-        return Ok(());
+    let forge = match integration {
+        Some(Integration::Github(integration)) => {
+            let Some(github) = state.settings.github_app.as_ref() else {
+                tracing::warn!("github app is not configured; skipping review summary");
+                return Ok(());
+            };
+            Forge::Github {
+                integration,
+                app_token: service::github::installation_token(
+                    &state.http_client,
+                    github,
+                    integration.installation_id,
+                )
+                .await?,
+                bot_login: format!("{}[bot]", github.github_app_name),
+            }
+        }
+        Some(Integration::Forgejo(integration)) => {
+            let Some(forgejo) = state.settings.forgejo.as_ref() else {
+                tracing::warn!("forgejo is not configured; skipping review summary");
+                return Ok(());
+            };
+            let bot = service::forgejo::client::bot_client(forgejo, &integration.host_url)?;
+            // shortcut: Bot の ID をジョブごとに 1 回引く。要約は合流するので回数は少ない。
+            // 増えたら Redis に 1 時間ほど控える
+            let bot_user_id = bot.current_user().await?.id;
+            Forge::Forgejo {
+                integration,
+                bot,
+                bot_user_id,
+            }
+        }
+        None => {
+            tracing::debug!(project_id = %job.project_id, "no forge integration; skipping review summary");
+            return Ok(());
+        }
     };
-
-    let token = service::github::installation_token(
-        &state.http_client,
-        github,
-        integration.installation_id,
-    )
-    .await?;
 
     // 表示用の PR メタは取れたときだけ更新する。取れなくても要約は出す
     // （PR 番号だけで用は足りるので、ここで止めると本題を落とす）。
     // 同じ応答に現在の head が入っているので、鮮度の照合にも使う（仕様 §7）
-    let (current_head_sha, pr_is_open, pr_author_github_id) =
-        match service::github::pr_comments::fetch_pull_request(
-            &state.http_client,
-            &token,
-            &integration.repo_owner,
-            &integration.repo_name,
-            job.pr_number,
-        )
-        .await
-        {
+    let (current_head_sha, pr_is_open, pr_author_id) =
+        match forge.fetch_pull_request(state, job.pr_number).await {
             Ok(meta) => {
-                let head = meta.head.as_ref().map(|h| h.sha.clone());
                 let txn = state.db.begin().await?;
                 // 起票時の next_round と同じ行を先にロックし、対象取得と更新の間の
                 // ラウンド追加を防ぐ（作者だけ埋まり、通知されないラウンドを作らない）。
@@ -432,17 +773,21 @@ async fn update_summary(
                     repo,
                     job.pr_number,
                     &meta.title,
-                    meta.user.as_ref().map(|u| u.login.as_str()),
-                    head.as_deref(),
+                    meta.author_login.as_deref(),
+                    meta.head_sha.as_deref(),
                 )
                 .await?;
-                notify_pr_author(&txn, &meta, unnotified).await?;
-                txn.commit().await?;
-                (
-                    head,
-                    meta.state.as_deref() == Some("open"),
-                    meta.user.as_ref().and_then(|u| u.id),
+                let (host, host_url) = forge.identity();
+                notify_pr_author(
+                    &txn,
+                    host,
+                    host_url,
+                    meta.author_login.as_deref(),
+                    unnotified,
                 )
+                .await?;
+                txn.commit().await?;
+                (meta.head_sha, meta.open, meta.author_id)
             }
             Err(e) => {
                 // 取れなければ鮮度を確かめられない。本文は「鮮度不明」になり、
@@ -487,7 +832,7 @@ async fn update_summary(
     }
 
     // 指摘が片付いて今の head を見たラウンドがあっても、前の head で task が承認を
-    // 取り消した人の変更要求は GitHub に残る（push で取り下げられるのは承認だけ）。
+    // 取り消した人の変更要求はホストに残る（push で取り下げられるのは承認だけ）。
     // その人が今の head にラウンドを出すまではマージ可にしない
     if let (true, true, Some(commit_sha)) = (
         pr_is_open,
@@ -495,7 +840,7 @@ async fn update_summary(
         snapshot.latest_head_sha.clone(),
     ) {
         snapshot.awaiting_rereview =
-            awaiting_rereview(job, state, integration, repo, &token, &commit_sha).await?;
+            awaiting_rereview(job, state, &forge, repo, &commit_sha).await?;
     }
 
     // マーカーはプロジェクトごと。同じリポジトリを見る別プロジェクトのコメントと
@@ -508,22 +853,9 @@ async fn update_summary(
     let known_comment_id =
         service::reviews::summary_comment_id(&state.db, job.project_id, repo, job.pr_number)
             .await?;
-    let bot_login = format!("{}[bot]", github.github_app_name);
-
-    let comment_id = service::github::pr_comments::upsert_summary_comment(
-        &state.http_client,
-        &token,
-        &service::github::pr_comments::SummaryCommentTarget {
-            owner: &integration.repo_owner,
-            repo: &integration.repo_name,
-            number: job.pr_number,
-            marker: &marker,
-            bot_login: &bot_login,
-            known_comment_id,
-            body: &body,
-        },
-    )
-    .await?;
+    let comment_id = forge
+        .upsert_summary_comment(state, job.pr_number, &marker, known_comment_id, &body)
+        .await?;
 
     if known_comment_id != Some(comment_id) {
         service::reviews::cache_summary_comment_id(
@@ -553,15 +885,15 @@ async fn update_summary(
         approve_as_reviewer(
             job,
             state,
-            integration,
+            &forge,
             &ApproveRequest {
                 commit_sha,
                 reviewer_id,
                 only_after_revoke: false,
-                pr_author_github_id,
+                pr_author_id,
             },
         )
-        .await;
+        .await?;
         // 前に取り消した他のレビュワーの承認も戻す。残すと、その人の変更要求が
         // 保護ブランチでマージを止め続ける。取り消されていない人は承認しない
         match service::reviews::reviewer_ids_at_head(
@@ -578,15 +910,15 @@ async fn update_summary(
                     approve_as_reviewer(
                         job,
                         state,
-                        integration,
+                        &forge,
                         &ApproveRequest {
                             commit_sha,
                             reviewer_id: other,
                             only_after_revoke: true,
-                            pr_author_github_id,
+                            pr_author_id,
                         },
                     )
-                    .await;
+                    .await?;
                 }
             }
             Err(e) => {
@@ -605,19 +937,19 @@ async fn update_summary(
         request_changes_as_reviewers(
             job,
             state,
-            integration,
+            &forge,
             repo,
             &snapshot,
             commit_sha,
-            pr_author_github_id,
+            pr_author_id,
         )
-        .await;
+        .await?;
     }
     Ok(())
 }
 
 /// task が変更を求めたまま（最後の決定が目印付きの `REQUEST_CHANGES`）で、
-/// `commit_sha` にラウンドを出していない人の GitHub login を返す。
+/// `commit_sha` にラウンドを出していない人のホスト上の login を返す。
 ///
 /// その人の変更要求は、本人が承認で上書きするまで保護ブランチでマージを止める。
 /// 新しい head を見ていない人を代わりに承認はしないので、再レビューを待つ。
@@ -627,22 +959,12 @@ async fn update_summary(
 async fn awaiting_rereview(
     job: &ReviewSummaryJob,
     state: &JobState,
-    integration: &GithubIntegration,
+    forge: &Forge<'_>,
     repo: &service::reviews::RepoRef,
-    app_token: &str,
     commit_sha: &str,
 ) -> Result<Vec<String>, BoxDynError> {
     let marker = service::github::pr_comments::revoke_marker(job.project_id);
-    let revoked = match service::github::pr_comments::revoked_reviewers(
-        &state.http_client,
-        app_token,
-        &integration.repo_owner,
-        &integration.repo_name,
-        job.pr_number,
-        &marker,
-    )
-    .await
-    {
+    let revoked = match forge.revoked_reviewers(state, job.pr_number, &marker).await {
         Ok(Some(revoked)) => revoked,
         Ok(None) => {
             tracing::warn!(project_id = %job.project_id, pr = job.pr_number, "too many reviews to find revoked reviewers; not waiting for re-review");
@@ -665,8 +987,7 @@ async fn awaiting_rereview(
         commit_sha,
     )
     .await?;
-    let reviewed_here =
-        service::oauth::github_app::github_app_user_ids(&state.db, &reviewers).await?;
+    let reviewed_here = forge.linked_user_ids(state, &reviewers).await?;
     Ok(revoked
         .into_iter()
         .filter(|r| !reviewed_here.contains(&r.github_user_id))
@@ -680,107 +1001,112 @@ struct ApproveRequest<'a> {
     commit_sha: &'a str,
     reviewer_id: Uuid,
     only_after_revoke: bool,
-    /// PR 作者の GitHub ユーザー ID。取れなければ `None`
-    pr_author_github_id: Option<i64>,
+    /// PR 作者のホスト上のユーザー ID。取れなければ `None`
+    pr_author_id: Option<i64>,
 }
 
-/// 本人が PR の作者か。GitHub は自分の PR への Approve / Request changes を 422 で拒み、
+/// 本人が PR の作者か。ホストは自分の PR への承認・変更要求を 422 で拒み、
 /// 何も残らないので、同じ試みを遷移のたびに繰り返さないよう投稿の前に飛ばす。
 /// 作者が分からないときは `false`（従来どおり試みる）。
-fn is_pr_author(pr_author_github_id: Option<i64>, reviewer_github_id: i64) -> bool {
-    pr_author_github_id == Some(reviewer_github_id)
+fn is_pr_author(pr_author_id: Option<i64>, reviewer_host_id: i64) -> bool {
+    pr_author_id == Some(reviewer_host_id)
 }
 
-/// レビュワー本人の名義で、PR を `commit_sha` に対して Approve する。
+/// レビュワー本人の名義で、PR を `commit_sha` に対して承認する。
 /// `only_after_revoke` は、task が取り消した承認の承認し直し専用。
 ///
-/// 本人の承認なので、GitHub の規則（PR 作者は自分の PR を承認できない・write 権限が要る・
+/// 本人の承認なので、ホストの規則（PR 作者は自分の PR を承認できない・write 権限が要る・
 /// Code Owners）がそのまま効く。bot 名義では task のゲートの写しになり、空のラウンド
-/// 1 本で GitHub 側の承認条件まで満たせてしまう（仕様 §2）ので、連携が無いときも
+/// 1 本でホスト側の承認条件まで満たせてしまう（仕様 §2）ので、連携が無いときも
 /// bot では代わりに承認しない。
 ///
-/// 失敗してもジョブは失敗にしない。コメントは更新済みで、再試行は同じ失敗を繰り返す
-/// だけ。取りこぼしは次の遷移・ラウンドで拾い直す。
+/// 失敗はふつうジョブを失敗にしない。コメントは更新済みで、再試行は同じ失敗を繰り返す
+/// だけ。取りこぼしは次の遷移・ラウンドで拾い直す。例外は [`must_retry`]。
 async fn approve_as_reviewer(
     job: &ReviewSummaryJob,
     state: &JobState,
-    integration: &GithubIntegration,
+    forge: &Forge<'_>,
     request: &ApproveRequest<'_>,
-) {
+) -> Result<(), BoxDynError> {
     let ApproveRequest {
         commit_sha,
         reviewer_id,
         only_after_revoke,
-        pr_author_github_id,
+        pr_author_id,
     } = *request;
-    let token = match service::oauth::github_app::github_app_user_token(
-        &state.db,
-        &state.http_client,
-        &state.oauth_settings,
-        reviewer_id,
-    )
-    .await
-    {
+    let host = forge.host_name();
+    let token = match forge.reviewer_token(state, reviewer_id).await {
         Ok(Some(token)) => token,
         Ok(None) => {
-            tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "reviewer has not linked GitHub for approvals; skipping approval");
-            return;
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer has not linked the host for approvals; skipping approval");
+            return Ok(());
+        }
+        Err(e) if must_retry(forge, &e) => {
+            tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed temporarily");
+            return Err(e.into());
         }
         Err(e) => {
-            tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "load reviewer's GitHub token failed");
-            return;
+            tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed");
+            return Ok(());
         }
     };
 
-    if is_pr_author(pr_author_github_id, token.github_user_id) {
+    if is_pr_author(pr_author_id, token.user_id) {
         tracing::debug!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "reviewer is the pull request author; skipping approval");
-        return;
+        return Ok(());
     }
 
-    match service::github::pr_comments::approve_pull_request(
-        &state.http_client,
-        &token.access_token,
-        &service::github::pr_comments::ApproveTarget {
-            owner: &integration.repo_owner,
-            repo: &integration.repo_name,
-            number: job.pr_number,
-            commit_sha,
-            approver_id: token.github_user_id,
-            revoke_marker: &service::github::pr_comments::revoke_marker(job.project_id),
-            only_after_revoke,
-        },
-    )
-    .await
+    match forge
+        .approve(
+            state,
+            &token.access_token,
+            &ApproveTarget {
+                owner: forge.owner(),
+                repo: forge.name(),
+                number: job.pr_number,
+                commit_sha,
+                approver_id: token.user_id,
+                revoke_marker: &service::github::pr_comments::revoke_marker(job.project_id),
+                only_after_revoke,
+            },
+        )
+        .await
     {
         Ok(ApproveOutcome::Approved) => {
             tracing::info!(project_id = %job.project_id, pr = job.pr_number, commit_sha, %reviewer_id, "pull request approved by reviewer");
         }
         Ok(ApproveOutcome::AlreadyApproved) => {}
-        // PR 作者がレビュワーだと GitHub が拒む。仕組みどおりの結果なので warn にしない
+        // PR 作者がレビュワーだとホストが拒む。仕組みどおりの結果なので warn にしない
         Ok(ApproveOutcome::Unprocessable(body)) => {
-            tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, body, "GitHub declined the approval");
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, body, "host declined the approval");
+        }
+        Err(e) if must_retry(forge, &e) => {
+            tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "approval was not recorded as an approval");
+            return Err(e.into());
         }
         // 401 は連携が取り消された、403 はリポジトリへの権限が無いか App の権限が足りない
         Err(e) => {
-            tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "approve pull request failed");
+            tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "approve pull request failed");
         }
     }
+    Ok(())
 }
 
 /// マージ可でなくなった PR で、今の head に対するラウンドを出した全レビュワーについて、
 /// 承認の取り消しと、自分のラウンドに未解決の High / Medium がある人の変更要求を出す。
 ///
 /// 承認したのが前のラウンドの人の場合があるので、最新ラウンドの作成者だけにしない。
-/// 判定は [`service::github::pr_comments::request_changes`]。失敗はベストエフォート。
+/// 判定は [`service::github::pr_comments::request_changes`]。失敗はベストエフォート
+/// （例外は [`must_retry`]）。
 async fn request_changes_as_reviewers(
     job: &ReviewSummaryJob,
     state: &JobState,
-    integration: &GithubIntegration,
+    forge: &Forge<'_>,
     repo: &service::reviews::RepoRef,
     snapshot: &service::reviews::SummarySnapshot,
     commit_sha: &str,
-    pr_author_github_id: Option<i64>,
-) {
+    pr_author_id: Option<i64>,
+) -> Result<(), BoxDynError> {
     let reviewers = match service::reviews::reviewer_ids_at_head(
         &state.db,
         job.project_id,
@@ -793,7 +1119,7 @@ async fn request_changes_as_reviewers(
         Ok(ids) => ids,
         Err(e) => {
             tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "load reviewers failed; skipping change requests");
-            return;
+            return Ok(());
         }
     };
     let blocking_owners: std::collections::HashSet<Uuid> =
@@ -808,51 +1134,50 @@ async fn request_changes_as_reviewers(
             Ok(ids) => ids.into_iter().collect(),
             Err(e) => {
                 tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "load reviewers with blocking findings failed; skipping change requests");
-                return;
+                return Ok(());
             }
         };
     let marker = service::github::pr_comments::revoke_marker(job.project_id);
+    let host = forge.host_name();
 
     for reviewer_id in reviewers {
-        let token = match service::oauth::github_app::github_app_user_token(
-            &state.db,
-            &state.http_client,
-            &state.oauth_settings,
-            reviewer_id,
-        )
-        .await
-        {
+        let token = match forge.reviewer_token(state, reviewer_id).await {
             Ok(Some(token)) => token,
             Ok(None) => {
-                tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "reviewer has not linked GitHub; skipping change request");
+                tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer has not linked the host; skipping change request");
                 continue;
             }
+            Err(e) if must_retry(forge, &e) => {
+                tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed temporarily");
+                return Err(e.into());
+            }
             Err(e) => {
-                tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "load reviewer's GitHub token failed");
+                tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed");
                 continue;
             }
         };
 
-        if is_pr_author(pr_author_github_id, token.github_user_id) {
+        if is_pr_author(pr_author_id, token.user_id) {
             tracing::debug!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "reviewer is the pull request author; skipping change request");
             continue;
         }
 
-        match service::github::pr_comments::request_changes(
-            &state.http_client,
-            &token.access_token,
-            &service::github::pr_comments::RequestChangesTarget {
-                owner: &integration.repo_owner,
-                repo: &integration.repo_name,
-                number: job.pr_number,
-                commit_sha,
-                reviewer_id: token.github_user_id,
-                own_blocking: blocking_owners.contains(&reviewer_id),
-                revoke_marker: &marker,
-                findings_url: snapshot.findings_url.as_deref(),
-            },
-        )
-        .await
+        match forge
+            .request_changes(
+                state,
+                &token.access_token,
+                &RequestChangesTarget {
+                    owner: forge.owner(),
+                    repo: forge.name(),
+                    number: job.pr_number,
+                    commit_sha,
+                    reviewer_id: token.user_id,
+                    own_blocking: blocking_owners.contains(&reviewer_id),
+                    revoke_marker: &marker,
+                    findings_url: snapshot.findings_url.as_deref(),
+                },
+            )
+            .await
         {
             Ok(RequestChangesOutcome::Requested) => {
                 tracing::info!(project_id = %job.project_id, pr = job.pr_number, commit_sha, %reviewer_id, "changes requested by reviewer");
@@ -865,30 +1190,38 @@ async fn request_changes_as_reviewers(
                 tracing::warn!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "too many reviews to find the last decision; skipping change request");
             }
             Ok(RequestChangesOutcome::Unprocessable(body)) => {
-                tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, body, "GitHub declined the change request");
+                tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, body, "host declined the change request");
+            }
+            Err(e) if must_retry(forge, &e) => {
+                tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "change request was not recorded as a change request");
+                return Err(e.into());
             }
             Err(e) => {
-                tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, "request changes failed");
+                tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "request changes failed");
             }
         }
     }
+    Ok(())
 }
 
 /// PR の作者へ、その人が知らないまま増えていたラウンドを知らせる。
 ///
-/// 初回の起票時点では作者が分からないので、この要約ジョブが GitHub から取得して補う。
+/// 初回の起票時点では作者が分からないので、この要約ジョブがホストから取得して補う。
 ///
 /// 冪等: 宛先は「`pr_author` が NULL だったラウンド」だけで、その列が NULL から
 /// 埋まるのはラウンドごとに 1 回きり。起票時に通知済みの場合も通知側で重複を除く。
 async fn notify_pr_author<C: ConnectionTrait>(
     db: &C,
-    meta: &service::github::pr_comments::PullRequestMeta,
+    host: &str,
+    host_url: &str,
+    login: Option<&str>,
     rounds: Vec<entity::reviews::Model>,
 ) -> Result<(), BoxDynError> {
-    let Some(login) = meta.user.as_ref().map(|u| u.login.as_str()) else {
+    let Some(login) = login else {
         return Ok(());
     };
-    let Some(author_id) = service::forge::identity::user_id_for_login(db, "github", login).await?
+    let Some(author_id) =
+        service::forge::identity::user_id_for_login(db, host, host_url, login).await?
     else {
         return Ok(());
     };

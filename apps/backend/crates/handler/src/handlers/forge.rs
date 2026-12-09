@@ -317,7 +317,7 @@ async fn task_pull_requests(
     path = "/{id}/forge/pull-requests",
     tag = "Tasks",
     summary = "PR を手動でタスクにリンク",
-    description = "リポジトリはプロジェクトの現在の GitHub 連携先で決まる。連携が無ければ 409。\
+    description = "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo）で決まる。連携が無ければ 409。\
                    ホストから PR を取れなくても `state = unknown` で作ってリンクする",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
@@ -327,7 +327,7 @@ async fn task_pull_requests(
     request_body = LinkTaskPullRequestRequest,
     responses(
         (status = 201, description = "リンクした PR", body = TaskForgePullRequest),
-        (status = 409, description = "プロジェクトが GitHub と連携していない（github-integration-missing）", body = ServerError),
+        (status = 409, description = "プロジェクトがどのホストとも連携していない（github-integration-missing）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -347,19 +347,31 @@ pub async fn link_task_pull_request(
         .ok_or_else(|| AppError::ConflictDetail("github-integration-missing".into()))?;
 
     // 取れなくても（App 未設定・404・通信断）リンクは作る。中身は次の webhook で埋まる
-    let fetched = match state.settings.require_github_app() {
-        Ok(github) => {
-            service::github::client::fetch_pull_request(
-                &state.db,
-                &state.http_client,
-                github,
-                project_id,
-                &repo,
-                body.number,
-            )
-            .await
+    let fetched = if repo.host == service::forge::integration::FORGEJO_HOST {
+        match state.settings.require_forgejo() {
+            Ok(forgejo) => match service::forgejo::client::bot_client(forgejo, &repo.host_url) {
+                Ok(client) => {
+                    service::forgejo::commits::fetch_pull_request(&client, &repo, body.number).await
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(anyhow::anyhow!("forgejo settings are required: {e}")),
         }
-        Err(e) => Err(anyhow::anyhow!("github app settings are required: {e}")),
+    } else {
+        match state.settings.require_github_app() {
+            Ok(github) => {
+                service::github::client::fetch_pull_request(
+                    &state.db,
+                    &state.http_client,
+                    github,
+                    project_id,
+                    &repo,
+                    body.number,
+                )
+                .await
+            }
+            Err(e) => Err(anyhow::anyhow!("github app settings are required: {e}")),
+        }
     };
     match fetched {
         // webhook と同じ共通処理を通し、PR 行と title / body / branch 由来のリンクを同じ世代に揃える
@@ -371,6 +383,7 @@ pub async fn link_task_pull_request(
                 body.number,
                 snapshot.clone(),
                 false,
+                None,
                 || async { Ok(snapshot) },
             )
             .await?;
@@ -383,8 +396,14 @@ pub async fn link_task_pull_request(
         ),
     }
 
+    // Forgejo の PR の URL は `/pulls/{number}`
+    let pull_path = if repo.host == service::forge::integration::FORGEJO_HOST {
+        "pulls"
+    } else {
+        "pull"
+    };
     let html_url = format!(
-        "{}/{}/{}/pull/{}",
+        "{}/{}/{}/{pull_path}/{}",
         repo.host_url, repo.repo_owner, repo.repo_name, body.number
     );
     let pull_request_id = service::forge::pull_requests::link_manually(

@@ -56,7 +56,7 @@ flowchart LR
     reviews["reviews"] -. "自然キーで対応（FK は無い）" .-> pr
 ```
 
-- Issue はタスクの GitHub 側の写しである（1 対 1、[GitHub App 基盤のデータ](/dev/features/tasks/github-app#データ)）。PR もタスクに結ぶので、Issue との対応はタスク経由で取れる
+- Issue はタスクのホスト（GitHub / Forgejo）側の写しである（1 対 1、[GitHub App 基盤のデータ](/dev/features/tasks/github-app#データ)）。PR もタスクに結ぶので、Issue との対応はタスク経由で取れる
 - Issue を取り込んでいないプロジェクトでも PR / コミットのリンクは使える
 - [レビュー指摘](/dev/features/review-findings)のラウンド（`reviews`）は PR に付く。レビュー指摘、PR、タスクの順に辿れる。`reviews` は `repo_owner / repo_name / pr_number` の組を持ち、PR 行とは `(project_id, repo_owner, repo_name, pr_number)` で結ぶ
 - 連携の表は GitHub と Forgejo で共有する `forge_integrations` である。`github_issue_links` は GitHub 専用の名前のままで、ホストはリンクを作った連携行から決める。`forge_` で始まる実体の表は連携表への FK を持たない
@@ -375,12 +375,12 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 
 `repository` はタスクのプロジェクトの現在の連携先で、連携が無ければ `null` である。手動リンクの可否と対象リポジトリの表示に使う。連携の状態（`GET .../github/integration`）はセッションでしか読めないので、`read:task` の PAT でも読めるここに出す。プロジェクトの応答（`GET /v1/tenants/{tenant_id}/projects` と `GET .../projects/{id}` など `ProjectResponse` を返すエンドポイント）にも同じ形の `repository` が載り、こちらは `read:project` で読める。
 
-`issue` は取り込み元の GitHub Issue（`github_issue_links` の行）である。Issue から取り込んでいない、または連携を解除してリンクが消えたタスクでは `null` になる。
+`issue` は取り込み元の Issue（`github_issue_links` の行。GitHub と Forgejo のどちらも入る）である。Issue から取り込んでいない、または連携を解除してリンクが消えたタスクでは `null` になる。
 
 - `state` は同期で保存した `github_issue_links.github_state`（`open` / `closed` / `unknown`）である。タスクのステータスからは推定しない
 - `last_synced_at` は `github_issue_links.last_synced_at` である。取り込み・webhook の適用・書き戻しの成功でだけ進む。リンク行の `updated_at` は書き戻し要求（`pending_push` を立てる）でも進む版なので使わない。同期の時刻を保存する前の行では `null` である
 - `pending_push` はそのまま返す
-- `html_url` はサーバーが `https://github.com/{owner}/{repo}/issues/{number}` を組む。Issue のリンク表は GitHub 専用で URL 列を持たない。ホスト中立にするときに列を足して置き換える
+- `host` と `html_url` は、リンクを作った連携行から決める。`html_url` はサーバーが `{host_url}/{owner}/{repo}/issues/{number}` を組む（Issue のリンク表は URL 列を持たない）
 - ラベル・担当者・マイルストーンは GitHub 側の値を保存していないので返さない
 
 ### POST /tasks/{id}/forge/pull-requests
@@ -444,7 +444,7 @@ webhook 経由のリンクはシステムが行うので権限検査を経ない
 
 - 開いたときのタブは、Pull Requests、コミット、ブランチの順で最初に 1 件以上あるものである。3 つとも 0 件なら Pull Requests を開く。利用者が選んだ後は件数が変わっても動かさない
 - 見出しの「Pull Requests」は、リンクされた PR がすべて `host = gitlab` なら「Merge Requests」になる
-- タブの行の右端に取り込み元を置く。`issue` があるときだけ出し、状態のアイコン、`html_url` へリンクした `owner/repo#N`、最終同期（`last_synced_at` が `null` なら出さない）を並べる。`pending_push` の間は最終同期の代わりに「GitHub への反映待ち」を警告色で出す。狭い幅ではタブの下へ回す。横に並べるかは画面の幅ではなく欄の幅で決める
+- タブの行の右端に取り込み元を置く。`issue` があるときだけ出し、状態のアイコン、`html_url` へリンクした `owner/repo#N`、最終同期（`last_synced_at` が `null` なら出さない）を並べる。`pending_push` の間は最終同期の代わりに「GitHub への反映待ち」（Forgejo の Issue なら「Forgejo への反映待ち」）を警告色で出す。狭い幅ではタブの下へ回す。横に並べるかは画面の幅ではなく欄の幅で決める
 - PR の行は 2 段である。1 段目に状態のアイコンとタイトル、2 段目に番号と作者を出す。参照元と状態の名前、未解決の件数は行に出さない。タイトルにホバーすると実装の PR と同じカードを出す
 - PR の行のメニューには「実装 PR にする」と「リンクを外す」を置く。「実装 PR にする」は `PUT .../role` を送り、取り直した後はその PR が題の上のピルへ移る
 - 「リンクを外す」は確認ダイアログを挟み、タイトル・本文に `KEY-N` が残っていれば次の PR イベントで戻ることを添える

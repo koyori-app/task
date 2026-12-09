@@ -537,14 +537,48 @@ describe('ReviewPullRequestDetail', () => {
   it('知らないホストの PR 行でも、URL があれば名前なしの「開く」を出す', async () => {
     stubFetch({
       pullRequests: [
-        pullRequest({ host: 'forgejo', html_url: 'https://git.example.com/acme/app/pulls/618' }),
+        pullRequest({
+          host: 'bitbucket',
+          html_url: 'https://git.example.com/acme/app/-/merge_requests/618',
+        }),
       ],
     });
     const wrapper = mountDetail();
     await flushPromises();
     const open = wrapper.get('[data-testid="open-on-host"]');
     expect(open.text()).toBe('ホストで開く');
+    expect(open.attributes('href')).toBe('https://git.example.com/acme/app/-/merge_requests/618');
+  });
+
+  it('Forgejo の PR 行は「Forgejo で開く」を出す', async () => {
+    stubFetch({
+      pullRequests: [
+        pullRequest({ host: 'forgejo', html_url: 'https://git.example.com/acme/app/pulls/618' }),
+      ],
+    });
+    const wrapper = mountDetail();
+    await flushPromises();
+    const open = wrapper.get('[data-testid="open-on-host"]');
+    expect(open.text()).toBe('Forgejo で開く');
     expect(open.attributes('href')).toBe('https://git.example.com/acme/app/pulls/618');
+  });
+
+  it('Forgejo の PR の URL が無くても、連携先の URL（サブパス付き）からリンクを組む', async () => {
+    stubFetch({
+      pullRequests: [
+        pullRequest({
+          host: 'forgejo',
+          html_url: null,
+          host_url: 'https://example.org/git',
+          repository: 'acme/app',
+        }),
+      ],
+    });
+    const wrapper = mountDetail();
+    await flushPromises();
+    expect(wrapper.get('[data-testid="open-on-host"]').attributes('href')).toBe(
+      'https://example.org/git/acme/app/pulls/618',
+    );
   });
 
   describe('レビュアーの絞り込みとラウンドの取得', () => {

@@ -6,6 +6,7 @@ import { computed } from 'vue';
 import ForgeIssueCard from '@/components/tasks/ForgeIssueCard.vue';
 import { useNow } from '@/composables/useNow';
 import type { components } from '@/generated/api';
+import { forgeHost } from '@/lib/forge-host';
 import { httpUrl, relativeTime } from '@/lib/task-activity';
 
 /**
@@ -63,7 +64,7 @@ const now = useNow();
     </HoverCard>
     <!-- 反映待ちは利用者の気づきを待つ状態なので、ホバーしなくても見える所に警告色で出す -->
     <span v-if="issue.pending_push" class="shrink-0 text-[var(--koyori-color-warning)]"
-      >GitHub への反映待ち</span
+      >{{ forgeHost(issue.host)?.label ?? 'GitHub' }} への反映待ち</span
     >
     <!-- 同期の時刻を控える前の行は null。版の時刻で埋めると同期していないのに新しく見える -->
     <span v-else-if="issue.last_synced_at" class="shrink-0 text-muted-foreground"

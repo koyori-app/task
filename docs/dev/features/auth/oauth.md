@@ -1,15 +1,15 @@
 ---
 title: OAuth ログイン
-description: GitHub・GitLab・Google・汎用 OIDC によるログインと新規登録、Discord を含むアカウントの連携
+description: GitHub・GitLab・Forgejo・Google・汎用 OIDC によるログインと新規登録、Discord を含むアカウントの連携
 status: implemented
-updated: 2026-12-02
+updated: 2026-12-07
 sidebar:
   order: 2
 ---
 
 ## 概要
 
-メール + パスワード認証（Argon2id）に加えて、GitHub・GitLab・Google・汎用 OIDC でのログインと新規登録ができる。Discord のアカウントは、ログインには使わず連携だけできる。Authorization Code + PKCE のみを使い、セッションは既存の Redis セッションと共通である。メール/パスワードの利用者は後から OAuth を連携でき、逆もできる。パスワードの無い OAuth 専用の利用者も許容する。PKCE や state、トークン暗号化といったプロトコル層は外部クレート `auth-core` に置き、プロバイダーの解決と利用者の照合はこのリポジトリの `service::oauth` と `handler::handlers::oauth` が担う。MCP クライアント向けの OAuth の認可サーバーは別物で、[MCP サーバーの OAuth での接続](/dev/features/mcp#oauth-での接続)に書く。
+メール + パスワード認証（Argon2id）に加えて、GitHub・GitLab・Forgejo・Google・汎用 OIDC でのログインと新規登録ができる。Discord のアカウントは、ログインには使わず連携だけできる。Authorization Code + PKCE のみを使い、セッションは既存の Redis セッションと共通である。メール/パスワードの利用者は後から OAuth を連携でき、逆もできる。パスワードの無い OAuth 専用の利用者も許容する。PKCE や state、トークン暗号化といったプロトコル層は外部クレート `auth-core` に置き、プロバイダーの解決と利用者の照合はこのリポジトリの `service::oauth` と `handler::handlers::oauth` が担う。MCP クライアント向けの OAuth の認可サーバーは別物で、[MCP サーバーの OAuth での接続](/dev/features/mcp#oauth-での接続)に書く。
 
 ## 振る舞い
 
@@ -22,6 +22,7 @@ sidebar:
 | GitHub | `github` | `github` | OAuth 2.0 | GitHub Apps とは別。`read:user` / `user:email` |
 | GitLab.com | `gitlab` | `gitlab` | OAuth 2.0 | `read_user` |
 | GitLab self-hosted | `gitlab_selfhosted` | `gitlab_selfhosted` | OAuth 2.0 | `read_user`。利用者がインスタンス URL を入力する |
+| Forgejo | `forgejo` | `forgejo` | OAuth 2.0 | スコープは無い。利用者がインスタンス URL を入力する |
 | Google | `google` | `google` | OIDC | `openid email profile` |
 | 汎用 OIDC | `oidc:{issuer}` | `oidc` | OIDC Discovery | `openid email profile`。Okta・Entra ID・Keycloak などを想定する。設定できる issuer は 1 つだけである |
 | GitHub（PR 承認用） | `github_app` | `github_app` | GitHub App のユーザー認可 | サインインには使わない連携専用 |
@@ -38,6 +39,9 @@ sidebar:
 | `OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS` | 受け付ける instance のカンマ区切り。例は `https://gitlab.example.com,https://gitlab.example.org`。空・未設定なら `gitlab_selfhosted` は無効になる |
 | `OAUTH_GITLAB_SELFHOSTED_CLIENT_ID` / `OAUTH_GITLAB_SELFHOSTED_CLIENT_SECRET` | 一覧の全ての instance に使う既定の資格情報 |
 | `OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` | instance ごとの資格情報（任意）。鍵は一覧と同じ URL で、例は `{"https://gitlab.example.org":{"client_id":"...","client_secret":"..."}}` |
+| `OAUTH_FORGEJO_INSTANCE_URLS` | 受け付ける Forgejo の instance のカンマ区切り。サブパスに置いた instance（`https://example.org/git`）も書ける。空・未設定なら `forgejo` は無効になる |
+| `OAUTH_FORGEJO_CLIENT_ID` / `OAUTH_FORGEJO_CLIENT_SECRET` | 一覧の全ての Forgejo の instance に使う既定の資格情報 |
+| `OAUTH_FORGEJO_INSTANCE_CREDENTIALS` | Forgejo の instance ごとの資格情報（任意）。形は `OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` と同じである |
 | `OAUTH_GOOGLE_CLIENT_ID` / `OAUTH_GOOGLE_CLIENT_SECRET` | Google の資格情報 |
 | `OAUTH_OIDC_ISSUER_URL` | 汎用 OIDC の issuer。例は `https://accounts.example.com` |
 | `OAUTH_OIDC_CLIENT_ID` / `OAUTH_OIDC_CLIENT_SECRET` | 汎用 OIDC の資格情報 |
@@ -108,6 +112,18 @@ sequenceDiagram
 同じ利用者が複数の self-hosted インスタンスを接続できる。接続は `(provider, provider_user_id, instance_url)` で識別する。
 
 self-hosted の利用には、対象インスタンスに管理者がシステムの OAuth アプリ（Client ID / Secret）を登録しておく必要がある。`callback URL` は `{APP_BASE_URL}/v1/auth/oauth/gitlab_selfhosted/callback` に統一する。
+
+### Forgejo
+
+`forgejo` は [GitLab self-hosted](#gitlab-self-hosted) と同じ規則で instance を扱う。受け付ける instance は運用者が `OAUTH_FORGEJO_INSTANCE_URLS` で決め、URL は比べる前に同じ形へ揃え、一覧に無い instance には何も送らない。違いは次のとおりである。
+
+- instance をサブパスに置ける。一覧の URL と `instance_url` はパスまで含めて完全一致で比べる
+- 同じ一覧をプロジェクトのリポジトリ連携にも使う（[GitHub App 基盤の Forgejo の連携](/dev/features/tasks/github-app#forgejo-の連携)）
+- Forgejo の OAuth2 アプリには、スコープの無いトークンしか発行させられない。`/api/v1/user` だけを読む
+- アクセストークンとリフレッシュトークンを、サインイン・連携の追加・再認証のたびに暗号化して保存し直す。PR の承認と変更要求を本人の名義で出すために使う
+- `email_verified` は採らず `false` で作る
+
+Forgejo の OAuth2 アプリの Redirect URI には、`{APP_BASE_URL}/v1/auth/oauth/forgejo/callback`（サインインとアカウント連携）と `{APP_BASE_URL}/v1/forgejo/callback`（プロジェクトの連携）の 2 つを登録する。
 
 ### 本番（Dokploy）の設定
 
@@ -245,12 +261,13 @@ flowchart TD
 
 - ログインしていない、半認証、ログインに使えないプロバイダー（`github_app`・`discord`）は `401`。
 - コールバックは、プロバイダーの利用者が、本人に結んだ連携と一致した時だけ、セッションに本人確認の時刻を残す。一致しなければ時刻を残さず、`error_redirect_after` へ `?oauth_error=` を付けて戻す（JSON の頁で止めない）。利用者も連携も作らない。
-- 連携は足さず、セッションも作り直さない。`gitlab`・`gitlab_selfhosted`・`oidc` の認可 URL には `prompt=login` を付ける。
+- 連携は足さず、セッションも作り直さない。`gitlab`・`gitlab_selfhosted`・`forgejo`・`oidc` の認可 URL には `prompt=login` を付ける。
+- `forgejo` の再認証は、一致した連携のアクセストークンとリフレッシュトークンを新しい値に入れ替える。
 - 連携の追加（`link`）は、再認証として数えない。連携の追加自体にも再認証を求める（[連携の追加](#連携の追加)）。連携が再認証の手段なので、cookie だけで足せると、盗んだ者が自分の連携で再認証を満たしてしまう。
 
 ### 連携の解除
 
-`DELETE /v1/auth/oauth/connections/{provider}` の `{provider}` には開始用 slug か DB の `provider` の値を指定する。`gitlab_selfhosted` はクエリの `instance_url` が必須で、無ければ `400` を返す。接続が無ければ `404 oauth-connection-not-found` を返す。
+`DELETE /v1/auth/oauth/connections/{provider}` の `{provider}` には開始用 slug か DB の `provider` の値を指定する。`gitlab_selfhosted` と `forgejo` はクエリの `instance_url` が必須で、無ければ `400` を返す。接続が無ければ `404 oauth-connection-not-found` を返す。
 
 最後の認証手段は解除できない。ログイン用の連携が 1 件以下で、パスワードが無く、パスキーも無いときの解除を `403 oauth-last-auth-method` で拒む。判定は利用者の行をロックしたトランザクションの中で行う。連携専用のプロバイダー（`github_app`・`discord`）の連携は件数に数えず、それ自体の解除はこの判定にかけない。
 
@@ -279,7 +296,8 @@ flowchart TD
 | トークンの漏洩 | `access_token` / `refresh_token` は AES-256-GCM で暗号化して保存する。鍵は `OAUTH_ENCRYPTION_KEY` から HKDF で導出する。API の応答では返さない |
 | メールの偽装 | プロバイダーのメールが一致しても自動マージしない。セッションなしのときは `409` を返す |
 | オープンリダイレクト | `redirect_after` を相対パスに限り、組み立て時に同一 origin を確かめる |
-| SSRF | self-hosted は運用者の許可の一覧に限り、URL 検証も通す。汎用 OIDC の issuer も同じ URL 検証を通す |
+| SSRF | self-hosted と Forgejo は運用者の許可の一覧に限り、URL 検証も通す。汎用 OIDC の issuer も同じ URL 検証を通す。Forgejo への通信（トークンの交換・利用者の情報）はリダイレクトを追わない |
+| Forgejo のトークンの漏洩 | Forgejo のトークンにはスコープが無く、漏れるとそのアカウントで何でもできる。保存は暗号化した形だけで、使うのは PR の承認と変更要求の投稿だけである。保存をやめたい利用者は連携を解除する。ただし最後の認証手段なら解除できない |
 | `provider_user_id` の衝突 | 接続は `provider` を含む複合 UNIQUE で識別するので、プロバイダーをまたいで ID が同じでも別の接続になる |
 | 最後の認証手段の削除 | 解除前にパスワード・ログイン用の連携の件数・パスキーの件数を確かめる |
 
@@ -291,10 +309,10 @@ flowchart TD
 |---|---|---|---|
 | `id` | UUID | PK | |
 | `user_id` | UUID | NOT NULL, FK users CASCADE | |
-| `provider` | VARCHAR | NOT NULL | `github` / `gitlab` / `gitlab_selfhosted` / `google` / `oidc:{issuer}` / `github_app` / `discord` |
+| `provider` | VARCHAR | NOT NULL | `github` / `gitlab` / `gitlab_selfhosted` / `forgejo` / `google` / `oidc:{issuer}` / `github_app` / `discord` |
 | `provider_user_id` | VARCHAR | NOT NULL | プロバイダー側の不変の利用者 ID |
 | `provider_email` | VARCHAR | NULL 可 | プロバイダーが返したメール。参照用で、主キーとして使わない |
-| `instance_url` | VARCHAR | NULL 可 | GitLab self-hosted のインスタンス URL（例: `https://gitlab.example.com`）。クラウド版は NULL |
+| `instance_url` | VARCHAR | NULL 可 | GitLab self-hosted と Forgejo のインスタンス URL（例: `https://gitlab.example.com`）。クラウド版は NULL |
 | `access_token_enc` | TEXT | NULL 可 | AES-256-GCM 暗号化 |
 | `refresh_token_enc` | TEXT | NULL 可 | AES-256-GCM 暗号化 |
 | `token_expires_at` | TIMESTAMPTZ | NULL 可 | |
@@ -331,7 +349,7 @@ flowchart TD
 
 ## 画面
 
-サインイン画面はメールアドレスとパスワードの欄の下に、区切り線「または」と OAuth のボタンを並べる（`OAuthButtons`）。ボタンの文言は「{プロバイダー名} で続ける」で、self-hosted にはインスタンス URL の入力欄が付く。プロバイダーのエラーで戻ると（`?oauth_error=`）、「外部プロバイダーでの認証に失敗しました。もう一度お試しください。」を表示する。
+サインイン画面はメールアドレスとパスワードの欄の下に、区切り線「または」と OAuth のボタンを並べる（`OAuthButtons`）。ボタンの文言は「{プロバイダー名} で続ける」で、self-hosted と Forgejo にはインスタンス URL の入力欄が付く。プロバイダーのエラーで戻ると（`?oauth_error=`）、「外部プロバイダーでの認証に失敗しました。もう一度お試しください。」を表示する。
 
 連携の一覧・追加・解除は `/settings/security` にまとめる。画面の定義元は[アカウント設定の画面](/dev/features/account-settings#画面)である。連携の追加は既存の開始 URL（`GET /v1/auth/oauth/{provider}`）をそのまま使い、`redirect_after` にこの画面を指定して戻す。
 
@@ -349,6 +367,7 @@ flowchart TD
 | テナント単位 OIDC | 企業向けに Okta などを「テナント独自の IdP」として設定できるようにするか（SaaS の標準機能）。プロバイダーの設定は今、環境変数だけである |
 | アカウント統合 UI | メール競合時に「ログインして連携」へ誘導する画面が無い。`409` はコールバックの JSON のまま表示され、サインイン画面に戻らない |
 | ログイン名の追跡 | ログインし直さない人の改名は追えない |
+| Forgejo のトークンの使い道 | 保存したトークンの更新と、それを使う PR の承認・変更要求の投稿はまだ無い（TASK-667 の後続） |
 | 暗号鍵の変更 | `OAUTH_ENCRYPTION_KEY` を変えると保存済みのトークンが復号できず、連携済みの利用者は OAuth をやり直すことになる |
 
 ## 決定の記録
@@ -369,3 +388,4 @@ flowchart TD
 | 2026-12-02 | Discord は連携専用にし、サインインと再認証に使わない（TASK-618） | 求めているのは Discord アカウントと利用者の紐づけで、ログイン手段を増やすことではない |
 | 2026-12-02 | Discord の scope は `identify` だけにする（TASK-618） | 紐づけに要るのは利用者 ID とユーザー名だけである |
 | 2026-12-03 | 連携の追加のコールバックはセッションを作り直さず、半認証のセッションでは連携を足さない | 作り直すと、TOTP が有効な利用者の完全認証のセッションが半認証に落ちる |
+| 2026-12-07 | `forgejo` のトークンはサインインの時点から保存する（TASK-667） | `gitlab_selfhosted` と同じ扱いにし、OAuth の処理に Forgejo だけの分岐を作らない |

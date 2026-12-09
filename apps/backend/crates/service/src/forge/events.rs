@@ -80,6 +80,13 @@ pub enum ForgeEvent {
         repo: ForgeRepo,
         branch: String,
     },
+    /// Issue の作成・編集・開閉。PR は含まない。今は Forgejo の受信口だけが作る
+    /// （GitHub の `issues` は正規化前のペイロードのまま運ぶ）。配信の本文は途中の状態に
+    /// なりうるので番号だけを運び、ジョブが Issue を取り直す
+    Issue {
+        repo: ForgeRepo,
+        number: i32,
+    },
 }
 
 /// 処理対象の PR action。それ以外の action は受信口で捨てる。
