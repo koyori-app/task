@@ -5,6 +5,7 @@
 //! GitHub のイベントが入る。この表はここの関数からだけ引き、GitHub の経路は必ず
 //! `host = 'github'` で絞る。
 
+use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect,
     Select, prelude::DateTimeWithTimeZone, prelude::Uuid,
@@ -115,6 +116,14 @@ impl Integration {
             Self::Github(row) => &row.repo_name,
             Self::Forgejo(row) => &row.repo_name,
             Self::Gitlab(row) => &row.repo_name,
+        }
+    }
+
+    pub fn created_by(&self) -> Uuid {
+        match self {
+            Self::Github(row) => row.created_by,
+            Self::Forgejo(row) => row.created_by,
+            Self::Gitlab(row) => row.created_by,
         }
     }
 }
@@ -343,6 +352,167 @@ pub async fn update_github<C: ConnectionTrait>(
         .exec(db)
         .await?
         .rows_affected)
+}
+
+pub fn into_forgejo(model: forge_integrations::Model) -> Result<ForgejoIntegration, DbErr> {
+    match Integration::try_from(model)? {
+        Integration::Forgejo(row) => Ok(row),
+        Integration::Github(row) => Err(DbErr::Custom(format!(
+            "forge_integrations {} は Forgejo の行ではない",
+            row.id
+        ))),
+        Integration::Gitlab(row) => Err(DbErr::Custom(format!(
+            "forge_integrations {} は Forgejo の行ではない",
+            row.id
+        ))),
+    }
+}
+
+/// Forgejo の行だけを引く問い合わせ
+fn forgejo() -> Select<forge_integrations::Entity> {
+    forge_integrations::Entity::find().filter(forge_integrations::Column::Host.eq(FORGEJO_HOST))
+}
+
+/// コードの抜粋の候補を引く問い合わせ。ホストの `owner/name` を大文字小文字を区別せずに比べる
+/// （GitHub も Forgejo も区別しない）。利用者での絞り込みと件数の上限は呼び出し側が足す
+pub fn by_repo_ci(
+    host: &str,
+    host_url: &str,
+    owner: &str,
+    name: &str,
+) -> Select<forge_integrations::Entity> {
+    let lower = |column: forge_integrations::Column| {
+        Expr::expr(Func::lower(Expr::col((forge_integrations::Entity, column))))
+    };
+    forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::Host.eq(host))
+        .filter(forge_integrations::Column::HostUrl.eq(host_url))
+        .filter(lower(forge_integrations::Column::RepoOwner).eq(owner.to_lowercase()))
+        .filter(lower(forge_integrations::Column::RepoName).eq(name.to_lowercase()))
+}
+
+/// プロジェクトの Forgejo の連携行。GitHub と連携しているプロジェクトは `None`（未連携と同じ）
+pub async fn find_forgejo_for_project<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+) -> Result<Option<ForgejoIntegration>, DbErr> {
+    forgejo()
+        .filter(forge_integrations::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+        .map(into_forgejo)
+        .transpose()
+}
+
+/// Webhook の受信用。同じリポジトリを複数のプロジェクトが連携できるので複数返る
+pub async fn find_forgejo_by_repo_id<C: ConnectionTrait>(
+    db: &C,
+    host_url: &str,
+    repo_id: i64,
+) -> Result<Vec<ForgejoIntegration>, DbErr> {
+    forgejo()
+        .filter(forge_integrations::Column::HostUrl.eq(host_url))
+        .filter(forge_integrations::Column::RepoId.eq(repo_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(into_forgejo)
+        .collect()
+}
+
+/// 接続の世代（行の `id`）で引く。解除・繋ぎ直しの後は `None`
+pub async fn find_forgejo_by_id<C: ConnectionTrait>(
+    db: &C,
+    id: Uuid,
+) -> Result<Option<ForgejoIntegration>, DbErr> {
+    forgejo()
+        .filter(forge_integrations::Column::Id.eq(id))
+        .one(db)
+        .await?
+        .map(into_forgejo)
+        .transpose()
+}
+
+/// 同じリポジトリ（`host_url`, `repo_id`）の連携行が持つ hook の id。残った hook の掃除で使う
+pub async fn forgejo_webhook_ids<C: ConnectionTrait>(
+    db: &C,
+    host_url: &str,
+    repo_id: i64,
+) -> Result<Vec<i64>, DbErr> {
+    Ok(find_forgejo_by_repo_id(db, host_url, repo_id)
+        .await?
+        .into_iter()
+        .map(|row| row.webhook_id)
+        .collect())
+}
+
+/// 接続の世代を書き込みのトランザクションの中で確かめる。
+///
+/// `None` は世代を持たない経路（GitHub・手動リンク）で常に `true`。`Some(id)` はその行を
+/// `FOR SHARE` で読み、あれば `true`。共有ロックはコミットまで持つので、解除と繋ぎ直し
+/// （行の排他ロックと DELETE）は、この書き込みのコミットを待つ
+pub async fn hold_generation<C: ConnectionTrait>(
+    txn: &C,
+    generation: Option<Uuid>,
+) -> Result<bool, DbErr> {
+    let Some(id) = generation else {
+        return Ok(true);
+    };
+    Ok(forge_integrations::Entity::find_by_id(id)
+        .lock_shared()
+        .one(txn)
+        .await?
+        .is_some())
+}
+
+/// Forgejo の連携行を新しく作る `ActiveModel`。行の `id` が接続の世代になる
+#[allow(clippy::too_many_arguments)]
+pub fn new_forgejo(
+    project_id: Uuid,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    webhook_id: i64,
+    webhook_secret_enc: String,
+    created_by: Uuid,
+) -> forge_integrations::ActiveModel {
+    forge_integrations::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id),
+        host: Set(FORGEJO_HOST.to_owned()),
+        host_url: Set(host_url.to_owned()),
+        installation_id: Set(None),
+        repo_owner: Set(repo_owner.to_owned()),
+        repo_name: Set(repo_name.to_owned()),
+        access_token_enc: Set(None),
+        token_expires_at: Set(None),
+        repo_id: Set(Some(repo_id)),
+        webhook_id: Set(Some(webhook_id)),
+        webhook_secret_enc: Set(Some(webhook_secret_enc)),
+        created_by: Set(created_by),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+}
+
+/// 改名・移管で変わった owner / name を Forgejo の行に書き戻す
+pub async fn rename_forgejo<C: ConnectionTrait>(
+    db: &C,
+    id: Uuid,
+    repo_owner: &str,
+    repo_name: &str,
+) -> Result<(), DbErr> {
+    forge_integrations::Entity::update_many()
+        .set(forge_integrations::ActiveModel {
+            repo_owner: Set(repo_owner.to_owned()),
+            repo_name: Set(repo_name.to_owned()),
+            ..Default::default()
+        })
+        .filter(forge_integrations::Column::Id.eq(id))
+        .filter(forge_integrations::Column::Host.eq(FORGEJO_HOST))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// 連携行を消す（ホストを問わない）

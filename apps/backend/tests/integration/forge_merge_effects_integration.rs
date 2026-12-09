@@ -347,8 +347,8 @@ async fn concurrent_merge_effects_run_once() {
         repo_name: REPO_NAME.into(),
     };
     let (first, second) = tokio::join!(
-        apply_merge_effects(&app.state.db, fx.tp.project_id, &repo, 41, &event),
-        apply_merge_effects(&app.state.db, fx.tp.project_id, &repo, 41, &event),
+        apply_merge_effects(&app.state.db, fx.tp.project_id, &repo, 41, &event, None),
+        apply_merge_effects(&app.state.db, fx.tp.project_id, &repo, 41, &event, None),
     );
     let processed = [first.expect("first"), second.expect("second")];
     assert_eq!(

@@ -12,6 +12,7 @@ use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use payload::github::{GithubSnippetQuery, GithubSnippetResponse};
+use sea_orm::prelude::Uuid;
 use service::github::snippets::{SnippetOutcome, find_integrations, parse_request, snippet_for};
 
 /// 本文に貼った GitHub のパーマリンクが指す行を、連携リポジトリから返す。
@@ -48,11 +49,15 @@ pub async fn get_github_snippet(
     auth: AuthUser,
     Query(query): Query<GithubSnippetQuery>,
 ) -> Response {
-    let mut response = match snippet_response(&state, &auth, &query).await {
+    no_store(snippet_response(&state, &auth, &query).await)
+}
+
+/// 拒否（404 など）も含めて残させない。権限が付いた後に古い拒否が返るのも、その逆も防ぐ
+pub(crate) fn no_store(result: Result<Response, AppError>) -> Response {
+    let mut response = match result {
         Ok(response) => response,
         Err(error) => error.into_response(),
     };
-    // 拒否（404 など）も含めて残させない。権限が付いた後に古い拒否が返るのも、その逆も防ぐ
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -69,23 +74,9 @@ async fn snippet_response(
     auth.require_session_or_device_token()?;
     let request = parse_request(query).ok_or(AppError::BadRequest)?;
 
-    let mut allowed = None;
-    for (integration, tenant_id) in
-        find_integrations(&state.db, auth.user_id, &request.owner, &request.repo).await?
-    {
-        match auth
-            .ensure_tenant_access(state, tenant_id, Some(integration.project_id))
-            .await
-        {
-            Ok(()) => {
-                allowed = Some(integration);
-                break;
-            }
-            Err(AppError::Forbidden | AppError::ForbiddenDetail(_) | AppError::NotFound) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    let integration = allowed.ok_or(AppError::NotFound)?;
+    let candidates =
+        find_integrations(&state.db, auth.user_id, &request.owner, &request.repo).await?;
+    let integration = first_accessible(state, auth, candidates, |row| row.project_id).await?;
 
     let outcome = snippet_for(
         &state.redis_client,
@@ -97,13 +88,41 @@ async fn snippet_response(
     )
     .await
     .map_err(AppError::Internal)?;
+    outcome_response(outcome, "github-unavailable")
+}
+
+/// 候補の連携行を順に確かめ、利用者が入れる最初の行を返す。無ければ 404。
+pub(crate) async fn first_accessible<T>(
+    state: &AppState,
+    auth: &AuthUser,
+    candidates: Vec<(T, Uuid)>,
+    project_id: impl Fn(&T) -> Uuid,
+) -> Result<T, AppError> {
+    for (integration, tenant_id) in candidates {
+        match auth
+            .ensure_tenant_access(state, tenant_id, Some(project_id(&integration)))
+            .await
+        {
+            Ok(()) => return Ok(integration),
+            Err(AppError::Forbidden | AppError::ForbiddenDetail(_) | AppError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(AppError::NotFound)
+}
+
+/// 抜粋の結果を応答にする。ホスト側の失敗は 503 + `Retry-After`（`message` はホストごと）。
+pub(crate) fn outcome_response(
+    outcome: SnippetOutcome,
+    unavailable_message: &str,
+) -> Result<Response, AppError> {
     match outcome {
         SnippetOutcome::Found(snippet) => Ok(Json(snippet).into_response()),
         SnippetOutcome::Unavailable { retry_after_secs } => Ok((
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, retry_after_secs.to_string())],
             Json(ServerError {
-                message: "github-unavailable".into(),
+                message: unavailable_message.into(),
             }),
         )
             .into_response()),

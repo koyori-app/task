@@ -108,6 +108,10 @@ pub struct HeadRepo {
 /// `project_id` は webhook を受けた連携のプロジェクト（PR 行の持ち主）。`KEY-N` はそのテナント内で解決する。
 /// イベントの更新時刻が既存行と同じときは、どちらが後か決められないので `fetch_current`
 /// （ホストの PR 取得 API）で取り直したスナップショットを使う。取り直せなければ何も変えずに失敗する。
+///
+/// `generation` は接続の世代（`integration::hold_generation`）。その連携行がもう無ければ何も書かずに
+/// `false` を返す。世代を持たない経路（GitHub・手動リンク）は `None`。
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_pull_request<F, Fut>(
     db: &DatabaseConnection,
     project_id: Uuid,
@@ -115,6 +119,7 @@ pub async fn apply_pull_request<F, Fut>(
     number: i32,
     event: PullRequestSnapshot,
     requests_review: bool,
+    generation: Option<Uuid>,
     fetch_current: F,
 ) -> Result<bool, anyhow::Error>
 where
@@ -128,6 +133,9 @@ where
 
     let txn = db.begin().await?;
     lock_pull_request(&txn, project_id, repo, number).await?;
+    if !super::integration::hold_generation(&txn, generation).await? {
+        return Ok(false);
+    }
 
     let existing = forge_pull_requests::Entity::find()
         .filter(forge_pull_requests::Column::ProjectId.eq(project_id))
@@ -252,8 +260,13 @@ where
     // 安定ソートなので、残る参照元は title → body → branch の順で最初に見つかったもの
     linked.sort_by_key(|(t, _)| t.task_id);
     linked.dedup_by_key(|(t, _)| t.task_id);
-    let author =
-        super::identity::user_id_for_login(&txn, &repo.host, &snapshot.author_handle).await?;
+    let author = super::identity::user_id_for_login(
+        &txn,
+        &repo.host,
+        &repo.host_url,
+        &snapshot.author_handle,
+    )
+    .await?;
     for (target, source) in linked {
         let payload = serde_json::json!({
             "host": repo.host,

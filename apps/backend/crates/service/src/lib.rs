@@ -20,6 +20,7 @@ pub mod email;
 pub mod email_verification;
 pub mod favicon;
 pub mod forge;
+pub mod forgejo;
 pub mod github;
 pub mod http;
 pub mod icon_image;

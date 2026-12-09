@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use auth_core::provider::ProviderConfig;
+use common::settings::ForgejoSettings;
 pub use common::settings::canonical_instance_url;
 use serde::Deserialize;
 
@@ -25,6 +26,9 @@ pub struct OAuthSettings {
     pub github_app: Option<ProviderConfig>,
     /// Discord アカウントの連携。ログインには使わない（[`OAuthSettings::is_sign_in_provider`]）
     pub discord: Option<ProviderConfig>,
+    /// 運用者が許した Forgejo の instance。空なら `forgejo` は無効。
+    /// 環境変数は読まず、[`common::settings::Settings::forgejo`] から [`OAuthSettings::with_forgejo`] で作る
+    pub forgejo_instances: Vec<ForgejoInstance>,
     /// 統合テストのモックの宛先。環境変数からは入らない
     #[cfg(feature = "test-support")]
     pub discord_test_endpoints: Option<auth_core::provider::ProviderEndpoints>,
@@ -37,6 +41,17 @@ pub struct GitlabSelfHostedInstance {
     pub url: String,
     pub credentials: ProviderConfig,
 }
+
+/// 運用者が許した Forgejo の instance と、その instance に登録した OAuth2 アプリの資格情報。
+#[derive(Clone, Debug)]
+pub struct ForgejoInstance {
+    /// 正規化した instance の URL（[`canonical_instance_url`]）。パスを持てる
+    pub url: String,
+    pub credentials: ProviderConfig,
+}
+
+/// Forgejo の provider slug。DB の `provider` も同じ値。
+pub const FORGEJO_PROVIDER: &str = auth_core_forgejo::SLUG;
 
 /// `OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` の一項。
 #[derive(Deserialize)]
@@ -146,9 +161,48 @@ impl OAuthSettings {
             oidc,
             github_app,
             discord,
+            forgejo_instances: Vec::new(),
             #[cfg(feature = "test-support")]
             discord_test_endpoints: None,
         })
+    }
+
+    /// Forgejo の許可の一覧を [`ForgejoSettings`] から入れる。
+    ///
+    /// 起動時に 1 回呼ぶ。各 URL を SSRF の検査（[`auth_core::url_guard::normalize_instance_url`]）に
+    /// 通し、プライベート IP やメタデータへ向く instance は起動を止める。トークンを
+    /// `oauth_connections` に暗号化して保存するので、`OAUTH_ENCRYPTION_KEY` も要る。
+    pub fn with_forgejo(
+        mut self,
+        forgejo: Option<&ForgejoSettings>,
+    ) -> Result<Self, anyhow::Error> {
+        self.forgejo_instances = forgejo_instances(forgejo)?;
+        if !self.forgejo_instances.is_empty() && self.encryption_key.is_empty() {
+            anyhow::bail!("OAUTH_ENCRYPTION_KEY is required when Forgejo is enabled");
+        }
+        Ok(self)
+    }
+
+    /// 許可の一覧に在る Forgejo の instance。`raw` は正規化してから突き合わせる。
+    pub fn forgejo_instance(&self, raw: &str) -> Option<&ForgejoInstance> {
+        let url = canonical_instance_url(raw).ok()?;
+        self.forgejo_instances
+            .iter()
+            .find(|instance| instance.url == url)
+    }
+
+    /// self-hosted の instance を持つプロバイダーで、`raw` が許可の一覧に在るなら、その一覧の URL を返す。
+    pub fn allowed_instance_url(&self, provider_slug: &str, raw: &str) -> Option<&str> {
+        match provider_slug {
+            "gitlab_selfhosted" => self.gitlab_selfhosted_instance(raw).map(|i| i.url.as_str()),
+            FORGEJO_PROVIDER => self.forgejo_instance(raw).map(|i| i.url.as_str()),
+            _ => None,
+        }
+    }
+
+    /// instance の URL を要るプロバイダー（self-hosted）か。
+    pub fn is_self_hosted_provider(provider_slug: &str) -> bool {
+        matches!(provider_slug, "gitlab_selfhosted" | FORGEJO_PROVIDER)
     }
 
     /// 許可の一覧に在る GitLab self-hosted の instance。`raw` は正規化してから突き合わせる。
@@ -171,6 +225,7 @@ impl OAuthSettings {
             "github" => self.github.is_some(),
             "gitlab" => self.gitlab.is_some(),
             "gitlab_selfhosted" => !self.gitlab_selfhosted_instances.is_empty(),
+            FORGEJO_PROVIDER => !self.forgejo_instances.is_empty(),
             "google" => self.google.is_some(),
             "oidc" => self.oidc.is_some(),
             GITHUB_APP_PROVIDER => self.github_app.is_some(),
@@ -190,6 +245,7 @@ impl OAuthSettings {
         self.github.is_some()
             || self.gitlab.is_some()
             || !self.gitlab_selfhosted_instances.is_empty()
+            || !self.forgejo_instances.is_empty()
             || self.google.is_some()
             || self.oidc.is_some()
     }
@@ -206,6 +262,7 @@ impl OAuthSettings {
             "github" => "github",
             "gitlab" => "gitlab",
             "gitlab_selfhosted" => "gitlab_selfhosted",
+            FORGEJO_PROVIDER => FORGEJO_PROVIDER,
             "google" => "google",
             other if other.starts_with("oidc:") => "oidc",
             _ => return None,
@@ -216,8 +273,8 @@ impl OAuthSettings {
         if slug == "oidc" && self.db_provider_key(slug).as_deref() != Some(db_provider) {
             return None;
         }
-        if slug == "gitlab_selfhosted" {
-            self.gitlab_selfhosted_instance(instance_url?)?;
+        if Self::is_self_hosted_provider(slug) {
+            self.allowed_instance_url(slug, instance_url?)?;
         }
         Some(slug)
     }
@@ -225,8 +282,8 @@ impl OAuthSettings {
     /// DB に保存する provider キー（汎用 OIDC は `oidc:{issuer}`）。
     pub fn db_provider_key(&self, provider_slug: &str) -> Option<String> {
         match provider_slug {
-            "github" | "gitlab" | "gitlab_selfhosted" | "google" | GITHUB_APP_PROVIDER
-            | DISCORD_PROVIDER => Some(provider_slug.to_string()),
+            "github" | "gitlab" | "gitlab_selfhosted" | FORGEJO_PROVIDER | "google"
+            | GITHUB_APP_PROVIDER | DISCORD_PROVIDER => Some(provider_slug.to_string()),
             "oidc" => self.oidc.as_ref().map(|c| format!("oidc:{}", c.issuer_url)),
             _ => None,
         }
@@ -313,6 +370,31 @@ pub fn parse_gitlab_selfhosted_instances(
     Ok(instances)
 }
 
+/// Forgejo の許可の一覧を、SSRF の検査を通して OAuth の形にする。
+pub fn forgejo_instances(
+    forgejo: Option<&ForgejoSettings>,
+) -> Result<Vec<ForgejoInstance>, anyhow::Error> {
+    let Some(forgejo) = forgejo else {
+        return Ok(Vec::new());
+    };
+    forgejo
+        .instances
+        .iter()
+        .map(|instance| {
+            auth_core::url_guard::normalize_instance_url(&instance.url).map_err(|e| {
+                anyhow::anyhow!("Forgejo instance {} is not allowed: {e}", instance.url)
+            })?;
+            Ok(ForgejoInstance {
+                url: instance.url.clone(),
+                credentials: ProviderConfig {
+                    client_id: instance.client_id.clone(),
+                    client_secret: instance.client_secret.clone(),
+                },
+            })
+        })
+        .collect()
+}
+
 /// 鍵材料をそのまま保持する（鍵の導出は `auth_core::crypto` 側の HKDF が行う）。
 fn parse_encryption_key(raw: Option<&str>, require: bool) -> Result<String, anyhow::Error> {
     let Some(key_str) = raw.filter(|s| !s.is_empty()) else {
@@ -363,6 +445,7 @@ mod tests {
             google: None,
             github_app: None,
             discord: None,
+            forgejo_instances: Vec::new(),
             #[cfg(feature = "test-support")]
             discord_test_endpoints: None,
             oidc: Some(OidcConfig {
@@ -402,6 +485,10 @@ mod tests {
             google: None,
             github_app: Some(config("app")),
             discord: Some(config("discord")),
+            forgejo_instances: vec![ForgejoInstance {
+                url: "https://code.example.com/git".to_string(),
+                credentials: config("forgejo"),
+            }],
             #[cfg(feature = "test-support")]
             discord_test_endpoints: None,
             oidc: Some(OidcConfig {
@@ -433,6 +520,15 @@ mod tests {
         );
         assert_eq!(
             settings.reauth_provider_slug("gitlab_selfhosted", None),
+            None
+        );
+        // Forgejo も許可の一覧に在る instance だけ（パスまで一致）
+        assert_eq!(
+            settings.reauth_provider_slug("forgejo", Some("https://Code.example.com/git/")),
+            Some("forgejo")
+        );
+        assert_eq!(
+            settings.reauth_provider_slug("forgejo", Some("https://code.example.com")),
             None
         );
         // OIDC は今の issuer の連携だけ
@@ -572,6 +668,7 @@ mod tests {
             oidc: None,
             github_app: None,
             discord: None,
+            forgejo_instances: Vec::new(),
             #[cfg(feature = "test-support")]
             discord_test_endpoints: None,
         };

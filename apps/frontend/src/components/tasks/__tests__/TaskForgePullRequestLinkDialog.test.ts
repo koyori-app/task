@@ -80,7 +80,7 @@ describe('TaskForgePullRequestLinkDialog', () => {
     await flushPromises();
     await submitWith('87');
 
-    expect(document.body.textContent).toContain('このプロジェクトは GitHub と連携していません');
+    expect(document.body.textContent).toContain('このプロジェクトはリポジトリと連携していません');
     expect(wrapper.emitted('close')).toBeUndefined();
   });
 });

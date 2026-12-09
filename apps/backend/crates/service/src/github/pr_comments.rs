@@ -53,13 +53,13 @@ struct IssueComment {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct CommentUser {
+pub(crate) struct CommentUser {
     #[serde(default)]
-    id: Option<i64>,
+    pub(crate) id: Option<i64>,
     #[serde(default)]
-    login: Option<String>,
+    pub(crate) login: Option<String>,
     #[serde(rename = "type", default)]
-    kind: Option<String>,
+    pub(crate) kind: Option<String>,
 }
 
 impl CommentUser {
@@ -81,21 +81,22 @@ impl IssueComment {
 }
 
 /// PR に付いたレビューのうち、自分の承認を探すのに使う部分。
+/// Forgejo のレビューもこの形（GitHub の `state` の語彙）に直して同じ判定に通す。
 #[derive(Debug, Clone, Deserialize)]
-struct PullRequestReview {
+pub(crate) struct PullRequestReview {
     #[serde(default)]
-    user: Option<CommentUser>,
+    pub(crate) user: Option<CommentUser>,
     #[serde(default)]
-    commit_id: Option<String>,
+    pub(crate) commit_id: Option<String>,
     #[serde(default)]
-    state: Option<String>,
+    pub(crate) state: Option<String>,
     #[serde(default)]
-    body: Option<String>,
+    pub(crate) body: Option<String>,
 }
 
 /// 本人の最後の決定（APPROVED / CHANGES_REQUESTED / DISMISSED）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Decision {
+pub(crate) enum Decision {
     Approved,
     Dismissed,
     /// `by_task` は本文に目印がある（task が出した変更要求・取り消し）こと
@@ -124,22 +125,22 @@ impl PullRequestReview {
 
 /// 本人のレビューの走査結果。
 #[derive(Debug, Default)]
-struct ReviewScan {
+pub(crate) struct ReviewScan {
     /// 同じ commit への APPROVED か DISMISSED が 1 件でもある
-    any_approved_or_dismissed: bool,
+    pub(crate) any_approved_or_dismissed: bool,
     /// 同じ commit への最後の決定。COMMENTED などは無視する
     last: Option<Decision>,
     /// commit を問わない最後の決定。GitHub は本人の最後の決定で変更要求の有無を決めるので、
     /// 前の head で task が出した取り消しが残っているかはこちらで見る
     last_any_commit: Option<Decision>,
     /// 上限までに一覧の終わりに届かなかった。`last` はその先にある決定を見落としている
-    truncated: bool,
+    pub(crate) truncated: bool,
 }
 
 impl ReviewScan {
     /// 一覧（古い順）の 1 ページぶんを取り込む。login ではなく数値の ID で本人を見るのは、
     /// 改名しても同じ人と分かるようにするため。
-    fn absorb(
+    pub(crate) fn absorb(
         &mut self,
         reviews: &[PullRequestReview],
         commit_sha: &str,
@@ -167,13 +168,13 @@ impl ReviewScan {
 
     /// 最後の決定（commit を問わない）が task の変更要求・取り消しのまま残っている。
     /// 打ち切られたときは最後の決定が分からないので `false`。
-    fn revoked_by_task(&self) -> bool {
+    pub(crate) fn revoked_by_task(&self) -> bool {
         !self.truncated
             && self.last_any_commit == Some(Decision::ChangesRequested { by_task: true })
     }
 
     /// 出すべき変更要求。`own_blocking` は本人に未解決の High / Medium の指摘があること。
-    fn change_request(&self, own_blocking: bool) -> Option<ChangeRequest> {
+    pub(crate) fn change_request(&self, own_blocking: bool) -> Option<ChangeRequest> {
         if self.truncated {
             return None;
         }
@@ -192,7 +193,7 @@ impl ReviewScan {
 
 /// [`ReviewScan::change_request`] が決める変更要求の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChangeRequest {
+pub(crate) enum ChangeRequest {
     /// 同じ commit への承認を上書きして取り消す
     Revoke,
     /// 承認していない人が新しく変更を求める
@@ -261,7 +262,7 @@ pub struct RevokedReviewer {
 }
 
 /// 一覧（古い順）を取り込み、人ごとの最後の決定を控える。
-fn absorb_last_decisions(
+pub(crate) fn absorb_last_decisions(
     last: &mut std::collections::HashMap<i64, (String, Decision)>,
     reviews: &[PullRequestReview],
     marker: &str,
@@ -279,7 +280,9 @@ fn absorb_last_decisions(
     }
 }
 
-fn revoked_from(last: std::collections::HashMap<i64, (String, Decision)>) -> Vec<RevokedReviewer> {
+pub(crate) fn revoked_from(
+    last: std::collections::HashMap<i64, (String, Decision)>,
+) -> Vec<RevokedReviewer> {
     let mut out: Vec<RevokedReviewer> = last
         .into_iter()
         .filter(|(_, (_, d))| *d == Decision::ChangesRequested { by_task: true })
@@ -609,6 +612,26 @@ pub enum RequestChangesOutcome {
     Unprocessable(String),
 }
 
+/// 変更要求の本文。先頭に目印を置き、指摘一覧の URL があれば添える。
+pub(crate) fn change_request_body(
+    kind: ChangeRequest,
+    revoke_marker: &str,
+    findings_url: Option<&str>,
+) -> String {
+    let mut body = match kind {
+        ChangeRequest::Revoke => format!(
+            "{revoke_marker}\ntask に未解決の High / Medium の指摘があるため、先に出した承認を取り下げます。解消してマージ可になれば承認し直します。"
+        ),
+        ChangeRequest::New => format!(
+            "{revoke_marker}\ntask に未解決の High / Medium の指摘があるため、変更を求めます。解消してマージ可になれば承認します。"
+        ),
+    };
+    if let Some(u) = findings_url {
+        body.push_str(&format!("\n\n指摘一覧: {u}"));
+    }
+    body
+}
+
 /// 本人のトークンで `REQUEST_CHANGES` を出す。
 ///
 /// 同じ commit への最後の決定が APPROVED なら、その承認を上書きして取り消す。決定が無く、
@@ -640,17 +663,7 @@ pub async fn request_changes(
         return Ok(RequestChangesOutcome::NotNeeded);
     };
 
-    let mut body = match kind {
-        ChangeRequest::Revoke => format!(
-            "{revoke_marker}\ntask に未解決の High / Medium の指摘があるため、先に出した承認を取り下げます。解消してマージ可になれば承認し直します。"
-        ),
-        ChangeRequest::New => format!(
-            "{revoke_marker}\ntask に未解決の High / Medium の指摘があるため、変更を求めます。解消してマージ可になれば承認します。"
-        ),
-    };
-    if let Some(u) = findings_url {
-        body.push_str(&format!("\n\n指摘一覧: {u}"));
-    }
+    let body = change_request_body(kind, revoke_marker, findings_url);
     let payload = serde_json::json!({
         "event": "REQUEST_CHANGES",
         "commit_id": commit_sha,
