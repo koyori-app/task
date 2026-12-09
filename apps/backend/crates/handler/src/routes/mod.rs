@@ -12,6 +12,7 @@ pub mod admin;
 pub mod auth;
 pub mod desktop;
 pub mod drive;
+pub mod forgejo;
 pub mod github;
 pub mod oauth_grants;
 pub mod personal_tokens;
@@ -36,6 +37,7 @@ pub fn create_routes() -> OpenApiRouter<AppState> {
                 .nest("/tenants", crate::routes::tenants::routes())
                 .nest("/invitations", crate::routes::tenants::invitation_routes())
                 .nest("/github", crate::routes::github::public_github_routes())
+                .nest("/forgejo", crate::routes::forgejo::public_forgejo_routes())
                 .nest("/drive", crate::routes::drive::public_routes())
                 .nest(
                     "/avatars",

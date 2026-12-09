@@ -41,8 +41,13 @@ pub async fn apply_push<C: ConnectionTrait>(
         }
 
         // コミットの作者はメール由来で偽装できるので、ここで得た利用者は表示にだけ使う
-        let author =
-            super::identity::user_id_for_login(db, &repo.host, &commit.author_handle).await?;
+        let author = super::identity::user_id_for_login(
+            db,
+            &repo.host,
+            &repo.host_url,
+            &commit.author_handle,
+        )
+        .await?;
         let payload = serde_json::json!({
             "host": repo.host,
             "sha": commit.sha,

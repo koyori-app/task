@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/vue-query';
 import {
   PhCheckCircle,
   PhDiscordLogo,
+  PhGitFork,
   PhGithubLogo,
   PhGitlabLogoSimple,
   PhGoogleLogo,
@@ -42,6 +43,7 @@ import {
   connectionProviderLabel,
   connectionProviderSlug,
   isKnownProvider,
+  instanceUrlPlaceholder,
   providerLabel,
   startOAuth,
 } from '@/lib/oauth-providers';
@@ -280,6 +282,7 @@ const PROVIDER_ICONS: Record<string, Component> = {
   github: PhGithubLogo,
   gitlab: PhGitlabLogoSimple,
   gitlab_selfhosted: PhGitlabLogoSimple,
+  forgejo: PhGitFork,
   google: PhGoogleLogo,
   oidc: PhShieldCheck,
   discord: PhDiscordLogo,
@@ -562,7 +565,7 @@ async function onPasswordSet() {
               <Input
                 type="url"
                 input-mode="url"
-                placeholder="https://gitlab.example.com"
+                :placeholder="instanceUrlPlaceholder(provider.provider)"
                 class="max-w-md [&_input]:font-mono"
                 :value="instanceDrafts[provider.provider] ?? ''"
                 :on-value-change="(v: string) => (instanceDrafts[provider.provider] = v)"

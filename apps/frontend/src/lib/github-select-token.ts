@@ -31,6 +31,15 @@ const AUTHORIZE_PENDING_KEY = `${AUTHORIZE_STORAGE_KEY_PREFIX}:pending`;
 const AUTHORIZE_FRAGMENT_PARAM = 'github_installations';
 
 /**
+ * Forgejo の選択トークン（Forgejo の OAuth2 の認可のあと、リポジトリを選ぶためのもの）。
+ *
+ * callback は `#forgejo_select=...` で返す。GitHub の選択トークンとは別のキーに退避する。
+ */
+const FORGEJO_STORAGE_KEY_PREFIX = 'forgejo-select-token';
+const FORGEJO_PENDING_KEY = `${FORGEJO_STORAGE_KEY_PREFIX}:pending`;
+const FORGEJO_FRAGMENT_PARAM = 'forgejo_select';
+
+/**
  * 退避したトークンと、それを受け取ったページのパス。
  *
  * パスを添えるのは、引き取り先を着地ページに限るため。プロジェクト ID は
@@ -44,6 +53,10 @@ function projectKey(projectId: string) {
 
 function authorizeProjectKey(projectId: string) {
   return `${AUTHORIZE_STORAGE_KEY_PREFIX}:${projectId}`;
+}
+
+function forgejoProjectKey(projectId: string) {
+  return `${FORGEJO_STORAGE_KEY_PREFIX}:${projectId}`;
 }
 
 /**
@@ -108,6 +121,7 @@ export function stashSelectTokenFromUrl() {
   for (const [param, pendingKey] of [
     [FRAGMENT_PARAM, PENDING_KEY],
     [AUTHORIZE_FRAGMENT_PARAM, AUTHORIZE_PENDING_KEY],
+    [FORGEJO_FRAGMENT_PARAM, FORGEJO_PENDING_KEY],
   ] as const) {
     const token = hash.get(param);
     if (!token) continue;
@@ -200,4 +214,33 @@ export function forgetAuthorizeToken(projectId: string) {
   if (typeof window === 'undefined') return;
   removeStorage(authorizeProjectKey(projectId));
   removeStorage(AUTHORIZE_PENDING_KEY);
+}
+
+/**
+ * このプロジェクト向けの Forgejo の選択トークンを取り出す。
+ *
+ * 規則は {@link takeSelectToken} と同じ。
+ */
+export function takeForgejoSelectToken(projectId: string): string | null {
+  if (typeof window === 'undefined') return null;
+
+  const pending = takePendingToken(FORGEJO_PENDING_KEY);
+  if (pending) {
+    writeStorage(forgejoProjectKey(projectId), pending);
+    return pending;
+  }
+  return readStorage(forgejoProjectKey(projectId));
+}
+
+/** 選び直しの間、Forgejo の選択トークンをタブ内に保持する */
+export function keepForgejoSelectToken(projectId: string, token: string) {
+  if (typeof window === 'undefined') return;
+  writeStorage(forgejoProjectKey(projectId), token);
+}
+
+/** 使い終わった（または無効になった）Forgejo の選択トークンを捨てる */
+export function forgetForgejoSelectToken(projectId: string) {
+  if (typeof window === 'undefined') return;
+  removeStorage(forgejoProjectKey(projectId));
+  removeStorage(FORGEJO_PENDING_KEY);
 }

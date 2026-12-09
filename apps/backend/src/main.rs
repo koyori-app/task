@@ -45,7 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     let drive_config = backend::utils::drive::DriveConfig::from_env();
-    let oauth_settings = backend::utils::oauth::OAuthSettings::from_env()?;
+    let oauth_settings = backend::utils::oauth::OAuthSettings::from_env()?
+        .with_forgejo(settings.forgejo.as_ref())?;
     let http_client = backend::utils::http::create_http_client().map_err(|err| {
         std::io::Error::other(format!("HTTP client initialization failed: {err}"))
     })?;

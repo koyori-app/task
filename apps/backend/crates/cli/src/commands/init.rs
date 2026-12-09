@@ -279,8 +279,8 @@ async fn choose_project(
     }
     projects.sort_by(|a, b| a.key.cmp(&b.key));
 
-    // origin が github.com でなければ（他のホスト・origin 無し・git 無し）一致なしとして扱う
-    let origin = remote::origin_url(root).and_then(|url| remote::parse_github_remote(&url));
+    // origin が読めなければ（解釈できない形・origin 無し・git 無し）一致なしとして扱う
+    let origin = remote::origin_url(root).and_then(|url| remote::parse_git_remote(&url));
     let matched: Vec<usize> = projects
         .iter()
         .enumerate()

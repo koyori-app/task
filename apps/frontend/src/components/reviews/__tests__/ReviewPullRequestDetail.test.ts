@@ -537,13 +537,29 @@ describe('ReviewPullRequestDetail', () => {
   it('知らないホストの PR 行でも、URL があれば名前なしの「開く」を出す', async () => {
     stubFetch({
       pullRequests: [
-        pullRequest({ host: 'forgejo', html_url: 'https://git.example.com/acme/app/pulls/618' }),
+        pullRequest({
+          host: 'bitbucket',
+          html_url: 'https://git.example.com/acme/app/-/merge_requests/618',
+        }),
       ],
     });
     const wrapper = mountDetail();
     await flushPromises();
     const open = wrapper.get('[data-testid="open-on-host"]');
     expect(open.text()).toBe('ホストで開く');
+    expect(open.attributes('href')).toBe('https://git.example.com/acme/app/-/merge_requests/618');
+  });
+
+  it('Forgejo の PR 行は「Forgejo で開く」を出す', async () => {
+    stubFetch({
+      pullRequests: [
+        pullRequest({ host: 'forgejo', html_url: 'https://git.example.com/acme/app/pulls/618' }),
+      ],
+    });
+    const wrapper = mountDetail();
+    await flushPromises();
+    const open = wrapper.get('[data-testid="open-on-host"]');
+    expect(open.text()).toBe('Forgejo で開く');
     expect(open.attributes('href')).toBe('https://git.example.com/acme/app/pulls/618');
   });
 
