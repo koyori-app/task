@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
 import ReviewFindingRow from '../ReviewFindingRow.vue';
+import { failEndpoints } from '@/test-setup/failing-endpoints';
 import type { ReviewFinding } from '@/lib/review-findings';
 import {
   OTHER_ID,
@@ -45,6 +46,10 @@ function buttonLabels(root: Element): string[] {
 }
 
 enableAutoUnmount(afterEach);
+// 指摘の本文の描画の口（POST /internal/render-description）は通信の失敗で答え、素の本文に倒す
+beforeEach(() => {
+  failEndpoints('/internal/render-description');
+});
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();

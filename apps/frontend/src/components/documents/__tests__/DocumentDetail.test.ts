@@ -191,10 +191,12 @@ function setCollab(patch: Partial<CollabSnapshot> = {}) {
 
 async function synced(patch: Partial<CollabSnapshot> = {}) {
   setCollab({ status: 'synced', ...patch });
-  // エディタは非同期のコンポーネント
-  await vi.waitFor(() => {
-    if (!document.querySelector('[data-document-editor]')) throw new Error('editor not mounted');
-  });
+  // エディタは非同期のコンポーネント（defineAsyncComponent）。読み込みの初回は 1 秒を越えうる
+  // （負荷の下では vi.waitFor の既定の 1 秒に収まらなかった）ので、時間で待たず、同じ module の
+  // 読み込みが済むのを待ってから描画を流す。エディタは mount で作られ、本文の要素を出す
+  await import('../DocumentEditor.vue');
+  await flushPromises();
+  expect(document.querySelector('[data-document-editor]')).not.toBeNull();
 }
 
 const editorOf = (wrapper: ReturnType<typeof mountDetail>) =>

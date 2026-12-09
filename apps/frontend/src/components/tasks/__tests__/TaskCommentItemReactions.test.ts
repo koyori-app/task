@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ref } from 'vue';
 
 import ReactionBar from '@/components/reactions/ReactionBar.vue';
@@ -10,6 +10,13 @@ import type { ReactionSummary } from '@/lib/reactions';
 
 import TaskCommentItem from '../TaskCommentItem.vue';
 import CommentEditorStub from './comment-editor-stub';
+import { failEndpoints } from '@/test-setup/failing-endpoints';
+
+// コメントの本文の描画の口（POST /internal/render-description）は通信の失敗で答え、素の本文に倒す
+beforeEach(() => {
+  failEndpoints('/internal/render-description');
+});
+afterEach(() => vi.unstubAllGlobals());
 
 const user = { id: 'u-1', name: '田中', avatar_url: null };
 const THUMBS: ReactionSummary = { emoji: '👍', count: 2, reacted: false, users: [user] };

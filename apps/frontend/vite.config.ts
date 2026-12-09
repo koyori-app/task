@@ -242,6 +242,8 @@ export default defineConfig(({ command }) => ({
           // storybook と e2e の上限は変えない。
           // 何が起きたら戻すか: 全単体試験を並べて撃っても、どの試験も 5 秒を十分下回るようになったら、既定に戻す。
           testTimeout: 15_000,
+          // 偽の fetch に登録していない通信を試験の失敗にする（TASK-690）
+          setupFiles: ['./src/test-setup/unregistered-fetch.ts'],
           include: [
             'src/**/*.{test,spec}.{ts,tsx}',
             'server/**/*.{test,spec}.{ts,tsx}',
