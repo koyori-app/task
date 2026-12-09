@@ -298,34 +298,33 @@ pub fn is_project_root_folder(folder: &entity::drive_folders::Model) -> bool {
 
 /// フォルダの子孫フォルダ ID を集める（自身は含まない）。
 ///
-/// 階層は通常浅い（3〜5 段）が、深さを前提にしない反復で辿る。移動時に配下の
-/// `project_id` を揃えるために使う。
+/// 移動時に配下の `project_id` を揃えるために使う。再帰 CTE の 1 文で辿る。段ごとに
+/// 問い合わせると、深い木では段の数だけ往復が増え、テナントの Drive のロックを握った
+/// 移動のトランザクションがその分長くなる。深さは前提にしない。
 pub async fn descendant_folder_ids<C: ConnectionTrait>(
     conn: &C,
     folder_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    let mut collected = Vec::new();
-    let mut frontier = vec![folder_id];
-
-    while !frontier.is_empty() {
-        let children: Vec<Uuid> = entity::drive_folders::Entity::find()
-            .filter(entity::drive_folders::Column::ParentId.is_in(frontier.clone()))
-            .all(conn)
-            .await?
-            .into_iter()
-            .map(|folder| folder.id)
-            .collect();
-
-        // 循環は validate_parent_folder が作らせないが、万一混ざっても止まるように
-        // 既知の ID は辿らない
-        frontier = children
-            .into_iter()
-            .filter(|id| !collected.contains(id) && *id != folder_id)
-            .collect();
-        collected.extend(frontier.iter().copied());
-    }
-
-    Ok(collected)
+    use sea_orm::{DbBackend, Statement};
+    // 循環は validate_parent_folder が作らせないが、万一混ざっても止まるように、
+    // UNION（UNION ALL でなく）で既に出た ID を捨てる。起点が循環に入っていても起点は返さない
+    let rows = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"WITH RECURSIVE descendants(id) AS (
+                SELECT id FROM drive_folders WHERE parent_id = $1
+                UNION
+                SELECT child.id
+                FROM drive_folders AS child
+                JOIN descendants ON child.parent_id = descendants.id
+            )
+            SELECT id FROM descendants WHERE id <> $1"#,
+            [folder_id.into()],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| Ok(row.try_get("", "id")?))
+        .collect()
 }
 
 /// フォルダとその配下（フォルダ・ファイル）の `project_id` を揃える。
