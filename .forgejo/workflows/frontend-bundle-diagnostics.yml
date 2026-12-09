@@ -100,8 +100,10 @@ jobs:
           test -s "$REPORT_DIR/frontend-bundle-diagnostics-report.md"
           cat "$REPORT_DIR/frontend-bundle-diagnostics-report.md" >> "$GITHUB_STEP_SUMMARY"
 
+      # コメントを書けなくても検証の合否は変えない（レポートは上の段がジョブの要約に残す）
       - name: Comment on pull request
         if: github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
         env:
           FORGEJO_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}

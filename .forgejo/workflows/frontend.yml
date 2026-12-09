@@ -24,6 +24,7 @@ on:
       - '.forgejo/workflows/frontend.yml'
       - '.forgejo/scripts/coverage-summary.mjs'
       - '.forgejo/scripts/pr-comment.mjs'
+      - '.forgejo/scripts/pr-comment.test.mjs'
   pull_request:
     paths:
       - 'apps/frontend/**'
@@ -34,6 +35,7 @@ on:
       - '.forgejo/workflows/frontend.yml'
       - '.forgejo/scripts/coverage-summary.mjs'
       - '.forgejo/scripts/pr-comment.mjs'
+      - '.forgejo/scripts/pr-comment.test.mjs'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -129,18 +131,26 @@ jobs:
         run: pnpm exec vp test --project unit --run --coverage
         working-directory: apps/frontend
 
-      - name: Comment coverage on pull request
-        if: >-
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          FORGEJO_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+      - name: Test the pull request comment script
+        run: node --test .forgejo/scripts/pr-comment.test.mjs
+
+      - name: Summarize coverage
+        if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
           node .forgejo/scripts/coverage-summary.mjs apps/frontend/coverage/coverage-summary.json > "$RUNNER_TEMP/coverage.md"
           cat "$RUNNER_TEMP/coverage.md" >> "$GITHUB_STEP_SUMMARY"
-          node .forgejo/scripts/pr-comment.mjs frontend-coverage "$RUNNER_TEMP/coverage.md"
+
+      # コメントを書けなくても検証の合否は変えない（要約は上の段がジョブに残す）
+      - name: Comment coverage on pull request
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          FORGEJO_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: node .forgejo/scripts/pr-comment.mjs frontend-coverage "$RUNNER_TEMP/coverage.md"
 
       - name: Build
         run: pnpm build

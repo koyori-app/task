@@ -86,8 +86,10 @@ jobs:
             fi
           } > "$RUNNER_TEMP/comment.md"
 
+      # コメントを書けなくても検証の合否は変えない
       - name: Comment on pull request
         if: github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
         env:
           FORGEJO_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -95,6 +97,7 @@ jobs:
 
       - name: Comment failure on pull request
         if: failure() && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
         env:
           FORGEJO_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
