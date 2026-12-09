@@ -6227,6 +6227,7 @@ dependencies = [
  "common",
  "entity",
  "flate2",
+ "futures",
  "hex",
  "payload",
  "reqwest",

@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use entity::tasks::TaskPriority;
+use futures::StreamExt;
 use payload::forge::{LinkTaskPullRequestRequest, TaskForgePullRequest, TaskForgeResponse};
 use payload::projects::ProjectResponse;
 use payload::statuses::ProjectStatusResponse;
@@ -949,6 +950,13 @@ async fn resolve_bulk_request(
     items: Vec<PreparedItem>,
 ) -> Result<BulkCreateTasksRequest> {
     let mut resolver = FieldResolver::new(api, project);
+    resolver
+        .prefetch_users(
+            items
+                .iter()
+                .flat_map(|item| item.fields.assignees.iter().map(String::as_str)),
+        )
+        .await;
     let mut statuses = None;
     let mut tasks = Vec::with_capacity(items.len());
     for item in items {
@@ -1080,8 +1088,13 @@ struct FieldResolver<'a> {
     sprints: Option<Vec<payload::sprints::SprintResponse>>,
     task_types: Option<Vec<payload::task_types::TaskTypeResponse>>,
     users: std::collections::HashMap<String, Uuid>,
+    /// `prefetch_users` で引けなかった名前の失敗。順番の走査がその位置で返す。
+    failed_users: std::collections::HashMap<String, CliError>,
     parents: std::collections::HashMap<String, Uuid>,
 }
+
+/// 担当者名の照会を同時に走らせる数の上限。
+const USER_LOOKUP_CONCURRENCY: usize = 8;
 
 impl<'a> FieldResolver<'a> {
     fn new(api: &'a ApiClient, project: &'a ProjectResponse) -> Self {
@@ -1093,6 +1106,7 @@ impl<'a> FieldResolver<'a> {
             sprints: None,
             task_types: None,
             users: Default::default(),
+            failed_users: Default::default(),
             parents: Default::default(),
         }
     }
@@ -1145,9 +1159,48 @@ impl<'a> FieldResolver<'a> {
         if let Some(id) = self.users.get(name) {
             return Ok(*id);
         }
+        if let Some(err) = self.failed_users.remove(name) {
+            return Err(err);
+        }
         let id = resolve_user_id(self.api, self.project.id, name).await?;
         self.users.insert(name.to_string(), id);
         Ok(id)
+    }
+
+    /// 異なる担当者名を、名前ごとの照会（`?username=`）で並行に引いて覚える。
+    ///
+    /// 一括作成は名前の数だけ照会を順番に待っていたので、まとめて待つ。照会の数と
+    /// 使う権限は変えない（候補の一覧は引かない）。UUID は照会しない。失敗は
+    /// ここでは返さず取っておき、`user` が要素の順に走る位置で返す。
+    async fn prefetch_users<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
+        let mut seen = std::collections::HashSet::new();
+        let pending: Vec<&str> = names
+            .into_iter()
+            .filter(|name| {
+                Uuid::parse_str(name).is_err()
+                    && !self.users.contains_key(*name)
+                    && seen.insert(*name)
+            })
+            .collect();
+        if pending.len() < 2 {
+            return;
+        }
+        let (api, project_id) = (self.api, self.project.id);
+        let results: Vec<(&str, Result<Uuid>)> = futures::stream::iter(pending)
+            .map(|name| async move { (name, resolve_user_id(api, project_id, name).await) })
+            .buffered(USER_LOOKUP_CONCURRENCY)
+            .collect()
+            .await;
+        for (name, result) in results {
+            match result {
+                Ok(id) => {
+                    self.users.insert(name.to_string(), id);
+                }
+                Err(err) => {
+                    self.failed_users.insert(name.to_string(), err);
+                }
+            }
+        }
     }
 
     async fn parent(&mut self, reference: &str) -> Result<Uuid> {
