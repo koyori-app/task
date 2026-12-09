@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, ref, watch } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import type { components } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
@@ -9,10 +9,14 @@ import {
   projectLabelsQueryOptions,
   projectTaskTypesQueryOptions,
 } from '@/lib/api-vue-query';
-import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
 import { Button, Dialog } from '@koyori-app/ui-vue';
 
 type CreatedTask = components['schemas']['TaskDetailResponse'];
+// 作成の手順（プロジェクトを選んで「次へ」）に進んだ時に初めて読む。ダイアログはエディター（CodeMirror）を
+// 連れてくるので、作成をしない訪問の初回の読み込みに入れない（TASK-625）
+const CreateTaskDialog = defineAsyncComponent(
+  () => import('@/components/tasks/CreateTaskDialog.vue'),
+);
 const props = defineProps<{
   open: boolean;
   tenantId: TenantUuid;

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent } from 'vue';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import type { TenantUuid } from '@/lib/api-ids';
@@ -40,6 +41,30 @@ const otherProject = {
   key: 'OTH',
   name: 'Other',
 };
+// 作成ダイアログは非同期の部品として読む。`true` の stub だと読み込みの包みの代役になって受けた props を
+// 見られないので、props を宣言した代役を置く（読み込みそのものは走らない）
+const CreateTaskDialogStub = defineComponent({
+  name: 'CreateTaskDialog',
+  props: [
+    'open',
+    'tenantId',
+    'projectId',
+    'projectKey',
+    'statuses',
+    'labels',
+    'labelsLoading',
+    'labelsError',
+    'taskTypes',
+    'taskTypesLoading',
+    'taskTypesError',
+    'members',
+    'membersLoading',
+    'membersError',
+    'initialAssigneeIds',
+  ],
+  emits: ['update:open', 'created', 'retry-labels', 'retry-task-types', 'retry-members'],
+  render: () => null,
+});
 function setup(
   response: (request: Request) => Response,
   extra: {
@@ -57,7 +82,7 @@ function setup(
     props: { open: true, tenantId, projects: [project], ...extra },
     global: {
       plugins: [[VueQueryPlugin, { queryClient: client }]],
-      stubs: { CreateTaskDialog: true },
+      stubs: { CreateTaskDialog: CreateTaskDialogStub },
     },
   });
 }
