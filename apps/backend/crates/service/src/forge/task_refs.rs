@@ -109,11 +109,15 @@ pub fn title_tail_refs(title: &str) -> Vec<TaskRef> {
     extract(inner)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTaskRef {
     pub task_id: Uuid,
     pub project_id: Uuid,
     pub closes: bool,
+    /// 解決した参照のプロジェクトのキーとタスクの番号（複数の本文の参照をまとめて解決した後、
+    /// どの本文の参照かへ割り戻すのに使う）
+    pub key: String,
+    pub seq_id: i32,
 }
 
 /// 参照をテナント内のタスクへ解決する。キーやタスクが見つからない参照は黙って捨てる。
@@ -149,6 +153,8 @@ pub async fn resolve<C: ConnectionTrait>(
                 task_id: task.id,
                 project_id: project.id,
                 closes,
+                key: project.key.clone(),
+                seq_id: task.seq_id,
             });
         }
     }
