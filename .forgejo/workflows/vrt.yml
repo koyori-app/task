@@ -12,7 +12,7 @@
 #     トークンは vrt-actions 側でログに出さない実装になっている。
 #
 # Forgejo 版（.github/workflows/vrt.yml を移したもの）。GitHub 側との違い:
-#   - runs-on: docker、各 action は GitHub の URL で指す
+#   - runs-on: docker、各 action は GitHub の URL で指す。vrt の CLI のため node:24-trixie の中で走らせる
 #   - VRT_TOKEN は Forgejo のリポジトリの secret に登録しておく
 #   - VRT 側が貼るコミットのステータスと PR のコメントは VRT の GitHub 連携によるもので、
 #     Forgejo へは貼られない（撮影と比較の結果はこのジョブの終了コードと要約で見る）
@@ -42,6 +42,10 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: docker
     timeout-minutes: 30
+    # vrt の CLI は glibc 2.39 以上を要る。runner の既定のイメージ（bookworm）は 2.36 なので、
+    # 新しい glibc のイメージで走らせる
+    container:
+      image: node@sha256:7d914ef53d195fe50cf52f47cf5c3db456b81979a83ebee005f89c88ec2a63e6 # 24-trixie
 
     steps:
       # task リポジトリを checkout。
