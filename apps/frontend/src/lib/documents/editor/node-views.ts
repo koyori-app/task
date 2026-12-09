@@ -16,7 +16,7 @@ import { KFM_MEDIA_TAG } from '@/lib/rehype-kfm-drive-url/_tag';
 import { KFM_EMBED_TAG } from '@/lib/remark-kfm-embed/_tag';
 import { parseEmbed } from '@/lib/remark-kfm-embed/_parse';
 import { KFM_MERMAID_TAG } from '@/lib/remark-kfm-mermaid/_tag';
-import { parseGithubPermalink } from '@/lib/remark-kfm-permalink/_parse';
+import { parsePermalink } from '@/lib/remark-kfm-permalink/_parse';
 import { KFM_PERMALINK_TAG } from '@/lib/remark-kfm-permalink/_tag';
 import { MarkdownClipboard, TableSelectAll } from './clipboard';
 import { deleteIndent, indent, newlineAndIndent, outdent } from './code-indent';
@@ -367,13 +367,13 @@ const MediaImage = Image.extend({
 
 const permalinkKey = new PluginKey<DecorationSet>('permalinkPreview');
 
-/** 段落がリンク 1 つだけ（文字が URL そのもの）で GitHub のパーマリンクなら、その URL */
+/** 段落がリンク 1 つだけ（文字が URL そのもの）で GitHub・Forgejo のパーマリンクなら、その URL */
 function permalinkOf(paragraph: PMNode): string | null {
   if (paragraph.childCount !== 1) return null;
   const text = paragraph.firstChild!;
   const link = text.marks.find((mark) => mark.type.name === 'link');
   if (!text.isText || !link || link.attrs.href !== text.text) return null;
-  return parseGithubPermalink(text.text!) ? text.text! : null;
+  return parsePermalink(text.text!) ? text.text! : null;
 }
 
 function permalinkDecorations(doc: PMNode): DecorationSet {

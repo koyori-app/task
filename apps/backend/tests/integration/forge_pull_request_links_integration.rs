@@ -707,6 +707,7 @@ async fn a_sha_256_pull_request_head_is_stored_whole() {
         91,
         snapshot,
         false,
+        None,
         || async { Err(anyhow::anyhow!("取り直さない")) },
     )
     .await

@@ -120,7 +120,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// GitHub の Contents API と同じく、base64 を 60 桁ごとに改行して返す。
-fn file_body(bytes: &[u8]) -> serde_json::Value {
+pub(crate) fn file_body(bytes: &[u8]) -> serde_json::Value {
     let encoded = base64_encode(bytes);
     let wrapped: String = encoded
         .as_bytes()
@@ -135,7 +135,7 @@ fn file_body(bytes: &[u8]) -> serde_json::Value {
     })
 }
 
-fn file_text() -> String {
+pub(crate) fn file_text() -> String {
     (1..=FILE_LINES).map(|n| format!("line {n}\n")).collect()
 }
 

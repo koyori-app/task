@@ -75,12 +75,18 @@ pub async fn apply_push<C: ConnectionTrait>(
         }
 
         // コミットの作者はメール由来で偽装できるので、ここで得た利用者は表示にだけ使う
+        // 一回の push は一つの連携先（repo の host と host_url が同じ）なので、照合の結果は
+        // ログイン名だけで決まる。使い回しの鍵はログイン名でよい
         let author = match authors.get(&commit.author_handle) {
             Some(author) => *author,
             None => {
-                let author =
-                    super::identity::user_id_for_login(db, &repo.host, &commit.author_handle)
-                        .await?;
+                let author = super::identity::user_id_for_login(
+                    db,
+                    &repo.host,
+                    &repo.host_url,
+                    &commit.author_handle,
+                )
+                .await?;
                 authors.insert(commit.author_handle.clone(), author);
                 author
             }

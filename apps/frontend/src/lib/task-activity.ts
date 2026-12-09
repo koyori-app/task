@@ -35,10 +35,12 @@ export function activityText(item: ActivityItem): string {
       const owner = str('repo_owner');
       const repo = str('repo_name');
       const number = payload.issue_number;
+      // `host` の無い履歴は GitHub（Forgejo の同期だけが `host` を積む）
+      const host = str('host') === 'forgejo' ? 'Forgejo' : 'GitHub';
       const source =
         owner && repo && typeof number === 'number' && Number.isInteger(number) && number > 0
-          ? `GitHub Issue（${owner}/${repo}#${number}）`
-          : 'GitHub Issue';
+          ? `${host} Issue（${owner}/${repo}#${number}）`
+          : `${host} Issue`;
       return item.event_type === 'github_issue_imported'
         ? `${source}からタスクを作成しました`
         : `${source}からタスクを同期しました`;

@@ -5,7 +5,8 @@
  * この要素が backend から抜粋を取り、リンクをコードの抜粋に差し替える。サーバがコードを
  * HTML に入れない理由は index.ts のコメントを正とする (描画結果は全利用者で共有される)。
  *
- * - 抜粋: `GET /api/v1/github/snippet`。見せてよい相手かは backend が決める。
+ * - 抜粋: GitHub は `GET /api/v1/github/snippet`、Forgejo は `GET /api/v1/forgejo/snippet`
+ *   (`host_url` つき)。見せてよい相手と、取りに行ってよいインスタンスかは backend が決める。
  * - 着色: 抜粋をコードフェンスに包んで既存の `POST /internal/render-description` に送り、
  *   返った HTML (サーバで sanitize 済み。v-html と同じ信頼) の `<kfm-code>` を使う。着色を
  *   client に持つと +417.5 KB になる (_client-registry のコメント)。着色に失敗したら、
@@ -26,8 +27,8 @@
  * - 取れない: `data-kfm-permalink="unavailable"` が立ち、リンクが残る
  * - 属性なし: 未処理 (取得中 or JS 無効)
  */
-import { buildSnippetFence, languageFlagForPath, parseGithubPermalink } from './_parse';
-import type { GithubPermalink } from './_parse';
+import { buildSnippetFence, languageFlagForPath, parsePermalink } from './_parse';
+import type { PermalinkTarget } from './_parse';
 import { KFM_PERMALINK_TAG } from './_tag';
 
 type KfmPermalinkState = 'rendered' | 'unavailable';
@@ -59,13 +60,14 @@ type CacheEntry = {
 /** 同じ抜粋の取得を 1 回にまとめる (同じリンクが本文とコメントに並ぶことがある) */
 const snippetCache = new Map<string, CacheEntry>();
 
-function cacheKey(target: GithubPermalink): string {
+function cacheKey(target: PermalinkTarget): string {
   const repo = `${target.owner}/${target.repo}`.toLowerCase();
-  return `${repo}@${target.sha}:${target.path}#${target.start}-${target.end}`;
+  return `${target.hostUrl} ${repo}@${target.sha}:${target.path}#${target.start}-${target.end}`;
 }
 
-async function fetchSnippet(target: GithubPermalink): Promise<LoadedSnippet> {
+async function fetchSnippet(target: PermalinkTarget): Promise<LoadedSnippet> {
   const query = new URLSearchParams({
+    ...(target.host === 'forgejo' ? { host_url: target.hostUrl } : {}),
     owner: target.owner,
     repo: target.repo,
     sha: target.sha,
@@ -74,7 +76,7 @@ async function fetchSnippet(target: GithubPermalink): Promise<LoadedSnippet> {
     end: String(target.end),
   });
   // HTTP キャッシュを使わせない (応答は利用者で変わる。backend の no-store と二重にする)
-  const response = await fetch(`/api/v1/github/snippet?${query.toString()}`, {
+  const response = await fetch(`/api/v1/${target.host}/snippet?${query.toString()}`, {
     cache: 'no-store',
   });
   if (response.status !== 200) throw new Error(`snippet responded ${response.status}`);
@@ -125,7 +127,7 @@ async function highlight(
   }
 }
 
-function loadSnippet(target: GithubPermalink): Promise<LoadedSnippet> {
+function loadSnippet(target: PermalinkTarget): Promise<LoadedSnippet> {
   const key = cacheKey(target);
   // 壁時計で測る。performance.now() は端末のスリープの間に進まない環境があり
   // (macOS / Linux の Chromium)、開いたままのタブで期限がスリープの分だけ延びる。
@@ -179,7 +181,7 @@ function extractHighlightedCode(html: string, lineCount: number): HTMLElement | 
   return code.querySelectorAll(':scope > .pl-line').length === lineCount ? wrapper : null;
 }
 
-function rangeLabel(target: GithubPermalink, snippet: LoadedSnippet): string {
+function rangeLabel(target: PermalinkTarget, snippet: LoadedSnippet): string {
   // 打ち切ったときは求めた範囲を見せ、出した行数を添える。そうでなければ実際の範囲
   // (ファイルの行数で丸めた結果) を見せる
   const end = snippet.truncated ? target.end : snippet.endLine;
@@ -213,7 +215,7 @@ export function createKfmPermalinkElement(): CustomElementConstructor {
       const link = this.querySelector<HTMLAnchorElement>(':scope > a[href]');
       const href = link?.getAttribute('href');
       // サーバと同じ規則で読む。読めなければ何もしない (リンクのまま)
-      const target = link && href ? parseGithubPermalink(href) : null;
+      const target = link && href ? parsePermalink(href) : null;
       if (link === null || target === null) return;
 
       let snippet: LoadedSnippet;

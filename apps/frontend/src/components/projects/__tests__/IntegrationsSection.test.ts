@@ -4,6 +4,7 @@ import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import IntegrationsSection from '../IntegrationsSection.vue';
 import {
   forgetAuthorizeToken,
+  forgetForgejoSelectToken,
   forgetSelectToken,
   keepSelectToken,
   stashSelectTokenFromUrl,
@@ -60,6 +61,20 @@ type MockState = {
   authorizedSelectStatus?: number;
   /** 上の失敗の本文の message（省略時は 'error'） */
   authorizedSelectMessage?: string;
+  /** Forgejo の連携。省略時は GET /forgejo/integration が 404（Forgejo を設定していない環境） */
+  forgejo?: ForgejoMock;
+};
+
+type ForgejoMock = {
+  connected: boolean;
+  instances?: string[];
+  canManage?: boolean;
+  /** POST /forgejo/connect の失敗（status と本文の message） */
+  connectError?: { status: number; message: string };
+  /** POST /forgejo/import の状態コード（省略時は 202） */
+  importStatus?: number;
+  /** 連携先の instance（省略時は FORGEJO_URL） */
+  hostUrl?: string;
 };
 
 const AUTHORIZE_URL = 'https://github.com/login/oauth/authorize?client_id=Iv1.test&state=abc';
@@ -71,6 +86,9 @@ const AUTHORIZED_CANDIDATE = {
 const AUTHORIZED_SELECT_TOKEN = 'authorized-select-token-1';
 const AUTHORIZE_BUTTON = 'インストール済みのアカウント・組織を GitHub で確認';
 const AUTHORIZE_EXPIRED = '確認の有効期限が切れました';
+
+const FORGEJO_URL = 'https://example.org/git';
+const FORGEJO_AUTHORIZE_URL = `${FORGEJO_URL}/login/oauth/authorize?client_id=c&state=s`;
 
 const DEFAULT_REPOSITORIES = [
   { owner: 'koyori-app', name: 'koyori' },
@@ -182,6 +200,40 @@ function stubFetch(state: MockState) {
       state.connected = false;
       return new Response(null, { status: 204 });
     }
+    const forgejo = state.forgejo;
+    if (forgejo && method === 'GET' && pathname.endsWith('/forgejo/integration')) {
+      return jsonResponse({
+        connected: forgejo.connected,
+        host_url: forgejo.connected ? (forgejo.hostUrl ?? FORGEJO_URL) : null,
+        repo_owner: forgejo.connected ? 'org' : null,
+        repo_name: forgejo.connected ? 'app' : null,
+        connected_at: forgejo.connected ? '2026-12-01T00:00:00Z' : null,
+        can_manage: forgejo.canManage ?? true,
+        instances: forgejo.instances ?? [FORGEJO_URL],
+      });
+    }
+    if (forgejo && method === 'GET' && pathname.endsWith('/forgejo/authorize')) {
+      return jsonResponse({ url: FORGEJO_AUTHORIZE_URL });
+    }
+    if (forgejo && method === 'GET' && pathname.endsWith('/forgejo/repositories')) {
+      return jsonResponse({ repositories: [{ owner: 'org', name: 'app' }] });
+    }
+    if (forgejo && method === 'POST' && pathname.endsWith('/forgejo/connect')) {
+      if (forgejo.connectError)
+        return jsonResponse({ message: forgejo.connectError.message }, forgejo.connectError.status);
+      forgejo.connected = true;
+      return new Response(null, { status: 204 });
+    }
+    if (forgejo && method === 'POST' && pathname.endsWith('/forgejo/import')) {
+      const status = forgejo.importStatus ?? 202;
+      return status === 202
+        ? new Response(null, { status })
+        : jsonResponse({ message: 'error' }, status);
+    }
+    if (forgejo && method === 'DELETE' && pathname.endsWith('/forgejo/integration')) {
+      forgejo.connected = false;
+      return new Response(null, { status: 204 });
+    }
     return jsonResponse({ message: 'not-found' }, 404);
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -282,6 +334,7 @@ afterEach(() => {
   window.sessionStorage.clear();
   forgetSelectToken(PROJECT_UUID);
   forgetAuthorizeToken(PROJECT_UUID);
+  forgetForgejoSelectToken(PROJECT_UUID);
 });
 
 describe('IntegrationsSection', () => {
@@ -1672,5 +1725,188 @@ describe('IntegrationsSection', () => {
       expect(document.body.textContent).toContain(message);
       expect(window.location.search).not.toContain('github_error');
     });
+  });
+});
+
+describe('Forgejo の連携カード', () => {
+  /** Forgejo のカードの中のボタン（GitHub のカードにも同じラベルがある） */
+  function forgejoButton(label: string) {
+    const card = [...document.body.querySelectorAll('p')]
+      .find((p) => p.textContent?.trim() === 'Forgejo')
+      ?.closest('.rounded-\\[10px\\]');
+    return [...(card?.querySelectorAll('button') ?? [])].find(
+      (b) => b.textContent?.trim() === label,
+    );
+  }
+
+  it('Forgejo を設定していない環境（404）ではカードを出さない', async () => {
+    stubFetch({ connected: false });
+    mountSection();
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('GitHub');
+    expect(document.body.textContent).not.toContain('Forgejo');
+    expect(document.body.textContent).not.toContain('連携状態を取得できませんでした');
+  });
+
+  it.each([
+    { status: 404, githubError: false },
+    { status: 500, githubError: true },
+  ])('GitHub の取得が $status でも Forgejo のカードを出す', async ({ status, githubError }) => {
+    stubFetch({ connected: false, integrationStatus: status, forgejo: { connected: false } });
+    mountSection();
+    await flushPromises();
+
+    expect(forgejoButton('連携する')).toBeTruthy();
+    // GitHub App を設定していない環境（404）は GitHub の欄ごと出さない
+    expect(document.body.textContent?.includes('連携状態を取得できませんでした')).toBe(githubError);
+  });
+
+  it('「連携する」でインスタンスを渡して Forgejo の認可画面へ進む', async () => {
+    const fetchMock = stubFetch({ connected: false, forgejo: { connected: false } });
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    mountSection();
+    await flushPromises();
+
+    forgejoButton('連携する')!.click();
+    await flushPromises();
+
+    const [call] = requestsTo(fetchMock, '/forgejo/authorize');
+    expect(new URL(call!.url, 'http://localhost').searchParams.get('instance_url')).toBe(
+      FORGEJO_URL,
+    );
+    expect(assignSpy).toHaveBeenCalledWith(FORGEJO_AUTHORIZE_URL);
+  });
+
+  it('callback から戻ったら選択トークンでリポジトリを選び、ヘッダーで送って連携する', async () => {
+    const forgejo: ForgejoMock = { connected: false };
+    const fetchMock = stubFetch({ connected: false, forgejo });
+    window.history.replaceState({}, '', '/settings#forgejo_select=fj-token');
+    stashSelectTokenFromUrl();
+    mountSection();
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('org/app');
+    const [list] = requestsTo(fetchMock, '/forgejo/repositories');
+    expect(list!.headers.get('X-Forgejo-Select-Token')).toBe('fj-token');
+    expect(list!.url).not.toContain('fj-token');
+
+    clickSelectButton(0);
+    await flushPromises();
+
+    const [connect] = requestsTo(fetchMock, '/forgejo/connect');
+    expect(await connect!.json()).toEqual({
+      select_token: 'fj-token',
+      repo_owner: 'org',
+      repo_name: 'app',
+    });
+    expect(document.body.textContent).toContain(`${FORGEJO_URL}/org/app を連携中`);
+  });
+
+  it('Bot が書き込めないリポジトリは案内を出し、選び直せる', async () => {
+    stubFetch({
+      connected: false,
+      forgejo: {
+        connected: false,
+        connectError: { status: 409, message: 'forgejo-bot-access-missing' },
+      },
+    });
+    window.history.replaceState({}, '', '/settings#forgejo_select=fj-token');
+    stashSelectTokenFromUrl();
+    mountSection();
+    await flushPromises();
+
+    clickSelectButton(0);
+    await flushPromises();
+
+    expect(document.body.textContent).toContain(
+      'Bot アカウントをこのリポジトリに書き込み権限で招いてから',
+    );
+    // トークンは捨てず、一覧はそのまま
+    expect(document.body.textContent).toContain('org/app');
+  });
+
+  it('片方と連携中なら、もう片方の「連携する」を押せず理由を出す', async () => {
+    stubFetch({ connected: true, forgejo: { connected: false } });
+    mountSection();
+    await flushPromises();
+
+    expect(forgejoButton('連携する')!.disabled).toBe(true);
+    expect(document.body.textContent).toContain(
+      'GitHub と連携中です。Forgejo に切り替えるには、先に GitHub の連携を解除してください。',
+    );
+  });
+
+  it('Forgejo と連携中なら GitHub の「連携する」を押せない', async () => {
+    stubFetch({ connected: false, forgejo: { connected: true } });
+    mountSection();
+    await flushPromises();
+
+    const github = [...document.body.querySelectorAll('button')].filter(
+      (b) => b.textContent?.trim() === '連携する',
+    );
+    expect(github).toHaveLength(1);
+    expect(github[0]!.disabled).toBe(true);
+    expect(document.body.textContent).toContain('Forgejo と連携中です');
+  });
+
+  it('連携中なら「Issue を取り込む」で POST /forgejo/import を呼び、開始を伝えてしばらく塞ぐ', async () => {
+    const fetchMock = stubFetch({ connected: false, forgejo: { connected: true } });
+    mountSection();
+    await flushPromises();
+
+    forgejoButton('Issue を取り込む')!.click();
+    await flushPromises();
+
+    expect(requestsTo(fetchMock, '/forgejo/import').map((r) => r.method)).toEqual(['POST']);
+    expect(requestsTo(fetchMock, '/github/import')).toHaveLength(0);
+    expect(document.body.textContent).toContain('Issue の取り込みを開始しました');
+    expect(forgejoButton('取り込み中…')!.disabled).toBe(true);
+  });
+
+  it('同じ owner/name の別の instance へ繋ぎ直されたら、取り込みの表示と待ちを捨てる', async () => {
+    const forgejo: ForgejoMock = { connected: true };
+    stubFetch({ connected: false, forgejo });
+    const { queryClient } = mountSection();
+    await flushPromises();
+
+    forgejoButton('Issue を取り込む')!.click();
+    await flushPromises();
+    expect(document.body.textContent).toContain('Issue の取り込みを開始しました');
+
+    forgejo.hostUrl = 'https://other.example.org';
+    await queryClient.refetchQueries();
+    await flushPromises();
+
+    expect(document.body.textContent).not.toContain('Issue の取り込みを開始しました');
+    expect(forgejoButton('Issue を取り込む')!.disabled).toBe(false);
+  });
+
+  it('取り込みが実行中（409）ならその旨を出す', async () => {
+    stubFetch({ connected: false, forgejo: { connected: true, importStatus: 409 } });
+    mountSection();
+    await flushPromises();
+
+    forgejoButton('Issue を取り込む')!.click();
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('Issue の取り込みは既に実行中です');
+    expect(forgejoButton('Issue を取り込む')!.disabled).toBe(false);
+  });
+
+  it('解除のダイアログで Webhook が残りうることを伝え、解除する', async () => {
+    const forgejo: ForgejoMock = { connected: true };
+    const fetchMock = stubFetch({ connected: false, forgejo });
+    mountSection();
+    await flushPromises();
+
+    forgejoButton('連携を解除')!.click();
+    await flushPromises();
+    expect(openDialog()?.textContent).toContain('Forgejo 側に Webhook が残ることがあります');
+
+    clickBodyButton('解除する');
+    await flushPromises();
+    expect(requestsTo(fetchMock, '/forgejo/integration').map((r) => r.method)).toContain('DELETE');
+    expect(forgejoButton('連携する')).toBeTruthy();
   });
 });

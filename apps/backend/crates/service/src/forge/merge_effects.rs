@@ -31,12 +31,15 @@ pub const MERGE_EFFECTS_ACKNOWLEDGED_EVENT: &str = "forge_merge_effects_acknowle
 ///
 /// 完了対象は現在のリンク表ではなく、イベントのタイトル・本文・head ブランチ（マージ時点の内容）と、
 /// マージ前に作られて今も残る `manual` 行から決める。共通処理が古いイベントとして読み飛ばした場合も行う。
+///
+/// `generation` は接続の世代（`integration::hold_generation`）。その連携行がもう無ければ何もせず `None`。
 pub async fn apply_merge_effects(
     db: &DatabaseConnection,
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
     event: &PullRequestSnapshot,
+    generation: Option<Uuid>,
 ) -> Result<Option<Vec<Uuid>>, anyhow::Error> {
     let Some(project) = projects::Entity::find_by_id(project_id).one(db).await? else {
         return Ok(None);
@@ -56,6 +59,9 @@ pub async fn apply_merge_effects(
     else {
         return Ok(None);
     };
+    if !super::integration::hold_generation(&txn, generation).await? {
+        return Ok(None);
+    }
     // 並行ジョブの片方はロック待ちの後でここに来る。行ロック後に読み直した値で判定する
     if pull_request.merge_effects_processed_at.is_some() {
         return Ok(None);

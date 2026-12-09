@@ -171,19 +171,33 @@ fn unconfirmed_connections(state: &AppState, email_verified: bool) -> Condition 
     if !email_verified {
         return Condition::all();
     }
-    let allowed: Vec<String> = state
-        .oauth_settings
-        .gitlab_selfhosted_instances
-        .iter()
-        .map(|instance| instance.url.clone())
-        .collect();
-    Condition::all()
-        .add(oauth_connections::Column::Provider.eq("gitlab_selfhosted"))
-        .add(
-            Condition::any()
-                .add(oauth_connections::Column::InstanceUrl.is_null())
-                .add(oauth_connections::Column::InstanceUrl.is_not_in(allowed)),
-        )
+    let settings = &state.oauth_settings;
+    let outside = |provider: &str, allowed: Vec<String>| {
+        Condition::all()
+            .add(oauth_connections::Column::Provider.eq(provider))
+            .add(
+                Condition::any()
+                    .add(oauth_connections::Column::InstanceUrl.is_null())
+                    .add(oauth_connections::Column::InstanceUrl.is_not_in(allowed)),
+            )
+    };
+    Condition::any()
+        .add(outside(
+            "gitlab_selfhosted",
+            settings
+                .gitlab_selfhosted_instances
+                .iter()
+                .map(|instance| instance.url.clone())
+                .collect(),
+        ))
+        .add(outside(
+            "forgejo",
+            settings
+                .forgejo_instances
+                .iter()
+                .map(|instance| instance.url.clone())
+                .collect(),
+        ))
 }
 
 #[utoipa::path(

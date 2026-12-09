@@ -381,12 +381,15 @@ pub async fn review_participants<C: ConnectionTrait>(
 
     // PR の作者はホストの API 由来なので通知の根拠にしてよい（`forge::identity` の doc）。
     // 要約ジョブが後から埋めるので、R1 の起票時点ではまだ空のことがある
-    // shortcut: GitHub と未連携のラウンドだけ GitHub の login として解決する（今までどおり）。
-    // Forgejo は identity が host_url を見るようになってから（T3）
-    if (repo.host.is_empty() || repo.host == integration::GITHUB_HOST)
-        && let Some(login) = rounds.iter().find_map(|round| round.pr_author.as_deref())
+    // 未連携のラウンドは今までどおり GitHub の login として解決する
+    let (host, host_url) = if repo.host.is_empty() {
+        (integration::GITHUB_HOST, integration::GITHUB_HOST_URL)
+    } else {
+        (repo.host.as_str(), repo.host_url.as_str())
+    };
+    if let Some(login) = rounds.iter().find_map(|round| round.pr_author.as_deref())
         && let Some(user_id) =
-            crate::forge::identity::user_id_for_login(db, "github", login).await?
+            crate::forge::identity::user_id_for_login(db, host, host_url, login).await?
     {
         ids.insert(user_id);
     }

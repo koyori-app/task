@@ -3,16 +3,17 @@ import type { ReviewedPullRequest } from '@/lib/review-findings';
 import {
   DEFAULT_PR_STATE_FILTER,
   filterPullRequests,
-  hasGithubConnection,
+  hasForgeConnection,
   initialPrStateFilter,
   isMyPullRequest,
   noMatchMessage,
   pageCount,
+  prAuthorHost,
   pullRequestAuthors,
   pullRequestCounts,
   reviewedAgo,
   sortPullRequests,
-  viewerGithubLogin,
+  viewerForgeLogin,
   type PrListFilters,
 } from '@/lib/review-pr-list';
 
@@ -94,7 +95,7 @@ describe('review PR list', () => {
 
   it('連携一覧からクラウド版 GitHub のユーザー名だけを拾う', () => {
     expect(
-      viewerGithubLogin([
+      viewerForgeLogin([
         { provider: 'gitlab', provider_login: 'gl', connected_at: '', sign_in: true },
         {
           provider: 'github',
@@ -106,15 +107,15 @@ describe('review PR list', () => {
         { provider: 'github', provider_login: 'mio', connected_at: '', sign_in: true },
       ]),
     ).toBe('mio');
-    expect(viewerGithubLogin([{ provider: 'github', connected_at: '', sign_in: true }])).toBeNull();
+    expect(viewerForgeLogin([{ provider: 'github', connected_at: '', sign_in: true }])).toBeNull();
   });
 
   it('ユーザー名が分からない GitHub 連携も、連携ありとして見分ける', () => {
-    expect(hasGithubConnection([{ provider: 'github', connected_at: '', sign_in: true }])).toBe(
+    expect(hasForgeConnection([{ provider: 'github', connected_at: '', sign_in: true }])).toBe(
       true,
     );
     expect(
-      hasGithubConnection([
+      hasForgeConnection([
         {
           provider: 'github',
           instance_url: 'https://ghe.example',
@@ -124,6 +125,42 @@ describe('review PR list', () => {
         { provider: 'gitlab', provider_login: 'gl', connected_at: '', sign_in: true },
       ]),
     ).toBe(false);
+  });
+
+  it('Forgejo 連携のプロジェクトでは、同じインスタンスの Forgejo のユーザー名で見分ける', () => {
+    const forgejo = prAuthorHost([
+      { ...list[0], host_url: null },
+      { ...list[1], host_url: 'https://code.example.org/git' },
+    ]);
+    expect(forgejo).toEqual({
+      label: 'Forgejo',
+      provider: 'forgejo',
+      instanceUrl: 'https://code.example.org/git',
+    });
+    const connections = [
+      { provider: 'github', provider_login: 'mio', connected_at: '', sign_in: true },
+      {
+        provider: 'forgejo',
+        provider_login: 'other',
+        instance_url: 'https://other.example.org',
+        connected_at: '',
+        sign_in: true,
+      },
+      {
+        provider: 'forgejo',
+        provider_login: 'hana',
+        instance_url: 'https://code.example.org/git/',
+        connected_at: '',
+        sign_in: true,
+      },
+    ];
+    expect(viewerForgeLogin(connections, forgejo)).toBe('hana');
+    expect(viewerForgeLogin(connections.slice(0, 2), forgejo)).toBeNull();
+    expect(hasForgeConnection(connections.slice(0, 2), forgejo)).toBe(false);
+    // 連携が無い・GitHub の一覧は従来どおり GitHub
+    expect(prAuthorHost([{ ...list[0], host_url: 'https://github.com' }]).provider).toBe('github');
+    expect(prAuthorHost([]).provider).toBe('github');
+    expect(viewerForgeLogin(connections, prAuthorHost([]))).toBe('mio');
   });
 
   it('自分の PR は大文字小文字を区別せずに見分ける', () => {

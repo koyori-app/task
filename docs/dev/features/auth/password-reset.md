@@ -2,7 +2,7 @@
 title: パスワードのリセットと変更
 description: 忘れたパスワードのリセットとログイン中のパスワード変更
 status: implemented
-updated: 2026-11-04
+updated: 2026-12-07
 sidebar:
   order: 4
 ---
@@ -61,7 +61,7 @@ sequenceDiagram
 リセットのメールを受けた者を、この利用者の持ち主とみなす。次の OAuth の連携は同じトランザクションで外す。外した連携は、ログインした後に結び直せる。
 
 - `email_verified = false` の利用者の連携はすべて外す
-- `email_verified = true` の利用者でも、許可の一覧（`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS`）に無い instance の `gitlab_selfhosted` の連携は外す
+- `email_verified = true` の利用者でも、許可の一覧（`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS`）に無い instance の `gitlab_selfhosted` の連携と、許可の一覧（`OAUTH_FORGEJO_INSTANCE_URLS`）に無い instance の `forgejo` の連携は外す
 
 ### ログイン中の変更
 
