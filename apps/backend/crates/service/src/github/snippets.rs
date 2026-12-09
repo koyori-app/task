@@ -25,10 +25,10 @@ use std::time::Duration;
 
 use base64::Engine;
 use reqwest::{Client, Method, StatusCode};
-use sea_orm::sea_query::{Expr, ExprTrait, Func, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, DbErr, QueryFilter, QueryOrder, QuerySelect,
-    prelude::Uuid,
+    Select, prelude::Uuid,
 };
 use serde::{Deserialize, Serialize};
 
@@ -108,7 +108,7 @@ pub enum SnippetOutcome {
 /// その要求の一時的な失敗（短く覚える）。
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Cached {
+pub(crate) enum Cached {
     Found(GithubSnippetResponse),
     NotFound,
     NotDisplayable,
@@ -150,7 +150,7 @@ fn valid_owner(owner: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
-fn valid_repo(repo: &str) -> bool {
+pub(crate) fn valid_repo(repo: &str) -> bool {
     !repo.is_empty()
         && repo.len() <= MAX_REPO_LEN
         && repo != "."
@@ -173,26 +173,47 @@ fn valid_path(path: &str) -> bool {
 
 /// クエリを検査する。規則は frontend の `parseGithubPermalink` と同じ。
 pub fn parse_request(query: &GithubSnippetQuery) -> Option<SnippetRequest> {
-    if !valid_owner(&query.owner) || !valid_repo(&query.repo) || !valid_path(&query.path) {
+    if !valid_owner(&query.owner) {
+        return None;
+    }
+    checked_request(
+        &query.owner,
+        &query.repo,
+        &query.sha,
+        &query.path,
+        query.start,
+        query.end,
+    )
+}
+
+/// owner 以外（owner の字種はホストで違う）を検査して要求にする。
+pub(crate) fn checked_request(
+    owner: &str,
+    repo: &str,
+    sha: &str,
+    path: &str,
+    start: u32,
+    end: Option<u32>,
+) -> Option<SnippetRequest> {
+    if !valid_repo(repo) || !valid_path(path) {
         return None;
     }
     // GitHub の repo は SHA-1 だけを持つので、64 桁（SHA-256）の SHA は GitHub の
     // パーマリンクではない。抜粋を取りに行かず、展開しない側に倒す
-    if query.sha.len() != common::validation::SHA1_HEX_LEN
-        || !query.sha.bytes().all(|b| b.is_ascii_hexdigit())
+    if sha.len() != common::validation::SHA1_HEX_LEN || !sha.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return None;
     }
-    let end = query.end.unwrap_or(query.start);
-    if query.start < 1 || end < query.start {
+    let end = end.unwrap_or(start);
+    if start < 1 || end < start {
         return None;
     }
     Some(SnippetRequest {
-        owner: query.owner.clone(),
-        repo: query.repo.clone(),
-        sha: query.sha.to_ascii_lowercase(),
-        path: query.path.clone(),
-        start: query.start,
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+        sha: sha.to_ascii_lowercase(),
+        path: path.to_string(),
+        start,
         end,
     })
 }
@@ -210,6 +231,26 @@ pub async fn find_integrations(
     owner: &str,
     repo: &str,
 ) -> Result<Vec<(GithubIntegration, Uuid)>, DbErr> {
+    let query = integration::by_repo_ci(
+        integration::GITHUB_HOST,
+        integration::GITHUB_HOST_URL,
+        owner,
+        repo,
+    );
+    find_candidates(db, user_id, query)
+        .await?
+        .into_iter()
+        .map(|(row, tenant_id)| Ok((integration::into_github(row)?, tenant_id)))
+        .collect()
+}
+
+/// `query`（[`integration::by_repo_ci`]）の連携行を、`user_id` に関わりのあるプロジェクトに
+/// 絞って古い順に [`MAX_CANDIDATES`] 件まで、テナントの ID と一緒に返す。
+pub(crate) async fn find_candidates(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    query: Select<forge_integrations::Entity>,
+) -> Result<Vec<(forge_integrations::Model, Uuid)>, DbErr> {
     let owned_tenants = Query::select()
         .column(tenants::Column::Id)
         .from(tenants::Entity)
@@ -225,7 +266,7 @@ pub async fn find_integrations(
         .from(project_members::Entity)
         .and_where(project_members::Column::UserId.eq(user_id))
         .to_owned();
-    let rows = integration::github()
+    let rows = query
         .find_also_related(projects::Entity)
         .filter(
             Condition::any()
@@ -245,29 +286,15 @@ pub async fn find_integrations(
                     .in_subquery(member_projects),
                 ),
         )
-        .filter(
-            Expr::expr(Func::lower(Expr::col((
-                forge_integrations::Entity,
-                forge_integrations::Column::RepoOwner,
-            ))))
-            .eq(owner.to_lowercase()),
-        )
-        .filter(
-            Expr::expr(Func::lower(Expr::col((
-                forge_integrations::Entity,
-                forge_integrations::Column::RepoName,
-            ))))
-            .eq(repo.to_lowercase()),
-        )
         .order_by_asc(forge_integrations::Column::CreatedAt)
         .order_by_asc(forge_integrations::Column::Id)
         .limit(MAX_CANDIDATES)
         .all(db)
         .await?;
-    rows.into_iter()
+    Ok(rows
+        .into_iter()
         .filter_map(|(row, project)| Some((row, project?.tenant_id)))
-        .map(|(row, tenant_id)| Ok((integration::into_github(row)?, tenant_id)))
-        .collect()
+        .collect())
 }
 
 /// `text` の `start`〜`end` 行目（1 始まり、両端を含む）を切り出す。
@@ -586,16 +613,9 @@ async fn fetch_file(
         return Ok(Fetched::NotDisplayable);
     };
     // GitHub は base64 を 60 桁ごとに改行して返す
-    let compact: String = content
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(compact) else {
-        return Ok(Fetched::NotDisplayable);
-    };
-    Ok(match String::from_utf8(bytes) {
-        Ok(text) => Fetched::Text(text),
-        Err(_) => Fetched::NotDisplayable,
+    Ok(match decode_base64_text(content) {
+        Some(text) => Fetched::Text(text),
+        None => Fetched::NotDisplayable,
     })
 }
 
@@ -611,14 +631,37 @@ pub async fn snippet_for(
     integration: &GithubIntegration,
     request: &SnippetRequest,
 ) -> Result<SnippetOutcome, anyhow::Error> {
-    let key = cache_key(integration.installation_id, request);
+    cached_snippet(
+        redis,
+        user_id,
+        &cache_key(integration.installation_id, request),
+        &format!("{PAUSE_KEY_PREFIX}{}", integration.installation_id),
+        || resolve(http, settings, integration, request),
+    )
+    .await
+}
+
+/// キャッシュ・取得の一時停止・利用者の取得回数を通してから `resolve` で取りに行き、結果を覚える。
+/// ホストに依らない部分（GitHub と Forgejo で共用）。`pause_key` は取得を止める単位
+/// （GitHub はインストール、Forgejo はインスタンス）。
+pub(crate) async fn cached_snippet<F, Fut>(
+    redis: &RedisConnection,
+    user_id: Uuid,
+    key: &str,
+    pause_key: &str,
+    resolve: F,
+) -> Result<SnippetOutcome, anyhow::Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Resolved, anyhow::Error>>,
+{
     let mut conn = redis
         .conn
         .acquire()
         .await
         .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
     let cached: Option<String> = redis::cmd("GET")
-        .arg(&key)
+        .arg(key)
         .query_async(&mut conn)
         .await
         .map_err(|e| anyhow::anyhow!("redis GET snippet: {e}"))?;
@@ -629,7 +672,7 @@ pub async fn snippet_for(
         // 覚えた一時的な失敗は、あと何秒で取り直せるかを返す（置いた時の秒数ではなく残り）
         Some(Cached::Unavailable) => {
             let remaining: i64 = redis::cmd("TTL")
-                .arg(&key)
+                .arg(key)
                 .query_async(&mut conn)
                 .await
                 .map_err(|e| anyhow::anyhow!("redis TTL snippet: {e}"))?;
@@ -642,10 +685,9 @@ pub async fn snippet_for(
         None => {}
     }
 
-    // GitHub 側の失敗の後は、そのインストールではしばらく取りに行かない（利用者の枠も数えない）
-    let pause_key = format!("{PAUSE_KEY_PREFIX}{}", integration.installation_id);
+    // ホスト側の失敗の後は、そのインストールではしばらく取りに行かない（利用者の枠も数えない）
     let paused_for: i64 = redis::cmd("TTL")
-        .arg(&pause_key)
+        .arg(pause_key)
         .query_async(&mut conn)
         .await
         .map_err(|e| anyhow::anyhow!("redis TTL snippet pause: {e}"))?;
@@ -657,15 +699,15 @@ pub async fn snippet_for(
         return Ok(SnippetOutcome::RateLimited);
     }
 
-    let resolved = match resolve(http, settings, integration, request).await? {
+    let resolved = match resolve().await? {
         Resolved::Settled(cached) => cached,
         Resolved::Pause { secs } => {
-            let retry_after_secs = extend_pause(&mut conn, &pause_key, secs).await?;
+            let retry_after_secs = extend_pause(&mut conn, pause_key, secs).await?;
             return Ok(SnippetOutcome::Unavailable { retry_after_secs });
         }
     };
     let mut set = redis::cmd("SET");
-    set.arg(&key)
+    set.arg(key)
         .arg(serde_json::to_string(&resolved)?)
         .arg("EX")
         .arg(resolved.ttl_secs());
@@ -682,12 +724,49 @@ pub async fn snippet_for(
     Ok(resolved.into())
 }
 
-/// GitHub に聞いた結果。
-enum Resolved {
+/// ホストに聞いた結果。
+pub(crate) enum Resolved {
     /// 取り直しても変わらない結果（Redis に置く）
     Settled(Cached),
-    /// インストール全体に及ぶ GitHub 側の失敗（置かず、インストール単位で止める）
+    /// インストール（インスタンス）全体に及ぶホスト側の失敗（置かず、その単位で止める）
     Pause { secs: Option<u64> },
+}
+
+/// 取れたファイルの本文から求められた行を切り出す。owner / repo は連携行の値を渡す。
+pub(crate) fn settle_text(
+    text: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    request: &SnippetRequest,
+) -> Resolved {
+    let Some((lines, end_line, truncated)) = slice_lines(text, request.start, request.end) else {
+        return Resolved::Settled(Cached::NotFound);
+    };
+    if lines.is_empty() {
+        return Resolved::Settled(Cached::NotDisplayable);
+    }
+    Resolved::Settled(Cached::Found(GithubSnippetResponse {
+        repo_owner: repo_owner.to_string(),
+        repo_name: repo_name.to_string(),
+        sha: request.sha.clone(),
+        path: request.path.clone(),
+        start_line: request.start,
+        end_line,
+        lines,
+        truncated,
+    }))
+}
+
+/// base64 の本文（改行入り）を UTF-8 の文字列にする。読めなければ `None`（行として出せない）
+pub(crate) fn decode_base64_text(content: &str) -> Option<String> {
+    let compact: String = content
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 async fn resolve(
@@ -715,22 +794,12 @@ async fn resolve(
         Fetched::Transient => return Ok(Resolved::Settled(Cached::Unavailable)),
         Fetched::Pause { secs } => return Ok(Resolved::Pause { secs }),
     };
-    let Some((lines, end_line, truncated)) = slice_lines(&text, request.start, request.end) else {
-        return Ok(Resolved::Settled(Cached::NotFound));
-    };
-    if lines.is_empty() {
-        return Ok(Resolved::Settled(Cached::NotDisplayable));
-    }
-    Ok(Resolved::Settled(Cached::Found(GithubSnippetResponse {
-        repo_owner: integration.repo_owner.clone(),
-        repo_name: integration.repo_name.clone(),
-        sha: request.sha.clone(),
-        path: request.path.clone(),
-        start_line: request.start,
-        end_line,
-        lines,
-        truncated,
-    })))
+    Ok(settle_text(
+        &text,
+        &integration.repo_owner,
+        &integration.repo_name,
+        request,
+    ))
 }
 
 #[cfg(test)]

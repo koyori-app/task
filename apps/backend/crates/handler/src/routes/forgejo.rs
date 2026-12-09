@@ -21,4 +21,7 @@ pub fn public_forgejo_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::<AppState>::new()
         .routes(routes!(crate::handlers::forgejo::forgejo_callback))
         .routes(routes!(crate::handlers::forgejo::forgejo_webhook))
+        .routes(routes!(
+            crate::handlers::forgejo_snippets::get_forgejo_snippet
+        ))
 }
