@@ -356,6 +356,40 @@ describe('ReviewPullRequestList', () => {
       expect(urlState()).toMatchObject({ mine: true, page: null });
     });
 
+    it('Forgejo 連携のプロジェクトでは、同じインスタンスの Forgejo のユーザー名で判定する', async () => {
+      const hostUrl = 'https://code.example.org/git';
+      const forgejoRows = manyPullRequests(11).map((pr) => ({ ...pr, host_url: hostUrl }));
+      const forgejo = (login: string, instance: string) => ({
+        provider: 'forgejo',
+        provider_login: login,
+        instance_url: instance,
+        connected_at: '2026-08-01T00:00:00Z',
+      });
+      stubFetch({
+        pullRequests: forgejoRows,
+        // GitHub の同名アカウントと、別のインスタンスの連携は使わない
+        connections: [
+          { provider: 'github', provider_login: 'yupix', connected_at: '2026-08-01T00:00:00Z' },
+          forgejo('yupix', 'https://other.example.org'),
+          forgejo('HANA', hostUrl),
+        ],
+      });
+      const wrapper = mountList();
+      await flushPromises();
+
+      expect(wrapper.get('[data-testid="mine-only-help"]').text()).toBe(
+        'Forgejo @HANA で判定 · 5 件',
+      );
+
+      stubFetch({ pullRequests: forgejoRows, githubLogin: 'HANA' });
+      const unlinked = mountList();
+      await flushPromises();
+      expect(unlinked.get('[role="switch"]').attributes('disabled')).toBeDefined();
+      expect(unlinked.get('[data-testid="mine-only-help"]').text()).toBe(
+        'Forgejo と連携すると使えます。PR の作成者を Forgejo のユーザー名で判定するためです。',
+      );
+    });
+
     it('GitHub と未連携ならスイッチを無効にし、URL の mine=1 は理由を出して外す', async () => {
       window.history.replaceState(null, '', '/acme/projects/APP/reviews?mine=1');
       stubFetch({ pullRequests: manyPullRequests(3) });

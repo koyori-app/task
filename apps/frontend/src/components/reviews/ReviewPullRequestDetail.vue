@@ -111,6 +111,8 @@ const forgeTarget = computed<ForgeTarget>(() => ({
   host: pullRequest.value?.host ?? null,
   html_url: pullRequest.value?.html_url ?? null,
   repository: pullRequest.value?.repository ?? summary.value?.repository ?? null,
+  // Forgejo はインスタンスごとに URL が違う。webhook 未着で html_url が無くてもリンクを組む
+  host_url: pullRequest.value?.host_url ?? null,
 }));
 const host = computed(() => forgeHost(forgeTarget.value.host));
 // 知らないホストでも、PR 行に URL があれば開ける（ロゴと名前は出せない）
