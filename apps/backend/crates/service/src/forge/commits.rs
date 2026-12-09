@@ -37,7 +37,10 @@ pub async fn apply_push<C: ConnectionTrait>(
         return Ok(());
     };
 
-    // push 内の参照をまとめて解決する（同じキーを含むコミットが並んでも照会は 1 回）
+    // push 内の参照をまとめて解決する（同じキーを含むコミットが並んでも照会は 1 回）。
+    // 重ねるのは（キー, 番号）だけで、closes（クローズの語つきか）は見ない。そのため割り戻した
+    // ResolvedTaskRef の closes はコミットごとの値ではなく、push の中で先に出た参照の値になる。
+    // apply_push は closes を読まない前提。読むようにするなら、closes をコミットごとに持ち直すこと
     let refs_by_commit: Vec<Vec<task_refs::TaskRef>> = commits
         .iter()
         .map(|commit| task_refs::extract(&commit.message))
