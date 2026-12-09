@@ -2,7 +2,6 @@
 
 use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use entity::tasks::TaskPriority;
-use futures::StreamExt;
 use payload::forge::{LinkTaskPullRequestRequest, TaskForgePullRequest, TaskForgeResponse};
 use payload::projects::ProjectResponse;
 use payload::statuses::ProjectStatusResponse;
@@ -24,6 +23,7 @@ use crate::cli::{TaskClearArgs, TaskFieldArgs, TaskPrCommand, TaskRelationsComma
 use crate::commands::projects::single_line;
 use crate::error::{CliError, Result};
 use crate::output::{OutputOptions, print};
+use crate::resolve::lookup_user_ids;
 use crate::resolve::{
     TaskRef, default_status_id, find_done_status_id, list_labels, list_milestones, list_sprints,
     list_statuses, list_task_types, parse_task_ref, pick_default_status, pick_label_id,
@@ -1093,9 +1093,6 @@ struct FieldResolver<'a> {
     parents: std::collections::HashMap<String, Uuid>,
 }
 
-/// 担当者名の照会を同時に走らせる数の上限。
-const USER_LOOKUP_CONCURRENCY: usize = 8;
-
 impl<'a> FieldResolver<'a> {
     fn new(api: &'a ApiClient, project: &'a ProjectResponse) -> Self {
         Self {
@@ -1167,11 +1164,13 @@ impl<'a> FieldResolver<'a> {
         Ok(id)
     }
 
-    /// 異なる担当者名を、名前ごとの照会（`?username=`）で並行に引いて覚える。
+    /// 異なる担当者名を、まとめた照会（`?usernames=`、上限ごと）で引いて覚える。
     ///
-    /// 一括作成は名前の数だけ照会を順番に待っていたので、まとめて待つ。照会の数と
-    /// 使う権限は変えない（候補の一覧は引かない）。UUID は照会しない。失敗は
-    /// ここでは返さず取っておき、`user` が要素の順に走る位置で返す。
+    /// 一括作成は名前の数だけ照会していたので、名前の数によらず一度（上限を超えれば
+    /// 上限ごとに一度）にする（TASK-627）。使う権限は名前引きと同じ（候補の一覧は引かない）。
+    /// UUID は照会しない。曖昧な名前の失敗はここでは返さず取っておき、`user` が要素の
+    /// 順に走る位置で返す。一致しなかった名前と、まとめた照会そのものの失敗は覚えず、
+    /// `user` が名前ごとの照会（`resolve_user_id`）で引き直して、今までどおりの文で返す。
     async fn prefetch_users<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
         let mut seen = std::collections::HashSet::new();
         let pending: Vec<&str> = names
@@ -1185,19 +1184,18 @@ impl<'a> FieldResolver<'a> {
         if pending.len() < 2 {
             return;
         }
-        let (api, project_id) = (self.api, self.project.id);
-        let results: Vec<(&str, Result<Uuid>)> = futures::stream::iter(pending)
-            .map(|name| async move { (name, resolve_user_id(api, project_id, name).await) })
-            .buffered(USER_LOOKUP_CONCURRENCY)
-            .collect()
-            .await;
-        for (name, result) in results {
-            match result {
-                Ok(id) => {
-                    self.users.insert(name.to_string(), id);
-                }
-                Err(err) => {
-                    self.failed_users.insert(name.to_string(), err);
+        for chunk in pending.chunks(payload::project_members::ASSIGNABLE_USERNAMES_MAX) {
+            let Ok(results) = lookup_user_ids(self.api, self.project.id, chunk).await else {
+                continue;
+            };
+            for (name, result) in results {
+                match result {
+                    Ok(id) => {
+                        self.users.insert(name, id);
+                    }
+                    Err(err) => {
+                        self.failed_users.insert(name, err);
+                    }
                 }
             }
         }
