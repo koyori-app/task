@@ -302,6 +302,131 @@ async fn assignable_users_resolves_one_name_for_read_only_tokens() {
     assert_eq!(as_writer.status(), StatusCode::OK);
 }
 
+/// `usernames` で一度に引ける名前の数の上限（payload の `ASSIGNABLE_USERNAMES_MAX` と同じ値）。
+/// この試験の crate は payload に依らないので、値を写して持つ。
+const ASSIGNABLE_USERNAMES_MAX: usize = 20;
+
+/// 複数の名前を一度に引く形（`usernames`）。名前引き 1 件ずつと同じ答えを、一度に返す
+/// （TASK-627）。読み取りでも通し、列挙にはならない。上限と、`username` との併用は 400。
+#[tokio::test]
+async fn assignable_users_resolves_many_names_at_once() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let editor = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let assignable_path = format!(
+        "/v1/tenants/{}/projects/{}/assignable-users",
+        tp.tenant_id, tp.project_id
+    );
+
+    app.reset_session_client();
+    app.login_session(&owner.email, &owner.password).await;
+    let added = app
+        .post_json_with_session(
+            &format!("/v1/tenants/{}/members", tp.tenant_id),
+            serde_json::json!({ "user_id": editor.id, "role": "Member" }),
+        )
+        .await;
+    assert_eq!(added.status(), StatusCode::CREATED);
+    let read_only = issue_token(&app, tp.tenant_id, "read-only", &["read:task"]).await;
+
+    let one = |name: String| {
+        let path = format!("{assignable_path}?username={name}");
+        let token = read_only.clone();
+        let app = &app;
+        async move { user_ids(&json_body(app.get_with_bearer(&path, &token).await).await) }
+    };
+    let owner_name = username_of(&owner);
+    let editor_name = username_of(&editor);
+
+    // 大文字小文字を混ぜ、知らない名前と重複と空の区切りを含めても、一致した人だけを返す
+    let many = app
+        .get_with_bearer(
+            &format!(
+                "{assignable_path}?usernames={},nobody-here,{},,{}",
+                owner_name.to_uppercase(),
+                editor_name,
+                owner_name
+            ),
+            &read_only,
+        )
+        .await;
+    assert_eq!(
+        many.status(),
+        StatusCode::OK,
+        "read:task だけでも複数の名前を引ける"
+    );
+    let mut got = user_ids(&json_body(many).await);
+    got.sort();
+    let mut expected = [
+        one(owner_name.clone()).await,
+        one(editor_name.clone()).await,
+    ]
+    .concat();
+    expected.sort();
+    assert_eq!(got, expected, "1 件ずつ引いた答えの和と同じ");
+    assert_eq!(got.len(), 2);
+
+    // 知らない名前だけなら空（存在しない利用者を候補として漏らさない）
+    let missing = app
+        .get_with_bearer(
+            &format!("{assignable_path}?usernames=nobody-here"),
+            &read_only,
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::OK);
+    assert!(
+        json_body(missing)
+            .await
+            .as_array()
+            .expect("list")
+            .is_empty()
+    );
+
+    // 上限ちょうどは通り、越えると 400（重複は一つに数える）
+    let at_limit: Vec<String> = (0..ASSIGNABLE_USERNAMES_MAX)
+        .map(|i| format!("nobody-{i}"))
+        .collect();
+    let mut with_dup = at_limit.clone();
+    with_dup.push("NOBODY-0".into());
+    let ok = app
+        .get_with_bearer(
+            &format!("{assignable_path}?usernames={}", with_dup.join(",")),
+            &read_only,
+        )
+        .await;
+    assert_eq!(
+        ok.status(),
+        StatusCode::OK,
+        "上限ちょうど（重複を除いて）は通る"
+    );
+    let mut over = at_limit.clone();
+    over.push("nobody-extra".into());
+    let too_many = app
+        .get_with_bearer(
+            &format!("{assignable_path}?usernames={}", over.join(",")),
+            &read_only,
+        )
+        .await;
+    assert_eq!(too_many.status(), StatusCode::BAD_REQUEST);
+
+    // 併用と、名前の無い usernames は 400
+    for query in [
+        format!("username={owner_name}&usernames={editor_name}"),
+        "usernames=,,".to_string(),
+    ] {
+        let res = app
+            .get_with_bearer(&format!("{assignable_path}?{query}"), &read_only)
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
+
+    // 対照: 名前を付けない列挙は読み取りでは 403 のまま
+    let listing = app.get_with_bearer(&assignable_path, &read_only).await;
+    assert_eq!(listing.status(), StatusCode::FORBIDDEN);
+}
+
 /// 候補として返した利用者は、実際に担当者として割り当てられる
 /// （候補一覧と割り当て API の規則がずれていないこと）。
 #[tokio::test]
