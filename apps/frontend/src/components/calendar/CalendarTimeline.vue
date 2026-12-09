@@ -165,73 +165,143 @@ type Entry = {
 
 const UNASSIGNED_ID = '__unassigned__';
 
-const rows = computed(() => {
-  const rowsById = new Map<string, Placed<Entry>[]>();
-  const add = (rowId: string, entry: Placed<Entry>) => {
-    const list = rowsById.get(rowId) ?? [];
-    list.push(entry);
-    rowsById.set(rowId, list);
+/** タスクを載る行（担当者ごと、いなければ担当者なしの行）に置く */
+function placeEntries(task: ScheduleTask, add: (rowId: string, entry: Placed<Entry>) => void) {
+  const span = taskSpan(task, props.timeZone);
+  if (!span) return;
+  const point = !task.planned_start_on && span.start === span.end;
+  if (!task.assignees.length) {
+    const p = place<Entry>({ task, primary: true, point }, span.start, span.end);
+    if (p) add(UNASSIGNED_ID, p);
+    return;
+  }
+  for (const assignee of task.assignees) {
+    const p = place<Entry>(
+      { task, primary: assignee.role === 'primary', point },
+      span.start,
+      span.end,
+    );
+    if (p) add(assignee.user_id, p);
+  }
+}
+
+// 帯を動かしても DOM の要素と順を変えない（作り直しや並べ替えで操作中のフォーカスが外れる）。
+// 段はスタイルで当て、並びは移動で変わらない元のタスクの順にする
+const taskOrder = computed(() => new Map(props.tasks.map((task, index) => [task.id, index])));
+const byTaskOrder = (a: Placed<Entry>, b: Placed<Entry>) =>
+  taskOrder.value.get(a.item.task.id)! - taskOrder.value.get(b.item.task.id)!;
+
+function entriesOf(placed: Placed<Entry>[]) {
+  const lanes = pack(placed);
+  return {
+    laneCount: lanes.length,
+    entries: lanes
+      .flatMap((lane, laneIndex) => lane.map((p) => ({ ...p, laneIndex })))
+      .sort(byTaskOrder),
   };
-  for (const task of withPreview(props.tasks)) {
-    const span = taskSpan(task, props.timeZone);
-    if (!span) continue;
-    const point = !task.planned_start_on && span.start === span.end;
-    if (!task.assignees.length) {
-      const p = place<Entry>({ task, primary: true, point }, span.start, span.end);
-      if (p) add(UNASSIGNED_ID, p);
-      continue;
-    }
+}
+
+function loadsOf(byDate: Map<string, DayLoad<ScheduleTask>> | undefined) {
+  return dates.value.flatMap((date, col) => {
+    const day = byDate?.get(date);
+    return day && day.hours > 0
+      ? [{ date, col, hours: day.hours, items: day.items, over: isOverCapacity(day.hours) }]
+      : [];
+  });
+}
+
+const UNASSIGNED_ROW = {
+  id: UNASSIGNED_ID,
+  name: '担当者なし',
+  accountKind: undefined,
+  avatarUrl: null,
+  loads: [],
+};
+
+// 動かしていない時の行。帯を動かしている間は、動かしたタスクの載る行だけを作り直し、
+// 他の行はこれをそのまま使う（日付が変わるたびに全タスク・全担当者を計算し直さない）
+const baseRows = computed(() => {
+  const placedByRow = new Map<string, Placed<Entry>[]>();
+  for (const task of props.tasks) {
+    placeEntries(task, (rowId, entry) => {
+      const list = placedByRow.get(rowId) ?? [];
+      list.push(entry);
+      placedByRow.set(rowId, list);
+    });
+  }
+  const loadTasks = props.loadTasks ?? props.tasks;
+  const loadByMember = dailyLoadByMember(loadTasks, props.timeZone, props.today);
+  // 山は担当者ごとに独立して決まる（タスクの残工数を担当者数で割って各担当者に載せる）ので、
+  // 動かした時は、その担当者のタスクだけで計算し直せば同じ値になる
+  const loadTasksByMember = new Map<string, ScheduleTask[]>();
+  for (const task of loadTasks) {
     for (const assignee of task.assignees) {
-      const p = place<Entry>(
-        { task, primary: assignee.role === 'primary', point },
-        span.start,
-        span.end,
-      );
-      if (p) add(assignee.user_id, p);
+      const list = loadTasksByMember.get(assignee.user_id) ?? [];
+      list.push(task);
+      loadTasksByMember.set(assignee.user_id, list);
     }
   }
-  const loadByMember = dailyLoadByMember(
-    withPreview(props.loadTasks ?? props.tasks),
-    props.timeZone,
-    props.today,
-  );
-  const loadsOf = (memberId: string) =>
-    dates.value.flatMap((date, col) => {
-      const day = loadByMember.get(memberId)?.get(date);
-      return day && day.hours > 0
-        ? [{ date, col, hours: day.hours, items: day.items, over: isOverCapacity(day.hours) }]
-        : [];
-    });
-  // 帯を動かしても DOM の要素と順を変えない（作り直しや並べ替えで操作中のフォーカスが外れる）。
-  // 段はスタイルで当て、並びは移動で変わらない元のタスクの順にする
-  const order = new Map(props.tasks.map((task, index) => [task.id, index]));
-  const entriesOf = (placed: Placed<Entry>[]) => {
-    const lanes = pack(placed);
-    return {
-      laneCount: lanes.length,
-      entries: lanes
-        .flatMap((lane, laneIndex) => lane.map((p) => ({ ...p, laneIndex })))
-        .sort((a, b) => order.get(a.item.task.id)! - order.get(b.item.task.id)!),
-    };
-  };
   const result = props.members.map((member) => ({
     id: member.id,
     name: member.username,
     accountKind: member.account_kind,
     avatarUrl: member.avatar_url ?? null,
-    ...entriesOf(rowsById.get(member.id) ?? []),
-    loads: loadsOf(member.id),
+    ...entriesOf(placedByRow.get(member.id) ?? []),
+    loads: loadsOf(loadByMember.get(member.id)),
   }));
-  const unassigned = rowsById.get(UNASSIGNED_ID);
+  const unassigned = placedByRow.get(UNASSIGNED_ID);
   if (props.showUnassigned && unassigned) {
-    result.push({
-      id: UNASSIGNED_ID,
-      name: '担当者なし',
-      accountKind: undefined,
-      avatarUrl: null,
-      ...entriesOf(unassigned),
-      loads: [],
+    result.push({ ...UNASSIGNED_ROW, ...entriesOf(unassigned) });
+  }
+  return { rows: result, placedByRow, loadTasks, loadTasksByMember };
+});
+
+const rows = computed(() => {
+  const base = baseRows.value;
+  const p = preview.value;
+  const moved = p && props.tasks.find((task) => task.id === p.taskId);
+  if (!p || !moved) return base.rows;
+  // 帯を置き直す行（動かしたタスクの担当者、いなければ担当者なしの行）
+  const placedNow = new Map<string, Placed<Entry>[]>();
+  placeEntries({ ...moved, planned_start_on: p.start }, (rowId, entry) => {
+    placedNow.set(rowId, [...(placedNow.get(rowId) ?? []), entry]);
+  });
+  const placedRows = new Set(
+    moved.assignees.length ? moved.assignees.map((a) => a.user_id) : [UNASSIGNED_ID],
+  );
+  const entriesNow = (rowId: string) =>
+    entriesOf(
+      [
+        ...(base.placedByRow.get(rowId) ?? []).filter((e) => e.item.task.id !== moved.id),
+        ...(placedNow.get(rowId) ?? []),
+      ].sort(byTaskOrder),
+    );
+  // 山を計算し直す行（山を計算するタスクの側の担当者）
+  const loadSource = base.loadTasks.find((task) => task.id === p.taskId);
+  const loadRows = new Set(loadSource?.assignees.map((a) => a.user_id) ?? []);
+  const loadsNow = (memberId: string) => {
+    const tasks = (base.loadTasksByMember.get(memberId) ?? []).map((task) =>
+      task.id === p.taskId ? { ...task, planned_start_on: p.start } : task,
+    );
+    return loadsOf(dailyLoadByMember(tasks, props.timeZone, props.today).get(memberId));
+  };
+  const result = base.rows
+    .filter((row) => row.id !== UNASSIGNED_ID)
+    .map((row) => {
+      if (!placedRows.has(row.id) && !loadRows.has(row.id)) return row;
+      return {
+        ...row,
+        ...(placedRows.has(row.id) ? entriesNow(row.id) : {}),
+        ...(loadRows.has(row.id) ? { loads: loadsNow(row.id) } : {}),
+      };
     });
+  // 担当者なしの行は帯が 1 本でも範囲にある時だけ出す（動かして出入りしうる）
+  const unassignedBase = base.rows.find((row) => row.id === UNASSIGNED_ID);
+  if (!placedRows.has(UNASSIGNED_ID)) {
+    if (unassignedBase) result.push(unassignedBase);
+  } else if (props.showUnassigned) {
+    const next = entriesNow(UNASSIGNED_ID);
+    if (next.entries.length) result.push({ ...UNASSIGNED_ROW, ...next });
   }
   return result;
 });
