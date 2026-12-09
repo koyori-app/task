@@ -1537,6 +1537,57 @@ async fn a_round_without_findings_is_valid() {
     fx.app.cleanup_user(fx.developer.id).await;
 }
 
+/// TASK-624: ラウンドの一覧の指摘の件数は、ラウンドの数によらず 1 本の集計で取る。
+/// 指摘 0 件のラウンドも 0 件として並び、別の PR の指摘は数えない。新しい順は保つ。
+/// 修正前はラウンドごとに COUNT を 1 本ずつ撃っていた（20 ラウンドで 20 本）— 赤。
+#[tokio::test]
+async fn round_list_counts_findings_in_one_query() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+
+    const SHA: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    // 別の PR の指摘。数えれば件数が狂う
+    submit_round_with(&fx, 906, SHA, &[("low", "別 PR"), ("low", "別 PR 2")]).await;
+    let mut expected = Vec::new();
+    for round in 1..=20i64 {
+        let n = round % 3; // 0・1・2 件を混ぜる（0 件のラウンドも出す）
+        let findings: Vec<(&str, &str)> = (0..n).map(|_| ("low", "指摘")).collect();
+        submit_round_with(&fx, 905, SHA, &findings).await;
+        expected.push((round, n));
+    }
+    expected.reverse();
+
+    fx.app.clear_sql_log();
+    let listed = json(
+        fx.app
+            .get_with_session(&format!("{}?pr=905", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    let sql = fx.app.sql_since_clear();
+    let counts = sql
+        .iter()
+        .filter(|s| s.contains(r#"FROM "review_findings""#) && s.contains("COUNT("))
+        .count();
+    assert_eq!(counts, 1, "{sql:#?}");
+
+    let got: Vec<(i64, i64)> = listed
+        .as_array()
+        .expect("rounds")
+        .iter()
+        .map(|r| {
+            (
+                r["round"].as_i64().expect("round"),
+                r["finding_count"].as_i64().expect("finding_count"),
+            )
+        })
+        .collect();
+    assert_eq!(got, expected);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
 /// 指摘一覧は状態・重大度で絞り込め、綴り違いは黙って無視せず 400 にする。
 #[tokio::test]
 async fn findings_can_be_filtered_and_unknown_filters_are_rejected() {

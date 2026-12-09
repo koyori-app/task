@@ -8,8 +8,8 @@ use axum::{
 use axum_valid::Valid;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -553,6 +553,31 @@ pub async fn carry_over_review(
     ))
 }
 
+/// ラウンドごとの指摘の件数を、渡したラウンドの ID に絞った 1 本の集計で取る。
+/// 指摘が無いラウンドは結果に含まれない（呼び手が 0 と読む）。
+async fn finding_counts<C: ConnectionTrait>(
+    db: &C,
+    rounds: &[reviews::Model],
+) -> Result<HashMap<Uuid, u64>, sea_orm::DbErr> {
+    if rounds.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<Uuid> = rounds.iter().map(|r| r.id).collect();
+    let rows: Vec<(Uuid, i64)> = review_findings::Entity::find()
+        .filter(review_findings::Column::ReviewId.is_in(ids))
+        .select_only()
+        .column(review_findings::Column::ReviewId)
+        .column_as(review_findings::Column::Id.count(), "count")
+        .group_by(review_findings::Column::ReviewId)
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, count)| (id, count.max(0) as u64))
+        .collect())
+}
+
 #[axum::debug_handler]
 #[utoipa::path(
     get,
@@ -603,14 +628,13 @@ pub async fn list_reviews(
     // 画面が代行ボタンを出す判定に使うので、ラウンドごとに不在を返す
     let left = service::reviews::users_left_tenant(&state.db, tenant_id, &reviewer_ids).await?;
     let mut carry = load_carry_info(&state.db, &rounds).await?;
+    let counts = finding_counts(&state.db, &rounds).await?;
 
     let mut out = Vec::with_capacity(rounds.len());
     for round in rounds {
         let (carried_from, carried_by) = carry.remove(&round.id).unwrap_or_default();
-        let count = review_findings::Entity::find()
-            .filter(review_findings::Column::ReviewId.eq(round.id))
-            .count(&state.db)
-            .await?;
+        // 指摘の無いラウンドは集計に出ないので 0
+        let count = counts.get(&round.id).copied().unwrap_or(0);
         let reviewer = reviewers
             .get(&round.reviewer_id)
             .cloned()
