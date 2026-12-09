@@ -1,0 +1,116 @@
+# 開発用 Docker 構成が壊れていないかを Forgejo Actions で見る。
+# GitHub 側（.github/workflows/docker-build.yml）と発火条件・中身は同じ。
+#
+# GitHub 側との違い:
+#   - runs-on: docker。ジョブのコンテナは既定で docker の socket を持たないので、
+#     runner の設定（container.docker_host など）で socket を渡しておく必要がある。
+#     渡っていなければ「Check docker access」で理由を出して落ちる
+#   - レイヤーキャッシュ（type=gha）は GitHub Actions のキャッシュ API に乗るので使わない
+#   - docker の CLI は runner のイメージに無いことがあるので、無ければ入れる
+
+name: Docker Build Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/backend/Dockerfile'
+      - 'apps/backend/.dockerignore'
+      - 'apps/backend/docker/**'
+      - 'apps/backend/Cargo.toml'
+      - 'apps/backend/Cargo.lock'
+      - 'apps/frontend/Dockerfile'
+      - 'apps/frontend/package.json'
+      - 'pnpm-lock.yaml'
+      - 'docker-compose.yml'
+      - '.dockerignore'
+      - 'rust-toolchain.toml'
+      - 'pnpm-workspace.yaml'
+      - 'scripts/check-docker-versions.sh'
+      - '.forgejo/workflows/docker-build.yml'
+      - '.github/workflows/frontend-build.yml'
+  pull_request:
+    paths:
+      - 'apps/backend/Dockerfile'
+      - 'apps/backend/.dockerignore'
+      - 'apps/backend/docker/**'
+      - 'apps/backend/Cargo.toml'
+      - 'apps/backend/Cargo.lock'
+      - 'apps/frontend/Dockerfile'
+      - 'apps/frontend/package.json'
+      - 'pnpm-lock.yaml'
+      - 'docker-compose.yml'
+      - '.dockerignore'
+      - 'rust-toolchain.toml'
+      - 'pnpm-workspace.yaml'
+      - 'scripts/check-docker-versions.sh'
+      - '.forgejo/workflows/docker-build.yml'
+      - '.github/workflows/frontend-build.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Dockerfile の版指定と参照元（rust-toolchain.toml / frontend-build.yml）の突き合わせ。
+  # 理由は GitHub 側の同じジョブのコメントを参照
+  version-sync:
+    runs-on: docker
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check pinned versions against their sources
+        run: bash scripts/check-docker-versions.sh
+
+  # 開発用の runtime ステージをビルドする（配布用の production ステージは GitHub 側の
+  # publish-images.yml がタグの push で作る）
+  build:
+    runs-on: docker
+    timeout-minutes: 60
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: backend
+            context: apps/backend
+            dockerfile: apps/backend/Dockerfile
+          - name: frontend
+            context: .
+            dockerfile: apps/frontend/Dockerfile
+
+    steps:
+      - name: Checkout
+        uses: https://github.com/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check docker access
+        run: |
+          set -eu
+          if ! command -v docker >/dev/null 2>&1; then
+            SUDO=""
+            if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+            $SUDO apt-get update
+            $SUDO apt-get install -y --no-install-recommends docker.io
+          fi
+          if ! docker info >/dev/null 2>&1; then
+            echo "::error::ジョブのコンテナから docker に届かない。runner の設定で docker の socket を渡す必要がある（container.docker_host など）"
+            exit 1
+          fi
+
+      - name: Set up Buildx
+        uses: https://github.com/docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build ${{ matrix.name }} (runtime)
+        uses: https://github.com/docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: runtime
+          platforms: linux/amd64
+          push: false
