@@ -25,5 +25,8 @@ pub fn public_gitlab_routes() -> OpenApiRouter<AppState> {
         ));
     OpenApiRouter::<AppState>::new()
         .routes(routes!(crate::handlers::gitlab::gitlab_callback))
+        .routes(routes!(
+            crate::handlers::gitlab_snippets::get_gitlab_snippet
+        ))
         .merge(webhook)
 }
