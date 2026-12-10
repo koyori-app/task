@@ -249,7 +249,7 @@ async fn submit_round(fx: &Fixture, severity: &str) {
             json!({
                 "pr_number": PR,
                 "head_sha": HEAD,
-                "summary": "総評",
+                "summary": "総評 @all @group/sub",
                 "findings": [{ "severity": severity, "title": "指摘", "body": "本文" }],
             }),
         )
@@ -326,6 +326,10 @@ async fn bot_writes_the_summary_and_the_reviewer_approves_the_judged_head() {
     assert_eq!(authorization(&comments[0]), bot_auth());
     let body: Value = serde_json::from_slice(&comments[0].body).expect("comment json");
     assert!(body["body"].as_str().unwrap_or_default().contains(&marker));
+    let sent = body["body"].as_str().unwrap_or_default();
+    // 総評の @ はそのまま送る（GitLab の note と違い、通知の扱いは変えない）
+    assert!(sent.contains("> 総評 @all @group/sub\n"), "{sent:?}");
+    assert!(!sent.contains('\u{200B}'));
 
     let reviews = posted_reviews(&fj).await;
     assert_eq!(reviews.len(), 1);

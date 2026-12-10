@@ -358,6 +358,27 @@ async fn user_text_cannot_run_a_quick_action() {
     assert_no_command(&posted[0]);
 }
 
+/// 総評の `@` は、投稿した note では通知にならない形になる。
+#[tokio::test]
+async fn mentions_in_the_summary_do_not_notify() {
+    let fx = setup().await;
+    fx.mount_all().await;
+    fx.submit_round(
+        "low",
+        "@all 確認 @group/sub と @user\n@all 連絡は a@example.com、全角の後の＠と@ 単独",
+    )
+    .await;
+    fx.run().await.expect("job");
+    let posted = fx.written("POST").await;
+    assert_eq!(posted.len(), 1);
+    let note = &posted[0];
+    // mention になりうる 4 つに挟み、email の形と後ろに名前の無い `@` は触らない
+    assert_eq!(note.matches('@').count(), 6, "{note:?}");
+    assert_eq!(note.matches("@\u{200B}").count(), 4, "{note:?}");
+    assert!(note.contains("a@example.com、"), "{note:?}");
+    assert!(note.contains("@ 単独"), "{note:?}");
+}
+
 /// 本文を組む側がどう変わっても、note を出す口で逃がす。
 #[tokio::test]
 async fn the_note_writer_escapes_whatever_it_is_given() {
@@ -369,7 +390,10 @@ async fn the_note_writer_escapes_whatever_it_is_given() {
     )
     .expect("bot client");
     let marker = Uuid::new_v4().to_string();
-    let body = format!("{marker}\n/approve\n  /merge\n/v2-next now\n/mo\rve a/b\n/usr/bin");
+    let body = format!(
+        "{marker}\n/approve\n  /merge\n/v2-next now\n/mo\rve a/b\n/usr/bin\n\
+         @all と（@group/sub）@user \\@all \\\\@all `@all` a@example.com &#64;all &commat;all"
+    );
     let target = |known| service::gitlab::review_summary::SummaryNote {
         repo_id: REPO_ID,
         number: MR,
@@ -383,8 +407,11 @@ async fn the_note_writer_escapes_whatever_it_is_given() {
             .await
             .expect("upsert");
     }
-    let expected =
-        format!("{marker}\n\\/approve\n  \\/merge\n\\/v2-next now\n\\/move a/b\n/usr/bin");
+    let expected = format!(
+        "{marker}\n\\/approve\n  \\/merge\n\\/v2-next now\n\\/move a/b\n/usr/bin\n\
+             @{z}all と（@{z}group/sub）@{z}user \\@{z}all \\\\@{z}all `@{z}all` a@example.com &#64;{z}all &commat;{z}all",
+        z = '\u{200B}'
+    );
     assert_eq!(fx.written("POST").await, std::slice::from_ref(&expected));
     assert_eq!(fx.written("PUT").await, [expected]);
 }
