@@ -169,7 +169,8 @@ function mountUnscheduled() {
       const start = Number(q.cursor ?? 0);
       if (start === 0 && gates.firstPage) await gates.firstPage;
       const matched = UNSCHEDULED_1001.filter((t) => serverMatches(t, q));
-      const tasks = matched.slice(start, start + PER_PAGE);
+      // 応答ごとに写しを返す（本物の API と同じく、前の応答の物を後から書き換えない）
+      const tasks = matched.slice(start, start + PER_PAGE).map((t) => ({ ...t }));
       const next = start + PER_PAGE < matched.length ? String(start + PER_PAGE) : null;
       return { data: { total: matched.length, tasks, members: [], next_cursor: next } };
     }
@@ -272,7 +273,7 @@ describe('ガントの期間なし（件数と一覧）', () => {
     expect(label().text()).toBe('期間なし 333 件');
   });
 
-  it('idle で一ページ目だけを先に読み、その後に押すと一ページ目を取り直さずにすぐ開く', async () => {
+  it('idle で一ページ目だけを先に読み、その後に押すと背景の取り直しを待たずに先読みの一覧ですぐ開く', async () => {
     const { wrapper, gates } = mountUnscheduled();
     await settle();
     // idle が来るまでは一覧を読まない
@@ -286,14 +287,57 @@ describe('ガントの期間なし（件数と一覧）', () => {
       undefined,
     ]);
 
-    // 一ページ目の要求が届かぬ形にしても、先読みの分で開く
-    gates.firstPage = new Promise(() => {});
+    // 開いた時の背景の取り直しの応答を止めておく
+    let release!: () => void;
+    gates.firstPage = new Promise((resolve) => (release = resolve));
     await wrapper.get('[data-testid="gantt-unscheduled"]').trigger('click');
     await settle();
+    // 取り直しはまだ届いていないが、先読みの一ページ目で開いて出ている（待っていない）
+    expect(firstPages()).toHaveLength(2);
     expect(drawerOpen(wrapper)).toBe(true);
-    expect(firstPages()).toHaveLength(1);
-    // 開いた後に残りのページを読み、最後の 1 件まで出る
+    expect(wrapper.findAll('[data-testid="gantt-unscheduled-list"] button')).toHaveLength(200);
+
+    // 取り直しが届いた後に残りのページを読み、最後の 1 件まで出る
+    release();
+    await settle();
+    expect(firstPages()).toHaveLength(2);
     expect(wrapper.findAll('[data-testid="gantt-unscheduled-list"] button')).toHaveLength(1001);
+  });
+
+  it('閉じて開き直すと、前の一覧ですぐ開き、背景の取り直しで他の利用者の変更が出る', async () => {
+    const original = UNSCHEDULED_1001[0]!.title;
+    try {
+      const { wrapper, gates } = mountUnscheduled();
+      await settle();
+      runIdle();
+      await settle();
+      await wrapper.get('[data-testid="gantt-unscheduled"]').trigger('click');
+      await settle();
+      const first = () =>
+        wrapper.findAll('[data-testid="gantt-unscheduled-list"] button').at(0)!.text();
+      expect(first()).toContain(original);
+      wrapper.getComponent({ name: 'Drawer' }).props('onClose')();
+      await settle();
+      expect(drawerOpen(wrapper)).toBe(false);
+
+      // 他の利用者が題を変えた
+      UNSCHEDULED_1001[0]!.title = '他の利用者が変えた題';
+      const before = firstPages().length;
+      let release!: () => void;
+      gates.firstPage = new Promise((resolve) => (release = resolve));
+      await wrapper.get('[data-testid="gantt-unscheduled"]').trigger('click');
+      await settle();
+      // 取り直しの応答の前に、前の一覧ですぐ開く
+      expect(drawerOpen(wrapper)).toBe(true);
+      expect(first()).toContain(original);
+      expect(firstPages().length).toBe(before + 1);
+      // 取り直しが届くと、変更が出る
+      release();
+      await settle();
+      expect(first()).toContain('他の利用者が変えた題');
+    } finally {
+      UNSCHEDULED_1001[0]!.title = original;
+    }
   });
 
   it('担当者の絞りを替えたら、古い先読みの一覧を見せず、新しい絞りで読み直す', async () => {
@@ -341,7 +385,7 @@ describe('ガントの期間なし（件数と一覧）', () => {
     await wrapper.get('[data-testid="gantt-unscheduled"]').trigger('click');
     await settle();
     expect(drawerOpen(wrapper)).toBe(true);
-    // 先読みの分を使い、一ページ目は取り直さない
-    expect(firstPages(['u-c'])).toHaveLength(1);
+    // 開いた時は先読みの分ですぐ出し、背景で一回取り直す
+    expect(firstPages(['u-c'])).toHaveLength(2);
   });
 });
