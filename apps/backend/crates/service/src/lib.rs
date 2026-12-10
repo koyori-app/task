@@ -22,6 +22,7 @@ pub mod favicon;
 pub mod forge;
 pub mod forgejo;
 pub mod github;
+pub mod gitlab;
 pub mod http;
 pub mod icon_image;
 pub mod login_session;

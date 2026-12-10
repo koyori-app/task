@@ -432,6 +432,8 @@ pub async fn delete_project(
     let project = project_icon::lock_project(&txn, tenant_id, id).await?;
     // Forgejo の hook は消した後に片付ける（連携行は CASCADE で消える）
     let forgejo = service::forge::integration::find_forgejo_for_project(&txn, id).await?;
+    // GitLab の Webhook は消した後に片付ける（連携行は CASCADE で消える）
+    let gitlab = service::forge::integration::find_gitlab_for_project(&txn, id).await?;
     projects::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
     if let Some(key) = project.icon_storage_key {
@@ -439,6 +441,9 @@ pub async fn delete_project(
     }
     if let Some(row) = forgejo {
         crate::handlers::forgejo::delete_project_webhook(&state, auth.user_id, &row).await;
+    }
+    if let Some(row) = gitlab {
+        crate::handlers::gitlab::delete_project_webhook(&state, &row).await;
     }
     Ok(StatusCode::NO_CONTENT)
 }

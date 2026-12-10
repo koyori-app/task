@@ -21,6 +21,7 @@ auth-core-forgejo = { workspace = true }
 forge-core = { workspace = true }
 forge-github = { workspace = true }
 forge-forgejo = { workspace = true }
+forge-gitlab = { workspace = true }
 argon2 = "0.6.0"
 axum = { workspace = true }
 axum_session = { version = "0.23.1" }

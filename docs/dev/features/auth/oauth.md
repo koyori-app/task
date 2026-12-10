@@ -46,6 +46,8 @@ sidebar:
 | `GITLAB_CLIENT_ID` / `GITLAB_CLIENT_SECRET` | GitLab 連携で使う OAuth app の既定の資格情報（一覧の全ての instance に使う） |
 | `GITLAB_BOT_TOKEN` | GitLab 連携の同期・要約に使う bot のアクセストークンの既定 |
 | `GITLAB_INSTANCE_CREDENTIALS` / `GITLAB_INSTANCE_BOT_TOKENS` | instance ごとの OAuth app と bot の token（任意）。鍵は一覧と同じ URL の JSON の object。資格情報か token の無い instance や、一覧に無い instance の分は設定の誤りとして起動を止める |
+| `GITLAB_TOKEN_ENCRYPTION_KEY` | GitLab 連携の Webhook の署名の token と選択トークンの暗号鍵（32 文字以上）。未設定なら `OAUTH_ENCRYPTION_KEY` を使う |
+| `GITLAB_WEBHOOK_BASE_URL` | GitLab が配信する Webhook の宛先の基。未設定なら `{APP_ORIGIN}/api/v1/gitlab/webhook` |
 | `OAUTH_GOOGLE_CLIENT_ID` / `OAUTH_GOOGLE_CLIENT_SECRET` | Google の資格情報 |
 | `OAUTH_OIDC_ISSUER_URL` | 汎用 OIDC の issuer。例は `https://accounts.example.com` |
 | `OAUTH_OIDC_CLIENT_ID` / `OAUTH_OIDC_CLIENT_SECRET` | 汎用 OIDC の資格情報 |

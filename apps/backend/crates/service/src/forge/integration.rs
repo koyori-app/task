@@ -49,7 +49,7 @@ pub struct ForgejoIntegration {
 
 /// GitLab の連携行。列の組は Forgejo と同じで、`repo_owner` は入れ子の group を含む名前空間
 /// （`group/sub`）、`repo_id` は GitLab の project id
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GitlabIntegration {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -61,6 +61,21 @@ pub struct GitlabIntegration {
     pub webhook_secret_enc: String,
     pub created_by: Uuid,
     pub created_at: DateTimeWithTimeZone,
+}
+
+// 暗号化した署名の token（`webhook_secret_enc`）はログや誤りの文へ出さない
+impl std::fmt::Debug for GitlabIntegration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitlabIntegration")
+            .field("id", &self.id)
+            .field("project_id", &self.project_id)
+            .field("host_url", &self.host_url)
+            .field("repo_owner", &self.repo_owner)
+            .field("repo_name", &self.repo_name)
+            .field("repo_id", &self.repo_id)
+            .field("webhook_id", &self.webhook_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,6 +383,16 @@ pub fn into_forgejo(model: forge_integrations::Model) -> Result<ForgejoIntegrati
     }
 }
 
+pub fn into_gitlab(model: forge_integrations::Model) -> Result<GitlabIntegration, DbErr> {
+    match Integration::try_from(model)? {
+        Integration::Gitlab(row) => Ok(row),
+        other => Err(DbErr::Custom(format!(
+            "forge_integrations {} は GitLab の行ではない",
+            other.id()
+        ))),
+    }
+}
+
 /// Forgejo の行だけを引く問い合わせ
 fn forgejo() -> Select<forge_integrations::Entity> {
     forge_integrations::Entity::find().filter(forge_integrations::Column::Host.eq(FORGEJO_HOST))
@@ -515,6 +540,68 @@ pub async fn rename_forgejo<C: ConnectionTrait>(
     Ok(())
 }
 
+/// プロジェクトの GitLab の連携行。GitHub・Forgejo と連携しているプロジェクトは `None`
+pub async fn find_gitlab_for_project<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+) -> Result<Option<GitlabIntegration>, DbErr> {
+    forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
+        .filter(forge_integrations::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+        .map(into_gitlab)
+        .transpose()
+}
+
+/// 連携行の id から GitLab の行を引く。GitLab の行でなければ `None`（受け口の宛先は連携ごと）
+pub async fn find_gitlab_by_id<C: ConnectionTrait>(
+    db: &C,
+    id: Uuid,
+) -> Result<Option<GitlabIntegration>, DbErr> {
+    forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
+        .filter(forge_integrations::Column::Id.eq(id))
+        .one(db)
+        .await?
+        .map(into_gitlab)
+        .transpose()
+}
+
+/// GitLab の連携行を新しく作る `ActiveModel`。`id` は Webhook の宛先に先に埋めるので呼び側が決める。
+/// `host_url` は許可の一覧と [`common::settings::canonical_instance_url`] を通した値だけを渡す。
+/// `repo_owner` / `repo_name` は API が返す `path_with_namespace` の表記で入れる
+#[allow(clippy::too_many_arguments)]
+pub fn new_gitlab(
+    id: Uuid,
+    project_id: Uuid,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    webhook_id: i64,
+    webhook_secret_enc: String,
+    created_by: Uuid,
+    created_at: DateTimeWithTimeZone,
+) -> forge_integrations::ActiveModel {
+    forge_integrations::ActiveModel {
+        id: Set(id),
+        project_id: Set(project_id),
+        host: Set(GITLAB_HOST.to_owned()),
+        host_url: Set(host_url.to_owned()),
+        installation_id: Set(None),
+        repo_owner: Set(repo_owner.to_owned()),
+        repo_name: Set(repo_name.to_owned()),
+        access_token_enc: Set(None),
+        token_expires_at: Set(None),
+        repo_id: Set(Some(repo_id)),
+        webhook_id: Set(Some(webhook_id)),
+        webhook_secret_enc: Set(Some(webhook_secret_enc)),
+        created_by: Set(created_by),
+        created_at: Set(created_at),
+    }
+}
+
 /// 連携行を消す（ホストを問わない）
 pub async fn delete<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<(), DbErr> {
     forge_integrations::Entity::delete_by_id(id)
@@ -525,6 +612,29 @@ pub async fn delete<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<(), DbErr> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gitlab_integration_debug_hides_the_stored_secret() {
+        let row = GitlabIntegration {
+            id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            host_url: "https://gitlab.example.com".into(),
+            repo_owner: "group/sub".into(),
+            repo_name: "app".into(),
+            repo_id: 7,
+            webhook_id: 8,
+            webhook_secret_enc: "CIPHERTEXT-SECRET".into(),
+            created_by: Uuid::new_v4(),
+            created_at: chrono::Utc::now().fixed_offset(),
+        };
+        // 行の Debug も、行を持つ enum の Debug も、暗号文を出さない（誤りの文・ログに混ざらない）
+        let direct = format!("{row:?}");
+        let wrapped = format!("{:?}", Integration::Gitlab(row));
+        for text in [direct, wrapped] {
+            assert!(!text.contains("CIPHERTEXT-SECRET"), "{text}");
+            assert!(text.contains("group/sub"), "{text}");
+        }
+    }
+
     use super::*;
 
     fn github_model() -> forge_integrations::Model {

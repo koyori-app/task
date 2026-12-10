@@ -7,6 +7,7 @@ import IntegrationsSection from '@/components/projects/IntegrationsSection.vue';
 import {
   forgetAuthorizeToken,
   forgetForgejoSelectToken,
+  forgetGitlabSelectToken,
   forgetSelectToken,
 } from '@/lib/github-select-token';
 
@@ -50,9 +51,16 @@ type MockOptions = {
   forgejoSelect?: boolean;
   /** POST /forgejo/connect を、この本文の 409 で失敗させる */
   forgejoConnectConflict?: string;
+  /** GitLab の連携の状態。省略時は GitLab を設定していない環境（404） */
+  gitlab?: 'connected' | 'not-connected';
+  /** GitLab の認可から戻った状態にする（選択トークンをフラグメントで渡す） */
+  gitlabSelect?: boolean;
+  /** POST /gitlab/connect を、この本文の 409 で失敗させる */
+  gitlabConnectConflict?: string;
 };
 
 const FORGEJO_URL = 'https://code.example.org';
+const GITLAB_URL = 'https://gitlab.example.org';
 
 const AUTHORIZE_TOKEN = 'story-authorize-token';
 const authorizedInstallations = [
@@ -67,6 +75,10 @@ function mockFetch(options: MockOptions = {}) {
     const original = globalThis.fetch;
     let connected = options.connected ?? false;
     let forgejoConnected = options.forgejo === 'connected';
+    let gitlabConnected = options.gitlab === 'connected';
+    if (options.gitlabSelect) {
+      window.history.replaceState(window.history.state, '', '#gitlab_select=story-gitlab-token');
+    }
     if (options.forgejoSelect) {
       window.history.replaceState(window.history.state, '', '#forgejo_select=story-forgejo-token');
     }
@@ -144,6 +156,35 @@ function mockFetch(options: MockOptions = {}) {
         forgejoConnected = true;
         return new Response(null, { status: 204 });
       }
+      if (options.gitlab && pathname.endsWith('/gitlab/integration')) {
+        if (method === 'DELETE') {
+          gitlabConnected = false;
+          return jsonResponse({ webhook_removed: true });
+        }
+        return jsonResponse({
+          connected: gitlabConnected,
+          host_url: gitlabConnected ? GITLAB_URL : null,
+          repo_owner: gitlabConnected ? 'koyori-app/platform' : null,
+          repo_name: gitlabConnected ? 'task' : null,
+          connected_at: gitlabConnected ? '2026-12-01T09:00:00Z' : null,
+          can_manage: options.canManage ?? true,
+          instances: [GITLAB_URL],
+        });
+      }
+      if (options.gitlab && method === 'GET' && pathname.endsWith('/gitlab/projects')) {
+        return jsonResponse({
+          projects: [
+            { id: 11, owner: 'koyori-app/platform', name: 'task' },
+            { id: 12, owner: 'koyori-app', name: 'ui' },
+          ],
+        });
+      }
+      if (options.gitlab && method === 'POST' && pathname.endsWith('/gitlab/connect')) {
+        if (options.gitlabConnectConflict)
+          return jsonResponse({ message: options.gitlabConnectConflict }, 409);
+        gitlabConnected = true;
+        return new Response(null, { status: 204 });
+      }
       return jsonResponse({ message: 'not-found' }, 404);
     });
     globalThis.fetch = fetchSpy;
@@ -154,6 +195,7 @@ function mockFetch(options: MockOptions = {}) {
       forgetAuthorizeToken(PROJECT_UUID);
       forgetSelectToken(PROJECT_UUID);
       forgetForgejoSelectToken(PROJECT_UUID);
+      forgetGitlabSelectToken(PROJECT_UUID);
     };
   };
 }
@@ -185,6 +227,7 @@ const meta = {
           'プロジェクト設定の連携セクション。GitHub 連携の状態表示・解除・Issue の取り込み開始を fetch モックで検証。' +
           'GitHub へ進むボタン（インストール・ユーザー認可）は外部 URL へ実遷移するため story では押さず、ユニットテストで担保。' +
           'Forgejo のカードは、Forgejo を設定した環境（GET /forgejo/integration が 404 でない）でだけ出る。' +
+          'GitLab のカードも同じく、GitLab を設定した環境（GET /gitlab/integration が 404 でない）でだけ出る。' +
           'Slack / Figma カードは API 実装後に追加予定。',
       },
     },
@@ -473,6 +516,80 @@ export const ForgejoDisconnectDialog: Story = {
     await expect(page.findByText('Forgejo 連携を解除しますか？')).resolves.toBeInTheDocument();
     await expect(
       page.findByText(/Forgejo 側に Webhook が残ることがあります/),
+    ).resolves.toBeInTheDocument();
+  },
+};
+
+export const GitlabNotConnected: Story = {
+  name: 'GitLab を設定した環境（GitHub と GitLab のカード）',
+  beforeEach: mockFetch({ gitlab: 'not-connected' }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findByText('GitLab')).resolves.toBeInTheDocument();
+    await waitFor(async () => {
+      await expect(canvas.getAllByRole('button', { name: '連携する' })).toHaveLength(2);
+    });
+  },
+};
+
+export const GitlabSelectProject: Story = {
+  name: 'GitLab のプロジェクトの選択（認可から戻った直後・入れ子の group）',
+  beforeEach: mockFetch({ gitlab: 'not-connected', gitlabSelect: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    await expect(
+      canvas.findByText('連携する GitLab のプロジェクトを選択'),
+    ).resolves.toBeInTheDocument();
+    await expect(canvas.findByText('koyori-app/platform/task')).resolves.toBeInTheDocument();
+
+    await user.click(canvas.getAllByRole('button', { name: '選択' })[0]!);
+    await expect(
+      canvas.findByText(`${GITLAB_URL}/koyori-app/platform/task`, { exact: false }),
+    ).resolves.toBeInTheDocument();
+  },
+};
+
+export const GitlabBotAccessMissing: Story = {
+  name: 'GitLab の bot が書き込めないプロジェクト（招待の案内）',
+  beforeEach: mockFetch({
+    gitlab: 'not-connected',
+    gitlabSelect: true,
+    gitlabConnectConflict: 'gitlab-bot-access-missing',
+  }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    await canvas.findByText('koyori-app/platform/task');
+    await user.click(canvas.getAllByRole('button', { name: '選択' })[0]!);
+    await expect(canvas.findByText(/Developer 以上の役で招いてから/)).resolves.toBeInTheDocument();
+  },
+};
+
+export const GitlabConnected: Story = {
+  name: 'GitLab と連携中（GitHub の「連携する」は押せない）',
+  beforeEach: mockFetch({ gitlab: 'connected' }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(
+      canvas.findByText(/GitLab と連携中です。GitHub に切り替えるには/),
+    ).resolves.toBeInTheDocument();
+    await expect(canvas.getByRole('button', { name: '連携する' })).toBeDisabled();
+    await expect(canvas.getByRole('button', { name: '連携を解除' })).toBeEnabled();
+  },
+};
+
+export const GitlabDisconnectDialog: Story = {
+  name: 'GitLab の解除ダイアログ（Webhook を消す旨）',
+  beforeEach: mockFetch({ gitlab: 'connected' }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await user.click(await canvas.findByRole('button', { name: '連携を解除' }));
+    await expect(page.findByText('GitLab 連携を解除しますか？')).resolves.toBeInTheDocument();
+    await expect(
+      page.findByText(/GitLab 側の Webhook は解除のときに消します/),
     ).resolves.toBeInTheDocument();
   },
 };

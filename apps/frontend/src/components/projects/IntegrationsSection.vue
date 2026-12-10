@@ -6,6 +6,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Button, Dialog, Input } from '@koyori-app/ui-vue';
 import { apiClient, fetchClient } from '@/lib/api-vue-query';
 import ForgejoIntegrationCard from '@/components/projects/ForgejoIntegrationCard.vue';
+import GitlabIntegrationCard from '@/components/projects/GitlabIntegrationCard.vue';
 import {
   forgetAuthorizeToken as discardAuthorizeToken,
   forgetSelectToken as discardSelectToken,
@@ -33,6 +34,8 @@ const GITHUB_AUTHORIZED_SELECT_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/github/authorized-installations/select' as const;
 const FORGEJO_INTEGRATION_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/forgejo/integration' as const;
+const GITLAB_INTEGRATION_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/integration' as const;
 
 /** 認可トークンが切れた（または使えなくなった）ときの案内 */
 const AUTHORIZE_EXPIRED_MESSAGE =
@@ -151,6 +154,20 @@ const forgejoQuery = useQuery(
 const forgejoIntegration = computed(() => forgejoQuery.data.value);
 /** 連携は 1 プロジェクトに 1 つ。Forgejo と連携中なら GitHub は繋げない */
 const forgejoConnected = computed(() => forgejoIntegration.value?.connected === true);
+
+// GitLab を設定していない環境でも 404 になり、カードを出さない
+const gitlabQuery = useQuery(
+  computed(() => ({
+    ...apiClient.queryOptions('get', GITLAB_INTEGRATION_PATH, {
+      params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
+    }),
+    retry: (count: number, error: unknown) => !isNotFound(error) && count < 3,
+  })),
+);
+const gitlabIntegration = computed(() => gitlabQuery.data.value);
+/** Forgejo か GitLab と連携中なら GitHub は繋げない */
+const gitlabConnected = computed(() => gitlabIntegration.value?.connected === true);
+const otherForgeConnected = computed(() => forgejoConnected.value || gitlabConnected.value);
 
 /**
  * 連携を変えられるか。式は backend が持ち、ここでは答えだけを使う。
@@ -370,7 +387,7 @@ async function startInstall() {
  * 取得に失敗しても GitHub へは自動で転送しない。
  */
 async function loadCandidates() {
-  if (!canManage.value || forgejoConnected.value) return;
+  if (!canManage.value || otherForgeConnected.value) return;
   await fetchCandidates();
 }
 
@@ -682,13 +699,16 @@ async function confirmDisconnect() {
           v-else
           type="button"
           class="shrink-0"
-          :disabled="!canManage || candidatesPending || forgejoConnected"
+          :disabled="!canManage || candidatesPending || otherForgeConnected"
           :label="candidatesPending ? '読み込み中…' : '連携する'"
           @click="loadCandidates"
         />
       </div>
       <p v-if="!integration?.connected && forgejoConnected" class="text-sm text-muted-foreground">
         Forgejo と連携中です。GitHub に切り替えるには、先に Forgejo の連携を解除してください。
+      </p>
+      <p v-if="!integration?.connected && gitlabConnected" class="text-sm text-muted-foreground">
+        GitLab と連携中です。GitHub に切り替えるには、先に GitLab の連携を解除してください。
       </p>
       <p v-if="!canManage" class="text-sm text-muted-foreground">
         連携の設定を変えられるのは、テナントのオーナーと Admin、プロジェクトの Admin です。
@@ -935,6 +955,27 @@ async function confirmDisconnect() {
         variant="tertiary"
         label="再試行"
         @click="() => forgejoQuery.refetch()"
+      />
+    </div>
+
+    <GitlabIntegrationCard
+      v-if="gitlabIntegration"
+      class="mt-3"
+      :tenant-id="tenantId"
+      :project-id="projectId"
+      :integration="gitlabIntegration"
+      :other-host-connected="integration?.connected === true || forgejoConnected"
+    />
+    <div
+      v-else-if="gitlabQuery.isError.value && !isNotFound(gitlabQuery.error.value)"
+      class="mt-3 flex items-center gap-3"
+    >
+      <p role="alert" class="text-sm text-destructive">GitLab の連携状態を取得できませんでした</p>
+      <Button
+        type="button"
+        variant="tertiary"
+        label="再試行"
+        @click="() => gitlabQuery.refetch()"
       />
     </div>
 

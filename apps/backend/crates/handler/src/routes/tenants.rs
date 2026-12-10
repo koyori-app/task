@@ -260,6 +260,10 @@ pub fn routes() -> OpenApiRouter<AppState> {
                 .nest(
                     "/{project_id}/forgejo",
                     crate::routes::forgejo::tenant_forgejo_routes(),
+                )
+                .nest(
+                    "/{project_id}/gitlab",
+                    crate::routes::gitlab::tenant_gitlab_routes(),
                 ),
         )
         .nest(

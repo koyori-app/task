@@ -40,6 +40,15 @@ const FORGEJO_PENDING_KEY = `${FORGEJO_STORAGE_KEY_PREFIX}:pending`;
 const FORGEJO_FRAGMENT_PARAM = 'forgejo_select';
 
 /**
+ * GitLab の選択トークン（GitLab の OAuth2 の認可のあと、プロジェクトを選ぶためのもの）。
+ *
+ * callback は `#gitlab_select=...` で返す。GitHub・Forgejo の選択トークンとは別のキーに退避する。
+ */
+const GITLAB_STORAGE_KEY_PREFIX = 'gitlab-select-token';
+const GITLAB_PENDING_KEY = `${GITLAB_STORAGE_KEY_PREFIX}:pending`;
+const GITLAB_FRAGMENT_PARAM = 'gitlab_select';
+
+/**
  * 退避したトークンと、それを受け取ったページのパス。
  *
  * パスを添えるのは、引き取り先を着地ページに限るため。プロジェクト ID は
@@ -57,6 +66,10 @@ function authorizeProjectKey(projectId: string) {
 
 function forgejoProjectKey(projectId: string) {
   return `${FORGEJO_STORAGE_KEY_PREFIX}:${projectId}`;
+}
+
+function gitlabProjectKey(projectId: string) {
+  return `${GITLAB_STORAGE_KEY_PREFIX}:${projectId}`;
 }
 
 /**
@@ -122,6 +135,7 @@ export function stashSelectTokenFromUrl() {
     [FRAGMENT_PARAM, PENDING_KEY],
     [AUTHORIZE_FRAGMENT_PARAM, AUTHORIZE_PENDING_KEY],
     [FORGEJO_FRAGMENT_PARAM, FORGEJO_PENDING_KEY],
+    [GITLAB_FRAGMENT_PARAM, GITLAB_PENDING_KEY],
   ] as const) {
     const token = hash.get(param);
     if (!token) continue;
@@ -243,4 +257,27 @@ export function forgetForgejoSelectToken(projectId: string) {
   if (typeof window === 'undefined') return;
   removeStorage(forgejoProjectKey(projectId));
   removeStorage(FORGEJO_PENDING_KEY);
+}
+
+/**
+ * このプロジェクト向けの GitLab の選択トークンを取り出す。
+ *
+ * 規則は {@link takeSelectToken} と同じ。
+ */
+export function takeGitlabSelectToken(projectId: string): string | null {
+  if (typeof window === 'undefined') return null;
+
+  const pending = takePendingToken(GITLAB_PENDING_KEY);
+  if (pending) {
+    writeStorage(gitlabProjectKey(projectId), pending);
+    return pending;
+  }
+  return readStorage(gitlabProjectKey(projectId));
+}
+
+/** 使い終わった（または無効になった）GitLab の選択トークンを捨てる */
+export function forgetGitlabSelectToken(projectId: string) {
+  if (typeof window === 'undefined') return;
+  removeStorage(gitlabProjectKey(projectId));
+  removeStorage(GITLAB_PENDING_KEY);
 }

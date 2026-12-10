@@ -139,9 +139,27 @@ fn backfill_schedule_key(job: &GithubWebhookJob, after: &str, page: u32) -> Stri
     )
 }
 
+/// GitLab の受け口が積んだ配信か（`event` の前置きで見分ける。GitHub の event 名とは混ざらない）。
+fn is_gitlab_delivery(job: &GithubWebhookJob) -> bool {
+    job.event.starts_with("gitlab:")
+}
+
 /// `issues` はタスクへ反映し、正規化済みの `push` はコミットを、`pull_request` は PR を、
 /// `create` / `delete` はブランチをタスクへリンクする。それ以外は受信をログに残すのみ。
 pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(), BoxDynError> {
+    // GitLab の受け取りは、受け口が署名を検めて積むだけで、中身の取り込みはまだ無い。
+    // 何もせず済ませる（落ちて再試行の列に残らないように、ここで返す）
+    if is_gitlab_delivery(&job) {
+        tracing::info!(
+            integration_id = %job.integration_id,
+            project_id = %job.project_id,
+            event = %job.event,
+            delivery_id = ?job.delivery_id,
+            "gitlab webhook received (no handler yet)"
+        );
+        return Ok(());
+    }
+
     // Forgejo の接続は繋ぎ直すたびに行の id（世代）が変わる。受信時の世代の行が無ければ、
     // 解除・切り替えの前に積まれたジョブなので何も書かない
     let forgejo = match job.forge_event.as_ref().map(event_repo) {
@@ -872,6 +890,31 @@ mod tests {
             panic!("元のジョブは push の正規化イベントを持つ");
         };
         assert_eq!(commits.len(), 1);
+    }
+
+    #[test]
+    fn gitlab_deliveries_are_recognised_by_the_event_prefix() {
+        let mut job = GithubWebhookJob {
+            integration_id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            event: "gitlab:Push Hook".into(),
+            delivery_id: Some("id".into()),
+            payload: serde_json::Value::Null,
+            forge_event: None,
+            backfill_page: None,
+        };
+        assert!(is_gitlab_delivery(&job));
+        for github_event in [
+            "push",
+            "pull_request",
+            "issues",
+            "create",
+            "delete",
+            "unknown",
+        ] {
+            job.event = github_event.into();
+            assert!(!is_gitlab_delivery(&job), "{github_event}");
+        }
     }
 
     /// デプロイ前に積まれていたジョブ（forge_event が無い）も読める

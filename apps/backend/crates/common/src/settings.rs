@@ -110,13 +110,21 @@ impl std::fmt::Debug for GitlabInstanceSettings {
 #[derive(Clone)]
 pub struct GitlabIntegrationSettings {
     pub instances: Vec<GitlabInstanceSettings>,
+    /// Webhook の署名の token と、選択トークン内の利用者のトークンを暗号化する鍵材料
+    pub token_encryption_key: String,
+    /// 連携の callback から戻す frontend のベース URL
+    pub frontend_base_url: String,
+    /// GitLab に登録する hook の宛先の基。連携ごとの宛先は `{base}/{integration_id}`
+    pub webhook_base_url: String,
 }
 
 impl std::fmt::Debug for GitlabIntegrationSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GitlabIntegrationSettings")
             .field("instances", &self.instances)
-            .finish()
+            .field("frontend_base_url", &self.frontend_base_url)
+            .field("webhook_base_url", &self.webhook_base_url)
+            .finish_non_exhaustive()
     }
 }
 
@@ -125,6 +133,11 @@ impl GitlabIntegrationSettings {
     pub fn instance(&self, raw: &str) -> Option<&GitlabInstanceSettings> {
         let url = canonical_instance_url(raw).ok()?;
         self.instances.iter().find(|instance| instance.url == url)
+    }
+
+    /// 連携 1 件ぶんの Webhook の宛先（受け口は連携ごとの URL）
+    pub fn webhook_url(&self, integration_id: impl std::fmt::Display) -> String {
+        format!("{}/{integration_id}", self.webhook_base_url)
     }
 }
 
@@ -330,6 +343,15 @@ impl Settings {
     pub fn any_forge_issue_sync_enabled(&self) -> bool {
         self.github_app.is_some() || self.forgejo.is_some()
     }
+
+    pub fn gitlab_enabled(&self) -> bool {
+        self.gitlab.is_some()
+    }
+
+    /// GitLab 連携の設定。無ければ 404（画面はカードを出さない）
+    pub fn require_gitlab(&self) -> Result<&GitlabIntegrationSettings, crate::error::AppError> {
+        self.gitlab.as_ref().ok_or(crate::error::AppError::NotFound)
+    }
 }
 
 /// docker-compose の `${VAR:-}` は未設定を空文字で渡すので、空は未設定として読む。
@@ -521,7 +543,9 @@ pub fn parse_gitlab_instances(
 }
 
 /// 環境変数から GitLab 連携の設定を読む。許したインスタンスが無ければ `None`。
-fn load_gitlab_settings() -> Result<Option<GitlabIntegrationSettings>, anyhow::Error> {
+fn load_gitlab_settings(
+    settings: &Settings,
+) -> Result<Option<GitlabIntegrationSettings>, anyhow::Error> {
     let instance_urls = env_var("GITLAB_INSTANCE_URLS");
     let client_id = env_var("GITLAB_CLIENT_ID");
     let client_secret = env_var("GITLAB_CLIENT_SECRET");
@@ -539,7 +563,27 @@ fn load_gitlab_settings() -> Result<Option<GitlabIntegrationSettings>, anyhow::E
     if instances.is_empty() {
         return Ok(None);
     }
-    Ok(Some(GitlabIntegrationSettings { instances }))
+    let token_encryption_key = env_var("GITLAB_TOKEN_ENCRYPTION_KEY")
+        .or_else(|| env_var("OAUTH_ENCRYPTION_KEY"))
+        .unwrap_or_default();
+    if token_encryption_key.len() < 32 {
+        anyhow::bail!(
+            "GITLAB_TOKEN_ENCRYPTION_KEY (or OAUTH_ENCRYPTION_KEY) must be at least 32 characters when GitLab is enabled"
+        );
+    }
+    let webhook_base_url = env_var("GITLAB_WEBHOOK_BASE_URL")
+        .unwrap_or_else(|| format!("{}/api/v1/gitlab/webhook", settings.public_origin()))
+        .trim_end_matches('/')
+        .to_string();
+    Ok(Some(GitlabIntegrationSettings {
+        instances,
+        token_encryption_key,
+        frontend_base_url: settings
+            .email_verification_app_url
+            .trim_end_matches('/')
+            .to_string(),
+        webhook_base_url,
+    }))
 }
 
 pub fn load_settings() -> Result<Settings, anyhow::Error> {
@@ -549,7 +593,6 @@ pub fn load_settings() -> Result<Settings, anyhow::Error> {
         .build()?;
 
     let github_app = load_github_app_settings(&config)?;
-    let gitlab = load_gitlab_settings()?;
 
     let mut settings: Settings = config
         .try_deserialize()
@@ -557,7 +600,7 @@ pub fn load_settings() -> Result<Settings, anyhow::Error> {
 
     settings.github_app = github_app;
     settings.forgejo = load_forgejo_settings(&settings)?;
-    settings.gitlab = gitlab;
+    settings.gitlab = load_gitlab_settings(&settings)?;
 
     settings
         .validate()
@@ -1192,9 +1235,12 @@ mod tests {
                 ..GitlabEnv::default()
             })
             .unwrap(),
+            token_encryption_key: "KEY-VALUE-0123456789-0123456789-0123".into(),
+            frontend_base_url: "https://app.example.com".into(),
+            webhook_base_url: "https://app.example.com/api/v1/gitlab/webhook".into(),
         };
         let debug = format!("{settings:?}");
-        for secret in ["ID-VALUE", "SECRET-VALUE", "BOT-VALUE"] {
+        for secret in ["ID-VALUE", "SECRET-VALUE", "BOT-VALUE", "KEY-VALUE"] {
             assert!(
                 !debug.contains(secret),
                 "{secret} が Debug に出ている: {debug}"
@@ -1207,7 +1253,15 @@ mod tests {
     fn gitlab_instance_lookup_is_exact_after_canonicalization() {
         let settings = GitlabIntegrationSettings {
             instances: parse_gitlab_instances(&gitlab_env("https://example.org/gitlab")).unwrap(),
+            token_encryption_key: "k".repeat(32),
+            frontend_base_url: "https://app.example.com".into(),
+            webhook_base_url: "https://app.example.com/api/v1/gitlab/webhook".into(),
         };
+        // 受け口の宛先は連携ごと
+        assert_eq!(
+            settings.webhook_url("abc"),
+            "https://app.example.com/api/v1/gitlab/webhook/abc"
+        );
         assert!(
             settings
                 .instance("https://EXAMPLE.org:443/gitlab/")
