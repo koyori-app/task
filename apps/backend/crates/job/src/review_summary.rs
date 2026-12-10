@@ -32,7 +32,9 @@ use uuid::Uuid;
 
 use common::cache::redis::RedisConnection;
 use common::settings::Settings;
-use service::forge::integration::{ForgejoIntegration, GithubIntegration, Integration};
+use service::forge::integration::{
+    ForgejoIntegration, GithubIntegration, GitlabIntegration, Integration,
+};
 use service::github::pr_comments::{
     ApproveOutcome, ApproveTarget, RequestChangesOutcome, RequestChangesTarget, RevokedReviewer,
 };
@@ -373,6 +375,13 @@ enum Forge<'a> {
         /// 要約コメントの持ち主（Bot のユーザー ID）
         bot_user_id: i64,
     },
+    /// 要約の note だけを出す。承認も変更の要求もしない（`service::gitlab::review_summary`）
+    Gitlab {
+        integration: &'a GitlabIntegration,
+        bot: service::gitlab::client::GitlabClient,
+        /// 要約の note の持ち主（Bot の利用者 id）
+        bot_user_id: i64,
+    },
 }
 
 /// 投稿の前に読む PR の状態。
@@ -396,6 +405,7 @@ impl Forge<'_> {
         match self {
             Self::Github { .. } => "GitHub",
             Self::Forgejo { .. } => "Forgejo",
+            Self::Gitlab { .. } => "GitLab",
         }
     }
 
@@ -403,6 +413,7 @@ impl Forge<'_> {
         match self {
             Self::Github { integration, .. } => &integration.repo_owner,
             Self::Forgejo { integration, .. } => &integration.repo_owner,
+            Self::Gitlab { integration, .. } => &integration.repo_owner,
         }
     }
 
@@ -410,6 +421,7 @@ impl Forge<'_> {
         match self {
             Self::Github { integration, .. } => &integration.repo_name,
             Self::Forgejo { integration, .. } => &integration.repo_name,
+            Self::Gitlab { integration, .. } => &integration.repo_name,
         }
     }
 
@@ -422,6 +434,10 @@ impl Forge<'_> {
             ),
             Self::Forgejo { integration, .. } => (
                 service::forge::integration::FORGEJO_HOST,
+                &integration.host_url,
+            ),
+            Self::Gitlab { integration, .. } => (
+                service::forge::integration::GITLAB_HOST,
                 &integration.host_url,
             ),
         }
@@ -464,6 +480,23 @@ impl Forge<'_> {
                     head_sha: Some(pr.head.sha),
                     open: pr.state == "open",
                     title: pr.title,
+                })
+            }
+            Self::Gitlab {
+                integration, bot, ..
+            } => {
+                let mr = bot
+                    .merge_request(
+                        &service::gitlab::client::ProjectRef::Id(integration.repo_id),
+                        i64::from(number),
+                    )
+                    .await?;
+                Ok(PrMeta {
+                    author_login: Some(mr.author.username),
+                    author_id: Some(mr.author.id),
+                    head_sha: mr.sha,
+                    open: mr.state == "opened",
+                    title: mr.title,
                 })
             }
         }
@@ -513,6 +546,22 @@ impl Forge<'_> {
                 },
             )
             .await?),
+            Self::Gitlab {
+                integration,
+                bot,
+                bot_user_id,
+            } => Ok(service::gitlab::review_summary::upsert_summary_note(
+                bot,
+                &service::gitlab::review_summary::SummaryNote {
+                    repo_id: integration.repo_id,
+                    number,
+                    marker,
+                    bot_user_id: *bot_user_id,
+                    known_note_id: known_comment_id,
+                    body,
+                },
+            )
+            .await?),
         }
     }
 
@@ -542,6 +591,8 @@ impl Forge<'_> {
                 marker,
             )
             .await?),
+            // 変更の要求を出さないので、取り消した人も無い
+            Self::Gitlab { .. } => Ok(Some(Vec::new())),
         }
     }
 
@@ -563,6 +614,7 @@ impl Forge<'_> {
                 )
                 .await
             }
+            Self::Gitlab { .. } => Ok(Vec::new()),
         }
     }
 
@@ -595,6 +647,7 @@ impl Forge<'_> {
                 access_token: t.access_token,
                 user_id: t.forgejo_user_id,
             })),
+            Self::Gitlab { .. } => Ok(None),
         }
     }
 
@@ -631,6 +684,7 @@ impl Forge<'_> {
                 let client = Self::user_client(state, integration, token)?;
                 service::forgejo::pr_comments::approve_pull_request(&client, target).await
             }
+            Self::Gitlab { .. } => Err(anyhow::anyhow!("gitlab approvals are not supported")),
         }
     }
 
@@ -649,6 +703,7 @@ impl Forge<'_> {
                 let client = Self::user_client(state, integration, token)?;
                 service::forgejo::pr_comments::request_changes(&client, target).await
             }
+            Self::Gitlab { .. } => Err(anyhow::anyhow!("gitlab change requests are not supported")),
         }
     }
 }
@@ -739,10 +794,25 @@ async fn update_summary(
                 bot_user_id,
             }
         }
-        Some(Integration::Gitlab(_)) => {
-            // GitLab への要約の投稿はまだ無い（連携の行は G2 で作る）
-            tracing::debug!(project_id = %job.project_id, "gitlab review summary is not supported; skipping");
-            return Ok(());
+        Some(Integration::Gitlab(integration)) => {
+            let Some(gitlab) = state.settings.gitlab.as_ref() else {
+                tracing::warn!("gitlab is not configured; skipping review summary");
+                return Ok(());
+            };
+            let bot = service::gitlab::client::bot_client(gitlab, &integration.host_url)?;
+            let bot_user_id = match bot.current_user().await {
+                Ok(user) => user.id,
+                Err(e) if matches!(e.status(), Some(401 | 403)) => {
+                    tracing::warn!(error = %e, project_id = %job.project_id, "gitlab refused the bot token; skipping review summary");
+                    return Ok(());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            Forge::Gitlab {
+                integration,
+                bot,
+                bot_user_id,
+            }
         }
         None => {
             tracing::debug!(project_id = %job.project_id, "no forge integration; skipping review summary");
@@ -793,6 +863,14 @@ async fn update_summary(
                 .await?;
                 txn.commit().await?;
                 (meta.head_sha, meta.open, meta.author_id)
+            }
+            // GitLab の一時的な失敗は、再試行すれば鮮度まで出せる
+            Err(e)
+                if matches!(forge, Forge::Gitlab { .. })
+                    && e.downcast_ref::<service::gitlab::client::GitlabError>()
+                        .is_some_and(service::gitlab::review_summary::is_transient) =>
+            {
+                return Err(e.into());
             }
             Err(e) => {
                 // 取れなければ鮮度を確かめられない。本文は「鮮度不明」になり、
@@ -858,9 +936,25 @@ async fn update_summary(
     let known_comment_id =
         service::reviews::summary_comment_id(&state.db, job.project_id, repo, job.pr_number)
             .await?;
-    let comment_id = forge
+    let comment_id = match forge
         .upsert_summary_comment(state, job.pr_number, &marker, known_comment_id, &body)
-        .await?;
+        .await
+    {
+        Ok(id) => id,
+        // Bot の権限の不足は再送しても変わらない
+        Err(e)
+            if matches!(forge, Forge::Gitlab { .. })
+                && matches!(
+                    e.downcast_ref::<service::gitlab::client::GitlabError>()
+                        .and_then(|e| e.status()),
+                    Some(401 | 403)
+                ) =>
+        {
+            tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "gitlab refused the review summary note");
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     if known_comment_id != Some(comment_id) {
         service::reviews::cache_summary_comment_id(
@@ -879,6 +973,12 @@ async fn update_summary(
         comment_id,
         "review summary comment updated"
     );
+
+    // GitLab は note だけを出す。Bot の承認は必須の承認の数に数えられうるので付けず、
+    // 本人の名義の承認は書き込める本人の token が無いので出せない
+    if matches!(forge, Forge::Gitlab { .. }) {
+        return Ok(());
+    }
 
     // merge_ready は現在の head とレビューした commit の一致まで見ている
     if let (true, true, Some(commit_sha), Some(reviewer_id)) = (
