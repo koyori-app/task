@@ -4,7 +4,7 @@
 //! GitHub の連携 API・抜粋の側は `github_http_integration.rs` のシナリオ 19 と
 //! `github_snippets_integration.rs` が見る。
 
-use crate::common::{TestApp, insert_forgejo_integration};
+use crate::common::{TestApp, insert_forgejo_integration, insert_gitlab_integration};
 use crate::forge_commit_links_integration::{
     REPO_NAME, REPO_OWNER, insert_integration, queued_jobs, sign, unique_installation_id,
 };
@@ -112,4 +112,148 @@ async fn github_webhook_for_a_repo_only_forgejo_connects_is_like_no_integration(
         assert_eq!(post_webhook(&app, event, &body).await, expected, "{event}");
     }
     assert!(queued_jobs(&app, forgejo.project_id).await.is_empty());
+}
+
+const GITLAB_COM: &str = "https://gitlab.com";
+const GITLAB_SELF_HOSTED: &str = "https://code.example.org/gitlab";
+
+/// GitLab の行は DB に入り、`Integration::Gitlab` として往復する。入れ子の group を含む
+/// owner・サブパスの host_url がそのまま残り、GitHub の行としては引かれない（TASK-211）
+#[tokio::test]
+async fn gitlab_integration_round_trips_through_the_table() {
+    let app = TestApp::new_with_github().await;
+    let owner = app.insert_user(false, false).await;
+    let project = app.insert_tenant_project(owner.id).await;
+    let row = insert_gitlab_integration(
+        &app.state.db,
+        project.project_id,
+        GITLAB_SELF_HOSTED,
+        "group/sub",
+        "app",
+        77,
+        owner.id,
+    )
+    .await;
+
+    let found = service::forge::integration::find_for_project(&app.state.db, project.project_id)
+        .await
+        .expect("find")
+        .expect("integration");
+    let service::forge::integration::Integration::Gitlab(gitlab) = &found else {
+        panic!("GitLab の行になる: {found:?}");
+    };
+    assert_eq!(gitlab.id, row.id);
+    assert_eq!(gitlab.host_url, GITLAB_SELF_HOSTED);
+    assert_eq!(
+        (gitlab.repo_owner.as_str(), gitlab.repo_name.as_str()),
+        ("group/sub", "app")
+    );
+    assert_eq!((gitlab.repo_id, gitlab.webhook_id), (77, 78));
+    assert_eq!(found.host(), "gitlab");
+
+    // GitHub の経路は GitLab の行を引かない
+    assert!(
+        service::forge::integration::find_github_for_project(&app.state.db, project.project_id)
+            .await
+            .expect("find github")
+            .is_none()
+    );
+
+    // RepoRef はホスト・host_url・多段の owner をそのまま持つ
+    let repo = service::reviews::RepoRef::from_integration(Some(&found));
+    assert_eq!(
+        (
+            repo.host.as_str(),
+            repo.host_url.as_str(),
+            repo.owner.as_str(),
+            repo.name.as_str()
+        ),
+        ("gitlab", GITLAB_SELF_HOSTED, "group/sub", "app")
+    );
+    assert_eq!(repo.integration_id, Some(row.id));
+    assert!(repo.is_linked());
+}
+
+/// gitlab.com と self-hosted に同じ `owner/name` の PR #N があると、host を省いた読みは
+/// 曖昧（409 の規則）で、host_url を渡せば決まる。現在の連携先が GitLab ならそれが先に決める
+#[tokio::test]
+async fn same_gitlab_repo_on_two_instances_is_ambiguous_without_the_host_url() {
+    use entity::reviews;
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+    use service::reviews::{ReviewError, resolve_historical_repo_scope};
+
+    let app = TestApp::new_with_github().await;
+    let owner = app.insert_user(false, false).await;
+    let project = app.insert_tenant_project(owner.id).await;
+    for host_url in [GITLAB_COM, GITLAB_SELF_HOSTED] {
+        reviews::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_id: Set(project.project_id),
+            repo_owner: Set("group/sub".into()),
+            repo_name: Set("app".into()),
+            host: Set("gitlab".into()),
+            host_url: Set(host_url.into()),
+            reviewer_id: Set(owner.id),
+            pr_number: Set(7),
+            round: Set(1),
+            head_sha: Set("1".repeat(40)),
+            summary: Set(String::new()),
+            created_at: Set(chrono::Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&app.state.db)
+        .await
+        .expect("insert round");
+    }
+    let resolve = |host: Option<&'static str>, host_url: Option<&'static str>| {
+        resolve_historical_repo_scope(
+            &app.state.db,
+            project.project_id,
+            7,
+            "group/sub",
+            "app",
+            host,
+            host_url,
+        )
+    };
+
+    // 連携が無く、ホストも host_url も省くと決められない。host だけでは gitlab が 2 つ残る
+    assert!(matches!(
+        resolve(None, None).await,
+        Err(ReviewError::AmbiguousPullRequestHost)
+    ));
+    assert!(matches!(
+        resolve(Some("gitlab"), None).await,
+        Err(ReviewError::AmbiguousPullRequestHost)
+    ));
+    // host_url まで渡せば決まる
+    for host_url in [GITLAB_COM, GITLAB_SELF_HOSTED] {
+        let repo = resolve(Some("gitlab"), Some(host_url))
+            .await
+            .expect("resolved");
+        assert_eq!(
+            (repo.host.as_str(), repo.host_url.as_str()),
+            ("gitlab", host_url)
+        );
+        assert_eq!(repo.owner, "group/sub");
+    }
+    // 同じ名前の GitHub のラウンドは混ざらない（host が違えば候補に入らない）
+    assert!(matches!(
+        resolve(Some("github"), None).await,
+        Ok(repo) if repo.host == "github"
+    ));
+
+    // 現在の連携先が self-hosted の GitLab なら、host を省いた読みはそれに決まる
+    insert_gitlab_integration(
+        &app.state.db,
+        project.project_id,
+        GITLAB_SELF_HOSTED,
+        "group/sub",
+        "app",
+        5,
+        owner.id,
+    )
+    .await;
+    let repo = resolve(None, None).await.expect("current integration");
+    assert_eq!(repo.host_url, GITLAB_SELF_HOSTED);
 }

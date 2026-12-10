@@ -739,6 +739,11 @@ async fn update_summary(
                 bot_user_id,
             }
         }
+        Some(Integration::Gitlab(_)) => {
+            // GitLab への要約の投稿はまだ無い（連携の行は G2 で作る）
+            tracing::debug!(project_id = %job.project_id, "gitlab review summary is not supported; skipping");
+            return Ok(());
+        }
         None => {
             tracing::debug!(project_id = %job.project_id, "no forge integration; skipping review summary");
             return Ok(());
