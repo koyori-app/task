@@ -351,12 +351,26 @@ watch(
   () =>
     unscheduledOpen.value &&
     unscheduledListQuery.hasNextPage.value &&
+    // 失敗したら止める（失敗しても hasNextPage は true のままなので、見ないと同じ要求を繰り返す）。
+    // 再試行か取り直しが通ると誤りが消え、残りを読み続ける
+    !unscheduledListQuery.isError.value &&
     // 背景の取り直しが済んでから読む（続きを読むと走っている取り直しが取り消され、新しい一ページ目が捨てられる）
     !unscheduledListQuery.isFetching.value,
   (more) => {
     if (more) void unscheduledListQuery.fetchNextPage();
   },
 );
+// 取り直しの間は前の誤りを出さない（開き直した時に残さない）。続きの再試行の間は出したままにする
+const unscheduledListFailed = computed(
+  () =>
+    unscheduledListQuery.isFetchNextPageError.value ||
+    (unscheduledListQuery.isError.value && !unscheduledListQuery.isFetching.value),
+);
+function retryUnscheduledList() {
+  if (unscheduledListQuery.isFetching.value) return;
+  if (unscheduledListQuery.isFetchNextPageError.value) void unscheduledListQuery.fetchNextPage();
+  else void unscheduledListQuery.refetch();
+}
 function openUnscheduledList() {
   unscheduledWanted.value = true;
 }
@@ -1007,6 +1021,14 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
             }}</span>
             <span class="block truncate text-sm">{{ task.title }}</span>
           </button>
+          <LoadErrorState
+            v-if="unscheduledListFailed"
+            class="shrink-0"
+            :message="
+              unscheduledListQuery.hasNextPage.value ? '続きを読み込めませんでした' : undefined
+            "
+            @retry="retryUnscheduledList"
+          />
         </div>
       </div>
     </Drawer>

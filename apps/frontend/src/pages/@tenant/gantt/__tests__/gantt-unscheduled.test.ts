@@ -157,7 +157,15 @@ function runIdle() {
 }
 
 function mountUnscheduled() {
-  const gates = { firstPage: null as null | Promise<void>, count: null as null | Promise<void> };
+  const gates = {
+    firstPage: null as null | Promise<void>,
+    count: null as null | Promise<void>,
+    /** 続きのページ（カーソルつき）の応答を止める */
+    nextPage: null as null | Promise<void>,
+    /** 失敗させるページの先頭の位置（0 は一ページ目） */
+    fail: new Set<number>(),
+  };
+  let failures = 0;
   GET.mockImplementation(async (path: string, { params }: { params: { query: Query } }) => {
     const q = params.query;
     if (path.endsWith('/schedule/relations')) return { data: { relations: [], truncated: false } };
@@ -168,6 +176,12 @@ function mountUnscheduled() {
     if (path.endsWith('/schedule/unscheduled')) {
       const start = Number(q.cursor ?? 0);
       if (start === 0 && gates.firstPage) await gates.firstPage;
+      if (start > 0 && gates.nextPage) await gates.nextPage;
+      if (gates.fail.has(start)) {
+        // 要求を繰り返す作りに戻った時に、メモリを使い切る前に止めて数の assert で落とす
+        if (++failures > 10) await new Promise(() => {});
+        return { error: { message: 'boom' } };
+      }
       const matched = UNSCHEDULED_1001.filter((t) => serverMatches(t, q));
       // 応答ごとに写しを返す（本物の API と同じく、前の応答の物を後から書き換えない）
       const tasks = matched.slice(start, start + PER_PAGE).map((t) => ({ ...t }));
@@ -387,5 +401,150 @@ describe('ガントの期間なし（件数と一覧）', () => {
     expect(drawerOpen(wrapper)).toBe(true);
     // 開いた時は先読みの分ですぐ出し、背景で一回取り直す
     expect(firstPages(['u-c'])).toHaveLength(2);
+  });
+});
+
+describe('ガントの期間なしの一覧の読み込みの失敗', () => {
+  const cursors = () =>
+    calls('/schedule/unscheduled').map(
+      ([, { params }]) => params.query.cursor as string | undefined,
+    );
+  const rows = (wrapper: ReturnType<typeof mount>) =>
+    wrapper.findAll('[data-testid="gantt-unscheduled-list"] > button');
+  const failure = (wrapper: ReturnType<typeof mount>) =>
+    wrapper.find('[data-testid="gantt-unscheduled-list"] [role="alert"]');
+  const retry = (wrapper: ReturnType<typeof mount>) => failure(wrapper).get('button');
+  const open = async (wrapper: ReturnType<typeof mount>) => {
+    await wrapper.get('[data-testid="gantt-unscheduled"]').trigger('click');
+    await settle();
+  };
+  const close = async (wrapper: ReturnType<typeof mount>) => {
+    wrapper.getComponent({ name: 'Drawer' }).props('onClose')();
+    await settle();
+  };
+
+  it('続きのページが失敗し続けても要求を繰り返さず、読めた分と誤りを出す。再試行は一度に一回だけ撃つ', async () => {
+    const { wrapper, gates } = mountUnscheduled();
+    await settle();
+    gates.fail.add(200);
+    await open(wrapper);
+    expect(cursors()).toEqual([undefined, '200']);
+    expect(rows(wrapper)).toHaveLength(200);
+    expect(failure(wrapper).text()).toContain('続きを読み込めませんでした');
+    // 待っても増えない
+    await settle();
+    expect(cursors()).toEqual([undefined, '200']);
+
+    // 応答を待つ間に重ねて押しても、要求は一つ。また失敗したら、また止まる
+    let release!: () => void;
+    gates.nextPage = new Promise((resolve) => (release = resolve));
+    const button = retry(wrapper);
+    await button.trigger('click');
+    await button.trigger('click');
+    await settle();
+    expect(cursors()).toEqual([undefined, '200', '200']);
+    release();
+    await settle();
+    expect(cursors()).toEqual([undefined, '200', '200']);
+    expect(failure(wrapper).exists()).toBe(true);
+  });
+
+  it('再試行が通ると誤りを消し、失敗したページから残りを最後まで読む', async () => {
+    const { wrapper, gates } = mountUnscheduled();
+    await settle();
+    gates.fail.add(400);
+    await open(wrapper);
+    expect(cursors()).toEqual([undefined, '200', '400']);
+    expect(rows(wrapper)).toHaveLength(400);
+
+    gates.fail.clear();
+    await retry(wrapper).trigger('click');
+    await settle();
+    expect(cursors()).toEqual([undefined, '200', '400', '400', '600', '800', '1000']);
+    expect(rows(wrapper)).toHaveLength(1001);
+    expect(failure(wrapper).exists()).toBe(false);
+  });
+
+  it('開き直すと前の誤りを見せずに取り直し、続きを一度だけ試す', async () => {
+    const { wrapper, gates } = mountUnscheduled();
+    await settle();
+    gates.fail.add(200);
+    await open(wrapper);
+    expect(failure(wrapper).exists()).toBe(true);
+    await close(wrapper);
+    expect(cursors()).toEqual([undefined, '200']);
+
+    // まだ失敗する: 取り直しと続きを一度ずつ撃って止まる
+    await open(wrapper);
+    expect(cursors()).toEqual([undefined, '200', undefined, '200']);
+    expect(failure(wrapper).exists()).toBe(true);
+    await close(wrapper);
+
+    // 直った: 取り直しの間は前の誤りを出さず、最後まで読む
+    gates.fail.clear();
+    let release!: () => void;
+    gates.firstPage = new Promise((resolve) => (release = resolve));
+    await open(wrapper);
+    expect(drawerOpen(wrapper)).toBe(true);
+    expect(rows(wrapper)).toHaveLength(200);
+    expect(failure(wrapper).exists()).toBe(false);
+    release();
+    await settle();
+    expect(rows(wrapper)).toHaveLength(1001);
+    expect(failure(wrapper).exists()).toBe(false);
+  });
+
+  it('背景の取り直しが失敗したら、続きを読みに行かずに誤りを出し、再試行で取り直して最後まで読む', async () => {
+    const { wrapper, gates } = mountUnscheduled();
+    await settle();
+    runIdle();
+    await settle();
+    gates.fail.add(0);
+    await open(wrapper);
+    // 先読みの一ページ目と、失敗した取り直し
+    expect(cursors()).toEqual([undefined, undefined]);
+    expect(rows(wrapper)).toHaveLength(200);
+    expect(failure(wrapper).exists()).toBe(true);
+    await retry(wrapper).trigger('click');
+    await settle();
+    expect(cursors()).toEqual([undefined, undefined, undefined]);
+    expect(failure(wrapper).exists()).toBe(true);
+
+    gates.fail.clear();
+    await retry(wrapper).trigger('click');
+    await settle();
+    expect(rows(wrapper)).toHaveLength(1001);
+    expect(failure(wrapper).exists()).toBe(false);
+  });
+
+  it('一ページ目から読めない時も誤りを出し、再試行で最後まで読む', async () => {
+    const { wrapper, gates } = mountUnscheduled();
+    await settle();
+    gates.fail.add(0);
+    await open(wrapper);
+    expect(drawerOpen(wrapper)).toBe(true);
+    expect(cursors()).toEqual([undefined]);
+    expect(failure(wrapper).text()).toContain('読み込みに失敗しました');
+
+    gates.fail.clear();
+    await retry(wrapper).trigger('click');
+    await settle();
+    expect(rows(wrapper)).toHaveLength(1001);
+    expect(failure(wrapper).exists()).toBe(false);
+  });
+
+  it('開いたまま絞りを替えると、前の絞りの誤りを残さず、新しい絞りで最後まで読む', async () => {
+    const { wrapper, gates } = mountUnscheduled();
+    await settle();
+    gates.fail.add(200);
+    await open(wrapper);
+    expect(failure(wrapper).exists()).toBe(true);
+
+    gates.fail.clear();
+    page.ctx.urlParsed.searchAll = { member: ['u-c'] };
+    await settle();
+    expect(rows(wrapper)).toHaveLength(333);
+    expect(failure(wrapper).exists()).toBe(false);
+    expect(cursors()).toEqual([undefined, '200', undefined, '200']);
   });
 });
