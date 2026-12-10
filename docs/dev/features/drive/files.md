@@ -2,7 +2,7 @@
 title: Drive のファイル
 description: Drive のファイルのアップロード・一覧・本文の更新と配信、タスクへの添付と本文からの参照、本文の索引と検索
 status: partial
-updated: 2026-12-04
+updated: 2026-12-10
 slug: dev/features/drive/files
 sidebar:
   order: 1
@@ -221,7 +221,7 @@ NUL 文字（`U+0000`）は索引に入れる前に除く。ストレージの�
 
 `project_id` がセットされているときは `folder_id` も非 NULL でなければならない。DB の CHECK 制約（`project_id IS NULL OR folder_id IS NOT NULL`）と entity の `before_save` の両方で強制する。`url` の列は持たず、API の応答を作るときに URL を組み立てる。
 
-列の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs)、`content_hash` は [m20261016005000_drive_files_content_hash.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261016005000_drive_files_content_hash.rs)、`task_attachments.source` は [m20261016010000_task_attachments_source.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261016010000_task_attachments_source.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 `drive_file_sections` は Markdown ファイルの本文の索引で、列は次のとおりである。
 
@@ -233,7 +233,7 @@ NUL 文字（`U+0000`）は索引に入れる前に除く。ストレージの�
 | `heading_path` | VARCHAR[] | NOT NULL | 見出しの経路（祖先から自分まで） |
 | `body` | TEXT | NOT NULL | 節の本文。`pg_trgm` の GIN 索引（`idx_drive_file_sections_body_trgm`）を張る |
 
-`(drive_file_id, position)` は一意である。`tenant_id` と `project_id` は持たない。版と差分も持たず、保存のたびにそのファイルの行を入れ直す。定義は [m20261121000000_drive_file_sections.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261121000000_drive_file_sections.rs) にある。
+`(drive_file_id, position)` は一意である。`tenant_id` と `project_id` は持たない。版と差分も持たず、保存のたびにそのファイルの行を入れ直す。定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 `drive_file_revisions` はファイルの版で、列は次のとおりである。共同編集の状態の表（`drive_file_collab`・`drive_file_collab_updates`）は[ドキュメントの共同編集のデータ](/dev/design/document-collab#データ)に書く。
 
@@ -246,7 +246,7 @@ NUL 文字（`U+0000`）は索引に入れる前に除く。ストレージの�
 | `created_at` | TIMESTAMPTZ | NOT NULL | |
 | `updated_at` | TIMESTAMPTZ | NOT NULL | 共同編集の flush が版を上書きすると変わる |
 
-`(file_id, created_at)` に索引を張る。版の本文は Drive の保存容量に数えない。定義は [m20261204000000_drive_file_collab.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261204000000_drive_file_collab.rs) にある。
+`(file_id, created_at)` に索引を張る。版の本文は Drive の保存容量に数えない。定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

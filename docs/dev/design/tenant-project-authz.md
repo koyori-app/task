@@ -1,7 +1,7 @@
 ---
 title: テナントとプロジェクトの認可
 description: 誰がどのテナント・プロジェクトに入れるかの判定と、継承・明示 ACE・招待の規則
-updated: 2026-11-28
+updated: 2026-12-10
 sidebar:
   order: 1
 ---
@@ -109,9 +109,9 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 
 `UNIQUE (tenant_id, user_id)` と `user_id` 単独の索引を張る。前者の索引は先頭列が `tenant_id` なので、`user_id` だけで引く経路（ログインごとに通る 2FA 強制の判定、テナント一覧）には効かない。
 
-オーナーは `tenant_members` に行を持たないので、その所属は `tenants` の `owner_department` / `owner_position` / `owner_team`（`TEXT` NULL。形式は上の 3 列と同じ）に持つ。列の定義は [m20261104000000_tenants_owner_org_profile.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261104000000_tenants_owner_org_profile.rs) にある。
+オーナーは `tenant_members` に行を持たないので、その所属は `tenants` の `owner_department` / `owner_position` / `owner_team`（`TEXT` NULL。形式は上の 3 列と同じ）に持つ。列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
-列の定義は [m20260818000000_tenant_members.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260818000000_tenant_members.rs) と [m20261021000000_tenant_members_org_profile.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261021000000_tenant_members_org_profile.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ### オーナーの所属
 
@@ -148,7 +148,7 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 | `expires_at` | `TIMESTAMPTZ` NOT NULL | 発行・再送から 7 日 |
 | `created_at` | `TIMESTAMPTZ` NOT NULL | |
 
-`UNIQUE (tenant_id, email)`。承諾・辞退・取り消しで行を消すので、行があること = 保留中である。宛先で絞り込んで作成日時と ID の降順で検索するため、`(email, created_at DESC, id DESC)` の索引 `idx_tenant_invitations_email` を置く。列の定義は [m20261002000000_tenant_invitations.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261002000000_tenant_invitations.rs) にある。
+`UNIQUE (tenant_id, email)`。承諾・辞退・取り消しで行を消すので、行があること = 保留中である。宛先で絞り込んで作成日時と ID の降順で検索するため、`(email, created_at DESC, id DESC)` の索引 `idx_tenant_invitations_email` を置く。列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 規則は次のとおりである。
 

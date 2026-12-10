@@ -1,7 +1,7 @@
 ---
 title: タスクの類似検索
 description: pg_trgm による title の trigram 類似度で、曖昧検索と類似タスク候補を実現する設計
-updated: 2026-11-04
+updated: 2026-12-10
 sidebar:
   order: 3
 ---
@@ -83,7 +83,7 @@ sidebar:
 
 ### マイグレーション
 
-[m20261020000000_tasks_title_trgm.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261020000000_tasks_title_trgm.rs) が `pg_trgm` 拡張（`IF NOT EXISTS`）と GIN index `idx_tasks_title_trgm` を足す。判断は次のとおりである。
+初期スキーマ（[m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql)）が `pg_trgm` 拡張（`IF NOT EXISTS`）と GIN index `idx_tasks_title_trgm` を作る。判断は次のとおりである。
 
 - 対象は title のみである。description は index が大きくなる割に、重複判定・候補提示には title で足りる。description の全文検索は `search_vector` を残す
 - 起動時の SeaORM `sync()` は TASK-697 で無くなり、拡張と index を作るのは migration だけ。migration の適用自体は e2e CI の起動（`e2e/scripts/start-backend.sh` が実 migration バイナリで適用してから backend を起動）で踏まれ、失敗すれば全ケースが落ちる

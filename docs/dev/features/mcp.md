@@ -2,7 +2,7 @@
 title: MCP サーバー
 description: MCP クライアントが PAT か OAuth でタスクを読み書きし、ドライブの Markdown を読めるエンドポイント
 status: partial
-updated: 2026-12-02
+updated: 2026-12-10
 sidebar:
   order: 7
 ---
@@ -281,7 +281,7 @@ UUID は確かめずに API へ渡す。
 | `consumed_at` | TIMESTAMPTZ | NULL 可 | リフレッシュトークンを新しいものに替えた時刻 |
 | `created_at` | TIMESTAMPTZ | NOT NULL | |
 
-列の定義は [m20261119000000_oauth_grants.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261119000000_oauth_grants.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 認可コードと、取得したクライアントの文書は Redis に置く。
 
