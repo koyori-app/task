@@ -274,8 +274,6 @@ const unscheduledCountQuery = useQuery({
 /** 一覧を押した（読み始めた）か。一枚目が届いてから開く */
 const unscheduledWanted = ref(false);
 const unscheduledOpen = ref(false);
-/** 先読みした一ページ目を、開く時に取り直さずに使う間（タスクの更新で invalidate されれば取り直す） */
-const UNSCHEDULED_LIST_STALE_MS = 60_000;
 // 一覧の key に絞り（プロジェクトと担当者）を入れる。絞りを替えると別の key になるので、前の絞りで
 // 読んだ一覧（先読みの分も）が今の絞りの一覧として出ることは無い
 const unscheduledListKey = computed(
@@ -291,12 +289,15 @@ const unscheduledListKey = computed(
       },
     ] as const,
 );
-/** 一覧のページの辿り方と鮮度。開いた一覧と先読みが同じものを使う（取り方は fetchUnscheduledPage） */
+/**
+ * 一覧のページの辿り方。開いた一覧と先読みが同じものを使う（取り方は fetchUnscheduledPage）。
+ * 鮮度は既定のまま（すぐ古くなる）にする: 開いた時は先読みや前に読んだ分をすぐ出し、取り直しは背景で
+ * 走らせる。開き直しのたびに他の利用者の変更が出る
+ */
 const unscheduledListPaging = {
   initialPageParam: undefined as string | undefined,
   getNextPageParam: (last: components['schemas']['UnscheduledResponse']) =>
     last.next_cursor ?? undefined,
-  staleTime: UNSCHEDULED_LIST_STALE_MS,
 };
 const unscheduledListQuery = useInfiniteQuery({
   queryKey: unscheduledListKey,
@@ -350,7 +351,8 @@ watch(
   () =>
     unscheduledOpen.value &&
     unscheduledListQuery.hasNextPage.value &&
-    !unscheduledListQuery.isFetchingNextPage.value,
+    // 背景の取り直しが済んでから読む（続きを読むと走っている取り直しが取り消され、新しい一ページ目が捨てられる）
+    !unscheduledListQuery.isFetching.value,
   (more) => {
     if (more) void unscheduledListQuery.fetchNextPage();
   },
