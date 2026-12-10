@@ -113,6 +113,7 @@ const isSchedule = (path: string) => path === SCHEDULE_PATH;
 function mountPage({ tasks = [TASK] }: { tasks?: unknown[] } = {}) {
   GET.mockImplementation(async (path: string) => {
     if (path.endsWith('/schedule/relations')) return { data: { relations: [], truncated: false } };
+    if (path.endsWith('/schedule/unscheduled/count')) return { data: { total: 0 } };
     if (path.endsWith('/schedule/unscheduled')) {
       return { data: { total: 0, tasks: [], members: [], next_cursor: null } };
     }

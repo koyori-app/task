@@ -216,6 +216,9 @@ function createMockFetch({
         truncated: false,
       });
     }
+    if (url.pathname.endsWith('/schedule/unscheduled/count')) {
+      return jsonResponse({ total: unscheduled.length });
+    }
     if (url.pathname.endsWith('/schedule/unscheduled')) {
       return jsonResponse({
         total: unscheduled.length,
@@ -264,7 +267,7 @@ const meta = {
     docs: {
       description: {
         component:
-          'テナントのガント。左の一覧（キー・題・担当・厳守）と、arc が描く日ごとの目盛りと棒。GET /v1/tenants/{tenant_id}/schedule と /schedule/unscheduled を fetch モックで差し替え済み。',
+          'テナントのガント。左の一覧（キー・題・担当・厳守）と、arc が描く日ごとの目盛りと棒。GET /v1/tenants/{tenant_id}/schedule と /schedule/unscheduled（件数の /count も）を fetch モックで差し替え済み。',
       },
     },
   },

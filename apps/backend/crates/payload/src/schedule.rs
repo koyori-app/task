@@ -132,12 +132,41 @@ pub struct UnscheduledQuery {
     #[serde(default)]
     #[param(value_type = Option<Vec<String>>, explode)]
     pub user_id: Vec<Uuid>,
+    /// true なら担当者のいないタスクも絞りに通す（`user_id` との OR）。`user_id` が空なら
+    /// 担当者のいないタスクだけに絞る。既定 false（担当者で絞らない時と同じ答え）
+    pub include_unassigned: Option<bool>,
     /// 完了ステータスのタスクを含めるか。既定 false
     pub include_done: Option<bool>,
     /// 前ページの `next_cursor`
     pub cursor: Option<String>,
     /// タスクの件数。既定 200、上限 500
     pub limit: Option<u64>,
+}
+
+/// 期間の無いタスクの件数だけを引く。絞りは `UnscheduledQuery` と同じ
+#[derive(Debug, Deserialize, Serialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct UnscheduledCountQuery {
+    /// プロジェクトで絞る（繰り返し指定可）。見えないプロジェクトは無視する
+    #[serde(default)]
+    #[param(value_type = Option<Vec<String>>, explode)]
+    pub project_id: Vec<Uuid>,
+    /// 担当者で絞る（繰り返し指定可）
+    #[serde(default)]
+    #[param(value_type = Option<Vec<String>>, explode)]
+    pub user_id: Vec<Uuid>,
+    /// true なら担当者のいないタスクも絞りに通す（`user_id` との OR）。`user_id` が空なら
+    /// 担当者のいないタスクだけに絞る。既定 false
+    pub include_unassigned: Option<bool>,
+    /// 完了ステータスのタスクを含めるか。既定 false
+    pub include_done: Option<bool>,
+}
+
+/// 期間の無いタスクの件数
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct UnscheduledCountResponse {
+    /// 絞りに合う件数（`/schedule/unscheduled` の `total` と同じ数）
+    pub total: u64,
 }
 
 /// 開始予定日も締切も持たないタスク。予定（`/schedule`）は期間に重なるものだけを返すので、こちらで引く
