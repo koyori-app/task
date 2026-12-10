@@ -1,7 +1,7 @@
 //! 畳む前の DB の適用記録の引き継ぎ（`adopt_squashed_history`）。
 mod support;
 
-use migration::squash::{APALIS, INITIAL, PRE_SQUASH_VERSIONS};
+use migration::squash::{APALIS, INITIAL, PRE_SQUASH_VERSIONS, adopt_squashed_history_for};
 use migration::{Migrator, adopt_squashed_history};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, Database, DatabaseConnection};
@@ -91,6 +91,85 @@ async fn empty_and_squashed_databases_are_left_alone() {
     Migrator::up(&db, None).await.expect("up");
     assert!(!adopt_squashed_history(&db).await.expect("squashed"));
     assert_eq!(versions(&db).await, [APALIS, INITIAL]);
+}
+
+/// 畳んだ後に足す増分マイグレーションの代わり
+struct Increment;
+
+impl MigrationName for Increment {
+    fn name(&self) -> &str {
+        "m20991231000000_increment"
+    }
+}
+
+#[async_trait::async_trait]
+impl MigrationTrait for Increment {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared("CREATE TABLE increment_marker (id int)")
+            .await
+            .map(|_| ())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared("DROP TABLE increment_marker")
+            .await
+            .map(|_| ())
+    }
+}
+
+struct WithIncrement;
+
+#[async_trait::async_trait]
+impl MigratorTrait for WithIncrement {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        let mut migrations = Migrator::migrations();
+        migrations.push(Box::new(Increment));
+        migrations
+    }
+}
+
+#[tokio::test]
+async fn applied_increment_is_left_alone_and_can_be_rolled_back() {
+    let with_increment = [APALIS, INITIAL, "m20991231000000_increment"];
+    let db = scratch_db("squash_increment").await;
+    WithIncrement::up(&db, None).await.expect("up");
+    assert_eq!(versions(&db).await, with_increment);
+
+    // 増分を適用した後の 2 回目以降の up・down も、引き継ぎで止まらない
+    assert!(
+        !adopt_squashed_history_for::<WithIncrement>(&db)
+            .await
+            .expect("increment applied")
+    );
+    assert_eq!(versions(&db).await, with_increment);
+    WithIncrement::up(&db, None).await.expect("second up");
+    WithIncrement::down(&db, Some(1)).await.expect("down 1");
+    assert_eq!(versions(&db).await, [APALIS, INITIAL]);
+
+    // 畳む前の全件を引き継いだ DB にも増分が当たる
+    let old = scratch_db("squash_then_increment").await;
+    record(&old, PRE_SQUASH_VERSIONS).await;
+    assert!(
+        adopt_squashed_history_for::<WithIncrement>(&old)
+            .await
+            .expect("adopt")
+    );
+    WithIncrement::up(&old, None).await.expect("up after adopt");
+    assert_eq!(versions(&old).await, with_increment);
+
+    // 畳む前の記録に増分が混じった DB は引き継がない
+    let mut mixed = PRE_SQUASH_VERSIONS.to_vec();
+    mixed.push("m20991231000000_increment");
+    let db = scratch_db("squash_mixed").await;
+    record(&db, &mixed).await;
+    adopt_squashed_history_for::<WithIncrement>(&db)
+        .await
+        .expect_err("mixed");
+    assert_eq!(versions(&db).await.len(), mixed.len());
 }
 
 #[tokio::test]

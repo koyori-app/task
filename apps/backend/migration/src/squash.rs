@@ -72,8 +72,20 @@ pub const PRE_SQUASH_VERSIONS: &[&str] = &[
 ];
 
 /// 畳む前の全件が記録された DB なら、記録を畳んだ後の 2 本に置き換えて `true` を返す。
-/// 空の DB と置き換え済みの DB では何もしない。途中の版・知らない版が在れば、何も変えずにエラーを返す。
+/// 記録が今の `Migrator` に在る版だけの DB（空・置き換え済み・増分を適用済み）では何もしない。
+/// 途中の版・知らない版が在れば、何も変えずにエラーを返す。
 pub async fn adopt_squashed_history(db: &DatabaseConnection) -> Result<bool, DbErr> {
+    adopt_squashed_history_for::<crate::Migrator>(db).await
+}
+
+/// `M` に並ぶ版を「今の版」として引き継ぐ。試験が増分を足した `Migrator` を渡せるように分けてある
+pub async fn adopt_squashed_history_for<M: MigratorTrait>(
+    db: &DatabaseConnection,
+) -> Result<bool, DbErr> {
+    let current: HashSet<String> = M::migrations()
+        .iter()
+        .map(|m| String::from(m.name()))
+        .collect();
     let stmt = |sql: &str| Statement::from_string(DbBackend::Postgres, sql);
     // 途中で抜けると drop で巻き戻る
     let tx = db.begin().await?;
@@ -99,7 +111,7 @@ pub async fn adopt_squashed_history(db: &DatabaseConnection) -> Result<bool, DbE
         .map(|row| row.try_get("", "version"))
         .collect::<Result<_, _>>()?;
 
-    if applied.iter().all(|v| v == INITIAL || v == APALIS) {
+    if applied.is_subset(&current) {
         return Ok(false);
     }
     let pre_squash: HashSet<String> = PRE_SQUASH_VERSIONS
