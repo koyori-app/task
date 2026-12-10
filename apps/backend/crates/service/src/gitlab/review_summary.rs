@@ -6,7 +6,7 @@
 
 use forge_gitlab::{GitlabClient, GitlabError, Note, ProjectRef};
 
-use super::quick_actions::escape_body;
+use super::quick_actions::escape_note;
 
 /// note の一覧の 1 ページの件数と、目印を探して読むページの上限（GitHub と同じ 500 件）。
 const PER_PAGE: u32 = 100;
@@ -54,7 +54,7 @@ async fn find_note(
 
 /// 要約の note を作るか、既にあれば同じ note を編集する。戻り値は使った note の id。
 ///
-/// 本文はここで [`escape_body`] を通す（GitLab は note の quick action も実行する）。
+/// 本文はここで [`escape_note`] を通す（GitLab は note の quick action も実行し、`@` は通知になる）。
 /// 控えの note の編集が `404` のときだけ作り直す。
 pub async fn upsert_summary_note(
     client: &GitlabClient,
@@ -62,7 +62,7 @@ pub async fn upsert_summary_note(
 ) -> Result<i64, GitlabError> {
     let project = ProjectRef::Id(target.repo_id);
     let number = i64::from(target.number);
-    let body = escape_body(target.body);
+    let body = escape_note(target.body);
     let existing = match target.known_note_id {
         Some(id) => Some(id),
         None => find_note(client, &project, target).await?,
