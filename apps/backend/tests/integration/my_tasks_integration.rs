@@ -4,7 +4,9 @@ use crate::common::{
 use axum::http::StatusCode;
 use chrono::{Datelike, Duration, FixedOffset, NaiveDate, Utc};
 use entity::projects;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
+};
 use uuid::Uuid;
 
 async fn setup(app: &mut TestApp) -> (TestUser, TestTenantProject) {
@@ -83,6 +85,39 @@ async fn personal_project_is_created_once_under_concurrent_requests() {
         .await
         .unwrap();
     assert_eq!(personal, 1);
+}
+
+/// 個人プロジェクトの持ち主の一意は DB が守る（`idx_projects_personal_owner`）。
+#[tokio::test]
+async fn personal_project_owner_is_unique_in_db() {
+    let mut app = TestApp::new().await;
+    let (user, tp) = setup(&mut app).await;
+    let url = format!("{}/personal-project", my_tasks_base(tp.tenant_id));
+    assert_eq!(app.get_with_session(&url).await.status(), StatusCode::OK);
+
+    let suffix = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
+    let err = projects::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set("second inbox".into()),
+        description: Set(String::new()),
+        tenant_id: Set(tp.tenant_id),
+        icon_emoji: Set(None),
+        icon_url: Set(None),
+        icon_storage_key: Set(None),
+        key: Set(format!("DUP{}", &suffix[..4])),
+        is_personal: Set(true),
+        personal_owner_id: Set(Some(user.id)),
+        inherit_tenant_members: Set(true),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect_err("second personal project");
+    assert!(service::db::is_postgres_unique_violation(&err), "{err}");
+
+    // 対照: 同じ利用者でも別テナントの個人プロジェクトは作れる
+    let other_tenant = insert_tenant(&app.state.db, user.id).await;
+    let other = format!("{}/personal-project", my_tasks_base(other_tenant));
+    assert_eq!(app.get_with_session(&other).await.status(), StatusCode::OK);
 }
 
 #[tokio::test]

@@ -117,15 +117,6 @@ pub(crate) async fn get_or_create_personal_project(
     loop {
         let txn = state.db.begin().await?;
 
-        // entity の 1 列に unique_key は 1 つだけで、tenant_id は (tenant_id, key) に使うため
-        // (tenant_id, personal_owner_id) の UNIQUE を持てない。作成を直列化して 2 つ作らせない
-        common::db::execute_bound(
-            &txn,
-            "SELECT pg_advisory_xact_lock(hashtext(?))",
-            vec![format!("personal_project:{tenant_id}:{user_id}").into()],
-        )
-        .await?;
-
         // txn 内で再確認（並行リクエストが先に作成した場合に対応）
         if let Some(existing) = projects::Entity::find()
             .filter(projects::Column::TenantId.eq(tenant_id))
@@ -157,7 +148,8 @@ pub(crate) async fn get_or_create_personal_project(
             Ok(model) => model,
             Err(e) if is_postgres_unique_violation(&e) => {
                 txn.rollback().await?;
-                // key 衝突: 新しい key と新しい txn で再試行
+                // キーの衝突か、同時の作成による持ち主の重複（idx_projects_personal_owner）。
+                // 新しいキーでやり直す。持ち主の重複なら次の周の再確認が既存の行を返す
                 let suffix = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
                 key = format!("ME{}", &suffix[..4]);
                 continue;

@@ -1105,9 +1105,9 @@ fn provider_login(provider_info: &ProviderUserInfo) -> Option<String> {
 
 /// 同じプロバイダー・インスタンスで `login` を控えている別の接続から、その控えを外す。
 ///
-/// ログイン名は改名で別の人に移るので、新しく控える前に前の持ち主から外す。一意性はこれと
-/// コミット作者の解決側の「ちょうど 1 件のときだけ採る」で保ち、UNIQUE 制約は張らない
-/// （entity は `provider` を含む 2 つ目の複合 UNIQUE を表せず、起動時の schema sync が消す）。
+/// ログイン名は改名で別の人に移るので、新しく控える前に前の持ち主から外す。トランザクションの中で呼ぶ。
+/// 一意は `idx_oauth_connections_provider_login` が守る。`(provider, instance_url)` ごとの lock は、
+/// 同時の保存を一意制約違反にせず順に並べるためのもの（外す → 自分の行へ書くまでを 1 本ずつにする）。
 async fn release_provider_login(
     db: &impl sea_orm::ConnectionTrait,
     provider: &str,
@@ -1115,6 +1115,18 @@ async fn release_provider_login(
     login: &str,
     keep: Option<Uuid>,
 ) -> Result<(), sea_orm::DbErr> {
+    common::db::execute_bound(
+        db,
+        "SELECT pg_advisory_xact_lock(hashtext(?))",
+        vec![
+            format!(
+                "oauth_login:{provider}:{}",
+                instance_url.unwrap_or_default()
+            )
+            .into(),
+        ],
+    )
+    .await?;
     let mut update = oauth_connections::Entity::update_many()
         .col_expr(
             oauth_connections::Column::ProviderLogin,
@@ -1181,8 +1193,10 @@ async fn backfill_provider_login(
     let Some(login) = login else {
         return Ok(row);
     };
+    // 外部への問い合わせは済んでいる。lock を持つのはこの付け替えの間だけ
+    let txn = state.db.begin().await?;
     release_provider_login(
-        &state.db,
+        &txn,
         &row.provider,
         row.instance_url.as_deref(),
         &login,
@@ -1195,8 +1209,9 @@ async fn backfill_provider_login(
             sea_orm::sea_query::Expr::value(Some(login.clone())),
         )
         .filter(oauth_connections::Column::Id.eq(row.id))
-        .exec(&state.db)
+        .exec(&txn)
         .await?;
+    txn.commit().await?;
     row.provider_login = Some(login);
     Ok(row)
 }
@@ -1222,9 +1237,10 @@ async fn update_connection_tokens(
 
     // 改名していれば新しい名前に付け替える（ログインのたびに控え直す）
     let login = provider_login(provider_info);
+    let txn = state.db.begin().await?;
     if let Some(login) = &login {
         release_provider_login(
-            &state.db,
+            &txn,
             &conn.provider,
             conn.instance_url.as_deref(),
             login,
@@ -1239,7 +1255,8 @@ async fn update_connection_tokens(
     active.refresh_token_enc = Set(refresh_token_enc);
     active.token_expires_at = Set(token.expires_at.map(Into::into));
     active.updated_at = Set(Utc::now().into());
-    active.update(&state.db).await?;
+    active.update(&txn).await?;
+    txn.commit().await?;
 
     Ok(())
 }
