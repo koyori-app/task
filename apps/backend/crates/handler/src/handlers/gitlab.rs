@@ -730,16 +730,7 @@ async fn current_names(
     let client = bot_client(gitlab, &row.host_url)
         .inspect_err(|error| tracing::warn!(error = %error, "build gitlab bot client failed"))
         .ok()?;
-    match client.project(&ProjectRef::Id(row.repo_id)).await {
-        Ok(project) if project.id == row.repo_id => {
-            projects::split_path_with_namespace(&project.path_with_namespace)
-        }
-        Ok(_) => None,
-        Err(error) => {
-            tracing::info!(error = %error, "gitlab project rename not confirmed");
-            None
-        }
-    }
+    projects::current_names(&client, row.repo_id, projects::RENAME_CONFIRM_TIMEOUT).await
 }
 
 #[axum::debug_handler]

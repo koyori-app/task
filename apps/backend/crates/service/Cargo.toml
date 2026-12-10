@@ -52,7 +52,7 @@ subtle = "2.4"
 thiserror = { workspace = true }
 async-trait = "0.1"
 dotenvy = { workspace = true }
-tokio = { version = "1.52.1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net", "sync"] }
+tokio = { version = "1.52.1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 tracing = { workspace = true }

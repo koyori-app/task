@@ -6,7 +6,7 @@ use apalis::prelude::Data;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use entity::{
     forge_commit_links, forge_commits, forge_integrations, forge_pull_requests, github_issue_links,
-    projects,
+    oauth_connections, projects, task_activities,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::StatusCode;
@@ -15,6 +15,8 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, Statement,
 };
 use serde_json::{Value, json};
+use service::forge::commits::COMMIT_LINKED_EVENT;
+use service::forge::pull_requests::PULL_REQUEST_LINKED_EVENT;
 use sha2::Sha256;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -179,6 +181,18 @@ impl Fx {
             "committed_date": "2026-01-16T05:00:00Z",
             "web_url": format!("https://gitlab.example.org/c/{sha}"),
         })
+    }
+
+    async fn actors(&self, event: &str) -> Vec<Option<Uuid>> {
+        task_activities::Entity::find()
+            .filter(task_activities::Column::TaskId.eq(self.task_id))
+            .filter(task_activities::Column::EventType.eq(event))
+            .all(&self.app.state.db)
+            .await
+            .expect("query activities")
+            .into_iter()
+            .map(|row| row.user_id)
+            .collect()
     }
 
     async fn commit_shas(&self) -> BTreeSet<String> {
@@ -557,6 +571,111 @@ async fn a_pending_push_on_a_gitlab_row_is_dropped() {
         .expect("query link")
         .expect("link row");
     assert!(!link.pending_push);
+}
+
+/// MR の作者は同じインスタンスの接続の利用者に結ぶ。event を起こした人や、コミットの git の
+/// 名前を login として扱わない。
+#[tokio::test]
+async fn only_the_merge_request_author_is_linked_to_a_user() {
+    let fx = setup().await;
+    let author = fx.row.created_by;
+    let login = format!("alice-{}", Uuid::new_v4().simple());
+    let now = chrono::Utc::now();
+    oauth_connections::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        user_id: Set(author),
+        provider: Set("gitlab_selfhosted".into()),
+        provider_user_id: Set(Uuid::new_v4().to_string()),
+        provider_email: Set(None),
+        instance_url: Set(Some(fx.gitlab.url.clone())),
+        access_token_enc: Set(None),
+        refresh_token_enc: Set(None),
+        token_expires_at: Set(None),
+        created_at: Set(now.into()),
+        updated_at: Set(now.into()),
+        provider_login: Set(Some(login.clone())),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .expect("insert oauth connection");
+
+    // コミットの作者名が login と同じ字でも、利用者にしない
+    let mut push = fx.push("group/sub/app");
+    push["commits"][0]["author"]["name"] = json!(login);
+    fx.deliver_and_run(&push).await;
+    assert_eq!(fx.actors(COMMIT_LINKED_EVENT).await, [None]);
+
+    // event を起こした人が作者でなければ、その login を作者にしない
+    let mut mr = fx.mr("update");
+    mr["user"] = json!({ "id": 2, "username": login });
+    fx.deliver_and_run(&mr).await;
+    assert_eq!(fx.pull_requests().await[0].author_handle, "");
+    assert_eq!(fx.actors(PULL_REQUEST_LINKED_EVENT).await, [None]);
+
+    // 作者本人の操作なら login が分かる
+    let mut mr = fx.mr("update");
+    mr["user"]["username"] = json!(login);
+    mr["object_attributes"]["updated_at"] = json!("2026-01-16T06:00:00.000Z");
+    fx.deliver_and_run(&mr).await;
+    let stored = fx.pull_requests().await[0].author_handle.clone();
+    assert_eq!(stored, login);
+    assert_eq!(
+        service::forge::identity::user_id_for_login(
+            &fx.app.state.db,
+            "gitlab",
+            &fx.gitlab.url,
+            &stored
+        )
+        .await
+        .expect("lookup"),
+        Some(author)
+    );
+}
+
+/// GitLab の答えが遅ければ、行を変えずに取り込んで 200 を返す。
+#[tokio::test]
+async fn a_slow_rename_confirmation_keeps_the_row() {
+    let fx = setup().await;
+    Mock::given(method("GET"))
+        .and(path(fx.gitlab.api(&format!("/projects/{REPO_ID}"))))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(fx.gitlab.project_json(REPO_ID, "moved/elsewhere", 30))
+                .set_delay(std::time::Duration::from_secs(25)),
+        )
+        .mount(&fx.gitlab.server)
+        .await;
+    fx.deliver(&fx.push("moved/elsewhere")).await;
+    assert_eq!(fx.stored_names().await, ("group/sub".into(), "app".into()));
+    assert_eq!(fx.jobs().await.len(), 1);
+}
+
+/// 上限は引数で渡る。超えれば確かめられず、内に答えが来れば名前を返す。
+#[tokio::test]
+async fn rename_confirmation_gives_up_at_the_limit() {
+    use std::time::Duration;
+    let gitlab = GitlabMock::start().await;
+    let app = TestApp::new_with_gitlab(&gitlab.url).await;
+    let client = service::gitlab::client::bot_client(
+        app.state.settings.gitlab.as_ref().expect("gitlab settings"),
+        &gitlab.url,
+    )
+    .expect("bot client");
+    Mock::given(method("GET"))
+        .and(path(gitlab.api("/projects/7")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(gitlab.project_json(7, "group/sub/app", 30))
+                .set_delay(Duration::from_secs(2)),
+        )
+        .mount(&gitlab.server)
+        .await;
+    let names = |limit| service::gitlab::projects::current_names(&client, 7, limit);
+    assert_eq!(names(Duration::from_millis(50)).await, None);
+    assert_eq!(
+        names(Duration::from_secs(60)).await,
+        Some(("group/sub".into(), "app".into()))
+    );
 }
 
 trait TapPath {
