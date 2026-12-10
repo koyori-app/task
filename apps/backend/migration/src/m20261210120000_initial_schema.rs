@@ -44,6 +44,16 @@ impl MigrationTrait for Migration {
 
         db.execute_unprepared(SCHEMA).await?;
 
+        // 監査ログはアプリのロールには追記専用。app_role は外で用意するので、無い環境では何もしない
+        db.execute_unprepared(
+            "DO $$ BEGIN
+                 IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_role') THEN
+                     REVOKE UPDATE, DELETE ON audit_logs FROM app_role;
+                 END IF;
+             END $$",
+        )
+        .await?;
+
         if use_pg_bigm() {
             // 列を落とすと idx_tasks_search_vector も消える
             db.execute_unprepared(

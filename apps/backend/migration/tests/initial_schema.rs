@@ -29,6 +29,35 @@ async fn up_creates_the_whole_schema_and_is_idempotent() {
 }
 
 #[tokio::test]
+async fn up_leaves_audit_logs_append_only_for_app_role() {
+    let db = scratch_db("initial_acl").await;
+    // 所有者が既定の権限で新しい表を app_role に配る環境（既定の権限は DB ごと、ロールは server ごと）
+    db.execute_unprepared(
+        "DO $$ BEGIN
+             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_role') THEN
+                 CREATE ROLE app_role;
+             END IF;
+         END $$;
+         ALTER DEFAULT PRIVILEGES GRANT ALL ON TABLES TO app_role",
+    )
+    .await
+    .expect("provision app_role");
+
+    Migrator::up(&db, None).await.expect("up");
+
+    let granted = rows(
+        &db,
+        "SELECT string_agg(has_table_privilege('app_role', 'audit_logs', p)::text, ',')
+           FROM unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS p",
+    )
+    .await;
+    assert_eq!(granted, ["true,true,false,false"]);
+    // 対照: ほかの表の権限は削らない
+    let tasks = "SELECT has_table_privilege('app_role', 'tasks', 'UPDATE')::text";
+    assert_eq!(rows(&db, tasks).await, ["true"]);
+}
+
+#[tokio::test]
 async fn up_refuses_a_database_whose_lc_ctype_is_c() {
     let url = scratch_url("initial_c", "TEMPLATE template0 LOCALE 'C'").await;
     let db = Database::connect(url).await.expect("connect");
