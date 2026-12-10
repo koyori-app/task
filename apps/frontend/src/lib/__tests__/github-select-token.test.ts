@@ -2,12 +2,14 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import {
   forgetAuthorizeToken,
   forgetForgejoSelectToken,
+  forgetGitlabSelectToken,
   forgetSelectToken,
   keepForgejoSelectToken,
   keepSelectToken,
   stashSelectTokenFromUrl,
   takeAuthorizeToken,
   takeForgejoSelectToken,
+  takeGitlabSelectToken,
   takeSelectToken,
 } from '../github-select-token';
 
@@ -28,6 +30,8 @@ function clearStashes() {
   forgetAuthorizeToken(OTHER_PROJECT_ID);
   forgetForgejoSelectToken(PROJECT_ID);
   forgetForgejoSelectToken(OTHER_PROJECT_ID);
+  forgetGitlabSelectToken(PROJECT_ID);
+  forgetGitlabSelectToken(OTHER_PROJECT_ID);
 }
 
 beforeEach(() => {
@@ -318,5 +322,40 @@ describe('Forgejo の選択トークン', () => {
 
     keepForgejoSelectToken(PROJECT_ID, 'fj-2');
     expect(takeForgejoSelectToken(PROJECT_ID)).toBe('fj-2');
+  });
+});
+
+describe('GitLab の選択トークン', () => {
+  it('#gitlab_select を GitHub・Forgejo の選択トークンと別に退避し、URL から落とす', () => {
+    visit(SETTINGS_PATH, '#gitlab_select=gl-1');
+
+    stashSelectTokenFromUrl();
+
+    expect(window.location.hash).toBe('');
+    expect(takeSelectToken(PROJECT_ID)).toBeNull();
+    expect(takeForgejoSelectToken(PROJECT_ID)).toBeNull();
+    expect(takeGitlabSelectToken(PROJECT_ID)).toBe('gl-1');
+    // 引き取った後も同じプロジェクトなら読める
+    expect(takeGitlabSelectToken(PROJECT_ID)).toBe('gl-1');
+  });
+
+  it('着地ページと違うパスでは引き取らない', () => {
+    visit(SETTINGS_PATH, '#gitlab_select=gl-1');
+    stashSelectTokenFromUrl();
+
+    visit('/koyori/projects/OTHER/settings');
+    expect(takeGitlabSelectToken(OTHER_PROJECT_ID)).toBeNull();
+  });
+
+  it('捨てても Forgejo の選択トークンは残り、ほかの断片も保つ', () => {
+    visit(SETTINGS_PATH, '#forgejo_select=fj-1&gitlab_select=gl-1&keep=1');
+    stashSelectTokenFromUrl();
+    expect(window.location.hash).toBe('#keep=1');
+    expect(takeForgejoSelectToken(PROJECT_ID)).toBe('fj-1');
+    expect(takeGitlabSelectToken(PROJECT_ID)).toBe('gl-1');
+
+    forgetGitlabSelectToken(PROJECT_ID);
+    expect(takeGitlabSelectToken(PROJECT_ID)).toBeNull();
+    expect(takeForgejoSelectToken(PROJECT_ID)).toBe('fj-1');
   });
 });
