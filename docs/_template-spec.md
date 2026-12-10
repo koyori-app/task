@@ -27,13 +27,13 @@ sidebar:
 
 ## データ
 
-列の表だけを書く。struct と SQL は書かず、列を追加した migration ファイルへのリンクを置く。
+列の表だけを書く。struct と SQL は書かず、列を定義した migration ファイル（初期スキーマか、列を足した増分マイグレーション）へのリンクを置く。
 
 | 列 | 型 | 制約 | 説明 |
 |---|---|---|---|
 | | | | |
 
-列の定義は [m2026XXXXXXXXXX_name.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m2026XXXXXXXXXX_name.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

@@ -2,7 +2,7 @@
 title: アカウント設定
 description: ログイン中の利用者が自分のプロフィール・アクセストークン・認証方法を管理する画面と API、他の利用者のプロフィール
 status: implemented
-updated: 2026-11-30
+updated: 2026-12-10
 sidebar:
   order: 3
 ---
@@ -152,7 +152,7 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 | `avatar_storage_key` | アップロードした画像のキー。URL を指定しているときは `NULL` |
 | `developer_mode` | 開発者モード（`boolean`、既定 `false`） |
 
-`username` / `bio` / `avatar_url` の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs)、`avatar_storage_key` は [m20261016020000_user_avatar_storage_key.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261016020000_user_avatar_storage_key.rs) にある。`developer_mode` は [m20261206000000_user_developer_mode.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261206000000_user_developer_mode.rs) にある。部署・役職・チームの列は [m20261021000000_tenant_members_org_profile.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261021000000_tenant_members_org_profile.rs)、Device Token は [m20260924010000_device_tokens.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260924010000_device_tokens.rs) にある。
+`username` / `bio` / `avatar_url` / `avatar_storage_key` / `developer_mode`、部署・役職・チームの列、Device Token の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

@@ -2,7 +2,7 @@
 title: パスワードのリセットと変更
 description: 忘れたパスワードのリセットとログイン中のパスワード変更
 status: implemented
-updated: 2026-12-07
+updated: 2026-12-10
 sidebar:
   order: 4
 ---
@@ -187,7 +187,7 @@ enqueue の失敗は `warn!(user_id, error)` で記録し、外部の HTTP 応�
 |---|---|---|---|
 | `users.sessions_revoked_at` | TIMESTAMPTZ | NULL 可 | パスワードのリセット・変更の完了時に現在時刻を設定する |
 
-列の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

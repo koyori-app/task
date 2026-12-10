@@ -2,7 +2,7 @@
 title: パスキー認証
 description: WebAuthn/FIDO2 によるパスワードなしのログインと、認証手段の追加
 status: partial
-updated: 2026-12-02
+updated: 2026-12-10
 sidebar:
   order: 3
 ---
@@ -203,7 +203,7 @@ WebAuthn の設定と検証の規則は次のとおりである。
 | `last_used_at` | TIMESTAMPTZ | NULL 可 | |
 | `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() | |
 
-列の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

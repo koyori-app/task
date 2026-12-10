@@ -2,7 +2,7 @@
 title: OAuth ログイン
 description: GitHub・GitLab・Forgejo・Google・汎用 OIDC によるログインと新規登録、Discord を含むアカウントの連携
 status: implemented
-updated: 2026-12-07
+updated: 2026-12-10
 sidebar:
   order: 2
 ---
@@ -327,7 +327,7 @@ flowchart TD
 | `provider_login` | VARCHAR | NULL 可 | プロバイダー上のログイン名（小文字） |
 | `(provider, provider_user_id, instance_url)` | | UNIQUE NULLS NOT DISTINCT | self-hosted の複数インスタンスに対応する。NULL どうしも重複として扱うので、クラウド版も一意になる |
 
-`users.password_hash` の NULL 許容と `oauth_connections` の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs)、`provider_login` は [m20260911010000_oauth_provider_login.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260911010000_oauth_provider_login.rs) にある。
+`users.password_hash` の NULL 許容と `oauth_connections`（`provider_login` を含む）の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

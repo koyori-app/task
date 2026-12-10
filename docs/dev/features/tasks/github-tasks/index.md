@@ -2,7 +2,7 @@
 title: Git ホスティング連携
 description: PR・コミット・ブランチとタスクの自動リンクと、マージ時のタスクの自動完了（GitHub / GitLab / Forgejo）
 status: partial
-updated: 2026-12-01
+updated: 2026-12-10
 slug: dev/features/tasks/github-tasks
 sidebar:
   order: 9
@@ -321,13 +321,13 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 
 ### 定義の場所
 
-定義は次の migration にある。
+定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
-| migration | 内容 |
+| 表・列 | 索引 |
 |---|---|
-| [m20260911000000_forge_commit_links.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260911000000_forge_commit_links.rs) | `forge_commits` / `forge_commit_links` / `forge_webhook_deliveries`、`task_activities.dedupe_key`、`idx_forge_commit_links_task` / `idx_forge_webhook_deliveries_created_at` |
-| [m20261017000000_forge_pull_requests.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261017000000_forge_pull_requests.rs) | `forge_pull_requests` / `forge_pull_request_links`、`idx_forge_pr_links_task` |
-| [m20261017020000_forge_branch_links.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261017020000_forge_branch_links.rs) | `forge_pull_request_commits` / `forge_branch_links`、`idx_forge_pr_commits_commit` / `idx_forge_branch_links_task` |
+| `forge_commits` / `forge_commit_links` / `forge_webhook_deliveries`、`task_activities.dedupe_key` | `idx_forge_commit_links_task` / `idx_forge_webhook_deliveries_created_at` |
+| `forge_pull_requests` / `forge_pull_request_links` | `idx_forge_pr_links_task` |
+| `forge_pull_request_commits` / `forge_branch_links` | `idx_forge_pr_commits_commit` / `idx_forge_branch_links_task` |
 
 ## API
 

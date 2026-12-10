@@ -2,7 +2,7 @@
 title: サービス管理者と監査ログ
 description: テナントを横断するサービス管理者のフラグ、管理者専用 API、管理者操作の監査ログ
 status: partial
-updated: 2026-11-12
+updated: 2026-12-10
 sidebar:
   order: 4
 ---
@@ -222,7 +222,7 @@ flowchart TD
 | `drive_default_quota_mb` | BIGINT | `10240` | 保存するだけで Drive からは読まない（[未実装と既知の制限](#未実装と既知の制限)の節） |
 | `drive_system_max_quota_mb` | BIGINT | `102400` | 同上 |
 
-3 つの表の定義と監査ログのインデックス・権限は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+3 つの表の定義と監査ログのインデックス・権限は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

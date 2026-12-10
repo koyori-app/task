@@ -1,7 +1,7 @@
 ---
 title: 個人アクセストークンの認可
 description: PAT と Device Token の認証、操作スコープとリソース束縛の 2 層モデル、Desktop 認証
-updated: 2026-11-19
+updated: 2026-12-10
 sidebar:
   order: 2
 ---
@@ -104,7 +104,7 @@ revoke-all（`DELETE /v1/personal_tokens/revoke-all`）は、テナント配下�
 
 - テナント層のエンドポイントは `admin:tenant` でしか守られていなかったので、`read:tenant` / `write:tenant` を足して他の資源と同じ形にした。`api` はこれも満たす
 - Webhook の管理（作成・更新・削除・配信履歴・再送）は `write:project` + プロジェクト Admin にした。プロジェクトの設定変更であり、`write:project` と分ける理由が無い
-- 既存トークンはマイグレーション（[m20261004000000_pat_scopes_api.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261004000000_pat_scopes_api.rs)、SQL は `sql/migrate_pat_scopes_api.sql`）で移した。`admin:tenant` は `api` に移した（どちらも全部を満たす）。`admin:project` は project 層の `write:*` 6 個（project / drive / task / milestone / sprint / review）に移した。`api` に移すとテナント層まで広がるので、同じ範囲に展開した
+- 既存トークンは、初期スキーマに畳む前のマイグレーションで移した。`admin:tenant` は `api` に移した（どちらも全部を満たす）。`admin:project` は project 層の `write:*` 6 個（project / drive / task / milestone / sprint / review）に移した。`api` に移すとテナント層まで広がるので、同じ範囲に展開した
 
 ### Layer 2: リソース束縛
 
@@ -114,7 +114,7 @@ revoke-all（`DELETE /v1/personal_tokens/revoke-all`）は、テナント配下�
 |---|---|---|
 | `allowed_project_ids`（`personal_tokens`） | `JSON` NULL 可 | 許可プロジェクト ID の配列。`NULL` はテナント内全プロジェクト |
 
-テナントの束縛は中間テーブル `personal_token_tenants`（`token_id`、`tenant_id`）に持つ。主キーは `(token_id, tenant_id)` で、両方とも `ON DELETE CASCADE` の外部キーである。束縛の正はこのテーブルだけで、`personal_tokens` にテナントの列は持たない。移行は [m20261114000000_personal_token_tenants.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261114000000_personal_token_tenants.rs) にあり、既存のトークンは 1 件ずつ移す（SQL は `sql/backfill_personal_token_tenants.sql`）。
+テナントの束縛は中間テーブル `personal_token_tenants`（`token_id`、`tenant_id`）に持つ。主キーは `(token_id, tenant_id)` で、両方とも `ON DELETE CASCADE` の外部キーである。束縛の正はこのテーブルだけで、`personal_tokens` にテナントの列は持たない。表の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。既存のトークンは、初期スキーマに畳む前のマイグレーションで 1 件ずつ移した。
 
 ## PAT 自身の識別
 
@@ -211,7 +211,7 @@ Koyori Desktop はテナント横断の通知一覧（`/v1/users/me/notification
 | 項目 | 規則 |
 |---|---|
 | 形式 | `kdt_<32 バイト乱数の base64url>`。接頭辞で PAT（`pat_`）と判別する |
-| 保存 | `device_tokens`。平文は持たず、PAT と同じ HMAC-SHA256（`PERSONAL_TOKEN_SECRET`）の hash を `token_hash`（UNIQUE）で引く。列の定義は [m20260924010000_device_tokens.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260924010000_device_tokens.rs) にある |
+| 保存 | `device_tokens`。平文は持たず、PAT と同じ HMAC-SHA256（`PERSONAL_TOKEN_SECRET`）の hash を `token_hash`（UNIQUE）で引く。列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある |
 | 有効期限 | 発行から 90 日（`expires_at`）。期限切れは 401 で、Desktop はブラウザ承認をやり直す |
 | 失効 | `revoked_at` を立てる（行は残す）。失効後は 401 |
 | 全端末の失効 | `users.sessions_revoked_at` より前に発行（`created_at`）したものは 401。パスワード変更で全端末が落ちる |

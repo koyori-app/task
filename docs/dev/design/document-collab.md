@@ -1,7 +1,7 @@
 ---
 title: ドキュメントの共同編集
 description: Yjs の状態の保存と中継、flush でのファイル本文への書き出し、版の残し方
-updated: 2026-12-04
+updated: 2026-12-10
 sidebar:
   order: 9
 ---
@@ -39,7 +39,7 @@ SSE のイベントは次のとおりである。5 秒ごとにキープアラ�
 
 ## データ
 
-表は次の 3 つである。定義は [m20261204000000_drive_file_collab.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261204000000_drive_file_collab.rs) にある。
+表は次の 3 つである。定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 | 表 | 持つもの |
 |---|---|
