@@ -47,6 +47,7 @@ mod github_integration;
 mod github_issue_sync_integration;
 mod github_snippets_integration;
 mod gitlab_http_integration;
+mod gitlab_ingest_integration;
 mod gitlab_webhook_integration;
 mod job_max_attempts_integration;
 mod job_retry_limit_integration;

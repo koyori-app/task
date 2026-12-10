@@ -540,6 +540,26 @@ pub async fn rename_forgejo<C: ConnectionTrait>(
     Ok(())
 }
 
+/// 改名・移動で変わった名前空間と名前を GitLab の行に書き戻す
+pub async fn rename_gitlab<C: ConnectionTrait>(
+    db: &C,
+    id: Uuid,
+    repo_owner: &str,
+    repo_name: &str,
+) -> Result<(), DbErr> {
+    forge_integrations::Entity::update_many()
+        .set(forge_integrations::ActiveModel {
+            repo_owner: Set(repo_owner.to_owned()),
+            repo_name: Set(repo_name.to_owned()),
+            ..Default::default()
+        })
+        .filter(forge_integrations::Column::Id.eq(id))
+        .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
 /// プロジェクトの GitLab の連携行。GitHub・Forgejo と連携しているプロジェクトは `None`
 pub async fn find_gitlab_for_project<C: ConnectionTrait>(
     db: &C,

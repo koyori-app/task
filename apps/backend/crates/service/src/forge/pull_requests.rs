@@ -182,7 +182,9 @@ where
                  head_branch = EXCLUDED.head_branch,
                  head_repo_owner = EXCLUDED.head_repo_owner,
                  head_repo_name = EXCLUDED.head_repo_name,
-                 author_handle = EXCLUDED.author_handle,
+                 -- 作者の分からない配信（GitLab の、作者でない人の操作）で、控えた作者を消さない
+                 author_handle = COALESCE(NULLIF(EXCLUDED.author_handle, ''),
+                                          forge_pull_requests.author_handle),
                  -- マージは取り消せないので、open / closed のスナップショットで戻さない
                  state = CASE WHEN forge_pull_requests.state = 'merged' THEN 'merged'
                               ELSE EXCLUDED.state END,

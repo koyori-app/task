@@ -11,8 +11,12 @@ use uuid::Uuid;
 use common::settings::Settings;
 use sea_orm::TransactionTrait;
 use service::forge::events::{ForgeEvent, ForgeRepo, PrAction};
-use service::forge::integration::{self, FORGEJO_HOST, ForgejoIntegration};
+use service::forge::integration::{
+    self, FORGEJO_HOST, ForgejoIntegration, GITLAB_HOST, GitlabIntegration,
+};
 use service::forge::pull_requests::PullRequestSnapshot;
+
+use service::gitlab::commits::PushCommits;
 
 use crate::JobState;
 
@@ -147,15 +151,15 @@ fn is_gitlab_delivery(job: &GithubWebhookJob) -> bool {
 /// `issues` はタスクへ反映し、正規化済みの `push` はコミットを、`pull_request` は PR を、
 /// `create` / `delete` はブランチをタスクへリンクする。それ以外は受信をログに残すのみ。
 pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(), BoxDynError> {
-    // GitLab の受け取りは、受け口が署名を検めて積むだけで、中身の取り込みはまだ無い。
-    // 何もせず済ませる（落ちて再試行の列に残らないように、ここで返す）
-    if is_gitlab_delivery(&job) {
+    // 受け口が正規化を始める前に積まれた GitLab の配信は、本文を持たないので取り込めない。
+    // 何もせず済ませる（GitHub の経路へ落とさない）
+    if is_gitlab_delivery(&job) && job.forge_event.is_none() {
         tracing::info!(
             integration_id = %job.integration_id,
             project_id = %job.project_id,
             event = %job.event,
             delivery_id = ?job.delivery_id,
-            "gitlab webhook received (no handler yet)"
+            "gitlab webhook queued without a normalized event; dropped"
         );
         return Ok(());
     }
@@ -179,7 +183,27 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         }
         _ => None,
     };
-    let generation = forgejo.as_ref().map(|row| row.id);
+    let gitlab = match job.forge_event.as_ref().map(event_repo) {
+        Some(repo) if repo.host == GITLAB_HOST => {
+            match integration::find_gitlab_by_id(&state.db, job.integration_id).await? {
+                Some(row) if row.project_id == job.project_id => Some(row),
+                _ => {
+                    tracing::info!(
+                        integration_id = %job.integration_id,
+                        project_id = %job.project_id,
+                        delivery_id = ?job.delivery_id,
+                        "gitlab webhook job skipped: the integration was disconnected or replaced"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        _ => None,
+    };
+    let generation = forgejo
+        .as_ref()
+        .map(|row| row.id)
+        .or(gitlab.as_ref().map(|row| row.id));
 
     if let Some(ForgeEvent::PullRequest {
         repo,
@@ -225,6 +249,9 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                     return service::forgejo::commits::fetch_pull_request(&client, repo, *number)
                         .await;
                 }
+                if let Some(row) = &gitlab {
+                    return fetch_merge_request(&state, row, *number, head_repo.clone()).await;
+                }
                 let github = state
                     .settings
                     .require_github_app()
@@ -243,7 +270,12 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         .await?;
         // 古いイベントで共通処理を飛ばしたときも、コミット集合は現在の一覧へ同期する
         if matches!(action, PrAction::Opened | PrAction::Synchronize) {
-            sync_pull_request_commits(&job, &state, forgejo.as_ref(), repo, *number).await?;
+            match &gitlab {
+                Some(row) => sync_merge_request_commits(&job, &state, row, repo, *number).await?,
+                None => {
+                    sync_pull_request_commits(&job, &state, forgejo.as_ref(), repo, *number).await?
+                }
+            }
         }
         // 共通処理とは独立に、古いイベントでも未処理なら一度だけ行う（§5「マージ時副作用の独立処理」）
         let merge_effects = if matches!(action, PrAction::Closed { merged: true }) {
@@ -285,6 +317,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
 
     if let Some(ForgeEvent::Push {
         repo,
+        ref_name,
         commits,
         before,
         after,
@@ -303,6 +336,44 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                 commits_truncated.then_some(1)
             }
         };
+
+        // GitLab の比較はページに分かれないので、1 回で取り直す
+        if let (Some(_), Some(row)) = (page, &gitlab) {
+            let client = gitlab_client(&state, row)?;
+            let branch = ref_name.strip_prefix("refs/heads/").unwrap_or(ref_name);
+            let fetched = service::gitlab::commits::fetch_push_commits(
+                &client,
+                row.repo_id,
+                branch,
+                before.as_deref(),
+                after,
+            )
+            .await?;
+            match fetched {
+                PushCommits::Fetched { commits, missing } => {
+                    if !apply_push(&state, generation, job.project_id, repo, &commits).await? {
+                        return Ok(());
+                    }
+                    if missing > 0 {
+                        tracing::warn!(
+                            integration_id = %job.integration_id,
+                            project_id = %job.project_id,
+                            delivery_id = ?job.delivery_id,
+                            missing,
+                            "gitlab push backfill reached the limit; some commits were not linked"
+                        );
+                    }
+                }
+                PushCommits::Unavailable(reason) => tracing::warn!(
+                    integration_id = %job.integration_id,
+                    project_id = %job.project_id,
+                    delivery_id = ?job.delivery_id,
+                    reason,
+                    "gitlab push backfill skipped; only the delivered commits are linked"
+                ),
+            }
+            return Ok(());
+        }
 
         if let (Some(page), Some(row)) = (page, &forgejo) {
             let client = forgejo_client(&state, row)?;
@@ -546,7 +617,66 @@ fn forgejo_client(
     service::forgejo::client::bot_client(settings, &row.host_url)
 }
 
-/// コミットをタスクへ結ぶ。世代を持つ（Forgejo の）ジョブは、連携行を共有ロックした
+fn gitlab_client(
+    state: &JobState,
+    row: &GitlabIntegration,
+) -> Result<service::gitlab::client::GitlabClient, anyhow::Error> {
+    let settings = state
+        .settings
+        .require_gitlab()
+        .map_err(|e| anyhow::anyhow!("gitlab settings are required: {e}"))?;
+    service::gitlab::client::bot_client(settings, &row.host_url)
+}
+
+/// MR のコミット一覧を全ページ読み、中間表を一致させる。
+async fn sync_merge_request_commits(
+    job: &GithubWebhookJob,
+    state: &JobState,
+    row: &GitlabIntegration,
+    repo: &ForgeRepo,
+    number: i32,
+) -> Result<(), anyhow::Error> {
+    let client = gitlab_client(state, row)?;
+    let client = &client;
+    service::forge::pull_request_commits::sync_pull_request_commits(
+        &state.db,
+        job.project_id,
+        repo,
+        number,
+        Some(row.id),
+        |page| async move {
+            service::gitlab::commits::fetch_merge_request_commits_page(
+                client,
+                row.repo_id,
+                number,
+                page,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        },
+    )
+    .await
+}
+
+/// 更新時刻が同じ MR の配信は前後を決められないので、bot で今の MR を取り直す。
+async fn fetch_merge_request(
+    state: &JobState,
+    row: &GitlabIntegration,
+    number: i32,
+    head_repo: Option<service::forge::pull_requests::HeadRepo>,
+) -> Result<PullRequestSnapshot, anyhow::Error> {
+    let client = gitlab_client(state, row)?;
+    let merge_request = client
+        .merge_request(
+            &service::gitlab::client::ProjectRef::Id(row.repo_id),
+            i64::from(number),
+        )
+        .await?;
+    service::gitlab::webhook_events::snapshot(merge_request, head_repo)
+        .ok_or_else(|| anyhow::anyhow!("gitlab merge request {number} has an unreadable shape"))
+}
+
+/// コミットをタスクへ結ぶ。世代を持つ（Forgejo と GitLab の）ジョブは、連携行を共有ロックした
 /// トランザクションの中で書き、行がもう無ければ何も書かずに `false` を返す。
 async fn apply_push(
     state: &JobState,

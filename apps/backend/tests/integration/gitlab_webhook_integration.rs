@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 const HOST_URL: &str = "https://gitlab.example.com/gitlab";
 const KEY_BYTES: [u8; 32] = [7u8; 32];
+/// 連携行の GitLab の project id（配信の `project.id` と合わせる）
+const REPO_ID: i64 = 4242;
 
 fn whsec() -> String {
     format!("whsec_{}", STANDARD.encode(KEY_BYTES))
@@ -62,7 +64,7 @@ async fn connect_row(app: &TestApp, project_id: Uuid, owner: Uuid) -> forge_inte
         HOST_URL,
         "group/sub",
         "app",
-        (Uuid::new_v4().as_u128() % 1_000_000_000) as i64 + 1,
+        REPO_ID,
         owner,
     )
     .await;
@@ -133,10 +135,15 @@ async fn send(app: &TestApp, integration_id: Uuid, delivery: &Delivery<'_>) -> r
     request.send().await.expect("send webhook")
 }
 
-const BODY: &[u8] = br#"{"object_kind":"push","ref":"refs/heads/main"}"#;
+/// 取り込まれる配信（コミット 1 件の push）。
+const BODY: &[u8] = br#"{"object_kind":"push","ref":"refs/heads/main",
+"before":"95790bf891e76fee5e1747ab589903a6a1f80f22","after":"da1560886d4f094c3e6c9ef40349f7d38b5d27d7",
+"project":{"id":4242,"path_with_namespace":"group/sub/app"},"total_commits_count":1,
+"commits":[{"id":"da1560886d4f094c3e6c9ef40349f7d38b5d27d7","message":"fixed readme",
+"timestamp":"2012-01-03T23:36:29+02:00","author":{"name":"GitLab dev user"}}]}"#;
 
 #[tokio::test]
-async fn a_valid_signature_queues_one_job_without_parsing_the_body() {
+async fn a_valid_signature_queues_one_normalized_job_without_the_body() {
     let fx = setup().await;
     let delivery = Delivery::signed(BODY);
     let res = send(&fx.app, fx.row.id, &delivery).await;
@@ -147,18 +154,33 @@ async fn a_valid_signature_queues_one_job_without_parsing_the_body() {
     assert_eq!(jobs[0].integration_id, fx.row.id);
     assert_eq!(jobs[0].event, "gitlab:Push Hook");
     assert_eq!(jobs[0].delivery_id.as_deref(), Some(delivery.id.as_str()));
-    // 本文はジョブに残さない（取り込みは別の段）
+    // 本文はジョブに残さず、正規化したイベントだけを積む
     assert!(jobs[0].payload.is_null());
-    assert!(jobs[0].forge_event.is_none());
+    assert!(matches!(
+        jobs[0].forge_event,
+        Some(service::forge::events::ForgeEvent::Push { .. })
+    ));
 }
 
 #[tokio::test]
-async fn the_body_is_not_parsed_so_a_signed_non_json_body_is_accepted() {
+async fn a_signed_body_that_cannot_be_read_is_answered_200_and_dropped() {
     let fx = setup().await;
-    // JSON でない本文でも、署名が合えば受ける（parse は署名の後の別の段）
-    let res = send(&fx.app, fx.row.id, &Delivery::signed(b"\xff\xfe not json")).await;
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(queued_jobs(&fx.app, fx.tp.project_id).await.len(), 1);
+    // 4xx を返し続けると GitLab が Webhook を止めるので、読めない本文も 200
+    let other_project = String::from_utf8(BODY.to_vec())
+        .unwrap()
+        .replace("\"id\":4242", "\"id\":4243");
+    for body in [
+        b"\xff\xfe not json".to_vec(),
+        br#"{"object_kind":"push"}"#.to_vec(),
+        // 別のプロジェクトの配信は、この連携に取り込まない
+        other_project.into_bytes(),
+        br#"{"object_kind":"issue","project":{"id":4242,"path_with_namespace":"group/sub/app"}}"#
+            .to_vec(),
+    ] {
+        let res = send(&fx.app, fx.row.id, &Delivery::signed(&body)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    assert!(queued_jobs(&fx.app, fx.tp.project_id).await.is_empty());
 }
 
 #[tokio::test]
@@ -346,7 +368,8 @@ async fn header_sizes_are_limited() {
 async fn the_body_is_limited_to_2_mib_before_anything_else() {
     let fx = setup().await;
     // 上限ちょうどは通る
-    let at_limit = vec![b'a'; 2 * 1024 * 1024];
+    let mut at_limit = BODY.to_vec();
+    at_limit.resize(2 * 1024 * 1024, b' ');
     assert_eq!(
         send(&fx.app, fx.row.id, &Delivery::signed(&at_limit))
             .await
@@ -354,7 +377,8 @@ async fn the_body_is_limited_to_2_mib_before_anything_else() {
         StatusCode::OK
     );
     // 超えれば、署名が合っていても 413
-    let over = vec![b'a'; 2 * 1024 * 1024 + 1];
+    let mut over = BODY.to_vec();
+    over.resize(2 * 1024 * 1024 + 1, b' ');
     assert_eq!(
         send(&fx.app, fx.row.id, &Delivery::signed(&over))
             .await

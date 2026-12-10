@@ -41,9 +41,13 @@ pub enum ForgeEvent {
         /// 切り詰められた `commits` を API で埋めるときの終点にする
         after: String,
         /// ホストが `commits` を上限で切り詰めている。
-        /// 足りない分は `after` から遡って取り直さないと、そのコミットは二度と処理されない
+        /// 足りない分は取り直さないと、そのコミットは二度と処理されない
         commits_truncated: bool,
-        /// 古い順。`commits_truncated` のときは新しい側が欠けている
+        /// ペイロードに載っていたコミット。並びはホストで違うので、並びに頼らない。
+        /// `commits_truncated` のとき欠ける側もホストで違う。GitLab は新しい方の 20 件を載せ、
+        /// 古い側が欠ける（webhook events の頁）。Forgejo も新しい順に並べて先頭から上限までを残すので
+        /// 古い側が欠ける（Forgejo の `services/webhook/notifier.go`）。GitHub は 2048 件が上限で、
+        /// どちら側が欠けるかは文書に無い。取り直しは欠ける向きを仮定せず、集合として重ねる
         commits: Vec<ForgeCommit>,
     },
     /// PR の作成・更新。本文は公開情報なので運んでよい（タスク参照の抽出に使う）
