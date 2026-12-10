@@ -1,4 +1,5 @@
 import type { Preview } from '@storybook/vue3-vite';
+import { assertNoUnregisteredFetch, resetUnregisteredFetch } from './unregistered-fetch';
 import { configure } from 'storybook/test';
 import '@/assets/css/tailwind.css';
 import { setRenderTransport } from '@/composables/useRenderedComment';
@@ -19,6 +20,7 @@ const MOCKED_NOW = '2026-07-15T12:00:00+09:00';
 
 const preview: Preview = {
   beforeEach: () => {
+    resetUnregisteredFetch();
     const SystemDate = globalThis.Date;
     const fixedTimestamp = SystemDate.parse(MOCKED_NOW);
     const FrozenDate = new Proxy(SystemDate, {
@@ -32,6 +34,10 @@ const preview: Preview = {
     return () => {
       globalThis.Date = SystemDate;
     };
+  },
+  // 偽の応答に登録していない backend への通信があった物語を落とす（unregistered-fetch.ts）
+  afterEach: () => {
+    assertNoUnregisteredFetch();
   },
   parameters: {
     controls: {
