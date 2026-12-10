@@ -10,14 +10,16 @@
 //! code block や引用の中かは見分けず、字下げした行も逃がす。命令の一覧でも絞らない。
 //! `/usr/bin` のような path は、名前の直後が空白でも行末でもないので当たらない。
 
-/// 行が「空白、`\` の並び、`/`、英字と `_` の名前、空白か行末」なら、`\` の始まる位置と数を返す。
+/// 行が「空白、`\` の並び、`/`、名前（`/` と空白以外の並び）、空白か行末」なら、`\` の始まる位置と
+/// 数を返す。今の GitLab の名前は英字と `_` だけだが、後の版で数字や `-` が入っても穴にならない
+/// ように広く取る。
 fn command_line(line: &str) -> Option<(usize, usize)> {
     let indent = line.len() - line.trim_start().len();
     let rest = &line[indent..];
     let slashes = rest.len() - rest.trim_start_matches('\\').len();
     let command = rest[slashes..].strip_prefix('/')?;
     let end = command
-        .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+        .find(|c: char| c == '/' || c.is_whitespace())
         .unwrap_or(command.len());
     let terminated = command[end..]
         .chars()
@@ -74,7 +76,7 @@ mod tests {
                     .split(char::is_whitespace)
                     .next()
                     .unwrap_or_default();
-                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+                !name.is_empty() && !name.contains('/')
             })
         })
     }
@@ -83,13 +85,15 @@ mod tests {
     fn commands_are_neutralised_and_restored_byte_for_byte() {
         let body = "/make_confidential\n/Move group/other\n/assign @x\n/CLOSE\n  /close\n\
                     ```\n/label ~a\n```\n> /due tomorrow\n\\/close\n\\\\/reopen now\n\
-                    /usr/bin\n// comment\n/ alone\n／close\ntext /close\n/target_branch\tmain\n";
+                    /usr/bin\n// comment\n/ alone\n／close\ntext /close\n/target_branch\tmain\n\
+                    /v2-next now\n/1up\n";
         let escaped = escape_body(body);
         assert_eq!(
             escaped,
             "\\/make_confidential\n\\/Move group/other\n\\/assign @x\n\\/CLOSE\n  \\/close\n\
              ```\n\\/label ~a\n```\n> /due tomorrow\n\\\\/close\n\\\\\\/reopen now\n\
-             /usr/bin\n// comment\n/ alone\n／close\ntext /close\n\\/target_branch\tmain\n"
+             /usr/bin\n// comment\n/ alone\n／close\ntext /close\n\\/target_branch\tmain\n\
+             \\/v2-next now\n\\/1up\n"
         );
         assert!(gitlab_would_run(body));
         assert!(!gitlab_would_run(&escaped), "{escaped}");
