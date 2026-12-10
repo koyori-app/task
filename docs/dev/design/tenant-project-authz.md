@@ -256,6 +256,8 @@ Drive にはファイル ID だけで引ける経路がある（`GET /v1/drive/f
 | 担当者候補の一覧（`GET .../assignable-users`） | プロジェクトに入れる人。PAT は `write:task`。返すのは id / username / avatar_url と、このテナントでの department / team。department / team は未設定なら null で、プロフィールを読めない主体（ゲスト、`read:tenant` の無い PAT、プロジェクト限定の PAT）には全員 null で返す |
 | 担当者候補の名前引き（`GET .../assignable-users?username=`） | 同上。ただし PAT は `read:task` でもよい |
 | 担当者候補の複数の名前引き（`GET .../assignable-users?usernames=a,b,c`） | 名前引きと同じ（PAT は `read:task` でもよい）。一度に 20 件まで。一致した利用者だけを返し、知らない名前は応答に出ない。`username` との併用・名前が空・上限越えは 400 |
+| 期間なしのタスクの一覧（`GET /v1/tenants/{id}/schedule/unscheduled`） | テナントに入れる人と、ゲスト。PAT は `read:task`（`write:task` も通る）で、プロジェクト限定の PAT は 403。見えるプロジェクトは予定（`/schedule`）と同じ決め方で、ゲストは明示 member の project の分だけ（`ensure_tenant_access_or_guest_scope` と `schedule_projects`）。担当者の絞りに `include_unassigned` を付けると、担当者のいないタスクも通す |
+| 期間なしのタスクの件数（`GET /v1/tenants/{id}/schedule/unscheduled/count`） | 一覧と同じ（PAT は `read:task`、`write:task` も通る。プロジェクト限定の PAT は 403。ゲストは明示 member の project の分だけ）。見えるプロジェクトと絞りは一覧と同じ関数を通すので、件数は一覧の `total` と同じ数になる |
 
 一覧と取得で条件を揃えているのは、一覧に出るのに開けないテナントを作らないためである（#572）。ゲストのテナントは一覧に出るが取得は開かない、という非対称だけは意図して許した。`membership: "Guest"` がその見分けであり、クライアントはこの値で開けるエンドポイントを判断する。
 
@@ -350,3 +352,4 @@ frontend は `membership` と `member_role` から、権限の無い操作を出
 | 2026-12-01 | プロジェクトのアイコン画像のアップロードを、名前・説明・アイコンの更新と同じ人に許す（TASK-613） | テナントのアイコン画像はテナントの設定を変えられるオーナーに許している。プロジェクトでも、画像は名前・絵文字と同じ設定の一部として扱う |
 | 2026-11-25 | GitHub 連携の連携先の選択は、オーナーと入れるテナント `Admin` 以外には GitHub 側の全リポジトリ admin の確認を求める（TASK-595） | プロジェクト `Admin` の ACE はプロジェクトの中の権限で、インストールが見える GitHub 側の組織のリポジトリを任せる根拠にならない。詳細は [GitHub App 連携](/dev/features/tasks/github-app#連携先を選ぶ根拠) に置く |
 | 2026-12-10 | 担当者候補の口に、複数の名前を一度に引く `usernames`（カンマ区切り、20 件まで）を足す。権限は名前引きと同じ `read:task` でもよい（TASK-627） | CLI の一括作成が、異なる担当者名の数だけ往復していた。返すのは指定した名前に一致した利用者だけなので、候補の列挙にはならない（名前引きと同じ）。上限は、名前が 255 文字まで持てることから、20 件で URL が約 5 KB に収まる数にした（多くの proxy や server が受ける 8 KB 前後に収める） |
+| 2026-12-10 | 期間なしのタスクの件数を返す `schedule/unscheduled/count` を足す。権限は一覧と同じ（`read:task`、ゲストは明示 member の project の分だけ、プロジェクト限定の PAT は 403）（TASK-633） | 件数は一覧の `total` と同じ数を返すだけで、一覧より多くを見せない。見えるプロジェクトと絞りを一覧と同じ関数で決め、二つのエンドポイントで範囲がずれないようにした |
