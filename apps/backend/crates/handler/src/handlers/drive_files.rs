@@ -17,8 +17,9 @@ use chrono::Utc;
 use futures::{SinkExt, StreamExt, channel::mpsc as fmpsc};
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, JoinType,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
+    TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 
@@ -33,7 +34,7 @@ use entity::{
 };
 use payload::drive_files::*;
 use payload::my_tasks::{MyTaskProjectInfo, MyTaskStatusInfo};
-use service::access::visible_project_ids;
+use service::access::visible_among_projects;
 use service::drive::{
     can_access_project, current_storage_type, effective_quota, guess_mime, is_editable_mime,
     is_tenant_owner, lock_tenant_drive, source_mime_override, tenant_used_bytes,
@@ -697,21 +698,18 @@ pub async fn list_file_tasks(
     let file = load_tenant_file(&state, tenant_id, id).await?;
     authorize_file_access(&state, &file, &auth).await?;
 
-    let links: Vec<(String, tasks::Model)> = task_attachments::Entity::find()
+    // 結ばれた生きているタスクがあるプロジェクト（テナントの中）だけを先に読み、見えるものに絞る。
+    // タスクの本文などは読まない（TASK-632）
+    let linked_live = task_attachments::Entity::find()
+        .select_only()
+        .column(tasks::Column::ProjectId)
+        .inner_join(tasks::Entity)
         .filter(task_attachments::Column::DriveFileId.eq(file.id))
-        .order_by_desc(task_attachments::Column::CreatedAt)
-        .find_also_related(tasks::Entity)
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .filter_map(|(link, task)| Some((link.source, task?)))
-        .filter(|(_, task)| task.deleted_at.is_none())
-        .collect();
-
-    let project_ids: HashSet<Uuid> = links.iter().map(|(_, t)| t.project_id).collect();
+        .filter(tasks::Column::DeletedAt.is_null())
+        .into_query();
     let projects: HashMap<Uuid, projects::Model> = projects::Entity::find()
-        .filter(projects::Column::Id.is_in(project_ids.iter().copied()))
         .filter(projects::Column::TenantId.eq(tenant_id))
+        .filter(projects::Column::Id.in_subquery(linked_live))
         .all(&state.db)
         .await?
         .into_iter()
@@ -720,26 +718,46 @@ pub async fn list_file_tasks(
     let visible: HashSet<Uuid> = if is_tenant_owner(&state.db, tenant_id, auth.user_id).await? {
         projects.keys().copied().collect()
     } else {
-        visible_project_ids(&state.db, projects.keys().copied().collect(), auth.user_id).await?
+        let candidates: Vec<projects::Model> = projects.values().cloned().collect();
+        visible_among_projects(&state.db, &candidates, auth.user_id).await?
     };
-    let statuses: HashMap<Uuid, project_statuses::Model> = project_statuses::Entity::find()
-        .filter(project_statuses::Column::Id.is_in(links.iter().map(|(_, t)| t.status_id)))
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .map(|s| (s.id, s))
-        .collect();
+    if visible.is_empty() {
+        return Ok(Json(DriveFileTasksResponse { tasks: Vec::new() }));
+    }
 
-    let tasks = links
+    // 見えるプロジェクトの生きているタスクの、表示に要る列だけを、結んだ新しい順に読む
+    let rows: Vec<FileTaskRow> = task_attachments::Entity::find()
+        .select_only()
+        .column_as(task_attachments::Column::Source, "source")
+        .column_as(tasks::Column::Id, "task_id")
+        .column_as(tasks::Column::Title, "title")
+        .column_as(tasks::Column::SeqId, "seq_id")
+        .column_as(tasks::Column::ProjectId, "project_id")
+        .column_as(project_statuses::Column::Id, "status_id")
+        .column_as(project_statuses::Column::Name, "status_name")
+        .column_as(project_statuses::Column::Color, "status_color")
+        .column_as(
+            project_statuses::Column::IsDoneState,
+            "status_is_done_state",
+        )
+        .inner_join(tasks::Entity)
+        .join(JoinType::InnerJoin, tasks::Relation::ProjectStatuses.def())
+        .filter(task_attachments::Column::DriveFileId.eq(file.id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .filter(tasks::Column::ProjectId.is_in(visible.iter().copied()))
+        .order_by_desc(task_attachments::Column::CreatedAt)
+        .into_model::<FileTaskRow>()
+        .all(&state.db)
+        .await?;
+
+    let tasks = rows
         .into_iter()
-        .filter(|(_, task)| visible.contains(&task.project_id))
-        .filter_map(|(source, task)| {
-            let project = projects.get(&task.project_id)?;
-            let status = statuses.get(&task.status_id)?;
+        .filter_map(|row| {
+            let project = projects.get(&row.project_id)?;
             Some(DriveFileTaskLink {
-                task_id: task.id,
-                seq_key: format!("{}-{}", project.key, task.seq_id),
-                title: task.title,
+                task_id: row.task_id,
+                seq_key: format!("{}-{}", project.key, row.seq_id),
+                title: row.title,
                 project: MyTaskProjectInfo {
                     id: project.id,
                     name: project.name.clone(),
@@ -747,17 +765,31 @@ pub async fn list_file_tasks(
                     is_personal: project.is_personal,
                 },
                 status: MyTaskStatusInfo {
-                    id: status.id,
-                    name: status.name.clone(),
-                    color: status.color.clone(),
-                    is_done_state: status.is_done_state,
+                    id: row.status_id,
+                    name: row.status_name,
+                    color: row.status_color,
+                    is_done_state: row.status_is_done_state,
                 },
-                source,
+                source: row.source,
             })
         })
         .collect();
 
     Ok(Json(DriveFileTasksResponse { tasks }))
+}
+
+/// [`list_file_tasks`] が読む一行（添付・タスク・状態の、表示に要る列だけ）
+#[derive(sea_orm::FromQueryResult)]
+struct FileTaskRow {
+    source: String,
+    task_id: Uuid,
+    title: String,
+    seq_id: i32,
+    project_id: Uuid,
+    status_id: Uuid,
+    status_name: String,
+    status_color: String,
+    status_is_done_state: bool,
 }
 
 #[axum::debug_handler]

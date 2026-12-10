@@ -298,34 +298,66 @@ pub fn is_project_root_folder(folder: &entity::drive_folders::Model) -> bool {
 
 /// フォルダの子孫フォルダ ID を集める（自身は含まない）。
 ///
-/// 階層は通常浅い（3〜5 段）が、深さを前提にしない反復で辿る。移動時に配下の
-/// `project_id` を揃えるために使う。
+/// 移動時に配下の `project_id` を揃えるために使う。再帰 CTE の 1 文で辿る。段ごとに
+/// 問い合わせると、深い木では段の数だけ往復が増え、テナントの Drive のロックを握った
+/// 移動のトランザクションがその分長くなる。深さは前提にしない。
 pub async fn descendant_folder_ids<C: ConnectionTrait>(
     conn: &C,
     folder_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    let mut collected = Vec::new();
-    let mut frontier = vec![folder_id];
+    use sea_orm::{DbBackend, Statement};
+    // 循環は validate_parent_folder が作らせないが、万一混ざっても止まるように、
+    // UNION（UNION ALL でなく）で既に出た ID を捨てる。起点が循環に入っていても起点は返さない
+    let rows = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"WITH RECURSIVE descendants(id) AS (
+                SELECT id FROM drive_folders WHERE parent_id = $1
+                UNION
+                SELECT child.id
+                FROM drive_folders AS child
+                JOIN descendants ON child.parent_id = descendants.id
+            )
+            SELECT id FROM descendants WHERE id <> $1"#,
+            [folder_id.into()],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| Ok(row.try_get("", "id")?))
+        .collect()
+}
 
-    while !frontier.is_empty() {
-        let children: Vec<Uuid> = entity::drive_folders::Entity::find()
-            .filter(entity::drive_folders::Column::ParentId.is_in(frontier.clone()))
-            .all(conn)
-            .await?
-            .into_iter()
-            .map(|folder| folder.id)
-            .collect();
-
-        // 循環は validate_parent_folder が作らせないが、万一混ざっても止まるように
-        // 既知の ID は辿らない
-        frontier = children
-            .into_iter()
-            .filter(|id| !collected.contains(id) && *id != folder_id)
-            .collect();
-        collected.extend(frontier.iter().copied());
+/// `start` から親を辿った列（`start` 自身を含む）に `target` が居るか。
+///
+/// フォルダを `start` の下へ移す前に、`start` が移すフォルダ（`target`）自身やその子孫で
+/// ないことを確かめるために使う。再帰 CTE の 1 文で辿る。段ごとに読むと、深い移動先ほど
+/// 往復が増え、テナントの Drive のロックを握ったトランザクションがその分長くなる。
+pub async fn ancestors_include<C: ConnectionTrait>(
+    conn: &C,
+    start: Uuid,
+    target: Uuid,
+) -> Result<bool, AppError> {
+    use sea_orm::{DbBackend, Statement};
+    // 循環は作らせないが、万一混ざっても止まるように、UNION（UNION ALL でなく）で
+    // 既に出た行を捨てる。一段ずつ辿る作りは、target を含まない循環で戻らなかった
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"WITH RECURSIVE ancestors(id, parent_id) AS (
+                SELECT id, parent_id FROM drive_folders WHERE id = $1
+                UNION
+                SELECT parent.id, parent.parent_id
+                FROM drive_folders AS parent
+                JOIN ancestors ON parent.id = ancestors.parent_id
+            )
+            SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = $2) AS found"#,
+            [start.into(), target.into()],
+        ))
+        .await?;
+    match row {
+        Some(row) => Ok(row.try_get("", "found")?),
+        None => Ok(false),
     }
-
-    Ok(collected)
 }
 
 /// フォルダとその配下（フォルダ・ファイル）の `project_id` を揃える。

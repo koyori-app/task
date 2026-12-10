@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { ref } from 'vue';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
@@ -63,6 +63,15 @@ vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
 import Page from '../+Page.vue';
 
 enableAutoUnmount(afterEach);
+// 期間なしの一覧の先読み（idle）は、このファイルでは起こさない（要求の数を揺らさない）。先読みは gantt-unscheduled.test.ts で見る
+beforeEach(() => {
+  vi.stubGlobal('requestIdleCallback', () => 0);
+  vi.stubGlobal('cancelIdleCallback', () => {});
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 afterEach(() => {
   GET.mockReset();
   page.searchAll = {};
@@ -107,6 +116,7 @@ function mountPage({ relationsFail = false } = {}) {
         ? { error: { message: 'internal-error' } }
         : { data: { relations: RELATIONS, truncated: false } };
     }
+    if (path.endsWith('/schedule/unscheduled/count')) return { data: { total: 0 } };
     if (path.endsWith('/schedule/unscheduled')) {
       return { data: { total: 0, tasks: [], members: [], next_cursor: null } };
     }

@@ -168,6 +168,58 @@ async fn insert_notifications<C: ConnectionTrait>(
     Ok(())
 }
 
+/// 宛先ごとに payload の違う通知 1 件（[`create_notifications_if_enabled`] に渡す）
+pub struct BatchNotification {
+    pub user_id: Uuid,
+    pub task_id: Option<Uuid>,
+    pub payload: Json,
+}
+
+/// 一つのプロジェクトの、宛先ごとに payload の違う通知を、in-app が有効な宛先にだけまとめて作る
+/// （TASK-629。期限の近いタスクの走査が使う）。作った件数を返す。
+///
+/// 決まりは 1 件ずつの [`in_app_enabled`]・[`create_notification`] と同じ: 設定の行が無ければ
+/// `DEFAULT_IN_APP_EVENTS`、`email_events` に入っていればメールの outbox（`email_queued_at`）を立てる。
+/// 設定は 1 本（[`BATCH_ROWS`] ごと）で読み、INSERT もまとめる。
+pub async fn create_notifications_if_enabled<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    notification_type: &str,
+    items: Vec<BatchNotification>,
+) -> Result<u64, AppError> {
+    let mut user_ids: Vec<Uuid> = items.iter().map(|item| item.user_id).collect();
+    user_ids.sort();
+    user_ids.dedup();
+    let settings = settings_for(db, project_id, &user_ids).await?;
+    let now = chrono::Utc::now();
+    let models: Vec<notifications::ActiveModel> = items
+        .into_iter()
+        .filter_map(|item| {
+            let row = settings.get(&item.user_id);
+            in_app_allows(row, notification_type).then(|| notifications::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                user_id: Set(item.user_id),
+                task_id: Set(item.task_id),
+                project_id: Set(Some(project_id)),
+                notification_type: Set(notification_type.to_string()),
+                payload: Set(item.payload),
+                read_at: Set(None),
+                created_at: Set(now.into()),
+                email_queued_at: Set(email_allows(row, notification_type).then(|| now.into())),
+                emailed_at: Set(None),
+                email_attempts: Set(0),
+            })
+        })
+        .collect();
+    let created = models.len() as u64;
+    for chunk in models.chunks(BATCH_ROWS) {
+        notifications::Entity::insert_many(chunk.to_vec())
+            .exec_without_returning(db)
+            .await?;
+    }
+    Ok(created)
+}
+
 /// 宛先（重複なし・順序どおり）のうち in-app が有効な人へ通知を作り、作った宛先を返す。
 /// `always_in_app` に入っている人は in-app の設定を見ない（`review_round_any` の購読者）
 async fn notify_users_if_enabled<C: ConnectionTrait>(

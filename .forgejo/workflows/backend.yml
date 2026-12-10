@@ -136,13 +136,16 @@ jobs:
       # 統合テストは実 Postgres / Redis を使う。GitHub 側は cargo nextest だが、
       # ここでは追加のツール取得を増やさないよう cargo test を使う
       # （GitHub 側は試験ごとの DB で並列。cargo test は 1 つの DB を共有するので直列）。
+      # task-cli の試験は cli.yml だけが撃つ（--exclude task-cli）。この workflow の発火の
+      # 条件（apps/backend/**）は cli.yml の条件の全てを含むので、ここでも撃つと CLI と
+      # 共有 crate の変更で二度走る。CLI が依存せぬ crate だけの変更では CLI の試験は要らぬ。
       - name: Run tests
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --workspace --exclude task-cli -- --test-threads=1
         working-directory: apps/backend
 
       # migration は workspace の外の crate なので上の --workspace に入らぬ。
       # GitHub 側は lib・doc・migration を別の job で撃つが、ここは 1 本の job に step で足す
-      # （上の Run tests が workspace の lib と doc を既に撃つ）
+      # （上の Run tests が workspace の lib と doc を既に撃つ。task-cli の分は cli.yml）
       - name: Run migration tests
         run: cargo test -- --test-threads=1
         working-directory: apps/backend/migration

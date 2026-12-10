@@ -121,6 +121,23 @@ pub async fn load_task_custom_field_values<C: ConnectionTrait>(
     project_id: Uuid,
     task_id: Uuid,
 ) -> Result<Vec<TaskCustomFieldValueResponse>, AppError> {
+    Ok(load_tasks_custom_field_values(db, project_id, &[task_id])
+        .await?
+        .remove(&task_id)
+        .unwrap_or_default())
+}
+
+/// 複数タスクのカスタムフィールド値を、フィールド定義 1 回・値 1 回の問い合わせでまとめて引く。
+/// 返すのはタスク id ごとの一覧（各一覧の並びは 1 件ずつ引いた時と同じ）。
+/// タスクが 0 件なら問い合わせない。
+pub async fn load_tasks_custom_field_values<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    task_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<TaskCustomFieldValueResponse>>, AppError> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let fields = project_custom_fields::Entity::find()
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))
         .order_by_asc(project_custom_fields::Column::Position)
@@ -128,23 +145,35 @@ pub async fn load_task_custom_field_values<C: ConnectionTrait>(
         .all(db)
         .await?;
     let values = task_custom_field_values::Entity::find()
-        .filter(task_custom_field_values::Column::TaskId.eq(task_id))
+        .filter(task_custom_field_values::Column::TaskId.is_in(task_ids.iter().copied()))
         .all(db)
         .await?;
-    let value_map: HashMap<Uuid, String> = values
-        .into_iter()
-        .filter_map(|v| v.value.map(|val| (v.field_id, val)))
-        .collect();
-    Ok(fields
-        .into_iter()
-        .map(|field| {
-            let value = value_map.get(&field.id).cloned();
-            let display_value = value.as_deref().map(|v| display_value_for(&field, v));
-            TaskCustomFieldValueResponse {
-                field: CustomFieldDefinitionSummary::from(&field),
-                value,
-                display_value,
-            }
+    let mut value_maps: HashMap<Uuid, HashMap<Uuid, String>> = HashMap::new();
+    for v in values {
+        if let Some(val) = v.value {
+            value_maps
+                .entry(v.task_id)
+                .or_default()
+                .insert(v.field_id, val);
+        }
+    }
+    Ok(task_ids
+        .iter()
+        .map(|task_id| {
+            let value_map = value_maps.get(task_id);
+            let responses = fields
+                .iter()
+                .map(|field| {
+                    let value = value_map.and_then(|m| m.get(&field.id)).cloned();
+                    let display_value = value.as_deref().map(|v| display_value_for(field, v));
+                    TaskCustomFieldValueResponse {
+                        field: CustomFieldDefinitionSummary::from(field),
+                        value,
+                        display_value,
+                    }
+                })
+                .collect();
+            (*task_id, responses)
         })
         .collect())
 }

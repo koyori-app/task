@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { type Ref, ref } from 'vue';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
@@ -68,6 +68,15 @@ vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
 import Page from '../+Page.vue';
 
 enableAutoUnmount(afterEach);
+// 期間なしの一覧の先読み（idle）は、このファイルでは起こさない（要求の数を揺らさない）。先読みは gantt-unscheduled.test.ts で見る
+beforeEach(() => {
+  vi.stubGlobal('requestIdleCallback', () => 0);
+  vi.stubGlobal('cancelIdleCallback', () => {});
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 afterEach(() => {
   GET.mockReset();
   project.initialId = 'p-eng';
@@ -112,6 +121,9 @@ function mountPage() {
         wanted ? list.filter((task) => wanted.includes(task.project.id)) : list;
       if (path.endsWith('/schedule/relations')) {
         return { data: { relations: [], truncated: false } };
+      }
+      if (path.endsWith('/schedule/unscheduled/count')) {
+        return { data: { total: scope(UNSCHEDULED).length } };
       }
       if (path.endsWith('/schedule/unscheduled')) {
         const tasks = scope(UNSCHEDULED);
@@ -166,14 +178,14 @@ describe('プロジェクトのガント', () => {
     project.projectId!.value = 'p-eng';
     await flushPromises();
 
-    // 予定・期間なし・関係の三つの口を、どれも project_id 付きで一度ずつ引く
+    // 予定・期間なしの件数・関係の三つの口を、どれも project_id 付きで一度ずつ引く（期間なしの一覧は開くまで引かない）
     expect(GET).toHaveBeenCalledTimes(3);
     expect(
       GET.mock.calls.map(([path]) => path as string).sort((a, b) => a.localeCompare(b)),
     ).toEqual([
       '/v1/tenants/{tenant_id}/schedule',
       '/v1/tenants/{tenant_id}/schedule/relations',
-      '/v1/tenants/{tenant_id}/schedule/unscheduled',
+      '/v1/tenants/{tenant_id}/schedule/unscheduled/count',
     ]);
     for (const [, { params }] of GET.mock.calls) {
       expect(params.query.project_id).toEqual(['p-eng']);

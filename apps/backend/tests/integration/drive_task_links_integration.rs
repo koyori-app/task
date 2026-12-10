@@ -1050,3 +1050,198 @@ async fn upload_treats_bare_file_as_markdown_by_name_sent_after_it() {
 
     app.cleanup_user(owner.id).await;
 }
+
+/// 添付を created_at を指定して結ぶ（並び順を決めて確かめるため）
+async fn attach_at(
+    app: &TestApp,
+    task_id: Uuid,
+    file_id: Uuid,
+    created_by: Uuid,
+    source: &str,
+    minutes_ago: i64,
+) {
+    task_attachments::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        task_id: Set(task_id),
+        drive_file_id: Set(file_id),
+        created_by: Set(created_by),
+        created_at: Set((Utc::now() - chrono::Duration::minutes(minutes_ago)).into()),
+        source: Set(source.into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert attachment");
+}
+
+/// ファイルの関連タスクの一覧は、削除済みと見えないプロジェクトのタスクを除き、
+/// 手動と本文参照の両方を、結んだ新しい順に、題・状態・プロジェクトつきで返す（TASK-632）。
+/// 長い本文を持つタスクでも、応答の形と中身は変わらない。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn file_tasks_lists_visible_live_links_newest_first() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let member = app.insert_user(false, false).await;
+    let outsider = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, member.id).await;
+    let open = project(&app, tp.project_id).await;
+    let closed = project(&app, insert_extra_project(&app, tp.tenant_id).await).await;
+    restrict_to(&app, closed.id, outsider.id).await;
+
+    let manual = insert_task(&app, &open, owner.id, 1).await;
+    let body = insert_task(&app, &open, owner.id, 2).await;
+    let deleted = insert_task(&app, &open, owner.id, 3).await;
+    let hidden = insert_task(&app, &closed, owner.id, 1).await;
+    // 長い本文と削除を与える（一覧はどちらも返さない）
+    let long = "x".repeat(64 * 1024);
+    for id in [manual, body, deleted, hidden] {
+        let mut task: tasks::ActiveModel = tasks::Entity::find_by_id(id)
+            .one(&app.state.db)
+            .await
+            .expect("load task")
+            .expect("task")
+            .into();
+        task.description = Set(Some(long.clone()));
+        if id == deleted {
+            task.deleted_at = Set(Some(Utc::now().into()));
+        }
+        task.update(&app.state.db).await.expect("update task");
+    }
+
+    login(&mut app, &owner).await;
+    // 本文参照を自動で結ばない形（テキストではないファイル）で置き、結びは手で作る
+    let file = file_id_of(
+        &upload_file(
+            &app,
+            tp.tenant_id,
+            None,
+            "a.bin",
+            "application/octet-stream",
+            b"\x00\x01",
+        )
+        .await,
+    );
+    assert!(links(&app, file).await.is_empty(), "対照: 自動の結びは無い");
+    attach_at(
+        &app,
+        manual,
+        file,
+        owner.id,
+        task_attachments::SOURCE_MANUAL,
+        30,
+    )
+    .await;
+    attach_at(
+        &app,
+        hidden,
+        file,
+        owner.id,
+        task_attachments::SOURCE_BODY,
+        20,
+    )
+    .await;
+    attach_at(
+        &app,
+        deleted,
+        file,
+        owner.id,
+        task_attachments::SOURCE_MANUAL,
+        15,
+    )
+    .await;
+    attach_at(
+        &app,
+        body,
+        file,
+        owner.id,
+        task_attachments::SOURCE_BODY,
+        10,
+    )
+    .await;
+
+    let summary = |body: &serde_json::Value| -> Vec<(Uuid, String, String, String, String)> {
+        body["tasks"]
+            .as_array()
+            .expect("tasks array")
+            .iter()
+            .map(|t| {
+                (
+                    t["task_id"].as_str().expect("id").parse().expect("uuid"),
+                    t["seq_key"].as_str().expect("seq_key").to_string(),
+                    t["title"].as_str().expect("title").to_string(),
+                    t["source"].as_str().expect("source").to_string(),
+                    t["status"]["name"].as_str().expect("status").to_string(),
+                )
+            })
+            .collect()
+    };
+    let row = |id: Uuid, key: &str, seq: i32, source: &str| {
+        (
+            id,
+            format!("{key}-{seq}"),
+            format!("task {seq}"),
+            source.to_string(),
+            "Todo".to_string(),
+        )
+    };
+
+    let as_owner: serde_json::Value = app
+        .get_with_session(&tasks_path(tp.tenant_id, file))
+        .await
+        .json()
+        .await
+        .expect("owner json");
+    assert_eq!(
+        summary(&as_owner),
+        vec![
+            row(body, &open.key, 2, "body"),
+            row(hidden, &closed.key, 1, "body"),
+            row(manual, &open.key, 1, "manual"),
+        ],
+        "オーナー: 削除済みを除き、新しい順"
+    );
+    let hidden_row = &as_owner["tasks"][1];
+    assert_eq!(hidden_row["project"]["id"], closed.id.to_string());
+    assert_eq!(hidden_row["status"]["id"], closed.status_id.to_string());
+    assert_eq!(hidden_row["status"]["color"], "#336699");
+    assert_eq!(hidden_row["status"]["is_done_state"], false);
+    assert_eq!(hidden_row["project"]["is_personal"], false);
+
+    login(&mut app, &member).await;
+    let as_member: serde_json::Value = app
+        .get_with_session(&tasks_path(tp.tenant_id, file))
+        .await
+        .json()
+        .await
+        .expect("member json");
+    assert_eq!(
+        summary(&as_member),
+        vec![
+            row(body, &open.key, 2, "body"),
+            row(manual, &open.key, 1, "manual")
+        ],
+        "メンバー: 入れないプロジェクトのタスクも除く"
+    );
+
+    login(&mut app, &outsider).await;
+    let as_outsider: serde_json::Value = app
+        .get_with_session(&tasks_path(tp.tenant_id, file))
+        .await
+        .json()
+        .await
+        .expect("outsider json");
+    assert_eq!(
+        summary(&as_outsider),
+        vec![
+            row(body, &open.key, 2, "body"),
+            row(hidden, &closed.key, 1, "body"),
+            row(manual, &open.key, 1, "manual"),
+        ],
+        "閉じたプロジェクトに載った人: テナントに開いたプロジェクトと閉じたプロジェクトの両方が見える"
+    );
+
+    for user in [owner, member, outsider] {
+        app.cleanup_user(user.id).await;
+    }
+}

@@ -2156,6 +2156,247 @@ async fn tasks_bulk_create_resolves_each_elements_type_with_one_lookup() {
     assert!(tasks[2]["task_type_id"].is_null());
 }
 
+/// 担当候補 API への照会の数。名前ごと（`?username=`）とまとめた照会（`?usernames=`）を分けて数える。
+#[derive(Debug, Default, Clone, PartialEq)]
+struct AssigneeLookups {
+    single: usize,
+    batch: usize,
+    /// まとめた照会が一度に引いた名前の数
+    batch_sizes: Vec<usize>,
+}
+
+fn user_number(name: &str) -> u128 {
+    name.trim_start_matches("user").parse().unwrap_or(0)
+}
+
+fn assignable_json(name: &str) -> serde_json::Value {
+    json!({
+        "id": uuid::Uuid::from_u128(user_number(name) + 1).to_string(),
+        "username": name,
+        "avatar_url": null,
+    })
+}
+
+/// 要素 i の担当者に `names[i]` を指した一括作成を走らせ、担当候補 API への照会の数と、
+/// 作成の本文の要素を返す。数は擬似 API が受けた要求から数える（時間には依らない）。
+async fn bulk_create_with_assignees(
+    names: Vec<String>,
+) -> (AssigneeLookups, Vec<serde_json::Value>) {
+    let lookups = std::sync::Arc::new(std::sync::Mutex::new(AssigneeLookups::default()));
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    mount_statuses(&harness).await;
+    let seen = lookups.clone();
+    Mock::given(method("GET"))
+        .and(path(project_path("assignable-users")))
+        .respond_with(move |request: &wiremock::Request| {
+            let query: std::collections::HashMap<String, String> =
+                request.url.query_pairs().into_owned().collect();
+            let mut seen = seen.lock().unwrap();
+            let users: Vec<serde_json::Value> = if let Some(many) = query.get("usernames") {
+                let names: Vec<&str> = many.split(',').collect();
+                seen.batch += 1;
+                seen.batch_sizes.push(names.len());
+                names.into_iter().map(assignable_json).collect()
+            } else {
+                seen.single += 1;
+                query
+                    .get("username")
+                    .map(|name| vec![assignable_json(name)])
+                    .unwrap_or_default()
+            };
+            ResponseTemplate::new(200).set_body_json(users)
+        })
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(project_path("tasks/bulk-create")))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+            "tasks": names.iter().map(|_| task_detail_json()).collect::<Vec<_>>(),
+        })))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tasks.json");
+    let items: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| json!({ "title": format!("t{i}"), "assignees": [name] }))
+        .collect();
+    std::fs::write(&file, serde_json::Value::Array(items).to_string()).unwrap();
+
+    let code = harness
+        .run(&[
+            "task",
+            "tasks",
+            "bulk-create",
+            "--project",
+            "APP",
+            file.to_str().unwrap(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+
+    let lookups = lookups.lock().unwrap().clone();
+    let bodies = written_bodies(&harness).await;
+    let tasks = bodies[0]["tasks"].as_array().unwrap().clone();
+    (lookups, tasks)
+}
+
+fn assignee_of(name: &str) -> serde_json::Value {
+    json!([{
+        "user_id": uuid::Uuid::from_u128(user_number(name) + 1).to_string(),
+        "role": "assignee",
+    }])
+}
+
+/// 異なる担当者名は、名前の数によらず一度の照会（`?usernames=`）で引く（TASK-627）。
+/// 1 人は名前ごとの照会のまま 1 回。上限（20 件）を超えれば上限ごとに 1 回。
+#[tokio::test]
+async fn tasks_bulk_create_looks_up_distinct_assignees_in_one_request() {
+    for (count, expected) in [
+        (
+            1usize,
+            AssigneeLookups {
+                single: 1,
+                batch: 0,
+                batch_sizes: vec![],
+            },
+        ),
+        (
+            20,
+            AssigneeLookups {
+                single: 0,
+                batch: 1,
+                batch_sizes: vec![20],
+            },
+        ),
+        (
+            21,
+            AssigneeLookups {
+                single: 0,
+                batch: 2,
+                batch_sizes: vec![20, 1],
+            },
+        ),
+    ] {
+        let names: Vec<String> = (0..count).map(|i| format!("user{i}")).collect();
+        let (lookups, tasks) = bulk_create_with_assignees(names.clone()).await;
+        eprintln!("TASK-627 n={count}: assignable_lookups={lookups:?}");
+        assert_eq!(lookups, expected, "n={count}");
+        // 要素の並びと担当者の対応は崩れない
+        for (task, name) in tasks.iter().zip(&names) {
+            assert_eq!(task["assignees"], assignee_of(name));
+        }
+    }
+}
+
+#[tokio::test]
+async fn tasks_bulk_create_looks_up_a_repeated_assignee_once() {
+    let names: Vec<String> = (0..15).map(|i| format!("user{}", i % 5)).collect();
+    let (lookups, tasks) = bulk_create_with_assignees(names.clone()).await;
+    assert_eq!(
+        lookups,
+        AssigneeLookups {
+            single: 0,
+            batch: 1,
+            batch_sizes: vec![5],
+        },
+        "異なる 5 人を一度に引く"
+    );
+    for (task, name) in tasks.iter().zip(&names) {
+        assert_eq!(task["assignees"], assignee_of(name));
+    }
+}
+
+/// UUID だけの担当者は照会しない。
+#[tokio::test]
+async fn tasks_bulk_create_does_not_look_up_uuid_assignees() {
+    let names: Vec<String> = (0..3)
+        .map(|i| uuid::Uuid::from_u128(i + 1).to_string())
+        .collect();
+    let (lookups, _) = bulk_create_with_assignees(names).await;
+    assert_eq!(lookups, AssigneeLookups::default());
+}
+
+#[tokio::test]
+async fn tasks_bulk_create_reports_the_first_unknown_assignee_by_position_and_posts_nothing() {
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    mount_statuses(&harness).await;
+    // まとめた照会は alice だけを返す。知らない名前は名前ごとの照会で引き直して文を組む
+    Mock::given(method("GET"))
+        .and(path(project_path("assignable-users")))
+        .and(query_param("usernames", "alice,ghost,phantom"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": ALICE_ID, "username": "alice", "avatar_url": null }
+        ])))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    // alice はまとめた照会で引けたので、名前ごとには引かない
+    Mock::given(method("GET"))
+        .and(path(project_path("assignable-users")))
+        .and(query_param("username", "alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            { "id": ALICE_ID, "username": "alice", "avatar_url": null }
+        ])))
+        .expect(0)
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(project_path("assignable-users")))
+        .and(query_param("username", "ghost"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(project_path("assignable-users")))
+        .and(query_param("username", "phantom"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(project_path("assignable-users")))
+        .and(wiremock::matchers::query_param_is_missing("username"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&harness.server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tasks.json");
+    std::fs::write(
+        &file,
+        json!([
+            { "title": "a", "assignees": ["alice"] },
+            { "title": "b", "assignees": [ALICE_ID] },
+            { "title": "c", "assignees": ["ghost"] },
+            { "title": "d", "assignees": ["phantom"] },
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let error = harness
+        .run(&[
+            "task",
+            "tasks",
+            "bulk-create",
+            "--project",
+            "APP",
+            file.to_str().unwrap(),
+        ])
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.exit_code, 2);
+    assert!(error.message.contains("tasks[2]"), "{}", error.message);
+    assert!(error.message.contains("ghost"), "{}", error.message);
+    assert!(written_bodies(&harness).await.is_empty());
+}
+
 /// `auth status --json` は、行き先とトークンの由来を標準出力の JSON 1 つで出す。
 #[tokio::test]
 async fn auth_status_prints_the_sources_as_json() {

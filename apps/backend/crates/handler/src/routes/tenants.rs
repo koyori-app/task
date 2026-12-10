@@ -26,6 +26,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(crate::handlers::tenant_members::get_user_profile))
         .routes(routes!(crate::handlers::schedule::get_schedule))
         .routes(routes!(crate::handlers::schedule::get_unscheduled))
+        .routes(routes!(crate::handlers::schedule::get_unscheduled_count))
         .routes(routes!(crate::handlers::schedule::get_schedule_relations))
         .nest(
             "/{tenant_id}/drive/folders",
