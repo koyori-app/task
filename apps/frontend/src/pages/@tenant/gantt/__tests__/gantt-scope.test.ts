@@ -125,11 +125,14 @@ function mountPage({
       if (path.endsWith('/schedule/relations')) {
         return { data: { relations: [], truncated: false } };
       }
-      if (path.endsWith('/schedule/unscheduled')) {
+      if (path.endsWith('/schedule/unscheduled/count')) {
         if (failuresLeft > 0) {
           failuresLeft -= 1;
           return { error: { message: 'internal-error' } };
         }
+        return { data: { total: scope(UNSCHEDULED).length } };
+      }
+      if (path.endsWith('/schedule/unscheduled')) {
         const tasks = scope(UNSCHEDULED);
         return { data: { total: tasks.length, tasks, members: [], next_cursor: null } };
       }
@@ -180,7 +183,8 @@ describe('テナントのガント', () => {
     expect(wrapper.findComponent({ name: 'GanttChart' }).exists()).toBe(true);
     expect(wrapper.find('[data-testid="gantt-unscheduled"]').exists()).toBe(false);
     const unscheduledCalls = () =>
-      GET.mock.calls.filter(([path]) => String(path).endsWith('/schedule/unscheduled')).length;
+      GET.mock.calls.filter(([path]) => String(path).endsWith('/schedule/unscheduled/count'))
+        .length;
     expect(unscheduledCalls()).toBe(1);
 
     await wrapper.get('[data-testid="gantt-unscheduled-retry"]').trigger('click');

@@ -107,6 +107,7 @@ function mountPage({ relationsFail = false } = {}) {
         ? { error: { message: 'internal-error' } }
         : { data: { relations: RELATIONS, truncated: false } };
     }
+    if (path.endsWith('/schedule/unscheduled/count')) return { data: { total: 0 } };
     if (path.endsWith('/schedule/unscheduled')) {
       return { data: { total: 0, tasks: [], members: [], next_cursor: null } };
     }
