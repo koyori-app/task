@@ -327,6 +327,39 @@ pub async fn descendant_folder_ids<C: ConnectionTrait>(
         .collect()
 }
 
+/// `start` から親を辿った列（`start` 自身を含む）に `target` が居るか。
+///
+/// フォルダを `start` の下へ移す前に、`start` が移すフォルダ（`target`）自身やその子孫で
+/// ないことを確かめるために使う。再帰 CTE の 1 文で辿る。段ごとに読むと、深い移動先ほど
+/// 往復が増え、テナントの Drive のロックを握ったトランザクションがその分長くなる。
+pub async fn ancestors_include<C: ConnectionTrait>(
+    conn: &C,
+    start: Uuid,
+    target: Uuid,
+) -> Result<bool, AppError> {
+    use sea_orm::{DbBackend, Statement};
+    // 循環は作らせないが、万一混ざっても止まるように、UNION（UNION ALL でなく）で
+    // 既に出た行を捨てる。一段ずつ辿る作りは、target を含まない循環で戻らなかった
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"WITH RECURSIVE ancestors(id, parent_id) AS (
+                SELECT id, parent_id FROM drive_folders WHERE id = $1
+                UNION
+                SELECT parent.id, parent.parent_id
+                FROM drive_folders AS parent
+                JOIN ancestors ON parent.id = ancestors.parent_id
+            )
+            SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = $2) AS found"#,
+            [start.into(), target.into()],
+        ))
+        .await?;
+    match row {
+        Some(row) => Ok(row.try_get("", "found")?),
+        None => Ok(false),
+    }
+}
+
 /// フォルダとその配下（フォルダ・ファイル）の `project_id` を揃える。
 ///
 /// 移動でプロジェクト境界を跨いだとき、配下だけ古い `project_id` を持つと

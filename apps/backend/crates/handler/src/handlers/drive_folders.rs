@@ -121,18 +121,11 @@ async fn validate_parent_folder<C: ConnectionTrait>(
 ) -> Result<(), AppError> {
     get_folder_in_tenant(conn, tenant_id, parent_id).await?;
     if let Some(folder_id) = exclude_folder_id {
-        if parent_id == folder_id {
+        // 移動先が自身か子孫なら断る（移動先の祖先の列に自身が居る）
+        if parent_id == folder_id
+            || service::drive::ancestors_include(conn, parent_id, folder_id).await?
+        {
             return Err(AppError::BadRequest);
-        }
-        let mut current = Some(parent_id);
-        while let Some(id) = current {
-            if id == folder_id {
-                return Err(AppError::BadRequest);
-            }
-            current = drive_folders::Entity::find_by_id(id)
-                .one(conn)
-                .await?
-                .and_then(|f| f.parent_id);
         }
     }
     Ok(())
