@@ -147,7 +147,9 @@ async fn backfills_github_and_separates_hosts() {
 
     // 埋めた後は DEFAULT を外す（ホストを書き忘れた INSERT を通さない）
     assert!(
-        exec(&db, &insert_round(3, "org", "app", "", "")).await.is_err(),
+        exec(&db, &insert_round(3, "org", "app", "", ""))
+            .await
+            .is_err(),
         "host を省いた INSERT は断る"
     );
     exec(&db, "SET session_replication_role = origin")

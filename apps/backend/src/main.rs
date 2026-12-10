@@ -5,7 +5,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = backend::settings::load_settings()?;
     let _guard = backend::observability::client_options(&settings)?.map(sentry::init);
     let db = sea_orm::Database::connect(&settings.database_url).await?;
-    db.get_schema_registry("entity::*").sync(&db).await?;
 
     let smtp_client = SmtpClient::new(
         &settings.smtp_host,

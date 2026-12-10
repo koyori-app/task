@@ -5,16 +5,10 @@
 # ステージを省略すると最後の production になるので、開発用は target を明示すること。
 #
 # ── 起動手順（配布用イメージでも同じ）─────────────────────────────
-#   1. /app/run-migration.sh   … migration up + UNIQUE INDEX 2 件の DROP
+#   1. /app/run-migration.sh   … migration up
 #   2. /app/backend            … サーバー起動（既定の CMD）
 #
-# 手順 1 を飛ばして /app/migration up だけで済ませると backend は起動しない。
-# backend は起動時に SeaORM の schema sync を無条件で実行する（main.rs）。sync は
-# migration が作る UNIQUE INDEX を「制約」として DROP しようとするが、実体はインデックス
-# なので Postgres が 42704（constraint ... does not exist）を返し、プロセスが落ちる。
-# run-migration.sh はこの衝突を避けるため sync より先に該当インデックスを落とす。
-# 同じ DROP は e2e/scripts/start-backend.sh と apps/backend/tests/common/mod.rs でも
-# 行っており、環境を問わず必要な前処理になっている。
+# backend は起動時にスキーマを作らない。スキーマはマイグレーションだけが作る。
 # ─────────────────────────────────────────────────
 #
 # Rust のバージョンはリポジトリルートの rust-toolchain.toml と合わせること。
@@ -66,8 +60,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 ########## runtime 共通 ##########
 FROM debian:bookworm-slim AS runtime-base
-# psql は run-migration.sh の DROP INDEX で使う。この DROP は開発専用の処理ではなく、
-# backend が起動するための前提なので配布用にも同梱する（下の「起動手順」を参照）。
+# psql はコンテナの中から DB を手で確かめるために同梱する。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates postgresql-client \
     && rm -rf /var/lib/apt/lists/*

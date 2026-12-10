@@ -86,14 +86,14 @@ sidebar:
 [m20261020000000_tasks_title_trgm.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261020000000_tasks_title_trgm.rs) が `pg_trgm` 拡張（`IF NOT EXISTS`）と GIN index `idx_tasks_title_trgm` を足す。判断は次のとおりである。
 
 - 対象は title のみである。description は index が大きくなる割に、重複判定・候補提示には title で足りる。description の全文検索は `search_vector` を残す
-- UNIQUE でない通常の index なので、起動時の SeaORM `sync()`（2.0.4）に消されない。AGENTS.md の部分 UNIQUE index の既知の落とし穴には該当しない。`sync()` は拡張も index も作らないので、migration の適用漏れは補えない。migration の適用自体は e2e CI の起動（`e2e/scripts/start-backend.sh` が実 migration バイナリで適用してから backend を起動）で踏まれ、失敗すれば全ケースが落ちる
+- 起動時の SeaORM `sync()` は TASK-697 で無くなり、拡張と index を作るのは migration だけ。migration の適用自体は e2e CI の起動（`e2e/scripts/start-backend.sh` が実 migration バイナリで適用してから backend を起動）で踏まれ、失敗すれば全ケースが落ちる
 - `down` は index だけ落とす。拡張は `IF NOT EXISTS` で既存を流用した可能性があり、他の依存や別ロール所有だと `DROP EXTENSION` が失敗するため残す
 - 通常の `CREATE INDEX` は構築中 `tasks` への書き込みを待たせる。本番 compose の `depends_on` は新しい backend の起動を migration 完了まで待たせるだけで、更新デプロイ中は旧 backend とワーカーが動いたまま index が構築される。構築中の書き込み待ちは許容する（title のみの GIN で、本番は 478 行・4.3 MB なので 1 秒未満）。`CONCURRENTLY` は `MigrationTrait::use_transaction()` を `Some(false)` にすれば使えるが、失敗時の INVALID index の片付けが要るので、待ちが問題になる規模になるまで単純な `CREATE INDEX` を採る
 - ロケールを検査する。trigram は `lc_ctype` が `C` だと CJK を英数字とみなさず trigram を作らない。マイグレーション内で `SELECT array_length(show_trgm('日本語テスト'), 1)` を実行し、`NULL` か 0 ならエラーで止める。本番は `en_US.utf8` と確認済みで、検査は他環境（セルフホスト、手元の `TEST_DATABASE_URL`）向けに残す
 
 ### テストハーネス
 
-`tests/common/mod.rs` の `ensure_test_env()` は `sync()` で schema を作り、マイグレーションは流さない（`search_vector` も手で足している）。同じ場所で `pg_trgm` 拡張と `idx_tasks_title_trgm` を `IF NOT EXISTS` で作る。`TEST_DATABASE_URL` で手元の Postgres を使う場合は、その DB に `CREATE` 権限が要る。
+`tests/common/mod.rs` の `ensure_test_env()` はマイグレーションで schema を作る。`pg_trgm` 拡張と `idx_tasks_title_trgm` もマイグレーションが作る。`TEST_DATABASE_URL` で手元の Postgres を使う場合は、その DB に `CREATE` 権限が要る。
 
 ### しきい値
 
@@ -182,7 +182,7 @@ composable `useSimilarTasks({ tenantId, projectId, title, excludeTaskId })` を�
 
 | 指摘 | 見送った理由 |
 |---|---|
-| 「migration、`sync()`、再起動」を通して index と拡張が維持されることを検証するテスト（専用ハーネス、または e2e への 1 ケース追加） | `sync()` が落とすのは UNIQUE index だけで拡張は触らない（sea-orm 2.0.4 `schema/builder.rs`）ことはソースで確認済み。migration の適用は既存 e2e の起動で踏まれ、失敗すれば全ケース落ちる。e2e は現状 users しか seed せず検索 UI までの fixture も無いので 1 ケースでは済まず、index の有無は検索結果に出ないので index の検証にもならない |
+| 「migration、`sync()`、再起動」を通して index と拡張が維持されることを検証するテスト（専用ハーネス、または e2e への 1 ケース追加） | 起動時の `sync()` は TASK-697 で無くなった（当時は UNIQUE index だけを落とし、拡張は触らないことをソースで確認していた）。migration の適用は既存 e2e の起動で踏まれ、失敗すれば全ケース落ちる。e2e は現状 users しか seed せず検索 UI までの fixture も無いので 1 ケースでは済まず、index の有無は検索結果に出ないので index の検証にもならない |
 | ハーネスでの `show_trgm('日本語テスト')` 非空テスト | ロケールの保証は[マイグレーション](#マイグレーション)内の `show_trgm` 検査が担う。①の日本語部分一致テストでは代わりにならない（`ILIKE` の条件がロケール C でも一致するので、trigram が作られなくても通る）。負のケース（C ロケールで migration が止まる）は手元では試験しない |
 | GiST index への変更 | 性能問題が実測で出てから判断する（[未実装と既知の制限](#未実装と既知の制限)） |
 | `CREATE INDEX CONCURRENTLY` | sea-orm-migration 2.0.4 では `use_transaction()` を `Some(false)` にすれば実装できる。ただし失敗時に INVALID index が残る片付けが要り、更新デプロイ中に旧 backend が動いたまま構築されても title のみの GIN で現状の件数なら書き込み待ちは秒単位なので、単純な `CREATE INDEX` を採る。待ちが問題になる規模になったら切り替える |

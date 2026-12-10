@@ -9,7 +9,9 @@ impl MigrationTrait for Migration {
         // アップロードしたアバターのストレージキー。外部 URL のアバターでは NULL
         manager
             .get_connection()
-            .execute_unprepared("ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_storage_key TEXT")
+            .execute_unprepared(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_storage_key TEXT",
+            )
             .await?;
         Ok(())
     }

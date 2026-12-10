@@ -713,8 +713,9 @@ async fn the_pull_request_author_is_notified_once() {
         );
     }
 
-    app.cleanup_user(author.id).await;
+    // reviewer がテナントの持ち主。先に消してテナントごと reviews を消す（carried_by の FK）
     app.cleanup_user(reviewer.id).await;
+    app.cleanup_user(author.id).await;
 }
 
 /// その利用者に届いたラウンド起票の通知の件数。

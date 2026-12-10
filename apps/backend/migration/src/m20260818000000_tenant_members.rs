@@ -25,9 +25,7 @@ impl MigrationTrait for Migration {
         // ログインのたびに通る 2FA 強制の判定（`service::login_session`）が user_id だけで引く
         manager
             .get_connection()
-            .execute_unprepared(
-                "CREATE INDEX idx_tenant_members_user ON tenant_members(user_id)",
-            )
+            .execute_unprepared("CREATE INDEX idx_tenant_members_user ON tenant_members(user_id)")
             .await?;
         Ok(())
     }
