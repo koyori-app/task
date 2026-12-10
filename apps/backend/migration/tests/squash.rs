@@ -9,7 +9,8 @@ use support::{rows, scratch_db, scratch_url, table_count, versions};
 
 /// 畳む前の版で `up` を済ませた DB: スキーマは同じで、記録だけが `recorded` になっている
 async fn record(db: &DatabaseConnection, recorded: &[&str]) {
-    Migrator::up(db, None).await.expect("up");
+    // 畳む前の DB には、畳んだ後の増分はまだ当たっていない
+    Migrator::up(db, Some(2)).await.expect("up");
     let values: Vec<String> = recorded.iter().map(|v| format!("('{v}', 0)")).collect();
     db.execute_unprepared(&format!(
         "DELETE FROM seaql_migrations;
@@ -18,6 +19,16 @@ async fn record(db: &DatabaseConnection, recorded: &[&str]) {
     ))
     .await
     .expect("seed history");
+}
+
+/// 今の `Migrator` に並ぶ版（`versions` と同じ並び）
+fn current() -> Vec<String> {
+    let mut names: Vec<String> = Migrator::migrations()
+        .iter()
+        .map(|m| m.name().to_string())
+        .collect();
+    names.sort();
+    names
 }
 
 async fn assert_refused(label: &str, recorded: &[&str]) {
@@ -44,14 +55,13 @@ async fn full_pre_squash_history_is_replaced_without_touching_the_schema() {
         rows(&db, "SELECT count(*)::text FROM system_settings").await,
         ["1"]
     );
-    assert!(
-        Migrator::get_pending_migrations(&db)
-            .await
-            .expect("pending")
-            .is_empty()
-    );
+    // 引き継いだ後に残るのは、畳んだ後に足した増分だけ
+    let pending = Migrator::get_pending_migrations(&db)
+        .await
+        .expect("pending");
+    assert_eq!(pending.len(), Migrator::migrations().len() - 2);
     Migrator::up(&db, None).await.expect("up after adopt");
-    assert_eq!(versions(&db).await, [APALIS, INITIAL]);
+    assert_eq!(versions(&db).await, current());
     // 置き換え済みなら何もしない
     assert!(!adopt_squashed_history(&db).await.expect("second adopt"));
 }
@@ -90,7 +100,7 @@ async fn empty_and_squashed_databases_are_left_alone() {
 
     Migrator::up(&db, None).await.expect("up");
     assert!(!adopt_squashed_history(&db).await.expect("squashed"));
-    assert_eq!(versions(&db).await, [APALIS, INITIAL]);
+    assert_eq!(versions(&db).await, current());
 }
 
 /// 畳んだ後に足す増分マイグレーションの代わり
@@ -134,7 +144,8 @@ impl MigratorTrait for WithIncrement {
 
 #[tokio::test]
 async fn applied_increment_is_left_alone_and_can_be_rolled_back() {
-    let with_increment = [APALIS, INITIAL, "m20991231000000_increment"];
+    let mut with_increment = current();
+    with_increment.push("m20991231000000_increment".into());
     let db = scratch_db("squash_increment").await;
     WithIncrement::up(&db, None).await.expect("up");
     assert_eq!(versions(&db).await, with_increment);
@@ -148,7 +159,7 @@ async fn applied_increment_is_left_alone_and_can_be_rolled_back() {
     assert_eq!(versions(&db).await, with_increment);
     WithIncrement::up(&db, None).await.expect("second up");
     WithIncrement::down(&db, Some(1)).await.expect("down 1");
-    assert_eq!(versions(&db).await, [APALIS, INITIAL]);
+    assert_eq!(versions(&db).await, current());
 
     // 畳む前の全件を引き継いだ DB にも増分が当たる
     let old = scratch_db("squash_then_increment").await;
