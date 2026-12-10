@@ -396,6 +396,54 @@ mod tests {
         );
     }
 
+    /// SHA-256 の repo の push（64 桁）も、切らずに小文字で取り込む。ブランチを作った push の
+    /// `before` は 64 桁のゼロ SHA になるので、比較の起点にしない（長さで判じない）
+    #[test]
+    fn a_sha_256_push_keeps_every_digit() {
+        let sha256 = "A3F92C1E7B81D4".repeat(5)[..64].to_string();
+        let mut payload = push_fixture();
+        payload["before"] = "B17CD9".repeat(11)[..64].to_string().into();
+        payload["after"] = sha256.clone().into();
+        payload["commits"][0]["id"] = sha256.clone().into();
+
+        let ForgeEvent::Push {
+            before,
+            after,
+            commits,
+            ..
+        } = push_event(&payload).expect("convert push")
+        else {
+            panic!("push");
+        };
+        assert_eq!(
+            before.as_deref(),
+            Some("b17cd9".repeat(11)[..64].to_string().as_str())
+        );
+        assert_eq!(after, sha256.to_ascii_lowercase());
+        assert_eq!(commits[0].sha, sha256.to_ascii_lowercase());
+
+        let mut created = push_fixture();
+        created["before"] = "0".repeat(64).into();
+        let ForgeEvent::Push { before, .. } = push_event(&created).expect("convert push") else {
+            panic!("push");
+        };
+        assert!(before.is_none(), "64 桁のゼロ SHA は比較の起点にならない");
+    }
+
+    /// SHA-256 の repo の PR の head（64 桁）も、切らずに小文字で取り込む
+    #[test]
+    fn a_sha_256_pull_request_head_keeps_every_digit() {
+        let sha256 = "A3F92C1E7B81D4".repeat(5)[..64].to_string();
+        let mut payload = pull_request_fixture("synchronize");
+        payload["pull_request"]["head"]["sha"] = sha256.clone().into();
+        let Some(ForgeEvent::PullRequest { head_sha, .. }) =
+            pull_request_event(&payload).expect("convert")
+        else {
+            panic!("pull_request");
+        };
+        assert_eq!(head_sha, sha256.to_ascii_lowercase());
+    }
+
     /// ブランチを作った push は、ゼロ SHA でなくても `created` で比較の起点を落とす
     #[test]
     fn created_branch_has_no_compare_base() {

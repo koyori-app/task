@@ -218,6 +218,10 @@ mod tests {
             let request = parse_request(&query(owner, SHA, "src/a.rs")).expect(owner);
             assert_eq!(request.owner, owner);
             assert_eq!(request.sha, SHA.to_ascii_lowercase());
+            // SHA-256 の repo の 64 桁も受け、小文字にそろえる（GitHub の経路と同じ規則）
+            let sha256 = SHA.repeat(2)[..64].to_string();
+            let request = parse_request(&query(owner, &sha256, "src/a.rs")).expect(owner);
+            assert_eq!(request.sha, sha256.to_ascii_lowercase());
             assert_eq!((request.start, request.end), (1, 3));
         }
     }
@@ -233,6 +237,14 @@ mod tests {
         }
         assert!(parse_request(&query("o", "main", "a.rs")).is_none());
         assert!(parse_request(&query("o", &SHA[..39], "a.rs")).is_none());
+        // 40 桁と 64 桁の前後
+        let long = SHA.repeat(2);
+        for len in [41, 63, 65] {
+            assert!(
+                parse_request(&query("o", &long[..len], "a.rs")).is_none(),
+                "{len}"
+            );
+        }
         assert!(parse_request(&query("o", SHA, "a/../b")).is_none());
         assert!(parse_request(&query("o", SHA, "")).is_none());
     }

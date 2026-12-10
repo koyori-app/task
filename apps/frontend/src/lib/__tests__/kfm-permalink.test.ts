@@ -44,6 +44,20 @@ describe('parseGithubPermalink', () => {
     expect(parseGithubPermalink(`${BASE}/${encodeURIComponent(`${path}a`)}#L3`)).toBeNull();
   });
 
+  // GitHub の SHA-256 の repo（2026-12 から preview）のパーマリンクは 64 桁
+  it('64 桁の SHA も読み、小文字にそろえる', () => {
+    const sha256 = `${SHA}${SHA.slice(0, 24)}`;
+    const href = `https://github.com/acme/backend/blob/${sha256.toUpperCase()}/src/a.rs#L3-L4`;
+    expect(parseGithubPermalink(href)).toEqual({
+      owner: 'acme',
+      repo: 'backend',
+      sha: sha256,
+      path: 'src/a.rs',
+      start: 3,
+      end: 4,
+    });
+  });
+
   it('SHA は小文字にそろえる', () => {
     const href = `https://github.com/Acme/Back.end/blob/${SHA.toUpperCase()}/a.rs#L1`;
     expect(parseGithubPermalink(href)).toEqual({
@@ -59,8 +73,10 @@ describe('parseGithubPermalink', () => {
   it.each([
     ['ブランチ名', 'https://github.com/acme/backend/blob/main/src/a.rs#L3'],
     ['短縮 SHA', `https://github.com/acme/backend/blob/${SHA.slice(0, 7)}/src/a.rs#L3`],
-    // GitHub の repo は SHA-1 だけを持つ。64 桁（SHA-256）は GitHub のパーマリンクではない
-    ['64 桁の SHA', `https://github.com/acme/backend/blob/${SHA}${SHA.slice(0, 24)}/src/a.rs#L3`],
+    ['39 桁の SHA', `https://github.com/acme/backend/blob/${SHA.slice(0, 39)}/src/a.rs#L3`],
+    ['41 桁の SHA', `https://github.com/acme/backend/blob/${SHA}a/src/a.rs#L3`],
+    ['63 桁の SHA', `https://github.com/acme/backend/blob/${SHA}${SHA.slice(0, 23)}/src/a.rs#L3`],
+    ['65 桁の SHA', `https://github.com/acme/backend/blob/${SHA}${SHA.slice(0, 25)}/src/a.rs#L3`],
     ['行の指定なし', `${BASE}/src/a.rs`],
     ['行でない fragment', `${BASE}/README.md#usage`],
     ['end < start', `${BASE}/src/a.rs#L10-L3`],
@@ -192,13 +208,24 @@ describe('parsePermalink', () => {
     expect(parsePermalink(`${FORGEJO.replace(SHA, SHA.toUpperCase())}/a.rs#L1`)?.sha).toBe(SHA);
   });
 
+  // Forgejo（Gitea 由来）も SHA-256 の repo を持てる。GitHub の経路と同じ規則（40 桁か 64 桁）で読む
+  it('Forgejo の 64 桁の SHA も読み、小文字にそろえる', () => {
+    const sha256 = `${SHA}${SHA.slice(0, 24)}`;
+    const href = `https://code.example/acme/backend/src/commit/${sha256.toUpperCase()}/a.rs#L2`;
+    expect(parsePermalink(href)).toMatchObject({ host: 'forgejo', sha: sha256, start: 2, end: 2 });
+  });
+
   it.each([
     ['ブランチ名', 'https://code.example/acme/backend/src/branch/main/a.rs#L3'],
     ['commit にブランチ名', 'https://code.example/acme/backend/src/commit/main/a.rs#L3'],
     ['短縮 SHA', `https://code.example/acme/backend/src/commit/${SHA.slice(0, 7)}/a.rs#L3`],
     [
-      '64 桁の SHA',
-      `https://code.example/acme/backend/src/commit/${SHA}${SHA.slice(0, 24)}/a.rs#L3`,
+      '63 桁の SHA',
+      `https://code.example/acme/backend/src/commit/${SHA}${SHA.slice(0, 23)}/a.rs#L3`,
+    ],
+    [
+      '65 桁の SHA',
+      `https://code.example/acme/backend/src/commit/${SHA}${SHA.slice(0, 25)}/a.rs#L3`,
     ],
     ['.. を含む path', `${FORGEJO}/src/../a.rs#L3`],
     ['符号化した ..', `${FORGEJO}/src/%2e%2e/a.rs#L3`],

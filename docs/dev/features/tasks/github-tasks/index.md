@@ -668,4 +668,5 @@ PR 詳細 API の設計は次のとおりである。
 | 2026-11-24 | 役割は表示だけに使い、マージ時の自動完了は変えない | 1 つのタスクにタイトルの末尾が `(KEY-N)` の PR が複数あると（スタック PR）、最初のマージでタスクが完了してしまう |
 | 2026-11-28 | プロジェクトの応答（一覧・単体・作成・更新・個人プロジェクト・ダッシュボード）に現在の連携先 `repository` を載せ、`read:project` の PAT でも読めるようにする（TASK-371） | CLI が git remote からプロジェクトを引くために要る。連携先は PR のリンクで、プロジェクトに入れる人には既に見えている |
 | 2026-12-01 | PR の実装対象をレビュー待ちへ自動移動する（TASK-611） | 言及だけのタスクを動かさず、完了時のクローズ指定とは区別する |
-| 2026-12-07 | `forge_commits.sha` と `forge_pull_requests.head_sha` を `VARCHAR(64)` に広げる（TASK-129） | Forgejo と GitLab の SHA-256 の repo の commit は 64 桁で、40 桁の列には書けない。広げるだけなので既存の行は変わらない。戻す時は 40 桁を超える行があれば断る（切り詰めると別の commit を指す） |
+| 2026-12-07 | `forge_commits.sha` と `forge_pull_requests.head_sha` を `VARCHAR(64)` に広げる（TASK-129） | Forgejo と GitLab（2026-12-09 からは GitHub も）の SHA-256 の repo の commit は 64 桁で、40 桁の列には書けない。広げるだけなので既存の行は変わらない。戻す時は 40 桁を超える行があれば断る（切り詰めると別の commit を指す） |
+| 2026-12-09 | GitHub の webhook（push・pull_request）の 64 桁の SHA を、長さで判じずにそのまま取り込む（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。push の `before` のゼロ SHA も 64 桁になる（GitHub Docs「About repositories」）。ゼロ SHA は長さでなく「全部が 0」で見る |

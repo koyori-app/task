@@ -82,7 +82,7 @@ const MAX_OWNER_LEN: usize = 39;
 pub struct SnippetRequest {
     pub owner: String,
     pub repo: String,
-    /// 小文字の 40 桁（SHA-1）
+    /// 小文字の 40 桁（SHA-1）か 64 桁（SHA-256）
     pub sha: String,
     pub path: String,
     pub start: u32,
@@ -198,10 +198,11 @@ pub(crate) fn checked_request(
     if !valid_repo(repo) || !valid_path(path) {
         return None;
     }
-    // GitHub の repo は SHA-1 だけを持つので、64 桁（SHA-256）の SHA は GitHub の
-    // パーマリンクではない。抜粋を取りに行かず、展開しない側に倒す
-    if sha.len() != common::validation::SHA1_HEX_LEN || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    // 形は commit SHA の正本の規則（40 桁か 64 桁）で見る。GitHub も Forgejo も SHA-256 の
+    // repo を持ちうる（GitHub は 2026-12 から preview）。パーマリンクは大文字も受けるので、
+    // 小文字にそろえてから見る
+    let sha = sha.to_ascii_lowercase();
+    if !common::validation::COMMIT_SHA_REGEX.is_match(&sha) {
         return None;
     }
     let end = end.unwrap_or(start);
@@ -211,7 +212,7 @@ pub(crate) fn checked_request(
     Some(SnippetRequest {
         owner: owner.to_string(),
         repo: repo.to_string(),
-        sha: sha.to_ascii_lowercase(),
+        sha,
         path: path.to_string(),
         start,
         end,
@@ -848,6 +849,19 @@ mod tests {
         .expect("upper sha and spaces");
         assert_eq!(parsed.sha, SHA);
         assert_eq!(parsed.owner, "Acme");
+
+        // SHA-256 の repo の 64 桁も受け、大文字は小文字にそろえる
+        let sha256 = SHA.repeat(2)[..64].to_string();
+        let parsed = parse_request(&query(
+            "acme",
+            "backend",
+            &sha256.to_uppercase(),
+            "src/a.rs",
+            1,
+            None,
+        ))
+        .expect("64 桁");
+        assert_eq!(parsed.sha, sha256);
     }
 
     #[test]
@@ -856,9 +870,19 @@ mod tests {
         let cases = [
             query("acme", "backend", "main", "a.rs", 1, None),
             query("acme", "backend", &SHA[..7], "a.rs", 1, None),
-            // SHA-256 の 64 桁は GitHub の SHA ではない
-            query("acme", "backend", &SHA.repeat(2)[..64], "a.rs", 1, None),
+            // 40 桁と 64 桁の前後
+            query("acme", "backend", &SHA.repeat(2)[..39], "a.rs", 1, None),
             query("acme", "backend", &SHA.repeat(2)[..41], "a.rs", 1, None),
+            query("acme", "backend", &SHA.repeat(2)[..63], "a.rs", 1, None),
+            query("acme", "backend", &SHA.repeat(2)[..65], "a.rs", 1, None),
+            query(
+                "acme",
+                "backend",
+                &format!("{}g", &SHA.repeat(2)[..63]),
+                "a.rs",
+                1,
+                None,
+            ),
             query(
                 "acme",
                 "backend",
