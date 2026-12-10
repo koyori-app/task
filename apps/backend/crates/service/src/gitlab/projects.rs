@@ -1,5 +1,7 @@
 //! 連携先のプロジェクトの一覧・権限の確認・名前空間の検め。
 
+use std::time::Duration;
+
 use forge_gitlab::{AccessLevel, GitlabClient, GitlabError, Project, ProjectRef};
 
 /// 一覧の 1 ページの件数（GitLab の上限）。
@@ -66,6 +68,32 @@ pub async fn verify_bot_project_access(
     project_at_least(client, id, AccessLevel::DEVELOPER).await
 }
 
+/// 改名の確認で GitLab の答えを待つ上限。受け口の中で呼ぶので、GitLab が Webhook の応答を
+/// 待つ時間（既定 10 秒）より短くする。
+pub const RENAME_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// プロジェクトの今の名前空間と名前。`limit` の内に確かめられなければ `None`。
+pub async fn current_names(
+    client: &GitlabClient,
+    id: i64,
+    limit: Duration,
+) -> Option<(String, String)> {
+    match tokio::time::timeout(limit, client.project(&ProjectRef::Id(id))).await {
+        Ok(Ok(project)) if project.id == id => {
+            split_path_with_namespace(&project.path_with_namespace)
+        }
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => {
+            tracing::info!(error = %error, "gitlab project rename not confirmed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("gitlab project rename not confirmed in time");
+            None
+        }
+    }
+}
+
 /// `path_with_namespace`（`group/sub/project`）を、名前空間の全体と最後の段に割る。
 ///
 /// 連携の行の `repo_owner` に名前空間の全体、`repo_name` に最後の段を入れる。GitHub と Forgejo の
@@ -97,6 +125,9 @@ pub fn split_path_with_namespace(path: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 改名の確認の待ちの上限は、GitLab が Webhook の応答を待つ既定（10 秒）より短い
+    const _: () = assert!(RENAME_CONFIRM_TIMEOUT.as_secs() < 10);
 
     #[test]
     fn path_splits_at_the_last_slash() {
