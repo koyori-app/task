@@ -27,8 +27,14 @@ pub async fn find_for_task<C: ConnectionTrait>(
     Ok(Some(TaskForgeIssue {
         host: integration.host().to_owned(),
         html_url: format!(
-            "{}/{owner}/{name}/issues/{}",
+            "{}/{owner}/{name}{}/issues/{}",
             integration.host_url(),
+            // GitLab の Issue の URL は `/-/issues/`
+            if matches!(integration, Integration::Gitlab(_)) {
+                "/-"
+            } else {
+                ""
+            },
             link.github_number
         ),
         repo_owner: owner.to_owned(),

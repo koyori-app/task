@@ -39,12 +39,13 @@ pub fn project_of(body: &Value) -> Option<(i64, &str)> {
 /// 本文を正規化する。処理しない event・action は空、処理する形なのに型が外れるときは [`Dropped`]。
 ///
 /// `repo` は連携の行から作った識別、`repo_id` はその GitLab のプロジェクトの id。
-/// Issue 系（`issue`・`work_item`）・note（MR の note を含む）・tag と、MR の承認は扱わない
-/// （GitHub と Forgejo の受け口もレビューとコメントを取り込まず、使う所が無い）。
+/// Issue は番号（`iid`）だけを運び、ジョブが bot で取り直す。機密の Issue・Task などの
+/// work item・note（MR の note を含む）・tag と、MR の承認は扱わない。
 pub fn normalize(repo: &ForgeRepo, repo_id: i64, body: &Value) -> Result<Vec<ForgeEvent>, Dropped> {
     match body.get("object_kind").and_then(Value::as_str) {
         Some("push") => push(repo, body),
         Some("merge_request") => merge_request(repo, repo_id, body),
+        Some("issue") => issue(repo, body),
         Some(_) => Ok(Vec::new()),
         None => Err(Dropped("object_kind is missing")),
     }
@@ -320,6 +321,41 @@ fn update_action(mr: &Attributes, body: &Value) -> Result<PrAction, Dropped> {
         (false, true) => PrAction::ConvertedToDraft,
         _ => PrAction::Edited,
     })
+}
+
+/// Issue と Service Desk の Issue は `object_attributes.type` が `Issue`（webhook events の頁の
+/// Work item events）。機密の配信はここでも捨てる（取り直した答えでもう一度確かめる）。
+fn issue(repo: &ForgeRepo, body: &Value) -> Result<Vec<ForgeEvent>, Dropped> {
+    #[derive(Deserialize)]
+    struct Attributes {
+        #[serde(rename = "type")]
+        kind: String,
+        action: String,
+        iid: i64,
+        #[serde(default)]
+        confidential: bool,
+    }
+    let issue: Attributes = read(
+        body.get("object_attributes"),
+        "issue payload has an unexpected shape",
+    )?;
+    if body.get("event_type").and_then(Value::as_str) == Some("confidential_issue")
+        || issue.confidential
+        || issue.kind != "Issue"
+        || !matches!(
+            issue.action.as_str(),
+            "open" | "update" | "close" | "reopen"
+        )
+    {
+        return Ok(Vec::new());
+    }
+    Ok(vec![ForgeEvent::Issue {
+        repo: repo.clone(),
+        number: i32::try_from(issue.iid)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(Dropped("issue iid is out of range"))?,
+    }])
 }
 
 /// API で取り直した MR を、PR の共通処理に渡す形にする。API の応答は head の repo の path を
@@ -656,11 +692,35 @@ mod tests {
             json!({ "object_kind": "note", "object_attributes": { "noteable_type": "Issue" } }),
             json!({ "object_kind": "issue", "event_type": "confidential_issue",
                     "object_attributes": { "action": "open", "type": "Issue", "iid": 1 } }),
+            json!({ "object_kind": "issue", "event_type": "issue",
+                    "object_attributes": { "action": "update", "type": "Issue", "iid": 1,
+                                           "confidential": true } }),
+            json!({ "object_kind": "issue",
+                    "object_attributes": { "action": "open", "type": "Task", "iid": 1 } }),
             json!({ "object_kind": "work_item",
                     "object_attributes": { "action": "open", "type": "Task", "iid": 1 } }),
             json!({ "object_kind": "tag_push", "ref": "refs/tags/v1" }),
         ] {
             assert_eq!(run(body.clone()), Ok(Vec::new()), "{body}");
+        }
+    }
+
+    #[test]
+    fn issue_events_carry_only_the_iid() {
+        for action in ["open", "update", "close", "reopen"] {
+            let event = one(json!({
+                "object_kind": "issue",
+                "event_type": "issue",
+                "object_attributes": { "id": 9001, "iid": 12, "action": action, "type": "Issue",
+                                       "title": "t", "confidential": false },
+            }));
+            assert_eq!(
+                event,
+                ForgeEvent::Issue {
+                    repo: repo(),
+                    number: 12
+                }
+            );
         }
     }
 

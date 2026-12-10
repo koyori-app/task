@@ -184,22 +184,27 @@ MR の note も同じ理由（読み手が無い）で取り込まない。
 
 ## Issue の同期
 
-Issue 同期の基本構造は Forgejo に揃える。
+同期の作りは Forgejo に揃える。同期するのは題・本文・開閉の 3 つだけで、担当者・ラベル・コメントは写さない（Forgejo の同期も扱わない）。
 
-- 識別子：プロジェクト内番号の `iid`（画面の `#12`）を外部番号として `github_issue_links` の番号列に入れる。
-  インスタンス全体の `id` を格納する列が既存テーブルに無ければ保存しない（`iid` と `repo_id` の組で一意に引ける）。
-- 双方向同期とループ防止：取り込み（`import_project` と `refresh_issue`）とサービスから外部への書き戻し（`edit_issue`）の両方を持ち、書き戻しが Webhook で跳ね返って再実行される循環は Forgejo の `Freshness` と同じ仕組みで止める。
-- 機密 Issue の除外：初版では機密 Issue を同期しない。
-  Webhook 登録時に `confidential_issues_events` と `confidential_note_events` を `false` にし（Project webhooks API、機密 Issue の note は `event_type` が `confidential_note` になる）、一覧取り込み時にも `confidential` の Issue を除外する。
-  これにより、GitLab 側で閲覧を制限した Issue がサービスの全プロジェクトメンバーへ露出するのを防ぐ。
-  なお、機密 Issue に固有の `X-Gitlab-Event` 名があるかは未確認だが、登録時にイベントを無効化するためヘッダ名には依存しない。
-- 状態とアクション：`state` は `opened` と `closed`、Webhook の `action` は `open`、`close`、`reopen`、`update` を扱う。
-  開閉の規則は Forgejo に合わせる。
-- ワークアイテムの絞り込み：GitLab の Issue 系 Webhook は Task や Incident といった他のワークアイテムでも発火する。
-  Issue と Service Desk の Issue は `object_kind` が `issue`、`object_attributes.type` が `Issue` である（Webhook events の Work item events）。
-  初版は `object_attributes.type = "Issue"` のみを受け取る。
-- コメントとラベル：Issue の note（`Note Hook` の `noteable_type = Issue`）を扱うかは実装時に Forgejo の同期仕様に揃える。
-  GitLab のラベルは文字列（scoped label の `a::b` を含む）と `#RRGGBB` の色を持つため、`:` を含むラベル名がサービス側のラベル名検証を通るか実装前に確認する。
+- 識別子：プロジェクト内番号の `iid`（画面の `#12`）を `github_issue_links` の番号列に入れる。
+- 向き：取り込み（`import_project`）、Webhook の後の取り直し（`refresh_issue`）、タスクから Issue への書き戻し（`edit_issue`）の 3 つ。配信は番号だけを運び、ジョブが Bot で取り直す。
+- 循環の防止：同期した 3 つのハッシュと Issue の `updated_at` で止める（Forgejo と同じ）。
+- 機密 Issue：同期しない。Webhook の登録で `confidential_issues_events` を `false` にし、配信・一括の取り込み・取り直し・書き戻しの直前の 4 つで、今の `confidential` を確かめる。
+  取り込んだ Issue が後から機密になったときは、結びを残したまま何も読み書きしない（機密を外せば同期が再開する）。それまでに写した題と本文はタスクに残る。
+- 種別：扱うのは Issue（配信の `object_attributes.type = "Issue"`、API の `issue_type = "issue"`）だけで、Task・Incident などの work item は捨てる。
+- 状態：`opened` と `closed`。Webhook の `action` は `open`、`close`、`reopen`、`update` を扱う。
+- 再試行：`429` と `5xx` はジョブが再試行する。`403` と `404` は警告して終え、書き戻しの要求を下ろす。
+
+### quick action を実行させない
+
+GitLab は API で説明を更新するときや note を投稿するときも quick action を実行する（v19.1.0-ee の `app/services/issuable_base_service.rb`）。
+タスクの字をそのまま送ると、タスクを編集できる人が `/move` や `/make_confidential` を Bot の権限で実行できる。
+利用者の字を GitLab へ送る所は、どれも `service::gitlab::quick_actions` を通す。G4 のレビューの note も同じ関数を通す。
+
+- 改行を LF に揃え、残る `\r` と tab 以外の制御文字を落とす。GitLab の抽出は `\r` を消してから行を見るので、`/mo\rve` は `/move` になる。
+- 行頭（空白を含む）の `/名前`（英字と `_`、直後が空白か行末）に `\` を 1 つ足す。読み込むときは 1 つ外すので、往復で字は変わらない。`/usr/bin` のような path は当たらない。
+- code block や引用の中かは見分けない。GitLab が実行するのは最上位の段落の行だけだが、Markdown の解し方が食い違うと穴になる。そのため code block の中の該当する行は、GitLab の画面に `\` が見える。
+- 題は 1 行にする（改行と制御文字は空白にする）。
 
 ## パーマリンクとスニペットの取得
 

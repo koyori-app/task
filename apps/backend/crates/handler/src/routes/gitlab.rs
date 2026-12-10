@@ -13,6 +13,7 @@ pub fn tenant_gitlab_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(crate::handlers::gitlab::list_gitlab_projects))
         .routes(routes!(crate::handlers::gitlab::connect_gitlab_project))
+        .routes(routes!(crate::handlers::gitlab::import_gitlab_issues))
 }
 
 pub fn public_gitlab_routes() -> OpenApiRouter<AppState> {

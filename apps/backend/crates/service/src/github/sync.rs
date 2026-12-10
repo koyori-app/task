@@ -591,13 +591,28 @@ pub async fn push_task(
                 }
             }
         }
-        Integration::Gitlab(_) => {
-            // GitLab の Issue 同期はまだ無い。要求を立てたままにすると掃き直しが積み直し続けるので
-            // 下ろす。書き戻す中身は書き戻しの時のタスクから作るので、要求に積んだ内容は無い
-            tracing::warn!(%task_id, "gitlab issue push is not supported; dropping the pending push");
-            clear_pending_push(&txn, &link).await?;
-            txn.commit().await?;
-            return Ok(());
+        Integration::Gitlab(row) => {
+            let Some(gitlab) = settings.gitlab.as_ref() else {
+                tracing::warn!(%task_id, "gitlab is not configured; skipping issue push");
+                return Ok(());
+            };
+            use crate::gitlab::sync::Pushed;
+            match crate::gitlab::sync::edit_issue(gitlab, row, link.github_number, &content).await?
+            {
+                Pushed::At(updated_at) => updated_at,
+                dropped @ (Pushed::Rejected(_) | Pushed::Withheld) => {
+                    // 再試行しても書けないので要求を下ろす
+                    tracing::warn!(
+                        project_id = %link.project_id,
+                        %task_id,
+                        outcome = ?dropped,
+                        "gitlab issue push was not written; dropping the pending push"
+                    );
+                    clear_pending_push(&txn, &link).await?;
+                    txn.commit().await?;
+                    return Ok(());
+                }
+            }
         }
     };
 
