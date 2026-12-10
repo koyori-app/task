@@ -1,0 +1,139 @@
+//! 連携先のプロジェクトの一覧・権限の確認・名前空間の検め。
+
+use forge_gitlab::{AccessLevel, GitlabClient, GitlabError, Project, ProjectRef};
+
+/// 一覧の 1 ページの件数（GitLab の上限）。
+const PER_PAGE: u32 = 100;
+/// 辿るページの上限。これを超える一覧は打ち切る。
+const MAX_PAGES: u32 = 100;
+/// `path_with_namespace` の段数の上限（GitLab の入れ子の group の深さに余裕を足した値）。
+const MAX_SEGMENTS: usize = 24;
+/// `path_with_namespace` の全体の長さの上限。
+const MAX_PATH_LEN: usize = 512;
+
+/// 利用者が Maintainer 以上のプロジェクト（group 経由の役も含む）。
+pub async fn list_maintainer_projects(client: &GitlabClient) -> Result<Vec<Project>, GitlabError> {
+    let mut projects = Vec::new();
+    let mut page = 1;
+    for _ in 0..MAX_PAGES {
+        let fetched = client
+            .list_member_projects(AccessLevel::MAINTAINER, page, PER_PAGE)
+            .await?;
+        projects.extend(fetched.items);
+        match fetched.next_page {
+            Some(next) if next > page => page = next,
+            _ => break,
+        }
+    }
+    Ok(projects)
+}
+
+/// 認証した者の役が `min_level` 以上なら、そのプロジェクトを返す（`id` は改名・移動でも変わらない）。
+/// 見えない・役が足りなければ `None`。
+async fn project_at_least(
+    client: &GitlabClient,
+    id: i64,
+    min_level: i64,
+) -> Result<Option<Project>, GitlabError> {
+    match client.project(&ProjectRef::Id(id)).await {
+        Ok(project)
+            if project
+                .access_level()
+                .is_some_and(|level| level >= min_level) =>
+        {
+            Ok(Some(project))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if matches!(e.status(), Some(401 | 403 | 404)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// 利用者が対象のプロジェクトの Maintainer 以上か（Webhook の登録に要る役）。
+pub async fn verify_user_project_maintainer(
+    client: &GitlabClient,
+    id: i64,
+) -> Result<Option<Project>, GitlabError> {
+    project_at_least(client, id, AccessLevel::MAINTAINER).await
+}
+
+/// bot が対象のプロジェクトで Developer 以上か（Issue の書き戻しと MR への note に要る役）。
+/// 返すプロジェクトの `path_with_namespace` を、連携の行の `repo_owner` / `repo_name` の正とする。
+pub async fn verify_bot_project_access(
+    client: &GitlabClient,
+    id: i64,
+) -> Result<Option<Project>, GitlabError> {
+    project_at_least(client, id, AccessLevel::DEVELOPER).await
+}
+
+/// `path_with_namespace`（`group/sub/project`）を、名前空間の全体と最後の段に割る。
+///
+/// 連携の行の `repo_owner` に名前空間の全体、`repo_name` に最後の段を入れる。GitHub と Forgejo の
+/// `OWNER_RE` は当てない（`/` が入る）。各段は英数字と `_`・`-`・`.` だけで、空と `.`・`..`
+/// を断り、段数と全体の長さに上限を置く。名前空間が無い（一段だけ）の path は連携先にならない。
+pub fn split_path_with_namespace(path: &str) -> Option<(String, String)> {
+    if path.is_empty() || path.len() > MAX_PATH_LEN {
+        return None;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() < 2 || segments.len() > MAX_SEGMENTS {
+        return None;
+    }
+    let valid = |segment: &&str| {
+        !segment.is_empty()
+            && *segment != "."
+            && *segment != ".."
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    if !segments.iter().all(valid) {
+        return None;
+    }
+    let (owner, name) = path.rsplit_once('/')?;
+    Some((owner.to_string(), name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_splits_at_the_last_slash() {
+        assert_eq!(
+            split_path_with_namespace("group/project"),
+            Some(("group".into(), "project".into()))
+        );
+        assert_eq!(
+            split_path_with_namespace("Group/Sub-Group/sub.group/My_Project"),
+            Some(("Group/Sub-Group/sub.group".into(), "My_Project".into()))
+        );
+    }
+
+    #[test]
+    fn path_rejects_unsafe_shapes() {
+        for bad in [
+            "",
+            "project",
+            "/project",
+            "group/",
+            "group//project",
+            "group/./project",
+            "group/../project",
+            "group/pro ject",
+            "group/pro?ject",
+            "group/pro#ject",
+            "group/pro%2Fject",
+            "group/プロジェクト",
+            "group/pro\nject",
+        ] {
+            assert_eq!(split_path_with_namespace(bad), None, "{bad:?}");
+        }
+        let deep = vec!["g"; MAX_SEGMENTS + 1].join("/");
+        assert_eq!(split_path_with_namespace(&deep), None);
+        let long = format!("group/{}", "a".repeat(MAX_PATH_LEN));
+        assert_eq!(split_path_with_namespace(&long), None);
+        let deepest = vec!["g"; MAX_SEGMENTS].join("/");
+        assert!(split_path_with_namespace(&deepest).is_some());
+    }
+}

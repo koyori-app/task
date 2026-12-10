@@ -765,7 +765,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "auth-core"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=625210839649a0af70db67ad9db40686b7184e60#625210839649a0af70db67ad9db40686b7184e60"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -787,7 +787,7 @@ dependencies = [
 [[package]]
 name = "auth-core-discord"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=625210839649a0af70db67ad9db40686b7184e60#625210839649a0af70db67ad9db40686b7184e60"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -799,7 +799,7 @@ dependencies = [
 [[package]]
 name = "auth-core-forgejo"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=625210839649a0af70db67ad9db40686b7184e60#625210839649a0af70db67ad9db40686b7184e60"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -811,7 +811,7 @@ dependencies = [
 [[package]]
 name = "auth-core-github"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=625210839649a0af70db67ad9db40686b7184e60#625210839649a0af70db67ad9db40686b7184e60"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -823,7 +823,7 @@ dependencies = [
 [[package]]
 name = "auth-core-gitlab"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=625210839649a0af70db67ad9db40686b7184e60#625210839649a0af70db67ad9db40686b7184e60"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1022,6 +1022,7 @@ dependencies = [
  "dotenvy",
  "entity",
  "forge-core",
+ "forge-gitlab",
  "futures",
  "handler",
  "hex",
@@ -2265,7 +2266,7 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 [[package]]
 name = "forge-core"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=625210839649a0af70db67ad9db40686b7184e60#625210839649a0af70db67ad9db40686b7184e60"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2274,7 +2275,7 @@ dependencies = [
 [[package]]
 name = "forge-forgejo"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=625210839649a0af70db67ad9db40686b7184e60#625210839649a0af70db67ad9db40686b7184e60"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
 dependencies = [
  "chrono",
  "forge-core",
@@ -2291,7 +2292,7 @@ dependencies = [
 [[package]]
 name = "forge-github"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=625210839649a0af70db67ad9db40686b7184e60#625210839649a0af70db67ad9db40686b7184e60"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2300,6 +2301,23 @@ dependencies = [
  "jsonwebtoken",
  "reqwest",
  "serde",
+]
+
+[[package]]
+name = "forge-gitlab"
+version = "0.1.0"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=bf9b501999dadee754d86cac107a9d59701d00d2#bf9b501999dadee754d86cac107a9d59701d00d2"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "hmac 0.13.0",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "thiserror 2.0.21",
+ "urlencoding",
 ]
 
 [[package]]
@@ -2560,6 +2578,7 @@ dependencies = [
  "entity",
  "forge-core",
  "forge-github",
+ "forge-gitlab",
  "futures",
  "hex",
  "hmac 0.13.0",
@@ -5729,6 +5748,7 @@ dependencies = [
  "forge-core",
  "forge-forgejo",
  "forge-github",
+ "forge-gitlab",
  "futures",
  "hex",
  "hmac 0.13.0",

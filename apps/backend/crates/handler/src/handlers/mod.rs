@@ -22,6 +22,7 @@ pub mod forgejo;
 pub mod forgejo_snippets;
 pub mod github;
 pub mod github_snippets;
+pub mod gitlab;
 pub mod labels;
 pub mod milestones;
 pub mod my_tasks;

@@ -68,6 +68,7 @@ use url::Url;
 use uuid::Uuid;
 
 pub mod forgejo;
+pub mod gitlab;
 
 static SCHEMA_READY: OnceCell<()> = OnceCell::const_new();
 
@@ -1119,6 +1120,29 @@ impl TestApp {
             token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
             frontend_base_url: "http://localhost:3000".to_string(),
             webhook_url: forgejo::FORGEJO_WEBHOOK_URL.to_string(),
+        });
+        Self::build(settings).await
+    }
+
+    /// GitLab の instance を `instance_url` だけ許可して起こす（`gitlab::GitlabMock` と組で使う）。
+    /// 実際の設定は https だけを通すが、試験の mock は http なので設定の構造体を直に組む。
+    pub async fn new_with_gitlab(instance_url: &str) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.gitlab = Some(common::settings::GitlabIntegrationSettings {
+            instances: vec![common::settings::GitlabInstanceSettings {
+                url: common::settings::canonical_instance_url(instance_url)
+                    .expect("gitlab instance url"),
+                client_id: gitlab::GITLAB_CLIENT_ID.to_string(),
+                client_secret: gitlab::GITLAB_CLIENT_SECRET.to_string(),
+                bot_token: gitlab::GITLAB_BOT_TOKEN.to_string(),
+            }],
+            token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
+            frontend_base_url: "http://localhost:3000".to_string(),
+            webhook_base_url: gitlab::GITLAB_WEBHOOK_BASE_URL.to_string(),
         });
         Self::build(settings).await
     }

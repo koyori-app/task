@@ -18,6 +18,7 @@ pub mod drive_revisions;
 pub mod forge;
 pub mod forgejo;
 pub mod github;
+pub mod gitlab;
 pub mod labels;
 pub mod mentions;
 pub mod milestones;
