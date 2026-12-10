@@ -25,7 +25,6 @@ use crate::error::AppError;
 use entity::project_task_types;
 
 /// 新しいプロジェクトに入れる既定の種別（名前, 色）。並びがそのまま `position` になる。
-/// 既存プロジェクトへの追加は `apps/backend/sql/backfill_default_task_types.sql` が同じ値で行う。
 pub const DEFAULT_TASK_TYPES: [(&str, &str); 3] = [
     ("タスク", "#64748b"),
     ("バグ", "#ef4444"),

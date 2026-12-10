@@ -4,8 +4,6 @@
 //   （entity::scopes の tests）
 // - `ScopeList::has_scope`: `write:<資源>` は同じ資源の `read:<資源>` を通過し、逆向きは通過しない。
 //   対はスコープ名から導いて全件を回す（entity::scopes の tests）
-// - 移行: 旧 `admin:tenant` は `api` に、旧 `admin:project` は project 層の `write:*` になり、
-//   テナント層のエンドポイントを通らない（このファイル）
 // - `require_scope`: Session は常に OK、PAT は不足で 403（このファイル）
 // - PAT が別テナントの path を呼ぶと 403（drive_file_content_integration.rs）
 // - `allowed_project_ids` 外の project は 403、`NULL` ならテナント内任意 project は OK（このファイル）
@@ -15,12 +13,9 @@
 // - Device Token は desktop_auth_integration.rs の冒頭に書く
 use crate::common::TestApp;
 use axum::http::StatusCode;
+use entity::projects;
 use entity::scopes::Scope;
-use entity::{personal_tokens, projects};
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter,
-};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
 use uuid::Uuid;
 
 /// PAT のスコープ判定（`api` / `read_api` / 動詞ごとのスコープ）の固定。
@@ -288,110 +283,5 @@ async fn write_project_implies_read_project() {
         .status(),
         StatusCode::OK,
         "名指しの取得も同じく通るはず"
-    );
-}
-
-/// 既存トークンの `admin:tenant` / `admin:project` を移すマイグレーション
-/// （`m20261004000000_pat_scopes_api`）の SQL。テストハーネスはマイグレーションを流さないので、
-/// 旧い値を直接書いてから SQL 本体を当てる（`drive_project_id_backfill_integration` と同じ手）。
-const MIGRATE_SQL: &str = include_str!("../../sql/migrate_pat_scopes_api.sql");
-
-async fn set_raw_scopes(app: &TestApp, token: &str, scopes: &str) {
-    app.state
-        .db
-        .execute_unprepared(&format!(
-            "UPDATE personal_tokens SET scopes = '{scopes}'::jsonb WHERE token_hash = '{}'",
-            backend::utils::auth::create_personal_token_hash(
-                token,
-                &app.state.settings.personal_token_secret
-            )
-            .expect("hash token")
-        ))
-        .await
-        .expect("write raw scopes");
-}
-
-async fn stored_scopes(app: &TestApp, token: &str) -> Vec<Scope> {
-    let hash = backend::utils::auth::create_personal_token_hash(
-        token,
-        &app.state.settings.personal_token_secret,
-    )
-    .expect("hash token");
-    personal_tokens::Entity::find()
-        .filter(personal_tokens::Column::TokenHash.eq(hash))
-        .one(&app.state.db)
-        .await
-        .expect("find token")
-        .expect("token exists")
-        .scopes
-        .0
-}
-
-#[tokio::test]
-async fn migration_moves_retired_admin_scopes_without_widening_them() {
-    let app = TestApp::new().await;
-    let owner = app.insert_user(false, false).await;
-    let tp = app.insert_tenant_project(owner.id).await;
-    let tenant_path = format!("/v1/tenants/{}", tp.tenant_id);
-    let project_path = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
-
-    let was_tenant = app
-        .insert_pat(owner.id, tp.tenant_id, vec![Scope::ReadTask], None)
-        .await;
-    let was_project = app
-        .insert_pat(owner.id, tp.tenant_id, vec![Scope::ReadTask], None)
-        .await;
-    let untouched = app
-        .insert_pat(owner.id, tp.tenant_id, vec![Scope::ReadTask], None)
-        .await;
-    set_raw_scopes(&app, &was_tenant, r#"["admin:tenant", "read:task"]"#).await;
-    set_raw_scopes(&app, &was_project, r#"["admin:project", "write:task"]"#).await;
-
-    // 2 回流しても同じ結果になる
-    app.state
-        .db
-        .execute_unprepared(MIGRATE_SQL)
-        .await
-        .expect("migrate scopes");
-    app.state
-        .db
-        .execute_unprepared(MIGRATE_SQL)
-        .await
-        .expect("migrate scopes again");
-
-    let mut tenant_scopes = stored_scopes(&app, &was_tenant).await;
-    tenant_scopes.sort_by_key(|s| s.as_str());
-    assert_eq!(tenant_scopes, vec![Scope::Api, Scope::ReadTask]);
-
-    let mut project_scopes = stored_scopes(&app, &was_project).await;
-    project_scopes.sort_by_key(|s| s.as_str());
-    let mut expected = project_layer_writes();
-    expected.sort_by_key(|s| s.as_str());
-    assert_eq!(
-        project_scopes, expected,
-        "重複した write:task は 1 つにまとまる"
-    );
-
-    assert_eq!(stored_scopes(&app, &untouched).await, vec![Scope::ReadTask]);
-
-    // 移した後の鍵の通り方: 旧 admin:tenant は tenant 層も通り、旧 admin:project は通らない
-    assert_eq!(
-        app.get_with_bearer(&tenant_path, &was_tenant)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        app.get_with_bearer(&project_path, &was_project)
-            .await
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        app.get_with_bearer(&tenant_path, &was_project)
-            .await
-            .status(),
-        StatusCode::FORBIDDEN,
-        "旧 admin:project は移行後もテナント層まで広がらない"
     );
 }
