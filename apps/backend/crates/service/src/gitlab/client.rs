@@ -11,10 +11,11 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use common::settings::GitlabIntegrationSettings;
+use forge_gitlab::GitlabAuth;
 pub use forge_gitlab::{
-    AccessLevel, GitlabError, Hook, HookEvents, Metadata, NewHook, Project, ProjectRef,
+    AccessLevel, GitlabClient, GitlabError, Hook, HookEvents, MergeRequest, Metadata, NewHook,
+    Project, ProjectRef,
 };
-use forge_gitlab::{GitlabAuth, GitlabClient};
 
 const USER_AGENT: &str = "task-backend";
 

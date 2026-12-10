@@ -168,9 +168,16 @@ Free プランの間は、GitLab の画面にレビュアー状態が表示さ�
 
 ### マージリクエストの承認イベントの受信
 
-`Merge Request Hook` の `object_attributes.action` には、`approval`（1 名が承認）と `unapproval`（1 名が承認を解除）の系統と、`approved`（必要承認数が揃った）と `unapproved`（承認済みでなくなった）の系統がある（Webhook events の Payload structure）。
-サービス内部のレビュー状態は担当者ごとの `APPROVED` と `DISMISSED` であるため、`approval` と `unapproval` だけを対応づけ、MR 全体の状態である `approved` と `unapproved` は変換対象にしない。
-システムが起こした承認解除は、`object_attributes.system = true` と `system_action`（`approvals_reset_on_push` など）で判別できる。
+`Merge Request Hook` の `object_attributes.action` には、承認の `approval` と `approved`、取り消しの `unapproval` と `unapproved` がある（Webhook events の Payload structure）。
+1 回の承認で届くのは `approval` か `approved` の片方だけで、1 回の取り消しで届くのも `unapproval` か `unapproved` の片方だけである。
+GitLab v19.1.0-ee の `execute_approval_hooks_service.rb` は、CE では常に `approved` を送り、EE では必須の承認が残っていれば `approval`、揃えば `approved` を送る。
+`remove_approval_service.rb` は、CE では常に `unapproved` を送り、EE では承認済みから外れたときだけ `unapproved`、ほかは `unapproval` を送る。
+よって必須の承認の数が 0 の Free と CE では、人の承認と取り消しは `approved` と `unapproved` で届く。
+
+今は承認のイベントを取り込まず、受け口が 200 を返して捨てる（内部に読み手が無い。GitHub と Forgejo の受け口もレビューのイベントを取り込まない）。
+後で取り込むときは、4 つとも `user` の人ごとの承認と取り消しとして扱う。
+システムが起こした承認解除（`object_attributes.system = true` と `system_action`）は、`user` が push した人などで、外れた承認の持ち主とは限らないため、誰の取り消しかを言い切れない。
+MR の note も同じ理由（読み手が無い）で取り込まない。
 
 人間のレビュアーが付けた変更要求が Webhook で配信されるかは公式文書で確認できていない。
 実機で確認できるまでは、人間の変更要求を内部の `CHANGES_REQUESTED` へ変換しない。
@@ -330,7 +337,7 @@ Metadata API の公式ページには認証の要否が明記されておらず�
 具体的には次の 5 点を前提から外す。
 
 - push による承認の自動解除：Premium 以上の設定（Approval settings）であるため頼らない。
-  承認は `sha` 指定でコミットに結び、Premium 以上の環境からシステム解除の `unapproval`（`system: true`）が届いた場合のみ `DISMISSED` に写す。
+  承認は `sha` 指定でコミットに結ぶ。システム解除のイベント（`system: true`）は、誰の承認が外れたかを言い切れないので人の取り消しに写さない。
 - 複数レビュアー：Premium 以上（MR reviews）であるため頼らず、ボットをレビュアーに追加しない。
 - `reset_approvals` API：Free でも使えるが、project または group access token のボットに限られる（MR approvals API）ため、本設計のボット構成では使わない。
 - 変更要求によるマージ阻止：Premium 以上（MR reviews）であるため頼らない。

@@ -23,7 +23,8 @@ use payload::gitlab::*;
 use rand::Rng;
 use sea_orm::prelude::Uuid;
 use sea_orm::{ActiveModelTrait, TransactionTrait};
-use service::forge::integration::{self, GITLAB_HOST, Integration};
+use service::forge::events::{ForgeEvent, ForgeRepo};
+use service::forge::integration::{self, GITLAB_HOST, GitlabIntegration as GitlabRow, Integration};
 use service::gitlab::client::{
     GitlabError, HookEvents, NewHook, ProjectRef, WebhookCleanup, bot_client,
     delete_webhook_best_effort, user_client, version_supported,
@@ -34,6 +35,7 @@ use service::gitlab::webhook::{
     self as delivery, DeliveryHeaders, EVENT_HEADER, Rejection, WEBHOOK_ID_HEADER,
     WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER,
 };
+use service::gitlab::webhook_events::{self, Dropped};
 
 use crate::AppState;
 use crate::error::AppError;
@@ -668,6 +670,78 @@ impl From<sea_orm::DbErr> for WebhookError {
     }
 }
 
+/// 署名を検めた本文を正規化する。改名・移動を見つけたら、連携の行を書き換えてから写す。
+async fn ingest(
+    state: &AppState,
+    gitlab: &GitlabIntegrationSettings,
+    row: &GitlabRow,
+    body: &[u8],
+) -> Result<Result<Vec<ForgeEvent>, Dropped>, WebhookError> {
+    let value = match webhook_events::parse(body) {
+        Ok(value) => value,
+        Err(dropped) => return Ok(Err(dropped)),
+    };
+    // Issue 系など、project を持たない形もある。その場合も処理しない event は黙って捨てる
+    let Some((project_id, path)) = webhook_events::project_of(&value) else {
+        return Ok(Err(Dropped("project is missing")));
+    };
+    if project_id != row.repo_id {
+        return Ok(Err(Dropped("project id does not match the integration")));
+    }
+    let repo = ForgeRepo {
+        host: GITLAB_HOST.to_string(),
+        host_url: row.host_url.clone(),
+        repo_owner: row.repo_owner.clone(),
+        repo_name: row.repo_name.clone(),
+    };
+    let events = match webhook_events::normalize(&repo, row.repo_id, &value) {
+        Ok(events) if !events.is_empty() => events,
+        other => return Ok(other),
+    };
+
+    // 改名・移動の event は project の Webhook に無いので、配信の path との差で気づく。
+    // 本文の path は改名前の配信の再送でも届くので、そのまま信じず bot で引き直す
+    let current = format!("{}/{}", row.repo_owner, row.repo_name);
+    if path.eq_ignore_ascii_case(&current) {
+        return Ok(Ok(events));
+    }
+    let Some((owner, name)) = current_names(gitlab, row).await else {
+        return Ok(Ok(events));
+    };
+    if format!("{owner}/{name}").eq_ignore_ascii_case(&current) {
+        return Ok(Ok(events));
+    }
+    integration::rename_gitlab(&state.db, row.id, &owner, &name)
+        .await
+        .map_err(|e| WebhookError::Internal(e.into()))?;
+    let repo = ForgeRepo {
+        repo_owner: owner,
+        repo_name: name,
+        ..repo
+    };
+    Ok(webhook_events::normalize(&repo, row.repo_id, &value))
+}
+
+/// bot が `GET /projects/:id` で引いた今の名前空間と名前。引けなければ `None`（行は変えない）。
+async fn current_names(
+    gitlab: &GitlabIntegrationSettings,
+    row: &GitlabRow,
+) -> Option<(String, String)> {
+    let client = bot_client(gitlab, &row.host_url)
+        .inspect_err(|error| tracing::warn!(error = %error, "build gitlab bot client failed"))
+        .ok()?;
+    match client.project(&ProjectRef::Id(row.repo_id)).await {
+        Ok(project) if project.id == row.repo_id => {
+            projects::split_path_with_namespace(&project.path_with_namespace)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::info!(error = %error, "gitlab project rename not confirmed");
+            None
+        }
+    }
+}
+
 #[axum::debug_handler]
 #[utoipa::path(
     post,
@@ -676,7 +750,7 @@ impl From<sea_orm::DbErr> for WebhookError {
     summary = "GitLab Webhook 受信（連携ごとの URL）",
     description = "本文は raw のまま受け、署名（`webhook-signature`）と `webhook-timestamp` を、本文を読む前に検める。\
                    `X-Gitlab-Token` は見ない。本文は 2 MiB まで。受けた配信は `webhook-id` を鍵に待ち行列へ積み、\
-                   同じ鍵の二度目は捨てる。中身の取り込みはこの口では行わない",
+                   同じ鍵の二度目は捨てる。取り込むのは push と MR で、他の event と型の外れる本文は 200 で捨てる",
     params(("integration_id" = Uuid, Path, description = "連携ID（Webhook の宛先に入っている）")),
     responses(
         (status = 200, description = "受信成功（重複も 200）"),
@@ -700,8 +774,7 @@ pub async fn gitlab_webhook(
         return Err(WebhookError::NotFound);
     };
 
-    // 検めの順: (1) ヘッダーの有無と大きさ (2) 時刻 (3) 署名 の後で、はじめて本文に触る。
-    // 本文は JSON として読まない（読むのは取り込みの側）
+    // 検めの順: (1) ヘッダーの有無と大きさ (2) 時刻 (3) 署名 の後で、はじめて本文を JSON として読む
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let (Some(id), Some(timestamp), Some(signature)) = (
         header(WEBHOOK_ID_HEADER),
@@ -729,23 +802,37 @@ pub async fn gitlab_webhook(
         });
     }
 
-    let job = GithubWebhookJob {
-        integration_id: row.id,
-        project_id: row.project_id,
-        event: delivery::job_event(header(EVENT_HEADER)),
-        delivery_id: Some(id.to_owned()),
-        // ホスト固有の本文はジョブ（apalis.jobs）に残さない。取り込みは別の段で足す
-        payload: serde_json::Value::Null,
-        forge_event: None,
-        backfill_page: None,
+    // 処理しない配信と型の外れる配信も 200 で捨てる。4xx を返し続けると GitLab が Webhook を止める
+    let events = match ingest(&state, gitlab, &row, &body).await? {
+        Ok(events) if events.is_empty() => return Ok(StatusCode::OK),
+        Ok(events) => events,
+        Err(Dropped(reason)) => {
+            tracing::info!(%integration_id, reason, "gitlab webhook dropped");
+            return Ok(StatusCode::OK);
+        }
     };
+
+    let event = delivery::job_event(header(EVENT_HEADER));
+    let jobs = events
+        .into_iter()
+        .map(|forge_event| GithubWebhookJob {
+            integration_id: row.id,
+            project_id: row.project_id,
+            event: event.clone(),
+            delivery_id: Some(id.to_owned()),
+            // ホスト固有の本文はジョブ（apalis.jobs）に残さない
+            payload: serde_json::Value::Null,
+            forge_event: Some(forge_event),
+            backfill_page: None,
+        })
+        .collect();
     // 重複は `webhook-id` を鍵に捨てる（再送。二度目も 200）
     github_webhook::enqueue_delivery(
         &state.pg_pool,
         GITLAB_HOST,
         &row.host_url,
         &format!("{}:{id}", row.id),
-        vec![job],
+        jobs,
     )
     .await
     .map_err(WebhookError::Internal)?;

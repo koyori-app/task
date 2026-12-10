@@ -592,8 +592,11 @@ pub async fn push_task(
             }
         }
         Integration::Gitlab(_) => {
-            // GitLab の Issue 同期はまだ無い（連携の行は G2 で作る）。書き戻さずに戻る
-            tracing::warn!(%task_id, "gitlab issue push is not supported; skipping");
+            // GitLab の Issue 同期はまだ無い。要求を立てたままにすると掃き直しが積み直し続けるので
+            // 下ろす。書き戻す中身は書き戻しの時のタスクから作るので、要求に積んだ内容は無い
+            tracing::warn!(%task_id, "gitlab issue push is not supported; dropping the pending push");
+            clear_pending_push(&txn, &link).await?;
+            txn.commit().await?;
             return Ok(());
         }
     };
