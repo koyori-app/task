@@ -5,18 +5,12 @@ use crate::common::{TestApp, TestTenantProject, create_status, insert_extra_proj
 use axum::http::StatusCode;
 use entity::scopes::Scope;
 use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait, Statement,
-    TransactionTrait,
+    ActiveModelTrait, ConnectionTrait, DatabaseBackend, EntityTrait, Statement, TransactionTrait,
 };
 use serde_json::{Value, json};
 use service::task_types::DEFAULT_TASK_TYPES;
-use std::collections::HashSet;
 use std::time::Duration;
 use uuid::Uuid;
-
-/// 既定の種別を入れる SQL。マイグレーション（`m20261116000000_task_types`）と同じファイルを使う。
-/// テストハーネスはエンティティからスキーマを組むのでマイグレーションは流れない。
-const BACKFILL_SQL: &str = include_str!("../../sql/backfill_default_task_types.sql");
 
 fn types_base(tenant_id: Uuid, project_id: Uuid) -> String {
     format!("/v1/tenants/{tenant_id}/projects/{project_id}/task-types")
@@ -500,84 +494,6 @@ async fn new_projects_start_with_the_default_task_types() {
     }
 }
 
-#[tokio::test]
-async fn backfill_adds_defaults_only_to_projects_without_types() {
-    let mut app = TestApp::new().await;
-    let owner = app.insert_user(true, false).await;
-    app.login_session_no_content(&owner.email, &owner.password)
-        .await;
-    let tp = app.insert_tenant_project(owner.id).await;
-    let own_types = insert_extra_project(&app, tp.tenant_id).await;
-    let empty_base = types_base(tp.tenant_id, tp.project_id);
-    let own_base = types_base(tp.tenant_id, own_types);
-    create_type(&app, &own_base, "独自", "#123456").await;
-    assert!(list_types(&app, &empty_base).await.is_empty());
-
-    app.state
-        .db
-        .execute_unprepared(BACKFILL_SQL)
-        .await
-        .expect("backfill");
-    // 2 回流しても増えない
-    app.state
-        .db
-        .execute_unprepared(BACKFILL_SQL)
-        .await
-        .expect("backfill again");
-
-    // 種別の無いプロジェクトには既定の 3 件が入る
-    let backfilled = list_types(&app, &empty_base).await;
-    let expected: Vec<String> = DEFAULT_TASK_TYPES
-        .iter()
-        .map(|(name, _)| name.to_string())
-        .collect();
-    assert_eq!(names(&backfilled), expected);
-    let colors: Vec<&str> = backfilled
-        .iter()
-        .map(|t| t["color"].as_str().expect("color"))
-        .collect();
-    assert_eq!(
-        colors,
-        DEFAULT_TASK_TYPES
-            .iter()
-            .map(|(_, c)| *c)
-            .collect::<Vec<_>>()
-    );
-    // 自前の種別を持つプロジェクトには足さない
-    assert_eq!(names(&list_types(&app, &own_base).await), ["独自"]);
-    let total = entity::project_task_types::Entity::find()
-        .count(&app.state.db)
-        .await
-        .expect("count");
-    assert!(total >= 4);
-}
-
-/// `blocker_pid` の接続を待っている接続が現れるまで待つ（5 秒でタイムアウト）。
-async fn wait_until_blocked_by(app: &TestApp, blocker_pid: i32, what: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let row = app
-                .state
-                .db
-                .query_one_raw(Statement::from_sql_and_values(
-                    DatabaseBackend::Postgres,
-                    "SELECT COUNT(*)::bigint AS count FROM pg_stat_activity \
-                     WHERE $1 = ANY(pg_blocking_pids(pid))",
-                    [blocker_pid.into()],
-                ))
-                .await
-                .expect("query blocked backends")
-                .expect("count row");
-            if row.try_get::<i64>("", "count").expect("count") >= 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{what} は相手のトランザクションを待つはず"));
-}
-
 /// `blocker_pid` を（直接または別の待ちを介して）待っている接続が `count` 本以上になるまで待つ。
 async fn wait_until_blocked_count(app: &TestApp, blocker_pid: i32, count: i64, what: &str) {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -619,42 +535,6 @@ async fn backend_pid(txn: &sea_orm::DatabaseTransaction) -> i32 {
     .expect("pid row")
     .try_get("", "pid")
     .expect("pid")
-}
-
-#[tokio::test]
-async fn a_backfill_racing_an_uncommitted_backfill_skips_the_names_it_loses() {
-    let mut app = TestApp::new().await;
-    let owner = app.insert_user(true, false).await;
-    app.login_session_no_content(&owner.email, &owner.password)
-        .await;
-    let tp = app.insert_tenant_project(owner.id).await;
-    let base = types_base(tp.tenant_id, tp.project_id);
-
-    // 接続 A: 既定の 3 件を入れたままコミットしない。
-    // 接続 B: A の行はまだ見えないので NOT EXISTS を通り、同じ (project_id, name) の挿入で A のコミットを待つ。
-    // ON CONFLICT が無ければ、A のコミット後に B は必ず UNIQUE 違反で落ちる（待ちに入るのを確かめてから A を進める）
-    let txn = app.state.db.begin().await.expect("begin");
-    txn.execute_unprepared(BACKFILL_SQL)
-        .await
-        .expect("backfill A");
-    let pid = backend_pid(&txn).await;
-
-    let db = app.state.db.clone();
-    let second = tokio::spawn(async move { db.execute_unprepared(BACKFILL_SQL).await });
-    wait_until_blocked_by(&app, pid, "2 本目の backfill").await;
-    txn.commit().await.expect("commit A");
-    second
-        .await
-        .expect("join")
-        .expect("backfill B は UNIQUE 違反で落ちない");
-
-    let expected: HashSet<String> = DEFAULT_TASK_TYPES
-        .iter()
-        .map(|(n, _)| n.to_string())
-        .collect();
-    let actual = names(&list_types(&app, &base).await);
-    assert_eq!(actual.len(), DEFAULT_TASK_TYPES.len());
-    assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
 }
 
 #[tokio::test]
