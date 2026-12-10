@@ -9,6 +9,7 @@ pub mod commits;
 pub mod install_state;
 pub mod projects;
 pub mod quick_actions;
+pub mod review_summary;
 pub mod snippets;
 pub mod sync;
 pub mod webhook;

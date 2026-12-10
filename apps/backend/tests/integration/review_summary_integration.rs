@@ -254,7 +254,7 @@ async fn review_summary_comment_is_created_once_and_then_edited() {
             serde_json::json!({
                 "pr_number": PR_NUMBER,
                 "head_sha": "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e",
-                "summary": "総評",
+                "summary": "総評 @all @group/sub",
                 "findings": [
                     { "severity": "high", "title": "認可漏れ", "body": "本文" },
                     { "severity": "low", "title": "命名", "body": "本文" },
@@ -285,6 +285,10 @@ async fn review_summary_comment_is_created_once_and_then_edited() {
     let posted: Vec<&serde_json::Value> =
         posted.iter().filter(|b| b.get("body").is_some()).collect();
     assert_eq!(posted.len(), 1, "要約コメントは 1 本だけ作る");
+    // 総評の @ はそのまま送る（GitLab の note と違い、通知の扱いは変えない）
+    let sent = posted[0]["body"].as_str().unwrap_or_default();
+    assert!(sent.contains("> 総評 @all @group/sub\n"), "{sent:?}");
+    assert!(!sent.contains('\u{200B}'));
 
     // PR メタ（タイトル・作者）がラウンドにキャッシュされる
     let rounds = app
