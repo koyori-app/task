@@ -283,6 +283,8 @@ flowchart TD
 
 `provider_login` はログイン・連携のたびに `ProviderUserInfo.username` を小文字にして保存し直す。本人の識別には `provider_user_id` を使う。`provider_login` はコミット作者を Task の利用者に解決する用途（[Git ホスティングとタスクの連携](/dev/features/tasks/github-tasks)のアクティビティ）、レビュー画面の「自分が作成した PR」の判定（[レビュー指摘管理](/dev/features/review-findings)の画面）、設定画面での Discord のユーザー名の表示に使う。
 
+同じ `provider`・`instance_url` で同じ `provider_login` を持つ接続は 1 件だけである（`idx_oauth_connections_provider_login`）。別の利用者が同じ名前で保存すると、前の持ち主の接続から名前が外れる。この付け替えは `(provider, instance_url)` ごとのアドバイザリロックを取った 1 つのトランザクションで行うので、同時の保存はどれも失敗せず、後から保存した接続に名前が残る。
+
 列を足す前からある接続は空のまま残るので、連携一覧（`GET /v1/auth/oauth/connections`）を開いたときに保存済みのアクセストークンでプロバイダーに問い合わせて補完する。補完の規則は次のとおりである。
 
 - 期限切れ・失効・復号できないトークンでは補完できず、空のまま返す。一覧そのものは止めない
@@ -327,7 +329,7 @@ flowchart TD
 | `provider_login` | VARCHAR | NULL 可 | プロバイダー上のログイン名（小文字） |
 | `(provider, provider_user_id, instance_url)` | | UNIQUE NULLS NOT DISTINCT | self-hosted の複数インスタンスに対応する。NULL どうしも重複として扱うので、クラウド版も一意になる |
 
-`users.password_hash` の NULL 許容と `oauth_connections`（`provider_login` を含む）の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
+`users.password_hash` の NULL 許容と `oauth_connections`（`provider_login` を含む）の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。`provider_login` の一意のインデックスは [m20261210130000_restore_unique_indexes.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210130000_restore_unique_indexes.rs) が足す。
 
 ## API
 
@@ -395,3 +397,4 @@ flowchart TD
 | 2026-12-02 | Discord の scope は `identify` だけにする（TASK-618） | 紐づけに要るのは利用者 ID とユーザー名だけである |
 | 2026-12-03 | 連携の追加のコールバックはセッションを作り直さず、半認証のセッションでは連携を足さない | 作り直すと、TOTP が有効な利用者の完全認証のセッションが半認証に落ちる |
 | 2026-12-07 | `forgejo` のトークンはサインインの時点から保存する（TASK-667） | `gitlab_selfhosted` と同じ扱いにし、OAuth の処理に Forgejo だけの分岐を作らない |
+| 2026-12-10 | `provider_login` を `(provider, instance_url, provider_login)` の部分 UNIQUE で守り、付け替えはアドバイザリロックで直列にする（TASK-699） | 起動時の schema sync をやめたので、エンティティに表せない UNIQUE を DB に置ける |
