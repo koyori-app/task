@@ -2,6 +2,177 @@
 
 このファイルは git-cliff（cliff.toml）が生成する。手で編集しない。
 
+## [0.1.71](https://github.com/koyori-app/task/compare/v0.1.70...v0.1.71) - 2026-12-10
+
+Forgejo の認証・リポジトリ連携・Issue 同期・PR レビュー・コード抜粋に対応し、GitLab 連携の設定基盤を追加するとともに、GitHub のコミット SHA-256 に対応して検証 CI を Forgejo Actions に移す
+
+### 機能追加
+
+- **forgejo**: Forgejo の OAuth・リポジトリ連携・Webhook を足す ([TASK-667](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-667)) ([#1400](https://github.com/koyori-app/task/pull/1400))
+- Forgejo の Issue の取り込みと同期を足す ([TASK-667](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-667)) ([#1401](https://github.com/koyori-app/task/pull/1401))
+- Forgejo の PR に要約コメントと本人名義の承認・変更要求を出す ([TASK-667](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-667)) ([#1402](https://github.com/koyori-app/task/pull/1402))
+- Forgejo のパーマリンクをコードの抜粋として出す ([TASK-667](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-667)) ([#1403](https://github.com/koyori-app/task/pull/1403))
+- **github**: GitHub の経路でも commit SHA を 64 桁で受ける ([TASK-129](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-129)) ([#1410](https://github.com/koyori-app/task/pull/1410))
+- **backend**: GitLab 連携の保存形と設定を足す ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1408](https://github.com/koyori-app/task/pull/1408))
+
+### リファクタリング
+
+- **backend**: owner の検めをホストごとに分け、最後の / で分ける ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1406](https://github.com/koyori-app/task/pull/1406))
+## [0.1.70](https://github.com/koyori-app/task/compare/v0.1.69...v0.1.70) - 2026-12-09
+
+タスク説明の変更履歴と版の復元・削除、Web 通知の一覧と既読操作、開発者モードでの ID コピーを追加し、テーブルのタスク詳細をオーバーレイに変更するとともに、レビュー履歴をホスト別に分けて SHA-256 に対応する
+
+### 機能追加
+
+- **review**: commit の SHA を 64 桁（SHA-256）でも受ける ([TASK-129](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-129)) ([#1397](https://github.com/koyori-app/task/pull/1397))
+- **frontend**: Web の通知一覧と既読の操作を足す ([TASK-620](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-620)) ([#1371](https://github.com/koyori-app/task/pull/1371))
+- **frontend**: テーブル表示のタスク詳細を分割ペインからオーバーレイに替える ([TASK-583](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-583)) ([#1372](https://github.com/koyori-app/task/pull/1372))
+- 開発者モードを足し、右クリックで ID をコピーできるようにする ([TASK-639](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-639)) ([#1374](https://github.com/koyori-app/task/pull/1374))
+- タスクの説明欄に変更履歴と版の復元・削除を足す ([TASK-587](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-587)) ([#1373](https://github.com/koyori-app/task/pull/1373))
+- **review**: レビュー履歴をホストごとに分ける ([TASK-667](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-667)) ([#1399](https://github.com/koyori-app/task/pull/1399))
+
+### リファクタリング
+
+- **backend**: github_integrations を forge_integrations に統合する ([TASK-667](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-667)) ([#1398](https://github.com/koyori-app/task/pull/1398))
+## [0.1.69](https://github.com/koyori-app/task/compare/v0.1.68...v0.1.69) - 2026-12-07
+
+文書で Mermaid 図の表示切り替え、リンクの確認、表の選択と Markdown でのコピーに対応し、共同編集の操作と認可・通知・タスク一覧の取得を改善する
+
+### 機能追加
+
+- **frontend**: ドキュメントの表を Ctrl+A で選べるようにし、コピーを Markdown にする ([TASK-663](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-663)) ([#1369](https://github.com/koyori-app/task/pull/1369))
+- **frontend**: 文書のリンクを開けるようにし、外部のサイトへ移る前に確認を出す ([TASK-664](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-664)) ([#1370](https://github.com/koyori-app/task/pull/1370))
+- **frontend**: ドキュメントの Mermaid のコードブロックで図を隠せるようにする ([TASK-661](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-661)) ([#1368](https://github.com/koyori-app/task/pull/1368))
+
+### 修正
+
+- **frontend**: 他の人の入力でスラッシュのメニューの選択が戻るのと、マウスの位置を送りすぎるのを直す ([TASK-660](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-660)) ([#1367](https://github.com/koyori-app/task/pull/1367))
+
+### 性能
+
+- 認可・通知・タスク一覧の重複クエリと二重取得を減らす ([TASK-642](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-642))（[TASK-643](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-643)、[TASK-644](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-644)、[TASK-645](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-645)、[TASK-646](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-646)、[TASK-647](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-647)、[TASK-648](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-648)、[TASK-649](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-649)、[TASK-650](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-650)、[TASK-651](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-651)、[TASK-652](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-652)、[TASK-653](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-653)、[TASK-654](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-654)、[TASK-655](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-655)、[TASK-656](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-656)、[TASK-657](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-657) を解決） ([#1365](https://github.com/koyori-app/task/pull/1365))
+## [0.1.68](https://github.com/koyori-app/task/compare/v0.1.67...v0.1.68) - 2026-12-07
+
+中継で ETag が書き換わると共同編集の初期化が繰り返し 409 を返す問題を修正
+
+### 修正
+
+- 共同編集の初期化が中継で書き換えた ETag で 409 を返し続けるのを直す ([TASK-597](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-597)) ([#1366](https://github.com/koyori-app/task/pull/1366))
+## [0.1.67](https://github.com/koyori-app/task/compare/v0.1.66...v0.1.67) - 2026-12-06
+
+ドキュメントを複数人でリアルタイムに共同編集できるようにする
+
+### 機能追加
+
+- ドキュメントを Outline のように共同編集できるようにする ([TASK-597](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-597)) ([#1364](https://github.com/koyori-app/task/pull/1364))
+## [0.1.65](https://github.com/koyori-app/task/compare/v0.1.64...v0.1.65) - 2026-12-05
+
+Task CLI の接続設定を URL 単位に整理し、タスク詳細のスクロールと、接続元 IP の判定および二段階認証の処理を修正
+
+### 機能追加
+
+- **cli**: プロファイルを廃止し、hosts.<api_url> と .koyori-task.yaml で接続設定を単純化 ([TASK-640](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-640)) ([#1359](https://github.com/koyori-app/task/pull/1359))
+
+### 修正
+
+- **backend**: TOTP の設定の競合と半認証のセッションの扱いを直す ([TASK-521](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-521)) ([#1361](https://github.com/koyori-app/task/pull/1361))
+- **security**: 接続元の IP を信用するプロキシの段数で決める ([TASK-418](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-418)) ([#1362](https://github.com/koyori-app/task/pull/1362))
+- **frontend**: タスク詳細のオーバーレイで dialog ごとスクロールするのを直す ([TASK-615](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-615)) ([#1357](https://github.com/koyori-app/task/pull/1357))
+## [0.1.64](https://github.com/koyori-app/task/compare/v0.1.63...v0.1.64) - 2026-12-05
+
+Discord アカウント連携とプロジェクトアイコンの画像アップロードを追加し、CLI・MCP でタスクの依存関係を編集できるようにするとともに、パスワード保護、スプリントの一意性、テナント切り替えとモバイルの表示を改善
+
+### 機能追加
+
+- プロジェクトのアイコンに画像をアップロードできるようにする ([TASK-613](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-613)) ([#1350](https://github.com/koyori-app/task/pull/1350))
+- CLI と MCP からタスクの依存関係を読み書きできるようにする ([TASK-616](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-616)) ([#1351](https://github.com/koyori-app/task/pull/1351))
+- Discord アカウントを利用者に連携できるようにする ([TASK-618](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-618)) ([#1353](https://github.com/koyori-app/task/pull/1353))
+
+### 修正
+
+- テナントを削除したらサイドバーから外して別のテナントへ移る ([TASK-617](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-617)) ([#1352](https://github.com/koyori-app/task/pull/1352))
+- **frontend**: スマホでサイドバーを開くとテナントのツールチップが出たままになるのを直す ([TASK-608](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-608)) ([#1354](https://github.com/koyori-app/task/pull/1354))
+- **backend**: パスワードリセットの同じトークンで確定する更新を 1 件にする ([TASK-417](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-417)) ([#1356](https://github.com/koyori-app/task/pull/1356))
+- **backend**: 有効なスプリントの一意性をプロジェクト行のロックで守る ([TASK-415](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-415)) ([#1358](https://github.com/koyori-app/task/pull/1358))
+- **backend**: パスワードを確かめる入口に試行回数の制限を足す ([TASK-553](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-553)) ([#1360](https://github.com/koyori-app/task/pull/1360))
+## [0.1.63](https://github.com/koyori-app/task/compare/v0.1.62...v0.1.63) - 2026-12-02
+
+PR のドラフト状態に応じたタスクの状態更新を追加し、テナント切り替え時の再読み込みとちらつきを解消
+
+### 機能追加
+
+- PRのドラフト状態に応じてタスクを作業中・レビュー待ちへ移す ([TASK-611](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-611)) ([#1349](https://github.com/koyori-app/task/pull/1349))
+
+### 修正
+
+- **frontend**: テナント切り替え時の再読み込みとちらつきを解消 ([TASK-612](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-612)) ([#1348](https://github.com/koyori-app/task/pull/1348))
+## [0.1.62](https://github.com/koyori-app/task/compare/v0.1.61...v0.1.62) - 2026-12-01
+
+テナントのアイコンに画像をアップロードできるようにし、ブロック関係でのタスクの絞り込みと一覧の印、タスク作成時に自分を担当者にする環境設定、CLI の task init による接続設定と .koyori-task.yaml の作成を追加して、自分の完了を取り消した後の状態を見分けやすくした
+
+### 機能追加
+
+- **cli**: task init で接続設定と .koyori-task.yaml を作る ([TASK-371](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-371)) ([#1305](https://github.com/koyori-app/task/pull/1305))
+- **frontend**: タスク作成時に自分を担当者にする環境設定を足す ([TASK-589](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-589)) ([#1311](https://github.com/koyori-app/task/pull/1311))
+- **tasks**: ブロック関係で絞り込み、一覧に印を出す ([TASK-610](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-610)) ([#1347](https://github.com/koyori-app/task/pull/1347))
+- **tenant**: テナントのアイコンに画像をアップロードできるようにする ([TASK-600](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-600)) ([#1316](https://github.com/koyori-app/task/pull/1316))
+
+### 修正
+
+- **frontend**: 自分の完了を取り消した後の状態を見分けやすくする ([TASK-598](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-598)) ([#1315](https://github.com/koyori-app/task/pull/1315))
+## [0.1.61](https://github.com/koyori-app/task/compare/v0.1.60...v0.1.61) - 2026-11-30
+
+テナントへの招待を画面上で確認・承諾・辞退できるようにし、全テナントを横断してレビューのある PR を取得する API・CLI・MCP を追加し、タスク作成時にラベルの画像や絵文字を表示して、閉じたダイアログが残っていても T でタスクを作れるよう修正した
+
+### 機能追加
+
+- **frontend**: タスク作成時にラベルの画像や絵文字を表示する ([TASK-606](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-606)) ([#1310](https://github.com/koyori-app/task/pull/1310))
+- **backend**: 全テナントを横断してレビューのある PR を取得する API・CLI・MCP を足す ([TASK-604](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-604)) ([#1312](https://github.com/koyori-app/task/pull/1312))
+- テナントへの招待を画面上で確認・承諾・辞退できるようにする ([TASK-594](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-594)) ([#1313](https://github.com/koyori-app/task/pull/1313))
+
+### 修正
+
+- **frontend**: 閉じたダイアログが残っていても T でタスクを作れるようにする ([TASK-605](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-605)) ([#1309](https://github.com/koyori-app/task/pull/1309))
+## [0.1.60](https://github.com/koyori-app/task/compare/v0.1.59...v0.1.60) - 2026-11-29
+
+ヘッダーを廃止してテナント切り替えを左端のレールに・ユーザーをサイドバー下端に移し、テナントとプロジェクトのアイコン設定を新しい IconPicker に置き換えてサインイン画面の OAuth 不具合を修正し、CLI に名前付きプロファイルによる接続先切り替えと .koyori-task.yaml からの --project 既定値読み込みを追加した
+
+### 機能追加
+
+- **cli**: リポジトリの .koyori-task.yaml から --project の既定値を引く ([TASK-369](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-369)) ([#1302](https://github.com/koyori-app/task/pull/1302))
+- **frontend**: テナントとプロジェクトのアイコン設定を新しい IconPicker に置き換える ([TASK-599](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-599)) ([#1301](https://github.com/koyori-app/task/pull/1301))
+- **cli**: 名前付きプロファイルで接続先を切り替える ([TASK-370](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-370)) ([#1304](https://github.com/koyori-app/task/pull/1304))
+- **frontend**: ヘッダーを廃止し、テナント切り替えを左端のレールに、ユーザーをサイドバー下端に移す ([TASK-601](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-601)) ([#1307](https://github.com/koyori-app/task/pull/1307))
+
+### 修正
+
+- **frontend**: ログイン中にサインイン画面の OAuth で reauth-required になるのを直す ([TASK-602](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-602)) ([#1303](https://github.com/koyori-app/task/pull/1303))
+## [0.1.59](https://github.com/koyori-app/task/compare/v0.1.58...v0.1.59) - 2026-11-27
+
+未解決のレビュー指摘の題・本文・位置を編集できるようにし、タスク作成の日付入力とガントの期間がないタスク一覧のスクロールを改善し、GitHub 連携をプロジェクトとテナントの管理者にも許可して権限に応じたボタン制御を修正した
+
+### 機能追加
+
+- **frontend**: タスク作成の日付パネルで開始予定日を選んだら期限→最終期限の行へ進める ([TASK-588](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-588)) ([#1296](https://github.com/koyori-app/task/pull/1296))
+- **review**: 出した指摘の題・本文・位置を open の間に直せるようにする ([TASK-577](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-577)) ([#1299](https://github.com/koyori-app/task/pull/1299))
+
+### 修正
+
+- GitHub 連携をプロジェクトとテナントの Admin にも許し、権限の無い人のボタンを止める ([TASK-595](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-595)) ([#1298](https://github.com/koyori-app/task/pull/1298))
+- **frontend**: ガントの期間の無いタスクの一覧を巻けるようにする ([TASK-557](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-557)) ([#1249](https://github.com/koyori-app/task/pull/1249))
+- **frontend**: [#1295](https://github.com/koyori-app/task/issues/1295) の後に VRT で落ちる物語を直す ([#1300](https://github.com/koyori-app/task/pull/1300))
+## [0.1.58](https://github.com/koyori-app/task/compare/v0.1.57...v0.1.58) - 2026-11-26
+
+タスク詳細をリデザインして実装の PR と言及だけの PR を分け、ラベルに色の代わりに絵文字を選べるようにし、他のテナントで連携済みの GitHub インストールを別のテナントから連携できるようにした
+
+### 機能追加
+
+- ラベルに色の代わりに絵文字を選べるようにする ([TASK-559](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-559)) ([#1294](https://github.com/koyori-app/task/pull/1294))
+- タスク詳細をリデザインし、実装の PR と言及だけの PR を分ける ([TASK-591](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-591))（[TASK-525](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-525)、[TASK-590](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-590) を解決） ([#1295](https://github.com/koyori-app/task/pull/1295))
+
+### 修正
+
+- **github**: 他のテナントで連携済みの GitHub インストールを別のテナントから連携できるようにする ([TASK-593](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-593)) ([#1297](https://github.com/koyori-app/task/pull/1297))
 ## [0.1.57](https://github.com/koyori-app/task/compare/v0.1.56...v0.1.57) - 2026-11-25
 
 レビュー画面を PR の一覧と詳細の 2 画面に作り直し、タスク作成ダイアログで続けて作成できテナント内のどのページからも T で作れるようにし、MCP に仕様書の検索と取得のツールを足し、検索欄で値の候補を続けて複数選べるようにした
