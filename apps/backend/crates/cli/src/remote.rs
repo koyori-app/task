@@ -117,9 +117,11 @@ pub fn matches(remote: &GitRemote, candidate: &TaskForgeRepository) -> bool {
         };
         rest
     };
-    rest.split_once('/').is_some_and(|(owner, name)| {
-        !name.contains('/')
-            && owner.eq_ignore_ascii_case(&candidate.repo_owner)
+    // 最後の `/` で分ける。名前空間は一段とは限らない（GitLab の入れ子の group は
+    // `group/sub` が owner になる）。GitHub と Forgejo の owner は一段なので、段が多い path は
+    // owner が合わず一致しない
+    rest.rsplit_once('/').is_some_and(|(owner, name)| {
+        owner.eq_ignore_ascii_case(&candidate.repo_owner)
             && name.eq_ignore_ascii_case(&candidate.repo_name)
     })
 }

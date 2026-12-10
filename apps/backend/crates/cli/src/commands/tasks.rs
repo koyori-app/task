@@ -2565,7 +2565,7 @@ mod tests {
     }
 
     fn linked_pull_request(id: u128, repo: &str, number: i32) -> serde_json::Value {
-        let (owner, name) = repo.split_once('/').unwrap();
+        let (owner, name) = repo.rsplit_once('/').unwrap();
         json!({
             "id": uuid(id),
             "project_id": uuid(100),
@@ -2594,7 +2594,7 @@ mod tests {
         pull_requests: Vec<serde_json::Value>,
     ) -> TaskForgeResponse {
         let repository = repository.map(|repo| {
-            let (owner, name) = repo.split_once('/').unwrap();
+            let (owner, name) = repo.rsplit_once('/').unwrap();
             json!({
                 "host": "github",
                 "host_url": "https://github.com",

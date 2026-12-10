@@ -8,6 +8,7 @@
 use std::io::Read;
 use std::process::Stdio;
 
+use common::forge_repo::{OwnerShape, split_repo};
 use entity::review_findings::{FindingSeverity, FindingState};
 use payload::reviews::{
     CarryOverReviewRequest, CarryOverReviewResponse, CreateFindingInput, CreateReviewRequest,
@@ -154,7 +155,8 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
         } => {
             let from_pr = parse_pr_flag("--from-pr", &from_pr)?;
             let to_pr = parse_pr_flag("--to-pr", &to_pr)?;
-            let from_repo = validate_repo_flag("--from-repo", from_repo.as_deref())?;
+            let from_repo =
+                validate_repo_flag("--from-repo", from_repo.as_deref(), from_host.as_deref())?;
             // 元のリポジトリを指していなければ、サーバーは現在の連携先と見る。
             // 同じ PR 番号はその場合だけ「同じ PR」になる（明示した別リポジトリなら通る）
             if from_pr == to_pr && from_repo.is_none() {
@@ -198,7 +200,7 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             severity,
         } => {
             let pr = parse_pr_number(&pr)?;
-            let repo = validate_repo(repo.as_deref())?;
+            let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             let state = validate_csv(
                 state.as_deref(),
                 &FindingState::iter().collect::<Vec<_>>(),
@@ -250,7 +252,7 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             host_url,
         } => {
             let pr = parse_pr_number(&pr)?;
-            let repo = validate_repo(repo.as_deref())?;
+            let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
             let project = context.project(project)?;
             let api = &context.connect().await?;
@@ -372,7 +374,7 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             allow_unlinked,
         } => {
             let pr = parse_pr_number(&pr)?;
-            let repo = validate_repo(repo.as_deref())?;
+            let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
             let project = context.project(project)?;
             let api = &context.connect().await?;
@@ -496,19 +498,21 @@ fn validate_csv<T: Spelled + Copy>(
 /// 連携を差し替えると旧リポジトリのラウンドが既定の視界から外れるので、過去の
 /// 連携先を明示して読めるようにする。空文字は「連携を張る前に溜めたラウンド」を指す
 /// （サーバーが空文字列で控えている）ため、未指定に丸めない。
-fn validate_repo(raw: Option<&str>) -> Result<Option<String>> {
-    validate_repo_flag("--repo", raw)
+///
+/// owner の形は `host` で決まる。`gitlab` なら入れ子の名前空間（`group/sub/name`）を許し、
+/// ほか（未指定を含む）は一段の `owner/name` だけ。
+fn validate_repo(raw: Option<&str>, host: Option<&str>) -> Result<Option<String>> {
+    validate_repo_flag("--repo", raw, host)
 }
 
 /// [`validate_repo`] の本体。メッセージにはどのフラグが誤りかを入れる。
-fn validate_repo_flag(flag: &str, raw: Option<&str>) -> Result<Option<String>> {
+fn validate_repo_flag(flag: &str, raw: Option<&str>, host: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = raw else { return Ok(None) };
     let value = raw.trim();
     if value.is_empty() {
         return Ok(Some(String::new()));
     }
-    let parts: Vec<&str> = value.split('/').collect();
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+    if split_repo(value, OwnerShape::for_host(host)).is_none() {
         return Err(CliError::validation(format!(
             "{flag} must be owner/name, or \"\" for rounds recorded before the integration (got: {raw})"
         )));
@@ -1252,22 +1256,60 @@ mod tests {
 
     #[test]
     fn accepts_owner_name_and_the_empty_repository_but_nothing_else() {
-        assert_eq!(
-            validate_repo(Some("acme/old")).unwrap().as_deref(),
-            Some("acme/old")
-        );
-        // 連携を張る前に溜めたラウンドは空文字で指す。未指定に丸めると到達手段が無くなる
-        assert_eq!(validate_repo(Some("")).unwrap().as_deref(), Some(""));
-        assert_eq!(validate_repo(None).unwrap(), None);
+        // 一段のホスト（未指定・github・forgejo）は今までどおり owner/name だけ
+        for host in [None, Some("github"), Some("forgejo")] {
+            assert_eq!(
+                validate_repo(Some("acme/old"), host).unwrap().as_deref(),
+                Some("acme/old"),
+                "{host:?}"
+            );
+            // 連携を張る前に溜めたラウンドは空文字で指す。未指定に丸めると到達手段が無くなる
+            assert_eq!(validate_repo(Some(""), host).unwrap().as_deref(), Some(""));
+            assert_eq!(validate_repo(None, host).unwrap(), None);
 
-        for value in ["acme", "acme/", "/old", "acme/old/extra"] {
-            let err = validate_repo(Some(value)).unwrap_err();
+            for value in ["acme", "acme/", "/old", "acme/old/extra", "acme//old"] {
+                let err = validate_repo(Some(value), host).unwrap_err();
+                assert!(
+                    err.message.starts_with("--repo must be owner/name"),
+                    "{value} {host:?}"
+                );
+                assert_eq!(err.exit_code, 2, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn gitlab_host_accepts_a_nested_namespace() {
+        let gitlab = Some("gitlab");
+        for value in ["group/app", "group/sub/app", "Group/Sub/App"] {
+            assert_eq!(
+                validate_repo(Some(value), gitlab).unwrap().as_deref(),
+                Some(value)
+            );
+        }
+        for value in [
+            "app",
+            "group/",
+            "/app",
+            "group//app",
+            "group/../app",
+            "group/s b/app",
+        ] {
+            let err = validate_repo(Some(value), gitlab).unwrap_err();
             assert!(
                 err.message.starts_with("--repo must be owner/name"),
                 "{value}"
             );
-            assert_eq!(err.exit_code, 2, "{value}");
         }
+        // --from-repo は --from-host で形が決まる
+        assert_eq!(
+            validate_repo_flag("--from-repo", Some("group/sub/app"), gitlab)
+                .unwrap()
+                .as_deref(),
+            Some("group/sub/app")
+        );
+        let err = validate_repo_flag("--from-repo", Some("group/sub/app"), None).unwrap_err();
+        assert!(err.message.starts_with("--from-repo must be owner/name"));
     }
 
     fn summary(

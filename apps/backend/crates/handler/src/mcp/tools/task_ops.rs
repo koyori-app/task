@@ -317,7 +317,7 @@ mod tests {
 
     /// CLI の試験（`crates/cli/src/commands/tasks.rs` の `linked_pull_request`）と同じ形の PR
     fn linked_pull_request(id: u128, repo: &str, number: i32) -> Value {
-        let (owner, name) = repo.split_once('/').unwrap();
+        let (owner, name) = repo.rsplit_once('/').unwrap();
         json!({
             "id": uuid::Uuid::from_u128(id).to_string(),
             "host": "github",
@@ -330,7 +330,7 @@ mod tests {
 
     fn forge_with(repository: Option<&str>, pull_requests: Vec<Value>) -> Value {
         let repository = repository.map(|repo| {
-            let (owner, name) = repo.split_once('/').unwrap();
+            let (owner, name) = repo.rsplit_once('/').unwrap();
             json!({
                 "host": "github",
                 "host_url": "https://github.com",
