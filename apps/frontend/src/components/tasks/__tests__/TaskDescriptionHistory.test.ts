@@ -84,9 +84,12 @@ function mountHistory(open = true) {
 }
 
 async function loaded(wrapper: ReturnType<typeof mountHistory>) {
-  await vi.waitFor(() => {
-    if (!wrapper.find('[data-revision]').exists()) throw new Error('history not loaded');
-  });
+  // 履歴の表示は遅延読み込み（defineAsyncComponent）。読み込みの初回は 1 秒を越えうる
+  // （pre-commit の hook の中では vi.waitFor の既定の 1 秒に収まらなかった）ので、時間で待たず、
+  // 同じ module の読み込みが済むのを待ってから、偽の fetch の応答と描画を流す
+  await import('@/components/documents/DocumentHistory.vue');
+  await flushPromises();
+  expect(wrapper.find('[data-revision]').exists()).toBe(true);
 }
 
 const confirmDialog = (wrapper: ReturnType<typeof mountHistory>) =>

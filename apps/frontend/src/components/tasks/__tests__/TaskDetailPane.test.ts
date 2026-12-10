@@ -85,6 +85,7 @@ import TaskDetailPane from '../TaskDetailPane.vue';
 import TaskDescriptionHistory from '../TaskDescriptionHistory.vue';
 import TaskBlockingPanel from '../TaskBlockingPanel.vue';
 import TaskSubtaskPanel from '../TaskSubtaskPanel.vue';
+import { failEndpoints } from '@/test-setup/failing-endpoints';
 
 enableAutoUnmount(afterEach);
 
@@ -94,6 +95,8 @@ const RENDER_DESCRIPTION_PATH = '/internal/render-description';
 beforeEach(() => {
   // コメント欄が auth store（下書きの持ち主）を読む
   setActivePinia(createPinia());
+  // ログイン中の利用者の取得は通信の失敗で答え、未ログインに倒す。通信を見る試験は自分の fetch に差し替える
+  failEndpoints('/api/v1/auth/me');
 });
 
 afterEach(() => {
@@ -395,10 +398,12 @@ describe('TaskDetailPane', () => {
       const history = wrapper.getComponent(TaskDescriptionHistory);
       expect(history.props('open')).toBe(true);
       expect(history.props('taskId')).toBe('ENG-42');
-      // 履歴の表示は遅延読み込み。読み込みの途中で外すと後片付けで通信が切れる
-      await vi.waitFor(() => {
-        if (!wrapper.find('#document-history').exists()) throw new Error('history not loaded');
-      });
+      // 履歴の表示は遅延読み込み（defineAsyncComponent）。読み込みの途中で外すと後片付けで通信が切れる。
+      // 読み込みの初回は 1 秒を越えうる（負荷の下では vi.waitFor の既定の 1 秒に収まらなかった）ので、
+      // 時間で待たず、同じ module の読み込みが済むのを待ってから描画を流す
+      await import('@/components/documents/DocumentHistory.vue');
+      await flushPromises();
+      expect(wrapper.find('#document-history').exists()).toBe(true);
       return { wrapper, history };
     }
 

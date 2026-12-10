@@ -12,6 +12,7 @@ import { resetCommentDrafts } from '@/composables/useCommentDrafts';
 import { stubRenderServer } from '@/composables/__tests__/render-server-stub';
 import { resetRenderedComments } from '@/composables/useRenderedComment';
 import { openMentionPickerSpy } from './comment-editor-stub';
+import { failEndpoints } from '@/test-setup/failing-endpoints';
 import type { CommentThread } from '@/composables/useTaskComments';
 import type { ActivityItem } from '@/lib/task-activity';
 
@@ -34,7 +35,11 @@ beforeEach(() => {
   pinia = createPinia();
   setActivePinia(pinia);
   signInAs('user-1');
+  // 描画の口（POST /internal/render-description）は通信の失敗で答え、素の本文に倒す。
+  // 描画の結果を見る試験は stubRenderServer で差し替える
+  failEndpoints('/internal/render-description');
 });
+afterEach(() => vi.unstubAllGlobals());
 
 function signInAs(id: string) {
   useAuthStore().setUser({
