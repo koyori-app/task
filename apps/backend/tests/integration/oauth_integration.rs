@@ -825,3 +825,111 @@ async fn connections_backfill_provider_login_from_stored_token() {
 
     app.cleanup_user(user_id).await;
 }
+
+/// 接続の行を新しい利用者に直に入れる。
+async fn insert_connection(
+    app: &TestApp,
+    provider: &str,
+    instance_url: Option<&str>,
+    login: Option<&str>,
+) -> Result<oauth_connections::Model, sea_orm::DbErr> {
+    let now = chrono::Utc::now();
+    oauth_connections::ActiveModel {
+        id: Set(uuid::Uuid::new_v4()),
+        user_id: Set(app.insert_user_default().await.id),
+        provider: Set(provider.into()),
+        provider_user_id: Set(uuid::Uuid::new_v4().to_string()),
+        instance_url: Set(instance_url.map(str::to_string)),
+        provider_login: Set(login.map(str::to_string)),
+        created_at: Set(now.into()),
+        updated_at: Set(now.into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+}
+
+/// 同じプロバイダー・インスタンスの同じログイン名は、DB が 1 件に保つ
+/// （`idx_oauth_connections_provider_login`）。
+#[tokio::test]
+async fn provider_login_is_unique_per_instance() {
+    let app = TestApp::new().await;
+    let unique = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let login = Some(format!("uniq-{unique}"));
+    let login = login.as_deref();
+    let a = Some(format!("https://a-{unique}.example"));
+    let b = Some(format!("https://b-{unique}.example"));
+    let refused = |result: Result<oauth_connections::Model, sea_orm::DbErr>| {
+        let err = result.expect_err("duplicated login");
+        assert!(service::db::is_postgres_unique_violation(&err), "{err}");
+    };
+
+    // instance_url が NULL どうしも重複として拒む
+    insert_connection(&app, "github", None, login)
+        .await
+        .expect("first holder");
+    refused(insert_connection(&app, "github", None, login).await);
+    insert_connection(&app, "forgejo", a.as_deref(), login)
+        .await
+        .expect("other provider");
+    refused(insert_connection(&app, "forgejo", a.as_deref(), login).await);
+
+    // 対照: 別のインスタンスの同名と、名前の無い接続は入る
+    insert_connection(&app, "forgejo", b.as_deref(), login)
+        .await
+        .expect("other instance");
+    for _ in 0..2 {
+        insert_connection(&app, "github", None, None)
+            .await
+            .expect("no login");
+    }
+}
+
+/// 同じ名前を同時に補完しても、どの要求も失敗せず、名前を持つ接続はちょうど 1 件になる。
+#[tokio::test]
+async fn concurrent_backfill_leaves_one_holder() {
+    let mut app = TestApp::new().await;
+    let unique = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let login = format!("race_{unique}");
+
+    // モックは全員に同じ username を返す。8 人をログインさせてセッションを控える
+    let mut users = Vec::new();
+    let mut sessions = Vec::new();
+    for n in 0..8 {
+        app.set_mock_user(MockGitLabUser {
+            id: (uuid::Uuid::new_v4().as_u128() % 1_000_000_000 + 4_000_000_000) as i64,
+            username: login.clone(),
+            email: Some(format!("race-{unique}-{n}@example.com")),
+        });
+        users.push(login_via_oauth(&mut app).await);
+        sessions.push(app.session_client());
+    }
+    oauth_connections::Entity::update_many()
+        .col_expr(
+            oauth_connections::Column::ProviderLogin,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .filter(oauth_connections::Column::UserId.is_in(users.clone()))
+        .exec(&app.state.db)
+        .await
+        .expect("clear provider login");
+
+    let url = format!("{}/v1/auth/oauth/connections", app.base_url());
+    let responses =
+        futures::future::join_all(sessions.iter().map(|client| client.get(&url).send())).await;
+    for response in responses {
+        assert_eq!(response.expect("connections").status(), StatusCode::OK);
+    }
+
+    let holders = oauth_connections::Entity::find()
+        .filter(oauth_connections::Column::ProviderLogin.eq(login))
+        .all(&app.state.db)
+        .await
+        .expect("holders");
+    assert_eq!(holders.len(), 1);
+    assert!(users.contains(&holders[0].user_id));
+
+    for user_id in users {
+        app.cleanup_user(user_id).await;
+    }
+}

@@ -20,7 +20,8 @@ const GITLAB_COM_URL: &str = "https://gitlab.com";
 
 /// ホスト上のログイン名（小文字）を控えた接続がちょうど 1 件のときだけ、その利用者を返す。
 ///
-/// ログイン名の一意性は保存側の付け替えで保っているので、競合で 2 件あっても決め打ちしない。
+/// 同じ `instance_url` の同じ名前は索引（`idx_oauth_connections_provider_login`）が 1 件に保つ。
+/// self-hosted の GitLab は `instance_url` の綴りが違う行が残りうるので、2 件あれば決め打ちしない。
 pub async fn user_id_for_login<C: ConnectionTrait>(
     db: &C,
     host: &str,
