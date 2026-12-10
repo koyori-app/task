@@ -82,7 +82,9 @@ impl MigrationTrait for Migration {
 
         manager
             .get_connection()
-            .execute_unprepared("CREATE INDEX idx_review_findings_review ON review_findings(review_id)")
+            .execute_unprepared(
+                "CREATE INDEX idx_review_findings_review ON review_findings(review_id)",
+            )
             .await?;
 
         // 遷移履歴。from_state が NULL の行は起票（登録）を表す。
@@ -114,11 +116,7 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        for table in [
-            "review_finding_transitions",
-            "review_findings",
-            "reviews",
-        ] {
+        for table in ["review_finding_transitions", "review_findings", "reviews"] {
             manager
                 .get_connection()
                 .execute_unprepared(&format!("DROP TABLE IF EXISTS {table} CASCADE"))

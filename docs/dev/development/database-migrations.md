@@ -35,9 +35,9 @@ cargo run -- down
 cargo run -- status
 ```
 
-Docker Compose では `migration` サービスが `/app/run-migration.sh` を実行し、`up` と[起動時の schema sync と UNIQUE インデックス](#起動時の-schema-sync-と-unique-インデックス)の節のインデックス削除を行う。
+Docker Compose では `migration` サービスが `/app/run-migration.sh` を実行し、`up` だけを行う。
 
-表を改名する migration（`m20261207005000_forge_integrations` は `github_integrations` を `forge_integrations` に改名する）を含む版では、backend を起動する前に必ず `up` を流す。先に起動すると、起動時の schema sync が空の新しい表を作り、旧い表の行が見えなくなる。その後の `up` も新しい表が既にあるので失敗する。Compose の順序（`migration` が成功してから backend）なら手で何もしなくてよい。
+表を改名する migration（`m20261207005000_forge_integrations` は `github_integrations` を `forge_integrations` に改名する）を含む版でも、backend を起動する前に `up` を流す。backend はスキーマを作らないので、`up` の前に起動すると新しい表が無く、その表を読むクエリが失敗する。Compose の順序（`migration` が成功してから backend）なら手で何もしなくてよい。
 
 > [!WARNING]
 > `fresh` は全テーブルを DROP し、`refresh` と `reset` は全マイグレーションをロールバックする。どれもデータを失う操作なので、本番や共有の DB には流さず、捨ててよい DB に向けて実行する。
@@ -114,19 +114,13 @@ varchar の enum 列や JSON のドメイン型列を新しく追加したら、
 
 これとは別に、`m20261020000000_tasks_title_trgm` は `USE_PG_BIGM` に関係なく `pg_trgm` と `idx_tasks_title_trgm` を作成する。DB の `lc_ctype` が `C` だと日本語の trigram が作られないので、このマイグレーションはエラーで止まる。UTF-8 のロケールで作った DB を使う。
 
-## 起動時の schema sync と UNIQUE インデックス
+## スキーマの正
 
-backend は起動時に SeaORM の schema sync（`get_schema_registry("entity::*").sync`）を無条件に実行する。sync は、エンティティの `unique` / `unique_key` と列の組が一致しない UNIQUE インデックスを `DROP CONSTRAINT` で消そうとする。実体がインデックスだと Postgres が `42704` を返し、backend は起動しない。
+スキーマを決めるのはマイグレーションだけで、backend は起動時にスキーマを触らない。以前は起動時に SeaORM の schema sync を実行していたが、TASK-697 で止めた。
 
-この衝突を避けるため、マイグレーション適用後、sync の前に次の二つのインデックスを削除する。
+- エンティティとマイグレーションは手で揃える。エンティティの表や列を変えたら、同じ変更でマイグレーションも変える。UNIQUE・CHECK・FK・既定値もマイグレーションが正で、エンティティの `unique` / `unique_key` は DB を変えない。
+- 統合テストのハーネスと e2e（`e2e/scripts/start-backend.sh`）は、マイグレーションで DB を作る。食い違いは、その表を読むテストの失敗として出る。
+- `idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は DB に残る。「プロジェクトで有効なスプリントは一つ」という規則は、スプリント開始のハンドラーがプロジェクトの行をロックして守り、DB もこのインデックスで守る。
+- 部分 UNIQUE インデックス（`CREATE UNIQUE INDEX ... WHERE`）をマイグレーションに足してよい。
+- 「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `get_or_create_personal_project` のアドバイザリロックで、`oauth_connections.provider_login` の一意性はアプリ側で守っている。どちらも DB の UNIQUE は無い。
 
-- `labels_project_name_unique`
-- `idx_sprints_active_per_project`
-
-削除は `apps/backend/docker/run-migration.sh` と `e2e/scripts/start-backend.sh` で行う。統合テストのハーネスは `idx_sprints_active_per_project` だけを削除する。
-
-`idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は、エンティティに対応する `unique_key` が無いので sync でも作られない。したがって Compose で動かす環境にこの部分 UNIQUE インデックスは残らず、「プロジェクトで有効なスプリントは一つ」という規則はスプリント開始のハンドラーがプロジェクトの行をロックして守っている。
-
-エンティティの 1 列に付けられる `unique_key` は 1 つだけなので、同じ列を含む複合 UNIQUE を二つは表せない。複合の列の一部にだけ `unique_key` を付けると、sync はその列だけの狭い UNIQUE を作る。`projects` はエンティティで `(tenant_id, key)`（`projects_key_tenant_unique`）を表し、「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `get_or_create_personal_project` のアドバイザリロックで守っている。
-
-これらの理由から、部分 UNIQUE インデックス（`CREATE UNIQUE INDEX ... WHERE`）をマイグレーションに足さない。NULL を除外したいだけなら列の UNIQUE 制約で足りる（NULL 同士は重複扱いされない）ので、エンティティにも `#[sea_orm(unique)]` を付けて揃える。

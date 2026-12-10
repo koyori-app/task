@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# マイグレーション適用 → SeaORM の schema sync が構造上ドロップできない UNIQUE INDEX を先に落とす。
+# マイグレーションを適用する。backend はスキーマを作らないので、起動の前にこれを流す。
 # e2e/scripts/start-backend.sh と違い `up`（冪等・データ保持）を使う。
 # `fresh` は全テーブル DROP のため、compose の depends_on 経由で再実行されるたびに
 # 開発データが全消去される。apalis-postgres 1.0.0-rc.8 以前では、適用記録（public._sqlx_migrations）も飛んで
@@ -9,8 +9,3 @@
 set -euo pipefail
 
 /app/migration up
-
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL'
-DROP INDEX IF EXISTS labels_project_name_unique;
-DROP INDEX IF EXISTS idx_sprints_active_per_project;
-SQL
