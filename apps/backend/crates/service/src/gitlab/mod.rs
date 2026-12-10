@@ -8,5 +8,7 @@ pub mod client;
 pub mod commits;
 pub mod install_state;
 pub mod projects;
+pub mod quick_actions;
+pub mod sync;
 pub mod webhook;
 pub mod webhook_events;

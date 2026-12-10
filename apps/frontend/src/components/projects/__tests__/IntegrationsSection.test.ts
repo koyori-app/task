@@ -88,6 +88,8 @@ type GitlabMock = {
   connectError?: { status: number; message: string };
   /** DELETE /gitlab/integration が返す `webhook_removed`（省略時は true） */
   webhookRemoved?: boolean;
+  /** POST /gitlab/import の状態コード（省略時は 202） */
+  importStatus?: number;
 };
 
 const AUTHORIZE_URL = 'https://github.com/login/oauth/authorize?client_id=Iv1.test&state=abc';
@@ -273,6 +275,12 @@ function stubFetch(state: MockState) {
         return jsonResponse({ message: gitlab.connectError.message }, gitlab.connectError.status);
       gitlab.connected = true;
       return new Response(null, { status: 204 });
+    }
+    if (gitlab && method === 'POST' && pathname.endsWith('/gitlab/import')) {
+      const status = gitlab.importStatus ?? 202;
+      return status === 202
+        ? new Response(null, { status })
+        : jsonResponse({ message: 'error' }, status);
     }
     if (gitlab && method === 'DELETE' && pathname.endsWith('/gitlab/integration')) {
       gitlab.connected = false;
@@ -2020,8 +2028,7 @@ describe('GitLab の連携カード', () => {
     const [connect] = requestsTo(fetchMock, '/gitlab/connect');
     expect(await connect!.json()).toEqual({ select_token: 'gl-token', project_id: 42 });
     expect(document.body.textContent).toContain(`${GITLAB_URL}/group/sub/app を連携中`);
-    // Issue の取り込みは GitLab ではまだ無い
-    expect(gitlabButton('Issue を取り込む')).toBeUndefined();
+    expect(gitlabButton('Issue を取り込む')).toBeTruthy();
   });
 
   it.each([
@@ -2103,6 +2110,41 @@ describe('GitLab の連携カード', () => {
     mountSection();
     await flushPromises();
     expect(gitlabButton('連携する')!.disabled).toBe(true);
+  });
+
+  it('「Issue を取り込む」で POST /gitlab/import を呼び、開始を伝えてしばらく塞ぐ', async () => {
+    const fetchMock = stubFetch({ connected: false, gitlab: { connected: true } });
+    mountSection();
+    await flushPromises();
+
+    gitlabButton('Issue を取り込む')!.click();
+    await flushPromises();
+
+    expect(requestsTo(fetchMock, '/gitlab/import').map((r) => r.method)).toEqual(['POST']);
+    expect(document.body.textContent).toContain('Issue の取り込みを開始しました');
+    expect(gitlabButton('取り込み中…')!.disabled).toBe(true);
+  });
+
+  it.each([
+    [409, 'Issue の取り込みは既に実行中です'],
+    [500, 'Issue の取り込みを開始できませんでした'],
+  ])('取り込みの開始が %s なら理由を出して押し直せる', async (importStatus, text) => {
+    stubFetch({ connected: false, gitlab: { connected: true, importStatus } });
+    mountSection();
+    await flushPromises();
+
+    gitlabButton('Issue を取り込む')!.click();
+    await flushPromises();
+
+    expect(document.body.textContent).toContain(text);
+    expect(gitlabButton('Issue を取り込む')!.disabled).toBe(false);
+  });
+
+  it('連携を変えられない人は「Issue を取り込む」を押せない', async () => {
+    stubFetch({ connected: false, gitlab: { connected: true, canManage: false } });
+    mountSection();
+    await flushPromises();
+    expect(gitlabButton('Issue を取り込む')!.disabled).toBe(true);
   });
 
   it('解除のダイアログで Webhook を消す旨を伝え、解除する', async () => {
