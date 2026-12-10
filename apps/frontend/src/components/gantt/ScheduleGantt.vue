@@ -2,8 +2,16 @@
 import { LazyTaskDetailOverlay as TaskDetailOverlay } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { ChevronDown, ChevronLeft, ChevronRight, Loader2 } from '@lucide/vue';
-import { computed, onErrorCaptured, ref, shallowRef, useTemplateRef, watch } from 'vue';
-import { keepPreviousData, useInfiniteQuery, useQuery } from '@tanstack/vue-query';
+import {
+  computed,
+  onBeforeUnmount,
+  onErrorCaptured,
+  ref,
+  shallowRef,
+  useTemplateRef,
+  watch,
+} from 'vue';
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/vue-query';
 import { useElementSize, useMediaQuery, useWindowSize } from '@vueuse/core';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
@@ -58,6 +66,7 @@ import {
   UNSCHEDULED_PATH,
 } from '@/lib/gantt/unscheduled';
 import { applyGanttUrlState, parseGanttUrlState } from '@/lib/gantt/url-state';
+import { runWhenIdle } from '@/lib/run-when-idle';
 import {
   chartBackend,
   fitDayWidth,
@@ -265,26 +274,67 @@ const unscheduledCountQuery = useQuery({
 /** 一覧を押した（読み始めた）か。一枚目が届いてから開く */
 const unscheduledWanted = ref(false);
 const unscheduledOpen = ref(false);
-const unscheduledListQuery = useInfiniteQuery({
-  queryKey: computed(
-    () =>
-      [
-        'get',
-        UNSCHEDULED_PATH,
-        {
-          params: {
-            path: { tenant_id: tenantId.value! },
-            query: { limit: UNSCHEDULED_PAGE_LIMIT, ...unscheduledFilter.value },
-          },
+/** 先読みした一ページ目を、開く時に取り直さずに使う間（タスクの更新で invalidate されれば取り直す） */
+const UNSCHEDULED_LIST_STALE_MS = 60_000;
+// 一覧の key に絞り（プロジェクトと担当者）を入れる。絞りを替えると別の key になるので、前の絞りで
+// 読んだ一覧（先読みの分も）が今の絞りの一覧として出ることは無い
+const unscheduledListKey = computed(
+  () =>
+    [
+      'get',
+      UNSCHEDULED_PATH,
+      {
+        params: {
+          path: { tenant_id: tenantId.value! },
+          query: { limit: UNSCHEDULED_PAGE_LIMIT, ...unscheduledFilter.value },
         },
-      ] as const,
-  ),
+      },
+    ] as const,
+);
+/** 一覧のページの辿り方と鮮度。開いた一覧と先読みが同じものを使う（取り方は fetchUnscheduledPage） */
+const unscheduledListPaging = {
+  initialPageParam: undefined as string | undefined,
+  getNextPageParam: (last: components['schemas']['UnscheduledResponse']) =>
+    last.next_cursor ?? undefined,
+  staleTime: UNSCHEDULED_LIST_STALE_MS,
+};
+const unscheduledListQuery = useInfiniteQuery({
+  queryKey: unscheduledListKey,
   queryFn: ({ queryKey, pageParam, signal }) =>
     fetchUnscheduledPage(queryKey[2].params.path, queryKey[2].params.query, pageParam, signal),
-  initialPageParam: undefined as string | undefined,
-  getNextPageParam: (last) => last.next_cursor ?? undefined,
+  ...unscheduledListPaging,
   enabled: computed(() => unscheduledWanted.value && unscheduledEnabled.value),
 });
+// 表示が落ち着いた後（今の絞りの件数が届いた後の idle）に、一覧の一ページ目だけを先に読んでおく。
+// 押した時に一ページ目を待たずに開けるようにする。絞りを替えたら、前の予約を取り消し、新しい絞りの
+// 件数が届いた後に新しい key で読み直す（件数が 0 なら読まない）
+const queryClient = useQueryClient();
+let cancelUnscheduledPrefetch: (() => void) | undefined;
+watch(
+  () =>
+    [
+      unscheduledEnabled.value &&
+        unscheduledCountQuery.isSuccess.value &&
+        !unscheduledCountQuery.isPlaceholderData.value &&
+        (unscheduledCountQuery.data.value ?? 0) > 0,
+      unscheduledListKey.value,
+    ] as const,
+  ([ready, key]) => {
+    cancelUnscheduledPrefetch?.();
+    cancelUnscheduledPrefetch = undefined;
+    if (!ready) return;
+    cancelUnscheduledPrefetch = runWhenIdle(() => {
+      void queryClient.prefetchInfiniteQuery({
+        queryKey: key,
+        queryFn: ({ pageParam, signal }) =>
+          fetchUnscheduledPage(key[2].params.path, key[2].params.query, pageParam, signal),
+        ...unscheduledListPaging,
+      });
+    });
+  },
+  { immediate: true },
+);
+onBeforeUnmount(() => cancelUnscheduledPrefetch?.());
 // 押してから一枚目が届くまでは開かない（空の一覧を見せる間を作らず、今の画面のまま待つ）。
 // 読めなかった時も開く（押しても何も起きないようにはしない）
 watch(

@@ -138,6 +138,24 @@ function serverMatches(task: { assignees: Assignee[] }, q: Query) {
   return task.assignees.some((a) => userIds.includes(a.user_id));
 }
 
+/** idle を手で進める代役。runIdle で、それまでに予約された分を走らせる */
+let idle: (() => void)[] = [];
+beforeEach(() => {
+  idle = [];
+  vi.stubGlobal('requestIdleCallback', (cb: () => void) => idle.push(cb));
+  vi.stubGlobal('cancelIdleCallback', (id: number) => {
+    idle[id - 1] = () => {};
+  });
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+function runIdle() {
+  const pending = idle;
+  idle = [];
+  pending.forEach((cb) => cb());
+}
+
 function mountUnscheduled() {
   const gates = { firstPage: null as null | Promise<void>, count: null as null | Promise<void> };
   GET.mockImplementation(async (path: string, { params }: { params: { query: Query } }) => {
@@ -180,8 +198,15 @@ async function settle() {
   for (let i = 0; i < 20; i++) await flushPromises();
 }
 
+const firstPages = (userIds?: string[]) =>
+  calls('/schedule/unscheduled').filter(
+    ([, { params }]) =>
+      params.query.cursor === undefined &&
+      JSON.stringify(params.query.user_id) === JSON.stringify(userIds),
+  );
+
 describe('ガントの期間なし（件数と一覧）', () => {
-  it('はじめは件数の口だけを一度引き、一覧は押した時にページ単位で最後の 1 件まで読む', async () => {
+  it('はじめは件数の口だけを一度引き、idle の前に押すと一ページ目が届くまで開かず、最後の 1 件まで読む', async () => {
     const { wrapper, gates } = mountUnscheduled();
     await settle();
     expect(calls('/schedule/unscheduled/count')).toHaveLength(1);
@@ -245,5 +270,78 @@ describe('ガントの期間なし（件数と一覧）', () => {
     release();
     await settle();
     expect(label().text()).toBe('期間なし 333 件');
+  });
+
+  it('idle で一ページ目だけを先に読み、その後に押すと一ページ目を取り直さずにすぐ開く', async () => {
+    const { wrapper, gates } = mountUnscheduled();
+    await settle();
+    // idle が来るまでは一覧を読まない
+    expect(calls('/schedule/unscheduled')).toHaveLength(0);
+    expect(idle.length).toBeGreaterThan(0);
+
+    runIdle();
+    await settle();
+    // 一ページ目だけ（残りのページは開くまで読まない）
+    expect(calls('/schedule/unscheduled').map(([, { params }]) => params.query.cursor)).toEqual([
+      undefined,
+    ]);
+
+    // 一ページ目の要求が届かぬ形にしても、先読みの分で開く
+    gates.firstPage = new Promise(() => {});
+    await wrapper.get('[data-testid="gantt-unscheduled"]').trigger('click');
+    await settle();
+    expect(drawerOpen(wrapper)).toBe(true);
+    expect(firstPages()).toHaveLength(1);
+    // 開いた後に残りのページを読み、最後の 1 件まで出る
+    expect(wrapper.findAll('[data-testid="gantt-unscheduled-list"] button')).toHaveLength(1001);
+  });
+
+  it('担当者の絞りを替えたら、古い先読みの一覧を見せず、新しい絞りで読み直す', async () => {
+    const { wrapper, gates } = mountUnscheduled();
+    await settle();
+    runIdle();
+    await settle();
+    expect(firstPages()).toHaveLength(1);
+
+    // 絞りを替えた直後（新しい絞りの先読みの前）に押しても、前の絞りの一覧では開かない
+    page.ctx.urlParsed.searchAll = { member: ['u-c'] };
+    await settle();
+    let release!: () => void;
+    gates.firstPage = new Promise((resolve) => (release = resolve));
+    await wrapper.get('[data-testid="gantt-unscheduled"]').trigger('click');
+    await settle();
+    expect(drawerOpen(wrapper)).toBe(false);
+    expect(firstPages(['u-c'])).toHaveLength(1);
+    release();
+    await settle();
+    expect(drawerOpen(wrapper)).toBe(true);
+    const shown = wrapper.findAll('[data-testid="gantt-unscheduled-list"] button');
+    expect(shown).toHaveLength(333);
+    const assignedToC = new Set(
+      UNSCHEDULED_1001.filter((t) => t.assignees.some((a) => a.user_id === 'u-c')).map(
+        (t) => t.seq_key,
+      ),
+    );
+    for (const item of shown) {
+      expect(assignedToC.has(item.text().match(/ENG-\d+/)![0])).toBe(true);
+    }
+  });
+
+  it('担当者の絞りを替えると、新しい絞りの件数が届いた後の idle で、その絞りの一ページ目を読み直す', async () => {
+    const { wrapper } = mountUnscheduled();
+    await settle();
+    runIdle();
+    await settle();
+    page.ctx.urlParsed.searchAll = { member: ['u-c'] };
+    await settle();
+    expect(firstPages(['u-c'])).toHaveLength(0);
+    runIdle();
+    await settle();
+    expect(firstPages(['u-c'])).toHaveLength(1);
+    await wrapper.get('[data-testid="gantt-unscheduled"]').trigger('click');
+    await settle();
+    expect(drawerOpen(wrapper)).toBe(true);
+    // 先読みの分を使い、一ページ目は取り直さない
+    expect(firstPages(['u-c'])).toHaveLength(1);
   });
 });

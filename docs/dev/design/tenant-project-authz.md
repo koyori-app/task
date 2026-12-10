@@ -52,7 +52,11 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 ### ゲスト（project-only guest）の定め
 
 - ゲストが入れるのは `project_members` に明示指定されたプロジェクトだけである。「テナントのメンバーを継承する」規則はテナントメンバー限りで、ゲストには開かない
-- テナント全体のエンドポイントのうち、プロジェクト一覧（`GET /v1/tenants/{id}/projects`）と My Tasks（`GET /v1/tenants/{id}/users/me/tasks`）だけは、ゲストには自分が明示 member の project の分に絞って返す。公開 project は含めない。判定は `AuthUser::ensure_tenant_access_or_guest_scope` と `access::explicit_member_project_ids` に集約し、ハンドラーには散らさない
+- テナント全体のエンドポイントのうち次のものは、ゲストには自分が明示 member の project の分に絞って返す。公開 project は含めない。判定は `AuthUser::ensure_tenant_access_or_guest_scope` と `access::explicit_member_project_ids` に集約し、ハンドラーには散らさない
+  - プロジェクト一覧（`GET /v1/tenants/{id}/projects`）
+  - My Tasks（`GET /v1/tenants/{id}/users/me/tasks`）とホーム（`GET /v1/tenants/{id}/users/me/dashboard`）
+  - 予定（`GET /v1/tenants/{id}/schedule`）と、その関係（`GET .../schedule/relations`）
+  - 期間なしのタスクの一覧と件数（`GET .../schedule/unscheduled` と `GET .../schedule/unscheduled/count`）
 - その他のテナント全体のエンドポイント（テナント取得・メンバー一覧・Drive・テナント設定など）は 403 である。frontend は 403 を空表示・案内文で穏当に受ける（下の表）
 - テナント一覧（`GET /v1/tenants`）にはゲストとして関わるテナントが `membership: "Guest"` を付けて出る（[テナント一覧の membership](#テナント一覧の-membership)）
 - ゲストは 2 つの経路で生まれる。1 つはテナントに居ない利用者をプロジェクトへ直接招く経路（`project_members::add_member`。GitHub の outside collaborator に相当）である。もう 1 つはテナントメンバーへ明示 ACE を置いた後にテナントから外す経路で、残った `project_members` の行がゲストの指定になる。`list_explicit_projects` がその行を挙げる
@@ -190,7 +194,7 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 
 ### 入口は 1 つ
 
-ハンドラーは `AuthUser::ensure_tenant_access` だけを呼ぶ。これがセッション・PAT の双方を `has_tenant_access`（`extractors.rs`）に合流させる。例外はテナント一覧系の 2 エンドポイント（プロジェクト一覧・My Tasks）で、こちらは `ensure_tenant_access_or_guest_scope` を呼ぶ。通常判定に加えてゲストを通し、絞り込み用の project id 集合を返す。呼び方は次のとおりである。
+ハンドラーは `AuthUser::ensure_tenant_access` だけを呼ぶ。これがセッション・PAT の双方を `has_tenant_access`（`extractors.rs`）に合流させる。例外は上の「ゲスト（project-only guest）の定め」に挙げたテナント全体のエンドポイント（プロジェクト一覧・My Tasks・ホーム・予定と関係・期間なしの一覧と件数）で、こちらは `ensure_tenant_access_or_guest_scope` を呼ぶ。通常判定に加えてゲストを通し、絞り込み用の project id 集合を返す。呼び方は次のとおりである。
 
 ```rust
 auth.require_scope(Scope::ReadTask)?;
