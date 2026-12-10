@@ -858,7 +858,9 @@ async fn upsert_integration(
         // 1 プロジェクトに連携は 1 つなので、Forgejo と連携中なら行に触らずに断る。
         let existing = match integration::lock_for_project(&txn, project_id).await? {
             Some(Integration::Github(row)) => Some(row),
-            Some(Integration::Forgejo(_)) => return Err(integration_already_connected()),
+            Some(Integration::Forgejo(_) | Integration::Gitlab(_)) => {
+                return Err(integration_already_connected());
+            }
             None => None,
         };
         if let Some(current) = existing.as_ref().map(|m| m.installation_id)

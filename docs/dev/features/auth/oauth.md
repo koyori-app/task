@@ -42,6 +42,10 @@ sidebar:
 | `OAUTH_FORGEJO_INSTANCE_URLS` | 受け付ける Forgejo の instance のカンマ区切り。サブパスに置いた instance（`https://example.org/git`）も書ける。空・未設定なら `forgejo` は無効になる |
 | `OAUTH_FORGEJO_CLIENT_ID` / `OAUTH_FORGEJO_CLIENT_SECRET` | 一覧の全ての Forgejo の instance に使う既定の資格情報 |
 | `OAUTH_FORGEJO_INSTANCE_CREDENTIALS` | Forgejo の instance ごとの資格情報（任意）。形は `OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS` と同じである |
+| `GITLAB_INSTANCE_URLS` | GitLab 連携（project との連携。ログインとは別の設定）を許す instance のカンマ区切り。https だけで、http の URL は起動時に断る。gitlab.com も一覧に書く。空・未設定なら GitLab 連携は無効 |
+| `GITLAB_CLIENT_ID` / `GITLAB_CLIENT_SECRET` | GitLab 連携で使う OAuth app の既定の資格情報（一覧の全ての instance に使う） |
+| `GITLAB_BOT_TOKEN` | GitLab 連携の同期・要約に使う bot のアクセストークンの既定 |
+| `GITLAB_INSTANCE_CREDENTIALS` / `GITLAB_INSTANCE_BOT_TOKENS` | instance ごとの OAuth app と bot の token（任意）。鍵は一覧と同じ URL の JSON の object。資格情報か token の無い instance や、一覧に無い instance の分は設定の誤りとして起動を止める |
 | `OAUTH_GOOGLE_CLIENT_ID` / `OAUTH_GOOGLE_CLIENT_SECRET` | Google の資格情報 |
 | `OAUTH_OIDC_ISSUER_URL` | 汎用 OIDC の issuer。例は `https://accounts.example.com` |
 | `OAUTH_OIDC_CLIENT_ID` / `OAUTH_OIDC_CLIENT_SECRET` | 汎用 OIDC の資格情報 |

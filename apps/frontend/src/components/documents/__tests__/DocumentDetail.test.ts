@@ -191,10 +191,12 @@ function setCollab(patch: Partial<CollabSnapshot> = {}) {
 
 async function synced(patch: Partial<CollabSnapshot> = {}) {
   setCollab({ status: 'synced', ...patch });
-  // エディタは非同期のコンポーネント
-  await vi.waitFor(() => {
-    if (!document.querySelector('[data-document-editor]')) throw new Error('editor not mounted');
-  });
+  // エディタは非同期のコンポーネント（defineAsyncComponent）。読み込みの初回は 1 秒を越えうる
+  // （負荷の下では vi.waitFor の既定の 1 秒に収まらなかった）ので、時間で待たず、同じ module の
+  // 読み込みが済むのを待ってから描画を流す。エディタは mount で作られ、本文の要素を出す
+  await import('../DocumentEditor.vue');
+  await flushPromises();
+  expect(document.querySelector('[data-document-editor]')).not.toBeNull();
 }
 
 const editorOf = (wrapper: ReturnType<typeof mountDetail>) =>
@@ -549,9 +551,11 @@ describe('DocumentDetail 変更履歴', () => {
     await synced();
     const history = wrapper.findAll('button').find((button) => button.text() === '履歴')!;
     await history.trigger('click');
-    await vi.waitFor(() => {
-      if (!wrapper.find('[data-revision]').exists()) throw new Error('history not loaded');
-    });
+    // 履歴の表示は遅延読み込み（defineAsyncComponent）。読み込みの初回は 1 秒を越えうるので、
+    // 時間で待たず、同じ module の読み込みが済むのを待ってから描画を流す
+    await import('@/components/documents/DocumentHistory.vue');
+    await flushPromises();
+    expect(wrapper.find('[data-revision]').exists()).toBe(true);
     // 行に版の時刻（updated_at）と編集者が出る
     const row = wrapper.get('[data-revision]');
     expect(row.get('time').attributes('datetime')).toBe('2026-10-01T00:00:00Z');
@@ -582,9 +586,10 @@ describe('DocumentDetail 変更履歴', () => {
       .findAll('button')
       .find((button) => button.text() === '履歴')!
       .trigger('click');
-    await vi.waitFor(() => {
-      if (!wrapper.find('[data-revision]').exists()) throw new Error('history not loaded');
-    });
+    // 上と同じく、遅延読み込みの module が済むのを待ってから描画を流す
+    await import('@/components/documents/DocumentHistory.vue');
+    await flushPromises();
+    expect(wrapper.find('[data-revision]').exists()).toBe(true);
     await wrapper.get('[data-revision]').trigger('click');
     await flushPromises();
     expect(wrapper.text()).not.toContain('この版に戻す');

@@ -5,11 +5,11 @@ use regex::Regex;
 pub static COLOR_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^#[0-9A-Fa-f]{6}$").unwrap());
 
-/// SHA-1 の object 名の 16 進の桁数。GitHub の repo はこの形だけを持つ。
+/// SHA-1 の object 名の 16 進の桁数。
 pub const SHA1_HEX_LEN: usize = 40;
 
 /// SHA-256 の object 名の 16 進の桁数（git の `--object-format=sha256`）。
-/// Forgejo と GitLab の repo はこの形を持ちうる。
+/// GitHub（2026-12 から preview）・Forgejo・GitLab の repo はこの形を持ちうる。
 pub const SHA256_HEX_LEN: usize = 64;
 
 /// commit SHA の形: 40 桁（SHA-1）か 64 桁（SHA-256）の小文字 16 進。

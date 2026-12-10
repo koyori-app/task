@@ -465,6 +465,34 @@ async fn blank_repo_is_read_as_omitted() {
         "400 repo は owner/name の形で指定してください（受け取った値: acme）"
     );
 
+    // 入れ子の名前空間は host が gitlab の時だけ受ける（一段のホストでは今までどおり 400）
+    let nested = call(
+        &app,
+        &token,
+        "list_review_findings",
+        json!({ "project": fx.project_key, "pr": 5, "repo": "group/sub/app" }),
+    )
+    .await;
+    assert_eq!(
+        nested.error(),
+        "400 repo は owner/name の形で指定してください（受け取った値: group/sub/app）"
+    );
+    let on_gitlab = json!({
+        "project": fx.project_key, "pr": 5, "repo": "group/sub/app", "host": "gitlab",
+    });
+    assert!(findings(&app, &token, on_gitlab).await.is_empty());
+    let bad_segment = call(
+        &app,
+        &token,
+        "list_review_findings",
+        json!({ "project": fx.project_key, "pr": 5, "repo": "group/../app", "host": "gitlab" }),
+    )
+    .await;
+    assert_eq!(
+        bad_segment.error(),
+        "400 repo は owner/name の形で指定してください（受け取った値: group/../app）"
+    );
+
     // `from_repo` の空文字も省略と読む（現在の連携先から引き継ぐ）
     let carried = call(
         &app,

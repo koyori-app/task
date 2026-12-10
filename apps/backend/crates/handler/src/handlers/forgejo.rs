@@ -346,8 +346,8 @@ pub async fn connect_forgejo_repository(
     let user_token = check_select_payload(forgejo, &auth, tenant_id, project_id, stored.as_ref())?;
     let host_url = stored.map(|p| p.instance_url).unwrap_or_default();
 
-    // (1) hook を作る前に、GitHub と連携中でないことを確かめる（ロック無し）
-    if let Some(Integration::Github(_)) =
+    // (1) hook を作る前に、GitHub・GitLab と連携中でないことを確かめる（ロック無し）
+    if let Some(Integration::Github(_) | Integration::Gitlab(_)) =
         integration::find_for_project(&state.db, project_id).await?
     {
         return Err(integration_already_connected());
@@ -446,7 +446,9 @@ pub async fn connect_forgejo_repository(
     let committed: Result<Option<integration::ForgejoIntegration>, AppError> = async {
         let txn = state.db.begin().await?;
         let previous = match integration::lock_for_project(&txn, project_id).await? {
-            Some(Integration::Github(_)) => return Err(integration_already_connected()),
+            Some(Integration::Github(_) | Integration::Gitlab(_)) => {
+                return Err(integration_already_connected());
+            }
             Some(Integration::Forgejo(row)) => {
                 integration::delete(&txn, row.id).await?;
                 Some(row)

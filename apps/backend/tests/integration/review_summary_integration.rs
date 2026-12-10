@@ -1475,6 +1475,65 @@ async fn a_merge_ready_pull_request_is_approved_by_the_reviewer() {
     );
 }
 
+/// GitHub の SHA-256 の repo（2026-12 から preview）の PR でも、64 桁の head とレビューした
+/// 64 桁の commit を厳密一致で比べ、一致すれば要約は「マージ可」で、その 64 桁を指定して承認する。
+/// 40 桁目までが同じで残りの違う head は別の commit なので、承認しない（TASK-129）。
+#[serial_test::serial]
+#[tokio::test]
+async fn a_sha_256_pull_request_is_approved_only_on_the_same_64_digits() {
+    const SHA256_HEAD: &str = "a3f92c1e7b81d4000000000000000000000000aaa3f92c1e7b81d40000000000";
+    const SHA256_TWIN: &str = "a3f92c1e7b81d4000000000000000000000000aaffffffffffffffffffffffff";
+    assert_eq!(SHA256_HEAD.len(), 64);
+    assert_eq!(SHA256_TWIN.len(), 64);
+    assert_eq!(SHA256_HEAD[..40], SHA256_TWIN[..40]);
+    for (case, head, approved) in [
+        ("同じ 64 桁", SHA256_HEAD, true),
+        ("40 桁目までが同じ別の commit", SHA256_TWIN, false),
+    ] {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/{REPO_OWNER}/{REPO_NAME}/pulls/{PR_NUMBER}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "title": "feat: レビュー指摘管理",
+                "user": { "login": "yupix" },
+                "head": { "sha": head },
+                "state": "open"
+            })))
+            .with_priority(1)
+            .mount(&mock_server)
+            .await;
+        scenario(
+            &mock_server,
+            serde_json::json!([]),
+            LINKED,
+            Scenario {
+                first_head: Some(SHA256_HEAD),
+                ..Scenario::default()
+            },
+        )
+        .await;
+
+        let body = summary_comment_body(&mock_server).await;
+        let posted = approvals(&mock_server).await;
+        if approved {
+            assert!(body.contains("マージ可"), "{case}: {body}");
+            assert_eq!(
+                posted,
+                vec![(
+                    serde_json::json!({ "event": "APPROVE", "commit_id": SHA256_HEAD }),
+                    format!("Bearer {REVIEWER_TOKEN}"),
+                )],
+                "{case}: レビューした 64 桁の commit を指定して承認する"
+            );
+        } else {
+            assert!(!body.contains("マージ可"), "{case}: {body}");
+            assert!(posted.is_empty(), "{case}: 承認しない");
+        }
+    }
+}
+
 /// レビュワーが承認用の連携をしていなければ承認しない（bot でも代わりに承認しない）。
 /// 要約コメントは出て、ジョブは成功する。
 #[serial_test::serial]

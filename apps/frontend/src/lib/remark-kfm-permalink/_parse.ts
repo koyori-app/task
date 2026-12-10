@@ -1,18 +1,23 @@
 /**
  * _parse.ts — GitHub・Forgejo のパーマリンクの解釈と、抜粋をコードフェンスに包む処理。
  *
- * 依存を持たない。remark プラグイン (index.ts・SSR 側) と custom element (element.ts・
+ * 依存は commit SHA の規則（`../commit-sha`、それ自体も依存を持たない）だけ。remark プラグイン (index.ts・SSR 側) と custom element (element.ts・
  * client 側) の両方が import し、「どの URL を抜粋にするか」の判定を 1 か所にする
  * (サーバが抜粋にすると決めた URL を、client が別の規則で読み直さない)。
  * backend の `service::github::snippets::parse_request` と
  * `service::forgejo::snippets::parse_request` も同じ規則で検査する。
  */
 
+import { COMMIT_SHA } from '../commit-sha';
+
+/** commit SHA の形（40 桁か 64 桁）。パーマリンクは大文字も受けるので、小文字にそろえて見る */
+const isCommitSha = (sha: string) => COMMIT_SHA.test(sha.toLowerCase());
+
 /** パーマリンクが指すもの。`path` は復号済みで、区切りは `/`。 */
 export type GithubPermalink = {
   readonly owner: string;
   readonly repo: string;
-  /** 小文字の 40 桁（GitHub の repo は SHA-1 だけを持つので 64 桁は受けない） */
+  /** 小文字の 40 桁（SHA-1）か 64 桁（SHA-256） */
   readonly sha: string;
   readonly path: string;
   /** 1 始まり。両端を含む */
@@ -22,7 +27,6 @@ export type GithubPermalink = {
 
 const OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
-const SHA_RE = /^[0-9a-fA-F]{40}$/;
 /**
  * URL 全体の形。`URL` で解かずに文字列のまま読む: `URL` は `a/../b` や `%2e%2e`、`\` を
  * 先に畳んでしまい、畳む前の区分を検査できない。scheme と host は完全一致 (ポート・
@@ -52,7 +56,7 @@ export function parseGithubPermalink(href: string): GithubPermalink | null {
   if (owner === undefined || repo === undefined || sha === undefined) return null;
   if (kind !== 'blob' || encodedPath.length === 0) return null;
   if (!OWNER_RE.test(owner) || !validRepo(repo)) return null;
-  if (!SHA_RE.test(sha)) return null;
+  if (!isCommitSha(sha)) return null;
 
   const path = decodePath(encodedPath);
   if (path === null) return null;
@@ -122,7 +126,7 @@ export function parsePermalink(href: string): PermalinkTarget | null {
   // owner / repo の後ろに `src` `commit` {sha} が来る最初の位置
   const at = parts.findIndex(
     (part, i) =>
-      i >= 2 && part === 'src' && parts[i + 1] === 'commit' && SHA_RE.test(parts[i + 2] ?? ''),
+      i >= 2 && part === 'src' && parts[i + 1] === 'commit' && isCommitSha(parts[i + 2] ?? ''),
   );
   if (at === -1) return null;
   const prefix = parts.slice(0, at - 2);

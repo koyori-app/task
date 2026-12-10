@@ -1,7 +1,7 @@
 //! commit SHA の列を 64 桁（SHA-256 の repo）まで広げる（TASK-129）。
 //!
 //! `forge_commits.sha` と `forge_pull_requests.head_sha` は `VARCHAR(40)` で、64 桁の
-//! SHA を書くと長さの違反で断られる。Forgejo と GitLab の repo は SHA-256 を持ちうるので
+//! SHA を書くと長さの違反で断られる。Forgejo・GitLab（と、preview の GitHub）の repo は SHA-256 を持ちうるので
 //! 64 に広げる。広げるだけなので既存の行は変わらない（`reviews.head_sha`・
 //! `reviews.pr_head_sha` は長さの縛りの無い `VARCHAR` で、手を入れない）。
 

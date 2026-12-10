@@ -591,6 +591,11 @@ pub async fn push_task(
                 }
             }
         }
+        Integration::Gitlab(_) => {
+            // GitLab の Issue 同期はまだ無い（連携の行は G2 で作る）。書き戻さずに戻る
+            tracing::warn!(%task_id, "gitlab issue push is not supported; skipping");
+            return Ok(());
+        }
     };
 
     // github_updated_at は PATCH 後の時刻へ進める。ここを据え置くと、書き戻し前に

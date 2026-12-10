@@ -245,6 +245,45 @@ async fn member_gets_lines_and_second_read_is_cached() {
     forget_github_mock();
 }
 
+/// GitHub の SHA-256 の repo（2026-12 から preview）のパーマリンクの 64 桁も受け、
+/// 小文字にそろえてそのまま GitHub の `ref` に渡す（TASK-129）
+#[serial_test::serial]
+#[tokio::test]
+async fn a_sha_256_permalink_is_fetched_with_the_whole_sha() {
+    let mock_server = github_mock().await;
+    let mut app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    mount_file(
+        &mock_server,
+        &fx.repo,
+        FILE_PATH,
+        file_body(file_text().as_bytes()),
+    )
+    .await;
+    login(&mut app, &fx.owner).await;
+    let sha256 = SHA.repeat(2)[..64].to_string();
+
+    let url = snippet_url(
+        REPO_OWNER,
+        &fx.repo,
+        &sha256.to_uppercase(),
+        FILE_PATH,
+        "start=3&end=4",
+    );
+    let res = app.get(&url).await;
+    assert_eq!(res.status(), StatusCode::OK, "{url}");
+    let body: serde_json::Value = res.json().await.expect("json");
+    assert_eq!(body["sha"], sha256.as_str(), "{body}");
+    assert_eq!(body["lines"], serde_json::json!(["line 3", "line 4"]));
+
+    let requests = contents_requests(&mock_server, &fx.repo).await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].url.query_pairs().collect::<Vec<_>>(),
+        vec![("ref".into(), sha256.clone().into())]
+    );
+}
+
 #[serial_test::serial]
 #[tokio::test]
 async fn long_range_is_truncated_to_the_line_limit() {
@@ -389,6 +428,35 @@ async fn malformed_queries_are_bad_requests() {
         snippet_url(REPO_OWNER, &fx.repo, SHA, "src/../lib.rs", "start=1"),
         snippet_url(REPO_OWNER, &fx.repo, SHA, FILE_PATH, "start=0"),
         snippet_url(REPO_OWNER, &fx.repo, SHA, FILE_PATH, "start=5&end=4"),
+        // 40 桁と 64 桁の前後
+        snippet_url(
+            REPO_OWNER,
+            &fx.repo,
+            &SHA.repeat(2)[..39],
+            FILE_PATH,
+            "start=1",
+        ),
+        snippet_url(
+            REPO_OWNER,
+            &fx.repo,
+            &SHA.repeat(2)[..41],
+            FILE_PATH,
+            "start=1",
+        ),
+        snippet_url(
+            REPO_OWNER,
+            &fx.repo,
+            &SHA.repeat(2)[..63],
+            FILE_PATH,
+            "start=1",
+        ),
+        snippet_url(
+            REPO_OWNER,
+            &fx.repo,
+            &SHA.repeat(2)[..65],
+            FILE_PATH,
+            "start=1",
+        ),
     ];
     for url in cases {
         let res = app.get(&url).await;

@@ -108,6 +108,7 @@ cargo test --workspace --lib
 
 - バグ修正 PR には**修正前の main で fail する回帰テスト**を付ける（バグの証明として機能させる）
 - 統合テストは `tests/common` の `TestApp` を使う。拒否系（403/404）と対照の成功系（200/201、過剰拒否でないこと）をセットで書く
+- frontend の単体テスト（happy-dom）では、偽の fetch に登録していない通信はテストの後片付けで失敗になる（`apps/frontend/src/test-setup/unregistered-fetch.ts`）。テストが応答を見ないエンドポイントは `failEndpoints`（`src/test-setup/failing-endpoints.ts`）で名指しして通信の失敗として返す。遅延読み込みの部品は `vi.waitFor` の既定の 1 秒で待たず、同じ module を `await import` してから `flushPromises` で描画を流して確かめる（負荷の下で 1 秒を越えて落ちた。TASK-690・TASK-691）
 - 外部 API のモックが返す件数は、その API の境界（GitHub のページサイズ既定 30 件など）を**越えた値**にする。境界ちょうどにすると、ページングの欠落のような「境界で切れるバグ」をテストが隠す（#595 で実発生。30 件のモックが 31 件目以降の欠落を隠していた）
 - エラーは握り潰さず `?` で伝播する（`unwrap_or(false)` / `let _ =` でのもみ消しが実バグを隠した前例あり）
 - コミットは Conventional Commits + 日本語（例: `fix(backend): …` / `refactor(workspace): …`）。1 関心 = 1 PR

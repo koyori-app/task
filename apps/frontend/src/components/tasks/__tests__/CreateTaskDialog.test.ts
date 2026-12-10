@@ -65,11 +65,17 @@ import {
 import { PRIORITY_CONFIG } from '@/lib/task-display';
 import { DEADLINE_ORDER_MESSAGE } from '@/lib/task-date';
 import { usePreferencesStore } from '@/stores/preferences';
+import { failEndpoints } from '@/test-setup/failing-endpoints';
 import { useAuthStore } from '@/stores/auth';
 
 // 「続けて作成」はブラウザに覚えさせるので、テストの間で持ち越さない
 beforeEach(() => localStorage.clear());
 afterEach(() => localStorage.clear());
+// 似たタスクの検索は通信の失敗で答え、候補なしに倒す。候補を見る試験は自分の fetch に差し替える
+beforeEach(() => {
+  failEndpoints(/\/tasks\/similar$/);
+});
+afterEach(() => vi.unstubAllGlobals());
 
 const statuses = [
   {
