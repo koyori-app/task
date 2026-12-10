@@ -120,7 +120,10 @@ varchar の enum 列や JSON のドメイン型列を新しく追加したら、
 
 - エンティティとマイグレーションは手で揃える。エンティティの表や列を変えたら、同じ変更でマイグレーションも変える。UNIQUE・CHECK・FK・既定値もマイグレーションが正で、エンティティの `unique` / `unique_key` は DB を変えない。
 - 統合テストのハーネスと e2e（`e2e/scripts/start-backend.sh`）は、マイグレーションで DB を作る。食い違いは、その表を読むテストの失敗として出る。
-- `idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は DB に残る。「プロジェクトで有効なスプリントは一つ」という規則は、スプリント開始のハンドラーがプロジェクトの行をロックして守り、DB もこのインデックスで守る。
+- TASK-697 より前の版から上げるときは、今までどおり `up` を流してから backend を起こす。`m20261210000000_schema_without_sync` が、schema sync と索引の削除で食い違っていた索引 3 件（`labels_project_name_unique`、sync が作った `"idx-labels-labels_project_name_unique"`、`idx_sprints_active_per_project`）を、まっさらな DB と同じ形に揃える。
+- `up` が「有効なスプリントが 2 つ以上」で止まったら、挙げられたプロジェクトのスプリントを 1 つだけ有効にして流し直す。止まった `up` は何も変えていない。
+- 旧い版へ戻すときは、新しい版のバイナリで `migration down -n 1` を流してから旧いイメージを起こす。旧い backend の schema sync は `idx_sprints_active_per_project` があると起動しない。
+- `idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は、まっさらな DB にも既存の DB にも在る。「プロジェクトで有効なスプリントは一つ」という規則は、スプリント開始のハンドラーがプロジェクトの行をロックして守り、DB もこのインデックスで守る。
 - 部分 UNIQUE インデックス（`CREATE UNIQUE INDEX ... WHERE`）をマイグレーションに足してよい。
 - 「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `get_or_create_personal_project` のアドバイザリロックで、`oauth_connections.provider_login` の一意性はアプリ側で守っている。どちらも DB の UNIQUE は無い。
 
