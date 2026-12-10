@@ -30679,6 +30679,15 @@
             "explode": true
           },
           {
+            "name": "include_unassigned",
+            "in": "query",
+            "description": "true なら担当者のいないタスクも絞りに通す（`user_id` との OR）。`user_id` が空なら\n担当者のいないタスクだけに絞る。既定 false（担当者で絞らない時と同じ答え）",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "include_done",
             "in": "query",
             "description": "完了ステータスのタスクを含めるか。既定 false",
@@ -30715,6 +30724,153 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UnscheduledResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenant_id}/schedule/unscheduled/count": {
+      "get": {
+        "tags": ["Schedule"],
+        "summary": "開始予定日も締切も持たないタスクの件数",
+        "operationId": "get_unscheduled_count",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "プロジェクトで絞る（繰り返し指定可）。見えないプロジェクトは無視する",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "explode": true
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "description": "担当者で絞る（繰り返し指定可）",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "explode": true
+          },
+          {
+            "name": "include_unassigned",
+            "in": "query",
+            "description": "true なら担当者のいないタスクも絞りに通す（`user_id` との OR）。`user_id` が空なら\n担当者のいないタスクだけに絞る。既定 false",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "include_done",
+            "in": "query",
+            "description": "完了ステータスのタスクを含めるか。既定 false",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "期間の無いタスクの件数",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnscheduledCountResponse"
                 }
               }
             }
@@ -38547,6 +38703,19 @@
           },
           "qr_code_png": {
             "type": "string"
+          }
+        }
+      },
+      "UnscheduledCountResponse": {
+        "type": "object",
+        "description": "期間の無いタスクの件数",
+        "required": ["total"],
+        "properties": {
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "絞りに合う件数（`/schedule/unscheduled` の `total` と同じ数）",
+            "minimum": 0
           }
         }
       },
