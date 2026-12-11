@@ -605,15 +605,6 @@ async fn username<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<String, A
         .unwrap_or_else(|| "unknown".into()))
 }
 
-/// ラウンドが見ていたリポジトリ（`owner/name`）。連携の無いプロジェクトでは空文字。
-fn repo_label(review: &reviews::Model) -> String {
-    if crate::reviews::RepoRef::of_round(review).is_linked() {
-        format!("{}/{}", review.repo_owner, review.repo_name)
-    } else {
-        String::new()
-    }
-}
-
 /// `review_round_any` を明示的に入れている購読者。
 ///
 /// 設定で ON にした人なので、`in_app_enabled` は重ねて見ない
@@ -639,12 +630,23 @@ pub async fn review_round_payload<C: ConnectionTrait>(
     findings: &[review_findings::Model],
 ) -> Result<Json, AppError> {
     let reviewer = username(db, review.reviewer_id).await?;
-    // 引き継ぎの写しのときだけ、引き継いだ人と元のラウンドを足す
+    let target = crate::reviews::round_target(db, review).await?;
+    // 引き継ぎの写しのときだけ、引き継いだ人と元のラウンド（とその PR 番号）を足す
     let carried = match review.carried_by {
         Some(carried_by) => {
             let by = username(db, carried_by).await?;
             let from = match review.carried_from_review_id {
                 Some(id) => reviews::Entity::find_by_id(id).one(db).await?,
+                None => None,
+            };
+            let from = match from {
+                Some(from) => {
+                    let number = crate::reviews::round_target(db, &from)
+                        .await?
+                        .pull_request
+                        .number;
+                    Some((from, number))
+                }
                 None => None,
             };
             Some((by, from))
@@ -653,19 +655,26 @@ pub async fn review_round_payload<C: ConnectionTrait>(
     };
     Ok(round_created_payload(
         review,
+        &target.label(),
+        target.pull_request.number,
         findings,
         &reviewer,
-        carried
-            .as_ref()
-            .map(|(by, from)| (by.as_str(), from.as_ref())),
+        carried.as_ref().map(|(by, from)| {
+            (
+                by.as_str(),
+                from.as_ref().map(|(from, number)| (from, *number)),
+            )
+        }),
     ))
 }
 
 fn round_created_payload(
     review: &reviews::Model,
+    repo: &str,
+    pr_number: i32,
     findings: &[review_findings::Model],
     reviewer: &str,
-    carried: Option<(&str, Option<&reviews::Model>)>,
+    carried: Option<(&str, Option<(&reviews::Model, i32)>)>,
 ) -> Json {
     let count = |severity: FindingSeverity| {
         findings
@@ -676,8 +685,8 @@ fn round_created_payload(
     let mut payload = serde_json::json!({
         "project_id": review.project_id,
         "review_id": review.id,
-        "repo": repo_label(review),
-        "pr_number": review.pr_number,
+        "repo": repo,
+        "pr_number": pr_number,
         "round": review.round,
         "head_sha": review.head_sha,
         "reviewer": reviewer,
@@ -693,10 +702,10 @@ fn round_created_payload(
     if let Some((carried_by, from)) = carried {
         payload["carried_by"] = serde_json::json!(carried_by);
         // 元のラウンドが消えていれば null（`carried_from_review_id` は SET NULL）
-        payload["carried_from"] = from.map_or(Json::Null, |from| {
+        payload["carried_from"] = from.map_or(Json::Null, |(from, pr_number)| {
             serde_json::json!({
                 "review_id": from.id,
-                "pr_number": from.pr_number,
+                "pr_number": pr_number,
                 "round": from.round,
             })
         });
@@ -825,12 +834,13 @@ pub async fn review_finding_payload<C: ConnectionTrait>(
     actor_id: Uuid,
     note: Option<&str>,
 ) -> Result<Json, AppError> {
+    let target = crate::reviews::round_target(db, review).await?;
     let mut payload = serde_json::json!({
         "project_id": review.project_id,
         "review_id": review.id,
         "finding_id": finding.id,
-        "repo": repo_label(review),
-        "pr_number": review.pr_number,
+        "repo": target.label(),
+        "pr_number": target.pull_request.number,
         "round": review.round,
         "title": finding.title,
         "severity": finding.severity.as_str(),
@@ -906,14 +916,8 @@ pub async fn notify_pull_request_merged<C: ConnectionTrait>(
                 .map(|user_id| (user_id, task.project_id, Some(task.id))),
         );
     }
-    // shortcut: レビューとは自然キー（ホストを含む）で結ぶ。FK 付け替え時に pull_request_id へ
     let reviewers = reviews::Entity::find()
-        .filter(reviews::Column::ProjectId.eq(pr.project_id))
-        .filter(reviews::Column::Host.eq(repo.host))
-        .filter(reviews::Column::HostUrl.eq(repo.host_url))
-        .filter(reviews::Column::RepoOwner.eq(repo.repo_owner))
-        .filter(reviews::Column::RepoName.eq(repo.repo_name))
-        .filter(reviews::Column::PrNumber.eq(pr.number))
+        .filter(reviews::Column::PullRequestId.eq(pr.id))
         .all(db)
         .await?;
     candidates.extend(
@@ -968,29 +972,30 @@ mod carry_payload_tests {
         let source = reviews::Model {
             id: Uuid::new_v4(),
             project_id: Uuid::new_v4(),
-            integration_id: None,
-            repo_owner: "acme".into(),
-            repo_name: "app".into(),
-            pr_number: 790,
             round: 3,
             head_sha: "a".repeat(40),
             reviewer_id: Uuid::new_v4(),
             summary: String::new(),
-            pr_title: None,
-            pr_author: None,
-            pr_head_sha: None,
-            pr_head_checked_at: None,
             summary_comment_id: None,
             carried_from_review_id: None,
             carried_by: None,
             created_at: chrono::Utc::now().into(),
-            host: "github".into(),
-            host_url: "https://github.com".into(),
+            pull_request_id: Uuid::new_v4(),
+            author_notified_at: None,
         };
-        let normal = round_created_payload(&source, &[], "reviewer", None);
+        let normal = round_created_payload(&source, "acme/app", 12, &[], "reviewer", None);
+        assert_eq!(normal["repo"], "acme/app");
+        assert_eq!(normal["pr_number"], 12);
         assert!(normal.get("carried_by").is_none());
         assert!(normal.get("carried_from").is_none());
-        let copied = round_created_payload(&source, &[], "reviewer", Some(("dev", Some(&source))));
+        let copied = round_created_payload(
+            &source,
+            "acme/app",
+            12,
+            &[],
+            "reviewer",
+            Some(("dev", Some((&source, 790)))),
+        );
         assert_eq!(copied["carried_by"], "dev");
         assert_eq!(copied["carried_from"]["review_id"], source.id.to_string());
         assert_eq!(copied["carried_from"]["pr_number"], 790);

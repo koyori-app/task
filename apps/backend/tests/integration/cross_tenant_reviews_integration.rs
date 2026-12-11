@@ -17,16 +17,32 @@ use uuid::Uuid;
 const PATH: &str = "/v1/users/me/reviews/pull-requests";
 const HEAD: &str = "60cdd77a1b2c3d4e5f60718293a4b5c6d7e8f901";
 
-pub(super) fn review(project_id: Uuid, reviewer_id: Uuid, pr_number: i32) -> reviews::ActiveModel {
+/// 連携の無いプロジェクトのラウンド（空のリポジトリの PR 行を指す）
+pub(super) async fn review(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    reviewer_id: Uuid,
+    pr_number: i32,
+) -> reviews::ActiveModel {
+    review_in(db, project_id, reviewer_id, ["", "", "", ""], pr_number).await
+}
+
+/// `[host, host_url, owner, name]` のリポジトリの PR を指すラウンド
+async fn review_in(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    reviewer_id: Uuid,
+    [host, host_url, owner, name]: [&str; 4],
+    pr_number: i32,
+) -> reviews::ActiveModel {
+    let pull_request_id =
+        crate::common::review_pull_request(db, project_id, host, host_url, owner, name, pr_number)
+            .await;
     reviews::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),
-        repo_owner: Set(String::new()),
-        repo_name: Set(String::new()),
-        host: Set(String::new()),
-        host_url: Set(String::new()),
+        pull_request_id: Set(pull_request_id),
         reviewer_id: Set(reviewer_id),
-        pr_number: Set(pr_number),
         round: Set(1),
         head_sha: Set(HEAD.into()),
         summary: Set(String::new()),
@@ -150,7 +166,11 @@ async fn cross_tenant_reviews_respects_membership_and_token_bindings() {
         guest_unlisted,
         former_inbox,
     ] {
-        review(id, user.id, 1).insert(&app.state.db).await.unwrap();
+        review(&app.state.db, id, user.id, 1)
+            .await
+            .insert(&app.state.db)
+            .await
+            .unwrap();
     }
     app.login_session_no_content(&user.email, &user.password)
         .await;
@@ -251,7 +271,8 @@ async fn cross_tenant_reviews_rechecks_tenant_2fa() {
     let first = app.insert_tenant_project(user.id).await;
     let second = app.insert_tenant_project(user.id).await;
     for project in [&first, &second] {
-        review(project.project_id, user.id, 1)
+        review(&app.state.db, project.project_id, user.id, 1)
+            .await
             .insert(&app.state.db)
             .await
             .unwrap();
@@ -323,25 +344,17 @@ async fn cross_tenant_reviews_filters_current_repository_and_pages_aggregates() 
     let now = Utc::now();
     let mut rounds = Vec::new();
     for pr in 1..=205 {
-        let mut row = review(tp.project_id, user.id, pr);
-        row.repo_owner = Set("acme".into());
-        row.repo_name = Set("current".into());
-        row.host = Set("github".into());
-        row.host_url = Set("https://github.com".into());
+        let repo = ["github", "https://github.com", "acme", "current"];
+        let mut row = review_in(db, tp.project_id, user.id, repo, pr).await;
         row.created_at = Set(now.into());
         if pr == 1 {
             row.carried_by = Set(Some(user.id));
-            row.pr_author = Set(Some("Alice".into()));
         }
         rounds.push(row);
     }
     let carried_id = *rounds[0].id.as_ref();
-    let mut old = review(tp.project_id, user.id, 206);
-    old.repo_owner = Set("acme".into());
-    old.repo_name = Set("old".into());
-    old.host = Set("github".into());
-    old.host_url = Set("https://github.com".into());
-    rounds.push(old);
+    let old_repo = ["github", "https://github.com", "acme", "old"];
+    rounds.push(review_in(db, tp.project_id, user.id, old_repo, 206).await);
     reviews::Entity::insert_many(rounds).exec(db).await.unwrap();
     review_findings::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -357,31 +370,25 @@ async fn cross_tenant_reviews_filters_current_repository_and_pages_aggregates() 
     .insert(db)
     .await
     .unwrap();
-    for (repo, state) in [("current", "open"), ("old", "closed")] {
-        let repository_id = crate::common::ensure_forge_repository(
+    // ラウンドが指す PR 行（review_in が作った）に、webhook が入れる状態と作者を書く
+    for (repo, state, author) in [("current", "open", "Alice"), ("old", "closed", "")] {
+        let id = crate::common::review_pull_request(
             db,
             tp.project_id,
             "github",
             "https://github.com",
             "acme",
             repo,
+            1,
         )
         .await;
         forge_pull_requests::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            project_id: Set(tp.project_id),
-            repository_id: Set(repository_id),
-            number: Set(1),
-            title: Set(String::new()),
-            author_handle: Set(String::new()),
+            id: Set(id),
             state: Set(state.into()),
-            html_url: Set(String::new()),
-            commits_complete: Set(false),
-            created_at: Set(now.into()),
-            updated_at: Set(now.into()),
+            author_handle: Set(author.into()),
             ..Default::default()
         }
-        .insert(db)
+        .update(db)
         .await
         .unwrap();
     }
