@@ -203,7 +203,7 @@ GitLab は API で説明を更新するときや note を投稿するときも q
 - 行頭（空白を含む）の `/名前`（`/` と空白以外の並びで、直後が空白か行末。今の GitLab の名前は英字と `_` だけだが、後の版に備えて広く取る）に `\` を 1 つ足す。読み込むときは 1 つ外すので、往復で字は変わらない。`/usr/bin` のような path は当たらない。
 - code block や引用の中かは見分けない。GitLab が実行するのは最上位の段落の行だけだが、Markdown の解し方が食い違うと穴になる。そのため code block の中の該当する行は、GitLab の画面に `\` が見える。
 - 題は 1 行にする（改行と制御文字は空白にする）。
-- note では `@` の通知も無くす。mention になりうる `@`（と `@` を指す実体参照）の直後に U+200B を挟む。直後に名前が続かない `@` と、email の形の `@` は触らない。email の形は、前が記号の列（`&#32`、tag の `>`、参照の `#` など）から始まらず commit の SHA や課題の番号にも見えない並びで、後ろが `.` を含む domain のものに限る。GitLab は Markdown と HTML を解いた後の字で mention を照らすので、直前の英数字が実体参照の一部だったり link に移ったりすると効かない。判じきれない形（`user@host` を含む）は挟む。写した字には見えない 1 文字が混じる。GitLab の mention は `@` の直後に ASCII の名前の字が続くときだけ当たる（v19.1.0-ee の `app/models/user.rb` の `reference_pattern`）。Markdown の `\@` は raw HTML の block の中では解かれないので使わない。Issue の書き戻しの本文は変えない。
+- note では `@` の通知も無くす。mention になりうる `@`（と `@` を指す実体参照）の直後に U+200B を挟む。名前の字が続く `@` には全て挟み、email にも挟まる。触らないのは、直後が無い・空白・ASCII でない字の `@` だけ。GitLab は Markdown と HTML を解いた後の字で mention を照らすので、直前の字からは mention にならないと言い切れない。写した字には見えない 1 文字が混じる。GitLab の mention は `@` の直後に ASCII の名前の字が続くときだけ当たる（v19.1.0-ee の `app/models/user.rb` の `reference_pattern`）。Markdown の `\@` は raw HTML の block の中では解かれないので使わない。Issue の書き戻しの本文は変えない。
 
 ### 書き戻しと mention の通知
 
