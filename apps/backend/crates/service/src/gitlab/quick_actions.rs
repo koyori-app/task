@@ -79,26 +79,55 @@ fn at_entity(rest: &str) -> Option<usize> {
 
 /// この `@` が mention にならないと言い切れるか。言い切れない形は `false`（挟む側に倒す）。
 ///
-/// - 直後が無い・空白・ASCII でない字なら、名前（ASCII の字で始まる）が続かない。ASCII の記号は
-///   Markdown や HTML の解し方で名前の字とつながりうる
-/// - 直前が ASCII の英数字なら、`reference_pattern` の `(?<!\w)` で当たらない（email の形）。
-///   `_` は強調の区切りになりうる。URL の形（`:` か `www.` を含む語）は、自動の link が
-///   `@` の手前で切れうる
+/// 直後が無い・空白・ASCII でない字なら、名前（ASCII の字で始まる）が続かない。ASCII の記号は
+/// Markdown や HTML の解し方で名前の字とつながりうる。それ以外は email の形だけを通す
 fn never_mentions(before: &str, after: &str) -> bool {
-    if after
+    after
         .chars()
         .next()
         .is_none_or(|c| c.is_whitespace() || !c.is_ascii())
+        || is_email(before, after)
+}
+
+/// `@` の前後が、解した後も 1 つの字の並びに残る email の形か。
+///
+/// GitLab は Markdown と HTML を解き、参照を link にした後の DOM の字ごとに mention を照らす
+/// （v19.1.0-ee の `lib/banzai/filter/references/reference_filter.rb`）。直前の英数字が実体参照
+/// （`&#32`）の一部だったり、参照や link になって別の node に移ったりすると、`(?<!\w)` は効かない。
+/// そこで、前の部分は記号の列から始まらず参照にも見えない並び、後ろは `.` を含む domain に限る
+fn is_email(before: &str, after: &str) -> bool {
+    let head = before.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || "._+-".contains(c));
+    let local = &before[head.len()..];
+    if !local.ends_with(|c: char| c.is_ascii_alphanumeric())
+        || head
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii() && !c.is_whitespace() && c != '(')
+        // 自動の link が `@` の手前で切れうる
+        || local.to_ascii_lowercase().contains("www.")
+        || looks_like_reference(local)
     {
-        return true;
+        return false;
     }
-    let word = before
-        .rsplit(char::is_whitespace)
-        .next()
-        .unwrap_or_default();
-    word.ends_with(|c: char| c.is_ascii_alphanumeric())
-        && !word.contains(':')
-        && !word.to_ascii_lowercase().contains("www.")
+    let end = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || "._-/".contains(c)))
+        .unwrap_or(after.len());
+    let domain = after[..end].trim_end_matches('.');
+    domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+/// 記号なしで link になる参照: commit の SHA と、外部の課題管理の番号（`ABC-12`）。
+fn looks_like_reference(word: &str) -> bool {
+    let sha = word.len() >= 7 && word.chars().all(|c| c.is_ascii_hexdigit());
+    let key = word.rsplit_once('-').is_some_and(|(key, number)| {
+        key.starts_with(|c: char| c.is_ascii_uppercase())
+            && !number.is_empty()
+            && number.chars().all(|c| c.is_ascii_digit())
+    });
+    sha || key
 }
 
 /// `@` が通知にならないようにする。mention になりうる `@`（と `@` を指す実体参照）の直後に
@@ -246,10 +275,50 @@ mod tests {
         ] {
             assert!(escape_note(body).contains('\u{200B}'), "{body:?}");
         }
+        // 直前の字が、解した後に英数字でなくなる・別の node に移る形は挟む
+        for body in [
+            "<div>&#32@all</div>",
+            "&#32@all",
+            "&#32;@all",
+            "&#x20@all",
+            "&#x20;@all",
+            "&#10@all",
+            "&#10;@all",
+            "&#9@all.example",
+            "&nbsp@all",
+            "&nbsp;@all",
+            "&nbsp@all.example",
+            "<b>x</b>@all",
+            "<br>x@all",
+            "<br>x@all.example",
+            "*x*@all",
+            "foo@bar.com@all.example",
+            "#1@all",
+            "!12@all.example",
+            "~bug@all",
+            "deadbeef@all",
+            "deadbeef@all.example",
+            "ABC-12@all.example",
+            "x@all",
+            "x@all.",
+            "x@group.example/sub",
+            "user1@host",
+        ] {
+            let sent = escape_note(body);
+            assert!(
+                sent.contains("@\u{200B}all")
+                    || sent.contains("@\u{200B}group")
+                    || sent.contains("@\u{200B}host"),
+                "{body:?} -> {sent:?}"
+            );
+            assert_eq!(sent.replace('\u{200B}', ""), body);
+        }
         // mention にならないと言い切れる形は触らない
         for body in [
             "a@example.com に送る",
-            "user1@host",
+            "(a.b+c@example.co.jp)",
+            "宛先はuser_1@my-host.example。",
+            "末尾は a@example.com.",
             "末尾の @",
             "@ 単独",
             "@全員",
