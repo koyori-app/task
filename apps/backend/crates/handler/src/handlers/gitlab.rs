@@ -27,7 +27,7 @@ use service::forge::events::{ForgeEvent, ForgeRepo};
 use service::forge::integration::{self, GITLAB_HOST, GitlabIntegration as GitlabRow, Integration};
 use service::gitlab::client::{
     GitlabError, HookEvents, NewHook, ProjectRef, WebhookCleanup, bot_client,
-    delete_webhook_best_effort, user_client, version_supported,
+    delete_webhook_best_effort, hook_gone_after_not_found, user_client, version_supported,
 };
 use service::gitlab::install_state::{self, GitlabOAuthState, GitlabSelectPayload, LeftHook};
 use service::gitlab::projects;
@@ -297,8 +297,14 @@ async fn remove_left_hook(
             .await
         {
             Ok(()) => true,
-            // もう無い（GitLab で手で消した・プロジェクトを消した）
-            Err(error) if error.status() == Some(404) => true,
+            // もう無い（GitLab で手で消した）。読めないプロジェクトも 404 なので、読めて Maintainer
+            // 以上と確かめられたときだけ
+            Err(error)
+                if error.status() == Some(404)
+                    && hook_gone_after_not_found(&client, hook.repo_id).await =>
+            {
+                true
+            }
             Err(error) => {
                 tracing::warn!(
                     status = error.status(),

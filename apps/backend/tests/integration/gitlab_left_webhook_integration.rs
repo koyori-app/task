@@ -3,8 +3,9 @@
 //   （インスタンス・プロジェクト・宛先）が出る。解除できる人が GitLab の認可を通すと、その人のトークンで
 //   その Webhook を消し、設定画面へ `gitlab_webhook=removed` で戻る。選択トークンは作らない。控えは消える
 // - bot が消せたときは控えを作らない
-// - 利用者のトークンでも 403 のときは `gitlab_error=webhook_not_removed` で戻り、控えは残る。404（もう無い）は
-//   消せたと同じ
+// - 利用者のトークンでも 403 のときは `gitlab_error=webhook_not_removed` で戻り、控えは残る。404 は、同じ
+//   資格情報でプロジェクトが読め（id が同じ）、役が Maintainer 以上と読めたときだけ消せたと同じ。読めない（404）・
+//   役が 30・役が無い（管理者で member でない）・読みの 5xx と 429・id の違いは消せない側（利用者と bot の両方）
 // - 控えが無い（消した後・期限切れ）ときは認可を始めず 404
 // - 解除できない人は認可を始められず、状態にも控えは出ない。認可の後に権限を外されたら callback で断り、消さない。
 //   ほかの人の state は使えない
@@ -23,6 +24,7 @@ use entity::tenant_members::{self, TenantRole};
 use reqwest::StatusCode;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 use serde_json::Value;
+use service::gitlab::client::AccessLevel;
 use service::gitlab::install_state::{self, LeftHook};
 use url::Url;
 use uuid::Uuid;
@@ -294,10 +296,13 @@ async fn the_users_own_403_keeps_the_note_and_404_counts_as_removed() {
     );
     assert!(s.integration().await.get("left_webhook").is_some());
 
-    // GitLab で手で消した後（404）なら、消せたと同じ
+    // GitLab で手で消した後（404）で、その人がプロジェクトを読めて Maintainer 以上なら、消せたと同じ
     s.mock.reset().await;
     s.mock.mount_token_exchange().await;
     s.mount_delete(HOOK_ID, 403, 404).await;
+    s.mock
+        .mount_user_project(REPO_ID, "group/sub/app", AccessLevel::MAINTAINER)
+        .await;
     let location = s
         .callback(&s.removal_state().await)
         .await
@@ -472,4 +477,122 @@ async fn a_note_for_an_instance_outside_the_allowlist_is_not_followed() {
             .unwrap_or_default()
             .is_empty()
     );
+}
+
+/// `DELETE` が 404 のときの、同じ資格情報でのプロジェクトの読みの答え。
+#[derive(Clone, Copy, Debug)]
+enum ProjectRead {
+    Status(u16),
+    /// `project_access` と `group_access` の役（無ければ null）
+    Levels(Option<i64>, Option<i64>),
+    NoPermissions,
+    OtherId,
+}
+
+/// 404 を「もう無い」と言えるか、の表。true の行だけ言える。
+const NOT_FOUND_CASES: [(ProjectRead, bool); 9] = [
+    (ProjectRead::Status(404), false),
+    (
+        ProjectRead::Levels(Some(AccessLevel::DEVELOPER), None),
+        false,
+    ),
+    (
+        ProjectRead::Levels(Some(AccessLevel::MAINTAINER), None),
+        true,
+    ),
+    // 継承した group の役
+    (ProjectRead::Levels(None, Some(AccessLevel::OWNER)), true),
+    // instance の管理者で member でない
+    (ProjectRead::Levels(None, None), false),
+    (ProjectRead::NoPermissions, false),
+    (ProjectRead::Status(503), false),
+    (ProjectRead::Status(429), false),
+    (ProjectRead::OtherId, false),
+];
+
+impl Setup {
+    /// `GET /projects/{REPO_ID}` を、`auth`（ヘッダ名と値）の要求にだけ `read` で答えさせる。
+    async fn mount_project_read(&self, auth: (&str, &str), read: ProjectRead) {
+        let body = |id: i64, permissions: Value| {
+            let mut project = self.mock.project_json(id, "group/sub/app", 0);
+            match permissions {
+                Value::Null => {
+                    project.as_object_mut().unwrap().remove("permissions");
+                }
+                permissions => project["permissions"] = permissions,
+            }
+            ResponseTemplate::new(200).set_body_json(project)
+        };
+        let access = |level: Option<i64>| {
+            level.map_or(
+                Value::Null,
+                |l| serde_json::json!({ "access_level": l, "notification_level": 3 }),
+            )
+        };
+        let response = match read {
+            ProjectRead::Status(status) => ResponseTemplate::new(status),
+            ProjectRead::Levels(project, group) => body(
+                REPO_ID,
+                serde_json::json!({ "project_access": access(project), "group_access": access(group) }),
+            ),
+            ProjectRead::NoPermissions => body(REPO_ID, Value::Null),
+            ProjectRead::OtherId => body(
+                REPO_ID + 1,
+                serde_json::json!({ "project_access": access(Some(AccessLevel::OWNER)), "group_access": null }),
+            ),
+        };
+        Mock::given(method("GET"))
+            .and(path(self.mock.api(&format!("/projects/{REPO_ID}"))))
+            .and(header(auth.0, auth.1))
+            .respond_with(response)
+            .mount(&self.mock.server)
+            .await;
+    }
+}
+
+/// 読めない private のプロジェクトも 404 なので、別の GitLab の利用者が押しても「消しました」としない
+#[tokio::test]
+async fn a_users_404_counts_as_removed_only_when_the_project_reads_as_maintainer() {
+    for (read, gone) in NOT_FOUND_CASES {
+        let s = setup().await;
+        s.link(REPO_ID).await;
+        s.mount_delete(HOOK_ID, 403, 404).await;
+        s.mount_project_read(("authorization", user_auth().as_str()), read)
+            .await;
+        s.disconnect().await;
+        let location = s
+            .callback(&s.removal_state().await)
+            .await
+            .expect("redirect");
+        let expected = if gone {
+            "gitlab_webhook=removed"
+        } else {
+            "gitlab_error=webhook_not_removed"
+        };
+        assert!(location.contains(expected), "{read:?}: {location}");
+        assert_eq!(
+            s.integration().await.get("left_webhook").is_some(),
+            !gone,
+            "{read:?}: 控え"
+        );
+    }
+}
+
+/// bot の側も同じ。言えないときは控えを置き、利用者の道へ回す
+#[tokio::test]
+async fn a_bots_404_counts_as_removed_only_when_the_project_reads_as_maintainer() {
+    for (read, gone) in NOT_FOUND_CASES {
+        let s = setup().await;
+        s.link(REPO_ID).await;
+        s.mount_delete(HOOK_ID, 404, 204).await;
+        s.mount_project_read(("private-token", GITLAB_BOT_TOKEN), read)
+            .await;
+        let body = s.disconnect().await;
+        assert_eq!(body["webhook_removed"], gone, "{read:?}");
+        assert_eq!(
+            s.integration().await.get("left_webhook").is_some(),
+            !gone,
+            "{read:?}: 控え"
+        );
+    }
 }
