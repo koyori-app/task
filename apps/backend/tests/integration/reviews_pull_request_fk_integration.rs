@@ -710,3 +710,97 @@ async fn the_author_is_not_notified_of_their_own_round() {
 
     fx.cleanup().await;
 }
+
+/// 起票（プロジェクト行 → PR 行）と要約ジョブ（PR 行 → プロジェクト行）が同じ PR で重なっても循環しない。
+/// 在る PR 行に INSERT を試すと、ジョブの UPDATE の確定を待って deadlock になる
+#[tokio::test]
+async fn submitting_does_not_deadlock_with_the_summary_job_on_an_existing_pull_request() {
+    use sea_orm::{QuerySelect, TransactionTrait};
+
+    let app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let token = token(&app, owner.id, &tp).await;
+    let review = submit(&app, &tp, &token, 7).await;
+    let row = pull_request(&app, round(&app, &review).await.pull_request_id).await;
+    let repo = service::reviews::RepoRef::unlinked();
+
+    // 起票の側: プロジェクト行を掴む
+    let submit_txn = app.state.db.begin().await.expect("begin submit");
+    service::reviews::next_round(&submit_txn, tp.project_id, &repo, 7)
+        .await
+        .expect("next round");
+
+    // ジョブの側: PR 行を更新してから、プロジェクト行を待つ
+    let (updated, wait_updated) = tokio::sync::oneshot::channel();
+    let db = app.state.db.clone();
+    let job = tokio::spawn(async move {
+        let txn = db.begin().await?;
+        service::reviews::record_pull_request_meta(&txn, row.id, row.updated_at, "題", None, None)
+            .await?;
+        updated.send(()).expect("signal");
+        entity::projects::Entity::find_by_id(tp.project_id)
+            .lock(sea_orm::sea_query::LockType::Update)
+            .one(&txn)
+            .await?;
+        txn.commit().await
+    });
+    wait_updated
+        .await
+        .expect("job updated the pull request row");
+
+    let id = service::reviews::ensure_pull_request_row(&submit_txn, tp.project_id, &repo, 7)
+        .await
+        .expect("ensure must not wait for the job");
+    assert_eq!(id, row.id);
+    submit_txn.commit().await.expect("commit submit");
+    job.await.expect("join").expect("the job must not deadlock");
+    assert_eq!(pull_request(&app, row.id).await.title, "題");
+}
+
+/// ホストから読む間に PR 行が変わっていたら（webhook が新しい head を書いた）、ジョブのメタは書かない
+#[tokio::test]
+async fn pull_request_meta_is_not_written_over_a_row_that_changed_since_it_was_read() {
+    let app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let token = token(&app, owner.id, &tp).await;
+    let review = submit(&app, &tp, &token, 7).await;
+    let seen = pull_request(&app, round(&app, &review).await.pull_request_id).await;
+    webhook(
+        &app,
+        tp.project_id,
+        &ForgeRepo {
+            host: String::new(),
+            host_url: String::new(),
+            repo_owner: String::new(),
+            repo_name: String::new(),
+        },
+        7,
+        HEAD,
+        "2026-10-01T00:00:00Z",
+        false,
+    )
+    .await;
+    let pushed = pull_request(&app, seen.id).await;
+    assert!(pushed.updated_at > seen.updated_at);
+
+    let record = |seen_updated_at| {
+        service::reviews::record_pull_request_meta(
+            &app.state.db,
+            seen.id,
+            seen_updated_at,
+            "古い題",
+            Some("someone"),
+            Some("0000000000000000000000000000000000000000"),
+        )
+    };
+    record(seen.updated_at).await.expect("stale write");
+    assert_eq!(pull_request(&app, seen.id).await, pushed);
+
+    // 対照: 読んでから変わっていなければ書く
+    record(pushed.updated_at).await.expect("fresh write");
+    let after = pull_request(&app, seen.id).await;
+    assert_eq!(after.title, "古い題");
+    assert_ne!(after.head_sha, pushed.head_sha);
+}

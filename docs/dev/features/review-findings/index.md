@@ -308,7 +308,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 | `carried_from_review_id` | 引き継ぎの写しのとき、元のラウンド。元のラウンドが消えたら NULL |
 | `carried_by` | 引き継いだ利用者。写しのラウンドかどうかの判定はこの列で行う（レビューに数えない） |
 
-PR の題・作者・現在の head は `reviews` に持たず、PR 行の `title`・`author_handle`・`head_sha` を読む。webhook が入れ、webhook を受けていない PR 行には要約ジョブがホストから読んで入れる。
+PR の題・作者・現在の head は `reviews` に持たず、PR 行の `title`・`author_handle`・`head_sha` を読む。webhook が入れ、要約ジョブもホストから読んで入れる（読む間に PR 行が変わっていたら入れない）。
 
 `review_findings`（指摘）の列は次のとおりである。
 
