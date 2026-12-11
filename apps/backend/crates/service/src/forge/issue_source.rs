@@ -5,7 +5,7 @@
 
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, prelude::Uuid};
 
-use crate::forge::integration::Integration;
+use crate::forge::integration::{self, Integration};
 use entity::{forge_integrations, github_issue_links};
 use payload::forge::TaskForgeIssue;
 
@@ -22,7 +22,9 @@ pub async fn find_for_task<C: ConnectionTrait>(
     else {
         return Ok(None);
     };
-    let integration = Integration::try_from(integration)?;
+    let Some(integration) = integration::resolve(db, vec![integration]).await?.pop() else {
+        return Ok(None);
+    };
     let (owner, name) = (integration.repo_owner(), integration.repo_name());
     Ok(Some(TaskForgeIssue {
         host: integration.host().to_owned(),

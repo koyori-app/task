@@ -8,7 +8,8 @@ use axum::{
 use axum_valid::Valid;
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, Statement, prelude::Uuid,
+    ColumnTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder, Statement,
+    prelude::Uuid,
 };
 use std::collections::HashMap;
 
@@ -17,7 +18,7 @@ use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
 use crate::openapi::CrudErrors;
-use entity::{forge_branch_links, projects, tasks};
+use entity::{forge_branch_links, forge_repositories, projects, tasks};
 use payload::forge::{
     LinkTaskPullRequestRequest, SetTaskPullRequestRoleRequest, TaskForgeBranch, TaskForgeCommit,
     TaskForgePullRequest, TaskForgePullRequestRef, TaskForgeResponse,
@@ -144,9 +145,10 @@ pub async fn get_task_forge(
     );
     let commits = CommitRow::find_by_statement(Statement::from_sql_and_values(
         backend,
-        "SELECT c.id, c.host, c.host_url, c.repo_owner, c.repo_name, c.sha, c.message,
-                c.author_handle, c.author_name, c.committed_at, c.html_url
+        "SELECT c.id, r.host, r.host_url, r.owner AS repo_owner, r.name AS repo_name, c.sha,
+                c.message, c.author_handle, c.author_name, c.committed_at, c.html_url
          FROM forge_commits c
+         JOIN forge_repositories r ON r.id = c.repository_id
          JOIN forge_commit_links l ON l.commit_id = c.id
          WHERE l.task_id = $1
          ORDER BY c.committed_at DESC, c.id DESC",
@@ -197,12 +199,11 @@ async fn task_branches(state: &AppState, task_id: Uuid) -> Result<Vec<TaskForgeB
             state.db.get_database_backend(),
             "SELECT b.id AS owner, p.number, p.state, p.html_url
              FROM forge_branch_links b
+             JOIN forge_repositories r ON r.id = b.repository_id
              JOIN forge_pull_requests p
-               ON p.project_id = b.project_id
-              AND p.host = b.host AND p.host_url = b.host_url
-              AND p.repo_owner = b.repo_owner AND p.repo_name = b.repo_name
+               ON p.repository_id = b.repository_id
               AND p.head_branch = b.branch
-              AND p.head_repo_owner = b.repo_owner AND p.head_repo_name = b.repo_name
+              AND p.head_repo_owner = r.owner AND p.head_repo_name = r.name
              WHERE b.task_id = $1
              ORDER BY p.number, p.id",
             [task_id.into()],
@@ -214,21 +215,30 @@ async fn task_branches(state: &AppState, task_id: Uuid) -> Result<Vec<TaskForgeB
         .filter(forge_branch_links::Column::TaskId.eq(task_id))
         .order_by_desc(forge_branch_links::Column::CreatedAt)
         .order_by_desc(forge_branch_links::Column::Id)
+        .find_also_related(forge_repositories::Entity)
         .all(&state.db)
         .await?
         .into_iter()
-        .map(|row| TaskForgeBranch {
-            id: row.id,
-            host: row.host,
-            host_url: row.host_url,
-            repo_owner: row.repo_owner,
-            repo_name: row.repo_name,
-            branch: row.branch,
-            html_url: row.html_url,
-            created_at: row.created_at.into(),
-            pull_requests: pull_requests.remove(&row.id).unwrap_or_default(),
+        .map(|(row, repository)| {
+            let repository = repository.ok_or_else(|| {
+                DbErr::Custom(format!(
+                    "forge_branch_links {} が指す forge_repositories が無い",
+                    row.id
+                ))
+            })?;
+            Ok(TaskForgeBranch {
+                id: row.id,
+                host: repository.host,
+                host_url: repository.host_url,
+                repo_owner: repository.owner,
+                repo_name: repository.name,
+                branch: row.branch,
+                html_url: row.html_url,
+                created_at: row.created_at.into(),
+                pull_requests: pull_requests.remove(&row.id).unwrap_or_default(),
+            })
         })
-        .collect())
+        .collect::<Result<_, DbErr>>()?)
 }
 
 /// タスクに結ばれた PR を参照元ごとの行からまとめる。`only` を渡すとその PR だけ
@@ -257,17 +267,19 @@ async fn task_pull_requests(
     Ok(
         PullRequestRow::find_by_statement(Statement::from_sql_and_values(
             db.get_database_backend(),
-            "SELECT p.id, p.project_id, p.host, p.host_url, p.repo_owner, p.repo_name, p.number,
+            "SELECT p.id, p.project_id, fr.host, fr.host_url, fr.owner AS repo_owner,
+                fr.name AS repo_name, p.number,
                 p.title, p.author_handle, p.state, p.html_url, p.merged_at, p.merge_effects_processed_at,
                 p.commits_complete, p.head_branch,
                 string_agg(l.source, ',' ORDER BY l.source) AS sources,
                 bool_or(l.closes) AS closes,
                 r.role AS role_override
          FROM forge_pull_requests p
+         JOIN forge_repositories fr ON fr.id = p.repository_id
          JOIN forge_pull_request_links l ON l.pull_request_id = p.id
          LEFT JOIN forge_pull_request_roles r ON r.pull_request_id = p.id AND r.task_id = $1
          WHERE l.task_id = $1 AND ($2::uuid IS NULL OR p.id = $2)
-         GROUP BY p.id, r.role
+         GROUP BY p.id, fr.id, r.role
          ORDER BY p.created_at DESC, p.id DESC",
             [task.id.into(), only.into()],
         ))

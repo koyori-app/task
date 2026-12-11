@@ -168,7 +168,9 @@ impl Fx {
             .await
             .expect("query integration")
             .expect("integration row");
-        (row.repo_owner, row.repo_name)
+        let repository =
+            crate::common::forge_repository(&self.app.state.db, row.repository_id).await;
+        (repository.owner, repository.name)
     }
 
     /// API の応答のコミット。タスクを参照するので結ばれる
@@ -257,12 +259,13 @@ async fn a_merge_request_is_stored_under_its_iid_and_followed_to_merge() {
     assert_eq!(rows.len(), 1);
     let row = &rows[0];
     assert_eq!(row.number, 12, "番号は iid（`!12`）。id ではない");
+    let repository = crate::common::forge_repository(&fx.app.state.db, row.repository_id).await;
     assert_eq!(
-        (row.host.as_str(), row.host_url.as_str()),
+        (repository.host.as_str(), repository.host_url.as_str()),
         ("gitlab", fx.gitlab.url.as_str())
     );
     assert_eq!(
-        (row.repo_owner.as_str(), row.repo_name.as_str()),
+        (repository.owner.as_str(), repository.name.as_str()),
         ("group/sub", "app")
     );
     assert_eq!(row.head_sha.as_deref(), Some(SHA256));
@@ -376,8 +379,9 @@ async fn a_rename_is_confirmed_with_the_bot_before_the_row_is_rewritten() {
         ("Moved/Deeper/Group".into(), "renamed".into())
     );
     let row = &fx.pull_requests().await[0];
+    let repository = crate::common::forge_repository(&fx.app.state.db, row.repository_id).await;
     assert_eq!(
-        (row.repo_owner.as_str(), row.repo_name.as_str()),
+        (repository.owner.as_str(), repository.name.as_str()),
         ("Moved/Deeper/Group", "renamed")
     );
 }

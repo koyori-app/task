@@ -141,7 +141,9 @@ impl Fx {
             .await
             .expect("query row")
             .expect("row");
-        (row.repo_owner, row.repo_name)
+        let repository =
+            crate::common::forge_repository(&self.app.state.db, row.repository_id).await;
+        (repository.owner, repository.name)
     }
 
     fn repository(&self, owner: &str, name: &str) -> Value {

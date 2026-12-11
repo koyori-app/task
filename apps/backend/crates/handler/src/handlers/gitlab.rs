@@ -21,8 +21,8 @@ use forge_gitlab::webhook::SigningToken;
 use job::github_webhook::{self, GithubWebhookJob};
 use payload::gitlab::*;
 use rand::Rng;
+use sea_orm::TransactionTrait;
 use sea_orm::prelude::Uuid;
-use sea_orm::{ActiveModelTrait, TransactionTrait};
 use service::forge::events::{ForgeEvent, ForgeRepo};
 use service::forge::integration::{self, GITLAB_HOST, GitlabIntegration as GitlabRow, Integration};
 use service::gitlab::client::{
@@ -481,7 +481,8 @@ pub async fn connect_gitlab_project(
             }
             None => None,
         };
-        let inserted = integration::new_gitlab(
+        let inserted = integration::insert_gitlab(
+            &txn,
             integration_id,
             project_id,
             &host_url,
@@ -493,7 +494,6 @@ pub async fn connect_gitlab_project(
             auth.user_id,
             chrono::Utc::now().fixed_offset(),
         )
-        .insert(&txn)
         .await;
         match inserted {
             Ok(_) => {}
@@ -743,7 +743,7 @@ async fn ingest(
     if format!("{owner}/{name}").eq_ignore_ascii_case(&current) {
         return Ok(Ok(events));
     }
-    integration::rename_gitlab(&state.db, row.id, &owner, &name)
+    integration::rename_gitlab(&state.db, row, &owner, &name)
         .await
         .map_err(|e| WebhookError::Internal(e.into()))?;
     let repo = ForgeRepo {

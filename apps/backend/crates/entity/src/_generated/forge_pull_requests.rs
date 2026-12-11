@@ -8,16 +8,7 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    #[sea_orm(unique_key = "uq_forge_pull_requests_repo_number")]
     pub project_id: Uuid,
-    #[sea_orm(unique_key = "uq_forge_pull_requests_repo_number")]
-    pub host: String,
-    #[sea_orm(unique_key = "uq_forge_pull_requests_repo_number")]
-    pub host_url: String,
-    #[sea_orm(unique_key = "uq_forge_pull_requests_repo_number")]
-    pub repo_owner: String,
-    #[sea_orm(unique_key = "uq_forge_pull_requests_repo_number")]
-    pub repo_name: String,
     #[sea_orm(unique_key = "uq_forge_pull_requests_repo_number")]
     pub number: i32,
     pub title: String,
@@ -36,10 +27,20 @@ pub struct Model {
     pub head_repo_owner: Option<String>,
     pub head_repo_name: Option<String>,
     pub draft: Option<bool>,
+    #[sea_orm(unique_key = "uq_forge_pull_requests_repo_number")]
+    pub repository_id: Uuid,
     #[sea_orm(has_many)]
     pub forge_pull_request_links: HasMany<super::forge_pull_request_links::Entity>,
     #[sea_orm(has_many)]
     pub forge_pull_request_roles: HasMany<super::forge_pull_request_roles::Entity>,
+    #[sea_orm(
+        belongs_to,
+        from = "repository_id",
+        to = "id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    pub forge_repositories: HasOne<super::forge_repositories::Entity>,
     #[sea_orm(
         belongs_to,
         from = "project_id",

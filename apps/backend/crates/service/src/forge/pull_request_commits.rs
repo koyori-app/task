@@ -45,12 +45,13 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<PullRequestCommitsPage, anyhow::Error>>,
 {
+    // 読むだけなので、リポジトリの行は作らない
+    let Some(repository_id) = super::repository::find(db, project_id, repo).await? else {
+        return Ok(());
+    };
     let Some(pull_request) = forge_pull_requests::Entity::find()
         .filter(forge_pull_requests::Column::ProjectId.eq(project_id))
-        .filter(forge_pull_requests::Column::Host.eq(&repo.host))
-        .filter(forge_pull_requests::Column::HostUrl.eq(&repo.host_url))
-        .filter(forge_pull_requests::Column::RepoOwner.eq(&repo.repo_owner))
-        .filter(forge_pull_requests::Column::RepoName.eq(&repo.repo_name))
+        .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
         .filter(forge_pull_requests::Column::Number.eq(number))
         .one(db)
         .await?

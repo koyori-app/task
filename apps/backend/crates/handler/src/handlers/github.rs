@@ -7,9 +7,7 @@ use axum::{
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::prelude::Uuid;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
-};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, TransactionTrait};
 use sha2::Sha256;
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
@@ -903,6 +901,7 @@ async fn upsert_integration(
             integration::update_github(
                 &txn,
                 model.id,
+                project_id,
                 installation_id,
                 repo_owner,
                 repo_name,
@@ -912,7 +911,8 @@ async fn upsert_integration(
             .await?;
         } else {
             // 同時の接続（ほかのホストを含む）とは project_id の UNIQUE で 1 本だけが通る
-            integration::new_github(
+            integration::insert_github(
+                &txn,
                 project_id,
                 installation_id,
                 repo_owner,
@@ -922,7 +922,6 @@ async fn upsert_integration(
                 user_id,
                 now.into(),
             )
-            .insert(&txn)
             .await
             .map_err(|e| {
                 if common::db::is_postgres_unique_violation(&e) {
@@ -1647,9 +1646,15 @@ pub async fn github_webhook(
             .filter(forge_integrations::Column::InstallationId.eq(installation_id));
 
         if let Some((ref owner, ref name)) = repo_filter {
-            query = query
-                .filter(forge_integrations::Column::RepoOwner.eq(owner.as_str()))
-                .filter(forge_integrations::Column::RepoName.eq(name.as_str()));
+            query = query.filter(forge_integrations::Column::RepositoryId.in_subquery(
+                service::forge::repository::ids_by_name(
+                    integration::GITHUB_HOST,
+                    integration::GITHUB_HOST_URL,
+                    owner,
+                    name,
+                    false,
+                ),
+            ));
         }
 
         let integrations = query.all(&state.db).await?;

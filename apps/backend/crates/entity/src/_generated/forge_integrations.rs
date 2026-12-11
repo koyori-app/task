@@ -11,8 +11,6 @@ pub struct Model {
     #[sea_orm(unique)]
     pub project_id: Uuid,
     pub installation_id: Option<i64>,
-    pub repo_owner: String,
-    pub repo_name: String,
     #[sea_orm(column_type = "Text", nullable)]
     pub access_token_enc: Option<String>,
     pub token_expires_at: Option<DateTimeWithTimeZone>,
@@ -24,8 +22,17 @@ pub struct Model {
     pub webhook_id: Option<i64>,
     #[sea_orm(column_type = "Text", nullable)]
     pub webhook_secret_enc: Option<String>,
+    pub repository_id: Uuid,
     #[sea_orm(has_many)]
     pub github_issue_links: HasMany<super::github_issue_links::Entity>,
+    #[sea_orm(
+        belongs_to,
+        from = "repository_id",
+        to = "id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    pub forge_repositories: HasOne<super::forge_repositories::Entity>,
     #[sea_orm(
         belongs_to,
         from = "project_id",

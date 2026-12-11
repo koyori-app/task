@@ -11,8 +11,8 @@ async fn up_creates_the_whole_schema_and_is_idempotent() {
     let db = scratch_db("initial_up").await;
     Migrator::up(&db, None).await.expect("up");
 
-    // 業務の表 62 + seaql_migrations
-    assert_eq!(table_count(&db).await, "63");
+    // 業務の表 63（初期スキーマの 62 + forge_repositories）+ seaql_migrations
+    assert_eq!(table_count(&db).await, "64");
     let indexes = rows(
         &db,
         "SELECT indexname::text FROM pg_indexes WHERE schemaname = 'public'
@@ -24,7 +24,7 @@ async fn up_creates_the_whole_schema_and_is_idempotent() {
     assert_eq!(rows(&db, settings).await, ["1"]);
 
     Migrator::up(&db, None).await.expect("second up");
-    assert_eq!(table_count(&db).await, "63");
+    assert_eq!(table_count(&db).await, "64");
     assert_eq!(rows(&db, settings).await, ["1"]);
 }
 
@@ -71,8 +71,8 @@ async fn down_refuses_to_drop_the_schema() {
     let db = scratch_db("initial_down").await;
     Migrator::up(&db, None).await.expect("up");
 
-    // 1 本目（増分）の down は別のトランザクションで確定するので、その索引だけが消える
-    let err = Migrator::down(&db, Some(2)).await.expect_err("down");
+    // 増分 2 本の down は別のトランザクションで確定するので、その索引と forge_repositories だけが消える
+    let err = Migrator::down(&db, Some(3)).await.expect_err("down");
     assert!(err.to_string().contains("fresh"), "{err}");
     assert_eq!(table_count(&db).await, "63");
 }

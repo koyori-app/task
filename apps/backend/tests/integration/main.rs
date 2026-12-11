@@ -34,6 +34,7 @@ mod forge_manual_pull_request_links_integration;
 mod forge_merge_effects_integration;
 mod forge_pull_request_links_integration;
 mod forge_pull_request_roles_integration;
+mod forge_repositories_integration;
 mod forge_reviews_integration;
 mod forgejo_http_integration;
 mod forgejo_issue_sync_integration;

@@ -1714,7 +1714,9 @@ async fn github_http_integration_suite() {
             .await
             .expect("query integrations");
         assert_eq!(rows.len(), 1, "1 プロジェクト = 1 連携のまま");
-        assert_eq!(rows[0].repo_name, "repo-9");
+        let repository =
+            crate::common::forge_repository(&app.state.db, rows[0].repository_id).await;
+        assert_eq!(repository.name, "repo-9");
 
         // 連携済みプロジェクトでは、その installation の選択トークンしか受け付けない
         // （別タブに残った古いトークンで連携先が巻き戻らない）
@@ -3045,6 +3047,7 @@ async fn forgejo_project_scenarios(app: &mut TestApp) {
     let written = service::forge::integration::update_github(
         &app.state.db,
         forgejo_row.id,
+        forgejo_row.project_id,
         shared_id,
         "acme",
         "repo-2",

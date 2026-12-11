@@ -136,13 +136,10 @@ where
     if !super::integration::hold_generation(&txn, generation).await? {
         return Ok(false);
     }
+    let repository_id = super::repository::ensure(&txn, project_id, repo).await?;
 
     let existing = forge_pull_requests::Entity::find()
-        .filter(forge_pull_requests::Column::ProjectId.eq(project_id))
-        .filter(forge_pull_requests::Column::Host.eq(&repo.host))
-        .filter(forge_pull_requests::Column::HostUrl.eq(&repo.host_url))
-        .filter(forge_pull_requests::Column::RepoOwner.eq(&repo.repo_owner))
-        .filter(forge_pull_requests::Column::RepoName.eq(&repo.repo_name))
+        .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
         .filter(forge_pull_requests::Column::Number.eq(number))
         .one(&txn)
         .await?;
@@ -168,15 +165,15 @@ where
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             txn.get_database_backend(),
-            "INSERT INTO forge_pull_requests (id, project_id, host, host_url, repo_owner, repo_name,
+            "INSERT INTO forge_pull_requests (id, project_id, repository_id,
                                               number, title, author_handle, state, head_sha, html_url,
                                               merged_at, host_updated_at, merge_effects_processed_at,
                                               merge_effects_acknowledged_by, commits_complete,
                                               created_at, updated_at, head_branch,
                                               head_repo_owner, head_repo_name, draft)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NULL, NULL, false,
-                     now(), now(), $15, $16, $17, $18)
-             ON CONFLICT (project_id, host, host_url, repo_owner, repo_name, number) DO UPDATE SET
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, NULL, false,
+                     now(), now(), $12, $13, $14, $15)
+             ON CONFLICT (repository_id, number) DO UPDATE SET
                  draft = COALESCE(EXCLUDED.draft, forge_pull_requests.draft),
                  title = EXCLUDED.title,
                  head_branch = EXCLUDED.head_branch,
@@ -197,10 +194,7 @@ where
             [
                 Uuid::new_v4().into(),
                 project_id.into(),
-                repo.host.clone().into(),
-                repo.host_url.clone().into(),
-                repo.repo_owner.clone().into(),
-                repo.repo_name.clone().into(),
+                repository_id.into(),
                 number.into(),
                 snapshot.title.clone().into(),
                 snapshot.author_handle.clone().into(),
@@ -371,27 +365,25 @@ pub async fn link_manually(
 ) -> Result<Uuid, anyhow::Error> {
     let txn = db.begin().await?;
     lock_pull_request(&txn, project_id, repo, number).await?;
+    let repository_id = super::repository::ensure(&txn, project_id, repo).await?;
     // 既存行は変えない（DO UPDATE は RETURNING で行を返させるためだけ）
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
             txn.get_database_backend(),
-            "INSERT INTO forge_pull_requests (id, project_id, host, host_url, repo_owner, repo_name,
+            "INSERT INTO forge_pull_requests (id, project_id, repository_id,
                                               number, title, author_handle, state, head_sha, html_url,
                                               merged_at, host_updated_at, merge_effects_processed_at,
                                               merge_effects_acknowledged_by, commits_complete,
                                               created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, '', '', 'unknown', NULL, $8, NULL, NULL, NULL, NULL,
+             VALUES ($1, $2, $3, $4, '', '', 'unknown', NULL, $5, NULL, NULL, NULL, NULL,
                      false, now(), now())
-             ON CONFLICT (project_id, host, host_url, repo_owner, repo_name, number)
+             ON CONFLICT (repository_id, number)
                  DO UPDATE SET updated_at = forge_pull_requests.updated_at
              RETURNING id, title, author_handle, state, html_url",
             [
                 Uuid::new_v4().into(),
                 project_id.into(),
-                repo.host.clone().into(),
-                repo.host_url.clone().into(),
-                repo.repo_owner.clone().into(),
-                repo.repo_name.clone().into(),
+                repository_id.into(),
                 number.into(),
                 html_url.into(),
             ],
@@ -465,7 +457,7 @@ pub async fn unlink(
         Some(user_id),
         PULL_REQUEST_UNLINKED_EVENT,
         serde_json::json!({
-            "host": pull_request.host,
+            "host": super::repository::get(&txn, pull_request.repository_id).await?.host,
             "number": pull_request.number,
             "html_url": pull_request.html_url,
             "pull_request_id": pull_request_id,

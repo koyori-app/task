@@ -812,12 +812,13 @@ pub async fn notify_pull_request_merged<C: ConnectionTrait>(
     else {
         return Ok(());
     };
+    let repo = crate::forge::repository::get(db, pr.repository_id).await?;
     let payload = serde_json::json!({
         "number": pr.number,
         "title": pr.title,
         "html_url": pr.html_url,
-        "repo_owner": pr.repo_owner,
-        "repo_name": pr.repo_name,
+        "repo_owner": repo.repo_owner,
+        "repo_name": repo.repo_name,
     });
 
     // (宛先, 通知のプロジェクト, タスク)。先に並べたものが優先される
@@ -856,10 +857,10 @@ pub async fn notify_pull_request_merged<C: ConnectionTrait>(
     // shortcut: レビューとは自然キー（ホストを含む）で結ぶ。FK 付け替え時に pull_request_id へ
     let reviewers = reviews::Entity::find()
         .filter(reviews::Column::ProjectId.eq(pr.project_id))
-        .filter(reviews::Column::Host.eq(pr.host.clone()))
-        .filter(reviews::Column::HostUrl.eq(pr.host_url.clone()))
-        .filter(reviews::Column::RepoOwner.eq(pr.repo_owner.clone()))
-        .filter(reviews::Column::RepoName.eq(pr.repo_name.clone()))
+        .filter(reviews::Column::Host.eq(repo.host))
+        .filter(reviews::Column::HostUrl.eq(repo.host_url))
+        .filter(reviews::Column::RepoOwner.eq(repo.repo_owner))
+        .filter(reviews::Column::RepoName.eq(repo.repo_name))
         .filter(reviews::Column::PrNumber.eq(pr.number))
         .all(db)
         .await?;
