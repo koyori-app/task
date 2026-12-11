@@ -113,14 +113,7 @@ pub async fn list_assignable_users(
             Err(AppError::Forbidden | AppError::ForbiddenDetail(_)) => false,
             Err(error) => return Err(error),
         };
-    // オーナーの所属はテナントの行にある（`OrgProfile::resolve`）。読めない主体には引かない
-    let tenant = if can_read_org {
-        tenants::Entity::find_by_id(tenant_id)
-            .one(&state.db)
-            .await?
-    } else {
-        None
-    };
+    // 所属は所属行にある（オーナーも持つ）。読めない主体には引かない
     let members: HashMap<Uuid, tenant_members::Model> = if can_read_org {
         tenant_members::Entity::find()
             .filter(tenant_members::Column::TenantId.eq(tenant_id))
@@ -136,10 +129,7 @@ pub async fn list_assignable_users(
     let users = users
         .into_iter()
         .map(|user| {
-            let org = tenant
-                .as_ref()
-                .map(|tenant| OrgProfile::resolve(tenant, user.id, members.get(&user.id)))
-                .unwrap_or_default();
+            let org = OrgProfile::from_member(members.get(&user.id));
             AssignableUserResponse::from_parts(user, org)
         })
         .collect();
@@ -361,10 +351,6 @@ async fn would_drop_last_admin<C: ConnectionTrait>(
     }
 
     // 在籍確認は 1 人ずつ引かずまとめて引く（Admin の人数分クエリを出さない）
-    let owner_id = tenants::Entity::find_by_id(tenant_id)
-        .one(db)
-        .await?
-        .map(|t| t.owner_id);
     let member_ids: HashSet<Uuid> = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .filter(tenant_members::Column::UserId.is_in(admin_ids.clone()))
@@ -376,7 +362,7 @@ async fn would_drop_last_admin<C: ConnectionTrait>(
         .into_iter()
         .collect();
 
-    let active = |user_id: Uuid| owner_id == Some(user_id) || member_ids.contains(&user_id);
+    let active = |user_id: Uuid| member_ids.contains(&user_id);
     let target_is_active_admin = admin_ids.contains(&target_user_id) && active(target_user_id);
     let remaining = admin_ids
         .iter()

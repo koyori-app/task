@@ -16,8 +16,7 @@ use crate::extractors::AuthUser;
 use crate::handlers::project_members;
 use crate::openapi::CrudErrors;
 use entity::{
-    project_members as project_members_entity, projects, scopes::Scope, tenant_members, tenants,
-    users,
+    project_members as project_members_entity, projects, scopes::Scope, tenant_members, users,
 };
 use payload::tenant_members::*;
 use payload::tenants::TenantMembershipKind;
@@ -78,44 +77,6 @@ async fn find_member(
         .ok_or(AppError::NotFound)
 }
 
-/// 所属行の無いオーナー本人が、自分の所属をテナントの行へ保存する。
-///
-/// `tenant_members` に行を足すと、通知の宛先や「最後の Admin」の数え方までオーナーを
-/// メンバーとして扱い始めるので足さない（apps/backend/docs/tenant-project-authz.md）。
-/// 開くのは本人の所属だけで、他の人がオーナーの所属を変える口にも、オーナーのロールを
-/// 変える口にもしない。どちらも行の無い相手への PUT として従来どおり 404 にする
-async fn update_owner_org_profile(
-    state: &AppState,
-    actor_id: Uuid,
-    tenant_id: Uuid,
-    user_id: Uuid,
-    payload: UpdateTenantMemberRequest,
-) -> Result<TenantMemberResponse, AppError> {
-    let tenant = tenants::Entity::find_by_id(tenant_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if user_id != tenant.owner_id || actor_id != tenant.owner_id || payload.role.is_some() {
-        return Err(AppError::NotFound);
-    }
-    let user = users::Entity::find_by_id(user_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("tenant {tenant_id} has no owner row"))?;
-    let mut active: tenants::ActiveModel = tenant.into();
-    if let Some(department) = payload.department {
-        active.owner_department = Set(org_profile_value(&department));
-    }
-    if let Some(position) = payload.position {
-        active.owner_position = Set(org_profile_value(&position));
-    }
-    if let Some(team) = payload.team {
-        active.owner_team = Set(org_profile_value(&team));
-    }
-    let updated = active.update(&state.db).await?;
-    Ok(TenantMemberResponse::from_owner(&updated, user))
-}
-
 #[axum::debug_handler]
 #[utoipa::path(
     get,
@@ -138,29 +99,13 @@ pub async fn list_members(
     // （PAT は読み取りなので `read:tenant` を要求する）
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
 
-    let tenant = tenants::Entity::find_by_id(tenant_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
     let members = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .all(&state.db)
         .await?;
     let mut response = attach_users(&state, members).await?;
-
-    // owner は認可上 tenant_members に行を持たないが、メンバー管理画面では
-    // 常に表示できる必要がある。実在するメンバー行とは区別して synthetic row を返す。
-    // ロール変更と削除の対象にはせず、本人が所属を直す PUT だけを受ける（`update_owner_org_profile`）。
-    if !response
-        .iter()
-        .any(|member| member.user_id == tenant.owner_id)
-    {
-        let owner = users::Entity::find_by_id(tenant.owner_id)
-            .one(&state.db)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("tenant {} has no owner row", tenant_id))?;
-        response.insert(0, TenantMemberResponse::from_owner(&tenant, owner));
-    }
+    // オーナーの行を先頭に出す（ほかの並びは保つ）
+    response.sort_by_key(|member| !member.role.is_owner());
 
     Ok(Json(response))
 }
@@ -189,14 +134,9 @@ pub async fn get_user_profile(
     auth.require_scope(Scope::ReadTenant)?;
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
 
-    let tenant = tenants::Entity::find_by_id(tenant_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
     let member = find_member_row(&state, tenant_id, user_id).await?;
     // users はテナント横断の表なので、テナントに関わらない人は 403 ではなく 404 にして存在を明かさない
     let visible = member.is_some()
-        || user_id == tenant.owner_id
         || !explicit_member_project_ids(&state.db, tenant_id, user_id)
             .await?
             .is_empty();
@@ -207,15 +147,13 @@ pub async fn get_user_profile(
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    // 部署・役職・チームはメンバーなら所属行、オーナーならテナントの行。客分では null
-    let org = OrgProfile::resolve(&tenant, user_id, member.as_ref());
-    // ここに来るのはオーナー・所属行あり・明示のプロジェクトメンバーのどれかなので、残りは客分
-    let membership = if user_id == tenant.owner_id {
-        TenantMembershipKind::Owner
-    } else if member.is_some() {
-        TenantMembershipKind::Member
-    } else {
-        TenantMembershipKind::Guest
+    // 部署・役職・チームは所属行（オーナーも持つ）。客分では null
+    let org = OrgProfile::from_member(member.as_ref());
+    // ここに来るのは所属行あり・明示のプロジェクトメンバーのどちらかなので、行が無ければ客分
+    let membership = match &member {
+        Some(member) if member.role.is_owner() => TenantMembershipKind::Owner,
+        Some(_) => TenantMembershipKind::Member,
+        None => TenantMembershipKind::Guest,
     };
     Ok(Json(UserProfileResponse::from_parts(user, org, membership)))
 }
@@ -255,6 +193,12 @@ pub async fn add_member(
     if user.is_bot() && !payload.role.allowed_for_bot() {
         return Err(AppError::BadRequestDetail("bot-role-too-strong".into()));
     }
+    // `Owner` の行を作るのはテナントの作成だけ
+    if payload.role.is_owner() {
+        return Err(AppError::BadRequestDetail(
+            "owner-role-not-assignable".into(),
+        ));
+    }
     // 二重追加は UNIQUE (tenant_id, user_id) に任せる。
     // 事前に引いてから INSERT すると、同時に 2 回追加されたときに 500 になる
     let member = match (tenant_members::ActiveModel {
@@ -286,7 +230,7 @@ pub async fn add_member(
     path = "/{user_id}",
     tag = "Tenant Members",
     summary = "テナントメンバーの権限・所属を変更",
-    description = "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。所属行の無いオーナーには、本人だけが部署・役職・チームを送れる（role を付けた PUT と他の人の PUT は 404）。",
+    description = "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("user_id" = Uuid, Path, description = "ユーザーID"),
@@ -307,11 +251,11 @@ pub async fn update_member(
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
     require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
 
-    let Some(member) = find_member_row(&state, tenant_id, user_id).await? else {
-        let owner =
-            update_owner_org_profile(&state, auth.user_id, tenant_id, user_id, payload).await?;
-        return Ok(Json(owner));
-    };
+    let member = find_member(&state, tenant_id, user_id).await?;
+    // オーナーの行は本人だけが触れる（Admin に所属もロールも変えさせない）
+    if member.role.is_owner() && auth.user_id != user_id {
+        return Err(AppError::Forbidden);
+    }
     let user = users::Entity::find_by_id(user_id)
         .one(&state.db)
         .await?
@@ -323,6 +267,16 @@ pub async fn update_member(
             .is_some_and(|role| !role.allowed_for_bot())
     {
         return Err(AppError::BadRequestDetail("bot-role-too-strong".into()));
+    }
+    // `Owner` の行は作成の後に増えも減りもしない（譲渡の口は無い）
+    if payload
+        .role
+        .as_ref()
+        .is_some_and(|role| role.is_owner() != member.role.is_owner())
+    {
+        return Err(AppError::BadRequestDetail(
+            "owner-role-not-assignable".into(),
+        ));
     }
     let mut active: tenant_members::ActiveModel = member.into();
     if let Some(role) = payload.role {
@@ -370,7 +324,8 @@ pub async fn remove_member(
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    if user.is_bot() {
+    // オーナーの行は外せない（テナントの持ち主を失わせない）
+    if user.is_bot() || member.role.is_owner() {
         return Err(AppError::Forbidden);
     }
 

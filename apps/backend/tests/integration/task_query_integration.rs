@@ -532,12 +532,10 @@ async fn task_query_assignee_me_and_facet_counts() {
     let member = app.insert_user(false, false).await;
     crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, member.id).await;
     // ログイン中の利用者は fixture の持ち主。作成者の内訳は DB で書き換えて作る
-    let owner = entity::tenants::Entity::find_by_id(tp.tenant_id)
-        .one(&app.state.db)
+    let owner = service::access::tenant_owner_id(&app.state.db, tp.tenant_id)
         .await
         .unwrap()
-        .unwrap()
-        .owner_id;
+        .unwrap();
     let label = {
         let r = app
             .post_json_with_session(

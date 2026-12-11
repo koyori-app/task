@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use crate::forge::integration::{self, GithubIntegration, Integration};
 use common::cache::redis::RedisConnection;
 use common::settings::GithubAppSettings;
-use entity::{forge_integrations, project_members, projects, tenant_members, tenants};
+use entity::{forge_integrations, project_members, projects, tenant_members};
 use payload::github::{GithubSnippetQuery, GithubSnippetResponse};
 
 use super::client::api_base;
@@ -252,11 +252,7 @@ pub(crate) async fn find_candidates(
     user_id: Uuid,
     query: Select<forge_integrations::Entity>,
 ) -> Result<Vec<(Integration, Uuid)>, DbErr> {
-    let owned_tenants = Query::select()
-        .column(tenants::Column::Id)
-        .from(tenants::Entity)
-        .and_where(tenants::Column::OwnerId.eq(user_id))
-        .to_owned();
+    // オーナーも `Owner` の所属行を持つ
     let member_tenants = Query::select()
         .column(tenant_members::Column::TenantId)
         .from(tenant_members::Entity)
@@ -271,10 +267,6 @@ pub(crate) async fn find_candidates(
         .find_also_related(projects::Entity)
         .filter(
             Condition::any()
-                .add(
-                    Expr::col((projects::Entity, projects::Column::TenantId))
-                        .in_subquery(owned_tenants),
-                )
                 .add(
                     Expr::col((projects::Entity, projects::Column::TenantId))
                         .in_subquery(member_tenants),
