@@ -59,6 +59,15 @@ pub async fn apply_push<C: ConnectionTrait>(
         resolved.insert((target.key.clone(), target.seq_id), target);
     }
 
+    // リポジトリの行は、リンク先のプロジェクトの id の昇順に先に作る。コミットの並びの順に作ると、
+    // 同じリポジトリの別の push と逆の順になり、未確定の INSERT を互いに待って止まる
+    let mut target_projects: Vec<Uuid> = resolved.values().map(|t| t.project_id).collect();
+    target_projects.sort_unstable();
+    target_projects.dedup();
+    for target_project in target_projects {
+        super::repository::ensure(db, target_project, repo).await?;
+    }
+
     let mut authors: HashMap<String, Option<Uuid>> = HashMap::new();
     let mut visible: HashMap<(Uuid, Uuid), bool> = HashMap::new();
     for (commit, refs) in commits.iter().zip(&refs_by_commit) {

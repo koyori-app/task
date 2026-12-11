@@ -241,6 +241,59 @@ async fn concurrent_first_events_create_one_repository_row() {
 }
 
 #[tokio::test]
+async fn pushes_naming_two_projects_in_opposite_order_do_not_deadlock() {
+    use sea_orm::TransactionTrait;
+
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mut targets = Vec::new();
+    for key in ["AAA", "BBB"] {
+        let project = insert_project(&app, fx.tp.tenant_id, key).await;
+        let status = insert_status(&app, project).await;
+        insert_task(&app, project, status, fx.owner_id, 1).await;
+        targets.push(project);
+    }
+    futures::future::join_all(
+        (0..2).map(|_| app.state.db.execute_unprepared("SELECT pg_sleep(0.05)")),
+    )
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()
+    .expect("warm up the pool");
+
+    // 行の無いリポジトリへ、2 つのプロジェクトを逆の順に指す push が同時に届く。競合は時機しだい
+    // なので、リポジトリを替えて繰り返す（順を揃える前は、この回数のうちにデッドロックで落ちた）
+    for round in 0..20 {
+        let fresh = repo_named(&format!("round-{round}"));
+        let push = |messages: [&'static str; 2]| {
+            let fresh = fresh.clone();
+            let db = app.state.db.clone();
+            async move {
+                let txn = db.begin().await?;
+                service::forge::commits::apply_push(
+                    &txn,
+                    fx.tp.project_id,
+                    &fresh,
+                    &messages.map(commit),
+                )
+                .await?;
+                txn.commit().await?;
+                anyhow::Ok(())
+            }
+        };
+        let (a, b) = tokio::join!(
+            push(["fix: AAA-1", "fix: BBB-1"]),
+            push(["fix: BBB-1", "fix: AAA-1"])
+        );
+        a.expect("push A");
+        b.expect("push B");
+    }
+    for project in targets {
+        assert_eq!(repositories(&app, project).await.len(), 20);
+    }
+}
+
+#[tokio::test]
 async fn a_commit_for_another_project_gets_a_repository_row_in_that_project() {
     let app = TestApp::new_with_github().await;
     let fx = setup(&app).await;

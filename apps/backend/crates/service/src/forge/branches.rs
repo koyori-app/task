@@ -20,7 +20,10 @@ pub async fn apply_branch_created<C: ConnectionTrait>(
     let Some(project) = projects::Entity::find_by_id(project_id).one(db).await? else {
         return Ok(());
     };
-    let targets = task_refs::resolve(db, project.tenant_id, &task_refs::extract(branch)).await?;
+    let mut targets =
+        task_refs::resolve(db, project.tenant_id, &task_refs::extract(branch)).await?;
+    // リポジトリの行を作る順を push（`commits::apply_push`）と揃える。逆の順だと互いに待って止まる
+    targets.sort_by_key(|target| target.project_id);
     for target in targets {
         let repository_id = super::repository::ensure(db, target.project_id, repo).await?;
         db.execute_raw(Statement::from_sql_and_values(
