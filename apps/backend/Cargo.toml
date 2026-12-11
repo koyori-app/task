@@ -5,15 +5,15 @@ exclude = ["migration"]
 [workspace.dependencies]
 anyhow = "1.0.102"
 # OAuth / Git ホスティング連携の土台。別リポジトリへ切り出して他プロジェクトと共有する。
-auth-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
-auth-core-discord = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
-auth-core-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
-auth-core-gitlab = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
-auth-core-forgejo = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
-forge-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
-forge-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
-forge-forgejo = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
-forge-gitlab = { git = "https://github.com/koyori-app/auth-core.git", rev = "bf9b501999dadee754d86cac107a9d59701d00d2" }
+auth-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
+auth-core-discord = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
+auth-core-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
+auth-core-gitlab = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
+auth-core-forgejo = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
+forge-core = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
+forge-github = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
+forge-forgejo = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
+forge-gitlab = { git = "https://github.com/koyori-app/auth-core.git", rev = "245ac1425d9ba4ceaf10d92cd83b8a0193052990" }
 axum = { version = "0.8.8", features = ["macros"] }
 config = "0.15.22"
 dotenvy = "0.15"

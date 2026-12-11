@@ -5902,7 +5902,7 @@
       "post": {
         "tags": ["GitLab"],
         "summary": "GitLab Webhook 受信（連携ごとの URL）",
-        "description": "本文は raw のまま受け、署名（`webhook-signature`）と `webhook-timestamp` を、本文を読む前に検める。`X-Gitlab-Token` は見ない。本文は 2 MiB まで。受けた配信は `webhook-id` を鍵に待ち行列へ積み、同じ鍵の二度目は捨てる。中身の取り込みはこの口では行わない",
+        "description": "本文は raw のまま受け、署名（`webhook-signature`）と `webhook-timestamp` を、本文を読む前に検める。`X-Gitlab-Token` は見ない。本文は 2 MiB まで。受けた配信は `webhook-id` を鍵に待ち行列へ積み、同じ鍵の二度目は捨てる。取り込むのは push と MR で、他の event と型の外れる本文は 200 で捨てる",
         "operationId": "gitlab_webhook",
         "parameters": [
           {
