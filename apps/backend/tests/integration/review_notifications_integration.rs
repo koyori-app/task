@@ -1,6 +1,6 @@
 use crate::common::TestApp;
 use axum::http::StatusCode;
-use entity::{oauth_connections, project_statuses, reviews, scopes::Scope};
+use entity::{oauth_connections, project_statuses, scopes::Scope};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, prelude::Uuid,
 };
@@ -339,16 +339,16 @@ async fn the_pull_request_author_becomes_a_participant() {
     fx.login(&reviewer).await;
     submit_round(&fx, 618, "high", "認可が抜けている").await;
 
-    // 要約ジョブが PR の作者を控えた状態にする（大小の違いは解決側で吸収する）
-    reviews::Entity::update_many()
+    // PR 行に作者が入った状態にする（大小の違いは解決側で吸収する）
+    entity::forge_pull_requests::Entity::update_many()
         .col_expr(
-            reviews::Column::PrAuthor,
-            sea_orm::sea_query::Expr::value(Some("Dev-Login")),
+            entity::forge_pull_requests::Column::AuthorHandle,
+            sea_orm::sea_query::Expr::value("Dev-Login"),
         )
-        .filter(reviews::Column::ProjectId.eq(fx.project_id))
+        .filter(entity::forge_pull_requests::Column::ProjectId.eq(fx.project_id))
         .exec(&fx.app.state.db)
         .await
-        .expect("cache pr author");
+        .expect("set pr author");
 
     fx.login(&reviewer).await;
     submit_round(&fx, 618, "low", "命名").await;

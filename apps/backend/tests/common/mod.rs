@@ -2217,6 +2217,32 @@ pub async fn ensure_forge_repository(
     .expect("ensure forge repository")
 }
 
+/// ラウンドが指す PR 行の `id`。無ければ `state = unknown` で作る（起票と同じ形）。
+/// 連携の無いプロジェクトのラウンドは 4 つの値を空文字で渡す
+pub async fn review_pull_request(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host: &str,
+    host_url: &str,
+    owner: &str,
+    name: &str,
+    number: i32,
+) -> Uuid {
+    service::reviews::ensure_pull_request_row(
+        db,
+        project_id,
+        &service::reviews::RepoRef {
+            host: host.into(),
+            host_url: host_url.into(),
+            owner: owner.into(),
+            name: name.into(),
+        },
+        number,
+    )
+    .await
+    .expect("ensure pull request row")
+}
+
 /// リポジトリの行。連携行や PR 行が指す名前を確かめるときに使う
 pub async fn forge_repository(
     db: &sea_orm::DatabaseConnection,
