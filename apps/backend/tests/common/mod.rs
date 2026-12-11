@@ -1330,16 +1330,13 @@ impl TestApp {
             icon_url: Set(String::new()),
             icon_emoji: Set(None),
             icon_storage_key: Set(None),
-            owner_id: Set(owner_id),
             drive_quota_bytes: Set(None),
             require_2fa: Set(false),
-            owner_department: Set(None),
-            owner_position: Set(None),
-            owner_team: Set(None),
         }
         .insert(&self.state.db)
         .await
         .expect("insert tenant");
+        insert_owner_member(&self.state.db, tenant_id, owner_id).await;
 
         projects::ActiveModel {
             id: Set(project_id),
@@ -1765,8 +1762,17 @@ impl TestApp {
                 .expect("cleanup forge integration");
         }
 
+        let owned_ids: Vec<Uuid> = tenant_members::Entity::find()
+            .filter(tenant_members::Column::UserId.eq(user_id))
+            .filter(tenant_members::Column::Role.eq(entity::tenant_members::TenantRole::Owner))
+            .all(&self.state.db)
+            .await
+            .expect("list owner rows for cleanup")
+            .into_iter()
+            .map(|member| member.tenant_id)
+            .collect();
         let owned_tenants = tenants::Entity::find()
-            .filter(tenants::Column::OwnerId.eq(user_id))
+            .filter(tenants::Column::Id.is_in(owned_ids))
             .all(&self.state.db)
             .await
             .expect("list tenants for cleanup");
@@ -1967,22 +1973,35 @@ pub async fn insert_tenant(db: &DatabaseConnection, owner_id: Uuid) -> Uuid {
         icon_url: Set(String::new()),
         icon_emoji: Set(None),
         icon_storage_key: Set(None),
-        owner_id: Set(owner_id),
         drive_quota_bytes: Set(None),
         require_2fa: Set(false),
-        owner_department: Set(None),
-        owner_position: Set(None),
-        owner_team: Set(None),
     }
     .insert(db)
     .await
     .expect("insert tenant");
+    insert_owner_member(db, id, owner_id).await;
     id
+}
+
+/// テナントの持ち主の所属行（`Owner`）。テナントを直に INSERT する試験が一緒に入れる
+pub async fn insert_owner_member(db: &DatabaseConnection, tenant_id: Uuid, owner_id: Uuid) {
+    tenant_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(tenant_id),
+        user_id: Set(owner_id),
+        role: Set(entity::tenant_members::TenantRole::Owner),
+        department: Set(None),
+        position: Set(None),
+        team: Set(None),
+    }
+    .insert(db)
+    .await
+    .expect("insert owner member");
 }
 
 /// #568: プロジェクトメンバーはテナントメンバーの絞り込みなので、
 /// テストが `project_members` へ直接 INSERT する場合もテナントメンバーを先に用意する。
-/// 既に居る場合・テナントオーナーの場合は何もしない。
+/// 既に居る場合（オーナーも所属行を持つ）は何もしない。
 pub async fn ensure_tenant_member_for_project(
     db: &DatabaseConnection,
     project_id: Uuid,
@@ -1993,14 +2012,6 @@ pub async fn ensure_tenant_member_for_project(
         .await
         .expect("find project")
         .expect("project exists");
-    let tenant = tenants::Entity::find_by_id(project.tenant_id)
-        .one(db)
-        .await
-        .expect("find tenant")
-        .expect("tenant exists");
-    if tenant.owner_id == user_id {
-        return;
-    }
     let existing = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(project.tenant_id))
         .filter(tenant_members::Column::UserId.eq(user_id))

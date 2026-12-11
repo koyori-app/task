@@ -135,11 +135,13 @@ pub async fn is_tenant_owner<C: ConnectionTrait>(
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
-    let tenant = tenants::Entity::find_by_id(tenant_id)
+    tenants::Entity::find_by_id(tenant_id)
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok(tenant.owner_id == user_id)
+    Ok(crate::access::tenant_role(db, tenant_id, user_id)
+        .await?
+        .is_some_and(|role| role.is_owner()))
 }
 
 /// `mime_guess` がソースコードとして解決できない拡張子の上書き表。

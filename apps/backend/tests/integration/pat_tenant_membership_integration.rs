@@ -2,8 +2,7 @@ use crate::common::{TestApp, insert_tenant};
 use axum::http::StatusCode;
 use entity::scopes::Scope;
 use entity::tenant_members;
-use entity::tenants;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
 use uuid::Uuid;
 
 /// PAT が「認証は通る（401 でない）のに読み口が 403」になるテナント所属の不備の
@@ -35,17 +34,16 @@ async fn insert_tenant_member(db: &DatabaseConnection, tenant_id: Uuid, user_id:
 }
 
 async fn set_tenant_owner(db: &DatabaseConnection, tenant_id: Uuid, owner_id: Uuid) {
-    let tenant = tenants::Entity::find_by_id(tenant_id)
-        .one(db)
-        .await
-        .expect("find tenant")
-        .expect("tenant exists");
-    let mut active: tenants::ActiveModel = tenant.into();
-    active.owner_id = Set(owner_id);
-    active.update(db).await.expect("update tenant owner");
+    // アプリに付け替えの口は無い。データの不整合を DB で直に作る
+    crate::common::execute_sql(
+        db,
+        "UPDATE tenant_members SET user_id = $1 WHERE tenant_id = $2 AND role = 'Owner'",
+        vec![owner_id.into(), tenant_id.into()],
+    )
+    .await;
 }
 
-/// owner_id が別人へ付け替わり tenant_members に行が無い利用者の PAT は、
+/// `Owner` の行が別人へ付け替わり tenant_members に行が無い利用者の PAT は、
 /// 認証は通るが所属欠落の 403 が理由付きで返り、行を戻せば回復する。
 #[tokio::test]
 async fn pat_reports_membership_missing_when_owner_drifts() {
@@ -64,8 +62,7 @@ async fn pat_reports_membership_missing_when_owner_drifts() {
     let res = app.get_with_bearer(&path, &token).await;
     assert_eq!(res.status(), StatusCode::OK, "オーナーのうちは読める");
 
-    // 症状を再現: owner_id を別人へ付け替える。tenant_members に本人の行は無いまま
-    // （オーナーは行を持たない設計ゆえ、これで所属の両判定から外れる）
+    // 症状を再現: `Owner` の行を別人へ付け替える。tenant_members に本人の行は無くなる
     set_tenant_owner(&app.state.db, tenant_id, other.id).await;
 
     // 認証は通る（401 でない）が、所属欠落の 403 が理由を名指しして返る

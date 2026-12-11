@@ -39,9 +39,18 @@ pub async fn list_tenants(
         .order_by_asc(tenants::Column::Name)
         .all(&state.db)
         .await?;
-    Ok(Json(AdminTenantListResponse {
-        tenants: tenants.into_iter().map(Into::into).collect(),
-    }))
+    let ids: Vec<Uuid> = tenants.iter().map(|tenant| tenant.id).collect();
+    let owner_ids = service::access::tenant_owner_ids(&state.db, &ids).await?;
+    let tenants = tenants
+        .into_iter()
+        .map(|tenant| {
+            let owner_id = owner_ids.get(&tenant.id).copied().ok_or_else(|| {
+                AppError::Internal(anyhow::anyhow!("tenant {} has no owner row", tenant.id))
+            })?;
+            Ok(TenantResponse::from_parts(tenant, owner_id))
+        })
+        .collect::<Result<_, AppError>>()?;
+    Ok(Json(AdminTenantListResponse { tenants }))
 }
 
 #[axum::debug_handler]
@@ -66,7 +75,8 @@ pub async fn get_tenant(
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok(Json(tenant.into()))
+    let owner_id = crate::auth_helpers::require_tenant_owner_id(&state.db, id).await?;
+    Ok(Json(TenantResponse::from_parts(tenant, owner_id)))
 }
 
 #[axum::debug_handler]

@@ -22,7 +22,7 @@ use crate::forge::integration::{self, Integration};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
     forge_pull_requests, forge_repositories, project_statuses, projects, review_findings, reviews,
-    tasks, tenant_members, tenants,
+    tasks, tenant_members,
 };
 use payload::reviews::{ReviewGate, ReviewedPullRequest};
 
@@ -778,8 +778,7 @@ pub async fn is_reviewer_side<C: ConnectionTrait>(
 ///
 /// [`may_reject_on_behalf`] の「作成者の不在」と同じ定義で、画面がラウンドごとの
 /// 代行ボタンの表示判定に使う（`ReviewResponse::reviewer_left_tenant`）。
-/// オーナーはテナント作成時に `tenant_members` 行を持たないが、テナントの利用者
-/// なので「不在」に数えない（数えると、オーナー自身のラウンドに代行の印が付く）。
+/// オーナーは `Owner` の所属行を持つので「不在」に数えない。
 pub async fn users_left_tenant<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -788,9 +787,6 @@ pub async fn users_left_tenant<C: ConnectionTrait>(
     if user_ids.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
-    let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await? else {
-        return Ok(std::collections::HashSet::new());
-    };
     let members: std::collections::HashSet<Uuid> = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .filter(tenant_members::Column::UserId.is_in(user_ids.to_vec()))
@@ -804,7 +800,7 @@ pub async fn users_left_tenant<C: ConnectionTrait>(
     Ok(user_ids
         .iter()
         .copied()
-        .filter(|id| *id != tenant.owner_id && !members.contains(id))
+        .filter(|id| !members.contains(id))
         .collect())
 }
 
@@ -827,21 +823,16 @@ pub async fn may_reject_on_behalf<C: ConnectionTrait>(
     else {
         return Ok(false);
     };
-    let Some(tenant) = tenants::Entity::find_by_id(project.tenant_id)
-        .one(db)
-        .await?
-    else {
-        return Ok(false);
-    };
-    if tenant.owner_id != actor_id {
+    let actor_role = crate::access::tenant_role(db, project.tenant_id, actor_id).await?;
+    if !actor_role.is_some_and(|role| role.is_owner()) {
         return Ok(false);
     }
     // オーナー自身が出した指摘なら、そもそも本人として取り下げられる
-    if review.reviewer_id == tenant.owner_id {
+    if review.reviewer_id == actor_id {
         return Ok(false);
     }
     let still_a_member = tenant_members::Entity::find()
-        .filter(tenant_members::Column::TenantId.eq(tenant.id))
+        .filter(tenant_members::Column::TenantId.eq(project.tenant_id))
         .filter(tenant_members::Column::UserId.eq(review.reviewer_id))
         .one(db)
         .await?
@@ -960,10 +951,9 @@ pub async fn available_actions<C: ConnectionTrait>(
 
     // 取り下げの代行（may_reject_on_behalf）: 要求者がオーナーで、作成者がオーナーでなく
     // テナントの利用者でなくなっている
-    let is_owner = tenants::Entity::find_by_id(tenant_id)
-        .one(db)
+    let is_owner = crate::access::tenant_role(db, tenant_id, actor_id)
         .await?
-        .is_some_and(|t| t.owner_id == actor_id);
+        .is_some_and(|role| role.is_owner());
     let left: std::collections::HashSet<Uuid> = if is_owner {
         let reviewer_ids: Vec<Uuid> = rounds.iter().map(|r| r.reviewer_id).collect();
         users_left_tenant(db, tenant_id, &reviewer_ids).await?

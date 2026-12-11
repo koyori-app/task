@@ -357,10 +357,11 @@ pub async fn notifiable_user_ids<C: ConnectionTrait>(
         .one(db)
         .await?
         .map(|p| p.tenant_id);
+    // 他人の個人プロジェクトでもオーナーを落とさない
     if let Some(tenant_id) = tenant_id
-        && let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await?
+        && let Some(owner_id) = crate::access::tenant_owner_id(db, tenant_id).await?
     {
-        ids.insert(tenant.owner_id);
+        ids.insert(owner_id);
     }
     Ok(ids)
 }
@@ -376,13 +377,12 @@ pub async fn is_notifiable_user<C: ConnectionTrait>(
     tenant: &tenants::Model,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
-    if tenant.owner_id == user_id {
-        return Ok(true);
-    }
     let row = db
         .query_one_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
             "SELECT EXISTS (SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2) AS member,
+                    EXISTS (SELECT 1 FROM tenant_members
+                             WHERE tenant_id = $1 AND user_id = $2 AND role = 'Owner') AS owner,
                     EXISTS (SELECT 1 FROM project_members WHERE project_id = $3 AND user_id = $2) AS listed,
                     EXISTS (SELECT 1 FROM project_members WHERE project_id = $3) AS any_listed",
             [tenant.id.into(), user_id.into(), project.id.into()],
@@ -392,6 +392,9 @@ pub async fn is_notifiable_user<C: ConnectionTrait>(
     let member: bool = row.try_get("", "member")?;
     let listed: bool = row.try_get("", "listed")?;
     let any_listed: bool = row.try_get("", "any_listed")?;
+    if row.try_get("", "owner")? {
+        return Ok(true);
+    }
     if project.is_personal && !any_listed {
         return Ok(project.personal_owner_id == Some(user_id));
     }
