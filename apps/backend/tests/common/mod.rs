@@ -1020,6 +1020,21 @@ pub struct Enabled2fa {
     pub recovery_codes: Vec<String>,
 }
 
+fn gitlab_test_settings(instance_url: &str) -> common::settings::GitlabIntegrationSettings {
+    common::settings::GitlabIntegrationSettings {
+        instances: vec![common::settings::GitlabInstanceSettings {
+            url: common::settings::canonical_instance_url(instance_url)
+                .expect("gitlab instance url"),
+            client_id: gitlab::GITLAB_CLIENT_ID.to_string(),
+            client_secret: gitlab::GITLAB_CLIENT_SECRET.to_string(),
+            bot_token: gitlab::GITLAB_BOT_TOKEN.to_string(),
+        }],
+        token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
+        frontend_base_url: "http://localhost:3000".to_string(),
+        webhook_base_url: gitlab::GITLAB_WEBHOOK_BASE_URL.to_string(),
+    }
+}
+
 impl TestApp {
     pub async fn new() -> Self {
         Self::new_with_webhook_loopback(false).await
@@ -1124,6 +1139,33 @@ impl TestApp {
         Self::build(settings).await
     }
 
+    /// GitLab に加えて GitHub App と Forgejo も設定した、混在の構成で起こす。
+    pub async fn new_with_every_forge(gitlab_url: &str, forgejo_url: &str) -> Self {
+        init_tracing();
+        load_github_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, ensure_test_env());
+        assert!(
+            settings.github_app.is_some(),
+            "GITHUB_APP_ID must enable github_app in tests"
+        );
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.gitlab = Some(gitlab_test_settings(gitlab_url));
+        settings.forgejo = Some(common::settings::ForgejoSettings {
+            instances: vec![common::settings::ForgejoInstanceSettings {
+                url: common::settings::canonical_instance_url(forgejo_url)
+                    .expect("forgejo instance url"),
+                client_id: forgejo::FORGEJO_CLIENT_ID.to_string(),
+                client_secret: forgejo::FORGEJO_CLIENT_SECRET.to_string(),
+                bot_token: forgejo::FORGEJO_BOT_TOKEN.to_string(),
+            }],
+            token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
+            frontend_base_url: "http://localhost:3000".to_string(),
+            webhook_url: forgejo::FORGEJO_WEBHOOK_URL.to_string(),
+        });
+        Self::build(settings).await
+    }
+
     /// GitLab の instance を `instance_url` だけ許可して起こす（`gitlab::GitlabMock` と組で使う）。
     /// 実際の設定は https だけを通すが、試験の mock は http なので設定の構造体を直に組む。
     pub async fn new_with_gitlab(instance_url: &str) -> Self {
@@ -1132,18 +1174,7 @@ impl TestApp {
         let mut settings = settings::load_settings().expect("load settings");
         pin_test_endpoints(&mut settings, endpoints);
         settings.email_verification_app_url = "http://localhost:3000".to_string();
-        settings.gitlab = Some(common::settings::GitlabIntegrationSettings {
-            instances: vec![common::settings::GitlabInstanceSettings {
-                url: common::settings::canonical_instance_url(instance_url)
-                    .expect("gitlab instance url"),
-                client_id: gitlab::GITLAB_CLIENT_ID.to_string(),
-                client_secret: gitlab::GITLAB_CLIENT_SECRET.to_string(),
-                bot_token: gitlab::GITLAB_BOT_TOKEN.to_string(),
-            }],
-            token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
-            frontend_base_url: "http://localhost:3000".to_string(),
-            webhook_base_url: gitlab::GITLAB_WEBHOOK_BASE_URL.to_string(),
-        });
+        settings.gitlab = Some(gitlab_test_settings(instance_url));
         Self::build(settings).await
     }
 
