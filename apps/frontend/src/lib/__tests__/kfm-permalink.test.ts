@@ -311,6 +311,85 @@ describe('parsePermalink', () => {
   });
 });
 
+describe('parsePermalink (GitLab)', () => {
+  const PROJECT = 'https://code.example/group/app';
+  const GITLAB = `${PROJECT}/-/blob/${SHA}`;
+  const gitlab = (projectUrl: string, path: string, start: number, end: number, sha = SHA) => ({
+    host: 'gitlab',
+    projectUrl,
+    sha,
+    path,
+    start,
+    end,
+  });
+
+  it.each([
+    ['範囲', `${GITLAB}/src/a.rs#L1-5`, gitlab(PROJECT, 'src/a.rs', 1, 5)],
+    ['1 行', `${GITLAB}/README.md#L3`, gitlab(PROJECT, 'README.md', 3, 3)],
+    [
+      '入れ子の group とサブパス (境は割らずに渡す)',
+      `https://example.org:8443/gitlab/g.1/s_2/app/-/blob/${SHA}/a.rs#L1`,
+      gitlab('https://example.org:8443/gitlab/g.1/s_2/app', 'a.rs', 1, 1),
+    ],
+    ['符号化した path', `${GITLAB}/a%20b/%E6%97%A5.md#L2-2`, gitlab(PROJECT, 'a b/日.md', 2, 2)],
+    ['字として %2F を持つファイル名', `${GITLAB}/a%252Fb.md#L1`, gitlab(PROJECT, 'a%2Fb.md', 1, 1)],
+    // 最初の /-/blob/{sha}/ を区切りにする
+    [
+      'path の中の /-/blob/',
+      `${GITLAB}/x/y/-/blob/${SHA}/a.rs#L1`,
+      gitlab(PROJECT, `x/y/-/blob/${SHA}/a.rs`, 1, 1),
+    ],
+    [
+      '64 桁の SHA (小文字にそろえる)',
+      `${PROJECT}/-/blob/${`${SHA}${SHA.slice(0, 24)}`.toUpperCase()}/a.rs#L1`,
+      gitlab(PROJECT, 'a.rs', 1, 1, `${SHA}${SHA.slice(0, 24)}`),
+    ],
+  ])('%s を読む', (_label, href, expected) => {
+    expect(parsePermalink(href)).toEqual(expected);
+  });
+
+  it.each([
+    ['ブランチ名', `${PROJECT}/-/blob/main/a.rs#L3`],
+    ['短縮 SHA', `${PROJECT}/-/blob/${SHA.slice(0, 7)}/a.rs#L3`],
+    ['39 桁', `${PROJECT}/-/blob/${SHA.slice(0, 39)}/a.rs#L3`],
+    ['41 桁', `${PROJECT}/-/blob/${SHA}a/a.rs#L3`],
+    ['63 桁', `${PROJECT}/-/blob/${SHA}${SHA.slice(0, 23)}/a.rs#L3`],
+    ['65 桁', `${PROJECT}/-/blob/${SHA}${SHA.slice(0, 25)}/a.rs#L3`],
+    ['/-/ の無い旧い形', `${PROJECT}/blob/${SHA}/a.rs#L3`],
+    ['blob でない', `${PROJECT}/-/raw/${SHA}/a.rs#L3`],
+    ['プロジェクトだけ (名前空間なし)', `https://code.example/app/-/blob/${SHA}/a.rs#L3`],
+    ['.. を含む path', `${GITLAB}/src/../a.rs#L3`],
+    ['符号化した ..', `${GITLAB}/src/%2e%2e/a.rs#L3`],
+    ['符号化した /', `${GITLAB}/src%2Fa.rs#L3`],
+    ['名前空間に ..', `https://code.example/group/../app/-/blob/${SHA}/a.rs#L3`],
+    ['名前空間に符号化した /', `https://code.example/group%2Fsub/app/-/blob/${SHA}/a.rs#L3`],
+    ['空の区分', `https://code.example/group//app/-/blob/${SHA}/a.rs#L3`],
+    ['path なし', `${GITLAB}#L3`],
+    ['行の指定なし', `${GITLAB}/a.rs`],
+    ['GitHub・Forgejo 式の範囲', `${GITLAB}/a.rs#L1-L5`],
+    ['end < start', `${GITLAB}/a.rs#L5-1`],
+    ['L0', `${GITLAB}/a.rs#L0`],
+    ['query つき', `${GITLAB}/a.rs?ref_type=heads#L3`],
+    ['http', `${GITLAB.replace('https', 'http')}/a.rs#L3`],
+    ['認証情報つき', `${GITLAB.replace('https://', 'https://user@')}/a.rs#L3`],
+  ])('%s は null', (_label, href) => {
+    expect(parsePermalink(href)).toBeNull();
+  });
+
+  it('GitHub と Forgejo の形は、/-/blob/ を含んでいても今までどおりに読む', () => {
+    expect(parsePermalink(`${BASE}/-/blob/${SHA}/a.rs#L1`)).toMatchObject({
+      host: 'github',
+      path: `-/blob/${SHA}/a.rs`,
+    });
+    const forgejo = `https://code.example/o/n/src/commit/${SHA}/x/-/blob/${SHA}/a.rs#L1`;
+    expect(parsePermalink(forgejo)).toMatchObject({
+      host: 'forgejo',
+      hostUrl: 'https://code.example',
+      path: `x/-/blob/${SHA}/a.rs`,
+    });
+  });
+});
+
 describe('remark-kfm-permalink (SSR / remark 層)', () => {
   const url = `${BASE}/src/a.rs#L3-L10`;
 
@@ -594,6 +673,45 @@ describe('KfmPermalinkElement (client 層)', () => {
     });
     expect(element.querySelector('.kfm-permalink-path')?.textContent).toBe('o/n/src/a.rs');
     expect(linesOf(element)).toEqual(['ok\n']);
+  });
+
+  it('GitLab のパーマリンクは /api/v1/gitlab/snippet に project_url で取りに行き、見出しは応答の名前を出す', async () => {
+    const sha = nextSha();
+    const href = `https://example.org/gitlab/group/sub/app/-/blob/${sha}/src/a.rs#L3-4`;
+    const calls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.startsWith('/api/v1/gitlab/snippet?')) {
+          return json(200, {
+            ...snippetBody(sha, 3, ['a', 'b']),
+            repo_owner: 'group/sub',
+            repo_name: 'app',
+          });
+        }
+        if (url === '/internal/render-description') return renderHighlight(url, init);
+        throw new Error(`unexpected fetch: ${url}`);
+      }),
+    );
+    const element = mount(href);
+    await vi.waitFor(() => expect(element.dataset.kfmPermalink).toBe('rendered'));
+
+    expect(vi.mocked(fetch).mock.calls[0]?.[1]).toMatchObject({ cache: 'no-store' });
+    const query = new URL(calls[0] ?? '', 'http://localhost').searchParams;
+    expect(Object.fromEntries(query)).toEqual({
+      project_url: 'https://example.org/gitlab/group/sub/app',
+      sha,
+      path: 'src/a.rs',
+      start: '3',
+      end: '4',
+    });
+    // サブパス (/gitlab) は名前空間に入らない
+    expect(element.querySelector('.kfm-permalink-path')?.textContent).toBe(
+      'group/sub/app/src/a.rs',
+    );
+    expect(linesOf(element)).toEqual(['a\n', 'b\n']);
   });
 
   it('1 行の抜粋と、打ち切られた抜粋の行の表示', async () => {
