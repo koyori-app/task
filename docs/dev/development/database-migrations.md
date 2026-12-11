@@ -169,3 +169,12 @@ TASK-700 の `m20261210140000_forge_repositories` は、`forge_pull_requests`・
 - 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 4 つの表の列を元の値で戻し、`forge_repositories` を消す。戻した列は表の末尾に付く（列の並び順は戻らない）
 - TASK-699 より前の版まで戻すなら `down -n 2` を流す
 
+## レビューを PR 行へ結ぶ版への上げ方
+
+TASK-701 の `m20261210150000_reviews_pull_request_fk` は、`reviews` が持っていた PR を指す列（`host`・`host_url`・`repo_owner`・`repo_name`・`pr_number`）とラウンドに保存した PR 情報（`pr_title`・`pr_author`・`pr_head_sha`・`pr_head_checked_at`）、`integration_id` を消し、`pull_request_id` で `forge_pull_requests` を指す形にする。
+
+- `up` はラウンドの値からリポジトリの行と PR 行を足し、各ラウンドを `pull_request_id` で結び、保存していた題・作者・head を PR 行へ写してから、元の列を消す。ラウンドは消えない。連携の無いラウンドは、4 つの値が空文字列のリポジトリの行に属す PR 行を指す。1 本が 1 トランザクションなので、途中で止まれば何も変わらない
+- 上げる間は backend を止める。旧い版の backend は、新しいスキーマではレビューの読み書きと要約ジョブが「列が無い」で失敗する
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は PR を指す列を元の値で戻す。題・作者・head の列は PR 行の今の値で埋まり、ラウンドごとに違っていた値は戻らない。`up` が足した PR 行とリポジトリの行は残る。戻した列は表の末尾に付く
+- TASK-700 より前の版まで戻すなら `down -n 2` を流す
+
