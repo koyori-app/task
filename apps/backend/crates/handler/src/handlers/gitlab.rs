@@ -29,7 +29,7 @@ use service::gitlab::client::{
     GitlabError, HookEvents, NewHook, ProjectRef, WebhookCleanup, bot_client,
     delete_webhook_best_effort, user_client, version_supported,
 };
-use service::gitlab::install_state::{self, GitlabOAuthState, GitlabSelectPayload};
+use service::gitlab::install_state::{self, GitlabOAuthState, GitlabSelectPayload, LeftHook};
 use service::gitlab::projects;
 use service::gitlab::webhook::{
     self as delivery, DeliveryHeaders, EVENT_HEADER, Rejection, WEBHOOK_ID_HEADER,
@@ -99,7 +99,18 @@ pub async fn start_gitlab_authorize(
     let instance = gitlab
         .instance(&query.instance_url)
         .ok_or_else(instance_not_allowed)?;
+    authorize_url(&state, &auth, tenant_id, project_id, instance, None).await
+}
 
+/// 認可の state を置き、GitLab の認可画面の URL を返す。`remove_hook` は backend の控えだけを渡す。
+async fn authorize_url(
+    state: &AppState,
+    auth: &AuthUser,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    instance: &GitlabInstanceSettings,
+    remove_hook: Option<LeftHook>,
+) -> Result<Json<GitlabAuthorizeUrlResponse>, AppError> {
     let pkce = generate_pkce_pair();
     let state_token = install_state::new_state_token();
     install_state::store_state(
@@ -111,6 +122,7 @@ pub async fn start_gitlab_authorize(
             user_id: auth.user_id,
             instance_url: instance.url.clone(),
             code_verifier: pkce.code_verifier,
+            remove_hook,
         },
     )
     .await
@@ -119,11 +131,49 @@ pub async fn start_gitlab_authorize(
     let url = build_authorize_url(
         &endpoints(instance),
         &instance.client_id,
-        &callback_url(&state),
+        &callback_url(state),
         &state_token,
         &pkce.code_challenge,
     );
     Ok(Json(GitlabAuthorizeUrlResponse { url }))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    get,
+    path = "/left-webhook/authorize",
+    tag = "GitLab",
+    summary = "解除のときに消せなかった GitLab の Webhook を、利用者の認可で消す（認可 URL の取得）",
+    description = "解除のときに bot で消せなかった Webhook を、解除できる人の GitLab の認可（OAuth）で消す。\
+                   消す Webhook は backend の控え（`left_webhook`）だけから決め、要求からは受けない。\
+                   callback が消した結果を `gitlab_webhook=removed` か `gitlab_error=webhook_not_removed` で設定画面へ返す",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("project_id" = Uuid, Path, description = "プロジェクトID"),
+    ),
+    responses(
+        (status = 200, body = GitlabAuthorizeUrlResponse, description = "GitLab の認可 URL"),
+        (status = 400, description = "控えのインスタンスが許可の一覧から外れた（oauth-instance-not-allowed）", body = crate::error::ServerError),
+        (status = 404, description = "消せなかった Webhook の控えが無い（消した後・期限切れ）", body = crate::error::ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn start_gitlab_left_webhook_removal(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<GitlabAuthorizeUrlResponse>, AppError> {
+    let gitlab = state.settings.require_gitlab()?;
+    require_integration_manager(&state, &auth, tenant_id, project_id).await?;
+    let hook = install_state::load_left_hook(&state.redis_client, project_id)
+        .await
+        .map_err(AppError::Internal)?
+        .ok_or(AppError::NotFound)?;
+    // 一覧から外れたインスタンスへは通信しない（認可画面へも送らない）
+    let instance = gitlab
+        .instance(&hook.instance_url)
+        .ok_or_else(instance_not_allowed)?;
+    authorize_url(&state, &auth, tenant_id, project_id, instance, Some(hook)).await
 }
 
 #[axum::debug_handler]
@@ -195,6 +245,21 @@ pub async fn gitlab_callback(
         }
     };
 
+    // 消せなかった Webhook を消すための認可なら、選択トークンを作らずに消して戻る
+    if let Some(hook) = payload.remove_hook {
+        // 認可の間に権限を外されていないか、もう一度確かめる
+        require_integration_manager(&state, &auth, payload.tenant_id, payload.project_id).await?;
+        return Ok(remove_left_hook(
+            &state,
+            gitlab,
+            payload.project_id,
+            &hook,
+            &token.access_token,
+            &redirect_to,
+        )
+        .await);
+    }
+
     let select_token = install_state::new_state_token();
     install_state::store_select_token(
         &state.redis_client,
@@ -213,6 +278,49 @@ pub async fn gitlab_callback(
 
     // クエリではなくフラグメントで渡す（frontend / CDN のアクセスログと Referer に残さない）
     Ok(Redirect::temporary(&format!("{redirect_to}#gitlab_select={select_token}")).into_response())
+}
+
+/// 利用者のトークンで、控えの Webhook を消す。消せたか（もう無かったを含む）を設定画面へ返す。
+/// トークンはこの中でだけ使い、保存しない。誤りの文と応答の本文はログに出さない。
+async fn remove_left_hook(
+    state: &AppState,
+    gitlab: &GitlabIntegrationSettings,
+    project_id: Uuid,
+    hook: &LeftHook,
+    access_token: &str,
+    redirect_to: &str,
+) -> Response {
+    let removed = match user_client(gitlab, &hook.instance_url, access_token) {
+        Ok(client) => match client
+            .delete_hook(&ProjectRef::Id(hook.repo_id), hook.webhook_id)
+            .await
+        {
+            Ok(()) => true,
+            // もう無い（GitLab で手で消した・プロジェクトを消した）
+            Err(error) if error.status() == Some(404) => true,
+            Err(error) => {
+                tracing::warn!(
+                    status = error.status(),
+                    repo_id = hook.repo_id,
+                    webhook_id = hook.webhook_id,
+                    "gitlab left hook could not be deleted with the user's token"
+                );
+                false
+            }
+        },
+        // 認可の間に許可の一覧から外された
+        Err(_) => false,
+    };
+    if !removed {
+        return Redirect::temporary(&format!("{redirect_to}&gitlab_error=webhook_not_removed"))
+            .into_response();
+    }
+    if let Err(error) = install_state::clear_left_hook(&state.redis_client, project_id, hook).await
+    {
+        // 消せたのに控えが残るだけ。次に開いたときの案内が古いままになる
+        tracing::warn!(error = %error, "gitlab left hook note could not be cleared");
+    }
+    Redirect::temporary(&format!("{redirect_to}&gitlab_webhook=removed")).into_response()
 }
 
 fn select_token_from_headers(headers: &HeaderMap) -> Result<&str, AppError> {
@@ -563,6 +671,19 @@ pub async fn get_gitlab_integration(
         .iter()
         .map(|instance| instance.url.clone())
         .collect();
+    // 消せなかった Webhook は、消せる人（連携を変えられる人）にだけ見せる
+    let left_webhook = if can_manage {
+        install_state::load_left_hook(&state.redis_client, project_id)
+            .await
+            .map_err(AppError::Internal)?
+            .map(|hook| GitlabLeftWebhook {
+                host_url: hook.instance_url,
+                repo_path: hook.repo_path,
+                webhook_url: hook.webhook_url,
+            })
+    } else {
+        None
+    };
 
     // GitHub・Forgejo と連携しているプロジェクトは「未連携」として答える
     Ok(Json(
@@ -575,6 +696,7 @@ pub async fn get_gitlab_integration(
                 connected_at: Some(row.created_at.with_timezone(&chrono::Utc)),
                 can_manage,
                 instances,
+                left_webhook,
             },
             None => GitlabIntegrationResponse {
                 connected: false,
@@ -584,6 +706,7 @@ pub async fn get_gitlab_integration(
                 connected_at: None,
                 can_manage,
                 instances,
+                left_webhook,
             },
         },
     ))
@@ -596,7 +719,8 @@ pub async fn get_gitlab_integration(
     tag = "GitLab",
     summary = "GitLab 連携解除",
     description = "連携行を先に消して必ず成功させる。GitLab の Webhook の削除はその後に bot で試みるだけで、\
-                   失敗しても 200 を返す（`webhook_removed = false` なら GitLab のプロジェクトの設定から手で消す）",
+                   失敗しても 200 を返す。`webhook_removed = false` なら、残った Webhook を連携の状態の \
+                   `left_webhook` に載せる（解除できる人が GitLab の認可で消すか、GitLab のプロジェクトの設定から手で消す）",
     params(
         ("tenant_id" = Uuid, Path),
         ("project_id" = Uuid, Path),
@@ -621,6 +745,23 @@ pub async fn delete_gitlab_integration(
     txn.commit().await?;
 
     let webhook_removed = delete_project_webhook(&state, &row).await == WebhookCleanup::Removed;
+    if !webhook_removed && let Some(gitlab) = state.settings.gitlab.as_ref() {
+        // bot で消せなかった（bot が Developer の運用など）。解除した人の GitLab の認可で消せるよう、
+        // 消す先を backend に覚える
+        let hook = LeftHook {
+            instance_url: row.host_url.clone(),
+            repo_id: row.repo_id,
+            webhook_id: row.webhook_id,
+            repo_path: format!("{}/{}", row.repo_owner, row.repo_name),
+            webhook_url: gitlab.webhook_url(row.id),
+        };
+        if let Err(error) =
+            install_state::store_left_hook(&state.redis_client, project_id, &hook).await
+        {
+            // 解除は確定している。画面からは消せないので、GitLab の設定から手で消してもらう
+            tracing::warn!(error = %error, "gitlab left hook note could not be stored");
+        }
+    }
     Ok(Json(GitlabDisconnectResponse { webhook_removed }))
 }
 
