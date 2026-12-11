@@ -8,7 +8,8 @@
 use sea_orm::sea_query::{Expr, ExprTrait, Func};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect,
-    Select, prelude::DateTimeWithTimeZone, prelude::Uuid,
+    Select, Statement, TransactionSession, TransactionTrait, prelude::DateTimeWithTimeZone,
+    prelude::Uuid,
 };
 
 use entity::forge_integrations;
@@ -520,33 +521,59 @@ pub fn new_forgejo(
     }
 }
 
-/// 改名・移管で変わった owner / name を Forgejo の行に書き戻す
-pub async fn rename_forgejo<C: ConnectionTrait>(
+/// 改名・移管で変わった owner / name を Forgejo の行に書き戻す（[`rename`]）
+pub async fn rename_forgejo<C: TransactionTrait>(
     db: &C,
     id: Uuid,
     repo_owner: &str,
     repo_name: &str,
 ) -> Result<(), DbErr> {
-    forge_integrations::Entity::update_many()
-        .set(forge_integrations::ActiveModel {
-            repo_owner: Set(repo_owner.to_owned()),
-            repo_name: Set(repo_name.to_owned()),
-            ..Default::default()
-        })
-        .filter(forge_integrations::Column::Id.eq(id))
-        .filter(forge_integrations::Column::Host.eq(FORGEJO_HOST))
-        .exec(db)
-        .await?;
-    Ok(())
+    rename(db, id, FORGEJO_HOST, repo_owner, repo_name).await
 }
 
-/// 改名・移動で変わった名前空間と名前を GitLab の行に書き戻す
-pub async fn rename_gitlab<C: ConnectionTrait>(
+/// 改名・移動で変わった名前空間と名前を GitLab の行に書き戻す（[`rename`]）
+pub async fn rename_gitlab<C: TransactionTrait>(
     db: &C,
     id: Uuid,
     repo_owner: &str,
     repo_name: &str,
 ) -> Result<(), DbErr> {
+    rename(db, id, GITLAB_HOST, repo_owner, repo_name).await
+}
+
+/// 連携行の名前を書き換え、同じ transaction で、そのプロジェクトのラウンド（`reviews`）と
+/// PR の行（`forge_pull_requests`）の旧い名前も新しい名前へ移す。PR の行の head のリポジトリが
+/// 旧い名前（同じリポジトリの枝）なら、それも移す（改名の後の配信が書く値と揃える）。
+///
+/// ラウンドと PR の行は名前で引く（`RepoRef` と、ラウンドと PR の行の結び付き）。連携行だけを
+/// 変えると、改名の前のラウンドが今の連携先の視界から外れ、マージ可否と未解決の件数が変わる。
+/// 移すのは、同じプロジェクト・同じホスト（`host` / `host_url`）・旧い名前の行だけで、別の
+/// プロジェクトや別のホストの同名の行は巻き込まない。プロジェクトの連携は一度に一つなので、
+/// 連携を繋ぎ直す前の同じリポジトリのラウンド（`integration_id` は `NULL`）も移る。新しい名前で
+/// 同じ PR 番号（ラウンドは同じ回）の行が既にあれば、一意の制約に当たるので旧い行はそのまま残す
+/// （`repo` の絞り込みで旧い名前を渡せば読める）。
+///
+/// 連携行は他のホストの行なら触らない。行をロックしてから旧い名前を読むので、同じ連携の
+/// 改名が重なっても、移す元の名前を取り違えない。
+async fn rename<C: TransactionTrait>(
+    db: &C,
+    id: Uuid,
+    host: &str,
+    repo_owner: &str,
+    repo_name: &str,
+) -> Result<(), DbErr> {
+    let txn = db.begin().await?;
+    let Some(row) = forge_integrations::Entity::find_by_id(id)
+        .filter(forge_integrations::Column::Host.eq(host))
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+    else {
+        return Ok(());
+    };
+    if row.repo_owner == repo_owner && row.repo_name == repo_name {
+        return Ok(());
+    }
     forge_integrations::Entity::update_many()
         .set(forge_integrations::ActiveModel {
             repo_owner: Set(repo_owner.to_owned()),
@@ -554,10 +581,47 @@ pub async fn rename_gitlab<C: ConnectionTrait>(
             ..Default::default()
         })
         .filter(forge_integrations::Column::Id.eq(id))
-        .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
-        .exec(db)
+        .exec(&txn)
         .await?;
-    Ok(())
+    let values = [
+        repo_owner.into(),
+        repo_name.into(),
+        row.project_id.into(),
+        row.host.clone().into(),
+        row.host_url.clone().into(),
+        row.repo_owner.clone().into(),
+        row.repo_name.clone().into(),
+    ];
+    txn.execute_raw(Statement::from_sql_and_values(
+        txn.get_database_backend(),
+        "UPDATE reviews r SET repo_owner = $1, repo_name = $2
+          WHERE r.project_id = $3 AND r.host = $4 AND r.host_url = $5
+            AND r.repo_owner = $6 AND r.repo_name = $7
+            AND NOT EXISTS (
+                SELECT 1 FROM reviews n
+                 WHERE n.project_id = r.project_id AND n.host = r.host AND n.host_url = r.host_url
+                   AND n.repo_owner = $1 AND n.repo_name = $2
+                   AND n.pr_number = r.pr_number AND n.round = r.round)",
+        values.clone(),
+    ))
+    .await?;
+    txn.execute_raw(Statement::from_sql_and_values(
+        txn.get_database_backend(),
+        "UPDATE forge_pull_requests p SET repo_owner = $1, repo_name = $2,
+                head_repo_owner = CASE WHEN p.head_repo_owner = $6 AND p.head_repo_name = $7
+                                       THEN $1 ELSE p.head_repo_owner END,
+                head_repo_name = CASE WHEN p.head_repo_owner = $6 AND p.head_repo_name = $7
+                                      THEN $2 ELSE p.head_repo_name END
+          WHERE p.project_id = $3 AND p.host = $4 AND p.host_url = $5
+            AND p.repo_owner = $6 AND p.repo_name = $7
+            AND NOT EXISTS (
+                SELECT 1 FROM forge_pull_requests n
+                 WHERE n.project_id = p.project_id AND n.host = p.host AND n.host_url = p.host_url
+                   AND n.repo_owner = $1 AND n.repo_name = $2 AND n.number = p.number)",
+        values,
+    ))
+    .await?;
+    txn.commit().await
 }
 
 /// プロジェクトの GitLab の連携行。GitHub・Forgejo と連携しているプロジェクトは `None`

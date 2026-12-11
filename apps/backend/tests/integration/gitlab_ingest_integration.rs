@@ -384,6 +384,38 @@ async fn a_rename_is_confirmed_with_the_bot_before_the_row_is_rewritten() {
     );
 }
 
+/// 改名の前のラウンドと PR の行も新しい名前へ移り、マージ可否と未解決の件数は前と同じ。
+/// 別のホストと別のプロジェクトの同名の行は巻き込まない。
+#[tokio::test]
+async fn a_rename_keeps_the_rounds_and_pull_requests_of_the_project() {
+    use crate::forge_rename_support::{seed, view};
+    let fx = setup().await;
+    let reviewer = fx.app.insert_user(false, false).await.id;
+    let seeded = seed(&fx.app, &fx.row, fx.tp.tenant_id, fx.task_id, reviewer).await;
+    let before = view(&fx.app, fx.tp.project_id, fx.task_id).await;
+    assert_eq!((before.rounds, before.blocking), (1, 1));
+    assert_eq!(before.task_blocking, vec![1]);
+
+    mount_no_commits(&fx.gitlab).await;
+    fx.gitlab
+        .mount_bot_project(REPO_ID, "Moved/Deeper/Group/renamed", 30)
+        .await;
+    fx.deliver_and_run(&fx.push("stale/name")).await;
+    assert_eq!(
+        fx.stored_names().await,
+        ("Moved/Deeper/Group".into(), "renamed".into())
+    );
+
+    assert_eq!(view(&fx.app, fx.tp.project_id, fx.task_id).await, before);
+    seeded
+        .assert_names(
+            &fx.app,
+            ("Moved/Deeper/Group", "renamed"),
+            ("group/sub", "app"),
+        )
+        .await;
+}
+
 #[tokio::test]
 async fn a_path_that_differs_only_in_case_is_not_looked_up() {
     let fx = setup().await;
