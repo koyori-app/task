@@ -114,8 +114,8 @@ async fn fresh_database_gets_both_indexes_and_down_drops_them() {
     Migrator::up(&db, None).await.expect("up");
     assert_eq!(indexdefs(&db).await, INDEXDEFS);
 
-    // 後ろの増分（forge_repositories・reviews の FK）と合わせて 3 本戻す
-    Migrator::down(&db, Some(3)).await.expect("down 3");
+    // 後ろの増分（forge_repositories・reviews の FK・オーナーの所属行）と合わせて 4 本戻す
+    Migrator::down(&db, Some(4)).await.expect("down 4");
     assert!(indexdefs(&db).await.is_empty());
     assert_eq!(versions(&db).await, [APALIS, INITIAL]);
 
@@ -183,7 +183,19 @@ async fn duplicated_personal_projects_stop_the_migration_unchanged() {
 async fn indexes_refuse_duplicates_only() {
     let db = scratch_db("restore_refuse").await;
     Migrator::up(&db, None).await.expect("up");
-    seed(&db).await;
+    // 全部流した後の tenants に owner_id は無い。この検査はオーナーを使わない
+    db.execute_unprepared(&format!(
+        "INSERT INTO users (id, username, email)
+           SELECT ('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid,
+                  'u' || n, 'u' || n || '@example.com'
+             FROM generate_series(1, 9) n;
+         INSERT INTO tenants (id, display_id, name)
+           VALUES ('{}', 't1', 't1'), ('{}', 't2', 't2')",
+        id(101),
+        id(102),
+    ))
+    .await
+    .expect("seed");
     let refused = |result: Result<(), DbErr>, index: &str| {
         let err = result.expect_err(index);
         assert!(err.to_string().contains(index), "{err}");
