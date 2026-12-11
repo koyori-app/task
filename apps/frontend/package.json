@@ -74,7 +74,7 @@
     "emojibase-data": "18.0.0",
     "isomorphic-dompurify": "4.10.0",
     "lowlight": "catalog:",
-    "lru-cache": "11.5.3",
+    "lru-cache": "11.6.0",
     "mermaid": "11.16.1",
     "openapi-fetch": "0.17.0",
     "pinia": "4.1.0",
