@@ -2,7 +2,7 @@
 title: Git ホスティング連携
 description: PR・コミット・ブランチとタスクの自動リンクと、マージ時のタスクの自動完了（GitHub / GitLab / Forgejo）
 status: partial
-updated: 2026-12-10
+updated: 2026-12-11
 slug: dev/features/tasks/github-tasks
 sidebar:
   order: 9
@@ -22,7 +22,7 @@ sidebar:
 | `KEY-N` | プロジェクトキーとタスクの連番（`seq_id`）を繋いだ表記 |
 | 参照元 | リンクの由来。`forge_pull_request_links.source` の `title` / `body` / `branch` / `manual` |
 | 役割 | PR がタスクに対して持つ位置づけ。そのタスクを実装する PR は `implementation`（実装）、触れているだけの PR は `mention`（言及）である。表示とレビュー待ちへの自動移動に使う |
-| 自然キー | PR を指す列の組。`project_id` / `host` / `host_url` / `repo_owner` / `repo_name` / `number` |
+| 自然キー | PR を指す値の組。`project_id` / `host` / `host_url` / `repo_owner` / `repo_name` / `number`。DB ではリポジトリの 5 つの値を `forge_repositories` の 1 行が持ち、PR 行は `(repository_id, number)` で一意になる |
 
 ## 振る舞い
 
@@ -125,7 +125,7 @@ PR タイトル・PR 本文・コミットメッセージ・ブランチ名か�
 
 - 既に行があれば触らず、無ければ `state = unknown`・`host_updated_at = NULL` で作る。webhook をまだ受けていなくても行が先にでき、後から届いた webhook が同じ行に合流する
 - 連携の無いプロジェクトのラウンドはリポジトリが決まらないので行を作らない
-- レビュー側と PR 行は自然キー `(project_id, repo_owner, repo_name, pr_number)` で結ぶ。PR 行は `host = github` だけなので `host` / `host_url` は見ていない
+- レビュー側と PR 行は自然キーで結ぶ。`reviews` は `host` / `host_url` / `repo_owner` / `repo_name` / `pr_number` を自分の列に持ち、PR 行の側は `repository_id` が指すリポジトリの行の値と `number` で比べる
 - `review summary` の head 一致検査はラウンドの `head_sha` を見る。`forge_pull_requests.head_sha` は表示用の補助であり、ゲートの根拠にしない
 - 読み取りの `review list` / `review rounds` / `review summary` と対応する API は、`--repo owner/name` / `repo=owner/name` でリポジトリを指定する。省略すると現在の連携先を見る
 
@@ -140,27 +140,46 @@ PR タイトル・PR 本文・コミットメッセージ・ブランチ名か�
 
 ### リポジトリの識別
 
-`forge_` で始まる実体の表は次の 5 列でリポジトリを指す。連携表（`forge_integrations`）への FK は持たない。API 呼び出しに使う連携は、必要になった時点でプロジェクトの現在の連携先から引く。
+リポジトリは `host` / `host_url` / `repo_owner` / `repo_name` の 4 つの値で識別する。`forge-core::Repository` に `host` を足した形で、受信エンドポイントがこの形へ正規化する（`service::forge::events::ForgeRepo`）。
 
-| 列 | 型 | 説明 |
-|---|---|---|
-| `host` | VARCHAR | `github` / `gitlab` / `forgejo` |
-| `host_url` | VARCHAR | インスタンスの origin。末尾スラッシュ無し |
-| `repo_owner` | VARCHAR | GitHub の owner、GitLab の namespace 全体（`group/subgroup`。`/` を含みうる）、Forgejo の owner |
-| `repo_name` | VARCHAR | リポジトリ（GitLab のプロジェクト）パス |
-| `html_url` | VARCHAR | 行ごとの人間向け URL。合成せず保存する |
+| 値 | 説明 |
+|---|---|
+| `host` | `github` / `gitlab` / `forgejo` |
+| `host_url` | インスタンスの origin。末尾スラッシュ無し |
+| `repo_owner` | GitHub の owner、GitLab の namespace 全体（`group/subgroup`。`/` を含みうる）、Forgejo の owner |
+| `repo_name` | リポジトリ（GitLab のプロジェクト）パス |
 
-`host` / `host_url` / `repo_owner` / `repo_name` の 4 列は `forge-core::Repository` に `host` を足した形で、受信エンドポイントがこの形へ正規化する（`service::forge::events::ForgeRepo`）。
+DB ではこの 4 つの値を `forge_repositories` が持つ。PR・コミット・ブランチの行と連携行（`forge_integrations`）は `repository_id` でそれを指し、自分では 4 列を持たない（連携行だけは `host` / `host_url` も持つ）。API の応答は、今までと同じ `host` / `host_url` / `repo_owner` / `repo_name` の名前で返す。
+
+実体の表は連携表（`forge_integrations`）への FK を持たない。API 呼び出しに使う連携は、必要になった時点でプロジェクトの現在の連携先から引く。`html_url` は行ごとの人間向け URL で、合成せず各表に保存する。
+
+### forge_repositories
+
+プロジェクトから見たリポジトリである。`UNIQUE (project_id, host, host_url, owner, name)` を張る。同じリポジトリでも、プロジェクトが違えば別の行になる。
+
+| 列 | 型 | 制約 | 説明 |
+|---|---|---|---|
+| `id` | UUID | PK | |
+| `project_id` | UUID | NOT NULL, FK→projects CASCADE | この行を指す PR・コミット・ブランチ・連携の行と同じプロジェクト |
+| `host` / `host_url` | VARCHAR | NOT NULL | ホストとインスタンス |
+| `owner` / `name` | VARCHAR | NOT NULL | 応答の `repo_owner` / `repo_name`。大文字と小文字だけが違う名前は別の行 |
+| `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() | |
+
+- 行は、書き込む経路（PR イベント、コミットとブランチのリンク、手動リンク、レビューの起票、連携の接続）が、無ければ作る（`service::forge::repository::ensure`）。同じリポジトリの最初のイベントが同時に届いても 1 行になる。PR 行の検索やブランチの削除のような読むだけの経路は作らない
+- 行は作ったら書き換えない。`id` と 5 つの値の対応は変わらない
+- 連携先の切り替え・解除では、古いリポジトリの行と、それを指す PR・コミット・ブランチの行が残る。タスクの応答は、古い連携先の PR を古い名前のまま返す
+- リポジトリの改名・移管では、連携行を新しい名前の行へ付け替える。古い名前の行と、それを指す PR 行は残り、新しい名前で届くイベントは別の PR 行になる
+- 行が消えるのはプロジェクトの削除のときだけで、それを指す行も一緒に消える
 
 ### forge_pull_requests
 
-PR / MR の実体である。`UNIQUE (project_id, host, host_url, repo_owner, repo_name, number)` を張る。
+PR / MR の実体である。`UNIQUE (repository_id, number)` を張る。
 
 | 列 | 型 | 制約 | 説明 |
 |---|---|---|---|
 | `id` | UUID | PK | |
 | `project_id` | UUID | NOT NULL, FK→projects CASCADE | webhook を受けた連携のプロジェクト。リンク先タスクのプロジェクトとは限らない |
-| `host` / `host_url` / `repo_owner` / `repo_name` | VARCHAR | NOT NULL | 共通列 |
+| `repository_id` | UUID | NOT NULL, FK→forge_repositories CASCADE | PR の送り先のリポジトリ。`project_id` が同じ行を指す |
 | `number` | INT | NOT NULL | GitHub / Forgejo の PR 番号、GitLab の MR `iid` |
 | `title` | VARCHAR | NOT NULL DEFAULT `''` | 表示用。webhook / API で取得できたときだけ埋まる |
 | `author_handle` | VARCHAR | NOT NULL DEFAULT `''` | ホスト上のアカウント名。webhook / API で取得できたときだけ埋まる |
@@ -218,13 +237,13 @@ PR の役割を手で入れ替えた結果である。`PRIMARY KEY (pull_request
 
 ### forge_commits
 
-コミットの実体である。`UNIQUE (project_id, host, host_url, repo_owner, repo_name, sha)` を張る。rebase / force-push で同じ変更が別 SHA になった場合は別のコミットとして積む。
+コミットの実体である。`UNIQUE (repository_id, sha)` を張る。rebase / force-push で同じ変更が別 SHA になった場合は別のコミットとして積む。
 
 | 列 | 型 | 制約 | 説明 |
 |---|---|---|---|
 | `id` | UUID | PK | |
 | `project_id` | UUID | NOT NULL, FK→projects CASCADE | リンク先タスクのプロジェクト。webhook を受けた連携のプロジェクトではない |
-| `host` / `host_url` / `repo_owner` / `repo_name` | VARCHAR | NOT NULL | 共通列 |
+| `repository_id` | UUID | NOT NULL, FK→forge_repositories CASCADE | コミットのあるリポジトリ。`project_id` が同じ行を指す |
 | `sha` | VARCHAR(64) | NOT NULL | 小文字 16 進（40 桁か、SHA-256 の repo では 64 桁） |
 | `message` | TEXT | NOT NULL | 全文。表示は先頭行 |
 | `author_handle` | VARCHAR | NOT NULL DEFAULT `''` | ホスト上のアカウントに解決できたとき |
@@ -257,14 +276,14 @@ PR とコミットの所属の中間表である。`PRIMARY KEY (pull_request_id
 
 ### forge_branch_links
 
-ブランチとタスクのリンクである。`UNIQUE (task_id, host, host_url, repo_owner, repo_name, branch)` を張る。ブランチは実体表を分けず、ブランチ削除イベントで消す。
+ブランチとタスクのリンクである。`UNIQUE (task_id, repository_id, branch)` を張る。ブランチは実体表を分けず、ブランチ削除イベントで消す。
 
 | 列 | 型 | 制約 |
 |---|---|---|
 | `id` | UUID | PK |
 | `project_id` | UUID | NOT NULL, FK→projects CASCADE |
 | `task_id` | UUID | NOT NULL, FK→tasks CASCADE |
-| `host` / `host_url` / `repo_owner` / `repo_name` | VARCHAR | NOT NULL |
+| `repository_id` | UUID | NOT NULL, FK→forge_repositories CASCADE |
 | `branch` | VARCHAR | NOT NULL |
 | `html_url` | VARCHAR | NOT NULL |
 | `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() |
@@ -321,10 +340,11 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 
 ### 定義の場所
 
-定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
+定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。`forge_repositories` と各表の `repository_id` は [m20261210140000_forge_repositories.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210140000_forge_repositories.rs) が足す。
 
 | 表・列 | 索引 |
 |---|---|
+| `forge_repositories`、4 表の `repository_id` | `idx_forge_repositories_repo` / `idx_forge_integrations_repository` |
 | `forge_commits` / `forge_commit_links` / `forge_webhook_deliveries`、`task_activities.dedupe_key` | `idx_forge_commit_links_task` / `idx_forge_webhook_deliveries_created_at` |
 | `forge_pull_requests` / `forge_pull_request_links` | `idx_forge_pr_links_task` |
 | `forge_pull_request_commits` / `forge_branch_links` | `idx_forge_pr_commits_commit` / `idx_forge_branch_links_task` |
@@ -670,3 +690,4 @@ PR 詳細 API の設計は次のとおりである。
 | 2026-12-01 | PR の実装対象をレビュー待ちへ自動移動する（TASK-611） | 言及だけのタスクを動かさず、完了時のクローズ指定とは区別する |
 | 2026-12-07 | `forge_commits.sha` と `forge_pull_requests.head_sha` を `VARCHAR(64)` に広げる（TASK-129） | Forgejo と GitLab（2026-12-09 からは GitHub も）の SHA-256 の repo の commit は 64 桁で、40 桁の列には書けない。広げるだけなので既存の行は変わらない。戻す時は 40 桁を超える行があれば断る（切り詰めると別の commit を指す） |
 | 2026-12-09 | GitHub の webhook（push・pull_request）の 64 桁の SHA を、長さで判じずにそのまま取り込む（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。push の `before` のゼロ SHA も 64 桁になる（GitHub Docs「About repositories」）。ゼロ SHA は長さでなく「全部が 0」で見る |
+| 2026-12-11 | リポジトリの 4 列を `forge_repositories` に寄せ、PR・コミット・ブランチの行と連携行は FK で指す。行は書き換えず、連携先の切り替え・解除・改名の後も残す（TASK-700） | 4 つの表が同じ 4 列を持ち、UNIQUE が `project_id` を含む 6 列の複合になっていた。残せば、過去の連携先の PR 行をタスクとレビューから辿れる。書き換えないと、同時実行で守るものが行の作成の競合だけになる |
