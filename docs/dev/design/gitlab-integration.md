@@ -189,6 +189,7 @@ MR の note も同じ理由（読み手が無い）で取り込まない。
 - 識別子：プロジェクト内番号の `iid`（画面の `#12`）を `github_issue_links` の番号列に入れる。
 - 向き：取り込み（`import_project`）、Webhook の後の取り直し（`refresh_issue`）、タスクから Issue への書き戻し（`edit_issue`）の 3 つ。配信は番号だけを運び、ジョブが Bot で取り直す。
 - 循環の防止：同期した 3 つのハッシュと Issue の `updated_at` で止める（Forgejo と同じ）。
+  GitLab は題の前後の空白を落とし、説明の `\r` と末尾の空白を落として持つので、書き戻しはその形に整えてから送り、ハッシュもその字で控える。
 - 機密 Issue：同期しない。Webhook の登録で `confidential_issues_events` を `false` にし、配信・一括の取り込み・取り直し・書き戻しの直前の 4 つで、今の `confidential` を確かめる。
   取り込んだ Issue が後から機密になったときは、結びを残したまま何も読み書きしない（機密を外せば同期が再開する）。それまでに写した題と本文はタスクに残る。
 - 種別：扱うのは Issue（配信の `object_attributes.type = "Issue"`、API の `issue_type = "issue"`）だけで、Task・Incident などの work item は捨てる。

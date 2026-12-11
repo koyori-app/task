@@ -123,6 +123,21 @@ pub async fn refresh_issue(
     Ok(())
 }
 
+/// タスクの内容を、書き戻した後に GitLab から読み戻る形にする。
+///
+/// GitLab は題の前後の空白を落とし（`StripAttribute`）、説明の `\r` を消して末尾の空白を落とす
+/// （`Gitlab::QuickActions::Extractor`）。題は 1 行にし、本文の改行と制御文字は
+/// [`escape_body`] と同じく整える。
+pub fn as_stored(content: &SyncedContent) -> SyncedContent {
+    SyncedContent {
+        title: single_line(&content.title).trim_matches(' ').to_owned(),
+        body: unescape_body(&escape_body(&content.body))
+            .trim_end_matches([' ', '\t', '\n'])
+            .to_owned(),
+        closed: content.closed,
+    }
+}
+
 /// 書き戻しの結果
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pushed {
@@ -196,6 +211,22 @@ mod tests {
             value[key] = v.clone();
         }
         serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn as_stored_is_what_gitlab_reads_back() {
+        let content = SyncedContent {
+            title: " 題\r\n/close \n".into(),
+            body: "  一行目\r\n/close \r\n\\/reopen\r\n\u{0}\r\n \t\n".into(),
+            closed: true,
+        };
+        let stored = as_stored(&content);
+        assert_eq!(stored.title, "題  /close");
+        assert_eq!(stored.body, "  一行目\n/close \n\\/reopen");
+        assert!(stored.closed);
+        assert_eq!(as_stored(&stored), stored);
+        // 送る字（逃がした本文）を読み戻すと同じになる
+        assert_eq!(unescape_body(&escape_body(&stored.body)), stored.body);
     }
 
     #[test]

@@ -541,9 +541,16 @@ pub async fn push_task(
                 .map_err(|e| anyhow::anyhow!("resolving mentions for task {task_id}: {e:?}"))?,
         );
     }
-    let content = SyncedContent::from_task(&task, status.is_done_state);
+    let task_content = SyncedContent::from_task(&task, status.is_done_state);
+    // GitLab は受け取った字を整えて持つ。送る字と控える字をその形にしないと、跳ね返りが
+    // 相手の編集に見えて、送信中に保存したタスクを上書きする
+    let content = match &integration {
+        Integration::Gitlab(_) => crate::gitlab::sync::as_stored(&task_content),
+        Integration::Github(_) | Integration::Forgejo(_) => task_content.clone(),
+    };
     let hash = content.hash();
-    if link.synced_hash == hash {
+    // 相手から読んだままのタスク（改行が CRLF など）は、整える前の字で一致する
+    if link.synced_hash == hash || link.synced_hash == task_content.hash() {
         if link.pending_push {
             clear_pending_push(&txn, &link).await?;
             txn.commit().await?;
