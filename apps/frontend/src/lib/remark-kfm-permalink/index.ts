@@ -1,5 +1,5 @@
 /**
- * remark-kfm-permalink — KFM 拡張: GitHub・Forgejo のパーマリンクだけの段落を `<kfm-permalink>` で包む。
+ * remark-kfm-permalink — KFM 拡張: GitHub・Forgejo・GitLab のパーマリンクだけの段落を `<kfm-permalink>` で包む。
  *
  * 対象は「段落がその URL だけ」のとき (素の URL と `<URL>` の autolink)。`[文字](URL)` と
  * 文中の URL はリンクのまま残す (文の途中にコードのブロックを差し込まない)。

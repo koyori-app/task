@@ -367,7 +367,7 @@ const MediaImage = Image.extend({
 
 const permalinkKey = new PluginKey<DecorationSet>('permalinkPreview');
 
-/** 段落がリンク 1 つだけ（文字が URL そのもの）で GitHub・Forgejo のパーマリンクなら、その URL */
+/** 段落がリンク 1 つだけ（文字が URL そのもの）で GitHub・Forgejo・GitLab のパーマリンクなら、その URL */
 function permalinkOf(paragraph: PMNode): string | null {
   if (paragraph.childCount !== 1) return null;
   const text = paragraph.firstChild!;

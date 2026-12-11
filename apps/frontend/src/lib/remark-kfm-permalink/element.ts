@@ -6,7 +6,7 @@
  * HTML に入れない理由は index.ts のコメントを正とする (描画結果は全利用者で共有される)。
  *
  * - 抜粋: GitHub は `GET /api/v1/github/snippet`、Forgejo は `GET /api/v1/forgejo/snippet`
- *   (`host_url` つき)。見せてよい相手と、取りに行ってよいインスタンスかは backend が決める。
+ *   (`host_url` つき)、GitLab は `GET /api/v1/gitlab/snippet` (`project_url`)。見せてよい相手と、取りに行ってよいインスタンスかは backend が決める。
  * - 着色: 抜粋をコードフェンスに包んで既存の `POST /internal/render-description` に送り、
  *   返った HTML (サーバで sanitize 済み。v-html と同じ信頼) の `<kfm-code>` を使う。着色を
  *   client に持つと +417.5 KB になる (_client-registry のコメント)。着色に失敗したら、
@@ -34,6 +34,8 @@ import { KFM_PERMALINK_TAG } from './_tag';
 type KfmPermalinkState = 'rendered' | 'unavailable';
 
 type LoadedSnippet = {
+  /** 見出しに出す `owner/repo` */
+  readonly repo: string;
   readonly startLine: number;
   readonly endLine: number;
   readonly lines: readonly string[];
@@ -61,15 +63,23 @@ type CacheEntry = {
 const snippetCache = new Map<string, CacheEntry>();
 
 function cacheKey(target: PermalinkTarget): string {
-  const repo = `${target.owner}/${target.repo}`.toLowerCase();
-  return `${target.hostUrl} ${repo}@${target.sha}:${target.path}#${target.start}-${target.end}`;
+  const repo =
+    target.host === 'gitlab'
+      ? `gitlab ${target.projectUrl}`
+      : `${target.hostUrl} ${`${target.owner}/${target.repo}`.toLowerCase()}`;
+  return `${repo}@${target.sha}:${target.path}#${target.start}-${target.end}`;
+}
+
+/** リポジトリを指すクエリ。どのインスタンスのどのリポジトリとして読むかは backend が決める */
+function repoQuery(target: PermalinkTarget): Record<string, string> {
+  if (target.host === 'gitlab') return { project_url: target.projectUrl };
+  const { owner, repo } = target;
+  return target.host === 'forgejo' ? { host_url: target.hostUrl, owner, repo } : { owner, repo };
 }
 
 async function fetchSnippet(target: PermalinkTarget): Promise<LoadedSnippet> {
   const query = new URLSearchParams({
-    ...(target.host === 'forgejo' ? { host_url: target.hostUrl } : {}),
-    owner: target.owner,
-    repo: target.repo,
+    ...repoQuery(target),
     sha: target.sha,
     path: target.path,
     start: String(target.start),
@@ -83,12 +93,16 @@ async function fetchSnippet(target: PermalinkTarget): Promise<LoadedSnippet> {
   const body: unknown = await response.json();
   if (typeof body !== 'object' || body === null) throw new Error('snippet body is not an object');
   const {
+    repo_owner: repoOwner,
+    repo_name: repoName,
     start_line: startLine,
     end_line: endLine,
     lines,
     truncated,
   } = body as Record<string, unknown>;
   if (
+    typeof repoOwner !== 'string' ||
+    typeof repoName !== 'string' ||
     typeof startLine !== 'number' ||
     typeof endLine !== 'number' ||
     !Array.isArray(lines) ||
@@ -98,6 +112,8 @@ async function fetchSnippet(target: PermalinkTarget): Promise<LoadedSnippet> {
     throw new Error('snippet body has an unexpected shape');
   }
   return {
+    // GitLab の URL は名前空間の始まりが字から決まらないので、応答の値を出す
+    repo: target.host === 'gitlab' ? `${repoOwner}/${repoName}` : `${target.owner}/${target.repo}`,
     startLine,
     endLine,
     lines,
@@ -230,7 +246,7 @@ export function createKfmPermalinkElement(): CustomElementConstructor {
 
       const path = link.cloneNode(false) as HTMLAnchorElement;
       path.className = 'kfm-permalink-path';
-      path.textContent = `${target.owner}/${target.repo}/${target.path}`;
+      path.textContent = `${snippet.repo}/${target.path}`;
       const range = document.createElement('span');
       range.className = 'kfm-permalink-range';
       range.textContent = rangeLabel(target, snippet);

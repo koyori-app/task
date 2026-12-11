@@ -68,9 +68,15 @@ pub async fn enqueue(
 
 /// 取り込みはプロジェクトの今の連携先のホストへ振り分ける。設定の無いホストは読み飛ばす
 async fn import_project(state: &JobState, project_id: Uuid) -> Result<usize, anyhow::Error> {
-    if let Some(Integration::Forgejo(row)) =
-        integration::find_for_project(&state.db, project_id).await?
-    {
+    let current = integration::find_for_project(&state.db, project_id).await?;
+    if let Some(Integration::Gitlab(row)) = &current {
+        let Some(gitlab) = state.settings.gitlab.as_ref() else {
+            tracing::warn!(%project_id, "gitlab is not configured; skipping issue import");
+            return Ok(0);
+        };
+        return service::gitlab::sync::import_project(&state.db, gitlab, row).await;
+    }
+    if let Some(Integration::Forgejo(row)) = current {
         let Some(forgejo) = state.settings.forgejo.as_ref() else {
             tracing::warn!(%project_id, "forgejo is not configured; skipping issue import");
             return Ok(0);

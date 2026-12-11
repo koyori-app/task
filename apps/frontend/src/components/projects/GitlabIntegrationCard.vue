@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { OpenApiVueQueryError } from '@koyori-app/openapi-vue-query';
 import { useQueryClient } from '@tanstack/vue-query';
 import { PhGitlabLogo } from '@phosphor-icons/vue';
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Button, Dialog, Field, Input, Picker } from '@koyori-app/ui-vue';
 import type { components } from '@/generated/api';
 import { apiClient, fetchClient } from '@/lib/api-vue-query';
@@ -20,6 +21,9 @@ const GITLAB_PROJECTS_PATH =
 const GITLAB_CONNECT_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/connect' as const;
 const GITLAB_LEFT_WEBHOOK_AUTHORIZE_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/left-webhook/authorize' as const;
+const GITLAB_IMPORT_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/import' as const;
+/** 202 は「ジョブを積んだ」だけなので、成功後はしばらくボタンを塞ぐ（GitHub と同じ） */
+const IMPORT_COOLDOWN_MS = 60_000;
 
 const CALLBACK_ERRORS: Record<string, string> = {
   authorization_denied: 'GitLab での確認を完了できませんでした。もう一度お試しください。',
@@ -38,6 +42,7 @@ const props = defineProps<{
 
 const queryClient = useQueryClient();
 const disconnectMutation = apiClient.useMutation('delete', GITLAB_INTEGRATION_PATH);
+const importMutation = apiClient.useMutation('post', GITLAB_IMPORT_PATH);
 
 const canManage = computed(() => props.integration.can_manage);
 const instances = computed(() => props.integration.instances);
@@ -65,6 +70,16 @@ const removeWebhookPending = ref(false);
 const removeWebhookError = ref<string | null>(null);
 /** callback が Webhook を消して戻ってきた */
 const webhookRemoved = ref(false);
+const importStarted = ref(false);
+const importError = ref<string | null>(null);
+const importCoolingDown = ref(false);
+let importCooldownTimer: ReturnType<typeof setTimeout> | null = null;
+
+const importLabel = computed(() => {
+  if (importMutation.isPending.value) return '開始中…';
+  if (importCoolingDown.value) return '取り込み中…';
+  return 'Issue を取り込む';
+});
 
 const repoFullName = computed(() => {
   const { connected, repo_owner, repo_name } = props.integration;
@@ -246,6 +261,40 @@ async function connectProject(id: number) {
   }
 }
 
+function resetImport() {
+  if (importCooldownTimer !== null) clearTimeout(importCooldownTimer);
+  importCooldownTimer = null;
+  importCoolingDown.value = false;
+  importStarted.value = false;
+  importError.value = null;
+}
+
+// 解除・繋ぎ直しは別タブからも起きるので、連携先の変化で前の結果表示を捨てる
+watch(() => `${props.integration.host_url}/${repoFullName.value}`, resetImport);
+onBeforeUnmount(resetImport);
+
+async function startImport() {
+  if (!canManage.value) return;
+  resetImport();
+  try {
+    await importMutation.mutateAsync({
+      params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
+    });
+    // 取り込みはジョブなので、完了は待たずに開始だけを伝える
+    importStarted.value = true;
+    importCoolingDown.value = true;
+    importCooldownTimer = setTimeout(() => {
+      importCooldownTimer = null;
+      importCoolingDown.value = false;
+    }, IMPORT_COOLDOWN_MS);
+  } catch (error) {
+    importError.value =
+      error instanceof OpenApiVueQueryError && error.response?.status === 409
+        ? 'Issue の取り込みは既に実行中です'
+        : 'Issue の取り込みを開始できませんでした';
+  }
+}
+
 function onDisconnectOpenChange(open: boolean) {
   // 解除リクエスト進行中はダイアログを閉じない（結果の見逃し防止）
   if (!open && disconnectMutation.isPending.value) return;
@@ -293,6 +342,13 @@ async function confirmDisconnect() {
         <Button
           type="button"
           variant="tertiary"
+          :disabled="!canManage || importMutation.isPending.value || importCoolingDown"
+          :label="importLabel"
+          @click="startImport"
+        />
+        <Button
+          type="button"
+          variant="tertiary"
           :disabled="!canManage"
           label="連携を解除"
           @click="onDisconnectOpenChange(true)"
@@ -329,6 +385,16 @@ async function confirmDisconnect() {
       {{ authorizeError }}
     </p>
     <p v-if="callbackError" role="alert" class="text-sm text-destructive">{{ callbackError }}</p>
+    <p
+      v-if="integration.connected && importStarted"
+      role="status"
+      class="text-sm text-muted-foreground"
+    >
+      Issue の取り込みを開始しました。タスクに反映されるまで少し時間がかかります。
+    </p>
+    <p v-if="integration.connected && importError" role="alert" class="text-sm text-destructive">
+      {{ importError }}
+    </p>
     <p v-if="webhookRemoved && !leftWebhook" role="status" class="text-sm">
       GitLab の Webhook を消しました。
     </p>

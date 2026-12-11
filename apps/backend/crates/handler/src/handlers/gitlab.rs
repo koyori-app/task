@@ -41,7 +41,8 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
 use crate::handlers::github::{
-    integration_already_connected, require_integration_manager, settings_redirect_url,
+    enqueue_import, integration_already_connected, require_integration_manager,
+    settings_redirect_url,
 };
 use crate::handlers::project_members::require_project_admin;
 use crate::openapi::CrudErrors;
@@ -811,6 +812,37 @@ impl From<sea_orm::DbErr> for WebhookError {
     }
 }
 
+#[axum::debug_handler]
+#[utoipa::path(
+    post,
+    path = "/import",
+    tag = "GitLab",
+    summary = "GitLab Issue の取り込みを開始",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("project_id" = Uuid, Path, description = "プロジェクトID"),
+    ),
+    responses(
+        (status = 202, description = "取り込みジョブを登録しました"),
+        (status = 409, description = "取り込みは既に実行中です", body = crate::error::ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn import_gitlab_issues(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, AppError> {
+    state.settings.require_gitlab()?;
+    require_integration_manager(&state, &auth, tenant_id, project_id).await?;
+
+    integration::find_gitlab_for_project(&state.db, project_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    enqueue_import(&state, project_id).await
+}
+
 /// 署名を検めた本文を正規化する。改名・移動を見つけたら、連携の行を書き換えてから写す。
 async fn ingest(
     state: &AppState,
@@ -882,7 +914,7 @@ async fn current_names(
     summary = "GitLab Webhook 受信（連携ごとの URL）",
     description = "本文は raw のまま受け、署名（`webhook-signature`）と `webhook-timestamp` を、本文を読む前に検める。\
                    `X-Gitlab-Token` は見ない。本文は 2 MiB まで。受けた配信は `webhook-id` を鍵に待ち行列へ積み、\
-                   同じ鍵の二度目は捨てる。取り込むのは push と MR で、他の event と型の外れる本文は 200 で捨てる",
+                   同じ鍵の二度目は捨てる。取り込むのは push・MR・Issue で、他の event と型の外れる本文は 200 で捨てる",
     params(("integration_id" = Uuid, Path, description = "連携ID（Webhook の宛先に入っている）")),
     responses(
         (status = 200, description = "受信成功（重複も 200）"),

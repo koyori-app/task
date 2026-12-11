@@ -86,3 +86,23 @@ pub struct GitlabDisconnectResponse {
     /// GitLab の Webhook を消せたか。`false` なら GitLab のプロジェクトの設定から手で消す
     pub webhook_removed: bool,
 }
+
+/// `GET /v1/gitlab/snippet` のクエリ。GitLab のパーマリンク
+/// （`{project_url}/-/blob/{sha}/{path}#L{start}-{end}`）を分解した値。
+/// 応答は GitHub と同じ `GithubSnippetResponse`。
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct GitlabSnippetQuery {
+    /// `/-/blob/` の前の全体（インスタンスの URL・入れ子の名前空間・プロジェクト）。
+    /// 許可の一覧に在るインスタンスの URL で割る
+    pub project_url: String,
+    /// 40 桁（SHA-1）か 64 桁（SHA-256）のコミット SHA（ブランチ名・短縮 SHA は受けない）
+    pub sha: String,
+    /// リポジトリ直下からのファイルのパス
+    pub path: String,
+    /// 抜粋の最初の行（1 始まり）
+    pub start: u32,
+    /// 抜粋の最後の行。省くと `start` の 1 行だけ
+    #[serde(default)]
+    pub end: Option<u32>,
+}

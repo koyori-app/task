@@ -5,8 +5,8 @@
 use apalis::prelude::Data;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use entity::{
-    forge_commit_links, forge_commits, forge_integrations, forge_pull_requests, github_issue_links,
-    oauth_connections, projects, task_activities,
+    forge_commit_links, forge_commits, forge_integrations, forge_pull_requests, oauth_connections,
+    projects, task_activities,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use reqwest::StatusCode;
@@ -322,7 +322,7 @@ async fn a_push_links_a_64_digit_commit_to_the_task() {
 }
 
 #[tokio::test]
-async fn approvals_notes_and_issue_events_queue_nothing() {
+async fn approvals_notes_and_work_items_queue_nothing() {
     let fx = setup().await;
     let project = json!({ "id": REPO_ID, "path_with_namespace": "group/sub/app" });
     for action in ["approval", "approved", "unapproval", "unapproved"] {
@@ -332,8 +332,6 @@ async fn approvals_notes_and_issue_events_queue_nothing() {
         json!({ "object_kind": "note", "project": project,
                 "object_attributes": { "noteable_type": "MergeRequest", "note": "hi" },
                 "merge_request": { "iid": 12 }, "user": { "id": 1, "username": "alice" } }),
-        json!({ "object_kind": "issue", "project": project,
-                "object_attributes": { "action": "open", "type": "Issue", "iid": 1 } }),
         json!({ "object_kind": "work_item", "project": project,
                 "object_attributes": { "action": "open", "type": "Incident", "iid": 1 } }),
     ] {
@@ -534,43 +532,6 @@ async fn a_gone_compare_base_keeps_the_delivered_commits() {
     push["total_commits_count"] = json!(21);
     fx.deliver_and_run(&push).await;
     assert_eq!(fx.commit_shas().await, [SHA256.to_string()].into());
-}
-
-/// GitLab の書き戻しはまだ無いので、立った要求は下ろす（掃き直しが積み続けない）。
-#[tokio::test]
-async fn a_pending_push_on_a_gitlab_row_is_dropped() {
-    let fx = setup().await;
-    let now = chrono::Utc::now();
-    let link = github_issue_links::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(fx.tp.project_id),
-        integration_id: Set(fx.row.id),
-        task_id: Set(fx.task_id),
-        github_number: Set(1),
-        synced_hash: Set("stale".into()),
-        github_updated_at: Set(now.into()),
-        pending_push: Set(true),
-        updated_at: Set(now.into()),
-        github_state: Set("open".into()),
-        last_synced_at: Set(None),
-    }
-    .insert(&fx.app.state.db)
-    .await
-    .expect("insert link");
-    service::github::sync::push_task(
-        &fx.app.state.db,
-        &fx.app.state.http_client,
-        &fx.app.state.settings,
-        fx.task_id,
-    )
-    .await
-    .expect("push task");
-    let link = github_issue_links::Entity::find_by_id(link.id)
-        .one(&fx.app.state.db)
-        .await
-        .expect("query link")
-        .expect("link row");
-    assert!(!link.pending_push);
 }
 
 /// MR の作者は同じインスタンスの接続の利用者に結ぶ。event を起こした人や、コミットの git の

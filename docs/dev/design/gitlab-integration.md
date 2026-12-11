@@ -103,9 +103,9 @@ GitHub や Forgejo の概念と GitLab の概念は、次の表のように対�
 |----------------------|--------|-----------|
 | Pull Request と番号 | Merge Request と `iid`（`!123`） | `pr_number` に `iid` を入れる。UI 上の呼称は「PR」のまま維持する |
 | Issue コメントと PR コメント | note（`noteable_type` は Issue、MergeRequest、Commit、Snippet） | 要約コメントは MR の note として投稿または更新し、既存の `summary_marker` を本文に埋め込む |
-| レビューの `APPROVED` | approval（`POST .../approve`、Free から利用可能） | `APPROVED` に対応づける。`sha` を指定し、後続の push で対象コミットがずれた場合は 409 で承認を防ぐ |
+| レビューの `APPROVED` | approval（`POST .../approve`） | task からは付けない（要約の note だけを出す） |
 | レビューの `CHANGES_REQUESTED` | レビュアー状態の `requested_changes`（Draft Notes の `bulk_publish`） | 本経路は「承認しない＋要約の note」とし、API による状態付与は別段階（G4b）へ切り出す |
-| `DISMISSED` | unapprove（`POST .../unapprove`） | 承認取り消しを `DISMISSED` に対応づける。push による自動取り消しは Premium 以上の設定でのみ起きる（Approval settings） |
+| `DISMISSED` | unapprove（`POST .../unapprove`） | task からは取り消さない（承認を付けないため） |
 | Draft PR | `draft`（旧 `work_in_progress`） | MR の `changes.draft` の前後から `PrAction::ConvertedToDraft` と `ReadyForReview` を決める |
 | `X-Hub-Signature-256` と `X-Forgejo-Signature` | Standard Webhooks の `webhook-signature`（19.0 以降） | HMAC-SHA256 署名のみを受け入れ、旧来の `X-Gitlab-Token` は使わない |
 | イベント名（`pull_request` 等） | `X-Gitlab-Event`（`Merge Request Hook`、`Note Hook`、`Issue Hook`、`Push Hook`） | 受信エンドポイントで `service::forge::events` へ正規化する。`Tag Push Hook` は `forge::events` にタグ事象が無いため受けない |
@@ -128,18 +128,15 @@ UI や通知の文言の扱いについて、3 つの案を比較した。
 
 ### 変更要求の扱いと二段階の実装
 
-GitLab における変更要求の送信は、本経路（G4）を「承認しない＋要約の note」とし、Draft Notes API を使う強い手段は実機確認後の別段階（G4b）に分ける。
+GitLab へ出すのは要約の note だけで、本経路（G4）は承認も取り消しもしない。変更要求を状態として付ける強い手段（Draft Notes API）は、実機確認後の別段階（G4b）に分ける。
 
 G4 の振る舞いは次のとおりである。
 
-1. 指摘があるときは、目印（`summary_marker`）つきの要約 note を従来どおり投稿または更新する。
-   ボットがすでに承認していれば `unapprove` を呼び、内部状態は `CHANGES_REQUESTED` とする。
-   要約 note の探索（ページングと `system: true` の除外）は、実装時に Forgejo の探索処理に揃える。
-2. 指摘が無いときは、`sha` を付けて `approve` を呼ぶ。
-3. `approve` のエラーは応答コードに応じて分岐する。
-   409（`sha` が HEAD と一致しないか diff が変わった状態、MR approvals API）は新しい push があったとみなして承認せず、次のラウンドを待つ。
-   401 と 403 は権限不足として連携状態に表示し、再送しない。
-   すでに承認済みの MR に対して `approve` を呼んだときの応答は公式文書に記載がないため、実機で確認する。
+1. 目印（`summary_marker`）つきの要約の note を、投稿または更新する。目印は誰でも書けるので、作成者が Bot の利用者 id と一致する note だけを自分の note とする（`system: true` の note は除く）。
+2. 指摘の有無に関係なく、`approve` も `unapprove` も呼ばない。
+3. `401` と `403` は再送せずログに残し、`429` と `5xx` はジョブを再試行する。
+
+承認を付けない理由は、レビューの指摘の決定（2026-10-10）と同じである。Bot の承認は必須の承認の数に数えられうるので、空のラウンドを 1 本出すだけで GitLab 側の承認の条件まで満たせてしまう。承認はレビュワー本人の名義に限るが、本人の書き込みの scope を持つ token がまだ無い（ログインの OAuth は読み取りだけ）。
 
 GitLab には Draft Notes API の `POST .../merge_requests/:iid/draft_notes/bulk_publish` に `reviewer_state`（`requested_changes` または `reviewed`）を指定できるエンドポイントがある。
 これを本経路から外し G4b へ分離した理由は 5 つある。
@@ -156,7 +153,7 @@ GitLab には Draft Notes API の `POST .../merge_requests/:iid/draft_notes/bulk
 同ページによれば、変更要求でマージが止まる場合でも、マージ権限を持つ別の利用者が上書きできる（この上書き機能が Premium と Ultimate に限るかは文書から確定できない）。
 したがって、強い手段であっても最終的なマージ阻止にはならない。
 
-仮に Free プランで変更要求がマージを止めないのであれば、G4b の阻止力は G4 の「承認しない＋要約の note」と変わらず、GitLab の画面上でレビュアー状態が変更要求と表示される点のみが違いになる。
+仮に Free プランで変更要求がマージを止めないのであれば、G4b の阻止力は G4 の「要約の note だけ」と変わらず、GitLab の画面上でレビュアー状態が変更要求と表示される点のみが違いになる。
 G4b は残す。後述の「実機での確認方針」に沿う実機確認の後に切る段階のままとする。
 残す理由は 2 つある。
 1 つ目は、運用者が後に Premium 以上へ課金すれば、変更要求でマージを止める機能がそのまま効くことである。
@@ -184,22 +181,35 @@ MR の note も同じ理由（読み手が無い）で取り込まない。
 
 ## Issue の同期
 
-Issue 同期の基本構造は Forgejo に揃える。
+同期の作りは Forgejo に揃える。同期するのは題・本文・開閉の 3 つだけで、担当者・ラベル・コメントは写さない（Forgejo の同期も扱わない）。
 
-- 識別子：プロジェクト内番号の `iid`（画面の `#12`）を外部番号として `github_issue_links` の番号列に入れる。
-  インスタンス全体の `id` を格納する列が既存テーブルに無ければ保存しない（`iid` と `repo_id` の組で一意に引ける）。
-- 双方向同期とループ防止：取り込み（`import_project` と `refresh_issue`）とサービスから外部への書き戻し（`edit_issue`）の両方を持ち、書き戻しが Webhook で跳ね返って再実行される循環は Forgejo の `Freshness` と同じ仕組みで止める。
-- 機密 Issue の除外：初版では機密 Issue を同期しない。
-  Webhook 登録時に `confidential_issues_events` と `confidential_note_events` を `false` にし（Project webhooks API、機密 Issue の note は `event_type` が `confidential_note` になる）、一覧取り込み時にも `confidential` の Issue を除外する。
-  これにより、GitLab 側で閲覧を制限した Issue がサービスの全プロジェクトメンバーへ露出するのを防ぐ。
-  なお、機密 Issue に固有の `X-Gitlab-Event` 名があるかは未確認だが、登録時にイベントを無効化するためヘッダ名には依存しない。
-- 状態とアクション：`state` は `opened` と `closed`、Webhook の `action` は `open`、`close`、`reopen`、`update` を扱う。
-  開閉の規則は Forgejo に合わせる。
-- ワークアイテムの絞り込み：GitLab の Issue 系 Webhook は Task や Incident といった他のワークアイテムでも発火する。
-  Issue と Service Desk の Issue は `object_kind` が `issue`、`object_attributes.type` が `Issue` である（Webhook events の Work item events）。
-  初版は `object_attributes.type = "Issue"` のみを受け取る。
-- コメントとラベル：Issue の note（`Note Hook` の `noteable_type = Issue`）を扱うかは実装時に Forgejo の同期仕様に揃える。
-  GitLab のラベルは文字列（scoped label の `a::b` を含む）と `#RRGGBB` の色を持つため、`:` を含むラベル名がサービス側のラベル名検証を通るか実装前に確認する。
+- 識別子：プロジェクト内番号の `iid`（画面の `#12`）を `github_issue_links` の番号列に入れる。
+- 向き：取り込み（`import_project`）、Webhook の後の取り直し（`refresh_issue`）、タスクから Issue への書き戻し（`edit_issue`）の 3 つ。配信は番号だけを運び、ジョブが Bot で取り直す。
+- 循環の防止：同期した 3 つのハッシュと Issue の `updated_at` で止める（Forgejo と同じ）。
+  GitLab は題の前後の空白を落とし、説明の `\r` と末尾の空白を落として持つので、書き戻しはその形に整えてから送り、ハッシュもその字で控える。
+- 機密 Issue：同期しない。Webhook の登録で `confidential_issues_events` を `false` にし、配信・一括の取り込み・取り直し・書き戻しの直前の 4 つで、今の `confidential` を確かめる。
+  取り込んだ Issue が後から機密になったときは、結びを残したまま何も読み書きしない（機密を外せば同期が再開する）。それまでに写した題と本文はタスクに残る。
+- 種別：扱うのは Issue（配信の `object_attributes.type = "Issue"`、API の `issue_type = "issue"`）だけで、Task・Incident などの work item は捨てる。
+- 状態：`opened` と `closed`。Webhook の `action` は `open`、`close`、`reopen`、`update` を扱う。
+- 再試行：`429` と `5xx` はジョブが再試行する。`403` と `404` は警告して終え、書き戻しの要求を下ろす。
+
+### quick action を実行させない
+
+GitLab は API で説明を更新するときや note を投稿するときも quick action を実行する（v19.1.0-ee の `app/services/issuable_base_service.rb`）。
+タスクの字をそのまま送ると、タスクを編集できる人が `/move` や `/make_confidential` を Bot の権限で実行できる。
+利用者の字を GitLab へ送る所は、どれも `service::gitlab::quick_actions` を通す。G4 のレビューの note も同じ関数を通す。
+
+- 改行を LF に揃え、残る `\r` と tab 以外の制御文字を落とす。GitLab の抽出は `\r` を消してから行を見るので、`/mo\rve` は `/move` になる。
+- 行頭（空白を含む）の `/名前`（`/` と空白以外の並びで、直後が空白か行末。今の GitLab の名前は英字と `_` だけだが、後の版に備えて広く取る）に `\` を 1 つ足す。読み込むときは 1 つ外すので、往復で字は変わらない。`/usr/bin` のような path は当たらない。
+- code block や引用の中かは見分けない。GitLab が実行するのは最上位の段落の行だけだが、Markdown の解し方が食い違うと穴になる。そのため code block の中の該当する行は、GitLab の画面に `\` が見える。
+- 題は 1 行にする（改行と制御文字は空白にする）。
+- note では `@` の通知も無くす。mention になりうる `@`（と `@` を指す実体参照）の直後に U+200B を挟む。名前の字が続く `@` には全て挟み、email にも挟まる。触らないのは、直後が無い・空白・ASCII でない字の `@` だけ。GitLab は Markdown と HTML を解いた後の字で mention を照らすので、直前の字からは mention にならないと言い切れない。写した字には見えない 1 文字が混じる。GitLab の mention は `@` の直後に ASCII の名前の字が続くときだけ当たる（v19.1.0-ee の `app/models/user.rb` の `reference_pattern`）。Markdown の `\@` は raw HTML の block の中では解かれないので使わない。Issue の書き戻しの本文は変えない。
+
+### 書き戻しと mention の通知
+
+タスクから書き戻した本文に GitLab の mention があれば、GitLab の通知になりうる（`@all` と `@group` は全員への通知になる）。
+GitLab で書かれた `@名前` を、タスクで編集して戻すときに字を変えると Issue の本文を傷めるので、書き戻しの本文の `@` は変えない。
+通知が飛ぶのは更新で新しく増えた相手だけで（v19.1.0-ee の `app/services/issues/update_service.rb` の `handle_added_mentions`）、書き戻す本文を書けるのは、そのタスクのプロジェクトを編集できる人に限る。
 
 ## パーマリンクとスニペットの取得
 
@@ -210,6 +220,7 @@ GitLab のファイルパーマリンクは `{host_url}/{namespace}/{project}/-/
 照合時は、`host_url` のサブパスを `/` の境界で剥いだ後、`/-/blob/` より前をすべて名前空間とプロジェクト名として解釈する。
 これにより、入れ子のグループを含むパーマリンクを扱える。
 境界を確認して剥ぐことで、`https://example.org/gitlab` が `https://example.org/gitlab2/...` に誤一致する問題も防ぐ。
+サブパスを剥ぐには許可一覧が要るため、画面は `/-/blob/` より前を分けずに送り、バックエンドが許可一覧のインスタンスで分ける。
 
 スニペット取得の認可は、インスタンス許可一覧だけでなく連携行の存在を必須とする。
 まず `host_url` が許可一覧に無ければ外部へ一切通信せず 404 を返す。
@@ -266,7 +277,7 @@ group access token の公式文書は未読だが、同様に単一グループ�
 | Webhook の登録 | 利用者 OAuth | Maintainer 以上（Project webhooks API） |
 | Webhook の削除（連携解除） | ボット | Maintainer 以上。権限不足または 404 のときは解除を完了とし、GitLab 画面での手動削除を案内する |
 | MR、Issue、note の読み取りと書き込み | ボット | Developer 以上の見込み（ロール権限表は未読、要確認） |
-| `approve` と `unapprove` | ボット | MR を承認できるロール（Free での承認条件は未読、要確認） |
+| `approve` と `unapprove` | 使わない | Bot では承認も取り消しもしない |
 | スニペット取得 | ボット | Reporter 以上の見込み（要確認） |
 | バージョン確認（`GET /metadata`） | ボット | 認証が必要（匿名では 401。公開の self-hosted インスタンスで確認） |
 
@@ -337,7 +348,7 @@ Metadata API の公式ページには認証の要否が明記されておらず�
 具体的には次の 5 点を前提から外す。
 
 - push による承認の自動解除：Premium 以上の設定（Approval settings）であるため頼らない。
-  承認は `sha` 指定でコミットに結ぶ。システム解除のイベント（`system: true`）は、誰の承認が外れたかを言い切れないので人の取り消しに写さない。
+  承認は task から付けない。システム解除のイベント（`system: true`）は、誰の承認が外れたかを言い切れないので人の取り消しに写さない。
 - 複数レビュアー：Premium 以上（MR reviews）であるため頼らず、ボットをレビュアーに追加しない。
 - `reset_approvals` API：Free でも使えるが、project または group access token のボットに限られる（MR approvals API）ため、本設計のボット構成では使わない。
 - 変更要求によるマージ阻止：Premium 以上（MR reviews）であるため頼らない。
@@ -389,7 +400,7 @@ T1 と T2 の基盤は完了しているため、GitLab 連携は次のスタッ
 | G2 | `task` | Webhook 受信エンドポイントの骨格（`/v1/gitlab/webhook/{integration_id}`、raw 本文、署名とタイムスタンプ検証、重複除外、200 応答）、連携専用 OAuth、連携の作成と解除、Webhook 登録、連携カード、運用ドキュメント |
 | G3a | `task` | 受信イベントの `service::forge::events` への正規化（push、MR、note）、承認イベントの変換、改名と移動の検知 |
 | G3b | `task` | Issue 同期（機密 Issue の除外、双方向同期とループ防止は Forgejo に揃える） |
-| G4 | `task` | レビュー結果の投稿（要約 note と `approve` または `unapprove` の本経路） |
+| G4 | `task` | レビュー結果の投稿（要約の note だけ。承認と取り消しはしない） |
 | G4b | `task` と `auth-core` | `bulk_publish` の `reviewer_state` による変更要求（残す。実機確認の後に実施。Premium 以上への課金時と、機能が Free に降りた時に効く。Free の間は画面に状態が出るだけ） |
 | G5 | `task` | パーマリンク照合（`/-/blob/`、入れ子、`#L1-5`）、スニペット取得（連携行による認可、2 MiB 上限）、40 桁と 64 桁の SHA 受け入れ |
 
@@ -431,7 +442,7 @@ GitLab は Webhook 配信が 4 回連続で失敗（4xx、5xx、タイムアウ�
 - 案 (b)（採用）：既存の self-hosted インスタンス上に検証用のグループとプロジェクトを一時的に作成して確認する。
 
 実機への接続は、実装段階で運用者の許可と一時トークンの発行を受けた後に限り行う。
-確認する項目は、HMAC 署名検証、`bulk_publish` の `reviewer_state`（対応版、レビュアー割り当て要否、Free プランでのマージ阻止有無）、`approve` の `sha` 指定と既承認時の応答、入れ子のグループでの書き込み、MR の `iid`、ボットに必要なロール、人間の変更要求に対する Webhook 発火、429 時の `Retry-After`、および前段リバースプロキシ経由での `%2F` エンコードの挙動である。
+確認する項目は、HMAC 署名検証、`bulk_publish` の `reviewer_state`（対応版、レビュアー割り当て要否、Free プランでのマージ阻止有無）、入れ子のグループでの書き込み、MR の `iid`、ボットに必要なロール、人間の変更要求に対する Webhook 発火、429 時の `Retry-After`、および前段リバースプロキシ経由での `%2F` エンコードの挙動である。
 
 実機確認におけるトークン管理と後片付けは、次の手順で厳格に運用する。
 
@@ -458,9 +469,8 @@ GitLab は Webhook 配信が 4 回連続で失敗（4xx、5xx、タイムアウ�
 - CE と EE Free プランの差：公式文書はプラン単位の記述であり、自前ビルドの CE と EE の Free プランで approvals API 等に差があるか。
 - group access token の範囲：公式文書未読のため、単一グループに限定されるかは見込みにとどまる。
 - `webhook-timestamp` の許容幅：GitLab 公式文書に具体的秒数がなく、5 分は Standard Webhooks の推奨値である。
-- ボットに必要な最小ロール：MR、Issue、note の読み書き（Developer 以上見込み）、`approve` と `unapprove`（Free での承認条件）、スニペット取得（Reporter 以上見込み）の正確な要件。
+- ボットに必要な最小ロール：MR、Issue、note の読み書き（Developer 以上見込み）、スニペット取得（Reporter 以上見込み）の正確な要件。
 - 人間の変更要求の Webhook 配信：人間が付けた `requested_changes` が Webhook で通知されるか。
-- 既承認 MR への `approve` 応答：すでに承認済みの MR に再度 `approve` を送ったときのステータスコード。
 - レート制限時の `Retry-After`：429 応答に `Retry-After` が付くか。
 - 前段プロキシによる `%2F` の扱い：確かめた 1 つのインスタンスでは崩れなかったが、前段の設定によって崩れうるか。
 - GitLab のパス規則と大文字小文字：公式のパス文字規則（大文字小文字を区別せずに引けることは 1 つのインスタンスで確認した）。
