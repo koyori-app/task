@@ -28,18 +28,18 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 // 「1 PR に 1 本だけ置き、2 回目以降は同じコメントを編集する」ことと、
 // 連携の無いプロジェクトでは何もしないことを、モックサーバー相手に固定する。
 
-const REPO_OWNER: &str = "acme";
-const REPO_NAME: &str = "backend";
-const PR_NUMBER: i32 = 618;
+pub(super) const REPO_OWNER: &str = "acme";
+pub(super) const REPO_NAME: &str = "backend";
+pub(super) const PR_NUMBER: i32 = 618;
 const COMMENT_ID: i64 = 4242;
 /// 鍵の単位に使うリポジトリ（連携先を差し替えると別の鍵になる）
 const REPO_KEY: &str = "acme/backend";
 /// テストの GitHub App 名（`GITHUB_APP_NAME`）から作られる bot の login
 const BOT_LOGIN: &str = "task-app[bot]";
 /// ラウンドが見た commit。PR メタの head と揃えると「鮮度あり」になる
-const REVIEWED_HEAD: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
+pub(super) const REVIEWED_HEAD: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
 
-async fn mount_mocks(server: &MockServer, existing_comment: bool, marker: &str) {
+pub(super) async fn mount_mocks(server: &MockServer, existing_comment: bool, marker: &str) {
     Mock::given(method("POST"))
         .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
@@ -153,7 +153,7 @@ async fn bodies_of(server: &MockServer, wanted: wiremock::http::Method) -> Vec<s
         .collect()
 }
 
-async fn seed_statuses(app: &TestApp, project_id: Uuid) {
+pub(super) async fn seed_statuses(app: &TestApp, project_id: Uuid) {
     for (name, position, is_default, is_done) in
         [("Todo", 0i16, true, false), ("Done", 1i16, false, true)]
     {
@@ -176,7 +176,7 @@ async fn seed_statuses(app: &TestApp, project_id: Uuid) {
     }
 }
 
-async fn link_integration(app: &TestApp, project_id: Uuid, created_by: Uuid) {
+pub(super) async fn link_integration(app: &TestApp, project_id: Uuid, created_by: Uuid) {
     crate::common::insert_github_integration(
         &app.state.db,
         project_id,
@@ -209,7 +209,7 @@ async fn queued_summary_jobs(app: &TestApp, project_id: Uuid) -> i64 {
     row.try_get::<i64>("", "count").expect("count column")
 }
 
-fn job_state(app: &TestApp) -> job::JobState {
+pub(super) fn job_state(app: &TestApp) -> job::JobState {
     job::JobState {
         settings: app.state.settings.clone(),
         db: app.state.db.clone(),
@@ -719,7 +719,7 @@ async fn the_pull_request_author_is_notified_once() {
 }
 
 /// その利用者に届いたラウンド起票の通知の件数。
-async fn author_notifications(app: &TestApp, user_id: Uuid) -> u64 {
+pub(super) async fn author_notifications(app: &TestApp, user_id: Uuid) -> u64 {
     use sea_orm::PaginatorTrait;
     entity::notifications::Entity::find()
         .filter(entity::notifications::Column::UserId.eq(user_id))
