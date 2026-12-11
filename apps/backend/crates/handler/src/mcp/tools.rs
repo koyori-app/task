@@ -932,7 +932,7 @@ impl TaskMcp {
     }
 
     #[tool(
-        description = "Link a pull request of the project's GitHub repository to a task. Needs the write:task scope."
+        description = "Link a pull request of the project's GitHub, Forgejo or GitLab repository to a task. Needs the write:task scope."
     )]
     async fn link_pull_request(
         &self,

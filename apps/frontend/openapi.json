@@ -19867,7 +19867,7 @@
           {
             "name": "host",
             "in": "query",
-            "description": "見るホスト（`github` / `forgejo`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
+            "description": "見るホスト（`github` / `forgejo` / `gitlab`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
             "required": false,
             "schema": {
               "type": "string"
@@ -20411,7 +20411,7 @@
           {
             "name": "host",
             "in": "query",
-            "description": "見るホスト（`github` / `forgejo`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
+            "description": "見るホスト（`github` / `forgejo` / `gitlab`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
             "required": false,
             "schema": {
               "type": "string"
@@ -27815,7 +27815,7 @@
       "post": {
         "tags": ["Tasks"],
         "summary": "PR を手動でタスクにリンク",
-        "description": "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo）で決まる。連携が無ければ 409。ホストから PR を取れなくても `state = unknown` で作ってリンクする",
+        "description": "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo / GitLab）で決まる。連携が無ければ 409。ホストから PR を取れなくても `state = unknown` で作ってリンクする",
         "operationId": "link_task_pull_request",
         "parameters": [
           {
@@ -33979,7 +33979,7 @@
         "properties": {
           "from_host": {
             "type": ["string", "null"],
-            "description": "引き継ぎ元のホスト（`github` / `forgejo`）。`from_repo` と一緒に使う。\n省略すると現在の連携先、無ければ過去のラウンドから 1 つに決まるホスト"
+            "description": "引き継ぎ元のホスト（`github` / `forgejo` / `gitlab`）。`from_repo` と一緒に使う。\n省略すると現在の連携先、無ければ過去のラウンドから 1 つに決まるホスト"
           },
           "from_host_url": {
             "type": ["string", "null"],

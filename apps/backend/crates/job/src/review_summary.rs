@@ -90,7 +90,7 @@ pub struct ReviewSummaryJob {
     pub repo_owner: String,
     /// 投入時に見ていたリポジトリ名。連携が無ければ空文字列。
     pub repo_name: String,
-    /// 投入時に見ていたホスト（`github` / `forgejo`）。連携が無ければ空文字列。
+    /// 投入時に見ていたホスト（`github` / `forgejo` / `gitlab`）。連携が無ければ空文字列。
     /// これを持たない旧いジョブは、リポジトリがあれば GitHub として読む（[`Self::host`]）
     #[serde(default)]
     pub host: String,

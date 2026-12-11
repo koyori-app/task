@@ -102,7 +102,7 @@ cargo test --workspace --lib
 - **apalis のジョブペイロードは Postgres（apalis.jobs）に平文で永続化される。** トークン等の機微情報を載せない（Redis のみに保持する）。job クレートの「シリアライズ後キー集合」固定テストが回帰ガード。再送競合は `issued_at` 世代（Unix ミリ秒）を process 時に生成し、`email_verification::store_token` の世代比較（Lua）で後勝ち解決する
 - **スキーマを決めるのはマイグレーションだけ。** 起動時にもテストでも `sync()` は流れない。entity（表・列）を変えたら、同じ PR でマイグレーションも変える。既存の DB とまっさらな DB が同じスキーマに着くよう、スキーマの変更は必ずマイグレーションで行い、手で流す SQL やスクリプトで埋めない。食い違いは CI の専用の検査では出ず、その表を読むクエリの実行時エラーとして出る（統合テストはマイグレーションで作った DB で走る）。UNIQUE・CHECK・FK・既定値もマイグレーションが正で、entity の `unique` / `unique_key` は DB を変えない。部分 UNIQUE も使える
 - **HTTP の `ETag` ヘッダーをそのまま信用しない。** 本番は Cloudflare（Tunnel）を通り、圧縮時に強い ETag を `W/"..."` に弱めたり、本文を書き換える機能でヘッダーごと消したりする。ローカルとテストは中継を通らないので再現しない（TASK-336 の保存の 412、TASK-597 の共同編集の初期化が 409 を返し続けた件で実発生）。フロントが取った ETag をサーバーへ返すときは JSON の応答の `etag`（`DriveFileResponse.etag`）を使い、サーバーで比べるときは `W/` を外す。`If-Match` ヘッダーは `etag_matches` で比べ、リクエストの本文に入った etag は `W/` だけを外して完全一致で比べる（`etag_matches` は `*` も通すので使わない）
-- **`forge_integrations` は `service::forge::integration` 経由で引く。** GitHub と Forgejo の連携行が同じ表にある。`forge_integrations::Entity::find()` を直に呼んで `host` の条件を入れ忘れると、GitHub の Webhook が同名のリポジトリと連携した Forgejo のプロジェクトに入る。GitHub の経路は `integration::github()` か `find_github_for_project` を使う
+- **`forge_integrations` は `service::forge::integration` 経由で引く。** GitHub・Forgejo・GitLab の連携行が同じ表にある。`forge_integrations::Entity::find()` を直に呼んで `host` の条件を入れ忘れると、GitHub の Webhook が同名のリポジトリと連携した Forgejo のプロジェクトに入る。GitHub の経路は `integration::github()` か `find_github_for_project` を使う
 - **ワーカーに `AppState` を渡さない**（job → handler の循環になる）。必要な依存は `JobState` にフィールドを足す
 
 ## テスト・PR の流儀

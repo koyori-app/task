@@ -317,7 +317,7 @@ async fn task_pull_requests(
     path = "/{id}/forge/pull-requests",
     tag = "Tasks",
     summary = "PR を手動でタスクにリンク",
-    description = "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo）で決まる。連携が無ければ 409。\
+    description = "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo / GitLab）で決まる。連携が無ければ 409。\
                    ホストから PR を取れなくても `state = unknown` で作ってリンクする",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
