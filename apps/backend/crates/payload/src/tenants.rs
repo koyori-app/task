@@ -23,8 +23,9 @@ pub struct TenantResponse {
     pub require_2fa: bool,
 }
 
-impl From<tenants::Model> for TenantResponse {
-    fn from(model: tenants::Model) -> Self {
+impl TenantResponse {
+    /// `owner_id` は `tenant_members` の `Owner` の行の利用者
+    pub fn from_parts(model: tenants::Model, owner_id: Uuid) -> Self {
         Self {
             id: model.id,
             display_id: model.display_id,
@@ -32,7 +33,7 @@ impl From<tenants::Model> for TenantResponse {
             description: model.description,
             icon_url: model.icon_url,
             icon_emoji: model.icon_emoji,
-            owner_id: model.owner_id,
+            owner_id,
             drive_quota_bytes: model.drive_quota_bytes,
             require_2fa: model.require_2fa,
         }
@@ -79,9 +80,9 @@ pub struct TenantIconUpload {
 /// `TenantRole` と同じ流儀（PascalCase の文字列）で返す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub enum TenantMembershipKind {
-    /// `tenants.owner_id` の本人
+    /// `tenant_members` の `Owner` の行の本人
     Owner,
-    /// `tenant_members` に行がある（ロールの内訳は `TenantRole` が別途表す）
+    /// `tenant_members` に `Owner` 以外の行がある（ロールの内訳は `TenantRole` が別途表す）
     Member,
     /// project-only の客分（`project_members` の明示指定だけで関わる）
     Guest,
@@ -135,6 +136,7 @@ pub struct TenantListItemResponse {
 impl TenantListItemResponse {
     pub fn from_parts(
         model: tenants::Model,
+        owner_id: Uuid,
         membership: TenantMembershipKind,
         member_role: Option<TenantRole>,
     ) -> Self {
@@ -152,7 +154,7 @@ impl TenantListItemResponse {
             description: model.description,
             icon_url: model.icon_url,
             icon_emoji: model.icon_emoji,
-            owner_id: (!is_guest).then_some(model.owner_id),
+            owner_id: (!is_guest).then_some(owner_id),
             drive_quota_bytes: if is_guest {
                 None
             } else {

@@ -17,7 +17,7 @@ use sea_orm::{
 use crate::error::AppError;
 use entity::{
     project_members, projects, task_activities, task_assignees, task_comments, tasks,
-    tenant_members, tenants, users,
+    tenant_members, users,
 };
 
 /// そのプロジェクトで、メンションの宛先にしてよい（名前を出してよい）者。
@@ -29,11 +29,9 @@ pub async fn mention_audience<C: ConnectionTrait>(
     // メンバー未指定のプロジェクトはテナントメンバー全員が対象になる（#568）
     let mut audience = crate::access::project_accessible_user_ids(db, project_id).await?;
     if let Some(project) = projects::Entity::find_by_id(project_id).one(db).await?
-        && let Some(tenant) = tenants::Entity::find_by_id(project.tenant_id)
-            .one(db)
-            .await?
+        && let Some(owner_id) = crate::access::tenant_owner_id(db, project.tenant_id).await?
     {
-        audience.insert(tenant.owner_id);
+        audience.insert(owner_id);
     }
     Ok(audience)
 }
@@ -43,7 +41,7 @@ pub async fn mention_audience<C: ConnectionTrait>(
 /// **名前を返してよい範囲の境**はここ一つに置く。外れた者・テナントを抜けた者の行は
 /// `users` に残るが、テナントの所属の履歴は残らない（`tenant_members` は除名で行ごと消える）ので、
 /// 属しておった証拠を次の足跡で引く（いずれも、そのテナントのプロジェクトの中に在る行）:
-/// 現在の所属（`tenant_members`）・オーナー（`tenants.owner_id`）・プロジェクトの明示のメンバー
+/// 現在の所属（`tenant_members`。オーナーも `Owner` の行を持つ）・プロジェクトの明示のメンバー
 /// （`project_members`。除名後も残る）・タスクの作成者・コメントの書き手・担当者・アクティビティの主。
 /// どれも持たぬ者（別のテナントの利用者など）は含まれず、名前は返らぬ。
 pub async fn tenant_footprint_ids<C: ConnectionTrait>(
@@ -67,11 +65,6 @@ pub async fn tenant_footprint_ids<C: ConnectionTrait>(
             .all(db)
             .await?,
     );
-    if let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await?
-        && candidates.contains(&tenant.owner_id)
-    {
-        found.insert(tenant.owner_id);
-    }
 
     let project_ids = projects::Entity::find()
         .filter(projects::Column::TenantId.eq(tenant_id))

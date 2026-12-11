@@ -36,7 +36,8 @@ pub async fn lock_owned_tenant(
         .one(txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    if tenant.owner_id != owner_id {
+    let role = crate::access::tenant_role(txn, id, owner_id).await?;
+    if !role.is_some_and(|role| role.is_owner()) {
         return Err(AppError::Forbidden);
     }
     Ok(tenant)

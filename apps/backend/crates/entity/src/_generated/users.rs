@@ -78,8 +78,6 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub tasks: HasMany<super::tasks::Entity>,
     #[sea_orm(has_many)]
-    pub tenants: HasMany<super::tenants::Entity>,
-    #[sea_orm(has_many)]
     pub time_logs: HasMany<super::time_logs::Entity>,
     #[sea_orm(has_one)]
     pub totp_credentials: HasOne<super::totp_credentials::Entity>,

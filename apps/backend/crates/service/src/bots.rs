@@ -37,21 +37,18 @@ async fn require_admin<C: ConnectionTrait>(
     if actor.is_bot() || actor.is_suspended {
         return Err(AppError::Forbidden);
     }
-    let tenant = tenants::Entity::find_by_id(tenant_id)
+    tenants::Entity::find_by_id(tenant_id)
         .lock_shared()
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    if tenant.owner_id == actor_id {
-        return Ok(());
-    }
     let member = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .filter(tenant_members::Column::UserId.eq(actor_id))
         .lock_shared()
         .one(db)
         .await?;
-    if member.is_some_and(|m| m.role == tenant_members::TenantRole::Admin) {
+    if member.is_some_and(|m| m.role.can_administer()) {
         Ok(())
     } else {
         Err(AppError::Forbidden)
@@ -352,12 +349,9 @@ pub async fn revoke_all_tenant_tokens(
 ) -> Result<(), AppError> {
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
-    let tenant = tenants::Entity::find_by_id(tenant_id)
-        .lock_shared()
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if tenant.owner_id != actor_id {
+    // require_admin がテナント行と操作者の所属行を押さえている
+    let role = crate::access::tenant_role(&txn, tenant_id, actor_id).await?;
+    if !role.is_some_and(|role| role.is_owner()) {
         return Err(AppError::Forbidden);
     }
     let bots = users::Entity::find()
