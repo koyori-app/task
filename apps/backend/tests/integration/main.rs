@@ -91,6 +91,7 @@ mod register_integration;
 mod review_notifications_integration;
 mod review_summary_integration;
 mod reviews_integration;
+mod reviews_pull_request_fk_integration;
 mod schedule_integration;
 mod schema_integration;
 mod sentry_job_failure_integration;
