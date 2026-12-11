@@ -1370,27 +1370,29 @@ async fn scenario(
             let other = app.insert_user_default().await;
             link_reviewer(&app, other.id, OTHER_GITHUB_ID, OTHER_TOKEN).await;
             let now = chrono::Utc::now();
+            let pull_request_id = crate::common::review_pull_request(
+                &app.state.db,
+                tp.project_id,
+                "github",
+                "https://github.com",
+                REPO_OWNER,
+                REPO_NAME,
+                PR_NUMBER,
+            )
+            .await;
             let review = entity::reviews::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 project_id: Set(tp.project_id),
-                integration_id: Set(None),
-                repo_owner: Set(REPO_OWNER.into()),
-                repo_name: Set(REPO_NAME.into()),
-                pr_number: Set(PR_NUMBER),
                 round: Set(2),
                 head_sha: Set(REVIEWED_HEAD.into()),
                 reviewer_id: Set(other.id),
                 summary: Set("別の人の総評".into()),
-                pr_title: Set(None),
-                pr_author: Set(None),
-                pr_head_sha: Set(None),
-                pr_head_checked_at: Set(None),
                 summary_comment_id: Set(None),
                 carried_from_review_id: Set(None),
                 carried_by: Set(None),
                 created_at: Set(now.into()),
-                host: Set("github".into()),
-                host_url: Set("https://github.com".into()),
+                pull_request_id: Set(pull_request_id),
+                author_notified_at: Set(None),
             }
             .insert(&app.state.db)
             .await

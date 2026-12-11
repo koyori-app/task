@@ -21,7 +21,8 @@ async fn reviewed_pull_requests_across_pat_tenants() {
     let second = app.insert_tenant_project(fx.user.id).await;
     let db = &app.state.db;
     for project in [&fx.tp, &second] {
-        super::cross_tenant_reviews_integration::review(project.project_id, fx.user.id, 5)
+        super::cross_tenant_reviews_integration::review(db, project.project_id, fx.user.id, 5)
+            .await
             .insert(db)
             .await
             .unwrap();
