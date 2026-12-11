@@ -18,10 +18,14 @@ const GITLAB_AUTHORIZE_PATH =
 const GITLAB_PROJECTS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/projects' as const;
 const GITLAB_CONNECT_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/connect' as const;
+const GITLAB_LEFT_WEBHOOK_AUTHORIZE_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/left-webhook/authorize' as const;
 
 const CALLBACK_ERRORS: Record<string, string> = {
   authorization_denied: 'GitLab での確認を完了できませんでした。もう一度お試しください。',
   gitlab_unavailable: 'GitLab と通信できませんでした。時間をおいて、もう一度お試しください。',
+  webhook_not_removed:
+    'GitLab の Webhook を消せませんでした。GitLab のそのプロジェクトで Maintainer 以上かを確かめるか、GitLab のプロジェクトの設定から消してください。',
 };
 
 const props = defineProps<{
@@ -55,8 +59,12 @@ const connectPending = ref(false);
 const selectError = ref<string | null>(null);
 const isDisconnectOpen = ref(false);
 const disconnectError = ref<string | null>(null);
-/** 解除のあと、GitLab 側の Webhook を消せなかったときの案内 */
-const webhookLeftBehind = ref(false);
+/** 解除のときに消せなかった Webhook（backend が覚えている間だけ返る） */
+const leftWebhook = computed(() => props.integration.left_webhook ?? null);
+const removeWebhookPending = ref(false);
+const removeWebhookError = ref<string | null>(null);
+/** callback が Webhook を消して戻ってきた */
+const webhookRemoved = ref(false);
 
 const repoFullName = computed(() => {
   const { connected, repo_owner, repo_name } = props.integration;
@@ -85,11 +93,12 @@ function forgetSelectToken() {
   forgetGitlabSelectToken(props.projectId);
 }
 
-/** callback が付けたエラー理由を URL から落とす（リロードでエラーが蘇らない） */
+/** callback が付けた結果を URL から落とす（リロードで結果が蘇らない） */
 function clearCallbackQuery() {
   const url = new URL(window.location.href);
-  if (!url.searchParams.has('gitlab_error')) return;
+  if (!url.searchParams.has('gitlab_error') && !url.searchParams.has('gitlab_webhook')) return;
   url.searchParams.delete('gitlab_error');
+  url.searchParams.delete('gitlab_webhook');
   window.history.replaceState(window.history.state, '', url);
 }
 
@@ -97,8 +106,9 @@ onMounted(() => {
   // 通常は client entry が退避済み。セクションだけが立ち上がる経路の保険
   stashSelectTokenFromUrl();
   selectToken.value = takeGitlabSelectToken(props.projectId);
-  callbackError.value =
-    CALLBACK_ERRORS[new URLSearchParams(window.location.search).get('gitlab_error') ?? ''] ?? null;
+  const search = new URLSearchParams(window.location.search);
+  callbackError.value = CALLBACK_ERRORS[search.get('gitlab_error') ?? ''] ?? null;
+  webhookRemoved.value = search.get('gitlab_webhook') === 'removed';
   clearCallbackQuery();
   void loadProjects();
 });
@@ -120,6 +130,24 @@ async function startAuthorize() {
   } catch {
     authorizeError.value = 'GitLab の確認画面の URL を取得できませんでした';
     authorizePending.value = false;
+  }
+}
+
+/** 解除のときに消せなかった Webhook を、GitLab の認可を通して消す（消す先は backend が決める） */
+async function startWebhookRemoval() {
+  if (!canManage.value || !leftWebhook.value) return;
+  removeWebhookError.value = null;
+  removeWebhookPending.value = true;
+  try {
+    const { data, error } = await fetchClient.GET(GITLAB_LEFT_WEBHOOK_AUTHORIZE_PATH, {
+      params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
+    });
+    if (error || !data) throw new Error('authorize-url-unavailable');
+    // GitLab の認可画面（外部 URL）へ遷移する
+    window.location.assign(data.url);
+  } catch {
+    removeWebhookError.value = 'GitLab の確認画面の URL を取得できませんでした';
+    removeWebhookPending.value = false;
   }
 }
 
@@ -209,7 +237,7 @@ async function connectProject(id: number) {
       throw new Error('connect-failed');
     }
     forgetSelectToken();
-    webhookLeftBehind.value = false;
+    webhookRemoved.value = false;
     await queryClient.invalidateQueries({ queryKey: ['get', GITLAB_INTEGRATION_PATH] });
   } catch {
     selectError.value = 'プロジェクトを連携できませんでした';
@@ -230,10 +258,10 @@ async function confirmDisconnect() {
   if (!canManage.value) return;
   disconnectError.value = null;
   try {
-    const result = await disconnectMutation.mutateAsync({
+    await disconnectMutation.mutateAsync({
       params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
     });
-    webhookLeftBehind.value = result?.webhook_removed === false;
+    webhookRemoved.value = false;
     await queryClient.invalidateQueries({ queryKey: ['get', GITLAB_INTEGRATION_PATH] });
     isDisconnectOpen.value = false;
   } catch {
@@ -301,10 +329,34 @@ async function confirmDisconnect() {
       {{ authorizeError }}
     </p>
     <p v-if="callbackError" role="alert" class="text-sm text-destructive">{{ callbackError }}</p>
-    <p v-if="webhookLeftBehind && !integration.connected" role="status" class="text-sm">
-      連携を解除しました。GitLab 側の Webhook を消せなかったので、GitLab
-      のプロジェクトの設定（Webhooks）から消してください。
+    <p v-if="webhookRemoved && !leftWebhook" role="status" class="text-sm">
+      GitLab の Webhook を消しました。
     </p>
+    <!-- 解除のときに bot で消せなかった Webhook。消すか、期限（7 日）が過ぎるまで出し続ける -->
+    <div v-if="leftWebhook" role="alert" class="rounded-[10px] border p-4">
+      <p class="text-sm font-medium">GitLab 側に Webhook が残っています</p>
+      <p class="mt-1 text-sm">
+        連携を解除したときに消せませんでした。GitLab の
+        <span class="font-mono">{{ leftWebhook.host_url }}/{{ leftWebhook.repo_path }}</span>
+        の設定（Webhooks）で、URL が
+        <span class="font-mono break-all">{{ leftWebhook.webhook_url }}</span>
+        の Webhook を消してください。
+      </p>
+      <p class="mt-1 text-xs text-muted-foreground">
+        そのプロジェクトで Maintainer 以上なら、GitLab で確かめてここから消せます。
+      </p>
+      <Button
+        type="button"
+        class="mt-3"
+        variant="tertiary"
+        :disabled="!canManage || removeWebhookPending"
+        :label="removeWebhookPending ? '接続中…' : 'GitLab で確かめて Webhook を消す'"
+        @click="startWebhookRemoval"
+      />
+      <p v-if="removeWebhookError" role="alert" class="mt-2 text-sm text-destructive">
+        {{ removeWebhookError }}
+      </p>
+    </div>
 
     <!-- GitLab で確かめた、利用者が Maintainer 以上のプロジェクトから 1 件選ばせる -->
     <div v-if="canManage && (selectToken || selectError)" class="rounded-[10px] border p-4">
@@ -371,7 +423,7 @@ async function confirmDisconnect() {
         (repoFullName
           ? `「${repoFullName}」との連携を解除します。`
           : 'GitLab との連携を解除します。') +
-        'コミットや PR の紐付けは更新されなくなります。GitLab 側の Webhook は解除のときに消しますが、消せなかったときはプロジェクトの設定から消してください。'
+        'コミットや PR の紐付けは更新されなくなります。GitLab 側の Webhook は解除のときに消します。消せなかったときは、この画面に消し方を出します。'
       "
       :on-close="() => onDisconnectOpenChange(false)"
     >
