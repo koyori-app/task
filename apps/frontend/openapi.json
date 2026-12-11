@@ -5902,7 +5902,7 @@
       "post": {
         "tags": ["GitLab"],
         "summary": "GitLab Webhook 受信（連携ごとの URL）",
-        "description": "本文は raw のまま受け、署名（`webhook-signature`）と `webhook-timestamp` を、本文を読む前に検める。`X-Gitlab-Token` は見ない。本文は 2 MiB まで。受けた配信は `webhook-id` を鍵に待ち行列へ積み、同じ鍵の二度目は捨てる。取り込むのは push と MR で、他の event と型の外れる本文は 200 で捨てる",
+        "description": "本文は raw のまま受け、署名（`webhook-signature`）と `webhook-timestamp` を、本文を読む前に検める。`X-Gitlab-Token` は見ない。本文は 2 MiB まで。受けた配信は `webhook-id` を鍵に待ち行列へ積み、同じ鍵の二度目は捨てる。取り込むのは push・MR・Issue で、他の event と型の外れる本文は 200 で捨てる",
         "operationId": "gitlab_webhook",
         "parameters": [
           {
@@ -16852,6 +16852,122 @@
           },
           "409": {
             "description": "別のホストと連携中（integration-already-connected）、bot が足りない（gitlab-bot-access-missing）、GitLab の版が古い（gitlab-version-unsupported）、Webhook を登録できない（gitlab-webhook-rejected・gitlab-signing-token-unsupported）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/import": {
+      "post": {
+        "tags": ["GitLab"],
+        "summary": "GitLab Issue の取り込みを開始",
+        "operationId": "import_gitlab_issues",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "プロジェクトID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "取り込みジョブを登録しました"
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "取り込みは既に実行中です",
             "content": {
               "application/json": {
                 "schema": {

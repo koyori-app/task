@@ -502,9 +502,24 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         return Ok(());
     }
 
-    // 正規化した Issue を作るのは Forgejo の受信口だけ（世代の行は上で確かめてある）
+    // 正規化した Issue を作るのは Forgejo と GitLab の受信口だけ（世代の行は上で確かめてある）
     // 配信の本文は使わず、Bot で取り直す（`refresh_issue`）
     if let Some(ForgeEvent::Issue { number, .. }) = &job.forge_event {
+        if let Some(row) = &gitlab {
+            let Some(settings) = state.settings.gitlab.as_ref() else {
+                tracing::warn!(project_id = %job.project_id, "gitlab is not configured; skipping issue event");
+                return Ok(());
+            };
+            service::gitlab::sync::refresh_issue(&state.db, settings, row, *number).await?;
+            tracing::info!(
+                integration_id = %job.integration_id,
+                project_id = %job.project_id,
+                delivery_id = ?job.delivery_id,
+                number,
+                "gitlab issue event processed"
+            );
+            return Ok(());
+        }
         let Some(row) = forgejo else {
             return Ok(());
         };
