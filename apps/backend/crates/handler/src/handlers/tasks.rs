@@ -31,9 +31,7 @@ use entity::{
 };
 use payload::task_query::*;
 use payload::tasks::*;
-use service::custom_fields::{
-    ensure_required_custom_fields, load_task_custom_field_values, upsert_task_custom_field_values,
-};
+use service::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use service::db::is_postgres_unique_violation;
 use service::notifications::{
     notify_assigned, notify_description_mentioned, notify_status_changed,
@@ -726,24 +724,47 @@ async fn build_task_detail_response(
     task: tasks::Model,
     viewer_id: Uuid,
 ) -> Result<TaskDetailResponse, AppError> {
-    let task_id = task.id;
-    let description = task.description.clone();
+    let mut responses =
+        build_task_detail_responses(state, project_id, vec![task], viewer_id).await?;
+    responses
+        .pop()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty task detail batch")))
+}
+
+/// 複数タスクの詳細を、タスクの数によらない回数の問い合わせでまとめて組む（入力と同じ並び）。
+async fn build_task_detail_responses(
+    state: &AppState,
+    project_id: Uuid,
+    tasks: Vec<tasks::Model>,
+    viewer_id: Uuid,
+) -> Result<Vec<TaskDetailResponse>, AppError> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let task_ids: Vec<Uuid> = tasks.iter().map(|task| task.id).collect();
+    let descriptions: Vec<Option<String>> =
+        tasks.iter().map(|task| task.description.clone()).collect();
+    let description_refs: Vec<Option<&str>> = descriptions.iter().map(Option::as_deref).collect();
     // 互いに独立なので並べて引く
-    let (custom_field_values, mentions, reactions, attachments, task) = tokio::try_join!(
-        async { load_task_custom_field_values(&state.db, project_id, task_id).await },
+    let (mut custom_field_values, mentions, mut reactions, mut attachments, task_responses) = tokio::try_join!(
+        service::custom_fields::load_tasks_custom_field_values(&state.db, project_id, &task_ids),
         // 説明文の印（`<@利用者ID>`）から id → 表示情報を引く（コメントの `mentions` と同じ形）
-        service::mentions::resolve_in_bodies(&state.db, project_id, description.as_deref()),
-        service::reactions::summaries_for_task(&state.db, task_id, viewer_id),
-        service::task_attachments::list_for_task(&state.db, task_id),
-        build_task_response(&state.db, task),
+        service::mentions::resolve_per_body(&state.db, project_id, &description_refs),
+        service::reactions::summaries_for_tasks(&state.db, &task_ids, viewer_id),
+        service::task_attachments::list_for_tasks(&state.db, &task_ids),
+        build_task_responses(&state.db, tasks),
     )?;
-    Ok(TaskDetailResponse {
-        task,
-        custom_field_values,
-        mentions,
-        reactions,
-        attachments,
-    })
+    Ok(task_responses
+        .into_iter()
+        .zip(mentions)
+        .map(|(task, mentions)| TaskDetailResponse {
+            custom_field_values: custom_field_values.remove(&task.id).unwrap_or_default(),
+            reactions: reactions.remove(&task.id).unwrap_or_default(),
+            attachments: attachments.remove(&task.id).unwrap_or_default(),
+            mentions,
+            task,
+        })
+        .collect())
 }
 
 // ─── Tasks ───────────────────────────────────────────────────────────────
@@ -1078,10 +1099,7 @@ pub async fn bulk_create_tasks(
     }
     txn.commit().await?;
 
-    let mut tasks = Vec::with_capacity(models.len());
-    for model in models {
-        tasks.push(build_task_detail_response(&state, project_id, model, auth.user_id).await?);
-    }
+    let tasks = build_task_detail_responses(&state, project_id, models, auth.user_id).await?;
     Ok((StatusCode::CREATED, Json(BulkCreateTasksResponse { tasks })))
 }
 

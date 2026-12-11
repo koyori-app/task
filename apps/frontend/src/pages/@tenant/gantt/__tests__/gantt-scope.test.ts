@@ -74,6 +74,15 @@ vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
 import Page from '../+Page.vue';
 
 enableAutoUnmount(afterEach);
+// 期間なしの一覧の先読み（idle）は、このファイルでは起こさない（要求の数を揺らさない）。先読みは gantt-unscheduled.test.ts で見る
+beforeEach(() => {
+  vi.stubGlobal('requestIdleCallback', () => 0);
+  vi.stubGlobal('cancelIdleCallback', () => {});
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 beforeEach(() => {
   page.ctx = reactive({ routeParams: { tenant: 'acme' }, urlParsed: { searchAll: {} } });
 });
@@ -125,11 +134,14 @@ function mountPage({
       if (path.endsWith('/schedule/relations')) {
         return { data: { relations: [], truncated: false } };
       }
-      if (path.endsWith('/schedule/unscheduled')) {
+      if (path.endsWith('/schedule/unscheduled/count')) {
         if (failuresLeft > 0) {
           failuresLeft -= 1;
           return { error: { message: 'internal-error' } };
         }
+        return { data: { total: scope(UNSCHEDULED).length } };
+      }
+      if (path.endsWith('/schedule/unscheduled')) {
         const tasks = scope(UNSCHEDULED);
         return { data: { total: tasks.length, tasks, members: [], next_cursor: null } };
       }
@@ -180,7 +192,8 @@ describe('テナントのガント', () => {
     expect(wrapper.findComponent({ name: 'GanttChart' }).exists()).toBe(true);
     expect(wrapper.find('[data-testid="gantt-unscheduled"]').exists()).toBe(false);
     const unscheduledCalls = () =>
-      GET.mock.calls.filter(([path]) => String(path).endsWith('/schedule/unscheduled')).length;
+      GET.mock.calls.filter(([path]) => String(path).endsWith('/schedule/unscheduled/count'))
+        .length;
     expect(unscheduledCalls()).toBe(1);
 
     await wrapper.get('[data-testid="gantt-unscheduled-retry"]').trigger('click');

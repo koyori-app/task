@@ -1146,3 +1146,307 @@ async fn relations_are_canonical_and_only_include_endpoints_in_the_response() {
     assert_eq!(empty["relations"], serde_json::json!([]));
     assert_eq!(empty["truncated"], false);
 }
+
+fn unscheduled_count_url(tenant: Uuid, query: &str) -> String {
+    format!("/v1/tenants/{tenant}/schedule/unscheduled/count?{query}")
+}
+async fn get_unscheduled_count(app: &TestApp, tenant: Uuid, query: &str) -> u64 {
+    let res = app
+        .get_with_session(&unscheduled_count_url(tenant, query))
+        .await;
+    if res.status() != StatusCode::OK {
+        panic!(
+            "unscheduled count: {} {}",
+            res.status(),
+            res.text().await.unwrap()
+        );
+    }
+    let body: Value = res.json().await.unwrap();
+    body["total"].as_u64().unwrap()
+}
+
+/// 旧い数え方の写し: クライアントの `matchesMembers`（lib/calendar/filters.ts）を、
+/// 担当者のいない課題の印 `unassigned` を渡して呼んだ時と同じ規則
+fn matches_members(assignees: &[String], member_ids: &[&str]) -> bool {
+    if member_ids.is_empty() {
+        return true;
+    }
+    if assignees.is_empty() {
+        return member_ids.contains(&"unassigned");
+    }
+    assignees.iter().any(|a| member_ids.contains(&a.as_str()))
+}
+
+/// 選んだ者を期間なしの口の問いに写す（クライアントの `memberScope` と同じ）
+fn member_query(member_ids: &[&str]) -> String {
+    let mut q: Vec<String> = member_ids
+        .iter()
+        .filter(|m| **m != "unassigned")
+        .map(|m| format!("user_id={m}"))
+        .collect();
+    if member_ids.contains(&"unassigned") {
+        q.push("include_unassigned=true".to_owned());
+    }
+    q.join("&")
+}
+
+/// 期間なしの一覧を next_cursor を辿って全部（旧いクライアントの fetchAllUnscheduled と同じ）
+async fn all_unscheduled(app: &TestApp, tenant: Uuid, query: &str) -> Vec<Value> {
+    let mut tasks = Vec::new();
+    let mut q = format!("limit=2&{query}");
+    loop {
+        let page = get_unscheduled(app, tenant, &q).await;
+        tasks.extend(page["tasks"].as_array().unwrap().iter().cloned());
+        match page["next_cursor"].as_str() {
+            Some(c) => q = format!("limit=2&{query}&cursor={c}"),
+            None => break,
+        }
+    }
+    tasks
+}
+
+#[tokio::test]
+async fn unscheduled_count_matches_client_member_filter() {
+    let mut app = TestApp::new().await;
+    let (a, tp, todo, done) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let p = tp.project_id;
+    let b = app.insert_user_default().await;
+    let c = app.insert_user_default().await;
+    // 担当なし 2・A だけ・B だけ・A と B・B と C。完了と日付ありは数えない（対照）
+    let mut assigned = Vec::new();
+    for who in [
+        vec![],
+        vec![],
+        vec![a.id],
+        vec![b.id],
+        vec![a.id, b.id],
+        vec![b.id, c.id],
+    ] {
+        let id = task(&app, p, todo, a.id, None, None, None).await;
+        for (i, user) in who.iter().enumerate() {
+            assign(&app, id, *user, if i == 0 { "primary" } else { "assignee" }).await;
+        }
+        assigned.push(id);
+    }
+    let done_task = task(&app, p, done, a.id, None, None, None).await;
+    assign(&app, done_task, a.id, "primary").await;
+    let dated = task(&app, p, todo, a.id, Some(d(15)), None, None).await;
+    assign(&app, dated, a.id, "primary").await;
+
+    let (sa, sb, sc) = (a.id.to_string(), b.id.to_string(), c.id.to_string());
+    let selections: Vec<Vec<&str>> = vec![
+        vec![],
+        vec![&sa],
+        vec![&sb],
+        vec![&sc],
+        vec!["unassigned"],
+        vec![&sa, "unassigned"],
+        vec![&sb, &sc],
+        vec![&sc, "unassigned"],
+    ];
+    for include_done in ["", "include_done=true"] {
+        // 旧い数え方: 担当者で絞らずに全部を引き、クライアントの規則で絞る
+        let everything = all_unscheduled(&app, t, include_done).await;
+        for members in &selections {
+            let old: HashSet<String> = everything
+                .iter()
+                .filter(|task| {
+                    let assignees: Vec<String> = task["assignees"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x["user_id"].as_str().unwrap().to_owned())
+                        .collect();
+                    matches_members(&assignees, members)
+                })
+                .map(|task| task["id"].as_str().unwrap().to_owned())
+                .collect();
+            let query = [member_query(members), include_done.to_owned()]
+                .into_iter()
+                .filter(|q| !q.is_empty())
+                .collect::<Vec<_>>()
+                .join("&");
+            let count = get_unscheduled_count(&app, t, &query).await;
+            assert_eq!(count, old.len() as u64, "{members:?} {include_done}");
+            // 一覧も同じ絞りで、全ページの中身と total が旧い数え方と同じ
+            let listed: HashSet<String> = all_unscheduled(&app, t, &query)
+                .await
+                .iter()
+                .map(|task| task["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(listed, old, "{members:?} {include_done}");
+            let first = get_unscheduled(&app, t, &query).await;
+            assert_eq!(first["total"], old.len() as u64, "{members:?}");
+        }
+    }
+    // 対照: 混在の fixture で各選び方の数が違うこと（絞りが効いていなければ揃ってしまう）
+    assert_eq!(get_unscheduled_count(&app, t, "").await, 6);
+    assert_eq!(
+        get_unscheduled_count(&app, t, "include_unassigned=true").await,
+        2
+    );
+    assert_eq!(
+        get_unscheduled_count(&app, t, &format!("user_id={}", c.id)).await,
+        1
+    );
+    assert_eq!(assigned.len(), 6);
+}
+
+#[tokio::test]
+async fn unscheduled_count_follows_project_visibility() {
+    let mut app = TestApp::new().await;
+    let (owner, tp, todo, _) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let viewer = app.insert_user_default().await;
+    execute_sql(
+        &app.state.db,
+        "INSERT INTO tenant_members (id,tenant_id,user_id,role) VALUES ($1,$2,$3,'Member')",
+        vec![Uuid::new_v4().into(), t.into(), viewer.id.into()],
+    )
+    .await;
+    let restricted = insert_extra_project(&app, t).await;
+    let restricted_todo = status(&app, restricted, false).await;
+    execute_sql(
+        &app.state.db,
+        "UPDATE projects SET inherit_tenant_members = false WHERE id = $1",
+        vec![restricted.into()],
+    )
+    .await;
+    task(&app, tp.project_id, todo, owner.id, None, None, None).await;
+    task(
+        &app,
+        restricted,
+        restricted_todo,
+        owner.id,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    // オーナーは両方、テナントのメンバーは見えるプロジェクトの分だけ。一覧の total と同じ数
+    assert_eq!(get_unscheduled_count(&app, t, "").await, 2);
+    assert_eq!(get_unscheduled(&app, t, "").await["total"], 2);
+    assert_eq!(
+        get_unscheduled_count(&app, t, &format!("project_id={restricted}")).await,
+        1
+    );
+    app.login_session_no_content(&viewer.email, &viewer.password)
+        .await;
+    assert_eq!(get_unscheduled_count(&app, t, "").await, 1);
+    assert_eq!(get_unscheduled(&app, t, "").await["total"], 1);
+    // 見えないプロジェクトを指名しても 0
+    assert_eq!(
+        get_unscheduled_count(&app, t, &format!("project_id={restricted}")).await,
+        0
+    );
+
+    // PAT: read:task が要る（一覧と同じ）。プロジェクト束縛付きは 403
+    let no_task = app
+        .insert_pat(viewer.id, t, vec![Scope::ReadProject], None)
+        .await;
+    assert_eq!(
+        app.get_with_bearer(&unscheduled_count_url(t, ""), &no_task)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let read_task = app
+        .insert_pat(viewer.id, t, vec![Scope::ReadTask], None)
+        .await;
+    let res = app
+        .get_with_bearer(&unscheduled_count_url(t, ""), &read_task)
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.json::<Value>().await.unwrap()["total"], 1);
+    let bound = app
+        .insert_pat(
+            viewer.id,
+            t,
+            vec![Scope::ReadTask],
+            Some(vec![tp.project_id]),
+        )
+        .await;
+    assert_eq!(
+        app.get_with_bearer(&unscheduled_count_url(t, ""), &bound)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn unscheduled_count_of_1001_is_one_count_and_the_last_page_has_the_last_task() {
+    let mut app = TestApp::new().await;
+    let (user, tp, todo, _) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let mut all = Vec::new();
+    for _ in 0..1001 {
+        all.push(task(&app, tp.project_id, todo, user.id, None, None, None).await);
+    }
+    let last = *all.iter().max().unwrap();
+
+    // 件数の口: 件数を数える文は一つで、タスクの行・担当者・利用者は引かない
+    app.clear_sql_log();
+    let started = std::time::Instant::now();
+    let res = app.get_with_session(&unscheduled_count_url(t, "")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let count_body = res.bytes().await.unwrap();
+    let count_ms = started.elapsed().as_millis();
+    let sql = app.sql_since_clear();
+    let count = |needle: &str| sql.iter().filter(|s| s.contains(needle)).count();
+    assert_eq!(count("num_items"), 1, "{sql:#?}");
+    assert_eq!(count(r#"FROM "task_assignees""#), 0, "{sql:#?}");
+    // 本人の確かめで users を一度引くのは別（担当者の一覧は id の IN で引く）
+    assert_eq!(
+        count(r#"FROM "users" WHERE "users"."id" IN"#),
+        0,
+        "{sql:#?}"
+    );
+    let total = serde_json::from_slice::<Value>(&count_body).unwrap()["total"].clone();
+    assert_eq!(total, 1001);
+
+    // 一覧: 200 件ずつ 6 ページ。最後のページは 1 件で、最大の id のタスク
+    let mut pages = Vec::new();
+    let mut query = "limit=200".to_owned();
+    let mut list_bytes = 0usize;
+    let mut seen = Vec::new();
+    let mut page_ms = Vec::new();
+    loop {
+        app.clear_sql_log();
+        let started = std::time::Instant::now();
+        let res = app.get_with_session(&unscheduled_url(t, &query)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.bytes().await.unwrap();
+        page_ms.push(started.elapsed().as_millis());
+        list_bytes += bytes.len();
+        // 一覧はページごとに件数も数え直す（既存の答えのまま）
+        assert_eq!(
+            app.sql_since_clear()
+                .iter()
+                .filter(|s| s.contains("num_items"))
+                .count(),
+            1
+        );
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["total"], 1001);
+        pages.push(page["tasks"].as_array().unwrap().len());
+        seen.extend(ids(&page));
+        match page["next_cursor"].as_str() {
+            Some(c) => query = format!("limit=200&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(pages, vec![200, 200, 200, 200, 200, 1]);
+    assert_eq!(seen.last().unwrap(), &last.to_string());
+    assert_eq!(seen.len(), 1001);
+    eprintln!(
+        "MEASURE unscheduled 1001: count_bytes={} count_ms={} list_pages={} list_bytes={} page_ms={:?}",
+        count_body.len(),
+        count_ms,
+        pages.len(),
+        list_bytes,
+        page_ms
+    );
+}

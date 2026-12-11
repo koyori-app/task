@@ -62,13 +62,19 @@ use service::access::assignable_user_ids;
 /// 担当者を名前ではなく ID で指す必要があり、名前解決の口が書き込み専用だと
 /// 「読めるのに絞り込めない」状態になる。返るのは指定した 1 人だけで、
 /// 名前を知らないと引けないため、候補を列挙できるようにはならない。
+///
+/// **`usernames`（カンマ区切り、最大 `ASSIGNABLE_USERNAMES_MAX` 件）は、その名前引きを
+/// 一度にまとめた形で、同じく `ReadTask` でも通す。** CLI の一括作成が、異なる担当者名の
+/// 数だけ往復していたのを一度にする（TASK-627）。返るのは指定した名前に一致した利用者
+/// だけなので、列挙にならないことは `username` と同じ。
 pub async fn list_assignable_users(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
     Query(query): Query<AssignableUsersQuery>,
 ) -> Result<Json<Vec<AssignableUserResponse>>, AppError> {
-    match &query.username {
+    let names = requested_usernames(&query)?;
+    match &names {
         // 読み書きどちらかがあればよい（write:task だけの PAT も名前で指せる）
         Some(_) => auth
             .require_scope(Scope::ReadTask)
@@ -92,8 +98,10 @@ pub async fn list_assignable_users(
     // 扱いがずれると、CLI が名前で引けたり引けなかったりする
     let users: Vec<users::Model> = users
         .into_iter()
-        .filter(|user| match &query.username {
-            Some(username) => user.username.eq_ignore_ascii_case(username),
+        .filter(|user| match &names {
+            Some(names) => names
+                .iter()
+                .any(|name| user.username.eq_ignore_ascii_case(name)),
             None => true,
         })
         .collect();
@@ -136,6 +144,38 @@ pub async fn list_assignable_users(
         })
         .collect();
     Ok(Json(users))
+}
+
+/// 名前引きの名前。`username` は 1 件、`usernames` はカンマ区切りで最大
+/// `ASSIGNABLE_USERNAMES_MAX` 件。どちらも無ければ候補の列挙（`None`）。
+fn requested_usernames(query: &AssignableUsersQuery) -> Result<Option<Vec<String>>, AppError> {
+    match (&query.username, &query.usernames) {
+        (Some(_), Some(_)) => Err(AppError::BadRequestDetail(
+            "username と usernames は同時に指定できません".into(),
+        )),
+        (Some(username), None) => Ok(Some(vec![username.clone()])),
+        (None, Some(raw)) => {
+            let mut names: Vec<String> = Vec::new();
+            for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if !names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+                    names.push(name.to_string());
+                }
+            }
+            if names.is_empty() {
+                return Err(AppError::BadRequestDetail(
+                    "usernames に名前がありません".into(),
+                ));
+            }
+            if names.len() > ASSIGNABLE_USERNAMES_MAX {
+                return Err(AppError::BadRequestDetail(format!(
+                    "usernames は {ASSIGNABLE_USERNAMES_MAX} 件までです（受け取った名前の数: {}）",
+                    names.len()
+                )));
+            }
+            Ok(Some(names))
+        }
+        (None, None) => Ok(None),
+    }
 }
 
 async fn get_project_in_tenant<C: ConnectionTrait>(

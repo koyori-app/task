@@ -52,7 +52,11 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 ### ゲスト（project-only guest）の定め
 
 - ゲストが入れるのは `project_members` に明示指定されたプロジェクトだけである。「テナントのメンバーを継承する」規則はテナントメンバー限りで、ゲストには開かない
-- テナント全体のエンドポイントのうち、プロジェクト一覧（`GET /v1/tenants/{id}/projects`）と My Tasks（`GET /v1/tenants/{id}/users/me/tasks`）だけは、ゲストには自分が明示 member の project の分に絞って返す。公開 project は含めない。判定は `AuthUser::ensure_tenant_access_or_guest_scope` と `access::explicit_member_project_ids` に集約し、ハンドラーには散らさない
+- テナント全体のエンドポイントのうち次のものは、ゲストには自分が明示 member の project の分に絞って返す。公開 project は含めない。判定は `AuthUser::ensure_tenant_access_or_guest_scope` と `access::explicit_member_project_ids` に集約し、ハンドラーには散らさない
+  - プロジェクト一覧（`GET /v1/tenants/{id}/projects`）
+  - My Tasks（`GET /v1/tenants/{id}/users/me/tasks`）とホーム（`GET /v1/tenants/{id}/users/me/dashboard`）
+  - 予定（`GET /v1/tenants/{id}/schedule`）と、その関係（`GET .../schedule/relations`）
+  - 期間なしのタスクの一覧と件数（`GET .../schedule/unscheduled` と `GET .../schedule/unscheduled/count`）
 - その他のテナント全体のエンドポイント（テナント取得・メンバー一覧・Drive・テナント設定など）は 403 である。frontend は 403 を空表示・案内文で穏当に受ける（下の表）
 - テナント一覧（`GET /v1/tenants`）にはゲストとして関わるテナントが `membership: "Guest"` を付けて出る（[テナント一覧の membership](#テナント一覧の-membership)）
 - ゲストは 2 つの経路で生まれる。1 つはテナントに居ない利用者をプロジェクトへ直接招く経路（`project_members::add_member`。GitHub の outside collaborator に相当）である。もう 1 つはテナントメンバーへ明示 ACE を置いた後にテナントから外す経路で、残った `project_members` の行がゲストの指定になる。`list_explicit_projects` がその行を挙げる
@@ -190,7 +194,7 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 
 ### 入口は 1 つ
 
-ハンドラーは `AuthUser::ensure_tenant_access` だけを呼ぶ。これがセッション・PAT の双方を `has_tenant_access`（`extractors.rs`）に合流させる。例外はテナント一覧系の 2 エンドポイント（プロジェクト一覧・My Tasks）で、こちらは `ensure_tenant_access_or_guest_scope` を呼ぶ。通常判定に加えてゲストを通し、絞り込み用の project id 集合を返す。呼び方は次のとおりである。
+ハンドラーは `AuthUser::ensure_tenant_access` だけを呼ぶ。これがセッション・PAT の双方を `has_tenant_access`（`extractors.rs`）に合流させる。例外は上の「ゲスト（project-only guest）の定め」に挙げたテナント全体のエンドポイント（プロジェクト一覧・My Tasks・ホーム・予定と関係・期間なしの一覧と件数）で、こちらは `ensure_tenant_access_or_guest_scope` を呼ぶ。通常判定に加えてゲストを通し、絞り込み用の project id 集合を返す。呼び方は次のとおりである。
 
 ```rust
 auth.require_scope(Scope::ReadTask)?;
@@ -255,6 +259,9 @@ Drive にはファイル ID だけで引ける経路がある（`GET /v1/drive/f
 | 継承の切り替え（`PUT /v1/tenants/{id}/projects/{project_id}` の `inherit_tenant_members`） | プロジェクトメンバーの管理と同じ人。メンバーの変更と同じロックの中で確かめる。個人プロジェクトは 400（`personal-project-inheritance`） |
 | 担当者候補の一覧（`GET .../assignable-users`） | プロジェクトに入れる人。PAT は `write:task`。返すのは id / username / avatar_url と、このテナントでの department / team。department / team は未設定なら null で、プロフィールを読めない主体（ゲスト、`read:tenant` の無い PAT、プロジェクト限定の PAT）には全員 null で返す |
 | 担当者候補の名前引き（`GET .../assignable-users?username=`） | 同上。ただし PAT は `read:task` でもよい |
+| 担当者候補の複数の名前引き（`GET .../assignable-users?usernames=a,b,c`） | 名前引きと同じ（PAT は `read:task` でもよい）。一度に 20 件まで。一致した利用者だけを返し、知らない名前は応答に出ない。`username` との併用・名前が空・上限越えは 400 |
+| 期間なしのタスクの一覧（`GET /v1/tenants/{id}/schedule/unscheduled`） | テナントに入れる人と、ゲスト。PAT は `read:task`（`write:task` も通る）で、プロジェクト限定の PAT は 403。見えるプロジェクトは予定（`/schedule`）と同じ決め方で、ゲストは明示 member の project の分だけ（`ensure_tenant_access_or_guest_scope` と `schedule_projects`）。担当者の絞りに `include_unassigned` を付けると、担当者のいないタスクも通す |
+| 期間なしのタスクの件数（`GET /v1/tenants/{id}/schedule/unscheduled/count`） | 一覧と同じ（PAT は `read:task`、`write:task` も通る。プロジェクト限定の PAT は 403。ゲストは明示 member の project の分だけ）。見えるプロジェクトと絞りは一覧と同じ関数を通すので、件数は一覧の `total` と同じ数になる |
 
 一覧と取得で条件を揃えているのは、一覧に出るのに開けないテナントを作らないためである（#572）。ゲストのテナントは一覧に出るが取得は開かない、という非対称だけは意図して許した。`membership: "Guest"` がその見分けであり、クライアントはこの値で開けるエンドポイントを判断する。
 
@@ -266,7 +273,7 @@ frontend は `membership` と `member_role` から、権限の無い操作を出
 
 ### 担当者候補のスコープ
 
-担当者候補の 2 つでスコープが違うのは、返す量が違うためである。名前を指定しない形は「そのプロジェクトで担当者にできる利用者全員」を 1 リクエストで返すので、読むだけの主体に許すと利用者を列挙されてしまう。メンバー未指定の共有プロジェクトではテナント全体が返る。`username` を指定した形は呼び出し側が既に知っている名前と完全一致した 1 人だけを返し、外れたときも候補を出さない。担当者で絞ったタスク一覧は読むだけの操作なので、こちらは `read:task` で通す。
+担当者候補の一覧と名前引きでスコープが違うのは、返す量が違うためである。名前を指定しない形は「そのプロジェクトで担当者にできる利用者全員」を 1 リクエストで返すので、読むだけの主体に許すと利用者を列挙されてしまう。メンバー未指定の共有プロジェクトではテナント全体が返る。`username` を指定した形は呼び出し側が既に知っている名前と完全一致した 1 人だけを返し、外れたときも候補を出さない。担当者で絞ったタスク一覧は読むだけの操作なので、こちらは `read:task` で通す。`usernames` を指定した形は、この名前引きを一度に 20 件までまとめたもので、同じく `read:task` か `write:task` で通す。返すのは指定した名前と一致した利用者だけなので、利用者の列挙にはならない。
 
 ### メンバー系のレスポンスと更新
 
@@ -348,3 +355,5 @@ frontend は `membership` と `member_role` から、権限の無い操作を出
 | 2026-11-25 | GitHub 連携の管理を、プロジェクトメンバーと Webhook の管理と同じ人に許す。連携の状態はプロジェクトに入れる人がセッションで読める（TASK-595） | テナントオーナーだけが連携でき、テナント `Admin` とプロジェクト `Admin` は状態を読むこともできなかった。詳細は [GitHub App 連携](/dev/features/tasks/github-app#認可) に置く |
 | 2026-12-01 | プロジェクトのアイコン画像のアップロードを、名前・説明・アイコンの更新と同じ人に許す（TASK-613） | テナントのアイコン画像はテナントの設定を変えられるオーナーに許している。プロジェクトでも、画像は名前・絵文字と同じ設定の一部として扱う |
 | 2026-11-25 | GitHub 連携の連携先の選択は、オーナーと入れるテナント `Admin` 以外には GitHub 側の全リポジトリ admin の確認を求める（TASK-595） | プロジェクト `Admin` の ACE はプロジェクトの中の権限で、インストールが見える GitHub 側の組織のリポジトリを任せる根拠にならない。詳細は [GitHub App 連携](/dev/features/tasks/github-app#連携先を選ぶ根拠) に置く |
+| 2026-12-10 | 担当者候補の口に、複数の名前を一度に引く `usernames`（カンマ区切り、20 件まで）を足す。権限は名前引きと同じ `read:task` でもよい（TASK-627） | CLI の一括作成が、異なる担当者名の数だけ往復していた。返すのは指定した名前に一致した利用者だけなので、候補の列挙にはならない（名前引きと同じ）。上限は、名前が 255 文字まで持てることから、20 件で URL が約 5 KB に収まる数にした（多くの proxy や server が受ける 8 KB 前後に収める） |
+| 2026-12-10 | 期間なしのタスクの件数を返す `schedule/unscheduled/count` を足す。権限は一覧と同じ（`read:task`、ゲストは明示 member の project の分だけ、プロジェクト限定の PAT は 403）（TASK-633） | 件数は一覧の `total` と同じ数を返すだけで、一覧より多くを見せない。見えるプロジェクトと絞りを一覧と同じ関数で決め、二つのエンドポイントで範囲がずれないようにした |

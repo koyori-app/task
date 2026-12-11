@@ -9,8 +9,8 @@ use chrono::NaiveDate;
 use common::cursor::{decode_cursor, encode_cursor};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult, Order,
-    PaginatorTrait, QueryFilter, QueryOrder, QueryResult, QuerySelect, QueryTrait, Statement,
-    Value, prelude::Uuid, sea_query::Expr,
+    PaginatorTrait, QueryFilter, QueryOrder, QueryResult, QuerySelect, QueryTrait, Select,
+    Statement, Value, prelude::Uuid, sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +185,46 @@ struct UnscheduledCursor {
     id: Uuid,
 }
 
+// 担当者のいずれかが $1 に入る / 担当者がいない
+const ASSIGNED_TO_ANY: &str =
+    "EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = tasks.id AND a.user_id = ANY($1))";
+const UNASSIGNED: &str = "NOT EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = tasks.id)";
+
+/// 期間の無いタスクの絞り。一覧（`get_unscheduled`）と件数（`get_unscheduled_count`）が同じ規則を通す。
+/// 担当者の絞りはガントの行の絞り（クライアントの `matchesMembers`）と同じで、選んだ者のいずれかが
+/// 担当していれば通し、担当者のいないタスクは `include_unassigned` の時だけ通す
+fn unscheduled_tasks_query(
+    project_ids: Vec<Uuid>,
+    user_ids: &[Uuid],
+    include_unassigned: bool,
+    include_done: bool,
+) -> Select<tasks::Entity> {
+    let mut query = tasks::Entity::find()
+        .filter(tasks::Column::ProjectId.is_in(project_ids))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .filter(tasks::Column::IsArchived.eq(false))
+        .filter(tasks::Column::PlannedStartOn.is_null())
+        .filter(tasks::Column::SoftDeadline.is_null())
+        .filter(tasks::Column::HardDeadline.is_null());
+    query = match (user_ids.is_empty(), include_unassigned) {
+        (true, false) => query,
+        (true, true) => query.filter(Expr::cust(UNASSIGNED)),
+        (false, false) => query.filter(Expr::cust_with_values(
+            ASSIGNED_TO_ANY,
+            [Value::from(user_ids.to_vec())],
+        )),
+        (false, true) => query.filter(Expr::cust_with_values(
+            format!("({ASSIGNED_TO_ANY} OR {UNASSIGNED})"),
+            [Value::from(user_ids.to_vec())],
+        )),
+    };
+    // 予定と違い既定で完了を除く。済んだ課題に日付を入れる手間は要らないため
+    if !include_done {
+        query = query.filter(Expr::cust(NOT_DONE));
+    }
+    query
+}
+
 #[axum::debug_handler]
 #[utoipa::path(
     get, path = "/{tenant_id}/schedule/unscheduled", tag = "Schedule",
@@ -216,23 +256,12 @@ pub async fn get_unscheduled(
     let project_map = schedule_projects(&state, &auth, tenant_id, guest_ids, &q.project_id).await?;
     let project_ids: Vec<Uuid> = project_map.keys().copied().collect();
 
-    let mut query = tasks::Entity::find()
-        .filter(tasks::Column::ProjectId.is_in(project_ids))
-        .filter(tasks::Column::DeletedAt.is_null())
-        .filter(tasks::Column::IsArchived.eq(false))
-        .filter(tasks::Column::PlannedStartOn.is_null())
-        .filter(tasks::Column::SoftDeadline.is_null())
-        .filter(tasks::Column::HardDeadline.is_null());
-    if !q.user_id.is_empty() {
-        query = query.filter(Expr::cust_with_values(
-            "EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = tasks.id AND a.user_id = ANY($1))",
-            [Value::from(q.user_id.clone())],
-        ));
-    }
-    // 予定と違い既定で完了を除く。済んだ課題に日付を入れる手間は要らないため
-    if q.include_done != Some(true) {
-        query = query.filter(Expr::cust(NOT_DONE));
-    }
+    let mut query = unscheduled_tasks_query(
+        project_ids,
+        &q.user_id,
+        q.include_unassigned == Some(true),
+        q.include_done == Some(true),
+    );
     let total = query.clone().count(&state.db).await?;
     if let Some(c) = &cursor {
         query = query.filter(tasks::Column::Id.gt(c.id));
@@ -260,6 +289,36 @@ pub async fn get_unscheduled(
         members,
         next_cursor,
     }))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    get, path = "/{tenant_id}/schedule/unscheduled/count", tag = "Schedule",
+    summary = "開始予定日も締切も持たないタスクの件数",
+    params(("tenant_id" = Uuid, Path, description = "テナントID"), UnscheduledCountQuery),
+    responses((status = 200, description = "期間の無いタスクの件数", body = UnscheduledCountResponse), CrudErrors)
+)]
+pub async fn get_unscheduled_count(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(tenant_id): Path<Uuid>,
+    Query(q): Query<UnscheduledCountQuery>,
+) -> Result<Json<UnscheduledCountResponse>, AppError> {
+    auth.require_scope(Scope::ReadTask)?;
+    let guest_ids = auth
+        .ensure_tenant_access_or_guest_scope(&state, tenant_id)
+        .await?;
+    // 見えるプロジェクトと絞りは一覧と同じ口・同じ関数を通す（件数と一覧で規則がずれないように）
+    let project_map = schedule_projects(&state, &auth, tenant_id, guest_ids, &q.project_id).await?;
+    let total = unscheduled_tasks_query(
+        project_map.keys().copied().collect(),
+        &q.user_id,
+        q.include_unassigned == Some(true),
+        q.include_done == Some(true),
+    )
+    .count(&state.db)
+    .await?;
+    Ok(Json(UnscheduledCountResponse { total }))
 }
 
 /// 引いた行を予定のタスクと、その担当者に写す

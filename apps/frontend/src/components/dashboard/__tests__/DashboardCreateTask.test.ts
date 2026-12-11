@@ -1,8 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent } from 'vue';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import type { TenantUuid } from '@/lib/api-ids';
 import DashboardCreateTask from '../DashboardCreateTask.vue';
+
+// 作成ダイアログは先読みや「次へ」で import する。このファイルは props の受け渡しだけを見るので、
+// モジュールは空の代役にし（描くのは下の stubs の代役）、読み込みを軽くする
+vi.mock('@/components/tasks/CreateTaskDialog.vue', () => ({ default: {} }));
 
 enableAutoUnmount(afterEach);
 afterEach(() => {
@@ -40,6 +45,30 @@ const otherProject = {
   key: 'OTH',
   name: 'Other',
 };
+// 作成ダイアログは非同期の部品として読む。`true` の stub だと読み込みの包みの代役になって受けた props を
+// 見られないので、props を宣言した代役を置く（読み込みそのものは走らない）
+const CreateTaskDialogStub = defineComponent({
+  name: 'CreateTaskDialog',
+  props: [
+    'open',
+    'tenantId',
+    'projectId',
+    'projectKey',
+    'statuses',
+    'labels',
+    'labelsLoading',
+    'labelsError',
+    'taskTypes',
+    'taskTypesLoading',
+    'taskTypesError',
+    'members',
+    'membersLoading',
+    'membersError',
+    'initialAssigneeIds',
+  ],
+  emits: ['update:open', 'created', 'retry-labels', 'retry-task-types', 'retry-members'],
+  render: () => null,
+});
 function setup(
   response: (request: Request) => Response,
   extra: {
@@ -57,7 +86,7 @@ function setup(
     props: { open: true, tenantId, projects: [project], ...extra },
     global: {
       plugins: [[VueQueryPlugin, { queryClient: client }]],
-      stubs: { CreateTaskDialog: true },
+      stubs: { CreateTaskDialog: CreateTaskDialogStub },
     },
   });
 }
@@ -65,13 +94,18 @@ const json = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 const button = (text: string) =>
   [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text)!;
+// 「次へ」はダイアログを読み終えてから作成の段に進む
+async function goNext() {
+  button('次へ').click();
+  await vi.dynamicImportSettled();
+  await flushPromises();
+}
 describe('DashboardCreateTask', () => {
   it('プロジェクトの取得済みステータスを既存の作成画面へ渡す', async () => {
     const wrapper = setup((req) => json(req.url.endsWith('/statuses') ? [status] : []));
     await flushPromises();
     expect(button('次へ').disabled).toBe(false);
-    button('次へ').click();
-    await flushPromises();
+    await goNext();
     const editor = wrapper.getComponent({ name: 'CreateTaskDialog' });
     expect(editor.props()).toMatchObject({
       projectId: project.id,
@@ -88,8 +122,7 @@ describe('DashboardCreateTask', () => {
   it('続けて作成するときは閉じずに created だけを上げる', async () => {
     const wrapper = setup((req) => json(req.url.endsWith('/statuses') ? [status] : []));
     await flushPromises();
-    button('次へ').click();
-    await flushPromises();
+    await goNext();
     const editor = wrapper.getComponent({ name: 'CreateTaskDialog' });
     const first = { id: 't1', seq_id: 12 };
     const second = { id: 't2', seq_id: 13 };
@@ -113,8 +146,7 @@ describe('DashboardCreateTask', () => {
       initialProjectId,
     });
     await flushPromises();
-    button('次へ').click();
-    await flushPromises();
+    await goNext();
     expect(wrapper.getComponent({ name: 'CreateTaskDialog' }).props('projectKey')).toBe(
       expectedKey,
     );
@@ -122,8 +154,7 @@ describe('DashboardCreateTask', () => {
   it('担当者の初期値は作成ダイアログに委ねる', async () => {
     const wrapper = setup((req) => json(req.url.endsWith('/statuses') ? [status] : []));
     await flushPromises();
-    button('次へ').click();
-    await flushPromises();
+    await goNext();
     expect(
       wrapper.getComponent({ name: 'CreateTaskDialog' }).props('initialAssigneeIds'),
     ).toBeUndefined();

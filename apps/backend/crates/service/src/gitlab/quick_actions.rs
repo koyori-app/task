@@ -79,26 +79,17 @@ fn at_entity(rest: &str) -> Option<usize> {
 
 /// この `@` が mention にならないと言い切れるか。言い切れない形は `false`（挟む側に倒す）。
 ///
-/// - 直後が無い・空白・ASCII でない字なら、名前（ASCII の字で始まる）が続かない。ASCII の記号は
-///   Markdown や HTML の解し方で名前の字とつながりうる
-/// - 直前が ASCII の英数字なら、`reference_pattern` の `(?<!\w)` で当たらない（email の形）。
-///   `_` は強調の区切りになりうる。URL の形（`:` か `www.` を含む語）は、自動の link が
-///   `@` の手前で切れうる
-fn never_mentions(before: &str, after: &str) -> bool {
-    if after
+/// 直後が無い・空白・ASCII でない字なら、名前（ASCII の字で始まる）が続かない。ASCII の記号は
+/// Markdown や HTML の解し方で名前の字とつながりうる。
+///
+/// 直前の字は見ない。GitLab は Markdown と HTML を解き、参照を link にした後の DOM の字ごとに
+/// mention を照らすので、元の字で `(?<!\w)` に当たらない形（email など）に見えても、解した後の
+/// `@` の前は変わりうる
+fn never_mentions(after: &str) -> bool {
+    after
         .chars()
         .next()
         .is_none_or(|c| c.is_whitespace() || !c.is_ascii())
-    {
-        return true;
-    }
-    let word = before
-        .rsplit(char::is_whitespace)
-        .next()
-        .unwrap_or_default();
-    word.ends_with(|c: char| c.is_ascii_alphanumeric())
-        && !word.contains(':')
-        && !word.to_ascii_lowercase().contains("www.")
 }
 
 /// `@` が通知にならないようにする。mention になりうる `@`（と `@` を指す実体参照）の直後に
@@ -114,10 +105,9 @@ fn silence_mentions(body: &str) -> String {
     while let Some(c) = rest.chars().next() {
         let at = if c == '@' { Some(1) } else { at_entity(rest) };
         let len = at.unwrap_or(c.len_utf8());
-        let before = &body[..body.len() - rest.len()];
         out.push_str(&rest[..len]);
         rest = &rest[len..];
-        if at.is_some() && !rest.starts_with(BREAK) && !never_mentions(before, rest) {
+        if at.is_some() && !rest.starts_with(BREAK) && !never_mentions(rest) {
             out.push(BREAK);
         }
     }
@@ -215,6 +205,23 @@ mod tests {
         })
     }
 
+    /// 名前の字がそのまま続く `@` が残っているか。
+    fn has_live_at(body: &str) -> bool {
+        body.split('@').skip(1).any(|after| {
+            after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        })
+    }
+
+    /// commit の範囲と課題の参照は link になり、直後の `@` が別の node に移る。
+    #[test]
+    fn mentions_right_after_a_reference_are_silenced() {
+        let leaked: Vec<_> = ["1234567...89abcde@my.group", "x.ABC-12@my.group"]
+            .into_iter()
+            .filter(|body| has_live_at(&escape_note(body)))
+            .collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
+    }
+
     #[test]
     fn mentions_are_silenced_in_every_form() {
         for body in [
@@ -246,13 +253,53 @@ mod tests {
         ] {
             assert!(escape_note(body).contains('\u{200B}'), "{body:?}");
         }
-        // mention にならないと言い切れる形は触らない
+        // 直前の字によらず挟む: 解した後に英数字でなくなる・別の node に移る形と email
         for body in [
-            "a@example.com に送る",
+            "<div>&#32@all</div>",
+            "&#32@all",
+            "&#32;@all",
+            "&#x20@all",
+            "&#x20;@all",
+            "&#10@all",
+            "&#10;@all",
+            "&#9@all.example",
+            "&nbsp@all",
+            "&nbsp;@all",
+            "&nbsp@all.example",
+            "<b>x</b>@all",
+            "<br>x@all",
+            "<br>x@all.example",
+            "*x*@all",
+            "foo@bar.com@all.example",
+            "#1@all",
+            "!12@all.example",
+            "~bug@all",
+            "deadbeef@all",
+            "deadbeef@all.example",
+            "ABC-12@all.example",
+            "x@all",
+            "x@all.",
+            "x@group.example/sub",
             "user1@host",
+            "user@host",
+            "a@b.example",
+            "a@example.com に送る",
+            "(a.b+c@example.co.jp)",
+            "宛先はuser_1@my-host.example。",
+            "末尾は a@example.com.",
+        ] {
+            let sent = escape_note(body);
+            assert!(!has_live_at(&sent), "{body:?} -> {sent:?}");
+            assert_eq!(sent.replace('\u{200B}', ""), body);
+        }
+        // 後ろに名前の字が続かない `@` は触らない
+        for body in [
             "末尾の @",
             "@ 単独",
+            "a@\n次の行",
             "@全員",
+            "@。",
+            "x@（注）",
             "&#640; &#x400; &#65;",
         ] {
             assert_eq!(escape_note(body), body);

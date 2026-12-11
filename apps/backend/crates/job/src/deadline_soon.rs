@@ -8,14 +8,17 @@
 //! 二重に入る。そこで Redis のロック（[`LOCK_KEY`]）を取れた 1 つだけが走査する。
 //! DB の一意制約・部分インデックスは使わない。
 
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -23,7 +26,9 @@ use common::cache::redis::RedisConnection;
 use common::error::AppError;
 use common::notifications::TYPE_DEADLINE_SOON;
 use entity::{notifications, project_statuses, projects, task_assignees, task_watchers, tasks};
-use service::notifications::{create_notification, in_app_enabled, notifiable_user_ids};
+use service::notifications::{
+    BatchNotification, create_notifications_if_enabled, notifiable_user_ids,
+};
 
 use crate::JobState;
 
@@ -32,6 +37,9 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 /// 期限がこの長さ以内に入ったら知らせる
 const WINDOW: chrono::Duration = chrono::Duration::hours(24);
+
+/// 対象のタスクを一度に読む件数（判定時刻を固定したまま、id の順に分けて読む）
+const PAGE_SIZE: u64 = 500;
 
 /// 走査を 1 インスタンスに絞るロック
 pub const LOCK_KEY: &str = "deadline_soon:sweep_lock";
@@ -117,42 +125,102 @@ pub async fn run_sweeper(state: JobState, mut shutdown: watch::Receiver<bool>) {
 }
 
 /// ロックを取らずに `now` 時点で 1 回走査する。作った件数を返す。
+///
+/// 対象のタスクは判定時刻 `now` を固定したまま、id の順に [`PAGE_SIZE`] 件ずつ読む（TASK-629）。
+/// 頁の大きさを変えて撃つときは [`send_at_paged`]。
+/// 頁ごとに、担当者・ウォッチャー・送信済みの通知をタスクの id でまとめて読み、通知できる利用者は
+/// プロジェクトごとに一度だけ読む。通知設定と作成は [`create_notifications_if_enabled`] がまとめる。
 pub async fn send_at<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<u64, AppError> {
+    send_at_paged(db, now, PAGE_SIZE).await
+}
+
+/// [`send_at`] と同じ走査を、対象のタスクを `page_size` 件ずつ読んで行う（頁の境界の試験のため）。
+pub async fn send_at_paged<C: ConnectionTrait>(
+    db: &C,
+    now: DateTime<Utc>,
+    page_size: u64,
+) -> Result<u64, AppError> {
     let until = now + WINDOW;
     let in_window = |col: tasks::Column| Condition::all().add(col.gt(now)).add(col.lte(until));
-    let due = tasks::Entity::find()
-        .inner_join(project_statuses::Entity)
-        .filter(project_statuses::Column::IsDoneState.eq(false))
-        .filter(tasks::Column::DeletedAt.is_null())
-        .filter(tasks::Column::IsArchived.eq(false))
-        .filter(
-            Condition::any()
-                .add(in_window(tasks::Column::SoftDeadline))
-                .add(in_window(tasks::Column::HardDeadline)),
-        )
-        .find_also_related(projects::Entity)
-        .all(db)
-        .await?;
-
+    let mut notifiable: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    let mut after: Option<Uuid> = None;
     let mut sent = 0;
-    for (task, project) in due {
-        let Some(project) = project else { continue };
-        let notifiable = notifiable_user_ids(db, project.id).await?;
-        let recipients: HashSet<_> = task_assignees::Entity::find()
-            .filter(task_assignees::Column::TaskId.eq(task.id))
+    loop {
+        let mut query = tasks::Entity::find()
+            .inner_join(project_statuses::Entity)
+            .filter(project_statuses::Column::IsDoneState.eq(false))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .filter(tasks::Column::IsArchived.eq(false))
+            .filter(
+                Condition::any()
+                    .add(in_window(tasks::Column::SoftDeadline))
+                    .add(in_window(tasks::Column::HardDeadline)),
+            );
+        if let Some(after) = after {
+            query = query.filter(tasks::Column::Id.gt(after));
+        }
+        let page = query
+            .order_by_asc(tasks::Column::Id)
+            .limit(page_size)
+            .find_also_related(projects::Entity)
             .all(db)
-            .await?
+            .await?;
+        let Some((last, _)) = page.last() else { break };
+        after = Some(last.id);
+        let full = page.len() as u64 == page_size;
+        sent += send_page(db, now, until, page, &mut notifiable).await?;
+        if !full {
+            break;
+        }
+    }
+    Ok(sent)
+}
+
+/// 1 頁ぶんのタスクの通知を作る。
+async fn send_page<C: ConnectionTrait>(
+    db: &C,
+    now: DateTime<Utc>,
+    until: DateTime<Utc>,
+    page: Vec<(tasks::Model, Option<projects::Model>)>,
+    notifiable: &mut HashMap<Uuid, HashSet<Uuid>>,
+) -> Result<u64, AppError> {
+    let task_ids: Vec<Uuid> = page.iter().map(|(task, _)| task.id).collect();
+    let mut followers: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    for row in task_assignees::Entity::find()
+        .filter(task_assignees::Column::TaskId.is_in(task_ids.iter().copied()))
+        .all(db)
+        .await?
+    {
+        followers
+            .entry(row.task_id)
+            .or_default()
+            .insert(row.user_id);
+    }
+    for row in task_watchers::Entity::find()
+        .filter(task_watchers::Column::TaskId.is_in(task_ids.iter().copied()))
+        .all(db)
+        .await?
+    {
+        followers
+            .entry(row.task_id)
+            .or_default()
+            .insert(row.user_id);
+    }
+    let already = already_sent(db, &task_ids).await?;
+
+    let mut by_project: HashMap<Uuid, Vec<BatchNotification>> = HashMap::new();
+    for (task, project) in page {
+        let Some(project) = project else { continue };
+        let allowed = match notifiable.entry(project.id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(notifiable_user_ids(db, project.id).await?),
+        };
+        let recipients: Vec<Uuid> = followers
+            .get(&task.id)
             .into_iter()
-            .map(|row| row.user_id)
-            .chain(
-                task_watchers::Entity::find()
-                    .filter(task_watchers::Column::TaskId.eq(task.id))
-                    .all(db)
-                    .await?
-                    .into_iter()
-                    .map(|row| row.user_id),
-            )
-            .filter(|user_id| notifiable.contains(user_id))
+            .flatten()
+            .copied()
+            .filter(|user_id| allowed.contains(user_id))
             .collect();
 
         for (kind, deadline) in [("soft", task.soft_deadline), ("hard", task.hard_deadline)] {
@@ -164,49 +232,61 @@ pub async fn send_at<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<u
             }
             let deadline = deadline.to_rfc3339_opts(SecondsFormat::AutoSi, true);
             for &user_id in &recipients {
-                if already_sent(db, user_id, task.id, kind, &deadline).await?
-                    || !in_app_enabled(db, user_id, project.id, TYPE_DEADLINE_SOON).await?
-                {
+                if already.contains(&(user_id, task.id, kind.to_string(), deadline.clone())) {
                     continue;
                 }
-                create_notification(
-                    db,
-                    user_id,
-                    Some(project.id),
-                    Some(task.id),
-                    TYPE_DEADLINE_SOON,
-                    serde_json::json!({
-                        "task_id": task.id,
-                        "seq_key": format!("{}-{}", project.key, task.seq_id),
-                        "title": task.title,
-                        "kind": kind,
-                        "deadline": deadline,
-                    }),
-                )
-                .await?;
-                sent += 1;
+                by_project
+                    .entry(project.id)
+                    .or_default()
+                    .push(BatchNotification {
+                        user_id,
+                        task_id: Some(task.id),
+                        payload: serde_json::json!({
+                            "task_id": task.id,
+                            "seq_key": format!("{}-{}", project.key, task.seq_id),
+                            "title": task.title,
+                            "kind": kind,
+                            "deadline": deadline,
+                        }),
+                    });
             }
         }
+    }
+
+    let mut sent = 0;
+    for (project_id, items) in by_project {
+        sent += create_notifications_if_enabled(db, project_id, TYPE_DEADLINE_SOON, items).await?;
     }
     Ok(sent)
 }
 
+/// 送信済みの通知の鍵（宛先, タスク, kind, 期限）
+type SentKey = (Uuid, Uuid, String, String);
+
+/// 通知の行から読む（宛先, タスク, payload の kind, payload の期限）
+type SentRow = (Uuid, Option<Uuid>, Option<String>, Option<String>);
+
+/// 渡したタスクの既にある `deadline_soon` 通知の（宛先, タスク, kind, 期限）。
+/// 同じ宛先・タスク・kind・期限の通知があれば送らない（期限を変えると送り直す）。
 async fn already_sent<C: ConnectionTrait>(
     db: &C,
-    user_id: Uuid,
-    task_id: Uuid,
-    kind: &str,
-    deadline: &str,
-) -> Result<bool, AppError> {
-    Ok(notifications::Entity::find()
-        .filter(notifications::Column::UserId.eq(user_id))
-        .filter(notifications::Column::TaskId.eq(task_id))
+    task_ids: &[Uuid],
+) -> Result<HashSet<SentKey>, AppError> {
+    let rows: Vec<SentRow> = notifications::Entity::find()
+        .select_only()
+        .column(notifications::Column::UserId)
+        .column(notifications::Column::TaskId)
+        .column_as(Expr::cust("payload ->> 'kind'"), "kind")
+        .column_as(Expr::cust("payload ->> 'deadline'"), "deadline")
         .filter(notifications::Column::NotificationType.eq(TYPE_DEADLINE_SOON))
-        .filter(Expr::cust_with_values(
-            "payload ->> 'kind' = $1 AND payload ->> 'deadline' = $2",
-            [kind, deadline],
-        ))
-        .one(db)
-        .await?
-        .is_some())
+        .filter(notifications::Column::TaskId.is_in(task_ids.iter().copied()))
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(user_id, task_id, kind, deadline)| {
+            Some((user_id, task_id?, kind?, deadline?))
+        })
+        .collect())
 }

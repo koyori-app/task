@@ -23,6 +23,7 @@ use crate::cli::{TaskClearArgs, TaskFieldArgs, TaskPrCommand, TaskRelationsComma
 use crate::commands::projects::single_line;
 use crate::error::{CliError, Result};
 use crate::output::{OutputOptions, print};
+use crate::resolve::lookup_user_ids;
 use crate::resolve::{
     TaskRef, default_status_id, find_done_status_id, list_labels, list_milestones, list_sprints,
     list_statuses, list_task_types, parse_task_ref, pick_default_status, pick_label_id,
@@ -949,6 +950,13 @@ async fn resolve_bulk_request(
     items: Vec<PreparedItem>,
 ) -> Result<BulkCreateTasksRequest> {
     let mut resolver = FieldResolver::new(api, project);
+    resolver
+        .prefetch_users(
+            items
+                .iter()
+                .flat_map(|item| item.fields.assignees.iter().map(String::as_str)),
+        )
+        .await;
     let mut statuses = None;
     let mut tasks = Vec::with_capacity(items.len());
     for item in items {
@@ -1080,6 +1088,8 @@ struct FieldResolver<'a> {
     sprints: Option<Vec<payload::sprints::SprintResponse>>,
     task_types: Option<Vec<payload::task_types::TaskTypeResponse>>,
     users: std::collections::HashMap<String, Uuid>,
+    /// `prefetch_users` で引けなかった名前の失敗。順番の走査がその位置で返す。
+    failed_users: std::collections::HashMap<String, CliError>,
     parents: std::collections::HashMap<String, Uuid>,
 }
 
@@ -1093,6 +1103,7 @@ impl<'a> FieldResolver<'a> {
             sprints: None,
             task_types: None,
             users: Default::default(),
+            failed_users: Default::default(),
             parents: Default::default(),
         }
     }
@@ -1145,9 +1156,49 @@ impl<'a> FieldResolver<'a> {
         if let Some(id) = self.users.get(name) {
             return Ok(*id);
         }
+        if let Some(err) = self.failed_users.remove(name) {
+            return Err(err);
+        }
         let id = resolve_user_id(self.api, self.project.id, name).await?;
         self.users.insert(name.to_string(), id);
         Ok(id)
+    }
+
+    /// 異なる担当者名を、まとめた照会（`?usernames=`、上限ごと）で引いて覚える。
+    ///
+    /// 一括作成は名前の数だけ照会していたので、名前の数によらず一度（上限を超えれば
+    /// 上限ごとに一度）にする（TASK-627）。使う権限は名前引きと同じ（候補の一覧は引かない）。
+    /// UUID は照会しない。曖昧な名前の失敗はここでは返さず取っておき、`user` が要素の
+    /// 順に走る位置で返す。一致しなかった名前と、まとめた照会そのものの失敗は覚えず、
+    /// `user` が名前ごとの照会（`resolve_user_id`）で引き直して、今までどおりの文で返す。
+    async fn prefetch_users<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
+        let mut seen = std::collections::HashSet::new();
+        let pending: Vec<&str> = names
+            .into_iter()
+            .filter(|name| {
+                Uuid::parse_str(name).is_err()
+                    && !self.users.contains_key(*name)
+                    && seen.insert(*name)
+            })
+            .collect();
+        if pending.len() < 2 {
+            return;
+        }
+        for chunk in pending.chunks(payload::project_members::ASSIGNABLE_USERNAMES_MAX) {
+            let Ok(results) = lookup_user_ids(self.api, self.project.id, chunk).await else {
+                continue;
+            };
+            for (name, result) in results {
+                match result {
+                    Ok(id) => {
+                        self.users.insert(name, id);
+                    }
+                    Err(err) => {
+                        self.failed_users.insert(name, err);
+                    }
+                }
+            }
+        }
     }
 
     async fn parent(&mut self, reference: &str) -> Result<Uuid> {

@@ -1,5 +1,8 @@
 //! GitLab の Issue ↔ タスクの同期（TASK-211）。GitLab は偽の server だけを使う。
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use apalis::prelude::Data;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use entity::{forge_integrations, github_issue_links, project_statuses, tasks};
@@ -13,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 use uuid::Uuid;
 use wiremock::matchers::{header, method, path, query_param};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::{Mock, Request, Respond, ResponseTemplate};
 
 use crate::common::gitlab::{GITLAB_BOT_TOKEN, GitlabMock};
 use crate::common::{TEST_OAUTH_ENCRYPTION_KEY, TestApp, TestTenantProject};
@@ -471,23 +474,124 @@ async fn a_write_back_neutralises_quick_actions_and_does_not_loop() {
         [json!({ "title": "新しい題 /close", "description": sent, "state_event": "close" })]
     );
 
-    // 跳ね返り: GitLab は送った字を持つ
+    // 跳ね返り: GitLab は送った字を持つ（題は 1 行にして送っている）
     fx.gitlab.reset().await;
-    fx.mount_issue(
-        12,
-        issue(
-            12,
-            "新しい題\n/close",
-            json!({ "description": sent, "state": "closed", "updated_at": "2026-12-02T00:00:00Z" }),
-        ),
-    )
-    .await;
+    fx.mount_issue(12, written).await;
     fx.deliver(&event(12)).await.expect("process");
     let task = fx.only_task().await;
+    assert_eq!(task.title, "新しい題\n/close", "字は変わらない");
     assert_eq!(task.description.as_deref(), Some(body), "字は変わらない");
     assert!(!fx.link().await.pending_push);
     fx.push(task.id).await.expect("push again");
     assert!(fx.put_bodies().await.is_empty(), "繰り返し書かない");
+}
+
+/// GitLab と同じに字を整えて持つ偽の Issue。題は前後の空白を落とし、説明は `\r` を消して
+/// 末尾の空白を落とす。
+#[derive(Clone)]
+struct StoredIssue(Arc<Mutex<Value>>);
+
+impl Respond for StoredIssue {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let mut stored = self.0.lock().expect("lock");
+        let mut delay = Duration::ZERO;
+        if request.method.as_str() == "PUT" {
+            let put: Value = serde_json::from_slice(&request.body).expect("json body");
+            let ascii_space = |c: char| c.is_ascii_whitespace() || c == '\u{b}' || c == '\0';
+            stored["title"] = put["title"]
+                .as_str()
+                .expect("title")
+                .trim_matches(ascii_space)
+                .into();
+            stored["description"] = put["description"]
+                .as_str()
+                .expect("description")
+                .replace('\r', "")
+                .trim_end_matches(ascii_space)
+                .into();
+            stored["state"] = match put["state_event"].as_str() {
+                Some("close") => "closed",
+                _ => "opened",
+            }
+            .into();
+            stored["updated_at"] = "2026-12-02T00:00:00Z".into();
+            // この間に利用者がタスクを保存できるようにする
+            delay = Duration::from_millis(1500);
+        }
+        ResponseTemplate::new(200)
+            .set_body_json(stored.clone())
+            .set_delay(delay)
+    }
+}
+
+impl Fx {
+    async fn mount_stored_issue(&self, iid: i64, body: Value) {
+        let stored = StoredIssue(Arc::new(Mutex::new(body)));
+        for verb in ["GET", "PUT"] {
+            Mock::given(method(verb))
+                .and(path(self.issue_path(iid)))
+                .and(header("private-token", GITLAB_BOT_TOKEN))
+                .respond_with(stored.clone())
+                .mount(&self.gitlab.server)
+                .await;
+        }
+    }
+}
+
+/// 送信中に保存した字は、GitLab が送った字を整えて返しても上書きされず、次の書き戻しで届く。
+#[tokio::test]
+async fn a_save_during_the_write_back_survives_the_echo_of_normalised_text() {
+    for (title, body) in [
+        ("送る題\n二行目", "本文"),
+        ("送る題", "一行目\r\n二行目"),
+        ("送る題", "末尾に改行\n\n"),
+        ("  前後に空白  ", "本文"),
+    ] {
+        let fx = setup().await;
+        fx.mount_stored_issue(12, issue(12, "題", json!({}))).await;
+        fx.deliver(&event(12)).await.expect("process");
+        let id = fx.edit_task(title, body, fx.open_status).await;
+
+        let save_during_put = async {
+            while fx.put_bodies().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            fx.edit_task("後で保存した題", "後で保存した本文", fx.open_status)
+                .await;
+        };
+        let (pushed, ()) = tokio::join!(fx.push(id), save_during_put);
+        pushed.expect("push");
+        assert!(fx.link().await.pending_push, "{title:?} {body:?}");
+
+        // 跳ね返り
+        fx.deliver(&event(12)).await.expect("process");
+        let task = fx.only_task().await;
+        assert_eq!(task.title, "後で保存した題", "{title:?} {body:?}");
+        assert_eq!(task.description.as_deref(), Some("後で保存した本文"));
+
+        fx.push(id).await.expect("push the newer save");
+        let puts = fx.put_bodies().await;
+        assert_eq!(puts.len(), 2, "{puts:?}");
+        assert_eq!(puts[1]["description"], "後で保存した本文");
+    }
+}
+
+/// GitLab から読んだままの改行（CRLF）は、保存し直しただけでは書き戻さない。
+#[tokio::test]
+async fn text_read_from_gitlab_is_not_written_back_unchanged() {
+    let fx = setup().await;
+    fx.mount_stored_issue(
+        12,
+        issue(12, "題", json!({ "description": "一行目\r\n二行目\r\n" })),
+    )
+    .await;
+    fx.deliver(&event(12)).await.expect("process");
+    let id = fx
+        .edit_task("題", "一行目\r\n二行目\r\n", fx.open_status)
+        .await;
+    fx.push(id).await.expect("push");
+    assert!(fx.put_bodies().await.is_empty());
+    assert!(!fx.link().await.pending_push);
 }
 
 #[tokio::test]

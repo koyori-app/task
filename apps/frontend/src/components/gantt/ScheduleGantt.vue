@@ -2,8 +2,16 @@
 import { LazyTaskDetailOverlay as TaskDetailOverlay } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { ChevronDown, ChevronLeft, ChevronRight, Loader2 } from '@lucide/vue';
-import { computed, onErrorCaptured, ref, shallowRef, useTemplateRef, watch } from 'vue';
-import { keepPreviousData, useQuery } from '@tanstack/vue-query';
+import {
+  computed,
+  onBeforeUnmount,
+  onErrorCaptured,
+  ref,
+  shallowRef,
+  useTemplateRef,
+  watch,
+} from 'vue';
+import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/vue-query';
 import { useElementSize, useMediaQuery, useWindowSize } from '@vueuse/core';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
@@ -50,13 +58,15 @@ import {
   type GanttListItem,
 } from '@/lib/gantt/layout';
 import {
-  fetchAllUnscheduled,
+  fetchUnscheduledCount,
+  fetchUnscheduledPage,
+  memberScope,
   projectScope,
   UNSCHEDULED_PAGE_LIMIT,
   UNSCHEDULED_PATH,
-  unscheduledFor,
 } from '@/lib/gantt/unscheduled';
 import { applyGanttUrlState, parseGanttUrlState } from '@/lib/gantt/url-state';
+import { runWhenIdle } from '@/lib/run-when-idle';
 import {
   chartBackend,
   fitDayWidth,
@@ -234,24 +244,140 @@ function sameScope(
   );
 }
 
-// 期間の無い課題は予定の API に出ないので、別の口で引いて数える
-const unscheduledQuery = useQuery({
+// 期間の無い課題は予定の API に出ないので、別の口で引く。閉じている間は件数だけを今の絞り
+// （プロジェクトと担当者）で引き、一覧は押した時にページ単位で読む（全件を先に落とさない）
+const unscheduledFilter = computed(() => ({
+  ...projectFilter.value,
+  ...memberScope(memberIds.value),
+}));
+const unscheduledEnabled = computed(() => !!tenantId.value && (!scoped.value || !!projectId.value));
+// 件数の key は一覧と同じ ['get', UNSCHEDULED_PATH] の下に置く（タスクの更新で一覧と一緒に取り直される）
+const unscheduledCountQuery = useQuery({
   queryKey: computed(
     () =>
       [
         'get',
         UNSCHEDULED_PATH,
         {
-          params: {
-            path: { tenant_id: tenantId.value! },
-            query: { limit: UNSCHEDULED_PAGE_LIMIT, ...projectFilter.value },
-          },
+          count: true,
+          params: { path: { tenant_id: tenantId.value! }, query: unscheduledFilter.value },
         },
       ] as const,
   ),
-  queryFn: ({ queryKey, signal }) => fetchAllUnscheduled(queryKey[2].params, signal),
-  enabled: computed(() => !!tenantId.value && (!scoped.value || !!projectId.value)),
+  queryFn: ({ queryKey, signal }) =>
+    fetchUnscheduledCount(queryKey[2].params.path, queryKey[2].params.query, signal),
+  enabled: unscheduledEnabled,
+  // 担当者の絞りを替えた時は、新しい数が届くまで前の数を出しておく（数が消える間を作らない）
+  placeholderData: (previousData, previousQuery) =>
+    sameScope(previousQuery?.queryKey[2]?.params) ? keepPreviousData(previousData) : undefined,
 });
+/** 一覧を押した（読み始めた）か。一枚目が届いてから開く */
+const unscheduledWanted = ref(false);
+const unscheduledOpen = ref(false);
+// 一覧の key に絞り（プロジェクトと担当者）を入れる。絞りを替えると別の key になるので、前の絞りで
+// 読んだ一覧（先読みの分も）が今の絞りの一覧として出ることは無い
+const unscheduledListKey = computed(
+  () =>
+    [
+      'get',
+      UNSCHEDULED_PATH,
+      {
+        params: {
+          path: { tenant_id: tenantId.value! },
+          query: { limit: UNSCHEDULED_PAGE_LIMIT, ...unscheduledFilter.value },
+        },
+      },
+    ] as const,
+);
+/**
+ * 一覧のページの辿り方。開いた一覧と先読みが同じものを使う（取り方は fetchUnscheduledPage）。
+ * 鮮度は既定のまま（すぐ古くなる）にする: 開いた時は先読みや前に読んだ分をすぐ出し、取り直しは背景で
+ * 走らせる。開き直しのたびに他の利用者の変更が出る
+ */
+const unscheduledListPaging = {
+  initialPageParam: undefined as string | undefined,
+  getNextPageParam: (last: components['schemas']['UnscheduledResponse']) =>
+    last.next_cursor ?? undefined,
+};
+const unscheduledListQuery = useInfiniteQuery({
+  queryKey: unscheduledListKey,
+  queryFn: ({ queryKey, pageParam, signal }) =>
+    fetchUnscheduledPage(queryKey[2].params.path, queryKey[2].params.query, pageParam, signal),
+  ...unscheduledListPaging,
+  enabled: computed(() => unscheduledWanted.value && unscheduledEnabled.value),
+});
+// 表示が落ち着いた後（今の絞りの件数が届いた後の idle）に、一覧の一ページ目だけを先に読んでおく。
+// 押した時に一ページ目を待たずに開けるようにする。絞りを替えたら、前の予約を取り消し、新しい絞りの
+// 件数が届いた後に新しい key で読み直す（件数が 0 なら読まない）
+const queryClient = useQueryClient();
+let cancelUnscheduledPrefetch: (() => void) | undefined;
+watch(
+  () =>
+    [
+      unscheduledEnabled.value &&
+        unscheduledCountQuery.isSuccess.value &&
+        !unscheduledCountQuery.isPlaceholderData.value &&
+        (unscheduledCountQuery.data.value ?? 0) > 0,
+      unscheduledListKey.value,
+    ] as const,
+  ([ready, key]) => {
+    cancelUnscheduledPrefetch?.();
+    cancelUnscheduledPrefetch = undefined;
+    if (!ready) return;
+    cancelUnscheduledPrefetch = runWhenIdle(() => {
+      void queryClient.prefetchInfiniteQuery({
+        queryKey: key,
+        queryFn: ({ pageParam, signal }) =>
+          fetchUnscheduledPage(key[2].params.path, key[2].params.query, pageParam, signal),
+        ...unscheduledListPaging,
+      });
+    });
+  },
+  { immediate: true },
+);
+onBeforeUnmount(() => cancelUnscheduledPrefetch?.());
+// 押してから一枚目が届くまでは開かない（空の一覧を見せる間を作らず、今の画面のまま待つ）。
+// 読めなかった時も開く（押しても何も起きないようにはしない）
+watch(
+  () =>
+    unscheduledWanted.value &&
+    (unscheduledListQuery.isSuccess.value || unscheduledListQuery.isError.value),
+  (ready) => {
+    if (ready) unscheduledOpen.value = true;
+  },
+);
+// 開いている間は残りのページも続けて読む（一覧は届いた分から出て、伸びていく）
+watch(
+  () =>
+    unscheduledOpen.value &&
+    unscheduledListQuery.hasNextPage.value &&
+    // 失敗したら止める（失敗しても hasNextPage は true のままなので、見ないと同じ要求を繰り返す）。
+    // 再試行か取り直しが通ると誤りが消え、残りを読み続ける
+    !unscheduledListQuery.isError.value &&
+    // 背景の取り直しが済んでから読む（続きを読むと走っている取り直しが取り消され、新しい一ページ目が捨てられる）
+    !unscheduledListQuery.isFetching.value,
+  (more) => {
+    if (more) void unscheduledListQuery.fetchNextPage();
+  },
+);
+// 取り直しの間は前の誤りを出さない（開き直した時に残さない）。続きの再試行の間は出したままにする
+const unscheduledListFailed = computed(
+  () =>
+    unscheduledListQuery.isFetchNextPageError.value ||
+    (unscheduledListQuery.isError.value && !unscheduledListQuery.isFetching.value),
+);
+function retryUnscheduledList() {
+  if (unscheduledListQuery.isFetching.value) return;
+  if (unscheduledListQuery.isFetchNextPageError.value) void unscheduledListQuery.fetchNextPage();
+  else void unscheduledListQuery.refetch();
+}
+function openUnscheduledList() {
+  unscheduledWanted.value = true;
+}
+function closeUnscheduledList() {
+  unscheduledOpen.value = false;
+  unscheduledWanted.value = false;
+}
 
 // ブロックの関係。依存の矢印を切った時は引かぬ
 const relationsQuery = useQuery({
@@ -286,8 +412,9 @@ const relationsQuery = useQuery({
 
 const scheduleTasks = computed(() => scheduleQuery.data.value?.tasks ?? []);
 const members = computed(() => scheduleQuery.data.value?.members ?? []);
-const unscheduledTasks = computed(() =>
-  unscheduledFor(unscheduledQuery.data.value?.tasks ?? [], memberIds.value),
+const unscheduledCount = computed(() => unscheduledCountQuery.data.value ?? 0);
+const unscheduledTasks = computed(
+  () => unscheduledListQuery.data.value?.pages.flatMap((page) => page.tasks) ?? [],
 );
 
 const collapsed = ref(new Set<string>());
@@ -477,9 +604,8 @@ function onTaskClick(bar: GanttTask) {
   if (task) openTask(task);
 }
 
-const unscheduledOpen = ref(false);
 function openUnscheduled(task: ScheduleTask) {
-  unscheduledOpen.value = false;
+  closeUnscheduledList();
   openTask(task);
 }
 
@@ -508,7 +634,7 @@ function retryFailed() {
   if (isTenantResolveError.value) void tenantsQuery.refetch();
   if (isProjectResolveError.value) void projectsQuery.refetch();
   if (scheduleQuery.isError.value) void scheduleQuery.refetch();
-  if (unscheduledQuery.isError.value) void unscheduledQuery.refetch();
+  if (unscheduledCountQuery.isError.value) void unscheduledCountQuery.refetch();
   if (relationsQuery.isError.value) void relationsQuery.refetch();
 }
 
@@ -573,7 +699,7 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
         />
         <!-- 期間なしだけが読めない時も図は出せるので、図を止めずにこの口だけで取り直させる -->
         <Button
-          v-if="unscheduledQuery.isError.value"
+          v-if="unscheduledCountQuery.isError.value"
           variant="tertiary"
           label="期間なしを読み込めませんでした（再試行）"
           data-testid="gantt-unscheduled-retry"
@@ -582,10 +708,10 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
         <Button
           v-else
           variant="tertiary"
-          :label="`期間なし ${unscheduledTasks.length} 件`"
-          :disabled="!unscheduledQuery.isSuccess.value"
+          :label="`期間なし ${unscheduledCount} 件`"
+          :disabled="!unscheduledCountQuery.isSuccess.value"
           data-testid="gantt-unscheduled"
-          @click="unscheduledOpen = true"
+          @click="openUnscheduledList"
         />
       </div>
     </div>
@@ -872,12 +998,10 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
       :open="unscheduledOpen"
       label="期間の無いタスク"
       placement="right"
-      :on-close="() => (unscheduledOpen = false)"
+      :on-close="closeUnscheduledList"
     >
       <div class="flex min-h-0 flex-1 flex-col gap-2 p-4">
-        <h2 class="shrink-0 text-base font-semibold">
-          期間の無いタスク {{ unscheduledTasks.length }} 件
-        </h2>
+        <h2 class="shrink-0 text-base font-semibold">期間の無いタスク {{ unscheduledCount }} 件</h2>
         <p class="shrink-0 text-xs text-muted-foreground">
           開始予定日も期限も無いので、図には出ません。開いて日付を入れると図に出ます。
         </p>
@@ -897,6 +1021,14 @@ const LEGEND_BAR = `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GA
             }}</span>
             <span class="block truncate text-sm">{{ task.title }}</span>
           </button>
+          <LoadErrorState
+            v-if="unscheduledListFailed"
+            class="shrink-0"
+            :message="
+              unscheduledListQuery.hasNextPage.value ? '続きを読み込めませんでした' : undefined
+            "
+            @retry="retryUnscheduledList"
+          />
         </div>
       </div>
     </Drawer>

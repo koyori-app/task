@@ -934,3 +934,110 @@ async fn push_links_each_reference_within_the_tenant() {
     app.cleanup_user(fx.owner_id).await;
     app.cleanup_user(other.owner_id).await;
 }
+
+/// TASK-628: 同じキーを繰り返し含む push は、参照をまとめて 1 回で解決し、コミットの実体は
+/// コミットとリンク先のプロジェクトの組ごとに 1 回だけ UPSERT する。作者の照合と表示の可否も
+/// 同じ入力では 1 回だけ見る。プロジェクトをまたぐ場合のリンク・履歴・作者の表示と、再配送で
+/// 増えないことは今までどおり。修正前はコミットごとに解決し、リンク先のタスクごとに UPSERT していた — 赤。
+#[tokio::test]
+async fn push_resolves_repeated_refs_once_and_upserts_per_commit_and_project() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let unique = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let task1 = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let task2 = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    // 同じテナントの別プロジェクト。テナントのメンバーを受け継がせず、作者（テナントメンバー）を入れない
+    let sibling_key = format!("Q{}", &fx.key[1..]);
+    let sibling_project = insert_project(&app, fx.tp.tenant_id, &sibling_key).await;
+    let sibling_status = insert_status(&app, sibling_project).await;
+    let sibling_task = insert_task(&app, sibling_project, sibling_status, fx.owner_id, 1).await;
+    let member = app.insert_user(false, false).await;
+    crate::common::ensure_tenant_member_for_project(&app.state.db, fx.tp.project_id, member.id)
+        .await;
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE projects SET inherit_tenant_members = false WHERE id = $1",
+            [sibling_project.into()],
+        ))
+        .await
+        .expect("restrict sibling project");
+    let login = format!("member-{unique}");
+    link_github_login(&app, member.id, &login).await;
+
+    // 5 つのコミットが同じ 3 つのタスク（本プロジェクトの 2 件と別プロジェクトの 1 件）を指す。
+    // 1 つの本文に同じキーが二度出るものも混ぜる
+    let key = &fx.key;
+    let commits: Vec<ForgeCommit> = (0..5)
+        .map(|i| {
+            let mut c = commit(&format!(
+                "fix: {key}-1 {key}-2 {sibling_key}-1{}",
+                if i % 2 == 0 {
+                    format!(" refs {key}-1")
+                } else {
+                    String::new()
+                }
+            ));
+            c.author_handle = login.clone();
+            c
+        })
+        .collect();
+
+    let count = |sql: &[String], needle: &str| sql.iter().filter(|s| s.contains(needle)).count();
+    app.clear_sql_log();
+    apply_push(&app.state.db, fx.tp.project_id, &repo(), &commits)
+        .await
+        .expect("apply push");
+    let sql = app.sql_since_clear();
+    // 参照の解決はプロジェクトのキーで 1 本、プロジェクトごとのタスクで 2 本
+    assert_eq!(count(&sql, r#"FROM "tasks""#), 2, "{sql:#?}");
+    // 実体は 5 コミット × 2 プロジェクト（タスクの数 3 ではない）
+    assert_eq!(count(&sql, "INSERT INTO forge_commits"), 10, "{sql:#?}");
+    // 作者の照合は 1 回
+    assert_eq!(count(&sql, r#"FROM "oauth_connections""#), 1, "{sql:#?}");
+    // 表示の可否はプロジェクトごとに 1 回（テナントの持ち主の照合が入口）
+    assert_eq!(count(&sql, r#"FROM "tenants""#), 2, "{sql:#?}");
+    // リンクと履歴はコミットとタスクの組ごと（5 × 3）
+    assert_eq!(
+        count(&sql, "INSERT INTO forge_commit_links"),
+        15,
+        "{sql:#?}"
+    );
+
+    assert_eq!(project_commit_rows(&app, fx.tp.project_id).await, 5);
+    assert_eq!(project_commit_rows(&app, sibling_project).await, 5);
+    for task_id in [task1, task2, sibling_task] {
+        assert_eq!(link_rows(&app, task_id).await, 5);
+        assert_eq!(commit_activities(&app, task_id).await.len(), 5);
+    }
+    // 作者は本プロジェクトでは表示し、入れない別プロジェクトでは表示しない
+    for task_id in [task1, task2] {
+        assert!(
+            commit_activities(&app, task_id)
+                .await
+                .iter()
+                .all(|a| a.user_id == Some(member.id))
+        );
+    }
+    assert!(
+        commit_activities(&app, sibling_task)
+            .await
+            .iter()
+            .all(|a| a.user_id.is_none())
+    );
+
+    // 再配送しても増えない
+    apply_push(&app.state.db, fx.tp.project_id, &repo(), &commits)
+        .await
+        .expect("apply push again");
+    assert_eq!(project_commit_rows(&app, fx.tp.project_id).await, 5);
+    assert_eq!(project_commit_rows(&app, sibling_project).await, 5);
+    for task_id in [task1, task2, sibling_task] {
+        assert_eq!(link_rows(&app, task_id).await, 5);
+        assert_eq!(commit_activities(&app, task_id).await.len(), 5);
+    }
+
+    app.cleanup_user(member.id).await;
+    app.cleanup_user(fx.owner_id).await;
+}

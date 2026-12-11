@@ -76,6 +76,15 @@ vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
 import Page from '../+Page.vue';
 
 enableAutoUnmount(afterEach);
+// 期間なしの一覧の先読み（idle）は、このファイルでは起こさない（要求の数を揺らさない）。先読みは gantt-unscheduled.test.ts で見る
+beforeEach(() => {
+  vi.stubGlobal('requestIdleCallback', () => 0);
+  vi.stubGlobal('cancelIdleCallback', () => {});
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 beforeEach(() => {
   page.ctx = reactive({ routeParams: { tenant: 'acme' }, urlParsed: { searchAll: {} } });
 });
@@ -113,6 +122,7 @@ const isSchedule = (path: string) => path === SCHEDULE_PATH;
 function mountPage({ tasks = [TASK] }: { tasks?: unknown[] } = {}) {
   GET.mockImplementation(async (path: string) => {
     if (path.endsWith('/schedule/relations')) return { data: { relations: [], truncated: false } };
+    if (path.endsWith('/schedule/unscheduled/count')) return { data: { total: 0 } };
     if (path.endsWith('/schedule/unscheduled')) {
       return { data: { total: 0, tasks: [], members: [], next_cursor: null } };
     }

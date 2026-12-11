@@ -1,5 +1,7 @@
 // テストケースの一覧（docs/dev/features/drive/index.md から移した）
 // - 作成・移動・削除のプロジェクト境界、配下同期、ルート保護、ロック待ち後の再認可
+// - 配下の読みの数が木の深さと幅に依らないこと、配下を集める処理が循環で止まること（TASK-630）
+// - 移動先の祖先の読みの数が移動先の深さに依らないこと、自身・子孫への移動を断ること、祖先の循環で止まること（TASK-739）
 //
 // Drive の行を作るテストは、backfill のテスト（`drive_project_id_backfill_integration`）が
 // 実行前に `TRUNCATE drive_files, drive_folders CASCADE` を流すのと同じ鍵で直列化する。
@@ -1019,4 +1021,440 @@ async fn a_creator_removed_from_the_project_cannot_manage_its_folder_shares() {
         .await
         .expect("create share");
     assert_eq!(response.status(), StatusCode::CREATED);
+}
+
+/// 親の下に一般フォルダを直に挿す（API を通さず、深い木を速く作る）。
+async fn insert_child_folder(
+    app: &TestApp,
+    tenant_id: Uuid,
+    parent: Uuid,
+    created_by: Uuid,
+) -> Uuid {
+    let folder_id = Uuid::new_v4();
+    drive_folders::ActiveModel {
+        id: Set(folder_id),
+        name: Set(format!("child-{folder_id}")),
+        parent_id: Set(Some(parent)),
+        tenant_id: Set(tenant_id),
+        project_id: Set(None),
+        created_by: Set(created_by),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert child folder");
+    folder_id
+}
+
+/// フォルダを `parent` の下（`None` ならルート）へ移し、その 1 要求で発行された SELECT を数える。
+async fn move_folder_counting_selects(
+    app: &TestApp,
+    tenant_id: Uuid,
+    folder: Uuid,
+    parent: Option<Uuid>,
+    label: &str,
+) -> usize {
+    app.clear_sql_log();
+    let response = app
+        .client()
+        .patch(format!("{}/{folder}", folders_url(app, tenant_id)))
+        .json(&serde_json::json!({ "parent_id": parent }))
+        .send()
+        .await
+        .expect("move folder");
+    assert_eq!(response.status(), StatusCode::OK, "{label}");
+    let selects = app
+        .sql_since_clear()
+        .iter()
+        .filter(|sql| {
+            let head = sql.trim_start();
+            head.starts_with("SELECT") || head.starts_with("WITH")
+        })
+        .count();
+    eprintln!("TASK-630 move {label}: selects={selects}");
+    selects
+}
+
+/// 配下の `project_id` を揃える読みは、木の深さと幅に依らない数の SELECT で済む。
+///
+/// 配下が空・深さ 100 の鎖・幅の広い 3 段（5 → 25 → 125）を同じプロジェクトへ移し、
+/// SELECT の数が揃うことと、配下のフォルダとファイルがすべて揃うことを見る。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn moving_a_folder_reads_its_descendants_in_a_fixed_number_of_selects() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let root = insert_project_root_folder(&app, tp.tenant_id, tp.project_id, owner.id).await;
+
+    let empty = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+
+    let chain_top = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+    let mut chain = Vec::new();
+    let mut parent = chain_top;
+    for _ in 0..100 {
+        parent = insert_child_folder(&app, tp.tenant_id, parent, owner.id).await;
+        chain.push(parent);
+    }
+    let chain_files = vec![
+        insert_file(&app, tp.tenant_id, chain[49], owner.id).await,
+        insert_file(&app, tp.tenant_id, chain[99], owner.id).await,
+    ];
+
+    let wide_top = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+    let mut wide = Vec::new();
+    let mut level = vec![wide_top];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for folder in &level {
+            for _ in 0..5 {
+                next.push(insert_child_folder(&app, tp.tenant_id, *folder, owner.id).await);
+            }
+        }
+        wide.extend(next.iter().copied());
+        level = next;
+    }
+    assert_eq!(wide.len(), 5 + 25 + 125);
+    let wide_files = vec![
+        insert_file(&app, tp.tenant_id, wide[0], owner.id).await,
+        insert_file(&app, tp.tenant_id, wide[154], owner.id).await,
+    ];
+
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+
+    let empty_in =
+        move_folder_counting_selects(&app, tp.tenant_id, empty, Some(root), "empty in").await;
+    let chain_in =
+        move_folder_counting_selects(&app, tp.tenant_id, chain_top, Some(root), "chain100 in")
+            .await;
+    let wide_in =
+        move_folder_counting_selects(&app, tp.tenant_id, wide_top, Some(root), "wide5x3 in").await;
+    assert_eq!(
+        chain_in, empty_in,
+        "深さ 100 の鎖でも、配下の読みは段の数だけ増えない"
+    );
+    assert_eq!(
+        wide_in, empty_in,
+        "幅の広い木でも、配下の読みは段の数だけ増えない"
+    );
+
+    for folder in [empty, chain_top, wide_top]
+        .iter()
+        .chain(&chain)
+        .chain(&wide)
+    {
+        assert_eq!(
+            folder_project_id(&app, *folder).await,
+            Some(tp.project_id),
+            "配下フォルダが取り残されると階層と認可が食い違う"
+        );
+    }
+    for file in chain_files.iter().chain(&wide_files) {
+        assert_eq!(file_project_id(&app, *file).await, Some(tp.project_id));
+    }
+
+    // 戻すと一般へ戻る。戻しも深さに依らない数で、他の木には及ばない
+    let empty_out =
+        move_folder_counting_selects(&app, tp.tenant_id, empty, None, "empty out").await;
+    let chain_out =
+        move_folder_counting_selects(&app, tp.tenant_id, chain_top, None, "chain100 out").await;
+    assert_eq!(chain_out, empty_out);
+    for folder in [empty, chain_top].iter().chain(&chain) {
+        assert_eq!(folder_project_id(&app, *folder).await, None);
+    }
+    for file in &chain_files {
+        assert_eq!(file_project_id(&app, *file).await, None);
+    }
+    assert_eq!(
+        folder_project_id(&app, wide[154]).await,
+        Some(tp.project_id)
+    );
+    assert_eq!(
+        file_project_id(&app, wide_files[1]).await,
+        Some(tp.project_id)
+    );
+}
+
+/// 配下を集める処理は、循環が混ざっても止まり、起点を含めない。配下が空なら空を返す。
+///
+/// 循環は `validate_parent_folder` が作らせないが、万一混ざった時に移動のトランザクションが
+/// 戻らなくなるのを避ける。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn collecting_descendants_stops_on_a_cycle_and_leaves_out_the_start() {
+    let app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+
+    // a → b → c → a の循環と、b の下の枝 d
+    let a = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+    let b = insert_child_folder(&app, tp.tenant_id, a, owner.id).await;
+    let c = insert_child_folder(&app, tp.tenant_id, b, owner.id).await;
+    let d = insert_child_folder(&app, tp.tenant_id, b, owner.id).await;
+    drive_folders::ActiveModel {
+        id: Set(a),
+        parent_id: Set(Some(c)),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("close the cycle");
+
+    // 止まらない時に試験が固まらないための見張り。速さは見ない
+    let found = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        service::drive::descendant_folder_ids(&app.state.db, a),
+    )
+    .await
+    .expect("循環で止まらない")
+    .expect("collect descendants");
+    assert_eq!(sorted(found), sorted(vec![b, c, d]));
+
+    let leaf = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+    let none = service::drive::descendant_folder_ids(&app.state.db, leaf)
+        .await
+        .expect("collect descendants");
+    assert!(none.is_empty(), "{none:?}");
+
+    // 循環を残さない（他の試験が Drive を辿る）
+    drive_folders::ActiveModel {
+        id: Set(a),
+        parent_id: Set(None),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("open the cycle");
+}
+
+/// フォルダを `parent` の下へ移し、応答の状態を返す。循環で戻らない時に固まらないよう見張る（速さは見ない）。
+async fn move_folder_status(
+    app: &TestApp,
+    tenant_id: Uuid,
+    folder: Uuid,
+    parent: Uuid,
+) -> StatusCode {
+    let request = app
+        .client()
+        .patch(format!("{}/{folder}", folders_url(app, tenant_id)))
+        .json(&serde_json::json!({ "parent_id": parent }))
+        .send();
+    tokio::time::timeout(std::time::Duration::from_secs(60), request)
+        .await
+        .expect("移動の要求が戻らない")
+        .expect("move folder")
+        .status()
+}
+
+async fn folder_parent_id(app: &TestApp, folder_id: Uuid) -> Option<Uuid> {
+    drive_folders::Entity::find_by_id(folder_id)
+        .one(&app.state.db)
+        .await
+        .expect("load folder")
+        .expect("folder exists")
+        .parent_id
+}
+
+/// 親の付け替えを直に書く（循環を作る・解く）。
+async fn set_folder_parent(app: &TestApp, folder_id: Uuid, parent: Option<Uuid>) {
+    drive_folders::ActiveModel {
+        id: Set(folder_id),
+        parent_id: Set(parent),
+        ..Default::default()
+    }
+    .update(&app.state.db)
+    .await
+    .expect("set folder parent");
+}
+
+/// 移動先が自身や子孫でないことの検めは、移動先の深さに依らない数の SELECT で済む。
+///
+/// 親の無い移動先・深さ 100 の鎖の底・3 段の木（3 → 9 → 27）の底へ、配下の無いフォルダを
+/// それぞれ移し、SELECT の数が揃うことを見る。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn moving_into_a_deep_parent_checks_its_ancestors_in_a_fixed_number_of_selects() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+
+    let top = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+
+    let mut chain_bottom = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+    for _ in 0..100 {
+        chain_bottom = insert_child_folder(&app, tp.tenant_id, chain_bottom, owner.id).await;
+    }
+
+    let mut level = vec![insert_plain_folder(&app, tp.tenant_id, owner.id).await];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for folder in &level {
+            for _ in 0..3 {
+                next.push(insert_child_folder(&app, tp.tenant_id, *folder, owner.id).await);
+            }
+        }
+        level = next;
+    }
+    assert_eq!(level.len(), 27);
+    let wide_bottom = level[26];
+
+    let movers = [
+        insert_plain_folder(&app, tp.tenant_id, owner.id).await,
+        insert_plain_folder(&app, tp.tenant_id, owner.id).await,
+        insert_plain_folder(&app, tp.tenant_id, owner.id).await,
+    ];
+
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+
+    let into_top =
+        move_folder_counting_selects(&app, tp.tenant_id, movers[0], Some(top), "into top").await;
+    let into_chain = move_folder_counting_selects(
+        &app,
+        tp.tenant_id,
+        movers[1],
+        Some(chain_bottom),
+        "into chain100 bottom",
+    )
+    .await;
+    let into_wide = move_folder_counting_selects(
+        &app,
+        tp.tenant_id,
+        movers[2],
+        Some(wide_bottom),
+        "into wide3x3 bottom",
+    )
+    .await;
+    assert_eq!(
+        into_chain, into_top,
+        "深さ 100 の移動先でも、祖先の読みは段の数だけ増えない"
+    );
+    assert_eq!(
+        into_wide, into_top,
+        "3 段の木の底でも、祖先の読みは段の数だけ増えない"
+    );
+
+    assert_eq!(folder_parent_id(&app, movers[0]).await, Some(top));
+    assert_eq!(folder_parent_id(&app, movers[1]).await, Some(chain_bottom));
+    assert_eq!(folder_parent_id(&app, movers[2]).await, Some(wide_bottom));
+}
+
+/// 自身や子孫（深い子孫も）の下へは移せず、無関係のフォルダの下へは移せる。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn moving_a_folder_into_itself_or_a_descendant_is_rejected() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+
+    let folder = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+    let mut descendants = Vec::new();
+    let mut parent = folder;
+    for _ in 0..100 {
+        parent = insert_child_folder(&app, tp.tenant_id, parent, owner.id).await;
+        descendants.push(parent);
+    }
+    let unrelated = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+
+    assert_eq!(
+        move_folder_status(&app, tp.tenant_id, folder, folder).await,
+        StatusCode::BAD_REQUEST,
+        "自身の下"
+    );
+    assert_eq!(
+        move_folder_status(&app, tp.tenant_id, folder, descendants[0]).await,
+        StatusCode::BAD_REQUEST,
+        "子の下"
+    );
+    assert_eq!(
+        move_folder_status(&app, tp.tenant_id, folder, descendants[99]).await,
+        StatusCode::BAD_REQUEST,
+        "100 段下の子孫の下"
+    );
+    assert_eq!(
+        folder_parent_id(&app, folder).await,
+        None,
+        "断った移動は書かれない"
+    );
+
+    assert_eq!(
+        move_folder_status(&app, tp.tenant_id, folder, unrelated).await,
+        StatusCode::OK,
+        "無関係のフォルダの下"
+    );
+    assert_eq!(folder_parent_id(&app, folder).await, Some(unrelated));
+}
+
+/// 移動先の祖先に、移すフォルダ自身を含む循環（a → b → c → a）が混ざっていても止まり、断る。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn checking_ancestors_stops_on_a_cycle_through_the_moved_folder() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+
+    let a = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+    let b = insert_child_folder(&app, tp.tenant_id, a, owner.id).await;
+    let c = insert_child_folder(&app, tp.tenant_id, b, owner.id).await;
+    set_folder_parent(&app, a, Some(c)).await;
+
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+
+    assert_eq!(
+        move_folder_status(&app, tp.tenant_id, a, b).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        folder_parent_id(&app, a).await,
+        Some(c),
+        "断った移動は書かれない"
+    );
+
+    // 循環を残さない（他の試験が Drive を辿る）
+    set_folder_parent(&app, a, None).await;
+}
+
+/// 移動先の祖先に、移すフォルダを含まない循環（p → q → r → p）が混ざっていても止まり、移せる。
+///
+/// 一段ずつ辿る作りでは、ここで戻らなかった（テナントの Drive のロックを握ったまま）。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn checking_ancestors_stops_on_a_cycle_away_from_the_moved_folder() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+
+    let p = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+    let q = insert_child_folder(&app, tp.tenant_id, p, owner.id).await;
+    let r = insert_child_folder(&app, tp.tenant_id, q, owner.id).await;
+    set_folder_parent(&app, p, Some(r)).await;
+    let folder = insert_plain_folder(&app, tp.tenant_id, owner.id).await;
+
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+
+    assert_eq!(
+        move_folder_status(&app, tp.tenant_id, folder, r).await,
+        StatusCode::OK
+    );
+    assert_eq!(folder_parent_id(&app, folder).await, Some(r));
+
+    // 循環を残さない（他の試験が Drive を辿る）
+    set_folder_parent(&app, p, None).await;
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import type { components } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
@@ -9,10 +9,22 @@ import {
   projectLabelsQueryOptions,
   projectTaskTypesQueryOptions,
 } from '@/lib/api-vue-query';
-import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
 import { Button, Dialog } from '@koyori-app/ui-vue';
+import { runWhenIdle } from '@/lib/run-when-idle';
 
 type CreatedTask = components['schemas']['TaskDetailResponse'];
+// 作成ダイアログはエディター（CodeMirror）を連れてくるので、初回の読み込みに入れず、
+// 表示が落ち着いた後（idle）に先に読んでおく（TASK-625）
+const loadCreateTaskDialog = () => import('@/components/tasks/CreateTaskDialog.vue');
+const CreateTaskDialog = defineAsyncComponent(loadCreateTaskDialog);
+let cancelPrefetch: (() => void) | undefined;
+onMounted(() => {
+  cancelPrefetch = runWhenIdle(() => {
+    // 先読みの失敗は捨てる。「次へ」の時に読み直す
+    loadCreateTaskDialog().catch(() => {});
+  });
+});
+onBeforeUnmount(() => cancelPrefetch?.());
 const props = defineProps<{
   open: boolean;
   tenantId: TenantUuid;
@@ -84,6 +96,22 @@ watch(
   },
   { immediate: true },
 );
+// 先読みが済む前に「次へ」が押されたら、読み終わるまで選ぶ段のダイアログを残す（何も出ない間を作らない）。
+// 読み込みに失敗しても作成の段へ進む（非同期の部品が読み直す。先読みの前と同じ振る舞い）
+let advancing = false;
+async function goNext() {
+  if (advancing) return;
+  advancing = true;
+  try {
+    await loadCreateTaskDialog();
+  } catch {
+    // 上のとおり進む
+  } finally {
+    advancing = false;
+  }
+  // 読む間に閉じられたら進まない（次に開いた時に選ぶ段から始める）
+  if (props.open && project.value) editing.value = true;
+}
 function close() {
   emit('update:open', false);
 }
@@ -125,7 +153,7 @@ function onCreated(task: CreatedTask, options: { keepOpen: boolean }) {
       <Button
         :disabled="!project || !statuses.isSuccess.value || !statuses.data.value?.length"
         :label="statuses.isLoading.value ? '読み込み中…' : '次へ'"
-        @click="editing = true"
+        @click="goNext"
       />
     </template>
   </Dialog>

@@ -207,6 +207,39 @@ describe('ドキュメント詳細の SSR data', () => {
     }
   });
 
+  it('上限を超える本文は最後まで読まずに解放し、title だけを返す', async () => {
+    const backend = stubDeferredFetch();
+    const result = data(context());
+    await backend.settle();
+    // 1 MiB を超える本文（Content-Length なし）を 16 KiB ずつ出す
+    const bytes = new TextEncoder().encode('あ'.repeat(400_000));
+    const state = { read: 0, cancelled: false };
+    let offset = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (offset >= bytes.length) return controller.close();
+        const chunk = bytes.slice(offset, offset + 16 * 1024);
+        offset += chunk.length;
+        state.read += chunk.length;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        state.cancelled = true;
+      },
+    });
+    backend.pending.get('content')!.resolve(new Response(stream));
+    backend.pending.get('tenants')!.resolve(tenants());
+    await backend.settle();
+    backend.pending.get('meta')!.resolve(markdownMeta());
+    await expect(result).resolves.toEqual({
+      descriptionHtml: null,
+      descriptionSource: null,
+      title: 'notes',
+    });
+    expect(state.cancelled).toBe(true);
+    expect(state.read).toBeLessThan(bytes.length);
+  });
+
   it('3 秒の予算を超えたら EMPTY に倒し、本文の取得も止める', async () => {
     vi.useFakeTimers();
     const backend = stubDeferredFetch();

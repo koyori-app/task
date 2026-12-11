@@ -372,10 +372,10 @@ async fn mentions_in_the_summary_do_not_notify() {
     let posted = fx.written("POST").await;
     assert_eq!(posted.len(), 1);
     let note = &posted[0];
-    // mention になりうる 4 つに挟み、email の形と後ろに名前の無い `@` は触らない
+    // 名前の字が続く 5 つ（email も含む）に挟み、後ろに名前の無い `@` は触らない
     assert_eq!(note.matches('@').count(), 6, "{note:?}");
-    assert_eq!(note.matches("@\u{200B}").count(), 4, "{note:?}");
-    assert!(note.contains("a@example.com、"), "{note:?}");
+    assert_eq!(note.matches("@\u{200B}").count(), 5, "{note:?}");
+    assert!(note.contains("a@\u{200B}example.com、"), "{note:?}");
     assert!(note.contains("@ 単独"), "{note:?}");
 }
 
@@ -409,7 +409,7 @@ async fn the_note_writer_escapes_whatever_it_is_given() {
     }
     let expected = format!(
         "{marker}\n\\/approve\n  \\/merge\n\\/v2-next now\n\\/move a/b\n/usr/bin\n\
-             @{z}all と（@{z}group/sub）@{z}user \\@{z}all \\\\@{z}all `@{z}all` a@example.com &#64;{z}all &commat;{z}all",
+             @{z}all と（@{z}group/sub）@{z}user \\@{z}all \\\\@{z}all `@{z}all` a@{z}example.com &#64;{z}all &commat;{z}all",
         z = '\u{200B}'
     );
     assert_eq!(fx.written("POST").await, std::slice::from_ref(&expected));

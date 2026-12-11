@@ -313,6 +313,42 @@ pub async fn list_assignable_users(
 /// 名前を 1 つ引くだけの `?username=` は `read:task` でも通るので、一覧を読むだけの
 /// PAT でも `--assignee` を名前で書ける。候補の列挙には `write:task` が要るため、
 /// 綴りを外したときの候補は読めないことがある。そのときは候補なしで返す。
+/// 複数の担当者名を一度に引き（`?usernames=`）、名前ごとの ID を返す。
+///
+/// 一致した名前は `resolve_user_id` と同じ突き合わせ（大文字小文字を無視した完全一致、
+/// 曖昧なら失敗）で決める。一致しなかった名前は返さない。候補つきの「見つからない」の
+/// 文は `resolve_user_id` が組むので、呼び出し側はその名前だけをそちらで引き直す。
+/// `names` は `ASSIGNABLE_USERNAMES_MAX` 件まで（呼び出し側で分ける）。
+pub async fn lookup_user_ids(
+    api: &ApiClient,
+    project_id: Uuid,
+    names: &[&str],
+) -> Result<Vec<(String, Result<Uuid>)>> {
+    let matched: Vec<AssignableUserResponse> = list_under_project(
+        api,
+        project_id,
+        "assignable-users",
+        &[("usernames", names.join(","))],
+    )
+    .await?;
+    Ok(names
+        .iter()
+        .filter(|name| {
+            matched
+                .iter()
+                .any(|user| user.username.eq_ignore_ascii_case(name))
+        })
+        .map(|name| {
+            let picked = pick_named_id(
+                "Assignable user",
+                name,
+                matched.iter().map(|user| (user.id, user.username.as_str())),
+            );
+            (name.to_string(), picked)
+        })
+        .collect())
+}
+
 pub async fn resolve_user_id(api: &ApiClient, project_id: Uuid, name: &str) -> Result<Uuid> {
     if let Ok(uuid) = Uuid::parse_str(name) {
         return Ok(uuid);

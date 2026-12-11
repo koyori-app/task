@@ -333,3 +333,111 @@ async fn soft_and_hard_are_separate_notifications() {
     kinds.sort();
     assert_eq!(kinds, ["hard", "soft"]);
 }
+
+/// TASK-629: 判定時刻を固定した走査は、タスクの数によらず、担当者・ウォッチャー・送信済みの通知・
+/// 通知設定をそれぞれ 1 本で読み、作成も 1 本の INSERT にまとめる。通知できる利用者はプロジェクトに
+/// つき 1 度だけ読む。もう一度走らせても送り直さない。
+/// 修正前はタスクごと・宛先ごとに読み、1 件ずつ INSERT していた — 赤。
+#[tokio::test]
+async fn sweep_reads_recipients_and_sent_notices_in_batches() {
+    let fx = setup().await;
+    // 他の試験のタスク（今の時刻の前後に期限がある）が窓に入らないよう、判定時刻を先へ固定する
+    let now: DateTime<Utc> = "2100-01-01T00:00:00Z".parse().unwrap();
+    let mut expected = std::collections::BTreeSet::new();
+    for i in 0..30 {
+        let hard = (i % 2 == 0).then(|| now + Duration::hours(20));
+        let t = task(&fx, fx.open, Some(now + Duration::hours(6)), hard).await;
+        // 担当者はウォッチャーも兼ね、オーナーはウォッチャーだけ（宛先は和集合）
+        assign(&fx, t.id, fx.member.id).await;
+        watch(&fx, t.id, fx.member.id).await;
+        watch(&fx, t.id, fx.owner.id).await;
+        for user in [fx.member.id, fx.owner.id] {
+            expected.insert((user, t.id, "soft".to_string()));
+            if hard.is_some() {
+                expected.insert((user, t.id, "hard".to_string()));
+            }
+        }
+    }
+
+    let count = |sql: &[String], needle: &str| sql.iter().filter(|s| s.contains(needle)).count();
+    fx.app.clear_sql_log();
+    let first = job::deadline_soon::send_at(&fx.app.state.db, now)
+        .await
+        .unwrap();
+    let sql = fx.app.sql_since_clear();
+    assert_eq!(first, expected.len() as u64);
+    for needle in [
+        r#"FROM "task_assignees""#,
+        r#"FROM "task_watchers""#,
+        r#"FROM "notification_settings""#,
+        r#"INSERT INTO "notifications""#,
+        r#"FROM "tenants""#,
+    ] {
+        assert_eq!(count(&sql, needle), 1, "{needle}: {sql:#?}");
+    }
+    assert_eq!(
+        sql.iter()
+            .filter(|s| s.starts_with("SELECT") && s.contains(r#"FROM "notifications""#))
+            .count(),
+        1,
+        "{sql:#?}"
+    );
+
+    let mut got = std::collections::BTreeSet::new();
+    for user in [fx.member.id, fx.owner.id] {
+        for n in deadline_notices(&fx, user).await {
+            got.insert((
+                user,
+                n.task_id.unwrap(),
+                n.payload["kind"].as_str().unwrap().to_string(),
+            ));
+        }
+    }
+    assert_eq!(got, expected);
+
+    // 同じ判定時刻でもう一度走らせても送り直さず、読む本数も変わらない
+    fx.app.clear_sql_log();
+    let again = job::deadline_soon::send_at(&fx.app.state.db, now)
+        .await
+        .unwrap();
+    let sql = fx.app.sql_since_clear();
+    assert_eq!(again, 0);
+    assert_eq!(count(&sql, r#"INSERT INTO "notifications""#), 0, "{sql:#?}");
+    assert_eq!(count(&sql, r#"FROM "task_assignees""#), 1, "{sql:#?}");
+}
+
+/// TASK-629: 頁の境界。対象を 2 件ずつの頁で読み、件数が頁の倍数のとき（4 件）とそうでないとき
+/// （5 件）の両方で、全ての対象に一度ずつ届き（取りこぼし 0・重複 0）、再走査では送らない。
+#[tokio::test]
+async fn paged_sweep_notifies_every_target_once_across_page_boundaries() {
+    let fx = setup().await;
+    // 二つの場合を同じ DB で撃つので、判定時刻をずらして窓を分ける（他の試験のタスクも窓に入らない）
+    for (year, targets) in [(2100, 4), (2101, 5)] {
+        let now: DateTime<Utc> = format!("{year}-01-01T00:00:00Z").parse().unwrap();
+        let mut expected = std::collections::BTreeSet::new();
+        for _ in 0..targets {
+            let t = task(&fx, fx.open, Some(now + Duration::hours(6)), None).await;
+            assign(&fx, t.id, fx.member.id).await;
+            expected.insert(t.id);
+        }
+        let sent = job::deadline_soon::send_at_paged(&fx.app.state.db, now, 2)
+            .await
+            .unwrap();
+        assert_eq!(sent, targets, "{targets} 件");
+
+        let notices: Vec<Uuid> = deadline_notices(&fx, fx.member.id)
+            .await
+            .into_iter()
+            .filter(|n| expected.contains(&n.task_id.unwrap()))
+            .map(|n| n.task_id.unwrap())
+            .collect();
+        assert_eq!(notices.len(), expected.len(), "重複なし: {targets} 件");
+        let got: std::collections::BTreeSet<Uuid> = notices.into_iter().collect();
+        assert_eq!(got, expected, "取りこぼしなし: {targets} 件");
+
+        let again = job::deadline_soon::send_at_paged(&fx.app.state.db, now, 2)
+            .await
+            .unwrap();
+        assert_eq!(again, 0, "再走査: {targets} 件");
+    }
+}

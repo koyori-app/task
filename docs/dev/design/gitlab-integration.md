@@ -186,6 +186,7 @@ MR の note も同じ理由（読み手が無い）で取り込まない。
 - 識別子：プロジェクト内番号の `iid`（画面の `#12`）を `github_issue_links` の番号列に入れる。
 - 向き：取り込み（`import_project`）、Webhook の後の取り直し（`refresh_issue`）、タスクから Issue への書き戻し（`edit_issue`）の 3 つ。配信は番号だけを運び、ジョブが Bot で取り直す。
 - 循環の防止：同期した 3 つのハッシュと Issue の `updated_at` で止める（Forgejo と同じ）。
+  GitLab は題の前後の空白を落とし、説明の `\r` と末尾の空白を落として持つので、書き戻しはその形に整えてから送り、ハッシュもその字で控える。
 - 機密 Issue：同期しない。Webhook の登録で `confidential_issues_events` を `false` にし、配信・一括の取り込み・取り直し・書き戻しの直前の 4 つで、今の `confidential` を確かめる。
   取り込んだ Issue が後から機密になったときは、結びを残したまま何も読み書きしない（機密を外せば同期が再開する）。それまでに写した題と本文はタスクに残る。
 - 種別：扱うのは Issue（配信の `object_attributes.type = "Issue"`、API の `issue_type = "issue"`）だけで、Task・Incident などの work item は捨てる。
@@ -202,7 +203,7 @@ GitLab は API で説明を更新するときや note を投稿するときも q
 - 行頭（空白を含む）の `/名前`（`/` と空白以外の並びで、直後が空白か行末。今の GitLab の名前は英字と `_` だけだが、後の版に備えて広く取る）に `\` を 1 つ足す。読み込むときは 1 つ外すので、往復で字は変わらない。`/usr/bin` のような path は当たらない。
 - code block や引用の中かは見分けない。GitLab が実行するのは最上位の段落の行だけだが、Markdown の解し方が食い違うと穴になる。そのため code block の中の該当する行は、GitLab の画面に `\` が見える。
 - 題は 1 行にする（改行と制御文字は空白にする）。
-- note では `@` の通知も無くす。mention になりうる `@`（と `@` を指す実体参照）の直後に U+200B を挟む。直後に名前が続かない `@` と、直前が ASCII の英数字の `@`（email の形）は触らない。判じきれない形は挟む。写した字には見えない 1 文字が混じる。GitLab の mention は `@` の直後に ASCII の名前の字が続くときだけ当たる（v19.1.0-ee の `app/models/user.rb` の `reference_pattern`）。Markdown の `\@` は raw HTML の block の中では解かれないので使わない。Issue の書き戻しの本文は変えない。
+- note では `@` の通知も無くす。mention になりうる `@`（と `@` を指す実体参照）の直後に U+200B を挟む。名前の字が続く `@` には全て挟み、email にも挟まる。触らないのは、直後が無い・空白・ASCII でない字の `@` だけ。GitLab は Markdown と HTML を解いた後の字で mention を照らすので、直前の字からは mention にならないと言い切れない。写した字には見えない 1 文字が混じる。GitLab の mention は `@` の直後に ASCII の名前の字が続くときだけ当たる（v19.1.0-ee の `app/models/user.rb` の `reference_pattern`）。Markdown の `\@` は raw HTML の block の中では解かれないので使わない。Issue の書き戻しの本文は変えない。
 
 ### 書き戻しと mention の通知
 

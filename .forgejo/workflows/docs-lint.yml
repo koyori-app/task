@@ -38,3 +38,6 @@ jobs:
 
       - name: 検査スクリプト自体のテスト
         run: node --test docs/scripts/lint-style.test.mjs
+
+      - name: Mermaid 図の描く順の試験
+        run: node --test docs/scripts/mermaid-schedule.test.mjs

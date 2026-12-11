@@ -1,4 +1,8 @@
+import { renderNearestFirst } from "./mermaid-schedule";
+
 let diagrams: HTMLPreElement[] = [];
+// 描画の世代。テーマ切替とページ遷移で進め、古い世代の描画は残りを描かず結果も入れない
+let generation = 0;
 const captured = new WeakSet<HTMLPreElement>();
 const diagramPadding = 8;
 
@@ -212,7 +216,46 @@ function fitSvgToContents(svg: SVGSVGElement): void {
 	svg.style.maxWidth = `${width}px`;
 }
 
+// 画面からの距離（px）。0 は画面の中
+function distanceToViewport(diagram: HTMLElement): number {
+	const rect = diagram.getBoundingClientRect();
+	if (rect.top > window.innerHeight) return rect.top - window.innerHeight;
+	if (rect.bottom < 0) return -rect.bottom;
+	return 0;
+}
+
+// 遠い図は、ブラウザが手すきになるか、図が画面に近づく（一画面分の手前）まで待ってから描く
+function waitForIdleOrNear(diagram: HTMLElement): Promise<void> {
+	return new Promise((resolve) => {
+		let done = false;
+		let cancelIdle = () => {};
+		const observer = new IntersectionObserver(
+			(entries) => {
+				if (entries.some((e) => e.isIntersecting)) finish();
+			},
+			{ rootMargin: "100% 0px" },
+		);
+		function finish() {
+			if (done) return;
+			done = true;
+			observer.disconnect();
+			cancelIdle();
+			resolve();
+		}
+		observer.observe(diagram);
+		if (typeof window.requestIdleCallback === "function") {
+			const id = window.requestIdleCallback(finish, { timeout: 2000 });
+			cancelIdle = () => window.cancelIdleCallback(id);
+		} else {
+			const id = window.setTimeout(finish, 200);
+			cancelIdle = () => window.clearTimeout(id);
+		}
+	});
+}
+
 async function render() {
+	const gen = ++generation;
+	const isStale = () => gen !== generation;
 	diagrams.forEach(captureDiagramSource);
 
 	let mermaid: typeof import("mermaid").default;
@@ -221,11 +264,13 @@ async function render() {
 		// on the pages that actually contain diagrams.
 		({ default: mermaid } = await import("mermaid"));
 	} catch (e) {
+		if (isStale()) return;
 		diagrams.forEach(showRenderError);
 		console.error("Mermaid load failed:", e);
 		return;
 	}
 
+	if (isStale()) return;
 	const isLight =
 		document.documentElement.getAttribute("data-mode") !== "dark";
 	const fontFamily = getFontFamily();
@@ -293,24 +338,39 @@ async function render() {
 		return;
 	}
 
-	for (const diagram of diagrams) {
-		try {
-			const def = diagram.getAttribute("data-diagram") as string;
-
-			const { svg } = await mermaid.render(uniqueMermaidId(), def);
-			diagram.innerHTML = svg;
-			diagram.removeAttribute("data-error");
-
-			wrapDiagram(diagram);
-			const svgElement = diagram.querySelector("svg");
-			if (svgElement) fitSvgToContents(svgElement);
-			diagram.setAttribute("data-processed", "true");
-		} catch (e) {
+	// 画面に近い図から描く。描き終えた結果は、世代が替わっていなければ入れる
+	await renderNearestFirst<HTMLPreElement>({
+		items: diagrams,
+		distance: distanceToViewport,
+		nearWithin: window.innerHeight,
+		waitBeforeFar: waitForIdleOrNear,
+		isStale,
+		// DOM へ入れる途中（wrapDiagram・fitSvgToContents など）で投げても、その図をエラー表示にして次の図へ進む
+		fail: (diagram, e) => {
 			showRenderError(diagram);
 			console.error("Mermaid render failed:", e);
-		}
-	}
+		},
+		render: async (diagram) => {
+			try {
+				const def = diagram.getAttribute("data-diagram") as string;
+				const { svg } = await mermaid.render(uniqueMermaidId(), def);
+				return () => {
+					diagram.innerHTML = svg;
+					diagram.removeAttribute("data-error");
 
+					wrapDiagram(diagram);
+					const svgElement = diagram.querySelector("svg");
+					if (svgElement) fitSvgToContents(svgElement);
+					diagram.setAttribute("data-processed", "true");
+				};
+			} catch (e) {
+				return () => {
+					showRenderError(diagram);
+					console.error("Mermaid render failed:", e);
+				};
+			}
+		},
+	});
 }
 
 const obs = new MutationObserver(() => {
@@ -328,6 +388,8 @@ function setup() {
 	);
 	// Body was swapped by the router — any previous dialog is gone.
 	dialog = null;
+	// 前のページの描画は要らない（図の無いページへ移った時も止める）
+	generation++;
 	if (diagrams.length > 0) render();
 }
 

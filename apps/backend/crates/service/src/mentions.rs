@@ -273,6 +273,38 @@ pub async fn resolve_in_bodies<'a, C: ConnectionTrait>(
     resolve(db, project_id, &ids).await
 }
 
+/// 本文ごとに、その本文に出る印だけの `MentionMap` を返す（入力と同じ並び）。
+///
+/// 全本文の印を 1 組にまとめて `resolve` へ渡し（問い合わせは本文の数によらず一定）、
+/// 結果を本文ごとの印の id で切り分ける。`resolve` は id ごとに独立に決まるので、
+/// 1 本ずつ引いた時と同じ `MentionMap` になる。
+pub async fn resolve_per_body<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    bodies: &[Option<&str>],
+) -> Result<Vec<MentionMap>, AppError> {
+    let ids_per_body: Vec<Vec<Uuid>> = bodies
+        .iter()
+        .map(|body| body.map(payload::mentions::extract_ids).unwrap_or_default())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut all_ids = Vec::new();
+    for id in ids_per_body.iter().flatten() {
+        if seen.insert(*id) {
+            all_ids.push(*id);
+        }
+    }
+    let resolved = resolve(db, project_id, &all_ids).await?;
+    Ok(ids_per_body
+        .into_iter()
+        .map(|ids| {
+            ids.into_iter()
+                .filter_map(|id| resolved.get(&id).map(|user| (id, user.clone())))
+                .collect()
+        })
+        .collect())
+}
+
 /// 本文を利用者の画面の外（webhook・CLI）へ出せる形（印を `@今の名` に戻した文）にする。
 pub async fn plain_body<C: ConnectionTrait>(
     db: &C,

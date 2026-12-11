@@ -7,6 +7,7 @@ import { API_BASE } from '#/api-base';
 import type { components } from '@/generated/api';
 import { renderDescription } from '@/lib/markup-renderer';
 import { documentTitle, isDocumentFile } from '@/lib/documents/name';
+import { readTextWithin } from '@/lib/read-text-within';
 
 type TenantResponse = components['schemas']['TenantResponse'];
 type DriveFile = components['schemas']['DriveFileResponse'];
@@ -77,8 +78,11 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
     const title = documentTitle(meta.name);
     contentConsumed = true;
     const contentResponse = await content;
-    const body = contentResponse ? await contentResponse.text() : '';
-    if (!body || body.length > MAX_DESCRIPTION_LENGTH) return { ...EMPTY, title };
+    // 上限を超えた本文は描画に使わないので、超えた時点で読むのをやめて解放する（null）
+    const body = contentResponse
+      ? await readTextWithin(contentResponse, MAX_DESCRIPTION_LENGTH)
+      : '';
+    if (!body) return { ...EMPTY, title };
 
     return {
       descriptionHtml: await renderDescription(body, {
