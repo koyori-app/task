@@ -1165,7 +1165,14 @@ impl TestApp {
         .expect("session store");
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (router, _) = routes::create_routes().split_for_parts();
+        // ルーターの組み立てはスタックを 1MB 近く使う。大きな試験関数（フレームが数百 KB）の中から
+        // 呼ぶと、試験スレッドの 2MB を使い切るので、専用のスレッドで組み立てる
+        let (router, _) = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| routes::create_routes().split_for_parts())
+            .expect("spawn router builder")
+            .join()
+            .expect("build router");
         let router = router
             .with_state(state.clone())
             .layer(Extension(state.redis_client.clone()))

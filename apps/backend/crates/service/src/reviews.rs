@@ -1683,11 +1683,11 @@ async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
     let pr_numbers: HashSet<_> = by_pr.keys().map(|(_, number)| *number).collect();
     let pull_requests = forge_pull_requests::Entity::find()
         .filter(Expr::cust_with_values(
-            "project_id = ANY($1)",
+            "forge_pull_requests.project_id = ANY($1)",
             [project_ids.into_iter().collect::<Vec<_>>()],
         ))
         .filter(Expr::cust_with_values(
-            "number = ANY($1)",
+            "forge_pull_requests.number = ANY($1)",
             [pr_numbers.into_iter().collect::<Vec<_>>()],
         ))
         .find_also_related(forge_repositories::Entity)
