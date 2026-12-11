@@ -690,10 +690,7 @@ pub async fn mark_author_notified<C: ConnectionTrait>(
         return Ok(());
     }
     reviews::Entity::update_many()
-        .col_expr(
-            reviews::Column::AuthorNotifiedAt,
-            Expr::current_timestamp().into(),
-        )
+        .col_expr(reviews::Column::AuthorNotifiedAt, Expr::current_timestamp())
         .filter(reviews::Column::Id.is_in(review_ids.iter().copied()))
         .exec(db)
         .await?;
