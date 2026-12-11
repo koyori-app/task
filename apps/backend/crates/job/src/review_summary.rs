@@ -823,6 +823,11 @@ async fn update_summary(
     // 表示用の PR メタは取れたときだけ更新する。取れなくても要約は出す
     // （PR 番号だけで用は足りるので、ここで止めると本題を落とす）。
     // 同じ応答に現在の head が入っているので、鮮度の照合にも使う（仕様 §7）
+    // ホストから読む間に webhook が PR 行を新しくしたら、メタを書かない（古い題・head で上書きしない）
+    let seen_updated_at =
+        service::reviews::find_pull_request(&state.db, job.project_id, repo, job.pr_number)
+            .await?
+            .map(|pull_request| pull_request.updated_at);
     let (current_head_sha, pr_is_open, pr_author_id) =
         match forge.fetch_pull_request(state, job.pr_number).await {
             Ok(meta) => {
@@ -837,6 +842,8 @@ async fn update_summary(
                     service::reviews::record_pull_request_meta(
                         &txn,
                         pull_request.id,
+                        // 読む前に行が無かった（その間に起票された）なら、今の行を基準にする
+                        seen_updated_at.unwrap_or(pull_request.updated_at),
                         &meta.title,
                         meta.author_login.as_deref(),
                         meta.head_sha.as_deref(),

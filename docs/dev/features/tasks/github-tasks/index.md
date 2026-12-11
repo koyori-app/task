@@ -127,7 +127,8 @@ PR タイトル・PR 本文・コミットメッセージ・ブランチ名か�
 - 連携の無いプロジェクトのラウンドにも行を作る。`host`・`host_url`・`owner`・`name` が空文字列のリポジトリの行（`forge_repositories`）に属す PR 行で、タスクとのリンクを持たず、レビューの応答にも PR 行として出さない
 - ラウンドは `reviews.pull_request_id`（NOT NULL、`ON DELETE NO ACTION`）で PR 行を指す。採番の UNIQUE は `uq_reviews_round (pull_request_id, round)` である。ラウンドの在る PR 行は、プロジェクトの削除のとき以外は消せない
 - 起票で作る行の `html_url` は空文字列で、webhook が届くと入る
-- PR の題・作者・head は PR 行だけが持つ。webhook を受けていない PR 行には、要約ジョブがホストの PR 取得 API で読んだ `title`・`author_handle`・`head_sha` を書く。`state`・`html_url`・`host_updated_at` には触れない
+- PR の題・作者・head は PR 行だけが持つ。webhook のほかに、要約ジョブもホストの PR 取得 API で読んだ `title`・`author_handle`・`head_sha` を書く。ホストから読む間に PR 行が変わっていたら（webhook が先に新しい値を書いた）書かない。`state`・`html_url`・`host_updated_at` には触れない
+- ラウンドの起票と引き継ぎは、PR 行が在れば INSERT を試さずその行を使う。在る行への INSERT は、その行を更新中の要約ジョブの確定を待ち、プロジェクト行のロックと循環するためである
 - PR の作者へ起票を知らせる判定が済んだかは `reviews.author_notified_at` に持つ。作者が webhook で先に分かっても、要約ジョブで後から分かっても、ラウンド 1 本につき 1 回だけ知らせる
 - 既存のラウンドは `m20261210150000_reviews_pull_request_fk` が PR 行へ結ぶ。ラウンドに保存していた題・作者は PR 行が空のときだけ写し（`round` が最も新しい非 NULL）、head は PR 行に head が無いか、PR 行の更新より後に確かめたものだけを写す
 - `review summary` の head 一致検査はラウンドの `head_sha` を見る。`forge_pull_requests.head_sha` は表示用の補助であり、ゲートの根拠にしない
