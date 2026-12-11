@@ -252,12 +252,14 @@ async fn overdue_uses_soft_deadline_like_home() {
         &tp,
         todo,
         "soft wins",
-        Some(future),
         Some(past),
+        Some(future),
     )
     .await;
-    let got = titles(&app, &tp, "filter=overdue").await;
-    assert_eq!(got, vec!["soft only".to_string()]);
+    let mut got = titles(&app, &tp, "filter=overdue").await;
+    got.sort();
+    // 締切（hard）が先でも、仮締め（soft）が過ぎていれば期限切れ
+    assert_eq!(got, vec!["soft only".to_string(), "soft wins".to_string()]);
 }
 
 #[tokio::test]

@@ -20,7 +20,9 @@ impl MigrationTrait for Migration {
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
             .get_connection()
-            .execute_unprepared("ALTER TABLE oauth_connections DROP COLUMN IF EXISTS provider_login")
+            .execute_unprepared(
+                "ALTER TABLE oauth_connections DROP COLUMN IF EXISTS provider_login",
+            )
             .await?;
         Ok(())
     }

@@ -25,7 +25,9 @@ impl MigrationTrait for Migration {
             .await?;
         manager
             .get_connection()
-            .execute_unprepared("CREATE INDEX idx_notifications_project ON notifications(project_id)")
+            .execute_unprepared(
+                "CREATE INDEX idx_notifications_project ON notifications(project_id)",
+            )
             .await?;
         Ok(())
     }

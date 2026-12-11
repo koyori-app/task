@@ -225,8 +225,8 @@ async fn skips_tasks_outside_the_target() {
     for t in [&done, &archived, &deleted, &far, &past] {
         assign(&fx, t.id, fx.member.id).await;
     }
-    // 対照: 同じ担当者でも対象のタスクには届く。24 時間より先の仮締めの分は送らない
-    let target = task(&fx, fx.open, Some(now + Duration::hours(48)), soon).await;
+    // 対照: 同じ担当者でも対象のタスクには届く。過ぎた仮締めの分は送らない
+    let target = task(&fx, fx.open, Some(now - Duration::hours(1)), soon).await;
     assign(&fx, target.id, fx.member.id).await;
 
     send(&fx).await;
