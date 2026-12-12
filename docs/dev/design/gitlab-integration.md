@@ -170,6 +170,7 @@ Free プランの間は、GitLab の画面にレビュアー状態が表示さ�
 - 名義は Bot である。本人の名義は、書き込める本人の token が要るので見送る（TASK-752）。
 - Free では、変更要求の付いた MR を merge できた。画面に reviewer の状態が出るだけで、merge は止めない。
 - `reviewer_state` は GitLab v19.1.0-ee の `lib/api/draft_notes.rb` の `bulk_publish` に宣言が無く（`id` と `merge_request_iid` だけ）、19.1 では無視される。v19.6.0-ee の同じ file には `values: requested_changes reviewed` の宣言がある。無視される版では、撃っても記録が残らず、撃った後の読み直しで「付かなかった」と warn に残る。実機の 19.6.2 では効いた。`requested_changes` は MR を承認する権限（`approve_merge_request`）が要り、無ければ `reviewed` に落ちる（`update_reviewer_state_service.rb`、v19.6.0-ee）。その場合は変更要求が付かず、`reviewed` の記録が MR に残る。ジョブは失敗にならず、実機では Developer の Bot で効いた
+- Bot に MR を承認する権限が無いと、変更の要求は付かず、一度だけ試して諦める。撃っても Bot の状態が `requested_changes` にならなかった（外す時は `requested_changes` のまま）MR の head は、Redis に覚えて（TTL は 7 日）、同じ MR の同じ head では二度と撃たない。head が進めば、また一度だけ試す。覚えが消えても、次の要約で一度試し直すだけである（MR に記録が 1 件増える）。覚えを読めない時は撃たない。付けるのと外すのは別の覚えである。落ちた事は覚えた時に一度だけ warn に残す
 
 なお、GraphQL については公式リファレンスの入口ページしか取得できず、変更要求に相当する mutation の有無は未確認である。
 必要な操作は REST API で足りるため、GraphQL は使わない。

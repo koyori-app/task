@@ -779,3 +779,215 @@ async fn nothing_is_published_when_the_reviewers_cannot_be_read() {
         }
     }
 }
+
+const NEXT_HEAD: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+impl Fx {
+    async fn submit_round_at(&self, head: &str, severity: &str) {
+        let res = self
+            .app
+            .post_json_with_session(
+                &format!(
+                    "/v1/tenants/{}/projects/{}/reviews",
+                    self.tp.tenant_id, self.tp.project_id
+                ),
+                json!({
+                    "pr_number": MR,
+                    "head_sha": head,
+                    "summary": "総評",
+                    "findings": [{ "severity": severity, "title": "題", "body": "本文" }],
+                }),
+            )
+            .await;
+        assert_eq!(res.status(), axum::http::StatusCode::CREATED);
+    }
+
+    async fn mount_for(&self, head: &str, reviewers: Value) {
+        self.mount_user().await;
+        self.mount_mr_as("opened", head).await;
+        self.mount_notes(json!([])).await;
+        self.mount_reviewers(reviewers).await;
+        self.mount_publish().await;
+    }
+}
+
+/// Bot に承認の権限が無く、GitLab が 204 を返しても Bot の状態が変わらない時は、同じ head では
+/// 二度と撃たない。head が進めば、また 1 度だけ試す。
+#[tokio::test]
+async fn a_request_that_does_not_stick_is_given_up_for_that_head_only() {
+    let fx = setup().await;
+    fx.mount_for(HEAD, json!([reviewer(BOT_ID, "reviewed")]))
+        .await;
+    fx.submit_round_at(HEAD, "high").await;
+    for _ in 0..3 {
+        fx.run().await.expect("job");
+    }
+    assert_eq!(fx.publishes().await.len(), 1, "同じ head では 1 度だけ");
+
+    fx.gitlab.reset().await;
+    fx.mount_for(NEXT_HEAD, json!([reviewer(BOT_ID, "reviewed")]))
+        .await;
+    fx.submit_round_at(NEXT_HEAD, "high").await;
+    for _ in 0..3 {
+        fx.run().await.expect("job on the next head");
+    }
+    assert_eq!(
+        fx.publishes().await.len(),
+        1,
+        "head が進めば、また 1 度だけ"
+    );
+    fx.assert_only_state_changes().await;
+}
+
+/// 外す側も同じ。外れなかった head では撃ち直さず、head が進めば 1 度だけ試す。
+#[tokio::test]
+async fn a_clear_that_does_not_stick_is_given_up_for_that_head_only() {
+    let fx = setup().await;
+    fx.mount_for(HEAD, json!([reviewer(BOT_ID, REQUESTED)]))
+        .await;
+    fx.submit_round_at(HEAD, "low").await;
+    for _ in 0..3 {
+        fx.run().await.expect("job");
+    }
+    assert_eq!(
+        fx.publishes().await,
+        vec![json!({ "reviewer_state": "reviewed" })]
+    );
+
+    fx.gitlab.reset().await;
+    fx.mount_for(NEXT_HEAD, json!([reviewer(BOT_ID, REQUESTED)]))
+        .await;
+    fx.submit_round_at(NEXT_HEAD, "low").await;
+    for _ in 0..3 {
+        fx.run().await.expect("job on the next head");
+    }
+    assert_eq!(fx.publishes().await.len(), 1);
+    fx.assert_only_state_changes().await;
+}
+
+/// 付いた（Bot が変更の要求になった）時は何も覚えず、外れた後に付け直せる。
+#[tokio::test]
+async fn a_request_that_sticks_is_not_remembered() {
+    use service::gitlab::review_summary::{GiveUpKind, ReviewAttempt, has_given_up};
+    let fx = setup().await;
+    fx.mount_for(HEAD, json!([reviewer(BOT_ID, REQUESTED)]))
+        .await;
+    fx.submit_round_at(HEAD, "high").await;
+    fx.run().await.expect("job");
+    let repo = format!("gitlab:{}:{OWNER}/app", fx.gitlab.url);
+    let attempt = ReviewAttempt {
+        project_id: fx.tp.project_id,
+        repo: &repo,
+        pr_number: MR,
+        head_sha: HEAD,
+    };
+    for kind in [GiveUpKind::Request, GiveUpKind::Clear] {
+        assert!(
+            !has_given_up(&fx.app.state.redis_client, kind, &attempt)
+                .await
+                .expect("read"),
+            "{kind:?}"
+        );
+    }
+}
+
+/// 覚えの鍵は、project・リポジトリ・MR の番号・head・付けるか外すかで分かれ、衝突しない。
+#[tokio::test]
+async fn the_memory_is_scoped_by_project_repo_mr_head_and_kind() {
+    use service::gitlab::review_summary::{GiveUpKind, ReviewAttempt, give_up, has_given_up};
+    let fx = setup().await;
+    let redis = &fx.app.state.redis_client;
+    let project = Uuid::new_v4();
+    let repo = format!("gitlab:https://gitlab.example.org:group/{}", Uuid::new_v4());
+    let base = || ReviewAttempt {
+        project_id: project,
+        repo: &repo,
+        pr_number: 12,
+        head_sha: "aaaa",
+    };
+    give_up(redis, GiveUpKind::Request, &base())
+        .await
+        .expect("write");
+    assert!(
+        has_given_up(redis, GiveUpKind::Request, &base())
+            .await
+            .expect("read")
+    );
+
+    let other_repo = format!("{repo}-other");
+    let others = [
+        (GiveUpKind::Clear, base()),
+        (
+            GiveUpKind::Request,
+            ReviewAttempt {
+                project_id: Uuid::new_v4(),
+                ..base()
+            },
+        ),
+        (
+            GiveUpKind::Request,
+            ReviewAttempt {
+                repo: &other_repo,
+                ..base()
+            },
+        ),
+        (
+            GiveUpKind::Request,
+            ReviewAttempt {
+                pr_number: 13,
+                ..base()
+            },
+        ),
+        (
+            GiveUpKind::Request,
+            ReviewAttempt {
+                head_sha: "bbbb",
+                ..base()
+            },
+        ),
+    ];
+    for (kind, attempt) in &others {
+        assert!(
+            !has_given_up(redis, *kind, attempt).await.expect("read"),
+            "{kind:?} {} {} {}",
+            attempt.repo,
+            attempt.pr_number,
+            attempt.head_sha
+        );
+    }
+}
+
+/// 覚えを読めない時は、付ける側も外す側も撃たない（撃たぬ側に倒す）。GitLab へは一度も問わない。
+#[tokio::test]
+async fn nothing_is_sent_when_the_memory_cannot_be_read() {
+    use service::gitlab::review_summary::{
+        BotReview, BotReviewResult, ReviewAttempt, ReviewTarget, apply_bot_review,
+    };
+    let fx = setup().await;
+    fx.mount_for(HEAD, json!([reviewer(BOT_ID, REQUESTED)]))
+        .await;
+    let client = service::gitlab::client::bot_client(
+        fx.app.state.settings.gitlab.as_ref().expect("gitlab"),
+        &fx.gitlab.url,
+    )
+    .expect("bot client");
+    let broken = common::cache::redis::RedisConnection::new("redis://127.0.0.1:1");
+    let attempt = ReviewAttempt {
+        project_id: fx.tp.project_id,
+        repo: "gitlab:x",
+        pr_number: MR,
+        head_sha: HEAD,
+    };
+    let target = ReviewTarget {
+        repo_id: REPO_ID,
+        number: MR,
+        bot_user_id: BOT_ID,
+    };
+    for decision in [BotReview::RequestChanges, BotReview::ClearRequest] {
+        let result = apply_bot_review(&client, &broken, &attempt, &target, decision)
+            .await
+            .expect("no gitlab error");
+        assert_eq!(result, BotReviewResult::MemoryUnavailable, "{decision:?}");
+    }
+    assert!(fx.calls().await.is_empty(), "GitLab には問わない");
+}

@@ -989,17 +989,21 @@ async fn update_summary(
             snapshot.blocking,
             snapshot.head_is_fresh(),
         );
-        apply_bot_review(
-            job,
-            bot,
-            &service::gitlab::review_summary::ReviewTarget {
-                repo_id: integration.repo_id,
-                number: job.pr_number,
-                bot_user_id: *bot_user_id,
-            },
-            decision,
-        )
-        .await?;
+        if let Some(head_sha) = snapshot.latest_head_sha.as_deref() {
+            apply_bot_review(
+                job,
+                state,
+                bot,
+                &service::gitlab::review_summary::ReviewTarget {
+                    repo_id: integration.repo_id,
+                    number: job.pr_number,
+                    bot_user_id: *bot_user_id,
+                },
+                head_sha,
+                decision,
+            )
+            .await?;
+        }
         return Ok(());
     }
 
@@ -1079,32 +1083,49 @@ async fn update_summary(
 /// GitLab の Bot の review の状態を、要約の結果に合わせる。失敗はベストエフォートで、
 /// 撃ち直せば直りうる失敗（`429`・`5xx`・通信）だけジョブの再試行に任せる。
 /// 要約の note は先に更新済みで、再実行しても同じ note の編集になる。
+///
+/// 撃って GitLab が状態を変えなかった MR の head は覚え、同じ head では二度と撃たない
+/// （[`service::gitlab::review_summary::apply_bot_review`]）。落ちた事は覚えた時の 1 度だけ warn に残す。
 async fn apply_bot_review(
     job: &ReviewSummaryJob,
+    state: &JobState,
     bot: &service::gitlab::client::GitlabClient,
     target: &service::gitlab::review_summary::ReviewTarget,
+    head_sha: &str,
     decision: service::gitlab::review_summary::BotReview,
 ) -> Result<(), BoxDynError> {
-    use service::gitlab::review_summary::{self as gitlab_review, BotReview, ReviewStateOutcome};
-    let outcome = match decision {
-        BotReview::Leave => return Ok(()),
-        BotReview::RequestChanges => gitlab_review::request_changes(bot, target).await,
-        BotReview::ClearRequest => gitlab_review::clear_request(bot, target).await,
+    use service::gitlab::review_summary::{
+        self as gitlab_review, BotReviewResult, ReviewAttempt, ReviewStateOutcome,
     };
-    match outcome {
-        Ok(ReviewStateOutcome::Requested) => {
+    let repo_key = job.repo_key();
+    let attempt = ReviewAttempt {
+        project_id: job.project_id,
+        repo: &repo_key,
+        pr_number: job.pr_number,
+        head_sha,
+    };
+    let result =
+        gitlab_review::apply_bot_review(bot, &state.redis_client, &attempt, target, decision).await;
+    match result {
+        Ok(BotReviewResult::NoAction | BotReviewResult::GaveUpEarlier) => {}
+        Ok(BotReviewResult::MemoryUnavailable) => {
+            tracing::warn!(project_id = %job.project_id, pr = job.pr_number, ?decision, "could not read what was tried before; leaving the bot's review state alone");
+        }
+        Ok(BotReviewResult::Done(ReviewStateOutcome::Requested)) => {
             tracing::info!(project_id = %job.project_id, pr = job.pr_number, "gitlab change request set by the bot");
         }
-        Ok(ReviewStateOutcome::Cleared) => {
+        Ok(BotReviewResult::Done(ReviewStateOutcome::Cleared)) => {
             tracing::info!(project_id = %job.project_id, pr = job.pr_number, "gitlab change request cleared by the bot");
         }
-        Ok(ReviewStateOutcome::NotRecorded) => {
-            tracing::warn!(project_id = %job.project_id, pr = job.pr_number, ?decision, "gitlab did not change the bot's review state (old version, reviewer slot taken, or no permission)");
+        Ok(BotReviewResult::Done(ReviewStateOutcome::NotRecorded)) => {
+            tracing::warn!(project_id = %job.project_id, pr = job.pr_number, ?decision, head_sha, "gitlab did not change the bot's review state (old version, reviewer slot taken, or no permission to request changes); not trying again for this head");
         }
-        Ok(ReviewStateOutcome::HumanReviewer) => {
+        Ok(BotReviewResult::Done(ReviewStateOutcome::HumanReviewer)) => {
             tracing::info!(project_id = %job.project_id, pr = job.pr_number, "a human reviewer is assigned; leaving the review state to them");
         }
-        Ok(ReviewStateOutcome::AlreadyRequested | ReviewStateOutcome::NothingToClear) => {}
+        Ok(BotReviewResult::Done(
+            ReviewStateOutcome::AlreadyRequested | ReviewStateOutcome::NothingToClear,
+        )) => {}
         Err(e) if service::gitlab::review_summary::is_transient(&e) => {
             tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, "gitlab review state change failed temporarily");
             return Err(e.into());

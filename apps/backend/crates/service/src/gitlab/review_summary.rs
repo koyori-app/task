@@ -7,7 +7,9 @@
 //! 本人の名義では出さない（TASK-752 で見送り）。Bot には本文の無い下書き 0 件の
 //! `bulk_publish` で状態だけを付ける。
 
+use common::cache::redis::RedisConnection;
 use forge_gitlab::{GitlabClient, GitlabError, Note, ProjectRef, ReviewerState};
+use uuid::Uuid;
 
 use super::quick_actions::escape_note;
 
@@ -224,6 +226,140 @@ pub async fn clear_request(
     } else {
         ReviewStateOutcome::Cleared
     })
+}
+
+/// 撃ったのに GitLab が Bot の状態を変えなかった MR の head を覚えておく期間。
+///
+/// 切れても、次の要約で 1 度だけ撃ち直すだけで済む（記録が 1 件増える）。
+pub const GAVE_UP_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+const KEY_GAVE_UP: &str = "gitlab:review_summary:gave_up:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GiveUpKind {
+    /// 変更の要求を付けに行った
+    Request,
+    /// 変更の要求を外しに行った
+    Clear,
+}
+
+impl GiveUpKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Clear => "clear",
+        }
+    }
+}
+
+/// 覚える単位。MR と、その時の head。head が進めば別の単位で、また 1 度だけ試す。
+pub struct ReviewAttempt<'a> {
+    pub project_id: Uuid,
+    /// 連携先のリポジトリの鍵（ホストを含む。要約のジョブの印と同じもの）
+    pub repo: &'a str,
+    pub pr_number: i32,
+    pub head_sha: &'a str,
+}
+
+fn gave_up_key(kind: GiveUpKind, attempt: &ReviewAttempt<'_>) -> String {
+    format!(
+        "{KEY_GAVE_UP}{}:{}:{}:{}:{}",
+        kind.as_str(),
+        attempt.project_id,
+        attempt.repo,
+        attempt.pr_number,
+        attempt.head_sha
+    )
+}
+
+/// この MR のこの head では、既に撃って付かなかった（諦めた）か。
+pub async fn has_given_up(
+    redis: &RedisConnection,
+    kind: GiveUpKind,
+    attempt: &ReviewAttempt<'_>,
+) -> Result<bool, anyhow::Error> {
+    let mut conn = redis
+        .conn
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
+    let found: i64 = redis::cmd("EXISTS")
+        .arg(gave_up_key(kind, attempt))
+        .query_async(&mut conn)
+        .await
+        .map_err(|e| anyhow::anyhow!("redis EXISTS gitlab review state gave up: {e}"))?;
+    Ok(found > 0)
+}
+
+/// この MR のこの head では諦めた、と覚える（[`GAVE_UP_TTL_SECS`] の間）。
+pub async fn give_up(
+    redis: &RedisConnection,
+    kind: GiveUpKind,
+    attempt: &ReviewAttempt<'_>,
+) -> Result<(), anyhow::Error> {
+    let mut conn = redis
+        .conn
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
+    redis::cmd("SET")
+        .arg(gave_up_key(kind, attempt))
+        .arg("1")
+        .arg("EX")
+        .arg(GAVE_UP_TTL_SECS)
+        .query_async::<()>(&mut conn)
+        .await
+        .map_err(|e| anyhow::anyhow!("redis SET gitlab review state gave up: {e}"))?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotReviewResult {
+    /// 何もしなかった
+    NoAction,
+    /// 前に撃って付かなかった head なので、撃たなかった
+    GaveUpEarlier,
+    /// 覚えを読めなかったので、撃たなかった（撃たぬ側に倒す）
+    MemoryUnavailable,
+    Done(ReviewStateOutcome),
+}
+
+/// 決めた通りに Bot の review の状態を変える。同じ MR の同じ head では、撃って付かなかったら
+/// 二度と撃たない。
+///
+/// GitLab は、Bot に MR を承認する権限が無いと `requested_changes` を `reviewed` に落とし
+/// （GitLab v19.6.0-ee の `update_reviewer_state_service.rb`）、撃つたびに MR へ記録を積む。
+/// 付かないままでは次の要約のたびに撃ち直してしまうので、付かなかった head を Redis に覚える。
+/// 覚えを読めない時は撃たない。
+pub async fn apply_bot_review(
+    client: &GitlabClient,
+    redis: &RedisConnection,
+    attempt: &ReviewAttempt<'_>,
+    target: &ReviewTarget,
+    decision: BotReview,
+) -> Result<BotReviewResult, GitlabError> {
+    let kind = match decision {
+        BotReview::Leave => return Ok(BotReviewResult::NoAction),
+        BotReview::RequestChanges => GiveUpKind::Request,
+        BotReview::ClearRequest => GiveUpKind::Clear,
+    };
+    match has_given_up(redis, kind, attempt).await {
+        Ok(true) => return Ok(BotReviewResult::GaveUpEarlier),
+        Ok(false) => {}
+        Err(_) => return Ok(BotReviewResult::MemoryUnavailable),
+    }
+    let outcome = match kind {
+        GiveUpKind::Request => request_changes(client, target).await?,
+        GiveUpKind::Clear => clear_request(client, target).await?,
+    };
+    if outcome == ReviewStateOutcome::NotRecorded && give_up(redis, kind, attempt).await.is_err() {
+        tracing::warn!(
+            project_id = %attempt.project_id,
+            pr = attempt.pr_number,
+            "could not remember that gitlab did not change the bot's review state"
+        );
+    }
+    Ok(BotReviewResult::Done(outcome))
 }
 
 /// 撃ち直せば直りうる失敗（`429`・`5xx`・通信）。
