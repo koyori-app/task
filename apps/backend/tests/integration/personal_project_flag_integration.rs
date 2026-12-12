@@ -85,11 +85,9 @@ async fn personal_project_opens_only_to_its_owner() {
 
     // 同じテナントの別のメンバーは他人の Inbox に入れない（継承は真のまま）
     login(&mut app, &carol).await;
-    assert!(
-        !app.get_with_session(&inbox_path)
-            .await
-            .status()
-            .is_success(),
+    assert_eq!(
+        app.get_with_session(&inbox_path).await.status(),
+        StatusCode::FORBIDDEN,
         "他人の Inbox は継承で開かない"
     );
 }
