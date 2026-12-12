@@ -1288,3 +1288,49 @@ async fn the_removed_flag_names_are_ignored() {
         StatusCategory::Todo
     );
 }
+
+// 一覧は既定の参照とステータスを同じ時点で読む。2 文で読むと、既定の完了の付け替えの COMMIT を
+// またいだ一覧に「完了でない行が既定の完了」の組が出る（窓は 2 文の間だけなので、書き込みを繰り返して当てる）
+#[tokio::test]
+async fn listing_reads_the_default_pointers_and_the_statuses_at_one_point_in_time() {
+    let (app, tp, _old_done, toggled, _old_task, _next_task) = setup().await;
+    let url = format!(
+        "{}/v1/tenants/{}/projects/{}/statuses",
+        app.base_url(),
+        tp.tenant_id,
+        tp.project_id
+    );
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (client, url) = (app.session_client(), url.clone());
+            tokio::spawn(async move {
+                loop {
+                    let rows: Vec<serde_json::Value> =
+                        client.get(&url).send().await.unwrap().json().await.unwrap();
+                    let default_done: Vec<_> = rows
+                        .iter()
+                        .filter(|row| row["is_default_done"] == true)
+                        .collect();
+                    assert_eq!(default_done.len(), 1, "{rows:?}");
+                    assert_eq!(default_done[0]["is_done_state"], true, "{rows:?}");
+                }
+            })
+        })
+        .collect();
+    for _ in 0..150 {
+        let taken = serde_json::json!({ "category": "done", "is_default_done": true });
+        assert_eq!(
+            update_status(&app, &tp, toggled, taken).await,
+            StatusCode::OK
+        );
+        let back = serde_json::json!({ "category": "todo" });
+        assert_eq!(
+            update_status(&app, &tp, toggled, back).await,
+            StatusCode::OK
+        );
+    }
+    for reader in readers {
+        assert!(!reader.is_finished(), "a reader saw a mixed list");
+        reader.abort();
+    }
+}
