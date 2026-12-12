@@ -103,7 +103,7 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                     let mut any = Condition::any();
                     for value in values {
                         any = any.add(match value {
-                            DueValue::Overdue => Expr::cust_with_values(format!("{due} < {today} AND EXISTS (SELECT 1 FROM project_statuses s WHERE s.id = tasks.status_id AND s.is_done_state = false)"), vec![Value::from(timezone)]),
+                            DueValue::Overdue => Expr::cust_with_values(format!("{due} < {today} AND EXISTS (SELECT 1 FROM project_statuses s WHERE s.id = tasks.status_id AND s.category <> 'done')"), vec![Value::from(timezone)]),
                             DueValue::Within(n) => Expr::cust_with_values(format!("{due} >= {today} AND {due} < {today} + $2::integer"), vec![Value::from(timezone), Value::from(i32::from(*n))]),
                         });
                     }
@@ -117,20 +117,20 @@ pub fn condition(resolved: &ResolvedTaskQuery, timezone: &str) -> Condition {
                      JOIN project_statuses ts ON ts.id = tasks.status_id \
                      JOIN tasks o ON o.id = r.blocker_task_id \
                      JOIN project_statuses os ON os.id = o.status_id \
-                     WHERE r.blocked_task_id = tasks.id AND ts.is_done_state = false \
+                     WHERE r.blocked_task_id = tasks.id AND ts.category <> 'done' \
                      AND tasks.is_archived = false AND tasks.deleted_at IS NULL \
                      AND o.project_id = tasks.project_id AND o.deleted_at IS NULL \
-                     AND o.is_archived = false AND os.is_done_state = false)",
+                     AND o.is_archived = false AND os.category <> 'done')",
                 )),
                 FilterValue::Blocking => Condition::all().add(Expr::cust(
                     "EXISTS (SELECT 1 FROM task_relations r \
                      JOIN project_statuses ts ON ts.id = tasks.status_id \
                      JOIN tasks o ON o.id = r.blocked_task_id \
                      JOIN project_statuses os ON os.id = o.status_id \
-                     WHERE r.blocker_task_id = tasks.id AND ts.is_done_state = false \
+                     WHERE r.blocker_task_id = tasks.id AND ts.category <> 'done' \
                      AND tasks.is_archived = false AND tasks.deleted_at IS NULL \
                      AND o.project_id = tasks.project_id AND o.deleted_at IS NULL \
-                     AND o.is_archived = false AND os.is_done_state = false)",
+                     AND o.is_archived = false AND os.category <> 'done')",
                 )),
                 FilterValue::Names(_) => unreachable!("names are resolved first"),
             },

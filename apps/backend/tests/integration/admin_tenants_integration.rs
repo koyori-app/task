@@ -6,20 +6,17 @@ use uuid::Uuid;
 
 async fn insert_task(app: &TestApp, project_id: Uuid, created_by: Uuid, title: &str) -> Uuid {
     let status_id = Uuid::new_v4();
-    project_statuses::ActiveModel {
-        id: Set(status_id),
-        project_id: Set(project_id),
-        name: Set("Todo".into()),
-        color: Set("#808080".into()),
-        position: Set(0),
-        is_default: Set(true),
-        is_done_state: Set(false),
-        is_default_done: Set(false),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        status_id,
+        project_id,
+        "Todo",
+        "#808080",
+        0,
+        project_statuses::StatusCategory::Todo,
+        true,
+        false,
+    )
     .await
     .expect("insert status");
 

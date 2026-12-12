@@ -330,6 +330,8 @@ mod tests {
             is_personal: false,
             personal_owner_id: None,
             inherit_tenant_members: true,
+            default_status_id: None,
+            default_done_status_id: None,
         }
     }
 

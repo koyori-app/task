@@ -108,6 +108,8 @@ async fn personal_project_owner_is_unique_in_db() {
         is_personal: Set(true),
         personal_owner_id: Set(Some(user.id)),
         inherit_tenant_members: Set(true),
+        default_status_id: Set(None),
+        default_done_status_id: Set(None),
     }
     .insert(&app.state.db)
     .await

@@ -54,7 +54,7 @@ async fn setup_task(app: &mut TestApp) -> TaskFixture {
                 "name": "Done",
                 "color": "#00aa00",
                 "position": 1,
-                "is_done_state": true
+                "category": "done"
             }),
         )
         .await;

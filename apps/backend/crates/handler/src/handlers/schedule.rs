@@ -42,7 +42,7 @@ const MAX_RELATIONS: u64 = 1_000;
 // LEAST / GREATEST は NULL を無視するので、片方しか無ければ両端ともその日になる
 const END_DATE: &str = "GREATEST(tasks.planned_start_on, (COALESCE(tasks.hard_deadline, tasks.soft_deadline) AT TIME ZONE $1)::date)";
 const START_DATE: &str = "LEAST(tasks.planned_start_on, (COALESCE(tasks.soft_deadline, tasks.hard_deadline) AT TIME ZONE $1)::date)";
-const NOT_DONE: &str = "NOT EXISTS (SELECT 1 FROM project_statuses s WHERE s.id = tasks.status_id AND s.is_done_state)";
+const NOT_DONE: &str = "NOT EXISTS (SELECT 1 FROM project_statuses s WHERE s.id = tasks.status_id AND s.category = 'done')";
 // 作業記録の合計。担当者以外の記録も含め、`time-logs/summary` の `actual_minutes` と同じ定義にする
 const LOGGED_MINUTES: &str =
     "(SELECT COALESCE(SUM(l.logged_minutes), 0) FROM time_logs l WHERE l.task_id = tasks.id)::int4";
@@ -394,7 +394,7 @@ async fn schedule_tasks(
                 id: status.id,
                 name: status.name.clone(),
                 color: status.color.clone(),
-                is_done_state: status.is_done_state,
+                is_done_state: status.is_done(),
             },
             priority: task.priority.into(),
             progress_pct: task.progress_pct,

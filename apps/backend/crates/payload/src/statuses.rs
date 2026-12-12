@@ -4,7 +4,8 @@ use serde::Deserialize;
 use utoipa::ToSchema;
 use validator::Validate;
 
-use entity::project_statuses;
+use entity::project_statuses::{self, StatusCategory};
+use entity::projects;
 
 #[derive(Debug, Clone, serde::Serialize, ToSchema, serde::Deserialize)]
 pub struct ProjectStatusResponse {
@@ -15,33 +16,30 @@ pub struct ProjectStatusResponse {
     pub name: String,
     pub color: String,
     pub position: i16,
+    pub category: StatusCategory,
+    /// 導出値。プロジェクトの既定のステータスがこの行を指すか
     pub is_default: bool,
+    /// 導出値。`category` が `done` か
     pub is_done_state: bool,
-    #[serde(default)]
-    #[schema(required = true)]
-    pub is_review_state: bool,
-    #[serde(default)]
-    #[schema(required = true)]
-    pub is_in_progress_state: bool,
-    /// 「完了にする」操作で使う完了ステータス（プロジェクト内で 1 つ）。
+    /// 導出値。「完了にする」操作で使う完了ステータス（プロジェクトの既定の完了）がこの行を指すか
     pub is_default_done: bool,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: DateTime<Utc>,
 }
 
-impl From<project_statuses::Model> for ProjectStatusResponse {
-    fn from(model: project_statuses::Model) -> Self {
+impl ProjectStatusResponse {
+    /// `project` はステータスと同じプロジェクトの、書いた後の行
+    pub fn from_parts(model: project_statuses::Model, project: &projects::Model) -> Self {
         Self {
             id: model.id,
             project_id: model.project_id,
+            is_default: project.default_status_id == Some(model.id),
+            is_done_state: model.is_done(),
+            is_default_done: project.default_done_status_id == Some(model.id),
             name: model.name,
             color: model.color,
             position: model.position,
-            is_default: model.is_default,
-            is_done_state: model.is_done_state,
-            is_review_state: model.is_review_state,
-            is_in_progress_state: model.is_in_progress_state,
-            is_default_done: model.is_default_done,
+            category: model.category,
             created_at: model.created_at.with_timezone(&Utc),
         }
     }
@@ -55,13 +53,9 @@ pub struct CreateStatusRequest {
     pub color: String,
     pub position: i16,
     #[serde(default)]
+    pub category: StatusCategory,
+    #[serde(default)]
     pub is_default: bool,
-    #[serde(default)]
-    pub is_done_state: bool,
-    #[serde(default)]
-    pub is_review_state: bool,
-    #[serde(default)]
-    pub is_in_progress_state: bool,
     #[serde(default)]
     pub is_default_done: bool,
 }
@@ -73,10 +67,8 @@ pub struct UpdateStatusRequest {
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: Option<String>,
     pub position: Option<i16>,
+    pub category: Option<StatusCategory>,
     pub is_default: Option<bool>,
-    pub is_done_state: Option<bool>,
-    pub is_review_state: Option<bool>,
-    pub is_in_progress_state: Option<bool>,
     pub is_default_done: Option<bool>,
 }
 
@@ -88,4 +80,59 @@ pub struct ReorderRequest {
 #[derive(Deserialize, ToSchema)]
 pub struct DeleteStatusQuery {
     pub migrate_to_status_id: Option<Uuid>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project(default: Option<Uuid>, done: Option<Uuid>) -> projects::Model {
+        projects::Model {
+            id: Uuid::nil(),
+            name: "p".into(),
+            description: String::new(),
+            tenant_id: Uuid::nil(),
+            icon_emoji: None,
+            icon_url: None,
+            icon_storage_key: None,
+            key: "P".into(),
+            is_personal: false,
+            personal_owner_id: None,
+            inherit_tenant_members: true,
+            default_status_id: default,
+            default_done_status_id: done,
+        }
+    }
+
+    fn status(n: u128, category: StatusCategory) -> project_statuses::Model {
+        project_statuses::Model {
+            id: Uuid::from_u128(n),
+            project_id: Uuid::nil(),
+            name: format!("s{n}"),
+            color: "#000000".into(),
+            position: 0,
+            created_at: Utc::now().into(),
+            category,
+        }
+    }
+
+    #[test]
+    fn from_parts_derives_flags_from_category_and_project_pointers() {
+        let pointed = project(Some(Uuid::from_u128(1)), Some(Uuid::from_u128(2)));
+
+        let default = ProjectStatusResponse::from_parts(status(1, StatusCategory::Todo), &pointed);
+        assert!(default.is_default && !default.is_done_state && !default.is_default_done);
+
+        let done = ProjectStatusResponse::from_parts(status(2, StatusCategory::Done), &pointed);
+        assert!(!done.is_default && done.is_done_state && done.is_default_done);
+
+        // 既定でない完了は、完了ではあるが既定の完了ではない
+        let other = ProjectStatusResponse::from_parts(status(3, StatusCategory::Done), &pointed);
+        assert!(!other.is_default && other.is_done_state && !other.is_default_done);
+
+        // ポインターが NULL なら、どの行も既定ではない
+        let unset = project(None, None);
+        let done = ProjectStatusResponse::from_parts(status(2, StatusCategory::Done), &unset);
+        assert!(!done.is_default && done.is_done_state && !done.is_default_done);
+    }
 }

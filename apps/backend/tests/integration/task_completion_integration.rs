@@ -646,7 +646,7 @@ async fn demoting_done_status_does_not_deadlock_with_assignee_removal() {
                 "/v1/tenants/{}/projects/{}/statuses",
                 fx.tenant_id, fx.project_id
             ),
-            json!({ "name": "Closed", "color": "#336699", "position": 3, "is_done_state": true }),
+            json!({ "name": "Closed", "color": "#336699", "position": 3, "category": "done" }),
         )
         .await;
     assert_eq!(spare.status(), StatusCode::CREATED);
@@ -660,7 +660,7 @@ async fn demoting_done_status_does_not_deadlock_with_assignee_removal() {
         &app,
         task,
         fx.b.id,
-        app.put_json_with_session(&status_path, json!({ "is_done_state": false })),
+        app.put_json_with_session(&status_path, json!({ "category": "todo" })),
     )
     .await;
     assert_eq!(res.status(), StatusCode::OK);
@@ -679,7 +679,7 @@ async fn deleting_done_status_does_not_deadlock_with_assignee_removal() {
                 "/v1/tenants/{}/projects/{}/statuses",
                 fx.tenant_id, fx.project_id
             ),
-            json!({ "name": "Closed", "color": "#336699", "position": 3, "is_done_state": true }),
+            json!({ "name": "Closed", "color": "#336699", "position": 3, "category": "done" }),
         )
         .await;
     assert_eq!(spare.status(), StatusCode::CREATED);
