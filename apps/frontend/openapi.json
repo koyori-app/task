@@ -38677,15 +38677,15 @@
         "type": "object",
         "required": [
           "user_registration_enabled",
-          "drive_default_quota_mb",
-          "drive_system_max_quota_mb"
+          "drive_default_quota_bytes",
+          "drive_system_max_quota_bytes"
         ],
         "properties": {
-          "drive_default_quota_mb": {
+          "drive_default_quota_bytes": {
             "type": "integer",
             "format": "int64"
           },
-          "drive_system_max_quota_mb": {
+          "drive_system_max_quota_bytes": {
             "type": "integer",
             "format": "int64"
           },
@@ -40394,11 +40394,11 @@
       "UpdateSystemSettingsRequest": {
         "type": "object",
         "properties": {
-          "drive_default_quota_mb": {
+          "drive_default_quota_bytes": {
             "type": ["integer", "null"],
             "format": "int64"
           },
-          "drive_system_max_quota_mb": {
+          "drive_system_max_quota_bytes": {
             "type": ["integer", "null"],
             "format": "int64"
           },

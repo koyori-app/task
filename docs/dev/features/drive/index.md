@@ -52,8 +52,8 @@ S3 バックエンドはクレート `object_store`（`AmazonS3Builder`）を使
 |---|---|---|
 | `STORAGE_BACKEND` | `local` | `local` または `s3`。それ以外は起動時にエラー |
 | `UPLOAD_MAX_SIZE_MB` | `100` | 1 ファイルあたりの上限（MB）。ファイル本体の上限で、multipart の境界とヘッダーは含めない |
-| `DRIVE_SYSTEM_MAX_QUOTA_MB` | `51200`（50 GB） | テナントが設定できる容量の上限（MB）。`0` は上限なし |
-| `DRIVE_DEFAULT_QUOTA_MB` | `10240`（10 GB） | テナントの既定の容量（MB）。`0` は無制限 |
+| `DRIVE_SYSTEM_MAX_QUOTA_BYTES` | `53687091200`（50 GB） | テナントが設定できる容量の上限（bytes）。`0` は上限なし |
+| `DRIVE_DEFAULT_QUOTA_BYTES` | `10737418240`（10 GB） | テナントの既定の容量（bytes）。`0` は無制限 |
 | `S3_ENDPOINT` | | S3 用。例は `https://s3.amazonaws.com`、MinIO は `http://localhost:9000` |
 | `S3_BUCKET` | | S3 用。例は `my-task-drive` |
 | `S3_REGION` | | S3 用。例は `ap-northeast-1` |
@@ -61,6 +61,8 @@ S3 バックエンドはクレート `object_store`（`AmazonS3Builder`）を使
 | `S3_SECRET_ACCESS_KEY` | | S3 用。例は `wJalrXUtnFEMI...` |
 | `S3_FORCE_PATH_STYLE` | `false` | S3 用。MinIO などでは `true` に設定する |
 | `LOCAL_UPLOAD_DIR` | `./uploads` | ローカル用。例は `/var/task/uploads` |
+
+古い名前の `DRIVE_SYSTEM_MAX_QUOTA_MB`・`DRIVE_DEFAULT_QUOTA_MB` が環境にあると、backend は起動を止める。置き換え方は[ドライブ容量を bytes にする版への上げ方](/dev/development/database-migrations#ドライブ容量を-bytes-にする版への上げ方)にある。
 
 ### 脅威と対策
 
@@ -231,3 +233,4 @@ Drive 全体に効く差分は次のとおりである。機能ごとの差分�
 | 2026-12-04 | 変更履歴の差分は文字単位（prosemirror-changeset）で出し、語の単位には広げない。編集中のコードブロックは lowlight で着色する（TASK-597） | 空白で語を区切らない日本語では、語の単位に広げると文ごと変わった扱いになる |
 | 2026-12-10 | フォルダの移動で配下の `project_id` を揃える時、子孫のフォルダは再帰 CTE の 1 文で集める。段ごとの問い合わせはやめる。循環が混ざっても止まるよう `UNION` で既に出た ID を捨て、起点は含めない（TASK-630） | 段ごとに問い合わせると、深さ 100 の鎖の移動で SELECT が 110 本（配下が空なら 10 本）になり、テナントの Drive のロックを握ったトランザクションがその分長くなる。1 文にすると深さと幅に依らず 10 本で済む |
 | 2026-12-10 | フォルダの移動先が自身や子孫でないことの検めは、移動先の祖先を再帰 CTE の 1 文で辿る。段ごとの問い合わせはやめる。循環が混ざっても止まるよう `UNION` で既に出た行を捨てる（TASK-739） | 段ごとに読むと移動先の深さだけ SELECT が増え、テナントの Drive のロックを握ったトランザクションがその分長くなる。一段ずつ辿る作りは、移すフォルダを含まない循環が移動先の祖先に混ざると戻らなかった |
+| 2026-12-12 | 容量の環境変数を bytes（`DRIVE_DEFAULT_QUOTA_BYTES`・`DRIVE_SYSTEM_MAX_QUOTA_BYTES`）にする。古い名前があれば起動を止める（TASK-707） | `tenants.drive_quota_bytes`・`system_settings` と単位を揃える。古い名前を黙って無視すると容量が既定に戻る |
