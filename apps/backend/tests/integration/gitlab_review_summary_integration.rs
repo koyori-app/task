@@ -720,3 +720,62 @@ async fn the_outcome_says_whether_gitlab_recorded_the_state() {
         ReviewStateOutcome::NotRecorded
     );
 }
+
+/// マージ可の要約が続いても、`reviewed` は Bot が変更要求の時の 1 回だけ。撃つたびに MR へ記録が 1 件増える。
+#[tokio::test]
+async fn a_repeated_clean_summary_clears_the_request_only_once() {
+    let fx = setup().await;
+    fx.mount_all().await;
+    fx.mount_reviewers(json!([reviewer(BOT_ID, REQUESTED)]))
+        .await;
+    fx.mount_publish().await;
+    fx.submit_round("low", "総評").await;
+    fx.run().await.expect("job");
+    assert_eq!(
+        fx.publishes().await,
+        vec![json!({ "reviewer_state": "reviewed" })]
+    );
+
+    // 外れた後は、Bot が reviewed のまま要約が続いても撃たない
+    for state in ["reviewed", "unreviewed"] {
+        fx.gitlab.reset().await;
+        fx.mount_all().await;
+        fx.mount_reviewers(json!([reviewer(BOT_ID, state)])).await;
+        fx.mount_publish().await;
+        fx.run().await.expect("job again");
+        fx.run().await.expect("job once more");
+        assert!(fx.publishes().await.is_empty(), "{state}");
+        fx.assert_only_state_changes().await;
+    }
+}
+
+/// reviewer の一覧を読めない時は、付ける側も外す側も撃たない（撃たぬ側に倒す）。
+#[tokio::test]
+async fn nothing_is_published_when_the_reviewers_cannot_be_read() {
+    for severity in ["high", "low"] {
+        for (status, retried) in [
+            (401, false),
+            (403, false),
+            (404, false),
+            (429, true),
+            (500, true),
+        ] {
+            let fx = setup().await;
+            fx.submit_round(severity, "総評").await;
+            Mock::given(method("GET"))
+                .and(path(fx.mr_path("/reviewers")))
+                .respond_with(ResponseTemplate::new(status))
+                .with_priority(1)
+                .mount(&fx.gitlab.server)
+                .await;
+            fx.mount_all().await;
+            fx.mount_reviewers(json!([reviewer(BOT_ID, REQUESTED)]))
+                .await;
+            fx.mount_publish().await;
+            let result = fx.run().await;
+            assert_eq!(result.is_err(), retried, "{severity} {status}: {result:?}");
+            assert!(fx.publishes().await.is_empty(), "{severity} {status}");
+            assert_eq!(fx.written("POST").await.len(), 1, "note は先に出ている");
+        }
+    }
+}

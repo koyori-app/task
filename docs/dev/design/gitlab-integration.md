@@ -166,10 +166,10 @@ Free プランの間は、GitLab の画面にレビュアー状態が表示さ�
 
 - 付ける条件は GitHub の変更要求と同じである（MR が open、最新ラウンドの head が MR の今の head と同じ、High / Medium の未解決が 1 件以上）。下書き 0 件の `bulk_publish` に `reviewer_state=requested_changes` だけを付けて撃つ。本文は送らないので、要約の note と二重にならず、quick action と `@` の逃がしを通す本文も無い。
 - reviewer の一覧を先に読む。Bot の変更要求が既にあれば重ねない。人の reviewer が居て Bot が居なければ撃たない（実機では、人の reviewer が 1 人付いた MR に撃っても、その人は外れず Bot も加わらず、状態は付かず system note だけが残った）。reviewer が居ない MR では、Bot が reviewer に加わり状態が付く。
-- 外すのは、マージ可になった MR（open）で Bot の状態が `requested_changes` のときだけで、`reviewer_state=reviewed` を撃つ。文書が `reviewed` を取れる値として挙げる根拠だけで、実機では撃っていない。Bot は reviewer のまま残す。Free は reviewer が 1 人までで、人の reviewer は一覧を置き換えて足すので、Bot が席を塞がない見込みだが、文書による。
+- 外すのは、マージ可になった MR（open）に限る。先に reviewer の一覧を読み、Bot の状態が `requested_changes` のときだけ `reviewer_state=reviewed` を撃つ。`reviewed`・`unreviewed`・Bot が居ない・一覧を読めない、のときは撃たない（読めない理由はログに残す。`429`・`5xx` はジョブの再試行で一覧を読み直す）。条件で絞る訳は、`reviewed` を撃つたびに MR に system note（`SystemNoteService.reviewed`）が 1 件増え、Bot の状態が同じでも増えるためである。付ける側も同じで、`requested_changes` を撃つたびに system note（`SystemNoteService.requested_changes`）が増えるので、Bot の状態が既に `requested_changes` なら撃たない。撃つと Bot の状態は `reviewed` に上書きされ、画面の変更要求は外れる。Premium 以上では、merge を止める記録（`clear_requested_changes_on_review`）も消え、CE では何もしない。出典は GitLab v19.6.0-ee の `lib/api/draft_notes.rb` と `app/services/merge_requests/update_reviewer_state_service.rb`（状態が同じでも比べずに note を積む）である。実機では撃っていない。Bot は reviewer のまま残す。Free は reviewer が 1 人までで、人の reviewer は reviewer の一覧を置き換えて足すので、Bot が席を塞がない見込みだが、これは文書による
 - 名義は Bot である。本人の名義は、書き込める本人の token が要るので見送る（TASK-752）。
 - Free では、変更要求の付いた MR を merge できた。画面に reviewer の状態が出るだけで、merge は止めない。
-- `reviewer_state` の宣言は v19.1.0-ee の `lib/api/draft_notes.rb` の `bulk_publish` に無く、古い版では黙って無視される見込みである。効いたかは撃った後の reviewer の一覧で読み直してログに残す。
+- `reviewer_state` は GitLab v19.1.0-ee の `lib/api/draft_notes.rb` の `bulk_publish` に宣言が無く（`id` と `merge_request_iid` だけ）、19.1 では無視される。v19.6.0-ee の同じ file には `values: requested_changes reviewed` の宣言がある。無視される版では、撃っても記録が残らず、撃った後の読み直しで「付かなかった」と warn に残る。実機の 19.6.2 では効いた。`requested_changes` は MR を承認する権限（`approve_merge_request`）が要り、無ければ `reviewed` に落ちる（`update_reviewer_state_service.rb`、v19.6.0-ee）。その場合は変更要求が付かず、`reviewed` の記録が MR に残る。ジョブは失敗にならず、実機では Developer の Bot で効いた
 
 なお、GraphQL については公式リファレンスの入口ページしか取得できず、変更要求に相当する mutation の有無は未確認である。
 必要な操作は REST API で足りるため、GraphQL は使わない。
@@ -475,7 +475,7 @@ GitLab は Webhook 配信が 4 回連続で失敗（4xx、5xx、タイムアウ�
 
 ### 公式文書から確認できなかった仕様
 
-- Draft Notes の `bulk_publish` と変更要求：`reviewer_state` の導入バージョン（19.6.2 では効き、19.1.0 の源には宣言が無い）、変更要求の上書き権限が Premium 以上に限るか、`reviewer_state=reviewed` で Bot の変更要求が外れるか（実機では撃っていない）、および GraphQL に同等の mutation があるか。レビュアー未割当のボットが変更要求を付けられること、下書き 0 件時は `204` で状態だけが変わること、Free で変更要求がマージを止めないことは、実機で確かめた。
+- Draft Notes の `bulk_publish` と変更要求：`reviewer_state` の導入バージョン（19.6.2 では効き、19.1.0 の源には宣言が無い）、変更要求の上書き権限が Premium 以上に限るか、および GraphQL に同等の mutation があるか。レビュアー未割当のボットが変更要求を付けられること、下書き 0 件時は `204` で状態だけが変わること、Free で変更要求がマージを止めないことは、実機で確かめた。
 - GitLab の SHA-256 リポジトリ：該当文書が 404 であったため、作成可否、一般提供バージョン、API の 64 桁 SHA 返却の有無。
 - CE と EE Free プランの差：公式文書はプラン単位の記述であり、自前ビルドの CE と EE の Free プランで approvals API 等に差があるか。
 - group access token の範囲：公式文書未読のため、単一グループに限定されるかは見込みにとどまる。
