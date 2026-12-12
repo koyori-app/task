@@ -1699,9 +1699,9 @@ async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
                     html_url: Some(pr.html_url.clone()).filter(|url| linked && !url.is_empty()),
                     last_reviewed_at: None,
                     state: if linked {
-                        pr.state.clone()
+                        pr.state.into()
                     } else {
-                        "unknown".into()
+                        entity::forge_pull_requests::PullRequestState::Unknown.into()
                     },
                     merged_at: pr
                         .merged_at

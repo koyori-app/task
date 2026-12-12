@@ -112,7 +112,10 @@ async fn merge_notifies_reviewers_and_task_people_once() {
     submit_round(&app, &fx, &reviewer_token, 87, &["high"]).await;
     submit_round(&app, &fx, &reviewer_token, 87, &[]).await;
     let created = pr_row(&app, fx.tp.project_id, 87).await;
-    assert_eq!(created.state, "unknown");
+    assert_eq!(
+        created.state,
+        entity::forge_pull_requests::PullRequestState::Unknown
+    );
     assert_eq!(created.host_updated_at, None);
     let listed = reviewed_pull_requests(&app, &fx, &reviewer_token).await;
     assert_eq!(listed[0]["state"], "unknown");
@@ -129,7 +132,10 @@ async fn merge_notifies_reviewers_and_task_people_once() {
     deliver(&app, &fx, &opened).await.expect("process opened");
     let joined = pr_row(&app, fx.tp.project_id, 87).await;
     assert_eq!(joined.id, created.id, "webhook は同じ PR 行に合流する");
-    assert_eq!(joined.state, "open");
+    assert_eq!(
+        joined.state,
+        entity::forge_pull_requests::PullRequestState::Open
+    );
     assert!(pr_merged_notifications(&app, reviewer.id).await.is_empty());
 
     let closed = merged(
@@ -160,7 +166,10 @@ async fn merge_notifies_reviewers_and_task_people_once() {
     );
     deliver(&app, &fx, &edited).await.expect("process edited");
 
-    assert_eq!(pr_row(&app, fx.tp.project_id, 87).await.state, "merged");
+    assert_eq!(
+        pr_row(&app, fx.tp.project_id, 87).await.state,
+        entity::forge_pull_requests::PullRequestState::Merged
+    );
     let listed = reviewed_pull_requests(&app, &fx, &reviewer_token).await;
     assert_eq!(listed[0]["state"], "merged");
     assert_eq!(listed[0]["merged_at"], "2026-10-02T00:00:00Z");

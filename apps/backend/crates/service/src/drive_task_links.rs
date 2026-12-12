@@ -58,7 +58,7 @@ pub async fn sync_body_links<C: ConnectionTrait>(
     // 今ある body 行とそのタスクのプロジェクト（削除済み・消えたタスクは None）
     let current: Vec<Uuid> = task_attachments::Entity::find()
         .filter(task_attachments::Column::DriveFileId.eq(file.id))
-        .filter(task_attachments::Column::Source.eq(task_attachments::SOURCE_BODY))
+        .filter(task_attachments::Column::Source.eq(task_attachments::AttachmentSource::Body))
         .select_only()
         .column(task_attachments::Column::TaskId)
         .into_tuple::<Uuid>()
@@ -110,7 +110,7 @@ pub async fn sync_body_links<C: ConnectionTrait>(
     if !stale.is_empty() {
         task_attachments::Entity::delete_many()
             .filter(task_attachments::Column::DriveFileId.eq(file.id))
-            .filter(task_attachments::Column::Source.eq(task_attachments::SOURCE_BODY))
+            .filter(task_attachments::Column::Source.eq(task_attachments::AttachmentSource::Body))
             .filter(task_attachments::Column::TaskId.is_in(stale))
             .exec(db)
             .await?;
@@ -135,7 +135,7 @@ pub async fn sync_body_links<C: ConnectionTrait>(
             drive_file_id: Set(file.id),
             created_by: Set(user_id),
             created_at: Set(now.into()),
-            source: Set(task_attachments::SOURCE_BODY.to_string()),
+            source: Set(task_attachments::AttachmentSource::Body),
         })
         .collect();
     if new_rows.is_empty() {
@@ -168,7 +168,7 @@ pub async fn unlink_body_outside_project<C: ConnectionTrait>(
     project_id: Uuid,
 ) -> Result<(), AppError> {
     task_attachments::Entity::delete_many()
-        .filter(task_attachments::Column::Source.eq(task_attachments::SOURCE_BODY))
+        .filter(task_attachments::Column::Source.eq(task_attachments::AttachmentSource::Body))
         .filter(
             task_attachments::Column::DriveFileId.in_subquery(
                 Query::select()

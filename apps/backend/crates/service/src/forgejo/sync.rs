@@ -128,7 +128,7 @@ pub async fn edit_issue(
     let edit = EditIssue {
         title: Some(content.title.clone()),
         body: Some(content.body.clone()),
-        state: Some(content.github_state().to_owned()),
+        state: Some(sea_orm::ActiveEnum::to_value(&content.github_state())),
     };
     match client
         .edit_issue(&repository(row), i64::from(number), &edit)

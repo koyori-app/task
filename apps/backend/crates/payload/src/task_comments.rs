@@ -6,6 +6,9 @@ use utoipa::ToSchema;
 use validator::Validate;
 
 use entity::task_comments;
+use entity::users::AccountKind;
+
+use crate::or_unknown::OrUnknown;
 
 use crate::mentions::{MentionMap, MentionedUser};
 use crate::reactions::ReactionSummary;
@@ -54,8 +57,8 @@ impl From<task_comments::Model> for TaskCommentResponse {
 
 #[derive(Serialize, serde::Deserialize, ToSchema)]
 pub struct CommentUser {
-    #[schema(required = false)]
-    pub account_kind: String,
+    #[schema(inline, required = false)]
+    pub account_kind: OrUnknown<AccountKind>,
     #[schema(value_type = String, format = "uuid")]
     pub id: Uuid,
     pub name: String,
@@ -68,15 +71,15 @@ impl CommentUser {
     /// id → (名前, アイコン, 利用者の種別) の表から作る。名前が引けない場合も表示は続けたいので
     /// `unknown` へ倒す（種別は人として扱う）。
     pub fn from_lookup(
-        map: &HashMap<Uuid, (String, Option<String>, String)>,
+        map: &HashMap<Uuid, (String, Option<String>, AccountKind)>,
         user_id: Uuid,
     ) -> Self {
         let (name, avatar_url, account_kind) = map
             .get(&user_id)
             .cloned()
-            .unwrap_or_else(|| ("unknown".into(), None, "human".into()));
+            .unwrap_or_else(|| ("unknown".into(), None, AccountKind::Human));
         Self {
-            account_kind,
+            account_kind: account_kind.into(),
             id: user_id,
             name,
             avatar_url,
@@ -133,8 +136,8 @@ pub struct CommentListResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct ActivityUser {
-    #[schema(required = false)]
-    pub account_kind: String,
+    #[schema(inline, required = false)]
+    pub account_kind: OrUnknown<AccountKind>,
     #[schema(value_type = String, format = "uuid")]
     pub id: Uuid,
     pub name: String,
@@ -207,7 +210,7 @@ mod tests {
 
     fn user() -> CommentUser {
         CommentUser {
-            account_kind: "human".into(),
+            account_kind: AccountKind::Human.into(),
             id: Uuid::nil(),
             name: "alice".into(),
             avatar_url: None,

@@ -76,17 +76,18 @@ pub async fn list_comments(
 
     let user_ids: Vec<Uuid> = all.iter().map(|c| c.user_id).collect();
     // 名前とアイコンをまとめて引く（コメント一覧が両方を出す）
-    let users_map: HashMap<Uuid, (String, Option<String>, String)> = if user_ids.is_empty() {
-        HashMap::new()
-    } else {
-        users::Entity::find()
-            .filter(users::Column::Id.is_in(user_ids))
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|u| (u.id, (u.username, u.avatar_url, u.account_kind)))
-            .collect()
-    };
+    let users_map: HashMap<Uuid, (String, Option<String>, entity::users::AccountKind)> =
+        if user_ids.is_empty() {
+            HashMap::new()
+        } else {
+            users::Entity::find()
+                .filter(users::Column::Id.is_in(user_ids))
+                .all(&state.db)
+                .await?
+                .into_iter()
+                .map(|u| (u.id, (u.username, u.avatar_url, u.account_kind)))
+                .collect()
+        };
 
     // 本文のメンション印（`<@利用者ID>`）の名前・アイコン・退会や対象外かを、一度の問い合わせで引く。
     // 削除済みのコメントの本文は返さぬので、そこに出る印も引かない
@@ -495,7 +496,7 @@ pub async fn list_activities(
     };
 
     let user_ids: Vec<Uuid> = rows.iter().filter_map(|a| a.user_id).collect();
-    let users_map: HashMap<Uuid, (String, String)> = if user_ids.is_empty() {
+    let users_map: HashMap<Uuid, (String, entity::users::AccountKind)> = if user_ids.is_empty() {
         HashMap::new()
     } else {
         users::Entity::find()
@@ -514,8 +515,9 @@ pub async fn list_activities(
                 id: uid,
                 account_kind: users_map
                     .get(&uid)
-                    .map(|u| u.1.clone())
-                    .unwrap_or_else(|| "human".into()),
+                    .map(|u| u.1)
+                    .unwrap_or(entity::users::AccountKind::Human)
+                    .into(),
                 name: users_map
                     .get(&uid)
                     .map(|u| u.0.clone())

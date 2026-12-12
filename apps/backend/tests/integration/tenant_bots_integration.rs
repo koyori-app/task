@@ -332,7 +332,7 @@ async fn tenant_bots_existing_sessions_and_interactive_entrypoints_rejected() {
         .unwrap()
         .unwrap();
     let mut active: users::ActiveModel = user.into();
-    active.account_kind = Set("bot".into());
+    active.account_kind = Set(entity::users::AccountKind::Bot);
     active.bot_tenant_id = Set(Some(tenant.tenant_id));
     active.password_hash = Set(None);
     active.email = Set(format!("{}@bots.task.invalid", owner.id));
@@ -405,7 +405,7 @@ async fn tenant_bots_oauth_existing_connection_cannot_issue_session() {
         .unwrap()
         .unwrap();
     let mut active: users::ActiveModel = user.into();
-    active.account_kind = Set("bot".into());
+    active.account_kind = Set(entity::users::AccountKind::Bot);
     active.bot_tenant_id = Set(Some(tenant.tenant_id));
     active.email = Set(format!("{user_id}@bots.task.invalid"));
     active.password_hash = Set(None);
@@ -648,7 +648,7 @@ async fn tenant_bots_passkey_with_valid_signature_cannot_issue_session() {
                 .unwrap()
                 .unwrap();
             let mut active: users::ActiveModel = user.into();
-            active.account_kind = Set("bot".into());
+            active.account_kind = Set(entity::users::AccountKind::Bot);
             active.bot_tenant_id = Set(Some(tenant.tenant_id));
             active.email = Set(format!("{}@bots.task.invalid", owner.id));
             active.password_hash = Set(None);

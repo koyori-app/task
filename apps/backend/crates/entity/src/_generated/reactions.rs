@@ -13,7 +13,7 @@ pub struct Model {
         column_type = "Text",
         unique_key = "reactions_target_type_target_id_user_id_emoji_key"
     )]
-    pub target_type: String,
+    pub target_type: super::super::reactions::TargetType,
     #[sea_orm(unique_key = "reactions_target_type_target_id_user_id_emoji_key")]
     pub target_id: Uuid,
     #[sea_orm(unique_key = "reactions_target_type_target_id_user_id_emoji_key")]

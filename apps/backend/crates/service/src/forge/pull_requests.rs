@@ -13,7 +13,10 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 
+use entity::forge_pull_request_links::LinkSource;
+use entity::forge_pull_requests::PullRequestState;
 use entity::{forge_pull_request_links, forge_pull_request_roles, forge_pull_requests, projects};
+use sea_orm::ActiveEnum;
 
 use super::commits::can_view_project;
 use super::events::ForgeRepo;
@@ -23,31 +26,7 @@ use crate::task_activities::{record_activity, record_activity_once};
 pub const PULL_REQUEST_LINKED_EVENT: &str = "forge_pull_request_linked";
 pub const PULL_REQUEST_UNLINKED_EVENT: &str = "forge_pull_request_unlinked";
 
-/// PR がタスクに対して持つ役割。表示とレビュー待ちへの自動移動に使い、マージ時の自動完了（`closes`）とは別に持つ。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PullRequestRole {
-    /// そのタスクを実装する PR
-    Implementation,
-    /// タスクに触れているだけの PR
-    Mention,
-}
-
-impl PullRequestRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Implementation => "implementation",
-            Self::Mention => "mention",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "implementation" => Some(Self::Implementation),
-            "mention" => Some(Self::Mention),
-            _ => None,
-        }
-    }
-}
+pub use entity::forge_pull_request_roles::PullRequestRole;
 
 /// PR の役割を決める唯一の場所。手の上書き（`forge_pull_request_roles`）があればそれが勝つ。
 ///
@@ -145,7 +124,9 @@ where
         .await?;
     let is_new = existing.is_none();
     let previous_draft = existing.as_ref().and_then(|row| row.draft);
-    let was_merged = existing.as_ref().is_some_and(|row| row.state == "merged");
+    let was_merged = existing
+        .as_ref()
+        .is_some_and(|row| row.state == PullRequestState::Merged);
     let known = existing
         .and_then(|row| row.host_updated_at)
         .map(|at| at.with_timezone(&Utc));
@@ -158,9 +139,9 @@ where
     };
 
     let state = if snapshot.merged_at.is_some() {
-        "merged"
+        PullRequestState::Merged
     } else {
-        snapshot.state.as_str()
+        PullRequestState::from_host(&snapshot.state)
     };
     let row = txn
         .query_one_raw(Statement::from_sql_and_values(
@@ -198,7 +179,7 @@ where
                 number.into(),
                 snapshot.title.clone().into(),
                 snapshot.author_handle.clone().into(),
-                state.into(),
+                state.to_value().into(),
                 snapshot.head_sha.clone().into(),
                 snapshot.html_url.clone().into(),
                 snapshot.merged_at.into(),
@@ -212,16 +193,16 @@ where
         .await?
         .ok_or_else(|| anyhow::anyhow!("upsert forge pull request returned no row"))?;
     let pull_request_id: Uuid = row.try_get("", "id")?;
-    let state: String = row.try_get("", "state")?;
+    let state: PullRequestState = row.try_get("", "state")?;
     // 自然キーのロック下で見た遷移なので、再送・再試行では二度と真にならない
-    let became_merged = state == "merged" && !was_merged;
+    let became_merged = state == PullRequestState::Merged && !was_merged;
 
     // 参照元ごとにスナップショットの集合と一致させる（足りない行を足し、消えた行を消す）。`manual` は触らない
-    let mut linked: Vec<(ResolvedTaskRef, &str)> = Vec::new();
+    let mut linked: Vec<(ResolvedTaskRef, LinkSource)> = Vec::new();
     for (source, text) in [
-        ("title", &snapshot.title),
-        ("body", &snapshot.body),
-        ("branch", &snapshot.head_branch),
+        (LinkSource::Title, &snapshot.title),
+        (LinkSource::Body, &snapshot.body),
+        (LinkSource::Branch, &snapshot.head_branch),
     ] {
         let targets =
             task_refs::resolve(&txn, project.tenant_id, &task_refs::extract(text)).await?;
@@ -244,7 +225,7 @@ where
                     pull_request_id.into(),
                     target.task_id.into(),
                     target.closes.into(),
-                    source.into(),
+                    source.to_value().into(),
                 ],
             ))
             .await?;
@@ -270,8 +251,8 @@ where
             "title": snapshot.title,
             "author_handle": snapshot.author_handle,
             "html_url": snapshot.html_url,
-            "state": state,
-            "source": source,
+            "state": state.to_value(),
+            "source": source.to_value(),
         });
         let user_id = match author {
             Some(user_id)
@@ -311,7 +292,7 @@ where
         Some(true) if first_observed => Some(entity::project_statuses::StatusCategory::InProgress),
         _ => None,
     };
-    if state == "open"
+    if state == PullRequestState::Open
         && let Some(target_status) = target_status
     {
         super::review_effects::advance_implementation_tasks(
@@ -412,7 +393,7 @@ pub async fn link_manually(
             "author_handle": row.try_get::<String>("", "author_handle")?,
             "html_url": row.try_get::<String>("", "html_url")?,
             "state": row.try_get::<String>("", "state")?,
-            "source": "manual",
+            "source": LinkSource::Manual,
         }),
         &format!("{PULL_REQUEST_LINKED_EVENT}:{pull_request_id}:{task_id}"),
     )

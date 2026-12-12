@@ -225,10 +225,10 @@ async fn insert_token<C: ConnectionTrait>(
     conn: &C,
     secret: &str,
     grant_id: Uuid,
-    kind: &str,
+    kind: oauth_tokens::TokenKind,
     now: DateTime<Utc>,
 ) -> Result<String, GrantError> {
-    let (prefix, expires_at) = if kind == oauth_tokens::KIND_REFRESH {
+    let (prefix, expires_at) = if kind == oauth_tokens::TokenKind::Refresh {
         (
             REFRESH_TOKEN_PREFIX,
             now + Duration::days(REFRESH_TOKEN_TTL_DAYS),
@@ -243,7 +243,7 @@ async fn insert_token<C: ConnectionTrait>(
     oauth_tokens::ActiveModel {
         id: Set(Uuid::new_v4()),
         grant_id: Set(grant_id),
-        kind: Set(kind.to_string()),
+        kind: Set(kind),
         token_hash: Set(token_hash),
         expires_at: Set(expires_at.fixed_offset()),
         consumed_at: Set(None),
@@ -320,7 +320,7 @@ pub async fn create_grant(
         &txn,
         secret,
         pending.grant_id,
-        oauth_tokens::KIND_ACCESS,
+        oauth_tokens::TokenKind::Access,
         now,
     )
     .await?;
@@ -330,7 +330,7 @@ pub async fn create_grant(
                 &txn,
                 secret,
                 pending.grant_id,
-                oauth_tokens::KIND_REFRESH,
+                oauth_tokens::TokenKind::Refresh,
                 now,
             )
             .await?,
@@ -368,7 +368,7 @@ pub async fn rotate_refresh_token(
     let find_token = || {
         oauth_tokens::Entity::find()
             .filter(oauth_tokens::Column::TokenHash.eq(token_hash.as_str()))
-            .filter(oauth_tokens::Column::Kind.eq(oauth_tokens::KIND_REFRESH))
+            .filter(oauth_tokens::Column::Kind.eq(oauth_tokens::TokenKind::Refresh))
     };
     // 先にロックなしで親を知り、許可の行 → トークンの行の順にロックする
     let unlocked = find_token()
@@ -421,9 +421,16 @@ pub async fn rotate_refresh_token(
         .filter(oauth_tokens::Column::Id.eq(token.id))
         .exec(&txn)
         .await?;
-    let access_token = insert_token(&txn, secret, grant.id, oauth_tokens::KIND_ACCESS, now).await?;
-    let new_refresh_token =
-        insert_token(&txn, secret, grant.id, oauth_tokens::KIND_REFRESH, now).await?;
+    let access_token =
+        insert_token(&txn, secret, grant.id, oauth_tokens::TokenKind::Access, now).await?;
+    let new_refresh_token = insert_token(
+        &txn,
+        secret,
+        grant.id,
+        oauth_tokens::TokenKind::Refresh,
+        now,
+    )
+    .await?;
     personal_tokens::Entity::update_many()
         .col_expr(
             personal_tokens::Column::ExpiresAt,
@@ -462,7 +469,7 @@ pub async fn authenticate_access_token(
     let now = Utc::now().fixed_offset();
     let token = oauth_tokens::Entity::find()
         .filter(oauth_tokens::Column::TokenHash.eq(token_hash))
-        .filter(oauth_tokens::Column::Kind.eq(oauth_tokens::KIND_ACCESS))
+        .filter(oauth_tokens::Column::Kind.eq(oauth_tokens::TokenKind::Access))
         .one(db)
         .await?
         .ok_or(AuthError::Unauthorized)?;

@@ -42,7 +42,7 @@ pub async fn find_for_task<C: ConnectionTrait>(
         repo_owner: owner.to_owned(),
         repo_name: name.to_owned(),
         number: link.github_number,
-        state: link.github_state,
+        state: link.github_state.into(),
         last_synced_at: link.last_synced_at.map(|at| at.with_timezone(&chrono::Utc)),
         pending_push: link.pending_push,
     }))

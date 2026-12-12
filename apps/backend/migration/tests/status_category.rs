@@ -272,7 +272,7 @@ async fn down_restores_the_flags_and_up_migrates_again() {
     assert_migrated(&db, &before).await;
     let first_up = rows(&db, CATEGORIES).await;
 
-    Migrator::down(&db, Some(1)).await.expect("down 1");
+    Migrator::down(&db, Some(2)).await.expect("down 2");
 
     // 旧い読み手が選ぶものと、矛盾の無い行の旗は up の前と同じ
     assert_eq!(rows(&db, POINTERS_BEFORE).await, before);

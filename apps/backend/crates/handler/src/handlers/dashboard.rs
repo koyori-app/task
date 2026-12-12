@@ -204,7 +204,7 @@ ORDER BY a.created_at DESC, a.id DESC LIMIT 3
     for row in recent {
         let user_id: Option<Uuid> = row.try_get("", "user_id")?;
         let username: Option<String> = row.try_get("", "username")?;
-        let account_kind: Option<String> = row.try_get("", "account_kind")?;
+        let account_kind: Option<entity::users::AccountKind> = row.try_get("", "account_kind")?;
         activities.push(DashboardActivity {
             activity: ActivityItem {
                 id: row.try_get("", "id")?,
@@ -215,7 +215,9 @@ ORDER BY a.created_at DESC, a.id DESC LIMIT 3
                     .with_timezone(&Utc),
                 user: user_id.map(|id| ActivityUser {
                     id,
-                    account_kind: account_kind.unwrap_or_else(|| "human".into()),
+                    account_kind: account_kind
+                        .unwrap_or(entity::users::AccountKind::Human)
+                        .into(),
                     name: username.unwrap_or_else(|| "unknown".into()),
                 }),
             },
