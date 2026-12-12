@@ -118,7 +118,6 @@ async fn returns_similar_titles_in_score_order_within_project() {
             "S{}",
             other_project.to_string()[..8].to_uppercase()
         )),
-        is_personal: Set(false),
         personal_owner_id: Set(None),
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),

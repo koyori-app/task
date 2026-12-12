@@ -759,7 +759,7 @@ pub async fn list_file_tasks(
                     id: project.id,
                     name: project.name.clone(),
                     key: project.key.clone(),
-                    is_personal: project.is_personal,
+                    is_personal: project.is_personal(),
                 },
                 status: MyTaskStatusInfo {
                     id: row.status_id,

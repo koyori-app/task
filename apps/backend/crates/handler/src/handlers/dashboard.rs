@@ -101,7 +101,7 @@ pub async fn get_dashboard(
         .filter(projects::Column::TenantId.eq(tenant_id))
         .filter(
             Condition::any()
-                .add(projects::Column::IsPersonal.eq(false))
+                .add(projects::Column::PersonalOwnerId.is_null())
                 .add(projects::Column::PersonalOwnerId.eq(auth.user_id)),
         )
         .order_by_asc(projects::Column::Name)

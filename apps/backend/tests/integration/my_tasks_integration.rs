@@ -80,7 +80,7 @@ async fn personal_project_is_created_once_under_concurrent_requests() {
 
     let personal = projects::Entity::find()
         .filter(projects::Column::TenantId.eq(tp.tenant_id))
-        .filter(projects::Column::IsPersonal.eq(true))
+        .filter(projects::Column::PersonalOwnerId.is_not_null())
         .count(&app.state.db)
         .await
         .unwrap();
@@ -105,7 +105,6 @@ async fn personal_project_owner_is_unique_in_db() {
         icon_url: Set(None),
         icon_storage_key: Set(None),
         key: Set(format!("DUP{}", &suffix[..4])),
-        is_personal: Set(true),
         personal_owner_id: Set(Some(user.id)),
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),

@@ -184,7 +184,7 @@ async fn fresh_database_gets_the_same_constraints() {
 async fn down_drops_the_constraints() {
     let db = existing_db("enum_checks_down").await;
     Migrator::up(&db, None).await.expect("up");
-    Migrator::down(&db, Some(1)).await.expect("down 1");
+    Migrator::down(&db, Some(2)).await.expect("down 2");
 
     assert!(rows(&db, CONSTRAINTS).await.is_empty());
     db.execute_unprepared("UPDATE forge_pull_requests SET state = 'draft'")

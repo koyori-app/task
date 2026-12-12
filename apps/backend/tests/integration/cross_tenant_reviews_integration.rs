@@ -79,7 +79,6 @@ async fn set_project_membership(app: &TestApp, id: Uuid, personal_owner: Option<
         .unwrap()
         .into();
     project.inherit_tenant_members = Set(false);
-    project.is_personal = Set(personal_owner.is_some());
     project.personal_owner_id = Set(personal_owner);
     project.update(&app.state.db).await.unwrap();
 }
