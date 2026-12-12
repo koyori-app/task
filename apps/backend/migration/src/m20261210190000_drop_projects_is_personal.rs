@@ -31,7 +31,8 @@ impl MigrationTrait for Migration {
         if !mismatched.is_empty() {
             return Err(DbErr::Custom(format!(
                 "is_personal と personal_owner_id が食い違うプロジェクトがある（id: {}）。\
-                 個人プロジェクトなら持ち主を入れ、共有プロジェクトなら personal_owner_id を NULL にしてから、\
+                 個人プロジェクトなら is_personal を真にして持ち主を入れ、\
+                 共有プロジェクトなら is_personal を偽にして personal_owner_id を NULL にしてから、\
                  up を流し直す",
                 mismatched.join(", ")
             )));

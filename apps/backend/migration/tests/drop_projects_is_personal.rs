@@ -39,8 +39,7 @@ async fn has_is_personal(db: &DatabaseConnection) -> bool {
 /// 対象の手前（704）まで流した DB に、利用者 3 人とテナント 2 つを入れる
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    let before = Migrator::migrations().len() as u32 - 1;
-    Migrator::up(&db, Some(before)).await.expect("up to 704");
+    Migrator::up(&db, Some(8)).await.expect("up to 704");
     assert!(!versions(&db).await.contains(&TARGET.to_string()));
     db.execute_unprepared(&format!(
         "INSERT INTO users (id, username, email)
@@ -137,11 +136,12 @@ async fn mismatched_rows_stop_the_migration_unchanged() {
     assert!(has_is_personal(&db).await);
     assert_eq!(index_def(&db).await, [OLD_INDEX]);
 
+    // 仕様書の案内どおり 2 つの列を揃える。片方の列だけでは直らない向き（持ち主の無い行を共有に、持ち主のある行を個人に）で直す
     db.execute_unprepared(&format!(
-        "UPDATE projects SET personal_owner_id = '{}' WHERE id = '{}';
-         UPDATE projects SET personal_owner_id = NULL WHERE id = '{}'",
-        id(3),
+        "UPDATE projects SET is_personal = false, personal_owner_id = NULL WHERE id = '{}';
+         UPDATE projects SET is_personal = true, personal_owner_id = '{}' WHERE id = '{}'",
         id(302),
+        id(2),
         id(303),
     ))
     .await
