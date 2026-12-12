@@ -1,6 +1,6 @@
 ---
 title: 要約コメントと Approve
-description: レビュー指摘の要約を GitHub・Forgejo の PR にコメント 1 本で出し、マージ可になったらレビュワー本人の名義で Approve し、未解決の High / Medium があれば指摘を出した本人の名義で変更要求を出す（GitLab の MR には、承認も変更要求もしない note を 1 本だけ置く）
+description: レビュー指摘の要約を GitHub・Forgejo の PR にコメント 1 本で出し、マージ可になったらレビュワー本人の名義で Approve し、未解決の High / Medium があれば指摘を出した本人の名義で変更要求を出す（GitLab の MR には、note を 1 本置き、未解決の High / Medium があれば Bot の名義で変更要求を付ける。承認はしない）
 status: implemented
 updated: 2026-12-07
 slug: dev/features/review-findings/github-comment
@@ -133,13 +133,21 @@ Forgejo と連携したプロジェクトでも、流れと判定は GitHub と�
 
 ### GitLab
 
-GitLab と連携したプロジェクトでは、MR に要約の note を 1 本置くだけで、承認も変更要求もしない。
+GitLab と連携したプロジェクトでは、MR に要約の note を 1 本置き、未解決の High / Medium があれば連携の Bot の名義で変更要求を付け、片付けば外す。承認はしない。
 
 - note は連携の Bot が書く。持ち主は Bot の数値の利用者 id で見分ける。目印があっても他人の note と GitLab が自ら付けた note は書き換えない
 - Bot では承認しない。Bot の承認は必須の承認の数に数えられうるので、空のラウンドで承認の条件まで満たせる（2026-10-10 の決定）。本人の名義の承認は、書き込める本人の token がまだ無いので出さない
+- 変更要求は GitHub の[変更要求](#変更要求)と同じ条件で付ける（要約のジョブが動き、MR が open で、最新ラウンドの `head_sha` が MR の今の head と同じで、High / Medium の未解決が 1 件以上ある）。名義は Bot である。本人の名義にしないのは、書き込める本人の token が無いためで、TASK-752 で見送っている
+- 付けるのは、下書きが 0 件の `POST .../merge_requests/:iid/draft_notes/bulk_publish` に `reviewer_state=requested_changes` を付けて撃つだけである。本文は送らず、要約の note と二重にならない。quick action と `@` の逃がしは本文を送る note にだけ要るので、この呼び出しには無い
+- reviewer の一覧（`GET .../reviewers`）を先に読み、撃たない場合がある。Bot の変更要求が既にあれば重ねない（system note が増える）。人の reviewer が居て Bot が居なければ撃たない。実機では、人の reviewer が 1 人付いた MR に撃っても、その人は外れず Bot も加わらず、状態は付かず system note だけが残った。人の判断と争わない向きは GitHub と同じである。撃った後にもう一度読み、付いたかをログに残す
+- reviewer が居ない MR では、撃つと Bot が reviewer に加わり、状態が `requested_changes` になる（実機で確かめた。GitLab 19.6.2）
+- 外すのは、マージ可になったとき（MR が open で、要約が「マージ可」と書く条件と同じ）に限る。先に reviewer の一覧を読み、Bot の状態が `requested_changes` のときだけ `reviewer_state=reviewed` を撃つ。`reviewed`・`unreviewed`・Bot が居ない・一覧を読めない、のときは撃たない（読めない理由はログに残す。`429`・`5xx` はジョブの再試行で一覧を読み直す）。条件で絞る訳は、`reviewed` を撃つたびに MR に system note（`SystemNoteService.reviewed`）が 1 件増え、Bot の状態が同じでも増えるためである。付ける側も同じで、`requested_changes` を撃つたびに system note（`SystemNoteService.requested_changes`）が増えるので、Bot の状態が既に `requested_changes` なら撃たない。撃つと Bot の状態は `reviewed` に上書きされ、画面の変更要求は外れる。Premium 以上では、merge を止める記録（`clear_requested_changes_on_review`）も消え、CE では何もしない。出典は GitLab v19.6.0-ee の `lib/api/draft_notes.rb` と `app/services/merge_requests/update_reviewer_state_service.rb`（状態が同じでも比べずに note を積む）である。実機では撃っていない。Bot は reviewer のまま残す。Free は reviewer が 1 人までで、人の reviewer は reviewer の一覧を置き換えて足すので、Bot が席を塞がない見込みだが、これは文書による
+- Free では、変更要求は merge を止めない（実機で、変更要求の付いた MR を merge できた）。GitLab の画面に reviewer の状態が出るだけである。Premium 以上では「変更要求で merge を止める」設定が効く。GitHub の今も、task の変更要求は表示だけで merge を止めていない
+- `reviewer_state` は GitLab v19.1.0-ee の `lib/api/draft_notes.rb` の `bulk_publish` に宣言が無く（`id` と `merge_request_iid` だけ）、19.1 では無視される。v19.6.0-ee の同じ file には `values: requested_changes reviewed` の宣言がある。無視される版では、撃っても記録が残らず、撃った後の読み直しで「付かなかった」と warn に残る。実機の 19.6.2 では効いた。`requested_changes` は MR を承認する権限（`approve_merge_request`）が要り、無ければ `reviewed` に落ちる（`update_reviewer_state_service.rb`、v19.6.0-ee）。その場合は変更要求が付かず、`reviewed` の記録が MR に残る。ジョブは失敗にならず、実機では Developer の Bot で効いた
+- Bot に MR を承認する権限が無いと、変更の要求は付かず、一度だけ試して諦める。撃っても Bot の状態が `requested_changes` にならなかった（外す時は `requested_changes` のまま）MR の head は、Redis に覚えて（TTL は 7 日）、同じ MR の同じ head では二度と撃たない。head が進めば、また一度だけ試す。覚えが消えても、次の要約で一度試し直すだけである（MR に記録が 1 件増える）。覚えを読めない時は撃たない。付けるのと外すのは別の覚えである。落ちた事は覚えた時に一度だけ warn に残す
 - GitLab は note の quick action（`/approve`・`/merge` など）も実行するので、本文の行頭の `/名前` は `\/名前` にして送る
 - 本文の `@` は通知にしない。GitLab の `@all` はプロジェクトの全員へ、`@group` は group の全員へ通知が飛び、字面では人か group かを見分けられないので、名前の字が続く `@` の直後には、全て幅ゼロの空白（U+200B）を挟んで送る。email にも挟まる。画面の字は変わらないが、note から写した字には見えない 1 文字が混じる。GitHub・Forgejo の要約は変えない
-- `401`・`403` は再送せずログに残し、`429`・`5xx` はジョブを再試行する
+- `401`・`403`・`404` は再送せずログに残し、`429`・`5xx` はジョブを再試行する（変更要求の付け外しも同じ。要約の note は先に更新済みで、再実行は同じ note の編集になる）
 
 ### 定数の現在値
 
@@ -155,6 +163,7 @@ GitLab と連携したプロジェクトでは、MR に要約の note を 1 本�
 
 - push で要約コメントを追従させない。webhook の push イベント処理が要り、受信基盤は既存（Issue の取り込みで使用中）である。別仕様で扱う
 - 変更要求と取り消しの `REQUEST_CHANGES` は、レビュワー本人が GitHub 上で見ると変更要求として残る。解消されて承認し直すまで、保護ブランチでは必須レビューを満たさない
+- GitLab の変更要求は Bot の名義で、人の reviewer が居る MR には付かない。本人の名義での変更要求と承認は、書き込める本人の token が要り、見送っている（TASK-752）
 - 人が task の変更要求を取り下げた（dismiss）commit は、マージ可になっても承認しない。`DISMISSED` は承認の取り下げと区別できず、人の判断と争わないため
 - PR 作者がレビュワーのときは GitHub が 422 で拒むので、Approve も変更要求も出さない。作者でない他のレビュワーには、その人の名義で出す
 - 再レビュー待ちは要約コメント（と承認）にだけ反映する。集計 API の `gate` と CLI のマージ前ゲートは、GitHub を呼ばない方針（[マージ可否](/dev/features/review-findings#マージ可否)）なので反映しない。待ちの間も `ready` になりうる
