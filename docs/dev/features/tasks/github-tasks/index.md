@@ -187,7 +187,7 @@ PR / MR の実体である。`UNIQUE (repository_id, number)` を張る。
 | `number` | INT | NOT NULL | GitHub / Forgejo の PR 番号、GitLab の MR `iid` |
 | `title` | VARCHAR | NOT NULL DEFAULT `''` | 表示用。webhook / API で取得できたときだけ埋まる |
 | `author_handle` | VARCHAR | NOT NULL DEFAULT `''` | ホスト上のアカウント名。webhook / API で取得できたときだけ埋まる |
-| `state` | VARCHAR | NOT NULL DEFAULT `'unknown'` | `open` / `closed` / `merged` / `unknown`。`unknown` はレビューラウンドの起票か、ホストから取得できなかった手動リンクだけで作られ、まだ webhook を受けていない行である |
+| `state` | VARCHAR | NOT NULL DEFAULT `'unknown'`, CHECK（`forge_pull_requests_state_check`） | `open` / `closed` / `merged` / `unknown`。`unknown` はレビューラウンドの起票か、ホストから取得できなかった手動リンクだけで作られ、まだ webhook を受けていない行である |
 | `head_sha` | VARCHAR(64) | NULLABLE | 最後に観測した head（40 桁か、SHA-256 の repo では 64 桁）。表示用の補助で、`review summary` のゲートの根拠にしない |
 | `html_url` | VARCHAR | NOT NULL DEFAULT `''` | |
 | `merged_at` | TIMESTAMPTZ | NULLABLE | |
@@ -215,7 +215,7 @@ PR とタスクのリンクである。`PRIMARY KEY (pull_request_id, task_id, s
 | `pull_request_id` | UUID | NOT NULL, FK→forge_pull_requests CASCADE | |
 | `task_id` | UUID | NOT NULL, FK→tasks CASCADE | |
 | `closes` | BOOLEAN | NOT NULL DEFAULT false | この参照元がクローズキーワード付きだったか |
-| `source` | VARCHAR | NOT NULL | `title` / `body` / `branch` / `manual`。再解析・手動操作の単位 |
+| `source` | VARCHAR | NOT NULL, CHECK（`forge_pull_request_links_source_check`） | `title` / `body` / `branch` / `manual`。再解析・手動操作の単位 |
 | `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() | |
 
 行は参照元ごとに 1 行である。同じタスクがタイトル・本文・ブランチ・手動リンクの複数経路から参照されることがある（タイトルに `ENG-42`、本文に `Closes ENG-42` 等）。上位の概念は次のとおりに集計で導く。
@@ -233,7 +233,7 @@ PR の役割を手で入れ替えた結果である。`PRIMARY KEY (pull_request
 |---|---|---|---|
 | `pull_request_id` | UUID | NOT NULL, FK→forge_pull_requests CASCADE | |
 | `task_id` | UUID | NOT NULL, FK→tasks CASCADE | |
-| `role` | VARCHAR | NOT NULL | `implementation` / `mention` |
+| `role` | VARCHAR | NOT NULL, CHECK（`forge_pull_request_roles_role_check`） | `implementation` / `mention` |
 | `set_by` | UUID | NULLABLE, FK→users SET NULL | 入れ替えた操作者 |
 | `created_at` / `updated_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() | |
 
@@ -424,7 +424,7 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 
 ### PUT /tasks/{id}/forge/pull-requests/{pull_request_id}/role
 
-リクエストは `{ "role": "implementation" }` の形である。`role` は `implementation` か `mention` で、それ以外は 400 を返す。
+リクエストは `{ "role": "implementation" }` の形である。`role` は `implementation` か `mention` で、それ以外は本文の読み取りで 422 を返す。
 
 - 成功すると 200 で、`GET /tasks/{id}/forge` の `pull_requests[]` と同じ形の PR を 1 件返す
 - その PR とタスクのリンクが 1 行も無ければ 404 を返し、何も書かない。リンクの行をロックしてから書くので、リンクを外す操作とは直列になる

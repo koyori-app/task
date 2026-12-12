@@ -33256,6 +33256,11 @@
   },
   "components": {
     "schemas": {
+      "AccountKind": {
+        "type": "string",
+        "description": "アカウントの種類",
+        "enum": ["human", "bot"]
+      },
       "ActivityItem": {
         "type": "object",
         "required": ["id", "event_type", "payload", "created_at"],
@@ -33311,7 +33316,12 @@
         "required": ["id", "name"],
         "properties": {
           "account_kind": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountKind"
+              }
+            ],
+            "x-or-unknown": true
           },
           "id": {
             "type": "string",
@@ -33321,6 +33331,11 @@
             "type": "string"
           }
         }
+      },
+      "ActorType": {
+        "type": "string",
+        "description": "操作した主体の種類",
+        "enum": ["user", "system"]
       },
       "AddAssigneeRequest": {
         "type": "object",
@@ -33587,7 +33602,12 @@
         "required": ["id", "username"],
         "properties": {
           "account_kind": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountKind"
+              }
+            ],
+            "x-or-unknown": true
           },
           "avatar_url": {
             "type": ["string", "null"]
@@ -33632,6 +33652,11 @@
           }
         }
       },
+      "AttachmentSource": {
+        "type": "string",
+        "description": "添付の出どころ",
+        "enum": ["manual", "body"]
+      },
       "AuditLogListResponse": {
         "type": "object",
         "required": ["logs"],
@@ -33659,7 +33684,12 @@
             "format": "uuid"
           },
           "actor_type": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ActorType"
+              }
+            ],
+            "x-or-unknown": true
           },
           "created_at": {
             "type": "string",
@@ -33790,7 +33820,12 @@
         "required": ["id", "tenant_id", "username", "account_kind", "is_suspended", "role"],
         "properties": {
           "account_kind": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountKind"
+              }
+            ],
+            "x-or-unknown": true
           },
           "id": {
             "type": "string",
@@ -34265,7 +34300,12 @@
         "required": ["id", "name"],
         "properties": {
           "account_kind": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountKind"
+              }
+            ],
+            "x-or-unknown": true
           },
           "avatar_url": {
             "type": ["string", "null"],
@@ -34766,7 +34806,7 @@
           },
           "sort": {},
           "view_type": {
-            "type": "string"
+            "$ref": "#/components/schemas/ViewType"
           }
         }
       },
@@ -34830,8 +34870,15 @@
             "description": "購読するイベント（1 つ以上）"
           },
           "format": {
-            "type": ["string", "null"],
-            "description": "`json`（既定）| `discord`"
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WebhookFormat",
+                "description": "省くと `json`"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "secret": {
             "type": "string",
@@ -35296,9 +35343,17 @@
             "type": "string"
           },
           "source": {
-            "type": "string",
-            "description": "結び付きの由来。`manual`（手動添付）または `body`（本文から抽出）",
-            "example": "body"
+            "oneOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AttachmentSource"
+                  }
+                ],
+                "x-or-unknown": true
+              }
+            ],
+            "description": "結び付きの由来。`manual`（手動添付）または `body`（本文から抽出）"
           },
           "status": {
             "$ref": "#/components/schemas/MyTaskStatusInfo"
@@ -36149,6 +36204,11 @@
           }
         }
       },
+      "IssueState": {
+        "type": "string",
+        "description": "ホストの Issue の状態",
+        "enum": ["open", "closed", "unknown"]
+      },
       "LabelExport": {
         "type": "object",
         "required": ["version", "labels"],
@@ -36214,6 +36274,11 @@
             "format": "uuid"
           }
         }
+      },
+      "LinkSource": {
+        "type": "string",
+        "description": "PR とタスクを結んだ参照元",
+        "enum": ["title", "body", "branch", "manual"]
       },
       "LinkTaskPullRequestRequest": {
         "type": "object",
@@ -36971,7 +37036,12 @@
         ],
         "properties": {
           "account_kind": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountKind"
+              }
+            ],
+            "x-or-unknown": true
           },
           "allowed_project_ids": {
             "type": ["array", "null"],
@@ -37335,7 +37405,12 @@
             "format": "date-time"
           },
           "view_type": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ViewType"
+              }
+            ],
+            "x-or-unknown": true
           }
         }
       },
@@ -37355,6 +37430,16 @@
             "type": "string"
           }
         }
+      },
+      "PullRequestRole": {
+        "type": "string",
+        "description": "PR がタスクに対して持つ役割。表示とレビュー待ちへの自動移動に使い、マージ時の自動完了（`closes`）とは別に持つ。",
+        "enum": ["implementation", "mention"]
+      },
+      "PullRequestState": {
+        "type": "string",
+        "description": "PR の状態。`merged` はホストの `merged_at` から決める",
+        "enum": ["open", "closed", "merged", "unknown"]
       },
       "ReactionSummary": {
         "type": "object",
@@ -37937,7 +38022,16 @@
             "description": "これまでのラウンド数"
           },
           "state": {
-            "type": "string",
+            "oneOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/PullRequestState"
+                  }
+                ],
+                "x-or-unknown": true
+              }
+            ],
             "description": "ホスト上の PR の状態（`open` / `closed` / `merged` / `unknown`）。\nPR 行（`forge_pull_requests`）が無い、または webhook をまだ受けていなければ `unknown`"
           },
           "unresolved": {
@@ -38247,8 +38341,7 @@
         "required": ["role"],
         "properties": {
           "role": {
-            "type": "string",
-            "description": "`implementation` / `mention`"
+            "$ref": "#/components/schemas/PullRequestRole"
           }
         }
       },
@@ -38541,9 +38634,17 @@
             "format": "int64"
           },
           "source": {
-            "type": "string",
-            "description": "添付の由来。`manual`（手動）または `body`（Drive の Markdown 本文から抽出）",
-            "example": "manual"
+            "oneOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/AttachmentSource"
+                  }
+                ],
+                "x-or-unknown": true
+              }
+            ],
+            "description": "添付の由来。`manual`（手動）または `body`（Drive の Markdown 本文から抽出）"
           },
           "url": {
             "type": "string"
@@ -38956,7 +39057,16 @@
             "type": "string"
           },
           "state": {
-            "type": "string",
+            "oneOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/IssueState"
+                  }
+                ],
+                "x-or-unknown": true
+              }
+            ],
             "description": "`open` / `closed` / `unknown`（同期で控えていない行）"
           }
         }
@@ -39036,19 +39146,37 @@
             "type": "string"
           },
           "role": {
-            "type": "string",
+            "oneOf": [
+              {
+                "allOf": [
+                  {
+                    "$ref": "#/components/schemas/PullRequestRole"
+                  }
+                ],
+                "x-or-unknown": true
+              }
+            ],
             "description": "このタスクに対する役割。`implementation`（このタスクを実装する PR）/ `mention`（触れているだけ）。\n手で入れ替えていればその値、無ければ題とリンクから決めた値"
           },
           "sources": {
             "type": "array",
             "items": {
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/LinkSource"
+                }
+              ],
+              "x-or-unknown": true
             },
-            "description": "このタスクを参照している箇所（`title` / `body` / `branch` / `manual`）。昇順"
+            "description": "このタスクを参照している箇所。昇順"
           },
           "state": {
-            "type": "string",
-            "description": "`open` / `closed` / `merged` / `unknown`"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestState"
+              }
+            ],
+            "x-or-unknown": true
           },
           "title": {
             "type": "string"
@@ -39073,8 +39201,12 @@
             "format": "int32"
           },
           "state": {
-            "type": "string",
-            "description": "`open` / `closed` / `merged` / `unknown`"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PullRequestState"
+              }
+            ],
+            "x-or-unknown": true
           }
         }
       },
@@ -40281,7 +40413,14 @@
           },
           "sort": {},
           "view_type": {
-            "type": ["string", "null"]
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ViewType"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -40363,7 +40502,14 @@
             }
           },
           "format": {
-            "type": ["string", "null"]
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WebhookFormat"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "is_active": {
             "type": ["boolean", "null"]
@@ -40382,7 +40528,12 @@
         "required": ["id", "username", "membership"],
         "properties": {
           "account_kind": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountKind"
+              }
+            ],
+            "x-or-unknown": true
           },
           "avatar_url": {
             "type": ["string", "null"]
@@ -40439,7 +40590,12 @@
         ],
         "properties": {
           "account_kind": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountKind"
+              }
+            ],
+            "x-or-unknown": true
           },
           "avatar_url": {
             "type": ["string", "null"]
@@ -40487,7 +40643,12 @@
         "required": ["id", "username"],
         "properties": {
           "account_kind": {
-            "type": "string"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AccountKind"
+              }
+            ],
+            "x-or-unknown": true
           },
           "avatar_url": {
             "type": ["string", "null"]
@@ -40551,6 +40712,11 @@
             }
           }
         }
+      },
+      "ViewType": {
+        "type": "string",
+        "description": "ビューの種類",
+        "enum": ["board", "list", "table"]
       },
       "WatcherListResponse": {
         "type": "object",
@@ -40626,6 +40792,11 @@
           }
         }
       },
+      "WebhookFormat": {
+        "type": "string",
+        "description": "送る本文の形式",
+        "enum": ["json", "discord"]
+      },
       "WebhookResponse": {
         "type": "object",
         "description": "Webhook。secret は返さない（作成時の応答だけ [`CreateWebhookResponse`] で平文を返す）。",
@@ -40661,8 +40832,12 @@
             "description": "打ち止めになった配信の連続回数。5 で `is_active` が false になる"
           },
           "format": {
-            "type": "string",
-            "description": "`json` | `discord`"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/WebhookFormat"
+              }
+            ],
+            "x-or-unknown": true
           },
           "id": {
             "type": "string",

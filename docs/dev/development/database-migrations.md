@@ -101,6 +101,17 @@ scripts/seaorm_generate.sh tasks,sprints
 | `tenant_members` | `role` | `TenantRole` |
 | `drive_files` | `storage_type` | `StorageType` |
 | `drive_folder_shares` | `permission` | `SharePermission` |
+| `users` | `account_kind` | `AccountKind` |
+| `webhooks` | `format` | `WebhookFormat` |
+| `forge_pull_requests` | `state` | `PullRequestState` |
+| `forge_pull_request_links` | `source` | `LinkSource` |
+| `forge_pull_request_roles` | `role` | `PullRequestRole` |
+| `task_attachments` | `source` | `AttachmentSource` |
+| `oauth_tokens` | `kind` | `TokenKind` |
+| `project_task_views` | `view_type` | `ViewType` |
+| `github_issue_links` | `github_state` | `IssueState` |
+| `reactions` | `target_type` | `TargetType` |
+| `audit_logs` | `actor_type` | `ActorType` |
 | `personal_tokens` | `scopes` | `ScopeList` |
 
 型の付け直しのほかに、次の修正も行う。
@@ -205,3 +216,56 @@ TASK-703 の `m20261210170000_status_category` は、`project_statuses` の `is_
 - PR からの自動移動の移動先は変わらない。旧い版も、`is_in_progress_state`・`is_review_state` が真の行のうち並び順が最初のものへ移していた
 - 上げる間は backend を止める。旧い版の backend は、新しいスキーマではステータスを読むエンドポイントが「列が無い」で失敗する
 - 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 5 列を戻す。`is_in_progress_state` と `is_review_state` は、区分ごとに並び順が最初の 1 行だけを真にする。同じ区分の 2 行目以降は、どちらも偽のステータスへ戻る。戻した列は表の末尾に付く
+
+## 種別の列に CHECK を足す版への上げ方
+
+TASK-704 の `m20261210180000_enum_value_checks` は、値の決まっている種別の 9 列に CHECK を足す。entity はこれらの列を enum で読むので、値の外の文字列がある行は読めない。列の型と既存の行は変えない。
+
+| 表 | 列 | 値 |
+|---|---|---|
+| `forge_pull_requests` | `state` | `open` / `closed` / `merged` / `unknown` |
+| `forge_pull_request_links` | `source` | `title` / `body` / `branch` / `manual` |
+| `forge_pull_request_roles` | `role` | `implementation` / `mention` |
+| `task_attachments` | `source` | `manual` / `body` |
+| `oauth_tokens` | `kind` | `access` / `refresh` |
+| `project_task_views` | `view_type` | `board` / `list` / `table` |
+| `github_issue_links` | `github_state` | `open` / `closed` / `unknown` |
+| `reactions` | `target_type` | `task` / `comment` |
+| `audit_logs` | `actor_type` | `user` / `system` |
+
+制約の名前は `<表>_<列>_check` である。`users.account_kind` と `webhooks.format` は初めから CHECK を持つので足さない。
+
+- 値の外の文字列がある行があると、`up` は何も変えずにエラーで止まる。エラーは `<表>.<列>` と見つかった値を並べる。行を直してから `up` を流し直す
+- `forge_pull_requests.state` はホストの文字列をそのまま保存していた。値の外の行があれば `unknown` に直す。次の PR イベントで埋め直る
+- 上げる間は backend を止める。止めずに流すと、検査と制約の追加の間に旧い版が値の外の行を書いたとき、`up` が制約違反で落ちる（同じトランザクションなので制約は 1 本も付かない）。上げた後に旧い版が値の外の状態を書くと、その webhook のジョブが失敗する
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 9 本の制約を消す
+
+上げる前に、次の SQL で値の外の行を確かめられる。0 行ならそのまま上げられる。
+
+```sql
+SELECT 'forge_pull_requests.state', state FROM forge_pull_requests
+ WHERE state NOT IN ('open', 'closed', 'merged', 'unknown')
+UNION ALL SELECT 'forge_pull_request_links.source', source FROM forge_pull_request_links
+ WHERE source NOT IN ('title', 'body', 'branch', 'manual')
+UNION ALL SELECT 'forge_pull_request_roles.role', role FROM forge_pull_request_roles
+ WHERE role NOT IN ('implementation', 'mention')
+UNION ALL SELECT 'task_attachments.source', source FROM task_attachments
+ WHERE source NOT IN ('manual', 'body')
+UNION ALL SELECT 'oauth_tokens.kind', kind FROM oauth_tokens
+ WHERE kind NOT IN ('access', 'refresh')
+UNION ALL SELECT 'project_task_views.view_type', view_type FROM project_task_views
+ WHERE view_type NOT IN ('board', 'list', 'table')
+UNION ALL SELECT 'github_issue_links.github_state', github_state FROM github_issue_links
+ WHERE github_state NOT IN ('open', 'closed', 'unknown')
+UNION ALL SELECT 'reactions.target_type', target_type FROM reactions
+ WHERE target_type NOT IN ('task', 'comment')
+UNION ALL SELECT 'audit_logs.actor_type', actor_type FROM audit_logs
+ WHERE actor_type NOT IN ('user', 'system');
+```
+
+PR の状態を直すときは次の SQL を流す。
+
+```sql
+UPDATE forge_pull_requests SET state = 'unknown'
+ WHERE state NOT IN ('open', 'closed', 'merged', 'unknown');
+```

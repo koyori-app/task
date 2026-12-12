@@ -6,7 +6,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
+import type { components } from '@/generated/api';
+
 import TaskForgeMergeEffectsBadge from '../TaskForgeMergeEffectsBadge.vue';
+
+type PullRequest = components['schemas']['TaskForgePullRequest'];
 
 enableAutoUnmount(afterEach);
 afterEach(() => {
@@ -24,14 +28,14 @@ const pullRequest = {
   number: 87,
   title: 'feat: OAuth 対応 TASK-1',
   author_handle: 'yupix',
-  state: 'merged',
+  state: 'merged' as PullRequest['state'],
   html_url: 'https://github.com/acme/backend/pull/87',
   merged_at: '2026-10-01T00:00:00Z',
   merge_effects_processed_at: null as string | null,
   commits_complete: false,
-  sources: ['body'],
+  sources: ['body'] as PullRequest['sources'],
   closes: true,
-  role: 'implementation',
+  role: 'implementation' as PullRequest['role'],
   head_branch: null,
   unresolved: null,
 };
@@ -70,7 +74,10 @@ function openDialog() {
 describe('TaskForgeMergeEffectsBadge', () => {
   it.each([
     ['処理済み', { merge_effects_processed_at: '2026-10-01T00:10:00Z' }],
-    ['マージされていない', { state: 'open', merged_at: null as unknown as string }],
+    [
+      'マージされていない',
+      { state: 'open' as PullRequest['state'], merged_at: null as unknown as string },
+    ],
   ])('%s PR には出さない', (_, overrides) => {
     const { wrapper } = mountBadge(overrides);
     expect(wrapper.find('[data-merge-effects-badge]').exists()).toBe(false);

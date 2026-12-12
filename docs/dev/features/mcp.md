@@ -275,7 +275,7 @@ UUID は確かめずに API へ渡す。
 |---|---|---|---|
 | `id` | UUID | 主キー | |
 | `grant_id` | UUID | `personal_tokens.id` を参照、削除は CASCADE | 元になる許可 |
-| `kind` | VARCHAR | NOT NULL | `access` か `refresh` |
+| `kind` | VARCHAR | NOT NULL, CHECK（`oauth_tokens_kind_check`） | `access` か `refresh` |
 | `token_hash` | VARCHAR | NOT NULL、UNIQUE | トークンの HMAC-SHA256 |
 | `expires_at` | TIMESTAMPTZ | NOT NULL | 期限 |
 | `consumed_at` | TIMESTAMPTZ | NULL 可 | リフレッシュトークンを新しいものに替えた時刻 |
