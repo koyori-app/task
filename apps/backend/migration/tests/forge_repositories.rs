@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, steps_down_to};
+use support::{position, rows, scratch_db, steps_down_to};
 
 const CHILDREN: [&str; 4] = [
     "forge_branch_links",
@@ -107,7 +107,9 @@ async fn pull_request(
 /// 対象の手前まで流した DB（既存の DB の形）に 4 表の行を入れる。`up` の前の控えも返す
 async fn existing_db(label: &str) -> (DatabaseConnection, Vec<String>) {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(3)).await.expect("up to 699");
+    Migrator::up(&db, Some(position("m20261210140000_forge_repositories")))
+        .await
+        .expect("up to 699");
     assert!(columns(&db, "forge_repositories").await.is_empty());
     let (a, b, c, user, task) = (id(301), id(302), id(303), id(1), id(501));
     db.execute_unprepared(&format!(
