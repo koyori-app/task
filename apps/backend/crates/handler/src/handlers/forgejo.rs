@@ -16,8 +16,8 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use rand::Rng;
+use sea_orm::TransactionTrait;
 use sea_orm::prelude::Uuid;
-use sea_orm::{ActiveModelTrait, TransactionTrait};
 
 use crate::AppState;
 use crate::error::AppError;
@@ -455,7 +455,8 @@ pub async fn connect_forgejo_repository(
             }
             None => None,
         };
-        let inserted = integration::new_forgejo(
+        let inserted = integration::insert_forgejo(
+            &txn,
             project_id,
             &host_url,
             &target.owner,
@@ -465,7 +466,6 @@ pub async fn connect_forgejo_repository(
             secret_enc,
             auth.user_id,
         )
-        .insert(&txn)
         .await;
         match inserted {
             Ok(_) => {}
@@ -759,7 +759,7 @@ pub async fn forgejo_webhook(
             .iter()
             .filter(|row| row.repo_owner != owner || row.repo_name != name)
         {
-            integration::rename_forgejo(&state.db, row.id, &owner, &name).await?;
+            integration::rename_forgejo(&state.db, row, &owner, &name).await?;
         }
     }
 

@@ -1140,10 +1140,19 @@ async fn a_job_enqueued_for_another_repository_clears_its_own_pending_flag() {
     .expect("mark pending");
 
     // 実行前に連携先を差し替える
+    let frontend = crate::common::ensure_forge_repository(
+        &app.state.db,
+        tp.project_id,
+        "github",
+        "https://github.com",
+        "acme",
+        "frontend",
+    )
+    .await;
     forge_integrations::Entity::update_many()
         .col_expr(
-            forge_integrations::Column::RepoName,
-            sea_orm::sea_query::Expr::value("frontend"),
+            forge_integrations::Column::RepositoryId,
+            sea_orm::sea_query::Expr::value(frontend),
         )
         .filter(forge_integrations::Column::ProjectId.eq(tp.project_id))
         .exec(&app.state.db)

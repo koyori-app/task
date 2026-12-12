@@ -3,6 +3,7 @@ pub use sea_orm_migration::prelude::*;
 mod m20261117000000_apalis_migration_history_schema;
 mod m20261210120000_initial_schema;
 mod m20261210130000_restore_unique_indexes;
+mod m20261210140000_forge_repositories;
 pub mod squash;
 
 pub use squash::adopt_squashed_history;
@@ -16,6 +17,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261117000000_apalis_migration_history_schema::Migration),
             Box::new(m20261210120000_initial_schema::Migration),
             Box::new(m20261210130000_restore_unique_indexes::Migration),
+            Box::new(m20261210140000_forge_repositories::Migration),
         ]
     }
 }

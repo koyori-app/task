@@ -1,7 +1,7 @@
 ---
 title: マイグレーション
 description: SeaORM エンティティをスキーマファーストで運用するためのマイグレーション手順とエンティティ再生成の流れ
-updated: 2026-12-10
+updated: 2026-12-11
 sidebar:
   order: 1
 ---
@@ -159,4 +159,13 @@ HAVING count(*) > 1;
 ```
 
 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してインデックスを落としてから、旧い版を起こす。流さないと、旧い版の CLI が適用記録にある知らない版で止まり、backend が起動しない。`down` は外したログイン名を戻さない。
+
+## リポジトリの表を足す版への上げ方
+
+TASK-700 の `m20261210140000_forge_repositories` は、`forge_pull_requests`・`forge_commits`・`forge_branch_links`・`forge_integrations` が持っていたリポジトリの列を `forge_repositories` に寄せる。
+
+- `up` は 4 つの表の既存の行からリポジトリの行を作り、各行を `repository_id` で結んでから、元の列を消す。行は消えない。1 本が 1 トランザクションなので、途中で止まれば何も変わらない
+- 上げる間は backend を止める。旧い版の backend は、新しいスキーマでは連携の読み書き（Webhook のジョブ、タスクの PR 一覧、連携の設定）が「列が無い」で失敗する。ジョブは再試行されるので、データは壊れない
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 4 つの表の列を元の値で戻し、`forge_repositories` を消す。戻した列は表の末尾に付く（列の並び順は戻らない）
+- TASK-699 より前の版まで戻すなら `down -n 2` を流す
 

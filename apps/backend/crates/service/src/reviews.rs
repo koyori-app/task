@@ -17,11 +17,12 @@ use sea_orm::{
     QueryFilter, QueryOrder, QuerySelect, Statement, prelude::Uuid,
 };
 
+use crate::forge::events::ForgeRepo;
 use crate::forge::integration::{self, Integration};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
-    forge_pull_requests, project_statuses, projects, review_findings, reviews, tasks,
-    tenant_members, tenants,
+    forge_pull_requests, forge_repositories, project_statuses, projects, review_findings, reviews,
+    tasks, tenant_members, tenants,
 };
 use payload::reviews::{ReviewGate, ReviewedPullRequest};
 
@@ -1682,26 +1683,28 @@ async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
     let pr_numbers: HashSet<_> = by_pr.keys().map(|(_, number)| *number).collect();
     let pull_requests = forge_pull_requests::Entity::find()
         .filter(Expr::cust_with_values(
-            "project_id = ANY($1)",
+            "forge_pull_requests.project_id = ANY($1)",
             [project_ids.into_iter().collect::<Vec<_>>()],
         ))
         .filter(Expr::cust_with_values(
-            "number = ANY($1)",
+            "forge_pull_requests.number = ANY($1)",
             [pr_numbers.into_iter().collect::<Vec<_>>()],
         ))
+        .find_also_related(forge_repositories::Entity)
         .all(db)
         .await?;
-    for row in pull_requests {
+    for (row, repository) in pull_requests {
         let repo = &repos[&row.project_id];
-        if row.host == repo.host
-            && row.host_url == repo.host_url
-            && row.repo_owner == repo.owner
-            && row.repo_name == repo.name
+        if let Some(repository) = repository
+            && repository.host == repo.host
+            && repository.host_url == repo.host_url
+            && repository.owner == repo.owner
+            && repository.name == repo.name
             && let Some(aggregate) = by_pr.get_mut(&(row.project_id, row.number))
         {
             let entry = &mut aggregate.pull_request;
             entry.state = row.state;
-            entry.host = Some(row.host);
+            entry.host = Some(repository.host);
             // レビューの起票で作った行は、webhook が届くまで URL が空
             entry.html_url = Some(row.html_url).filter(|url| !url.is_empty());
             entry.merged_at = row.merged_at.map(|at| at.with_timezone(&chrono::Utc));
@@ -1729,20 +1732,28 @@ pub async fn ensure_pull_request_row<C: ConnectionTrait>(
     if !repo.is_linked() {
         return Ok(());
     }
+    let repository_id = crate::forge::repository::ensure(
+        db,
+        project_id,
+        &ForgeRepo {
+            host: repo.host.clone(),
+            host_url: repo.host_url.clone(),
+            repo_owner: repo.owner.clone(),
+            repo_name: repo.name.clone(),
+        },
+    )
+    .await?;
     db.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
-        "INSERT INTO forge_pull_requests (id, project_id, host, host_url, repo_owner, repo_name, number,
+        "INSERT INTO forge_pull_requests (id, project_id, repository_id, number,
                                           title, author_handle, state, html_url, commits_complete,
                                           created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, '', '', 'unknown', '', false, now(), now())
-         ON CONFLICT (project_id, host, host_url, repo_owner, repo_name, number) DO NOTHING",
+         VALUES ($1, $2, $3, $4, '', '', 'unknown', '', false, now(), now())
+         ON CONFLICT (repository_id, number) DO NOTHING",
         [
             Uuid::new_v4().into(),
             project_id.into(),
-            repo.host.clone().into(),
-            repo.host_url.clone().into(),
-            repo.owner.clone().into(),
-            repo.name.clone().into(),
+            repository_id.into(),
             pr_number.into(),
         ],
     ))
@@ -1778,9 +1789,10 @@ pub async fn blocking_by_task_pull_request<C: ConnectionTrait>(
         "SELECT DISTINCT p.id AS pull_request_id, f.id AS finding_id, f.severity, f.state
          FROM forge_pull_request_links l
          JOIN forge_pull_requests p ON p.id = l.pull_request_id
-         JOIN reviews r ON r.project_id = p.project_id AND r.host = p.host
-                       AND r.host_url = p.host_url AND r.repo_owner = p.repo_owner
-                       AND r.repo_name = p.repo_name AND r.pr_number = p.number
+         JOIN forge_repositories fr ON fr.id = p.repository_id
+         JOIN reviews r ON r.project_id = p.project_id AND r.host = fr.host
+                       AND r.host_url = fr.host_url AND r.repo_owner = fr.owner
+                       AND r.repo_name = fr.name AND r.pr_number = p.number
          LEFT JOIN review_findings f ON f.review_id = r.id
          WHERE l.task_id = $1 AND p.project_id = $2",
         [task_id.into(), project_id.into()],

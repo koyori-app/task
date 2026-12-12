@@ -1196,7 +1196,14 @@ impl TestApp {
         .expect("session store");
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (router, _) = routes::create_routes().split_for_parts();
+        // ルーターの組み立てはスタックを 1MB 近く使う。大きな試験関数（フレームが数百 KB）の中から
+        // 呼ぶと、試験スレッドの 2MB を使い切るので、専用のスレッドで組み立てる
+        let (router, _) = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| routes::create_routes().split_for_parts())
+            .expect("spawn router builder")
+            .join()
+            .expect("build router");
         let router = router
             .with_state(state.clone())
             .layer(Extension(state.redis_client.clone()))
@@ -2203,7 +2210,8 @@ pub async fn insert_github_integration(
     created_by: Uuid,
 ) -> forge_integrations::Model {
     let now = chrono::Utc::now().into();
-    service::forge::integration::new_github(
+    service::forge::integration::insert_github(
+        db,
         project_id,
         installation_id,
         repo_owner,
@@ -2213,9 +2221,43 @@ pub async fn insert_github_integration(
         created_by,
         now,
     )
-    .insert(db)
     .await
     .expect("insert github integration")
+}
+
+/// リポジトリの行（`forge_repositories`）を、無ければ作って `id` を返す
+pub async fn ensure_forge_repository(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host: &str,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+) -> Uuid {
+    service::forge::repository::ensure(
+        db,
+        project_id,
+        &service::forge::events::ForgeRepo {
+            host: host.into(),
+            host_url: host_url.into(),
+            repo_owner: repo_owner.into(),
+            repo_name: repo_name.into(),
+        },
+    )
+    .await
+    .expect("ensure forge repository")
+}
+
+/// リポジトリの行。連携行や PR 行が指す名前を確かめるときに使う
+pub async fn forge_repository(
+    db: &sea_orm::DatabaseConnection,
+    id: Uuid,
+) -> entity::forge_repositories::Model {
+    entity::forge_repositories::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .expect("query forge repository")
+        .expect("forge repository row")
 }
 
 /// GitLab の連携行を DB へ直に入れる。`repo_owner` は入れ子の group を含みうる
@@ -2228,14 +2270,15 @@ pub async fn insert_gitlab_integration(
     repo_id: i64,
     created_by: Uuid,
 ) -> forge_integrations::Model {
+    let repository_id =
+        ensure_forge_repository(db, project_id, "gitlab", host_url, repo_owner, repo_name).await;
     forge_integrations::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),
         host: Set("gitlab".into()),
         host_url: Set(host_url.into()),
         installation_id: Set(None),
-        repo_owner: Set(repo_owner.into()),
-        repo_name: Set(repo_name.into()),
+        repository_id: Set(repository_id),
         access_token_enc: Set(None),
         token_expires_at: Set(None),
         repo_id: Set(Some(repo_id)),
@@ -2259,14 +2302,15 @@ pub async fn insert_forgejo_integration(
     repo_id: i64,
     created_by: Uuid,
 ) -> forge_integrations::Model {
+    let repository_id =
+        ensure_forge_repository(db, project_id, "forgejo", host_url, repo_owner, repo_name).await;
     forge_integrations::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),
         host: Set("forgejo".into()),
         host_url: Set(host_url.into()),
         installation_id: Set(None),
-        repo_owner: Set(repo_owner.into()),
-        repo_name: Set(repo_name.into()),
+        repository_id: Set(repository_id),
         access_token_enc: Set(None),
         token_expires_at: Set(None),
         repo_id: Set(Some(repo_id)),

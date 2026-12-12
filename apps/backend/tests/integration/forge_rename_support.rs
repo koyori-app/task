@@ -6,6 +6,7 @@ use entity::{
     forge_integrations, forge_pull_request_links, forge_pull_requests, review_findings, reviews,
 };
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+use service::forge::events::ForgeRepo;
 use uuid::Uuid;
 
 use crate::common::{TestApp, insert_extra_project};
@@ -86,13 +87,22 @@ async fn pull_request(
     number: i32,
 ) -> Uuid {
     let id = Uuid::new_v4();
+    let repository_id = service::forge::repository::ensure(
+        &app.state.db,
+        project_id,
+        &ForgeRepo {
+            host: host.0.into(),
+            host_url: host.1.into(),
+            repo_owner: name.0.into(),
+            repo_name: name.1.into(),
+        },
+    )
+    .await
+    .expect("ensure repository");
     forge_pull_requests::ActiveModel {
         id: Set(id),
         project_id: Set(project_id),
-        host: Set(host.0.into()),
-        host_url: Set(host.1.into()),
-        repo_owner: Set(name.0.into()),
-        repo_name: Set(name.1.into()),
+        repository_id: Set(repository_id),
         number: Set(number),
         title: Set(String::new()),
         author_handle: Set(String::new()),
@@ -121,8 +131,11 @@ pub(crate) async fn seed(
     task_id: Uuid,
     reviewer: Uuid,
 ) -> Seed {
+    let repo = service::forge::repository::get(&app.state.db, row.repository_id)
+        .await
+        .expect("repository");
     let host = (row.host.as_str(), row.host_url.as_str());
-    let name = (row.repo_owner.as_str(), row.repo_name.as_str());
+    let name = (repo.repo_owner.as_str(), repo.repo_name.as_str());
     let moved_rounds = vec![
         round(app, row.project_id, reviewer, Some(row.id), host, name, PR).await,
         round(app, row.project_id, reviewer, None, host, name, PR + 1).await,
@@ -173,15 +186,21 @@ async fn pull_request_name(app: &TestApp, id: Uuid) -> (String, String) {
         .await
         .expect("query pull request")
         .expect("pull request");
+    let repo = service::forge::repository::get(&app.state.db, row.repository_id)
+        .await
+        .expect("repository");
     assert_eq!(
         (
             row.head_repo_owner.as_deref(),
             row.head_repo_name.as_deref()
         ),
-        (Some(row.repo_owner.as_str()), Some(row.repo_name.as_str())),
+        (
+            Some(repo.repo_owner.as_str()),
+            Some(repo.repo_name.as_str())
+        ),
         "head のリポジトリも同じ名前へ"
     );
-    (row.repo_owner, row.repo_name)
+    (repo.repo_owner, repo.repo_name)
 }
 
 impl Seed {

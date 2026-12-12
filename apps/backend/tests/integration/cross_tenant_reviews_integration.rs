@@ -358,13 +358,19 @@ async fn cross_tenant_reviews_filters_current_repository_and_pages_aggregates() 
     .await
     .unwrap();
     for (repo, state) in [("current", "open"), ("old", "closed")] {
+        let repository_id = crate::common::ensure_forge_repository(
+            db,
+            tp.project_id,
+            "github",
+            "https://github.com",
+            "acme",
+            repo,
+        )
+        .await;
         forge_pull_requests::ActiveModel {
             id: Set(Uuid::new_v4()),
             project_id: Set(tp.project_id),
-            host: Set("github".into()),
-            host_url: Set("https://github.com".into()),
-            repo_owner: Set("acme".into()),
-            repo_name: Set(repo.into()),
+            repository_id: Set(repository_id),
             number: Set(1),
             title: Set(String::new()),
             author_handle: Set(String::new()),
