@@ -303,20 +303,20 @@ TASK-706 の `m20261210200000_icon_columns` は、アイコンとアバターの
 | `projects` | `icon_url` | `icon_storage_key` | `/v1/project-icons/{key}` | `projects_icon_storage_key_url_check` |
 | `users` | `avatar_url` | `avatar_storage_key` | `/v1/avatars/{key}` | `users_avatar_storage_key_url_check` |
 
-- 対応しない既存の行は、表示に使う URL を残して保存キーを `NULL` にする。直した行の数は表ごとに `NOTICE` へ出す。アプリはこの行を作らないので、通常は 0 行である。キーを外した画像の実体はストレージに残る
+- 対応しない既存の行は、表示に使う URL を残して保存キーを `NULL` にする。直した行の数は表ごとに `NOTICE` へ出す。アプリはこの行を作らないので、通常は 0 行である。外したキーは、表の名前・行の `id`・その時の URL と一緒に `retired_storage_keys` へ残す。画像の実体はストレージに残るので、この表のキーで後から回収できる
 - `labels` は保存キーを持たず、`icon_url` は初めから `NULL` 可の `text` なので変えない
-- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 3 本の制約を消し、`projects.icon_url` を `varchar` に戻し、`tenants.icon_url` の `NULL` を空文字にして既定値と `NOT NULL` を戻す。`NULL` にした保存キーは戻らない
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 3 本の制約を消し、`projects.icon_url` を `varchar` に戻し、`tenants.icon_url` の `NULL` を空文字にして既定値と `NOT NULL` を戻す。外した保存キーは `retired_storage_keys` から元の行へ戻し、その表を消す
 
 上げる前に、次の SQL で保存キーを外す行を確かめられる。
 
 ```sql
-SELECT 'tenants', id FROM tenants
+SELECT 'tenants', id, icon_storage_key FROM tenants
  WHERE icon_storage_key IS NOT NULL
    AND coalesce(right(icon_url, length(icon_storage_key) + 17), '') <> '/v1/tenant-icons/' || icon_storage_key
-UNION ALL SELECT 'projects', id FROM projects
+UNION ALL SELECT 'projects', id, icon_storage_key FROM projects
  WHERE icon_storage_key IS NOT NULL
    AND coalesce(right(icon_url, length(icon_storage_key) + 18), '') <> '/v1/project-icons/' || icon_storage_key
-UNION ALL SELECT 'users', id FROM users
+UNION ALL SELECT 'users', id, avatar_storage_key FROM users
  WHERE avatar_storage_key IS NOT NULL
    AND coalesce(right(avatar_url, length(avatar_storage_key) + 12), '') <> '/v1/avatars/' || avatar_storage_key;
 ```

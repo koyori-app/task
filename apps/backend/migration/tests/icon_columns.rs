@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{position, rows, scratch_db, versions};
+use support::{after, position, rows, scratch_db, versions};
 
 const TARGET: &str = "m20261210200000_icon_columns";
 const CHECKS: &str = "SELECT conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
@@ -19,6 +19,23 @@ const PROJECTS: &str = "SELECT id::text || ' ' || coalesce(icon_url, '-') || ' '
          || coalesce(icon_storage_key, '-') FROM projects ORDER BY id";
 const USERS: &str = "SELECT id::text || ' ' || coalesce(avatar_url, '-') || ' '
          || coalesce(avatar_storage_key, '-') FROM users ORDER BY id";
+
+const RETIRED: &str =
+    "SELECT table_name || ' ' || row_id || ' ' || storage_key || ' ' || coalesce(url, '-')
+                         FROM retired_storage_keys ORDER BY table_name, row_id";
+
+/// `existing_db` の合わない行から外れるキー
+fn retired() -> Vec<String> {
+    vec![
+        format!("projects {} k2 https://cdn.example/a.png", id(302)),
+        format!("projects {} k3 -", id(303)),
+        format!("tenants {} k3 https://cdn.example/a.png", id(103)),
+        format!("tenants {} k4 -", id(104)),
+        format!("users {} k2 https://avatars.example/u2", id(2)),
+        format!("users {} k3 -", id(3)),
+        format!("users {} k4 https://x.example/v1/avatars/other", id(4)),
+    ]
+}
 
 fn id(n: u32) -> String {
     format!("00000000-0000-0000-0000-{n:012}")
@@ -181,6 +198,8 @@ async fn existing_database_keeps_urls_and_clears_mismatched_keys() {
             "tenants.icon_url text YES -"
         ]
     );
+    // 外したキーは表・行・URL と一緒に残る（ストレージの実体を後から回収できる）
+    assert_eq!(rows(&db, RETIRED).await, retired());
 }
 
 #[tokio::test]
@@ -194,6 +213,7 @@ async fn fresh_and_existing_databases_reach_the_same_schema() {
     assert_eq!(checks.len(), 3, "{checks:?}");
     assert_eq!(rows(&existing, CHECKS).await, checks);
     assert_eq!(rows(&existing, COLUMNS).await, rows(&fresh, COLUMNS).await);
+    assert_eq!(rows(&fresh, RETIRED).await, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -274,8 +294,7 @@ async fn down_restores_the_columns_and_up_runs_again() {
     Migrator::up(&db, None).await.expect("up");
 
     // 後ろに足された版ごと、対象まで戻す
-    let after = Migrator::migrations().len() as u32 - position(TARGET);
-    Migrator::down(&db, Some(after))
+    Migrator::down(&db, Some(after(TARGET)))
         .await
         .expect("down to before");
     assert_eq!(
@@ -294,8 +313,27 @@ async fn down_restores_the_columns_and_up_runs_again() {
         .await,
         ["2"]
     );
+    // 外したキーは元の行へ戻る
+    assert_eq!(
+        rows(&db, USERS).await,
+        [
+            format!("{} https://x.example/v1/avatars/k1 k1", id(1)),
+            format!("{} https://avatars.example/u2 k2", id(2)),
+            format!("{} - k3", id(3)),
+            format!("{} https://x.example/v1/avatars/other k4", id(4)),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT count(*)::text FROM pg_tables WHERE tablename = 'retired_storage_keys'"
+        )
+        .await,
+        ["0"]
+    );
 
     Migrator::up(&db, None).await.expect("up again");
+    assert_eq!(rows(&db, RETIRED).await, retired());
     assert_eq!(rows(&db, CHECKS).await.len(), 3);
     assert_eq!(
         rows(

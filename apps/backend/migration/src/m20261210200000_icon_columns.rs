@@ -3,7 +3,8 @@
 //! - `tenants.icon_url` を他の表と同じ NULL 可の `text` にし、空文字（画像なし）を NULL にする
 //! - `projects.icon_url` を `text` にする
 //! - 保存キーがある行は、URL の列がその配信 URL（`/v1/<種別>/{key}`）で終わることを CHECK で縛る。
-//!   合わない既存の行は、表示の正である URL を残して保存キーを NULL にする
+//!   合わない既存の行は、表示の正である URL を残して保存キーを NULL にする。外したキーは
+//!   `retired_storage_keys` に表・行と一緒に残し、ストレージの実体を後から回収できるようにする
 
 use sea_orm_migration::prelude::*;
 
@@ -41,7 +42,15 @@ impl MigrationTrait for Migration {
         let mut sql = String::from(
             "ALTER TABLE tenants ALTER COLUMN icon_url DROP DEFAULT, ALTER COLUMN icon_url DROP NOT NULL;
              UPDATE tenants SET icon_url = NULL WHERE icon_url = '';
-             ALTER TABLE projects ALTER COLUMN icon_url TYPE text;",
+             ALTER TABLE projects ALTER COLUMN icon_url TYPE text;
+             CREATE TABLE retired_storage_keys (
+                 table_name text NOT NULL,
+                 row_id uuid NOT NULL,
+                 storage_key text NOT NULL,
+                 url text,
+                 retired_at timestamptz NOT NULL DEFAULT now(),
+                 PRIMARY KEY (table_name, row_id)
+             );",
         );
         for (table, url, key, prefix, name) in PAIRS {
             // 配信 URL で終わる。URL が NULL だと式が NULL になって CHECK を通るので、NOT NULL も要る
@@ -52,6 +61,9 @@ impl MigrationTrait for Migration {
                 "DO $$
                  DECLARE cleared bigint;
                  BEGIN
+                     INSERT INTO retired_storage_keys (table_name, row_id, storage_key, url)
+                     SELECT '{table}', id, {key}, {url} FROM {table}
+                      WHERE {key} IS NOT NULL AND NOT {matches};
                      UPDATE {table} SET {key} = NULL WHERE {key} IS NOT NULL AND NOT {matches};
                      GET DIAGNOSTICS cleared = ROW_COUNT;
                      RAISE NOTICE '{table}.{key}: 配信 URL と合わない % 行の保存キーを NULL にした', cleared;
@@ -64,15 +76,18 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        // NULL にした保存キーは戻らない
+        // NULL にした保存キーは、残しておいた表から戻す
         let mut sql = String::new();
-        for (table, _, _, _, name) in PAIRS {
+        for (table, _, key, _, name) in PAIRS {
             sql.push_str(&format!(
-                "ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {name};"
+                "ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {name};
+                 UPDATE {table} t SET {key} = r.storage_key FROM retired_storage_keys r
+                  WHERE r.table_name = '{table}' AND r.row_id = t.id AND t.{key} IS NULL;"
             ));
         }
         sql.push_str(
-            "ALTER TABLE projects ALTER COLUMN icon_url TYPE character varying;
+            "DROP TABLE retired_storage_keys;
+             ALTER TABLE projects ALTER COLUMN icon_url TYPE character varying;
              UPDATE tenants SET icon_url = '' WHERE icon_url IS NULL;
              ALTER TABLE tenants ALTER COLUMN icon_url SET DEFAULT '', ALTER COLUMN icon_url SET NOT NULL;",
         );
