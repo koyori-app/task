@@ -59,3 +59,9 @@ pub fn position(name: &str) -> u32 {
         .position(|m| m.name() == name)
         .expect("migration") as u32
 }
+
+/// `name` から後ろの本数（`Migrator::down(db, Some(n))` で `name` の手前まで戻せる）
+pub fn after(name: &str) -> u32 {
+    use migration::{Migrator, MigratorTrait};
+    Migrator::migrations().len() as u32 - position(name)
+}

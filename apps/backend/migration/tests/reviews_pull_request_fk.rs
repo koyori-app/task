@@ -5,7 +5,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db};
+use support::{after, position, rows, scratch_db};
 
 const GITHUB: &str = "'github', 'https://github.com'";
 const FORGEJO: &str = "'forgejo', 'https://code.example'";
@@ -118,7 +118,12 @@ async fn short_ids(db: &DatabaseConnection, condition: &str) -> Vec<String> {
 /// 対象の手前まで流した DB（既存の DB の形）にラウンドを入れる。`up` の前の控えも返す
 async fn existing_db(label: &str) -> (DatabaseConnection, Vec<String>) {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(4)).await.expect("up to 700");
+    Migrator::up(
+        &db,
+        Some(position("m20261210150000_reviews_pull_request_fk")),
+    )
+    .await
+    .expect("up to before");
     assert!(columns(&db, "reviews").await.contains(&"pr_number".into()));
     let (a, b, user, repo, integration) = (id(301), id(302), id(1), id(401), id(601));
     db.execute_unprepared(&format!(
@@ -411,7 +416,9 @@ async fn down_restores_the_columns_and_up_migrates_again() {
     let pull_requests = count(&db, "forge_pull_requests").await;
 
     // 後ろの増分（オーナーの所属行・ステータスの区分・種別の CHECK・is_personal の削除）と合わせて 5 本戻す
-    Migrator::down(&db, Some(6)).await.expect("down 6");
+    Migrator::down(&db, Some(after("m20261210150000_reviews_pull_request_fk")))
+        .await
+        .expect("down");
 
     let columns = columns(&db, "reviews").await;
     assert!(!columns.contains(&"pull_request_id".into()));
