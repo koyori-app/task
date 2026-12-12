@@ -149,7 +149,7 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 | `username` | ユーザー名。一意制約は無い |
 | `bio` | 自己紹介。空文字が有効な値である |
 | `avatar_url` | アバターの URL |
-| `avatar_storage_key` | アップロードした画像のキー。URL を指定しているときは `NULL` |
+| `avatar_storage_key` | アップロードした画像のキー。URL を指定しているときは `NULL`。キーがあるとき `avatar_url` はその配信 URL（`/v1/avatars/{key}` で終わる）であり、CHECK（`users_avatar_storage_key_url_check`）が縛る |
 | `developer_mode` | 開発者モード（`boolean`、既定 `false`） |
 
 `username` / `bio` / `avatar_url` / `avatar_storage_key` / `developer_mode`、部署・役職・チームの列、Device Token の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
