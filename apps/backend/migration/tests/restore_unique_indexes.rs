@@ -12,7 +12,7 @@ const INDEXDEFS: [&str; 2] = [
      USING btree (provider, instance_url, provider_login) NULLS NOT DISTINCT \
      WHERE (provider_login IS NOT NULL)",
     "CREATE UNIQUE INDEX idx_projects_personal_owner ON public.projects \
-     USING btree (tenant_id, personal_owner_id) WHERE (is_personal = true)",
+     USING btree (tenant_id, personal_owner_id) WHERE (personal_owner_id IS NOT NULL)",
 ];
 const HOLDERS: &str =
     "SELECT provider_user_id::text FROM oauth_connections WHERE provider_login = 'dup' ORDER BY 1";
@@ -99,6 +99,24 @@ async fn project(
     .map(|_| ())
 }
 
+/// 全部流した DB（`is_personal` の列が無い）用の [`project`]
+async fn project_now(
+    db: &DatabaseConnection,
+    n: u32,
+    tenant: u32,
+    personal_owner: Option<u32>,
+) -> Result<(), DbErr> {
+    db.execute_unprepared(&format!(
+        "INSERT INTO projects (id, name, tenant_id, key, personal_owner_id)
+         VALUES ('{}', 'p{n}', '{}', 'K{n}', {})",
+        id(300 + n),
+        id(tenant),
+        quoted(personal_owner.map(id).as_deref()),
+    ))
+    .await
+    .map(|_| ())
+}
+
 /// 同じ `(github, NULL, 'dup')` の 3 行。新しい時刻の 2 行のうち id の大きい方は `p3`、古い行は id が最大の `p9`
 async fn duplicated_logins(db: &DatabaseConnection) {
     for (n, updated_at) in [(2, "2026-02-01"), (3, "2026-02-01"), (9, "2026-01-01")] {
@@ -114,8 +132,8 @@ async fn fresh_database_gets_both_indexes_and_down_drops_them() {
     Migrator::up(&db, None).await.expect("up");
     assert_eq!(indexdefs(&db).await, INDEXDEFS);
 
-    // 後ろの増分（forge_repositories・reviews の FK・オーナーの所属行・ステータスの区分・種別の CHECK）と合わせて 6 本戻す
-    Migrator::down(&db, Some(6)).await.expect("down 6");
+    // 後ろの増分（forge_repositories・reviews の FK・オーナーの所属行・ステータスの区分・種別の CHECK・is_personal の削除）と合わせて 7 本戻す
+    Migrator::down(&db, Some(7)).await.expect("down 7");
     assert!(indexdefs(&db).await.is_empty());
     assert_eq!(versions(&db).await, [APALIS, INITIAL]);
 
@@ -229,11 +247,15 @@ async fn indexes_refuse_duplicates_only() {
         .await
         .expect("no login");
 
-    project(&db, 1, 101, Some(1)).await.expect("personal");
+    project_now(&db, 1, 101, Some(1)).await.expect("personal");
     refused(
-        project(&db, 2, 101, Some(1)).await,
+        project_now(&db, 2, 101, Some(1)).await,
         "idx_projects_personal_owner",
     );
-    project(&db, 3, 102, Some(1)).await.expect("other tenant");
-    project(&db, 4, 101, Some(2)).await.expect("other owner");
+    project_now(&db, 3, 102, Some(1))
+        .await
+        .expect("other tenant");
+    project_now(&db, 4, 101, Some(2))
+        .await
+        .expect("other owner");
 }

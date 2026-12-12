@@ -93,7 +93,6 @@ pub(crate) async fn get_or_create_personal_project(
     }
     if let Some(existing) = projects::Entity::find()
         .filter(projects::Column::TenantId.eq(tenant_id))
-        .filter(projects::Column::IsPersonal.eq(true))
         .filter(projects::Column::PersonalOwnerId.eq(user_id))
         .one(&state.db)
         .await?
@@ -115,7 +114,6 @@ pub(crate) async fn get_or_create_personal_project(
         // txn 内で再確認（並行リクエストが先に作成した場合に対応）
         if let Some(existing) = projects::Entity::find()
             .filter(projects::Column::TenantId.eq(tenant_id))
-            .filter(projects::Column::IsPersonal.eq(true))
             .filter(projects::Column::PersonalOwnerId.eq(user_id))
             .one(&txn)
             .await?
@@ -134,7 +132,6 @@ pub(crate) async fn get_or_create_personal_project(
             icon_url: Set(None),
             icon_storage_key: Set(None),
             key: Set(key.clone()),
-            is_personal: Set(true),
             personal_owner_id: Set(Some(user_id)),
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
@@ -249,9 +246,9 @@ pub(crate) fn build_my_task_item(
             id: project.id,
             name: project.name.clone(),
             key: project.key.clone(),
-            is_personal: project.is_personal,
+            is_personal: project.is_personal(),
         },
-        is_personal: project.is_personal,
+        is_personal: project.is_personal(),
     }
 }
 
@@ -337,7 +334,7 @@ pub async fn list_my_tasks(
             "EXISTS (
                 SELECT 1 FROM projects
                 WHERE projects.id = tasks.project_id
-                  AND projects.is_personal = false
+                  AND projects.personal_owner_id IS NULL
             )",
         ));
     }

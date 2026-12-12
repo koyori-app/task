@@ -98,7 +98,7 @@ pub async fn is_project_member<C: ConnectionTrait>(
 ///
 /// 個人プロジェクト（Inbox）の本人の行は `my_tasks::seed_personal_project_defaults` が
 /// 自動で作るもので、管理者が手で置いた ACE ではない。テナントに居る間の入口は
-/// `project_is_open_or_member` の `is_personal` 分岐（本人なら通す）が担うので、
+/// `project_is_open_or_member` の個人プロジェクトの分岐（本人なら通す）が担うので、
 /// この行は継承（在籍）が前提の付随物にすぎない。除名の後まで効かせると、
 /// テナントを去った人がそのテナントの Inbox に客分として入り続け、テナント一覧に
 /// Guest として出て、2FA 強制の対象にもなる。客分の判定はすべてここを通し、
@@ -114,7 +114,7 @@ pub async fn is_shared_project_explicit_member<C: ConnectionTrait>(
     Ok(projects::Entity::find_by_id(project_id)
         .one(db)
         .await?
-        .is_some_and(|p| !p.is_personal))
+        .is_some_and(|p| !p.is_personal()))
 }
 
 /// project-only の客分として関わるテナント（自分が `project_members` に明示指定されている
@@ -139,7 +139,7 @@ pub async fn guest_tenant_ids<C: ConnectionTrait>(
     }
     Ok(projects::Entity::find()
         .filter(projects::Column::Id.is_in(project_ids))
-        .filter(projects::Column::IsPersonal.eq(false))
+        .filter(projects::Column::PersonalOwnerId.is_null())
         .select_only()
         .column(projects::Column::TenantId)
         .distinct()
@@ -174,7 +174,7 @@ pub async fn explicit_member_project_ids<C: ConnectionTrait>(
     Ok(projects::Entity::find()
         .filter(projects::Column::Id.is_in(project_ids))
         .filter(projects::Column::TenantId.eq(tenant_id))
-        .filter(projects::Column::IsPersonal.eq(false))
+        .filter(projects::Column::PersonalOwnerId.is_null())
         .select_only()
         .column(projects::Column::Id)
         .into_tuple::<Uuid>()
@@ -193,14 +193,13 @@ pub async fn explicit_member_project_ids<C: ConnectionTrait>(
 /// - 継承しないなら、載っている人だけが入れる
 /// - 個人プロジェクト（Inbox）は継承の対象外で、本人だけが入れる。作成時には本人が
 ///   `project_members` に入る（`my_tasks::seed_personal_project_defaults`）が、テナントメンバーの
-///   削除や利用者の削除でその行は消えうるため、行の有無に頼らず `is_personal` で閉じる
+///   削除や利用者の削除でその行は消えうるため、行の有無に頼らず持ち主の有無で閉じる
 pub fn tenant_member_can_enter(
     project: &projects::Model,
     user_id: Uuid,
     listed_in_project: bool,
 ) -> bool {
     can_enter(
-        project.is_personal,
         project.personal_owner_id,
         project.inherit_tenant_members,
         user_id,
@@ -209,7 +208,6 @@ pub fn tenant_member_can_enter(
 }
 
 fn can_enter(
-    is_personal: bool,
     personal_owner_id: Option<Uuid>,
     inherit_tenant_members: bool,
     user_id: Uuid,
@@ -218,10 +216,10 @@ fn can_enter(
     if listed_in_project {
         return true;
     }
-    if is_personal {
-        return personal_owner_id == Some(user_id);
+    match personal_owner_id {
+        Some(owner) => owner == user_id,
+        None => inherit_tenant_members,
     }
-    inherit_tenant_members
 }
 
 /// 要求 1 回分の所属と 2FA の射影（TASK-642）。テナント・在籍・指定プロジェクト・
@@ -242,7 +240,6 @@ pub struct TenantAccessSnapshot {
 pub struct ProjectAccessFacts {
     /// プロジェクトが要求のテナントに属するか。別テナントの明示 guest と無関係者を区別する
     pub in_tenant: bool,
-    pub is_personal: bool,
     personal_owner_id: Option<Uuid>,
     inherit_tenant_members: bool,
     /// `project_members` に明示指定があるか
@@ -253,7 +250,6 @@ impl ProjectAccessFacts {
     /// [`tenant_member_can_enter`] と同じ決まり
     pub fn tenant_member_can_enter(&self, user_id: Uuid) -> bool {
         can_enter(
-            self.is_personal,
             self.personal_owner_id,
             self.inherit_tenant_members,
             user_id,
@@ -263,7 +259,12 @@ impl ProjectAccessFacts {
 
     /// [`is_shared_project_explicit_member`] と同じ決まり
     pub fn is_shared_explicit_member(&self) -> bool {
-        self.listed && !self.is_personal
+        self.listed && !self.is_personal()
+    }
+
+    /// 個人プロジェクト（Inbox）か。持ち主がいることがその印
+    pub fn is_personal(&self) -> bool {
+        self.personal_owner_id.is_some()
     }
 }
 
@@ -289,7 +290,7 @@ pub async fn tenant_access_snapshot<C: ConnectionTrait>(
                         WHERE tm.tenant_id = t.id AND tm.user_id = $2) AS is_tenant_member,
                 p.id AS project_id,
                 p.tenant_id = t.id AS project_in_tenant,
-                p.is_personal, p.personal_owner_id, p.inherit_tenant_members,
+                p.personal_owner_id, p.inherit_tenant_members,
                 EXISTS (SELECT 1 FROM project_members pm
                         WHERE pm.project_id = p.id AND pm.user_id = $2) AS listed,
                 (($4 AND EXISTS (SELECT 1 FROM totp_credentials tc
@@ -312,7 +313,6 @@ pub async fn tenant_access_snapshot<C: ConnectionTrait>(
     let project = match row.try_get::<Option<Uuid>>("", "project_id")? {
         Some(_) => Some(ProjectAccessFacts {
             in_tenant: row.try_get("", "project_in_tenant")?,
-            is_personal: row.try_get("", "is_personal")?,
             personal_owner_id: row.try_get("", "personal_owner_id")?,
             inherit_tenant_members: row.try_get("", "inherit_tenant_members")?,
             listed: row.try_get("", "listed")?,
@@ -362,7 +362,7 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
         .collect();
 
     let shared_projects = projects::Entity::find()
-        .filter(projects::Column::IsPersonal.eq(false))
+        .filter(projects::Column::PersonalOwnerId.is_null())
         .filter(projects::Column::Id.in_subquery(project_memberships.into_query()));
     let related_tenants = Condition::any()
         .add(tenants::Column::Id.in_subquery(tenant_memberships.into_query()))
@@ -429,7 +429,7 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
                 || if roles.contains_key(&tenant.id) {
                     tenant_member_can_enter(project, user_id, listed)
                 } else {
-                    !project.is_personal && listed
+                    !project.is_personal() && listed
                 }
         })
         .collect();
@@ -579,8 +579,8 @@ pub async fn owned_or_member_visible_projects<C: ConnectionTrait>(
                            WHERE tm.tenant_id = t.id AND tm.user_id = $1 AND tm.role = 'Owner')
                    OR EXISTS (SELECT 1 FROM project_members pm
                               WHERE pm.project_id = p.id AND pm.user_id = $1)
-                   OR (p.is_personal AND p.personal_owner_id = $1)
-                   OR (NOT p.is_personal AND p.inherit_tenant_members))"#,
+                   OR p.personal_owner_id = $1
+                   OR (p.personal_owner_id IS NULL AND p.inherit_tenant_members))"#,
             [user_id.into(), totp_enabled.into()],
         ))
         .await?;
@@ -621,7 +621,7 @@ pub async fn project_accessible_user_ids<C: ConnectionTrait>(
         .into_iter()
         .collect();
     // 個人プロジェクトに本人の行が無い時は、テナントの在籍を問わず本人だけを宛先にする（従来どおり）
-    if project.is_personal && members.is_empty() {
+    if project.is_personal() && members.is_empty() {
         return Ok(project.personal_owner_id.into_iter().collect());
     }
 
