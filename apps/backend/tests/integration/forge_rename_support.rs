@@ -6,10 +6,9 @@ use entity::{
     forge_integrations, forge_pull_request_links, forge_pull_requests, review_findings, reviews,
 };
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
-use service::forge::events::ForgeRepo;
 use uuid::Uuid;
 
-use crate::common::{TestApp, insert_extra_project};
+use crate::common::{TestApp, insert_extra_project, review_pull_request};
 
 /// 試験で使う PR の番号
 pub(crate) const PR: i32 = 5;
@@ -36,22 +35,26 @@ async fn round(
     app: &TestApp,
     project_id: Uuid,
     reviewer: Uuid,
-    integration_id: Option<Uuid>,
     host: (&str, &str),
     name: (&str, &str),
     number: i32,
 ) -> Uuid {
     let id = Uuid::new_v4();
+    let pull_request_id = review_pull_request(
+        &app.state.db,
+        project_id,
+        host.0,
+        host.1,
+        name.0,
+        name.1,
+        number,
+    )
+    .await;
     reviews::ActiveModel {
         id: Set(id),
         project_id: Set(project_id),
-        integration_id: Set(integration_id),
-        host: Set(host.0.into()),
-        host_url: Set(host.1.into()),
-        repo_owner: Set(name.0.into()),
-        repo_name: Set(name.1.into()),
+        pull_request_id: Set(pull_request_id),
         reviewer_id: Set(reviewer),
-        pr_number: Set(number),
         round: Set(1),
         head_sha: Set("a".repeat(40)),
         summary: Set(String::new()),
@@ -86,39 +89,28 @@ async fn pull_request(
     name: (&str, &str),
     number: i32,
 ) -> Uuid {
-    let id = Uuid::new_v4();
-    let repository_id = service::forge::repository::ensure(
+    // ラウンドが先に作った行があればそれを使う
+    let id = review_pull_request(
         &app.state.db,
         project_id,
-        &ForgeRepo {
-            host: host.0.into(),
-            host_url: host.1.into(),
-            repo_owner: name.0.into(),
-            repo_name: name.1.into(),
-        },
+        host.0,
+        host.1,
+        name.0,
+        name.1,
+        number,
     )
-    .await
-    .expect("ensure repository");
+    .await;
     forge_pull_requests::ActiveModel {
         id: Set(id),
-        project_id: Set(project_id),
-        repository_id: Set(repository_id),
-        number: Set(number),
-        title: Set(String::new()),
-        author_handle: Set(String::new()),
         state: Set("open".into()),
-        html_url: Set(String::new()),
-        commits_complete: Set(false),
         // 同じリポジトリの枝からの PR
         head_repo_owner: Set(Some(name.0.into())),
         head_repo_name: Set(Some(name.1.into())),
-        created_at: Set(Utc::now().into()),
-        updated_at: Set(Utc::now().into()),
         ..Default::default()
     }
-    .insert(&app.state.db)
+    .update(&app.state.db)
     .await
-    .expect("insert pull request");
+    .expect("update pull request");
     id
 }
 
@@ -137,8 +129,8 @@ pub(crate) async fn seed(
     let host = (row.host.as_str(), row.host_url.as_str());
     let name = (repo.repo_owner.as_str(), repo.repo_name.as_str());
     let moved_rounds = vec![
-        round(app, row.project_id, reviewer, Some(row.id), host, name, PR).await,
-        round(app, row.project_id, reviewer, None, host, name, PR + 1).await,
+        round(app, row.project_id, reviewer, host, name, PR).await,
+        round(app, row.project_id, reviewer, host, name, PR + 1).await,
     ];
     let moved_pull_request = pull_request(app, row.project_id, host, name, PR).await;
     forge_pull_request_links::ActiveModel {
@@ -156,8 +148,8 @@ pub(crate) async fn seed(
     let other_host = ("github", "https://github.com");
     let other_project = insert_extra_project(app, tenant_id).await;
     let kept_rounds = vec![
-        round(app, row.project_id, reviewer, None, other_host, name, PR).await,
-        round(app, other_project, reviewer, None, host, name, PR).await,
+        round(app, row.project_id, reviewer, other_host, name, PR).await,
+        round(app, other_project, reviewer, host, name, PR).await,
     ];
     let kept_pull_requests = vec![
         pull_request(app, row.project_id, other_host, name, PR).await,
@@ -177,7 +169,15 @@ async fn round_name(app: &TestApp, id: Uuid) -> (String, String) {
         .await
         .expect("query round")
         .expect("round");
-    (row.repo_owner, row.repo_name)
+    let pull_request = forge_pull_requests::Entity::find_by_id(row.pull_request_id)
+        .one(&app.state.db)
+        .await
+        .expect("query pull request")
+        .expect("pull request");
+    let repo = service::forge::repository::get(&app.state.db, pull_request.repository_id)
+        .await
+        .expect("repository");
+    (repo.repo_owner, repo.repo_name)
 }
 
 async fn pull_request_name(app: &TestApp, id: Uuid) -> (String, String) {

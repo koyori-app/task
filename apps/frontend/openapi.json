@@ -37907,7 +37907,7 @@
           },
           "pr_title": {
             "type": ["string", "null"],
-            "description": "要約コメント投稿時に GitHub から取得してキャッシュした PR タイトル"
+            "description": "PR 行の題。webhook か要約ジョブが入れる"
           },
           "project_id": {
             "type": "string",
@@ -37951,7 +37951,7 @@
           },
           "cached_pr_head_sha": {
             "type": ["string", "null"],
-            "description": "要約ジョブが最後に GitHub で確かめた現在の head（未確認なら `null`）\n\n画面はこれと `latest_head_sha` を比べて「レビューが古い」を出す。\npush では更新されないので、`pr_head_checked_at` と併せて読む（仕様 §5 / §8）。"
+            "description": "PR 行の head。webhook（push）と要約ジョブが更新する（まだ届いていなければ `null`）\n\n画面はこれと `latest_head_sha` を比べて「レビューが古い」を出す。\n`pr_head_checked_at` と併せて読む（仕様 §5 / §8）。"
           },
           "counts": {
             "type": "array",
@@ -37990,7 +37990,7 @@
           "pr_head_checked_at": {
             "type": ["string", "null"],
             "format": "date-time",
-            "description": "上を確かめた時刻（未確認なら `null`）"
+            "description": "PR 行を最後に更新した時刻（head が無ければ `null`）"
           },
           "pr_number": {
             "type": "integer",

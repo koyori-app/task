@@ -222,6 +222,8 @@ async fn load_carry_info<C: ConnectionTrait>(
             .map(|r| (r.id, r))
             .collect()
     };
+    let origin_targets =
+        service::reviews::round_targets(db, origins.values().map(|r| r.pull_request_id)).await?;
     let carrier_ids: Vec<Uuid> = copies.iter().filter_map(|r| r.carried_by).collect();
     let carriers = load_users(db, &carrier_ids).await?;
 
@@ -231,13 +233,12 @@ async fn load_carry_info<C: ConnectionTrait>(
             let from = copy
                 .carried_from_review_id
                 .and_then(|id| origins.get(&id))
-                .map(|origin| CarriedFromRound {
+                .and_then(|origin| Some((origin, origin_targets.get(&origin.pull_request_id)?)))
+                .map(|(origin, target)| CarriedFromRound {
                     review_id: origin.id,
-                    pr_number: origin.pr_number,
+                    pr_number: target.pull_request.number,
                     round: origin.round,
-                    repository: service::reviews::RepoRef::of_round(origin)
-                        .is_linked()
-                        .then(|| format!("{}/{}", origin.repo_owner, origin.repo_name)),
+                    repository: Some(target.label()).filter(|label| !label.is_empty()),
                 });
             let by = copy
                 .carried_by
@@ -295,31 +296,27 @@ pub async fn create_review(
     // これが無いと別リポジトリの同番 PR が同じ PR として続く（仕様 §3）
     let repo = service::reviews::current_repo(&txn, project_id).await?;
     let round = service::reviews::next_round(&txn, project_id, &repo, payload.pr_number).await?;
-    service::reviews::ensure_pull_request_row(&txn, project_id, &repo, payload.pr_number).await?;
+    let pull_request_id =
+        service::reviews::ensure_pull_request_row(&txn, project_id, &repo, payload.pr_number)
+            .await?;
+    let pr_number = payload.pr_number;
     let now = chrono::Utc::now();
 
     let review = reviews::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),
-        integration_id: Set(repo.integration_id),
-        repo_owner: Set(repo.owner.clone()),
-        repo_name: Set(repo.name.clone()),
-        pr_number: Set(payload.pr_number),
         round: Set(round),
         head_sha: Set(payload.head_sha),
         reviewer_id: Set(auth.user_id),
         summary: Set(payload.summary),
-        pr_title: Set(None),
-        pr_author: Set(None),
-        // 要約ジョブが投稿時に埋める（鮮度の確認とコメントの控え）
-        pr_head_sha: Set(None),
-        pr_head_checked_at: Set(None),
+        // 要約ジョブが投稿時に埋める（コメントの控え）
         summary_comment_id: Set(None),
         carried_from_review_id: Set(None),
         carried_by: Set(None),
         created_at: Set(now.into()),
-        host: Set(repo.host.clone()),
-        host_url: Set(repo.host_url.clone()),
+        pull_request_id: Set(pull_request_id),
+        // PR の作者への通知の判定は要約ジョブが済ませる
+        author_notified_at: Set(None),
     }
     .insert(&txn)
     .await?;
@@ -375,6 +372,9 @@ pub async fn create_review(
         .one(&txn)
         .await?
         .ok_or_else(|| anyhow::anyhow!("reviewer {} has no user row", auth.user_id))?;
+    let pull_request = service::reviews::round_target(&txn, &review)
+        .await?
+        .pull_request;
 
     txn.commit().await?;
 
@@ -385,11 +385,11 @@ pub async fn create_review(
         project_id,
         // 鍵の単位はラウンドが見たリポジトリ（連携を差し替えても混ざらない）。
         // ジョブも同じ値を持って走り、実行時に連携が差し替わっていたら降りる
-        &review.host,
-        &review.host_url,
-        &review.repo_owner,
-        &review.repo_name,
-        review.pr_number,
+        &repo.host,
+        &repo.host_url,
+        &repo.owner,
+        &repo.name,
+        pr_number,
     )
     .await;
 
@@ -403,13 +403,12 @@ pub async fn create_review(
         auth.user_id,
     )
     .await?;
-    let pr_number = review.pr_number;
     let round = review.round;
     let count = findings.len() as u64;
 
     let detail = ReviewDetailResponse {
         // 起票者はいまこのテナントで操作している本人なので、不在ではあり得ない
-        review: ReviewResponse::from_parts(review, reviewer, false, count),
+        review: ReviewResponse::from_parts(review, &pull_request, reviewer, false, count),
         findings: findings
             .into_iter()
             .map(|finding| {
@@ -522,6 +521,9 @@ pub async fn carry_over_review(
     let reviewers = load_users(&state.db, &reviewer_ids).await?;
     let left = service::reviews::users_left_tenant(&state.db, tenant_id, &reviewer_ids).await?;
     let mut carry = load_carry_info(&state.db, &reviews_made).await?;
+    let targets =
+        service::reviews::round_targets(&state.db, reviews_made.iter().map(|r| r.pull_request_id))
+            .await?;
 
     let mut rounds = Vec::with_capacity(carried.len());
     for CarriedRound { review, findings } in carried {
@@ -531,10 +533,20 @@ pub async fn carry_over_review(
             .ok_or_else(|| anyhow::anyhow!("reviewer {} has no user row", review.reviewer_id))?;
         let reviewer_left = left.contains(&review.reviewer_id);
         let (carried_from, carried_by) = carry.remove(&review.id).unwrap_or_default();
-        let (pr_number, round, count) = (review.pr_number, review.round, findings.len() as u64);
+        let pull_request = &targets
+            .get(&review.pull_request_id)
+            .ok_or(AppError::NotFound)?
+            .pull_request;
+        let (pr_number, round, count) = (pull_request.number, review.round, findings.len() as u64);
         rounds.push(ReviewDetailResponse {
-            review: ReviewResponse::from_parts(review, reviewer, reviewer_left, count)
-                .with_carry(carried_from, carried_by),
+            review: ReviewResponse::from_parts(
+                review,
+                pull_request,
+                reviewer,
+                reviewer_left,
+                count,
+            )
+            .with_carry(carried_from, carried_by),
             findings: findings
                 .into_iter()
                 .map(|finding| {
@@ -614,9 +626,7 @@ pub async fn list_reviews(
     )
     .await?;
     let rounds = reviews::Entity::find()
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(repo.condition())
-        .filter(reviews::Column::PrNumber.eq(query.pr))
+        .filter(repo.condition(project_id, Some(query.pr)))
         .order_by_desc(reviews::Column::Round)
         .all(&state.db)
         .await?;
@@ -628,6 +638,9 @@ pub async fn list_reviews(
     let left = service::reviews::users_left_tenant(&state.db, tenant_id, &reviewer_ids).await?;
     let mut carry = load_carry_info(&state.db, &rounds).await?;
     let counts = finding_counts(&state.db, &rounds).await?;
+    let targets =
+        service::reviews::round_targets(&state.db, rounds.iter().map(|r| r.pull_request_id))
+            .await?;
 
     let mut out = Vec::with_capacity(rounds.len());
     for round in rounds {
@@ -639,8 +652,12 @@ pub async fn list_reviews(
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("reviewer {} has no user row", round.reviewer_id))?;
         let reviewer_left = left.contains(&round.reviewer_id);
+        let pull_request = &targets
+            .get(&round.pull_request_id)
+            .ok_or(AppError::NotFound)?
+            .pull_request;
         out.push(
-            ReviewResponse::from_parts(round, reviewer, reviewer_left, count)
+            ReviewResponse::from_parts(round, pull_request, reviewer, reviewer_left, count)
                 .with_carry(carried_from, carried_by),
         );
     }
@@ -912,7 +929,10 @@ pub async fn get_review(
     } else {
         HashMap::new()
     };
-    let pr_number = review.pr_number;
+    let pull_request = service::reviews::round_target(&state.db, &review)
+        .await?
+        .pull_request;
+    let pr_number = pull_request.number;
     let round = review.round;
     let count = findings.len() as u64;
     let reviewer_left =
@@ -926,7 +946,7 @@ pub async fn get_review(
         .unwrap_or_default();
 
     Ok(Json(ReviewDetailResponse {
-        review: ReviewResponse::from_parts(review, reviewer, reviewer_left, count)
+        review: ReviewResponse::from_parts(review, &pull_request, reviewer, reviewer_left, count)
             .with_carry(carried_from, carried_by),
         findings: findings
             .into_iter()
@@ -977,16 +997,12 @@ pub async fn list_review_findings(
     )
     .await?;
     let rounds = reviews::Entity::find()
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(repo.condition())
-        .filter(reviews::Column::PrNumber.eq(query.pr))
+        .filter(repo.condition(project_id, Some(query.pr)))
         .order_by_asc(reviews::Column::Round)
         .all(&state.db)
         .await?;
-    let round_by_id: HashMap<Uuid, (i32, i32)> = rounds
-        .iter()
-        .map(|r| (r.id, (r.pr_number, r.round)))
-        .collect();
+    let round_by_id: HashMap<Uuid, (i32, i32)> =
+        rounds.iter().map(|r| (r.id, (query.pr, r.round))).collect();
     if round_by_id.is_empty() {
         return Ok(Json(Vec::new()));
     }
@@ -1113,6 +1129,7 @@ pub async fn update_review_finding_state(
         .await?,
     )
     .await?;
+    let target = service::reviews::round_target(&txn, &review).await?;
 
     txn.commit().await?;
 
@@ -1122,11 +1139,11 @@ pub async fn update_review_finding_state(
         project_id,
         // 鍵の単位はラウンドが見たリポジトリ（連携を差し替えても混ざらない）。
         // ジョブも同じ値を持って走り、実行時に連携が差し替わっていたら降りる
-        &review.host,
-        &review.host_url,
-        &review.repo_owner,
-        &review.repo_name,
-        review.pr_number,
+        &target.repo.host,
+        &target.repo.host_url,
+        &target.repo.owner,
+        &target.repo.name,
+        target.pull_request.number,
     )
     .await;
 
@@ -1147,7 +1164,7 @@ pub async fn update_review_finding_state(
 
     Ok(Json(FindingResponse::from_parts(
         updated,
-        review.pr_number,
+        target.pull_request.number,
         review.round,
         transitions,
         available,
@@ -1197,6 +1214,7 @@ pub async fn update_review_finding_content(
 
     let (updated, changed) =
         service::reviews::apply_edit(&txn, finding, &review, payload.into(), auth.user_id).await?;
+    let target = service::reviews::round_target(&txn, &review).await?;
 
     txn.commit().await?;
 
@@ -1206,11 +1224,11 @@ pub async fn update_review_finding_content(
             &state.review_summary_storage,
             &state.redis_client,
             project_id,
-            &review.host,
-            &review.host_url,
-            &review.repo_owner,
-            &review.repo_name,
-            review.pr_number,
+            &target.repo.host,
+            &target.repo.host_url,
+            &target.repo.owner,
+            &target.repo.name,
+            target.pull_request.number,
         )
         .await;
     }
@@ -1232,7 +1250,7 @@ pub async fn update_review_finding_content(
 
     Ok(Json(FindingResponse::from_parts(
         updated,
-        review.pr_number,
+        target.pull_request.number,
         review.round,
         transitions,
         available,

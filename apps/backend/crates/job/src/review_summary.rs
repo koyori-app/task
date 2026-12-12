@@ -823,44 +823,61 @@ async fn update_summary(
     // 表示用の PR メタは取れたときだけ更新する。取れなくても要約は出す
     // （PR 番号だけで用は足りるので、ここで止めると本題を落とす）。
     // 同じ応答に現在の head が入っているので、鮮度の照合にも使う（仕様 §7）
+    // ホストから読む間に webhook が PR 行を新しくしたら、メタを書かない（古い題・head で上書きしない）
+    let seen_updated_at =
+        service::reviews::find_pull_request(&state.db, job.project_id, repo, job.pr_number)
+            .await?
+            .map(|pull_request| pull_request.updated_at);
     let (current_head_sha, pr_is_open, pr_author_id) =
         match forge.fetch_pull_request(state, job.pr_number).await {
             Ok(meta) => {
                 let txn = state.db.begin().await?;
-                // 起票時の next_round と同じ行を先にロックし、対象取得と更新の間の
-                // ラウンド追加を防ぐ（作者だけ埋まり、通知されないラウンドを作らない）。
-                entity::projects::Entity::find_by_id(job.project_id)
-                    .lock(sea_orm::sea_query::LockType::Update)
-                    .one(&txn)
+                // PR 行が無い（ラウンドが無い）なら、メタは書かず通知もしない
+                if let Some(pull_request) =
+                    service::reviews::find_pull_request(&txn, job.project_id, repo, job.pr_number)
+                        .await?
+                {
+                    // ロックは PR 行 → プロジェクト行の順に取る（webhook の PR 行の UPSERT →
+                    // 通知の FK 検査と同じ順。逆にすると循環する）
+                    service::reviews::record_pull_request_meta(
+                        &txn,
+                        pull_request.id,
+                        // 読む前に行が無かった（その間に起票された）なら、今の行を基準にする
+                        seen_updated_at.unwrap_or(pull_request.updated_at),
+                        &meta.title,
+                        meta.author_login.as_deref(),
+                        meta.head_sha.as_deref(),
+                    )
                     .await?;
-                // 作者を控えるのと通知を 1 つの txn にまとめる。控えた後に落ちると、
-                // 次の実行では「作者が NULL のラウンド」が無くなって通知だけ抜ける
-                let unnotified = service::reviews::rounds_without_pr_author(
-                    &txn,
-                    job.project_id,
-                    repo,
-                    job.pr_number,
-                )
-                .await?;
-                service::reviews::cache_pr_meta(
-                    &txn,
-                    job.project_id,
-                    repo,
-                    job.pr_number,
-                    &meta.title,
-                    meta.author_login.as_deref(),
-                    meta.head_sha.as_deref(),
-                )
-                .await?;
-                let (host, host_url) = forge.identity();
-                notify_pr_author(
-                    &txn,
-                    host,
-                    host_url,
-                    meta.author_login.as_deref(),
-                    unnotified,
-                )
-                .await?;
+                    // 起票時の next_round と同じ行をロックし、対象取得と印の間の
+                    // ラウンド追加を防ぐ（印だけ付き、通知されないラウンドを作らない）。
+                    entity::projects::Entity::find_by_id(job.project_id)
+                        .lock(sea_orm::sea_query::LockType::Update)
+                        .one(&txn)
+                        .await?;
+                    // 通知と印を 1 つの txn にまとめる。作者が取れなければ印を付けず、次の実行でやり直す
+                    if meta.author_login.is_some() {
+                        let unnotified = service::reviews::rounds_awaiting_author_notice(
+                            &txn,
+                            job.project_id,
+                            repo,
+                            job.pr_number,
+                        )
+                        .await?;
+                        let review_ids: Vec<Uuid> =
+                            unnotified.iter().map(|round| round.id).collect();
+                        let (host, host_url) = forge.identity();
+                        notify_pr_author(
+                            &txn,
+                            host,
+                            host_url,
+                            meta.author_login.as_deref(),
+                            unnotified,
+                        )
+                        .await?;
+                        service::reviews::mark_author_notified(&txn, &review_ids).await?;
+                    }
+                }
                 txn.commit().await?;
                 (meta.head_sha, meta.open, meta.author_id)
             }
@@ -1313,8 +1330,8 @@ async fn request_changes_as_reviewers(
 ///
 /// 初回の起票時点では作者が分からないので、この要約ジョブがホストから取得して補う。
 ///
-/// 冪等: 宛先は「`pr_author` が NULL だったラウンド」だけで、その列が NULL から
-/// 埋まるのはラウンドごとに 1 回きり。起票時に通知済みの場合も通知側で重複を除く。
+/// 冪等: 宛先は印（`author_notified_at`）が無いラウンドだけで、印が付くのは
+/// ラウンドごとに 1 回きり。起票時に通知済みの場合も通知側で重複を除く。
 async fn notify_pr_author<C: ConnectionTrait>(
     db: &C,
     host: &str,

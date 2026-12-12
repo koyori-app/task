@@ -41,8 +41,6 @@ pub struct Model {
         on_delete = "Cascade"
     )]
     pub projects: HasOne<super::projects::Entity>,
-    #[sea_orm(has_many)]
-    pub reviews: HasMany<super::reviews::Entity>,
     #[sea_orm(
         belongs_to,
         from = "created_by",

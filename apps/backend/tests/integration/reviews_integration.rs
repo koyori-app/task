@@ -2104,18 +2104,22 @@ async fn gate(fx: &Fixture, pr: i32) -> serde_json::Value {
         .clone()
 }
 
-/// 最新ラウンドの `pr_head_sha`（要約ジョブが GitHub から読んだ現在の head）を書き換える。
+/// ラウンドが指す PR 行の head（webhook か要約ジョブが入れる現在の head）を書き換える。
 async fn set_cached_head(fx: &Fixture, review_id: &str, sha: &str) {
-    let mut active: reviews::ActiveModel =
-        reviews::Entity::find_by_id(review_id.parse::<Uuid>().expect("uuid"))
-            .one(&fx.app.state.db)
-            .await
-            .expect("select")
-            .expect("review")
-            .into();
-    active.pr_head_sha = Set(Some(sha.into()));
-    active.pr_head_checked_at = Set(Some(chrono::Utc::now().into()));
-    active.update(&fx.app.state.db).await.expect("update head");
+    let review = reviews::Entity::find_by_id(review_id.parse::<Uuid>().expect("uuid"))
+        .one(&fx.app.state.db)
+        .await
+        .expect("select")
+        .expect("review");
+    entity::forge_pull_requests::ActiveModel {
+        id: Set(review.pull_request_id),
+        head_sha: Set(Some(sha.into())),
+        updated_at: Set(chrono::Utc::now().into()),
+        ..Default::default()
+    }
+    .update(&fx.app.state.db)
+    .await
+    .expect("update head");
 }
 
 /// `gate` の 6 値と、条件が重なったときの優先順位（仕様 §5）。

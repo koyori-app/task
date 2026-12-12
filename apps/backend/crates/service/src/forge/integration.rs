@@ -632,18 +632,17 @@ pub async fn rename_gitlab<C: TransactionTrait>(
 }
 
 /// 連携行を新しい名前のリポジトリの行（`forge_repositories`）へ付け替え、同じ transaction で、
-/// そのプロジェクトのラウンド（`reviews`）と PR の行（`forge_pull_requests`）も旧い名前から
-/// 新しい名前へ移す。PR の行の head のリポジトリが旧い名前（同じリポジトリの枝）なら、それも
-/// 移す（改名の後の配信が書く値と揃える）。旧い名前のリポジトリの行は残す（行は作ったら
-/// 書き換えない）。
+/// そのプロジェクトの旧い名前の PR の行（`forge_pull_requests`）も新しい名前のリポジトリの行へ
+/// 移す。ラウンド（`reviews`）は PR の行を指すので一緒に移る。PR の行の head のリポジトリが
+/// 旧い名前（同じリポジトリの枝）なら、それも移す（改名の後の配信が書く値と揃える）。旧い名前の
+/// リポジトリの行は残す（行は作ったら書き換えない）。
 ///
-/// ラウンドは名前で、PR の行はリポジトリの行で引く。連携行だけを変えると、改名の前のラウンドが
-/// 今の連携先の視界から外れ、マージ可否と未解決の件数が変わる。移すのは、同じプロジェクト・
-/// 同じホスト（`host` / `host_url`）・旧い名前の行だけで、別のプロジェクトや別のホストの同名の
-/// 行は巻き込まない。プロジェクトの連携は一度に一つなので、連携を繋ぎ直す前の同じリポジトリの
-/// ラウンド（`integration_id` は `NULL`）も移る。新しい名前で同じ PR 番号（ラウンドは同じ回）の
-/// 行が既にあれば、一意の制約に当たるので旧い行はそのまま残す（`repo` の絞り込みで旧い名前を
-/// 渡せば読める）。
+/// 連携行だけを変えると、改名の前のラウンドが今の連携先の視界から外れ、マージ可否と未解決の
+/// 件数が変わる。移すのは、旧い名前のリポジトリの行（同じプロジェクト・同じホスト）を指す
+/// PR の行だけで、別のプロジェクトや別のホストの同名の行は巻き込まない。プロジェクトの連携は
+/// 一度に一つなので、連携を繋ぎ直す前の同じリポジトリのラウンドも移る。新しい名前で同じ PR
+/// 番号の行が既にあれば、一意の制約に当たるので旧い行とそのラウンドはそのまま残す（`repo` の
+/// 絞り込みで旧い名前を渡せば読める）。
 ///
 /// 連携行は他のホストの行なら触らない。行をロックしてから旧い名前を読むので、同じ連携の
 /// 改名が重なっても、移す元の名前を取り違えない。
@@ -684,27 +683,6 @@ async fn rename<C: TransactionTrait>(
         .filter(forge_integrations::Column::Id.eq(id))
         .exec(&txn)
         .await?;
-    txn.execute_raw(Statement::from_sql_and_values(
-        txn.get_database_backend(),
-        "UPDATE reviews r SET repo_owner = $1, repo_name = $2
-          WHERE r.project_id = $3 AND r.host = $4 AND r.host_url = $5
-            AND r.repo_owner = $6 AND r.repo_name = $7
-            AND NOT EXISTS (
-                SELECT 1 FROM reviews n
-                 WHERE n.project_id = r.project_id AND n.host = r.host AND n.host_url = r.host_url
-                   AND n.repo_owner = $1 AND n.repo_name = $2
-                   AND n.pr_number = r.pr_number AND n.round = r.round)",
-        [
-            repo_owner.into(),
-            repo_name.into(),
-            row.project_id.into(),
-            row.host.clone().into(),
-            row.host_url.clone().into(),
-            old.owner.clone().into(),
-            old.name.clone().into(),
-        ],
-    ))
-    .await?;
     txn.execute_raw(Statement::from_sql_and_values(
         txn.get_database_backend(),
         "UPDATE forge_pull_requests p SET repository_id = $1,
