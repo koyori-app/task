@@ -37,7 +37,7 @@ ACL の概念と、この実装での表現の対応は次のとおりである�
 
 テナント除名（`DELETE /v1/tenants/{id}/members/{user_id}`）が消すのは、継承（`tenant_members` の行）だけである。明示 ACE（`project_members` の行）は残る。明示 ACE は管理者が手で置いたものであり、継承元の変化を理由に黙って消すわけにはいかない。NTFS でグループから外してもファイルの explicit ACE が残るのと同じ理屈である。したがって、除名された人は残った明示 ACE のプロジェクトにゲストとして入り続ける。
 
-例外は個人プロジェクト（Inbox）の本人の行である。この行は Inbox を初めて開いたときに `my_tasks::seed_personal_project_defaults` が自動で作るもので、管理者が置いた ACE ではない。在籍中の入口は `is_personal` 分岐（本人なら通す）が担うので、この行は継承が前提の付随物にすぎない。ゲストの判定（`access::is_shared_project_explicit_member`、`guest_tenant_ids`、`explicit_member_project_ids`、`list_explicit_projects`）はすべて個人プロジェクトを外す。除名された人は自分だった Inbox にも入れず、その行だけではテナント一覧にも出ず、2FA 強制の対象にもならない。
+例外は個人プロジェクト（Inbox）の本人の行である。この行は Inbox を初めて開いたときに `my_tasks::seed_personal_project_defaults` が自動で作るもので、管理者が置いた ACE ではない。在籍中の入口は個人プロジェクトの分岐（本人なら通す）が担うので、この行は継承が前提の付随物にすぎない。ゲストの判定（`access::is_shared_project_explicit_member`、`guest_tenant_ids`、`explicit_member_project_ids`、`list_explicit_projects`）はすべて個人プロジェクトを外す。除名された人は自分だった Inbox にも入れず、その行だけではテナント一覧にも出ず、2FA 強制の対象にもならない。
 
 管理者が「除名したのにまだ入れる」と驚かないよう、`GET /v1/tenants/{id}/members/{user_id}/explicit-projects` でその人の明示 ACE（project_id、key、name、role）を確かめられる。除名の前に確かめるエンドポイントだが、対象がテナントに居るかは問わないので、除名の後に「まだ何が残っているか」を見るのにも使える。呼び出し側が入れないプロジェクトは名前や key を出さず、`hidden_count` に件数だけを載せる。テナント Admin でもプロジェクトの閲覧は `list_projects` と同じ境界で絞られる。閉め出したい場合は、そこに挙がったプロジェクトのメンバーからも外す。除名（`DELETE`）自体の応答は 204 で、body は持たない。
 
@@ -180,11 +180,11 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 |---|---|
 | 継承する（`inherit_tenant_members` が真。既定） | そのテナントに入れる人全員（ゲストは含まない）。`project_members` に載っている人は、載った役で入る。その人がテナントに居なければゲストとして入る |
 | 継承しない（`inherit_tenant_members` が偽） | 明示 ACE を持つ人だけ（＋テナントオーナー）。その人がテナントに居なければゲストとして入る |
-| 個人プロジェクト（`is_personal = true`） | `personal_owner_id` の本人と、明示的に指定された人だけ（＋テナントオーナー）。継承の列は使わない |
+| 個人プロジェクト（`personal_owner_id` のあるプロジェクト） | `personal_owner_id` の本人と、明示的に指定された人だけ（＋テナントオーナー）。継承の列は使わない |
 
 既定で継承するのは、「参加したのにどのプロジェクトも見えない」状態と、役を付けるためにメンバーを載せただけで他の人が外れる状態を作らないためである。
 
-個人プロジェクト（Inbox）は継承の対象外である。作成時は本人が `project_members` に入るが、その行は利用者の削除などで消えうる。行の有無にも継承の列にも頼らず、`is_personal` で明示的に閉じる。
+個人プロジェクト（Inbox）は継承の対象外である。作成時は本人が `project_members` に入るが、その行は利用者の削除などで消えうる。行の有無にも継承の列にも頼らず、持ち主（`personal_owner_id`）の有無で明示的に閉じる。
 
 この決まりは `service::access::tenant_member_can_enter` の一つに寄せている。入る検め（`project_is_open_or_member`）、一覧（`visible_project_ids`）、担当者の候補（`assignable_user_ids`）と担当者の検め（`require_project_access`）、通知とメンションの宛先（`project_accessible_user_ids`）は、すべてこの関数を呼ぶ。
 
@@ -293,7 +293,7 @@ frontend は `membership` と `member_role` から、権限の無い操作を出
 | 除名は継承を外すだけで、明示 ACE を消さない | `tenant_members::remove_member` は `project_members` の行を消さない。残る行は `list_explicit_projects` で確かめられる |
 | 利用者を削除しても同じ（管理者による強制削除も明示 ACE を消さない） | `admin_users::delete_user_cascade` も `project_members` ではなく `tenant_members` の行を消す |
 | テナントに居ない人の明示 ACE は、そのプロジェクトの中だけのゲストアクセスに限られる | `has_tenant_access` のゲスト分岐。テナント全体・Drive・通知には及ばない |
-| 個人プロジェクトの自動生成行はゲストの入口にならない | `is_shared_project_explicit_member` / `guest_tenant_ids` / `explicit_member_project_ids` が `is_personal` を外す |
+| 個人プロジェクトの自動生成行はゲストの入口にならない | `is_shared_project_explicit_member` / `guest_tenant_ids` / `explicit_member_project_ids` が個人プロジェクト（`personal_owner_id` のあるプロジェクト）を外す |
 | テナントに居ない人に通知が飛ばない | `project_accessible_user_ids` がテナント在籍者との積集合を返す |
 | テナントに居ない人がプロジェクトの Admin 枠を占有しない | `would_drop_last_admin` がテナントに残っている Admin だけを数える |
 | プロジェクト側の操作が最後の在籍 Admin を落とさない | `would_drop_last_admin` が 409。ただし共有プロジェクトの最後の 1 行なら外せる（0 件になり継承へ戻る。管理はテナントオーナーが引き継ぐ）。個人プロジェクトは 0 件でも継承へ戻らないので 409。読みと書きの間に割り込まれないよう、プロジェクトメンバーの追加・更新・削除とテナントメンバーの除名が同じテナント行を `FOR UPDATE` で掴み（`project_members::lock_membership_changes`）、プロジェクトメンバーの追加・更新・削除は認可（`require_project_admin`）もロックの後に見る。テナント `Admin` の分岐は、ロックの外で済ませた可視性確認が古くなりうるので、ロック内で `project_is_open_or_member` を見直す |
@@ -360,3 +360,4 @@ frontend は `membership` と `member_role` から、権限の無い操作を出
 | 2026-12-10 | 担当者候補の口に、複数の名前を一度に引く `usernames`（カンマ区切り、20 件まで）を足す。権限は名前引きと同じ `read:task` でもよい（TASK-627） | CLI の一括作成が、異なる担当者名の数だけ往復していた。返すのは指定した名前に一致した利用者だけなので、候補の列挙にはならない（名前引きと同じ）。上限は、名前が 255 文字まで持てることから、20 件で URL が約 5 KB に収まる数にした（多くの proxy や server が受ける 8 KB 前後に収める） |
 | 2026-12-10 | 期間なしのタスクの件数を返す `schedule/unscheduled/count` を足す。権限は一覧と同じ（`read:task`、ゲストは明示 member の project の分だけ、プロジェクト限定の PAT は 403）（TASK-633） | 件数は一覧の `total` と同じ数を返すだけで、一覧より多くを見せない。見えるプロジェクトと絞りを一覧と同じ関数で決め、二つのエンドポイントで範囲がずれないようにした |
 | 2026-12-11 | オーナーを `tenant_members` の `Owner` の行で表し、`tenants.owner_id` と所属 3 列を消す。API の `owner_id` は行から求めて返し続ける。オーナーの譲渡は作らない（TASK-702） | オーナーを `tenants` の列と所属行の 2 か所で読み分ける判定と、メンバー一覧の合成行をやめる。`owner_id` を残す案は、列と行が同じ人を指す条件が増えるので退けた。1 テナントに 1 人は部分 UNIQUE で守る |
+| 2026-12-12 | 個人プロジェクトの印は `personal_owner_id` の有無だけにし、`projects.is_personal` を消す。API の `is_personal` は持ち主の有無から求めて返し続ける（TASK-705） | 2 列の組み合わせを縛る制約が無く、食い違うと判定する場所ごとに答えが変わる。持ち主の無い個人プロジェクトは継承で全員に開くので、印を 1 つに寄せた |
