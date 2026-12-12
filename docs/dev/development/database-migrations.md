@@ -270,7 +270,7 @@ UPDATE forge_pull_requests SET state = 'unknown'
  WHERE state NOT IN ('open', 'closed', 'merged', 'unknown');
 ```
 
-## 個人プロジェクトの印を持ち主だけにする版への上げ方
+## 個人プロジェクトを持ち主で判定する版への上げ方
 
 TASK-705 の `m20261210190000_drop_projects_is_personal` は、`projects.is_personal` を消し、個人プロジェクトかどうかを `personal_owner_id` の有無だけで決める。`idx_projects_personal_owner` は同じトランザクションの中で `WHERE personal_owner_id IS NOT NULL` の条件に作り直すので、一意を守らない時間はできない。API の応答の形は変わらない（`is_personal` は持ち主の有無から求めて返す）。
 
