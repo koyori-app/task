@@ -101,7 +101,7 @@ fn legacy_quota_env_error(get: impl Fn(&str) -> Option<String>) -> Option<String
             )
         })
         .collect();
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    (!lines.is_empty()).then(|| lines.join("; "))
 }
 
 /// テナントの有効クォータ（バイト）。`None` = 無制限。

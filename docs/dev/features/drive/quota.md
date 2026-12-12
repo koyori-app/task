@@ -48,7 +48,7 @@ flowchart TD
 
 テナントオーナーが設定するときの検証は次のとおりである。
 
-- `DRIVE_SYSTEM_MAX_QUOTA_BYTES > 0` の場合、バイト単位の `quota_bytes` が `system_max_bytes`を超えると `400 Bad Request` を返す
+- `DRIVE_SYSTEM_MAX_QUOTA_BYTES > 0` の場合、バイト単位の `quota_bytes` が `system_max_bytes` を超えると `400 Bad Request` を返す
 - 負の `quota_bytes` は `400 Bad Request` を返す
 - `0` は無制限の指定だが、システムの上限があれば適用される
 - `DRIVE_SYSTEM_MAX_QUOTA_BYTES = 0` の場合、非負の値を上限なく設定できる

@@ -32,7 +32,8 @@ impl MigrationTrait for Migration {
         Ok(())
     }
 
-    /// 1 MiB の倍数でない値は切り上げる（`0` でない値が `0` = 無制限に化けない）。飽和した値は元に戻らない
+    /// 1 MiB の倍数でない値は 0 から遠い側へ丸める（負の値も含め、`0` でない値が `0` = 無制限に化けない）。
+    /// 飽和した値は元に戻らない
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         manager
             .get_connection()
@@ -46,9 +47,9 @@ impl MigrationTrait for Migration {
                      ALTER COLUMN drive_system_max_quota_mb SET DEFAULT 102400;
                  UPDATE system_settings SET
                      drive_default_quota_mb = drive_default_quota_mb / 1048576
-                         + (drive_default_quota_mb % 1048576 > 0)::int,
+                         + sign(drive_default_quota_mb % 1048576)::int,
                      drive_system_max_quota_mb = drive_system_max_quota_mb / 1048576
-                         + (drive_system_max_quota_mb % 1048576 > 0)::int;",
+                         + sign(drive_system_max_quota_mb % 1048576)::int;",
             )
             .await?;
         Ok(())
