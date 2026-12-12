@@ -57,7 +57,7 @@
     "@tiptap/suggestion": "catalog:",
     "@tiptap/vue-3": "catalog:",
     "@tiptap/y-tiptap": "catalog:",
-    "@unhead/vue": "3.3.1",
+    "@unhead/vue": "3.5.5",
     "@universal-middleware/core": "0.7.2",
     "@vikejs/elysia": "0.4.1",
     "@vue/devtools-api": "8.2.1",
