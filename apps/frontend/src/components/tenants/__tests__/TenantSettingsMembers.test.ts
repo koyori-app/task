@@ -63,7 +63,7 @@ const MEMBER_ID = '44444444-4444-4444-8444-444444444444';
 function member(
   userId: string,
   username: string,
-  role: 'Admin' | 'Member',
+  role: 'Owner' | 'Admin' | 'Member',
   accountKind = 'human',
   avatarUrl: string | null = null,
 ): TenantMemberResponse {
@@ -85,7 +85,7 @@ let wrapper: VueWrapper;
 function mountMembers(
   asUserId = ADMIN_ID,
   rows = [
-    member(OWNER_ID, 'owner', 'Admin'),
+    member(OWNER_ID, 'owner', 'Owner'),
     member(ADMIN_ID, 'admin', 'Admin'),
     member(MEMBER_ID, 'member', 'Member'),
   ],
@@ -136,7 +136,7 @@ describe('TenantSettingsMembers', () => {
   it('BOT の行の役の選び手には Admin を出さず、人の行には出す', () => {
     const BOT_ID = '55555555-5555-4555-8555-555555555555';
     const wrapper = mountMembers(ADMIN_ID, [
-      member(OWNER_ID, 'owner', 'Admin'),
+      member(OWNER_ID, 'owner', 'Owner'),
       member(ADMIN_ID, 'admin', 'Admin'),
       member(MEMBER_ID, 'member', 'Member'),
       member(BOT_ID, 'release-bot', 'Member', 'bot'),
@@ -151,7 +151,7 @@ describe('TenantSettingsMembers', () => {
 
   it('アバターの画像があるメンバーは画像を、無いメンバーは頭文字を出す', () => {
     const wrapper = mountMembers(ADMIN_ID, [
-      member(OWNER_ID, 'owner', 'Admin', 'human', 'https://example.test/owner.png'),
+      member(OWNER_ID, 'owner', 'Owner', 'human', 'https://example.test/owner.png'),
       member(MEMBER_ID, 'member', 'Member'),
     ]);
     const rowOf = (username: string) => {
@@ -374,7 +374,7 @@ describe('TenantSettingsMembers', () => {
 
   it('所属をダイアログから保存すると、部署・役職・チームだけを送る（role は送らない）', async () => {
     const wrapper = mountMembers(ADMIN_ID, [
-      member(OWNER_ID, 'owner', 'Admin'),
+      member(OWNER_ID, 'owner', 'Owner'),
       member(ADMIN_ID, 'admin', 'Admin'),
       { ...member(MEMBER_ID, 'member', 'Member'), department: '開発部', team: '基盤' },
     ]);
@@ -420,7 +420,7 @@ describe('TenantSettingsMembers', () => {
     wrapper.unmount();
     const reloaded = mountMembers(OWNER_ID, [
       {
-        ...member(OWNER_ID, 'owner', 'Admin'),
+        ...member(OWNER_ID, 'owner', 'Owner'),
         department: '経営企画',
         position: '代表',
         team: '役員',
@@ -438,6 +438,27 @@ describe('TenantSettingsMembers', () => {
     // 対照: 他のメンバーの操作は残っている
     expect(wrapper.find('button[aria-label="memberを外す"]').exists()).toBe(true);
     expect(wrapper.find('button[aria-label="memberの所属を編集"]').exists()).toBe(true);
+  });
+
+  it('Owner の行は Admin から見てもロールの選択と外すボタンを出さず、説明を出す', () => {
+    const wrapper = mountMembers(ADMIN_ID);
+    expect(wrapper.find('[aria-label="ownerのロール"]').exists()).toBe(false);
+    expect(wrapper.find('button[aria-label="ownerを外す"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('テナントの設定と削除を含む、すべての操作ができる');
+    // 対照: Admin の行には選び手が出て、そこに Owner は並ばない
+    const options = pickerOptions(pickerTrigger(wrapper.element, 'memberのロール')).map((option) =>
+      accessibleText(option),
+    );
+    expect(options.some((name) => name.startsWith('Admin'))).toBe(true);
+    expect(options.some((name) => name.startsWith('Owner'))).toBe(false);
+  });
+
+  it('一覧に本人の行を補わない（オーナーも API の行だけを出す）', () => {
+    const wrapper = mountMembers(OWNER_ID, [member(MEMBER_ID, 'member', 'Member')]);
+    expect(wrapper.findAll('li').some((li) => li.text().includes('(あなた)'))).toBe(false);
+    // 自分の行が無ければ管理者として扱わない
+    expect(wrapper.find('input[type="email"]').exists()).toBe(false);
+    expect(wrapper.find('button[aria-label="memberの所属を編集"]').exists()).toBe(false);
   });
 
   it('所属の編集ボタンは管理者にだけ出し、他人のオーナー行には出さない', () => {
