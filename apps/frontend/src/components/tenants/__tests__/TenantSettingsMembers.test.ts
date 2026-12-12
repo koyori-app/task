@@ -64,7 +64,7 @@ function member(
   userId: string,
   username: string,
   role: 'Owner' | 'Admin' | 'Member',
-  accountKind = 'human',
+  accountKind: 'human' | 'bot' = 'human',
   avatarUrl: string | null = null,
 ): TenantMemberResponse {
   return {
