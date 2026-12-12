@@ -71,15 +71,14 @@ pub async fn list_statuses(
     auth.require_scope(entity::scopes::Scope::ReadTask)?;
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
-    let statuses = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
+    // 既定の参照とステータスを 1 文で読む。2 文に分けると、既定の付け替えの COMMIT をまたいで
+    // 「どの行も既定でない」「完了でない行が既定の完了」の組が返る
+    let (project, statuses) = projects::Entity::find_by_id(project_id)
+        .find_with_related(project_statuses::Entity)
         .order_by_asc(project_statuses::Column::Position)
         .all(&state.db)
-        .await?;
-    // ステータスより後に読む。先に読むと、間に作られて既定になった行が既定でなく見える
-    let project = projects::Entity::find_by_id(project_id)
-        .one(&state.db)
         .await?
+        .pop()
         .ok_or(AppError::NotFound)?;
     Ok(Json(
         statuses
