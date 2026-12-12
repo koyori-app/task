@@ -96,6 +96,24 @@ pub enum WebhookCleanup {
 ///
 /// DB はもう確定しているので失敗は警告ログだけにする。bot が Maintainer でなければ消せない。
 /// 消せなかった hook は秘密の token が手元に無いので、配信は署名の検めで断られる。
+/// `DELETE` の `404` が「Webhook がもう無い」ことだと言えるか。
+///
+/// GitLab は、読めない（member でない private の）プロジェクトにも `404` を返すので、`404` だけでは
+/// Webhook が無いとは言えない。同じ資格情報でプロジェクトが読め、id が同じで、役（プロジェクトと
+/// group の高い方）が Maintainer 以上と読めたときだけ言える（役が足りなければ GitLab は `403` を返す）。
+/// 役が欠ける（instance の管理者で member でない場合を含む）・読みの失敗は、全て言えない側に倒す。
+pub async fn hook_gone_after_not_found(client: &GitlabClient, repo_id: i64) -> bool {
+    match client.project(&ProjectRef::Id(repo_id)).await {
+        Ok(project) => {
+            project.id == repo_id
+                && project
+                    .access_level()
+                    .is_some_and(|level| level >= AccessLevel::MAINTAINER)
+        }
+        Err(_) => false,
+    }
+}
+
 pub async fn delete_webhook_best_effort(
     settings: &GitlabIntegrationSettings,
     host_url: &str,
@@ -114,7 +132,11 @@ pub async fn delete_webhook_best_effort(
         .await
     {
         Ok(()) => WebhookCleanup::Removed,
-        Err(error) if error.status() == Some(404) => WebhookCleanup::Removed,
+        Err(error)
+            if error.status() == Some(404) && hook_gone_after_not_found(&client, repo_id).await =>
+        {
+            WebhookCleanup::Removed
+        }
         Err(error) => {
             tracing::warn!(
                 error = %error,

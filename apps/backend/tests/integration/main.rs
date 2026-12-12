@@ -50,6 +50,7 @@ mod gitlab_http_integration;
 mod gitlab_identity_integration;
 mod gitlab_ingest_integration;
 mod gitlab_issue_sync_integration;
+mod gitlab_left_webhook_integration;
 mod gitlab_review_summary_integration;
 mod gitlab_snippets_integration;
 mod gitlab_webhook_integration;
