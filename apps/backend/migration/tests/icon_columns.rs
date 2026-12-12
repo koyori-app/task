@@ -344,3 +344,46 @@ async fn down_restores_the_columns_and_up_runs_again() {
         ["2"]
     );
 }
+
+#[tokio::test]
+async fn down_keeps_keys_it_cannot_put_back() {
+    let db = existing_db("icon_columns_down_keep").await;
+    Migrator::up(&db, None).await.expect("up");
+    // 上げた後に、外れたキーの行へ新しい画像が入る・行が消える
+    db.execute_unprepared(&format!(
+        "UPDATE users SET avatar_url = 'https://x.example/v1/avatars/k9', avatar_storage_key = 'k9'
+          WHERE id = '{}';
+         DELETE FROM projects WHERE id = '{}'",
+        id(2),
+        id(303),
+    ))
+    .await
+    .expect("change rows");
+
+    Migrator::down(&db, Some(after(TARGET)))
+        .await
+        .expect("down to before");
+    // 戻せたキーは表から消え、戻せないキーは表に残る。新しいキーは上書きしない
+    assert_eq!(
+        rows(&db, RETIRED).await,
+        [
+            format!("projects {} k3 -", id(303)),
+            format!("users {} k2 https://avatars.example/u2", id(2)),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &db,
+            &format!(
+                "SELECT avatar_storage_key FROM users WHERE id = '{}'",
+                id(2)
+            )
+        )
+        .await,
+        ["k9"]
+    );
+
+    // 表が残った DB にも、もう一度上げられる
+    Migrator::up(&db, None).await.expect("up again");
+    assert_eq!(rows(&db, RETIRED).await, retired());
+}
