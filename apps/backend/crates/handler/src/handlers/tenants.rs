@@ -138,17 +138,14 @@ pub async fn list_tenants(
                 Some(_) => TenantMembershipKind::Member,
                 None => TenantMembershipKind::Guest,
             };
-            let owner_id = owner_ids.get(&tenant.id).copied().ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!("tenant {} has no owner row", tenant.id))
-            })?;
-            Ok(TenantListItemResponse::from_parts(
-                tenant,
-                owner_id,
-                membership,
-                member_role,
-            ))
+            // Owner の行が欠けたテナントが 1 つあっても、ほかのテナントへ入れるよう一覧は落とさない
+            let owner_id = owner_ids.get(&tenant.id).copied();
+            if owner_id.is_none() {
+                tracing::error!(tenant_id = %tenant.id, "tenant has no owner row");
+            }
+            TenantListItemResponse::from_parts(tenant, owner_id, membership, member_role)
         })
-        .collect::<Result<_, AppError>>()?;
+        .collect();
     // PAT は、さらに結び付けたテナントに絞る。束縛は「どのテナントを触れるか」の制限であって
     // 所属の証明ではないので、所属を外した利用者のトークンでは一覧にも出ない（`get_tenant` と同じ判定）
     let items = match &auth.method {
