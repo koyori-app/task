@@ -168,3 +168,95 @@ async fn admin_registration_policy_toggles_register_api() {
     app.cleanup_user(admin.id).await;
     app.cleanup_user(normal.id).await;
 }
+
+#[tokio::test]
+async fn admin_system_settings_drive_quota_is_in_bytes() {
+    let mut app = TestApp::new().await;
+    let admin = app.insert_user(true, false).await;
+    ::common::system_settings::ensure_system_settings_row(&app.state.db)
+        .await
+        .expect("ensure settings row");
+    app.reset_session_client();
+    app.login_session(&admin.email, &admin.password).await;
+    const PATH: &str = "/v1/admin/system/settings";
+    let quotas = |body: &serde_json::Value| {
+        (
+            body["drive_default_quota_bytes"].as_i64(),
+            body["drive_system_max_quota_bytes"].as_i64(),
+        )
+    };
+
+    // 1 MiB の倍数でない値がそのまま往復する
+    let res = app
+        .patch_json_with_session(
+            PATH,
+            serde_json::json!({
+                "drive_default_quota_bytes": 1536,
+                "drive_system_max_quota_bytes": 4096,
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().await.expect("json");
+    assert_eq!(quotas(&body), (Some(1536), Some(4096)));
+    assert!(body.get("drive_default_quota_mb").is_none(), "{body}");
+    let body: serde_json::Value = app.get_with_session(PATH).await.json().await.expect("json");
+    assert_eq!(quotas(&body), (Some(1536), Some(4096)));
+
+    let log = entity::audit_logs::Entity::find()
+        .filter(entity::audit_logs::Column::ActorId.eq(admin.id))
+        .filter(entity::audit_logs::Column::Action.eq("system.settings.update"))
+        .one(&app.state.db)
+        .await
+        .expect("query audit")
+        .and_then(|l| l.metadata)
+        .expect("audit metadata");
+    assert_eq!(log["after"]["drive_default_quota_bytes"], 1536);
+    assert!(
+        log["changed_fields"]
+            .as_array()
+            .expect("changed_fields")
+            .contains(&serde_json::json!("drive_default_quota_bytes")),
+        "{log}"
+    );
+
+    // 拒否: 負の値と上限を超える既定は 400 で、何も書かない
+    for rejected in [
+        serde_json::json!({ "drive_default_quota_bytes": -1 }),
+        serde_json::json!({ "drive_default_quota_bytes": 4097 }),
+    ] {
+        let res = app.patch_json_with_session(PATH, rejected).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+    let body: serde_json::Value = app.get_with_session(PATH).await.json().await.expect("json");
+    assert_eq!(quotas(&body), (Some(1536), Some(4096)));
+
+    // 対照: 上限なし（0）なら同じ既定が通る
+    let res = app
+        .patch_json_with_session(
+            PATH,
+            serde_json::json!({ "drive_system_max_quota_bytes": 0 }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let res = app
+        .patch_json_with_session(
+            PATH,
+            serde_json::json!({ "drive_default_quota_bytes": 4097 }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // cargo test は 1 つの DB を共有するので既定へ戻す
+    let res = app
+        .patch_json_with_session(
+            PATH,
+            serde_json::json!({
+                "drive_default_quota_bytes": 10737418240_i64,
+                "drive_system_max_quota_bytes": 107374182400_i64,
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    app.cleanup_user(admin.id).await;
+}
