@@ -285,3 +285,35 @@ SELECT id, tenant_id, is_personal, personal_owner_id
   FROM projects
  WHERE is_personal <> (personal_owner_id IS NOT NULL);
 ```
+
+## アイコンの列を揃える版への上げ方
+
+TASK-706 の `m20261210200000_icon_columns` は、アイコンとアバターの URL の列の型と `NULL` の扱いを揃え、保存キーと URL の対応を CHECK で縛る。
+
+- `tenants.icon_url` の既定値と `NOT NULL` を外し、空文字の行を `NULL` にする。画像の無いテナントの応答の `icon_url` は `""` ではなく `null` になる
+- `projects.icon_url` を `varchar` から `text` にする
+- 保存キーのある行は、URL の列が配信 URL で終わることを CHECK で縛る
+
+| 表 | URL の列 | 保存キーの列 | 配信 URL の末尾 | 制約 |
+|---|---|---|---|---|
+| `tenants` | `icon_url` | `icon_storage_key` | `/v1/tenant-icons/{key}` | `tenants_icon_storage_key_url_check` |
+| `projects` | `icon_url` | `icon_storage_key` | `/v1/project-icons/{key}` | `projects_icon_storage_key_url_check` |
+| `users` | `avatar_url` | `avatar_storage_key` | `/v1/avatars/{key}` | `users_avatar_storage_key_url_check` |
+
+- 対応しない既存の行は、表示に使う URL を残して保存キーを `NULL` にする。直した行の数は表ごとに `NOTICE` へ出す。アプリはこの行を作らないので、通常は 0 行である。キーを外した画像の実体はストレージに残る
+- `labels` は保存キーを持たず、`icon_url` は初めから `NULL` 可の `text` なので変えない
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 3 本の制約を消し、`projects.icon_url` を `varchar` に戻し、`tenants.icon_url` の `NULL` を空文字にして既定値と `NOT NULL` を戻す。`NULL` にした保存キーは戻らない
+
+上げる前に、次の SQL で保存キーを外す行を確かめられる。
+
+```sql
+SELECT 'tenants', id FROM tenants
+ WHERE icon_storage_key IS NOT NULL
+   AND coalesce(right(icon_url, length(icon_storage_key) + 17), '') <> '/v1/tenant-icons/' || icon_storage_key
+UNION ALL SELECT 'projects', id FROM projects
+ WHERE icon_storage_key IS NOT NULL
+   AND coalesce(right(icon_url, length(icon_storage_key) + 18), '') <> '/v1/project-icons/' || icon_storage_key
+UNION ALL SELECT 'users', id FROM users
+ WHERE avatar_storage_key IS NOT NULL
+   AND coalesce(right(avatar_url, length(avatar_storage_key) + 12), '') <> '/v1/avatars/' || avatar_storage_key;
+```
