@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, versions};
+use support::{position, rows, scratch_db, versions};
 
 const TARGET: &str = "m20261210200000_icon_columns";
 const CHECKS: &str = "SELECT conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
@@ -86,8 +86,8 @@ async fn project(
 /// 対象の手前（705）まで流した DB に、合う行・合わない行・画像なしの行を入れる
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    let before = Migrator::migrations().len() as u32 - 1;
-    Migrator::up(&db, Some(before)).await.expect("up to 705");
+    let before = position(TARGET);
+    Migrator::up(&db, Some(before)).await.expect("up to before");
     assert!(!versions(&db).await.contains(&TARGET.to_string()));
 
     tenant(&db, 1, None, None).await.expect("t1 no icon");
@@ -273,7 +273,11 @@ async fn down_restores_the_columns_and_up_runs_again() {
     let db = existing_db("icon_columns_down").await;
     Migrator::up(&db, None).await.expect("up");
 
-    Migrator::down(&db, Some(1)).await.expect("down 1");
+    // 後ろに足された版ごと、対象まで戻す
+    let after = Migrator::migrations().len() as u32 - position(TARGET);
+    Migrator::down(&db, Some(after))
+        .await
+        .expect("down to before");
     assert_eq!(
         rows(&db, COLUMNS).await,
         [

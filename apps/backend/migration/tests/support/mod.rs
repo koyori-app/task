@@ -50,3 +50,12 @@ pub async fn table_count(db: &DatabaseConnection) -> String {
 pub async fn versions(db: &DatabaseConnection) -> Vec<String> {
     rows(db, "SELECT version FROM seaql_migrations ORDER BY 1").await
 }
+
+/// `name` の手前までの本数（`Migrator::up(db, Some(n))` で `name` の直前まで流せる）
+pub fn position(name: &str) -> u32 {
+    use migration::{Migrator, MigratorTrait};
+    Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == name)
+        .expect("migration") as u32
+}

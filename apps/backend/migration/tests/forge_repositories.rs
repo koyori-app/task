@@ -313,7 +313,7 @@ async fn down_restores_the_columns_and_up_migrates_again() {
     Migrator::up(&db, None).await.expect("up");
 
     // 後ろの増分（reviews の FK・オーナーの所属行・ステータスの区分・種別の CHECK・is_personal の削除）と合わせて 6 本戻す
-    Migrator::down(&db, Some(6)).await.expect("down 6");
+    Migrator::down(&db, Some(7)).await.expect("down 7");
 
     assert!(columns(&db, "forge_repositories").await.is_empty());
     assert_eq!(snapshot_before(&db).await, before);

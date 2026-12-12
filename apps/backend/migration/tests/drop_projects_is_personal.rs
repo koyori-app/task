@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, versions};
+use support::{position, rows, scratch_db, versions};
 
 const NEW_INDEX: &str = "CREATE UNIQUE INDEX idx_projects_personal_owner ON public.projects \
      USING btree (tenant_id, personal_owner_id) WHERE (personal_owner_id IS NOT NULL)";
@@ -39,8 +39,8 @@ async fn has_is_personal(db: &DatabaseConnection) -> bool {
 /// 対象の手前（704）まで流した DB に、利用者 3 人とテナント 2 つを入れる
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    let before = Migrator::migrations().len() as u32 - 1;
-    Migrator::up(&db, Some(before)).await.expect("up to 704");
+    let before = position(TARGET);
+    Migrator::up(&db, Some(before)).await.expect("up to before");
     assert!(!versions(&db).await.contains(&TARGET.to_string()));
     db.execute_unprepared(&format!(
         "INSERT INTO users (id, username, email)
@@ -193,7 +193,11 @@ async fn down_restores_the_column_and_up_runs_again() {
     project_then(&db, 2, 101, false, None).await;
     Migrator::up(&db, None).await.expect("up");
 
-    Migrator::down(&db, Some(1)).await.expect("down 1");
+    // 後ろに足された版ごと、対象まで戻す
+    let after = Migrator::migrations().len() as u32 - position(TARGET);
+    Migrator::down(&db, Some(after))
+        .await
+        .expect("down to before");
     assert!(has_is_personal(&db).await);
     assert_eq!(index_def(&db).await, [OLD_INDEX]);
     assert_eq!(
