@@ -388,7 +388,7 @@ async fn schedule_tasks(
                 id: project.id,
                 name: project.name.clone(),
                 key: project.key.clone(),
-                is_personal: project.is_personal,
+                is_personal: project.is_personal(),
             },
             status: MyTaskStatusInfo {
                 id: status.id,
@@ -487,7 +487,7 @@ async fn schedule_projects(
 ) -> Result<HashMap<Uuid, projects::Model>, AppError> {
     let candidates = projects::Entity::find()
         .filter(projects::Column::TenantId.eq(tenant_id))
-        .filter(projects::Column::IsPersonal.eq(false))
+        .filter(projects::Column::PersonalOwnerId.is_null())
         .all(&state.db)
         .await?;
     let candidate_ids: Vec<Uuid> = candidates.iter().map(|p| p.id).collect();

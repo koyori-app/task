@@ -612,7 +612,7 @@ async fn follows_project_visibility_guest_scope_and_tokens() {
     let personal_todo = status(&app, personal, false).await;
     execute_sql(
         &app.state.db,
-        "UPDATE projects SET is_personal = true, personal_owner_id = $1 WHERE id = $2",
+        "UPDATE projects SET personal_owner_id = $1 WHERE id = $2",
         vec![viewer.id.into(), personal.into()],
     )
     .await;
@@ -927,7 +927,7 @@ async fn unscheduled_follows_project_visibility_and_project_filter() {
     let personal_todo = status(&app, personal, false).await;
     execute_sql(
         &app.state.db,
-        "UPDATE projects SET is_personal = true, personal_owner_id = $1 WHERE id = $2",
+        "UPDATE projects SET personal_owner_id = $1 WHERE id = $2",
         vec![viewer.id.into(), personal.into()],
     )
     .await;

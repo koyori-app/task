@@ -28,13 +28,13 @@ use service::project_icon;
 
 /// プロジェクト本体の更新・削除を許す人。共有プロジェクトはオーナー + テナント `Admin`、
 /// 個人プロジェクト（Inbox）はオーナーのみ。テナント `Admin` は明示 ACE で他人の Inbox に
-/// 入れることがあるので、テナントロールだけで本体を触れないよう `is_personal` で切る。
+/// 入れることがあるので、テナントロールだけで本体を触れないよう 個人プロジェクトかどうかで切る。
 async fn require_project_manager<C: sea_orm::ConnectionTrait>(
     db: &C,
     project: &projects::Model,
     user_id: Uuid,
 ) -> Result<(), AppError> {
-    if project.is_personal {
+    if project.is_personal() {
         require_tenant_owner(db, project.tenant_id, user_id).await
     } else {
         require_tenant_admin(db, project.tenant_id, user_id).await
@@ -117,7 +117,6 @@ pub async fn create_project(
             icon_url: Set(payload.icon_url.clone()),
             icon_storage_key: Set(None),
             key: Set(key.clone()),
-            is_personal: Set(false),
             personal_owner_id: Set(None),
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
@@ -234,7 +233,7 @@ pub async fn list_projects(
     {
         let list = projects::Entity::find()
             .filter(projects::Column::TenantId.eq(tenant_id))
-            .filter(projects::Column::IsPersonal.eq(false))
+            .filter(projects::Column::PersonalOwnerId.is_null())
             .filter(projects::Column::Id.is_in(guest_project_ids.into_iter().collect::<Vec<_>>()))
             .all(&state.db)
             .await?;
@@ -245,7 +244,7 @@ pub async fn list_projects(
     if is_tenant_owner(&state.db, tenant_id, auth.user_id).await? {
         let list = projects::Entity::find()
             .filter(projects::Column::TenantId.eq(tenant_id))
-            .filter(projects::Column::IsPersonal.eq(false))
+            .filter(projects::Column::PersonalOwnerId.is_null())
             .all(&state.db)
             .await?;
         return Ok(Json(
@@ -257,7 +256,7 @@ pub async fn list_projects(
     // 自分が指定されたプロジェクトを返す（#568）
     let candidates = projects::Entity::find()
         .filter(projects::Column::TenantId.eq(tenant_id))
-        .filter(projects::Column::IsPersonal.eq(false))
+        .filter(projects::Column::PersonalOwnerId.is_null())
         .all(&state.db)
         .await?;
 
@@ -353,7 +352,7 @@ pub async fn update_project(
     let txn = state.db.begin().await?;
     if let Some(inherit) = payload.inherit_tenant_members {
         // 個人プロジェクトは継承の対象外（本人だけが入れる）
-        if project.is_personal {
+        if project.is_personal() {
             return Err(AppError::BadRequestDetail(
                 "personal-project-inheritance".into(),
             ));

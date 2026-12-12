@@ -395,7 +395,7 @@ pub async fn is_notifiable_user<C: ConnectionTrait>(
     if row.try_get("", "owner")? {
         return Ok(true);
     }
-    if project.is_personal && !any_listed {
+    if project.is_personal() && !any_listed {
         return Ok(project.personal_owner_id == Some(user_id));
     }
     Ok(member && crate::access::tenant_member_can_enter(project, user_id, listed))

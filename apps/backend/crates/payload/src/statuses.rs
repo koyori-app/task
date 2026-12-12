@@ -105,7 +105,6 @@ mod tests {
             icon_url: None,
             icon_storage_key: None,
             key: "P".into(),
-            is_personal: false,
             personal_owner_id: None,
             inherit_tenant_members: true,
             default_status_id: default,

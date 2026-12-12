@@ -224,7 +224,7 @@ pub(crate) async fn project_admin_ground<C: ConnectionTrait>(
     if is_tenant_owner(db, tenant_id, user_id).await? {
         return Ok(Some(ProjectAdminGround::TenantOwner));
     }
-    if !project.is_personal
+    if !project.is_personal()
         && has_tenant_admin_role(db, tenant_id, user_id).await?
         && project_is_open_or_member(db, project_id, user_id).await?
     {
@@ -569,12 +569,12 @@ pub async fn remove_member(
         .count(&txn)
         .await?;
     // 継承しない共有プロジェクトの最後の 1 行は、役にかかわらず外せない。外すとオーナーのほかは誰も入れなくなる
-    if !project.is_personal && !project.inherit_tenant_members && others == 0 {
+    if !project.is_personal() && !project.inherit_tenant_members && others == 0 {
         return Err(AppError::Conflict);
     }
     // テナントのメンバーを継承する共有プロジェクトの最後の 1 行は、Admin でも外せる（TASK-217）。
     // 外してもテナント全員が入れたままで、管理はテナントのオーナーが引き継ぐ
-    let leaves_inherited = !project.is_personal && project.inherit_tenant_members && others == 0;
+    let leaves_inherited = !project.is_personal() && project.inherit_tenant_members && others == 0;
     if !leaves_inherited
         && would_drop_last_admin(&txn, tenant_id, project_id, member_user_id).await?
     {

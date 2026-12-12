@@ -1163,7 +1163,6 @@ async fn tenant_bots_cannot_create_personal_project() {
     let personal_of = |user_id: Uuid| {
         entity::projects::Entity::find()
             .filter(entity::projects::Column::TenantId.eq(tenant.tenant_id))
-            .filter(entity::projects::Column::IsPersonal.eq(true))
             .filter(entity::projects::Column::PersonalOwnerId.eq(user_id))
             .count(&app.state.db)
     };
