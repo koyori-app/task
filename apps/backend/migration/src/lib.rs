@@ -9,6 +9,7 @@ mod m20261210160000_tenant_owner_member;
 mod m20261210170000_status_category;
 mod m20261210180000_enum_value_checks;
 mod m20261210190000_drop_projects_is_personal;
+mod m20261210200000_icon_columns;
 pub mod squash;
 
 pub use squash::adopt_squashed_history;
@@ -28,6 +29,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210170000_status_category::Migration),
             Box::new(m20261210180000_enum_value_checks::Migration),
             Box::new(m20261210190000_drop_projects_is_personal::Migration),
+            Box::new(m20261210200000_icon_columns::Migration),
         ]
     }
 }

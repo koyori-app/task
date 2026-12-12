@@ -5,7 +5,7 @@ use migration::Migrator;
 use migration::squash::{APALIS, INITIAL};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, versions};
+use support::{after, position, rows, scratch_db, versions};
 
 const INDEXDEFS: [&str; 2] = [
     "CREATE UNIQUE INDEX idx_oauth_connections_provider_login ON public.oauth_connections \
@@ -33,7 +33,12 @@ async fn indexdefs(db: &DatabaseConnection) -> Vec<String> {
 /// 対象の手前まで流した DB（既存の DB の形）に、利用者 9 人とテナント 2 つを入れる
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(2)).await.expect("up to initial");
+    Migrator::up(
+        &db,
+        Some(position("m20261210130000_restore_unique_indexes")),
+    )
+    .await
+    .expect("up to before");
     assert_eq!(versions(&db).await, [APALIS, INITIAL]);
     seed(&db).await;
     db
@@ -133,7 +138,9 @@ async fn fresh_database_gets_both_indexes_and_down_drops_them() {
     assert_eq!(indexdefs(&db).await, INDEXDEFS);
 
     // 後ろの増分（forge_repositories・reviews の FK・オーナーの所属行・ステータスの区分・種別の CHECK・is_personal の削除）と合わせて 7 本戻す
-    Migrator::down(&db, Some(7)).await.expect("down 7");
+    Migrator::down(&db, Some(after("m20261210130000_restore_unique_indexes")))
+        .await
+        .expect("down");
     assert!(indexdefs(&db).await.is_empty());
     assert_eq!(versions(&db).await, [APALIS, INITIAL]);
 

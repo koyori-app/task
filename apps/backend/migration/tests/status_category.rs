@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db};
+use support::{after, position, rows, scratch_db};
 
 /// `up` の前の読み手が選ぶもの: プロジェクトごとの既定、既定の完了、作業中とレビュー待ちの移動先
 const POINTERS_BEFORE: &str = "SELECT concat_ws('|', right(p.id::text, 3),
@@ -74,7 +74,9 @@ async fn columns(db: &DatabaseConnection, table: &str) -> Vec<String> {
 /// - p204: ステータスが無い
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(6)).await.expect("up to 702");
+    Migrator::up(&db, Some(position("m20261210170000_status_category")))
+        .await
+        .expect("up to before");
     let uuid = "('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid";
     db.execute_unprepared(&format!(
         "INSERT INTO users (id, username, email) VALUES ('{u}', 'u1', 'u1@example.com');
@@ -272,7 +274,9 @@ async fn down_restores_the_flags_and_up_migrates_again() {
     assert_migrated(&db, &before).await;
     let first_up = rows(&db, CATEGORIES).await;
 
-    Migrator::down(&db, Some(3)).await.expect("down 3");
+    Migrator::down(&db, Some(after("m20261210170000_status_category")))
+        .await
+        .expect("down");
 
     // 旧い読み手が選ぶものと、矛盾の無い行の旗は up の前と同じ
     assert_eq!(rows(&db, POINTERS_BEFORE).await, before);
