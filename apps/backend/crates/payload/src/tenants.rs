@@ -13,7 +13,8 @@ pub struct TenantResponse {
     pub display_id: String,
     pub name: String,
     pub description: String,
-    pub icon_url: String,
+    #[schema(nullable)]
+    pub icon_url: Option<String>,
     #[schema(nullable)]
     pub icon_emoji: Option<String>,
     #[schema(value_type = String, format = "uuid")]
@@ -112,7 +113,8 @@ pub struct TenantListItemResponse {
     pub display_id: String,
     pub name: String,
     pub description: String,
-    pub icon_url: String,
+    #[schema(nullable)]
+    pub icon_url: Option<String>,
     #[schema(nullable)]
     pub icon_emoji: Option<String>,
     /// テナント設定の欄。客分（membership=Guest）には返さない（null）
@@ -179,7 +181,7 @@ mod tests {
             display_id: "acme".into(),
             name: "Acme".into(),
             description: String::new(),
-            icon_url: String::new(),
+            icon_url: None,
             icon_emoji: None,
             owner_id: None,
             drive_quota_bytes: None,

@@ -331,7 +331,10 @@ async fn guest_list_item_hides_tenant_settings() {
     assert!(item["display_id"].is_string());
     assert!(item["name"].is_string());
     assert!(item["description"].is_string());
-    assert!(item["icon_url"].is_string());
+    assert!(
+        item.get("icon_url").is_some(),
+        "icon_url の欄は残す（画像が無ければ null）: {item}"
+    );
 
     // Owner: 従来どおり値が入る
     app.reset_session_client();
