@@ -138,5 +138,25 @@ varchar の enum 列や JSON のドメイン型列を新しく追加したら、
 - TASK-697 より前の版の DB は、schema sync と索引の削除で索引 3 件（`labels_project_name_unique`、sync が作った `"idx-labels-labels_project_name_unique"`、`idx_sprints_active_per_project`）がまっさらな DB と食い違っている。TASK-697 を含む版の `up` がこれを揃えるので、その版を経てから上げる（[畳む前の DB からの引き継ぎ](#畳む前の-db-からの引き継ぎ)）。
 - `idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は、まっさらな DB にも既存の DB にも在る。「プロジェクトで有効なスプリントは一つ」という規則は、スプリント開始のハンドラーがプロジェクトの行をロックして守り、DB もこのインデックスで守る。
 - 部分 UNIQUE インデックス（`CREATE UNIQUE INDEX ... WHERE`）をマイグレーションに足してよい。
-- 「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `get_or_create_personal_project` のアドバイザリロックで、`oauth_connections.provider_login` の一意性はアプリ側で守っている。どちらも DB の UNIQUE は無い。
+- 「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `idx_projects_personal_owner`（`projects(tenant_id, personal_owner_id) WHERE is_personal = true`）が守る。同時の作成は、後の要求が一意制約違反を受けて既存の行を返す。
+- 「同じプロバイダー・インスタンスで同じログイン名を持つ接続は一つ」という規則は `idx_oauth_connections_provider_login`（`oauth_connections(provider, instance_url, provider_login) NULLS NOT DISTINCT WHERE provider_login IS NOT NULL`）が守る。`instance_url` が NULL の行どうしも同じインスタンスとして比べる。保存側は `(provider, instance_url)` ごとのアドバイザリロックで付け替えを直列にするので、同時の保存は違反にならない。
+
+## 一意のインデックスを足す版への上げ方
+
+TASK-699 の `m20261210130000_restore_unique_indexes` は、上の 2 本のインデックスを足す。既存の DB では、作る前に重複を確かめる。
+
+- 個人プロジェクトを 2 つ以上持つ利用者がいると、`up` は何も変えずにエラーで止まる。エラーは重複した `tenant_id` / `personal_owner_id` の組を出す。Compose では `migration` サービスが失敗し、backend は起動しない。どちらを残すかは自動で決められないので、残さない方のプロジェクトを削除してから `up` を流し直す。
+- 同じログイン名を持つ接続が 2 件以上あると、`updated_at` の最も新しい 1 件に名前を残し、ほかの接続の `provider_login` を NULL にする。接続そのものとトークンには触れない。名前を外した接続は、その利用者の次のログインか、連携一覧の表示で埋め直される。
+
+上げる前に、次の SQL で個人プロジェクトの重複を確かめられる。0 行ならそのまま上げられる。
+
+```sql
+SELECT tenant_id, personal_owner_id, count(*)
+  FROM projects
+ WHERE is_personal = true AND personal_owner_id IS NOT NULL
+ GROUP BY tenant_id, personal_owner_id
+HAVING count(*) > 1;
+```
+
+旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してインデックスを落としてから、旧い版を起こす。流さないと、旧い版の CLI が適用記録にある知らない版で止まり、backend が起動しない。`down` は外したログイン名を戻さない。
 
