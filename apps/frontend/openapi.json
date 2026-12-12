@@ -12779,7 +12779,7 @@
       "put": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーの権限・所属を変更",
-        "description": "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。所属行の無いオーナーには、本人だけが部署・役職・チームを送れる（role を付けた PUT と他の人の PUT は 404）。",
+        "description": "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。",
         "operationId": "update_member",
         "parameters": [
           {
@@ -39689,7 +39689,7 @@
       },
       "TenantRole": {
         "type": "string",
-        "enum": ["Admin", "Member", "Viewer"]
+        "enum": ["Owner", "Admin", "Member", "Viewer"]
       },
       "TimeLogResponse": {
         "type": "object",
@@ -40289,7 +40289,7 @@
       },
       "UpdateTenantMemberRequest": {
         "type": "object",
-        "description": "どの欄も省略（`None`）なら変更しない。部署・役職・チームは trim して空なら NULL に戻す。\n`role` を省略可にしているのは、所属だけを直す保存が古い `role` を送り返して、\n別の管理者による降格を巻き戻さないようにするため。\n所属行の無いオーナーには、本人だけが所属の 3 欄を送れる（`role` を付けると 404）",
+        "description": "どの欄も省略（`None`）なら変更しない。部署・役職・チームは trim して空なら NULL に戻す。\n`role` を省略可にしているのは、所属だけを直す保存が古い `role` を送り返して、\n別の管理者による降格を巻き戻さないようにするため。\nオーナーの行は本人だけが所属の 3 欄を変えられる。`Owner` を出入りさせる `role` は 400",
         "properties": {
           "department": {
             "type": ["string", "null"]
