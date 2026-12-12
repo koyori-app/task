@@ -491,29 +491,34 @@ async fn a_rename_keeps_the_rounds_and_pull_requests_of_the_repository() {
 #[tokio::test]
 async fn a_rename_keeps_old_rounds_that_would_collide() {
     let fx = setup().await;
-    let round = |owner: &str, name: &str| entity::reviews::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(fx.tp.project_id),
-        host: Set("forgejo".into()),
-        host_url: Set(fx.mock.url.clone()),
-        repo_owner: Set(owner.into()),
-        repo_name: Set(name.into()),
-        reviewer_id: Set(fx.owner_id),
-        pr_number: Set(5),
-        round: Set(1),
-        head_sha: Set("a".repeat(40)),
-        summary: Set(String::new()),
-        created_at: Set(chrono::Utc::now().into()),
-        ..Default::default()
+    let round = async |owner: &str, name: &str| {
+        let pull_request_id = crate::common::review_pull_request(
+            &fx.app.state.db,
+            fx.tp.project_id,
+            "forgejo",
+            &fx.mock.url,
+            owner,
+            name,
+            5,
+        )
+        .await;
+        entity::reviews::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_id: Set(fx.tp.project_id),
+            pull_request_id: Set(pull_request_id),
+            reviewer_id: Set(fx.owner_id),
+            round: Set(1),
+            head_sha: Set("a".repeat(40)),
+            summary: Set(String::new()),
+            created_at: Set(chrono::Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&fx.app.state.db)
+        .await
+        .expect("round")
     };
-    let old = round(OWNER, NAME)
-        .insert(&fx.app.state.db)
-        .await
-        .expect("old");
-    let new = round("new-org", "renamed")
-        .insert(&fx.app.state.db)
-        .await
-        .expect("new");
+    let old = round(OWNER, NAME).await;
+    let new = round("new-org", "renamed").await;
     fx.mock
         .mount_bot_repo("new-org", "renamed", fx.repo_id, true)
         .await;
@@ -527,7 +532,14 @@ async fn a_rename_keeps_old_rounds_that_would_collide() {
             .await
             .expect("query")
             .expect("round");
-        assert_eq!((row.repo_owner.as_str(), row.repo_name.as_str()), want);
+        let pull_request = entity::forge_pull_requests::Entity::find_by_id(row.pull_request_id)
+            .one(&fx.app.state.db)
+            .await
+            .expect("query pull request")
+            .expect("pull request");
+        let repository =
+            crate::common::forge_repository(&fx.app.state.db, pull_request.repository_id).await;
+        assert_eq!((repository.owner.as_str(), repository.name.as_str()), want);
     }
 }
 
