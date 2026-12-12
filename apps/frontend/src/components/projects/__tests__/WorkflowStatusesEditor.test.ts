@@ -53,8 +53,7 @@ const baseStatuses: ProjectStatus[] = [
     is_default: true,
     is_done_state: false,
     is_default_done: false,
-    is_review_state: false,
-    is_in_progress_state: false,
+    category: 'todo',
     created_at: '2026-01-01T00:00:00Z',
   },
   {
@@ -66,8 +65,7 @@ const baseStatuses: ProjectStatus[] = [
     is_default: false,
     is_done_state: false,
     is_default_done: false,
-    is_review_state: false,
-    is_in_progress_state: false,
+    category: 'todo',
     created_at: '2026-01-01T00:00:00Z',
   },
   {
@@ -79,8 +77,7 @@ const baseStatuses: ProjectStatus[] = [
     is_default: false,
     is_done_state: true,
     is_default_done: true,
-    is_review_state: false,
-    is_in_progress_state: false,
+    category: 'done',
     created_at: '2026-01-01T00:00:00Z',
   },
 ];
@@ -89,10 +86,7 @@ let statuses: ProjectStatus[];
 let wrapper: VueWrapper;
 let queryClient: QueryClient;
 
-function checkbox(
-  statusName: string,
-  label: 'Default' | 'Done state' | '既定の完了' | 'レビュー待ち' | '作業中',
-) {
+function checkbox(statusName: string, label: 'Default' | '既定の完了') {
   const row = wrapper
     .findAll('li')
     .find((item) => item.find(`input[aria-label="${statusName}の名前"]`).exists());
@@ -100,6 +94,19 @@ function checkbox(
   const target = row.findAll('label').find((item) => item.text().trim() === label);
   if (!target) throw new Error(`checkbox not found: ${label}`);
   return target.find('input[type="checkbox"]');
+}
+
+function categorySelect(statusName: string) {
+  return wrapper.get<HTMLSelectElement>(`select[aria-label="${statusName}の区分"]`);
+}
+
+/** 完了を 2 つにした一覧（In Progress を完了へ） */
+function withSecondDone(): ProjectStatus[] {
+  return [
+    baseStatuses[0]!,
+    { ...baseStatuses[1]!, category: 'done', is_done_state: true },
+    baseStatuses[2]!,
+  ];
 }
 
 async function mountEditor(nextStatuses: ProjectStatus[] = baseStatuses) {
@@ -144,7 +151,7 @@ describe('WorkflowStatusesEditor', () => {
         color: '#64748b',
         position: 3,
         is_default: false,
-        is_done_state: false,
+        category: 'todo',
       },
     });
 
@@ -174,99 +181,83 @@ describe('WorkflowStatusesEditor', () => {
     });
   });
 
-  it.each([false, true])('作業中を %s から切り替えられる', async (selected) => {
-    await mountEditor(
-      baseStatuses.map((status) => ({
-        ...status,
-        is_in_progress_state: status.id === PROGRESS_ID && selected,
-      })),
-    );
-    await checkbox('In Progress', '作業中').trigger('click');
+  it('最初のステータスは Default かつ完了の区分で作る', async () => {
+    await mountEditor([]);
+
+    await wrapper.get('input[aria-label="新しいステータス名"]').setValue('Done');
+    await wrapper.get('form').trigger('submit');
     await flushPromises();
-    expect(updateMutateAsync).toHaveBeenCalledWith({
-      params: { path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID } },
-      body: { is_in_progress_state: !selected, ...(!selected ? { is_review_state: false } : {}) },
+    expect(createMutateAsync).toHaveBeenCalledWith({
+      params: { path: { tenant_id: TENANT_ID, project_id: PROJECT_ID } },
+      body: { name: 'Done', color: '#64748b', position: 0, is_default: true, category: 'done' },
     });
   });
 
-  it.each([false, true])('レビュー待ちを %s から切り替えられる', async (selected) => {
-    await mountEditor(
-      baseStatuses.map((status) => ({
-        ...status,
-        is_review_state: status.id === PROGRESS_ID && selected,
-      })),
-    );
-    await checkbox('In Progress', 'レビュー待ち').trigger('click');
+  it.each(['in_progress', 'review', 'done'] as const)(
+    '区分を %s へ変えると category だけを 1 回送る',
+    async (category) => {
+      await mountEditor();
+      expect(categorySelect('In Progress').element.value).toBe('todo');
+      expect(categorySelect('Done').element.value).toBe('done');
+
+      await categorySelect('In Progress').setValue(category);
+      await flushPromises();
+      expect(updateMutateAsync).toHaveBeenCalledTimes(1);
+      expect(updateMutateAsync).toHaveBeenCalledWith({
+        params: { path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID } },
+        body: { category },
+      });
+    },
+  );
+
+  it('同じ区分を選び直しても送らない', async () => {
+    await mountEditor();
+
+    await categorySelect('In Progress').setValue('todo');
     await flushPromises();
-    expect(updateMutateAsync).toHaveBeenCalledWith({
-      params: { path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID } },
-      body: { is_review_state: !selected, ...(!selected ? { is_in_progress_state: false } : {}) },
-    });
-    expect(
-      wrapper
-        .findAll('li')
-        .find((item) => item.find('input[aria-label="Doneの名前"]').exists())!
-        .text(),
-    ).not.toContain('レビュー待ち');
+    expect(updateMutateAsync).not.toHaveBeenCalled();
   });
 
-  it('Default と Done state の切替はいずれも新対象への単発 PUT になる', async () => {
+  it('Default の切替は新対象への単発 PUT になる', async () => {
     await mountEditor();
 
     await checkbox('In Progress', 'Default').trigger('click');
     await flushPromises();
+    expect(updateMutateAsync).toHaveBeenCalledTimes(1);
     expect(updateMutateAsync).toHaveBeenLastCalledWith({
       params: {
         path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID },
       },
       body: { is_default: true },
     });
+  });
 
-    updateMutateAsync.mockClear();
-    await checkbox('In Progress', 'Done state').trigger('click');
+  it('完了は複数持てて、完了以外へ変えると category を送る', async () => {
+    await mountEditor(withSecondDone());
+
+    await categorySelect('In Progress').setValue('review');
     await flushPromises();
     expect(updateMutateAsync).toHaveBeenCalledTimes(1);
     expect(updateMutateAsync).toHaveBeenCalledWith({
       params: {
         path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID },
       },
-      body: { is_done_state: true, is_review_state: false, is_in_progress_state: false },
+      body: { category: 'review' },
     });
   });
 
-  it('Done state は複数付けられ、外すと is_done_state: false を送る', async () => {
-    await mountEditor([
-      baseStatuses[0]!,
-      { ...baseStatuses[1]!, is_done_state: true },
-      baseStatuses[2]!,
-    ]);
-
-    await checkbox('In Progress', 'Done state').trigger('click');
-    await flushPromises();
-    expect(updateMutateAsync).toHaveBeenCalledTimes(1);
-    expect(updateMutateAsync).toHaveBeenCalledWith({
-      params: {
-        path: { tenant_id: TENANT_ID, project_id: PROJECT_ID, id: PROGRESS_ID },
-      },
-      body: { is_done_state: false },
-    });
-  });
-
-  it('唯一の Done state は外せない', async () => {
+  it('唯一の完了ステータスは完了以外へ変えられず、表示も完了へ戻る', async () => {
     await mountEditor();
 
-    await checkbox('Done', 'Done state').trigger('click');
+    await categorySelect('Done').setValue('todo');
     await flushPromises();
     expect(updateMutateAsync).not.toHaveBeenCalled();
     expect(wrapper.text()).toContain('完了ステータスは1つ以上必要です');
+    expect(categorySelect('Done').element.value).toBe('done');
   });
 
   it('既定の完了は完了ステータスにだけ出て、切替は is_default_done: true を送る', async () => {
-    await mountEditor([
-      baseStatuses[0]!,
-      { ...baseStatuses[1]!, is_done_state: true },
-      baseStatuses[2]!,
-    ]);
+    await mountEditor(withSecondDone());
 
     expect(() => checkbox('Todo', '既定の完了')).toThrow();
     await checkbox('In Progress', '既定の完了').trigger('click');
@@ -286,7 +277,7 @@ describe('WorkflowStatusesEditor', () => {
     expect(wrapper.text()).toContain('既定の完了は常に1つ必要です');
   });
 
-  it('Default/Done mutation の失敗時にも一覧を再取得して DB と同期する', async () => {
+  it('Default/区分の mutation の失敗時にも一覧を再取得して DB と同期する', async () => {
     await mountEditor();
     const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
     updateMutateAsync.mockRejectedValue(new Error('conflict'));
@@ -296,7 +287,7 @@ describe('WorkflowStatusesEditor', () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['get', STATUSES_PATH] });
 
     invalidate.mockClear();
-    await checkbox('In Progress', 'Done state').trigger('click');
+    await categorySelect('In Progress').setValue('done');
     await flushPromises();
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ['get', STATUSES_PATH] });
     expect(wrapper.text()).toContain('ステータスの種別を変更できませんでした');
@@ -306,12 +297,9 @@ describe('WorkflowStatusesEditor', () => {
     ['最後の1件', [baseStatuses[0]!], '最後のステータスは削除できません'],
     ['Default', baseStatuses, 'Default のステータスは削除できません'],
     [
-      '唯一の Done state',
-      [
-        { ...baseStatuses[0]!, is_default: true, is_done_state: false },
-        { ...baseStatuses[2]!, is_default: false, is_done_state: true },
-      ],
-      '唯一の Done state は削除できません',
+      '唯一の完了ステータス',
+      [baseStatuses[0]!, baseStatuses[2]!],
+      '唯一の完了ステータスは削除できません',
     ],
   ])('%s の削除を拒否する', async (_case, data, message) => {
     await mountEditor(data);
