@@ -655,3 +655,23 @@ pub async fn require_project_access<C: ConnectionTrait>(
         Err(AppError::Forbidden)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::can_enter;
+    use uuid::Uuid;
+
+    #[test]
+    fn can_enter_follows_the_owner_then_inheritance() {
+        let me = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+        // 明示のメンバーは持ち主・継承に関わらず入れる
+        assert!(can_enter(Some(other), false, me, true));
+        // 個人プロジェクトは本人だけ。継承では開かない
+        assert!(can_enter(Some(me), false, me, false));
+        assert!(!can_enter(Some(other), true, me, false));
+        // 共有プロジェクトは継承に従う
+        assert!(can_enter(None, true, me, false));
+        assert!(!can_enter(None, false, me, false));
+    }
+}
