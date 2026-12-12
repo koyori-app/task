@@ -141,20 +141,21 @@ async fn seed_statuses(app: &TestApp, project_id: Uuid) -> (Uuid, Uuid) {
         [("Todo", 0i16, true, false), ("Done", 1i16, false, true)]
     {
         let id = Uuid::new_v4();
-        project_statuses::ActiveModel {
-            id: Set(id),
-            project_id: Set(project_id),
-            name: Set(name.into()),
-            color: Set("#888888".into()),
-            position: Set(position),
-            is_default: Set(is_default),
-            is_done_state: Set(is_done),
-            is_default_done: Set(is_done),
-            is_review_state: Set(false),
-            is_in_progress_state: Set(false),
-            created_at: Set(chrono::Utc::now().into()),
-        }
-        .insert(&app.state.db)
+        crate::common::insert_status(
+            &app.state.db,
+            id,
+            project_id,
+            name,
+            "#888888",
+            position,
+            if is_done {
+                project_statuses::StatusCategory::Done
+            } else {
+                project_statuses::StatusCategory::Todo
+            },
+            is_default,
+            is_done,
+        )
         .await
         .expect("insert status");
         ids.push(id);
@@ -875,20 +876,17 @@ async fn github_issue_sync_suite() {
 
         // Issue が open のままタイトルだけ編集されても、タスク固有のワークフロー状態は保持する。
         let in_progress_id = Uuid::new_v4();
-        project_statuses::ActiveModel {
-            id: Set(in_progress_id),
-            project_id: Set(tp.project_id),
-            name: Set("In Progress".into()),
-            color: Set("#888888".into()),
-            position: Set(1),
-            is_default: Set(false),
-            is_done_state: Set(false),
-            is_default_done: Set(false),
-            is_review_state: Set(false),
-            is_in_progress_state: Set(false),
-            created_at: Set(chrono::Utc::now().into()),
-        }
-        .insert(&app.state.db)
+        crate::common::insert_status(
+            &app.state.db,
+            in_progress_id,
+            tp.project_id,
+            "In Progress",
+            "#888888",
+            1,
+            project_statuses::StatusCategory::Todo,
+            false,
+            false,
+        )
         .await
         .expect("insert in-progress status");
         let task = project_tasks(&app, tp.project_id).await.remove(0);

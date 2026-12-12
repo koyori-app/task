@@ -6,6 +6,7 @@ use axum::{
 };
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
     TransactionTrait,
@@ -119,6 +120,8 @@ pub async fn create_project(
             is_personal: Set(false),
             personal_owner_id: Set(None),
             inherit_tenant_members: Set(true),
+            default_status_id: Set(None),
+            default_done_status_id: Set(None),
         };
         match project.insert(&txn).await {
             Ok(model) => break (txn, model),
@@ -161,31 +164,46 @@ async fn seed_default_statuses(
     txn: &sea_orm::DatabaseTransaction,
     project_id: Uuid,
 ) -> Result<(), AppError> {
-    let defaults: [(&str, &str, bool, bool); 5] = [
-        ("Backlog", "#94a3b8", false, false),
-        ("Todo", "#3b82f6", true, false),
-        ("In Progress", "#f59e0b", false, false),
-        ("In Review", "#a855f7", false, false),
-        ("Done", "#22c55e", false, true),
+    use project_statuses::StatusCategory::{Done, InProgress, Review, Todo};
+    let defaults = [
+        ("Backlog", "#94a3b8", Todo),
+        ("Todo", "#3b82f6", Todo),
+        ("In Progress", "#f59e0b", InProgress),
+        ("In Review", "#a855f7", Review),
+        ("Done", "#22c55e", Done),
     ];
-    for (position, (name, color, is_default, is_done_state)) in defaults.into_iter().enumerate() {
-        // 完了ステータスは Done ひとつだけなので、そのまま既定の完了にする。
+    let (mut default_status, mut default_done) = (None, None);
+    for (position, (name, color, category)) in defaults.into_iter().enumerate() {
+        let id = Uuid::new_v4();
         project_statuses::ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(id),
             project_id: Set(project_id),
             name: Set(name.into()),
             color: Set(color.into()),
             position: Set(position as i16),
-            is_default: Set(is_default),
-            is_done_state: Set(is_done_state),
-            is_default_done: Set(is_done_state),
-            is_review_state: Set(name == "In Review"),
-            is_in_progress_state: Set(name == "In Progress"),
+            category: Set(category),
             created_at: Set(chrono::Utc::now().into()),
         }
         .insert(txn)
         .await?;
+        match name {
+            "Todo" => default_status = Some(id),
+            "Done" => default_done = Some(id),
+            _ => {}
+        }
     }
+    projects::Entity::update_many()
+        .col_expr(
+            projects::Column::DefaultStatusId,
+            Expr::value(default_status),
+        )
+        .col_expr(
+            projects::Column::DefaultDoneStatusId,
+            Expr::value(default_done),
+        )
+        .filter(projects::Column::Id.eq(project_id))
+        .exec(txn)
+        .await?;
     Ok(())
 }
 

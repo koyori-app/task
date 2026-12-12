@@ -38,22 +38,14 @@ async fn create_project_seeds_default_statuses() {
         vec!["Backlog", "Todo", "In Progress", "In Review", "Done"]
     );
 
+    // 区分は 1 ステータスに 1 つ。Backlog と Todo は未着手
+    let categories: Vec<&str> = statuses
+        .iter()
+        .filter_map(|s| s["category"].as_str())
+        .collect();
     assert_eq!(
-        statuses
-            .iter()
-            .filter(|status| status["is_review_state"] == true)
-            .map(|status| status["name"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        vec!["In Review"]
-    );
-
-    assert_eq!(
-        statuses
-            .iter()
-            .filter(|status| status["is_in_progress_state"] == true)
-            .map(|status| status["name"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        vec!["In Progress"]
+        categories,
+        vec!["todo", "todo", "in_progress", "review", "done"]
     );
 
     let default: Vec<&str> = statuses
@@ -69,6 +61,13 @@ async fn create_project_seeds_default_statuses() {
         .filter_map(|s| s["name"].as_str())
         .collect();
     assert_eq!(done, vec!["Done"]);
+
+    let default_done: Vec<&str> = statuses
+        .iter()
+        .filter(|s| s["is_default_done"] == true)
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert_eq!(default_done, vec!["Done"]);
 }
 
 // テナント `Admin` による共有プロジェクトの作成・更新・削除（TASK-372）。

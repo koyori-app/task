@@ -618,11 +618,11 @@ async fn apply_bulk_update(
             let was_done = project_statuses::Entity::find_by_id(snapshot.status_id)
                 .one(&txn)
                 .await?
-                .is_some_and(|old| old.is_done_state);
-            status_move = Some((was_done, status.is_done_state));
+                .is_some_and(|old| old.is_done());
+            status_move = Some((was_done, status.is_done()));
             active.status_id = Set(status_id);
             // 単体更新 API と同じルール: done 状態なら既存 completed_at を保持、なければ now()
-            active.completed_at = if status.is_done_state {
+            active.completed_at = if status.is_done() {
                 Set(Some(
                     snapshot
                         .completed_at

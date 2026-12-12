@@ -1007,10 +1007,7 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     project_id: Uuid,
     task: tasks::Model,
 ) -> Result<(), ReviewError> {
-    let default_status = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(project_statuses::Column::IsDefault.eq(true))
-        .one(db)
+    let default_status = crate::statuses::default_status(db, project_id)
         .await?
         .ok_or(ReviewError::NoDefaultStatus(project_id))?;
 
@@ -1018,7 +1015,7 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     let was_done = project_statuses::Entity::find_by_id(task.status_id)
         .one(db)
         .await?
-        .is_some_and(|status| status.is_done_state);
+        .is_some_and(|status| status.is_done());
     let task_id = task.id;
     let mut active: tasks::ActiveModel = task.into();
     active.status_id = Set(default_status.id);
@@ -1042,11 +1039,7 @@ pub async fn create_deferred_task<C: ConnectionTrait>(
     review: &reviews::Model,
     actor_id: Uuid,
 ) -> Result<tasks::Model, ReviewError> {
-    let status = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(project_statuses::Column::IsDefault.eq(true))
-        .order_by_asc(project_statuses::Column::Position)
-        .one(db)
+    let status = crate::statuses::default_status(db, project_id)
         .await?
         .ok_or(ReviewError::NoDefaultStatus(project_id))?;
 
@@ -1117,14 +1110,7 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
         return Ok(());
     };
 
-    let done = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(project_statuses::Column::IsDoneState.eq(true))
-        // 既定の完了へ移す。印が無ければ並び順で最初の完了。
-        .order_by_desc(project_statuses::Column::IsDefaultDone)
-        .order_by_asc(project_statuses::Column::Position)
-        .one(db)
-        .await?;
+    let done = crate::statuses::default_done_status(db, project_id).await?;
 
     // 担当者全員の完了が必要なタスクは、未完了の担当者が残るかぎり完了にしない
     // （PR マージの自動完了と同じ判定）。タスクは開いたまま残り、手で完了にする

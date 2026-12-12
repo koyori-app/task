@@ -33,7 +33,7 @@ async fn create_status(app: &TestApp, tp: &TestTenantProject) -> Uuid {
                 "color": "#336699",
                 "position": 1,
                 "is_default": true,
-                "is_done_state": false,
+                "category": "todo",
             }),
         )
         .await;
@@ -424,7 +424,7 @@ async fn task_list_paging_keeps_rows_that_shift_when_earlier_ones_leave_the_filt
                 "color": "#22aa66",
                 "position": 2,
                 "is_default": false,
-                "is_done_state": true,
+                "category": "done",
             }),
         )
         .await;
@@ -934,7 +934,7 @@ async fn root_and_subtask_lists_apply_the_same_filters() {
     let response = app
         .post_json_with_session(
             &format!("{project_base}/statuses"),
-            serde_json::json!({ "name": "Doing", "color": "#336699", "position": 2, "is_default": false, "is_done_state": false }),
+            serde_json::json!({ "name": "Doing", "color": "#336699", "position": 2, "is_default": false, "category": "todo" }),
         )
         .await;
     assert_eq!(response.status(), StatusCode::CREATED);
@@ -1101,7 +1101,7 @@ async fn task_list_filters_by_unassigned() {
     let response = app
         .post_json_with_session(
             &format!("/v1/tenants/{}/projects/{}/statuses", tp.tenant_id, tp.project_id),
-            serde_json::json!({ "name": "Doing", "color": "#336699", "position": 2, "is_default": false, "is_done_state": false }),
+            serde_json::json!({ "name": "Doing", "color": "#336699", "position": 2, "is_default": false, "category": "todo" }),
         )
         .await;
     assert_eq!(response.status(), StatusCode::CREATED);
