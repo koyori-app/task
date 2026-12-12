@@ -26,6 +26,7 @@ pub mod notifications;
 pub mod oauth_connections;
 pub mod oauth_tokens;
 pub mod passkeys;
+pub mod personal_token_projects;
 pub mod personal_token_tenants;
 pub mod personal_tokens;
 pub mod project_custom_fields;
