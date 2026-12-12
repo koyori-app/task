@@ -1040,18 +1040,20 @@ pub async fn attach_task_file(
     let (status, model) = match existing {
         // 本文から付いた行は手動へ昇格する（本文から参照が消えても残したい意思を優先）。
         // 解除できるのは昇格させた人になる
-        Some(row) if row.source == task_attachments::SOURCE_BODY => {
+        Some(row) if row.source == task_attachments::AttachmentSource::Body => {
             let promoted = task_attachments::Entity::update_many()
                 .col_expr(
                     task_attachments::Column::Source,
-                    Expr::value(task_attachments::SOURCE_MANUAL),
+                    Expr::value(task_attachments::AttachmentSource::Manual),
                 )
                 .col_expr(
                     task_attachments::Column::CreatedBy,
                     Expr::value(auth.user_id),
                 )
                 .filter(task_attachments::Column::Id.eq(row.id))
-                .filter(task_attachments::Column::Source.eq(task_attachments::SOURCE_BODY))
+                .filter(
+                    task_attachments::Column::Source.eq(task_attachments::AttachmentSource::Body),
+                )
                 .exec(&state.db)
                 .await?;
             // 本文の保存と競合して行が消えた・先に昇格された
@@ -1059,7 +1061,7 @@ pub async fn attach_task_file(
                 return Err(AppError::Conflict);
             }
             let model = task_attachments::Model {
-                source: task_attachments::SOURCE_MANUAL.to_string(),
+                source: task_attachments::AttachmentSource::Manual,
                 created_by: auth.user_id,
                 ..row
             };
@@ -1073,7 +1075,7 @@ pub async fn attach_task_file(
                 drive_file_id: Set(payload.drive_file_id),
                 created_by: Set(auth.user_id),
                 created_at: Set(chrono::Utc::now().into()),
-                source: Set(task_attachments::SOURCE_MANUAL.to_string()),
+                source: Set(task_attachments::AttachmentSource::Manual),
             })
             .insert(&state.db)
             .await
@@ -1132,7 +1134,7 @@ pub async fn detach_task_file(
         .ok_or(AppError::NotFound)?;
 
     // ここで消しても次の本文保存で付き直すので、本文側で外させる
-    if attachment.source == task_attachments::SOURCE_BODY {
+    if attachment.source == task_attachments::AttachmentSource::Body {
         return Err(AppError::ConflictDetail(
             "本文から抽出した参照は解除できません。Drive ファイルの本文を編集して参照を外してください"
                 .into(),

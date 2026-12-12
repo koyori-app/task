@@ -410,8 +410,8 @@ async fn down_restores_the_columns_and_up_migrates_again() {
     Migrator::up(&db, None).await.expect("up");
     let pull_requests = count(&db, "forge_pull_requests").await;
 
-    // 後ろの増分（オーナーの所属行）と合わせて 2 本戻す
-    Migrator::down(&db, Some(3)).await.expect("down 3");
+    // 後ろの増分（オーナーの所属行・ステータスの区分・種別の CHECK）と合わせて 4 本戻す
+    Migrator::down(&db, Some(4)).await.expect("down 4");
 
     let columns = columns(&db, "reviews").await;
     assert!(!columns.contains(&"pull_request_id".into()));

@@ -270,7 +270,10 @@ async fn a_merge_request_is_stored_under_its_iid_and_followed_to_merge() {
     );
     assert_eq!(row.head_sha.as_deref(), Some(SHA256));
     assert_eq!(row.author_handle, "alice");
-    assert_eq!(row.state, "open");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Open
+    );
     assert_eq!(
         row.html_url,
         format!("{}/group/sub/app/-/merge_requests/12", fx.gitlab.url)
@@ -283,7 +286,10 @@ async fn a_merge_request_is_stored_under_its_iid_and_followed_to_merge() {
     merged["object_attributes"]["updated_at"] = json!("2026-01-16T06:00:00.000Z");
     fx.deliver_and_run(&merged).await;
     let rows = fx.pull_requests().await;
-    assert_eq!(rows[0].state, "merged");
+    assert_eq!(
+        rows[0].state,
+        entity::forge_pull_requests::PullRequestState::Merged
+    );
     assert_eq!(rows[0].author_handle, "alice");
 }
 

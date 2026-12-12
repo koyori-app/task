@@ -80,7 +80,10 @@ pub async fn apply_merge_effects(
     if let Some(merged_at) = event.merged_at {
         for link in forge_pull_request_links::Entity::find()
             .filter(forge_pull_request_links::Column::PullRequestId.eq(pull_request_id))
-            .filter(forge_pull_request_links::Column::Source.eq("manual"))
+            .filter(
+                forge_pull_request_links::Column::Source
+                    .eq(entity::forge_pull_request_links::LinkSource::Manual),
+            )
             .filter(forge_pull_request_links::Column::CreatedAt.lte(merged_at))
             .all(&txn)
             .await?
@@ -235,7 +238,9 @@ pub async fn acknowledge_merge_effects(
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    if pull_request.state != "merged" || pull_request.merge_effects_processed_at.is_some() {
+    if pull_request.state != entity::forge_pull_requests::PullRequestState::Merged
+        || pull_request.merge_effects_processed_at.is_some()
+    {
         return Err(AppError::Conflict);
     }
 

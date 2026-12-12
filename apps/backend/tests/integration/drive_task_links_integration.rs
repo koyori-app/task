@@ -118,7 +118,7 @@ async fn links(app: &TestApp, file_id: Uuid) -> HashMap<Uuid, String> {
         .await
         .expect("load attachments")
         .into_iter()
-        .map(|row| (row.task_id, row.source))
+        .map(|row| (row.task_id, sea_orm::ActiveEnum::to_value(&row.source)))
         .collect()
 }
 
@@ -981,7 +981,7 @@ async fn saving_a_project_file_drops_body_links_outside_its_project() {
         drive_file_id: Set(file_id),
         created_by: Set(owner.id),
         created_at: Set(Utc::now().into()),
-        source: Set(task_attachments::SOURCE_BODY.into()),
+        source: Set(task_attachments::AttachmentSource::Body),
     }
     .insert(&app.state.db)
     .await
@@ -1054,7 +1054,7 @@ async fn attach_at(
     task_id: Uuid,
     file_id: Uuid,
     created_by: Uuid,
-    source: &str,
+    source: task_attachments::AttachmentSource,
     minutes_ago: i64,
 ) {
     task_attachments::ActiveModel {
@@ -1063,7 +1063,7 @@ async fn attach_at(
         drive_file_id: Set(file_id),
         created_by: Set(created_by),
         created_at: Set((Utc::now() - chrono::Duration::minutes(minutes_ago)).into()),
-        source: Set(source.into()),
+        source: Set(source),
     }
     .insert(&app.state.db)
     .await
@@ -1125,7 +1125,7 @@ async fn file_tasks_lists_visible_live_links_newest_first() {
         manual,
         file,
         owner.id,
-        task_attachments::SOURCE_MANUAL,
+        task_attachments::AttachmentSource::Manual,
         30,
     )
     .await;
@@ -1134,7 +1134,7 @@ async fn file_tasks_lists_visible_live_links_newest_first() {
         hidden,
         file,
         owner.id,
-        task_attachments::SOURCE_BODY,
+        task_attachments::AttachmentSource::Body,
         20,
     )
     .await;
@@ -1143,7 +1143,7 @@ async fn file_tasks_lists_visible_live_links_newest_first() {
         deleted,
         file,
         owner.id,
-        task_attachments::SOURCE_MANUAL,
+        task_attachments::AttachmentSource::Manual,
         15,
     )
     .await;
@@ -1152,7 +1152,7 @@ async fn file_tasks_lists_visible_live_links_newest_first() {
         body,
         file,
         owner.id,
-        task_attachments::SOURCE_BODY,
+        task_attachments::AttachmentSource::Body,
         10,
     )
     .await;

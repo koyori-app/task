@@ -249,7 +249,7 @@ pub async fn create_user(
     let user_id = Uuid::new_v4();
 
     let user = users::ActiveModel {
-        account_kind: Set("human".to_string()),
+        account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
         id: Set(user_id),
         username: Set(payload.username),

@@ -1313,7 +1313,7 @@ impl TestApp {
         let password_hash = create_password_hash(&password).expect("password hash");
 
         users::ActiveModel {
-            account_kind: Set("human".to_string()),
+            account_kind: Set(entity::users::AccountKind::Human),
             bot_tenant_id: Set(None),
             id: Set(id),
             username: Set(format!("test_{}", &id.to_string()[..8])),
@@ -1834,7 +1834,7 @@ pub async fn insert_user(db: &DatabaseConnection, is_admin: bool, is_suspended: 
     let password_hash = create_password_hash(&password).expect("password hash");
 
     users::ActiveModel {
-        account_kind: Set("human".to_string()),
+        account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
         id: Set(id),
         username: Set(format!("test_{}", &id.to_string()[..8])),
@@ -1876,7 +1876,7 @@ pub async fn insert_passkey_user(
     };
 
     users::ActiveModel {
-        account_kind: Set("human".to_string()),
+        account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
         id: Set(id),
         username: Set(format!("test_{}", &id.to_string()[..8])),

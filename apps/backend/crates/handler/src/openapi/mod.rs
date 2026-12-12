@@ -32,6 +32,10 @@ pub fn register_schemas(openapi: &mut OpenApi) {
     register_schema::<entity::tenant_members::TenantRole>(components);
     register_schema::<payload::reviews::ReviewGate>(components);
     register_schema::<payload::tenants::TenantMembershipKind>(components);
+    register_schema::<entity::forge_pull_request_roles::PullRequestRole>(components);
+    register_schema::<entity::forge_pull_requests::PullRequestState>(components);
+    register_schema::<entity::github_issue_links::IssueState>(components);
+    register_schema::<entity::task_attachments::AttachmentSource>(components);
     register_security_schemes(components);
     register_tags(openapi);
     register_info(openapi);
