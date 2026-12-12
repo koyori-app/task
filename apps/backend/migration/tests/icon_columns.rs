@@ -387,3 +387,33 @@ async fn down_keeps_keys_it_cannot_put_back() {
     Migrator::up(&db, None).await.expect("up again");
     assert_eq!(rows(&db, RETIRED).await, retired());
 }
+
+#[tokio::test]
+async fn down_puts_back_the_latest_key_of_a_row() {
+    let db = existing_db("icon_columns_down_latest").await;
+    Migrator::up(&db, None).await.expect("up");
+    // 前の down で残った古いキーが、同じ行にもう 1 つある
+    db.execute_unprepared(&format!(
+        "INSERT INTO retired_storage_keys (table_name, row_id, storage_key, retired_at)
+         VALUES ('users', '{}', 'k99', now() - interval '1 day')",
+        id(3),
+    ))
+    .await
+    .expect("older key");
+
+    Migrator::down(&db, Some(after(TARGET)))
+        .await
+        .expect("down to before");
+    assert_eq!(
+        rows(
+            &db,
+            &format!(
+                "SELECT avatar_storage_key FROM users WHERE id = '{}'",
+                id(3)
+            )
+        )
+        .await,
+        ["k3"]
+    );
+    assert_eq!(rows(&db, RETIRED).await, [format!("users {} k99 -", id(3))]);
+}

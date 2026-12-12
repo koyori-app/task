@@ -78,13 +78,16 @@ impl MigrationTrait for Migration {
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         // NULL にした保存キーは、残しておいた表から戻す。戻せなかったキー（上げた後に新しい画像が
-        // 入った行・消えた行）は回収できるよう表に残し、表は空になったときだけ消す
+        // 入った行・消えた行）は回収できるよう表に残し、表は空になったときだけ消す。
+        // 同じ行に退避したキーが複数あれば、いちばん新しく外したものを戻す
         let mut sql = String::new();
         for (table, _, key, _, name) in PAIRS {
             sql.push_str(&format!(
                 "ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {name};
-                 UPDATE {table} t SET {key} = r.storage_key FROM retired_storage_keys r
-                  WHERE r.table_name = '{table}' AND r.row_id = t.id AND t.{key} IS NULL;
+                 UPDATE {table} t SET {key} = r.storage_key
+                   FROM (SELECT DISTINCT ON (row_id) row_id, storage_key FROM retired_storage_keys
+                          WHERE table_name = '{table}' ORDER BY row_id, retired_at DESC, storage_key) r
+                  WHERE r.row_id = t.id AND t.{key} IS NULL;
                  DELETE FROM retired_storage_keys r USING {table} t
                   WHERE r.table_name = '{table}' AND r.row_id = t.id AND t.{key} = r.storage_key;"
             ));
