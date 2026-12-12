@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, steps_down_to, versions};
+use support::{position, rows, scratch_db, steps_down_to, versions};
 
 const NEW_INDEX: &str = "CREATE UNIQUE INDEX idx_projects_personal_owner ON public.projects \
      USING btree (tenant_id, personal_owner_id) WHERE (personal_owner_id IS NOT NULL)";
@@ -39,7 +39,8 @@ async fn has_is_personal(db: &DatabaseConnection) -> bool {
 /// 対象の手前（704）まで流した DB に、利用者 3 人とテナント 2 つを入れる
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(8)).await.expect("up to 704");
+    let before = position(TARGET);
+    Migrator::up(&db, Some(before)).await.expect("up to before");
     assert!(!versions(&db).await.contains(&TARGET.to_string()));
     db.execute_unprepared(&format!(
         "INSERT INTO users (id, username, email)
