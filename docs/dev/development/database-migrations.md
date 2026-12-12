@@ -94,6 +94,7 @@ scripts/seaorm_generate.sh tasks,sprints
 | テーブル | 列 | 付け直す型 |
 |----------|----|-----------|
 | `tasks` | `priority` | `TaskPriority` |
+| `project_statuses` | `category` | `StatusCategory` |
 | `project_custom_fields` | `field_type` | `CustomFieldType` |
 | `sprints` | `status` | `SprintStatus` |
 | `project_members` | `role` | `ProjectRole` |
@@ -102,10 +103,12 @@ scripts/seaorm_generate.sh tasks,sprints
 | `drive_folder_shares` | `permission` | `SharePermission` |
 | `personal_tokens` | `scopes` | `ScopeList` |
 
-型の付け直しのほかに、次の二つの修正も行う。
+型の付け直しのほかに、次の修正も行う。
 
 - `drive_files` / `drive_folder_shares` は独自の `ActiveModelBehavior`（CHECK 制約の検証）を持つので、生成された既定の実装を削除して impl の衝突を避ける。
 - `sprints.project_id` は、`sea-orm-cli` が誤検出する単一列 unique を除去する。単一列の unique にすると、1 プロジェクトに 1 スプリントしか作れなくなるためである。
+- `projects` は、既定のステータスを指す複合の外部キー 2 本から生成される `belongs_to` を除去する。既存の `has_many project_statuses` と重なるためである。既定は `service::statuses` のヘルパーで引く。
+- `project_statuses` は、その外部キーの参照先 UNIQUE `(project_id, id)` を拾った `unique_key` を `(project_id, name)` へ戻す。1 列に付けられる `unique_key` は 1 つなので、戻さないと `(project_id, name)` の方が落ちる。
 
 varchar の enum 列や JSON のドメイン型列を新しく追加したら、`scripts/seaorm_postprocess.sh` に対応する `replace` 行を追記する。追記しないと、再生成のたびに `String` / `Json` へ戻る。
 
@@ -189,3 +192,16 @@ TASK-702 の `m20261210160000_tenant_owner_member` は、テナントのオー�
 - `Owner` の行は部分 UNIQUE `idx_tenant_members_owner` で 1 テナントに 1 行に保つ。招待のロールは `tenant_invitations_role_check` で `Owner` を拒む
 - 上げる間は backend を止める。旧い版の backend は、新しいスキーマではテナントを読むエンドポイントが「列が無い」で失敗する
 - 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` はオーナーと所属を `tenants` の列へ戻し、`Owner` の行を消す。`up` の前にオーナーが持っていた所属行とそのロールは戻らない（所属は `tenants` の列から読まれるので、表示と権限は変わらない）。戻した列は表の末尾に付く
+
+
+## ステータスの区分へ移す版への上げ方
+
+TASK-703 の `m20261210170000_status_category` は、`project_statuses` の `is_default`・`is_done_state`・`is_default_done`・`is_review_state`・`is_in_progress_state` を消し、区分 `category` と、`projects` の `default_status_id`・`default_done_status_id` に置き換える。
+
+- `up` が止まる条件は無い。どの組み合わせの行も `todo`・`in_progress`・`review`・`done` のどれかに写る。ステータスとタスクの行は増減しない
+- 5 列の値が矛盾した行（完了かつレビュー待ちなど）は `done`、`review`、`in_progress` の順で先に当たった 1 つに寄せる。完了かどうかは変わらない
+- 既定のステータスは `is_default` の行を指す。2 行以上あれば並び順が最初の行、無ければ NULL になる
+- 既定の完了は、旧い版が選んでいた行（`is_default_done` の完了、無ければ並び順が最初の完了）を指す。完了でない行の `is_default_done` は捨てる
+- PR からの自動移動の移動先は変わらない。旧い版も、`is_in_progress_state`・`is_review_state` が真の行のうち並び順が最初のものへ移していた
+- 上げる間は backend を止める。旧い版の backend は、新しいスキーマではステータスを読むエンドポイントが「列が無い」で失敗する
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 5 列を戻す。`is_in_progress_state` と `is_review_state` は、区分ごとに並び順が最初の 1 行だけを真にする。同じ区分の 2 行目以降は、どちらも偽のステータスへ戻る。戻した列は表の末尾に付く
