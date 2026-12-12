@@ -996,8 +996,15 @@ async fn push_resolves_repeated_refs_once_and_upserts_per_commit_and_project() {
     assert_eq!(count(&sql, "INSERT INTO forge_commits"), 10, "{sql:#?}");
     // 作者の照合は 1 回
     assert_eq!(count(&sql, r#"FROM "oauth_connections""#), 1, "{sql:#?}");
-    // 表示の可否はプロジェクトごとに 1 回（テナントの持ち主の照合が入口）
-    assert_eq!(count(&sql, r#"FROM "tenants""#), 2, "{sql:#?}");
+    // 表示の可否はプロジェクトごとに 1 回（所属行のロールの照合が入口）
+    assert_eq!(
+        count(
+            &sql,
+            r#"SELECT "tenant_members"."role" FROM "tenant_members""#
+        ),
+        2,
+        "{sql:#?}"
+    );
     // リンクと履歴はコミットとタスクの組ごと（5 × 3）
     assert_eq!(
         count(&sql, "INSERT INTO forge_commit_links"),

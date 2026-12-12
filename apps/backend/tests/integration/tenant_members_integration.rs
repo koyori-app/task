@@ -1171,10 +1171,10 @@ async fn tenant_admin_edits_member_org_profile() {
     app.cleanup_user(owner.id).await;
 }
 
-/// オーナー本人が自分の所属を保存できる（TASK-443）。保存先はテナントの行で、`tenant_members` に
-/// 行は増えない。開くのは本人の所属だけで、ロール変更・削除・他の人による編集は従来どおり通らない。
+/// オーナー本人が自分の所属を保存できる（TASK-443）。保存先は `Owner` の所属行（TASK-702）。
+/// 開くのは本人の所属だけで、ロール変更・削除・他の人による編集は通らない。
 #[tokio::test]
-async fn owner_sets_own_org_profile_without_member_row() {
+async fn owner_sets_own_org_profile_on_the_owner_row() {
     let mut app = TestApp::new().await;
 
     let owner = app.insert_user(false, false).await;
@@ -1204,7 +1204,7 @@ async fn owner_sets_own_org_profile_without_member_row() {
         );
     }
 
-    // 保存前は一覧の合成行もプロフィールも null
+    // 保存前は一覧のオーナーの行もプロフィールも null
     let members: Value = app
         .get_with_session(&members_path)
         .await
@@ -1223,7 +1223,7 @@ async fn owner_sets_own_org_profile_without_member_row() {
     assert_eq!(res.status(), StatusCode::OK);
     let body: Value = res.json().await.expect("updated json");
     assert_eq!(body["user_id"], owner.id.to_string());
-    assert_eq!(body["role"], "Admin");
+    assert_eq!(body["role"], "Owner");
     assert_eq!(body["department"], "経営企画");
     assert_eq!(body["position"], "代表");
     assert_eq!(body["team"], "役員");
@@ -1306,35 +1306,34 @@ async fn owner_sets_own_org_profile_without_member_row() {
     ] {
         assert_eq!(
             app.put_json_with_session(&owner_path, body).await.status(),
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
         );
     }
-    // 行が無いオーナーは外せない
+    // オーナーの行は本人でも外せない
     assert_eq!(
         app.delete_with_session(&owner_path).await.status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
-
-    // 所属の保存でオーナーが `tenant_members` に入ると、通知の宛先などが変わってしまう
-    assert!(
-        !service::access::is_tenant_member(&app.state.db, tp.tenant_id, owner.id)
+    assert_eq!(
+        service::access::tenant_role(&app.state.db, tp.tenant_id, owner.id)
             .await
-            .expect("is_tenant_member"),
-        "オーナーの行を足さない"
+            .expect("tenant_role"),
+        Some(entity::tenant_members::TenantRole::Owner),
+        "オーナーの行はロールごと残る"
     );
 
-    // テナント Admin はオーナーの所属を変えられない。行の無い相手への PUT と同じ 404
+    // テナント Admin はオーナーの所属を変えられず、外せない
     app.reset_session_client();
     app.login_session(&admin.email, &admin.password).await;
     assert_eq!(
         app.put_json_with_session(&owner_path, serde_json::json!({ "department": "乗っ取り" }))
             .await
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         app.delete_with_session(&owner_path).await.status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     // 対照: 同じ Admin が自分の所属を直すのは従来どおり通る
     assert_eq!(
@@ -1370,60 +1369,5 @@ async fn owner_sets_own_org_profile_without_member_row() {
 
     app.cleanup_user(admin.id).await;
     app.cleanup_user(plain.id).await;
-    app.cleanup_user(owner.id).await;
-}
-
-/// `tenant_members` に実在の行があるオーナーは、他のメンバーと同じに行で所属を持つ。
-#[tokio::test]
-async fn owner_org_profile_follows_member_row() {
-    let mut app = TestApp::new().await;
-
-    let owner = app.insert_user(false, false).await;
-    let with_row = app.insert_tenant_project(owner.id).await;
-
-    app.reset_session_client();
-    app.login_session(&owner.email, &owner.password).await;
-
-    // 実在の行があるオーナー: 他のメンバーと同じに更新でき、一覧とプロフィールに出る
-    let members_path = format!("/v1/tenants/{}/members", with_row.tenant_id);
-    assert_eq!(
-        app.post_json_with_session(
-            &members_path,
-            serde_json::json!({ "user_id": owner.id, "role": "Admin" }),
-        )
-        .await
-        .status(),
-        StatusCode::CREATED
-    );
-    let res = app
-        .put_json_with_session(
-            &format!("{members_path}/{}", owner.id),
-            serde_json::json!({ "department": "経営企画", "position": "代表", "team": "役員" }),
-        )
-        .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let members: Value = app
-        .get_with_session(&members_path)
-        .await
-        .json()
-        .await
-        .expect("members json");
-    let row = member_row(&members, owner.id);
-    assert_eq!(row["department"], "経営企画");
-    assert_eq!(row["position"], "代表");
-    assert_eq!(row["team"], "役員");
-    let profile: Value = app
-        .get_with_session(&format!(
-            "/v1/tenants/{}/users/{}",
-            with_row.tenant_id, owner.id
-        ))
-        .await
-        .json()
-        .await
-        .expect("profile json");
-    assert_eq!(profile["department"], "経営企画");
-    assert_eq!(profile["position"], "代表");
-    assert_eq!(profile["team"], "役員");
-
     app.cleanup_user(owner.id).await;
 }
