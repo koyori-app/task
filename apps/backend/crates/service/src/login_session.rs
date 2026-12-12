@@ -84,16 +84,8 @@ pub async fn user_in_require_2fa_tenant(
     db: &DatabaseConnection,
     user_id: Uuid,
 ) -> Result<bool, AuthError> {
-    let owns_required_tenant = tenants::Entity::find()
-        .filter(tenants::Column::OwnerId.eq(user_id))
-        .filter(tenants::Column::Require2fa.eq(true))
-        .one(db)
-        .await?
-        .is_some();
-    if owns_required_tenant {
-        return Ok(true);
-    }
-    // 2FA 必須は「そのテナントに所属しているか」で決まるので、テナントメンバーを見る（#568）
+    // 2FA 必須は「そのテナントに所属しているか」で決まるので、テナントメンバーを見る（#568）。
+    // オーナーも `Owner` の所属行を持つ
     let member_of_required_tenant = tenant_members::Entity::find()
         .join(JoinType::InnerJoin, tenant_members::Relation::Tenants.def())
         .filter(tenant_members::Column::UserId.eq(user_id))

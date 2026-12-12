@@ -1023,6 +1023,25 @@ async fn tenant_bots_role_is_capped_at_member() {
         "BOT を Admin でテナントへ加える",
     )
     .await;
+    // Owner も BOT には渡せない（作成・昇格・追加のどれも同じ理由で断る）
+    assert_role_too_strong(
+        app.post_json_with_session(&bots, json!({"username": "owner-bot", "role": "Owner"}))
+            .await,
+        "Owner の BOT を作る",
+    )
+    .await;
+    assert_role_too_strong(
+        app.put_json_with_session(&format!("{members}/{bot}"), json!({"role": "Owner"}))
+            .await,
+        "BOT をテナントの Owner へ上げる",
+    )
+    .await;
+    assert_role_too_strong(
+        app.post_json_with_session(&members, json!({"user_id": bot, "role": "Owner"}))
+            .await,
+        "BOT を Owner でテナントへ加える",
+    )
+    .await;
     assert_eq!(
         app.put_json_with_session(&format!("{members}/{bot}"), json!({"role": "Viewer"}))
             .await

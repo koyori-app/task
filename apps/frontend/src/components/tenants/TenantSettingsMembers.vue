@@ -33,6 +33,9 @@ const INVITATION_RESEND_PATH =
  * 書き込みの差は無い（`docs/dev/design/tenant-project-authz.md`）。読み取り専用が
  * 全経路で効くまでは、権限が絞られたと誤解させない書き方にしておく。
  */
+/** `Owner` はテナントの作成者だけが持ち、選ばせない。行の説明にだけ出す。 */
+const OWNER_DESCRIPTION = 'テナントの設定と削除を含む、すべての操作ができる';
+
 const ROLES: { value: TenantRole; label: string; description: string }[] = [
   { value: 'Admin', label: 'Admin', description: 'メンバーの追加・変更・削除ができる' },
   { value: 'Member', label: 'Member', description: 'タスクの作成と編集ができる' },
@@ -67,34 +70,16 @@ const currentUser = computed(() => meQuery.data.value ?? authStore.user);
 const updateMutation = apiClient.useMutation('put', MEMBER_PATH);
 const removeMutation = apiClient.useMutation('delete', MEMBER_PATH);
 
-/**
- * オーナーは認可上 tenant_members に行を持たない。現行 API は一覧用の synthetic row
- * を返すが、旧レスポンスや更新途中でも owner が欠けないよう本人情報から補完する。
- */
-const members = computed<TenantMemberResponse[]>(() => {
-  const currentMembers = [...(membersQuery.data.value ?? [])];
-  const me = currentUser.value;
-  if (me && me.id === props.tenant.owner_id && !currentMembers.some((m) => m.user_id === me.id)) {
-    currentMembers.unshift({
-      id: me.id,
-      tenant_id: props.tenant.id,
-      user_id: me.id,
-      role: 'Admin',
-      user: { id: me.id, username: me.username, avatar_url: me.avatar_url ?? null },
-      department: null,
-      position: null,
-      team: null,
-    });
-  }
-  return currentMembers;
-});
+/** オーナーも `Owner` の所属行を持つので、一覧はそのまま出す。 */
+const members = computed<TenantMemberResponse[]>(() => membersQuery.data.value ?? []);
 const memberCount = computed(() => members.value.length);
 
 const canManageMembers = computed(() => {
   const userId = currentUser.value?.id;
   if (!userId) return false;
-  if (userId === props.tenant.owner_id) return true;
-  return members.value.some((member) => member.user_id === userId && member.role === 'Admin');
+  return members.value.some(
+    (member) => member.user_id === userId && (member.role === 'Owner' || member.role === 'Admin'),
+  );
 });
 
 async function invalidateMembers() {
@@ -133,7 +118,7 @@ function errorStatus(e: unknown) {
 
 /** オーナーは外せず、ロールも変えられない。行の見た目もそこで分ける。 */
 function isOwner(member: TenantMemberResponse) {
-  return member.user_id === props.tenant.owner_id;
+  return member.role === 'Owner';
 }
 
 function isSelf(member: TenantMemberResponse) {
@@ -141,6 +126,7 @@ function isSelf(member: TenantMemberResponse) {
 }
 
 function roleDescription(role: TenantRole) {
+  if (role === 'Owner') return OWNER_DESCRIPTION;
   return ROLES.find((entry) => entry.value === role)?.description ?? '';
 }
 

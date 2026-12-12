@@ -426,5 +426,5 @@ pub async fn set_tenant_require_2fa(
     let mut active: tenants::ActiveModel = tenant.into();
     active.require_2fa = Set(payload.enabled);
     let updated = active.update(&state.db).await?;
-    Ok(Json(updated.into()))
+    Ok(Json(TenantResponse::from_parts(updated, auth.user_id)))
 }

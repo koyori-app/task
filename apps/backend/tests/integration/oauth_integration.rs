@@ -672,16 +672,13 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
             icon_url: Set(String::new()),
             icon_emoji: Set(None),
             icon_storage_key: Set(None),
-            owner_id: Set(owner.id),
             drive_quota_bytes: Set(None),
             require_2fa: Set(true),
-            owner_department: Set(None),
-            owner_position: Set(None),
-            owner_team: Set(None),
         }
         .insert(&app.state.db)
         .await
         .expect("insert tenant");
+        crate::common::insert_owner_member(&app.state.db, tenant_id, owner.id).await;
 
         if project_only {
             // require_2fa テナントの project にだけ明示指定された客分にする

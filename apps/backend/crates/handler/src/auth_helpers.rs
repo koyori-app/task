@@ -14,7 +14,7 @@ pub use service::drive::is_tenant_owner;
 
 /// 主（owner）だけに許す口の共通判定。テナントが無ければ NotFound、主でなければ Forbidden
 /// （`is_tenant_owner` が存在確認を兼ねる）。主の定義が変わる時はここ一箇所を直す——
-/// handler ごとに owner_id を直に比べる手書きを作らないこと。
+/// handler ごとにロールを直に比べる手書きを作らないこと。
 pub async fn require_tenant_owner<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -27,7 +27,17 @@ pub async fn require_tenant_owner<C: ConnectionTrait>(
     }
 }
 
-/// `tenant_members` の行がテナント `Admin` か（オーナーは見ない。オーナー込みは [`is_tenant_admin`]）。
+/// オーナーが誰か（`Owner` の行の利用者）。行が無いのは不変条件の破れなので 500
+pub async fn require_tenant_owner_id<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+) -> Result<Uuid, AppError> {
+    service::access::tenant_owner_id(db, tenant_id)
+        .await?
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("tenant {tenant_id} has no owner row")))
+}
+
+/// `tenant_members` の行がテナント `Admin` か（`Owner` の行は見ない。オーナー込みは [`is_tenant_admin`]）。
 pub async fn has_tenant_admin_role<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -41,16 +51,19 @@ pub async fn has_tenant_admin_role<C: ConnectionTrait>(
     Ok(member.is_some_and(|m| m.role == TenantRole::Admin))
 }
 
-/// オーナーまたはテナント `Admin` か。テナントが無ければ NotFound（`is_tenant_owner` が存在確認を兼ねる）。
+/// オーナーまたはテナント `Admin` か（[`TenantRole::can_administer`]）。テナントが無ければ NotFound。
 pub async fn is_tenant_admin<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
-    if is_tenant_owner(db, tenant_id, user_id).await? {
-        return Ok(true);
-    }
-    has_tenant_admin_role(db, tenant_id, user_id).await
+    entity::tenants::Entity::find_by_id(tenant_id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(service::access::tenant_role(db, tenant_id, user_id)
+        .await?
+        .is_some_and(|role| role.can_administer()))
 }
 
 /// オーナーとテナント `Admin` に許す口の共通判定（メンバー管理・招待・共有プロジェクトの作成・更新・削除）。
