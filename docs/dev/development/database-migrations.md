@@ -152,7 +152,7 @@ varchar の enum 列や JSON のドメイン型列を新しく追加したら、
 - TASK-697 より前の版の DB は、schema sync と索引の削除で索引 3 件（`labels_project_name_unique`、sync が作った `"idx-labels-labels_project_name_unique"`、`idx_sprints_active_per_project`）がまっさらな DB と食い違っている。TASK-697 を含む版の `up` がこれを揃えるので、その版を経てから上げる（[畳む前の DB からの引き継ぎ](#畳む前の-db-からの引き継ぎ)）。
 - `idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は、まっさらな DB にも既存の DB にも在る。「プロジェクトで有効なスプリントは一つ」という規則は、スプリント開始のハンドラーがプロジェクトの行をロックして守り、DB もこのインデックスで守る。
 - 部分 UNIQUE インデックス（`CREATE UNIQUE INDEX ... WHERE`）をマイグレーションに足してよい。
-- 「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `idx_projects_personal_owner`（`projects(tenant_id, personal_owner_id) WHERE is_personal = true`）が守る。同時の作成は、後の要求が一意制約違反を受けて既存の行を返す。
+- 「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `idx_projects_personal_owner`（`projects(tenant_id, personal_owner_id) WHERE personal_owner_id IS NOT NULL`）が守る。同時の作成は、後の要求が一意制約違反を受けて既存の行を返す。
 - 「同じプロバイダー・インスタンスで同じログイン名を持つ接続は一つ」という規則は `idx_oauth_connections_provider_login`（`oauth_connections(provider, instance_url, provider_login) NULLS NOT DISTINCT WHERE provider_login IS NOT NULL`）が守る。`instance_url` が NULL の行どうしも同じインスタンスとして比べる。保存側は `(provider, instance_url)` ごとのアドバイザリロックで付け替えを直列にするので、同時の保存は違反にならない。
 
 ## 一意のインデックスを足す版への上げ方
@@ -268,4 +268,20 @@ PR の状態を直すときは次の SQL を流す。
 ```sql
 UPDATE forge_pull_requests SET state = 'unknown'
  WHERE state NOT IN ('open', 'closed', 'merged', 'unknown');
+```
+
+## 個人プロジェクトの印を持ち主だけにする版への上げ方
+
+TASK-705 の `m20261210190000_drop_projects_is_personal` は、`projects.is_personal` を消し、個人プロジェクトかどうかを `personal_owner_id` の有無だけで決める。`idx_projects_personal_owner` は同じトランザクションの中で `WHERE personal_owner_id IS NOT NULL` の条件に作り直すので、一意を守らない時間はできない。API の応答の形は変わらない（`is_personal` は持ち主の有無から求めて返す）。
+
+- `is_personal` と `personal_owner_id` が食い違う行があると、`up` は何も変えずにエラーで止まる。エラーは食い違うプロジェクトの id を出す。アプリはこの行を作らないので、在るのは DB を直に書いた行だけである
+- 共有プロジェクトとして残すなら `UPDATE projects SET personal_owner_id = NULL WHERE id = '…';` を流す。個人プロジェクトなら持ち主を `personal_owner_id` に入れるか、そのプロジェクトを削除する。直してから `up` を流し直す
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は列を戻し、持ち主のある行を真にして、旧い条件のインデックスを作り直す。戻した列は表の末尾に付く
+
+上げる前に、次の SQL で食い違う行を確かめられる。0 行ならそのまま上げられる。
+
+```sql
+SELECT id, tenant_id, is_personal, personal_owner_id
+  FROM projects
+ WHERE is_personal <> (personal_owner_id IS NOT NULL);
 ```
