@@ -99,7 +99,7 @@
     "yjs": "catalog:"
   },
   "devDependencies": {
-    "@argos-ci/cli": "6.9.6",
+    "@argos-ci/cli": "7.2.0",
     "@argos-ci/playwright": "7.10.5",
     "@chromatic-com/storybook": "5.6.0",
     "@koyori-app/oxlint-plugin-api-path-params": "workspace:*",
