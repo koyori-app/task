@@ -104,6 +104,7 @@ async fn down_rounds_up_to_mb_and_up_runs_again() {
     for (label, default_bytes, max_bytes, expected) in [
         ("quota_down_a", 1048576_i64, 1048577_i64, "1 2"),
         ("quota_down_b", 1, 0, "1 0"),
+        ("quota_down_c", -1, -1048577, "-1 -2"),
     ] {
         let db = existing_db(label, 0, 0).await;
         Migrator::up(&db, None).await.expect("up");
