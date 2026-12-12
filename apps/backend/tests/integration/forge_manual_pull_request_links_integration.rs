@@ -5,7 +5,8 @@
 // - 手動リンクの共存: アクティビティは `(pull_request_id, task_id)` として初回の 1 回だけ積まれる
 // - API: 手動リンクの 201 / 連携なし 409 / メンバー外 403 / 他プロジェクトのタスク 404
 
-use crate::common::TestApp;
+use crate::common::gitlab::{GITLAB_BOT_TOKEN, GitlabMock};
+use crate::common::{TestApp, TestTenantProject};
 use crate::forge_commit_links_integration::{
     REPO_NAME, REPO_OWNER, insert_project, insert_status, insert_task, setup,
 };
@@ -13,10 +14,10 @@ use crate::forge_pull_request_links_integration::{
     deliver, links, mount_github_defaults, pr_payload,
 };
 use entity::{forge_pull_requests, scopes::Scope, task_activities};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use service::forge::pull_requests::{PULL_REQUEST_LINKED_EVENT, PULL_REQUEST_UNLINKED_EVENT};
 use uuid::Uuid;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// GitHub API のモック。インストールトークンと空のコミット一覧（`Opened` が引く）だけ返し、
@@ -529,4 +530,162 @@ async fn manual_link_authorization() {
     forget_github_mock();
     app.cleanup_user(outsider.id).await;
     app.cleanup_user(fx.owner_id).await;
+}
+
+const GITLAB_REPO_ID: i64 = 747;
+
+struct GitlabFx {
+    app: TestApp,
+    gitlab: GitlabMock,
+    tp: TestTenantProject,
+    task: Uuid,
+    token: String,
+}
+
+/// `{mock}/gitlab` のサブパスにある、入れ子の group のプロジェクトを連携する。
+async fn gitlab_fx(app: TestApp, gitlab: GitlabMock) -> GitlabFx {
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let status_id = insert_status(&app, tp.project_id).await;
+    let task = insert_task(&app, tp.project_id, status_id, owner.id, 1).await;
+    crate::common::insert_gitlab_integration(
+        &app.state.db,
+        tp.project_id,
+        &gitlab.url,
+        "group/sub",
+        "app",
+        GITLAB_REPO_ID,
+        owner.id,
+    )
+    .await;
+    let token = app
+        .insert_pat(owner.id, tp.tenant_id, vec![Scope::WriteTask], None)
+        .await;
+    GitlabFx {
+        app,
+        gitlab,
+        tp,
+        task,
+        token,
+    }
+}
+
+impl GitlabFx {
+    async fn link(&self, number: i32) -> serde_json::Value {
+        let (status, pr) = link(
+            &self.app,
+            self.tp.tenant_id,
+            self.tp.project_id,
+            self.task,
+            serde_json::json!({ "number": number }),
+            &self.token,
+        )
+        .await;
+        assert_eq!(status, 201, "{pr}");
+        pr
+    }
+
+    fn merge_request_path(&self, number: i32) -> String {
+        self.gitlab.api(&format!(
+            "/projects/{GITLAB_REPO_ID}/merge_requests/{number}"
+        ))
+    }
+
+    fn expected_url(&self, number: i32) -> String {
+        format!(
+            "{}/group/sub/app/-/merge_requests/{number}",
+            self.gitlab.url
+        )
+    }
+
+    async fn requested_paths(&self) -> Vec<String> {
+        self.gitlab
+            .server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect()
+    }
+}
+
+/// GitLab から MR を取れなくても、サブパスと入れ子の group を保った MR の URL で結ぶ。
+/// 問い合わせは連携のインスタンスへの bot の 1 回だけ。
+#[tokio::test]
+async fn a_gitlab_link_keeps_the_merge_request_url_when_the_fetch_fails() {
+    let gitlab = GitlabMock::start().await;
+    let app = TestApp::new_with_gitlab(&gitlab.url).await;
+    let fx = gitlab_fx(app, gitlab).await;
+    assert!(fx.gitlab.url.ends_with("/gitlab"), "サブパスの instance");
+    let pr = fx.link(7).await;
+    assert_eq!(pr["html_url"], fx.expected_url(7));
+    assert_eq!(pr["state"], "unknown");
+    assert_eq!(pr["host"], "gitlab");
+    assert_eq!(fx.requested_paths().await, vec![fx.merge_request_path(7)]);
+}
+
+/// GitHub App と Forgejo も設定した構成で、GitLab の連携の紐付けは GitLab にだけ問い、
+/// 中身を埋める。配信で控えた head のリポジトリは、取り直しで消さない。
+#[tokio::test]
+async fn a_gitlab_link_asks_only_gitlab_when_every_forge_is_configured() {
+    let github = github_mock().await;
+    let forgejo = MockServer::start().await;
+    let gitlab = GitlabMock::start().await;
+    let app = TestApp::new_with_every_forge(&gitlab.url, &forgejo.uri()).await;
+    let fx = gitlab_fx(app, gitlab).await;
+
+    // 1 回目は取れず、行だけできる。配信が head のリポジトリを控えた状態にする
+    fx.link(7).await;
+    fx.app
+        .state
+        .db
+        .execute_unprepared(&format!(
+            "UPDATE forge_pull_requests SET head_repo_owner = 'fork/ns', head_repo_name = 'app' \
+             WHERE project_id = '{}'",
+            fx.tp.project_id
+        ))
+        .await
+        .expect("set head repo");
+
+    Mock::given(method("GET"))
+        .and(path(fx.merge_request_path(7)))
+        .and(header("private-token", GITLAB_BOT_TOKEN))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 9007, "iid": 7, "project_id": GITLAB_REPO_ID, "title": "GitLab の題",
+            "description": null, "state": "opened", "draft": false,
+            "sha": "a3f92c1e7b81d4000000000000000000000000aa",
+            "source_branch": "feat/x", "target_branch": "main",
+            "web_url": fx.expected_url(7),
+            "author": { "id": 1, "username": "alice", "name": "Alice" },
+            "updated_at": "2026-10-01T00:00:00Z", "merged_at": null,
+        })))
+        .mount(&fx.gitlab.server)
+        .await;
+    let pr = fx.link(7).await;
+    assert_eq!(pr["title"], "GitLab の題");
+    assert_eq!(pr["author_handle"], "alice");
+    assert_eq!(pr["state"], "open");
+    assert_eq!(pr["html_url"], fx.expected_url(7));
+
+    let row = forge_pull_requests::Entity::find()
+        .filter(forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
+        .one(&fx.app.state.db)
+        .await
+        .expect("query")
+        .expect("row");
+    assert_eq!(
+        (
+            row.head_repo_owner.as_deref(),
+            row.head_repo_name.as_deref()
+        ),
+        (Some("fork/ns"), Some("app"))
+    );
+    assert_eq!(
+        fx.requested_paths().await,
+        vec![fx.merge_request_path(7), fx.merge_request_path(7)]
+    );
+    assert!(github.received_requests().await.unwrap().is_empty());
+    assert!(forgejo.received_requests().await.unwrap().is_empty());
+    forget_github_mock();
 }
