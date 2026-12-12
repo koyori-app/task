@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{position, rows, scratch_db};
+use support::{after, position, rows, scratch_db};
 
 const TARGET: &str = "m20261210210000_drive_quota_bytes";
 const COLUMNS: &str = "SELECT column_name || '|' || data_type || '|' || is_nullable || '|'
@@ -100,7 +100,7 @@ async fn fresh_and_existing_databases_reach_the_same_schema() {
 
 #[tokio::test]
 async fn down_rounds_up_to_mb_and_up_runs_again() {
-    let after = Migrator::migrations().len() as u32 - position(TARGET);
+    let after = after(TARGET);
     for (label, default_bytes, max_bytes, expected) in [
         ("quota_down_a", 1048576_i64, 1048577_i64, "1 2"),
         ("quota_down_b", 1, 0, "1 0"),
