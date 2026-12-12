@@ -158,7 +158,7 @@ pub struct CarryOverReviewRequest {
     #[serde(default)]
     #[schema(nullable)]
     pub from_repo: Option<String>,
-    /// 引き継ぎ元のホスト（`github` / `forgejo`）。`from_repo` と一緒に使う。
+    /// 引き継ぎ元のホスト（`github` / `forgejo` / `gitlab`）。`from_repo` と一緒に使う。
     /// 省略すると現在の連携先、無ければ過去のラウンドから 1 つに決まるホスト
     // 送らないときは本文に載せない（ホストを知らない旧い API にも同じ本文を送る）
     #[serde(default, skip_serializing_if = "Option::is_none")]

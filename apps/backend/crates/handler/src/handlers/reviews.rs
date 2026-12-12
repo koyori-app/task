@@ -37,7 +37,7 @@ pub struct PrQuery {
     /// 連携を差し替える前のラウンドや、連携を張る前に溜めたラウンド（空文字で指定）を
     /// 読むために使う。無いと「履歴として残る」と言いながら読む手段が無い（仕様 §5）。
     pub repo: Option<String>,
-    /// 見るホスト（`github` / `forgejo`）。`repo` と一緒に使う。省略すると現在の連携先、
+    /// 見るホスト（`github` / `forgejo` / `gitlab`）。`repo` と一緒に使う。省略すると現在の連携先、
     /// 無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）
     pub host: Option<String>,
     /// 見るホストの URL（`https://github.com` など）。`repo` と一緒に使う

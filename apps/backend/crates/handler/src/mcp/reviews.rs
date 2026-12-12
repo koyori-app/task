@@ -136,7 +136,7 @@ struct PrArgs {
     /// Repository to read as owner/name (default: the current integration)
     #[serde(default, deserialize_with = "blank_as_none")]
     repo: Option<String>,
-    /// Host of the repository (github, forgejo). Use with repo (default: the current integration, or the only host with rounds for it)
+    /// Host of the repository (github, forgejo, gitlab). Use with repo (default: the current integration, or the only host with rounds for it)
     #[serde(default, deserialize_with = "blank_as_none")]
     host: Option<String>,
     /// URL of the host (e.g. https://github.com). Use with repo
@@ -156,7 +156,7 @@ struct ListReviewFindingsArgs {
     /// Repository to read as owner/name (default: the current integration)
     #[serde(default, deserialize_with = "blank_as_none")]
     repo: Option<String>,
-    /// Host of the repository (github, forgejo). Use with repo (default: the current integration, or the only host with rounds for it)
+    /// Host of the repository (github, forgejo, gitlab). Use with repo (default: the current integration, or the only host with rounds for it)
     #[serde(default, deserialize_with = "blank_as_none")]
     host: Option<String>,
     /// URL of the host (e.g. https://github.com). Use with repo
@@ -229,7 +229,7 @@ struct CarryOverReviewArgs {
     /// Repository of the source pull request as owner/name (default: the current integration)
     #[serde(default, deserialize_with = "blank_as_none")]
     from_repo: Option<String>,
-    /// Host of the source repository (github, forgejo). Use with from_repo
+    /// Host of the source repository (github, forgejo, gitlab). Use with from_repo
     #[serde(default, deserialize_with = "blank_as_none")]
     from_host: Option<String>,
     /// URL of the source host (e.g. https://github.com). Use with from_repo

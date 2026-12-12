@@ -240,9 +240,9 @@ task notifications settings --project TASK --email ""      # メールは受け�
 
 読み取りの 3 コマンド（`list` / `rounds` / `summary`）は `--repo` を受ける。値は `owner/name`、空文字は連携を張る前のラウンドを指す。形式が違えば終了コード 2 で弾く。
 
-同じ 3 コマンドは `--host`（`github` / `forgejo`）と `--host-url` も受ける。どちらも `--repo` と一緒に使い、`--repo` が無ければ終了コード 2 で弾く。省略したときのホストの決め方は API と同じである（[API](#api) の読み取りの規則）。
+同じ 3 コマンドは `--host`（`github` / `forgejo` / `gitlab`）と `--host-url` も受ける。どちらも `--repo` と一緒に使い、`--repo` が無ければ終了コード 2 で弾く。省略したときのホストの決め方は API と同じである（[API](#api) の読み取りの規則）。
 
-`carry-over` は `--from-repo` で元のリポジトリを指す（値の規則は `--repo` と同じ）。元のホストは `--from-host`（`github` / `forgejo`）と `--from-host-url` で指す（どちらも `--from-repo` と一緒に使う。省くと API が現在の連携先か、その PR の過去のラウンドから 1 つに決まるホストを使う）。PR 番号が 1 未満、`--from-repo` の形式違い、`--from-repo` が無いまま `--from-pr` と `--to-pr` が同じ、のどれも送信前に終了コード 2 で弾く。
+`carry-over` は `--from-repo` で元のリポジトリを指す（値の規則は `--repo` と同じ）。元のホストは `--from-host`（`github` / `forgejo` / `gitlab`）と `--from-host-url` で指す（どちらも `--from-repo` と一緒に使う。省くと API が現在の連携先か、その PR の過去のラウンドから 1 つに決まるホストを使う）。PR 番号が 1 未満、`--from-repo` の形式違い、`--from-repo` が無いまま `--from-pr` と `--to-pr` が同じ、のどれも送信前に終了コード 2 で弾く。
 
 `submit` の JSON の例は次のとおりである。
 
@@ -295,7 +295,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 |---|---|
 | `project_id` | 対象プロジェクト |
 | `integration_id` / `repo_owner` / `repo_name` | ラウンドを出した時点の連携（`forge_integrations`）と、その連携先リポジトリの保存値。連携が無ければ `integration_id` は NULL、`repo_owner` / `repo_name` は空文字列 |
-| `host` / `host_url` | ラウンドを出した時点の連携先のホスト（`github` / `forgejo`）とその URL。連携が無ければどちらも空文字列。GitHub と Forgejo で同じ `owner/name` を持てるので、採番・集計・要約の合流の単位に含める |
+| `host` / `host_url` | ラウンドを出した時点の連携先のホスト（`github` / `forgejo` / `gitlab`）とその URL。連携が無ければどちらも空文字列。GitHub と Forgejo で同じ `owner/name` を持てるので、採番・集計・要約の合流の単位に含める |
 | `pr_number` | PR 番号 |
 | `round` | PR 内の連番（1 始まり） |
 | `head_sha` | レビュー時点の PR head（裏取りした commit の記録）。40 桁か 64 桁の小文字 16 進のみ受け付ける。列は長さを縛らない `VARCHAR` で、64 桁も切らずに保存する |
