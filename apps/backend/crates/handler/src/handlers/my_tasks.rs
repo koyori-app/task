@@ -5,7 +5,7 @@ use axum::{
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid, sea_query::Expr,
 };
 
 use crate::AppState;
@@ -13,8 +13,11 @@ use crate::error::AppError;
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use entity::{
-    drive_folders, project_members, project_statuses, project_task_counters, projects,
-    scopes::Scope, tasks, users,
+    drive_folders, project_members,
+    project_statuses::{self, StatusCategory},
+    project_task_counters, projects,
+    scopes::Scope,
+    tasks, users,
 };
 use payload::my_tasks::*;
 use payload::projects::ProjectResponse;
@@ -29,37 +32,29 @@ async fn seed_personal_project_defaults<C: ConnectionTrait>(
     project_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
-    project_statuses::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        name: Set("Todo".into()),
-        color: Set("#6b7280".into()),
-        position: Set(0),
-        is_default: Set(true),
-        is_done_state: Set(false),
-        is_default_done: Set(false),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(Utc::now().into()),
+    let (todo_id, done_id) = (Uuid::new_v4(), Uuid::new_v4());
+    for (id, name, color, position, category) in [
+        (todo_id, "Todo", "#6b7280", 0, StatusCategory::Todo),
+        (done_id, "Done", "#22c55e", 1, StatusCategory::Done),
+    ] {
+        project_statuses::ActiveModel {
+            id: Set(id),
+            project_id: Set(project_id),
+            name: Set(name.into()),
+            color: Set(color.into()),
+            position: Set(position),
+            category: Set(category),
+            created_at: Set(Utc::now().into()),
+        }
+        .insert(db)
+        .await?;
     }
-    .insert(db)
-    .await?;
-
-    project_statuses::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        name: Set("Done".into()),
-        color: Set("#22c55e".into()),
-        position: Set(1),
-        is_default: Set(false),
-        is_done_state: Set(true),
-        is_default_done: Set(true),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(Utc::now().into()),
-    }
-    .insert(db)
-    .await?;
+    projects::Entity::update_many()
+        .col_expr(projects::Column::DefaultStatusId, Expr::value(todo_id))
+        .col_expr(projects::Column::DefaultDoneStatusId, Expr::value(done_id))
+        .filter(projects::Column::Id.eq(project_id))
+        .exec(db)
+        .await?;
 
     project_members::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -142,6 +137,8 @@ pub(crate) async fn get_or_create_personal_project(
             is_personal: Set(true),
             personal_owner_id: Set(Some(user_id)),
             inherit_tenant_members: Set(true),
+            default_status_id: Set(None),
+            default_done_status_id: Set(None),
         };
 
         let model = match project.insert(&txn).await {
@@ -181,16 +178,16 @@ pub(crate) async fn get_or_create_personal_project(
 const DUE_NOT_DONE: &str = "EXISTS (
     SELECT 1 FROM project_statuses
     WHERE project_statuses.id = tasks.status_id
-      AND project_statuses.is_done_state = false
+      AND project_statuses.category <> 'done'
 )";
 
 /// ステータスが完了状態かどうかで絞る（`done` クエリ）。
 fn done_state_filter(done: bool) -> sea_orm::sea_query::SimpleExpr {
-    sea_orm::sea_query::Expr::cust_with_values(
+    Expr::cust_with_values(
         "EXISTS (
             SELECT 1 FROM project_statuses
             WHERE project_statuses.id = tasks.status_id
-              AND project_statuses.is_done_state = $1
+              AND (project_statuses.category = 'done') = $1
         )",
         vec![sea_orm::Value::from(done)],
     )
@@ -218,8 +215,8 @@ fn apply_my_tasks_filter(
             )
             .ok_or(AppError::BadRequest)?;
             Ok(query
-                .filter(sea_orm::sea_query::Expr::cust(DUE_NOT_DONE))
-                .filter(sea_orm::sea_query::Expr::cust_with_values(
+                .filter(Expr::cust(DUE_NOT_DONE))
+                .filter(Expr::cust_with_values(
                     predicate,
                     vec![sea_orm::Value::from(timezone)],
                 )))
@@ -242,7 +239,7 @@ pub(crate) fn build_my_task_item(
             id: status.id,
             name: status.name.clone(),
             color: status.color.clone(),
-            is_done_state: status.is_done_state,
+            is_done_state: status.is_done(),
         },
         priority: task.priority.into(),
         soft_deadline: task.soft_deadline.map(|dt| dt.with_timezone(&Utc)),
@@ -314,7 +311,7 @@ pub async fn list_my_tasks(
     let mut query = tasks::Entity::find()
         .filter(tasks::Column::DeletedAt.is_null())
         .filter(tasks::Column::IsArchived.eq(false))
-        .filter(sea_orm::sea_query::Expr::cust_with_values(
+        .filter(Expr::cust_with_values(
             "EXISTS (
                 SELECT 1 FROM task_assignees
                 WHERE task_assignees.task_id = tasks.id
@@ -322,7 +319,7 @@ pub async fn list_my_tasks(
             )",
             vec![sea_orm::Value::from(auth.user_id)],
         ))
-        .filter(sea_orm::sea_query::Expr::cust_with_values(
+        .filter(Expr::cust_with_values(
             "EXISTS (
                 SELECT 1 FROM projects
                 WHERE projects.id = tasks.project_id
@@ -336,7 +333,7 @@ pub async fn list_my_tasks(
     }
 
     if !q.include_personal {
-        query = query.filter(sea_orm::sea_query::Expr::cust(
+        query = query.filter(Expr::cust(
             "EXISTS (
                 SELECT 1 FROM projects
                 WHERE projects.id = tasks.project_id
@@ -362,7 +359,7 @@ pub async fn list_my_tasks(
     let total = query.clone().count(&state.db).await?;
     let task_rows = query
         .order_by_with_nulls(
-            sea_orm::sea_query::Expr::cust(service::deadline_filter::due_date_sql("tasks")),
+            Expr::cust(service::deadline_filter::due_date_sql("tasks")),
             sea_orm::Order::Asc,
             sea_orm::sea_query::NullOrdering::Last,
         )

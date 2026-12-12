@@ -52,8 +52,7 @@ const sampleStatuses = [
     is_default: true,
     is_done_state: false,
     is_default_done: false,
-    is_review_state: false,
-    is_in_progress_state: false,
+    category: 'todo',
     created_at: '2026-07-18T00:00:00Z',
   },
   {
@@ -65,8 +64,7 @@ const sampleStatuses = [
     is_default: false,
     is_done_state: false,
     is_default_done: false,
-    is_review_state: false,
-    is_in_progress_state: false,
+    category: 'review',
     created_at: '2026-07-18T00:00:00Z',
   },
   {
@@ -78,8 +76,7 @@ const sampleStatuses = [
     is_default: false,
     is_done_state: true,
     is_default_done: true,
-    is_review_state: false,
-    is_in_progress_state: false,
+    category: 'done',
     created_at: '2026-07-18T00:00:00Z',
   },
 ];
@@ -161,7 +158,8 @@ function mockFetch(overrides: MockOptions = {}) {
           currentStatuses = currentStatuses.map((status) => ({ ...status, is_default: false }));
         }
         const index = currentStatuses.findIndex((status) => status.id === id);
-        currentStatuses[index] = { ...currentStatuses[index]!, ...body };
+        const merged = { ...currentStatuses[index]!, ...body };
+        currentStatuses[index] = { ...merged, is_done_state: merged.category === 'done' };
         return jsonResponse(currentStatuses[index]);
       }
       if (method === 'PUT' || method === 'DELETE') {
@@ -389,9 +387,8 @@ export const WorkflowListAndUuidResolution: Story = {
     await expect(canvas.getAllByRole('checkbox', { name: 'Default', checked: true })).toHaveLength(
       1,
     );
-    await expect(
-      canvas.getAllByRole('checkbox', { name: 'Done state', checked: true }),
-    ).toHaveLength(1);
+    await expect(canvas.getByRole('combobox', { name: 'レビュー中の区分' })).toHaveValue('review');
+    await expect(canvas.getByRole('combobox', { name: 'Doneの区分' })).toHaveValue('done');
 
     const statusesRequest = (fetchSpy!.mock.calls as [Request | string][])
       .map(([request]) => (typeof request === 'string' ? request : request.url))
@@ -436,7 +433,7 @@ export const WorkflowAddEditAndReorder: Story = {
 };
 
 export const WorkflowUniqueFlagsAndDelete: Story = {
-  name: 'Default・Done 一意切替・削除確認',
+  name: 'Default 切替・区分変更・削除確認',
   beforeEach: mockFetch(),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -450,10 +447,12 @@ export const WorkflowUniqueFlagsAndDelete: Story = {
     await waitFor(() =>
       expect(within(getReviewRow()).getByRole('checkbox', { name: 'Default' })).toBeChecked(),
     );
-    await user.click(within(getReviewRow()).getByRole('checkbox', { name: 'Done state' }));
-    await waitFor(() =>
-      expect(within(getReviewRow()).getByRole('checkbox', { name: 'Done state' })).toBeChecked(),
-    );
+    const getReviewCategory = () =>
+      within(getReviewRow()).getByRole('combobox', { name: 'レビュー中の区分' });
+    // 直前の更新が終わるまで select は無効。無効な間の操作は届かない
+    await waitFor(() => expect(getReviewCategory()).toBeEnabled());
+    await user.selectOptions(getReviewCategory(), '作業中');
+    await waitFor(() => expect(getReviewCategory()).toHaveValue('in_progress'));
 
     await user.click(canvas.getByRole('button', { name: 'Todoを削除' }));
     await expect(

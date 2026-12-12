@@ -148,7 +148,10 @@ pub async fn send_at_paged<C: ConnectionTrait>(
     loop {
         let mut query = tasks::Entity::find()
             .inner_join(project_statuses::Entity)
-            .filter(project_statuses::Column::IsDoneState.eq(false))
+            .filter(
+                project_statuses::Column::Category
+                    .ne(entity::project_statuses::StatusCategory::Done),
+            )
             .filter(tasks::Column::DeletedAt.is_null())
             .filter(tasks::Column::IsArchived.eq(false))
             .filter(

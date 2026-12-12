@@ -15,8 +15,8 @@ use reqwest::Client;
 use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
-    TransactionTrait, prelude::Uuid,
+    DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Statement, TransactionTrait,
+    prelude::Uuid,
 };
 use sha2::{Digest, Sha256};
 
@@ -97,30 +97,23 @@ async fn require_integration(
 }
 
 /// Issue の開閉状態に対応するステータスを引く。
-/// closed は既定の完了ステータス（印が無ければ並び順で最初の完了）、open は既定ステータス。
+/// closed は既定の完了ステータス、open は既定ステータス。
 async fn resolve_status<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     closed: bool,
 ) -> Result<project_statuses::Model, anyhow::Error> {
-    let column = if closed {
-        project_statuses::Column::IsDoneState
+    let status = if closed {
+        crate::statuses::default_done_status(db, project_id).await?
     } else {
-        project_statuses::Column::IsDefault
+        crate::statuses::default_status(db, project_id).await?
     };
-    project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(column.eq(true))
-        .order_by_desc(project_statuses::Column::IsDefaultDone)
-        .order_by_asc(project_statuses::Column::Position)
-        .one(db)
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "project {project_id} has no {} status",
-                if closed { "done" } else { "default" }
-            )
-        })
+    status.ok_or_else(|| {
+        anyhow::anyhow!(
+            "project {project_id} has no {} status",
+            if closed { "done" } else { "default" }
+        )
+    })
 }
 
 /// ホストから読んだ Issue 1 件（PR は含めない）。
@@ -252,9 +245,9 @@ pub async fn apply_issue_in(
             .one(txn)
             .await?;
         // 完了から未完了へ戻すときは、担当者ごとの完了も消す（close 側は止めない）
-        let reopened = !content.closed && current_status.as_ref().is_some_and(|s| s.is_done_state);
+        let reopened = !content.closed && current_status.as_ref().is_some_and(|s| s.is_done());
         let status_id = match current_status {
-            Some(status) if status.is_done_state == content.closed => task.status_id,
+            Some(status) if status.is_done() == content.closed => task.status_id,
             _ => resolve_status(txn, project_id, content.closed).await?.id,
         };
         // 完了済みのまま再同期されたときに完了日時を上書きしない。
@@ -541,7 +534,7 @@ pub async fn push_task(
                 .map_err(|e| anyhow::anyhow!("resolving mentions for task {task_id}: {e:?}"))?,
         );
     }
-    let task_content = SyncedContent::from_task(&task, status.is_done_state);
+    let task_content = SyncedContent::from_task(&task, status.is_done());
     // GitLab は受け取った字を整えて持つ。送る字と控える字をその形にしないと、跳ね返りが
     // 相手の編集に見えて、送信中に保存したタスクを上書きする
     let content = match &integration {

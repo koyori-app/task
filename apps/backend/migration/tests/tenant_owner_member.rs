@@ -255,7 +255,7 @@ async fn down_restores_the_owner_columns_and_up_migrates_again() {
     let before = rows(&db, OWNERS_BEFORE).await;
     Migrator::up(&db, None).await.expect("up");
 
-    Migrator::down(&db, Some(1)).await.expect("down 1");
+    Migrator::down(&db, Some(2)).await.expect("down 2");
 
     // オーナーと所属は tenants の列だけで up の前と同じに読める
     assert_eq!(rows(&db, OWNERS_DOWN).await, before);

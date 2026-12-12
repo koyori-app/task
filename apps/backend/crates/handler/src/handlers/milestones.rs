@@ -127,7 +127,10 @@ pub async fn get_milestone(
         // Fetch done statuses for this project
         let done_statuses: HashSet<Uuid> = entity::project_statuses::Entity::find()
             .filter(entity::project_statuses::Column::ProjectId.eq(project_id))
-            .filter(entity::project_statuses::Column::IsDoneState.eq(true))
+            .filter(
+                entity::project_statuses::Column::Category
+                    .eq(entity::project_statuses::StatusCategory::Done),
+            )
             .all(&state.db)
             .await?
             .into_iter()
