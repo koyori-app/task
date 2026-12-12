@@ -75,8 +75,8 @@ GitLab のプロジェクトは `group/subgroup/.../project` のようにグル�
 
 CLI の origin 照合については、既存の `matches` が `github` と `forgejo` のみを対象としているため `gitlab` を追加する。
 HTTPS の照合では `host_url` のパスを前方一致で剥ぐ際に `/` の境界を確認しているため、`/gitlab` が `/gitlab2` に誤一致することはない。
-SCP 形式（`git@host:path`）は Web のサブパスを付けずに照合し、`ssh://` 形式は拒否する現行の挙動を維持する。
-SSH のホスト名が HTTPS のホスト名と異なるインスタンスでは照合できないため、利用ドキュメントに「CLI の照合対象は HTTPS の remote、または HTTPS と同一ホストの SCP 形式に限る」と明記する。
+SSH の形（SCP 形式の `git@host:path` と `ssh://` 形式）は Web のサブパスを付けずに照合し、SSH のポートは比べない。`ssh://` 形式は GitLab の連携とだけ照合し、GitHub と Forgejo では従来どおり一致しない。
+SSH のホスト名が HTTPS のホスト名と異なるインスタンスでは照合できない。CLI の照合対象は HTTPS の remote と、HTTPS と同じホストの SSH の形に限る。
 
 GitLab 連携では `OWNER_RE` を適用しない代わりに、サービス側の保守的な規則として `repo_owner` に次の検証を課す。
 
@@ -385,7 +385,7 @@ Forgejo は単一 URL で受ける都合上、署名検証の前に本文の JSO
 リポジトリの改名と移動については、GitLab のプロジェクト Webhook に該当イベントが無い。
 `project_rename` と `project_transfer` は管理者権限が要る system hooks にのみ存在する（System hooks）ため使わない。
 代わりに Forgejo と同じく、受信イベント内の `project.path_with_namespace` が連携行の `repo_owner/repo_name` と食い違った際に本文をそのまま信用せず、ボットで `GET /projects/:repo_id` を引き直して確定した場合に連携行を更新する。
-過去の `reviews` 行を書き換えるかは、実装時に Forgejo の `rename_forgejo` の挙動に揃える。
+連携行を書き換えるのと同じ transaction で、そのプロジェクトの旧い名前のラウンド（`reviews`）と PR の行（`forge_pull_requests`）も新しい名前へ移す（Forgejo と同じ。[レビュー指摘の決定の記録](/dev/features/review-findings#決定の記録)）。
 なお、イベントが発生しない間の改名は次のイベント受信まで検知できない。
 
 ## スタックの分割と実装順序

@@ -240,9 +240,9 @@ task notifications settings --project TASK --email ""      # メールは受け�
 
 読み取りの 3 コマンド（`list` / `rounds` / `summary`）は `--repo` を受ける。値は `owner/name`、空文字は連携を張る前のラウンドを指す。形式が違えば終了コード 2 で弾く。
 
-同じ 3 コマンドは `--host`（`github` / `forgejo`）と `--host-url` も受ける。どちらも `--repo` と一緒に使い、`--repo` が無ければ終了コード 2 で弾く。省略したときのホストの決め方は API と同じである（[API](#api) の読み取りの規則）。
+同じ 3 コマンドは `--host`（`github` / `forgejo` / `gitlab`）と `--host-url` も受ける。どちらも `--repo` と一緒に使い、`--repo` が無ければ終了コード 2 で弾く。省略したときのホストの決め方は API と同じである（[API](#api) の読み取りの規則）。
 
-`carry-over` は `--from-repo` で元のリポジトリを指す（値の規則は `--repo` と同じ）。元のホストは `--from-host`（`github` / `forgejo`）と `--from-host-url` で指す（どちらも `--from-repo` と一緒に使う。省くと API が現在の連携先か、その PR の過去のラウンドから 1 つに決まるホストを使う）。PR 番号が 1 未満、`--from-repo` の形式違い、`--from-repo` が無いまま `--from-pr` と `--to-pr` が同じ、のどれも送信前に終了コード 2 で弾く。
+`carry-over` は `--from-repo` で元のリポジトリを指す（値の規則は `--repo` と同じ）。元のホストは `--from-host`（`github` / `forgejo` / `gitlab`）と `--from-host-url` で指す（どちらも `--from-repo` と一緒に使う。省くと API が現在の連携先か、その PR の過去のラウンドから 1 つに決まるホストを使う）。PR 番号が 1 未満、`--from-repo` の形式違い、`--from-repo` が無いまま `--from-pr` と `--to-pr` が同じ、のどれも送信前に終了コード 2 で弾く。
 
 `submit` の JSON の例は次のとおりである。
 
@@ -295,7 +295,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 |---|---|
 | `project_id` | 対象プロジェクト |
 | `integration_id` / `repo_owner` / `repo_name` | ラウンドを出した時点の連携（`forge_integrations`）と、その連携先リポジトリの保存値。連携が無ければ `integration_id` は NULL、`repo_owner` / `repo_name` は空文字列 |
-| `host` / `host_url` | ラウンドを出した時点の連携先のホスト（`github` / `forgejo`）とその URL。連携が無ければどちらも空文字列。GitHub と Forgejo で同じ `owner/name` を持てるので、採番・集計・要約の合流の単位に含める |
+| `host` / `host_url` | ラウンドを出した時点の連携先のホスト（`github` / `forgejo` / `gitlab`）とその URL。連携が無ければどちらも空文字列。GitHub と Forgejo で同じ `owner/name` を持てるので、採番・集計・要約の合流の単位に含める |
 | `pr_number` | PR 番号 |
 | `round` | PR 内の連番（1 始まり） |
 | `head_sha` | レビュー時点の PR head（裏取りした commit の記録）。40 桁か 64 桁の小文字 16 進のみ受け付ける。列は長さを縛らない `VARCHAR` で、64 桁も切らずに保存する |
@@ -512,13 +512,20 @@ PR の一覧と PR の詳細の 2 画面である。
 | GitHub インラインコメントの取り込み・同期 | resolved 状態の判定の元が 2 つになり、どちらを信じるかが決まらなくなる。#587 型の過去データも移行しない |
 | deferred のプロジェクト横断ビュー | 溜まっている deferred（Low/Nit）の件数と一覧は無く、画面はプロジェクト単位である。テナント横断の集計エンドポイントを足してから行う |
 | 自己レビューの機械的な禁止 | GitHub の PR 作者と task の利用者を同定する仕組み（利用者への GitHub アカウント紐付け）が要る。ゲートの信頼境界として明記するに留め、禁止は branch protection の必須レビュワーで担保する |
-| リポジトリ改名への追従 | ラウンドの保存値は owner / name の文字列で、`forge_integrations` の GitHub の行も数値の repository id を持たない。GitHub 側でリポジトリや org を改名して再連携すると、同じリポジトリなのに別リポジトリ扱いになり、旧ラウンドが一覧・集計の既定の視界から外れる。`repo` の絞り込みで読むことはできる。追従するには id 列の追加と連携フローの改修が要るので、別の変更として扱う |
+| リポジトリ改名への追従（GitHub） | GitHub の連携行は数値の repository id を持たず、配信を owner / name で連携行に結ぶので、GitHub 側でリポジトリや org を改名すると連携ごと結ばれなくなる。改名して選び直すと、同じリポジトリなのに別リポジトリ扱いになり、旧ラウンドが一覧・集計の既定の視界から外れる。`repo` の絞り込みで読むことはできる。追従するには id 列の埋め込みと連携・受信の改修が要るので、別の変更として扱う。Forgejo と GitLab は改名に追従し、旧ラウンドも新しい名前へ移す |
 | Web からの引き継ぎ操作 | 入口は API と CLI だけである。出どころは履歴の `note` とラウンドの総評として既存の画面に出る。画面の入力・確認・エラー表示は別途足す |
 | 写しだけの PR の一覧表示 | Web の PR 一覧では、写しだけの PR のラウンド数が「R0」と表示される |
 | 引き継ぎ時の通知文言の出し分け | 通知の文言・宛先は起票と同じで、写しを区別しない。Webhook の payload は `carried_by` / `carried_from` で区別できる。元の作成者には自分名義のラウンドの通知が届く |
 | ラウンドの取り消し（void） | 誤った PR 番号へ出したラウンドを消す手段は用意しない。ラウンドは「どの head を見た時点の判断か」の記録で、追記不可・削除不可がモデルの根幹である。誤投の実害は指摘を `rejected` へ落とせば消え、ラウンドそのものは「そういうレビューがあった」記録として残す |
 
 要約コメントと Approve の範囲外は[要約コメントと Approve の未実装と既知の制限](/dev/features/review-findings/github-comment#未実装と既知の制限)に書く。
+
+### 改名で移さない行
+
+Forgejo と GitLab の改名で移すのは、ラウンドと PR の行だけである。コミットの行（`forge_commits`）とブランチのリンク（`forge_branch_links`）は旧い名前のまま残る。
+
+- タスクの Forge 欄のコミットは、旧い名前の行のまま出る。改名の後に同じコミットが届くと新しい名前の行ができ、同じ SHA のコミットが二つ並びうる。PR のコミット一覧を読み直すと、PR のコミットの結び付きは新しい行へ移り、旧い行には PR が出なくなる。
+- タスクの Forge 欄のブランチは、旧い名前のリンクのまま出る。PR の行とは名前で結ぶので、改名の前に結んだブランチには PR が出なくなる。改名の後のブランチ削除の配信は新しい名前で届くので、旧い名前のリンクは消えない。
 
 ### テストが無い受け入れ条件
 
@@ -610,3 +617,4 @@ PR の一覧と PR の詳細の 2 画面である。
 | 2026-12-07 | `head_sha` は 40 桁に加えて 64 桁（SHA-256 の repo）も受ける（TASK-129、2026-12-09 に GitHub の経路も同じ規則へ寄せた）。規則は `common::validation::COMMIT_SHA_PATTERN` の一か所に置き、API の schema、CLI、MCP、画面は同じ字を使う | Forgejo と GitLab の repo は SHA-256 を持ちうる。どちらの形かは repo の性質で決まるので、forge を見分けずに両方を受ける。短縮 SHA を弾く理由（ゲートが `latest_head_sha` を厳密一致で比べる）は変わらず、64 桁も 64 桁のまま比べる |
 | 2026-12-07 | `reviews` に `host` / `host_url` を足し、一意制約をホスト込みにする。`repo` だけの読み取りは、現在の連携先、その PR の過去のホストが 1 つならそれ、の順で決め、2 つ以上なら 409 を返す（TASK-667） | GitHub から同じ `owner/name` の Forgejo へ移すと、同番 PR のラウンド・未解決件数・要約コメントの控えが混ざる。`repo` だけを渡す既存の CLI・MCP・スキルが引数を変えずに動くよう、現在の連携先を優先する |
 | 2026-12-09 | GitHub の PR でも、64 桁の head とレビューした 64 桁の commit を厳密一致で比べ、一致すれば要約に「マージ可」と書いてその 64 桁を指定して Approve する（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。比べは文字列の厳密一致のままで、40 桁目までが同じ別の commit は一致しない |
+| 2026-12-12 | Forgejo と GitLab の改名の追従で、連携行の名前と同じ transaction で、そのプロジェクトの旧い名前のラウンドと PR の行も新しい名前へ移す。同じプロジェクト・同じホスト（`host` / `host_url`）の行だけを移し、新しい名前で同じ PR 番号の行が既にあれば旧い行は残す | ラウンドは名前で引くので、連携行だけを書き換えると改名の前のラウンドが既定の視界から外れ、マージ可否と未解決の件数が変わる。変わらない番号で引く形は、連携を解除すると `integration_id` が `NULL` になる行と、選び直しで別のリポジトリのラウンドが混ざる行で崩れる。コミットの行とブランチのリンクは移さない（[改名で移さない行](#改名で移さない行)） |

@@ -341,7 +341,7 @@ impl Settings {
 
     /// Issue の同期を動かせるホストが 1 つでもあるか
     pub fn any_forge_issue_sync_enabled(&self) -> bool {
-        self.github_app.is_some() || self.forgejo.is_some()
+        self.github_app.is_some() || self.forgejo.is_some() || self.gitlab.is_some()
     }
 
     pub fn gitlab_enabled(&self) -> bool {

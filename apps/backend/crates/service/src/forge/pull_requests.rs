@@ -348,6 +348,29 @@ async fn lock_pull_request(
     Ok(())
 }
 
+/// 控えてある PR の head のリポジトリ。行が無い・まだ分からなければ `None`。
+pub async fn stored_head_repo<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+    number: i32,
+) -> Result<Option<HeadRepo>, sea_orm::DbErr> {
+    let Some(repository_id) = super::repository::find(db, project_id, repo).await? else {
+        return Ok(None);
+    };
+    let row = forge_pull_requests::Entity::find()
+        .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
+        .filter(forge_pull_requests::Column::Number.eq(number))
+        .one(db)
+        .await?;
+    Ok(row.and_then(|row| {
+        Some(HeadRepo {
+            owner: row.head_repo_owner?,
+            name: row.head_repo_name?,
+        })
+    }))
+}
+
 /// 手で PR をタスクにリンクする（§8）。PR 行が無ければ `state = unknown` で作り、`source = manual` の行を
 /// UPSERT する。PR 行の中身をホストの現在に合わせるのは呼び出し側（先に `apply_pull_request` を通す）。
 ///

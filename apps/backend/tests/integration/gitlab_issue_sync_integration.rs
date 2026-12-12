@@ -28,6 +28,8 @@ const KEY_BYTES: [u8; 32] = [13u8; 32];
 struct Fx {
     app: TestApp,
     gitlab: GitlabMock,
+    owner_email: String,
+    owner_password: String,
     tp: TestTenantProject,
     row: forge_integrations::Model,
     open_status: Uuid,
@@ -80,6 +82,8 @@ async fn setup() -> Fx {
     Fx {
         app,
         gitlab,
+        owner_email: owner.email,
+        owner_password: owner.password,
         tp,
         row,
         open_status,
@@ -205,6 +209,27 @@ impl Fx {
         Ok(())
     }
 
+    /// 積まれている書き戻しジョブの件数。ペイロードは JSON なので task_id で絞る。
+    async fn queued_pushes(&self, task_id: Uuid) -> i64 {
+        self.app
+            .state
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT COUNT(*) AS count FROM apalis.jobs \
+                 WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+                [
+                    job::github_issue_sync::QUEUE_NAME.into(),
+                    format!("%{task_id}%").into(),
+                ],
+            ))
+            .await
+            .expect("count push jobs")
+            .expect("count row")
+            .try_get("", "count")
+            .expect("count column")
+    }
+
     async fn import(&self) {
         job::github_issue_sync::process(
             job::github_issue_sync::GithubIssueSyncJob::Import {
@@ -314,6 +339,32 @@ async fn an_issue_event_fetches_by_iid_and_creates_then_updates_the_task() {
     let task = fx.only_task().await;
     assert_eq!(task.title, "直した題");
     assert_eq!(task.status_id, fx.done_status);
+}
+
+/// GitLab だけを設定した構成でも、タスクの更新はその場で書き戻しのジョブを積む（掃き出しを待たない）。
+#[tokio::test]
+async fn a_task_update_queues_the_push_when_only_gitlab_is_configured() {
+    let mut fx = setup().await;
+    assert!(fx.app.state.settings.github_app.is_none());
+    assert!(fx.app.state.settings.forgejo.is_none());
+    fx.mount_issue(12, issue(12, "題", json!({}))).await;
+    fx.deliver(&event(12)).await.expect("process");
+    let task = fx.only_task().await;
+    assert_eq!(fx.queued_pushes(task.id).await, 0);
+
+    fx.app
+        .login_session_no_content(&fx.owner_email.clone(), &fx.owner_password.clone())
+        .await;
+    let path = format!(
+        "/v1/tenants/{}/projects/{}/tasks/{}",
+        fx.tp.tenant_id, fx.tp.project_id, task.id
+    );
+    let response = fx
+        .app
+        .put_json_with_session(&path, json!({ "title": "直した題" }))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fx.queued_pushes(task.id).await, 1);
 }
 
 #[tokio::test]

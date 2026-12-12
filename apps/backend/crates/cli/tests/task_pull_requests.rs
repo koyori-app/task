@@ -115,7 +115,7 @@ async fn link_explains_that_the_project_is_not_connected_to_a_forge() {
     assert_eq!(err.exit_code, 1);
     assert!(
         err.message
-            .contains("not connected to a GitHub or Forgejo repository"),
+            .contains("not connected to a GitHub, Forgejo or GitLab repository"),
         "{}",
         err.message
     );
