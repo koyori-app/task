@@ -340,7 +340,7 @@ mod tests {
             display_id: "acme".into(),
             name: "Acme".into(),
             description: String::new(),
-            icon_url: String::new(),
+            icon_url: None,
             icon_emoji: None,
             icon_storage_key: None,
             drive_quota_bytes: None,

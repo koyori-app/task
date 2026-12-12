@@ -14,6 +14,7 @@ pub struct Model {
     #[sea_orm(unique_key = "projects_key_tenant_unique")]
     pub tenant_id: Uuid,
     pub icon_emoji: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
     pub icon_url: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub icon_storage_key: Option<String>,

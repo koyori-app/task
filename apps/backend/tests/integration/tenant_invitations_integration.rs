@@ -277,7 +277,7 @@ async fn recipient_lists_accepts_and_declines_invitations() {
     let second = app.insert_tenant_project(owner.id).await;
     tenants::ActiveModel {
         id: Set(first.tenant_id),
-        icon_url: Set("https://example.com/tenant-icon.png".into()),
+        icon_url: Set(Some("https://example.com/tenant-icon.png".into())),
         icon_emoji: Set(Some("🧊".into())),
         ..Default::default()
     }

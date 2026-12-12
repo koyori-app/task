@@ -669,7 +669,7 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
             display_id: Set(format!("t2fa-{}", &tenant_id.to_string()[..8])),
             name: Set("Require 2FA Tenant".into()),
             description: Set(String::new()),
-            icon_url: Set(String::new()),
+            icon_url: Set(None),
             icon_emoji: Set(None),
             icon_storage_key: Set(None),
             drive_quota_bytes: Set(None),

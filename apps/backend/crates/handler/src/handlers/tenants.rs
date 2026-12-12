@@ -54,7 +54,7 @@ pub async fn create_tenant(
         display_id: Set(payload.display_id),
         name: Set(payload.name),
         description: Set(payload.description),
-        icon_url: Set(payload.icon_url),
+        icon_url: Set(Some(payload.icon_url).filter(|url| !url.is_empty())),
         // 作成時は選ばせない。未設定のまま返し、画面が既定の絵文字を出す
         icon_emoji: Set(None),
         icon_storage_key: Set(None),
