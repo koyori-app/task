@@ -2,7 +2,7 @@
 title: Drive のクォータ
 description: テナントごとの Drive の容量の上限、使用量の計算、テナントオーナーによる設定
 status: partial
-updated: 2026-11-04
+updated: 2026-12-10
 slug: dev/features/drive/quota
 sidebar:
   order: 3
@@ -79,7 +79,7 @@ WARN tenant drive quota exceeds system_max — update tenant quota or raise DRIV
 |---|---|---|---|
 | `tenants.drive_quota_bytes` | BIGINT | NULL 可 | テナントのドライブの最大容量（バイト）。`NULL` はシステムの既定を適用する |
 
-列の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

@@ -2,7 +2,7 @@
 title: テナントの BOT アカウント
 description: テナントの Admin が作る PAT 専用の自動化アカウント
 status: implemented
-updated: 2026-11-05
+updated: 2026-12-10
 sidebar:
   order: 99
 ---
@@ -78,7 +78,7 @@ BOT の PAT から新しい PAT や BOT を発行することはできない。
 
 BOT の行は CHECK 制約で縛る。宛先は `<利用者 UUID>@bots.task.invalid` に限り、パスワードと TOTP を持たず、プラットフォーム管理者にならない。
 
-列の定義は [m20261106000000_tenant_bots.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261106000000_tenant_bots.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

@@ -2,7 +2,7 @@
 title: レビュー指摘管理
 description: PR レビューの指摘を task で追跡し、GitHub には要約コメント 1 本と、マージ可でのレビュワー本人の Approve、未解決の High / Medium があるときの変更要求だけを置く仕組みと運用ルール
 status: partial
-updated: 2026-11-22
+updated: 2026-12-10
 slug: dev/features/review-findings
 sidebar:
   order: 5
@@ -334,7 +334,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 | `before_value` / `after_value` | 前後の値。文字列で持ち、`line` は 10 進の字、NULL は「無い」を表す |
 | `created_at` | 直した時刻 |
 
-定義は [m20260826000000_review_findings.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260826000000_review_findings.rs) にある。`host` / `host_url` は [m20261207010000_reviews_host.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261207010000_reviews_host.rs) で足し、既存の連携済みのラウンドを GitHub で埋めた。引き継ぎの 4 列は [m20261115000000_review_carry_over.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261115000000_review_carry_over.rs) で足した。`edited_at` と直しの履歴は [m20261122000000_review_finding_edits.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261122000000_review_finding_edits.rs) で足した。PR の実体表 `forge_pull_requests` は[Git ホスティング連携のデータ](/dev/features/tasks/github-tasks#データ)に書く。
+定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。PR の実体表 `forge_pull_requests` は[Git ホスティング連携のデータ](/dev/features/tasks/github-tasks#データ)に書く。
 
 ## API
 

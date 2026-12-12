@@ -20,7 +20,6 @@ mod drive_collab_integration;
 mod drive_document_search_integration;
 mod drive_file_content_integration;
 mod drive_folder_boundary_integration;
-mod drive_project_id_backfill_integration;
 mod drive_public_share_integration;
 mod drive_revisions_integration;
 mod drive_task_links_integration;

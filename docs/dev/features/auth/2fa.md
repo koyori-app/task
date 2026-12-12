@@ -2,7 +2,7 @@
 title: 2 段階認証
 description: TOTP・リカバリーコード・テナントによる 2FA の強制。ログイン後の入力とセットアップの画面は実装済みで、管理画面は未実装
 status: partial
-updated: 2026-11-12
+updated: 2026-12-10
 sidebar:
   order: 1
 ---
@@ -231,7 +231,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 | `users.totp_enabled` | BOOLEAN | NOT NULL DEFAULT false | 無効化で `false` に戻す |
 | `tenants.require_2fa` | BOOLEAN | NOT NULL DEFAULT false | テナントの強制 |
 
-列の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 

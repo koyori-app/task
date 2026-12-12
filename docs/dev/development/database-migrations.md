@@ -1,7 +1,7 @@
 ---
 title: マイグレーション
 description: SeaORM エンティティをスキーマファーストで運用するためのマイグレーション手順とエンティティ再生成の流れ
-updated: 2026-11-04
+updated: 2026-12-10
 sidebar:
   order: 1
 ---
@@ -12,7 +12,7 @@ sidebar:
 - エンティティ（`apps/backend/crates/entity/src/_generated/`）は手書きせず、稼働中の DB から `sea-orm-cli` で生成する。
 - マイグレーション crate は backend のワークスペースから除外した独立 crate である（`apps/backend/Cargo.toml` の `exclude`）。そのため、backend がコンパイルエラーでもマイグレーションを実行できる。
 
-初期スキーマは `migration/src/m20260520000000_initial_schema.rs` にまとまっており、以降の変更は増分マイグレーションとして同じディレクトリに並ぶ。
+初期スキーマは `migration/src/m20261210120000_initial_schema.rs` と、それが流す `m20261210120000_initial_schema.sql` にまとまっている。以降の変更は増分マイグレーションとして同じディレクトリに並べる。
 
 ## マイグレーションの実行
 
@@ -37,11 +37,26 @@ cargo run -- status
 
 Docker Compose では `migration` サービスが `/app/run-migration.sh` を実行し、`up` だけを行う。
 
-表を改名する migration（`m20261207005000_forge_integrations` は `github_integrations` を `forge_integrations` に改名する）を含む版でも、backend を起動する前に `up` を流す。backend はスキーマを作らないので、`up` の前に起動すると新しい表が無く、その表を読むクエリが失敗する。Compose の順序（`migration` が成功してから backend）なら手で何もしなくてよい。
+backend を起動する前に `up` を流す。backend はスキーマを作らないので、`up` の前に起動すると新しい表が無く、その表を読むクエリが失敗する。Compose の順序（`migration` が成功してから backend）なら手で何もしなくてよい。
 
 > [!WARNING]
 > `fresh` は全テーブルを DROP し、`refresh` と `reset` は全マイグレーションをロールバックする。どれもデータを失う操作なので、本番や共有の DB には流さず、捨ててよい DB に向けて実行する。
+> 初期スキーマの `down` はエラーを返すので、`down` / `refresh` / `reset` は初期スキーマまで戻る所で止まる。作り直すなら `fresh` を使う。
 > `fresh` は `apalis` スキーマ（ジョブの表と、apalis の適用記録 `apalis._sqlx_migrations`）には触れない。apalis-postgres 1.0.0-rc.8 以前では、適用記録が `public` にあったので `fresh` で消え、backend が `42P06`（schema "apalis" already exists）で起動できなくなったが、1.0.0-rc.9 以降では起きない。Compose で初期化するときは `docker compose run --rm migration /app/migration fresh` を手動で実行する。
+
+## 畳む前の DB からの引き継ぎ
+
+TASK-698 で、それまでのマイグレーション 54 本を初期スキーマ 1 本に畳んだ。畳む前の版で作った DB は、適用記録（`seaql_migrations`）に畳む前の 54 本の名前を持つ。
+
+CLI は `fresh` 以外のコマンドの前に適用記録を確かめる。
+
+- 畳む前の 54 本が全部在れば、記録を畳んだ後の 2 本（`m20261117000000_apalis_migration_history_schema` と `m20261210120000_initial_schema`）に置き換える。置き換えは 1 つのトランザクションで行い、表の定義とデータには触れない。
+- 記録が今の `Migrator` に並ぶ版だけの DB（空の DB、置き換え済みの DB、その後の増分マイグレーションを適用した DB）では何もしない。
+- 畳む前の記録が一部だけ在る DB と、今の `Migrator` に無い記録が在る DB は、何も変えずにエラーで終わる。Compose では `migration` サービスが失敗し、backend は起動しない。
+
+既存の環境は、畳む直前の版（TASK-697 を含む版）で `up` を済ませてから、畳んだ後の版へ上げる。済ませていない DB がエラーになったら、畳む直前の版へ戻して `up` を流し、上げ直す。開発用の DB は `fresh` で作り直してよい。
+
+畳んだ後の版から畳む前の版へは、マイグレーションでは戻せない。置き換えた適用記録を畳む前の版の CLI が読めないので、戻すなら上げる前に取った DB のバックアップから戻す。
 
 ## apalis の表
 
@@ -112,7 +127,7 @@ varchar の enum 列や JSON のドメイン型列を新しく追加したら、
 
 初期スキーマの適用時の値で生成されるスキーマが変わるので、`fresh` の実行時には `USE_PG_BIGM` の値に注意する。検索ハンドラーも同じ環境変数で検索方法を切り替えるので、マイグレーションと backend で値を揃える。
 
-これとは別に、`m20261020000000_tasks_title_trgm` は `USE_PG_BIGM` に関係なく `pg_trgm` と `idx_tasks_title_trgm` を作成する。DB の `lc_ctype` が `C` だと日本語の trigram が作られないので、このマイグレーションはエラーで止まる。UTF-8 のロケールで作った DB を使う。
+これとは別に、初期スキーマは `USE_PG_BIGM` に関係なく `pg_trgm` と `idx_tasks_title_trgm` を作成する。DB の `lc_ctype` が `C` だと日本語の trigram が作られないので、初期スキーマはエラーで止まる。UTF-8 のロケールで作った DB を使う。
 
 ## スキーマの正
 
@@ -120,9 +135,7 @@ varchar の enum 列や JSON のドメイン型列を新しく追加したら、
 
 - エンティティとマイグレーションは手で揃える。エンティティの表や列を変えたら、同じ変更でマイグレーションも変える。UNIQUE・CHECK・FK・既定値もマイグレーションが正で、エンティティの `unique` / `unique_key` は DB を変えない。
 - 統合テストのハーネスと e2e（`e2e/scripts/start-backend.sh`）は、マイグレーションで DB を作る。食い違いは、その表を読むテストの失敗として出る。
-- TASK-697 より前の版から上げるときは、今までどおり `up` を流してから backend を起こす。`m20261210000000_schema_without_sync` が、schema sync と索引の削除で食い違っていた索引 3 件（`labels_project_name_unique`、sync が作った `"idx-labels-labels_project_name_unique"`、`idx_sprints_active_per_project`）を、まっさらな DB と同じ形に揃える。
-- `up` が「有効なスプリントが 2 つ以上」で止まったら、挙げられたプロジェクトのスプリントを 1 つだけ有効にして流し直す。止まった `up` は何も変えていない。
-- 旧い版へ戻すときは、新しい版のバイナリで `migration down -n 1` を流してから旧いイメージを起こす。旧い backend の schema sync は `idx_sprints_active_per_project` があると起動しない。
+- TASK-697 より前の版の DB は、schema sync と索引の削除で索引 3 件（`labels_project_name_unique`、sync が作った `"idx-labels-labels_project_name_unique"`、`idx_sprints_active_per_project`）がまっさらな DB と食い違っている。TASK-697 を含む版の `up` がこれを揃えるので、その版を経てから上げる（[畳む前の DB からの引き継ぎ](#畳む前の-db-からの引き継ぎ)）。
 - `idx_sprints_active_per_project`（`sprints(project_id) WHERE status = 'active'`）は、まっさらな DB にも既存の DB にも在る。「プロジェクトで有効なスプリントは一つ」という規則は、スプリント開始のハンドラーがプロジェクトの行をロックして守り、DB もこのインデックスで守る。
 - 部分 UNIQUE インデックス（`CREATE UNIQUE INDEX ... WHERE`）をマイグレーションに足してよい。
 - 「テナントと利用者ごとに個人プロジェクトは一つ」という規則は `get_or_create_personal_project` のアドバイザリロックで、`oauth_connections.provider_login` の一意性はアプリ側で守っている。どちらも DB の UNIQUE は無い。

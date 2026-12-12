@@ -8,14 +8,10 @@ use entity::scopes::Scope;
 use entity::tenant_members::TenantRole;
 use reqwest::Response;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-const CREATE_SQL: &str = include_str!("../../sql/create_personal_token_tenants.sql");
-const BACKFILL_SQL: &str = include_str!("../../sql/backfill_personal_token_tenants.sql");
 
 async fn add_member(app: &TestApp, tenant_id: Uuid, user_id: Uuid, role: TenantRole) {
     entity::tenant_members::ActiveModel {
@@ -554,74 +550,5 @@ async fn notifications_cover_every_bound_tenant_only() {
     assert_eq!(seen, sorted(&[a.project_id, b.project_id]));
     assert_eq!(body["unread_count"].as_u64(), Some(2));
 
-    app.cleanup_user(user.id).await;
-}
-
-/// 既存トークンは、移行後も元の 1 テナントにだけ結び付く。移行の SQL は 2 回流しても増えず、
-/// sync() が先にテーブルを作っていても通る。
-/// マイグレーションの前の形（`tenant_id` 列）をトランザクション内で作り、巻き戻す。
-#[tokio::test]
-async fn backfill_binds_existing_tokens_to_their_single_tenant() {
-    let app = TestApp::new().await;
-    let user = app.insert_user_default().await;
-    let a = insert_tenant(&app.state.db, user.id).await;
-    let b = insert_tenant(&app.state.db, user.id).await;
-    app.insert_pat(user.id, a, vec![Scope::Api], None).await;
-    app.insert_pat(user.id, b, vec![Scope::Api], None).await;
-    // 移行前のトークンと、束縛されたテナントの対
-    let mut expected = Vec::new();
-    for tenant_id in [a, b] {
-        let binding = entity::personal_token_tenants::Entity::find()
-            .filter(entity::personal_token_tenants::Column::TenantId.eq(tenant_id))
-            .one(&app.state.db)
-            .await
-            .expect("binding")
-            .expect("bound token");
-        expected.push((binding.token_id, tenant_id));
-    }
-
-    let txn = app.state.db.begin().await.expect("begin");
-    txn.execute_unprepared("ALTER TABLE personal_tokens ADD COLUMN tenant_id UUID")
-        .await
-        .expect("add legacy column");
-    // 旧い形: 束縛は列だけにあり、中間テーブルは空。同じ DB に残る他のテストのトークンも、
-    // 旧い形では必ずテナントを持っていたので、持たないもの（テナントの削除で束縛が尽きた行）は消す
-    txn.execute_unprepared(
-        "UPDATE personal_tokens SET tenant_id = (
-             SELECT MIN(tenant_id::text)::uuid FROM personal_token_tenants
-             WHERE token_id = personal_tokens.id
-         )",
-    )
-    .await
-    .expect("set legacy tenant_id");
-    txn.execute_unprepared("DELETE FROM personal_tokens WHERE tenant_id IS NULL")
-        .await
-        .expect("drop unbound tokens");
-    txn.execute_unprepared("DELETE FROM personal_token_tenants")
-        .await
-        .expect("clear bindings");
-
-    // 起動時の sync() が先にテーブルを作った DB（ここでは作成済み）に up を流しても通る
-    txn.execute_unprepared(CREATE_SQL)
-        .await
-        .expect("create is a no-op when sync() already made the table");
-    txn.execute_unprepared(BACKFILL_SQL)
-        .await
-        .expect("backfill");
-    txn.execute_unprepared(BACKFILL_SQL)
-        .await
-        .expect("backfill is idempotent");
-
-    for (token_id, tenant_id) in expected {
-        let rows = entity::personal_token_tenants::Entity::find()
-            .filter(entity::personal_token_tenants::Column::TokenId.eq(token_id))
-            .all(&txn)
-            .await
-            .expect("bindings");
-        assert_eq!(rows.len(), 1, "1 テナントに 1 行");
-        assert_eq!(rows[0].tenant_id, tenant_id);
-    }
-
-    txn.rollback().await.expect("rollback");
     app.cleanup_user(user.id).await;
 }
