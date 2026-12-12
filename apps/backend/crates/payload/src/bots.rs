@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use entity::{scopes::Scope, tenant_members::TenantRole};
+use entity::{scopes::Scope, tenant_members::TenantRole, users::AccountKind};
 use sea_orm::prelude::Uuid;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -24,7 +24,8 @@ pub struct BotResponse {
     pub id: Uuid,
     pub tenant_id: Uuid,
     pub username: String,
-    pub account_kind: String,
+    #[schema(inline)]
+    pub account_kind: OrUnknown<AccountKind>,
     pub is_suspended: bool,
     /// 知らない値（新しいサーバーが足した役）でも、ほかの欄は読めるように包む
     #[schema(schema_with = role_schema)]

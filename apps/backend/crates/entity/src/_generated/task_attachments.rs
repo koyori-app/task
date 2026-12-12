@@ -14,7 +14,7 @@ pub struct Model {
     pub drive_file_id: Uuid,
     pub created_by: Uuid,
     pub created_at: DateTimeWithTimeZone,
-    pub source: String,
+    pub source: super::super::task_attachments::AttachmentSource,
     #[sea_orm(
         belongs_to,
         from = "drive_file_id",

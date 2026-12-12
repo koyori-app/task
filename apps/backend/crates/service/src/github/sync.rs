@@ -54,8 +54,13 @@ impl SyncedContent {
 
     /// 同期済み判定に使うハッシュ。両方向で同じ値になるよう、正規化した 3 つ組から取る。
     /// `github_issue_links.github_state` に控える値。ハッシュと同じ同期の時点の開閉状態
-    pub fn github_state(&self) -> &'static str {
-        if self.closed { "closed" } else { "open" }
+    pub fn github_state(&self) -> entity::github_issue_links::IssueState {
+        use entity::github_issue_links::IssueState;
+        if self.closed {
+            IssueState::Closed
+        } else {
+            IssueState::Open
+        }
     }
 
     pub fn hash(&self) -> String {
@@ -223,7 +228,7 @@ pub async fn apply_issue_in(
             let mut link_active: github_issue_links::ActiveModel = link.into();
             link_active.github_updated_at = Set(updated_at.into());
             // 列追加前に同期した行（unknown）も、ここで埋まる
-            link_active.github_state = Set(content.github_state().to_owned());
+            link_active.github_state = Set(content.github_state());
             link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
             // 内容は変わっていなくても版は進める。ここを据え置くと、書き戻し中の
             // push_task が「自分が読んだときのまま」と判断して条件付き更新を通し、
@@ -287,7 +292,7 @@ pub async fn apply_issue_in(
         let mut link_active: github_issue_links::ActiveModel = link.into();
         link_active.synced_hash = Set(hash);
         link_active.github_updated_at = Set(updated_at.into());
-        link_active.github_state = Set(content.github_state().to_owned());
+        link_active.github_state = Set(content.github_state());
         link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
         link_active.updated_at = Set(chrono::Utc::now().into());
         link_active.update(txn).await?;
@@ -334,7 +339,7 @@ pub async fn apply_issue_in(
             github_updated_at: Set(issue.updated_at.into()),
             pending_push: Set(false),
             updated_at: Set(now.into()),
-            github_state: Set(content.github_state().to_owned()),
+            github_state: Set(content.github_state()),
             last_synced_at: Set(Some(now.into())),
         }
         .insert(txn)

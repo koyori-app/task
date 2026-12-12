@@ -356,7 +356,10 @@ async fn manual_link_without_host_data_is_unknown() {
         .await
         .expect("query pull request")
         .expect("pull request row");
-    assert_eq!(row.state, "open");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Open
+    );
     assert_eq!(row.title, "feat: later");
     assert_eq!(links(&app, task).await.len(), 2);
 

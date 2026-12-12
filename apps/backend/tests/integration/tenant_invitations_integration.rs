@@ -233,7 +233,7 @@ async fn recipient_routes_require_a_verified_interactive_account() {
         .await;
 
     account.is_suspended = Set(false);
-    account.account_kind = Set("bot".into());
+    account.account_kind = Set(entity::users::AccountKind::Bot);
     account.bot_tenant_id = Set(Some(tenant.tenant_id));
     let password_hash = account.password_hash.clone().unwrap();
     account.password_hash = Set(None);
@@ -245,7 +245,7 @@ async fn recipient_routes_require_a_verified_interactive_account() {
         .into_active_model();
     assert_recipient_routes_rejected(&app, id, None, StatusCode::FORBIDDEN, "forbidden").await;
 
-    account.account_kind = Set("human".into());
+    account.account_kind = Set(entity::users::AccountKind::Human);
     account.bot_tenant_id = Set(None);
     account.password_hash = Set(password_hash);
     account.email = Set(recipient.email.clone());

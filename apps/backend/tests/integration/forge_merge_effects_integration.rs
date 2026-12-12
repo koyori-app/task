@@ -400,7 +400,11 @@ async fn late_merge_event_completes_tasks_from_its_own_body() {
         .await
         .expect("edited after merge");
     let row = pr_row(&app, fx.tp.project_id, 42).await;
-    assert_eq!(row.state, "merged", "スナップショットのマージは表示に出す");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Merged,
+        "スナップショットのマージは表示に出す"
+    );
     assert_eq!(
         row.merge_effects_processed_at, None,
         "Closed を受けるまで副作用はしない"

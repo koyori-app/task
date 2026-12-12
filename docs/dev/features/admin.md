@@ -204,7 +204,7 @@ flowchart TD
 |---|---|---|---|
 | `id` | UUID | PK | |
 | `actor_id` | UUID | NULL 可, FK users SET NULL | 操作者。NULL はシステムの自動実行 |
-| `actor_type` | VARCHAR | NOT NULL | `user` / `system` |
+| `actor_type` | VARCHAR | NOT NULL, CHECK（`audit_logs_actor_type_check`） | `user` / `system` |
 | `action` | VARCHAR | NOT NULL | ドット記法のアクション名。例は `user.admin.grant` |
 | `resource_type` | VARCHAR | NOT NULL | 対象の種別。`user` / `tenant` / `system` |
 | `resource_id` | VARCHAR | NOT NULL | 対象の ID（UUID の文字列など） |

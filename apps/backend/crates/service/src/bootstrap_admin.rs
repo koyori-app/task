@@ -52,7 +52,7 @@ pub async fn bootstrap_admin_email(
     let log = audit_logs::ActiveModel {
         id: Set(Uuid::new_v4()),
         actor_id: Set(None),
-        actor_type: Set("system".to_string()),
+        actor_type: Set(entity::audit_logs::ActorType::System),
         action: Set("user.admin.grant".to_string()),
         resource_type: Set("user".to_string()),
         resource_id: Set(user.id.to_string()),

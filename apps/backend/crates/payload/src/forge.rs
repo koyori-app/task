@@ -6,6 +6,13 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;
 
+use entity::forge_pull_request_links::LinkSource;
+use entity::forge_pull_request_roles::PullRequestRole;
+use entity::forge_pull_requests::PullRequestState;
+use entity::github_issue_links::IssueState;
+
+use crate::or_unknown::{OrUnknown, described_schema};
+
 /// `GET /tasks/{id}/forge`。3 配列は空でも必ず返す
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TaskForgeResponse {
@@ -34,8 +41,8 @@ pub struct TaskForgePullRequest {
     pub number: i32,
     pub title: String,
     pub author_handle: String,
-    /// `open` / `closed` / `merged` / `unknown`
-    pub state: String,
+    #[schema(inline)]
+    pub state: OrUnknown<PullRequestState>,
     /// ホスト上の PR の URL。組み立てずにそのまま使う
     pub html_url: String,
     #[schema(value_type = Option<String>, format = "date-time")]
@@ -45,13 +52,15 @@ pub struct TaskForgePullRequest {
     pub merge_effects_processed_at: Option<DateTime<Utc>>,
     /// PR のコミット一覧を読み切れているか
     pub commits_complete: bool,
-    /// このタスクを参照している箇所（`title` / `body` / `branch` / `manual`）。昇順
-    pub sources: Vec<String>,
+    /// このタスクを参照している箇所。昇順
+    #[schema(inline)]
+    pub sources: Vec<OrUnknown<LinkSource>>,
     /// どれかの参照元がクローズキーワード付きか
     pub closes: bool,
     /// このタスクに対する役割。`implementation`（このタスクを実装する PR）/ `mention`（触れているだけ）。
     /// 手で入れ替えていればその値、無ければ題とリンクから決めた値
-    pub role: String,
+    #[schema(schema_with = role_schema)]
+    pub role: OrUnknown<PullRequestRole>,
     /// head のブランチ名。この列を足す前に受けた PR は、次の PR イベントまで null
     pub head_branch: Option<String>,
     /// マージを塞いでいるレビュー指摘（High / Medium の open / fixing / fixed）の件数。
@@ -63,8 +72,8 @@ pub struct TaskForgePullRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TaskForgePullRequestRef {
     pub number: i32,
-    /// `open` / `closed` / `merged` / `unknown`
-    pub state: String,
+    #[schema(inline)]
+    pub state: OrUnknown<PullRequestState>,
     pub html_url: String,
 }
 
@@ -112,8 +121,7 @@ pub struct TaskForgeBranch {
 /// `PUT /tasks/{id}/forge/pull-requests/{pull_request_id}/role`
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SetTaskPullRequestRoleRequest {
-    /// `implementation` / `mention`
-    pub role: String,
+    pub role: PullRequestRole,
 }
 
 /// `POST /tasks/{id}/forge/pull-requests`。リポジトリはプロジェクトの現在の連携先で決まるので受け取らない
@@ -146,10 +154,23 @@ pub struct TaskForgeIssue {
     /// サーバー側で組み立てた Issue の URL
     pub html_url: String,
     /// `open` / `closed` / `unknown`（同期で控えていない行）
-    pub state: String,
+    #[schema(schema_with = issue_state_schema)]
+    pub state: OrUnknown<IssueState>,
     /// 最後に同期（取り込み・webhook の適用・書き戻し）した時刻。同期の時刻を控える前の行では null
     #[schema(value_type = Option<String>, format = "date-time")]
     pub last_synced_at: Option<DateTime<Utc>>,
     /// タスク側の変更が GitHub へまだ反映されていない
     pub pending_push: bool,
+}
+
+/// `role` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。
+fn role_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+    described_schema::<PullRequestRole>(
+        "このタスクに対する役割。`implementation`（このタスクを実装する PR）/ `mention`（触れているだけ）。\n手で入れ替えていればその値、無ければ題とリンクから決めた値",
+    )
+}
+
+/// `state` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。
+fn issue_state_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+    described_schema::<IssueState>("`open` / `closed` / `unknown`（同期で控えていない行）")
 }

@@ -145,8 +145,15 @@ pub struct DriveFileTaskLink {
     pub project: crate::my_tasks::MyTaskProjectInfo,
     pub status: crate::my_tasks::MyTaskStatusInfo,
     /// 結び付きの由来。`manual`（手動添付）または `body`（本文から抽出）
-    #[schema(example = "body")]
-    pub source: String,
+    #[schema(schema_with = link_source_schema)]
+    pub source: crate::or_unknown::OrUnknown<entity::task_attachments::AttachmentSource>,
+}
+
+/// `source` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。
+fn link_source_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+    crate::or_unknown::described_schema::<entity::task_attachments::AttachmentSource>(
+        "結び付きの由来。`manual`（手動添付）または `body`（本文から抽出）",
+    )
 }
 
 #[derive(Serialize, ToSchema)]

@@ -36,7 +36,7 @@ describe('TaskIssueSourceRow', () => {
   it.each([
     ['closed', 'Closed'],
     ['unknown', '状態不明'],
-  ])('状態 %s は %s と出す', (state, label) => {
+  ] as const)('状態 %s は %s と出す', (state, label) => {
     expect(mountWith({ state }).text()).toContain(label);
   });
 

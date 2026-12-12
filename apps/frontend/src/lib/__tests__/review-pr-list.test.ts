@@ -21,7 +21,7 @@ function pr(
   prNumber: number,
   title: string | null,
   author: string | null,
-  state = 'open',
+  state: ReviewedPullRequest['state'] = 'open',
   overrides: Partial<ReviewedPullRequest> = {},
 ): ReviewedPullRequest {
   return {

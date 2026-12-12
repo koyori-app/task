@@ -114,8 +114,8 @@ async fn fresh_database_gets_both_indexes_and_down_drops_them() {
     Migrator::up(&db, None).await.expect("up");
     assert_eq!(indexdefs(&db).await, INDEXDEFS);
 
-    // 後ろの増分（forge_repositories・reviews の FK・オーナーの所属行）と合わせて 4 本戻す
-    Migrator::down(&db, Some(5)).await.expect("down 5");
+    // 後ろの増分（forge_repositories・reviews の FK・オーナーの所属行・ステータスの区分・種別の CHECK）と合わせて 6 本戻す
+    Migrator::down(&db, Some(6)).await.expect("down 6");
     assert!(indexdefs(&db).await.is_empty());
     assert_eq!(versions(&db).await, [APALIS, INITIAL]);
 

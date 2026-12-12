@@ -32,7 +32,7 @@ pub async fn record_audit<C: ConnectionTrait>(
     audit_logs::ActiveModel {
         id: Set(Uuid::new_v4()),
         actor_id: Set(Some(actor_id)),
-        actor_type: Set("user".to_string()),
+        actor_type: Set(entity::audit_logs::ActorType::User),
         action: Set(action.to_string()),
         resource_type: Set(resource_type.to_string()),
         resource_id: Set(resource_id.to_string()),

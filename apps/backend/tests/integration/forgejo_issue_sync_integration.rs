@@ -350,7 +350,10 @@ async fn import_pages_through_issues_and_rejects_duplicates() {
         .iter()
         .find(|l| l.github_number == 2)
         .expect("issue 2");
-    assert_eq!(closed.github_state, "closed");
+    assert_eq!(
+        closed.github_state,
+        entity::github_issue_links::IssueState::Closed
+    );
     let closed_task = fx.task(closed.task_id).await;
     assert_eq!(closed_task.status_id, fx.done);
     assert_eq!(closed_task.title, "issue 2");

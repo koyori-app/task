@@ -9,7 +9,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub grant_id: Uuid,
-    pub kind: String,
+    pub kind: super::super::oauth_tokens::TokenKind,
     #[sea_orm(unique)]
     pub token_hash: String,
     pub expires_at: DateTimeWithTimeZone,

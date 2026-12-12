@@ -32,10 +32,6 @@ pub const EVENTS: &[&str] = &[
     EVENT_REVIEW_FINDING_CHANGED,
 ];
 
-pub const FORMAT_JSON: &str = "json";
-pub const FORMAT_DISCORD: &str = "discord";
-pub const FORMATS: &[&str] = &[FORMAT_JSON, FORMAT_DISCORD];
-
 /// secret の最短長。短い secret は署名を推測されやすい
 pub const MIN_SECRET_LEN: usize = 16;
 /// 1 配信の試行回数の上限（仕様 §5）
@@ -163,16 +159,6 @@ pub fn validate_events(events: &[String]) -> Result<(), AppError> {
         )));
     }
     Ok(())
-}
-
-pub fn validate_format(format: &str) -> Result<(), AppError> {
-    if FORMATS.contains(&format) {
-        Ok(())
-    } else {
-        Err(AppError::BadRequestDetail(format!(
-            "format は json か discord です（受け取った値: {format}）"
-        )))
-    }
 }
 
 pub fn validate_secret(secret: &str) -> Result<(), AppError> {

@@ -153,7 +153,7 @@ pub async fn register(
     let password_hash = create_password_hash_async(password).await?;
 
     let user = users::ActiveModel {
-        account_kind: Set("human".to_string()),
+        account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
         id: Set(Uuid::new_v4()),
         username: Set(username),

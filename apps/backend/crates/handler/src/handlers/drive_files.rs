@@ -767,7 +767,7 @@ pub async fn list_file_tasks(
                     color: row.status_color,
                     is_done_state: row.status_category == project_statuses::StatusCategory::Done,
                 },
-                source: row.source,
+                source: row.source.into(),
             })
         })
         .collect();
@@ -778,7 +778,7 @@ pub async fn list_file_tasks(
 /// [`list_file_tasks`] が読む一行（添付・タスク・状態の、表示に要る列だけ）
 #[derive(sea_orm::FromQueryResult)]
 struct FileTaskRow {
-    source: String,
+    source: entity::task_attachments::AttachmentSource,
     task_id: Uuid,
     title: String,
     seq_id: i32,

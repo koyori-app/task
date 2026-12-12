@@ -13,7 +13,7 @@ pub struct Model {
     pub number: i32,
     pub title: String,
     pub author_handle: String,
-    pub state: String,
+    pub state: super::super::forge_pull_requests::PullRequestState,
     pub head_sha: Option<String>,
     pub html_url: String,
     pub merged_at: Option<DateTimeWithTimeZone>,

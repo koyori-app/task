@@ -10,7 +10,7 @@ pub struct Model {
     pub id: Uuid,
     pub username: String,
     #[sea_orm(default_value = "human")]
-    pub account_kind: String,
+    pub account_kind: super::super::users::AccountKind,
     pub bot_tenant_id: Option<Uuid>,
     #[sea_orm(column_type = "Text", nullable)]
     pub bio: Option<String>,

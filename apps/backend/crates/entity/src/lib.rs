@@ -63,3 +63,107 @@ pub mod totp_credentials;
 pub mod users;
 pub mod webhook_deliveries;
 pub mod webhooks;
+
+/// 種別の列の値を固定する。マイグレーションの CHECK と API の綴りが食い違わないようにする
+#[cfg(test)]
+mod enum_value_tests {
+    use sea_orm::{ActiveEnum, Iterable};
+    use serde::{Serialize, de::DeserializeOwned};
+
+    fn values<T: ActiveEnum<Value = String> + Iterable>() -> Vec<String> {
+        T::iter().map(|v| v.to_value()).collect()
+    }
+
+    /// serde の綴りが DB の値と同じで、読み戻せること
+    fn assert_serde_matches<T>()
+    where
+        T: ActiveEnum<Value = String>
+            + Iterable
+            + Serialize
+            + DeserializeOwned
+            + PartialEq
+            + std::fmt::Debug,
+    {
+        for v in T::iter() {
+            let json = serde_json::to_value(&v).unwrap();
+            assert_eq!(json, serde_json::Value::String(v.to_value()));
+            assert_eq!(serde_json::from_value::<T>(json).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn db_values_match_the_check_constraints() {
+        use super::*;
+        assert_eq!(values::<users::AccountKind>(), ["human", "bot"]);
+        assert_eq!(values::<webhooks::WebhookFormat>(), ["json", "discord"]);
+        assert_eq!(
+            values::<forge_pull_requests::PullRequestState>(),
+            ["open", "closed", "merged", "unknown"]
+        );
+        assert_eq!(
+            values::<forge_pull_request_links::LinkSource>(),
+            ["title", "body", "branch", "manual"]
+        );
+        assert_eq!(
+            values::<forge_pull_request_roles::PullRequestRole>(),
+            ["implementation", "mention"]
+        );
+        assert_eq!(
+            values::<task_attachments::AttachmentSource>(),
+            ["manual", "body"]
+        );
+        assert_eq!(values::<oauth_tokens::TokenKind>(), ["access", "refresh"]);
+        assert_eq!(
+            values::<project_task_views::ViewType>(),
+            ["board", "list", "table"]
+        );
+        assert_eq!(
+            values::<github_issue_links::IssueState>(),
+            ["open", "closed", "unknown"]
+        );
+        assert_eq!(values::<reactions::TargetType>(), ["task", "comment"]);
+        assert_eq!(values::<audit_logs::ActorType>(), ["user", "system"]);
+    }
+
+    #[test]
+    fn api_spelling_matches_db_values() {
+        use super::*;
+        assert_serde_matches::<users::AccountKind>();
+        assert_serde_matches::<webhooks::WebhookFormat>();
+        assert_serde_matches::<forge_pull_requests::PullRequestState>();
+        assert_serde_matches::<forge_pull_request_links::LinkSource>();
+        assert_serde_matches::<forge_pull_request_roles::PullRequestRole>();
+        assert_serde_matches::<task_attachments::AttachmentSource>();
+        assert_serde_matches::<project_task_views::ViewType>();
+        assert_serde_matches::<github_issue_links::IssueState>();
+        assert_serde_matches::<audit_logs::ActorType>();
+    }
+
+    #[test]
+    fn pull_request_state_from_host() {
+        use super::forge_pull_requests::PullRequestState;
+        assert_eq!(PullRequestState::from_host("open"), PullRequestState::Open);
+        assert_eq!(
+            PullRequestState::from_host("closed"),
+            PullRequestState::Closed
+        );
+        assert_eq!(
+            PullRequestState::from_host("locked"),
+            PullRequestState::Unknown
+        );
+        assert_eq!(
+            PullRequestState::from_host("merged"),
+            PullRequestState::Unknown
+        );
+    }
+
+    #[test]
+    fn pull_request_role_parse_round_trips() {
+        use super::forge_pull_request_roles::PullRequestRole;
+        for role in PullRequestRole::iter() {
+            assert_eq!(role.as_str(), role.to_value());
+            assert_eq!(PullRequestRole::parse(role.as_str()), Some(role));
+        }
+        assert_eq!(PullRequestRole::parse("owner"), None);
+    }
+}
