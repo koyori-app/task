@@ -467,11 +467,14 @@ mod tests {
             name: name.into(),
             color: "#000000".into(),
             position,
+            category: if is_done_state {
+                entity::project_statuses::StatusCategory::Done
+            } else {
+                entity::project_statuses::StatusCategory::Todo
+            },
             is_default,
             is_done_state,
             is_default_done: false,
-            is_review_state: false,
-            is_in_progress_state: false,
             created_at: Utc::now(),
         }
     }

@@ -56,20 +56,23 @@ struct Fx {
 }
 
 pub(crate) async fn insert_state_status(app: &TestApp, project_id: Uuid, review: bool) -> Uuid {
-    project_statuses::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        name: Set(if review { "Review" } else { "Done" }.into()),
-        color: Set("#888888".into()),
-        position: Set(if review { 1 } else { 2 }),
-        is_default: Set(false),
-        is_done_state: Set(!review),
-        is_default_done: Set(!review),
-        is_review_state: Set(review),
-        is_in_progress_state: Set(false),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        project_id,
+        if review { "Review" } else { "Done" },
+        "#888888",
+        if review { 1 } else { 2 },
+        if !review {
+            project_statuses::StatusCategory::Done
+        } else if review {
+            project_statuses::StatusCategory::Review
+        } else {
+            project_statuses::StatusCategory::Todo
+        },
+        false,
+        !review,
+    )
     .await
     .expect("insert status")
     .id

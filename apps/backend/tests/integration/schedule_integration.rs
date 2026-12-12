@@ -77,20 +77,21 @@ fn got(body: &Value) -> HashSet<String> {
 }
 async fn status(app: &TestApp, project: Uuid, done: bool) -> Uuid {
     let id = Uuid::new_v4();
-    project_statuses::ActiveModel {
-        id: Set(id),
-        project_id: Set(project),
-        name: Set(if done { "Done" } else { "Todo" }.into()),
-        color: Set("#123456".into()),
-        position: Set(if done { 1 } else { 0 }),
-        is_default: Set(!done),
-        is_done_state: Set(done),
-        is_default_done: Set(done),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        id,
+        project,
+        if done { "Done" } else { "Todo" },
+        "#123456",
+        if done { 1 } else { 0 },
+        if done {
+            project_statuses::StatusCategory::Done
+        } else {
+            project_statuses::StatusCategory::Todo
+        },
+        !done,
+        done,
+    )
     .await
     .unwrap();
     id

@@ -118,20 +118,17 @@ pub(crate) async fn link_github_login(app: &TestApp, user_id: Uuid, login: &str)
 }
 
 pub(crate) async fn insert_status(app: &TestApp, project_id: Uuid) -> Uuid {
-    project_statuses::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        name: Set("Todo".into()),
-        color: Set("#888888".into()),
-        position: Set(0),
-        is_default: Set(true),
-        is_done_state: Set(false),
-        is_default_done: Set(false),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        project_id,
+        "Todo",
+        "#888888",
+        0,
+        project_statuses::StatusCategory::Todo,
+        true,
+        false,
+    )
     .await
     .expect("insert status")
     .id
@@ -151,6 +148,8 @@ pub(crate) async fn insert_project(app: &TestApp, tenant_id: Uuid, key: &str) ->
         is_personal: Set(false),
         personal_owner_id: Set(None),
         inherit_tenant_members: Set(true),
+        default_status_id: Set(None),
+        default_done_status_id: Set(None),
     }
     .insert(&app.state.db)
     .await

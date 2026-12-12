@@ -14,20 +14,17 @@ struct TaskFixture {
 async fn setup_task_fixture(app: &TestApp, owner_id: Uuid) -> TaskFixture {
     let tp = app.insert_tenant_project(owner_id).await;
     let status_id = Uuid::new_v4();
-    project_statuses::ActiveModel {
-        id: Set(status_id),
-        project_id: Set(tp.project_id),
-        name: Set("Todo".into()),
-        color: Set("#808080".into()),
-        position: Set(0),
-        is_default: Set(true),
-        is_done_state: Set(false),
-        is_default_done: Set(false),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        status_id,
+        tp.project_id,
+        "Todo",
+        "#808080",
+        0,
+        project_statuses::StatusCategory::Todo,
+        true,
+        false,
+    )
     .await
     .expect("insert status");
 

@@ -46,6 +46,7 @@ pub mod reactions;
 pub mod reauth;
 pub mod reviews;
 pub mod smtp;
+pub mod statuses;
 pub mod storage;
 pub mod task_activities;
 pub mod task_attachments;
