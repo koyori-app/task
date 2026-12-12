@@ -307,14 +307,20 @@ TASK-706 の `m20261210200000_icon_columns` は、アイコンとアバターの
 - `labels` は保存キーを持たず、`icon_url` は初めから `NULL` 可の `text` なので変えない
 - 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 3 本の制約を消し、`projects.icon_url` を `varchar` に戻し、`tenants.icon_url` の `NULL` を空文字にして既定値と `NOT NULL` を戻す。外した保存キーは `retired_storage_keys` から元の行へ戻し、戻した行を表から消す。上げた後に新しい画像が入った行や消えた行のキーは戻せないので表に残し、表が空になったときだけ表を消す。表が残った DB にも、もう一度上げられる
 
-`retired_storage_keys` の画像を回収するときは、先に、そのキーを配信 URL として指す行が無いことを確かめる。配信の入口は DB を見ずにキーだけで画像を返すので、別の行の URL がそのキーを指していると、消した時点でその表示が壊れる。次の SQL が行を返さないキーだけをストレージから消し、消したキーの行を表からも消す（残すと、後の `down` が消えた画像のキーを行へ戻す）。全部回収して空になった表は残してよい。
+`retired_storage_keys` の画像を回収するときは、先に、そのキーを配信 URL として指す行が無いことを確かめる。配信の入口は DB を見ずにキーだけで画像を返すので、別の行の URL がそのキーを指していると、消した時点でその表示が壊れる。URL の列は種別を問わず任意の URL を受け付けるので、ラベルの `icon_url` も含めた 4 列を、配信の種別を問わず `/{キー}` で終わるかで見る。次の SQL が行を返さないキーだけをストレージから消し、消したキーの行を表からも消す（残すと、後の `down` が消えた画像のキーを行へ戻す）。全部回収して空になった表は残してよい。
 
 ```sql
 SELECT r.table_name, r.row_id, r.storage_key
   FROM retired_storage_keys r
- WHERE EXISTS (SELECT 1 FROM tenants WHERE right(icon_url, length(r.storage_key) + 17) = '/v1/tenant-icons/' || r.storage_key)
-    OR EXISTS (SELECT 1 FROM projects WHERE right(icon_url, length(r.storage_key) + 18) = '/v1/project-icons/' || r.storage_key)
-    OR EXISTS (SELECT 1 FROM users WHERE right(avatar_url, length(r.storage_key) + 12) = '/v1/avatars/' || r.storage_key);
+ WHERE EXISTS (
+         SELECT 1 FROM (
+             SELECT icon_url AS url FROM tenants
+             UNION ALL SELECT icon_url FROM projects
+             UNION ALL SELECT icon_url FROM labels
+             UNION ALL SELECT avatar_url FROM users
+         ) u
+          WHERE right(u.url, length(r.storage_key) + 1) = '/' || r.storage_key
+     );
 
 DELETE FROM retired_storage_keys WHERE storage_key = '<回収したキー>';
 ```
