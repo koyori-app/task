@@ -375,7 +375,8 @@ enum Forge<'a> {
         /// 要約コメントの持ち主（Bot のユーザー ID）
         bot_user_id: i64,
     },
-    /// 要約の note だけを出す。承認も変更の要求もしない（`service::gitlab::review_summary`）
+    /// 要約の note を出し、Bot の名義で変更の要求を付けて外す。承認はしない
+    /// （`service::gitlab::review_summary`）
     Gitlab {
         integration: &'a GitlabIntegration,
         bot: service::gitlab::client::GitlabClient,
@@ -974,9 +975,31 @@ async fn update_summary(
         "review summary comment updated"
     );
 
-    // GitLab は note だけを出す。Bot の承認は必須の承認の数に数えられうるので付けず、
-    // 本人の名義の承認は書き込める本人の token が無いので出せない
-    if matches!(forge, Forge::Gitlab { .. }) {
+    // GitLab は Bot の名義の変更の要求だけを付けて外す。Bot の承認は必須の承認の数に
+    // 数えられうるので付けず、本人の名義は書き込める本人の token が無いので出せない
+    if let Forge::Gitlab {
+        integration,
+        bot,
+        bot_user_id,
+    } = &forge
+    {
+        let decision = service::gitlab::review_summary::decide_bot_review(
+            pr_is_open,
+            snapshot.merge_ready(),
+            snapshot.blocking,
+            snapshot.head_is_fresh(),
+        );
+        apply_bot_review(
+            job,
+            bot,
+            &service::gitlab::review_summary::ReviewTarget {
+                repo_id: integration.repo_id,
+                number: job.pr_number,
+                bot_user_id: *bot_user_id,
+            },
+            decision,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -1049,6 +1072,46 @@ async fn update_summary(
             pr_author_id,
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// GitLab の Bot の review の状態を、要約の結果に合わせる。失敗はベストエフォートで、
+/// 撃ち直せば直りうる失敗（`429`・`5xx`・通信）だけジョブの再試行に任せる。
+/// 要約の note は先に更新済みで、再実行しても同じ note の編集になる。
+async fn apply_bot_review(
+    job: &ReviewSummaryJob,
+    bot: &service::gitlab::client::GitlabClient,
+    target: &service::gitlab::review_summary::ReviewTarget,
+    decision: service::gitlab::review_summary::BotReview,
+) -> Result<(), BoxDynError> {
+    use service::gitlab::review_summary::{self as gitlab_review, BotReview, ReviewStateOutcome};
+    let outcome = match decision {
+        BotReview::Leave => return Ok(()),
+        BotReview::RequestChanges => gitlab_review::request_changes(bot, target).await,
+        BotReview::ClearRequest => gitlab_review::clear_request(bot, target).await,
+    };
+    match outcome {
+        Ok(ReviewStateOutcome::Requested) => {
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, "gitlab change request set by the bot");
+        }
+        Ok(ReviewStateOutcome::Cleared) => {
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, "gitlab change request cleared by the bot");
+        }
+        Ok(ReviewStateOutcome::NotRecorded) => {
+            tracing::warn!(project_id = %job.project_id, pr = job.pr_number, ?decision, "gitlab did not change the bot's review state (old version, reviewer slot taken, or no permission)");
+        }
+        Ok(ReviewStateOutcome::HumanReviewer) => {
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, "a human reviewer is assigned; leaving the review state to them");
+        }
+        Ok(ReviewStateOutcome::AlreadyRequested | ReviewStateOutcome::NothingToClear) => {}
+        Err(e) if service::gitlab::review_summary::is_transient(&e) => {
+            tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, "gitlab review state change failed temporarily");
+            return Err(e.into());
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "gitlab review state change failed");
+        }
     }
     Ok(())
 }

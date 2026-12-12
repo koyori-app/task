@@ -90,12 +90,16 @@ impl Fx {
     }
 
     async fn mount_mr(&self) {
+        self.mount_mr_as("opened", HEAD).await;
+    }
+
+    async fn mount_mr_as(&self, state: &str, sha: &str) {
         self.mount(
             "GET",
             self.mr_path(""),
             ResponseTemplate::new(200).set_body_json(json!({
                 "id": 9001, "iid": MR, "project_id": REPO_ID, "title": "feat: 要約",
-                "description": null, "state": "opened", "draft": false, "sha": HEAD,
+                "description": null, "state": state, "draft": false, "sha": sha,
                 "source_branch": "feat", "target_branch": "main",
                 "web_url": "https://gitlab.example.org/x",
                 "author": { "id": 5, "username": "author", "name": "a" },
@@ -188,12 +192,56 @@ impl Fx {
             .await
             .expect("requests")
             .iter()
-            .filter(|r| r.method.as_str() == verb)
+            .filter(|r| r.method.as_str() == verb && r.url.path().contains("/notes"))
             .map(|r| {
                 let body: Value = serde_json::from_slice(&r.body).expect("json body");
                 body["body"].as_str().expect("note body").to_string()
             })
             .collect()
+    }
+
+    async fn mount_reviewers(&self, reviewers: Value) {
+        self.mount(
+            "GET",
+            self.mr_path("/reviewers"),
+            ResponseTemplate::new(200).set_body_json(reviewers),
+        )
+        .await;
+    }
+
+    async fn mount_publish(&self) {
+        self.mount(
+            "POST",
+            self.mr_path("/draft_notes/bulk_publish"),
+            ResponseTemplate::new(204),
+        )
+        .await;
+    }
+
+    /// `bulk_publish` に届いた本文。
+    async fn publishes(&self) -> Vec<Value> {
+        self.gitlab
+            .server
+            .received_requests()
+            .await
+            .expect("requests")
+            .iter()
+            .filter(|r| r.url.path() == self.mr_path("/draft_notes/bulk_publish"))
+            .map(|r| serde_json::from_slice(&r.body).expect("json body"))
+            .collect()
+    }
+
+    /// 下書きを作る・消す口には触れず、承認もせず、`bulk_publish` は本文の無い形だけ。
+    async fn assert_only_state_changes(&self) {
+        self.assert_never_approved().await;
+        let calls = self.calls().await;
+        let bulk = format!("POST {}", self.mr_path("/draft_notes/bulk_publish"));
+        for call in calls.iter().filter(|c| c.contains("draft_notes")) {
+            assert_eq!(call, &bulk, "{calls:?}");
+        }
+        for body in self.publishes().await {
+            assert_eq!(body.as_object().map(|o| o.len()), Some(1), "{body}");
+        }
     }
 
     async fn assert_never_approved(&self) {
@@ -425,4 +473,250 @@ fn assert_no_command(body: &str) {
         });
         assert_eq!(command, None, "{body:?}");
     }
+}
+
+fn reviewer(id: i64, state: &str) -> Value {
+    json!({
+        "user": { "id": id, "username": format!("user-{id}"), "name": "n" },
+        "state": state, "created_at": "2026-12-01T00:00:00Z",
+    })
+}
+
+const REQUESTED: &str = "requested_changes";
+
+/// 未解決の High / Medium があれば、Bot の名義で変更の要求を付ける。既にあれば重ねない。
+/// 本文は送らず、承認もしない。
+#[tokio::test]
+async fn a_blocking_finding_sets_the_bots_change_request_once() {
+    let fx = setup().await;
+    fx.mount_all().await;
+    fx.mount_reviewers(json!([])).await;
+    fx.mount_publish().await;
+    fx.submit_round("high", "総評").await;
+    fx.run().await.expect("job");
+    assert_eq!(
+        fx.publishes().await,
+        vec![json!({ "reviewer_state": REQUESTED })]
+    );
+    assert_eq!(fx.written("POST").await.len(), 1, "要約の note は 1 本");
+    fx.assert_only_state_changes().await;
+
+    // Bot の変更の要求が付いたまま次の実行が来ても、重ねない
+    fx.gitlab.reset().await;
+    fx.mount_all().await;
+    fx.mount_reviewers(json!([reviewer(BOT_ID, REQUESTED)]))
+        .await;
+    fx.mount_publish().await;
+    fx.run().await.expect("job again");
+    assert!(fx.publishes().await.is_empty());
+    fx.assert_only_state_changes().await;
+}
+
+/// 人の reviewer が居て Bot が居ない MR では、人の判断と争わず撃たない。Bot が居れば撃つ。
+#[tokio::test]
+async fn a_human_reviewer_is_left_alone() {
+    for (reviewers, expected) in [
+        (json!([reviewer(5, "unreviewed")]), 0),
+        (json!([reviewer(5, "requested_changes")]), 0),
+        (json!([reviewer(BOT_ID, "unreviewed")]), 1),
+        (json!([reviewer(BOT_ID, "reviewed")]), 1),
+        (
+            json!([reviewer(5, "unreviewed"), reviewer(BOT_ID, "reviewed")]),
+            1,
+        ),
+    ] {
+        let fx = setup().await;
+        fx.mount_all().await;
+        fx.mount_reviewers(reviewers.clone()).await;
+        fx.mount_publish().await;
+        fx.submit_round("high", "総評").await;
+        fx.run().await.expect("job");
+        assert_eq!(fx.publishes().await.len(), expected, "{reviewers}");
+        assert_eq!(fx.written("POST").await.len(), 1, "note は書く");
+        fx.assert_only_state_changes().await;
+    }
+}
+
+/// マージ可になったら、Bot が付けた変更の要求だけを外す。Bot は reviewer のまま残す。
+#[tokio::test]
+async fn a_clean_round_clears_only_the_bots_change_request() {
+    for (reviewers, expected) in [
+        (json!([reviewer(BOT_ID, REQUESTED)]), 1),
+        (json!([reviewer(BOT_ID, "reviewed")]), 0),
+        (json!([reviewer(BOT_ID, "unreviewed")]), 0),
+        (json!([]), 0),
+        (json!([reviewer(5, REQUESTED)]), 0),
+    ] {
+        let fx = setup().await;
+        fx.mount_all().await;
+        fx.mount_reviewers(reviewers.clone()).await;
+        fx.mount_publish().await;
+        fx.submit_round("low", "総評").await;
+        fx.run().await.expect("job");
+        let publishes = fx.publishes().await;
+        assert_eq!(publishes.len(), expected, "{reviewers}");
+        if expected == 1 {
+            assert_eq!(publishes, vec![json!({ "reviewer_state": "reviewed" })]);
+        }
+        fx.assert_only_state_changes().await;
+        let calls = fx.calls().await;
+        assert!(
+            calls
+                .iter()
+                .all(|c| !c.starts_with("PUT") || c.contains("/notes/")),
+            "reviewer を外す更新はしない: {calls:?}"
+        );
+    }
+}
+
+/// 閉じた MR・古い head の MR では、reviewer の一覧も読まず何も撃たない。
+#[tokio::test]
+async fn a_closed_or_stale_merge_request_is_not_touched() {
+    for (state, sha) in [
+        ("merged", HEAD),
+        ("closed", HEAD),
+        (
+            "opened",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+        ),
+    ] {
+        for severity in ["high", "low"] {
+            let fx = setup().await;
+            fx.mount_user().await;
+            fx.mount_mr_as(state, sha).await;
+            fx.mount_notes(json!([])).await;
+            fx.mount_reviewers(json!([reviewer(BOT_ID, REQUESTED)]))
+                .await;
+            fx.mount_publish().await;
+            fx.submit_round(severity, "総評").await;
+            fx.run().await.expect("job");
+            let calls = fx.calls().await;
+            assert!(
+                calls
+                    .iter()
+                    .all(|c| !c.contains("/reviewers") && !c.contains("draft_notes")),
+                "{state} {severity}: {calls:?}"
+            );
+        }
+    }
+}
+
+/// 状態の変更の失敗: 認可と無いものは再試行せず、`429`・`5xx` は再試行する。note は先に更新済み。
+#[tokio::test]
+async fn review_state_failures_follow_the_note_policy() {
+    for (severity, reviewers, step, status, retried) in [
+        ("high", json!([]), "reviewers", 401, false),
+        ("high", json!([]), "reviewers", 403, false),
+        ("high", json!([]), "reviewers", 404, false),
+        ("high", json!([]), "reviewers", 429, true),
+        ("high", json!([]), "reviewers", 500, true),
+        ("high", json!([]), "publish", 401, false),
+        ("high", json!([]), "publish", 403, false),
+        ("high", json!([]), "publish", 404, false),
+        ("high", json!([]), "publish", 429, true),
+        ("high", json!([]), "publish", 500, true),
+        (
+            "low",
+            json!([reviewer(BOT_ID, REQUESTED)]),
+            "publish",
+            403,
+            false,
+        ),
+        (
+            "low",
+            json!([reviewer(BOT_ID, REQUESTED)]),
+            "publish",
+            500,
+            true,
+        ),
+    ] {
+        let fx = setup().await;
+        fx.submit_round(severity, "総評").await;
+        let (verb, at) = if step == "reviewers" {
+            ("GET", fx.mr_path("/reviewers"))
+        } else {
+            ("POST", fx.mr_path("/draft_notes/bulk_publish"))
+        };
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(status))
+            .with_priority(1)
+            .mount(&fx.gitlab.server)
+            .await;
+        fx.mount_all().await;
+        fx.mount_reviewers(reviewers).await;
+        fx.mount_publish().await;
+        let result = fx.run().await;
+        assert_eq!(result.is_err(), retried, "{step} {status}: {result:?}");
+        assert_eq!(fx.written("POST").await.len(), 1, "note は先に出ている");
+        fx.assert_only_state_changes().await;
+    }
+}
+
+/// 撃った後に読み直し、付いたか・外れたかを返す。GitLab が状態を変えなかった時も失敗にしない。
+#[tokio::test]
+async fn the_outcome_says_whether_gitlab_recorded_the_state() {
+    use service::gitlab::review_summary::{
+        ReviewStateOutcome, ReviewTarget, clear_request, request_changes,
+    };
+    let fx = setup().await;
+    let client = service::gitlab::client::bot_client(
+        fx.app.state.settings.gitlab.as_ref().expect("gitlab"),
+        &fx.gitlab.url,
+    )
+    .expect("bot client");
+    let target = ReviewTarget {
+        repo_id: REPO_ID,
+        number: MR,
+        bot_user_id: BOT_ID,
+    };
+    fx.mount_publish().await;
+    // 付く: 撃つ前は空、撃った後は変更の要求
+    Mock::given(method("GET"))
+        .and(path(fx.mr_path("/reviewers")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fx.gitlab.server)
+        .await;
+    fx.mount_reviewers(json!([reviewer(BOT_ID, REQUESTED)]))
+        .await;
+    assert_eq!(
+        request_changes(&client, &target).await.unwrap(),
+        ReviewStateOutcome::Requested
+    );
+    // 外れる: 撃つ前は変更の要求、撃った後は reviewed
+    fx.gitlab.reset().await;
+    fx.mount_publish().await;
+    Mock::given(method("GET"))
+        .and(path(fx.mr_path("/reviewers")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([reviewer(BOT_ID, REQUESTED)])),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fx.gitlab.server)
+        .await;
+    fx.mount_reviewers(json!([reviewer(BOT_ID, "reviewed")]))
+        .await;
+    assert_eq!(
+        clear_request(&client, &target).await.unwrap(),
+        ReviewStateOutcome::Cleared
+    );
+    // 古い版などで効かなければ、そう返す
+    fx.gitlab.reset().await;
+    fx.mount_publish().await;
+    fx.mount_reviewers(json!([])).await;
+    assert_eq!(
+        request_changes(&client, &target).await.unwrap(),
+        ReviewStateOutcome::NotRecorded
+    );
+    fx.gitlab.reset().await;
+    fx.mount_publish().await;
+    fx.mount_reviewers(json!([reviewer(BOT_ID, REQUESTED)]))
+        .await;
+    assert_eq!(
+        clear_request(&client, &target).await.unwrap(),
+        ReviewStateOutcome::NotRecorded
+    );
 }

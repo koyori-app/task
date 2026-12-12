@@ -104,7 +104,7 @@ GitHub や Forgejo の概念と GitLab の概念は、次の表のように対�
 | Pull Request と番号 | Merge Request と `iid`（`!123`） | `pr_number` に `iid` を入れる。UI 上の呼称は「PR」のまま維持する |
 | Issue コメントと PR コメント | note（`noteable_type` は Issue、MergeRequest、Commit、Snippet） | 要約コメントは MR の note として投稿または更新し、既存の `summary_marker` を本文に埋め込む |
 | レビューの `APPROVED` | approval（`POST .../approve`） | task からは付けない（要約の note だけを出す） |
-| レビューの `CHANGES_REQUESTED` | レビュアー状態の `requested_changes`（Draft Notes の `bulk_publish`） | 本経路は「承認しない＋要約の note」とし、API による状態付与は別段階（G4b）へ切り出す |
+| レビューの `CHANGES_REQUESTED` | レビュアー状態の `requested_changes`（Draft Notes の `bulk_publish`） | 要約の note に加え、G4b で Bot の名義の `requested_changes` を付けて外す（本人の名義は TASK-752 で見送り） |
 | `DISMISSED` | unapprove（`POST .../unapprove`） | task からは取り消さない（承認を付けないため） |
 | Draft PR | `draft`（旧 `work_in_progress`） | MR の `changes.draft` の前後から `PrAction::ConvertedToDraft` と `ReadyForReview` を決める |
 | `X-Hub-Signature-256` と `X-Forgejo-Signature` | Standard Webhooks の `webhook-signature`（19.0 以降） | HMAC-SHA256 署名のみを受け入れ、旧来の `X-Gitlab-Token` は使わない |
@@ -128,7 +128,7 @@ UI や通知の文言の扱いについて、3 つの案を比較した。
 
 ### 変更要求の扱いと二段階の実装
 
-GitLab へ出すのは要約の note だけで、本経路（G4）は承認も取り消しもしない。変更要求を状態として付ける強い手段（Draft Notes API）は、実機確認後の別段階（G4b）に分ける。
+GitLab へ出すのは要約の note で、本経路（G4）は承認も取り消しもしない。変更要求を状態として付ける強い手段（Draft Notes API）は、実機確認後の別段階（G4b）に分け、実機での確認の後に Bot の名義で実装した（次の「G4b の振る舞い」）。
 
 G4 の振る舞いは次のとおりである。
 
@@ -154,11 +154,22 @@ GitLab には Draft Notes API の `POST .../merge_requests/:iid/draft_notes/bulk
 したがって、強い手段であっても最終的なマージ阻止にはならない。
 
 仮に Free プランで変更要求がマージを止めないのであれば、G4b の阻止力は G4 の「要約の note だけ」と変わらず、GitLab の画面上でレビュアー状態が変更要求と表示される点のみが違いになる。
-G4b は残す。後述の「実機での確認方針」に沿う実機確認の後に切る段階のままとする。
-残す理由は 2 つある。
+G4b は、後述の「実機での確認方針」に沿う実機確認の後に実装した。
+実装する理由は 2 つある。
 1 つ目は、運用者が後に Premium 以上へ課金すれば、変更要求でマージを止める機能がそのまま効くことである。
 2 つ目は、その機能が Free プランに降りた場合にも効くことである。
 Free プランの間は、GitLab の画面にレビュアー状態が表示されるだけの価値にとどまる。
+
+#### G4b の振る舞い
+
+実機（GitLab 19.6.2-ee、Free）で確かめた結果に沿って、要約のジョブが Bot の名義で変更要求を付けて外す。承認はしない。
+
+- 付ける条件は GitHub の変更要求と同じである（MR が open、最新ラウンドの head が MR の今の head と同じ、High / Medium の未解決が 1 件以上）。下書き 0 件の `bulk_publish` に `reviewer_state=requested_changes` だけを付けて撃つ。本文は送らないので、要約の note と二重にならず、quick action と `@` の逃がしを通す本文も無い。
+- reviewer の一覧を先に読む。Bot の変更要求が既にあれば重ねない。人の reviewer が居て Bot が居なければ撃たない（実機では、人の reviewer が 1 人付いた MR に撃っても、その人は外れず Bot も加わらず、状態は付かず system note だけが残った）。reviewer が居ない MR では、Bot が reviewer に加わり状態が付く。
+- 外すのは、マージ可になった MR（open）で Bot の状態が `requested_changes` のときだけで、`reviewer_state=reviewed` を撃つ。文書が `reviewed` を取れる値として挙げる根拠だけで、実機では撃っていない。Bot は reviewer のまま残す。Free は reviewer が 1 人までで、人の reviewer は一覧を置き換えて足すので、Bot が席を塞がない見込みだが、文書による。
+- 名義は Bot である。本人の名義は、書き込める本人の token が要るので見送る（TASK-752）。
+- Free では、変更要求の付いた MR を merge できた。画面に reviewer の状態が出るだけで、merge は止めない。
+- `reviewer_state` の宣言は v19.1.0-ee の `lib/api/draft_notes.rb` の `bulk_publish` に無く、古い版では黙って無視される見込みである。効いたかは撃った後の reviewer の一覧で読み直してログに残す。
 
 なお、GraphQL については公式リファレンスの入口ページしか取得できず、変更要求に相当する mutation の有無は未確認である。
 必要な操作は REST API で足りるため、GraphQL は使わない。
@@ -401,7 +412,7 @@ T1 と T2 の基盤は完了しているため、GitLab 連携は次のスタッ
 | G3a | `task` | 受信イベントの `service::forge::events` への正規化（push、MR、note）、承認イベントの変換、改名と移動の検知 |
 | G3b | `task` | Issue 同期（機密 Issue の除外、双方向同期とループ防止は Forgejo に揃える） |
 | G4 | `task` | レビュー結果の投稿（要約の note だけ。承認と取り消しはしない） |
-| G4b | `task` と `auth-core` | `bulk_publish` の `reviewer_state` による変更要求（残す。実機確認の後に実施。Premium 以上への課金時と、機能が Free に降りた時に効く。Free の間は画面に状態が出るだけ） |
+| G4b | `task` と `auth-core` | `bulk_publish` の `reviewer_state` による Bot の名義の変更要求（実機確認の後に実施済み。Premium 以上への課金時と、機能が Free に降りた時に効く。Free の間は画面に状態が出るだけ） |
 | G5 | `task` | パーマリンク照合（`/-/blob/`、入れ子、`#L1-5`）、スニペット取得（連携行による認可、2 MiB 上限）、40 桁と 64 桁の SHA 受け入れ |
 
 まず G0 をマージし、`task` 側の各 PR は G0 のリビジョンを参照する。
@@ -464,7 +475,7 @@ GitLab は Webhook 配信が 4 回連続で失敗（4xx、5xx、タイムアウ�
 
 ### 公式文書から確認できなかった仕様
 
-- Draft Notes の `bulk_publish` と変更要求：`reviewer_state` の導入バージョン、レビュアー未割当のボットが変更要求を付けられるか、下書き 0 件時の挙動、Free プランで変更要求がマージを止めるか、変更要求の上書き権限が Premium 以上に限るか、および GraphQL に同等の mutation があるか。
+- Draft Notes の `bulk_publish` と変更要求：`reviewer_state` の導入バージョン（19.6.2 では効き、19.1.0 の源には宣言が無い）、変更要求の上書き権限が Premium 以上に限るか、`reviewer_state=reviewed` で Bot の変更要求が外れるか（実機では撃っていない）、および GraphQL に同等の mutation があるか。レビュアー未割当のボットが変更要求を付けられること、下書き 0 件時は `204` で状態だけが変わること、Free で変更要求がマージを止めないことは、実機で確かめた。
 - GitLab の SHA-256 リポジトリ：該当文書が 404 であったため、作成可否、一般提供バージョン、API の 64 桁 SHA 返却の有無。
 - CE と EE Free プランの差：公式文書はプラン単位の記述であり、自前ビルドの CE と EE の Free プランで approvals API 等に差があるか。
 - group access token の範囲：公式文書未読のため、単一グループに限定されるかは見込みにとどまる。
