@@ -40,7 +40,7 @@ MCP の OAuth の許可は `personal_tokens` の行（`oauth_client_id` が NULL
 | 項目 | 方針 |
 |---|---|
 | テナント | 作成時に 1〜20 件必須（`tenant_ids`）。束縛に無いテナントの API は 403 |
-| プロジェクト | 任意指定（`allowed_project_ids`）。未指定（`NULL`）は当該テナント内の全プロジェクト |
+| プロジェクト | 任意指定（`allowed_project_ids`）。未指定は当該テナント内の全プロジェクト |
 | テナント非紐づけ PAT | 採用しない（`/v1/auth/me` 等アカウント API は PAT では通らない。テナント横断が要る Desktop は別種別の Device Token を使う） |
 | 複数テナントの作成 | 選んだすべてのテナントで、所属と 2FA の強制を確かめる。1 つでも通らなければ全体を 403（無いテナントは 404）にし、トークンは作らない。重複する id は 1 件にまとめる。上限の 20 件は、まとめる前の件数（重複を含む）で数える |
 | テナントを抜けたとき | 束縛の行は変えない。そのテナントだけが 403（`tenant-membership-missing`）になり、戻れば回復する |
@@ -112,9 +112,11 @@ revoke-all（`DELETE /v1/personal_tokens/revoke-all`）は、テナント配下�
 
 | カラム | 型 | 説明 |
 |---|---|---|
-| `allowed_project_ids`（`personal_tokens`） | `JSON` NULL 可 | 許可プロジェクト ID の配列。`NULL` はテナント内全プロジェクト |
+| `project_restricted`（`personal_tokens`） | `boolean` | プロジェクトの制限の有無。偽ならテナント内全プロジェクト |
 
 テナントの束縛は中間テーブル `personal_token_tenants`（`token_id`、`tenant_id`）に持つ。主キーは `(token_id, tenant_id)` で、両方とも `ON DELETE CASCADE` の外部キーである。束縛の正はこのテーブルだけで、`personal_tokens` にテナントの列は持たない。表の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。既存のトークンは、初期スキーマに畳む前のマイグレーションで 1 件ずつ移した。
+
+プロジェクトの束縛は中間テーブル `personal_token_projects`（`token_id`、`project_id`）に持つ。主キーは `(token_id, project_id)` で、両方とも `ON DELETE CASCADE`。プロジェクトを消すと行も消えるが、`project_restricted` は変わらないので、束縛先が全部消えたトークンは制限なしにならず、どのプロジェクトにも届かない。
 
 ## PAT 自身の識別
 
@@ -366,3 +368,4 @@ path にテナントを持たない Drive の本体取得（`GET /v1/drive/files
 | 2026-11-19 | PAT の発行を、テナントに所属する全ロール（`Member`・`Viewer` を含む）に広げる。発行のときにロールでスコープは絞らず、プロジェクトだけに参加する利用者には許さず、テナントごとに止める設定は足さない（TASK-566） | 利用のたびにスコープ・束縛・本人の今のロールで判定しているので、発行を Admin に限っても守れるものが増えない。`Member` を外した理由は記録に無かった。当初はオーナー専用で、その理由も記録に無かった。スコープの上限の表はハンドラーの検査と二重になり、ずれる。`Viewer` は今は `Member` と同じ権限で、PAT だけ止めても守れるものが無い |
 | 2026-11-19 | MCP の OAuth の許可を `personal_tokens` の行に載せ、認証のあとは PAT と同じ `AuthMethod::PersonalToken` として扱う。PAT の一覧・単体取得・取り消しには出さない（TASK-563） | スコープ、束縛、失効、停止の検査と、既存の失効の経路が、そのまま許可にも掛かる。別の表にすると、失効の経路とロックの順を写す必要があり、写し漏れが失効の抜けになる |
 | 2026-11-28 | レビュー済み PR の横断一覧に各プロジェクトの所属・2FA の要件とトークンの束縛を適用する（TASK-604） | テナントを指定しない呼び出しでも、プロジェクトを指定して読むときと同じ権限で一覧を取得できる |
+| 2026-12-12 | PAT のプロジェクトの束縛を `jsonb` の列から中間テーブル `personal_token_projects` に移し、制限の有無は `project_restricted` で持つ。束縛先が全部消えたトークンは取り消さずに残す（TASK-708） | 列には FK が無く、消えたプロジェクトの id が応答に残っていた。行の数から制限の有無を導くと、束縛先が全部消えたトークンが制限なしに広がる。取り消すと、プロジェクトの削除の経路に排他が増える |

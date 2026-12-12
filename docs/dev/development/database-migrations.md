@@ -355,3 +355,12 @@ TASK-707 の `m20261210210000_drive_quota_bytes` は、`system_settings` の `dr
 - どちらの名前も置いていなかった環境は何もしなくてよい
 
 書き換え忘れると、backend は起動の最初（DB に繋ぐ前）で止まり、ログに置き換える名前と値が出る。そのとおりに直して起こし直す。
+
+## PAT のプロジェクトの束縛を表に移す版への上げ方
+
+TASK-708 の `m20261210220000_personal_token_projects` は、`personal_tokens.allowed_project_ids`（`jsonb`）を消し、制限の有無を `personal_tokens.project_restricted` に、束縛先を `personal_token_projects`（`token_id`・`project_id`）に移す。API の応答の形は変わらない。
+
+- `up` は配列だったトークンを `project_restricted = true` にし、今あるプロジェクトの id だけを行にする。消えたプロジェクトの id と重複は落ちるが、制限は残るので届く範囲は広がらない。`NULL` と JSON の `null` は今と同じく制限なしになる
+- 書く前に、配列でも `NULL` でもない値や、UUID でない要素を持つトークンを探す。あればトークンの ID を並べて止まり、何も変えない。値を直すかトークンを消してから流し直す。アプリは UUID の配列しか書かないので、通常は止まらない
+- 上げる間は backend を止める。旧い版の backend は、新しいスキーマでは PAT の認証が「列が無い」で失敗する
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は `allowed_project_ids` を `project_id` の昇順の配列で戻す（束縛先が全部消えたトークンは `[]`）。消えたプロジェクトの id と、要素の元の順は戻らない
