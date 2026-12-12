@@ -39,8 +39,8 @@ catalog:
   prosemirror-changeset: 2.4.6
   remark-breaks: 4.0.0
   remark-stringify: 11.0.0
-  vite: npm:@voidzero-dev/vite-plus-core@8.3.8000
-  vite-plus: 1.7.0
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.2000
+  vite-plus: 1.10.0
   y-protocols: 1.0.7
   yjs: 13.6.33
 minimumReleaseAgeExclude:
