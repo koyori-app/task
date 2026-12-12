@@ -30,9 +30,12 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::error::{ServerError, internal_server_error};
+use common::error::AppError;
 use entity::device_tokens;
+use entity::personal_token_projects;
 use entity::personal_token_tenants;
 use entity::personal_tokens::{self, Entity as PersonalTokenEntity};
+use entity::projects;
 use sea_orm::DatabaseConnection;
 
 #[derive(Debug, Error)]
@@ -577,6 +580,96 @@ pub async fn bind_personal_token_tenants<C: ConnectionTrait>(
     .exec_without_returning(conn)
     .await?;
     Ok(())
+}
+
+/// PAT が結び付けられたプロジェクト（`project_id` 昇順）。制限の有無は `project_restricted` が決める。
+pub async fn personal_token_project_ids<C: ConnectionTrait>(
+    conn: &C,
+    token_id: Uuid,
+) -> Result<Vec<Uuid>, DbErr> {
+    personal_token_projects::Entity::find()
+        .select_only()
+        .column(personal_token_projects::Column::ProjectId)
+        .filter(personal_token_projects::Column::TokenId.eq(token_id))
+        .order_by_asc(personal_token_projects::Column::ProjectId)
+        .into_tuple::<Uuid>()
+        .all(conn)
+        .await
+}
+
+/// 複数の PAT のプロジェクトの束縛を 1 クエリで引く。各値は昇順。行の無い PAT はキーが無い。
+pub async fn personal_token_project_ids_by_token<C: ConnectionTrait>(
+    conn: &C,
+    token_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<Uuid>>, DbErr> {
+    let mut out: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    if token_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows = personal_token_projects::Entity::find()
+        .filter(personal_token_projects::Column::TokenId.is_in(token_ids.iter().copied()))
+        .order_by_asc(personal_token_projects::Column::ProjectId)
+        .all(conn)
+        .await?;
+    for row in rows {
+        out.entry(row.token_id).or_default().push(row.project_id);
+    }
+    Ok(out)
+}
+
+/// PAT をプロジェクトに結び付ける。戻り値は結び付けた id（昇順、重複なし）。
+///
+/// プロジェクトは、選んだテナントのどれかに属するものだけを指せる。各テナントに 1 つ以上要る
+/// （制限付きの PAT はテナント全体の操作ができないので、指すプロジェクトを持たないテナントでは
+/// 何もできない束縛になる）。空は 400、テナント外・無い id は 403。
+///
+/// `conn` はトークンの行を挿したトランザクションで、テナントの束縛を挿した後に呼ぶ。
+/// プロジェクトの行を `FOR KEY SHARE` で取るので、検査から挿入までの間に消えても 500 にならない。
+/// ロックの順は「テナント → トークン → テナントの束縛 → プロジェクト → プロジェクトの束縛」。
+pub async fn bind_personal_token_projects<C: ConnectionTrait>(
+    conn: &C,
+    token_id: Uuid,
+    tenant_ids: &[Uuid],
+    project_ids: &[Uuid],
+) -> Result<Vec<Uuid>, AppError> {
+    if project_ids.is_empty() {
+        return Err(AppError::BadRequest);
+    }
+    let mut unique_ids = project_ids.to_vec();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+
+    // 昇順で取るのは、発行どうしがロックを逆順に取り合わないため
+    let found: Vec<(Uuid, Uuid)> = projects::Entity::find()
+        .select_only()
+        .column(projects::Column::Id)
+        .column(projects::Column::TenantId)
+        .filter(projects::Column::TenantId.is_in(tenant_ids.iter().copied()))
+        .filter(projects::Column::Id.is_in(unique_ids.iter().copied()))
+        .order_by_asc(projects::Column::Id)
+        .lock(LockType::KeyShare)
+        .into_tuple()
+        .all(conn)
+        .await?;
+    if found.len() != unique_ids.len() {
+        return Err(AppError::Forbidden);
+    }
+    if tenant_ids
+        .iter()
+        .any(|tenant_id| !found.iter().any(|(_, t)| t == tenant_id))
+    {
+        return Err(AppError::BadRequest);
+    }
+
+    personal_token_projects::Entity::insert_many(unique_ids.iter().map(|project_id| {
+        personal_token_projects::ActiveModel {
+            token_id: sea_orm::ActiveValue::Set(token_id),
+            project_id: sea_orm::ActiveValue::Set(*project_id),
+        }
+    }))
+    .exec_without_returning(conn)
+    .await?;
+    Ok(unique_ids)
 }
 
 /// そのテナントに結び付いた PAT の id を返す副問い合わせ（`Column::Id.in_subquery(..)` に渡す）。

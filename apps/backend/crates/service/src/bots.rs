@@ -1,11 +1,14 @@
 //! テナント BOT の所属と鍵の管理。
-use crate::auth::{bind_personal_token_tenants, token_ids_bound_to, unbind_tenant_from_tokens};
+use crate::auth::{
+    bind_personal_token_projects, bind_personal_token_tenants, personal_token_project_ids_by_token,
+    token_ids_bound_to, unbind_tenant_from_tokens,
+};
 use chrono::{DateTime, Duration, Utc};
 use common::error::AppError;
 use entity::audit_logs::ActorType;
 use entity::scopes::ScopeList;
 use entity::users::AccountKind;
-use entity::{audit_logs, personal_tokens, projects, tenant_members, tenants, users};
+use entity::{audit_logs, personal_tokens, tenant_members, tenants, users};
 use payload::{
     bots::*,
     personal_tokens::{CreatePersonalTokenResponse, PersonalTokenResponse},
@@ -238,11 +241,15 @@ pub async fn list_bot_tokens(
         .order_by_asc(personal_tokens::Column::Id)
         .all(&txn)
         .await?;
+    let token_ids: Vec<Uuid> = tokens.iter().map(|token| token.id).collect();
+    let mut projects = personal_token_project_ids_by_token(&txn, &token_ids).await?;
     let result = tokens
         .into_iter()
-        .map(|token| PersonalTokenResponse::from_parts(token, vec![tenant_id]))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| AppError::Internal(e.into()))?;
+        .map(|token| {
+            let project_ids = projects.remove(&token.id).unwrap_or_default();
+            PersonalTokenResponse::from_parts(token, vec![tenant_id], project_ids)
+        })
+        .collect();
     txn.commit().await?;
     Ok(result)
 }
@@ -264,20 +271,6 @@ pub async fn create_bot_token(
     if bot(&txn, tenant_id, bot_id).await?.is_suspended {
         return Err(AppError::Forbidden);
     }
-    if let Some(ref ids) = payload.project_ids {
-        if ids.is_empty() {
-            return Err(AppError::BadRequest);
-        }
-        let unique: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
-        let found = projects::Entity::find()
-            .filter(projects::Column::TenantId.eq(tenant_id))
-            .filter(projects::Column::Id.is_in(unique.iter().copied()))
-            .all(&txn)
-            .await?;
-        if found.len() != unique.len() {
-            return Err(AppError::Forbidden);
-        }
-    }
     let (secret, hash) = crate::auth::generate_personal_token(token_secret)
         .map_err(|e| AppError::Internal(e.into()))?;
     let token_id = Uuid::new_v4();
@@ -288,8 +281,8 @@ pub async fn create_bot_token(
         token_last_four: Set(secret[secret.len() - 4..].into()),
         token_hash: Set(hash),
         scopes: Set(ScopeList(payload.scopes)),
-        allowed_project_ids: Set(payload.project_ids.map(|v| serde_json::json!(v))),
         oauth_client_id: Set(None),
+        project_restricted: Set(payload.project_ids.is_some()),
         expires_at: Set(Some(payload.expires_at.into())),
         last_used_at: Set(None),
         revoked: Set(false),
@@ -297,6 +290,10 @@ pub async fn create_bot_token(
     .insert(&txn)
     .await?;
     bind_personal_token_tenants(&txn, token_id, &[tenant_id]).await?;
+    let project_ids = match &payload.project_ids {
+        Some(ids) => bind_personal_token_projects(&txn, token_id, &[tenant_id], ids).await?,
+        None => Vec::new(),
+    };
     audit(
         &txn,
         actor_id,
@@ -307,8 +304,12 @@ pub async fn create_bot_token(
     )
     .await?;
     txn.commit().await?;
-    CreatePersonalTokenResponse::new(secret, token, vec![tenant_id])
-        .map_err(|e| AppError::Internal(e.into()))
+    Ok(CreatePersonalTokenResponse::new(
+        secret,
+        token,
+        vec![tenant_id],
+        project_ids,
+    ))
 }
 
 pub async fn revoke_bot_token(

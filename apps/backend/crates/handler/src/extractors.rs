@@ -521,12 +521,13 @@ async fn personal_token_user(
         return Err(AuthError::Forbidden);
     }
     let is_bot = user.is_bot();
-    let allowed_project_ids = match record.allowed_project_ids.as_ref() {
-        None => None,
-        Some(v) => entity::personal_tokens::parse_allowed_project_ids(v).map_err(|e| {
-            AuthError::Internal(anyhow::anyhow!("allowed_project_ids parse error: {e}"))
-        })?,
+    // 制限の有無は列で決める。行が 0 件（束縛先のプロジェクトが全部消えた）でも制限なしにしない
+    let bound = if record.project_restricted {
+        service::auth::personal_token_project_ids(&state.db, record.id).await?
+    } else {
+        Vec::new()
     };
+    let allowed_project_ids = record.allowed_project_ids(bound);
     // すべての拒否を通った認証成功だけを使用として記録する（認可の 403 は使用に含む）
     service::auth::record_personal_token_use(&state.db, &record).await?;
     Ok(AuthUser {

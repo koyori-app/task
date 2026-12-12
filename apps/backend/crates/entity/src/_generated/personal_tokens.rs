@@ -17,9 +17,8 @@ pub struct Model {
     pub user_id: Uuid,
     #[sea_orm(column_type = "JsonBinary")]
     pub scopes: super::super::scopes::ScopeList,
-    #[sea_orm(column_type = "JsonBinary", nullable)]
-    pub allowed_project_ids: Option<Json>,
     pub oauth_client_id: Option<String>,
+    pub project_restricted: bool,
     #[sea_orm(has_many)]
     pub oauth_tokens: HasMany<super::oauth_tokens::Entity>,
     #[sea_orm(
@@ -30,6 +29,8 @@ pub struct Model {
         on_delete = "Cascade"
     )]
     pub users: HasOne<super::users::Entity>,
+    #[sea_orm(has_many, via = "personal_token_projects")]
+    pub projects: HasMany<super::projects::Entity>,
     #[sea_orm(has_many, via = "personal_token_tenants")]
     pub tenants: HasMany<super::tenants::Entity>,
 }

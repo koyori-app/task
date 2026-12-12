@@ -1965,8 +1965,8 @@ pub async fn insert_personal_token_for_test(
         revoked: Set(false),
         user_id: Set(user_id),
         scopes: Set(ScopeList(scopes)),
-        allowed_project_ids: Set(allowed_project_ids.map(|ids| serde_json::json!(ids))),
         oauth_client_id: Set(None),
+        project_restricted: Set(allowed_project_ids.is_some()),
     }
     .insert(db)
     .await
@@ -1974,6 +1974,19 @@ pub async fn insert_personal_token_for_test(
     bind_personal_token_tenants(db, token_id, tenant_ids)
         .await
         .expect("bind pat tenants");
+    // 発行の検査を通さずに直に挿す（テナント外のプロジェクトへ結び付ける試験があるため）
+    let project_ids = allowed_project_ids.unwrap_or_default();
+    if !project_ids.is_empty() {
+        entity::personal_token_projects::Entity::insert_many(project_ids.into_iter().map(
+            |project_id| entity::personal_token_projects::ActiveModel {
+                token_id: Set(token_id),
+                project_id: Set(project_id),
+            },
+        ))
+        .exec_without_returning(db)
+        .await
+        .expect("bind pat projects");
+    }
     token
 }
 

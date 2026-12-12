@@ -309,8 +309,8 @@ pub async fn create_grant(
         revoked: Set(false),
         user_id: Set(pending.user_id),
         scopes: Set(ScopeList(pending.scopes.clone())),
-        allowed_project_ids: Set(None),
         oauth_client_id: Set(Some(pending.client_id.clone())),
+        project_restricted: Set(false),
     }
     .insert(&txn)
     .await?;

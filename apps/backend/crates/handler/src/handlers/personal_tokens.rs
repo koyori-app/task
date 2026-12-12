@@ -7,7 +7,7 @@ use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    TransactionTrait,
 };
 
 use crate::AppState;
@@ -15,52 +15,14 @@ use crate::auth_helpers::require_tenant_owner;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser, has_tenant_access};
 use crate::openapi::{CrudErrors, PersonalTokenAuthErrors, SessionAuthErrors};
+use entity::personal_tokens::{self};
 use entity::scopes::ScopeList;
-use entity::{
-    personal_tokens::{self},
-    projects,
-};
 use payload::personal_tokens::*;
 use service::auth;
 use service::auth::AuthError;
 
 fn token_last_four(token: &str) -> String {
     token[token.len().saturating_sub(4)..].to_string()
-}
-
-/// プロジェクト制限は、選んだテナントのどれかに属するプロジェクトだけを指せる。
-/// 各テナントに 1 つ以上要る（制限付きの PAT はテナント全体の操作ができないので、
-/// 指すプロジェクトを持たないテナントでは何もできない束縛になる）。
-async fn validate_project_ids(
-    state: &AppState,
-    tenant_ids: &[Uuid],
-    project_ids: &[Uuid],
-) -> Result<(), AppError> {
-    if project_ids.is_empty() {
-        return Err(AppError::BadRequest);
-    }
-
-    let unique_ids: std::collections::HashSet<Uuid> = project_ids.iter().copied().collect();
-
-    let found: Vec<(Uuid, Uuid)> = projects::Entity::find()
-        .select_only()
-        .column(projects::Column::Id)
-        .column(projects::Column::TenantId)
-        .filter(projects::Column::TenantId.is_in(tenant_ids.iter().copied()))
-        .filter(projects::Column::Id.is_in(unique_ids.iter().copied().collect::<Vec<_>>()))
-        .into_tuple()
-        .all(&state.db)
-        .await?;
-
-    if found.len() != unique_ids.len() {
-        return Err(AppError::Forbidden);
-    }
-    let covered: std::collections::HashSet<Uuid> =
-        found.into_iter().map(|(_, tenant_id)| tenant_id).collect();
-    if tenant_ids.iter().any(|id| !covered.contains(id)) {
-        return Err(AppError::BadRequest);
-    }
-    Ok(())
 }
 
 /// 利用者が、選んだテナントにトークンを結び付けられるかを確かめ、重複を落とした一覧を返す
@@ -301,16 +263,21 @@ pub async fn list_personal_tokens(
 
     let token_ids: Vec<Uuid> = tokens.iter().map(|token| token.id).collect();
     let mut bindings = auth::personal_token_tenant_ids_by_token(&state.db, &token_ids).await?;
+    let mut projects = auth::personal_token_project_ids_by_token(&state.db, &token_ids).await?;
 
     // 束縛が尽きたトークン（テナントの削除・一括失効のあと）は認証でも通らないので出さない
     let resp = tokens
         .into_iter()
         .filter_map(|token| {
             let tenant_ids = bindings.remove(&token.id)?;
-            Some(PersonalTokenResponse::from_parts(token, tenant_ids))
+            let project_ids = projects.remove(&token.id).unwrap_or_default();
+            Some(PersonalTokenResponse::from_parts(
+                token,
+                tenant_ids,
+                project_ids,
+            ))
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| AppError::Internal(e.into()))?;
+        .collect();
     Ok(Json(resp))
 }
 
@@ -338,15 +305,9 @@ pub async fn create_personal_token(
     auth.require_session()?;
     let tenant_ids = ensure_can_bind_tenants(&state, auth.user_id, &payload.tenant_ids).await?;
 
-    if let Some(ref project_ids) = payload.project_ids {
-        validate_project_ids(&state, &tenant_ids, project_ids).await?;
-    }
-
     let secret = &state.settings.personal_token_secret;
     let (token_value, token_hash) =
         auth::generate_personal_token(secret).map_err(|e| AppError::Internal(e.into()))?;
-
-    let allowed_project_ids = payload.project_ids.map(|ids| serde_json::json!(ids));
 
     let txn = state.db.begin().await?;
     let model = personal_tokens::ActiveModel {
@@ -359,18 +320,22 @@ pub async fn create_personal_token(
         revoked: Set(false),
         user_id: Set(auth.user_id),
         scopes: Set(ScopeList(payload.scopes)),
-        allowed_project_ids: Set(allowed_project_ids),
         oauth_client_id: Set(None),
+        project_restricted: Set(payload.project_ids.is_some()),
     }
     .insert(&txn)
     .await?;
     auth::bind_personal_token_tenants(&txn, model.id, &tenant_ids).await?;
+    // 検査も同じトランザクションで行う。エラーで抜ければ drop でトークンごと戻る
+    let project_ids = match &payload.project_ids {
+        Some(ids) => auth::bind_personal_token_projects(&txn, model.id, &tenant_ids, ids).await?,
+        None => Vec::new(),
+    };
     txn.commit().await?;
 
     let mut tenant_ids = tenant_ids;
     tenant_ids.sort_unstable();
-    let resp = CreatePersonalTokenResponse::new(token_value, model, tenant_ids)
-        .map_err(|e| AppError::Internal(e.into()))?;
+    let resp = CreatePersonalTokenResponse::new(token_value, model, tenant_ids, project_ids);
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -402,8 +367,8 @@ pub async fn get_personal_token(
     if tenant_ids.is_empty() {
         return Err(AppError::NotFound);
     }
-    let resp = PersonalTokenResponse::from_parts(token, tenant_ids)
-        .map_err(|e| AppError::Internal(e.into()))?;
+    let project_ids = auth::personal_token_project_ids(&state.db, token.id).await?;
+    let resp = PersonalTokenResponse::from_parts(token, tenant_ids, project_ids);
     Ok(Json(resp))
 }
 
