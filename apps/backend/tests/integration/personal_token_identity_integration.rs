@@ -1,4 +1,4 @@
-use crate::common::{TestApp, insert_tenant};
+use crate::common::{TestApp, insert_extra_project, insert_tenant};
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
 use entity::{personal_tokens, scopes::Scope, users};
@@ -64,7 +64,12 @@ async fn scoped_and_project_bound_token_reports_its_bounds() {
     let app = TestApp::new().await;
     let user = app.insert_user_default().await;
     let tenant_id = insert_tenant(&app.state.db, user.id).await;
-    let project_ids = vec![Uuid::new_v4(), Uuid::new_v4()];
+    // FK があるので実在のプロジェクトを指す。応答は昇順
+    let mut project_ids = vec![
+        insert_extra_project(&app, tenant_id).await,
+        insert_extra_project(&app, tenant_id).await,
+    ];
+    project_ids.sort_unstable();
     let token = app
         .insert_pat(
             user.id,
