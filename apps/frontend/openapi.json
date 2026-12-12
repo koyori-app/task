@@ -37323,7 +37323,12 @@
         ],
         "properties": {
           "category": {
-            "$ref": "#/components/schemas/StatusCategory"
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/StatusCategory"
+              }
+            ],
+            "x-or-unknown": true
           },
           "color": {
             "type": "string"

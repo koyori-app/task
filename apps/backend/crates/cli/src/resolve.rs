@@ -468,9 +468,9 @@ mod tests {
             color: "#000000".into(),
             position,
             category: if is_done_state {
-                entity::project_statuses::StatusCategory::Done
+                entity::project_statuses::StatusCategory::Done.into()
             } else {
-                entity::project_statuses::StatusCategory::Todo
+                entity::project_statuses::StatusCategory::Todo.into()
             },
             is_default,
             is_done_state,
