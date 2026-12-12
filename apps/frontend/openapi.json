@@ -34756,6 +34756,9 @@
         "type": "object",
         "required": ["name", "color", "position"],
         "properties": {
+          "category": {
+            "$ref": "#/components/schemas/StatusCategory"
+          },
           "color": {
             "type": "string"
           },
@@ -34763,15 +34766,6 @@
             "type": "boolean"
           },
           "is_default_done": {
-            "type": "boolean"
-          },
-          "is_done_state": {
-            "type": "boolean"
-          },
-          "is_in_progress_state": {
-            "type": "boolean"
-          },
-          "is_review_state": {
             "type": "boolean"
           },
           "name": {
@@ -37405,14 +37399,16 @@
           "name",
           "color",
           "position",
+          "category",
           "is_default",
           "is_done_state",
-          "is_review_state",
-          "is_in_progress_state",
           "is_default_done",
           "created_at"
         ],
         "properties": {
+          "category": {
+            "$ref": "#/components/schemas/StatusCategory"
+          },
           "color": {
             "type": "string"
           },
@@ -37425,20 +37421,16 @@
             "format": "uuid"
           },
           "is_default": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "導出値。プロジェクトの既定のステータスがこの行を指すか"
           },
           "is_default_done": {
             "type": "boolean",
-            "description": "「完了にする」操作で使う完了ステータス（プロジェクト内で 1 つ）。"
+            "description": "導出値。「完了にする」操作で使う完了ステータス（プロジェクトの既定の完了）がこの行を指すか"
           },
           "is_done_state": {
-            "type": "boolean"
-          },
-          "is_in_progress_state": {
-            "type": "boolean"
-          },
-          "is_review_state": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "導出値。`category` が `done` か"
           },
           "name": {
             "type": "string"
@@ -38577,6 +38569,11 @@
             "minimum": 0
           }
         }
+      },
+      "StatusCategory": {
+        "type": "string",
+        "description": "ステータスの区分。完了かどうかと、PR に合わせた自動移動の移動先を決める",
+        "enum": ["todo", "in_progress", "review", "done"]
       },
       "SystemSettingsResponse": {
         "type": "object",
@@ -40237,6 +40234,16 @@
       "UpdateStatusRequest": {
         "type": "object",
         "properties": {
+          "category": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StatusCategory"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "color": {
             "type": ["string", "null"]
           },
@@ -40244,15 +40251,6 @@
             "type": ["boolean", "null"]
           },
           "is_default_done": {
-            "type": ["boolean", "null"]
-          },
-          "is_done_state": {
-            "type": ["boolean", "null"]
-          },
-          "is_in_progress_state": {
-            "type": ["boolean", "null"]
-          },
-          "is_review_state": {
             "type": ["boolean", "null"]
           },
           "name": {
