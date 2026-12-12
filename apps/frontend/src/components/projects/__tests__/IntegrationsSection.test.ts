@@ -86,8 +86,10 @@ type GitlabMock = {
   canManage?: boolean;
   /** POST /gitlab/connect の失敗（status と本文の message） */
   connectError?: { status: number; message: string };
-  /** DELETE /gitlab/integration が返す `webhook_removed`（省略時は true） */
+  /** DELETE /gitlab/integration が返す `webhook_removed`（省略時は true）。false なら残った Webhook を覚える */
   webhookRemoved?: boolean;
+  /** 連携の状態が返す、解除のときに消せなかった Webhook */
+  leftWebhook?: { host_url: string; repo_path: string; webhook_url: string } | null;
   /** POST /gitlab/import の状態コード（省略時は 202） */
   importStatus?: number;
 };
@@ -107,6 +109,11 @@ const FORGEJO_AUTHORIZE_URL = `${FORGEJO_URL}/login/oauth/authorize?client_id=c&
 
 const GITLAB_URL = 'https://gitlab.example.org/gitlab';
 const GITLAB_AUTHORIZE_URL = `${GITLAB_URL}/oauth/authorize?client_id=c&state=s`;
+const LEFT_WEBHOOK = {
+  host_url: GITLAB_URL,
+  repo_path: 'group/sub/app',
+  webhook_url: 'https://task.example.org/api/v1/gitlab/webhook/hook-1',
+};
 
 const DEFAULT_REPOSITORIES = [
   { owner: 'koyori-app', name: 'koyori' },
@@ -262,7 +269,13 @@ function stubFetch(state: MockState) {
         connected_at: gitlab.connected ? '2026-12-01T00:00:00Z' : null,
         can_manage: gitlab.canManage ?? true,
         instances: gitlab.instances ?? [GITLAB_URL],
+        ...(gitlab.leftWebhook ? { left_webhook: gitlab.leftWebhook } : {}),
       });
+    }
+    if (gitlab && method === 'GET' && pathname.endsWith('/gitlab/left-webhook/authorize')) {
+      return gitlab.leftWebhook
+        ? jsonResponse({ url: GITLAB_AUTHORIZE_URL })
+        : jsonResponse({ message: 'not-found' }, 404);
     }
     if (gitlab && method === 'GET' && pathname.endsWith('/gitlab/authorize')) {
       return jsonResponse({ url: GITLAB_AUTHORIZE_URL });
@@ -284,6 +297,7 @@ function stubFetch(state: MockState) {
     }
     if (gitlab && method === 'DELETE' && pathname.endsWith('/gitlab/integration')) {
       gitlab.connected = false;
+      if (gitlab.webhookRemoved === false) gitlab.leftWebhook = LEFT_WEBHOOK;
       return jsonResponse({ webhook_removed: gitlab.webhookRemoved ?? true });
     }
     return jsonResponse({ message: 'not-found' }, 404);
@@ -298,6 +312,8 @@ function mountSection(
     callbackError?: string;
     /** GitLab の callback が付けた失敗の理由（`gitlab_error`） */
     gitlabCallbackError?: string;
+    /** GitLab の callback が Webhook を消して戻った印（`gitlab_webhook`） */
+    gitlabWebhook?: string;
     stashedToken?: string;
     /** GitHub のユーザー認可から戻ったときの認可トークン（フラグメント） */
     authorizeToken?: string;
@@ -309,6 +325,7 @@ function mountSection(
   if (options.callbackError !== undefined) search.set('github_error', options.callbackError);
   if (options.gitlabCallbackError !== undefined)
     search.set('gitlab_error', options.gitlabCallbackError);
+  if (options.gitlabWebhook !== undefined) search.set('gitlab_webhook', options.gitlabWebhook);
   const hash = new URLSearchParams();
   if (options.selectToken !== undefined) hash.set('github_select', options.selectToken);
   if (options.authorizeToken !== undefined)
@@ -2164,18 +2181,79 @@ describe('GitLab の連携カード', () => {
     expect(document.body.textContent).not.toContain('Webhook を消せなかった');
   });
 
-  it('Webhook を消せなかった解除では、手で消す案内を出す', async () => {
-    stubFetch({ connected: false, gitlab: { connected: true, webhookRemoved: false } });
+  /** 残った Webhook の案内（無ければ null） */
+  function leftWebhookNotice() {
+    return (
+      [...document.body.querySelectorAll('[role="alert"]')].find((el) =>
+        el.textContent?.includes('GitLab 側に Webhook が残っています'),
+      ) ?? null
+    );
+  }
+
+  it('Webhook を消せなかった解除では、どこのどれを消すかと、GitLab で確かめて消す道を出す', async () => {
+    const gitlab: GitlabMock = { connected: true, webhookRemoved: false };
+    const fetchMock = stubFetch({ connected: false, gitlab });
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     mountSection();
     await flushPromises();
+    expect(leftWebhookNotice()).toBeNull();
 
     gitlabButton('連携を解除')!.click();
     await flushPromises();
     clickBodyButton('解除する');
     await flushPromises();
 
-    expect(document.body.textContent).toContain(
-      'GitLab 側の Webhook を消せなかったので、GitLab のプロジェクトの設定（Webhooks）から消してください',
+    const notice = leftWebhookNotice();
+    expect(notice?.textContent).toContain(`${GITLAB_URL}/group/sub/app`);
+    expect(notice?.textContent).toContain(LEFT_WEBHOOK.webhook_url);
+    const remove = [...(notice?.querySelectorAll('button') ?? [])].find(
+      (b) => b.textContent?.trim() === 'GitLab で確かめて Webhook を消す',
     );
+    remove!.click();
+    await flushPromises();
+    // 消す先は送らない（backend の控えで決める）
+    const authorize = requestsTo(fetchMock, '/gitlab/left-webhook/authorize');
+    expect(authorize).toHaveLength(1);
+    expect(new URL(authorize[0]!.url, 'http://localhost').search).toBe('');
+    expect(assignSpy).toHaveBeenCalledWith(GITLAB_AUTHORIZE_URL);
+  });
+
+  it('読み直しても、残った Webhook の案内を出し続ける', async () => {
+    stubFetch({ connected: false, gitlab: { connected: false, leftWebhook: LEFT_WEBHOOK } });
+    mountSection();
+    await flushPromises();
+    expect(leftWebhookNotice()?.textContent).toContain(LEFT_WEBHOOK.webhook_url);
+    expect(gitlabButton('連携する')).toBeTruthy();
+  });
+
+  it('Webhook を消して戻ったら伝え、URL から印を落とす', async () => {
+    stubFetch({ connected: false, gitlab: { connected: false } });
+    mountSection({ gitlabWebhook: 'removed' });
+    await flushPromises();
+    expect(document.body.textContent).toContain('GitLab の Webhook を消しました');
+    expect(leftWebhookNotice()).toBeNull();
+    expect(window.location.search).not.toContain('gitlab_webhook');
+  });
+
+  it('利用者の権限でも消せなかったら、理由と案内を出す', async () => {
+    stubFetch({ connected: false, gitlab: { connected: false, leftWebhook: LEFT_WEBHOOK } });
+    mountSection({ gitlabCallbackError: 'webhook_not_removed' });
+    await flushPromises();
+    expect(document.body.textContent).toContain('GitLab の Webhook を消せませんでした');
+    expect(leftWebhookNotice()).not.toBeNull();
+    expect(document.body.textContent).not.toContain('GitLab の Webhook を消しました');
+  });
+
+  it('消す道の URL を取れなければ、理由を出して遷移しない', async () => {
+    const gitlab: GitlabMock = { connected: false, leftWebhook: LEFT_WEBHOOK };
+    stubFetch({ connected: false, gitlab });
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    mountSection();
+    await flushPromises();
+    gitlab.leftWebhook = null;
+    [...(leftWebhookNotice()?.querySelectorAll('button') ?? [])][0]!.click();
+    await flushPromises();
+    expect(document.body.textContent).toContain('GitLab の確認画面の URL を取得できませんでした');
+    expect(assignSpy).not.toHaveBeenCalled();
   });
 });

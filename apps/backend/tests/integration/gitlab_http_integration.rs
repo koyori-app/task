@@ -17,6 +17,7 @@ use entity::tenant_members::{self, TenantRole};
 use reqwest::StatusCode;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
+use service::gitlab::client::AccessLevel;
 use url::Url;
 use uuid::Uuid;
 
@@ -646,8 +647,21 @@ async fn reconnect_replaces_the_row_and_removes_the_old_hook() {
 
 #[tokio::test]
 async fn disconnect_succeeds_whatever_the_hook_delete_answers() {
-    for (status, removed) in [(204u16, true), (404, true), (500, false), (401, false)] {
+    // 404 は、bot がプロジェクトを Maintainer 以上で読めたときだけ消せたと同じ（Developer の bot では言えない）
+    for (status, bot_level, removed) in [
+        (204u16, None, true),
+        (404, Some(AccessLevel::MAINTAINER), true),
+        (404, Some(AccessLevel::DEVELOPER), false),
+        (404, None, false),
+        (500, None, false),
+        (401, None, false),
+    ] {
         let s = setup().await;
+        if let Some(level) = bot_level {
+            s.mock
+                .mount_bot_project(PROJECT_ID, "group/sub/app", level)
+                .await;
+        }
         let row = crate::common::insert_gitlab_integration(
             &s.app.state.db,
             s.tp.project_id,

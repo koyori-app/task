@@ -468,6 +468,87 @@ async fn a_renamed_repository_updates_the_integration() {
     assert_eq!(fx.repo_names().await, ("new-org".into(), "renamed".into()));
 }
 
+/// 改名の前のラウンドと PR の行も新しい名前へ移り、マージ可否と未解決の件数は前と同じ。
+/// 別のホストと別のプロジェクトの同名の行は巻き込まない。
+#[tokio::test]
+async fn a_rename_keeps_the_rounds_and_pull_requests_of_the_repository() {
+    use crate::forge_rename_support::{seed, view};
+    let fx = setup().await;
+    let seeded = seed(&fx.app, &fx.row, fx.tp.tenant_id, fx.task, fx.owner_id).await;
+    let before = view(&fx.app, fx.tp.project_id, fx.task).await;
+    assert_eq!((before.rounds, before.blocking), (1, 1));
+    assert_eq!(before.task_blocking, vec![1]);
+
+    fx.mock
+        .mount_bot_repo("new-org", "renamed", fx.repo_id, true)
+        .await;
+    let mut body = fx.push(&sha(1), &[(&sha(2), "chore")], 1);
+    body["repository"] = fx.repository("new-org", "renamed");
+    assert_eq!(fx.post("push", &body, Some(SECRET)).await, 200);
+    assert_eq!(fx.repo_names().await, ("new-org".into(), "renamed".into()));
+
+    assert_eq!(view(&fx.app, fx.tp.project_id, fx.task).await, before);
+    seeded
+        .assert_names(&fx.app, ("new-org", "renamed"), (OWNER, NAME))
+        .await;
+}
+
+/// 新しい名前で同じ番号のラウンドが既にあれば、旧い行はそのまま残し、改名は通す。
+#[tokio::test]
+async fn a_rename_keeps_old_rounds_that_would_collide() {
+    let fx = setup().await;
+    let round = async |owner: &str, name: &str| {
+        let pull_request_id = crate::common::review_pull_request(
+            &fx.app.state.db,
+            fx.tp.project_id,
+            "forgejo",
+            &fx.mock.url,
+            owner,
+            name,
+            5,
+        )
+        .await;
+        entity::reviews::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_id: Set(fx.tp.project_id),
+            pull_request_id: Set(pull_request_id),
+            reviewer_id: Set(fx.owner_id),
+            round: Set(1),
+            head_sha: Set("a".repeat(40)),
+            summary: Set(String::new()),
+            created_at: Set(chrono::Utc::now().into()),
+            ..Default::default()
+        }
+        .insert(&fx.app.state.db)
+        .await
+        .expect("round")
+    };
+    let old = round(OWNER, NAME).await;
+    let new = round("new-org", "renamed").await;
+    fx.mock
+        .mount_bot_repo("new-org", "renamed", fx.repo_id, true)
+        .await;
+    let mut body = fx.push(&sha(1), &[(&sha(2), "chore")], 1);
+    body["repository"] = fx.repository("new-org", "renamed");
+    assert_eq!(fx.post("push", &body, Some(SECRET)).await, 200);
+    assert_eq!(fx.repo_names().await, ("new-org".into(), "renamed".into()));
+    for (id, want) in [(old.id, (OWNER, NAME)), (new.id, ("new-org", "renamed"))] {
+        let row = entity::reviews::Entity::find_by_id(id)
+            .one(&fx.app.state.db)
+            .await
+            .expect("query")
+            .expect("round");
+        let pull_request = entity::forge_pull_requests::Entity::find_by_id(row.pull_request_id)
+            .one(&fx.app.state.db)
+            .await
+            .expect("query pull request")
+            .expect("pull request");
+        let repository =
+            crate::common::forge_repository(&fx.app.state.db, pull_request.repository_id).await;
+        assert_eq!((repository.owner.as_str(), repository.name.as_str()), want);
+    }
+}
+
 #[tokio::test]
 async fn an_unconfirmed_rename_keeps_the_integration() {
     let fx = setup().await;

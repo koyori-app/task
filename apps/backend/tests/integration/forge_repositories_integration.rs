@@ -576,7 +576,10 @@ async fn a_rename_moves_the_integration_to_a_new_row_and_keeps_the_old_one() {
     );
     let stored = pull_requests(&app, tp.project_id).await;
     assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].repository_id, connected.repository_id);
+    assert_eq!(
+        stored[0].repository_id, rows[1].0,
+        "旧い名前の PR の行は新しい名前の行へ移る"
+    );
 
     app.cleanup_user(owner.id).await;
 }

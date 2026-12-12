@@ -56,10 +56,10 @@ flowchart LR
     reviews["reviews"] -. "自然キーで対応（FK は無い）" .-> pr
 ```
 
-- Issue はタスクのホスト（GitHub / Forgejo）側の写しである（1 対 1、[GitHub App 基盤のデータ](/dev/features/tasks/github-app#データ)）。PR もタスクに結ぶので、Issue との対応はタスク経由で取れる
+- Issue はタスクのホスト（GitHub / Forgejo / GitLab）側の写しである（1 対 1、[GitHub App 基盤のデータ](/dev/features/tasks/github-app#データ)）。PR もタスクに結ぶので、Issue との対応はタスク経由で取れる
 - Issue を取り込んでいないプロジェクトでも PR / コミットのリンクは使える
 - [レビュー指摘](/dev/features/review-findings)のラウンド（`reviews`）は PR に付く。レビュー指摘、PR、タスクの順に辿れる。`reviews` は `repo_owner / repo_name / pr_number` の組を持ち、PR 行とは `(project_id, repo_owner, repo_name, pr_number)` で結ぶ
-- 連携の表は GitHub と Forgejo で共有する `forge_integrations` である。`github_issue_links` は GitHub 専用の名前のままで、ホストはリンクを作った連携行から決める。`forge_` で始まる実体の表は連携表への FK を持たない
+- 連携の表は GitHub・Forgejo・GitLab で共有する `forge_integrations` である。`github_issue_links` は GitHub 専用の名前のままで、ホストはリンクを作った連携行から決める。`forge_` で始まる実体の表は連携表への FK を持たない
 
 ### タスクへの自動リンク
 
@@ -127,7 +127,8 @@ PR タイトル・PR 本文・コミットメッセージ・ブランチ名か�
 - 連携の無いプロジェクトのラウンドにも行を作る。`host`・`host_url`・`owner`・`name` が空文字列のリポジトリの行（`forge_repositories`）に属す PR 行で、タスクとのリンクを持たず、レビューの応答にも PR 行として出さない
 - ラウンドは `reviews.pull_request_id`（NOT NULL、`ON DELETE NO ACTION`）で PR 行を指す。採番の UNIQUE は `uq_reviews_round (pull_request_id, round)` である。ラウンドの在る PR 行は、プロジェクトの削除のとき以外は消せない
 - 起票で作る行の `html_url` は空文字列で、webhook が届くと入る
-- PR の題・作者・head は PR 行だけが持つ。webhook を受けていない PR 行には、要約ジョブがホストの PR 取得 API で読んだ `title`・`author_handle`・`head_sha` を書く。`state`・`html_url`・`host_updated_at` には触れない
+- PR の題・作者・head は PR 行だけが持つ。webhook のほかに、要約ジョブもホストの PR 取得 API で読んだ `title`・`author_handle`・`head_sha` を書く。ホストから読む間に PR 行が変わっていたら（webhook が先に新しい値を書いた）書かない。`state`・`html_url`・`host_updated_at` には触れない
+- ラウンドの起票と引き継ぎは、PR 行が在れば INSERT を試さずその行を使う。在る行への INSERT は、その行を更新中の要約ジョブの確定を待ち、プロジェクト行のロックと循環するためである
 - PR の作者へ起票を知らせる判定が済んだかは `reviews.author_notified_at` に持つ。作者が webhook で先に分かっても、要約ジョブで後から分かっても、ラウンド 1 本につき 1 回だけ知らせる
 - 既存のラウンドは `m20261210150000_reviews_pull_request_fk` が PR 行へ結ぶ。ラウンドに保存していた題・作者は PR 行が空のときだけ写し（`round` が最も新しい非 NULL）、head は PR 行に head が無いか、PR 行の更新より後に確かめたものだけを写す
 - `review summary` の head 一致検査はラウンドの `head_sha` を見る。`forge_pull_requests.head_sha` は表示用の補助であり、ゲートの根拠にしない
@@ -399,7 +400,7 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 
 `repository` はタスクのプロジェクトの現在の連携先で、連携が無ければ `null` である。手動リンクの可否と対象リポジトリの表示に使う。連携の状態（`GET .../github/integration`）はセッションでしか読めないので、`read:task` の PAT でも読めるここに出す。プロジェクトの応答（`GET /v1/tenants/{tenant_id}/projects` と `GET .../projects/{id}` など `ProjectResponse` を返すエンドポイント）にも同じ形の `repository` が載り、こちらは `read:project` で読める。
 
-`issue` は取り込み元の Issue（`github_issue_links` の行。GitHub と Forgejo のどちらも入る）である。Issue から取り込んでいない、または連携を解除してリンクが消えたタスクでは `null` になる。
+`issue` は取り込み元の Issue（`github_issue_links` の行。GitHub・Forgejo・GitLab のどれも入る）である。Issue から取り込んでいない、または連携を解除してリンクが消えたタスクでは `null` になる。
 
 - `state` は同期で保存した `github_issue_links.github_state`（`open` / `closed` / `unknown`）である。タスクのステータスからは推定しない
 - `last_synced_at` は `github_issue_links.last_synced_at` である。取り込み・webhook の適用・書き戻しの成功でだけ進む。リンク行の `updated_at` は書き戻し要求（`pending_push` を立てる）でも進む版なので使わない。同期の時刻を保存する前の行では `null` である
