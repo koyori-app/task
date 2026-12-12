@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{position, rows, scratch_db, versions};
+use support::{after, position, rows, scratch_db, versions};
 
 const NEW_INDEX: &str = "CREATE UNIQUE INDEX idx_projects_personal_owner ON public.projects \
      USING btree (tenant_id, personal_owner_id) WHERE (personal_owner_id IS NOT NULL)";
@@ -195,8 +195,7 @@ async fn down_restores_the_column_and_up_runs_again() {
     Migrator::up(&db, None).await.expect("up");
 
     // 後ろに足された版ごと、対象まで戻す
-    let after = Migrator::migrations().len() as u32 - position(TARGET);
-    Migrator::down(&db, Some(after))
+    Migrator::down(&db, Some(after(TARGET)))
         .await
         .expect("down to before");
     assert!(has_is_personal(&db).await);
