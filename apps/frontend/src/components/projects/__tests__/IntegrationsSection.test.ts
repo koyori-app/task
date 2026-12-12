@@ -88,6 +88,8 @@ type GitlabMock = {
   connectError?: { status: number; message: string };
   /** DELETE /gitlab/integration が返す `webhook_removed`（省略時は true）。false なら残った Webhook を覚える */
   webhookRemoved?: boolean;
+  /** `webhookRemoved: false` の解除で、backend が消す先を記録できたか（省略時は true） */
+  leftWebhookRecorded?: boolean;
   /** 連携の状態が返す、解除のときに消せなかった Webhook */
   leftWebhook?: { host_url: string; repo_path: string; webhook_url: string } | null;
   /** POST /gitlab/import の状態コード（省略時は 202） */
@@ -297,7 +299,8 @@ function stubFetch(state: MockState) {
     }
     if (gitlab && method === 'DELETE' && pathname.endsWith('/gitlab/integration')) {
       gitlab.connected = false;
-      if (gitlab.webhookRemoved === false) gitlab.leftWebhook = LEFT_WEBHOOK;
+      if (gitlab.webhookRemoved === false && gitlab.leftWebhookRecorded !== false)
+        gitlab.leftWebhook = LEFT_WEBHOOK;
       return jsonResponse({ webhook_removed: gitlab.webhookRemoved ?? true });
     }
     return jsonResponse({ message: 'not-found' }, 404);
@@ -2216,6 +2219,31 @@ describe('GitLab の連携カード', () => {
     expect(authorize).toHaveLength(1);
     expect(new URL(authorize[0]!.url, 'http://localhost').search).toBe('');
     expect(assignSpy).toHaveBeenCalledWith(GITLAB_AUTHORIZE_URL);
+  });
+
+  it('消す先を記録できなかった解除でも、解除の応答から手で消す場所を出す', async () => {
+    const gitlab: GitlabMock = {
+      connected: true,
+      webhookRemoved: false,
+      leftWebhookRecorded: false,
+    };
+    const fetchMock = stubFetch({ connected: false, gitlab });
+    mountSection();
+    await flushPromises();
+
+    gitlabButton('連携を解除')!.click();
+    await flushPromises();
+    clickBodyButton('解除する');
+    await flushPromises();
+
+    expect(requestsTo(fetchMock, '/gitlab/integration').map((r) => r.method)).toContain('DELETE');
+    const notice = leftWebhookNotice();
+    expect(notice?.textContent).toContain(`${GITLAB_URL}/group/sub/app`);
+    expect(notice?.textContent).toContain('設定（Webhooks）');
+    expect(notice?.textContent).toContain('画面を読み直すと消えます');
+    // 記録が無いので、GitLab で確かめて消す道は出さない
+    expect(notice?.querySelector('button')).toBeNull();
+    expect(gitlabButton('連携する')).toBeTruthy();
   });
 
   it('読み直しても、残った Webhook の案内を出し続ける', async () => {

@@ -70,6 +70,11 @@ const removeWebhookPending = ref(false);
 const removeWebhookError = ref<string | null>(null);
 /** callback が Webhook を消して戻ってきた */
 const webhookRemoved = ref(false);
+/**
+ * 解除で Webhook を消せず、backend が消す先を記録できなかったとき（`left_webhook` が返らない）の、
+ * 解除した連携のプロジェクト。解除の応答だけが知らせるので、画面を読み直すと消える
+ */
+const unrecordedLeftWebhook = ref<{ host_url: string; repo_path: string } | null>(null);
 const importStarted = ref(false);
 const importError = ref<string | null>(null);
 const importCoolingDown = ref(false);
@@ -307,10 +312,17 @@ async function confirmDisconnect() {
   if (!canManage.value) return;
   disconnectError.value = null;
   try {
-    await disconnectMutation.mutateAsync({
+    // 解除すると連携の状態から消えるので、先に控える
+    const hostUrl = props.integration.host_url;
+    const repoPath = repoFullName.value;
+    const result = await disconnectMutation.mutateAsync({
       params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
     });
     webhookRemoved.value = false;
+    unrecordedLeftWebhook.value =
+      result?.webhook_removed === false && hostUrl && repoPath
+        ? { host_url: hostUrl, repo_path: repoPath }
+        : null;
     await queryClient.invalidateQueries({ queryKey: ['get', GITLAB_INTEGRATION_PATH] });
     isDisconnectOpen.value = false;
   } catch {
@@ -398,6 +410,24 @@ async function confirmDisconnect() {
     <p v-if="webhookRemoved && !leftWebhook" role="status" class="text-sm">
       GitLab の Webhook を消しました。
     </p>
+    <!-- 解除で消せず、backend に記録も無い Webhook。消す道は無いので、手で消す場所だけを出す -->
+    <div
+      v-if="unrecordedLeftWebhook && !leftWebhook"
+      role="alert"
+      class="rounded-[10px] border p-4"
+    >
+      <p class="text-sm font-medium">GitLab 側に Webhook が残っています</p>
+      <p class="mt-1 text-sm">
+        連携を解除したときに消せませんでした。GitLab の
+        <span class="font-mono"
+          >{{ unrecordedLeftWebhook.host_url }}/{{ unrecordedLeftWebhook.repo_path }}</span
+        >
+        の設定（Webhooks）で、このサービスへ送る Webhook を消してください。
+      </p>
+      <p class="mt-1 text-xs text-muted-foreground">
+        この案内は記録できなかったため、画面を読み直すと消えます。
+      </p>
+    </div>
     <!-- 解除のときに bot で消せなかった Webhook。消すか、期限（7 日）が過ぎるまで出し続ける -->
     <div v-if="leftWebhook" role="alert" class="rounded-[10px] border p-4">
       <p class="text-sm font-medium">GitLab 側に Webhook が残っています</p>
