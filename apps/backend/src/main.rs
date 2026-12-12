@@ -3,6 +3,7 @@ use backend::{AppState, server::run, utils::smtp::SmtpClient};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = backend::settings::load_settings()?;
+    backend::utils::drive::reject_legacy_quota_env().map_err(std::io::Error::other)?;
     let _guard = backend::observability::client_options(&settings)?.map(sentry::init);
     let db = sea_orm::Database::connect(&settings.database_url).await?;
 
@@ -68,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tenant_id = %t.id,
                 quota_bytes = ?t.drive_quota_bytes,
                 system_max_bytes = system_max,
-                "tenant drive quota exceeds system_max — update tenant quota or raise DRIVE_SYSTEM_MAX_QUOTA_MB"
+                "tenant drive quota exceeds system_max — update tenant quota or raise DRIVE_SYSTEM_MAX_QUOTA_BYTES"
             );
         }
     }

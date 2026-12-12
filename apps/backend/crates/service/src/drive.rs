@@ -29,13 +29,10 @@ pub struct DriveConfig {
 impl DriveConfig {
     pub fn from_env() -> Self {
         let upload_max_mb = env_u64("UPLOAD_MAX_SIZE_MB", 100);
-        let default_quota_mb = env_i64("DRIVE_DEFAULT_QUOTA_MB", 10240);
-        let system_max_mb = env_i64("DRIVE_SYSTEM_MAX_QUOTA_MB", 51200);
-
         Self {
             upload_max_bytes: upload_max_mb.saturating_mul(1024 * 1024),
-            default_quota_bytes: mb_to_bytes(default_quota_mb),
-            system_max_quota_bytes: mb_to_bytes(system_max_mb),
+            default_quota_bytes: env_i64(LEGACY_QUOTA_ENV[0].1, 10 * 1024 * 1024 * 1024),
+            system_max_quota_bytes: env_i64(LEGACY_QUOTA_ENV[1].1, 50 * 1024 * 1024 * 1024),
             collab_reauth_interval: Duration::from_secs(env_u64("DRIVE_COLLAB_REAUTH_SECS", 30)),
             revision_roll_window: Duration::from_secs(env_u64(
                 "DRIVE_REVISION_ROLL_SECS",
@@ -67,12 +64,44 @@ fn env_i64(key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
-fn mb_to_bytes(mb: i64) -> i64 {
-    if mb == 0 {
-        0
-    } else {
-        mb.saturating_mul(1024 * 1024)
-    }
+/// (古い名前, 新しい名前)。`from_env` が読む名前は右側
+const LEGACY_QUOTA_ENV: [(&str, &str); 2] = [
+    ("DRIVE_DEFAULT_QUOTA_MB", "DRIVE_DEFAULT_QUOTA_BYTES"),
+    ("DRIVE_SYSTEM_MAX_QUOTA_MB", "DRIVE_SYSTEM_MAX_QUOTA_BYTES"),
+];
+
+/// 古い名前（MB）の環境変数が残っていれば、置き換え方を書いたエラーを返す。
+/// 黙って無視すると容量が既定に戻るので、起動を止めるために使う
+pub fn reject_legacy_quota_env() -> Result<(), String> {
+    legacy_quota_env_error(|key| env::var(key).ok()).map_or(Ok(()), Err)
+}
+
+/// 空文字・空白だけの古い名前は「無い」と扱う（compose は未設定を空文字で渡す）
+fn legacy_quota_env_error(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let lines: Vec<String> = LEGACY_QUOTA_ENV
+        .iter()
+        .filter_map(|(old, new)| {
+            let value = get(old)?.trim().to_string();
+            if value.is_empty() {
+                return None;
+            }
+            Some(
+                match value
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|mb| mb.checked_mul(1024 * 1024))
+                {
+                    Some(bytes) => {
+                        format!("`{old}={value}` は廃止した。消して `{new}={bytes}` を置く")
+                    }
+                    None => {
+                        format!("`{old}={value}` は廃止した。消して `{new}` に bytes の値を置く")
+                    }
+                },
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("; "))
 }
 
 /// テナントの有効クォータ（バイト）。`None` = 無制限。
@@ -450,6 +479,78 @@ pub async fn try_acquire_public_share_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy(pairs: &[(&str, &str)]) -> Option<String> {
+        legacy_quota_env_error(|key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn legacy_quota_env_is_rejected_with_bytes() {
+        let one = legacy(&[("DRIVE_DEFAULT_QUOTA_MB", "10240")]).expect("reject");
+        assert!(
+            one.contains("DRIVE_DEFAULT_QUOTA_BYTES=10737418240"),
+            "{one}"
+        );
+        assert!(!one.contains("DRIVE_SYSTEM_MAX_QUOTA"), "{one}");
+
+        let both = legacy(&[
+            ("DRIVE_DEFAULT_QUOTA_MB", "10240"),
+            ("DRIVE_SYSTEM_MAX_QUOTA_MB", "51200"),
+        ])
+        .expect("reject");
+        assert!(
+            both.contains("DRIVE_DEFAULT_QUOTA_BYTES=10737418240"),
+            "{both}"
+        );
+        assert!(
+            both.contains("DRIVE_SYSTEM_MAX_QUOTA_BYTES=53687091200"),
+            "{both}"
+        );
+
+        assert!(
+            legacy(&[
+                ("DRIVE_DEFAULT_QUOTA_MB", "10240"),
+                ("DRIVE_DEFAULT_QUOTA_BYTES", "10737418240"),
+            ])
+            .is_some()
+        );
+
+        let zero = legacy(&[("DRIVE_SYSTEM_MAX_QUOTA_MB", "0")]).expect("reject");
+        assert!(zero.contains("DRIVE_SYSTEM_MAX_QUOTA_BYTES=0"), "{zero}");
+    }
+
+    #[test]
+    fn legacy_quota_env_without_conversion_names_the_new_key_only() {
+        for value in ["abc", "8796093022208"] {
+            let msg = legacy(&[("DRIVE_DEFAULT_QUOTA_MB", value)]).expect("reject");
+            assert!(msg.contains("DRIVE_DEFAULT_QUOTA_BYTES"), "{msg}");
+            assert!(!msg.contains("DRIVE_DEFAULT_QUOTA_BYTES="), "{msg}");
+        }
+        let edge = legacy(&[("DRIVE_DEFAULT_QUOTA_MB", "8796093022207")]).expect("reject");
+        assert!(
+            edge.contains("DRIVE_DEFAULT_QUOTA_BYTES=9223372036853727232"),
+            "{edge}"
+        );
+    }
+
+    #[test]
+    fn legacy_quota_env_absent_or_blank_passes() {
+        assert_eq!(legacy(&[("DRIVE_DEFAULT_QUOTA_BYTES", "1")]), None);
+        assert_eq!(legacy(&[]), None);
+        assert_eq!(
+            legacy(&[
+                ("DRIVE_DEFAULT_QUOTA_MB", ""),
+                ("DRIVE_SYSTEM_MAX_QUOTA_MB", "  "),
+                ("DRIVE_DEFAULT_QUOTA_BYTES", "1"),
+            ]),
+            None
+        );
+    }
 
     /// `mime_guess` 単体では誤り（`.ts` = MPEG-TS）または未定義になる拡張子が、
     /// 上書き表によってテキストとして解決されることの回帰ガード。

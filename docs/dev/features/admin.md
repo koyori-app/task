@@ -155,8 +155,8 @@ flowchart TD
 // system.settings.update
 {
   "changed_fields": ["user_registration_enabled"],
-  "before": { "user_registration_enabled": true, "drive_default_quota_mb": 10240, "drive_system_max_quota_mb": 102400 },
-  "after": { "user_registration_enabled": false, "drive_default_quota_mb": 10240, "drive_system_max_quota_mb": 102400 }
+  "before": { "user_registration_enabled": true, "drive_default_quota_bytes": 10737418240, "drive_system_max_quota_bytes": 107374182400 },
+  "after": { "user_registration_enabled": false, "drive_default_quota_bytes": 10737418240, "drive_system_max_quota_bytes": 107374182400 }
 }
 
 // user.profile.update
@@ -219,8 +219,8 @@ flowchart TD
 | 列 | 型 | 既定値 | 説明 |
 |---|---|---|---|
 | `user_registration_enabled` | BOOLEAN | `true` | 新規登録を受け付けるか。パスワードの登録と OAuth の新規作成が参照する |
-| `drive_default_quota_mb` | BIGINT | `10240` | 保存するだけで Drive からは読まない（[未実装と既知の制限](#未実装と既知の制限)の節） |
-| `drive_system_max_quota_mb` | BIGINT | `102400` | 同上 |
+| `drive_default_quota_bytes` | BIGINT | `10737418240` | 単位は bytes。保存するだけで Drive からは読まない（[未実装と既知の制限](#未実装と既知の制限)の節） |
+| `drive_system_max_quota_bytes` | BIGINT | `107374182400` | 単位は bytes。同上 |
 
 3 つの表の定義と監査ログのインデックス・権限は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
@@ -274,7 +274,7 @@ flowchart TD
 | `limit` | int | 既定 50。`1..=200` に補正する |
 | `cursor` | string | ページネーションのカーソル。`created_at` と `id` の複合で、不正なら `400` |
 
-`PATCH /v1/admin/system/settings` の項目は `user_registration_enabled`（既定 `true`）、`drive_default_quota_mb`（既定 `10240`）、`drive_system_max_quota_mb`（既定 `102400`）である。負の値と、`drive_system_max_quota_mb > 0` のときにそれを超える `drive_default_quota_mb` は `400` を返す。値が変わらなければ監査ログを記録しない。
+`PATCH /v1/admin/system/settings` の項目は `user_registration_enabled`（既定 `true`）、`drive_default_quota_bytes`（既定 `10737418240`）、`drive_system_max_quota_bytes`（既定 `107374182400`）である。容量の 2 項目の単位は bytes である。負の値と、`drive_system_max_quota_bytes > 0` のときにそれを超える `drive_default_quota_bytes` は `400` を返す。値が変わらなければ監査ログを記録しない。
 
 ## 認可
 
@@ -310,7 +310,7 @@ flowchart TD
 
 - 管理者ダッシュボード（`/admin`）、テナントの管理、監査ログの画面が無い。利用者の強制削除とシステム設定の Drive のクォータも画面から操作できない
 - 監査ログの保持期間によるアーカイブ・物理削除が無く、行は残り続ける
-- システム設定の `drive_default_quota_mb` / `drive_system_max_quota_mb` は保存されるだけである。Drive の有効クォータは環境変数 `DRIVE_DEFAULT_QUOTA_MB` / `DRIVE_SYSTEM_MAX_QUOTA_MB` だけで決まる（[Drive のクォータ](/dev/features/drive/quota#未実装と既知の制限)）
+- システム設定の `drive_default_quota_bytes` / `drive_system_max_quota_bytes` は保存されるだけである。Drive の有効クォータは環境変数 `DRIVE_DEFAULT_QUOTA_BYTES` / `DRIVE_SYSTEM_MAX_QUOTA_BYTES` だけで決まる（[Drive のクォータ](/dev/features/drive/quota#未実装と既知の制限)）
 
 ### 記録していないアクション
 
