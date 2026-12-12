@@ -43,13 +43,15 @@ pub async fn list_tenants(
     let owner_ids = service::access::tenant_owner_ids(&state.db, &ids).await?;
     let tenants = tenants
         .into_iter()
-        .map(|tenant| {
-            let owner_id = owner_ids.get(&tenant.id).copied().ok_or_else(|| {
-                AppError::Internal(anyhow::anyhow!("tenant {} has no owner row", tenant.id))
-            })?;
-            Ok(TenantResponse::from_parts(tenant, owner_id))
+        // Owner の行が欠けたテナントは飛ばす（1 件で一覧の全体を落とさない）
+        .filter_map(|tenant| {
+            let Some(owner_id) = owner_ids.get(&tenant.id).copied() else {
+                tracing::error!(tenant_id = %tenant.id, "tenant has no owner row");
+                return None;
+            };
+            Some(TenantResponse::from_parts(tenant, owner_id))
         })
-        .collect::<Result<_, AppError>>()?;
+        .collect();
     Ok(Json(AdminTenantListResponse { tenants }))
 }
 
