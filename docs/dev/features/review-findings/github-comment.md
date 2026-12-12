@@ -1,6 +1,6 @@
 ---
 title: 要約コメントと Approve
-description: レビュー指摘の要約を GitHub・Forgejo の PR にコメント 1 本で出し、マージ可になったらレビュワー本人の名義で Approve し、未解決の High / Medium があれば指摘を出した本人の名義で変更要求を出す
+description: レビュー指摘の要約を GitHub・Forgejo の PR にコメント 1 本で出し、マージ可になったらレビュワー本人の名義で Approve し、未解決の High / Medium があれば指摘を出した本人の名義で変更要求を出す（GitLab の MR には、承認も変更要求もしない note を 1 本だけ置く）
 status: implemented
 updated: 2026-12-07
 slug: dev/features/review-findings/github-comment

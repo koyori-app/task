@@ -101,6 +101,11 @@ fn repo_url(repo: &ForgeRepo) -> String {
     )
 }
 
+/// MR の画面の URL。`host_url` のサブパスと、入れ子の group を含む名前空間を保つ。
+pub fn merge_request_url(repo: &ForgeRepo, number: i32) -> String {
+    format!("{}/-/merge_requests/{number}", repo_url(repo))
+}
+
 #[derive(Deserialize)]
 struct Push {
     #[serde(rename = "ref")]
@@ -300,7 +305,7 @@ fn merge_request(repo: &ForgeRepo, repo_id: i64, body: &Value) -> Result<Vec<For
         head_sha: sha(&mr.last_commit.id)?,
         head_branch: mr.source_branch,
         head_repo,
-        html_url: format!("{}/-/merge_requests/{number}", repo_url(repo)),
+        html_url: merge_request_url(repo, number),
         updated_at,
     }])
 }

@@ -329,7 +329,7 @@ async fn task_pull_requests(
     path = "/{id}/forge/pull-requests",
     tag = "Tasks",
     summary = "PR を手動でタスクにリンク",
-    description = "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo）で決まる。連携が無ければ 409。\
+    description = "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo / GitLab）で決まる。連携が無ければ 409。\
                    ホストから PR を取れなくても `state = unknown` で作ってリンクする",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
@@ -369,6 +369,8 @@ pub async fn link_task_pull_request(
             },
             Err(e) => Err(anyhow::anyhow!("forgejo settings are required: {e}")),
         }
+    } else if repo.host == service::forge::integration::GITLAB_HOST {
+        fetch_gitlab_merge_request(&state, project_id, &repo, body.number).await
     } else {
         match state.settings.require_github_app() {
             Ok(github) => {
@@ -408,16 +410,20 @@ pub async fn link_task_pull_request(
         ),
     }
 
-    // Forgejo の PR の URL は `/pulls/{number}`
-    let pull_path = if repo.host == service::forge::integration::FORGEJO_HOST {
-        "pulls"
+    let html_url = if repo.host == service::forge::integration::GITLAB_HOST {
+        service::gitlab::webhook_events::merge_request_url(&repo, body.number)
     } else {
-        "pull"
+        // Forgejo の PR の URL は `/pulls/{number}`
+        let pull_path = if repo.host == service::forge::integration::FORGEJO_HOST {
+            "pulls"
+        } else {
+            "pull"
+        };
+        format!(
+            "{}/{}/{}/{pull_path}/{}",
+            repo.host_url, repo.repo_owner, repo.repo_name, body.number
+        )
     };
-    let html_url = format!(
-        "{}/{}/{}/{pull_path}/{}",
-        repo.host_url, repo.repo_owner, repo.repo_name, body.number
-    );
     let pull_request_id = service::forge::pull_requests::link_manually(
         &state.db,
         project_id,
@@ -434,6 +440,35 @@ pub async fn link_task_pull_request(
         .pop()
         .ok_or_else(|| anyhow::anyhow!("linked pull request {pull_request_id} is missing"))?;
     Ok((StatusCode::CREATED, Json(pull_request)))
+}
+
+/// GitLab の MR を bot で取る。API の応答は head のリポジトリの path を持たないので、
+/// 配信で控えた値があれば引き継ぐ（引き継がないと、取り直しで消える）。
+async fn fetch_gitlab_merge_request(
+    state: &AppState,
+    project_id: Uuid,
+    repo: &service::forge::events::ForgeRepo,
+    number: i32,
+) -> Result<service::forge::pull_requests::PullRequestSnapshot, anyhow::Error> {
+    let gitlab = state
+        .settings
+        .require_gitlab()
+        .map_err(|e| anyhow::anyhow!("gitlab settings are required: {e}"))?;
+    let integration = service::forge::integration::find_gitlab_for_project(&state.db, project_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("project {project_id} has no gitlab integration"))?;
+    let client = service::gitlab::client::bot_client(gitlab, &repo.host_url)?;
+    let merge_request = client
+        .merge_request(
+            &service::gitlab::client::ProjectRef::Id(integration.repo_id),
+            i64::from(number),
+        )
+        .await?;
+    let head_repo =
+        service::forge::pull_requests::stored_head_repo(&state.db, project_id, repo, number)
+            .await?;
+    service::gitlab::webhook_events::snapshot(merge_request, head_repo)
+        .ok_or_else(|| anyhow::anyhow!("gitlab merge request {number} has an unreadable shape"))
 }
 
 #[axum::debug_handler]

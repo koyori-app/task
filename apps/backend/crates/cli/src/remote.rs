@@ -1,4 +1,4 @@
-//! git の `origin` と、プロジェクトの連携先（GitHub・Forgejo）の照合。
+//! git の `origin` と、プロジェクトの連携先（GitHub・Forgejo・GitLab）の照合。
 //!
 //! `task init` が候補を出すのにだけ使う。解釈できない形は「一致なし」で、エラーにしない。
 //! owner / name だけで比べると、別のホストの同名のリポジトリを連携と取り違えるので、
@@ -9,17 +9,27 @@ use std::path::Path;
 use payload::forge::TaskForgeRepository;
 use reqwest::Url;
 
+/// `origin` の URL の形。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteForm {
+    /// `https://host[:port]/path`
+    Https,
+    /// `git@host:path`
+    Scp,
+    /// `ssh://[user@]host[:port]/path`（GitLab の連携とだけ照合する）
+    Ssh,
+}
+
 /// `origin` の URL を、ホストとパスに分けたもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitRemote {
     /// 小文字にしたホスト名
     pub host: String,
-    /// HTTPS の既定（443）でないポート。SCP 形式は `None`
+    /// HTTPS の既定（443）でないポート。SSH の形（SCP・`ssh://`）は `None`（SSH のポートは比べない）
     pub port: Option<u16>,
     /// 先頭の `/` と、末尾の `/` 1 つ・`.git` 1 つを落としたパス（`git/o/n` のように丸ごと）
     pub path: String,
-    /// `git@host:path` の形か
-    pub scp: bool,
+    pub form: RemoteForm,
 }
 
 fn is_name(value: &str) -> bool {
@@ -49,7 +59,8 @@ fn repo_path(path: &str) -> Option<String> {
     (segments.len() >= 2 && segments.iter().all(|s| is_name(s))).then(|| path.to_string())
 }
 
-/// `https://{host[:port]}/{path}(.git)` と `git@{host}:{path}(.git)` だけを読む。
+/// `https://{host[:port]}/{path}(.git)`・`git@{host}:{path}(.git)`・
+/// `ssh://[user@]{host}[:port]/{path}(.git)` だけを読む。
 pub fn parse_git_remote(url: &str) -> Option<GitRemote> {
     if let Some((host, path)) = url
         .strip_prefix("git@")
@@ -62,30 +73,47 @@ pub fn parse_git_remote(url: &str) -> Option<GitRemote> {
             host: host.to_ascii_lowercase(),
             port: None,
             path: repo_path(path)?,
-            scp: true,
+            form: RemoteForm::Scp,
         });
     }
     // ホストは文字列の前方一致ではなく、URL として解釈して比べる
     // （`https://github.com@evil.example/o/n` の host は `evil.example`）
     let parsed = Url::parse(url).ok()?;
-    if parsed.scheme() != "https" || parsed.query().is_some() || parsed.fragment().is_some() {
+    let form = match parsed.scheme() {
+        "https" => RemoteForm::Https,
+        "ssh" => RemoteForm::Ssh,
+        _ => return None,
+    };
+    if parsed.query().is_some() || parsed.fragment().is_some() {
         return None;
     }
     Some(GitRemote {
         host: parsed.host_str()?.to_ascii_lowercase(),
-        port: parsed.port(),
+        port: match form {
+            RemoteForm::Https => parsed.port(),
+            _ => None,
+        },
         path: repo_path(parsed.path().strip_prefix('/')?)?,
-        scp: false,
+        form,
     })
 }
 
 /// プロジェクトの連携先が、その remote のリポジトリか。owner / name は大文字小文字を区別しない。
 ///
 /// HTTPS はホスト・ポートが `host_url` と同じで、パスが `host_url` のパスの下のちょうど
-/// `owner/name` のときだけ一致する。SCP 形式はホストが同じで、パスがちょうど `owner/name`
-/// のとき一致する（SSH のパスに Web のサブパスは付かない）。
+/// `owner/name` のときだけ一致する。サブパスは `/` の境で剥ぐ（`/gitlab` は `/gitlab2` に
+/// 当たらない）。SSH の形（SCP と `ssh://`）はホストが同じで、パスがちょうど `owner/name`
+/// のとき一致する（SSH のパスに Web のサブパスは付かず、SSH のポートは比べない）。
+/// `ssh://` の形は GitLab の連携とだけ比べる（GitHub と Forgejo の照合は変えない）。
+///
+/// GitLab の `owner` は入れ子の group を含む名前空間の全体（`group/sub`）なので、パスは
+/// 最後の `/` で分けて比べる。
 pub fn matches(remote: &GitRemote, candidate: &TaskForgeRepository) -> bool {
-    if !matches!(candidate.host.as_str(), "github" | "forgejo") {
+    let gitlab = candidate.host == "gitlab";
+    if !(gitlab || matches!(candidate.host.as_str(), "github" | "forgejo")) {
+        return false;
+    }
+    if remote.form == RemoteForm::Ssh && !gitlab {
         return false;
     }
     let Ok(host_url) = Url::parse(&candidate.host_url) else {
@@ -97,7 +125,7 @@ pub fn matches(remote: &GitRemote, candidate: &TaskForgeRepository) -> bool {
     {
         return false;
     }
-    let rest = if remote.scp {
+    let rest = if remote.form != RemoteForm::Https {
         remote.path.as_str()
     } else {
         if host_url.scheme() != "https" || host_url.port() != remote.port {
@@ -152,7 +180,7 @@ mod tests {
             host: host.into(),
             port,
             path: path.into(),
-            scp: false,
+            form: RemoteForm::Https,
         }
     }
 
@@ -161,7 +189,16 @@ mod tests {
             host: host.into(),
             port: None,
             path: path.into(),
-            scp: true,
+            form: RemoteForm::Scp,
+        }
+    }
+
+    fn ssh(host: &str, path: &str) -> GitRemote {
+        GitRemote {
+            host: host.into(),
+            port: None,
+            path: path.into(),
+            form: RemoteForm::Ssh,
         }
     }
 
@@ -210,8 +247,10 @@ mod tests {
     fn refuses_other_shapes() {
         for url in [
             "http://github.com/o/n",
-            "ssh://git@github.com/o/n",
             "git://github.com/o/n",
+            "ssh://git@github.com/o",
+            "ssh://git@github.com/o/n?x=1",
+            "ssh://git@github.com/../n",
             "https://github.com/o",
             "https://github.com/o/n?x=1",
             "https://github.com/o/n#x",
@@ -266,9 +305,10 @@ mod tests {
         ] {
             assert!(!matches_url(url, &github), "{url}");
         }
+        // 知らないホストの連携には一致しない
         assert!(!matches_url(
             "https://github.com/koyori-app/task",
-            &linked("gitlab", "https://github.com", "koyori-app", "task")
+            &linked("bitbucket", "https://github.com", "koyori-app", "task")
         ));
         assert!(!matches_url(
             "https://github.com/koyori-app/task",
@@ -308,6 +348,130 @@ mod tests {
         assert!(matches_url(
             "https://example.org/o/n.git",
             &linked("forgejo", "https://example.org", "o", "n")
+        ));
+    }
+
+    #[test]
+    fn reads_the_ssh_url_form() {
+        for url in [
+            "ssh://git@gitlab.example.com/group/sub/app.git",
+            "ssh://git@gitlab.example.com:2222/group/sub/app.git",
+            "ssh://gitlab.example.com/group/sub/app",
+            "ssh://git@GitLab.Example.com/group/sub/app/",
+        ] {
+            assert_eq!(
+                parse_git_remote(url),
+                Some(ssh("gitlab.example.com", "group/sub/app")),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_urls_match_only_gitlab() {
+        // GitHub と Forgejo の照合は変えない（`ssh://` は前から一致しない）
+        for candidate in [
+            linked("github", "https://github.com", "koyori-app", "task"),
+            linked("forgejo", "https://github.com", "koyori-app", "task"),
+        ] {
+            assert!(
+                !matches_url("ssh://git@github.com/koyori-app/task.git", &candidate),
+                "{}",
+                candidate.host
+            );
+        }
+        assert!(matches_url(
+            "ssh://git@github.com/koyori-app/task.git",
+            &linked("gitlab", "https://github.com", "koyori-app", "task")
+        ));
+    }
+
+    #[test]
+    fn matches_gitlab_nested_groups_subpaths_and_ssh_forms() {
+        let root = linked("gitlab", "https://gitlab.example.com", "Group/Sub", "App");
+        for url in [
+            "https://gitlab.example.com/group/sub/app.git",
+            "https://gitlab.example.com/GROUP/SUB/APP",
+            "git@gitlab.example.com:group/sub/app.git",
+            "ssh://git@gitlab.example.com/group/sub/app.git",
+            // SSH のポートは比べない
+            "ssh://git@gitlab.example.com:2222/group/sub/app.git",
+        ] {
+            assert!(matches_url(url, &root), "{url}");
+        }
+        for url in [
+            // 別のホスト
+            "https://gitlab.example.org/group/sub/app.git",
+            "git@gitlab.example.org:group/sub/app.git",
+            "ssh://git@gitlab.example.org/group/sub/app.git",
+            // HTTPS のポートは比べる
+            "https://gitlab.example.com:8443/group/sub/app.git",
+            // 二段しか無い（入れ子の連携の名前空間の一部）
+            "https://gitlab.example.com/group/app.git",
+            "https://gitlab.example.com/sub/app.git",
+            "git@gitlab.example.com:group/app.git",
+            "ssh://git@gitlab.example.com/sub/app.git",
+            // 段が多い・名前が違う
+            "https://gitlab.example.com/x/group/sub/app.git",
+            "https://gitlab.example.com/group/sub/app/extra",
+            "https://gitlab.example.com/group/sub/other.git",
+        ] {
+            assert!(!matches_url(url, &root), "{url}");
+        }
+        // 二段の連携は、入れ子の remote に当たらない
+        assert!(!matches_url(
+            "https://gitlab.example.com/group/sub/app.git",
+            &linked("gitlab", "https://gitlab.example.com", "sub", "app")
+        ));
+
+        // サブパス配置。剥ぐのは `/` の境だけ
+        let sub = linked("gitlab", "https://example.org/gitlab", "group/sub", "app");
+        assert!(matches_url(
+            "https://example.org/gitlab/group/sub/app.git",
+            &sub
+        ));
+        // Web のサブパスは大小を区別する（Forgejo と同じ）。比べで大小を見ないのは owner / name だけ
+        assert!(!matches_url(
+            "https://example.org/GitLab/group/sub/app.git",
+            &sub
+        ));
+        for url in [
+            "https://example.org/group/sub/app.git",
+            "https://example.org/gitlab2/group/sub/app.git",
+            "https://example.org/gitlabgroup/sub/app.git",
+            "https://example.org/other/gitlab/group/sub/app.git",
+        ] {
+            assert!(!matches_url(url, &sub), "{url}");
+        }
+        // SSH の形のパスに Web のサブパスは付かない
+        assert!(matches_url("git@example.org:group/sub/app.git", &sub));
+        assert!(matches_url("ssh://git@example.org/group/sub/app.git", &sub));
+        assert!(!matches_url(
+            "git@example.org:gitlab/group/sub/app.git",
+            &sub
+        ));
+        assert!(!matches_url(
+            "ssh://git@example.org/gitlab/group/sub/app.git",
+            &sub
+        ));
+        // ルート配置の連携には、サブパスの下の URL は一致しない
+        assert!(!matches_url(
+            "https://example.org/gitlab/group/sub/app.git",
+            &linked("gitlab", "https://example.org", "group/sub", "app")
+        ));
+        // サブパスが二段の配置
+        let deep = linked("gitlab", "https://example.org/tools/gitlab", "group", "app");
+        assert!(matches_url(
+            "https://example.org/tools/gitlab/group/app.git",
+            &deep
+        ));
+        assert!(!matches_url(
+            "https://example.org/tools/group/app.git",
+            &deep
+        ));
+        assert!(!matches_url(
+            "https://example.org/gitlab/group/app.git",
+            &deep
         ));
     }
 

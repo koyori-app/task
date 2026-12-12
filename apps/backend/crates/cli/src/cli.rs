@@ -529,7 +529,7 @@ pub enum TaskPrCommand {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Link a pull request of the project's GitHub repository to a task
+    /// Link a pull request (or GitLab merge request) of the project's repository to a task
     Link {
         /// Task ref (KEY-N or UUID)
         task_ref: String,
@@ -765,7 +765,7 @@ pub enum ReviewCommand {
         /// Repository of the source PR (default: the current integration; "" for rounds recorded before it)
         #[arg(long = "from-repo", value_name = "owner/name")]
         from_repo: Option<String>,
-        /// Host of the source repository (github, forgejo). Needs --from-repo (default: the current integration, or the only host with rounds for it)
+        /// Host of the source repository (github, forgejo, gitlab). Needs --from-repo (default: the current integration, or the only host with rounds for it)
         #[arg(long = "from-host", requires = "from_repo")]
         from_host: Option<String>,
         /// URL of the source host (e.g. https://github.com). Needs --from-repo
@@ -803,7 +803,7 @@ pub enum ReviewCommand {
         /// Repository to read (default: the current integration; "" for rounds recorded before it)
         #[arg(long, value_name = "owner/name")]
         repo: Option<String>,
-        /// Host of the repository (github, forgejo). Needs --repo (default: the current integration, or the only host with rounds for it)
+        /// Host of the repository (github, forgejo, gitlab). Needs --repo (default: the current integration, or the only host with rounds for it)
         #[arg(long, requires = "repo")]
         host: Option<String>,
         /// URL of the host (e.g. https://github.com). Needs --repo
@@ -827,7 +827,7 @@ pub enum ReviewCommand {
         /// Repository to read (default: the current integration; "" for rounds recorded before it)
         #[arg(long, value_name = "owner/name")]
         repo: Option<String>,
-        /// Host of the repository (github, forgejo). Needs --repo (default: the current integration, or the only host with rounds for it)
+        /// Host of the repository (github, forgejo, gitlab). Needs --repo (default: the current integration, or the only host with rounds for it)
         #[arg(long, requires = "repo")]
         host: Option<String>,
         /// URL of the host (e.g. https://github.com). Needs --repo
@@ -889,7 +889,7 @@ pub enum ReviewCommand {
         /// Repository to read (default: the current integration; "" for rounds recorded before it)
         #[arg(long, value_name = "owner/name")]
         repo: Option<String>,
-        /// Host of the repository (github, forgejo). Needs --repo (default: the current integration, or the only host with rounds for it)
+        /// Host of the repository (github, forgejo, gitlab). Needs --repo (default: the current integration, or the only host with rounds for it)
         #[arg(long, requires = "repo")]
         host: Option<String>,
         /// URL of the host (e.g. https://github.com). Needs --repo
@@ -901,7 +901,7 @@ pub enum ReviewCommand {
         /// Do not compare the reviewed HEAD with the working tree
         #[arg(long = "no-head-check")]
         no_head_check: bool,
-        /// Accept a summary from a project without a GitHub integration
+        /// Accept a summary from a project without a GitHub, Forgejo or GitLab integration
         #[arg(long)]
         allow_unlinked: bool,
     },

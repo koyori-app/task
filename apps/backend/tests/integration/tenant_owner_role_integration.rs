@@ -384,3 +384,46 @@ async fn deleting_the_owners_account_keeps_the_owner_row() {
     let tenant: Value = res.json().await.unwrap();
     assert_eq!(tenant["owner_id"], owner.id.to_string());
 }
+
+/// `Owner` の行が欠けたテナント（`users` の行を DB から直に消すと CASCADE で起きる）が 1 つあっても、
+/// 一覧は 500 にならず、ほかのテナントは載る
+#[tokio::test]
+async fn a_tenant_without_an_owner_row_does_not_break_the_lists() {
+    let mut f = fixture().await;
+    let (admin, tenant_id) = (f.admin.clone(), f.tenant_id);
+    // 対照のテナント: admin は別のテナントのオーナーでもある
+    let other = f.app.insert_tenant_project(admin.id).await;
+    tenant_members::Entity::delete_many()
+        .filter(tenant_members::Column::TenantId.eq(tenant_id))
+        .filter(tenant_members::Column::Role.eq(TenantRole::Owner))
+        .exec(&f.app.state.db)
+        .await
+        .expect("delete owner row");
+
+    f.login(&admin).await;
+    let res = f.app.get_with_session("/v1/tenants").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let items: Vec<Value> = res.json().await.unwrap();
+    let owner_of = |id: Uuid| {
+        items
+            .iter()
+            .find(|item| item["id"] == id.to_string())
+            .map(|item| item["owner_id"].clone())
+    };
+    assert_eq!(owner_of(tenant_id), Some(Value::Null));
+    assert_eq!(owner_of(other.tenant_id), Some(json!(admin.id.to_string())));
+
+    let sysadmin = f.app.insert_user(true, false).await;
+    f.login(&sysadmin).await;
+    let res = f.app.get_with_session("/v1/admin/tenants").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = res.json().await.unwrap();
+    let ids: Vec<&Value> = body["tenants"]
+        .as_array()
+        .expect("tenants")
+        .iter()
+        .map(|tenant| &tenant["id"])
+        .collect();
+    assert!(ids.contains(&&json!(other.tenant_id.to_string())));
+    assert!(!ids.contains(&&json!(tenant_id.to_string())));
+}

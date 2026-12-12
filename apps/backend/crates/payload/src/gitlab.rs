@@ -44,6 +44,20 @@ pub struct GitlabIntegrationResponse {
     pub can_manage: bool,
     /// 連携に使える（運用者が許した）インスタンスの URL
     pub instances: Vec<String>,
+    /// 解除のときに消せなかった、GitLab 側に残っている Webhook。連携を変えられる人にだけ返す
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_webhook: Option<GitlabLeftWebhook>,
+}
+
+/// 解除のときに消せなかった Webhook。GitLab のどこでどれを消せばよいかを示す
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct GitlabLeftWebhook {
+    /// インスタンスの URL
+    pub host_url: String,
+    /// Webhook が残っているプロジェクト（名前空間の全体と名前。解除したときの表記）
+    pub repo_path: String,
+    /// 残っている Webhook の宛先。GitLab のプロジェクトの Webhook の一覧で、この URL のものを消す
+    pub webhook_url: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

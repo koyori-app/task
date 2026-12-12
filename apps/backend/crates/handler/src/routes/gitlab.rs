@@ -14,6 +14,9 @@ pub fn tenant_gitlab_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(crate::handlers::gitlab::list_gitlab_projects))
         .routes(routes!(crate::handlers::gitlab::connect_gitlab_project))
         .routes(routes!(crate::handlers::gitlab::import_gitlab_issues))
+        .routes(routes!(
+            crate::handlers::gitlab::start_gitlab_left_webhook_removal
+        ))
 }
 
 pub fn public_gitlab_routes() -> OpenApiRouter<AppState> {

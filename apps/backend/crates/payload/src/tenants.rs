@@ -136,7 +136,7 @@ pub struct TenantListItemResponse {
 impl TenantListItemResponse {
     pub fn from_parts(
         model: tenants::Model,
-        owner_id: Uuid,
+        owner_id: Option<Uuid>,
         membership: TenantMembershipKind,
         member_role: Option<TenantRole>,
     ) -> Self {
@@ -154,7 +154,7 @@ impl TenantListItemResponse {
             description: model.description,
             icon_url: model.icon_url,
             icon_emoji: model.icon_emoji,
-            owner_id: (!is_guest).then_some(owner_id),
+            owner_id: owner_id.filter(|_| !is_guest),
             drive_quota_bytes: if is_guest {
                 None
             } else {

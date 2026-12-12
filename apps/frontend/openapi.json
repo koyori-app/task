@@ -17292,7 +17292,7 @@
       "delete": {
         "tags": ["GitLab"],
         "summary": "GitLab 連携解除",
-        "description": "連携行を先に消して必ず成功させる。GitLab の Webhook の削除はその後に bot で試みるだけで、失敗しても 200 を返す（`webhook_removed = false` なら GitLab のプロジェクトの設定から手で消す）",
+        "description": "連携行を先に消して必ず成功させる。GitLab の Webhook の削除はその後に bot で試みるだけで、失敗しても 200 を返す。`webhook_removed = false` なら、残った Webhook を連携の状態の `left_webhook` に載せる（解除できる人が GitLab の認可で消すか、GitLab のプロジェクトの設定から手で消す）",
         "operationId": "delete_gitlab_integration",
         "parameters": [
           {
@@ -17321,6 +17321,130 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GitlabDisconnectResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenant_id}/projects/{project_id}/gitlab/left-webhook/authorize": {
+      "get": {
+        "tags": ["GitLab"],
+        "summary": "解除のときに消せなかった GitLab の Webhook を、利用者の認可で消す（認可 URL の取得）",
+        "description": "解除のときに bot で消せなかった Webhook を、解除できる人の GitLab の認可（OAuth）で消す。消す Webhook は backend の控え（`left_webhook`）だけから決め、要求からは受けない。callback が消した結果を `gitlab_webhook=removed` か `gitlab_error=webhook_not_removed` で設定画面へ返す",
+        "operationId": "start_gitlab_left_webhook_removal",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "プロジェクトID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "GitLab の認可 URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GitlabAuthorizeUrlResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "控えのインスタンスが許可の一覧から外れた（oauth-instance-not-allowed）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -19867,7 +19991,7 @@
           {
             "name": "host",
             "in": "query",
-            "description": "見るホスト（`github` / `forgejo`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
+            "description": "見るホスト（`github` / `forgejo` / `gitlab`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
             "required": false,
             "schema": {
               "type": "string"
@@ -20411,7 +20535,7 @@
           {
             "name": "host",
             "in": "query",
-            "description": "見るホスト（`github` / `forgejo`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
+            "description": "見るホスト（`github` / `forgejo` / `gitlab`）。`repo` と一緒に使う。省略すると現在の連携先、\n無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）",
             "required": false,
             "schema": {
               "type": "string"
@@ -27815,7 +27939,7 @@
       "post": {
         "tags": ["Tasks"],
         "summary": "PR を手動でタスクにリンク",
-        "description": "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo）で決まる。連携が無ければ 409。ホストから PR を取れなくても `state = unknown` で作ってリンクする",
+        "description": "リポジトリはプロジェクトの現在の連携先（GitHub / Forgejo / GitLab）で決まる。連携が無ければ 409。ホストから PR を取れなくても `state = unknown` で作ってリンクする",
         "operationId": "link_task_pull_request",
         "parameters": [
           {
@@ -33979,7 +34103,7 @@
         "properties": {
           "from_host": {
             "type": ["string", "null"],
-            "description": "引き継ぎ元のホスト（`github` / `forgejo`）。`from_repo` と一緒に使う。\n省略すると現在の連携先、無ければ過去のラウンドから 1 つに決まるホスト"
+            "description": "引き継ぎ元のホスト（`github` / `forgejo` / `gitlab`）。`from_repo` と一緒に使う。\n省略すると現在の連携先、無ければ過去のラウンドから 1 つに決まるホスト"
           },
           "from_host_url": {
             "type": ["string", "null"],
@@ -36036,12 +36160,42 @@
             },
             "description": "連携に使える（運用者が許した）インスタンスの URL"
           },
+          "left_webhook": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GitlabLeftWebhook",
+                "description": "解除のときに消せなかった、GitLab 側に残っている Webhook。連携を変えられる人にだけ返す"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "repo_name": {
             "type": ["string", "null"]
           },
           "repo_owner": {
             "type": ["string", "null"],
             "description": "名前空間の全体（`group/subgroup`）。GitLab の API が返す `path_with_namespace` の表記"
+          }
+        }
+      },
+      "GitlabLeftWebhook": {
+        "type": "object",
+        "description": "解除のときに消せなかった Webhook。GitLab のどこでどれを消せばよいかを示す",
+        "required": ["host_url", "repo_path", "webhook_url"],
+        "properties": {
+          "host_url": {
+            "type": "string",
+            "description": "インスタンスの URL"
+          },
+          "repo_path": {
+            "type": "string",
+            "description": "Webhook が残っているプロジェクト（名前空間の全体と名前。解除したときの表記）"
+          },
+          "webhook_url": {
+            "type": "string",
+            "description": "残っている Webhook の宛先。GitLab のプロジェクトの Webhook の一覧で、この URL のものを消す"
           }
         }
       },

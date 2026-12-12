@@ -1765,6 +1765,21 @@ pub async fn ensure_pull_request_row<C: ConnectionTrait>(
 ) -> Result<Uuid, sea_orm::DbErr> {
     let repository_id =
         crate::forge::repository::ensure(db, project_id, &repo.forge_repo()).await?;
+    let find = || {
+        forge_pull_requests::Entity::find()
+            .select_only()
+            .column(forge_pull_requests::Column::Id)
+            .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
+            .filter(forge_pull_requests::Column::Number.eq(pr_number))
+            .into_tuple::<Uuid>()
+            .one(db)
+    };
+    // 在る行には INSERT を試さない。`ON CONFLICT DO NOTHING` は、その行を更新中のトランザクション
+    // （要約ジョブ。PR 行 → プロジェクト行の順にロックする）の確定を待つので、プロジェクト行を
+    // 掴んだ起票・引き継ぎと循環する
+    if let Some(id) = find().await? {
+        return Ok(id);
+    }
     let inserted = db
         .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
@@ -1785,19 +1800,11 @@ pub async fn ensure_pull_request_row<C: ConnectionTrait>(
     if let Some(row) = inserted {
         return row.try_get("", "id");
     }
-    forge_pull_requests::Entity::find()
-        .select_only()
-        .column(forge_pull_requests::Column::Id)
-        .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
-        .filter(forge_pull_requests::Column::Number.eq(pr_number))
-        .into_tuple()
-        .one(db)
-        .await?
-        .ok_or_else(|| {
-            sea_orm::DbErr::Custom(format!(
-                "forge_pull_requests の行を作れなかった（project_id = {project_id}、#{pr_number}）"
-            ))
-        })
+    find().await?.ok_or_else(|| {
+        sea_orm::DbErr::Custom(format!(
+            "forge_pull_requests の行を作れなかった（project_id = {project_id}、#{pr_number}）"
+        ))
+    })
 }
 
 /// タスクに結ばれた PR 行ごとの、マージを塞いでいる指摘の件数（[`blocking_count`] と同じ集計）。
@@ -2087,9 +2094,13 @@ pub fn render_summary_comment(
 ///
 /// 書くのは `title`・`author_handle`・`head_sha`・`updated_at` だけ（`state`・`html_url`・
 /// `host_updated_at`・リンクは webhook のもの）。作者と head は、取れなかったら今の値を残す。
+///
+/// `seen_updated_at` はホストから読む前の PR 行の `updated_at`。その後に行が変わっていたら
+/// （読んでいる間に webhook が新しい題・head を書いた）何も書かない。
 pub async fn record_pull_request_meta<C: ConnectionTrait>(
     db: &C,
     pull_request_id: Uuid,
+    seen_updated_at: chrono::DateTime<chrono::FixedOffset>,
     title: &str,
     author: Option<&str>,
     head_sha: Option<&str>,
@@ -2102,12 +2113,13 @@ pub async fn record_pull_request_meta<C: ConnectionTrait>(
                 author_handle = COALESCE(NULLIF($3, ''), author_handle),
                 head_sha = COALESCE($4, head_sha),
                 updated_at = CASE WHEN $4 IS NULL THEN updated_at ELSE now() END
-          WHERE id = $1",
+          WHERE id = $1 AND updated_at = $5",
         [
             pull_request_id.into(),
             title.into(),
             author.map(str::to_owned).into(),
             head_sha.map(str::to_owned).into(),
+            seen_updated_at.into(),
         ],
     ))
     .await?;
