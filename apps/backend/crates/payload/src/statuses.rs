@@ -7,6 +7,8 @@ use validator::Validate;
 use entity::project_statuses::{self, StatusCategory};
 use entity::projects;
 
+use crate::or_unknown::OrUnknown;
+
 #[derive(Debug, Clone, serde::Serialize, ToSchema, serde::Deserialize)]
 pub struct ProjectStatusResponse {
     #[schema(value_type = String, format = "uuid")]
@@ -16,7 +18,10 @@ pub struct ProjectStatusResponse {
     pub name: String,
     pub color: String,
     pub position: i16,
-    pub category: StatusCategory,
+    // 旧い版のサーバーは返さない。新しい CLI が旧いサーバーの一覧を読めるよう、欠けたら todo で受ける
+    #[serde(default = "default_category")]
+    #[schema(inline, required = true)]
+    pub category: OrUnknown<StatusCategory>,
     /// 導出値。プロジェクトの既定のステータスがこの行を指すか
     pub is_default: bool,
     /// 導出値。`category` が `done` か
@@ -25,6 +30,10 @@ pub struct ProjectStatusResponse {
     pub is_default_done: bool,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: DateTime<Utc>,
+}
+
+fn default_category() -> OrUnknown<StatusCategory> {
+    StatusCategory::default().into()
 }
 
 impl ProjectStatusResponse {
@@ -39,7 +48,7 @@ impl ProjectStatusResponse {
             name: model.name,
             color: model.color,
             position: model.position,
-            category: model.category,
+            category: model.category.into(),
             created_at: model.created_at.with_timezone(&Utc),
         }
     }
@@ -114,6 +123,29 @@ mod tests {
             created_at: Utc::now().into(),
             category,
         }
+    }
+
+    #[test]
+    fn response_from_an_older_server_without_category_still_parses() {
+        let old: ProjectStatusResponse = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "project_id": Uuid::nil(), "name": "Done", "color": "#000000",
+            "position": 0, "is_default": false, "is_done_state": true, "is_default_done": true,
+            "is_review_state": false, "is_in_progress_state": false,
+            "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        assert!(old.is_done_state && old.is_default_done);
+    }
+
+    #[test]
+    fn response_with_a_category_this_version_does_not_know_still_parses() {
+        let newer: ProjectStatusResponse = serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "project_id": Uuid::nil(), "name": "Blocked", "color": "#000000",
+            "position": 0, "category": "blocked", "is_default": false, "is_done_state": false,
+            "is_default_done": false, "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(newer.category, OrUnknown::Unknown("blocked".into()));
     }
 
     #[test]

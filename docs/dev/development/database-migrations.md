@@ -202,6 +202,6 @@ TASK-703 の `m20261210170000_status_category` は、`project_statuses` の `is_
 - 5 列の値が矛盾した行（完了かつレビュー待ちなど）は `done`、`review`、`in_progress` の順で先に当たった 1 つに寄せる。完了かどうかは変わらない
 - 既定のステータスは `is_default` の行を指す。2 行以上あれば並び順が最初の行、無ければ NULL になる
 - 既定の完了は、旧い版が選んでいた行（`is_default_done` の完了、無ければ並び順が最初の完了）を指す。完了でない行の `is_default_done` は捨てる
-- PR からの自動移動の移動先は変わらない。旧い版も、`is_in_progress_state`・`is_review_state` が真の行のうち並び順が最初のものへ移していた
+- PR からの自動移動の移動先は、矛盾した行を除いて変わらない。旧い版も、`is_in_progress_state`・`is_review_state` が真の行のうち並び順が最初のものへ移していた。両方が真の行は `review` になり、作業中の移動先ではなくなる。旧い版の API はこの組を 400 で止めていたので、DB を直に書いた行だけが当たる。上げる前に `SELECT count(*) FROM project_statuses WHERE is_in_progress_state AND is_review_state` が 0 であることを確かめ、0 でなければその行のどちらかを偽にしてから上げる
 - 上げる間は backend を止める。旧い版の backend は、新しいスキーマではステータスを読むエンドポイントが「列が無い」で失敗する
 - 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 5 列を戻す。`is_in_progress_state` と `is_review_state` は、区分ごとに並び順が最初の 1 行だけを真にする。同じ区分の 2 行目以降は、どちらも偽のステータスへ戻る。戻した列は表の末尾に付く
