@@ -275,7 +275,10 @@ UPDATE forge_pull_requests SET state = 'unknown'
 TASK-705 の `m20261210190000_drop_projects_is_personal` は、`projects.is_personal` を消し、個人プロジェクトかどうかを `personal_owner_id` の有無だけで決める。`idx_projects_personal_owner` は同じトランザクションの中で `WHERE personal_owner_id IS NOT NULL` の条件に作り直すので、一意を守らない時間はできない。API の応答の形は変わらない（`is_personal` は持ち主の有無から求めて返す）。
 
 - `is_personal` と `personal_owner_id` が食い違う行があると、`up` は何も変えずにエラーで止まる。エラーは食い違うプロジェクトの id を出す。アプリはこの行を作らないので、在るのは DB を直に書いた行だけである
-- 共有プロジェクトとして残すなら `UPDATE projects SET personal_owner_id = NULL WHERE id = '…';` を流す。個人プロジェクトなら持ち主を `personal_owner_id` に入れるか、そのプロジェクトを削除する。直してから `up` を流し直す
+- 検査は 2 つの列が揃っているかを見るので、残し方に合わせて両方の列を直す。直してから `up` を流し直す
+  - 共有プロジェクトとして残すなら `UPDATE projects SET is_personal = false, personal_owner_id = NULL WHERE id = '…';` を流す。共有にすると、継承の既定（真）でテナントの全員が入れるようになる
+  - 個人プロジェクトとして残すなら `UPDATE projects SET is_personal = true, personal_owner_id = '<持ち主の id>' WHERE id = '…';` を流す
+  - 要らない行なら、そのプロジェクトを削除する
 - 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は列を戻し、持ち主のある行を真にして、旧い条件のインデックスを作り直す。戻した列は表の末尾に付く
 
 上げる前に、次の SQL で食い違う行を確かめられる。0 行ならそのまま上げられる。
