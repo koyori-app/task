@@ -21,6 +21,7 @@ import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
 import { invalidateTaskLists, selfCovers, type MutationScope } from '@/lib/task-list-invalidation';
 import { trackMutation } from '@/lib/task-mutation-ids';
+import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
 export { GET_TASK_PATH } from '@/lib/task-query';
 import { GET_TASK_PATH, fetchTask } from '@/lib/task-query';
@@ -102,6 +103,16 @@ export interface UseTaskDetailParams {
    * KFM を描画しないための取り直し導線。
    */
   onAfterFieldSaved?: (field: MutatingField) => void;
+  /**
+   * SSR が表示用 ID から解いた UUID（フルページ詳細の `+data.ts`）。渡すと、テナント一覧・
+   * プロジェクト一覧からの解き直しを待たずにタスクの取得を始める。表示用 ID が今の
+   * `tenantDisplayId`・`projectKey` と同じときだけ使う。一覧が解けたら一覧の方を使う。
+   */
+  resolvedIds?: MaybeRefOrGetter<
+    | { tenantDisplayId: string; projectKey: string; tenantId: string; projectId: string }
+    | null
+    | undefined
+  >;
 }
 
 /**
@@ -117,19 +128,33 @@ export function useTaskDetail(params: UseTaskDetailParams) {
 
   const queryClient = useQueryClient();
 
+  const seededIds = computed(() => {
+    const ids = toValue(params.resolvedIds);
+    return ids &&
+      ids.tenantDisplayId === tenantDisplayId.value &&
+      ids.projectKey === projectKey.value
+      ? ids
+      : null;
+  });
   const {
-    tenantId,
+    tenantId: listedTenantId,
     resolvedTenant,
     isTenantNotFound,
     isResolving: isTenantResolving,
     isError: isTenantResolveError,
   } = useResolvedTenantId(tenantDisplayId);
+  const tenantId = computed<TenantUuid | null>(
+    () => listedTenantId.value ?? (seededIds.value?.tenantId as TenantUuid | undefined) ?? null,
+  );
   const {
-    projectId,
+    projectId: listedProjectId,
     isProjectNotFound,
     isResolving: isProjectResolving,
     isError: isProjectResolveError,
   } = useResolvedProjectId(tenantId, projectKey);
+  const projectId = computed<ProjectUuid | null>(
+    () => listedProjectId.value ?? (seededIds.value?.projectId as ProjectUuid | undefined) ?? null,
+  );
 
   const statusError = ref<string | null>(null);
   const priorityError = ref<string | null>(null);
@@ -684,8 +709,8 @@ export function useTaskDetail(params: UseTaskDetailParams) {
 
   const isLoading = computed(
     () =>
-      isTenantResolving.value ||
-      isProjectResolving.value ||
+      // SSR が解いた UUID があれば、一覧の解決を待たない
+      (!seededIds.value && (isTenantResolving.value || isProjectResolving.value)) ||
       taskQuery.isLoading.value ||
       statusesQuery.isLoading.value,
   );
