@@ -1551,22 +1551,47 @@ pub async fn lock_review_state(
     Ok(txn)
 }
 
-/// 同じホストの同じリポジトリの同じ PR／MR を連携している**他の**プロジェクトが、`head_sha` に未解決の
-/// High / Medium を持つか。返すのは有無だけで、他のプロジェクトの指摘は読み出さない。
+/// 連携の行から、その PR／MR の [`ForgePullRequestKey`]（ロックの鍵と、同じ PR／MR を連携する他の
+/// プロジェクトを探す鍵を兼ねる）。GitHub は repo の数値 id を持たないので名前で比べる。
+pub fn pull_request_key(integration: &Integration, number: i32) -> ForgePullRequestKey<'_> {
+    match integration {
+        Integration::Github(row) => ForgePullRequestKey {
+            host: integration.host(),
+            host_url: integration.host_url(),
+            repo_id: None,
+            owner: &row.repo_owner,
+            name: &row.repo_name,
+            number,
+        },
+        Integration::Forgejo(row) => ForgePullRequestKey {
+            host: integration.host(),
+            host_url: &row.host_url,
+            repo_id: Some(row.repo_id),
+            owner: &row.repo_owner,
+            name: &row.repo_name,
+            number,
+        },
+        Integration::Gitlab(row) => ForgePullRequestKey {
+            host: integration.host(),
+            host_url: &row.host_url,
+            repo_id: Some(row.repo_id),
+            owner: &row.repo_owner,
+            name: &row.repo_name,
+            number,
+        },
+    }
+}
+
+/// 同じホストの同じリポジトリを連携している、`project_id` **以外**のプロジェクトの連携の行。
+/// 中身（指摘）は読まない。他のプロジェクトの要約のジョブを積む時と、
+/// [`other_project_blocks_at_head`] が同じ集合を引く。
 ///
-/// Bot は forge のインスタンスで一人なので、Bot の review の状態は PR／MR に一つ。一方、要約はプロジェクト
-/// ごとに判じる。プロジェクト A が付けた変更の要求を、指摘の無いプロジェクト B の要約が外さない（承認しない）
-/// よう、[`lock_review_state`] の区間の内でこれを読み直してから決める。
-///
-/// 他のプロジェクトの連携行は、`repo_id` があれば連携行の `repo_id` で、無ければリポジトリの行の名前
-/// （大小を区別しない）で探す。数えるのは、最新のラウンドがこの `head_sha` に出ているものだけ（そのプロジェ
-/// クトの要約が付けるのも、この head のときだけ）。
-pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
+/// `repo_id` があれば連携行の `repo_id` で、無ければリポジトリの行の名前（大小を区別しない）で探す。
+pub async fn other_project_integrations<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     key: &ForgePullRequestKey<'_>,
-    head_sha: &str,
-) -> Result<bool, DbErr> {
+) -> Result<Vec<Integration>, DbErr> {
     let others = forge_integrations::Entity::find()
         .filter(forge_integrations::Column::Host.eq(key.host))
         .filter(forge_integrations::Column::HostUrl.eq(key.host_url))
@@ -1585,7 +1610,26 @@ pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
     };
     let models = others.all(db).await?;
     // 連携行は名前を持たず、リポジトリの行（`forge_repositories`）を指す。名前はそこから引く
-    for other in integration::resolve(db, models).await? {
+    integration::resolve(db, models).await
+}
+
+/// 同じホストの同じリポジトリの同じ PR／MR を連携している**他の**プロジェクトが、`head_sha` に未解決の
+/// High / Medium を持つか。返すのは有無だけで、他のプロジェクトの指摘は読み出さない。
+///
+/// Bot は forge のインスタンスで一人なので、Bot の review の状態は PR／MR に一つ。一方、要約はプロジェクト
+/// ごとに判じる。プロジェクト A が付けた変更の要求を、指摘の無いプロジェクト B の要約が外さない（承認しない）
+/// よう、[`lock_review_state`] の区間の内でこれを読み直してから決める。
+///
+/// 他のプロジェクトの連携行は、`repo_id` があれば連携行の `repo_id` で、無ければリポジトリの行の名前
+/// （大小を区別しない）で探す。数えるのは、最新のラウンドがこの `head_sha` に出ているものだけ（そのプロジェ
+/// クトの要約が付けるのも、この head のときだけ）。
+pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    key: &ForgePullRequestKey<'_>,
+    head_sha: &str,
+) -> Result<bool, DbErr> {
+    for other in other_project_integrations(db, project_id, key).await? {
         let repo = RepoRef::from_integration(Some(&other));
         if project_blocks_at_head(db, other.project_id(), &repo, key.number, head_sha).await? {
             return Ok(true);
@@ -1622,38 +1666,6 @@ pub fn blocking_count(counts: &[(FindingSeverity, FindingState, u64)]) -> u64 {
         .filter(|(severity, state, _)| severity.blocks_merge() && state.counts_as_unresolved())
         .map(|(_, _, count)| *count)
         .sum()
-}
-
-/// 同じリポジトリを連携している**他の**プロジェクトが、この PR の `head_sha` に未解決の
-/// High / Medium を持つか。返すのは有無だけで、他のプロジェクトの指摘の題・本文・id は読まない
-/// （読むのは重大度と状態ごとの件数の集計だけ）。
-///
-/// 承認も変更要求もレビュワー本人の名義で、ホストでは人ごとに最後の一件が効く。同じ人が二つの
-/// プロジェクトのレビュワーだと、一方が出した変更要求を、指摘の無い他方の要約が承認で上書きしうる。
-/// 承認する前にこれを確かめ、あれば承認しない。
-///
-/// 数えるのは、最新のラウンドがこの `head_sha` に出ているプロジェクトだけ（そのプロジェクトの
-/// 要約が変更を求めるのも、この head のときだけ）。別のリポジトリ・ホスト・PR・head の指摘は数えない。
-/// 件数の定義は [`blocking_count`] に任せ、SQL には書き写さない。
-pub async fn other_project_blocks_at_head_for_integration<C: ConnectionTrait>(
-    db: &C,
-    integration: &Integration,
-    pr_number: i32,
-    head_sha: &str,
-) -> Result<bool, sea_orm::DbErr> {
-    for other in integration::other_projects_on_same_repo(db, integration).await? {
-        let project_id = other.project_id();
-        let repo = RepoRef::from_integration(Some(&other));
-        let latest = latest_head_sha(db, project_id, &repo, pr_number).await?;
-        if latest.as_deref() != Some(head_sha) {
-            continue;
-        }
-        let counts = severity_state_counts(db, project_id, &repo, pr_number).await?;
-        if blocking_count(&counts) > 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// マージ判定の表示区分。上から順に最初に当たったものを返す（仕様 §5）。

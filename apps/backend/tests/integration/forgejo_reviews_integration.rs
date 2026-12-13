@@ -882,6 +882,91 @@ mod other_projects {
         }
     }
 
+    impl Two {
+        /// B の連携の PR の区間のロックを握る（もう一方のプロジェクトの区間の最中を演じる）
+        async fn hold(&self) -> sea_orm::DatabaseTransaction {
+            let integration = service::forge::integration::find_for_project(
+                &self.fx.app.state.db,
+                self.fx.tp.project_id,
+            )
+            .await
+            .expect("integration")
+            .expect("linked");
+            let key = service::reviews::pull_request_key(&integration, PR);
+            service::reviews::lock_review_state(
+                &self.fx.app.state.db,
+                &key,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .expect("hold the lock")
+        }
+
+        async fn waiters(&self) -> i64 {
+            use sea_orm::ConnectionTrait;
+            let row = self
+                .fx
+                .app
+                .state
+                .db
+                .query_one_raw(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT COUNT(*) AS count FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                ))
+                .await
+                .expect("count waiters")
+                .expect("row");
+            row.try_get::<i64>("", "count").expect("count column")
+        }
+    }
+
+    /// B が「他に未解決は無い」と読んだ後に、A が High を入れて変更要求を付ける順が成り立たない。
+    /// 他方の区間の最中（ロックを握っている間）に B のジョブは着き、ロックを待つ（待ちは `pg_locks` の
+    /// 待ち手で確かめ、時間には頼らない）。A の指摘が入った後で読み直すので、B は承認しない。
+    #[tokio::test]
+    async fn an_approval_rereads_the_other_project_after_taking_the_lock() {
+        let fj = ForgejoMock::start().await;
+        let two = setup_two(&fj, None).await;
+        two.round(&two.fx.tp, PR, HEAD, "low").await;
+        let held = two.hold().await;
+        let before = two.waiters().await;
+        let state = job_state(&two.fx.app);
+        let b_job = job::ReviewSummaryJob {
+            project_id: two.fx.tp.project_id,
+            pr_number: PR,
+            repo_owner: OWNER.into(),
+            repo_name: NAME.into(),
+            host: "forgejo".into(),
+            host_url: two.fx.host_url.clone(),
+        };
+        let b = tokio::spawn(async move {
+            job::review_summary::process(b_job, Data::new(state))
+                .await
+                .map_err(|e| e.to_string())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while two.waiters().await < before + 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the job never waited on the review state lock");
+        assert!(two.states().is_empty(), "ロックを待つ間は何も出さない");
+
+        two.round(&two.a, PR, HEAD, "high").await;
+        held.commit().await.expect("release");
+        b.await.expect("join").expect("job B");
+        assert!(
+            two.states().is_empty(),
+            "ロックの後に読み直し、A の High を見て承認しない: {:?}",
+            two.states()
+        );
+        two.run(&two.a).await;
+        assert_eq!(two.states(), ["REQUEST_CHANGES"]);
+        two.finish().await;
+    }
+
     /// A が U の名義で出した変更要求を、指摘の無い B の要約が承認で上書きしない。A が片付けば承認される。
     #[tokio::test]
     async fn another_projects_change_request_is_not_overridden_by_an_approval() {

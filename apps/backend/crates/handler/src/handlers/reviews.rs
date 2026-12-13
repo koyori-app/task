@@ -379,9 +379,10 @@ pub async fn create_review(
     txn.commit().await?;
 
     // 要約コメントの反映は非同期。投稿に失敗しても起票は巻き戻さない（仕様 §7）
-    job::review_summary::enqueue_best_effort(
+    job::review_summary::enqueue_best_effort_with_peers(
         &state.review_summary_storage,
         &state.redis_client,
+        &state.db,
         project_id,
         // 鍵の単位はラウンドが見たリポジトリ（連携を差し替えても混ざらない）。
         // ジョブも同じ値を持って走り、実行時に連携が差し替わっていたら降りる
@@ -490,9 +491,10 @@ pub async fn carry_over_review(
     txn.commit().await?;
 
     // 要約コメントの反映は非同期。投稿に失敗しても引き継ぎは巻き戻さない
-    job::review_summary::enqueue_best_effort(
+    job::review_summary::enqueue_best_effort_with_peers(
         &state.review_summary_storage,
         &state.redis_client,
+        &state.db,
         project_id,
         &to_repo.host,
         &to_repo.host_url,
@@ -1133,9 +1135,10 @@ pub async fn update_review_finding_state(
 
     txn.commit().await?;
 
-    job::review_summary::enqueue_best_effort(
+    job::review_summary::enqueue_best_effort_with_peers(
         &state.review_summary_storage,
         &state.redis_client,
+        &state.db,
         project_id,
         // 鍵の単位はラウンドが見たリポジトリ（連携を差し替えても混ざらない）。
         // ジョブも同じ値を持って走り、実行時に連携が差し替わっていたら降りる
@@ -1220,9 +1223,10 @@ pub async fn update_review_finding_content(
 
     // 要約コメントは指摘の題を載せるので、直したら更新する
     if changed {
-        job::review_summary::enqueue_best_effort(
+        job::review_summary::enqueue_best_effort_with_peers(
             &state.review_summary_storage,
             &state.redis_client,
+            &state.db,
             project_id,
             &target.repo.host,
             &target.repo.host_url,

@@ -2800,9 +2800,13 @@ mod other_projects {
 
     type Store = Arc<Mutex<Vec<serde_json::Value>>>;
 
+    /// 本人の名義のレビューの POST に足す遅れ（ミリ秒）。区間の上限を越える試験だけが上げる。
+    static POST_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     /// 本人の名義で出したレビューを控え、一覧にそのまま返す mock（既定の空の一覧と受け付けるだけの POST を上書きする）。
     async fn mount_stateful_reviews(server: &MockServer) -> Store {
         let store: Store = Arc::default();
+        POST_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
         let listed = store.clone();
         Mock::given(method("GET"))
             .and(path(reviews_api_path()))
@@ -2831,7 +2835,11 @@ mod other_projects {
                     "state": state,
                     "body": sent["body"],
                 }));
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": id }))
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "id": id }))
+                    .set_delay(std::time::Duration::from_millis(
+                        POST_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst),
+                    ))
             })
             .with_priority(1)
             .mount(server)
@@ -3037,5 +3045,502 @@ mod other_projects {
         another_repository_is_not_counted(Some(("acme", "other")), PR_NUMBER, REVIEWED_HEAD, "high", true);
         another_pull_request_is_not_counted(None, PR_NUMBER + 1, REVIEWED_HEAD, "high", true);
         another_head_is_not_counted(None, PR_NUMBER, OTHER_HEAD, "high", true);
+    }
+
+    // Bot の review の状態を変える区間は、同じ PR を連携する全てのプロジェクトのジョブで、PR ごとの
+    // ロックで直列になる。ロックを試験の側で握り、その間に他方のジョブを走らせて順を縛る
+    // （待ちは pg_locks の待ち手を数えて確かめる。時間には頼らない）。
+    use std::time::Duration;
+
+    const WAIT_LIMIT: Duration = Duration::from_secs(30);
+
+    type Handle = tokio::task::JoinHandle<Result<(), String>>;
+
+    impl Fx {
+        /// B の連携の PR の区間のロックを握る（もう一方のプロジェクトの区間の最中を演じる）
+        async fn hold(&self) -> sea_orm::DatabaseTransaction {
+            let integration = service::forge::integration::find_for_project(
+                &self.app.state.db,
+                self.b.project_id,
+            )
+            .await
+            .expect("integration")
+            .expect("linked");
+            let key = service::reviews::pull_request_key(&integration, PR_NUMBER);
+            service::reviews::lock_review_state(&self.app.state.db, &key, Duration::from_secs(30))
+                .await
+                .expect("hold the lock")
+        }
+
+        async fn waiters(&self) -> i64 {
+            let row = self
+                .app
+                .state
+                .db
+                .query_one_raw(sea_orm::Statement::from_string(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT COUNT(*) AS count FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+                ))
+                .await
+                .expect("count waiters")
+                .expect("row");
+            row.try_get::<i64>("", "count").expect("count column")
+        }
+
+        /// 待ち手が `more` だけ増えるまで待つ（ジョブがロックに着いた事の確認）
+        async fn wait_for_waiters(&self, before: i64, more: i64) {
+            tokio::time::timeout(WAIT_LIMIT, async {
+                while self.waiters().await < before + more {
+                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the job never waited on the review state lock");
+        }
+
+        fn spawn(
+            &self,
+            tp: &TestTenantProject,
+            limits: service::reviews::ReviewStateLimits,
+        ) -> Handle {
+            let state = job_state(&self.app);
+            let job = job::ReviewSummaryJob {
+                project_id: tp.project_id,
+                pr_number: PR_NUMBER,
+                repo_owner: REPO_OWNER.into(),
+                repo_name: REPO_NAME.into(),
+                host: "github".into(),
+                host_url: "https://github.com".into(),
+            };
+            tokio::spawn(async move {
+                job::review_summary::process_with_limits(
+                    job,
+                    apalis::prelude::Data::new(state),
+                    limits,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })
+        }
+
+        async fn finished(handle: Handle) -> Result<(), String> {
+            tokio::time::timeout(WAIT_LIMIT, handle)
+                .await
+                .expect("the job did not finish")
+                .expect("join")
+        }
+
+        /// 積まれたジョブ（そのプロジェクトの分）
+        async fn queued(&self, project_id: Uuid) -> Vec<job::ReviewSummaryJob> {
+            let rows = self
+                .app
+                .state
+                .db
+                .query_all_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT convert_from(job, 'UTF8') AS payload FROM apalis.jobs \
+                     WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+                    [
+                        job::review_summary::QUEUE_NAME.into(),
+                        format!("%{project_id}%").into(),
+                    ],
+                ))
+                .await
+                .expect("queued jobs");
+            rows.iter()
+                .map(|row| {
+                    let payload: String = row.try_get("", "payload").expect("payload");
+                    serde_json::from_str(&payload).expect("job payload")
+                })
+                .collect()
+        }
+
+        async fn clear_queue(&self) {
+            self.app
+                .state
+                .db
+                .execute_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "DELETE FROM apalis.jobs WHERE job_type = $1",
+                    [job::review_summary::QUEUE_NAME.into()],
+                ))
+                .await
+                .expect("clear queue");
+        }
+    }
+
+    fn limits() -> service::reviews::ReviewStateLimits {
+        service::reviews::ReviewStateLimits::default()
+    }
+
+    /// B が「他に未解決は無い」と読んだ後に、A が High を入れて変更要求を付ける順が成り立たない。
+    /// 他方の区間の最中（ロックを握っている間）に B のジョブは着き、ロックを待つ。A の指摘が入った後で
+    /// 読み直すので、B は承認しない。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn an_approval_rereads_the_other_project_after_taking_the_lock() {
+        let fx = setup(None).await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        let held = fx.hold().await;
+        let before = fx.waiters().await;
+        let b = fx.spawn(&fx.b, limits());
+        fx.wait_for_waiters(before, 1).await;
+        assert!(fx.states().is_empty(), "ロックを待つ間は何も出さない");
+
+        // 待っている間に、A が High のラウンドを出す
+        fx.round(&fx.a, PR_NUMBER, REVIEWED_HEAD, "high").await;
+        held.commit().await.expect("release");
+        Fx::finished(b).await.expect("job B");
+        assert!(
+            fx.states().is_empty(),
+            "ロックの後に読み直し、A の High を見て承認しない: {:?}",
+            fx.states()
+        );
+
+        fx.run(&fx.a, REPO_OWNER, REPO_NAME).await;
+        assert_eq!(fx.states(), ["CHANGES_REQUESTED"]);
+        fx.finish().await;
+    }
+
+    /// 逆の順。B が承認している最中（ロックを握っている間）に、A の変更要求の付与は待つ。
+    /// 付与は承認の後に撃たれ、最後の状態は変更要求になる。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn a_change_request_waits_for_an_approval_in_progress() {
+        let fx = setup(None).await;
+        fx.round(&fx.a, PR_NUMBER, REVIEWED_HEAD, "high").await;
+        let held = fx.hold().await;
+        let before = fx.waiters().await;
+        let a = fx.spawn(&fx.a, limits());
+        fx.wait_for_waiters(before, 1).await;
+        assert!(fx.states().is_empty(), "ロックを待つ間は付けない");
+
+        // 握っている側が承認を済ませる
+        fx.store.lock().expect("lock").push(serde_json::json!({
+            "id": 1,
+            "user": { "id": REVIEWER_GITHUB_ID, "login": "reviewer", "type": "User" },
+            "commit_id": REVIEWED_HEAD,
+            "state": "APPROVED",
+            "body": null,
+        }));
+        held.commit().await.expect("release");
+        Fx::finished(a).await.expect("job A");
+        assert_eq!(
+            fx.states().last().map(String::as_str),
+            Some("CHANGES_REQUESTED"),
+            "承認の後に付与が撃たれ、最後は変更要求: {:?}",
+            fx.states()
+        );
+        fx.finish().await;
+    }
+
+    /// 付与の側も、ロックを取った後に自分の未解決を読み直す。ロックを待つ間に指摘が片付けば、
+    /// 変更要求は付けない。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn a_change_request_rereads_its_own_findings_after_taking_the_lock() {
+        let fx = setup(None).await;
+        fx.round(&fx.a, PR_NUMBER, REVIEWED_HEAD, "high").await;
+        // 本人の承認が既にある（付与の区間は、指摘が残る限りこれを変更要求で取り消す）
+        fx.store.lock().expect("lock").push(serde_json::json!({
+            "id": 1,
+            "user": { "id": REVIEWER_GITHUB_ID, "login": "reviewer", "type": "User" },
+            "commit_id": REVIEWED_HEAD,
+            "state": "APPROVED",
+            "body": null,
+        }));
+        let held = fx.hold().await;
+        let before = fx.waiters().await;
+        let a = fx.spawn(&fx.a, limits());
+        fx.wait_for_waiters(before, 1).await;
+
+        fx.resolve_findings(fx.a.project_id).await;
+        held.commit().await.expect("release");
+        Fx::finished(a).await.expect("job A");
+        assert_eq!(
+            fx.states(),
+            ["APPROVED"],
+            "待つ間に片付いた指摘では、承認を取り消さず変更要求も付けない"
+        );
+        fx.finish().await;
+    }
+
+    /// 別の PR・別のリポジトリ・別のホスト・別の host_url のロックは待たない。
+    /// GitHub は名前の大小を区別せず、プロジェクトにも依らない（同じ PR は同じロック）。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn other_pull_requests_do_not_share_the_lock() {
+        let fx = setup(None).await;
+        let integration =
+            service::forge::integration::find_for_project(&fx.app.state.db, fx.b.project_id)
+                .await
+                .expect("integration")
+                .expect("linked");
+        let held = fx.hold().await;
+        let short = Duration::from_millis(500);
+        let db = &fx.app.state.db;
+        let key = service::reviews::pull_request_key(&integration, PR_NUMBER);
+        for (label, other) in [
+            (
+                "別の PR",
+                service::reviews::ForgePullRequestKey {
+                    number: PR_NUMBER + 1,
+                    ..key
+                },
+            ),
+            (
+                "別のリポジトリ",
+                service::reviews::ForgePullRequestKey {
+                    name: "elsewhere",
+                    ..key
+                },
+            ),
+            (
+                "別のホスト",
+                service::reviews::ForgePullRequestKey {
+                    host: "forgejo",
+                    ..key
+                },
+            ),
+            (
+                "別の host_url",
+                service::reviews::ForgePullRequestKey {
+                    host_url: "https://git.example.org",
+                    ..key
+                },
+            ),
+        ] {
+            let free = service::reviews::lock_review_state(db, &other, short)
+                .await
+                .unwrap_or_else(|e| panic!("{label} は待たない: {e}"));
+            free.commit().await.expect("release");
+        }
+        let upper = service::reviews::ForgePullRequestKey {
+            owner: "ACME",
+            name: "Backend",
+            ..key
+        };
+        assert!(
+            service::reviews::lock_review_state(db, &upper, short)
+                .await
+                .is_err(),
+            "GitHub は名前の大小を区別しない: 同じ PR は同じロックで待つ"
+        );
+        held.commit().await.expect("release");
+        fx.finish().await;
+    }
+
+    /// 二つのプロジェクトのジョブを同時に走らせても、輪にならず両方が済む。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn both_projects_jobs_finish_without_deadlock() {
+        let fx = setup(None).await;
+        fx.round(&fx.a, PR_NUMBER, REVIEWED_HEAD, "high").await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        let (a, b) = (fx.spawn(&fx.a, limits()), fx.spawn(&fx.b, limits()));
+        Fx::finished(a).await.expect("job A");
+        Fx::finished(b).await.expect("job B");
+        let states = fx.states();
+        assert_eq!(
+            states.last().map(String::as_str),
+            Some("CHANGES_REQUESTED"),
+            "A の High が残るので、最後は変更要求: {states:?}"
+        );
+        fx.finish().await;
+    }
+
+    /// 区間の内で読み直した reviewer の集合に、区間の前に引いたトークンの無い人が居れば、黙って飛ばさず
+    /// Err で終える。再試行は続きから進み、承認は重ならない。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn a_reviewer_added_while_waiting_ends_the_section_and_the_retry_continues() {
+        let fx = setup(None).await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        let held = fx.hold().await;
+        let before = fx.waiters().await;
+        let b = fx.spawn(&fx.b, limits());
+        fx.wait_for_waiters(before, 1).await;
+
+        // 待つ間に、別の人（連携済み）が同じ head のラウンドを出す
+        let other = fx.app.insert_user_default().await;
+        link_reviewer(&fx.app, other.id, OTHER_GITHUB_ID, OTHER_TOKEN).await;
+        let pull_request_id = crate::common::review_pull_request(
+            &fx.app.state.db,
+            fx.b.project_id,
+            "github",
+            "https://github.com",
+            REPO_OWNER,
+            REPO_NAME,
+            PR_NUMBER,
+        )
+        .await;
+        let now = chrono::Utc::now();
+        entity::reviews::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_id: Set(fx.b.project_id),
+            round: Set(2),
+            head_sha: Set(REVIEWED_HEAD.into()),
+            reviewer_id: Set(other.id),
+            summary: Set("別の人の総評".into()),
+            summary_comment_id: Set(None),
+            carried_from_review_id: Set(None),
+            carried_by: Set(None),
+            created_at: Set(now.into()),
+            pull_request_id: Set(pull_request_id),
+            author_notified_at: Set(None),
+        }
+        .insert(&fx.app.state.db)
+        .await
+        .expect("insert second round");
+        held.commit().await.expect("release");
+
+        let err = Fx::finished(b).await.expect_err("集合が変わった区間は Err");
+        assert!(err.contains("reviewer set changed"), "{err}");
+        assert_eq!(fx.states(), ["APPROVED"], "本人の承認までは済んでいる");
+
+        // 再試行は、引き直したトークンで続きから進む。承認は重ならない
+        fx.run(&fx.b, REPO_OWNER, REPO_NAME).await;
+        // 最新のラウンドの人（引き直した集合の中の新しい人）が承認し、最初の人の承認は重ならない
+        let tokens: Vec<String> = approvals(&fx.server)
+            .await
+            .into_iter()
+            .map(|(_, token)| token)
+            .collect();
+        assert_eq!(
+            tokens,
+            [
+                format!("Bearer {REVIEWER_TOKEN}"),
+                format!("Bearer {OTHER_TOKEN}")
+            ],
+            "AlreadyApproved は撃たない"
+        );
+        let user = fx.user;
+        fx.app.cleanup_user(user).await;
+        fx.app.cleanup_user(other.id).await;
+        let _ = &fx.server;
+    }
+
+    /// 区間が上限を越えたら rollback でロックを外して Err。外れたロックはすぐ取れる。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn a_section_over_its_limit_releases_the_lock_and_fails() {
+        let fx = setup(None).await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        // 承認の POST を、区間の上限より遅くする
+        POST_DELAY_MS.store(5000, std::sync::atomic::Ordering::SeqCst);
+        let tight = service::reviews::ReviewStateLimits {
+            lock_timeout: Duration::from_secs(5),
+            section_timeout: Duration::from_millis(800),
+        };
+        let b = fx.spawn(&fx.b, tight);
+        let err = Fx::finished(b).await.expect_err("上限を越えた区間は Err");
+        assert!(err.contains("timed out"), "{err}");
+        // ロックは外れている
+        fx.hold().await.commit().await.expect("release");
+        fx.finish().await;
+    }
+
+    /// ロックが取れないまま待ちの上限を越えたら Err（ジョブの再試行）。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn a_lock_that_cannot_be_taken_fails_the_job() {
+        let fx = setup(None).await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        let held = fx.hold().await;
+        let short = service::reviews::ReviewStateLimits {
+            lock_timeout: Duration::from_millis(600),
+            section_timeout: Duration::from_secs(30),
+        };
+        let b = fx.spawn(&fx.b, short);
+        Fx::finished(b).await.expect_err("待ちの上限を越えたら Err");
+        held.commit().await.expect("release");
+        assert!(fx.states().is_empty());
+        fx.finish().await;
+    }
+
+    /// 指摘が片付いた時に、同じ PR を連携する他のプロジェクトのジョブも積まれ、積まれたジョブで
+    /// 承認が出る（A を片付けた後に B を手で走らせない）。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn resolving_findings_enqueues_the_other_projects_summary_and_it_approves() {
+        let fx = setup(None).await;
+        fx.round(&fx.a, PR_NUMBER, REVIEWED_HEAD, "high").await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        fx.run(&fx.a, REPO_OWNER, REPO_NAME).await;
+        fx.run(&fx.b, REPO_OWNER, REPO_NAME).await;
+        assert_eq!(
+            fx.states(),
+            ["CHANGES_REQUESTED"],
+            "A が塞いでいる間、B は承認しない"
+        );
+        fx.clear_queue().await;
+        assert!(fx.queued(fx.b.project_id).await.is_empty());
+
+        // A の指摘を、A のプロジェクトの API で片付ける
+        let review_ids: Vec<Uuid> = entity::reviews::Entity::find()
+            .filter(entity::reviews::Column::ProjectId.eq(fx.a.project_id))
+            .all(&fx.app.state.db)
+            .await
+            .expect("reviews")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let findings = entity::review_findings::Entity::find()
+            .filter(entity::review_findings::Column::ReviewId.is_in(review_ids))
+            .all(&fx.app.state.db)
+            .await
+            .expect("findings");
+        for finding in findings {
+            for state in ["rejected"] {
+                let res = fx
+                    .app
+                    .patch_json_with_session(
+                        &format!(
+                            "/v1/tenants/{}/projects/{}/review-findings/{}",
+                            fx.a.tenant_id, fx.a.project_id, finding.id
+                        ),
+                        serde_json::json!({ "state": state }),
+                    )
+                    .await;
+                assert_eq!(res.status(), StatusCode::OK, "{state}");
+            }
+        }
+
+        let queued = fx.queued(fx.b.project_id).await;
+        assert_eq!(
+            queued.len(),
+            1,
+            "B のジョブが 1 本に合流して積まれる: {queued:?}"
+        );
+        assert_eq!(queued[0].repo_owner, REPO_OWNER);
+        for queued in queued {
+            job::review_summary::process(queued, apalis::prelude::Data::new(job_state(&fx.app)))
+                .await
+                .expect("queued job");
+        }
+        assert_eq!(
+            fx.states(),
+            ["CHANGES_REQUESTED", "APPROVED"],
+            "積まれたジョブで B の承認が出る"
+        );
+        fx.finish().await;
+    }
+
+    /// 他のリポジトリを連携したプロジェクトのジョブは積まれない。
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn other_repositories_summaries_are_not_enqueued() {
+        let fx = setup(Some(("acme", "elsewhere"))).await;
+        fx.round(&fx.a, PR_NUMBER, REVIEWED_HEAD, "high").await;
+        fx.clear_queue().await;
+        fx.round(&fx.b, PR_NUMBER, REVIEWED_HEAD, "low").await;
+        assert!(
+            fx.queued(fx.a.project_id).await.is_empty(),
+            "別のリポジトリの A のジョブは積まれない"
+        );
+        assert_eq!(fx.queued(fx.b.project_id).await.len(), 1);
+        fx.finish().await;
     }
 }
