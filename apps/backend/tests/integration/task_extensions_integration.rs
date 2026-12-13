@@ -735,3 +735,80 @@ async fn bulk_update_out_of_done_clears_assignee_completions() {
     assert_eq!(body["updated"], 1);
     assert_eq!(completed().await, 0, "完了から戻すと全員分消す");
 }
+
+/// 一括更新のステータス変更はアクティビティを積むが、ウォッチャーへは通知しない
+/// （docs/dev/features/tasks/7.extensions.md）。
+/// 対照: 同じタスクを単体更新で動かすと、同じウォッチャーへ通知が届く。
+#[tokio::test]
+async fn bulk_update_status_records_activity_without_notifying_watchers() {
+    use sea_orm::{ColumnTrait, PaginatorTrait};
+
+    let mut app = TestApp::new().await;
+    let fx = setup_task(&mut app).await;
+    let watcher = app.insert_user(false, false).await;
+    add_project_member(&app, fx.project_id, watcher.id).await;
+
+    let task_id = Uuid::parse_str(&fx.task_id).expect("task uuid");
+    let tasks_path = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        fx.tenant_id, fx.project_id
+    );
+    let backlog_id = entity::tasks::Entity::find_by_id(task_id)
+        .one(&app.state.db)
+        .await
+        .expect("query")
+        .expect("row")
+        .status_id
+        .to_string();
+    // 担当者にするとウォッチャーになる
+    let assigned = app
+        .post_json_with_session(
+            &format!("{tasks_path}/{task_id}/assignees"),
+            serde_json::json!({"user_id": watcher.id, "role": "primary"}),
+        )
+        .await;
+    assert!(assigned.status().is_success(), "{}", assigned.status());
+
+    let db = app.state.db.clone();
+    let activities = || async {
+        entity::task_activities::Entity::find()
+            .filter(entity::task_activities::Column::TaskId.eq(task_id))
+            .filter(entity::task_activities::Column::EventType.eq("status_changed"))
+            .count(&db)
+            .await
+            .expect("count activities")
+    };
+    let notified = || async {
+        entity::notifications::Entity::find()
+            .filter(entity::notifications::Column::UserId.eq(watcher.id))
+            .filter(entity::notifications::Column::NotificationType.eq("status_changed"))
+            .count(&db)
+            .await
+            .expect("count notifications")
+    };
+
+    let bulk = app
+        .post_json_with_session(
+            &format!("{tasks_path}/bulk"),
+            serde_json::json!({
+                "task_ids": [task_id],
+                "update": { "status_id": fx.status_done_id }
+            }),
+        )
+        .await;
+    assert_eq!(bulk.status(), StatusCode::OK);
+    let body: Value = bulk.json().await.expect("bulk json");
+    assert_eq!(body["updated"], 1);
+    assert_eq!(activities().await, 1);
+    assert_eq!(notified().await, 0, "一括更新は通知しない");
+
+    let single = app
+        .put_json_with_session(
+            &format!("{tasks_path}/{task_id}"),
+            serde_json::json!({"status_id": backlog_id}),
+        )
+        .await;
+    assert_eq!(single.status(), StatusCode::OK);
+    assert_eq!(activities().await, 2);
+    assert_eq!(notified().await, 1, "単体更新は通知する");
+}
