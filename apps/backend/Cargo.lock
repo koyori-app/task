@@ -330,15 +330,15 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apalis"
-version = "1.2.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1cb7bae899855cc8061713337c566c8ef1faac22c1eef94105c8825b12a8f03"
+checksum = "ed535be047f355f54bd03fc2f298e4f5e9ea894b5237b4c3fc6208d523018374"
 dependencies = [
  "apalis-core",
  "futures-util",
@@ -351,18 +351,18 @@ dependencies = [
 
 [[package]]
 name = "apalis-board"
-version = "1.2.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "321752ec82db1cbd68724066d3378187fd01c01114a90adb2883becb57ebc345"
+checksum = "04fa5f781724bdac882a22dc0eb98b9ed95d63f921a7da02f3fbbd7a2b916a18"
 dependencies = [
  "apalis-board-api",
 ]
 
 [[package]]
 name = "apalis-board-api"
-version = "1.2.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f5bc0e26a90347788bb9f434884ccd6244d656e6abdae5a2313c784201979bc"
+checksum = "f8e5d5ae440ea977c6d5552f9ef01596873da5a58d6edb00ebc36caf2c31404d"
 dependencies = [
  "apalis-board-types",
  "apalis-core",
@@ -380,9 +380,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-board-types"
-version = "1.2.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0d523166319162b6990ea18b153e3ccd5cf0ebaa00088b5b706cac00459fcc9"
+checksum = "687a6e8bac445111cf59d448e536915781977e91f62f9fb03916212f42783967"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -401,9 +401,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-core"
-version = "1.2.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a96aeab395a16930e64f8836af56ba5c20232a330f7e63032abccf397a39742"
+checksum = "1504a582fd92aa84fc009f4c99e525928d60f644c9f8defe4ad2f4402d78525d"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -423,9 +423,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-postgres"
-version = "1.1.1"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b1630d896d136a7dbd799b3104d5c88ea6a9dedec2489c3bd69ff2a41d7e235"
+checksum = "ce1500d858cb460fa9ec10ea00b277fdb73216aecc7789ae4fe11fd3bf56d5b9"
 dependencies = [
  "apalis-codec",
  "apalis-core",
@@ -1397,9 +1397,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "844c5c0b65be192cb68d570cca1b21a6444431d24e39c084dc0336177015337c"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -1407,9 +1407,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1567,9 +1567,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -4713,9 +4713,9 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "1.8.2"
+version = "1.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bef8fa589dd53a8a379a7856de1365d0a1be50c6b8aebb5c01c1ec441a2c509"
+checksum = "ece4ecb6aedca8e106b6c9adde031be35d31e0e8573cc90c4370e4709a2e715f"
 dependencies = [
  "arcstr",
  "async-lock",

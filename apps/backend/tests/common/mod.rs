@@ -17,7 +17,7 @@ use axum::{
 use axum_session::{SameSite, SessionConfig, SessionLayer, SessionMode, SessionStore};
 use axum_session_redispool::SessionRedisPool;
 use entity::{
-    forge_integrations, oauth_connections, passkeys, personal_tokens, projects,
+    forge_integrations, oauth_connections, passkeys, personal_tokens, project_statuses, projects,
     scopes::{Scope, ScopeList},
     tenant_members, tenants, users,
 };
@@ -48,7 +48,7 @@ use http_body_util::BodyExt;
 use reqwest::{Client, Response, redirect::Policy};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter,
+    EntityTrait, QueryFilter, sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use testcontainers_modules::{
@@ -1313,7 +1313,7 @@ impl TestApp {
         let password_hash = create_password_hash(&password).expect("password hash");
 
         users::ActiveModel {
-            account_kind: Set("human".to_string()),
+            account_kind: Set(entity::users::AccountKind::Human),
             bot_tenant_id: Set(None),
             id: Set(id),
             username: Set(format!("test_{}", &id.to_string()[..8])),
@@ -1380,9 +1380,10 @@ impl TestApp {
             // テナントごとに一意なキー。project key 制約 ^[A-Z][A-Z0-9]{1,9}$ を満たす。
             // 全テスト共通の "GHUB" 固定だと、同一 DB を共有する複数テストバイナリ間で衝突する。
             key: Set(format!("P{}", suffix.to_uppercase())),
-            is_personal: Set(false),
             personal_owner_id: Set(None),
             inherit_tenant_members: Set(true),
+            default_status_id: Set(None),
+            default_done_status_id: Set(None),
         }
         .insert(&self.state.db)
         .await
@@ -1832,7 +1833,7 @@ pub async fn insert_user(db: &DatabaseConnection, is_admin: bool, is_suspended: 
     let password_hash = create_password_hash(&password).expect("password hash");
 
     users::ActiveModel {
-        account_kind: Set("human".to_string()),
+        account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
         id: Set(id),
         username: Set(format!("test_{}", &id.to_string()[..8])),
@@ -1874,7 +1875,7 @@ pub async fn insert_passkey_user(
     };
 
     users::ActiveModel {
-        account_kind: Set("human".to_string()),
+        account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
         id: Set(id),
         username: Set(format!("test_{}", &id.to_string()[..8])),
@@ -2097,9 +2098,10 @@ pub async fn insert_extra_project(app: &TestApp, tenant_id: Uuid) -> Uuid {
         icon_url: Set(None),
         icon_storage_key: Set(None),
         key: Set(format!("Q{}", suffix.to_uppercase())),
-        is_personal: Set(false),
         personal_owner_id: Set(None),
         inherit_tenant_members: Set(true),
+        default_status_id: Set(None),
+        default_done_status_id: Set(None),
     }
     .insert(&app.state.db)
     .await
@@ -2111,6 +2113,50 @@ pub async fn insert_extra_project(app: &TestApp, tenant_id: Uuid) -> Uuid {
 /// （github_http が振る舞いを切り替える基準値 1_500_000_000_000 より下に収める）。
 pub fn unique_installation_id() -> i64 {
     300_000_000_000_i64 + (Uuid::new_v4().as_u128() % 900_000_000_000) as i64
+}
+
+/// ステータスを 1 行、API を通さずに入れる。`is_default` なら既定に向ける。完了のステータスは、
+/// `is_default_done` のときと、既定の完了がまだ無いときに、既定の完了に向ける（API の作成と同じ）。
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_status(
+    db: &DatabaseConnection,
+    id: Uuid,
+    project_id: Uuid,
+    name: &str,
+    color: &str,
+    position: i16,
+    category: project_statuses::StatusCategory,
+    is_default: bool,
+    is_default_done: bool,
+) -> Result<project_statuses::Model, sea_orm::DbErr> {
+    let status = project_statuses::ActiveModel {
+        id: Set(id),
+        project_id: Set(project_id),
+        name: Set(name.into()),
+        color: Set(color.into()),
+        position: Set(position),
+        category: Set(category),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await?;
+    if is_default {
+        projects::Entity::update_many()
+            .col_expr(projects::Column::DefaultStatusId, Expr::value(id))
+            .filter(projects::Column::Id.eq(project_id))
+            .exec(db)
+            .await?;
+    }
+    if status.is_done() {
+        let mut update = projects::Entity::update_many()
+            .col_expr(projects::Column::DefaultDoneStatusId, Expr::value(id))
+            .filter(projects::Column::Id.eq(project_id));
+        if !is_default_done {
+            update = update.filter(projects::Column::DefaultDoneStatusId.is_null());
+        }
+        update.exec(db).await?;
+    }
+    Ok(status)
 }
 
 /// プロジェクトにステータスを 1 件作る（`Todo` を既定、完了状態は後ろに置く）。
@@ -2131,7 +2177,7 @@ pub async fn create_status(
                 "color": "#336699",
                 "position": if is_done { 2 } else { 1 },
                 "is_default": name == "Todo",
-                "is_done_state": is_done,
+                "category": if is_done { "done" } else { "todo" },
             }),
         )
         .await;

@@ -16,7 +16,7 @@ pub struct Model {
     pub filters: Json,
     #[sea_orm(column_type = "JsonBinary")]
     pub sort: Json,
-    pub view_type: String,
+    pub view_type: super::super::project_task_views::ViewType,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
     #[sea_orm(

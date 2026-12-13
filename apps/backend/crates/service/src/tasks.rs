@@ -180,7 +180,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         created_by: Set(ctx.actor_id),
         created_at: Set(chrono::Utc::now().into()),
         updated_at: Set(chrono::Utc::now().into()),
-        completed_at: Set(status.is_done_state.then(|| chrono::Utc::now().into())),
+        completed_at: Set(status.is_done().then(|| chrono::Utc::now().into())),
         deleted_at: Set(None),
     }
     .insert(txn)
@@ -210,7 +210,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         .await?;
     }
     // 作成直後の担当者はみな未完了なので、全員の完了が必要なら完了ステータスでは作れない
-    if status.is_done_state {
+    if status.is_done() {
         crate::task_completion::ensure_can_enter_done(txn, &model).await?;
     }
     let unique_label_ids: Vec<Uuid> = {
@@ -238,7 +238,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         .await?;
     }
 
-    if status.is_done_state {
+    if status.is_done() {
         ensure_required_custom_fields(
             txn,
             ctx.project_id,

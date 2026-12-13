@@ -22,9 +22,7 @@ use crate::handlers::project_members::require_project_admin;
 use crate::openapi::CrudErrors;
 use entity::{scopes::Scope, webhook_deliveries, webhooks};
 use payload::webhooks::*;
-use service::webhooks::{
-    FORMAT_JSON, encrypt_secret, validate_events, validate_format, validate_secret, validate_url,
-};
+use service::webhooks::{encrypt_secret, validate_events, validate_secret, validate_url};
 
 const DEFAULT_DELIVERY_LIMIT: u64 = 50;
 
@@ -137,11 +135,9 @@ pub async fn create_webhook(
     Valid(Json(payload)): Valid<Json<CreateWebhookRequest>>,
 ) -> Result<(StatusCode, Json<CreateWebhookResponse>), AppError> {
     ensure_admin_access(&state, &auth, tenant_id, project_id).await?;
-    let format = payload.format.unwrap_or_else(|| FORMAT_JSON.to_string());
     validate_url(&state.settings, &payload.url).await?;
     validate_secret(&payload.secret)?;
     validate_events(&payload.events)?;
-    validate_format(&format)?;
 
     let model = webhooks::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -149,7 +145,9 @@ pub async fn create_webhook(
         url: Set(payload.url),
         secret_enc: Set(encrypt_secret(&state.settings, &payload.secret)?),
         events: Set(payload.events),
-        format: Set(format),
+        format: Set(payload
+            .format
+            .unwrap_or(entity::webhooks::WebhookFormat::Json)),
         is_active: Set(true),
         failure_streak: Set(0),
         created_by: Set(auth.user_id),
@@ -207,7 +205,6 @@ pub async fn update_webhook(
         active.events = Set(events);
     }
     if let Some(format) = payload.format {
-        validate_format(&format)?;
         active.format = Set(format);
     }
     if let Some(is_active) = payload.is_active {

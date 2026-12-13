@@ -15,8 +15,8 @@ use reqwest::Client;
 use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
-    TransactionTrait, prelude::Uuid,
+    DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Statement, TransactionTrait,
+    prelude::Uuid,
 };
 use sha2::{Digest, Sha256};
 
@@ -54,8 +54,13 @@ impl SyncedContent {
 
     /// 同期済み判定に使うハッシュ。両方向で同じ値になるよう、正規化した 3 つ組から取る。
     /// `github_issue_links.github_state` に控える値。ハッシュと同じ同期の時点の開閉状態
-    pub fn github_state(&self) -> &'static str {
-        if self.closed { "closed" } else { "open" }
+    pub fn github_state(&self) -> entity::github_issue_links::IssueState {
+        use entity::github_issue_links::IssueState;
+        if self.closed {
+            IssueState::Closed
+        } else {
+            IssueState::Open
+        }
     }
 
     pub fn hash(&self) -> String {
@@ -97,30 +102,23 @@ async fn require_integration(
 }
 
 /// Issue の開閉状態に対応するステータスを引く。
-/// closed は既定の完了ステータス（印が無ければ並び順で最初の完了）、open は既定ステータス。
+/// closed は既定の完了ステータス、open は既定ステータス。
 async fn resolve_status<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     closed: bool,
 ) -> Result<project_statuses::Model, anyhow::Error> {
-    let column = if closed {
-        project_statuses::Column::IsDoneState
+    let status = if closed {
+        crate::statuses::default_done_status(db, project_id).await?
     } else {
-        project_statuses::Column::IsDefault
+        crate::statuses::default_status(db, project_id).await?
     };
-    project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(column.eq(true))
-        .order_by_desc(project_statuses::Column::IsDefaultDone)
-        .order_by_asc(project_statuses::Column::Position)
-        .one(db)
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "project {project_id} has no {} status",
-                if closed { "done" } else { "default" }
-            )
-        })
+    status.ok_or_else(|| {
+        anyhow::anyhow!(
+            "project {project_id} has no {} status",
+            if closed { "done" } else { "default" }
+        )
+    })
 }
 
 /// ホストから読んだ Issue 1 件（PR は含めない）。
@@ -230,7 +228,7 @@ pub async fn apply_issue_in(
             let mut link_active: github_issue_links::ActiveModel = link.into();
             link_active.github_updated_at = Set(updated_at.into());
             // 列追加前に同期した行（unknown）も、ここで埋まる
-            link_active.github_state = Set(content.github_state().to_owned());
+            link_active.github_state = Set(content.github_state());
             link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
             // 内容は変わっていなくても版は進める。ここを据え置くと、書き戻し中の
             // push_task が「自分が読んだときのまま」と判断して条件付き更新を通し、
@@ -252,9 +250,9 @@ pub async fn apply_issue_in(
             .one(txn)
             .await?;
         // 完了から未完了へ戻すときは、担当者ごとの完了も消す（close 側は止めない）
-        let reopened = !content.closed && current_status.as_ref().is_some_and(|s| s.is_done_state);
+        let reopened = !content.closed && current_status.as_ref().is_some_and(|s| s.is_done());
         let status_id = match current_status {
-            Some(status) if status.is_done_state == content.closed => task.status_id,
+            Some(status) if status.is_done() == content.closed => task.status_id,
             _ => resolve_status(txn, project_id, content.closed).await?.id,
         };
         // 完了済みのまま再同期されたときに完了日時を上書きしない。
@@ -294,7 +292,7 @@ pub async fn apply_issue_in(
         let mut link_active: github_issue_links::ActiveModel = link.into();
         link_active.synced_hash = Set(hash);
         link_active.github_updated_at = Set(updated_at.into());
-        link_active.github_state = Set(content.github_state().to_owned());
+        link_active.github_state = Set(content.github_state());
         link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
         link_active.updated_at = Set(chrono::Utc::now().into());
         link_active.update(txn).await?;
@@ -341,7 +339,7 @@ pub async fn apply_issue_in(
             github_updated_at: Set(issue.updated_at.into()),
             pending_push: Set(false),
             updated_at: Set(now.into()),
-            github_state: Set(content.github_state().to_owned()),
+            github_state: Set(content.github_state()),
             last_synced_at: Set(Some(now.into())),
         }
         .insert(txn)
@@ -541,7 +539,7 @@ pub async fn push_task(
                 .map_err(|e| anyhow::anyhow!("resolving mentions for task {task_id}: {e:?}"))?,
         );
     }
-    let task_content = SyncedContent::from_task(&task, status.is_done_state);
+    let task_content = SyncedContent::from_task(&task, status.is_done());
     // GitLab は受け取った字を整えて持つ。送る字と控える字をその形にしないと、跳ね返りが
     // 相手の編集に見えて、送信中に保存したタスクを上書きする
     let content = match &integration {

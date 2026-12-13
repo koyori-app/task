@@ -395,7 +395,7 @@ pub async fn list_explicit_projects(
     let mut aces: Vec<(project_members_entity::Model, projects::Model)> = rows
         .into_iter()
         .filter_map(|(m, p)| {
-            p.filter(|p| p.tenant_id == tenant_id && !p.is_personal)
+            p.filter(|p| p.tenant_id == tenant_id && !p.is_personal())
                 .map(|p| (m, p))
         })
         .collect();

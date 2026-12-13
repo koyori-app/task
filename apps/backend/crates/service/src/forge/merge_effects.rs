@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, TransactionTrait,
+    EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait, TransactionTrait,
     prelude::Uuid, sea_query::LockType,
 };
 
@@ -80,7 +80,10 @@ pub async fn apply_merge_effects(
     if let Some(merged_at) = event.merged_at {
         for link in forge_pull_request_links::Entity::find()
             .filter(forge_pull_request_links::Column::PullRequestId.eq(pull_request_id))
-            .filter(forge_pull_request_links::Column::Source.eq("manual"))
+            .filter(
+                forge_pull_request_links::Column::Source
+                    .eq(entity::forge_pull_request_links::LinkSource::Manual),
+            )
             .filter(forge_pull_request_links::Column::CreatedAt.lte(merged_at))
             .all(&txn)
             .await?
@@ -114,7 +117,7 @@ pub async fn apply_merge_effects(
         let current = project_statuses::Entity::find_by_id(task.status_id)
             .one(&txn)
             .await?;
-        if current.as_ref().is_some_and(|status| status.is_done_state) {
+        if current.as_ref().is_some_and(|status| status.is_done()) {
             continue;
         }
         // 担当者全員の完了が必要なタスクは、未完了の担当者が残るかぎり完了にしない。
@@ -127,14 +130,7 @@ pub async fn apply_merge_effects(
             );
             continue;
         }
-        let Some(done) = project_statuses::Entity::find()
-            .filter(project_statuses::Column::ProjectId.eq(task.project_id))
-            .filter(project_statuses::Column::IsDoneState.eq(true))
-            .order_by_desc(project_statuses::Column::IsDefaultDone)
-            .order_by_asc(project_statuses::Column::Position)
-            .one(&txn)
-            .await?
-        else {
+        let Some(done) = crate::statuses::default_done_status(&txn, task.project_id).await? else {
             tracing::warn!(
                 %task_id,
                 task_project_id = %task.project_id,
@@ -242,7 +238,9 @@ pub async fn acknowledge_merge_effects(
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    if pull_request.state != "merged" || pull_request.merge_effects_processed_at.is_some() {
+    if pull_request.state != entity::forge_pull_requests::PullRequestState::Merged
+        || pull_request.merge_effects_processed_at.is_some()
+    {
         return Err(AppError::Conflict);
     }
 

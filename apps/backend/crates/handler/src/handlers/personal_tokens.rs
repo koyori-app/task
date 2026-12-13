@@ -131,7 +131,7 @@ pub async fn get_current_personal_token(
 
 async fn personal_token_identity(
     auth: AuthUser,
-    account_kind: String,
+    account_kind: entity::users::AccountKind,
 ) -> Result<Json<PersonalTokenIdentityResponse>, AuthError> {
     let AuthMethod::PersonalToken {
         token_id,
@@ -150,7 +150,7 @@ async fn personal_token_identity(
         name: token_name,
         user_id: auth.user_id,
         username: auth.username,
-        account_kind,
+        account_kind: account_kind.into(),
         // 旧 CLI 向け。複数のときに返すと、旧 CLI がその 1 つへ黙って書き込む
         tenant_id: match tenant_ids.as_slice() {
             [only] => Some(*only),
@@ -200,7 +200,7 @@ mod identity_tests {
         let projects = vec![Uuid::new_v4()];
         let auth = personal_token_auth(ScopeList(vec![]), Some(projects.clone()));
 
-        let Json(identity) = personal_token_identity(auth, "human".into())
+        let Json(identity) = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect("PAT identity");
 
@@ -216,7 +216,7 @@ mod identity_tests {
         let tenant_id = Uuid::new_v4();
         let auth = personal_token_auth_in(vec![tenant_id], ScopeList(vec![]), None);
 
-        let Json(identity) = personal_token_identity(auth, "human".into())
+        let Json(identity) = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect("PAT identity");
 
@@ -230,7 +230,7 @@ mod identity_tests {
         let tenants = vec![Uuid::new_v4(), Uuid::new_v4()];
         let auth = personal_token_auth_in(tenants.clone(), ScopeList(vec![]), None);
 
-        let Json(identity) = personal_token_identity(auth, "human".into())
+        let Json(identity) = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect("PAT identity");
 
@@ -242,7 +242,7 @@ mod identity_tests {
     async fn identity_accepts_a_narrow_scope() {
         let auth = personal_token_auth(ScopeList(vec![Scope::ReadTask]), None);
 
-        let Json(identity) = personal_token_identity(auth, "human".into())
+        let Json(identity) = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect("PAT identity");
 
@@ -260,7 +260,7 @@ mod identity_tests {
             totp_enabled: false,
         };
 
-        let error = personal_token_identity(auth, "human".into())
+        let error = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect_err("session must not use PAT identity");
 

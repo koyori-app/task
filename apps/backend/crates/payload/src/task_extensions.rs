@@ -6,7 +6,18 @@ use utoipa::ToSchema;
 use validator::Validate;
 
 use crate::tasks::TaskResponse;
-use entity::project_task_views;
+use entity::project_task_views::{self, ViewType};
+use entity::task_attachments::AttachmentSource;
+
+use crate::or_unknown::OrUnknown;
+
+/// `source` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。
+pub(crate) fn attachment_source_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
+{
+    crate::or_unknown::described_schema::<AttachmentSource>(
+        "添付の由来。`manual`（手動）または `body`（Drive の Markdown 本文から抽出）",
+    )
+}
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ProjectTaskViewResponse {
@@ -20,7 +31,8 @@ pub struct ProjectTaskViewResponse {
     pub is_shared: bool,
     pub filters: Value,
     pub sort: Value,
-    pub view_type: String,
+    #[schema(inline)]
+    pub view_type: OrUnknown<ViewType>,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: DateTime<Utc>,
     #[schema(value_type = String, format = "date-time")]
@@ -37,7 +49,7 @@ impl From<project_task_views::Model> for ProjectTaskViewResponse {
             is_shared: model.is_shared,
             filters: model.filters,
             sort: model.sort,
-            view_type: model.view_type,
+            view_type: model.view_type.into(),
             created_at: model.created_at.with_timezone(&Utc),
             updated_at: model.updated_at.with_timezone(&Utc),
         }
@@ -158,19 +170,11 @@ pub struct CreateTaskViewRequest {
     #[serde(default)]
     pub sort: serde_json::Value,
     #[serde(default = "default_view_type")]
-    #[validate(custom(function = "validate_view_type"))]
-    pub view_type: String,
+    pub view_type: ViewType,
 }
 
-fn default_view_type() -> String {
-    "list".into()
-}
-
-fn validate_view_type(view_type: &str) -> Result<(), validator::ValidationError> {
-    match view_type {
-        "board" | "list" | "table" => Ok(()),
-        _ => Err(validator::ValidationError::new("view_type")),
-    }
+fn default_view_type() -> ViewType {
+    ViewType::List
 }
 
 #[derive(Validate, Deserialize, ToSchema)]
@@ -180,8 +184,7 @@ pub struct UpdateTaskViewRequest {
     pub is_shared: Option<bool>,
     pub filters: Option<serde_json::Value>,
     pub sort: Option<serde_json::Value>,
-    #[validate(custom(function = "validate_view_type"))]
-    pub view_type: Option<String>,
+    pub view_type: Option<ViewType>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -201,8 +204,8 @@ pub struct TaskAttachmentResponse {
     #[schema(value_type = Option<String>, format = "uuid", nullable)]
     pub created_by: Option<Uuid>,
     /// 添付の由来。`manual`（手動）または `body`（Drive の Markdown 本文から抽出）
-    #[schema(example = "manual")]
-    pub source: String,
+    #[schema(schema_with = attachment_source_schema)]
+    pub source: OrUnknown<AttachmentSource>,
 }
 
 impl TaskAttachmentResponse {
@@ -220,7 +223,7 @@ impl TaskAttachmentResponse {
             size: file.size,
             created_at: row.created_at.with_timezone(&chrono::Utc),
             created_by: Some(row.created_by),
-            source: row.source,
+            source: row.source.into(),
         }
     }
 }

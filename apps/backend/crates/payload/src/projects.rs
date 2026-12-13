@@ -47,6 +47,7 @@ impl ProjectResponse {
     /// 組み立ては `service::project_responses` を通す
     pub fn from_parts(model: projects::Model, repository: Option<TaskForgeRepository>) -> Self {
         Self {
+            is_personal: model.is_personal(),
             repository,
             id: model.id,
             name: model.name,
@@ -55,7 +56,6 @@ impl ProjectResponse {
             icon_emoji: model.icon_emoji,
             icon_url: model.icon_url,
             key: model.key,
-            is_personal: model.is_personal,
             personal_owner_id: model.personal_owner_id,
             inherit_tenant_members: model.inherit_tenant_members,
         }

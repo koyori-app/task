@@ -157,20 +157,21 @@ pub(super) async fn seed_statuses(app: &TestApp, project_id: Uuid) {
     for (name, position, is_default, is_done) in
         [("Todo", 0i16, true, false), ("Done", 1i16, false, true)]
     {
-        project_statuses::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            project_id: Set(project_id),
-            name: Set(name.into()),
-            color: Set("#888888".into()),
-            position: Set(position),
-            is_default: Set(is_default),
-            is_done_state: Set(is_done),
-            is_default_done: Set(is_done),
-            is_review_state: Set(false),
-            is_in_progress_state: Set(false),
-            created_at: Set(chrono::Utc::now().into()),
-        }
-        .insert(&app.state.db)
+        crate::common::insert_status(
+            &app.state.db,
+            Uuid::new_v4(),
+            project_id,
+            name,
+            "#888888",
+            position,
+            if is_done {
+                project_statuses::StatusCategory::Done
+            } else {
+                project_statuses::StatusCategory::Todo
+            },
+            is_default,
+            is_done,
+        )
         .await
         .expect("insert status");
     }
