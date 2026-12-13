@@ -3,8 +3,8 @@
 #
 # 使い方: scripts/verify.sh [changed|all|backend|cli|frontend|docs]...（既定は changed）
 #   changed   main との差分（コミット済み + 作業ツリー）から要る区分だけを回す
-#   backend   fmt・hakari・clippy・テスト（統合テストを含む）・openapi.json のずれ
-#   cli       task-cli のテスト
+#   backend   fmt・hakari・clippy・全クレートのテスト（統合テスト・CLI・openapi.json のずれを含む）・doc テスト
+#   cli       task-cli のテストだけ（backend と一緒に指定したら backend-test が回す）
 #   frontend  openapi の型生成・fmt・lint・未使用の検出・型検査・単体テスト・API パスの引数の検査
 #   docs      仕様書の文体の lint とそのテスト
 # 環境変数: VERIFY_BASE（changed の比較元。既定は origin/main との merge-base）
@@ -35,19 +35,6 @@ step() {
 skip() { printf 'skip  %-18s       %s\n' "$1" "$2"; }
 
 has_nextest() { cargo nextest --version >/dev/null 2>&1; }
-
-openapi_drift() {
-  local exported normalized committed
-  exported=$(mktemp) normalized=$(mktemp) committed=$(mktemp)
-  cargo run --quiet --bin export_openapi -- "$exported" &&
-    jq -S '.' "$root/apps/frontend/openapi.json" >"$committed" &&
-    jq -S '.' "$exported" >"$normalized" &&
-    diff -u "$committed" "$normalized"
-  local status=$?
-  rm -f "$exported" "$normalized" "$committed"
-  [ "$status" -eq 0 ] || echo "openapi.json がずれている: cd apps/frontend && pnpm openapi && node_modules/.bin/vp fmt"
-  return "$status"
-}
 
 # 統合テスト用の Postgres と Valkey を 1 組起こし、行き先を TEST_DATABASE_URL / TEST_REDIS_URL に置く。
 # ハーネスはこの行き先に試験ごとの DB を作るので、nextest を並列に回せる。
@@ -178,15 +165,25 @@ run_backend() {
   if has_nextest; then
     # step の中はサブシェルなので、行き先の export はここ（親）で済ませる
     start_test_services
-    step backend-test apps/backend cargo nextest run --test-threads="$(test_threads)"
+    # task-cli を外すと feature の組み合わせが変わって作り直しが増えるので、--workspace のまま回す
+    step backend-test apps/backend cargo nextest run --workspace --test-threads="$(test_threads)"
     stop_test_services
+    # nextest は doc テストを回さない。DB を使わないのでコンテナを消した後に回す
+    step doc-test apps/backend cargo test --workspace --doc
   else
-    step backend-test apps/backend cargo test -- --test-threads=1
+    # cargo test は doc テストも回す
+    step backend-test apps/backend cargo test --workspace -- --test-threads=1
   fi
-  step openapi-drift apps/backend openapi_drift
 }
 
 run_cli() {
+  # backend-test が --workspace で CLI の試験も回す。groups は全区分がそろった後に読むので指定の順に依らない
+  case " ${groups[*]} " in
+    *" backend "*)
+      skip cli-test "backend-test が回す"
+      return
+      ;;
+  esac
   if has_nextest; then
     step cli-test apps/backend cargo nextest run -p task-cli
   else
@@ -222,8 +219,8 @@ changed_groups() {
     git ls-files --others --exclude-standard
   } | sort -u)
   local groups=()
-  # backend の変更は payload の型を使う CLI にも効く
-  grep -q '^apps/backend/' <<<"$files" && groups+=(backend cli)
+  # payload の型を使う CLI の試験は backend-test が回す
+  grep -q '^apps/backend/' <<<"$files" && groups+=(backend)
   grep -qE '^(apps/frontend/|scripts/api-path-params/)' <<<"$files" && groups+=(frontend)
   grep -q '^docs/' <<<"$files" && groups+=(docs)
   [ ${#groups[@]} -eq 0 ] || printf '%s\n' "${groups[@]}"
