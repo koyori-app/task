@@ -5,8 +5,10 @@
 
 use std::sync::LazyLock;
 
+use entity::users;
 use regex::Regex;
 use sea_orm::prelude::Uuid;
+use sea_orm::{DatabaseTransaction, DbErr, EntityTrait, QuerySelect};
 
 use crate::storage::StorageBackend;
 
@@ -62,6 +64,15 @@ pub fn avatar_key_mime(key: &str) -> Option<&'static str> {
 /// 配信 URL。`base_url` は末尾スラッシュなしの `APP_BASE_URL`。
 pub fn avatar_url(base_url: &str, key: &str) -> String {
     format!("{base_url}/v1/avatars/{key}")
+}
+
+/// 利用者の行を `FOR UPDATE` で読む。アバターの 2 列を書く経路は、トランザクションの
+/// 最初にこれを呼び、差分・古いキーをこの行から作る（同時の書き込みで CHECK に当たらないように）。
+pub async fn lock_user(txn: &DatabaseTransaction, id: Uuid) -> Result<Option<users::Model>, DbErr> {
+    users::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(txn)
+        .await
 }
 
 /// 使われなくなったアバター画像を消す。DB はコミット済みなので、失敗しても

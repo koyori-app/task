@@ -33,7 +33,7 @@ use payload::users::{UpdateProfileRequest, UserResponse};
 use service::auth::{AuthError, create_password_hash_async, verify_password_async};
 use service::avatar::{
     AVATAR_MAX_BYTES, avatar_url as avatar_public_url, delete_avatar_object, detect_image_format,
-    new_avatar_key,
+    lock_user, new_avatar_key,
 };
 use service::db::{is_postgres_unique_violation, with_transaction};
 use service::email::normalize_email;
@@ -366,58 +366,62 @@ pub async fn update_me(
         developer_mode,
     } = payload;
 
-    let current = user.0;
-    let before_username = current.username.clone();
-    let user_id = current.id;
-    let mut active: users::ActiveModel = current.clone().into();
-    let mut changed_fields = Vec::new();
-
-    if let Some(username) = username
-        && username != current.username
-    {
-        active.username = Set(username);
-        changed_fields.push("username");
-    }
-    if let Some(bio) = bio
-        && current.bio.as_deref() != Some(bio.as_str())
-    {
-        active.bio = Set(Some(bio));
-        changed_fields.push("bio");
-    }
-    if clear_avatar_url && current.avatar_url.is_some() {
-        active.avatar_url = Set(None);
-        changed_fields.push("avatar_url");
-    } else if let Some(avatar_url) = avatar_url
-        && current.avatar_url.as_deref() != Some(avatar_url.as_str())
-    {
-        active.avatar_url = Set(Some(avatar_url));
-        changed_fields.push("avatar_url");
-    }
-    if let Some(value) = developer_mode
-        && value != current.developer_mode
-    {
-        active.developer_mode = Set(value);
-        changed_fields.push("developer_mode");
-    }
-
-    // 指定の有無ではなく現在値との差を見て、同じ値の UPDATE と空の監査ログを残さない。
-    if changed_fields.is_empty() {
-        return Ok(Json(current.into()));
-    }
-
-    // 消去・外部 URL への置き換えで使われなくなるアップロード済み画像。コミット後に消す
-    let orphaned_key = if changed_fields.contains(&"avatar_url") {
-        current.avatar_storage_key.clone()
-    } else {
-        None
-    };
-    if orphaned_key.is_some() {
-        active.avatar_storage_key = Set(None);
-    }
+    let user_id = user.0.id;
 
     // 更新と監査ログを同一トランザクションに載せ、片方だけ残る状態を作らない。
-    let updated = with_transaction::<_, AuthError, _>(&state.db, move |txn| {
+    let (updated, orphaned_key) = with_transaction::<_, AuthError, _>(&state.db, move |txn| {
         Box::pin(async move {
+            // 同時のアップロードの確定を待ってから読み、その結果との差を書く
+            let current = lock_user(txn, user_id)
+                .await?
+                .ok_or(AuthError::UserNotFound)?;
+            let before_username = current.username.clone();
+            let mut active: users::ActiveModel = current.clone().into();
+            let mut changed_fields = Vec::new();
+
+            if let Some(username) = username
+                && username != current.username
+            {
+                active.username = Set(username);
+                changed_fields.push("username");
+            }
+            if let Some(bio) = bio
+                && current.bio.as_deref() != Some(bio.as_str())
+            {
+                active.bio = Set(Some(bio));
+                changed_fields.push("bio");
+            }
+            if clear_avatar_url && current.avatar_url.is_some() {
+                active.avatar_url = Set(None);
+                changed_fields.push("avatar_url");
+            } else if let Some(avatar_url) = avatar_url
+                && current.avatar_url.as_deref() != Some(avatar_url.as_str())
+            {
+                active.avatar_url = Set(Some(avatar_url));
+                changed_fields.push("avatar_url");
+            }
+            if let Some(value) = developer_mode
+                && value != current.developer_mode
+            {
+                active.developer_mode = Set(value);
+                changed_fields.push("developer_mode");
+            }
+
+            // 指定の有無ではなく現在値との差を見て、同じ値の UPDATE と空の監査ログを残さない。
+            if changed_fields.is_empty() {
+                return Ok((current, None));
+            }
+
+            // 消去・外部 URL への置き換えで使われなくなるアップロード済み画像。コミット後に消す
+            let orphaned_key = if changed_fields.contains(&"avatar_url") {
+                current.avatar_storage_key.clone()
+            } else {
+                None
+            };
+            if orphaned_key.is_some() {
+                active.avatar_storage_key = Set(None);
+            }
+
             let updated = active.update(txn).await?;
             record_audit(
                 txn,
@@ -437,7 +441,7 @@ pub async fn update_me(
                 &client_ip,
             )
             .await?;
-            Ok(updated)
+            Ok((updated, orphaned_key))
         })
     })
     .await?;
@@ -511,18 +515,18 @@ pub async fn upload_avatar(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    let current = user.0;
-    let user_id = current.id;
-    let old_key = current.avatar_storage_key.clone();
-    let mut active: users::ActiveModel = current.into();
-    active.avatar_url = Set(Some(avatar_public_url(
-        &state.oauth_settings.app_base_url,
-        &key,
-    )));
-    active.avatar_storage_key = Set(Some(key.clone()));
+    let user_id = user.0.id;
+    let new_url = avatar_public_url(&state.oauth_settings.app_base_url, &key);
+    let new_key = key.clone();
 
     let result = with_transaction::<_, AppError, _>(&state.db, move |txn| {
         Box::pin(async move {
+            // 同時の書き込みの確定を待ってから読み、その時点のキーを古いキーとして消す
+            let current = lock_user(txn, user_id).await?.ok_or(AppError::NotFound)?;
+            let old_key = current.avatar_storage_key.clone();
+            let mut active: users::ActiveModel = current.into();
+            active.avatar_url = Set(Some(new_url));
+            active.avatar_storage_key = Set(Some(new_key));
             let updated = active.update(txn).await?;
             // update_me と同じ形にして、監査ログの読み手が経路で分岐しなくて済むようにする
             record_audit(
@@ -543,12 +547,12 @@ pub async fn upload_avatar(
                 &client_ip,
             )
             .await?;
-            Ok(updated)
+            Ok((updated, old_key))
         })
     })
     .await;
-    let updated = match result {
-        Ok(updated) => updated,
+    let (updated, old_key) = match result {
+        Ok(done) => done,
         Err(e) => {
             delete_avatar_object(state.storage.as_ref(), &key).await;
             return Err(e);

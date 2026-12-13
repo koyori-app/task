@@ -31,7 +31,7 @@ sidebar:
 
 ### 省略と消去
 
-送らなかったフィールドは変更しない。フィールドが 1 つも無い `{}` を送った場合も `200 OK` を返し、値は変わらない。指定の有無ではなく現在値との差を見るので、同じ値を送っても `UPDATE` と監査ログは発行しない。
+送らなかったフィールドは変更しない。フィールドが 1 つも無い `{}` を送った場合も `200 OK` を返し、値は変わらない。指定の有無ではなく現在値との差を見るので、同じ値を送っても `UPDATE` と監査ログは発行しない。差はトランザクションの中で利用者の行を `FOR UPDATE` で読み直して見る。アバターのアップロードと同時に来ても 2 つの要求は直列になり、後の要求は先の要求が書いた値との差を書く。
 
 `avatar_url` を消すときは `{ "clear_avatar_url": true }` を送る。空文字（`""`）では消せず、入力チェックで弾かれる。`bio` の消去は `{"bio": ""}` で行う。`bio` は空文字がそのまま有効な値で、新規登録時も空文字が入り、`NULL` と `""` をアプリ側で区別していない。
 
@@ -51,7 +51,7 @@ sidebar:
 - 画像は 2 MiB（`service::avatar::AVATAR_MAX_BYTES`）までで、超えたら `413` を返す。本文全体の上限（`RequestBodyLimitLayer`）はこのルートだけに掛け、multipart の境界とヘッダーの分だけ 64 KiB 広げる。本文はメモリに読む
 - 形式はクライアントの content-type を信用せず、先頭バイトで判定する（`service::avatar::detect_image_format`）。それ以外・空は `400`（`unsupported-avatar-format`）、`file` が無ければ `400` を返す
 - ドライブと同じストレージバックエンドに `avatar-{uuid v4}.{拡張子}` のキーで置く。`drive_files` の行は作らず、リサイズ・寸法の検査・EXIF の除去はしない
-- トランザクションで `avatar_url = {APP_BASE_URL}/v1/avatars/{key}`、`avatar_storage_key = key` にし、監査ログ `user.profile.update`（`changed_fields: ["avatar_url"]`、`PATCH /v1/auth/me` と同じ形）を残す
+- トランザクションの最初に利用者の行を `FOR UPDATE` で読み直し（`service::avatar::lock_user`）、`avatar_url = {APP_BASE_URL}/v1/avatars/{key}`、`avatar_storage_key = key` にし、監査ログ `user.profile.update`（`changed_fields: ["avatar_url"]`、`PATCH /v1/auth/me` と同じ形）を残す
 - DB の更新に失敗したら、置いた画像を消してからエラーを返す
 - 応答は `200 OK` / `UserResponse` である
 
