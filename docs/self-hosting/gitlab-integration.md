@@ -152,7 +152,7 @@ docker compose -f docker-compose.prod.yml up -d backend
 7. GitLab で Issue を作ります。Koyori のタスクになります。既にある Issue は、カードの「Issue を取り込む」で取り込みます
 8. GitLab の Webhooks の画面で、登録した Webhook の配信の履歴（Recent events）を開きます。push、MR、Issue の配信がすべて `200` であることを確かめます
 9. レビュー指摘の要約は、その MR にレビューのラウンドを出すと、MR に Koyori の bot の note として 1 本出ます。ラウンドを重ねると、同じ note が書き換わります
-10. 未解決の High / Medium の指摘があるラウンドを出すと、MR の reviewer に bot が加わり、bot の状態が変更要求（Requested changes）になります。指摘を片付けて要約が「マージ可」になると、変更要求は外れ、bot の状態は `reviewed` になります。bot は reviewer に残ります。承認は付きません。bot が reviewer に居らず、人の reviewer が居る MR には、変更要求を付けません。Free の GitLab では、変更要求は merge を止めず、画面に状態が出るだけです。振る舞いは[レビューの要約コメント](/dev/features/review-findings/github-comment)の GitLab の節に書いてあります
+10. 未解決の High / Medium の指摘があるラウンドを出すと、MR の reviewer に bot が加わり、bot の状態が変更要求（Requested changes）になります。指摘を片付けて要約が「マージ可」になると、変更要求は外れ、bot の状態は `reviewed` になるはずです。外す側は源で確かめましたが、実機では確かめていません。bot は reviewer に残ります。承認は付きません。bot が reviewer に居らず、人の reviewer が居る MR には、変更要求を付けません。Free の GitLab では、変更要求は merge を止めず、画面に状態が出るだけです。振る舞いは[レビューの要約コメント](/dev/features/review-findings/github-comment)の GitLab の節に書いてあります
 
 ## 困ったとき
 
@@ -201,7 +201,7 @@ GitLab の Webhooks の画面で、配信の履歴を見ます。配信が失敗
 
 ### 変更要求が付かない・外れない
 
-bot の変更要求は、付けても外しても失敗にはならず、backend のログに残るだけです。ログの文は英語です。
+bot の変更要求は、付けても外しても失敗にはならず、backend のログに残るだけです。一時的な失敗（`429` と `5xx`、通信の失敗）は再試行されます。ログの文は英語です。
 
 | ログの文 | 原因 | 対処 |
 |---|---|---|
