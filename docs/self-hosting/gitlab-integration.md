@@ -98,7 +98,8 @@ Koyori の backend に、次の環境変数を設定します。docker compose �
 | `GITLAB_INSTANCE_URLS` | `https://gitlab.example.com` | 連携を許す instance の URL。カンマ区切りで、`https` だけです。gitlab.com も一覧に書きます。空なら GitLab の連携は無効です |
 | `GITLAB_CLIENT_ID`・`GITLAB_CLIENT_SECRET` | `（Application ID）`・`（Secret）` | 「連携用の OAuth アプリを作る」のアプリ。一覧の全ての instance に使います |
 | `GITLAB_BOT_TOKEN` | `glpat-xxxxxxxx` | 「bot を用意する」の bot の token。一覧の全ての instance に使います |
-| `GITLAB_INSTANCE_CREDENTIALS`・`GITLAB_INSTANCE_BOT_TOKENS` | `{"https://gitlab.example.org":"glpat-xxxxxxxx"}` | instance ごとのアプリと token（任意）。鍵は一覧と同じ URL の JSON の object です |
+| `GITLAB_INSTANCE_CREDENTIALS` | `{"https://gitlab.example.org":{"client_id":"...","client_secret":"..."}}` | instance ごとの連携用アプリ（任意）。鍵は一覧と同じ URL で、値は `client_id` と `client_secret` を持つ object です |
+| `GITLAB_INSTANCE_BOT_TOKENS` | `{"https://gitlab.example.org":"glpat-xxxxxxxx"}` | instance ごとの bot の token（任意）。鍵は一覧と同じ URL で、値は token の文字列です |
 | `GITLAB_TOKEN_ENCRYPTION_KEY` | `（32 文字以上の乱数）` | Webhook の署名の token と選択トークンの暗号鍵。空なら `OAUTH_ENCRYPTION_KEY` を使います |
 | `GITLAB_WEBHOOK_BASE_URL` | `https://task.example.com/api/v1/gitlab/webhook` | GitLab が Webhook を配信する宛先の基。空なら `{APP_ORIGIN}/api/v1/gitlab/webhook` です |
 
@@ -161,6 +162,7 @@ backend が起動を止めたときは、ログの文で原因を見ます。文
 | `no OAuth client credentials for GitLab instance …` | 一覧の instance に、連携用アプリの資格情報がない | `GITLAB_CLIENT_ID` と `GITLAB_CLIENT_SECRET`、または `GITLAB_INSTANCE_CREDENTIALS` を設定します |
 | `empty OAuth client credentials for GitLab instance …` | 資格情報が空の文字列 | 値を入れます |
 | `no bot token for GitLab instance …` | 一覧の instance に bot の token がない | `GITLAB_BOT_TOKEN` か `GITLAB_INSTANCE_BOT_TOKENS` を設定します |
+| `GITLAB_INSTANCE_CREDENTIALS must be a JSON object keyed by instance URL`（`GITLAB_INSTANCE_BOT_TOKENS` も同じ文） | 値が JSON として読めない、または形が違う。bot の token の形を `GITLAB_INSTANCE_CREDENTIALS` に写した場合もこうなる | `GITLAB_INSTANCE_CREDENTIALS` は URL ごとに `client_id` と `client_secret` の object、`GITLAB_INSTANCE_BOT_TOKENS` は URL ごとに token の文字列にします |
 | `GitLab instance … has credentials but is not in GITLAB_INSTANCE_URLS` | 一覧に無い instance の資格情報か token がある | 一覧に足すか、その上書きを消します |
 | `GITLAB_TOKEN_ENCRYPTION_KEY (or OAUTH_ENCRYPTION_KEY) must be at least 32 characters when GitLab is enabled` | 暗号鍵が 32 文字に足りない | 32 文字以上の鍵を設定します |
 
