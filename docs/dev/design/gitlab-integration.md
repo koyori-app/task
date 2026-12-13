@@ -171,6 +171,8 @@ Free プランの間は、GitLab の画面にレビュアー状態が表示さ�
 - Free では、変更要求の付いた MR を merge できた。画面に reviewer の状態が出るだけで、merge は止めない。
 - `reviewer_state` は GitLab v19.1.0-ee の `lib/api/draft_notes.rb` の `bulk_publish` に宣言が無く（`id` と `merge_request_iid` だけ）、19.1 では無視される。v19.6.0-ee の同じ file には `values: requested_changes reviewed` の宣言がある。無視される版では、撃っても記録が残らず、撃った後の読み直しで「付かなかった」と warn に残る。実機の 19.6.2 では効いた。`requested_changes` は MR を承認する権限（`approve_merge_request`）が要り、無ければ `reviewed` に落ちる（`update_reviewer_state_service.rb`、v19.6.0-ee）。その場合は変更要求が付かず、`reviewed` の記録が MR に残る。ジョブは失敗にならず、実機では Developer の Bot で効いた
 - Bot に MR を承認する権限が無いと、変更の要求は付かず、一度だけ試して諦める。撃っても Bot の状態が `requested_changes` にならなかった（外す時は `requested_changes` のまま）MR の head は、Redis に覚えて（TTL は 7 日）、同じ MR の同じ head では二度と撃たない。head が進めば、また一度だけ試す。覚えが消えても、次の要約で一度試し直すだけである（MR に記録が 1 件増える）。覚えを読めない時は撃たない。付けるのと外すのは別の覚えである。落ちた事は覚えた時に一度だけ warn に残す
+- 同じ GitLab の同じ MR を、task の別のプロジェクトも連携していることがある。Bot はインスタンスで一人で、変更の要求は MR にただ一つしか付かない。そこで外す前に、同じ `host_url`・`repo_id` の連携を持つ他のプロジェクトのうち、最新のラウンドが同じ head に出ていて High / Medium が未解決のものがあるかを、有無だけ見る。あれば外さない（他のプロジェクトの指摘の中身は読まない）。別のリポジトリ・別のホスト・別の MR・別の head の指摘は数えない。付ける側は、Bot の状態が既に `requested_changes` なら重ねないので、他のプロジェクトが付けていても二重にならない。読めない時は外さずジョブを再試行する
+- reviewer の一覧は GitLab がページに分けて返す（既定は 20 件）。Bot が見つかるか最後のページに届くまで、1 ページ 100 件で最大 5 ページ読む。上限までに決まらない時は、付ける側も外す側も撃たない。2 ページ目以降を読めない時も、回り続けず、認可と無いものは再送せず、`429`・`5xx` は再試行する
 
 なお、GraphQL については公式リファレンスの入口ページしか取得できず、変更要求に相当する mutation の有無は未確認である。
 必要な操作は REST API で足りるため、GraphQL は使わない。

@@ -8,7 +8,10 @@
 //! `bulk_publish` で状態だけを付ける。
 
 use common::cache::redis::RedisConnection;
+use common::forge_repo::GITLAB_HOST;
+use entity::forge_integrations;
 use forge_gitlab::{GitlabClient, GitlabError, Note, ProjectRef, ReviewerState};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect};
 use uuid::Uuid;
 
 use super::quick_actions::escape_note;
@@ -16,6 +19,8 @@ use super::quick_actions::escape_note;
 /// note の一覧の 1 ページの件数と、目印を探して読むページの上限（GitHub と同じ 500 件）。
 const PER_PAGE: u32 = 100;
 const MAX_NOTE_PAGES: u32 = 5;
+/// reviewer の一覧を読むページの上限（1 ページ 100 件で、note と同じ 500 件）。
+const MAX_REVIEWER_PAGES: u32 = 5;
 
 /// 要約の note の投稿先と本文。
 pub struct SummaryNote<'a> {
@@ -126,6 +131,58 @@ pub fn decide_bot_review(
     }
 }
 
+/// 同じ GitLab の同じ MR を連携している**他の** task のプロジェクトが、この head に未解決の
+/// High / Medium を持つか。返すのは有無だけで、他のプロジェクトの指摘は読み出さない。
+///
+/// Bot は GitLab のインスタンスで一人なので、変更の要求は MR にただ一つしか付かない。
+/// 一方、要約は task のプロジェクトごとに判じる。プロジェクト A が付けた変更の要求を、指摘の
+/// 無いプロジェクト B の要約が外さないよう、外す前にこれを確かめる。
+///
+/// 数えるのは、同じ `host_url`・`repo_id` の連携を持つ別のプロジェクトのうち、最新のラウンドが
+/// この `head_sha` に出ているもの（そのプロジェクトの要約が付けるのも、この head のときだけ）。
+/// 別のリポジトリ・別のホスト・別の head の指摘は数えない。件数の定義は
+/// [`crate::reviews::blocking_count`] に任せ、SQL には書き写さない。
+pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    host_url: &str,
+    repo_id: i64,
+    pr_number: i32,
+    head_sha: &str,
+) -> Result<bool, DbErr> {
+    let others: Vec<(Uuid, String, String, String)> = forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
+        .filter(forge_integrations::Column::HostUrl.eq(host_url))
+        .filter(forge_integrations::Column::RepoId.eq(repo_id))
+        .filter(forge_integrations::Column::ProjectId.ne(project_id))
+        .select_only()
+        .column(forge_integrations::Column::ProjectId)
+        .column(forge_integrations::Column::HostUrl)
+        .column(forge_integrations::Column::RepoOwner)
+        .column(forge_integrations::Column::RepoName)
+        .into_tuple()
+        .all(db)
+        .await?;
+    for (other, other_host_url, owner, name) in others {
+        let repo = crate::reviews::RepoRef {
+            integration_id: None,
+            host: GITLAB_HOST.to_owned(),
+            host_url: other_host_url,
+            owner,
+            name,
+        };
+        let latest = crate::reviews::latest_head_sha(db, other, &repo, pr_number).await?;
+        if latest.as_deref() != Some(head_sha) {
+            continue;
+        }
+        let counts = crate::reviews::severity_state_counts(db, other, &repo, pr_number).await?;
+        if crate::reviews::blocking_count(&counts) > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Bot の review の状態を変える MR と、Bot の利用者 id。
 pub struct ReviewTarget {
     pub repo_id: i64,
@@ -148,23 +205,39 @@ pub enum ReviewStateOutcome {
     Cleared,
     /// 外す変更の要求が無かった
     NothingToClear,
+    /// reviewer が多く、上限のページまで読んでも Bot の状態が分からなかった。撃たない
+    Unreadable,
 }
 
 const REQUESTED_CHANGES: &str = "requested_changes";
 
+/// Bot の review の状態と、reviewer が一人も居ないか。GitLab は reviewer をページに分けて返すので、
+/// Bot が見つかるか最後のページに届くまで読む。上限のページまでに決まらなければ `None`（読み切れぬ）。
 async fn bot_state(
     client: &GitlabClient,
     project: &ProjectRef,
     target: &ReviewTarget,
-) -> Result<(Option<String>, bool), GitlabError> {
-    let reviewers = client
-        .list_merge_request_reviewers(project, i64::from(target.number))
-        .await?;
-    let bot = reviewers
-        .iter()
-        .find(|reviewer| reviewer.user.id == target.bot_user_id)
-        .map(|reviewer| reviewer.state.clone());
-    Ok((bot, reviewers.is_empty()))
+) -> Result<Option<(Option<String>, bool)>, GitlabError> {
+    let mut page = 1;
+    let mut any = false;
+    for _ in 0..MAX_REVIEWER_PAGES {
+        let reviewers = client
+            .list_merge_request_reviewers(project, i64::from(target.number), page, PER_PAGE)
+            .await?;
+        if let Some(bot) = reviewers
+            .items
+            .iter()
+            .find(|reviewer| reviewer.user.id == target.bot_user_id)
+        {
+            return Ok(Some((Some(bot.state.clone()), false)));
+        }
+        any |= !reviewers.items.is_empty();
+        match reviewers.next_page {
+            Some(next) if next > page => page = next,
+            _ => return Ok(Some((None, !any))),
+        }
+    }
+    Ok(None)
 }
 
 /// Bot の名義で変更の要求を付ける。承認はしない。本文は送らない。
@@ -180,7 +253,9 @@ pub async fn request_changes(
     target: &ReviewTarget,
 ) -> Result<ReviewStateOutcome, GitlabError> {
     let project = ProjectRef::Id(target.repo_id);
-    let (bot, no_reviewers) = bot_state(client, &project, target).await?;
+    let Some((bot, no_reviewers)) = bot_state(client, &project, target).await? else {
+        return Ok(ReviewStateOutcome::Unreadable);
+    };
     match bot.as_deref() {
         Some(REQUESTED_CHANGES) => return Ok(ReviewStateOutcome::AlreadyRequested),
         None if !no_reviewers => return Ok(ReviewStateOutcome::HumanReviewer),
@@ -193,7 +268,9 @@ pub async fn request_changes(
             Some(ReviewerState::RequestedChanges),
         )
         .await?;
-    let (after, _) = bot_state(client, &project, target).await?;
+    let Some((after, _)) = bot_state(client, &project, target).await? else {
+        return Ok(ReviewStateOutcome::Unreadable);
+    };
     Ok(if after.as_deref() == Some(REQUESTED_CHANGES) {
         ReviewStateOutcome::Requested
     } else {
@@ -209,7 +286,9 @@ pub async fn clear_request(
     target: &ReviewTarget,
 ) -> Result<ReviewStateOutcome, GitlabError> {
     let project = ProjectRef::Id(target.repo_id);
-    let (bot, _) = bot_state(client, &project, target).await?;
+    let Some((bot, _)) = bot_state(client, &project, target).await? else {
+        return Ok(ReviewStateOutcome::Unreadable);
+    };
     if bot.as_deref() != Some(REQUESTED_CHANGES) {
         return Ok(ReviewStateOutcome::NothingToClear);
     }
@@ -220,7 +299,9 @@ pub async fn clear_request(
             Some(ReviewerState::Reviewed),
         )
         .await?;
-    let (after, _) = bot_state(client, &project, target).await?;
+    let Some((after, _)) = bot_state(client, &project, target).await? else {
+        return Ok(ReviewStateOutcome::Unreadable);
+    };
     Ok(if after.as_deref() == Some(REQUESTED_CHANGES) {
         ReviewStateOutcome::NotRecorded
     } else {

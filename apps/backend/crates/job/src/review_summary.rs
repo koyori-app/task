@@ -983,13 +983,30 @@ async fn update_summary(
         bot_user_id,
     } = &forge
     {
-        let decision = service::gitlab::review_summary::decide_bot_review(
+        let mut decision = service::gitlab::review_summary::decide_bot_review(
             pr_is_open,
             snapshot.merge_ready(),
             snapshot.blocking,
             snapshot.head_is_fresh(),
         );
         if let Some(head_sha) = snapshot.latest_head_sha.as_deref() {
+            // Bot は GitLab のインスタンスで一人で、変更の要求は MR にただ一つ。同じ MR を連携している
+            // 他のプロジェクトが同じ head に未解決の指摘を持つ間は、そちらが付けたものを外さない。
+            // 読めない時は外さずジョブの再試行に任せる（外した後は付け直せないため）
+            if decision == service::gitlab::review_summary::BotReview::ClearRequest
+                && service::gitlab::review_summary::other_project_blocks_at_head(
+                    &state.db,
+                    job.project_id,
+                    &integration.host_url,
+                    integration.repo_id,
+                    job.pr_number,
+                    head_sha,
+                )
+                .await?
+            {
+                tracing::info!(project_id = %job.project_id, pr = job.pr_number, "another project still has unresolved findings at this head; leaving the bot's change request");
+                decision = service::gitlab::review_summary::BotReview::Leave;
+            }
             apply_bot_review(
                 job,
                 state,
@@ -1119,6 +1136,9 @@ async fn apply_bot_review(
         }
         Ok(BotReviewResult::Done(ReviewStateOutcome::NotRecorded)) => {
             tracing::warn!(project_id = %job.project_id, pr = job.pr_number, ?decision, head_sha, "gitlab did not change the bot's review state (old version, reviewer slot taken, or no permission to request changes); not trying again for this head");
+        }
+        Ok(BotReviewResult::Done(ReviewStateOutcome::Unreadable)) => {
+            tracing::warn!(project_id = %job.project_id, pr = job.pr_number, ?decision, "too many reviewers to find the bot's review state; leaving it alone");
         }
         Ok(BotReviewResult::Done(ReviewStateOutcome::HumanReviewer)) => {
             tracing::info!(project_id = %job.project_id, pr = job.pr_number, "a human reviewer is assigned; leaving the review state to them");
