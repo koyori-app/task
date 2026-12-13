@@ -446,7 +446,12 @@ async fn only_grant(app: &TestApp, user_id: Uuid) -> personal_tokens::Model {
     grants.remove(0)
 }
 
-async fn set_token_expiry(app: &TestApp, grant_id: Uuid, kind: &str, at: chrono::DateTime<Utc>) {
+async fn set_token_expiry(
+    app: &TestApp,
+    grant_id: Uuid,
+    kind: oauth_tokens::TokenKind,
+    at: chrono::DateTime<Utc>,
+) {
     oauth_tokens::Entity::update_many()
         .col_expr(
             oauth_tokens::Column::ExpiresAt,
@@ -1962,7 +1967,7 @@ async fn concurrent_refreshes_yield_one_success_and_revoke_the_grant() {
     assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
     let live_refresh_tokens = oauth_tokens::Entity::find()
         .filter(oauth_tokens::Column::GrantId.eq(grant.id))
-        .filter(oauth_tokens::Column::Kind.eq(oauth_tokens::KIND_REFRESH))
+        .filter(oauth_tokens::Column::Kind.eq(oauth_tokens::TokenKind::Refresh))
         .filter(oauth_tokens::Column::ConsumedAt.is_null())
         .count(&app.state.db)
         .await
@@ -2082,22 +2087,22 @@ async fn expired_tokens_are_rejected_at_the_boundary() {
     // 期限の少し手前。遅い環境でも検査の前に切れない幅にする
     let soon = Utc::now() + Duration::seconds(10);
 
-    set_token_expiry(&app, grant.id, oauth_tokens::KIND_ACCESS, past).await;
+    set_token_expiry(&app, grant.id, oauth_tokens::TokenKind::Access, past).await;
     assert_eq!(
         mcp_status(&app, &tokens.access).await,
         StatusCode::UNAUTHORIZED
     );
-    set_token_expiry(&app, grant.id, oauth_tokens::KIND_ACCESS, soon).await;
+    set_token_expiry(&app, grant.id, oauth_tokens::TokenKind::Access, soon).await;
     assert_eq!(mcp_status(&app, &tokens.access).await, StatusCode::OK);
 
-    set_token_expiry(&app, grant.id, oauth_tokens::KIND_REFRESH, past).await;
+    set_token_expiry(&app, grant.id, oauth_tokens::TokenKind::Refresh, past).await;
     assert_eq!(
         oauth_error(refresh(&app, tokens.refresh()).await).await,
         invalid_grant()
     );
     // 期限切れは再利用ではないので、許可は取り消さない
     assert!(!only_grant(&app, fx.user.id).await.revoked);
-    set_token_expiry(&app, grant.id, oauth_tokens::KIND_REFRESH, soon).await;
+    set_token_expiry(&app, grant.id, oauth_tokens::TokenKind::Refresh, soon).await;
     tokens_of(refresh(&app, tokens.refresh()).await).await;
 }
 

@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use validator::Validate;
 
+use entity::webhooks::WebhookFormat;
 use entity::{webhook_deliveries, webhooks};
+
+use crate::or_unknown::OrUnknown;
 
 /// Webhook。secret は返さない（作成時の応答だけ [`CreateWebhookResponse`] で平文を返す）。
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -15,8 +18,8 @@ pub struct WebhookResponse {
     /// 一覧では管理者に完全な URL、それ以外には `[redacted]` を返す。
     pub url: String,
     pub events: Vec<String>,
-    /// `json` | `discord`
-    pub format: String,
+    #[schema(inline)]
+    pub format: OrUnknown<WebhookFormat>,
     pub is_active: bool,
     /// 打ち止めになった配信の連続回数。5 で `is_active` が false になる
     pub failure_streak: i16,
@@ -33,7 +36,7 @@ impl From<webhooks::Model> for WebhookResponse {
             project_id: model.project_id,
             url: "[redacted]".into(),
             events: model.events,
-            format: model.format,
+            format: model.format.into(),
             is_active: model.is_active,
             failure_streak: model.failure_streak,
             created_by: model.created_by,
@@ -70,8 +73,8 @@ pub struct CreateWebhookRequest {
     pub secret: String,
     /// 購読するイベント（1 つ以上）
     pub events: Vec<String>,
-    /// `json`（既定）| `discord`
-    pub format: Option<String>,
+    /// 省くと `json`
+    pub format: Option<WebhookFormat>,
 }
 
 /// 指定したものだけ変える。`is_active` を true に戻すと `failure_streak` も 0 に戻る。
@@ -81,7 +84,7 @@ pub struct UpdateWebhookRequest {
     pub url: Option<String>,
     pub secret: Option<String>,
     pub events: Option<Vec<String>>,
-    pub format: Option<String>,
+    pub format: Option<WebhookFormat>,
     pub is_active: Option<bool>,
 }
 

@@ -33,7 +33,18 @@ replace project_members.rs      "pub role: String,"                "pub role: su
 replace tenant_members.rs       "pub role: String,"                "pub role: super::super::tenant_members::TenantRole,"
 replace drive_files.rs          "pub storage_type: String,"        "pub storage_type: super::super::drive_files::StorageType,"
 replace drive_folder_shares.rs  "pub permission: String,"          "pub permission: super::super::drive_folder_shares::SharePermission,"
-replace personal_tokens.rs      "pub scopes: Json,"                "pub scopes: super::super::scopes::ScopeList,"
+replace users.rs                "pub account_kind: String,"        "pub account_kind: super::super::users::AccountKind,"
+replace webhooks.rs             "pub format: String,"              "pub format: super::super::webhooks::WebhookFormat,"
+replace forge_pull_requests.rs  "pub state: String,"               "pub state: super::super::forge_pull_requests::PullRequestState,"
+replace forge_pull_request_links.rs "pub source: String,"          "pub source: super::super::forge_pull_request_links::LinkSource,"
+replace forge_pull_request_roles.rs "pub role: String,"            "pub role: super::super::forge_pull_request_roles::PullRequestRole,"
+replace task_attachments.rs     "pub source: String,"              "pub source: super::super::task_attachments::AttachmentSource,"
+replace oauth_tokens.rs         "pub kind: String,"                "pub kind: super::super::oauth_tokens::TokenKind,"
+replace project_task_views.rs   "pub view_type: String,"           "pub view_type: super::super::project_task_views::ViewType,"
+replace github_issue_links.rs   "pub github_state: String,"        "pub github_state: super::super::github_issue_links::IssueState,"
+replace reactions.rs            "pub target_type: String,"         "pub target_type: super::super::reactions::TargetType,"
+replace audit_logs.rs           "pub actor_type: String,"          "pub actor_type: super::super::audit_logs::ActorType,"
+replace personal_tokens.rs      "pub scopes: Json,"              "pub scopes: super::super::scopes::ScopeList,"
 
 # These entities provide a custom ActiveModelBehavior (CHECK-constraint validation)
 # in their wrapper module, so drop the default impl emitted by sea-orm-cli to avoid

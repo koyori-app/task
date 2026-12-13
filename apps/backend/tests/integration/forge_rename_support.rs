@@ -102,7 +102,7 @@ async fn pull_request(
     .await;
     forge_pull_requests::ActiveModel {
         id: Set(id),
-        state: Set("open".into()),
+        state: Set(entity::forge_pull_requests::PullRequestState::Open),
         // 同じリポジトリの枝からの PR
         head_repo_owner: Set(Some(name.0.into())),
         head_repo_name: Set(Some(name.1.into())),
@@ -137,7 +137,7 @@ pub(crate) async fn seed(
         pull_request_id: Set(moved_pull_request),
         task_id: Set(task_id),
         closes: Set(false),
-        source: Set("body".into()),
+        source: Set(entity::forge_pull_request_links::LinkSource::Body),
         created_at: Set(Utc::now().into()),
     }
     .insert(&app.state.db)

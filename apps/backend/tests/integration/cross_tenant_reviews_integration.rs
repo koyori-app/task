@@ -371,7 +371,14 @@ async fn cross_tenant_reviews_filters_current_repository_and_pages_aggregates() 
     .await
     .unwrap();
     // ラウンドが指す PR 行（review_in が作った）に、webhook が入れる状態と作者を書く
-    for (repo, state, author) in [("current", "open", "Alice"), ("old", "closed", "")] {
+    for (repo, state, author) in [
+        (
+            "current",
+            forge_pull_requests::PullRequestState::Open,
+            "Alice",
+        ),
+        ("old", forge_pull_requests::PullRequestState::Closed, ""),
+    ] {
         let id = crate::common::review_pull_request(
             db,
             tp.project_id,
@@ -384,7 +391,7 @@ async fn cross_tenant_reviews_filters_current_repository_and_pages_aggregates() 
         .await;
         forge_pull_requests::ActiveModel {
             id: Set(id),
-            state: Set(state.into()),
+            state: Set(state),
             author_handle: Set(author.into()),
             ..Default::default()
         }

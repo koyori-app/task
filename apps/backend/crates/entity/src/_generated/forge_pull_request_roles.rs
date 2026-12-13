@@ -10,7 +10,7 @@ pub struct Model {
     pub pull_request_id: Uuid,
     #[sea_orm(primary_key, auto_increment = false)]
     pub task_id: Uuid,
-    pub role: String,
+    pub role: super::super::forge_pull_request_roles::PullRequestRole,
     pub set_by: Option<Uuid>,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,

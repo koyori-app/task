@@ -150,7 +150,7 @@ pub(crate) async fn links(app: &TestApp, task_id: Uuid) -> Vec<(String, bool)> {
         .await
         .expect("query links")
         .into_iter()
-        .map(|link| (link.source, link.closes))
+        .map(|link| (sea_orm::ActiveEnum::to_value(&link.source), link.closes))
         .collect()
 }
 
@@ -281,7 +281,10 @@ async fn pull_request_links_title_and_body_references() {
 
     let row = pr_row(&app, fx.tp.project_id, 87).await;
     assert_eq!(row.title, format!("feat: OAuth {key}-1"));
-    assert_eq!(row.state, "open");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Open
+    );
     assert_eq!(row.author_handle, "yupix");
     assert_eq!(
         row.head_sha.as_deref(),
@@ -574,7 +577,10 @@ async fn pull_request_generations_do_not_roll_back() {
     );
     deliver(&app, &fx, &stale).await.expect("stale edited");
     let row = pr_row(&app, fx.tp.project_id, 20).await;
-    assert_eq!(row.state, "merged");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Merged
+    );
     assert_eq!(row.title, "merged title");
     assert!(
         links(&app, second).await.is_empty(),
@@ -647,7 +653,10 @@ async fn pull_request_generations_do_not_roll_back() {
         .expect("retry same second");
     let row = pr_row(&app, fx.tp.project_id, 20).await;
     assert_eq!(row.title, "api title");
-    assert_eq!(row.state, "merged");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Merged
+    );
     assert_eq!(
         row.head_sha.as_deref(),
         Some("c0ffee0000000000000000000000000000000000")

@@ -18,11 +18,15 @@ use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
 use crate::openapi::CrudErrors;
+use entity::forge_pull_request_links::LinkSource;
+use entity::forge_pull_requests::PullRequestState;
 use entity::{forge_branch_links, forge_repositories, projects, tasks};
 use payload::forge::{
     LinkTaskPullRequestRequest, SetTaskPullRequestRoleRequest, TaskForgeBranch, TaskForgeCommit,
     TaskForgePullRequest, TaskForgePullRequestRef, TaskForgeResponse,
 };
+use payload::or_unknown::OrUnknown;
+use sea_orm::ActiveEnum;
 use service::forge::pull_requests::{PullRequestRole, pull_request_role};
 
 #[derive(FromQueryResult)]
@@ -36,7 +40,7 @@ struct PullRequestRow {
     number: i32,
     title: String,
     author_handle: String,
-    state: String,
+    state: PullRequestState,
     html_url: String,
     merged_at: Option<DateTime<Utc>>,
     merge_effects_processed_at: Option<DateTime<Utc>>,
@@ -54,7 +58,7 @@ struct PullRequestRow {
 struct PullRequestRefRow {
     owner: Uuid,
     number: i32,
-    state: String,
+    state: PullRequestState,
     html_url: String,
 }
 
@@ -69,7 +73,7 @@ fn group_pull_request_refs(
             .or_default()
             .push(TaskForgePullRequestRef {
                 number: row.number,
-                state: row.state,
+                state: row.state.into(),
                 html_url: row.html_url,
             });
     }
@@ -307,14 +311,21 @@ async fn task_pull_requests(
                 number: row.number,
                 title: row.title,
                 author_handle: row.author_handle,
-                state: row.state,
+                state: row.state.into(),
                 html_url: row.html_url,
                 merged_at: row.merged_at,
                 merge_effects_processed_at: row.merge_effects_processed_at,
                 commits_complete: row.commits_complete,
-                sources,
+                sources: sources
+                    .into_iter()
+                    .map(|source| match LinkSource::try_from_value(&source) {
+                        Ok(known) => known.into(),
+                        // CHECK があるので届かないが、読めない値で応答全体を落とさない
+                        Err(_) => OrUnknown::Unknown(source),
+                    })
+                    .collect(),
                 closes: row.closes,
-                role: role.as_str().to_owned(),
+                role: role.into(),
                 head_branch: row.head_branch,
                 unresolved: unresolved.get(&row.id).copied(),
             }
@@ -540,7 +551,7 @@ pub async fn set_task_pull_request_role(
         .await?;
     let task = resolve_task(&state, tenant_id, project_id, &id).await?;
 
-    let role = PullRequestRole::parse(&body.role).ok_or(AppError::BadRequest)?;
+    let role = body.role;
     if !service::forge::pull_requests::set_role(
         &state.db,
         task.id,

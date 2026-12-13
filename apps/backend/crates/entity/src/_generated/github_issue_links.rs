@@ -19,7 +19,7 @@ pub struct Model {
     pub github_updated_at: DateTimeWithTimeZone,
     pub pending_push: bool,
     pub updated_at: DateTimeWithTimeZone,
-    pub github_state: String,
+    pub github_state: super::super::github_issue_links::IssueState,
     pub last_synced_at: Option<DateTimeWithTimeZone>,
     #[sea_orm(
         belongs_to,
