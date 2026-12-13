@@ -147,6 +147,12 @@ pub async fn create_invitation(
     if users::is_bot_email(&email) {
         return Err(AppError::Forbidden);
     }
+    // `Owner` の行を作るのはテナントの作成だけ
+    if payload.role.is_owner() {
+        return Err(AppError::BadRequestDetail(
+            "owner-role-not-assignable".into(),
+        ));
+    }
     if is_member_email(&state.db, tenant_id, &email).await? {
         return Err(AppError::ConflictDetail("already-member".into()));
     }

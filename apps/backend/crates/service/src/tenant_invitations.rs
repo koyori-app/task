@@ -133,15 +133,15 @@ pub async fn list_received_invitations<C: ConnectionTrait>(
         JOIN tenants t ON t.id = i.tenant_id
         JOIN users u ON u.id = i.invited_by
         WHERE i.email = $1 AND i.expires_at > $2
-          AND t.owner_id <> $3
           AND NOT EXISTS (
               SELECT 1 FROM tenant_members m
               WHERE m.tenant_id = i.tenant_id AND m.user_id = $3
           )
-          AND (t.owner_id = i.invited_by OR EXISTS (
+          AND EXISTS (
               SELECT 1 FROM tenant_members m
-              WHERE m.tenant_id = i.tenant_id AND m.user_id = i.invited_by AND m.role = $4
-          ))
+              WHERE m.tenant_id = i.tenant_id AND m.user_id = i.invited_by
+                AND (m.role = 'Owner' OR m.role = $4)
+          )
         "#;
     let filter_values = [
         crate::email::normalize_email(email).into(),
@@ -264,12 +264,6 @@ pub async fn is_member_email<C: ConnectionTrait>(
     else {
         return Ok(false);
     };
-    let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await? else {
-        return Ok(false);
-    };
-    if tenant.owner_id == user.id {
-        return Ok(true);
-    }
     Ok(tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .filter(tenant_members::Column::UserId.eq(user.id))
@@ -291,7 +285,7 @@ pub async fn inviter_still_admin<C: ConnectionTrait>(
 }
 
 /// [`inviter_still_admin`] を、テナント行と招待者のメンバー行を `FOR SHARE` で押さえてから行う。
-/// 承諾のトランザクション内で使う。確かめた直後の降格・除名・オーナーの付け替えは、承諾が
+/// 承諾のトランザクション内で使う。確かめた直後の降格・除名は、承諾が
 /// 確定するまで待たされるので、外された直後の招待者の招待で入ることはない。
 pub async fn lock_and_check_inviter<C: ConnectionTrait>(
     txn: &C,
@@ -309,11 +303,8 @@ async fn check_inviter<C: ConnectionTrait>(
     if lock {
         tenant = tenant.lock_shared();
     }
-    let Some(tenant) = tenant.one(db).await? else {
+    if tenant.one(db).await?.is_none() {
         return Ok(false);
-    };
-    if tenant.owner_id == invitation.invited_by {
-        return Ok(true);
     }
     // ロールで絞らずに行を引く。Admin の行だけを押さえると、Member の行は押さえず、
     // 判定と並んだ昇格・降格の扱いが食い違うため
@@ -326,7 +317,7 @@ async fn check_inviter<C: ConnectionTrait>(
     Ok(member
         .one(db)
         .await?
-        .is_some_and(|member| member.role == TenantRole::Admin))
+        .is_some_and(|member| member.role.can_administer()))
 }
 
 /// トークンに対応する招待。期限切れも返す（呼び出し側で 410 と 404 を分けるため）。

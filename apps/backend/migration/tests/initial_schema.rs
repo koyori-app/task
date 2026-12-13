@@ -71,8 +71,8 @@ async fn down_refuses_to_drop_the_schema() {
     let db = scratch_db("initial_down").await;
     Migrator::up(&db, None).await.expect("up");
 
-    // 増分 3 本の down は別のトランザクションで確定するので、その索引と forge_repositories だけが消える
-    let err = Migrator::down(&db, Some(4)).await.expect_err("down");
+    // 増分 4 本の down は別のトランザクションで確定するので、その索引と forge_repositories だけが消える
+    let err = Migrator::down(&db, Some(5)).await.expect_err("down");
     assert!(err.to_string().contains("fresh"), "{err}");
     assert_eq!(table_count(&db).await, "63");
 }

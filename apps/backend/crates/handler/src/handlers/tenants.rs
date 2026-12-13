@@ -8,20 +8,21 @@ use axum::{
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
-    QuerySelect, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
 };
 
 use crate::AppState;
 use std::collections::HashMap;
 
-use crate::auth_helpers::guest_tenant_ids;
+use crate::auth_helpers::{guest_tenant_ids, require_tenant_owner_id};
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthMethod;
 use crate::extractors::AuthUser;
 use crate::openapi::{CrudErrors, TenantCreateErrors};
 use entity::{scopes::Scope, tenant_members, tenant_members::TenantRole, tenants};
 use payload::tenants::*;
+use service::access::tenant_owner_ids;
 use service::auth;
 use service::storage::StorageError;
 use service::tenant_icon;
@@ -46,6 +47,8 @@ pub async fn create_tenant(
     // PAT はテナントにバインドされているため、新規テナント作成はセッション専用とする
     auth.require_session()?;
     let id = Uuid::new_v4();
+    // テナントとオーナーの所属行は 1 つのトランザクションで作る（オーナーの居ないテナントを残さない）
+    let txn = state.db.begin().await?;
     let tenant = tenants::ActiveModel {
         id: Set(id),
         display_id: Set(payload.display_id),
@@ -55,15 +58,26 @@ pub async fn create_tenant(
         // 作成時は選ばせない。未設定のまま返し、画面が既定の絵文字を出す
         icon_emoji: Set(None),
         icon_storage_key: Set(None),
-        owner_id: Set(auth.user_id),
         drive_quota_bytes: Set(None),
         require_2fa: Set(false),
-        owner_department: Set(None),
-        owner_position: Set(None),
-        owner_team: Set(None),
     };
-    let model = tenant.insert(&state.db).await?;
-    Ok((StatusCode::CREATED, Json(model.into())))
+    let model = tenant.insert(&txn).await?;
+    tenant_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(id),
+        user_id: Set(auth.user_id),
+        role: Set(TenantRole::Owner),
+        department: Set(None),
+        position: Set(None),
+        team: Set(None),
+    }
+    .insert(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(TenantResponse::from_parts(model, auth.user_id)),
+    ))
 }
 
 #[axum::debug_handler]
@@ -82,7 +96,7 @@ pub async fn list_tenants(
     auth: AuthUser,
 ) -> Result<Json<Vec<TenantListItemResponse>>, AppError> {
     // テナント一覧は ensure_tenant_owner/access 不要。
-    // Session: 自分が所有するテナント + テナントメンバーとして参加しているテナント
+    // Session: 所属行のあるテナント（オーナーも `Owner` の行を持つ）
     //          + project-only の客分として関わるテナント（membership=Guest の印付き）。
     //          has_tenant_access が許可する経路と同じ条件で抽出する
     //          （ここが owner/member だけだと、客分は入れるプロジェクトがあるのに一覧に出ない）。
@@ -106,33 +120,30 @@ pub async fn list_tenants(
         .collect();
     let guest_ids = guest_tenant_ids(&state.db, auth.user_id).await?;
 
+    let related: Vec<Uuid> = joined_roles
+        .keys()
+        .chain(guest_ids.iter())
+        .copied()
+        .collect();
+    let owner_ids = tenant_owner_ids(&state.db, &related).await?;
     let items: Vec<TenantListItemResponse> = tenants::Entity::find()
-        .filter(
-            Condition::any()
-                .add(tenants::Column::OwnerId.eq(auth.user_id))
-                .add(
-                    tenants::Column::Id.is_in(
-                        joined_roles
-                            .keys()
-                            .chain(guest_ids.iter())
-                            .copied()
-                            .collect::<Vec<_>>(),
-                    ),
-                ),
-        )
+        .filter(tenants::Column::Id.is_in(related))
         .all(&state.db)
         .await?
         .into_iter()
         .map(|tenant| {
-            let membership = if tenant.owner_id == auth.user_id {
-                TenantMembershipKind::Owner
-            } else if joined_roles.contains_key(&tenant.id) {
-                TenantMembershipKind::Member
-            } else {
-                TenantMembershipKind::Guest
-            };
             let member_role = joined_roles.get(&tenant.id).cloned();
-            TenantListItemResponse::from_parts(tenant, membership, member_role)
+            let membership = match &member_role {
+                Some(role) if role.is_owner() => TenantMembershipKind::Owner,
+                Some(_) => TenantMembershipKind::Member,
+                None => TenantMembershipKind::Guest,
+            };
+            // Owner の行が欠けたテナントが 1 つあっても、ほかのテナントへ入れるよう一覧は落とさない
+            let owner_id = owner_ids.get(&tenant.id).copied();
+            if owner_id.is_none() {
+                tracing::error!(tenant_id = %tenant.id, "tenant has no owner row");
+            }
+            TenantListItemResponse::from_parts(tenant, owner_id, membership, member_role)
         })
         .collect();
     // PAT は、さらに結び付けたテナントに絞る。束縛は「どのテナントを触れるか」の制限であって
@@ -172,7 +183,8 @@ pub async fn get_tenant(
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok(Json(tenant.into()))
+    let owner_id = require_tenant_owner_id(&state.db, id).await?;
+    Ok(Json(TenantResponse::from_parts(tenant, owner_id)))
 }
 
 #[axum::debug_handler]
@@ -203,7 +215,7 @@ pub async fn update_tenant(
     let updated =
         tenant_icon::update_tenant(&state.db, state.storage.as_ref(), id, auth.user_id, payload)
             .await?;
-    Ok(Json(updated.into()))
+    Ok(Json(TenantResponse::from_parts(updated, auth.user_id)))
 }
 
 #[axum::debug_handler]
@@ -242,7 +254,7 @@ pub async fn upload_tenant_icon(
         file,
     )
     .await?;
-    Ok(Json(updated.into()))
+    Ok(Json(TenantResponse::from_parts(updated, auth.user_id)))
 }
 
 #[axum::debug_handler]
