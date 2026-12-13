@@ -313,6 +313,37 @@ pub async fn github_one<C: ConnectionTrait>(
         .transpose()
 }
 
+/// 同じホストの同じリポジトリを連携している、**他の**プロジェクトの連携行。
+///
+/// 同じリポジトリとは、GitHub は `owner/name`（大文字小文字を区別しない）、Forgejo と GitLab は
+/// リポジトリの id（`repo_id`）が同じことで、どちらも `host_url` が同じものに限る。
+pub async fn other_projects_on_same_repo<C: ConnectionTrait>(
+    db: &C,
+    integration: &Integration,
+) -> Result<Vec<Integration>, DbErr> {
+    let query = match integration {
+        Integration::Github(row) => by_repo_ci(
+            GITHUB_HOST,
+            GITHUB_HOST_URL,
+            &row.repo_owner,
+            &row.repo_name,
+        ),
+        Integration::Forgejo(row) => forge_integrations::Entity::find()
+            .filter(forge_integrations::Column::Host.eq(FORGEJO_HOST))
+            .filter(forge_integrations::Column::HostUrl.eq(row.host_url.as_str()))
+            .filter(forge_integrations::Column::RepoId.eq(row.repo_id)),
+        Integration::Gitlab(row) => forge_integrations::Entity::find()
+            .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
+            .filter(forge_integrations::Column::HostUrl.eq(row.host_url.as_str()))
+            .filter(forge_integrations::Column::RepoId.eq(row.repo_id)),
+    };
+    let models = query
+        .filter(forge_integrations::Column::ProjectId.ne(integration.project_id()))
+        .all(db)
+        .await?;
+    resolve(db, models).await
+}
+
 /// プロジェクトの連携行（ホストを問わない）
 pub async fn find_for_project<C: ConnectionTrait>(
     db: &C,

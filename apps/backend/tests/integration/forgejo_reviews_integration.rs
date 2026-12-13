@@ -709,3 +709,244 @@ async fn a_temporary_forgejo_failure_fails_the_job_but_a_permanent_one_does_not(
         fx.app.cleanup_user(reviewer).await;
     }
 }
+
+// ── 同じリポジトリを連携した、task の別のプロジェクト（TASK-756） ─────────────────────
+//
+// 承認・変更要求はレビュワー本人の名義で、ホストでは人ごとに最後の一件が効く。同じ人が二つの
+// プロジェクトのレビュワーだと、プロジェクト A が出した変更要求を、指摘の無いプロジェクト B の
+// 要約が承認で上書きしうる。承認する前に、他のプロジェクトの未解決の指摘の有無を確かめる。
+
+mod other_projects {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    type Store = Arc<Mutex<Vec<Value>>>;
+
+    /// 本人の名義で出したレビューを控え、一覧にそのまま返す（一覧は Bot と本人の両方に答える）。
+    async fn mount_stateful_reviews(fj: &ForgejoMock) -> Store {
+        let store: Store = Arc::default();
+        for auth in [user_auth(), bot_auth()] {
+            let listed = store.clone();
+            Mock::given(method("GET"))
+                .and(path(reviews_path(fj)))
+                .and(header("authorization", auth.as_str()))
+                .respond_with(move |req: &wiremock::Request| {
+                    let page = req
+                        .url
+                        .query_pairs()
+                        .find(|(k, _)| k == "page")
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let all = listed.lock().expect("lock").clone();
+                    let items = if page == 1 { all.clone() } else { Vec::new() };
+                    ResponseTemplate::new(200)
+                        .insert_header("x-total-count", all.len().to_string())
+                        .set_body_json(items)
+                })
+                .mount(&fj.server)
+                .await;
+        }
+        let posted = store.clone();
+        Mock::given(method("POST"))
+            .and(path(reviews_path(fj)))
+            .and(header("authorization", user_auth().as_str()))
+            .respond_with(move |req: &wiremock::Request| {
+                let sent: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let state = match sent["event"].as_str() {
+                    Some("APPROVED") => "APPROVED",
+                    Some("REQUEST_CHANGES") => "REQUEST_CHANGES",
+                    _ => return ResponseTemplate::new(422),
+                };
+                let mut reviews = posted.lock().expect("lock");
+                let id = reviews.len() as i64 + 1;
+                let review = json!({
+                    "id": id, "state": state, "dismissed": false, "body": sent["body"],
+                    "user": { "id": REVIEWER_FORGEJO_ID, "login": "reviewer" },
+                    "commit_id": sent["commit_id"],
+                });
+                reviews.push(review.clone());
+                ResponseTemplate::new(200).set_body_json(review)
+            })
+            .mount(&fj.server)
+            .await;
+        store
+    }
+
+    struct Two {
+        fx: Fixture,
+        a: TestTenantProject,
+        store: Store,
+    }
+
+    /// 同じ人 U が所有する二つのプロジェクト。B（`fx.tp`）は `OWNER/NAME`、A は `other` の連携先
+    /// （既定は同じリポジトリ）。U は Forgejo に連携済み。
+    async fn setup_two(fj: &ForgejoMock, other: Option<(&str, &str, i64, Option<&str>)>) -> Two {
+        // 要約のジョブを何度回しても PR の head は変わらない（`mount_bot` の既定は 2 回目から head が進む）
+        Mock::given(method("GET"))
+            .and(path(fj.api(&format!("/repos/{OWNER}/{NAME}/pulls/{PR}"))))
+            .and(header("authorization", bot_auth().as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pr_json(9999, HEAD)))
+            .with_priority(1)
+            .mount(&fj.server)
+            .await;
+        mount_bot(fj, 9999).await;
+        let store = mount_stateful_reviews(fj).await;
+        let fx = setup(fj).await;
+        link_forgejo(&fx, FORGEJO_USER_TOKEN, 3600).await;
+        let a = fx.app.insert_tenant_project(fx.reviewer).await;
+        let (owner, name, repo_id, host) = other.unwrap_or((OWNER, NAME, REPO_ID, None));
+        crate::common::insert_forgejo_integration(
+            &fx.app.state.db,
+            a.project_id,
+            host.unwrap_or(&fx.host_url),
+            owner,
+            name,
+            repo_id,
+            fx.reviewer,
+        )
+        .await;
+        Two { fx, a, store }
+    }
+
+    impl Two {
+        async fn round(&self, tp: &TestTenantProject, pr: i32, head: &str, severity: &str) {
+            let res = self
+                .fx
+                .app
+                .post_json_with_session(
+                    &format!(
+                        "/v1/tenants/{}/projects/{}/reviews",
+                        tp.tenant_id, tp.project_id
+                    ),
+                    json!({
+                        "pr_number": pr,
+                        "head_sha": head,
+                        "summary": "総評",
+                        "findings": [{ "severity": severity, "title": "指摘", "body": "本文" }],
+                    }),
+                )
+                .await;
+            assert_eq!(res.status(), StatusCode::CREATED);
+        }
+
+        async fn run(&self, tp: &TestTenantProject) {
+            job::review_summary::process(
+                job::ReviewSummaryJob {
+                    project_id: tp.project_id,
+                    pr_number: PR,
+                    repo_owner: OWNER.into(),
+                    repo_name: NAME.into(),
+                    host: "forgejo".into(),
+                    host_url: self.fx.host_url.clone(),
+                },
+                Data::new(job_state(&self.fx.app)),
+            )
+            .await
+            .expect("summary job");
+        }
+
+        fn states(&self) -> Vec<String> {
+            self.store
+                .lock()
+                .expect("lock")
+                .iter()
+                .map(|r| r["state"].as_str().unwrap_or_default().to_string())
+                .collect()
+        }
+
+        async fn resolve_findings(&self, project_id: Uuid) {
+            let ids: Vec<Uuid> = entity::reviews::Entity::find()
+                .filter(entity::reviews::Column::ProjectId.eq(project_id))
+                .all(&self.fx.app.state.db)
+                .await
+                .expect("reviews")
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            entity::review_findings::Entity::update_many()
+                .col_expr(
+                    entity::review_findings::Column::State,
+                    sea_orm::sea_query::Expr::value(
+                        entity::review_findings::FindingState::Verified,
+                    ),
+                )
+                .filter(entity::review_findings::Column::ReviewId.is_in(ids))
+                .exec(&self.fx.app.state.db)
+                .await
+                .expect("resolve findings");
+        }
+
+        async fn finish(self) {
+            let reviewer = self.fx.reviewer;
+            self.fx.app.cleanup_user(reviewer).await;
+        }
+    }
+
+    /// A が U の名義で出した変更要求を、指摘の無い B の要約が承認で上書きしない。A が片付けば承認される。
+    #[tokio::test]
+    async fn another_projects_change_request_is_not_overridden_by_an_approval() {
+        let fj = ForgejoMock::start().await;
+        let two = setup_two(&fj, None).await;
+        two.round(&two.a, PR, HEAD, "high").await;
+        two.round(&two.fx.tp, PR, HEAD, "low").await;
+
+        two.run(&two.a).await;
+        assert_eq!(two.states(), ["REQUEST_CHANGES"], "A が変更を求める");
+
+        two.run(&two.fx.tp).await;
+        two.run(&two.fx.tp).await;
+        assert_eq!(
+            two.states(),
+            ["REQUEST_CHANGES"],
+            "A の High が残る間、B の要約は承認で上書きしない"
+        );
+
+        two.resolve_findings(two.a.project_id).await;
+        two.run(&two.fx.tp).await;
+        assert_eq!(
+            two.states(),
+            ["REQUEST_CHANGES", "APPROVED"],
+            "A が片付けば承認される"
+        );
+        two.finish().await;
+    }
+
+    /// 他のプロジェクトの指摘が数えられるのは、同じホスト・リポジトリ・PR・head で High / Medium が未解決の時だけ。
+    async fn other_project_case(
+        other: Option<(&str, &str, i64, Option<&str>)>,
+        pr: i32,
+        head: &str,
+        severity: &str,
+        approved: bool,
+    ) {
+        let fj = ForgejoMock::start().await;
+        let two = setup_two(&fj, other).await;
+        two.round(&two.a, pr, head, severity).await;
+        two.round(&two.fx.tp, PR, HEAD, "low").await;
+        two.run(&two.fx.tp).await;
+        let expected: &[&str] = if approved { &["APPROVED"] } else { &[] };
+        assert_eq!(two.states(), expected);
+        two.finish().await;
+    }
+
+    macro_rules! cases {
+        ($($name:ident($($arg:expr),* $(,)?);)*) => {
+            $(
+                #[tokio::test]
+                async fn $name() {
+                    other_project_case($($arg),*).await
+                }
+            )*
+        };
+    }
+
+    cases! {
+        a_high_on_the_same_head_blocks_the_approval(None, PR, HEAD, "high", false);
+        a_medium_on_the_same_head_blocks_the_approval(None, PR, HEAD, "medium", false);
+        a_low_does_not_block(None, PR, HEAD, "low", true);
+        another_repository_is_not_counted(Some(("org", "other", REPO_ID + 10, None)), PR, HEAD, "high", true);
+        another_host_is_not_counted(Some((OWNER, NAME, REPO_ID, Some("https://other-forgejo.example.com"))), PR, HEAD, "high", true);
+        another_pull_request_is_not_counted(None, PR + 1, HEAD, "high", true);
+        another_head_is_not_counted(None, PR, LATER_HEAD, "high", true);
+    }
+}

@@ -1004,6 +1004,21 @@ async fn update_summary(
         snapshot.latest_head_sha.as_deref(),
         snapshot.latest_reviewer_id,
     ) {
+        // 同じリポジトリを連携した別のプロジェクトが、同じ head に未解決の High / Medium を持つ間は
+        // 承認しない（承認し直しも同じ）。承認は本人の名義で、そのプロジェクトが出した変更要求を
+        // 上書きしてしまう。確かめられない時は承認せず、ジョブの再試行に任せる
+        if let Some(integration) = integration
+            && service::reviews::other_project_blocks_at_head(
+                &state.db,
+                integration,
+                job.pr_number,
+                commit_sha,
+            )
+            .await?
+        {
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, "another project still has unresolved findings at this head; not approving");
+            return Ok(());
+        }
         approve_as_reviewer(
             job,
             state,

@@ -1464,6 +1464,38 @@ pub fn blocking_count(counts: &[(FindingSeverity, FindingState, u64)]) -> u64 {
         .sum()
 }
 
+/// 同じリポジトリを連携している**他の**プロジェクトが、この PR の `head_sha` に未解決の
+/// High / Medium を持つか。返すのは有無だけで、他のプロジェクトの指摘の題・本文・id は読まない
+/// （読むのは重大度と状態ごとの件数の集計だけ）。
+///
+/// 承認も変更要求もレビュワー本人の名義で、ホストでは人ごとに最後の一件が効く。同じ人が二つの
+/// プロジェクトのレビュワーだと、一方が出した変更要求を、指摘の無い他方の要約が承認で上書きしうる。
+/// 承認する前にこれを確かめ、あれば承認しない。
+///
+/// 数えるのは、最新のラウンドがこの `head_sha` に出ているプロジェクトだけ（そのプロジェクトの
+/// 要約が変更を求めるのも、この head のときだけ）。別のリポジトリ・ホスト・PR・head の指摘は数えない。
+/// 件数の定義は [`blocking_count`] に任せ、SQL には書き写さない。
+pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
+    db: &C,
+    integration: &Integration,
+    pr_number: i32,
+    head_sha: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    for other in integration::other_projects_on_same_repo(db, integration).await? {
+        let project_id = other.project_id();
+        let repo = RepoRef::from_integration(Some(&other));
+        let latest = latest_head_sha(db, project_id, &repo, pr_number).await?;
+        if latest.as_deref() != Some(head_sha) {
+            continue;
+        }
+        let counts = severity_state_counts(db, project_id, &repo, pr_number).await?;
+        if blocking_count(&counts) > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// マージ判定の表示区分。上から順に最初に当たったものを返す（仕様 §5）。
 pub fn review_gate(
     linked: bool,
