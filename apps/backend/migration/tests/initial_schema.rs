@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::Database;
-use support::{rows, scratch_db, scratch_url, table_count};
+use support::{rows, scratch_db, scratch_url, steps_down_to, table_count};
 
 #[tokio::test]
 async fn up_creates_the_whole_schema_and_is_idempotent() {
@@ -71,8 +71,10 @@ async fn down_refuses_to_drop_the_schema() {
     let db = scratch_db("initial_down").await;
     Migrator::up(&db, None).await.expect("up");
 
-    // 増分 4 本の down は別のトランザクションで確定するので、その索引と forge_repositories だけが消える
-    let err = Migrator::down(&db, Some(5)).await.expect_err("down");
+    // 後ろの増分の down は別のトランザクションで確定するので、その索引と forge_repositories だけが消える
+    let err = Migrator::down(&db, Some(steps_down_to("m20261210120000_initial_schema")))
+        .await
+        .expect_err("down");
     assert!(err.to_string().contains("fresh"), "{err}");
     assert_eq!(table_count(&db).await, "63");
 }

@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db};
+use support::{rows, scratch_db, steps_down_to};
 
 const OWNER_INDEX: &str = "CREATE UNIQUE INDEX idx_tenant_members_owner ON public.tenant_members \
      USING btree (tenant_id) WHERE ((role)::text = 'Owner'::text)";
@@ -255,7 +255,12 @@ async fn down_restores_the_owner_columns_and_up_migrates_again() {
     let before = rows(&db, OWNERS_BEFORE).await;
     Migrator::up(&db, None).await.expect("up");
 
-    Migrator::down(&db, Some(1)).await.expect("down 1");
+    Migrator::down(
+        &db,
+        Some(steps_down_to("m20261210160000_tenant_owner_member")),
+    )
+    .await
+    .expect("down");
 
     // オーナーと所属は tenants の列だけで up の前と同じに読める
     assert_eq!(rows(&db, OWNERS_DOWN).await, before);

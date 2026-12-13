@@ -50,3 +50,16 @@ pub async fn table_count(db: &DatabaseConnection) -> String {
 pub async fn versions(db: &DatabaseConnection) -> Vec<String> {
     rows(db, "SELECT version FROM seaql_migrations ORDER BY 1").await
 }
+
+/// `name` の migration まで（それ自身を含めて）戻す `Migrator::down` の段数。
+/// 後ろに migration を足しても、試験の段数を直さずに済むよう位置から求める
+pub fn steps_down_to(name: &str) -> u32 {
+    use migration::Migrator;
+    use sea_orm_migration::{MigrationName, MigratorTrait};
+    let migrations = Migrator::migrations();
+    let pos = migrations
+        .iter()
+        .position(|m| m.name() == name)
+        .unwrap_or_else(|| panic!("migration {name} not found"));
+    u32::try_from(migrations.len() - pos).expect("steps")
+}

@@ -11,15 +11,14 @@ use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::entity::prelude::Json;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, prelude::Uuid,
+    prelude::Uuid,
 };
 use sha2::Sha256;
 
 use crate::error::AppError;
 use crate::settings::Settings;
 use common::notifications::{TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED};
-use entity::review_findings::FindingState;
-use entity::{projects, review_finding_transitions, reviews, users, webhook_deliveries, webhooks};
+use entity::{projects, reviews, users, webhook_deliveries, webhooks};
 
 pub const EVENT_TASK_CREATED: &str = "task.created";
 pub const EVENT_COMMENT_CREATED: &str = "comment.created";
@@ -277,6 +276,7 @@ pub async fn emit<C: ConnectionTrait>(
             last_error: Set(None),
             delivered_at: Set(None),
             created_at: Set(now.into()),
+            actor_id: Set(Some(actor_id)),
         }
         .insert(db)
         .await?;
@@ -324,53 +324,6 @@ pub(crate) fn is_discord_snowflake(id: &str) -> bool {
     !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-async fn resolve_review_actor_id<C: ConnectionTrait>(
-    db: &C,
-    payload: &Json,
-) -> Result<Option<Uuid>, AppError> {
-    if let Some(actor_id) = payload
-        .pointer("/actor/id")
-        .and_then(Json::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-    {
-        return Ok(Some(actor_id));
-    }
-    // `review.finding_changed` は `actor` をユーザー名の文字列で持つ
-    if let Some(username) = payload.get("actor").and_then(Json::as_str)
-        && !username.is_empty()
-        && let Some(user) = users::Entity::find()
-            .filter(users::Column::Username.eq(username))
-            .one(db)
-            .await?
-    {
-        return Ok(Some(user.id));
-    }
-    // 配信前に実行者がユーザー名を変えたときは遷移履歴から引く
-    if let Some(finding_id) = payload
-        .get("finding_id")
-        .and_then(Json::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-    {
-        let mut query = review_finding_transitions::Entity::find()
-            .filter(review_finding_transitions::Column::FindingId.eq(finding_id));
-        if let Some(to_state) = payload
-            .get("to")
-            .and_then(Json::as_str)
-            .and_then(|s| s.parse::<FindingState>().ok())
-        {
-            query = query.filter(review_finding_transitions::Column::ToState.eq(to_state));
-        }
-        if let Some(transition) = query
-            .order_by_desc(review_finding_transitions::Column::CreatedAt)
-            .one(db)
-            .await?
-        {
-            return Ok(Some(transition.actor_id));
-        }
-    }
-    Ok(None)
-}
-
 /// レビュー系イベントの Discord Webhook 送信時にメンションする Discord 利用者 ID を返す。
 ///
 /// 送信時に引くことで、`format=json` の payload や配信履歴に Discord の利用者 ID を残さず、
@@ -380,6 +333,7 @@ pub async fn review_discord_mentions<C: ConnectionTrait>(
     project_id: Uuid,
     event: &str,
     payload: &Json,
+    actor_id: Option<Uuid>,
 ) -> Result<Vec<String>, AppError> {
     let include_round_subscribers = match event {
         EVENT_REVIEW_ROUND_CREATED => true,
@@ -400,7 +354,14 @@ pub async fn review_discord_mentions<C: ConnectionTrait>(
     else {
         return Ok(Vec::new());
     };
-    let actor_id = resolve_review_actor_id(db, payload).await?;
+    // 操作者は配信に積んだ利用者 ID で除く。列を足す前に積んだ配信は payload の `actor.id` に頼る
+    // （`review.finding_changed` の `actor` はユーザー名なので、その配信では除けない）
+    let actor_id = actor_id.or_else(|| {
+        payload
+            .pointer("/actor/id")
+            .and_then(Json::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    });
     crate::notifications::review_discord_mentions(db, &review, actor_id, include_round_subscribers)
         .await
 }

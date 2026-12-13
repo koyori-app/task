@@ -210,6 +210,7 @@ async fn send(
             webhook.project_id,
             &delivery.event,
             &delivery.payload,
+            delivery.actor_id,
         )
         .await
         .map_err(|e| format!("resolve discord mentions: {e}"))?;

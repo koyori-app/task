@@ -1175,9 +1175,41 @@ async fn discord_review_webhooks_mention_opted_in_participants_excluding_actor()
         .await;
     assert_eq!(patched.status(), StatusCode::OK);
 
+    // 配信までに操作者（member）が名前を変え、レビュワー（owner）がその旧名を使っても、
+    // 操作者はユーザー名ではなく配信に積んだ利用者 ID で除く（users.username は一意でない）
+    let rename = |id: Uuid, name: String| {
+        let db = fx.app.state.db.clone();
+        async move {
+            entity::users::ActiveModel {
+                id: Set(id),
+                username: Set(name),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .expect("rename");
+        }
+    };
+    let username = |id: Uuid| {
+        let db = fx.app.state.db.clone();
+        async move {
+            entity::users::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .expect("user")
+                .expect("user")
+                .username
+        }
+    };
+    let (owner_name, member_name) = (username(owner.id).await, username(member.id).await);
+    rename(member.id, format!("renamed-{member_name}")).await;
+    rename(owner.id, member_name.clone()).await;
+
     job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
         .await
         .expect("sweep fixed");
+    rename(owner.id, owner_name).await;
+    rename(member.id, member_name).await;
 
     let discord_reqs = discord_server.received_requests().await.expect("discord");
     assert_eq!(discord_reqs.len(), 2);

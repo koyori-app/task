@@ -5,7 +5,7 @@ use migration::Migrator;
 use migration::squash::{APALIS, INITIAL};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, versions};
+use support::{rows, scratch_db, steps_down_to, versions};
 
 const INDEXDEFS: [&str; 2] = [
     "CREATE UNIQUE INDEX idx_oauth_connections_provider_login ON public.oauth_connections \
@@ -114,8 +114,13 @@ async fn fresh_database_gets_both_indexes_and_down_drops_them() {
     Migrator::up(&db, None).await.expect("up");
     assert_eq!(indexdefs(&db).await, INDEXDEFS);
 
-    // 後ろの増分（forge_repositories・reviews の FK・オーナーの所属行）と合わせて 4 本戻す
-    Migrator::down(&db, Some(4)).await.expect("down 4");
+    // 後ろの増分と合わせて restore_unique_indexes まで戻す
+    Migrator::down(
+        &db,
+        Some(steps_down_to("m20261210130000_restore_unique_indexes")),
+    )
+    .await
+    .expect("down");
     assert!(indexdefs(&db).await.is_empty());
     assert_eq!(versions(&db).await, [APALIS, INITIAL]);
 
