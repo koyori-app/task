@@ -340,6 +340,18 @@ pub struct TaskListResponse {
     pub next_cursor: Option<String>,
 }
 
+/// 表示用 ID で引いたタスク（`GET /v1/tenants/by-display-id/{display_id}/projects/by-key/{project_key}/tasks/{id}`）。
+///
+/// タスク取得と同じ [`TaskDetailResponse`] に、解決したテナントの ID を足す（プロジェクトの ID は
+/// `project_id` にある）。表示用 ID からの解決を、続く要求で繰り返さずに済む。
+#[derive(Serialize, ToSchema, serde::Deserialize)]
+pub struct TaskByDisplayIdsResponse {
+    /// テナントの ID
+    pub tenant_id: Uuid,
+    #[serde(flatten)]
+    pub task: TaskDetailResponse,
+}
+
 #[derive(Serialize, ToSchema, serde::Deserialize)]
 pub struct TaskDetailResponse {
     #[serde(flatten)]

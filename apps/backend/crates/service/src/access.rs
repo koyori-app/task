@@ -16,6 +16,17 @@ use entity::tenant_members::TenantRole;
 use entity::{project_members, projects, tenant_members, tenants, users};
 use sea_orm::sea_query::Expr;
 
+/// プロジェクト一覧に出しうるプロジェクト（そのテナントの、個人プロジェクトでない物）。
+///
+/// プロジェクト一覧（`list_projects`）と、表示用 ID でタスクを引く口（`get_task_by_display_ids`）が
+/// 同じ規則を使うために、ここに一つだけ置く。誰に見えるかの絞り込みはこの外で行う
+/// （一覧は所属と明示の指定で絞り、タスクの口は `ensure_tenant_access` が決める）。
+pub fn listable_projects(tenant_id: Uuid) -> sea_orm::Select<projects::Entity> {
+    projects::Entity::find()
+        .filter(projects::Column::TenantId.eq(tenant_id))
+        .filter(projects::Column::IsPersonal.eq(false))
+}
+
 /// その人のこのテナントでのロール。所属行が無ければ `None`。
 ///
 /// オーナーの判定はここを通す（`Owner` の行は 1 テナントに 1 行）。

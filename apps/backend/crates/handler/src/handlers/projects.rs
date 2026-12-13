@@ -214,9 +214,7 @@ pub async fn list_projects(
         .ensure_tenant_access_or_guest_scope(&state, tenant_id)
         .await?
     {
-        let list = projects::Entity::find()
-            .filter(projects::Column::TenantId.eq(tenant_id))
-            .filter(projects::Column::IsPersonal.eq(false))
+        let list = service::access::listable_projects(tenant_id)
             .filter(projects::Column::Id.is_in(guest_project_ids.into_iter().collect::<Vec<_>>()))
             .all(&state.db)
             .await?;
@@ -225,9 +223,7 @@ pub async fn list_projects(
         ));
     }
     if is_tenant_owner(&state.db, tenant_id, auth.user_id).await? {
-        let list = projects::Entity::find()
-            .filter(projects::Column::TenantId.eq(tenant_id))
-            .filter(projects::Column::IsPersonal.eq(false))
+        let list = service::access::listable_projects(tenant_id)
             .all(&state.db)
             .await?;
         return Ok(Json(
@@ -237,9 +233,7 @@ pub async fn list_projects(
 
     // テナントメンバーには、メンバーを 1 人も指定していないプロジェクトと
     // 自分が指定されたプロジェクトを返す（#568）
-    let candidates = projects::Entity::find()
-        .filter(projects::Column::TenantId.eq(tenant_id))
-        .filter(projects::Column::IsPersonal.eq(false))
+    let candidates = service::access::listable_projects(tenant_id)
         .all(&state.db)
         .await?;
 
