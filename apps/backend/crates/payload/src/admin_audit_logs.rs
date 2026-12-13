@@ -3,7 +3,9 @@ use sea_orm::prelude::Uuid;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use entity::audit_logs;
+use entity::audit_logs::{self, ActorType};
+
+use crate::or_unknown::OrUnknown;
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -33,7 +35,8 @@ pub struct AuditLogResponse {
     pub id: Uuid,
     #[schema(value_type = Option<String>, format = "uuid", nullable)]
     pub actor_id: Option<Uuid>,
-    pub actor_type: String,
+    #[schema(inline)]
+    pub actor_type: OrUnknown<ActorType>,
     pub action: String,
     pub resource_type: String,
     pub resource_id: String,
@@ -53,7 +56,7 @@ impl From<audit_logs::Model> for AuditLogResponse {
         Self {
             id: model.id,
             actor_id: model.actor_id,
-            actor_type: model.actor_type,
+            actor_type: model.actor_type.into(),
             action: model.action,
             resource_type: model.resource_type,
             resource_id: model.resource_id,

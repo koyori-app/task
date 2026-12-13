@@ -4,7 +4,7 @@
 //! - 自動の判定: 題の末尾の `(KEY-N)`・クローズキーワード・手動リンクの「マージしたら完了」が実装、ほかは言及
 //! - 手の上書きは PR イベントで戻らず、リンクを外すと一緒に消える
 //! - 役割は表示だけに使い、マージ時の自動完了は変えない
-//! - `PUT …/role` の 200 / 400 / 403 / 404
+//! - `PUT …/role` の 200 / 403 / 404 / 422
 //! - `head_branch`、コミットの `body` と `pull_requests`、ブランチの `pull_requests`
 
 use crate::common::TestApp;
@@ -495,7 +495,7 @@ async fn set_role_authorization_and_validation() {
         token.clone(),
     )
     .await;
-    assert_eq!(status, 400, "知らない役割: {error}");
+    assert_eq!(status, 422, "知らない役割は本文の読み取りで拒む: {error}");
     assert!(
         role_rows(&app, task).await.is_empty(),
         "拒否した要求は行を作らない"

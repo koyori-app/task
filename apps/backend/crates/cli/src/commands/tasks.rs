@@ -713,7 +713,12 @@ fn format_pull_request(pull_request: &TaskForgePullRequest) -> String {
         pull_request_name(pull_request),
         pull_request.state,
         if pull_request.closes { "closes" } else { "-" },
-        pull_request.sources.join(","),
+        pull_request
+            .sources
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
         pull_request.title,
     )
 }
@@ -2719,7 +2724,10 @@ mod tests {
         let mut pull_request: TaskForgePullRequest =
             serde_json::from_value(linked_pull_request(1, "acme/app", 87)).unwrap();
         pull_request.closes = true;
-        pull_request.sources = vec!["body".into(), "manual".into()];
+        pull_request.sources = vec![
+            entity::forge_pull_request_links::LinkSource::Body.into(),
+            entity::forge_pull_request_links::LinkSource::Manual.into(),
+        ];
         assert_eq!(
             format_pull_request(&pull_request),
             "acme/app#87\topen\tcloses\tbody,manual\tt"

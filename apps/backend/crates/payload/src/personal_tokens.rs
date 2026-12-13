@@ -5,6 +5,7 @@ use utoipa::ToSchema;
 use validator::Validate;
 
 use crate::or_unknown::OrUnknown;
+use entity::users::AccountKind;
 use entity::{personal_tokens, scopes::Scope, scopes::ScopeList};
 
 /// 1 本の PAT を結び付けられるテナント数の上限。作成時にテナントごとの権限判定が走る。
@@ -65,8 +66,8 @@ pub struct PersonalTokenIdentityResponse {
     pub user_id: Uuid,
     pub username: String,
     #[serde(default = "crate::users::default_account_kind")]
-    #[schema(required = false)]
-    pub account_kind: String,
+    #[schema(inline, required = false)]
+    pub account_kind: OrUnknown<AccountKind>,
     /// この PAT が結び付けられたテナント（昇順）。鍵だけ渡された自動化クライアントが
     /// 行き先（/v1/tenants/{id}/... の {id}）を自力で知るための欄。旧サーバーの応答には
     /// 無いので、読む側は `bound_tenant_ids()` を使う
@@ -207,7 +208,7 @@ mod legacy_identity_tests {
             "username": "legacy", "tenant_id": sea_orm::prelude::Uuid::new_v4(), "scopes": ["read:task"],
             "allowed_project_ids": null, "expires_at": null
         })).expect("legacy PAT identity");
-        assert_eq!(identity.account_kind, "human");
+        assert_eq!(identity.account_kind, super::AccountKind::Human);
         // 旧サーバーは tenant_id だけを返す。1 件として読める
         assert_eq!(
             identity.bound_tenant_ids(),
@@ -245,7 +246,7 @@ mod tests {
             name: "bot".into(),
             user_id: Uuid::from_u128(2),
             username: "yupix".into(),
-            account_kind: "human".into(),
+            account_kind: AccountKind::Human.into(),
             tenant_ids,
             tenant_id,
             scopes: vec![],

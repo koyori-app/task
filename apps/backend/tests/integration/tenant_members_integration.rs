@@ -935,7 +935,7 @@ async fn explicit_projects_hide_projects_the_caller_cannot_see() {
 /// 個人 Inbox の自動生成行は、客分の口にならない。
 ///
 /// Inbox を初めて開くと本人の `project_members` 行が自動で入る。この行は管理者が手で置いた
-/// 明示 ACE ではなく、在籍中の入口は `is_personal` 分岐が担う。除名の後まで効かせると、
+/// 明示 ACE ではなく、在籍中の入口は 個人プロジェクトの分岐が担う。除名の後まで効かせると、
 /// テナントを去った人がそのテナントの Inbox に客分として入り続け、テナント一覧に
 /// Guest として出てしまう。
 #[tokio::test]

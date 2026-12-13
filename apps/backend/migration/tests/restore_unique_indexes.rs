@@ -12,7 +12,7 @@ const INDEXDEFS: [&str; 2] = [
      USING btree (provider, instance_url, provider_login) NULLS NOT DISTINCT \
      WHERE (provider_login IS NOT NULL)",
     "CREATE UNIQUE INDEX idx_projects_personal_owner ON public.projects \
-     USING btree (tenant_id, personal_owner_id) WHERE (is_personal = true)",
+     USING btree (tenant_id, personal_owner_id) WHERE (personal_owner_id IS NOT NULL)",
 ];
 const HOLDERS: &str =
     "SELECT provider_user_id::text FROM oauth_connections WHERE provider_login = 'dup' ORDER BY 1";
@@ -93,6 +93,24 @@ async fn project(
         id(300 + n),
         id(tenant),
         personal_owner.is_some(),
+        quoted(personal_owner.map(id).as_deref()),
+    ))
+    .await
+    .map(|_| ())
+}
+
+/// 全部流した DB（`is_personal` の列が無い）用の [`project`]
+async fn project_now(
+    db: &DatabaseConnection,
+    n: u32,
+    tenant: u32,
+    personal_owner: Option<u32>,
+) -> Result<(), DbErr> {
+    db.execute_unprepared(&format!(
+        "INSERT INTO projects (id, name, tenant_id, key, personal_owner_id)
+         VALUES ('{}', 'p{n}', '{}', 'K{n}', {})",
+        id(300 + n),
+        id(tenant),
         quoted(personal_owner.map(id).as_deref()),
     ))
     .await
@@ -234,11 +252,15 @@ async fn indexes_refuse_duplicates_only() {
         .await
         .expect("no login");
 
-    project(&db, 1, 101, Some(1)).await.expect("personal");
+    project_now(&db, 1, 101, Some(1)).await.expect("personal");
     refused(
-        project(&db, 2, 101, Some(1)).await,
+        project_now(&db, 2, 101, Some(1)).await,
         "idx_projects_personal_owner",
     );
-    project(&db, 3, 102, Some(1)).await.expect("other tenant");
-    project(&db, 4, 101, Some(2)).await.expect("other owner");
+    project_now(&db, 3, 102, Some(1))
+        .await
+        .expect("other tenant");
+    project_now(&db, 4, 101, Some(2))
+        .await
+        .expect("other owner");
 }

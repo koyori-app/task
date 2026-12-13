@@ -697,7 +697,6 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
                     "G{}",
                     &project_id.simple().to_string()[..8].to_uppercase()
                 )),
-                is_personal: Set(false),
                 personal_owner_id: Set(None),
                 inherit_tenant_members: Set(true),
                 default_status_id: Set(None),

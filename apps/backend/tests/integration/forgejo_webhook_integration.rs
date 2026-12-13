@@ -407,7 +407,10 @@ async fn push_and_pull_request_events_link_and_move_the_task() {
     assert_eq!(fx.post("pull_request", &merged, Some(SECRET)).await, 200);
     fx.run_jobs().await;
     assert_eq!(fx.task_status().await, fx.done);
-    assert_eq!(fx.pull_requests().await.pop().expect("row").state, "merged");
+    assert_eq!(
+        fx.pull_requests().await.pop().expect("row").state,
+        entity::forge_pull_requests::PullRequestState::Merged
+    );
 }
 
 #[tokio::test]

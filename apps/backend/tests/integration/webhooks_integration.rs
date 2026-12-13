@@ -447,6 +447,87 @@ async fn rejects_unsafe_url_and_short_secret() {
     );
 }
 
+/// 値の外の `format` は本文の読み取りで 422 になり、行を作らない・変えない。
+/// 省くと `json`。権限の無い利用者の正しい要求は 403 のまま。
+#[tokio::test]
+async fn format_outside_the_set_is_rejected_before_writing() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    let url = "https://203.0.113.10/hook";
+    let count = |fx: &Fixture| {
+        let db = fx.app.state.db.clone();
+        let project_id = fx.project_id;
+        async move {
+            webhooks::Entity::find()
+                .filter(webhooks::Column::ProjectId.eq(project_id))
+                .all(&db)
+                .await
+                .expect("load webhooks")
+                .len()
+        }
+    };
+
+    let res = fx
+        .app
+        .post_json_with_session(
+            &fx.webhooks_path(),
+            serde_json::json!({"url": url, "secret": SECRET, "events": ["task.created"], "format": "xml"}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(count(&fx).await, 0, "拒否した作成は行を作らない");
+
+    // 対照: discord と、省いたときの json
+    let discord = fx.create_webhook(url, &["task.created"], "discord").await;
+    let res = fx
+        .app
+        .post_json_with_session(
+            &fx.webhooks_path(),
+            serde_json::json!({"url": url, "secret": SECRET, "events": ["task.created"]}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let omitted: serde_json::Value = res.json().await.expect("json");
+    assert_eq!(omitted["format"], "json");
+
+    let res = fx
+        .app
+        .put_json_with_session(
+            &format!("{}/{discord}", fx.webhooks_path()),
+            serde_json::json!({"format": "xml"}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        fx.webhook(discord).await.format,
+        webhooks::WebhookFormat::Discord,
+        "拒否した更新は行を変えない"
+    );
+    let res = fx
+        .app
+        .put_json_with_session(
+            &format!("{}/{discord}", fx.webhooks_path()),
+            serde_json::json!({"format": "json"}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated: serde_json::Value = res.json().await.expect("json");
+    assert_eq!(updated["format"], "json");
+
+    // 422 が権限の検査を置き換えていない
+    fx.login(&member).await;
+    let res = fx
+        .app
+        .post_json_with_session(
+            &fx.webhooks_path(),
+            serde_json::json!({"url": url, "secret": SECRET, "events": ["task.created"], "format": "discord"}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    fx.login(&owner).await;
+    assert_eq!(count(&fx).await, 2);
+}
+
 /// 他プロジェクトの Webhook ID は 404（存在を漏らさない）。
 #[tokio::test]
 async fn other_project_webhook_is_not_found() {

@@ -86,11 +86,14 @@ async fn ready_for_review_moves_implementations_and_not_mentions_or_finished_tas
     deliver(&app, &fx, &event).await.unwrap();
     assert_eq!(status(&app, ids[0]).await, fx.status_id);
     let pr = pr_row(&app, fx.tp.project_id, 611).await;
-    for (index, role) in [(2, "mention"), (6, "implementation")] {
+    for (index, role) in [
+        (2, forge_pull_request_roles::PullRequestRole::Mention),
+        (6, forge_pull_request_roles::PullRequestRole::Implementation),
+    ] {
         forge_pull_request_roles::ActiveModel {
             pull_request_id: Set(pr.id),
             task_id: Set(ids[index]),
-            role: Set(role.into()),
+            role: Set(role),
             set_by: Set(Some(fx.owner_id)),
             created_at: Set(chrono::Utc::now().into()),
             updated_at: Set(chrono::Utc::now().into()),

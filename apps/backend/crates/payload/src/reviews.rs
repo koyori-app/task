@@ -495,7 +495,8 @@ pub struct ReviewedPullRequest {
     pub last_reviewed_at: Option<DateTime<Utc>>,
     /// ホスト上の PR の状態（`open` / `closed` / `merged` / `unknown`）。
     /// PR 行（`forge_pull_requests`）が無い、または webhook をまだ受けていなければ `unknown`
-    pub state: String,
+    #[schema(schema_with = reviewed_pr_state_schema)]
+    pub state: OrUnknown<entity::forge_pull_requests::PullRequestState>,
     #[schema(value_type = Option<String>, format = "date-time")]
     pub merged_at: Option<DateTime<Utc>>,
     /// マージ時の副作用を処理した時刻。`state = merged` で null なら未適用
@@ -618,6 +619,13 @@ impl OrUnknown<FindingSeverity> {
             Self::Unknown(raw) => raw,
         }
     }
+}
+
+/// `ReviewedPullRequest.state` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。
+fn reviewed_pr_state_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+    crate::or_unknown::described_schema::<entity::forge_pull_requests::PullRequestState>(
+        "ホスト上の PR の状態（`open` / `closed` / `merged` / `unknown`）。\nPR 行（`forge_pull_requests`）が無い、または webhook をまだ受けていなければ `unknown`",
+    )
 }
 
 /// `gate` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。

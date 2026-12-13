@@ -101,7 +101,7 @@ pub async fn get_dashboard(
         .filter(projects::Column::TenantId.eq(tenant_id))
         .filter(
             Condition::any()
-                .add(projects::Column::IsPersonal.eq(false))
+                .add(projects::Column::PersonalOwnerId.is_null())
                 .add(projects::Column::PersonalOwnerId.eq(auth.user_id)),
         )
         .order_by_asc(projects::Column::Name)
@@ -204,7 +204,7 @@ ORDER BY a.created_at DESC, a.id DESC LIMIT 3
     for row in recent {
         let user_id: Option<Uuid> = row.try_get("", "user_id")?;
         let username: Option<String> = row.try_get("", "username")?;
-        let account_kind: Option<String> = row.try_get("", "account_kind")?;
+        let account_kind: Option<entity::users::AccountKind> = row.try_get("", "account_kind")?;
         activities.push(DashboardActivity {
             activity: ActivityItem {
                 id: row.try_get("", "id")?,
@@ -215,7 +215,9 @@ ORDER BY a.created_at DESC, a.id DESC LIMIT 3
                     .with_timezone(&Utc),
                 user: user_id.map(|id| ActivityUser {
                     id,
-                    account_kind: account_kind.unwrap_or_else(|| "human".into()),
+                    account_kind: account_kind
+                        .unwrap_or(entity::users::AccountKind::Human)
+                        .into(),
                     name: username.unwrap_or_else(|| "unknown".into()),
                 }),
             },
