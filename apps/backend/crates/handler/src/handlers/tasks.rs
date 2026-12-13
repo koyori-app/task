@@ -33,13 +33,12 @@ use payload::task_query::*;
 use payload::tasks::*;
 use service::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use service::db::is_postgres_unique_violation;
-use service::notifications::{
-    notify_assigned, notify_description_mentioned, notify_status_changed,
-};
+use service::notifications::{notify_assigned, notify_description_mentioned};
 use service::task_activities::{
     extract_mentions, priority_label, record_activity, record_label_diff, status_name,
     task_label_entries,
 };
+use service::task_events::{TaskEvent, TaskEventContext, dispatch};
 use service::task_query::{filter, matches, parse, resolve};
 use service::task_responses::{build_task_response, build_task_responses};
 use service::task_types;
@@ -93,15 +92,17 @@ async fn record_task_field_activities<C: ConnectionTrait>(
     {
         let from = status_name(db, before.status_id).await?;
         let to = status_name(db, new_status_id).await?;
-        record_activity(
+        dispatch(
             db,
-            task_id,
-            Some(user_id),
-            "status_changed",
-            serde_json::json!({ "from": from, "to": to }),
+            &TaskEventContext {
+                project_id,
+                task_id,
+                actor_id: Some(user_id),
+                notify: true,
+            },
+            TaskEvent::StatusChanged { from, to },
         )
         .await?;
-        notify_status_changed(db, project_id, task_id, Some(user_id), &from, &to).await?;
     }
     if let Some(new_rule) = payload.require_all_assignees_done
         && new_rule != before.require_all_assignees_done

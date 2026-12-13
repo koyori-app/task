@@ -14,8 +14,8 @@ use sea_orm::{
 
 use crate::custom_fields::ensure_required_custom_fields;
 use crate::error::AppError;
-use crate::notifications::notify_status_changed;
 use crate::task_activities::record_activity;
+use crate::task_events::{TaskEvent, TaskEventContext, dispatch};
 use entity::{project_statuses, task_assignees, tasks};
 use payload::tasks::{ASSIGNEES_NOT_DONE, COMPLETION_NOT_REQUIRED, TASK_ALREADY_DONE};
 
@@ -194,15 +194,20 @@ pub async fn complete_assignee<C: ConnectionTrait>(
     active.completed_at = Set(Some(completed_at.unwrap_or_else(|| now.into())));
     active.updated_at = Set(now.into());
     let task = active.update(txn).await?;
-    record_activity(
+    dispatch(
         txn,
-        task_id,
-        Some(user_id),
-        "status_changed",
-        serde_json::json!({ "from": from, "to": done.name }),
+        &TaskEventContext {
+            project_id,
+            task_id,
+            actor_id: Some(user_id),
+            notify: true,
+        },
+        TaskEvent::StatusChanged {
+            from,
+            to: done.name,
+        },
     )
     .await?;
-    notify_status_changed(txn, project_id, task_id, Some(user_id), &from, &done.name).await?;
     let pending_push = crate::github::sync::mark_pending_push(txn, task_id).await?;
     Ok(CompletionOutcome { task, pending_push })
 }

@@ -28,6 +28,7 @@ use service::db::is_postgres_unique_violation;
 use service::task_activities::{
     record_activity, record_label_diff, status_name, task_label_entries,
 };
+use service::task_events::{TaskEvent, TaskEventContext, dispatch};
 use std::collections::{HashMap, HashSet};
 
 const BULK_MAX_TASKS: usize = 100;
@@ -633,12 +634,16 @@ async fn apply_bulk_update(
             };
             let from = status_name(&txn, snapshot.status_id).await?;
             let to = status_name(&txn, status_id).await?;
-            record_activity(
+            dispatch(
                 &txn,
-                task_id,
-                Some(user_id),
-                "status_changed",
-                serde_json::json!({ "from": from, "to": to }),
+                &TaskEventContext {
+                    project_id,
+                    task_id,
+                    actor_id: Some(user_id),
+                    // 一括更新は通知しない（docs/dev/features/tasks/7.extensions.md）
+                    notify: false,
+                },
+                TaskEvent::StatusChanged { from, to },
             )
             .await?;
         }
