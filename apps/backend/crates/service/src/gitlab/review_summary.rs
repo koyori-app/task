@@ -8,10 +8,7 @@
 //! `bulk_publish` で状態だけを付ける。
 
 use common::cache::redis::RedisConnection;
-use common::forge_repo::GITLAB_HOST;
-use entity::forge_integrations;
 use forge_gitlab::{GitlabClient, GitlabError, Note, ProjectRef, ReviewerState};
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 use super::quick_actions::escape_note;
@@ -129,49 +126,6 @@ pub fn decide_bot_review(
     } else {
         BotReview::Leave
     }
-}
-
-/// 同じ GitLab の同じ MR を連携している**他の** task のプロジェクトが、この head に未解決の
-/// High / Medium を持つか。返すのは有無だけで、他のプロジェクトの指摘は読み出さない。
-///
-/// Bot は GitLab のインスタンスで一人なので、変更の要求は MR にただ一つしか付かない。
-/// 一方、要約は task のプロジェクトごとに判じる。プロジェクト A が付けた変更の要求を、指摘の
-/// 無いプロジェクト B の要約が外さないよう、外す前にこれを確かめる。
-///
-/// 数えるのは、同じ `host_url`・`repo_id` の連携を持つ別のプロジェクトのうち、最新のラウンドが
-/// この `head_sha` に出ているもの（そのプロジェクトの要約が付けるのも、この head のときだけ）。
-/// 別のリポジトリ・別のホスト・別の head の指摘は数えない。件数の定義は
-/// [`crate::reviews::blocking_count`] に任せ、SQL には書き写さない。
-pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
-    db: &C,
-    project_id: Uuid,
-    host_url: &str,
-    repo_id: i64,
-    pr_number: i32,
-    head_sha: &str,
-) -> Result<bool, DbErr> {
-    // 連携行は名前を持たず、リポジトリの行（`forge_repositories`）を指す。名前はそこから引く
-    let models = forge_integrations::Entity::find()
-        .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
-        .filter(forge_integrations::Column::HostUrl.eq(host_url))
-        .filter(forge_integrations::Column::RepoId.eq(repo_id))
-        .filter(forge_integrations::Column::ProjectId.ne(project_id))
-        .all(db)
-        .await?;
-    for other in crate::forge::integration::resolve(db, models).await? {
-        let other_project = other.project_id();
-        let repo = crate::reviews::RepoRef::from_integration(Some(&other));
-        let latest = crate::reviews::latest_head_sha(db, other_project, &repo, pr_number).await?;
-        if latest.as_deref() != Some(head_sha) {
-            continue;
-        }
-        let counts =
-            crate::reviews::severity_state_counts(db, other_project, &repo, pr_number).await?;
-        if crate::reviews::blocking_count(&counts) > 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Bot の review の状態を変える MR と、Bot の利用者 id。

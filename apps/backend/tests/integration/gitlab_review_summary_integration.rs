@@ -1277,3 +1277,300 @@ cases! {
         low_page2_429_retried("low", 429, true);
     }
 }
+
+// ── Bot の review の状態を変える区間のロック ─────────────────────────────────────
+// 要約はプロジェクトごとに走るので、同じ MR を連携する別のプロジェクトのジョブが並ぶ。付与と解除は
+// MR ごとのロックで直列になり、区間に入った後に読み直して決める。順は時間ではなく、Postgres の
+// ロックの待ちを見て進める。
+
+impl Fx {
+    fn review_key(&self) -> service::reviews::ForgePullRequestKey<'_> {
+        service::reviews::ForgePullRequestKey {
+            host: "gitlab",
+            host_url: &self.gitlab.url,
+            repo_id: Some(REPO_ID),
+            owner: OWNER,
+            name: "app",
+            number: MR,
+        }
+    }
+
+    /// 試験の手でロックを握る（ジョブの区間と同じ鍵）
+    async fn hold_lock(&self) -> (sea_orm::DatabaseTransaction, i32) {
+        let txn = service::reviews::lock_review_state(
+            &self.app.state.db,
+            &self.review_key(),
+            service::reviews::REVIEW_STATE_LOCK_TIMEOUT,
+        )
+        .await
+        .expect("hold the lock");
+        let pid: i32 = sea_orm::ConnectionTrait::query_one_raw(
+            &txn,
+            sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid",
+            ),
+        )
+        .await
+        .expect("pid")
+        .expect("row")
+        .try_get("", "pid")
+        .expect("pid value");
+        (txn, pid)
+    }
+
+    async fn run_with(
+        &self,
+        project_id: Uuid,
+        limits: service::reviews::ReviewStateLimits,
+    ) -> Result<(), String> {
+        job::review_summary::process_with_limits(
+            job::ReviewSummaryJob {
+                project_id,
+                pr_number: MR,
+                repo_owner: OWNER.into(),
+                repo_name: "app".into(),
+                host: "gitlab".into(),
+                host_url: self.gitlab.url.clone(),
+            },
+            Data::new(job_state(&self.app)),
+            limits,
+        )
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    /// `pid` の握るロックを、誰かが待つようになるまで見る。待たれなければ（ジョブが待たずに済んだ）false
+    async fn wait_until_someone_waits_on(&self, pid: i32) -> bool {
+        for _ in 0..1000 {
+            let row = sea_orm::ConnectionTrait::query_one_raw(
+                &self.app.state.db,
+                sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked",
+                    [pid.into()],
+                ),
+            )
+            .await
+            .expect("blocked")
+            .expect("row");
+            if row.try_get::<bool>("", "blocked").expect("blocked value") {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// この DB で、区間のロック（クラス）が誰かに握られるまで見る
+    async fn wait_until_the_section_lock_is_held(&self) -> bool {
+        for _ in 0..1000 {
+            let row = sea_orm::ConnectionTrait::query_one_raw(
+                &self.app.state.db,
+                sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                     AND granted AND classid::bigint = $1 \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database())) \
+                     AS held",
+                    [i64::from(service::reviews::REVIEW_STATE_LOCK_CLASS).into()],
+                ),
+            )
+            .await
+            .expect("held")
+            .expect("row");
+            if row.try_get::<bool>("", "held").expect("held value") {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// この DB への接続の数
+    async fn connections(&self) -> i64 {
+        sea_orm::ConnectionTrait::query_one_raw(
+            &self.app.state.db,
+            sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database()",
+            ),
+        )
+        .await
+        .expect("connections")
+        .expect("row")
+        .try_get("", "n")
+        .expect("count")
+    }
+
+    async fn mount_request_flow(&self) {
+        self.mount_all().await;
+        self.mount_reviewers(json!([])).await;
+        self.mount_publish().await;
+    }
+}
+
+/// B が「他のプロジェクトに未解決は無い」と読んだ後に A が変更の要求を付け、その後に B が外す、という
+/// 順は成り立たない。B は区間の前でロックを待ち、待つ間に A の同じ head に High が入れば、
+/// ロックを取った後に読み直して外さない。
+#[tokio::test]
+async fn a_clear_waits_for_the_lock_and_rereads_the_other_projects() {
+    let fx = setup().await;
+    let b = fx.other_project(&fx.gitlab.url, REPO_ID).await;
+    fx.mount_requested().await;
+    fx.submit_round_in(&b, MR, HEAD, "low").await;
+    let (held, pid) = fx.hold_lock().await;
+
+    let (result, waited) = tokio::join!(fx.run_in(b.project_id), async {
+        let waited = fx.wait_until_someone_waits_on(pid).await;
+        // B が待つ間に、A の同じ head に High が入る（A の要約が変更の要求を付けた後と同じ）
+        fx.submit_round("high", "総評").await;
+        held.commit().await.expect("release");
+        waited
+    });
+    result.expect("project B");
+    assert!(waited, "B は区間の前でロックを待つ");
+    assert!(
+        fx.publishes().await.is_empty(),
+        "B は読み直して、A の変更の要求を外さない"
+    );
+    fx.assert_only_state_changes().await;
+}
+
+/// 付与の側も同じロックを待つ。握られている間は撃たず、外れてから撃つ。
+#[tokio::test]
+async fn a_request_waits_for_the_lock() {
+    let fx = setup().await;
+    fx.mount_request_flow().await;
+    fx.submit_round("high", "総評").await;
+    let (held, pid) = fx.hold_lock().await;
+
+    let (result, (waited, during)) = tokio::join!(fx.run(), async {
+        let waited = fx.wait_until_someone_waits_on(pid).await;
+        let during = fx.publishes().await.len();
+        held.commit().await.expect("release");
+        (waited, during)
+    });
+    result.expect("project A");
+    assert!(waited, "A は区間の前でロックを待つ");
+    assert_eq!(during, 0, "握られている間は撃たない");
+    assert_eq!(
+        fx.publishes().await,
+        vec![json!({ "reviewer_state": REQUESTED })]
+    );
+}
+
+/// 付与の側は、ロックを取った後に自分の未解決を読み直す。待つ間に片付けば付けない。
+#[tokio::test]
+async fn a_request_rereads_its_own_findings_after_the_lock() {
+    let fx = setup().await;
+    fx.mount_request_flow().await;
+    fx.submit_round("high", "総評").await;
+    let (held, pid) = fx.hold_lock().await;
+
+    let (result, waited) = tokio::join!(fx.run(), async {
+        let waited = fx.wait_until_someone_waits_on(pid).await;
+        fx.resolve_findings(fx.tp.project_id).await;
+        held.commit().await.expect("release");
+        waited
+    });
+    result.expect("project A");
+    assert!(waited, "A は区間の前でロックを待つ");
+    assert!(fx.publishes().await.is_empty(), "片付いた後に付けない");
+}
+
+/// 区間（forge の読み → 撃つ → 確かめ）が上限を越えると、rollback でロックを外して Err にする。
+/// 握っている間は他方は入れず、外れた後は入れる。
+#[tokio::test]
+async fn a_slow_section_times_out_and_releases_the_lock() {
+    let fx = setup().await;
+    fx.mount_all().await;
+    // reviewer の一覧が返ってこない forge（区間の上限より遅い）
+    fx.mount(
+        "GET",
+        fx.mr_path("/reviewers"),
+        ResponseTemplate::new(200)
+            .set_body_json(json!([]))
+            .set_delay(std::time::Duration::from_secs(20)),
+    )
+    .await;
+    fx.mount_publish().await;
+    fx.submit_round("high", "総評").await;
+    let limits = service::reviews::ReviewStateLimits {
+        lock_timeout: std::time::Duration::from_secs(1),
+        section_timeout: std::time::Duration::from_millis(1500),
+    };
+
+    let (result, (held_by_job, refused)) =
+        tokio::join!(fx.run_with(fx.tp.project_id, limits), async {
+            let held_by_job = fx.wait_until_the_section_lock_is_held().await;
+            // 握っている間は、他方は入れない（短い上限で断られる）
+            let refused = service::reviews::lock_review_state(
+                &fx.app.state.db,
+                &fx.review_key(),
+                std::time::Duration::from_millis(200),
+            )
+            .await
+            .is_err();
+            (held_by_job, refused)
+        });
+    assert!(held_by_job, "ジョブが区間のロックを握る");
+    assert!(refused, "握っている間は入れない");
+    let err = result.expect_err("区間の上限で Err");
+    assert!(err.contains("timed out"), "{err}");
+    // 外れた後は入れる
+    service::reviews::lock_review_state(
+        &fx.app.state.db,
+        &fx.review_key(),
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .expect("released")
+    .commit()
+    .await
+    .expect("commit");
+    assert!(fx.publishes().await.is_empty());
+}
+
+/// 一つの MR に多くのプロジェクトのジョブが並んでも、握り手は自分の transaction だけで読めて詰まらず、
+/// 外せば全てのジョブが済む（輪にならない）。待ち手は 1 本ずつ接続を握るので、一つの process で同時に
+/// 走る要約のジョブの数（worker の concurrency、既定 1）は pool（既定 10 本）より小さく保つ。ここでは
+/// pool の内（待ち手 6・握り手 1・見張り 1）で並べる。
+#[tokio::test]
+async fn many_projects_waiting_on_one_mr_do_not_starve_the_holder() {
+    let fx = setup().await;
+    fx.mount_requested().await;
+    let mut others = Vec::new();
+    for _ in 0..6 {
+        let other = fx.other_project(&fx.gitlab.url, REPO_ID).await;
+        fx.submit_round_in(&other, MR, HEAD, "low").await;
+        others.push(other);
+    }
+    fx.submit_round("high", "総評").await;
+    let before = fx.connections().await;
+    let (held, pid) = fx.hold_lock().await;
+
+    let runs = futures::future::join_all(others.iter().map(|other| fx.run_in(other.project_id)));
+    let (results, (waited, peak)) = tokio::join!(runs, async {
+        let waited = fx.wait_until_someone_waits_on(pid).await;
+        let mut peak = 0;
+        for _ in 0..20 {
+            peak = peak.max(fx.connections().await);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // 握り手は自分の transaction で読める（pool を待たない）
+        sea_orm::ConnectionTrait::execute_unprepared(&held, "SELECT 1")
+            .await
+            .expect("the holder still reads");
+        held.commit().await.expect("release");
+        (waited, peak)
+    });
+    eprintln!("connections: before {before}, peak while waiting {peak}");
+    assert!(waited);
+    for result in results {
+        result.expect("job");
+    }
+    // A の High が残るので、どのプロジェクトの要約も外さない
+    assert!(fx.publishes().await.is_empty());
+}

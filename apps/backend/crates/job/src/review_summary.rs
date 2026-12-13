@@ -248,6 +248,15 @@ async fn enqueue_best_effort_after(
 }
 
 pub async fn process(job: ReviewSummaryJob, state: Data<JobState>) -> Result<(), BoxDynError> {
+    process_with_limits(job, state, service::reviews::ReviewStateLimits::default()).await
+}
+
+/// [`process`] の本体。Bot の review の状態を変える区間の上限（`limits`）を試験で縮められるよう分けてある
+pub async fn process_with_limits(
+    job: ReviewSummaryJob,
+    state: Data<JobState>,
+    limits: service::reviews::ReviewStateLimits,
+) -> Result<(), BoxDynError> {
     // 印とロックの鍵は**投入時のリポジトリ**。実行時の連携先で引き直すと、投入側が
     // 立てた印と別のキーを触ることになり、元の印が TTL のあいだ残ってそのリポジトリの
     // 遷移が合流で捨てられる（コメントが古いまま止まる）
@@ -311,7 +320,15 @@ pub async fn process(job: ReviewSummaryJob, state: Data<JobState>) -> Result<(),
         return Ok(());
     };
 
-    let result = update_summary(&job, &state, integration.as_ref(), &repo, &repo_key).await;
+    let result = update_summary(
+        &job,
+        &state,
+        integration.as_ref(),
+        &repo,
+        &repo_key,
+        &limits,
+    )
+    .await;
 
     if let Err(e) = service::github::review_summary_queue::release_update_lock(
         &state.redis_client,
@@ -747,6 +764,7 @@ async fn update_summary(
     integration: Option<&Integration>,
     repo: &service::reviews::RepoRef,
     repo_key: &str,
+    limits: &service::reviews::ReviewStateLimits,
 ) -> Result<(), BoxDynError> {
     // 状態を読む前に落とす。順序を逆にすると、読んだ後・落とす前の遷移が
     // 合流で捨てられて要約に出ない。先に落として取りこぼす側は
@@ -1000,41 +1018,25 @@ async fn update_summary(
         bot_user_id,
     } = &forge
     {
-        let mut decision = service::gitlab::review_summary::decide_bot_review(
+        let decision = service::gitlab::review_summary::decide_bot_review(
             pr_is_open,
             snapshot.merge_ready(),
             snapshot.blocking,
             snapshot.head_is_fresh(),
         );
-        if let Some(head_sha) = snapshot.latest_head_sha.as_deref() {
-            // Bot は GitLab のインスタンスで一人で、変更の要求は MR にただ一つ。同じ MR を連携している
-            // 他のプロジェクトが同じ head に未解決の指摘を持つ間は、そちらが付けたものを外さない。
-            // 読めない時は外さずジョブの再試行に任せる（外した後は付け直せないため）
-            if decision == service::gitlab::review_summary::BotReview::ClearRequest
-                && service::gitlab::review_summary::other_project_blocks_at_head(
-                    &state.db,
-                    job.project_id,
-                    &integration.host_url,
-                    integration.repo_id,
-                    job.pr_number,
-                    head_sha,
-                )
-                .await?
-            {
-                tracing::info!(project_id = %job.project_id, pr = job.pr_number, "another project still has unresolved findings at this head; leaving the bot's change request");
-                decision = service::gitlab::review_summary::BotReview::Leave;
-            }
-            apply_bot_review(
+        if let Some(head_sha) = snapshot.latest_head_sha.as_deref()
+            && decision != service::gitlab::review_summary::BotReview::Leave
+        {
+            change_bot_review_in_section(
                 job,
                 state,
+                integration,
                 bot,
-                &service::gitlab::review_summary::ReviewTarget {
-                    repo_id: integration.repo_id,
-                    number: job.pr_number,
-                    bot_user_id: *bot_user_id,
-                },
+                *bot_user_id,
+                repo,
                 head_sha,
                 decision,
+                limits,
             )
             .await?;
         }
@@ -1112,6 +1114,92 @@ async fn update_summary(
         .await?;
     }
     Ok(())
+}
+
+/// GitLab の Bot の review の状態を変える区間。同じ MR を連携する全てのプロジェクトのジョブで、付与と
+/// 解除を MR ごとのロック（[`service::reviews::lock_review_state`]）で直列にする。ロックを取った後に
+/// 読み直して決め直し、forge の読み → 撃つ → 確かめの読み直しの全てを区間の内で行う。区間全体は
+/// `limits.section_timeout` で包み、越えたら rollback でロックを外して Err（ジョブの再試行）にする。
+/// 区間の内の DB の読みは全て、ロックを持つ transaction で行う。
+#[allow(clippy::too_many_arguments)]
+async fn change_bot_review_in_section(
+    job: &ReviewSummaryJob,
+    state: &JobState,
+    integration: &GitlabIntegration,
+    bot: &service::gitlab::client::GitlabClient,
+    bot_user_id: i64,
+    repo: &service::reviews::RepoRef,
+    head_sha: &str,
+    decision: service::gitlab::review_summary::BotReview,
+    limits: &service::reviews::ReviewStateLimits,
+) -> Result<(), BoxDynError> {
+    use service::gitlab::review_summary::BotReview;
+    let key = service::reviews::ForgePullRequestKey {
+        host: service::forge::integration::GITLAB_HOST,
+        host_url: &integration.host_url,
+        repo_id: Some(integration.repo_id),
+        owner: &integration.repo_owner,
+        name: &integration.repo_name,
+        number: job.pr_number,
+    };
+    let txn = service::reviews::lock_review_state(&state.db, &key, limits.lock_timeout).await?;
+    let section = async {
+        let mut decision = decision;
+        // Bot は GitLab のインスタンスで一人で、変更の要求は MR にただ一つ。同じ MR を連携している
+        // 他のプロジェクトが同じ head に未解決の指摘を持つ間は、そちらが付けたものを外さない。
+        // ロックを取った後に読み直す（読んでから外すまでの間に、他方が付けることが無いように）。
+        // 読めない時は外さずジョブの再試行に任せる（外した後は付け直せないため）
+        if decision == BotReview::ClearRequest
+            && service::reviews::other_project_blocks_at_head(&txn, job.project_id, &key, head_sha)
+                .await?
+        {
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, "another project still has unresolved findings at this head; leaving the bot's change request");
+            decision = BotReview::Leave;
+        }
+        // 付与の側も、ロックを取った後に自分の未解決を読み直す（片付いた後に付けない）
+        if decision == BotReview::RequestChanges
+            && !service::reviews::project_blocks_at_head(
+                &txn,
+                job.project_id,
+                repo,
+                job.pr_number,
+                head_sha,
+            )
+            .await?
+        {
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, "the findings were resolved before the lock was taken; not requesting changes");
+            decision = BotReview::Leave;
+        }
+        apply_bot_review(
+            job,
+            state,
+            bot,
+            &service::gitlab::review_summary::ReviewTarget {
+                repo_id: integration.repo_id,
+                number: job.pr_number,
+                bot_user_id,
+            },
+            head_sha,
+            decision,
+        )
+        .await
+    };
+    match tokio::time::timeout(limits.section_timeout, section).await {
+        // forge の状態を変え、確かめの読み直しまで済ませてから外す
+        Ok(Ok(())) => {
+            txn.commit().await?;
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+        Err(_) => {
+            let _ = txn.rollback().await;
+            tracing::warn!(project_id = %job.project_id, pr = job.pr_number, "changing the bot's review state took too long; releasing the lock and retrying");
+            Err("gitlab review state section timed out".into())
+        }
+    }
 }
 
 /// GitLab の Bot の review の状態を、要約の結果に合わせる。失敗はベストエフォートで、
