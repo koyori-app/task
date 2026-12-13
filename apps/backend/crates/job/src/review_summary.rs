@@ -746,77 +746,46 @@ impl Forge<'_> {
         }
     }
 
-    /// レビュワー本人のトークン。連携が無ければ `None`。期限が近ければ更新して保存し直す。
+    /// レビュワー本人のトークン。連携が無ければ `None`。残りの期限が `min_lifetime` に足りなければ、
+    /// 使う前に更新して保存し直す（更新の余裕を `min_lifetime` に広げる）。
     async fn reviewer_token(
         &self,
         state: &JobState,
         reviewer_id: Uuid,
+        min_lifetime: Duration,
     ) -> Result<Option<ReviewerToken>, anyhow::Error> {
+        let margin_secs = i64::try_from(min_lifetime.as_secs()).unwrap_or(i64::MAX);
         match self {
-            Self::Github { .. } => Ok(service::oauth::github_app::github_app_user_token(
-                &state.db,
-                &state.http_client,
-                &state.oauth_settings,
-                reviewer_id,
-            )
-            .await?
-            .map(|t| ReviewerToken {
-                access_token: t.access_token,
-                user_id: t.github_user_id,
-            })),
-            Self::Forgejo { integration, .. } => Ok(service::oauth::forgejo::forgejo_user_token(
-                &state.db,
-                &state.oauth_settings,
-                &integration.host_url,
-                reviewer_id,
-            )
-            .await?
-            .map(|t| ReviewerToken {
-                access_token: t.access_token,
-                user_id: t.forgejo_user_id,
-            })),
+            Self::Github { .. } => Ok(
+                service::oauth::github_app::github_app_user_token_with_margin(
+                    &state.db,
+                    &state.http_client,
+                    &state.oauth_settings,
+                    reviewer_id,
+                    margin_secs,
+                )
+                .await?
+                .map(|t| ReviewerToken {
+                    access_token: t.access_token,
+                    user_id: t.github_user_id,
+                }),
+            ),
+            Self::Forgejo { integration, .. } => {
+                Ok(service::oauth::forgejo::forgejo_user_token_with_margin(
+                    &state.db,
+                    &state.oauth_settings,
+                    &integration.host_url,
+                    reviewer_id,
+                    margin_secs,
+                )
+                .await?
+                .map(|t| ReviewerToken {
+                    access_token: t.access_token,
+                    user_id: t.forgejo_user_id,
+                }))
+            }
             Self::Gitlab { .. } => Ok(None),
         }
-    }
-
-    /// 連携に保存したトークンの期限が、今から `min` 以上先か。期限の無いトークンは `true`。
-    /// 期限が近いトークンは、[`Self::reviewer_token`] が使う前に更新する（その余裕より長く要る時だけ偽になる）。
-    async fn token_lasts(
-        &self,
-        state: &JobState,
-        reviewer_id: Uuid,
-        min: Duration,
-    ) -> Result<bool, sea_orm::DbErr> {
-        use entity::oauth_connections;
-        use sea_orm::{ColumnTrait, QueryFilter};
-        let query = oauth_connections::Entity::find()
-            .filter(oauth_connections::Column::UserId.eq(reviewer_id));
-        let query = match self {
-            Self::Github { .. } => query.filter(
-                oauth_connections::Column::Provider
-                    .eq(service::oauth::settings::GITHUB_APP_PROVIDER),
-            ),
-            Self::Forgejo { integration, .. } => query
-                .filter(
-                    oauth_connections::Column::Provider
-                        .eq(service::oauth::settings::FORGEJO_PROVIDER),
-                )
-                .filter(oauth_connections::Column::InstanceUrl.eq(integration.host_url.as_str())),
-            Self::Gitlab { .. } => return Ok(true),
-        };
-        let expires_at: Option<Option<sea_orm::prelude::DateTimeWithTimeZone>> = query
-            .select_only()
-            .column(oauth_connections::Column::TokenExpiresAt)
-            .into_tuple()
-            .one(&state.db)
-            .await?;
-        Ok(match expires_at.flatten() {
-            None => true,
-            Some(at) => {
-                at.with_timezone(&chrono::Utc) - chrono::Utc::now()
-                    >= chrono::Duration::from_std(min).unwrap_or(chrono::Duration::MAX)
-            }
-        })
     }
 
     /// 本人の名義で投稿する Forgejo のクライアント。
@@ -1268,8 +1237,9 @@ enum PrefetchedToken {
 struct ReviewerTokens(std::collections::HashMap<Uuid, PrefetchedToken>);
 
 impl ReviewerTokens {
-    /// `ids` の人のトークンを引く。残りの期限が `min_lifetime` に足りないトークンは使わず Err にする
-    /// （区間の間に切れて、途中の人から 401 になるのを避ける）。
+    /// `ids` の人のトークンを引く。残りの期限が `min_lifetime` に足りないトークンは、使う前に更新させる
+    /// （区間の間に切れて、途中の人から 401 になるのを避ける）。更新に失敗した時は、一時的な失敗なら Err
+    /// （ジョブの再試行）、そうでなければその人は承認しない。
     async fn load(
         job: &ReviewSummaryJob,
         state: &JobState,
@@ -1283,14 +1253,8 @@ impl ReviewerTokens {
             if tokens.contains_key(&reviewer_id) {
                 continue;
             }
-            let entry = match forge.reviewer_token(state, reviewer_id).await {
-                Ok(Some(token)) => {
-                    if !forge.token_lasts(state, reviewer_id, min_lifetime).await? {
-                        tracing::warn!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer's token expires too soon for the review state section; retrying");
-                        return Err("reviewer token expires too soon".into());
-                    }
-                    PrefetchedToken::Ready(token)
-                }
+            let entry = match forge.reviewer_token(state, reviewer_id, min_lifetime).await {
+                Ok(Some(token)) => PrefetchedToken::Ready(token),
                 Ok(None) => {
                     tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer has not linked the host; skipping");
                     PrefetchedToken::NotLinked

@@ -1637,6 +1637,103 @@ async fn an_expired_reviewer_token_is_refreshed_before_approving() {
     );
 }
 
+/// 更新の余裕（60 秒）より先でも、区間の上限に足りない残りの期限のトークンは、使う前に更新する。
+/// 更新されずに使えもしない（毎回 Err になる）期限の帯を作らない。
+#[serial_test::serial]
+#[tokio::test]
+async fn a_token_expiring_within_the_review_state_section_is_refreshed_before_approving() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ghu_refreshed",
+            "refresh_token": "ghr_rotated",
+            "expires_in": 28800,
+            "token_type": "bearer"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    review_once_and_run_summary(
+        &mock_server,
+        serde_json::json!([]),
+        // 60 秒より先で、区間の上限に 1 分を足した 4 分には足りない
+        Some(ReviewerLink {
+            expires_in_secs: 120,
+        }),
+    )
+    .await
+    .expect("connection");
+
+    assert_eq!(
+        approvals(&mock_server)
+            .await
+            .into_iter()
+            .map(|(_, auth)| auth)
+            .collect::<Vec<_>>(),
+        vec!["Bearer ghu_refreshed".to_string()],
+        "更新後のトークンで承認する"
+    );
+}
+
+/// 十分に長いトークンは更新を呼ばない。
+#[serial_test::serial]
+#[tokio::test]
+async fn a_long_lived_token_is_not_refreshed() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    review_once_and_run_summary(&mock_server, serde_json::json!([]), LINKED)
+        .await
+        .expect("connection");
+
+    assert_eq!(
+        approvals(&mock_server)
+            .await
+            .into_iter()
+            .map(|(_, auth)| auth)
+            .collect::<Vec<_>>(),
+        vec![format!("Bearer {REVIEWER_TOKEN}")],
+        "保存済みのトークンで承認する"
+    );
+}
+
+/// 更新が拒まれた時は、その人は承認しない（ジョブは失敗にならず、次の遷移で拾い直す）。
+#[serial_test::serial]
+#[tokio::test]
+async fn a_refused_refresh_does_not_approve() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": "bad_refresh_token"
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    review_once_and_run_summary(
+        &mock_server,
+        serde_json::json!([]),
+        Some(ReviewerLink {
+            expires_in_secs: 120,
+        }),
+    )
+    .await
+    .expect("connection");
+
+    assert!(
+        approvals(&mock_server).await.is_empty(),
+        "更新できないトークンでは承認しない"
+    );
+}
+
 /// High / Medium が未解決なら承認しない（上の対照）。
 #[serial_test::serial]
 #[tokio::test]

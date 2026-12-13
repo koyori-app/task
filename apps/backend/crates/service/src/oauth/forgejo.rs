@@ -49,17 +49,29 @@ pub async fn forgejo_user_ids(
         .collect()
 }
 
-/// `user_id` が `host_url` の Forgejo と連携して保存したトークン。連携が無い・トークンが
-/// 無ければ `Ok(None)`。
-///
-/// 期限が近ければリフレッシュトークンで更新し、回転した新しいトークンを保存し直す。
-/// 更新は連携の行を `FOR UPDATE` でロックして直列にする（並んだ 2 本目は回転済みの
-/// リフレッシュトークンで失敗する）。ロックを待った側は更新済みの期限を読むので更新し直さない。
+/// 期限が [`REFRESH_MARGIN_SECS`] より近ければ更新して返す。余裕を変えるなら
+/// [`forgejo_user_token_with_margin`]。
 pub async fn forgejo_user_token(
     db: &DatabaseConnection,
     settings: &OAuthSettings,
     host_url: &str,
     user_id: Uuid,
+) -> Result<Option<ForgejoUserToken>, anyhow::Error> {
+    forgejo_user_token_with_margin(db, settings, host_url, user_id, REFRESH_MARGIN_SECS).await
+}
+
+/// `user_id` が `host_url` の Forgejo と連携して保存したトークン。連携が無い・トークンが
+/// 無ければ `Ok(None)`。
+///
+/// 期限が `refresh_margin_secs` 秒より近ければリフレッシュトークンで更新し、回転した新しいトークンを保存し直す。
+/// 更新は連携の行を `FOR UPDATE` でロックして直列にする（並んだ 2 本目は回転済みの
+/// リフレッシュトークンで失敗する）。ロックを待った側は更新済みの期限を読むので更新し直さない。
+pub async fn forgejo_user_token_with_margin(
+    db: &DatabaseConnection,
+    settings: &OAuthSettings,
+    host_url: &str,
+    user_id: Uuid,
+    refresh_margin_secs: i64,
 ) -> Result<Option<ForgejoUserToken>, anyhow::Error> {
     let txn = db.begin().await?;
     let Some(connection) = oauth_connections::Entity::find()
@@ -80,7 +92,7 @@ pub async fn forgejo_user_token(
     let login = connection.provider_login.clone().unwrap_or_default();
     let key = settings.encryption_key.as_str();
     let expiring = connection.token_expires_at.is_some_and(|at| {
-        at.with_timezone(&Utc) - Utc::now() < chrono::Duration::seconds(REFRESH_MARGIN_SECS)
+        at.with_timezone(&Utc) - Utc::now() < chrono::Duration::seconds(refresh_margin_secs)
     });
 
     if !expiring {
