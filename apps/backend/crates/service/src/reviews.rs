@@ -13,16 +13,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, QuerySelect, Statement, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    prelude::Uuid,
 };
 
 use crate::forge::events::ForgeRepo;
 use crate::forge::integration::{self, Integration};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
-    forge_pull_requests, forge_repositories, project_statuses, projects, review_findings, reviews,
-    tasks, tenant_members, tenants,
+    forge_integrations, forge_pull_requests, forge_repositories, project_statuses, projects,
+    review_findings, reviews, tasks, tenant_members,
 };
 use payload::reviews::{ReviewGate, ReviewedPullRequest};
 
@@ -778,8 +779,7 @@ pub async fn is_reviewer_side<C: ConnectionTrait>(
 ///
 /// [`may_reject_on_behalf`] の「作成者の不在」と同じ定義で、画面がラウンドごとの
 /// 代行ボタンの表示判定に使う（`ReviewResponse::reviewer_left_tenant`）。
-/// オーナーはテナント作成時に `tenant_members` 行を持たないが、テナントの利用者
-/// なので「不在」に数えない（数えると、オーナー自身のラウンドに代行の印が付く）。
+/// オーナーは `Owner` の所属行を持つので「不在」に数えない。
 pub async fn users_left_tenant<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -788,9 +788,6 @@ pub async fn users_left_tenant<C: ConnectionTrait>(
     if user_ids.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
-    let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await? else {
-        return Ok(std::collections::HashSet::new());
-    };
     let members: std::collections::HashSet<Uuid> = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .filter(tenant_members::Column::UserId.is_in(user_ids.to_vec()))
@@ -804,7 +801,7 @@ pub async fn users_left_tenant<C: ConnectionTrait>(
     Ok(user_ids
         .iter()
         .copied()
-        .filter(|id| *id != tenant.owner_id && !members.contains(id))
+        .filter(|id| !members.contains(id))
         .collect())
 }
 
@@ -827,21 +824,16 @@ pub async fn may_reject_on_behalf<C: ConnectionTrait>(
     else {
         return Ok(false);
     };
-    let Some(tenant) = tenants::Entity::find_by_id(project.tenant_id)
-        .one(db)
-        .await?
-    else {
-        return Ok(false);
-    };
-    if tenant.owner_id != actor_id {
+    let actor_role = crate::access::tenant_role(db, project.tenant_id, actor_id).await?;
+    if !actor_role.is_some_and(|role| role.is_owner()) {
         return Ok(false);
     }
     // オーナー自身が出した指摘なら、そもそも本人として取り下げられる
-    if review.reviewer_id == tenant.owner_id {
+    if review.reviewer_id == actor_id {
         return Ok(false);
     }
     let still_a_member = tenant_members::Entity::find()
-        .filter(tenant_members::Column::TenantId.eq(tenant.id))
+        .filter(tenant_members::Column::TenantId.eq(project.tenant_id))
         .filter(tenant_members::Column::UserId.eq(review.reviewer_id))
         .one(db)
         .await?
@@ -960,10 +952,9 @@ pub async fn available_actions<C: ConnectionTrait>(
 
     // 取り下げの代行（may_reject_on_behalf）: 要求者がオーナーで、作成者がオーナーでなく
     // テナントの利用者でなくなっている
-    let is_owner = tenants::Entity::find_by_id(tenant_id)
-        .one(db)
+    let is_owner = crate::access::tenant_role(db, tenant_id, actor_id)
         .await?
-        .is_some_and(|t| t.owner_id == actor_id);
+        .is_some_and(|role| role.is_owner());
     let left: std::collections::HashSet<Uuid> = if is_owner {
         let reviewer_ids: Vec<Uuid> = rounds.iter().map(|r| r.reviewer_id).collect();
         users_left_tenant(db, tenant_id, &reviewer_ids).await?
@@ -1455,6 +1446,175 @@ pub async fn severity_state_counts<C: ConnectionTrait>(
         .collect())
 }
 
+/// Bot の review の状態（変更の要求・承認・その解除）を変える PR／MR。区間のロックの鍵と、同じ PR／MR を
+/// 連携している他のプロジェクトを探す鍵を兼ねる。forge に依らない。
+#[derive(Debug, Clone, Copy)]
+pub struct ForgePullRequestKey<'a> {
+    /// forge の種別（`github` / `forgejo` / `gitlab`）
+    pub host: &'a str,
+    pub host_url: &'a str,
+    /// ホストの数値の repo id。GitLab と Forgejo は持つ。GitHub は持たないので `None` で、名前で比べる
+    pub repo_id: Option<i64>,
+    pub owner: &'a str,
+    pub name: &'a str,
+    /// PR 番号／MR の iid
+    pub number: i32,
+}
+
+/// [`lock_review_state`] の advisory lock のクラス（2 引数の 1 つ目）。他の用途と空間を分ける
+pub const REVIEW_STATE_LOCK_CLASS: i32 = 7472;
+
+/// [`lock_review_state`] が待つ既定の上限。越えたら Err（ジョブの再試行に任せる）
+pub const REVIEW_STATE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 区間（forge の読み → 撃つ → 確かめ）の既定の上限。越えたら呼び手が transaction を rollback で
+/// 閉じてロックを外し、Err にする
+pub const REVIEW_STATE_SECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// 区間の内で文と文の間が空いてよい上限。区間の上限（[`REVIEW_STATE_SECTION_TIMEOUT`]）より必ず長い。
+/// 区間の上限が先に切れるのが常で、これは process が固まった時の最後の守り（Postgres が接続を切る）
+pub const REVIEW_STATE_IDLE_TIMEOUT: &str = "5min";
+const _: () = assert!(REVIEW_STATE_SECTION_TIMEOUT.as_secs() < 5 * 60);
+
+/// 区間の上限の組。既定は [`REVIEW_STATE_LOCK_TIMEOUT`] と [`REVIEW_STATE_SECTION_TIMEOUT`]（試験で縮める）
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewStateLimits {
+    pub lock_timeout: std::time::Duration,
+    pub section_timeout: std::time::Duration,
+}
+
+impl Default for ReviewStateLimits {
+    fn default() -> Self {
+        Self {
+            lock_timeout: REVIEW_STATE_LOCK_TIMEOUT,
+            section_timeout: REVIEW_STATE_SECTION_TIMEOUT,
+        }
+    }
+}
+
+/// [`lock_review_state`] の鍵。`host` が forge の種別。repo は数値の id があればそれ、無ければ
+/// `owner/name` を小文字にした物。種類（変更の要求・承認・解除）は含めない（PR／MR の Bot の review の
+/// 状態は一つで、全てを直列にする）。`hashtext` は 32 bit なので別の鍵と重なりうるが、重なっても
+/// 無駄に直列になるだけで、誤りにはならないので許す
+pub fn review_state_lock_key(key: &ForgePullRequestKey<'_>) -> String {
+    let repo = match key.repo_id {
+        Some(id) => id.to_string(),
+        None => format!("{}/{}", key.owner, key.name).to_lowercase(),
+    };
+    format!(
+        "forge_review_state:{}:{}:{repo}:{}",
+        key.host, key.host_url, key.number
+    )
+}
+
+/// transaction を始め、その PR／MR の Bot の review の状態を変える区間のロックを取って返す。
+/// commit・rollback・接続の切断のどれでも外れる。
+///
+/// 要約のジョブはプロジェクトごとに走るので、同じ PR／MR を連携する別のプロジェクトのジョブが並びうる。
+/// 一方が「他のプロジェクトに未解決は無い」と読んでから解除するまでの間に、他方が変更の要求を付けると、
+/// 未解決があるのに外れたままになる。付与・解除・承認を、ホストの PR／MR ごとにこのロックで直列にする。
+///
+/// 区間の内には forge の読み → 撃つ → 確かめの読み直しの全てを置き、解除・承認の側は
+/// [`other_project_blocks_at_head`]、付与の側は [`project_blocks_at_head`] で読み直してから決める。
+/// 区間の内の DB の読みは全て返した transaction で行う（待ち手が pool を使い切っても、握り手が詰まらない）。
+/// 区間全体は呼び手が [`REVIEW_STATE_SECTION_TIMEOUT`] などで包み、越えたら rollback で閉じる。
+///
+/// Postgres の transaction 単位の advisory lock で、forge の API を待つ間も持つ（その間、DB の接続を
+/// 1 本握る）。取る順は、要約の更新のロック（Redis、project_id を含む）と要約・通知の DB の transaction を
+/// 閉じた後。引数を pool（`DatabaseConnection`）に限るので、開いた transaction の中からは取れない。
+/// 区間の内では行のロックも要約の更新のロックも取らないので、輪にならない。
+/// 取れなければ `lock_timeout` まで待ち、越えたら Err。
+pub async fn lock_review_state(
+    db: &sea_orm::DatabaseConnection,
+    key: &ForgePullRequestKey<'_>,
+    lock_timeout: std::time::Duration,
+) -> Result<sea_orm::DatabaseTransaction, DbErr> {
+    let txn = db.begin().await?;
+    let backend = txn.get_database_backend();
+    // SET は値を bind で受けないので、数と定数をそのまま書く（文は一つずつ撃つ）
+    for setting in [
+        format!("SET LOCAL lock_timeout = '{}ms'", lock_timeout.as_millis()),
+        format!("SET LOCAL idle_in_transaction_session_timeout = '{REVIEW_STATE_IDLE_TIMEOUT}'"),
+    ] {
+        txn.execute_raw(Statement::from_string(backend, setting))
+            .await?;
+    }
+    txn.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+        [
+            REVIEW_STATE_LOCK_CLASS.into(),
+            review_state_lock_key(key).into(),
+        ],
+    ))
+    .await?;
+    Ok(txn)
+}
+
+/// 同じホストの同じリポジトリの同じ PR／MR を連携している**他の**プロジェクトが、`head_sha` に未解決の
+/// High / Medium を持つか。返すのは有無だけで、他のプロジェクトの指摘は読み出さない。
+///
+/// Bot は forge のインスタンスで一人なので、Bot の review の状態は PR／MR に一つ。一方、要約はプロジェクト
+/// ごとに判じる。プロジェクト A が付けた変更の要求を、指摘の無いプロジェクト B の要約が外さない（承認しない）
+/// よう、[`lock_review_state`] の区間の内でこれを読み直してから決める。
+///
+/// 他のプロジェクトの連携行は、`repo_id` があれば連携行の `repo_id` で、無ければリポジトリの行の名前
+/// （大小を区別しない）で探す。数えるのは、最新のラウンドがこの `head_sha` に出ているものだけ（そのプロジェ
+/// クトの要約が付けるのも、この head のときだけ）。
+pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    key: &ForgePullRequestKey<'_>,
+    head_sha: &str,
+) -> Result<bool, DbErr> {
+    let others = forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::Host.eq(key.host))
+        .filter(forge_integrations::Column::HostUrl.eq(key.host_url))
+        .filter(forge_integrations::Column::ProjectId.ne(project_id));
+    let others = match key.repo_id {
+        Some(repo_id) => others.filter(forge_integrations::Column::RepoId.eq(repo_id)),
+        None => others.filter(forge_integrations::Column::RepositoryId.in_subquery(
+            crate::forge::repository::ids_by_name(
+                key.host,
+                key.host_url,
+                key.owner,
+                key.name,
+                true,
+            ),
+        )),
+    };
+    let models = others.all(db).await?;
+    // 連携行は名前を持たず、リポジトリの行（`forge_repositories`）を指す。名前はそこから引く
+    for other in integration::resolve(db, models).await? {
+        let repo = RepoRef::from_integration(Some(&other));
+        if project_blocks_at_head(db, other.project_id(), &repo, key.number, head_sha).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// そのプロジェクトの最新のラウンドが `head_sha` に出ていて、High / Medium の未解決が残るか。
+/// 返すのは有無だけ。付与の側は [`lock_review_state`] の区間の内で自分の分をこれで読み直し、
+/// 無くなっておれば付けない。件数の定義は [`blocking_count`] に任せる。
+pub async fn project_blocks_at_head<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    repo: &RepoRef,
+    pr_number: i32,
+    head_sha: &str,
+) -> Result<bool, DbErr> {
+    if latest_head_sha(db, project_id, repo, pr_number)
+        .await?
+        .as_deref()
+        != Some(head_sha)
+    {
+        return Ok(false);
+    }
+    let counts = severity_state_counts(db, project_id, repo, pr_number).await?;
+    Ok(blocking_count(&counts) > 0)
+}
+
 /// マージを塞いでいる指摘の件数（High / Medium かつ open / fixed）。
 pub fn blocking_count(counts: &[(FindingSeverity, FindingState, u64)]) -> u64 {
     counts
@@ -1475,7 +1635,7 @@ pub fn blocking_count(counts: &[(FindingSeverity, FindingState, u64)]) -> u64 {
 /// 数えるのは、最新のラウンドがこの `head_sha` に出ているプロジェクトだけ（そのプロジェクトの
 /// 要約が変更を求めるのも、この head のときだけ）。別のリポジトリ・ホスト・PR・head の指摘は数えない。
 /// 件数の定義は [`blocking_count`] に任せ、SQL には書き写さない。
-pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
+pub async fn other_project_blocks_at_head_for_integration<C: ConnectionTrait>(
     db: &C,
     integration: &Integration,
     pr_number: i32,
