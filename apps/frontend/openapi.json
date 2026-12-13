@@ -32762,6 +32762,17 @@
       "get": {
         "tags": ["Notifications"],
         "operationId": "get_notification_settings",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "通知設定",
@@ -32850,6 +32861,27 @@
       "put": {
         "tags": ["Notifications"],
         "operationId": "update_notification_settings",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateNotificationSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "更新後の通知設定",
@@ -36844,8 +36876,12 @@
       },
       "NotificationSettingsResponse": {
         "type": "object",
-        "required": ["email_events", "in_app_events"],
+        "required": ["email_events", "in_app_events", "discord_mention"],
         "properties": {
+          "discord_mention": {
+            "type": "boolean",
+            "description": "レビューの Discord Webhook（`format=discord`）で、連携済みの Discord アカウントへメンションを含めるか"
+          },
           "email_events": {
             "type": "array",
             "items": {
@@ -40150,6 +40186,28 @@
           },
           "name": {
             "type": ["string", "null"]
+          }
+        }
+      },
+      "UpdateNotificationSettingsRequest": {
+        "type": "object",
+        "required": ["email_events", "in_app_events"],
+        "properties": {
+          "discord_mention": {
+            "type": ["boolean", "null"],
+            "description": "レビューの Discord Webhook でメンションを含めるか。省略時は現在値（未設定なら既定の `true`）を保つ"
+          },
+          "email_events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "in_app_events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

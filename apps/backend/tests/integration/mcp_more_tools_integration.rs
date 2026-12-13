@@ -823,11 +823,23 @@ async fn notification_settings_keep_the_list_that_is_not_passed() {
         .await
         .json();
     assert_eq!(defaults["email_events"], json!([]));
+    assert_eq!(defaults["discord_mention"], json!(true));
     let in_app = defaults["in_app_events"].clone();
     assert!(
         in_app.as_array().is_some_and(|events| !events.is_empty()),
         "{defaults}"
     );
+
+    let updated = call(
+        &app,
+        &token,
+        "update_notification_settings",
+        json!({ "project": fx.project_key, "discord_mention": false }),
+    )
+    .await
+    .json();
+    assert_eq!(updated["discord_mention"], json!(false));
+    assert_eq!(updated["in_app_events"], in_app);
 
     let updated = call(
         &app,
@@ -839,6 +851,11 @@ async fn notification_settings_keep_the_list_that_is_not_passed() {
     .json();
     assert_eq!(updated["email_events"], json!(["assigned"]));
     assert_eq!(updated["in_app_events"], in_app, "渡さなかった側は前の値");
+    assert_eq!(
+        updated["discord_mention"],
+        json!(false),
+        "discord_mention も前の値を保つ"
+    );
 
     let updated = call(
         &app,
@@ -850,9 +867,13 @@ async fn notification_settings_keep_the_list_that_is_not_passed() {
     .json();
     assert_eq!(updated["in_app_events"], json!([]));
     assert_eq!(updated["email_events"], json!(["assigned"]));
+    assert_eq!(updated["discord_mention"], json!(false));
 
     let outcome = call(&app, &token, "update_notification_settings", project).await;
-    assert_eq!(outcome.error(), "Pass in_app_events, email_events or both");
+    assert_eq!(
+        outcome.error(),
+        "Pass in_app_events, email_events or discord_mention"
+    );
     let outcome = call(
         &app,
         &token,

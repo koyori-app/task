@@ -3,6 +3,7 @@
 //! イベントの発火点は [`emit`] で `webhook_deliveries` に 1 行ずつ積むだけ（outbox）。
 //! 送信は `job::webhook_delivery` の掃き出しループが行う。
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -10,14 +11,15 @@ use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::entity::prelude::Json;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    prelude::Uuid,
+    QueryOrder, prelude::Uuid,
 };
 use sha2::Sha256;
 
 use crate::error::AppError;
 use crate::settings::Settings;
 use common::notifications::{TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED};
-use entity::{projects, users, webhook_deliveries, webhooks};
+use entity::review_findings::FindingState;
+use entity::{projects, review_finding_transitions, reviews, users, webhook_deliveries, webhooks};
 
 pub const EVENT_TASK_CREATED: &str = "task.created";
 pub const EVENT_COMMENT_CREATED: &str = "comment.created";
@@ -310,10 +312,108 @@ fn discord_style(event: &str) -> (&'static str, u32) {
     }
 }
 
-/// Discord の Incoming Webhook に送る本文（`content` + `embeds`）。
+/// Discord の `content` 上限（2000 文字）と、`allowed_mentions.users` の上限（100 件）
+const MAX_DISCORD_CONTENT_CHARS: usize = 2000;
+const MAX_DISCORD_MENTIONS: usize = 100;
+/// メンションが多いときでも本文の先頭に残す要約の文字数
+const MIN_DISCORD_SUMMARY_CHARS: usize = 200;
+
+/// Discord の利用者 ID（snowflake: 1〜20 桁の ASCII 数字）か。
+/// メンション構文 `<@id>` へ埋め込む前に確かめ、任意文字列や `@everyone` の混入を防ぐ。
+pub(crate) fn is_discord_snowflake(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+async fn resolve_review_actor_id<C: ConnectionTrait>(
+    db: &C,
+    payload: &Json,
+) -> Result<Option<Uuid>, AppError> {
+    if let Some(actor_id) = payload
+        .pointer("/actor/id")
+        .and_then(Json::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        return Ok(Some(actor_id));
+    }
+    // `review.finding_changed` は `actor` をユーザー名の文字列で持つ
+    if let Some(username) = payload.get("actor").and_then(Json::as_str)
+        && !username.is_empty()
+        && let Some(user) = users::Entity::find()
+            .filter(users::Column::Username.eq(username))
+            .one(db)
+            .await?
+    {
+        return Ok(Some(user.id));
+    }
+    // 配信前に実行者がユーザー名を変えたときは遷移履歴から引く
+    if let Some(finding_id) = payload
+        .get("finding_id")
+        .and_then(Json::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    {
+        let mut query = review_finding_transitions::Entity::find()
+            .filter(review_finding_transitions::Column::FindingId.eq(finding_id));
+        if let Some(to_state) = payload
+            .get("to")
+            .and_then(Json::as_str)
+            .and_then(|s| s.parse::<FindingState>().ok())
+        {
+            query = query.filter(review_finding_transitions::Column::ToState.eq(to_state));
+        }
+        if let Some(transition) = query
+            .order_by_desc(review_finding_transitions::Column::CreatedAt)
+            .one(db)
+            .await?
+        {
+            return Ok(Some(transition.actor_id));
+        }
+    }
+    Ok(None)
+}
+
+/// レビュー系イベントの Discord Webhook 送信時にメンションする Discord 利用者 ID を返す。
+///
+/// 送信時に引くことで、`format=json` の payload や配信履歴に Discord の利用者 ID を残さず、
+/// R1 起票直後に要約ジョブが解決した PR 作成者や、配信前の設定変更・連携解除も反映する。
+pub async fn review_discord_mentions<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    event: &str,
+    payload: &Json,
+) -> Result<Vec<String>, AppError> {
+    let include_round_subscribers = match event {
+        EVENT_REVIEW_ROUND_CREATED => true,
+        EVENT_REVIEW_FINDING_CHANGED => false,
+        _ => return Ok(Vec::new()),
+    };
+    let Some(review_id) = payload
+        .get("review_id")
+        .and_then(Json::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(review) = reviews::Entity::find_by_id(review_id)
+        .filter(reviews::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    let actor_id = resolve_review_actor_id(db, payload).await?;
+    crate::notifications::review_discord_mentions(db, &review, actor_id, include_round_subscribers)
+        .await
+}
+
+/// Discord の Incoming Webhook に送る本文（`content` + `allowed_mentions` + `embeds`）。
 ///
 /// レビュー系の要約は通知メールの件名・本文 1 行目と同じ文言にする。
 pub fn discord_message(event: &str, payload: &Json) -> Json {
+    discord_message_with_mentions(event, payload, &[])
+}
+
+/// メンション対象（Discord の利用者 ID）付きの Discord Incoming Webhook 本文を組み立てる。
+pub fn discord_message_with_mentions(event: &str, payload: &Json, mentions: &[String]) -> Json {
     let (summary, detail) = match event {
         EVENT_REVIEW_ROUND_CREATED | EVENT_REVIEW_FINDING_CHANGED => {
             // in-app の payload は actor を名前の文字列で持つ（Webhook では id つきの object）
@@ -379,8 +479,35 @@ pub fn discord_message(event: &str, payload: &Json) -> Json {
     if let Some(timestamp) = payload.get("timestamp").and_then(Json::as_str) {
         embed["timestamp"] = timestamp.into();
     }
+
+    // タグが途中で切れない範囲で先頭に `<@id> ` を並べ、入れた ID だけを allowed_mentions に載せる
+    let mention_budget = MAX_DISCORD_CONTENT_CHARS
+        .saturating_sub(summary.chars().count().min(MIN_DISCORD_SUMMARY_CHARS));
+    let mut seen = HashSet::new();
+    let mut allowed_users = Vec::new();
+    let mut prefix = String::new();
+    for id in mentions {
+        if allowed_users.len() >= MAX_DISCORD_MENTIONS {
+            break;
+        }
+        if !is_discord_snowflake(id) || !seen.insert(id.as_str()) {
+            continue;
+        }
+        let token = format!("<@{id}> ");
+        if prefix.len() + token.len() > mention_budget {
+            break;
+        }
+        prefix.push_str(&token);
+        allowed_users.push(id.clone());
+    }
+    let content = format!("{prefix}{summary}");
+
     serde_json::json!({
-        "content": clip(&summary, 2000),
+        "content": clip(&content, MAX_DISCORD_CONTENT_CHARS),
+        "allowed_mentions": {
+            "parse": [],
+            "users": allowed_users,
+        },
         "embeds": [embed],
     })
 }
@@ -512,6 +639,66 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn discord_message_with_mentions_prefixes_content_and_whitelists_users() {
+        let payload = serde_json::json!({
+            "event": "review.round_created",
+            "project": {"id": Uuid::nil(), "key": "KOY", "name": "Koyori"},
+            "actor": {"id": Uuid::nil(), "username": "alice"},
+            "pr_number": 619,
+            "round": 1,
+            "reviewer": "alice",
+            "counts": {"high": 1, "medium": 0, "low": 0, "nit": 0},
+        });
+        let mentions = vec![
+            "123456789012345678".to_string(),
+            "123456789012345678".to_string(),
+            "@everyone".to_string(),
+            String::new(),
+            "987654321098765432".to_string(),
+        ];
+        let message =
+            discord_message_with_mentions(EVENT_REVIEW_ROUND_CREATED, &payload, &mentions);
+        assert_eq!(
+            message["content"],
+            "<@123456789012345678> <@987654321098765432> [Koyori] PR #619 のレビュー R1（high 1 / medium 0 / low 0 / nit 0）"
+        );
+        assert_eq!(
+            message["allowed_mentions"],
+            serde_json::json!({
+                "parse": [],
+                "users": ["123456789012345678", "987654321098765432"],
+            })
+        );
+    }
+
+    #[test]
+    fn discord_message_with_mentions_caps_users_and_never_cuts_mention_tags() {
+        let payload = serde_json::json!({
+            "event": "review.round_created",
+            "pr_number": 619,
+            "round": 1,
+            "reviewer": "alice",
+            "counts": {"high": 0, "medium": 1, "low": 0, "nit": 0},
+        });
+        // Discord の allowed_mentions.users 上限（100）かつ 2000 文字上限を越える件数
+        let mentions: Vec<String> = (0..110)
+            .map(|i| format!("{:019}", 100_000_000_000_000_000u64 + i))
+            .collect();
+        let message =
+            discord_message_with_mentions(EVENT_REVIEW_ROUND_CREATED, &payload, &mentions);
+        let content = message["content"].as_str().unwrap();
+        let users = message["allowed_mentions"]["users"].as_array().unwrap();
+        assert!(content.chars().count() <= MAX_DISCORD_CONTENT_CHARS);
+        assert!(users.len() <= MAX_DISCORD_MENTIONS);
+        assert!(!users.is_empty());
+        for user in users {
+            let id = user.as_str().unwrap();
+            assert!(content.contains(&format!("<@{id}> ")));
+        }
+        assert!(content.contains("[Koyori] PR #619"));
     }
 
     #[test]

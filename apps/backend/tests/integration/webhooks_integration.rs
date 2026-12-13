@@ -1017,3 +1017,273 @@ async fn sweep_for_a_project_leaves_other_projects_deliveries() {
     assert_eq!(sent, 0);
     assert_eq!(other.deliveries(unreachable).await[0].attempt, 1);
 }
+
+async fn link_discord(db: &sea_orm::DatabaseConnection, user_id: Uuid, discord_id: &str) {
+    let now = chrono::Utc::now().into();
+    entity::oauth_connections::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        user_id: Set(user_id),
+        provider: Set("discord".into()),
+        provider_user_id: Set(discord_id.into()),
+        provider_email: Set(None),
+        instance_url: Set(None),
+        access_token_enc: Set(None),
+        refresh_token_enc: Set(None),
+        token_expires_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+        provider_login: Set(Some(format!("u_{discord_id}"))),
+    }
+    .insert(db)
+    .await
+    .expect("insert discord connection");
+}
+
+/// レビューイベントの Discord Webhook は、連携済みで通知設定の `discord_mention` が有効な
+/// 関係者（操作者を除く）だけをメンションし、`format=json` の payload には Discord ID を混ぜない。
+#[tokio::test]
+async fn discord_review_webhooks_mention_opted_in_participants_excluding_actor() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    let subscriber = fx.app.insert_user_default().await;
+    let unlinked = fx.app.insert_user_default().await;
+    for extra in [&subscriber, &unlinked] {
+        crate::common::ensure_tenant_member_for_project(&fx.app.state.db, fx.project_id, extra.id)
+            .await;
+        let added = fx
+            .app
+            .post_json_with_session(
+                &format!(
+                    "/v1/tenants/{}/projects/{}/members",
+                    fx.tenant_id, fx.project_id
+                ),
+                serde_json::json!({"user_id": extra.id, "role": "Member"}),
+            )
+            .await;
+        assert_eq!(added.status(), StatusCode::CREATED);
+    }
+
+    let owner_discord = format!(
+        "1111111111{:08}",
+        Uuid::new_v4().as_fields().0 % 100_000_000
+    );
+    let member_discord = format!(
+        "2222222222{:08}",
+        Uuid::new_v4().as_fields().0 % 100_000_000
+    );
+    let sub_discord = format!(
+        "3333333333{:08}",
+        Uuid::new_v4().as_fields().0 % 100_000_000
+    );
+    link_discord(&fx.app.state.db, owner.id, &owner_discord).await;
+    link_discord(&fx.app.state.db, member.id, &member_discord).await;
+    link_discord(&fx.app.state.db, subscriber.id, &sub_discord).await;
+
+    let settings_path = format!("/v1/users/me/notification-settings/{}", fx.project_id);
+    for user in [&subscriber, &unlinked] {
+        fx.login(user).await;
+        let res = fx
+            .app
+            .put_json_with_session(
+                &settings_path,
+                serde_json::json!({
+                    "email_events": [],
+                    "in_app_events": ["review_round_any"],
+                }),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    fx.login(&owner).await;
+    let discord_server = mock_server(204).await;
+    let json_server = mock_server(200).await;
+    let events = ["review.round_created", "review.finding_changed"];
+    let discord_hook = fx
+        .create_webhook(&discord_server.uri(), &events, "discord")
+        .await;
+    let _json_hook = fx.create_webhook(&json_server.uri(), &events, "json").await;
+
+    let reviews_path = format!(
+        "/v1/tenants/{}/projects/{}/reviews",
+        fx.tenant_id, fx.project_id
+    );
+    let findings_path = format!(
+        "/v1/tenants/{}/projects/{}/review-findings",
+        fx.tenant_id, fx.project_id
+    );
+
+    // 1. owner が R1 を起票 → 購読者（subscriber）だけメンションされ、起票者（owner）と未連携（unlinked）は入らない
+    let created = fx
+        .app
+        .post_json_with_session(
+            &reviews_path,
+            serde_json::json!({
+                "pr_number": 619,
+                "head_sha": "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e",
+                "summary": "R1 総評",
+                "findings": [{"severity": "high", "title": "指摘 1", "body": "詳細"}],
+            }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let finding_id = created.json::<serde_json::Value>().await.expect("json")["findings"][0]["id"]
+        .as_str()
+        .expect("finding id")
+        .to_string();
+
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep r1");
+
+    let discord_reqs = discord_server.received_requests().await.expect("discord");
+    assert_eq!(discord_reqs.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&discord_reqs[0].body).expect("json");
+    assert!(
+        body["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("<@{sub_discord}> [Koyori] PR #619")),
+        "{body}"
+    );
+    assert!(!body["content"].as_str().unwrap().contains(&owner_discord));
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": [sub_discord]})
+    );
+
+    // format=json の送信本文と保存された payload には Discord の利用者 ID を出さない
+    let json_reqs = json_server.received_requests().await.expect("json reqs");
+    assert_eq!(json_reqs.len(), 1);
+    let raw_json = String::from_utf8_lossy(&json_reqs[0].body);
+    assert!(!raw_json.contains(&sub_discord), "{raw_json}");
+    assert!(
+        !fx.deliveries(discord_hook).await[0]
+            .payload
+            .to_string()
+            .contains(&sub_discord)
+    );
+
+    // 2. member が指摘を fixed に更新 → レビュワー（owner）だけメンションされ、操作者（member）と購読者（subscriber）は入らない
+    fx.login(&member).await;
+    let patched = fx
+        .app
+        .patch_json_with_session(
+            &format!("{findings_path}/{finding_id}"),
+            serde_json::json!({"state": "fixed"}),
+        )
+        .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep fixed");
+
+    let discord_reqs = discord_server.received_requests().await.expect("discord");
+    assert_eq!(discord_reqs.len(), 2);
+    let body: serde_json::Value = serde_json::from_slice(&discord_reqs[1].body).expect("json");
+    assert!(
+        body["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("<@{owner_discord}> [Koyori]")),
+        "{body}"
+    );
+    assert!(!body["content"].as_str().unwrap().contains(&member_discord));
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": [owner_discord]})
+    );
+
+    // 3. subscriber が discord_mention を OFF にし、owner が R2 を起票 →
+    //    関係者になった member（既定 ON）はメンションされ、OFF にした subscriber は除外される
+    fx.login(&subscriber).await;
+    let off = fx
+        .app
+        .put_json_with_session(
+            &settings_path,
+            serde_json::json!({
+                "email_events": [],
+                "in_app_events": ["review_round_any"],
+                "discord_mention": false,
+            }),
+        )
+        .await;
+    assert_eq!(off.status(), StatusCode::OK);
+
+    fx.login(&owner).await;
+    let created_r2 = fx
+        .app
+        .post_json_with_session(
+            &reviews_path,
+            serde_json::json!({
+                "pr_number": 619,
+                "head_sha": "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e",
+                "summary": "R2 総評",
+                "findings": [{"severity": "low", "title": "指摘 2", "body": "詳細"}],
+            }),
+        )
+        .await;
+    assert_eq!(created_r2.status(), StatusCode::CREATED);
+
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep r2");
+
+    let discord_reqs = discord_server.received_requests().await.expect("discord");
+    assert_eq!(discord_reqs.len(), 3);
+    let body: serde_json::Value = serde_json::from_slice(&discord_reqs[2].body).expect("json");
+    assert!(
+        body["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("<@{member_discord}> [Koyori] PR #619")),
+        "{body}"
+    );
+    assert!(!body["content"].as_str().unwrap().contains(&sub_discord));
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": [member_discord]})
+    );
+
+    // 4. member も discord_mention を OFF にしたあと owner が指摘を verified に更新 → 誰もメンションされない
+    fx.login(&member).await;
+    let off_member = fx
+        .app
+        .put_json_with_session(
+            &settings_path,
+            serde_json::json!({
+                "email_events": [],
+                "in_app_events": ["review_finding_changed"],
+                "discord_mention": false,
+            }),
+        )
+        .await;
+    assert_eq!(off_member.status(), StatusCode::OK);
+
+    fx.login(&owner).await;
+    let verified = fx
+        .app
+        .patch_json_with_session(
+            &format!("{findings_path}/{finding_id}"),
+            serde_json::json!({"state": "verified"}),
+        )
+        .await;
+    assert_eq!(verified.status(), StatusCode::OK);
+
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep verified");
+
+    let discord_reqs = discord_server.received_requests().await.expect("discord");
+    assert_eq!(discord_reqs.len(), 4);
+    let body: serde_json::Value = serde_json::from_slice(&discord_reqs[3].body).expect("json");
+    assert!(
+        body["content"].as_str().unwrap().starts_with("[Koyori]"),
+        "{body}"
+    );
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": []})
+    );
+}

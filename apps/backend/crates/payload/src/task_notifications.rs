@@ -119,10 +119,18 @@ pub struct ListNotificationsQuery {
 pub const DEFAULT_NOTIFICATIONS_LIMIT: u64 = 50;
 pub const MAX_NOTIFICATIONS_LIMIT: u64 = 100;
 
+const fn default_discord_mention() -> bool {
+    common::notifications::DEFAULT_DISCORD_MENTION
+}
+
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct NotificationSettingsResponse {
     pub email_events: Vec<String>,
     pub in_app_events: Vec<String>,
+    /// レビューの Discord Webhook（`format=discord`）で、連携済みの Discord アカウントへメンションを含めるか
+    #[serde(default = "default_discord_mention")]
+    #[schema(required = true)]
+    pub discord_mention: bool,
 }
 
 #[derive(Validate, Serialize, Deserialize, ToSchema)]
@@ -131,4 +139,7 @@ pub struct UpdateNotificationSettingsRequest {
     pub email_events: Vec<String>,
     #[validate(custom(function = "validate_known_event_types"))]
     pub in_app_events: Vec<String>,
+    /// レビューの Discord Webhook でメンションを含めるか。省略時は現在値（未設定なら既定の `true`）を保つ
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_mention: Option<bool>,
 }

@@ -735,6 +735,9 @@ pub enum NotificationsCommand {
         /// Email event types, comma separated (replaces the current list)
         #[arg(long, value_name = "types")]
         email: Option<String>,
+        /// Include @mention for the linked Discord account in Discord review webhooks
+        #[arg(long = "discord-mention", value_name = "bool")]
+        discord_mention: Option<bool>,
     },
 }
 

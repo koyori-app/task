@@ -71,6 +71,7 @@ sidebar:
 - scope は `identify` だけで、メールアドレスは受け取らない。`provider_user_id` に Discord の利用者 ID、`provider_login` に Discord のユーザー名（小文字）を保存する
 - 1 つの Discord アカウントを結べるのは 1 人で、1 人が結べる Discord アカウントは 1 つである
 - 設定画面は、連携一覧の `provider_login` を Discord のユーザー名として出す
+- レビューの Discord Webhook（[Webhook](/dev/features/tasks/webhooks#discord-の形)）で、プロジェクトの通知設定の `discord_mention` が有効な関係者へ `<@provider_user_id>` のメンションを付けるために使う
 
 ### PR 承認用の連携
 

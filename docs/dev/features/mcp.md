@@ -374,7 +374,7 @@ UUID は確かめずに API へ渡す。
 | `mark_notification_read` | `notification_id` | `PATCH /v1/users/me/notifications/{id}/read` |
 | `mark_all_notifications_read` | なし | `PATCH /v1/users/me/notifications/read-all` |
 | `get_notification_settings` | `project` | `GET /v1/users/me/notification-settings/{project}` |
-| `update_notification_settings` | `project`、`in_app_events`、`email_events` | 上の `GET` と `PUT` |
+| `update_notification_settings` | `project`、`in_app_events`、`email_events`、`discord_mention` | 上の `GET` と `PUT` |
 | `search_documents` | `project`、`q`、`limit`、`offset` | `GET …/projects/{project}/documents/search` |
 | `get_document` | `document` | `GET /v1/drive/files/{document}/content` |
 
@@ -415,7 +415,7 @@ PR の行は残るので、`link_pull_request` でつなぎ直せる。タイト
 `target` は `task` と同じプロジェクトのタスクで、`KEY-N` か UUID で渡す。`KEY-N` は `task` のプロジェクトの中で引くので `read:project` は要らず、別のプロジェクトのキーは `404 not-found` になる。重複と循環は `409 conflict` になる。
 `remove_task_relation` の `relation_id` には、`list_task_relations` の `blocks` か `blocked_by` の要素の `relation_id` を渡す。親子の関係は扱わない。
 
-`update_notification_settings` は、渡さなかった側の一覧を今の値のまま送り直す。空の配列を渡すと、その側の通知をすべて止める。
+`update_notification_settings` は、渡さなかった項目を今の値のまま保つ。`in_app_events` や `email_events` に空の配列を渡すと、その側の通知をすべて止める。
 
 次の操作は戻せない。
 `delete_task` で消したタスクを戻す API は無い。

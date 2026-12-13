@@ -53,6 +53,8 @@ struct UpdateNotificationSettingsArgs {
     in_app_events: Option<Vec<String>>,
     /// Event types notified by email. Replaces the current list
     email_events: Option<Vec<String>>,
+    /// Whether to include an @mention for the linked Discord account in Discord review webhooks
+    discord_mention: Option<bool>,
     /// Tenant name or UUID. Only needed when the token is bound to more than one tenant and project is a key
     #[serde(default, deserialize_with = "blank_as_none")]
     tenant: Option<String>,
@@ -103,8 +105,13 @@ impl TaskMcp {
         parts: &Parts,
         args: UpdateNotificationSettingsArgs,
     ) -> Result<Value, ToolFailure> {
-        if args.in_app_events.is_none() && args.email_events.is_none() {
-            return Err(ToolFailure::new("Pass in_app_events, email_events or both"));
+        if args.in_app_events.is_none()
+            && args.email_events.is_none()
+            && args.discord_mention.is_none()
+        {
+            return Err(ToolFailure::new(
+                "Pass in_app_events, email_events or discord_mention",
+            ));
         }
         let api = self.inner(parts)?;
         let project_id = settings_project_id(&api, args.tenant.as_deref(), &args.project).await?;
@@ -119,6 +126,7 @@ impl TaskMcp {
         let body = to_body(&UpdateNotificationSettingsRequest {
             email_events: args.email_events.unwrap_or(current.email_events),
             in_app_events: args.in_app_events.unwrap_or(current.in_app_events),
+            discord_mention: args.discord_mention,
         })?;
         api.put(&segments, &body).await
     }
@@ -202,7 +210,7 @@ impl TaskMcp {
     }
 
     #[tool(
-        description = "Replace the in-app or email event types of the token owner's notification settings of a project. A list that is not passed keeps its current value; an empty list turns every event off. Needs the write:task scope."
+        description = "Update the in-app event types, email event types, or Discord review webhook mention setting of the token owner's notification settings of a project. Any field that is not passed keeps its current value; an empty list turns every event of that channel off. Needs the write:task scope."
     )]
     async fn update_notification_settings(
         &self,

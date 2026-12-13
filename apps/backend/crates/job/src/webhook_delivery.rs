@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use entity::{webhook_deliveries, webhooks};
 use service::webhooks::{
-    FORMAT_DISCORD, MAX_ATTEMPTS, MAX_FAILURE_STREAK, backoff, decrypt_secret, discord_message,
-    resolve_url, sign,
+    FORMAT_DISCORD, MAX_ATTEMPTS, MAX_FAILURE_STREAK, backoff, decrypt_secret,
+    discord_message_with_mentions, resolve_url, review_discord_mentions, sign,
 };
 
 use crate::JobState;
@@ -205,8 +205,20 @@ async fn send(
         .header("X-Task-Event", &delivery.event)
         .header("X-Task-Delivery", delivery.id.to_string());
     let body = if webhook.format == FORMAT_DISCORD {
+        let mentions = review_discord_mentions(
+            &state.db,
+            webhook.project_id,
+            &delivery.event,
+            &delivery.payload,
+        )
+        .await
+        .map_err(|e| format!("resolve discord mentions: {e}"))?;
         // Discord は独自ヘッダを見ないので署名は付けない（URL 自体が秘密）
-        serde_json::to_vec(&discord_message(&delivery.event, &delivery.payload))
+        serde_json::to_vec(&discord_message_with_mentions(
+            &delivery.event,
+            &delivery.payload,
+            &mentions,
+        ))
     } else {
         serde_json::to_vec(&delivery.payload)
     }

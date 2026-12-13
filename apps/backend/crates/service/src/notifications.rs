@@ -9,15 +9,16 @@ use std::collections::{HashMap, HashSet};
 use crate::error::AppError;
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
-    forge_pull_request_links, forge_pull_requests, notification_settings, notifications, projects,
-    review_findings, reviews, task_assignees, task_watchers, tasks, tenants, users,
+    forge_pull_request_links, forge_pull_requests, notification_settings, notifications,
+    oauth_connections, projects, review_findings, reviews, task_assignees, task_watchers, tasks,
+    tenants, users,
 };
 
 // 定数本体は common へ移動（DTO からも参照するため）。既存の参照パス互換用に再公開。
 pub use common::notifications::{
-    DEFAULT_IN_APP_EVENTS, KNOWN_EVENT_TYPES, TYPE_ASSIGNED, TYPE_COMMENT_ADDED, TYPE_MENTIONED,
-    TYPE_PR_MERGED, TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_ANY, TYPE_REVIEW_ROUND_CREATED,
-    TYPE_STATUS_CHANGED,
+    DEFAULT_DISCORD_MENTION, DEFAULT_IN_APP_EVENTS, KNOWN_EVENT_TYPES, TYPE_ASSIGNED,
+    TYPE_COMMENT_ADDED, TYPE_MENTIONED, TYPE_PR_MERGED, TYPE_REVIEW_FINDING_CHANGED,
+    TYPE_REVIEW_ROUND_ANY, TYPE_REVIEW_ROUND_CREATED, TYPE_STATUS_CHANGED,
 };
 
 pub async fn ensure_watcher<C: ConnectionTrait>(
@@ -123,6 +124,11 @@ fn email_allows(settings: Option<&notification_settings::Model>, event_type: &st
                 || (event_type == TYPE_REVIEW_ROUND_CREATED && e == TYPE_REVIEW_ROUND_ANY)
         })
     })
+}
+
+/// Discord のレビュー Webhook でメンションしてよいか（行が無ければ `DEFAULT_DISCORD_MENTION`）
+fn discord_mention_allows(settings: Option<&notification_settings::Model>) -> bool {
+    settings.map_or(DEFAULT_DISCORD_MENTION, |s| s.discord_mention)
 }
 
 /// 1 文に載せる行数。notifications は 1 行 11 個の bind なので、上限（65535）に余裕がある
@@ -716,6 +722,65 @@ fn round_created_payload(
     payload
 }
 
+/// レビュー通知と Discord メンションの宛先候補を揃えて引く。
+///
+/// 返り値は `(宛先一覧, review_round_any の購読者集合)`。操作した本人と、
+/// そのプロジェクトに入れない利用者は落とす。
+async fn review_recipients<C: ConnectionTrait>(
+    db: &C,
+    review: &reviews::Model,
+    actor_id: Option<Uuid>,
+    include_round_subscribers: bool,
+) -> Result<(Vec<Uuid>, HashSet<Uuid>), AppError> {
+    let participants = crate::reviews::review_participants(db, review).await?;
+    let subscribers = if include_round_subscribers {
+        round_subscribers(db, review.project_id).await?
+    } else {
+        HashSet::new()
+    };
+    let notifiable = notifiable_user_ids(db, review.project_id).await?;
+    let recipients = participants
+        .union(&subscribers)
+        .copied()
+        .filter(|user_id| Some(*user_id) != actor_id && notifiable.contains(user_id))
+        .collect();
+    Ok((recipients, subscribers))
+}
+
+/// レビューの Discord Webhook でメンションする Discord 利用者 ID（snowflake）を返す。
+pub(crate) async fn review_discord_mentions<C: ConnectionTrait>(
+    db: &C,
+    review: &reviews::Model,
+    actor_id: Option<Uuid>,
+    include_round_subscribers: bool,
+) -> Result<Vec<String>, AppError> {
+    let (recipients, _) =
+        review_recipients(db, review, actor_id, include_round_subscribers).await?;
+    if recipients.is_empty() {
+        return Ok(Vec::new());
+    }
+    let settings = settings_for(db, review.project_id, &recipients).await?;
+    let enabled: Vec<Uuid> = recipients
+        .into_iter()
+        .filter(|user_id| discord_mention_allows(settings.get(user_id)))
+        .collect();
+    if enabled.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut discord_ids: Vec<String> = oauth_connections::Entity::find()
+        .filter(oauth_connections::Column::Provider.eq(crate::oauth::DISCORD_PROVIDER))
+        .filter(oauth_connections::Column::UserId.is_in(enabled))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|row| row.provider_user_id)
+        .filter(|id| crate::webhooks::is_discord_snowflake(id))
+        .collect();
+    discord_ids.sort();
+    discord_ids.dedup();
+    Ok(discord_ids)
+}
+
 /// ラウンドの起票を関係者と購読者へ知らせる。
 ///
 /// 宛先は「その PR の関係者（[`crate::reviews::review_participants`]）」と
@@ -727,16 +792,8 @@ pub async fn notify_review_round_created<C: ConnectionTrait>(
     findings: &[review_findings::Model],
     actor_id: Uuid,
 ) -> Result<(), AppError> {
-    let participants = crate::reviews::review_participants(db, review).await?;
-    let subscribers = round_subscribers(db, review.project_id).await?;
-    let notifiable = notifiable_user_ids(db, review.project_id).await?;
+    let (recipients, subscribers) = review_recipients(db, review, Some(actor_id), true).await?;
     let payload = review_round_payload(db, review, findings).await?;
-
-    let recipients: Vec<Uuid> = participants
-        .union(&subscribers)
-        .copied()
-        .filter(|user_id| *user_id != actor_id && notifiable.contains(user_id))
-        .collect();
     notify_users_if_enabled(
         db,
         review.project_id,
@@ -806,14 +863,8 @@ pub async fn notify_review_finding_changed<C: ConnectionTrait>(
     actor_id: Uuid,
     note: Option<&str>,
 ) -> Result<(), AppError> {
-    let notifiable = notifiable_user_ids(db, review.project_id).await?;
+    let (recipients, _) = review_recipients(db, review, Some(actor_id), false).await?;
     let payload = review_finding_payload(db, review, finding, from, to, actor_id, note).await?;
-
-    let recipients: Vec<Uuid> = crate::reviews::review_participants(db, review)
-        .await?
-        .into_iter()
-        .filter(|user_id| *user_id != actor_id && notifiable.contains(user_id))
-        .collect();
     notify_users_if_enabled(
         db,
         review.project_id,
