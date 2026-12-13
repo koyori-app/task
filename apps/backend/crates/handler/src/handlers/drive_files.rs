@@ -736,10 +736,7 @@ pub async fn list_file_tasks(
         .column_as(project_statuses::Column::Id, "status_id")
         .column_as(project_statuses::Column::Name, "status_name")
         .column_as(project_statuses::Column::Color, "status_color")
-        .column_as(
-            project_statuses::Column::IsDoneState,
-            "status_is_done_state",
-        )
+        .column_as(project_statuses::Column::Category, "status_category")
         .inner_join(tasks::Entity)
         .join(JoinType::InnerJoin, tasks::Relation::ProjectStatuses.def())
         .filter(task_attachments::Column::DriveFileId.eq(file.id))
@@ -768,7 +765,7 @@ pub async fn list_file_tasks(
                     id: row.status_id,
                     name: row.status_name,
                     color: row.status_color,
-                    is_done_state: row.status_is_done_state,
+                    is_done_state: row.status_category == project_statuses::StatusCategory::Done,
                 },
                 source: row.source,
             })
@@ -789,7 +786,7 @@ struct FileTaskRow {
     status_id: Uuid,
     status_name: String,
     status_color: String,
-    status_is_done_state: bool,
+    status_category: project_statuses::StatusCategory,
 }
 
 #[axum::debug_handler]

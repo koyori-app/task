@@ -41,20 +41,17 @@ async fn insert_done_statuses(app: &TestApp, project_id: Uuid) -> (Uuid, Uuid) {
     let mut ids = Vec::new();
     // 既定でない方を先（position が小さい）に置き、position より is_default_done が優先されることを見る
     for (name, position, is_default_done) in [("Closed", 1, false), ("Done", 2, true)] {
-        let status = project_statuses::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            project_id: Set(project_id),
-            name: Set(name.into()),
-            color: Set("#22c55e".into()),
-            position: Set(position),
-            is_default: Set(false),
-            is_done_state: Set(true),
-            is_default_done: Set(is_default_done),
-            is_review_state: Set(false),
-            is_in_progress_state: Set(false),
-            created_at: Set(chrono::Utc::now().into()),
-        }
-        .insert(&app.state.db)
+        let status = crate::common::insert_status(
+            &app.state.db,
+            Uuid::new_v4(),
+            project_id,
+            name,
+            "#22c55e",
+            position,
+            project_statuses::StatusCategory::Done,
+            false,
+            is_default_done,
+        )
         .await
         .expect("insert done status");
         ids.push(status.id);

@@ -306,9 +306,9 @@ where
     let first_observed = is_new || (previous_draft.is_none() && requests_review);
     let target_status = match snapshot.draft {
         Some(false) if first_observed || previous_draft == Some(true) => {
-            Some(entity::project_statuses::Column::IsReviewState)
+            Some(entity::project_statuses::StatusCategory::Review)
         }
-        Some(true) if first_observed => Some(entity::project_statuses::Column::IsInProgressState),
+        Some(true) if first_observed => Some(entity::project_statuses::StatusCategory::InProgress),
         _ => None,
     };
     if state == "open"

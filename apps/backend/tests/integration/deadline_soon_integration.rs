@@ -46,20 +46,21 @@ async fn setup() -> Fixture {
 
 async fn status(app: &TestApp, project_id: Uuid, done: bool) -> Uuid {
     let id = Uuid::new_v4();
-    project_statuses::ActiveModel {
-        id: Set(id),
-        project_id: Set(project_id),
-        name: Set(if done { "Done" } else { "Todo" }.into()),
-        color: Set("#123456".into()),
-        position: Set(i16::from(done)),
-        is_default: Set(!done),
-        is_done_state: Set(done),
-        is_default_done: Set(done),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        id,
+        project_id,
+        if done { "Done" } else { "Todo" },
+        "#123456",
+        i16::from(done),
+        if done {
+            project_statuses::StatusCategory::Done
+        } else {
+            project_statuses::StatusCategory::Todo
+        },
+        !done,
+        done,
+    )
     .await
     .unwrap();
     id

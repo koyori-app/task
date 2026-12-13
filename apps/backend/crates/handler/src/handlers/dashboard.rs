@@ -7,7 +7,7 @@ use axum::{
 use chrono::Utc;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseBackend, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, Statement, Value, prelude::Uuid,
+    QueryFilter, QueryOrder, QuerySelect, Statement, Value, prelude::Uuid,
 };
 
 use crate::{
@@ -27,7 +27,7 @@ use payload::{
 // of the task page size; no full task/history list is loaded to calculate the dashboard.
 const SCOPED: &str = r#"
 WITH scoped AS (
-    SELECT t.*, s.is_done_state,
+    SELECT t.*, (s.category = 'done') AS is_done_state,
            (COALESCE(t.soft_deadline, t.hard_deadline) AT TIME ZONE 'UTC')::date AS due_date
     FROM tasks t JOIN project_statuses s ON s.id = t.status_id
     WHERE t.project_id = ANY($1) AND t.deleted_at IS NULL AND NOT t.is_archived
@@ -40,8 +40,8 @@ WITH scoped AS (
 )
 "#;
 
-/// 表示するタスクの頁に要るステータスだけを 1 本で読む（TASK-631）: 頁のタスクのステータスと、
-/// 頁に出るプロジェクトの既定の完了状態（`is_done_state` かつ `is_default_done`）。頁が空なら読まない。
+/// 表示するタスクの頁に要るステータスだけを読む（TASK-631）: 頁のタスクのステータスと、
+/// 頁に出るプロジェクトの既定の完了状態（`projects.default_done_status_id`）。頁が空なら読まない。
 /// 返すのは id から行への索引と、プロジェクトから既定の完了状態の id への索引。
 async fn page_statuses<C: ConnectionTrait>(
     db: &C,
@@ -53,24 +53,20 @@ async fn page_statuses<C: ConnectionTrait>(
     let status_ids: HashSet<Uuid> = page.iter().map(|t| t.status_id).collect();
     let project_ids: HashSet<Uuid> = page.iter().map(|t| t.project_id).collect();
     let rows = project_statuses::Entity::find()
-        .filter(
-            Condition::any()
-                .add(project_statuses::Column::Id.is_in(status_ids))
-                .add(
-                    Condition::all()
-                        .add(project_statuses::Column::ProjectId.is_in(project_ids))
-                        .add(project_statuses::Column::IsDoneState.eq(true))
-                        .add(project_statuses::Column::IsDefaultDone.eq(true)),
-                ),
-        )
+        .filter(project_statuses::Column::Id.is_in(status_ids))
         .all(db)
         .await?;
-    let mut done = HashMap::new();
-    for status in &rows {
-        if status.is_done_state && status.is_default_done {
-            done.entry(status.project_id).or_insert(status.id);
-        }
-    }
+    let done = projects::Entity::find()
+        .select_only()
+        .column(projects::Column::Id)
+        .column(projects::Column::DefaultDoneStatusId)
+        .filter(projects::Column::Id.is_in(project_ids))
+        .filter(projects::Column::DefaultDoneStatusId.is_not_null())
+        .into_tuple::<(Uuid, Uuid)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
     Ok((rows.into_iter().map(|s| (s.id, s)).collect(), done))
 }
 

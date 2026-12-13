@@ -411,7 +411,7 @@ async fn down_restores_the_columns_and_up_migrates_again() {
     let pull_requests = count(&db, "forge_pull_requests").await;
 
     // 後ろの増分（オーナーの所属行）と合わせて 2 本戻す
-    Migrator::down(&db, Some(2)).await.expect("down 2");
+    Migrator::down(&db, Some(3)).await.expect("down 3");
 
     let columns = columns(&db, "reviews").await;
     assert!(!columns.contains(&"pull_request_id".into()));

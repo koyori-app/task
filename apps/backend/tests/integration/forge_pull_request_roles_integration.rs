@@ -18,7 +18,7 @@ use crate::forge_pull_request_links_integration::{
 };
 use apalis::prelude::Data;
 use entity::{forge_pull_request_roles, project_statuses, scopes::Scope, tasks};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use service::forge::commits::apply_push;
 use service::forge::events::ForgeCommit;
 use uuid::Uuid;
@@ -197,20 +197,17 @@ async fn override_survives_pull_request_events_and_does_not_change_merge_effects
     let key = &fx.key;
     let token = token(&app, &fx).await;
     // 完了系のステータスがあっても完了しないことを見る
-    project_statuses::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(fx.tp.project_id),
-        name: Set("Done".into()),
-        color: Set("#22c55e".into()),
-        position: Set(9),
-        is_default: Set(false),
-        is_done_state: Set(true),
-        is_default_done: Set(true),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        fx.tp.project_id,
+        "Done",
+        "#22c55e",
+        9,
+        project_statuses::StatusCategory::Done,
+        false,
+        true,
+    )
     .await
     .expect("insert done status");
     let implemented = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;

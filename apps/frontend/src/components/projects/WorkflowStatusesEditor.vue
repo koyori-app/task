@@ -8,6 +8,14 @@ import type { components } from '@/generated/api';
 import { apiClient } from '@/lib/api-vue-query';
 
 type ProjectStatus = components['schemas']['ProjectStatusResponse'];
+type StatusCategory = components['schemas']['StatusCategory'];
+
+const CATEGORY_OPTIONS: { value: StatusCategory; label: string }[] = [
+  { value: 'todo', label: '未着手' },
+  { value: 'in_progress', label: '作業中' },
+  { value: 'review', label: 'レビュー待ち' },
+  { value: 'done', label: '完了' },
+];
 
 const STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
 const STATUS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses/{id}' as const;
@@ -100,7 +108,7 @@ async function createStatus() {
         color: newColor.value,
         position: statuses.value.length,
         is_default: statuses.value.length === 0,
-        is_done_state: statuses.value.length === 0,
+        category: statuses.value.length === 0 ? 'done' : 'todo',
       },
     });
     newName.value = '';
@@ -123,7 +131,7 @@ async function saveStatus(status: ProjectStatus) {
   );
 }
 
-const doneStatuses = computed(() => statuses.value.filter((status) => status.is_done_state));
+const doneStatuses = computed(() => statuses.value.filter((status) => status.category === 'done'));
 
 /** 「完了にする」操作の移動先。印が無いときはバックエンドと同じく最初の完了へ倒す。 */
 const defaultDoneId = computed(
@@ -151,53 +159,30 @@ async function setUniqueFlag(status: ProjectStatus, flag: 'is_default' | 'is_def
   });
 }
 
-async function toggleInProgressState(status: ProjectStatus) {
-  await run('作業中を変更できませんでした', () =>
-    updateMutation.mutateAsync({
-      params: { path: { ...pathParams.value, id: status.id } },
-      body: {
-        is_in_progress_state: !status.is_in_progress_state,
-        ...(!status.is_in_progress_state ? { is_review_state: false } : {}),
-      },
-    }),
-  );
-}
-
-async function toggleReviewState(status: ProjectStatus) {
-  await run('レビュー待ちを変更できませんでした', () =>
-    updateMutation.mutateAsync({
-      params: { path: { ...pathParams.value, id: status.id } },
-      body: {
-        is_review_state: !status.is_review_state,
-        ...(!status.is_review_state ? { is_in_progress_state: false } : {}),
-      },
-    }),
-  );
-}
-
-/** 完了ステータスは複数持てる。ただし 0 個にはできない。 */
-async function toggleDoneState(status: ProjectStatus) {
-  if (status.is_done_state && doneStatuses.value.length <= 1) {
+/** 区分は 1 ステータスに 1 つ。完了ステータスは複数持てるが、0 個にはできない。 */
+async function setCategory(status: ProjectStatus, select: HTMLSelectElement) {
+  const category = select.value as StatusCategory;
+  if (category === status.category) return;
+  if (status.category === 'done' && doneStatuses.value.length <= 1) {
     operationError.value = '完了ステータスは1つ以上必要です';
+    // 送らないので、select の表示を元の区分へ戻す
+    select.value = status.category;
     return;
   }
 
-  await run('ステータスの種別を変更できませんでした', async () => {
-    await updateMutation.mutateAsync({
+  await run('ステータスの種別を変更できませんでした', () =>
+    updateMutation.mutateAsync({
       params: { path: { ...pathParams.value, id: status.id } },
-      body: {
-        is_done_state: !status.is_done_state,
-        ...(!status.is_done_state ? { is_review_state: false, is_in_progress_state: false } : {}),
-      },
-    });
-  });
+      body: { category },
+    }),
+  );
 }
 
 function deleteBlockReason(status: ProjectStatus) {
   if (statuses.value.length <= 1) return '最後のステータスは削除できません';
   if (status.is_default) return 'Default のステータスは削除できません';
-  if (status.is_done_state && doneStatuses.value.length <= 1) {
-    return '唯一の Done state は削除できません';
+  if (status.category === 'done' && doneStatuses.value.length <= 1) {
+    return '唯一の完了ステータスは削除できません';
   }
   return null;
 }
@@ -252,14 +237,14 @@ async function moveStatus(index: number, offset: -1 | 1) {
     <div class="mb-5 border-b pb-4">
       <h2 id="workflow-statuses-heading" class="text-xl font-semibold">ワークフローステータス</h2>
       <p class="text-sm text-muted-foreground">
-        作業中を指定すると、ドラフトPRの作成時に実装対象のタスクを自動で移します。
+        区分が「作業中」のステータスがあると、ドラフトPRの作成時に実装対象のタスクを自動で移します。
       </p>
       <p class="text-sm text-muted-foreground">
-        レビュー待ちを指定すると、PR
-        のドラフト解除・非ドラフトでの作成時に実装対象のタスクを自動で移します。指定は1つまでで、外すと自動移動を停止します。
+        区分が「レビュー待ち」のステータスがあると、PR
+        のドラフト解除・非ドラフトでの作成時に実装対象のタスクを自動で移します。同じ区分が複数あるときは並び順が最初のステータスへ移し、その区分が無ければ自動移動は行いません。
       </p>
       <p class="mt-1 text-sm text-muted-foreground">
-        タスクの進行段階、色、既定値、完了状態を管理します。完了状態は複数のステータスに付けられ、「完了にする」操作では「既定の完了」に印を付けたものへ移ります。
+        タスクの進行段階、色、既定値、区分を管理します。区分が「完了」のステータスは複数持てて、「完了にする」操作では「既定の完了」に印を付けたものへ移ります。
       </p>
     </div>
 
@@ -344,28 +329,24 @@ async function moveStatus(index: number, offset: -1 | 1) {
                 :disabled="isMutating"
                 :on-checked-change="() => setUniqueFlag(status, 'is_default')"
               />
-              <Checkbox
-                label="Done state"
-                :checked="status.is_done_state"
+              <!-- koyori に Select が無いので素の select -->
+              <select
+                :aria-label="`${status.name}の区分`"
+                class="h-9 rounded-md border bg-background px-2 text-sm"
+                :value="status.category"
                 :disabled="isMutating"
-                :on-checked-change="() => toggleDoneState(status)"
-              />
+                @change="(event) => setCategory(status, event.target as HTMLSelectElement)"
+              >
+                <option
+                  v-for="option in CATEGORY_OPTIONS"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </option>
+              </select>
               <Checkbox
-                v-if="!status.is_done_state"
-                label="作業中"
-                :checked="status.is_in_progress_state"
-                :disabled="isMutating"
-                :on-checked-change="() => toggleInProgressState(status)"
-              />
-              <Checkbox
-                v-if="!status.is_done_state"
-                label="レビュー待ち"
-                :checked="status.is_review_state"
-                :disabled="isMutating"
-                :on-checked-change="() => toggleReviewState(status)"
-              />
-              <Checkbox
-                v-if="status.is_done_state"
+                v-if="status.category === 'done'"
                 label="既定の完了"
                 :checked="defaultDoneId === status.id"
                 :disabled="isMutating"
