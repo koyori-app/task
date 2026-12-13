@@ -48,7 +48,11 @@ const member = (
   user: { id: userId, username, avatar_url: avatarUrl },
 });
 
+/** オーナーも `Owner` の所属行を持つ（API は一覧の先頭に返す）。 */
+const ownerMember = member('aaaaaaaa-0000-4000-8000-000000000001', 'shadcn', 'Owner', OWNER_ID);
+
 const sampleMembers = [
+  ownerMember,
   member(
     'aaaaaaaa-0000-4000-8000-000000000002',
     'rei.tanaka',
@@ -208,7 +212,7 @@ const meta = {
     docs: {
       description: {
         component:
-          'テナント設定のメンバーページ。owner は API の synthetic row と、旧レスポンス向けの本人情報 fallback で表示する。一覧・ロール変更・除外は tenant_members API、招待の送信・保留中の一覧・再送・取り消しは tenant_invitations API に繋いでいる。',
+          'テナント設定のメンバーページ。owner は API が返す Owner の行で表示する。一覧・ロール変更・除外は tenant_members API、招待の送信・保留中の一覧・再送・取り消しは tenant_invitations API に繋いでいる。',
       },
     },
   },
@@ -317,7 +321,7 @@ export const RemoveError: Story = {
 
 export const OwnerOnly: Story = {
   name: 'オーナーだけ',
-  beforeEach: mockFetch({ members: [] }),
+  beforeEach: mockFetch({ members: [ownerMember] }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.findByText('オーナー')).resolves.toBeInTheDocument();

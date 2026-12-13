@@ -12,13 +12,11 @@ use std::collections::{HashMap, HashSet};
 
 use sea_orm::{ConnectionTrait, EntityTrait, Statement, prelude::Uuid};
 
-use entity::{projects, tenants};
+use entity::projects;
 
 use super::events::{ForgeCommit, ForgeRepo};
 use super::task_refs;
-use crate::access::{
-    is_shared_project_explicit_member, is_tenant_member, project_is_open_or_member,
-};
+use crate::access::{is_shared_project_explicit_member, project_is_open_or_member};
 use crate::task_activities::record_activity_once;
 
 pub const COMMIT_LINKED_EVENT: &str = "forge_commit_linked";
@@ -171,17 +169,11 @@ pub(super) async fn can_view_project<C: ConnectionTrait>(
     project_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, anyhow::Error> {
-    if tenants::Entity::find_by_id(tenant_id)
-        .one(db)
-        .await?
-        .is_some_and(|tenant| tenant.owner_id == user_id)
-    {
-        return Ok(true);
+    match crate::access::tenant_role(db, tenant_id, user_id).await? {
+        Some(role) if role.is_owner() => Ok(true),
+        Some(_) => Ok(project_is_open_or_member(db, project_id, user_id).await?),
+        None => Ok(is_shared_project_explicit_member(db, project_id, user_id).await?),
     }
-    if is_tenant_member(db, tenant_id, user_id).await? {
-        return Ok(project_is_open_or_member(db, project_id, user_id).await?);
-    }
-    Ok(is_shared_project_explicit_member(db, project_id, user_id).await?)
 }
 
 /// 同じリポジトリの同じ SHA は 1 行にまとめ、その行の id を返す。

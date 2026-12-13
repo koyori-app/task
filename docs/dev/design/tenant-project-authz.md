@@ -1,7 +1,7 @@
 ---
 title: テナントとプロジェクトの認可
 description: 誰がどのテナント・プロジェクトに入れるかの判定と、継承・明示 ACE・招待の規則
-updated: 2026-12-10
+updated: 2026-12-11
 sidebar:
   order: 1
 ---
@@ -24,7 +24,7 @@ ACL の概念と、この実装での表現の対応は次のとおりである�
 
 | ACL の概念 | ここでの表現 | 意味 |
 |---|---|---|
-| 所有者 | `tenants.owner_id` | そのテナントの全プロジェクトに無条件で入れる。設定の変更と削除もできる。`tenant_members` に行は持たない |
+| 所有者 | `tenant_members` の `Owner` の行（1 テナントに 1 行） | そのテナントの全プロジェクトに無条件で入れる。設定の変更と削除もできる |
 | 継承（inherited） | `tenant_members` の行 | テナントに入れ、配下のプロジェクトに既定で入れる |
 | 明示（explicit ACE） | `project_members` の行（`ProjectRole` 付き） | そのプロジェクトに、載った役で入れる。継承で入る人の役（メンバー）を上書きする。継承元と独立に残る |
 | 継承の停止 | `projects.inherit_tenant_members` が偽（明示の操作） | 明示 ACE を持つ人だけに絞る。継承だけの人は入れない |
@@ -106,24 +106,23 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 | `id` | `UUID` PK | |
 | `tenant_id` | `UUID` NOT NULL | `tenants(id)` ON DELETE CASCADE |
 | `user_id` | `UUID` NOT NULL | `users(id)` ON DELETE CASCADE |
-| `role` | `VARCHAR` NOT NULL | `TenantRole`（`Admin` / `Member` / `Viewer`） |
+| `role` | `VARCHAR` NOT NULL | `TenantRole`（`Owner` / `Admin` / `Member` / `Viewer`） |
 | `department` | `TEXT` NULL | このテナント（会社）での部署。自由記述、100 文字以内 |
 | `position` | `TEXT` NULL | このテナントでの役職。自由記述、100 文字以内 |
 | `team` | `TEXT` NULL | このテナントでのチーム。自由記述、100 文字以内 |
 
-`UNIQUE (tenant_id, user_id)` と `user_id` 単独の索引を張る。前者の索引は先頭列が `tenant_id` なので、`user_id` だけで引く経路（ログインごとに通る 2FA 強制の判定、テナント一覧）には効かない。
+`UNIQUE (tenant_id, user_id)` と `user_id` 単独の索引を張る。前者の索引は先頭列が `tenant_id` なので、`user_id` だけで引く経路（ログインごとに通る 2FA 強制の判定、テナント一覧）には効かない。`Owner` の行は部分 UNIQUE `idx_tenant_members_owner`（`tenant_id`、`role = 'Owner'` の行だけ）で 1 テナントに 1 行に保つ。
 
-オーナーは `tenant_members` に行を持たないので、その所属は `tenants` の `owner_department` / `owner_position` / `owner_team`（`TEXT` NULL。形式は上の 3 列と同じ）に持つ。列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
+オーナーも `Owner` の行を持ち、所属はその行の 3 列に持つ。列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) と、オーナーを行へ移した [m20261210160000_tenant_owner_member.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210160000_tenant_owner_member.rs) にある。
 
-列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
-### オーナーの所属
+### オーナーの行
 
-オーナーに `tenant_members` の行を足さないのは、その行が所属の判定そのものだからである。足すとオーナーが通知の宛先（`project_accessible_user_ids`）に入り、`would_drop_last_admin` の「在籍 Admin」にも数えられる。
+オーナーは `tenant_members` の `Owner` の行で表す。以前は `tenants.owner_id` と `tenants` の所属 3 列に持ち、所属行は持たなかった。オーナーを 2 か所で読み分ける判定とメンバー一覧の合成をやめるために、行へ移した（TASK-702）。
 
-読むときは `OrgProfile::resolve` を通す。所属行があれば行、無ければオーナーはテナントの列、それ以外は未設定である。オーナーにも実在の行があるとき（メンバー追加 API で足せる）は行が勝ち、テナントの列は読まれない。
+`Owner` の行を作るのはテナントの作成（テナントの INSERT と同じトランザクション）だけである。メンバーの追加・更新・削除と招待は `Owner` の行を作らず、消さず、ロールを変えない。`role` に `Owner` を指定した追加・招待と、`Owner` を出入りさせる更新は 400（`owner-role-not-assignable`）、オーナーの行の削除は 403 になる。利用者を管理者が削除しても、その人の `Owner` の行は残す。オーナーが誰かは `service::access` の `tenant_role` / `tenant_owner_id` で読み、「オーナーなら無条件」の短絡は所属行があっても公開規則より先に見る。
 
-オーナーの付け替えのエンドポイントは無い。作るときは、前のオーナーの所属を引き継がないように 3 列を空に戻す。
+オーナーの付け替えのエンドポイントは無い。`users` の行を DB から直に消すと、`tenant_members_user_id_fkey` の CASCADE で `Owner` の行も消え、オーナーの居ないテナントができる。アプリは `users` を物理削除しない（墓標として残す）ので、DB では防いでいない。
 
 ### ロール
 
@@ -131,7 +130,8 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 
 | ロール | 現在の意味 |
 |---|---|
-| `Admin` | テナントメンバーの追加・ロール変更・削除と招待。共有プロジェクトの作成。**自分が入れる**共有プロジェクトの更新・削除・プロジェクトメンバー管理・Webhook 管理・GitHub 連携の管理（オーナーと同等。TASK-372、TASK-595） |
+| `Owner` | テナントの作成者。全プロジェクトに無条件で入れ、テナントの更新・削除と `Admin` にできる操作のすべてができる。割り当ても変更もできない |
+| `Admin` | テナントメンバーの追加・ロール変更・削除と招待。共有プロジェクトの作成。**自分が入れる**共有プロジェクトの更新・削除・プロジェクトメンバー管理・Webhook 管理・GitHub 連携の管理（オーナーと同等。TASK-372、TASK-595）。オーナーの行は変えられない |
 | `Member` | テナントに入れる |
 | `Viewer` | テナントに入れる（`Member` と同じ） |
 
@@ -204,7 +204,7 @@ auth.ensure_tenant_access(&state, tenant_id, Some(project_id)).await?;
 `has_tenant_access` の順序は次のとおりである。
 
 1. テナントを取得する（無ければ 404）
-2. オーナーなら、プロジェクト指定があればテナント配下かだけ確認して通す
+2. オーナー（`Owner` の行の本人）なら、プロジェクト指定があればテナント配下かだけ確認して通す
 3. `tenant_members` に行が無ければ、プロジェクトの指定があり `project_members` に明示指定がある場合（project-only のゲスト）に限りテナント配下確認の上で通す。それ以外は 403。存在探りを許さないため、明示指定の確認を実在確認より先に行う
 4. プロジェクト指定があれば、そのプロジェクトがテナント配下かを確認する（違えば 404）
 5. プロジェクトの公開規則で判定する
@@ -218,7 +218,9 @@ auth.ensure_tenant_access(&state, tenant_id, Some(project_id)).await?;
 | 関数 | 用途 |
 |---|---|
 | `tenant_member_can_enter` | プロジェクトの公開規則そのもの。下の関数はすべてこれを呼ぶ |
-| `is_tenant_member` | テナントに行があるか（オーナーは含まない） |
+| `tenant_role` | その人の所属行のロール。オーナーの判定（`Owner`）と管理者の判定（`can_administer`）はこれを通す |
+| `tenant_owner_id` / `tenant_owner_ids` | テナントのオーナー（`Owner` の行の利用者）。応答の `owner_id` もここから求める |
+| `is_tenant_member` | テナントに行があるか（オーナーも `Owner` の行を持つので含む） |
 | `is_project_member` | `project_members` に明示指定があるか（公開規則は見ない）。ゲストの判定にも使う |
 | `project_is_open_or_member` | 1 プロジェクトの公開規則。テナントに入れることは呼び出し側で確認済みの前提である |
 | `visible_project_ids` | 一覧系。候補をまとめて 2 クエリで解決する（件数分のクエリを避ける） |
@@ -244,7 +246,7 @@ Drive にはファイル ID だけで引ける経路がある（`GET /v1/drive/f
 | メンバー一覧の閲覧 | テナントに入れる人全員（ゲストは含まない） |
 | 利用者のプロフィール（`GET /v1/tenants/{id}/users/{user_id}`） | テナントに入れる人全員（ゲストは含まない）。対象はそのテナントのオーナー・メンバー・ゲストのいずれかで、それ以外は 404。返すのは id / username / account_kind / bio / avatar_url と、このテナントでの department / position / team（未設定・ゲストでは null）、このテナントとの関わり方の `membership`（`Owner` / `Member` / `Guest`）だけ。閲覧者はテナントに入れる人に限られるので、`membership` で誰がゲストかを見られるのはテナントのオーナー・メンバーだけである。PAT は `read:tenant` |
 | メンバーの追加・ロールと所属（部署・役職・チーム）の変更・削除 | オーナー + テナント `Admin` |
-| 所属行の無いオーナーの所属の変更 | オーナー本人のみ。ロールの変更と削除はオーナー本人でもできない |
+| オーナーの行の所属の変更 | オーナー本人のみ（ほかの人は 403）。ロールの変更と削除はオーナー本人でもできない |
 | 招待の発行・一覧・再送・取り消し（`/v1/tenants/{id}/invitations`） | オーナー + テナント `Admin`。PAT は一覧に `read:tenant`、それ以外に `write:tenant` |
 | 招待の中身を見る（`POST /v1/invitations/preview`） | トークンを持つ人（ログイン不要） |
 | 招待の承諾（`POST /v1/invitations/accept`） | 招待先のアドレスでログインしている本人（セッションのみ） |
@@ -267,7 +269,7 @@ Drive にはファイル ID だけで引ける経路がある（`GET /v1/drive/f
 
 ### テナント一覧の membership
 
-`GET /v1/tenants` は `TenantListItemResponse`（`TenantResponse` の全欄 + `membership`）を返す。`membership` は `TenantMembershipKind` で、`TenantRole` と同じ流儀の PascalCase 文字列（`Owner` / `Member` / `Guest`）である。取得・作成・更新のエンドポイントは `TenantResponse` を返す。ゲストにはテナント設定の欄（`owner_id` / `drive_quota_bytes` / `require_2fa`）を返さない（null）。
+`GET /v1/tenants` は `TenantListItemResponse`（`TenantResponse` の全欄 + `membership`）を返す。`owner_id` は `Owner` の行の利用者である。`membership` は自分の行が `Owner` なら `Owner`、ほかのロールの行なら `Member`、行が無ければ `Guest` になる。`membership` は `TenantMembershipKind` で、`TenantRole` と同じ流儀の PascalCase 文字列（`Owner` / `Member` / `Guest`）である。取得・作成・更新のエンドポイントは `TenantResponse` を返す。ゲストにはテナント設定の欄（`owner_id` / `drive_quota_bytes` / `require_2fa`）を返さない（null）。
 
 frontend は `membership` と `member_role` から、権限の無い操作を出さない。プロジェクトの作成（サイドバーの「+」と作成画面）は `Owner` と `Admin` にだけ出す。プロジェクト設定の一般の保存と削除は、共有プロジェクトでは `Owner` と `Admin`、個人プロジェクトでは `Owner` にだけ出す。サイドバーの「設定」は残し、ワークフロー・ラベル・カスタムフィールドなど、プロジェクトに入れる人に API が許す節へは入れるようにする。それでも拒否されたときは、403 を権限不足として表示する。
 
@@ -277,9 +279,9 @@ frontend は `membership` と `member_role` から、権限の無い操作を出
 
 ### メンバー系のレスポンスと更新
 
-メンバー系レスポンス（`TenantMemberResponse` / `ProjectMemberResponse`）には表示用の `user`（`UserSummary`: id / username / avatar_url）を同梱する。メンバー管理 UI（#317）が ID とは別に利用者名・アバターを引けるようにするためで、メールアドレス等は含めない。`TenantMemberResponse` はこのテナントでの `department` / `position` / `team` も返す。オーナーの合成行（`from_owner`）では `tenants` の列の値（[オーナーの所属](#オーナーの所属)）を返す。
+メンバー系レスポンス（`TenantMemberResponse` / `ProjectMemberResponse`）には表示用の `user`（`UserSummary`: id / username / avatar_url）を同梱する。メンバー管理 UI（#317）が ID とは別に利用者名・アバターを引けるようにするためで、メールアドレス等は含めない。`TenantMemberResponse` はこのテナントでの `department` / `position` / `team` も返す。オーナーは `role` が `Owner` の行として一覧の先頭に返す（[オーナーの行](#オーナーの行)）。
 
-`PUT /v1/tenants/{id}/members/{user_id}`（`UpdateTenantMemberRequest`）は全欄省略可で、省略した欄（`None`）は変更しない。`role` を省略可にしているのは、所属だけを直す保存が古い `role` を送り返して、別の管理者による降格を巻き戻さないためである。部署・役職・チームは前後の空白を除き、空文字なら NULL に戻す。所属行の無いオーナーへの PUT は、本人が部署・役職・チームだけを送る場合に限り `tenants` の列を更新する。`role` を付けた PUT と本人以外の PUT は 404 で、何も保存しない。実在の行があるオーナーは、他のメンバーと同様に更新できる。UI では本人にだけ所属の編集を出し、ロール変更と除外は出さない。
+`PUT /v1/tenants/{id}/members/{user_id}`（`UpdateTenantMemberRequest`）は全欄省略可で、省略した欄（`None`）は変更しない。`role` を省略可にしているのは、所属だけを直す保存が古い `role` を送り返して、別の管理者による降格を巻き戻さないためである。部署・役職・チームは前後の空白を除き、空文字なら NULL に戻す。オーナーの行への PUT は本人だけが通り、本人以外は 403 になる。`Owner` を出入りさせる `role`（オーナーの行へ `Owner` 以外、ほかの行へ `Owner`）は 400（`owner-role-not-assignable`）で、何も保存しない。UI では本人にだけ所属の編集を出し、ロール変更と除外は出さない。
 
 ## 守っている不変条件
 
@@ -357,3 +359,4 @@ frontend は `membership` と `member_role` から、権限の無い操作を出
 | 2026-11-25 | GitHub 連携の連携先の選択は、オーナーと入れるテナント `Admin` 以外には GitHub 側の全リポジトリ admin の確認を求める（TASK-595） | プロジェクト `Admin` の ACE はプロジェクトの中の権限で、インストールが見える GitHub 側の組織のリポジトリを任せる根拠にならない。詳細は [GitHub App 連携](/dev/features/tasks/github-app#連携先を選ぶ根拠) に置く |
 | 2026-12-10 | 担当者候補の口に、複数の名前を一度に引く `usernames`（カンマ区切り、20 件まで）を足す。権限は名前引きと同じ `read:task` でもよい（TASK-627） | CLI の一括作成が、異なる担当者名の数だけ往復していた。返すのは指定した名前に一致した利用者だけなので、候補の列挙にはならない（名前引きと同じ）。上限は、名前が 255 文字まで持てることから、20 件で URL が約 5 KB に収まる数にした（多くの proxy や server が受ける 8 KB 前後に収める） |
 | 2026-12-10 | 期間なしのタスクの件数を返す `schedule/unscheduled/count` を足す。権限は一覧と同じ（`read:task`、ゲストは明示 member の project の分だけ、プロジェクト限定の PAT は 403）（TASK-633） | 件数は一覧の `total` と同じ数を返すだけで、一覧より多くを見せない。見えるプロジェクトと絞りを一覧と同じ関数で決め、二つのエンドポイントで範囲がずれないようにした |
+| 2026-12-11 | オーナーを `tenant_members` の `Owner` の行で表し、`tenants.owner_id` と所属 3 列を消す。API の `owner_id` は行から求めて返し続ける。オーナーの譲渡は作らない（TASK-702） | オーナーを `tenants` の列と所属行の 2 か所で読み分ける判定と、メンバー一覧の合成行をやめる。`owner_id` を残す案は、列と行が同じ人を指す条件が増えるので退けた。1 テナントに 1 人は部分 UNIQUE で守る |

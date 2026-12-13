@@ -12,10 +12,58 @@ use sea_orm::{
 
 use crate::drive::is_tenant_owner;
 use common::error::AppError;
+use entity::tenant_members::TenantRole;
 use entity::{project_members, projects, tenant_members, tenants, users};
 use sea_orm::sea_query::Expr;
 
-/// テナントメンバーかどうか（オーナーは含まない）。
+/// その人のこのテナントでのロール。所属行が無ければ `None`。
+///
+/// オーナーの判定はここを通す（`Owner` の行は 1 テナントに 1 行）。
+pub async fn tenant_role<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<TenantRole>, sea_orm::DbErr> {
+    tenant_members::Entity::find()
+        .filter(tenant_members::Column::TenantId.eq(tenant_id))
+        .filter(tenant_members::Column::UserId.eq(user_id))
+        .select_only()
+        .column(tenant_members::Column::Role)
+        .into_tuple::<TenantRole>()
+        .one(db)
+        .await
+}
+
+/// テナントのオーナー（`Owner` の行の利用者）。
+pub async fn tenant_owner_id<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+) -> Result<Option<Uuid>, sea_orm::DbErr> {
+    Ok(tenant_owner_ids(db, &[tenant_id]).await?.remove(&tenant_id))
+}
+
+/// テナントごとのオーナー（一覧用。1 クエリ）。
+pub async fn tenant_owner_ids<C: ConnectionTrait>(
+    db: &C,
+    tenant_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Uuid>, sea_orm::DbErr> {
+    if tenant_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(tenant_members::Entity::find()
+        .filter(tenant_members::Column::TenantId.is_in(tenant_ids.iter().copied()))
+        .filter(tenant_members::Column::Role.eq(TenantRole::Owner))
+        .select_only()
+        .column(tenant_members::Column::TenantId)
+        .column(tenant_members::Column::UserId)
+        .into_tuple::<(Uuid, Uuid)>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect())
+}
+
+/// テナントに所属行があるか（オーナーも `Owner` の行を持つので含む）。
 pub async fn is_tenant_member<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -180,7 +228,8 @@ fn can_enter(
 /// 明示所属・2FA を 1 本の SELECT（同一スナップショット）で取る。判定の順序は呼び出し側が持つ。
 #[derive(Debug, Clone)]
 pub struct TenantAccessSnapshot {
-    pub owner_id: Uuid,
+    /// 要求した利用者が `Owner` の行を持つか
+    pub is_owner: bool,
     pub require_2fa: bool,
     pub is_tenant_member: bool,
     /// 指定したプロジェクトが（どのテナントにでも）実在するときだけ `Some`
@@ -232,7 +281,10 @@ pub async fn tenant_access_snapshot<C: ConnectionTrait>(
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            r#"SELECT t.owner_id, t.require_2fa,
+            r#"SELECT EXISTS (SELECT 1 FROM tenant_members tm
+                        WHERE tm.tenant_id = t.id AND tm.user_id = $2
+                          AND tm.role = 'Owner') AS is_owner,
+                t.require_2fa,
                 EXISTS (SELECT 1 FROM tenant_members tm
                         WHERE tm.tenant_id = t.id AND tm.user_id = $2) AS is_tenant_member,
                 p.id AS project_id,
@@ -268,7 +320,7 @@ pub async fn tenant_access_snapshot<C: ConnectionTrait>(
         None => None,
     };
     Ok(Some(TenantAccessSnapshot {
-        owner_id: row.try_get("", "owner_id")?,
+        is_owner: row.try_get("", "is_owner")?,
         require_2fa: row.try_get("", "require_2fa")?,
         is_tenant_member: row.try_get("", "is_tenant_member")?,
         project,
@@ -286,13 +338,16 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
         .filter(tenant_members::Column::UserId.eq(user_id))
         .select_only()
         .column(tenant_members::Column::TenantId);
-    let member_tenants: HashSet<_> = tenant_memberships
+    let roles: HashMap<Uuid, TenantRole> = tenant_memberships
         .clone()
-        .into_tuple::<Uuid>()
+        .column(tenant_members::Column::Role)
+        .into_tuple::<(Uuid, TenantRole)>()
         .all(db)
         .await?
         .into_iter()
         .collect();
+    // オーナーは所属行を持つが、公開規則を通さず全プロジェクトに入れる
+    let is_owner = |tenant_id: &Uuid| roles.get(tenant_id).is_some_and(TenantRole::is_owner);
 
     let project_memberships = project_members::Entity::find()
         .filter(project_members::Column::UserId.eq(user_id))
@@ -310,7 +365,6 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
         .filter(projects::Column::IsPersonal.eq(false))
         .filter(projects::Column::Id.in_subquery(project_memberships.into_query()));
     let related_tenants = Condition::any()
-        .add(tenants::Column::OwnerId.eq(user_id))
         .add(tenants::Column::Id.in_subquery(tenant_memberships.into_query()))
         .add(
             tenants::Column::Id.in_subquery(
@@ -344,7 +398,7 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
 
     let owned_or_member = tenants
         .values()
-        .filter(|tenant| tenant.owner_id == user_id || member_tenants.contains(&tenant.id))
+        .filter(|tenant| roles.contains_key(&tenant.id))
         .map(|tenant| tenant.id)
         .collect::<Vec<_>>();
     let projects = projects::Entity::find()
@@ -371,8 +425,8 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
                 return false;
             };
             let listed = explicit.contains(&project.id);
-            tenant.owner_id == user_id
-                || if member_tenants.contains(&tenant.id) {
+            is_owner(&tenant.id)
+                || if roles.contains_key(&tenant.id) {
                     tenant_member_can_enter(project, user_id, listed)
                 } else {
                     !project.is_personal && listed
@@ -409,9 +463,6 @@ pub async fn assignable_user_ids<C: ConnectionTrait>(
     tenant_id: Uuid,
     project_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await? else {
-        return Ok(Vec::new());
-    };
     let Some(project) = projects::Entity::find_by_id(project_id).one(db).await? else {
         return Ok(Vec::new());
     };
@@ -427,23 +478,21 @@ pub async fn assignable_user_ids<C: ConnectionTrait>(
         .into_iter()
         .collect();
 
-    let members: Vec<Uuid> = tenant_members::Entity::find()
+    let members: Vec<(Uuid, TenantRole)> = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .select_only()
         .column(tenant_members::Column::UserId)
-        .into_tuple::<Uuid>()
+        .column(tenant_members::Column::Role)
+        .into_tuple()
         .all(db)
         .await?;
 
-    let mut ids = Vec::with_capacity(members.len() + 1);
-    let mut seen = HashSet::new();
-    // オーナーはプロジェクト指定に関係なく可（require_project_access と同じ）
-    if seen.insert(tenant.owner_id) {
-        ids.push(tenant.owner_id);
-    }
-    for user_id in members {
-        let allowed = tenant_member_can_enter(&project, user_id, named.contains(&user_id));
-        if allowed && seen.insert(user_id) {
+    let mut ids = Vec::with_capacity(members.len());
+    for (user_id, role) in members {
+        if role.is_owner() {
+            // オーナーはプロジェクト指定に関係なく可（require_project_access と同じ）。並びは先頭
+            ids.insert(0, user_id);
+        } else if tenant_member_can_enter(&project, user_id, named.contains(&user_id)) {
             ids.push(user_id);
         }
     }
@@ -520,14 +569,14 @@ pub async fn owned_or_member_visible_projects<C: ConnectionTrait>(
             r#"SELECT p.tenant_id, p.id
             FROM tenants t
             JOIN projects p ON p.tenant_id = t.id
-            WHERE (t.owner_id = $1
-                   OR EXISTS (SELECT 1 FROM tenant_members tm
-                              WHERE tm.tenant_id = t.id AND tm.user_id = $1))
+            WHERE EXISTS (SELECT 1 FROM tenant_members tm
+                          WHERE tm.tenant_id = t.id AND tm.user_id = $1)
               AND (NOT t.require_2fa
                    OR ($2 AND EXISTS (SELECT 1 FROM totp_credentials tc
                                       WHERE tc.user_id = $1 AND tc.is_verified))
                    OR EXISTS (SELECT 1 FROM passkeys pk WHERE pk.user_id = $1))
-              AND (t.owner_id = $1
+              AND (EXISTS (SELECT 1 FROM tenant_members tm
+                           WHERE tm.tenant_id = t.id AND tm.user_id = $1 AND tm.role = 'Owner')
                    OR EXISTS (SELECT 1 FROM project_members pm
                               WHERE pm.project_id = p.id AND pm.user_id = $1)
                    OR (p.is_personal AND p.personal_owner_id = $1)
@@ -540,7 +589,7 @@ pub async fn owned_or_member_visible_projects<C: ConnectionTrait>(
         .collect()
 }
 
-/// そのプロジェクトに入れる利用者（テナントオーナーは含まない）。
+/// そのプロジェクトに公開規則で入れるテナントのメンバー（オーナーの無条件の通行は含めない。要る側が足す）。
 ///
 /// 通知やメンションの宛先を絞るために使う。`project_is_open_or_member` と同じルールで、
 /// メンバー未指定のプロジェクトはテナントメンバー全員が宛先になる。

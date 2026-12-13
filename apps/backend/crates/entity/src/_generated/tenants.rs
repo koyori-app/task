@@ -18,15 +18,8 @@ pub struct Model {
     pub icon_emoji: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub icon_storage_key: Option<String>,
-    pub owner_id: Uuid,
     pub drive_quota_bytes: Option<i64>,
     pub require_2fa: bool,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub owner_department: Option<String>,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub owner_position: Option<String>,
-    #[sea_orm(column_type = "Text", nullable)]
-    pub owner_team: Option<String>,
     #[sea_orm(has_many)]
     pub audit_logs: HasMany<super::audit_logs::Entity>,
     #[sea_orm(has_many)]
@@ -35,14 +28,6 @@ pub struct Model {
     pub drive_folders: HasMany<super::drive_folders::Entity>,
     #[sea_orm(has_many)]
     pub projects: HasMany<super::projects::Entity>,
-    #[sea_orm(
-        belongs_to,
-        from = "owner_id",
-        to = "id",
-        on_update = "NoAction",
-        on_delete = "NoAction"
-    )]
-    pub users: HasOne<super::users::Entity>,
     #[sea_orm(has_many, via = "personal_token_tenants")]
     pub personal_tokens: HasMany<super::personal_tokens::Entity>,
 }

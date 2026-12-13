@@ -342,12 +342,8 @@ mod tests {
             icon_url: String::new(),
             icon_emoji: None,
             icon_storage_key: None,
-            owner_id: Uuid::new_v4(),
             drive_quota_bytes: None,
             require_2fa: false,
-            owner_department: None,
-            owner_position: None,
-            owner_team: None,
         }
     }
 

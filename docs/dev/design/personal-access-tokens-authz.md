@@ -1,7 +1,7 @@
 ---
 title: 個人アクセストークンの認可
 description: PAT と Device Token の認証、操作スコープとリソース束縛の 2 層モデル、Desktop 認証
-updated: 2026-12-10
+updated: 2026-12-11
 sidebar:
   order: 2
 ---
@@ -181,7 +181,7 @@ let tenant = auth.ensure_tenant_owner(&state, tenant_id).await?;
 |---|---|---|---|
 | `require_scope` | 常に OK | `scopes` を検証。不足なら 403 | 常に OK |
 | `ensure_tenant_access` | 所属判定（`has_tenant_access`） | `token.tenant_ids` に `path.tenant_id` を含む + `allowed_project_ids` の突き合わせ（メモリ）の**あと**、セッションと同じ所属判定 | セッションと同じ |
-| `ensure_tenant_owner` | `owner_id` チェック（1 SELECT） | `token.tenant_ids` に含む + プロジェクト制限なし + `owner_id` チェック | セッションと同じ |
+| `ensure_tenant_owner` | `Owner` の行のチェック（`tenant_role`） | `token.tenant_ids` に含む + プロジェクト制限なし + `Owner` の行のチェック | セッションと同じ |
 | `require_session` | OK | 403 | 403 |
 | `require_session_or_device_token` | OK | 403 | OK |
 

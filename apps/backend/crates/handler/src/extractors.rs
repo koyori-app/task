@@ -146,7 +146,7 @@ impl AuthUser {
 
     /// テナントオーナー専用操作向け。PAT 境界チェック + オーナー確認を一括実施し、
     /// テナントモデルを返す（呼び出し側で再取得不要）。
-    /// `ensure_tenant_access` + `owner_id` 二重チェックの代替として使用する。
+    /// `ensure_tenant_access` + オーナー判定の二重チェックの代替として使用する。
     /// テナントが 2FA を強制していれば、オーナー本人も 2FA を満たす必要がある。
     pub async fn ensure_tenant_owner(
         &self,
@@ -186,7 +186,8 @@ impl AuthUser {
             .one(&state.db)
             .await?
             .ok_or(AppError::NotFound)?;
-        if tenant.owner_id != self.user_id {
+        let role = service::access::tenant_role(&state.db, tenant_id, self.user_id).await?;
+        if !role.is_some_and(|role| role.is_owner()) {
             return Err(AppError::Forbidden);
         }
         sentry_context::set_tenant(tenant_id);
@@ -374,7 +375,7 @@ fn check_tenant_membership(
             .filter(|project| project.in_tenant)
             .ok_or(AppError::NotFound)
     };
-    if snapshot.owner_id == user_id {
+    if snapshot.is_owner {
         if project_id.is_some() {
             project_in_tenant()?;
         }
@@ -382,8 +383,8 @@ fn check_tenant_membership(
     }
 
     // テナントに入れるのはメンバーだけ。プロジェクト単位の絞り込みはその内側で行う。
-    // この 403 だけ理由を名指しする: オーナーでなくメンバー行も無い状態は、データ側の
-    // 不整合 (owner_id の付け替え・tenant_members の欠落) でも起きるため、一般の 403
+    // この 403 だけ理由を名指しする: メンバー行が無い状態は、データ側の
+    // 不整合 (tenant_members の欠落) でも起きるため、一般の 403
     // (プロジェクト非公開・スコープ不足) と見分けられないと「PAT が全 API で 403」の
     // 原因へ利用者が辿り着けない。権限は一切広げない — status は 403 のまま、body の
     // message だけを tenant-membership-missing にする

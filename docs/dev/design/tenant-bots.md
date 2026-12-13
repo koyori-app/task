@@ -1,7 +1,7 @@
 ---
 title: テナント BOT の認証と管理
 description: BOT の認証の拒否、メールの停止、管理 API、役割の上限について、判断の理由を残すページ
-updated: 2026-11-14
+updated: 2026-12-11
 sidebar:
   order: 8
 ---
@@ -86,7 +86,7 @@ BOT の作成と PAT の発行は 2FA の強制を満たした人の Admin だ�
 管理 API は人のセッションに限定し、`tenant_members` と同じく `ensure_tenant_access` を通す。
 テナントが 2FA を強制していれば、2FA を満たさない Admin は全ての管理 API で 403（`2fa-setup-required`）になる。
 BOT の役割は Member 相当まで（`TenantRole` と `ProjectRole` の `allowed_for_bot`）に縛る。
-BOT の作成、テナントとプロジェクトのメンバーの追加と役割の変更で、BOT に Admin を渡すと 400（`bot-role-too-strong`）で断る。
+BOT の作成、テナントとプロジェクトのメンバーの追加と役割の変更で、BOT に Admin を渡すと 400（`bot-role-too-strong`）で断る。テナントの `Owner` も同じく断る。
 誰が頼んでも通らない願いの誤りなので、403 ではなく 400 にした。
 役割は `tenant_members` と `project_members` に、BOT の種別は `users` にあり、CHECK 制約は他の表を見られないので、DB の制約では持たない。
 Admin の役割にはメンバーを追加し昇格させる力があるため、BOT が Admin になれれば、その PAT から人へ権限を委ねられる。この縛りでその道を塞ぐ。

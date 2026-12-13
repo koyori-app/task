@@ -312,8 +312,8 @@ async fn down_restores_the_columns_and_up_migrates_again() {
     let (db, before) = existing_db("forge_repo_round_trip").await;
     Migrator::up(&db, None).await.expect("up");
 
-    // 後ろの増分（reviews の FK）と合わせて 2 本戻す
-    Migrator::down(&db, Some(2)).await.expect("down 2");
+    // 後ろの増分（reviews の FK・オーナーの所属行）と合わせて 3 本戻す
+    Migrator::down(&db, Some(3)).await.expect("down 3");
 
     assert!(columns(&db, "forge_repositories").await.is_empty());
     assert_eq!(snapshot_before(&db).await, before);
