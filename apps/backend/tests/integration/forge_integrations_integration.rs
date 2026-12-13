@@ -170,7 +170,6 @@ async fn gitlab_integration_round_trips_through_the_table() {
         ),
         ("gitlab", GITLAB_SELF_HOSTED, "group/sub", "app")
     );
-    assert_eq!(repo.integration_id, Some(row.id));
     assert!(repo.is_linked());
 }
 
@@ -186,15 +185,21 @@ async fn same_gitlab_repo_on_two_instances_is_ambiguous_without_the_host_url() {
     let owner = app.insert_user(false, false).await;
     let project = app.insert_tenant_project(owner.id).await;
     for host_url in [GITLAB_COM, GITLAB_SELF_HOSTED] {
+        let pull_request_id = crate::common::review_pull_request(
+            &app.state.db,
+            project.project_id,
+            "gitlab",
+            host_url,
+            "group/sub",
+            "app",
+            7,
+        )
+        .await;
         reviews::ActiveModel {
             id: Set(Uuid::new_v4()),
             project_id: Set(project.project_id),
-            repo_owner: Set("group/sub".into()),
-            repo_name: Set("app".into()),
-            host: Set("gitlab".into()),
-            host_url: Set(host_url.into()),
+            pull_request_id: Set(pull_request_id),
             reviewer_id: Set(owner.id),
-            pr_number: Set(7),
             round: Set(1),
             head_sha: Set("1".repeat(40)),
             summary: Set(String::new()),

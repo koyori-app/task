@@ -12,17 +12,19 @@ pub struct Model {
     #[sea_orm(unique_key = "uq_forge_branch_links_task_branch")]
     pub task_id: Uuid,
     #[sea_orm(unique_key = "uq_forge_branch_links_task_branch")]
-    pub host: String,
-    #[sea_orm(unique_key = "uq_forge_branch_links_task_branch")]
-    pub host_url: String,
-    #[sea_orm(unique_key = "uq_forge_branch_links_task_branch")]
-    pub repo_owner: String,
-    #[sea_orm(unique_key = "uq_forge_branch_links_task_branch")]
-    pub repo_name: String,
-    #[sea_orm(unique_key = "uq_forge_branch_links_task_branch")]
     pub branch: String,
     pub html_url: String,
     pub created_at: DateTimeWithTimeZone,
+    #[sea_orm(unique_key = "uq_forge_branch_links_task_branch")]
+    pub repository_id: Uuid,
+    #[sea_orm(
+        belongs_to,
+        from = "repository_id",
+        to = "id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    pub forge_repositories: HasOne<super::forge_repositories::Entity>,
     #[sea_orm(
         belongs_to,
         from = "project_id",

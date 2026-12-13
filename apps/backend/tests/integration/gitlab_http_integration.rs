@@ -210,8 +210,9 @@ async fn connect_flow_registers_a_signed_hook_and_disconnect_deletes_it() {
     let row = rows(&s.app, s.tp.project_id).await.pop().expect("row");
     assert_eq!(row.host, "gitlab");
     assert_eq!(row.host_url, s.mock.url);
-    assert_eq!(row.repo_owner, "group/sub");
-    assert_eq!(row.repo_name, "app");
+    let repository = crate::common::forge_repository(&s.app.state.db, row.repository_id).await;
+    assert_eq!(repository.owner, "group/sub");
+    assert_eq!(repository.name, "app");
     assert_eq!(row.repo_id, Some(PROJECT_ID));
     assert_eq!(row.webhook_id, Some(HOOK_ID));
     assert!(row.installation_id.is_none());
@@ -320,8 +321,9 @@ async fn owner_and_name_follow_the_api_spelling_not_the_request() {
         StatusCode::NO_CONTENT
     );
     let row = rows(&s.app, s.tp.project_id).await.pop().expect("row");
-    assert_eq!(row.repo_owner, "Group/Sub");
-    assert_eq!(row.repo_name, "App");
+    let repository = crate::common::forge_repository(&s.app.state.db, row.repository_id).await;
+    assert_eq!(repository.owner, "Group/Sub");
+    assert_eq!(repository.name, "App");
 }
 
 #[tokio::test]
@@ -627,7 +629,9 @@ async fn reconnect_replaces_the_row_and_removes_the_old_hook() {
     assert_eq!(second.len(), 1);
     assert_ne!(second[0].id, first.id, "世代（行の id）が変わる");
     assert_eq!(second[0].repo_id, Some(777));
-    assert_eq!(second[0].repo_name, "other");
+    let repository =
+        crate::common::forge_repository(&s.app.state.db, second[0].repository_id).await;
+    assert_eq!(repository.name, "other");
     // 旧い hook は bot で消える
     let deleted = s
         .mock

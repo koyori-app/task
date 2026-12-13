@@ -59,6 +59,15 @@ pub async fn apply_push<C: ConnectionTrait>(
         resolved.insert((target.key.clone(), target.seq_id), target);
     }
 
+    // リポジトリの行は、リンク先のプロジェクトの id の昇順に先に作る。コミットの並びの順に作ると、
+    // 同じリポジトリの別の push と逆の順になり、未確定の INSERT を互いに待って止まる
+    let mut target_projects: Vec<Uuid> = resolved.values().map(|t| t.project_id).collect();
+    target_projects.sort_unstable();
+    target_projects.dedup();
+    for target_project in target_projects {
+        super::repository::ensure(db, target_project, repo).await?;
+    }
+
     let mut authors: HashMap<String, Option<Uuid>> = HashMap::new();
     let mut visible: HashMap<(Uuid, Uuid), bool> = HashMap::new();
     for (commit, refs) in commits.iter().zip(&refs_by_commit) {
@@ -182,24 +191,22 @@ pub(super) async fn upsert_commit<C: ConnectionTrait>(
     repo: &ForgeRepo,
     commit: &ForgeCommit,
 ) -> Result<Uuid, anyhow::Error> {
+    let repository_id = super::repository::ensure(db, project_id, repo).await?;
     // DO NOTHING だと競合時に RETURNING が行を返さないので、無害な更新で既存行の id を取る
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
-            "INSERT INTO forge_commits (id, project_id, host, host_url, repo_owner, repo_name,
+            "INSERT INTO forge_commits (id, project_id, repository_id,
                                         sha, message, author_handle, author_name, committed_at,
                                         html_url, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
-             ON CONFLICT (project_id, host, host_url, repo_owner, repo_name, sha)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+             ON CONFLICT (repository_id, sha)
              DO UPDATE SET sha = EXCLUDED.sha
              RETURNING id",
             [
                 Uuid::new_v4().into(),
                 project_id.into(),
-                repo.host.clone().into(),
-                repo.host_url.clone().into(),
-                repo.repo_owner.clone().into(),
-                repo.repo_name.clone().into(),
+                repository_id.into(),
                 commit.sha.clone().into(),
                 commit.message.clone().into(),
                 commit.author_handle.clone().into(),

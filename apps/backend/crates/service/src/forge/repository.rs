@@ -2,7 +2,13 @@
 
 use std::collections::HashMap;
 
-use sea_orm::{ConnectionTrait, prelude::Uuid};
+use sea_orm::sea_query::{Expr, ExprTrait, Func, Query, SelectStatement};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect,
+    Statement, prelude::Uuid,
+};
+
+use entity::forge_repositories;
 
 use crate::error::AppError;
 use crate::forge::events::ForgeRepo;
@@ -49,4 +55,110 @@ pub fn to_response(repo: ForgeRepo) -> TaskForgeRepository {
         repo_owner: repo.repo_owner,
         repo_name: repo.repo_name,
     }
+}
+
+fn by_values(project_id: Uuid, repo: &ForgeRepo) -> Condition {
+    Condition::all()
+        .add(forge_repositories::Column::ProjectId.eq(project_id))
+        .add(forge_repositories::Column::Host.eq(repo.host.as_str()))
+        .add(forge_repositories::Column::HostUrl.eq(repo.host_url.as_str()))
+        .add(forge_repositories::Column::Owner.eq(repo.repo_owner.as_str()))
+        .add(forge_repositories::Column::Name.eq(repo.repo_name.as_str()))
+}
+
+/// プロジェクトから見たリポジトリの行（`forge_repositories`）の `id`。無ければ `None`。
+/// 読むだけの経路はこちらを使い、行を作らない
+pub async fn find<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+) -> Result<Option<Uuid>, DbErr> {
+    forge_repositories::Entity::find()
+        .select_only()
+        .column(forge_repositories::Column::Id)
+        .filter(by_values(project_id, repo))
+        .into_tuple()
+        .one(db)
+        .await
+}
+
+/// リポジトリの行の `id`。無ければ作る。行は作ったら書き換えない（`id` と 5 つの値の対応は変わらない）。
+///
+/// 同じ 5 つの値の INSERT が同時に走ると、`ON CONFLICT DO NOTHING` は先のトランザクションの確定を
+/// 待ち、何も入れずに戻る。そのときは読み直して同じ行を使う
+pub async fn ensure<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+) -> Result<Uuid, DbErr> {
+    if let Some(id) = find(db, project_id, repo).await? {
+        return Ok(id);
+    }
+    let inserted = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO forge_repositories (id, project_id, host, host_url, owner, name, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, now())
+             ON CONFLICT (project_id, host, host_url, owner, name) DO NOTHING
+             RETURNING id",
+            [
+                Uuid::new_v4().into(),
+                project_id.into(),
+                repo.host.as_str().into(),
+                repo.host_url.as_str().into(),
+                repo.repo_owner.as_str().into(),
+                repo.repo_name.as_str().into(),
+            ],
+        ))
+        .await?;
+    if let Some(row) = inserted {
+        return row.try_get("", "id");
+    }
+    find(db, project_id, repo).await?.ok_or_else(|| {
+        DbErr::Custom(format!(
+            "forge_repositories の行を作れなかった（project_id = {project_id}、{}/{}）",
+            repo.repo_owner, repo.repo_name
+        ))
+    })
+}
+
+/// リポジトリの行の 4 つの値
+pub async fn get<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<ForgeRepo, DbErr> {
+    let row = forge_repositories::Entity::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::RecordNotFound(format!("forge_repositories {id}")))?;
+    Ok(ForgeRepo {
+        host: row.host,
+        host_url: row.host_url,
+        repo_owner: row.owner,
+        repo_name: row.name,
+    })
+}
+
+/// 名前が一致するリポジトリの行の `id` を返す副問い合わせ（プロジェクトを問わない）。
+/// `case_insensitive` なら `owner`・`name` を大文字小文字を区別せずに比べる
+pub fn ids_by_name(
+    host: &str,
+    host_url: &str,
+    owner: &str,
+    name: &str,
+    case_insensitive: bool,
+) -> SelectStatement {
+    let column = |column: forge_repositories::Column, value: &str| {
+        if case_insensitive {
+            Expr::expr(Func::lower(Expr::col((forge_repositories::Entity, column))))
+                .eq(value.to_lowercase())
+        } else {
+            column.eq(value)
+        }
+    };
+    Query::select()
+        .column(forge_repositories::Column::Id)
+        .from(forge_repositories::Entity)
+        .and_where(forge_repositories::Column::Host.eq(host))
+        .and_where(forge_repositories::Column::HostUrl.eq(host_url))
+        .and_where(column(forge_repositories::Column::Owner, owner))
+        .and_where(column(forge_repositories::Column::Name, name))
+        .to_owned()
 }

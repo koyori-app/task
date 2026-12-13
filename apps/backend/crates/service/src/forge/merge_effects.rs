@@ -46,12 +46,13 @@ pub async fn apply_merge_effects(
     };
 
     let txn = db.begin().await?;
+    // 読むだけなので、リポジトリの行は作らない
+    let Some(repository_id) = super::repository::find(&txn, project_id, repo).await? else {
+        return Ok(None);
+    };
     let Some(pull_request) = forge_pull_requests::Entity::find()
         .filter(forge_pull_requests::Column::ProjectId.eq(project_id))
-        .filter(forge_pull_requests::Column::Host.eq(&repo.host))
-        .filter(forge_pull_requests::Column::HostUrl.eq(&repo.host_url))
-        .filter(forge_pull_requests::Column::RepoOwner.eq(&repo.repo_owner))
-        .filter(forge_pull_requests::Column::RepoName.eq(&repo.repo_name))
+        .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
         .filter(forge_pull_requests::Column::Number.eq(number))
         .lock(LockType::Update)
         .one(&txn)
@@ -253,7 +254,7 @@ pub async fn acknowledge_merge_effects(
         return Err(AppError::Forbidden);
     }
     let payload = serde_json::json!({
-        "host": pull_request.host,
+        "host": super::repository::get(&txn, pull_request.repository_id).await?.host,
         "pull_request_id": pull_request_id,
         "number": pull_request.number,
         "html_url": pull_request.html_url,

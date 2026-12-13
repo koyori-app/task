@@ -32,6 +32,8 @@ pub struct Model {
     pub forge_commits: HasMany<super::forge_commits::Entity>,
     #[sea_orm(has_many)]
     pub forge_pull_requests: HasMany<super::forge_pull_requests::Entity>,
+    #[sea_orm(has_many)]
+    pub forge_repositories: HasMany<super::forge_repositories::Entity>,
     #[sea_orm(has_one)]
     pub forge_integrations: HasOne<super::forge_integrations::Entity>,
     #[sea_orm(has_many)]

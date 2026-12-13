@@ -762,10 +762,16 @@ async fn reviewed_pull_requests_across_oauth_tenants() {
     let fx = fixture(&mut app).await;
     let other = app.insert_tenant_project(fx.user.id).await;
     for tp in [&fx.tp, &other] {
-        super::cross_tenant_reviews_integration::review(tp.project_id, fx.user.id, 5)
-            .insert(&app.state.db)
-            .await
-            .unwrap();
+        super::cross_tenant_reviews_integration::review(
+            &app.state.db,
+            tp.project_id,
+            fx.user.id,
+            5,
+        )
+        .await
+        .insert(&app.state.db)
+        .await
+        .unwrap();
     }
     let bound = [fx.tp.tenant_id, other.tenant_id];
     let oauth = connect(&app, &bound, &["read:review"]).await;

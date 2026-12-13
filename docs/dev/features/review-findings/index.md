@@ -2,7 +2,7 @@
 title: レビュー指摘管理
 description: PR レビューの指摘を task で追跡し、GitHub には要約コメント 1 本と、マージ可でのレビュワー本人の Approve、未解決の High / Medium があるときの変更要求だけを置く仕組みと運用ルール
 status: partial
-updated: 2026-12-10
+updated: 2026-12-11
 slug: dev/features/review-findings
 sidebar:
   order: 5
@@ -51,17 +51,19 @@ erDiagram
 ```
 
 - 同一 PR への再レビューは新しいラウンドとして作り、更新しない。`round` はサーバーが PR 内で採番する
-- 採番は採番から挿入までをプロジェクト行のロックで直列化し、`UNIQUE (project_id, repo_owner, repo_name, pr_number, round, host, host_url)` を最後の制約として残す
+- 採番は採番から挿入までをプロジェクト行のロックで直列化し、`UNIQUE (pull_request_id, round)` を最後の制約として残す
 - ラウンドは確定時に指摘ごと一括作成し、確定後の指摘の追記はできない。出し忘れは新しいラウンドとして出す。1 件だけのラウンドも正当である
 - 人間のレビュワーは UI の下書きに指摘を貯めて最後に確定する。確定は一括作成 API を 1 回呼ぶことで、下書きはクライアント側の関心事でサーバーは持たない
 - 指摘ゼロ（`findings: []`）のラウンドも正当で、「指摘なし」の記録として意味を持つ
 
 ### PR を指すキー
 
-PR を指すキーにリポジトリを含める。採番・一覧・集計・要約更新ジョブの合流キーは、いずれもラウンドに保存したリポジトリを含めた単位で扱う。
+ラウンドは `pull_request_id` で PR 行（`forge_pull_requests`）を指す。リポジトリとホストは、PR 行が指すリポジトリの行（`forge_repositories`）が持つ。採番・一覧・集計・要約更新ジョブの合流キーは、いずれもリポジトリを含めた単位で扱う。
+
+- 連携の無いプロジェクトのラウンドは、`host`・`host_url`・`owner`・`name` が空文字列のリポジトリの行に属す PR 行を指す
 
 - 一覧と集計が見るのは現在の連携先（連携が無ければリポジトリ無し）のラウンドである。旧リポジトリのラウンドは履歴として残るが混ざらない
-- 連携を解除しても指摘は消さない。`integration_id` は `NULL` になるだけである
+- 連携を解除しても指摘は消さない。ラウンドが指す PR 行とリポジトリの行は残る
 
 ### 引き継ぎ
 
@@ -172,6 +174,8 @@ stateDiagram-v2
 | `stale_unknown` | `cached_pr_head_sha` が無い |
 | `outdated` | `cached_pr_head_sha` ≠ `latest_head_sha` |
 | `ready` | 上のいずれでもない（`pr_head_checked_at` を併記する） |
+
+`cached_pr_head_sha` は PR 行の `head_sha` で、push の webhook と要約ジョブが更新する。`pr_head_checked_at` は PR 行を最後に更新した時刻である。
 
 ### CLI
 
@@ -294,18 +298,17 @@ task notifications settings --project TASK --email ""      # メールは受け�
 | 列 | 内容 |
 |---|---|
 | `project_id` | 対象プロジェクト |
-| `integration_id` / `repo_owner` / `repo_name` | ラウンドを出した時点の連携（`forge_integrations`）と、その連携先リポジトリの保存値。連携が無ければ `integration_id` は NULL、`repo_owner` / `repo_name` は空文字列 |
-| `host` / `host_url` | ラウンドを出した時点の連携先のホスト（`github` / `forgejo` / `gitlab`）とその URL。連携が無ければどちらも空文字列。GitHub と Forgejo で同じ `owner/name` を持てるので、採番・集計・要約の合流の単位に含める |
-| `pr_number` | PR 番号 |
+| `pull_request_id` | ラウンドが見た PR の行（`forge_pull_requests`）。NOT NULL で、FK は `ON DELETE NO ACTION`（ラウンドの在る PR 行は、プロジェクトの削除のとき以外は消せない）。PR 番号・リポジトリ・ホストはこの行から辿る |
 | `round` | PR 内の連番（1 始まり） |
 | `head_sha` | レビュー時点の PR head（裏取りした commit の記録）。40 桁か 64 桁の小文字 16 進のみ受け付ける。列は長さを縛らない `VARCHAR` で、64 桁も切らずに保存する |
 | `reviewer_id` | ラウンドを作成した利用者（PAT の持ち主。AI もこの利用者として動く） |
 | `summary` | 総評（markdown） |
-| `pr_title` / `pr_author` | 表示用の PR メタ。要約コメント投稿ジョブが GitHub から取得してキャッシュする。連携なし・取得失敗時は空のままで PR 番号だけ表示する |
-| `pr_head_sha` / `pr_head_checked_at` | 要約ジョブが GitHub から読んだ現在の head と確認時刻のキャッシュ。画面の鮮度表示に使う |
+| `author_notified_at` | PR の作者へ起票を知らせる判定が済んだ時刻。要約ジョブが作者を知ったときに、この列が NULL のラウンドを作者へ知らせて入れる |
 | `summary_comment_id` | 投稿済みの要約コメントの ID |
 | `carried_from_review_id` | 引き継ぎの写しのとき、元のラウンド。元のラウンドが消えたら NULL |
 | `carried_by` | 引き継いだ利用者。写しのラウンドかどうかの判定はこの列で行う（レビューに数えない） |
+
+PR の題・作者・現在の head は `reviews` に持たず、PR 行の `title`・`author_handle`・`head_sha` を読む。webhook が入れ、要約ジョブもホストから読んで入れる（読む間に PR 行が変わっていたら入れない）。
 
 `review_findings`（指摘）の列は次のとおりである。
 
@@ -334,7 +337,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 | `before_value` / `after_value` | 前後の値。文字列で持ち、`line` は 10 進の字、NULL は「無い」を表す |
 | `created_at` | 直した時刻 |
 
-定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。PR の実体表 `forge_pull_requests` は[Git ホスティング連携のデータ](/dev/features/tasks/github-tasks#データ)に書く。
+定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にあり、`reviews` を PR 行へ結ぶ変更は [m20261210150000_reviews_pull_request_fk.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210150000_reviews_pull_request_fk.rs) にある。PR の実体表 `forge_pull_requests` は[Git ホスティング連携のデータ](/dev/features/tasks/github-tasks#データ)に書く。
 
 ## API
 
@@ -366,7 +369,7 @@ PR 単位の読み取りの規則は次のとおりである。
 - `unresolved`（未解決数）は open / fixing / fixed を数える。`blocking`（塞いでいる件数）は同じ状態の High / Medium のみを数える。`blocking_fixed` は `blocking` の内数で確認（verified）待ちの分である。`unresolved_fixed` は `unresolved` の内数で、重大度を問わず fixed を数える
 - ラウンド数とホスト上の PR の状態 `state`（`open` / `closed` / `merged` / `unknown`）を持つ
 - `repository` は集計対象のリポジトリ（`owner/name`）で、GitHub 連携が無ければ null である
-- PR 行（`forge_pull_requests`）から `state`・`merged_at`・`merge_effects_processed_at`・`pull_request_id`・`host`・`html_url` を返す。PR 行とは自然キー `(project_id, host, host_url, repo_owner, repo_name, pr_number)` で結ぶ。`host_url` は連携先のホストの URL で、PR 行が無くても連携があれば返す（webhook の前でも画面が PR へのリンクを組める）。PR 行が無ければ `state = unknown`、他は null である。`html_url` は、ラウンドの起票で用意した PR 行が webhook を受けるまでも null である
+- PR 行（`forge_pull_requests`）から `state`・`merged_at`・`merge_effects_processed_at`・`pull_request_id`・`host`・`html_url` を返す。PR 行とはラウンドの `pull_request_id` で結ぶ。`host_url` は連携先のホストの URL で、webhook の前でも画面が PR へのリンクを組める。連携の無いプロジェクトの PR 行はラウンドを結ぶためだけの行なので、応答には出さない（`state = unknown`、他は null）。`html_url` は、ラウンドの起票で用意した PR 行が webhook を受けるまで null である
 
 ### テナント横断の PR 一覧
 
@@ -500,9 +503,7 @@ PR の一覧と PR の詳細の 2 画面である。
 
 ### PR の指定
 
-読み取りの PR 選択に `pull_request_id` が無い。`reviews` は PR 行への参照を持たないので、対象は `repo` + `host` + `host_url` + `pr` で決まる。CLI の `--pull-request-id` も無い。設計は[Git ホスティング連携のホストまで含めた PR の指定](/dev/features/tasks/github-tasks#ホストまで含めた-pr-の指定)に書く。
-
-`reviews` は `pull_request_id` を持たない。`integration_id` / `repo_owner` / `repo_name` / `pr_number` / `pr_title` / `pr_author` を PR 行へ移して `(pull_request_id, round)` で採番する移行が残っており、レビュー側と PR 行は自然キー（ホストを含む）で結んでいる。
+読み取りの PR 選択に `pull_request_id` が無い。対象は `repo` + `host` + `host_url` + `pr` で決まる。CLI の `--pull-request-id` も無い。設計は[Git ホスティング連携のホストまで含めた PR の指定](/dev/features/tasks/github-tasks#ホストまで含めた-pr-の指定)に書く。
 
 ### 範囲外
 
@@ -617,4 +618,5 @@ Forgejo と GitLab の改名で移すのは、ラウンドと PR の行だけで
 | 2026-12-07 | `head_sha` は 40 桁に加えて 64 桁（SHA-256 の repo）も受ける（TASK-129、2026-12-09 に GitHub の経路も同じ規則へ寄せた）。規則は `common::validation::COMMIT_SHA_PATTERN` の一か所に置き、API の schema、CLI、MCP、画面は同じ字を使う | Forgejo と GitLab の repo は SHA-256 を持ちうる。どちらの形かは repo の性質で決まるので、forge を見分けずに両方を受ける。短縮 SHA を弾く理由（ゲートが `latest_head_sha` を厳密一致で比べる）は変わらず、64 桁も 64 桁のまま比べる |
 | 2026-12-07 | `reviews` に `host` / `host_url` を足し、一意制約をホスト込みにする。`repo` だけの読み取りは、現在の連携先、その PR の過去のホストが 1 つならそれ、の順で決め、2 つ以上なら 409 を返す（TASK-667） | GitHub から同じ `owner/name` の Forgejo へ移すと、同番 PR のラウンド・未解決件数・要約コメントの控えが混ざる。`repo` だけを渡す既存の CLI・MCP・スキルが引数を変えずに動くよう、現在の連携先を優先する |
 | 2026-12-09 | GitHub の PR でも、64 桁の head とレビューした 64 桁の commit を厳密一致で比べ、一致すれば要約に「マージ可」と書いてその 64 桁を指定して Approve する（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。比べは文字列の厳密一致のままで、40 桁目までが同じ別の commit は一致しない |
+| 2026-12-11 | `reviews` は `pull_request_id` で PR 行を指し、題・作者・head は PR 行だけに持つ。連携の無いラウンドは空のリポジトリの行の PR 行を指す。作者へ後から知らせたかどうかは `author_notified_at` に持つ（TASK-701） | PR を値で指す 6 列と、ラウンドに保存した PR 情報が、PR 行と二重になっていた |
 | 2026-12-12 | Forgejo と GitLab の改名の追従で、連携行の名前と同じ transaction で、そのプロジェクトの旧い名前のラウンドと PR の行も新しい名前へ移す。同じプロジェクト・同じホスト（`host` / `host_url`）の行だけを移し、新しい名前で同じ PR 番号の行が既にあれば旧い行は残す | ラウンドは名前で引くので、連携行だけを書き換えると改名の前のラウンドが既定の視界から外れ、マージ可否と未解決の件数が変わる。変わらない番号で引く形は、連携を解除すると `integration_id` が `NULL` になる行と、選び直しで別のリポジトリのラウンドが混ざる行で崩れる。コミットの行とブランチのリンクは移さない（[改名で移さない行](#改名で移さない行)） |

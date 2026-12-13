@@ -8,30 +8,13 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    #[sea_orm(unique_key = "reviews_project_repo_pr_round_host_key")]
     pub project_id: Uuid,
-    #[sea_orm(nullable)]
-    pub integration_id: Option<Uuid>,
-    #[sea_orm(unique_key = "reviews_project_repo_pr_round_host_key")]
-    pub repo_owner: String,
-    #[sea_orm(unique_key = "reviews_project_repo_pr_round_host_key")]
-    pub repo_name: String,
-    #[sea_orm(unique_key = "reviews_project_repo_pr_round_host_key")]
-    pub pr_number: i32,
-    #[sea_orm(unique_key = "reviews_project_repo_pr_round_host_key")]
+    #[sea_orm(unique_key = "uq_reviews_round")]
     pub round: i32,
     pub head_sha: String,
     pub reviewer_id: Uuid,
     #[sea_orm(column_type = "Text")]
     pub summary: String,
-    #[sea_orm(nullable)]
-    pub pr_title: Option<String>,
-    #[sea_orm(nullable)]
-    pub pr_author: Option<String>,
-    #[sea_orm(nullable)]
-    pub pr_head_sha: Option<String>,
-    #[sea_orm(nullable)]
-    pub pr_head_checked_at: Option<DateTimeWithTimeZone>,
     #[sea_orm(nullable)]
     pub summary_comment_id: Option<i64>,
     #[sea_orm(nullable)]
@@ -39,10 +22,10 @@ pub struct Model {
     #[sea_orm(nullable)]
     pub carried_by: Option<Uuid>,
     pub created_at: DateTimeWithTimeZone,
-    #[sea_orm(unique_key = "reviews_project_repo_pr_round_host_key")]
-    pub host: String,
-    #[sea_orm(unique_key = "reviews_project_repo_pr_round_host_key")]
-    pub host_url: String,
+    #[sea_orm(unique_key = "uq_reviews_round")]
+    pub pull_request_id: Uuid,
+    #[sea_orm(nullable)]
+    pub author_notified_at: Option<DateTimeWithTimeZone>,
     #[sea_orm(
         belongs_to,
         from = "project_id",
@@ -53,12 +36,12 @@ pub struct Model {
     pub projects: HasOne<super::projects::Entity>,
     #[sea_orm(
         belongs_to,
-        from = "integration_id",
+        from = "pull_request_id",
         to = "id",
         on_update = "NoAction",
-        on_delete = "SetNull"
+        on_delete = "NoAction"
     )]
-    pub forge_integrations: HasOne<super::forge_integrations::Entity>,
+    pub forge_pull_requests: HasOne<super::forge_pull_requests::Entity>,
     #[sea_orm(
         belongs_to,
         from = "reviewer_id",

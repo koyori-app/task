@@ -32,7 +32,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::forge::integration::{self, GithubIntegration};
+use crate::forge::integration::{self, GithubIntegration, Integration};
 use common::cache::redis::RedisConnection;
 use common::settings::GithubAppSettings;
 use entity::{forge_integrations, project_members, projects, tenant_members, tenants};
@@ -251,7 +251,7 @@ pub(crate) async fn find_candidates(
     db: &DatabaseConnection,
     user_id: Uuid,
     query: Select<forge_integrations::Entity>,
-) -> Result<Vec<(forge_integrations::Model, Uuid)>, DbErr> {
+) -> Result<Vec<(Integration, Uuid)>, DbErr> {
     let owned_tenants = Query::select()
         .column(tenants::Column::Id)
         .from(tenants::Entity)
@@ -292,9 +292,14 @@ pub(crate) async fn find_candidates(
         .limit(MAX_CANDIDATES)
         .all(db)
         .await?;
-    Ok(rows
+    let (models, tenant_ids): (Vec<_>, Vec<_>) = rows
         .into_iter()
         .filter_map(|(row, project)| Some((row, project?.tenant_id)))
+        .unzip();
+    Ok(integration::resolve(db, models)
+        .await?
+        .into_iter()
+        .zip(tenant_ids)
         .collect())
 }
 

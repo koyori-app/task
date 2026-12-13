@@ -11,7 +11,7 @@ use common::cache::redis::RedisConnection;
 use common::forge_repo::GITLAB_HOST;
 use entity::forge_integrations;
 use forge_gitlab::{GitlabClient, GitlabError, Note, ProjectRef, ReviewerState};
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 use super::quick_actions::escape_note;
@@ -150,32 +150,23 @@ pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
     pr_number: i32,
     head_sha: &str,
 ) -> Result<bool, DbErr> {
-    let others: Vec<(Uuid, String, String, String)> = forge_integrations::Entity::find()
+    // 連携行は名前を持たず、リポジトリの行（`forge_repositories`）を指す。名前はそこから引く
+    let models = forge_integrations::Entity::find()
         .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
         .filter(forge_integrations::Column::HostUrl.eq(host_url))
         .filter(forge_integrations::Column::RepoId.eq(repo_id))
         .filter(forge_integrations::Column::ProjectId.ne(project_id))
-        .select_only()
-        .column(forge_integrations::Column::ProjectId)
-        .column(forge_integrations::Column::HostUrl)
-        .column(forge_integrations::Column::RepoOwner)
-        .column(forge_integrations::Column::RepoName)
-        .into_tuple()
         .all(db)
         .await?;
-    for (other, other_host_url, owner, name) in others {
-        let repo = crate::reviews::RepoRef {
-            integration_id: None,
-            host: GITLAB_HOST.to_owned(),
-            host_url: other_host_url,
-            owner,
-            name,
-        };
-        let latest = crate::reviews::latest_head_sha(db, other, &repo, pr_number).await?;
+    for other in crate::forge::integration::resolve(db, models).await? {
+        let other_project = other.project_id();
+        let repo = crate::reviews::RepoRef::from_integration(Some(&other));
+        let latest = crate::reviews::latest_head_sha(db, other_project, &repo, pr_number).await?;
         if latest.as_deref() != Some(head_sha) {
             continue;
         }
-        let counts = crate::reviews::severity_state_counts(db, other, &repo, pr_number).await?;
+        let counts =
+            crate::reviews::severity_state_counts(db, other_project, &repo, pr_number).await?;
         if crate::reviews::blocking_count(&counts) > 0 {
             return Ok(true);
         }

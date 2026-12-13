@@ -212,7 +212,7 @@ pub struct ReviewResponse {
     /// 常に偽（本人として取り下げられるので、代行の出番がない）
     pub reviewer_left_tenant: bool,
     pub summary: String,
-    /// 要約コメント投稿時に GitHub から取得してキャッシュした PR タイトル
+    /// PR 行の題。webhook か要約ジョブが入れる
     #[schema(nullable)]
     pub pr_title: Option<String>,
     #[schema(nullable)]
@@ -235,6 +235,7 @@ pub struct ReviewResponse {
 impl ReviewResponse {
     pub fn from_parts(
         model: reviews::Model,
+        pull_request: &entity::forge_pull_requests::Model,
         reviewer: entity::users::Model,
         reviewer_left_tenant: bool,
         count: u64,
@@ -242,14 +243,14 @@ impl ReviewResponse {
         Self {
             id: model.id,
             project_id: model.project_id,
-            pr_number: model.pr_number,
+            pr_number: pull_request.number,
             round: model.round,
             head_sha: model.head_sha,
             reviewer: reviewer.into(),
             reviewer_left_tenant,
             summary: model.summary,
-            pr_title: model.pr_title,
-            pr_author: model.pr_author,
+            pr_title: Some(pull_request.title.clone()).filter(|title| !title.is_empty()),
+            pr_author: Some(pull_request.author_handle.clone()).filter(|author| !author.is_empty()),
             created_at: model.created_at.with_timezone(&Utc),
             finding_count: count,
             carried_from: None,
@@ -400,13 +401,13 @@ pub struct ReviewSummaryResponse {
     /// 最新ラウンドがレビューした commit。呼び出し側が現在の HEAD と突き合わせる
     #[schema(nullable)]
     pub latest_head_sha: Option<String>,
-    /// 要約ジョブが最後に GitHub で確かめた現在の head（未確認なら `null`）
+    /// PR 行の head。webhook（push）と要約ジョブが更新する（まだ届いていなければ `null`）
     ///
     /// 画面はこれと `latest_head_sha` を比べて「レビューが古い」を出す。
-    /// push では更新されないので、`pr_head_checked_at` と併せて読む（仕様 §5 / §8）。
+    /// `pr_head_checked_at` と併せて読む（仕様 §5 / §8）。
     #[schema(nullable)]
     pub cached_pr_head_sha: Option<String>,
-    /// 上を確かめた時刻（未確認なら `null`）
+    /// PR 行を最後に更新した時刻（head が無ければ `null`）
     #[schema(value_type = Option<String>, format = "date-time", nullable)]
     pub pr_head_checked_at: Option<DateTime<Utc>>,
     /// オーナー代行で棄却された指摘の件数
