@@ -12,7 +12,7 @@ use sea_orm::{
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::AuthUser;
+use crate::extractors::ProjectAccess;
 use crate::openapi::CrudErrors;
 use entity::{milestones, tasks};
 use payload::milestones::*;
@@ -33,12 +33,12 @@ use payload::milestones::*;
 )]
 pub async fn list_milestones(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
 ) -> Result<Json<Vec<MilestoneResponse>>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadMilestone)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::ReadMilestone)?;
+    let project_id = access.project_id();
     let list = milestones::Entity::find()
         .filter(milestones::Column::ProjectId.eq(project_id))
         .all(&state.db)
@@ -64,20 +64,20 @@ pub async fn list_milestones(
 )]
 pub async fn create_milestone(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
     Valid(Json(payload)): Valid<Json<CreateMilestoneRequest>>,
 ) -> Result<(StatusCode, Json<MilestoneResponse>), AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteMilestone)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteMilestone)?;
+    let project_id = access.project_id();
     let model = milestones::ActiveModel {
         id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
+        project_id: Set(project_id.into()),
         name: Set(payload.name),
         description: Set(payload.description),
         due_date: Set(payload.due_date),
-        created_by: Set(auth.user_id),
+        created_by: Set(access.auth.user_id),
         created_at: Set(chrono::Utc::now().into()),
         updated_at: Set(chrono::Utc::now().into()),
     }
@@ -104,12 +104,13 @@ pub async fn create_milestone(
 )]
 pub async fn get_milestone(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<MilestoneDetail>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadMilestone)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::ReadMilestone)?;
+    let project_id = access.project_id();
     let milestone = milestones::Entity::find_by_id(id)
         .filter(milestones::Column::ProjectId.eq(project_id))
         .one(&state.db)
@@ -172,13 +173,14 @@ pub async fn get_milestone(
 )]
 pub async fn update_milestone(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, id)): Path<(Uuid, Uuid, Uuid)>,
     Valid(Json(payload)): Valid<Json<UpdateMilestoneRequest>>,
 ) -> Result<Json<MilestoneResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteMilestone)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteMilestone)?;
+    let project_id = access.project_id();
     let milestone = milestones::Entity::find_by_id(id)
         .filter(milestones::Column::ProjectId.eq(project_id))
         .one(&state.db)
@@ -218,12 +220,13 @@ pub async fn update_milestone(
 )]
 pub async fn delete_milestone(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteMilestone)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteMilestone)?;
+    let project_id = access.project_id();
     // tasks.milestone_id cascades to NULL via FK ON DELETE SET NULL
     let result = milestones::Entity::delete_many()
         .filter(milestones::Column::Id.eq(id))
