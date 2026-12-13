@@ -307,9 +307,18 @@ TASK-706 の `m20261210200000_icon_columns` は、アイコンとアバターの
 - `labels` は保存キーを持たず、`icon_url` は初めから `NULL` 可の `text` なので変えない
 - 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 3 本の制約を消し、`projects.icon_url` を `varchar` に戻し、`tenants.icon_url` の `NULL` を空文字にして既定値と `NOT NULL` を戻す。外した保存キーは `retired_storage_keys` から元の行へ戻し、戻した行を表から消す。上げた後に新しい画像が入った行や消えた行のキーは戻せないので表に残し、表が空になったときだけ表を消す。表が残った DB にも、もう一度上げられる
 
-`retired_storage_keys` の画像を回収するときは、先に、そのキーを配信 URL として指す行が無いことを確かめる。配信の入口は DB を見ずにキーだけで画像を返すので、別の行の URL がそのキーを指していると、消した時点でその表示が壊れる。URL の列は種別を問わず任意の URL を受け付けるので、ラベルの `icon_url` も含めた 4 列を、配信の種別を問わず `/{キー}` で終わるかで見る。次の SQL が行を返さないキーだけをストレージから消し、消したキーの行を表からも消す（残すと、後の `down` が消えた画像のキーを行へ戻す）。全部回収して空になった表は残してよい。
+`retired_storage_keys` の画像を回収するときは、先に、そのキーを配信 URL として指す行が無いことを確かめる。配信の入口は DB を見ずにキーだけで画像を返すので、別の行の URL がそのキーを指していると、消した時点でその表示が壊れる。URL の列は種別を問わず任意の URL を受け付けるので、ラベルの `icon_url` も含めた 4 列を、配信の種別を問わず見る。配信の入口はクエリ（`?v=1`）とフラグメントを見ず、パスのパーセントエンコードも解いてからキーを取るので、`/{キー}` で終わるかでは参照を見落とす。そこで URL をパーセントデコードし、大文字と小文字を区別せずにキーの文字列をどこかに含む行があれば、そのキーは残す（無関係な行が当たって残りすぎるのは構わないが、見落として消すと使用中の画像が失われる）。デコードできない URL があると SQL はエラーで止まるので、その行を直してから流し直す。次の SQL が行を返さないキーだけをストレージから消し、消したキーの行を表からも消す（残すと、後の `down` が消えた画像のキーを行へ戻す）。全部回収して空になった表は残してよい。
 
 ```sql
+-- URL のパーセントエンコードを解く（このセッションだけの一時関数）
+CREATE FUNCTION pg_temp.url_decode(s text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
+    SELECT coalesce(convert_from(string_agg(
+               CASE WHEN m[1] IS NOT NULL THEN decode(substr(m[1], 2), 'hex')
+                    ELSE convert_to(m[2], 'UTF8') END,
+               ''::bytea ORDER BY n), 'UTF8'), '')
+      FROM regexp_matches(s, '(%[0-9A-Fa-f]{2})|([^%]+|%)', 'g') WITH ORDINALITY AS t(m, n)
+$$;
+
 SELECT r.table_name, r.row_id, r.storage_key
   FROM retired_storage_keys r
  WHERE EXISTS (
@@ -319,7 +328,7 @@ SELECT r.table_name, r.row_id, r.storage_key
              UNION ALL SELECT icon_url FROM labels
              UNION ALL SELECT avatar_url FROM users
          ) u
-          WHERE right(u.url, length(r.storage_key) + 1) = '/' || r.storage_key
+          WHERE strpos(lower(pg_temp.url_decode(u.url)), lower(r.storage_key)) > 0
      );
 
 DELETE FROM retired_storage_keys WHERE storage_key = '<回収したキー>';
