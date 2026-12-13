@@ -142,7 +142,7 @@ docker compose -f docker-compose.prod.yml up -d backend
 
 1. Koyori で、連携を変えられる利用者としてプロジェクトの設定を開き、「連携」の GitLab のカードで「連携する」を押します。「GitLab のインスタンス」を選びます
 2. GitLab の認可の画面が開きます。環境によっては、サインインで reCAPTCHA が出ます。人が画面で操作して通します。承認すると、設定画面に戻ります
-3. 「連携する GitLab のプロジェクトを選択」から、自分が Maintainer 以上のプロジェクトを 1 つ選びます。選べるのは bot が入っているプロジェクトです
+3. 「連携する GitLab のプロジェクトを選択」から、プロジェクトを 1 つ選びます。一覧には、自分が Maintainer 以上のプロジェクトが出ます。bot が入っていないプロジェクトを選ぶと、連携は `409 gitlab-bot-access-missing` で断られます
 4. カードに、連携中の GitLab のプロジェクトが出ます。GitLab のプロジェクトの「設定」→「Webhooks」に、Koyori の宛先の Webhook が 1 件増えます
 5. GitLab のプロジェクトに、Koyori のタスクの識別子を書いたメッセージの commit を push します。Koyori のタスクに、その commit が結ばれます
 6. GitLab で MR を作ります。Koyori に、同じ題の MR が現れます。draft、ready、close、reopen、merge の変化も写ります
