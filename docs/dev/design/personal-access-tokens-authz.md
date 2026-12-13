@@ -175,6 +175,15 @@ auth.require_scope(Scope::WriteTenant)?;
 let tenant = auth.ensure_tenant_owner(&state, tenant_id).await?;
 ```
 
+プロジェクト配下のエンドポイントのうち、ラベル・マイルストーン・カスタムフィールド・タスク種別は、extractor の `ProjectAccess` で受ける形へ移してある（[判定の実装](/dev/design/tenant-project-authz#判定の実装)）。この形では束縛と所属の判定が本文の解釈と scope の検査より先になる。scope の足りない PAT でも、先に返るのは認可の応答（束縛の外は 403、所属の無いテナントは 403 `tenant-membership-missing`、別テナントのプロジェクトは 404）で、scope 不足の 403 は入れる人にだけ返る。
+
+```rust
+access: ProjectAccess, // 認証・束縛・所属・2FA を通した値
+// …
+access.auth.require_scope(Scope::WriteTask)?;
+let project_id = access.project_id();
+```
+
 ### 認可ヘルパー
 
 ヘルパーごとの動作は次のとおりである。

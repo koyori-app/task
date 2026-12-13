@@ -194,7 +194,7 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 
 ### 入口は 1 つ
 
-ハンドラーは `AuthUser::ensure_tenant_access` だけを呼ぶ。これがセッション・PAT の双方を `has_tenant_access`（`extractors.rs`）に合流させる。例外は上の「ゲスト（project-only guest）の定め」に挙げたテナント全体のエンドポイント（プロジェクト一覧・My Tasks・ホーム・予定と関係・期間なしの一覧と件数）で、こちらは `ensure_tenant_access_or_guest_scope` を呼ぶ。通常判定に加えてゲストを通し、絞り込み用の project id 集合を返す。呼び方は次のとおりである。
+ハンドラーは `AuthUser::ensure_tenant_access` を呼ぶか、後述の extractor の `ProjectAccess` で受ける。前者はセッション・PAT の双方を `has_tenant_access`（`extractors.rs`）に合流させる。例外は上の「ゲスト（project-only guest）の定め」に挙げたテナント全体のエンドポイント（プロジェクト一覧・My Tasks・ホーム・予定と関係・期間なしの一覧と件数）で、こちらは `ensure_tenant_access_or_guest_scope` を呼ぶ。通常判定に加えてゲストを通し、絞り込み用の project id 集合を返す。呼び方は次のとおりである。
 
 ```rust
 auth.require_scope(Scope::ReadTask)?;
@@ -235,6 +235,8 @@ ID の取り違えを防ぐため、`ProjectAccess` は `Uuid` ではなく `com
 | 関数 | 用途 |
 |---|---|
 | `tenant_member_can_enter` | プロジェクトの公開規則そのもの。下の関数はすべてこれを呼ぶ |
+| `authorize_tenant` | 所属と 2FA の判定の本体。`ensure_tenant_access`・`has_tenant_access`・`ProjectAccess` の extractor はすべてこれを通る。PAT の束縛は見ない |
+| `ProjectAccess::authorize` | `authorize_tenant` をプロジェクトの指定つきで通し、検査済みの値を作る。値を作れるのはこれだけである。PAT の束縛は呼び出し側が先に確認する |
 | `tenant_role` | その人の所属行のロール。オーナーの判定（`Owner`）と管理者の判定（`can_administer`）はこれを通す |
 | `tenant_owner_id` / `tenant_owner_ids` | テナントのオーナー（`Owner` の行の利用者）。応答の `owner_id` もここから求める |
 | `is_tenant_member` | テナントに行があるか（オーナーも `Owner` の行を持つので含む） |
