@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::common::{TestApp, TestTenantProject};
 use axum::http::StatusCode;
+use entity::project_statuses::StatusCategory;
 use entity::{project_statuses, projects, task_assignees, tasks};
 use sea_orm::sea_query::LockType;
 use sea_orm::{
@@ -28,7 +29,7 @@ async fn create_status(
                 "color": "#336699",
                 "position": if is_done_state { 0 } else { 1 },
                 "is_default": is_default,
-                "is_done_state": is_done_state,
+                "category": if is_done_state { "done" } else { "todo" },
             }),
         )
         .await;
@@ -84,7 +85,7 @@ async fn switch_done(app: &TestApp, tp: &TestTenantProject, status_id: Uuid) -> 
             "/v1/tenants/{}/projects/{}/statuses/{status_id}",
             tp.tenant_id, tp.project_id
         ),
-        serde_json::json!({ "is_done_state": true }),
+        serde_json::json!({ "category": "done" }),
     )
     .await
     .status()
@@ -116,11 +117,54 @@ async fn delete_status(app: &TestApp, tp: &TestTenantProject, status_id: Uuid) -
     .status()
 }
 
-async fn project_statuses(app: &TestApp, tp: &TestTenantProject) -> Vec<project_statuses::Model> {
+/// DB の行から読んだステータス。既定の 2 つはプロジェクトの行の参照から引く
+struct StatusRow {
+    id: Uuid,
+    position: i16,
+    category: StatusCategory,
+    is_default: bool,
+    is_done_state: bool,
+    is_default_done: bool,
+}
+
+async fn project_statuses(app: &TestApp, tp: &TestTenantProject) -> Vec<StatusRow> {
+    status_rows(app, tp.project_id).await
+}
+
+async fn status_rows(app: &TestApp, project_id: Uuid) -> Vec<StatusRow> {
+    let project = projects::Entity::find_by_id(project_id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
     project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(tp.project_id))
+        .filter(project_statuses::Column::ProjectId.eq(project_id))
         .all(&app.state.db)
         .await
+        .unwrap()
+        .into_iter()
+        .map(|status| StatusRow {
+            id: status.id,
+            position: status.position,
+            category: status.category,
+            is_default: project.default_status_id == Some(status.id),
+            is_done_state: status.is_done(),
+            is_default_done: project.default_done_status_id == Some(status.id),
+        })
+        .collect()
+}
+
+async fn status_row(app: &TestApp, id: Uuid) -> StatusRow {
+    let project_id = project_statuses::Entity::find_by_id(id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .project_id;
+    status_rows(app, project_id)
+        .await
+        .into_iter()
+        .find(|status| status.id == id)
         .unwrap()
 }
 
@@ -139,7 +183,7 @@ async fn remove_done(
         .await
         .status()
     } else {
-        update_status(app, tp, id, serde_json::json!({ "is_done_state": false })).await
+        update_status(app, tp, id, serde_json::json!({ "category": "todo" })).await
     }
 }
 
@@ -222,8 +266,8 @@ async fn replacement_failure_rolls_back_status_removal_and_task_changes() {
                 "CREATE FUNCTION {function}() RETURNS trigger AS $$
              BEGIN RAISE EXCEPTION 'forced replacement failure'; END;
              $$ LANGUAGE plpgsql;
-             CREATE TRIGGER {trigger} BEFORE UPDATE OF is_default_done ON project_statuses
-             FOR EACH ROW WHEN (NEW.id = '{replacement}'::uuid AND NEW.is_default_done = true)
+             CREATE TRIGGER {trigger} BEFORE UPDATE OF default_done_status_id ON projects
+             FOR EACH ROW WHEN (NEW.default_done_status_id = '{replacement}'::uuid)
              EXECUTE FUNCTION {function}();"
             ))
             .await
@@ -233,7 +277,7 @@ async fn replacement_failure_rolls_back_status_removal_and_task_changes() {
         app.state
             .db
             .execute_unprepared(&format!(
-                "DROP TRIGGER {trigger} ON project_statuses; DROP FUNCTION {function}();"
+                "DROP TRIGGER {trigger} ON projects; DROP FUNCTION {function}();"
             ))
             .await
             .unwrap();
@@ -284,7 +328,7 @@ async fn deleting_done_waits_for_the_project_lock_and_serializes_with_demotion()
     let demoting = tokio::spawn(async move {
         client
             .put(url)
-            .json(&serde_json::json!({ "is_done_state": false }))
+            .json(&serde_json::json!({ "category": "todo" }))
             .send()
             .await
             .unwrap()
@@ -345,7 +389,7 @@ async fn creating_a_default_done_status_moves_the_mark_from_the_previous_one() {
                 "name": "Released",
                 "color": "#336699",
                 "position": 2,
-                "is_done_state": true,
+                "category": "done",
                 "is_default_done": true,
             }),
         )
@@ -392,11 +436,7 @@ async fn updating_a_done_status_moves_the_default_done_mark_from_the_previous_on
 
     assert_default_done(&app, &tp, second_done_id).await;
     // 印が移っただけで、元の完了ステータスは完了のまま。
-    let first_done = project_statuses::Entity::find_by_id(first_done_id)
-        .one(&app.state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let first_done = status_row(&app, first_done_id).await;
     assert!(first_done.is_done_state);
     assert!(!first_done.is_default_done);
 }
@@ -415,7 +455,7 @@ async fn default_done_cannot_be_given_to_a_status_that_is_not_done() {
                 "name": "Released",
                 "color": "#336699",
                 "position": 2,
-                "is_done_state": false,
+                "category": "todo",
                 "is_default_done": true,
             }),
         )
@@ -432,14 +472,7 @@ async fn default_done_cannot_be_given_to_a_status_that_is_not_done() {
         .await,
         StatusCode::BAD_REQUEST
     );
-    assert!(
-        !project_statuses::Entity::find_by_id(default_id)
-            .one(&app.state.db)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_default_done
-    );
+    assert!(!status_row(&app, default_id).await.is_default_done);
 }
 
 #[tokio::test]
@@ -457,7 +490,7 @@ async fn concurrent_create_status_api_calls_cannot_create_multiple_default_done_
         "color": "#336699",
         "position": 2,
         "is_default": false,
-        "is_done_state": true,
+        "category": "done",
         "is_default_done": true,
     });
     let archived = serde_json::json!({
@@ -465,7 +498,7 @@ async fn concurrent_create_status_api_calls_cannot_create_multiple_default_done_
         "color": "#336699",
         "position": 3,
         "is_default": false,
-        "is_done_state": true,
+        "category": "done",
         "is_default_done": true,
     });
     let (first, second) = tokio::join!(
@@ -535,11 +568,7 @@ async fn the_current_default_marks_cannot_be_explicitly_unset() {
             StatusCode::BAD_REQUEST,
             "{field}"
         );
-        let status = project_statuses::Entity::find_by_id(status_id)
-            .one(&app.state.db)
-            .await
-            .unwrap()
-            .unwrap();
+        let status = status_row(&app, status_id).await;
         let still_marked = if field == "is_default" {
             status.is_default
         } else {
@@ -565,17 +594,13 @@ async fn the_last_done_status_cannot_be_unset_and_completion_is_preserved() {
             &app,
             &tp,
             done_id,
-            serde_json::json!({ "is_done_state": false }),
+            serde_json::json!({ "category": "todo" }),
         )
         .await,
         StatusCode::BAD_REQUEST
     );
 
-    let done = project_statuses::Entity::find_by_id(done_id)
-        .one(&app.state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let done = status_row(&app, done_id).await;
     let done_task = tasks::Entity::find_by_id(done_task_id)
         .one(&app.state.db)
         .await
@@ -605,17 +630,13 @@ async fn unsetting_one_of_several_done_statuses_clears_its_task_completion() {
             &app,
             &tp,
             second_done_id,
-            serde_json::json!({ "is_done_state": false }),
+            serde_json::json!({ "category": "todo" }),
         )
         .await,
         StatusCode::OK
     );
 
-    let second_done = project_statuses::Entity::find_by_id(second_done_id)
-        .one(&app.state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let second_done = status_row(&app, second_done_id).await;
     assert!(!second_done.is_done_state);
     assert!(!second_done.is_default_done);
     // 完了でなくなったステータスのタスクだけ完了が外れる。
@@ -637,14 +658,7 @@ async fn unsetting_one_of_several_done_statuses_clears_its_task_completion() {
             .completed_at
             .is_some()
     );
-    assert!(
-        project_statuses::Entity::find_by_id(first_done_id)
-            .one(&app.state.db)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_done_state
-    );
+    assert!(status_row(&app, first_done_id).await.is_done_state);
 }
 
 /// 唯一の完了ステータスも既定ステータスも消せない。消せると、完了にできない /
@@ -676,12 +690,11 @@ async fn promoting_a_second_done_status_completes_its_tasks_and_keeps_the_first(
 
     assert_eq!(switch_done(&app, &tp, next_done_id).await, StatusCode::OK);
 
-    let done_statuses = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(tp.project_id))
-        .filter(project_statuses::Column::IsDoneState.eq(true))
-        .all(&app.state.db)
+    let done_statuses: Vec<StatusRow> = project_statuses(&app, &tp)
         .await
-        .unwrap();
+        .into_iter()
+        .filter(|status| status.is_done_state)
+        .collect();
     let done_ids: HashSet<Uuid> = done_statuses.iter().map(|status| status.id).collect();
     assert_eq!(done_ids, HashSet::from([old_done_id, next_done_id]));
     // 既定の完了は元のまま。
@@ -723,9 +736,9 @@ async fn promoting_a_done_status_rolls_back_flags_and_task_timestamps_on_partial
             END;
             $$ LANGUAGE plpgsql;
             CREATE TRIGGER {trigger_name}
-            BEFORE UPDATE OF is_done_state ON project_statuses
+            BEFORE UPDATE OF category ON project_statuses
             FOR EACH ROW
-            WHEN (NEW.id = '{next_done_id}'::uuid AND NEW.is_done_state = true)
+            WHEN (NEW.id = '{next_done_id}'::uuid AND NEW.category = 'done')
             EXECUTE FUNCTION {function_name}();
             "#
         ))
@@ -743,16 +756,8 @@ async fn promoting_a_done_status_rolls_back_flags_and_task_timestamps_on_partial
         .unwrap();
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 
-    let old_done = project_statuses::Entity::find_by_id(old_done_id)
-        .one(&app.state.db)
-        .await
-        .unwrap()
-        .unwrap();
-    let next_done = project_statuses::Entity::find_by_id(next_done_id)
-        .one(&app.state.db)
-        .await
-        .unwrap()
-        .unwrap();
+    let old_done = status_row(&app, old_done_id).await;
+    let next_done = status_row(&app, next_done_id).await;
     assert!(old_done.is_done_state);
     assert!(!next_done.is_done_state);
 
@@ -1057,176 +1062,275 @@ async fn leaving_done_state_clears_assignee_completions() {
     }
 }
 
-#[tokio::test]
-async fn review_state_is_optional_unique_and_incompatible_with_done() {
-    let (app, tp, done, first, _, _) = setup().await;
-    let second = create_status(&app, &tp, "QA", false, false).await;
-    let url = format!(
-        "/v1/tenants/{}/projects/{}/statuses",
-        tp.tenant_id, tp.project_id
-    );
-    for id in [first, second] {
-        let response = app
-            .put_json_with_session(
-                &format!("{url}/{id}"),
-                serde_json::json!({"is_review_state": true}),
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.json::<serde_json::Value>().await.unwrap()["is_review_state"],
-            true
-        );
-    }
-    let created = app
+async fn post_status(
+    app: &TestApp,
+    tp: &TestTenantProject,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let response = app
         .post_json_with_session(
-            &url,
-            serde_json::json!({
-                "name": "Review", "color": "#123456", "position": 4, "is_review_state": true
-            }),
+            &format!(
+                "/v1/tenants/{}/projects/{}/statuses",
+                tp.tenant_id, tp.project_id
+            ),
+            body,
         )
         .await;
-    assert_eq!(created.status(), StatusCode::CREATED);
-    let created: serde_json::Value = created.json().await.unwrap();
-    let created_id = Uuid::parse_str(created["id"].as_str().unwrap()).unwrap();
-    let rows = project_statuses(&app, &tp).await;
-    assert_eq!(rows.iter().filter(|row| row.is_review_state).count(), 1);
-    assert!(
-        rows.iter()
-            .find(|row| row.id == created_id)
-            .unwrap()
-            .is_review_state
-    );
-    assert_eq!(
-        app.put_json_with_session(
-            &format!("{url}/{second}"),
-            serde_json::json!({"is_review_state": true})
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    let rows = project_statuses(&app, &tp).await;
-    assert_eq!(rows.iter().filter(|row| row.is_review_state).count(), 1);
-    assert!(
-        rows.iter()
-            .find(|row| row.id == second)
-            .unwrap()
-            .is_review_state
-    );
-    for (id, body) in [
-        (done, serde_json::json!({"is_review_state": true})),
-        (second, serde_json::json!({"is_done_state": true})),
-    ] {
-        assert_eq!(
-            app.put_json_with_session(&format!("{url}/{id}"), body)
-                .await
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-    assert_eq!(app.post_json_with_session(&url, serde_json::json!({
-        "name": "Invalid", "color": "#123456", "position": 5, "is_done_state": true, "is_review_state": true
-    })).await.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        app.put_json_with_session(
-            &format!("{url}/{second}"),
-            serde_json::json!({"is_review_state": false})
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert!(
-        !project_statuses(&app, &tp)
-            .await
-            .iter()
-            .any(|row| row.is_review_state)
-    );
+    let status = response.status();
+    (status, response.json().await.unwrap_or_default())
+}
+
+fn id_of(body: &serde_json::Value) -> Uuid {
+    body["id"].as_str().unwrap().parse().unwrap()
+}
+
+async fn new_project() -> (TestApp, TestTenantProject) {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    (app, tp)
 }
 
 #[tokio::test]
-async fn in_progress_state_is_unique_optional_and_excludes_review_and_done() {
-    let (app, tp, done, first, _, _) = setup().await;
-    let second = create_status(&app, &tp, "Second", false, false).await;
-    let url = format!(
-        "/v1/tenants/{}/projects/{}/statuses",
-        tp.tenant_id, tp.project_id
-    );
-    for id in [first, second] {
+async fn category_defaults_to_todo_and_the_first_done_becomes_the_default_done() {
+    let (app, tp) = new_project().await;
+
+    let (status, todo) = post_status(
+        &app,
+        &tp,
+        serde_json::json!({ "name": "Todo", "color": "#123456", "position": 0 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(todo["category"], "todo");
+    assert_eq!(todo["is_done_state"], false);
+    assert_eq!(todo["is_default_done"], false);
+
+    // 既定の完了は完了ステータスにしか付けられない
+    for category in ["todo", "in_progress", "review"] {
+        let (status, _) = post_status(
+            &app,
+            &tp,
+            serde_json::json!({
+                "name": "Invalid", "color": "#123456", "position": 1,
+                "category": category, "is_default_done": true
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{category}");
+    }
+    let (status, _) = post_status(
+        &app,
+        &tp,
+        serde_json::json!({ "name": "Invalid", "color": "#123456", "position": 1, "category": "blocked" }),
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+    assert_eq!(project_statuses(&app, &tp).await.len(), 1);
+
+    // 対照: 1 つ目の完了は、頼まなくても既定の完了になる
+    let (status, done) = post_status(
+        &app,
+        &tp,
+        serde_json::json!({ "name": "Done", "color": "#123456", "position": 1, "category": "done" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(done["category"], "done");
+    assert_eq!(done["is_done_state"], true);
+    assert_eq!(done["is_default_done"], true);
+    assert_default_done(&app, &tp, id_of(&done)).await;
+
+    // 2 つ目の完了は、明示したときだけ既定の完了を取る
+    let (status, closed) = post_status(
+        &app,
+        &tp,
+        serde_json::json!({
+            "name": "Closed", "color": "#123456", "position": 2,
+            "category": "done", "is_default_done": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(closed["is_default_done"], true);
+    assert_default_done(&app, &tp, id_of(&closed)).await;
+}
+
+/// 修正前は作業中・レビュー待ちがプロジェクトに 1 つまでで、2 つ目を付けると 1 つ目から外れた。
+#[tokio::test]
+async fn a_project_can_hold_several_statuses_of_the_same_category() {
+    let (app, tp, _done, first, _, _) = setup().await;
+    let second = create_status(&app, &tp, "QA", false, false).await;
+
+    for category in ["review", "in_progress"] {
+        for id in [first, second] {
+            let response = app
+                .put_json_with_session(
+                    &format!(
+                        "/v1/tenants/{}/projects/{}/statuses/{id}",
+                        tp.tenant_id, tp.project_id
+                    ),
+                    serde_json::json!({ "category": category }),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["category"],
+                category
+            );
+        }
+        let (status, created) = post_status(
+            &app,
+            &tp,
+            serde_json::json!({
+                "name": format!("More {category}"), "color": "#123456", "position": 4,
+                "category": category
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let expected: StatusCategory = serde_json::from_value(serde_json::json!(category)).unwrap();
+        let rows = project_statuses(&app, &tp).await;
+        for id in [first, second, id_of(&created)] {
+            let row = rows.iter().find(|row| row.id == id).unwrap();
+            assert_eq!(row.category, expected, "{category}");
+        }
+        // 2 つ目・3 つ目を足しても、ほかの行の区分は動かない
         assert_eq!(
-            app.put_json_with_session(
-                &format!("{url}/{id}"),
-                serde_json::json!({"is_in_progress_state": true})
-            )
-            .await
-            .status(),
+            rows.iter().filter(|row| row.category == expected).count(),
+            3,
+            "{category}"
+        );
+    }
+    // 既定は区分を変えても first のまま
+    assert!(status_row(&app, first).await.is_default);
+}
+
+#[tokio::test]
+async fn giving_the_default_to_another_status_takes_it_from_the_previous_one() {
+    let (app, tp, _done, old_default, _, _) = setup().await;
+    let other = create_status(&app, &tp, "Backlog", false, false).await;
+
+    let response = app
+        .put_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/statuses/{other}",
+                tp.tenant_id, tp.project_id
+            ),
+            serde_json::json!({ "is_default": true }),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["is_default"], true);
+    assert_eq!(body["category"], "todo");
+
+    // 一覧の応答も、プロジェクトの参照から導いた値を返す
+    let listed: Vec<serde_json::Value> = app
+        .get_with_session(&format!(
+            "/v1/tenants/{}/projects/{}/statuses",
+            tp.tenant_id, tp.project_id
+        ))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let defaults: Vec<Uuid> = listed
+        .iter()
+        .filter(|status| status["is_default"] == true)
+        .map(id_of)
+        .collect();
+    assert_eq!(defaults, [other]);
+    assert!(!status_row(&app, old_default).await.is_default);
+
+    // 対照: 既定でなくなった行は消せる。新しい既定は消せない
+    assert_eq!(
+        delete_status(&app, &tp, other).await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+/// 旧い名前（`is_done_state` など）は読まない。区分は `category` だけで決まる。
+#[tokio::test]
+async fn the_removed_flag_names_are_ignored() {
+    let (app, tp) = new_project().await;
+
+    let (status, created) = post_status(
+        &app,
+        &tp,
+        serde_json::json!({
+            "name": "Legacy", "color": "#123456", "position": 0,
+            "is_done_state": true, "is_review_state": true, "is_in_progress_state": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(created["category"], "todo");
+    assert_eq!(created["is_done_state"], false);
+    assert!(created.get("is_review_state").is_none());
+    assert!(created.get("is_in_progress_state").is_none());
+
+    assert_eq!(
+        update_status(
+            &app,
+            &tp,
+            id_of(&created),
+            serde_json::json!({ "is_done_state": true })
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        status_row(&app, id_of(&created)).await.category,
+        StatusCategory::Todo
+    );
+}
+
+// 一覧は既定の参照とステータスを同じ時点で読む。2 文で読むと、既定の完了の付け替えの COMMIT を
+// またいだ一覧に「完了でない行が既定の完了」の組が出る（窓は 2 文の間だけなので、書き込みを繰り返して当てる）
+#[tokio::test]
+async fn listing_reads_the_default_pointers_and_the_statuses_at_one_point_in_time() {
+    let (app, tp, _old_done, toggled, _old_task, _next_task) = setup().await;
+    let url = format!(
+        "{}/v1/tenants/{}/projects/{}/statuses",
+        app.base_url(),
+        tp.tenant_id,
+        tp.project_id
+    );
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (client, url) = (app.session_client(), url.clone());
+            tokio::spawn(async move {
+                loop {
+                    let rows: Vec<serde_json::Value> =
+                        client.get(&url).send().await.unwrap().json().await.unwrap();
+                    let default_done: Vec<_> = rows
+                        .iter()
+                        .filter(|row| row["is_default_done"] == true)
+                        .collect();
+                    assert_eq!(default_done.len(), 1, "{rows:?}");
+                    assert_eq!(default_done[0]["is_done_state"], true, "{rows:?}");
+                }
+            })
+        })
+        .collect();
+    for _ in 0..150 {
+        let taken = serde_json::json!({ "category": "done", "is_default_done": true });
+        assert_eq!(
+            update_status(&app, &tp, toggled, taken).await,
+            StatusCode::OK
+        );
+        let back = serde_json::json!({ "category": "todo" });
+        assert_eq!(
+            update_status(&app, &tp, toggled, back).await,
             StatusCode::OK
         );
     }
-    let rows = project_statuses(&app, &tp).await;
-    assert_eq!(
-        rows.iter().filter(|row| row.is_in_progress_state).count(),
-        1
-    );
-    assert!(
-        rows.iter()
-            .find(|row| row.id == second)
-            .unwrap()
-            .is_in_progress_state
-    );
-    for (id, body) in [
-        (done, serde_json::json!({"is_in_progress_state": true})),
-        (second, serde_json::json!({"is_review_state": true})),
-        (second, serde_json::json!({"is_done_state": true})),
-    ] {
-        assert_eq!(
-            app.put_json_with_session(&format!("{url}/{id}"), body)
-                .await
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
+    for reader in readers {
+        assert!(!reader.is_finished(), "a reader saw a mixed list");
+        reader.abort();
     }
-    for incompatible in ["is_done_state", "is_review_state"] {
-        let mut body = serde_json::json!({"name":"Invalid", "color":"#123456", "position":5, "is_in_progress_state":true});
-        body[incompatible] = true.into();
-        assert_eq!(
-            app.post_json_with_session(&url, body).await.status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-    let created = app.post_json_with_session(&url, serde_json::json!({"name":"Progress", "color":"#123456", "position":5, "is_in_progress_state":true})).await;
-    assert_eq!(created.status(), StatusCode::CREATED);
-    assert_eq!(
-        project_statuses(&app, &tp)
-            .await
-            .iter()
-            .filter(|row| row.is_in_progress_state)
-            .count(),
-        1
-    );
-    assert_eq!(
-        app.put_json_with_session(
-            &format!("{url}/{second}"),
-            serde_json::json!({"is_in_progress_state":true})
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        app.put_json_with_session(
-            &format!("{url}/{second}"),
-            serde_json::json!({"is_in_progress_state":false})
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    assert!(
-        !project_statuses(&app, &tp)
-            .await
-            .iter()
-            .any(|row| row.is_in_progress_state)
-    );
 }

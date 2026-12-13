@@ -58,7 +58,9 @@ async fn load_sprint(
 async fn done_status_ids(state: &AppState, project_id: Uuid) -> Result<HashSet<Uuid>, AppError> {
     Ok(project_statuses::Entity::find()
         .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(project_statuses::Column::IsDoneState.eq(true))
+        .filter(
+            project_statuses::Column::Category.eq(entity::project_statuses::StatusCategory::Done),
+        )
         .all(&state.db)
         .await?
         .into_iter()

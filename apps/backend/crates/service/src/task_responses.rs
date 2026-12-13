@@ -179,10 +179,10 @@ async fn block_relations<C: ConnectionTrait>(
          JOIN project_statuses ts ON ts.id = t.status_id
          JOIN tasks o ON o.id = r.blocker_task_id
          JOIN project_statuses os ON os.id = o.status_id
-         WHERE r.blocked_task_id = ANY($1) AND ts.is_done_state = false
+         WHERE r.blocked_task_id = ANY($1) AND ts.category <> 'done'
            AND t.is_archived = false AND t.deleted_at IS NULL
            AND o.project_id = t.project_id AND o.deleted_at IS NULL
-           AND o.is_archived = false AND os.is_done_state = false
+           AND o.is_archived = false AND os.category <> 'done'
          ORDER BY r.blocked_task_id ASC, o.seq_id ASC, o.id ASC",
         [task_ids.to_vec().into()],
     ))
@@ -195,10 +195,10 @@ async fn block_relations<C: ConnectionTrait>(
          JOIN project_statuses ts ON ts.id = t.status_id
          JOIN tasks o ON o.id = r.blocked_task_id
          JOIN project_statuses os ON os.id = o.status_id
-         WHERE r.blocker_task_id = ANY($1) AND ts.is_done_state = false
+         WHERE r.blocker_task_id = ANY($1) AND ts.category <> 'done'
            AND t.is_archived = false AND t.deleted_at IS NULL
            AND o.project_id = t.project_id AND o.deleted_at IS NULL
-           AND o.is_archived = false AND os.is_done_state = false
+           AND o.is_archived = false AND os.category <> 'done'
          GROUP BY r.blocker_task_id",
         [task_ids.to_vec().into()],
     ))

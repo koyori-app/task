@@ -13,20 +13,25 @@ async fn review_status(
     position: i16,
     done: bool,
 ) -> Uuid {
-    project_statuses::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        name: Set(name.into()),
-        color: Set("#a855f7".into()),
-        position: Set(position),
-        is_default: Set(false),
-        is_done_state: Set(done),
-        is_default_done: Set(done),
-        is_review_state: Set(name == "Review"),
-        is_in_progress_state: Set(name == "Progress"),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        project_id,
+        name,
+        "#a855f7",
+        position,
+        if done {
+            project_statuses::StatusCategory::Done
+        } else if name == "Review" {
+            project_statuses::StatusCategory::Review
+        } else if name == "Progress" {
+            project_statuses::StatusCategory::InProgress
+        } else {
+            project_statuses::StatusCategory::Todo
+        },
+        false,
+        done,
+    )
     .await
     .unwrap()
     .id
@@ -396,6 +401,66 @@ async fn draft_creation_advances_only_implementations_and_never_moves_tasks_back
     event["pull_request"]["updated_at"] = "2026-12-01T15:00:01Z".into();
     deliver(&app, &fx, &event).await.unwrap();
     assert_eq!(status(&app, ids[0]).await, fx.status_id);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 同じ区分のステータスが複数あるときは、区分の中で並び順が最初のステータスへ動かす（TASK-703）。
+/// 修正前は作業中・レビュー待ちをプロジェクトに 1 つしか持てなかった。
+#[tokio::test]
+#[serial_test::serial]
+async fn several_statuses_of_a_category_move_tasks_to_the_first_by_position() {
+    use project_statuses::StatusCategory::{InProgress, Review};
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    let mut by_name = std::collections::HashMap::new();
+    // 並び順が先の方を後から入れる。作成順や id ではなく position で選ぶことを見る
+    for (name, position, category) in [
+        ("Coding", 2, InProgress),
+        ("Started", 1, InProgress),
+        ("QA", 4, Review),
+        ("Review", 3, Review),
+    ] {
+        let id = Uuid::new_v4();
+        crate::common::insert_status(
+            &app.state.db,
+            id,
+            fx.tp.project_id,
+            name,
+            "#a855f7",
+            position,
+            category,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        by_name.insert(name, id);
+    }
+    let fresh = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    // 対照: 移動先より後ろに居るタスクは、同じ区分でも引き戻さない
+    let in_qa = insert_task(&app, fx.tp.project_id, by_name["QA"], fx.owner_id, 2).await;
+    let body = format!("Closes {0}-1\nCloses {0}-2", fx.key);
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        703,
+        "draft",
+        Some(&body),
+        "2026-12-01T10:00:00Z",
+    );
+    event["pull_request"]["draft"] = true.into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, fresh).await, by_name["Started"]);
+    assert_eq!(status(&app, in_qa).await, by_name["QA"]);
+
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["draft"] = false.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T10:00:01Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, fresh).await, by_name["Review"]);
+    assert_eq!(status(&app, in_qa).await, by_name["QA"]);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }

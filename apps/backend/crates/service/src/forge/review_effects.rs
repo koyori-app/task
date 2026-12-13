@@ -5,7 +5,7 @@ use super::pull_requests::{PullRequestRole, pull_request_role};
 use entity::{project_statuses, tasks};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction,
-    EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, prelude::Uuid,
+    EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement, prelude::Uuid,
     sea_query::LockType,
 };
 
@@ -24,7 +24,7 @@ pub async fn advance_implementation_tasks(
     pull_request_id: Uuid,
     tenant_id: Uuid,
     title: &str,
-    target_status: project_statuses::Column,
+    target_status: project_statuses::StatusCategory,
 ) -> Result<(), anyhow::Error> {
     let targets = Target::find_by_statement(Statement::from_sql_and_values(
         txn.get_database_backend(),
@@ -68,13 +68,8 @@ pub async fn advance_implementation_tasks(
         else {
             continue;
         };
-        let Some(review) = project_statuses::Entity::find()
-            .filter(project_statuses::Column::ProjectId.eq(task.project_id))
-            .filter(target_status.eq(true))
-            .filter(project_statuses::Column::IsDoneState.eq(false))
-            .order_by_asc(project_statuses::Column::Position)
-            .one(txn)
-            .await?
+        let Some(review) =
+            crate::statuses::first_in_category(txn, task.project_id, target_status).await?
         else {
             continue;
         };
@@ -84,7 +79,7 @@ pub async fn advance_implementation_tasks(
         else {
             continue;
         };
-        if current.is_done_state || current.id == review.id || current.position >= review.position {
+        if current.is_done() || current.id == review.id || current.position >= review.position {
             continue;
         }
         let task_id = task.id;

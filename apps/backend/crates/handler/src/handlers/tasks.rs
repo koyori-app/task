@@ -1235,10 +1235,10 @@ pub async fn update_task(
             let was_done = project_statuses::Entity::find_by_id(task_snapshot.status_id)
                 .one(&txn)
                 .await?
-                .is_some_and(|old| old.is_done_state);
-            status_move = Some((was_done, status.is_done_state));
+                .is_some_and(|old| old.is_done());
+            status_move = Some((was_done, status.is_done()));
         }
-        if status.is_done_state {
+        if status.is_done() {
             ensure_required_custom_fields(
                 &txn,
                 project_id,
@@ -1247,7 +1247,7 @@ pub async fn update_task(
             )
             .await?;
         }
-        active.completed_at = if status.is_done_state {
+        active.completed_at = if status.is_done() {
             match active.completed_at.clone() {
                 sea_orm::ActiveValue::Set(Some(completed_at))
                 | sea_orm::ActiveValue::Unchanged(Some(completed_at)) => Set(Some(completed_at)),

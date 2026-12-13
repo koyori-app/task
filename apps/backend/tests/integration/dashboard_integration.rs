@@ -18,20 +18,21 @@ async fn body(app: &TestApp, tp: &TestTenantProject, query: &str) -> Value {
 }
 async fn status(app: &TestApp, project: Uuid, done: bool) -> Uuid {
     let id = Uuid::new_v4();
-    project_statuses::ActiveModel {
-        id: Set(id),
-        project_id: Set(project),
-        name: Set(if done { "Done" } else { "Todo" }.into()),
-        color: Set("#123456".into()),
-        position: Set(if done { 1 } else { 0 }),
-        is_default: Set(!done),
-        is_done_state: Set(done),
-        is_default_done: Set(done),
-        is_review_state: Set(false),
-        is_in_progress_state: Set(false),
-        created_at: Set(Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        id,
+        project,
+        if done { "Done" } else { "Todo" },
+        "#123456",
+        if done { 1 } else { 0 },
+        if done {
+            project_statuses::StatusCategory::Done
+        } else {
+            project_statuses::StatusCategory::Todo
+        },
+        !done,
+        done,
+    )
     .await
     .unwrap();
     id
@@ -445,6 +446,8 @@ async fn task_statuses_are_read_only_for_the_shown_page() {
             is_personal: Set(false),
             personal_owner_id: Set(None),
             inherit_tenant_members: Set(true),
+            default_status_id: Set(None),
+            default_done_status_id: Set(None),
         }
         .insert(&app.state.db)
         .await
@@ -467,6 +470,8 @@ async fn task_statuses_are_read_only_for_the_shown_page() {
         is_personal: Set(false),
         personal_owner_id: Set(None),
         inherit_tenant_members: Set(true),
+        default_status_id: Set(None),
+        default_done_status_id: Set(None),
     }
     .insert(&app.state.db)
     .await

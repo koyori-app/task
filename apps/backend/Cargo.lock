@@ -330,15 +330,15 @@ dependencies = [
 
 [[package]]
 name = "anyhow"
-version = "1.0.104"
+version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "apalis"
-version = "1.2.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1cb7bae899855cc8061713337c566c8ef1faac22c1eef94105c8825b12a8f03"
+checksum = "ed535be047f355f54bd03fc2f298e4f5e9ea894b5237b4c3fc6208d523018374"
 dependencies = [
  "apalis-core",
  "futures-util",
@@ -401,9 +401,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-core"
-version = "1.2.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a96aeab395a16930e64f8836af56ba5c20232a330f7e63032abccf397a39742"
+checksum = "1504a582fd92aa84fc009f4c99e525928d60f644c9f8defe4ad2f4402d78525d"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -765,12 +765,12 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "auth-core"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hkdf",
  "rand 0.10.4",
@@ -787,7 +787,7 @@ dependencies = [
 [[package]]
 name = "auth-core-discord"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -799,7 +799,7 @@ dependencies = [
 [[package]]
 name = "auth-core-forgejo"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -811,7 +811,7 @@ dependencies = [
 [[package]]
 name = "auth-core-github"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -823,7 +823,7 @@ dependencies = [
 [[package]]
 name = "auth-core-gitlab"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1397,9 +1397,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.9"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "844c5c0b65be192cb68d570cca1b21a6444431d24e39c084dc0336177015337c"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -1407,9 +1407,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1567,9 +1567,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -2120,7 +2120,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2267,7 +2267,7 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 [[package]]
 name = "forge-core"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2276,7 +2276,7 @@ dependencies = [
 [[package]]
 name = "forge-forgejo"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
  "chrono",
  "forge-core",
@@ -2293,7 +2293,7 @@ dependencies = [
 [[package]]
 name = "forge-github"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2307,9 +2307,9 @@ dependencies = [
 [[package]]
 name = "forge-gitlab"
 version = "0.1.0"
-source = "git+https://github.com/koyori-app/auth-core.git?rev=245ac1425d9ba4ceaf10d92cd83b8a0193052990#245ac1425d9ba4ceaf10d92cd83b8a0193052990"
+source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966e21ac5bb0259769d359552#a4ee391069238ef966e21ac5bb0259769d359552"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hmac 0.13.0",
  "reqwest",
@@ -4596,7 +4596,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5043,7 +5043,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5102,7 +5102,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6353,10 +6353,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7499,7 +7499,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
