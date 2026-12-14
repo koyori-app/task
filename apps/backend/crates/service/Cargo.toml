@@ -11,6 +11,7 @@ test-support = []
 entity = { path = "../entity" }
 common = { path = "../common" }
 payload = { path = "../payload" }
+validator = { workspace = true }
 aes-gcm = "0.11"
 anyhow = { workspace = true }
 auth-core = { workspace = true }

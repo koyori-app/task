@@ -65,6 +65,7 @@ mod mcp_more_tools_integration;
 mod mcp_oauth_integration;
 mod mcp_relations_integration;
 mod mcp_reviews_integration;
+mod milestones_integration;
 mod my_tasks_integration;
 mod notification_email_integration;
 mod oauth_instances_integration;

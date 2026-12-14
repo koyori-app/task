@@ -10,21 +10,15 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, prelude::Uuid,
-};
+use sea_orm::prelude::Uuid;
 
 use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
 use crate::handlers::project_members::require_project_admin;
 use crate::openapi::CrudErrors;
-use entity::{scopes::Scope, webhook_deliveries, webhooks};
+use entity::scopes::Scope;
 use payload::webhooks::*;
-use service::webhooks::{encrypt_secret, validate_events, validate_secret, validate_url};
-
-const DEFAULT_DELIVERY_LIMIT: u64 = 50;
 
 async fn ensure_read_access(
     state: &AppState,
@@ -47,19 +41,6 @@ async fn ensure_admin_access(
     auth.ensure_tenant_access(state, tenant_id, Some(project_id))
         .await?;
     require_project_admin(&state.db, tenant_id, project_id, auth.user_id).await
-}
-
-/// 他プロジェクトの ID を渡されても存在を漏らさない（404）。
-async fn find_webhook(
-    state: &AppState,
-    project_id: Uuid,
-    id: Uuid,
-) -> Result<webhooks::Model, AppError> {
-    webhooks::Entity::find_by_id(id)
-        .filter(webhooks::Column::ProjectId.eq(project_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)
 }
 
 #[axum::debug_handler]
@@ -93,11 +74,7 @@ pub async fn list_webhooks(
     } else {
         false
     };
-    let rows = webhooks::Entity::find()
-        .filter(webhooks::Column::ProjectId.eq(project_id))
-        .order_by_asc(webhooks::Column::CreatedAt)
-        .all(&state.db)
-        .await?;
+    let rows = service::webhooks::list_webhooks(&state.db, project_id.into()).await?;
     Ok(Json(
         rows.into_iter()
             .map(|row| {
@@ -135,31 +112,20 @@ pub async fn create_webhook(
     Valid(Json(payload)): Valid<Json<CreateWebhookRequest>>,
 ) -> Result<(StatusCode, Json<CreateWebhookResponse>), AppError> {
     ensure_admin_access(&state, &auth, tenant_id, project_id).await?;
-    validate_url(&state.settings, &payload.url).await?;
-    validate_secret(&payload.secret)?;
-    validate_events(&payload.events)?;
-
-    let model = webhooks::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        url: Set(payload.url),
-        secret_enc: Set(encrypt_secret(&state.settings, &payload.secret)?),
-        events: Set(payload.events),
-        format: Set(payload
-            .format
-            .unwrap_or(entity::webhooks::WebhookFormat::Json)),
-        is_active: Set(true),
-        failure_streak: Set(0),
-        created_by: Set(auth.user_id),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&state.db)
+    let secret = payload.secret.clone();
+    let model = service::webhooks::create_webhook(
+        &state.db,
+        &state.settings,
+        project_id.into(),
+        auth.user_id,
+        payload,
+    )
     .await?;
     Ok((
         StatusCode::CREATED,
         Json(CreateWebhookResponse {
             webhook: WebhookResponse::for_admin(model),
-            secret: payload.secret,
+            secret,
         }),
     ))
 }
@@ -189,34 +155,15 @@ pub async fn update_webhook(
     Valid(Json(payload)): Valid<Json<UpdateWebhookRequest>>,
 ) -> Result<Json<WebhookResponse>, AppError> {
     ensure_admin_access(&state, &auth, tenant_id, project_id).await?;
-    let webhook = find_webhook(&state, project_id, id).await?;
-
-    let mut active: webhooks::ActiveModel = webhook.into();
-    if let Some(url) = payload.url {
-        validate_url(&state.settings, &url).await?;
-        active.url = Set(url);
-    }
-    if let Some(secret) = payload.secret {
-        validate_secret(&secret)?;
-        active.secret_enc = Set(encrypt_secret(&state.settings, &secret)?);
-    }
-    if let Some(events) = payload.events {
-        validate_events(&events)?;
-        active.events = Set(events);
-    }
-    if let Some(format) = payload.format {
-        active.format = Set(format);
-    }
-    if let Some(is_active) = payload.is_active {
-        active.is_active = Set(is_active);
-        if is_active {
-            // 止まった Webhook を戻したら数え直す（すぐにまた止まらないように）
-            active.failure_streak = Set(0);
-        }
-    }
-    Ok(Json(WebhookResponse::for_admin(
-        active.update(&state.db).await?,
-    )))
+    let model = service::webhooks::update_webhook(
+        &state.db,
+        &state.settings,
+        project_id.into(),
+        id,
+        payload,
+    )
+    .await?;
+    Ok(Json(WebhookResponse::for_admin(model)))
 }
 
 #[axum::debug_handler]
@@ -242,10 +189,7 @@ pub async fn delete_webhook(
     Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
     ensure_admin_access(&state, &auth, tenant_id, project_id).await?;
-    let webhook = find_webhook(&state, project_id, id).await?;
-    webhooks::Entity::delete_by_id(webhook.id)
-        .exec(&state.db)
-        .await?;
+    service::webhooks::delete_webhook(&state.db, project_id.into(), id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -274,14 +218,9 @@ pub async fn list_webhook_deliveries(
     Valid(Query(query)): Valid<Query<DeliveryListQuery>>,
 ) -> Result<Json<Vec<WebhookDeliveryResponse>>, AppError> {
     ensure_admin_access(&state, &auth, tenant_id, project_id).await?;
-    let webhook = find_webhook(&state, project_id, id).await?;
-    let rows = webhook_deliveries::Entity::find()
-        .filter(webhook_deliveries::Column::WebhookId.eq(webhook.id))
-        .order_by_desc(webhook_deliveries::Column::CreatedAt)
-        .order_by_desc(webhook_deliveries::Column::Id)
-        .limit(query.limit.unwrap_or(DEFAULT_DELIVERY_LIMIT))
-        .all(&state.db)
-        .await?;
+    let rows =
+        service::webhooks::list_webhook_deliveries(&state.db, project_id.into(), id, query.limit)
+            .await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
 
@@ -309,28 +248,12 @@ pub async fn redeliver_webhook_delivery(
     Path((tenant_id, project_id, id, delivery_id)): Path<(Uuid, Uuid, Uuid, Uuid)>,
 ) -> Result<(StatusCode, Json<WebhookDeliveryResponse>), AppError> {
     ensure_admin_access(&state, &auth, tenant_id, project_id).await?;
-    let webhook = find_webhook(&state, project_id, id).await?;
-    let original = webhook_deliveries::Entity::find_by_id(delivery_id)
-        .filter(webhook_deliveries::Column::WebhookId.eq(webhook.id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let now = chrono::Utc::now();
-    let model = webhook_deliveries::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        webhook_id: Set(webhook.id),
-        event: Set(original.event),
-        payload: Set(original.payload),
-        status_code: Set(None),
-        attempt: Set(0),
-        next_attempt_at: Set(Some(now.into())),
-        last_error: Set(None),
-        delivered_at: Set(None),
-        created_at: Set(now.into()),
-        actor_id: Set(original.actor_id),
-    }
-    .insert(&state.db)
+    let model = service::webhooks::redeliver_webhook_delivery(
+        &state.db,
+        project_id.into(),
+        id,
+        delivery_id,
+    )
     .await?;
     Ok((StatusCode::CREATED, Json(model.into())))
 }

@@ -11,14 +11,16 @@ use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::entity::prelude::Json;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    prelude::Uuid,
+    QueryOrder, QuerySelect, prelude::Uuid,
 };
 use sha2::Sha256;
 
 use crate::error::AppError;
 use crate::settings::Settings;
+use common::ids::ProjectId;
 use common::notifications::{TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED};
 use entity::{projects, reviews, users, webhook_deliveries, webhooks};
+use payload::webhooks::{CreateWebhookRequest, UpdateWebhookRequest};
 
 pub const EVENT_TASK_CREATED: &str = "task.created";
 pub const EVENT_COMMENT_CREATED: &str = "comment.created";
@@ -457,6 +459,153 @@ pub fn discord_message_with_mentions(event: &str, payload: &Json, mentions: &[St
         },
         "embeds": [embed],
     })
+}
+
+const DEFAULT_DELIVERY_LIMIT: u64 = 50;
+
+/// 他プロジェクトの ID を渡されても存在を漏らさない（404）。
+async fn find_webhook<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    id: Uuid,
+) -> Result<webhooks::Model, AppError> {
+    webhooks::Entity::find_by_id(id)
+        .filter(webhooks::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+pub async fn list_webhooks<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+) -> Result<Vec<webhooks::Model>, AppError> {
+    Ok(webhooks::Entity::find()
+        .filter(webhooks::Column::ProjectId.eq(project_id))
+        .order_by_asc(webhooks::Column::CreatedAt)
+        .all(db)
+        .await?)
+}
+
+pub async fn create_webhook<C: ConnectionTrait>(
+    db: &C,
+    settings: &Settings,
+    project_id: ProjectId,
+    created_by: Uuid,
+    payload: CreateWebhookRequest,
+) -> Result<webhooks::Model, AppError> {
+    validate_url(settings, &payload.url).await?;
+    validate_secret(&payload.secret)?;
+    validate_events(&payload.events)?;
+
+    Ok(webhooks::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id.into()),
+        url: Set(payload.url),
+        secret_enc: Set(encrypt_secret(settings, &payload.secret)?),
+        events: Set(payload.events),
+        format: Set(payload
+            .format
+            .unwrap_or(entity::webhooks::WebhookFormat::Json)),
+        is_active: Set(true),
+        failure_streak: Set(0),
+        created_by: Set(created_by),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await?)
+}
+
+pub async fn update_webhook<C: ConnectionTrait>(
+    db: &C,
+    settings: &Settings,
+    project_id: ProjectId,
+    id: Uuid,
+    payload: UpdateWebhookRequest,
+) -> Result<webhooks::Model, AppError> {
+    let webhook = find_webhook(db, project_id, id).await?;
+
+    let mut active: webhooks::ActiveModel = webhook.into();
+    if let Some(url) = payload.url {
+        validate_url(settings, &url).await?;
+        active.url = Set(url);
+    }
+    if let Some(secret) = payload.secret {
+        validate_secret(&secret)?;
+        active.secret_enc = Set(encrypt_secret(settings, &secret)?);
+    }
+    if let Some(events) = payload.events {
+        validate_events(&events)?;
+        active.events = Set(events);
+    }
+    if let Some(format) = payload.format {
+        active.format = Set(format);
+    }
+    if let Some(is_active) = payload.is_active {
+        active.is_active = Set(is_active);
+        if is_active {
+            // 止まった Webhook を戻したら数え直す（すぐにまた止まらないように）
+            active.failure_streak = Set(0);
+        }
+    }
+    Ok(active.update(db).await?)
+}
+
+pub async fn delete_webhook<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    id: Uuid,
+) -> Result<(), AppError> {
+    let webhook = find_webhook(db, project_id, id).await?;
+    webhooks::Entity::delete_by_id(webhook.id).exec(db).await?;
+    Ok(())
+}
+
+pub async fn list_webhook_deliveries<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    id: Uuid,
+    limit: Option<u64>,
+) -> Result<Vec<webhook_deliveries::Model>, AppError> {
+    let webhook = find_webhook(db, project_id, id).await?;
+    Ok(webhook_deliveries::Entity::find()
+        .filter(webhook_deliveries::Column::WebhookId.eq(webhook.id))
+        .order_by_desc(webhook_deliveries::Column::CreatedAt)
+        .order_by_desc(webhook_deliveries::Column::Id)
+        .limit(limit.unwrap_or(DEFAULT_DELIVERY_LIMIT))
+        .all(db)
+        .await?)
+}
+
+pub async fn redeliver_webhook_delivery<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    id: Uuid,
+    delivery_id: Uuid,
+) -> Result<webhook_deliveries::Model, AppError> {
+    let webhook = find_webhook(db, project_id, id).await?;
+    let original = webhook_deliveries::Entity::find_by_id(delivery_id)
+        .filter(webhook_deliveries::Column::WebhookId.eq(webhook.id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    let now = chrono::Utc::now();
+    Ok(webhook_deliveries::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        webhook_id: Set(webhook.id),
+        event: Set(original.event),
+        payload: Set(original.payload),
+        status_code: Set(None),
+        attempt: Set(0),
+        next_attempt_at: Set(Some(now.into())),
+        last_error: Set(None),
+        delivered_at: Set(None),
+        created_at: Set(now.into()),
+        actor_id: Set(original.actor_id),
+    }
+    .insert(db)
+    .await?)
 }
 
 #[cfg(test)]

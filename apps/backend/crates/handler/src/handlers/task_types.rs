@@ -8,27 +8,8 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use entity::project_task_types;
 use payload::task_types::*;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    TransactionTrait, prelude::Uuid,
-};
-use service::task_types::{
-    find_in_project, lock_definitions, next_position, reassign_positions, validate_reorder,
-};
-
-async fn list_ordered<C: sea_orm::ConnectionTrait>(
-    db: &C,
-    project_id: Uuid,
-) -> Result<Vec<project_task_types::Model>, AppError> {
-    Ok(project_task_types::Entity::find()
-        .filter(project_task_types::Column::ProjectId.eq(project_id))
-        .order_by_asc(project_task_types::Column::Position)
-        .order_by_asc(project_task_types::Column::Id)
-        .all(db)
-        .await?)
-}
+use sea_orm::prelude::Uuid;
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -50,8 +31,7 @@ pub async fn list_task_types(
     access: ProjectAccess,
 ) -> Result<Json<Vec<TaskTypeResponse>>, AppError> {
     access.auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    let project_id = access.project_id();
-    let list = list_ordered(&state.db, project_id.into()).await?;
+    let list = service::task_types::list_task_types(&state.db, access.project_id()).await?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
@@ -80,27 +60,8 @@ pub async fn create_task_type(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteTask)?;
-    let project_id = access.project_id();
-    // 定義の書き込みはプロジェクト単位で直列にする（service::task_types の方針）。最初の文で取る
-    let txn = state.db.begin().await?;
-    lock_definitions(&txn, project_id.into()).await?;
-    let max = project_task_types::Entity::find()
-        .filter(project_task_types::Column::ProjectId.eq(project_id))
-        .order_by_desc(project_task_types::Column::Position)
-        .one(&txn)
-        .await?
-        .map(|t| t.position);
-    let created = project_task_types::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id.into()),
-        name: Set(payload.name),
-        color: Set(payload.color),
-        position: Set(next_position(max)?),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&txn)
-    .await?;
-    txn.commit().await?;
+    let created =
+        service::task_types::create_task_type(&state.db, access.project_id(), payload).await?;
     Ok((StatusCode::CREATED, Json(created.into())))
 }
 
@@ -130,19 +91,8 @@ pub async fn update_task_type(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteTask)?;
-    let project_id = access.project_id();
-    let txn = state.db.begin().await?;
-    lock_definitions(&txn, project_id.into()).await?;
-    let task_type = find_in_project(&txn, project_id.into(), id).await?;
-    let mut active: project_task_types::ActiveModel = task_type.into();
-    if let Some(v) = payload.name {
-        active.name = Set(v);
-    }
-    if let Some(v) = payload.color {
-        active.color = Set(v);
-    }
-    let updated = active.update(&txn).await?;
-    txn.commit().await?;
+    let updated =
+        service::task_types::update_task_type(&state.db, access.project_id(), id, payload).await?;
     Ok(Json(updated.into()))
 }
 
@@ -171,15 +121,8 @@ pub async fn reorder_task_types(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteTask)?;
-    let project_id = access.project_id();
-
-    let txn = state.db.begin().await?;
-    lock_definitions(&txn, project_id.into()).await?;
-    let existing = list_ordered(&txn, project_id.into()).await?;
-    validate_reorder(&payload.ids, existing.iter().map(|t| t.id))?;
-    reassign_positions(&txn, project_id.into(), &payload.ids).await?;
-    let list = list_ordered(&txn, project_id.into()).await?;
-    txn.commit().await?;
+    let list =
+        service::task_types::reorder_task_types(&state.db, access.project_id(), payload).await?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
@@ -208,18 +151,6 @@ pub async fn delete_task_type(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteTask)?;
-    let project_id = access.project_id();
-    // 1 文の DELETE。付いていたタスクは FK の ON DELETE SET NULL で、同じ文の中で未設定に戻る
-    let txn = state.db.begin().await?;
-    lock_definitions(&txn, project_id.into()).await?;
-    let result = project_task_types::Entity::delete_many()
-        .filter(project_task_types::Column::Id.eq(id))
-        .filter(project_task_types::Column::ProjectId.eq(project_id))
-        .exec(&txn)
-        .await?;
-    if result.rows_affected == 0 {
-        return Err(AppError::NotFound);
-    }
-    txn.commit().await?;
+    service::task_types::delete_task_type(&state.db, access.project_id(), id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

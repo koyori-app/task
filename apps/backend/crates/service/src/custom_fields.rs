@@ -1,9 +1,11 @@
 use crate::error::AppError;
 // DTO 型（CustomFieldDefinitionSummary 等）は payload 側へ移動済み。ここはロジックのみ。
 use chrono::NaiveDate;
+use common::ids::ProjectId;
 use entity::{project_custom_fields, task_custom_field_values};
 use payload::custom_fields::{
-    CustomFieldDefinitionSummary, CustomFieldValueInput, TaskCustomFieldValueResponse,
+    CreateCustomFieldRequest, CustomFieldDefinitionSummary, CustomFieldValueInput,
+    TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
@@ -280,6 +282,106 @@ pub async fn ensure_required_custom_fields<C: ConnectionTrait>(
         if !valid {
             return Err(AppError::BadRequest);
         }
+    }
+    Ok(())
+}
+
+async fn next_position<C: ConnectionTrait>(db: &C, project_id: ProjectId) -> Result<i16, AppError> {
+    let max = project_custom_fields::Entity::find()
+        .filter(project_custom_fields::Column::ProjectId.eq(project_id))
+        .order_by_desc(project_custom_fields::Column::Position)
+        .one(db)
+        .await?
+        .map(|f| f.position)
+        .unwrap_or(-1);
+    Ok(max.saturating_add(1))
+}
+
+pub async fn list_custom_fields<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+) -> Result<Vec<project_custom_fields::Model>, AppError> {
+    Ok(project_custom_fields::Entity::find()
+        .filter(project_custom_fields::Column::ProjectId.eq(project_id))
+        .order_by_asc(project_custom_fields::Column::Position)
+        .order_by_asc(project_custom_fields::Column::CreatedAt)
+        .all(db)
+        .await?)
+}
+
+pub async fn create_custom_field<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    payload: CreateCustomFieldRequest,
+) -> Result<project_custom_fields::Model, AppError> {
+    if payload.field_type == project_custom_fields::CustomFieldType::Select {
+        validate_select_options(&payload.options)?;
+    } else if payload.options.is_some() {
+        return Err(AppError::BadRequest);
+    }
+    let position = payload
+        .position
+        .unwrap_or(next_position(db, project_id).await?);
+    Ok(project_custom_fields::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id.into()),
+        name: Set(payload.name),
+        field_type: Set(payload.field_type),
+        options: Set(payload.options),
+        is_required: Set(payload.is_required),
+        position: Set(position),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await?)
+}
+
+pub async fn update_custom_field<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    field_id: Uuid,
+    payload: UpdateCustomFieldRequest,
+) -> Result<project_custom_fields::Model, AppError> {
+    let field = project_custom_fields::Entity::find_by_id(field_id)
+        .filter(project_custom_fields::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if let Some(ref options) = payload.options {
+        if field.field_type == project_custom_fields::CustomFieldType::Select {
+            validate_select_options(&Some(options.clone()))?;
+        } else {
+            return Err(AppError::BadRequest);
+        }
+    }
+    let mut active: project_custom_fields::ActiveModel = field.into();
+    if let Some(name) = payload.name {
+        active.name = Set(name);
+    }
+    if let Some(options) = payload.options {
+        active.options = Set(Some(options));
+    }
+    if let Some(is_required) = payload.is_required {
+        active.is_required = Set(is_required);
+    }
+    if let Some(position) = payload.position {
+        active.position = Set(position);
+    }
+    Ok(active.update(db).await?)
+}
+
+pub async fn delete_custom_field<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    field_id: Uuid,
+) -> Result<(), AppError> {
+    let result = project_custom_fields::Entity::delete_many()
+        .filter(project_custom_fields::Column::Id.eq(field_id))
+        .filter(project_custom_fields::Column::ProjectId.eq(project_id))
+        .exec(db)
+        .await?;
+    if result.rows_affected == 0 {
+        return Err(AppError::NotFound);
     }
     Ok(())
 }
