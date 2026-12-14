@@ -69,6 +69,7 @@ pub mod tenant_invitations;
 pub mod time_tracking;
 pub mod timezone;
 pub mod totp;
+pub mod two_factor;
 pub mod verification_email_delivery;
 pub mod webauthn;
 pub mod webhooks;
