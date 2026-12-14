@@ -4,8 +4,10 @@
 pub use common::{error, settings};
 
 pub mod access;
+pub mod account;
 pub mod admin_users;
 pub mod already_registered_email_delivery;
+pub mod audit;
 pub mod auth;
 pub mod avatar;
 pub mod bootstrap_admin;
@@ -44,6 +46,7 @@ pub mod password_reset;
 pub mod password_reset_delivery;
 pub mod password_reset_email_delivery;
 pub mod password_reset_log;
+pub mod personal_tokens;
 pub mod project_events;
 pub mod project_icon;
 pub mod project_members;

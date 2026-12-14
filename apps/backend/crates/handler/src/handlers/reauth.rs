@@ -9,7 +9,6 @@ use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use webauthn_rs::prelude::{PublicKeyCredential, WebauthnError};
 
 use crate::AppState;
@@ -17,7 +16,6 @@ use crate::error::ServerError;
 use crate::extractors::CurrentUser;
 use crate::handlers::passkeys::finish_passkey_authentication;
 use crate::openapi::SessionAuthErrors;
-use entity::oauth_connections;
 use payload::reauth::*;
 use service::auth::{AuthError, verify_password_async};
 use service::passkey_challenges;
@@ -54,10 +52,7 @@ pub async fn reauth_status(
         .map(|at| at.to_rfc3339());
     let remaining_secs = remaining_secs(reauthed_at, now_ms, window);
     let passkey = count_user_passkeys(&state.db, user.id).await? > 0;
-    let connections = oauth_connections::Entity::find()
-        .filter(oauth_connections::Column::UserId.eq(user.id))
-        .all(&state.db)
-        .await?;
+    let connections = service::reauth::oauth_connections_of(&state.db, user.id).await?;
     let oauth = connections
         .into_iter()
         .filter_map(|row| {

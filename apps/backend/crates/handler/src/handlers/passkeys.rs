@@ -7,10 +7,8 @@ use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use chrono::Utc;
+use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::Uuid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, TransactionTrait,
-};
 use serde::Serialize;
 use webauthn_rs::prelude::{
     CredentialID, DiscoverableKey, Passkey, PublicKeyCredential, RegisterPublicKeyCredential,
@@ -20,7 +18,7 @@ use webauthn_rs::prelude::{
 use crate::AppState;
 use crate::extractors::CurrentUser;
 use crate::openapi::SessionAuthErrors;
-use entity::{passkeys as passkey_entity, users};
+use entity::passkeys as passkey_entity;
 use payload::passkeys::*;
 use service::auth::AuthError;
 use service::email::normalize_email;
@@ -28,8 +26,9 @@ use service::login_session::establish_full_session;
 use service::passkey_challenges;
 use service::passkeys::{
     MAX_PASSKEYS_PER_USER, client_data_is_same_origin, count_user_passkeys, credential_id_len_ok,
-    find_by_credential_id, insert_passkey_under_user_lock, is_last_auth_method, load_user_passkeys,
-    model_to_passkey, passkey_to_model_fields, update_passkey_after_authentication,
+    find_by_credential_id, insert_passkey_under_user_lock, load_passkey_login_user,
+    load_user_passkeys, model_to_passkey, passkey_to_model_fields, passkeys_for_email_auth,
+    update_passkey_after_authentication,
 };
 use service::reauth::{mark_reauthed, require_recent_auth};
 
@@ -65,26 +64,6 @@ fn challenge_response(
         );
     }
     Ok(Json(value))
-}
-
-/// メール指定時: ユーザー不在・未確認・パスキー無しでも同一形状のダミーチャレンジを返す。
-async fn passkeys_for_email_auth(
-    db: &sea_orm::DatabaseConnection,
-    email: &str,
-) -> Result<Vec<Passkey>, AuthError> {
-    let user = users::Entity::find()
-        .filter(users::Column::Email.eq(email))
-        .one(db)
-        .await?;
-
-    let Some(user) = user.filter(|u| u.email_verified && !u.is_bot()) else {
-        return Ok(vec![]);
-    };
-
-    let passkeys = load_user_passkeys(db, user.id)
-        .await
-        .map_err(AuthError::Internal)?;
-    Ok(passkeys)
 }
 
 #[axum::debug_handler]
@@ -385,18 +364,7 @@ pub async fn authentication_finish(
             .filter(|row| row.user_id == user_id)
             .ok_or(AuthError::InvalidCredentials)?;
 
-        let user = users::Entity::find_by_id(stored.user_id)
-            .one(&state.db)
-            .await?
-            .ok_or(AuthError::InvalidCredentials)?;
-
-        if !user.email_verified {
-            return Err(AuthError::InvalidCredentials);
-        }
-
-        if user.is_bot() || user.is_suspended {
-            return Err(AuthError::Suspended);
-        }
+        let user = load_passkey_login_user(&state.db, stored.user_id).await?;
 
         let mut passkey = model_to_passkey(&stored).map_err(AuthError::Internal)?;
         let auth_result = state.webauthn.finish_discoverable_authentication(
@@ -423,18 +391,7 @@ pub async fn authentication_finish(
         .await?
         .ok_or(AuthError::InvalidCredentials)?;
 
-    let user = users::Entity::find_by_id(stored.user_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AuthError::InvalidCredentials)?;
-
-    if !user.email_verified {
-        return Err(AuthError::InvalidCredentials);
-    }
-
-    if user.is_bot() || user.is_suspended {
-        return Err(AuthError::Suspended);
-    }
+    let user = load_passkey_login_user(&state.db, stored.user_id).await?;
 
     finish_passkey_authentication(&state, &credential, auth_state, stored).await?;
 
@@ -458,10 +415,7 @@ pub async fn list_passkeys(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<PasskeyListResponse>, AuthError> {
-    let rows = passkey_entity::Entity::find()
-        .filter(passkey_entity::Column::UserId.eq(user.id))
-        .all(&state.db)
-        .await?;
+    let rows = service::passkeys::list_user_passkeys(&state.db, user.id).await?;
 
     Ok(Json(PasskeyListResponse {
         passkeys: rows.into_iter().map(to_list_item).collect(),
@@ -486,15 +440,7 @@ pub async fn rename_passkey(
     Path(id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<PasskeyRenameRequest>>,
 ) -> Result<StatusCode, AuthError> {
-    let row = passkey_entity::Entity::find_by_id(id)
-        .filter(passkey_entity::Column::UserId.eq(user.id))
-        .one(&state.db)
-        .await?
-        .ok_or(AuthError::PasskeyNotFound)?;
-
-    let mut active: passkey_entity::ActiveModel = row.into();
-    active.name = Set(payload.name);
-    active.update(&state.db).await?;
+    service::passkeys::rename_passkey(&state.db, user.id, id, payload.name).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -519,38 +465,7 @@ pub async fn delete_passkey(
 ) -> Result<StatusCode, AuthError> {
     // 正規の鍵を消して締め出す手口を防ぐ。直近の本人確認を求める
     require_recent_auth(&session, state.settings.reauth_window_secs)?;
-    state
-        .db
-        .transaction::<_, (), AuthError>(|txn| {
-            Box::pin(async move {
-                let row = passkey_entity::Entity::find_by_id(id)
-                    .filter(passkey_entity::Column::UserId.eq(user.id))
-                    .one(txn)
-                    .await?
-                    .ok_or(AuthError::PasskeyNotFound)?;
-
-                // count と削除を同一トランザクション内に収め、並行削除による
-                // 「全パスキー削除」競合を防止する。
-                let count = count_user_passkeys(txn, user.id).await?;
-                if is_last_auth_method(txn, user.id, count)
-                    .await
-                    .map_err(AuthError::Internal)?
-                {
-                    return Err(AuthError::LastAuthMethod);
-                }
-
-                passkey_entity::Entity::delete_by_id(row.id)
-                    .exec(txn)
-                    .await?;
-
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| match e {
-            sea_orm::TransactionError::Connection(db_err) => AuthError::from(db_err),
-            sea_orm::TransactionError::Transaction(auth_err) => auth_err,
-        })?;
+    service::passkeys::delete_passkey(&state.db, user.id, id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

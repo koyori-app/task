@@ -1,11 +1,20 @@
 //! パスワードリセットトークンを Redis に保持する（メール認証と同様の双方向マッピング）。
+//! リセットとパスワード変更の DB の更新もここに置く。
 
 use std::sync::LazyLock;
 
+use chrono::Utc;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
+    DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait,
+};
 use uuid::Uuid;
 
 use super::email::normalize_email;
+use crate::auth::AuthError;
+use crate::oauth::settings::OAuthSettings;
 use common::cache::redis::RedisConnection;
+use entity::{oauth_connections, users};
 
 static STORE_TOKEN_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
@@ -171,4 +180,130 @@ pub async fn try_acquire_rate_limit(
         .map_err(|e| anyhow::anyhow!("redis SET NX rate limit: {e}"))?;
 
     Ok(set_ok.is_some())
+}
+
+/// リセットの対象の利用者が居ることを確かめる。不在・bot は `PasswordResetTokenNotFound`。
+pub async fn ensure_reset_target<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<(), AuthError> {
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or(AuthError::PasswordResetTokenNotFound)?;
+    if user.is_bot() {
+        return Err(AuthError::PasswordResetTokenNotFound);
+    }
+    Ok(())
+}
+
+/// パスワードを置き換え、PAT を失効させ、出所の確かでない OAuth の連携を外し、トークンを消費する。
+/// 外した連携の件数を返す。
+pub async fn complete_reset(
+    db: &DatabaseConnection,
+    redis: &RedisConnection,
+    oauth_settings: &OAuthSettings,
+    token: &str,
+    user_id: Uuid,
+    password_hash: String,
+) -> Result<u64, AuthError> {
+    let txn = db
+        .begin()
+        .await
+        .map_err(|e| AuthError::Internal(e.into()))?;
+    let user = users::Entity::find_by_id(user_id)
+        .one(&txn)
+        .await?
+        .ok_or_else(|| AuthError::Internal(anyhow::anyhow!("user missing for token")))?;
+
+    if user.is_bot() {
+        return Err(AuthError::Forbidden);
+    }
+    let email_verified = user.email_verified;
+    let mut active: users::ActiveModel = user.into();
+    active.password_hash = Set(Some(password_hash));
+    active.sessions_revoked_at = Set(Some(Utc::now().into()));
+    active.update(&txn).await?;
+    crate::auth::revoke_user_personal_tokens(&txn, user_id).await?;
+    // reset の mail を受けた者が、この利用者の持ち主である。出所の確かでない OAuth の連携は外す:
+    // email の確認がまだの利用者の連携は全て、確認済みの利用者でも許可の一覧に無い instance の
+    // gitlab_selfhosted の連携。外した連携は、ログインした後に結び直せる
+    let detached = oauth_connections::Entity::delete_many()
+        .filter(oauth_connections::Column::UserId.eq(user_id))
+        .filter(unconfirmed_connections(oauth_settings, email_verified))
+        .exec(&txn)
+        .await?
+        .rows_affected;
+
+    // 消費できなければ txn を drop してロールバックする。消費の後にコミットが失敗すると、
+    // パスワードは変わらずトークンだけが失効する（利用者はリセットメールを取り直す）。
+    let consumed_id = consume_token(redis, token)
+        .await
+        .map_err(AuthError::Internal)?
+        .ok_or(AuthError::InvalidPasswordResetToken)?;
+    if consumed_id != user_id {
+        return Err(AuthError::Internal(anyhow::anyhow!(
+            "token user_id mismatch"
+        )));
+    }
+    txn.commit()
+        .await
+        .map_err(|e| AuthError::Internal(e.into()))?;
+    Ok(detached)
+}
+
+/// password reset で外す OAuth の連携の条件。
+fn unconfirmed_connections(settings: &OAuthSettings, email_verified: bool) -> Condition {
+    if !email_verified {
+        return Condition::all();
+    }
+    let outside = |provider: &str, allowed: Vec<String>| {
+        Condition::all()
+            .add(oauth_connections::Column::Provider.eq(provider))
+            .add(
+                Condition::any()
+                    .add(oauth_connections::Column::InstanceUrl.is_null())
+                    .add(oauth_connections::Column::InstanceUrl.is_not_in(allowed)),
+            )
+    };
+    Condition::any()
+        .add(outside(
+            "gitlab_selfhosted",
+            settings
+                .gitlab_selfhosted_instances
+                .iter()
+                .map(|instance| instance.url.clone())
+                .collect(),
+        ))
+        .add(outside(
+            "forgejo",
+            settings
+                .forgejo_instances
+                .iter()
+                .map(|instance| instance.url.clone())
+                .collect(),
+        ))
+}
+
+/// ログイン中の利用者のパスワードを置き換え、PAT を失効させる。
+pub async fn change_password(
+    db: &DatabaseConnection,
+    user: users::Model,
+    password_hash: String,
+) -> Result<(), AuthError> {
+    let user_id = user.id;
+    let mut active: users::ActiveModel = user.into();
+    active.password_hash = Set(Some(password_hash));
+    active.sessions_revoked_at = Set(Some(Utc::now().into()));
+
+    let txn = db
+        .begin()
+        .await
+        .map_err(|e| AuthError::Internal(e.into()))?;
+    active.update(&txn).await?;
+    crate::auth::revoke_user_personal_tokens(&txn, user_id).await?;
+    txn.commit()
+        .await
+        .map_err(|e| AuthError::Internal(e.into()))?;
+    Ok(())
 }
