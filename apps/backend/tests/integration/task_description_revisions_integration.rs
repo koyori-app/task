@@ -488,6 +488,7 @@ async fn deleting_revision_records_full_audit_row() {
 
     let audits = audit_logs::Entity::find()
         .filter(audit_logs::Column::Action.eq("task.description_revision.delete"))
+        .filter(audit_logs::Column::ResourceId.eq(revision_id.to_string()))
         .all(&fx.app.state.db)
         .await
         .unwrap();
