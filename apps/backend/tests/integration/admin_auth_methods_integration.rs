@@ -265,3 +265,70 @@ async fn admin_system_settings_drive_quota_is_in_bytes() {
     assert_eq!(res.status(), StatusCode::OK);
     app.cleanup_user(admin.id).await;
 }
+
+#[tokio::test]
+async fn admin_can_disconnect_oauth_and_missing_provider_is_404() {
+    let mut app = TestApp::new().await;
+    let admin = app.insert_user(true, false).await;
+    let target = app.insert_user(false, false).await;
+    let now = Utc::now().fixed_offset();
+    oauth_connections::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        user_id: Set(target.id),
+        provider: Set("github".into()),
+        provider_user_id: Set(Uuid::new_v4().to_string()),
+        provider_email: Set(None),
+        instance_url: Set(None),
+        access_token_enc: Set(None),
+        refresh_token_enc: Set(None),
+        token_expires_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+        provider_login: Set(Some(format!("login-{}", Uuid::new_v4()))),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert oauth");
+    let db = app.state.db.clone();
+    let connections = || async {
+        oauth_connections::Entity::find()
+            .filter(oauth_connections::Column::UserId.eq(target.id))
+            .all(&db)
+            .await
+            .expect("query oauth")
+    };
+
+    app.reset_session_client();
+    app.login_session(&admin.email, &admin.password).await;
+
+    // 連携の無い provider は 404 で、ある連携は消さない
+    let missing = app
+        .delete_with_session(&format!("/v1/admin/users/{}/oauth/gitlab", target.id))
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(connections().await.len(), 1);
+
+    // 対照: 連携のある provider は 204 で行が消え、監査ログが残る
+    let ok = app
+        .delete_with_session(&format!("/v1/admin/users/{}/oauth/github", target.id))
+        .await;
+    assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+    assert!(connections().await.is_empty());
+    let logs = entity::audit_logs::Entity::find()
+        .filter(entity::audit_logs::Column::ActorId.eq(admin.id))
+        .filter(entity::audit_logs::Column::Action.eq("user.oauth.disconnect"))
+        .all(&app.state.db)
+        .await
+        .expect("query audit");
+    // 404 の側は監査を書かない
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].resource_id, target.id.to_string());
+    assert_eq!(
+        logs[0].metadata.as_ref().expect("metadata")["provider"],
+        "github"
+    );
+
+    for u in [admin.id, target.id] {
+        app.cleanup_user(u).await;
+    }
+}
