@@ -5,13 +5,17 @@ use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait,
     prelude::{DateTimeWithTimeZone, Uuid},
+    sea_query::LockType,
 };
 
+use crate::audit::AuditOrigin;
 use crate::error::AppError;
-use entity::task_description_revisions;
+use crate::project_members::project_admin_ground;
+use crate::task_activities::record_activity;
+use entity::{task_description_revisions, tasks};
 
 /// 1 タスクに残す版の上限。越えたら古い順に消す
 pub const MAX_REVISIONS: u64 = 100;
@@ -158,5 +162,70 @@ pub async fn delete<C: ConnectionTrait>(
     if result.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    Ok(())
+}
+
+/// 版を履歴から消し、活動と監査を同じトランザクションで残す。
+/// 版の編集者本人か、プロジェクトを管理できる人だけが消せる（`Forbidden`）。
+#[allow(clippy::too_many_arguments)]
+pub async fn delete_revision(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    task_id: Uuid,
+    revision_id: Uuid,
+    actor_id: Uuid,
+    origin: AuditOrigin,
+) -> Result<(), AppError> {
+    let txn = db.begin().await?;
+    // update_task と同じくタスク行だけを取り、版の追加と最新の判定を直列にする
+    let task = tasks::Entity::find_by_id(task_id)
+        .filter(tasks::Column::ProjectId.eq(project_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .lock(LockType::Update)
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let revision = get(&txn, task.id, revision_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if revision.editor_id != Some(actor_id)
+        && project_admin_ground(&txn, tenant_id, project_id, actor_id)
+            .await?
+            .is_none()
+    {
+        return Err(AppError::Forbidden);
+    }
+    delete(&txn, task.id, revision_id).await?;
+    // 消した本文は記録に写さない（写すとそこから読めてしまう）
+    record_activity(
+        &txn,
+        task.id,
+        Some(actor_id),
+        "description_revision_deleted",
+        serde_json::json!({
+            "revision_id": revision.id,
+            "revision_created_at": revision.created_at,
+            "revision_editor_id": revision.editor_id,
+        }),
+    )
+    .await?;
+    crate::audit::record(
+        &txn,
+        actor_id,
+        "task.description_revision.delete",
+        "task_description_revision",
+        &revision.id.to_string(),
+        Some(tenant_id),
+        Some(serde_json::json!({
+            "task_id": task.id,
+            "project_id": project_id,
+            "revision_created_at": revision.created_at,
+            "revision_editor_id": revision.editor_id,
+        })),
+        origin,
+    )
+    .await?;
+    txn.commit().await?;
     Ok(())
 }

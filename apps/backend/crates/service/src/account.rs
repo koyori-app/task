@@ -1,5 +1,7 @@
 //! 自分のアカウント（ログイン・登録・メール確認・プロフィール）の DB アクセス。
 
+use std::collections::HashMap;
+
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait, QueryFilter,
@@ -12,6 +14,7 @@ use crate::avatar::lock_user;
 use common::db::{is_postgres_unique_violation, with_transaction};
 use common::error::AppError;
 use entity::{system_settings, users};
+use payload::users::UserSummary;
 
 /// `PATCH /v1/auth/me` で送られた項目。
 pub struct ProfileChanges {
@@ -261,4 +264,22 @@ pub async fn set_avatar(
         })
     })
     .await
+}
+
+/// 編集者の ID を利用者の概要にする。消えた利用者は落とす
+pub async fn user_summaries<C: ConnectionTrait>(
+    db: &C,
+    ids: impl IntoIterator<Item = Uuid>,
+) -> Result<HashMap<Uuid, UserSummary>, AppError> {
+    let ids: Vec<Uuid> = ids.into_iter().collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(users::Entity::find()
+        .filter(users::Column::Id.is_in(ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|user| (user.id, UserSummary::from(user)))
+        .collect())
 }

@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod commits;
+pub mod connection;
 pub mod install_state;
 pub mod pr_comments;
 pub mod repositories;

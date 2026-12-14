@@ -18,7 +18,7 @@ use yrs::updates::decoder::Decode;
 use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
 
 use crate::error::AppError;
-use entity::{drive_file_collab, drive_file_collab_updates, drive_files};
+use entity::{drive_file_collab, drive_file_collab_updates, drive_files, tenants};
 use payload::drive_files::file_etag;
 
 /// 共同編集できる本文と、flush の Markdown の上限
@@ -315,6 +315,98 @@ pub async fn mark_flushed<C: ConnectionTrait>(
     active.flushed_seq = Set(seq);
     active.update(txn).await?;
     Ok(Some(mark))
+}
+
+/// ファイル行をロックして書き込みの認可をやり直し、最初の状態を出す
+pub async fn init_locked(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    file_id: Uuid,
+    user_id: Uuid,
+    initial: Vec<u8>,
+    schema: i32,
+    etag: &str,
+) -> Result<CollabState, AppError> {
+    // ロックの順は tenants → drive_files → drive_file_collab（本文の更新と同じ）
+    let txn = db.begin().await?;
+    tenants::Entity::find_by_id(tenant_id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let locked = drive_files::Entity::find_by_id(file_id)
+        .filter(drive_files::Column::TenantId.eq(tenant_id))
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    crate::drive_files::authorize_write(&txn, &locked, user_id).await?;
+    let collab = init(&txn, &locked, initial, schema, etag).await?;
+    txn.commit().await?;
+    Ok(collab)
+}
+
+/// ファイル行の共有ロックの内側で認可をやり直して更新を預かり、振った番号を返す
+pub async fn append_update_locked(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    file_id: Uuid,
+    user_id: Uuid,
+    epoch: Uuid,
+    schema: i32,
+    update: Vec<u8>,
+) -> Result<i64, AppError> {
+    // 状態が本文の定義元なので、flush と同じくファイル行のロックの内側で認可をやり直す。
+    // 共有ロックで、更新どうしは待たせずにファイルの移動とだけ順番をつける
+    let txn = db.begin().await?;
+    let locked = drive_files::Entity::find_by_id(file_id)
+        .filter(drive_files::Column::TenantId.eq(tenant_id))
+        .lock_shared()
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    crate::drive_files::authorize_write(&txn, &locked, user_id).await?;
+    let seq = append_update(&txn, file_id, epoch, schema, user_id, update).await?;
+    txn.commit().await?;
+    Ok(seq)
+}
+
+/// 本文が同じなら番号だけ進めて、ロックしたファイル行を返す（ファイルも版も変えない）。
+/// 本文が違えば何も書かずに `None`
+#[allow(clippy::too_many_arguments)]
+pub async fn mark_flushed_if_unchanged(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    file_id: Uuid,
+    user_id: Uuid,
+    content_hash: &str,
+    epoch: Uuid,
+    schema: i32,
+    seq: i64,
+) -> Result<Option<drive_files::Model>, AppError> {
+    let txn = db.begin().await?;
+    let locked = drive_files::Entity::find_by_id(file_id)
+        .filter(drive_files::Column::TenantId.eq(tenant_id))
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if locked.content_hash.as_deref() == Some(content_hash) {
+        crate::drive_files::authorize_write(&txn, &locked, user_id).await?;
+        mark_flushed(&txn, file_id, epoch, schema, seq).await?;
+        txn.commit().await?;
+        return Ok(Some(locked));
+    }
+    Ok(None)
+}
+
+/// 書き済みの番号。状態が無ければ 0
+pub async fn flushed_seq(db: &DatabaseConnection, file_id: Uuid) -> Result<i64, AppError> {
+    Ok(drive_file_collab::Entity::find_by_id(file_id)
+        .one(db)
+        .await?
+        .map(|row| row.flushed_seq)
+        .unwrap_or_default())
 }
 
 /// 版を作った・上書きした後に、貯めた編集者を空にして版を結ぶ

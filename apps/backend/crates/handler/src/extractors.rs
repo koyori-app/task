@@ -6,10 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_session_redispool::SessionRedisPool;
-use sea_orm::{
-    EntityTrait,
-    prelude::{DateTimeWithTimeZone, Uuid},
-};
+use sea_orm::prelude::{DateTimeWithTimeZone, Uuid};
 
 use entity::{scopes::Scope, tenants, users};
 
@@ -51,8 +48,7 @@ pub(crate) async fn user_from_session(
         .ok_or(AuthError::Unauthorized)?;
     let issued_at_ms = session.get::<i64>("issued_at_ms").unwrap_or(0);
 
-    let user = users::Entity::find_by_id(user_id)
-        .one(&state.db)
+    let user = service::account::find_user(&state.db, user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
 
@@ -184,10 +180,7 @@ impl AuthUser {
                 return Err(AppError::Forbidden);
             }
         }
-        let tenant = tenants::Entity::find_by_id(tenant_id)
-            .one(&state.db)
-            .await?
-            .ok_or(AppError::NotFound)?;
+        let tenant = service::tenants::find(&state.db, tenant_id).await?;
         let role = service::access::tenant_role(&state.db, tenant_id, self.user_id).await?;
         if !role.is_some_and(|role| role.is_owner()) {
             return Err(AppError::Forbidden);
@@ -203,10 +196,7 @@ impl AuthUser {
         state: &AppState,
         tenant_id: Uuid,
     ) -> Result<(), AppError> {
-        let tenant = tenants::Entity::find_by_id(tenant_id)
-            .one(&state.db)
-            .await?
-            .ok_or(AppError::NotFound)?;
+        let tenant = service::tenants::find(&state.db, tenant_id).await?;
         ensure_tenant_2fa(state, &tenant, self).await
     }
 
@@ -312,8 +302,7 @@ pub(crate) async fn has_tenant_access(
     tenant_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<(), AppError> {
-    let (is_bot, totp_enabled) = users::Entity::find_by_id(user_id)
-        .one(&state.db)
+    let (is_bot, totp_enabled) = service::account::find_user(&state.db, user_id)
         .await?
         .map_or((false, false), |user| (user.is_bot(), user.totp_enabled));
     tenant_access(state, user_id, is_bot, totp_enabled, tenant_id, project_id).await
@@ -507,8 +496,7 @@ async fn personal_token_user(
     if tenant_ids.is_empty() {
         return Err(AuthError::Unauthorized);
     }
-    let user = users::Entity::find_by_id(record.user_id)
-        .one(&state.db)
+    let user = service::account::find_user(&state.db, record.user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
     if user.is_suspended {
@@ -547,8 +535,7 @@ async fn personal_token_user(
 async fn device_token_user(state: &AppState, token: &str) -> Result<AuthUser, AuthError> {
     let record =
         authenticate_device_token(&state.db, &state.settings.personal_token_secret, token).await?;
-    let user = users::Entity::find_by_id(record.user_id)
-        .one(&state.db)
+    let user = service::account::find_user(&state.db, record.user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
     if user.is_bot() || user.is_suspended {
@@ -595,8 +582,7 @@ impl FromRequestParts<AppState> for HalfAuthedUser {
             .get::<Uuid>("user_id")
             .ok_or(AuthError::Unauthorized)?;
         let issued_at_ms = session.get::<i64>("issued_at_ms").unwrap_or(0);
-        let user = users::Entity::find_by_id(user_id)
-            .one(&state.db)
+        let user = service::account::find_user(&state.db, user_id)
             .await?
             .ok_or(AuthError::Unauthorized)?;
         // Suspend before session-revocation so admin suspend still returns 403 on 2FA verify.
