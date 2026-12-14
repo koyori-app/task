@@ -571,24 +571,12 @@ pub async fn bulk_update_tasks(
             Ok(()) => updated += 1,
             Err(e) => failed.push(BulkFailure {
                 task_id,
-                reason: bulk_error_reason(&e),
+                reason: service::tasks::bulk_error_reason(&e),
             }),
         }
     }
 
     Ok(Json(BulkUpdateResponse { updated, failed }))
-}
-
-pub(crate) fn bulk_error_reason(err: &AppError) -> String {
-    match err {
-        AppError::NotFound => "not-found".into(),
-        AppError::Forbidden => "forbidden".into(),
-        AppError::Conflict => "conflict".into(),
-        AppError::BadRequest => "bad-request".into(),
-        AppError::BadRequestDetail(d) => d.clone(),
-        AppError::ConflictDetail(d) => d.clone(),
-        _ => "error".into(),
-    }
 }
 
 async fn apply_bulk_update(

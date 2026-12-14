@@ -20,7 +20,7 @@ use sea_orm::{
 use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
-use crate::auth_helpers::{is_tenant_owner, require_project_access};
+use crate::auth_helpers::require_project_access;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
@@ -41,7 +41,10 @@ use service::task_activities::{
     task_label_entries,
 };
 use service::task_query::{filter, matches, parse, resolve};
-use service::task_responses::{build_task_response, build_task_responses};
+use service::task_responses::{
+    build_task_detail_response, build_task_detail_responses, build_task_response,
+    build_task_responses,
+};
 use service::task_types;
 
 // ─── Task lookup (UUID or KEY-N) ─────────────────────────────────────────
@@ -52,32 +55,7 @@ pub(crate) async fn resolve_task(
     project_id: Uuid,
     id_str: &str,
 ) -> Result<tasks::Model, AppError> {
-    if let Ok(uuid) = id_str.parse::<Uuid>() {
-        return tasks::Entity::find_by_id(uuid)
-            .filter(tasks::Column::ProjectId.eq(project_id))
-            .filter(tasks::Column::DeletedAt.is_null())
-            .one(&state.db)
-            .await?
-            .ok_or(AppError::NotFound);
-    }
-    let project = entity::projects::Entity::find_by_id(project_id)
-        .filter(entity::projects::Column::TenantId.eq(tenant_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let prefix = format!("{}-", project.key);
-    if let Some(n_str) = id_str.strip_prefix(&prefix)
-        && let Ok(seq) = n_str.parse::<i32>()
-    {
-        return tasks::Entity::find()
-            .filter(tasks::Column::ProjectId.eq(project_id))
-            .filter(tasks::Column::SeqId.eq(seq))
-            .filter(tasks::Column::DeletedAt.is_null())
-            .one(&state.db)
-            .await?
-            .ok_or(AppError::NotFound);
-    }
-    Err(AppError::NotFound)
+    service::tasks::resolve_task(&state.db, tenant_id, project_id, id_str).await
 }
 
 async fn record_task_field_activities<C: ConnectionTrait>(
@@ -718,55 +696,6 @@ fn nullable_datetime_keyset_after(
     }
 }
 
-async fn build_task_detail_response(
-    state: &AppState,
-    project_id: Uuid,
-    task: tasks::Model,
-    viewer_id: Uuid,
-) -> Result<TaskDetailResponse, AppError> {
-    let mut responses =
-        build_task_detail_responses(state, project_id, vec![task], viewer_id).await?;
-    responses
-        .pop()
-        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty task detail batch")))
-}
-
-/// 複数タスクの詳細を、タスクの数によらない回数の問い合わせでまとめて組む（入力と同じ並び）。
-async fn build_task_detail_responses(
-    state: &AppState,
-    project_id: Uuid,
-    tasks: Vec<tasks::Model>,
-    viewer_id: Uuid,
-) -> Result<Vec<TaskDetailResponse>, AppError> {
-    if tasks.is_empty() {
-        return Ok(Vec::new());
-    }
-    let task_ids: Vec<Uuid> = tasks.iter().map(|task| task.id).collect();
-    let descriptions: Vec<Option<String>> =
-        tasks.iter().map(|task| task.description.clone()).collect();
-    let description_refs: Vec<Option<&str>> = descriptions.iter().map(Option::as_deref).collect();
-    // 互いに独立なので並べて引く
-    let (mut custom_field_values, mentions, mut reactions, mut attachments, task_responses) = tokio::try_join!(
-        service::custom_fields::load_tasks_custom_field_values(&state.db, project_id, &task_ids),
-        // 説明文の印（`<@利用者ID>`）から id → 表示情報を引く（コメントの `mentions` と同じ形）
-        service::mentions::resolve_per_body(&state.db, project_id, &description_refs),
-        service::reactions::summaries_for_tasks(&state.db, &task_ids, viewer_id),
-        service::task_attachments::list_for_tasks(&state.db, &task_ids),
-        build_task_responses(&state.db, tasks),
-    )?;
-    Ok(task_responses
-        .into_iter()
-        .zip(mentions)
-        .map(|(task, mentions)| TaskDetailResponse {
-            custom_field_values: custom_field_values.remove(&task.id).unwrap_or_default(),
-            reactions: reactions.remove(&task.id).unwrap_or_default(),
-            attachments: attachments.remove(&task.id).unwrap_or_default(),
-            mentions,
-            task,
-        })
-        .collect())
-}
-
 // ─── Tasks ───────────────────────────────────────────────────────────────
 
 #[axum::debug_handler]
@@ -1025,12 +954,10 @@ pub async fn create_task(
         project_id,
         actor_id: auth.user_id,
     };
-    let txn = state.db.begin().await?;
-    let model = service::tasks::create_task_in_txn(&txn, &ctx, payload).await?;
-    txn.commit().await?;
+    let model = service::tasks::create_task(&state.db, &ctx, payload).await?;
     Ok((
         StatusCode::CREATED,
-        Json(build_task_detail_response(&state, project_id, model, auth.user_id).await?),
+        Json(build_task_detail_response(&state.db, project_id, model, auth.user_id).await?),
     ))
 }
 
@@ -1068,38 +995,9 @@ pub async fn bulk_create_tasks(
         project_id,
         actor_id: auth.user_id,
     };
-    let txn = state.db.begin().await?;
-    // ロック順は単体作成と同じ「カウンター → sprint」。sprint は UUID 昇順でまとめて取り、
-    // スプリント完了処理（UUID 昇順）と逆順にならないようにする。
-    service::tasks::lock_task_counter(&txn, project_id).await?;
-    let mut sprint_ids: Vec<Uuid> = payload.tasks.iter().filter_map(|t| t.sprint_id).collect();
-    sprint_ids.sort();
-    sprint_ids.dedup();
-    if !sprint_ids.is_empty() {
-        entity::sprints::Entity::find()
-            .filter(entity::sprints::Column::ProjectId.eq(project_id))
-            .filter(entity::sprints::Column::Id.is_in(sprint_ids))
-            .order_by_asc(entity::sprints::Column::Id)
-            .lock(LockType::Update)
-            .all(&txn)
-            .await?;
-    }
-    let mut models = Vec::with_capacity(payload.tasks.len());
-    for (i, item) in payload.tasks.into_iter().enumerate() {
-        let model = service::tasks::create_task_in_txn(&txn, &ctx, item)
-            .await
-            .map_err(|e| match e {
-                AppError::Internal(_) => e,
-                other => AppError::BadRequestDetail(format!(
-                    "tasks[{i}]: {}",
-                    crate::handlers::task_extensions::bulk_error_reason(&other)
-                )),
-            })?;
-        models.push(model);
-    }
-    txn.commit().await?;
+    let models = service::tasks::bulk_create_tasks(&state.db, &ctx, payload).await?;
 
-    let tasks = build_task_detail_responses(&state, project_id, models, auth.user_id).await?;
+    let tasks = build_task_detail_responses(&state.db, project_id, models, auth.user_id).await?;
     Ok((StatusCode::CREATED, Json(BulkCreateTasksResponse { tasks })))
 }
 
@@ -1129,7 +1027,7 @@ pub async fn get_task(
         .await?;
     let task = resolve_task(&state, tenant_id, project_id, &id).await?;
     Ok(Json(
-        build_task_detail_response(&state, project_id, task, auth.user_id).await?,
+        build_task_detail_response(&state.db, project_id, task, auth.user_id).await?,
     ))
 }
 
@@ -1522,7 +1420,7 @@ pub async fn update_task(
         crate::handlers::github::enqueue_issue_push(&state, task_id).await;
     }
     Ok(Json(
-        build_task_detail_response(&state, project_id, updated, auth.user_id).await?,
+        build_task_detail_response(&state.db, project_id, updated, auth.user_id).await?,
     ))
 }
 
@@ -1551,14 +1449,7 @@ pub async fn delete_task(
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
     let task = resolve_task(&state, tenant_id, project_id, &id).await?;
-    if task.created_by != auth.user_id
-        && !is_tenant_owner(&state.db, tenant_id, auth.user_id).await?
-    {
-        return Err(AppError::Forbidden);
-    }
-    let mut active: tasks::ActiveModel = task.into();
-    active.deleted_at = Set(Some(chrono::Utc::now().into()));
-    active.update(&state.db).await?;
+    service::tasks::delete_task(&state.db, tenant_id, task, auth.user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1587,21 +1478,7 @@ pub async fn archive_task(
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
     let task = resolve_task(&state, tenant_id, project_id, &id).await?;
-    let task_id = task.id;
-    let txn = state.db.begin().await?;
-    let mut active: tasks::ActiveModel = task.into();
-    active.is_archived = Set(true);
-    active.updated_at = Set(chrono::Utc::now().into());
-    let updated = active.update(&txn).await?;
-    record_activity(
-        &txn,
-        task_id,
-        Some(auth.user_id),
-        "archived",
-        serde_json::json!({}),
-    )
-    .await?;
-    txn.commit().await?;
+    let updated = service::tasks::set_archived(&state.db, task, auth.user_id, true).await?;
     Ok(Json(build_task_response(&state.db, updated).await?))
 }
 
@@ -1630,21 +1507,7 @@ pub async fn unarchive_task(
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
     let task = resolve_task(&state, tenant_id, project_id, &id).await?;
-    let task_id = task.id;
-    let txn = state.db.begin().await?;
-    let mut active: tasks::ActiveModel = task.into();
-    active.is_archived = Set(false);
-    active.updated_at = Set(chrono::Utc::now().into());
-    let updated = active.update(&txn).await?;
-    record_activity(
-        &txn,
-        task_id,
-        Some(auth.user_id),
-        "unarchived",
-        serde_json::json!({}),
-    )
-    .await?;
-    txn.commit().await?;
+    let updated = service::tasks::set_archived(&state.db, task, auth.user_id, false).await?;
     Ok(Json(build_task_response(&state.db, updated).await?))
 }
 
@@ -1889,7 +1752,7 @@ pub async fn complete_assignee(
         crate::handlers::github::enqueue_issue_push(&state, task.id).await;
     }
     Ok(Json(
-        build_task_detail_response(&state, project_id, outcome.task, auth.user_id).await?,
+        build_task_detail_response(&state.db, project_id, outcome.task, auth.user_id).await?,
     ))
 }
 
@@ -1928,7 +1791,7 @@ pub async fn reopen_assignee(
         service::task_completion::reopen_assignee(&txn, project_id, task.id, user_id).await?;
     txn.commit().await?;
     Ok(Json(
-        build_task_detail_response(&state, project_id, task, auth.user_id).await?,
+        build_task_detail_response(&state.db, project_id, task, auth.user_id).await?,
     ))
 }
 
