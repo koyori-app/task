@@ -468,3 +468,85 @@ async fn rejects_developer_mode_change_without_session_or_with_bad_type() {
 
     app.cleanup_user(user.id).await;
 }
+
+const AUDIT_IP: &str = "203.0.113.42";
+const AUDIT_USER_AGENT: &str = "ProfileAuditTest/1.0";
+
+async fn patch_me_with_origin(app: &TestApp, body: serde_json::Value) -> reqwest::Response {
+    app.session_client()
+        .patch(format!("{}/v1/auth/me", app.base_url()))
+        .header("x-forwarded-for", AUDIT_IP)
+        .header(axum::http::header::USER_AGENT, AUDIT_USER_AGENT)
+        .json(&body)
+        .send()
+        .await
+        .expect("patch request")
+}
+
+/// プロフィールの更新は、監査ログの全部の列（IP と User-Agent を含む）を埋める。
+#[tokio::test]
+async fn profile_update_records_the_whole_audit_row() {
+    let mut app = TestApp::new().await;
+
+    let user = app.insert_user(false, false).await;
+    app.reset_session_client();
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let before = me_json(&app).await;
+
+    let res = patch_me_with_origin(
+        &app,
+        serde_json::json!({ "username": "audit-renamed", "bio": "監査の確認" }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let logs = audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("user.profile.update"))
+        .filter(audit_logs::Column::ActorId.eq(Some(user.id)))
+        .all(&app.state.db)
+        .await
+        .expect("query audit logs");
+    assert_eq!(logs.len(), 1);
+    let log = &logs[0];
+    assert_eq!(log.actor_id, Some(user.id));
+    assert_eq!(log.actor_type, audit_logs::ActorType::User);
+    assert_eq!(log.action, "user.profile.update");
+    assert_eq!(log.resource_type, "user");
+    assert_eq!(log.resource_id, user.id.to_string());
+    assert_eq!(log.tenant_id, None);
+    assert_eq!(
+        log.metadata,
+        Some(serde_json::json!({
+            "changed_fields": ["username", "bio"],
+            "username": { "before": before["username"], "after": "audit-renamed" },
+        }))
+    );
+    assert_eq!(log.ip_address.as_deref(), Some(AUDIT_IP));
+    assert_eq!(log.user_agent.as_deref(), Some(AUDIT_USER_AGENT));
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 検証で落ちる更新は、監査ログも利用者の行も変えない。
+#[tokio::test]
+async fn rejected_profile_update_records_no_audit_row() {
+    let mut app = TestApp::new().await;
+
+    let user = app.insert_user(false, false).await;
+    app.reset_session_client();
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let before = me_json(&app).await;
+
+    let res = patch_me_with_origin(
+        &app,
+        serde_json::json!({ "avatar_url": "http://example.com/a.png" }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(profile_audit_count(&app, user.id).await, 0);
+    assert_eq!(me_json(&app).await, before);
+
+    app.cleanup_user(user.id).await;
+}
