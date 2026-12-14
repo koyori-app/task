@@ -456,6 +456,65 @@ async fn editor_deletes_own_revision_with_trail() {
 }
 
 #[tokio::test]
+async fn deleting_revision_records_full_audit_row() {
+    let fx = Fx::new().await;
+    let task = fx.create_task(None).await;
+    let (x, x_pat) = fx.member(&RW).await;
+    fx.edit(&x_pat, &task, "A").await;
+    fx.edit(&x_pat, &task, "B").await;
+    let revision_id: Uuid = id(&fx.list(&task).await[1]).parse().unwrap();
+    let revision = task_description_revisions::Entity::find_by_id(revision_id)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let status = fx
+        .app
+        .client()
+        .delete(format!(
+            "{}{}/{revision_id}",
+            fx.app.base_url(),
+            fx.revisions_path(&task)
+        ))
+        .bearer_auth(&x_pat)
+        .header("x-forwarded-for", "203.0.113.42")
+        .header(axum::http::header::USER_AGENT, "RevisionAuditTest/1.0")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let audits = audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("task.description_revision.delete"))
+        .all(&fx.app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(audits.len(), 1);
+    let audit = &audits[0];
+    assert_eq!(audit.actor_id, Some(x.id));
+    assert_eq!(audit.actor_type, audit_logs::ActorType::User);
+    assert_eq!(audit.resource_type, "task_description_revision");
+    assert_eq!(audit.resource_id, revision_id.to_string());
+    assert_eq!(audit.tenant_id, Some(fx.tp.tenant_id));
+    assert_eq!(audit.ip_address.as_deref(), Some("203.0.113.42"));
+    assert_eq!(audit.user_agent.as_deref(), Some("RevisionAuditTest/1.0"));
+    assert_eq!(
+        audit.metadata,
+        Some(json!({
+            "task_id": task,
+            "project_id": fx.tp.project_id,
+            "revision_created_at": revision.created_at,
+            "revision_editor_id": x.id,
+        }))
+    );
+
+    fx.app.cleanup_user(x.id).await;
+    fx.app.cleanup_user(fx.owner.id).await;
+}
+
+#[tokio::test]
 async fn deleting_revisions_requires_editor_or_project_admin() {
     let fx = Fx::new().await;
     let task = fx.create_task(Some("seed")).await;
