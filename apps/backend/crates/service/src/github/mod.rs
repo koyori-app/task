@@ -7,6 +7,7 @@
 
 pub mod client;
 pub mod commits;
+pub mod connection;
 pub mod import_lock;
 pub mod install_state;
 pub mod issues;
