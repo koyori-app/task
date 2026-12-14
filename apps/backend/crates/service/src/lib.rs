@@ -48,6 +48,7 @@ pub mod project_responses;
 pub mod random;
 pub mod reactions;
 pub mod reauth;
+pub mod review_rounds;
 pub mod reviews;
 pub mod smtp;
 pub mod sprints;
