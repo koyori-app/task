@@ -9,7 +9,7 @@ use chrono::Utc;
 use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Value, prelude::Uuid,
+    PaginatorTrait, QueryFilter, QuerySelect, Value, prelude::Uuid,
 };
 
 use crate::custom_fields::ensure_required_custom_fields;
@@ -172,7 +172,7 @@ pub async fn complete_assignee<C: ConnectionTrait>(
     let current = project_statuses::Entity::find_by_id(task.status_id)
         .one(txn)
         .await?;
-    let already_done = current.as_ref().is_some_and(|s| s.is_done_state);
+    let already_done = current.as_ref().is_some_and(|s| s.is_done());
     if already_done || pending_assignee_count(txn, task_id).await? > 0 {
         return Ok(CompletionOutcome {
             task,
@@ -180,12 +180,7 @@ pub async fn complete_assignee<C: ConnectionTrait>(
         });
     }
 
-    let done = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(project_statuses::Column::IsDoneState.eq(true))
-        .order_by_desc(project_statuses::Column::IsDefaultDone)
-        .order_by_asc(project_statuses::Column::Position)
-        .one(txn)
+    let done = crate::statuses::default_done_status(txn, project_id)
         .await?
         .ok_or(AppError::Conflict)?;
     // 直接移すときと同じ条件。未入力なら全体が巻き戻り、最後の人の完了も記録されない
@@ -224,7 +219,7 @@ pub async fn reopen_assignee<C: ConnectionTrait>(
     let current = project_statuses::Entity::find_by_id(task.status_id)
         .one(txn)
         .await?;
-    if current.is_some_and(|s| s.is_done_state) {
+    if current.is_some_and(|s| s.is_done()) {
         return Err(AppError::ConflictDetail(TASK_ALREADY_DONE.into()));
     }
 

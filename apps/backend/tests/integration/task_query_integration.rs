@@ -318,7 +318,7 @@ async fn task_query_deadlines_archived_subtasks_and_comment_boundaries() {
     let r = app
         .post_json_with_session(
             &done_path,
-            json!({"name":"Done","color":"#336699","position":2,"is_done_state":true}),
+            json!({"name":"Done","color":"#336699","position":2,"category": "done"}),
         )
         .await;
     assert_eq!(r.status(), StatusCode::CREATED);
@@ -810,7 +810,7 @@ async fn done_status(app: &TestApp, tp: &TestTenantProject) -> uuid::Uuid {
                 "/v1/tenants/{}/projects/{}/statuses",
                 tp.tenant_id, tp.project_id
             ),
-            json!({"name":"Done","color":"#336699","position":2,"is_done_state":true}),
+            json!({"name":"Done","color":"#336699","position":2,"category": "done"}),
         )
         .await;
     assert_eq!(r.status(), StatusCode::CREATED);

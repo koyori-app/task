@@ -820,12 +820,12 @@ pub async fn list_cross_tenant_reviewed_pull_requests(
         .into_iter()
         .filter(|row| {
             let pr = &row.pull_request;
-            states
-                .as_ref()
-                .is_none_or(|states| states.iter().any(|state| state.as_str() == pr.state))
-                && query
-                    .unresolved
-                    .is_none_or(|unresolved| unresolved == (pr.unresolved > 0))
+            states.as_ref().is_none_or(|states| {
+                let pr_state = pr.state.to_string();
+                states.iter().any(|state| state.as_str() == pr_state)
+            }) && query
+                .unresolved
+                .is_none_or(|unresolved| unresolved == (pr.unresolved > 0))
                 && author.is_none_or(|author| {
                     pr.pr_author
                         .as_deref()

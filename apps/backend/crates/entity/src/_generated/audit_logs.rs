@@ -9,7 +9,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub actor_id: Option<Uuid>,
-    pub actor_type: String,
+    pub actor_type: super::super::audit_logs::ActorType,
     pub action: String,
     pub resource_type: String,
     pub resource_id: String,

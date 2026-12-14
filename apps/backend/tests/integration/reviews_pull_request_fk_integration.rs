@@ -188,7 +188,7 @@ async fn rounds_of_an_unlinked_project_share_a_pull_request_row_that_is_not_expo
     assert_eq!(pull_request_count(&app, tp.project_id).await, 1);
     let row = pull_request(&app, first.pull_request_id).await;
     assert_eq!(
-        (row.project_id, row.number, row.state.as_str()),
+        (row.project_id, row.number, row.state.to_string().as_str()),
         (tp.project_id, 5, "unknown")
     );
     let repository = forge_repositories::Entity::find_by_id(row.repository_id)
@@ -269,7 +269,7 @@ async fn a_round_joins_the_webhook_row_and_the_head_follows_pushes() {
         "PR 行は増えない"
     );
     let row = pull_request(&app, round(&app, &review).await.pull_request_id).await;
-    assert_eq!((row.state.as_str(), row.number), ("open", 87));
+    assert_eq!((row.state.to_string().as_str(), row.number), ("open", 87));
 
     let rounds = get(&app, &fx.tp, &token, "?pr=87").await;
     assert_eq!(rounds[0]["pr_title"], "hook title");
@@ -585,7 +585,7 @@ async fn the_summary_job_records_the_pull_request_meta_on_the_pull_request_row()
     assert!(after.updated_at > before.updated_at);
     assert_eq!(
         (
-            after.state.as_str(),
+            after.state.to_string().as_str(),
             after.html_url.as_str(),
             after.host_updated_at,
             after.merged_at

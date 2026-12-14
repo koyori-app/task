@@ -45,7 +45,7 @@ function mountList(
 }
 
 /** ページの境界（10 件）を越える件数。番号の大きい順に、最終レビューが新しい */
-function manyPullRequests(count: number, state = 'open') {
+function manyPullRequests(count: number, state: 'open' | 'closed' | 'merged' | 'unknown' = 'open') {
   return Array.from({ length: count }, (_, i) =>
     pullRequest({
       pr_number: 300 - i,

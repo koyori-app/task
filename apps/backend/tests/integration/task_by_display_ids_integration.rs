@@ -298,9 +298,10 @@ async fn insert_project(app: &TestApp, tenant_id: Uuid, id: Uuid, key: &str) {
         icon_url: Set(None),
         icon_storage_key: Set(None),
         key: Set(key.to_string()),
-        is_personal: Set(false),
         personal_owner_id: Set(None),
         inherit_tenant_members: Set(true),
+        default_status_id: Set(None),
+        default_done_status_id: Set(None),
     }
     .insert(&app.state.db)
     .await

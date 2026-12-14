@@ -19,9 +19,10 @@ pub struct Model {
     pub icon_storage_key: Option<String>,
     #[sea_orm(unique_key = "projects_key_tenant_unique")]
     pub key: String,
-    pub is_personal: bool,
     pub personal_owner_id: Option<Uuid>,
     pub inherit_tenant_members: bool,
+    pub default_status_id: Option<Uuid>,
+    pub default_done_status_id: Option<Uuid>,
     #[sea_orm(has_many)]
     pub drive_files: HasMany<super::drive_files::Entity>,
     #[sea_orm(has_many)]

@@ -2,7 +2,9 @@
 use crate::auth::{bind_personal_token_tenants, token_ids_bound_to, unbind_tenant_from_tokens};
 use chrono::{DateTime, Duration, Utc};
 use common::error::AppError;
+use entity::audit_logs::ActorType;
 use entity::scopes::ScopeList;
+use entity::users::AccountKind;
 use entity::{audit_logs, personal_tokens, projects, tenant_members, tenants, users};
 use payload::{
     bots::*,
@@ -61,7 +63,7 @@ async fn bot(
     bot_id: Uuid,
 ) -> Result<users::Model, AppError> {
     users::Entity::find_by_id(bot_id)
-        .filter(users::Column::AccountKind.eq("bot"))
+        .filter(users::Column::AccountKind.eq(AccountKind::Bot))
         .filter(users::Column::BotTenantId.eq(tenant_id))
         .lock_exclusive()
         .one(txn)
@@ -80,7 +82,7 @@ async fn audit(
     audit_logs::ActiveModel {
         id: Set(Uuid::new_v4()),
         actor_id: Set(Some(actor_id)),
-        actor_type: Set("user".into()),
+        actor_type: Set(ActorType::User),
         action: Set(action.into()),
         resource_type: Set("bot".into()),
         resource_id: Set(bot_id.to_string()),
@@ -100,7 +102,7 @@ fn response(user: users::Model, role: tenant_members::TenantRole, tenant_id: Uui
         id: user.id,
         tenant_id,
         username: user.username,
-        account_kind: user.account_kind,
+        account_kind: user.account_kind.into(),
         is_suspended: user.is_suspended,
         role: role.into(),
     }
@@ -114,7 +116,7 @@ pub async fn list_bots(
     require_admin(db, tenant_id, actor_id).await?;
     let bots = users::Entity::find()
         .filter(users::Column::BotTenantId.eq(tenant_id))
-        .filter(users::Column::AccountKind.eq("bot"))
+        .filter(users::Column::AccountKind.eq(AccountKind::Bot))
         .order_by_asc(users::Column::Username)
         .order_by_asc(users::Column::Id)
         .all(db)
@@ -154,7 +156,7 @@ pub async fn create_bot(
     let user = users::ActiveModel {
         id: Set(id),
         username: Set(payload.username.trim().to_string()),
-        account_kind: Set("bot".into()),
+        account_kind: Set(AccountKind::Bot),
         bot_tenant_id: Set(Some(tenant_id)),
         email: Set(format!("{id}@bots.task.invalid")),
         email_verified: Set(false),
@@ -356,7 +358,7 @@ pub async fn revoke_all_tenant_tokens(
     }
     let bots = users::Entity::find()
         .filter(users::Column::BotTenantId.eq(tenant_id))
-        .filter(users::Column::AccountKind.eq("bot"))
+        .filter(users::Column::AccountKind.eq(AccountKind::Bot))
         .lock_exclusive()
         .all(&txn)
         .await?;

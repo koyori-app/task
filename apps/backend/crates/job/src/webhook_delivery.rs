@@ -17,10 +17,10 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use entity::webhooks::WebhookFormat;
 use entity::{webhook_deliveries, webhooks};
 use service::webhooks::{
-    FORMAT_DISCORD, MAX_ATTEMPTS, MAX_FAILURE_STREAK, backoff, decrypt_secret, discord_message,
-    resolve_url, sign,
+    MAX_ATTEMPTS, MAX_FAILURE_STREAK, backoff, decrypt_secret, discord_message, resolve_url, sign,
 };
 
 use crate::JobState;
@@ -204,14 +204,14 @@ async fn send(
         .header("Content-Type", "application/json")
         .header("X-Task-Event", &delivery.event)
         .header("X-Task-Delivery", delivery.id.to_string());
-    let body = if webhook.format == FORMAT_DISCORD {
+    let body = if webhook.format == WebhookFormat::Discord {
         // Discord は独自ヘッダを見ないので署名は付けない（URL 自体が秘密）
         serde_json::to_vec(&discord_message(&delivery.event, &delivery.payload))
     } else {
         serde_json::to_vec(&delivery.payload)
     }
     .map_err(|e| format!("serialize payload: {e}"))?;
-    if webhook.format != FORMAT_DISCORD {
+    if webhook.format != WebhookFormat::Discord {
         let secret = decrypt_secret(&state.settings, &webhook.secret_enc)
             .map_err(|e| format!("decrypt secret: {e}"))?;
         request = request.header("X-Task-Signature", sign(&secret, &body));
