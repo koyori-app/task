@@ -35,6 +35,20 @@ pub async fn tenant_role<C: ConnectionTrait>(
         .await
 }
 
+/// `tenant_members` の行がテナント `Admin` か（`Owner` の行は見ない。オーナー込みは `is_tenant_admin`）。
+pub async fn has_tenant_admin_role<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
+    let member = tenant_members::Entity::find()
+        .filter(tenant_members::Column::TenantId.eq(tenant_id))
+        .filter(tenant_members::Column::UserId.eq(user_id))
+        .one(db)
+        .await?;
+    Ok(member.is_some_and(|m| m.role == TenantRole::Admin))
+}
+
 /// テナントのオーナー（`Owner` の行の利用者）。
 pub async fn tenant_owner_id<C: ConnectionTrait>(
     db: &C,

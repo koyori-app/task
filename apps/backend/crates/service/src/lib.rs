@@ -4,6 +4,7 @@
 pub use common::{error, settings};
 
 pub mod access;
+pub mod admin_users;
 pub mod already_registered_email_delivery;
 pub mod auth;
 pub mod avatar;
@@ -40,6 +41,7 @@ pub mod password_reset_email_delivery;
 pub mod password_reset_log;
 pub mod project_events;
 pub mod project_icon;
+pub mod project_members;
 pub mod project_responses;
 pub mod random;
 pub mod reactions;
@@ -66,6 +68,7 @@ pub mod task_views;
 pub mod tasks;
 pub mod tenant_icon;
 pub mod tenant_invitations;
+pub mod tenant_members;
 pub mod time_tracking;
 pub mod timezone;
 pub mod totp;

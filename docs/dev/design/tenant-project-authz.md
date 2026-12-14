@@ -16,7 +16,7 @@ sidebar:
 
 PAT に結び付けたテナント（複数あり得る）は「どのテナントを触れるか」の制限であって所属の証明ではない。セッションと PAT はどちらも同じ所属判定を通る。
 
-関連するコードは `crates/service/src/access.rs`、`crates/handler/src/extractors.rs`、`crates/handler/src/auth_helpers.rs`、`crates/handler/src/handlers/tenant_members.rs`、`crates/handler/src/handlers/projects.rs`、`crates/handler/src/handlers/project_members.rs`、`crates/entity/src/tenant_members.rs` である。
+関連するコードは `crates/service/src/access.rs`、`crates/service/src/project_members.rs`、`crates/service/src/tenant_members.rs`、`crates/handler/src/extractors.rs`、`crates/handler/src/auth_helpers.rs`、`crates/handler/src/handlers/tenant_members.rs`、`crates/handler/src/handlers/projects.rs`、`crates/handler/src/handlers/project_members.rs`、`crates/entity/src/tenant_members.rs` である。
 
 ## 継承と明示
 
