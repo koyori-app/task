@@ -12,9 +12,6 @@ use entity::scopes::Scope;
 use payload::my_tasks::*;
 use payload::projects::ProjectResponse;
 
-// 本体は service にある。ホーム（dashboard）はこのパスで使う
-pub(crate) use service::my_tasks::build_my_task_item;
-
 #[axum::debug_handler]
 #[utoipa::path(
     get,

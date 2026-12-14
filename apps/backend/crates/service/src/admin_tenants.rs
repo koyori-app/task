@@ -1,0 +1,145 @@
+//! 管理者によるテナントの一覧・強制削除と、配下のプロジェクト・タスクの読み取り。
+
+use sea_orm::prelude::Uuid;
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Statement, TransactionTrait,
+};
+
+use common::db::table_exists;
+use common::error::AppError;
+use entity::{projects, tenants};
+use payload::admin_tenants::AdminTaskRow;
+use payload::projects::ProjectResponse;
+
+use crate::audit::AuditOrigin;
+use crate::storage::StorageBackend;
+
+/// 全テナントを名前順に、オーナーの ID と組で返す。`Owner` の行が欠けたテナントは `None`。
+pub async fn list_all<C: ConnectionTrait>(
+    db: &C,
+) -> Result<Vec<(tenants::Model, Option<Uuid>)>, AppError> {
+    let tenants = tenants::Entity::find()
+        .order_by_asc(tenants::Column::Name)
+        .all(db)
+        .await?;
+    let ids: Vec<Uuid> = tenants.iter().map(|tenant| tenant.id).collect();
+    let owner_ids = crate::access::tenant_owner_ids(db, &ids).await?;
+    Ok(tenants
+        .into_iter()
+        .map(|tenant| {
+            let owner_id = owner_ids.get(&tenant.id).copied();
+            (tenant, owner_id)
+        })
+        .collect())
+}
+
+pub async fn delete(
+    db: &DatabaseConnection,
+    storage: &dyn StorageBackend,
+    id: Uuid,
+    actor_id: Uuid,
+    origin: AuditOrigin,
+) -> Result<(), AppError> {
+    // 監査ログを削除より先に書き、同じトランザクションで確定する。
+    // 削除後に消したテナントの ID を `audit_logs.tenant_id`（外部キー）へ入れると違反になる。
+    // 先に書いておけば、削除時に外部キー（ON DELETE SET NULL）がログの tenant_id を NULL にする。
+    // 削除後も追えるよう、テナントの識別情報は metadata に残す。
+    // テナント行は最初に FOR UPDATE で取る。一括失効（テナント行 → 束縛行）と逆順になるとデッドロックする。
+    let txn = db.begin().await?;
+    let tenant = tenants::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    crate::audit::record(
+        &txn,
+        actor_id,
+        "tenant.delete",
+        "tenant",
+        &id.to_string(),
+        Some(id),
+        Some(serde_json::json!({
+            "tenant_id": id,
+            "tenant_display_id": tenant.display_id,
+            "tenant_name": tenant.name,
+        })),
+        origin,
+    )
+    .await?;
+    // 束縛が尽きた PAT を、束縛の Cascade より先に同じトランザクションで取り消す（`tenants::delete_owned` と同じ）
+    crate::auth::unbind_tenant_from_tokens(&txn, id).await?;
+    // プロジェクトも Cascade で消えるので、その画像も消す
+    let project_icon_keys = crate::project_icon::lock_tenant_icon_keys(&txn, id).await?;
+    tenants::Entity::delete_by_id(id).exec(&txn).await?;
+    txn.commit().await?;
+    if let Some(key) = tenant.icon_storage_key {
+        crate::tenant_icon::delete_object(storage, &key).await;
+    }
+    for key in project_icon_keys {
+        crate::project_icon::delete_object(storage, &key).await;
+    }
+
+    Ok(())
+}
+
+/// テナントのプロジェクトを名前順に返す。テナントが無ければ 404。
+pub async fn list_projects<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+) -> Result<Vec<ProjectResponse>, AppError> {
+    if tenants::Entity::find_by_id(tenant_id)
+        .one(db)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::NotFound);
+    }
+    let projects = projects::Entity::find()
+        .filter(projects::Column::TenantId.eq(tenant_id))
+        .order_by_asc(projects::Column::Name)
+        .all(db)
+        .await?;
+    crate::project_responses::build_project_responses(db, projects).await
+}
+
+/// プロジェクトのタスクを新しい順に返す。プロジェクトがテナントに無ければ 404。
+pub async fn list_project_tasks<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+) -> Result<Vec<AdminTaskRow>, AppError> {
+    let project_exists = projects::Entity::find_by_id(project_id)
+        .filter(projects::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+        .is_some();
+    if !project_exists {
+        return Err(AppError::NotFound);
+    }
+    if !table_exists(db, "tasks").await? {
+        return Ok(vec![]);
+    }
+
+    let sql = "SELECT id, project_id, title FROM tasks
+         WHERE project_id = $1 AND deleted_at IS NULL
+         ORDER BY created_at DESC";
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            sql,
+            vec![project_id.into()],
+        ))
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(AdminTaskRow {
+                id: row.try_get_by_index(0).ok()?,
+                project_id: row.try_get_by_index(1).ok()?,
+                title: row.try_get_by_index(2).ok()?,
+            })
+        })
+        .collect())
+}
