@@ -1,0 +1,270 @@
+//! タスクの依存関係（一覧・追加・削除）。
+
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, IsolationLevel, QueryFilter, QueryOrder, TransactionTrait, prelude::Uuid,
+};
+use std::collections::HashMap;
+
+use common::db::is_postgres_unique_violation;
+use common::error::AppError;
+use entity::{task_relations, tasks};
+use payload::tasks::{AddRelationRequest, RelationEntry, TaskRelationsResponse, TaskResponse};
+
+use crate::task_activities::record_activity;
+use crate::task_responses::{build_task_response, build_task_responses};
+use crate::tasks::resolve_task;
+
+/// `blocker → blocked` を足すと循環になるか（`blocked` から依存を辿って `blocker` に届くか）。
+/// 同じプロジェクトの削除されていないタスクだけを辿る。再帰 CTE 1 本で判定し、
+/// UNION の重複除去が id 単位なので、既存の循環や菱形があっても止まる（TASK-647）。
+async fn would_create_cycle<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    blocker: Uuid,
+    blocked: Uuid,
+) -> Result<bool, AppError> {
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            r#"WITH RECURSIVE reachable(id) AS (
+                SELECT t.id FROM tasks t
+                WHERE t.id = $3 AND t.project_id = $1 AND t.deleted_at IS NULL
+                UNION
+                SELECT n.id FROM reachable r
+                JOIN task_relations rel ON rel.blocker_task_id = r.id
+                JOIN tasks n ON n.id = rel.blocked_task_id
+                    AND n.project_id = $1 AND n.deleted_at IS NULL
+            )
+            SELECT EXISTS (SELECT 1 FROM reachable WHERE id = $2) AS cycle"#,
+            [project_id.into(), blocker.into(), blocked.into()],
+        ))
+        .await?
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("cycle check returned no row")))?;
+    Ok(row.try_get("", "cycle")?)
+}
+
+pub async fn list<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    task: &tasks::Model,
+) -> Result<TaskRelationsResponse, AppError> {
+    let parent = if let Some(parent_id) = task.parent_task_id {
+        tasks::Entity::find_by_id(parent_id)
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .one(db)
+            .await?
+    } else {
+        None
+    };
+
+    let subtasks = tasks::Entity::find()
+        .filter(tasks::Column::ParentTaskId.eq(task.id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .order_by_asc(tasks::Column::CreatedAt)
+        .order_by_asc(tasks::Column::Id)
+        .all(db)
+        .await?;
+
+    let blocks_rels = task_relations::Entity::find()
+        .filter(task_relations::Column::BlockerTaskId.eq(task.id))
+        .all(db)
+        .await?;
+    let blocked_ids: Vec<Uuid> = blocks_rels.iter().map(|r| r.blocked_task_id).collect();
+    let blocked_models = if blocked_ids.is_empty() {
+        vec![]
+    } else {
+        tasks::Entity::find()
+            .filter(tasks::Column::Id.is_in(blocked_ids))
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .all(db)
+            .await?
+    };
+    let blocked_tasks: HashMap<Uuid, TaskResponse> = build_task_responses(db, blocked_models)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+    let mut blocks: Vec<RelationEntry> = blocks_rels
+        .into_iter()
+        .filter_map(|rel| {
+            blocked_tasks
+                .get(&rel.blocked_task_id)
+                .map(|t| RelationEntry {
+                    relation_id: rel.id,
+                    task: t.clone(),
+                })
+        })
+        .collect();
+
+    let blocked_rels = task_relations::Entity::find()
+        .filter(task_relations::Column::BlockedTaskId.eq(task.id))
+        .all(db)
+        .await?;
+    let blocker_ids: Vec<Uuid> = blocked_rels.iter().map(|r| r.blocker_task_id).collect();
+    let blocker_models = if blocker_ids.is_empty() {
+        vec![]
+    } else {
+        tasks::Entity::find()
+            .filter(tasks::Column::Id.is_in(blocker_ids))
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .all(db)
+            .await?
+    };
+    let blocker_tasks: HashMap<Uuid, TaskResponse> = build_task_responses(db, blocker_models)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+    let mut blocked_by: Vec<RelationEntry> = blocked_rels
+        .into_iter()
+        .filter_map(|rel| {
+            blocker_tasks
+                .get(&rel.blocker_task_id)
+                .map(|t| RelationEntry {
+                    relation_id: rel.id,
+                    task: t.clone(),
+                })
+        })
+        .collect();
+
+    // 一覧の行の blockers（seq_id 昇順）とホバーカードの並びを揃える
+    for entries in [&mut blocks, &mut blocked_by] {
+        entries.sort_by(|a, b| {
+            a.task
+                .seq_id
+                .cmp(&b.task.seq_id)
+                .then(a.relation_id.cmp(&b.relation_id))
+        });
+    }
+
+    Ok(TaskRelationsResponse {
+        parent: match parent {
+            Some(parent) => Some(build_task_response(db, parent).await?),
+            None => None,
+        },
+        subtasks: build_task_responses(db, subtasks).await?,
+        blocks,
+        blocked_by,
+    })
+}
+
+pub async fn add(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    task: &tasks::Model,
+    actor_id: Uuid,
+    payload: &AddRelationRequest,
+) -> Result<task_relations::Model, AppError> {
+    resolve_task(
+        db,
+        tenant_id,
+        project_id,
+        &payload.target_task_id.to_string(),
+    )
+    .await?;
+
+    let (blocker, blocked) = match payload.relation_type.as_str() {
+        "blocks" => (task.id, payload.target_task_id),
+        "blocked_by" => (payload.target_task_id, task.id),
+        _ => return Err(AppError::BadRequest),
+    };
+
+    // SERIALIZABLE: prevent concurrent inverse relations from bypassing cycle detection
+    // (READ COMMITTED allows both T1/T2 to pass would_create_cycle before either commits).
+    let txn = db
+        .begin_with_config(Some(IsolationLevel::Serializable), None)
+        .await?;
+    if would_create_cycle(&txn, project_id, blocker, blocked).await? {
+        return Err(AppError::Conflict);
+    }
+
+    let rel = match (task_relations::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        blocker_task_id: Set(blocker),
+        blocked_task_id: Set(blocked),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(&txn)
+    .await)
+    {
+        Ok(rel) => rel,
+        Err(e) if is_postgres_unique_violation(&e) => return Err(AppError::Conflict),
+        Err(e) => return Err(e.into()),
+    };
+    let target_task = tasks::Entity::find_by_id(payload.target_task_id)
+        .filter(tasks::Column::ProjectId.eq(project_id))
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let relation_type = if payload.relation_type == "blocked_by" {
+        "blocks"
+    } else {
+        payload.relation_type.as_str()
+    };
+    record_activity(
+        &txn,
+        task.id,
+        Some(actor_id),
+        "relation_added",
+        serde_json::json!({
+            "type": relation_type,
+            "target_seq_id": target_task.seq_id,
+        }),
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(rel)
+}
+
+pub async fn remove(
+    db: &DatabaseConnection,
+    project_id: Uuid,
+    task: &tasks::Model,
+    relation_id: Uuid,
+    actor_id: Uuid,
+) -> Result<(), AppError> {
+    let rel = task_relations::Entity::find_by_id(relation_id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if rel.blocker_task_id != task.id && rel.blocked_task_id != task.id {
+        return Err(AppError::NotFound);
+    }
+    let other_task_id = if rel.blocker_task_id == task.id {
+        rel.blocked_task_id
+    } else {
+        rel.blocker_task_id
+    };
+    let other_task = tasks::Entity::find_by_id(other_task_id)
+        .filter(tasks::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let relation_type = if rel.blocker_task_id == task.id {
+        "blocks"
+    } else {
+        "blocked_by"
+    };
+    let txn = db.begin().await?;
+    task_relations::Entity::delete_by_id(relation_id)
+        .exec(&txn)
+        .await?;
+    record_activity(
+        &txn,
+        task.id,
+        Some(actor_id),
+        "relation_removed",
+        serde_json::json!({
+            "type": relation_type,
+            "target_seq_id": other_task.seq_id,
+        }),
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(())
+}
