@@ -57,6 +57,7 @@ pub mod task_list;
 pub mod task_notifications;
 pub mod task_responses;
 pub mod task_types;
+pub mod task_update;
 pub mod tasks;
 pub mod tenant_icon;
 pub mod tenant_invitations;

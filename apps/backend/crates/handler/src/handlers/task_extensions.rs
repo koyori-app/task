@@ -1,7 +1,7 @@
 //! 全文検索・バルク操作・保存済みビュー・ファイル添付。
 
 use crate::AppState;
-use crate::auth_helpers::{is_tenant_owner, require_project_access};
+use crate::auth_helpers::is_tenant_owner;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
@@ -12,22 +12,15 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use entity::{
-    drive_files, labels, project_statuses, project_task_views, sprints, task_assignees,
-    task_attachments, task_labels, tasks,
-};
+use entity::{drive_files, project_task_views, task_attachments, tasks};
 use payload::task_extensions::*;
 use payload::tasks::TaskResponse;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
-    prelude::Uuid,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement, prelude::Uuid,
 };
 use service::db::is_postgres_unique_violation;
-use service::task_activities::{
-    record_activity, record_label_diff, status_name, task_label_entries,
-};
 use std::collections::{HashMap, HashSet};
 
 const BULK_MAX_TASKS: usize = 100;
@@ -558,8 +551,8 @@ pub async fn bulk_update_tasks(
     let mut failed = Vec::new();
 
     for task_id in unique_ids {
-        match apply_bulk_update(
-            &state,
+        match service::task_update::bulk_update_one(
+            &state.db,
             tenant_id,
             project_id,
             task_id,
@@ -568,7 +561,12 @@ pub async fn bulk_update_tasks(
         )
         .await
         {
-            Ok(()) => updated += 1,
+            Ok(linked) => {
+                if linked {
+                    crate::handlers::github::enqueue_issue_push(&state, task_id).await;
+                }
+                updated += 1
+            }
             Err(e) => failed.push(BulkFailure {
                 task_id,
                 reason: service::tasks::bulk_error_reason(&e),
@@ -577,182 +575,6 @@ pub async fn bulk_update_tasks(
     }
 
     Ok(Json(BulkUpdateResponse { updated, failed }))
-}
-
-async fn apply_bulk_update(
-    state: &AppState,
-    tenant_id: Uuid,
-    project_id: Uuid,
-    task_id: Uuid,
-    user_id: Uuid,
-    update: &BulkUpdateFields,
-) -> Result<(), AppError> {
-    let txn = state.db.begin().await?;
-    // 担当者ごとの完了の判定がずれないよう、タスク行をロックしてから読む
-    let task = service::task_completion::lock_task(&txn, project_id, task_id).await?;
-    let snapshot = task.clone();
-    let mut active: tasks::ActiveModel = task.into();
-    // ステータスが変わるときの (変更前が完了, 変更後が完了)。担当者ごとの完了の判定に使う
-    let mut status_move: Option<(bool, bool)> = None;
-
-    if let Some(status_id) = update.status_id {
-        // ステータスが変わらない場合は completed_at もアクティビティも更新しない
-        if status_id != snapshot.status_id {
-            let status = project_statuses::Entity::find_by_id(status_id)
-                .filter(project_statuses::Column::ProjectId.eq(project_id))
-                .one(&txn)
-                .await?
-                .ok_or(AppError::NotFound)?;
-            let was_done = project_statuses::Entity::find_by_id(snapshot.status_id)
-                .one(&txn)
-                .await?
-                .is_some_and(|old| old.is_done());
-            status_move = Some((was_done, status.is_done()));
-            active.status_id = Set(status_id);
-            // 単体更新 API と同じルール: done 状態なら既存 completed_at を保持、なければ now()
-            active.completed_at = if status.is_done() {
-                Set(Some(
-                    snapshot
-                        .completed_at
-                        .unwrap_or_else(|| chrono::Utc::now().into()),
-                ))
-            } else {
-                Set(None)
-            };
-            let from = status_name(&txn, snapshot.status_id).await?;
-            let to = status_name(&txn, status_id).await?;
-            record_activity(
-                &txn,
-                task_id,
-                Some(user_id),
-                "status_changed",
-                serde_json::json!({ "from": from, "to": to }),
-            )
-            .await?;
-        }
-    }
-
-    if update.clear_sprint_id {
-        active.sprint_id = Set(None);
-    } else if let Some(sprint_id) = update.sprint_id {
-        sprints::Entity::find_by_id(sprint_id)
-            .filter(sprints::Column::ProjectId.eq(project_id))
-            .one(&txn)
-            .await?
-            .ok_or(AppError::NotFound)?;
-        active.sprint_id = Set(Some(sprint_id));
-    }
-
-    active.updated_at = Set(chrono::Utc::now().into());
-    let updated = active.update(&txn).await?;
-
-    if let Some(assignee_id) = update.assignee_id {
-        require_project_access(&txn, tenant_id, project_id, assignee_id).await?;
-        let exists = task_assignees::Entity::find()
-            .filter(task_assignees::Column::TaskId.eq(task_id))
-            .filter(task_assignees::Column::UserId.eq(assignee_id))
-            .one(&txn)
-            .await?
-            .is_some();
-        if !exists {
-            task_assignees::ActiveModel {
-                id: Set(Uuid::new_v4()),
-                task_id: Set(task_id),
-                user_id: Set(assignee_id),
-                role: Set("assignee".into()),
-                assigned_at: Set(chrono::Utc::now().into()),
-                completed_at: Set(None),
-            }
-            .insert(&txn)
-            .await?;
-            record_activity(
-                &txn,
-                task_id,
-                Some(user_id),
-                "assignee_added",
-                serde_json::json!({ "user_id": assignee_id }),
-            )
-            .await?;
-        }
-    }
-
-    // 担当者ごとの完了。同じ要求で足した担当者も含めて判定する
-    match status_move {
-        Some((false, true)) => {
-            service::task_completion::ensure_can_enter_done(&txn, &updated).await?;
-        }
-        Some((true, false)) => {
-            service::task_completion::reset_assignee_completions(&txn, task_id).await?;
-        }
-        _ => {}
-    }
-
-    // ラベル変更の前後スナップショット。実際に集合が変わったときだけ記録する。
-    // ラベルを変える入力が増えたら、この判定式に足すこと。
-    // ここを忘れると記録だけが静かに欠ける
-    let labels_will_change = update.add_label_ids.is_some() || update.remove_label_ids.is_some();
-    let before_labels = if labels_will_change {
-        Some(task_label_entries(&txn, task_id).await?)
-    } else {
-        None
-    };
-
-    if let Some(ref label_ids) = update.add_label_ids {
-        let mut unique = label_ids.clone();
-        unique.sort();
-        unique.dedup();
-        if !unique.is_empty() {
-            let in_project = labels::Entity::find()
-                .filter(labels::Column::Id.is_in(unique.clone()))
-                .filter(labels::Column::ProjectId.eq(project_id))
-                .all(&txn)
-                .await?;
-            if in_project.len() != unique.len() {
-                return Err(AppError::BadRequest);
-            }
-            for lid in unique {
-                let exists = task_labels::Entity::find()
-                    .filter(task_labels::Column::TaskId.eq(task_id))
-                    .filter(task_labels::Column::LabelId.eq(lid))
-                    .one(&txn)
-                    .await?
-                    .is_some();
-                if !exists {
-                    task_labels::ActiveModel {
-                        task_id: Set(task_id),
-                        label_id: Set(lid),
-                    }
-                    .insert(&txn)
-                    .await?;
-                }
-            }
-        }
-    }
-
-    if let Some(ref label_ids) = update.remove_label_ids {
-        let mut unique = label_ids.clone();
-        unique.sort();
-        unique.dedup();
-        if !unique.is_empty() {
-            task_labels::Entity::delete_many()
-                .filter(task_labels::Column::TaskId.eq(task_id))
-                .filter(task_labels::Column::LabelId.is_in(unique))
-                .exec(&txn)
-                .await?;
-        }
-    }
-
-    if let Some(before_labels) = before_labels {
-        let after_labels = task_label_entries(&txn, task_id).await?;
-        record_label_diff(&txn, task_id, Some(user_id), &before_labels, &after_labels).await?;
-    }
-
-    let linked = service::github::sync::mark_pending_push(&txn, task_id).await?;
-    txn.commit().await?;
-    if linked {
-        crate::handlers::github::enqueue_issue_push(state, task_id).await;
-    }
-    Ok(())
 }
 
 #[axum::debug_handler]
