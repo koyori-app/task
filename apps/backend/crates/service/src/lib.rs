@@ -14,6 +14,8 @@ pub mod deadline_filter;
 pub mod desktop_auth;
 pub mod drive;
 pub mod drive_collab;
+pub mod drive_files;
+pub mod drive_folders;
 pub mod drive_revisions;
 pub mod drive_sections;
 pub mod drive_task_links;
