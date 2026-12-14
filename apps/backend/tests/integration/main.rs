@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod admin_audit_logs_integration;
 mod admin_auth_methods_integration;
 mod admin_tenants_integration;
 mod admin_users_integration;
