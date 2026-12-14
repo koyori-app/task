@@ -19,7 +19,7 @@ use service::access::assignable_user_ids;
 
 // 判定とロックの本体は service にある。ほかのハンドラーはこのパスで使う
 pub(crate) use service::project_members::{
-    ProjectAdminGround, lock_membership_changes, project_admin_ground, require_project_admin,
+    ProjectAdminGround, project_admin_ground, require_project_admin,
 };
 
 #[axum::debug_handler]
