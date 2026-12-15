@@ -69,6 +69,7 @@ mod my_tasks_integration;
 mod notification_email_integration;
 mod oauth_instances_integration;
 mod oauth_integration;
+mod openapi_drift;
 mod passkey_reauth_integration;
 mod password_attempts_integration;
 mod password_reset_integration;
