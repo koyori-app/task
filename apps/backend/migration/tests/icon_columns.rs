@@ -360,7 +360,7 @@ async fn down_keeps_keys_it_cannot_put_back() {
     .await
     .expect("change rows");
 
-    Migrator::down(&db, Some(after(TARGET)))
+    Migrator::down(&db, Some(steps_down_to(TARGET)))
         .await
         .expect("down to before");
     // 戻せたキーは表から消え、戻せないキーは表に残る。新しいキーは上書きしない
@@ -401,7 +401,7 @@ async fn down_puts_back_the_latest_key_of_a_row() {
     .await
     .expect("older key");
 
-    Migrator::down(&db, Some(after(TARGET)))
+    Migrator::down(&db, Some(steps_down_to(TARGET)))
         .await
         .expect("down to before");
     assert_eq!(
