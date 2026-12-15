@@ -207,6 +207,116 @@ pub async fn enqueue_best_effort(
     .await
 }
 
+/// [`enqueue_best_effort`] に加えて、同じリポジトリの同じ PR／MR を連携している**他の**プロジェクトの
+/// 要約のジョブも積む。
+///
+/// 要約はプロジェクトごとに判じ、Bot の review の状態は PR／MR に一つしかない。プロジェクト B の要約が、
+/// A の未解決の指摘のために承認や解除を見送ると、A の指摘が片付いても B のジョブは積まれず、承認や
+/// 解除が出ないまま残る。指摘の遷移・ラウンドの作成・引き継ぎ・指摘の編集のどこでも、操作した
+/// プロジェクトだけでなく同じ PR／MR を連携する他のプロジェクトのジョブも積み、各ジョブが実行時に
+/// 最新の状態を読み直して決める。他のプロジェクトの中身（指摘）は読まず、積むだけ。
+///
+/// 他のプロジェクトを引けなくても、操作したプロジェクトのジョブは積む（ベストエフォート）。
+/// 連携先が差し替わった後（ラウンドの見たリポジトリと今の連携先が違う）は、他を探す鍵を作れないので、
+/// 操作したプロジェクトの分だけ積む。
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_best_effort_with_peers(
+    storage: &ReviewSummaryStorage,
+    redis: &RedisConnection,
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host: &str,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    pr_number: i32,
+) {
+    enqueue_best_effort(
+        storage, redis, project_id, host, host_url, repo_owner, repo_name, pr_number,
+    )
+    .await;
+    let peers = match peer_repos(
+        db, project_id, host, host_url, repo_owner, repo_name, pr_number,
+    )
+    .await
+    {
+        Ok(peers) => peers,
+        Err(e) => {
+            tracing::warn!(error = %e, %project_id, pr_number, "list the other projects on the pull request failed; their summaries are not enqueued");
+            return;
+        }
+    };
+    for peer in peers {
+        enqueue_best_effort(
+            storage,
+            redis,
+            peer.project_id,
+            &peer.host,
+            &peer.host_url,
+            &peer.owner,
+            &peer.name,
+            pr_number,
+        )
+        .await;
+    }
+}
+
+/// 他のプロジェクトの要約のジョブを積むための、各プロジェクト自身の連携先（名前は各自の連携の行の表記）。
+struct PeerRepo {
+    project_id: Uuid,
+    host: String,
+    host_url: String,
+    owner: String,
+    name: String,
+}
+
+async fn peer_repos(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host: &str,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    pr_number: i32,
+) -> Result<Vec<PeerRepo>, sea_orm::DbErr> {
+    let Some(own) = service::forge::integration::find_for_project(db, project_id).await? else {
+        return Ok(Vec::new());
+    };
+    let own_repo = service::reviews::RepoRef::from_integration(Some(&own));
+    // GitHub の名前は大小を区別しない。ほかは文字どおり同じときだけ
+    let same_name = |a: &str, b: &str| {
+        if host == service::forge::integration::GITHUB_HOST {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if own_repo.host != host
+        || own_repo.host_url != host_url
+        || !same_name(&own_repo.owner, repo_owner)
+        || !same_name(&own_repo.name, repo_name)
+    {
+        return Ok(Vec::new());
+    }
+    let key = service::reviews::pull_request_key(&own, pr_number);
+    Ok(
+        service::reviews::other_project_integrations(db, project_id, &key)
+            .await?
+            .iter()
+            .map(|other| {
+                let repo = service::reviews::RepoRef::from_integration(Some(other));
+                PeerRepo {
+                    project_id: other.project_id(),
+                    host: repo.host,
+                    host_url: repo.host_url,
+                    owner: repo.owner,
+                    name: repo.name,
+                }
+            })
+            .collect(),
+    )
+}
+
 /// [`enqueue_best_effort`] の、実行を `delay` だけ後ろへずらす版。
 async fn enqueue_best_effort_after(
     storage: &ReviewSummaryStorage,
@@ -636,35 +746,44 @@ impl Forge<'_> {
         }
     }
 
-    /// レビュワー本人のトークン。連携が無ければ `None`。期限が近ければ更新して保存し直す。
+    /// レビュワー本人のトークン。連携が無ければ `None`。残りの期限が `min_lifetime` に足りなければ、
+    /// 使う前に更新して保存し直す（更新の余裕を `min_lifetime` に広げる）。
     async fn reviewer_token(
         &self,
         state: &JobState,
         reviewer_id: Uuid,
+        min_lifetime: Duration,
     ) -> Result<Option<ReviewerToken>, anyhow::Error> {
+        let margin_secs = i64::try_from(min_lifetime.as_secs()).unwrap_or(i64::MAX);
         match self {
-            Self::Github { .. } => Ok(service::oauth::github_app::github_app_user_token(
-                &state.db,
-                &state.http_client,
-                &state.oauth_settings,
-                reviewer_id,
-            )
-            .await?
-            .map(|t| ReviewerToken {
-                access_token: t.access_token,
-                user_id: t.github_user_id,
-            })),
-            Self::Forgejo { integration, .. } => Ok(service::oauth::forgejo::forgejo_user_token(
-                &state.db,
-                &state.oauth_settings,
-                &integration.host_url,
-                reviewer_id,
-            )
-            .await?
-            .map(|t| ReviewerToken {
-                access_token: t.access_token,
-                user_id: t.forgejo_user_id,
-            })),
+            Self::Github { .. } => Ok(
+                service::oauth::github_app::github_app_user_token_with_margin(
+                    &state.db,
+                    &state.http_client,
+                    &state.oauth_settings,
+                    reviewer_id,
+                    margin_secs,
+                )
+                .await?
+                .map(|t| ReviewerToken {
+                    access_token: t.access_token,
+                    user_id: t.github_user_id,
+                }),
+            ),
+            Self::Forgejo { integration, .. } => {
+                Ok(service::oauth::forgejo::forgejo_user_token_with_margin(
+                    &state.db,
+                    &state.oauth_settings,
+                    &integration.host_url,
+                    reviewer_id,
+                    margin_secs,
+                )
+                .await?
+                .map(|t| ReviewerToken {
+                    access_token: t.access_token,
+                    user_id: t.forgejo_user_id,
+                }))
+            }
             Self::Gitlab { .. } => Ok(None),
         }
     }
@@ -1043,56 +1162,22 @@ async fn update_summary(
         return Ok(());
     }
 
+    // GitHub と Forgejo は、レビュワー本人の名義で承認と変更要求を出す。Bot の review の状態は
+    // PR ごとに一つなので、同じ PR を連携する他のプロジェクトのジョブと、PR ごとのロックで直列にする
+    let Some(integration) = integration else {
+        return Ok(());
+    };
     // merge_ready は現在の head とレビューした commit の一致まで見ている
-    if let (true, true, Some(commit_sha), Some(reviewer_id)) = (
+    let change = if let (true, true, Some(commit_sha), Some(reviewer_id)) = (
         snapshot.merge_ready(),
         pr_is_open,
         snapshot.latest_head_sha.as_deref(),
         snapshot.latest_reviewer_id,
     ) {
-        approve_as_reviewer(
-            job,
-            state,
-            &forge,
-            &ApproveRequest {
-                commit_sha,
-                reviewer_id,
-                only_after_revoke: false,
-                pr_author_id,
-            },
-        )
-        .await?;
-        // 前に取り消した他のレビュワーの承認も戻す。残すと、その人の変更要求が
-        // 保護ブランチでマージを止め続ける。取り消されていない人は承認しない
-        match service::reviews::reviewer_ids_at_head(
-            &state.db,
-            job.project_id,
-            repo,
-            job.pr_number,
+        Some(ReviewChange::Approve {
             commit_sha,
-        )
-        .await
-        {
-            Ok(ids) => {
-                for other in ids.into_iter().filter(|id| *id != reviewer_id) {
-                    approve_as_reviewer(
-                        job,
-                        state,
-                        &forge,
-                        &ApproveRequest {
-                            commit_sha,
-                            reviewer_id: other,
-                            only_after_revoke: true,
-                            pr_author_id,
-                        },
-                    )
-                    .await?;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "load reviewers failed; skipping approval restoration");
-            }
-        }
+            reviewer_id,
+        })
     } else if let (true, true, Some(true), Some(commit_sha)) = (
         pr_is_open,
         snapshot.blocking > 0,
@@ -1102,19 +1187,271 @@ async fn update_summary(
         // 未解決の指摘がある間は変更要求を出し、承認があれば取り消す。head が違うときは
         // 何もしない（push 後の古い承認は branch protection に任せる）。
         // 再レビュー待ちだけのときも出さない（本文は未解決の指摘を理由にしている）
-        request_changes_as_reviewers(
+        Some(ReviewChange::RequestChanges { commit_sha })
+    } else {
+        None
+    };
+    if let Some(change) = change {
+        change_reviews_in_section(
             job,
             state,
             &forge,
+            integration,
             repo,
             &snapshot,
-            commit_sha,
             pr_author_id,
+            change,
+            limits,
         )
         .await?;
     }
     Ok(())
 }
+
+/// 本人の名義で出す、Bot の review の状態の変更。
+#[derive(Debug, Clone, Copy)]
+enum ReviewChange<'a> {
+    /// マージ可になった PR を、最新のラウンドの人の名義で承認し、取り消されていた他の人の承認も戻す
+    Approve {
+        commit_sha: &'a str,
+        reviewer_id: Uuid,
+    },
+    /// 未解決の指摘がある PR に、変更要求を出し、承認を取り消す
+    RequestChanges { commit_sha: &'a str },
+}
+
+/// 区間の前に引いた、レビュワー一人分のトークンの結果。
+enum PrefetchedToken {
+    Ready(ReviewerToken),
+    /// そのホストと連携していない
+    NotLinked,
+    /// 引けなかったが、再試行しても変わらない失敗。承認も変更要求も出さない
+    Skipped,
+}
+
+/// 区間の前に引いたレビュワー本人のトークン。
+///
+/// トークンの更新は pool の接続を引いて forge を叩くので、ロックを握った区間の内では呼ばない
+/// （区間の内の DB は握った transaction だけを使う）。区間の内で読み直した人がここに無ければ、
+/// 区間の前後で人が増えたということで、区間を Err で終えて再試行に任せる（黙って飛ばさない）。
+struct ReviewerTokens(std::collections::HashMap<Uuid, PrefetchedToken>);
+
+impl ReviewerTokens {
+    /// `ids` の人のトークンを引く。残りの期限が `min_lifetime` に足りないトークンは、使う前に更新させる
+    /// （区間の間に切れて、途中の人から 401 になるのを避ける）。更新に失敗した時は、一時的な失敗なら Err
+    /// （ジョブの再試行）、そうでなければその人は承認しない。
+    async fn load(
+        job: &ReviewSummaryJob,
+        state: &JobState,
+        forge: &Forge<'_>,
+        ids: &[Uuid],
+        min_lifetime: Duration,
+    ) -> Result<Self, BoxDynError> {
+        let host = forge.host_name();
+        let mut tokens = std::collections::HashMap::new();
+        for &reviewer_id in ids {
+            if tokens.contains_key(&reviewer_id) {
+                continue;
+            }
+            let entry = match forge.reviewer_token(state, reviewer_id, min_lifetime).await {
+                Ok(Some(token)) => PrefetchedToken::Ready(token),
+                Ok(None) => {
+                    tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer has not linked the host; skipping");
+                    PrefetchedToken::NotLinked
+                }
+                Err(e) if must_retry(forge, &e) => {
+                    tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed temporarily");
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed");
+                    PrefetchedToken::Skipped
+                }
+            };
+            tokens.insert(reviewer_id, entry);
+        }
+        Ok(Self(tokens))
+    }
+
+    /// 使えるトークン。連携が無い人と、引けなかった人は `Ok(None)`。
+    /// 区間の前に引いていない人は Err（区間を終えて再試行に任せる）。
+    fn get(&self, reviewer_id: Uuid) -> Result<Option<&ReviewerToken>, BoxDynError> {
+        match self.0.get(&reviewer_id) {
+            Some(PrefetchedToken::Ready(token)) => Ok(Some(token)),
+            Some(PrefetchedToken::NotLinked | PrefetchedToken::Skipped) => Ok(None),
+            None => Err("the reviewer set changed while taking the lock; retrying".into()),
+        }
+    }
+}
+
+/// GitHub と Forgejo の Bot の review の状態（承認・変更要求・その取り消し）を変える区間。
+/// 同じ PR を連携する全てのプロジェクトのジョブで、PR ごとのロック
+/// （[`service::reviews::lock_review_state`]）を同じ鍵・同じ順で取って直列にする。
+///
+/// 順は、要約の更新のロック（Redis）→ 要約の transaction を閉じる → このロック。ロックを取った後に
+/// 他のプロジェクトの状態と自分の状態を読み直して決め、forge の読み → 撃つ → 確かめの全てを区間の内で行う。
+/// 区間全体は `limits.section_timeout` で包み、越えたら rollback でロックを外して Err（ジョブの再試行）に
+/// する。承認は本人の最新の状態を見て済んでいれば何もしないので、途中で切れて再試行しても続きから進む。
+///
+/// 区間の内の DB の読みは全て、ロックを持つ transaction で行う。トークンは区間の前に引く（[`ReviewerTokens`]）。
+#[allow(clippy::too_many_arguments)]
+async fn change_reviews_in_section(
+    job: &ReviewSummaryJob,
+    state: &JobState,
+    forge: &Forge<'_>,
+    integration: &Integration,
+    repo: &service::reviews::RepoRef,
+    snapshot: &service::reviews::SummarySnapshot,
+    pr_author_id: Option<i64>,
+    change: ReviewChange<'_>,
+    limits: &service::reviews::ReviewStateLimits,
+) -> Result<(), BoxDynError> {
+    let commit_sha = match change {
+        ReviewChange::Approve { commit_sha, .. } | ReviewChange::RequestChanges { commit_sha } => {
+            commit_sha
+        }
+    };
+
+    // 区間の前に、承認や変更要求を出しうる人のトークンを引く
+    let mut ids = match service::reviews::reviewer_ids_at_head(
+        &state.db,
+        job.project_id,
+        repo,
+        job.pr_number,
+        commit_sha,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, "load reviewers failed; skipping review state change");
+            return Ok(());
+        }
+    };
+    if let ReviewChange::Approve { reviewer_id, .. } = change {
+        ids.push(reviewer_id);
+    }
+    let tokens = ReviewerTokens::load(
+        job,
+        state,
+        forge,
+        &ids,
+        limits.section_timeout + TOKEN_SPARE,
+    )
+    .await?;
+
+    let key = service::reviews::pull_request_key(integration, job.pr_number);
+    let txn = service::reviews::lock_review_state(&state.db, &key, limits.lock_timeout).await?;
+    let section = async {
+        match change {
+            ReviewChange::Approve {
+                commit_sha,
+                reviewer_id,
+            } => {
+                // 同じリポジトリを連携した別のプロジェクトが、同じ head に未解決の High / Medium を持つ間は
+                // 承認しない（承認し直しも同じ）。承認は本人の名義で、そのプロジェクトが出した変更要求を
+                // 上書きしてしまう。ロックを取った後に読み直す。確かめられない時は承認せず、
+                // ジョブの再試行に任せる
+                if service::reviews::other_project_blocks_at_head(
+                    &txn,
+                    job.project_id,
+                    &key,
+                    commit_sha,
+                )
+                .await?
+                {
+                    tracing::info!(project_id = %job.project_id, pr = job.pr_number, "another project still has unresolved findings at this head; not approving");
+                    return Ok(());
+                }
+                approve_as_reviewer(
+                    job,
+                    state,
+                    forge,
+                    &ApproveRequest {
+                        commit_sha,
+                        reviewer_id,
+                        only_after_revoke: false,
+                        pr_author_id,
+                    },
+                    &tokens,
+                )
+                .await?;
+                // 前に取り消した他のレビュワーの承認も戻す。残すと、その人の変更要求が
+                // 保護ブランチでマージを止め続ける。取り消されていない人は承認しない
+                let others = service::reviews::reviewer_ids_at_head(
+                    &txn,
+                    job.project_id,
+                    repo,
+                    job.pr_number,
+                    commit_sha,
+                )
+                .await?;
+                for other in others.into_iter().filter(|id| *id != reviewer_id) {
+                    approve_as_reviewer(
+                        job,
+                        state,
+                        forge,
+                        &ApproveRequest {
+                            commit_sha,
+                            reviewer_id: other,
+                            only_after_revoke: true,
+                            pr_author_id,
+                        },
+                        &tokens,
+                    )
+                    .await?;
+                }
+                Ok(())
+            }
+            ReviewChange::RequestChanges { commit_sha } => {
+                // 付与の側も、ロックを取った後に自分の未解決を読み直す（片付いた後に付けない）
+                if !service::reviews::project_blocks_at_head(
+                    &txn,
+                    job.project_id,
+                    repo,
+                    job.pr_number,
+                    commit_sha,
+                )
+                .await?
+                {
+                    tracing::info!(project_id = %job.project_id, pr = job.pr_number, "the findings were resolved before the lock was taken; not requesting changes");
+                    return Ok(());
+                }
+                request_changes_as_reviewers(
+                    job,
+                    state,
+                    forge,
+                    &txn,
+                    repo,
+                    snapshot,
+                    commit_sha,
+                    pr_author_id,
+                    &tokens,
+                )
+                .await
+            }
+        }
+    };
+    match tokio::time::timeout(limits.section_timeout, section).await {
+        // forge の状態を変え、確かめの読み直しまで済ませてから外す
+        Ok(Ok(())) => {
+            txn.commit().await?;
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            let _ = txn.rollback().await;
+            Err(e)
+        }
+        Err(_) => {
+            let _ = txn.rollback().await;
+            tracing::warn!(project_id = %job.project_id, pr = job.pr_number, "changing the review state took too long; releasing the lock and retrying");
+            Err("review state section timed out".into())
+        }
+    }
+}
+
+/// トークンの残りの期限に、区間の上限へ足す余裕。
+const TOKEN_SPARE: Duration = Duration::from_secs(60);
 
 /// GitLab の Bot の review の状態を変える区間。同じ MR を連携する全てのプロジェクトのジョブで、付与と
 /// 解除を MR ごとのロック（[`service::reviews::lock_review_state`]）で直列にする。ロックを取った後に
@@ -1341,6 +1678,7 @@ async fn approve_as_reviewer(
     state: &JobState,
     forge: &Forge<'_>,
     request: &ApproveRequest<'_>,
+    tokens: &ReviewerTokens,
 ) -> Result<(), BoxDynError> {
     let ApproveRequest {
         commit_sha,
@@ -1349,20 +1687,9 @@ async fn approve_as_reviewer(
         pr_author_id,
     } = *request;
     let host = forge.host_name();
-    let token = match forge.reviewer_token(state, reviewer_id).await {
-        Ok(Some(token)) => token,
-        Ok(None) => {
-            tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer has not linked the host for approvals; skipping approval");
-            return Ok(());
-        }
-        Err(e) if must_retry(forge, &e) => {
-            tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed temporarily");
-            return Err(e.into());
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed");
-            return Ok(());
-        }
+    let Some(token) = tokens.get(reviewer_id)? else {
+        tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "no usable token for the reviewer; skipping approval");
+        return Ok(());
     };
 
     if is_pr_author(pr_author_id, token.user_id) {
@@ -1412,17 +1739,20 @@ async fn approve_as_reviewer(
 /// 承認したのが前のラウンドの人の場合があるので、最新ラウンドの作成者だけにしない。
 /// 判定は [`service::github::pr_comments::request_changes`]。失敗はベストエフォート
 /// （例外は [`must_retry`]）。
-async fn request_changes_as_reviewers(
+#[allow(clippy::too_many_arguments)]
+async fn request_changes_as_reviewers<C: ConnectionTrait>(
     job: &ReviewSummaryJob,
     state: &JobState,
     forge: &Forge<'_>,
+    db: &C,
     repo: &service::reviews::RepoRef,
     snapshot: &service::reviews::SummarySnapshot,
     commit_sha: &str,
     pr_author_id: Option<i64>,
+    tokens: &ReviewerTokens,
 ) -> Result<(), BoxDynError> {
     let reviewers = match service::reviews::reviewer_ids_at_head(
-        &state.db,
+        db,
         job.project_id,
         repo,
         job.pr_number,
@@ -1438,7 +1768,7 @@ async fn request_changes_as_reviewers(
     };
     let blocking_owners: std::collections::HashSet<Uuid> =
         match service::reviews::reviewer_ids_with_blocking_findings(
-            &state.db,
+            db,
             job.project_id,
             repo,
             job.pr_number,
@@ -1455,20 +1785,9 @@ async fn request_changes_as_reviewers(
     let host = forge.host_name();
 
     for reviewer_id in reviewers {
-        let token = match forge.reviewer_token(state, reviewer_id).await {
-            Ok(Some(token)) => token,
-            Ok(None) => {
-                tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "reviewer has not linked the host; skipping change request");
-                continue;
-            }
-            Err(e) if must_retry(forge, &e) => {
-                tracing::error!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed temporarily");
-                return Err(e.into());
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "load reviewer's token failed");
-                continue;
-            }
+        let Some(token) = tokens.get(reviewer_id)? else {
+            tracing::info!(project_id = %job.project_id, pr = job.pr_number, %reviewer_id, host, "no usable token for the reviewer; skipping change request");
+            continue;
         };
 
         if is_pr_author(pr_author_id, token.user_id) {

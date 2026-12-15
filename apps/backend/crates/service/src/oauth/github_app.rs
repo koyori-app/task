@@ -50,17 +50,29 @@ pub async fn github_app_user_ids(
         .collect()
 }
 
-/// `user_id` の GitHub App 連携からトークンを取り出す。連携が無ければ `Ok(None)`。
-///
-/// 期限が近ければリフレッシュトークンで更新し、回転した新しいトークンを保存し直す。
-/// 更新は連携の行をロックして直列にする——同じ利用者の更新が 2 本並ぶと、後の 1 本は
-/// 先に回転して無効になったリフレッシュトークンを使って失敗する。ロックを待った側は
-/// 更新済みの期限を読むので、更新し直さない。
+/// 期限が [`REFRESH_MARGIN_SECS`] より近ければ更新して返す。余裕を変えるなら
+/// [`github_app_user_token_with_margin`]。
 pub async fn github_app_user_token(
     db: &DatabaseConnection,
     http: &Client,
     settings: &OAuthSettings,
     user_id: Uuid,
+) -> Result<Option<GithubUserToken>, anyhow::Error> {
+    github_app_user_token_with_margin(db, http, settings, user_id, REFRESH_MARGIN_SECS).await
+}
+
+/// `user_id` の GitHub App 連携からトークンを取り出す。連携が無ければ `Ok(None)`。
+///
+/// 期限が `refresh_margin_secs` 秒より近ければリフレッシュトークンで更新し、回転した新しいトークンを保存し直す。
+/// 更新は連携の行をロックして直列にする——同じ利用者の更新が 2 本並ぶと、後の 1 本は
+/// 先に回転して無効になったリフレッシュトークンを使って失敗する。ロックを待った側は
+/// 更新済みの期限を読むので、更新し直さない。
+pub async fn github_app_user_token_with_margin(
+    db: &DatabaseConnection,
+    http: &Client,
+    settings: &OAuthSettings,
+    user_id: Uuid,
+    refresh_margin_secs: i64,
 ) -> Result<Option<GithubUserToken>, anyhow::Error> {
     let txn = db.begin().await?;
     let Some(connection) = oauth_connections::Entity::find()
@@ -76,7 +88,7 @@ pub async fn github_app_user_token(
     let github_user_id: i64 = connection.provider_user_id.parse()?;
     let key = settings.encryption_key.as_str();
     let expiring = connection.token_expires_at.is_some_and(|at| {
-        at.with_timezone(&Utc) - Utc::now() < chrono::Duration::seconds(REFRESH_MARGIN_SECS)
+        at.with_timezone(&Utc) - Utc::now() < chrono::Duration::seconds(refresh_margin_secs)
     });
 
     if !expiring {
