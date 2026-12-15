@@ -1,8 +1,9 @@
 use std::ops::Deref;
 
 use axum::{
-    extract::FromRequestParts,
+    extract::{FromRequestParts, Path},
     http::{header::AUTHORIZATION, request::Parts},
+    response::{IntoResponse, Response},
 };
 use axum_session_redispool::SessionRedisPool;
 use sea_orm::{
@@ -17,7 +18,8 @@ use std::collections::HashSet;
 use crate::auth_helpers::explicit_member_project_ids;
 use crate::middlewares::sentry_context;
 use crate::{AppState, error::AppError};
-use service::access::{TenantAccessSnapshot, tenant_access_snapshot};
+use common::ids::{ProjectId, TenantId};
+use service::access::{AccessSubject, authorize_tenant};
 use service::auth::{
     AuthError, DEVICE_TOKEN_PREFIX, authenticate_device_token, authenticate_personal_token,
     personal_token_tenant_ids,
@@ -231,6 +233,14 @@ impl AuthUser {
         .await
     }
 
+    pub(crate) fn access_subject(&self) -> AccessSubject {
+        AccessSubject {
+            user_id: self.user_id,
+            is_bot: self.is_bot,
+            totp_enabled: self.totp_enabled,
+        }
+    }
+
     /// PAT の束縛（`tenant_ids` / `allowed_project_ids`）だけを突き合わせる。所属判定はしない。
     /// セッションと Device Token は束縛を持たないので常に通る。
     pub fn ensure_token_binding(
@@ -309,17 +319,10 @@ pub(crate) async fn has_tenant_access(
     tenant_access(state, user_id, is_bot, totp_enabled, tenant_id, project_id).await
 }
 
-/// セッションと PAT の双方が通る唯一の所属判定。所属と 2FA は
-/// `tenant_access_snapshot` の 1 往復で取り、判定の順序はここで保つ。
-///
-/// project にだけ参加しテナントに参加しない客分（project-only guest）は、
-/// 名指しされたプロジェクトの中だけ通る。名指しの無いテナント全体の口は従来どおり 403
-/// （docs/dev/design/tenant-project-authz.md の「継承と明示」）。
+/// 所属と 2FA の判定は `service::access::authorize_tenant` の 1 箇所にある。
+/// ここは通ったときに Sentry へテナントを載せるだけ。
 /// 一覧系 2 口（プロジェクト一覧・My Tasks）の客分への絞り込み開放は
 /// `ensure_tenant_access_or_guest_scope` が別途担う。
-///
-/// 所属があっても、テナントが 2FA を強制していて利用者が 2FA を満たさなければ 403
-/// （`2fa-setup-required`）。強制前に得たセッション・PAT・Device Token もここで止める。
 async fn tenant_access(
     state: &AppState,
     user_id: Uuid,
@@ -328,14 +331,12 @@ async fn tenant_access(
     tenant_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<(), AppError> {
-    let snapshot = tenant_access_snapshot(&state.db, user_id, tenant_id, project_id, totp_enabled)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    // 2FA は所属が決まった後に見る（無関係な利用者へテナントの強制設定を漏らさない）
-    check_tenant_membership(&snapshot, user_id, project_id)?;
-    if snapshot.require_2fa && !is_bot && !snapshot.satisfies_2fa {
-        return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
-    }
+    let subject = AccessSubject {
+        user_id,
+        is_bot,
+        totp_enabled,
+    };
+    authorize_tenant(&state.db, subject, tenant_id, project_id).await?;
     sentry_context::set_tenant(tenant_id);
     Ok(())
 }
@@ -361,62 +362,59 @@ async fn ensure_tenant_2fa(
     Ok(())
 }
 
-/// 所属判定（オーナー・テナントメンバー・客分）。順序と 403 / 404 の境界は従来と同じ。
-fn check_tenant_membership(
-    snapshot: &TenantAccessSnapshot,
-    user_id: Uuid,
-    project_id: Option<Uuid>,
-) -> Result<(), AppError> {
-    // 指定プロジェクトが要求のテナントに無ければ 404
-    let project_in_tenant = || {
-        snapshot
-            .project
-            .as_ref()
-            .filter(|project| project.in_tenant)
-            .ok_or(AppError::NotFound)
-    };
-    if snapshot.is_owner {
-        if project_id.is_some() {
-            project_in_tenant()?;
-        }
-        return Ok(());
-    }
+/// プロジェクト配下の口の入口。認証 → パス → PAT の束縛 → 所属と 2FA の順に通し、
+/// 通ったときだけ検査済みの `service::access::ProjectAccess` を持って返る。
+/// 認証は 1 要求に 1 回なので、これを取るハンドラーは `AuthUser` を別に取らず `auth` を使う。
+/// 認可は本文の解釈と scope の検査より先になる。
+pub struct ProjectAccess {
+    pub auth: AuthUser,
+    access: service::access::ProjectAccess,
+}
 
-    // テナントに入れるのはメンバーだけ。プロジェクト単位の絞り込みはその内側で行う。
-    // この 403 だけ理由を名指しする: メンバー行が無い状態は、データ側の
-    // 不整合 (tenant_members の欠落) でも起きるため、一般の 403
-    // (プロジェクト非公開・スコープ不足) と見分けられないと「PAT が全 API で 403」の
-    // 原因へ利用者が辿り着けない。権限は一切広げない — status は 403 のまま、body の
-    // message だけを tenant-membership-missing にする
-    if !snapshot.is_tenant_member {
-        // project-only の客分: テナントに行が無くても、名指しされたプロジェクトの
-        // `project_members` に明示指定があればそのプロジェクトの中だけ通す。
-        // 「メンバー未指定＝テナント全体に開放」の規則はテナントメンバー限りなので
-        // 公開規則ではなく明示指定だけを見る。個人プロジェクト（Inbox）の自動生成行は
-        // 客分の口にならない（`is_shared_project_explicit_member` の doc）。
-        // 存在探りを許さないため、明示指定の確認をプロジェクト実在確認より先に行う
-        // （無関係な利用者への応答は従来どおり 403 のまま変わらない）
-        if project_id.is_some()
-            && snapshot
-                .project
-                .as_ref()
-                .is_some_and(|project| project.is_shared_explicit_member())
-        {
-            project_in_tenant()?;
-            return Ok(());
-        }
-        return Err(AppError::ForbiddenDetail(
-            "tenant-membership-missing".into(),
-        ));
-    }
+impl Deref for ProjectAccess {
+    type Target = service::access::ProjectAccess;
 
-    if project_id.is_none() {
-        return Ok(());
+    fn deref(&self) -> &Self::Target {
+        &self.access
     }
-    if project_in_tenant()?.tenant_member_can_enter(user_id) {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden)
+}
+
+/// 構造体の `Path` は取らないパラメーターを読み飛ばすので、3 つ目以降がある口でも使える
+#[derive(serde::Deserialize)]
+struct ProjectPath {
+    tenant_id: TenantId,
+    project_id: ProjectId,
+}
+
+impl FromRequestParts<AppState> for ProjectAccess {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = AuthUser::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Path(ProjectPath {
+            tenant_id,
+            project_id,
+        }) = Path::<ProjectPath>::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        // 束縛の外なら DB を読まずに 403
+        auth.ensure_token_binding(tenant_id.into(), Some(project_id.into()))
+            .map_err(IntoResponse::into_response)?;
+        let access = service::access::ProjectAccess::authorize(
+            &state.db,
+            auth.access_subject(),
+            tenant_id,
+            project_id,
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
+        sentry_context::set_tenant(tenant_id.into());
+        Ok(Self { auth, access })
     }
 }
 
@@ -521,12 +519,13 @@ async fn personal_token_user(
         return Err(AuthError::Forbidden);
     }
     let is_bot = user.is_bot();
-    let allowed_project_ids = match record.allowed_project_ids.as_ref() {
-        None => None,
-        Some(v) => entity::personal_tokens::parse_allowed_project_ids(v).map_err(|e| {
-            AuthError::Internal(anyhow::anyhow!("allowed_project_ids parse error: {e}"))
-        })?,
+    // 制限の有無は列で決める。行が 0 件（束縛先のプロジェクトが全部消えた）でも制限なしにしない
+    let bound = if record.project_restricted {
+        service::auth::personal_token_project_ids(&state.db, record.id).await?
+    } else {
+        Vec::new()
     };
+    let allowed_project_ids = record.allowed_project_ids(bound);
     // すべての拒否を通った認証成功だけを使用として記録する（認可の 403 は使用に含む）
     service::auth::record_personal_token_use(&state.db, &record).await?;
     Ok(AuthUser {

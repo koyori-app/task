@@ -15,8 +15,8 @@ use sea_orm::{
 fn model_to_response(model: system_settings::Model) -> SystemSettingsResponse {
     SystemSettingsResponse {
         user_registration_enabled: model.user_registration_enabled,
-        drive_default_quota_mb: model.drive_default_quota_mb,
-        drive_system_max_quota_mb: model.drive_system_max_quota_mb,
+        drive_default_quota_bytes: model.drive_default_quota_bytes,
+        drive_system_max_quota_bytes: model.drive_system_max_quota_bytes,
     }
 }
 
@@ -30,11 +30,11 @@ async fn load_singleton(
         .ok_or(AppError::NotFound)
 }
 
-fn validate_quota_pair(default_mb: i64, system_max_mb: i64) -> Result<(), AppError> {
-    if default_mb < 0 || system_max_mb < 0 {
+fn validate_quota_pair(default_bytes: i64, system_max_bytes: i64) -> Result<(), AppError> {
+    if default_bytes < 0 || system_max_bytes < 0 {
         return Err(AppError::BadRequest);
     }
-    if system_max_mb > 0 && default_mb > system_max_mb {
+    if system_max_bytes > 0 && default_bytes > system_max_bytes {
         return Err(AppError::BadRequest);
     }
     Ok(())
@@ -82,8 +82,8 @@ pub async fn update_system_settings(
     let mut active = before.clone().into_active_model();
     let mut changed_fields: Vec<&str> = Vec::new();
 
-    let mut next_default = before.drive_default_quota_mb;
-    let mut next_system_max = before.drive_system_max_quota_mb;
+    let mut next_default = before.drive_default_quota_bytes;
+    let mut next_system_max = before.drive_system_max_quota_bytes;
 
     if let Some(v) = payload.user_registration_enabled {
         if v != before.user_registration_enabled {
@@ -91,19 +91,19 @@ pub async fn update_system_settings(
         }
         active.user_registration_enabled = Set(v);
     }
-    if let Some(v) = payload.drive_default_quota_mb {
-        if v != before.drive_default_quota_mb {
-            changed_fields.push("drive_default_quota_mb");
+    if let Some(v) = payload.drive_default_quota_bytes {
+        if v != before.drive_default_quota_bytes {
+            changed_fields.push("drive_default_quota_bytes");
         }
         next_default = v;
-        active.drive_default_quota_mb = Set(v);
+        active.drive_default_quota_bytes = Set(v);
     }
-    if let Some(v) = payload.drive_system_max_quota_mb {
-        if v != before.drive_system_max_quota_mb {
-            changed_fields.push("drive_system_max_quota_mb");
+    if let Some(v) = payload.drive_system_max_quota_bytes {
+        if v != before.drive_system_max_quota_bytes {
+            changed_fields.push("drive_system_max_quota_bytes");
         }
         next_system_max = v;
-        active.drive_system_max_quota_mb = Set(v);
+        active.drive_system_max_quota_bytes = Set(v);
     }
 
     if changed_fields.is_empty() {
@@ -119,13 +119,13 @@ pub async fn update_system_settings(
         "changed_fields": changed_fields,
         "before": {
             "user_registration_enabled": before.user_registration_enabled,
-            "drive_default_quota_mb": before.drive_default_quota_mb,
-            "drive_system_max_quota_mb": before.drive_system_max_quota_mb,
+            "drive_default_quota_bytes": before.drive_default_quota_bytes,
+            "drive_system_max_quota_bytes": before.drive_system_max_quota_bytes,
         },
         "after": {
             "user_registration_enabled": updated.user_registration_enabled,
-            "drive_default_quota_mb": updated.drive_default_quota_mb,
-            "drive_system_max_quota_mb": updated.drive_system_max_quota_mb,
+            "drive_default_quota_bytes": updated.drive_default_quota_bytes,
+            "drive_system_max_quota_bytes": updated.drive_system_max_quota_bytes,
         },
     });
 

@@ -1,6 +1,6 @@
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::AuthUser;
+use crate::extractors::ProjectAccess;
 use crate::openapi::CrudErrors;
 use axum::{
     Json,
@@ -47,13 +47,11 @@ async fn list_ordered<C: sea_orm::ConnectionTrait>(
 )]
 pub async fn list_task_types(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
 ) -> Result<Json<Vec<TaskTypeResponse>>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
-    let list = list_ordered(&state.db, project_id).await?;
+    access.auth.require_scope(entity::scopes::Scope::ReadTask)?;
+    let project_id = access.project_id();
+    let list = list_ordered(&state.db, project_id.into()).await?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
@@ -76,16 +74,16 @@ pub async fn list_task_types(
 )]
 pub async fn create_task_type(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
     Valid(Json(payload)): Valid<Json<CreateTaskTypeRequest>>,
 ) -> Result<(StatusCode, Json<TaskTypeResponse>), AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     // 定義の書き込みはプロジェクト単位で直列にする（service::task_types の方針）。最初の文で取る
     let txn = state.db.begin().await?;
-    lock_definitions(&txn, project_id).await?;
+    lock_definitions(&txn, project_id.into()).await?;
     let max = project_task_types::Entity::find()
         .filter(project_task_types::Column::ProjectId.eq(project_id))
         .order_by_desc(project_task_types::Column::Position)
@@ -94,7 +92,7 @@ pub async fn create_task_type(
         .map(|t| t.position);
     let created = project_task_types::ActiveModel {
         id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
+        project_id: Set(project_id.into()),
         name: Set(payload.name),
         color: Set(payload.color),
         position: Set(next_position(max)?),
@@ -125,16 +123,17 @@ pub async fn create_task_type(
 )]
 pub async fn update_task_type(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, id)): Path<(Uuid, Uuid, Uuid)>,
     Valid(Json(payload)): Valid<Json<UpdateTaskTypeRequest>>,
 ) -> Result<Json<TaskTypeResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     let txn = state.db.begin().await?;
-    lock_definitions(&txn, project_id).await?;
-    let task_type = find_in_project(&txn, project_id, id).await?;
+    lock_definitions(&txn, project_id.into()).await?;
+    let task_type = find_in_project(&txn, project_id.into(), id).await?;
     let mut active: project_task_types::ActiveModel = task_type.into();
     if let Some(v) = payload.name {
         active.name = Set(v);
@@ -166,20 +165,20 @@ pub async fn update_task_type(
 )]
 pub async fn reorder_task_types(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
     Json(payload): Json<ReorderTaskTypesRequest>,
 ) -> Result<Json<Vec<TaskTypeResponse>>, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
 
     let txn = state.db.begin().await?;
-    lock_definitions(&txn, project_id).await?;
-    let existing = list_ordered(&txn, project_id).await?;
+    lock_definitions(&txn, project_id.into()).await?;
+    let existing = list_ordered(&txn, project_id.into()).await?;
     validate_reorder(&payload.ids, existing.iter().map(|t| t.id))?;
-    reassign_positions(&txn, project_id, &payload.ids).await?;
-    let list = list_ordered(&txn, project_id).await?;
+    reassign_positions(&txn, project_id.into(), &payload.ids).await?;
+    let list = list_ordered(&txn, project_id.into()).await?;
     txn.commit().await?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
@@ -203,15 +202,16 @@ pub async fn reorder_task_types(
 )]
 pub async fn delete_task_type(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     // 1 文の DELETE。付いていたタスクは FK の ON DELETE SET NULL で、同じ文の中で未設定に戻る
     let txn = state.db.begin().await?;
-    lock_definitions(&txn, project_id).await?;
+    lock_definitions(&txn, project_id.into()).await?;
     let result = project_task_types::Entity::delete_many()
         .filter(project_task_types::Column::Id.eq(id))
         .filter(project_task_types::Column::ProjectId.eq(project_id))

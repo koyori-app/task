@@ -128,17 +128,16 @@ impl PersonalTokenTenants {
 }
 
 impl PersonalTokenResponse {
-    /// `tenant_ids` は `personal_token_tenants` から引いた束縛（昇順）。
+    /// `tenant_ids` と `project_ids` は `personal_token_tenants` / `personal_token_projects` から
+    /// 引いた束縛（昇順）。制限の有無は `project_restricted` が決める。
     pub fn from_parts(
         model: personal_tokens::Model,
         tenant_ids: Vec<Uuid>,
-    ) -> Result<Self, serde_json::Error> {
-        let project_ids = match model.allowed_project_ids.as_ref() {
-            None => None,
-            Some(v) => personal_tokens::parse_allowed_project_ids(v)?,
-        };
+        project_ids: Vec<Uuid>,
+    ) -> Self {
+        let project_ids = model.allowed_project_ids(project_ids);
 
-        Ok(Self {
+        Self {
             id: model.id,
             name: model.name,
             token_last_four: model.token_last_four,
@@ -149,7 +148,7 @@ impl PersonalTokenResponse {
             revoked: model.revoked,
             user_id: model.user_id,
             scopes: model.scopes,
-        })
+        }
     }
 }
 
@@ -181,9 +180,10 @@ impl CreatePersonalTokenResponse {
         token: String,
         model: personal_tokens::Model,
         tenant_ids: Vec<Uuid>,
-    ) -> Result<Self, serde_json::Error> {
-        let metadata = PersonalTokenResponse::from_parts(model, tenant_ids)?;
-        Ok(Self {
+        project_ids: Vec<Uuid>,
+    ) -> Self {
+        let metadata = PersonalTokenResponse::from_parts(model, tenant_ids, project_ids);
+        Self {
             token,
             id: metadata.id,
             name: metadata.name,
@@ -195,7 +195,7 @@ impl CreatePersonalTokenResponse {
             revoked: metadata.revoked,
             user_id: metadata.user_id,
             scopes: metadata.scopes,
-        })
+        }
     }
 }
 

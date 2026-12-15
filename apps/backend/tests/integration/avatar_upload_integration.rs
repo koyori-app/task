@@ -2,6 +2,7 @@
 // - アップロードで `avatar_url` と `avatar_storage_key` が入ること、認証なしの配信（`Content-Type` / `Cache-Control`）
 // - 2 MiB ちょうどは通り超えると 413、画像でない・空のバイト列の 400
 // - 再アップロード・`clear_avatar_url`・外部 URL への変更・管理者の利用者削除で旧画像が 404 になること（アバター以外の更新では残る対照込み）
+// - アップロードと同時の `PATCH /v1/auth/me` が書き終わりを待って 500 にならないこと、同時の 2 アップロードで残る画像が最後の 1 枚だけのこと
 // - Bearer 拒否、不正なキー形式・存在しないキーの 404
 //
 //! アバター画像のアップロード（POST /v1/auth/me/avatar）と配信（GET /v1/avatars/{key}）。
@@ -276,4 +277,104 @@ async fn malformed_key_is_not_found() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn profile_update_waits_for_a_concurrent_avatar_write() {
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, QuerySelect, Set, TransactionTrait};
+
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+
+    // アップロードが利用者の行をロックして書いている最中を作る
+    let holder = app.state.db.begin().await.expect("begin");
+    let row = users::Entity::find_by_id(user.id)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .expect("lock")
+        .expect("user row");
+    let pid = holder
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("pid")
+        .expect("pid row")
+        .try_get::<i32>("", "pid")
+        .expect("pid value");
+    let key = service::avatar::new_avatar_key("png");
+
+    let commit_upload = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let blocked = app.state.db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked",
+                    [pid.into()],
+                )).await.unwrap().unwrap().try_get::<bool>("", "blocked").unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("PATCH waits for the user row");
+        let mut active: users::ActiveModel = row.into();
+        active.avatar_url = Set(Some(service::avatar::avatar_url(app.base_url(), &key)));
+        active.avatar_storage_key = Set(Some(key.clone()));
+        active.update(&holder).await.expect("upload write");
+        holder.commit().await.expect("commit");
+    };
+    let (res, ()) = tokio::join!(
+        app.patch_json_with_session(
+            "/v1/auth/me",
+            serde_json::json!({ "avatar_url": "https://example.com/a.png" }),
+        ),
+        commit_upload,
+    );
+
+    assert_eq!(res.status(), StatusCode::OK);
+    let row = users::Entity::find_by_id(user.id)
+        .one(&app.state.db)
+        .await
+        .expect("find user")
+        .expect("user row");
+    assert_eq!(row.avatar_url.as_deref(), Some("https://example.com/a.png"));
+    assert_eq!(row.avatar_storage_key, None);
+
+    app.cleanup_user(user.id).await;
+}
+
+#[tokio::test]
+async fn concurrent_avatar_uploads_keep_only_the_final_object() {
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+
+    let (a, b) = tokio::join!(upload(&app, png_of_size(32)), upload(&app, png_of_size(64)));
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(b.status(), StatusCode::OK);
+    let a: serde_json::Value = a.json().await.expect("body a");
+    let b: serde_json::Value = b.json().await.expect("body b");
+    let key_of = |body: &serde_json::Value| {
+        let url = body["avatar_url"].as_str().expect("avatar_url");
+        url.rsplit('/').next().expect("key").to_string()
+    };
+    let (a, b) = (key_of(&a), key_of(&b));
+    assert_ne!(a, b);
+
+    let current = stored_key(&app, &user).await.expect("avatar_storage_key");
+    assert!(current == a || current == b);
+    for key in [a, b] {
+        let expected = if key == current {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(get_public(&app, &key).await.status(), expected, "{key}");
+    }
+
+    app.cleanup_user(user.id).await;
 }

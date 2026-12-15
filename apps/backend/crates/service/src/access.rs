@@ -12,6 +12,7 @@ use sea_orm::{
 
 use crate::drive::is_tenant_owner;
 use common::error::AppError;
+use common::ids::{ProjectId, TenantId};
 use entity::tenant_members::TenantRole;
 use entity::{project_members, projects, tenant_members, tenants, users};
 use sea_orm::sea_query::Expr;
@@ -326,6 +327,155 @@ pub async fn tenant_access_snapshot<C: ConnectionTrait>(
         project,
         satisfies_2fa: row.try_get("", "satisfies_2fa")?,
     }))
+}
+
+/// 認可を受ける主体。認証時に読んだ利用者行の値をそのまま渡す。
+#[derive(Clone, Copy, Debug)]
+pub struct AccessSubject {
+    pub user_id: Uuid,
+    pub is_bot: bool,
+    pub totp_enabled: bool,
+}
+
+/// セッションと PAT の双方が通る唯一の所属判定。所属と 2FA は
+/// [`tenant_access_snapshot`] の 1 往復で取り、判定の順序はここで保つ。
+/// PAT の束縛は認証情報を持つ呼び出し側（handler）が先に見る。
+///
+/// project にだけ参加しテナントに参加しない客分（project-only guest）は、
+/// 名指しされたプロジェクトの中だけ通る。名指しの無いテナント全体の口は 403
+/// （docs/dev/design/tenant-project-authz.md の「継承と明示」）。
+///
+/// 所属があっても、テナントが 2FA を強制していて利用者が 2FA を満たさなければ 403
+/// （`2fa-setup-required`）。強制前に得たセッション・PAT・Device Token もここで止める。
+/// BOT は強制の対象から外す（TOTP もパスキーも持てない）。
+pub async fn authorize_tenant<C: ConnectionTrait>(
+    db: &C,
+    subject: AccessSubject,
+    tenant_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<TenantAccessSnapshot, AppError> {
+    let snapshot = tenant_access_snapshot(
+        db,
+        subject.user_id,
+        tenant_id,
+        project_id,
+        subject.totp_enabled,
+    )
+    .await?
+    .ok_or(AppError::NotFound)?;
+    // 2FA は所属が決まった後に見る（無関係な利用者へテナントの強制設定を漏らさない）
+    check_tenant_membership(&snapshot, subject.user_id, project_id)?;
+    if snapshot.require_2fa && !subject.is_bot && !snapshot.satisfies_2fa {
+        return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
+    }
+    Ok(snapshot)
+}
+
+/// 所属判定（オーナー・テナントメンバー・客分）。順序と 403 / 404 の境界は従来と同じ。
+fn check_tenant_membership(
+    snapshot: &TenantAccessSnapshot,
+    user_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    // 指定プロジェクトが要求のテナントに無ければ 404
+    let project_in_tenant = || {
+        snapshot
+            .project
+            .as_ref()
+            .filter(|project| project.in_tenant)
+            .ok_or(AppError::NotFound)
+    };
+    if snapshot.is_owner {
+        if project_id.is_some() {
+            project_in_tenant()?;
+        }
+        return Ok(());
+    }
+
+    // テナントに入れるのはメンバーだけ。プロジェクト単位の絞り込みはその内側で行う。
+    // この 403 だけ理由を名指しする: メンバー行が無い状態は、データ側の
+    // 不整合 (tenant_members の欠落) でも起きるため、一般の 403
+    // (プロジェクト非公開・スコープ不足) と見分けられないと「PAT が全 API で 403」の
+    // 原因へ利用者が辿り着けない。権限は一切広げない — status は 403 のまま、body の
+    // message だけを tenant-membership-missing にする
+    if !snapshot.is_tenant_member {
+        // project-only の客分: テナントに行が無くても、名指しされたプロジェクトの
+        // `project_members` に明示指定があればそのプロジェクトの中だけ通す。
+        // 「メンバー未指定＝テナント全体に開放」の規則はテナントメンバー限りなので
+        // 公開規則ではなく明示指定だけを見る。個人プロジェクト（Inbox）の自動生成行は
+        // 客分の口にならない（`is_shared_project_explicit_member` の doc）。
+        // 存在探りを許さないため、明示指定の確認をプロジェクト実在確認より先に行う
+        // （無関係な利用者への応答は従来どおり 403 のまま変わらない）
+        if project_id.is_some()
+            && snapshot
+                .project
+                .as_ref()
+                .is_some_and(|project| project.is_shared_explicit_member())
+        {
+            project_in_tenant()?;
+            return Ok(());
+        }
+        return Err(AppError::ForbiddenDetail(
+            "tenant-membership-missing".into(),
+        ));
+    }
+
+    if project_id.is_none() {
+        return Ok(());
+    }
+    if project_in_tenant()?.tenant_member_can_enter(user_id) {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden)
+    }
+}
+
+/// 「この要求の頭で、この利用者がこのテナントのこのプロジェクトに入れた」ことの証明。
+///
+/// 作れるのは [`ProjectAccess::authorize`] が `Ok` を返したときだけ（フィールドは非公開で、
+/// ほかの作り方は足さない）。PAT の束縛は呼び出し側（handler の extractor）が先に見る。
+/// 証明するのは判定した時点の所属で、後の時点の権限は保証しない。ロックの中で
+/// 見直す必要のある処理は自分で見直す。
+#[derive(Debug, Clone)]
+pub struct ProjectAccess {
+    tenant_id: TenantId,
+    project_id: ProjectId,
+    user_id: Uuid,
+    is_tenant_owner: bool,
+}
+
+impl ProjectAccess {
+    pub async fn authorize<C: ConnectionTrait>(
+        db: &C,
+        subject: AccessSubject,
+        tenant_id: TenantId,
+        project_id: ProjectId,
+    ) -> Result<Self, AppError> {
+        let snapshot =
+            authorize_tenant(db, subject, tenant_id.into(), Some(project_id.into())).await?;
+        Ok(Self {
+            tenant_id,
+            project_id,
+            user_id: subject.user_id,
+            is_tenant_owner: snapshot.is_owner,
+        })
+    }
+
+    pub fn tenant_id(&self) -> TenantId {
+        self.tenant_id
+    }
+
+    pub fn project_id(&self) -> ProjectId {
+        self.project_id
+    }
+
+    pub fn user_id(&self) -> Uuid {
+        self.user_id
+    }
+
+    pub fn is_tenant_owner(&self) -> bool {
+        self.is_tenant_owner
+    }
 }
 
 /// 単一プロジェクトの所属と 2FA の判定を、横断一覧に必要な集合へ適用する。
@@ -658,8 +808,75 @@ pub async fn require_project_access<C: ConnectionTrait>(
 
 #[cfg(test)]
 mod tests {
-    use super::can_enter;
+    use super::{
+        AppError, ProjectAccessFacts, TenantAccessSnapshot, can_enter, check_tenant_membership,
+    };
     use uuid::Uuid;
+
+    fn snapshot(
+        is_owner: bool,
+        is_tenant_member: bool,
+        project: Option<ProjectAccessFacts>,
+    ) -> TenantAccessSnapshot {
+        TenantAccessSnapshot {
+            is_owner,
+            require_2fa: false,
+            is_tenant_member,
+            project,
+            satisfies_2fa: false,
+        }
+    }
+
+    fn project(
+        in_tenant: bool,
+        personal_owner_id: Option<Uuid>,
+        inherit_tenant_members: bool,
+        listed: bool,
+    ) -> Option<ProjectAccessFacts> {
+        Some(ProjectAccessFacts {
+            in_tenant,
+            personal_owner_id,
+            inherit_tenant_members,
+            listed,
+        })
+    }
+
+    #[test]
+    fn membership_keeps_the_403_and_404_boundaries() {
+        let me = Uuid::from_u128(1);
+        let pid = Some(Uuid::from_u128(9));
+        let check = |s: TenantAccessSnapshot| check_tenant_membership(&s, me, pid);
+
+        // オーナーでも、別テナントのプロジェクトは 404
+        assert!(matches!(
+            check(snapshot(true, true, project(false, None, true, false))),
+            Err(AppError::NotFound)
+        ));
+        assert!(check(snapshot(true, true, project(true, None, false, false))).is_ok());
+
+        // テナントに行が無い: 共有プロジェクトの明示のメンバーだけ通る
+        assert!(check(snapshot(false, false, project(true, None, false, true))).is_ok());
+        // 個人プロジェクトの行は客分の口にならない
+        assert!(matches!(
+            check(snapshot(false, false, project(true, Some(me), false, true))),
+            Err(AppError::ForbiddenDetail(d)) if d == "tenant-membership-missing"
+        ));
+        // 無関係な利用者には、プロジェクトの有無より先に 403
+        assert!(matches!(
+            check(snapshot(false, false, None)),
+            Err(AppError::ForbiddenDetail(d)) if d == "tenant-membership-missing"
+        ));
+
+        // テナントのメンバー: 継承なし・未指定は 403、継承ありは通る
+        assert!(matches!(
+            check(snapshot(false, true, project(true, None, false, false))),
+            Err(AppError::Forbidden)
+        ));
+        assert!(check(snapshot(false, true, project(true, None, true, false))).is_ok());
+        // プロジェクトの名指しが無ければ、メンバーは通り、行の無い人は 403
+        assert!(check_tenant_membership(&snapshot(false, true, None), me, None).is_ok());
+        assert!(check_tenant_membership(&snapshot(false, false, None), me, None).is_err());
+    }
 
     #[test]
     fn can_enter_follows_the_owner_then_inheritance() {

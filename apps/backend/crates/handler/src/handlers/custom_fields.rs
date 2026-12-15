@@ -1,6 +1,6 @@
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::AuthUser;
+use crate::extractors::ProjectAccess;
 use crate::openapi::CrudErrors;
 use axum::{
     Json,
@@ -44,12 +44,10 @@ async fn next_position(state: &AppState, project_id: Uuid) -> Result<i16, AppErr
 )]
 pub async fn list_custom_fields(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
 ) -> Result<Json<CustomFieldListResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access.auth.require_scope(entity::scopes::Scope::ReadTask)?;
+    let project_id = access.project_id();
     let fields = project_custom_fields::Entity::find()
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))
         .order_by_asc(project_custom_fields::Column::Position)
@@ -79,13 +77,13 @@ pub async fn list_custom_fields(
 )]
 pub async fn create_custom_field(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
     Valid(Json(payload)): Valid<Json<CreateCustomFieldRequest>>,
 ) -> Result<(StatusCode, Json<ProjectCustomFieldResponse>), AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     if payload.field_type == project_custom_fields::CustomFieldType::Select {
         validate_select_options(&payload.options)?;
     } else if payload.options.is_some() {
@@ -93,10 +91,10 @@ pub async fn create_custom_field(
     }
     let position = payload
         .position
-        .unwrap_or(next_position(&state, project_id).await?);
+        .unwrap_or(next_position(&state, project_id.into()).await?);
     let field = project_custom_fields::ActiveModel {
         id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
+        project_id: Set(project_id.into()),
         name: Set(payload.name),
         field_type: Set(payload.field_type),
         options: Set(payload.options),
@@ -128,13 +126,14 @@ pub async fn create_custom_field(
 )]
 pub async fn update_custom_field(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, field_id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, field_id)): Path<(Uuid, Uuid, Uuid)>,
     Valid(Json(payload)): Valid<Json<UpdateCustomFieldRequest>>,
 ) -> Result<Json<ProjectCustomFieldResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     let field = project_custom_fields::Entity::find_by_id(field_id)
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))
         .one(&state.db)
@@ -181,12 +180,13 @@ pub async fn update_custom_field(
 )]
 pub async fn delete_custom_field(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, field_id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, field_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     let result = project_custom_fields::Entity::delete_many()
         .filter(project_custom_fields::Column::Id.eq(field_id))
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))

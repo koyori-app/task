@@ -1,6 +1,6 @@
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::AuthUser;
+use crate::extractors::ProjectAccess;
 use crate::openapi::CrudErrors;
 use axum::{
     Json,
@@ -33,12 +33,10 @@ use validator::Validate;
 )]
 pub async fn list_labels(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
 ) -> Result<Json<Vec<LabelResponse>>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access.auth.require_scope(entity::scopes::Scope::ReadTask)?;
+    let project_id = access.project_id();
     let list = labels::Entity::find()
         .filter(labels::Column::ProjectId.eq(project_id))
         .all(&state.db)
@@ -64,20 +62,20 @@ pub async fn list_labels(
 )]
 pub async fn create_label(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
     Valid(Json(payload)): Valid<Json<CreateLabelRequest>>,
 ) -> Result<(StatusCode, Json<LabelResponse>), AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     let label = labels::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(payload.name),
         description: Set(payload.description),
         color: Set(payload.color),
         icon_url: Set(payload.icon_url),
-        project_id: Set(Some(project_id)),
+        project_id: Set(Some(project_id.into())),
         icon_emoji: Set(payload.icon_emoji),
     }
     .insert(&state.db)
@@ -104,13 +102,14 @@ pub async fn create_label(
 )]
 pub async fn update_label(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, id)): Path<(Uuid, Uuid, Uuid)>,
     Valid(Json(payload)): Valid<Json<UpdateLabelRequest>>,
 ) -> Result<Json<LabelResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     let label = labels::Entity::find_by_id(id)
         .filter(labels::Column::ProjectId.eq(project_id))
         .one(&state.db)
@@ -157,12 +156,13 @@ pub async fn update_label(
 )]
 pub async fn delete_label(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
+    access: ProjectAccess,
+    Path((_, _, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
     let result = labels::Entity::delete_many()
         .filter(labels::Column::Id.eq(id))
         .filter(labels::Column::ProjectId.eq(project_id))
@@ -191,12 +191,10 @@ pub async fn delete_label(
 )]
 pub async fn export_labels(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
 ) -> Result<Json<LabelExport>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access.auth.require_scope(entity::scopes::Scope::ReadTask)?;
+    let project_id = access.project_id();
     let list = labels::Entity::find()
         .filter(labels::Column::ProjectId.eq(project_id))
         .all(&state.db)
@@ -234,13 +232,13 @@ pub async fn export_labels(
 )]
 pub async fn import_labels(
     State(state): State<AppState>,
-    auth: AuthUser,
-    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    access: ProjectAccess,
     Valid(Json(payload)): Valid<Json<ImportLabelRequest>>,
 ) -> Result<Json<Vec<LabelResponse>>, AppError> {
-    auth.require_scope(entity::scopes::Scope::WriteTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
-        .await?;
+    access
+        .auth
+        .require_scope(entity::scopes::Scope::WriteTask)?;
+    let project_id = access.project_id();
 
     let txn = state.db.begin().await?;
     for item in &payload.labels {
@@ -270,7 +268,7 @@ pub async fn import_labels(
                     description: Set(item.description.clone()),
                     color: Set(item.color.clone()),
                     icon_url: Set(None),
-                    project_id: Set(Some(project_id)),
+                    project_id: Set(Some(project_id.into())),
                     icon_emoji: Set(item.icon_emoji.clone().flatten()),
                 }
                 .insert(&txn)

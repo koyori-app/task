@@ -347,3 +347,29 @@ UNION ALL SELECT 'users', id, avatar_storage_key FROM users
  WHERE avatar_storage_key IS NOT NULL
    AND coalesce(right(avatar_url, length(avatar_storage_key) + 12), '') <> '/v1/avatars/' || avatar_storage_key;
 ```
+
+## ドライブ容量を bytes にする版への上げ方
+
+TASK-707 の `m20261210210000_drive_quota_bytes` は、`system_settings` の `drive_default_quota_mb`・`drive_system_max_quota_mb` を `drive_default_quota_bytes`・`drive_system_max_quota_bytes` に改名し、値を 1048576 倍して bytes にする。同じ版で、容量の環境変数も bytes の名前に変わる。
+
+- 列の既定は `10737418240`・`107374182400`（10240 MB・102400 MB と同じ容量）になる。`0`（無制限・上限なし）は `0` のまま
+- `bigint` に収まらない値（8796093022207 MB を超える値）は `9223372036854775807` に飽和させる
+- `/v1/admin/system/settings` の欄名も `_bytes` になり、値は bytes で受け渡す。監査ログ `system.settings.update` の過去の行は `_mb` の鍵と MB の値のまま残す
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 2` を流し、環境変数を MB の名前と値へ戻してから旧い版を起こす。`down` は列名と既定を戻し、値を MB に切り上げる。1 MiB の倍数でない値は切り上げになり、飽和した値は元に戻らない。後ろに並ぶ `m20261213000000_notification_discord_mention` が先に戻るので、`-n 1` ではこの版の変更が戻らない。一緒に戻る Discord のメンションの設定は、上げ直すと既定（有効）になる
+
+上げる前に、環境変数を書き換える。Compose ならホストの `.env`、Dokploy などは環境変数の設定を直す。
+
+- `DRIVE_DEFAULT_QUOTA_MB=<n>` を消して `DRIVE_DEFAULT_QUOTA_BYTES=<n × 1048576>` を置く。`DRIVE_SYSTEM_MAX_QUOTA_MB` も同じく `DRIVE_SYSTEM_MAX_QUOTA_BYTES` にする。`0` は `0` のまま
+- 例として、`10240` は `10737418240`、`51200` は `53687091200` になる
+- どちらの名前も置いていなかった環境は何もしなくてよい
+
+書き換え忘れると、backend は起動の最初（DB に繋ぐ前）で止まり、ログに置き換える名前と値が出る。そのとおりに直して起こし直す。
+
+## PAT のプロジェクトの束縛を表に移す版への上げ方
+
+TASK-708 の `m20261210220000_personal_token_projects` は、`personal_tokens.allowed_project_ids`（`jsonb`）を消し、制限の有無を `personal_tokens.project_restricted` に、束縛先を `personal_token_projects`（`token_id`・`project_id`）に移す。API の応答の形は変わらない。
+
+- `up` は配列だったトークンを `project_restricted = true` にし、今あるプロジェクトの id だけを行にする。消えたプロジェクトの id と重複は落ちるが、制限は残るので届く範囲は広がらない。`NULL` と JSON の `null` は今と同じく制限なしになる
+- 書く前に、配列でも `NULL` でもない値や、UUID でない要素を持つトークンを探す。あればトークンの ID を並べて止まり、何も変えない。値を直すかトークンを消してから流し直す。アプリは UUID の配列しか書かないので、通常は止まらない
+- 上げる間は backend を止める。旧い版の backend は、新しいスキーマでは PAT の認証が「列が無い」で失敗する
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 2` を流してから旧い版を起こす。`down` は `allowed_project_ids` を `project_id` の昇順の配列で戻す（束縛先が全部消えたトークンは `[]`）。消えたプロジェクトの id と、要素の元の順は戻らない。後ろに並ぶ `m20261213000000_notification_discord_mention` が先に戻るので、`-n 1` ではこの版の変更が戻らない。一緒に戻る Discord のメンションの設定は、上げ直すと既定（有効）になる

@@ -71,6 +71,9 @@ async fn drive_usage_sums_multiple_files() {
         Some(15),
         "複数ファイルのサイズが合算される"
     );
+    // ハーネスは容量の環境変数を置かないので from_env の既定（bytes）が出る
+    assert_eq!(body["quota_bytes"].as_i64(), Some(10737418240));
+    assert_eq!(body["system_max_bytes"].as_i64(), Some(53687091200));
 
     app.cleanup_user(owner.id).await;
 }

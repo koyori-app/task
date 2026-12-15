@@ -18,6 +18,7 @@ done
 [ "$frontend_changed" = 1 ] || exit 0
 
 cd apps/frontend || exit 1
-pnpm test:unit || exit 1
+# CI=1 で進行表示のフレームを止める。出力が 1 MB を超えると、出力に上限のある git のラッパーが push を落とすため
+CI=1 pnpm test:unit || exit 1
 pnpm run openapi:generate >/dev/null || exit 1
 pnpm vue-tsc --noEmit

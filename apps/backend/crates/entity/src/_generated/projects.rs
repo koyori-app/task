@@ -66,6 +66,8 @@ pub struct Model {
         on_delete = "Cascade"
     )]
     pub tenants: HasOne<super::tenants::Entity>,
+    #[sea_orm(has_many, via = "personal_token_projects")]
+    pub personal_tokens: HasMany<super::personal_tokens::Entity>,
     #[sea_orm(has_many, via = "notification_settings")]
     pub users: HasMany<super::users::Entity>,
 }
