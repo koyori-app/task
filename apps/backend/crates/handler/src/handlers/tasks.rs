@@ -1134,6 +1134,83 @@ pub async fn get_task(
     ))
 }
 
+/// 表示用 ID（テナントの `display_id`・プロジェクトのキー）と、タスクの ID から一度でタスクを引く。
+///
+/// テナント一覧・プロジェクト一覧・タスク取得の三本を直列に撃つ代わりの口。見えるかは三本と同じに
+/// なるよう、プロジェクトは一覧と同じ [`service::access::listable_projects`] から引き、所属の判定は
+/// タスク取得と同じ `ensure_tenant_access` と `resolve_task` に任せる。
+#[axum::debug_handler]
+#[utoipa::path(
+    get,
+    path = "/by-display-id/{display_id}/projects/by-key/{project_key}/tasks/{id}",
+    tag = "Tasks",
+    summary = "表示用 ID でタスク取得",
+    description = "テナントの表示用 ID・プロジェクトのキー・タスクの ID（UUID または ENG-42 形式）から、一度でタスクを返す。\
+入れない・見えない・存在しないは、どれも 404 で返し、表示用 ID が存在するかを漏らさない。\
+プロジェクト一覧に出ないプロジェクト（個人プロジェクト）は対象外で 404。\
+scope はテナント一覧・プロジェクト一覧・タスク取得と同じく `read:tenant`・`read:project`・`read:task` を求める。",
+    params(
+        ("display_id" = String, Path, description = "テナントの表示用 ID"),
+        ("project_key" = String, Path, description = "プロジェクトのキー"),
+        ("id" = String, Path, description = "タスクID（UUID または ENG-42 形式）"),
+    ),
+    responses(
+        (status = 200, description = "タスクと、解決したテナントの ID", body = TaskByDisplayIdsResponse),
+        CrudErrors,
+    )
+)]
+pub async fn get_task_by_display_ids(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((display_id, project_key, id)): Path<(String, String, String)>,
+) -> Result<Json<TaskByDisplayIdsResponse>, AppError> {
+    // 三本（テナント一覧・プロジェクト一覧・タスク取得）が求める scope をすべて求める。
+    // scope は表示用 ID を引く前に見るので、403 から存在は分からない
+    auth.require_scope(entity::scopes::Scope::ReadTenant)?;
+    auth.require_scope(entity::scopes::Scope::ReadProject)?;
+    auth.require_scope(entity::scopes::Scope::ReadTask)?;
+    let (tenant_id, project_id, task) =
+        find_task_by_display_ids(&state, &auth, &display_id, &project_key, &id)
+            .await
+            .map_err(hide_existence)?;
+    Ok(Json(TaskByDisplayIdsResponse {
+        tenant_id,
+        task: build_task_detail_response(&state, project_id, task, auth.user_id).await?,
+    }))
+}
+
+/// 入れない（403）も 404 に揃え、表示用 ID が存在するかを漏らさない。
+fn hide_existence(error: AppError) -> AppError {
+    match error {
+        AppError::Forbidden | AppError::ForbiddenDetail(_) => AppError::NotFound,
+        other => other,
+    }
+}
+
+async fn find_task_by_display_ids(
+    state: &AppState,
+    auth: &AuthUser,
+    display_id: &str,
+    project_key: &str,
+    id: &str,
+) -> Result<(Uuid, Uuid, tasks::Model), AppError> {
+    let tenant = entity::tenants::Entity::find()
+        .filter(entity::tenants::Column::DisplayId.eq(display_id))
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let project = service::access::listable_projects(tenant.id)
+        .filter(entity::projects::Column::Key.eq(project_key))
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    // タスク取得（`get_task`）と同じ判定を、同じ引数で
+    auth.ensure_tenant_access(state, tenant.id, Some(project.id))
+        .await?;
+    let task = resolve_task(state, tenant.id, project.id, id).await?;
+    Ok((tenant.id, project.id, task))
+}
+
 #[axum::debug_handler]
 #[utoipa::path(
     put,

@@ -194,7 +194,7 @@ NTFS と同じく、継承を止めるのは明示の操作である。プロジ
 
 ### 入口は 1 つ
 
-ハンドラーは `AuthUser::ensure_tenant_access` だけを呼ぶ。これがセッション・PAT の双方を `has_tenant_access`（`extractors.rs`）に合流させる。例外は上の「ゲスト（project-only guest）の定め」に挙げたテナント全体のエンドポイント（プロジェクト一覧・My Tasks・ホーム・予定と関係・期間なしの一覧と件数）で、こちらは `ensure_tenant_access_or_guest_scope` を呼ぶ。通常判定に加えてゲストを通し、絞り込み用の project id 集合を返す。呼び方は次のとおりである。
+ハンドラーは `AuthUser::ensure_tenant_access` を呼ぶか、後述の extractor の `ProjectAccess` で受ける。前者はセッション・PAT の双方を `has_tenant_access`（`extractors.rs`）に合流させる。例外は上の「ゲスト（project-only guest）の定め」に挙げたテナント全体のエンドポイント（プロジェクト一覧・My Tasks・ホーム・予定と関係・期間なしの一覧と件数）で、こちらは `ensure_tenant_access_or_guest_scope` を呼ぶ。通常判定に加えてゲストを通し、絞り込み用の project id 集合を返す。呼び方は次のとおりである。
 
 ```rust
 auth.require_scope(Scope::ReadTask)?;
@@ -209,6 +209,23 @@ auth.ensure_tenant_access(&state, tenant_id, Some(project_id)).await?;
 4. プロジェクト指定があれば、そのプロジェクトがテナント配下かを確認する（違えば 404）
 5. プロジェクトの公開規則で判定する
 
+この順序と 2FA の判定の本体は `service::access::authorize_tenant` の 1 箇所にある。`has_tenant_access` と `ensure_tenant_access` はこれを呼び、通ったときに Sentry へテナントを載せる。PAT の束縛（`ensure_token_binding`）は認証情報を持つ handler が、この判定より前に見る。
+
+プロジェクト配下のエンドポイントは、`ensure_tenant_access` を手で呼ぶ形から、extractor の `ProjectAccess`（`extractors.rs`）で受ける形へ移している途中である。移し終えたのはラベル・マイルストーン・カスタムフィールド・タスク種別で、残りは従来の呼び方のままである。`ProjectAccess` は認証、パスの `tenant_id` と `project_id` の解釈、PAT の束縛、`authorize_tenant` の順に通し、通ったときだけ検査済みの値（`service::access::ProjectAccess`）を返す。この値はほかの方法では作れない。
+
+```rust
+pub async fn list_labels(
+    State(state): State<AppState>,
+    access: ProjectAccess,
+) -> Result<Json<Vec<LabelResponse>>, AppError> {
+    access.auth.require_scope(Scope::ReadTask)?;
+    let project_id = access.project_id();
+```
+
+`ProjectAccess` を取るエンドポイントでは、認可が本文の解釈と scope の検査より先になる。入れない人が壊れた本文を送ると、400 や 422 ではなく認可の 403 や 404 が返る。scope の足りない PAT でも、先に返るのは認可の応答である。入れる人への応答は変わらない。値が証明するのはリクエストの頭の時点の所属であり、ロックの中で見直す必要のある処理（`require_project_admin` など）は従来どおり自分で見直す。
+
+ID の取り違えを防ぐため、`ProjectAccess` は `Uuid` ではなく `common::ids` の `TenantId` と `ProjectId` を返す。entity の列は `Uuid` のままなので、`Set(project_id.into())` のように境界で変換する。
+
 同じ判定を呼び出し側で重ねない。`require_project_access`（`auth_helpers.rs`）は `ensure_tenant_access` の部分集合なので、リクエスト元自身の認可に使うと同じクエリを二重に流すだけになる。担当者の追加など、自分以外を検証するときにだけ使う。
 
 ### `service::access` の主な関数
@@ -218,6 +235,8 @@ auth.ensure_tenant_access(&state, tenant_id, Some(project_id)).await?;
 | 関数 | 用途 |
 |---|---|
 | `tenant_member_can_enter` | プロジェクトの公開規則そのもの。下の関数はすべてこれを呼ぶ |
+| `authorize_tenant` | 所属と 2FA の判定の本体。`ensure_tenant_access`・`has_tenant_access`・`ProjectAccess` の extractor はすべてこれを通る。PAT の束縛は見ない |
+| `ProjectAccess::authorize` | `authorize_tenant` をプロジェクトの指定つきで通し、検査済みの値を作る。値を作れるのはこれだけである。PAT の束縛は呼び出し側が先に確認する |
 | `tenant_role` | その人の所属行のロール。オーナーの判定（`Owner`）と管理者の判定（`can_administer`）はこれを通す |
 | `tenant_owner_id` / `tenant_owner_ids` | テナントのオーナー（`Owner` の行の利用者）。応答の `owner_id` もここから求める |
 | `is_tenant_member` | テナントに行があるか（オーナーも `Owner` の行を持つので含む） |

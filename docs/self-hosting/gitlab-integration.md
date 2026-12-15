@@ -1,20 +1,21 @@
 ---
 title: GitLab との連携の設定
 description: GitLab のプロジェクトを Koyori のプロジェクトに連携するための、OAuth アプリ、bot、環境変数、Webhook の設定手順
-updated: 2026-12-13
+updated: 2026-12-14
 sidebar:
   order: 10
 ---
 
 ## 目的
 
-GitLab（gitlab.com または self-hosted）のプロジェクトを Koyori のプロジェクトに連携できるようにします。連携すると、push と MR と Issue が Koyori に取り込まれ、レビュー指摘の要約が MR の note として出ます。
+GitLab（gitlab.com または self-hosted）のプロジェクトを Koyori のプロジェクトに連携できるようにします。連携すると、push と MR と Issue が Koyori に取り込まれ、レビュー指摘の要約が MR の note として出ます。未解決の High / Medium の指摘がある間は、MR に bot の名義で変更要求が付きます。
 
 この手順は運用者が最初に 1 回行います。連携そのものは、設定が済んだあとに、プロジェクトの管理者が画面から行います。仕様と判断の理由は、[GitHub App・Forgejo・GitLab の連携](/dev/features/tasks/github-app)と[GitLab 連携の設計](/dev/design/gitlab-integration)に書いてあります。
 
 ## 前提
 
 - GitLab が 19.1 以上であること。署名つきの Webhook を使える最も古い版です。Free のプランで動き、Premium の機能には頼りません
+- レビューの変更要求を付けるには、GitLab の API が `reviewer_state` を受ける版が要ります。GitLab 19.6 の源には受ける宣言があり、19.1 の源には無いので、19.1 では変更要求が付きません。要約の note は出ます。間の版は確かめていません
 - GitLab の証明書が、Koyori の backend を動かす OS の信頼の束で検証できること。自己署名の証明書や社内の CA を使う場合は、その CA を OS の信頼の束に入れます。Koyori には CA を足す設定も、検証を外す設定もありません
 - GitLab から Koyori に https で届くこと。Webhook は GitLab から Koyori へ配信されます
 - Koyori の backend が、frontend の `/api` を通して公開されていること。標準の構成では、frontend が `/api/*` を backend へ転送します
@@ -87,6 +88,8 @@ bot の役は、Developer と Maintainer で、連携を解除したときの We
 
 Webhook を消すには Maintainer 以上の役が要るためです。Developer の bot で運用するなら、連携を解除する人が、そのプロジェクトで Maintainer 以上であることを確かめておきます。
 
+bot の役と GitLab の設定で、レビューの変更要求が付くかも変わります。Koyori は、未解決の High / Medium の指摘がある MR に、bot の名義で変更要求（reviewer の状態の `requested_changes`）を付けます。承認はしません。GitLab は、変更要求を付ける利用者に、その MR を承認する権限を求めます。権限が無いと、GitLab は状態を `reviewed` に落とし、変更要求は付きません。承認の権限は、bot の役と、プロジェクトの承認の設定で決まります。[GitLab 連携の設計](/dev/design/gitlab-integration)の記録では、GitLab 19.6.2 の Free で、Developer の bot で変更要求が付きました。ほかの役や設定では確かめていないので、[確かめ方](#確かめ方)の手順で付くことを見ておきます。
+
 連携を作るとき、Koyori は bot がそのプロジェクトに Developer 以上で入っているかを確かめます。入っていなければ連携を断ります。
 
 ### 環境変数と URL の組み立て
@@ -148,7 +151,8 @@ docker compose -f docker-compose.prod.yml up -d backend
 6. GitLab で MR を作ります。Koyori に、同じ題の MR が現れます。draft、ready、close、reopen、merge の変化も写ります
 7. GitLab で Issue を作ります。Koyori のタスクになります。既にある Issue は、カードの「Issue を取り込む」で取り込みます
 8. GitLab の Webhooks の画面で、登録した Webhook の配信の履歴（Recent events）を開きます。push、MR、Issue の配信がすべて `200` であることを確かめます
-9. レビュー指摘の要約は、その MR にレビューのラウンドを出すと、MR に Koyori の bot の note として 1 本出ます。ラウンドを重ねると、同じ note が書き換わります。承認と変更要求は付きません。振る舞いは[レビューの要約コメント](/dev/features/review-findings/github-comment)の GitLab の節に書いてあります
+9. レビュー指摘の要約は、その MR にレビューのラウンドを出すと、MR に Koyori の bot の note として 1 本出ます。ラウンドを重ねると、同じ note が書き換わります
+10. 未解決の High / Medium の指摘があるラウンドを出すと、MR の reviewer に bot が加わり、bot の状態が変更要求（Requested changes）になります。指摘を片付けて要約が「マージ可」になると、変更要求は外れ、bot の状態は `reviewed` になるはずです。外す側は源で確かめましたが、実機では確かめていません。bot は reviewer に残ります。承認は付きません。bot が reviewer に居らず、人の reviewer が居る MR には、変更要求を付けません。Free の GitLab では、変更要求は merge を止めず、画面に状態が出るだけです。振る舞いは[レビューの要約コメント](/dev/features/review-findings/github-comment)の GitLab の節に書いてあります
 
 ## 困ったとき
 
@@ -194,6 +198,19 @@ GitLab の Webhooks の画面で、配信の履歴を見ます。配信が失敗
 | TLS の誤りで失敗する | Koyori の証明書が GitLab から検証できない | 公的な CA の証明書にします。GitLab から Koyori への配信は、検証を有効にして登録されています |
 | 配信が `404` になる | 宛先の URL が違う。`/api` が抜けている、逆プロキシが転送していない | `GITLAB_WEBHOOK_BASE_URL` を、GitLab から届く URL に直します |
 | 配信が `401` になる | 署名が合わない。連携を解除したあとに残った Webhook | 残った Webhook は GitLab で消します。配信は署名の検めで断られ、何も取り込まれません |
+
+### 変更要求が付かない・外れない
+
+bot の変更要求は、付けても外しても失敗にはならず、backend のログに残るだけです。一時的な失敗（`429` と `5xx`、通信の失敗）は再試行されます。ログの文は英語です。
+
+| ログの文 | 原因 | 対処 |
+|---|---|---|
+| `a human reviewer is assigned; leaving the review state to them` | MR に人の reviewer が居て、bot が居ない | 人の reviewer に任せる仕様です。変更要求は付けません |
+| `gitlab did not change the bot's review state (old version, reviewer slot taken, or no permission to request changes); not trying again for this head` | 撃ったが、GitLab が bot の状態を変えなかった。GitLab の版が古い、reviewer の席が埋まっている、bot にその MR を承認する権限が無い、のどれか | 「前提」の版と、「bot を用意する」の承認の権限を確かめます。同じ MR の同じ head では、7 日の間は撃ち直しません。新しい commit を push して、その head にラウンドを出すと、もう一度だけ試します |
+| `another project still has unresolved findings at this head; leaving the bot's change request` | 同じ MR を、Koyori の別のプロジェクトも連携していて、そちらに同じ head の未解決の指摘がある | そちらの指摘が片付くと外れます |
+| `too many reviewers to find the bot's review state; leaving it alone` | MR の reviewer が多く、bot の状態を読み切れない | 付けも外しもしません |
+
+変更要求は、最新のラウンドがレビューした commit が MR の今の head と同じときだけ付きます。ラウンドの後に commit を push したときは、新しい head にラウンドを出すまで付きません。
 
 ### 解除したのに Webhook が残る
 
