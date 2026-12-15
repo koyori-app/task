@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db};
+use support::{rows, scratch_db, steps_down_to};
 
 /// 足す 9 本の制約（名前順）
 const CONSTRAINTS: &str = "SELECT conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
@@ -184,7 +184,12 @@ async fn fresh_database_gets_the_same_constraints() {
 async fn down_drops_the_constraints() {
     let db = existing_db("enum_checks_down").await;
     Migrator::up(&db, None).await.expect("up");
-    Migrator::down(&db, Some(2)).await.expect("down 2");
+    Migrator::down(
+        &db,
+        Some(steps_down_to("m20261210180000_enum_value_checks")),
+    )
+    .await
+    .expect("down");
 
     assert!(rows(&db, CONSTRAINTS).await.is_empty());
     db.execute_unprepared("UPDATE forge_pull_requests SET state = 'draft'")

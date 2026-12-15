@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, versions};
+use support::{rows, scratch_db, steps_down_to, versions};
 
 const NEW_INDEX: &str = "CREATE UNIQUE INDEX idx_projects_personal_owner ON public.projects \
      USING btree (tenant_id, personal_owner_id) WHERE (personal_owner_id IS NOT NULL)";
@@ -193,7 +193,12 @@ async fn down_restores_the_column_and_up_runs_again() {
     project_then(&db, 2, 101, false, None).await;
     Migrator::up(&db, None).await.expect("up");
 
-    Migrator::down(&db, Some(1)).await.expect("down 1");
+    Migrator::down(
+        &db,
+        Some(steps_down_to("m20261210190000_drop_projects_is_personal")),
+    )
+    .await
+    .expect("down");
     assert!(has_is_personal(&db).await);
     assert_eq!(index_def(&db).await, [OLD_INDEX]);
     assert_eq!(

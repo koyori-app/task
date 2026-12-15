@@ -40,3 +40,6 @@ pub const DEFAULT_IN_APP_EVENTS: &[&str] = &[
     TYPE_REVIEW_ROUND_CREATED,
     TYPE_REVIEW_FINDING_CHANGED,
 ];
+
+/// Discord アカウント連携済み利用者を、レビューの Discord Webhook で既定でメンションするか。
+pub const DEFAULT_DISCORD_MENTION: bool = true;

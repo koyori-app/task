@@ -12,6 +12,7 @@ pub struct Model {
     pub project_id: Uuid,
     pub email_events: Vec<String>,
     pub in_app_events: Vec<String>,
+    pub discord_mention: bool,
     #[sea_orm(
         belongs_to,
         from = "project_id",

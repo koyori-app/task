@@ -6,8 +6,8 @@ use axum::{
 use axum_valid::Valid;
 use chrono::{DateTime, Utc};
 use common::notifications::{
-    TYPE_ASSIGNED, TYPE_COMMENT_ADDED, TYPE_DEADLINE_SOON, TYPE_MENTIONED, TYPE_PR_MERGED,
-    TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED, TYPE_STATUS_CHANGED,
+    DEFAULT_DISCORD_MENTION, TYPE_ASSIGNED, TYPE_COMMENT_ADDED, TYPE_DEADLINE_SOON, TYPE_MENTIONED,
+    TYPE_PR_MERGED, TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED, TYPE_STATUS_CHANGED,
 };
 use sea_orm::prelude::DateTimeWithTimeZone;
 use sea_orm::sea_query::{Expr, Order};
@@ -452,7 +452,8 @@ pub async fn mark_all_notifications_read(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[utoipa::path(get, path = "/me/notification-settings/{project_id}", tag = "Notifications", responses((status = 200, body = NotificationSettingsResponse, description = "通知設定"), CrudErrors))]
+#[utoipa::path(get, path = "/me/notification-settings/{project_id}", tag = "Notifications",
+    params(("project_id" = Uuid, Path)), responses((status = 200, body = NotificationSettingsResponse, description = "通知設定"), CrudErrors))]
 #[axum::debug_handler]
 pub async fn get_notification_settings(
     State(state): State<AppState>,
@@ -475,6 +476,7 @@ pub async fn get_notification_settings(
         Some(s) => NotificationSettingsResponse {
             email_events: s.email_events,
             in_app_events: s.in_app_events,
+            discord_mention: s.discord_mention,
         },
         None => NotificationSettingsResponse {
             email_events: vec![],
@@ -482,11 +484,13 @@ pub async fn get_notification_settings(
                 .iter()
                 .map(|e| (*e).to_string())
                 .collect(),
+            discord_mention: DEFAULT_DISCORD_MENTION,
         },
     }))
 }
 
-#[utoipa::path(put, path = "/me/notification-settings/{project_id}", tag = "Notifications", responses((status = 200, body = NotificationSettingsResponse, description = "更新後の通知設定"), CrudErrors))]
+#[utoipa::path(put, path = "/me/notification-settings/{project_id}", tag = "Notifications", request_body = UpdateNotificationSettingsRequest,
+    params(("project_id" = Uuid, Path)), responses((status = 200, body = NotificationSettingsResponse, description = "更新後の通知設定"), CrudErrors))]
 #[axum::debug_handler]
 pub async fn update_notification_settings(
     State(state): State<AppState>,
@@ -507,9 +511,11 @@ pub async fn update_notification_settings(
         .one(&state.db)
         .await?;
     let model = if let Some(row) = existing {
+        let discord_mention = payload.discord_mention.unwrap_or(row.discord_mention);
         let mut active: notification_settings::ActiveModel = row.into();
         active.email_events = Set(payload.email_events.clone());
         active.in_app_events = Set(payload.in_app_events.clone());
+        active.discord_mention = Set(discord_mention);
         active.update(&state.db).await?
     } else {
         notification_settings::ActiveModel {
@@ -517,6 +523,7 @@ pub async fn update_notification_settings(
             project_id: Set(project_id),
             email_events: Set(payload.email_events.clone()),
             in_app_events: Set(payload.in_app_events.clone()),
+            discord_mention: Set(payload.discord_mention.unwrap_or(DEFAULT_DISCORD_MENTION)),
         }
         .insert(&state.db)
         .await?
@@ -524,6 +531,7 @@ pub async fn update_notification_settings(
     Ok(Json(NotificationSettingsResponse {
         email_events: model.email_events,
         in_app_events: model.in_app_events,
+        discord_mention: model.discord_mention,
     }))
 }
 

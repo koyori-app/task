@@ -328,6 +328,7 @@ pub async fn redeliver_webhook_delivery(
         last_error: Set(None),
         delivered_at: Set(None),
         created_at: Set(now.into()),
+        actor_id: Set(original.actor_id),
     }
     .insert(&state.db)
     .await?;

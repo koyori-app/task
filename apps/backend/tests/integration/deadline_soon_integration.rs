@@ -248,6 +248,7 @@ async fn respects_in_app_settings_and_project_access() {
         project_id: Set(fx.project_id),
         email_events: Set(vec![]),
         in_app_events: Set(vec!["assigned".into(), "status_changed".into()]),
+        discord_mention: Set(true),
     }
     .insert(&fx.app.state.db)
     .await

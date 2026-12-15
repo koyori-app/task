@@ -5,7 +5,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db};
+use support::{rows, scratch_db, steps_down_to};
 
 const GITHUB: &str = "'github', 'https://github.com'";
 const FORGEJO: &str = "'forgejo', 'https://code.example'";
@@ -410,8 +410,13 @@ async fn down_restores_the_columns_and_up_migrates_again() {
     Migrator::up(&db, None).await.expect("up");
     let pull_requests = count(&db, "forge_pull_requests").await;
 
-    // 後ろの増分（オーナーの所属行・ステータスの区分・種別の CHECK・is_personal の削除）と合わせて 5 本戻す
-    Migrator::down(&db, Some(5)).await.expect("down 5");
+    // 後ろの増分と合わせて reviews の FK まで戻す
+    Migrator::down(
+        &db,
+        Some(steps_down_to("m20261210150000_reviews_pull_request_fk")),
+    )
+    .await
+    .expect("down");
 
     let columns = columns(&db, "reviews").await;
     assert!(!columns.contains(&"pull_request_id".into()));

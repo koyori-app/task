@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db};
+use support::{rows, scratch_db, steps_down_to};
 
 /// `up` の前の読み手が選ぶもの: プロジェクトごとの既定、既定の完了、作業中とレビュー待ちの移動先
 const POINTERS_BEFORE: &str = "SELECT concat_ws('|', right(p.id::text, 3),
@@ -272,7 +272,9 @@ async fn down_restores_the_flags_and_up_migrates_again() {
     assert_migrated(&db, &before).await;
     let first_up = rows(&db, CATEGORIES).await;
 
-    Migrator::down(&db, Some(3)).await.expect("down 3");
+    Migrator::down(&db, Some(steps_down_to("m20261210170000_status_category")))
+        .await
+        .expect("down");
 
     // 旧い読み手が選ぶものと、矛盾の無い行の旗は up の前と同じ
     assert_eq!(rows(&db, POINTERS_BEFORE).await, before);

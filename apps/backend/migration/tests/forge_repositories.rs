@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db};
+use support::{rows, scratch_db, steps_down_to};
 
 const CHILDREN: [&str; 4] = [
     "forge_branch_links",
@@ -312,8 +312,13 @@ async fn down_restores_the_columns_and_up_migrates_again() {
     let (db, before) = existing_db("forge_repo_round_trip").await;
     Migrator::up(&db, None).await.expect("up");
 
-    // 後ろの増分（reviews の FK・オーナーの所属行・ステータスの区分・種別の CHECK・is_personal の削除）と合わせて 6 本戻す
-    Migrator::down(&db, Some(6)).await.expect("down 6");
+    // 後ろの増分と合わせて forge_repositories まで戻す
+    Migrator::down(
+        &db,
+        Some(steps_down_to("m20261210140000_forge_repositories")),
+    )
+    .await
+    .expect("down");
 
     assert!(columns(&db, "forge_repositories").await.is_empty());
     assert_eq!(snapshot_before(&db).await, before);
