@@ -5,7 +5,8 @@ use sea_orm::sea_query::LockType;
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    ConnectionTrait, DbBackend, DbErr, EntityTrait, FromQueryResult, QuerySelect, Statement,
+    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult,
+    QueryOrder, QuerySelect, Statement, TransactionTrait,
     prelude::{DateTimeWithTimeZone, Uuid},
 };
 
@@ -14,11 +15,12 @@ use entity::{
     labels, milestones, project_statuses, project_task_counters, sprints, task_assignees,
     task_labels, tasks,
 };
-use payload::tasks::CreateTaskRequest;
+use payload::tasks::{BulkCreateTasksRequest, CreateTaskRequest};
 use sea_orm::{ActiveEnum, ColumnTrait, QueryFilter};
 
 use crate::access::require_project_access;
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
+use crate::drive::is_tenant_owner;
 use crate::notifications::{notify_assigned, notify_description_mentioned};
 use crate::task_activities::{extract_mentions, record_activity};
 use crate::webhooks;
@@ -331,6 +333,147 @@ pub async fn find_similar(
     ))
     .all(db)
     .await
+}
+
+/// パスの `id`（UUID か `KEY-N`）からタスクを引く。見つからなければ `NotFound`。
+pub async fn resolve_task<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    id_str: &str,
+) -> Result<tasks::Model, AppError> {
+    if let Ok(uuid) = id_str.parse::<Uuid>() {
+        return tasks::Entity::find_by_id(uuid)
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .one(db)
+            .await?
+            .ok_or(AppError::NotFound);
+    }
+    let project = entity::projects::Entity::find_by_id(project_id)
+        .filter(entity::projects::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let prefix = format!("{}-", project.key);
+    if let Some(n_str) = id_str.strip_prefix(&prefix)
+        && let Ok(seq) = n_str.parse::<i32>()
+    {
+        return tasks::Entity::find()
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .filter(tasks::Column::SeqId.eq(seq))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .one(db)
+            .await?
+            .ok_or(AppError::NotFound);
+    }
+    Err(AppError::NotFound)
+}
+
+/// タスクを 1 件、1 トランザクションで作る。
+pub async fn create_task(
+    db: &DatabaseConnection,
+    ctx: &CreateTaskContext,
+    payload: CreateTaskRequest,
+) -> Result<tasks::Model, AppError> {
+    let txn = db.begin().await?;
+    let model = create_task_in_txn(&txn, ctx, payload).await?;
+    txn.commit().await?;
+    Ok(model)
+}
+
+/// 複数のタスクを 1 トランザクションで作る（入力と同じ順）。1 件でも失敗したら全件を戻し、
+/// `tasks[i]: 理由` の 400 にする。
+pub async fn bulk_create_tasks(
+    db: &DatabaseConnection,
+    ctx: &CreateTaskContext,
+    payload: BulkCreateTasksRequest,
+) -> Result<Vec<tasks::Model>, AppError> {
+    let project_id = ctx.project_id;
+    let txn = db.begin().await?;
+    // ロック順は単体作成と同じ「カウンター → sprint」。sprint は UUID 昇順でまとめて取り、
+    // スプリント完了処理（UUID 昇順）と逆順にならないようにする。
+    lock_task_counter(&txn, project_id).await?;
+    let mut sprint_ids: Vec<Uuid> = payload.tasks.iter().filter_map(|t| t.sprint_id).collect();
+    sprint_ids.sort();
+    sprint_ids.dedup();
+    if !sprint_ids.is_empty() {
+        entity::sprints::Entity::find()
+            .filter(entity::sprints::Column::ProjectId.eq(project_id))
+            .filter(entity::sprints::Column::Id.is_in(sprint_ids))
+            .order_by_asc(entity::sprints::Column::Id)
+            .lock(LockType::Update)
+            .all(&txn)
+            .await?;
+    }
+    let mut models = Vec::with_capacity(payload.tasks.len());
+    for (i, item) in payload.tasks.into_iter().enumerate() {
+        let model = create_task_in_txn(&txn, ctx, item)
+            .await
+            .map_err(|e| match e {
+                AppError::Internal(_) => e,
+                other => {
+                    AppError::BadRequestDetail(format!("tasks[{i}]: {}", bulk_error_reason(&other)))
+                }
+            })?;
+        models.push(model);
+    }
+    txn.commit().await?;
+    Ok(models)
+}
+
+/// 一括処理の 1 件ぶんの失敗を、応答に載せる理由の文字列にする。
+pub fn bulk_error_reason(err: &AppError) -> String {
+    match err {
+        AppError::NotFound => "not-found".into(),
+        AppError::Forbidden => "forbidden".into(),
+        AppError::Conflict => "conflict".into(),
+        AppError::BadRequest => "bad-request".into(),
+        AppError::BadRequestDetail(d) => d.clone(),
+        AppError::ConflictDetail(d) => d.clone(),
+        _ => "error".into(),
+    }
+}
+
+/// タスクをソフト削除する。作成者かテナントの owner だけが消せる。
+pub async fn delete_task<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    task: tasks::Model,
+    actor_id: Uuid,
+) -> Result<(), AppError> {
+    if task.created_by != actor_id && !is_tenant_owner(db, tenant_id, actor_id).await? {
+        return Err(AppError::Forbidden);
+    }
+    let mut active: tasks::ActiveModel = task.into();
+    active.deleted_at = Set(Some(chrono::Utc::now().into()));
+    active.update(db).await?;
+    Ok(())
+}
+
+/// タスクのアーカイブの状態を切り替え、活動（`archived` / `unarchived`）を残す。
+pub async fn set_archived(
+    db: &DatabaseConnection,
+    task: tasks::Model,
+    actor_id: Uuid,
+    archived: bool,
+) -> Result<tasks::Model, AppError> {
+    let task_id = task.id;
+    let txn = db.begin().await?;
+    let mut active: tasks::ActiveModel = task.into();
+    active.is_archived = Set(archived);
+    active.updated_at = Set(chrono::Utc::now().into());
+    let updated = active.update(&txn).await?;
+    record_activity(
+        &txn,
+        task_id,
+        Some(actor_id),
+        if archived { "archived" } else { "unarchived" },
+        serde_json::json!({}),
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(updated)
 }
 
 #[cfg(test)]

@@ -1,0 +1,296 @@
+//! テナントのメンバー（所属行）の管理。
+
+use std::collections::HashMap;
+
+use sea_orm::prelude::Uuid;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, QueryFilter, TransactionTrait,
+};
+
+use crate::access::{explicit_member_project_ids, visible_project_ids};
+use crate::drive::is_tenant_owner;
+use common::db::is_postgres_unique_violation;
+use common::error::AppError;
+use common::ids::TenantId;
+use entity::tenant_members::TenantRole;
+use entity::{project_members, projects, tenant_members, users};
+use payload::tenant_members::UpdateTenantMemberRequest;
+
+/// 部署・役職・チームの入力を保存する値にする。前後の空白を除き、空なら NULL
+fn org_profile_value(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+async fn find_member_row<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<Option<tenant_members::Model>, AppError> {
+    Ok(tenant_members::Entity::find()
+        .filter(tenant_members::Column::TenantId.eq(tenant_id))
+        .filter(tenant_members::Column::UserId.eq(user_id))
+        .one(db)
+        .await?)
+}
+
+async fn find_member<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<tenant_members::Model, AppError> {
+    find_member_row(db, tenant_id, user_id)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+/// テナントの所属行を、表示用の利用者と組にして返す。オーナーの行が先頭。
+///
+/// FK があるため利用者は必ず居るはずで、居なければ握り潰さず 500 にする。
+pub async fn list_members<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: TenantId,
+) -> Result<Vec<(tenant_members::Model, users::Model)>, AppError> {
+    let tenant_id: Uuid = tenant_id.into();
+    let members = tenant_members::Entity::find()
+        .filter(tenant_members::Column::TenantId.eq(tenant_id))
+        .all(db)
+        .await?;
+    let user_ids: Vec<Uuid> = members.iter().map(|m| m.user_id).collect();
+    let mut users_by_id: HashMap<Uuid, users::Model> = users::Entity::find()
+        .filter(users::Column::Id.is_in(user_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|u| (u.id, u))
+        .collect();
+    let mut rows = members
+        .into_iter()
+        .map(|m| {
+            let user = users_by_id
+                .remove(&m.user_id)
+                .ok_or_else(|| anyhow::anyhow!("tenant member {} has no user row", m.user_id))?;
+            Ok((m, user))
+        })
+        .collect::<Result<Vec<_>, AppError>>()?;
+    // オーナーの行を先頭に出す（ほかの並びは保つ）
+    rows.sort_by_key(|(member, _)| !member.role.is_owner());
+    Ok(rows)
+}
+
+/// テナントに関わる利用者（所属行あり、または明示のプロジェクトメンバー）と、その所属行。
+/// 所属行が無ければ客分。
+pub async fn user_profile<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: TenantId,
+    user_id: Uuid,
+) -> Result<(users::Model, Option<tenant_members::Model>), AppError> {
+    let tenant_id: Uuid = tenant_id.into();
+    let member = find_member_row(db, tenant_id, user_id).await?;
+    // users はテナント横断の表なので、テナントに関わらない人は 403 ではなく 404 にして存在を明かさない
+    let visible = member.is_some()
+        || !explicit_member_project_ids(db, tenant_id, user_id)
+            .await?
+            .is_empty();
+    if !visible {
+        return Err(AppError::NotFound);
+    }
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((user, member))
+}
+
+/// テナントにメンバーを足す。既にメンバーなら `Conflict`。
+pub async fn add_member<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: TenantId,
+    user_id: Uuid,
+    role: TenantRole,
+) -> Result<(tenant_members::Model, users::Model), AppError> {
+    let tenant_id: Uuid = tenant_id.into();
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    if user.is_bot() && user.bot_tenant_id != Some(tenant_id) {
+        return Err(AppError::Forbidden);
+    }
+    if user.is_bot() && !role.allowed_for_bot() {
+        return Err(AppError::BadRequestDetail("bot-role-too-strong".into()));
+    }
+    // `Owner` の行を作るのはテナントの作成だけ
+    if role.is_owner() {
+        return Err(AppError::BadRequestDetail(
+            "owner-role-not-assignable".into(),
+        ));
+    }
+    // 二重追加は UNIQUE (tenant_id, user_id) に任せる。
+    // 事前に引いてから INSERT すると、同時に 2 回追加されたときに 500 になる
+    let member = match (tenant_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(tenant_id),
+        user_id: Set(user_id),
+        role: Set(role),
+        department: Set(None),
+        position: Set(None),
+        team: Set(None),
+    })
+    .insert(db)
+    .await
+    {
+        Ok(member) => member,
+        Err(e) if is_postgres_unique_violation(&e) => return Err(AppError::Conflict),
+        Err(e) => return Err(e.into()),
+    };
+    Ok((member, user))
+}
+
+/// メンバーのロール・所属を変える。省略した欄は変えない。
+pub async fn update_member<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: TenantId,
+    actor_id: Uuid,
+    user_id: Uuid,
+    payload: UpdateTenantMemberRequest,
+) -> Result<(tenant_members::Model, users::Model), AppError> {
+    let member = find_member(db, tenant_id.into(), user_id).await?;
+    // オーナーの行は本人だけが触れる（Admin に所属もロールも変えさせない）
+    if member.role.is_owner() && actor_id != user_id {
+        return Err(AppError::Forbidden);
+    }
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("tenant member {user_id} has no user row"))?;
+    if user.is_bot()
+        && payload
+            .role
+            .as_ref()
+            .is_some_and(|role| !role.allowed_for_bot())
+    {
+        return Err(AppError::BadRequestDetail("bot-role-too-strong".into()));
+    }
+    // `Owner` の行は作成の後に増えも減りもしない（譲渡の口は無い）
+    if payload
+        .role
+        .as_ref()
+        .is_some_and(|role| role.is_owner() != member.role.is_owner())
+    {
+        return Err(AppError::BadRequestDetail(
+            "owner-role-not-assignable".into(),
+        ));
+    }
+    let mut active: tenant_members::ActiveModel = member.into();
+    if let Some(role) = payload.role {
+        active.role = Set(role);
+    }
+    if let Some(department) = payload.department {
+        active.department = Set(org_profile_value(&department));
+    }
+    if let Some(position) = payload.position {
+        active.position = Set(org_profile_value(&position));
+    }
+    if let Some(team) = payload.team {
+        active.team = Set(org_profile_value(&team));
+    }
+    let updated = active.update(db).await?;
+    Ok((updated, user))
+}
+
+/// テナントからメンバーを外す。ボットとオーナーの行は外せない。
+pub async fn remove_member(
+    db: &DatabaseConnection,
+    tenant_id: TenantId,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    let tenant_id: Uuid = tenant_id.into();
+    let member = find_member(db, tenant_id, user_id).await?;
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    // オーナーの行は外せない（テナントの持ち主を失わせない）
+    if user.is_bot() || member.role.is_owner() {
+        return Err(AppError::Forbidden);
+    }
+
+    // プロジェクト側の「最後の Admin を残す」判定は、テナントに在籍している Admin だけを
+    // 数える（`project_members::would_drop_last_admin`）。除名はその数え方の入力を変えるので、
+    // 判定と同じロックの内側で行う。外すと、降格が「まだ B が居る」を読んだ後・書く前に
+    // B を除名でき、降格が消えた相手を数えたまま通る。
+    //
+    // ここで Admin 数を数え直して 409 にはしない。除名は「この人はもう居ない」という
+    // 宣言で、それをプロジェクトのロールで止めると、対象が単独 Admin のプロジェクトを
+    // 全部直すまでオフボーディングできなくなる。Admin が全員抜けたプロジェクトは
+    // テナントオーナー（開いていればテナント Admin も）が直せる（`project_members::require_project_admin` は
+    // オーナーを無条件で通す）。詳細は `lock_membership_changes` の doc を見る
+    let txn = db.begin().await?;
+    crate::project_members::lock_membership_changes(&txn, tenant_id).await?;
+
+    // 除名が消すのはテナント所属（継承）だけ。`project_members` の行はプロジェクト単位の
+    // 明示 ACE であり、NTFS / NFSv4 の ACL と同じく継承元と独立して残る
+    // （docs/dev/design/tenant-project-authz.md の「継承と明示」）。残った行の持ち主は
+    // project-only の客分になり、名指しされたプロジェクトの中だけ引き続き入れる。
+    // 副次的に、その人しか指定されていなかったプロジェクトがメンバー 0 人になって
+    // 「メンバー未指定＝テナント全体に開放」へ戻ることも防ぎ、再参加時は元の割り当てが戻る。
+    // 残る明示 ACE は `explicit_projects` で除名の前後どちらでも確かめられる。
+    // 通知の宛先はテナントに居る人だけに絞られる（`service::access`。客分には飛ばない）
+    tenant_members::Entity::delete_by_id(member.id)
+        .exec(&txn)
+        .await?;
+    txn.commit().await?;
+    Ok(())
+}
+
+/// その人が持つ明示 ACE のうち、`actor_id` に見えるもの（`key` の昇順）と見えないものの数。
+pub struct ExplicitProjects {
+    pub visible: Vec<(project_members::Model, projects::Model)>,
+    pub hidden_count: u64,
+}
+
+/// 対象がテナントに居るかは問わない（除名した後に「まだ何が残っているか」を確かめる用途がある）。
+pub async fn explicit_projects<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: TenantId,
+    actor_id: Uuid,
+    user_id: Uuid,
+) -> Result<ExplicitProjects, AppError> {
+    let tenant_id: Uuid = tenant_id.into();
+    let rows = project_members::Entity::find()
+        .filter(project_members::Column::UserId.eq(user_id))
+        .find_also_related(projects::Entity)
+        .all(db)
+        .await?;
+    // 個人プロジェクト（Inbox）の自動生成行は客分の口にならないので、残る ACE にも数えない
+    // （`access::is_shared_project_explicit_member` の doc）
+    let mut aces: Vec<(project_members::Model, projects::Model)> = rows
+        .into_iter()
+        .filter_map(|(m, p)| {
+            p.filter(|p| p.tenant_id == tenant_id && !p.is_personal())
+                .map(|p| (m, p))
+        })
+        .collect();
+
+    // 非公開プロジェクトの名前や key を、そのプロジェクトに入れない人へ出さない。
+    // テナント Admin でもプロジェクトの閲覧は `list_projects` と同じ境界で絞られるので、
+    // ここも同じ判定（`visible_project_ids`）を通す。オーナーは全プロジェクトに入れる
+    let visible = if is_tenant_owner(db, tenant_id, actor_id).await? {
+        aces.iter().map(|(_, p)| p.id).collect()
+    } else {
+        visible_project_ids(db, aces.iter().map(|(_, p)| p.id).collect(), actor_id).await?
+    };
+    let hidden_count = aces
+        .iter()
+        .filter(|(_, p)| !visible.contains(&p.id))
+        .count() as u64;
+    aces.retain(|(_, p)| visible.contains(&p.id));
+    aces.sort_by(|a, b| a.1.key.cmp(&b.1.key));
+    Ok(ExplicitProjects {
+        visible: aces,
+        hidden_count,
+    })
+}

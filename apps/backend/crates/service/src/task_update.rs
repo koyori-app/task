@@ -1,0 +1,736 @@
+//! タスクの更新（単体・一括の 1 件）。
+
+use chrono::Utc;
+use sea_orm::sea_query::LockType;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, IsolationLevel, QueryFilter, QuerySelect, TransactionTrait, prelude::Uuid,
+};
+use std::collections::HashSet;
+
+use common::error::AppError;
+use entity::{labels, milestones, project_statuses, sprints, task_assignees, task_labels, tasks};
+use payload::task_extensions::BulkUpdateFields;
+use payload::tasks::UpdateTaskRequest;
+
+use crate::access::require_project_access;
+use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
+use crate::notifications::{notify_assigned, notify_description_mentioned, notify_status_changed};
+use crate::task_activities::{
+    extract_mentions, priority_label, record_activity, record_label_diff, status_name,
+    task_label_entries,
+};
+use crate::task_types;
+
+async fn record_task_field_activities<C: ConnectionTrait>(
+    db: &C,
+    task_id: Uuid,
+    user_id: Uuid,
+    project_id: Uuid,
+    before: &tasks::Model,
+    payload: &UpdateTaskRequest,
+) -> Result<(), AppError> {
+    if let Some(new_status_id) = payload.status_id
+        && new_status_id != before.status_id
+    {
+        let from = status_name(db, before.status_id).await?;
+        let to = status_name(db, new_status_id).await?;
+        record_activity(
+            db,
+            task_id,
+            Some(user_id),
+            "status_changed",
+            serde_json::json!({ "from": from, "to": to }),
+        )
+        .await?;
+        notify_status_changed(db, project_id, task_id, Some(user_id), &from, &to).await?;
+    }
+    if let Some(new_rule) = payload.require_all_assignees_done
+        && new_rule != before.require_all_assignees_done
+    {
+        record_activity(
+            db,
+            task_id,
+            Some(user_id),
+            "completion_rule_changed",
+            serde_json::json!({ "require_all_assignees_done": new_rule }),
+        )
+        .await?;
+    }
+    if let Some(new_priority) = payload.priority
+        && new_priority != before.priority
+    {
+        record_activity(
+            db,
+            task_id,
+            Some(user_id),
+            "priority_changed",
+            serde_json::json!({
+                "from": priority_label(before.priority),
+                "to": priority_label(new_priority),
+            }),
+        )
+        .await?;
+    }
+    if payload.clear_task_type_id || payload.task_type_id.is_some() {
+        let new_type_id = if payload.clear_task_type_id {
+            None
+        } else {
+            payload.task_type_id.or(before.task_type_id)
+        };
+        if new_type_id != before.task_type_id {
+            let from = task_types::task_type_name(db, before.task_type_id).await?;
+            let to = task_types::task_type_name(db, new_type_id).await?;
+            record_activity(
+                db,
+                task_id,
+                Some(user_id),
+                "task_type_changed",
+                serde_json::json!({ "from": from, "to": to }),
+            )
+            .await?;
+        }
+    }
+    if payload.clear_soft_deadline || payload.soft_deadline.is_some() {
+        let before_soft = before.soft_deadline.map(|dt| dt.with_timezone(&Utc));
+        let new_soft = if payload.clear_soft_deadline {
+            None
+        } else {
+            payload.soft_deadline.or(before_soft)
+        };
+        if new_soft != before_soft {
+            record_activity(
+                db,
+                task_id,
+                Some(user_id),
+                "deadline_changed",
+                serde_json::json!({
+                    "field": "soft_deadline",
+                    "from": before_soft,
+                    "to": new_soft,
+                }),
+            )
+            .await?;
+        }
+    }
+    if payload.clear_hard_deadline || payload.hard_deadline.is_some() {
+        let before_hard = before.hard_deadline.map(|dt| dt.with_timezone(&Utc));
+        let new_hard = if payload.clear_hard_deadline {
+            None
+        } else {
+            payload.hard_deadline.or(before_hard)
+        };
+        if new_hard != before_hard {
+            record_activity(
+                db,
+                task_id,
+                Some(user_id),
+                "deadline_changed",
+                serde_json::json!({
+                    "field": "hard_deadline",
+                    "from": before_hard,
+                    "to": new_hard,
+                }),
+            )
+            .await?;
+        }
+    }
+    if payload.clear_planned_start_on || payload.planned_start_on.is_some() {
+        let new_start = if payload.clear_planned_start_on {
+            None
+        } else {
+            payload.planned_start_on.or(before.planned_start_on)
+        };
+        if new_start != before.planned_start_on {
+            // deadline_changed に相乗りすると画面が「期限を変更」と表示するので別の種別にする
+            record_activity(
+                db,
+                task_id,
+                Some(user_id),
+                "planned_start_changed",
+                serde_json::json!({
+                    "from": before.planned_start_on,
+                    "to": new_start,
+                }),
+            )
+            .await?;
+        }
+    }
+    if let Some(archived) = payload.is_archived
+        && archived != before.is_archived
+    {
+        let event_type = if archived { "archived" } else { "unarchived" };
+        record_activity(
+            db,
+            task_id,
+            Some(user_id),
+            event_type,
+            serde_json::json!({}),
+        )
+        .await?;
+    }
+    let _ = project_id;
+    Ok(())
+}
+
+/// `ancestor_id` が `descendant_id` の祖先か（parent_task_id リンクを上方向に
+/// 辿って到達するか）を判定する。`ancestor_id == descendant_id` の場合も true。
+/// parent_task_id に循環を作る更新を防ぐために使用する。
+async fn is_ancestor_of<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    ancestor_id: Uuid,
+    descendant_id: Uuid,
+) -> Result<bool, AppError> {
+    if ancestor_id == descendant_id {
+        return Ok(true);
+    }
+    let mut visited: HashSet<Uuid> = HashSet::new();
+    let mut current = descendant_id;
+    loop {
+        if !visited.insert(current) {
+            return Ok(false);
+        }
+        let node = tasks::Entity::find_by_id(current)
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .one(db)
+            .await?;
+        match node.and_then(|t| t.parent_task_id) {
+            None => return Ok(false),
+            Some(parent_id) => {
+                if parent_id == ancestor_id {
+                    return Ok(true);
+                }
+                current = parent_id;
+            }
+        }
+    }
+}
+
+/// タスクを 1 件更新する。戻り値の bool は「Issue への書き戻しの印を立てた」
+/// （呼び出し側がコミット後にジョブを積む）。
+pub async fn update_task(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    task_id: Uuid,
+    actor_id: Uuid,
+    payload: &UpdateTaskRequest,
+) -> Result<(tasks::Model, bool), AppError> {
+    let parent_changes = payload.clear_parent_task_id || payload.parent_task_id.is_some();
+    let txn = if parent_changes {
+        db.begin_with_config(Some(IsolationLevel::Serializable), None)
+            .await?
+    } else {
+        db.begin().await?
+    };
+
+    // 種別は確かめるだけで、ロックは取らない（`milestone_id` と同じ。service::task_types の方針）。確認のあとに
+    // 削除されたら FK が更新を弾き、assignment_error が 404 にする
+    if !payload.clear_task_type_id
+        && let Some(type_id) = payload.task_type_id
+    {
+        task_types::find_in_project(&txn, project_id, type_id).await?;
+    }
+
+    // スプリント完了・一括割り当てと同じく、スプリント → タスクの順にロックする。
+    if !payload.clear_sprint_id
+        && let Some(sprint_id) = payload.sprint_id
+    {
+        let sprint = sprints::Entity::find_by_id(sprint_id)
+            .filter(sprints::Column::ProjectId.eq(project_id))
+            .lock(LockType::Update)
+            .one(&txn)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        if sprint.status == sprints::SprintStatus::Completed {
+            return Err(AppError::Conflict);
+        }
+    }
+
+    // 本体・ラベル・担当者のスナップショットを同じロックの下で取得する。
+    let task = tasks::Entity::find_by_id(task_id)
+        .filter(tasks::Column::ProjectId.eq(project_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .lock(LockType::Update)
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let task_snapshot = task.clone();
+    let existing_soft = task.soft_deadline.map(|dt| dt.with_timezone(&Utc));
+    let existing_hard = task.hard_deadline.map(|dt| dt.with_timezone(&Utc));
+    if let Some(ref assignees) = payload.assignees {
+        for assignee in assignees {
+            if assignee.role.is_empty() {
+                return Err(AppError::BadRequest);
+            }
+            require_project_access(&txn, tenant_id, project_id, assignee.user_id).await?;
+        }
+    }
+
+    let mut active: tasks::ActiveModel = task.into();
+    // ステータスが変わるときの (変更前が完了, 変更後が完了)。担当者ごとの完了の判定に使う
+    let mut status_move: Option<(bool, bool)> = None;
+    if let Some(ref v) = payload.title {
+        active.title = Set(v.clone());
+    }
+    if payload.clear_description {
+        active.description = Set(None);
+    } else if let Some(ref v) = payload.description {
+        active.description = Set(Some(v.clone()));
+    }
+    if let Some(v) = payload.status_id {
+        let status = project_statuses::Entity::find_by_id(v)
+            .filter(project_statuses::Column::ProjectId.eq(project_id))
+            .one(&txn)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        if v != task_snapshot.status_id {
+            let was_done = project_statuses::Entity::find_by_id(task_snapshot.status_id)
+                .one(&txn)
+                .await?
+                .is_some_and(|old| old.is_done());
+            status_move = Some((was_done, status.is_done()));
+        }
+        if status.is_done() {
+            ensure_required_custom_fields(
+                &txn,
+                project_id,
+                task_id,
+                payload.custom_field_values.as_deref(),
+            )
+            .await?;
+        }
+        active.completed_at = if status.is_done() {
+            match active.completed_at.clone() {
+                sea_orm::ActiveValue::Set(Some(completed_at))
+                | sea_orm::ActiveValue::Unchanged(Some(completed_at)) => Set(Some(completed_at)),
+                _ => Set(Some(chrono::Utc::now().into())),
+            }
+        } else {
+            Set(None)
+        };
+        active.status_id = Set(v);
+    }
+    if let Some(v) = payload.require_all_assignees_done {
+        active.require_all_assignees_done = Set(v);
+    }
+    if let Some(v) = payload.priority {
+        active.priority = Set(v);
+    }
+    if let Some(v) = payload.progress_pct {
+        active.progress_pct = Set(v);
+    }
+    if payload.clear_milestone_id {
+        active.milestone_id = Set(None);
+    } else if let Some(v) = payload.milestone_id {
+        milestones::Entity::find_by_id(v)
+            .filter(milestones::Column::ProjectId.eq(project_id))
+            .one(&txn)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        active.milestone_id = Set(Some(v));
+    }
+    // 外す指定が値の指定より優先される（`clear_*` の他の項目と同じ）
+    if payload.clear_task_type_id {
+        active.task_type_id = Set(None);
+    } else if let Some(v) = payload.task_type_id {
+        // 確認は、タスク行を取る前に済ませている
+        active.task_type_id = Set(Some(v));
+    }
+    if payload.clear_sprint_id {
+        active.sprint_id = Set(None);
+    } else if let Some(v) = payload.sprint_id {
+        active.sprint_id = Set(Some(v));
+    }
+    if payload.clear_soft_deadline {
+        active.soft_deadline = Set(None);
+    } else if let Some(v) = payload.soft_deadline {
+        active.soft_deadline = Set(Some(v.into()));
+    }
+    if payload.clear_hard_deadline {
+        active.hard_deadline = Set(None);
+    } else if let Some(v) = payload.hard_deadline {
+        active.hard_deadline = Set(Some(v.into()));
+    }
+    if payload.clear_planned_start_on {
+        active.planned_start_on = Set(None);
+    } else if let Some(v) = payload.planned_start_on {
+        active.planned_start_on = Set(Some(v));
+    }
+
+    let effective_soft = if payload.clear_soft_deadline {
+        None
+    } else if let Some(v) = payload.soft_deadline {
+        Some(v)
+    } else {
+        existing_soft
+    };
+    let effective_hard = if payload.clear_hard_deadline {
+        None
+    } else if let Some(v) = payload.hard_deadline {
+        Some(v)
+    } else {
+        existing_hard
+    };
+    if let (Some(s), Some(h)) = (effective_soft, effective_hard)
+        && s >= h
+    {
+        return Err(AppError::BadRequest);
+    }
+
+    if payload.clear_estimated_minutes {
+        active.estimated_minutes = Set(None);
+    } else if let Some(v) = payload.estimated_minutes {
+        active.estimated_minutes = Set(Some(v));
+    }
+    if let Some(v) = payload.is_archived {
+        active.is_archived = Set(v);
+    }
+    active.updated_at = Set(chrono::Utc::now().into());
+
+    if payload.label_ids.is_some()
+        || !payload.add_label_ids.is_empty()
+        || !payload.remove_label_ids.is_empty()
+    {
+        let before_labels = task_label_entries(&txn, task_id).await?;
+        let mut unique = payload
+            .label_ids
+            .clone()
+            .unwrap_or_else(|| before_labels.iter().map(|(id, _)| *id).collect());
+        unique.extend(&payload.add_label_ids);
+        unique.sort();
+        unique.dedup();
+        // 除去が最後。同じ ID を追加・除去した場合は除去を優先する。
+        unique.retain(|id| !payload.remove_label_ids.contains(id));
+        if !unique.is_empty() {
+            let in_project = labels::Entity::find()
+                .filter(labels::Column::Id.is_in(unique.clone()))
+                .filter(labels::Column::ProjectId.eq(project_id))
+                .all(&txn)
+                .await?;
+            if in_project.len() != unique.len() {
+                return Err(AppError::BadRequest);
+            }
+        }
+        task_labels::Entity::delete_many()
+            .filter(task_labels::Column::TaskId.eq(task_id))
+            .exec(&txn)
+            .await?;
+        for lid in unique {
+            task_labels::ActiveModel {
+                task_id: Set(task_id),
+                label_id: Set(lid),
+            }
+            .insert(&txn)
+            .await?;
+        }
+        let after_labels = task_label_entries(&txn, task_id).await?;
+        record_label_diff(&txn, task_id, Some(actor_id), &before_labels, &after_labels).await?;
+    }
+
+    if parent_changes {
+        let fresh = tasks::Entity::find_by_id(task_id)
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .one(&txn)
+            .await?
+            .ok_or(AppError::NotFound)?;
+
+        if payload.clear_parent_task_id {
+            active.parent_task_id = Set(None);
+        } else if let Some(new_parent_id) = payload.parent_task_id {
+            if new_parent_id == fresh.id {
+                return Err(AppError::Conflict);
+            }
+            if is_ancestor_of(&txn, project_id, fresh.id, new_parent_id).await? {
+                return Err(AppError::Conflict);
+            }
+            tasks::Entity::find_by_id(new_parent_id)
+                .filter(tasks::Column::ProjectId.eq(project_id))
+                .filter(tasks::Column::DeletedAt.is_null())
+                .one(&txn)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            active.parent_task_id = Set(Some(new_parent_id));
+        }
+    }
+    let updated = active
+        .update(&txn)
+        .await
+        .map_err(task_types::assignment_error)?;
+    if let Some(ref desired) = payload.assignees {
+        let current = task_assignees::Entity::find()
+            .filter(task_assignees::Column::TaskId.eq(task_id))
+            .all(&txn)
+            .await?;
+        let mut seen = HashSet::new();
+        for assignee in desired {
+            if !seen.insert(assignee.user_id)
+                || current.iter().any(|old| old.user_id == assignee.user_id)
+            {
+                continue;
+            }
+            task_assignees::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                task_id: Set(task_id),
+                user_id: Set(assignee.user_id),
+                role: Set(assignee.role.clone()),
+                assigned_at: Set(chrono::Utc::now().into()),
+                completed_at: Set(None),
+            }
+            .insert(&txn)
+            .await?;
+            record_activity(
+                &txn,
+                task_id,
+                Some(actor_id),
+                "assignee_added",
+                serde_json::json!({ "user_id": assignee.user_id, "role": assignee.role }),
+            )
+            .await?;
+            notify_assigned(
+                &txn,
+                project_id,
+                task_id,
+                assignee.user_id,
+                actor_id,
+                &assignee.role,
+            )
+            .await?;
+        }
+        for assignee in current {
+            if !seen.contains(&assignee.user_id) {
+                task_assignees::Entity::delete_by_id(assignee.id)
+                    .exec(&txn)
+                    .await?;
+                record_activity(
+                    &txn,
+                    task_id,
+                    Some(actor_id),
+                    "assignee_removed",
+                    serde_json::json!({ "user_id": assignee.user_id }),
+                )
+                .await?;
+            }
+        }
+    }
+
+    // 担当者ごとの完了。担当者の置き換えと同じ要求で完了へ移す場合に、置き換え後の担当者で判定する
+    if status_move == Some((false, true)) {
+        crate::task_completion::ensure_can_enter_done(&txn, &updated).await?;
+    }
+    if status_move == Some((true, false))
+        || (task_snapshot.require_all_assignees_done && !updated.require_all_assignees_done)
+    {
+        crate::task_completion::reset_assignee_completions(&txn, task_id).await?;
+    }
+
+    // 説明文のメンション。編集では、編集前に無く新しく増えた印の者だけに通知する
+    if !payload.clear_description
+        && let Some(ref description) = payload.description
+    {
+        let old_mentioned = match task_snapshot.description.as_deref() {
+            Some(old) => extract_mentions(&txn, old, project_id).await?,
+            None => vec![],
+        };
+        let added: Vec<Uuid> = extract_mentions(&txn, description, project_id)
+            .await?
+            .into_iter()
+            .filter(|id| !old_mentioned.contains(id))
+            .collect();
+        notify_description_mentioned(&txn, project_id, task_id, &added, actor_id).await?;
+    }
+
+    record_task_field_activities(&txn, task_id, actor_id, project_id, &task_snapshot, payload)
+        .await?;
+    crate::task_description_revisions::record(
+        &txn,
+        task_id,
+        task_snapshot.description.as_deref(),
+        task_snapshot.updated_at,
+        updated.description.as_deref(),
+        Some(actor_id),
+    )
+    .await?;
+    if let Some(ref values) = payload.custom_field_values {
+        upsert_task_custom_field_values(&txn, project_id, task_id, values).await?;
+    }
+    let linked = crate::github::sync::mark_pending_push(&txn, task_id).await?;
+    txn.commit().await?;
+    Ok((updated, linked))
+}
+
+/// 一括更新の 1 件ぶん（1 件 1 トランザクション）。戻り値の bool は `update_task` と同じ。
+pub async fn bulk_update_one(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    task_id: Uuid,
+    user_id: Uuid,
+    update: &BulkUpdateFields,
+) -> Result<bool, AppError> {
+    let txn = db.begin().await?;
+    // 担当者ごとの完了の判定がずれないよう、タスク行をロックしてから読む
+    let task = crate::task_completion::lock_task(&txn, project_id, task_id).await?;
+    let snapshot = task.clone();
+    let mut active: tasks::ActiveModel = task.into();
+    // ステータスが変わるときの (変更前が完了, 変更後が完了)。担当者ごとの完了の判定に使う
+    let mut status_move: Option<(bool, bool)> = None;
+
+    if let Some(status_id) = update.status_id {
+        // ステータスが変わらない場合は completed_at もアクティビティも更新しない
+        if status_id != snapshot.status_id {
+            let status = project_statuses::Entity::find_by_id(status_id)
+                .filter(project_statuses::Column::ProjectId.eq(project_id))
+                .one(&txn)
+                .await?
+                .ok_or(AppError::NotFound)?;
+            let was_done = project_statuses::Entity::find_by_id(snapshot.status_id)
+                .one(&txn)
+                .await?
+                .is_some_and(|old| old.is_done());
+            status_move = Some((was_done, status.is_done()));
+            active.status_id = Set(status_id);
+            // 単体更新 API と同じルール: done 状態なら既存 completed_at を保持、なければ now()
+            active.completed_at = if status.is_done() {
+                Set(Some(
+                    snapshot
+                        .completed_at
+                        .unwrap_or_else(|| chrono::Utc::now().into()),
+                ))
+            } else {
+                Set(None)
+            };
+            let from = status_name(&txn, snapshot.status_id).await?;
+            let to = status_name(&txn, status_id).await?;
+            record_activity(
+                &txn,
+                task_id,
+                Some(user_id),
+                "status_changed",
+                serde_json::json!({ "from": from, "to": to }),
+            )
+            .await?;
+        }
+    }
+
+    if update.clear_sprint_id {
+        active.sprint_id = Set(None);
+    } else if let Some(sprint_id) = update.sprint_id {
+        sprints::Entity::find_by_id(sprint_id)
+            .filter(sprints::Column::ProjectId.eq(project_id))
+            .one(&txn)
+            .await?
+            .ok_or(AppError::NotFound)?;
+        active.sprint_id = Set(Some(sprint_id));
+    }
+
+    active.updated_at = Set(chrono::Utc::now().into());
+    let updated = active.update(&txn).await?;
+
+    if let Some(assignee_id) = update.assignee_id {
+        require_project_access(&txn, tenant_id, project_id, assignee_id).await?;
+        let exists = task_assignees::Entity::find()
+            .filter(task_assignees::Column::TaskId.eq(task_id))
+            .filter(task_assignees::Column::UserId.eq(assignee_id))
+            .one(&txn)
+            .await?
+            .is_some();
+        if !exists {
+            task_assignees::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                task_id: Set(task_id),
+                user_id: Set(assignee_id),
+                role: Set("assignee".into()),
+                assigned_at: Set(chrono::Utc::now().into()),
+                completed_at: Set(None),
+            }
+            .insert(&txn)
+            .await?;
+            record_activity(
+                &txn,
+                task_id,
+                Some(user_id),
+                "assignee_added",
+                serde_json::json!({ "user_id": assignee_id }),
+            )
+            .await?;
+        }
+    }
+
+    // 担当者ごとの完了。同じ要求で足した担当者も含めて判定する
+    match status_move {
+        Some((false, true)) => {
+            crate::task_completion::ensure_can_enter_done(&txn, &updated).await?;
+        }
+        Some((true, false)) => {
+            crate::task_completion::reset_assignee_completions(&txn, task_id).await?;
+        }
+        _ => {}
+    }
+
+    // ラベル変更の前後スナップショット。実際に集合が変わったときだけ記録する。
+    // ラベルを変える入力が増えたら、この判定式に足すこと。
+    // ここを忘れると記録だけが静かに欠ける
+    let labels_will_change = update.add_label_ids.is_some() || update.remove_label_ids.is_some();
+    let before_labels = if labels_will_change {
+        Some(task_label_entries(&txn, task_id).await?)
+    } else {
+        None
+    };
+
+    if let Some(ref label_ids) = update.add_label_ids {
+        let mut unique = label_ids.clone();
+        unique.sort();
+        unique.dedup();
+        if !unique.is_empty() {
+            let in_project = labels::Entity::find()
+                .filter(labels::Column::Id.is_in(unique.clone()))
+                .filter(labels::Column::ProjectId.eq(project_id))
+                .all(&txn)
+                .await?;
+            if in_project.len() != unique.len() {
+                return Err(AppError::BadRequest);
+            }
+            for lid in unique {
+                let exists = task_labels::Entity::find()
+                    .filter(task_labels::Column::TaskId.eq(task_id))
+                    .filter(task_labels::Column::LabelId.eq(lid))
+                    .one(&txn)
+                    .await?
+                    .is_some();
+                if !exists {
+                    task_labels::ActiveModel {
+                        task_id: Set(task_id),
+                        label_id: Set(lid),
+                    }
+                    .insert(&txn)
+                    .await?;
+                }
+            }
+        }
+    }
+
+    if let Some(ref label_ids) = update.remove_label_ids {
+        let mut unique = label_ids.clone();
+        unique.sort();
+        unique.dedup();
+        if !unique.is_empty() {
+            task_labels::Entity::delete_many()
+                .filter(task_labels::Column::TaskId.eq(task_id))
+                .filter(task_labels::Column::LabelId.is_in(unique))
+                .exec(&txn)
+                .await?;
+        }
+    }
+
+    if let Some(before_labels) = before_labels {
+        let after_labels = task_label_entries(&txn, task_id).await?;
+        record_label_diff(&txn, task_id, Some(user_id), &before_labels, &after_labels).await?;
+    }
+
+    let linked = crate::github::sync::mark_pending_push(&txn, task_id).await?;
+    txn.commit().await?;
+    Ok(linked)
+}

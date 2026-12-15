@@ -10,7 +10,7 @@ use crate::error::AppError;
 use entity::{labels, project_task_types, task_assignees, task_labels, tasks, users};
 use payload::labels::LabelResponse;
 use payload::task_types::TaskTypeResponse;
-use payload::tasks::{TaskAssigneeSummary, TaskBlockerRef, TaskResponse};
+use payload::tasks::{TaskAssigneeSummary, TaskBlockerRef, TaskDetailResponse, TaskResponse};
 use payload::users::UserSummary;
 
 fn sort_task_labels(task_labels: &mut [LabelResponse]) {
@@ -230,6 +230,54 @@ pub async fn build_task_response<C: ConnectionTrait>(
     responses
         .pop()
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty task response batch")))
+}
+
+pub async fn build_task_detail_response<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    task: tasks::Model,
+    viewer_id: Uuid,
+) -> Result<TaskDetailResponse, AppError> {
+    let mut responses = build_task_detail_responses(db, project_id, vec![task], viewer_id).await?;
+    responses
+        .pop()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty task detail batch")))
+}
+
+/// 複数タスクの詳細を、タスクの数によらない回数の問い合わせでまとめて組む（入力と同じ並び）。
+pub async fn build_task_detail_responses<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    tasks: Vec<tasks::Model>,
+    viewer_id: Uuid,
+) -> Result<Vec<TaskDetailResponse>, AppError> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let task_ids: Vec<Uuid> = tasks.iter().map(|task| task.id).collect();
+    let descriptions: Vec<Option<String>> =
+        tasks.iter().map(|task| task.description.clone()).collect();
+    let description_refs: Vec<Option<&str>> = descriptions.iter().map(Option::as_deref).collect();
+    // 互いに独立なので並べて引く
+    let (mut custom_field_values, mentions, mut reactions, mut attachments, task_responses) = tokio::try_join!(
+        crate::custom_fields::load_tasks_custom_field_values(db, project_id, &task_ids),
+        // 説明文の印（`<@利用者ID>`）から id → 表示情報を引く（コメントの `mentions` と同じ形）
+        crate::mentions::resolve_per_body(db, project_id, &description_refs),
+        crate::reactions::summaries_for_tasks(db, &task_ids, viewer_id),
+        crate::task_attachments::list_for_tasks(db, &task_ids),
+        build_task_responses(db, tasks),
+    )?;
+    Ok(task_responses
+        .into_iter()
+        .zip(mentions)
+        .map(|(task, mentions)| TaskDetailResponse {
+            custom_field_values: custom_field_values.remove(&task.id).unwrap_or_default(),
+            reactions: reactions.remove(&task.id).unwrap_or_default(),
+            attachments: attachments.remove(&task.id).unwrap_or_default(),
+            mentions,
+            task,
+        })
+        .collect())
 }
 
 #[cfg(test)]
