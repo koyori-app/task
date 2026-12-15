@@ -6245,7 +6245,7 @@
             }
           },
           "404": {
-            "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）",
+            "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）",
             "content": {
               "application/json": {
                 "schema": {
@@ -6315,7 +6315,7 @@
             }
           },
           "404": {
-            "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）",
+            "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）",
             "content": {
               "application/json": {
                 "schema": {
@@ -12289,7 +12289,7 @@
       "post": {
         "tags": ["Tenant Invitations"],
         "summary": "メールで招待する",
-        "description": "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。",
+        "description": "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。Admin の招待を出せるのはオーナーだけ（違えば 403）。",
         "operationId": "create_invitation",
         "parameters": [
           {
@@ -12539,7 +12539,7 @@
       "post": {
         "tags": ["Tenant Invitations"],
         "summary": "招待メールを送り直す",
-        "description": "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。",
+        "description": "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。Admin の招待を送り直せるのはオーナーだけ（違えば 403）。",
         "operationId": "resend_invitation",
         "parameters": [
           {
@@ -12777,6 +12777,7 @@
       "post": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーを追加",
+        "description": "Admin として追加できるのはオーナーだけ（違えば 403）。",
         "operationId": "add_member",
         "parameters": [
           {
@@ -12900,7 +12901,7 @@
       "put": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーの権限・所属を変更",
-        "description": "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。",
+        "description": "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。Admin への昇格と、他の Admin の降格はオーナーだけができる（違えば 403）。自分の Admin は自分で降ろせる。",
         "operationId": "update_member",
         "parameters": [
           {
@@ -13022,6 +13023,7 @@
       "delete": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーを削除",
+        "description": "他の Admin を外せるのはオーナーだけ（違えば 403）。Admin が自分を外すことはできる。",
         "operationId": "remove_member",
         "parameters": [
           {
