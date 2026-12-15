@@ -20,4 +20,4 @@ pnpm build && pnpm preview # 検索は build の索引を読むので preview �
 
 ## 公開
 
-https://docs.koyori.app に出す。Cloudflare Pages の `koyori` プロジェクト（https://koyori.pages.dev ）でビルドする。ビルド設定はダッシュボードにある: ルート `docs`、コマンド `pnpm build`、出力 `dist`、`NODE_VERSION` は 22.12 以上。
+https://docs.koyori.app に出す。Cloudflare Pages の `koyori` プロジェクト（https://koyori.pages.dev ）でビルドする。ビルド設定はダッシュボードにある: ルート `docs`、コマンド `pnpm build`、出力 `dist`。Node の版は `docs/.node-version` で固定する（nimbus-docs 0.20 以降は Node 22.23.4 以上が必要。リポジトリ直下の `.node-version` と同じ版に揃える）。ダッシュボード側に `NODE_VERSION` が設定されているとそちらが優先されるため、設定する場合は 22.23.4 以上にすること。
