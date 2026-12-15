@@ -1104,7 +1104,9 @@ async fn tenant_admin_edits_member_org_profile() {
     assert_eq!(profile["position"], "課長");
     assert_eq!(profile["team"], "基盤");
 
-    // role だけの PUT（降格）で 3 欄は消えない
+    // role だけの PUT（降格）で 3 欄は消えない。Admin を降格できるのはオーナーだけ（TASK-738）
+    app.reset_session_client();
+    app.login_session(&owner.email, &owner.password).await;
     let res = app
         .put_json_with_session(&target_path, serde_json::json!({ "role": "Member" }))
         .await;
@@ -1113,6 +1115,8 @@ async fn tenant_admin_edits_member_org_profile() {
     assert_eq!(body["role"], "Member");
     assert_eq!(body["department"], "開発部");
     assert_eq!(body["team"], "基盤");
+    app.reset_session_client();
+    app.login_session(&admin.email, &admin.password).await;
 
     // 降格の後に所属だけを保存しても、role は Member のまま（古い role で巻き戻さない）
     let res = app

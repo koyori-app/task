@@ -130,6 +130,7 @@ pub async fn list_received_invitations<C: ConnectionTrait>(
         .as_deref()
         .map(decode_cursor::<ReceivedInvitationCursor>)
         .transpose()?;
+    // 招待者の条件は `TenantRole::can_manage_role` と同じ規則（`$4` は `Admin`）
     let filters = r#"
         FROM tenant_invitations i
         JOIN tenants t ON t.id = i.tenant_id
@@ -142,7 +143,7 @@ pub async fn list_received_invitations<C: ConnectionTrait>(
           AND EXISTS (
               SELECT 1 FROM tenant_members m
               WHERE m.tenant_id = i.tenant_id AND m.user_id = i.invited_by
-                AND (m.role = 'Owner' OR m.role = $4)
+                AND (m.role = 'Owner' OR (m.role = $4 AND i.role <> $4))
           )
         "#;
     let filter_values = [
@@ -274,11 +275,11 @@ pub async fn is_member_email<C: ConnectionTrait>(
         .is_some())
 }
 
-/// 招待者が今もテナントのオーナーか `Admin` か。
+/// 招待者が今もこの招待のロールを付けられるか（`Admin` の招待はオーナーだけ、ほかは `Admin` も）。
 ///
-/// 発行時は `require_invitation_admin` で確かめるが、降格・除名は保留中の招待に手を付けない。
-/// 承諾・プレビュー・送信の側で確かめないと、外される前に出しておいた招待で（自分の別アドレスを
-/// `Admin` として招待しておけば）外された後に戻れてしまう。テナントが無ければ `false`。
+/// 発行時は `require_invitation_admin` と `require_can_manage_role` で確かめるが、降格・除名は保留中の招待に手を付けない。
+/// 承諾・プレビュー・送信の側で確かめないと、外される前に（自分の別アドレスへ）出しておいた招待で、
+/// 外された後に戻れてしまう。テナントが無ければ `false`。
 pub async fn inviter_still_admin<C: ConnectionTrait>(
     db: &C,
     invitation: &tenant_invitations::Model,
@@ -319,7 +320,7 @@ async fn check_inviter<C: ConnectionTrait>(
     Ok(member
         .one(db)
         .await?
-        .is_some_and(|member| member.role.can_administer()))
+        .is_some_and(|member| member.role.can_manage_role(&invitation.role)))
 }
 
 /// トークンに対応する招待。期限切れも返す（呼び出し側で 410 と 404 を分けるため）。
@@ -407,7 +408,7 @@ pub async fn ensure_pending<C: ConnectionTrait>(
 }
 
 /// トークンから保留中の招待を引く。無ければ 404（取り消し・承諾済み・発行し直し・招待者が
-/// `Admin` でなくなったものを含む）、期限切れなら 410。
+/// そのロールを付けられなくなったものを含む）、期限切れなら 410。
 pub async fn pending_by_token<C: ConnectionTrait>(
     db: &C,
     token: &str,

@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, TransactionTrait,
+    EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 
-use crate::access::{explicit_member_project_ids, visible_project_ids};
+use crate::access::{explicit_member_project_ids, require_can_manage_role, visible_project_ids};
 use crate::drive::is_tenant_owner;
 use common::db::is_postgres_unique_violation;
 use common::error::AppError;
@@ -35,12 +35,18 @@ async fn find_member_row<C: ConnectionTrait>(
         .await?)
 }
 
-async fn find_member<C: ConnectionTrait>(
-    db: &C,
+/// 対象の行を `FOR UPDATE` で押さえて引く。今のロールの判定と書き込みの間に、
+/// 並んだ昇格・降格を挟ませない。
+async fn find_member_for_update<C: ConnectionTrait>(
+    txn: &C,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<tenant_members::Model, AppError> {
-    find_member_row(db, tenant_id, user_id)
+    tenant_members::Entity::find()
+        .filter(tenant_members::Column::TenantId.eq(tenant_id))
+        .filter(tenant_members::Column::UserId.eq(user_id))
+        .lock_exclusive()
+        .one(txn)
         .await?
         .ok_or(AppError::NotFound)
 }
@@ -103,10 +109,11 @@ pub async fn user_profile<C: ConnectionTrait>(
     Ok((user, member))
 }
 
-/// テナントにメンバーを足す。既にメンバーなら `Conflict`。
+/// テナントにメンバーを足す。既にメンバーなら `Conflict`。`Admin` として足せるのはオーナーだけ。
 pub async fn add_member<C: ConnectionTrait>(
     db: &C,
     tenant_id: TenantId,
+    actor_id: Uuid,
     user_id: Uuid,
     role: TenantRole,
 ) -> Result<(tenant_members::Model, users::Model), AppError> {
@@ -128,6 +135,7 @@ pub async fn add_member<C: ConnectionTrait>(
             "owner-role-not-assignable".into(),
         ));
     }
+    require_can_manage_role(db, tenant_id, actor_id, &role).await?;
     // 二重追加は UNIQUE (tenant_id, user_id) に任せる。
     // 事前に引いてから INSERT すると、同時に 2 回追加されたときに 500 になる
     let member = match (tenant_members::ActiveModel {
@@ -150,20 +158,25 @@ pub async fn add_member<C: ConnectionTrait>(
 }
 
 /// メンバーのロール・所属を変える。省略した欄は変えない。
-pub async fn update_member<C: ConnectionTrait>(
-    db: &C,
+///
+/// `Admin` の付け外しはオーナーだけ（自分の `Admin` を降ろすのは除く）。ロールが動かない
+/// 更新では見ないので、他の Admin の所属は Admin も変えられる。
+pub async fn update_member(
+    db: &DatabaseConnection,
     tenant_id: TenantId,
     actor_id: Uuid,
     user_id: Uuid,
     payload: UpdateTenantMemberRequest,
 ) -> Result<(tenant_members::Model, users::Model), AppError> {
-    let member = find_member(db, tenant_id.into(), user_id).await?;
+    let tenant_id: Uuid = tenant_id.into();
+    let txn = db.begin().await?;
+    let member = find_member_for_update(&txn, tenant_id, user_id).await?;
     // オーナーの行は本人だけが触れる（Admin に所属もロールも変えさせない）
     if member.role.is_owner() && actor_id != user_id {
         return Err(AppError::Forbidden);
     }
     let user = users::Entity::find_by_id(user_id)
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or_else(|| anyhow::anyhow!("tenant member {user_id} has no user row"))?;
     if user.is_bot()
@@ -184,6 +197,13 @@ pub async fn update_member<C: ConnectionTrait>(
             "owner-role-not-assignable".into(),
         ));
     }
+    if let Some(next) = payload.role.as_ref().filter(|next| **next != member.role) {
+        require_can_manage_role(&txn, tenant_id, actor_id, next).await?;
+        // 自分のロールは手放せる。付ける側（上の行）に本人の例外は無い
+        if actor_id != user_id {
+            require_can_manage_role(&txn, tenant_id, actor_id, &member.role).await?;
+        }
+    }
     let mut active: tenant_members::ActiveModel = member.into();
     if let Some(role) = payload.role {
         active.role = Set(role);
@@ -197,27 +217,20 @@ pub async fn update_member<C: ConnectionTrait>(
     if let Some(team) = payload.team {
         active.team = Set(org_profile_value(&team));
     }
-    let updated = active.update(db).await?;
+    let updated = active.update(&txn).await?;
+    txn.commit().await?;
     Ok((updated, user))
 }
 
 /// テナントからメンバーを外す。ボットとオーナーの行は外せない。
+/// 他の `Admin` を外せるのはオーナーだけ（自分が抜けるのは除く）。
 pub async fn remove_member(
     db: &DatabaseConnection,
     tenant_id: TenantId,
+    actor_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
     let tenant_id: Uuid = tenant_id.into();
-    let member = find_member(db, tenant_id, user_id).await?;
-    let user = users::Entity::find_by_id(user_id)
-        .one(db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    // オーナーの行は外せない（テナントの持ち主を失わせない）
-    if user.is_bot() || member.role.is_owner() {
-        return Err(AppError::Forbidden);
-    }
-
     // プロジェクト側の「最後の Admin を残す」判定は、テナントに在籍している Admin だけを
     // 数える（`project_members::would_drop_last_admin`）。除名はその数え方の入力を変えるので、
     // 判定と同じロックの内側で行う。外すと、降格が「まだ B が居る」を読んだ後・書く前に
@@ -230,6 +243,20 @@ pub async fn remove_member(
     // オーナーを無条件で通す）。詳細は `lock_membership_changes` の doc を見る
     let txn = db.begin().await?;
     crate::project_members::lock_membership_changes(&txn, tenant_id).await?;
+
+    let member = find_member_for_update(&txn, tenant_id, user_id).await?;
+    let user = users::Entity::find_by_id(user_id)
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    // オーナーの行は外せない（テナントの持ち主を失わせない）
+    if user.is_bot() || member.role.is_owner() {
+        return Err(AppError::Forbidden);
+    }
+    // 自分から抜けるのは、ロールを問わず許す
+    if actor_id != user_id {
+        require_can_manage_role(&txn, tenant_id, actor_id, &member.role).await?;
+    }
 
     // 除名が消すのはテナント所属（継承）だけ。`project_members` の行はプロジェクト単位の
     // 明示 ACE であり、NTFS / NFSv4 の ACL と同じく継承元と独立して残る

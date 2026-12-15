@@ -1106,9 +1106,9 @@ async fn invitations_from_a_demoted_admin_can_no_longer_be_accepted() {
         .await;
     assert_eq!(added.status(), StatusCode::CREATED);
 
-    // Admin が（外される前に）自分の別アドレスを Admin として招待しておく
+    // Admin が（外される前に）自分の別アドレスを Member として招待しておく
     login(&mut app, &admin).await;
-    let invitation_id = invite_ok(&app, tp.tenant_id, &email, "Admin").await;
+    let invitation_id = invite_ok(&app, tp.tenant_id, &email, "Member").await;
     let token = send_and_take_token(&app, invitation_id, &email).await;
 
     login(&mut app, &owner).await;
@@ -1297,7 +1297,7 @@ async fn invitations_to_someone_who_already_joined_are_neither_sent_nor_resent()
 }
 
 /// 承諾での招待者の確かめは権限の行を押さえる。確かめた直後の降格は承諾の確定まで待たされ、
-/// 「Admin と読んだ後に外され、それでも Admin として入る」すり抜けが起きない。
+/// 「招待者を Admin と読んだ後に外され、それでもその招待で入れる」すり抜けが起きない。
 #[tokio::test]
 async fn accepting_holds_the_inviters_role_until_it_commits() {
     use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -1317,7 +1317,7 @@ async fn accepting_holds_the_inviters_role_until_it_commits() {
         .await;
     assert_eq!(added.status(), StatusCode::CREATED);
     login(&mut app, &admin).await;
-    let invitation_id = invite_ok(&app, tp.tenant_id, &email, "Admin").await;
+    let invitation_id = invite_ok(&app, tp.tenant_id, &email, "Member").await;
     let invitation = tenant_invitations::Entity::find_by_id(invitation_id)
         .one(&app.state.db)
         .await

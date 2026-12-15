@@ -142,12 +142,12 @@ async fn nobody_can_add_or_invite_an_owner() {
     }
     assert_eq!(f.role_of(&extra).await, None);
 
-    // 対照: Admin は Admin として追加でき、Member として招待できる
+    // 対照: Admin は Member として追加でき、Member として招待できる
     let res = f
         .app
         .post_json_with_session(
             &f.members_path(),
-            json!({ "user_id": extra.id, "role": "Admin" }),
+            json!({ "user_id": extra.id, "role": "Member" }),
         )
         .await;
     assert_eq!(res.status(), StatusCode::CREATED);

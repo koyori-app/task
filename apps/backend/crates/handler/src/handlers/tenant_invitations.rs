@@ -1,6 +1,7 @@
 //! テナントへのメール招待（docs/dev/design/tenant-project-authz.md の「招待」）。
 //!
 //! 発行・一覧・取り消し・再送はメンバー管理と同じくオーナーとテナント Admin に許す。
+//! ただし `Admin` の招待の発行と再送はオーナーだけ（`service::access::require_can_manage_role`）。
 //! 承諾は招待先のアドレスでログインしている本人だけ（セッション必須）。
 
 use axum::{
@@ -20,6 +21,7 @@ use entity::{scopes::Scope, users};
 use job::tenant_invitation_email;
 use payload::tenant_invitations::*;
 use payload::tenant_members::TenantMemberResponse;
+use service::access::require_can_manage_role;
 use service::email::normalize_email;
 use service::tenant_invitations::{
     self, is_member_email, list_received_invitations, release_send_slot, try_acquire_send_slot,
@@ -105,7 +107,7 @@ pub async fn list_invitations(
     path = "/",
     tag = "Tenant Invitations",
     summary = "メールで招待する",
-    description = "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。",
+    description = "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。Admin の招待を出せるのはオーナーだけ（違えば 403）。",
     params(("tenant_id" = Uuid, Path, description = "テナントID")),
     request_body = CreateTenantInvitationRequest,
     responses(
@@ -133,6 +135,7 @@ pub async fn create_invitation(
             "owner-role-not-assignable".into(),
         ));
     }
+    require_can_manage_role(&state.db, tenant_id, auth.user_id, &payload.role).await?;
     if is_member_email(&state.db, tenant_id, &email).await? {
         return Err(AppError::ConflictDetail("already-member".into()));
     }
@@ -159,7 +162,7 @@ pub async fn create_invitation(
     path = "/{invitation_id}/resend",
     tag = "Tenant Invitations",
     summary = "招待メールを送り直す",
-    description = "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。",
+    description = "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。Admin の招待を送り直せるのはオーナーだけ（違えば 403）。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("invitation_id" = Uuid, Path, description = "招待ID"),
@@ -179,6 +182,7 @@ pub async fn resend_invitation(
     require_invitation_admin(&state, &auth, tenant_id, Scope::WriteTenant).await?;
     let invitation =
         tenant_invitations::find_in_tenant(&state.db, tenant_id, invitation_id).await?;
+    require_can_manage_role(&state.db, tenant_id, auth.user_id, &invitation.role).await?;
     if users::is_bot_email(&invitation.email) {
         return Err(AppError::Forbidden);
     }
@@ -189,7 +193,7 @@ pub async fn resend_invitation(
     let slot = acquire_send_slot(&state, tenant_id, auth.user_id, &invitation.email).await?;
 
     // 再送した人を招待者にする。元の招待者が外されていても、再送した人は今
-    // require_invitation_admin を通っているので招待者として正当
+    // require_invitation_admin と require_can_manage_role を通っているので招待者として正当
     let resent = tenant_invitation_email::resend_and_enqueue(
         &state.pg_pool,
         tenant_id,
@@ -241,7 +245,7 @@ pub async fn delete_invitation(
     request_body = InvitationTokenRequest,
     responses(
         (status = 200, description = "招待の中身", body = InvitationPreviewResponse),
-        (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）", body = ServerError),
+        (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）", body = ServerError),
         (status = 410, description = "招待の期限が切れている", body = ServerError),
         (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
     )
@@ -272,7 +276,7 @@ pub async fn preview_invitation(
         (status = 201, description = "加わったメンバー", body = TenantMemberResponse),
         (status = 401, description = "ログインが必要です", body = ServerError),
         (status = 403, description = "招待先とログイン中のアドレスが違う（invitation-email-mismatch）", body = ServerError),
-        (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）", body = ServerError),
+        (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）", body = ServerError),
         (status = 409, description = "既にテナントのメンバー（already-member）", body = ServerError),
         (status = 410, description = "招待の期限が切れている", body = ServerError),
         (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),

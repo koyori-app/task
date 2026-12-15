@@ -61,6 +61,22 @@ pub async fn has_tenant_admin_role<C: ConnectionTrait>(
     Ok(member.is_some_and(|m| m.role == TenantRole::Admin))
 }
 
+/// `actor_id` がこのテナントで `role` を付け外しできなければ `Forbidden`。
+///
+/// 規則は [`TenantRole::can_manage_role`]。今のロールを見て判定するときは、対象の行を
+/// 押さえたトランザクションの中で呼ぶ。
+pub async fn require_can_manage_role<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    actor_id: Uuid,
+    role: &TenantRole,
+) -> Result<(), AppError> {
+    match tenant_role(db, tenant_id, actor_id).await? {
+        Some(actor) if actor.can_manage_role(role) => Ok(()),
+        _ => Err(AppError::Forbidden),
+    }
+}
+
 /// テナントのオーナー（`Owner` の行の利用者）。
 pub async fn tenant_owner_id<C: ConnectionTrait>(
     db: &C,

@@ -90,6 +90,7 @@ pub async fn get_user_profile(
     path = "/",
     tag = "Tenant Members",
     summary = "テナントメンバーを追加",
+    description = "Admin として追加できるのはオーナーだけ（違えば 403）。",
     params(("tenant_id" = Uuid, Path, description = "テナントID")),
     request_body = AddTenantMemberRequest,
     responses(
@@ -111,6 +112,7 @@ pub async fn add_member(
     let (member, user) = service::tenant_members::add_member(
         &state.db,
         tenant_id.into(),
+        auth.user_id,
         payload.user_id,
         payload.role,
     )
@@ -128,7 +130,7 @@ pub async fn add_member(
     path = "/{user_id}",
     tag = "Tenant Members",
     summary = "テナントメンバーの権限・所属を変更",
-    description = "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。",
+    description = "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。Admin への昇格と、他の Admin の降格はオーナーだけができる（違えば 403）。自分の Admin は自分で降ろせる。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("user_id" = Uuid, Path, description = "ユーザーID"),
@@ -166,6 +168,7 @@ pub async fn update_member(
     path = "/{user_id}",
     tag = "Tenant Members",
     summary = "テナントメンバーを削除",
+    description = "他の Admin を外せるのはオーナーだけ（違えば 403）。Admin が自分を外すことはできる。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("user_id" = Uuid, Path, description = "ユーザーID"),
@@ -184,7 +187,8 @@ pub async fn remove_member(
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
     require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
 
-    service::tenant_members::remove_member(&state.db, tenant_id.into(), user_id).await?;
+    service::tenant_members::remove_member(&state.db, tenant_id.into(), auth.user_id, user_id)
+        .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

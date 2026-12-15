@@ -34,6 +34,16 @@ impl TenantRole {
     pub fn can_administer(&self) -> bool {
         matches!(self, Self::Owner | Self::Admin)
     }
+
+    /// このロールの人が、他人の `target` というロールを付け外しできるか。
+    /// `Admin` を動かせるのはオーナーだけ（TASK-738）
+    pub fn can_manage_role(&self, target: &TenantRole) -> bool {
+        match self {
+            Self::Owner => true,
+            Self::Admin => matches!(target, Self::Member | Self::Viewer),
+            Self::Member | Self::Viewer => false,
+        }
+    }
 }
 
 pub use super::_generated::tenant_members::*;
@@ -53,5 +63,24 @@ mod tests {
         assert!(Owner.can_administer() && Admin.can_administer());
         assert!(!Member.can_administer() && !Viewer.can_administer());
         assert!(Owner.is_owner() && !Admin.is_owner());
+    }
+
+    #[test]
+    fn only_the_owner_manages_admins() {
+        let targets = [Owner, Admin, Member, Viewer];
+        for (actor, expected) in [
+            (Owner, [true, true, true, true]),
+            (Admin, [false, false, true, true]),
+            (Member, [false; 4]),
+            (Viewer, [false; 4]),
+        ] {
+            assert_eq!(
+                targets
+                    .each_ref()
+                    .map(|target| actor.can_manage_role(target)),
+                expected,
+                "{actor:?}"
+            );
+        }
     }
 }
