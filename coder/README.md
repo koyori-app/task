@@ -11,7 +11,7 @@ coder templates push task -d coder
 
 | 場所 | 中身 |
 |---|---|
-| イメージ（`build/Dockerfile`） | Rust（rustfmt / clippy）、cargo-nextest、cargo-hakari、mold、Node、pnpm（corepack）、ripgrep、gh、jq、psql、tmux、Docker（compose / buildx）、Noto CJK フォント、Playwright の Chromium が要る OS のライブラリ |
+| イメージ（`build/Dockerfile`） | Rust（rustfmt / clippy）、cargo-nextest、cargo-hakari、mold、Node、pnpm（corepack）、ripgrep、gh、jq、psql、Docker（compose / buildx）、Noto CJK フォント、Playwright の Chromium が要る OS のライブラリ |
 | ホーム（初回起動時に `main.tf` の `startup_script` が入れる） | Claude Code、Codex、Cursor CLI（`cursor-agent`） |
 | ホーム（`git-clone` モジュールが入れる） | リポジトリ（`~/works/task`）。既にあれば何もしない |
 
@@ -31,22 +31,6 @@ Rust と Node の版は `build/Dockerfile` の `ARG` で決めている。Renova
    echo -n "<トークン>" | coder secret create claude-token --env CLAUDE_CODE_OAUTH_TOKEN
    ```
 3. コミットに署名するなら GPG 鍵を取り込む
-
-## Remote Control
-
-パラメーター「Claude Code Remote Control」をオンにすると、起動のたびに `~/works/task` で
-`claude remote-control --spawn worktree` を tmux のセッション `rc` に立ち上げる（既にあれば何もしない）。
-claude.ai/code や Claude のプロジェクトから、ssh せずにこのワークスペースでセッションを動かせる。
-セッションごとに git worktree を作るので、同時に動かしても互いの変更はぶつからない。
-
-ユーザーシークレットの `CLAUDE_CODE_OAUTH_TOKEN`（`claude setup-token` のトークン）では Remote Control を開けない。
-最初に一度だけ次を済ませる（資格情報と確認の結果はホームに残る）。ログインしていないと `claude remote-control` は
-エラーで終わり、tmux のセッションも消える。
-
-1. ワークスペースで `env -u CLAUDE_CODE_OAUTH_TOKEN claude auth login` を実行し、claude.ai のアカウントでログインする
-2. ワークスペースを再起動し、`tmux attach -t rc` で信頼と Enable Remote Control の確認に `y` で答えて、Ctrl-b d で抜ける
-
-止めるときは `tmux kill-session -t rc`。パラメーターをオフにすると次の起動から立ち上げない。
 
 ## 注意
 
