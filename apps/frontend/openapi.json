@@ -40463,7 +40463,8 @@
           "user_registration_enabled": {
             "type": ["boolean", "null"]
           }
-        }
+        },
+        "additionalProperties": false
       },
       "UpdateTaskRequest": {
         "type": "object",

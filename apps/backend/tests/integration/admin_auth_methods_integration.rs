@@ -228,6 +228,11 @@ async fn admin_system_settings_drive_quota_is_in_bytes() {
         let res = app.patch_json_with_session(PATH, rejected).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
+    // 拒否: 古い欄名は黙って捨てず 422 で断る
+    let res = app
+        .patch_json_with_session(PATH, serde_json::json!({ "drive_default_quota_mb": 20480 }))
+        .await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body: serde_json::Value = app.get_with_session(PATH).await.json().await.expect("json");
     assert_eq!(quotas(&body), (Some(1536), Some(4096)));
 
