@@ -190,7 +190,7 @@ async fn tenant_icon_update_and_delete_only_clean_up_owned_keys() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     let tenant: serde_json::Value = response.json().await.unwrap();
-    assert_eq!(tenant["icon_url"], "");
+    assert_eq!(tenant["icon_url"], serde_json::Value::Null);
     assert_eq!(tenant["icon_emoji"], "🐱");
     assert_eq!(
         public.get(first).send().await.unwrap().status(),
@@ -452,6 +452,56 @@ async fn create_tenant_duplicate_display_id_returns_409() {
         StatusCode::CONFLICT,
         "duplicate display_id must return 409 Conflict"
     );
+
+    app.cleanup_user(owner.id).await;
+}
+
+/// 画像の無いテナントの `icon_url` は空文字ではなく null。空文字を送っても null のまま
+#[tokio::test]
+async fn tenant_without_icon_has_null_icon_url() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    app.reset_session_client();
+    app.login_session(&owner.email, &owner.password).await;
+
+    let display_id = format!("noicon-{}", &Uuid::new_v4().to_string()[..8]);
+    let created = app
+        .post_json_with_session(
+            "/v1/tenants",
+            serde_json::json!({
+                "display_id": display_id, "name": "no icon", "description": "", "icon_url": ""
+            }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value = created.json().await.unwrap();
+    assert_eq!(created["icon_url"], serde_json::Value::Null);
+    let id = created["id"].as_str().unwrap().to_owned();
+
+    let list: serde_json::Value = app
+        .get_with_session("/v1/tenants")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let listed = list
+        .as_array()
+        .or_else(|| list["items"].as_array())
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == id.as_str())
+        .expect("listed");
+    assert_eq!(listed["icon_url"], serde_json::Value::Null);
+
+    let updated = app
+        .put_json_with_session(
+            &format!("/v1/tenants/{id}"),
+            serde_json::json!({ "icon_url": "" }),
+        )
+        .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated: serde_json::Value = updated.json().await.unwrap();
+    assert_eq!(updated["icon_url"], serde_json::Value::Null);
 
     app.cleanup_user(owner.id).await;
 }

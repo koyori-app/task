@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, steps_down_to};
+use support::{position, rows, scratch_db, steps_down_to};
 
 const OWNER_INDEX: &str = "CREATE UNIQUE INDEX idx_tenant_members_owner ON public.tenant_members \
      USING btree (tenant_id) WHERE ((role)::text = 'Owner'::text)";
@@ -91,7 +91,9 @@ async fn invitation(db: &DatabaseConnection, n: u32, role: &str) -> Result<(), D
 /// - t103: オーナーは t101 と同じ u1。所属はどこにも無い。u2 は Member
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(5)).await.expect("up to 701");
+    Migrator::up(&db, Some(position("m20261210160000_tenant_owner_member")))
+        .await
+        .expect("up to before");
     db.execute_unprepared(&format!(
         "INSERT INTO users (id, username, email)
            SELECT ('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid,

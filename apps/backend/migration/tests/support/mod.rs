@@ -51,6 +51,15 @@ pub async fn versions(db: &DatabaseConnection) -> Vec<String> {
     rows(db, "SELECT version FROM seaql_migrations ORDER BY 1").await
 }
 
+/// `name` の手前までの本数（`Migrator::up(db, Some(n))` で `name` の直前まで流せる）
+pub fn position(name: &str) -> u32 {
+    use migration::{Migrator, MigratorTrait};
+    Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == name)
+        .expect("migration") as u32
+}
+
 /// `name` の migration まで（それ自身を含めて）戻す `Migrator::down` の段数。
 /// 後ろに migration を足しても、試験の段数を直さずに済むよう位置から求める
 pub fn steps_down_to(name: &str) -> u32 {

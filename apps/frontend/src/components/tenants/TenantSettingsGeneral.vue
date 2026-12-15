@@ -34,7 +34,7 @@ function editableValues(tenant: TenantResponse) {
   return {
     name: tenant.name,
     description: tenant.description,
-    iconUrl: tenant.icon_url,
+    iconUrl: tenant.icon_url ?? '',
     emoji: tenant.icon_emoji ?? null,
   };
 }

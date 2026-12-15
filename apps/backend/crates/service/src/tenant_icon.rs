@@ -60,7 +60,10 @@ pub async fn update_tenant(
     if let Some(description) = payload.description {
         active.description = Set(description);
     }
-    if let Some(url) = payload.icon_url
+    // 空文字は画像を外す（NULL）。画像の無いテナントへの空文字は変化なしとして書かない
+    if let Some(url) = payload
+        .icon_url
+        .map(|url| Some(url).filter(|url| !url.is_empty()))
         && url != tenant.icon_url
     {
         active.icon_url = Set(url);
@@ -96,10 +99,10 @@ pub async fn upload(
         let old_key = tenant.icon_storage_key.clone();
         let mut active: tenants::ActiveModel = tenant.into();
         active.icon_storage_key = Set(Some(key.clone()));
-        active.icon_url = Set(format!(
+        active.icon_url = Set(Some(format!(
             "{}/v1/tenant-icons/{key}",
             base_url.trim_end_matches('/')
-        ));
+        )));
         active.icon_emoji = Set(None);
         let updated = active.update(&txn).await?;
         Ok::<_, AppError>((txn, updated, old_key))

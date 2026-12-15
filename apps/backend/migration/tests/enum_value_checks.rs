@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, steps_down_to};
+use support::{position, rows, scratch_db, steps_down_to};
 
 /// 足す 9 本の制約（名前順）
 const CONSTRAINTS: &str = "SELECT conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
@@ -80,7 +80,9 @@ async fn assert_constraints(db: &DatabaseConnection) {
 /// 対象の手前（703）まで流した DB に、PR・リアクション・監査ログを 1 行ずつ入れる
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(7)).await.expect("up to 703");
+    Migrator::up(&db, Some(position("m20261210180000_enum_value_checks")))
+        .await
+        .expect("up to before");
     db.execute_unprepared(&format!(
         "INSERT INTO users (id, username, email) VALUES ('{u}', 'u1', 'u1@example.com');
          INSERT INTO tenants (id, display_id, name) VALUES ('{t}', 't1', 't1');

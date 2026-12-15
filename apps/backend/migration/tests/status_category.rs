@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, steps_down_to};
+use support::{position, rows, scratch_db, steps_down_to};
 
 /// `up` の前の読み手が選ぶもの: プロジェクトごとの既定、既定の完了、作業中とレビュー待ちの移動先
 const POINTERS_BEFORE: &str = "SELECT concat_ws('|', right(p.id::text, 3),
@@ -74,7 +74,9 @@ async fn columns(db: &DatabaseConnection, table: &str) -> Vec<String> {
 /// - p204: ステータスが無い
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(6)).await.expect("up to 702");
+    Migrator::up(&db, Some(position("m20261210170000_status_category")))
+        .await
+        .expect("up to before");
     let uuid = "('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid";
     db.execute_unprepared(&format!(
         "INSERT INTO users (id, username, email) VALUES ('{u}', 'u1', 'u1@example.com');

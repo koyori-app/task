@@ -5,7 +5,7 @@ use migration::Migrator;
 use migration::squash::{APALIS, INITIAL};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{rows, scratch_db, steps_down_to, versions};
+use support::{position, rows, scratch_db, steps_down_to, versions};
 
 const INDEXDEFS: [&str; 2] = [
     "CREATE UNIQUE INDEX idx_oauth_connections_provider_login ON public.oauth_connections \
@@ -33,7 +33,12 @@ async fn indexdefs(db: &DatabaseConnection) -> Vec<String> {
 /// 対象の手前まで流した DB（既存の DB の形）に、利用者 9 人とテナント 2 つを入れる
 async fn existing_db(label: &str) -> DatabaseConnection {
     let db = scratch_db(label).await;
-    Migrator::up(&db, Some(2)).await.expect("up to initial");
+    Migrator::up(
+        &db,
+        Some(position("m20261210130000_restore_unique_indexes")),
+    )
+    .await
+    .expect("up to before");
     assert_eq!(versions(&db).await, [APALIS, INITIAL]);
     seed(&db).await;
     db

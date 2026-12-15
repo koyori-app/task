@@ -13,8 +13,8 @@ pub struct Model {
     pub name: String,
     #[sea_orm(column_type = "Text")]
     pub description: String,
-    #[sea_orm(column_type = "Text")]
-    pub icon_url: String,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub icon_url: Option<String>,
     pub icon_emoji: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub icon_storage_key: Option<String>,
