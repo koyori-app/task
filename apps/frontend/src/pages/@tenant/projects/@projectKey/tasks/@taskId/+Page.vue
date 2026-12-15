@@ -102,6 +102,8 @@ const {
   tenantDisplayId,
   projectKey,
   taskId,
+  // SSR（+data.ts）が表示用 ID から解いた UUID。一覧の解き直しを待たずにタスクを引く
+  resolvedIds: () => data?.resolved ?? null,
   onAfterDelete: (href) => {
     closeDeleteDialog();
     navigateAfterDelete(href);

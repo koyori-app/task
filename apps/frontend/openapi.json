@@ -7769,6 +7769,127 @@
         }
       }
     },
+    "/v1/tenants/by-display-id/{display_id}/projects/by-key/{project_key}/tasks/{id}": {
+      "get": {
+        "tags": ["Tasks"],
+        "summary": "表示用 ID でタスク取得",
+        "description": "テナントの表示用 ID・プロジェクトのキー・タスクの ID（UUID または ENG-42 形式）から、一度でタスクを返す。入れない・見えない・存在しないは、どれも 404 で返し、表示用 ID が存在するかを漏らさない。プロジェクト一覧に出ないプロジェクト（個人プロジェクト）は対象外で 404。scope はテナント一覧・プロジェクト一覧・タスク取得と同じく `read:tenant`・`read:project`・`read:task` を求める。",
+        "operationId": "get_task_by_display_ids",
+        "parameters": [
+          {
+            "name": "display_id",
+            "in": "path",
+            "description": "テナントの表示用 ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "project_key",
+            "in": "path",
+            "description": "プロジェクトのキー",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "タスクID（UUID または ENG-42 形式）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "タスクと、解決したテナントの ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskByDisplayIdsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tenants/{id}": {
       "get": {
         "tags": ["Tenants"],
@@ -38860,6 +38981,25 @@
             "format": "int32"
           }
         }
+      },
+      "TaskByDisplayIdsResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/TaskDetailResponse"
+          },
+          {
+            "type": "object",
+            "required": ["tenant_id"],
+            "properties": {
+              "tenant_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "テナントの ID"
+              }
+            }
+          }
+        ],
+        "description": "表示用 ID で引いたタスク（`GET /v1/tenants/by-display-id/{display_id}/projects/by-key/{project_key}/tasks/{id}`）。\n\nタスク取得と同じ [`TaskDetailResponse`] に、解決したテナントの ID を足す（プロジェクトの ID は\n`project_id` にある）。表示用 ID からの解決を、続く要求で繰り返さずに済む。"
       },
       "TaskCommentResponse": {
         "type": "object",
