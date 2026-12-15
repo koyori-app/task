@@ -23,6 +23,15 @@ data "coder_provisioner" "me" {}
 data "coder_workspace" "me" {}
 data "coder_workspace_owner" "me" {}
 
+data "coder_parameter" "remote_control" {
+  name         = "remote_control"
+  display_name = "Claude Code Remote Control"
+  description  = "起動時に ~/works/task で `claude remote-control` を tmux に立ち上げる（README の「Remote Control」を先に済ませる）"
+  type         = "bool"
+  default      = "false"
+  mutable      = true
+}
+
 resource "coder_agent" "main" {
   arch           = data.coder_provisioner.me.arch
   os             = "linux"
@@ -42,6 +51,13 @@ resource "coder_agent" "main" {
     command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash
     command -v codex >/dev/null || npm install -g @openai/codex
     command -v cursor-agent >/dev/null || curl -fsSL https://cursor.com/install | bash
+    %{~ if data.coder_parameter.remote_control.value == "true" }
+
+    # clone は git-clone モジュールと並行に進むので、リポジトリができるまで待つ。
+    # setup-token のトークン（CLAUDE_CODE_OAUTH_TOKEN）では Remote Control を開けないので外し、claude auth login の資格情報を使う
+    tmux has-session -t rc 2>/dev/null || tmux new-session -d -s rc -c ~ \
+      'until [ -d ~/works/task/.git ]; do sleep 5; done; cd ~/works/task && exec env -u CLAUDE_CODE_OAUTH_TOKEN claude remote-control --spawn worktree'
+    %{~ endif }
   EOT
 
   # ~/.gitconfig より優先される

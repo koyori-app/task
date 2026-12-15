@@ -13,13 +13,13 @@ ARG RUST_VERSION=1.95.0
 # （.github/renovate.json5 の node-runtime の群れ）
 ARG NODE_VERSION=24.23.0
 
-# mold は apps/backend/.cargo/config.toml が要求する。iproute2 / procps は scripts/restart_*_dev.sh、
+# mold は apps/backend/.cargo/config.toml が要求する。tmux は Remote Control の常駐（main.tf）、iproute2 / procps は scripts/restart_*_dev.sh、
 # docker は統合テストのハーネス（testcontainers）と docker compose が使う
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential pkg-config libssl-dev mold \
         ca-certificates curl git gh gnupg openssh-client sudo unzip xz-utils \
-        ripgrep jq less vim iproute2 procps postgresql-client \
+        ripgrep jq less vim tmux iproute2 procps postgresql-client \
         docker.io docker-compose-v2 docker-buildx \
     && rm -rf /var/lib/apt/lists/*
 
