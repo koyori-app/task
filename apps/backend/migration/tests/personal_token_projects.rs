@@ -4,7 +4,7 @@ mod support;
 use migration::Migrator;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
-use support::{after, position, rows, scratch_db};
+use support::{position, rows, scratch_db, steps_down_to};
 
 const TARGET: &str = "m20261210220000_personal_token_projects";
 /// トークンごとの「制限の有無|結合表の行（project の末尾 3 桁、昇順）」
@@ -219,7 +219,7 @@ async fn down_restores_sorted_arrays_and_up_migrates_again() {
     let db = existing_db("ptp_round_trip", &usual_tokens()).await;
     Migrator::up(&db, None).await.expect("up");
 
-    Migrator::down(&db, Some(after(TARGET)))
+    Migrator::down(&db, Some(steps_down_to(TARGET)))
         .await
         .expect("down");
 
