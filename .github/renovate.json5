@@ -134,7 +134,10 @@
       // 12.0.0 と同一であり、上げれば同じ退行を踏む。
       // 何が起きたら解くか: C4 以外の図種の改善が、C4 の見た目の退行を
       // 上回ったとき。解くにはこの rule を消せば renovate は再び上げ始める。
+      // 止めるのは frontend だけ。docs/package.json の mermaid は 12 系を使っており、
+      // 更新を止める理由が無い。
       "matchManagers": ["npm"],
+      "matchFileNames": ["apps/frontend/package.json"],
       "matchPackageNames": ["mermaid"],
       "enabled": false
     }
