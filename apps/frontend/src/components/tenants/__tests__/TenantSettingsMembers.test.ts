@@ -135,7 +135,7 @@ describe('TenantSettingsMembers', () => {
 
   it('BOT の行の役の選び手には Admin を出さず、人の行には出す', () => {
     const BOT_ID = '55555555-5555-4555-8555-555555555555';
-    const wrapper = mountMembers(ADMIN_ID, [
+    const wrapper = mountMembers(OWNER_ID, [
       member(OWNER_ID, 'owner', 'Owner'),
       member(ADMIN_ID, 'admin', 'Admin'),
       member(MEMBER_ID, 'member', 'Member'),
@@ -147,6 +147,80 @@ describe('TenantSettingsMembers', () => {
     expect(roleNames('release-botのロール').some((name) => name.startsWith('Admin'))).toBe(false);
     expect(roleNames('release-botのロール').some((name) => name.startsWith('Member'))).toBe(true);
     expect(roleNames('memberのロール').some((name) => name.startsWith('Admin'))).toBe(true);
+  });
+
+  describe('Admin の付け外しはオーナーだけ', () => {
+    const OTHER_ADMIN_ID = '66666666-6666-4666-8666-666666666666';
+    const rows = [
+      member(OWNER_ID, 'owner', 'Owner'),
+      member(ADMIN_ID, 'admin', 'Admin'),
+      member(OTHER_ADMIN_ID, 'other', 'Admin'),
+      member(MEMBER_ID, 'member', 'Member'),
+    ];
+    const offersAdmin = (label: string) =>
+      pickerOptions(pickerTrigger(wrapper.element, label)).some((option) =>
+        accessibleText(option).startsWith('Admin'),
+      );
+    const rowOf = (username: string) =>
+      wrapper
+        .findAll('li')
+        .find((li) => li.find('a').exists() && li.find('a').text() === username)!;
+
+    it('Admin から見た他の Admin の行は、ロールの選択と外すボタンの代わりに文字を出す', () => {
+      mountMembers(ADMIN_ID, rows);
+      const other = rowOf('other');
+      expect(other.find('[aria-label^="otherのロール"]').exists()).toBe(false);
+      expect(other.find('button[aria-label="otherを外す"]').exists()).toBe(false);
+      expect(other.findAll('span').some((span) => span.text() === 'Admin')).toBe(true);
+      expect(other.find('button[aria-label="otherの所属を編集"]').exists()).toBe(true);
+      // 自分の行は降格できるよう選択を残し、今の値を表示する
+      expect(pickerTrigger(wrapper.element, 'adminのロール').getAttribute('aria-label')).toBe(
+        'adminのロール: Admin',
+      );
+    });
+
+    it('Admin には、行と招待のロールの選択肢に Admin を出さない', () => {
+      mountMembers(ADMIN_ID, rows);
+      expect(offersAdmin('memberのロール')).toBe(false);
+      expect(offersAdmin('招待するロール')).toBe(false);
+    });
+
+    it('オーナーは Admin の行を操作でき、行と招待で Admin を選べる', () => {
+      mountMembers(OWNER_ID, rows);
+      expect(offersAdmin('otherのロール')).toBe(true);
+      expect(
+        wrapper.get('button[aria-label="otherを外す"]').attributes('disabled'),
+      ).toBeUndefined();
+      expect(offersAdmin('memberのロール')).toBe(true);
+      expect(offersAdmin('招待するロール')).toBe(true);
+    });
+
+    it('Admin の招待の再送はオーナーにだけ出し、取り消しはどちらにも出す', () => {
+      invitationsData.value = (['Admin', 'Member'] as const).map((role) => ({
+        id: `invitation-${role}`,
+        tenant_id: TENANT_ID,
+        email: `${role}@example.com`,
+        role,
+        expires_at: '2999-01-08T00:00:00Z',
+        created_at: '2999-01-01T00:00:00Z',
+      }));
+      for (const [userId, resendable] of [
+        [ADMIN_ID, false],
+        [OWNER_ID, true],
+      ] as const) {
+        mountMembers(userId, rows);
+        expect(
+          wrapper.find('button[aria-label="Admin@example.comへ招待を送り直す"]').exists(),
+        ).toBe(resendable);
+        expect(
+          wrapper.find('button[aria-label="Member@example.comへ招待を送り直す"]').exists(),
+        ).toBe(true);
+        expect(
+          wrapper.find('button[aria-label="Admin@example.comへの招待を取り消す"]').exists(),
+        ).toBe(true);
+        wrapper.unmount();
+      }
+    });
   });
 
   it('アバターの画像があるメンバーは画像を、無いメンバーは頭文字を出す', () => {
@@ -250,6 +324,7 @@ describe('TenantSettingsMembers', () => {
       'BOT の管理',
       '共有プロジェクトの作成・設定変更・削除とメンバー・Webhook の管理',
       'メンバーと Webhook の管理だけは続けられます',
+      'Admin に戻せるのはテナントオーナーだけです',
       '自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります',
     ]) {
       expect(text).toContain(lost);
@@ -445,11 +520,12 @@ describe('TenantSettingsMembers', () => {
     expect(wrapper.find('[aria-label="ownerのロール"]').exists()).toBe(false);
     expect(wrapper.find('button[aria-label="ownerを外す"]').exists()).toBe(false);
     expect(wrapper.text()).toContain('テナントの設定と削除を含む、すべての操作ができる');
-    // 対照: Admin の行には選び手が出て、そこに Owner は並ばない
+    // 対照: Member の行には選び手が出て、そこに Owner と Admin は並ばない
     const options = pickerOptions(pickerTrigger(wrapper.element, 'memberのロール')).map((option) =>
       accessibleText(option),
     );
-    expect(options.some((name) => name.startsWith('Admin'))).toBe(true);
+    expect(options.some((name) => name.startsWith('Viewer'))).toBe(true);
+    expect(options.some((name) => name.startsWith('Admin'))).toBe(false);
     expect(options.some((name) => name.startsWith('Owner'))).toBe(false);
   });
 

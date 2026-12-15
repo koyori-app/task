@@ -82,6 +82,18 @@ const canManageMembers = computed(() => {
   );
 });
 
+/** `Admin` を付ける・外すのはオーナーだけ（backend の `TenantRole::can_manage_role` と同じ規則）。 */
+const canManageAdmins = computed(() => {
+  const userId = currentUser.value?.id;
+  if (!userId) return false;
+  return members.value.some((member) => member.user_id === userId && member.role === 'Owner');
+});
+
+/** 自分が他人に付けられるロール。 */
+const assignableRoles = computed(() =>
+  canManageAdmins.value ? ROLES : ROLES.filter((role) => role.value !== 'Admin'),
+);
+
 async function invalidateMembers() {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ['get', MEMBERS_PATH] }),
@@ -123,6 +135,19 @@ function isOwner(member: TenantMemberResponse) {
 
 function isSelf(member: TenantMemberResponse) {
   return member.user_id === currentUser.value?.id;
+}
+
+/** 他人の `Admin` の行。オーナーでなければロールを変えられず、外せもしない。 */
+function isLockedAdmin(member: TenantMemberResponse) {
+  return member.role === 'Admin' && !canManageAdmins.value && !isSelf(member);
+}
+
+/** 行に出すロール。`Admin` の行には、今の値を表示するために `Admin` を残す。 */
+function roleOptions(member: TenantMemberResponse) {
+  return rolesForAccount(
+    member.role === 'Admin' ? ROLES : assignableRoles.value,
+    member.user.account_kind,
+  );
 }
 
 function roleDescription(role: TenantRole) {
@@ -203,8 +228,13 @@ function formatDate(value: string) {
   return new Date(value).toLocaleDateString('ja-JP');
 }
 
+/** `Admin` の招待を送り直せるのはオーナーだけ（取り消しは Admin もできる）。 */
+function canResend(invitation: TenantInvitationResponse) {
+  return canManageMembers.value && (invitation.role !== 'Admin' || canManageAdmins.value);
+}
+
 async function onResendInvitation(invitation: TenantInvitationResponse) {
-  if (!canManageMembers.value || busy.value) return;
+  if (!canResend(invitation) || busy.value) return;
   invitationError.value = null;
   invitationNotice.value = null;
   busy.value = true;
@@ -252,11 +282,11 @@ function isSelfDemotion(member: TenantMemberResponse, role: TenantRole) {
 const demoteDescription = computed(() => {
   const target = demoteTarget.value;
   if (!target) return '';
-  return `自分のロールを Admin から ${target.role} に変えます。メンバーの招待・ロール変更・所属の編集・除外、BOT の管理、共有プロジェクトの作成・設定変更・削除とメンバー・Webhook の管理ができなくなり、自分で Admin に戻すこともできません（プロジェクトの Admin に個別に指定されているプロジェクトでは、メンバーと Webhook の管理だけは続けられます）。Admin に戻すにはテナントオーナーか他の Admin に頼む必要があります。自分が送った保留中の招待は、自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります。`;
+  return `自分のロールを Admin から ${target.role} に変えます。メンバーの招待・ロール変更・所属の編集・除外、BOT の管理、共有プロジェクトの作成・設定変更・削除とメンバー・Webhook の管理ができなくなり、自分で Admin に戻すこともできません（プロジェクトの Admin に個別に指定されているプロジェクトでは、メンバーと Webhook の管理だけは続けられます）。Admin に戻せるのはテナントオーナーだけです。自分が送った保留中の招待は、自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります。`;
 });
 
 function onRoleChange(member: TenantMemberResponse, role: TenantRole) {
-  if (!canManageMembers.value || isOwner(member) || busy.value) return;
+  if (!canManageMembers.value || isOwner(member) || isLockedAdmin(member) || busy.value) return;
   if (role === member.role) return;
   if (isSelfDemotion(member, role)) {
     roleError.value = null;
@@ -373,7 +403,7 @@ const removeError = ref<string | null>(null);
  * 退出の導線（一覧とストアを取り直して別テナントへ移す）ができるまでは塞ぐ。
  */
 function canRemove(member: TenantMemberResponse) {
-  return canManageMembers.value && !isOwner(member) && !isSelf(member);
+  return canManageMembers.value && !isOwner(member) && !isLockedAdmin(member) && !isSelf(member);
 }
 
 const removeTarget = ref<TenantMemberResponse | null>(null);
@@ -446,7 +476,7 @@ async function confirmRemove() {
             class="w-[130px]"
             :searchable="false"
             :disabled="inviting"
-            :items="ROLES"
+            :items="assignableRoles"
             :selected-values="[inviteRole]"
             :on-selection-change="(values: string[]) => (inviteRole = values[0] as TenantRole)"
           />
@@ -507,6 +537,7 @@ async function confirmRemove() {
               </span>
             </span>
             <Button
+              v-if="canResend(invitation)"
               variant="ghost"
               :disabled="busy"
               class="shrink-0"
@@ -619,13 +650,20 @@ async function confirmRemove() {
                 オーナー
               </span>
 
+              <span
+                v-else-if="isLockedAdmin(member)"
+                class="shrink-0 px-2.5 text-[13px] text-muted-foreground"
+              >
+                Admin
+              </span>
+
               <template v-else>
                 <Picker
                   :label="`${member.user.username}のロール`"
                   class="w-[110px] shrink-0"
                   :searchable="false"
                   :disabled="!canManageMembers || busy"
-                  :items="rolesForAccount(ROLES, member.user.account_kind)"
+                  :items="roleOptions(member)"
                   :selected-values="[member.role]"
                   :on-selection-change="
                     (values: string[]) => onRoleChange(member, values[0] as TenantRole)

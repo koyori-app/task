@@ -342,11 +342,53 @@ export const MemberReadOnly: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      canvas.findByRole('button', { name: /^rei\.tanakaのロール/ }),
+      canvas.findByRole('button', { name: /^asuka\.kobayashiのロール/ }),
     ).resolves.toBeDisabled();
-    await expect(canvas.findByLabelText('rei.tanakaを外す')).resolves.toBeDisabled();
+    await expect(canvas.findByLabelText('asuka.kobayashiを外す')).resolves.toBeDisabled();
     // 招待は管理者だけの操作なので、欄ごと出さない
     await expect(canvas.queryByRole('button', { name: '招待' })).not.toBeInTheDocument();
+  },
+};
+
+/** `Admin` を付ける・外すのはオーナーだけなので、Admin には他の Admin の行の操作を出さない。 */
+export const AdminView: Story = {
+  name: 'Admin から見た一覧（他の Admin は操作なし）',
+  parameters: {
+    currentUser: {
+      id: '00000000-0000-0000-0000-000000000003',
+      username: 'rei.tanaka',
+      avatar_url: null,
+    },
+  },
+  beforeEach: mockFetch({
+    me: { id: '00000000-0000-0000-0000-000000000003', username: 'rei.tanaka' },
+    members: [
+      ...sampleMembers,
+      member(
+        'aaaaaaaa-0000-4000-8000-000000000005',
+        'kenji.mori',
+        'Admin',
+        '00000000-0000-0000-0000-000000000006',
+      ),
+    ],
+  }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findByText('kenji.mori')).resolves.toBeInTheDocument();
+    await expect(
+      canvas.queryByRole('button', { name: /^kenji\.moriのロール/ }),
+    ).not.toBeInTheDocument();
+    await expect(canvas.queryByLabelText('kenji.moriを外す')).not.toBeInTheDocument();
+    await expect(canvas.getByLabelText('kenji.moriの所属を編集')).toBeInTheDocument();
+
+    // 対照: 自分のロールと、Member の行は操作できる
+    await expect(
+      canvas.getByRole('button', { name: 'rei.tanakaのロール: Admin' }),
+    ).toBeInTheDocument();
+    await expect(
+      canvas.getByRole('button', { name: /^daisuke\.satoのロール/ }),
+    ).toBeInTheDocument();
+    await expect(canvas.getByLabelText('daisuke.satoを外す')).toBeEnabled();
   },
 };
 
