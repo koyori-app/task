@@ -9,11 +9,11 @@ use sea_orm::{
     EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 
-use crate::access::{has_tenant_admin_role, project_is_open_or_member};
-use crate::drive::is_tenant_owner;
+use crate::access::tenant_role;
 use common::error::AppError;
 use common::ids::{ProjectId, TenantId};
 use entity::project_members::ProjectRole;
+use entity::tenant_members::TenantRole;
 use entity::{project_members, projects, task_watchers, tasks, tenant_members, tenants, users};
 
 /// `ids` の利用者を名前の昇順で返す。`names` があれば、その名前に一致した利用者だけにする。
@@ -70,12 +70,12 @@ async fn get_project_in_tenant<C: ConnectionTrait>(
 }
 
 /// プロジェクトのメンバー・Webhook を管理できる人: テナントオーナー、プロジェクト `Admin` の ACE、
-/// そして共有プロジェクトに**今も入れる**テナント `Admin`。
+/// そして共有プロジェクトのテナント `Admin`（閉じたプロジェクトも含む）。
 ///
-/// 呼び出し元は先に `ensure_tenant_access(Some(project_id))` を通すこと（PAT の束縛と見える範囲は
-/// そちらが保証する）。ただしそれはロックの外で走るので、テナント `Admin` の分岐ではロック内で
-/// `project_is_open_or_member` を見直す。ロック待ちの間に別の操作が継承を切って閉じていれば、
-/// 入れなくなったプロジェクトを管理させない。個人プロジェクト（Inbox）はテナントロールでは触れない。
+/// 呼び出し元は先に `ensure_tenant_access(Some(project_id))` を通すこと（PAT の束縛はそちらが
+/// 保証する）。ただしそれはロックの外で走るので、書き込む側はロックの中でこれを呼び、ロールを
+/// 読み直す。ロック待ちの間に降格・除名された人には管理させない。
+/// 個人プロジェクト（Inbox）はテナント `Admin` のロールでは触れない。
 pub async fn require_project_admin<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -93,7 +93,7 @@ pub async fn require_project_admin<C: ConnectionTrait>(
 pub enum ProjectAdminGround {
     /// テナントオーナー。
     TenantOwner,
-    /// 共有プロジェクトに今も入れるテナント `Admin`。
+    /// 共有プロジェクトのテナント `Admin`。
     TenantAdmin,
     /// プロジェクト `Admin` の ACE だけ。プロジェクトの中の権限で、テナントの信頼ではない。
     ProjectAce,
@@ -110,14 +110,12 @@ pub async fn project_admin_ground<C: ConnectionTrait>(
     user_id: Uuid,
 ) -> Result<Option<ProjectAdminGround>, AppError> {
     let project = get_project_in_tenant(db, tenant_id, project_id).await?;
-    if is_tenant_owner(db, tenant_id, user_id).await? {
-        return Ok(Some(ProjectAdminGround::TenantOwner));
-    }
-    if !project.is_personal()
-        && has_tenant_admin_role(db, tenant_id, user_id).await?
-        && project_is_open_or_member(db, project_id, user_id).await?
-    {
-        return Ok(Some(ProjectAdminGround::TenantAdmin));
+    match tenant_role(db, tenant_id, user_id).await? {
+        Some(TenantRole::Owner) => return Ok(Some(ProjectAdminGround::TenantOwner)),
+        Some(TenantRole::Admin) if !project.is_personal() => {
+            return Ok(Some(ProjectAdminGround::TenantAdmin));
+        }
+        _ => {}
     }
     let member = project_members::Entity::find()
         .filter(project_members::Column::ProjectId.eq(project_id))
@@ -173,7 +171,7 @@ async fn find_member<C: ConnectionTrait>(
 ///
 /// 実際に維持しているのは**「そのプロジェクトを管理できる人が常に居る」**で、
 /// [`require_project_admin`] がテナントオーナーを無条件で通すことで成立している
-/// （テナント Admin も開いたプロジェクトなら直せるが、閉じたプロジェクトからは締め出されるので保証主体ではない）。
+/// （テナント Admin も共有プロジェクトを直せるが、降格・除名されうるので保証主体ではない）。
 /// Admin が全員テナントから抜けた状態は想定内で、[`would_drop_last_admin`] が
 /// 在籍者だけを数えるのはまさにそこから復旧できるようにするため。
 ///
@@ -300,7 +298,7 @@ pub async fn add_member(
     // テナントに居るかは問わない。明示 ACE はテナント所属（継承）と独立に置ける
     // （docs/dev/design/tenant-project-authz.md の「継承と明示」）。テナントに居ない人を
     // 招けば、その人はその場で project-only の客分になる。GitHub の outside collaborator
-    // と同じ形で、招けるのはプロジェクト Admin・オーナー・入れるテナント Admin だけ（`require_project_admin`）。
+    // と同じ形で、招けるのはプロジェクト Admin・オーナー・テナント Admin だけ（`require_project_admin`）。
     // テナント側で客分の招待を締める旗は別 Issue で扱う。
     // テナント行のロックは「最後の 1 行」の削除（`remove_member`）との競合のため。
     // 削除が他の行は無いと数えた後に追加が通ると、Admin の居ない明示 ACE（Viewer だけ）が残る
@@ -382,7 +380,7 @@ pub async fn remove_member(
         .filter(project_members::Column::UserId.ne(member_user_id))
         .count(&txn)
         .await?;
-    // 継承しない共有プロジェクトの最後の 1 行は、役にかかわらず外せない。外すとオーナーのほかは誰も入れなくなる
+    // 継承しない共有プロジェクトの最後の 1 行は、役にかかわらず外せない。外すとオーナーと Admin のほかは誰も入れなくなる
     if !project.is_personal() && !project.inherit_tenant_members && others == 0 {
         return Err(AppError::Conflict);
     }

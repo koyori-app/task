@@ -6,8 +6,8 @@ use crate::error::AppError;
 // 操作認可の `require_*` はこのモジュールに置く。
 pub use service::access::{
     accessible_projects_across_tenants, explicit_member_project_ids, guest_tenant_ids,
-    has_tenant_admin_role, is_project_member, is_shared_project_explicit_member, is_tenant_admin,
-    is_tenant_member, project_is_open_or_member, require_project_access, visible_project_ids,
+    is_project_member, is_shared_project_explicit_member, is_tenant_admin, is_tenant_member,
+    require_project_access, visible_project_ids,
 };
 pub use service::drive::is_tenant_owner;
 

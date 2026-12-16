@@ -21,19 +21,12 @@ use entity::{
 };
 
 /// そのプロジェクトで、メンションの宛先にしてよい（名前を出してよい）者。
-/// 通知の境と同じ: プロジェクトに入れる者（`project_accessible_user_ids`）とテナント owner。
+/// 通知の境と同じ: プロジェクトに入れる者（`project_accessible_user_ids`）。
 pub async fn mention_audience<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
 ) -> Result<HashSet<Uuid>, AppError> {
-    // メンバー未指定のプロジェクトはテナントメンバー全員が対象になる（#568）
-    let mut audience = crate::access::project_accessible_user_ids(db, project_id).await?;
-    if let Some(project) = projects::Entity::find_by_id(project_id).one(db).await?
-        && let Some(owner_id) = crate::access::tenant_owner_id(db, project.tenant_id).await?
-    {
-        audience.insert(owner_id);
-    }
-    Ok(audience)
+    crate::access::project_accessible_user_ids(db, project_id).await
 }
 
 /// そのテナントに属している・属しておった者（`candidates` のうち）。

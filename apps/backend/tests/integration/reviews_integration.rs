@@ -2216,32 +2216,30 @@ async fn an_admin_can_reject_on_behalf_of_a_departed_reviewer() {
     }
 }
 
-/// 閉じたプロジェクトに載っていない Admin は、作成者が不在でも代行できない（TASK-733 が見える範囲を変える）。
+/// 閉じたプロジェクトに載っていない Admin も、作成者が不在なら取り下げを代行できる（TASK-733）。
+/// 同じ条件の `Member` は 403。
 #[tokio::test]
-async fn an_admin_outside_a_closed_project_cannot_reject_on_behalf() {
+async fn an_unlisted_admin_rejects_on_behalf_in_a_closed_project() {
     let mut fx = setup().await;
     let admin = fx.app.insert_user_default().await;
+    let member = fx.app.insert_user_default().await;
     set_membership(&fx, admin.id, tenant_members::TenantRole::Admin).await;
+    set_membership(&fx, member.id, tenant_members::TenantRole::Member).await;
     fx.login(&fx.developer.clone()).await;
     let (_, finding) = submit_round(&fx, 815, "high", "誤った指摘").await;
     leave_tenant(&fx, fx.developer.id).await;
     crate::common::stop_inheriting(&fx.app.state.db, fx.project_id).await;
 
-    fx.login(&admin).await;
-    assert_eq!(
-        transition(&fx, &finding, "rejected").await.status(),
-        StatusCode::FORBIDDEN
-    );
+    for (user, expected) in [(&member, StatusCode::FORBIDDEN), (&admin, StatusCode::OK)] {
+        fx.login(user).await;
+        assert_eq!(
+            transition(&fx, &finding, "rejected").await.status(),
+            expected
+        );
+    }
+    assert_eq!(override_rejections(&fx, 815).await, 1);
 
-    // 対照: 指摘は open のまま残り、オーナーは代行できる
-    fx.login(&fx.reviewer.clone()).await;
-    assert_eq!(override_rejections(&fx, 815).await, 0);
-    assert_eq!(
-        transition(&fx, &finding, "rejected").await.status(),
-        StatusCode::OK
-    );
-
-    for id in [fx.reviewer.id, fx.developer.id, admin.id] {
+    for id in [fx.reviewer.id, fx.developer.id, admin.id, member.id] {
         fx.app.cleanup_user(id).await;
     }
 }

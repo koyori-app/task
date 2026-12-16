@@ -265,28 +265,6 @@ pub fn is_editable_mime(mime: &str) -> bool {
     )
 }
 
-/// プロジェクト配下のリソース（ファイル・フォルダ）にアクセスできるか。
-///
-/// ファイル ID だけで引ける配信経路があるため、プロジェクトの所属だけを見ると
-/// テナント境界を越えられる。テナントに入れることを先に確かめてから、
-/// メンバー未指定のプロジェクトはテナント全体に開放する（#568）。
-///
-/// drive_files と drive_folders の両ハンドラーが同じ判定を使うので service に置く。
-pub async fn can_access_project<C: ConnectionTrait>(
-    db: &C,
-    tenant_id: Uuid,
-    project_id: Uuid,
-    user_id: Uuid,
-) -> Result<bool, AppError> {
-    if is_tenant_owner(db, tenant_id, user_id).await? {
-        return Ok(true);
-    }
-    if !crate::access::is_tenant_member(db, tenant_id, user_id).await? {
-        return Ok(false);
-    }
-    crate::access::project_is_open_or_member(db, project_id, user_id).await
-}
-
 /// テナントの Drive 階層を直列化するアドバイザリロック。
 ///
 /// 移動・作成をトランザクションへ入れるだけでは足りない。ACL と親の `project_id` を

@@ -9,6 +9,7 @@ use sea_orm::{
     prelude::Uuid, sea_query::Expr,
 };
 
+use crate::access::visible_among_projects;
 use crate::db::is_postgres_unique_violation;
 use crate::error::AppError;
 use entity::{
@@ -249,7 +250,8 @@ pub fn build_my_task_item(
     }
 }
 
-/// 自分に割り当てられたタスクの一覧。`guest_project_ids` があれば、そのプロジェクトの分だけに絞る。
+/// 自分に割り当てられたタスクの一覧。今入れるプロジェクトの分だけを返す。
+/// `guest_project_ids` があれば、そのプロジェクトの分だけに絞る。
 pub async fn list_my_tasks<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -257,9 +259,25 @@ pub async fn list_my_tasks<C: ConnectionTrait>(
     guest_project_ids: Option<HashSet<Uuid>>,
     q: &ListMyTasksQuery,
 ) -> Result<MyTasksListResponse, AppError> {
+    // 担当の行は、プロジェクトに入れなくなった後も残る
+    let project_ids = match guest_project_ids {
+        Some(ids) => ids,
+        None => {
+            let candidates = projects::Entity::find()
+                .filter(projects::Column::TenantId.eq(tenant_id))
+                .all(db)
+                .await?;
+            visible_among_projects(db, tenant_id, &candidates, user_id).await?
+        }
+    };
+
     let mut query = tasks::Entity::find()
         .filter(tasks::Column::DeletedAt.is_null())
         .filter(tasks::Column::IsArchived.eq(false))
+        .filter(Expr::cust_with_values(
+            "tasks.project_id = ANY($1)",
+            [project_ids.into_iter().collect::<Vec<_>>()],
+        ))
         .filter(Expr::cust_with_values(
             "EXISTS (
                 SELECT 1 FROM task_assignees
@@ -276,10 +294,6 @@ pub async fn list_my_tasks<C: ConnectionTrait>(
             )",
             vec![sea_orm::Value::from(tenant_id)],
         ));
-
-    if let Some(ids) = guest_project_ids {
-        query = query.filter(tasks::Column::ProjectId.is_in(ids.into_iter().collect::<Vec<_>>()));
-    }
 
     if !q.include_personal {
         query = query.filter(Expr::cust(

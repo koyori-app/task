@@ -10,7 +10,7 @@ use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use entity::scopes::Scope;
 use payload::documents::{DocumentSearchResponse, SearchDocumentsQuery};
-use service::drive::can_access_project;
+use service::access::can_access_project;
 use service::drive_sections::MAX_QUERY_CHARS;
 
 /// 検索語の語数の上限。語ごとに ILIKE を 1 つ足すので抑える

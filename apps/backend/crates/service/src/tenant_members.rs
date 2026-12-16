@@ -9,7 +9,6 @@ use sea_orm::{
 };
 
 use crate::access::{explicit_member_project_ids, require_can_manage_role, visible_project_ids};
-use crate::drive::is_tenant_owner;
 use common::db::is_postgres_unique_violation;
 use common::error::AppError;
 use common::ids::TenantId;
@@ -239,7 +238,7 @@ pub async fn remove_member(
     // ここで Admin 数を数え直して 409 にはしない。除名は「この人はもう居ない」という
     // 宣言で、それをプロジェクトのロールで止めると、対象が単独 Admin のプロジェクトを
     // 全部直すまでオフボーディングできなくなる。Admin が全員抜けたプロジェクトは
-    // テナントオーナー（開いていればテナント Admin も）が直せる（`project_members::require_project_admin` は
+    // テナントオーナー（共有プロジェクトならテナント Admin も）が直せる（`project_members::require_project_admin` は
     // オーナーを無条件で通す）。詳細は `lock_membership_changes` の doc を見る
     let txn = db.begin().await?;
     crate::project_members::lock_membership_changes(&txn, tenant_id).await?;
@@ -303,13 +302,15 @@ pub async fn explicit_projects<C: ConnectionTrait>(
         .collect();
 
     // 非公開プロジェクトの名前や key を、そのプロジェクトに入れない人へ出さない。
-    // テナント Admin でもプロジェクトの閲覧は `list_projects` と同じ境界で絞られるので、
-    // ここも同じ判定（`visible_project_ids`）を通す。オーナーは全プロジェクトに入れる
-    let visible = if is_tenant_owner(db, tenant_id, actor_id).await? {
-        aces.iter().map(|(_, p)| p.id).collect()
-    } else {
-        visible_project_ids(db, aces.iter().map(|(_, p)| p.id).collect(), actor_id).await?
-    };
+    // この口を呼べるオーナーとテナント Admin は共有プロジェクトの全部に入れるので、
+    // 今は何も隠れず `hidden_count` は 0 になる
+    let visible = visible_project_ids(
+        db,
+        tenant_id,
+        aces.iter().map(|(_, p)| p.id).collect(),
+        actor_id,
+    )
+    .await?;
     let hidden_count = aces
         .iter()
         .filter(|(_, p)| !visible.contains(&p.id))

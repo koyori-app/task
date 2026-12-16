@@ -11,8 +11,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::access::visible_project_ids;
-use crate::drive::is_tenant_owner;
+use crate::access::visible_among_projects;
 use crate::error::AppError;
 use entity::{
     milestones, project_statuses, projects, sprints, task_assignees, task_relations, tasks, users,
@@ -430,8 +429,8 @@ pub async fn get_schedule_relations<C: ConnectionTrait>(
     fetch_schedule_relations(db, task_ids).await
 }
 
-/// 予定に出してよいプロジェクト。テナントの個人でないプロジェクトのうち、オーナーは全部、
-/// 客分は明示のメンバーのもの、それ以外は見えるもの。`requested` が空でなければその中に絞る。
+/// 予定に出してよいプロジェクト。テナントの個人でないプロジェクトのうち、
+/// 客分は明示のメンバーのもの、テナントのメンバーは見えるもの。`requested` が空でなければその中に絞る。
 async fn schedule_projects<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -444,13 +443,10 @@ async fn schedule_projects<C: ConnectionTrait>(
         .filter(projects::Column::PersonalOwnerId.is_null())
         .all(db)
         .await?;
-    let candidate_ids: Vec<Uuid> = candidates.iter().map(|p| p.id).collect();
     let visible = if let Some(ids) = guest_ids {
         ids
-    } else if is_tenant_owner(db, tenant_id, user_id).await? {
-        candidate_ids.into_iter().collect()
     } else {
-        visible_project_ids(db, candidate_ids, user_id).await?
+        visible_among_projects(db, tenant_id, &candidates, user_id).await?
     };
     let requested: HashSet<Uuid> = requested.iter().copied().collect();
     Ok(candidates

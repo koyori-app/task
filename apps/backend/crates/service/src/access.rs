@@ -10,7 +10,6 @@ use sea_orm::{
     prelude::Uuid,
 };
 
-use crate::drive::is_tenant_owner;
 use common::error::AppError;
 use common::ids::{ProjectId, TenantId};
 use entity::tenant_members::TenantRole;
@@ -45,20 +44,6 @@ pub async fn tenant_role<C: ConnectionTrait>(
         .into_tuple::<TenantRole>()
         .one(db)
         .await
-}
-
-/// `tenant_members` の行がテナント `Admin` か（`Owner` の行は見ない。オーナー込みは `is_tenant_admin`）。
-pub async fn has_tenant_admin_role<C: ConnectionTrait>(
-    db: &C,
-    tenant_id: Uuid,
-    user_id: Uuid,
-) -> Result<bool, AppError> {
-    let member = tenant_members::Entity::find()
-        .filter(tenant_members::Column::TenantId.eq(tenant_id))
-        .filter(tenant_members::Column::UserId.eq(user_id))
-        .one(db)
-        .await?;
-    Ok(member.is_some_and(|m| m.role == TenantRole::Admin))
 }
 
 /// オーナーまたはテナント `Admin` か（[`TenantRole::can_administer`]）。テナントが無ければ NotFound。
@@ -153,7 +138,7 @@ pub async fn is_project_member<C: ConnectionTrait>(
 ///
 /// 個人プロジェクト（Inbox）の本人の行は `my_tasks::seed_personal_project_defaults` が
 /// 自動で作るもので、管理者が手で置いた ACE ではない。テナントに居る間の入口は
-/// `project_is_open_or_member` の個人プロジェクトの分岐（本人なら通す）が担うので、
+/// [`tenant_member_can_enter`] の個人プロジェクトの分岐（本人なら通す）が担うので、
 /// この行は継承（在籍）が前提の付随物にすぎない。除名の後まで効かせると、
 /// テナントを去った人がそのテナントの Inbox に客分として入り続け、テナント一覧に
 /// Guest として出て、2FA 強制の対象にもなる。客分の判定はすべてここを通し、
@@ -240,21 +225,25 @@ pub async fn explicit_member_project_ids<C: ConnectionTrait>(
 }
 
 /// テナントのメンバーがそのプロジェクトに入れるか。プロジェクトに入れる人の決まりは、
-/// すべてこの関数を通す（TASK-501）。**テナントに入れることは呼び出し側で確認済みの前提。**
+/// すべてこの関数を通す（TASK-501）。`role` は、そのプロジェクトが属するテナントでのロール。
 ///
+/// - オーナーは、他人の個人プロジェクトも含めて全部に入れる
+/// - テナント `Admin` は、継承や載っているかに関わらず、共有プロジェクトの全部に入れる（TASK-733）
 /// - `project_members` に載っている人は、載った役で入れる
 /// - 共有プロジェクトがテナントのメンバーを継承する（`inherit_tenant_members` が真）なら、
 ///   載っていないテナントのメンバーも入れる。載せても他の人は外れない
-/// - 継承しないなら、載っている人だけが入れる
-/// - 個人プロジェクト（Inbox）は継承の対象外で、本人だけが入れる。作成時には本人が
+/// - 継承しないなら、`Member` と `Viewer` は載っている人だけが入れる
+/// - 個人プロジェクト（Inbox）は継承の対象外で、テナント `Admin` にも開かない。作成時には本人が
 ///   `project_members` に入る（`my_tasks::seed_personal_project_defaults`）が、テナントメンバーの
 ///   削除や利用者の削除でその行は消えうるため、行の有無に頼らず持ち主の有無で閉じる
 pub fn tenant_member_can_enter(
     project: &projects::Model,
+    role: &TenantRole,
     user_id: Uuid,
     listed_in_project: bool,
 ) -> bool {
     can_enter(
+        role,
         project.personal_owner_id,
         project.inherit_tenant_members,
         user_id,
@@ -263,17 +252,18 @@ pub fn tenant_member_can_enter(
 }
 
 fn can_enter(
+    role: &TenantRole,
     personal_owner_id: Option<Uuid>,
     inherit_tenant_members: bool,
     user_id: Uuid,
     listed_in_project: bool,
 ) -> bool {
-    if listed_in_project {
+    if role.is_owner() || listed_in_project {
         return true;
     }
     match personal_owner_id {
         Some(owner) => owner == user_id,
-        None => inherit_tenant_members,
+        None => inherit_tenant_members || role.can_administer(),
     }
 }
 
@@ -281,10 +271,9 @@ fn can_enter(
 /// 明示所属・2FA を 1 本の SELECT（同一スナップショット）で取る。判定の順序は呼び出し側が持つ。
 #[derive(Debug, Clone)]
 pub struct TenantAccessSnapshot {
-    /// 要求した利用者が `Owner` の行を持つか
-    pub is_owner: bool,
+    /// 要求した利用者のこのテナントでのロール。所属行が無ければ `None`
+    pub role: Option<TenantRole>,
     pub require_2fa: bool,
-    pub is_tenant_member: bool,
     /// 指定したプロジェクトが（どのテナントにでも）実在するときだけ `Some`
     pub project: Option<ProjectAccessFacts>,
     /// `login_session::user_satisfies_2fa` と同じ条件（TOTP 有効かつ検証済み、またはパスキー）
@@ -303,8 +292,9 @@ pub struct ProjectAccessFacts {
 
 impl ProjectAccessFacts {
     /// [`tenant_member_can_enter`] と同じ決まり
-    pub fn tenant_member_can_enter(&self, user_id: Uuid) -> bool {
+    pub fn tenant_member_can_enter(&self, role: &TenantRole, user_id: Uuid) -> bool {
         can_enter(
+            role,
             self.personal_owner_id,
             self.inherit_tenant_members,
             user_id,
@@ -337,12 +327,9 @@ pub async fn tenant_access_snapshot<C: ConnectionTrait>(
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            r#"SELECT EXISTS (SELECT 1 FROM tenant_members tm
-                        WHERE tm.tenant_id = t.id AND tm.user_id = $2
-                          AND tm.role = 'Owner') AS is_owner,
+            r#"SELECT (SELECT tm.role FROM tenant_members tm
+                 WHERE tm.tenant_id = t.id AND tm.user_id = $2) AS role,
                 t.require_2fa,
-                EXISTS (SELECT 1 FROM tenant_members tm
-                        WHERE tm.tenant_id = t.id AND tm.user_id = $2) AS is_tenant_member,
                 p.id AS project_id,
                 p.tenant_id = t.id AS project_in_tenant,
                 p.personal_owner_id, p.inherit_tenant_members,
@@ -375,9 +362,8 @@ pub async fn tenant_access_snapshot<C: ConnectionTrait>(
         None => None,
     };
     Ok(Some(TenantAccessSnapshot {
-        is_owner: row.try_get("", "is_owner")?,
+        role: row.try_get("", "role")?,
         require_2fa: row.try_get("", "require_2fa")?,
-        is_tenant_member: row.try_get("", "is_tenant_member")?,
         project,
         satisfies_2fa: row.try_get("", "satisfies_2fa")?,
     }))
@@ -439,20 +425,13 @@ fn check_tenant_membership(
             .filter(|project| project.in_tenant)
             .ok_or(AppError::NotFound)
     };
-    if snapshot.is_owner {
-        if project_id.is_some() {
-            project_in_tenant()?;
-        }
-        return Ok(());
-    }
-
     // テナントに入れるのはメンバーだけ。プロジェクト単位の絞り込みはその内側で行う。
     // この 403 だけ理由を名指しする: メンバー行が無い状態は、データ側の
     // 不整合 (tenant_members の欠落) でも起きるため、一般の 403
     // (プロジェクト非公開・スコープ不足) と見分けられないと「PAT が全 API で 403」の
     // 原因へ利用者が辿り着けない。権限は一切広げない — status は 403 のまま、body の
     // message だけを tenant-membership-missing にする
-    if !snapshot.is_tenant_member {
+    let Some(role) = &snapshot.role else {
         // project-only の客分: テナントに行が無くても、名指しされたプロジェクトの
         // `project_members` に明示指定があればそのプロジェクトの中だけ通す。
         // 「メンバー未指定＝テナント全体に開放」の規則はテナントメンバー限りなので
@@ -472,12 +451,12 @@ fn check_tenant_membership(
         return Err(AppError::ForbiddenDetail(
             "tenant-membership-missing".into(),
         ));
-    }
+    };
 
     if project_id.is_none() {
         return Ok(());
     }
-    if project_in_tenant()?.tenant_member_can_enter(user_id) {
+    if project_in_tenant()?.tenant_member_can_enter(role, user_id) {
         Ok(())
     } else {
         Err(AppError::Forbidden)
@@ -511,7 +490,7 @@ impl ProjectAccess {
             tenant_id,
             project_id,
             user_id: subject.user_id,
-            is_tenant_owner: snapshot.is_owner,
+            is_tenant_owner: snapshot.role.is_some_and(|role| role.is_owner()),
         })
     }
 
@@ -550,8 +529,6 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
         .await?
         .into_iter()
         .collect();
-    // オーナーは所属行を持つが、公開規則を通さず全プロジェクトに入れる
-    let is_owner = |tenant_id: &Uuid| roles.get(tenant_id).is_some_and(TenantRole::is_owner);
 
     let project_memberships = project_members::Entity::find()
         .filter(project_members::Column::UserId.eq(user_id))
@@ -629,36 +606,53 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
                 return false;
             };
             let listed = explicit.contains(&project.id);
-            is_owner(&tenant.id)
-                || if roles.contains_key(&tenant.id) {
-                    tenant_member_can_enter(project, user_id, listed)
-                } else {
-                    !project.is_personal() && listed
-                }
+            match roles.get(&tenant.id) {
+                Some(role) => tenant_member_can_enter(project, role, user_id, listed),
+                None => !project.is_personal() && listed,
+            }
         })
         .collect();
     Ok((projects, tenants))
 }
 
-/// プロジェクト単位のアクセス可否。**テナントに入れることは呼び出し側で確認済みの前提。**
+/// テナントのメンバーとしてそのプロジェクトに入れるか。決まりは [`tenant_member_can_enter`] にある。
 ///
-/// 決まりは [`tenant_member_can_enter`] にある。
-pub async fn project_is_open_or_member<C: ConnectionTrait>(
+/// ファイル ID だけで引ける配信経路があるため、所属もここで確かめる。`tenant_id` の
+/// メンバーでない人（ゲストを含む）と、`tenant_id` に無いプロジェクトは `false`。
+pub async fn can_access_project<C: ConnectionTrait>(
     db: &C,
+    tenant_id: Uuid,
     project_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
-    let Some(project) = projects::Entity::find_by_id(project_id).one(db).await? else {
+    match tenant_role(db, tenant_id, user_id).await? {
+        Some(role) => role_can_access_project(db, tenant_id, &role, project_id, user_id).await,
+        None => Ok(false),
+    }
+}
+
+/// [`can_access_project`] の、`tenant_id` でのロールを読み込み済みの呼び出し側向け。
+pub async fn role_can_access_project<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    role: &TenantRole,
+    project_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
+    let Some(project) = projects::Entity::find_by_id(project_id)
+        .filter(projects::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+    else {
         return Ok(false);
     };
     let listed = is_project_member(db, project_id, user_id).await?;
-    Ok(tenant_member_can_enter(&project, user_id, listed))
+    Ok(tenant_member_can_enter(&project, role, user_id, listed))
 }
 
 /// そのプロジェクトのタスクに担当者として指定できる利用者。
 ///
-/// 判定規則は handler の `require_project_access` と同じ:
-/// テナントオーナーは常に可、テナントメンバーは `project_is_open_or_member` を満たせば可。
+/// 判定規則は [`require_project_access`] と同じ [`tenant_member_can_enter`]。
 /// 1 人ずつ問い合わせると人数分のクエリになるため、候補一覧はここで集合として返す。
 ///
 /// **テナントに入れることは呼び出し側で確認済みの前提。**
@@ -696,7 +690,7 @@ pub async fn assignable_user_ids<C: ConnectionTrait>(
         if role.is_owner() {
             // オーナーはプロジェクト指定に関係なく可（require_project_access と同じ）。並びは先頭
             ids.insert(0, user_id);
-        } else if tenant_member_can_enter(&project, user_id, named.contains(&user_id)) {
+        } else if tenant_member_can_enter(&project, &role, user_id, named.contains(&user_id)) {
             ids.push(user_id);
         }
     }
@@ -705,10 +699,12 @@ pub async fn assignable_user_ids<C: ConnectionTrait>(
 
 /// 候補プロジェクトのうち、そのユーザーに見えるものを返す。
 ///
-/// `project_is_open_or_member` をプロジェクトごとに呼ぶと件数分のクエリが出るため、
-/// 一覧系ではこちらを使う。**テナントに入れることは呼び出し側で確認済みの前提。**
+/// [`can_access_project`] をプロジェクトごとに呼ぶと件数分のクエリが出るため、
+/// 一覧系ではこちらを使う。`tenant_id` のメンバーでない人には空を返し、
+/// 別のテナントのプロジェクトは候補にあっても外す。
 pub async fn visible_project_ids<C: ConnectionTrait>(
     db: &C,
+    tenant_id: Uuid,
     candidate_ids: Vec<Uuid>,
     user_id: Uuid,
 ) -> Result<HashSet<Uuid>, AppError> {
@@ -720,20 +716,24 @@ pub async fn visible_project_ids<C: ConnectionTrait>(
         .filter(projects::Column::Id.is_in(candidate_ids))
         .all(db)
         .await?;
-    visible_among_projects(db, &candidates, user_id).await
+    visible_among_projects(db, tenant_id, &candidates, user_id).await
 }
 
 /// 読み込み済みのプロジェクトのうち、そのユーザーに見えるものを返す。決まりは
 /// [`visible_project_ids`] と同じで、プロジェクトの行を読み直さない（呼び出し側で読んだ行を使う）。
-/// **テナントに入れることは呼び出し側で確認済みの前提。**
 pub async fn visible_among_projects<C: ConnectionTrait>(
     db: &C,
+    tenant_id: Uuid,
     candidates: &[projects::Model],
     user_id: Uuid,
 ) -> Result<HashSet<Uuid>, AppError> {
     if candidates.is_empty() {
         return Ok(HashSet::new());
     }
+
+    let Some(role) = tenant_role(db, tenant_id, user_id).await? else {
+        return Ok(HashSet::new());
+    };
 
     // 自分が指定されているもの
     let mine: HashSet<Uuid> = project_members::Entity::find()
@@ -750,15 +750,18 @@ pub async fn visible_among_projects<C: ConnectionTrait>(
     // 決まりは 1 件ずつの判定と同じ tenant_member_can_enter で見る
     Ok(candidates
         .iter()
-        .filter(|project| tenant_member_can_enter(project, user_id, mine.contains(&project.id)))
+        .filter(|project| {
+            project.tenant_id == tenant_id
+                && tenant_member_can_enter(project, &role, user_id, mine.contains(&project.id))
+        })
         .map(|project| project.id)
         .collect())
 }
 
 /// オーナーかテナントメンバーとして入れるプロジェクトの `(tenant_id, project_id)`（通知の視界。TASK-645）。
 ///
-/// オーナーのテナントは全プロジェクト、メンバーのテナントは [`tenant_member_can_enter`] と同じ決まり
-/// （明示所属・個人プロジェクトの本人・継承）を SQL に移したもの。project-only の客分は含めない。
+/// [`tenant_member_can_enter`] と同じ決まり（オーナー・明示所属・個人プロジェクトの本人・継承・
+/// 共有プロジェクトのテナント `Admin`）を SQL に移したもの。決まりを変えるときは両方を直す。project-only の客分は含めない。
 /// 2FA を強制するテナントは、本人が 2FA（`totp_enabled` かつ検証済み TOTP、またはパスキー）を
 /// 満たすまで外す。BOT の例外は設けない（通知一覧の従来の扱い）。1 往復で返す。
 pub async fn owned_or_member_visible_projects<C: ConnectionTrait>(
@@ -784,7 +787,11 @@ pub async fn owned_or_member_visible_projects<C: ConnectionTrait>(
                    OR EXISTS (SELECT 1 FROM project_members pm
                               WHERE pm.project_id = p.id AND pm.user_id = $1)
                    OR p.personal_owner_id = $1
-                   OR (p.personal_owner_id IS NULL AND p.inherit_tenant_members))"#,
+                   OR (p.personal_owner_id IS NULL
+                       AND (p.inherit_tenant_members
+                            OR EXISTS (SELECT 1 FROM tenant_members tm
+                                       WHERE tm.tenant_id = t.id AND tm.user_id = $1
+                                         AND tm.role = 'Admin'))))"#,
             [user_id.into(), totp_enabled.into()],
         ))
         .await?;
@@ -793,10 +800,9 @@ pub async fn owned_or_member_visible_projects<C: ConnectionTrait>(
         .collect()
 }
 
-/// そのプロジェクトに公開規則で入れるテナントのメンバー（オーナーの無条件の通行は含めない。要る側が足す）。
+/// そのプロジェクトに入れるテナントのメンバーの全体（オーナーとテナント `Admin` を含む）。
 ///
-/// 通知やメンションの宛先を絞るために使う。`project_is_open_or_member` と同じルールで、
-/// メンバー未指定のプロジェクトはテナントメンバー全員が宛先になる。
+/// 通知やメンションの宛先を絞るために使う。決まりは [`tenant_member_can_enter`]。
 pub async fn project_accessible_user_ids<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
@@ -805,15 +811,14 @@ pub async fn project_accessible_user_ids<C: ConnectionTrait>(
         return Ok(HashSet::new());
     };
 
-    let tenant_member_ids: HashSet<Uuid> = tenant_members::Entity::find()
+    let tenant_roles: Vec<(Uuid, TenantRole)> = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(project.tenant_id))
         .select_only()
         .column(tenant_members::Column::UserId)
-        .into_tuple::<Uuid>()
+        .column(tenant_members::Column::Role)
+        .into_tuple()
         .all(db)
-        .await?
-        .into_iter()
-        .collect();
+        .await?;
 
     let members: HashSet<Uuid> = project_members::Entity::find()
         .filter(project_members::Column::ProjectId.eq(project_id))
@@ -824,17 +829,20 @@ pub async fn project_accessible_user_ids<C: ConnectionTrait>(
         .await?
         .into_iter()
         .collect();
-    // 個人プロジェクトに本人の行が無い時は、テナントの在籍を問わず本人だけを宛先にする（従来どおり）
-    if project.is_personal() && members.is_empty() {
-        return Ok(project.personal_owner_id.into_iter().collect());
-    }
-
     // テナントから外れた人の行は残る（`tenant_members::remove_member`）ので、宛先はテナントの
     // メンバーから選ぶ。入れるかは tenant_member_can_enter が決める
-    Ok(tenant_member_ids
+    let mut ids: HashSet<Uuid> = tenant_roles
         .into_iter()
-        .filter(|user_id| tenant_member_can_enter(&project, *user_id, members.contains(user_id)))
-        .collect())
+        .filter(|(user_id, role)| {
+            tenant_member_can_enter(&project, role, *user_id, members.contains(user_id))
+        })
+        .map(|(user_id, _)| user_id)
+        .collect();
+    // 個人プロジェクトに本人の行が無い時は、テナントの在籍を問わず本人を宛先にする（従来どおり）
+    if members.is_empty() {
+        ids.extend(project.personal_owner_id);
+    }
+    Ok(ids)
 }
 
 /// **指定した利用者**がそのプロジェクトに入れるかを確認する。
@@ -847,13 +855,7 @@ pub async fn require_project_access<C: ConnectionTrait>(
     project_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
-    if is_tenant_owner(db, tenant_id, user_id).await? {
-        return Ok(());
-    }
-    if !is_tenant_member(db, tenant_id, user_id).await? {
-        return Err(AppError::Forbidden);
-    }
-    if project_is_open_or_member(db, project_id, user_id).await? {
+    if can_access_project(db, tenant_id, project_id, user_id).await? {
         Ok(())
     } else {
         Err(AppError::Forbidden)
@@ -863,19 +865,18 @@ pub async fn require_project_access<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::{
-        AppError, ProjectAccessFacts, TenantAccessSnapshot, can_enter, check_tenant_membership,
+        AppError, ProjectAccessFacts, TenantAccessSnapshot, TenantRole, can_enter,
+        check_tenant_membership,
     };
     use uuid::Uuid;
 
     fn snapshot(
-        is_owner: bool,
-        is_tenant_member: bool,
+        role: Option<TenantRole>,
         project: Option<ProjectAccessFacts>,
     ) -> TenantAccessSnapshot {
         TenantAccessSnapshot {
-            is_owner,
+            role,
             require_2fa: false,
-            is_tenant_member,
             project,
             satisfies_2fa: false,
         }
@@ -903,46 +904,91 @@ mod tests {
 
         // オーナーでも、別テナントのプロジェクトは 404
         assert!(matches!(
-            check(snapshot(true, true, project(false, None, true, false))),
+            check(snapshot(
+                Some(TenantRole::Owner),
+                project(false, None, true, false)
+            )),
             Err(AppError::NotFound)
         ));
-        assert!(check(snapshot(true, true, project(true, None, false, false))).is_ok());
+        assert!(
+            check(snapshot(
+                Some(TenantRole::Owner),
+                project(true, None, false, false)
+            ))
+            .is_ok()
+        );
 
         // テナントに行が無い: 共有プロジェクトの明示のメンバーだけ通る
-        assert!(check(snapshot(false, false, project(true, None, false, true))).is_ok());
+        assert!(check(snapshot(None, project(true, None, false, true))).is_ok());
         // 個人プロジェクトの行は客分の口にならない
         assert!(matches!(
-            check(snapshot(false, false, project(true, Some(me), false, true))),
+            check(snapshot(None, project(true, Some(me), false, true))),
             Err(AppError::ForbiddenDetail(d)) if d == "tenant-membership-missing"
         ));
         // 無関係な利用者には、プロジェクトの有無より先に 403
         assert!(matches!(
-            check(snapshot(false, false, None)),
+            check(snapshot(None, None)),
             Err(AppError::ForbiddenDetail(d)) if d == "tenant-membership-missing"
         ));
 
         // テナントのメンバー: 継承なし・未指定は 403、継承ありは通る
         assert!(matches!(
-            check(snapshot(false, true, project(true, None, false, false))),
+            check(snapshot(
+                Some(TenantRole::Member),
+                project(true, None, false, false)
+            )),
             Err(AppError::Forbidden)
         ));
-        assert!(check(snapshot(false, true, project(true, None, true, false))).is_ok());
+        assert!(
+            check(snapshot(
+                Some(TenantRole::Member),
+                project(true, None, true, false)
+            ))
+            .is_ok()
+        );
+        // テナント Admin: 継承なしでも通る。他人の個人プロジェクトは 403、別テナントは 404
+        let admin = |project| check(snapshot(Some(TenantRole::Admin), project));
+        assert!(admin(project(true, None, false, false)).is_ok());
+        assert!(matches!(
+            admin(project(true, Some(Uuid::from_u128(2)), true, false)),
+            Err(AppError::Forbidden)
+        ));
+        assert!(matches!(
+            admin(project(false, None, true, false)),
+            Err(AppError::NotFound)
+        ));
         // プロジェクトの名指しが無ければ、メンバーは通り、行の無い人は 403
-        assert!(check_tenant_membership(&snapshot(false, true, None), me, None).is_ok());
-        assert!(check_tenant_membership(&snapshot(false, false, None), me, None).is_err());
+        assert!(
+            check_tenant_membership(&snapshot(Some(TenantRole::Member), None), me, None).is_ok()
+        );
+        assert!(check_tenant_membership(&snapshot(None, None), me, None).is_err());
     }
 
+    /// ロール × プロジェクトの種類の全部。載っている人はどれにも入れる。
     #[test]
-    fn can_enter_follows_the_owner_then_inheritance() {
+    fn can_enter_covers_every_role_and_kind_of_project() {
+        use TenantRole::{Admin, Member, Owner, Viewer};
         let me = Uuid::from_u128(1);
         let other = Uuid::from_u128(2);
-        // 明示のメンバーは持ち主・継承に関わらず入れる
-        assert!(can_enter(Some(other), false, me, true));
-        // 個人プロジェクトは本人だけ。継承では開かない
-        assert!(can_enter(Some(me), false, me, false));
-        assert!(!can_enter(Some(other), true, me, false));
-        // 共有プロジェクトは継承に従う
-        assert!(can_enter(None, true, me, false));
-        assert!(!can_enter(None, false, me, false));
+        let kinds = [
+            ("共有・継承あり", None, true),
+            ("共有・継承なし", None, false),
+            ("自分の Inbox", Some(me), false),
+            ("他人の Inbox", Some(other), false),
+            // 継承の列が真でも Inbox は開かない
+            ("他人の Inbox（継承の列が真）", Some(other), true),
+        ];
+        for (role, unlisted) in [
+            (Owner, [true, true, true, true, true]),
+            (Admin, [true, true, true, false, false]),
+            (Member, [true, false, true, false, false]),
+            (Viewer, [true, false, true, false, false]),
+        ] {
+            for ((kind, personal_owner_id, inherit), expected) in kinds.into_iter().zip(unlisted) {
+                let enters = |listed| can_enter(&role, personal_owner_id, inherit, me, listed);
+                assert_eq!(enters(false), expected, "{role:?} {kind}");
+                assert!(enters(true), "{role:?} {kind} に載っている");
+            }
+        }
     }
 }

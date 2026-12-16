@@ -302,11 +302,11 @@ async fn the_owner_keeps_owner_only_powers_and_unconditional_project_access() {
         ),
     ];
 
-    // Admin はどちらにも入れず、テナントの削除もできない
+    // Admin は閉じた共有プロジェクトに入れるが、他人の個人プロジェクトには入れず、テナントの削除もできない
     f.login(&admin).await;
-    for path in &projects {
+    for (path, expected) in projects.iter().zip([StatusCode::OK, StatusCode::FORBIDDEN]) {
         let res = f.app.get_with_session(path).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(res.status(), expected, "{path}");
     }
     let res = f.app.delete_with_session(&tenant_path).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);

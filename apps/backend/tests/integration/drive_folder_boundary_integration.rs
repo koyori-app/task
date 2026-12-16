@@ -558,7 +558,7 @@ async fn setup_file_that_can_be_moved_away(app: &mut TestApp) -> (Uuid, Uuid, Uu
     let writer = app.insert_user(false, false).await;
     add_member(app, tp.project_id, writer.id).await;
     let project_b = insert_extra_project(app, tp.tenant_id).await;
-    // メンバーが 1 人も居ないプロジェクトはテナント全体へ開くので（project_is_open_or_member）、
+    // メンバーが 1 人も居ないプロジェクトはテナント全体へ開くので（access::tenant_member_can_enter）、
     // 別の利用者を入れて閉じた状態にする。そうしないと writer も入れてしまう
     let stranger = app.insert_user(false, false).await;
     add_member(app, project_b, stranger.id).await;

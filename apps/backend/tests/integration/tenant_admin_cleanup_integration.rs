@@ -575,10 +575,10 @@ async fn an_admin_renames_a_drive_file_of_another_user() {
     assert_eq!(body["name"], "renamed.txt");
 }
 
-/// 閉じたプロジェクトに載っていない Admin は、その中の成果物に触れない（TASK-733 が見える範囲を変える）。
+/// 閉じたプロジェクトに載っていない Admin も、その中の成果物を整理できる（TASK-733）。
 #[tokio::test]
 #[serial_test::serial(drive)]
-async fn an_admin_outside_a_closed_project_cannot_touch_its_artifacts() {
+async fn an_unlisted_admin_cleans_up_artifacts_in_a_closed_project() {
     let f = fixture().await;
     let task = format!("{}/tasks/{}", f.project_path(), f.create_task().await);
     let comments = format!("{task}/comments");
@@ -603,31 +603,21 @@ async fn an_admin_outside_a_closed_project_cannot_touch_its_artifacts() {
     let requests = [
         (Method::DELETE, format!("{comments}/{comment}"), None),
         (Method::DELETE, format!("{logs}/{log}"), None),
-        (Method::PATCH, view.clone(), Some(&rename)),
+        (Method::PATCH, view.clone(), Some(rename)),
         (Method::DELETE, view, None),
         (Method::DELETE, format!("{attachments}/{attachment}"), None),
         (Method::DELETE, task, None),
     ];
-    for (method, path, body) in &requests {
-        f.assert_status(
-            &f.admin,
-            (method.clone(), path, *body),
-            StatusCode::FORBIDDEN,
-            "入れない Admin",
-        )
-        .await;
-    }
-    // 対照: どれも残っていて、オーナーは整理できる
-    for (method, path, body) in &requests {
-        let (status, response) = f.send(&f.owner, method.clone(), path, *body).await;
-        assert!(status.is_success(), "{method} {path}: {status} {response}");
+    for (method, path, body) in requests {
+        f.assert_admin_cleans_up(method, &path, body).await;
     }
 }
 
-/// 公開リンクを作れると、入れないプロジェクトのファイルを読めてしまう（TASK-733 が見える範囲を変える）。
+/// 公開リンクを作れると中のファイルを読めてしまうので、閉じたプロジェクトの `Member` には許さない。
+/// 載っていない Admin は管理できる（TASK-733）。
 #[tokio::test]
 #[serial_test::serial(drive)]
-async fn an_admin_outside_a_closed_project_cannot_manage_its_folder_shares() {
+async fn an_unlisted_admin_manages_folder_shares_in_a_closed_project() {
     let f = fixture().await;
     let folder = f.insert_folder(Some(f.tp.project_id)).await;
     let base = format!("{}/drive/folders/{folder}/shares", f.tenant_path());
@@ -635,19 +625,13 @@ async fn an_admin_outside_a_closed_project_cannot_manage_its_folder_shares() {
     let share = format!("{base}/{}", f.create(&base, link.clone()).await);
     stop_inheriting(&f.app.state.db, f.tp.project_id).await;
 
-    for request in [
-        (Method::GET, base.as_str(), None),
-        (Method::POST, base.as_str(), Some(&link)),
-        (Method::DELETE, share.as_str(), None),
+    for (actor, expected, who) in [
+        (&f.member, StatusCode::FORBIDDEN, "Member"),
+        (&f.admin, StatusCode::CREATED, "Admin"),
     ] {
-        f.assert_status(&f.admin, request, StatusCode::FORBIDDEN, "入れない Admin")
+        f.assert_status(actor, (Method::POST, &base, Some(&link)), expected, who)
             .await;
     }
-    f.assert_status(
-        &f.owner,
-        (Method::DELETE, &share, None),
-        StatusCode::NO_CONTENT,
-        "オーナー",
-    )
-    .await;
+    f.assert_admin_cleans_up(Method::GET, &base, None).await;
+    f.assert_admin_cleans_up(Method::DELETE, &share, None).await;
 }

@@ -846,13 +846,10 @@ async fn deleting_user_keeps_project_scoping() {
     app.cleanup_user(owner.id).await;
 }
 
-/// 明示 ACE の一覧は、呼び出し側が見られるプロジェクトだけを名指しする。
-///
-/// テナント Admin はメンバーを除名できるが、プロジェクトの閲覧は `list_projects` と同じ
-/// 境界で絞られる。自分が入れない絞り込み済みプロジェクトの名前や key を、この口から
-/// 引けてはならない。件数だけを `hidden_count` で返す。
+/// 明示 ACE の一覧を読めるオーナーとテナント Admin には、載っていない閉じたプロジェクトも
+/// 名指しで見え、`hidden_count` は 0 になる（TASK-733）。一般メンバーは 403。
 #[tokio::test]
-async fn explicit_projects_hide_projects_the_caller_cannot_see() {
+async fn explicit_projects_name_closed_projects_to_the_owner_and_admins() {
     let mut app = TestApp::new().await;
 
     let owner = app.insert_user(false, false).await;
@@ -878,7 +875,7 @@ async fn explicit_projects_hide_projects_the_caller_cannot_see() {
             .await;
         assert_eq!(res.status(), StatusCode::CREATED);
     }
-    // alice だけを指定して絞り込む。admin はこのプロジェクトに入れなくなる
+    // alice だけを指定して絞り込む
     let assigned = app
         .post_json_with_session(
             &project_members_path,
@@ -889,35 +886,19 @@ async fn explicit_projects_hide_projects_the_caller_cannot_see() {
     // TASK-501 より前と同じく、載せた人だけが入れる形にする
     crate::common::stop_inheriting(&app.state.db, tp.project_id).await;
 
-    // オーナーには名指しで見える
-    let by_owner: Value = app
-        .get_with_session(&explicit_path)
-        .await
-        .json()
-        .await
-        .expect("explicit projects json");
-    assert_eq!(
-        by_owner["explicit_projects"].as_array().map(Vec::len),
-        Some(1)
-    );
-    assert_eq!(by_owner["hidden_count"], 0);
-
-    // 入れないテナント Admin には件数だけ
-    app.reset_session_client();
-    app.login_session(&admin.email, &admin.password).await;
-    let by_admin = app.get_with_session(&explicit_path).await;
-    assert_eq!(
-        by_admin.status(),
-        StatusCode::OK,
-        "テナント Admin は口自体には入れる"
-    );
-    let by_admin: Value = by_admin.json().await.expect("explicit projects json");
-    assert_eq!(
-        by_admin["explicit_projects"].as_array().map(Vec::len),
-        Some(0),
-        "入れないプロジェクトの名前や key は出さない"
-    );
-    assert_eq!(by_admin["hidden_count"], 1, "件数だけは伝える");
+    for user in [&owner, &admin] {
+        app.reset_session_client();
+        app.login_session(&user.email, &user.password).await;
+        let res = app.get_with_session(&explicit_path).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = res.json().await.expect("explicit projects json");
+        assert_eq!(
+            body["explicit_projects"].as_array().map(Vec::len),
+            Some(1),
+            "{body}"
+        );
+        assert_eq!(body["hidden_count"], 0);
+    }
 
     // 一般メンバーには口自体を閉じる
     app.reset_session_client();

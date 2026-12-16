@@ -169,6 +169,8 @@ fn every_integration_file_is_declared() {
 
 mod task_query_integration;
 
+mod tenant_admin_closed_projects_integration;
+
 mod forge_review_status_integration;
 
 mod auth_state_transitions_integration;
