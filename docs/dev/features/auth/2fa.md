@@ -2,14 +2,14 @@
 title: 2 段階認証
 description: TOTP・リカバリーコード・テナントによる 2FA の強制。ログイン後の入力とセットアップの画面は実装済みで、管理画面は未実装
 status: partial
-updated: 2026-12-10
+updated: 2026-12-16
 sidebar:
   order: 1
 ---
 
 ## 概要
 
-2 段階認証は、メール/パスワードまたは OAuth のログインの後に TOTP（Time-based One-Time Password）を要求する仕組みである。実装には [`totp-rs`](https://github.com/constantoine/totp-rs) を使う。テナントオーナーはテナント全体に 2FA を強制でき、強制されたテナントでは 2FA を満たさない利用者のリソースへのアクセスを `403` で拒否する。パスキーのログインには TOTP を要求しない。パスキーは[パスキー認証](/dev/features/auth/passkeys)、OAuth は [OAuth ログイン](/dev/features/auth/oauth)の機能に依存する。
+2 段階認証は、メール/パスワードまたは OAuth のログインの後に TOTP（Time-based One-Time Password）を要求する仕組みである。実装には [`totp-rs`](https://github.com/constantoine/totp-rs) を使う。テナントのオーナーと `Admin` はテナント全体に 2FA を強制でき、強制されたテナントでは 2FA を満たさない利用者のリソースへのアクセスを `403` で拒否する。パスキーのログインには TOTP を要求しない。パスキーは[パスキー認証](/dev/features/auth/passkeys)、OAuth は [OAuth ログイン](/dev/features/auth/oauth)の機能に依存する。
 
 ## 用語
 
@@ -175,11 +175,11 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 
 ### 強制の切り替え
 
-テナントオーナーは `POST /v1/tenants/{tenant_id}/require-2fa` で `require_2fa` を切り替える。応答は更新後のテナントである。
+テナントのオーナーと `Admin` は `POST /v1/tenants/{tenant_id}/require-2fa` で `require_2fa` を切り替える。応答は更新後のテナントである。セッション専用で、直近の本人確認（[再認証](/dev/features/auth/passkeys#再認証)）が要る。無ければ `403`（`reauth-required`）を返す。
 
 有効化（`enabled: true`）は、操作する本人が 2FA を満たすときだけ受け付ける。満たさなければ `403`（`2fa-setup-required`）を返し、`require_2fa` は変えない。
 
-無効化（`enabled: false`）は、オーナー専用の API の中で唯一 2FA の判定を省き、常に受け付ける。
+強制下では、無効化（`enabled: false`）も 2FA を満たす人だけが行える。オーナーも例外ではない。2FA の無いオーナーと `Admin` は、TOTP かパスキーを設定してから切り替える。PAT の一括失効（[個人アクセストークンの認可](/dev/design/personal-access-tokens-authz)）も同じ判定である。
 
 ### 設定
 
@@ -251,7 +251,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 | `setup` / `verify-setup` | セッションの利用者。半認証も可 | セッション専用。Bearer は `403` |
 | `2fa/verify` | 半認証のセッションの利用者 | セッション専用 |
 | 無効化・再生成 | 完全認証のセッションの利用者 | セッション専用。Bearer は `403` |
-| `require-2fa` | テナントオーナー | セッション専用 |
+| `require-2fa` | テナントのオーナーと `Admin`。強制下では 2FA を満たすこと | セッション専用。直近の本人確認が要る |
 
 半認証の扱いは次のエクストラクタ（`handler::extractors`）で分ける。PAT と Device Token はセッションを持たないので、`half_authed` の確認の対象にならない。
 
@@ -325,3 +325,4 @@ OAuth を起点に `verify` まで通す統合テストも無い。
 | 2026-12-03 | `POST /v1/auth/logout` は半認証のセッションも受け、画面のキャンセルで呼ぶ（2026-11-04 のキャンセルの決定を改める） | 半認証のセッションを残したまま画面を離れると、同じ cookie で次に入るまでサーバーに残る |
 | 2026-12-03 | `setup` は検証済みの行を消さず、`verify-setup` は読んだ秘密のままの行だけを検証済みにする | 同時に走ると、利用者が読み込んでいない秘密で 2FA が有効になるか、`totp_enabled` のまま検証済みの行が無くなり 2FA が外れる |
 | 2026-12-03 | パスキーのログインは `half_authed=false` を必ず書く | セッション ID の更新はデータを引き継ぐので、前のログインの半認証が残る |
+| 2026-12-16 | 強制の無効化も、オーナーを含めて 2FA を満たす人だけに許す（2026-10-29 の無効化の決定を改める）。切り替えをテナント `Admin` にも開ける（TASK-734・TASK-735） | 免除があると、2FA の無いアカウントで強制そのものを切れる。設定 API は強制下でも使えるので、2FA の無いオーナーも自分で復帰できる |
