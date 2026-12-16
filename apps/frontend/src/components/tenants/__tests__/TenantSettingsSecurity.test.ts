@@ -219,9 +219,14 @@ describe('TenantSettingsSecurity', () => {
         await click(toggle());
         await confirm('必須にする');
       },
-      '2 段階認証の設定を変更できませんでした。',
+      '2 段階認証の設定を変更できたか、確かめられませんでした。',
     ],
-    ['無効化', true, () => click(toggle()), '2 段階認証の設定を変更できませんでした。'],
+    [
+      '無効化',
+      true,
+      () => click(toggle()),
+      '2 段階認証の設定を変更できたか、確かめられませんでした。',
+    ],
     [
       '一括失効',
       true,

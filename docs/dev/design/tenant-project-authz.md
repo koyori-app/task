@@ -294,7 +294,7 @@ Drive にはファイル ID だけで引ける経路がある（`GET /v1/drive/f
 
 `GET /v1/tenants` は `TenantListItemResponse`（`TenantResponse` の全欄 + `membership`）を返す。`owner_id` は `Owner` の行の利用者である。`membership` は自分の行が `Owner` なら `Owner`、ほかのロールの行なら `Member`、行が無ければ `Guest` になる。`membership` は `TenantMembershipKind` で、`TenantRole` と同じ流儀の PascalCase 文字列（`Owner` / `Member` / `Guest`）である。取得・作成・更新のエンドポイントは `TenantResponse` を返す。ゲストにはテナント設定の欄（`owner_id` / `drive_quota_bytes` / `require_2fa`）を返さない（null）。
 
-frontend は `membership` と `member_role` から、権限の無い操作を出さない。テナントの一般設定の編集と「テナント設定」への入口は `Owner` と `Admin` に出し、テナントの削除とオーナーの移譲は `Owner` にだけ出す。他人のコメントの削除と添付の解除も `Owner` と `Admin` に出す。プロジェクトの作成（サイドバーの「+」と作成画面）は `Owner` と `Admin` にだけ出す。プロジェクト設定の一般の保存と削除は、共有プロジェクトでは `Owner` と `Admin`、個人プロジェクトでは `Owner` にだけ出す。サイドバーの「設定」は残し、ワークフロー・ラベル・カスタムフィールドなど、プロジェクトに入れる人に API が許す節へは入れるようにする。それでも拒否されたときは、403 を権限不足として表示する。
+frontend は `membership` と `member_role` から、権限の無い操作を出さない。テナントの一般設定の編集、2FA の強制の切り替え、PAT の一括失効と、「テナント設定」「セキュリティ」への入口は `Owner` と `Admin` に出し、テナントの削除とオーナーの移譲は `Owner` にだけ出す。他人のコメントの削除と添付の解除も `Owner` と `Admin` に出す。プロジェクトの作成（サイドバーの「+」と作成画面）は `Owner` と `Admin` にだけ出す。プロジェクト設定の一般の保存と削除は、共有プロジェクトでは `Owner` と `Admin`、個人プロジェクトでは `Owner` にだけ出す。サイドバーの「設定」は残し、ワークフロー・ラベル・カスタムフィールドなど、プロジェクトに入れる人に API が許す節へは入れるようにする。それでも拒否されたときは、403 を権限不足として表示する。
 
 ### 担当者候補のスコープ
 
