@@ -220,7 +220,7 @@ pub async fn get_task_by_display_ids(
             .map_err(hide_existence)?;
     Ok(Json(TaskByDisplayIdsResponse {
         tenant_id,
-        task: build_task_detail_response(&state, project_id, task, auth.user_id).await?,
+        task: build_task_detail_response(&state.db, project_id, task, auth.user_id).await?,
     }))
 }
 
@@ -239,21 +239,13 @@ async fn find_task_by_display_ids(
     project_key: &str,
     id: &str,
 ) -> Result<(Uuid, Uuid, tasks::Model), AppError> {
-    let tenant = entity::tenants::Entity::find()
-        .filter(entity::tenants::Column::DisplayId.eq(display_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let project = service::access::listable_projects(tenant.id)
-        .filter(entity::projects::Column::Key.eq(project_key))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let (tenant_id, project_id) =
+        service::tasks::find_project_by_display_ids(&state.db, display_id, project_key).await?;
     // タスク取得（`get_task`）と同じ判定を、同じ引数で
-    auth.ensure_tenant_access(state, tenant.id, Some(project.id))
+    auth.ensure_tenant_access(state, tenant_id, Some(project_id))
         .await?;
-    let task = resolve_task(state, tenant.id, project.id, id).await?;
-    Ok((tenant.id, project.id, task))
+    let task = resolve_task(state, tenant_id, project_id, id).await?;
+    Ok((tenant_id, project_id, task))
 }
 
 #[axum::debug_handler]

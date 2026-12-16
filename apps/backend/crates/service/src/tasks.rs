@@ -335,6 +335,25 @@ pub async fn find_similar(
     .await
 }
 
+/// 表示用のテナント ID とプロジェクトキーから、両方の ID を引く。見つからなければ `NotFound`。
+pub async fn find_project_by_display_ids<C: ConnectionTrait>(
+    db: &C,
+    display_id: &str,
+    project_key: &str,
+) -> Result<(Uuid, Uuid), AppError> {
+    let tenant = entity::tenants::Entity::find()
+        .filter(entity::tenants::Column::DisplayId.eq(display_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let project = crate::access::listable_projects(tenant.id)
+        .filter(entity::projects::Column::Key.eq(project_key))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((tenant.id, project.id))
+}
+
 /// パスの `id`（UUID か `KEY-N`）からタスクを引く。見つからなければ `NotFound`。
 pub async fn resolve_task<C: ConnectionTrait>(
     db: &C,
