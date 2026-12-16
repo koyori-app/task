@@ -359,7 +359,7 @@ async fn owner_without_2fa_cannot_enable_require_2fa() {
     app.cleanup_user(owner.id).await;
 }
 
-/// 強制下では、オーナー専用の口（テナント更新・GitHub 連携など）も 2FA を満たさないオーナーを
+/// 強制下では、管理の操作（テナント更新・GitHub 連携など）も 2FA を満たさないオーナーを
 /// 403 で止める。強制の無効化も例外ではない。オーナーは自分で 2FA を設定して復帰する。
 #[tokio::test]
 async fn owner_routes_require_2fa() {

@@ -449,7 +449,7 @@ async fn an_admin_deletes_but_does_not_edit_a_time_log_of_another_user() {
 }
 
 #[tokio::test]
-async fn an_admin_updates_and_deletes_a_view_of_another_user() {
+async fn an_admin_updates_and_deletes_a_shared_view_of_another_user() {
     let f = fixture().await;
     let base = format!("{}/task-views", f.project_path());
     let view = json!({ "name": "共有ビュー", "is_shared": true });
@@ -457,6 +457,55 @@ async fn an_admin_updates_and_deletes_a_view_of_another_user() {
     f.assert_admin_cleans_up(Method::PATCH, &path, Some(json!({ "name": "整理済み" })))
         .await;
     f.assert_admin_cleans_up(Method::DELETE, &path, None).await;
+}
+
+/// 非共有のビューは一覧に出ないので、共有中に ID を知った Admin にも触らせない。オーナーは扱える。
+#[tokio::test]
+async fn an_admin_cannot_touch_a_private_view_of_another_user() {
+    let f = fixture().await;
+    let base = format!("{}/task-views", f.project_path());
+    let view = json!({ "name": "共有ビュー", "is_shared": true });
+    let path = format!("{base}/{}", f.create(&base, view).await);
+    let (unshare, share) = (json!({ "is_shared": false }), json!({ "is_shared": true }));
+    f.assert_status(
+        &f.author,
+        (Method::PATCH, &path, Some(&unshare)),
+        StatusCode::OK,
+        "作成者",
+    )
+    .await;
+
+    for (method, body) in [
+        (Method::PATCH, Some(&json!({}))),
+        (Method::PATCH, Some(&share)),
+        (Method::DELETE, None),
+    ] {
+        f.assert_status(
+            &f.admin,
+            (method, &path, body),
+            StatusCode::FORBIDDEN,
+            "Admin",
+        )
+        .await;
+    }
+
+    let rename = json!({ "name": "整理済み" });
+    let updated = f
+        .assert_status(
+            &f.owner,
+            (Method::PATCH, &path, Some(&rename)),
+            StatusCode::OK,
+            "オーナー",
+        )
+        .await;
+    assert_eq!(updated["is_shared"], false, "断った要求は書き込まない");
+    f.assert_status(
+        &f.owner,
+        (Method::DELETE, &path, None),
+        StatusCode::NO_CONTENT,
+        "オーナー",
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use common::error::AppError;
 use entity::project_task_views;
 use payload::task_extensions::{CreateTaskViewRequest, UpdateTaskViewRequest};
 
-use crate::access::is_tenant_admin;
+use crate::access::tenant_role;
 
 /// 自分が作ったビューと共有されたビューを名前順に返す。
 pub async fn list<C: ConnectionTrait>(
@@ -55,7 +55,23 @@ pub async fn create<C: ConnectionTrait>(
     Ok(model)
 }
 
-/// 作成者かテナントのオーナー・`Admin` だけが更新できる。
+/// 作成者とテナントのオーナーでなければ `Forbidden`。テナント `Admin` は、一覧に見える共有ビューだけ扱える。
+async fn require_manage<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    view: &project_task_views::Model,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    if view.created_by == user_id {
+        return Ok(());
+    }
+    match tenant_role(db, tenant_id, user_id).await? {
+        Some(role) if role.is_owner() || (view.is_shared && role.can_administer()) => Ok(()),
+        _ => Err(AppError::Forbidden),
+    }
+}
+
+/// 更新できる人は [`require_manage`]。
 pub async fn update<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -70,10 +86,7 @@ pub async fn update<C: ConnectionTrait>(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let admin = is_tenant_admin(db, tenant_id, user_id).await?;
-    if view.created_by != user_id && !admin {
-        return Err(AppError::Forbidden);
-    }
+    require_manage(db, tenant_id, &view, user_id).await?;
 
     let mut active: project_task_views::ActiveModel = view.into();
     if let Some(name) = payload.name {
@@ -97,7 +110,7 @@ pub async fn update<C: ConnectionTrait>(
     Ok(updated)
 }
 
-/// 作成者かテナントのオーナー・`Admin` だけが削除できる。
+/// 削除できる人は [`require_manage`]。
 pub async fn delete<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -111,10 +124,7 @@ pub async fn delete<C: ConnectionTrait>(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let admin = is_tenant_admin(db, tenant_id, user_id).await?;
-    if view.created_by != user_id && !admin {
-        return Err(AppError::Forbidden);
-    }
+    require_manage(db, tenant_id, &view, user_id).await?;
 
     project_task_views::Entity::delete_by_id(view_id)
         .exec(db)
