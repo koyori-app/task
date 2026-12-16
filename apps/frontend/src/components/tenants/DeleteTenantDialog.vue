@@ -5,6 +5,9 @@ import { usePageContext } from 'vike-vue/usePageContext';
 import { computed, ref, watch } from 'vue';
 
 import { Button, Dialog, Field, Input } from '@koyori-app/ui-vue';
+import ReauthDialog from '@/components/settings/ReauthDialog.vue';
+import { ReauthStatusError } from '@/composables/useReauthGate';
+import { REAUTH_STATUS_FAILURE, useTenantReauth } from '@/composables/useTenantReauth';
 import { apiClient } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
 import { useTenantStore } from '@/stores/tenant';
@@ -32,6 +35,14 @@ const confirmText = ref('');
 
 const deleteMutation = apiClient.useMutation('delete', TENANT_PATH);
 
+const settingsPath = `/${props.tenant.display_id}/settings`;
+const { withReauth } = useTenantReauth(
+  { kind: 'delete-tenant', tenantId: props.tenant.id },
+  settingsPath,
+  // 打ち込みの確認からやり直してもらう
+  () => emit('update:open', true),
+);
+
 /** 打ち間違いで消えないよう、URL と同じ文字列を打たせる。 */
 const canDelete = computed(() => confirmText.value === props.tenant.display_id);
 
@@ -57,9 +68,16 @@ async function confirmDelete() {
   deleteError.value = null;
   isDeleting.value = true;
   try {
-    await deleteMutation.mutateAsync({ params: { path: { id } } });
-  } catch {
-    deleteError.value = 'テナントを削除できませんでした';
+    const deleted = await withReauth(() =>
+      deleteMutation.mutateAsync({ params: { path: { id } } }),
+    );
+    if (!deleted) {
+      isDeleting.value = false;
+      return;
+    }
+  } catch (e) {
+    deleteError.value =
+      e instanceof ReauthStatusError ? REAUTH_STATUS_FAILURE : 'テナントを削除できませんでした';
     isDeleting.value = false;
     return;
   }
@@ -127,4 +145,5 @@ async function dropFromCachedList(id: string) {
       </template>
     </Dialog>
   </div>
+  <ReauthDialog :return-path="settingsPath" />
 </template>

@@ -99,7 +99,18 @@ const sampleInvitations = [
   },
 ];
 
+/** 本人確認の印の有無。パスワードで確かめると印が立つ。 */
+const reauthStatus = (fresh: boolean) => ({
+  fresh,
+  expires_at: null,
+  remaining_secs: fresh ? 300 : null,
+  window_secs: 300,
+  methods: { password: true, passkey: false, oauth: [] },
+});
+
 type MockOptions = {
+  /** 直近の本人確認が無い */
+  staleAuth?: boolean;
   members?: typeof sampleMembers;
   me?: { id: string; username: string };
   rejectMembers?: boolean;
@@ -121,6 +132,9 @@ function mockFetch(overrides: MockOptions = {}) {
 
       if (/\/v1\/tenants\/?$/.test(pathname) && method === 'GET') {
         return jsonResponse([sampleTenant]);
+      }
+      if (pathname.endsWith('/v1/auth/reauth')) {
+        return jsonResponse(reauthStatus(!overrides.staleAuth));
       }
       if (pathname.includes('/v1/auth/me')) {
         const currentUser = overrides.me ?? { id: OWNER_ID, username: 'shadcn' };
@@ -260,6 +274,26 @@ export const ChangeRole: Story = {
       .find((req) => req.method === 'PUT');
     await expect(put).toBeTruthy();
     await expect(put!.url).toContain('/members/00000000-0000-0000-0000-000000000004');
+  },
+};
+
+export const GrantAdminAsksForReauth: Story = {
+  name: 'Admin にする前に本人確認を求める',
+  beforeEach: mockFetch({ staleAuth: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+
+    await user.click(await canvas.findByRole('button', { name: /^daisuke\.satoのロール/ }));
+    await user.click(await page.findByRole('option', { name: /^Admin/ }));
+
+    const dialog = within(await page.findByRole('dialog', { name: '本人確認' }));
+    await waitFor(() => expect(dialog.getByText(/Admin の権限を渡す前に/)).toBeVisible());
+    const put = (fetchSpy!.mock.calls as [Request | string][]).find(
+      ([req]) => typeof req !== 'string' && req.method === 'PUT',
+    );
+    await expect(put).toBeUndefined();
   },
 };
 

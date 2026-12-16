@@ -43,7 +43,11 @@ export class ReauthStatusError extends Error {
  */
 export async function requireRecentAuth(
   resume: ReauthResume,
-  options: { notice?: string } = {},
+  options: {
+    notice?: string;
+    /** 問うている間に画面を離れたか。離れていれば、dialog を開かずに取り消す。 */
+    isCancelled?: () => boolean;
+  } = {},
 ): Promise<boolean> {
   let result;
   try {
@@ -54,6 +58,7 @@ export async function requireRecentAuth(
   }
   const { data, error } = result;
   if (error || !data) throw new ReauthStatusError();
+  if (options.isCancelled?.()) return false;
   if (isReauthFresh(data)) return true;
   // 前の問いが開いたままなら、取り消したことにして閉じる
   settle?.(false);

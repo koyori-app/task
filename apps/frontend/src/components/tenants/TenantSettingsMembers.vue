@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import UserAvatar from '@/components/UserAvatar.vue';
+import ReauthDialog from '@/components/settings/ReauthDialog.vue';
 import TenantBotsSection from '@/components/tenants/TenantBotsSection.vue';
+import { ReauthStatusError } from '@/composables/useReauthGate';
+import { REAUTH_STATUS_FAILURE, useTenantReauth } from '@/composables/useTenantReauth';
 import { rolesForAccount } from '@/lib/bot-roles';
 import { useQueryClient } from '@tanstack/vue-query';
 import { PhArrowClockwise, PhEnvelopeSimple, PhPaperPlaneTilt, PhX } from '@phosphor-icons/vue';
@@ -167,6 +170,26 @@ function avatarColor(member: TenantMemberResponse) {
  */
 const busy = ref(false);
 
+// --- Admin を付ける操作の前の本人確認 ---
+
+const membersPath = `/${props.tenant.display_id}/settings/members`;
+const reauthNotice = ref<string | null>(null);
+const { withReauth } = useTenantReauth(
+  { kind: 'grant-tenant-admin', tenantId: props.tenant.id },
+  membersPath,
+  () => {
+    reauthNotice.value = '本人確認ができました。もう一度操作してください。';
+  },
+);
+
+/** `Admin` を付けるときだけ、直近の本人確認を通してから送る。取り消したら送らずに false */
+async function sendWithRole(role: TenantRole, send: () => Promise<unknown>): Promise<boolean> {
+  reauthNotice.value = null;
+  if (role === 'Admin') return withReauth(send);
+  await send();
+  return true;
+}
+
 // --- 招待 ---
 
 /** 送る前の粗い形の確認。最終的な判定は API（validator の email）に任せる。 */
@@ -182,6 +205,7 @@ const inviteEmailValid = computed(() => EMAIL_PATTERN.test(inviteEmail.value.tri
 
 /** 送信と再送で共通の失敗理由。 */
 function sendFailure(e: unknown, fallback: string) {
+  if (e instanceof ReauthStatusError) return REAUTH_STATUS_FAILURE;
   switch (errorStatus(e)) {
     case 400:
       return 'メールアドレスの形が正しくありません。';
@@ -197,14 +221,18 @@ function sendFailure(e: unknown, fallback: string) {
 async function onInvite() {
   if (!canManageMembers.value || inviting.value || !inviteEmailValid.value) return;
   const email = inviteEmail.value.trim();
+  const role = inviteRole.value;
   inviteError.value = null;
   inviteNotice.value = null;
   inviting.value = true;
   try {
-    await createInvitationMutation.mutateAsync({
-      params: { path: { tenant_id: props.tenant.id } },
-      body: { email, role: inviteRole.value },
-    });
+    const sent = await sendWithRole(role, () =>
+      createInvitationMutation.mutateAsync({
+        params: { path: { tenant_id: props.tenant.id } },
+        body: { email, role },
+      }),
+    );
+    if (!sent) return;
     inviteEmail.value = '';
     inviteNotice.value = `${email} に招待を送りました。`;
     await invalidateInvitations();
@@ -239,9 +267,12 @@ async function onResendInvitation(invitation: TenantInvitationResponse) {
   invitationNotice.value = null;
   busy.value = true;
   try {
-    await resendInvitationMutation.mutateAsync({
-      params: { path: { tenant_id: props.tenant.id, invitation_id: invitation.id } },
-    });
+    const sent = await sendWithRole(invitation.role, () =>
+      resendInvitationMutation.mutateAsync({
+        params: { path: { tenant_id: props.tenant.id, invitation_id: invitation.id } },
+      }),
+    );
+    if (!sent) return;
     invitationNotice.value = `${invitation.email} に招待を送り直しました。`;
     await invalidateInvitations();
   } catch (e) {
@@ -301,14 +332,18 @@ async function changeRole(member: TenantMemberResponse, role: TenantRole): Promi
   roleError.value = null;
   busy.value = true;
   try {
-    await updateMutation.mutateAsync({
-      params: { path: { tenant_id: props.tenant.id, user_id: member.user_id } },
-      body: { role },
-    });
+    const sent = await sendWithRole(role, () =>
+      updateMutation.mutateAsync({
+        params: { path: { tenant_id: props.tenant.id, user_id: member.user_id } },
+        body: { role },
+      }),
+    );
+    if (!sent) return false;
     await invalidateMembers();
     return true;
-  } catch {
-    roleError.value = 'ロールを変更できませんでした。';
+  } catch (e) {
+    roleError.value =
+      e instanceof ReauthStatusError ? REAUTH_STATUS_FAILURE : 'ロールを変更できませんでした。';
     // 表示は membersQuery のデータに束縛しているので、再取得で元のロールへ戻る
     await invalidateMembers();
     return false;
@@ -451,6 +486,7 @@ async function confirmRemove() {
       <div class="mb-6">
         <h1 class="m-0 text-2xl font-bold tracking-tight">メンバー</h1>
       </div>
+      <p v-if="reauthNotice" role="status" class="mb-4 text-sm">{{ reauthNotice }}</p>
 
       <!-- 招待 -->
       <TenantBotsSection v-if="canManageMembers" :key="tenant.id" :tenant-id="tenant.id" />
@@ -776,5 +812,6 @@ async function confirmRemove() {
         </Dialog>
       </div>
     </div>
+    <ReauthDialog :return-path="membersPath" />
   </div>
 </template>

@@ -12,7 +12,9 @@ const {
   inviteMutateAsync,
   resendMutateAsync,
   revokeMutateAsync,
+  getReauthStatus,
 } = vi.hoisted(() => ({
+  getReauthStatus: vi.fn(),
   membersData: { value: [] as unknown[] },
   invitationsData: { value: [] as unknown[] },
   meData: { value: null as unknown },
@@ -25,6 +27,7 @@ const {
 
 vi.mock('@/lib/api-vue-query', () => ({
   ASSIGNABLE_USERS_PATH: '/v1/tenants/{tenant_id}/projects/{project_id}/assignable-users',
+  fetchClient: { GET: getReauthStatus },
   apiClient: {
     useQuery: (_method: string, path: string) => ({
       data: path.endsWith('/invitations') ? invitationsData : membersData,
@@ -44,6 +47,8 @@ vi.mock('@/lib/api-vue-query', () => ({
   useMeQuery: () => ({ data: meData }),
 }));
 
+import { useReauthGate } from '@/composables/useReauthGate';
+import { REAUTH_RESUME_NOTICE } from '@/lib/one-time-notice';
 import TenantSettingsMembers from '../TenantSettingsMembers.vue';
 import {
   accessibleText,
@@ -126,6 +131,7 @@ describe('TenantSettingsMembers', () => {
     inviteMutateAsync.mockReset().mockResolvedValue(undefined);
     resendMutateAsync.mockReset().mockResolvedValue(undefined);
     revokeMutateAsync.mockReset().mockResolvedValue(undefined);
+    getReauthStatus.mockReset();
   });
 
   afterEach(() => {
@@ -220,6 +226,133 @@ describe('TenantSettingsMembers', () => {
         ).toBe(true);
         wrapper.unmount();
       }
+    });
+  });
+
+  describe('Admin を付ける前の本人確認', () => {
+    const gate = useReauthGate();
+
+    beforeEach(() => {
+      getReauthStatus.mockResolvedValue({
+        data: {
+          fresh: false,
+          expires_at: null,
+          remaining_secs: null,
+          window_secs: 300,
+          methods: { password: true, passkey: false, oauth: [] },
+        },
+      });
+      invitationsData.value = (['Admin', 'Member'] as const).map((role) => ({
+        id: `invitation-${role}`,
+        tenant_id: TENANT_ID,
+        email: `${role}@example.com`,
+        role,
+        expires_at: '2999-01-08T00:00:00Z',
+        created_at: '2999-01-01T00:00:00Z',
+      }));
+      mountMembers(OWNER_ID);
+    });
+
+    async function pickRole(label: string, role: string) {
+      pickerOption(pickerTrigger(wrapper.element, label), role).click();
+      await flushPromises();
+    }
+    async function invite() {
+      await wrapper.get('input[type="email"]').setValue('new@example.com');
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+    }
+    async function resend(role: string) {
+      await wrapper
+        .get(`button[aria-label="${role}@example.comへ招待を送り直す"]`)
+        .trigger('click');
+      await flushPromises();
+    }
+    async function answer(ok: boolean) {
+      expect(gate.state.resume).toEqual({ kind: 'grant-tenant-admin', tenantId: TENANT_ID });
+      expect(gate.state.open).toBe(true);
+      gate.finish(ok);
+      await flushPromises();
+    }
+
+    it('Admin への変更は、確かめてから送る。取り消したら送らず、ロールの表示も変えない', async () => {
+      await pickRole('memberのロール', 'Admin');
+      await answer(false);
+      expect(updateMutateAsync).not.toHaveBeenCalled();
+      expect(accessibleText(pickerTrigger(wrapper.element, 'memberのロール'))).toContain('Member');
+      expect(wrapper.find('p[role="alert"]').exists()).toBe(false);
+
+      await pickRole('memberのロール', 'Admin');
+      await answer(true);
+      expect(updateMutateAsync).toHaveBeenCalledExactlyOnceWith({
+        params: { path: { tenant_id: TENANT_ID, user_id: MEMBER_ID } },
+        body: { role: 'Admin' },
+      });
+    });
+
+    it('Admin の招待を取り消したら、送らずにアドレスを残す', async () => {
+      await pickRole('招待するロール', 'Admin');
+      await invite();
+      await answer(false);
+      expect(inviteMutateAsync).not.toHaveBeenCalled();
+      expect((wrapper.get('input[type="email"]').element as HTMLInputElement).value).toBe(
+        'new@example.com',
+      );
+      expect(wrapper.find('p[role="status"]').exists()).toBe(false);
+
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      await answer(true);
+      expect(inviteMutateAsync).toHaveBeenCalledExactlyOnceWith({
+        params: { path: { tenant_id: TENANT_ID } },
+        body: { email: 'new@example.com', role: 'Admin' },
+      });
+    });
+
+    it('Admin の招待の再送も確かめてから送る', async () => {
+      await resend('Admin');
+      await answer(false);
+      expect(resendMutateAsync).not.toHaveBeenCalled();
+      await resend('Admin');
+      await answer(true);
+      expect(resendMutateAsync).toHaveBeenCalledOnce();
+    });
+
+    it('Admin を付けない操作は確かめずに送る', async () => {
+      await pickRole('memberのロール', 'Viewer');
+      await pickRole('adminのロール', 'Member');
+      await invite();
+      await resend('Member');
+
+      expect(getReauthStatus).not.toHaveBeenCalled();
+      expect(updateMutateAsync).toHaveBeenCalledTimes(2);
+      expect(inviteMutateAsync).toHaveBeenCalledOnce();
+      expect(resendMutateAsync).toHaveBeenCalledOnce();
+    });
+
+    it('本人確認の状態を問えなければ、送らずに知らせる', async () => {
+      getReauthStatus.mockRejectedValue(new TypeError('Failed to fetch'));
+      await pickRole('memberのロール', 'Admin');
+      expect(updateMutateAsync).not.toHaveBeenCalled();
+      expect(wrapper.get('p[role="alert"]').text()).toContain(
+        '本人確認の状態を確かめられませんでした。',
+      );
+    });
+
+    it('連携で確かめて戻ったら、案内だけを出す', async () => {
+      wrapper.unmount();
+      window.sessionStorage.setItem(
+        REAUTH_RESUME_NOTICE,
+        JSON.stringify({ kind: 'grant-tenant-admin', tenantId: TENANT_ID, via: 'github' }),
+      );
+      mountMembers(OWNER_ID);
+      await flushPromises();
+
+      expect(wrapper.get('p[role="status"]').text()).toBe(
+        '本人確認ができました。もう一度操作してください。',
+      );
+      expect(updateMutateAsync).not.toHaveBeenCalled();
+      expect(inviteMutateAsync).not.toHaveBeenCalled();
     });
   });
 

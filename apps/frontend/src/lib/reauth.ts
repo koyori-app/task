@@ -28,7 +28,9 @@ export function isReauthFresh(status: ReauthStatus): boolean {
  */
 export type ReauthResume =
   | { kind: 'link'; provider: string; instanceUrl?: string }
-  | { kind: 'set-password' };
+  | { kind: 'set-password' }
+  | { kind: 'delete-tenant'; tenantId: string }
+  | { kind: 'grant-tenant-admin'; tenantId: string };
 
 /** 連携で確かめに移る前に置く印。続ける操作と、確かめに使った連携（失敗の知らせに使う）。 */
 export type ReauthMarker = { resume: ReauthResume; via: string | null };
@@ -40,6 +42,7 @@ export function parseReauthMarker(raw: string | null): ReauthMarker | null {
       kind?: unknown;
       provider?: unknown;
       instanceUrl?: unknown;
+      tenantId?: unknown;
       via?: unknown;
     };
     const via = typeof parsed.via === 'string' && isKnownProvider(parsed.via) ? parsed.via : null;
@@ -52,6 +55,10 @@ export function parseReauthMarker(raw: string | null): ReauthMarker | null {
           : { kind: 'link', provider: parsed.provider };
       return { resume, via };
     }
+    if (parsed.kind === 'delete-tenant' || parsed.kind === 'grant-tenant-admin') {
+      if (typeof parsed.tenantId !== 'string' || !parsed.tenantId) return null;
+      return { resume: { kind: parsed.kind, tenantId: parsed.tenantId }, via };
+    }
     return null;
   } catch {
     return null;
@@ -60,8 +67,16 @@ export function parseReauthMarker(raw: string | null): ReauthMarker | null {
 
 /** dialog の説明に入れる操作の名（「〜前に、本人であることを確かめます」）。 */
 export function reauthOperationLabel(resume: ReauthResume): string {
-  if (resume.kind === 'set-password') return 'パスワードを設定する';
-  return `${providerLabel(resume.provider)} の連携を追加する`;
+  switch (resume.kind) {
+    case 'set-password':
+      return 'パスワードを設定する';
+    case 'link':
+      return `${providerLabel(resume.provider)} の連携を追加する`;
+    case 'delete-tenant':
+      return 'テナントを削除する';
+    case 'grant-tenant-admin':
+      return 'Admin の権限を渡す';
+  }
 }
 
 /** 有効期間の長さの字（300 秒なら「5 分間」）。 */

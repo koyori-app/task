@@ -34,7 +34,18 @@ const jsonResponse = (data: unknown, status = 200) =>
     headers: { 'Content-Type': 'application/json' },
   });
 
+/** 本人確認の印の有無。パスワードで確かめると印が立つ。 */
+const reauthStatus = (fresh: boolean) => ({
+  fresh,
+  expires_at: null,
+  remaining_secs: fresh ? 300 : null,
+  window_secs: 300,
+  methods: { password: true, passkey: false, oauth: [] },
+});
+
 type MockOptions = {
+  /** 直近の本人確認が無い */
+  staleAuth?: boolean;
   me?: { id: string; username: string };
   noTenant?: boolean;
   rejectWrite?: number;
@@ -51,6 +62,7 @@ function mockFetch(overrides: MockOptions = {}) {
   return () => {
     const original = globalThis.fetch;
     putBodies = [];
+    let fresh = !overrides.staleAuth;
     fetchSpy = fn().mockImplementation(async (req: Request | string | URL, init?: RequestInit) => {
       const url = req instanceof Request ? req.url : String(req);
       const method = req instanceof Request ? req.method : 'GET';
@@ -61,6 +73,11 @@ function mockFetch(overrides: MockOptions = {}) {
       if (/\/v1\/tenants\/?$/.test(pathname) && method === 'GET') {
         if (overrides.hangTenants) return new Promise<Response>(() => {});
         return jsonResponse(overrides.noTenant ? [] : [{ ...sampleTenant, ...overrides.tenant }]);
+      }
+      if (pathname.endsWith('/v1/auth/reauth')) return jsonResponse(reauthStatus(fresh));
+      if (pathname.endsWith('/v1/auth/reauth/password')) {
+        fresh = true;
+        return new Response(null, { status: 204 });
       }
       if (pathname.includes('/v1/auth/me')) {
         return jsonResponse(overrides.me ?? { id: OWNER_ID, username: 'shadcn', avatar_url: null });
@@ -347,6 +364,34 @@ export const DeleteNeedsTypedSlug: Story = {
       .find((req) => req.method === 'DELETE');
     await expect(del).toBeTruthy();
     await expect(del!.url).toContain(`/v1/tenants/${TENANT_UUID}`);
+  },
+};
+
+/** 本人確認の dialog は削除の dialog の上に開き、確かめると押し直さずに削除へ進む。 */
+export const DeleteAsksForReauth: Story = {
+  name: '削除の前に本人確認を求める',
+  beforeEach: mockFetch({ staleAuth: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    const deletes = () =>
+      (fetchSpy!.mock.calls as [Request | string][]).filter(
+        ([req]) => typeof req !== 'string' && req.method === 'DELETE',
+      );
+
+    await user.click(await canvas.findByRole('button', { name: '削除' }));
+    await user.type(await page.findByLabelText(/確認のため/), 'acme-inc');
+    await user.click(page.getByRole('button', { name: 'テナントを削除' }));
+
+    const dialog = within(await page.findByRole('dialog', { name: '本人確認' }));
+    await waitFor(() => expect(dialog.getByText(/テナントを削除する前に/)).toBeVisible());
+    await expect(deletes()).toHaveLength(0);
+    await user.click(dialog.getByRole('button', { name: /パスワード/ }));
+    await user.type(await dialog.findByLabelText('パスワード'), 'Correct123!');
+    await user.click(dialog.getByRole('button', { name: '確かめる' }));
+
+    await waitFor(() => expect(deletes()).toHaveLength(1));
   },
 };
 
