@@ -837,7 +837,9 @@ async fn tenant_bots_owner_bulk_revocation_also_records_token_audit() {
         .unwrap()
         .unwrap();
     assert_eq!(audit.actor_id, Some(owner.id));
-    assert!(audit.metadata.unwrap().get("token_id").is_some());
+    let metadata = audit.metadata.unwrap();
+    assert!(metadata.get("token_id").is_some());
+    assert_eq!(metadata["tenant_id"], serde_json::json!(tenant.tenant_id));
 }
 
 async fn require_2fa(app: &TestApp, tenant_id: Uuid) {

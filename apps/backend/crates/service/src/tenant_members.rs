@@ -110,6 +110,7 @@ pub async fn user_profile<C: ConnectionTrait>(
 }
 
 /// メンバーの追加・ロール変更・除名を監査ログに 1 行残す。
+/// `audit_logs.tenant_id` はテナントを消すと NULL になるので、テナントの ID を metadata にも残す。
 #[allow(clippy::too_many_arguments)]
 async fn record_role_audit<C: ConnectionTrait>(
     txn: &C,
@@ -129,6 +130,7 @@ async fn record_role_audit<C: ConnectionTrait>(
         &user.id.to_string(),
         Some(tenant_id),
         Some(serde_json::json!({
+            "tenant_id": tenant_id,
             "username": user.username,
             "before": before,
             "after": after,

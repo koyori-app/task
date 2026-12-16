@@ -117,7 +117,7 @@ async fn record_audit_in(
     .bind(action)
     .bind(invitation_id.to_string())
     .bind(tenant_id.to_string())
-    .bind(serde_json::json!({ "email": email, "role": role }).to_string())
+    .bind(serde_json::json!({ "tenant_id": tenant_id, "email": email, "role": role }).to_string())
     .bind(origin.ip_address)
     .bind(origin.user_agent)
     // `now()` は BEGIN の時刻なので、テナント行を待った分だけ古くなり、一覧の順が実際と逆になる

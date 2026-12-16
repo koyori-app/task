@@ -404,7 +404,11 @@ pub async fn revoke(
         "tenant_invitation",
         &invitation.id.to_string(),
         Some(tenant_id),
-        Some(serde_json::json!({ "email": invitation.email, "role": invitation.role })),
+        Some(serde_json::json!({
+            "tenant_id": tenant_id,
+            "email": invitation.email,
+            "role": invitation.role,
+        })),
         origin,
     )
     .await?;
@@ -551,6 +555,7 @@ pub async fn accept(
         &user.id.to_string(),
         Some(member.tenant_id),
         Some(serde_json::json!({
+            "tenant_id": member.tenant_id,
             "username": user.username,
             "before": null,
             "after": member.role,

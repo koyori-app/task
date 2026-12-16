@@ -431,13 +431,13 @@ async fn member_changes_record_the_target_and_roles() {
     let body = json!({ "user_id": target.id, "role": "Member" });
     f.call(Method::POST, "/members", body, StatusCode::CREATED)
         .await;
-    let metadata = json!({ "username": username, "before": null, "after": "Member" });
+    let metadata = json!({ "tenant_id": f.tenant_id, "username": username, "before": null, "after": "Member" });
     f.assert_last(1, &owner, "tenant.member.add", resource, metadata)
         .await;
 
     let body = json!({ "role": "Admin", "department": "開発" });
     f.call(Method::PUT, &path, body, StatusCode::OK).await;
-    let metadata = json!({ "username": username, "before": "Member", "after": "Admin" });
+    let metadata = json!({ "tenant_id": f.tenant_id, "username": username, "before": "Member", "after": "Admin" });
     f.assert_last(2, &owner, "tenant.member.role.change", resource, metadata)
         .await;
 
@@ -448,7 +448,8 @@ async fn member_changes_record_the_target_and_roles() {
 
     f.call(Method::DELETE, &path, Value::Null, StatusCode::NO_CONTENT)
         .await;
-    let metadata = json!({ "username": username, "before": "Admin", "after": null });
+    let metadata =
+        json!({ "tenant_id": f.tenant_id, "username": username, "before": "Admin", "after": null });
     f.assert_last(3, &owner, "tenant.member.remove", resource, metadata)
         .await;
 
@@ -458,8 +459,7 @@ async fn member_changes_record_the_target_and_roles() {
     let path = format!("/members/{}", admin.id);
     f.call(Method::DELETE, &path, Value::Null, StatusCode::NO_CONTENT)
         .await;
-    let metadata =
-        json!({ "username": f.username(&admin).await, "before": "Admin", "after": null });
+    let metadata = json!({ "tenant_id": f.tenant_id, "username": f.username(&admin).await, "before": "Admin", "after": null });
     let resource = ("user", admin.id);
     f.assert_last(4, &admin, "tenant.member.remove", resource, metadata)
         .await;
@@ -486,7 +486,7 @@ async fn invitations_record_the_recipient_and_never_the_token() {
             .call(Method::POST, "/invitations", body, StatusCode::CREATED)
             .await;
         id = id_of(&created);
-        let metadata = json!({ "email": guest.email, "role": role });
+        let metadata = json!({ "tenant_id": f.tenant_id, "email": guest.email, "role": role });
         let resource = ("tenant_invitation", id);
         f.assert_last(
             count,
@@ -505,7 +505,7 @@ async fn invitations_record_the_recipient_and_never_the_token() {
     let path = format!("/invitations/{id}/resend");
     f.call(Method::POST, &path, Value::Null, StatusCode::OK)
         .await;
-    let metadata = json!({ "email": guest.email, "role": "Member" });
+    let metadata = json!({ "tenant_id": f.tenant_id, "email": guest.email, "role": "Member" });
     let resource = ("tenant_invitation", id);
     f.assert_last(3, &admin, "tenant.invitation.resend", resource, metadata)
         .await;
@@ -521,7 +521,7 @@ async fn invitations_record_the_recipient_and_never_the_token() {
     let path = format!("/invitations/{revoked}");
     f.call(Method::DELETE, &path, Value::Null, StatusCode::NO_CONTENT)
         .await;
-    let metadata = json!({ "email": other.email, "role": "Member" });
+    let metadata = json!({ "tenant_id": f.tenant_id, "email": other.email, "role": "Member" });
     let resource = ("tenant_invitation", revoked);
     f.assert_last(5, &admin, "tenant.invitation.revoke", resource, metadata)
         .await;
@@ -531,8 +531,10 @@ async fn invitations_record_the_recipient_and_never_the_token() {
     let request = f.request(Method::POST, "/v1/invitations/accept");
     let body = json!({ "token": f.token_of(id).await });
     send(request.json(&body), StatusCode::CREATED).await;
+    let tenant_id = f.tenant_id;
     let accepted = |username: String, invitation_id: Uuid| {
         json!({
+            "tenant_id": tenant_id,
             "username": username,
             "before": null,
             "after": "Member",

@@ -91,7 +91,9 @@ async fn audit(
         resource_type: Set("bot".into()),
         resource_id: Set(bot_id.to_string()),
         tenant_id: Set(Some(tenant_id)),
-        metadata: Set(Some(serde_json::json!({"token_id": token_id}))),
+        metadata: Set(Some(
+            serde_json::json!({ "tenant_id": tenant_id, "token_id": token_id }),
+        )),
         ip_address: Set(None),
         user_agent: Set(None),
         created_at: Set(Utc::now().into()),

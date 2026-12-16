@@ -177,13 +177,13 @@ flowchart TD
 { "revoked_count": 3, "unbound_count": 1 }
 
 // tenant.member.add / tenant.member.role.change / tenant.member.remove（居ない側は null）
-{ "username": "bob", "before": "Member", "after": "Admin" }
+{ "tenant_id": "uuid", "username": "bob", "before": "Member", "after": "Admin" }
 
 // tenant.member.add（招待の承諾）
-{ "username": "bob", "before": null, "after": "Member", "invitation_id": "uuid", "invited_by": "uuid" }
+{ "tenant_id": "uuid", "username": "bob", "before": null, "after": "Member", "invitation_id": "uuid", "invited_by": "uuid" }
 
 // tenant.invitation.create / tenant.invitation.resend / tenant.invitation.revoke
-{ "email": "bob@example.com", "role": "Member" }
+{ "tenant_id": "uuid", "email": "bob@example.com", "role": "Member" }
 
 // system.settings.update
 {
@@ -198,6 +198,8 @@ flowchart TD
 // task.description_revision.delete（版の本文は載せない）
 { "task_id": "uuid", "project_id": "uuid", "revision_created_at": "...", "revision_editor_id": "uuid" }
 ```
+
+メンバー・招待・BOT の記録は `resource_id` がテナントの ID ではないので、テナントの削除で `tenant_id` の列が NULL になっても追えるよう、`metadata` に `tenant_id` を載せる。
 
 `tenant.update` の `icon_url` は `changed_fields` に名前だけを載せ、値は載せない。`description` の前後の値は先頭の 1,000 文字までである。PAT と招待のトークンは、ハッシュや末尾の文字も含めて載せない。
 
