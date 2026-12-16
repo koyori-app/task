@@ -462,7 +462,9 @@ async fn personal_tokens_follow_the_same_rule() {
     for (pat, target, role, expected) in [
         (&admin_pat, &f.other_admin, "Member", StatusCode::FORBIDDEN),
         (&admin_pat, &f.member, "Viewer", StatusCode::OK),
-        (&owner_pat, &f.member, "Admin", StatusCode::OK),
+        // Admin を付ける操作は本人確認の要るセッション専用（TASK-734）。外すのは PAT でもできる
+        (&owner_pat, &f.member, "Admin", StatusCode::FORBIDDEN),
+        (&owner_pat, &f.other_admin, "Member", StatusCode::OK),
     ] {
         let res = f
             .app
@@ -479,8 +481,8 @@ async fn personal_tokens_follow_the_same_rule() {
         )
         .await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    assert_eq!(f.role_of(&f.other_admin).await, Some(TenantRole::Admin));
-    assert_eq!(f.role_of(&f.member).await, Some(TenantRole::Admin));
+    assert_eq!(f.role_of(&f.other_admin).await, Some(TenantRole::Member));
+    assert_eq!(f.role_of(&f.member).await, Some(TenantRole::Viewer));
     assert_eq!(f.role_of(&extra).await, None);
 }
 

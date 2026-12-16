@@ -24,6 +24,7 @@ use service::auth::{
 use service::login_session::user_satisfies_2fa_with;
 use service::oauth_server::ACCESS_TOKEN_PREFIX;
 use service::oauth_server::grant::authenticate_access_token;
+use service::reauth::require_recent_auth;
 
 type Session = axum_session::Session<SessionRedisPool>;
 
@@ -119,6 +120,19 @@ impl AuthUser {
         }
     }
 
+    /// 盗まれたセッションだけでは通さない操作向け。セッション専用にしたうえで、直近の本人確認を求める。
+    /// 本人確認の印はセッションにしか無いので、PAT と Device Token は通さない。
+    pub fn require_recent_session(
+        &self,
+        state: &AppState,
+        session: &Session,
+    ) -> Result<(), AppError> {
+        self.require_session()?;
+        // 失敗は `AuthError::ReauthRequired` の 1 種類だけ
+        require_recent_auth(session, state.settings.reauth_window_secs)
+            .map_err(|_| AppError::ForbiddenDetail("reauth-required".into()))
+    }
+
     /// 端末管理（`/v1/users/me/devices`）向け。セッションと Device Token を通し、
     /// テナントに束縛された PAT は通さない（通知 API はスコープと視界の絞り込みで守る）。
     pub fn require_session_or_device_token(&self) -> Result<(), AppError> {
@@ -151,20 +165,6 @@ impl AuthUser {
         state: &AppState,
         tenant_id: Uuid,
     ) -> Result<tenants::Model, AppError> {
-        let tenant = self
-            .ensure_tenant_owner_skipping_2fa(state, tenant_id)
-            .await?;
-        ensure_tenant_2fa(state, &tenant, self).await?;
-        Ok(tenant)
-    }
-
-    /// `ensure_tenant_owner` から 2FA 強制の判定だけを除いたもの。
-    /// 2FA の無いオーナーが強制を無効化できるようにする救済経路（`set_tenant_require_2fa`）専用。
-    pub async fn ensure_tenant_owner_skipping_2fa(
-        &self,
-        state: &AppState,
-        tenant_id: Uuid,
-    ) -> Result<tenants::Model, AppError> {
         // PAT は結び付けたテナント以外への操作を禁止
         if let AuthMethod::PersonalToken {
             tenant_ids,
@@ -186,6 +186,7 @@ impl AuthUser {
             return Err(AppError::Forbidden);
         }
         sentry_context::set_tenant(tenant_id);
+        ensure_tenant_2fa(state, &tenant, self).await?;
         Ok(tenant)
     }
 

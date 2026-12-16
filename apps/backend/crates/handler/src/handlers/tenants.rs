@@ -5,6 +5,8 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
+use axum_session::Session;
+use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 
@@ -228,6 +230,7 @@ pub async fn get_tenant_icon(
     path = "/{id}",
     tag = "Tenants",
     summary = "テナントを削除",
+    description = "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",
     params(("id" = Uuid, Path, description = "テナントID")),
     responses(
         (status = 204, description = "削除しました"),
@@ -235,6 +238,7 @@ pub async fn get_tenant_icon(
     )
 )]
 pub async fn delete_tenant(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
     Path(id): Path<Uuid>,
@@ -242,7 +246,7 @@ pub async fn delete_tenant(
     // テナント削除はオーナー専用操作。
     // ensure_tenant_access ではなく ensure_tenant_owner を使い、
     // プロジェクトメンバーによる削除を防ぐ。
-    auth.require_session()?;
+    auth.require_recent_session(&state, &session)?;
     auth.require_scope(Scope::WriteTenant)?;
     auth.ensure_tenant_owner(&state, id).await?;
     tenants::delete_owned(&state.db, state.storage.as_ref(), id, auth.user_id).await?;

@@ -352,11 +352,6 @@ pub async fn revoke_all_tenant_tokens(
 ) -> Result<(), AppError> {
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
-    // require_admin がテナント行と操作者の所属行を押さえている
-    let role = crate::access::tenant_role(&txn, tenant_id, actor_id).await?;
-    if !role.is_some_and(|role| role.is_owner()) {
-        return Err(AppError::Forbidden);
-    }
     let bots = users::Entity::find()
         .filter(users::Column::BotTenantId.eq(tenant_id))
         .filter(users::Column::AccountKind.eq(AccountKind::Bot))
@@ -364,7 +359,7 @@ pub async fn revoke_all_tenant_tokens(
         .all(&txn)
         .await?;
     let bot_ids: std::collections::HashSet<Uuid> = bots.into_iter().map(|user| user.id).collect();
-    // このテナントの束縛を外す。オーナーの権限は自分のテナントまでなので、ほかのテナントにも
+    // このテナントの束縛を外す。操作者の権限はこのテナントまでなので、ほかのテナントにも
     // 結び付いたトークンは残し、束縛が 1 つも無くなったトークンだけを取り消す。
     let orphaned = unbind_tenant_from_tokens(&txn, tenant_id).await?;
     for token in orphaned {

@@ -9,6 +9,8 @@ use axum::{
     extract::{Path, Query, State, rejection::QueryRejection},
     http::StatusCode,
 };
+use axum_session::Session;
+use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 
@@ -17,7 +19,7 @@ use crate::auth_helpers::require_tenant_admin;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, CurrentUser};
 use crate::openapi::CrudErrors;
-use entity::{scopes::Scope, users};
+use entity::{scopes::Scope, tenant_members::TenantRole, users};
 use job::tenant_invitation_email;
 use payload::tenant_invitations::*;
 use payload::tenant_members::TenantMemberResponse;
@@ -107,7 +109,7 @@ pub async fn list_invitations(
     path = "/",
     tag = "Tenant Invitations",
     summary = "メールで招待する",
-    description = "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。Admin の招待を出せるのはオーナーだけ（違えば 403）。",
+    description = "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。Admin の招待を出せるのはオーナーだけ（違えば 403）。Admin の招待には、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
     params(("tenant_id" = Uuid, Path, description = "テナントID")),
     request_body = CreateTenantInvitationRequest,
     responses(
@@ -119,11 +121,15 @@ pub async fn list_invitations(
     )
 )]
 pub async fn create_invitation(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
     Path(tenant_id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<CreateTenantInvitationRequest>>,
 ) -> Result<(StatusCode, Json<TenantInvitationResponse>), AppError> {
+    if payload.role == TenantRole::Admin {
+        auth.require_recent_session(&state, &session)?;
+    }
     require_invitation_admin(&state, &auth, tenant_id, Scope::WriteTenant).await?;
     let email = normalize_email(&payload.email);
     if users::is_bot_email(&email) {
@@ -162,7 +168,7 @@ pub async fn create_invitation(
     path = "/{invitation_id}/resend",
     tag = "Tenant Invitations",
     summary = "招待メールを送り直す",
-    description = "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。Admin の招待を送り直せるのはオーナーだけ（違えば 403）。",
+    description = "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。Admin の招待を送り直せるのはオーナーだけ（違えば 403）。Admin の招待には、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("invitation_id" = Uuid, Path, description = "招待ID"),
@@ -175,6 +181,7 @@ pub async fn create_invitation(
     )
 )]
 pub async fn resend_invitation(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, invitation_id)): Path<(Uuid, Uuid)>,
@@ -182,6 +189,9 @@ pub async fn resend_invitation(
     require_invitation_admin(&state, &auth, tenant_id, Scope::WriteTenant).await?;
     let invitation =
         tenant_invitations::find_in_tenant(&state.db, tenant_id, invitation_id).await?;
+    if invitation.role == TenantRole::Admin {
+        auth.require_recent_session(&state, &session)?;
+    }
     require_can_manage_role(&state.db, tenant_id, auth.user_id, &invitation.role).await?;
     if users::is_bot_email(&invitation.email) {
         return Err(AppError::Forbidden);

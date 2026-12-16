@@ -3,11 +3,13 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use axum_session::Session;
+use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 
 use crate::AppState;
-use crate::auth_helpers::require_tenant_owner;
+use crate::auth_helpers::require_tenant_admin;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser, has_tenant_access};
 use crate::openapi::{CrudErrors, PersonalTokenAuthErrors, SessionAuthErrors};
@@ -342,6 +344,7 @@ pub async fn revoke_personal_token(
     path = "/revoke-all",
     tag = "Personal Tokens",
     summary = "テナントの束縛をすべてのトークンから外す（束縛が無くなったトークンは取り消す）",
+    description = "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。",
     request_body = RevokeAllPersonalTokensRequest,
     responses(
         (status = 204, description = "取り消しました"),
@@ -349,17 +352,16 @@ pub async fn revoke_personal_token(
     )
 )]
 pub async fn revoke_all_personal_tokens(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
     Valid(Json(payload)): Valid<Json<RevokeAllPersonalTokensRequest>>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_session()?;
-    // revoke-all は主に限ったまま（この境目はこの変更では広げない。
-    // 広げるべきかは別途裁きを仰ぐ）。判定は共用の require_tenant_owner に寄せる
-    // ——無いテナントは NotFound、主でなければ Forbidden で従前と同じ。
-    require_tenant_owner(&state.db, payload.confirm_tenant_id, auth.user_id).await?;
+    auth.require_recent_session(&state, &session)?;
+    let tenant_id = payload.confirm_tenant_id;
+    auth.ensure_tenant_access(&state, tenant_id, None).await?;
+    require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
 
-    service::bots::revoke_all_tenant_tokens(&state.db, payload.confirm_tenant_id, auth.user_id)
-        .await?;
+    service::bots::revoke_all_tenant_tokens(&state.db, tenant_id, auth.user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
