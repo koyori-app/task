@@ -3,7 +3,7 @@ import { navigate } from 'vike/client/router';
 import { computed, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue';
 
 import { copyIdWithToast } from '@/composables/useIdCopyMenu';
-import { useMeQuery } from '@/lib/api-vue-query';
+import { isTenantAdmin } from '@/lib/tenant-permissions';
 import { useAuthStore } from '@/stores/auth';
 import { useTenantStore, type Tenant } from '@/stores/tenant';
 
@@ -23,16 +23,12 @@ export function useTenantMenu(tenant: MaybeRefOrGetter<Tenant | null>): {
   const pageContext = usePageContext();
   const authStore = useAuthStore();
   const tenantStore = useTenantStore();
-  const meQuery = useMeQuery();
-
-  /** `/me` が返るまでは永続化された利用者で補う。初回描画で項目が欠けないようにする。 */
-  const currentUserId = computed(() => meQuery.data.value?.id ?? authStore.user?.id);
 
   const items = computed<TenantMenuItem[]>(() => {
     const target = toValue(tenant);
     if (!target) return [];
     const result: TenantMenuItem[] = [];
-    if (currentUserId.value && currentUserId.value === target.owner_id) {
+    if (isTenantAdmin(target)) {
       result.push({ value: 'settings', label: 'テナント設定' });
     }
     // メンバー一覧は project にだけ招かれた Guest には 403 が返るので、導線を出さない

@@ -5,9 +5,9 @@ import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue
 import TenantIconPicker from '@/components/tenants/TenantIconPicker.vue';
 import { Button, Field, Input, Picker, Textarea } from '@koyori-app/ui-vue';
 import DeleteTenantDialog from '@/components/tenants/DeleteTenantDialog.vue';
-import { apiClient, useMeQuery } from '@/lib/api-vue-query';
+import { apiClient } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
-import { useAuthStore } from '@/stores/auth';
+import { isTenantAdmin, isTenantOwner } from '@/lib/tenant-permissions';
 import { useTenantStore } from '@/stores/tenant';
 
 type TenantResponse = Omit<components['schemas']['TenantListItemResponse'], 'membership'>;
@@ -16,19 +16,15 @@ const LIST_TENANTS_PATH = '/v1/tenants' as const;
 const TENANT_PATH = '/v1/tenants/{id}' as const;
 const apiBase = (import.meta.env.VITE_API_BASE ?? '/api').replace(/\/$/, '');
 
-const props = defineProps<{ tenant: TenantResponse }>();
+const props = defineProps<{ tenant: components['schemas']['TenantListItemResponse'] }>();
 
 const queryClient = useQueryClient();
-const authStore = useAuthStore();
-const meQuery = useMeQuery();
 const tenantStore = useTenantStore();
 const submitError = ref<string | null>(null);
 const isDeleteOpen = ref(false);
 
-const currentUserId = computed(() => meQuery.data.value?.id ?? authStore.user?.id);
-const canEditGeneral = computed(
-  () => !!currentUserId.value && currentUserId.value === props.tenant.owner_id,
-);
+const canEditGeneral = computed(() => isTenantAdmin(props.tenant));
+const isOwner = computed(() => isTenantOwner(props.tenant));
 
 function editableValues(tenant: TenantResponse) {
   return {
@@ -294,11 +290,11 @@ const ACCESS_FLAGS = [
         </section>
 
         <p
-          v-if="!canEditGeneral && !meQuery.isPending.value"
+          v-if="!canEditGeneral"
           class="mb-5 rounded-[10px] border border-dashed p-3 text-sm text-muted-foreground"
           role="status"
         >
-          基本情報と危険な操作を変更できるのはテナントオーナーだけです。
+          基本情報を変更できるのは、テナントのオーナーと Admin だけです。
         </p>
 
         <!-- Defaults -->
@@ -361,7 +357,7 @@ const ACCESS_FLAGS = [
         </section>
 
         <!-- Danger zone -->
-        <section v-if="canEditGeneral" class="rounded-[10px] border p-4">
+        <section v-if="isOwner" class="rounded-[10px] border p-4">
           <h2 class="mb-3.5 text-sm font-semibold">危険な操作</h2>
 
           <div class="flex items-center gap-3 border-b pb-3.5">
@@ -408,6 +404,6 @@ const ACCESS_FLAGS = [
       <Button :disabled="!canSave" label="変更を保存" @click="save" />
     </div>
 
-    <DeleteTenantDialog v-if="canEditGeneral" v-model:open="isDeleteOpen" :tenant="props.tenant" />
+    <DeleteTenantDialog v-if="isOwner" v-model:open="isDeleteOpen" :tenant="props.tenant" />
   </div>
 </template>

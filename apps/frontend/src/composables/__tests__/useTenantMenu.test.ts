@@ -29,7 +29,7 @@ const alpha: Tenant = {
 };
 const beta: Tenant = { ...alpha, id: 'tenant-2', display_id: 'beta', name: 'Beta' };
 
-/** `authUserId` を渡すと、`/me` がまだ返っていない初回描画を再現できる。 */
+/** `authUserId` を渡すと、その人でログイン済みの状態を作る。 */
 function setup(
   tenant: Tenant | null,
   authUserId?: string,
@@ -108,18 +108,24 @@ describe('useTenantMenu', () => {
   });
 
   it('keeps the members link for a tenant member', () => {
-    expect(values(setup({ ...alpha, membership: 'Member' }, 'member-1'))).toEqual([
-      'members',
-      'copy-id',
-    ]);
+    expect(
+      values(setup({ ...alpha, membership: 'Member', member_role: 'Member' }, 'member-1')),
+    ).toEqual(['members', 'copy-id']);
   });
 
-  it('keeps the tenant settings link for the owner before /me resolves', () => {
-    expect(values(setup(alpha, 'owner-1'))).toEqual(['settings', 'members', 'copy-id']);
+  it.each([
+    ['the owner', { membership: 'Owner' }],
+    ['an Admin', { membership: 'Member', member_role: 'Admin' }],
+  ] as const)('shows the tenant settings link to %s', (_name, role) => {
+    expect(values(setup({ ...alpha, ...role }))).toEqual(['settings', 'members', 'copy-id']);
   });
 
-  it('hides the tenant settings link from a non-owner', () => {
-    expect(values(setup(alpha, 'member-1'))).not.toContain('settings');
+  it.each([
+    ['a Member', { membership: 'Member', member_role: 'Member' }],
+    ['a Viewer', { membership: 'Member', member_role: 'Viewer' }],
+    ['a guest', { membership: 'Guest' }],
+  ] as const)('hides the tenant settings link from %s', (_name, role) => {
+    expect(values(setup({ ...alpha, ...role }, 'owner-1'))).not.toContain('settings');
   });
 
   it('navigates within the app for the tenant in the URL', () => {

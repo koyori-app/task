@@ -12,7 +12,7 @@ import {
   PROJECT_SETTINGS_STALE_TIME_MS,
   TASK_SEARCH_PATH,
 } from '@/lib/api-vue-query';
-import { isTenantOwner as isOwnerOf } from '@/lib/tenant-permissions';
+import { isTenantAdmin as isAdminOf } from '@/lib/tenant-permissions';
 import { clampProgressPct, localDateInputToIso, taskListHref } from '@/lib/task-display';
 import type { components } from '@/generated/api';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
@@ -734,8 +734,8 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // 解決済み ID（消費側で必要になれば使う）
     tenantId,
     projectId,
-    /** 見ている人がテナントオーナーか。他人のコメントの削除・添付の解除を出すかに使う */
-    isTenantOwner: computed(() => isOwnerOf(resolvedTenant.value)),
+    /** 見ている人がオーナーまたはテナント Admin か。他人のコメントの削除・添付の解除を出すかに使う */
+    isTenantAdmin: computed(() => isAdminOf(resolvedTenant.value)),
     // Hub バインド用
     displayTask,
     statuses: computed(() => statusesQuery.data.value ?? []),

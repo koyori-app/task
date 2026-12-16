@@ -463,7 +463,7 @@ describe('useTaskComments', () => {
     expect(comments.deleteErrorCommentId.value).toBe('c-1');
   });
 
-  it('削除の 403 は、投稿者とテナントオーナーだけと明記する', async () => {
+  it('削除の 403 は、投稿者とテナントのオーナー・Admin だけと明記する', async () => {
     control.threads = [sampleThread('c-1', '消せないコメント')];
     control.rejectDelete = { status: 403, message: 'forbidden' };
     mountHost();
@@ -472,7 +472,7 @@ describe('useTaskComments', () => {
     await comments.deleteComment('c-1');
 
     expect(comments.deleteError.value).toBe(
-      'コメントを削除できるのは、投稿者とテナントオーナーだけです。',
+      'コメントを削除できるのは、投稿者とテナントのオーナー・Admin だけです。',
     );
   });
 

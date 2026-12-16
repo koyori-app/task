@@ -426,7 +426,7 @@ describe('TaskAttachments', () => {
       });
       return deletes;
     }
-    function mountAttachments(extra: { currentUserId?: string | null; isTenantOwner?: boolean }) {
+    function mountAttachments(extra: { currentUserId?: string | null; isTenantAdmin?: boolean }) {
       return mount(TaskAttachments, {
         props: { tenantId: 'tenant-1', projectId: 'project-1', taskId: 'TASK-1', ...extra },
         global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] },
@@ -448,15 +448,15 @@ describe('TaskAttachments', () => {
       expect(wrapper.find(detachSelector('theirs.txt')).exists()).toBe(false);
     });
 
-    it('テナントオーナーには、他人が付けた添付にも出す', async () => {
+    it('テナントのオーナーと Admin には、他人が付けた添付にも出す', async () => {
       stubApi([row('2', 'theirs.txt', 'user-other')]);
-      const wrapper = mountAttachments({ currentUserId: ME, isTenantOwner: true });
+      const wrapper = mountAttachments({ currentUserId: ME, isTenantAdmin: true });
       await flushPromises();
 
       expect(wrapper.find(detachSelector('theirs.txt')).exists()).toBe(true);
     });
 
-    it('作成者の分からない行（古いサーバー）や利用者が分からない間は、オーナー以外に出さない', async () => {
+    it('作成者の分からない行（古いサーバー）や利用者が分からない間は、オーナーと Admin 以外に出さない', async () => {
       stubApi([row('1', 'legacy.txt'), row('2', 'mine.txt', ME)]);
       const wrapper = mountAttachments({ currentUserId: ME });
       await flushPromises();
@@ -465,7 +465,7 @@ describe('TaskAttachments', () => {
       await wrapper.setProps({ currentUserId: null });
       expect(wrapper.find(detachSelector('mine.txt')).exists()).toBe(false);
 
-      await wrapper.setProps({ isTenantOwner: true });
+      await wrapper.setProps({ isTenantAdmin: true });
       expect(wrapper.find(detachSelector('legacy.txt')).exists()).toBe(true);
     });
 
@@ -547,7 +547,7 @@ describe('TaskAttachments', () => {
       await flushPromises();
 
       expect(wrapper.get('[role="alert"]').text()).toBe(
-        '添付を解除できるのは、添付した人とテナントオーナーだけです。',
+        '添付を解除できるのは、添付した人とテナントのオーナー・Admin だけです。',
       );
       expect(wrapper.text()).toContain('memo.txt');
     });

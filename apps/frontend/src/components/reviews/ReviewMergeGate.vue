@@ -94,13 +94,13 @@ function runAction(action: 'show-unresolved' | 'compose') {
       />
     </div>
 
-    <!-- 代行の条件（作成者の不在）はオーナー自身が作れるので、マージ可否を読むこの場所に痕跡を出す -->
+    <!-- 代行の条件（作成者の不在）はオーナーや Admin 自身が作れるので、マージ可否を読むこの場所に痕跡を出す -->
     <p
       v-if="summary.owner_override_rejections > 0"
       class="text-xs text-(--koyori-color-text-secondary)"
       data-testid="merge-gate-override"
     >
-      オーナー代行での棄却 {{ summary.owner_override_rejections }} 件
+      代行での棄却 {{ summary.owner_override_rejections }} 件
     </p>
   </section>
 </template>

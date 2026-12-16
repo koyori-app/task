@@ -93,7 +93,7 @@ describe('ReviewMergeGate', () => {
     expect(unlinked.find('button').exists()).toBe(false);
   });
 
-  it('オーナー代行での棄却は、件数があるときだけ出す', () => {
+  it('代行での棄却は、件数があるときだけ出す', () => {
     expect(mountGate({ gate: 'ready' }).find('[data-testid="merge-gate-override"]').exists()).toBe(
       false,
     );
@@ -101,6 +101,6 @@ describe('ReviewMergeGate', () => {
       mountGate({ gate: 'ready', owner_override_rejections: 2 })
         .get('[data-testid="merge-gate-override"]')
         .text(),
-    ).toBe('オーナー代行での棄却 2 件');
+    ).toBe('代行での棄却 2 件');
   });
 });

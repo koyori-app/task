@@ -29,7 +29,7 @@ function comment(overrides: Partial<CommentThread> = {}): CommentThread {
   };
 }
 
-function mountItem(props: { currentUserId?: string | null; isTenantOwner?: boolean } = {}) {
+function mountItem(props: { currentUserId?: string | null; isTenantAdmin?: boolean } = {}) {
   return mount(TaskCommentItem, {
     attachTo: document.body,
     global: { stubs: { CommentEditor: CommentEditorStub } },
@@ -51,11 +51,11 @@ function menuLabels(wrapper: ReturnType<typeof mountItem>) {
 }
 
 /**
- * 編集は投稿者だけ、削除は投稿者とテナントオーナーだけを backend が通す。
+ * 編集は投稿者だけ、削除は投稿者とテナントのオーナー・Admin だけを backend が通す。
  * 通らない人にはメニューの行を出さない（押してから拒否される形にしない）。
  */
 describe('TaskCommentItem の操作の権限', () => {
-  it('他人のコメントは、オーナーでなければ編集も削除も出さず、⋯ 自体も出さない', () => {
+  it('他人のコメントは、オーナーか Admin でなければ編集も削除も出さず、⋯ 自体も出さない', () => {
     const wrapper = mountItem({ currentUserId: 'u-other' });
     expect(menuLabels(wrapper)).toEqual([]);
     expect(wrapper.find('[aria-label="コメントの操作"]').exists()).toBe(false);
@@ -66,13 +66,13 @@ describe('TaskCommentItem の操作の権限', () => {
     expect(menuLabels(wrapper)).toEqual(['コメントを編集', 'コメントを削除']);
   });
 
-  it('他人のコメントでも、テナントオーナーには削除だけを出す', () => {
-    const wrapper = mountItem({ currentUserId: 'u-other', isTenantOwner: true });
+  it('他人のコメントでも、テナントのオーナーと Admin には削除だけを出す', () => {
+    const wrapper = mountItem({ currentUserId: 'u-other', isTenantAdmin: true });
     expect(menuLabels(wrapper)).toEqual(['コメントを削除']);
   });
 
-  it('自分のコメントのテナントオーナーには、編集と削除を出す', () => {
-    const wrapper = mountItem({ currentUserId: author.id, isTenantOwner: true });
+  it('自分のコメントのテナントのオーナーと Admin には、編集と削除を出す', () => {
+    const wrapper = mountItem({ currentUserId: author.id, isTenantAdmin: true });
     expect(menuLabels(wrapper)).toEqual(['コメントを編集', 'コメントを削除']);
   });
 

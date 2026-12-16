@@ -27,12 +27,12 @@ const props = defineProps<{
   deleting?: boolean;
   /**
    * ログイン中ユーザーの ID（/v1/auth/me）。未取得なら null。
-   * 編集は投稿者本人だけ、削除は投稿者本人とテナントオーナーだけを backend が通す
+   * 編集は投稿者本人だけ、削除は投稿者本人とテナントのオーナー・Admin だけを backend が通す
    * （delete_comment と同じ）。どちらにも当たらないコメントには出さない。
    */
   currentUserId?: string | null;
-  /** 見ている人がテナントオーナーか。他人のコメントの削除を出すかに使う */
-  isTenantOwner?: boolean;
+  /** 見ている人がオーナーまたはテナント Admin か。他人のコメントの削除を出すかに使う */
+  isTenantAdmin?: boolean;
   /** 本文の札をプロフィールへの link にするテナント（表示用 id。CommentBody 参照） */
   mentionTenant?: string;
   /** プロフィールのカードがプロフィール API を引くテナント（UUID）。無ければカードは名前と画像だけ */
@@ -86,7 +86,7 @@ const showHeaderAddButton = computed(
 const isAuthor = computed(
   () => !!props.currentUserId && props.comment.user.id === props.currentUserId,
 );
-const canDelete = computed(() => isAuthor.value || !!props.isTenantOwner);
+const canDelete = computed(() => isAuthor.value || !!props.isTenantAdmin);
 
 const menuItems = computed(() => [
   ...(hasReactions.value ? [{ value: 'reactions', label: 'リアクションを見る' }] : []),

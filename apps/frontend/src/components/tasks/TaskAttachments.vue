@@ -28,8 +28,8 @@ const props = defineProps<{
   taskId: string;
   /** ログイン中ユーザーの ID（/v1/auth/me）。未取得なら null */
   currentUserId?: string | null;
-  /** 見ている人がテナントオーナーか。他人が付けた添付の解除を出すかに使う */
-  isTenantOwner?: boolean;
+  /** 見ている人がオーナーまたはテナント Admin か。他人が付けた添付の解除を出すかに使う */
+  isTenantAdmin?: boolean;
   /** 投稿者のアバターを引く相手（プロジェクトのメンバー）。見つからない投稿者は出さない */
   members?: { id: string; username: string; avatar_url?: string | null }[];
 }>();
@@ -40,10 +40,10 @@ const removingId = ref<string | null>(null);
 // 解除の確認待ちの添付。確認で「解除する」を押すまで DELETE は送らない
 const detachTarget = ref<Attachment | null>(null);
 
-/** 解除できるのは添付の作成者とテナントオーナー（backend の detach と同じ）。作成者の分からない行はオーナーだけ */
+/** 解除できるのは添付の作成者とテナントのオーナー・Admin（backend の detach と同じ）。作成者の分からない行はオーナーと Admin だけ */
 function canDetach(attachment: Attachment) {
   return (
-    !!props.isTenantOwner ||
+    !!props.isTenantAdmin ||
     (!!props.currentUserId && attachment.created_by === props.currentUserId)
   );
 }
@@ -419,7 +419,7 @@ async function removeAttachment(attachmentId: string) {
     if (error) {
       throw new Error(
         response.status === 403
-          ? '添付を解除できるのは、添付した人とテナントオーナーだけです。'
+          ? '添付を解除できるのは、添付した人とテナントのオーナー・Admin だけです。'
           : '添付を解除できませんでした',
       );
     }

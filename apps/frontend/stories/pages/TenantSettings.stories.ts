@@ -26,6 +26,8 @@ const sampleTenant = {
   owner_id: OWNER_ID,
   drive_quota_bytes: null,
   require_2fa: false,
+  membership: 'Owner',
+  member_role: null,
 };
 
 const jsonResponse = (data: unknown, status = 200) =>
@@ -51,7 +53,12 @@ type MockOptions = {
   rejectWrite?: number;
   hangTenants?: boolean;
   /** 一覧が返すテナントに上書きする欄 */
-  tenant?: { icon_emoji?: string | null; icon_url?: string };
+  tenant?: {
+    icon_emoji?: string | null;
+    icon_url?: string;
+    membership?: 'Member';
+    member_role?: 'Admin' | 'Member';
+  };
 };
 
 let fetchSpy: ReturnType<typeof fn> | null = null;
@@ -141,7 +148,7 @@ const meta = {
     docs: {
       description: {
         component:
-          'テナント設定の一般ページ。基本情報は owner のみ編集できる。既定値・アクセス・owner 移譲は未実装のため表示のみで、削除は owner のみ実行できる。',
+          'テナント設定の一般ページ。基本情報は owner と Admin が編集できる。既定値・アクセス・owner 移譲は未実装のため表示のみで、削除は owner のみ実行できる。',
       },
     },
   },
@@ -292,6 +299,25 @@ export const EmptyNameBlocksSave: Story = {
   },
 };
 
+/** Admin は基本情報を直せるが、テナントの削除とオーナーの移譲は出ない。 */
+export const AdminCanEdit: Story = {
+  name: 'Admin は編集できる（危険な操作は出ない）',
+  beforeEach: mockFetch({ tenant: { membership: 'Member', member_role: 'Admin' } }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    const name = await canvas.findByLabelText('テナント名');
+    await waitFor(() => expect(name).toBeEnabled());
+    await expect(canvas.queryByText('危険な操作')).not.toBeInTheDocument();
+    await expect(canvas.queryByText(/テナントのオーナーと Admin だけ/)).not.toBeInTheDocument();
+
+    await user.clear(name);
+    await user.type(name, 'Acme Corp');
+    await user.click(await canvas.findByRole('button', { name: '変更を保存' }));
+    await waitFor(() => expect(putBodies.at(-1)).toMatchObject({ name: 'Acme Corp' }));
+  },
+};
+
 export const MemberCannotEdit: Story = {
   name: 'Member は編集できない',
   parameters: {
@@ -306,17 +332,18 @@ export const MemberCannotEdit: Story = {
       id: '00000000-0000-0000-0000-000000000004',
       username: 'daisuke.sato',
     },
+    tenant: { membership: 'Member', member_role: 'Member' },
   }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.findByLabelText('テナント名')).resolves.toBeDisabled();
     await expect(canvas.getByLabelText('説明')).toBeDisabled();
     // IconPicker も空の role="status" を持つので、注記は文言で探す
-    await expect(canvas.findByText(/テナントオーナーだけ/)).resolves.toHaveAttribute(
+    await expect(canvas.findByText(/テナントのオーナーと Admin だけ/)).resolves.toHaveAttribute(
       'role',
       'status',
     );
-    // オーナーでなければアイコンのパネルは開かない
+    // オーナーと Admin でなければアイコンのパネルは開かない
     await expect(canvas.getByRole('button', { name: /^テナントアイコンを変更/ })).toBeDisabled();
     await expect(canvas.queryByRole('button', { name: '削除' })).not.toBeInTheDocument();
   },

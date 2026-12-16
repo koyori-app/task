@@ -16,7 +16,7 @@ export function isTenantOwner(tenant: TenantView): boolean {
   return tenant?.membership === 'Owner';
 }
 
-/** オーナーまたはテナント Admin か（backend の `require_tenant_admin` と同じ）。共有プロジェクトの作成に使う */
+/** オーナーまたはテナント Admin か（backend の `require_tenant_admin` と同じ）。共有プロジェクトの作成、テナントの設定、他人の成果物の整理に使う */
 export function isTenantAdmin(tenant: TenantView): boolean {
   return isTenantOwner(tenant) || tenant?.member_role === 'Admin';
 }
