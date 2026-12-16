@@ -27,6 +27,7 @@ const {
 
 vi.mock('@/lib/api-vue-query', () => ({
   ASSIGNABLE_USERS_PATH: '/v1/tenants/{tenant_id}/projects/{project_id}/assignable-users',
+  LIST_PROJECTS_PATH: '/v1/tenants/{tenant_id}/projects',
   fetchClient: { GET: getReauthStatus },
   apiClient: {
     useQuery: (_method: string, path: string) => ({
@@ -459,6 +460,7 @@ describe('TenantSettingsMembers', () => {
       'テナントの設定の変更',
       '2FA 強制の切り替えと PAT の一括失効',
       '他人のコメントや添付などの整理',
+      '自分がメンバーに載っていないものには入れなくなります',
       'メンバーと Webhook の管理だけは続けられます',
       'Admin に戻せるのはテナントオーナーだけです',
       '自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります',
@@ -472,6 +474,7 @@ describe('TenantSettingsMembers', () => {
     expect(pickerTrigger(wrapper.element, 'adminのロール').getAttribute('aria-label')).toBe(
       'adminのロール: Admin',
     );
+    const invalidate = vi.spyOn(QueryClient.prototype, 'invalidateQueries');
     await select();
     await actionButton('変更する').trigger('click');
     await flushPromises();
@@ -479,6 +482,11 @@ describe('TenantSettingsMembers', () => {
       params: { path: { tenant_id: TENANT_ID, user_id: ADMIN_ID } },
       body: { role: 'Member' },
     });
+    // 入れなくなったプロジェクトをサイドバーに残さない
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: ['get', '/v1/tenants/{tenant_id}/projects'],
+    });
+    invalidate.mockRestore();
     expect(wrapper.find('dialog[open]').exists()).toBe(false);
   });
 

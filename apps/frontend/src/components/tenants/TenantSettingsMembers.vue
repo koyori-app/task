@@ -10,7 +10,12 @@ import { PhArrowClockwise, PhEnvelopeSimple, PhPaperPlaneTilt, PhX } from '@phos
 import { computed, ref, useId } from 'vue';
 
 import { Button, Dialog, Field, Input, Picker } from '@koyori-app/ui-vue';
-import { ASSIGNABLE_USERS_PATH, apiClient, useMeQuery } from '@/lib/api-vue-query';
+import {
+  ASSIGNABLE_USERS_PATH,
+  LIST_PROJECTS_PATH,
+  apiClient,
+  useMeQuery,
+} from '@/lib/api-vue-query';
 import { userProfileHref } from '@/lib/task-display';
 import { MEMBER_AVATAR_COLORS } from '@/lib/user-avatar';
 import type { components } from '@/generated/api';
@@ -102,6 +107,8 @@ async function invalidateMembers() {
     queryClient.invalidateQueries({ queryKey: ['get', MEMBERS_PATH] }),
     // 継承するプロジェクトの担当者の候補はテナントのメンバーから作る
     queryClient.invalidateQueries({ queryKey: ['get', ASSIGNABLE_USERS_PATH] }),
+    // 自分のロールを変えると、載っていない閉じたプロジェクトに入れるかが変わる
+    queryClient.invalidateQueries({ queryKey: ['get', LIST_PROJECTS_PATH] }),
   ]);
 }
 
@@ -313,7 +320,7 @@ function isSelfDemotion(member: TenantMemberResponse, role: TenantRole) {
 const demoteDescription = computed(() => {
   const target = demoteTarget.value;
   if (!target) return '';
-  return `自分のロールを Admin から ${target.role} に変えます。メンバーの招待・ロール変更・所属の編集・除外、BOT の管理、共有プロジェクトの作成・設定変更・削除とメンバー・Webhook の管理、テナントの設定の変更、2FA 強制の切り替えと PAT の一括失効、他人のコメントや添付などの整理ができなくなり、自分で Admin に戻すこともできません（プロジェクトの Admin に個別に指定されているプロジェクトでは、メンバーと Webhook の管理だけは続けられます）。Admin に戻せるのはテナントオーナーだけです。自分が送った保留中の招待は、自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります。`;
+  return `自分のロールを Admin から ${target.role} に変えます。メンバーの招待・ロール変更・所属の編集・除外、BOT の管理、共有プロジェクトの作成・設定変更・削除とメンバー・Webhook の管理、テナントの設定の変更、2FA 強制の切り替えと PAT の一括失効、他人のコメントや添付などの整理ができなくなります。テナントのメンバーを継承しないプロジェクトのうち、自分がメンバーに載っていないものには入れなくなります。自分で Admin に戻すこともできません（プロジェクトの Admin に個別に指定されているプロジェクトでは、メンバーと Webhook の管理だけは続けられます）。Admin に戻せるのはテナントオーナーだけです。自分が送った保留中の招待は、自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります。`;
 });
 
 function onRoleChange(member: TenantMemberResponse, role: TenantRole) {

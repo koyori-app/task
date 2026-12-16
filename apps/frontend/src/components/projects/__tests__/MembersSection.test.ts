@@ -31,12 +31,13 @@ function projectMember(
 function tenantMember(
   userId: string,
   username: string,
+  role: components['schemas']['TenantRole'] = 'Member',
 ): components['schemas']['TenantMemberResponse'] {
   return {
     id: `tm-${userId}`,
     tenant_id: TENANT_ID,
     user_id: userId,
-    role: 'Member',
+    role,
     user: user(userId, username),
     department: null,
     position: null,
@@ -58,6 +59,8 @@ type MockState = {
   deleteStatus?: number;
   /** プロジェクトがテナントのメンバーを継承するか（既定は継承する） */
   inherit?: boolean;
+  /** 個人プロジェクト（Inbox）にする */
+  personal?: boolean;
   /** 400 以上を設定すると、継承の切り替え（PUT project）が失敗する */
   projectPutStatus?: number;
 };
@@ -81,7 +84,7 @@ function stubFetch(state: MockState) {
     key: 'ALPHA',
     icon_emoji: null,
     icon_url: null,
-    is_personal: false,
+    is_personal: state.personal ?? false,
     personal_owner_id: null,
     inherit_tenant_members: state.inherit ?? true,
   });
@@ -288,6 +291,32 @@ describe('MembersSection', () => {
     await flushPromises();
     expect(document.body.textContent).not.toContain('以後この設定画面は開けなくなります');
   });
+
+  it.each([
+    ['オーナー', 'Owner', false, false],
+    ['共有プロジェクトの Admin', 'Admin', false, false],
+    ['個人プロジェクトの Admin', 'Admin', true, true],
+    ['Member', 'Member', false, true],
+  ] as const)(
+    '%sが自分を外すとき、画面を開けなくなると伝えるかは外した後の権限に合わせる',
+    async (_label, role, personal, warns) => {
+      stubFetch({
+        members: [projectMember(ALICE_ID, 'alice', 'Admin'), projectMember(BOB_ID, 'bob', 'Admin')],
+        tenantMembers: [tenantMember(ALICE_ID, 'alice', role)],
+        viewerId: ALICE_ID,
+        personal,
+      });
+      mountSection();
+      await flushPromises();
+      document.body
+        .querySelector<HTMLButtonElement>('button[aria-label="メンバー「alice」を削除"]')
+        ?.click();
+      await flushPromises();
+      const text = document.body.querySelector('dialog[open]')?.textContent;
+      expect(text).toContain('自分をこのプロジェクトから外します。');
+      expect(text?.includes('以後この設定画面は開けなくなります')).toBe(warns);
+    },
+  );
 
   it('継承しないプロジェクトの最後の 1 人を外すときは、誰も入れなくなることを伝える', async () => {
     stubFetch({

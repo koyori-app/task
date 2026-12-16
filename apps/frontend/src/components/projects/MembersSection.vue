@@ -108,15 +108,21 @@ const removeMutation = apiClient.useMutation('delete', MEMBER_PATH);
 
 const meQuery = useMeQuery();
 
-/** 対象が自分か。自分を外すとこの画面を開けなくなるので、削除の前に伝える。 */
+/** 対象が自分か。自分を外すとこの画面を開けなくなることがあるので、削除の前に伝える。 */
 function isSelf(member: ProjectMemberResponse) {
   return member.user_id === meQuery.data.value?.id;
 }
 
+/** 載っていなくても管理できるか。共有プロジェクトはオーナーと Admin、個人プロジェクトはオーナーだけ */
+const managesUnlisted = computed(() => {
+  const role = tenantMembers.value.find((tm) => tm.user_id === meQuery.data.value?.id)?.role;
+  return role === 'Owner' || (role === 'Admin' && project.value?.is_personal === false);
+});
+
 /**
  * メンバーの増減はプロジェクトの見え方も変える。
  *
- * - 継承しないプロジェクトで自分を外せば、そのプロジェクトは一覧から消える
+ * - 継承しないプロジェクトで自分を外せば、オーナーと Admin でない限り、そのプロジェクトは一覧から消える
  * - 継承の切り替えは、載っていないテナントのメンバーが入れるかを変える
  *
  * どちらもプロジェクト一覧の中身が変わるので、メンバーだけでなく一覧も無効化する
@@ -226,7 +232,8 @@ const removeDescription = computed(() => {
     !inherits.value &&
       members.value.length === 1 &&
       'これが最後のメンバーです。継承しないプロジェクトでは、外すとテナントのオーナーと Admin のほかは誰もこのプロジェクトに入れなくなるので、外せません。',
-    isSelf(target) && '自分をこのプロジェクトから外します。以後この設定画面は開けなくなります。',
+    isSelf(target) && '自分をこのプロジェクトから外します。',
+    isSelf(target) && !managesUnlisted.value && '以後この設定画面は開けなくなります。',
   ]
     .filter(Boolean)
     .join('');
