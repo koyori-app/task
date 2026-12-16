@@ -62,7 +62,7 @@ PAT は作った本人として動き（`user_id` は発行者に固定）、各
 
 MCP の OAuth の同意（`POST /v1/oauth_grants/authorize`）と認可コードの交換も、同じ条件を同じ関数（`ensure_can_bind_tenants`）で確かめる。
 
-revoke-all（`DELETE /v1/personal_tokens/revoke-all`）は、テナント配下の他人のトークンも含めて、そのテナントの束縛を外すエンドポイントである。束縛が無くなったトークンは失効する。テナントのオーナーと `Admin` が呼び出せる。セッション専用で、直近の本人確認（[再認証](/dev/features/auth/passkeys#再認証)）が要り、無ければ 403（`reauth-required`）になる。テナントが 2FA を強制していれば、2FA を満たさない人はオーナーでも 403（`2fa-setup-required`）になる。
+revoke-all（`DELETE /v1/personal_tokens/revoke-all`）は、テナント配下の他人のトークンも含めて、そのテナントの束縛を外すエンドポイントである。束縛が無くなったトークンは失効する。テナントのオーナーと `Admin` が呼び出せる。セッション専用で、直近の本人確認（[再認証](/dev/features/auth/passkeys#再認証)）が要り、無ければ 403（`reauth-required`）になる。テナントが 2FA を強制していれば、2FA を満たさない人はオーナーでも 403（`2fa-setup-required`）になる。画面はテナント設定のセキュリティのページ（`/{tenant}/settings/security`）にある。
 
 ## 二層モデル
 

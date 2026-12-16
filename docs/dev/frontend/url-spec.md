@@ -1,7 +1,7 @@
 ---
 title: URL
 description: フロントエンドの URL と識別子、それを定義する Vike のページファイルの対応
-updated: 2026-12-06
+updated: 2026-12-16
 sidebar:
   order: 1
 ---
@@ -88,6 +88,7 @@ sidebar:
 | `/{tenant}/gantt` | テナントのガントチャート（[スケジュール](/dev/features/tasks/schedule)）。サイドバーの入口は実験的機能の「ガントチャート」（`koyoriArcIntegration`）を有効にしたときだけ出る。URL からページを開くこと自体は設定に関係なくできる。クエリは `?from=YYYY-MM-DD`（範囲の起点の日。省略時は今日の週の月曜から、目盛りに応じて前へ日を残した日）、`?member=`（担当者の ID。繰り返し指定可。`unassigned` で担当なし）、`?scale=day|week|month`（目盛り。既定 `day`）、`?group=project|assignee`（群れ。既定 `project`）、`?line=on|off`（稲妻線。省略時は環境設定 `ganttProgressLine` に従い、その既定は切れ。切り替えると明に書く）、`?selected=KEY-N`（詳細のオーバーレイで開いているタスク。カレンダーと同じ）。既定値と同じ `scale` と `group` は書かない。URL は replaceState で書き、履歴を増やさない |
 | `/{tenant}/settings` | テナント設定 |
 | `/{tenant}/settings/members` | テナントメンバー管理 |
+| `/{tenant}/settings/security` | 2FA 強制の切り替えと API トークンの一括失効。操作はオーナーと `Admin` にだけ出す（[2 段階認証](/dev/features/auth/2fa#テナントのセキュリティ)） |
 | `/{tenant}/users/{user_id}` | 利用者のプロフィール（閲覧のみ） |
 | `/{tenant}/projects/new` | プロジェクト作成 |
 
@@ -137,6 +138,7 @@ sidebar:
 | `/{tenant}/gantt` | `@tenant/gantt/+Page.vue` |
 | `/{tenant}/settings` | `@tenant/settings/+Page.vue` |
 | `/{tenant}/settings/members` | `@tenant/settings/members/+Page.vue` |
+| `/{tenant}/settings/security` | `@tenant/settings/security/+Page.vue` |
 | `/{tenant}/users/{user_id}` | `@tenant/users/@userId/+Page.vue` |
 | `/{tenant}/projects/new` | `@tenant/projects/new/+Page.vue` |
 | `/{tenant}/projects/{key}/tasks` | `@tenant/projects/@projectKey/tasks/+Page.vue` |
