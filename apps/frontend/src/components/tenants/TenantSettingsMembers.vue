@@ -37,7 +37,7 @@ const INVITATION_RESEND_PATH =
 const OWNER_DESCRIPTION = 'テナントの設定と削除を含む、すべての操作ができる';
 
 const ROLES: { value: TenantRole; label: string; description: string }[] = [
-  { value: 'Admin', label: 'Admin', description: 'メンバーの追加・変更・削除ができる' },
+  { value: 'Admin', label: 'Admin', description: 'Member と Viewer の追加・変更・削除ができる' },
   { value: 'Member', label: 'Member', description: 'タスクの作成と編集ができる' },
   {
     value: 'Viewer',
