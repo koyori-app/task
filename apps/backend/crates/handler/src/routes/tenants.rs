@@ -12,6 +12,9 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(crate::handlers::bots::list_bot_tokens))
         .routes(routes!(crate::handlers::bots::create_bot_token))
         .routes(routes!(crate::handlers::bots::revoke_bot_token))
+        .routes(routes!(
+            crate::handlers::tenant_audit_logs::list_tenant_audit_logs
+        ))
         .routes(routes!(crate::handlers::tenants::list_tenants))
         .routes(routes!(crate::handlers::tasks::get_task_by_display_ids))
         .routes(routes!(crate::handlers::tenants::create_tenant))
