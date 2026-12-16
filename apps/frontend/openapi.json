@@ -7215,6 +7215,7 @@
       "delete": {
         "tags": ["Personal Tokens"],
         "summary": "テナントの束縛をすべてのトークンから外す（束縛が無くなったトークンは取り消す）",
+        "description": "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。",
         "operationId": "revoke_all_personal_tokens",
         "requestBody": {
           "content": {
@@ -8106,6 +8107,7 @@
       "delete": {
         "tags": ["Tenants"],
         "summary": "テナントを削除",
+        "description": "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",
         "operationId": "delete_tenant",
         "parameters": [
           {
@@ -12289,7 +12291,7 @@
       "post": {
         "tags": ["Tenant Invitations"],
         "summary": "メールで招待する",
-        "description": "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。Admin の招待を出せるのはオーナーだけ（違えば 403）。",
+        "description": "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。Admin の招待を出せるのはオーナーだけ（違えば 403）。Admin の招待には、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
         "operationId": "create_invitation",
         "parameters": [
           {
@@ -12539,7 +12541,7 @@
       "post": {
         "tags": ["Tenant Invitations"],
         "summary": "招待メールを送り直す",
-        "description": "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。Admin の招待を送り直せるのはオーナーだけ（違えば 403）。",
+        "description": "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。Admin の招待を送り直せるのはオーナーだけ（違えば 403）。Admin の招待には、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
         "operationId": "resend_invitation",
         "parameters": [
           {
@@ -12777,7 +12779,7 @@
       "post": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーを追加",
-        "description": "Admin として追加できるのはオーナーだけ（違えば 403）。",
+        "description": "Admin として追加できるのはオーナーだけ（違えば 403）。Admin を付けるときは、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
         "operationId": "add_member",
         "parameters": [
           {
@@ -12901,7 +12903,7 @@
       "put": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーの権限・所属を変更",
-        "description": "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。Admin への昇格と、他の Admin の降格はオーナーだけができる（違えば 403）。自分の Admin は自分で降ろせる。",
+        "description": "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。Admin への昇格と、他の Admin の降格はオーナーだけができる（違えば 403）。自分の Admin は自分で降ろせる。role に Admin を送るときは、今と同じロールでもセッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
         "operationId": "update_member",
         "parameters": [
           {
@@ -31380,6 +31382,7 @@
       "post": {
         "tags": ["Tenants"],
         "summary": "テナント 2FA 強制ポリシー変更",
+        "description": "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。有効にするときは、強制の有無によらず本人の 2FA が要る。",
         "operationId": "set_tenant_require_2fa",
         "requestBody": {
           "content": {
