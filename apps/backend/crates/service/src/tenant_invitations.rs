@@ -20,6 +20,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+use crate::audit::{self, AuditOrigin};
 use crate::notification_email::escape;
 use crate::settings::Settings;
 use crate::smtp::SmtpClient;
@@ -378,19 +379,36 @@ pub async fn find_in_tenant<C: ConnectionTrait>(
 }
 
 /// 招待を取り消す。無ければ 404。
-pub async fn revoke<C: ConnectionTrait>(
-    db: &C,
+pub async fn revoke(
+    db: &DatabaseConnection,
     tenant_id: Uuid,
     invitation_id: Uuid,
+    actor_id: Uuid,
+    origin: AuditOrigin,
 ) -> Result<(), AppError> {
-    let deleted = tenant_invitations::Entity::delete_many()
-        .filter(tenant_invitations::Column::Id.eq(invitation_id))
-        .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
-        .exec(db)
+    let txn = db.begin().await?;
+    // 監査ログの外部キーがテナント行を取る。招待の行より先に取らないと、テナントの削除と逆順になる
+    crate::project_members::lock_membership_changes(&txn, tenant_id).await?;
+    let invitation = find_in_tenant(&txn, tenant_id, invitation_id).await?;
+    let deleted = tenant_invitations::Entity::delete_by_id(invitation.id)
+        .exec(&txn)
         .await?;
+    // 辞退はテナント行を取らないので、読んだ後に消えうる
     if deleted.rows_affected == 0 {
         return Err(AppError::NotFound);
     }
+    audit::record(
+        &txn,
+        actor_id,
+        "tenant.invitation.revoke",
+        "tenant_invitation",
+        &invitation.id.to_string(),
+        Some(tenant_id),
+        Some(serde_json::json!({ "email": invitation.email, "role": invitation.role })),
+        origin,
+    )
+    .await?;
+    txn.commit().await?;
     Ok(())
 }
 
@@ -482,8 +500,9 @@ pub async fn decline<C: ConnectionTrait>(
 /// 招待を消して、利用者をテナントのメンバーに入れる。
 pub async fn accept(
     db: &DatabaseConnection,
-    user_id: Uuid,
+    user: &users::Model,
     invitation: tenant_invitations::Model,
+    origin: AuditOrigin,
 ) -> Result<tenant_members::Model, AppError> {
     if is_member_email(db, invitation.tenant_id, &invitation.email).await? {
         return Err(AppError::ConflictDetail("already-member".into()));
@@ -508,7 +527,7 @@ pub async fn accept(
     let member = match (tenant_members::ActiveModel {
         id: Set(Uuid::new_v4()),
         tenant_id: Set(invitation.tenant_id),
-        user_id: Set(user_id),
+        user_id: Set(user.id),
         role: Set(invitation.role),
         department: Set(None),
         position: Set(None),
@@ -524,6 +543,23 @@ pub async fn accept(
         }
         Err(e) => return Err(e.into()),
     };
+    audit::record(
+        &txn,
+        user.id,
+        "tenant.member.add",
+        "user",
+        &user.id.to_string(),
+        Some(member.tenant_id),
+        Some(serde_json::json!({
+            "username": user.username,
+            "before": null,
+            "after": member.role,
+            "invitation_id": invitation.id,
+            "invited_by": invitation.invited_by,
+        })),
+        origin,
+    )
+    .await?;
     txn.commit().await?;
 
     Ok(member)

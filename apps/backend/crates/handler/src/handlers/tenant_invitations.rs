@@ -7,7 +7,7 @@
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
@@ -16,8 +16,10 @@ use sea_orm::prelude::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
+use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, CurrentUser};
+use crate::handlers::admin_audit::audit_origin;
 use crate::openapi::CrudErrors;
 use entity::{scopes::Scope, tenant_members::TenantRole, users};
 use job::tenant_invitation_email;
@@ -124,6 +126,8 @@ pub async fn create_invitation(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(tenant_id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<CreateTenantInvitationRequest>>,
 ) -> Result<(StatusCode, Json<TenantInvitationResponse>), AppError> {
@@ -155,6 +159,7 @@ pub async fn create_invitation(
         &email,
         &payload.role,
         auth.user_id,
+        audit_origin(&headers, &client_ip),
     )
     .await;
     let invitation_id = release_on_error(&state, tenant_id, &email, &slot, issued).await?;
@@ -184,6 +189,8 @@ pub async fn resend_invitation(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path((tenant_id, invitation_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<TenantInvitationResponse>, AppError> {
     require_invitation_admin(&state, &auth, tenant_id, Scope::WriteTenant).await?;
@@ -209,6 +216,7 @@ pub async fn resend_invitation(
         tenant_id,
         invitation_id,
         auth.user_id,
+        audit_origin(&headers, &client_ip),
     )
     .await;
     if !release_on_error(&state, tenant_id, &invitation.email, &slot, resent).await? {
@@ -238,10 +246,19 @@ pub async fn resend_invitation(
 pub async fn delete_invitation(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path((tenant_id, invitation_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
     require_invitation_admin(&state, &auth, tenant_id, Scope::WriteTenant).await?;
-    tenant_invitations::revoke(&state.db, tenant_id, invitation_id).await?;
+    tenant_invitations::revoke(
+        &state.db,
+        tenant_id,
+        invitation_id,
+        auth.user_id,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -295,6 +312,8 @@ pub async fn preview_invitation(
 pub async fn accept_invitation(
     State(state): State<AppState>,
     user: CurrentUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<InvitationTokenRequest>>,
 ) -> Result<(StatusCode, Json<TenantMemberResponse>), AppError> {
     let invitation = tenant_invitations::pending_by_token(
@@ -310,7 +329,13 @@ pub async fn accept_invitation(
             "invitation-email-mismatch".into(),
         ));
     }
-    let member = tenant_invitations::accept(&state.db, user.id, invitation).await?;
+    let member = tenant_invitations::accept(
+        &state.db,
+        &user,
+        invitation,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(TenantMemberResponse::from_parts(member, user.0)),
@@ -369,11 +394,19 @@ pub async fn list_my_invitations(
 pub async fn accept_my_invitation(
     State(state): State<AppState>,
     user: CurrentUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(invitation_id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<TenantMemberResponse>), AppError> {
     let email = ensure_verified_recipient(&user)?;
     let invitation = tenant_invitations::pending_received(&state.db, invitation_id, &email).await?;
-    let member = tenant_invitations::accept(&state.db, user.id, invitation).await?;
+    let member = tenant_invitations::accept(
+        &state.db,
+        &user,
+        invitation,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(TenantMemberResponse::from_parts(member, user.0)),

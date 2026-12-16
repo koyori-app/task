@@ -1,4 +1,5 @@
 //! テナント BOT の所属と鍵の管理。
+use crate::audit::{self, AuditOrigin};
 use crate::auth::{
     bind_personal_token_projects, bind_personal_token_tenants, personal_token_project_ids_by_token,
     token_ids_bound_to, unbind_tenant_from_tokens,
@@ -344,11 +345,12 @@ pub async fn revoke_bot_token(
     Ok(())
 }
 
-/// 既存のテナント一括失効でも BOT の鍵と操作者を監査に残す。
+/// テナントの PAT を一括で失効させる。全体で 1 行と、BOT の鍵ごとの行を監査に残す。
 pub async fn revoke_all_tenant_tokens(
     db: &DatabaseConnection,
     tenant_id: Uuid,
     actor_id: Uuid,
+    origin: AuditOrigin,
 ) -> Result<(), AppError> {
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
@@ -361,8 +363,9 @@ pub async fn revoke_all_tenant_tokens(
     let bot_ids: std::collections::HashSet<Uuid> = bots.into_iter().map(|user| user.id).collect();
     // このテナントの束縛を外す。操作者の権限はこのテナントまでなので、ほかのテナントにも
     // 結び付いたトークンは残し、束縛が 1 つも無くなったトークンだけを取り消す。
-    let orphaned = unbind_tenant_from_tokens(&txn, tenant_id).await?;
-    for token in orphaned {
+    let unbound = unbind_tenant_from_tokens(&txn, tenant_id).await?;
+    let revoked_count = unbound.revoked.len();
+    for token in unbound.revoked {
         if bot_ids.contains(&token.user_id) {
             audit(
                 &txn,
@@ -375,6 +378,20 @@ pub async fn revoke_all_tenant_tokens(
             .await?;
         }
     }
+    audit::record(
+        &txn,
+        actor_id,
+        "tenant.pat.revoke_all",
+        "tenant",
+        &tenant_id.to_string(),
+        Some(tenant_id),
+        Some(serde_json::json!({
+            "revoked_count": revoked_count,
+            "unbound_count": unbound.kept,
+        })),
+        origin,
+    )
+    .await?;
     txn.commit().await?;
     Ok(())
 }

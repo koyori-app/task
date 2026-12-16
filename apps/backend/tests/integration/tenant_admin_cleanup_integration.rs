@@ -14,6 +14,7 @@ use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
 use serde_json::{Value, json};
+use service::audit::AuditOrigin;
 use service::storage::LocalStorageBackend;
 use uuid::Uuid;
 
@@ -239,6 +240,13 @@ async fn upload_icon(app: &TestApp, tenant_id: Uuid) -> reqwest::Response {
         .expect("upload icon")
 }
 
+fn no_origin() -> AuditOrigin {
+    AuditOrigin {
+        ip_address: None,
+        user_agent: None,
+    }
+}
+
 async fn message(response: reqwest::Response) -> Value {
     response.json::<Value>().await.expect("error body")["message"].clone()
 }
@@ -337,6 +345,7 @@ async fn an_admin_cannot_delete_the_tenant() {
         state.storage.as_ref(),
         f.tp.tenant_id,
         f.admin.user.id,
+        no_origin(),
     )
     .await;
     assert!(matches!(result, Err(AppError::Forbidden)), "{result:?}");
@@ -379,12 +388,21 @@ async fn the_role_is_checked_again_under_the_tenant_lock() {
     let (db, id, demoted) = (&f.app.state.db, f.tp.tenant_id, f.member.user.id);
 
     let payload = serde_json::from_value(json!({ "name": "拒否" })).expect("payload");
-    let updated = service::tenant_icon::update_tenant(db, &storage, id, demoted, payload).await;
+    let updated =
+        service::tenant_icon::update_tenant(db, &storage, id, demoted, payload, no_origin()).await;
     assert!(matches!(updated, Err(AppError::Forbidden)), "{updated:?}");
 
     let files = || std::fs::read_dir(&dir).expect("read dir").count();
     let upload = |user_id| {
-        service::tenant_icon::upload(db, &storage, "http://localhost", id, user_id, PNG.into())
+        service::tenant_icon::upload(
+            db,
+            &storage,
+            "http://localhost",
+            id,
+            user_id,
+            PNG.into(),
+            no_origin(),
+        )
     };
     let uploaded = upload(demoted).await;
     assert!(matches!(uploaded, Err(AppError::Forbidden)), "{uploaded:?}");

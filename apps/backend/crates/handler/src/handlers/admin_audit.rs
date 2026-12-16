@@ -1,4 +1,4 @@
-//! 管理者操作の監査ログ記録ヘルパー。
+//! 監査ログの記録ヘルパー。
 
 use axum::http::HeaderMap;
 use sea_orm::ConnectionTrait;

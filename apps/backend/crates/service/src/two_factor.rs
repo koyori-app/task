@@ -13,11 +13,14 @@ use sea_orm::{
 use common::cache::redis::RedisConnection;
 use common::error::AppError;
 use common::settings::Settings;
+use entity::tenant_members::TenantRole;
 use entity::{recovery_codes, tenants, totp_credentials, users};
 use payload::auth_2fa::TotpSetupResponse;
 
+use crate::audit::{self, AuditOrigin};
 use crate::auth::AuthError;
 use crate::login_session::{user_in_require_2fa_tenant, user_satisfies_2fa};
+use crate::tenant_icon::lock_tenant_as;
 use crate::totp::{
     self, clear_2fa_attempts, decrypt_totp_secret, encrypt_totp_secret, generate_recovery_codes,
     generate_totp_secret_base32, hash_recovery_code, mark_totp_verified, normalize_recovery_code,
@@ -281,19 +284,38 @@ pub async fn regenerate_recovery_codes(
     Ok(codes)
 }
 
-/// テナントの 2FA 強制ポリシーを変える。認可は呼び出し側が済ませる。
-pub async fn set_tenant_require_2fa<C: ConnectionTrait>(
-    db: &C,
-    tenant: tenants::Model,
+/// テナントの 2FA 強制ポリシーを変える。ロールはテナント行のロックの中でも確かめる。
+pub async fn set_tenant_require_2fa(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
     user_id: Uuid,
     enabled: bool,
+    origin: AuditOrigin,
 ) -> Result<tenants::Model, AppError> {
+    let txn = db.begin().await?;
+    let tenant = lock_tenant_as(&txn, tenant_id, user_id, TenantRole::can_administer).await?;
     // 2FA を満たさない本人が有効にすると、自分もテナントの口から締め出される
-    if enabled && !user_satisfies_2fa(db, user_id).await? {
+    if enabled && !user_satisfies_2fa(&txn, user_id).await? {
         return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
     }
 
+    let before = tenant.require_2fa;
     let mut active: tenants::ActiveModel = tenant.into();
     active.require_2fa = Set(enabled);
-    Ok(active.update(db).await?)
+    let updated = active.update(&txn).await?;
+    if before != enabled {
+        audit::record(
+            &txn,
+            user_id,
+            "tenant.require_2fa.update",
+            "tenant",
+            &tenant_id.to_string(),
+            Some(tenant_id),
+            Some(serde_json::json!({ "before": before, "after": enabled })),
+            origin,
+        )
+        .await?;
+    }
+    txn.commit().await?;
+    Ok(updated)
 }
