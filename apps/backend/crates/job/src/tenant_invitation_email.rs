@@ -109,7 +109,7 @@ async fn record_audit_in(
              (id, actor_id, actor_type, action, resource_type, resource_id, tenant_id,
               metadata, ip_address, user_agent, created_at)
          VALUES ($1::uuid, $2::uuid, $3, $4, 'tenant_invitation', $5, $6::uuid,
-                 $7::jsonb, $8, $9, now())",
+                 $7::jsonb, $8, $9, $10::timestamptz)",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(actor_id.to_string())
@@ -120,6 +120,8 @@ async fn record_audit_in(
     .bind(serde_json::json!({ "email": email, "role": role }).to_string())
     .bind(origin.ip_address)
     .bind(origin.user_agent)
+    // `now()` は BEGIN の時刻なので、テナント行を待った分だけ古くなり、一覧の順が実際と逆になる
+    .bind(chrono::Utc::now().to_rfc3339())
     .execute(tx)
     .await?;
     Ok(())

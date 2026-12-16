@@ -827,6 +827,7 @@ async fn wait_blocked_by(f: &Fixture, pid: i32, name: &str) {
 
 /// `operation` がテナント行を待っている間、所属・招待の行をまだ取っていないことを確かめる。
 /// 先に取っていると、「テナント行 → CASCADE で配下の行」と進むテナントの削除とデッドロックする。
+/// 記録の時刻が待った後になること（監査ログが実際の順に並ぶこと）も見る。
 async fn assert_waits_without_child_rows<T, E>(
     f: &Fixture,
     name: &str,
@@ -853,10 +854,17 @@ async fn assert_waits_without_child_rows<T, E>(
                 .await
                 .unwrap_or_else(|e| panic!("{name} が {table} の行を先に取っている: {e}"));
         }
+        let released = chrono::Utc::now();
         holder.rollback().await.expect("release holder");
+        released
     };
-    let (result, ()) = tokio::join!(operation, check);
+    let (result, released) = tokio::join!(operation, check);
     result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    let last = f.rows().await.pop().expect("audit log");
+    assert!(
+        last.created_at >= released,
+        "{name} の記録は、待った後の時刻になる"
+    );
 }
 
 #[tokio::test]
