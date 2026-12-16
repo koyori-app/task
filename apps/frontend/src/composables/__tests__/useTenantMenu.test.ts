@@ -116,16 +116,23 @@ describe('useTenantMenu', () => {
   it.each([
     ['the owner', { membership: 'Owner' }],
     ['an Admin', { membership: 'Member', member_role: 'Admin' }],
-  ] as const)('shows the tenant settings link to %s', (_name, role) => {
-    expect(values(setup({ ...alpha, ...role }))).toEqual(['settings', 'members', 'copy-id']);
+  ] as const)('shows the tenant settings and security links to %s', (_name, role) => {
+    expect(values(setup({ ...alpha, ...role }))).toEqual([
+      'settings',
+      'security',
+      'members',
+      'copy-id',
+    ]);
   });
 
   it.each([
     ['a Member', { membership: 'Member', member_role: 'Member' }],
     ['a Viewer', { membership: 'Member', member_role: 'Viewer' }],
     ['a guest', { membership: 'Guest' }],
-  ] as const)('hides the tenant settings link from %s', (_name, role) => {
-    expect(values(setup({ ...alpha, ...role }, 'owner-1'))).not.toContain('settings');
+  ] as const)('hides the tenant settings and security links from %s', (_name, role) => {
+    const items = values(setup({ ...alpha, ...role }, 'owner-1'));
+    expect(items).not.toContain('settings');
+    expect(items).not.toContain('security');
   });
 
   it('navigates within the app for the tenant in the URL', () => {
@@ -134,15 +141,18 @@ describe('useTenantMenu', () => {
 
     menu.onSelect('settings');
     menu.onSelect('members');
+    menu.onSelect('security');
 
     expect(navigate).toHaveBeenNthCalledWith(1, '/alpha/settings');
     expect(navigate).toHaveBeenNthCalledWith(2, '/alpha/settings/members');
+    expect(navigate).toHaveBeenNthCalledWith(3, '/alpha/settings/security');
     expect(assign).not.toHaveBeenCalled();
   });
 
   it.each([
     ['settings', '/beta/settings'],
     ['members', '/beta/settings/members'],
+    ['security', '/beta/settings/security'],
   ])('switches the tenant with client navigation for %s', (item, href) => {
     const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     const menu = setup(beta, 'owner-1');

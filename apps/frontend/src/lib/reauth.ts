@@ -30,7 +30,8 @@ export type ReauthResume =
   | { kind: 'link'; provider: string; instanceUrl?: string }
   | { kind: 'set-password' }
   | { kind: 'delete-tenant'; tenantId: string }
-  | { kind: 'grant-tenant-admin'; tenantId: string };
+  | { kind: 'grant-tenant-admin'; tenantId: string }
+  | { kind: 'tenant-security'; tenantId: string };
 
 /** 連携で確かめに移る前に置く印。続ける操作と、確かめに使った連携（失敗の知らせに使う）。 */
 export type ReauthMarker = { resume: ReauthResume; via: string | null };
@@ -55,7 +56,11 @@ export function parseReauthMarker(raw: string | null): ReauthMarker | null {
           : { kind: 'link', provider: parsed.provider };
       return { resume, via };
     }
-    if (parsed.kind === 'delete-tenant' || parsed.kind === 'grant-tenant-admin') {
+    if (
+      parsed.kind === 'delete-tenant' ||
+      parsed.kind === 'grant-tenant-admin' ||
+      parsed.kind === 'tenant-security'
+    ) {
       if (typeof parsed.tenantId !== 'string' || !parsed.tenantId) return null;
       return { resume: { kind: parsed.kind, tenantId: parsed.tenantId }, via };
     }
@@ -76,6 +81,8 @@ export function reauthOperationLabel(resume: ReauthResume): string {
       return 'テナントを削除する';
     case 'grant-tenant-admin':
       return 'Admin の権限を渡す';
+    case 'tenant-security':
+      return 'テナントのセキュリティを変更する';
   }
 }
 
