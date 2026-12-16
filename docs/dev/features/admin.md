@@ -9,7 +9,7 @@ sidebar:
 
 ## 概要
 
-この機能は、`users.is_admin` によるテナント横断の全権管理者の識別と、管理者操作やテナントの管理操作を `audit_logs` に記録して検索・閲覧する監査ログからなる。サービス全体を運用する管理者のための機能である。使う表は `users` と `tenants`、`audit_logs`、`system_settings` で、他の機能には依存しない。管理者 API はテナント・プロジェクト・タスクの内容を読むだけで、編集はできない。
+この機能は、`users.is_admin` によるテナント横断の全権管理者の識別と、管理者操作やテナントの管理操作を `audit_logs` に記録して検索・閲覧する監査ログからなる。サービス全体を運用する管理者のための機能で、監査ログだけは、テナントのオーナーと `Admin` も自分のテナントの分を読める。使う表は `users` と `tenants`、`audit_logs`、`system_settings` で、他の機能には依存しない。管理者 API はテナント・プロジェクト・タスクの内容を読むだけで、編集はできない。
 
 ## 振る舞い
 
@@ -311,6 +311,21 @@ flowchart TD
 | `limit` | int | 既定 50。`1..=200` に補正する |
 | `cursor` | string | ページネーションのカーソル。`created_at` と `id` の複合で、不正なら `400` |
 
+テナントのオーナーと `Admin` は、自分のテナントの監査ログを次の API で読む。
+
+| メソッド | パス | 説明 |
+|---|---|---|
+| GET | `/v1/tenants/{tenant_id}/audit-logs` | テナントの監査ログの閲覧 |
+
+クエリは `/v1/admin/audit-logs` から `tenant_id` を除いたもので、絞り込み・並び・件数の補正・カーソルの規則も同じである。返すのは、`tenant_id` がパスのテナントと一致し、`action` が `tenant.` か `bot.` で始まる行だけである。テナントの削除は、確定後に `tenant_id` が NULL になるので出ない。`bot.` で始まる行は接続元を記録していないので、`ip_address` と `user_agent` が null になる。
+
+応答の各行は、管理者用の行に次の 2 つの欄を足したものである。どちらも id・ユーザー名・アカウントの種別・アバターの URL だけで、メールアドレスは含まない。
+
+| 欄 | 内容 |
+|---|---|
+| `actor` | 操作者。`actor_id` が無ければ null。除名した人も引ける |
+| `resource_user` | `resource_type` が `user` か `bot` のときの対象。それ以外と、引けないときは null |
+
 `PATCH /v1/admin/system/settings` の項目は `user_registration_enabled`（既定 `true`）、`drive_default_quota_bytes`（既定 `10737418240`）、`drive_system_max_quota_bytes`（既定 `107374182400`）である。容量の 2 項目の単位は bytes である。負の値と、`drive_system_max_quota_bytes > 0` のときにそれを超える `drive_default_quota_bytes` は `400` を返す。この 3 つ以外の項目（古い `drive_default_quota_mb` など）が混ざっていれば `422` を返し、何も変えない。値が変わらなければ監査ログを記録しない。
 
 ## 認可
@@ -319,6 +334,7 @@ flowchart TD
 |---|---|---|
 | `/v1/admin/**` のすべて | `is_admin = true` の利用者（`AdminUser`） | セッション専用。PAT・Device Token は不可 |
 | ジョブ管理画面 | 管理者のセッション（`require_admin_session`） | セッション専用 |
+| `/v1/tenants/{tenant_id}/audit-logs` | そのテナントのオーナーと `Admin`。テナントの 2FA の強制も確かめる | セッション専用。PAT・Device Token は不可 |
 
 `AdminUser` は次の順に判定する。
 
@@ -337,6 +353,10 @@ flowchart TD
 | `/admin/users/{id}` | 1 人の利用者の詳細。状態の表示と、管理者権限の付け外し・停止と解除・パスワードリセットメールの送信・2FA の強制リセット・パスキーの削除・OAuth 連携の解除 |
 | `/admin/settings` | 一般の利用者登録（`user_registration_enabled`）の有効と無効 |
 
+テナントの監査ログは、テナント設定の `/{tenant}/settings/audit-logs`（`components/tenants/TenantAuditLogs.vue`）で読む。`AdminShell` では包まない。日時・操作者・操作・対象・変化・IP アドレス・User-Agent を新しい順に並べ、50 件ずつ読み足す。オーナーと `Admin` 以外には案内だけを出し、API を呼ばない。
+
+サービス管理者の画面の決まりは次のとおりである。
+
 - サイドバーには `is_admin` の利用者にだけ「管理」の欄を出し、上の 2 つの一覧へのリンクを置く（`components/sidebar/NavAdmin.vue`）
 - 利用者の詳細の操作は、どれも確認ダイアログを経る。ダイアログには対象の名前とメールを並べ、操作の影響を書く
 - 自分自身の降格と停止のボタンは押せなくする。最後の管理者の降格と停止は API の拒否をそのまま伝える
@@ -345,7 +365,8 @@ flowchart TD
 
 ## 未実装と既知の制限
 
-- 管理者ダッシュボード（`/admin`）、テナントの管理、監査ログの画面が無い。利用者の強制削除とシステム設定の Drive のクォータも画面から操作できない
+- 管理者用の画面のうち、管理者ダッシュボード（`/admin`）、テナントの管理、テナントを横断する監査ログの画面が無い。利用者の強制削除とシステム設定の Drive のクォータも画面から操作できない
+- テナントの監査ログの画面に絞り込みが無い。API では絞り込める
 - 監査ログの保持期間によるアーカイブ・物理削除が無く、行は残り続ける
 - システム設定の `drive_default_quota_bytes` / `drive_system_max_quota_bytes` は保存されるだけである。Drive の有効クォータは環境変数 `DRIVE_DEFAULT_QUOTA_BYTES` / `DRIVE_SYSTEM_MAX_QUOTA_BYTES` だけで決まる（[Drive のクォータ](/dev/features/drive/quota#未実装と既知の制限)）
 
@@ -409,3 +430,6 @@ flowchart TD
 | 2026-11-07 | 管理者向けに対象の認証方法を返す API（`GET /v1/admin/users/{id}/auth-methods`）を足し、秘密値を返さない | パスキーの削除と OAuth 連携の解除には `passkey_id` と `provider` が要るが、管理者が対象の値を知る手段が無かった |
 | 2026-12-03 | 監査ログの接続元を `X-Forwarded-For` の先頭から、信用するプロキシの段数（`TRUSTED_PROXY_HOPS`、既定 0）で右から数えた値に変え、`X-Real-IP` を読まない | 先頭はクライアントが書けるので偽装できた。IP として読めない値は NULL にし、45 文字を超える値で INSERT が失敗しないようにする |
 | 2026-12-16 | テナントの管理操作を、操作と同じトランザクションで監査ログに記録する。招待の再送と承諾も含め、値が変わらない更新は含めない（TASK-736） | テナントの中で誰が設定・メンバー・招待を変えたかが残らなかった。画面から人を入れる方法は招待だけなので、承諾を残さないとほとんどの参加が記録に出ない |
+| 2026-12-16 | テナントの監査ログで、操作者の IP アドレスと User-Agent をオーナーと `Admin` に見せる（TASK-737） | 見慣れない接続元から、アカウントの乗っ取りに気づける |
+| 2026-12-16 | テナントの監査ログの閲覧はセッション専用にする（TASK-737） | `read_api` と `api` はすべての `read:*` を満たすので、スコープを足すと、発行済みのトークンでも招待先のメールアドレスや IP アドレスが読めてしまう |
+| 2026-12-16 | テナントの監査ログに出すのは、`tenant.` と `bot.` で始まる操作だけにする。新しい種類の操作は、明示して足すまで出さない（TASK-737） | `task.description_revision.delete` は一般のメンバーも行い、`Admin` が入れない他人の個人プロジェクトの行も入る |

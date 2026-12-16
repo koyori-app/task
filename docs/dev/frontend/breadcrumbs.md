@@ -17,7 +17,7 @@ sidebar:
 |---|---|---|
 | `static` | `/`、`/settings/profile`、`/settings/security`、`/settings/tokens`、`/settings/apps` | 画面名だけの一段 |
 | `home` | `/{tenant}`、`my-tasks`、`calendar`、`users/{user_id}` | ホーム > 画面名（`/{tenant}` はホームのみ） |
-| `tenant` | `settings`、`settings/members`、`settings/security`、`projects/new` | ホーム > 画面名 |
+| `tenant` | `settings`、`settings/members`、`settings/security`、`settings/audit-logs`、`projects/new` | ホーム > 画面名 |
 | `project` | プロジェクトの `tasks`、`settings`、`reviews`、`labels`、`docs` | ホーム > プロジェクト名 > 画面名（`tasks` は画面名なし） |
 | `document` | `docs/{file_id}` | ホーム > プロジェクト名 > ドキュメント > ドキュメント名 |
 | `task` | `tasks/{KEY-N}` | ホーム > プロジェクト名 > 親タスク名 > タスク名（親が無ければ親の段なし） |
