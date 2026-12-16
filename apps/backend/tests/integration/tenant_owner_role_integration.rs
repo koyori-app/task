@@ -302,17 +302,16 @@ async fn the_owner_keeps_owner_only_powers_and_unconditional_project_access() {
         ),
     ];
 
-    // Admin はどちらにも入れず、テナントの更新もできない
+    // Admin はどちらにも入れず、テナントの削除もできない
     f.login(&admin).await;
     for path in &projects {
         let res = f.app.get_with_session(path).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
     }
-    let res = f
-        .app
-        .put_json_with_session(&tenant_path, json!({ "name": "by admin" }))
-        .await;
+    let res = f.app.delete_with_session(&tenant_path).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // 再認証の不足（reauth-required）ではなく、ロールで断られている
+    assert_eq!(message(res).await, "forbidden");
     let res = f.app.get_with_session("/v1/tenants").await;
     let items: Vec<Value> = res.json().await.unwrap();
     let item = &items[0];

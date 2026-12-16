@@ -484,7 +484,7 @@ pub async fn list_rounds<C: ConnectionTrait>(
 
     let reviewer_ids: Vec<Uuid> = rounds.iter().map(|r| r.reviewer_id).collect();
     let reviewers = load_users(db, &reviewer_ids).await?;
-    // 作成者が居なくなったラウンドは、オーナーが取り下げを代行できる（仕様 §3）。
+    // 作成者が居なくなったラウンドは、オーナーとテナント `Admin` が取り下げを代行できる（仕様 §3）。
     // 画面が代行ボタンを出す判定に使うので、ラウンドごとに不在を返す
     let left = crate::reviews::users_left_tenant(db, tenant_id, &reviewer_ids).await?;
     let mut carry = load_carry_info(db, &rounds).await?;

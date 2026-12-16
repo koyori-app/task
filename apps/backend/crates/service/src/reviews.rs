@@ -5,7 +5,7 @@
 
 // 受け入れ条件（docs/dev/features/review-findings/index.md から移した。テストの無い条件はページの「未実装と既知の制限」に残す）
 // - 要約コメントの鮮度: 投稿時点の PR head が最新ラウンドの `head_sha` と違えば「マージ可」と書かれない（対照: 一致すれば可）。head が取れないときも「マージ可」と書かれない
-// - 代行の痕跡: 要約コメントの本文に「オーナー代行での棄却 n 件」が出る
+// - 代行の痕跡: 要約コメントの本文に「代行での棄却 n 件」が出る
 // - 拒否系: `rejected` の主体はその指摘を出した本人に限る
 // - 遷移表と重大度制約、`gate` の判定順
 
@@ -805,14 +805,14 @@ pub async fn users_left_tenant<C: ConnectionTrait>(
         .collect())
 }
 
-/// 取り下げをテナントオーナーが代行してよいか。
+/// 取り下げをテナントのオーナーと `Admin` が代行してよいか。
 ///
 /// 取り下げは本来「その指摘を出したラウンドの作成者だけ」。ただし除名・退会で作成者が
 /// テナントの利用者でなくなると、誤った指摘を取り下げる主体が永久に居なくなり、直して
 /// いないものを `fixed → verified` と記録するしかなくなる。監査記録に嘘を書かせない
-/// ための例外として、この場合に限りオーナーが代行できる（仕様 §3）。
+/// ための例外として、この場合に限りオーナーとテナント `Admin` が代行できる（仕様 §3）。
 ///
-/// 作成者が在籍しているうちはオーナーでも代行できない（役割規則を素通しにしない）。
+/// 作成者が在籍しているうちはオーナーも `Admin` も代行できない（役割規則を素通しにしない）。
 pub async fn may_reject_on_behalf<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
@@ -825,10 +825,10 @@ pub async fn may_reject_on_behalf<C: ConnectionTrait>(
         return Ok(false);
     };
     let actor_role = crate::access::tenant_role(db, project.tenant_id, actor_id).await?;
-    if !actor_role.is_some_and(|role| role.is_owner()) {
+    if !actor_role.is_some_and(|role| role.can_administer()) {
         return Ok(false);
     }
-    // オーナー自身が出した指摘なら、そもそも本人として取り下げられる
+    // 自分が出した指摘なら、そもそも本人として取り下げられる
     if review.reviewer_id == actor_id {
         return Ok(false);
     }
@@ -900,7 +900,7 @@ pub fn check_transition(
     }
 
     // 取り下げは、その指摘を出したラウンドの作成者だけ
-    // （作成者がテナントから居なくなった場合に限りオーナーが代行できる）
+    // （作成者がテナントから居なくなった場合に限り、オーナーとテナント `Admin` が代行できる）
     if requires_finding_author(from, to)
         && review.reviewer_id != actor_id
         && !facts.may_reject_on_behalf
@@ -918,7 +918,7 @@ pub fn check_transition(
 /// 要求者がいま遷移できる先の state を、指摘ごとに返す（`FindingResponse::available_actions`）。
 ///
 /// 判定は候補ごとに [`check_transition`] を呼ぶだけで、規則を別に持たない。
-/// 材料（ラウンドの作成者・より新しいラウンドの作成者・作成者の不在・オーナー）は
+/// 材料（ラウンドの作成者・より新しいラウンドの作成者・作成者の不在・要求者のロール）は
 /// 一覧ぶんをまとめて引き、指摘の件数に比例して DB を往復しない。
 /// `rounds` は `findings` が属するラウンドを含むこと（同じプロジェクト内）。
 pub async fn available_actions<C: ConnectionTrait>(
@@ -950,12 +950,12 @@ pub async fn available_actions<C: ConnectionTrait>(
         *latest = (*latest).max(own.round);
     }
 
-    // 取り下げの代行（may_reject_on_behalf）: 要求者がオーナーで、作成者がオーナーでなく
+    // 取り下げの代行（may_reject_on_behalf）: 要求者がオーナーかテナント `Admin` で、作成者が
     // テナントの利用者でなくなっている
-    let is_owner = crate::access::tenant_role(db, tenant_id, actor_id)
+    let can_administer = crate::access::tenant_role(db, tenant_id, actor_id)
         .await?
-        .is_some_and(|role| role.is_owner());
-    let left: std::collections::HashSet<Uuid> = if is_owner {
+        .is_some_and(|role| role.can_administer());
+    let left: std::collections::HashSet<Uuid> = if can_administer {
         let reviewer_ids: Vec<Uuid> = rounds.iter().map(|r| r.reviewer_id).collect();
         users_left_tenant(db, tenant_id, &reviewer_ids).await?
     } else {
@@ -970,7 +970,7 @@ pub async fn available_actions<C: ConnectionTrait>(
             reviewer_side: own_latest
                 .get(&review.pull_request_id)
                 .is_some_and(|latest| *latest >= review.round),
-            may_reject_on_behalf: is_owner && left.contains(&review.reviewer_id),
+            may_reject_on_behalf: can_administer && left.contains(&review.reviewer_id),
         };
         let actions = FindingState::iter()
             .filter(|to| check_transition(finding, review, *to, actor_id, facts).is_ok())
@@ -1358,12 +1358,12 @@ pub async fn record_transition<C: ConnectionTrait>(
     Ok(())
 }
 
-/// オーナー代行で棄却された指摘の件数。
+/// 代行で棄却された指摘の件数。
 ///
-/// 代行の条件（作成者がテナントから居なくなっていること）はオーナー自身が除名で
+/// 代行の条件（作成者がテナントから居なくなっていること）はオーナーと `Admin` が除名で
 /// 作れるので、防ぐ代わりに痕跡を残す（仕様 §2 / §5）。数え方は「`rejected` へ
 /// 遷移させたのがその指摘を出したラウンドの作成者以外」——代行できるのは
-/// オーナーだけなので、これで代行だけが数えられる。
+/// オーナーとテナント `Admin` だけなので、これで代行だけが数えられる。
 ///
 /// 数えるのは**指摘の件数**であって遷移の回数ではない。`rejected → open` は
 /// 通るので、同じ指摘を open と rejected の間で往復させると遷移は何度でも増える。
@@ -2085,7 +2085,7 @@ pub struct SummarySnapshot {
     pub latest_reviewer_id: Option<Uuid>,
     /// 投稿時に GitHub から読んだ現在の head（取れなければ `None`）
     pub current_head_sha: Option<String>,
-    /// オーナー代行で棄却された件数
+    /// 代行で棄却された件数
     pub owner_override_rejections: u64,
     /// 最新ラウンドの総評
     pub latest_summary: String,
@@ -2270,10 +2270,10 @@ pub fn render_summary_comment(
     let _ = writeln!(out);
 
     if snapshot.owner_override_rejections > 0 {
-        // 代行の条件はオーナー自身が作れるので、マージ可否を読むその場所に痕跡を出す
+        // 代行の条件はオーナーと `Admin` が作れるので、マージ可否を読むその場所に痕跡を出す
         let _ = writeln!(
             out,
-            "オーナー代行での棄却: {} 件",
+            "代行での棄却: {} 件",
             snapshot.owner_override_rejections
         );
         let _ = writeln!(out);
@@ -2713,11 +2713,11 @@ mod tests {
         assert!(blocked.contains("マージ不可"), "{blocked}");
     }
 
-    /// オーナー代行での棄却は件数を出す（0 なら出さない）。
+    /// 代行での棄却は件数を出す（0 なら出さない）。
     #[test]
     fn summary_comment_shows_owner_override_rejections() {
         let plain = render_summary_comment(&snapshot(vec![]), MARKER, "2026-08-26 10:00");
-        assert!(!plain.contains("オーナー代行"));
+        assert!(!plain.contains("代行"));
 
         let overridden = render_summary_comment(
             &SummarySnapshot {
@@ -2727,7 +2727,7 @@ mod tests {
             MARKER,
             "2026-08-26 10:00",
         );
-        assert!(overridden.contains("オーナー代行での棄却: 2 件"));
+        assert!(overridden.contains("代行での棄却: 2 件"));
     }
 
     /// 引き継いだ指摘だけがある PR は「未レビュー」と書く（「マージ可」でも「マージ不可」でもない）。

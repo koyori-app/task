@@ -11,7 +11,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-use crate::drive::is_tenant_owner;
+use crate::access::is_tenant_admin;
 use crate::error::AppError;
 use crate::notifications::{notify_comment_added, notify_mentioned};
 use crate::task_activities::{extract_mentions, record_activity};
@@ -299,8 +299,8 @@ pub async fn delete_comment(
     if comment.deleted_at.is_some() {
         return Err(AppError::NotFound);
     }
-    let is_owner = is_tenant_owner(db, tenant_id, user_id).await?;
-    if comment.user_id != user_id && !is_owner {
+    let admin = is_tenant_admin(db, tenant_id, user_id).await?;
+    if comment.user_id != user_id && !admin {
         return Err(AppError::Forbidden);
     }
     let comment_id = comment.id;

@@ -264,7 +264,7 @@ impl TaskMcp {
     }
 
     #[tool(
-        description = "Delete a task. Destructive: a deleted task cannot be restored through this server or the API. Only the creator of the task or the tenant owner can delete it. Needs the write:task scope."
+        description = "Delete a task. Destructive: a deleted task cannot be restored through this server or the API. Only the creator of the task, the tenant owner or a tenant admin can delete it. Needs the write:task scope."
     )]
     async fn delete_task(
         &self,

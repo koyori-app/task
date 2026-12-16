@@ -211,7 +211,7 @@ async fn task_extensions_integration_suite() {
     assert_eq!(attach.status(), StatusCode::CREATED);
     let attach_body: Value = attach.json().await.expect("attach json");
     let attachment_id = attach_body["id"].as_str().expect("attachment id");
-    // 解除できるのは作成者とテナントオーナーなので、画面が出し分けられるよう作成者を返す。
+    // 解除できるのは作成者とテナントのオーナー・Admin なので、画面が出し分けられるよう作成者を返す。
     // アップロードした人（`user`）ではなく、添付した人（セッションの利用者）
     assert_eq!(attach_body["created_by"], fx.user_id.to_string());
     let listed = app.get_with_session(&attachments_path).await;

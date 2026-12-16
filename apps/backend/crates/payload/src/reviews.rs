@@ -207,8 +207,8 @@ pub struct ReviewResponse {
     pub reviewer: UserSummary,
     /// このラウンドの作成者がテナントの利用者でなくなったか（除名・退会）。
     ///
-    /// 真のときだけ、テナントオーナーがこのラウンドの指摘の取り下げを代行できる
-    /// （仕様 §3）。画面が代行ボタンの表示判定に使う。オーナー自身のラウンドは
+    /// 真のときだけ、テナントのオーナーと `Admin` がこのラウンドの指摘の取り下げを代行できる
+    /// （仕様 §3）。画面が代行ボタンの表示判定に使う。在籍中の人のラウンドは
     /// 常に偽（本人として取り下げられるので、代行の出番がない）
     pub reviewer_left_tenant: bool,
     pub summary: String,
@@ -410,9 +410,9 @@ pub struct ReviewSummaryResponse {
     /// PR 行を最後に更新した時刻（head が無ければ `null`）
     #[schema(value_type = Option<String>, format = "date-time", nullable)]
     pub pr_head_checked_at: Option<DateTime<Utc>>,
-    /// オーナー代行で棄却された指摘の件数
+    /// 代行で棄却された指摘の件数
     ///
-    /// 代行の条件（作成者の不在）はオーナー自身が作れるので、マージ可否を読む
+    /// 代行の条件（作成者の不在）はオーナーと `Admin` が作れるので、マージ可否を読む
     /// その場所に痕跡を出す（仕様 §2 / §5）。
     pub owner_override_rejections: u64,
     /// 集計対象のリポジトリ（`owner/name`）。GitHub 連携が無ければ `null`

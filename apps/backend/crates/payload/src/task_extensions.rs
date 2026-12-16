@@ -199,7 +199,7 @@ pub struct TaskAttachmentResponse {
     pub url: String,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: chrono::DateTime<chrono::Utc>,
-    /// 添付を作成した利用者。解除できるのはこの利用者とテナントオーナー。
+    /// 添付を作成した利用者。解除できるのはこの利用者とテナントのオーナー・`Admin`。
     /// この欄を返さない旧いサーバーの応答では `None`
     #[schema(value_type = Option<String>, format = "uuid", nullable)]
     pub created_by: Option<Uuid>,

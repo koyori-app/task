@@ -12,7 +12,7 @@ use sea_orm::prelude::Uuid;
 
 use crate::AppState;
 
-use crate::auth_helpers::require_tenant_owner_id;
+use crate::auth_helpers::{require_tenant_admin, require_tenant_owner_id};
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthMethod;
 use crate::extractors::AuthUser;
@@ -126,7 +126,7 @@ pub async fn get_tenant(
     Path(id): Path<Uuid>,
 ) -> Result<Json<TenantResponse>, AppError> {
     // テナント情報の取得はメンバーにも許す。ここをオーナー専用にすると
-    // 一覧に出るのに開けないテナントができてしまう（設定変更・削除は別途オーナー専用）。
+    // 一覧に出るのに開けないテナントができてしまう（設定変更は別途オーナーとテナント Admin、削除はオーナー専用）。
     auth.require_scope(Scope::ReadTenant)?;
     auth.ensure_tenant_access(&state, id, None).await?;
     let tenant = tenants::find(&state.db, id).await?;
@@ -153,16 +153,16 @@ pub async fn update_tenant(
     Path(id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<UpdateTenantRequest>>,
 ) -> Result<Json<TenantResponse>, AppError> {
-    // テナント設定の変更はオーナー専用操作。
-    // ensure_tenant_access ではなく ensure_tenant_owner を使い、
-    // プロジェクトメンバーによる誤操作を防ぐ。
+    // テナント設定の変更はオーナーとテナント Admin の操作。
     auth.require_session()?;
     auth.require_scope(Scope::WriteTenant)?;
-    auth.ensure_tenant_owner(&state, id).await?;
+    auth.ensure_tenant_access(&state, id, None).await?;
+    require_tenant_admin(&state.db, id, auth.user_id).await?;
     let updated =
         tenant_icon::update_tenant(&state.db, state.storage.as_ref(), id, auth.user_id, payload)
             .await?;
-    Ok(Json(TenantResponse::from_parts(updated, auth.user_id)))
+    let owner_id = require_tenant_owner_id(&state.db, id).await?;
+    Ok(Json(TenantResponse::from_parts(updated, owner_id)))
 }
 
 #[axum::debug_handler]
@@ -171,7 +171,7 @@ pub async fn update_tenant(
     path = "/{id}/icon",
     tag = "Tenants",
     summary = "テナントのアイコン画像をアップロード",
-    description = "オーナーが multipart の file フィールドで PNG または JPEG（2 MiB 以下）を送ります。",
+    description = "オーナーまたはテナント Admin が multipart の file フィールドで PNG または JPEG（2 MiB 以下）を送ります。",
     params(("id" = Uuid, Path, description = "テナントID")),
     request_body(content = inline(TenantIconUpload), content_type = "multipart/form-data"),
     responses(
@@ -189,7 +189,8 @@ pub async fn upload_tenant_icon(
 ) -> Result<Json<TenantResponse>, AppError> {
     auth.require_session()?;
     auth.require_scope(Scope::WriteTenant)?;
-    auth.ensure_tenant_owner(&state, id).await?;
+    auth.ensure_tenant_access(&state, id, None).await?;
+    require_tenant_admin(&state.db, id, auth.user_id).await?;
 
     let file = read_icon_file(&state, request).await?;
     let updated = tenant_icon::upload(
@@ -201,7 +202,8 @@ pub async fn upload_tenant_icon(
         file,
     )
     .await?;
-    Ok(Json(TenantResponse::from_parts(updated, auth.user_id)))
+    let owner_id = require_tenant_owner_id(&state.db, id).await?;
+    Ok(Json(TenantResponse::from_parts(updated, owner_id)))
 }
 
 #[axum::debug_handler]

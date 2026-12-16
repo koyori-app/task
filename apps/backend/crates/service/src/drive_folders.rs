@@ -64,14 +64,13 @@ pub async fn require_share_admin<C: ConnectionTrait>(
     folder: &drive_folders::Model,
     user_id: Uuid,
 ) -> Result<(), AppError> {
-    if folder.created_by == user_id {
-        // プロジェクトから外れた作成者が共有で閲覧を取り戻せないよう、今入れるかも見る
-        return require_project_write(conn, folder.tenant_id, folder.project_id, user_id).await;
+    if folder.created_by != user_id
+        && !crate::access::is_tenant_admin(conn, folder.tenant_id, user_id).await?
+    {
+        return Err(AppError::Forbidden);
     }
-    if is_tenant_owner(conn, folder.tenant_id, user_id).await? {
-        return Ok(());
-    }
-    Err(AppError::Forbidden)
+    // 作成者も Admin も、入れないプロジェクトの閲覧を共有で得られないよう、今入れるかを見る
+    require_project_write(conn, folder.tenant_id, folder.project_id, user_id).await
 }
 
 /// プロジェクトフォルダの書き込み（作成・移動・削除）を許すか。

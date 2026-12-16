@@ -8,8 +8,8 @@ use sea_orm::{
     QueryOrder, prelude::Uuid,
 };
 
+use crate::access::is_tenant_admin;
 use crate::db::is_postgres_unique_violation;
-use crate::drive::is_tenant_owner;
 use crate::error::AppError;
 use entity::{drive_files, task_attachments};
 use payload::task_extensions::TaskAttachmentResponse;
@@ -134,7 +134,7 @@ pub async fn attach<C: ConnectionTrait>(
     Ok((created, model, file))
 }
 
-/// 手動の添付を解除する。作成者かテナントの owner だけが解除できる。
+/// 手動の添付を解除する。作成者かテナントのオーナー・`Admin` だけが解除できる。
 pub async fn detach<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -157,8 +157,8 @@ pub async fn detach<C: ConnectionTrait>(
         ));
     }
 
-    let owner = is_tenant_owner(db, tenant_id, user_id).await?;
-    if attachment.created_by != user_id && !owner {
+    let admin = is_tenant_admin(db, tenant_id, user_id).await?;
+    if attachment.created_by != user_id && !admin {
         return Err(AppError::Forbidden);
     }
 

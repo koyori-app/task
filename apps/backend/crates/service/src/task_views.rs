@@ -9,7 +9,7 @@ use common::error::AppError;
 use entity::project_task_views;
 use payload::task_extensions::{CreateTaskViewRequest, UpdateTaskViewRequest};
 
-use crate::drive::is_tenant_owner;
+use crate::access::is_tenant_admin;
 
 /// 自分が作ったビューと共有されたビューを名前順に返す。
 pub async fn list<C: ConnectionTrait>(
@@ -55,7 +55,7 @@ pub async fn create<C: ConnectionTrait>(
     Ok(model)
 }
 
-/// 作成者かテナントの owner だけが更新できる。
+/// 作成者かテナントのオーナー・`Admin` だけが更新できる。
 pub async fn update<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -70,8 +70,8 @@ pub async fn update<C: ConnectionTrait>(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let owner = is_tenant_owner(db, tenant_id, user_id).await?;
-    if view.created_by != user_id && !owner {
+    let admin = is_tenant_admin(db, tenant_id, user_id).await?;
+    if view.created_by != user_id && !admin {
         return Err(AppError::Forbidden);
     }
 
@@ -97,7 +97,7 @@ pub async fn update<C: ConnectionTrait>(
     Ok(updated)
 }
 
-/// 作成者かテナントの owner だけが削除できる。
+/// 作成者かテナントのオーナー・`Admin` だけが削除できる。
 pub async fn delete<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -111,8 +111,8 @@ pub async fn delete<C: ConnectionTrait>(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let owner = is_tenant_owner(db, tenant_id, user_id).await?;
-    if view.created_by != user_id && !owner {
+    let admin = is_tenant_admin(db, tenant_id, user_id).await?;
+    if view.created_by != user_id && !admin {
         return Err(AppError::Forbidden);
     }
 

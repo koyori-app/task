@@ -18,9 +18,8 @@ use entity::{
 use payload::tasks::{BulkCreateTasksRequest, CreateTaskRequest};
 use sea_orm::{ActiveEnum, ColumnTrait, QueryFilter};
 
-use crate::access::require_project_access;
+use crate::access::{is_tenant_admin, require_project_access};
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
-use crate::drive::is_tenant_owner;
 use crate::notifications::{notify_assigned, notify_description_mentioned};
 use crate::task_activities::{extract_mentions, record_activity};
 use crate::webhooks;
@@ -454,14 +453,14 @@ pub fn bulk_error_reason(err: &AppError) -> String {
     }
 }
 
-/// タスクをソフト削除する。作成者かテナントの owner だけが消せる。
+/// タスクをソフト削除する。作成者かテナントのオーナー・`Admin` だけが消せる。
 pub async fn delete_task<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
     task: tasks::Model,
     actor_id: Uuid,
 ) -> Result<(), AppError> {
-    if task.created_by != actor_id && !is_tenant_owner(db, tenant_id, actor_id).await? {
+    if task.created_by != actor_id && !is_tenant_admin(db, tenant_id, actor_id).await? {
         return Err(AppError::Forbidden);
     }
     let mut active: tasks::ActiveModel = task.into();

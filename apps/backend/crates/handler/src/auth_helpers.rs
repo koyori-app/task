@@ -6,8 +6,8 @@ use crate::error::AppError;
 // 操作認可の `require_*` はこのモジュールに置く。
 pub use service::access::{
     accessible_projects_across_tenants, explicit_member_project_ids, guest_tenant_ids,
-    has_tenant_admin_role, is_project_member, is_shared_project_explicit_member, is_tenant_member,
-    project_is_open_or_member, require_project_access, visible_project_ids,
+    has_tenant_admin_role, is_project_member, is_shared_project_explicit_member, is_tenant_admin,
+    is_tenant_member, project_is_open_or_member, require_project_access, visible_project_ids,
 };
 pub use service::drive::is_tenant_owner;
 
@@ -36,19 +36,7 @@ pub async fn require_tenant_owner_id<C: ConnectionTrait>(
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("tenant {tenant_id} has no owner row")))
 }
 
-/// オーナーまたはテナント `Admin` か（[`entity::tenant_members::TenantRole::can_administer`]）。テナントが無ければ NotFound。
-pub async fn is_tenant_admin<C: ConnectionTrait>(
-    db: &C,
-    tenant_id: Uuid,
-    user_id: Uuid,
-) -> Result<bool, AppError> {
-    service::tenants::find(db, tenant_id).await?;
-    Ok(service::access::tenant_role(db, tenant_id, user_id)
-        .await?
-        .is_some_and(|role| role.can_administer()))
-}
-
-/// オーナーとテナント `Admin` に許す口の共通判定（メンバー管理・招待・共有プロジェクトの作成・更新・削除）。
+/// オーナーとテナント `Admin` に許す口の共通判定（テナントの設定・メンバー管理・招待・共有プロジェクトの作成・更新・削除）。
 pub async fn require_tenant_admin<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,

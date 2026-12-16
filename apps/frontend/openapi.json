@@ -8204,7 +8204,7 @@
       "post": {
         "tags": ["Tenants"],
         "summary": "テナントのアイコン画像をアップロード",
-        "description": "オーナーが multipart の file フィールドで PNG または JPEG（2 MiB 以下）を送ります。",
+        "description": "オーナーまたはテナント Admin が multipart の file フィールドで PNG または JPEG（2 MiB 以下）を送ります。",
         "operationId": "upload_tenant_icon",
         "parameters": [
           {
@@ -26883,7 +26883,7 @@
       },
       "delete": {
         "tags": ["Tasks"],
-        "summary": "コメント削除（ソフト、投稿者 or テナントオーナー）",
+        "summary": "コメント削除（ソフト、投稿者 or テナントオーナー・Admin）",
         "operationId": "delete_comment",
         "parameters": [
           {
@@ -29760,7 +29760,7 @@
       },
       "delete": {
         "tags": ["Tasks"],
-        "summary": "作業時間ログ削除（自分 or テナントオーナー）",
+        "summary": "作業時間ログ削除（自分 or テナントオーナー・Admin）",
         "operationId": "delete_time_log",
         "parameters": [
           {
@@ -38162,7 +38162,7 @@
           },
           "reviewer_left_tenant": {
             "type": "boolean",
-            "description": "このラウンドの作成者がテナントの利用者でなくなったか（除名・退会）。\n\n真のときだけ、テナントオーナーがこのラウンドの指摘の取り下げを代行できる\n（仕様 §3）。画面が代行ボタンの表示判定に使う。オーナー自身のラウンドは\n常に偽（本人として取り下げられるので、代行の出番がない）"
+            "description": "このラウンドの作成者がテナントの利用者でなくなったか（除名・退会）。\n\n真のときだけ、テナントのオーナーと `Admin` がこのラウンドの指摘の取り下げを代行できる\n（仕様 §3）。画面が代行ボタンの表示判定に使う。在籍中の人のラウンドは\n常に偽（本人として取り下げられるので、代行の出番がない）"
           },
           "round": {
             "type": "integer",
@@ -38228,7 +38228,7 @@
           "owner_override_rejections": {
             "type": "integer",
             "format": "int64",
-            "description": "オーナー代行で棄却された指摘の件数\n\n代行の条件（作成者の不在）はオーナー自身が作れるので、マージ可否を読む\nその場所に痕跡を出す（仕様 §2 / §5）。",
+            "description": "代行で棄却された指摘の件数\n\n代行の条件（作成者の不在）はオーナーと `Admin` が作れるので、マージ可否を読む\nその場所に痕跡を出す（仕様 §2 / §5）。",
             "minimum": 0
           },
           "pr_head_checked_at": {
@@ -38934,7 +38934,7 @@
           "created_by": {
             "type": ["string", "null"],
             "format": "uuid",
-            "description": "添付を作成した利用者。解除できるのはこの利用者とテナントオーナー。\nこの欄を返さない旧いサーバーの応答では `None`"
+            "description": "添付を作成した利用者。解除できるのはこの利用者とテナントのオーナー・`Admin`。\nこの欄を返さない旧いサーバーの応答では `None`"
           },
           "drive_file_id": {
             "type": "string",

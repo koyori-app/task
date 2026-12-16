@@ -267,7 +267,7 @@ async fn bulk_create_tasks_needs_write_task() {
 // ---- delete_task ----
 
 #[tokio::test]
-async fn delete_task_is_for_the_creator_and_the_tenant_owner() {
+async fn delete_task_is_for_the_creator_and_the_tenant_admins() {
     let mut app = TestApp::new().await;
     let fx = fixture(&mut app).await;
     let token = api_pat(&app, &fx).await;
@@ -275,7 +275,7 @@ async fn delete_task_is_for_the_creator_and_the_tenant_owner() {
     let (_, deleted) = create_task(&app, &token, &fx, "消す").await;
     let project = fx.tp.project_id.to_string();
 
-    // 作成者でもオーナーでもないメンバーは、write:task があっても消せない
+    // 作成者でもオーナー・Admin でもないメンバーは、write:task があっても消せない
     let member = insert_member(&app, fx.tp.tenant_id).await;
     let member_token = app
         .insert_pat(
@@ -331,7 +331,25 @@ async fn delete_task_is_for_the_creator_and_the_tenant_owner() {
     .await
     .json();
 
-    // オーナーは、ほかの人が作ったタスクも消せる
+    // テナント Admin とオーナーは、ほかの人が作ったタスクも消せる
+    let admin = insert_member(&app, fx.tp.tenant_id).await;
+    crate::common::execute_sql(
+        &app.state.db,
+        "UPDATE tenant_members SET role = 'Admin' WHERE user_id = $1",
+        vec![admin.id.into()],
+    )
+    .await;
+    let admin_token = app
+        .insert_pat(admin.id, fx.tp.tenant_id, vec![Scope::WriteTask], None)
+        .await;
+    let outcome = call(
+        &app,
+        &admin_token,
+        "delete_task",
+        json!({ "task": kept, "project": project }),
+    )
+    .await;
+    assert!(!outcome.is_error, "{}", outcome.text);
     let by_member = call(
         &app,
         &member_token,

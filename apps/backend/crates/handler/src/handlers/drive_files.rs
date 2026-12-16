@@ -20,6 +20,7 @@ use sea_orm::prelude::Uuid;
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
+use crate::auth_helpers::require_tenant_admin;
 use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, OptionalAuthUser};
@@ -777,7 +778,9 @@ pub async fn update_drive_quota(
     Json(payload): Json<UpdateQuotaRequest>,
 ) -> Result<Json<DriveUsageResponse>, AppError> {
     auth.require_scope(Scope::WriteTenant)?;
-    let tenant = auth.ensure_tenant_owner(&state, tenant_id).await?;
+    auth.ensure_tenant_access(&state, tenant_id, None).await?;
+    require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
+    let tenant = service::tenants::find(&state.db, tenant_id).await?;
 
     Ok(Json(
         file_service::set_quota(&state.db, tenant, payload.quota_bytes, &state.drive_config)

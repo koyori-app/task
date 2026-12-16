@@ -61,6 +61,18 @@ pub async fn has_tenant_admin_role<C: ConnectionTrait>(
     Ok(member.is_some_and(|m| m.role == TenantRole::Admin))
 }
 
+/// オーナーまたはテナント `Admin` か（[`TenantRole::can_administer`]）。テナントが無ければ NotFound。
+pub async fn is_tenant_admin<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
+    crate::tenants::find(db, tenant_id).await?;
+    Ok(tenant_role(db, tenant_id, user_id)
+        .await?
+        .is_some_and(|role| role.can_administer()))
+}
+
 /// `actor_id` がこのテナントで `role` を付け外しできなければ `Forbidden`。
 ///
 /// 規則は [`TenantRole::can_manage_role`]。今のロールを見て判定するときは、対象の行を

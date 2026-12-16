@@ -4,8 +4,8 @@
 // - ラウンドの採番: 同じ PR へ同時にラウンドを確定しても `round` が重複しない
 // - リポジトリの同定: 連携を別リポジトリへ差し替えると、同じ PR 番号でも R1 から始まり、旧リポジトリのラウンドは一覧・集計に混ざらない
 // - マージ可否: レビューが 1 件も無い PR は「可」にならない（対照: 指摘ゼロのラウンドが 1 件あれば「可」）。集計は最新ラウンドの `head_sha` を返す
-// - 取り下げの代行: 作成者がテナントの利用者でなくなった指摘は、テナントオーナーが `rejected` にできる（対照: 作成者が在籍しているうちは、オーナーでも代行できない）
-// - 代行の痕跡: 集計に「オーナー代行での棄却 n 件」が残り、遷移履歴に代行者が残る。同じ指摘を `rejected → open → rejected` と往復させても件数は 1 のまま
+// - 取り下げの代行: 作成者がテナントの利用者でなくなった指摘は、テナントのオーナーと `Admin` が `rejected` にできる（対照: 作成者が在籍しているうちは、どちらも代行できない。`Member` と、プロジェクトに入れない `Admin` は代行できない）
+// - 代行の痕跡: 集計に「代行での棄却 n 件」が残り、遷移履歴に代行者が残る。同じ指摘を `rejected → open → rejected` と往復させても件数は 1 のまま
 // - 拒否系: 他テナント 404 / fixed 宣言者本人による verified の拒否（対照: 別レビュワーなら成功）/ 読み取り API の PR 番号が 0 以下
 // - 取り下げの主体: 他人が出した指摘は、空のラウンドを確定して「レビュー側」を名乗っても `rejected` にできない（対照: 出した本人は取り下げられる。同じ空ラウンドの作成者でも `verified` は行える）
 // - 繰り延べ: deferred で通常タスクが同プロジェクトに起票されリンクされる。deferred → open で自動起票タスクがクローズされる
@@ -944,7 +944,7 @@ async fn the_owner_can_reject_on_behalf_of_a_departed_reviewer() {
         .await
         .expect("remove tenant member");
 
-    // 不在になったラウンドには印が立つ（画面がオーナーへ代行ボタンを出せる）
+    // 不在になったラウンドには印が立つ（画面がオーナーと Admin へ代行ボタンを出せる）
     let rounds = json(
         fx.app
             .get_with_session(&format!("{}?pr=713", fx.reviews_path()))
@@ -989,7 +989,7 @@ async fn the_owner_can_reject_on_behalf_of_a_departed_reviewer() {
     .await;
     assert_eq!(
         summary["owner_override_rejections"], 1,
-        "オーナー代行での棄却が数えられる: {summary}"
+        "代行での棄却が数えられる: {summary}"
     );
 
     // 往復させても件数は増えない。数えるのは指摘の件数であって遷移の回数ではない
@@ -2093,6 +2093,157 @@ async fn available_actions_offer_the_owner_rejection_for_a_departed_reviewer() {
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
+}
+
+async fn set_membership(fx: &Fixture, user_id: Uuid, role: tenant_members::TenantRole) {
+    tenant_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(fx.tenant_id),
+        user_id: Set(user_id),
+        role: Set(role),
+        department: Set(None),
+        position: Set(None),
+        team: Set(None),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .expect("insert tenant member");
+}
+
+async fn leave_tenant(fx: &Fixture, user_id: Uuid) {
+    tenant_members::Entity::delete_many()
+        .filter(tenant_members::Column::TenantId.eq(fx.tenant_id))
+        .filter(tenant_members::Column::UserId.eq(user_id))
+        .exec(&fx.app.state.db)
+        .await
+        .expect("remove tenant member");
+}
+
+async fn override_rejections(fx: &Fixture, pr: i32) -> serde_json::Value {
+    json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr={pr}", fx.reviews_path()))
+            .await,
+    )
+    .await["owner_override_rejections"]
+        .clone()
+}
+
+/// テナント `Admin` も、作成者が居なくなった指摘の取り下げを代行できる（TASK-732）。
+/// `available_actions` と遷移の可否は同じ条件で決まり、痕跡は再招待しても残る。
+#[tokio::test]
+async fn an_admin_can_reject_on_behalf_of_a_departed_reviewer() {
+    use tenant_members::TenantRole;
+
+    let mut fx = setup().await;
+    let admin = fx.app.insert_user_default().await;
+    let member = fx.app.insert_user_default().await;
+    set_membership(&fx, admin.id, TenantRole::Admin).await;
+    set_membership(&fx, member.id, TenantRole::Member).await;
+
+    fx.login(&fx.developer.clone()).await;
+    let (_, finding) = submit_round(&fx, 814, "high", "誤った指摘").await;
+
+    // 在籍中は Admin でも代行できない
+    fx.login(&admin).await;
+    let actions = actions_in_list(&fx, 814, &finding).await;
+    assert!(
+        !actions.as_array().unwrap().contains(&"rejected".into()),
+        "{actions}"
+    );
+    assert_eq!(
+        transition(&fx, &finding, "rejected").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    leave_tenant(&fx, fx.developer.id).await;
+
+    // 不在になっても Member は代行できず、指摘は open のまま
+    fx.login(&member).await;
+    let before = actions_in_list(&fx, 814, &finding).await;
+    assert!(
+        !before.as_array().unwrap().contains(&"rejected".into()),
+        "{before}"
+    );
+    assert_eq!(
+        transition(&fx, &finding, "rejected").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(actions_in_list(&fx, 814, &finding).await, before);
+
+    fx.login(&admin).await;
+    let actions = actions_in_list(&fx, 814, &finding).await;
+    assert!(
+        actions.as_array().unwrap().contains(&"rejected".into()),
+        "{actions}"
+    );
+    let res = transition(&fx, &finding, "rejected").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json(res).await;
+    let last = body["transitions"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["to_state"], "rejected");
+    assert_eq!(last["actor"]["id"], admin.id.to_string());
+    assert_eq!(override_rejections(&fx, 814).await, 1);
+
+    // 取り消しと再度の棄却も代行できるが、件数は指摘の数のまま
+    assert_eq!(
+        actions_in_list(&fx, 814, &finding).await,
+        serde_json::json!(["open"])
+    );
+    for state in ["open", "rejected"] {
+        assert_eq!(
+            transition(&fx, &finding, state).await.status(),
+            StatusCode::OK,
+            "{state}"
+        );
+    }
+    assert_eq!(override_rejections(&fx, 814).await, 1);
+
+    // 再招待しても痕跡は消えず、代行はできなくなる
+    set_membership(&fx, fx.developer.id, TenantRole::Member).await;
+    assert_eq!(override_rejections(&fx, 814).await, 1);
+    assert_eq!(
+        actions_in_list(&fx, 814, &finding).await,
+        serde_json::json!([])
+    );
+    assert_eq!(
+        transition(&fx, &finding, "open").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    for id in [fx.reviewer.id, fx.developer.id, admin.id, member.id] {
+        fx.app.cleanup_user(id).await;
+    }
+}
+
+/// 閉じたプロジェクトに載っていない Admin は、作成者が不在でも代行できない（TASK-733 が見える範囲を変える）。
+#[tokio::test]
+async fn an_admin_outside_a_closed_project_cannot_reject_on_behalf() {
+    let mut fx = setup().await;
+    let admin = fx.app.insert_user_default().await;
+    set_membership(&fx, admin.id, tenant_members::TenantRole::Admin).await;
+    fx.login(&fx.developer.clone()).await;
+    let (_, finding) = submit_round(&fx, 815, "high", "誤った指摘").await;
+    leave_tenant(&fx, fx.developer.id).await;
+    crate::common::stop_inheriting(&fx.app.state.db, fx.project_id).await;
+
+    fx.login(&admin).await;
+    assert_eq!(
+        transition(&fx, &finding, "rejected").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 対照: 指摘は open のまま残り、オーナーは代行できる
+    fx.login(&fx.reviewer.clone()).await;
+    assert_eq!(override_rejections(&fx, 815).await, 0);
+    assert_eq!(
+        transition(&fx, &finding, "rejected").await.status(),
+        StatusCode::OK
+    );
+
+    for id in [fx.reviewer.id, fx.developer.id, admin.id] {
+        fx.app.cleanup_user(id).await;
+    }
 }
 
 async fn gate(fx: &Fixture, pr: i32) -> serde_json::Value {
