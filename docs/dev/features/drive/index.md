@@ -1,7 +1,7 @@
 ---
 title: Drive
 description: テナント単位のファイル管理スペース。アップロード、フォルダ、共有、クォータ、タスク添付、ドキュメント
-updated: 2026-12-04
+updated: 2026-12-16
 slug: dev/features/drive
 sidebar:
   order: 6
@@ -122,7 +122,7 @@ Drive に関わるスコープは次のとおりである。
 | `read:drive` | ドライブのファイル・フォルダの一覧取得、ダウンロード、使用量の確認 |
 | `write:drive` | ファイルのアップロード・削除・移動、フォルダの作成・削除・移動、共有の作成・取り消し。`read:drive` を包含する |
 
-`read_api` は `read:drive` を、`api` は `read:drive` / `write:drive` と、クォータ設定に要る `write:tenant` を包含する。いずれもスコープの要件を満たすだけであり、テナント所属・プロジェクト権限・オーナー限定の判定は別に行う。
+`read_api` は `read:drive` を、`api` は `read:drive` / `write:drive` と、クォータ設定に要る `write:tenant` を包含する。いずれもスコープの要件を満たすだけであり、テナント所属・プロジェクト権限・テナントのロールの判定は別に行う。
 
 スコープは `apps/backend/crates/entity/src/scopes.rs` の `Scope` enum に定義する。包含関係は `Scope::implies` の網羅 match が一箇所で持ち、`has_scope` はそれを引くだけである。規則の一覧は[個人アクセストークンの認可の含意の規則](/dev/design/personal-access-tokens-authz#含意の規則)にある。
 
@@ -141,7 +141,7 @@ Drive に関わるスコープは次のとおりである。
 | GET | `/v1/drive/files/{id}/content?token=` | スコープ不要 | 公開リンクのトークンで代替する |
 | GET | `/v1/tenants/{tenant_id}/projects/{project_id}/documents/search` | `read:drive` | 本文検索。プロジェクトに入れる人だけ。共有では通らない |
 | GET | `/v1/tenants/{tenant_id}/drive/usage` | `read:drive` | |
-| PATCH | `/v1/tenants/{tenant_id}/drive/quota` | `write:tenant` | テナントオーナー限定 |
+| PATCH | `/v1/tenants/{tenant_id}/drive/quota` | `write:tenant` | テナントのオーナーと `Admin` 限定 |
 | GET | `/v1/tenants/{tenant_id}/drive/folders` | `read:drive` | |
 | POST | `/v1/tenants/{tenant_id}/drive/folders` | `write:drive` | |
 | PATCH | `/v1/tenants/{tenant_id}/drive/folders/{folder_id}` | `write:drive` | |

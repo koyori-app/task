@@ -1,8 +1,8 @@
 ---
 title: Drive のクォータ
-description: テナントごとの Drive の容量の上限、使用量の計算、テナントオーナーによる設定
+description: テナントごとの Drive の容量の上限、使用量の計算、テナントのオーナーと Admin による設定
 status: partial
-updated: 2026-12-10
+updated: 2026-12-16
 slug: dev/features/drive/quota
 sidebar:
   order: 3
@@ -10,7 +10,7 @@ sidebar:
 
 ## 概要
 
-テナントが Drive に置ける容量を、システムの上限・テナントの個別設定・システムの既定の 3 層で決める機能である。テナントオーナーは API で個別の容量を変更できる。環境変数の一覧は [Drive の設定](/dev/features/drive#設定)に書き、判断の理由は [Drive の決定の記録](/dev/features/drive#決定の記録)に集める。
+テナントが Drive に置ける容量を、システムの上限・テナントの個別設定・システムの既定の 3 層で決める機能である。テナントのオーナーと `Admin` は API で個別の容量を変更できる。環境変数の一覧は [Drive の設定](/dev/features/drive#設定)に書き、判断の理由は [Drive の決定の記録](/dev/features/drive#決定の記録)に集める。
 
 ## 振る舞い
 
@@ -21,7 +21,7 @@ sidebar:
 ```mermaid
 flowchart TD
   max["DRIVE_SYSTEM_MAX_QUOTA_BYTES<br/>システムの上限。この値を超えて設定不可"]
-  tenant["tenants.drive_quota_bytes<br/>テナントの個別設定。テナントオーナーが変更可"]
+  tenant["tenants.drive_quota_bytes<br/>テナントの個別設定。テナントのオーナーと Admin が変更可"]
   default_quota["DRIVE_DEFAULT_QUOTA_BYTES<br/>システムの既定。テナント未設定時に適用"]
   max -->|"上限として機能"| tenant
   tenant -->|"NULL 時の代替"| default_quota
@@ -30,7 +30,7 @@ flowchart TD
 | 層 | 設定元 | 変更者 | 説明 |
 |---|---|---|---|
 | システムの上限 | `DRIVE_SYSTEM_MAX_QUOTA_BYTES` | サーバー管理者（環境変数） | テナントが設定できる上限。値（bytes）をそのまま `system_max_bytes` として使う。`0` は上限なし |
-| テナントの個別設定 | `tenants.drive_quota_bytes` | テナントオーナー（API） | テナント固有の有効クォータ。`NULL` は既定を適用する |
+| テナントの個別設定 | `tenants.drive_quota_bytes` | テナントのオーナーと `Admin`（API） | テナント固有の有効クォータ。`NULL` は既定を適用する |
 | システムの既定 | `DRIVE_DEFAULT_QUOTA_BYTES` | サーバー管理者（環境変数） | テナントの個別設定が無いときの値。値は bytes で、そのまま使う。`0` は無制限 |
 
 ### 有効クォータの決定
@@ -46,7 +46,7 @@ flowchart TD
 
 ### 設定の検証
 
-テナントオーナーが設定するときの検証は次のとおりである。
+テナントのオーナーか `Admin` が設定するときの検証は次のとおりである。
 
 - `DRIVE_SYSTEM_MAX_QUOTA_BYTES > 0` の場合、バイト単位の `quota_bytes` が `system_max_bytes` を超えると `400 Bad Request` を返す
 - 負の `quota_bytes` は `400 Bad Request` を返す
@@ -94,7 +94,7 @@ WARN tenant drive quota exceeds system_max — update tenant quota or raise DRIV
 |---|---|
 | `used_bytes` | 現在の使用量（バイト） |
 | `quota_bytes` | 有効なクォータ（バイト）。無制限の場合は `null` |
-| `system_max_bytes` | システムの上限（バイト）。上限なしの場合は `null`。テナントオーナーが設定 UI の上限として使う |
+| `system_max_bytes` | システムの上限（バイト）。上限なしの場合は `null`。テナントのオーナーと `Admin` が設定 UI の上限として使う |
 | `unlimited` | 有効クォータが無制限の場合 `true` |
 
 ## 認可
@@ -102,7 +102,7 @@ WARN tenant drive quota exceeds system_max — update tenant quota or raise DRIV
 | 操作 | 誰が | スコープ |
 |---|---|---|
 | 使用量の取得 | テナントに入れる利用者 | `read:drive` |
-| クォータの設定 | テナントオーナー（既存の `ensure_tenant_owner`） | `write:tenant` |
+| クォータの設定 | テナントのオーナーと `Admin`（`require_tenant_admin`） | `write:tenant` |
 
 ## 未実装と既知の制限
 

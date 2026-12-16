@@ -2,7 +2,7 @@
 title: MCP サーバー
 description: MCP クライアントが PAT か OAuth でタスクを読み書きし、ドライブの Markdown を読めるエンドポイント
 status: partial
-updated: 2026-12-10
+updated: 2026-12-16
 sidebar:
   order: 7
 ---
@@ -446,7 +446,7 @@ OAuth で接続したとき、`whoami` は許可の ID と、クライアント�
 | `list_notifications` | PAT か許可の持ち主 | `read:task` か `read:review` |
 | `mark_notification_read`、`mark_all_notifications_read` | PAT か許可の持ち主 | `write:task` か `write:review` |
 | `bulk_create_tasks`、`unlink_pull_request`、`add_task_relation`、`remove_task_relation`、`update_notification_settings` | PAT か許可の持ち主 | `write:task` |
-| `delete_task` | タスクの作成者かテナントのオーナー | `write:task` |
+| `delete_task` | タスクの作成者、またはテナントのオーナー・そのプロジェクトに入れる `Admin` | `write:task` |
 | `get_sprint` | PAT か許可の持ち主 | `read:sprint` |
 | `start_sprint` | PAT の持ち主 | `write:sprint` |
 | `complete_sprint` | PAT の持ち主 | `write:sprint` と `write:task` |
