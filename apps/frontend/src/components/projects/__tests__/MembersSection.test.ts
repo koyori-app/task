@@ -305,7 +305,7 @@ describe('MembersSection', () => {
     await flushPromises();
 
     expect(document.body.textContent).toContain(
-      'テナントのオーナーのほかは誰もこのプロジェクトに入れなくなるので、外せません',
+      'テナントのオーナーと Admin のほかは誰もこのプロジェクトに入れなくなるので、外せません',
     );
   });
 
@@ -560,9 +560,12 @@ describe('MembersSection', () => {
       await flushPromises();
 
       expect(wrapper.get('[data-testid="members-rule"]').text()).toBe(
-        'ここに載っている人だけが、このプロジェクトに入れます。',
+        'ここに載っている人だけが、このプロジェクトに入れます。テナントのオーナーと Admin には、載っていなくても引き続き見えます。',
       );
       expect(wrapper.get('#member-inherit').attributes('aria-checked')).toBe('false');
+      expect(wrapper.get('#member-inherit-description').text()).toContain(
+        'テナントのオーナーと Admin には引き続き見えます。',
+      );
     });
 
     it('切る時は確かめの dialog を出し、確かめた時だけ PUT を送る', async () => {
@@ -577,6 +580,7 @@ describe('MembersSection', () => {
       await flushPromises();
       expect(projectPuts).toEqual([]);
       expect(openDialogText()).toContain('テナントのメンバーの継承を切りますか？');
+      expect(openDialogText()).toContain('テナントのオーナーと Admin は、切った後も入れます。');
 
       clickOpenDialogButton('キャンセル');
       await flushPromises();
@@ -590,7 +594,7 @@ describe('MembersSection', () => {
 
       expect(projectPuts).toEqual([{ inherit_tenant_members: false }]);
       expect(wrapper.get('[data-testid="members-rule"]').text()).toBe(
-        'ここに載っている人だけが、このプロジェクトに入れます。',
+        'ここに載っている人だけが、このプロジェクトに入れます。テナントのオーナーと Admin には、載っていなくても引き続き見えます。',
       );
     });
 
