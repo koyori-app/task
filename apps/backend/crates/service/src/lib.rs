@@ -71,6 +71,7 @@ pub mod task_attachments;
 pub mod task_comments;
 pub mod task_completion;
 pub mod task_description_revisions;
+pub mod task_events;
 pub mod task_list;
 pub mod task_notifications;
 pub mod task_relations;

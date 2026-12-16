@@ -88,21 +88,18 @@ pub async fn advance_implementation_tasks(
         active.status_id = Set(review.id);
         active.updated_at = Set(chrono::Utc::now().into());
         active.update(txn).await?;
-        crate::task_activities::record_activity(
+        crate::task_events::dispatch(
             txn,
-            task_id,
-            None,
-            "status_changed",
-            serde_json::json!({"from": current.name, "to": review.name}),
-        )
-        .await?;
-        crate::notifications::notify_status_changed(
-            txn,
-            project_id,
-            task_id,
-            None,
-            &current.name,
-            &review.name,
+            &crate::task_events::TaskEventContext {
+                project_id,
+                task_id,
+                actor_id: None,
+                notify: true,
+            },
+            crate::task_events::TaskEvent::StatusChanged {
+                from: current.name,
+                to: review.name.clone(),
+            },
         )
         .await?;
     }

@@ -19,8 +19,8 @@ use super::events::ForgeRepo;
 use super::pull_requests::PullRequestSnapshot;
 use super::task_refs;
 use crate::error::AppError;
-use crate::notifications::notify_status_changed;
-use crate::task_activities::{record_activity, record_activity_once};
+use crate::task_activities::record_activity_once;
+use crate::task_events::{TaskEvent, TaskEventContext, dispatch};
 
 pub const PULL_REQUEST_MERGED_EVENT: &str = "forge_pull_request_merged";
 pub const MERGE_EFFECTS_ACKNOWLEDGED_EVENT: &str = "forge_merge_effects_acknowledged";
@@ -164,15 +164,20 @@ pub async fn apply_merge_effects(
             &format!("{PULL_REQUEST_MERGED_EVENT}:{pull_request_id}:{task_id}"),
         )
         .await?;
-        record_activity(
+        dispatch(
             &txn,
-            task_id,
-            None,
-            "status_changed",
-            serde_json::json!({ "from": from, "to": done.name }),
+            &TaskEventContext {
+                project_id: task_project_id,
+                task_id,
+                actor_id: None,
+                notify: true,
+            },
+            TaskEvent::StatusChanged {
+                from,
+                to: done.name.clone(),
+            },
         )
         .await?;
-        notify_status_changed(&txn, task_project_id, task_id, None, &from, &done.name).await?;
     }
 
     let mut active: forge_pull_requests::ActiveModel = pull_request.into();
