@@ -3,12 +3,12 @@ import { navigate } from 'vike/client/router';
 import { computed, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue';
 
 import { copyIdWithToast } from '@/composables/useIdCopyMenu';
-import { useMeQuery } from '@/lib/api-vue-query';
+import { isTenantAdmin } from '@/lib/tenant-permissions';
 import { useAuthStore } from '@/stores/auth';
 import { useTenantStore, type Tenant } from '@/stores/tenant';
 
 export interface TenantMenuItem {
-  value: 'settings' | 'members' | 'copy-id' | 'copy-uuid';
+  value: 'settings' | 'security' | 'members' | 'copy-id' | 'copy-uuid';
   label: string;
 }
 
@@ -23,17 +23,14 @@ export function useTenantMenu(tenant: MaybeRefOrGetter<Tenant | null>): {
   const pageContext = usePageContext();
   const authStore = useAuthStore();
   const tenantStore = useTenantStore();
-  const meQuery = useMeQuery();
-
-  /** `/me` が返るまでは永続化された利用者で補う。初回描画で項目が欠けないようにする。 */
-  const currentUserId = computed(() => meQuery.data.value?.id ?? authStore.user?.id);
 
   const items = computed<TenantMenuItem[]>(() => {
     const target = toValue(tenant);
     if (!target) return [];
     const result: TenantMenuItem[] = [];
-    if (currentUserId.value && currentUserId.value === target.owner_id) {
+    if (isTenantAdmin(target)) {
       result.push({ value: 'settings', label: 'テナント設定' });
+      result.push({ value: 'security', label: 'セキュリティ' });
     }
     // メンバー一覧は project にだけ招かれた Guest には 403 が返るので、導線を出さない
     if (target.membership !== 'Guest') result.push({ value: 'members', label: 'メンバー' });
@@ -56,6 +53,7 @@ export function useTenantMenu(tenant: MaybeRefOrGetter<Tenant | null>): {
     const target = toValue(tenant);
     if (!target) return;
     if (value === 'settings') go(target, '/settings');
+    else if (value === 'security') go(target, '/settings/security');
     else if (value === 'members') go(target, '/settings/members');
     else if (value === 'copy-id') void copyIdWithToast(target.display_id);
     else if (value === 'copy-uuid') void copyIdWithToast(target.id);

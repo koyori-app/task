@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use common::error::AppError;
+use entity::tenant_members::TenantRole;
 use entity::tenants;
 use payload::tenants::UpdateTenantRequest;
 use sea_orm::{
@@ -26,18 +27,20 @@ pub async fn delete_object(storage: &dyn StorageBackend, key: &str) {
     icon_image::delete_object(storage, PREFIX, key).await;
 }
 
-pub async fn lock_owned_tenant(
+/// テナント行をロックし、その中でロールを確かめる。handler の確認の後の降格・除名をここで断る。
+pub async fn lock_tenant_as(
     txn: &DatabaseTransaction,
     id: Uuid,
-    owner_id: Uuid,
+    user_id: Uuid,
+    allowed: fn(&TenantRole) -> bool,
 ) -> Result<tenants::Model, AppError> {
     let tenant = tenants::Entity::find_by_id(id)
         .lock_exclusive()
         .one(txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    let role = crate::access::tenant_role(txn, id, owner_id).await?;
-    if !role.is_some_and(|role| role.is_owner()) {
+    let role = crate::access::tenant_role(txn, id, user_id).await?;
+    if !role.as_ref().is_some_and(allowed) {
         return Err(AppError::Forbidden);
     }
     Ok(tenant)
@@ -47,11 +50,11 @@ pub async fn update_tenant(
     db: &DatabaseConnection,
     storage: &dyn StorageBackend,
     id: Uuid,
-    owner_id: Uuid,
+    user_id: Uuid,
     payload: UpdateTenantRequest,
 ) -> Result<tenants::Model, AppError> {
     let txn = db.begin().await?;
-    let tenant = lock_owned_tenant(&txn, id, owner_id).await?;
+    let tenant = lock_tenant_as(&txn, id, user_id, TenantRole::can_administer).await?;
     let mut old_key = None;
     let mut active: tenants::ActiveModel = tenant.clone().into();
     if let Some(name) = payload.name {
@@ -88,14 +91,14 @@ pub async fn upload(
     storage: &dyn StorageBackend,
     base_url: &str,
     id: Uuid,
-    owner_id: Uuid,
+    user_id: Uuid,
     bytes: Bytes,
 ) -> Result<tenants::Model, AppError> {
     let key = icon_image::store(storage, PREFIX, bytes).await?;
 
     let staged = async {
         let txn = db.begin().await?;
-        let tenant = lock_owned_tenant(&txn, id, owner_id).await?;
+        let tenant = lock_tenant_as(&txn, id, user_id, TenantRole::can_administer).await?;
         let old_key = tenant.icon_storage_key.clone();
         let mut active: tenants::ActiveModel = tenant.into();
         active.icon_storage_key = Set(Some(key.clone()));

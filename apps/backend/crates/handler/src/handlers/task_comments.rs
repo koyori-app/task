@@ -113,7 +113,7 @@ pub async fn update_comment(
     delete,
     path = "/{id}/comments/{cid}",
     tag = "Tasks",
-    summary = "コメント削除（ソフト、投稿者 or テナントオーナー）",
+    summary = "コメント削除（ソフト、投稿者 or テナントオーナー・Admin）",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("project_id" = Uuid, Path, description = "プロジェクトID"),

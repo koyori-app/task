@@ -67,6 +67,19 @@ describe('parseReauthMarker', () => {
     });
   });
 
+  it.each(['delete-tenant', 'grant-tenant-admin', 'tenant-security'])(
+    'テナントの操作 %s を読む',
+    (kind) => {
+      expect(
+        parseReauthMarker(JSON.stringify({ kind, tenantId: 'tenant-1', via: 'github' })),
+      ).toEqual({ resume: { kind, tenantId: 'tenant-1' }, via: 'github' });
+      // どのテナントの操作か分からない印は読まない
+      for (const tenantId of [undefined, '', 1, null]) {
+        expect(parseReauthMarker(JSON.stringify({ kind, tenantId }))).toBeNull();
+      }
+    },
+  );
+
   it('知らないプロバイダーや壊れた印は読まない', () => {
     expect(parseReauthMarker(null)).toBeNull();
     expect(parseReauthMarker('{')).toBeNull();
@@ -83,6 +96,15 @@ describe('dialog の字', () => {
     expect(reauthOperationLabel({ kind: 'set-password' })).toBe('パスワードを設定する');
     expect(reauthOperationLabel({ kind: 'link', provider: 'google' })).toBe(
       'Google の連携を追加する',
+    );
+    expect(reauthOperationLabel({ kind: 'delete-tenant', tenantId: 't' })).toBe(
+      'テナントを削除する',
+    );
+    expect(reauthOperationLabel({ kind: 'grant-tenant-admin', tenantId: 't' })).toBe(
+      'Admin の権限を渡す',
+    );
+    expect(reauthOperationLabel({ kind: 'tenant-security', tenantId: 't' })).toBe(
+      'テナントのセキュリティを変更する',
     );
   });
 

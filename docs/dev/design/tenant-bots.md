@@ -89,7 +89,7 @@ BOT の役割は Member 相当まで（`TenantRole` と `ProjectRole` の `allow
 BOT の作成、テナントとプロジェクトのメンバーの追加と役割の変更で、BOT に Admin を渡すと 400（`bot-role-too-strong`）で断る。テナントの `Owner` も同じく断る。
 誰が頼んでも通らない願いの誤りなので、403 ではなく 400 にした。
 役割は `tenant_members` と `project_members` に、BOT の種別は `users` にあり、CHECK 制約は他の表を見られないので、DB の制約では持たない。
-Admin の役割にはメンバーを追加し昇格させる力があるため、BOT が Admin になれれば、その PAT から人へ権限を委ねられる。この縛りでその道を塞ぐ。
+Admin の役割には `Member` と `Viewer` を追加・変更する力があるため、BOT が Admin になれれば、その PAT から人へ権限を委ねられる。この縛りでその道を塞ぐ。
 自動化に Admin の力が要るようになったら、この上限を緩める余地を残す。
 BOT は個人用プロジェクト（My Tasks の Inbox）を持たない。個人用プロジェクトでは持ち主が Admin になり、テナントの外の人をゲストとして加えられるため。
 個人用プロジェクトを作る、引くエンドポイント（`GET /v1/tenants/{tenant_id}/users/me/personal-project`）は、BOT には 404 を返し、行を作らない。BOT には無い資源なので、400 ではなく 404 にした。

@@ -16,7 +16,7 @@ use entity::projects;
 
 use super::events::{ForgeCommit, ForgeRepo};
 use super::task_refs;
-use crate::access::{is_shared_project_explicit_member, project_is_open_or_member};
+use crate::access::{is_shared_project_explicit_member, role_can_access_project};
 use crate::task_activities::record_activity_once;
 
 pub const COMMIT_LINKED_EVENT: &str = "forge_commit_linked";
@@ -161,8 +161,8 @@ pub async fn apply_push<C: ConnectionTrait>(
 
 /// リンク先のプロジェクトに入れる人か。入れない人の名前を、そのプロジェクトの履歴に載せないために見る。
 ///
-/// 規則は API のアクセス判定（handler の `has_tenant_access`）と同じ: テナントオーナーは常に可、
-/// テナントメンバーは公開規則かメンバー指定、テナントに居ないゲストは明示参加した共有プロジェクトだけ。
+/// 規則は API のアクセス判定と同じ: テナントのメンバーは `access::tenant_member_can_enter`、
+/// テナントに居ないゲストは明示参加した共有プロジェクトだけ。
 pub(super) async fn can_view_project<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -170,8 +170,7 @@ pub(super) async fn can_view_project<C: ConnectionTrait>(
     user_id: Uuid,
 ) -> Result<bool, anyhow::Error> {
     match crate::access::tenant_role(db, tenant_id, user_id).await? {
-        Some(role) if role.is_owner() => Ok(true),
-        Some(_) => Ok(project_is_open_or_member(db, project_id, user_id).await?),
+        Some(role) => Ok(role_can_access_project(db, tenant_id, &role, project_id, user_id).await?),
         None => Ok(is_shared_project_explicit_member(db, project_id, user_id).await?),
     }
 }

@@ -170,11 +170,11 @@ pub async fn process(
         );
         return Ok(());
     };
-    // 招待者が外されていれば、承諾もプレビューも 404 になるリンクなので外へ出さない
+    // 招待者が外されたか、このロールを付けられなければ、承諾もプレビューも 404 になるリンクなので外へ出さない
     if !tenant_invitations::inviter_still_admin(&state.db, &invitation).await? {
         info!(
             invitation_id = %job.invitation_id,
-            "skip tenant invitation email: inviter is no longer an admin"
+            "skip tenant invitation email: inviter can no longer grant this role"
         );
         return Ok(());
     }

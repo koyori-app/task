@@ -117,7 +117,7 @@ pub async fn delete_owned(
     // しないと、行が `revoked = false` で残って単体取得だけが空の束縛で返る。
     // 先にテナント行をロックし、一括失効（テナント行 → 束縛行）と同じ順で取る（逆順だとデッドロックする）
     let txn = db.begin().await?;
-    let tenant = tenant_icon::lock_owned_tenant(&txn, id, owner_id).await?;
+    let tenant = tenant_icon::lock_tenant_as(&txn, id, owner_id, TenantRole::is_owner).await?;
     auth::unbind_tenant_from_tokens(&txn, id).await?;
     // プロジェクトも Cascade で消えるので、その画像も消す
     let project_icon_keys = project_icon::lock_tenant_icon_keys(&txn, id).await?;

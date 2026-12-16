@@ -350,33 +350,20 @@ pub async fn notify_assigned<C: ConnectionTrait>(
 
 /// そのプロジェクトの通知を受け取ってよい利用者。
 ///
-/// プロジェクトに入れないユーザーには通知しない。メンバー未指定のプロジェクトは
-/// テナントメンバー全員が宛先になる（#568）。テナントオーナーは `project_members` に
-/// 入っていなくても受け取る。
+/// プロジェクトに入れないユーザーには通知しない。テナントのオーナーと、共有プロジェクトの
+/// テナント `Admin` は `project_members` に入っていなくても受け取る。
 pub async fn notifiable_user_ids<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
 ) -> Result<HashSet<Uuid>, AppError> {
-    let mut ids: HashSet<Uuid> = crate::access::project_accessible_user_ids(db, project_id).await?;
-
-    let tenant_id = projects::Entity::find_by_id(project_id)
-        .one(db)
-        .await?
-        .map(|p| p.tenant_id);
-    // 他人の個人プロジェクトでもオーナーを落とさない
-    if let Some(tenant_id) = tenant_id
-        && let Some(owner_id) = crate::access::tenant_owner_id(db, tenant_id).await?
-    {
-        ids.insert(owner_id);
-    }
-    Ok(ids)
+    crate::access::project_accessible_user_ids(db, project_id).await
 }
 
 /// 1 人が [`notifiable_user_ids`] に入るか（TASK-649）。全員の集合を作らず、
 /// 取得済みのプロジェクト・テナントと EXISTS 1 往復で決める。
 ///
-/// テナントオーナーは常に可。個人プロジェクトで明示メンバーが誰もいなければ本人（`personal_owner_id`）だけ。
-/// それ以外はテナントに在籍し、[`crate::access::tenant_member_can_enter`] を満たす人。
+/// テナントに在籍し、[`crate::access::tenant_member_can_enter`] を満たす人。個人プロジェクトで
+/// 明示メンバーが誰もいなければ、本人（`personal_owner_id`）は在籍を問わず可。
 pub async fn is_notifiable_user<C: ConnectionTrait>(
     db: &C,
     project: &projects::Model,
@@ -386,25 +373,22 @@ pub async fn is_notifiable_user<C: ConnectionTrait>(
     let row = db
         .query_one_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
-            "SELECT EXISTS (SELECT 1 FROM tenant_members WHERE tenant_id = $1 AND user_id = $2) AS member,
-                    EXISTS (SELECT 1 FROM tenant_members
-                             WHERE tenant_id = $1 AND user_id = $2 AND role = 'Owner') AS owner,
+            "SELECT (SELECT role FROM tenant_members WHERE tenant_id = $1 AND user_id = $2) AS role,
                     EXISTS (SELECT 1 FROM project_members WHERE project_id = $3 AND user_id = $2) AS listed,
                     EXISTS (SELECT 1 FROM project_members WHERE project_id = $3) AS any_listed",
             [tenant.id.into(), user_id.into(), project.id.into()],
         ))
         .await?
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("notifiable check returned no row")))?;
-    let member: bool = row.try_get("", "member")?;
+    let role: Option<entity::tenant_members::TenantRole> = row.try_get("", "role")?;
     let listed: bool = row.try_get("", "listed")?;
     let any_listed: bool = row.try_get("", "any_listed")?;
-    if row.try_get("", "owner")? {
+    if !any_listed && project.personal_owner_id == Some(user_id) {
         return Ok(true);
     }
-    if project.is_personal() && !any_listed {
-        return Ok(project.personal_owner_id == Some(user_id));
-    }
-    Ok(member && crate::access::tenant_member_can_enter(project, user_id, listed))
+    Ok(role.is_some_and(|role| {
+        crate::access::tenant_member_can_enter(project, &role, user_id, listed)
+    }))
 }
 
 pub async fn notify_watchers<C: ConnectionTrait>(

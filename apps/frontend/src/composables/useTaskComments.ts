@@ -239,7 +239,7 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     } catch (error) {
       deleteError.value =
         queryErrorStatus(error) === 403
-          ? 'コメントを削除できるのは、投稿者とテナントオーナーだけです。'
+          ? 'コメントを削除できるのは、投稿者とテナントのオーナー・Admin だけです。'
           : apiErrorMessage(error, 'コメントを削除できませんでした');
       deleteErrorCommentId.value = commentId;
       return false;

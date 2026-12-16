@@ -118,7 +118,7 @@ pub async fn update_time_log(
     delete,
     path = "/{id}/time-logs/{log_id}",
     tag = "Tasks",
-    summary = "作業時間ログ削除（自分 or テナントオーナー）",
+    summary = "作業時間ログ削除（自分 or テナントオーナー・Admin）",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("project_id" = Uuid, Path, description = "プロジェクトID"),

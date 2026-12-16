@@ -15,8 +15,7 @@ use payload::{
     task_comments::{ActivityItem, ActivityUser},
 };
 
-use crate::access::visible_project_ids;
-use crate::drive::is_tenant_owner;
+use crate::access::visible_among_projects;
 
 // Every aggregate and preview uses the same authorized project set. Counts are independent
 // of the task page size; no full task/history list is loaded to calculate the dashboard.
@@ -94,13 +93,10 @@ pub async fn get_dashboard<C: ConnectionTrait>(
         .order_by_asc(projects::Column::Id)
         .all(db)
         .await?;
-    let ids = candidates.iter().map(|p| p.id).collect::<Vec<_>>();
     let visible_ids = if let Some(ids) = guest_ids {
         ids
-    } else if is_tenant_owner(db, tenant_id, user_id).await? {
-        ids.into_iter().collect()
     } else {
-        visible_project_ids(db, ids, user_id).await?
+        visible_among_projects(db, tenant_id, &candidates, user_id).await?
     };
     let projects: Vec<_> = candidates
         .into_iter()

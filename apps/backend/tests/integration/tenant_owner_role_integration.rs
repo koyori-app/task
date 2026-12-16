@@ -142,12 +142,12 @@ async fn nobody_can_add_or_invite_an_owner() {
     }
     assert_eq!(f.role_of(&extra).await, None);
 
-    // 対照: Admin は Admin として追加でき、Member として招待できる
+    // 対照: Admin は Member として追加でき、Member として招待できる
     let res = f
         .app
         .post_json_with_session(
             &f.members_path(),
-            json!({ "user_id": extra.id, "role": "Admin" }),
+            json!({ "user_id": extra.id, "role": "Member" }),
         )
         .await;
     assert_eq!(res.status(), StatusCode::CREATED);
@@ -302,17 +302,16 @@ async fn the_owner_keeps_owner_only_powers_and_unconditional_project_access() {
         ),
     ];
 
-    // Admin はどちらにも入れず、テナントの更新もできない
+    // Admin は閉じた共有プロジェクトに入れるが、他人の個人プロジェクトには入れず、テナントの削除もできない
     f.login(&admin).await;
-    for path in &projects {
+    for (path, expected) in projects.iter().zip([StatusCode::OK, StatusCode::FORBIDDEN]) {
         let res = f.app.get_with_session(path).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(res.status(), expected, "{path}");
     }
-    let res = f
-        .app
-        .put_json_with_session(&tenant_path, json!({ "name": "by admin" }))
-        .await;
+    let res = f.app.delete_with_session(&tenant_path).await;
     assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // 再認証の不足（reauth-required）ではなく、ロールで断られている
+    assert_eq!(message(res).await, "forbidden");
     let res = f.app.get_with_session("/v1/tenants").await;
     let items: Vec<Value> = res.json().await.unwrap();
     let item = &items[0];

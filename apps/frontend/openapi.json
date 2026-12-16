@@ -6245,7 +6245,7 @@
             }
           },
           "404": {
-            "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）",
+            "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）",
             "content": {
               "application/json": {
                 "schema": {
@@ -6315,7 +6315,7 @@
             }
           },
           "404": {
-            "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）",
+            "description": "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）",
             "content": {
               "application/json": {
                 "schema": {
@@ -7215,6 +7215,7 @@
       "delete": {
         "tags": ["Personal Tokens"],
         "summary": "テナントの束縛をすべてのトークンから外す（束縛が無くなったトークンは取り消す）",
+        "description": "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。",
         "operationId": "revoke_all_personal_tokens",
         "requestBody": {
           "content": {
@@ -8106,6 +8107,7 @@
       "delete": {
         "tags": ["Tenants"],
         "summary": "テナントを削除",
+        "description": "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",
         "operationId": "delete_tenant",
         "parameters": [
           {
@@ -8202,7 +8204,7 @@
       "post": {
         "tags": ["Tenants"],
         "summary": "テナントのアイコン画像をアップロード",
-        "description": "オーナーが multipart の file フィールドで PNG または JPEG（2 MiB 以下）を送ります。",
+        "description": "オーナーまたはテナント Admin が multipart の file フィールドで PNG または JPEG（2 MiB 以下）を送ります。",
         "operationId": "upload_tenant_icon",
         "parameters": [
           {
@@ -12289,7 +12291,7 @@
       "post": {
         "tags": ["Tenant Invitations"],
         "summary": "メールで招待する",
-        "description": "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。",
+        "description": "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。Admin の招待を出せるのはオーナーだけ（違えば 403）。Admin の招待には、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
         "operationId": "create_invitation",
         "parameters": [
           {
@@ -12539,7 +12541,7 @@
       "post": {
         "tags": ["Tenant Invitations"],
         "summary": "招待メールを送り直す",
-        "description": "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。",
+        "description": "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。Admin の招待を送り直せるのはオーナーだけ（違えば 403）。Admin の招待には、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
         "operationId": "resend_invitation",
         "parameters": [
           {
@@ -12777,6 +12779,7 @@
       "post": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーを追加",
+        "description": "Admin として追加できるのはオーナーだけ（違えば 403）。Admin を付けるときは、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
         "operationId": "add_member",
         "parameters": [
           {
@@ -12900,7 +12903,7 @@
       "put": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーの権限・所属を変更",
-        "description": "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。",
+        "description": "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。Admin への昇格と、他の Admin の降格はオーナーだけができる（違えば 403）。自分の Admin は自分で降ろせる。role に Admin を送るときは、今と同じロールでもセッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
         "operationId": "update_member",
         "parameters": [
           {
@@ -13022,6 +13025,7 @@
       "delete": {
         "tags": ["Tenant Members"],
         "summary": "テナントメンバーを削除",
+        "description": "他の Admin を外せるのはオーナーだけ（違えば 403）。Admin が自分を外すことはできる。",
         "operationId": "remove_member",
         "parameters": [
           {
@@ -26879,7 +26883,7 @@
       },
       "delete": {
         "tags": ["Tasks"],
-        "summary": "コメント削除（ソフト、投稿者 or テナントオーナー）",
+        "summary": "コメント削除（ソフト、投稿者 or テナントオーナー・Admin）",
         "operationId": "delete_comment",
         "parameters": [
           {
@@ -29756,7 +29760,7 @@
       },
       "delete": {
         "tags": ["Tasks"],
-        "summary": "作業時間ログ削除（自分 or テナントオーナー）",
+        "summary": "作業時間ログ削除（自分 or テナントオーナー・Admin）",
         "operationId": "delete_time_log",
         "parameters": [
           {
@@ -31378,6 +31382,7 @@
       "post": {
         "tags": ["Tenants"],
         "summary": "テナント 2FA 強制ポリシー変更",
+        "description": "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。有効にするときは、強制の有無によらず本人の 2FA が要る。",
         "operationId": "set_tenant_require_2fa",
         "requestBody": {
           "content": {
@@ -38157,7 +38162,7 @@
           },
           "reviewer_left_tenant": {
             "type": "boolean",
-            "description": "このラウンドの作成者がテナントの利用者でなくなったか（除名・退会）。\n\n真のときだけ、テナントオーナーがこのラウンドの指摘の取り下げを代行できる\n（仕様 §3）。画面が代行ボタンの表示判定に使う。オーナー自身のラウンドは\n常に偽（本人として取り下げられるので、代行の出番がない）"
+            "description": "このラウンドの作成者がテナントの利用者でなくなったか（除名・退会）。\n\n真のときだけ、テナントのオーナーと `Admin` がこのラウンドの指摘の取り下げを代行できる\n（仕様 §3）。画面が代行ボタンの表示判定に使う。在籍中の人のラウンドは\n常に偽（本人として取り下げられるので、代行の出番がない）"
           },
           "round": {
             "type": "integer",
@@ -38223,7 +38228,7 @@
           "owner_override_rejections": {
             "type": "integer",
             "format": "int64",
-            "description": "オーナー代行で棄却された指摘の件数\n\n代行の条件（作成者の不在）はオーナー自身が作れるので、マージ可否を読む\nその場所に痕跡を出す（仕様 §2 / §5）。",
+            "description": "代行で棄却された指摘の件数\n\n代行の条件（作成者の不在）はオーナーと `Admin` が作れるので、マージ可否を読む\nその場所に痕跡を出す（仕様 §2 / §5）。",
             "minimum": 0
           },
           "pr_head_checked_at": {
@@ -38929,7 +38934,7 @@
           "created_by": {
             "type": ["string", "null"],
             "format": "uuid",
-            "description": "添付を作成した利用者。解除できるのはこの利用者とテナントオーナー。\nこの欄を返さない旧いサーバーの応答では `None`"
+            "description": "添付を作成した利用者。解除できるのはこの利用者とテナントのオーナー・`Admin`。\nこの欄を返さない旧いサーバーの応答では `None`"
           },
           "drive_file_id": {
             "type": "string",

@@ -1,7 +1,7 @@
 //! タスクの作業時間のログとタイマー。
 
+use crate::access::is_tenant_admin;
 use crate::db::{is_postgres_unique_violation, with_transaction};
-use crate::drive::is_tenant_owner;
 use crate::error::AppError;
 use chrono::{Duration, Utc};
 use entity::{task_timers, tasks, time_logs, users};
@@ -21,17 +21,17 @@ fn elapsed_minutes_from_start(started_at: chrono::DateTime<Utc>) -> i32 {
     ((secs + 59) / 60).max(1) as i32
 }
 
-async fn require_log_owner_or_tenant_owner<C: ConnectionTrait>(
+async fn require_log_owner_or_tenant_admin<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
     log: &time_logs::Model,
     auth_user_id: Uuid,
-    allow_owner_delete: bool,
+    allow_tenant_admin: bool,
 ) -> Result<(), AppError> {
     if log.user_id == auth_user_id {
         return Ok(());
     }
-    if allow_owner_delete && is_tenant_owner(db, tenant_id, auth_user_id).await? {
+    if allow_tenant_admin && is_tenant_admin(db, tenant_id, auth_user_id).await? {
         return Ok(());
     }
     Err(AppError::Forbidden)
@@ -84,7 +84,7 @@ pub async fn update_time_log<C: ConnectionTrait>(
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    require_log_owner_or_tenant_owner(db, tenant_id, &log, user_id, false).await?;
+    require_log_owner_or_tenant_admin(db, tenant_id, &log, user_id, false).await?;
     let mut active: time_logs::ActiveModel = log.into();
     if let Some(minutes) = payload.logged_minutes {
         active.logged_minutes = Set(minutes);
@@ -100,7 +100,7 @@ pub async fn update_time_log<C: ConnectionTrait>(
     Ok(active.update(db).await?)
 }
 
-/// 作業時間ログを消す（自分のログか、テナントのオーナー）
+/// 作業時間ログを消す（自分のログか、テナントのオーナー・`Admin`）
 pub async fn delete_time_log<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -113,7 +113,7 @@ pub async fn delete_time_log<C: ConnectionTrait>(
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    require_log_owner_or_tenant_owner(db, tenant_id, &log, user_id, true).await?;
+    require_log_owner_or_tenant_admin(db, tenant_id, &log, user_id, true).await?;
     time_logs::Entity::delete_by_id(log_id).exec(db).await?;
     Ok(())
 }

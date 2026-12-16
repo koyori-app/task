@@ -11,7 +11,6 @@ use sea_orm::{
 };
 
 use crate::access::visible_project_ids;
-use crate::drive::is_tenant_owner;
 use crate::error::AppError;
 use crate::forge::task_refs::{extract_limited, resolve};
 use entity::{drive_files, task_attachments, tasks};
@@ -85,11 +84,13 @@ pub async fn sync_body_links<C: ConnectionTrait>(
         .map(|r| r.project_id)
         .chain(current_projects.values().copied())
         .collect();
-    let visible = if is_tenant_owner(db, file.tenant_id, user_id).await? {
-        project_ids
-    } else {
-        visible_project_ids(db, project_ids.into_iter().collect(), user_id).await?
-    };
+    let visible = visible_project_ids(
+        db,
+        file.tenant_id,
+        project_ids.into_iter().collect(),
+        user_id,
+    )
+    .await?;
     let wanted: HashSet<Uuid> = resolved
         .iter()
         .filter(|r| visible.contains(&r.project_id))

@@ -373,8 +373,8 @@ async fn sweep_reads_recipients_and_sent_notices_in_batches() {
         r#"FROM "task_watchers""#,
         r#"FROM "notification_settings""#,
         r#"INSERT INTO "notifications""#,
-        // オーナーの照合（`Owner` の行を引く 1 本）
-        r#""tenant_members"."role" = "#,
+        // 通知できる利用者の照合（ロールも同じ 1 本で読む）
+        r#"FROM "tenant_members""#,
     ] {
         assert_eq!(count(&sql, needle), 1, "{needle}: {sql:#?}");
     }

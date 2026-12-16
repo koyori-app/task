@@ -10,6 +10,7 @@ use sea_orm::prelude::Uuid;
 
 use crate::{
     AppState,
+    auth_helpers::{require_tenant_admin, require_tenant_owner_id},
     error::AppError,
     error::ServerError,
     extractors::{AuthUser, HalfAuthedUser, LoggedInUser},
@@ -178,6 +179,7 @@ pub async fn regenerate_recovery_codes(
     path = "/{tenant_id}/require-2fa",
     tag = "Tenants",
     summary = "テナント 2FA 強制ポリシー変更",
+    description = "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。有効にするときは、強制の有無によらず本人の 2FA が要る。",
     request_body = Require2faPolicyRequest,
     responses(
         (status = 200, description = "更新後のテナント", body = TenantResponse),
@@ -186,18 +188,21 @@ pub async fn regenerate_recovery_codes(
     )
 )]
 pub async fn set_tenant_require_2fa(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
     Path(tenant_id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<Require2faPolicyRequest>>,
 ) -> Result<Json<TenantResponse>, AppError> {
-    auth.require_session()?;
-    // 無効化は 2FA の無いオーナーの救済経路なので、オーナー専用の口の 2FA 判定を省く
-    let tenant = auth
-        .ensure_tenant_owner_skipping_2fa(&state, tenant_id)
-        .await?;
+    auth.require_recent_session(&state, &session)?;
+    auth.ensure_tenant_access(&state, tenant_id, None).await?;
+    require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
+
+    let tenant = service::tenants::find(&state.db, tenant_id).await?;
     let updated =
         two_factor::set_tenant_require_2fa(&state.db, tenant, auth.user_id, payload.enabled)
             .await?;
-    Ok(Json(TenantResponse::from_parts(updated, auth.user_id)))
+    // 操作したのが Admin でも、応答の `owner_id` はオーナーの ID
+    let owner_id = require_tenant_owner_id(&state.db, tenant_id).await?;
+    Ok(Json(TenantResponse::from_parts(updated, owner_id)))
 }

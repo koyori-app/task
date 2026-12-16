@@ -991,6 +991,23 @@ describe('AuthMethodsSection の本人確認', () => {
     expect(window.sessionStorage.getItem(REAUTH_RESUME_NOTICE)).toBeNull();
   });
 
+  it('テナントの操作の印では、何も始めない', async () => {
+    stubFetch({ connections: [connection()], providers: [provider('google')] });
+    window.sessionStorage.setItem(
+      REAUTH_RESUME_NOTICE,
+      JSON.stringify({ kind: 'delete-tenant', tenantId: 'tenant-1', via: 'github' }),
+    );
+    window.history.replaceState({}, '', '/settings/security');
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    const wrapper = mountSection(true);
+    await flushPromises();
+
+    expect(wrapper.text()).not.toContain('本人確認ができました');
+    expect(dialog()?.hasAttribute('open') ?? false).toBe(false);
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem(REAUTH_RESUME_NOTICE)).toBeNull();
+  });
+
   it('印が無ければ、戻ったように見える URL でも続けない', async () => {
     stubFetch({ connections: [connection()], providers: [provider('google')] });
     window.history.replaceState({}, '', '/settings/security');

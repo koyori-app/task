@@ -3,20 +3,19 @@ import { flushPromises, shallowMount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defineComponent } from 'vue';
 
+import type { components } from '@/generated/api';
+import DeleteTenantDialog from '../DeleteTenantDialog.vue';
 import TenantIconPicker from '../TenantIconPicker.vue';
 import TenantSettingsGeneral from '../TenantSettingsGeneral.vue';
 
-const { update, loadTenants, user } = vi.hoisted(() => ({
+const { update, loadTenants } = vi.hoisted(() => ({
   update: vi.fn(),
   loadTenants: vi.fn(),
-  user: { value: { id: 'owner' } },
 }));
 
 vi.mock('@/lib/api-vue-query', () => ({
   apiClient: { useMutation: () => ({ mutateAsync: update }) },
-  useMeQuery: () => ({ data: user, isPending: { value: false } }),
 }));
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({}) }));
 vi.mock('@/stores/tenant', () => ({ useTenantStore: () => ({ loadTenants }) }));
 vi.mock('vike/client/router', () => ({ navigate: vi.fn() }));
 
@@ -28,6 +27,7 @@ const tenant = {
   description: 'Description',
   icon_url: 'https://example.test/old.png',
   require_2fa: false,
+  membership: 'Owner' as const,
 };
 const uploaded = { ...tenant, icon_url: 'https://example.test/new.png' };
 const file = new File(['image'], 'icon.png', { type: 'image/png' });
@@ -46,9 +46,9 @@ const createPreview = vi.fn(() => 'blob:preview');
 const revokePreview = vi.fn();
 let wrapper: ReturnType<typeof mountGeneral> | undefined;
 
-function mountGeneral() {
+function mountGeneral(role: Partial<components['schemas']['TenantListItemResponse']> = {}) {
   return shallowMount(TenantSettingsGeneral, {
-    props: { tenant },
+    props: { tenant: { ...tenant, ...role } },
     global: {
       plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]],
       stubs: { Button, Field, Input },
@@ -72,7 +72,6 @@ async function save() {
 describe('TenantSettingsGeneral', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-    user.value = { id: 'owner' };
     vi.stubGlobal('fetch', upload);
     vi.spyOn(URL, 'createObjectURL').mockImplementation(createPreview);
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(revokePreview);
@@ -173,10 +172,35 @@ describe('TenantSettingsGeneral', () => {
     expect(upload).not.toHaveBeenCalled();
   });
 
-  it('prevents non-owners from changing the image', async () => {
+  it('offers the owner both editing and the dangerous operations', () => {
+    expect(picker().props('disabled')).toBe(false);
+    expect(wrapper!.text()).toContain('危険な操作');
+    expect(wrapper!.findComponent(DeleteTenantDialog).exists()).toBe(true);
+  });
+
+  it('lets an Admin edit and save without the dangerous operations', async () => {
     wrapper!.unmount();
-    user.value = { id: 'member' };
-    wrapper = mountGeneral();
+    wrapper = mountGeneral({ membership: 'Member', member_role: 'Admin' });
+    expect(picker().props('disabled')).toBe(false);
+    expect(wrapper.find('[role="status"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('危険な操作');
+    expect(wrapper.findComponent(DeleteTenantDialog).exists()).toBe(false);
+
+    await wrapper.get('input').setValue('New name');
+    await save();
+    expect(update).toHaveBeenCalledWith({
+      params: { path: { id: tenant.id } },
+      body: { name: 'New name' },
+    });
+  });
+
+  it('prevents members from changing the image', async () => {
+    wrapper!.unmount();
+    wrapper = mountGeneral({ membership: 'Member', member_role: 'Member' });
+    expect(wrapper.get('[role="status"]').text()).toBe(
+      '基本情報を変更できるのは、テナントのオーナーと Admin だけです。',
+    );
+    expect(wrapper.text()).not.toContain('危険な操作');
     expect(picker().props('disabled')).toBe(true);
     picker().props('onImageSelect')(file);
     await flushPromises();

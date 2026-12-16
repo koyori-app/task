@@ -139,8 +139,8 @@ pub fn priority_label(priority: tasks::TaskPriority) -> &'static str {
 /// コメント本文のメンション（`<@利用者ID>` の印）から、通知してよい宛先を返す。
 ///
 /// 拾うのは印だけで、`@username` の文字は拾わぬ（同名の二人や `bob@example.com` からの誤りを
-/// 持ち込まぬ）。宛先は、そのプロジェクトに入れる者（`project_accessible_user_ids`）とテナント owner
-/// に限る。境の外の id・在らぬ id は宛先にせず、本文はそのまま保存される（描画側が灰色の札にする）。
+/// 持ち込まぬ）。宛先は、そのプロジェクトに入れる者（`project_accessible_user_ids`。オーナーと、
+/// 共有プロジェクトではテナント `Admin` を含む）に限る。境の外の id・在らぬ id は宛先にせず、本文はそのまま保存される（描画側が灰色の札にする）。
 pub async fn extract_mentions<C: ConnectionTrait>(
     db: &C,
     body: &str,

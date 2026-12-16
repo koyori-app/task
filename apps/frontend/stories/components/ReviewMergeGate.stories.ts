@@ -139,8 +139,6 @@ export const Unlinked: Story = {
     await expect(
       canvas.getByText('GitHub と連携していないため、どの PR を見た集計か決まりません'),
     ).toBeInTheDocument();
-    await expect(canvas.getByTestId('merge-gate-override')).toHaveTextContent(
-      'オーナー代行での棄却 2 件',
-    );
+    await expect(canvas.getByTestId('merge-gate-override')).toHaveTextContent('代行での棄却 2 件');
   },
 };

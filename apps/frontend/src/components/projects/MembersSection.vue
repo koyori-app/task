@@ -108,15 +108,21 @@ const removeMutation = apiClient.useMutation('delete', MEMBER_PATH);
 
 const meQuery = useMeQuery();
 
-/** 対象が自分か。自分を外すとこの画面を開けなくなるので、削除の前に伝える。 */
+/** 対象が自分か。自分を外すとこの画面を開けなくなることがあるので、削除の前に伝える。 */
 function isSelf(member: ProjectMemberResponse) {
   return member.user_id === meQuery.data.value?.id;
 }
 
+/** 載っていなくても管理できるか。共有プロジェクトはオーナーと Admin、個人プロジェクトはオーナーだけ */
+const managesUnlisted = computed(() => {
+  const role = tenantMembers.value.find((tm) => tm.user_id === meQuery.data.value?.id)?.role;
+  return role === 'Owner' || (role === 'Admin' && project.value?.is_personal === false);
+});
+
 /**
  * メンバーの増減はプロジェクトの見え方も変える。
  *
- * - 継承しないプロジェクトで自分を外せば、そのプロジェクトは一覧から消える
+ * - 継承しないプロジェクトで自分を外せば、オーナーと Admin でない限り、そのプロジェクトは一覧から消える
  * - 継承の切り替えは、載っていないテナントのメンバーが入れるかを変える
  *
  * どちらもプロジェクト一覧の中身が変わるので、メンバーだけでなく一覧も無効化する
@@ -225,8 +231,9 @@ const removeDescription = computed(() => {
     `「${target.user.username}」をこのプロジェクトから外します。担当タスクの割り当ては残りますが、ウォッチしていたタスクの通知は解除されます。`,
     !inherits.value &&
       members.value.length === 1 &&
-      'これが最後のメンバーです。継承しないプロジェクトでは、外すとテナントのオーナーのほかは誰もこのプロジェクトに入れなくなるので、外せません。',
-    isSelf(target) && '自分をこのプロジェクトから外します。以後この設定画面は開けなくなります。',
+      'これが最後のメンバーです。継承しないプロジェクトでは、外すとテナントのオーナーと Admin のほかは誰もこのプロジェクトに入れなくなるので、外せません。',
+    isSelf(target) && '自分をこのプロジェクトから外します。',
+    isSelf(target) && !managesUnlisted.value && '以後この設定画面は開けなくなります。',
   ]
     .filter(Boolean)
     .join('');
@@ -267,7 +274,7 @@ async function confirmRemove() {
 
 const updateProjectMutation = apiClient.useMutation('put', PROJECT_PATH);
 const inheritError = ref<string | null>(null);
-/** 誰も載っていない間に継承を切ると、オーナーのほかは誰も入れなくなるので切らせない */
+/** 誰も載っていない間に継承を切ると、オーナーと Admin のほかは誰も入れなくなるので切らせない */
 const cannotStopInheriting = computed(() => inherits.value && members.value.length === 0);
 const inheritConfirmOpen = ref(false);
 
@@ -316,7 +323,10 @@ function onInheritConfirmClose() {
         <template v-if="inherits">
           テナントのメンバーは全員、メンバーの役でこのプロジェクトに入れます。ここに載せた人は、選んだ役になります。
         </template>
-        <template v-else>ここに載っている人だけが、このプロジェクトに入れます。</template>
+        <template v-else>
+          ここに載っている人だけが、このプロジェクトに入れます。テナントのオーナーと Admin
+          には、載っていなくても引き続き見えます。
+        </template>
       </p>
     </div>
 
@@ -343,10 +353,12 @@ function onInheritConfirmClose() {
           >
           <p id="member-inherit-description" class="text-sm text-muted-foreground">
             <template v-if="cannotStopInheriting">
-              誰もメンバーに載っていない間は、継承を切れません。切ると、テナントのオーナーのほかは誰も入れなくなります。先にメンバーを追加してください。
+              誰もメンバーに載っていない間は、継承を切れません。切ると、テナントのオーナーと Admin
+              のほかは誰も入れなくなります。先にメンバーを追加してください。
             </template>
             <template v-else
-              >切ると、ここに載っていない人はこのプロジェクトに入れなくなります。</template
+              >切ると、ここに載っていない人はこのプロジェクトに入れなくなります。テナントのオーナーと
+              Admin には引き続き見えます。</template
             >
           </p>
         </div>
@@ -487,7 +499,7 @@ function onInheritConfirmClose() {
     <Dialog
       :open="inheritConfirmOpen"
       title="テナントのメンバーの継承を切りますか？"
-      description="ここに載っていない人は、このプロジェクトに入れなくなります。BOT も同じです。テナントのオーナーは、切った後も入れます。"
+      description="ここに載っていない人は、このプロジェクトに入れなくなります。BOT も同じです。テナントのオーナーと Admin は、切った後も入れます。"
       :on-close="onInheritConfirmClose"
     >
       <template #actions>

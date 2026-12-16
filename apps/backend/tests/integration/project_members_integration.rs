@@ -784,7 +784,6 @@ fn members_path(tp: &TestTenantProject) -> String {
 }
 
 /// 開いた共有プロジェクトのメンバーを、ACE の無いテナント `Admin` が管理できる。
-/// 最初の ACE で継承が止まるので、自分を先に入れてから他人を足す（仕様書の手順）。
 #[tokio::test]
 async fn tenant_admin_manages_members_of_an_open_project() {
     let mut app = TestApp::new().await;
@@ -802,16 +801,6 @@ async fn tenant_admin_manages_members_of_an_open_project() {
         app.get_with_session(&path).await.status(),
         StatusCode::OK,
         "ACE の無いテナント Admin が一覧を読める"
-    );
-    assert_eq!(
-        app.post_json_with_session(
-            &path,
-            serde_json::json!({ "user_id": admin.id, "role": "Admin" })
-        )
-        .await
-        .status(),
-        StatusCode::CREATED,
-        "自分を先に入れる"
     );
     assert_eq!(
         app.post_json_with_session(
@@ -843,59 +832,50 @@ async fn tenant_admin_manages_members_of_an_open_project() {
     }
 }
 
-/// 閉じた共有プロジェクト: `Viewer` の ACE で入れるテナント `Admin` はメンバーを足せる。
-/// ACE の無いテナント `Admin` は入れないので一覧も 403（見える範囲は変えない）。
+/// 閉じた共有プロジェクトのメンバーを、ACE の無いテナント `Admin` が管理できる（TASK-733）。
+/// 同じ条件の `Member` は 403。
 #[tokio::test]
-async fn tenant_admin_manages_a_closed_project_only_with_an_ace() {
+async fn tenant_admin_manages_a_closed_project_without_an_ace() {
     let mut app = TestApp::new().await;
     let owner = app.insert_user(false, false).await;
-    let inside = app.insert_user(false, false).await;
-    let outside = app.insert_user(false, false).await;
+    let admin = app.insert_user(false, false).await;
     let alice = app.insert_user(false, false).await;
     let bob = app.insert_user(false, false).await;
     let tp = app.insert_tenant_project(owner.id).await;
-    add_tenant_member_with_role(&mut app, &tp, &owner, &inside, "Admin").await;
-    add_tenant_member_with_role(&mut app, &tp, &owner, &outside, "Admin").await;
+    add_tenant_member_with_role(&mut app, &tp, &owner, &admin, "Admin").await;
     add_tenant_member_with_role(&mut app, &tp, &owner, &alice, "Member").await;
     add_tenant_member_with_role(&mut app, &tp, &owner, &bob, "Member").await;
     let path = members_path(&tp);
 
-    // オーナーが alice（Admin）と inside（Viewer）の ACE を置き、継承を切って閉じる
-    for (user, role) in [(&alice, "Admin"), (&inside, "Viewer")] {
-        assert_eq!(
-            app.post_json_with_session(
-                &path,
-                serde_json::json!({ "user_id": user.id, "role": role })
-            )
-            .await
-            .status(),
-            StatusCode::CREATED
-        );
-    }
-    crate::common::stop_inheriting(&app.state.db, tp.project_id).await;
-
-    app.reset_session_client();
-    app.login_session(&outside.email, &outside.password).await;
-    assert_eq!(
-        app.get_with_session(&path).await.status(),
-        StatusCode::FORBIDDEN,
-        "入れないテナント Admin は一覧も読めない"
-    );
-
-    app.reset_session_client();
-    app.login_session(&inside.email, &inside.password).await;
+    // オーナーが alice（Admin）の ACE を置き、継承を切って閉じる
     assert_eq!(
         app.post_json_with_session(
             &path,
-            serde_json::json!({ "user_id": bob.id, "role": "Viewer" })
+            serde_json::json!({ "user_id": alice.id, "role": "Admin" })
         )
         .await
         .status(),
-        StatusCode::CREATED,
-        "Viewer ACE しか無いテナント Admin がメンバーを足せる"
+        StatusCode::CREATED
     );
+    crate::common::stop_inheriting(&app.state.db, tp.project_id).await;
 
-    for u in [&owner, &inside, &outside, &alice, &bob] {
+    let add_bob = serde_json::json!({ "user_id": bob.id, "role": "Viewer" });
+    for (user, list, add) in [
+        (&bob, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN),
+        (&admin, StatusCode::OK, StatusCode::CREATED),
+    ] {
+        app.reset_session_client();
+        app.login_session(&user.email, &user.password).await;
+        assert_eq!(app.get_with_session(&path).await.status(), list);
+        assert_eq!(
+            app.post_json_with_session(&path, add_bob.clone())
+                .await
+                .status(),
+            add
+        );
+    }
+
+    for u in [&owner, &admin, &alice, &bob] {
         app.cleanup_user(u.id).await;
     }
 }
@@ -963,13 +943,22 @@ async fn tenant_admin_cannot_manage_personal_project_members() {
     }
 }
 
-/// テナント `Admin` の分岐もロック内で「今も入れるか」を見直す。
+/// テナント `Admin` の分岐もロックの中でロールを読み直す。
 ///
-/// 可視性の確認（`ensure_tenant_access`）はロックの外で走る。開いたプロジェクトへの追加が
-/// ロック待ちの間に、別の操作が他人の ACE を置いて閉じると、ACE の無いテナント Admin は
-/// もう入れない。待っていた追加は 403 で終わらなければならない。
+/// 所属の確認（`ensure_tenant_access`）はロックの外で走る。追加がロック待ちの間に、操作者が
+/// `Member` へ降格されると、待っていた追加は 403 で終わらなければならない。プロジェクトが
+/// 閉じられただけなら、テナント Admin は入れるままなので通る（TASK-733）。
 #[tokio::test]
-async fn tenant_admin_rechecks_visibility_after_the_lock() {
+async fn tenant_admin_role_is_read_after_the_lock() {
+    for (demoted, expected, rows) in [
+        (true, StatusCode::FORBIDDEN, 0),
+        (false, StatusCode::CREATED, 1),
+    ] {
+        add_member_while_locked(demoted, expected, rows).await;
+    }
+}
+
+async fn add_member_while_locked(demoted: bool, expected: StatusCode, rows: i64) {
     let mut app = TestApp::new().await;
     let owner = app.insert_user(false, false).await;
     let admin = app.insert_user(false, false).await;
@@ -1012,14 +1001,19 @@ async fn tenant_admin_rechecks_visibility_after_the_lock() {
     ))
     .await
     .expect("stop inheriting");
+    if demoted {
+        txn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE tenant_members SET role = 'Member' WHERE tenant_id = $1 AND user_id = $2",
+            [tp.tenant_id.into(), admin.id.into()],
+        ))
+        .await
+        .expect("demote");
+    }
     txn.commit().await.expect("commit");
 
-    assert_eq!(
-        add.await.status(),
-        StatusCode::FORBIDDEN,
-        "閉じられた後の追加は通らない"
-    );
-    assert_eq!(member_count(&app, tp.project_id, bob.id).await, 0);
+    assert_eq!(add.await.status(), expected, "demoted={demoted}");
+    assert_eq!(member_count(&app, tp.project_id, bob.id).await, rows);
 
     for u in [&owner, &admin, &alice, &bob] {
         app.cleanup_user(u.id).await;

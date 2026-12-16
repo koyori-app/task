@@ -80,6 +80,7 @@ describe('SidebarTenantHeader', () => {
   it('lists the menu items the user is allowed to use', async () => {
     expect(await menuItems(mountHeader({ tenant: alpha, label: 'Alpha' }))).toEqual([
       'テナント設定',
+      'セキュリティ',
       'メンバー',
       '表示 ID をコピー',
     ]);
@@ -91,7 +92,7 @@ describe('SidebarTenantHeader', () => {
   });
 
   // 狭い画面の Drawer を閉じる。遷移先も、コピーの toast も Drawer の裏に隠さない
-  it.each(['テナント設定', 'メンバー', '表示 ID をコピー'])(
+  it.each(['テナント設定', 'セキュリティ', 'メンバー', '表示 ID をコピー'])(
     'emits close when %s is chosen',
     async (label) => {
       const wrapper = mountHeader({ tenant: alpha, label: 'Alpha' });

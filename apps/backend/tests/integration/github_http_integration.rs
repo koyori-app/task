@@ -3169,13 +3169,13 @@ async fn integration_body(app: &TestApp, tp: &TestTenantProject) -> serde_json::
     response.json().await.expect("integration json")
 }
 
-/// シナリオ 17: 連携を変えられるのは Webhook 管理と同じ人（オーナー、プロジェクト Admin、その
-/// プロジェクトに入れるテナント Admin）。状態はプロジェクトに入れる人が読める（TASK-595）。
+/// シナリオ 17: 連携を変えられるのは Webhook 管理と同じ人（オーナー、プロジェクト Admin、
+/// 共有プロジェクトのテナント Admin）。状態はプロジェクトに入れる人が読める（TASK-595）。
 ///
 /// 修正前はテナントのオーナーしか通らず、テナント Admin もプロジェクト Admin も、状態の
 /// 取得を含む全部の口で 403 になっていた。
 ///
-/// 連携先を選ぶ根拠は別に決まる。オーナーと入れるテナント Admin はテナントが使っている
+/// 連携先を選ぶ根拠は別に決まる。オーナーとテナント Admin はテナントが使っている
 /// インストールを再利用できる。プロジェクト Admin の ACE だけで通る人は、インストールが見える
 /// 全リポジトリの admin であることを GitHub に確かめる経路でしか選べない。
 async fn integration_manager_scenarios(app: &mut TestApp) {
@@ -3195,13 +3195,13 @@ async fn integration_manager_scenarios(app: &mut TestApp) {
     insert_tenant_member(app, p.tenant_id, member.id, TenantRole::Member).await;
     insert_project_member(app, p.project_id, project_admin.id, ProjectRole::Admin).await;
 
-    // Q: 継承を切った共有プロジェクト。オーナー以外は誰も入れない。installation X を使う。
+    // Q: 継承を切った共有プロジェクト。オーナーとテナント Admin だけが入れる。installation X を使う。
     let q = insert_project_in_tenant(app, p.tenant_id).await;
     stop_inheriting(&app.state.db, q.project_id).await;
     let x_id = unique_old_installation_id();
     let x_row = insert_integration(app, &q, owner.id, x_id, "repo-1").await;
 
-    // R: 継承ありの共有プロジェクト。テナント Admin が入れる。installation Y を使う。
+    // R: 継承ありの共有プロジェクト。installation Y を使う。
     let r = insert_project_in_tenant(app, p.tenant_id).await;
     let y_id = unique_old_installation_id();
     let y_row = insert_integration(app, &r, owner.id, y_id, "repo-2").await;
@@ -3222,11 +3222,17 @@ async fn integration_manager_scenarios(app: &mut TestApp) {
     assert_eq!(body["connected"], false);
     assert_eq!(body["can_manage"], true);
 
-    // 再利用の候補は、本人がオーナーか入れるテナント Admin であるプロジェクトのものだけ。
-    // 入れない Q の X も、ACE だけで管理する自分の Inbox の Z も出ない。
-    let candidates = reusable_installations(app, &p).await;
-    assert_eq!(candidates.len(), 1, "candidates: {candidates:?}");
-    assert_eq!(candidates[0]["source_integration_id"], y_row.id.to_string());
+    // 再利用の候補は、本人がオーナーかテナント Admin として管理するプロジェクトのものだけ。
+    // 載っていない閉じた Q の X も出る。ACE だけで管理する自分の Inbox の Z は出ない。
+    let candidates: std::collections::BTreeSet<String> = reusable_installations(app, &p)
+        .await
+        .iter()
+        .map(|c| c["source_integration_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        candidates,
+        [x_row.id.to_string(), y_row.id.to_string()].into()
+    );
 
     // 自分の Inbox の連携行は、共有プロジェクトへの再利用元にならない。
     assert_eq!(
@@ -3243,36 +3249,26 @@ async fn integration_manager_scenarios(app: &mut TestApp) {
     // Inbox の中では ACE だけの人なので、テナントの信頼による再利用は出ない。
     assert!(reusable_installations(app, &admin_inbox).await.is_empty());
 
-    // 入れないプロジェクト Q は、変えることも状態を読むこともできない。
-    assert_eq!(install_status(app, &q).await, StatusCode::FORBIDDEN);
-    assert_eq!(
-        app.get_with_session(&integration_path(&q)).await.status(),
-        StatusCode::FORBIDDEN
-    );
+    // 載っていない閉じたプロジェクト Q も、状態を読めて、変えられる。
+    assert_eq!(install_status(app, &q).await, StatusCode::OK);
+    let body = integration_body(app, &q).await;
+    assert_eq!(body["connected"], true);
+    assert_eq!(body["can_manage"], true);
 
-    // Q の連携行は再利用元にできない。行の有無を漏らさないよう、存在しないのと同じ応答。
-    let response = post_reuse(app, &p, x_row.id).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let body: serde_json::Value = response.json().await.expect("reuse error json");
-    assert!(body.get("select_token").is_none());
-
-    // callback に X を差し込んでも、本人が変えられるプロジェクトが使っていないので
-    // 「使用中」として扱わず、新規と同じ所有者確認（code）を求める。
-    let state_token = get_install_state(app, &p).await;
-    let location = redirect_location(app, &callback_path_without_code(&state_token, x_id)).await;
-    assert!(
-        location.contains("github_error=installation_authorization_required"),
-        "unexpected redirect location: {location}"
-    );
+    // X と Y は本人が変えられる Q と R が使っているので、オーナーと同じく code なしで先へ進む。
+    for installation_id in [x_id, y_id] {
+        let state_token = get_install_state(app, &p).await;
+        let location = redirect_location(
+            app,
+            &callback_path_without_code(&state_token, installation_id),
+        )
+        .await;
+        assert!(
+            location.contains("github_select="),
+            "unexpected redirect location: {location}"
+        );
+    }
     assert!(find_integration(app, &p).await.is_none());
-
-    // Y は本人が変えられる R が使っているので、オーナーと同じく code なしで先へ進む。
-    let state_token = get_install_state(app, &p).await;
-    let location = redirect_location(app, &callback_path_without_code(&state_token, y_id)).await;
-    assert!(
-        location.contains("github_select="),
-        "unexpected redirect location: {location}"
-    );
 
     // Y を再利用して P を連携する。
     let select_token = reuse_token(app, &p, y_row.id).await;
@@ -3383,12 +3379,18 @@ async fn integration_manager_scenarios(app: &mut TestApp) {
 
     // ACE だけでは、テナントの信頼による再利用を使えない。自分が管理する P 自身の行でも、
     // そのインストールが見える全リポジトリを任せる根拠にならない。
+    // 入れない Q は変えることも読むこともできず、その連携行 X も、存在しないのと同じ 404。
+    assert_eq!(install_status(app, &q).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.get_with_session(&integration_path(&q)).await.status(),
+        StatusCode::FORBIDDEN
+    );
     assert!(reusable_installations(app, &p).await.is_empty());
-    for source in [p_row.id, y_row.id] {
-        assert_eq!(
-            post_reuse(app, &p, source).await.status(),
-            StatusCode::NOT_FOUND
-        );
+    for source in [p_row.id, y_row.id, x_row.id] {
+        let response = post_reuse(app, &p, source).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body: serde_json::Value = response.json().await.expect("reuse error json");
+        assert!(body.get("select_token").is_none());
     }
 
     // インストール画面から戻っても、クエリの installation_id では先へ進まない。state に

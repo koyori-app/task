@@ -712,16 +712,16 @@ describe('TaskComments', () => {
 
     const editButtons = menuItems(wrapper, 'コメントを編集');
     expect(editButtons).toHaveLength(1);
-    // 削除は投稿者本人とテナントオーナーだけ。オーナーでなければ他人のコメントには出さない
+    // 削除は投稿者本人とテナントのオーナー・Admin だけ。どちらでもなければ他人のコメントには出さない
     expect(menuItems(wrapper, 'コメントを削除')).toHaveLength(1);
   });
 
-  it('テナントオーナーには、他人のコメントの削除も出す（編集は出さない）', () => {
+  it('テナントのオーナーと Admin には、他人のコメントの削除も出す（編集は出さない）', () => {
     const other = { id: 'user-2', name: '佐藤花子' };
     const wrapper = mountComments({
       threads: [thread('c-1', '自分のコメント'), thread('c-2', '他人のコメント', { user: other })],
       currentUserId: user.id,
-      isTenantOwner: true,
+      isTenantAdmin: true,
     });
 
     expect(menuItems(wrapper, 'コメントを編集')).toHaveLength(1);

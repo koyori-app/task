@@ -2,7 +2,7 @@
 title: Git ホスティング連携
 description: PR・コミット・ブランチとタスクの自動リンクと、マージ時のタスクの自動完了（GitHub / GitLab / Forgejo）
 status: partial
-updated: 2026-12-11
+updated: 2026-12-16
 slug: dev/features/tasks/github-tasks
 sidebar:
   order: 9
@@ -319,7 +319,7 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 利用者の解決は次のとおりに行う。
 
 - コミットと PR は作者のホスト上のログイン名（`author_handle`）を `oauth_connections.provider_login` と照合する。大文字小文字を区別せず、`provider = host` かつ `instance_url IS NULL` の行を見る
-- 一致する接続がちょうど 1 件で、その利用者がリンク先タスクのプロジェクトに入れる人かテナントオーナーのときだけ `user_id` に入れる
+- 一致する接続がちょうど 1 件で、その利用者がリンク先タスクのプロジェクトに入れる人（テナントのオーナーと、共有プロジェクトではテナントの `Admin` を含む）のときだけ `user_id` に入れる
 - 解決できなければ表示は `author_handle` / `author_name` に頼る
 - `provider_login` は OAuth でログイン・連携したときに保存する（[OAuth 認証](/dev/features/auth/oauth)）ので、それより前の接続は次回ログインまで解決できず、過去のアクティビティも遡って埋めない
 - `author_handle` は GitHub がコミットのメールアドレスから解決した値である。`user_id` は「ホストがそのアカウントに帰属させた」の意味にとどめ、通知や権限の根拠に使わない

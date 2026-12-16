@@ -18,8 +18,7 @@ use sea_orm::{
 };
 
 use crate::drive::{
-    ancestors_include, can_access_project, is_project_root_folder, is_tenant_owner,
-    lock_tenant_drive, sync_subtree_project_id,
+    ancestors_include, is_project_root_folder, lock_tenant_drive, sync_subtree_project_id,
 };
 use crate::error::AppError;
 
@@ -64,20 +63,19 @@ pub async fn require_share_admin<C: ConnectionTrait>(
     folder: &drive_folders::Model,
     user_id: Uuid,
 ) -> Result<(), AppError> {
-    if folder.created_by == user_id {
-        // プロジェクトから外れた作成者が共有で閲覧を取り戻せないよう、今入れるかも見る
-        return require_project_write(conn, folder.tenant_id, folder.project_id, user_id).await;
+    if folder.created_by != user_id
+        && !crate::access::is_tenant_admin(conn, folder.tenant_id, user_id).await?
+    {
+        return Err(AppError::Forbidden);
     }
-    if is_tenant_owner(conn, folder.tenant_id, user_id).await? {
-        return Ok(());
-    }
-    Err(AppError::Forbidden)
+    // 作成者も Admin も、入れないプロジェクトの閲覧を共有で得られないよう、今入れるかを見る
+    require_project_write(conn, folder.tenant_id, folder.project_id, user_id).await
 }
 
 /// プロジェクトフォルダの書き込み（作成・移動・削除）を許すか。
 ///
 /// 一般フォルダ（`project_id` なし）はテナント所属で足りる。プロジェクトフォルダは
-/// オーナーかそのプロジェクトに入れる人だけに許す（共有受信者は読み取り専用。
+/// そのプロジェクトに入れる人だけに許す（共有受信者は読み取り専用。
 /// drive_files の upload / authorize_write と同方針）。
 pub async fn require_project_write<C: ConnectionTrait>(
     conn: &C,
@@ -88,10 +86,7 @@ pub async fn require_project_write<C: ConnectionTrait>(
     let Some(project_id) = project_id else {
         return Ok(());
     };
-    if is_tenant_owner(conn, tenant_id, user_id).await? {
-        return Ok(());
-    }
-    if can_access_project(conn, tenant_id, project_id, user_id).await? {
+    if crate::access::can_access_project(conn, tenant_id, project_id, user_id).await? {
         return Ok(());
     }
     Err(AppError::Forbidden)

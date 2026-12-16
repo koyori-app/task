@@ -20,10 +20,9 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::access::visible_among_projects;
+use crate::access::{can_access_project, visible_among_projects};
 use crate::drive::{
-    DriveConfig, can_access_project, current_storage_type, effective_quota, is_tenant_owner,
-    lock_tenant_drive, tenant_used_bytes,
+    DriveConfig, current_storage_type, effective_quota, lock_tenant_drive, tenant_used_bytes,
 };
 use crate::drive_collab::{self, CollabEvent, MAX_DOC_BYTES};
 use crate::drive_folders;
@@ -64,7 +63,7 @@ pub async fn find<C: ConnectionTrait>(
 
 /// プロジェクトファイルのメタデータ読み取り権限を確認する。
 /// project_id が NULL（テナントレベルファイル）は常に許可。
-/// プロジェクトファイルはテナントオーナー、プロジェクトメンバー、フォルダ共有受信者のみ許可。
+/// プロジェクトファイルは、そのプロジェクトに入れる人とフォルダ共有受信者のみ許可。
 pub async fn authorize_read<C: ConnectionTrait>(
     conn: &C,
     file: &drive_files::Model,
@@ -73,9 +72,6 @@ pub async fn authorize_read<C: ConnectionTrait>(
     let Some(project_id) = file.project_id else {
         return Ok(());
     };
-    if is_tenant_owner(conn, file.tenant_id, user_id).await? {
-        return Ok(());
-    }
     if can_access_project(conn, file.tenant_id, project_id, user_id).await? {
         return Ok(());
     }
@@ -100,9 +96,6 @@ pub async fn authorize_write<C: ConnectionTrait>(
     let Some(project_id) = file.project_id else {
         return Ok(());
     };
-    if is_tenant_owner(conn, file.tenant_id, user_id).await? {
-        return Ok(());
-    }
     if can_access_project(conn, file.tenant_id, project_id, user_id).await? {
         return Ok(());
     }
@@ -122,7 +115,6 @@ pub async fn list<C: ConnectionTrait>(
     if let Some(folder_id) = query.folder_id {
         let folder = drive_folders::find_in_tenant(conn, tenant_id, folder_id).await?;
         if let Some(project_id) = folder.project_id
-            && !is_tenant_owner(conn, tenant_id, user_id).await?
             && !can_access_project(conn, tenant_id, project_id, user_id).await?
             && !drive_folders::has_user_share(conn, folder_id, user_id).await?
         {
@@ -202,11 +194,9 @@ pub async fn linked_tasks<C: ConnectionTrait>(
         .into_iter()
         .map(|p| (p.id, p))
         .collect();
-    let visible: HashSet<Uuid> = if is_tenant_owner(conn, tenant_id, user_id).await? {
-        projects.keys().copied().collect()
-    } else {
+    let visible: HashSet<Uuid> = {
         let candidates: Vec<projects::Model> = projects.values().cloned().collect();
-        visible_among_projects(conn, &candidates, user_id).await?
+        visible_among_projects(conn, tenant_id, &candidates, user_id).await?
     };
     if visible.is_empty() {
         return Ok(Vec::new());

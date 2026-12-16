@@ -1,13 +1,21 @@
 <script setup lang="ts">
 import UserAvatar from '@/components/UserAvatar.vue';
+import ReauthDialog from '@/components/settings/ReauthDialog.vue';
 import TenantBotsSection from '@/components/tenants/TenantBotsSection.vue';
+import { ReauthStatusError } from '@/composables/useReauthGate';
+import { REAUTH_STATUS_FAILURE, useTenantReauth } from '@/composables/useTenantReauth';
 import { rolesForAccount } from '@/lib/bot-roles';
 import { useQueryClient } from '@tanstack/vue-query';
 import { PhArrowClockwise, PhEnvelopeSimple, PhPaperPlaneTilt, PhX } from '@phosphor-icons/vue';
 import { computed, ref, useId } from 'vue';
 
 import { Button, Dialog, Field, Input, Picker } from '@koyori-app/ui-vue';
-import { ASSIGNABLE_USERS_PATH, apiClient, useMeQuery } from '@/lib/api-vue-query';
+import {
+  ASSIGNABLE_USERS_PATH,
+  LIST_PROJECTS_PATH,
+  apiClient,
+  useMeQuery,
+} from '@/lib/api-vue-query';
 import { userProfileHref } from '@/lib/task-display';
 import { MEMBER_AVATAR_COLORS } from '@/lib/user-avatar';
 import type { components } from '@/generated/api';
@@ -37,7 +45,7 @@ const INVITATION_RESEND_PATH =
 const OWNER_DESCRIPTION = 'テナントの設定と削除を含む、すべての操作ができる';
 
 const ROLES: { value: TenantRole; label: string; description: string }[] = [
-  { value: 'Admin', label: 'Admin', description: 'メンバーの追加・変更・削除ができる' },
+  { value: 'Admin', label: 'Admin', description: 'Member と Viewer の追加・変更・削除ができる' },
   { value: 'Member', label: 'Member', description: 'タスクの作成と編集ができる' },
   {
     value: 'Viewer',
@@ -82,11 +90,25 @@ const canManageMembers = computed(() => {
   );
 });
 
+/** `Admin` を付ける・外すのはオーナーだけ（backend の `TenantRole::can_manage_role` と同じ規則）。 */
+const canManageAdmins = computed(() => {
+  const userId = currentUser.value?.id;
+  if (!userId) return false;
+  return members.value.some((member) => member.user_id === userId && member.role === 'Owner');
+});
+
+/** 自分が他人に付けられるロール。 */
+const assignableRoles = computed(() =>
+  canManageAdmins.value ? ROLES : ROLES.filter((role) => role.value !== 'Admin'),
+);
+
 async function invalidateMembers() {
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ['get', MEMBERS_PATH] }),
     // 継承するプロジェクトの担当者の候補はテナントのメンバーから作る
     queryClient.invalidateQueries({ queryKey: ['get', ASSIGNABLE_USERS_PATH] }),
+    // 自分のロールを変えると、載っていない閉じたプロジェクトに入れるかが変わる
+    queryClient.invalidateQueries({ queryKey: ['get', LIST_PROJECTS_PATH] }),
   ]);
 }
 
@@ -125,6 +147,19 @@ function isSelf(member: TenantMemberResponse) {
   return member.user_id === currentUser.value?.id;
 }
 
+/** 他人の `Admin` の行。オーナーでなければロールを変えられず、外せもしない。 */
+function isLockedAdmin(member: TenantMemberResponse) {
+  return member.role === 'Admin' && !canManageAdmins.value && !isSelf(member);
+}
+
+/** 行に出すロール。`Admin` の行には、今の値を表示するために `Admin` を残す。 */
+function roleOptions(member: TenantMemberResponse) {
+  return rolesForAccount(
+    member.role === 'Admin' ? ROLES : assignableRoles.value,
+    member.user.account_kind,
+  );
+}
+
 function roleDescription(role: TenantRole) {
   if (role === 'Owner') return OWNER_DESCRIPTION;
   return ROLES.find((entry) => entry.value === role)?.description ?? '';
@@ -142,6 +177,26 @@ function avatarColor(member: TenantMemberResponse) {
  */
 const busy = ref(false);
 
+// --- Admin を付ける操作の前の本人確認 ---
+
+const membersPath = `/${props.tenant.display_id}/settings/members`;
+const reauthNotice = ref<string | null>(null);
+const { withReauth } = useTenantReauth(
+  { kind: 'grant-tenant-admin', tenantId: props.tenant.id },
+  membersPath,
+  () => {
+    reauthNotice.value = '本人確認ができました。もう一度操作してください。';
+  },
+);
+
+/** `Admin` を付けるときだけ、直近の本人確認を通してから送る。取り消したら送らずに false */
+async function sendWithRole(role: TenantRole, send: () => Promise<unknown>): Promise<boolean> {
+  reauthNotice.value = null;
+  if (role === 'Admin') return withReauth(send);
+  await send();
+  return true;
+}
+
 // --- 招待 ---
 
 /** 送る前の粗い形の確認。最終的な判定は API（validator の email）に任せる。 */
@@ -157,6 +212,7 @@ const inviteEmailValid = computed(() => EMAIL_PATTERN.test(inviteEmail.value.tri
 
 /** 送信と再送で共通の失敗理由。 */
 function sendFailure(e: unknown, fallback: string) {
+  if (e instanceof ReauthStatusError) return REAUTH_STATUS_FAILURE;
   switch (errorStatus(e)) {
     case 400:
       return 'メールアドレスの形が正しくありません。';
@@ -172,14 +228,18 @@ function sendFailure(e: unknown, fallback: string) {
 async function onInvite() {
   if (!canManageMembers.value || inviting.value || !inviteEmailValid.value) return;
   const email = inviteEmail.value.trim();
+  const role = inviteRole.value;
   inviteError.value = null;
   inviteNotice.value = null;
   inviting.value = true;
   try {
-    await createInvitationMutation.mutateAsync({
-      params: { path: { tenant_id: props.tenant.id } },
-      body: { email, role: inviteRole.value },
-    });
+    const sent = await sendWithRole(role, () =>
+      createInvitationMutation.mutateAsync({
+        params: { path: { tenant_id: props.tenant.id } },
+        body: { email, role },
+      }),
+    );
+    if (!sent) return;
     inviteEmail.value = '';
     inviteNotice.value = `${email} に招待を送りました。`;
     await invalidateInvitations();
@@ -203,15 +263,23 @@ function formatDate(value: string) {
   return new Date(value).toLocaleDateString('ja-JP');
 }
 
+/** `Admin` の招待を送り直せるのはオーナーだけ（取り消しは Admin もできる）。 */
+function canResend(invitation: TenantInvitationResponse) {
+  return canManageMembers.value && (invitation.role !== 'Admin' || canManageAdmins.value);
+}
+
 async function onResendInvitation(invitation: TenantInvitationResponse) {
-  if (!canManageMembers.value || busy.value) return;
+  if (!canResend(invitation) || busy.value) return;
   invitationError.value = null;
   invitationNotice.value = null;
   busy.value = true;
   try {
-    await resendInvitationMutation.mutateAsync({
-      params: { path: { tenant_id: props.tenant.id, invitation_id: invitation.id } },
-    });
+    const sent = await sendWithRole(invitation.role, () =>
+      resendInvitationMutation.mutateAsync({
+        params: { path: { tenant_id: props.tenant.id, invitation_id: invitation.id } },
+      }),
+    );
+    if (!sent) return;
     invitationNotice.value = `${invitation.email} に招待を送り直しました。`;
     await invalidateInvitations();
   } catch (e) {
@@ -252,11 +320,11 @@ function isSelfDemotion(member: TenantMemberResponse, role: TenantRole) {
 const demoteDescription = computed(() => {
   const target = demoteTarget.value;
   if (!target) return '';
-  return `自分のロールを Admin から ${target.role} に変えます。メンバーの招待・ロール変更・所属の編集・除外、BOT の管理、共有プロジェクトの作成・設定変更・削除とメンバー・Webhook の管理ができなくなり、自分で Admin に戻すこともできません（プロジェクトの Admin に個別に指定されているプロジェクトでは、メンバーと Webhook の管理だけは続けられます）。Admin に戻すにはテナントオーナーか他の Admin に頼む必要があります。自分が送った保留中の招待は、自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります。`;
+  return `自分のロールを Admin から ${target.role} に変えます。メンバーの招待・ロール変更・所属の編集・除外、BOT の管理、共有プロジェクトの作成・設定変更・削除とメンバー・Webhook の管理、テナントの設定の変更、2FA 強制の切り替えと PAT の一括失効、他人のコメントや添付などの整理ができなくなります。テナントのメンバーを継承しないプロジェクトのうち、自分がメンバーに載っていないものには入れなくなります。自分で Admin に戻すこともできません（プロジェクトの Admin に個別に指定されているプロジェクトでは、メンバーと Webhook の管理だけは続けられます）。Admin に戻せるのはテナントオーナーだけです。自分が送った保留中の招待は、自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります。`;
 });
 
 function onRoleChange(member: TenantMemberResponse, role: TenantRole) {
-  if (!canManageMembers.value || isOwner(member) || busy.value) return;
+  if (!canManageMembers.value || isOwner(member) || isLockedAdmin(member) || busy.value) return;
   if (role === member.role) return;
   if (isSelfDemotion(member, role)) {
     roleError.value = null;
@@ -271,14 +339,18 @@ async function changeRole(member: TenantMemberResponse, role: TenantRole): Promi
   roleError.value = null;
   busy.value = true;
   try {
-    await updateMutation.mutateAsync({
-      params: { path: { tenant_id: props.tenant.id, user_id: member.user_id } },
-      body: { role },
-    });
+    const sent = await sendWithRole(role, () =>
+      updateMutation.mutateAsync({
+        params: { path: { tenant_id: props.tenant.id, user_id: member.user_id } },
+        body: { role },
+      }),
+    );
+    if (!sent) return false;
     await invalidateMembers();
     return true;
-  } catch {
-    roleError.value = 'ロールを変更できませんでした。';
+  } catch (e) {
+    roleError.value =
+      e instanceof ReauthStatusError ? REAUTH_STATUS_FAILURE : 'ロールを変更できませんでした。';
     // 表示は membersQuery のデータに束縛しているので、再取得で元のロールへ戻る
     await invalidateMembers();
     return false;
@@ -373,7 +445,7 @@ const removeError = ref<string | null>(null);
  * 退出の導線（一覧とストアを取り直して別テナントへ移す）ができるまでは塞ぐ。
  */
 function canRemove(member: TenantMemberResponse) {
-  return canManageMembers.value && !isOwner(member) && !isSelf(member);
+  return canManageMembers.value && !isOwner(member) && !isLockedAdmin(member) && !isSelf(member);
 }
 
 const removeTarget = ref<TenantMemberResponse | null>(null);
@@ -421,6 +493,7 @@ async function confirmRemove() {
       <div class="mb-6">
         <h1 class="m-0 text-2xl font-bold tracking-tight">メンバー</h1>
       </div>
+      <p v-if="reauthNotice" role="status" class="mb-4 text-sm">{{ reauthNotice }}</p>
 
       <!-- 招待 -->
       <TenantBotsSection v-if="canManageMembers" :key="tenant.id" :tenant-id="tenant.id" />
@@ -446,7 +519,7 @@ async function confirmRemove() {
             class="w-[130px]"
             :searchable="false"
             :disabled="inviting"
-            :items="ROLES"
+            :items="assignableRoles"
             :selected-values="[inviteRole]"
             :on-selection-change="(values: string[]) => (inviteRole = values[0] as TenantRole)"
           />
@@ -507,6 +580,7 @@ async function confirmRemove() {
               </span>
             </span>
             <Button
+              v-if="canResend(invitation)"
               variant="ghost"
               :disabled="busy"
               class="shrink-0"
@@ -619,13 +693,20 @@ async function confirmRemove() {
                 オーナー
               </span>
 
+              <span
+                v-else-if="isLockedAdmin(member)"
+                class="shrink-0 px-2.5 text-[13px] text-muted-foreground"
+              >
+                Admin
+              </span>
+
               <template v-else>
                 <Picker
                   :label="`${member.user.username}のロール`"
                   class="w-[110px] shrink-0"
                   :searchable="false"
                   :disabled="!canManageMembers || busy"
-                  :items="rolesForAccount(ROLES, member.user.account_kind)"
+                  :items="roleOptions(member)"
                   :selected-values="[member.role]"
                   :on-selection-change="
                     (values: string[]) => onRoleChange(member, values[0] as TenantRole)
@@ -738,5 +819,6 @@ async function confirmRemove() {
         </Dialog>
       </div>
     </div>
+    <ReauthDialog :return-path="membersPath" />
   </div>
 </template>

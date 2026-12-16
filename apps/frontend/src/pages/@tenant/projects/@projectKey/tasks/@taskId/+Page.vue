@@ -60,7 +60,7 @@ function closeDeleteDialog() {
 const {
   tenantId,
   projectId,
-  isTenantOwner,
+  isTenantAdmin,
   displayTask,
   statuses,
   projectLabels,
@@ -434,7 +434,7 @@ const similarQuery = useSimilarTasks({
         :project-id="projectId"
         :task-id="taskId"
         :current-user-id="currentUserId"
-        :is-tenant-owner="isTenantOwner"
+        :is-tenant-admin="isTenantAdmin"
         :members="members"
       />
     </template>
@@ -495,7 +495,7 @@ const similarQuery = useSimilarTasks({
         :list-error="commentsError"
         :on-retry="refetchComments"
         :current-user-id="currentUserId"
-        :is-tenant-owner="isTenantOwner"
+        :is-tenant-admin="isTenantAdmin"
         :profile-href="profileHref"
         :mention-tenant="tenantDisplayId"
         :submit-pending="submitPending"

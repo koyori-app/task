@@ -5,9 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { computed, defineComponent, h, type MaybeRefOrGetter } from 'vue';
 
 import { useTenantStore, type Tenant } from '@/stores/tenant';
+import { useReauthGate } from '@/composables/useReauthGate';
+import { REAUTH_RESUME_NOTICE } from '@/lib/one-time-notice';
 import DeleteTenantDialog from '../DeleteTenantDialog.vue';
 
-const { deleteTenant, fetchTenants, navigate, pageContext } = vi.hoisted(() => ({
+const { deleteTenant, fetchTenants, getReauthStatus, navigate, pageContext } = vi.hoisted(() => ({
+  getReauthStatus: vi.fn(),
   deleteTenant: vi.fn(),
   fetchTenants: vi.fn(),
   navigate: vi.fn(),
@@ -24,6 +27,7 @@ vi.mock('@/lib/api-vue-query', () => {
     apiClient: {
       useMutation: () => ({ mutateAsync: deleteTenant, isPending: { value: false } }),
     },
+    fetchClient: { GET: getReauthStatus },
     tenantsQueryOptions,
     useTenantsQuery: (options?: { enabled?: MaybeRefOrGetter<boolean> }) =>
       useQuery({ ...tenantsQueryOptions(), enabled: options?.enabled ?? true }),
@@ -71,6 +75,16 @@ const Page = defineComponent({
   },
 });
 
+const reauthStatus = (fresh: boolean) => ({
+  data: {
+    fresh,
+    expires_at: null,
+    remaining_secs: fresh ? 300 : null,
+    window_secs: 300,
+    methods: { password: true, passkey: false, oauth: [] },
+  },
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
@@ -89,7 +103,7 @@ function mountPage(tenants: Tenant[]) {
   wrapper = mount(Page, {
     global: {
       plugins: [getActivePinia()!, [VueQueryPlugin, { queryClient }]],
-      stubs: { Dialog, Button, Field, Input },
+      stubs: { Dialog, Button, Field, Input, ReauthDialog: true },
     },
   });
   // store は一覧を QueryClient から読むので、アプリに入れた後に作る
@@ -116,6 +130,7 @@ describe('DeleteTenantDialog', () => {
     queryClient = new QueryClient();
     pageContext.routeParams = { tenant: 'alpha' };
     deleteTenant.mockResolvedValue(undefined);
+    getReauthStatus.mockResolvedValue(reauthStatus(true));
     navigate.mockResolvedValue(undefined);
     fetchTenants.mockResolvedValue([beta, gamma]);
   });
@@ -191,6 +206,53 @@ describe('DeleteTenantDialog', () => {
     expect(store.tenants.map((item) => item.id)).toEqual(cachedIds());
     expect(navigate).not.toHaveBeenCalled();
     expect(cachedIds()).not.toContain(alpha.id);
+  });
+
+  it('asks for a reauth first, and sends nothing when it is cancelled', async () => {
+    getReauthStatus.mockResolvedValue(reauthStatus(false));
+    mountPage([alpha, beta]);
+    await submit();
+
+    const gate = useReauthGate();
+    expect(gate.state.resume).toEqual({ kind: 'delete-tenant', tenantId: alpha.id });
+    expect(deleteTenant).not.toHaveBeenCalled();
+    gate.finish(false);
+    await flushPromises();
+
+    // 入力を残したまま、閉じず、エラーも出さない
+    expect(deleteTenant).not.toHaveBeenCalled();
+    expect(wrapper.getComponent(DeleteTenantDialog).emitted('update:open')).toBeUndefined();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect((wrapper.get('input').element as HTMLInputElement).value).toBe('alpha');
+
+    await deleteButton().trigger('click');
+    await flushPromises();
+    gate.finish(true);
+    await flushPromises();
+    expect(deleteTenant).toHaveBeenCalledOnce();
+  });
+
+  it('sends nothing when the reauth status is unavailable', async () => {
+    getReauthStatus.mockRejectedValue(new TypeError('Failed to fetch'));
+    mountPage([alpha, beta]);
+    await submit();
+
+    expect(deleteTenant).not.toHaveBeenCalled();
+    expect(wrapper.get('[role="alert"]').text()).toBe(
+      '本人確認の状態を確かめられませんでした。時間をおいて再度お試しください。',
+    );
+  });
+
+  it('reopens without deleting after a reauth through an external provider', async () => {
+    window.sessionStorage.setItem(
+      REAUTH_RESUME_NOTICE,
+      JSON.stringify({ kind: 'delete-tenant', tenantId: alpha.id, via: 'github' }),
+    );
+    mountPage([alpha, beta]);
+    await flushPromises();
+
+    expect(wrapper.getComponent(DeleteTenantDialog).emitted('update:open')).toEqual([[true]]);
+    expect(deleteTenant).not.toHaveBeenCalled();
   });
 
   it('does not send a request until the confirmation matches', async () => {

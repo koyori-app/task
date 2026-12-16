@@ -9,9 +9,8 @@ use sea_orm::{
     EntityTrait, PaginatorTrait, QueryFilter, TransactionTrait,
 };
 
-use crate::access::{listable_projects, visible_project_ids};
+use crate::access::{listable_projects, visible_among_projects};
 use crate::db::is_postgres_unique_violation;
-use crate::drive::is_tenant_owner;
 use crate::error::AppError;
 use crate::forge::integration::{ForgejoIntegration, GitlabIntegration};
 use crate::project_icon;
@@ -200,17 +199,11 @@ pub async fn list_projects<C: ConnectionTrait>(
             .await?;
         return build_project_responses(db, list).await;
     }
-    if is_tenant_owner(db, tenant_id, user_id).await? {
-        let list = listable_projects(tenant_id).all(db).await?;
-        return build_project_responses(db, list).await;
-    }
 
-    // テナントメンバーには、メンバーを 1 人も指定していないプロジェクトと
-    // 自分が指定されたプロジェクトを返す（#568）
+    // テナントメンバーには、今入れるプロジェクトを返す（`access::tenant_member_can_enter`）
     let candidates = listable_projects(tenant_id).all(db).await?;
 
-    let visible_ids =
-        visible_project_ids(db, candidates.iter().map(|p| p.id).collect(), user_id).await?;
+    let visible_ids = visible_among_projects(db, tenant_id, &candidates, user_id).await?;
     let visible: Vec<_> = candidates
         .into_iter()
         .filter(|p| visible_ids.contains(&p.id))
@@ -239,7 +232,7 @@ pub async fn update_project(
         // 入れる人を変える操作なので、メンバーの追加や削除と同じロックの中で、同じ人に許す
         lock_membership_changes(&txn, tenant_id).await?;
         require_project_admin(&txn, tenant_id, id, user_id).await?;
-        // メンバーが一人も載っていないのに継承を切ると、オーナーのほかは誰も入れなくなる
+        // メンバーが一人も載っていないのに継承を切ると、オーナーと Admin のほかは誰も入れなくなる
         if !inherit
             && project_members::Entity::find()
                 .filter(project_members::Column::ProjectId.eq(id))

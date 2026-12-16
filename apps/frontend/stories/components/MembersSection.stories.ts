@@ -225,7 +225,9 @@ export const NotInheriting: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      canvas.findByText('ここに載っている人だけが、このプロジェクトに入れます。'),
+      canvas.findByText(
+        'ここに載っている人だけが、このプロジェクトに入れます。テナントのオーナーと Admin には、載っていなくても引き続き見えます。',
+      ),
     ).resolves.toBeInTheDocument();
     await expect(
       canvas.getByRole('switch', { name: 'テナントのメンバーを継承する' }),

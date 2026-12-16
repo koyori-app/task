@@ -3,6 +3,8 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
+use axum_session::Session;
+use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 
@@ -11,7 +13,7 @@ use crate::auth_helpers::require_tenant_admin;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
-use entity::scopes::Scope;
+use entity::{scopes::Scope, tenant_members::TenantRole};
 use payload::tenant_members::*;
 use payload::tenants::TenantMembershipKind;
 use payload::users::UserProfileResponse;
@@ -90,6 +92,7 @@ pub async fn get_user_profile(
     path = "/",
     tag = "Tenant Members",
     summary = "テナントメンバーを追加",
+    description = "Admin として追加できるのはオーナーだけ（違えば 403）。Admin を付けるときは、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
     params(("tenant_id" = Uuid, Path, description = "テナントID")),
     request_body = AddTenantMemberRequest,
     responses(
@@ -99,11 +102,15 @@ pub async fn get_user_profile(
     )
 )]
 pub async fn add_member(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
     Path(tenant_id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<AddTenantMemberRequest>>,
 ) -> Result<(StatusCode, Json<TenantMemberResponse>), AppError> {
+    if payload.role == TenantRole::Admin {
+        auth.require_recent_session(&state, &session)?;
+    }
     auth.require_scope(Scope::WriteTenant)?;
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
     require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
@@ -111,6 +118,7 @@ pub async fn add_member(
     let (member, user) = service::tenant_members::add_member(
         &state.db,
         tenant_id.into(),
+        auth.user_id,
         payload.user_id,
         payload.role,
     )
@@ -128,7 +136,7 @@ pub async fn add_member(
     path = "/{user_id}",
     tag = "Tenant Members",
     summary = "テナントメンバーの権限・所属を変更",
-    description = "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。",
+    description = "どの欄も省略すれば変更しない。部署・役職・チームは前後の空白を除き、空なら未設定に戻す。オーナーの行は本人だけが所属を変えられる（他の人の PUT は 403）。ロールは変えられない（Owner を出入りさせる role は 400）。Admin への昇格と、他の Admin の降格はオーナーだけができる（違えば 403）。自分の Admin は自分で降ろせる。role に Admin を送るときは、今と同じロールでもセッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("user_id" = Uuid, Path, description = "ユーザーID"),
@@ -140,11 +148,17 @@ pub async fn add_member(
     )
 )]
 pub async fn update_member(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, user_id)): Path<(Uuid, Uuid)>,
     Valid(Json(payload)): Valid<Json<UpdateTenantMemberRequest>>,
 ) -> Result<Json<TenantMemberResponse>, AppError> {
+    // 対象の今のロールは見ない。既に Admin だからと免じると、直後の降格と競合したときに
+    // 本人確認なしで Admin が付く
+    if payload.role == Some(TenantRole::Admin) {
+        auth.require_recent_session(&state, &session)?;
+    }
     auth.require_scope(Scope::WriteTenant)?;
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
     require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
@@ -166,6 +180,7 @@ pub async fn update_member(
     path = "/{user_id}",
     tag = "Tenant Members",
     summary = "テナントメンバーを削除",
+    description = "他の Admin を外せるのはオーナーだけ（違えば 403）。Admin が自分を外すことはできる。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("user_id" = Uuid, Path, description = "ユーザーID"),
@@ -184,7 +199,8 @@ pub async fn remove_member(
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
     require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
 
-    service::tenant_members::remove_member(&state.db, tenant_id.into(), user_id).await?;
+    service::tenant_members::remove_member(&state.db, tenant_id.into(), auth.user_id, user_id)
+        .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

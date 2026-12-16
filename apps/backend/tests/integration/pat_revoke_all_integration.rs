@@ -1,34 +1,34 @@
-use crate::common::TestApp;
+use crate::common::{TestApp, insert_passkey};
 use axum::http::StatusCode;
 use entity::scopes::Scope;
-use entity::tenant_members;
+use entity::tenant_members::{self, TenantRole};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
+    IntoActiveModel, QueryFilter,
 };
 use uuid::Uuid;
 
-/// revoke-all（DELETE /v1/personal_tokens/revoke-all）の認可の釘。
-///
-/// テナント配下の**他人の鍵まで**失効させる、この系で最も影響の広い口である。
-/// 発行（POST /v1/personal_tokens）は主と Admin に開いたが、revoke-all は
-/// 主に限ったまま——発行側で新たに通るようになった役（Admin）が、
-/// ここでは通らぬことを対で固定する。
-///
-///   主:    204（テナント配下の鍵が実際に失効する）
-///   Admin: 403（鍵は生きたまま——権限は広がっていない）
-async fn insert_admin_member(db: &DatabaseConnection, tenant_id: Uuid, user_id: Uuid) {
+// revoke-all（DELETE /v1/personal_tokens/revoke-all）の認可。
+//
+// テナント配下の他人の鍵まで失効させる。通すのはオーナーとテナント Admin のセッションだけで、
+// 2FA を強制するテナントでは、オーナーも 2FA を満たす必要がある（TASK-735）。
+// 直近の本人確認は tenant_reauth_integration.rs が見る。
+
+const PATH: &str = "/v1/personal_tokens/revoke-all";
+
+async fn insert_member(db: &DatabaseConnection, tenant_id: Uuid, user_id: Uuid, role: TenantRole) {
     tenant_members::ActiveModel {
         id: Set(Uuid::new_v4()),
         tenant_id: Set(tenant_id),
         user_id: Set(user_id),
-        role: Set(tenant_members::TenantRole::Admin),
+        role: Set(role),
         department: Set(None),
         position: Set(None),
         team: Set(None),
     }
     .insert(db)
     .await
-    .expect("insert admin member");
+    .expect("insert member");
 }
 
 async fn live_token_count(db: &DatabaseConnection, tenant_id: Uuid) -> u64 {
@@ -45,57 +45,105 @@ async fn live_token_count(db: &DatabaseConnection, tenant_id: Uuid) -> u64 {
 }
 
 #[tokio::test]
-async fn revoke_all_allows_owner_and_rejects_admin() {
+async fn revoke_all_allows_owner_and_admin_and_rejects_member() {
     let mut app = TestApp::new().await;
 
     let owner = app.insert_user(false, false).await;
     let admin = app.insert_user(false, false).await;
-    let tp = app.insert_tenant_project(owner.id).await;
-    let tenant_id = tp.tenant_id;
-    insert_admin_member(&app.state.db, tenant_id, admin.id).await;
-
-    // 失効の対象になる鍵を二人分置く（revoke-all は他人の鍵にも及ぶ口である）
-    app.insert_pat(owner.id, tenant_id, vec![Scope::ReadTask], None)
-        .await;
-    app.insert_pat(admin.id, tenant_id, vec![Scope::ReadTask], None)
-        .await;
-    assert_eq!(live_token_count(&app.state.db, tenant_id).await, 2);
-
+    let member = app.insert_user(false, false).await;
+    let tenant_id = app.insert_tenant_project(owner.id).await.tenant_id;
+    let db = app.state.db.clone();
+    insert_member(&db, tenant_id, admin.id, TenantRole::Admin).await;
+    insert_member(&db, tenant_id, member.id, TenantRole::Member).await;
     let body = serde_json::json!({ "confirm_tenant_id": tenant_id });
 
-    // Admin は 403——発行はできるが、失効の全面口は開かぬ。鍵は生きたまま
-    app.reset_session_client();
-    app.login_session(&admin.email, &admin.password).await;
-    let res = app
-        .delete_json_with_session("/v1/personal_tokens/revoke-all", body.clone())
-        .await;
-    assert_eq!(
-        res.status(),
-        StatusCode::FORBIDDEN,
-        "Admin には revoke-all を許さぬ（発行側と対）"
-    );
-    assert_eq!(
-        live_token_count(&app.state.db, tenant_id).await,
-        2,
-        "403 の要求で鍵が消えてはならぬ"
-    );
+    // 強制していないテナントでは、2FA の無いオーナーと Admin が通る
+    for (user, expected) in [
+        (&member, StatusCode::FORBIDDEN),
+        (&admin, StatusCode::NO_CONTENT),
+        (&owner, StatusCode::NO_CONTENT),
+    ] {
+        // 失効の対象になる鍵を 2 人分置く（他人の鍵にも及ぶ）
+        for holder in [&owner, &admin] {
+            app.insert_pat(holder.id, tenant_id, vec![Scope::ReadTask], None)
+                .await;
+        }
+        let before = live_token_count(&db, tenant_id).await;
+        app.reset_session_client();
+        app.login_session(&user.email, &user.password).await;
+        let res = app.delete_json_with_session(PATH, body.clone()).await;
+        assert_eq!(res.status(), expected);
+        let left = if expected == StatusCode::NO_CONTENT {
+            0
+        } else {
+            before
+        };
+        assert_eq!(live_token_count(&db, tenant_id).await, left, "{expected}");
+    }
 
-    // 主は 204。テナント配下の鍵（他人の分も含む）が失効する
-    app.reset_session_client();
-    app.login_session(&owner.email, &owner.password).await;
-    let res = app
-        .delete_json_with_session("/v1/personal_tokens/revoke-all", body)
+    // セッション専用。オーナーの PAT でも通らない
+    let pat = app
+        .insert_pat(owner.id, tenant_id, vec![Scope::Api], None)
         .await;
-    assert_eq!(
-        res.status(),
-        StatusCode::NO_CONTENT,
-        "主は revoke-all できる"
-    );
-    assert_eq!(
-        live_token_count(&app.state.db, tenant_id).await,
-        0,
-        "主の 204 でテナント配下の鍵が全て失効する"
-    );
+    let res = app
+        .client()
+        .delete(format!("{}{PATH}", app.base_url()))
+        .bearer_auth(&pat)
+        .json(&body)
+        .send()
+        .await
+        .expect("delete with bearer");
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(live_token_count(&db, tenant_id).await, 1);
+
+    for user in [&owner, &admin, &member] {
+        app.cleanup_user(user.id).await;
+    }
+}
+
+/// 強制下のテナントでは、2FA を満たさないオーナーと Admin のどちらも失効できない。
+#[tokio::test]
+async fn revoke_all_requires_2fa_under_enforcement() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let admin = app.insert_user(false, false).await;
+    let tenant_id = app.insert_tenant_project(owner.id).await.tenant_id;
+    let db = app.state.db.clone();
+    insert_member(&db, tenant_id, admin.id, TenantRole::Admin).await;
+    // 強制を掛けた後のログインは半認証で止まるので、先に本認証のセッションを得ておく
+    let mut sessions = Vec::new();
+    for user in [&owner, &admin] {
+        app.reset_session_client();
+        app.login_session_no_content(&user.email, &user.password)
+            .await;
+        sessions.push((user.id, app.session_client()));
+    }
+    let mut tenant = entity::tenants::Entity::find_by_id(tenant_id)
+        .one(&db)
+        .await
+        .expect("find tenant")
+        .expect("tenant exists")
+        .into_active_model();
+    tenant.require_2fa = Set(true);
+    tenant.update(&db).await.expect("enable require_2fa");
+    let body = serde_json::json!({ "confirm_tenant_id": tenant_id });
+
+    for (user_id, session) in sessions {
+        app.insert_pat(owner.id, tenant_id, vec![Scope::ReadTask], None)
+            .await;
+        app.use_session_client(session);
+        let res = app.delete_json_with_session(PATH, body.clone()).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let error: serde_json::Value = res.json().await.expect("error json");
+        assert_eq!(error["message"], "2fa-setup-required");
+        assert_eq!(live_token_count(&db, tenant_id).await, 1);
+
+        // 対照: パスキーを足せば、同じセッションで通る
+        insert_passkey(&db, user_id).await;
+        let res = app.delete_json_with_session(PATH, body.clone()).await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(live_token_count(&db, tenant_id).await, 0);
+    }
 
     app.cleanup_user(owner.id).await;
     app.cleanup_user(admin.id).await;

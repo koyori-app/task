@@ -126,11 +126,14 @@ mod task_similar_integration;
 mod task_subtask_schedule_integration;
 mod task_types_integration;
 mod task_update_concurrency_integration;
+mod tenant_admin_cleanup_integration;
+mod tenant_admin_role_integration;
 mod tenant_bots_integration;
 mod tenant_invitations_integration;
 mod tenant_member_role_integration;
 mod tenant_members_integration;
 mod tenant_owner_role_integration;
+mod tenant_reauth_integration;
 mod tenant_require_2fa_integration;
 mod tenant_token_unbind_concurrency_integration;
 mod tenants_integration;
@@ -165,6 +168,8 @@ fn every_integration_file_is_declared() {
 }
 
 mod task_query_integration;
+
+mod tenant_admin_closed_projects_integration;
 
 mod forge_review_status_integration;
 

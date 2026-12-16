@@ -79,7 +79,7 @@ function closeDeleteDialog() {
 const {
   tenantId,
   projectId,
-  isTenantOwner,
+  isTenantAdmin,
   displayTask,
   statuses,
   projectLabels,
@@ -455,7 +455,7 @@ function onDeleteDialogCancel(event: Event) {
             :project-id="projectId"
             :task-id="taskId"
             :current-user-id="currentUserId"
-            :is-tenant-owner="isTenantOwner"
+            :is-tenant-admin="isTenantAdmin"
             :members="members"
           />
         </template>
@@ -485,7 +485,7 @@ function onDeleteDialogCancel(event: Event) {
             :list-error="commentsError"
             :on-retry="refetchComments"
             :current-user-id="currentUserId"
-            :is-tenant-owner="isTenantOwner"
+            :is-tenant-admin="isTenantAdmin"
             :profile-href="profileHref"
             :mention-tenant="tenantDisplayId"
             :submit-pending="submitPending"

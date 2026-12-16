@@ -10,8 +10,8 @@ use crate::common::{
 };
 use axum::http::StatusCode;
 use chrono::{Duration, Utc};
-use entity::scopes::Scope;
-use sea_orm::prelude::Uuid;
+use entity::{projects, scopes::Scope, tenants};
+use sea_orm::{EntityTrait, prelude::Uuid};
 use serde_json::json;
 
 struct Fixture {
@@ -326,45 +326,96 @@ async fn personal_project_does_not_take_inheritance() {
     );
 }
 
-/// 入れるかを読む所が、同じ決まりを通る。
+/// 入れるかを読む所が、SQL に移したものも含めて、同じ決まりを通る。
 #[tokio::test]
 async fn every_access_reader_follows_the_same_rule() {
     let f = fixture().await;
     let db = &f.app.state.db;
-    for inherit in [true, false] {
-        f.set_inherit_as_owner(inherit).await;
-        let assignable: BTreeSet<Uuid> =
-            service::access::assignable_user_ids(db, f.tenant_id, f.project)
-                .await
-                .unwrap()
-                .into_iter()
-                .collect();
-        let recipients = service::access::project_accessible_user_ids(db, f.project)
+    let owner = service::access::tenant_owner_id(db, f.tenant_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let admin = f.app.insert_user_default().await.id;
+    ensure_tenant_member_for_project(db, f.project, admin).await;
+    execute_sql(
+        db,
+        "UPDATE tenant_members SET role = 'Admin' WHERE tenant_id = $1 AND user_id = $2",
+        vec![f.tenant_id.into(), admin.into()],
+    )
+    .await;
+    // member の個人プロジェクト（継承の列は真）
+    let res = f
+        .app
+        .get_with_bearer(
+            &format!("/v1/tenants/{}/users/me/personal-project", f.tenant_id),
+            &f.member_token,
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let inbox = Uuid::parse_str(json_body(res).await["id"].as_str().unwrap()).unwrap();
+    let tenant = tenants::Entity::find_by_id(f.tenant_id)
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+
+    for (case, project_id, enters) in [
+        ("継承あり", f.project, [true, true, true, true, true]),
+        ("継承なし", f.project, [true, true, true, false, false]),
+        ("member の Inbox", inbox, [true, false, false, true, false]),
+    ] {
+        if project_id == f.project {
+            f.set_inherit_as_owner(case == "継承あり").await;
+        }
+        let project = projects::Entity::find_by_id(project_id)
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        let assignable = service::access::assignable_user_ids(db, f.tenant_id, project_id)
             .await
             .unwrap();
-        for (who, user_id) in [("listed", f.listed), ("member", f.member), ("bot", f.bot)] {
-            let expected = inherit || user_id == f.listed;
-            let one = service::access::project_is_open_or_member(db, f.project, user_id)
-                .await
-                .unwrap();
-            let listed = service::access::visible_project_ids(db, vec![f.project], user_id)
-                .await
-                .unwrap()
-                .contains(&f.project);
-            let can_assign =
-                service::access::require_project_access(db, f.tenant_id, f.project, user_id)
-                    .await
-                    .is_ok();
+        let recipients = service::access::project_accessible_user_ids(db, project_id)
+            .await
+            .unwrap();
+        let users = [
+            ("owner", owner),
+            ("admin", admin),
+            ("listed", f.listed),
+            ("member", f.member),
+            ("bot", f.bot),
+        ];
+        for ((who, user_id), expected) in users.into_iter().zip(enters) {
             let got = [
-                one,
-                listed,
-                can_assign,
+                service::access::can_access_project(db, f.tenant_id, project_id, user_id)
+                    .await
+                    .unwrap(),
+                service::access::visible_project_ids(db, f.tenant_id, vec![project_id], user_id)
+                    .await
+                    .unwrap()
+                    .contains(&project_id),
+                service::access::require_project_access(db, f.tenant_id, project_id, user_id)
+                    .await
+                    .is_ok(),
                 assignable.contains(&user_id),
                 recipients.contains(&user_id),
+                service::notifications::is_notifiable_user(db, &project, &tenant, user_id)
+                    .await
+                    .unwrap(),
+                service::access::owned_or_member_visible_projects(db, user_id, false)
+                    .await
+                    .unwrap()
+                    .contains(&(f.tenant_id, project_id)),
+                service::access::accessible_projects_across_tenants(db, user_id)
+                    .await
+                    .unwrap()
+                    .0
+                    .iter()
+                    .any(|p| p.id == project_id),
             ];
             assert_eq!(
-                got, [expected; 5],
-                "inherit={inherit} {who}: 入る検め・一覧・担当者の検め・担当者の候補・通知の宛先"
+                got, [expected; 8],
+                "{case} {who}: 入る検め・一覧・担当者の検め・担当者の候補・通知の宛先・メールの宛先・通知一覧・横断の一覧"
             );
         }
     }
@@ -375,7 +426,7 @@ async fn last_listed_row_is_removable_only_while_inheriting() {
     let f = fixture().await;
     let path = format!("{}/{}", f.members_path(), f.listed);
 
-    // 継承しない時は、最後の 1 行を外すとオーナーのほかは誰も入れなくなるので外せない
+    // 継承しない時は、最後の 1 行を外すとオーナーと Admin のほかは誰も入れなくなるので外せない
     f.set_inherit_as_owner(false).await;
     assert_eq!(
         f.app.delete_with_session(&path).await.status(),
@@ -429,7 +480,7 @@ async fn inheritance_cannot_be_stopped_while_no_one_is_listed() {
     let empty = insert_extra_project(&f.app, f.tenant_id).await;
     let path = format!("/v1/tenants/{}/projects/{empty}", f.tenant_id);
 
-    // 載っている人が居ないのに切ると、オーナーのほかは誰も入れなくなるので断る
+    // 載っている人が居ないのに切ると、オーナーと Admin のほかは誰も入れなくなるので断る
     let res = f
         .app
         .put_json_with_session(&path, json!({"inherit_tenant_members": false}))

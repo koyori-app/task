@@ -364,11 +364,10 @@ async fn tenant_admin_pat_creates_but_cannot_delete_projects() {
     app.cleanup_user(admin.id).await;
 }
 
-/// 見える範囲は変えない: 明示 ACE で閉じたプロジェクトに入っていないテナント `Admin` は 403。
-/// `Viewer` の ACE で入れていれば、テナントロールで更新・削除できる（プロジェクト Admin ではなく
-/// テナント Admin として通ることの証明）。降格されれば触れなくなる。
+/// テナント `Admin` は、閉じたプロジェクトに載っていなくても更新・削除できる（TASK-733）。
+/// 降格されれば触れなくなる。
 #[tokio::test]
-async fn tenant_admin_manages_closed_projects_only_while_inside() {
+async fn tenant_admin_manages_closed_projects_until_demoted() {
     let mut app = TestApp::new().await;
     let owner = app.insert_user_default().await;
     let admin = app.insert_user_default().await;
@@ -390,31 +389,18 @@ async fn tenant_admin_manages_closed_projects_only_while_inside() {
     // TASK-501 より前と同じく、載せた人だけが入れる形にする
     crate::common::stop_inheriting(&app.state.db, tp.project_id).await;
 
+    // 消してよい、閉じたプロジェクトをもう 1 つ（誰も載っていない）
+    let spare = crate::common::insert_extra_project(&app, tp.tenant_id).await;
+    crate::common::stop_inheriting(&app.state.db, spare).await;
+
     login(&mut app, &admin).await;
     assert_eq!(
-        app.put_json_with_session(&project_path, serde_json::json!({"name": "x"}))
+        app.delete_with_session(&format!("/v1/tenants/{}/projects/{spare}", tp.tenant_id))
             .await
             .status(),
-        StatusCode::FORBIDDEN,
-        "閉じたプロジェクトに入っていない Admin は更新できない"
+        StatusCode::NO_CONTENT,
+        "載っていないテナント Admin が削除できる"
     );
-    assert_eq!(
-        app.delete_with_session(&project_path).await.status(),
-        StatusCode::FORBIDDEN,
-        "削除もできない"
-    );
-
-    // Viewer の ACE を置くと入れる → テナントロールで管理できる
-    login(&mut app, &owner).await;
-    let ace = app
-        .post_json_with_session(
-            &members_path,
-            serde_json::json!({ "user_id": admin.id, "role": "Viewer" }),
-        )
-        .await;
-    assert_eq!(ace.status(), StatusCode::CREATED);
-
-    login(&mut app, &admin).await;
     assert_eq!(
         app.put_json_with_session(
             &project_path,
@@ -423,7 +409,7 @@ async fn tenant_admin_manages_closed_projects_only_while_inside() {
         .await
         .status(),
         StatusCode::OK,
-        "Viewer ACE しか無いテナント Admin が更新できる"
+        "載っていないテナント Admin が更新できる"
     );
 
     // 降格すると触れない
@@ -443,6 +429,11 @@ async fn tenant_admin_manages_closed_projects_only_while_inside() {
             .status(),
         StatusCode::FORBIDDEN,
         "降格後は更新できない"
+    );
+    assert_eq!(
+        app.delete_with_session(&project_path).await.status(),
+        StatusCode::FORBIDDEN,
+        "降格後は削除できない"
     );
 
     for u in [&owner, &admin, &alice] {

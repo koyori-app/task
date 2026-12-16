@@ -24,7 +24,7 @@ const mockContext = {
 const TENANT_UUID = '11111111-1111-1111-1111-111111111111';
 
 /** 見ている人のテナントでの関わり方。他人のコメント・添付の操作を出すかが変わる */
-type Viewer = 'Owner' | 'Member';
+type Viewer = 'Owner' | 'Admin' | 'Member';
 
 const sampleTenants = (displayId: string, viewer: Viewer = 'Member') => [
   {
@@ -35,8 +35,8 @@ const sampleTenants = (displayId: string, viewer: Viewer = 'Member') => [
     icon_url: '',
     owner_id: '00000000-0000-0000-0000-000000000002',
     require_2fa: false,
-    membership: viewer,
-    member_role: viewer === 'Owner' ? null : 'Member',
+    membership: viewer === 'Owner' ? 'Owner' : 'Member',
+    member_role: viewer === 'Owner' ? null : viewer,
   },
 ];
 
@@ -2395,6 +2395,13 @@ export const CommentMenuByOthersAsOwner: Story = {
     ).resolves.toBeInTheDocument();
     await expect(page.queryByRole('menuitem', { name: 'コメントを編集' })).toBeNull();
   },
+};
+
+/** テナント Admin も、オーナーと同じく他人のコメントを削除だけできる */
+export const CommentMenuByOthersAsAdmin: Story = {
+  name: '他人のコメントの操作（Admin は削除だけ出る）',
+  beforeEach: () => createMockFetch({ comments: commentsByMeAndOthers, viewer: 'Admin' }),
+  play: CommentMenuByOthersAsOwner.play,
 };
 
 export const CommentPost: Story = {

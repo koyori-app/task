@@ -121,7 +121,8 @@ onMounted(() => {
   }
   // 本人確認のために連携の画面へ移り、戻ってきた。根拠は URL ではなく、移る前にこのタブへ置いた印
   const marker = parseReauthMarker(consumeNotice(REAUTH_RESUME_NOTICE));
-  if (marker) {
+  // テナントの操作の印は、途中でやめたタブに残ったもの。ここでは続けない
+  if (marker && (marker.resume.kind === 'link' || marker.resume.kind === 'set-password')) {
     if (oauthFailed.value) {
       // 確かめられずに戻った（照合の違い・プロバイダーの拒否）。本人確認を出し直し、知らせはそこに出す
       oauthFailed.value = false;
@@ -152,7 +153,10 @@ async function gate(resume: ReauthResume, notice?: string): Promise<boolean> {
 }
 
 /** 連携で確かめて戻った後、押し直さずに元の操作を続ける。 */
-async function resumeAfterReauth(resume: ReauthResume, notice?: string) {
+async function resumeAfterReauth(
+  resume: Extract<ReauthResume, { kind: 'link' | 'set-password' }>,
+  notice?: string,
+) {
   if (notice && !(await gate(resume, notice))) return;
   if (resume.kind === 'set-password') {
     if (!notice) flash.value = '本人確認ができました。パスワードを設定してください。';
