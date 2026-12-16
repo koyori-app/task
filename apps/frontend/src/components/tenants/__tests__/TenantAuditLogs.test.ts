@@ -40,12 +40,16 @@ const page = (logs: unknown[], next_cursor?: string) => Response.json({ logs, ne
 const failure = () => Response.json({ message: 'error' }, { status: 500 });
 
 /** `responses` を呼ばれた順に返す。 */
-async function render(responses: (Response | Promise<Response>)[], tenant: Partial<Tenant> = {}) {
+async function render(
+  responses: (Response | Promise<Response>)[],
+  tenant: Partial<Tenant> = {},
+  queryClient = new QueryClient(),
+) {
   const request = vi.fn((_req: Request) => Promise.resolve(responses.shift() ?? failure()));
   vi.stubGlobal('fetch', request);
   const wrapper = mount(TenantAuditLogs, {
     props: { tenant: { ...alpha, ...tenant } },
-    global: { plugins: [createPinia(), [VueQueryPlugin, { queryClient: new QueryClient() }]] },
+    global: { plugins: [createPinia(), [VueQueryPlugin, { queryClient }]] },
   });
   await flushPromises();
   return { wrapper, request };
@@ -116,6 +120,25 @@ describe('TenantAuditLogs', () => {
     await click(wrapper, '再試行');
 
     expect(wrapper.findAll('li')).toHaveLength(1);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+  });
+
+  it.each([
+    ['rows', [log('1')]],
+    ['an empty list', []],
+  ])('reports a failed refresh of %s from the cache, and retries it', async (_name, cached) => {
+    const queryClient = new QueryClient();
+    const first = await render([page(cached)], {}, queryClient);
+    first.wrapper.unmount();
+
+    const responses = [failure(), page([log('2'), log('1')])];
+    const { wrapper } = await render(responses, {}, queryClient);
+    expect(wrapper.get('[role="alert"]').text()).toContain('最新の記録を読み込めませんでした');
+    expect(wrapper.findAll('li')).toHaveLength(cached.length);
+    expect(wrapper.text()).not.toContain('記録はまだありません。');
+
+    await click(wrapper, '再試行');
+    expect(wrapper.findAll('li')).toHaveLength(2);
     expect(wrapper.find('[role="alert"]').exists()).toBe(false);
   });
 

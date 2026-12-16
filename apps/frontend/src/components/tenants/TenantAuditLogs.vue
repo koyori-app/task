@@ -40,8 +40,24 @@ const rows = computed(() =>
       </p>
 
       <template v-else-if="rows">
-        <p v-if="rows.length === 0" class="text-sm text-muted-foreground">記録はまだありません。</p>
-        <ul v-else class="divide-y overflow-hidden rounded-[10px] border">
+        <div v-if="query.isRefetchError.value" class="mb-4 flex flex-col items-start gap-2">
+          <p role="alert" class="m-0 text-sm text-destructive">
+            最新の記録を読み込めませんでした。
+          </p>
+          <Button
+            variant="tertiary"
+            label="再試行"
+            :disabled="query.isFetching.value"
+            @click="query.refetch()"
+          />
+        </div>
+        <p
+          v-if="rows.length === 0 && !query.isRefetchError.value"
+          class="text-sm text-muted-foreground"
+        >
+          記録はまだありません。
+        </p>
+        <ul v-else-if="rows.length > 0" class="divide-y overflow-hidden rounded-[10px] border">
           <li
             v-for="{ log, at, action, target, detail } in rows"
             :key="log.id"
