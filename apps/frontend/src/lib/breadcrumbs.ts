@@ -72,6 +72,7 @@ export function breadcrumbRoute(pathname: string, params: Record<string, string 
           [`${tenantBase}/settings`, { kind: 'tenant', name: 'テナント設定' }],
           [`${tenantBase}/settings/members`, { kind: 'tenant', name: 'メンバー' }],
           [`${tenantBase}/settings/security`, { kind: 'tenant', name: 'セキュリティ' }],
+          [`${tenantBase}/settings/audit-logs`, { kind: 'tenant', name: '監査ログ' }],
           [`${tenantBase}/projects/new`, { kind: 'tenant', name: 'プロジェクト作成' }],
           ...(user
             ? ([[`${tenantBase}/users/${user}`, { kind: 'home', name: 'プロフィール' }]] as const)

@@ -185,7 +185,7 @@ describe('AppTenantRail', () => {
       [...alphaMenu!.querySelectorAll('[role="menuitem"]:not([hidden])')].map((i) =>
         i.textContent?.trim(),
       ),
-    ).toEqual(['テナント設定', 'セキュリティ', 'メンバー', '表示 ID をコピー']);
+    ).toEqual(['テナント設定', 'セキュリティ', '監査ログ', 'メンバー', '表示 ID をコピー']);
     // メニューを開いている項目のツールチップを止める
     expect(rail.props('menuTenantId')).toBe(alpha.id);
 
