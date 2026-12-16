@@ -3,7 +3,7 @@ import type { components } from '@/generated/api';
 /** 表示に使う欄だけ。`metadata` は API の型が unknown なので、読む前に形を確かめる */
 type AuditLog = Pick<
   components['schemas']['TenantAuditLogResponse'],
-  'action' | 'resource_type' | 'resource_id' | 'metadata' | 'resource_user'
+  'action' | 'actor_id' | 'resource_type' | 'resource_id' | 'metadata' | 'resource_user'
 >;
 
 const ACTION_LABELS = new Map([
@@ -40,11 +40,19 @@ const text = (value: unknown) => (typeof value === 'string' && value ? value : n
 
 function quota(value: unknown): string | null {
   if (value === null) return '既定';
+  if (value === 0) return '無制限';
   return typeof value === 'number' ? `${value.toLocaleString('ja-JP')} bytes` : null;
 }
 
 /** 操作の表示名。知らない `action` はそのまま出す */
 export function auditActionLabel(log: AuditLog): string {
+  // 操作者も対象も本人なので、ほかの人による追加・除外と分ける
+  if (log.action === 'tenant.member.add' && metadataOf(log).invitation_id) {
+    return '招待を承諾して参加';
+  }
+  if (log.action === 'tenant.member.remove' && log.actor_id === log.resource_id) {
+    return 'テナントから離脱';
+  }
   return ACTION_LABELS.get(log.action) ?? log.action;
 }
 

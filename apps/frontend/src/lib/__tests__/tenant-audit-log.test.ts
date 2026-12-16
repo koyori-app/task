@@ -42,12 +42,24 @@ describe('監査ログの表示', () => {
       '既定 → 1,048,576 bytes',
     ],
     [
+      'tenant.drive_quota.update',
+      { before: 1048576, after: 0 },
+      'Drive の容量を変更',
+      '1,048,576 bytes → 無制限',
+    ],
+    [
       'tenant.pat.revoke_all',
       { revoked_count: 3, unbound_count: 1 },
       'API トークンを一括失効',
       '失効 3 件、このテナントでの利用を解除 1 件',
     ],
     ['tenant.member.add', { before: null, after: 'Member' }, 'メンバーを追加', 'Member'],
+    [
+      'tenant.member.add',
+      { before: null, after: 'Admin', invitation_id: 'i', invited_by: 'u-9' },
+      '招待を承諾して参加',
+      'Admin',
+    ],
     [
       'tenant.member.role.change',
       { before: 'Member', after: 'Admin' },
@@ -72,6 +84,12 @@ describe('監査ログの表示', () => {
   ])('%s %j', (action, metadata, label, detail) => {
     expect(auditActionLabel(log(action, metadata))).toBe(label);
     expect(auditDetail(log(action, metadata))).toBe(detail);
+  });
+
+  it('自分で抜けた行は、除外と分けて出す', () => {
+    const metadata = { before: 'Member', after: null };
+    const own = { actor_id: 'target-id' };
+    expect(auditActionLabel(log('tenant.member.remove', metadata, own))).toBe('テナントから離脱');
   });
 
   it.each([

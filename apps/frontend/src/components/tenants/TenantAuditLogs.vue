@@ -13,6 +13,17 @@ const props = defineProps<{ tenant: Tenant }>();
 const canView = computed(() => isTenantAdmin(props.tenant));
 const query = useTenantAuditLogsQuery(props.tenant.id, { enabled: canView });
 
+/** 待っても直らない拒否。読めた分が残っていても出さない */
+const denied = computed(() => {
+  const error = query.error.value as { status?: number; message: string } | null;
+  if (!canView.value) return 'role';
+  if (error?.status !== 403) return null;
+  return error.message === '2fa-setup-required' ? '2fa' : 'role';
+});
+/** 取り直しに失敗したままでは先頭が古いので、続きを読ませず取り直させる */
+const stale = computed(() => query.isRefetchError.value);
+const idle = computed(() => !query.isFetching.value);
+
 const rows = computed(() =>
   query.data.value?.pages
     .flatMap((page) => page.logs)
@@ -32,29 +43,25 @@ const rows = computed(() =>
       <h1 class="m-0 mb-6 text-2xl font-bold tracking-tight">監査ログ</h1>
 
       <p
-        v-if="!canView"
+        v-if="denied"
         class="rounded-[10px] border border-dashed p-3 text-sm text-muted-foreground"
         role="status"
       >
-        監査ログを見られるのは、テナントのオーナーと Admin だけです。
+        <template v-if="denied === '2fa'">
+          監査ログを見るには、あなた自身の 2 段階認証の設定が必要です。
+          <a href="/settings/security" class="underline underline-offset-4">2 段階認証を設定する</a>
+        </template>
+        <template v-else>監査ログを見られるのは、テナントのオーナーと Admin だけです。</template>
       </p>
 
       <template v-else-if="rows">
-        <div v-if="query.isRefetchError.value" class="mb-4 flex flex-col items-start gap-2">
+        <div v-if="stale && idle" class="mb-4 flex flex-col items-start gap-2">
           <p role="alert" class="m-0 text-sm text-destructive">
             最新の記録を読み込めませんでした。
           </p>
-          <Button
-            variant="tertiary"
-            label="再試行"
-            :disabled="query.isFetching.value"
-            @click="query.refetch()"
-          />
+          <Button variant="tertiary" label="再試行" @click="query.refetch()" />
         </div>
-        <p
-          v-if="rows.length === 0 && !query.isRefetchError.value"
-          class="text-sm text-muted-foreground"
-        >
+        <p v-if="rows.length === 0 && !stale" class="text-sm text-muted-foreground">
           記録はまだありません。
         </p>
         <ul v-else-if="rows.length > 0" class="divide-y overflow-hidden rounded-[10px] border">
@@ -86,16 +93,14 @@ const rows = computed(() =>
           </li>
         </ul>
 
-        <div v-if="query.isFetchNextPageError.value" class="flex flex-col items-center gap-2 pt-4">
+        <div
+          v-if="query.isFetchNextPageError.value && idle"
+          class="flex flex-col items-center gap-2 pt-4"
+        >
           <p role="alert" class="m-0 text-sm text-destructive">続きを読み込めませんでした。</p>
-          <Button
-            variant="tertiary"
-            label="再試行"
-            :disabled="query.isFetchingNextPage.value"
-            @click="query.fetchNextPage()"
-          />
+          <Button variant="tertiary" label="再試行" @click="query.fetchNextPage()" />
         </div>
-        <div v-else-if="query.hasNextPage.value" class="flex justify-center pt-4">
+        <div v-else-if="query.hasNextPage.value && !stale" class="flex justify-center pt-4">
           <Button
             variant="tertiary"
             :label="query.isFetchingNextPage.value ? '読み込み中…' : 'さらに読み込む'"

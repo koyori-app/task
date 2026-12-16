@@ -38,6 +38,7 @@ const log = (id: string, overrides = {}) => ({
 });
 const page = (logs: unknown[], next_cursor?: string) => Response.json({ logs, next_cursor });
 const failure = () => Response.json({ message: 'error' }, { status: 500 });
+const forbidden = (message: string) => Response.json({ message }, { status: 403 });
 
 /** `responses` を呼ばれた順に返す。 */
 async function render(
@@ -140,6 +141,51 @@ describe('TenantAuditLogs', () => {
     await click(wrapper, '再試行');
     expect(wrapper.findAll('li')).toHaveLength(2);
     expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+  });
+
+  it('does not load older rows on top of a stale list', async () => {
+    const queryClient = new QueryClient();
+    const first = await render([page([log('1')], 'c1')], {}, queryClient);
+    first.wrapper.unmount();
+
+    const { wrapper } = await render([failure(), page([log('2')], 'c2')], {}, queryClient);
+    expect(button(wrapper, 'さらに読み込む')).toBeUndefined();
+
+    await click(wrapper, '再試行');
+    expect(wrapper.findAll('li')).toHaveLength(1);
+    expect(button(wrapper, 'さらに読み込む')).toBeDefined();
+  });
+
+  it.each([
+    ['forbidden', 'オーナーと Admin だけ', undefined],
+    ['2fa-setup-required', '2 段階認証の設定が必要です', '/settings/security'],
+  ])('explains a 403 %s instead of offering a retry', async (message, text, href) => {
+    const queryClient = new QueryClient();
+    for (const cached of [false, true]) {
+      if (cached) {
+        queryClient.clear();
+        (await render([page([log('1')])], {}, queryClient)).wrapper.unmount();
+      }
+      const { wrapper } = await render([forbidden(message)], {}, queryClient);
+      expect(wrapper.get('[role="status"]').text()).toContain(text);
+      const links = wrapper.findAll('[role="status"] a').map((a) => a.attributes('href'));
+      expect(links).toEqual(href ? [href] : []);
+      expect(button(wrapper, '再試行')).toBeUndefined();
+      expect(wrapper.find('li').exists()).toBe(false);
+      wrapper.unmount();
+    }
+  });
+
+  it('does not report a pending refresh as failed after the next page failed', async () => {
+    const queryClient = new QueryClient();
+    const pending = new Promise<Response>(() => {});
+    const { wrapper } = await render([page([log('1')], 'c1'), failure(), pending], {}, queryClient);
+    await click(wrapper, 'さらに読み込む');
+
+    void queryClient.invalidateQueries();
+    await flushPromises();
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(wrapper.findAll('li')).toHaveLength(1);
   });
 
   it('appends the next page until there is none', async () => {
