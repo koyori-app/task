@@ -5871,6 +5871,7 @@ dependencies = [
  "urlencoding",
  "utoipa",
  "uuid",
+ "validator",
  "webauthn-rs",
  "workspace-hack",
  "yrs",

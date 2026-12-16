@@ -17,12 +17,14 @@ use std::collections::HashSet;
 
 use sea_orm::sea_query::{CaseStatement, Expr};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    QueryFilter, SqlErr, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
+    EntityTrait, QueryFilter, QueryOrder, SqlErr, TransactionTrait, prelude::Uuid,
 };
 
 use crate::error::AppError;
+use common::ids::ProjectId;
 use entity::project_task_types;
+use payload::task_types::{CreateTaskTypeRequest, ReorderTaskTypesRequest, UpdateTaskTypeRequest};
 
 /// 新しいプロジェクトに入れる既定の種別（名前, 色）。並びがそのまま `position` になる。
 pub const DEFAULT_TASK_TYPES: [(&str, &str); 3] = [
@@ -167,6 +169,103 @@ pub async fn task_type_name<C: ConnectionTrait>(
         .one(db)
         .await?
         .map(|t| t.name))
+}
+
+/// プロジェクトの種別を並び順（`position`、`id` の昇順）で返す。
+pub async fn list_task_types<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+) -> Result<Vec<project_task_types::Model>, AppError> {
+    Ok(project_task_types::Entity::find()
+        .filter(project_task_types::Column::ProjectId.eq(project_id))
+        .order_by_asc(project_task_types::Column::Position)
+        .order_by_asc(project_task_types::Column::Id)
+        .all(db)
+        .await?)
+}
+
+pub async fn create_task_type(
+    db: &DatabaseConnection,
+    project_id: ProjectId,
+    payload: CreateTaskTypeRequest,
+) -> Result<project_task_types::Model, AppError> {
+    // 定義の書き込みはプロジェクト単位で直列にする（service::task_types の方針）。最初の文で取る
+    let txn = db.begin().await?;
+    lock_definitions(&txn, project_id.into()).await?;
+    let max = project_task_types::Entity::find()
+        .filter(project_task_types::Column::ProjectId.eq(project_id))
+        .order_by_desc(project_task_types::Column::Position)
+        .one(&txn)
+        .await?
+        .map(|t| t.position);
+    let created = project_task_types::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id.into()),
+        name: Set(payload.name),
+        color: Set(payload.color),
+        position: Set(next_position(max)?),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(&txn)
+    .await?;
+    txn.commit().await?;
+    Ok(created)
+}
+
+pub async fn update_task_type(
+    db: &DatabaseConnection,
+    project_id: ProjectId,
+    id: Uuid,
+    payload: UpdateTaskTypeRequest,
+) -> Result<project_task_types::Model, AppError> {
+    let txn = db.begin().await?;
+    lock_definitions(&txn, project_id.into()).await?;
+    let task_type = find_in_project(&txn, project_id.into(), id).await?;
+    let mut active: project_task_types::ActiveModel = task_type.into();
+    if let Some(v) = payload.name {
+        active.name = Set(v);
+    }
+    if let Some(v) = payload.color {
+        active.color = Set(v);
+    }
+    let updated = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+pub async fn reorder_task_types(
+    db: &DatabaseConnection,
+    project_id: ProjectId,
+    payload: ReorderTaskTypesRequest,
+) -> Result<Vec<project_task_types::Model>, AppError> {
+    let txn = db.begin().await?;
+    lock_definitions(&txn, project_id.into()).await?;
+    let existing = list_task_types(&txn, project_id).await?;
+    validate_reorder(&payload.ids, existing.iter().map(|t| t.id))?;
+    reassign_positions(&txn, project_id.into(), &payload.ids).await?;
+    let list = list_task_types(&txn, project_id).await?;
+    txn.commit().await?;
+    Ok(list)
+}
+
+pub async fn delete_task_type(
+    db: &DatabaseConnection,
+    project_id: ProjectId,
+    id: Uuid,
+) -> Result<(), AppError> {
+    // 1 文の DELETE。付いていたタスクは FK の ON DELETE SET NULL で、同じ文の中で未設定に戻る
+    let txn = db.begin().await?;
+    lock_definitions(&txn, project_id.into()).await?;
+    let result = project_task_types::Entity::delete_many()
+        .filter(project_task_types::Column::Id.eq(id))
+        .filter(project_task_types::Column::ProjectId.eq(project_id))
+        .exec(&txn)
+        .await?;
+    if result.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    txn.commit().await?;
+    Ok(())
 }
 
 #[cfg(test)]

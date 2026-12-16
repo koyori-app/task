@@ -1,20 +1,15 @@
-use std::collections::HashSet;
-
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, prelude::Uuid,
-};
+use sea_orm::prelude::Uuid;
 
 use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::ProjectAccess;
 use crate::openapi::CrudErrors;
-use entity::{milestones, tasks};
 use payload::milestones::*;
 #[axum::debug_handler]
 #[utoipa::path(
@@ -38,11 +33,7 @@ pub async fn list_milestones(
     access
         .auth
         .require_scope(entity::scopes::Scope::ReadMilestone)?;
-    let project_id = access.project_id();
-    let list = milestones::Entity::find()
-        .filter(milestones::Column::ProjectId.eq(project_id))
-        .all(&state.db)
-        .await?;
+    let list = service::milestones::list_milestones(&state.db, access.project_id()).await?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
@@ -70,18 +61,12 @@ pub async fn create_milestone(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteMilestone)?;
-    let project_id = access.project_id();
-    let model = milestones::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id.into()),
-        name: Set(payload.name),
-        description: Set(payload.description),
-        due_date: Set(payload.due_date),
-        created_by: Set(access.auth.user_id),
-        created_at: Set(chrono::Utc::now().into()),
-        updated_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&state.db)
+    let model = service::milestones::create_milestone(
+        &state.db,
+        access.project_id(),
+        access.auth.user_id,
+        payload,
+    )
     .await?;
     Ok((StatusCode::CREATED, Json(model.into())))
 }
@@ -110,48 +95,9 @@ pub async fn get_milestone(
     access
         .auth
         .require_scope(entity::scopes::Scope::ReadMilestone)?;
-    let project_id = access.project_id();
-    let milestone = milestones::Entity::find_by_id(id)
-        .filter(milestones::Column::ProjectId.eq(project_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let all_tasks = tasks::Entity::find()
-        .filter(tasks::Column::MilestoneId.eq(id))
-        .filter(tasks::Column::DeletedAt.is_null())
-        .all(&state.db)
-        .await?;
-
-    let total = all_tasks.len();
-    let done = if total > 0 {
-        // Fetch done statuses for this project
-        let done_statuses: HashSet<Uuid> = entity::project_statuses::Entity::find()
-            .filter(entity::project_statuses::Column::ProjectId.eq(project_id))
-            .filter(
-                entity::project_statuses::Column::Category
-                    .eq(entity::project_statuses::StatusCategory::Done),
-            )
-            .all(&state.db)
-            .await?
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        all_tasks
-            .iter()
-            .filter(|t| done_statuses.contains(&t.status_id))
-            .count()
-    } else {
-        0
-    };
-
-    let progress_pct = (done * 100).checked_div(total).unwrap_or(0) as u32;
-
-    Ok(Json(MilestoneDetail {
-        milestone: milestone.into(),
-        progress_pct,
-        task_counts: TaskCounts { total, done },
-    }))
+    Ok(Json(
+        service::milestones::get_milestone(&state.db, access.project_id(), id).await?,
+    ))
 }
 
 #[axum::debug_handler]
@@ -180,26 +126,9 @@ pub async fn update_milestone(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteMilestone)?;
-    let project_id = access.project_id();
-    let milestone = milestones::Entity::find_by_id(id)
-        .filter(milestones::Column::ProjectId.eq(project_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let mut active: milestones::ActiveModel = milestone.into();
-    if let Some(v) = payload.name {
-        active.name = Set(v);
-    }
-    if payload.clear_description {
-        active.description = Set(None);
-    } else if let Some(v) = payload.description {
-        active.description = Set(Some(v));
-    }
-    if let Some(v) = payload.due_date {
-        active.due_date = Set(v);
-    }
-    active.updated_at = Set(chrono::Utc::now().into());
-    Ok(Json(active.update(&state.db).await?.into()))
+    let model =
+        service::milestones::update_milestone(&state.db, access.project_id(), id, payload).await?;
+    Ok(Json(model.into()))
 }
 
 #[axum::debug_handler]
@@ -226,15 +155,6 @@ pub async fn delete_milestone(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteMilestone)?;
-    let project_id = access.project_id();
-    // tasks.milestone_id cascades to NULL via FK ON DELETE SET NULL
-    let result = milestones::Entity::delete_many()
-        .filter(milestones::Column::Id.eq(id))
-        .filter(milestones::Column::ProjectId.eq(project_id))
-        .exec(&state.db)
-        .await?;
-    if result.rows_affected == 0 {
-        return Err(AppError::NotFound);
-    }
+    service::milestones::delete_milestone(&state.db, access.project_id(), id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

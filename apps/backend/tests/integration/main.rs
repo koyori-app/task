@@ -3,6 +3,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod admin_audit_logs_integration;
 mod admin_auth_methods_integration;
 mod admin_tenants_integration;
 mod admin_users_integration;
@@ -65,6 +66,7 @@ mod mcp_more_tools_integration;
 mod mcp_oauth_integration;
 mod mcp_relations_integration;
 mod mcp_reviews_integration;
+mod milestones_integration;
 mod my_tasks_integration;
 mod notification_email_integration;
 mod oauth_instances_integration;

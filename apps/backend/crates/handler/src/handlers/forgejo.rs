@@ -16,7 +16,6 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use rand::Rng;
-use sea_orm::TransactionTrait;
 use sea_orm::prelude::Uuid;
 
 use crate::AppState;
@@ -443,40 +442,17 @@ pub async fn connect_forgejo_repository(
     };
 
     // (2) プロジェクトの行をロックして読み直し、旧い Forgejo の行を消してから新しい世代で入れる
-    let committed: Result<Option<integration::ForgejoIntegration>, AppError> = async {
-        let txn = state.db.begin().await?;
-        let previous = match integration::lock_for_project(&txn, project_id).await? {
-            Some(Integration::Github(_) | Integration::Gitlab(_)) => {
-                return Err(integration_already_connected());
-            }
-            Some(Integration::Forgejo(row)) => {
-                integration::delete(&txn, row.id).await?;
-                Some(row)
-            }
-            None => None,
-        };
-        let inserted = integration::insert_forgejo(
-            &txn,
-            project_id,
-            &host_url,
-            &target.owner,
-            &target.name,
-            info.id,
-            hook.id,
-            secret_enc,
-            auth.user_id,
-        )
-        .await;
-        match inserted {
-            Ok(_) => {}
-            Err(e) if service::db::is_postgres_unique_violation(&e) => {
-                return Err(integration_already_connected());
-            }
-            Err(e) => return Err(e.into()),
-        }
-        txn.commit().await?;
-        Ok(previous)
-    }
+    let committed = service::forgejo::connection::replace(
+        &state.db,
+        project_id,
+        &host_url,
+        &target.owner,
+        &target.name,
+        info.id,
+        hook.id,
+        secret_enc,
+        auth.user_id,
+    )
     .await;
 
     match committed {
@@ -598,13 +574,7 @@ pub async fn delete_forgejo_integration(
         };
 
     // DB を先に確定する。外部の HTTP はロックの中で呼ばない
-    let txn = state.db.begin().await?;
-    let Some(Integration::Forgejo(row)) = integration::lock_for_project(&txn, project_id).await?
-    else {
-        return Err(AppError::NotFound);
-    };
-    integration::delete(&txn, row.id).await?;
-    txn.commit().await?;
+    let row = service::forgejo::connection::disconnect(&state.db, project_id).await?;
 
     delete_project_webhook(&state, auth.user_id, &row).await;
 

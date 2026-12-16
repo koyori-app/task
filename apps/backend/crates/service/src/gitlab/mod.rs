@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod commits;
+pub mod connection;
 pub mod install_state;
 pub mod projects;
 pub mod quick_actions;

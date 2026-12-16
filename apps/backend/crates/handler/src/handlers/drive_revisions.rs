@@ -7,12 +7,11 @@ use axum::{
     extract::{Path, State},
 };
 use chrono::Utc;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 use super::drive_files::{authorize_file_access, load_tenant_file};
 use crate::{AppState, error::AppError, extractors::AuthUser, openapi::CrudErrors};
-use entity::{scopes::Scope, users};
+use entity::scopes::Scope;
 use payload::drive_revisions::*;
 use payload::users::UserSummary;
 use service::drive_revisions::{self, editor_ids};
@@ -27,24 +26,6 @@ async fn authorize(
     auth.ensure_tenant_access(state, tenant_id, None).await?;
     let file = load_tenant_file(state, tenant_id, id).await?;
     authorize_file_access(state, &file, auth).await
-}
-
-/// 編集者の ID を利用者の概要にする。消えた利用者は落とす
-async fn summaries(
-    state: &AppState,
-    ids: impl IntoIterator<Item = Uuid>,
-) -> Result<HashMap<Uuid, UserSummary>, AppError> {
-    let ids: Vec<Uuid> = ids.into_iter().collect();
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    Ok(users::Entity::find()
-        .filter(users::Column::Id.is_in(ids))
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .map(|user| (user.id, UserSummary::from(user)))
-        .collect())
 }
 
 fn pick(map: &HashMap<Uuid, UserSummary>, ids: &[Uuid]) -> Vec<UserSummary> {
@@ -73,7 +54,8 @@ pub async fn list_file_revisions(
     authorize(&state, &auth, tenant_id, id).await?;
     let rows = drive_revisions::list(&state.db, id).await?;
     let editors: Vec<Vec<Uuid>> = rows.iter().map(|row| editor_ids(&row.editor_ids)).collect();
-    let users = summaries(&state, editors.iter().flatten().copied()).await?;
+    let users =
+        service::account::user_summaries(&state.db, editors.iter().flatten().copied()).await?;
     let revisions = rows
         .into_iter()
         .zip(editors)
@@ -113,7 +95,7 @@ pub async fn get_file_revision(
         .await?
         .ok_or(AppError::NotFound)?;
     let ids = editor_ids(&row.editor_ids);
-    let users = summaries(&state, ids.iter().copied()).await?;
+    let users = service::account::user_summaries(&state.db, ids.iter().copied()).await?;
     Ok(Json(FileRevisionResponse {
         id: row.id,
         created_at: row.created_at.with_timezone(&Utc),

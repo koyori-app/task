@@ -21,7 +21,6 @@ use forge_gitlab::webhook::SigningToken;
 use job::github_webhook::{self, GithubWebhookJob};
 use payload::gitlab::*;
 use rand::Rng;
-use sea_orm::TransactionTrait;
 use sea_orm::prelude::Uuid;
 use service::forge::events::{ForgeEvent, ForgeRepo};
 use service::forge::integration::{self, GITLAB_HOST, GitlabIntegration as GitlabRow, Integration};
@@ -583,42 +582,18 @@ pub async fn connect_gitlab_project(
     }
 
     // (2) プロジェクトの行をロックして読み直し、旧い GitLab の行を消してから新しい世代で入れる
-    let committed: Result<Option<integration::GitlabIntegration>, AppError> = async {
-        let txn = state.db.begin().await?;
-        let previous = match integration::lock_for_project(&txn, project_id).await? {
-            Some(Integration::Github(_) | Integration::Forgejo(_)) => {
-                return Err(integration_already_connected());
-            }
-            Some(Integration::Gitlab(row)) => {
-                integration::delete(&txn, row.id).await?;
-                Some(row)
-            }
-            None => None,
-        };
-        let inserted = integration::insert_gitlab(
-            &txn,
-            integration_id,
-            project_id,
-            &host_url,
-            &repo_owner,
-            &repo_name,
-            info.id,
-            hook.id,
-            secret_enc,
-            auth.user_id,
-            chrono::Utc::now().fixed_offset(),
-        )
-        .await;
-        match inserted {
-            Ok(_) => {}
-            Err(e) if service::db::is_postgres_unique_violation(&e) => {
-                return Err(integration_already_connected());
-            }
-            Err(e) => return Err(e.into()),
-        }
-        txn.commit().await?;
-        Ok(previous)
-    }
+    let committed = service::gitlab::connection::replace(
+        &state.db,
+        integration_id,
+        project_id,
+        &host_url,
+        &repo_owner,
+        &repo_name,
+        info.id,
+        hook.id,
+        secret_enc,
+        auth.user_id,
+    )
     .await;
 
     match committed {
@@ -743,13 +718,7 @@ pub async fn delete_gitlab_integration(
     require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
     // DB を先に確定する。外部の HTTP はロックの中で呼ばない
-    let txn = state.db.begin().await?;
-    let Some(Integration::Gitlab(row)) = integration::lock_for_project(&txn, project_id).await?
-    else {
-        return Err(AppError::NotFound);
-    };
-    integration::delete(&txn, row.id).await?;
-    txn.commit().await?;
+    let row = service::gitlab::connection::disconnect(&state.db, project_id).await?;
 
     let webhook_removed = delete_project_webhook(&state, &row).await == WebhookCleanup::Removed;
     if !webhook_removed && let Some(gitlab) = state.settings.gitlab.as_ref() {

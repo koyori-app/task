@@ -7,25 +7,19 @@ use axum::{
 };
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QuerySelect,
-    TransactionTrait,
-};
 
 use crate::AppState;
-use std::collections::HashMap;
 
-use crate::auth_helpers::{guest_tenant_ids, require_tenant_owner_id};
+use crate::auth_helpers::require_tenant_owner_id;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthMethod;
 use crate::extractors::AuthUser;
 use crate::openapi::{CrudErrors, TenantCreateErrors};
-use entity::{scopes::Scope, tenant_members, tenant_members::TenantRole, tenants};
+use entity::scopes::Scope;
 use payload::tenants::*;
-use service::access::tenant_owner_ids;
-use service::auth;
 use service::storage::StorageError;
 use service::tenant_icon;
+use service::tenants;
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -46,34 +40,7 @@ pub async fn create_tenant(
 ) -> Result<(StatusCode, Json<TenantResponse>), AppError> {
     // PAT はテナントにバインドされているため、新規テナント作成はセッション専用とする
     auth.require_session()?;
-    let id = Uuid::new_v4();
-    // テナントとオーナーの所属行は 1 つのトランザクションで作る（オーナーの居ないテナントを残さない）
-    let txn = state.db.begin().await?;
-    let tenant = tenants::ActiveModel {
-        id: Set(id),
-        display_id: Set(payload.display_id),
-        name: Set(payload.name),
-        description: Set(payload.description),
-        icon_url: Set(Some(payload.icon_url).filter(|url| !url.is_empty())),
-        // 作成時は選ばせない。未設定のまま返し、画面が既定の絵文字を出す
-        icon_emoji: Set(None),
-        icon_storage_key: Set(None),
-        drive_quota_bytes: Set(None),
-        require_2fa: Set(false),
-    };
-    let model = tenant.insert(&txn).await?;
-    tenant_members::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        tenant_id: Set(id),
-        user_id: Set(auth.user_id),
-        role: Set(TenantRole::Owner),
-        department: Set(None),
-        position: Set(None),
-        team: Set(None),
-    }
-    .insert(&txn)
-    .await?;
-    txn.commit().await?;
+    let model = tenants::create(&state.db, auth.user_id, payload).await?;
     Ok((
         StatusCode::CREATED,
         Json(TenantResponse::from_parts(model, auth.user_id)),
@@ -106,40 +73,21 @@ pub async fn list_tenants(
     // ため、クライアントは membership の印で開ける口を見分ける
     // （docs/dev/design/tenant-project-authz.md）。
     auth.require_scope(Scope::ReadTenant)?;
-    // 所属の判定は認証方式によらず同じ（束縛の数だけクエリを回さない）。
-    // tenant_id → 自分の role。membership の判定と member_role の欄の両方に使う。
-    let joined_roles: HashMap<Uuid, TenantRole> = tenant_members::Entity::find()
-        .filter(tenant_members::Column::UserId.eq(auth.user_id))
-        .select_only()
-        .column(tenant_members::Column::TenantId)
-        .column(tenant_members::Column::Role)
-        .into_tuple::<(Uuid, TenantRole)>()
-        .all(&state.db)
+    let items: Vec<TenantListItemResponse> = tenants::list_related(&state.db, auth.user_id)
         .await?
         .into_iter()
-        .collect();
-    let guest_ids = guest_tenant_ids(&state.db, auth.user_id).await?;
-
-    let related: Vec<Uuid> = joined_roles
-        .keys()
-        .chain(guest_ids.iter())
-        .copied()
-        .collect();
-    let owner_ids = tenant_owner_ids(&state.db, &related).await?;
-    let items: Vec<TenantListItemResponse> = tenants::Entity::find()
-        .filter(tenants::Column::Id.is_in(related))
-        .all(&state.db)
-        .await?
-        .into_iter()
-        .map(|tenant| {
-            let member_role = joined_roles.get(&tenant.id).cloned();
+        .map(|related| {
+            let tenants::RelatedTenant {
+                tenant,
+                owner_id,
+                member_role,
+            } = related;
             let membership = match &member_role {
                 Some(role) if role.is_owner() => TenantMembershipKind::Owner,
                 Some(_) => TenantMembershipKind::Member,
                 None => TenantMembershipKind::Guest,
             };
             // Owner の行が欠けたテナントが 1 つあっても、ほかのテナントへ入れるよう一覧は落とさない
-            let owner_id = owner_ids.get(&tenant.id).copied();
             if owner_id.is_none() {
                 tracing::error!(tenant_id = %tenant.id, "tenant has no owner row");
             }
@@ -179,10 +127,7 @@ pub async fn get_tenant(
     // 一覧に出るのに開けないテナントができてしまう（設定変更・削除は別途オーナー専用）。
     auth.require_scope(Scope::ReadTenant)?;
     auth.ensure_tenant_access(&state, id, None).await?;
-    let tenant = tenants::Entity::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let tenant = tenants::find(&state.db, id).await?;
     let owner_id = require_tenant_owner_id(&state.db, id).await?;
     Ok(Json(TenantResponse::from_parts(tenant, owner_id)))
 }
@@ -300,22 +245,7 @@ pub async fn delete_tenant(
     auth.require_session()?;
     auth.require_scope(Scope::WriteTenant)?;
     auth.ensure_tenant_owner(&state, id).await?;
-    // 束縛が尽きた PAT を、テナントの削除（束縛の Cascade）より先に同じトランザクションで取り消す。
-    // しないと、行が `revoked = false` で残って単体取得だけが空の束縛で返る。
-    // 先にテナント行をロックし、一括失効（テナント行 → 束縛行）と同じ順で取る（逆順だとデッドロックする）
-    let txn = state.db.begin().await?;
-    let tenant = tenant_icon::lock_owned_tenant(&txn, id, auth.user_id).await?;
-    auth::unbind_tenant_from_tokens(&txn, id).await?;
-    // プロジェクトも Cascade で消えるので、その画像も消す
-    let project_icon_keys = service::project_icon::lock_tenant_icon_keys(&txn, id).await?;
-    tenants::Entity::delete_by_id(id).exec(&txn).await?;
-    txn.commit().await?;
-    if let Some(key) = tenant.icon_storage_key {
-        tenant_icon::delete_object(state.storage.as_ref(), &key).await;
-    }
-    for key in project_icon_keys {
-        service::project_icon::delete_object(state.storage.as_ref(), &key).await;
-    }
+    tenants::delete_owned(&state.db, state.storage.as_ref(), id, auth.user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

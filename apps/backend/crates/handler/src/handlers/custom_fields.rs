@@ -8,24 +8,8 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use entity::project_custom_fields;
 use payload::custom_fields::*;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    prelude::Uuid,
-};
-use service::custom_fields::validate_select_options;
-
-async fn next_position(state: &AppState, project_id: Uuid) -> Result<i16, AppError> {
-    let max = project_custom_fields::Entity::find()
-        .filter(project_custom_fields::Column::ProjectId.eq(project_id))
-        .order_by_desc(project_custom_fields::Column::Position)
-        .one(&state.db)
-        .await?
-        .map(|f| f.position)
-        .unwrap_or(-1);
-    Ok(max.saturating_add(1))
-}
+use sea_orm::prelude::Uuid;
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -47,13 +31,7 @@ pub async fn list_custom_fields(
     access: ProjectAccess,
 ) -> Result<Json<CustomFieldListResponse>, AppError> {
     access.auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    let project_id = access.project_id();
-    let fields = project_custom_fields::Entity::find()
-        .filter(project_custom_fields::Column::ProjectId.eq(project_id))
-        .order_by_asc(project_custom_fields::Column::Position)
-        .order_by_asc(project_custom_fields::Column::CreatedAt)
-        .all(&state.db)
-        .await?;
+    let fields = service::custom_fields::list_custom_fields(&state.db, access.project_id()).await?;
     Ok(Json(CustomFieldListResponse {
         fields: fields.into_iter().map(Into::into).collect(),
     }))
@@ -83,27 +61,9 @@ pub async fn create_custom_field(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteTask)?;
-    let project_id = access.project_id();
-    if payload.field_type == project_custom_fields::CustomFieldType::Select {
-        validate_select_options(&payload.options)?;
-    } else if payload.options.is_some() {
-        return Err(AppError::BadRequest);
-    }
-    let position = payload
-        .position
-        .unwrap_or(next_position(&state, project_id.into()).await?);
-    let field = project_custom_fields::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id.into()),
-        name: Set(payload.name),
-        field_type: Set(payload.field_type),
-        options: Set(payload.options),
-        is_required: Set(payload.is_required),
-        position: Set(position),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&state.db)
-    .await?;
+    let field =
+        service::custom_fields::create_custom_field(&state.db, access.project_id(), payload)
+            .await?;
     Ok((StatusCode::CREATED, Json(field.into())))
 }
 
@@ -133,33 +93,14 @@ pub async fn update_custom_field(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteTask)?;
-    let project_id = access.project_id();
-    let field = project_custom_fields::Entity::find_by_id(field_id)
-        .filter(project_custom_fields::Column::ProjectId.eq(project_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if let Some(ref options) = payload.options {
-        if field.field_type == project_custom_fields::CustomFieldType::Select {
-            validate_select_options(&Some(options.clone()))?;
-        } else {
-            return Err(AppError::BadRequest);
-        }
-    }
-    let mut active: project_custom_fields::ActiveModel = field.into();
-    if let Some(name) = payload.name {
-        active.name = Set(name);
-    }
-    if let Some(options) = payload.options {
-        active.options = Set(Some(options));
-    }
-    if let Some(is_required) = payload.is_required {
-        active.is_required = Set(is_required);
-    }
-    if let Some(position) = payload.position {
-        active.position = Set(position);
-    }
-    Ok(Json(active.update(&state.db).await?.into()))
+    let field = service::custom_fields::update_custom_field(
+        &state.db,
+        access.project_id(),
+        field_id,
+        payload,
+    )
+    .await?;
+    Ok(Json(field.into()))
 }
 
 #[axum::debug_handler]
@@ -186,14 +127,6 @@ pub async fn delete_custom_field(
     access
         .auth
         .require_scope(entity::scopes::Scope::WriteTask)?;
-    let project_id = access.project_id();
-    let result = project_custom_fields::Entity::delete_many()
-        .filter(project_custom_fields::Column::Id.eq(field_id))
-        .filter(project_custom_fields::Column::ProjectId.eq(project_id))
-        .exec(&state.db)
-        .await?;
-    if result.rows_affected == 0 {
-        return Err(AppError::NotFound);
-    }
+    service::custom_fields::delete_custom_field(&state.db, access.project_id(), field_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

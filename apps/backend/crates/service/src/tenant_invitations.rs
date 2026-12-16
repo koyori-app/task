@@ -13,8 +13,9 @@ use chrono::{Duration, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::prelude::{DateTimeUtc, DateTimeWithTimeZone, Uuid};
 use sea_orm::{
-    ActiveEnum, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
-    QuerySelect, Statement,
+    ActiveEnum, ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait,
+    DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect, Statement, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -24,11 +25,12 @@ use crate::settings::Settings;
 use crate::smtp::SmtpClient;
 use common::cache::redis::RedisConnection;
 use common::cursor::{decode_cursor, encode_cursor};
+use common::db::is_postgres_unique_violation;
 use common::error::AppError;
 use entity::tenant_members::TenantRole;
 use entity::{tenant_invitations, tenant_members, tenants, users};
 use payload::tenant_invitations::{
-    DEFAULT_RECEIVED_INVITATIONS_LIMIT, ListReceivedInvitationsQuery,
+    DEFAULT_RECEIVED_INVITATIONS_LIMIT, InvitationPreviewResponse, ListReceivedInvitationsQuery,
     MAX_RECEIVED_INVITATIONS_LIMIT, ReceivedTenantInvitationListResponse,
     ReceivedTenantInvitationResponse,
 };
@@ -337,6 +339,193 @@ pub async fn find_by_token<C: ConnectionTrait>(
         return Ok(None);
     };
     Ok(token_matches(&invitation, token, secret)?.then_some(invitation))
+}
+
+/// テナントの保留中の招待。期限切れも返す。新しい順。
+pub async fn list_pending<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+) -> Result<Vec<tenant_invitations::Model>, DbErr> {
+    tenant_invitations::Entity::find()
+        .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
+        .order_by_desc(tenant_invitations::Column::CreatedAt)
+        .all(db)
+        .await
+}
+
+pub async fn load<C: ConnectionTrait>(
+    db: &C,
+    invitation_id: Uuid,
+) -> Result<tenant_invitations::Model, AppError> {
+    // 書き込みを確定した直後に読むので、無ければ（間で取り消された）404
+    tenant_invitations::Entity::find_by_id(invitation_id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+pub async fn find_in_tenant<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    invitation_id: Uuid,
+) -> Result<tenant_invitations::Model, AppError> {
+    tenant_invitations::Entity::find_by_id(invitation_id)
+        .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+/// 招待を取り消す。無ければ 404。
+pub async fn revoke<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    invitation_id: Uuid,
+) -> Result<(), AppError> {
+    let deleted = tenant_invitations::Entity::delete_many()
+        .filter(tenant_invitations::Column::Id.eq(invitation_id))
+        .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
+        .exec(db)
+        .await?;
+    if deleted.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}
+
+pub async fn ensure_pending<C: ConnectionTrait>(
+    db: &C,
+    invitation: &tenant_invitations::Model,
+) -> Result<(), AppError> {
+    if is_expired(invitation) {
+        return Err(AppError::Gone);
+    }
+    if !inviter_still_admin(db, invitation).await? {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}
+
+/// トークンから保留中の招待を引く。無ければ 404（取り消し・承諾済み・発行し直し・招待者が
+/// `Admin` でなくなったものを含む）、期限切れなら 410。
+pub async fn pending_by_token<C: ConnectionTrait>(
+    db: &C,
+    token: &str,
+    secret: &str,
+) -> Result<tenant_invitations::Model, AppError> {
+    let invitation = find_by_token(db, token, secret)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    ensure_pending(db, &invitation).await?;
+    Ok(invitation)
+}
+
+/// 承諾画面に出す招待の中身。
+pub async fn preview<C: ConnectionTrait>(
+    db: &C,
+    token: &str,
+    secret: &str,
+) -> Result<InvitationPreviewResponse, AppError> {
+    let invitation = pending_by_token(db, token, secret).await?;
+    let tenant = tenants::Entity::find_by_id(invitation.tenant_id)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("invitation {} has no tenant row", invitation.id))?;
+    let inviter = users::Entity::find_by_id(invitation.invited_by)
+        .one(db)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("invitation {} has no inviter row", invitation.id))?;
+    Ok(InvitationPreviewResponse {
+        tenant_id: tenant.id,
+        tenant_name: tenant.name,
+        tenant_display_id: tenant.display_id,
+        email: invitation.email,
+        role: invitation.role,
+        invited_by: inviter.username,
+        expires_at: invitation.expires_at.into(),
+    })
+}
+
+/// 宛先のアドレスで引いた保留中の招待。宛先が違えば 404。
+pub async fn pending_received<C: ConnectionTrait>(
+    db: &C,
+    invitation_id: Uuid,
+    email: &str,
+) -> Result<tenant_invitations::Model, AppError> {
+    let invitation = tenant_invitations::Entity::find_by_id(invitation_id)
+        .filter(tenant_invitations::Column::Email.eq(email))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    ensure_pending(db, &invitation).await?;
+    Ok(invitation)
+}
+
+/// 自分宛ての招待を辞退する。無ければ 404。
+pub async fn decline<C: ConnectionTrait>(
+    db: &C,
+    invitation_id: Uuid,
+    email: &str,
+) -> Result<(), AppError> {
+    let deleted = tenant_invitations::Entity::delete_many()
+        .filter(tenant_invitations::Column::Id.eq(invitation_id))
+        .filter(tenant_invitations::Column::Email.eq(email))
+        .exec(db)
+        .await?;
+    if deleted.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    Ok(())
+}
+
+/// 招待を消して、利用者をテナントのメンバーに入れる。
+pub async fn accept(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    invitation: tenant_invitations::Model,
+) -> Result<tenant_members::Model, AppError> {
+    if is_member_email(db, invitation.tenant_id, &invitation.email).await? {
+        return Err(AppError::ConflictDetail("already-member".into()));
+    }
+
+    let txn = db.begin().await?;
+    // 確かめた後に招待者が外されていないか、書き込みと同じトランザクションで見直す。
+    // 権限の行を FOR SHARE で押さえるので、ここから確定までの降格・除名は承諾を待つ
+    if !lock_and_check_inviter(&txn, &invitation).await? {
+        return Err(AppError::NotFound);
+    }
+    // 承諾が並んだとき、確認した世代を消せた 1 つだけを通す。
+    // 間に辞退・取り消し・発行し直しが入った場合も消せないので 404 になる
+    let consumed = tenant_invitations::Entity::delete_many()
+        .filter(tenant_invitations::Column::Id.eq(invitation.id))
+        .filter(tenant_invitations::Column::Generation.eq(invitation.generation))
+        .exec(&txn)
+        .await?;
+    if consumed.rows_affected == 0 {
+        return Err(AppError::NotFound);
+    }
+    let member = match (tenant_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(invitation.tenant_id),
+        user_id: Set(user_id),
+        role: Set(invitation.role),
+        department: Set(None),
+        position: Set(None),
+        team: Set(None),
+    })
+    .insert(&txn)
+    .await
+    {
+        Ok(member) => member,
+        // 確認の後に別経路（メンバー追加 API）で入っていた。招待は残す（ロールバック）
+        Err(e) if is_postgres_unique_violation(&e) => {
+            return Err(AppError::ConflictDetail("already-member".into()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    txn.commit().await?;
+
+    Ok(member)
 }
 
 pub fn send_slot_key(tenant_id: Uuid, email: &str) -> String {

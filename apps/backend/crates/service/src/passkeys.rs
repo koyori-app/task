@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use uuid::Uuid;
@@ -11,6 +11,7 @@ use webauthn_rs::prelude::{AttestationMetadata, AuthenticationResult, Credential
 use crate::auth::AuthError;
 use entity::oauth_connections;
 use entity::passkeys::{self, Entity as PasskeyEntity};
+use entity::users;
 
 pub const MAX_PASSKEYS_PER_USER: u64 = 20;
 
@@ -247,6 +248,112 @@ async fn oauth_connection_count<C: ConnectionTrait>(
         .all(db)
         .await?;
     Ok(rows.len() as u64)
+}
+
+/// メール指定時: ユーザー不在・未確認・パスキー無しでも同一形状のダミーチャレンジを返す。
+pub async fn passkeys_for_email_auth(
+    db: &DatabaseConnection,
+    email: &str,
+) -> Result<Vec<Passkey>, AuthError> {
+    let user = users::Entity::find()
+        .filter(users::Column::Email.eq(email))
+        .one(db)
+        .await?;
+
+    let Some(user) = user.filter(|u| u.email_verified && !u.is_bot()) else {
+        return Ok(vec![]);
+    };
+
+    let passkeys = load_user_passkeys(db, user.id)
+        .await
+        .map_err(AuthError::Internal)?;
+    Ok(passkeys)
+}
+
+/// パスキーでログインする利用者を引く。不在・未確認は `InvalidCredentials`、bot・停止は `Suspended`。
+pub async fn load_passkey_login_user<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<users::Model, AuthError> {
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or(AuthError::InvalidCredentials)?;
+
+    if !user.email_verified {
+        return Err(AuthError::InvalidCredentials);
+    }
+
+    if user.is_bot() || user.is_suspended {
+        return Err(AuthError::Suspended);
+    }
+
+    Ok(user)
+}
+
+pub async fn list_user_passkeys<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<Vec<passkeys::Model>, DbErr> {
+    PasskeyEntity::find()
+        .filter(passkeys::Column::UserId.eq(user_id))
+        .all(db)
+        .await
+}
+
+pub async fn rename_passkey<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    id: Uuid,
+    name: String,
+) -> Result<(), AuthError> {
+    let row = PasskeyEntity::find_by_id(id)
+        .filter(passkeys::Column::UserId.eq(user_id))
+        .one(db)
+        .await?
+        .ok_or(AuthError::PasskeyNotFound)?;
+
+    let mut active: passkeys::ActiveModel = row.into();
+    active.name = Set(name);
+    active.update(db).await?;
+
+    Ok(())
+}
+
+/// パスキーを消す。最後の認証の手段なら `LastAuthMethod`。
+pub async fn delete_passkey(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<(), AuthError> {
+    db.transaction::<_, (), AuthError>(|txn| {
+        Box::pin(async move {
+            let row = PasskeyEntity::find_by_id(id)
+                .filter(passkeys::Column::UserId.eq(user_id))
+                .one(txn)
+                .await?
+                .ok_or(AuthError::PasskeyNotFound)?;
+
+            // count と削除を同一トランザクション内に収め、並行削除による
+            // 「全パスキー削除」競合を防止する。
+            let count = count_user_passkeys(txn, user_id).await?;
+            if is_last_auth_method(txn, user_id, count)
+                .await
+                .map_err(AuthError::Internal)?
+            {
+                return Err(AuthError::LastAuthMethod);
+            }
+
+            PasskeyEntity::delete_by_id(row.id).exec(txn).await?;
+
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| match e {
+        sea_orm::TransactionError::Connection(db_err) => AuthError::from(db_err),
+        sea_orm::TransactionError::Transaction(auth_err) => auth_err,
+    })
 }
 
 #[cfg(test)]

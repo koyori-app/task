@@ -5,25 +5,17 @@ use axum::{
 };
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    TransactionTrait,
-};
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_owner;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser, has_tenant_access};
 use crate::openapi::{CrudErrors, PersonalTokenAuthErrors, SessionAuthErrors};
-use entity::personal_tokens::{self};
 use entity::scopes::ScopeList;
 use payload::personal_tokens::*;
 use service::auth;
 use service::auth::AuthError;
-
-fn token_last_four(token: &str) -> String {
-    token[token.len().saturating_sub(4)..].to_string()
-}
+use service::personal_tokens;
 
 /// 利用者が、選んだテナントにトークンを結び付けられるかを確かめ、重複を落とした一覧を返す
 /// （順序は保つ）。PAT の発行と、MCP の OAuth の同意・コードの交換が同じ規則で使う。
@@ -50,20 +42,6 @@ pub(crate) async fn ensure_can_bind_tenants(
     Ok(tenant_ids)
 }
 
-/// 自分の PAT を 1 件引く。OAuth の許可の行は PAT として見せない。
-async fn get_owned_token(
-    state: &AppState,
-    token_id: Uuid,
-    user_id: Uuid,
-) -> Result<personal_tokens::Model, AppError> {
-    personal_tokens::Entity::find_by_id(token_id)
-        .filter(personal_tokens::Column::UserId.eq(user_id))
-        .filter(personal_tokens::Column::OauthClientId.is_null())
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)
-}
-
 #[axum::debug_handler(state = AppState)]
 #[utoipa::path(
     get,
@@ -84,8 +62,7 @@ pub async fn get_current_personal_token(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<Json<PersonalTokenIdentityResponse>, AuthError> {
-    let user = entity::users::Entity::find_by_id(auth.user_id)
-        .one(&state.db)
+    let user = service::account::find_user(&state.db, auth.user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
     personal_token_identity(auth, user.account_kind).await
@@ -251,31 +228,11 @@ pub async fn list_personal_tokens(
 ) -> Result<Json<Vec<PersonalTokenResponse>>, AppError> {
     auth.require_session()?;
 
-    let tokens = personal_tokens::Entity::find()
-        .filter(personal_tokens::Column::UserId.eq(auth.user_id))
-        .filter(personal_tokens::Column::Revoked.eq(false))
-        // OAuth の許可の行は「連携中のアプリ」（`/v1/oauth_grants`）に出す
-        .filter(personal_tokens::Column::OauthClientId.is_null())
-        .order_by_asc(personal_tokens::Column::Name)
-        .order_by_asc(personal_tokens::Column::Id)
-        .all(&state.db)
-        .await?;
-
-    let token_ids: Vec<Uuid> = tokens.iter().map(|token| token.id).collect();
-    let mut bindings = auth::personal_token_tenant_ids_by_token(&state.db, &token_ids).await?;
-    let mut projects = auth::personal_token_project_ids_by_token(&state.db, &token_ids).await?;
-
-    // 束縛が尽きたトークン（テナントの削除・一括失効のあと）は認証でも通らないので出さない
-    let resp = tokens
+    let resp = personal_tokens::list_active(&state.db, auth.user_id)
+        .await?
         .into_iter()
-        .filter_map(|token| {
-            let tenant_ids = bindings.remove(&token.id)?;
-            let project_ids = projects.remove(&token.id).unwrap_or_default();
-            Some(PersonalTokenResponse::from_parts(
-                token,
-                tenant_ids,
-                project_ids,
-            ))
+        .map(|(token, tenant_ids, project_ids)| {
+            PersonalTokenResponse::from_parts(token, tenant_ids, project_ids)
         })
         .collect();
     Ok(Json(resp))
@@ -309,29 +266,18 @@ pub async fn create_personal_token(
     let (token_value, token_hash) =
         auth::generate_personal_token(secret).map_err(|e| AppError::Internal(e.into()))?;
 
-    let txn = state.db.begin().await?;
-    let model = personal_tokens::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        name: Set(payload.name),
-        token_last_four: Set(token_last_four(&token_value)),
-        token_hash: Set(token_hash),
-        expires_at: Set(payload.expires_at.map(Into::into)),
-        last_used_at: Set(None),
-        revoked: Set(false),
-        user_id: Set(auth.user_id),
-        scopes: Set(ScopeList(payload.scopes)),
-        oauth_client_id: Set(None),
-        project_restricted: Set(payload.project_ids.is_some()),
-    }
-    .insert(&txn)
+    let (model, project_ids) = personal_tokens::create(
+        &state.db,
+        auth.user_id,
+        payload.name,
+        &token_value,
+        token_hash,
+        payload.expires_at,
+        ScopeList(payload.scopes),
+        &tenant_ids,
+        payload.project_ids.as_deref(),
+    )
     .await?;
-    auth::bind_personal_token_tenants(&txn, model.id, &tenant_ids).await?;
-    // 検査も同じトランザクションで行う。エラーで抜ければ drop でトークンごと戻る
-    let project_ids = match &payload.project_ids {
-        Some(ids) => auth::bind_personal_token_projects(&txn, model.id, &tenant_ids, ids).await?,
-        None => Vec::new(),
-    };
-    txn.commit().await?;
 
     let mut tenant_ids = tenant_ids;
     tenant_ids.sort_unstable();
@@ -361,13 +307,8 @@ pub async fn get_personal_token(
     Path(id): Path<Uuid>,
 ) -> Result<Json<PersonalTokenResponse>, AppError> {
     auth.require_session()?;
-    let token = get_owned_token(&state, id, auth.user_id).await?;
-    let tenant_ids = auth::personal_token_tenant_ids(&state.db, token.id).await?;
-    // 束縛が尽きたトークンは一覧にも出さず認証でも通らないので、単体取得も 404 にそろえる
-    if tenant_ids.is_empty() {
-        return Err(AppError::NotFound);
-    }
-    let project_ids = auth::personal_token_project_ids(&state.db, token.id).await?;
+    let (token, tenant_ids, project_ids) =
+        personal_tokens::get(&state.db, id, auth.user_id).await?;
     let resp = PersonalTokenResponse::from_parts(token, tenant_ids, project_ids);
     Ok(Json(resp))
 }
@@ -390,15 +331,7 @@ pub async fn revoke_personal_token(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     auth.require_session()?;
-    let token = get_owned_token(&state, id, auth.user_id).await?;
-
-    if token.revoked {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let mut active: personal_tokens::ActiveModel = token.into();
-    active.revoked = Set(true);
-    active.update(&state.db).await?;
+    personal_tokens::revoke(&state.db, id, auth.user_id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

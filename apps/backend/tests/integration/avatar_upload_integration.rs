@@ -10,9 +10,9 @@
 use crate::common::{TestApp, TestUser};
 use axum::http::{StatusCode, header};
 use entity::scopes::Scope;
-use entity::users;
+use entity::{audit_logs, users};
 use reqwest::multipart::{Form, Part};
-use sea_orm::EntityTrait;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -58,6 +58,15 @@ async fn stored_key(app: &TestApp, user: &TestUser) -> Option<String> {
         .expect("find user")
         .expect("user row")
         .avatar_storage_key
+}
+
+async fn profile_audit_logs(app: &TestApp, user: &TestUser) -> Vec<audit_logs::Model> {
+    audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("user.profile.update"))
+        .filter(audit_logs::Column::ActorId.eq(Some(user.id)))
+        .all(&app.state.db)
+        .await
+        .expect("query audit logs")
 }
 
 /// 認証なし（Cookie を持たないクライアント）で配信 URL を叩く。
@@ -146,6 +155,7 @@ async fn rejects_non_image_bytes() {
     let empty = upload(&app, Vec::new()).await;
     assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
     assert_eq!(stored_key(&app, &user).await, None);
+    assert!(profile_audit_logs(&app, &user).await.is_empty());
 
     app.cleanup_user(user.id).await;
 }
@@ -375,6 +385,46 @@ async fn concurrent_avatar_uploads_keep_only_the_final_object() {
         };
         assert_eq!(get_public(&app, &key).await.status(), expected, "{key}");
     }
+
+    app.cleanup_user(user.id).await;
+}
+
+/// アップロードは、update_me と同じ形の監査ログの全部の列（IP と User-Agent を含む）を埋める。
+#[tokio::test]
+async fn upload_records_the_whole_audit_row() {
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+
+    let res = app
+        .session_client()
+        .post(format!("{}/v1/auth/me/avatar", app.base_url()))
+        .header("x-forwarded-for", "203.0.113.42")
+        .header(header::USER_AGENT, "ProfileAuditTest/1.0")
+        .multipart(avatar_form(png_of_size(64)))
+        .send()
+        .await
+        .expect("upload request");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().await.expect("body");
+
+    let logs = profile_audit_logs(&app, &user).await;
+    assert_eq!(logs.len(), 1);
+    let log = &logs[0];
+    assert_eq!(log.actor_id, Some(user.id));
+    assert_eq!(log.actor_type, audit_logs::ActorType::User);
+    assert_eq!(log.action, "user.profile.update");
+    assert_eq!(log.resource_type, "user");
+    assert_eq!(log.resource_id, user.id.to_string());
+    assert_eq!(log.tenant_id, None);
+    assert_eq!(
+        log.metadata,
+        Some(serde_json::json!({
+            "changed_fields": ["avatar_url"],
+            "username": { "before": body["username"], "after": body["username"] },
+        }))
+    );
+    assert_eq!(log.ip_address.as_deref(), Some("203.0.113.42"));
+    assert_eq!(log.user_agent.as_deref(), Some("ProfileAuditTest/1.0"));
 
     app.cleanup_user(user.id).await;
 }

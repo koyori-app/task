@@ -11,8 +11,11 @@
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use chrono::Utc;
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use uuid::Uuid;
 
 use crate::auth::AuthError;
+use entity::oauth_connections;
 
 /// セッションに持つ印の鍵（本人確認をした時刻、ミリ秒）。
 pub const REAUTH_SESSION_KEY: &str = "reauthed_at_ms";
@@ -66,6 +69,17 @@ pub fn fresh_until(reauthed_at_ms: Option<i64>, now_ms: i64, window_secs: u64) -
 pub fn remaining_secs(reauthed_at_ms: Option<i64>, now_ms: i64, window_secs: u64) -> Option<u64> {
     let until = fresh_until(reauthed_at_ms, now_ms, window_secs)?;
     u64::try_from(until.saturating_sub(now_ms) / 1000).ok()
+}
+
+/// 利用者の OAuth の連携の一覧。
+pub async fn oauth_connections_of<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<Vec<oauth_connections::Model>, DbErr> {
+    oauth_connections::Entity::find()
+        .filter(oauth_connections::Column::UserId.eq(user_id))
+        .all(db)
+        .await
 }
 
 #[cfg(test)]

@@ -10,16 +10,12 @@ use axum::{
 use axum_valid::Valid;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-};
 
 use crate::AppState;
 use crate::client_ip::ClientIp;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser};
 use crate::openapi::{CrudErrors, DesktopAuthTokenErrors, SessionAuthErrors};
-use entity::{device_tokens, users};
 use payload::desktop_auth::*;
 use service::auth::AuthError;
 use service::desktop_auth::{self, PendingCode};
@@ -89,18 +85,7 @@ pub async fn exchange_desktop_auth_token(
     let authorized_at = chrono::DateTime::from_timestamp_millis(pending.issued_at_ms)
         .filter(|_| pending.issued_at_ms > 0)
         .ok_or(AuthError::Unauthorized)?;
-    let user = users::Entity::find_by_id(pending.user_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AuthError::Unauthorized)?;
-    if user.is_bot()
-        || user.is_suspended
-        || user
-            .sessions_revoked_at
-            .is_some_and(|revoked_at| revoked_at.timestamp_millis() >= pending.issued_at_ms)
-    {
-        return Err(AuthError::Unauthorized);
-    }
+    desktop_auth::ensure_code_user(&state.db, pending.user_id, pending.issued_at_ms).await?;
 
     let (token, model) = desktop_auth::create_device_token(
         &state.db,
@@ -137,22 +122,7 @@ pub async fn list_devices(
     auth: AuthUser,
 ) -> Result<Json<Vec<DeviceToken>>, AppError> {
     auth.require_session_or_device_token()?;
-    let user = users::Entity::find_by_id(auth.user_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let mut query = device_tokens::Entity::find()
-        .filter(device_tokens::Column::UserId.eq(auth.user_id))
-        .filter(device_tokens::Column::RevokedAt.is_null())
-        .filter(device_tokens::Column::ExpiresAt.gt(Utc::now()));
-    if let Some(revoked_at) = user.sessions_revoked_at {
-        query = query.filter(device_tokens::Column::CreatedAt.gt(revoked_at));
-    }
-    let rows = query
-        .order_by_desc(device_tokens::Column::CreatedAt)
-        .order_by_desc(device_tokens::Column::Id)
-        .all(&state.db)
-        .await?;
+    let rows = desktop_auth::list_devices(&state.db, auth.user_id).await?;
     Ok(Json(rows.into_iter().map(DeviceToken::from).collect()))
 }
 
@@ -175,20 +145,10 @@ pub async fn revoke_device(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     auth.require_session_or_device_token()?;
-    let row = device_tokens::Entity::find_by_id(id)
-        .filter(device_tokens::Column::UserId.eq(auth.user_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if let AuthMethod::DeviceToken { token_id } = &auth.method
-        && *token_id != id
-    {
-        return Err(AppError::Forbidden);
-    }
-    if row.revoked_at.is_none() {
-        let mut active: device_tokens::ActiveModel = row.into();
-        active.revoked_at = Set(Some(Utc::now().into()));
-        active.update(&state.db).await?;
-    }
+    let calling_device = match &auth.method {
+        AuthMethod::DeviceToken { token_id } => Some(*token_id),
+        _ => None,
+    };
+    desktop_auth::revoke_device(&state.db, auth.user_id, id, calling_device).await?;
     Ok(StatusCode::NO_CONTENT)
 }

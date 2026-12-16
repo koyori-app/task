@@ -1,4 +1,4 @@
-use sea_orm::{ConnectionTrait, EntityTrait, prelude::Uuid};
+use sea_orm::{ConnectionTrait, prelude::Uuid};
 
 use crate::error::AppError;
 
@@ -42,10 +42,7 @@ pub async fn is_tenant_admin<C: ConnectionTrait>(
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
-    entity::tenants::Entity::find_by_id(tenant_id)
-        .one(db)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    service::tenants::find(db, tenant_id).await?;
     Ok(service::access::tenant_role(db, tenant_id, user_id)
         .await?
         .is_some_and(|role| role.can_administer()))

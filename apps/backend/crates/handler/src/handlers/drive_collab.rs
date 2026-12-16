@@ -12,7 +12,6 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{Stream, StreamExt};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -21,7 +20,7 @@ use super::drive_files::{
     ContentGuard, authorize_file_write, load_tenant_file, replace_file_content,
 };
 use crate::{AppState, error::AppError, extractors::AuthUser, openapi::CrudErrors};
-use entity::{drive_file_collab, drive_files, scopes::Scope, tenants};
+use entity::{drive_files, scopes::Scope};
 use payload::drive_collab::*;
 use payload::drive_files::DriveFileResponse;
 use service::drive::is_editable_mime;
@@ -121,22 +120,16 @@ pub async fn init_collab(
 ) -> Result<Json<CollabStateResponse>, AppError> {
     authorize(&state, &auth, tenant_id, id).await?;
     let initial = decode(&payload.state)?;
-    // ロックの順は tenants → drive_files → drive_file_collab（本文の更新と同じ）
-    let txn = state.db.begin().await?;
-    tenants::Entity::find_by_id(tenant_id)
-        .lock_exclusive()
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let locked = drive_files::Entity::find_by_id(id)
-        .filter(drive_files::Column::TenantId.eq(tenant_id))
-        .lock_exclusive()
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    authorize_file_write(&txn, &locked, &auth).await?;
-    let collab = drive_collab::init(&txn, &locked, initial, payload.schema, &payload.etag).await?;
-    txn.commit().await?;
+    let collab = drive_collab::init_locked(
+        &state.db,
+        tenant_id,
+        id,
+        auth.user_id,
+        initial,
+        payload.schema,
+        &payload.etag,
+    )
+    .await?;
     Ok(Json(state_response(collab)))
 }
 
@@ -166,26 +159,16 @@ pub async fn post_collab_update(
 ) -> Result<Json<CollabUpdateResponse>, AppError> {
     authorize(&state, &auth, tenant_id, id).await?;
     let update = decode(&payload.update)?;
-    // 状態が本文の定義元なので、flush と同じくファイル行のロックの内側で認可をやり直す。
-    // 共有ロックで、更新どうしは待たせずにファイルの移動とだけ順番をつける
-    let txn = state.db.begin().await?;
-    let locked = drive_files::Entity::find_by_id(id)
-        .filter(drive_files::Column::TenantId.eq(tenant_id))
-        .lock_shared()
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    authorize_file_write(&txn, &locked, &auth).await?;
-    let seq = drive_collab::append_update(
-        &txn,
+    let seq = drive_collab::append_update_locked(
+        &state.db,
+        tenant_id,
         id,
+        auth.user_id,
         payload.epoch,
         payload.schema,
-        auth.user_id,
         update,
     )
     .await?;
-    txn.commit().await?;
     let event = CollabEvent::Update {
         epoch: payload.epoch,
         seq,
@@ -234,14 +217,6 @@ pub async fn post_collab_awareness(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn flushed_seq(state: &AppState, id: Uuid) -> Result<i64, AppError> {
-    Ok(drive_file_collab::Entity::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .map(|row| row.flushed_seq)
-        .unwrap_or_default())
-}
-
 #[utoipa::path(
     post,
     path = "/files/{id}/collab/flush",
@@ -275,23 +250,23 @@ pub async fn flush_collab(
 
     let hash = hex::encode(Sha256::digest(payload.markdown.as_bytes()));
     // 本文が同じなら番号だけ進める（ファイルも版も変えない）
-    let txn = state.db.begin().await?;
-    let locked = drive_files::Entity::find_by_id(id)
-        .filter(drive_files::Column::TenantId.eq(tenant_id))
-        .lock_exclusive()
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if locked.content_hash.as_deref() == Some(hash.as_str()) {
-        authorize_file_write(&txn, &locked, &auth).await?;
-        drive_collab::mark_flushed(&txn, id, payload.epoch, payload.schema, payload.seq).await?;
-        txn.commit().await?;
+    if let Some(locked) = drive_collab::mark_flushed_if_unchanged(
+        &state.db,
+        tenant_id,
+        id,
+        auth.user_id,
+        &hash,
+        payload.epoch,
+        payload.schema,
+        payload.seq,
+    )
+    .await?
+    {
         return Ok(Json(CollabFlushResponse {
             file: locked.into(),
-            flushed_seq: flushed_seq(&state, id).await?,
+            flushed_seq: drive_collab::flushed_seq(&state.db, id).await?,
         }));
     }
-    drop(txn);
 
     let file = match replace_file_content(
         &state,
@@ -313,7 +288,7 @@ pub async fn flush_collab(
     };
     Ok(Json(CollabFlushResponse {
         file: DriveFileResponse::from(file),
-        flushed_seq: flushed_seq(&state, id).await?,
+        flushed_seq: drive_collab::flushed_seq(&state.db, id).await?,
     }))
 }
 
