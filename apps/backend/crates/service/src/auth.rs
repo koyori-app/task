@@ -714,10 +714,14 @@ pub async fn unbind_tenant_from_tokens<C: ConnectionTrait>(
         .lock(LockType::NoKeyUpdate)
         .all(conn)
         .await?;
-    personal_token_tenants::Entity::delete_many()
+    // トークン行のロックを待つ間に、別の要求が束縛を外していることがある。数えるのは、ここで外した分だけ
+    let unbound: std::collections::HashSet<Uuid> = personal_token_tenants::Entity::delete_many()
         .filter(personal_token_tenants::Column::TenantId.eq(tenant_id))
-        .exec(conn)
-        .await?;
+        .exec_with_returning(conn)
+        .await?
+        .into_iter()
+        .map(|binding| binding.token_id)
+        .collect();
     let still_bound: std::collections::HashSet<Uuid> = personal_token_tenants::Entity::find()
         .filter(personal_token_tenants::Column::TokenId.is_in(tokens.iter().map(|token| token.id)))
         .all(conn)
@@ -725,18 +729,19 @@ pub async fn unbind_tenant_from_tokens<C: ConnectionTrait>(
         .into_iter()
         .map(|binding| binding.token_id)
         .collect();
-    let total = tokens.len();
-    let revoked: Vec<personal_tokens::Model> = tokens
+    let (kept, revoked): (Vec<_>, Vec<_>) = tokens
         .into_iter()
-        .filter(|token| !still_bound.contains(&token.id))
-        .collect();
+        .partition(|token| still_bound.contains(&token.id));
     PersonalTokenEntity::update_many()
         .col_expr(personal_tokens::Column::Revoked, Expr::value(true))
         .filter(personal_tokens::Column::Id.is_in(revoked.iter().map(|token| token.id)))
         .exec(conn)
         .await?;
     Ok(UnboundTokens {
-        kept: total - revoked.len(),
+        kept: kept
+            .iter()
+            .filter(|token| unbound.contains(&token.id))
+            .count(),
         revoked,
     })
 }

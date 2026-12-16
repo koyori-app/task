@@ -794,6 +794,37 @@ async fn a_failed_record_rolls_the_operation_back() {
     std::fs::remove_dir_all(&dir).expect("remove dir");
 }
 
+async fn backend_pid(conn: &impl ConnectionTrait) -> i32 {
+    conn.query_one_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT pg_backend_pid() AS pid",
+    ))
+    .await
+    .expect("query pid")
+    .expect("pid row")
+    .try_get("", "pid")
+    .expect("pid")
+}
+
+/// `pid` の接続が持つロックを、ほかの接続が待ち始めるまで待つ。
+async fn wait_blocked_by(f: &Fixture, pid: i32, name: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !common::db::query_one_bool(
+            f.db(),
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE datname = current_database() AND ? = ANY(pg_blocking_pids(pid)))",
+            vec![pid.into()],
+        )
+        .await
+        .expect("blocking query")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} はロックを待つ"));
+}
+
 /// `operation` がテナント行を待っている間、所属・招待の行をまだ取っていないことを確かめる。
 /// 先に取っていると、「テナント行 → CASCADE で配下の行」と進むテナントの削除とデッドロックする。
 async fn assert_waits_without_child_rows<T, E>(
@@ -804,16 +835,7 @@ async fn assert_waits_without_child_rows<T, E>(
     E: std::fmt::Debug,
 {
     let holder = f.db().begin().await.expect("begin holder");
-    let pid: i32 = holder
-        .query_one_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            "SELECT pg_backend_pid() AS pid",
-        ))
-        .await
-        .expect("query pid")
-        .expect("pid row")
-        .try_get("", "pid")
-        .expect("pid");
+    let pid = backend_pid(&holder).await;
     let tenant = || vec![f.tenant_id.into()];
     execute_sql(
         &holder,
@@ -823,21 +845,7 @@ async fn assert_waits_without_child_rows<T, E>(
     .await;
 
     let check = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !common::db::query_one_bool(
-                f.db(),
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                    WHERE datname = current_database() AND ? = ANY(pg_blocking_pids(pid)))",
-                vec![pid.into()],
-            )
-            .await
-            .expect("blocking query")
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{name} はテナント行を待つ"));
+        wait_blocked_by(f, pid, name).await;
         execute_sql(&holder, "SET LOCAL lock_timeout = '1s'", vec![]).await;
         for table in ["tenant_members", "tenant_invitations"] {
             let sql = format!("SELECT 1 FROM {table} WHERE tenant_id = $1 FOR UPDATE");
@@ -902,4 +910,34 @@ async fn the_tenant_row_is_locked_before_members_and_invitations() {
         service::two_factor::set_tenant_require_2fa(db, Uuid::new_v4(), owner, false, no_origin())
             .await;
     assert!(matches!(missing, Err(AppError::NotFound)), "{missing:?}");
+}
+
+/// 先の一括失効のロックを待った要求は、先の要求が外した束縛を自分の件数に入れない。
+#[tokio::test]
+async fn a_concurrent_revoke_all_counts_only_what_it_unbound() {
+    let f = fixture().await;
+    let other = insert_tenant(f.db(), f.member.id).await;
+    f.app
+        .insert_pat_in_tenants(f.member.id, &[f.tenant_id, other], vec![], None)
+        .await;
+
+    let first = f.db().begin().await.expect("begin first");
+    let pid = backend_pid(&first).await;
+    let unbound = service::auth::unbind_tenant_from_tokens(&first, f.tenant_id)
+        .await
+        .expect("first unbind");
+    assert_eq!((unbound.revoked.len(), unbound.kept), (0, 1));
+
+    let second =
+        service::bots::revoke_all_tenant_tokens(f.db(), f.tenant_id, f.owner.id, no_origin());
+    let release = async {
+        wait_blocked_by(&f, pid, "後の一括失効").await;
+        first.commit().await.expect("commit first");
+    };
+    let (second, ()) = tokio::join!(second, release);
+    second.expect("second revoke");
+    let rows = f.rows().await;
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    let counts = json!({ "revoked_count": 0, "unbound_count": 0 });
+    assert_eq!(rows[0].metadata, Some(counts));
 }
