@@ -240,8 +240,8 @@ ID の取り違えを防ぐため、`ProjectAccess` は `Uuid` ではなく `com
 | `tenant_owner_id` / `tenant_owner_ids` | テナントのオーナー（`Owner` の行の利用者）。応答の `owner_id` もここから求める |
 | `is_tenant_member` | テナントに行があるか（オーナーも `Owner` の行を持つので含む） |
 | `is_project_member` | `project_members` に明示指定があるか（公開規則は見ない）。ゲストの判定にも使う |
-| `project_is_open_or_member` | 1 プロジェクトの公開規則。テナントに入れることは呼び出し側で確認済みの前提である |
-| `visible_project_ids` | 一覧系。候補をまとめて 2 クエリで解決する（件数分のクエリを避ける） |
+| `can_access_project` / `role_can_access_project` | 1 プロジェクトに入れるか。前者はテナントでのロールも引く。後者は読み込み済みのロールを受け取る。テナントに無いプロジェクトは偽になる |
+| `visible_project_ids` / `visible_among_projects` | 一覧系。候補をまとめて解決する（件数分のクエリを避ける）。後者は読み込み済みのプロジェクトを受け取る |
 | `guest_tenant_ids` | ゲストとして関わるテナントの id 集合。テナント一覧の `membership` に使う |
 | `explicit_member_project_ids` | テナント配下で明示指定されている project の id 集合。ゲストの一覧の絞り込みに使う |
 | `project_accessible_user_ids` | 通知・メンションの宛先。テナントに残っている人だけに絞る |
