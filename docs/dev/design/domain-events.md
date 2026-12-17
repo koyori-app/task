@@ -92,12 +92,12 @@ PR のリンクの解除は手の操作なので、外すたびに 1 行記録�
 | 関連（追加・解除） | `RelationAdded`、`RelationRemoved` | アクティビティだけ |
 | 説明文の版の削除 | `DescriptionRevisionDeleted` | アクティビティだけ（監査ログは呼び出し側が書く） |
 | 連携（コミットのリンク、PR のリンクと解除、マージによる完了、マージの効果の確認、Issue の取り込みと同期） | `CommitLinked`、`PullRequestLinked`、`PullRequestUnlinked`、`PullRequestMerged`、`MergeEffectsAcknowledged`、`IssueImported`、`IssueSynced` | アクティビティだけ。通知も Webhook も出さない |
+| コメント（投稿・編集・削除） | `CommentAdded`、`CommentEdited`、`CommentDeleted` | アクティビティ `comment_added`・`comment_edited`・`comment_deleted`。投稿では、名指しされた人をウォッチャーに登録して `mentioned` を通知し、残りのウォッチャー（投稿者と `mentioned` を実際に受け取った人を除く）へ `comment_added` を通知し、`comment.created` の Webhook を積む。Webhook の本文はメンションの印を今の表示名に戻したもので、呼び出し側が作って渡す。編集では新しく名指しされた人だけに `mentioned` を通知し、`comment_added` は出さない。削除はアクティビティだけ |
 
 残りの領域は、次の順に移す。
 
-1. コメント（追加・編集・削除）。メンションの通知、コメントの通知、`comment.created` の Webhook を伴う
-2. レビューと PR のマージの通知。`PullRequestEvent` を足す
-3. Issue への書き戻し。`Updated` を足し、個別の呼び出しを塞ぐ
+1. レビューと PR のマージの通知。`PullRequestEvent` を足す
+2. Issue への書き戻し。`Updated` を足し、個別の呼び出しを塞ぐ
 
 移す前の副作用は、統合テスト `domain_event_effects_integration` が操作ごとに固定している。移すときは、このテストの期待値を変えずに通す。
 
