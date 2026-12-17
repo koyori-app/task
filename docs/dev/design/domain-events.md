@@ -60,6 +60,8 @@ service クレートの `service::events` に置く。ハンドラー・ジョ�
 
 `dispatch` は `Dispatched` を返す。`pending_push` が `true` なら、要求を立てた（タスクにリンクがあった）ことを表す。呼び出し側は確定の後に `job::github_issue_sync::enqueue_push_best_effort` で書き戻しのジョブを登録する。この関数は、Issue の同期がどのホストでも無効なら何もせず、登録に失敗しても警告だけにして定期のスイープに任せる。
 
+ステータスの分類の変更と削除は、1 回の操作で多数のタスクの完了を変える。この 2 つはタスクごとに `Updated` を渡さず、`events::task::request_push_in_status` で、そのステータスに居る生存タスクのリンクの要求を 1 つの SQL で立て、`updated_at` も進める。呼ぶのは完了区分をまたぐとき（完了から完了以外へ、またはその逆）だけで、タスク行を ID 順にロックした後、`status_id` と完了を書き換える前に呼ぶ。返したタスクの ID について、ハンドラーが確定の後に書き戻しのジョブを登録する。アクティビティ・通知・Webhook は出さない。
+
 ## 1 回だけ記録する出来事
 
 連携に由来する出来事は、同じ配信の再送やジョブの再試行で何度も届く。`dispatch` は、出来事の種類・連携元の ID（コミットか PR）・タスクの ID から `dedupe_key` を作り、`task_activities.dedupe_key` の UNIQUE で 1 回だけ記録する。呼び出し側は鍵を渡さない。鍵の綴りは既存の行と照合するので変えない。
@@ -114,6 +116,7 @@ PR のリンクの解除は手の操作なので、外すたびに 1 行記録�
 | 説明文の版の削除 | `DescriptionRevisionDeleted` | アクティビティだけ（監査ログは呼び出し側が書く） |
 | 連携（コミットのリンク、PR のリンクと解除、マージによる完了、マージの効果の確認、Issue の取り込みと同期） | `CommitLinked`、`PullRequestLinked`、`PullRequestUnlinked`、`PullRequestMerged`、`MergeEffectsAcknowledged`、`IssueImported`、`IssueSynced` | アクティビティだけ。通知も Webhook も出さない |
 | Issue への書き戻し（単体更新、一括更新、担当者の完了、PR のマージ） | `Updated` | 書き戻しの要求だけ。アクティビティも通知も Webhook も出さない |
+| Issue への書き戻し（完了区分をまたぐステータスの分類の変更・削除） | なし（`request_push_in_status`） | 移ったタスクの書き戻しの要求だけ。アクティビティも通知も Webhook も出さない |
 | コメント（投稿・編集・削除） | `CommentAdded`、`CommentEdited`、`CommentDeleted` | アクティビティ `comment_added`・`comment_edited`・`comment_deleted`。投稿では、名指しされた人をウォッチャーに登録して `mentioned` を通知し、残りのウォッチャー（投稿者と `mentioned` を実際に受け取った人を除く）へ `comment_added` を通知し、`comment.created` の Webhook を積む。Webhook の本文はメンションの印を今の表示名に戻したもので、呼び出し側が作って渡す。編集では新しく名指しされた人だけに `mentioned` を通知し、`comment_added` は出さない。削除はアクティビティだけ |
 
 `PullRequestEvent` は `service::events::pull_request::dispatch` に渡す。アクティビティは積まない。

@@ -103,8 +103,9 @@ pub async fn update_status(
     auth.require_scope(entity::scopes::Scope::WriteTask)?;
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
-    let (updated, project) =
+    let (updated, project, push_task_ids) =
         service::statuses::update_status(&state.db, project_id, id, payload).await?;
+    enqueue_pushes(&state, push_task_ids).await;
     Ok(Json(ProjectStatusResponse::from_parts(updated, &project)))
 }
 
@@ -169,6 +170,20 @@ pub async fn delete_status(
     auth.require_scope(entity::scopes::Scope::WriteTask)?;
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
-    service::statuses::delete_status(&state.db, project_id, id, q.migrate_to_status_id).await?;
+    let push_task_ids =
+        service::statuses::delete_status(&state.db, project_id, id, q.migrate_to_status_id).await?;
+    enqueue_pushes(&state, push_task_ids).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 完了が変わったタスクの書き戻しのジョブを、確定の後に積む（失敗はスイープに任せる）
+async fn enqueue_pushes(state: &AppState, task_ids: Vec<Uuid>) {
+    for task_id in task_ids {
+        job::github_issue_sync::enqueue_push_best_effort(
+            &state.github_issue_sync_storage,
+            &state.settings,
+            task_id,
+        )
+        .await;
+    }
 }

@@ -498,6 +498,29 @@ async fn mark_pending_push<C: ConnectionTrait>(
     Ok(result.rows_affected > 0)
 }
 
+/// ステータスに居る生存タスクの書き戻しの要求を一括で立て、リンクのあったタスクの ID を返す。
+///
+/// ステータスの分類の変更・削除で完了が変わるときに使う。タスク行をロックした後、
+/// `status_id` を書き換える前に呼ぶ（移した後に引くと、前から居たタスクまで混ざる）。
+/// ID を引数に並べると Postgres の上限（65,535 個）を超えうるので副問い合わせにする。
+pub(crate) async fn request_push_in_status<C: ConnectionTrait>(
+    txn: &C,
+    status_id: Uuid,
+) -> Result<Vec<Uuid>, AppError> {
+    let rows = txn
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            txn.get_database_backend(),
+            "UPDATE github_issue_links SET pending_push = TRUE, updated_at = $2 \
+             WHERE task_id IN (SELECT id FROM tasks WHERE status_id = $1 AND deleted_at IS NULL) \
+             RETURNING task_id",
+            [status_id.into(), chrono::Utc::now().into()],
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| row.try_get::<Uuid>("", "task_id").map_err(Into::into))
+        .collect()
+}
+
 async fn record<C: ConnectionTrait>(
     txn: &C,
     ctx: &TaskEventContext,
