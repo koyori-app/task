@@ -38,6 +38,8 @@ pub struct ChangedFinding {
     pub target: RoundTarget,
     /// 行を書き換えたか。今と同じ値だけの直しでは `false`
     pub changed: bool,
+    /// 確定後に書き戻しのジョブを登録するタスク（繰り延べ先タスクの完了が変わったときだけ）
+    pub pending_push: Option<Uuid>,
 }
 
 /// 読み取りの視界を決める。`repo` の指定があればそれ、無ければ現在の連携先。
@@ -667,7 +669,7 @@ pub async fn transition_finding<C: ConnectionTrait + TransactionTrait>(
     // 遷移の前後を通知に載せるので、apply_transition へ渡す前に控える
     let from = finding.state;
 
-    let updated =
+    let (updated, pending_push) =
         crate::reviews::apply_transition(&txn, finding, &review, to, actor_id, note.clone())
             .await?;
 
@@ -692,6 +694,7 @@ pub async fn transition_finding<C: ConnectionTrait + TransactionTrait>(
         review,
         target,
         changed: true,
+        pending_push,
     })
 }
 
@@ -726,6 +729,7 @@ pub async fn edit_finding<C: ConnectionTrait + TransactionTrait>(
         review,
         target,
         changed,
+        pending_push: None,
     })
 }
 

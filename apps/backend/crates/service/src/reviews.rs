@@ -18,8 +18,10 @@ use sea_orm::{
     prelude::Uuid,
 };
 
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::forge::events::ForgeRepo;
 use crate::forge::integration::{self, Integration};
+use common::error::AppError;
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
     forge_integrations, forge_pull_requests, forge_repositories, project_statuses, projects,
@@ -1003,20 +1005,25 @@ async fn find_live_deferred_task<C: ConnectionTrait>(
 ///
 /// 繰り延べを往復するたびに起票すると `seq_id` と通知を消費してタスク一覧が同じ内容で
 /// 埋まるので、有効なタスクが残っていれば使い回す（仕様 §3）。
+///
+/// ステータスが変わったときだけ履歴・通知・書き戻しの要求を出す。戻り値は、確定後に
+/// 書き戻しのジョブを登録してよいか。
 async fn reopen_deferred_task<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     task: tasks::Model,
-) -> Result<(), ReviewError> {
+    actor_id: Uuid,
+) -> Result<bool, AppError> {
     let default_status = crate::statuses::default_status(db, project_id)
         .await?
         .ok_or(ReviewError::NoDefaultStatus(project_id))?;
 
-    // 完了から戻すときは、担当者ごとの完了も全員やり直しにする
-    let was_done = project_statuses::Entity::find_by_id(task.status_id)
+    let current = project_statuses::Entity::find_by_id(task.status_id)
         .one(db)
         .await?
-        .is_some_and(|status| status.is_done());
+        .ok_or(AppError::NotFound)?;
+    // 完了から戻すときは、担当者ごとの完了も全員やり直しにする
+    let was_done = current.is_done();
     let task_id = task.id;
     let mut active: tasks::ActiveModel = task.into();
     active.status_id = Set(default_status.id);
@@ -1026,20 +1033,53 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     if was_done {
         crate::task_completion::reset_assignee_completions(db, task_id).await?;
     }
-    Ok(())
+    if current.id == default_status.id {
+        return Ok(false);
+    }
+    dispatch_deferred_status_change(
+        db,
+        project_id,
+        task_id,
+        actor_id,
+        current.name,
+        default_status.name,
+    )
+    .await
+}
+
+/// 繰り延べ先タスクのステータスの変更を出来事として渡す。戻り値は書き戻しの要求を立てたか
+async fn dispatch_deferred_status_change<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    task_id: Uuid,
+    actor_id: Uuid,
+    from: String,
+    to: String,
+) -> Result<bool, AppError> {
+    let ctx = TaskEventContext {
+        project_id,
+        task_id,
+        actor_id: Some(actor_id),
+        notify: true,
+    };
+    dispatch(db, &ctx, TaskEvent::StatusChanged { from, to }).await?;
+    Ok(dispatch(db, &ctx, TaskEvent::Updated).await?.pending_push)
 }
 
 /// 繰り延べ先の通常タスクを起票する。
 ///
 /// 指摘の内容をタスク本文に写し、優先度は Low 固定。ステータスはプロジェクトの
 /// 既定ステータス（無ければエラー）。
+///
+/// 説明文は指摘の本文の写しなので、メンションの印があっても名指しの通知もウォッチャーの
+/// 登録もしない（利用者がタスクで名指ししたものではない）。
 pub async fn create_deferred_task<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     finding: &review_findings::Model,
     review: &reviews::Model,
     actor_id: Uuid,
-) -> Result<tasks::Model, ReviewError> {
+) -> Result<tasks::Model, AppError> {
     let status = crate::statuses::default_status(db, project_id)
         .await?
         .ok_or(ReviewError::NoDefaultStatus(project_id))?;
@@ -1089,6 +1129,24 @@ pub async fn create_deferred_task<C: ConnectionTrait>(
     .insert(db)
     .await?;
 
+    // リンクが無いので書き戻しの要求（Updated）は渡さない
+    dispatch(
+        db,
+        &TaskEventContext {
+            project_id,
+            task_id: task.id,
+            actor_id: Some(actor_id),
+            notify: true,
+        },
+        TaskEvent::Created {
+            task: &task,
+            status_name: &status.name,
+            assignees: &[],
+            mentioned: &[],
+        },
+    )
+    .await?;
+
     Ok(task)
 }
 
@@ -1096,11 +1154,16 @@ pub async fn create_deferred_task<C: ConnectionTrait>(
 ///
 /// 二重管理を作らないための後始末。既に消えている・見つからない場合は何もしない
 /// （指摘側のリンクは呼び出し側が NULL に戻す）。
+///
+/// 既定の完了へ移したときだけ履歴・通知・書き戻しの要求を出す。開いたまま残す・
+/// ソフト削除する・既に既定の完了に居るときは何も出さない。戻り値は、確定後に
+/// 書き戻しのジョブを登録してよいか。
 pub async fn close_deferred_task<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     task_id: Uuid,
-) -> Result<(), ReviewError> {
+    actor_id: Uuid,
+) -> Result<bool, AppError> {
     let Some(task) = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
@@ -1108,7 +1171,7 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
         .one(db)
         .await?
     else {
-        return Ok(());
+        return Ok(false);
     };
 
     let done = crate::statuses::default_done_status(db, project_id).await?;
@@ -1120,30 +1183,40 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
             task_id = %task.id,
             "deferred task still has assignees who have not completed their part; leaving it open"
         );
-        return Ok(());
+        return Ok(false);
     }
 
     let now = chrono::Utc::now();
+    let from_status_id = task.status_id;
     let mut active: tasks::ActiveModel = task.into();
     // 完了ステータスがあれば完了に、無ければソフト削除で残さない
-    match done {
+    let moved_to = match done {
         Some(status) => {
             active.status_id = Set(status.id);
             active.completed_at = Set(Some(now.into()));
+            (status.id != from_status_id).then_some(status.name)
         }
         None => {
             active.deleted_at = Set(Some(now.into()));
+            None
         }
-    }
+    };
     active.updated_at = Set(now.into());
     active.update(db).await?;
-    Ok(())
+
+    let Some(to) = moved_to else {
+        return Ok(false);
+    };
+    let from = crate::task_activities::status_name(db, from_status_id).await?;
+    dispatch_deferred_status_change(db, project_id, task_id, actor_id, from, to).await
 }
 
 /// 指摘 1 件を新しい状態へ進める（履歴の記録込み）。
 ///
 /// 呼び出し側はトランザクションを渡すこと。繰り延べ先タスクの作成・クローズが
 /// 失敗したら指摘の状態も変えない（仕様 §10 の「不整合を作らない」）。
+///
+/// 戻り値の 2 つ目は、確定後に書き戻しのジョブを登録するタスク（要求を立てたときだけ）。
 pub async fn apply_transition<C: ConnectionTrait>(
     db: &C,
     finding: review_findings::Model,
@@ -1151,7 +1224,7 @@ pub async fn apply_transition<C: ConnectionTrait>(
     to: FindingState,
     actor_id: Uuid,
     note: Option<String>,
-) -> Result<review_findings::Model, ReviewError> {
+) -> Result<(review_findings::Model, Option<Uuid>), AppError> {
     ensure_transition_allowed(db, &finding, review, to, actor_id).await?;
 
     let from = finding.state;
@@ -1160,6 +1233,7 @@ pub async fn apply_transition<C: ConnectionTrait>(
     // 繰り延べの出入りで、リンク先タスクを作る／畳む。
     // 不変条件は「常に同じ物理タスク」ではなく「同時に存在する有効なタスクは 1 件」
     let mut deferred_task_id = finding.deferred_task_id;
+    let mut pending_push = None;
     if to == FindingState::Deferred {
         // 前回のタスクが残っていれば開き直し、消えていれば代替を 1 件起票する
         let live = match finding.deferred_task_id {
@@ -1169,7 +1243,9 @@ pub async fn apply_transition<C: ConnectionTrait>(
         match live {
             Some(task) => {
                 let task_id = task.id;
-                reopen_deferred_task(db, review.project_id, task).await?;
+                if reopen_deferred_task(db, review.project_id, task, actor_id).await? {
+                    pending_push = Some(task_id);
+                }
                 deferred_task_id = Some(task_id);
             }
             None => {
@@ -1180,10 +1256,11 @@ pub async fn apply_transition<C: ConnectionTrait>(
         }
     } else if from == FindingState::Deferred
         && let Some(task_id) = finding.deferred_task_id
-    {
-        close_deferred_task(db, review.project_id, task_id).await?;
         // リンクは残す。次の繰り延べで開き直せるようにするため
         // （消えていれば代替を起票してリンクを差し替える）
+        && close_deferred_task(db, review.project_id, task_id, actor_id).await?
+    {
+        pending_push = Some(task_id);
     }
 
     let finding_id = finding.id;
@@ -1200,7 +1277,7 @@ pub async fn apply_transition<C: ConnectionTrait>(
 
     record_transition(db, finding_id, actor_id, Some(from), to, note).await?;
 
-    Ok(updated)
+    Ok((updated, pending_push))
 }
 
 /// 指摘の内容の直し（TASK-577）。`None` の欄は変えない。`file` / `line` は `Some(None)` で消す。

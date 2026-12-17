@@ -608,6 +608,15 @@ pub async fn update_review_finding_state(
     )
     .await?;
 
+    if let Some(task_id) = changed.pending_push {
+        job::github_issue_sync::enqueue_push_best_effort(
+            &state.github_issue_sync_storage,
+            &state.settings,
+            task_id,
+        )
+        .await;
+    }
+
     let target = &changed.target;
     job::review_summary::enqueue_best_effort_with_peers(
         &state.review_summary_storage,
