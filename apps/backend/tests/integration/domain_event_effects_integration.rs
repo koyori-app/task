@@ -887,6 +887,33 @@ async fn creating_a_task() {
         )
         .await;
     let task = uuid_of(&created["id"]);
+    // `take` は表ごとに分けて返すので、表をまたぐ順はここで見る
+    let order: Vec<String> = fx
+        .app
+        .state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT kind FROM ( \
+                 SELECT created_at, notification_type::text AS kind \
+                 FROM notifications WHERE task_id = $1 \
+                 UNION ALL \
+                 SELECT created_at, event_type::text FROM task_activities WHERE task_id = $1 \
+                 UNION ALL \
+                 SELECT d.created_at, d.event::text FROM webhook_deliveries d \
+                 JOIN webhooks w ON w.id = d.webhook_id WHERE w.project_id = $2 \
+             ) effects ORDER BY created_at",
+            [task.into(), fx.tp.project_id.into()],
+        ))
+        .await
+        .expect("query effect order")
+        .iter()
+        .map(|row| row.try_get("", "kind").expect("kind"))
+        .collect();
+    assert_eq!(
+        order,
+        ["assigned", "mentioned", "task_created", "task.created"]
+    );
     assert_eq!(
         fx.take().await,
         Effects {
