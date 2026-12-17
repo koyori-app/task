@@ -1652,25 +1652,6 @@ pub async fn delete_github_integration(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 書き戻しジョブを積む（ベストエフォート）。
-///
-/// 呼び出し時点で書き戻し要求はタスク更新と同じトランザクション内の
-/// `pending_push`（`service::github::sync::mark_pending_push`）として永続化済み。
-/// ここでの登録失敗は API エラーにせず、定期スイープに回収を任せる。
-pub(crate) async fn enqueue_issue_push(state: &AppState, task_id: Uuid) {
-    if !state.settings.any_forge_issue_sync_enabled() {
-        return;
-    }
-    if let Err(e) = github_issue_sync::enqueue(
-        &state.github_issue_sync_storage,
-        GithubIssueSyncJob::Push { task_id },
-    )
-    .await
-    {
-        tracing::warn!(error = %e, %task_id, "enqueue github issue push failed; sweep will retry");
-    }
-}
-
 #[axum::debug_handler]
 #[utoipa::path(
     post,

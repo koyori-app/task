@@ -6,11 +6,12 @@ use entity::review_findings::FindingState;
 use entity::{review_findings, reviews};
 use sea_orm::{ConnectionTrait, prelude::Uuid};
 
-use crate::error::AppError;
-use crate::notifications::{
+use super::notify::{
     notify_pull_request_merged, notify_review_finding_changed, notify_review_round_created,
     notify_review_round_created_to, review_finding_payload, review_round_payload,
 };
+use super::webhook::emit;
+use crate::error::AppError;
 use crate::webhooks;
 
 /// PR に起きた出来事。変更した側はこれを作って `dispatch` に渡すだけで、
@@ -59,7 +60,7 @@ pub async fn dispatch<C: ConnectionTrait>(
             // 通知と Webhook は同じ payload
             let payload = review_round_payload(txn, review, findings).await?;
             notify_review_round_created(txn, review, actor_id, &payload).await?;
-            webhooks::emit(
+            emit(
                 txn,
                 review.project_id,
                 actor_id,
@@ -79,7 +80,7 @@ pub async fn dispatch<C: ConnectionTrait>(
             let payload =
                 review_finding_payload(txn, review, finding, from, to, actor_id, note).await?;
             notify_review_finding_changed(txn, review, actor_id, &payload).await?;
-            webhooks::emit(
+            emit(
                 txn,
                 review.project_id,
                 actor_id,

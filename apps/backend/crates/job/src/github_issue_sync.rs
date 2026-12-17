@@ -66,6 +66,24 @@ pub async fn enqueue(
     Ok(())
 }
 
+/// 書き戻しのジョブを積む（ベストエフォート）。変更を確定した後に呼ぶ。
+///
+/// 書き戻しの要求は、変更と同じトランザクションで `pending_push` として残っている
+/// （`service::events::task` の `TaskEvent::Updated`）。ここで積めなくてもエラーにせず、
+/// 定期のスイープに任せる。
+pub async fn enqueue_push_best_effort(
+    storage: &GithubIssueSyncStorage,
+    settings: &Settings,
+    task_id: Uuid,
+) {
+    if !settings.any_forge_issue_sync_enabled() {
+        return;
+    }
+    if let Err(e) = enqueue(storage, GithubIssueSyncJob::Push { task_id }).await {
+        tracing::warn!(error = %e, %task_id, "enqueue github issue push failed; sweep will retry");
+    }
+}
+
 /// 取り込みはプロジェクトの今の連携先のホストへ振り分ける。設定の無いホストは読み飛ばす
 async fn import_project(state: &JobState, project_id: Uuid) -> Result<usize, anyhow::Error> {
     let current = integration::find_for_project(&state.db, project_id).await?;

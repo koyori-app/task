@@ -201,7 +201,7 @@ pub async fn complete_assignee<C: ConnectionTrait>(
         },
     )
     .await?;
-    let pending_push = crate::github::sync::mark_pending_push(txn, task_id).await?;
+    let pending_push = dispatch(txn, &ctx, TaskEvent::Updated).await?.pending_push;
     Ok(CompletionOutcome { task, pending_push })
 }
 

@@ -163,7 +163,12 @@ pub async fn bulk_update_tasks(
         {
             Ok(linked) => {
                 if linked {
-                    crate::handlers::github::enqueue_issue_push(&state, task_id).await;
+                    job::github_issue_sync::enqueue_push_best_effort(
+                        &state.github_issue_sync_storage,
+                        &state.settings,
+                        task_id,
+                    )
+                    .await;
                 }
                 updated += 1
             }

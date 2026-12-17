@@ -1,7 +1,7 @@
 //! Webhook 配信の掃き出しループ。
 //!
 //! 配信の行（`webhook_deliveries`）そのものが送信待ちの行列（outbox）で、
-//! `next_attempt_at <= now()` の行を拾って送る。積むのは `service::webhooks::emit`。
+//! `next_attempt_at <= now()` の行を拾って送る。積むのは `service::events` の dispatch。
 //! 形は `job::notification_email` と同じ（1 行ごとに短いトランザクションで確定する）。
 
 use std::net::SocketAddr;

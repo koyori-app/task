@@ -2105,3 +2105,77 @@ async fn forgejo_issue_import_and_sync() {
     )
     .await;
 }
+
+/// 書き戻しの要求を立てるのは `Updated` だけ。同じトランザクションの後段が失敗すれば、要求も記録も残らない
+#[tokio::test]
+async fn only_the_updated_event_requests_a_push() {
+    use sea_orm::TransactionTrait;
+    use service::events::task::{TaskEvent, TaskEventContext, dispatch};
+
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let member = fx.member().await;
+    let linked = fx.task(json!({})).await;
+    let unlinked = fx.task(json!({ "title": "リンクなし" })).await;
+    fx.link_issue(linked, 1).await;
+    let db = &fx.app.state.db;
+    let ctx = |task_id| TaskEventContext {
+        project_id: fx.tp.project_id,
+        task_id,
+        actor_id: Some(fx.owner.id),
+        notify: true,
+    };
+    let moved = || TaskEvent::StatusChanged {
+        from: "Todo".into(),
+        to: "In Review".into(),
+    };
+
+    // ステータスの変更だけでは立たない（レビュー待ちへの移動で、中身の無い書き戻しを走らせない）
+    let dispatched = dispatch(db, &ctx(linked), moved()).await.expect("moved");
+    assert!(!dispatched.pending_push);
+    let effects = fx.take().await;
+    assert_eq!(effects.activities.len(), 1);
+    assert!(effects.pending_push.is_empty());
+
+    // リンクの無いタスクは false
+    let dispatched = dispatch(db, &ctx(unlinked), TaskEvent::Updated)
+        .await
+        .expect("updated without a link");
+    assert!(!dispatched.pending_push);
+    assert!(fx.take().await.pending_push.is_empty());
+
+    // リンクがあれば true。要求が立ち、版が進む（`take` が版を確かめる）。ほかの副作用は無く、ジョブも積まない
+    let dispatched = dispatch(db, &ctx(linked), TaskEvent::Updated)
+        .await
+        .expect("updated");
+    assert!(dispatched.pending_push);
+    let effects = fx.take().await;
+    assert_eq!(effects.pending_push, vec![linked]);
+    assert!(effects.activities.is_empty());
+    assert!(effects.notifications.is_empty());
+    assert!(effects.deliveries.is_empty());
+    assert!(effects.push_jobs.is_empty());
+
+    // 後段の失敗（存在しない利用者へのメンション）で、要求も記録も戻る
+    let txn = db.begin().await.expect("begin");
+    dispatch(&txn, &ctx(linked), moved()).await.expect("moved");
+    let dispatched = dispatch(&txn, &ctx(linked), TaskEvent::Updated)
+        .await
+        .expect("updated");
+    assert!(dispatched.pending_push);
+    let mentioned = [member.id, Uuid::new_v4()];
+    let failed = dispatch(
+        &txn,
+        &ctx(linked),
+        TaskEvent::DescriptionMentioned {
+            mentioned: &mentioned,
+        },
+    )
+    .await;
+    assert!(failed.is_err(), "外部キー違反で失敗する");
+    txn.rollback().await.expect("rollback");
+    let effects = fx.take().await;
+    assert!(effects.activities.is_empty());
+    assert!(effects.notifications.is_empty());
+    assert!(effects.pending_push.is_empty());
+}

@@ -286,7 +286,12 @@ pub async fn update_task(
     )
     .await?;
     if linked {
-        crate::handlers::github::enqueue_issue_push(&state, task_id).await;
+        job::github_issue_sync::enqueue_push_best_effort(
+            &state.github_issue_sync_storage,
+            &state.settings,
+            task_id,
+        )
+        .await;
     }
     Ok(Json(
         build_task_detail_response(&state.db, project_id, updated, auth.user_id).await?,
@@ -548,7 +553,12 @@ pub async fn complete_assignee(
     let outcome =
         service::task_assignees::complete(&state.db, project_id, task.id, user_id).await?;
     if outcome.pending_push {
-        crate::handlers::github::enqueue_issue_push(&state, task.id).await;
+        job::github_issue_sync::enqueue_push_best_effort(
+            &state.github_issue_sync_storage,
+            &state.settings,
+            task.id,
+        )
+        .await;
     }
     Ok(Json(
         build_task_detail_response(&state.db, project_id, outcome.task, auth.user_id).await?,

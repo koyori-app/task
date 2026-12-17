@@ -293,14 +293,12 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         };
         // 書き戻しの印は完了と同じトランザクションで立ててあるので、積めなくてもスイープが拾う
         for task_id in merge_effects.iter().flatten() {
-            if let Err(e) = crate::github_issue_sync::enqueue(
+            crate::github_issue_sync::enqueue_push_best_effort(
                 &state.github_issue_sync_storage,
-                crate::github_issue_sync::GithubIssueSyncJob::Push { task_id: *task_id },
+                &state.settings,
+                *task_id,
             )
-            .await
-            {
-                tracing::warn!(error = %e, %task_id, "enqueue github issue push failed; sweep will retry");
-            }
+            .await;
         }
         tracing::info!(
             integration_id = %job.integration_id,
