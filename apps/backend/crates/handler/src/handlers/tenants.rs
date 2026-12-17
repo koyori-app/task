@@ -2,7 +2,7 @@ use axum::{
     Json,
     body::{Body, Bytes},
     extract::{FromRequest, Multipart, Path, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use axum_session::Session;
@@ -13,9 +13,11 @@ use sea_orm::prelude::Uuid;
 use crate::AppState;
 
 use crate::auth_helpers::{require_tenant_admin, require_tenant_owner_id};
+use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthMethod;
 use crate::extractors::AuthUser;
+use crate::handlers::admin_audit::audit_origin;
 use crate::openapi::{CrudErrors, TenantCreateErrors};
 use entity::scopes::Scope;
 use payload::tenants::*;
@@ -150,6 +152,8 @@ pub async fn get_tenant(
 pub async fn update_tenant(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<UpdateTenantRequest>>,
 ) -> Result<Json<TenantResponse>, AppError> {
@@ -158,9 +162,15 @@ pub async fn update_tenant(
     auth.require_scope(Scope::WriteTenant)?;
     auth.ensure_tenant_access(&state, id, None).await?;
     require_tenant_admin(&state.db, id, auth.user_id).await?;
-    let updated =
-        tenant_icon::update_tenant(&state.db, state.storage.as_ref(), id, auth.user_id, payload)
-            .await?;
+    let updated = tenant_icon::update_tenant(
+        &state.db,
+        state.storage.as_ref(),
+        id,
+        auth.user_id,
+        payload,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     let owner_id = require_tenant_owner_id(&state.db, id).await?;
     Ok(Json(TenantResponse::from_parts(updated, owner_id)))
 }
@@ -184,6 +194,8 @@ pub async fn update_tenant(
 pub async fn upload_tenant_icon(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(id): Path<Uuid>,
     request: Request,
 ) -> Result<Json<TenantResponse>, AppError> {
@@ -200,6 +212,7 @@ pub async fn upload_tenant_icon(
         id,
         auth.user_id,
         file,
+        audit_origin(&headers, &client_ip),
     )
     .await?;
     let owner_id = require_tenant_owner_id(&state.db, id).await?;
@@ -243,6 +256,8 @@ pub async fn delete_tenant(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     // テナント削除はオーナー専用操作。
@@ -251,7 +266,14 @@ pub async fn delete_tenant(
     auth.require_recent_session(&state, &session)?;
     auth.require_scope(Scope::WriteTenant)?;
     auth.ensure_tenant_owner(&state, id).await?;
-    tenants::delete_owned(&state.db, state.storage.as_ref(), id, auth.user_id).await?;
+    tenants::delete_owned(
+        &state.db,
+        state.storage.as_ref(),
+        id,
+        auth.user_id,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

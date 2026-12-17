@@ -16,8 +16,10 @@ use tracing::info;
 use uuid::Uuid;
 
 use common::settings::Settings;
+use entity::audit_logs::ActorType;
 use entity::tenant_members::TenantRole;
 use entity::{tenants, users};
+use service::audit::AuditOrigin;
 use service::tenant_invitations::{self, InvitationMail};
 
 use crate::JobState;
@@ -80,6 +82,51 @@ async fn enqueue_in(
     Ok(())
 }
 
+/// 監査ログの外部キーが取るテナント行を、招待の行より先に取る（テナントの削除と逆順にしない）。
+/// 招待の発行どうしは待たせないので、外部キーと同じ `FOR KEY SHARE` で足りる。
+async fn lock_tenant_in(tx: &mut sqlx::PgConnection, tenant_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1 FROM tenants WHERE id = $1::uuid FOR KEY SHARE")
+        .bind(tenant_id.to_string())
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// `service::audit::record` と同じ行を、ジョブの投入と同じ sqlx のトランザクションで書く。
+#[allow(clippy::too_many_arguments)]
+async fn record_audit_in(
+    tx: &mut sqlx::PgConnection,
+    action: &str,
+    tenant_id: Uuid,
+    actor_id: Uuid,
+    invitation_id: Uuid,
+    email: &str,
+    role: &str,
+    origin: AuditOrigin,
+) -> Result<(), anyhow::Error> {
+    sqlx::query(
+        "INSERT INTO audit_logs
+             (id, actor_id, actor_type, action, resource_type, resource_id, tenant_id,
+              metadata, ip_address, user_agent, created_at)
+         VALUES ($1::uuid, $2::uuid, $3, $4, 'tenant_invitation', $5, $6::uuid,
+                 $7::jsonb, $8, $9, $10::timestamptz)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(actor_id.to_string())
+    .bind(ActorType::User.to_value())
+    .bind(action)
+    .bind(invitation_id.to_string())
+    .bind(tenant_id.to_string())
+    .bind(serde_json::json!({ "tenant_id": tenant_id, "email": email, "role": role }).to_string())
+    .bind(origin.ip_address)
+    .bind(origin.user_agent)
+    // `now()` は BEGIN の時刻なので、テナント行を待った分だけ古くなり、一覧の順が実際と逆になる
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 /// 招待を発行する。同じ宛先の保留中の招待があれば、ロール・招待者・期限を更新して世代を上げる
 /// （前のリンクは通らなくなる）。送信ジョブも同じトランザクションで積む。招待の id を返す。
 pub async fn issue_and_enqueue(
@@ -88,8 +135,10 @@ pub async fn issue_and_enqueue(
     email: &str,
     role: &TenantRole,
     invited_by: Uuid,
+    origin: AuditOrigin,
 ) -> Result<Uuid, anyhow::Error> {
     let mut tx = pool.begin().await?;
+    lock_tenant_in(&mut tx, tenant_id).await?;
     let (id, generation): (String, i32) = sqlx::query_as(
         "INSERT INTO tenant_invitations
              (id, tenant_id, email, role, generation, invited_by, expires_at, created_at)
@@ -112,6 +161,17 @@ pub async fn issue_and_enqueue(
     .await?;
     let id = Uuid::parse_str(&id)?;
     enqueue_in(&mut tx, id, generation).await?;
+    record_audit_in(
+        &mut tx,
+        "tenant.invitation.create",
+        tenant_id,
+        invited_by,
+        id,
+        email,
+        &role.to_value(),
+        origin,
+    )
+    .await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -124,15 +184,17 @@ pub async fn resend_and_enqueue(
     tenant_id: Uuid,
     invitation_id: Uuid,
     resent_by: Uuid,
+    origin: AuditOrigin,
 ) -> Result<bool, anyhow::Error> {
     let mut tx = pool.begin().await?;
-    let generation: Option<(i32,)> = sqlx::query_as(
+    lock_tenant_in(&mut tx, tenant_id).await?;
+    let resent: Option<(i32, String, String)> = sqlx::query_as(
         "UPDATE tenant_invitations
          SET generation = generation + 1,
              expires_at = now() + make_interval(days => $3),
              invited_by = $4::uuid
          WHERE id = $1::uuid AND tenant_id = $2::uuid
-         RETURNING generation",
+         RETURNING generation, email, role",
     )
     .bind(invitation_id.to_string())
     .bind(tenant_id.to_string())
@@ -140,10 +202,21 @@ pub async fn resend_and_enqueue(
     .bind(resent_by.to_string())
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((generation,)) = generation else {
+    let Some((generation, email, role)) = resent else {
         return Ok(false);
     };
     enqueue_in(&mut tx, invitation_id, generation).await?;
+    record_audit_in(
+        &mut tx,
+        "tenant.invitation.resend",
+        tenant_id,
+        resent_by,
+        invitation_id,
+        &email,
+        &role,
+        origin,
+    )
+    .await?;
     tx.commit().await?;
     Ok(true)
 }

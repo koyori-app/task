@@ -41,10 +41,6 @@ pub async fn delete(
     actor_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
-    // 監査ログを削除より先に書き、同じトランザクションで確定する。
-    // 削除後に消したテナントの ID を `audit_logs.tenant_id`（外部キー）へ入れると違反になる。
-    // 先に書いておけば、削除時に外部キー（ON DELETE SET NULL）がログの tenant_id を NULL にする。
-    // 削除後も追えるよう、テナントの識別情報は metadata に残す。
     // テナント行は最初に FOR UPDATE で取る。一括失効（テナント行 → 束縛行）と逆順になるとデッドロックする。
     let txn = db.begin().await?;
     let tenant = tenants::Entity::find_by_id(id)
@@ -52,21 +48,7 @@ pub async fn delete(
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    crate::audit::record(
-        &txn,
-        actor_id,
-        "tenant.delete",
-        "tenant",
-        &id.to_string(),
-        Some(id),
-        Some(serde_json::json!({
-            "tenant_id": id,
-            "tenant_display_id": tenant.display_id,
-            "tenant_name": tenant.name,
-        })),
-        origin,
-    )
-    .await?;
+    crate::tenants::record_deletion(&txn, &tenant, actor_id, origin).await?;
     // 束縛が尽きた PAT を、束縛の Cascade より先に同じトランザクションで取り消す（`tenants::delete_owned` と同じ）
     crate::auth::unbind_tenant_from_tokens(&txn, id).await?;
     // プロジェクトも Cascade で消えるので、その画像も消す

@@ -4,11 +4,12 @@ use std::collections::HashMap;
 
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 
 use crate::access::{explicit_member_project_ids, require_can_manage_role, visible_project_ids};
+use crate::audit::{self, AuditOrigin};
 use common::db::is_postgres_unique_violation;
 use common::error::AppError;
 use common::ids::TenantId;
@@ -108,17 +109,50 @@ pub async fn user_profile<C: ConnectionTrait>(
     Ok((user, member))
 }
 
+/// メンバーの追加・ロール変更・除名を監査ログに 1 行残す。
+/// `audit_logs.tenant_id` はテナントを消すと NULL になるので、テナントの ID を metadata にも残す。
+#[allow(clippy::too_many_arguments)]
+async fn record_role_audit<C: ConnectionTrait>(
+    txn: &C,
+    actor_id: Uuid,
+    action: &str,
+    tenant_id: Uuid,
+    user: &users::Model,
+    before: Option<&TenantRole>,
+    after: Option<&TenantRole>,
+    origin: AuditOrigin,
+) -> Result<(), DbErr> {
+    audit::record(
+        txn,
+        actor_id,
+        action,
+        "user",
+        &user.id.to_string(),
+        Some(tenant_id),
+        Some(serde_json::json!({
+            "tenant_id": tenant_id,
+            "username": user.username,
+            "before": before,
+            "after": after,
+        })),
+        origin,
+    )
+    .await
+}
+
 /// テナントにメンバーを足す。既にメンバーなら `Conflict`。`Admin` として足せるのはオーナーだけ。
-pub async fn add_member<C: ConnectionTrait>(
-    db: &C,
+pub async fn add_member(
+    db: &DatabaseConnection,
     tenant_id: TenantId,
     actor_id: Uuid,
     user_id: Uuid,
     role: TenantRole,
+    origin: AuditOrigin,
 ) -> Result<(tenant_members::Model, users::Model), AppError> {
     let tenant_id: Uuid = tenant_id.into();
+    let txn = db.begin().await?;
     let user = users::Entity::find_by_id(user_id)
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
 
@@ -134,7 +168,7 @@ pub async fn add_member<C: ConnectionTrait>(
             "owner-role-not-assignable".into(),
         ));
     }
-    require_can_manage_role(db, tenant_id, actor_id, &role).await?;
+    require_can_manage_role(&txn, tenant_id, actor_id, &role).await?;
     // 二重追加は UNIQUE (tenant_id, user_id) に任せる。
     // 事前に引いてから INSERT すると、同時に 2 回追加されたときに 500 になる
     let member = match (tenant_members::ActiveModel {
@@ -146,13 +180,25 @@ pub async fn add_member<C: ConnectionTrait>(
         position: Set(None),
         team: Set(None),
     })
-    .insert(db)
+    .insert(&txn)
     .await
     {
         Ok(member) => member,
         Err(e) if is_postgres_unique_violation(&e) => return Err(AppError::Conflict),
         Err(e) => return Err(e.into()),
     };
+    record_role_audit(
+        &txn,
+        actor_id,
+        "tenant.member.add",
+        tenant_id,
+        &user,
+        None,
+        Some(&member.role),
+        origin,
+    )
+    .await?;
+    txn.commit().await?;
     Ok((member, user))
 }
 
@@ -166,9 +212,12 @@ pub async fn update_member(
     actor_id: Uuid,
     user_id: Uuid,
     payload: UpdateTenantMemberRequest,
+    origin: AuditOrigin,
 ) -> Result<(tenant_members::Model, users::Model), AppError> {
     let tenant_id: Uuid = tenant_id.into();
     let txn = db.begin().await?;
+    // 監査ログの外部キーがテナント行を取る。所属の行より先に取らないと、テナントの削除と逆順になる
+    crate::project_members::lock_membership_changes(&txn, tenant_id).await?;
     let member = find_member_for_update(&txn, tenant_id, user_id).await?;
     // オーナーの行は本人だけが触れる（Admin に所属もロールも変えさせない）
     if member.role.is_owner() && actor_id != user_id {
@@ -203,6 +252,7 @@ pub async fn update_member(
             require_can_manage_role(&txn, tenant_id, actor_id, &member.role).await?;
         }
     }
+    let before = member.role.clone();
     let mut active: tenant_members::ActiveModel = member.into();
     if let Some(role) = payload.role {
         active.role = Set(role);
@@ -217,6 +267,19 @@ pub async fn update_member(
         active.team = Set(org_profile_value(&team));
     }
     let updated = active.update(&txn).await?;
+    if before != updated.role {
+        record_role_audit(
+            &txn,
+            actor_id,
+            "tenant.member.role.change",
+            tenant_id,
+            &user,
+            Some(&before),
+            Some(&updated.role),
+            origin,
+        )
+        .await?;
+    }
     txn.commit().await?;
     Ok((updated, user))
 }
@@ -228,6 +291,7 @@ pub async fn remove_member(
     tenant_id: TenantId,
     actor_id: Uuid,
     user_id: Uuid,
+    origin: AuditOrigin,
 ) -> Result<(), AppError> {
     let tenant_id: Uuid = tenant_id.into();
     // プロジェクト側の「最後の Admin を残す」判定は、テナントに在籍している Admin だけを
@@ -268,6 +332,17 @@ pub async fn remove_member(
     tenant_members::Entity::delete_by_id(member.id)
         .exec(&txn)
         .await?;
+    record_role_audit(
+        &txn,
+        actor_id,
+        "tenant.member.remove",
+        tenant_id,
+        &user,
+        Some(&member.role),
+        None,
+        origin,
+    )
+    .await?;
     txn.commit().await?;
     Ok(())
 }

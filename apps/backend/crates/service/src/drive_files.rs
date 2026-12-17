@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use bytes::Bytes;
 use chrono::Utc;
 use common::cache::redis::RedisConnection;
+use entity::tenant_members::TenantRole;
 use entity::{drive_files, project_statuses, projects, task_attachments, tasks, tenants};
 use futures::StreamExt;
 use payload::drive_files::{
@@ -14,13 +15,14 @@ use payload::drive_files::{
 use payload::my_tasks::{MyTaskProjectInfo, MyTaskStatusInfo};
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, JoinType,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, RelationTrait,
-    TransactionSession, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    RelationTrait, TransactionSession, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 
 use crate::access::{can_access_project, visible_among_projects};
+use crate::audit::{self, AuditOrigin};
 use crate::drive::{
     DriveConfig, current_storage_type, effective_quota, lock_tenant_drive, tenant_used_bytes,
 };
@@ -30,6 +32,7 @@ use crate::drive_revisions;
 use crate::drive_task_links::{sync_body_links, unlink_body_outside_project};
 use crate::error::AppError;
 use crate::storage::{ByteStream, StorageBackend, StorageError};
+use crate::tenant_icon::lock_tenant_as;
 
 const MAX_LIST_LIMIT: u32 = 200;
 
@@ -694,12 +697,14 @@ pub async fn usage<C: ConnectionTrait>(
     })
 }
 
-/// テナントのクォータを設定する。`tenant` は呼び出し側がオーナーと確かめたもの
-pub async fn set_quota<C: ConnectionTrait>(
-    conn: &C,
-    tenant: tenants::Model,
+/// テナントのクォータを設定する。ロールはテナント行のロックの中でも確かめる。
+pub async fn set_quota(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    user_id: Uuid,
     quota_bytes: Option<i64>,
     config: &DriveConfig,
+    origin: AuditOrigin,
 ) -> Result<DriveUsageResponse, AppError> {
     if let Some(quota_bytes) = quota_bytes {
         if quota_bytes < 0 {
@@ -712,12 +717,28 @@ pub async fn set_quota<C: ConnectionTrait>(
         }
     }
 
-    let tenant_id = tenant.id;
+    let txn = db.begin().await?;
+    let tenant = lock_tenant_as(&txn, tenant_id, user_id, TenantRole::can_administer).await?;
+    let before = tenant.drive_quota_bytes;
     let mut active: tenants::ActiveModel = tenant.into();
     active.drive_quota_bytes = Set(quota_bytes);
-    let updated = active.update(conn).await?;
+    let updated = active.update(&txn).await?;
+    if before != quota_bytes {
+        audit::record(
+            &txn,
+            user_id,
+            "tenant.drive_quota.update",
+            "tenant",
+            &tenant_id.to_string(),
+            Some(tenant_id),
+            Some(serde_json::json!({ "before": before, "after": quota_bytes })),
+            origin,
+        )
+        .await?;
+    }
+    txn.commit().await?;
 
-    let used_bytes = tenant_used_bytes(conn, tenant_id).await?;
+    let used_bytes = tenant_used_bytes(db, tenant_id).await?;
     let quota = effective_quota(&updated, config);
 
     Ok(DriveUsageResponse {

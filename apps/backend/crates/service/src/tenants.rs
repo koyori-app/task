@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 
 use common::error::AppError;
@@ -13,6 +13,7 @@ use entity::{tenant_members, tenant_members::TenantRole, tenants};
 use payload::tenants::CreateTenantRequest;
 
 use crate::access::{guest_tenant_ids, tenant_owner_ids};
+use crate::audit::{self, AuditOrigin};
 use crate::storage::StorageBackend;
 use crate::{auth, project_icon, tenant_icon};
 
@@ -106,18 +107,48 @@ pub async fn list_related<C: ConnectionTrait>(
         .collect())
 }
 
+/// テナントの削除を監査ログに残す。テナント行のロックの後、削除より前に呼ぶ。
+///
+/// 削除後に消したテナントの ID を `audit_logs.tenant_id`（外部キー）へ入れると違反になる。
+/// 先に書いておけば、削除時に外部キー（ON DELETE SET NULL）がログの tenant_id を NULL にする。
+/// 削除後も追えるよう、テナントの識別情報は metadata に残す。
+pub(crate) async fn record_deletion(
+    txn: &DatabaseTransaction,
+    tenant: &tenants::Model,
+    actor_id: Uuid,
+    origin: AuditOrigin,
+) -> Result<(), DbErr> {
+    audit::record(
+        txn,
+        actor_id,
+        "tenant.delete",
+        "tenant",
+        &tenant.id.to_string(),
+        Some(tenant.id),
+        Some(serde_json::json!({
+            "tenant_id": tenant.id,
+            "tenant_display_id": tenant.display_id,
+            "tenant_name": tenant.name,
+        })),
+        origin,
+    )
+    .await
+}
+
 /// オーナーがテナントを消す。無ければ 404、オーナーでなければ 403。
 pub async fn delete_owned(
     db: &DatabaseConnection,
     storage: &dyn StorageBackend,
     id: Uuid,
     owner_id: Uuid,
+    origin: AuditOrigin,
 ) -> Result<(), AppError> {
     // 束縛が尽きた PAT を、テナントの削除（束縛の Cascade）より先に同じトランザクションで取り消す。
     // しないと、行が `revoked = false` で残って単体取得だけが空の束縛で返る。
     // 先にテナント行をロックし、一括失効（テナント行 → 束縛行）と同じ順で取る（逆順だとデッドロックする）
     let txn = db.begin().await?;
     let tenant = tenant_icon::lock_tenant_as(&txn, id, owner_id, TenantRole::is_owner).await?;
+    record_deletion(&txn, &tenant, owner_id, origin).await?;
     auth::unbind_tenant_from_tokens(&txn, id).await?;
     // プロジェクトも Cascade で消えるので、その画像も消す
     let project_icon_keys = project_icon::lock_tenant_icon_keys(&txn, id).await?;

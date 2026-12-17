@@ -681,8 +681,16 @@ pub fn token_ids_bound_to(tenant_id: Uuid) -> SelectStatement {
         .to_owned()
 }
 
+/// [`unbind_tenant_from_tokens`] の結果。はじめから取り消し済みの PAT はどちらにも入らない。
+pub struct UnboundTokens {
+    /// 束縛が残らず取り消した PAT（取り消し前の行）
+    pub revoked: Vec<personal_tokens::Model>,
+    /// ほかのテナントにも結び付いていて、束縛だけを外した PAT の数
+    pub kept: usize,
+}
+
 /// そのテナントへの束縛をすべての PAT から外し、束縛が 1 つも残らなくなった PAT を取り消す。
-/// ほかのテナントにも結び付いた PAT は生かす。取り消した PAT（取り消し前の行）を返す。
+/// ほかのテナントにも結び付いた PAT は生かす。
 ///
 /// 一括失効とテナントの削除で同じ処理を使う。テナントの削除は束縛を `ON DELETE CASCADE` で
 /// 消すので、行だけ `revoked = false` で残らないよう、テナントを消す前に同じトランザクションで呼ぶ。
@@ -698,7 +706,7 @@ pub fn token_ids_bound_to(tenant_id: Uuid) -> SelectStatement {
 pub async fn unbind_tenant_from_tokens<C: ConnectionTrait>(
     conn: &C,
     tenant_id: Uuid,
-) -> Result<Vec<personal_tokens::Model>, DbErr> {
+) -> Result<UnboundTokens, DbErr> {
     let tokens = PersonalTokenEntity::find()
         .filter(personal_tokens::Column::Id.in_subquery(token_ids_bound_to(tenant_id)))
         .filter(personal_tokens::Column::Revoked.eq(false))
@@ -706,10 +714,14 @@ pub async fn unbind_tenant_from_tokens<C: ConnectionTrait>(
         .lock(LockType::NoKeyUpdate)
         .all(conn)
         .await?;
-    personal_token_tenants::Entity::delete_many()
+    // トークン行のロックを待つ間に、別の要求が束縛を外していることがある。数えるのは、ここで外した分だけ
+    let unbound: std::collections::HashSet<Uuid> = personal_token_tenants::Entity::delete_many()
         .filter(personal_token_tenants::Column::TenantId.eq(tenant_id))
-        .exec(conn)
-        .await?;
+        .exec_with_returning(conn)
+        .await?
+        .into_iter()
+        .map(|binding| binding.token_id)
+        .collect();
     let still_bound: std::collections::HashSet<Uuid> = personal_token_tenants::Entity::find()
         .filter(personal_token_tenants::Column::TokenId.is_in(tokens.iter().map(|token| token.id)))
         .all(conn)
@@ -717,16 +729,21 @@ pub async fn unbind_tenant_from_tokens<C: ConnectionTrait>(
         .into_iter()
         .map(|binding| binding.token_id)
         .collect();
-    let orphaned: Vec<personal_tokens::Model> = tokens
+    let (kept, revoked): (Vec<_>, Vec<_>) = tokens
         .into_iter()
-        .filter(|token| !still_bound.contains(&token.id))
-        .collect();
+        .partition(|token| still_bound.contains(&token.id));
     PersonalTokenEntity::update_many()
         .col_expr(personal_tokens::Column::Revoked, Expr::value(true))
-        .filter(personal_tokens::Column::Id.is_in(orphaned.iter().map(|token| token.id)))
+        .filter(personal_tokens::Column::Id.is_in(revoked.iter().map(|token| token.id)))
         .exec(conn)
         .await?;
-    Ok(orphaned)
+    Ok(UnboundTokens {
+        kept: kept
+            .iter()
+            .filter(|token| unbound.contains(&token.id))
+            .count(),
+        revoked,
+    })
 }
 
 /// 利用者の PAT をまだ取り消していないものすべて取り消す。

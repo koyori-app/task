@@ -128,6 +128,7 @@ mod task_types_integration;
 mod task_update_concurrency_integration;
 mod tenant_admin_cleanup_integration;
 mod tenant_admin_role_integration;
+mod tenant_audit_integration;
 mod tenant_bots_integration;
 mod tenant_invitations_integration;
 mod tenant_member_role_integration;

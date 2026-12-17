@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
@@ -11,9 +11,11 @@ use sea_orm::prelude::Uuid;
 use crate::{
     AppState,
     auth_helpers::{require_tenant_admin, require_tenant_owner_id},
+    client_ip::ClientIp,
     error::AppError,
     error::ServerError,
     extractors::{AuthUser, HalfAuthedUser, LoggedInUser},
+    handlers::admin_audit::audit_origin,
     openapi::{CrudErrors, SessionAuthErrors},
 };
 use payload::auth_2fa::*;
@@ -191,6 +193,8 @@ pub async fn set_tenant_require_2fa(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(tenant_id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<Require2faPolicyRequest>>,
 ) -> Result<Json<TenantResponse>, AppError> {
@@ -198,10 +202,14 @@ pub async fn set_tenant_require_2fa(
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
     require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
 
-    let tenant = service::tenants::find(&state.db, tenant_id).await?;
-    let updated =
-        two_factor::set_tenant_require_2fa(&state.db, tenant, auth.user_id, payload.enabled)
-            .await?;
+    let updated = two_factor::set_tenant_require_2fa(
+        &state.db,
+        tenant_id,
+        auth.user_id,
+        payload.enabled,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     // 操作したのが Admin でも、応答の `owner_id` はオーナーの ID
     let owner_id = require_tenant_owner_id(&state.db, tenant_id).await?;
     Ok(Json(TenantResponse::from_parts(updated, owner_id)))

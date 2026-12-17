@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
@@ -10,8 +10,10 @@ use sea_orm::prelude::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
+use crate::client_ip::ClientIp;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser, has_tenant_access};
+use crate::handlers::admin_audit::audit_origin;
 use crate::openapi::{CrudErrors, PersonalTokenAuthErrors, SessionAuthErrors};
 use entity::scopes::ScopeList;
 use payload::personal_tokens::*;
@@ -355,6 +357,8 @@ pub async fn revoke_all_personal_tokens(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<RevokeAllPersonalTokensRequest>>,
 ) -> Result<StatusCode, AppError> {
     auth.require_recent_session(&state, &session)?;
@@ -362,6 +366,12 @@ pub async fn revoke_all_personal_tokens(
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
     require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
 
-    service::bots::revoke_all_tenant_tokens(&state.db, tenant_id, auth.user_id).await?;
+    service::bots::revoke_all_tenant_tokens(
+        &state.db,
+        tenant_id,
+        auth.user_id,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

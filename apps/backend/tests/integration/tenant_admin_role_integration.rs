@@ -559,6 +559,10 @@ async fn a_demoted_admin_cannot_restore_themselves_with_an_in_flight_request() {
         f.admin.id,
         f.admin.id,
         serde_json::from_value(json!({ "role": "Admin" })).expect("request body"),
+        service::audit::AuditOrigin {
+            ip_address: None,
+            user_agent: None,
+        },
     )
     .await;
     assert!(matches!(result, Err(AppError::Forbidden)), "{result:?}");

@@ -1,7 +1,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
@@ -10,8 +10,10 @@ use sea_orm::prelude::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
+use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
+use crate::handlers::admin_audit::audit_origin;
 use crate::openapi::CrudErrors;
 use entity::{scopes::Scope, tenant_members::TenantRole};
 use payload::tenant_members::*;
@@ -105,6 +107,8 @@ pub async fn add_member(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(tenant_id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<AddTenantMemberRequest>>,
 ) -> Result<(StatusCode, Json<TenantMemberResponse>), AppError> {
@@ -121,6 +125,7 @@ pub async fn add_member(
         auth.user_id,
         payload.user_id,
         payload.role,
+        audit_origin(&headers, &client_ip),
     )
     .await?;
 
@@ -151,6 +156,8 @@ pub async fn update_member(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path((tenant_id, user_id)): Path<(Uuid, Uuid)>,
     Valid(Json(payload)): Valid<Json<UpdateTenantMemberRequest>>,
 ) -> Result<Json<TenantMemberResponse>, AppError> {
@@ -169,6 +176,7 @@ pub async fn update_member(
         auth.user_id,
         user_id,
         payload,
+        audit_origin(&headers, &client_ip),
     )
     .await?;
     Ok(Json(TenantMemberResponse::from_parts(updated, user)))
@@ -193,14 +201,22 @@ pub async fn update_member(
 pub async fn remove_member(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path((tenant_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
     auth.require_scope(Scope::WriteTenant)?;
     auth.ensure_tenant_access(&state, tenant_id, None).await?;
     require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
 
-    service::tenant_members::remove_member(&state.db, tenant_id.into(), auth.user_id, user_id)
-        .await?;
+    service::tenant_members::remove_member(
+        &state.db,
+        tenant_id.into(),
+        auth.user_id,
+        user_id,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
