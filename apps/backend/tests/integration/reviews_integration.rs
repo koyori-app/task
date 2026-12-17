@@ -12,6 +12,7 @@
 // - 繰り延べの重大度制約: High / Medium を deferred にしようとすると拒否され、マージ可否が「可」に変わらない（対照: Low / Nit は成功し、通常タスクが起票される）
 // - 繰り延べの往復: deferred → open → deferred で同じ `deferred_task_id` が再オープンされる。対照: リンク先のタスクを削除してから再繰り延べするとリンクが差し替わり、削除済みタスクが復活しない
 // - 繰り延べ先の担当者ごとの完了: 設定 on で未完了の担当者が残るタスクは、指摘を閉じても完了にならない（対照: 全員完了なら完了する）。完了から開き直すと担当者の完了は全員分消える
+// - 繰り延べ先タスクの出来事（TASK-775）: 起票で `task_created` と `task.created` が 1 つずつ残る。取り消しと再繰り延べでステータスが変われば `status_changed`・ウォッチャー（操作者を除く）への通知・書き戻しの要求が出る。対照: ステータスが変わらない・開いたまま残す・ソフト削除するときと、写したメンションでは何も出ない。拒否した繰り延べと同時の 2 本目は何も残さない
 // - 戻り遷移: fixed → open の差し戻しはレビュー側のみ（レビュー側でない利用者は 403、対照: レビュワーは成功）。verified からの遷移はすべて拒否（終端）
 // - 引き継ぎ（TASK-495）: 元 PR の未解決（open / fixed）の指摘だけが、引き継ぎ先の新しいラウンド（作成者・head は元のまま、`carried_by` は引き継いだ人）へ写り、元 PR は変わらない
 // - 引き継ぎのレビュー扱い: 写しのラウンドはレビューに数えない（写しだけの PR は未レビュー。対照: レビュー済みの PR へ Low だけを引き継いでも最新の head は変わらず、マージ可のまま）
@@ -30,11 +31,13 @@ use crate::common::TestApp;
 use axum::http::StatusCode;
 use entity::scopes::Scope;
 use entity::{
-    forge_integrations, project_statuses, review_finding_edits, review_findings, reviews,
-    task_assignees, tasks, tenant_members,
+    forge_integrations, github_issue_links, notifications, project_statuses, projects,
+    review_finding_edits, review_findings, reviews, task_activities, task_assignees, task_watchers,
+    tasks, tenant_members, webhook_deliveries,
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    prelude::Uuid,
 };
 
 // レビュー指摘管理（#623 の仕様）の統合テスト。
@@ -77,7 +80,10 @@ impl Fixture {
 /// レビュワー（テナントオーナー）と修正者（テナントメンバー）がいるプロジェクト。
 /// 繰り延べ先タスクの作成に必要な既定ステータスと完了ステータスも用意する。
 async fn setup() -> Fixture {
-    let mut app = TestApp::new().await;
+    setup_on(TestApp::new().await).await
+}
+
+async fn setup_on(mut app: TestApp) -> Fixture {
     let reviewer = app.insert_user_default().await;
     let developer = app.insert_user_default().await;
     let tp = app.insert_tenant_project(reviewer.id).await;
@@ -3575,6 +3581,489 @@ async fn pull_request_rows_of_unlinked_projects_have_no_repository() {
             "{key} は null: {row:?}"
         );
     }
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+// ---- 繰り延べ先タスクの履歴・通知・Webhook・書き戻しの要求（TASK-775） ----
+
+/// `task.created` を購読する Webhook を作り、その ID を返す。
+async fn subscribe_task_created(fx: &Fixture) -> Uuid {
+    let res = fx
+        .app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/webhooks",
+                fx.tenant_id, fx.project_id
+            ),
+            serde_json::json!({
+                "url": "https://203.0.113.10/api/webhooks/1/x",
+                "secret": "0123456789abcdef-secret",
+                "events": ["task.created"],
+                "format": "json",
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    json(res).await["id"]
+        .as_str()
+        .expect("webhook id")
+        .parse()
+        .expect("uuid")
+}
+
+async fn deferred_task_of(res: reqwest::Response) -> Uuid {
+    assert_eq!(res.status(), StatusCode::OK, "繰り延べは通る");
+    json(res).await["deferred_task_id"]
+        .as_str()
+        .expect("繰り延べ先タスク")
+        .parse()
+        .expect("uuid")
+}
+
+/// タスクの履歴を (種別, 操作者) で返す
+async fn activities_of(fx: &Fixture, task_id: Uuid) -> Vec<(String, Option<Uuid>)> {
+    task_activities::Entity::find()
+        .filter(task_activities::Column::TaskId.eq(task_id))
+        .all(&fx.app.state.db)
+        .await
+        .expect("activities")
+        .into_iter()
+        .map(|row| (row.event_type, row.user_id))
+        .collect()
+}
+
+fn count_of(activities: &[(String, Option<Uuid>)], event_type: &str) -> usize {
+    activities.iter().filter(|(t, _)| t == event_type).count()
+}
+
+/// その利用者へのタスクの通知の件数（種別ごと）
+async fn notifications_of(fx: &Fixture, user_id: Uuid, task_id: Uuid, kind: &str) -> usize {
+    notifications::Entity::find()
+        .filter(notifications::Column::UserId.eq(user_id))
+        .filter(notifications::Column::TaskId.eq(task_id))
+        .filter(notifications::Column::NotificationType.eq(kind))
+        .all(&fx.app.state.db)
+        .await
+        .expect("notifications")
+        .len()
+}
+
+async fn watch(fx: &Fixture, task_id: Uuid, user_id: Uuid) {
+    task_watchers::ActiveModel {
+        task_id: Set(task_id),
+        user_id: Set(user_id),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .expect("insert watcher");
+}
+
+/// タスクを Issue に直接結ぶ（要求は立てずに置く）
+async fn link_issue(fx: &Fixture, integration_id: Uuid, task_id: Uuid, number: i32) {
+    github_issue_links::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(fx.project_id),
+        integration_id: Set(integration_id),
+        task_id: Set(task_id),
+        github_number: Set(number),
+        synced_hash: Set("synced".into()),
+        github_updated_at: Set(chrono::Utc::now().into()),
+        pending_push: Set(false),
+        updated_at: Set(chrono::Utc::now().into()),
+        github_state: Set(github_issue_links::IssueState::Open),
+        last_synced_at: Set(None),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .expect("insert issue link");
+}
+
+async fn pending_push(fx: &Fixture, task_id: Uuid) -> bool {
+    github_issue_links::Entity::find()
+        .filter(github_issue_links::Column::TaskId.eq(task_id))
+        .one(&fx.app.state.db)
+        .await
+        .expect("query link")
+        .expect("link row")
+        .pending_push
+}
+
+async fn clear_pending_push(fx: &Fixture, task_id: Uuid) {
+    github_issue_links::Entity::update_many()
+        .col_expr(
+            github_issue_links::Column::PendingPush,
+            sea_orm::sea_query::Expr::value(false),
+        )
+        .filter(github_issue_links::Column::TaskId.eq(task_id))
+        .exec(&fx.app.state.db)
+        .await
+        .expect("clear pending_push");
+}
+
+/// 書き戻しのジョブの件数（タスクごと）
+async fn push_jobs(fx: &Fixture, task_id: Uuid) -> i64 {
+    fx.app
+        .state
+        .db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*)::bigint AS n FROM apalis.jobs \
+             WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+            [
+                job::github_issue_sync::QUEUE_NAME.into(),
+                format!("%{task_id}%").into(),
+            ],
+        ))
+        .await
+        .expect("query jobs")
+        .expect("row")
+        .try_get::<i64>("", "n")
+        .expect("n")
+}
+
+async fn set_task_status(fx: &Fixture, task_id: Uuid, status_id: Uuid) {
+    let mut active: tasks::ActiveModel = task_row(fx, task_id).await.into();
+    active.status_id = Set(status_id);
+    active.update(&fx.app.state.db).await.expect("move task");
+}
+
+async fn status_id_of(fx: &Fixture, name: &str) -> Uuid {
+    project_statuses::Entity::find()
+        .filter(project_statuses::Column::ProjectId.eq(fx.project_id))
+        .filter(project_statuses::Column::Name.eq(name))
+        .one(&fx.app.state.db)
+        .await
+        .expect("query status")
+        .expect("status row")
+        .id
+}
+
+/// プロジェクトのタスク・その履歴・`task.created` の配信行の件数
+async fn project_task_effects(fx: &Fixture, webhook_id: Uuid) -> (usize, usize, usize) {
+    let db = &fx.app.state.db;
+    let task_ids: Vec<Uuid> = tasks::Entity::find()
+        .filter(tasks::Column::ProjectId.eq(fx.project_id))
+        .all(db)
+        .await
+        .expect("tasks")
+        .into_iter()
+        .map(|task| task.id)
+        .collect();
+    let activities = task_activities::Entity::find()
+        .filter(task_activities::Column::TaskId.is_in(task_ids.clone()))
+        .all(db)
+        .await
+        .expect("activities")
+        .len();
+    let deliveries = webhook_deliveries::Entity::find()
+        .filter(webhook_deliveries::Column::WebhookId.eq(webhook_id))
+        .all(db)
+        .await
+        .expect("deliveries")
+        .len();
+    (task_ids.len(), activities, deliveries)
+}
+
+/// 繰り延べで起票したタスクにも、通常の作成と同じ履歴と Webhook が残る。
+#[tokio::test]
+async fn deferring_records_task_created_and_emits_the_webhook() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let webhook_id = subscribe_task_created(&fx).await;
+    let (_, finding_id) = submit_round(&fx, 730, "low", "命名が揺れている").await;
+
+    let task_id = deferred_task_of(transition(&fx, &finding_id, "deferred").await).await;
+
+    assert_eq!(
+        activities_of(&fx, task_id).await,
+        vec![("task_created".to_string(), Some(fx.reviewer.id))],
+        "task_created が操作者つきで 1 行"
+    );
+    let deliveries = webhook_deliveries::Entity::find()
+        .filter(webhook_deliveries::Column::WebhookId.eq(webhook_id))
+        .all(&fx.app.state.db)
+        .await
+        .expect("deliveries");
+    assert_eq!(deliveries.len(), 1, "task.created の配信行が 1 行");
+    let delivery = &deliveries[0];
+    assert_eq!(delivery.event, "task.created");
+    assert_eq!(delivery.actor_id, Some(fx.reviewer.id));
+    assert_eq!(delivery.payload["task"]["id"], task_id.to_string());
+    assert_eq!(delivery.payload["task"]["status"], "Todo");
+    assert_eq!(delivery.payload["task"]["assignees"], serde_json::json!([]));
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 取り消しと再繰り延べでステータスが変われば、履歴・ウォッチャーへの通知・書き戻しの要求が出る。
+#[tokio::test]
+async fn reverting_and_deferring_again_record_status_changes() {
+    let mut fx = setup_on(TestApp::new_with_github().await).await;
+    fx.login(&fx.reviewer.clone()).await;
+    let integration_id = link_repo(&fx, "acme", "backend").await;
+    let (_, finding_id) = submit_round(&fx, 731, "low", "命名が揺れている").await;
+    let task_id = deferred_task_of(transition(&fx, &finding_id, "deferred").await).await;
+    watch(&fx, task_id, fx.reviewer.id).await;
+    watch(&fx, task_id, fx.developer.id).await;
+    link_issue(&fx, integration_id, task_id, 1).await;
+
+    assert_eq!(
+        transition(&fx, &finding_id, "open").await.status(),
+        StatusCode::OK
+    );
+    let activities = activities_of(&fx, task_id).await;
+    assert_eq!(count_of(&activities, "status_changed"), 1, "{activities:?}");
+    assert!(activities.contains(&("status_changed".to_string(), Some(fx.reviewer.id))));
+    assert_eq!(
+        notifications_of(&fx, fx.developer.id, task_id, "status_changed").await,
+        1,
+        "ウォッチャーに届く"
+    );
+    assert_eq!(
+        notifications_of(&fx, fx.reviewer.id, task_id, "status_changed").await,
+        0,
+        "操作者には届かない"
+    );
+    assert!(pending_push(&fx, task_id).await, "完了を Issue へ書き戻す");
+    assert!(
+        push_jobs(&fx, task_id).await >= 1,
+        "確定後にジョブを登録する"
+    );
+
+    clear_pending_push(&fx, task_id).await;
+    let reopened = deferred_task_of(transition(&fx, &finding_id, "deferred").await).await;
+    assert_eq!(reopened, task_id, "同じタスクを開き直す");
+    let activities = activities_of(&fx, task_id).await;
+    assert_eq!(count_of(&activities, "status_changed"), 2, "{activities:?}");
+    assert_eq!(
+        notifications_of(&fx, fx.developer.id, task_id, "status_changed").await,
+        2
+    );
+    assert_eq!(
+        notifications_of(&fx, fx.reviewer.id, task_id, "status_changed").await,
+        0
+    );
+    assert!(pending_push(&fx, task_id).await, "開き直しも書き戻す");
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 説明文は指摘の本文の写しなので、メンションの印があっても名指しの通知もウォッチャーの登録もしない。
+#[tokio::test]
+async fn deferring_does_not_notify_mentions_copied_from_the_finding() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let res = fx
+        .app
+        .post_json_with_session(
+            &fx.reviews_path(),
+            serde_json::json!({
+                "pr_number": 732,
+                "head_sha": "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e",
+                "summary": "総評",
+                "findings": [{
+                    "severity": "low",
+                    "title": "命名が揺れている",
+                    "body": format!("<@{}> の確認が要る", fx.developer.id),
+                }],
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let finding_id = json(res).await["findings"][0]["id"]
+        .as_str()
+        .expect("finding id")
+        .to_string();
+
+    let task_id = deferred_task_of(transition(&fx, &finding_id, "deferred").await).await;
+
+    assert!(
+        task_row(&fx, task_id)
+            .await
+            .description
+            .unwrap_or_default()
+            .contains(&fx.developer.id.to_string()),
+        "印は説明文に写る"
+    );
+    assert_eq!(
+        count_of(&activities_of(&fx, task_id).await, "task_created"),
+        1
+    );
+    assert_eq!(
+        notifications_of(&fx, fx.developer.id, task_id, "mentioned").await,
+        0,
+        "写した印では名指ししない"
+    );
+    let watchers = task_watchers::Entity::find()
+        .filter(task_watchers::Column::TaskId.eq(task_id))
+        .all(&fx.app.state.db)
+        .await
+        .expect("watchers");
+    assert!(
+        watchers.is_empty(),
+        "ウォッチャーに登録しない: {watchers:?}"
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// ステータスが実際に変わらない取り消し・再繰り延べでは、タスクの履歴・通知・要求を出さない。
+#[tokio::test]
+async fn deferred_task_events_are_skipped_when_the_status_does_not_change() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let integration_id = link_repo(&fx, "acme", "backend").await;
+    let (todo, done) = (
+        status_id_of(&fx, "Todo").await,
+        status_id_of(&fx, "Done").await,
+    );
+    let quiet = |activities: Vec<(String, Option<Uuid>)>| {
+        assert_eq!(count_of(&activities, "status_changed"), 0, "{activities:?}");
+    };
+
+    // 手で既定の完了へ移した後の取り消し → 手で既定へ戻した後の再繰り延べ
+    let (_, moved) = submit_round(&fx, 733, "low", "手で動かす").await;
+    let moved_task = deferred_task_of(transition(&fx, &moved, "deferred").await).await;
+    watch(&fx, moved_task, fx.developer.id).await;
+    link_issue(&fx, integration_id, moved_task, 1).await;
+    set_task_status(&fx, moved_task, done).await;
+    assert_eq!(
+        transition(&fx, &moved, "open").await.status(),
+        StatusCode::OK
+    );
+    quiet(activities_of(&fx, moved_task).await);
+    assert!(!pending_push(&fx, moved_task).await);
+    set_task_status(&fx, moved_task, todo).await;
+    assert_eq!(
+        deferred_task_of(transition(&fx, &moved, "deferred").await).await,
+        moved_task
+    );
+    quiet(activities_of(&fx, moved_task).await);
+    assert!(!pending_push(&fx, moved_task).await);
+    assert_eq!(
+        notifications_of(&fx, fx.developer.id, moved_task, "status_changed").await,
+        0
+    );
+
+    // 未完了の担当者が残る取り消し（開いたまま残す）
+    let (_, pending) = submit_round(&fx, 734, "low", "担当者が残る").await;
+    let pending_task = deferred_task_of(transition(&fx, &pending, "deferred").await).await;
+    watch(&fx, pending_task, fx.developer.id).await;
+    link_issue(&fx, integration_id, pending_task, 2).await;
+    require_all_assignees(&fx, pending_task, &[(fx.developer.id, false)]).await;
+    assert_eq!(
+        transition(&fx, &pending, "open").await.status(),
+        StatusCode::OK
+    );
+    quiet(activities_of(&fx, pending_task).await);
+    assert!(!pending_push(&fx, pending_task).await);
+    assert_eq!(
+        notifications_of(&fx, fx.developer.id, pending_task, "status_changed").await,
+        0
+    );
+
+    // 完了先が無くソフト削除になる取り消し
+    let (_, dropped) = submit_round(&fx, 735, "low", "完了先が無い").await;
+    let dropped_task = deferred_task_of(transition(&fx, &dropped, "deferred").await).await;
+    watch(&fx, dropped_task, fx.developer.id).await;
+    link_issue(&fx, integration_id, dropped_task, 3).await;
+    let mut project: projects::ActiveModel = projects::Entity::find_by_id(fx.project_id)
+        .one(&fx.app.state.db)
+        .await
+        .expect("query project")
+        .expect("project row")
+        .into();
+    project.default_done_status_id = Set(None);
+    project.update(&fx.app.state.db).await.expect("unset done");
+    assert_eq!(
+        transition(&fx, &dropped, "open").await.status(),
+        StatusCode::OK
+    );
+    assert!(
+        task_row(&fx, dropped_task).await.deleted_at.is_some(),
+        "ソフト削除する"
+    );
+    quiet(activities_of(&fx, dropped_task).await);
+    assert!(!pending_push(&fx, dropped_task).await);
+    assert_eq!(
+        notifications_of(&fx, fx.developer.id, dropped_task, "status_changed").await,
+        0
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 拒否した繰り延べでは、タスク・履歴・配信行を残さない。応答の文言は今までどおり。
+#[tokio::test]
+async fn rejected_deferrals_leave_no_task_events() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let webhook_id = subscribe_task_created(&fx).await;
+
+    let (_, high) = submit_round(&fx, 736, "high", "認可が抜けている").await;
+    let res = transition(&fx, &high, "deferred").await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json(res).await["message"],
+        "high の指摘は繰り延べられません（繰り延べは low / nit のみ。マージ前に解消するか、指摘自体を取り下げてください）"
+    );
+    assert_eq!(project_task_effects(&fx, webhook_id).await, (0, 0, 0));
+
+    let mut project: projects::ActiveModel = projects::Entity::find_by_id(fx.project_id)
+        .one(&fx.app.state.db)
+        .await
+        .expect("query project")
+        .expect("project row")
+        .into();
+    project.default_status_id = Set(None);
+    project
+        .update(&fx.app.state.db)
+        .await
+        .expect("unset default");
+    let (_, low) = submit_round(&fx, 737, "low", "命名が揺れている").await;
+    let res = transition(&fx, &low, "deferred").await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        json(res).await["message"],
+        "プロジェクトに既定ステータスが無いため、繰り延べ先のタスクを作れません"
+    );
+    assert_eq!(project_task_effects(&fx, webhook_id).await, (0, 0, 0));
+    assert_eq!(
+        finding_row(&fx, &low).await.state,
+        review_findings::FindingState::Open
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 同じ指摘へ同時に 2 本の繰り延べを送っても、タスクと task_created は 1 つだけ。
+#[tokio::test]
+async fn concurrent_deferrals_create_one_task() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let webhook_id = subscribe_task_created(&fx).await;
+    let (_, finding_id) = submit_round(&fx, 738, "low", "命名が揺れている").await;
+
+    let (a, b) = tokio::join!(
+        transition(&fx, &finding_id, "deferred"),
+        transition(&fx, &finding_id, "deferred"),
+    );
+    let mut statuses = vec![a.status(), b.status()];
+    statuses.sort();
+    assert_eq!(statuses, vec![StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(
+        project_task_effects(&fx, webhook_id).await,
+        (1, 1, 1),
+        "タスク・task_created・配信行は 1 つずつ"
+    );
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
