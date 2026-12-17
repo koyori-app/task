@@ -11,8 +11,7 @@ use entity::{task_assignees, tasks};
 use payload::tasks::AddAssigneeRequest;
 
 use crate::access::require_project_access;
-use crate::notifications::notify_assigned;
-use crate::task_activities::record_activity;
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::task_completion;
 
 pub async fn list<C: ConnectionTrait>(
@@ -57,18 +56,17 @@ pub async fn add(
     }
     .insert(&txn)
     .await?;
-    record_activity(
-        &txn,
+    let ctx = TaskEventContext {
+        project_id,
         task_id,
-        Some(actor_id),
-        "assignee_added",
-        serde_json::json!({
-            "user_id": payload.user_id,
-            "role": role,
-        }),
-    )
-    .await?;
-    notify_assigned(&txn, project_id, task_id, payload.user_id, actor_id, &role).await?;
+        actor_id: Some(actor_id),
+        notify: true,
+    };
+    let event = TaskEvent::AssigneeAdded {
+        user_id: payload.user_id,
+        role: Some(role),
+    };
+    dispatch(&txn, &ctx, event).await?;
     txn.commit().await?;
     Ok(assignee)
 }
@@ -115,14 +113,13 @@ pub async fn remove(
     task_assignees::Entity::delete_by_id(assignee.id)
         .exec(&txn)
         .await?;
-    record_activity(
-        &txn,
+    let ctx = TaskEventContext {
+        project_id,
         task_id,
-        Some(actor_id),
-        "assignee_removed",
-        serde_json::json!({ "user_id": user_id }),
-    )
-    .await?;
+        actor_id: Some(actor_id),
+        notify: true,
+    };
+    dispatch(&txn, &ctx, TaskEvent::AssigneeRemoved { user_id }).await?;
     txn.commit().await?;
     Ok(())
 }

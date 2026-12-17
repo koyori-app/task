@@ -20,6 +20,7 @@ use sea_orm::{ActiveEnum, ColumnTrait, QueryFilter};
 
 use crate::access::{is_tenant_admin, require_project_access};
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::notifications::{notify_assigned, notify_description_mentioned};
 use crate::task_activities::{extract_mentions, record_activity};
 use crate::webhooks;
@@ -476,20 +477,23 @@ pub async fn set_archived(
     actor_id: Uuid,
     archived: bool,
 ) -> Result<tasks::Model, AppError> {
-    let task_id = task.id;
+    let ctx = TaskEventContext {
+        project_id: task.project_id,
+        task_id: task.id,
+        actor_id: Some(actor_id),
+        notify: true,
+    };
     let txn = db.begin().await?;
     let mut active: tasks::ActiveModel = task.into();
     active.is_archived = Set(archived);
     active.updated_at = Set(chrono::Utc::now().into());
     let updated = active.update(&txn).await?;
-    record_activity(
-        &txn,
-        task_id,
-        Some(actor_id),
-        if archived { "archived" } else { "unarchived" },
-        serde_json::json!({}),
-    )
-    .await?;
+    let event = if archived {
+        TaskEvent::Archived
+    } else {
+        TaskEvent::Unarchived
+    };
+    dispatch(&txn, &ctx, event).await?;
     txn.commit().await?;
     Ok(updated)
 }
