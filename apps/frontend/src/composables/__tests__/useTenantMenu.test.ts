@@ -116,10 +116,11 @@ describe('useTenantMenu', () => {
   it.each([
     ['the owner', { membership: 'Owner' }],
     ['an Admin', { membership: 'Member', member_role: 'Admin' }],
-  ] as const)('shows the tenant settings and security links to %s', (_name, role) => {
+  ] as const)('shows the tenant settings, security and audit log links to %s', (_name, role) => {
     expect(values(setup({ ...alpha, ...role }))).toEqual([
       'settings',
       'security',
+      'audit-logs',
       'members',
       'copy-id',
     ]);
@@ -129,10 +130,11 @@ describe('useTenantMenu', () => {
     ['a Member', { membership: 'Member', member_role: 'Member' }],
     ['a Viewer', { membership: 'Member', member_role: 'Viewer' }],
     ['a guest', { membership: 'Guest' }],
-  ] as const)('hides the tenant settings and security links from %s', (_name, role) => {
+  ] as const)('hides the tenant settings, security and audit log links from %s', (_name, role) => {
     const items = values(setup({ ...alpha, ...role }, 'owner-1'));
     expect(items).not.toContain('settings');
     expect(items).not.toContain('security');
+    expect(items).not.toContain('audit-logs');
   });
 
   it('navigates within the app for the tenant in the URL', () => {
@@ -142,10 +144,12 @@ describe('useTenantMenu', () => {
     menu.onSelect('settings');
     menu.onSelect('members');
     menu.onSelect('security');
+    menu.onSelect('audit-logs');
 
     expect(navigate).toHaveBeenNthCalledWith(1, '/alpha/settings');
     expect(navigate).toHaveBeenNthCalledWith(2, '/alpha/settings/members');
     expect(navigate).toHaveBeenNthCalledWith(3, '/alpha/settings/security');
+    expect(navigate).toHaveBeenNthCalledWith(4, '/alpha/settings/audit-logs');
     expect(assign).not.toHaveBeenCalled();
   });
 
@@ -153,6 +157,7 @@ describe('useTenantMenu', () => {
     ['settings', '/beta/settings'],
     ['members', '/beta/settings/members'],
     ['security', '/beta/settings/security'],
+    ['audit-logs', '/beta/settings/audit-logs'],
   ])('switches the tenant with client navigation for %s', (item, href) => {
     const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     const menu = setup(beta, 'owner-1');

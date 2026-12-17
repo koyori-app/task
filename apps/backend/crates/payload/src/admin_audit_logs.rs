@@ -25,7 +25,7 @@ pub struct AuditLogQuery {
     pub cursor: Option<String>,
 }
 
-fn default_limit() -> u64 {
+pub(crate) fn default_limit() -> u64 {
     50
 }
 

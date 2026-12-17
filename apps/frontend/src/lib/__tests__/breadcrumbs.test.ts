@@ -15,6 +15,7 @@ describe('パンくずのルート台帳', () => {
     ['/acme/settings', 'テナント設定'],
     ['/acme/settings/members', 'メンバー'],
     ['/acme/settings/security', 'セキュリティ'],
+    ['/acme/settings/audit-logs', '監査ログ'],
     ['/acme/projects/new', 'プロジェクト作成'],
     ['/acme/users/u-1', 'プロフィール'],
     ['/acme/projects/ENG/tasks', ''],
