@@ -16,14 +16,12 @@ use entity::{
     task_labels, tasks,
 };
 use payload::tasks::{BulkCreateTasksRequest, CreateTaskRequest};
-use sea_orm::{ActiveEnum, ColumnTrait, QueryFilter};
+use sea_orm::{ColumnTrait, QueryFilter};
 
 use crate::access::{is_tenant_admin, require_project_access};
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
-use crate::notifications::{notify_assigned, notify_description_mentioned};
-use crate::task_activities::{extract_mentions, record_activity};
-use crate::webhooks;
+use crate::task_activities::extract_mentions;
 
 /// プロジェクト内の次の連番を採番する。
 /// 行ロックで直列化するため、必ずトランザクション上で呼ぶこと。
@@ -201,15 +199,6 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         }
         .insert(txn)
         .await?;
-        notify_assigned(
-            txn,
-            ctx.project_id,
-            model.id,
-            a.user_id,
-            ctx.actor_id,
-            &a.role,
-        )
-        .await?;
     }
     // 作成直後の担当者はみな未完了なので、全員の完了が必要なら完了ステータスでは作れない
     if status.is_done() {
@@ -253,43 +242,23 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         .await?;
 
     // 説明文のメンション。宛先の境はコメントと同じ（`service::mentions`）。自分自身は通知しない
-    if let Some(description) = model.description.as_deref() {
-        let mentioned = extract_mentions(txn, description, ctx.project_id).await?;
-        notify_description_mentioned(txn, ctx.project_id, model.id, &mentioned, ctx.actor_id)
-            .await?;
-    }
-
-    record_activity(
-        txn,
-        model.id,
-        Some(ctx.actor_id),
-        "task_created",
-        serde_json::json!({}),
-    )
-    .await?;
-    webhooks::emit(
-        txn,
-        ctx.project_id,
-        ctx.actor_id,
-        webhooks::EVENT_TASK_CREATED,
-        serde_json::json!({
-            "task": {
-                "id": model.id,
-                "seq_id": model.seq_id,
-                "title": &model.title,
-                "priority": model.priority.to_value(),
-                "status": &status.name,
-                "assignees": payload
-                    .assignees
-                    .iter()
-                    .map(|a| serde_json::json!({ "user_id": a.user_id, "role": a.role }))
-                    .collect::<Vec<_>>(),
-                "hard_deadline": model.hard_deadline,
-                "created_by": model.created_by,
-            },
-        }),
-    )
-    .await?;
+    let mentioned = match model.description.as_deref() {
+        Some(description) => extract_mentions(txn, description, ctx.project_id).await?,
+        None => vec![],
+    };
+    let event_ctx = TaskEventContext {
+        project_id: ctx.project_id,
+        task_id: model.id,
+        actor_id: Some(ctx.actor_id),
+        notify: true,
+    };
+    let event = TaskEvent::Created {
+        task: &model,
+        status_name: &status.name,
+        assignees: &payload.assignees,
+        mentioned: &mentioned,
+    };
+    dispatch(txn, &event_ctx, event).await?;
     Ok(model)
 }
 

@@ -13,8 +13,8 @@ use sea_orm::{
 
 use crate::audit::AuditOrigin;
 use crate::error::AppError;
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::project_members::project_admin_ground;
-use crate::task_activities::record_activity;
 use entity::{task_description_revisions, tasks};
 
 /// 1 タスクに残す版の上限。越えたら古い順に消す
@@ -198,18 +198,18 @@ pub async fn delete_revision(
     }
     delete(&txn, task.id, revision_id).await?;
     // 消した本文は記録に写さない（写すとそこから読めてしまう）
-    record_activity(
-        &txn,
-        task.id,
-        Some(actor_id),
-        "description_revision_deleted",
-        serde_json::json!({
-            "revision_id": revision.id,
-            "revision_created_at": revision.created_at,
-            "revision_editor_id": revision.editor_id,
-        }),
-    )
-    .await?;
+    let ctx = TaskEventContext {
+        project_id,
+        task_id: task.id,
+        actor_id: Some(actor_id),
+        notify: true,
+    };
+    let event = TaskEvent::DescriptionRevisionDeleted {
+        revision_id: revision.id,
+        revision_created_at: revision.created_at,
+        revision_editor_id: revision.editor_id,
+    };
+    dispatch(&txn, &ctx, event).await?;
     crate::audit::record(
         &txn,
         actor_id,

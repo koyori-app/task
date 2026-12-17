@@ -1,17 +1,49 @@
 //! タスクの出来事と、その副作用の振り分け（docs/dev/design/domain-events.md）。
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
+use entity::tasks;
 use payload::task_activities::ActivityEvent;
-use sea_orm::{ConnectionTrait, prelude::Uuid};
+use payload::tasks::AssigneeInput;
+use sea_orm::{ActiveEnum, ConnectionTrait, prelude::Uuid};
 
 use crate::error::AppError;
-use crate::notifications::{notify_assigned, notify_status_changed};
+use crate::notifications::{notify_assigned, notify_description_mentioned, notify_status_changed};
 use crate::task_activities::record_activity;
+use crate::webhooks;
 
 /// タスクに起きた出来事。変更した側はこれを作って `dispatch` に渡すだけで、
 /// どの副作用を出すかは `dispatch` が決める。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaskEvent {
+// `AssigneeInput` が Debug を持たないので Clone だけ
+#[derive(Clone)]
+pub enum TaskEvent<'a> {
+    /// 作成。担当者の通知 → 説明文のメンション → 記録 → Webhook の順に出す
+    Created {
+        task: &'a tasks::Model,
+        status_name: &'a str,
+        /// 入力の順（Webhook の `assignees` もこの順）
+        assignees: &'a [AssigneeInput],
+        /// 説明文で名指しされた人（`extract_mentions` の結果）
+        mentioned: &'a [Uuid],
+    },
+    /// 説明文の編集で新しく名指しされた人。記録は無い
+    DescriptionMentioned {
+        mentioned: &'a [Uuid],
+    },
+    /// `relation_type` は追加では常に `blocks`
+    RelationAdded {
+        relation_type: &'a str,
+        target_seq_id: i32,
+    },
+    /// `relation_type` は解除した向きの `blocks` か `blocked_by`
+    RelationRemoved {
+        relation_type: &'a str,
+        target_seq_id: i32,
+    },
+    DescriptionRevisionDeleted {
+        revision_id: Uuid,
+        revision_created_at: DateTime<FixedOffset>,
+        revision_editor_id: Option<Uuid>,
+    },
     StatusChanged {
         from: String,
         to: String,
@@ -65,10 +97,36 @@ pub enum TaskEvent {
     },
 }
 
-impl TaskEvent {
-    /// `task_activities` に書く種別と payload。形は docs/dev/features/tasks/4.collaboration.md の表
-    fn activity(&self) -> ActivityEvent {
-        match self.clone() {
+impl TaskEvent<'_> {
+    /// `task_activities` に書く種別と payload。形は docs/dev/features/tasks/4.collaboration.md の表。
+    /// 記録の無い出来事は None
+    fn activity(&self) -> Option<ActivityEvent> {
+        Some(match self.clone() {
+            Self::Created { .. } => ActivityEvent::TaskCreated {},
+            Self::DescriptionMentioned { .. } => return None,
+            Self::RelationAdded {
+                relation_type,
+                target_seq_id,
+            } => ActivityEvent::RelationAdded {
+                relation_type: relation_type.to_string(),
+                target_seq_id,
+            },
+            Self::RelationRemoved {
+                relation_type,
+                target_seq_id,
+            } => ActivityEvent::RelationRemoved {
+                relation_type: relation_type.to_string(),
+                target_seq_id,
+            },
+            Self::DescriptionRevisionDeleted {
+                revision_id,
+                revision_created_at,
+                revision_editor_id,
+            } => ActivityEvent::DescriptionRevisionDeleted {
+                revision_id,
+                revision_created_at,
+                revision_editor_id,
+            },
             Self::StatusChanged { from, to } => ActivityEvent::StatusChanged { from, to },
             Self::CompletionRuleChanged {
                 require_all_assignees_done,
@@ -93,7 +151,7 @@ impl TaskEvent {
             Self::AssigneeRemoved { user_id } => ActivityEvent::AssigneeRemoved { user_id },
             Self::AssigneeCompleted { user_id } => ActivityEvent::AssigneeCompleted { user_id },
             Self::AssigneeReopened { user_id } => ActivityEvent::AssigneeReopened { user_id },
-        }
+        })
     }
 }
 
@@ -112,12 +170,76 @@ pub struct TaskEventContext {
 pub async fn dispatch<C: ConnectionTrait>(
     txn: &C,
     ctx: &TaskEventContext,
-    event: TaskEvent,
+    event: TaskEvent<'_>,
 ) -> Result<(), AppError> {
-    let (event_type, payload) = event.activity().into_row();
-    record_activity(txn, ctx.task_id, ctx.actor_id, &event_type, payload).await?;
+    // 作成だけは記録が通知の後になるので、その腕の中で書く
+    if !matches!(event, TaskEvent::Created { .. }) {
+        record(txn, ctx, &event).await?;
+    }
     // ワイルドカードの腕を書かない。variant を足したら副作用を全部決めないとコンパイルできない
     match event {
+        TaskEvent::Created {
+            task,
+            status_name,
+            assignees,
+            mentioned,
+        } => {
+            let actor_id = required_actor(ctx, "task_created")?;
+            if ctx.notify {
+                for a in assignees {
+                    notify_assigned(
+                        txn,
+                        ctx.project_id,
+                        ctx.task_id,
+                        a.user_id,
+                        actor_id,
+                        &a.role,
+                    )
+                    .await?;
+                }
+                // 説明文の無いタスクでは呼ばない（今までどおり）
+                if task.description.is_some() {
+                    notify_description_mentioned(
+                        txn,
+                        ctx.project_id,
+                        ctx.task_id,
+                        mentioned,
+                        actor_id,
+                    )
+                    .await?;
+                }
+            }
+            record(txn, ctx, &event).await?;
+            webhooks::emit(
+                txn,
+                ctx.project_id,
+                actor_id,
+                webhooks::EVENT_TASK_CREATED,
+                serde_json::json!({
+                    "task": {
+                        "id": task.id,
+                        "seq_id": task.seq_id,
+                        "title": &task.title,
+                        "priority": task.priority.to_value(),
+                        "status": status_name,
+                        "assignees": assignees
+                            .iter()
+                            .map(|a| serde_json::json!({ "user_id": a.user_id, "role": a.role }))
+                            .collect::<Vec<_>>(),
+                        "hard_deadline": task.hard_deadline,
+                        "created_by": task.created_by,
+                    },
+                }),
+            )
+            .await?;
+        }
+        TaskEvent::DescriptionMentioned { mentioned } => {
+            if ctx.notify {
+                let actor_id = required_actor(ctx, "mentioned")?;
+                notify_description_mentioned(txn, ctx.project_id, ctx.task_id, mentioned, actor_id)
+                    .await?;
+            }
+        }
         TaskEvent::StatusChanged { from, to } => {
             if ctx.notify {
                 notify_status_changed(txn, ctx.project_id, ctx.task_id, ctx.actor_id, &from, &to)
@@ -128,9 +250,7 @@ pub async fn dispatch<C: ConnectionTrait>(
             if ctx.notify
                 && let Some(role) = &role
             {
-                let assigned_by = ctx.actor_id.ok_or_else(|| {
-                    AppError::Internal(anyhow::anyhow!("assignee_added には操作者が要る"))
-                })?;
+                let assigned_by = required_actor(ctx, "assignee_added")?;
                 notify_assigned(txn, ctx.project_id, ctx.task_id, user_id, assigned_by, role)
                     .await?;
             }
@@ -146,9 +266,30 @@ pub async fn dispatch<C: ConnectionTrait>(
         | TaskEvent::LabelRemoved { .. }
         | TaskEvent::AssigneeRemoved { .. }
         | TaskEvent::AssigneeCompleted { .. }
-        | TaskEvent::AssigneeReopened { .. } => {}
+        | TaskEvent::AssigneeReopened { .. }
+        | TaskEvent::RelationAdded { .. }
+        | TaskEvent::RelationRemoved { .. }
+        | TaskEvent::DescriptionRevisionDeleted { .. } => {}
     }
     Ok(())
+}
+
+async fn record<C: ConnectionTrait>(
+    txn: &C,
+    ctx: &TaskEventContext,
+    event: &TaskEvent<'_>,
+) -> Result<(), AppError> {
+    if let Some(activity) = event.activity() {
+        let (event_type, payload) = activity.into_row();
+        record_activity(txn, ctx.task_id, ctx.actor_id, &event_type, payload).await?;
+    }
+    Ok(())
+}
+
+/// 通知と Webhook は操作者を `Uuid` で取る。今の経路では操作者がいつもいる
+fn required_actor(ctx: &TaskEventContext, what: &str) -> Result<Uuid, AppError> {
+    ctx.actor_id
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("{what} には操作者が要る")))
 }
 
 /// 前後のラベルの (id, 名前) の差分から、1 ラベルにつき 1 件ずつ
@@ -288,13 +429,45 @@ mod tests {
                 "assignee_reopened",
                 json!({ "user_id": id }),
             ),
+            (
+                TaskEvent::RelationAdded {
+                    relation_type: "blocks",
+                    target_seq_id: 7,
+                },
+                "relation_added",
+                json!({ "type": "blocks", "target_seq_id": 7 }),
+            ),
+            (
+                TaskEvent::RelationRemoved {
+                    relation_type: "blocked_by",
+                    target_seq_id: 7,
+                },
+                "relation_removed",
+                json!({ "type": "blocked_by", "target_seq_id": 7 }),
+            ),
+            (
+                TaskEvent::DescriptionRevisionDeleted {
+                    revision_id: id,
+                    revision_created_at: at.fixed_offset(),
+                    revision_editor_id: None,
+                },
+                "description_revision_deleted",
+                json!({
+                    "revision_id": id,
+                    "revision_created_at": at.fixed_offset(),
+                    "revision_editor_id": null,
+                }),
+            ),
         ];
         for (event, event_type, payload) in cases {
             assert_eq!(
-                event.activity().into_row(),
-                (event_type.to_string(), payload),
-                "{event:?}"
+                event.activity().map(ActivityEvent::into_row),
+                Some((event_type.to_string(), payload.clone())),
+                "{event_type} {payload}"
             );
         }
+        // 説明文のメンションは記録を持たない
+        let none = TaskEvent::DescriptionMentioned { mentioned: &[id] };
+        assert!(none.activity().is_none());
     }
 }
