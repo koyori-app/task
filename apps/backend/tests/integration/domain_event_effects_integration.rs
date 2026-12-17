@@ -21,7 +21,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, Statement,
 };
 use serde_json::{Value, json};
-use service::forge::events::ForgeRepo;
+use service::forge::events::{ForgeCommit, ForgeRepo};
 use service::forge::pull_requests::PullRequestSnapshot;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -1695,28 +1695,153 @@ async fn pull_request_operations() {
     );
 }
 
-/// GitHub 以外の Issue の取り込みと同期は、payload に `host` を足す。相手から来た変更は書き戻さない
+/// コミットのリンクと、マージの効果の確認は、履歴だけを 1 回残す。
+/// 通知・Webhook・書き戻しの要求は出さず、ステータスも動かさない
 #[tokio::test]
-async fn gitlab_issue_import_and_sync() {
+async fn commit_link_and_merge_acknowledgement() {
     let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let (author, watcher) = (fx.member().await, fx.member().await);
+    link_github_login(&fx.app, author.id, "octo").await;
+    let events = ["status_changed", "pr_merged", "comment_added"];
+    fx.settings(&watcher, &events, &events).await;
+    let task = fx.task(json!({})).await;
+    fx.watch(task, &watcher).await;
+    fx.link_issue(task, 1).await;
+    fx.take().await;
+
     let db = &fx.app.state.db;
-    crate::common::insert_gitlab_integration(
+    let key = projects::Entity::find_by_id(fx.tp.project_id)
+        .one(db)
+        .await
+        .expect("query project")
+        .expect("project")
+        .key;
+    let repo = ForgeRepo {
+        host: "github".into(),
+        host_url: "https://github.com".into(),
+        repo_owner: REPO_OWNER.into(),
+        repo_name: REPO_NAME.into(),
+    };
+    let commits = [ForgeCommit {
+        sha: HEAD.into(),
+        message: format!("fix: 直す\n\nCloses {key}-1"),
+        author_handle: "octo".into(),
+        author_name: "Octo Cat".into(),
+        committed_at: utc("2026-10-01T00:00:00Z"),
+        html_url: "https://github.com/acme/backend/commit/60cdd77".into(),
+    }];
+    let push = || service::forge::commits::apply_push(db, fx.tp.project_id, &repo, &commits);
+    push().await.expect("push");
+    let commit = entity::forge_commits::Entity::find()
+        .filter(entity::forge_commits::Column::ProjectId.eq(fx.tp.project_id))
+        .one(db)
+        .await
+        .expect("query commit")
+        .expect("commit")
+        .id;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity_row(
+                task,
+                Some(author.id),
+                "forge_commit_linked",
+                json!({
+                    "host": "github",
+                    "sha": HEAD,
+                    "message": "fix: 直す",
+                    "author_handle": "octo",
+                    "author_name": "Octo Cat",
+                    "html_url": "https://github.com/acme/backend/commit/60cdd77",
+                }),
+                Some(format!("forge_commit_linked:{commit}:{task}")),
+            )],
+            ..Default::default()
+        }
+    );
+    push().await.expect("push again");
+    assert_eq!(fx.take().await, Effects::default());
+
+    let html_url = "https://github.com/acme/backend/pull/5";
+    let pull_request = service::forge::pull_requests::link_manually(
         db,
         fx.tp.project_id,
-        "https://gitlab.example.test",
-        "group/sub",
-        "app",
-        7,
+        &repo,
+        5,
+        html_url,
+        task,
+        true,
         fx.owner.id,
     )
-    .await;
+    .await
+    .expect("link manually");
+    let mut row: entity::forge_pull_requests::ActiveModel =
+        entity::forge_pull_requests::Entity::find_by_id(pull_request)
+            .one(db)
+            .await
+            .expect("query pull request")
+            .expect("pull request")
+            .into();
+    row.state = Set(entity::forge_pull_requests::PullRequestState::Merged);
+    row.update(db).await.expect("mark merged");
+    fx.take().await;
+    service::forge::merge_effects::acknowledge_merge_effects(
+        db,
+        fx.tp.project_id,
+        pull_request,
+        fx.owner.id,
+        &[fx.tp.project_id].into(),
+    )
+    .await
+    .expect("acknowledge");
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity_row(
+                task,
+                Some(fx.owner.id),
+                "forge_merge_effects_acknowledged",
+                json!({
+                    "host": "github",
+                    "number": 5,
+                    "html_url": html_url,
+                    "pull_request_id": pull_request,
+                }),
+                Some(format!(
+                    "forge_merge_effects_acknowledged:{pull_request}:{task}"
+                )),
+            )],
+            ..Default::default()
+        }
+    );
+    let row = tasks::Entity::find_by_id(task)
+        .one(db)
+        .await
+        .expect("query task")
+        .expect("task");
+    assert_eq!(row.status_id, fx.todo);
+}
+
+/// Issue を取り込み、題を変えて閉じる。履歴の `payload` はどちらも `payload` で、
+/// 完了に移っても通知・Webhook・書き戻しの要求は出さない（相手から来た変更なので）
+async fn issue_import_and_sync(fx: &Fx, payload: Value) {
+    let db = &fx.app.state.db;
+    let watcher = fx.member().await;
+    fx.settings(&watcher, &["status_changed"], &["status_changed"])
+        .await;
     let integration = service::forge::integration::find_for_project(db, fx.tp.project_id)
         .await
         .expect("query integration")
         .expect("integration");
-    for (title, updated_at, event_type) in [
-        ("題", "2026-10-01T00:00:00Z", "github_issue_imported"),
-        ("変えた題", "2026-10-02T00:00:00Z", "github_issue_synced"),
+    for (title, closed, updated_at, event_type) in [
+        ("題", false, "2026-10-01T00:00:00Z", "github_issue_imported"),
+        (
+            "変えた題",
+            true,
+            "2026-10-02T00:00:00Z",
+            "github_issue_synced",
+        ),
     ] {
         service::github::sync::apply_issue(
             db,
@@ -1726,7 +1851,7 @@ async fn gitlab_issue_import_and_sync() {
                 content: service::github::sync::SyncedContent {
                     title: title.into(),
                     body: "本文".into(),
-                    closed: false,
+                    closed,
                 },
                 updated_at: utc(updated_at),
             },
@@ -1738,25 +1863,86 @@ async fn gitlab_issue_import_and_sync() {
             .one(db)
             .await
             .expect("query task")
-            .expect("task")
-            .id;
+            .expect("task");
+        assert_eq!(task.status_id, if closed { fx.done } else { fx.todo });
         assert_eq!(
             fx.take().await,
             Effects {
                 activities: vec![activity_row(
-                    task,
+                    task.id,
                     None,
                     event_type,
-                    json!({
-                        "repo_owner": "group/sub",
-                        "repo_name": "app",
-                        "issue_number": 12,
-                        "host": "gitlab",
-                    }),
-                    None,
+                    payload.clone(),
+                    None
                 )],
                 ..Default::default()
             }
         );
+        if !closed {
+            fx.watch(task.id, &watcher).await;
+        }
     }
+}
+
+/// GitHub の Issue の履歴には `host` を付けない
+#[tokio::test]
+async fn github_issue_import_and_sync() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    issue_import_and_sync(
+        &fx,
+        json!({ "repo_owner": REPO_OWNER, "repo_name": REPO_NAME, "issue_number": 12 }),
+    )
+    .await;
+}
+
+/// GitHub 以外は `host` を足す
+#[tokio::test]
+async fn gitlab_issue_import_and_sync() {
+    let fx = Fx::new().await;
+    crate::common::insert_gitlab_integration(
+        &fx.app.state.db,
+        fx.tp.project_id,
+        "https://gitlab.example.test",
+        "group/sub",
+        "app",
+        7,
+        fx.owner.id,
+    )
+    .await;
+    issue_import_and_sync(
+        &fx,
+        json!({
+            "repo_owner": "group/sub",
+            "repo_name": "app",
+            "issue_number": 12,
+            "host": "gitlab",
+        }),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn forgejo_issue_import_and_sync() {
+    let fx = Fx::new().await;
+    crate::common::insert_forgejo_integration(
+        &fx.app.state.db,
+        fx.tp.project_id,
+        "https://forgejo.example.test",
+        "acme",
+        "app",
+        7,
+        fx.owner.id,
+    )
+    .await;
+    issue_import_and_sync(
+        &fx,
+        json!({
+            "repo_owner": "acme",
+            "repo_name": "app",
+            "issue_number": 12,
+            "host": "forgejo",
+        }),
+    )
+    .await;
 }
