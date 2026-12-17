@@ -1733,3 +1733,102 @@ async fn mentions_to_many_users_are_chunked_and_rolled_back_together() {
     .unwrap();
     assert_eq!(left, 0, "何も残らない");
 }
+
+/// 型（`payload::task_notifications::NotificationEvent`）に合わない行も、保存されたまま返る。
+///
+/// 古い版が作った行は欄が欠けていたり余分だったりし、新しい版の種別も知らない。
+/// 1 行でも読み直しに失敗して 500 になると、通知の一覧が丸ごと見えなくなる。
+#[tokio::test]
+async fn rows_outside_the_typed_shape_are_returned_as_stored() {
+    use sea_orm::ActiveValue::Set;
+
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    let tp = app.insert_tenant_project(user.id).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+
+    // 新しい順。未知の種別、欄の欠けた既知の種別、余分な欄を持つ既知の種別、
+    // 引き継ぎ元の消えた写し（null を欠けに変えない）、payload が null の行
+    let stored = [
+        ("brand_new", serde_json::json!({ "anything": [1, null] })),
+        ("assigned", serde_json::json!({})),
+        (
+            "status_changed",
+            serde_json::json!({ "from": "a", "to": "b", "changed_by": "c", "legacy": true }),
+        ),
+        (
+            "review_round_created",
+            serde_json::json!({ "pr_number": 7, "carried_by": "dev", "carried_from": null }),
+        ),
+        (
+            "review_finding_changed",
+            serde_json::json!({ "note": null }),
+        ),
+        ("mentioned", Value::Null),
+    ];
+    let base = chrono::Utc::now();
+    let ids: Vec<uuid::Uuid> = stored.iter().map(|_| uuid::Uuid::new_v4()).collect();
+    entity::notifications::Entity::insert_many(stored.iter().enumerate().map(
+        |(i, (notification_type, payload))| entity::notifications::ActiveModel {
+            id: Set(ids[i]),
+            user_id: Set(user.id),
+            task_id: Set(None),
+            project_id: Set(Some(tp.project_id)),
+            notification_type: Set((*notification_type).into()),
+            payload: Set(payload.clone()),
+            read_at: Set(None),
+            created_at: Set((base - chrono::Duration::seconds(i as i64)).into()),
+            email_queued_at: Set(None),
+            emailed_at: Set(None),
+            email_attempts: Set(0),
+        },
+    ))
+    .exec(&app.state.db)
+    .await
+    .expect("insert notifications");
+
+    let res = app.get_with_session("/v1/users/me/notifications").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = crate::common::json_body(res).await;
+    let got: Vec<(String, Value)> = body["notifications"]
+        .as_array()
+        .expect("notifications")
+        .iter()
+        .map(|n| {
+            (
+                n["notification_type"]
+                    .as_str()
+                    .expect("notification_type")
+                    .to_string(),
+                n["payload"].clone(),
+            )
+        })
+        .collect();
+    let expected: Vec<(String, Value)> = stored
+        .iter()
+        .map(|(notification_type, payload)| ((*notification_type).into(), payload.clone()))
+        .collect();
+    assert_eq!(got, expected);
+    // payload が null でも欄は残る
+    assert!(
+        body["notifications"][5]
+            .as_object()
+            .expect("item")
+            .contains_key("payload")
+    );
+
+    // 個別の既読も同じ形で返す
+    for (i, (notification_type, payload)) in stored.iter().enumerate() {
+        let res = app
+            .patch_json_with_session(
+                &format!("/v1/users/me/notifications/{}/read", ids[i]),
+                serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{notification_type}");
+        let item = crate::common::json_body(res).await;
+        assert_eq!(item["notification_type"], *notification_type);
+        assert_eq!(&item["payload"], payload);
+    }
+}

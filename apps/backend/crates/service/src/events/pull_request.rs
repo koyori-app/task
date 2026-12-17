@@ -4,6 +4,7 @@
 
 use entity::review_findings::FindingState;
 use entity::{review_findings, reviews};
+use payload::task_notifications::NotificationEvent;
 use sea_orm::{ConnectionTrait, prelude::Uuid};
 
 use super::notify::{
@@ -59,13 +60,16 @@ pub async fn dispatch<C: ConnectionTrait>(
         } => {
             // 通知と Webhook は同じ payload
             let payload = review_round_payload(txn, review, findings).await?;
-            notify_review_round_created(txn, review, actor_id, &payload).await?;
+            let webhook_payload = NotificationEvent::ReviewRoundCreated(payload.clone())
+                .into_row()
+                .1;
+            notify_review_round_created(txn, review, actor_id, payload).await?;
             emit(
                 txn,
                 review.project_id,
                 actor_id,
                 webhooks::EVENT_REVIEW_ROUND_CREATED,
-                payload,
+                webhook_payload,
             )
             .await
         }
@@ -79,13 +83,16 @@ pub async fn dispatch<C: ConnectionTrait>(
         } => {
             let payload =
                 review_finding_payload(txn, review, finding, from, to, actor_id, note).await?;
-            notify_review_finding_changed(txn, review, actor_id, &payload).await?;
+            let webhook_payload = NotificationEvent::ReviewFindingChanged(payload.clone())
+                .into_row()
+                .1;
+            notify_review_finding_changed(txn, review, actor_id, payload).await?;
             emit(
                 txn,
                 review.project_id,
                 actor_id,
                 webhooks::EVENT_REVIEW_FINDING_CHANGED,
-                payload,
+                webhook_payload,
             )
             .await
         }

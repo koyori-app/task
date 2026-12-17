@@ -247,11 +247,13 @@ async fn notification_items<C: ConnectionTrait>(
             NotificationItem {
                 id: row.id,
                 cursor: row_cursor(&row),
-                notification_type: row.notification_type,
+                event: RawNotification {
+                    notification_type: row.notification_type,
+                    payload: row.payload,
+                },
                 project_id: row.project_id,
                 project,
                 task,
-                payload: row.payload,
                 read_at: row.read_at.map(|dt| dt.with_timezone(&Utc)),
                 created_at: row.created_at.with_timezone(&Utc),
             }

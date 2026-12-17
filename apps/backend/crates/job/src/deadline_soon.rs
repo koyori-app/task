@@ -26,7 +26,7 @@ use common::cache::redis::RedisConnection;
 use common::error::AppError;
 use common::notifications::TYPE_DEADLINE_SOON;
 use entity::{notifications, project_statuses, projects, task_assignees, task_watchers, tasks};
-use service::events::notify::{BatchNotification, notify_deadline_soon};
+use service::events::notify::{BatchNotification, DeadlineSoonNotification, notify_deadline_soon};
 use service::notifications::notifiable_user_ids;
 
 use crate::JobState;
@@ -243,13 +243,13 @@ async fn send_page<C: ConnectionTrait>(
                     .push(BatchNotification {
                         user_id,
                         task_id: Some(task.id),
-                        payload: serde_json::json!({
-                            "task_id": task.id,
-                            "seq_key": format!("{}-{}", project.key, task.seq_id),
-                            "title": task.title,
-                            "kind": kind,
-                            "deadline": deadline,
-                        }),
+                        payload: DeadlineSoonNotification {
+                            task_id: task.id,
+                            seq_key: format!("{}-{}", project.key, task.seq_id),
+                            title: task.title.clone(),
+                            kind: kind.to_string(),
+                            deadline: deadline.clone(),
+                        },
                     });
             }
         }
