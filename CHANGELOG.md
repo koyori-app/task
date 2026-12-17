@@ -2,6 +2,99 @@
 
 このファイルは git-cliff（cliff.toml）が生成する。手で編集しない。
 
+## [0.1.73](https://github.com/koyori-app/task/compare/v0.1.72...v0.1.73) - 2026-12-18
+
+テナントの監査ログと管理者アクセスを追加し、GitLab の変更要求と Discord のレビューメンションに対応するとともに、DB のスキーマと Drive の容量設定を整理する
+
+### 機能追加
+
+- **backend**: GitLab の MR に Bot の名義で変更の要求を付けて外す ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1436](https://github.com/koyori-app/task/pull/1436))
+- **backend**: レビューの Discord Webhook に通知設定で切り替えられるメンションを含める ([TASK-619](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-619)) ([#1446](https://github.com/koyori-app/task/pull/1446))
+- **backend**: テナント Admin の昇格・降格・除名をオーナーだけにする ([TASK-738](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-738)) ([#1469](https://github.com/koyori-app/task/pull/1469))
+- セキュリティに関わるテナントの操作に再認証を求め、2FA 強制と PAT の一括失効を Admin に開ける ([TASK-734](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-734))（[TASK-735](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-735) を解決） ([#1470](https://github.com/koyori-app/task/pull/1470))
+- テナントの設定の変更と他人の成果物の整理を Admin に開ける ([TASK-731](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-731))（[TASK-732](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-732) を解決） ([#1471](https://github.com/koyori-app/task/pull/1471))
+- **frontend**: テナントの 2FA 強制と PAT 一括失効を画面から行えるようにする ([TASK-735](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-735)) ([#1472](https://github.com/koyori-app/task/pull/1472))
+- 閉じた共有プロジェクトにテナント Admin が入れるようにする ([TASK-733](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-733)) ([#1473](https://github.com/koyori-app/task/pull/1473))
+- **backend**: テナントの管理操作を監査ログに記録する ([TASK-736](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-736)) ([#1475](https://github.com/koyori-app/task/pull/1475))
+- テナントの監査ログをオーナーと Admin が画面で読めるようにする ([TASK-737](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-737))（[TASK-730](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-730) を解決） ([#1476](https://github.com/koyori-app/task/pull/1476))
+
+### 修正
+
+- **backend**: アバターの同時更新で 500 を返さないよう利用者の行をロックして読む ([TASK-753](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-753))（[TASK-755](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-755)、[TASK-759](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-759) を解決） ([#1449](https://github.com/koyori-app/task/pull/1449))
+- **backend**: 同じリポジトリを連携した他のプロジェクトの変更要求を、承認で上書きしない ([TASK-756](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-756))（[TASK-757](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-757) を解決） ([#1444](https://github.com/koyori-app/task/pull/1444))
+- **backend**: 表示用 ID でのタスク取得がコンパイルできないのを直す ([#1468](https://github.com/koyori-app/task/pull/1468))
+- **docs**: complete nimbus-docs 0.20 upgrade review and pin Node version ([#1466](https://github.com/koyori-app/task/pull/1466))
+
+### 性能
+
+- scripts/verify.sh の backend・cli の段でビルドの作り直しを減らす ([TASK-760](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-760))（[TASK-672](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-672) を解決） ([#1451](https://github.com/koyori-app/task/pull/1451))
+- タスク詳細の表示用 ID の解決を一本にする ([TASK-634](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-634)) ([#1447](https://github.com/koyori-app/task/pull/1447))
+
+### リファクタリング
+
+- **backend**: テナントのオーナーを tenant_members の Owner の行にする ([TASK-702](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-702)) ([#1435](https://github.com/koyori-app/task/pull/1435))
+- **backend**: ステータスの bool 5 列を category と既定ステータスの参照に置き換える ([TASK-703](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-703)) ([#1437](https://github.com/koyori-app/task/pull/1437))
+- **backend**: 文字列で持っている種別の列を enum にし、値を CHECK で縛る ([TASK-704](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-704)) ([#1438](https://github.com/koyori-app/task/pull/1438))
+- **backend**: projects.is_personal を消し、個人プロジェクトを personal_owner_id だけで表す ([TASK-705](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-705)) ([#1439](https://github.com/koyori-app/task/pull/1439))
+- **schema**: アイコンとアバターの URL の列を揃え、保存キーとの対応を CHECK で縛る ([TASK-706](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-706)) ([#1440](https://github.com/koyori-app/task/pull/1440))
+- **破壊的変更** **schema**: ドライブ容量の列・API・環境変数を bytes に揃える ([TASK-707](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-707)) ([#1441](https://github.com/koyori-app/task/pull/1441))
+- **schema**: PAT のプロジェクトの制限を結合表 personal_token_projects にする ([TASK-708](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-708)) ([#1442](https://github.com/koyori-app/task/pull/1442))
+- **backend**: 認可の証明 ProjectAccess と ID の newtype を入れ、4 領域のハンドラーを移す ([TASK-694](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-694)) ([#1453](https://github.com/koyori-app/task/pull/1453))
+- **backend**: タスク通知とコメントの DB アクセスを service へ移す ([TASK-721](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-721)) ([#1454](https://github.com/koyori-app/task/pull/1454))
+- **backend**: タスクのハンドラーの DB アクセスを service へ移す ([TASK-720](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-720)) ([#1455](https://github.com/koyori-app/task/pull/1455))
+- **backend**: ステータス・スプリント・作業時間のハンドラーの DB アクセスを service へ移す ([TASK-722](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-722)) ([#1456](https://github.com/koyori-app/task/pull/1456))
+- **backend**: 認証のハンドラーの DB アクセスを service へ移す ([TASK-724](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-724)) ([#1457](https://github.com/koyori-app/task/pull/1457))
+- **backend**: メンバー管理のハンドラーの DB アクセスを service へ移す ([TASK-723](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-723)) ([#1458](https://github.com/koyori-app/task/pull/1458))
+- **backend**: ドライブのハンドラーの DB アクセスを service へ移す ([TASK-725](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-725)) ([#1459](https://github.com/koyori-app/task/pull/1459))
+- **backend**: GitHub 連携とレビューのハンドラーの DB アクセスを service へ移す ([TASK-726](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-726)) ([#1460](https://github.com/koyori-app/task/pull/1460))
+- **backend**: プロジェクト・マイタスク・予定のハンドラーの DB アクセスを service へ移す ([TASK-727](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-727)) ([#1461](https://github.com/koyori-app/task/pull/1461))
+- **backend**: プロジェクトの設定のハンドラーの DB アクセスを service へ移す ([TASK-761](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-761)) ([#1462](https://github.com/koyori-app/task/pull/1462))
+- **backend**: 認証の残りのハンドラーの DB アクセスと監査ログの記録を service へ移す ([TASK-762](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-762)) ([#1463](https://github.com/koyori-app/task/pull/1463))
+- **backend**: テナントのハンドラーの DB アクセスを service へ移す ([TASK-763](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-763)) ([#1464](https://github.com/koyori-app/task/pull/1464))
+- **backend**: そのほかのハンドラーの DB アクセスを service へ移す ([TASK-764](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-764)) ([#1465](https://github.com/koyori-app/task/pull/1465))
+- **backend**: ステータス変更の副作用を TaskEvent と dispatch にまとめる ([TASK-695](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-695)) ([#1452](https://github.com/koyori-app/task/pull/1452))
+
+### ドキュメント
+
+- GitLab 連携を立てる手順の頁を足す ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1445](https://github.com/koyori-app/task/pull/1445))
+- GitLab 連携の手順の頁を、変更の要求が入った振る舞いに合わせる ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1448](https://github.com/koyori-app/task/pull/1448))
+## [0.1.72](https://github.com/koyori-app/task/compare/v0.1.71...v0.1.72) - 2026-12-13
+
+GitLab のリポジトリ連携、Issue 同期、MR のレビュー要約、コード抜粋に対応し、データベースのマイグレーションとリポジトリ・レビュー情報の保存を整理する
+
+### 機能追加
+
+- GitLab の連携の作成と解除、Webhook の登録と受信を足す ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1414](https://github.com/koyori-app/task/pull/1414))
+- **backend**: GitLab の Webhook の push と MR を取り込み、改名と移動に追随する ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1416](https://github.com/koyori-app/task/pull/1416))
+- **backend**: GitLab の MR の作者を利用者に結び、改名の確認の待ちに上限を置く ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1417](https://github.com/koyori-app/task/pull/1417))
+- GitLab の Issue をタスクと同期する ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1418](https://github.com/koyori-app/task/pull/1418))
+- **backend**: GitLab の MR にレビュー指摘の要約を note で出す ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1419](https://github.com/koyori-app/task/pull/1419))
+- GitLab のパーマリンクをコードの抜粋として出す ([TASK-211](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-211)) ([#1420](https://github.com/koyori-app/task/pull/1420))
+- **backend**: 個人プロジェクトの持ち主とログイン名の一意を DB の部分 UNIQUE で守る ([TASK-699](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-699)) ([#1423](https://github.com/koyori-app/task/pull/1423))
+
+### 修正
+
+- **backend**: GitLab だけの構成でも、タスクの更新で Issue の書き戻しをすぐ積む ([TASK-743](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-743)) ([#1424](https://github.com/koyori-app/task/pull/1424))
+- **backend**: GitLab の MR を手で紐付けた時に、壊れた URL にしない ([TASK-747](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-747)) ([#1425](https://github.com/koyori-app/task/pull/1425))
+- **backend**: Forgejo と GitLab の改名で、改名の前のラウンドと PR の行も新しい名前へ移す ([TASK-744](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-744)) ([#1426](https://github.com/koyori-app/task/pull/1426))
+- GitLab の連携を解除しても Webhook が残らないようにする ([TASK-745](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-745)) ([#1427](https://github.com/koyori-app/task/pull/1427))
+- **cli**: GitLab の作業木でも origin から連携のリポジトリを決める ([TASK-750](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-750)) ([#1430](https://github.com/koyori-app/task/pull/1430))
+- **frontend**: Webhook の記録に失敗しても、解除の応答から残った Webhook を案内する ([TASK-745](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-745)) ([#1434](https://github.com/koyori-app/task/pull/1434))
+
+### 性能
+
+- 問い合わせと読み込みの無駄を減らし、CI と build の重複を省く ([TASK-623](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-623)〜638、[TASK-739](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-739))（[TASK-624](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-624)、[TASK-625](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-625)、[TASK-626](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-626)、[TASK-627](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-627)、[TASK-628](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-628)、[TASK-629](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-629)、[TASK-630](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-630)、[TASK-631](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-631)、[TASK-632](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-632)、[TASK-633](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-633)、[TASK-635](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-635)、[TASK-636](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-636)、[TASK-637](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-637)、[TASK-638](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-638) を解決） ([#1415](https://github.com/koyori-app/task/pull/1415))
+
+### リファクタリング
+
+- **backend**: 起動時とテストの sync() をやめ、スキーマをマイグレーションだけで作る ([TASK-697](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-697)) ([#1421](https://github.com/koyori-app/task/pull/1421))
+- **backend**: マイグレーション 54 本を初期スキーマ 1 本に畳む ([TASK-698](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-698)) ([#1422](https://github.com/koyori-app/task/pull/1422))
+- **backend**: forge_repositories 表を作り、forge 系の表のリポジトリ列を FK に置き換える ([TASK-700](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-700)) ([#1431](https://github.com/koyori-app/task/pull/1431))
+- **backend**: reviews を forge_pull_requests に FK でつなぎ、PR 情報の二重持ちをやめる ([TASK-701](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-701)) ([#1432](https://github.com/koyori-app/task/pull/1432))
+
+### ドキュメント
+
+- forge を並べた説明に GitLab を足す ([TASK-748](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-748)) ([#1428](https://github.com/koyori-app/task/pull/1428))
 ## [0.1.71](https://github.com/koyori-app/task/compare/v0.1.70...v0.1.71) - 2026-12-10
 
 Forgejo の認証・リポジトリ連携・Issue 同期・PR レビュー・コード抜粋に対応し、GitLab 連携の設定基盤を追加するとともに、GitHub のコミット SHA-256 に対応して検証 CI を Forgejo Actions に移す
