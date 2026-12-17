@@ -12,6 +12,7 @@ use common::error::AppError;
 use entity::{project_statuses, projects, tasks};
 use payload::{
     dashboard::*,
+    task_activities::RawActivity,
     task_comments::{ActivityItem, ActivityUser},
 };
 
@@ -185,8 +186,10 @@ ORDER BY a.created_at DESC, a.id DESC LIMIT 3
         activities.push(DashboardActivity {
             activity: ActivityItem {
                 id: row.try_get("", "id")?,
-                event_type: row.try_get("", "event_type")?,
-                payload: row.try_get("", "payload")?,
+                event: RawActivity {
+                    event_type: row.try_get("", "event_type")?,
+                    payload: row.try_get("", "payload")?,
+                },
                 created_at: row
                     .try_get::<chrono::DateTime<chrono::FixedOffset>>("", "created_at")?
                     .with_timezone(&Utc),

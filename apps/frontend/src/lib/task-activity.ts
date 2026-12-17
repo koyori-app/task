@@ -16,6 +16,16 @@ function priorityLabel(value: string): string {
   return priorityConfigOf(value)?.label ?? value;
 }
 
+/** `payload` の文字列の欄を読む。古い行は欄が欠けることがあるので、型どおりとみなさない */
+function str(value: unknown): string | null {
+  return typeof value === 'string' ? value : null;
+}
+
+/** `payload` の番号の欄（Issue・PR）を読む。正の整数でなければ null */
+function issueNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
 /**
  * 履歴 1 件の表示文言。
  *
@@ -24,55 +34,50 @@ function priorityLabel(value: string): string {
  * 何か起きたことが分かる方がよい）。
  */
 export function activityText(item: ActivityItem): string {
-  const payload = (item.payload ?? {}) as Record<string, unknown>;
-  const str = (key: string) => (typeof payload[key] === 'string' ? (payload[key] as string) : null);
-
   switch (item.event_type) {
     case 'task_created':
       return 'タスクを作成しました';
     case 'github_issue_imported':
     case 'github_issue_synced': {
-      const owner = str('repo_owner');
-      const repo = str('repo_name');
-      const number = payload.issue_number;
+      const owner = str(item.payload?.repo_owner);
+      const repo = str(item.payload?.repo_name);
+      const number = issueNumber(item.payload?.issue_number);
       // `host` の無い履歴は GitHub（Forgejo の同期だけが `host` を積む）
-      const host = str('host') === 'forgejo' ? 'Forgejo' : 'GitHub';
+      const host = item.payload?.host === 'forgejo' ? 'Forgejo' : 'GitHub';
       const source =
-        owner && repo && typeof number === 'number' && Number.isInteger(number) && number > 0
-          ? `${host} Issue（${owner}/${repo}#${number}）`
-          : `${host} Issue`;
+        owner && repo && number ? `${host} Issue（${owner}/${repo}#${number}）` : `${host} Issue`;
       return item.event_type === 'github_issue_imported'
         ? `${source}からタスクを作成しました`
         : `${source}からタスクを同期しました`;
     }
     case 'status_changed': {
-      const to = str('to');
+      const to = str(item.payload?.to);
       return to ? `ステータスを ${to} に変更しました` : 'ステータスを変更しました';
     }
     case 'priority_changed': {
-      const to = str('to');
+      const to = str(item.payload?.to);
       return to ? `優先度を ${priorityLabel(to)} に変更しました` : '優先度を変更しました';
     }
     case 'task_type_changed': {
-      const to = str('to');
+      const to = str(item.payload?.to);
       return to ? `種別を ${to} に変更しました` : '種別を外しました';
     }
     case 'label_added':
     case 'label_removed': {
-      const name = str('name');
+      const name = str(item.payload?.name);
       const target = name ? `ラベル「${name}」` : 'ラベル';
       return item.event_type === 'label_added'
         ? `${target}を追加しました`
         : `${target}を外しました`;
     }
     case 'deadline_changed': {
-      const field = str('field') === 'hard_deadline' ? 'ハード期限' : '期限';
-      const to = str('to');
+      const field = item.payload?.field === 'hard_deadline' ? 'ハード期限' : '期限';
+      const to = str(item.payload?.to);
       return to ? `${field}を ${to.slice(0, 10)} に変更しました` : `${field}を外しました`;
     }
     case 'planned_start_changed': {
       // 日付だけの値（YYYY-MM-DD）。Date を通すとタイムゾーンで日がずれるので文字列のまま整形する
-      const to = str('to');
+      const to = str(item.payload?.to);
       return to
         ? `開始予定日を ${to.replaceAll('-', '/')} に変更しました`
         : '開始予定日を解除しました';
@@ -86,20 +91,22 @@ export function activityText(item: ActivityItem): string {
     case 'assignee_reopened':
       return '自分の担当分の完了を取り消しました';
     case 'completion_rule_changed':
-      return payload.require_all_assignees_done === true
+      return item.payload?.require_all_assignees_done === true
         ? '担当者全員の完了を必須にしました'
         : '担当者全員の完了の必須を解除しました';
     case 'relation_added':
       // backend は blocked_by で追加しても type を "blocks" に正規化して記録する。
       // type から向きは分からないので、相手だけを示す
-      return typeof payload.target_seq_id === 'number'
-        ? `タスク #${payload.target_seq_id} との依存関係を追加しました`
+      return typeof item.payload?.target_seq_id === 'number'
+        ? `タスク #${item.payload.target_seq_id} との依存関係を追加しました`
         : '関連タスクを追加しました';
     case 'relation_removed': {
       // 解除は実際の向きを記録する
-      const type = str('type');
+      const type = item.payload?.type;
       const target =
-        typeof payload.target_seq_id === 'number' ? `タスク #${payload.target_seq_id} ` : '';
+        typeof item.payload?.target_seq_id === 'number'
+          ? `タスク #${item.payload.target_seq_id} `
+          : '';
       if (type === 'blocks') return `${target}をブロックする関係を解除しました`;
       if (type === 'blocked_by') return `${target}にブロックされる関係を解除しました`;
       return '関連タスクを外しました';
@@ -115,11 +122,8 @@ export function activityText(item: ActivityItem): string {
     case 'archived':
       return 'タスクをアーカイブしました';
     case 'forge_merge_effects_acknowledged': {
-      const number = payload.number;
-      const pr =
-        typeof number === 'number' && Number.isInteger(number) && number > 0
-          ? `PR #${number}`
-          : 'PR';
+      const number = issueNumber(item.payload?.number);
+      const pr = number ? `PR #${number}` : 'PR';
       return `${pr} の自動完了を未適用のまま確認済みにしました`;
     }
     default:
@@ -145,13 +149,11 @@ export type CommitActivity = {
 /** `forge_commit_linked` の表示要素。それ以外の履歴は null。 */
 export function commitActivity(item: ActivityItem): CommitActivity | null {
   if (item.event_type !== 'forge_commit_linked') return null;
-  const payload = (item.payload ?? {}) as Record<string, unknown>;
-  const str = (key: string) => (typeof payload[key] === 'string' ? (payload[key] as string) : '');
   return {
-    author: str('author_handle') || str('author_name'),
-    shortSha: str('sha').slice(0, 7),
-    message: str('message'),
-    url: httpUrl(str('html_url')),
+    author: str(item.payload?.author_handle) || str(item.payload?.author_name) || '',
+    shortSha: (str(item.payload?.sha) ?? '').slice(0, 7),
+    message: str(item.payload?.message) ?? '',
+    url: httpUrl(str(item.payload?.html_url) ?? ''),
   };
 }
 
@@ -179,16 +181,15 @@ export function pullRequestActivity(item: ActivityItem): PullRequestActivity | n
   const unlinked = item.event_type === 'forge_pull_request_unlinked';
   const merged = item.event_type === 'forge_pull_request_merged';
   if (!unlinked && !merged && item.event_type !== 'forge_pull_request_linked') return null;
-  const payload = (item.payload ?? {}) as Record<string, unknown>;
-  const str = (key: string) => (typeof payload[key] === 'string' ? (payload[key] as string) : '');
-  const number = payload.number;
+  // 外した履歴の型には題と作者が無いが、載っていれば出す
+  const payload: Partial<components['schemas']['PullRequestActivity']> | undefined = item.payload;
   return {
-    author: str('author_handle'),
-    number: typeof number === 'number' && Number.isInteger(number) && number > 0 ? number : null,
-    title: str('title'),
-    url: httpUrl(str('html_url')),
+    author: str(payload?.author_handle) ?? '',
+    number: issueNumber(payload?.number),
+    title: str(payload?.title) ?? '',
+    url: httpUrl(str(payload?.html_url) ?? ''),
     unlinked,
-    manual: item.event_type === 'forge_pull_request_linked' && str('source') === 'manual',
+    manual: item.event_type === 'forge_pull_request_linked' && payload?.source === 'manual',
     merged,
   };
 }

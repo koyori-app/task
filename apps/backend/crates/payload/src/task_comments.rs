@@ -12,6 +12,7 @@ use crate::or_unknown::OrUnknown;
 
 use crate::mentions::{MentionMap, MentionedUser};
 use crate::reactions::ReactionSummary;
+use crate::task_activities::{ActivityEvent, RawActivity};
 
 #[derive(Debug, Clone, Serialize, ToSchema, serde::Deserialize)]
 pub struct TaskCommentResponse {
@@ -147,11 +148,12 @@ pub struct ActivityUser {
 pub struct ActivityItem {
     #[schema(value_type = String, format = "uuid")]
     pub id: Uuid,
-    pub event_type: String,
+    /// 保存された `event_type` と `payload`。型はスキーマにだけ付け、値は読み直さずに返す
+    #[serde(flatten)]
+    #[schema(value_type = ActivityEvent)]
+    pub event: RawActivity,
     #[schema(nullable)]
     pub user: Option<ActivityUser>,
-    #[schema(value_type = serde_json::Value)]
-    pub payload: serde_json::Value,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: chrono::DateTime<chrono::Utc>,
 }

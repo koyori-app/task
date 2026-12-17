@@ -190,8 +190,6 @@ function textLine(item: ActivityItem): ActivityLine {
 
 /** 履歴 1 件を、列の幅に収まる「項目と値」の 1 行にする */
 export function activityLine(item: ActivityItem, lookups: ActivityLookups = {}): ActivityLine {
-  const payload = (item.payload ?? {}) as Record<string, unknown>;
-
   const commit = commitActivity(item);
   if (commit) {
     return {
@@ -230,15 +228,15 @@ export function activityLine(item: ActivityItem, lookups: ActivityLookups = {}):
         typeof raw === 'string'
           ? { text: raw, color: lookups.statuses?.find((s) => s.name === raw)?.color }
           : null;
-      const to = value(payload.to);
+      const to = value(item.payload?.to);
       return to
-        ? { kind: 'change', label: 'ステータス', from: value(payload.from), to }
+        ? { kind: 'change', label: 'ステータス', from: value(item.payload?.from), to }
         : textLine(item);
     }
     case 'priority_changed': {
-      const to = priorityValue(payload.to);
+      const to = priorityValue(item.payload?.to);
       return to
-        ? { kind: 'change', label: '優先度', from: priorityValue(payload.from), to }
+        ? { kind: 'change', label: '優先度', from: priorityValue(item.payload?.from), to }
         : textLine(item);
     }
     case 'task_type_changed': {
@@ -247,27 +245,27 @@ export function activityLine(item: ActivityItem, lookups: ActivityLookups = {}):
       return {
         kind: 'change',
         label: '種別',
-        from: value(payload.from),
-        to: value(payload.to) ?? { text: 'なし' },
+        from: value(item.payload?.from),
+        to: value(item.payload?.to) ?? { text: 'なし' },
       };
     }
     case 'deadline_changed':
       return {
         kind: 'change',
-        label: payload.field === 'hard_deadline' ? 'ハード期限' : '期限',
-        from: dateValue(payload.from),
-        to: dateValue(payload.to) ?? { text: 'なし' },
+        label: item.payload?.field === 'hard_deadline' ? 'ハード期限' : '期限',
+        from: dateValue(item.payload?.from),
+        to: dateValue(item.payload?.to) ?? { text: 'なし' },
       };
     case 'planned_start_changed':
       return {
         kind: 'change',
         label: '開始予定',
-        from: dateValue(payload.from),
-        to: dateValue(payload.to) ?? { text: 'なし' },
+        from: dateValue(item.payload?.from),
+        to: dateValue(item.payload?.to) ?? { text: 'なし' },
       };
     case 'assignee_added':
     case 'assignee_removed': {
-      const member = lookups.members?.find((m) => m.id === payload.user_id);
+      const member = lookups.members?.find((m) => m.id === item.payload?.user_id);
       return member
         ? {
             kind: 'membership',
@@ -279,16 +277,16 @@ export function activityLine(item: ActivityItem, lookups: ActivityLookups = {}):
     }
     case 'label_added':
     case 'label_removed': {
-      if (typeof payload.name !== 'string') return textLine(item);
-      const label = lookups.labels?.find((l) => l.id === payload.label_id);
+      if (typeof item.payload?.name !== 'string') return textLine(item);
+      const label = lookups.labels?.find((l) => l.id === item.payload.label_id);
       return {
         kind: 'membership',
         label: 'ラベル',
         added: item.event_type === 'label_added',
         // 絵文字を持つラベルは色の丸を出さず、絵文字を名前の前に置く
         value: label?.icon_emoji
-          ? { text: `${label.icon_emoji} ${payload.name}` }
-          : { text: payload.name, color: label?.color },
+          ? { text: `${label.icon_emoji} ${item.payload.name}` }
+          : { text: item.payload.name, color: label?.color },
       };
     }
     default:

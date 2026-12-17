@@ -1,6 +1,6 @@
 //! タスクの出来事と、その副作用の振り分け（docs/dev/design/domain-events.md）。
 
-use sea_orm::entity::prelude::Json;
+use payload::task_activities::ActivityEvent;
 use sea_orm::{ConnectionTrait, prelude::Uuid};
 
 use crate::error::AppError;
@@ -15,13 +15,13 @@ pub enum TaskEvent {
 }
 
 impl TaskEvent {
-    /// `task_activities` に書く (event_type, payload)。形は docs/dev/features/tasks/4.collaboration.md の表
-    fn activity(&self) -> (&'static str, Json) {
+    /// `task_activities` に書く種別と payload。形は docs/dev/features/tasks/4.collaboration.md の表
+    fn activity(&self) -> ActivityEvent {
         match self {
-            Self::StatusChanged { from, to } => (
-                "status_changed",
-                serde_json::json!({ "from": from, "to": to }),
-            ),
+            Self::StatusChanged { from, to } => ActivityEvent::StatusChanged {
+                from: from.clone(),
+                to: to.clone(),
+            },
         }
     }
 }
@@ -43,11 +43,11 @@ pub async fn dispatch<C: ConnectionTrait>(
     ctx: &TaskEventContext,
     event: TaskEvent,
 ) -> Result<(), AppError> {
-    let (event_type, payload) = event.activity();
+    let (event_type, payload) = event.activity().into_row();
     // ワイルドカードの腕を書かない。variant を足したら副作用を全部決めないとコンパイルできない
     match event {
         TaskEvent::StatusChanged { from, to } => {
-            record_activity(txn, ctx.task_id, ctx.actor_id, event_type, payload).await?;
+            record_activity(txn, ctx.task_id, ctx.actor_id, &event_type, payload).await?;
             if ctx.notify {
                 notify_status_changed(txn, ctx.project_id, ctx.task_id, ctx.actor_id, &from, &to)
                     .await?;
@@ -69,9 +69,9 @@ mod tests {
             to: "Done".into(),
         };
         assert_eq!(
-            event.activity(),
+            event.activity().into_row(),
             (
-                "status_changed",
+                "status_changed".to_string(),
                 serde_json::json!({ "from": "Backlog", "to": "Done" })
             )
         );
