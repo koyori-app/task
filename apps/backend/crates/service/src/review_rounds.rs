@@ -14,6 +14,7 @@ use sea_orm::{
     QueryOrder, QuerySelect, TransactionSession, TransactionTrait, prelude::Uuid,
 };
 
+use crate::events::pull_request::{self, PullRequestEvent};
 use crate::reviews::{CarriedRound, FindingEdit, RepoRef, RoundTarget};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{forge_pull_requests, review_finding_transitions, review_findings, reviews, users};
@@ -295,14 +296,13 @@ pub async fn create_round<C: ConnectionTrait + TransactionTrait>(
     }
 
     // 通知も同じ txn で作る。起票が巻き戻ったのに通知だけ残る事態を避ける
-    crate::notifications::notify_review_round_created(&txn, &review, &findings, reviewer_id)
-        .await?;
-    crate::webhooks::emit(
+    pull_request::dispatch(
         &txn,
-        project_id,
-        reviewer_id,
-        crate::webhooks::EVENT_REVIEW_ROUND_CREATED,
-        crate::notifications::review_round_payload(&txn, &review, &findings).await?,
+        PullRequestEvent::ReviewRoundCreated {
+            review: &review,
+            findings: &findings,
+            actor_id: reviewer_id,
+        },
     )
     .await?;
 
@@ -394,13 +394,13 @@ pub async fn carry_over_rounds<C: ConnectionTrait + TransactionTrait>(
 
     // 通知も同じ txn で作る。引き継ぎが巻き戻ったのに通知だけ残る事態を避ける
     for CarriedRound { review, findings } in &carried {
-        crate::notifications::notify_review_round_created(&txn, review, findings, user_id).await?;
-        crate::webhooks::emit(
+        pull_request::dispatch(
             &txn,
-            project_id,
-            user_id,
-            crate::webhooks::EVENT_REVIEW_ROUND_CREATED,
-            crate::notifications::review_round_payload(&txn, review, findings).await?,
+            PullRequestEvent::ReviewRoundCreated {
+                review,
+                findings,
+                actor_id: user_id,
+            },
         )
         .await?;
     }
@@ -671,31 +671,16 @@ pub async fn transition_finding<C: ConnectionTrait + TransactionTrait>(
         crate::reviews::apply_transition(&txn, finding, &review, to, actor_id, note.clone())
             .await?;
 
-    crate::notifications::notify_review_finding_changed(
+    pull_request::dispatch(
         &txn,
-        &review,
-        &updated,
-        from,
-        to,
-        actor_id,
-        note.as_deref(),
-    )
-    .await?;
-    crate::webhooks::emit(
-        &txn,
-        project_id,
-        actor_id,
-        crate::webhooks::EVENT_REVIEW_FINDING_CHANGED,
-        crate::notifications::review_finding_payload(
-            &txn,
-            &review,
-            &updated,
+        PullRequestEvent::ReviewFindingChanged {
+            review: &review,
+            finding: &updated,
             from,
             to,
             actor_id,
-            note.as_deref(),
-        )
-        .await?,
+            note: note.as_deref(),
+        },
     )
     .await?;
     let target = crate::reviews::round_target(&txn, &review).await?;
