@@ -88,15 +88,15 @@ pub async fn advance_implementation_tasks(
         active.status_id = Set(review.id);
         active.updated_at = Set(chrono::Utc::now().into());
         active.update(txn).await?;
-        crate::task_events::dispatch(
+        crate::events::task::dispatch(
             txn,
-            &crate::task_events::TaskEventContext {
+            &crate::events::task::TaskEventContext {
                 project_id,
                 task_id,
                 actor_id: None,
                 notify: true,
             },
-            crate::task_events::TaskEvent::StatusChanged {
+            crate::events::task::TaskEvent::StatusChanged {
                 from: current.name,
                 to: review.name.clone(),
             },

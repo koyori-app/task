@@ -15,12 +15,12 @@ use payload::tasks::UpdateTaskRequest;
 
 use crate::access::require_project_access;
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::notifications::{notify_assigned, notify_description_mentioned};
 use crate::task_activities::{
     extract_mentions, priority_label, record_activity, record_label_diff, status_name,
     task_label_entries,
 };
-use crate::task_events::{TaskEvent, TaskEventContext, dispatch};
 use crate::task_types;
 
 async fn record_task_field_activities<C: ConnectionTrait>(
