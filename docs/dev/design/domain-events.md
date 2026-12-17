@@ -106,16 +106,16 @@ PR のリンクの解除は手の操作なので、外すたびに 1 行記録�
 
 | 領域 | 出来事 | 副作用 |
 |---|---|---|
-| ステータス変更（単体更新、一括更新、担当者の完了、PR のマージ、レビュー待ちへの移動） | `StatusChanged` | アクティビティ `status_changed`、ウォッチャーへの通知（一括更新を除く） |
+| ステータス変更（単体更新、一括更新、担当者の完了、PR のマージ、レビュー待ちへの移動、レビュー指摘の繰り延べ先タスクのクローズと再オープン） | `StatusChanged` | アクティビティ `status_changed`、ウォッチャーへの通知（一括更新を除く） |
 | タスクの項目（完了ルール・優先度・種別・期限・開始予定・アーカイブ） | `CompletionRuleChanged`、`PriorityChanged`、`TaskTypeChanged`、`DeadlineChanged`、`PlannedStartChanged`、`Archived`、`Unarchived` | アクティビティだけ |
 | ラベル（単体更新、一括更新） | `LabelAdded`、`LabelRemoved`（`dispatch_label_diff` が前後の差分から 1 ラベルずつ渡す） | アクティビティだけ |
 | 担当者（単体更新、担当者の追加と削除、一括更新、自分の分の完了と取り消し） | `AssigneeAdded`、`AssigneeRemoved`、`AssigneeCompleted`、`AssigneeReopened` | アクティビティ。`AssigneeAdded` は、ロールがあり通知する文脈なら担当者をウォッチャーに登録し、本人でなければ `assigned` を通知する。一括更新はロールを持たず、通知もウォッチャーの登録もしない |
-| タスクの作成（単体作成、一括作成） | `Created` | 担当者ごとにウォッチャーへ登録し、本人でなければ `assigned` を通知する。説明文で名指しされた人をウォッチャーに登録し `mentioned` を通知する。続けてアクティビティ `task_created` を記録し、`task.created` の Webhook を積む（記録が通知の後になるのはこの出来事だけ） |
+| タスクの作成（単体作成、一括作成、レビュー指摘の繰り延べ） | `Created` | 担当者ごとにウォッチャーへ登録し、本人でなければ `assigned` を通知する。説明文で名指しされた人をウォッチャーに登録し `mentioned` を通知する。続けてアクティビティ `task_created` を記録し、`task.created` の Webhook を積む（記録が通知の後になるのはこの出来事だけ）。繰り延べでは担当者も名指しも空で渡す（説明文は指摘の本文の写しで、利用者がタスクで名指ししたものではない） |
 | 説明文のメンション（単体更新） | `DescriptionMentioned` | 新しく名指しされた人をウォッチャーに登録し `mentioned` を通知する。アクティビティは無い |
 | 関連（追加・解除） | `RelationAdded`、`RelationRemoved` | アクティビティだけ |
 | 説明文の版の削除 | `DescriptionRevisionDeleted` | アクティビティだけ（監査ログは呼び出し側が書く） |
 | 連携（コミットのリンク、PR のリンクと解除、マージによる完了、マージの効果の確認、Issue の取り込みと同期） | `CommitLinked`、`PullRequestLinked`、`PullRequestUnlinked`、`PullRequestMerged`、`MergeEffectsAcknowledged`、`IssueImported`、`IssueSynced` | アクティビティだけ。通知も Webhook も出さない |
-| Issue への書き戻し（単体更新、一括更新、担当者の完了、PR のマージ） | `Updated` | 書き戻しの要求だけ。アクティビティも通知も Webhook も出さない |
+| Issue への書き戻し（単体更新、一括更新、担当者の完了、PR のマージ、繰り延べ先タスクのクローズと再オープン） | `Updated` | 書き戻しの要求だけ。アクティビティも通知も Webhook も出さない |
 | Issue への書き戻し（完了区分をまたぐステータスの分類の変更・削除） | なし（`request_push_in_status`） | 移ったタスクの書き戻しの要求だけ。アクティビティも通知も Webhook も出さない |
 | コメント（投稿・編集・削除） | `CommentAdded`、`CommentEdited`、`CommentDeleted` | アクティビティ `comment_added`・`comment_edited`・`comment_deleted`。投稿では、名指しされた人をウォッチャーに登録して `mentioned` を通知し、残りのウォッチャー（投稿者と `mentioned` を実際に受け取った人を除く）へ `comment_added` を通知し、`comment.created` の Webhook を積む。Webhook の本文はメンションの印を今の表示名に戻したもので、呼び出し側が作って渡す。編集では新しく名指しされた人だけに `mentioned` を通知し、`comment_added` は出さない。削除はアクティビティだけ |
 
