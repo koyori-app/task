@@ -1,0 +1,1735 @@
+//! 1 つの操作が残す副作用の全部（docs/dev/design/domain-events.md）。
+//!
+//! 操作ごとに、アクティビティ・通知・Webhook の配信行・Issue への書き戻しの要求とジョブを
+//! 丸ごと比べる。副作用を `service::events` へ移すときは、ここの期待値を変えずに通すこと。
+
+use crate::common::{TestApp, TestTenantProject, TestUser, json_body};
+use crate::forge_commit_links_integration::link_github_login;
+use crate::review_summary_integration::{
+    PR_NUMBER, REPO_NAME, REPO_OWNER, REVIEWED_HEAD, job_state, link_integration, mount_mocks,
+};
+use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
+use entity::project_statuses::StatusCategory;
+use entity::{
+    github_issue_links, notification_settings, notifications, project_task_types, projects,
+    task_activities, task_description_revisions, task_watchers, tasks, webhook_deliveries,
+    webhooks,
+};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, Statement,
+};
+use serde_json::{Value, json};
+use service::forge::events::ForgeRepo;
+use service::forge::pull_requests::PullRequestSnapshot;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use uuid::Uuid;
+
+const HEAD: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
+
+/// 1 つの操作が残した行。どれも書かれた順（同時刻の通知は宛先の ID 順）
+#[derive(Debug, Default, PartialEq)]
+struct Effects {
+    activities: Vec<Value>,
+    notifications: Vec<Value>,
+    deliveries: Vec<Value>,
+    /// `pending_push` が立ち、版（`updated_at`）も進んだタスク
+    pending_push: Vec<Uuid>,
+    /// 書き戻しのジョブが積まれたタスク
+    push_jobs: Vec<Uuid>,
+}
+
+struct Fx {
+    app: TestApp,
+    tp: TestTenantProject,
+    owner: TestUser,
+    todo: Uuid,
+    doing: Uuid,
+    done: Uuid,
+    /// `take` が返し終えたアクティビティ。行を消すと `dedupe_key` の重複が見えなくなるので残す
+    seen: RefCell<HashSet<Uuid>>,
+}
+
+fn username(user: &TestUser) -> String {
+    format!("test_{}", &user.id.to_string()[..8])
+}
+
+fn mark(user: &TestUser) -> String {
+    format!("<@{}>", user.id)
+}
+
+fn utc(s: &str) -> DateTime<Utc> {
+    s.parse().expect("timestamp")
+}
+
+/// リンクの版の初期値。書き戻しの要求が版を進めたかを見る
+fn link_epoch() -> DateTime<Utc> {
+    utc("2026-01-01T00:00:00Z")
+}
+
+/// 操作者のいるアクティビティ（`dedupe_key` なし）
+fn activity(task: Uuid, actor: &TestUser, event_type: &str, payload: Value) -> Value {
+    activity_row(task, Some(actor.id), event_type, payload, None)
+}
+
+fn activity_row(
+    task: Uuid,
+    user_id: Option<Uuid>,
+    event_type: &str,
+    payload: Value,
+    dedupe_key: Option<String>,
+) -> Value {
+    json!({
+        "task_id": task,
+        "user_id": user_id,
+        "event_type": event_type,
+        "payload": payload,
+        "dedupe_key": dedupe_key,
+    })
+}
+
+impl Fx {
+    /// オーナーがログイン済みで、全イベントを購読する Webhook が 1 件あるプロジェクト
+    async fn new() -> Self {
+        let mut app = TestApp::new_with_github().await;
+        let owner = app.insert_user_default().await;
+        app.login_session_no_content(&owner.email, &owner.password)
+            .await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        let mut ids = Vec::new();
+        for (name, position, category) in [
+            ("Todo", 0, StatusCategory::Todo),
+            ("Doing", 1, StatusCategory::InProgress),
+            ("Review", 2, StatusCategory::Review),
+            ("Done", 3, StatusCategory::Done),
+        ] {
+            let status = crate::common::insert_status(
+                &app.state.db,
+                Uuid::new_v4(),
+                tp.project_id,
+                name,
+                "#888888",
+                position,
+                category,
+                name == "Todo",
+                name == "Done",
+            )
+            .await
+            .expect("insert status");
+            ids.push(status.id);
+        }
+        let fx = Self {
+            app,
+            tp,
+            owner,
+            todo: ids[0],
+            doing: ids[1],
+            done: ids[3],
+            seen: RefCell::default(),
+        };
+        fx.post(
+            "/webhooks",
+            json!({
+                "url": "https://203.0.113.10/api/webhooks/1/x",
+                "secret": "0123456789abcdef-secret",
+                "events": ["task.created", "comment.created",
+                           "review.round_created", "review.finding_changed"],
+                "format": "json",
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+        fx
+    }
+
+    fn path(&self, suffix: &str) -> String {
+        format!(
+            "/v1/tenants/{}/projects/{}{suffix}",
+            self.tp.tenant_id, self.tp.project_id
+        )
+    }
+
+    async fn post(&self, suffix: &str, body: Value, expected: StatusCode) -> Value {
+        let res = self
+            .app
+            .post_json_with_session(&self.path(suffix), body)
+            .await;
+        let status = res.status();
+        let body = json_body(res).await;
+        assert_eq!(status, expected, "POST {suffix}: {body}");
+        body
+    }
+
+    async fn put(&self, suffix: &str, body: Value) {
+        let res = self
+            .app
+            .put_json_with_session(&self.path(suffix), body)
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "PUT {suffix}");
+    }
+
+    async fn delete(&self, suffix: &str) {
+        let res = self.app.delete_with_session(&self.path(suffix)).await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "DELETE {suffix}");
+    }
+
+    async fn login(&mut self, user: &TestUser) {
+        self.app.reset_session_client();
+        self.app
+            .login_session_no_content(&user.email, &user.password)
+            .await;
+    }
+
+    async fn member(&self) -> TestUser {
+        let user = self.app.insert_user_default().await;
+        crate::common::ensure_tenant_member_for_project(
+            &self.app.state.db,
+            self.tp.project_id,
+            user.id,
+        )
+        .await;
+        user
+    }
+
+    async fn settings(&self, user: &TestUser, in_app: &[&str], email: &[&str]) {
+        let owned = |events: &[&str]| events.iter().map(|e| (*e).to_string()).collect();
+        notification_settings::ActiveModel {
+            user_id: Set(user.id),
+            project_id: Set(self.tp.project_id),
+            in_app_events: Set(owned(in_app)),
+            email_events: Set(owned(email)),
+            discord_mention: Set(true),
+        }
+        .insert(&self.app.state.db)
+        .await
+        .expect("insert notification settings");
+    }
+
+    /// タスクを作り、作成の副作用は捨てる
+    async fn task(&self, body: Value) -> Uuid {
+        let mut full = json!({ "title": "対象", "status_id": self.todo });
+        full.as_object_mut()
+            .expect("object")
+            .extend(body.as_object().expect("object").clone());
+        let created = self.post("/tasks", full, StatusCode::CREATED).await;
+        self.take().await;
+        uuid_of(&created["id"])
+    }
+
+    async fn label(&self, name: &str) -> Uuid {
+        let created = self
+            .post(
+                "/labels",
+                json!({ "name": name, "color": "#112233" }),
+                StatusCode::CREATED,
+            )
+            .await;
+        uuid_of(&created["id"])
+    }
+
+    async fn watch(&self, task: Uuid, user: &TestUser) {
+        task_watchers::ActiveModel {
+            task_id: Set(task),
+            user_id: Set(user.id),
+            created_at: Set(Utc::now().into()),
+        }
+        .insert(&self.app.state.db)
+        .await
+        .expect("insert watcher");
+    }
+
+    async fn watchers(&self, task: Uuid) -> Vec<Uuid> {
+        task_watchers::Entity::find()
+            .filter(task_watchers::Column::TaskId.eq(task))
+            .order_by_asc(task_watchers::Column::UserId)
+            .all(&self.app.state.db)
+            .await
+            .expect("query watchers")
+            .into_iter()
+            .map(|row| row.user_id)
+            .collect()
+    }
+
+    /// タスクを Issue に結ぶ（書き戻しの要求を見るため）。連携は先に作っておく
+    async fn link_issue(&self, task: Uuid, number: i32) {
+        let integration =
+            service::forge::integration::find_for_project(&self.app.state.db, self.tp.project_id)
+                .await
+                .expect("query integration")
+                .expect("integration");
+        github_issue_links::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_id: Set(self.tp.project_id),
+            integration_id: Set(integration.id()),
+            task_id: Set(task),
+            github_number: Set(number),
+            synced_hash: Set("synced".into()),
+            github_updated_at: Set(link_epoch().into()),
+            pending_push: Set(false),
+            updated_at: Set(link_epoch().into()),
+            github_state: Set(entity::github_issue_links::IssueState::Open),
+            last_synced_at: Set(None),
+        }
+        .insert(&self.app.state.db)
+        .await
+        .expect("insert issue link");
+    }
+
+    fn assigned(&self, to: &TestUser, task: Uuid, by: &TestUser, role: &str, email: bool) -> Value {
+        self.notification(
+            to,
+            "assigned",
+            Some(task),
+            json!({ "assigned_by": username(by), "role": role }),
+            email,
+        )
+    }
+
+    fn notification(
+        &self,
+        to: &TestUser,
+        notification_type: &str,
+        task: Option<Uuid>,
+        payload: Value,
+        email: bool,
+    ) -> Value {
+        json!({
+            "user_id": to.id,
+            "type": notification_type,
+            "project_id": self.tp.project_id,
+            "task_id": task,
+            "payload": payload,
+            "email_queued": email,
+        })
+    }
+
+    /// 配信行 1 件。封筒（`timestamp` を除く）に `fields` を重ねる
+    async fn delivery(&self, event: &str, actor: &TestUser, fields: Value) -> Value {
+        let project = projects::Entity::find_by_id(self.tp.project_id)
+            .one(&self.app.state.db)
+            .await
+            .expect("query project")
+            .expect("project");
+        let mut payload = json!({
+            "event": event,
+            "project_id": project.id,
+            "project": { "id": project.id, "key": project.key, "name": project.name },
+            "actor": { "id": actor.id, "username": username(actor) },
+        });
+        payload
+            .as_object_mut()
+            .expect("object")
+            .extend(fields.as_object().expect("object").clone());
+        json!({ "event": event, "actor_id": actor.id, "payload": payload })
+    }
+
+    /// 前に呼んでから残った副作用を全部返し、次に備えて片付ける
+    async fn take(&self) -> Effects {
+        let db = &self.app.state.db;
+        let project_id = self.tp.project_id;
+        let task_ids: Vec<Uuid> = tasks::Entity::find()
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .order_by_asc(tasks::Column::SeqId)
+            .all(db)
+            .await
+            .expect("query tasks")
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+
+        let activities = task_activities::Entity::find()
+            .filter(task_activities::Column::TaskId.is_in(task_ids.clone()))
+            .order_by_asc(task_activities::Column::CreatedAt)
+            .all(db)
+            .await
+            .expect("query activities")
+            .into_iter()
+            .filter(|row| self.seen.borrow_mut().insert(row.id))
+            .map(|row| {
+                activity_row(
+                    row.task_id,
+                    row.user_id,
+                    &row.event_type,
+                    row.payload,
+                    row.dedupe_key,
+                )
+            })
+            .collect();
+
+        let notifications = notifications::Entity::find()
+            .filter(notifications::Column::ProjectId.eq(project_id))
+            .order_by_asc(notifications::Column::CreatedAt)
+            .order_by_asc(notifications::Column::UserId)
+            .all(db)
+            .await
+            .expect("query notifications")
+            .into_iter()
+            .map(|row| {
+                json!({
+                    "user_id": row.user_id,
+                    "type": row.notification_type,
+                    "project_id": row.project_id,
+                    "task_id": row.task_id,
+                    "payload": row.payload,
+                    "email_queued": row.email_queued_at.is_some(),
+                })
+            })
+            .collect();
+        notifications::Entity::delete_many()
+            .filter(notifications::Column::ProjectId.eq(project_id))
+            .exec(db)
+            .await
+            .expect("delete notifications");
+
+        let hooks: Vec<Uuid> = webhooks::Entity::find()
+            .filter(webhooks::Column::ProjectId.eq(project_id))
+            .all(db)
+            .await
+            .expect("query webhooks")
+            .into_iter()
+            .map(|hook| hook.id)
+            .collect();
+        let deliveries = webhook_deliveries::Entity::find()
+            .filter(webhook_deliveries::Column::WebhookId.is_in(hooks.clone()))
+            .order_by_asc(webhook_deliveries::Column::CreatedAt)
+            .all(db)
+            .await
+            .expect("query deliveries")
+            .into_iter()
+            .map(|row| {
+                let mut payload = row.payload;
+                let timestamp = payload
+                    .as_object_mut()
+                    .expect("payload object")
+                    .remove("timestamp");
+                assert!(timestamp.is_some_and(|t| t.is_string()));
+                json!({ "event": row.event, "actor_id": row.actor_id, "payload": payload })
+            })
+            .collect();
+        webhook_deliveries::Entity::delete_many()
+            .filter(webhook_deliveries::Column::WebhookId.is_in(hooks))
+            .exec(db)
+            .await
+            .expect("delete deliveries");
+
+        let mut pending_push = Vec::new();
+        for link in github_issue_links::Entity::find()
+            .filter(github_issue_links::Column::ProjectId.eq(project_id))
+            .order_by_asc(github_issue_links::Column::GithubNumber)
+            .all(db)
+            .await
+            .expect("query issue links")
+        {
+            if !link.pending_push {
+                continue;
+            }
+            assert!(
+                link.updated_at > link_epoch(),
+                "要求を立てたら版も進める（送信中の再更新を失わないため）"
+            );
+            pending_push.push(link.task_id);
+            let mut active: github_issue_links::ActiveModel = link.into();
+            active.pending_push = Set(false);
+            active.updated_at = Set(link_epoch().into());
+            active.update(db).await.expect("reset issue link");
+        }
+
+        let mut push_jobs = Vec::new();
+        for task_id in task_ids {
+            let deleted = db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "DELETE FROM apalis.jobs \
+                     WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+                    [
+                        job::github_issue_sync::QUEUE_NAME.into(),
+                        format!("%{task_id}%").into(),
+                    ],
+                ))
+                .await
+                .expect("delete push jobs")
+                .rows_affected();
+            push_jobs.extend(std::iter::repeat_n(task_id, deleted as usize));
+        }
+
+        Effects {
+            activities,
+            notifications,
+            deliveries,
+            pending_push,
+            push_jobs,
+        }
+    }
+}
+
+fn uuid_of(value: &Value) -> Uuid {
+    value.as_str().expect("uuid string").parse().expect("uuid")
+}
+
+/// 同じ INSERT で作られる通知は同時刻なので、`take` と同じ宛先の ID 順に並べる
+fn by_id<const N: usize>(mut users: [&TestUser; N]) -> [&TestUser; N] {
+    users.sort_by_key(|user| user.id);
+    users
+}
+
+/// 単体更新で全項目を一度に変える。種別・payload・順序と、誰に何が届くかを固定する
+#[tokio::test]
+async fn a_single_update_records_every_change_in_order() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let (alice, carol) = (fx.member().await, fx.member().await);
+    let events = ["assigned", "mentioned", "status_changed"];
+    fx.settings(&alice, &events, &["assigned", "status_changed"])
+        .await;
+    let (old_label, new_label) = (fx.label("旧").await, fx.label("新").await);
+    let bug = project_task_types::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(fx.tp.project_id),
+        name: Set("バグ".into()),
+        color: Set("#111111".into()),
+        position: Set(100),
+        created_at: Set(Utc::now().into()),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .expect("insert task type")
+    .id;
+    let task = fx
+        .task(json!({
+            "label_ids": [old_label],
+            "assignees": [{ "user_id": carol.id, "role": "assignee" }],
+            "soft_deadline": "2026-10-01T00:00:00Z",
+        }))
+        .await;
+    fx.link_issue(task, 1).await;
+
+    let change = json!({
+        "title": "変えた題",
+        "description": format!("{} {} を見てください", mark(&alice), mark(&fx.owner)),
+        "status_id": fx.doing,
+        "require_all_assignees_done": true,
+        "priority": "High",
+        "task_type_id": bug,
+        "soft_deadline": "2026-11-01T00:00:00Z",
+        "hard_deadline": "2026-12-01T09:30:00Z",
+        "planned_start_on": "2026-10-15",
+        "is_archived": true,
+        "label_ids": [new_label],
+        "assignees": [
+            { "user_id": alice.id, "role": "reviewer" },
+            { "user_id": fx.owner.id, "role": "assignee" },
+        ],
+    });
+    fx.put(&format!("/tasks/{task}"), change.clone()).await;
+
+    let act = |event_type: &str, payload: Value| activity(task, &fx.owner, event_type, payload);
+    let status_changed = json!({
+        "from": "Todo", "to": "Doing", "changed_by": username(&fx.owner),
+    });
+    let mut notifications = vec![
+        fx.assigned(&alice, task, &fx.owner, "reviewer", true),
+        fx.notification(
+            &alice,
+            "mentioned",
+            Some(task),
+            json!({ "source": "task_description", "author": username(&fx.owner) }),
+            false,
+        ),
+    ];
+    // 外した担当者もウォッチャーのまま残る。操作者（自分で担当になった）には届かない
+    notifications.extend(by_id([&alice, &carol]).map(|user| {
+        fx.notification(
+            user,
+            "status_changed",
+            Some(task),
+            status_changed.clone(),
+            user.id == alice.id,
+        )
+    }));
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![
+                act(
+                    "label_added",
+                    json!({ "label_id": new_label, "name": "新" })
+                ),
+                act(
+                    "label_removed",
+                    json!({ "label_id": old_label, "name": "旧" })
+                ),
+                act(
+                    "assignee_added",
+                    json!({ "user_id": alice.id, "role": "reviewer" }),
+                ),
+                act(
+                    "assignee_added",
+                    json!({ "user_id": fx.owner.id, "role": "assignee" }),
+                ),
+                act("assignee_removed", json!({ "user_id": carol.id })),
+                act("status_changed", json!({ "from": "Todo", "to": "Doing" })),
+                act(
+                    "completion_rule_changed",
+                    json!({ "require_all_assignees_done": true }),
+                ),
+                act(
+                    "priority_changed",
+                    json!({ "from": "medium", "to": "high" })
+                ),
+                act("task_type_changed", json!({ "from": null, "to": "バグ" })),
+                act(
+                    "deadline_changed",
+                    json!({
+                        "field": "soft_deadline",
+                        "from": "2026-10-01T00:00:00Z",
+                        "to": "2026-11-01T00:00:00Z",
+                    }),
+                ),
+                act(
+                    "deadline_changed",
+                    json!({
+                        "field": "hard_deadline",
+                        "from": null,
+                        "to": "2026-12-01T09:30:00Z",
+                    }),
+                ),
+                act(
+                    "planned_start_changed",
+                    json!({ "from": null, "to": "2026-10-15" }),
+                ),
+                act("archived", json!({})),
+            ],
+            notifications,
+            deliveries: vec![],
+            pending_push: vec![task],
+            push_jobs: vec![task],
+        }
+    );
+    let mut expected_watchers = vec![alice.id, carol.id, fx.owner.id];
+    expected_watchers.sort();
+    assert_eq!(fx.watchers(task).await, expected_watchers);
+
+    // 同じ値の保存では何も積まない。書き戻しの要求だけは保存のたびに立つ
+    fx.put(&format!("/tasks/{task}"), change).await;
+    let only_push = || Effects {
+        pending_push: vec![task],
+        push_jobs: vec![task],
+        ..Default::default()
+    };
+    assert_eq!(fx.take().await, only_push());
+    // 題だけの変更も、履歴には残らず書き戻す
+    fx.put(&format!("/tasks/{task}"), json!({ "title": "別の題" }))
+        .await;
+    assert_eq!(fx.take().await, only_push());
+
+    // 外す側
+    fx.put(
+        &format!("/tasks/{task}"),
+        json!({
+            "require_all_assignees_done": false,
+            "clear_task_type_id": true,
+            "clear_soft_deadline": true,
+            "clear_hard_deadline": true,
+            "clear_planned_start_on": true,
+            "is_archived": false,
+        }),
+    )
+    .await;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![
+                act(
+                    "completion_rule_changed",
+                    json!({ "require_all_assignees_done": false }),
+                ),
+                act("task_type_changed", json!({ "from": "バグ", "to": null })),
+                act(
+                    "deadline_changed",
+                    json!({
+                        "field": "soft_deadline",
+                        "from": "2026-11-01T00:00:00Z",
+                        "to": null,
+                    }),
+                ),
+                act(
+                    "deadline_changed",
+                    json!({
+                        "field": "hard_deadline",
+                        "from": "2026-12-01T09:30:00Z",
+                        "to": null,
+                    }),
+                ),
+                act(
+                    "planned_start_changed",
+                    json!({ "from": "2026-10-15", "to": null }),
+                ),
+                act("unarchived", json!({})),
+            ],
+            ..only_push()
+        }
+    );
+}
+
+/// 一括更新は履歴だけを積み、通知もウォッチャーの登録もしない
+#[tokio::test]
+async fn a_bulk_update_records_without_notifying() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let (alice, bob) = (fx.member().await, fx.member().await);
+    let (old_label, new_label) = (fx.label("旧").await, fx.label("新").await);
+    let task = fx.task(json!({ "label_ids": [old_label] })).await;
+    fx.watch(task, &bob).await;
+    fx.link_issue(task, 1).await;
+
+    let update = json!({
+        "task_ids": [task],
+        "update": {
+            "status_id": fx.doing,
+            "assignee_id": alice.id,
+            "add_label_ids": [new_label],
+            "remove_label_ids": [old_label],
+        },
+    });
+    let updated = fx.post("/tasks/bulk", update.clone(), StatusCode::OK).await;
+    assert_eq!(updated["updated"], 1);
+
+    let act = |event_type: &str, payload: Value| activity(task, &fx.owner, event_type, payload);
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![
+                act("status_changed", json!({ "from": "Todo", "to": "Doing" })),
+                // 単体と違い `role` を持たない
+                act("assignee_added", json!({ "user_id": alice.id })),
+                act(
+                    "label_added",
+                    json!({ "label_id": new_label, "name": "新" })
+                ),
+                act(
+                    "label_removed",
+                    json!({ "label_id": old_label, "name": "旧" })
+                ),
+            ],
+            pending_push: vec![task],
+            push_jobs: vec![task],
+            ..Default::default()
+        }
+    );
+    assert_eq!(fx.watchers(task).await, [bob.id]);
+
+    // 値の変わらない一括更新は履歴を積まない
+    fx.post("/tasks/bulk", update, StatusCode::OK).await;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            pending_push: vec![task],
+            push_jobs: vec![task],
+            ..Default::default()
+        }
+    );
+}
+
+/// 担当者の追加（他人・自分）・完了・取り消し・削除と、最後の 1 人の完了による移動
+#[tokio::test]
+async fn assignee_operations() {
+    let mut fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let (owner, alice) = (fx.owner.clone(), fx.member().await);
+    fx.settings(&alice, &["assigned"], &["assigned"]).await;
+    let task = fx.task(json!({ "require_all_assignees_done": true })).await;
+    fx.link_issue(task, 1).await;
+    let assignees = format!("/tasks/{task}/assignees");
+
+    fx.post(
+        &assignees,
+        json!({ "user_id": alice.id, "role": "assignee" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                task,
+                &owner,
+                "assignee_added",
+                json!({ "user_id": alice.id, "role": "assignee" }),
+            )],
+            notifications: vec![fx.assigned(&alice, task, &owner, "assignee", true)],
+            ..Default::default()
+        }
+    );
+
+    // 自分で自分を担当にしたときは、ウォッチャーの登録だけで通知しない
+    fx.post(
+        &assignees,
+        json!({ "user_id": owner.id, "role": "reviewer" }),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                task,
+                &owner,
+                "assignee_added",
+                json!({ "user_id": owner.id, "role": "reviewer" }),
+            )],
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        fx.watchers(task).await,
+        by_id([&owner, &alice]).map(|user| user.id)
+    );
+
+    let own = format!("{assignees}/{}", owner.id);
+    for (operation, event_type) in [
+        ("complete", "assignee_completed"),
+        ("reopen", "assignee_reopened"),
+    ] {
+        let url = format!("{own}/{operation}");
+        fx.post(&url, json!({}), StatusCode::OK).await;
+        // 2 度目は何も変わらないので積まない
+        fx.post(&url, json!({}), StatusCode::OK).await;
+        assert_eq!(
+            fx.take().await,
+            Effects {
+                activities: vec![activity(
+                    task,
+                    &owner,
+                    event_type,
+                    json!({ "user_id": owner.id })
+                )],
+                ..Default::default()
+            }
+        );
+    }
+
+    fx.delete(&own).await;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                task,
+                &owner,
+                "assignee_removed",
+                json!({ "user_id": owner.id }),
+            )],
+            ..Default::default()
+        }
+    );
+
+    // 最後の 1 人が完了にすると、その人を操作者としてタスクが完了へ移る
+    fx.login(&alice).await;
+    fx.post(
+        &format!("{assignees}/{}/complete", alice.id),
+        json!({}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![
+                activity(
+                    task,
+                    &alice,
+                    "assignee_completed",
+                    json!({ "user_id": alice.id }),
+                ),
+                activity(
+                    task,
+                    &alice,
+                    "status_changed",
+                    json!({ "from": "Todo", "to": "Done" }),
+                ),
+            ],
+            notifications: vec![fx.notification(
+                &owner,
+                "status_changed",
+                Some(task),
+                json!({ "from": "Todo", "to": "Done", "changed_by": username(&alice) }),
+                false,
+            )],
+            pending_push: vec![task],
+            push_jobs: vec![task],
+            ..Default::default()
+        }
+    );
+}
+
+/// 作成。担当者のうち本人には通知せず、Webhook の `assignees` は要求の順
+#[tokio::test]
+async fn creating_a_task() {
+    let fx = Fx::new().await;
+    let (alice, bob) = (fx.member().await, fx.member().await);
+    let label = fx.label("作成時").await;
+    let created = fx
+        .post(
+            "/tasks",
+            json!({
+                "title": "新しいタスク",
+                "description": format!("{} {} 確認", mark(&bob), mark(&fx.owner)),
+                "status_id": fx.todo,
+                "hard_deadline": "2026-12-01T09:30:00Z",
+                "label_ids": [label],
+                "assignees": [
+                    { "user_id": fx.owner.id, "role": "assignee" },
+                    { "user_id": alice.id, "role": "reviewer" },
+                ],
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let task = uuid_of(&created["id"]);
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            // 担当者とラベルは作成時には個別に積まない
+            activities: vec![activity(task, &fx.owner, "task_created", json!({}))],
+            notifications: vec![
+                fx.assigned(&alice, task, &fx.owner, "reviewer", false),
+                fx.notification(
+                    &bob,
+                    "mentioned",
+                    Some(task),
+                    json!({ "source": "task_description", "author": username(&fx.owner) }),
+                    false,
+                ),
+            ],
+            deliveries: vec![
+                fx.delivery(
+                    "task.created",
+                    &fx.owner,
+                    json!({
+                        "task": {
+                            "id": task,
+                            "seq_id": 1,
+                            "title": "新しいタスク",
+                            "priority": "medium",
+                            "status": "Todo",
+                            "assignees": [
+                                { "user_id": fx.owner.id, "role": "assignee" },
+                                { "user_id": alice.id, "role": "reviewer" },
+                            ],
+                            "hard_deadline": "2026-12-01T09:30:00Z",
+                            "created_by": fx.owner.id,
+                        },
+                    }),
+                )
+                .await
+            ],
+            ..Default::default()
+        }
+    );
+    // 名指しされた人もウォッチャーになる
+    assert_eq!(
+        fx.watchers(task).await,
+        by_id([&fx.owner, &alice, &bob]).map(|user| user.id)
+    );
+}
+
+/// 一括作成は 1 件でも失敗したら、先に作れた要素の副作用も残さない
+#[tokio::test]
+async fn a_failed_bulk_create_leaves_no_effects() {
+    let fx = Fx::new().await;
+    let alice = fx.member().await;
+    let good = json!({
+        "title": "作れる",
+        "description": mark(&alice),
+        "status_id": fx.todo,
+        "assignees": [{ "user_id": alice.id, "role": "assignee" }],
+    });
+    let mut bad = good.clone();
+    bad["status_id"] = json!(Uuid::new_v4());
+    fx.post(
+        "/tasks/bulk-create",
+        json!({ "tasks": [good, bad] }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    // `take` は残ったタスクから履歴を引くので、巻き戻りはタスクの件数でも確かめる
+    assert_eq!(fx.take().await, Effects::default());
+    let left = tasks::Entity::find()
+        .filter(tasks::Column::ProjectId.eq(fx.tp.project_id))
+        .count(&fx.app.state.db)
+        .await
+        .expect("count tasks");
+    assert_eq!(left, 0);
+
+    // 対照: 通る要素だけなら、件数ぶん残る
+    fx.post(
+        "/tasks/bulk-create",
+        json!({ "tasks": [good, good] }),
+        StatusCode::CREATED,
+    )
+    .await;
+    let effects = fx.take().await;
+    assert_eq!(effects.activities.len(), 2);
+    assert_eq!(effects.notifications.len(), 4);
+    assert_eq!(effects.deliveries.len(), 2);
+}
+
+/// コメントの投稿・編集・削除。メンションの通知が届いた人だけ `comment_added` から除く
+#[tokio::test]
+async fn comment_operations() {
+    let fx = Fx::new().await;
+    let (alice, bob, carol, dave) = (
+        fx.member().await,
+        fx.member().await,
+        fx.member().await,
+        fx.member().await,
+    );
+    // メンションの通知だけを切っている人。名指しされても `mentioned` は届かない
+    fx.settings(&carol, &["comment_added"], &["comment_added"])
+        .await;
+    let task = fx.task(json!({ "title": "話題" })).await;
+    for user in [&fx.owner, &alice, &bob] {
+        fx.watch(task, user).await;
+    }
+    let comments = format!("/tasks/{task}/comments");
+
+    let created = fx
+        .post(
+            &comments,
+            json!({ "body": format!("{} {} {} どうですか", mark(&alice), mark(&carol), mark(&fx.owner)) }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let comment = uuid_of(&created["id"]);
+    let payload = json!({ "comment_id": comment, "author": username(&fx.owner) });
+    let mut notifications =
+        vec![fx.notification(&alice, "mentioned", Some(task), payload.clone(), false)];
+    notifications.extend(by_id([&bob, &carol]).map(|user| {
+        fx.notification(
+            user,
+            "comment_added",
+            Some(task),
+            payload.clone(),
+            user.id == carol.id,
+        )
+    }));
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                task,
+                &fx.owner,
+                "comment_added",
+                json!({ "comment_id": comment }),
+            )],
+            notifications,
+            deliveries: vec![
+                fx.delivery(
+                    "comment.created",
+                    &fx.owner,
+                    json!({
+                        "task": { "id": task, "seq_id": 1, "title": "話題" },
+                        "comment": {
+                            "id": comment,
+                            "author": username(&fx.owner),
+                            // 印ではなく今の表示名で外へ出す
+                            "body": format!(
+                                "@{} @{} @{} どうですか",
+                                username(&alice),
+                                username(&carol),
+                                username(&fx.owner),
+                            ),
+                        },
+                    }),
+                )
+                .await
+            ],
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        fx.watchers(task).await,
+        by_id([&fx.owner, &alice, &bob, &carol]).map(|user| user.id),
+        "通知を切っていても、名指しされた人はウォッチャーになる"
+    );
+
+    // 編集は増えた名指しにだけ届き、Webhook も `comment_added` も出さない
+    fx.put(
+        &format!("{comments}/{comment}"),
+        json!({ "body": format!("{} {} どうですか", mark(&alice), mark(&dave)) }),
+    )
+    .await;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                task,
+                &fx.owner,
+                "comment_edited",
+                json!({ "comment_id": comment }),
+            )],
+            notifications: vec![fx.notification(&dave, "mentioned", Some(task), payload, false)],
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        fx.watchers(task).await,
+        by_id([&fx.owner, &alice, &bob, &carol, &dave]).map(|user| user.id)
+    );
+
+    fx.delete(&format!("{comments}/{comment}")).await;
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                task,
+                &fx.owner,
+                "comment_deleted",
+                json!({ "comment_id": comment }),
+            )],
+            ..Default::default()
+        }
+    );
+}
+
+/// 関連の追加・解除、説明文の版の削除、アーカイブ。どれも履歴だけを残す
+#[tokio::test]
+async fn activity_only_operations() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let watcher = fx.member().await;
+    let task = fx.task(json!({ "description": "初版" })).await;
+    let other = fx.task(json!({ "title": "相手" })).await;
+    for id in [task, other] {
+        fx.watch(id, &watcher).await;
+    }
+    fx.link_issue(task, 1).await;
+    let only = |event_type: &str, payload: Value| Effects {
+        activities: vec![activity(task, &fx.owner, event_type, payload)],
+        ..Default::default()
+    };
+
+    // 追加は `blocked_by` でも `blocks` と書き、解除は向きどおりに書く
+    for relation_type in ["blocks", "blocked_by"] {
+        let relation = fx
+            .post(
+                &format!("/tasks/{task}/relations"),
+                json!({ "type": relation_type, "target_task_id": other }),
+                StatusCode::CREATED,
+            )
+            .await;
+        assert_eq!(
+            fx.take().await,
+            only(
+                "relation_added",
+                json!({ "type": "blocks", "target_seq_id": 2 })
+            )
+        );
+        let id = uuid_of(&relation["id"]);
+        fx.delete(&format!("/tasks/{task}/relations/{id}")).await;
+        assert_eq!(
+            fx.take().await,
+            only(
+                "relation_removed",
+                json!({ "type": relation_type, "target_seq_id": 2 })
+            )
+        );
+    }
+
+    for (operation, event_type) in [("archive", "archived"), ("unarchive", "unarchived")] {
+        fx.post(
+            &format!("/tasks/{task}/{operation}"),
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(fx.take().await, only(event_type, json!({})));
+    }
+
+    // 初版（編集者なし）・2 版（オーナー）・3 版（最新。消せない）
+    for body in ["2 版", "3 版"] {
+        fx.put(&format!("/tasks/{task}"), json!({ "description": body }))
+            .await;
+    }
+    fx.take().await;
+    let revisions = task_description_revisions::Entity::find()
+        .filter(task_description_revisions::Column::TaskId.eq(task))
+        .order_by_asc(task_description_revisions::Column::CreatedAt)
+        .all(&fx.app.state.db)
+        .await
+        .expect("query revisions");
+    assert_eq!(revisions.len(), 3);
+    for (revision, editor) in revisions.iter().zip([None, Some(fx.owner.id)]) {
+        fx.delete(&format!(
+            "/tasks/{task}/description-revisions/{}",
+            revision.id
+        ))
+        .await;
+        assert_eq!(
+            fx.take().await,
+            only(
+                "description_revision_deleted",
+                json!({
+                    "revision_id": revision.id,
+                    "revision_created_at": revision.created_at,
+                    "revision_editor_id": editor,
+                }),
+            )
+        );
+    }
+}
+
+/// レビューの起票・指摘の遷移・引き継ぎ。通知と Webhook は同じ payload を持ち、履歴は積まない
+#[tokio::test]
+async fn review_operations() {
+    let mut fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let (owner, alice) = (fx.owner.clone(), fx.member().await);
+    // 全ラウンドの購読者。`review_round_created` は入れていないが、起票は届く
+    fx.settings(&alice, &["review_round_any"], &["review_round_any"])
+        .await;
+
+    let summary = "総".repeat(201);
+    let review = fx
+        .post(
+            "/reviews",
+            json!({
+                "pr_number": 10,
+                "head_sha": HEAD,
+                "summary": summary,
+                "findings": [
+                    { "severity": "low", "title": "境界値が未検証", "body": "根拠" },
+                    { "severity": "nit", "title": "命名", "body": "根拠" },
+                ],
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let finding = review["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .find(|f| f["severity"] == "low")
+        .expect("low finding")["id"]
+        .clone();
+    let round = json!({
+        "project_id": fx.tp.project_id,
+        "review_id": review["id"],
+        "repo": format!("{REPO_OWNER}/{REPO_NAME}"),
+        "pr_number": 10,
+        "round": 1,
+        "head_sha": HEAD,
+        "reviewer": username(&owner),
+        "counts": { "high": 0, "medium": 0, "low": 1, "nit": 1 },
+        "summary_excerpt": "総".repeat(200),
+    });
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            notifications: vec![fx.notification(
+                &alice,
+                "review_round_created",
+                None,
+                round.clone(),
+                true
+            )],
+            deliveries: vec![
+                fx.delivery("review.round_created", &owner, round.clone())
+                    .await
+            ],
+            ..Default::default()
+        }
+    );
+
+    // 遷移は関係者（起票者）にだけ届く
+    fx.login(&alice).await;
+    let changed = |from: &str, to: &str, note: Option<&str>| {
+        json!({
+            "project_id": fx.tp.project_id,
+            "review_id": review["id"],
+            "finding_id": finding,
+            "repo": format!("{REPO_OWNER}/{REPO_NAME}"),
+            "pr_number": 10,
+            "round": 1,
+            "title": "境界値が未検証",
+            "severity": "low",
+            "from": from,
+            "to": to,
+            "actor": username(&alice),
+            "note": note,
+        })
+    };
+    let url = format!("/review-findings/{}", finding.as_str().expect("id"));
+    for (from, to, note) in [
+        ("open", "deferred", None),
+        ("deferred", "open", None),
+        ("open", "fixed", Some("直しました")),
+    ] {
+        let mut body = json!({ "state": to });
+        if let Some(note) = note {
+            body["note"] = json!(note);
+        }
+        let res = fx.app.patch_json_with_session(&fx.path(&url), body).await;
+        assert_eq!(res.status(), StatusCode::OK, "{from} -> {to}");
+        let mut payload = changed(from, to, note);
+        if to == "deferred" {
+            let row = entity::review_findings::Entity::find_by_id(uuid_of(&finding))
+                .one(&fx.app.state.db)
+                .await
+                .expect("query finding")
+                .expect("finding");
+            payload["deferred_task_id"] = json!(row.deferred_task_id.expect("deferred task"));
+        }
+        assert_eq!(
+            fx.take().await,
+            Effects {
+                notifications: vec![fx.notification(
+                    &owner,
+                    "review_finding_changed",
+                    None,
+                    payload.clone(),
+                    false
+                )],
+                deliveries: vec![fx.delivery("review.finding_changed", &alice, payload).await],
+                ..Default::default()
+            },
+            "{from} -> {to}"
+        );
+    }
+
+    // 引き継ぎは、引き継いだ人を操作者として元のラウンドの起票者に届く
+    let carried = fx
+        .post(
+            "/reviews/carry-over",
+            json!({ "from_pr_number": 10, "from_repo": null, "to_pr_number": 11 }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let copy = &carried["rounds"][0];
+    let mut payload = round;
+    payload["review_id"] = copy["id"].clone();
+    payload["pr_number"] = json!(11);
+    payload["summary_excerpt"] = json!(
+        copy["summary"]
+            .as_str()
+            .expect("summary")
+            .chars()
+            .take(200)
+            .collect::<String>()
+    );
+    payload["carried_by"] = json!(username(&alice));
+    payload["carried_from"] = json!({ "review_id": review["id"], "pr_number": 10, "round": 1 });
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            notifications: vec![fx.notification(
+                &owner,
+                "review_round_created",
+                None,
+                payload.clone(),
+                false
+            )],
+            deliveries: vec![fx.delivery("review.round_created", &alice, payload).await],
+            ..Default::default()
+        }
+    );
+}
+
+/// 要約ジョブが後から PR の作者を解決したら、その人にだけ 1 回知らせる。Webhook は出さない
+// serial: GITHUB_API_BASE_URL を差し替えるため、他の GitHub テストと並列に走らせない。
+#[serial_test::serial]
+#[tokio::test]
+async fn a_late_resolved_author_is_notified_once() {
+    let mock_server = wiremock::MockServer::start().await;
+    // SAFETY: serial アトリビュートにより他テストとの並列実行を防いでいる。
+    unsafe {
+        std::env::set_var("GITHUB_API_BASE_URL", mock_server.uri());
+    }
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let marker = service::github::pr_comments::summary_marker(fx.tp.project_id);
+    mount_mocks(&mock_server, false, &marker).await;
+    let author = fx.member().await;
+    fx.settings(
+        &author,
+        &["review_round_created"],
+        &["review_round_created"],
+    )
+    .await;
+    // モックの PR の作者
+    link_github_login(&fx.app, author.id, "yupix").await;
+    let review = fx
+        .post(
+            "/reviews",
+            json!({
+                "pr_number": PR_NUMBER,
+                "head_sha": REVIEWED_HEAD,
+                "summary": "総評",
+                "findings": [{ "severity": "low", "title": "命名", "body": "根拠" }],
+            }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let round = json!({
+        "project_id": fx.tp.project_id,
+        "review_id": review["id"],
+        "repo": format!("{REPO_OWNER}/{REPO_NAME}"),
+        "pr_number": PR_NUMBER,
+        "round": 1,
+        "head_sha": REVIEWED_HEAD,
+        "reviewer": username(&fx.owner),
+        "counts": { "high": 0, "medium": 0, "low": 1, "nit": 0 },
+        "summary_excerpt": "総評",
+    });
+    // 起票の時点では作者が分からない
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            deliveries: vec![
+                fx.delivery("review.round_created", &fx.owner, round.clone())
+                    .await
+            ],
+            ..Default::default()
+        }
+    );
+
+    for expected in [
+        vec![fx.notification(&author, "review_round_created", None, round, true)],
+        vec![],
+    ] {
+        job::review_summary::process(
+            job::ReviewSummaryJob {
+                project_id: fx.tp.project_id,
+                pr_number: PR_NUMBER,
+                repo_owner: REPO_OWNER.into(),
+                repo_name: REPO_NAME.into(),
+                host: "github".into(),
+                host_url: "https://github.com".into(),
+            },
+            apalis::prelude::Data::new(job_state(&fx.app)),
+        )
+        .await
+        .expect("review summary job");
+        assert_eq!(
+            fx.take().await,
+            Effects {
+                notifications: expected,
+                ..Default::default()
+            }
+        );
+    }
+}
+
+/// PR のリンク（レビュー待ちへの移動）・マージ・手のリンクと解除
+#[tokio::test]
+async fn pull_request_operations() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let (author, watcher) = (fx.member().await, fx.member().await);
+    link_github_login(&fx.app, author.id, "octo").await;
+    let events = ["status_changed", "pr_merged"];
+    fx.settings(&watcher, &events, &["pr_merged"]).await;
+    let task = fx.task(json!({})).await;
+    let other = fx.task(json!({})).await;
+    fx.watch(task, &watcher).await;
+    fx.link_issue(task, 1).await;
+    fx.link_issue(other, 2).await;
+
+    let db = &fx.app.state.db;
+    let key = projects::Entity::find_by_id(fx.tp.project_id)
+        .one(db)
+        .await
+        .expect("query project")
+        .expect("project")
+        .key;
+    let repo = ForgeRepo {
+        host: "github".into(),
+        host_url: "https://github.com".into(),
+        repo_owner: REPO_OWNER.into(),
+        repo_name: REPO_NAME.into(),
+    };
+    let html_url = "https://github.com/acme/backend/pull/5";
+    let opened = PullRequestSnapshot {
+        title: format!("feat: 連携 ({key}-1)"),
+        body: format!("Closes {key}-1"),
+        author_handle: "octo".into(),
+        state: "open".into(),
+        draft: Some(false),
+        merged_at: None,
+        head_sha: HEAD.into(),
+        head_branch: "feat".into(),
+        head_repo: None,
+        html_url: html_url.into(),
+        updated_at: utc("2026-10-01T00:00:00Z"),
+    };
+    let apply = |snapshot: PullRequestSnapshot, requests_review: bool| {
+        service::forge::pull_requests::apply_pull_request(
+            db,
+            fx.tp.project_id,
+            &repo,
+            5,
+            snapshot,
+            requests_review,
+            None,
+            || async { anyhow::bail!("取り直しは要らない") },
+        )
+    };
+    apply(opened.clone(), true).await.expect("opened");
+    let pull_request = entity::forge_pull_requests::Entity::find()
+        .filter(entity::forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
+        .one(db)
+        .await
+        .expect("query pull request")
+        .expect("pull request")
+        .id;
+    let system_status = |from: &str, to: &str| {
+        fx.notification(
+            &watcher,
+            "status_changed",
+            Some(task),
+            json!({ "from": from, "to": to, "changed_by": "システム" }),
+            false,
+        )
+    };
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![
+                activity_row(
+                    task,
+                    Some(author.id),
+                    "forge_pull_request_linked",
+                    json!({
+                        "host": "github",
+                        "number": 5,
+                        "title": opened.title,
+                        "author_handle": "octo",
+                        "html_url": html_url,
+                        "state": "open",
+                        "source": "title",
+                    }),
+                    Some(format!("forge_pull_request_linked:{pull_request}:{task}")),
+                ),
+                activity_row(
+                    task,
+                    None,
+                    "status_changed",
+                    json!({ "from": "Todo", "to": "Review" }),
+                    None,
+                ),
+            ],
+            notifications: vec![system_status("Todo", "Review")],
+            // レビュー待ちへの移動は、題・本文・完了のどれも変えないので書き戻さない
+            ..Default::default()
+        }
+    );
+
+    let merged_at = utc("2026-10-02T00:00:00Z");
+    let merged = PullRequestSnapshot {
+        state: "closed".into(),
+        merged_at: Some(merged_at),
+        updated_at: merged_at,
+        ..opened.clone()
+    };
+    apply(merged.clone(), false).await.expect("merged");
+    // リンクの履歴は `dedupe_key` で 1 回きりなので、もう 1 度反映しても増えない
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            notifications: vec![fx.notification(
+                &watcher,
+                "pr_merged",
+                Some(task),
+                json!({
+                    "number": 5,
+                    "title": opened.title,
+                    "html_url": html_url,
+                    "repo_owner": REPO_OWNER,
+                    "repo_name": REPO_NAME,
+                }),
+                true,
+            )],
+            ..Default::default()
+        }
+    );
+
+    let merge_effects = || {
+        service::forge::merge_effects::apply_merge_effects(
+            db,
+            fx.tp.project_id,
+            &repo,
+            5,
+            &merged,
+            None,
+        )
+    };
+    assert_eq!(
+        merge_effects().await.expect("merge effects"),
+        Some(vec![task]),
+        "確定後に書き戻しのジョブを積むタスク"
+    );
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![
+                activity_row(
+                    task,
+                    None,
+                    "forge_pull_request_merged",
+                    json!({
+                        "host": "github",
+                        "number": 5,
+                        "title": opened.title,
+                        "author_handle": "octo",
+                        "html_url": html_url,
+                        "state": "merged",
+                    }),
+                    Some(format!("forge_pull_request_merged:{pull_request}:{task}")),
+                ),
+                activity_row(
+                    task,
+                    None,
+                    "status_changed",
+                    json!({ "from": "Review", "to": "Done" }),
+                    None,
+                ),
+            ],
+            notifications: vec![system_status("Review", "Done")],
+            pending_push: vec![task],
+            ..Default::default()
+        }
+    );
+    let row = tasks::Entity::find_by_id(task)
+        .one(db)
+        .await
+        .expect("query task")
+        .expect("task");
+    assert_eq!(row.status_id, fx.done);
+    // 再送では何も起きない
+    assert_eq!(merge_effects().await.expect("again"), None);
+    assert_eq!(fx.take().await, Effects::default());
+
+    // 手のリンクは操作者を主語にし、通知もステータスの移動もしない
+    service::forge::pull_requests::link_manually(
+        db,
+        fx.tp.project_id,
+        &repo,
+        5,
+        html_url,
+        other,
+        true,
+        fx.owner.id,
+    )
+    .await
+    .expect("link manually");
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity_row(
+                other,
+                Some(fx.owner.id),
+                "forge_pull_request_linked",
+                json!({
+                    "host": "github",
+                    "number": 5,
+                    "title": opened.title,
+                    "author_handle": "octo",
+                    "html_url": html_url,
+                    "state": "merged",
+                    "source": "manual",
+                }),
+                Some(format!("forge_pull_request_linked:{pull_request}:{other}")),
+            )],
+            ..Default::default()
+        }
+    );
+    assert!(
+        service::forge::pull_requests::unlink(db, other, pull_request, fx.owner.id)
+            .await
+            .expect("unlink")
+    );
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                other,
+                &fx.owner,
+                "forge_pull_request_unlinked",
+                json!({
+                    "host": "github",
+                    "number": 5,
+                    "html_url": html_url,
+                    "pull_request_id": pull_request,
+                }),
+            )],
+            ..Default::default()
+        }
+    );
+}
+
+/// GitHub 以外の Issue の取り込みと同期は、payload に `host` を足す。相手から来た変更は書き戻さない
+#[tokio::test]
+async fn gitlab_issue_import_and_sync() {
+    let fx = Fx::new().await;
+    let db = &fx.app.state.db;
+    crate::common::insert_gitlab_integration(
+        db,
+        fx.tp.project_id,
+        "https://gitlab.example.test",
+        "group/sub",
+        "app",
+        7,
+        fx.owner.id,
+    )
+    .await;
+    let integration = service::forge::integration::find_for_project(db, fx.tp.project_id)
+        .await
+        .expect("query integration")
+        .expect("integration");
+    for (title, updated_at, event_type) in [
+        ("題", "2026-10-01T00:00:00Z", "github_issue_imported"),
+        ("変えた題", "2026-10-02T00:00:00Z", "github_issue_synced"),
+    ] {
+        service::github::sync::apply_issue(
+            db,
+            &integration,
+            &service::github::sync::IssueUpdate {
+                number: 12,
+                content: service::github::sync::SyncedContent {
+                    title: title.into(),
+                    body: "本文".into(),
+                    closed: false,
+                },
+                updated_at: utc(updated_at),
+            },
+        )
+        .await
+        .expect("apply issue");
+        let task = tasks::Entity::find()
+            .filter(tasks::Column::ProjectId.eq(fx.tp.project_id))
+            .one(db)
+            .await
+            .expect("query task")
+            .expect("task")
+            .id;
+        assert_eq!(
+            fx.take().await,
+            Effects {
+                activities: vec![activity_row(
+                    task,
+                    None,
+                    event_type,
+                    json!({
+                        "repo_owner": "group/sub",
+                        "repo_name": "app",
+                        "issue_number": 12,
+                        "host": "gitlab",
+                    }),
+                    None,
+                )],
+                ..Default::default()
+            }
+        );
+    }
+}
