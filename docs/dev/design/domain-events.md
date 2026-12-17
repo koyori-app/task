@@ -58,6 +58,21 @@ service クレートの `service::events` に置く。ハンドラー・ジョ�
 
 `Updated` を足すときに、`dispatch` の戻り値を、確定後に書き戻しのジョブを登録してよいかを表す値に変える（未実装）。登録は確定の後に呼び出し側が行い、失敗しても警告だけにして定期のスイープに任せる。
 
+## 1 回だけ記録する出来事
+
+連携に由来する出来事は、同じ配信の再送やジョブの再試行で何度も届く。`dispatch` は、出来事の種類・連携元の ID（コミットか PR）・タスクの ID から `dedupe_key` を作り、`task_activities.dedupe_key` の UNIQUE で 1 回だけ記録する。呼び出し側は鍵を渡さない。鍵の綴りは既存の行と照合するので変えない。
+
+| 出来事 | `dedupe_key` |
+|---|---|
+| `CommitLinked` | `forge_commit_linked:{commit_id}:{task_id}` |
+| `PullRequestLinked` | `forge_pull_request_linked:{pull_request_id}:{task_id}` |
+| `PullRequestMerged` | `forge_pull_request_merged:{pull_request_id}:{task_id}` |
+| `MergeEffectsAcknowledged` | `forge_merge_effects_acknowledged:{pull_request_id}:{task_id}` |
+
+PR のリンクの解除は手の操作なので、外すたびに 1 行記録する。Issue の取り込みと同期は、Issue ごとのロックと内容のハッシュで重複を防ぐので、鍵を持たない。
+
+`TaskEventContext` の `project_id` には、連携を受けたプロジェクトではなく、タスクのプロジェクトを渡す。コミットや PR の参照はテナントの中で解決するので、2 つは違うことがある。
+
 ## 個別の呼び出しを塞ぐ
 
 全部の領域を移した後、アクティビティの記録・通知の作成・配信行の登録・`pending_push` の更新を行う関数を `service::events` の子モジュールへ移し、`pub(super)` にする。`events` の外から直接呼ぶとコンパイルできなくなり、共通の関数を呼ぶ抜け道が無くなる。`task_activities` などの entity を直接 INSERT する書き方までは塞げないので、レビューで見る。
@@ -76,13 +91,13 @@ service クレートの `service::events` に置く。ハンドラー・ジョ�
 | 説明文のメンション（単体更新） | `DescriptionMentioned` | 新しく名指しされた人をウォッチャーに登録し `mentioned` を通知する。アクティビティは無い |
 | 関連（追加・解除） | `RelationAdded`、`RelationRemoved` | アクティビティだけ |
 | 説明文の版の削除 | `DescriptionRevisionDeleted` | アクティビティだけ（監査ログは呼び出し側が書く） |
+| 連携（コミットのリンク、PR のリンクと解除、マージによる完了、マージの効果の確認、Issue の取り込みと同期） | `CommitLinked`、`PullRequestLinked`、`PullRequestUnlinked`、`PullRequestMerged`、`MergeEffectsAcknowledged`、`IssueImported`、`IssueSynced` | アクティビティだけ。通知も Webhook も出さない |
 
 残りの領域は、次の順に移す。
 
-1. 外部の forge に由来する出来事。`dedupe_key` は出来事の種類と ID から `events` の中で作り、1 回だけ積む
-2. コメント（追加・編集・削除）。メンションの通知、コメントの通知、`comment.created` の Webhook を伴う
-3. レビューと PR のマージの通知。`PullRequestEvent` を足す
-4. Issue への書き戻し。`Updated` を足し、個別の呼び出しを塞ぐ
+1. コメント（追加・編集・削除）。メンションの通知、コメントの通知、`comment.created` の Webhook を伴う
+2. レビューと PR のマージの通知。`PullRequestEvent` を足す
+3. Issue への書き戻し。`Updated` を足し、個別の呼び出しを塞ぐ
 
 移す前の副作用は、統合テスト `domain_event_effects_integration` が操作ごとに固定している。移すときは、このテストの期待値を変えずに通す。
 

@@ -13,11 +13,12 @@ use std::collections::{HashMap, HashSet};
 use sea_orm::{ConnectionTrait, EntityTrait, Statement, prelude::Uuid};
 
 use entity::projects;
+use payload::task_activities::CommitActivity;
 
 use super::events::{ForgeCommit, ForgeRepo};
 use super::task_refs;
 use crate::access::{is_shared_project_explicit_member, role_can_access_project};
-use crate::task_activities::record_activity_once;
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 
 pub const COMMIT_LINKED_EVENT: &str = "forge_commit_linked";
 
@@ -98,14 +99,19 @@ pub async fn apply_push<C: ConnectionTrait>(
                 author
             }
         };
-        let payload = serde_json::json!({
-            "host": repo.host,
-            "sha": commit.sha,
-            "message": commit.message.lines().next().unwrap_or_default(),
-            "author_handle": commit.author_handle,
-            "author_name": commit.author_name,
-            "html_url": commit.html_url,
-        });
+        let activity = CommitActivity {
+            host: repo.host.clone(),
+            sha: commit.sha.clone(),
+            message: commit
+                .message
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            author_handle: commit.author_handle.clone(),
+            author_name: commit.author_name.clone(),
+            html_url: commit.html_url.clone(),
+        };
         // コミット行は受信した連携ではなくリンク先タスクのプロジェクトに置く。キーはテナント全体で
         // 解決するので、同じリポジトリを同じテナントの複数プロジェクトへ連携すると、連携ごとの
         // ジョブが同じタスクに届く。行を連携側に置くと commit_id が分かれてリンクも履歴も重複する。
@@ -145,13 +151,18 @@ pub async fn apply_push<C: ConnectionTrait>(
                 }
                 None => None,
             };
-            record_activity_once(
+            dispatch(
                 db,
-                target.task_id,
-                user_id,
-                COMMIT_LINKED_EVENT,
-                payload.clone(),
-                &format!("{COMMIT_LINKED_EVENT}:{commit_id}:{}", target.task_id),
+                &TaskEventContext {
+                    project_id: target.project_id,
+                    task_id: target.task_id,
+                    actor_id: user_id,
+                    notify: true,
+                },
+                TaskEvent::CommitLinked {
+                    commit_id,
+                    activity: activity.clone(),
+                },
             )
             .await?;
         }

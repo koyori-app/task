@@ -1672,9 +1672,15 @@ async fn pull_request_operations() {
         }
     );
     assert!(
-        service::forge::pull_requests::unlink(db, other, pull_request, fx.owner.id)
-            .await
-            .expect("unlink")
+        service::forge::pull_requests::unlink(
+            db,
+            fx.tp.project_id,
+            other,
+            pull_request,
+            fx.owner.id
+        )
+        .await
+        .expect("unlink")
     );
     assert_eq!(
         fx.take().await,

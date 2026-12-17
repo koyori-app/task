@@ -238,8 +238,14 @@ pub async fn unlink_task_pull_request(
         .await?;
     let task = resolve_task(&state, tenant_id, project_id, &id).await?;
 
-    if !service::forge::pull_requests::unlink(&state.db, task.id, pull_request_id, auth.user_id)
-        .await?
+    if !service::forge::pull_requests::unlink(
+        &state.db,
+        project_id,
+        task.id,
+        pull_request_id,
+        auth.user_id,
+    )
+    .await?
     {
         return Err(AppError::NotFound);
     }

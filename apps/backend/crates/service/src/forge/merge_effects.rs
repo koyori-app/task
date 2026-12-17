@@ -15,12 +15,13 @@ use sea_orm::{
 
 use entity::{forge_pull_request_links, forge_pull_requests, project_statuses, projects, tasks};
 
+use payload::task_activities::{PullRequestActivity, PullRequestRefActivity};
+
 use super::events::ForgeRepo;
 use super::pull_requests::PullRequestSnapshot;
 use super::task_refs;
 use crate::error::AppError;
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
-use crate::task_activities::record_activity_once;
 
 pub const PULL_REQUEST_MERGED_EVENT: &str = "forge_pull_request_merged";
 pub const MERGE_EFFECTS_ACKNOWLEDGED_EVENT: &str = "forge_merge_effects_acknowledged";
@@ -93,14 +94,15 @@ pub async fn apply_merge_effects(
     }
     let closes = closes_by_task(targets);
 
-    let payload = serde_json::json!({
-        "host": repo.host,
-        "number": number,
-        "title": event.title,
-        "author_handle": event.author_handle,
-        "html_url": event.html_url,
-        "state": "merged",
-    });
+    let activity = PullRequestActivity {
+        host: repo.host.clone(),
+        number,
+        title: event.title.clone(),
+        author_handle: event.author_handle.clone(),
+        html_url: event.html_url.clone(),
+        state: "merged".into(),
+        source: None,
+    };
     let mut pending_push = Vec::new();
     for task_id in closes
         .into_iter()
@@ -155,23 +157,24 @@ pub async fn apply_merge_effects(
             pending_push.push(task_id);
         }
 
-        record_activity_once(
-            &txn,
+        let ctx = TaskEventContext {
+            project_id: task_project_id,
             task_id,
-            None,
-            PULL_REQUEST_MERGED_EVENT,
-            payload.clone(),
-            &format!("{PULL_REQUEST_MERGED_EVENT}:{pull_request_id}:{task_id}"),
+            actor_id: None,
+            notify: true,
+        };
+        dispatch(
+            &txn,
+            &ctx,
+            TaskEvent::PullRequestMerged {
+                pull_request_id,
+                activity: activity.clone(),
+            },
         )
         .await?;
         dispatch(
             &txn,
-            &TaskEventContext {
-                project_id: task_project_id,
-                task_id,
-                actor_id: None,
-                notify: true,
-            },
+            &ctx,
             TaskEvent::StatusChanged {
                 from,
                 to: done.name.clone(),
@@ -256,20 +259,24 @@ pub async fn acknowledge_merge_effects(
     {
         return Err(AppError::Forbidden);
     }
-    let payload = serde_json::json!({
-        "host": super::repository::get(&txn, pull_request.repository_id).await?.host,
-        "pull_request_id": pull_request_id,
-        "number": pull_request.number,
-        "html_url": pull_request.html_url,
-    });
-    for (task_id, _) in linked {
-        record_activity_once(
+    let activity = PullRequestRefActivity {
+        host: super::repository::get(&txn, pull_request.repository_id)
+            .await?
+            .host,
+        number: pull_request.number,
+        html_url: pull_request.html_url.clone(),
+        pull_request_id,
+    };
+    for (task_id, task_project_id) in linked {
+        dispatch(
             &txn,
-            task_id,
-            Some(user_id),
-            MERGE_EFFECTS_ACKNOWLEDGED_EVENT,
-            payload.clone(),
-            &format!("{MERGE_EFFECTS_ACKNOWLEDGED_EVENT}:{pull_request_id}:{task_id}"),
+            &TaskEventContext {
+                project_id: task_project_id,
+                task_id,
+                actor_id: Some(user_id),
+                notify: true,
+            },
+            TaskEvent::MergeEffectsAcknowledged(activity.clone()),
         )
         .await?;
     }
