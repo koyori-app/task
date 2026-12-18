@@ -3,7 +3,7 @@
 pub mod responses;
 
 use utoipa::openapi::info::{InfoBuilder, LicenseBuilder};
-use utoipa::openapi::schema::OneOfBuilder;
+use utoipa::openapi::schema::AnyOfBuilder;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::openapi::tag::TagBuilder;
 use utoipa::openapi::{Content, OpenApi, Ref, RefOr, ResponseBuilder};
@@ -47,12 +47,15 @@ pub fn register_schemas(openapi: &mut OpenApi) {
 /// `middlewares::input_rejection` が ServerError に揃えるので、400 を個別に宣言していない
 /// 操作にも同じ形で載せる（TASK-799）。個別の宣言があればその説明を残し、本文の形が無ければ
 /// ServerError を足し、別の型（タスク一覧の `TaskQueryErrorResponse` など）なら ServerError との
-/// oneOf にする。
+/// anyOf にする。ServerError は `message` だけを要る欄にし、ほかの欄を拒まないので、`message` を
+/// 持つ別の型の本文は両方に合う。oneOf（ちょうど 1 つに合う）にすると、その本文が仕様違反になる。
 ///
-/// 本文を読む操作（`requestBody` がある操作と、本文を `Bytes` などで読むので 413 を個別に宣言した
-/// Webhook など）は、上限を超えた本文に ServerError の 413 を返す（TASK-805）。上限は本文を
-/// 読む抽出器（`DefaultBodyLimit`。既定 2 MB）と、一部のルートの `RequestBodyLimitLayer` で効く。
-/// 本文を読まない操作には効かないので、全操作には載せない。
+/// 本文を読む操作（`requestBody` がある操作と、413 を宣言した操作）は、上限を超えた本文に
+/// ServerError の 413 を返す（TASK-805）。上限は本文を読む抽出器（`DefaultBodyLimit`。既定 2 MB）と、
+/// `routes::limit_body` で掛けた `RequestBodyLimitLayer` で効く。後者は本文を読まない操作でも
+/// Content-Length で返すので、`limit_body` がそのルートの全操作に 413 を宣言する。どちらも掛からない
+/// 操作には効かないので、全操作には載せない。本文を `Bytes` で読む Webhook も 413 を宣言しているので、
+/// 読めない本文の 400 も同じく載せる。
 fn register_input_rejection(openapi: &mut OpenApi) {
     let server_error = || Ref::from_schema_name(ServerError::name());
     for (path, item) in openapi.paths.paths.iter_mut() {
@@ -66,7 +69,9 @@ fn register_input_rejection(openapi: &mut OpenApi) {
             &mut item.patch,
         ];
         for op in ops.into_iter().flatten() {
-            if op.request_body.is_some() || op.responses.responses.contains_key("413") {
+            let reads_body =
+                op.request_body.is_some() || op.responses.responses.contains_key("413");
+            if reads_body {
                 let too_large = op
                     .responses
                     .responses
@@ -85,7 +90,7 @@ fn register_input_rejection(openapi: &mut OpenApi) {
                 }
             }
             let reads_input = has_path_vars
-                || op.request_body.is_some()
+                || reads_body
                 || op.parameters.as_ref().is_some_and(|p| !p.is_empty());
             if !reads_input {
                 continue;
@@ -117,8 +122,8 @@ fn register_input_rejection(openapi: &mut OpenApi) {
                     if let Some(RefOr::Ref(other)) = &content.schema
                         && other.ref_location != server_error().ref_location
                     {
-                        let one_of = OneOfBuilder::new().item(other.clone()).item(server_error());
-                        content.schema = Some(one_of.into());
+                        let any_of = AnyOfBuilder::new().item(other.clone()).item(server_error());
+                        content.schema = Some(any_of.into());
                     }
                 }
                 Some(RefOr::Ref(_)) => {}

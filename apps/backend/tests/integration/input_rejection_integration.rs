@@ -4,6 +4,7 @@
 // - 対照: 正しい本文は 201
 // - 本文の上限を超えた要求は、抽出器の上限（`DefaultBodyLimit`）でも `RequestBodyLimitLayer` でも、
 //   413 の `ServerError`（JSON、`content-too-large`）で返る。text/plain にしない（TASK-805）
+// - `RequestBodyLimitLayer` を掛けたルートは、本文を読まない GET でも上限を超える本文に JSON の 413 を返す
 
 use reqwest::{StatusCode, header};
 use uuid::Uuid;
@@ -133,6 +134,21 @@ async fn oversized_body_is_a_json_413() {
         .await
         .expect("post");
     assert_json_413(res, "RequestBodyLimitLayer の上限").await;
+
+    // 本文を読まない操作（共同編集の状態の GET）にも、上限（12 MiB）を超える本文が付けば 413 になる
+    let res = app
+        .client()
+        .get(format!(
+            "{}/v1/tenants/{}/drive/files/{}/collab",
+            app.base_url,
+            Uuid::new_v4(),
+            Uuid::new_v4()
+        ))
+        .body(vec![0u8; (12 << 20) + 1])
+        .send()
+        .await
+        .expect("get");
+    assert_json_413(res, "本文を読まない操作の上限").await;
 
     app.cleanup_user(user.id).await;
 }
