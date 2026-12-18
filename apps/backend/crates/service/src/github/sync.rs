@@ -273,12 +273,14 @@ pub async fn apply_issue_in(
         let current_status = project_statuses::Entity::find_by_id(task.status_id)
             .one(txn)
             .await?;
-        // 完了から未完了へ戻すときは、担当者ごとの完了も消す（close 側は止めない）
-        let reopened = !content.closed && current_status.as_ref().is_some_and(|s| s.is_done());
+        let was_done = current_status.as_ref().is_some_and(|s| s.is_done());
         let target = match current_status {
             Some(status) if status.is_done() == content.closed => status,
             _ => resolved.ok_or_else(|| missing_status(project_id, content.closed))?,
         };
+        // 完了から未完了へ戻すときは、担当者ごとの完了も消す（close 側は止めない）。
+        // 既定のステータスが完了の区分なら完了のまま移るので消さない
+        let reopened = was_done && !target.is_done();
         // 完了済みのまま再同期されたときに完了日時を上書きしない。
         let completed_at = task.completed_at;
 
