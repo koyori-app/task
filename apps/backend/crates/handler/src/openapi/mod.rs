@@ -2,10 +2,11 @@
 
 pub mod responses;
 
-use utoipa::openapi::OpenApi;
 use utoipa::openapi::info::{InfoBuilder, LicenseBuilder};
+use utoipa::openapi::schema::OneOfBuilder;
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::openapi::tag::TagBuilder;
+use utoipa::openapi::{Content, OpenApi, Ref, RefOr, ResponseBuilder};
 use utoipa::{PartialSchema, ToSchema};
 
 pub use crate::error::ServerError;
@@ -39,6 +40,91 @@ pub fn register_schemas(openapi: &mut OpenApi) {
     register_security_schemes(components);
     register_tags(openapi);
     register_info(openapi);
+    register_input_rejection(openapi);
+}
+
+/// 本文・パス・クエリを読む操作は、読めない入力に 400 を返す。拒否は
+/// `middlewares::input_rejection` が ServerError に揃えるので、400 を個別に宣言していない
+/// 操作にも同じ形で載せる（TASK-799）。個別の宣言があればその説明を残し、本文の形が無ければ
+/// ServerError を足し、別の型（タスク一覧の `TaskQueryErrorResponse` など）なら ServerError との
+/// oneOf にする。
+///
+/// 本文を読む操作（`requestBody` がある操作と、本文を `Bytes` などで読むので 413 を個別に宣言した
+/// Webhook など）は、上限を超えた本文に ServerError の 413 を返す（TASK-805）。上限は本文を
+/// 読む抽出器（`DefaultBodyLimit`。既定 2 MB）と、一部のルートの `RequestBodyLimitLayer` で効く。
+/// 本文を読まない操作には効かないので、全操作には載せない。
+fn register_input_rejection(openapi: &mut OpenApi) {
+    let server_error = || Ref::from_schema_name(ServerError::name());
+    for (path, item) in openapi.paths.paths.iter_mut() {
+        // パスの変数を `params(...)` に書いていない操作もある
+        let has_path_vars = path.contains('{');
+        let ops = [
+            &mut item.get,
+            &mut item.put,
+            &mut item.post,
+            &mut item.delete,
+            &mut item.patch,
+        ];
+        for op in ops.into_iter().flatten() {
+            if op.request_body.is_some() || op.responses.responses.contains_key("413") {
+                let too_large = op
+                    .responses
+                    .responses
+                    .entry("413".to_string())
+                    .or_insert_with(|| {
+                        ResponseBuilder::new()
+                            .description("本文が上限を超えています")
+                            .build()
+                            .into()
+                    });
+                if let RefOr::T(too_large) = too_large {
+                    too_large
+                        .content
+                        .entry("application/json".to_string())
+                        .or_insert_with(|| RefOr::T(Content::new(Some(server_error()))));
+                }
+            }
+            let reads_input = has_path_vars
+                || op.request_body.is_some()
+                || op.parameters.as_ref().is_some_and(|p| !p.is_empty());
+            if !reads_input {
+                continue;
+            }
+            let response = op
+                .responses
+                .responses
+                .entry("400".to_string())
+                .or_insert_with(|| {
+                    ResponseBuilder::new()
+                        .description(
+                            "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、\
+                             パスやクエリの形の違いなど）",
+                        )
+                        .build()
+                        .into()
+                });
+            let RefOr::T(response) = response else {
+                continue;
+            };
+            match response.content.get_mut("application/json") {
+                None => {
+                    response.content.insert(
+                        "application/json".to_string(),
+                        RefOr::T(Content::new(Some(server_error()))),
+                    );
+                }
+                Some(RefOr::T(content)) => {
+                    if let Some(RefOr::Ref(other)) = &content.schema
+                        && other.ref_location != server_error().ref_location
+                    {
+                        let one_of = OneOfBuilder::new().item(other.clone()).item(server_error());
+                        content.schema = Some(one_of.into());
+                    }
+                }
+                Some(RefOr::Ref(_)) => {}
+            }
+        }
+    }
 }
 
 /// API の info を task の値で埋める。

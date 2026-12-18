@@ -306,7 +306,7 @@ async fn task_extensions_negative_cases() {
             }),
         )
         .await;
-    assert_eq!(invalid_view.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid_view.status(), StatusCode::BAD_REQUEST);
 }
 
 async fn add_project_member(app: &TestApp, project_id: Uuid, user_id: Uuid) {

@@ -223,7 +223,7 @@ pub async fn list_labels(
     let project_id = access.project_id();
 ```
 
-`ProjectAccess` を取るエンドポイントでは、認可が本文の解釈と scope の検査より先になる。入れない人が壊れた本文を送ると、400 や 422 ではなく認可の 403 や 404 が返る。scope の足りない PAT でも、先に返るのは認可の応答である。入れる人への応答は変わらない。値が証明するのはリクエストの頭の時点の所属であり、ロックの中で見直す必要のある処理（`require_project_admin` など）は従来どおり自分で見直す。
+`ProjectAccess` を取るエンドポイントでは、認可が本文の解釈と scope の検査より先になる。入れない人が壊れた本文を送ると、400 ではなく認可の 403 や 404 が返る。scope の足りない PAT でも、先に返るのは認可の応答である。入れる人への応答は変わらない。値が証明するのはリクエストの頭の時点の所属であり、ロックの中で見直す必要のある処理（`require_project_admin` など）は従来どおり自分で見直す。
 
 ID の取り違えを防ぐため、`ProjectAccess` は `Uuid` ではなく `common::ids` の `TenantId` と `ProjectId` を返す。entity の列は `Uuid` のままなので、`Set(project_id.into())` のように境界で変換する。
 

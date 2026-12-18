@@ -177,7 +177,7 @@ pub async fn register(
             description = "メールアドレスの確認が完了しました",
             body = String
         ),
-        (status = 400, description = "認証用リンクが無効か、または有効期限切れです（ServerError）。token が空なら検証エラーのテキスト", content((String = "text/plain"), (ServerError = "application/json"))),
+        (status = 400, description = "認証用リンクが無効か、または有効期限切れです（token が空のときも）", body = ServerError),
         VerifyEmailErrors,
     )
 )]

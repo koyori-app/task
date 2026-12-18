@@ -1460,6 +1460,7 @@ pub async fn select_authorized_github_installation(
     responses(
         (status = 200, description = "受信成功"),
         (status = 403, description = "署名不一致"),
+        (status = 413, description = "本文が大きすぎる"),
     )
 )]
 pub async fn github_webhook(
