@@ -60,6 +60,9 @@ pub fn create_routes() -> OpenApiRouter<AppState> {
                 ),
         )
         // レイヤーは登録済みのルートにのみ適用されるため、nest の後に付ける。
+        .layer(axum::middleware::map_response(
+            crate::middlewares::input_rejection::rejection_as_json,
+        ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
