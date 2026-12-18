@@ -507,6 +507,16 @@ pub(crate) async fn request_push_in_status<C: ConnectionTrait>(
     txn: &C,
     status_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
+    // UPDATE は走査の順で行を取るので、先に ID 順で取る（連携の解除・付け替えでリンク行を
+    // 消す経路も ID 順に取る。順が食い違うとデッドロックする）
+    common::db::execute_bound(
+        txn,
+        "SELECT id FROM github_issue_links \
+         WHERE task_id IN (SELECT id FROM tasks WHERE status_id = $1 AND deleted_at IS NULL) \
+         ORDER BY id FOR NO KEY UPDATE",
+        vec![status_id.into()],
+    )
+    .await?;
     let rows = txn
         .query_all_raw(sea_orm::Statement::from_sql_and_values(
             txn.get_database_backend(),

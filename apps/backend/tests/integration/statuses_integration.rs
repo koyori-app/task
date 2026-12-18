@@ -7,7 +7,8 @@ use entity::project_statuses::StatusCategory;
 use entity::{project_statuses, projects, task_assignees, tasks};
 use sea_orm::sea_query::LockType;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QuerySelect,
+    TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -1346,6 +1347,7 @@ struct PushFixture {
     app: TestApp,
     tp: TestTenantProject,
     integration_id: Uuid,
+    installation_id: i64,
     next_number: std::cell::Cell<i32>,
 }
 
@@ -1356,10 +1358,11 @@ impl PushFixture {
         app.login_session_no_content(&user.email, &user.password)
             .await;
         let tp = app.insert_tenant_project(user.id).await;
+        let installation_id = crate::common::unique_installation_id();
         let integration = crate::common::insert_github_integration(
             &app.state.db,
             tp.project_id,
-            crate::common::unique_installation_id(),
+            installation_id,
             "acme",
             "backend",
             user.id,
@@ -1385,6 +1388,7 @@ impl PushFixture {
             app,
             tp,
             integration_id: integration.id,
+            installation_id,
             next_number: std::cell::Cell::new(1),
         }
     }
@@ -1413,12 +1417,17 @@ impl PushFixture {
 
     /// Issue に結んだタスクを作る
     async fn linked_task(&self, status_id: Uuid) -> Uuid {
+        self.linked_task_with_link(status_id, Uuid::new_v4()).await
+    }
+
+    /// リンク行の ID を決めて、Issue に結んだタスクを作る
+    async fn linked_task_with_link(&self, status_id: Uuid, link_id: Uuid) -> Uuid {
         let task = create_task(&self.app, &self.tp, status_id, "linked").await;
         let number = self.next_number.get();
         self.next_number.set(number + 1);
         use sea_orm::{ActiveModelTrait, ActiveValue::Set};
         entity::github_issue_links::ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(link_id),
             project_id: Set(self.tp.project_id),
             integration_id: Set(self.integration_id),
             task_id: Set(task),
@@ -1833,6 +1842,123 @@ async fn status_change_waiting_for_tasks_does_not_block_key_share() {
         .unwrap();
     assert_eq!(changed, StatusCode::OK);
     assert_eq!(fx.pending_push().await, HashSet::from([task]));
+}
+
+/// ID の大きいリンクが表の先頭に来るように、2 件の Issue に結んだタスクを作る
+/// （走査の順に取る文は大きい方から取る）。返すのは (小さい ID, 大きい ID) のリンクとタスク
+async fn links_stored_in_reverse_id_order(fx: &PushFixture, status_id: Uuid) -> [(Uuid, Uuid); 2] {
+    let mut ids = [Uuid::new_v4(), Uuid::new_v4()];
+    ids.sort();
+    let [low, high] = ids;
+    let high_task = fx.linked_task_with_link(status_id, high).await;
+    let low_task = fx.linked_task_with_link(status_id, low).await;
+    [(low, low_task), (high, high_task)]
+}
+
+/// 別の接続から、リンク行を待たずに取れるか
+async fn link_is_free(app: &TestApp, link_id: Uuid) -> Result<bool, sea_orm::DbErr> {
+    let probe = app.state.db.begin().await.unwrap();
+    let link = entity::github_issue_links::Entity::find_by_id(link_id)
+        .lock_with_behavior(LockType::Update, sea_orm::sea_query::LockBehavior::Nowait)
+        .one(&probe)
+        .await;
+    probe.rollback().await.unwrap();
+    link.map(|row| row.is_some())
+}
+
+/// 分類の変更はリンク行を ID 順に取る。小さい ID を待つ間は大きい ID を持たない
+/// （連携の解除・付け替えも ID 順に取るので、順が食い違ってデッドロックしない）
+#[tokio::test]
+async fn status_change_takes_issue_links_in_id_order() {
+    let fx = PushFixture::new().await;
+    let source = fx.status("Source", "todo").await;
+    let [(low, low_task), (high, high_task)] = links_stored_in_reverse_id_order(&fx, source).await;
+    let holder = fx.app.state.db.begin().await.unwrap();
+    entity::github_issue_links::Entity::find_by_id(low)
+        .lock(LockType::Update)
+        .one(&holder)
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = backend_pid(&holder).await;
+    let client = fx.app.session_client();
+    let url = format!("{}{}/{source}", fx.app.base_url(), fx.statuses_path());
+    let changing = tokio::spawn(async move {
+        client
+            .put(url)
+            .json(&serde_json::json!({ "category": "done" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    wait_blocked_by(&fx.app, pid).await;
+
+    let free = link_is_free(&fx.app, high).await;
+    assert!(
+        matches!(free, Ok(true)),
+        "小さい ID のリンクを待つ間、大きい ID のリンクは空いている: {free:?}"
+    );
+
+    holder.commit().await.unwrap();
+    let changed = tokio::time::timeout(Duration::from_secs(10), changing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(
+        fx.pending_push().await,
+        HashSet::from([low_task, high_task])
+    );
+}
+
+/// 連携の解除はリンク行を ID 順に取ってから消す（外部キーの連鎖の削除に任せない）
+#[tokio::test]
+async fn disconnect_takes_issue_links_in_id_order() {
+    let fx = PushFixture::new().await;
+    let source = fx.status("Source", "todo").await;
+    let [(low, _), (high, _)] = links_stored_in_reverse_id_order(&fx, source).await;
+    let holder = fx.app.state.db.begin().await.unwrap();
+    entity::github_issue_links::Entity::find_by_id(low)
+        .lock(LockType::NoKeyUpdate)
+        .one(&holder)
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = backend_pid(&holder).await;
+    let state = fx.app.state.clone();
+    let (project_id, installation_id) = (fx.tp.project_id, fx.installation_id);
+    let disconnecting = tokio::spawn(async move {
+        service::github::connection::disconnect(
+            &state.db,
+            &state.http_client,
+            state.settings.require_github_app().unwrap(),
+            project_id,
+            installation_id,
+            false,
+        )
+        .await
+    });
+    wait_blocked_by(&fx.app, pid).await;
+
+    let free = link_is_free(&fx.app, high).await;
+    assert!(
+        matches!(free, Ok(true)),
+        "小さい ID のリンクを待つ間、大きい ID のリンクは空いている: {free:?}"
+    );
+
+    holder.commit().await.unwrap();
+    let disconnected = tokio::time::timeout(Duration::from_secs(10), disconnecting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(disconnected.unwrap(), installation_id);
+    let links = entity::github_issue_links::Entity::find()
+        .filter(entity::github_issue_links::Column::ProjectId.eq(fx.tp.project_id))
+        .count(&fx.app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(links, 0);
 }
 
 async fn soft_delete_task(app: &TestApp, tp: &TestTenantProject, task_id: Uuid) {
