@@ -1993,6 +1993,16 @@
               }
             }
           },
+          "409": {
+            "description": "2FA がすでに有効（`2fa-already-enabled`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -2072,6 +2082,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "2FA がすでに有効（`2fa-already-enabled`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -3477,6 +3497,16 @@
               }
             }
           },
+          "409": {
+            "description": "パスキーが上限の数に達している（`passkey-limit-exceeded`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -3540,6 +3570,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "別の登録が進行中（`passkey-registration-in-progress`）か、パスキーが上限の数に達している（`passkey-limit-exceeded`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -16321,7 +16361,7 @@
             }
           },
           "409": {
-            "description": "プロジェクトが GitHub 以外のホストとすでに連携している（`integration-already-connected`）",
+            "description": "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）",
             "content": {
               "application/json": {
                 "schema": {
