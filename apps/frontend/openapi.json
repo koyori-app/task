@@ -7352,11 +7352,16 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
             "content": {
               "text/plain": {
                 "schema": {
                   "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
