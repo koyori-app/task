@@ -9,7 +9,7 @@ use sea_orm::prelude::Uuid;
 use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use payload::sprints::*;
 use payload::tasks::TaskResponse;
 
@@ -61,6 +61,7 @@ pub async fn list_sprints(
     responses(
         (status = 201, description = "作成されたスプリント", body = SprintResponse),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn create_sprint(
@@ -122,6 +123,7 @@ pub async fn get_sprint(
         (status = 200, description = "更新後のスプリント", body = SprintResponse),
         (status = 409, description = "スプリントが planning でない", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn update_sprint(
@@ -243,6 +245,7 @@ pub async fn complete_sprint(
         (status = 200, description = "割り当て後のタスク一覧", body = [TaskResponse]),
         (status = 409, description = "スプリントが完了済み", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn assign_tasks_to_sprint(

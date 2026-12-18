@@ -10,8 +10,8 @@ use axum_valid::Valid;
 
 use crate::extractors::{AuthUser, CurrentUser, LoggedInUser};
 use crate::openapi::{
-    CredentialErrors, RegisterErrors, ResendVerificationErrors, SessionAuthErrors,
-    UnauthorizedErrors, VerifyEmailErrors,
+    CredentialErrors, InvalidInputError, RegisterErrors, ResendVerificationErrors,
+    SessionAuthErrors, UnauthorizedErrors, VerifyEmailErrors,
 };
 use crate::{
     AppState,
@@ -50,6 +50,7 @@ use service::storage::StorageError;
         (status = 204, description = "ログインに成功しました（本文なし）"),
         (status = 200, description = "2FA が必要", body = Login2faResponse),
         CredentialErrors,
+        InvalidInputError,
     )
 )]
 pub async fn login(
@@ -104,6 +105,7 @@ pub async fn login(
             body = String
         ),
         RegisterErrors,
+        InvalidInputError,
     )
 )]
 pub async fn register(
@@ -175,6 +177,7 @@ pub async fn register(
             description = "メールアドレスの確認が完了しました",
             body = String
         ),
+        (status = 400, description = "認証用リンクが無効か、または有効期限切れです（ServerError）。token が空なら検証エラーのテキスト", content((String = "text/plain"), (ServerError = "application/json"))),
         VerifyEmailErrors,
     )
 )]
@@ -204,6 +207,7 @@ pub async fn verify_email(
     responses(
         (status = 200, description = "認証メールを送信しました", body = String),
         ResendVerificationErrors,
+        InvalidInputError,
     )
 )]
 pub async fn resend_verification_email(
@@ -276,7 +280,7 @@ pub async fn me(
     request_body = UpdateProfileRequest,
     responses(
         (status = 200, description = "更新後のアカウント情報", body = UserResponse),
-        (status = 400, description = "入力内容が制約を満たしていません", body = ServerError),
+        InvalidInputError,
         SessionAuthErrors,
     )
 )]

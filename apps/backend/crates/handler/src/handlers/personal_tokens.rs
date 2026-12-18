@@ -14,7 +14,7 @@ use crate::client_ip::ClientIp;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser, has_tenant_access};
 use crate::handlers::admin_audit::audit_origin;
-use crate::openapi::{CrudErrors, PersonalTokenAuthErrors, SessionAuthErrors};
+use crate::openapi::{CrudErrors, InvalidInputError, PersonalTokenAuthErrors, SessionAuthErrors};
 use entity::scopes::ScopeList;
 use payload::personal_tokens::*;
 use service::auth;
@@ -256,6 +256,7 @@ pub async fn list_personal_tokens(
             body = CreatePersonalTokenResponse
         ),
         SessionAuthErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_personal_token(

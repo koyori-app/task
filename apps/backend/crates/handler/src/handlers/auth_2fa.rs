@@ -16,7 +16,7 @@ use crate::{
     error::ServerError,
     extractors::{AuthUser, HalfAuthedUser, LoggedInUser},
     handlers::admin_audit::audit_origin,
-    openapi::{CrudErrors, SessionAuthErrors},
+    openapi::{BadInputErrors, CrudErrors, SessionAuthErrors},
 };
 use payload::auth_2fa::*;
 use payload::tenants::TenantResponse;
@@ -55,6 +55,7 @@ pub async fn totp_setup(
         (status = 200, description = "リカバリーコード（初回のみ）", body = VerifySetupResponse),
         (status = 409, description = "2FA がすでに有効（`2fa-already-enabled`）", body = ServerError),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn totp_verify_setup(
@@ -89,6 +90,7 @@ pub async fn totp_verify_setup(
     responses(
         (status = 204, description = "完全認証に昇格"),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn verify_2fa(
@@ -126,6 +128,7 @@ pub async fn verify_2fa(
     responses(
         (status = 204, description = "無効化完了"),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn delete_totp(
@@ -156,6 +159,7 @@ pub async fn delete_totp(
     responses(
         (status = 200, description = "新しいリカバリーコード", body = VerifySetupResponse),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn regenerate_recovery_codes(

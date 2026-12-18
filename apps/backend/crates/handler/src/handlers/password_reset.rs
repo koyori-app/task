@@ -7,7 +7,7 @@ use crate::AppState;
 use crate::extractors::CurrentUser;
 use crate::openapi::{
     PasswordChangeErrors, PasswordResetCompleteErrors, PasswordResetRequestErrors,
-    PasswordResetVerifyErrors,
+    PasswordResetVerifyErrors, ServerError,
 };
 use job::{PasswordResetEmailJob, password_reset_email};
 use payload::password_reset::*;
@@ -63,7 +63,7 @@ pub async fn password_reset_request(
     path = "/password-reset/verify",
     tag = "Auth",
     request_body = PasswordResetVerifyBody,
-    responses((status = 200, description = "トークンは有効"), PasswordResetVerifyErrors)
+    responses((status = 200, description = "トークンは有効"), PasswordResetVerifyErrors, crate::openapi::InvalidInputError)
 )]
 pub async fn password_reset_verify(
     State(state): State<AppState>,
@@ -82,7 +82,7 @@ pub async fn password_reset_verify(
     path = "/password-reset/complete",
     tag = "Auth",
     request_body = PasswordResetCompleteBody,
-    responses((status = 200, body = MessageResponse, description = "パスワードを再設定しました"), PasswordResetCompleteErrors)
+    responses((status = 200, body = MessageResponse, description = "パスワードを再設定しました"), (status = 400, description = "トークンが無効か期限切れです（ServerError）。入力の検証の失敗は検証エラーのテキスト", content((String = "text/plain"), (ServerError = "application/json"))), PasswordResetCompleteErrors)
 )]
 pub async fn password_reset_complete(
     State(state): State<AppState>,
@@ -121,7 +121,7 @@ pub async fn password_reset_complete(
     path = "/password/change",
     tag = "Auth",
     request_body = PasswordChangeBody,
-    responses((status = 200, body = MessageResponse, description = "パスワードを変更しました"), PasswordChangeErrors)
+    responses((status = 200, body = MessageResponse, description = "パスワードを変更しました"), (status = 400, description = "現在のパスワードが違うか、パスワードが未設定です（ServerError）。入力の検証の失敗は検証エラーのテキスト", content((String = "text/plain"), (ServerError = "application/json"))), PasswordChangeErrors)
 )]
 pub async fn password_change(
     session: AuthSession,

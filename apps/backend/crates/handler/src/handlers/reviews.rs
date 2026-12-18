@@ -14,7 +14,7 @@ use validator::Validate;
 use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, InvalidInputError};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::scopes::Scope;
 use payload::reviews::*;
@@ -115,6 +115,7 @@ async fn ensure_write_access(
         (status = 201, description = "作成されたラウンドと指摘", body = ReviewDetailResponse),
         (status = 409, description = "同時起票でラウンド番号が衝突しました", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_review(
@@ -166,7 +167,7 @@ pub async fn create_review(
     request_body = CarryOverReviewRequest,
     responses(
         (status = 201, description = "作った写しのラウンドと指摘", body = CarryOverReviewResponse),
-        (status = 400, description = "引き継ぎ元と先が同じ PR、または入力の形式違い", body = ServerError),
+        (status = 400, description = "引き継ぎ元と先が同じ PR、または入力の形式違い。入力の検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
         (status = 409, description = "元の PR にラウンドが無い、または引き継げる指摘が無い", body = ServerError),
         CrudErrors,
     )
@@ -594,6 +595,7 @@ pub async fn list_review_findings(
         (status = 403, description = "レビュー側限定の遷移、または自分の修正の確認", body = ServerError),
         (status = 409, description = "現在の状態からは行えない遷移、または High / Medium の繰り延べ", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_review_finding_state(
@@ -664,6 +666,7 @@ pub async fn update_review_finding_state(
         (status = 403, description = "その指摘を含むラウンドの作成者でない", body = ServerError),
         (status = 409, description = "状態が open でない", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_review_finding_content(

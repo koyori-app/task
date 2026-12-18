@@ -290,6 +290,80 @@ mod tests {
         }
     }
 
+    /// `Valid<…>` で本文・クエリを検証するハンドラーは、検証に落ちると axum-valid が
+    /// text/plain の 400 を返す。ハンドラーのソースから `Valid` の抽出を拾い、その操作が
+    /// text/plain の 400 を宣言していることを確かめる（TASK-798）。一覧を手で保たない
+    #[test]
+    fn valid_extractors_declare_400() {
+        // 検証の規則が 1 つも無い型（`Valid` が落ちない）の操作。text/plain の 400 を宣言しない
+        let ruleless = std::collections::BTreeSet::from([
+            "add_member",
+            "add_project_member",
+            "attach_task_file",
+            "revoke_all_personal_tokens",
+            "set_tenant_require_2fa",
+            "update_project_member",
+            "update_user",
+        ]);
+
+        let (_, openapi) = OpenApiRouter::<crate::AppState>::new()
+            .merge(create_routes())
+            .split_for_parts();
+        let doc = serde_json::to_value(&openapi).expect("serialize openapi");
+        let mut ops = std::collections::BTreeMap::new();
+        for item in doc["paths"].as_object().expect("paths object").values() {
+            for op in item.as_object().into_iter().flat_map(|o| o.values()) {
+                if let Some(id) = op["operationId"].as_str() {
+                    ops.insert(id.to_string(), op.clone());
+                }
+            }
+        }
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("read handlers dir") {
+            let src = std::fs::read_to_string(entry.expect("dir entry").path()).expect("read");
+            let mut rest = src.as_str();
+            while let Some(at) = rest.find("pub async fn ") {
+                let attr = &rest[rest[..at].rfind("#[utoipa::path(").unwrap_or(at)..at];
+                let sig = &rest[at..];
+                let sig = &sig[..sig.find("{\n").unwrap_or(sig.len())];
+                let name = &sig["pub async fn ".len()..sig.find('(').expect("fn (")];
+                // 属性の範囲は、直前の関数のものを拾わないよう前の関数の末尾以降に限る
+                let attr = attr.rfind("\n}\n").map_or(attr, |end| &attr[end..]);
+                if sig.contains("Valid<") {
+                    let id = attr
+                        .split_once("operation_id = \"")
+                        .map_or(name, |(_, tail)| tail.split('"').next().expect("id"));
+                    found.push(id.to_string());
+                }
+                rest = &rest[at + "pub async fn ".len()..];
+            }
+        }
+        // 走査が壊れて何も拾わないと、以降の検査は素通りしてしまう
+        assert!(found.len() > 50, "Valid の抽出を拾えていない: {found:?}");
+
+        let mut missing = Vec::new();
+        for id in &found {
+            let op = ops
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} が OpenAPI に無い"));
+            let text = &op["responses"]["400"]["content"]["text/plain"];
+            if ruleless.contains(id.as_str()) {
+                assert!(
+                    text.is_null(),
+                    "{id} は検証の規則が無いのに text/plain の 400 を宣言している"
+                );
+            } else if text["schema"]["type"] != "string" {
+                missing.push(id);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "Valid で検証するのに text/plain の 400 を宣言していない: {missing:?}"
+        );
+    }
+
     /// `#[utoipa::path]` の path は nest 位置からの**相対**パス。`routes()` 側で
     /// `.nest("/drive", ...)` しているのに `path = "/v1/drive/share/{token}"` と絶対で書くと、
     /// `/v1/drive/v1/drive/share/{token}` に登録されて 404 になる（#277 / #678 で実発生）。
