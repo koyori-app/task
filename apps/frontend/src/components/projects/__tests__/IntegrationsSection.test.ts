@@ -1019,6 +1019,14 @@ describe('IntegrationsSection', () => {
     expect(bodyButton('連携する')).toBeTruthy();
   });
 
+  it('別のホストと連携済みで戻されたら、先に解除するよう案内する', async () => {
+    stubFetch({ connected: false });
+    mountSection({ callbackError: 'integration_already_connected' });
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('このプロジェクトは別のホストと連携しています');
+  });
+
   describe('連携を変えられない人（can_manage: false）', () => {
     const REASON =
       '連携の設定を変えられるのは、テナントのオーナーと Admin、プロジェクトの Admin です。';

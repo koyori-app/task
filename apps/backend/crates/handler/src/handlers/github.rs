@@ -272,7 +272,6 @@ pub async fn start_github_authorize(
         (status = 302, description = "設定画面へリダイレクト"),
         (status = 400, description = "無効な state / setup_action=request"),
         (status = 403, description = "ユーザー不一致"),
-        (status = 409, description = "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）。設定画面へ戻さず JSON で返す", body = ServerError),
     )
 )]
 pub async fn github_callback(
@@ -627,6 +626,10 @@ pub async fn github_callback(
             return callback_error_redirect(&redirect_to, "installation_gone");
         }
         Ok(Err(e)) => return unavailable(e).await,
+        // 別のホストと連携済み、または同時の連携に負けた。JSON の 409 ではなく設定画面へ戻す
+        Err(AppError::ConflictDetail(detail)) if detail == "integration-already-connected" => {
+            return callback_error_redirect(&redirect_to, "integration_already_connected");
+        }
         Err(e) => {
             tracing::warn!(
                 project_id = %payload.project_id,

@@ -3027,6 +3027,16 @@ async fn forgejo_project_scenarios(app: &mut TestApp) {
     assert_eq!(body["message"], "integration-already-connected");
     assert_eq!(forgejo_row_now().await, Some(forgejo_row.clone()));
 
+    // インストールから戻った callback は、409 の JSON ではなく理由付きで設定画面へ戻す（TASK-800）
+    let state_token = get_install_state(app, &forgejo).await;
+    let location =
+        redirect_location(app, &callback_path(&state_token, unique_installation_id())).await;
+    assert!(
+        location.contains("github_error=integration_already_connected"),
+        "unexpected redirect location: {location}"
+    );
+    assert_eq!(forgejo_row_now().await, Some(forgejo_row.clone()));
+
     // 対照: 未連携のプロジェクトへの接続は今までどおり通る
     let token = reuse_token(app, &empty, source_row.id).await;
     assert_eq!(

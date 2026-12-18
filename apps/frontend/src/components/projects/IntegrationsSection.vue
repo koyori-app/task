@@ -67,6 +67,8 @@ const CALLBACK_ERRORS: Record<string, string> = {
   authorization_denied: 'GitHub での確認を完了できませんでした。もう一度お試しください。',
   no_installations:
     'あなたの GitHub アカウントから使えるインストールがありません。「別の GitHub アカウント・組織を追加」からインストールしてください。',
+  integration_already_connected:
+    'このプロジェクトは別のホストと連携しています。先にその連携を解除してください。',
 };
 
 // callback が付けた値は、読んだらすぐ URL から落とす（下の clearCallbackQuery）。
