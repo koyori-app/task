@@ -151,7 +151,7 @@ async fn setup() -> (TestApp, TestTenantProject, TestUser, Uuid, String) {
         path,
     )
 }
-async fn wait_blocked(app: &TestApp, pid: i32, n: i64) {
+pub(crate) async fn wait_blocked(app: &TestApp, pid: i32, n: i64) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let row = app
@@ -293,4 +293,446 @@ async fn task_update_and_sprint_operations_use_the_same_lock_order() {
             }
         }
     }
+}
+
+// ---- 移す先のステータスと完了の時刻（TASK-780） ----
+
+/// `held` のタスク行を試験のトランザクションで持ったまま `first` を始めて待たせ、`second` を重ねて
+/// 待たせてから放す。どちらも 15 秒で終わらなければ落とす（デッドロックの検出は Postgres が 1 秒で返す）
+pub(crate) async fn overlap<A: std::future::Future, B: std::future::Future>(
+    app: &TestApp,
+    held: Uuid,
+    first: impl FnOnce() -> A,
+    second: impl FnOnce() -> B,
+) -> (A::Output, B::Output) {
+    let blocker = app.state.db.begin().await.unwrap();
+    blocker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
+            [held.into()],
+        ))
+        .await
+        .unwrap();
+    let pid: i32 = blocker
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pid")
+        .unwrap();
+    let (a, b, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            first(),
+            async {
+                wait_blocked(app, pid, 1).await;
+                second().await
+            },
+            async {
+                wait_blocked(app, pid, 2).await;
+                blocker.commit().await.unwrap();
+            }
+        )
+    })
+    .await
+    .expect("both operations finish");
+    (a, b)
+}
+
+/// プロジェクトの生存タスクのうち、`completed_at` の有無が居るステータスの区分と食い違う件数
+pub(crate) async fn mismatched_completion(app: &TestApp, project_id: Uuid) -> i64 {
+    app.state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS n FROM tasks t
+             JOIN project_statuses s ON s.id = t.status_id
+             WHERE t.project_id = $1 AND t.deleted_at IS NULL
+               AND (t.completed_at IS NOT NULL) <> (s.category = 'done')",
+            [project_id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "n")
+        .unwrap()
+}
+//
+// 重ね方は共通: 移す先のステータスに居る別のタスクの行を試験のトランザクションで持つ。
+// 分類の変更を送ると、そこに居るタスク行を取るところで止まる（ステータス行は持ったまま）。
+// 続けて移す操作を送り、待ったのを確かめてから放す。
+
+/// 完了・未完了の 2 つずつのステータスを持つプロジェクト。`todo` が既定、`done` が既定の完了
+struct MoveFx {
+    app: TestApp,
+    user: TestUser,
+    project_id: Uuid,
+    path: String,
+    todo: Uuid,
+    todo_b: Uuid,
+    done: Uuid,
+    done_b: Uuid,
+}
+
+impl MoveFx {
+    async fn new() -> Self {
+        let mut app = TestApp::new().await;
+        let user = app.insert_user_default().await;
+        app.login_session_no_content(&user.email, &user.password)
+            .await;
+        let tp = app.insert_tenant_project(user.id).await;
+        let path = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
+        let mut ids = Vec::new();
+        for (i, (name, category, is_default, is_default_done)) in [
+            ("Todo", "todo", true, false),
+            ("Todo B", "todo", false, false),
+            ("Done", "done", false, true),
+            ("Done B", "done", false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = app
+                .post_json_with_session(
+                    &format!("{path}/statuses"),
+                    json!({"name": name, "color": "#336699", "position": i, "category": category,
+                           "is_default": is_default, "is_default_done": is_default_done}),
+                )
+                .await;
+            assert_eq!(r.status(), StatusCode::CREATED);
+            let body: Value = r.json().await.unwrap();
+            ids.push(body["id"].as_str().unwrap().parse().unwrap());
+        }
+        Self {
+            app,
+            user,
+            project_id: tp.project_id,
+            path,
+            todo: ids[0],
+            todo_b: ids[1],
+            done: ids[2],
+            done_b: ids[3],
+        }
+    }
+
+    async fn task_with(&self, body: Value) -> Uuid {
+        let r = self
+            .app
+            .post_json_with_session(&format!("{}/tasks", self.path), body)
+            .await;
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let task: Value = r.json().await.unwrap();
+        task["id"].as_str().unwrap().parse().unwrap()
+    }
+
+    async fn task(&self, status: Uuid) -> Uuid {
+        self.task_with(json!({"title": "task", "status_id": status}))
+            .await
+    }
+
+    fn send(&self, method: &str, path: String, body: Value) -> tokio::task::JoinHandle<StatusCode> {
+        let client = self.app.session_client();
+        let url = format!("{}{}{path}", self.app.base_url(), self.path);
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        tokio::spawn(async move {
+            client
+                .request(method, url)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .status()
+        })
+    }
+
+    /// ステータスの分類の変更を送る
+    fn change_category(&self, status: Uuid, category: &str) -> tokio::task::JoinHandle<StatusCode> {
+        self.send(
+            "PUT",
+            format!("/statuses/{status}"),
+            json!({"category": category}),
+        )
+    }
+
+    async fn overlap(
+        &self,
+        held: Uuid,
+        first: impl FnOnce() -> tokio::task::JoinHandle<StatusCode>,
+        second: impl FnOnce() -> tokio::task::JoinHandle<StatusCode>,
+    ) -> (StatusCode, StatusCode) {
+        let (a, b) = overlap(&self.app, held, first, second).await;
+        (a.unwrap(), b.unwrap())
+    }
+
+    async fn mismatched(&self) -> i64 {
+        mismatched_completion(&self.app, self.project_id).await
+    }
+
+    /// タスクの (ステータス, completed_at が入っているか)
+    async fn state(&self, task: Uuid) -> (Uuid, bool) {
+        let row = self
+            .app
+            .state
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status_id, completed_at IS NOT NULL AS completed FROM tasks WHERE id = $1",
+                [task.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            row.try_get("", "status_id").unwrap(),
+            row.try_get("", "completed").unwrap(),
+        )
+    }
+
+    async fn completed_at(&self, task: Uuid) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        self.app
+            .state
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT completed_at FROM tasks WHERE id = $1",
+                [task.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "completed_at")
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn moves_overlapping_a_done_to_open_category_change_leave_completed_at_empty() {
+    // 単体更新・一括更新・作成・一括作成で、移す先を完了から未完了へ変える操作と重ねる
+    for op in ["update", "bulk_update", "create", "bulk_create"] {
+        let fx = MoveFx::new().await;
+        let held = fx.task(fx.done).await;
+        let task = fx.task(fx.todo).await;
+        let done = fx.done;
+        let (changed, moved) = fx
+            .overlap(
+                held,
+                || fx.change_category(done, "todo"),
+                || match op {
+                    "update" => {
+                        fx.send("PUT", format!("/tasks/{task}"), json!({"status_id": done}))
+                    }
+                    "bulk_update" => fx.send(
+                        "POST",
+                        "/tasks/bulk".into(),
+                        json!({"task_ids": [task], "update": {"status_id": done}}),
+                    ),
+                    "create" => fx.send(
+                        "POST",
+                        "/tasks".into(),
+                        json!({"title": "new", "status_id": done}),
+                    ),
+                    _ => fx.send(
+                        "POST",
+                        "/tasks/bulk-create".into(),
+                        json!({"tasks": [{"title": "a", "status_id": done},
+                                         {"title": "b", "status_id": done}]}),
+                    ),
+                },
+            )
+            .await;
+        assert_eq!(changed, StatusCode::OK, "{op}");
+        assert!(moved.is_success(), "{op}: {moved}");
+        assert_eq!(fx.mismatched().await, 0, "{op}");
+    }
+}
+
+#[tokio::test]
+async fn update_overlapping_an_open_to_done_category_change_sets_completed_at() {
+    let fx = MoveFx::new().await;
+    let held = fx.task(fx.todo_b).await;
+    let task = fx.task(fx.todo).await;
+    let target = fx.todo_b;
+    let (changed, moved) = fx
+        .overlap(
+            held,
+            || fx.change_category(target, "done"),
+            || {
+                fx.send(
+                    "PUT",
+                    format!("/tasks/{task}"),
+                    json!({"status_id": target}),
+                )
+            },
+        )
+        .await;
+    assert_eq!((changed, moved), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(fx.state(task).await, (target, true));
+    assert_eq!(fx.mismatched().await, 0);
+}
+
+#[tokio::test]
+async fn last_assignee_completion_follows_the_reassigned_default_done_status() {
+    let fx = MoveFx::new().await;
+    let held = fx.task(fx.done).await;
+    let task = fx
+        .task_with(json!({
+            "title": "task",
+            "status_id": fx.todo,
+            "assignees": [{"user_id": fx.user.id, "role": "assignee"}],
+            "require_all_assignees_done": true,
+        }))
+        .await;
+    let done = fx.done;
+    let user = fx.user.id;
+    let (changed, completed) = fx
+        .overlap(
+            held,
+            || fx.change_category(done, "todo"),
+            || {
+                fx.send(
+                    "POST",
+                    format!("/tasks/{task}/assignees/{user}/complete"),
+                    json!({}),
+                )
+            },
+        )
+        .await;
+    assert_eq!((changed, completed), (StatusCode::OK, StatusCode::OK));
+    // 既定の完了は次の完了ステータスへ付け替わり、タスクもそこへ移る
+    assert_eq!(fx.state(task).await, (fx.done_b, true));
+    assert_eq!(fx.mismatched().await, 0);
+}
+
+#[tokio::test]
+async fn update_overlapping_the_deletion_of_its_target_is_not_found() {
+    let fx = MoveFx::new().await;
+    let held = fx.task(fx.todo_b).await;
+    let task = fx.task(fx.todo).await;
+    let (target, todo) = (fx.todo_b, fx.todo);
+    let (deleted, moved) = fx
+        .overlap(
+            held,
+            || {
+                fx.send(
+                    "DELETE",
+                    format!("/statuses/{target}?migrate_to_status_id={todo}"),
+                    json!({}),
+                )
+            },
+            || {
+                fx.send(
+                    "PUT",
+                    format!("/tasks/{task}"),
+                    json!({"status_id": target, "title": "moved"}),
+                )
+            },
+        )
+        .await;
+    assert_eq!(deleted, StatusCode::NO_CONTENT);
+    assert_eq!(moved, StatusCode::NOT_FOUND);
+    assert_eq!(fx.state(task).await, (fx.todo, false));
+    let title: String = fx
+        .app
+        .state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT title FROM tasks WHERE id = $1",
+            [task.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "title")
+        .unwrap();
+    assert_eq!(title, "task");
+}
+
+#[tokio::test]
+async fn moves_out_of_or_within_a_status_do_not_deadlock_with_its_category_change() {
+    // 移す元の分類の変更と、今と同じ status_id を送る保存。どちらの順でも両方成功する
+    for (same_status, category_first) in
+        [(false, true), (false, false), (true, true), (true, false)]
+    {
+        let fx = MoveFx::new().await;
+        let task = fx.task(fx.done).await;
+        let (done, todo) = (fx.done, fx.todo);
+        let target = if same_status { done } else { todo };
+        let change = || fx.change_category(done, "todo");
+        let save = || {
+            fx.send(
+                "PUT",
+                format!("/tasks/{task}"),
+                json!({"status_id": target, "title": "saved"}),
+            )
+        };
+        let (a, b) = if category_first {
+            fx.overlap(task, change, save).await
+        } else {
+            fx.overlap(task, save, change).await
+        };
+        let case = format!("same_status={same_status} category_first={category_first}");
+        assert_eq!((a, b), (StatusCode::OK, StatusCode::OK), "{case}");
+        assert_eq!(fx.state(task).await, (target, false), "{case}");
+        assert_eq!(fx.mismatched().await, 0, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn moves_without_overlap_keep_completed_at_in_step_with_the_status() {
+    let fx = MoveFx::new().await;
+    let task = fx.task(fx.todo).await;
+    let task_path = format!("{}/tasks/{task}", fx.path);
+    let put = |status: Uuid| {
+        fx.app
+            .put_json_with_session(&task_path, json!({"status_id": status}))
+    };
+    assert_eq!(put(fx.done).await.status(), StatusCode::OK);
+    let first = fx.completed_at(task).await;
+    assert!(first.is_some());
+    // 完了から完了へ移しても値は変わらない
+    assert_eq!(put(fx.done_b).await.status(), StatusCode::OK);
+    assert_eq!(fx.completed_at(task).await, first);
+    assert_eq!(put(fx.todo).await.status(), StatusCode::OK);
+    assert_eq!(fx.completed_at(task).await, None);
+
+    // 別のプロジェクトのステータスは 404
+    let other = MoveFx::new().await;
+    assert_eq!(put(other.done).await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(fx.state(task).await, (fx.todo, false));
+
+    // 担当者が残る完了は 409
+    let pending = fx
+        .task_with(json!({
+            "title": "pending",
+            "status_id": fx.todo,
+            "assignees": [{"user_id": fx.user.id, "role": "assignee"}],
+            "require_all_assignees_done": true,
+        }))
+        .await;
+    let r = fx
+        .app
+        .put_json_with_session(
+            &format!("{}/tasks/{pending}", fx.path),
+            json!({"status_id": fx.done}),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(fx.state(pending).await, (fx.todo, false));
+}
+
+/// ステータスの分類を変える（API と同じ service の関数）
+pub(crate) async fn change_category(
+    app: &TestApp,
+    project_id: Uuid,
+    status_id: Uuid,
+    category: &str,
+) -> Result<(), common::error::AppError> {
+    let payload = serde_json::from_value(json!({"category": category})).unwrap();
+    service::statuses::update_status(&app.state.db, project_id, status_id, payload)
+        .await
+        .map(|_| ())
 }

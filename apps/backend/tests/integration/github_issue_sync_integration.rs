@@ -1334,6 +1334,98 @@ async fn github_issue_sync_suite() {
         &github,
     ))
     .await;
+
+    // 12. 閉じた Issue の反映と取り込みは、既定の完了の分類の変更と重なっても付け替わった先へ入る
+    Box::pin(closed_issue_follows_the_reassigned_default_done_status(
+        &app,
+    ))
+    .await;
+}
+
+/// 閉じた Issue の反映と取り込みを、既定の完了を未完了に変える操作と重ねると、付け替わった先の
+/// 完了ステータスへ入る（TASK-780）
+async fn closed_issue_follows_the_reassigned_default_done_status(app: &TestApp) {
+    for import in [false, true] {
+        let owner = app.insert_user(false, false).await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        let (_, done_id) = seed_statuses(app, tp.project_id).await;
+        let done_b = crate::common::insert_status(
+            &app.state.db,
+            Uuid::new_v4(),
+            tp.project_id,
+            "Done B",
+            "#888888",
+            2,
+            project_statuses::StatusCategory::Done,
+            false,
+            false,
+        )
+        .await
+        .expect("insert status")
+        .id;
+        insert_integration(app, tp.project_id, owner.id).await;
+        let event = |action: &str, number: i32, state: &str, at: &str| {
+            serde_json::json!({
+                "action": action,
+                "issue": issue_json(number, "Issue", None, state, at),
+            })
+        };
+        // 既定の完了に居る別のタスク。分類の変更はこの行を取るところで止まる
+        assert!(
+            apply_issue_event(
+                &app.state.db,
+                tp.project_id,
+                &event("closed", 2, "closed", T_EVENT)
+            )
+            .await
+            .expect("apply held")
+        );
+        let held = link_for_number(app, tp.project_id, 2).await.task_id;
+        if !import {
+            assert!(
+                apply_issue_event(
+                    &app.state.db,
+                    tp.project_id,
+                    &event("opened", 1, "open", T_EVENT)
+                )
+                .await
+                .expect("apply opened")
+            );
+        }
+        // 開いたときより新しい内容にする（同じ時刻の再送は捨てられる）
+        let closed = event("closed", 1, "closed", T_PUSH);
+        let (changed, applied) = crate::task_update_concurrency_integration::overlap(
+            app,
+            held,
+            || {
+                crate::task_update_concurrency_integration::change_category(
+                    app,
+                    tp.project_id,
+                    done_id,
+                    "todo",
+                )
+            },
+            || apply_issue_event(&app.state.db, tp.project_id, &closed),
+        )
+        .await;
+        changed.expect("category change");
+        assert!(applied.expect("apply closed"), "import={import}");
+        let task_id = link_for_number(app, tp.project_id, 1).await.task_id;
+        let task = tasks::Entity::find_by_id(task_id)
+            .one(&app.state.db)
+            .await
+            .expect("query task")
+            .expect("task");
+        assert_eq!(task.status_id, done_b, "import={import}");
+        assert!(task.completed_at.is_some(), "import={import}");
+        assert_eq!(
+            crate::task_update_concurrency_integration::mismatched_completion(app, tp.project_id)
+                .await,
+            0,
+            "import={import}"
+        );
+        app.cleanup_user(owner.id).await;
+    }
 }
 
 /// 分類の変更の後に書き戻すと、PATCH の `state` が完了に合わせて変わる

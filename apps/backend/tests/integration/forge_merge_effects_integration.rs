@@ -875,3 +875,154 @@ async fn merged_pull_request_leaves_tasks_with_pending_assignees_open() {
     assert!(row.completed_at.is_none());
     assert!(activities(&app, blocked, "status_changed").await.is_empty());
 }
+
+// ---- 移す先のステータスのロック（TASK-780） ----
+
+async fn deliver_merge(app: &TestApp, fx: &Fixture, number: i32, body: &str) -> bool {
+    let closed = merged(
+        pr_payload(
+            fx.installation_id,
+            "closed",
+            number,
+            "feat",
+            Some(body),
+            "2026-10-01T00:10:00Z",
+        ),
+        "2026-10-01T00:10:00Z",
+    );
+    deliver(app, fx, &closed).await.is_ok()
+}
+
+async fn deliver_opened(app: &TestApp, fx: &Fixture, number: i32, body: &str) {
+    let opened = pr_payload(
+        fx.installation_id,
+        "opened",
+        number,
+        "feat",
+        Some(body),
+        "2026-10-01T00:00:00Z",
+    );
+    deliver(app, fx, &opened).await.expect("opened");
+}
+
+async fn complete(app: &TestApp, task_id: Uuid, status_id: Uuid) {
+    let mut active: tasks::ActiveModel = task_row(app, task_id).await.into();
+    active.status_id = Set(status_id);
+    active.completed_at = Set(Some(chrono::Utc::now().into()));
+    active.update(&app.state.db).await.expect("complete task");
+}
+
+/// 既定の完了を未完了に変える操作と重ねたマージは、付け替わった先の完了ステータスへ移す
+#[tokio::test]
+async fn merge_overlapping_a_default_done_category_change_moves_to_the_reassigned_status() {
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let (done, closed) = insert_done_statuses(&app, fx.tp.project_id).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let held = insert_task(&app, fx.tp.project_id, done, fx.owner_id, 2).await;
+    complete(&app, held, done).await;
+    let body = format!("Closes {}-1", fx.key);
+    deliver_opened(&app, &fx, 81, &body).await;
+
+    let (changed, merged_ok) = crate::task_update_concurrency_integration::overlap(
+        &app,
+        held,
+        || {
+            crate::task_update_concurrency_integration::change_category(
+                &app,
+                fx.tp.project_id,
+                done,
+                "todo",
+            )
+        },
+        || deliver_merge(&app, &fx, 81, &body),
+    )
+    .await;
+    changed.expect("category change");
+    assert!(merged_ok);
+    let row = task_row(&app, task).await;
+    assert_eq!(row.status_id, closed);
+    assert!(row.completed_at.is_some());
+    assert_eq!(
+        crate::task_update_concurrency_integration::mismatched_completion(&app, fx.tp.project_id)
+            .await,
+        0
+    );
+
+    forget_github_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 完了済み（ID が小さい）と未完了のタスクを閉じるマージを、未完了の側の行で止めて既定の完了の
+/// 分類の変更を重ねても、両方成功する（移す先をタスク行より先に取るので、デッドロックしない）
+#[tokio::test]
+async fn merge_holding_a_skipped_done_task_does_not_deadlock_with_a_category_change() {
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let (done, _) = insert_done_statuses(&app, fx.tp.project_id).await;
+    let first = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let second = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    let (finished, open) = if first < second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    complete(&app, finished, done).await;
+    let body = format!("Closes {key}-1\nCloses {key}-2", key = fx.key);
+    deliver_opened(&app, &fx, 82, &body).await;
+
+    let (merged_ok, changed) = crate::task_update_concurrency_integration::overlap(
+        &app,
+        open,
+        || deliver_merge(&app, &fx, 82, &body),
+        || {
+            crate::task_update_concurrency_integration::change_category(
+                &app,
+                fx.tp.project_id,
+                done,
+                "todo",
+            )
+        },
+    )
+    .await;
+    assert!(merged_ok);
+    changed.expect("category change");
+    assert_eq!(task_row(&app, open).await.status_id, done);
+    assert_eq!(
+        crate::task_update_concurrency_integration::mismatched_completion(&app, fx.tp.project_id)
+            .await,
+        0
+    );
+
+    forget_github_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 対照: 2 つのプロジェクトのタスクを閉じるマージは、それぞれの既定の完了へ移る
+#[tokio::test]
+async fn merge_across_projects_moves_each_task_to_its_own_default_done() {
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let (done, _) = insert_done_statuses(&app, fx.tp.project_id).await;
+    let a_task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let b_key = format!("S{}", &fx.key[1..]);
+    let b_project = insert_project(&app, fx.tp.tenant_id, &b_key).await;
+    let b_status = insert_status(&app, b_project).await;
+    let (b_done, _) = insert_done_statuses(&app, b_project).await;
+    let b_task = insert_task(&app, b_project, b_status, fx.owner_id, 1).await;
+    let body = format!("Closes {}-1\nCloses {b_key}-1", fx.key);
+    deliver_opened(&app, &fx, 83, &body).await;
+    assert!(deliver_merge(&app, &fx, 83, &body).await);
+
+    for (task, status) in [(a_task, done), (b_task, b_done)] {
+        let row = task_row(&app, task).await;
+        assert_eq!(row.status_id, status);
+        assert!(row.completed_at.is_some());
+    }
+
+    forget_github_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
