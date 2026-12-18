@@ -100,9 +100,24 @@ pub async fn import_labels(
     // 安定ソートなので、同じ名前の重複は送られた順のまま（上書きでは後の方が残る）
     items.sort_by(|a, b| a.name.cmp(&b.name));
     let txn = db.begin().await?;
+    // 飛ばすときは、今ある名前を先に読んで書かない。既存の名前にも INSERT すると、その行の
+    // 名前の変更（`update_label`）の確定を待ち、変更の側も新しい名前の作成を待ってデッドロックする
+    let existing: std::collections::HashSet<String> = match payload.on_conflict {
+        ImportConflict::Skip => labels::Entity::find()
+            .filter(Column::ProjectId.eq(project_id))
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|label| label.name)
+            .collect(),
+        ImportConflict::Overwrite => Default::default(),
+    };
     for item in items {
         item.validate().map_err(|_| AppError::BadRequest)?;
-        // 読んでから作ると、同時に同じ名前を作った側に負けて一意制約に当たるので、
+        if existing.contains(&item.name) {
+            continue;
+        }
+        // 読んだ後に同時に同じ名前を作った側に負けると一意制約に当たるので、
         // 衝突は ON CONFLICT で扱う（TASK-801）
         let mut on_conflict = OnConflict::columns([Column::ProjectId, Column::Name]);
         let on_conflict = match payload.on_conflict {
