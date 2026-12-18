@@ -304,6 +304,108 @@ async fn deleting_a_milestone_locks_its_tasks_in_id_order() {
     assert_eq!(milestone_of(&app, high).await, None);
 }
 
+/// 削除・付いていないタスクに付ける単体更新・タスク行を ID 順に取る第三者（分類の変更や PR のマージ）の 3 者が輪に
+/// ならない。第三者が付いている小さい ID の行を持ち、削除がそれを待つ間に、大きい ID のタスクへ付ける更新が届く。
+/// 更新は付ける行を先に `FOR KEY SHARE` で取るので削除を待ち、大きい ID の行を持たない。修正前は大きい ID の行を
+/// 持ったまま外部キーの検査で削除を待ち、第三者が大きい ID の行を求めると `deadlock detected` になった。
+/// `field` は `milestone_id` か `task_type_id`、`delete_path` は `target` の削除の URL
+pub(crate) async fn assigning_does_not_deadlock_with_delete_and_id_order(
+    app: &TestApp,
+    tp: &TestTenantProject,
+    status_id: Uuid,
+    field: &str,
+    target: Uuid,
+    delete_path: String,
+) {
+    let a = create_task_with(app, tp, json!({ "title": "A", "status_id": status_id })).await;
+    let b = create_task_with(app, tp, json!({ "title": "B", "status_id": status_id })).await;
+    let (low, high) = if a < b { (a, b) } else { (b, a) };
+    let attached = app
+        .put_json_with_session(
+            &format!("{}/{low}", tasks_base(tp)),
+            json!({ field: target }),
+        )
+        .await;
+    assert_eq!(attached.status(), StatusCode::OK);
+
+    let (third, pid) = hold(
+        app,
+        "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE",
+        low,
+    )
+    .await;
+    let client = app.session_client();
+    let delete_url = format!("{}{delete_path}", app.base_url());
+    let delete_client = client.clone();
+    let delete = tokio::spawn(async move {
+        delete_client
+            .delete(delete_url)
+            .send()
+            .await
+            .expect("delete")
+            .status()
+    });
+    wait_blocked(app, pid, 1).await;
+    let update_url = format!("{}{}/{high}", app.base_url(), tasks_base(tp));
+    let body = json!({ field: target });
+    let update = tokio::spawn(async move {
+        client
+            .put(update_url)
+            .json(&body)
+            .send()
+            .await
+            .expect("update")
+            .status()
+    });
+    wait_blocked(app, pid, 2).await;
+
+    // 第三者が ID 順の 2 件目を取る
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        third.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE",
+            [high.into()],
+        )),
+    )
+    .await
+    .expect("第三者が大きい ID の行を待ち続けた");
+    assert!(second.is_ok(), "第三者がデッドロックで落ちた: {second:?}");
+    third.commit().await.expect("release");
+
+    assert_eq!(delete.await.expect("join"), StatusCode::NO_CONTENT, "削除");
+    assert_eq!(update.await.expect("join"), StatusCode::NOT_FOUND, "更新");
+    for id in [low, high] {
+        let row = tasks::Entity::find_by_id(id)
+            .one(&app.state.db)
+            .await
+            .expect("load task")
+            .expect("task exists");
+        assert_eq!((row.milestone_id, row.task_type_id), (None, None));
+    }
+}
+
+#[tokio::test]
+async fn assigning_a_milestone_does_not_deadlock_with_delete_and_id_order() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let todo = create_status(&app, &tp, "Todo", false).await;
+    let milestone = create_milestone(&app, &tp, "v1").await;
+    let path = format!("{}/{milestone}", milestones_base(&tp));
+    assigning_does_not_deadlock_with_delete_and_id_order(
+        &app,
+        &tp,
+        todo,
+        "milestone_id",
+        milestone,
+        path,
+    )
+    .await;
+}
+
 /// (タスク, 履歴, 通知, 配信行) の行数
 async fn row_counts(app: &TestApp) -> (i64, i64, i64, i64) {
     let row = app
@@ -327,8 +429,8 @@ async fn row_counts(app: &TestApp) -> (i64, i64, i64, i64) {
     )
 }
 
-/// 付けるマイルストーンは、書く前にロックなしで確かめるだけ。確かめた後に消えたら外部キーが書き込みを弾き、
-/// 作成も単体更新も 404 になる（修正前は 500）。何も書かれない
+/// 削除が確定前に止まっている間に付けると、作成（ロックなしで確かめ、外部キーの検査で待つ）も単体更新
+/// （マイルストーンの行を `FOR KEY SHARE` で待つ）も削除を待ち、確定後に 404 になる（修正前は 500）。何も書かれない
 #[tokio::test]
 async fn assigning_a_milestone_deleted_after_the_check_is_not_found() {
     let mut app = TestApp::new().await;
@@ -341,7 +443,7 @@ async fn assigning_a_milestone_deleted_after_the_check_is_not_found() {
     let task = create_task_with(&app, &tp, json!({ "title": "既存", "status_id": todo })).await;
     let before = row_counts(&app).await;
 
-    // 削除を確定させずに止める。付ける側は確認を通り、外部キーの検査で待つ
+    // 削除を確定させずに止める。作成は確認を通って外部キーの検査で、更新はマイルストーンの行で待つ
     let (holder, pid) = hold(&app, "DELETE FROM milestones WHERE id = $1", milestone).await;
     let client = app.session_client();
     let update_url = format!("{}{}/{task}", app.base_url(), tasks_base(&tp));
