@@ -343,7 +343,7 @@ pub async fn apply_issue_in(
             created_by: Set(integration.created_by()),
             created_at: Set(now.into()),
             updated_at: Set(now.into()),
-            completed_at: Set(crate::statuses::completed_at_in(&status, Some(now.into()))),
+            completed_at: Set(status.is_done().then(|| now.into())),
             deleted_at: Set(None),
         }
         .insert(txn)
