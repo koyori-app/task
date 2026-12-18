@@ -38,14 +38,31 @@ export function isDateString(value: string): boolean {
   return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
 }
 
-/** 時刻をタイムゾーンでの日付に落とす。`en-CA` は `YYYY-MM-DD` で出る */
-export function dateInZone(instant: string | Date, timeZone: string): string {
-  return new Intl.DateTimeFormat('en-CA', {
+/** タイムゾーンごとの formatter。作るのが重いので使い回す（上限 32、古いものから捨てる） */
+const zoneFormatters = new Map<string, Intl.DateTimeFormat>();
+const ZONE_FORMATTERS_MAX = 32;
+
+function zoneFormatter(timeZone: string): Intl.DateTimeFormat {
+  const cached = zoneFormatters.get(timeZone);
+  if (cached) return cached;
+  // 不正な zone は RangeError を投げ、覚えないので毎回投げる
+  const formatter = new Intl.DateTimeFormat('en-CA', {
     timeZone,
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  }).format(typeof instant === 'string' ? new Date(instant) : instant);
+  });
+  if (zoneFormatters.size >= ZONE_FORMATTERS_MAX) {
+    const oldest = zoneFormatters.keys().next().value;
+    if (oldest !== undefined) zoneFormatters.delete(oldest);
+  }
+  zoneFormatters.set(timeZone, formatter);
+  return formatter;
+}
+
+/** 時刻をタイムゾーンでの日付に落とす。`en-CA` は `YYYY-MM-DD` で出る */
+export function dateInZone(instant: string | Date, timeZone: string): string {
+  return zoneFormatter(timeZone).format(typeof instant === 'string' ? new Date(instant) : instant);
 }
 
 export function rangeDates(from: string, days: number): string[] {

@@ -7,13 +7,16 @@
 
 pub mod client;
 pub mod commits;
+pub mod connection;
 pub mod import_lock;
 pub mod install_state;
 pub mod issues;
 pub mod pr_comments;
 pub mod repositories;
 pub mod review_summary_queue;
+pub mod snippets;
 pub mod sync;
+pub mod user_installations;
 pub mod webhook_events;
 
 pub use client::github_app;

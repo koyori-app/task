@@ -10,17 +10,18 @@ use std::time::{Duration, Instant};
 use sea_orm::{
     ActiveModelTrait,
     ActiveValue::Set,
-    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, TransactionTrait,
     sea_query::{Expr, ExprTrait, LockBehavior, LockType},
 };
 use tokio::sync::watch;
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use entity::webhooks::WebhookFormat;
 use entity::{webhook_deliveries, webhooks};
 use service::webhooks::{
-    FORMAT_DISCORD, MAX_ATTEMPTS, MAX_FAILURE_STREAK, backoff, decrypt_secret, discord_message,
-    resolve_url, sign,
+    MAX_ATTEMPTS, MAX_FAILURE_STREAK, backoff, decrypt_secret, discord_message_with_mentions,
+    resolve_url, review_discord_mentions, sign,
 };
 
 use crate::JobState;
@@ -41,14 +42,10 @@ fn delivery_client(
     url: &reqwest::Url,
     addresses: &[SocketAddr],
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    // 固定したホスト以外の名前解決は失敗する。送信先はまちまちで間隔も空くので、接続も持ち越さない
+    service::http::pinned_client_builder(url.host_str().expect("validated host"), addresses)
         .user_agent("koyori-webhook")
-        .no_proxy()
-        .resolve_to_addrs(url.host_str().expect("validated host"), addresses)
-        .redirect(reqwest::redirect::Policy::none())
         .timeout(SEND_TIMEOUT)
-        // 送信先はまちまちで間隔も空くので、接続を持ち越さない
-        .pool_max_idle_per_host(0)
         .build()
 }
 
@@ -63,7 +60,32 @@ fn due() -> sea_orm::Select<webhook_deliveries::Entity> {
 /// `FOR UPDATE SKIP LOCKED` を取り直して送り、その行の更新を commit する。
 /// 他インスタンスが掴んでいる行・その間に済んだ行は取れないので飛ばす。
 pub async fn send_pending_once(state: &JobState) -> Result<usize, anyhow::Error> {
-    let ids: Vec<Uuid> = due()
+    send_due(state, None).await
+}
+
+/// 試験用の入口。[`send_pending_once`] と同じ掃き出しを、1 つのプロジェクトの Webhook に絞る。
+/// 共有 DB に他の試験が残した配送行を拾わない。
+pub async fn send_pending_for_project(
+    state: &JobState,
+    project_id: Uuid,
+) -> Result<usize, anyhow::Error> {
+    send_due(state, Some(project_id)).await
+}
+
+async fn send_due(state: &JobState, project_id: Option<Uuid>) -> Result<usize, anyhow::Error> {
+    let mut pending = due();
+    if let Some(project_id) = project_id {
+        pending = pending.filter(
+            webhook_deliveries::Column::WebhookId.in_subquery(
+                webhooks::Entity::find()
+                    .select_only()
+                    .column(webhooks::Column::Id)
+                    .filter(webhooks::Column::ProjectId.eq(project_id))
+                    .into_query(),
+            ),
+        );
+    }
+    let ids: Vec<Uuid> = pending
         .select_only()
         .column(webhook_deliveries::Column::Id)
         .order_by_asc(webhook_deliveries::Column::NextAttemptAt)
@@ -183,14 +205,27 @@ async fn send(
         .header("Content-Type", "application/json")
         .header("X-Task-Event", &delivery.event)
         .header("X-Task-Delivery", delivery.id.to_string());
-    let body = if webhook.format == FORMAT_DISCORD {
+    let body = if webhook.format == WebhookFormat::Discord {
+        let mentions = review_discord_mentions(
+            &state.db,
+            webhook.project_id,
+            &delivery.event,
+            &delivery.payload,
+            delivery.actor_id,
+        )
+        .await
+        .map_err(|e| format!("resolve discord mentions: {e}"))?;
         // Discord は独自ヘッダを見ないので署名は付けない（URL 自体が秘密）
-        serde_json::to_vec(&discord_message(&delivery.event, &delivery.payload))
+        serde_json::to_vec(&discord_message_with_mentions(
+            &delivery.event,
+            &delivery.payload,
+            &mentions,
+        ))
     } else {
         serde_json::to_vec(&delivery.payload)
     }
     .map_err(|e| format!("serialize payload: {e}"))?;
-    if webhook.format != FORMAT_DISCORD {
+    if webhook.format != WebhookFormat::Discord {
         let secret = decrypt_secret(&state.settings, &webhook.secret_enc)
             .map_err(|e| format!("decrypt secret: {e}"))?;
         request = request.header("X-Task-Signature", sign(&secret, &body));

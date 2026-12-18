@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, inject, ref } from 'vue';
+import { Paperclip } from '@lucide/vue';
+import { computed, inject, nextTick, ref, useTemplateRef, watch } from 'vue';
 import { navigate } from 'vike/client/router';
 import { useData } from 'vike-vue/useData';
 import { usePageContext } from 'vike-vue/usePageContext';
@@ -7,13 +8,17 @@ import { usePageContext } from 'vike-vue/usePageContext';
 import TaskActivityFilter from '@/components/tasks/TaskActivityFilter.vue';
 import TaskAttachments from '@/components/tasks/TaskAttachments.vue';
 import TaskComments from '@/components/tasks/TaskComments.vue';
+import TaskDescriptionHistoryButton from '@/components/tasks/TaskDescriptionHistoryButton.vue';
 import TaskDetailHub from '@/components/tasks/TaskDetailHub.vue';
 import TaskForgeSection from '@/components/tasks/TaskForgeSection.vue';
-import SimilarTasksList from '@/components/tasks/SimilarTasksList.vue';
+import TaskImplementationPullRequests from '@/components/tasks/TaskImplementationPullRequests.vue';
+import TaskSimilarRows from '@/components/tasks/TaskSimilarRows.vue';
+import TaskBlockingPanel from '@/components/tasks/TaskBlockingPanel.vue';
 import TaskSubtaskPanel from '@/components/tasks/TaskSubtaskPanel.vue';
 import { Button } from '@koyori-app/ui-vue';
 import type { ActivityFilter, ActivityLookups } from '@/lib/activity-timeline';
 import { useAssignableUsersQuery } from '@/lib/api-vue-query';
+import { useTaskCompletion } from '@/composables/useTaskCompletion';
 import { useTaskRowMutations } from '@/composables/useTaskRowMutations';
 import { useTaskActivities } from '@/composables/useTaskActivities';
 import { useReactions } from '@/composables/useReactions';
@@ -55,6 +60,7 @@ function closeDeleteDialog() {
 const {
   tenantId,
   projectId,
+  isTenantAdmin,
   displayTask,
   statuses,
   projectLabels,
@@ -65,6 +71,9 @@ const {
   statusError,
   priorityUpdating,
   priorityError,
+  projectTaskTypes,
+  taskTypeUpdating,
+  taskTypeError,
   labelsUpdating,
   labelsError,
   parentUpdating,
@@ -77,6 +86,7 @@ const {
   isError,
   onStatusChange,
   onPriorityChange,
+  onTaskTypeChange,
   onSaveTitle,
   onSaveDescription,
   onSaveProgressPct,
@@ -92,6 +102,8 @@ const {
   tenantDisplayId,
   projectKey,
   taskId,
+  // SSR（+data.ts）が表示用 ID から解いた UUID。一覧の解き直しを待たずにタスクを引く
+  resolvedIds: () => data?.resolved ?? null,
   onAfterDelete: (href) => {
     closeDeleteDialog();
     navigateAfterDelete(href);
@@ -112,6 +124,17 @@ const {
     }
   },
 });
+
+// 一覧の「ブロック関係を編集」（狭い画面・修飾クリック）は #blocking 付きで来る。読み込みを待って送る
+watch(
+  () => !!displayTask.value,
+  async (loaded) => {
+    if (!loaded || typeof window === 'undefined' || window.location.hash !== '#blocking') return;
+    await nextTick();
+    document.getElementById('blocking')?.scrollIntoView({ block: 'start' });
+  },
+  { immediate: true },
+);
 
 // コメントは client 取得（SSR 一回契約の対象外）。読み込み失敗はコメント節の中で
 // 倒し、タスク詳細本体には影響させない
@@ -160,6 +183,18 @@ const membersState = computed(() => ({
 }));
 const rowMutations = useTaskRowMutations({ tenantId, projectId });
 
+// サブタスクと似ているタスクの行のステータスは、一覧の行と同じ口で変える（飛行中と失敗は行に出る）
+function onRowStatusChange(task: TaskResponse, statusId: string) {
+  void rowMutations.setStatus(task, statusId);
+}
+/** 版の原文をそのまま保存する（空の版は clear_description になる） */
+function restoreDescription(body: string) {
+  onSaveDescription(body || null, { preserveWhitespace: true });
+}
+
+/** 添付ファイルの欄。説明の見出しの 📎 からファイルの選択を開く */
+const attachmentsRef = useTemplateRef<InstanceType<typeof TaskAttachments>>('attachments');
+
 function onToggleAssignee(userId: string, checked: boolean) {
   const task = displayTask.value;
   if (!task) return;
@@ -176,6 +211,35 @@ const assigneeError = computed(() => {
   const id = displayTask.value?.id;
   return id ? (rowMutations.errors.value[id] ?? null) : null;
 });
+
+// 完了条件（担当者ごとの完了）。切り替えと自分の分の完了・取り消し
+const completion = useTaskCompletion({ tenantId, projectId });
+const completionUpdating = computed(() => {
+  const id = displayTask.value?.id;
+  return !!id && !!completion.pending.value[id];
+});
+const completionError = computed(() => {
+  const id = displayTask.value?.id;
+  return id ? (completion.errors.value[id] ?? null) : null;
+});
+
+function onUpdateRequireAll(value: boolean) {
+  const task = displayTask.value;
+  if (!task) return;
+  void completion.setRequireAll(task, value);
+}
+
+function onCompleteMine() {
+  const task = displayTask.value;
+  if (!task || !currentUserId.value) return;
+  void completion.completeMine(task, currentUserId.value);
+}
+
+function onReopenMine() {
+  const task = displayTask.value;
+  if (!task || !currentUserId.value) return;
+  void completion.reopenMine(task, currentUserId.value);
+}
 
 const {
   activities,
@@ -226,18 +290,17 @@ const similarQuery = useSimilarTasks({
   title: () => displayTask.value?.title ?? '',
   excludeTaskId: () => displayTask.value?.id,
 });
-
-function openSimilarTask(seqId: number) {
-  void navigate(taskDetailHref(tenantDisplayId.value, projectKey.value, seqId));
-}
 </script>
 
 <template>
   <TaskDetailHub
+    :reserve-close="false"
     :reaction-controller="reactionController"
     :current-user-id="currentUserId"
     :task="displayTask"
     :profile-href="profileHref"
+    :tenant-id="tenantId"
+    :mention-tenant="tenantDisplayId"
     :description-html="data?.descriptionHtml ?? null"
     :description-source="data?.descriptionSource ?? null"
     :project-key="projectKey"
@@ -250,6 +313,9 @@ function openSimilarTask(seqId: number) {
     :status-error="statusError"
     :priority-updating="priorityUpdating"
     :priority-error="priorityError"
+    :project-task-types="projectTaskTypes"
+    :task-type-updating="taskTypeUpdating"
+    :task-type-error="taskTypeError"
     :labels-updating="labelsUpdating"
     :labels-error="labelsError"
     :field-updating="fieldUpdating"
@@ -260,6 +326,7 @@ function openSimilarTask(seqId: number) {
     :error="isError"
     @update:status-id="onStatusChange"
     @change:priority="onPriorityChange"
+    @change:task_type="onTaskTypeChange"
     @save:title="onSaveTitle"
     @save:description="onSaveDescription"
     @save:progress_pct="onSaveProgressPct"
@@ -272,11 +339,15 @@ function openSimilarTask(seqId: number) {
     :assignee-error="assigneeError"
     :members-state="membersState"
     @toggle:assignee="onToggleAssignee"
+    :completion-updating="completionUpdating"
+    :completion-error="completionError"
+    @update:require-all="onUpdateRequireAll"
+    @complete:mine="onCompleteMine"
+    @reopen:mine="onReopenMine"
     :delete-disabled="deletePending"
     @delete-request="openDeleteDialog"
   >
     <template v-if="displayTask" #main>
-      <TaskAttachments :tenant-id="tenantId" :project-id="projectId" :task-id="taskId" />
       <TaskSubtaskPanel
         :tenant-id="tenantId"
         :project-id="projectId"
@@ -290,15 +361,33 @@ function openSimilarTask(seqId: number) {
         :parent-saved="savedField === 'parent_task_id'"
         :statuses="statuses"
         :project-key="projectKey"
+        :tenant-display-id="tenantDisplayId"
+        :row-pending="rowMutations.pending.value"
+        :row-errors="rowMutations.errors.value"
         @open="openRelatedTask"
         @change-parent="onChangeParent"
+        @update:status="onRowStatusChange"
       />
-      <SimilarTasksList
-        class="border-t pt-5"
+      <TaskBlockingPanel
+        :tenant-id="tenantId"
+        :project-id="projectId"
+        :task-id="taskId"
+        :task-uuid="displayTask.id"
+        :task="displayTask"
+        :statuses="statuses"
+        :project-key="projectKey"
+        :tenant-display-id="tenantDisplayId"
+        @open="openRelatedTask"
+      />
+      <TaskSimilarRows
         :tasks="similarQuery.data.value?.tasks ?? []"
+        :statuses="statuses"
         :tenant-display-id="tenantDisplayId"
         :project-key="projectKey"
-        @select="openSimilarTask"
+        :row-pending="rowMutations.pending.value"
+        :row-errors="rowMutations.errors.value"
+        @open="openRelatedTask"
+        @update:status="onRowStatusChange"
       />
       <TaskForgeSection
         :tenant-id="tenantId"
@@ -306,6 +395,47 @@ function openSimilarTask(seqId: number) {
         :task-id="taskId"
         :tenant-display-id="tenantDisplayId"
         :project-key="projectKey"
+        :task-title="displayTask.title"
+      />
+    </template>
+    <!-- 題の上の行: このタスクを実装する PR（リポジトリ欄には出さない） -->
+    <template v-if="displayTask" #meta>
+      <TaskImplementationPullRequests
+        :tenant-id="tenantId"
+        :project-id="projectId"
+        :task-id="taskId"
+        :tenant-display-id="tenantDisplayId"
+        :project-key="projectKey"
+      />
+    </template>
+    <template v-if="displayTask" #description-actions>
+      <Button
+        type="button"
+        variant="ghost"
+        ariaLabel="ファイルを添付"
+        :disabled="attachmentsRef?.uploading"
+        @click="attachmentsRef?.openPicker()"
+      >
+        <template #icon><Paperclip class="size-4" aria-hidden="true" /></template>
+      </Button>
+      <TaskDescriptionHistoryButton
+        :tenant-id="tenantId"
+        :project-id="projectId"
+        :task-id="taskId"
+        :tenant-display-id="tenantDisplayId"
+        :task="displayTask"
+        @restore="restoreDescription"
+      />
+    </template>
+    <template v-if="displayTask" #attachments>
+      <TaskAttachments
+        ref="attachments"
+        :tenant-id="tenantId"
+        :project-id="projectId"
+        :task-id="taskId"
+        :current-user-id="currentUserId"
+        :is-tenant-admin="isTenantAdmin"
+        :members="members"
       />
     </template>
     <template #header-actions>
@@ -365,6 +495,7 @@ function openSimilarTask(seqId: number) {
         :list-error="commentsError"
         :on-retry="refetchComments"
         :current-user-id="currentUserId"
+        :is-tenant-admin="isTenantAdmin"
         :profile-href="profileHref"
         :mention-tenant="tenantDisplayId"
         :submit-pending="submitPending"

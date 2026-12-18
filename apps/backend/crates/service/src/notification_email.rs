@@ -303,6 +303,8 @@ mod tests {
             soft_deadline: None,
             hard_deadline: None,
             planned_start_on: None,
+            require_all_assignees_done: false,
+            task_type_id: None,
             estimated_minutes: None,
             is_archived: false,
             created_by: Uuid::new_v4(),
@@ -323,9 +325,12 @@ mod tests {
             tenant_id: Uuid::new_v4(),
             icon_emoji: None,
             icon_url: None,
+            icon_storage_key: None,
             key: "KOY".into(),
-            is_personal: false,
             personal_owner_id: None,
+            inherit_tenant_members: true,
+            default_status_id: None,
+            default_done_status_id: None,
         }
     }
 
@@ -335,14 +340,11 @@ mod tests {
             display_id: "acme".into(),
             name: "Acme".into(),
             description: String::new(),
-            icon_url: String::new(),
+            icon_url: None,
             icon_emoji: None,
-            owner_id: Uuid::new_v4(),
+            icon_storage_key: None,
             drive_quota_bytes: None,
             require_2fa: false,
-            owner_department: None,
-            owner_position: None,
-            owner_team: None,
         }
     }
 

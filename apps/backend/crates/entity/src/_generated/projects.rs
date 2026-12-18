@@ -14,11 +14,16 @@ pub struct Model {
     #[sea_orm(unique_key = "projects_key_tenant_unique")]
     pub tenant_id: Uuid,
     pub icon_emoji: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
     pub icon_url: Option<String>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub icon_storage_key: Option<String>,
     #[sea_orm(unique_key = "projects_key_tenant_unique")]
     pub key: String,
-    pub is_personal: bool,
     pub personal_owner_id: Option<Uuid>,
+    pub inherit_tenant_members: bool,
+    pub default_status_id: Option<Uuid>,
+    pub default_done_status_id: Option<Uuid>,
     #[sea_orm(has_many)]
     pub drive_files: HasMany<super::drive_files::Entity>,
     #[sea_orm(has_many)]
@@ -29,8 +34,10 @@ pub struct Model {
     pub forge_commits: HasMany<super::forge_commits::Entity>,
     #[sea_orm(has_many)]
     pub forge_pull_requests: HasMany<super::forge_pull_requests::Entity>,
+    #[sea_orm(has_many)]
+    pub forge_repositories: HasMany<super::forge_repositories::Entity>,
     #[sea_orm(has_one)]
-    pub github_integrations: HasOne<super::github_integrations::Entity>,
+    pub forge_integrations: HasOne<super::forge_integrations::Entity>,
     #[sea_orm(has_many)]
     pub labels: HasMany<super::labels::Entity>,
     #[sea_orm(has_many)]
@@ -43,6 +50,8 @@ pub struct Model {
     pub project_statuses: HasMany<super::project_statuses::Entity>,
     #[sea_orm(has_one)]
     pub project_task_counters: HasOne<super::project_task_counters::Entity>,
+    #[sea_orm(has_many)]
+    pub project_task_types: HasMany<super::project_task_types::Entity>,
     #[sea_orm(has_many)]
     pub project_task_views: HasMany<super::project_task_views::Entity>,
     #[sea_orm(has_one)]
@@ -57,6 +66,8 @@ pub struct Model {
         on_delete = "Cascade"
     )]
     pub tenants: HasOne<super::tenants::Entity>,
+    #[sea_orm(has_many, via = "personal_token_projects")]
+    pub personal_tokens: HasMany<super::personal_tokens::Entity>,
     #[sea_orm(has_many, via = "notification_settings")]
     pub users: HasMany<super::users::Entity>,
 }

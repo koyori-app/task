@@ -1,9 +1,13 @@
 //! タスクの共通ロジック。
 
+use chrono::NaiveDate;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ConnectionTrait, DbBackend, DbErr, EntityTrait,
-    FromQueryResult, QuerySelect, Statement, prelude::Uuid,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, FromQueryResult,
+    QueryOrder, QuerySelect, Statement, TransactionTrait,
+    prelude::{DateTimeWithTimeZone, Uuid},
 };
 
 use common::error::AppError;
@@ -11,10 +15,10 @@ use entity::{
     labels, milestones, project_statuses, project_task_counters, sprints, task_assignees,
     task_labels, tasks,
 };
-use payload::tasks::CreateTaskRequest;
+use payload::tasks::{BulkCreateTasksRequest, CreateTaskRequest};
 use sea_orm::{ActiveEnum, ColumnTrait, QueryFilter};
 
-use crate::access::require_project_access;
+use crate::access::{is_tenant_admin, require_project_access};
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use crate::notifications::{notify_assigned, notify_description_mentioned};
 use crate::task_activities::{extract_mentions, record_activity};
@@ -63,6 +67,32 @@ pub struct CreateTaskContext {
     pub actor_id: Uuid,
 }
 
+/// 作成時の締切（Soft / Hard）と開始予定日。リクエストに無い項目は親の値を初期値にする。
+/// 片方の締切だけを指定し、親から引き継ぐもう片方と Soft < Hard にならないときは、
+/// 引き継ぐ側を入れない（指定された値を優先し、引き継ぎで 400 を増やさない）。
+fn schedule_with_parent_defaults(
+    soft: Option<DateTimeWithTimeZone>,
+    hard: Option<DateTimeWithTimeZone>,
+    planned_start_on: Option<NaiveDate>,
+    parent: Option<&tasks::Model>,
+) -> (
+    Option<DateTimeWithTimeZone>,
+    Option<DateTimeWithTimeZone>,
+    Option<NaiveDate>,
+) {
+    let Some(parent) = parent else {
+        return (soft, hard, planned_start_on);
+    };
+    let planned_start_on = planned_start_on.or(parent.planned_start_on);
+    let (soft, hard) = match (soft, hard) {
+        (Some(s), Some(h)) => (Some(s), Some(h)),
+        (None, None) => (parent.soft_deadline, parent.hard_deadline),
+        (Some(s), None) => (Some(s), parent.hard_deadline.filter(|ph| s < *ph)),
+        (None, Some(h)) => (parent.soft_deadline.filter(|ps| *ps < h), Some(h)),
+    };
+    (soft, hard, planned_start_on)
+}
+
 /// 単体作成の本体。検証・採番・担当者・ラベル・カスタムフィールド・
 /// メンション通知・アクティビティ・Webhook まで行う。
 /// 呼び出し側がトランザクションを開き、commit する（採番の行ロックのため）。
@@ -84,20 +114,28 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         .ok_or(AppError::NotFound)?;
 
     // parent_task_id / milestone_id が同一プロジェクトに属することを検証
-    if let Some(pid) = payload.parent_task_id {
-        tasks::Entity::find_by_id(pid)
-            .filter(tasks::Column::ProjectId.eq(ctx.project_id))
-            .filter(tasks::Column::DeletedAt.is_null())
-            .one(txn)
-            .await?
-            .ok_or(AppError::NotFound)?;
-    }
+    let parent = match payload.parent_task_id {
+        Some(pid) => Some(
+            tasks::Entity::find_by_id(pid)
+                .filter(tasks::Column::ProjectId.eq(ctx.project_id))
+                .filter(tasks::Column::DeletedAt.is_null())
+                .one(txn)
+                .await?
+                .ok_or(AppError::NotFound)?,
+        ),
+        None => None,
+    };
     if let Some(mid) = payload.milestone_id {
         milestones::Entity::find_by_id(mid)
             .filter(milestones::Column::ProjectId.eq(ctx.project_id))
             .one(txn)
             .await?
             .ok_or(AppError::NotFound)?;
+    }
+    if let Some(tid) = payload.task_type_id {
+        // 確かめるだけで、ロックは取らない（`milestone_id` と同じ。service::task_types の方針）。確認のあとに
+        // 削除されたら FK が挿入を弾き、assignment_error が 404 にする
+        crate::task_types::find_in_project(txn, ctx.project_id, tid).await?;
     }
     // 採番(カウンター行ロック)を sprint の FOR UPDATE より前に取る。ロック順を「カウンター → sprint」に
     // 固定し、一括作成と単体作成の同時実行でのデッドロックを避ける(ロールバックで番号も戻る)。
@@ -114,6 +152,13 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         }
     }
 
+    let (soft_deadline, hard_deadline, planned_start_on) = schedule_with_parent_defaults(
+        payload.soft_deadline.map(Into::into),
+        payload.hard_deadline.map(Into::into),
+        payload.planned_start_on,
+        parent.as_ref(),
+    );
+
     let model = tasks::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(ctx.project_id),
@@ -125,20 +170,23 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         progress_pct: Set(payload.progress_pct.unwrap_or(0)),
         parent_task_id: Set(payload.parent_task_id),
         milestone_id: Set(payload.milestone_id),
+        task_type_id: Set(payload.task_type_id),
         sprint_id: Set(payload.sprint_id),
-        soft_deadline: Set(payload.soft_deadline.map(Into::into)),
-        hard_deadline: Set(payload.hard_deadline.map(Into::into)),
-        planned_start_on: Set(payload.planned_start_on),
+        soft_deadline: Set(soft_deadline),
+        hard_deadline: Set(hard_deadline),
+        planned_start_on: Set(planned_start_on),
+        require_all_assignees_done: Set(payload.require_all_assignees_done),
         estimated_minutes: Set(payload.estimated_minutes),
         is_archived: Set(false),
         created_by: Set(ctx.actor_id),
         created_at: Set(chrono::Utc::now().into()),
         updated_at: Set(chrono::Utc::now().into()),
-        completed_at: Set(status.is_done_state.then(|| chrono::Utc::now().into())),
+        completed_at: Set(status.is_done().then(|| chrono::Utc::now().into())),
         deleted_at: Set(None),
     }
     .insert(txn)
-    .await?;
+    .await
+    .map_err(crate::task_types::assignment_error)?;
 
     for a in &payload.assignees {
         require_project_access(txn, ctx.tenant_id, ctx.project_id, a.user_id).await?;
@@ -148,6 +196,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
             user_id: Set(a.user_id),
             role: Set(a.role.clone()),
             assigned_at: Set(chrono::Utc::now().into()),
+            completed_at: Set(None),
         }
         .insert(txn)
         .await?;
@@ -160,6 +209,10 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
             &a.role,
         )
         .await?;
+    }
+    // 作成直後の担当者はみな未完了なので、全員の完了が必要なら完了ステータスでは作れない
+    if status.is_done() {
+        crate::task_completion::ensure_can_enter_done(txn, &model).await?;
     }
     let unique_label_ids: Vec<Uuid> = {
         let mut v = payload.label_ids.clone();
@@ -186,7 +239,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         .await?;
     }
 
-    if status.is_done_state {
+    if status.is_done() {
         ensure_required_custom_fields(
             txn,
             ctx.project_id,
@@ -279,4 +332,370 @@ pub async fn find_similar(
     ))
     .all(db)
     .await
+}
+
+/// 表示用のテナント ID とプロジェクトキーから、両方の ID を引く。見つからなければ `NotFound`。
+pub async fn find_project_by_display_ids<C: ConnectionTrait>(
+    db: &C,
+    display_id: &str,
+    project_key: &str,
+) -> Result<(Uuid, Uuid), AppError> {
+    let tenant = entity::tenants::Entity::find()
+        .filter(entity::tenants::Column::DisplayId.eq(display_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let project = crate::access::listable_projects(tenant.id)
+        .filter(entity::projects::Column::Key.eq(project_key))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((tenant.id, project.id))
+}
+
+/// パスの `id`（UUID か `KEY-N`）からタスクを引く。見つからなければ `NotFound`。
+pub async fn resolve_task<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    id_str: &str,
+) -> Result<tasks::Model, AppError> {
+    if let Ok(uuid) = id_str.parse::<Uuid>() {
+        return tasks::Entity::find_by_id(uuid)
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .one(db)
+            .await?
+            .ok_or(AppError::NotFound);
+    }
+    let project = entity::projects::Entity::find_by_id(project_id)
+        .filter(entity::projects::Column::TenantId.eq(tenant_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let prefix = format!("{}-", project.key);
+    if let Some(n_str) = id_str.strip_prefix(&prefix)
+        && let Ok(seq) = n_str.parse::<i32>()
+    {
+        return tasks::Entity::find()
+            .filter(tasks::Column::ProjectId.eq(project_id))
+            .filter(tasks::Column::SeqId.eq(seq))
+            .filter(tasks::Column::DeletedAt.is_null())
+            .one(db)
+            .await?
+            .ok_or(AppError::NotFound);
+    }
+    Err(AppError::NotFound)
+}
+
+/// タスクを 1 件、1 トランザクションで作る。
+pub async fn create_task(
+    db: &DatabaseConnection,
+    ctx: &CreateTaskContext,
+    payload: CreateTaskRequest,
+) -> Result<tasks::Model, AppError> {
+    let txn = db.begin().await?;
+    let model = create_task_in_txn(&txn, ctx, payload).await?;
+    txn.commit().await?;
+    Ok(model)
+}
+
+/// 複数のタスクを 1 トランザクションで作る（入力と同じ順）。1 件でも失敗したら全件を戻し、
+/// `tasks[i]: 理由` の 400 にする。
+pub async fn bulk_create_tasks(
+    db: &DatabaseConnection,
+    ctx: &CreateTaskContext,
+    payload: BulkCreateTasksRequest,
+) -> Result<Vec<tasks::Model>, AppError> {
+    let project_id = ctx.project_id;
+    let txn = db.begin().await?;
+    // ロック順は単体作成と同じ「カウンター → sprint」。sprint は UUID 昇順でまとめて取り、
+    // スプリント完了処理（UUID 昇順）と逆順にならないようにする。
+    lock_task_counter(&txn, project_id).await?;
+    let mut sprint_ids: Vec<Uuid> = payload.tasks.iter().filter_map(|t| t.sprint_id).collect();
+    sprint_ids.sort();
+    sprint_ids.dedup();
+    if !sprint_ids.is_empty() {
+        entity::sprints::Entity::find()
+            .filter(entity::sprints::Column::ProjectId.eq(project_id))
+            .filter(entity::sprints::Column::Id.is_in(sprint_ids))
+            .order_by_asc(entity::sprints::Column::Id)
+            .lock(LockType::Update)
+            .all(&txn)
+            .await?;
+    }
+    let mut models = Vec::with_capacity(payload.tasks.len());
+    for (i, item) in payload.tasks.into_iter().enumerate() {
+        let model = create_task_in_txn(&txn, ctx, item)
+            .await
+            .map_err(|e| match e {
+                AppError::Internal(_) => e,
+                other => {
+                    AppError::BadRequestDetail(format!("tasks[{i}]: {}", bulk_error_reason(&other)))
+                }
+            })?;
+        models.push(model);
+    }
+    txn.commit().await?;
+    Ok(models)
+}
+
+/// 一括処理の 1 件ぶんの失敗を、応答に載せる理由の文字列にする。
+pub fn bulk_error_reason(err: &AppError) -> String {
+    match err {
+        AppError::NotFound => "not-found".into(),
+        AppError::Forbidden => "forbidden".into(),
+        AppError::Conflict => "conflict".into(),
+        AppError::BadRequest => "bad-request".into(),
+        AppError::BadRequestDetail(d) => d.clone(),
+        AppError::ConflictDetail(d) => d.clone(),
+        _ => "error".into(),
+    }
+}
+
+/// タスクをソフト削除する。作成者かテナントのオーナー・`Admin` だけが消せる。
+pub async fn delete_task<C: ConnectionTrait>(
+    db: &C,
+    tenant_id: Uuid,
+    task: tasks::Model,
+    actor_id: Uuid,
+) -> Result<(), AppError> {
+    if task.created_by != actor_id && !is_tenant_admin(db, tenant_id, actor_id).await? {
+        return Err(AppError::Forbidden);
+    }
+    let mut active: tasks::ActiveModel = task.into();
+    active.deleted_at = Set(Some(chrono::Utc::now().into()));
+    active.update(db).await?;
+    Ok(())
+}
+
+/// タスクのアーカイブの状態を切り替え、活動（`archived` / `unarchived`）を残す。
+pub async fn set_archived(
+    db: &DatabaseConnection,
+    task: tasks::Model,
+    actor_id: Uuid,
+    archived: bool,
+) -> Result<tasks::Model, AppError> {
+    let task_id = task.id;
+    let txn = db.begin().await?;
+    let mut active: tasks::ActiveModel = task.into();
+    active.is_archived = Set(archived);
+    active.updated_at = Set(chrono::Utc::now().into());
+    let updated = active.update(&txn).await?;
+    record_activity(
+        &txn,
+        task_id,
+        Some(actor_id),
+        if archived { "archived" } else { "unarchived" },
+        serde_json::json!({}),
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dt(s: &str) -> DateTimeWithTimeZone {
+        s.parse().unwrap()
+    }
+
+    fn d(s: &str) -> NaiveDate {
+        s.parse().unwrap()
+    }
+
+    fn parent(soft: Option<&str>, hard: Option<&str>, start: Option<&str>) -> tasks::Model {
+        tasks::Model {
+            id: Uuid::nil(),
+            project_id: Uuid::nil(),
+            seq_id: 1,
+            title: "parent".into(),
+            description: None,
+            status_id: Uuid::nil(),
+            priority: tasks::TaskPriority::Medium,
+            progress_pct: 0,
+            parent_task_id: None,
+            milestone_id: None,
+            sprint_id: None,
+            soft_deadline: soft.map(dt),
+            hard_deadline: hard.map(dt),
+            planned_start_on: start.map(d),
+            require_all_assignees_done: false,
+            task_type_id: None,
+            estimated_minutes: None,
+            is_archived: false,
+            created_by: Uuid::nil(),
+            created_at: dt("2026-11-01T00:00:00Z"),
+            updated_at: dt("2026-11-01T00:00:00Z"),
+            completed_at: None,
+            deleted_at: None,
+            search_vector: None,
+        }
+    }
+
+    fn p() -> tasks::Model {
+        parent(
+            Some("2026-12-10T00:00:00Z"),
+            Some("2026-12-20T00:00:00Z"),
+            Some("2026-12-01"),
+        )
+    }
+
+    #[test]
+    fn no_parent_returns_arguments_unchanged() {
+        let got = schedule_with_parent_defaults(
+            Some(dt("2026-12-01T00:00:00Z")),
+            None,
+            Some(d("2026-12-02")),
+            None,
+        );
+        assert_eq!(
+            got,
+            (
+                Some(dt("2026-12-01T00:00:00Z")),
+                None,
+                Some(d("2026-12-02"))
+            )
+        );
+        assert_eq!(
+            schedule_with_parent_defaults(None, None, None, None),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn both_unset_copies_parent() {
+        let got = schedule_with_parent_defaults(None, None, None, Some(&p()));
+        assert_eq!(
+            got,
+            (
+                Some(dt("2026-12-10T00:00:00Z")),
+                Some(dt("2026-12-20T00:00:00Z")),
+                Some(d("2026-12-01"))
+            )
+        );
+    }
+
+    #[test]
+    fn both_given_wins_over_parent() {
+        let got = schedule_with_parent_defaults(
+            Some(dt("2026-12-12T00:00:00Z")),
+            Some(dt("2026-12-18T00:00:00Z")),
+            Some(d("2026-12-03")),
+            Some(&p()),
+        );
+        assert_eq!(
+            got,
+            (
+                Some(dt("2026-12-12T00:00:00Z")),
+                Some(dt("2026-12-18T00:00:00Z")),
+                Some(d("2026-12-03"))
+            )
+        );
+    }
+
+    #[test]
+    fn soft_only_takes_parent_hard_when_consistent() {
+        let (s, h, _) =
+            schedule_with_parent_defaults(Some(dt("2026-12-15T00:00:00Z")), None, None, Some(&p()));
+        assert_eq!(s, Some(dt("2026-12-15T00:00:00Z")));
+        assert_eq!(h, Some(dt("2026-12-20T00:00:00Z")));
+    }
+
+    #[test]
+    fn soft_only_skips_parent_hard_when_not_after_soft() {
+        // 親の Hard と同時刻でも Soft < Hard にならないので入れない
+        for soft in ["2026-12-20T00:00:00Z", "2026-12-25T00:00:00Z"] {
+            let (s, h, start) =
+                schedule_with_parent_defaults(Some(dt(soft)), None, None, Some(&p()));
+            assert_eq!(s, Some(dt(soft)));
+            assert_eq!(h, None);
+            assert_eq!(start, Some(d("2026-12-01")));
+        }
+    }
+
+    #[test]
+    fn hard_only_takes_parent_soft_when_consistent() {
+        let (s, h, _) =
+            schedule_with_parent_defaults(None, Some(dt("2026-12-15T00:00:00Z")), None, Some(&p()));
+        assert_eq!(s, Some(dt("2026-12-10T00:00:00Z")));
+        assert_eq!(h, Some(dt("2026-12-15T00:00:00Z")));
+    }
+
+    #[test]
+    fn hard_only_skips_parent_soft_when_not_before_hard() {
+        for hard in ["2026-12-10T00:00:00Z", "2026-12-05T00:00:00Z"] {
+            let (s, h, _) = schedule_with_parent_defaults(None, Some(dt(hard)), None, Some(&p()));
+            assert_eq!(s, None);
+            assert_eq!(h, Some(dt(hard)));
+        }
+    }
+
+    #[test]
+    fn parent_with_hard_only_and_child_soft_only() {
+        let hard_only = parent(None, Some("2026-12-20T00:00:00Z"), None);
+        // 矛盾しなければ親の Hard を引き継ぐ
+        let (s, h, start) = schedule_with_parent_defaults(
+            Some(dt("2026-12-15T00:00:00Z")),
+            None,
+            None,
+            Some(&hard_only),
+        );
+        assert_eq!(s, Some(dt("2026-12-15T00:00:00Z")));
+        assert_eq!(h, Some(dt("2026-12-20T00:00:00Z")));
+        assert_eq!(start, None);
+        // Soft が親の Hard 以降なら入れない
+        let (s, h, _) = schedule_with_parent_defaults(
+            Some(dt("2026-12-25T00:00:00Z")),
+            None,
+            None,
+            Some(&hard_only),
+        );
+        assert_eq!(s, Some(dt("2026-12-25T00:00:00Z")));
+        assert_eq!(h, None);
+    }
+
+    #[test]
+    fn parent_with_soft_only_and_child_unspecified() {
+        let soft_only = parent(Some("2026-12-10T00:00:00Z"), None, Some("2026-12-01"));
+        let got = schedule_with_parent_defaults(None, None, None, Some(&soft_only));
+        assert_eq!(
+            got,
+            (
+                Some(dt("2026-12-10T00:00:00Z")),
+                None,
+                Some(d("2026-12-01"))
+            )
+        );
+    }
+
+    #[test]
+    fn parent_with_soft_only_and_child_hard_only() {
+        let soft_only = parent(Some("2026-12-10T00:00:00Z"), None, None);
+        let (s, h, _) = schedule_with_parent_defaults(
+            None,
+            Some(dt("2026-12-15T00:00:00Z")),
+            None,
+            Some(&soft_only),
+        );
+        assert_eq!(s, Some(dt("2026-12-10T00:00:00Z")));
+        assert_eq!(h, Some(dt("2026-12-15T00:00:00Z")));
+        // Hard が親の Soft 以前なら Soft は入れない
+        let (s, h, _) = schedule_with_parent_defaults(
+            None,
+            Some(dt("2026-12-05T00:00:00Z")),
+            None,
+            Some(&soft_only),
+        );
+        assert_eq!(s, None);
+        assert_eq!(h, Some(dt("2026-12-05T00:00:00Z")));
+    }
+
+    #[test]
+    fn parent_without_schedule_leaves_child_empty() {
+        let got = schedule_with_parent_defaults(None, None, None, Some(&parent(None, None, None)));
+        assert_eq!(got, (None, None, None));
+    }
 }

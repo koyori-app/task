@@ -8,6 +8,7 @@ defineProps<{
     url: string;
     icon?: LucideIcon;
     isActive?: boolean;
+    badge?: string;
   }[];
 }>();
 </script>
@@ -26,6 +27,7 @@ defineProps<{
       :label="item.title"
       :href="item.url"
       :current="item.isActive"
+      :badge="item.badge"
     >
       <template v-if="item.icon" #icon><component :is="item.icon" class="size-4" /></template>
     </SidebarLink>

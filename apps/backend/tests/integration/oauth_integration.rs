@@ -215,6 +215,82 @@ async fn oauth_disconnect_removes_connection() {
     app.cleanup_user(user.id).await;
 }
 
+/// TOTP の有効な利用者が連携を足しても、完全認証のセッションは半認証に落ちない。
+#[tokio::test]
+async fn linking_keeps_a_totp_user_fully_authenticated() {
+    let mut app = TestApp::new().await;
+    let unique = uuid::Uuid::new_v4();
+    let user = app.insert_oauth_user(None).await;
+    let enabled = app.enable_2fa(&user).await;
+    app.login_half_authed(&user).await;
+    let verify = app
+        .post_json_with_session(
+            "/v1/auth/2fa/verify",
+            serde_json::json!({ "recovery_code": enabled.recovery_codes[0] }),
+        )
+        .await;
+    assert_eq!(verify.status(), StatusCode::NO_CONTENT);
+
+    app.set_mock_user(MockGitLabUser {
+        id: 200_101,
+        username: format!("linked_totp_{unique}"),
+        email: Some(format!("linked-totp-{unique}@example.com")),
+    });
+    let callback = app.follow_oauth_start(app.oauth_start(true).await).await;
+    assert!(is_redirect(callback.status()), "oauth callback redirect");
+    let location = callback
+        .headers()
+        .get("location")
+        .expect("redirect location")
+        .to_str()
+        .expect("location str");
+    assert!(
+        location.contains("/settings") && !location.contains("/auth/2fa"),
+        "連携の後は redirect_after へ戻る: {location}"
+    );
+    assert_eq!(app.get_me().await.status(), StatusCode::OK);
+    assert_eq!(app.count_connections_for_user(user.id).await, 1);
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 連携を始めた後に同じ cookie で入り直して半認証になったら、コールバックは連携を足さない。
+#[tokio::test]
+async fn link_callback_rejects_a_half_authed_session() {
+    let mut app = TestApp::new().await;
+    let unique = uuid::Uuid::new_v4();
+    let user = app.insert_oauth_user(None).await;
+    let enabled = app.enable_2fa(&user).await;
+    app.login_half_authed(&user).await;
+    let verify = app
+        .post_json_with_session(
+            "/v1/auth/2fa/verify",
+            serde_json::json!({ "recovery_code": enabled.recovery_codes[0] }),
+        )
+        .await;
+    assert_eq!(verify.status(), StatusCode::NO_CONTENT);
+
+    app.set_mock_user(MockGitLabUser {
+        id: 200_102,
+        username: format!("linked_half_{unique}"),
+        email: Some(format!("linked-half-{unique}@example.com")),
+    });
+    let start = app.oauth_start(true).await;
+    app.login_half_authed(&user).await;
+    let callback = app.follow_oauth_start(start).await;
+    assert_eq!(callback.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        callback
+            .text()
+            .await
+            .unwrap_or_default()
+            .contains("invalid-oauth-state")
+    );
+    assert_eq!(app.count_connections_for_user(user.id).await, 0);
+
+    app.cleanup_user(user.id).await;
+}
+
 #[tokio::test]
 async fn oauth_disconnect_not_found_for_unlinked_user() {
     let mut app = TestApp::new().await;
@@ -418,10 +494,9 @@ async fn github_app_link_requires_a_signed_in_user() {
     app.cleanup_user(user.id).await;
 }
 
-/// PR 承認用の連携はログイン手段に数えない。それだけ残るとログインできなくなるので、
-/// 最後のログイン用の連携は解除できない（対照: 承認用の連携そのものは解除できる）。
-#[tokio::test]
-async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
+/// 連携専用の連携はログイン手段に数えない。それだけ残るとログインできなくなるので、
+/// 最後のログイン用の連携は解除できない（対照: 連携専用の連携そのものは解除できる）。
+async fn a_link_only_connection_is_not_counted_as_a_sign_in_method(provider: &str) {
     let app = TestApp::new().await;
     let unique = uuid::Uuid::new_v4();
     app.set_mock_user(MockGitLabUser {
@@ -438,15 +513,15 @@ async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
     oauth_connections::ActiveModel {
         id: Set(uuid::Uuid::new_v4()),
         user_id: Set(user_id),
-        provider: Set("github_app".into()),
-        provider_user_id: Set("9002".into()),
+        provider: Set(provider.into()),
+        provider_user_id: Set(unique.to_string()),
         created_at: Set(chrono::Utc::now().into()),
         updated_at: Set(chrono::Utc::now().into()),
         ..Default::default()
     }
     .insert(&app.state.db)
     .await
-    .expect("insert github_app connection");
+    .expect("insert link-only connection");
 
     // 連携一覧は連携ごとにログイン手段かを返す（GitHub App の設定の有無に左右されない）
     let listed: serde_json::Value = app
@@ -465,7 +540,7 @@ async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
             .as_bool()
     };
     assert_eq!(sign_in_of("gitlab_selfhosted"), Some(true));
-    assert_eq!(sign_in_of("github_app"), Some(false));
+    assert_eq!(sign_in_of(provider), Some(false));
 
     let blocked = app
         .delete_with_session(&format!(
@@ -478,12 +553,22 @@ async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
     assert!(body.contains("oauth-last-auth-method"), "{body}");
 
     let unlinked = app
-        .delete_with_session("/v1/auth/oauth/connections/github_app")
+        .delete_with_session(&format!("/v1/auth/oauth/connections/{provider}"))
         .await;
     assert_eq!(unlinked.status(), StatusCode::NO_CONTENT);
     assert_eq!(app.count_connections_for_user(user_id).await, 1);
 
     app.cleanup_user(user_id).await;
+}
+
+#[tokio::test]
+async fn a_github_app_link_is_not_counted_as_a_sign_in_method() {
+    a_link_only_connection_is_not_counted_as_a_sign_in_method("github_app").await;
+}
+
+#[tokio::test]
+async fn a_discord_link_is_not_counted_as_a_sign_in_method() {
+    a_link_only_connection_is_not_counted_as_a_sign_in_method("discord").await;
 }
 
 #[tokio::test]
@@ -563,7 +648,7 @@ async fn oauth_provider_error_uses_error_redirect_after() {
 #[tokio::test]
 async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
     for (provider_user_id, project_only) in [(100_007, false), (100_008, true)] {
-        let app = TestApp::new().await;
+        let mut app = TestApp::new().await;
         let unique = uuid::Uuid::new_v4();
         app.set_mock_user(MockGitLabUser {
             id: provider_user_id,
@@ -584,18 +669,16 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
             display_id: Set(format!("t2fa-{}", &tenant_id.to_string()[..8])),
             name: Set("Require 2FA Tenant".into()),
             description: Set(String::new()),
-            icon_url: Set(String::new()),
+            icon_url: Set(None),
             icon_emoji: Set(None),
-            owner_id: Set(owner.id),
+            icon_storage_key: Set(None),
             drive_quota_bytes: Set(None),
             require_2fa: Set(true),
-            owner_department: Set(None),
-            owner_position: Set(None),
-            owner_team: Set(None),
         }
         .insert(&app.state.db)
         .await
         .expect("insert tenant");
+        crate::common::insert_owner_member(&app.state.db, tenant_id, owner.id).await;
 
         if project_only {
             // require_2fa テナントの project にだけ明示指定された客分にする
@@ -609,12 +692,15 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
                 tenant_id: Set(tenant_id),
                 icon_emoji: Set(None),
                 icon_url: Set(None),
+                icon_storage_key: Set(None),
                 key: Set(format!(
                     "G{}",
                     &project_id.simple().to_string()[..8].to_uppercase()
                 )),
-                is_personal: Set(false),
                 personal_owner_id: Set(None),
+                inherit_tenant_members: Set(true),
+                default_status_id: Set(None),
+                default_done_status_id: Set(None),
             }
             .insert(&app.state.db)
             .await
@@ -644,7 +730,9 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
             .expect("insert tenant member");
         }
 
-        // 2 回目のコールバックは 2FA 設定へ飛ばされ、本認証セッションにならない
+        // 2 回目のコールバックは 2FA 設定へ飛ばされ、本認証セッションにならない。
+        // ログイン中に始めると連携の追加になるので、セッションを捨ててログインし直す
+        app.reset_session_client();
         let callback = app.follow_oauth_start(app.oauth_start(false).await).await;
         assert!(is_redirect(callback.status()), "oauth callback redirect");
         let location = callback
@@ -734,4 +822,112 @@ async fn connections_backfill_provider_login_from_stored_token() {
     assert_eq!(provider_login_of(&app, user_id).await, None);
 
     app.cleanup_user(user_id).await;
+}
+
+/// 接続の行を新しい利用者に直に入れる。
+async fn insert_connection(
+    app: &TestApp,
+    provider: &str,
+    instance_url: Option<&str>,
+    login: Option<&str>,
+) -> Result<oauth_connections::Model, sea_orm::DbErr> {
+    let now = chrono::Utc::now();
+    oauth_connections::ActiveModel {
+        id: Set(uuid::Uuid::new_v4()),
+        user_id: Set(app.insert_user_default().await.id),
+        provider: Set(provider.into()),
+        provider_user_id: Set(uuid::Uuid::new_v4().to_string()),
+        instance_url: Set(instance_url.map(str::to_string)),
+        provider_login: Set(login.map(str::to_string)),
+        created_at: Set(now.into()),
+        updated_at: Set(now.into()),
+        ..Default::default()
+    }
+    .insert(&app.state.db)
+    .await
+}
+
+/// 同じプロバイダー・インスタンスの同じログイン名は、DB が 1 件に保つ
+/// （`idx_oauth_connections_provider_login`）。
+#[tokio::test]
+async fn provider_login_is_unique_per_instance() {
+    let app = TestApp::new().await;
+    let unique = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let login = Some(format!("uniq-{unique}"));
+    let login = login.as_deref();
+    let a = Some(format!("https://a-{unique}.example"));
+    let b = Some(format!("https://b-{unique}.example"));
+    let refused = |result: Result<oauth_connections::Model, sea_orm::DbErr>| {
+        let err = result.expect_err("duplicated login");
+        assert!(service::db::is_postgres_unique_violation(&err), "{err}");
+    };
+
+    // instance_url が NULL どうしも重複として拒む
+    insert_connection(&app, "github", None, login)
+        .await
+        .expect("first holder");
+    refused(insert_connection(&app, "github", None, login).await);
+    insert_connection(&app, "forgejo", a.as_deref(), login)
+        .await
+        .expect("other provider");
+    refused(insert_connection(&app, "forgejo", a.as_deref(), login).await);
+
+    // 対照: 別のインスタンスの同名と、名前の無い接続は入る
+    insert_connection(&app, "forgejo", b.as_deref(), login)
+        .await
+        .expect("other instance");
+    for _ in 0..2 {
+        insert_connection(&app, "github", None, None)
+            .await
+            .expect("no login");
+    }
+}
+
+/// 同じ名前を同時に補完しても、どの要求も失敗せず、名前を持つ接続はちょうど 1 件になる。
+#[tokio::test]
+async fn concurrent_backfill_leaves_one_holder() {
+    let mut app = TestApp::new().await;
+    let unique = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let login = format!("race_{unique}");
+
+    // モックは全員に同じ username を返す。8 人をログインさせてセッションを控える
+    let mut users = Vec::new();
+    let mut sessions = Vec::new();
+    for n in 0..8 {
+        app.set_mock_user(MockGitLabUser {
+            id: (uuid::Uuid::new_v4().as_u128() % 1_000_000_000 + 4_000_000_000) as i64,
+            username: login.clone(),
+            email: Some(format!("race-{unique}-{n}@example.com")),
+        });
+        users.push(login_via_oauth(&mut app).await);
+        sessions.push(app.session_client());
+    }
+    oauth_connections::Entity::update_many()
+        .col_expr(
+            oauth_connections::Column::ProviderLogin,
+            sea_orm::sea_query::Expr::value(Option::<String>::None),
+        )
+        .filter(oauth_connections::Column::UserId.is_in(users.clone()))
+        .exec(&app.state.db)
+        .await
+        .expect("clear provider login");
+
+    let url = format!("{}/v1/auth/oauth/connections", app.base_url());
+    let responses =
+        futures::future::join_all(sessions.iter().map(|client| client.get(&url).send())).await;
+    for response in responses {
+        assert_eq!(response.expect("connections").status(), StatusCode::OK);
+    }
+
+    let holders = oauth_connections::Entity::find()
+        .filter(oauth_connections::Column::ProviderLogin.eq(login))
+        .all(&app.state.db)
+        .await
+        .expect("holders");
+    assert_eq!(holders.len(), 1);
+    assert!(users.contains(&holders[0].user_id));
+
+    for user_id in users {
+        app.cleanup_user(user_id).await;
+    }
 }

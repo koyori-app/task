@@ -8,16 +8,7 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
-    #[sea_orm(unique_key = "uq_forge_commits_repo_sha")]
     pub project_id: Uuid,
-    #[sea_orm(unique_key = "uq_forge_commits_repo_sha")]
-    pub host: String,
-    #[sea_orm(unique_key = "uq_forge_commits_repo_sha")]
-    pub host_url: String,
-    #[sea_orm(unique_key = "uq_forge_commits_repo_sha")]
-    pub repo_owner: String,
-    #[sea_orm(unique_key = "uq_forge_commits_repo_sha")]
-    pub repo_name: String,
     #[sea_orm(unique_key = "uq_forge_commits_repo_sha")]
     pub sha: String,
     #[sea_orm(column_type = "Text")]
@@ -27,6 +18,16 @@ pub struct Model {
     pub committed_at: DateTimeWithTimeZone,
     pub html_url: String,
     pub created_at: DateTimeWithTimeZone,
+    #[sea_orm(unique_key = "uq_forge_commits_repo_sha")]
+    pub repository_id: Uuid,
+    #[sea_orm(
+        belongs_to,
+        from = "repository_id",
+        to = "id",
+        on_update = "NoAction",
+        on_delete = "Cascade"
+    )]
+    pub forge_repositories: HasOne<super::forge_repositories::Entity>,
     #[sea_orm(
         belongs_to,
         from = "project_id",

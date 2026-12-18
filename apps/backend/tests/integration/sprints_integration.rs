@@ -254,3 +254,115 @@ async fn sprints_integration_suite() {
             .any(|s| s["id"].as_str() == Some(sprint_a.to_string().as_str()))
     );
 }
+
+/// 開始はプロジェクト行のロックで直列になる。有効スプリントの一意性は DB の制約ではなく
+/// このロックが守るので、待ちを pg_blocking_pids で観測して確かめる。
+#[tokio::test]
+async fn start_sprint_waits_on_project_row() {
+    use sea_orm::{DatabaseBackend, TransactionTrait};
+    use std::time::Duration;
+
+    let mut app = TestApp::new().await;
+    let (_user, tp) = setup_project(&mut app).await;
+    let sprint_c = create_sprint(&app, &tp, "Sprint C").await;
+    let sprint_d = create_sprint(&app, &tp, "Sprint D").await;
+
+    let db = &app.state.db;
+    let holder = db.begin().await.expect("begin holder");
+    let holder_pid: i32 = holder
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("holder pid")
+        .expect("holder pid row")
+        .try_get("", "pid")
+        .expect("pid");
+    holder
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM projects WHERE id = $1 FOR UPDATE",
+            [tp.project_id.into()],
+        ))
+        .await
+        .expect("lock project row");
+
+    let base = app.base_url();
+    let client = app.client().clone();
+    let body = serde_json::json!({});
+    let path_c = format!("{base}{}/{}/start", sprints_base(&tp), sprint_c);
+    let path_d = format!("{base}{}/{}/start", sprints_base(&tp), sprint_d);
+    // 2 つ目の開始は、1 つ目が取った行の待ち（タプルロック）に並ぶので、holder を直接の
+    // 相手としないことがある。そのため「projects を読んで待っている接続」を数える
+    let observe = async move {
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let row = db
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "SELECT count(*) AS n FROM pg_stat_activity \
+                         WHERE datname = current_database() AND pid <> $1 \
+                         AND cardinality(pg_blocking_pids(pid)) > 0 \
+                         AND query LIKE '%projects%'",
+                        [holder_pid.into()],
+                    ))
+                    .await
+                    .expect("count waiters")
+                    .expect("count row");
+                if row.try_get::<i64>("", "n").expect("n") >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        holder.rollback().await.expect("release project row");
+        waited
+    };
+    let (r1, r2, waited) = tokio::join!(
+        client.post(&path_c).json(&body).send(),
+        client.post(&path_d).json(&body).send(),
+        observe,
+    );
+    waited.expect("both starts must wait on the project row");
+    let s1 = r1.expect("start sprint c").status();
+    let s2 = r2.expect("start sprint d").status();
+    let mut statuses = [s1, s2];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+
+    let active: i64 = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM sprints WHERE project_id = $1 AND status = 'active'",
+            [tp.project_id.into()],
+        ))
+        .await
+        .expect("count active")
+        .expect("count row")
+        .try_get("", "n")
+        .expect("n");
+    assert_eq!(active, 1, "exactly one sprint may be active");
+
+    // 対照: 勝った方を完了すれば、負けた方は開始できる（ロックは残らない）
+    let (winner, loser) = if s1 == StatusCode::OK {
+        (sprint_c, sprint_d)
+    } else {
+        (sprint_d, sprint_c)
+    };
+    let complete = app
+        .post_json_with_session(
+            &format!("{}/{}/complete", sprints_base(&tp), winner),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(complete.status(), StatusCode::OK);
+    let restart = app
+        .post_json_with_session(
+            &format!("{}/{}/start", sprints_base(&tp), loser),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(restart.status(), StatusCode::OK);
+}

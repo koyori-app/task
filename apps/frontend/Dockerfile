@@ -7,6 +7,9 @@
 # backend 側の Dockerfile と target 名を揃えるためにステージ名だけ分けてある。
 #
 # Node のバージョンは .github/workflows/frontend-build.yml の node-version と合わせること。
+# この tag は major だけを書くので、.node-version の群れ（node-runtime）には入れていない。
+# Renovate はこの tag と frontend-build.yml の node-version を別々の PR で上げるので、
+# major の更新では、どちらの PR も単独では version-sync が落ちる。手で揃えること。
 
 ########## builder ##########
 FROM node:24-bookworm-slim AS builder
@@ -14,12 +17,20 @@ FROM node:24-bookworm-slim AS builder
 RUN corepack enable
 WORKDIR /repo
 
-# ワークスペース一式をコピー（node_modules 等は .dockerignore で除外済み）
-COPY . .
+# 依存の解決に要る物（ワークスペースの定義・lockfile・各パッケージの package.json）だけを先にコピーし、
+# install の層をソースの変更から切り離す。ソースだけを変えたビルドでは install の層がキャッシュに当たる。
+# packages/* の package.json は --parents で置き場ごと写すので、ワークスペースのパッケージを足しても
+# ここを書き換えなくてよい
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY --parents apps/frontend/package.json packages/*/package.json ./
 
 # pnpm の store をキャッシュマウントに載せ、再ビルド時のパッケージ再取得を避ける
 RUN --mount=type=cache,target=/pnpm-store \
     pnpm install --frozen-lockfile --store-dir /pnpm-store --filter frontend-vike...
+
+# ワークスペース一式をコピー（node_modules 等は .dockerignore で除外済みなので、上で入れた
+# node_modules は上書きされない）
+COPY . .
 
 WORKDIR /repo/apps/frontend
 # openapi.json（コミット済み）→ 型生成 → ビルド

@@ -31,23 +31,27 @@ pub struct PullRequestCommitsPage {
 /// `project_id` / `repo` / `number` は PR 行の自然キー。行が無ければ（プロジェクトごと消えた等）何もしない。
 /// 途中のページで失敗したら、読めた分だけ反映して `commits_complete = false` を確定させてから
 /// その失敗を返す（ジョブは再試行され、読み切れた時点で削除まで進む）。
+///
+/// `generation` は接続の世代（`integration::hold_generation`）。連携行がもう無ければ何も書かない。
 pub async fn sync_pull_request_commits<F, Fut>(
     db: &DatabaseConnection,
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
+    generation: Option<Uuid>,
     mut fetch_page: F,
 ) -> Result<(), anyhow::Error>
 where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<PullRequestCommitsPage, anyhow::Error>>,
 {
+    // 読むだけなので、リポジトリの行は作らない
+    let Some(repository_id) = super::repository::find(db, project_id, repo).await? else {
+        return Ok(());
+    };
     let Some(pull_request) = forge_pull_requests::Entity::find()
         .filter(forge_pull_requests::Column::ProjectId.eq(project_id))
-        .filter(forge_pull_requests::Column::Host.eq(&repo.host))
-        .filter(forge_pull_requests::Column::HostUrl.eq(&repo.host_url))
-        .filter(forge_pull_requests::Column::RepoOwner.eq(&repo.repo_owner))
-        .filter(forge_pull_requests::Column::RepoName.eq(&repo.repo_name))
+        .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
         .filter(forge_pull_requests::Column::Number.eq(number))
         .one(db)
         .await?
@@ -56,6 +60,9 @@ where
     };
 
     let txn = db.begin().await?;
+    if !super::integration::hold_generation(&txn, generation).await? {
+        return Ok(());
+    }
     // 取得の前にロックする。反映時だけ取ると、古い一覧を先に取ったジョブが新しい一覧の反映後に上書きできる
     txn.execute_raw(Statement::from_sql_and_values(
         txn.get_database_backend(),

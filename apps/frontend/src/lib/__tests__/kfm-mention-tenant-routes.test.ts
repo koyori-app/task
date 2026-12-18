@@ -46,15 +46,13 @@ const passesMentionTenant = (args: string) => /\bmentionTenant\b/.test(args);
 describe('メンションの札を描く経路', () => {
   it('描き手を呼ぶ所を全て拾えている（探し方が空振りしていない）', () => {
     const files = renderCalls().map(({ file }) => file);
-    // 全画面の説明文（SSR）、分割ビューの説明文（server の口）、コメント、レビューの指摘、
-    // ドキュメント（SSR）。ドキュメントとレビューの指摘は札の表を渡さず、札を描かない
+    // 全画面の説明文（SSR）、ドキュメント（SSR）、server の口（分割ビューの説明文と、コメント・
+    // レビューの指摘のまとめ描き）。コメントの札の道は CommentBody の試験が描いた結果で見る
     expect(files).toEqual(
       expect.arrayContaining([
         'src/pages/@tenant/projects/@projectKey/tasks/@taskId/+data.ts',
         'src/pages/@tenant/projects/@projectKey/docs/@fileId/+data.ts',
-        'server/middlewares/render-description.ts',
-        'src/components/tasks/CommentBody.vue',
-        'src/components/reviews/ReviewFindingBody.vue',
+        'server/middlewares/render-batch.ts',
       ]),
     );
   });
@@ -62,7 +60,7 @@ describe('メンションの札を描く経路', () => {
   it('札の表を渡す描画は、どれも道のテナントも渡す', () => {
     const calls = renderCalls().filter(({ args }) => passesMentions(args));
     // 表を渡す経路が見つからなければ、この確かめは何も縛らない
-    expect(calls.length).toBeGreaterThanOrEqual(3);
+    expect(calls.length).toBeGreaterThanOrEqual(2);
     const missing = calls.filter(({ args }) => !passesMentionTenant(args)).map(({ file }) => file);
     expect(missing).toEqual([]);
   });

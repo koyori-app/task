@@ -1,0 +1,32 @@
+/*
+ * remark-kfm-embed サイドカー CSS。描画した HTML を出す側が、remark-kfm-permalink/style.css と
+ * 同じ場所で import する。iframe は幅いっぱい、動画は 16:9、他は要素が決めた高さ。
+ */
+kfm-embed {
+  display: block;
+  margin: 0.5rem 0 1rem;
+}
+
+kfm-embed .kfm-embed__frame {
+  display: block;
+  width: 100%;
+  max-width: 720px;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--muted);
+}
+
+/* X の投稿はカードの幅（公式の埋め込みと同じ 550px まで） */
+kfm-embed[data-provider='x'] .kfm-embed__frame {
+  max-width: 550px;
+  border: 0;
+  background: transparent;
+}
+
+/* 元の URL は埋め込みの下に小さく残す */
+kfm-embed[data-kfm-embed='rendered'] > a {
+  display: inline-block;
+  margin-top: 0.25rem;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}

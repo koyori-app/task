@@ -241,3 +241,49 @@ async fn settings_without_flags_only_reads() {
         .count();
     assert_eq!(puts, 0, "読み取りだけで PUT は出ない");
 }
+
+/// `--discord-mention` だけを渡したときも、既存のイベント配列を保ったまま真偽値を更新する。
+#[tokio::test]
+async fn settings_updates_discord_mention_and_keeps_event_lists() {
+    let harness = harness().await;
+    mount_project_lookup(&harness).await;
+    Mock::given(method("GET"))
+        .and(path(settings_path()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "email_events": ["assigned"],
+            "in_app_events": ["mentioned"],
+            "discord_mention": true,
+        })))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(settings_path()))
+        .and(body_json(json!({
+            "email_events": ["assigned"],
+            "in_app_events": ["mentioned"],
+            "discord_mention": false,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "email_events": ["assigned"],
+            "in_app_events": ["mentioned"],
+            "discord_mention": false,
+        })))
+        .expect(1)
+        .mount(&harness.server)
+        .await;
+
+    let code = harness
+        .run(&[
+            "task",
+            "notifications",
+            "settings",
+            "--project",
+            "APP",
+            "--discord-mention",
+            "false",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(code, 0);
+}

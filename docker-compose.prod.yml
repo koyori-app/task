@@ -85,6 +85,8 @@ services:
       TOTP_ISSUER: ${TOTP_ISSUER:-TaskApp}
       # WebAuthn の RP ID。空なら APP_ORIGIN のホスト名を使う
       WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:-}
+      # パスキーの追加と削除の前に求める再認証の有効期間（秒）。空は読めないので既定値をここで入れる
+      REAUTH_WINDOW_SECS: ${REAUTH_WINDOW_SECS:-300}
       # apalis ワーカーの並列度（1 以上）。空は読めないので既定値をここで入れる
       VERIFICATION_EMAIL_WORKER_CONCURRENCY: ${VERIFICATION_EMAIL_WORKER_CONCURRENCY:-1}
       PASSWORD_RESET_WORKER_CONCURRENCY: ${PASSWORD_RESET_WORKER_CONCURRENCY:-1}
@@ -94,6 +96,14 @@ services:
       NOTIFICATION_RETENTION_DAYS: ${NOTIFICATION_RETENTION_DAYS:-90}
       # 外部 Webhook の loopback 宛てを許す。開発・テスト用で、本番では false のままにする
       WEBHOOK_ALLOW_LOOPBACK: ${WEBHOOK_ALLOW_LOOPBACK:-false}
+      # X-Forwarded-For に接続元を足すプロキシの段数。監査ログとレート制限の接続元を右からこの番目で決める。
+      # Traefik の 1 段（frontend は足さない）。実際より大きくすると偽装できる。
+      # 手前に CDN を置いて 2 にするのは、Traefik へ CDN を通らずに届く経路を閉じたときだけ
+      # （閉じないと、その経路ではクライアントが書いた値を接続元として信用する）
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      # MCP の OAuth で受けるクライアントの client_id（カンマ区切り）。空なら既定の 4 つ
+      # （claude.ai・Claude Code・ChatGPT・Codex）。* で任意、none で全部拒否
+      OAUTH_ALLOWED_CLIENT_IDS: ${OAUTH_ALLOWED_CLIENT_IDS:-}
       # タスク検索を pg_bigm（ILIKE + gin_bigm_ops）で行う。拡張を入れた DB でだけ true にする
       USE_PG_BIGM: ${USE_PG_BIGM:-}
       # GitHub App 連携（任意）。GITHUB_APP_ID が空なら連携機能ごと無効になる。
@@ -124,11 +134,30 @@ services:
       OAUTH_GITLAB_SELFHOSTED_CLIENT_ID: ${OAUTH_GITLAB_SELFHOSTED_CLIENT_ID:-}
       OAUTH_GITLAB_SELFHOSTED_CLIENT_SECRET: ${OAUTH_GITLAB_SELFHOSTED_CLIENT_SECRET:-}
       OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS: ${OAUTH_GITLAB_SELFHOSTED_INSTANCE_CREDENTIALS:-}
+      OAUTH_FORGEJO_INSTANCE_URLS: ${OAUTH_FORGEJO_INSTANCE_URLS:-}
+      OAUTH_FORGEJO_CLIENT_ID: ${OAUTH_FORGEJO_CLIENT_ID:-}
+      OAUTH_FORGEJO_CLIENT_SECRET: ${OAUTH_FORGEJO_CLIENT_SECRET:-}
+      OAUTH_FORGEJO_INSTANCE_CREDENTIALS: ${OAUTH_FORGEJO_INSTANCE_CREDENTIALS:-}
+      FORGEJO_BOT_TOKEN: ${FORGEJO_BOT_TOKEN:-}
+      FORGEJO_INSTANCE_BOT_TOKENS: ${FORGEJO_INSTANCE_BOT_TOKENS:-}
+      FORGEJO_TOKEN_ENCRYPTION_KEY: ${FORGEJO_TOKEN_ENCRYPTION_KEY:-}
+      FORGEJO_WEBHOOK_URL: ${FORGEJO_WEBHOOK_URL:-}
+      GITLAB_INSTANCE_URLS: ${GITLAB_INSTANCE_URLS:-}
+      GITLAB_CLIENT_ID: ${GITLAB_CLIENT_ID:-}
+      GITLAB_CLIENT_SECRET: ${GITLAB_CLIENT_SECRET:-}
+      GITLAB_BOT_TOKEN: ${GITLAB_BOT_TOKEN:-}
+      GITLAB_INSTANCE_CREDENTIALS: ${GITLAB_INSTANCE_CREDENTIALS:-}
+      GITLAB_INSTANCE_BOT_TOKENS: ${GITLAB_INSTANCE_BOT_TOKENS:-}
+      GITLAB_TOKEN_ENCRYPTION_KEY: ${GITLAB_TOKEN_ENCRYPTION_KEY:-}
+      GITLAB_WEBHOOK_BASE_URL: ${GITLAB_WEBHOOK_BASE_URL:-}
       OAUTH_GOOGLE_CLIENT_ID: ${OAUTH_GOOGLE_CLIENT_ID:-}
       OAUTH_GOOGLE_CLIENT_SECRET: ${OAUTH_GOOGLE_CLIENT_SECRET:-}
       OAUTH_OIDC_ISSUER_URL: ${OAUTH_OIDC_ISSUER_URL:-}
       OAUTH_OIDC_CLIENT_ID: ${OAUTH_OIDC_CLIENT_ID:-}
       OAUTH_OIDC_CLIENT_SECRET: ${OAUTH_OIDC_CLIENT_SECRET:-}
+      # サインインには使わない連携専用
+      OAUTH_DISCORD_CLIENT_ID: ${OAUTH_DISCORD_CLIENT_ID:-}
+      OAUTH_DISCORD_CLIENT_SECRET: ${OAUTH_DISCORD_CLIENT_SECRET:-}
       # ログイン後の既定の遷移先（redirect_after を渡さなかったとき）。
       # 既定値は backend が持つので、ここでは他のキーと同じく空を渡す
       OAUTH_DEFAULT_REDIRECT_PATH: ${OAUTH_DEFAULT_REDIRECT_PATH:-}
@@ -147,10 +176,13 @@ services:
       # ブラウザに配る URL のベース。空なら S3_ENDPOINT/S3_BUCKET
       S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-}
       # 1 ファイルの上限（MB。0 にすると中身のあるアップロードを全部拒否する）と、
-      # テナントの Drive 容量の既定値・システム上限（MB。既定値の 0 はシステム上限まで、システム上限の 0 は天井なし）
+      # テナントの Drive 容量の既定値・システム上限（bytes。既定値の 0 はシステム上限まで、システム上限の 0 は天井なし）
       UPLOAD_MAX_SIZE_MB: ${UPLOAD_MAX_SIZE_MB:-100}
-      DRIVE_DEFAULT_QUOTA_MB: ${DRIVE_DEFAULT_QUOTA_MB:-10240}
-      DRIVE_SYSTEM_MAX_QUOTA_MB: ${DRIVE_SYSTEM_MAX_QUOTA_MB:-51200}
+      DRIVE_DEFAULT_QUOTA_BYTES: ${DRIVE_DEFAULT_QUOTA_BYTES:-10737418240}
+      DRIVE_SYSTEM_MAX_QUOTA_BYTES: ${DRIVE_SYSTEM_MAX_QUOTA_BYTES:-53687091200}
+      # 廃止した名前。ホストの .env に残っていれば backend が起動を止めて置き換え方を出す
+      DRIVE_DEFAULT_QUOTA_MB: ${DRIVE_DEFAULT_QUOTA_MB:-}
+      DRIVE_SYSTEM_MAX_QUOTA_MB: ${DRIVE_SYSTEM_MAX_QUOTA_MB:-}
     volumes:
       - uploads:/app/uploads
     depends_on:

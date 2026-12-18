@@ -21,8 +21,10 @@ use webauthn_rs::prelude::Webauthn;
 pub use common::{error, settings};
 
 pub mod auth_helpers;
+pub mod client_ip;
 pub mod extractors;
 pub mod handlers;
+pub mod mcp;
 pub mod middlewares;
 pub mod openapi;
 pub mod routes;

@@ -1,7 +1,7 @@
 ---
 title: テナント BOT の認証と管理
 description: BOT の認証の拒否、メールの停止、管理 API、役割の上限について、判断の理由を残すページ
-updated: 2026-11-05
+updated: 2026-12-16
 sidebar:
   order: 8
 ---
@@ -63,7 +63,7 @@ BOT のメールは UUID から作る `@bots.task.invalid` のアドレスとす
 | `tenant_invitations::accept_invitation` | `POST /invitations/accept` | 人のセッションを必須にする |
 | `auth::{me,update_me}`、管理用の extractor | `GET/PATCH /auth/me` ほか | 保存済みセッションから利用者を読むたびに BOT を拒否 |
 
-PAT の照合では `is_suspended` と所有テナントを確認する。
+PAT の照合では `is_suspended` と、束縛が BOT の所属テナント 1 件だけであることを確認する。
 BOT に対する Device Token とブラウザーのセッションは、保存済みの値が残っていても利用者の取得時に拒否する。
 
 ## テナントの 2FA 強制
@@ -86,10 +86,10 @@ BOT の作成と PAT の発行は 2FA の強制を満たした人の Admin だ�
 管理 API は人のセッションに限定し、`tenant_members` と同じく `ensure_tenant_access` を通す。
 テナントが 2FA を強制していれば、2FA を満たさない Admin は全ての管理 API で 403（`2fa-setup-required`）になる。
 BOT の役割は Member 相当まで（`TenantRole` と `ProjectRole` の `allowed_for_bot`）に縛る。
-BOT の作成、テナントとプロジェクトのメンバーの追加と役割の変更で、BOT に Admin を渡すと 400（`bot-role-too-strong`）で断る。
+BOT の作成、テナントとプロジェクトのメンバーの追加と役割の変更で、BOT に Admin を渡すと 400（`bot-role-too-strong`）で断る。テナントの `Owner` も同じく断る。
 誰が頼んでも通らない願いの誤りなので、403 ではなく 400 にした。
 役割は `tenant_members` と `project_members` に、BOT の種別は `users` にあり、CHECK 制約は他の表を見られないので、DB の制約では持たない。
-Admin の役割にはメンバーを追加し昇格させる力があるため、BOT が Admin になれれば、その PAT から人へ権限を委ねられる。この縛りでその道を塞ぐ。
+Admin の役割には `Member` と `Viewer` を追加・変更する力があるため、BOT が Admin になれれば、その PAT から人へ権限を委ねられる。この縛りでその道を塞ぐ。
 自動化に Admin の力が要るようになったら、この上限を緩める余地を残す。
 BOT は個人用プロジェクト（My Tasks の Inbox）を持たない。個人用プロジェクトでは持ち主が Admin になり、テナントの外の人をゲストとして加えられるため。
 個人用プロジェクトを作る、引くエンドポイント（`GET /v1/tenants/{tenant_id}/users/me/personal-project`）は、BOT には 404 を返し、行を作らない。BOT には無い資源なので、400 ではなく 404 にした。
@@ -100,8 +100,8 @@ PAT の発行と停止は同じ BOT 行を排他ロックする。
 プロジェクト指定は所有テナント内だけに許す。
 
 作成、PAT の発行と取り消し、停止と再開を `audit_logs` に同じトランザクションで記録する。
-既存のテナント全体の PAT 一括失効でも、対象の BOT ごとに鍵の取り消しを記録する。
-操作者とテナント、BOT の ID、操作種別、必要な場合は PAT の ID を記録し、平文の鍵やハッシュは載せない。
+既存のテナント全体の PAT 一括失効でも、BOT の鍵ごとに取り消しを記録し、加えて一括失効そのものを `tenant.pat.revoke_all` として 1 行残す。
+操作者とテナント、BOT の ID、操作種別、必要な場合は PAT の ID を記録し、平文の鍵やハッシュは載せない。テナントの削除後も追えるよう、テナントの ID は `metadata` にも入れる。
 `GET /v1/personal_tokens/me` は既存の応答に `account_kind` を追加する。
 既存 CLI は追加フィールドを無視できるため、コマンドや認証方式を変更しない。
 

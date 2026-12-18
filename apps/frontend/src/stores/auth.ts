@@ -13,6 +13,8 @@ export const authUserSchema = type({
   totp_enabled: 'boolean',
   'avatar_url?': 'string | null',
   'bio?': 'string | null',
+  // 古いバックエンドの応答には無い。無くても利用者を消さない
+  'developer_mode?': 'boolean',
 });
 
 export type AuthUser = typeof authUserSchema.infer;

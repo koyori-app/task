@@ -1,15 +1,15 @@
 ---
 title: 2 段階認証
-description: TOTP・リカバリーコード・テナントによる 2FA の強制。ログイン後の入力とセットアップの画面は実装済みで、管理画面は未実装
-status: partial
-updated: 2026-11-04
+description: TOTP・リカバリーコード・テナントによる 2FA の強制。ログイン後の入力とセットアップ、テナントの強制の切り替えの画面
+status: implemented
+updated: 2026-12-16
 sidebar:
   order: 1
 ---
 
 ## 概要
 
-2 段階認証は、メール/パスワードまたは OAuth のログインの後に TOTP（Time-based One-Time Password）を要求する仕組みである。実装には [`totp-rs`](https://github.com/constantoine/totp-rs) を使う。テナントオーナーはテナント全体に 2FA を強制でき、強制されたテナントでは 2FA を満たさない利用者のリソースへのアクセスを `403` で拒否する。パスキーのログインには TOTP を要求しない。パスキーは[パスキー認証](/dev/features/auth/passkeys)、OAuth は [OAuth ログイン](/dev/features/auth/oauth)の機能に依存する。
+2 段階認証は、メール/パスワードまたは OAuth のログインの後に TOTP（Time-based One-Time Password）を要求する仕組みである。実装には [`totp-rs`](https://github.com/constantoine/totp-rs) を使う。テナントのオーナーと `Admin` はテナント全体に 2FA を強制でき、強制されたテナントでは 2FA を満たさない利用者のリソースへのアクセスを `403` で拒否する。パスキーのログインには TOTP を要求しない。パスキーは[パスキー認証](/dev/features/auth/passkeys)、OAuth は [OAuth ログイン](/dev/features/auth/oauth)の機能に依存する。
 
 ## 用語
 
@@ -48,6 +48,8 @@ sequenceDiagram
 
 - TOTP が有効な利用者が呼ぶと `409`（`2fa-already-enabled`）を返す
 - `setup` を呼ばずに `verify-setup` を呼ぶと `400`（`2fa-not-enabled`）を返す
+- `setup` は未検証の秘密だけを 1 文で置き換える。同時に走った `verify-setup` が先に検証済みにしていれば、行を消さずに `409`（`2fa-already-enabled`）を返す
+- `verify-setup` は、読んだ秘密のままの未検証の行だけを検証済みにする。検証の間に `setup` が秘密を入れ替えたか、同時の `verify-setup` が先に通っていれば `401`（`invalid-2fa-code`）を返し、`totp_enabled` を立てない
 - `verify-setup` が成功すると、セッションの `half_authed` を `false` にしてセッション ID を更新する
 - `otpauth` URI は `otpauth://totp/TaskApp:user%40example.com?secret=BASE32SECRET&issuer=TaskApp` の形で、issuer は `TOTP_ISSUER` の値である
 
@@ -80,9 +82,9 @@ sequenceDiagram
 
 `POST /v1/auth/login` の `200` の応答の 2 つの値は別々の条件を表す。`requires_2fa` は TOTP が有効であること、`requires_2fa_setup` は TOTP が未設定で、関わるテナントのいずれかが 2FA を強制していることを表す。
 
-`oauth_callback` は利用者を解決したあとに `establish_login_session` を呼ぶ。TOTP が有効な利用者も、テナントの強制で TOTP の設定が要る利用者も半認証になる。JSON は返さず、半認証なら `{フロントの URL}/auth/2fa?redirect_after=...` へリダイレクトする。
+`oauth_callback` は利用者を解決したあとに `establish_login_session` を呼ぶ。TOTP が有効な利用者も、テナントの強制で TOTP の設定が要る利用者も半認証になる。JSON は返さず、半認証なら `{フロントの URL}/auth/2fa?redirect_after=...` へリダイレクトする。連携の追加のコールバックはこの関数を呼ばず、セッションを作り直さない（[OAuth 認証](/dev/features/auth/oauth)）。
 
-セッションの状態遷移は次のとおりである。パスキーのログインは半認証を経ない。
+セッションの状態遷移は次のとおりである。パスキーのログインは半認証を経ない。半認証の cookie のままパスキーでログインしても、`half_authed=false` を書いて完全認証にする。
 
 ```mermaid
 stateDiagram-v2
@@ -98,7 +100,7 @@ stateDiagram-v2
     half --> full: 2fa/totp/verify-setup に成功
 ```
 
-`POST /v1/auth/logout` は `AuthUser` を使うので、半認証のセッションでは `403` になる。
+`POST /v1/auth/logout` は `LoggedInUser` を使うので、半認証のセッションも終えられる。Bearer は `403` になる。
 
 ### TOTP の検証
 
@@ -165,7 +167,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 
 所属判定を通らない経路には、同じ判定を個別に置く。
 
-- オーナー専用の API（テナント更新・削除、Drive クォータ、GitHub 連携など）は、2FA を満たさないオーナーを `403`（`2fa-setup-required`）で拒否する
+- オーナー専用の API（テナントの削除など）は、2FA を満たさないオーナーを `403`（`2fa-setup-required`）で拒否する
 - ファイル本文の配信（`GET /v1/drive/files/{id}/content`）も同じ判定を通す。共有トークン（`?token=`）での配信は利用者を問わないので対象外である
 - 通知（`/v1/users/me/notifications` の一覧・未読数・既読化）は `403` にせず、強制下のテナントの通知を結果から外す
 
@@ -173,11 +175,11 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 
 ### 強制の切り替え
 
-テナントオーナーは `POST /v1/tenants/{tenant_id}/require-2fa` で `require_2fa` を切り替える。応答は更新後のテナントである。
+テナントのオーナーと `Admin` は `POST /v1/tenants/{tenant_id}/require-2fa` で `require_2fa` を切り替える。応答は更新後のテナントである。セッション専用で、直近の本人確認（[再認証](/dev/features/auth/passkeys#再認証)）が要る。無ければ `403`（`reauth-required`）を返す。
 
 有効化（`enabled: true`）は、操作する本人が 2FA を満たすときだけ受け付ける。満たさなければ `403`（`2fa-setup-required`）を返し、`require_2fa` は変えない。
 
-無効化（`enabled: false`）は、オーナー専用の API の中で唯一 2FA の判定を省き、常に受け付ける。
+強制下では、無効化（`enabled: false`）も 2FA を満たす人だけが行える。オーナーも例外ではない。2FA の無いオーナーと `Admin` は、TOTP かパスキーを設定してから切り替える。PAT の一括失効（[個人アクセストークンの認可](/dev/design/personal-access-tokens-authz)）も同じ判定である。
 
 ### 設定
 
@@ -229,7 +231,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 | `users.totp_enabled` | BOOLEAN | NOT NULL DEFAULT false | 無効化で `false` に戻す |
 | `tenants.require_2fa` | BOOLEAN | NOT NULL DEFAULT false | テナントの強制 |
 
-列の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 
@@ -249,7 +251,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 | `setup` / `verify-setup` | セッションの利用者。半認証も可 | セッション専用。Bearer は `403` |
 | `2fa/verify` | 半認証のセッションの利用者 | セッション専用 |
 | 無効化・再生成 | 完全認証のセッションの利用者 | セッション専用。Bearer は `403` |
-| `require-2fa` | テナントオーナー | セッション専用 |
+| `require-2fa` | テナントのオーナーと `Admin`。強制下では 2FA を満たすこと | セッション専用。直近の本人確認が要る |
 
 半認証の扱いは次のエクストラクタ（`handler::extractors`）で分ける。PAT と Device Token はセッションを持たないので、`half_authed` の確認の対象にならない。
 
@@ -258,7 +260,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 | `AuthUser` | セッション / PAT / Device Token | セッションで `true` なら `403` | 通常の保護済み API |
 | `OptionalAuthUser` | `AuthUser` と同じ | `true` のセッションは未認証として扱う | コンテンツ配信・OAuth 開始 |
 | `HalfAuthedUser` | セッションのみ | `true` を必須とする。`false` と Bearer は `403` | `POST /v1/auth/2fa/verify` |
-| `LoggedInUser` | セッションのみ | 問わない | `setup` / `verify-setup` |
+| `LoggedInUser` | セッションのみ | 問わない | `setup` / `verify-setup` / `logout` |
 | `CurrentUser` | セッションのみ | `true` なら `403` | アカウント API |
 | `AdminUser` | セッションのみ | `true` なら `403` | `/v1/admin/**` |
 
@@ -287,18 +289,22 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 
 ロックアウト（`429`）は案内を出して送信を止める。期限切れ（`invalid-2fa-code` 以外の `401`）は再サインインを案内する。
 
-キャンセルはサインイン画面へ戻すだけである。`POST /v1/auth/logout` は半認証のセッションを `403` で拒むので、サーバー側のセッションは残り、次のサインインで置き換わる。
+キャンセルは `POST /v1/auth/logout` で半認証のセッションを終えてから、サインイン画面へ戻す。ログアウトに失敗しても戻す。キャンセルはリカバリーコードの表示中（完全認証の後）には出さない。コードの送信からその後の遷移までの間はキャンセルを受け付けず、キャンセルのログアウト中はコードを送らない。期限切れの画面の「サインインへ」はログアウトせずに戻す（別のタブで入り直したセッションを消さないため）。
+
+ログイン済みの利用者が自分の 2 段階認証を有効化・無効化し、リカバリーコードを再生成する操作は、アカウント設定の[セキュリティ](/dev/features/account-settings#セキュリティ)の画面にある。上の入力とセットアップの部品を埋め込んで使う。
+
+### テナントのセキュリティ
+
+テナントの強制は、テナント設定のセキュリティのページ（`/{tenant}/settings/security`、`components/tenants/TenantSettingsSecurity.vue`）で切り替える。同じページに API トークンの一括失効も置く。操作と今の値はオーナーと `Admin` にだけ見せ、ほかの人には変更できる人の注記だけを出す。テナントのメニューの「セキュリティ」も、オーナーと `Admin` にだけ出る。
+
+- 有効化と一括失効は、確認の dialog で押すまで送らない。無効化は確認を挟まない
+- どの操作も、送る前に本人確認を求める（[要否を先に問う](/dev/features/auth/passkeys#要否を先に問う)）。取り消せば何も送らない
+- スイッチには API が返した値だけを表示する。取り消しと失敗では動かない
+- `403`（`2fa-setup-required`）が返れば、本人の 2 段階認証の設定が要ることを知らせ、アカウント設定のセキュリティへのリンクを出す。オーナーにも `Admin` にも同じ案内を出す
 
 ## 未実装と既知の制限
 
-次の画面が無い。
-
-| 無い画面 | 内容 |
-|---|---|
-| 管理 | `/settings/security` での再生成と無効化。この画面は今、パスワードと OAuth 連携と端末だけを扱う（[アカウント設定の画面](/dev/features/account-settings#画面)） |
-| テナントの強制 | `require_2fa` を切り替える設定項目 |
-
-OAuth を起点に `verify` まで通す統合テストも無い。
+OAuth を起点に `verify` まで通す統合テストが無い。
 
 次の項目は、対応するかどうかも決まっていない。
 
@@ -319,3 +325,7 @@ OAuth を起点に `verify` まで通す統合テストも無い。
 | 2026-11-04 | パスキーのログインには TOTP を要求しない | パスキーは利用者の検証（生体または端末の PIN）を必須にして認証するので、それ自体を多要素認証として扱う |
 | 2026-11-04 | テナントの所属判定は登録済みのパスキーも 2FA を満たす扱いにする | パスキー自体が多要素認証である |
 | 2026-11-04 | 画面のキャンセルはサインインへ戻すだけにし、サーバー側の半認証セッションを消さない | `POST /v1/auth/logout` が半認証のセッションを `403` で拒むので、画面から消せない。次のサインインで置き換わる |
+| 2026-12-03 | `POST /v1/auth/logout` は半認証のセッションも受け、画面のキャンセルで呼ぶ（2026-11-04 のキャンセルの決定を改める） | 半認証のセッションを残したまま画面を離れると、同じ cookie で次に入るまでサーバーに残る |
+| 2026-12-03 | `setup` は検証済みの行を消さず、`verify-setup` は読んだ秘密のままの行だけを検証済みにする | 同時に走ると、利用者が読み込んでいない秘密で 2FA が有効になるか、`totp_enabled` のまま検証済みの行が無くなり 2FA が外れる |
+| 2026-12-03 | パスキーのログインは `half_authed=false` を必ず書く | セッション ID の更新はデータを引き継ぐので、前のログインの半認証が残る |
+| 2026-12-16 | 強制の無効化も、オーナーを含めて 2FA を満たす人だけに許す（2026-10-29 の無効化の決定を改める）。切り替えをテナント `Admin` にも開ける（TASK-734・TASK-735） | 免除があると、2FA の無いアカウントで強制そのものを切れる。設定 API は強制下でも使えるので、2FA の無いオーナーも自分で復帰できる |

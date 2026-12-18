@@ -7,6 +7,26 @@ use validator::Validate;
 use entity::tenant_invitations;
 use entity::tenant_members::TenantRole;
 
+pub const DEFAULT_RECEIVED_INVITATIONS_LIMIT: u64 = 20;
+pub const MAX_RECEIVED_INVITATIONS_LIMIT: u64 = 100;
+
+#[derive(Debug, Default, Deserialize, ToSchema, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListReceivedInvitationsQuery {
+    /// 1 回で返す件数。既定は 20、範囲は 1〜100。
+    pub limit: Option<u64>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReceivedTenantInvitationListResponse {
+    pub invitations: Vec<ReceivedTenantInvitationResponse>,
+    /// カーソルの位置にかかわらず、一覧の対象となる招待の総数。
+    pub total: u64,
+    #[schema(required, nullable)]
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct CreateTenantInvitationRequest {
     #[schema(value_type = String, format = "email")]
@@ -65,4 +85,22 @@ pub struct InvitationPreviewResponse {
     pub invited_by: String,
     #[schema(value_type = String, format = "date-time")]
     pub expires_at: DateTime<Utc>,
+}
+
+/// メール確認済みの利用者が画面で扱える、自分宛ての招待。
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ReceivedTenantInvitationResponse {
+    #[schema(value_type = String, format = "uuid")]
+    pub id: Uuid,
+    #[schema(value_type = String, format = "uuid")]
+    pub tenant_id: Uuid,
+    pub tenant_name: String,
+    pub tenant_display_id: String,
+    pub tenant_icon_emoji: Option<String>,
+    pub role: TenantRole,
+    pub invited_by: String,
+    #[schema(value_type = String, format = "date-time")]
+    pub expires_at: DateTime<Utc>,
+    #[schema(value_type = String, format = "date-time")]
+    pub created_at: DateTime<Utc>,
 }

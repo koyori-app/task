@@ -1,8 +1,8 @@
 ---
 title: レビュー指摘管理
-description: PR レビューの指摘を task で追跡し、GitHub には要約コメント 1 本と、マージ可でのレビュワー本人の Approve だけを置く仕組みと運用ルール
+description: PR レビューの指摘を task で追跡し、GitHub には要約コメント 1 本と、マージ可でのレビュワー本人の Approve、未解決の High / Medium があるときの変更要求だけを置く仕組みと運用ルール
 status: partial
-updated: 2026-11-04
+updated: 2026-12-16
 slug: dev/features/review-findings
 sidebar:
   order: 5
@@ -10,7 +10,7 @@ sidebar:
 
 ## 概要
 
-PR レビューの指摘を task 自身のデータとして管理する機能である。レビュワーは AI と人間のどちらもあり得て、全機能で両者を同格に扱う。AI は PAT + CLI、人間はセッション + Web UI が主経路で、モデル・権限規則は共通である。GitHub 側に置くのは bot の要約コメント 1 本と、マージ可になったときのレビュワー本人の Approve だけで、詳細は[要約コメントと Approve](/dev/features/review-findings/github-comment) に書く。GitHub 連携（`github_integrations`、1 プロジェクト = 1 リポジトリ）、GitHub App、PAT スコープに依存し、連携が無くても起票・管理はできる。
+PR レビューの指摘を task 自身のデータとして管理する機能である。レビュワーは AI と人間のどちらもあり得て、全機能で両者を同格に扱う。AI は PAT + CLI、人間はセッション + Web UI が主経路で、モデル・権限規則は共通である。CLI と同じ操作は [MCP サーバー](/dev/features/mcp)のツールでもできる。GitHub 側に置くのは bot の要約コメント 1 本と、マージ可になったときのレビュワー本人の Approve、未解決の High / Medium があるときの指摘を出した本人の変更要求だけで、詳細は[要約コメントと Approve](/dev/features/review-findings/github-comment) に書く。GitHub 連携（`forge_integrations`、1 プロジェクト = 1 リポジトリ）、GitHub App、PAT スコープに依存し、連携が無くても起票・管理はできる。
 
 ## 用語
 
@@ -19,7 +19,8 @@ PR レビューの指摘を task 自身のデータとして管理する機能�
 | ラウンド | 1 回のレビュー依頼に対応する記録。PR 内の連番で、表示は R1, R2, … である |
 | 指摘 | ラウンドに属する 1 件の問題 |
 | レビュー側 | その指摘を含むラウンドの作成者、または同じ PR のより新しいラウンドの作成者 |
-| 代行 | 作成者がテナントの利用者でなくなった指摘を、テナントオーナーが取り下げること |
+| 代行 | 作成者がテナントの利用者でなくなった指摘を、テナントのオーナーか `Admin` が取り下げること |
+| 引き継ぎ | 別の PR の未解決の指摘を、この PR の新しいラウンド（写し）へ写すこと。元は変えない |
 | ゲート | マージしてよいかの判定 |
 
 ## 振る舞い
@@ -31,11 +32,11 @@ PR レビューの指摘を task 自身のデータとして管理する機能�
 | ルール | 内容 |
 |---|---|
 | マージ基準 | High / Medium はマージ前に必須。Low / Nit は繰り延べ可（deferred にして通常タスク化し、後日対応する） |
-| インライン禁止 | GitHub の PR へインラインレビューコメントを投稿しない。PR に置くのは bot の要約コメント 1 本と、マージ可になったときのレビュワー本人の Approve（本文なし）のみ |
+| インライン禁止 | GitHub の PR へインラインレビューコメントを投稿しない。PR に置くのは bot の要約コメント 1 本と、マージ可になったときのレビュワー本人の Approve（本文なし）、未解決の High / Medium があるときの指摘を出した本人の変更要求のみ |
 | 判定の元 | 指摘の一覧・状態の判定の元は task だけである。GitHub のスレッド resolved フラグは使わない・見ない |
 | 再レビュー | 依頼ごとに 1 ラウンド。判定は verified（解消）/ 据え置き / 未対応 で、指摘の状態として記録する |
 | ゲートの信頼境界 | マージ可否はラウンド作成者の誠実性を前提にする。ラウンドは `write:review` を持つ誰でも、指摘ゼロでも確定できる。自己レビューの禁止は GitHub の branch protection（必須レビュワー）で担保し、ゲートはそこに積む二段目として使う |
-| オーナーも境界の内側 | テナントオーナーからはゲートを守らない。代わりに痕跡を残す。代行での棄却は件数を集計と要約コメントに常設し、誰がいつ代行したかは遷移履歴に残る |
+| オーナーと Admin も境界の内側 | テナントのオーナーと `Admin` からはゲートを守らない。代わりに痕跡を残す。代行での棄却は件数を集計と要約コメントに常設し、誰がいつ代行したかは遷移履歴に残る |
 | 未連携の PR 空間 | 連携の無いプロジェクトで扱ってよい PR は 1 リポジトリ相当までとする。リポジトリが空になり PR 番号だけがキーになるので、2 つのリポジトリの PR #10 をどちらもレビューすると同じ PR として続く |
 
 ### ラウンド
@@ -50,17 +51,39 @@ erDiagram
 ```
 
 - 同一 PR への再レビューは新しいラウンドとして作り、更新しない。`round` はサーバーが PR 内で採番する
-- 採番は採番から挿入までをプロジェクト行のロックで直列化し、`UNIQUE (project_id, repo_owner, repo_name, pr_number, round)` を最後の制約として残す
+- 採番は採番から挿入までをプロジェクト行のロックで直列化し、`UNIQUE (pull_request_id, round)` を最後の制約として残す
 - ラウンドは確定時に指摘ごと一括作成し、確定後の指摘の追記はできない。出し忘れは新しいラウンドとして出す。1 件だけのラウンドも正当である
 - 人間のレビュワーは UI の下書きに指摘を貯めて最後に確定する。確定は一括作成 API を 1 回呼ぶことで、下書きはクライアント側の関心事でサーバーは持たない
 - 指摘ゼロ（`findings: []`）のラウンドも正当で、「指摘なし」の記録として意味を持つ
 
 ### PR を指すキー
 
-PR を指すキーにリポジトリを含める。採番・一覧・集計・要約更新ジョブの合流キーは、いずれもラウンドに保存したリポジトリを含めた単位で扱う。
+ラウンドは `pull_request_id` で PR 行（`forge_pull_requests`）を指す。リポジトリとホストは、PR 行が指すリポジトリの行（`forge_repositories`）が持つ。採番・一覧・集計・要約更新ジョブの合流キーは、いずれもリポジトリを含めた単位で扱う。
+
+- 連携の無いプロジェクトのラウンドは、`host`・`host_url`・`owner`・`name` が空文字列のリポジトリの行に属す PR 行を指す
 
 - 一覧と集計が見るのは現在の連携先（連携が無ければリポジトリ無し）のラウンドである。旧リポジトリのラウンドは履歴として残るが混ざらない
-- 連携を解除しても指摘は消さない。`integration_id` は `NULL` になるだけである
+- 連携を解除しても指摘は消さない。ラウンドが指す PR 行とリポジトリの行は残る
+
+### 引き継ぎ
+
+PR を出し直すと、元の PR に残したレビューの記録は新しい PR に移らない。マージ済みの PR を revert して出し直す、PR を閉じて別ブランチで作り直す、スタックを組み替えて PR を分ける・まとめる、といった場面である。元の PR の未解決の指摘を、新しい PR へ引き継げる。
+
+- 引き継ぐのは未解決（`open` / `fixing` / `fixed`）の指摘だけである。`verified` / `deferred` / `rejected` は写さない
+- 元の PR の記録は変えない。引き継ぎ先へ新しいラウンドとして写し、既存のラウンドへは追記しない
+- 未解決の指摘を持つ元のラウンド 1 本につき、写しのラウンドを 1 本作る。元のラウンド番号の昇順で採番する
+- 写しのラウンドの作成者と `head_sha` は元のラウンドのままにする。引き継いだ人は `carried_by`、元のラウンドは `carried_from_review_id` に持つ
+- 写しの指摘は重大度・タイトル・本文・位置・状態・`fixed_by` を元のまま持ち、元の指摘を `carried_from_finding_id` に持つ。繰り延べ先タスクは持たない
+- 位置（`file` / `line`）は照合せずそのまま写す。写しのラウンドの `head_sha` が元の commit なので、どの commit の何行目かは保たれる
+- 作成者を元のラウンドのままにするので、`rejected` / `verified` の権限は元のラウンドの作成者に残り、引き継いだ人は権限を得ない。引き継いだ人を作成者にすると、PR の作者が自分で引き継いで High を棄却でき、マージ基準を 1 人で迂回できてしまう
+- 写しのラウンドはレビューに数えない。指摘の件数（塞いでいる件数）には入るが、「ラウンドが 1 件以上」「最新ラウンドの `head_sha`」「その head にラウンドを出した人」「Approve の名義」には入らない。写しだけの PR は未レビューで、誰かが自分のラウンドを出して初めてレビュー済みになる
+- 履歴の最初の行（`from_state` が NULL）の `note` に出どころ（`PR #790 R3 の指摘 {id} から引き継ぎ`）を残す。元の指摘には跡を付けない
+- 引き継ぎ先に写しがある元の指摘は飛ばす。再実行しても増えず、写しが今どの状態でも引き継ぎ済みとして数える
+- 引き継ぎ元は同じプロジェクトの中に限る。元のリポジトリは `from_repo` で過去の連携先や連携前も指せる（既定は現在の連携先）。引き継ぎ先は現在の連携先である
+- 引き継げるのは `write:review` を持ちプロジェクトに入れる人で、起票と同じ条件である
+- 元の指摘を `FOR SHARE` で取得してから、採番用のプロジェクト行を `FOR NO KEY UPDATE` で取得し、トランザクション内で写す。状態遷移も引き継ぎも「指摘 → プロジェクト」の順でロックを取る
+
+PR 一覧でも写しはレビューのラウンド数と最終レビュー時刻に含めない。写しだけの PR は `rounds = 0`、`last_reviewed_at = null` となる。重複は大元の指摘 ID で判定する。
 
 ### 状態遷移
 
@@ -91,7 +114,7 @@ stateDiagram-v2
 | `fixed → open`（差し戻し） | レビュー側 | 宣言した本人の制限は無い。再レビューの「未対応」判定に相当する |
 | `open → deferred` | `write:review` を持つ誰でも | `low` / `nit` の指摘だけ。`high` / `medium` は 409 |
 | `deferred → open` | `write:review` を持つ誰でも | |
-| `open → rejected` / `rejected → open` | その指摘を出したラウンドの作成者 | 作成者がテナントの利用者でなくなっている場合に限り、テナントオーナーが代行できる |
+| `open → rejected` / `rejected → open` | その指摘を出したラウンドの作成者 | 作成者がテナントの利用者でなくなっている場合に限り、テナントのオーナーと `Admin` が代行できる |
 
 ほかの規則は次のとおりである。
 
@@ -102,6 +125,20 @@ stateDiagram-v2
 - `verified` は終端で、戻さない。誤りだったと分かったら新しいラウンドで指摘を出し直す
 - 各遷移は誰がいつ行ったかを `review_finding_transitions` に記録する。任意の `note` も残す。起票は `from_state` が NULL の行である
 - 状態遷移は指摘の行をロックして直列化する（`SELECT … FOR UPDATE` 相当）。状態の確認、副作用（繰り延べタスクの起票・再オープン・クローズ）、`deferred_task_id` と状態の更新までを同一トランザクションで行う
+
+### 内容の直し
+
+指摘を出した人は、出した後に気づいた誤り（題・本文・位置）を直せる（TASK-577）。
+
+- 直せるのは、その指摘を含むラウンドの作成者だけである。ほかの利用者は 403 になる。
+- 直せるのは、状態が `open` の間だけである。`open` でなければ、理由を本文に入れた 409 を返す。修正側が着手や修正を宣言した後に中身が変わると、何を直したのかの記録が食い違うためである。直したければ、先に状態を `open` へ戻す。
+- 直せる欄は `title`・`body`・`file`・`line` で、上限は起票と同じである。省いた欄は変えず、`file` と `line` は `null` で消す。
+- 重大度は直せない。`severity` を送ると、ほかの欄と一緒でも 400 で断り、何も変えない。重大度はマージ可否を決めるので、後から動かせると出し直しの記録を経ずに基準が変わる。重さを変えたいときは、指摘を取り下げて出し直す。
+- 変わった欄ごとに、前後の値を `review_finding_edits` に残す。同じ直しで変わった欄は `edit_id` で束ねる。今と同じ値だけを渡した直しは、何も書かない。
+- 指摘の `edited_at` に、最後に直した時刻を入れる。状態の遷移の履歴（`review_finding_transitions`）には混ぜない。
+- 直しでは、マージ可否の集計の判定は変わらない。集計は重大度と状態で数え、直しはどちらも変えないためである。
+- 直した後は、状態遷移と同じく要約更新ジョブを投入する。通知と Webhook は作らない。
+- 引き継ぎの写しは、写した時点の内容から始まる（`edited_at` は空で、元の直しの履歴は元の指摘に残る）。
 
 ### 繰り延べ
 
@@ -114,15 +151,17 @@ stateDiagram-v2
 - タスクの削除はソフトデリート（`deleted_at`）で、`deferred_task_id` の外部キーは外れない。生死はリンク先の `deleted_at` で判定する
 - 再オープンは完了・畳みを解いて既定ステータスへ戻し、`completed_at` を消す。既定ステータスが無ければ起票時と同じく拒否する（409。指摘の状態は変えない）
 - 完了ステータスの無いプロジェクトでは、クローズ時にタスクをソフト削除で畳むので、再繰り延べは毎回「削除済みなので代替を起票」になる
+- 担当者ごとの完了が必要なタスク（[担当者](/dev/features/tasks/core#担当者)の `require_all_assignees_done`）に未完了の担当者が残っていれば、クローズしてもタスクを完了にせず、開いたまま残す。指摘の遷移は通る。再オープンで完了から戻すときは、担当者の完了を全員分消す
 
 ### マージ可否
 
 マージ可否は「ラウンドが 1 件以上ある」かつ「open / fixing / fixed の High・Medium が 0」である。
 
+- 写しのラウンド（[引き継ぎ](#引き継ぎ)）はラウンド数・最新ラウンドの `head_sha` に数えない。指摘の件数には入る。写しだけの PR は `unreviewed` で、`rounds` は最後のレビューのラウンド番号を指す
 - 集計は最新ラウンドの `head_sha` を返す。現在の HEAD と突き合わせるのは呼び出し側である。読み取り API から GitHub を呼ばない
 - 集計はキャッシュ済みの現在 head とその確認時刻（要約ジョブが保存したもの。無ければ空）も返す。画面の「レビューが古い / 鮮度不明」の出し分けに使う。ジョブが最後に走った時点の値で push では更新されないので、ゲートの条件には使わず、表示を「可」以外へ落とす方向にだけ使う
 - 集計はどのリポジトリを見た結果か（`repository`。連携が無ければ空）も返す。リポジトリが確定しない集計をゲートとして通さないのは呼び出し側の役目で、CLI と画面の両方を含む
-- 集計はオーナー代行で棄却された件数も返す
+- 集計は代行で棄却された件数も返す
 - 判定の元のゲートは CLI の `--head` 照合と branch protection である
 
 集計は表示用の判定 `gate` を返す（`service::reviews::review_gate`）。上から順に最初に当たったものである。既存の欄（件数・SHA・確認時刻・代行棄却数・`mergeable`）は残す。画面と Desktop はこの値を表示に使い、判定を再計算しない。
@@ -136,9 +175,13 @@ stateDiagram-v2
 | `outdated` | `cached_pr_head_sha` ≠ `latest_head_sha` |
 | `ready` | 上のいずれでもない（`pr_head_checked_at` を併記する） |
 
+`cached_pr_head_sha` は PR 行の `head_sha` で、push の webhook と要約ジョブが更新する。`pr_head_checked_at` は PR 行を最後に更新した時刻である。
+
 ### CLI
 
 AI レビュワーの主経路は JSON 一括投入である。CLI（`apps/backend/crates/cli`）は Rust の単一バイナリで、実行にランタイムの用意が要らない。CI では置くだけで使える。`v*` タグの push で GitHub Release に添付され、導入手順は `apps/backend/crates/cli/README.md` にある。投入 JSON の検証と絞り込みの綴りは backend の型（`payload` / `entity` / `common::validation`）をそのまま使う。
+
+`--project` を省くと、リポジトリの根の `.koyori-task.yaml` に書いた `project` を使う。接続先の `api_url` とテナントの `tenant` も同じファイルから取り、トークンはホームの設定に `api_url` ごとに保存する（探し方と制約は `apps/backend/crates/cli/README.md` にある）。
 
 ```bash
 # レビュー 1 ラウンド分を一括起票（ファイル or `-` で標準入力）
@@ -151,9 +194,18 @@ task review list --project TASK --pr 618 --state open --severity high,medium
 # ラウンド一覧（R1, R2, … と head SHA・件数）
 task review rounds --project TASK --pr 618
 
+# 出し直した PR へ、元の PR の未解決の指摘を引き継ぐ（再実行しても増えない）
+task review carry-over --project TASK --from-pr 790 --to-pr 1119
+task review carry-over --project TASK --from-pr 711 --to-pr 711 --from-repo acme/old   # 過去の連携先から
+
 # 状態遷移
 task review resolve <finding-id> --project TASK --state fixed
 task review resolve <finding-id> --project TASK --state deferred --note "後で直す"
+
+# 出した指摘の内容を直す（ラウンドの作成者だけ、open の間だけ）。渡した欄だけを直す
+task review edit <finding-id> --project TASK --title "題を直す"
+task review edit <finding-id> --project TASK --body-file body.md --line 120
+task review edit <finding-id> --project TASK --clear-file --clear-line   # 位置を消す
 
 # 集計。マージできない状態なら非 0 で終了する（CI や手元のマージ前確認に使える）
 task review summary --project TASK --pr 618
@@ -168,6 +220,9 @@ task review summary --project TASK --pr 618 --allow-unlinked  # 連携なしプ�
 # ラウンドを読む、連携を張る前のラウンド（空文字）を読む、のどちらにも使う
 task review list   --project TASK --pr 618 --repo acme/old
 task review rounds --project TASK --pr 618 --repo ""
+
+# ホストを移した後に旧いホストのラウンドを読む（同じ owner/name の GitHub と Forgejo を分ける）
+task review list   --project TASK --pr 618 --repo acme/app --host github
 ```
 
 レビューの通知（ラウンドの起票・指摘の状態遷移）は `task notifications` で読む。`--json` を付けなければ 1 件 1 行（`{ID}\t{未読|既読}\t{日時}\t{種別}\t{対象}\t{要約}`）で、先頭の完全な ID を `task notifications read` に渡せる。レビューの通知の対象は `PR #618 @ owner/name R2` の形になる。
@@ -189,6 +244,10 @@ task notifications settings --project TASK --email ""      # メールは受け�
 
 読み取りの 3 コマンド（`list` / `rounds` / `summary`）は `--repo` を受ける。値は `owner/name`、空文字は連携を張る前のラウンドを指す。形式が違えば終了コード 2 で弾く。
 
+同じ 3 コマンドは `--host`（`github` / `forgejo` / `gitlab`）と `--host-url` も受ける。どちらも `--repo` と一緒に使い、`--repo` が無ければ終了コード 2 で弾く。省略したときのホストの決め方は API と同じである（[API](#api) の読み取りの規則）。
+
+`carry-over` は `--from-repo` で元のリポジトリを指す（値の規則は `--repo` と同じ）。元のホストは `--from-host`（`github` / `forgejo` / `gitlab`）と `--from-host-url` で指す（どちらも `--from-repo` と一緒に使う。省くと API が現在の連携先か、その PR の過去のラウンドから 1 つに決まるホストを使う）。PR 番号が 1 未満、`--from-repo` の形式違い、`--from-repo` が無いまま `--from-pr` と `--to-pr` が同じ、のどれも送信前に終了コード 2 で弾く。
+
 `submit` の JSON の例は次のとおりである。
 
 ```json
@@ -208,7 +267,7 @@ task notifications settings --project TASK --email ""      # メールは受け�
 }
 ```
 
-`head_sha` は 40 桁の小文字 16 進で書く。CLI（終了コード 2）と API（400）の両方で弾く。
+`head_sha` は 40 桁（SHA-1）か 64 桁（SHA-256 の repo）の小文字 16 進で書く。CLI（終了コード 2）と API（400）の両方で弾く。
 
 終了コードは失敗の理由を区別する。
 
@@ -239,15 +298,17 @@ task notifications settings --project TASK --email ""      # メールは受け�
 | 列 | 内容 |
 |---|---|
 | `project_id` | 対象プロジェクト |
-| `integration_id` / `repo_owner` / `repo_name` | ラウンドを出した時点の GitHub 連携と、その連携先リポジトリの保存値。連携が無ければ `integration_id` は NULL、`repo_owner` / `repo_name` は空文字列 |
-| `pr_number` | PR 番号 |
+| `pull_request_id` | ラウンドが見た PR の行（`forge_pull_requests`）。NOT NULL で、FK は `ON DELETE NO ACTION`（ラウンドの在る PR 行は、プロジェクトの削除のとき以外は消せない）。PR 番号・リポジトリ・ホストはこの行から辿る |
 | `round` | PR 内の連番（1 始まり） |
-| `head_sha` | レビュー時点の PR head（裏取りした commit の記録）。40 桁の小文字 16 進のみ受け付ける |
+| `head_sha` | レビュー時点の PR head（裏取りした commit の記録）。40 桁か 64 桁の小文字 16 進のみ受け付ける。列は長さを縛らない `VARCHAR` で、64 桁も切らずに保存する |
 | `reviewer_id` | ラウンドを作成した利用者（PAT の持ち主。AI もこの利用者として動く） |
 | `summary` | 総評（markdown） |
-| `pr_title` / `pr_author` | 表示用の PR メタ。要約コメント投稿ジョブが GitHub から取得してキャッシュする。連携なし・取得失敗時は空のままで PR 番号だけ表示する |
-| `pr_head_sha` / `pr_head_checked_at` | 要約ジョブが GitHub から読んだ現在の head と確認時刻のキャッシュ。画面の鮮度表示に使う |
+| `author_notified_at` | PR の作者へ起票を知らせる判定が済んだ時刻。要約ジョブが作者を知ったときに、この列が NULL のラウンドを作者へ知らせて入れる |
 | `summary_comment_id` | 投稿済みの要約コメントの ID |
+| `carried_from_review_id` | 引き継ぎの写しのとき、元のラウンド。元のラウンドが消えたら NULL |
+| `carried_by` | 引き継いだ利用者。写しのラウンドかどうかの判定はこの列で行う（レビューに数えない） |
+
+PR の題・作者・現在の head は `reviews` に持たず、PR 行の `title`・`author_handle`・`head_sha` を読む。webhook が入れ、要約ジョブもホストから読んで入れる（読む間に PR 行が変わっていたら入れない）。
 
 `review_findings`（指摘）の列は次のとおりである。
 
@@ -261,35 +322,63 @@ task notifications settings --project TASK --email ""      # メールは受け�
 | `state` | `open` / `fixing` / `fixed` / `verified` / `deferred` / `rejected` |
 | `deferred_task_id` | 繰り延べ時に自動起票した通常タスクへのリンク（任意） |
 | `fixed_by` | 最後に `fixed` を宣言した利用者。差し戻し後も消さない。自分の修正の `verified` を止める判定に使う |
+| `carried_root_finding_id` | 写しの大元の指摘 ID。外部キーにせず削除後も保持する |
+| `carried_from_finding_id` | 引き継ぎの写しのとき、元の指摘。元の指摘が消えたら NULL |
+| `edited_at` | 内容（題・本文・位置）を最後に直した時刻。直していなければ NULL |
 
-定義は [m20260826000000_review_findings.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260826000000_review_findings.rs) にある。PR の実体表 `forge_pull_requests` は[Git ホスティング連携のデータ](/dev/features/tasks/github-tasks#データ)に書く。
+`review_finding_edits`（内容の直しの履歴）の列は次のとおりである。
+
+| 列 | 内容 |
+|---|---|
+| `finding_id` | 直した指摘。指摘が消えれば行も消える |
+| `edit_id` | 1 回の直しの ID。同じ直しで変わった欄の行が同じ値を持つ |
+| `actor_id` | 直した利用者 |
+| `field` | 変わった欄（`title` / `body` / `file` / `line`） |
+| `before_value` / `after_value` | 前後の値。文字列で持ち、`line` は 10 進の字、NULL は「無い」を表す |
+| `created_at` | 直した時刻 |
+
+定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にあり、`reviews` を PR 行へ結ぶ変更は [m20261210150000_reviews_pull_request_fk.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210150000_reviews_pull_request_fk.rs) にある。PR の実体表 `forge_pull_requests` は[Git ホスティング連携のデータ](/dev/features/tasks/github-tasks#データ)に書く。
 
 ## API
 
-パスは既存規約どおりテナント・プロジェクト配下に置く。
+個別の PR や指摘の操作はテナント・プロジェクト配下に置く。テナント横断の一覧は利用者自身のパスに置く。
 
 | メソッド | パス | 動作 |
 |---|---|---|
 | POST | `/v1/tenants/{t}/projects/{p}/reviews` | ラウンドと指摘の一括作成（1 リクエスト）。成功後に GitHub 要約更新をジョブ投入する |
+| POST | `/v1/tenants/{t}/projects/{p}/reviews/carry-over` | 別の PR の未解決の指摘を引き継ぐ。本文は `from_pr_number`・`to_pr_number`・任意の `from_repo`・`from_host`・`from_host_url`。写しのラウンドを詳細つきで返す（201）。成功後に引き継ぎ先 PR の要約更新をジョブ投入する |
 | GET | `/v1/tenants/{t}/projects/{p}/reviews?pr=618` | ラウンドの一覧。指摘の件数つき |
 | GET | `/v1/tenants/{t}/projects/{p}/reviews/{id}` | ラウンドの詳細。指摘を含み、各指摘に `available_actions` |
 | GET | `/v1/tenants/{t}/projects/{p}/reviews/pull-requests` | レビューのある PR の一覧。画面の PR 一覧が使う |
-| GET | `/v1/tenants/{t}/projects/{p}/reviews/summary?pr=618` | PR 単位の集計。重大度 × 状態の件数、ラウンド数、最新ラウンドの `head_sha`、集計対象のリポジトリ、オーナー代行での棄却件数、「マージ可否」、表示用の判定 `gate` |
+| GET | `/v1/users/me/reviews/pull-requests` | 利用者が読めるレビュー済み PR の横断一覧 |
+| GET | `/v1/tenants/{t}/projects/{p}/reviews/summary?pr=618` | PR 単位の集計。重大度 × 状態の件数、ラウンド数、最新ラウンドの `head_sha`、集計対象のリポジトリ、代行での棄却件数、「マージ可否」、表示用の判定 `gate` |
 | GET | `/v1/tenants/{t}/projects/{p}/review-findings?pr=618&state=&severity=` | PR の指摘一覧。状態・重大度で絞り込み、各指摘に `available_actions`。CLI の `review list` と UI の一覧が使う |
 | PATCH | `/v1/tenants/{t}/projects/{p}/review-findings/{id}` | 状態遷移（`state` と任意のコメント）。応答の指摘にも遷移後の `available_actions` |
+| PATCH | `/v1/tenants/{t}/projects/{p}/review-findings/{id}/content` | 内容の直し（`title`・`body`・`file`・`line` のうち渡した欄）。[内容の直し](#内容の直し)の規則に従う。応答は直した後の指摘 |
 
 PR 単位の読み取りの規則は次のとおりである。
 
-- ラウンド一覧・集計・指摘一覧は共通して `pr` と、任意の `repo=owner/name` を受ける。`repo` の空文字は連携を張る前のラウンドを指し、形式が違えば 400 を返す
-- `/reviews/pull-requests` はクエリを取らず、現在の連携先だけを見る
+- ラウンド一覧・集計・指摘一覧は共通して `pr` と、任意の `repo=owner/name`・`host`・`host_url` を受ける。`repo` の空文字は連携を張る前のラウンドを指し、形式が違えば 400 を返す。`host` / `host_url` は `repo` と一緒に使い、`repo` が無いまま渡せば 400 を返す
+- `repo` のホストは次の順で決める。`host` / `host_url` を渡せばそれで絞る。現在の連携先が同じ `owner/name` ならそのホストを採る。無ければ、その PR の過去のラウンドのホストが 1 つならそれを採り、2 つ以上なら 409（`ambiguous-pull-request-host`）を返す。ホストを移した後も、`repo` だけを渡す既存の CLI・MCP がそのまま現在の連携先を読める
+- プロジェクト配下の `/reviews/pull-requests` はクエリを取らず、現在の連携先だけを見る
 - 読み取りは既定で現在の連携先のラウンドだけを見る。過去の連携先や連携前のラウンドは `repo` で明示して読む
 - 絞り込みクエリに未知の値が混ざっていたら 400 を返す
 
 `/reviews/pull-requests` の行（`ReviewedPullRequest`）は次のとおりである。可否は返さない。
 
-- `unresolved`（未解決数）は open / fixing / fixed を数える。`blocking`（塞いでいる件数）は同じ状態の High / Medium のみを数える。`blocking_fixed` は `blocking` の内数で確認（verified）待ちの分である
+- `unresolved`（未解決数）は open / fixing / fixed を数える。`blocking`（塞いでいる件数）は同じ状態の High / Medium のみを数える。`blocking_fixed` は `blocking` の内数で確認（verified）待ちの分である。`unresolved_fixed` は `unresolved` の内数で、重大度を問わず fixed を数える
 - ラウンド数とホスト上の PR の状態 `state`（`open` / `closed` / `merged` / `unknown`）を持つ
-- PR 行（`forge_pull_requests`）から `state`・`merged_at`・`merge_effects_processed_at`・`pull_request_id` を返す。PR 行とは自然キー `(project_id, repo_owner, repo_name, pr_number)` で結ぶ。PR 行が無ければ `state = unknown`、他は null である
+- `repository` は集計対象のリポジトリ（`owner/name`）で、GitHub 連携が無ければ null である
+- PR 行（`forge_pull_requests`）から `state`・`merged_at`・`merge_effects_processed_at`・`pull_request_id`・`host`・`html_url` を返す。PR 行とはラウンドの `pull_request_id` で結ぶ。`host_url` は連携先のホストの URL で、webhook の前でも画面が PR へのリンクを組める。連携の無いプロジェクトの PR 行はラウンドを結ぶためだけの行なので、応答には出さない（`state = unknown`、他は null）。`html_url` は、ラウンドの起票で用意した PR 行が webhook を受けるまで null である
+
+### テナント横断の PR 一覧
+
+`GET /v1/users/me/reviews/pull-requests` は各プロジェクトの現在の連携先を集計し、`pull_requests` と絞り込み後の全件数 `total` を返す。各行にはテナントの `id`・`display_id`・`name`、プロジェクトの `id`・`key`・`name`、および最新ラウンドの `latest_head_sha` を添える。引き継ぎの写しだけの PR は、ラウンド数が 0、`last_reviewed_at` と `latest_head_sha` が null になる。指摘の本文を取得するには、応答のテナント ID・プロジェクト ID と PR 番号で指摘一覧を呼ぶ。
+
+- `tenant_id` と `project_id` は UUID で指定する。アクセスできない UUID や存在しない UUID を指定すると空の一覧が返る
+- `state` はカンマ区切りの PR 状態、`unresolved` は未解決の指摘の有無、`author` は PR 作成者のハンドルで絞る。作成者は前後の空白を除き、ASCII の大文字小文字を区別しない
+- 最新レビュー日時の降順（日時なしは末尾）、テナントの表示 ID とプロジェクトキーの昇順、PR 番号の降順に並べる。`offset` の既定は 0、`limit` の既定は 50 で、1〜200 に丸める
+- CLI は `task review pull-requests`、MCP は `list_reviewed_pull_requests` を使う。テナントやプロジェクトを省略すると、トークンで読める範囲を横断する。CLI はテナントの絞り込みに `--tenant` だけを使い、`TASK_TENANT` と `.koyori-task.yaml` の `tenant` は使わない
 
 起票と遷移の規則は次のとおりである。
 
@@ -299,14 +388,21 @@ PR 単位の読み取りの規則は次のとおりである。
 - 起票と状態遷移は in-app 通知を作る（起票・遷移と同じトランザクション）。受信者の規則は[通知・ウォッチャー](/dev/features/tasks/notifications)に書く
 - 起票と状態遷移は Webhook イベント（`review.round_created` / `review.finding_changed`）も同じトランザクションで積む
 - 起票の上限は、指摘が 1 ラウンド 200 件、`summary` が 20000 文字、`title` が 1〜200 文字、`body` が 1〜20000 文字、`file` が 1000 文字、`line` が 1 以上である。遷移の `note` は 2000 文字まで
-- 409 は理由を本文（`message`）に入れる。High / Medium の繰り延べ・規則にない遷移・既定ステータスが無いの 3 つである。共通の `conflict` だけでは、CLI から使うレビュワーが「直すのか、取り下げるのか」を選べない
+- 409 は理由を本文（`message`）に入れる。High / Medium の繰り延べ・規則にない遷移・既定ステータスが無いの 3 つと、引き継ぎの 2 つ（元の PR にラウンドが無い、引き継げる指摘が無い）と、`open` でない指摘の直しである。共通の `conflict` だけでは、CLI から使うレビュワーが「直すのか、取り下げるのか」を選べない
+
+引き継ぎの規則は次のとおりである。
+
+- 元と先が同じ PR（owner / name と PR 番号がどちらも同じ）は 400 を返す。PR 番号は 1 以上、`from_repo` は `owner/name` か空文字で、形式が違えば 400 を返す
+- 元の PR にラウンドが無いとき（番号や `from_repo` の取り違え）と、引き継げる指摘が無いとき（解決済みか引き継ぎ済み）は 409 を返す。空のラウンドは作らない。CLI は 404 を固定の文言に丸めるので、番号違いも 409 にして理由を届ける
+- 写しのラウンドの応答には `carried_from`（元のラウンドの ID・PR 番号・ラウンド・リポジトリ）と `carried_by` を入れる。ラウンドの一覧と詳細でも同じである。写しの指摘には `carried_from_finding_id` を入れる
+- 起票と同じく、写しのラウンドごとに in-app 通知と Webhook（`review.round_created`）を同じトランザクションで作る
 
 指摘のレスポンス（ラウンド詳細・指摘一覧・起票・遷移の応答）は `available_actions` を返す。
 
 - 要求者がいま遷移できる遷移先の state の一覧で、`PATCH … {state}` にそのまま渡せる値である。動詞ではない
 - `write:review` が無い要求者には空配列を返す
 - 判定は候補の state ごとに `service::reviews::check_transition`（`ensure_transition_allowed` の判定本体）を呼ぶだけである
-- 判定の材料（ラウンドの作成者・より新しいラウンドの作成者・作成者の不在・オーナー）は一覧分をまとめて引き、指摘の件数に比例して DB を往復しない
+- 判定の材料（ラウンドの作成者・より新しいラウンドの作成者・作成者の不在・操作者のロール）は一覧分をまとめて引き、指摘の件数に比例して DB を往復しない
 - クライアント（Web・Desktop）はこれだけを見て操作を出し、規則を持たない
 
 ## 認可
@@ -314,7 +410,10 @@ PR 単位の読み取りの規則は次のとおりである。
 | 操作 | 誰が | スコープ |
 |---|---|---|
 | 閲覧 | プロジェクトに入れる人全員 | `read:review` |
+| テナント横断一覧 | プロジェクト単位の閲覧と同じ。所属と 2FA をリクエストごとに確認する | `read:review` |
 | 起票・状態遷移 | [状態遷移](#状態遷移)の主体の規則に従う | `write:review` |
+| 内容の直し | その指摘を含むラウンドの作成者。`open` の間だけ | `write:review` |
+| 引き継ぎ | プロジェクトに入れる人全員。引き継いだ人は写しの指摘の `rejected` / `verified` の権限を得ない | `write:review` |
 | 通知の読み取り・既読化（CLI） | 本人 | タスク通知は `read:task` / `write:task`、レビュー通知は `read:review` / `write:review` |
 | 通知設定の読み取り・更新（CLI） | 本人 | `read:task` / `write:task`。`--project` にキーを渡すと UUID を引くためにプロジェクト API を呼ぶので `read:project` も要る。UUID を渡せば要らない |
 
@@ -329,28 +428,35 @@ PR 単位の読み取りの規則は次のとおりである。
 
 ## 画面
 
-| 項目 | 値 |
-|---|---|
-| URL | `/{tenant}/projects/{key}/reviews`。`?pr=618` で PR を指定する。要約コメントのリンク先である |
-| クエリ | 指摘の絞り込みと選択は `?round=` / `?severity=` / `?state=` / `?finding=`。PR 一覧の状態は `?mine=1`（自分が作成した PR だけ）と `?page=N`（ページを操作していなければ載せない。`page` が無いときは表示中の PR が載るページを開くので、明示した 1 ページ目は `page=1` として残す） |
-| ページファイル | `apps/frontend/src/pages/@tenant/projects/@projectKey/reviews/+Page.vue` |
-| 本体 | `components/reviews/ReviewFindingsView.vue` と `ReviewRoundComposer.vue`、`ReviewFindingBody.vue` |
+PR の一覧と PR の詳細の 2 画面である。
 
-ページは `<ReviewFindingsView :key="projectId">` で作り直す。設定画面と同じ扱いである。
+| 項目 | PR の一覧 | PR の詳細 |
+|---|---|---|
+| URL | `/{tenant}/projects/{key}/reviews` | `/{tenant}/projects/{key}/reviews/{pr}` |
+| クエリ | `?q=`（検索語）、`?pr_state=`（選んだ PR の状態。選んでいなければ載せない）、`?author=`（作成者）、`?unresolved=yes\|no`、`?reviewed=7d\|30d\|90d`、`?mine=1`（自分が作成した PR だけ）、`?sort=unresolved\|number`、`?page=N`（2 ページ目から載せる） | `?q=`（検索語）、`?state=` と `?severity=`（カンマ区切りの集合）、`?round=`、`?reviewer=`（利用者の ID）、`?finding=`（開いている指摘） |
+| ページファイル | `apps/frontend/src/pages/@tenant/projects/@projectKey/reviews/+Page.vue` | `apps/frontend/src/pages/@tenant/projects/@projectKey/reviews/@prNumber/+Page.vue` |
+| 本体 | `components/reviews/ReviewPullRequestList.vue` | `components/reviews/ReviewPullRequestDetail.vue` と `ReviewMergeGate.vue`、`ReviewFindingRow.vue`、`ReviewDeferredTaskLink.vue`、`ReviewRoundComposer.vue`、`ReviewFindingBody.vue` |
+
+- どちらの画面も自分のクエリだけを書き換え、既定値は URL に載せない。URL は replaceState で書く。知らない値は捨てて理由を出す
+- 一覧は `<ReviewPullRequestList :key="projectId">`、詳細は `<ReviewPullRequestDetail :key="projectId:prNumber">` で作り直す。設定画面と同じ扱いである
+- 旧 URL の `/{tenant}/projects/{key}/reviews?pr=618` は詳細へ転送する。`round`・`severity`・`state`・`finding` は引き継ぎ、`mine`・`page`・`q`・`pr_state` は捨てる。要約コメントと通知メールのリンクはこの形で出ているので、転送で詳細へ届く
+- 詳細の「PR の一覧」は、一覧が最後に URL へ書いたクエリを `sessionStorage` から読んで付け、絞り込みを保ったまま戻る
 
 ### ラウンドの起票
 
-人間のレビュワー向けである。対象 PR と head SHA を指定し、指摘（重大度 / title / body / file:line）を下書きに 1 件ずつ追加して、まとめて確定する。確定までサーバーには何も作られない。指摘ゼロでの確定もできる。head SHA は 40 桁の小文字 16 進かを送信前に見る。
+人間のレビュワー向けで、PR の詳細の「指摘を起票」から開く。head SHA を指定し、指摘（重大度 / title / body / file:line）を下書きに 1 件ずつ追加して、まとめて確定する。確定までサーバーには何も作られない。指摘ゼロでの確定もできる。head SHA は 40 桁の小文字 16 進かを送信前に見る。
 
-### PR 一覧
+### PR の一覧
 
 - 番号・タイトルの部分一致で探せる
-- 各行にホスト上の PR の状態（Open / Merged / Closed / 状態不明）をバッジで出し、状態で絞り込める。状態の絞り込みは URL に載せない
-- 10 件ごとにページを分け、`page` が無ければ表示中の PR が載っているページを開く。範囲外の `page` は最後のページに寄せて理由を出す
-- 絞り込みとページ分割は画面側で行う。API は全件を集計して返す
-- 各行のバッジは件数の事実だけを出す。`blocking` が 0 なら「未解決なし」、open / fixing が残れば赤の「N 件が未解決」（N は `blocking - blocking_fixed`）、すべて fixed なら「N 件が承認待ち」である
+- 状態（Open / Merged / Closed / 状態不明）・作成者・未解決のあり / なし・最終レビューの期間（7 日 / 30 日 / 90 日以内）で絞り込み、最終レビューが新しい順・未解決が多い順・番号が大きい順に並べ替える。未解決が多い順は High・Medium の残り（`blocking - blocking_fixed`）、未解決の数、最終レビューの順で比べる
+- 開いた直後は Open の PR だけを出し、Open の PR が 1 件も無い一覧と、URL の `page` が Open の一覧には無く「すべて」の一覧なら在るときは「すべて」で開く。選んだ状態は `pr_state` に載せる（既定と同じ `open` でも載せる）。選んでいなければ載せず、既定の決め方で開く
+- 10 件ごとにページを分ける。範囲外の `page` は最後のページに寄せて理由を出す
+- 絞り込み・並べ替え・ページ分割は画面側で行う。API は全件を集計して返す
+- 各行は件数の事実だけを 3 列で出し、可否は出さない。High・Medium は `blocking - blocking_fixed`、Low・Nit は `(unresolved - blocking) - (unresolved_fixed - blocking_fixed)`、承認待ちは `unresolved_fixed` で、3 つを足すと `unresolved` になる
+- 行はクリックの操作を持たず、題と行末の矢印が詳細へのリンクである
 
-「自分が作成した PR だけ」のスイッチの動作は次のとおりである。
+「自分の PR」のスイッチの動作は次のとおりである。
 
 - PR の作成者（`pr_author`）は GitHub のユーザー名なので、閲覧者の連携 GitHub アカウントのユーザー名（`GET /v1/auth/oauth/connections` の `provider_login`）と大文字小文字を区別せず照合する
 - 未連携ならスイッチは無効で、URL の `mine=1` は理由を出して無視する
@@ -361,37 +467,43 @@ PR 単位の読み取りの規則は次のとおりである。
 
 ### 指摘の一覧と操作
 
-- PR 単位の指摘一覧は重大度・状態・ラウンドでフィルタする。各指摘は title / file:line / 本文 / 遷移履歴を持つ
+- 指摘はファイルごとにまとめ、左にファイルの木を置く。木の節を選ぶと、絞り込まずに一覧のそのまとまりへ移る
+- ファイルの件数は「解決 / 全体」で、木の節と一覧のファイルの見出しで同じ数を出す。解決に数えるのは verified・deferred・rejected で、fixed は数えない。open・fixing が残れば赤、残りが fixed だけなら橙、全部解決なら緑である。件数は絞り込みに関係なく、そのファイルの全指摘で数える
+- 絞り込みは検索（題・本文・ファイル）、状態と重大度（複数選択）、Round、レビュアーである。Round を選ぶと、そのラウンドが見た head をホストのコミットへのリンクで出す
+- 指摘は 1 行に畳み、選んだ行だけを開いて本文と操作を出す。↑ ↓ で選択を前後に動かし、Esc で外す
 - 状態遷移の操作は fixing / fixed / verified / deferred / rejected と、戻り遷移（fixed → open の差し戻し、fixing → open の着手の取り消し、deferred → open、rejected → open）である
 - 出すボタンは指摘の `available_actions` そのものである。役割制約はすべて backend が判定済みである
-- 自分が fixed を宣言した指摘には、確認が出ない理由の説明だけを添える
-- `deferred` はリンクされた通常タスクへジャンプできる
-- ラウンドの履歴として、同じ PR に何ラウンド（R1, R2, …）レビューが走り、どの head を見たかを出す
+- 自分が fixed を宣言した指摘には、無効の「確認した」と、確認できない理由を添える
+- 繰り延べと取り下げは行の中に理由の入力欄を開き、理由を `note` として送る。繰り延べの理由は任意で、取り下げの理由は画面で必須にする。API は `note` を任意のまま受ける
+- `deferred` の行は、繰り延べ先のタスクの番号をタスク詳細へのリンクで出す
+- 開いた行には最後の遷移を 1 件出し、行のメニューから全部の遷移履歴に切り替えられる
+- 内容を直した指摘には「編集済み」の印を出し、直した時刻を印の title に出す。画面から内容を直す操作は持たない（直すのは CLI と API）
+- 起票の下書きを抱えたまま「PR の一覧」へ戻ろうとすると確認を挟み、タブを閉じる・再読み込みは `beforeunload` で止める。ブラウザの「戻る」は確認しない
+- 「GitHub で開く」は PR 行のホスト（`host`）のロゴと名前で出す。PR 行の `html_url` があればそれを開き、無ければホストとリポジトリから URL を組む。知らないホストでも `html_url` があれば、ロゴと名前なしの「ホストで開く」を出す
+- レビュアーの絞り込みはラウンドの一覧から当てる。ラウンドが届くまでは読み込み中を出し、取得に失敗したら理由と再試行を出す（条件に合う指摘が無いとは言わない）
 
-遷移規則は画面に持たない。`lib/review-findings.ts` の `findingActions` は `available_actions` にラベルを付けるだけ、`mergeVerdict` は `gate` に見出しと説明を付けるだけである。
+遷移規則は画面に持たない。`lib/review-findings.ts` の `findingActionButtons` は `available_actions` にラベルと並びを付けるだけ、`mergeGateView` は `gate` に見出しと満たしていない条件の文を付けるだけである。
 
 ### マージ可否の表示
 
-次の 6 つを集計の `gate` で出し分ける。画面は判定を再計算しない。判定は「可」以外へ落とす方向にだけ使い、「可」の保証には使わない。
+次の 6 つを集計の `gate` で出し分ける。画面は判定を再計算しない。判定は「可」以外へ落とす方向にだけ使い、「可」の保証には使わない。出すのは満たしていない条件だけで、満たしている条件と条件の説明文は出さない。
 
-| 表示 | `gate` | 内容 |
-|---|---|---|
-| リポジトリ未確定 | `unlinked` | GitHub 連携が無い。ゲートとして扱ってよい表示ではない |
-| 未レビュー | `unreviewed` | ラウンドが 0 件 |
-| マージ不可（残数つき） | `blocked` | 未解決の High・Medium がある |
-| レビューが古い | `outdated` | キャッシュ済みの現在 head と最新ラウンドの `head_sha` が不一致。可を出さない |
-| 鮮度不明 | `stale_unknown` | キャッシュが無い（ジョブが一度も走っていない・メタ取得に失敗した）。可を出さない |
-| マージ可 | `ready` | GitHub を最後に確認した時刻を必ず併記する |
+| 表示 | `gate` | 満たしていない条件 | 行のボタン |
+|---|---|---|---|
+| リポジトリ未確定 | `unlinked` | GitHub 連携が無く、どの PR を見た集計か決まらない。ゲートとして扱ってよい表示ではない | なし |
+| 未レビュー | `unreviewed` | ラウンドが 0 件 | 指摘を起票 |
+| マージ不可 | `blocked` | 未解決の High・Medium の件数と、そのうちの承認待ち（fixed）の件数 | 未解決を見る |
+| レビューが古い | `outdated` | キャッシュ済みの現在 head と最新ラウンドの `head_sha` が不一致。現在 head をホストのコミットへのリンクで出す | 指摘を起票 |
+| 鮮度不明 | `stale_unknown` | キャッシュが無い（ジョブが一度も走っていない・メタ取得に失敗した） | なし |
+| マージ可 | `ready` | なし。GitHub を最後に確認した時刻を併記する | なし |
 
-判断の材料として、レビューした commit（手元の HEAD と見比べれば、レビュー後に積まれたコミットに気づける）、集計対象のリポジトリ（空を含む）、オーナー代行での棄却件数（あれば）、GitHub の確認時刻を並べる。
+代行での棄却の件数は、件数があるときだけ、どの表示でも最後に 1 行で出す。代行の条件はオーナーと `Admin` が除名で作れるので、マージ可否を読む場所に痕跡を残す。集計対象のリポジトリは詳細の見出しに出す。
 
 ## 未実装と既知の制限
 
 ### PR の指定
 
-読み取りの PR 選択に `host` / `host_url` / `pull_request_id` を足し、同名リポジトリ・同番 PR の候補が複数あるときに 409 で再指定を求める規則が無い。`reviews` がホストと PR 行への参照を持たないので、現在は `repo` + `pr` だけで対象が決まり、ホストは区別しない。CLI の `--host` / `--host-url` / `--pull-request-id` も無い。設計は[Git ホスティング連携のホストまで含めた PR の指定](/dev/features/tasks/github-tasks#ホストまで含めた-pr-の指定)に書く。
-
-`reviews` は `pull_request_id` を持たない。`integration_id` / `repo_owner` / `repo_name` / `pr_number` / `pr_title` / `pr_author` を PR 行へ移して `(pull_request_id, round)` で採番する移行が残っており、レビュー側と PR 行は自然キーで結んでいる。`host` / `host_url` を含めた結合は GitLab 対応時に行う。
+読み取りの PR 選択に `pull_request_id` が無い。対象は `repo` + `host` + `host_url` + `pr` で決まる。CLI の `--pull-request-id` も無い。設計は[Git ホスティング連携のホストまで含めた PR の指定](/dev/features/tasks/github-tasks#ホストまで含めた-pr-の指定)に書く。
 
 ### 範囲外
 
@@ -401,10 +513,20 @@ PR 単位の読み取りの規則は次のとおりである。
 | GitHub インラインコメントの取り込み・同期 | resolved 状態の判定の元が 2 つになり、どちらを信じるかが決まらなくなる。#587 型の過去データも移行しない |
 | deferred のプロジェクト横断ビュー | 溜まっている deferred（Low/Nit）の件数と一覧は無く、画面はプロジェクト単位である。テナント横断の集計エンドポイントを足してから行う |
 | 自己レビューの機械的な禁止 | GitHub の PR 作者と task の利用者を同定する仕組み（利用者への GitHub アカウント紐付け）が要る。ゲートの信頼境界として明記するに留め、禁止は branch protection の必須レビュワーで担保する |
-| リポジトリ改名への追従 | ラウンドの保存値は owner / name の文字列で、`github_integrations` も数値の repository id を持たない。GitHub 側でリポジトリや org を改名して再連携すると、同じリポジトリなのに別リポジトリ扱いになり、旧ラウンドが一覧・集計の既定の視界から外れる。`repo` の絞り込みで読むことはできる。追従するには id 列の追加と連携フローの改修が要るので、別の変更として扱う |
+| リポジトリ改名への追従（GitHub） | GitHub の連携行は数値の repository id を持たず、配信を owner / name で連携行に結ぶので、GitHub 側でリポジトリや org を改名すると連携ごと結ばれなくなる。改名して選び直すと、同じリポジトリなのに別リポジトリ扱いになり、旧ラウンドが一覧・集計の既定の視界から外れる。`repo` の絞り込みで読むことはできる。追従するには id 列の埋め込みと連携・受信の改修が要るので、別の変更として扱う。Forgejo と GitLab は改名に追従し、旧ラウンドも新しい名前へ移す |
+| Web からの引き継ぎ操作 | 入口は API と CLI だけである。出どころは履歴の `note` とラウンドの総評として既存の画面に出る。画面の入力・確認・エラー表示は別途足す |
+| 写しだけの PR の一覧表示 | Web の PR 一覧では、写しだけの PR のラウンド数が「R0」と表示される |
+| 引き継ぎ時の通知文言の出し分け | 通知の文言・宛先は起票と同じで、写しを区別しない。Webhook の payload は `carried_by` / `carried_from` で区別できる。元の作成者には自分名義のラウンドの通知が届く |
 | ラウンドの取り消し（void） | 誤った PR 番号へ出したラウンドを消す手段は用意しない。ラウンドは「どの head を見た時点の判断か」の記録で、追記不可・削除不可がモデルの根幹である。誤投の実害は指摘を `rejected` へ落とせば消え、ラウンドそのものは「そういうレビューがあった」記録として残す |
 
 要約コメントと Approve の範囲外は[要約コメントと Approve の未実装と既知の制限](/dev/features/review-findings/github-comment#未実装と既知の制限)に書く。
+
+### 改名で移さない行
+
+Forgejo と GitLab の改名で移すのは、ラウンドと PR の行だけである。コミットの行（`forge_commits`）とブランチのリンク（`forge_branch_links`）は旧い名前のまま残る。
+
+- タスクの Forge 欄のコミットは、旧い名前の行のまま出る。改名の後に同じコミットが届くと新しい名前の行ができ、同じ SHA のコミットが二つ並びうる。PR のコミット一覧を読み直すと、PR のコミットの結び付きは新しい行へ移り、旧い行には PR が出なくなる。
+- タスクの Forge 欄のブランチは、旧い名前のリンクのまま出る。PR の行とは名前で結ぶので、改名の前に結んだブランチには PR が出なくなる。改名の後のブランチ削除の配信は新しい名前で届くので、旧い名前のリンクは消えない。
 
 ### テストが無い受け入れ条件
 
@@ -480,3 +602,22 @@ PR 単位の読み取りの規則は次のとおりである。
 | 2026-10-10 | マージ可になったら、最新ラウンドの作成者本人の名義で PR を Approve する。条件は要約コメントの「マージ可」と同じ 1 か所（`merge_ready`）に寄せる。トークンは GitHub App のユーザー認可で取り、ログイン用の OAuth App の scope は広げない。未連携のときは承認しない。重複の確認は DB 列ではなく GitHub のレビュー一覧（本人の ID・同じ commit）で見る。取り消しは範囲外とする | コメントと承認を食い違わせない。集計 API の `mergeable` は鮮度を見ないので使わない。bot の承認は必須承認数に数えられうるので、空のラウンドで GitHub 側の承認まで満たせる。本人の名義なら、PR 作者は自分の PR を承認できない・write 権限が要る・Code Owners といった GitHub の規則がそのまま効く。OAuth App の scope を広げるとログインで全リポジトリへの書き込みを求めることになる。bot で代わりに承認すると「連携しない」だけで空ラウンドの穴が開く |
 | 2026-10-10 | 承認は `commit_id` を明示し、取り下げ済みの承認がある commit にも出し直さない | 省くと GitHub は最新の commit に付けるので、判定と投稿の間に push されるとレビューしていない commit を承認する。人が取り下げた直後の遷移で承認し直して争わない |
 | 2026-10-18 | PR 一覧に `blocking_fixed`（High / Medium かつ fixed の件数）を足し、バッジですべて fixed の PR を「N 件が承認待ち」として未対応と分ける（TASK-302）。`blocking` / `unresolved` の値と意味はマージ判定と同じ集計のまま変えない | 確認待ちだけの PR が修正の要る PR と同じ赤で出ており、iOS は PR ごとに指摘一覧を読み直して fixed を数えていた |
+| 2026-11-11 | PR 一覧の「PR の状態」の既定を Open だけにし、Open の PR が無い一覧では「すべて」で開く（TASK-503）。状態の絞り込みは引き続き URL に載せない | マージ済み PR が溜まると一覧の大半を占め、多くの場合に見たいのは Open の PR である。webhook を受けていない CLI 運用では全件が `unknown` なので、Open 固定だと一覧が空になる。URL に載せると共有リンクの意味（`pr` で指す PR を開く）と絡み、既定は「開き直すと戻る」で足りる |
+| 2026-11-12 | URL の `page` が Open の一覧には無く「すべて」の一覧なら在るときは、開いた直後の「PR の状態」を「すべて」にする（TASK-503） | 状態の絞り込みは URL に載らないので、「すべて」でページを送った URL を開き直すと Open の一覧で数えることになり、在るページを「ありません」と言って最後のページへ寄せていた。状態を URL に載せずに、共有した側の一覧へ辿り着けるようにする |
+| 2026-11-14 | 未解決の High / Medium があり head が新しいとき、指摘を出した本人の名義で PR に変更要求（`REQUEST_CHANGES`）を出す（TASK-518）。承認していなくても出す。目印は承認の取り消しと共用する。画面・API・CLI には入口を足さず、Approve と同じく要約ジョブが自動で行う | Approve だけだと、指摘が残る PR は GitHub 上でレビュー待ちのままで、承認の有無でしか状態が変わらない。出す人を指摘を出した本人にすると、GitHub の表示と指摘の持ち主が合う。目印を共用すれば、承認し直しと再レビュー待ちの判定をそのまま使える。手で押す入口は API・権限・画面・CLI が増え、Approve と非対称になる |
+| 2026-11-15 | 出し直した PR への指摘の引き継ぎは、未解決の指摘を引き継ぎ先の新しいラウンドへ写し、元の PR の記録は変えない（TASK-495）。写しのラウンドの作成者と head は元のままにし、レビューには数えない。位置はそのまま写す。引き継ぎ元は同じプロジェクトの中に限る。入口は API と CLI だけにして、Web の操作は作らない | ラウンドは「どの head を見た判断か」の記録で、追記・削除しないのがモデルの根幹である。作成者を引き継いだ人にすると、PR の作者が自分で引き継いで High を棄却でき、マージ基準を迂回できる。写しをレビューに数えると、同じ commit で出し直した PR が誰もレビューしていないのに「可」になり、元の作成者の名義で Approve される。別プロジェクトは権限・PAT の束縛・作成者の在籍が別で、許さない。Web の操作は同時に進む画面の変更と衝突するので、API を用意して後から足す |
+| 2026-11-15 | 写しには大元の指摘 ID を外部キーとは別に保持し、引き継ぎ先の元の指摘とも重複を判定する。PR 一覧の最終レビュー時刻は写しを除き、写しだけなら null とする | 参照先の削除で引き継ぎの鎖が切れても、複数経路の引き継ぎで同じ指摘が増えない。写しの作成はレビューの実施時刻を更新しない。元の指摘の共有ロックを先に取り、採番のプロジェクト行を後にロックすることで、状態遷移と引き継ぎのロック順が揃い、循環待ちを防ぐ |
+| 2026-11-17 | PR 一覧の検索語を `q` に、利用者が選んだ「PR の状態」を `pr_state` に載せる（TASK-474）。選んでいなければ載せず、TASK-503 の既定の決め方で開く。TASK-503 の「状態は URL に載せない」を改める | 載せないと、再読み込みで絞り込みが消える。`page` の意味が状態に依るので、状態が無いとページを推測で補うことになる。選んだときだけ載せれば、`pr` だけの共有リンクは今と同じに開く |
+| 2026-11-22 | 画面を PR の一覧（`/reviews`）と PR の詳細（`/reviews/{pr}`）の 2 画面に分け、指摘をファイルごとにまとめる（TASK-585）。旧 URL の `?pr=` は詳細へ転送する | 1 画面に PR の一覧・マージ可否・絞り込み・起票・指摘を並べていて、レビューが溜まると見にくかった。投稿済みの要約コメントと通知メールのリンクは旧 URL のまま残る |
+| 2026-11-22 | 指摘の状態と重大度の絞り込みを集合にし、URL にはカンマ区切りで載せる | 「未解決」は open・fixing・fixed の 3 つを同時に見るので、単一値では表せない。旧 URL の単一値はそのまま読める |
+| 2026-11-22 | マージ可否の表示は、満たしていない条件だけを出す。オーナー代行での棄却の件数は、件数があるときだけ残す | 満たしている条件と説明文が並ぶと、直すものが埋もれる。代行の条件はオーナー自身が作れるので、可否を読む場所に痕跡を残す決まりは変えない |
+| 2026-11-22 | 取り下げの理由は画面で必須にし、繰り延べの理由は任意にする。API の `note` は任意のまま変えない | 取り下げは指摘を対応しないと決める操作で、理由が無いと後から判断を追えない。CLI と MCP は今も理由なしで遷移を送れる |
+| 2026-11-22 | PR 一覧の行に `unresolved_fixed`・`repository`・`host`・`html_url` を足す | 一覧の High・Medium / Low・Nit / 承認待ちの 3 列を同じ数え方にするには、全重大度の fixed の数が要る。ホストのロゴと PR・コミットへのリンクは PR 行のホストから決める |
+| 2026-11-22 | 指摘を出した人が、`open` の間だけ内容（題・本文・位置）を直せるようにする（TASK-577）。重大度は直せない（送れば 400）。口は状態遷移の PATCH と分けて `…/review-findings/{id}/content` に置き、変わった欄ごとの前後を `review_finding_edits` に残す。応答には `edited_at` を足し、画面は「編集済み」の印だけを出す | 出した後に誤りに気づいても、取り下げて出し直すしかなかった。状態遷移の PATCH は `state` が必須で、主体の規則（`write:review` を持つ誰でも、一部はレビュー側）も直しの主体（その指摘のラウンドの作成者）と違うので、混ぜると要求の型と権限の規則がどちらも濁る。履歴を遷移の表に混ぜると、`from_state` が NULL の行を起票と読む規則が崩れる。`open` に限るのは、着手や修正の宣言の後に中身が変わると記録が食い違うため。重大度を外すのは、マージ可否を決める重さを出し直しの記録を経ずに動かせないようにするため |
+| 2026-12-03 | CLI の接続設定からプロファイルを廃止し、行き先（`api_url`・`tenant`・`project`）は `.koyori-task.yaml`、資格情報はホームの `hosts.<api_url>.token` に分ける（TASK-640）。保存したトークンは保存したときの `api_url` にしか送らない | プロファイルは接続先とトークンを組で選ぶ仕組みで、リポジトリごとの行き先とトークンの置き場が混ざり、新しいメンバーの初期設定と CI の設定が分かりにくかった。リポジトリに行き先だけを書けば `task auth login` 1 回で使い始められ、別のホストを指すリポジトリでも手元のトークンは送られない |
+| 2026-12-07 | `head_sha` は 40 桁に加えて 64 桁（SHA-256 の repo）も受ける（TASK-129、2026-12-09 に GitHub の経路も同じ規則へ寄せた）。規則は `common::validation::COMMIT_SHA_PATTERN` の一か所に置き、API の schema、CLI、MCP、画面は同じ字を使う | Forgejo と GitLab の repo は SHA-256 を持ちうる。どちらの形かは repo の性質で決まるので、forge を見分けずに両方を受ける。短縮 SHA を弾く理由（ゲートが `latest_head_sha` を厳密一致で比べる）は変わらず、64 桁も 64 桁のまま比べる |
+| 2026-12-07 | `reviews` に `host` / `host_url` を足し、一意制約をホスト込みにする。`repo` だけの読み取りは、現在の連携先、その PR の過去のホストが 1 つならそれ、の順で決め、2 つ以上なら 409 を返す（TASK-667） | GitHub から同じ `owner/name` の Forgejo へ移すと、同番 PR のラウンド・未解決件数・要約コメントの控えが混ざる。`repo` だけを渡す既存の CLI・MCP・スキルが引数を変えずに動くよう、現在の連携先を優先する |
+| 2026-12-09 | GitHub の PR でも、64 桁の head とレビューした 64 桁の commit を厳密一致で比べ、一致すれば要約に「マージ可」と書いてその 64 桁を指定して Approve する（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。比べは文字列の厳密一致のままで、40 桁目までが同じ別の commit は一致しない |
+| 2026-12-11 | `reviews` は `pull_request_id` で PR 行を指し、題・作者・head は PR 行だけに持つ。連携の無いラウンドは空のリポジトリの行の PR 行を指す。作者へ後から知らせたかどうかは `author_notified_at` に持つ（TASK-701） | PR を値で指す 6 列と、ラウンドに保存した PR 情報が、PR 行と二重になっていた |
+| 2026-12-12 | Forgejo と GitLab の改名の追従で、連携行の名前と同じ transaction で、そのプロジェクトの旧い名前のラウンドと PR の行も新しい名前へ移す。同じプロジェクト・同じホスト（`host` / `host_url`）の行だけを移し、新しい名前で同じ PR 番号の行が既にあれば旧い行は残す | ラウンドは名前で引くので、連携行だけを書き換えると改名の前のラウンドが既定の視界から外れ、マージ可否と未解決の件数が変わる。変わらない番号で引く形は、連携を解除すると `integration_id` が `NULL` になる行と、選び直しで別のリポジトリのラウンドが混ざる行で崩れる。コミットの行とブランチのリンクは移さない（[改名で移さない行](#改名で移さない行)） |
+| 2026-12-15 | 代行での取り下げをテナント `Admin` にも開ける。ゲートを守らない相手に `Admin` を加える（2026-08-26 と 2026-08-28 の決定を改める。TASK-732） | オーナーが居ないと、退会した人の誤った指摘を取り下げられる人が居ない。`Admin` は `Member` を除名して条件を自分で作れるが、オーナーと同じく件数と遷移履歴に残る |

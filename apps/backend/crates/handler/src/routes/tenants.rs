@@ -1,4 +1,4 @@
-use axum::middleware;
+use axum::{extract::DefaultBodyLimit, middleware};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -12,14 +12,26 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(crate::handlers::bots::list_bot_tokens))
         .routes(routes!(crate::handlers::bots::create_bot_token))
         .routes(routes!(crate::handlers::bots::revoke_bot_token))
+        .routes(routes!(
+            crate::handlers::tenant_audit_logs::list_tenant_audit_logs
+        ))
         .routes(routes!(crate::handlers::tenants::list_tenants))
+        .routes(routes!(crate::handlers::tasks::get_task_by_display_ids))
         .routes(routes!(crate::handlers::tenants::create_tenant))
         .routes(routes!(crate::handlers::tenants::get_tenant))
         .routes(routes!(crate::handlers::tenants::update_tenant))
+        .merge(
+            OpenApiRouter::new()
+                .routes(routes!(crate::handlers::tenants::upload_tenant_icon))
+                .layer(DefaultBodyLimit::max(service::tenant_icon::BODY_LIMIT)),
+        )
         .routes(routes!(crate::handlers::tenants::delete_tenant))
         .routes(routes!(crate::handlers::auth_2fa::set_tenant_require_2fa))
         .routes(routes!(crate::handlers::tenant_members::get_user_profile))
         .routes(routes!(crate::handlers::schedule::get_schedule))
+        .routes(routes!(crate::handlers::schedule::get_unscheduled))
+        .routes(routes!(crate::handlers::schedule::get_unscheduled_count))
+        .routes(routes!(crate::handlers::schedule::get_schedule_relations))
         .nest(
             "/{tenant_id}/drive/folders",
             crate::routes::drive::tenant_folder_routes(),
@@ -59,6 +71,11 @@ pub fn routes() -> OpenApiRouter<AppState> {
                 .routes(routes!(crate::handlers::projects::get_project))
                 .routes(routes!(crate::handlers::projects::update_project))
                 .routes(routes!(crate::handlers::projects::delete_project))
+                .merge(
+                    OpenApiRouter::new()
+                        .routes(routes!(crate::handlers::projects::upload_project_icon))
+                        .layer(DefaultBodyLimit::max(service::icon_image::BODY_LIMIT)),
+                )
                 .nest(
                     "/{project_id}/reviews",
                     crate::routes::reviews::review_routes(),
@@ -97,6 +114,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
                         .routes(routes!(crate::handlers::tasks::list_tasks))
                         .routes(routes!(crate::handlers::tasks::create_task))
                         .routes(routes!(crate::handlers::task_extensions::search_tasks))
+                        .routes(routes!(crate::handlers::task_extensions::list_task_facets))
                         .routes(routes!(crate::handlers::task_extensions::similar_tasks))
                         .routes(routes!(crate::handlers::task_extensions::bulk_update_tasks))
                         .routes(routes!(crate::handlers::tasks::bulk_create_tasks))
@@ -109,6 +127,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
                         .routes(routes!(crate::handlers::tasks::add_assignee))
                         .routes(routes!(crate::handlers::tasks::update_assignee))
                         .routes(routes!(crate::handlers::tasks::remove_assignee))
+                        .routes(routes!(crate::handlers::tasks::complete_assignee))
+                        .routes(routes!(crate::handlers::tasks::reopen_assignee))
                         .routes(routes!(crate::handlers::tasks::list_relations))
                         .routes(routes!(crate::handlers::tasks::add_relation))
                         .routes(routes!(crate::handlers::tasks::remove_relation))
@@ -117,6 +137,15 @@ pub fn routes() -> OpenApiRouter<AppState> {
                         .routes(routes!(crate::handlers::task_comments::update_comment))
                         .routes(routes!(crate::handlers::task_comments::delete_comment))
                         .routes(routes!(crate::handlers::task_comments::list_activities))
+                        .routes(routes!(
+                            crate::handlers::task_description_revisions::list_task_description_revisions
+                        ))
+                        .routes(routes!(
+                            crate::handlers::task_description_revisions::get_task_description_revision
+                        ))
+                        .routes(routes!(
+                            crate::handlers::task_description_revisions::delete_task_description_revision
+                        ))
                         .routes(routes!(crate::handlers::reactions::add_task_reaction))
                         .routes(routes!(crate::handlers::reactions::remove_task_reaction))
                         .routes(routes!(
@@ -130,6 +159,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
                         .routes(routes!(crate::handlers::forge::get_task_forge))
                         .routes(routes!(crate::handlers::forge::link_task_pull_request))
                         .routes(routes!(crate::handlers::forge::unlink_task_pull_request))
+                        .routes(routes!(crate::handlers::forge::set_task_pull_request_role))
                         .routes(routes!(crate::handlers::forge::delete_task_forge_branch))
                         .routes(routes!(crate::handlers::time_tracking::get_time_summary))
                         .routes(routes!(crate::handlers::time_tracking::list_time_logs))
@@ -215,8 +245,30 @@ pub fn routes() -> OpenApiRouter<AppState> {
                         .routes(routes!(crate::handlers::labels::import_labels)),
                 )
                 .nest(
+                    "/{project_id}/documents",
+                    OpenApiRouter::<AppState>::new()
+                        .routes(routes!(crate::handlers::documents::search_documents)),
+                )
+                .nest(
+                    "/{project_id}/task-types",
+                    OpenApiRouter::<AppState>::new()
+                        .routes(routes!(crate::handlers::task_types::list_task_types))
+                        .routes(routes!(crate::handlers::task_types::create_task_type))
+                        .routes(routes!(crate::handlers::task_types::update_task_type))
+                        .routes(routes!(crate::handlers::task_types::reorder_task_types))
+                        .routes(routes!(crate::handlers::task_types::delete_task_type)),
+                )
+                .nest(
                     "/{project_id}/github",
                     crate::routes::github::tenant_github_routes(),
+                )
+                .nest(
+                    "/{project_id}/forgejo",
+                    crate::routes::forgejo::tenant_forgejo_routes(),
+                )
+                .nest(
+                    "/{project_id}/gitlab",
+                    crate::routes::gitlab::tenant_gitlab_routes(),
                 ),
         )
         .nest(
@@ -232,9 +284,18 @@ pub fn routes() -> OpenApiRouter<AppState> {
         )
 }
 
-/// 招待の受け手側の口（`/v1/invitations`）。テナントはトークンから決まるので tenant_id を取らない。
+/// 招待の受け手向けエンドポイント（`/v1/invitations`）。
 pub fn invitation_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::<AppState>::new()
+        .routes(routes!(
+            crate::handlers::tenant_invitations::list_my_invitations
+        ))
+        .routes(routes!(
+            crate::handlers::tenant_invitations::accept_my_invitation
+        ))
+        .routes(routes!(
+            crate::handlers::tenant_invitations::decline_invitation
+        ))
         .routes(routes!(
             crate::handlers::tenant_invitations::preview_invitation
         ))

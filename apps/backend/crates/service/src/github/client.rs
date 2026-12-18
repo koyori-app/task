@@ -1,10 +1,9 @@
 //! アプリ設定から GitHub App クライアントを組み立てる。
 
 use common::settings::GithubAppSettings;
-use entity::github_integrations;
 use forge_github::{GithubApp, GithubAppCredentials, GithubAppOAuthCredentials};
 use reqwest::Client;
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, prelude::Uuid};
+use sea_orm::{DatabaseConnection, prelude::Uuid};
 
 use crate::forge::events::ForgeRepo;
 use crate::forge::pull_requests::PullRequestSnapshot;
@@ -121,9 +120,7 @@ pub async fn fetch_pull_request(
     repo: &ForgeRepo,
     number: i32,
 ) -> Result<PullRequestSnapshot, anyhow::Error> {
-    let integration = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(db)
+    let integration = crate::forge::integration::find_github_for_project(db, project_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))?;
     let token =

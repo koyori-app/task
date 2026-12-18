@@ -26,6 +26,7 @@ vi.mock('@/lib/api-vue-query', async (importOriginal) => {
   };
 });
 
+import EmojiIconPicker from '../EmojiIconPicker.vue';
 import ProjectSettingsView from '../ProjectSettingsView.vue';
 import type { components } from '@/generated/api';
 
@@ -42,17 +43,25 @@ const sampleProject: ProjectResponse = {
   description: 'Shared project',
   key: 'ALPHA',
   is_personal: false,
+  inherit_tenant_members: true,
   icon_emoji: '🎨',
   icon_url: null,
   personal_owner_id: null,
 };
 
-function mountView(options: { searchSection?: string } = {}) {
+function mountView(
+  options: { searchSection?: string; canManage?: boolean; project?: ProjectResponse } = {},
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return mount(ProjectSettingsView, {
-    props: { tenantId: TENANT_UUID, tenantSlug: 'acme', project: sampleProject },
+    props: {
+      tenantId: TENANT_UUID,
+      tenantSlug: 'acme',
+      project: options.project ?? sampleProject,
+      canManage: options.canManage ?? true,
+    },
     global: {
       plugins: [[VueQueryPlugin, { queryClient }]],
       provide:
@@ -88,12 +97,39 @@ function clickBodyButton(label: string) {
   button.click();
 }
 
+function iconTrigger() {
+  const trigger = document.body.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]');
+  if (!trigger) throw new Error('icon picker trigger not found');
+  return trigger;
+}
+
+/** アイコンのパネルを開き、開いたパネルを返す。 */
+async function openIconPanel() {
+  iconTrigger().click();
+  const panel = await vi.waitFor(() => {
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    if (!dialog || dialog.hidden) throw new Error('icon panel is not open');
+    return dialog;
+  });
+  await flushPromises();
+  return panel;
+}
+
 describe('ProjectSettingsView', () => {
   beforeEach(() => {
     updateMutateAsync.mockReset();
     deleteMutateAsync.mockReset();
     navigateMock.mockReset();
     document.body.innerHTML = '';
+    // IconPicker はパネルを開くと絵文字データを fetch で読む。単体テストから外へ要求を出さない
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.reject(new Error('fetch is disabled in unit tests'))),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('一般セクション: 既存値をプリフィルし、保存で PUT を送る', async () => {
@@ -157,13 +193,14 @@ describe('ProjectSettingsView', () => {
     mountView();
     await flushPromises();
 
-    // アイコンの選択は開閉の無い格子。「アイコンなし」はその下にある
-    const clearButton = [...document.body.querySelectorAll('button')].find(
-      (b) => b.textContent?.trim() === 'アイコンなし',
+    const panel = await openIconPanel();
+    const clearButton = [...panel.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === 'なしにする',
     );
     expect(clearButton).toBeTruthy();
     clearButton!.click();
     await flushPromises();
+    expect(iconTrigger().getAttribute('aria-label')).toBe('アイコンを選択: 未設定');
 
     await formEl().trigger('submit');
     await flushPromises();
@@ -172,6 +209,47 @@ describe('ProjectSettingsView', () => {
       params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
       body: { name: 'Team Alpha', description: 'Shared project', clear_icon_emoji: true },
     });
+  });
+
+  it('おすすめから選んで保存すると icon_emoji を送る', async () => {
+    updateMutateAsync.mockResolvedValue({ ...sampleProject, icon_emoji: '🚀' });
+    mountView();
+    await flushPromises();
+
+    const panel = await openIconPanel();
+    const heading = [...panel.querySelectorAll('[role="group"]')].find(
+      (group) =>
+        document.getElementById(group.getAttribute('aria-labelledby') ?? '')?.textContent ===
+        'おすすめ',
+    );
+    expect(heading).toBeTruthy();
+    // セルの名前はデータの読み込み前後で変わるので、中の文字（絵文字）で探す
+    const rocket = [...heading!.querySelectorAll('button')].find(
+      (b) => b.textContent?.trim() === '🚀',
+    );
+    expect(rocket).toBeTruthy();
+    rocket!.click();
+    await flushPromises();
+    expect(panel.hidden).toBe(true);
+
+    await formEl().trigger('submit');
+    await flushPromises();
+
+    expect(updateMutateAsync).toHaveBeenCalledWith({
+      params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
+      body: { name: 'Team Alpha', description: 'Shared project', icon_emoji: '🚀' },
+    });
+  });
+
+  it('外側の「アイコンなし」ボタンは無い（外す操作はパネルの「なしにする」）', async () => {
+    mountView();
+    await flushPromises();
+
+    const buttons = [...document.body.querySelectorAll('button')].filter(
+      (b) => b.textContent?.trim() === 'アイコンなし',
+    );
+    expect(buttons).toHaveLength(0);
+    expect(iconTrigger().getAttribute('aria-label')).toMatch(/^アイコンを選択: /);
   });
 
   it('キーは読み取り専用で表示される', async () => {
@@ -247,5 +325,225 @@ describe('ProjectSettingsView', () => {
     const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
     const activeNav = nav.querySelector('button[aria-current="true"]');
     expect(activeNav?.textContent).toContain('一般');
+  });
+
+  it('403 は権限不足と明記する', async () => {
+    updateMutateAsync.mockRejectedValue({ response: { status: 403 } });
+    mountView();
+    await flushPromises();
+
+    await formEl().trigger('submit');
+    await flushPromises();
+
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+      'プロジェクトの設定を変更できるのは、テナントのオーナーと Admin だけです。',
+    );
+    expect(document.body.textContent).not.toContain('プロジェクトを更新できませんでした');
+  });
+
+  describe('プロジェクトを管理できない人（canManage: false）', () => {
+    function navLabels() {
+      const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
+      return [...nav.querySelectorAll('button')].map((b) => b.textContent?.trim());
+    }
+
+    it('一般は読み取りだけで、保存の入力も保存ボタンも出さず、案内文を出す', async () => {
+      mountView({ canManage: false });
+      await flushPromises();
+
+      expect(document.body.querySelector('form')).toBeNull();
+      expect(document.body.querySelector('#name')).toBeNull();
+      expect(
+        [...document.body.querySelectorAll('button')].some((b) =>
+          b.textContent?.includes('変更を保存'),
+        ),
+      ).toBe(false);
+      const main = document.body.textContent ?? '';
+      expect(main).toContain('Team Alpha');
+      expect(main).toContain('Shared project');
+      expect(main).toContain('ALPHA');
+      expect(document.body.querySelector('[role="status"]')?.textContent).toContain(
+        '名前・説明・アイコンを変更できるのは、テナントのオーナーと Admin だけです。',
+      );
+    });
+
+    it('ナビに「削除」が無く、削除の確認も出せない', async () => {
+      mountView({ canManage: false });
+      await flushPromises();
+
+      expect(navLabels()).not.toContain('削除');
+      expect(navLabels()).toContain('ワークフロー');
+      expect(document.body.querySelector('button[aria-label="プロジェクトを削除"]')).toBeNull();
+    });
+
+    it('他の節（ワークフローなど）へは切り替えられる', async () => {
+      mountView({ canManage: false });
+      await flushPromises();
+
+      const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
+      const workflow = [...nav.querySelectorAll('button')].find((b) =>
+        b.textContent?.includes('ワークフロー'),
+      );
+      workflow!.click();
+      await flushPromises();
+
+      expect(nav.querySelector('button[aria-current="true"]')?.textContent).toContain(
+        'ワークフロー',
+      );
+    });
+
+    it('?section=danger で来ても、削除ではなく一般を出す', async () => {
+      mountView({ canManage: false, searchSection: 'danger' });
+      await flushPromises();
+
+      const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
+      expect(nav.querySelector('button[aria-current="true"]')?.textContent).toContain('一般');
+      expect(document.body.textContent).not.toContain(
+        'このプロジェクトとすべてのタスクを完全に削除します',
+      );
+    });
+
+    it('削除の節を開いたまま canManage が false になったら、一般へ戻る', async () => {
+      const wrapper = mountView({ canManage: true });
+      await flushPromises();
+      const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
+      [...nav.querySelectorAll('button')].find((b) => b.textContent?.includes('削除'))!.click();
+      await flushPromises();
+      expect(document.body.textContent).toContain(
+        'このプロジェクトとすべてのタスクを完全に削除します',
+      );
+
+      await wrapper.setProps({ canManage: false });
+      await flushPromises();
+
+      expect(nav.querySelector('button[aria-current="true"]')?.textContent).toContain('一般');
+      expect(document.body.textContent).not.toContain(
+        'このプロジェクトとすべてのタスクを完全に削除します',
+      );
+    });
+
+    it('対照: canManage が true なら、保存の入力と「削除」が出る', async () => {
+      mountView({ canManage: true });
+      await flushPromises();
+
+      expect(document.body.querySelector('#name')).not.toBeNull();
+      expect(navLabels()).toContain('削除');
+    });
+  });
+  describe('アイコンの画像', () => {
+    const uploadedUrl = 'https://task.example/api/v1/project-icons/project-icon-1.png';
+    const file = new File(['image'], 'icon.png', { type: 'image/png' });
+    let upload: ReturnType<typeof vi.fn>;
+
+    function picker(wrapper: ReturnType<typeof mountView>) {
+      return wrapper.getComponent(EmojiIconPicker);
+    }
+
+    beforeEach(() => {
+      upload = vi.fn(async () =>
+        Response.json({ ...sampleProject, icon_emoji: null, icon_url: uploadedUrl }),
+      );
+      vi.stubGlobal('fetch', upload);
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
+      vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+      updateMutateAsync.mockResolvedValue(sampleProject);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('選んだ画像は保存のときに PUT の後で multipart で送り、PUT では絵文字を変えない', async () => {
+      const wrapper = mountView();
+      await flushPromises();
+      picker(wrapper).props('onImageSelect')!(file);
+      await flushPromises();
+      expect(picker(wrapper).props('imageUrl')).toBe('blob:preview');
+      expect(upload).not.toHaveBeenCalled();
+
+      await formEl().trigger('submit');
+      await flushPromises();
+
+      expect(updateMutateAsync).toHaveBeenCalledWith({
+        params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
+        body: { name: 'Team Alpha', description: 'Shared project' },
+      });
+      const [url, request] = upload.mock.calls[0]!;
+      expect(url).toMatch(
+        new RegExp(`/v1/tenants/${TENANT_UUID}/projects/${sampleProject.id}/icon$`),
+      );
+      expect(request.method).toBe('POST');
+      expect(request.body.get('file')).toBe(file);
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview');
+      expect(picker(wrapper).props('imageUrl')).toBe(uploadedUrl);
+      expect(document.body.textContent).toContain('変更を保存しました');
+    });
+
+    it('画像を外して保存すると clear_icon_url を送る', async () => {
+      const wrapper = mountView({ project: { ...sampleProject, icon_url: uploadedUrl } });
+      await flushPromises();
+      expect(picker(wrapper).props('imageUrl')).toBe(uploadedUrl);
+      picker(wrapper).props('onImageRemove')!();
+      await formEl().trigger('submit');
+      await flushPromises();
+      expect(updateMutateAsync).toHaveBeenCalledWith({
+        params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
+        body: { name: 'Team Alpha', description: 'Shared project', clear_icon_url: true },
+      });
+      expect(upload).not.toHaveBeenCalled();
+    });
+
+    it('絵文字を選ぶと、選んでいた画像と保存済みの画像を外す', async () => {
+      const wrapper = mountView({ project: { ...sampleProject, icon_url: uploadedUrl } });
+      await flushPromises();
+      picker(wrapper).props('onImageSelect')!(file);
+      picker(wrapper).vm.$emit('update:modelValue', '🚀');
+      await flushPromises();
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview');
+      expect(picker(wrapper).props('imageUrl')).toBeNull();
+
+      await formEl().trigger('submit');
+      await flushPromises();
+      expect(updateMutateAsync).toHaveBeenCalledWith({
+        params: { path: { tenant_id: TENANT_UUID, id: sampleProject.id } },
+        body: {
+          name: 'Team Alpha',
+          description: 'Shared project',
+          icon_emoji: '🚀',
+          clear_icon_url: true,
+        },
+      });
+      expect(upload).not.toHaveBeenCalled();
+    });
+
+    it('2 MiB ちょうどは選べ、1 バイトでも超えると選べない', async () => {
+      const wrapper = mountView();
+      await flushPromises();
+      const limit = 2 * 1024 * 1024;
+      picker(wrapper).props('onImageSelect')!(new File([new Uint8Array(limit + 1)], 'big.png'));
+      await flushPromises();
+      expect(document.body.textContent).toContain('画像のサイズは 2 MiB までです。');
+      expect(picker(wrapper).props('imageUrl')).toBeNull();
+
+      picker(wrapper).props('onImageSelect')!(new File([new Uint8Array(limit)], 'ok.png'));
+      await flushPromises();
+      expect(document.body.textContent).not.toContain('画像のサイズは 2 MiB までです。');
+      expect(picker(wrapper).props('imageUrl')).toBe('blob:preview');
+    });
+
+    it('アップロードが 413 なら形式と大きさを案内し、保存済みとは出さない', async () => {
+      upload.mockResolvedValueOnce(new Response(null, { status: 413 }));
+      const wrapper = mountView();
+      await flushPromises();
+      picker(wrapper).props('onImageSelect')!(file);
+      await formEl().trigger('submit');
+      await flushPromises();
+      expect(document.body.textContent).toContain(
+        'PNG・JPEG（2 MiB まで）の画像を選んでください。',
+      );
+      expect(document.body.textContent).not.toContain('変更を保存しました');
+      // 選んだ画像は残し、もう一度保存できる
+      expect(picker(wrapper).props('imageUrl')).toBe('blob:preview');
+    });
   });
 });

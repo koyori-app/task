@@ -1,12 +1,21 @@
-import { describe, it, expect, vi, beforeAll } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { mount } from '@vue/test-utils';
 import ReviewFindingBody from '../ReviewFindingBody.vue';
+import { stubRenderServer } from '@/composables/__tests__/render-server-stub';
+import { resetRenderedComments } from '@/composables/useRenderedComment';
 
 // KFM 一式の初回 import は重く、混んだ box では最初の試験の既定 5s を食い潰す。
 // 先に温めて、どの試験が先頭に来ても刻切れせぬようにする
 beforeAll(async () => {
   await import('@/lib/markup-renderer');
 }, 30_000);
+
+// 描画はサーバの口（本物のプラグイン）で答える
+beforeEach(() => {
+  resetRenderedComments();
+  stubRenderServer();
+});
+afterEach(() => vi.unstubAllGlobals());
 
 /*
  * 指摘の本文は書き手の入れた文字であり、KFM (markup-renderer) の既存経路で
@@ -22,8 +31,8 @@ async function mountAndRender(body: string) {
   const wrapper = mount(ReviewFindingBody, {
     props: { body, findingId: 'f-1', tenant: 'acme' },
   });
-  // 動的 import → 非同期描画の完了を待つ (完了までは素のテキスト表示)。
-  // 初回は KFM 一式の import が挟まるため、既定 1s では足りないことがある
+  // サーバでの描画の完了を待つ (完了までは素のテキスト表示)。
+  // 初回は KFM 一式の初期化が挟まるため、既定 1s では足りないことがある
   await vi.waitFor(
     () => {
       expect(wrapper.find('div[data-review-finding-body]').exists()).toBe(true);
@@ -70,9 +79,12 @@ describe('ReviewFindingBody', () => {
     const html = wrapper.find('div[data-review-finding-body]').element.innerHTML;
     // 危うい物は要素・属性・scheme として残らない（生の HTML は字として見える）
     expect(html).not.toContain('<script');
-    expect(html).not.toContain('<img');
+    // 生の <img> は残らない。出る img は安全なリンクの先頭に足した favicon だけ
     expect(wrapper.find('script').exists()).toBe(false);
-    expect(wrapper.find('img').exists()).toBe(false);
+    const images = wrapper.findAll('img');
+    expect(images).toHaveLength(1);
+    expect(images[0]?.classes()).toContain('kfm-link-favicon');
+    expect(images[0]?.attributes('src')).toBe('/api/v1/favicons/example.com');
     expect(wrapper.find('[onerror]').exists()).toBe(false);
     expect(html).not.toContain('javascript:');
     expect(wrapper.text()).toContain('<script>alert(1)</script>');

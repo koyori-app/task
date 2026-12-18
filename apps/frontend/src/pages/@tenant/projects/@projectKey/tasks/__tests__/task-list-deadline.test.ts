@@ -9,7 +9,7 @@ enableAutoUnmount(afterEach);
 afterEach(() => vi.unstubAllGlobals());
 
 // 表（view=table）の期限の列で、完了の状態にある task を期限切れにしないことを確かめる。
-// 頁の組み立ては task-list-split-focus.test.ts と同じ。
+// 頁の組み立ては task-list-blocked.test.ts と同じ。
 const tenant = {
   id: 'tenant-1',
   display_id: 'acme',
@@ -35,6 +35,7 @@ const todo = {
   is_default: true,
   is_done_state: false,
   is_default_done: false,
+  category: 'todo',
 };
 const done = {
   ...todo,
@@ -44,6 +45,7 @@ const done = {
   is_default: false,
   is_done_state: true,
   is_default_done: true,
+  category: 'done',
 };
 
 // 期限は遠い過去に置き、今が何日でも未完了の物は超過になるようにする
@@ -128,7 +130,6 @@ function mountTable() {
         CreateTaskDialog: true,
         ClientOnly: true,
         TaskDetailOverlay: true,
-        TaskDetailPane: true,
       },
     },
   });

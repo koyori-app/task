@@ -17,25 +17,16 @@ use sea_orm::{
 use crate::error::AppError;
 use entity::{
     project_members, projects, task_activities, task_assignees, task_comments, tasks,
-    tenant_members, tenants, users,
+    tenant_members, users,
 };
 
 /// そのプロジェクトで、メンションの宛先にしてよい（名前を出してよい）者。
-/// 通知の境と同じ: プロジェクトに入れる者（`project_accessible_user_ids`）とテナント owner。
+/// 通知の境と同じ: プロジェクトに入れる者（`project_accessible_user_ids`）。
 pub async fn mention_audience<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
 ) -> Result<HashSet<Uuid>, AppError> {
-    // メンバー未指定のプロジェクトはテナントメンバー全員が対象になる（#568）
-    let mut audience = crate::access::project_accessible_user_ids(db, project_id).await?;
-    if let Some(project) = projects::Entity::find_by_id(project_id).one(db).await?
-        && let Some(tenant) = tenants::Entity::find_by_id(project.tenant_id)
-            .one(db)
-            .await?
-    {
-        audience.insert(tenant.owner_id);
-    }
-    Ok(audience)
+    crate::access::project_accessible_user_ids(db, project_id).await
 }
 
 /// そのテナントに属している・属しておった者（`candidates` のうち）。
@@ -43,7 +34,7 @@ pub async fn mention_audience<C: ConnectionTrait>(
 /// **名前を返してよい範囲の境**はここ一つに置く。外れた者・テナントを抜けた者の行は
 /// `users` に残るが、テナントの所属の履歴は残らない（`tenant_members` は除名で行ごと消える）ので、
 /// 属しておった証拠を次の足跡で引く（いずれも、そのテナントのプロジェクトの中に在る行）:
-/// 現在の所属（`tenant_members`）・オーナー（`tenants.owner_id`）・プロジェクトの明示のメンバー
+/// 現在の所属（`tenant_members`。オーナーも `Owner` の行を持つ）・プロジェクトの明示のメンバー
 /// （`project_members`。除名後も残る）・タスクの作成者・コメントの書き手・担当者・アクティビティの主。
 /// どれも持たぬ者（別のテナントの利用者など）は含まれず、名前は返らぬ。
 pub async fn tenant_footprint_ids<C: ConnectionTrait>(
@@ -67,11 +58,6 @@ pub async fn tenant_footprint_ids<C: ConnectionTrait>(
             .all(db)
             .await?,
     );
-    if let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await?
-        && candidates.contains(&tenant.owner_id)
-    {
-        found.insert(tenant.owner_id);
-    }
 
     let project_ids = projects::Entity::find()
         .filter(projects::Column::TenantId.eq(tenant_id))
@@ -271,6 +257,38 @@ pub async fn resolve_in_bodies<'a, C: ConnectionTrait>(
         }
     }
     resolve(db, project_id, &ids).await
+}
+
+/// 本文ごとに、その本文に出る印だけの `MentionMap` を返す（入力と同じ並び）。
+///
+/// 全本文の印を 1 組にまとめて `resolve` へ渡し（問い合わせは本文の数によらず一定）、
+/// 結果を本文ごとの印の id で切り分ける。`resolve` は id ごとに独立に決まるので、
+/// 1 本ずつ引いた時と同じ `MentionMap` になる。
+pub async fn resolve_per_body<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    bodies: &[Option<&str>],
+) -> Result<Vec<MentionMap>, AppError> {
+    let ids_per_body: Vec<Vec<Uuid>> = bodies
+        .iter()
+        .map(|body| body.map(payload::mentions::extract_ids).unwrap_or_default())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut all_ids = Vec::new();
+    for id in ids_per_body.iter().flatten() {
+        if seen.insert(*id) {
+            all_ids.push(*id);
+        }
+    }
+    let resolved = resolve(db, project_id, &all_ids).await?;
+    Ok(ids_per_body
+        .into_iter()
+        .map(|ids| {
+            ids.into_iter()
+                .filter_map(|id| resolved.get(&id).map(|user| (id, user.clone())))
+                .collect()
+        })
+        .collect())
 }
 
 /// 本文を利用者の画面の外（webhook・CLI）へ出せる形（印を `@今の名` に戻した文）にする。

@@ -7,17 +7,21 @@ describe('パンくずのルート台帳', () => {
     ['/settings/profile', 'プロフィール'],
     ['/settings/security', 'セキュリティ'],
     ['/settings/tokens', 'API トークン'],
+    ['/settings/apps', '連携中のアプリ'],
+    ['/notifications', '通知'],
     ['/acme', 'ホーム'],
     ['/acme/my-tasks', 'My Tasks'],
     ['/acme/calendar', 'カレンダー'],
     ['/acme/settings', 'テナント設定'],
     ['/acme/settings/members', 'メンバー'],
+    ['/acme/settings/security', 'セキュリティ'],
+    ['/acme/settings/audit-logs', '監査ログ'],
     ['/acme/projects/new', 'プロジェクト作成'],
     ['/acme/users/u-1', 'プロフィール'],
     ['/acme/projects/ENG/tasks', ''],
     ['/acme/projects/ENG/settings', 'プロジェクト設定'],
     ['/acme/projects/ENG/reviews', 'レビュー'],
-    ['/acme/projects/ENG/labels', 'ラベル'],
+    ['/acme/projects/ENG/reviews/231', 'レビュー'],
     ['/acme/projects/ENG/tasks/ENG-3', ''],
     ['/acme/projects/ENG/docs', 'ドキュメント'],
     ['/acme/projects/ENG/docs/file-1', ''],
@@ -29,6 +33,7 @@ describe('パンくずのルート台帳', () => {
         taskId: 'ENG-3',
         userId: 'u-1',
         fileId: 'file-1',
+        prNumber: '231',
       })?.name,
     ).toBe(name);
   });
@@ -42,6 +47,13 @@ describe('パンくずのルート台帳', () => {
     '/auth/reset-password',
   ])('%s は段を出さない', (pathname) => {
     expect(breadcrumbRoute(pathname, { tenant: 'acme' })).toBeUndefined();
+  });
+
+  // 表示専用だったラベルページは削除済み（管理はプロジェクト設定のラベル節）
+  it('削除済みのプロジェクト配下 /labels は、プロジェクトが分かっていても段を出さない', () => {
+    expect(
+      breadcrumbRoute('/acme/projects/ENG/labels', { tenant: 'acme', projectKey: 'ENG' }),
+    ).toBeUndefined();
   });
 });
 

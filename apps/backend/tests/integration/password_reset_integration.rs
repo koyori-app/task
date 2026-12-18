@@ -286,3 +286,105 @@ async fn password_reset_integration_suite() {
         app.cleanup_user(user.id).await;
     }
 }
+
+async fn complete(app: &TestApp, token: &str, new_password: &str) -> reqwest::Response {
+    app.post_json(
+        "/v1/auth/password-reset/complete",
+        serde_json::json!({ "token": token, "new_password": new_password }),
+    )
+    .await
+}
+
+async fn stored_password_hash(app: &TestApp, user_id: uuid::Uuid) -> String {
+    users::Entity::find_by_id(user_id)
+        .one(&app.state.db)
+        .await
+        .expect("find user")
+        .expect("user exists")
+        .password_hash
+        .expect("password hash")
+}
+
+/// 同じトークンの同時リクエストは 1 件だけがコミットし、DB に残るのはその 200 のパスワードである。
+#[tokio::test]
+async fn password_reset_complete_concurrent_same_token_commits_once() {
+    let app = TestApp::new().await;
+    let user = app.insert_user(false, false).await;
+    let token = format!("concurrent-{}", uuid::Uuid::new_v4());
+    password_reset::store_token(&app.state.redis_client, user.id, &token)
+        .await
+        .expect("store token");
+
+    let passwords: Vec<String> = (0..8).map(|i| format!("ConcurrentPass-{i}!")).collect();
+    let responses =
+        futures::future::join_all(passwords.iter().map(|p| complete(&app, &token, p))).await;
+
+    let mut winners = Vec::new();
+    for (password, resp) in passwords.iter().zip(responses) {
+        match resp.status() {
+            StatusCode::OK => winners.push(password.clone()),
+            StatusCode::BAD_REQUEST => {
+                let body = resp.text().await.expect("body");
+                assert!(body.contains("invalid-password-reset-token"), "{body}");
+            }
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!(winners.len(), 1, "exactly one 200");
+
+    let hash = stored_password_hash(&app, user.id).await;
+    for password in &passwords {
+        let matches = backend::utils::auth::verify_password(password, &hash).expect("verify");
+        assert_eq!(
+            matches,
+            password == &winners[0],
+            "stored password must be the 200 request's ({password})"
+        );
+    }
+    assert!(
+        !password_reset::token_exists(&app.state.redis_client, &token)
+            .await
+            .expect("token exists")
+    );
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 消費より前の失敗ではトークンが残り、成功ではトークンが消える。
+#[tokio::test]
+async fn password_reset_complete_failure_before_consume_keeps_token() {
+    let app = TestApp::new().await;
+
+    // 利用者の行が無い: DB の段階で 500、トークンは残る
+    let gone = app.insert_user(false, false).await;
+    let token = format!("before-consume-{}", uuid::Uuid::new_v4());
+    password_reset::store_token(&app.state.redis_client, gone.id, &token)
+        .await
+        .expect("store token");
+    app.cleanup_user(gone.id).await;
+    let resp = complete(&app, &token, "KeptTokenPass1!").await;
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        password_reset::token_exists(&app.state.redis_client, &token)
+            .await
+            .expect("token exists")
+    );
+
+    // 成功系の対照: 200 でトークンが消える
+    let user = app.insert_user(false, false).await;
+    let token = format!("before-consume-ok-{}", uuid::Uuid::new_v4());
+    password_reset::store_token(&app.state.redis_client, user.id, &token)
+        .await
+        .expect("store token");
+    let resp = complete(&app, &token, "ConsumedPass1!").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        !password_reset::token_exists(&app.state.redis_client, &token)
+            .await
+            .expect("token exists")
+    );
+    let hash = stored_password_hash(&app, user.id).await;
+    assert!(backend::utils::auth::verify_password("ConsumedPass1!", &hash).expect("verify"));
+
+    app.cleanup_user(user.id).await;
+}

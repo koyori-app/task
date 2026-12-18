@@ -32,7 +32,7 @@ const ALERT_TYPES = ['note', 'tip', 'important', 'warning', 'caution'] as const;
 type AlertType = (typeof ALERT_TYPES)[number];
 
 // マーカー行単独マッチ (行末までに非空白があれば不一致 = 同一行後続テキストのフォールバック)
-const MARKER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*$/i;
+export const MARKER_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*$/i;
 
 const TITLES: Record<AlertType, string> = {
   note: 'Note',

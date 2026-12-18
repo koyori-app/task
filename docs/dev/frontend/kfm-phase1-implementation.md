@@ -1,12 +1,12 @@
 ---
 title: KFM の描画
 description: task の本文を描画するレンダラ KFM の構成、パイプライン、サニタイズ、キャッシュ、SSR との受け渡し
-updated: 2026-11-04
+updated: 2026-11-17
 sidebar:
   order: 4
 ---
 
-KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラである。Phase 1 の実体は GFM、GitHub alerts、コードブロック着色（starry-night）、サニタイズから成る、GitHub の描画を再現するレンダラ（github profile）である。これに task 固有の拡張として、タスク参照とメンションのチップ、Mermaid の図、コードブロックの枠を加えている。
+KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラである。Phase 1 の実体は GFM、GitHub alerts、コードブロック着色（starry-night）、サニタイズから成る、GitHub の描画を再現するレンダラ（github profile）である。これに task 固有の拡張として、タスク参照とメンションのチップ、Mermaid の図、コードブロックの枠、外部リンクの favicon、GitHub・Forgejo・GitLab のパーマリンクが指すコードの抜粋、YouTube や X などの埋め込みを加えている。
 
 このページは現在の実装を説明する。設計判断の根拠は別管理の設計書を定義元とする。
 
@@ -17,10 +17,10 @@ KFM (Koyori Flavored Markdown) は、task の本文を描画するレンダラ�
 | 描画する箇所 | 描画する場所 | profile | scope | KEY-N のリンク | メンションのチップ | 本文の上限（文字数） |
 |---|---|---|---|---|---|---|
 | タスク詳細（`tasks/@taskId/+data.ts` から `TaskDetailHub`） | サーバー | github | `task-<uuid>` | あり | あり | 100,000 |
-| 分割ビューとオーバーレイ（`TaskDetailPane`） | サーバー（内部エンドポイント） | github | `task-<uuid>` | あり | あり | 65,536 |
+| オーバーレイ（`TaskDetailPane`） | サーバー（内部エンドポイント） | github | `task-<uuid>` | あり | あり | 65,536 |
 | ドキュメント詳細（`docs/@fileId/+data.ts`、編集プレビューは内部エンドポイント） | サーバー | github | `doc-<file_id>` | あり | なし | 65,536 |
-| コメント（`CommentBody`。[コメントとアクティビティ](/dev/features/tasks/collaboration)） | ブラウザ | comment | `comment-<id>` | なし | あり | 65,536 |
-| レビュー指摘（`ReviewFindingBody`） | ブラウザ | comment | `finding-<id>` | あり | なし | なし |
+| コメント（`CommentBody`。[コメントとアクティビティ](/dev/features/tasks/collaboration)） | サーバー（内部エンドポイント） | comment | `comment-<id>` | あり | あり | 65,536 |
+| レビュー指摘（`ReviewFindingBody`） | サーバー（内部エンドポイント） | comment | `finding-<id>` | あり | なし | 65,536 |
 
 `comment` profile は github profile に `remark-breaks` を足したもので、空行を挟まない単一の改行を `<br>` として出す（GitHub のコメント欄の流儀）。
 
@@ -41,18 +41,30 @@ apps/frontend/src/lib/
   rehype-starry-night/         コードブロック着色 (rehype-starry-night の薄いラッパ)
     index.ts                   createRehypeStarryNight（starry-night 実体の共有と失敗回収）
     schema.ts                  pl-* class の sanitize スキーマ
-    style.css                  サイドカー CSS（light シート固定と .dark ブリッジ）
+    style.css                  サイドカー CSS（light シート固定とダークブリッジ）
   rehype-kfm-code/             コードブロックの枠（帯・行番号・コピーボタン）
     index.ts                   <kfm-code> で包み、data-lang / data-title と行分割を出力する
     element.ts                 コピーボタンを足す custom element
     schema.ts                  kfm-code と pl-line の sanitize スキーマ
     _tag.ts                    タグ名
     style.css                  サイドカー CSS
+  rehype-kfm-link-favicon/     外部リンクの favicon
+    index.ts                   リンクの先頭に img を足す（対象の判定と host の正規化）
+    schema.ts                  kfm-link-favicon class の sanitize スキーマ
+    _class.ts                  class 名
+    style.css                  サイドカー CSS
   remark-kfm-mermaid/          mermaid フェンス → client 描画 custom element
     index.ts                   remark 変換と sanitize スキーマ
     element.ts                 遅延ロード・SVG 描画・再接続処理
     _tag.ts                    タグ名
     style.css                  JS 無効/描画失敗時のソース表示フォールバック
+  remark-kfm-permalink/        GitHub・Forgejo・GitLab のパーマリンク → コードの抜粋を出す custom element
+  remark-kfm-embed/            YouTube・X などの URL だけの段落 → iframe を組む custom element
+    index.ts                   remark 変換と sanitize スキーマ
+    element.ts                 抜粋の取得・着色の依頼・差し込み
+    _parse.ts                  URL の解釈と、抜粋を包むコードフェンスの組み立て
+    _tag.ts                    タグ名
+    style.css                  サイドカー CSS（抜粋の上のヘッダ）
   remark-kfm-raw-html/         生の HTML を文字として出す（html ノード → text ノード）
   remark-kfm-task-ref/         タスク参照 KEY-N → タスク詳細へのリンク
     index.ts                   remark 変換と sanitize スキーマ
@@ -66,7 +78,7 @@ apps/frontend/src/lib/
     _schemas.ts                本番と story probe が共用する sanitize スキーマ一覧
     _cache.ts                  L1 キャッシュ（full-text キー）
     _config.ts                 多層 config 解決（Phase 1 はコード既定と system 層）
-    _client-registry.ts        カスタム要素の client 登録（kfm-code / kfm-mermaid）
+    _client-registry.ts        カスタム要素の client 登録（kfm-code / kfm-mermaid / kfm-permalink）
 apps/frontend/src/pages/
   +client.ts                   client 専用 entry（カスタム要素登録の呼び出し元）
 apps/frontend/server/middlewares/
@@ -89,14 +101,16 @@ flowchart TD
     D --> E["remark-gfm"]
     E --> F["remark-koyori-alerts"]
     F --> G["remark-kfm-mermaid"]
-    G --> H["remark-kfm-task-ref"]
+    G --> G2["remark-kfm-permalink"]
+    G2 --> H["remark-kfm-task-ref"]
     H --> I["remark-kfm-mention"]
     I --> J["remark-breaks（comment profile のみ）"]
     J --> K["remark-rehype"]
     K --> L["rehype-scope-footnote-label（scope 付きのみ）"]
     L --> M["rehype-starry-night"]
     M --> N["rehype-kfm-code"]
-    N --> O["rehype-stringify"]
+    N --> N2["rehype-kfm-link-favicon"]
+    N2 --> O["rehype-stringify"]
     O --> P["DOMPurify"]
     P --> Q["HTML 文字列を v-html へ渡す"]
 ```
@@ -146,7 +160,7 @@ GitHub 互換の境界仕様をテストで固定している。
 
 ### クリックの扱い
 
-分割ビューとオーバーレイ（`TaskDetailPane`）の中では、修飾キーなしの左クリックを横取りし、ページ遷移せず同じ領域の中で開く（`open-task-ref`）。規則は次のとおりである。
+オーバーレイ（`TaskDetailPane`）の中では、修飾キーなしの左クリックを横取りし、ページ遷移せず同じ領域の中で開く（`open-task-ref`）。規則は次のとおりである。
 
 - オーバーレイは子タスクと同じく戻り先を積む
 - タスク一覧は 1 プロジェクト分なので、別プロジェクトの KEY-N は詳細ページへ移動する
@@ -154,14 +168,16 @@ GitHub 互換の境界仕様をテストで固定している。
 - Cmd / Ctrl / Shift / 中クリックはブラウザの既定のままである
 - vike は document の click でリンクを横取りし `defaultPrevented` を見ないので、伝播も止める
 
+コメントのリンクとカードの「タスクを開く」も、説明のリンクと同じ扱いにする。
+
 ## メンションのチップ（remark-kfm-mention）
 
 本文中のメンションのマーカー `<@利用者ID>`（ハイフン付き UUID）をチップ `@今の名` にする。形式は入力欄と backend の `payload::mentions` と同じで、壊れたマーカーは素のテキストのまま残す。
 
-- 表（id から状態、名前、アバターを引く）は `renderDescription` の `mentions` で渡し、vfile の `data.kfm.mentions` から読む。`mentions` を渡さない描画では何もせず、マーカーは素の文字のまま残る。空の表を渡すと、マーカーは「不明な利用者」のチップになる
+- 表（id から状態と名前を引く。API の表には `avatar_url` もあるが、チップの描画には使わない）は `renderDescription` の `mentions` で渡し、vfile の `data.kfm.mentions` から読む。`mentions` を渡さない描画では何もせず、マーカーは素の文字のまま残る。空の表を渡すと、マーカーは「不明な利用者」のチップになる
 - text ノードはチップへ分割する。code、inlineCode、link、linkReference の内側ではチップにせず `@今の名` の文字へ戻す。画像の alt、リンクと画像と定義の title、code の meta も同じである。URL と生の HTML は意味を変えない
-- 状態は class（`kfm-mention-member` / `-outside` / `-gone` / `-unknown`）で表す。`currentUserId` と同じ member には `kfm-mention-self` も付ける
-- `mentionTenant` を渡すと、今も参加しており名前の引けるチップを `/{tenant}/users/{利用者ID}` への link にする。`taskRef` とは別の引数なのは、コメントでは KEY-N をリンクにせずチップだけを link にするためである。`kfm-mention-tenant-routes.test.ts` が、表を渡す描画は必ずテナントも渡すことを固定している
+- 状態は koyori の固定 class（`koyori-mention-member` / `-outside` / `-gone` / `-unknown`。`mentionClassNames` が決める）で表す。`currentUserId` と同じ member には `koyori-mention-self` も付ける
+- `mentionTenant` を渡すと、今も参加しており名前の引けるチップを `/{tenant}/users/{利用者ID}` への link にする。コメントでは `mentionTenant` を `taskRef` にも渡し、KEY-N もリンクにする。`kfm-mention-tenant-routes.test.ts` が、表を渡す描画は必ずテナントも渡すことを固定している
 - 表の内容で出力が変わるので、表、`currentUserId`、`mentionTenant` はキャッシュキーに含まれる
 
 ## コードブロックの枠（rehype-kfm-code）
@@ -172,6 +188,72 @@ GitHub 互換の境界仕様をテストで固定している。
 - ファイル名は ` ```ts title="src/foo.ts" ` と ` ```ts:src/foo.ts ` のどちらでも書け、両方あれば `title="…"` を採る。`:` 形式は sanitize の `language-*` の字種に合わず、着色もされない
 - コピーボタンは client の custom element（`element.ts`）が足し、SSR の HTML には入れない。sanitize の許可を `button` へ広げないためである。JS が無効ならボタンだけが無い
 - コピーは code の `textContent` を書き込む。行番号は CSS の `::before` で描くのでコピーに混ざらない。VRT と E2E は `data-kfm-code-copy`（`copied` / `failed`）を待つ
+
+## リンクの favicon（rehype-kfm-link-favicon）
+
+http / https の絶対 URL を持つリンクの先頭に、リンク先サイトの favicon を足す。出力は次の形である。
+
+```html
+<a href="https://example.com/x"><img class="kfm-link-favicon" src="/api/v1/favicons/example.com" alt="" aria-hidden="true" loading="lazy">例</a>
+```
+
+- 明示リンク、GFM の autolink、参照リンク（`[x][r]`）を同じ場所で扱うため、href が決まった後の rehype 層で `a` を見る。rehype 層の最後に置き、starry-night と kfm-code には干渉しない
+- 付けないもの: 相対 href（KEY-N、メンション、アプリ内のパス）、`#…`（脚注の戻りリンク）、`mailto:` など http / https 以外、`//…` のプロトコル相対、ドットを含まない host（`localhost`）、IPv6 リテラル、中身の無いリンク、画像を含むリンク（バッジ）。自アプリ宛ての絶対 URL は外部と同じ扱いにする
+- host は WHATWG URL の `hostname`（小文字、punycode）で、ポートと認証情報は捨てる。ラベル 63 文字以下、全長 253 文字以下に合わないものは付けない。backend の `service::favicon::parse_host` と同じ規則である
+- 画像は backend の `GET /v1/favicons/{host}` が取得して配信する（[タスクの基本機能](/dev/features/tasks/core)）。ブラウザは外部サイトを直接読まない。取れない時は backend が汎用アイコンを返すので、client に失敗時の処理は無い。backend は全ホップ合わせて 8 秒、64 KiB、利用者ごとに 10 分で 30 host までの取得回数で抑え、超えた分も汎用アイコンを返す（上限の理由はタスクの基本機能の決定事項）
+- options を持たないので、キャッシュキーと `RenderOptions` は変わらない。rehype 層へ足しただけで旧 HTML のキャッシュは失効する
+- 見た目は `rehype-kfm-link-favicon/style.css`（`img.kfm-link-favicon`）を呼び出し側が import して当てる
+
+## コードの抜粋（remark-kfm-permalink）
+
+段落が GitHub・Forgejo・GitLab のどれかのパーマリンクだけのとき、その段落を `<kfm-permalink>` に替える。client の custom element が連携リポジトリから行を取り、リンクをコードの抜粋に差し替える。SSR の出力は次の形である。
+
+```html
+<kfm-permalink><a href="https://github.com/acme/backend/blob/{sha}/src/a.rs#L3-L10">…</a></kfm-permalink>
+```
+
+- 対象は `https://github.com/{owner}/{repo}/blob/{sha}/{path}#L{start}-L{end}` の形の URL である。`sha` は 40 桁（SHA-1）か 64 桁（SHA-256）のコミット SHA に限り、ブランチ名と短縮 SHA は対象にしない。形は `src/lib/commit-sha.ts` の `COMMIT_SHA`（backend の規則の写し）で見る。`?plain=1` と列の指定（`L3C1`）は受け、列は使わない。行の指定が無い URL は対象にしない
+- Forgejo は `https://{host[:port]}{サブパス}/{owner}/{repo}/src/commit/{sha}/{path}#L{start}-L{end}` の形の URL を対象にする。`/src/commit/{sha}/` の直前の 2 区分を `owner` / `repo`、その前までを instance の URL（`https://example.org/git` など）として読む。`sha` は GitHub と同じく 40 桁（SHA-1）か 64 桁（SHA-256）に限り、`/src/branch/` は対象にしない。query は `?display=source` だけを受ける。ホストは問わず、許可の一覧に無い instance の URL は backend が外へ通信せずに 404 にする
+- GitLab は `https://{host[:port]}{サブパス}/{名前空間}/{プロジェクト}/-/blob/{sha}/{path}#L{start}-{end}` の形の URL を対象にする。後ろの行に `L` は付かない。名前空間は入れ子の group を持てる。サブパスと名前空間の境は文字だけでは決まらないので、最初の `/-/blob/{sha}/` の前の全体を分けずに backend へ渡す。`sha` の規則は GitHub と同じである。クエリの付いた URL（`?ref_type=heads` など）と、`/-/` の無い `/blob/` の形は対象にしない。GitHub か Forgejo の形として読める URL は、そちらで読む
+- 素の URL と `<URL>` の autolink が段落の唯一の中身であるときだけ替える。`[文字](URL)` と文中の URL はリンクのまま残す。文の途中にコードのブロックを差し込まないためである
+- タスクリストの項目の先頭の段落（`- [ ] URL`）は替えない。チェックボックスは先頭の `<p>` の中に入るので、替えるとチェックボックスだけの行とコードのブロックに分かれる
+- GFM が素の URL を link にした後の段落を見るので、remark 層の remark-gfm の後ろに置く。段落の `<p>` を `<kfm-permalink>` に替えるだけで、中のリンクは触らない
+- サーバーはコードを HTML に入れない。描画結果は L1 キャッシュに本文をキーとして載り、全利用者で共有されるので、見る人の権限で変わる中身を入れられない
+- URL の解釈は `_parse.ts` の `parsePermalink` が持ち、remark 層、custom element、エディタが同じ関数で読む。backend の `service::{github,forgejo,gitlab}::snippets::parse_request` も同じ規則で検査する
+- custom element は GitHub なら `GET /v1/github/snippet`、Forgejo なら `GET /v1/forgejo/snippet`（`host_url` つき）、GitLab なら `GET /v1/gitlab/snippet`（`project_url`）で行を取る（[GitHub App 基盤](/dev/features/tasks/github-app)）。見出しの `owner/repo` は、GitLab では応答の `repo_owner` / `repo_name` を出す。取れた行をコードフェンスに包んで `POST /internal/render-description` に送り、返った HTML の `<kfm-code>` を差し込む。着色を client に持たないためである。フェンスは行の中の最長のバッククォートの連続より 1 本長くする
+- 着色に失敗したとき、または着色後の行数が抜粋の行数と合わないとき（行の途中に `\r` があると Markdown が改行と読み、行番号がずれる）は、行を `textContent` で入れた無着色の `<kfm-code>` を DOM で組む
+- 行番号は抜粋の最初の行から振る。`rehype-kfm-code/style.css` の counter を CSSOM で上書きし、`style` 属性は HTML に出さない
+- 取れないとき（未連携、権限なし、ファイルなし、通信の失敗）は中のリンクをそのまま残し、理由は表示しない。JS が無効のときも同じ表示になる
+- 完了シグナルは `data-kfm-permalink` の二値（`rendered` / `unavailable`）で、属性なしは未処理である
+- 取れた抜粋は client のメモリに、取得の開始から 5 分だけ覚える。同じ抜粋の取得はその間 1 回にまとまり、期限を過ぎた表示は backend の認可を通り直す。失敗した取得は覚えない。ブラウザーの HTTP キャッシュは使わない（fetch は `cache: 'no-store'`、backend の応答も `no-store`）。理由は [GitHub App 基盤](/dev/features/tasks/github-app)のコードの抜粋に書く
+
+## 埋め込み（remark-kfm-embed）
+
+段落が埋め込める URL だけのとき、その段落を `<kfm-embed>` に替える。client の custom element が中のリンクから iframe を組み、リンクは iframe の下に小さく残す。SSR の出力は次の形である。
+
+```html
+<kfm-embed><a href="https://youtu.be/dQw4w9WgXcQ">…</a></kfm-embed>
+```
+
+- 対象のサービスと iframe の src は次のとおりである。src は URL から取り出した ID で組み、書き手の URL を iframe へそのまま渡さない（Figma は公式の形どおり URL を引数で渡す）
+
+  | サービス | URL | iframe |
+  |---|---|---|
+  | YouTube | `youtube.com/watch?v=`、`youtu.be/`、`/shorts/`、`/embed/`、`/live/` | `www.youtube-nocookie.com/embed/{id}`。`t` と `start` は `?start=` の秒にする。16:9 |
+  | Vimeo | `vimeo.com/{id}`、`vimeo.com/{id}/{hash}` | `player.vimeo.com/video/{id}`。16:9 |
+  | X | `x.com` と `twitter.com` の `/{user}/status/{id}` | `platform.twitter.com/embed/Tweet.html?id={id}&dnt=true`。高さは中から届く通知で合わせる |
+  | Figma | `figma.com` の `/file/`、`/design/`、`/proto/`、`/board/`、`/slides/` | `www.figma.com/embed?embed_host=koyori&url=…`。16:9 |
+  | Google マップ | `google.*/maps/place/…`、`/maps/@緯度,経度,倍率z`、`?q=` | `maps.google.com/maps?q=…&output=embed`。短縮 URL（`maps.app.goo.gl`）は対象にしない |
+  | Spotify | `open.spotify.com` の曲・アルバム・プレイリスト・エピソード・番組・アーティスト | `open.spotify.com/embed/{type}/{id}` |
+  | CodePen | `codepen.io/{user}/pen/{id}` | `codepen.io/{user}/embed/{id}?default-tab=result` |
+
+- 素の URL と `<URL>` の autolink が段落の唯一の中身であるときだけ替える。`[文字](URL)` は、文字が URL と同じ `[URL](URL)` も含めてリンクのまま残す。エディタで「リンクのまま」を選んだ段落はこの形で書く
+- リストの項目の先頭の段落は替えない。エディタはリストの項目の先頭にブロックを置けないので、描画とエディタの判定を揃える
+- サーバーは iframe を HTML に入れず、sanitize も iframe を許さないままにする
+- iframe には `sandbox`（`allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-presentation allow-forms`）、`referrerpolicy="strict-origin-when-cross-origin"`、`loading="lazy"` を付ける
+- X の高さは `https://platform.twitter.com` から、その iframe が送った `twttr.private.resize` の通知だけで合わせ、2,000px で抑える。外部の script（`widgets.js`）はページに読み込まない
+- 完了シグナルは `data-kfm-embed` の二値（`rendered` / `unavailable`）で、属性なしは未処理である
+- URL の解釈は `_parse.ts` の `parseEmbed` が持ち、remark 層、custom element、エディタが同じ関数で読む。パーマリンクの URL とは重ならない
 
 ## Mermaid の図（remark-kfm-mermaid）
 
@@ -206,7 +288,7 @@ href のスキームの拒否は要素の種類で分ける。`<a>`（遷移の 
 
 ### テーマ
 
-テーマは描画時のスナップショットである。`.dark` の祖先を描画時に一度だけ見る。
+テーマは描画時のスナップショットである。`html` の `data-theme` を描画時に一度だけ見る（`light` なら明るい配色、それ以外は暗い配色）。
 
 ## サニタイズ（_sanitize.ts）
 
@@ -216,7 +298,7 @@ DOMPurify は HTML 構造の allowlist に専念する。
 - `FORBID_ATTR: ['style']` で inline style を経路を問わず落とす
 - class は既知のトークンとの完全一致で許可する（`afterSanitizeAttributes` フック）。許可集合の定義元は、各プラグインが export する `SanitizeSchema` を `createRenderer({ sanitizeSchemas })` で合成した registry である
 - 動的な class は `SanitizeSchema.classPatterns` で明示した固定形だけを許可する。現在はコードフェンスの `language-*` と starry-night の `pl-*` に限り、任意のアプリの class を通す汎用パターンにはしない
-- `CUSTOM_ELEMENT_HANDLING` は registry への登録制である。現在は `kfm-code`（属性は `data-lang` と `data-title`）と `kfm-mermaid`（属性なし）を許可する。`allowCustomizedBuiltInElements: false` で `is=""` の経路を塞ぐ
+- `CUSTOM_ELEMENT_HANDLING` は registry への登録制である。現在は `kfm-code`（属性は `data-lang` と `data-title`）、`kfm-mermaid`（属性なし）、`kfm-permalink`（属性なし）を許可する。`allowCustomizedBuiltInElements: false` で `is=""` の経路を塞ぐ
 - `classPatterns` の正規表現に `g` / `y` フラグは使えない。`lastIndex` の状態で `.test()` の判定が呼び出し履歴により反転するので、registry の組み立て時に throw する
 
 DOMPurify を最終段に置くのは、remark プラグインの出力を含む最終 HTML 文字列を、`v-html` へ渡す直前の一か所で検査するためである。class allowlist のフックは DOMPurify のモジュール singleton を汚さないよう sanitize の呼び出し中だけ登録し、`finally` で撤去する。
@@ -284,7 +366,7 @@ scope 付き描画では脚注 id（`fn-*` / `fnref-*`）に加え、`footnote-l
 
 ## クライアントからの描画（POST /internal/render-description）
 
-選択がクライアント操作の画面（タスク一覧の分割ビュー）や入力中のプレビュー（ドキュメントの編集）は、`+data.ts` が追従できない。これらは Elysia の内部エンドポイント（`apps/frontend/server/middlewares/render-description.ts`）へ本文を送り、HTML だけを受け取る。KFM 一式を client bundle へ載せない（+417.5 KB）ためのエンドポイントである。
+選択がクライアント操作の画面（タスク一覧のオーバーレイ）や入力中のプレビュー（ドキュメントの編集）、クライアントで取得するコメントとレビュー指摘は、`+data.ts` が追従できない。これらは Elysia の内部エンドポイント（`apps/frontend/server/middlewares/render-description.ts`）へ本文を送り、HTML だけを受け取る。KFM 一式を client bundle へ載せない（+417.5 KB）ためのエンドポイントである。
 
 入口では描画の前に二つを確認する。CPU を使う処理を誰でも実行できる状態にしないためである。
 
@@ -299,6 +381,17 @@ scope 付き描画では脚注 id（`fn-*` / `fnref-*`）に加え、`footnote-l
 - `mentions` は任意で、チップを描くための表である（200 件まで）
 - 旧形式の `{ description, taskId }`（`scope = task-<taskId>`）も受ける
 - 呼び出し側（`composables/useRenderedDescription.ts` の `renderOnServer`）は `400` / `411` / `413` / `422` を「その入力では通らない」として `html: null` で記憶し、`401` と `5xx` は再試行する
+
+コメントとレビュー指摘は、画面に並ぶ本文をまとめて送る。
+
+- 受け取るのは `{ items: [{ description, scope, profile?, tenant?, mentions?, currentUserId? }] }` で、返すのは入力と同じ順の `{ items: [{ html }] }` である。`profile` は `comment` だけを受ける
+- 件数は 32 件まで（超えれば `422`）、本文の合計は 65,536 文字まで（超えれば `413`）。入口の確認（`411` / `413` / `401`）は一件の形と同じである
+- 各要素の `tenant` と `mentions` は一件の形と同じ規則で検査する。`mentions` はチップの画像（`avatar_url`）も受ける。`currentUserId` は UUID だけを受ける
+- `scope` が `[A-Za-z0-9_-]{1,64}` に合わない要素と空の本文は、その要素だけ `html: null` にする
+- 要素は順に描く。描画の結果は一件の形と同じ L1 キャッシュに載る
+- 描画の本体は `server/middlewares/render-batch.ts` に置く。Elysia を読まないので、Storybook はこれをブラウザで呼ぶ（`useRenderedComment` の `setRenderTransport`）
+- 呼び出し側（`composables/useRenderedComment.ts`）は、同じ tick に mount した本文を 1 回の要求にまとめる。件数・合計文字数・要求のバイト数（本文上限の 8 倍）の上限で分け、一件で上限を超える本文は送らずに素の文字で出す。チップの表は本文が使うメンションの分だけ送る
+- 呼び出し側は描いた結果を 500 件まで覚え、開き直した画面ではすぐに出す。失敗は覚えずに素の文字で出し、次の mount で描き直す。本文が変わったら描き上がるまで前の HTML を出し、遅れて届いた古い結果は捨てる
 
 ## 利用方法
 
@@ -320,8 +413,9 @@ import '@/lib/remark-gfm/style.css';
 import '@/lib/remark-koyori-alerts/style.css';
 import '@/lib/rehype-starry-night/style.css';
 import '@/lib/rehype-kfm-code/style.css';
+import '@/lib/remark-kfm-permalink/style.css';
+import '@/lib/rehype-kfm-link-favicon/style.css';
 import '@/lib/remark-kfm-mermaid/style.css';
-import '@/lib/remark-kfm-mention/style.css'; // チップを描く呼び出し側のみ
 ```
 
 ```html
@@ -341,9 +435,12 @@ import '@/lib/remark-kfm-mention/style.css'; // チップを描く呼び出し�
 サイドカー CSS は、プラグインごとに置いて呼び出し側が明示的に import する CSS である。GFM CSS だけがラッパーのクラスを要し、他は import だけで当たる。
 
 - GFM CSS は import とラッパーのクラスの二点が要る。GFM の出力は素の ul/ol/blockquote/a/del で掴む class が無く、bare 要素へ当てるとアプリ全体へ漏れるので、全ルールが `.kfm-content` の子孫に限定されている。クラスを付け忘れると一行も当たらない
-- alerts CSS と mention CSS は、レンダラ自身が出力する名前空間クラス（`.kfm-alert`、`.kfm-mention` など）を直接指す
-- 着色 CSS は starry-night が出力する `pl-*` の名前空間クラスを直接指す。実体は upstream の light シート固定と `.dark` ブリッジで、アプリの class 戦略のダークに追従する
+- alerts CSS は、レンダラ自身が出力する名前空間クラス（`.kfm-alert` など）を直接指す
+- メンションのチップは koyori の固定 class で描き、GFM CSS の `a` の規則は `:not(.koyori-mention)` でチップを外す
+- 着色 CSS は starry-night が出力する `pl-*` の名前空間クラスを直接指す。実体は upstream の light シート固定とダークブリッジで、`html` の `data-theme` が `light` でないときのダークに追従する
 - kfm-code CSS は `kfm-code` 要素と `.pl-line` を直接指し、着色 CSS と同じ場所で import する
+- permalink CSS は `kfm-permalink` 要素と、custom element が足すヘッダ（`.kfm-permalink-header`）を指す。抜粋そのものの見た目は kfm-code CSS が担う
+- link favicon CSS は `img.kfm-link-favicon` だけを指し、字の大きさ（`1em`）に合わせた正方形にする
 - mermaid CSS は JS 無効時または描画失敗時の light DOM のソースを、`white-space: pre` と横スクロールで読める状態に保つ
 
 ラッパーのクラスの定義元は `remark-gfm/content-class.ts`（`KFM_CONTENT_CLASS`）である。CSS との scope の一致は `kfm-gfm-css-contract.test.ts` が強制し、story のラッパーも同じ定数を使う（VRT baseline のラッパーは本番と同じになる）。
@@ -398,9 +495,21 @@ KFM の Storybook story (`stories/kfm/*`) は、本番と同じ「サーバー�
 | 2026-08-20 | SVG をサーバーで生成する方式を採らず、Mermaid を client で描画する | mermaid はレイアウト計測に DOM を要するブラウザ描画である |
 | 2026-08-20 | shadow DOM を失敗時に張らない | 張ると light DOM のソーステキスト（JS 無効時と失敗時のフォールバック表示）まで隠れる |
 | 2026-08-20 | SVG の挿入前の検査に XML パーサを使わない | mermaid の正常出力（click 付き flowchart の `<a xlink:href>` は `xmlns:xlink` 宣言なし）を偽陽性で落とし、逆に HTML 再パースで構造が変わる mXSS を素通しする |
-| 2026-08-20 | 着色 CSS に OS 設定に連動する both.css を使わない | 発火条件を `.dark` の一系統にまとめ、OS がダークでアプリがライトのときにコードだけ暗転する状態を防ぐ |
+| 2026-08-20 | 着色 CSS に OS 設定に連動する both.css を使わない | 発火条件を `html` の `data-theme` の一系統にまとめ、OS がダークでアプリがライトのときにコードだけ暗転する状態を防ぐ |
 | 2026-08-20 | scope をランダムにしない | 同じ入力から同じ HTML を得る性質（L1 キャッシュ、SSR と CSR の一致）を保つ |
 | 2026-08-21 | 本文のリンクに `rel` を付けない | `target="_blank"` を出力しないので reverse tabnabbing の経路が無く、同じタブの遷移では `noopener` は不要である |
 | 2026-08-22 | `data:` を一律に拒否せず、`<image>` / `<img>` の `data:image/` を許す | C4 図が Person アイコンを `<image xlink:href="data:image/png;base64,…">` で埋める（mermaid@11.16.1 で実測）ので、一律に拒否すると C4 図全体が error になる |
 | 2026-08-22 | 一時描画コンテナを自要素内に置く | render の第三引数を省くと mermaid が一時ノードを document.body の末尾へ置き、図が一瞬見える |
 | 2026-10-16 | テナントをプラグインの options にせず vfile で渡す | processor は profile ごとに memoize されており、テナントごとに作るとメモリが漏れる |
+| 2026-11-09 | リンクの favicon を backend の `GET /v1/favicons/{host}` 経由で取り、ブラウザから外部へ直接取らず、外部の favicon サービスも使わない | 本文を開くたびに閲覧者の IP と閲覧内容がリンク先や第三者へ出る。backend が取れば将来 CSP を入れても `img-src 'self'` のままで済み、同じ host の取得はキャッシュで閲覧回数から切り離せる |
+| 2026-11-09 | 取得した SVG の favicon を配信せず、SVG だけのサイトは汎用アイコンにする | 自オリジンから配信する SVG は URL を直接開くと script が動く。画像は先頭バイトで ICO / PNG / JPEG / GIF / WebP と確かめたものだけ返す |
+| 2026-11-09 | 自アプリ宛ての絶対 URL も外部リンクと同じに扱い、favicon を付ける | 除外にはアプリのオリジンを renderer に渡す必要があり、`RenderOptions`、キャッシュキー、各描画箇所に手が入る。自アプリの favicon が出るだけで害は無い |
+| 2026-11-17 | GitHub のパーマリンクが指すコードを SSR の HTML に入れず、client の custom element が backend から取る | 描画結果は L1 キャッシュに本文をキーとして載り、同じ本文を送れば誰でも同じ HTML を得る。非公開リポジトリのコードを入れると、権限の無い利用者にも渡る |
+| 2026-11-17 | 抜粋の着色を client に持たず、既存の `POST /internal/render-description` に送る | 着色を client に持つと約 417.5 KB raw が増える。着色に失敗しても無着色で表示できるので、サーバーの描画を再利用する |
+| 2026-11-17 | 抜粋にするのは段落がパーマリンクだけのときに限る | 文の途中にブロックを差し込むと文が切れる。URL だけの行に限れば、既存の本文の表示が意図せず変わる範囲も狭い |
+| 2026-12-04 | 埋め込みの iframe を SSR の HTML に入れず、client の custom element が URL から組む | sanitize に iframe を許すと、本文に書かれた任意の iframe も通る経路ができる。src を ID から組めば、行き先を対象のサービスに限れる |
+| 2026-12-04 | X の投稿は `widgets.js` を使わず、埋め込み用のページを iframe で出す | 外部の script がページで動かず、閲覧の情報も X に渡りにくい |
+| 2026-12-04 | `[URL](URL)` は埋め込まない | エディタで「リンクのまま」を選んだ URL だけの段落を書く形が要る。`<URL>` と書き分けられ、GitHub でも同じリンクになる |
+| 2026-12-05 | コメントとレビュー指摘の本文をブラウザで描かず、`POST /internal/render-description` にまとめて送る | ブラウザで描くと KFM 一式と starry-night の onig.wasm（外部 CDN）を読み、件数ぶんの描画がメインスレッドで走る。サーバーで描けば L1 キャッシュも共有できる |
+| 2026-12-09 | パーマリンクの `sha` は 64 桁（SHA-256）も受ける（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。64 桁の SHA のパーマリンクの形は公の文書に例が無く、確かめていない |
+| 2026-12-10 | Forgejo のパーマリンクの `sha` も 40 桁か 64 桁で読む（TASK-129 を main の Forgejo の抜粋へ追いつかせた時に揃えた） | Forgejo（Gitea 由来）も SHA-256 の repo を持てる。backend の検査（`checked_request`）は GitHub と Forgejo で共有しており、画面の読みも同じ `COMMIT_SHA` で見れば、どちらの host でも 64 桁を同じに扱える |

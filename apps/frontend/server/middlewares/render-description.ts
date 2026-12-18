@@ -10,6 +10,12 @@
  * （タスク説明は `task-<uuid>`、ドキュメントは `doc-<uuid>`）で、`tenant` は本文中の
  * `KEY-N` をリンクにするときの tenant display_id。旧形式の `{ description, taskId }` も当面受ける。
  *
+ * コメントとレビューの指摘は、画面に並ぶ本文をまとめて `{ items: [...] }` で送る（TASK-650）。
+ * 各要素は `{ description, scope, profile?, tenant?, mentions?, currentUserId? }` で、返すのは
+ * 入力と同じ順の `{ items: [{ html }] }`。件数は {@link MAX_BATCH_ITEMS}、本文の合計は
+ * {@link MAX_DESCRIPTION_LENGTH} 文字まで。超えた要求は 422 / 413 で、呼び出し側
+ * （`useRenderedComment`）がこの上限とバイト数の上限の中に分けて送る。
+ *
  * 入力は呼び出し側が既に持っている本文なので、この口は権限の境界を動かさない
  * （他人の本文を取得する手段にはならない。描画するのは送られてきた文字列だけ）。
  *
@@ -33,9 +39,8 @@
  */
 import { Elysia, t } from 'elysia';
 
-import type { MentionTable } from '@/lib/comment-mention';
-import { renderDescription } from '@/lib/markup-renderer';
 import { API_BASE } from '../api-base';
+import { renderBatch, renderOne, SCOPE_RE, type RenderInput } from './render-batch';
 
 /**
  * 本文長の上限。`@taskId/+data.ts` の MAX_DESCRIPTION_LENGTH と同じ値・同じ理由で、
@@ -53,6 +58,9 @@ export const MAX_DESCRIPTION_LENGTH = 65_536;
  * Bun の既定（128 MB）をそのまま受けないための入口として使う。
  */
 export const MAX_REQUEST_BODY_BYTES = MAX_DESCRIPTION_LENGTH * 8;
+
+/** まとめて描く本文の件数の上限。本文の合計の上限（{@link MAX_DESCRIPTION_LENGTH}）と合わせて CPU を縛る。 */
+export const MAX_BATCH_ITEMS = 32;
 
 /** `/v1/auth/me` の結果を短時間だけ覚える。連続で開いたときに毎回問い合わせない。 */
 const SESSION_CACHE_TTL_MS = 10_000;
@@ -91,11 +99,25 @@ async function isAuthenticated(cookie: string | null): Promise<boolean> {
   }
 }
 
-/** 脚注 id の接頭辞になる scope の字種と長さ。 */
-const SCOPE_RE = /^[A-Za-z0-9_-]{1,64}$/;
-
 /** この口のパス。`onRequest` は routing より前に走るので、自分の宛先だけを見る。 */
 const PATH = '/internal/render-description';
+
+const tenantSchema = t.String({ pattern: '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$' });
+
+function mentionsSchema(withAvatar: boolean) {
+  return t.Record(
+    t.String({ format: 'uuid' }),
+    t.Object({
+      status: t.Union([t.Literal('member'), t.Literal('outside'), t.Literal('gone')]),
+      name: t.Optional(t.Union([t.String({ maxLength: 200 }), t.Null()])),
+      // コメントの表は札の画像も持つ。クライアントで描いていた時と同じ表を描画へ渡す
+      ...(withAvatar
+        ? { avatar_url: t.Optional(t.Union([t.String({ maxLength: 2048 }), t.Null()])) }
+        : {}),
+    }),
+    { maxProperties: 200 },
+  );
+}
 
 export const renderDescriptionPlugin = new Elysia()
   // content-length は routing・本文解析より前に見る。beforeHandle では本文を
@@ -124,37 +146,20 @@ export const renderDescriptionPlugin = new Elysia()
   .post(
     PATH,
     async ({ body, status }) => {
+      if (body.items) {
+        const total = body.items.reduce((sum, item) => sum + item.description.length, 0);
+        if (total > MAX_DESCRIPTION_LENGTH) return status(413, 'Payload Too Large');
+        return { items: await renderBatch(body.items as RenderInput[]) };
+      }
+
       const { description, tenant, mentions } = body;
+      if (description === undefined) return status(422, 'Unprocessable Entity');
       // 旧い呼び出し元（taskId だけを送る）も当面受ける。組み立ては +data.ts と同じ
       const scope = body.scope ?? (body.taskId ? `task-${body.taskId}` : undefined);
       // scope は脚注 id の接頭辞になる。字種と長さはスキーマではなくここで見て 400 にする
       // （スキーマ違反は 422 になり、呼び出し側の「入力由来の拒否」と区別が付かない）
       if (!scope || !SCOPE_RE.test(scope)) return status(400, 'Bad Request');
-      if (!description) return { html: null };
-
-      try {
-        // scope は呼び出し側が決定的な値を送る（task-<uuid> / doc-<uuid>）。同じ断片なら
-        // SSR の +data.ts と両経路で脚注 id が一致する。tenant は KEY-N のリンク先で、
-        // 字種外ならプラグイン側が何もしない（fail-closed）
-        return {
-          html: await renderDescription(description, {
-            scope,
-            ...(tenant ? { taskRef: { tenant } } : {}),
-            // 説明文のメンションの印を札にする表（API の `mentions`）。省略なら印は素の文字のまま
-            mentions: mentions as MentionTable | undefined,
-            // いま入れる者の札をプロフィールへの link にする。詳細ページ（+data.ts）と同じく、
-            // 道は利用者の id とテナントだけで組む。tenant は body の字種の縛りを通った値で、
-            // 無い時（ドキュメントは送らない）は札を link にしない
-            mentionTenant: tenant,
-          }),
-        };
-      } catch (error) {
-        // 描画失敗で 500 を返すと、呼び出し側は説明以外も含めて壊れたように見える。
-        // 説明の KFM 表示は付加価値なので null へ倒し、プレーン表示を選ばせる。
-        // fn / fnref を含む scope も renderDescription が throw するのでここへ来る
-        console.error('[render-description] failed', error);
-        return { html: null };
-      }
+      return { html: await renderOne({ description, scope, tenant, mentions }) };
     },
     {
       // ログインしていないリクエストは描画へ入れない
@@ -168,22 +173,29 @@ export const renderDescriptionPlugin = new Elysia()
         // URL の tenant display_id。remark-kfm-task-ref の TENANT_RE と同じ字種で縛り、
         // 合わなければ 422（呼び出し側はプレーン表示へ畳む）。ドキュメントのように KEY-N を
         // リンクにしない呼び出し元は省略する
-        tenant: t.Optional(t.String({ pattern: '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$' })),
+        tenant: t.Optional(tenantSchema),
         /** 旧形式。scope を送らない呼び出し元のために当面残す */
         taskId: t.Optional(t.String({ format: 'uuid' })),
         // 上限超過は描画へ入れない。スキーマで縛ると本文を読んだ時点で 422 になり、
         // renderDescription まで到達しない（呼び出し側は null へ畳む）
-        description: t.String({ maxLength: MAX_DESCRIPTION_LENGTH }),
+        // 単発の形では必須（items の形では送らない）
+        description: t.Optional(t.String({ maxLength: MAX_DESCRIPTION_LENGTH })),
         // 説明文の印から札の字を引く表（API の `mentions`）。札は表の名前を text として描くだけで、
         // 権限の境は動かない（表は呼び出し側が既に API から受け取った物）。件数と名前の長さは有界にする
-        mentions: t.Optional(
-          t.Record(
-            t.String({ format: 'uuid' }),
+        mentions: t.Optional(mentionsSchema(false)),
+        // まとめて描く形。各要素も単発と同じ字種・長さで縛る
+        items: t.Optional(
+          t.Array(
             t.Object({
-              status: t.Union([t.Literal('member'), t.Literal('outside'), t.Literal('gone')]),
-              name: t.Optional(t.Union([t.String({ maxLength: 200 }), t.Null()])),
+              description: t.String({ maxLength: MAX_DESCRIPTION_LENGTH }),
+              // 字種と長さは handler で見る（不正な要素だけをプレーン表示にする）
+              scope: t.String(),
+              profile: t.Optional(t.Literal('comment')),
+              tenant: t.Optional(tenantSchema),
+              mentions: t.Optional(mentionsSchema(true)),
+              currentUserId: t.Optional(t.Union([t.String({ format: 'uuid' }), t.Null()])),
             }),
-            { maxProperties: 200 },
+            { minItems: 1, maxItems: MAX_BATCH_ITEMS },
           ),
         ),
       }),

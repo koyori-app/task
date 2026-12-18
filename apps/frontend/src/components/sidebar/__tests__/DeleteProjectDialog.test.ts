@@ -39,6 +39,7 @@ const sampleProject: ProjectResponse = {
   description: '',
   key: 'ALPHA',
   is_personal: false,
+  inherit_tenant_members: true,
   icon_emoji: null,
   icon_url: null,
   personal_owner_id: null,
@@ -97,6 +98,21 @@ describe('DeleteProjectDialog', () => {
     expect(document.body.textContent).toContain('プロジェクトを削除できませんでした');
     expect(wrapper.emitted('deleted')).toBeUndefined();
     expect(wrapper.emitted('update:open')).toBeUndefined();
+  });
+
+  it('403 は権限不足と明記する', async () => {
+    deleteMutateAsync.mockRejectedValue({ response: { status: 403 } });
+    const wrapper = mountDialog();
+    await flushPromises();
+
+    clickBodyButton('削除する');
+    await flushPromises();
+
+    expect(document.body.textContent).toContain(
+      'プロジェクトを削除できるのは、テナントのオーナーと Admin だけです。',
+    );
+    expect(document.body.textContent).not.toContain('プロジェクトを削除できませんでした');
+    expect(wrapper.emitted('deleted')).toBeUndefined();
   });
 
   it('削除進行中はダイアログのクローズ要求を無視する', async () => {

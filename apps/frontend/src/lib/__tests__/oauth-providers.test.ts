@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   connectionProviderLabel,
   connectionProviderSlug,
+  instanceUrlPlaceholder,
   isKnownProvider,
   providerLabel,
 } from '@/lib/oauth-providers';
@@ -11,6 +12,13 @@ describe('oauth-providers', () => {
   it('知っているプロバイダーは表示名を返す', () => {
     expect(providerLabel('gitlab_selfhosted')).toBe('GitLab (セルフホスト)');
     expect(isKnownProvider('gitlab_selfhosted')).toBe(true);
+    expect(providerLabel('forgejo')).toBe('Forgejo');
+    expect(isKnownProvider('forgejo')).toBe(true);
+  });
+
+  it('インスタンス URL の入力例はプロバイダーに合わせる', () => {
+    expect(instanceUrlPlaceholder('forgejo')).toBe('https://forgejo.example.com');
+    expect(instanceUrlPlaceholder('gitlab_selfhosted')).toBe('https://gitlab.example.com');
   });
 
   it('知らないプロバイダーはそのままの文字列を返す', () => {

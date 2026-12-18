@@ -16,9 +16,10 @@ use crate::common::{
 use axum::http::StatusCode;
 use chrono::Utc;
 use entity::scopes::Scope;
+use entity::tenant_members::{self, TenantRole};
 use entity::{drive_folders, project_members, tenants};
 use reqwest::{Client, Response};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 const DETAIL: &str = "2fa-setup-required";
@@ -78,6 +79,29 @@ async fn put_as(app: &TestApp, client: &Client, path: &str, body: serde_json::Va
         .send()
         .await
         .expect("put")
+}
+
+/// 設定の API だけで TOTP の設定を終える（強制下の復帰の経路）。
+async fn set_up_totp(app: &TestApp, client: &Client, user: &TestUser) {
+    let setup = post_as(
+        app,
+        client,
+        "/v1/auth/2fa/totp/setup",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(setup.status(), StatusCode::OK, "TOTP の設定を始められる");
+    let setup: serde_json::Value = setup.json().await.expect("setup json");
+    let secret = secret_from_otpauth_uri(setup["otpauth_uri"].as_str().expect("otpauth_uri"));
+    let code = current_totp_code(&secret, &app.state.settings.totp_issuer, &user.email);
+    let verify = post_as(
+        app,
+        client,
+        "/v1/auth/2fa/totp/verify-setup",
+        serde_json::json!({ "code": code }),
+    )
+    .await;
+    assert_eq!(verify.status(), StatusCode::OK, "TOTP の設定を終えられる");
 }
 
 async fn assert_2fa_required(res: Response, what: &str) {
@@ -263,25 +287,7 @@ async fn require_2fa_applies_to_existing_credentials() {
         get_as(&app, &member_session, "/v1/auth/me").await.status(),
         StatusCode::OK
     );
-    let setup = post_as(
-        &app,
-        &member_session,
-        "/v1/auth/2fa/totp/setup",
-        serde_json::json!({}),
-    )
-    .await;
-    assert_eq!(setup.status(), StatusCode::OK, "TOTP の設定を始められる");
-    let setup: serde_json::Value = setup.json().await.expect("setup json");
-    let secret = secret_from_otpauth_uri(setup["otpauth_uri"].as_str().expect("otpauth_uri"));
-    let code = current_totp_code(&secret, &app.state.settings.totp_issuer, &member.email);
-    let verify = post_as(
-        &app,
-        &member_session,
-        "/v1/auth/2fa/totp/verify-setup",
-        serde_json::json!({ "code": code }),
-    )
-    .await;
-    assert_eq!(verify.status(), StatusCode::OK, "TOTP の設定を終えられる");
+    set_up_totp(&app, &member_session, &member).await;
 
     // 設定を終えれば同じ資格情報で回復する
     assert_eq!(
@@ -300,7 +306,7 @@ async fn require_2fa_applies_to_existing_credentials() {
 }
 
 /// 2FA 未設定のオーナーは強制を有効にできない（有効化した途端に自分も締め出される）。
-/// 無効化はいつでもできる。
+/// 強制していないテナントの無効化は拒否しない。
 #[tokio::test]
 async fn owner_without_2fa_cannot_enable_require_2fa() {
     let mut app = TestApp::new().await;
@@ -353,10 +359,10 @@ async fn owner_without_2fa_cannot_enable_require_2fa() {
     app.cleanup_user(owner.id).await;
 }
 
-/// 強制下では、オーナー専用の口（テナント更新・GitHub 連携など）も 2FA を満たさないオーナーを
-/// 403 で止める。強制の無効化だけは救済経路として通す。
+/// 強制下では、管理の操作（テナント更新・GitHub 連携など）も 2FA を満たさないオーナーを
+/// 403 で止める。強制の無効化も例外ではない。オーナーは自分で 2FA を設定して復帰する。
 #[tokio::test]
-async fn owner_routes_require_2fa_except_disabling() {
+async fn owner_routes_require_2fa() {
     let mut app = TestApp::new_with_github().await;
     let owner = app.insert_user_default().await;
     let tp = app.insert_tenant_project(owner.id).await;
@@ -389,17 +395,17 @@ async fn owner_routes_require_2fa_except_disabling() {
     .await;
     assert_2fa_required(get_as(&app, &session, &github_path).await, "GitHub 連携").await;
 
-    let res = post_as(
-        &app,
-        &session,
-        &format!("{tenant_path}/require-2fa"),
-        serde_json::json!({ "enabled": false }),
+    let disable = serde_json::json!({ "enabled": false });
+    let policy_path = format!("{tenant_path}/require-2fa");
+    assert_2fa_required(
+        post_as(&app, &session, &policy_path, disable.clone()).await,
+        "2FA の無いオーナーの無効化",
     )
     .await;
-    assert_eq!(res.status(), StatusCode::OK, "無効化は 2FA 無しでも通る");
-    assert!(!require_2fa_of(&app, tp.tenant_id).await);
+    assert!(require_2fa_of(&app, tp.tenant_id).await);
 
-    // 強制が外れれば通る（以上の 403 が強制によるものである証明）
+    // 復帰の経路: 強制が掛かったまま、同じセッションで TOTP を設定すれば通る
+    set_up_totp(&app, &session, &owner).await;
     assert_eq!(
         put_as(&app, &session, &tenant_path, rename).await.status(),
         StatusCode::OK
@@ -408,8 +414,86 @@ async fn owner_routes_require_2fa_except_disabling() {
         get_as(&app, &session, &github_path).await.status(),
         StatusCode::OK
     );
+    let res = post_as(&app, &session, &policy_path, disable).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(!require_2fa_of(&app, tp.tenant_id).await);
 
     app.cleanup_user(owner.id).await;
+}
+
+/// 2FA を満たすテナント Admin は強制を切り替えられる。Member と PAT は通らない。
+#[tokio::test]
+async fn an_admin_with_2fa_switches_require_2fa() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    let admin = app.insert_user_default().await;
+    let member = app.insert_user_default().await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    for (user, role) in [(&admin, TenantRole::Admin), (&member, TenantRole::Member)] {
+        tenant_members::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            tenant_id: Set(tp.tenant_id),
+            user_id: Set(user.id),
+            role: Set(role),
+            department: Set(None),
+            position: Set(None),
+            team: Set(None),
+        }
+        .insert(&app.state.db)
+        .await
+        .expect("insert member");
+    }
+    let path = format!("/v1/tenants/{}/require-2fa", tp.tenant_id);
+    let enable = serde_json::json!({ "enabled": true });
+    let disable = serde_json::json!({ "enabled": false });
+
+    // ロールと認証の手段で断ることを見るので、2FA は満たしておく
+    insert_passkey(&app.state.db, owner.id).await;
+    insert_passkey(&app.state.db, member.id).await;
+    let member_session = login_client(&mut app, &member).await;
+    let owner_pat = app
+        .insert_pat(owner.id, tp.tenant_id, vec![Scope::Api], None)
+        .await;
+    for res in [
+        post_as(&app, &member_session, &path, enable.clone()).await,
+        app.post_json_with_bearer(&path, enable.clone(), &owner_pat)
+            .await,
+    ] {
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(!require_2fa_of(&app, tp.tenant_id).await);
+    }
+
+    let admin_session = login_client(&mut app, &admin).await;
+    assert_2fa_required(
+        post_as(&app, &admin_session, &path, enable.clone()).await,
+        "2FA の無い Admin の有効化",
+    )
+    .await;
+    insert_passkey(&app.state.db, admin.id).await;
+    for (body, enabled) in [(&enable, true), (&disable, false), (&enable, true)] {
+        let res = post_as(&app, &admin_session, &path, body.clone()).await;
+        assert_eq!(res.status(), StatusCode::OK, "{body}");
+        let tenant: serde_json::Value = res.json().await.expect("tenant json");
+        assert_eq!(tenant["owner_id"], owner.id.to_string(), "{body}");
+        assert_eq!(require_2fa_of(&app, tp.tenant_id).await, enabled);
+    }
+
+    // 強制下で 2FA を失った Admin は、強制を外せない
+    entity::passkeys::Entity::delete_many()
+        .filter(entity::passkeys::Column::UserId.eq(admin.id))
+        .exec(&app.state.db)
+        .await
+        .expect("delete passkey");
+    assert_2fa_required(
+        post_as(&app, &admin_session, &path, disable).await,
+        "2FA の無い Admin の無効化",
+    )
+    .await;
+    assert!(require_2fa_of(&app, tp.tenant_id).await);
+
+    for user in [&owner, &admin, &member] {
+        app.cleanup_user(user.id).await;
+    }
 }
 
 /// 通知を 1 件直に挿す（視界の判定は `project_id` だけを見る）。

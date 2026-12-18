@@ -4,20 +4,34 @@
 // - ラウンドの採番: 同じ PR へ同時にラウンドを確定しても `round` が重複しない
 // - リポジトリの同定: 連携を別リポジトリへ差し替えると、同じ PR 番号でも R1 から始まり、旧リポジトリのラウンドは一覧・集計に混ざらない
 // - マージ可否: レビューが 1 件も無い PR は「可」にならない（対照: 指摘ゼロのラウンドが 1 件あれば「可」）。集計は最新ラウンドの `head_sha` を返す
-// - 取り下げの代行: 作成者がテナントの利用者でなくなった指摘は、テナントオーナーが `rejected` にできる（対照: 作成者が在籍しているうちは、オーナーでも代行できない）
-// - 代行の痕跡: 集計に「オーナー代行での棄却 n 件」が残り、遷移履歴に代行者が残る。同じ指摘を `rejected → open → rejected` と往復させても件数は 1 のまま
+// - 取り下げの代行: 作成者がテナントの利用者でなくなった指摘は、テナントのオーナーと `Admin` が `rejected` にできる（対照: 作成者が在籍しているうちは、どちらも代行できない。`Member` と、プロジェクトに入れない `Admin` は代行できない）
+// - 代行の痕跡: 集計に「代行での棄却 n 件」が残り、遷移履歴に代行者が残る。同じ指摘を `rejected → open → rejected` と往復させても件数は 1 のまま
 // - 拒否系: 他テナント 404 / fixed 宣言者本人による verified の拒否（対照: 別レビュワーなら成功）/ 読み取り API の PR 番号が 0 以下
 // - 取り下げの主体: 他人が出した指摘は、空のラウンドを確定して「レビュー側」を名乗っても `rejected` にできない（対照: 出した本人は取り下げられる。同じ空ラウンドの作成者でも `verified` は行える）
 // - 繰り延べ: deferred で通常タスクが同プロジェクトに起票されリンクされる。deferred → open で自動起票タスクがクローズされる
 // - 繰り延べの重大度制約: High / Medium を deferred にしようとすると拒否され、マージ可否が「可」に変わらない（対照: Low / Nit は成功し、通常タスクが起票される）
 // - 繰り延べの往復: deferred → open → deferred で同じ `deferred_task_id` が再オープンされる。対照: リンク先のタスクを削除してから再繰り延べするとリンクが差し替わり、削除済みタスクが復活しない
+// - 繰り延べ先の担当者ごとの完了: 設定 on で未完了の担当者が残るタスクは、指摘を閉じても完了にならない（対照: 全員完了なら完了する）。完了から開き直すと担当者の完了は全員分消える
 // - 戻り遷移: fixed → open の差し戻しはレビュー側のみ（レビュー側でない利用者は 403、対照: レビュワーは成功）。verified からの遷移はすべて拒否（終端）
+// - 引き継ぎ（TASK-495）: 元 PR の未解決（open / fixed）の指摘だけが、引き継ぎ先の新しいラウンド（作成者・head は元のまま、`carried_by` は引き継いだ人）へ写り、元 PR は変わらない
+// - 引き継ぎのレビュー扱い: 写しのラウンドはレビューに数えない（写しだけの PR は未レビュー。対照: レビュー済みの PR へ Low だけを引き継いでも最新の head は変わらず、マージ可のまま）
+// - 引き継ぎの権限: 引き継いだ人は `rejected` / `verified` の権限を得ない（対照: 元のラウンドの作成者は行える。`available_actions` も同じ）
+// - 引き継ぎの再実行: 2 回目は 409。元 PR に指摘が増えれば、その分だけ写る
+// - 引き継ぎの拒否系: 同じ PR 400 / 元ラウンド無し 409 / 引き継ぐ指摘無し 409 / PR 番号 0 と形式違いの `from_repo` 400 / `write:review` の無い PAT 403 / テナント外 403（対照: 201）
+// - 引き継ぎの元リポジトリ: 過去の連携先を `from_repo` で指せる（既定は現在の連携先）
+// - 内容の直し（TASK-577）: その指摘を含むラウンドの作成者は、open の指摘の題・本文・位置を直せる。変わった欄だけが前後の値つきで履歴に残り、応答と一覧に `edited_at` が載る。今と同じ値だけの直しは何も書かない
+// - 直しの主体と状態: 作成者でない利用者は 403、open でない指摘は 409（対照: open に戻せば直せる）。`write:review` の無い PAT は 403
+// - 直しの検め: 欄が無い・line が 0・題が空・file が 1001 文字は 400 で、指摘は変わらない
+// - 重大度は直せない: `severity` を送ると（ほかの欄と一緒でも）400 で、何も変わらない
+// - 直しとマージ可否: 題・本文・位置を直しても、集計の判定（塞いでいる件数・マージ可否）は変わらない
+// - 直しの境界（IDOR）: 別プロジェクト（同じテナント）・別テナントの指摘 id を渡すと 404 で、指摘は変わらず履歴も残らない（対照: 正しいプロジェクトの道なら 200）
 
 use crate::common::TestApp;
 use axum::http::StatusCode;
 use entity::scopes::Scope;
 use entity::{
-    github_integrations, project_statuses, review_findings, reviews, tasks, tenant_members,
+    forge_integrations, project_statuses, review_finding_edits, review_findings, reviews,
+    task_assignees, tasks, tenant_members,
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, prelude::Uuid,
@@ -71,18 +85,21 @@ async fn setup() -> Fixture {
     for (name, position, is_default, is_done) in
         [("Todo", 0, true, false), ("Done", 1, false, true)]
     {
-        project_statuses::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            project_id: Set(tp.project_id),
-            name: Set(name.into()),
-            color: Set("#888888".into()),
-            position: Set(position),
-            is_default: Set(is_default),
-            is_done_state: Set(is_done),
-            is_default_done: Set(is_done),
-            created_at: Set(chrono::Utc::now().into()),
-        }
-        .insert(&app.state.db)
+        crate::common::insert_status(
+            &app.state.db,
+            Uuid::new_v4(),
+            tp.project_id,
+            name,
+            "#888888",
+            position,
+            if is_done {
+                project_statuses::StatusCategory::Done
+            } else {
+                project_statuses::StatusCategory::Todo
+            },
+            is_default,
+            is_done,
+        )
         .await
         .expect("insert status");
     }
@@ -110,23 +127,17 @@ async fn setup() -> Fixture {
 
 /// プロジェクトを指定のリポジトリへ連携させ、その連携 ID を返す。
 async fn link_repo(fx: &Fixture, owner: &str, name: &str) -> Uuid {
-    let id = Uuid::new_v4();
-    github_integrations::ActiveModel {
-        id: Set(id),
-        project_id: Set(fx.project_id),
+    crate::common::insert_github_integration(
+        &fx.app.state.db,
+        fx.project_id,
         // 他テストと衝突しない範囲で散らす
-        installation_id: Set((Uuid::new_v4().as_u128() % 1_000_000) as i64 + 9_000_000),
-        repo_owner: Set(owner.into()),
-        repo_name: Set(name.into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(fx.reviewer.id),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&fx.app.state.db)
+        (Uuid::new_v4().as_u128() % 1_000_000) as i64 + 9_000_000,
+        owner,
+        name,
+        fx.reviewer.id,
+    )
     .await
-    .expect("insert integration");
-    id
+    .id
 }
 
 async fn json(res: reqwest::Response) -> serde_json::Value {
@@ -166,6 +177,50 @@ async fn submit_round(fx: &Fixture, pr: i32, severity: &str, title: &str) -> (St
             .expect("finding id")
             .to_string(),
     )
+}
+
+async fn edit(fx: &Fixture, finding_id: &str, body: serde_json::Value) -> reqwest::Response {
+    fx.app
+        .patch_json_with_session(
+            &format!("{}/{finding_id}/content", fx.findings_path()),
+            body,
+        )
+        .await
+}
+
+/// 指摘の直しの履歴を、欄の名の順に (欄, 前, 後, edit_id, 直した人) で返す。
+async fn edits_of(
+    fx: &Fixture,
+    finding_id: &str,
+) -> Vec<(String, Option<String>, Option<String>, Uuid, Uuid)> {
+    let mut rows = review_finding_edits::Entity::find()
+        .filter(
+            review_finding_edits::Column::FindingId.eq(finding_id.parse::<Uuid>().expect("uuid")),
+        )
+        .all(&fx.app.state.db)
+        .await
+        .expect("edits")
+        .into_iter()
+        .map(|row| {
+            (
+                row.field,
+                row.before_value,
+                row.after_value,
+                row.edit_id,
+                row.actor_id,
+            )
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+async fn finding_row(fx: &Fixture, finding_id: &str) -> review_findings::Model {
+    review_findings::Entity::find_by_id(finding_id.parse::<Uuid>().expect("uuid"))
+        .one(&fx.app.state.db)
+        .await
+        .expect("finding")
+        .expect("finding row")
 }
 
 async fn transition(fx: &Fixture, finding_id: &str, state: &str) -> reqwest::Response {
@@ -694,7 +749,7 @@ async fn rounds_are_scoped_to_the_linked_repository() {
     assert_eq!(rounds.as_array().expect("rounds").len(), 1);
 
     // 連携を別リポジトリへ差し替える
-    github_integrations::Entity::delete_by_id(old_integration)
+    forge_integrations::Entity::delete_by_id(old_integration)
         .exec(&fx.app.state.db)
         .await
         .expect("delete integration");
@@ -802,7 +857,7 @@ async fn the_reviewer_side_is_scoped_to_the_linked_repository() {
     let old_integration = link_repo(&fx, "acme", "old-repo").await;
     submit_round(&fx, 711, "high", "旧リポジトリの指摘").await;
 
-    github_integrations::Entity::delete_by_id(old_integration)
+    forge_integrations::Entity::delete_by_id(old_integration)
         .exec(&fx.app.state.db)
         .await
         .expect("delete integration");
@@ -889,7 +944,7 @@ async fn the_owner_can_reject_on_behalf_of_a_departed_reviewer() {
         .await
         .expect("remove tenant member");
 
-    // 不在になったラウンドには印が立つ（画面がオーナーへ代行ボタンを出せる）
+    // 不在になったラウンドには印が立つ（画面がオーナーと Admin へ代行ボタンを出せる）
     let rounds = json(
         fx.app
             .get_with_session(&format!("{}?pr=713", fx.reviews_path()))
@@ -934,7 +989,7 @@ async fn the_owner_can_reject_on_behalf_of_a_departed_reviewer() {
     .await;
     assert_eq!(
         summary["owner_override_rejections"], 1,
-        "オーナー代行での棄却が数えられる: {summary}"
+        "代行での棄却が数えられる: {summary}"
     );
 
     // 往復させても件数は増えない。数えるのは指摘の件数であって遷移の回数ではない
@@ -1281,6 +1336,171 @@ async fn deferring_again_reuses_the_task_unless_it_was_deleted() {
     fx.app.cleanup_user(fx.developer.id).await;
 }
 
+/// 繰り延べ先タスクを「担当者全員の完了が必要」にして、担当者を入れる。
+/// `completed` の担当者は完了済みで入れる。
+async fn require_all_assignees(fx: &Fixture, task_id: Uuid, assignees: &[(Uuid, bool)]) {
+    let db = &fx.app.state.db;
+    let mut active: tasks::ActiveModel = tasks::Entity::find_by_id(task_id)
+        .one(db)
+        .await
+        .expect("query task")
+        .expect("task row")
+        .into();
+    active.require_all_assignees_done = Set(true);
+    active.update(db).await.expect("set rule");
+    for (user_id, completed) in assignees {
+        task_assignees::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            task_id: Set(task_id),
+            user_id: Set(*user_id),
+            role: Set("assignee".into()),
+            assigned_at: Set(chrono::Utc::now().into()),
+            completed_at: Set(completed.then(|| chrono::Utc::now().into())),
+        }
+        .insert(db)
+        .await
+        .expect("insert assignee");
+    }
+}
+
+async fn task_row(fx: &Fixture, task_id: Uuid) -> tasks::Model {
+    tasks::Entity::find_by_id(task_id)
+        .one(&fx.app.state.db)
+        .await
+        .expect("query task")
+        .expect("task row")
+}
+
+async fn completed_assignees(fx: &Fixture, task_id: Uuid) -> usize {
+    task_assignees::Entity::find()
+        .filter(task_assignees::Column::TaskId.eq(task_id))
+        .filter(task_assignees::Column::CompletedAt.is_not_null())
+        .all(&fx.app.state.db)
+        .await
+        .expect("query assignees")
+        .len()
+}
+
+/// 繰り延べ先タスクが「担当者全員の完了が必要」で未完了の担当者が残るとき、
+/// 指摘を閉じても完了にしない（PR マージの自動完了と同じ扱い）。
+/// 対照: 全員が完了していれば完了する。
+#[tokio::test]
+async fn closing_a_deferred_task_respects_pending_assignees() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (reviewer_id, developer_id) = (fx.reviewer.id, fx.developer.id);
+
+    let (_, pending_finding) = submit_round(&fx, 720, "low", "未完了の担当者が残る").await;
+    let pending_task: Uuid =
+        json(transition(&fx, &pending_finding, "deferred").await).await["deferred_task_id"]
+            .as_str()
+            .expect("繰り延べ先タスク")
+            .parse()
+            .expect("uuid");
+    require_all_assignees(
+        &fx,
+        pending_task,
+        &[(reviewer_id, true), (developer_id, false)],
+    )
+    .await;
+    let before = task_row(&fx, pending_task).await;
+
+    let res = transition(&fx, &pending_finding, "open").await;
+    assert_eq!(res.status(), StatusCode::OK, "指摘の遷移そのものは通る");
+    let after = task_row(&fx, pending_task).await;
+    assert_eq!(after.status_id, before.status_id, "完了へ移さない");
+    assert!(after.completed_at.is_none(), "未完了のまま残る");
+    assert_eq!(completed_assignees(&fx, pending_task).await, 1);
+
+    // 対照: 全員完了なら、設定 on でも完了にする
+    let (_, done_finding) = submit_round(&fx, 721, "low", "全員完了").await;
+    let done_task: Uuid =
+        json(transition(&fx, &done_finding, "deferred").await).await["deferred_task_id"]
+            .as_str()
+            .expect("繰り延べ先タスク")
+            .parse()
+            .expect("uuid");
+    require_all_assignees(&fx, done_task, &[(reviewer_id, true), (developer_id, true)]).await;
+    let res = transition(&fx, &done_finding, "open").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        task_row(&fx, done_task).await.completed_at.is_some(),
+        "全員完了なら完了する"
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 完了済みの繰り延べ先タスクを開き直すと、担当者の完了は全員分消える。
+/// 対照: 未完了のまま開き直すときは、担当者の完了を消さない。
+#[tokio::test]
+async fn reopening_a_deferred_task_clears_assignee_completions() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (reviewer_id, developer_id) = (fx.reviewer.id, fx.developer.id);
+
+    let (_, finding_id) = submit_round(&fx, 722, "low", "開き直し").await;
+    let task_id: Uuid =
+        json(transition(&fx, &finding_id, "deferred").await).await["deferred_task_id"]
+            .as_str()
+            .expect("繰り延べ先タスク")
+            .parse()
+            .expect("uuid");
+    require_all_assignees(&fx, task_id, &[(reviewer_id, true), (developer_id, true)]).await;
+
+    // 指摘を閉じて（全員完了なので完了する）、もう一度繰り延べる
+    assert_eq!(
+        transition(&fx, &finding_id, "open").await.status(),
+        StatusCode::OK
+    );
+    assert!(task_row(&fx, task_id).await.completed_at.is_some());
+    assert_eq!(completed_assignees(&fx, task_id).await, 2);
+
+    let again = json(transition(&fx, &finding_id, "deferred").await).await;
+    assert_eq!(again["deferred_task_id"], task_id.to_string());
+    let reopened = task_row(&fx, task_id).await;
+    assert!(reopened.completed_at.is_none(), "未完了に戻る");
+    assert_eq!(
+        completed_assignees(&fx, task_id).await,
+        0,
+        "担当者の完了は全員分消える"
+    );
+
+    // 対照: 完了していないタスクの繰り延べ（open → deferred の往復で畳まれない場合）では消さない。
+    // 担当者が 1 人完了済みのまま、完了前のタスクを開き直す
+    let (_, other) = submit_round(&fx, 723, "low", "未完了で開き直し").await;
+    let other_task: Uuid =
+        json(transition(&fx, &other, "deferred").await).await["deferred_task_id"]
+            .as_str()
+            .expect("繰り延べ先タスク")
+            .parse()
+            .expect("uuid");
+    require_all_assignees(
+        &fx,
+        other_task,
+        &[(reviewer_id, true), (developer_id, false)],
+    )
+    .await;
+    // 閉じても完了しない（未完了の担当者が残る）ので、そのまま開き直す
+    assert_eq!(
+        transition(&fx, &other, "open").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        transition(&fx, &other, "deferred").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        completed_assignees(&fx, other_task).await,
+        1,
+        "未完了のタスクを開き直しても、担当者の完了は消さない"
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
 /// 指摘ゼロのラウンドも正当（「指摘なし」の記録）。
 #[tokio::test]
 async fn a_round_without_findings_is_valid() {
@@ -1313,6 +1533,57 @@ async fn a_round_without_findings_is_valid() {
     .await;
     assert_eq!(summary["rounds"], 1);
     assert_eq!(summary["mergeable"], true);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// TASK-624: ラウンドの一覧の指摘の件数は、ラウンドの数によらず 1 本の集計で取る。
+/// 指摘 0 件のラウンドも 0 件として並び、別の PR の指摘は数えない。新しい順は保つ。
+/// 修正前はラウンドごとに COUNT を 1 本ずつ撃っていた（20 ラウンドで 20 本）— 赤。
+#[tokio::test]
+async fn round_list_counts_findings_in_one_query() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+
+    const SHA: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    // 別の PR の指摘。数えれば件数が狂う
+    submit_round_with(&fx, 906, SHA, &[("low", "別 PR"), ("low", "別 PR 2")]).await;
+    let mut expected = Vec::new();
+    for round in 1..=20i64 {
+        let n = round % 3; // 0・1・2 件を混ぜる（0 件のラウンドも出す）
+        let findings: Vec<(&str, &str)> = (0..n).map(|_| ("low", "指摘")).collect();
+        submit_round_with(&fx, 905, SHA, &findings).await;
+        expected.push((round, n));
+    }
+    expected.reverse();
+
+    fx.app.clear_sql_log();
+    let listed = json(
+        fx.app
+            .get_with_session(&format!("{}?pr=905", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    let sql = fx.app.sql_since_clear();
+    let counts = sql
+        .iter()
+        .filter(|s| s.contains(r#"FROM "review_findings""#) && s.contains("COUNT("))
+        .count();
+    assert_eq!(counts, 1, "{sql:#?}");
+
+    let got: Vec<(i64, i64)> = listed
+        .as_array()
+        .expect("rounds")
+        .iter()
+        .map(|r| {
+            (
+                r["round"].as_i64().expect("round"),
+                r["finding_count"].as_i64().expect("finding_count"),
+            )
+        })
+        .collect();
+    assert_eq!(got, expected);
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
@@ -1533,7 +1804,7 @@ async fn read_apis_reject_a_non_positive_pr_number() {
     fx.app.cleanup_user(fx.developer.id).await;
 }
 
-/// 起票は head_sha が 40 桁の小文字 16 進でなければ 400。
+/// 起票は head_sha が 40 桁か 64 桁の小文字 16 進でなければ 400。
 ///
 /// マージ可否のゲートは `latest_head_sha` を厳密一致で比べる。短縮 SHA を受け取ると、
 /// そのラウンドは指摘を全部解消しても通らなくなり、しかも「同じ commit に見えるのに
@@ -1543,12 +1814,26 @@ async fn a_round_requires_a_full_commit_sha() {
     let mut fx = setup().await;
     fx.login(&fx.reviewer.clone()).await;
 
+    let digits = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e".repeat(2);
+    let around: Vec<String> = [39, 41, 63, 65]
+        .iter()
+        .map(|&len| digits[..len].to_string())
+        .chain([
+            digits[..64].to_uppercase(),    // 64 桁の大文字
+            format!("{}\n", &digits[..40]), // 改行つき
+            format!("{}\n", &digits[..64]),
+        ])
+        .collect();
     for sha in [
         "60cdd77",                                   // 短縮（git log --oneline の形）
         "60CDD7795F94FA4E4148CE996C2EFB4C363E3F5E",  // 大文字
         "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e0", // 41 桁
         "zzcdd7795f94fa4e4148ce996c2efb4c363e3f5e",  // 16 進でない
-    ] {
+    ]
+    .iter()
+    .map(|sha| sha.to_string())
+    .chain(around)
+    {
         let res = fx
             .app
             .post_json_with_session(
@@ -1567,7 +1852,7 @@ async fn a_round_requires_a_full_commit_sha() {
         );
     }
 
-    // 対照: 40 桁の小文字 16 進なら通る（過剰拒否でない）
+    // 対照: 40 桁の小文字 16 進なら通る（過剰拒否でない）。64 桁は別の試験で見る
     let res = fx
         .app
         .post_json_with_session(
@@ -1580,6 +1865,52 @@ async fn a_round_requires_a_full_commit_sha() {
         )
         .await;
     assert_eq!(res.status(), StatusCode::CREATED);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// SHA-256 の repo の 64 桁の head_sha も受け、切らずに保存し、ゲートは 64 桁のまま
+/// 厳密一致で比べる（TASK-129）。40 桁で切れば、40 桁目までが同じ別の commit を
+/// 同じと見て、レビューの後に積まれた commit を見落とす。
+#[tokio::test]
+async fn a_sha_256_round_is_kept_whole_and_its_gate_compares_all_64_digits() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    link_repo(&fx, "acme", "sha256").await;
+    let reviewed = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e".repeat(2)[..64].to_string();
+
+    let (review_id, _) = submit_round_with(&fx, 812, &reviewed, &[]).await;
+
+    // DB に 64 桁がそのまま入る
+    let row = reviews::Entity::find_by_id(review_id.parse::<Uuid>().expect("uuid"))
+        .one(&fx.app.state.db)
+        .await
+        .expect("select")
+        .expect("review");
+    assert_eq!(row.head_sha, reviewed);
+    assert_eq!(row.head_sha.len(), 64);
+
+    // 現在の HEAD が同じ 64 桁なら ready
+    set_cached_head(&fx, &review_id, &reviewed).await;
+    assert_eq!(gate(&fx, 812).await, "ready");
+    let summary = json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr=812", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(summary["latest_head_sha"], reviewed.as_str(), "{summary}");
+    assert_eq!(
+        summary["cached_pr_head_sha"],
+        reviewed.as_str(),
+        "{summary}"
+    );
+
+    // 40 桁目までが同じで残りが違う SHA は別の commit
+    let twin = format!("{}{}", &reviewed[..40], "f".repeat(24));
+    set_cached_head(&fx, &review_id, &twin).await;
+    assert_eq!(gate(&fx, 812).await, "outdated");
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
@@ -1764,6 +2095,155 @@ async fn available_actions_offer_the_owner_rejection_for_a_departed_reviewer() {
     fx.app.cleanup_user(fx.developer.id).await;
 }
 
+async fn set_membership(fx: &Fixture, user_id: Uuid, role: tenant_members::TenantRole) {
+    tenant_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(fx.tenant_id),
+        user_id: Set(user_id),
+        role: Set(role),
+        department: Set(None),
+        position: Set(None),
+        team: Set(None),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .expect("insert tenant member");
+}
+
+async fn leave_tenant(fx: &Fixture, user_id: Uuid) {
+    tenant_members::Entity::delete_many()
+        .filter(tenant_members::Column::TenantId.eq(fx.tenant_id))
+        .filter(tenant_members::Column::UserId.eq(user_id))
+        .exec(&fx.app.state.db)
+        .await
+        .expect("remove tenant member");
+}
+
+async fn override_rejections(fx: &Fixture, pr: i32) -> serde_json::Value {
+    json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr={pr}", fx.reviews_path()))
+            .await,
+    )
+    .await["owner_override_rejections"]
+        .clone()
+}
+
+/// テナント `Admin` も、作成者が居なくなった指摘の取り下げを代行できる（TASK-732）。
+/// `available_actions` と遷移の可否は同じ条件で決まり、痕跡は再招待しても残る。
+#[tokio::test]
+async fn an_admin_can_reject_on_behalf_of_a_departed_reviewer() {
+    use tenant_members::TenantRole;
+
+    let mut fx = setup().await;
+    let admin = fx.app.insert_user_default().await;
+    let member = fx.app.insert_user_default().await;
+    set_membership(&fx, admin.id, TenantRole::Admin).await;
+    set_membership(&fx, member.id, TenantRole::Member).await;
+
+    fx.login(&fx.developer.clone()).await;
+    let (_, finding) = submit_round(&fx, 814, "high", "誤った指摘").await;
+
+    // 在籍中は Admin でも代行できない
+    fx.login(&admin).await;
+    let actions = actions_in_list(&fx, 814, &finding).await;
+    assert!(
+        !actions.as_array().unwrap().contains(&"rejected".into()),
+        "{actions}"
+    );
+    assert_eq!(
+        transition(&fx, &finding, "rejected").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    leave_tenant(&fx, fx.developer.id).await;
+
+    // 不在になっても Member は代行できず、指摘は open のまま
+    fx.login(&member).await;
+    let before = actions_in_list(&fx, 814, &finding).await;
+    assert!(
+        !before.as_array().unwrap().contains(&"rejected".into()),
+        "{before}"
+    );
+    assert_eq!(
+        transition(&fx, &finding, "rejected").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(actions_in_list(&fx, 814, &finding).await, before);
+
+    fx.login(&admin).await;
+    let actions = actions_in_list(&fx, 814, &finding).await;
+    assert!(
+        actions.as_array().unwrap().contains(&"rejected".into()),
+        "{actions}"
+    );
+    let res = transition(&fx, &finding, "rejected").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json(res).await;
+    let last = body["transitions"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["to_state"], "rejected");
+    assert_eq!(last["actor"]["id"], admin.id.to_string());
+    assert_eq!(override_rejections(&fx, 814).await, 1);
+
+    // 取り消しと再度の棄却も代行できるが、件数は指摘の数のまま
+    assert_eq!(
+        actions_in_list(&fx, 814, &finding).await,
+        serde_json::json!(["open"])
+    );
+    for state in ["open", "rejected"] {
+        assert_eq!(
+            transition(&fx, &finding, state).await.status(),
+            StatusCode::OK,
+            "{state}"
+        );
+    }
+    assert_eq!(override_rejections(&fx, 814).await, 1);
+
+    // 再招待しても痕跡は消えず、代行はできなくなる
+    set_membership(&fx, fx.developer.id, TenantRole::Member).await;
+    assert_eq!(override_rejections(&fx, 814).await, 1);
+    assert_eq!(
+        actions_in_list(&fx, 814, &finding).await,
+        serde_json::json!([])
+    );
+    assert_eq!(
+        transition(&fx, &finding, "open").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    for id in [fx.reviewer.id, fx.developer.id, admin.id, member.id] {
+        fx.app.cleanup_user(id).await;
+    }
+}
+
+/// 閉じたプロジェクトに載っていない Admin も、作成者が不在なら取り下げを代行できる（TASK-733）。
+/// 同じ条件の `Member` は 403。
+#[tokio::test]
+async fn an_unlisted_admin_rejects_on_behalf_in_a_closed_project() {
+    let mut fx = setup().await;
+    let admin = fx.app.insert_user_default().await;
+    let member = fx.app.insert_user_default().await;
+    set_membership(&fx, admin.id, tenant_members::TenantRole::Admin).await;
+    set_membership(&fx, member.id, tenant_members::TenantRole::Member).await;
+    fx.login(&fx.developer.clone()).await;
+    let (_, finding) = submit_round(&fx, 815, "high", "誤った指摘").await;
+    leave_tenant(&fx, fx.developer.id).await;
+    crate::common::stop_inheriting(&fx.app.state.db, fx.project_id).await;
+
+    for (user, expected) in [(&member, StatusCode::FORBIDDEN), (&admin, StatusCode::OK)] {
+        fx.login(user).await;
+        assert_eq!(
+            transition(&fx, &finding, "rejected").await.status(),
+            expected
+        );
+    }
+    assert_eq!(override_rejections(&fx, 815).await, 1);
+
+    for id in [fx.reviewer.id, fx.developer.id, admin.id, member.id] {
+        fx.app.cleanup_user(id).await;
+    }
+}
+
 async fn gate(fx: &Fixture, pr: i32) -> serde_json::Value {
     json(
         fx.app
@@ -1774,18 +2254,22 @@ async fn gate(fx: &Fixture, pr: i32) -> serde_json::Value {
         .clone()
 }
 
-/// 最新ラウンドの `pr_head_sha`（要約ジョブが GitHub から読んだ現在の head）を書き換える。
+/// ラウンドが指す PR 行の head（webhook か要約ジョブが入れる現在の head）を書き換える。
 async fn set_cached_head(fx: &Fixture, review_id: &str, sha: &str) {
-    let mut active: reviews::ActiveModel =
-        reviews::Entity::find_by_id(review_id.parse::<Uuid>().expect("uuid"))
-            .one(&fx.app.state.db)
-            .await
-            .expect("select")
-            .expect("review")
-            .into();
-    active.pr_head_sha = Set(Some(sha.into()));
-    active.pr_head_checked_at = Set(Some(chrono::Utc::now().into()));
-    active.update(&fx.app.state.db).await.expect("update head");
+    let review = reviews::Entity::find_by_id(review_id.parse::<Uuid>().expect("uuid"))
+        .one(&fx.app.state.db)
+        .await
+        .expect("select")
+        .expect("review");
+    entity::forge_pull_requests::ActiveModel {
+        id: Set(review.pull_request_id),
+        head_sha: Set(Some(sha.into())),
+        updated_at: Set(chrono::Utc::now().into()),
+        ..Default::default()
+    }
+    .update(&fx.app.state.db)
+    .await
+    .expect("update head");
 }
 
 /// `gate` の 6 値と、条件が重なったときの優先順位（仕様 §5）。
@@ -1841,6 +2325,1256 @@ async fn summary_gate_takes_the_first_matching_condition() {
         "確認時刻を併記する"
     );
     assert_eq!(summary["mergeable"], true, "既存フィールドは残す");
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+// ── 引き継ぎ（TASK-495） ─────────────────────────────────────────────────
+
+const OLD_HEAD: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
+const NEW_HEAD: &str = "1111111111111111111111111111111111111111";
+
+/// 指定の head で、`(severity, title)` の指摘を持つラウンドを起票し、(review_id, 指摘の id の並び) を返す。
+async fn submit_round_with(
+    fx: &Fixture,
+    pr: i32,
+    head_sha: &str,
+    findings: &[(&str, &str)],
+) -> (String, Vec<String>) {
+    let findings: Vec<serde_json::Value> = findings
+        .iter()
+        .map(|(severity, title)| {
+            serde_json::json!({
+                "severity": severity,
+                "title": title,
+                "body": "再現条件と根拠",
+                "file": "apps/frontend/src/App.vue",
+                "line": 42,
+            })
+        })
+        .collect();
+    let res = fx
+        .app
+        .post_json_with_session(
+            &fx.reviews_path(),
+            serde_json::json!({
+                "pr_number": pr,
+                "head_sha": head_sha,
+                "summary": "総評",
+                "findings": findings,
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = json(res).await;
+    (
+        body["id"].as_str().expect("review id").to_string(),
+        body["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .map(|f| f["id"].as_str().expect("finding id").to_string())
+            .collect(),
+    )
+}
+
+async fn carry_over(
+    fx: &Fixture,
+    from_pr: i32,
+    to_pr: i32,
+    from_repo: Option<&str>,
+) -> reqwest::Response {
+    fx.app
+        .post_json_with_session(
+            &format!("{}/carry-over", fx.reviews_path()),
+            serde_json::json!({
+                "from_pr_number": from_pr,
+                "from_repo": from_repo,
+                "to_pr_number": to_pr,
+            }),
+        )
+        .await
+}
+
+async fn findings_of(fx: &Fixture, pr: i32) -> Vec<serde_json::Value> {
+    json(
+        fx.app
+            .get_with_session(&format!("{}?pr={pr}", fx.findings_path()))
+            .await,
+    )
+    .await
+    .as_array()
+    .expect("findings")
+    .clone()
+}
+
+fn finding_titled<'a>(findings: &'a [serde_json::Value], title: &str) -> &'a serde_json::Value {
+    findings
+        .iter()
+        .find(|f| f["title"] == title)
+        .unwrap_or_else(|| panic!("{title} の指摘が無い: {findings:?}"))
+}
+
+/// 修正者でも引き継ぎ者でもない利用者（テナントメンバー）を足す。
+async fn add_member(fx: &mut Fixture) -> crate::common::TestUser {
+    let user = fx.app.insert_user_default().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let added = fx
+        .app
+        .post_json_with_session(
+            &format!("/v1/tenants/{}/members", fx.tenant_id),
+            serde_json::json!({ "user_id": user.id, "role": "Member" }),
+        )
+        .await;
+    assert_eq!(added.status(), StatusCode::CREATED);
+    user
+}
+
+/// 未解決の指摘だけが、作成者と head を保ったまま新しいラウンドへ写る。
+#[tokio::test]
+async fn carry_over_copies_unresolved_findings_into_new_rounds() {
+    let mut fx = setup().await;
+    link_repo(&fx, "acme", "app").await;
+    fx.login(&fx.reviewer.clone()).await;
+
+    // 元 PR: R1 に 4 件（open / fixed / verified / rejected）、R2 は指摘なし
+    let (review_1, ids) = submit_round_with(
+        &fx,
+        790,
+        OLD_HEAD,
+        &[
+            ("high", "open のまま"),
+            ("medium", "fixed のまま"),
+            ("low", "verified 済み"),
+            ("nit", "rejected 済み"),
+        ],
+    )
+    .await;
+    submit_round_with(&fx, 790, NEW_HEAD, &[]).await;
+    fx.login(&fx.developer.clone()).await;
+    assert_eq!(
+        transition(&fx, &ids[1], "fixed").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        transition(&fx, &ids[2], "fixed").await.status(),
+        StatusCode::OK
+    );
+    fx.login(&fx.reviewer.clone()).await;
+    assert_eq!(
+        transition(&fx, &ids[2], "verified").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        transition(&fx, &ids[3], "rejected").await.status(),
+        StatusCode::OK
+    );
+    // 要求者ごとに変わる `available_actions` は比べない
+    let source_state = |findings: Vec<serde_json::Value>| -> Vec<(String, String, usize)> {
+        let mut out: Vec<_> = findings
+            .iter()
+            .map(|f| {
+                (
+                    f["id"].as_str().expect("id").to_string(),
+                    f["state"].as_str().expect("state").to_string(),
+                    f["transitions"].as_array().expect("transitions").len(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let source_before = source_state(findings_of(&fx, 790).await);
+
+    // 修正者が引き継ぐ
+    fx.login(&fx.developer.clone()).await;
+    let res = carry_over(&fx, 790, 1119, None).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = json(res).await;
+    let rounds = body["rounds"].as_array().expect("rounds");
+    assert_eq!(
+        rounds.len(),
+        1,
+        "未解決を持つ元ラウンド 1 本につき写し 1 本"
+    );
+    let copy = &rounds[0];
+    assert_eq!(copy["pr_number"], 1119);
+    assert_eq!(copy["round"], 1);
+    assert_eq!(
+        copy["head_sha"], OLD_HEAD,
+        "元のラウンドが見た commit のまま"
+    );
+    assert_eq!(
+        copy["reviewer"]["id"],
+        fx.reviewer.id.to_string(),
+        "作成者は元のまま"
+    );
+    assert_eq!(copy["carried_by"]["id"], fx.developer.id.to_string());
+    assert_eq!(copy["carried_from"]["review_id"], review_1);
+    assert_eq!(copy["carried_from"]["pr_number"], 790);
+    assert_eq!(copy["carried_from"]["round"], 1);
+    assert_eq!(copy["finding_count"], 2);
+
+    let copied = copy["findings"].as_array().expect("findings");
+    assert_eq!(copied.len(), 2, "open と fixed だけ: {copied:?}");
+    let open = finding_titled(copied, "open のまま");
+    assert_eq!(open["state"], "open");
+    assert_eq!(open["severity"], "high");
+    assert_eq!(open["file"], "apps/frontend/src/App.vue");
+    assert_eq!(open["line"], 42);
+    assert_eq!(open["carried_from_finding_id"], ids[0]);
+    let fixed = finding_titled(copied, "fixed のまま");
+    assert_eq!(fixed["state"], "fixed", "状態は元のまま");
+    assert_eq!(
+        fixed["fixed_by"],
+        fx.developer.id.to_string(),
+        "fixed_by も保つ"
+    );
+    assert_eq!(fixed["carried_from_finding_id"], ids[1]);
+    let history = open["transitions"].as_array().expect("transitions");
+    assert_eq!(history.len(), 1);
+    assert!(history[0]["from_state"].is_null());
+    assert_eq!(history[0]["actor"]["id"], fx.developer.id.to_string());
+    assert!(
+        history[0]["note"]
+            .as_str()
+            .expect("note")
+            .contains("PR #790 R1"),
+        "出どころが履歴に残る: {history:?}"
+    );
+
+    // 引き継ぎ先の一覧にも出る。元 PR は件数も状態も変わらない
+    assert_eq!(findings_of(&fx, 1119).await.len(), 2);
+    assert_eq!(source_state(findings_of(&fx, 790).await), source_before);
+    assert!(
+        findings_of(&fx, 790)
+            .await
+            .iter()
+            .all(|f| f["carried_from_finding_id"].is_null())
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 写しのラウンドは指摘の件数には入るが、レビューには数えない。
+#[tokio::test]
+async fn carried_rounds_do_not_count_as_a_review() {
+    let mut fx = setup().await;
+    link_repo(&fx, "acme", "app").await;
+    fx.login(&fx.reviewer.clone()).await;
+    submit_round_with(&fx, 790, OLD_HEAD, &[("high", "未解決")]).await;
+
+    // 写しだけの PR は未レビュー（塞いでいる件数には入る）
+    assert_eq!(
+        carry_over(&fx, 790, 1119, None).await.status(),
+        StatusCode::CREATED
+    );
+    let summary = json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr=1119", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(summary["gate"], "unreviewed");
+    assert_eq!(summary["mergeable"], false);
+    assert_eq!(summary["blocking"], 1);
+    assert_eq!(summary["rounds"], 0);
+    assert!(
+        summary["latest_head_sha"].is_null(),
+        "写しの head を最新にしない"
+    );
+
+    // この PR へ自分でラウンドを出せば、その head が最新になる
+    submit_round_with(&fx, 1119, NEW_HEAD, &[]).await;
+    let summary = json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr=1119", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(summary["gate"], "blocked");
+    assert_eq!(summary["latest_head_sha"], NEW_HEAD);
+    assert_eq!(summary["blocking"], 1, "写しの指摘は塞いだまま");
+
+    // 対照: レビュー済みの PR へ Low だけを引き継いでも、最新の head は動かず、マージ可のまま
+    submit_round_with(&fx, 791, OLD_HEAD, &[("low", "軽い指摘")]).await;
+    submit_round_with(&fx, 900, NEW_HEAD, &[]).await;
+    assert_eq!(
+        carry_over(&fx, 791, 900, None).await.status(),
+        StatusCode::CREATED
+    );
+    let summary = json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr=900", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(summary["latest_head_sha"], NEW_HEAD);
+    assert_eq!(summary["blocking"], 0);
+    assert_eq!(summary["mergeable"], true);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 引き継いだ人は、写しの指摘の `rejected` / `verified` の権限を得ない。
+#[tokio::test]
+async fn carrying_over_does_not_move_the_right_to_reject() {
+    let mut fx = setup().await;
+    link_repo(&fx, "acme", "app").await;
+    let carrier = add_member(&mut fx).await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, ids) = submit_round_with(
+        &fx,
+        790,
+        OLD_HEAD,
+        &[("high", "棄却したい指摘"), ("medium", "確認したい修正")],
+    )
+    .await;
+    fx.login(&fx.developer.clone()).await;
+    assert_eq!(
+        transition(&fx, &ids[1], "fixed").await.status(),
+        StatusCode::OK
+    );
+
+    // 引き継ぐのは、修正者でも作成者でもない第三者
+    fx.login(&carrier).await;
+    assert_eq!(
+        carry_over(&fx, 790, 1119, None).await.status(),
+        StatusCode::CREATED
+    );
+    let copies = findings_of(&fx, 1119).await;
+    let high = finding_titled(&copies, "棄却したい指摘");
+    let medium = finding_titled(&copies, "確認したい修正");
+    let high_id = high["id"].as_str().expect("id").to_string();
+    let medium_id = medium["id"].as_str().expect("id").to_string();
+    assert!(
+        !high["available_actions"]
+            .as_array()
+            .expect("actions")
+            .contains(&"rejected".into()),
+        "引き継いだ人に rejected は出ない: {high}"
+    );
+    assert!(
+        !medium["available_actions"]
+            .as_array()
+            .expect("actions")
+            .contains(&"verified".into()),
+        "引き継いだ人に verified は出ない: {medium}"
+    );
+    assert_eq!(
+        transition(&fx, &high_id, "rejected").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        transition(&fx, &medium_id, "verified").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 対照: 元のラウンドの作成者は、引き継ぎ先でも行える
+    fx.login(&fx.reviewer.clone()).await;
+    let copies = findings_of(&fx, 1119).await;
+    let actions = |title: &str| -> Vec<serde_json::Value> {
+        finding_titled(&copies, title)["available_actions"]
+            .as_array()
+            .expect("actions")
+            .clone()
+    };
+    assert!(actions("棄却したい指摘").contains(&"rejected".into()));
+    assert!(actions("確認したい修正").contains(&"verified".into()));
+    assert_eq!(
+        transition(&fx, &high_id, "rejected").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        transition(&fx, &medium_id, "verified").await.status(),
+        StatusCode::OK
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+    fx.app.cleanup_user(carrier.id).await;
+}
+
+/// 再実行しても増えず、元 PR に指摘が増えた分だけ写る。
+#[tokio::test]
+async fn carrying_over_twice_does_not_duplicate() {
+    let mut fx = setup().await;
+    link_repo(&fx, "acme", "app").await;
+    fx.login(&fx.reviewer.clone()).await;
+    submit_round_with(&fx, 790, OLD_HEAD, &[("high", "最初の指摘")]).await;
+
+    assert_eq!(
+        carry_over(&fx, 790, 1119, None).await.status(),
+        StatusCode::CREATED
+    );
+    let again = carry_over(&fx, 790, 1119, None).await;
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert!(
+        json(again).await["message"]
+            .as_str()
+            .expect("message")
+            .contains("引き継げる指摘がありません")
+    );
+    assert_eq!(findings_of(&fx, 1119).await.len(), 1, "増えない");
+
+    // 写しが解消されても、元の指摘は引き継ぎ済みとして数える
+    let copy = findings_of(&fx, 1119).await[0]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    assert_eq!(
+        transition(&fx, &copy, "rejected").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        carry_over(&fx, 790, 1119, None).await.status(),
+        StatusCode::CONFLICT
+    );
+
+    // 元 PR に新しい指摘が増えたら、その 1 件だけが新しいラウンドへ写る
+    submit_round_with(&fx, 790, NEW_HEAD, &[("medium", "後から増えた指摘")]).await;
+    let third = carry_over(&fx, 790, 1119, None).await;
+    assert_eq!(third.status(), StatusCode::CREATED);
+    let body = json(third).await;
+    let rounds = body["rounds"].as_array().expect("rounds");
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0]["round"], 2, "引き継ぎ先の採番は続く");
+    assert_eq!(rounds[0]["head_sha"], NEW_HEAD);
+    assert_eq!(rounds[0]["findings"].as_array().expect("findings").len(), 1);
+    assert_eq!(findings_of(&fx, 1119).await.len(), 2);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+#[tokio::test]
+async fn carry_over_rejects_bad_requests() {
+    let mut fx = setup().await;
+    link_repo(&fx, "acme", "app").await;
+    fx.login(&fx.reviewer.clone()).await;
+    submit_round_with(&fx, 790, OLD_HEAD, &[("high", "未解決")]).await;
+    submit_round_with(&fx, 792, OLD_HEAD, &[("nit", "棄却済み")]).await;
+    let nit = findings_of(&fx, 792).await[0]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    assert_eq!(
+        transition(&fx, &nit, "rejected").await.status(),
+        StatusCode::OK
+    );
+
+    // 同じ PR（既定の連携先も、同じリポジトリの明示も）
+    assert_eq!(
+        carry_over(&fx, 790, 790, None).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        carry_over(&fx, 790, 790, Some("acme/app")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    // PR 番号は 1 以上、from_repo は owner/name
+    assert_eq!(
+        carry_over(&fx, 0, 1119, None).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        carry_over(&fx, 790, 0, None).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        carry_over(&fx, 790, 1119, Some("x")).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    // 元ラウンドが無い（番号違い）と、引き継げる指摘が無い（解決済みだけ）は 409 で理由を返す
+    let missing = carry_over(&fx, 999, 1119, None).await;
+    assert_eq!(missing.status(), StatusCode::CONFLICT);
+    assert!(
+        json(missing).await["message"]
+            .as_str()
+            .expect("message")
+            .contains("レビューラウンドがありません")
+    );
+    let resolved = carry_over(&fx, 792, 1119, None).await;
+    assert_eq!(resolved.status(), StatusCode::CONFLICT);
+    assert!(
+        json(resolved).await["message"]
+            .as_str()
+            .expect("message")
+            .contains("引き継げる指摘がありません")
+    );
+    assert!(
+        findings_of(&fx, 1119).await.is_empty(),
+        "拒否した引き継ぎは何も作らない"
+    );
+
+    // write:review の無い PAT
+    let read_only = fx
+        .app
+        .insert_pat(fx.reviewer.id, fx.tenant_id, vec![Scope::ReadReview], None)
+        .await;
+    let res = fx
+        .app
+        .post_json_with_bearer(
+            &format!("{}/carry-over", fx.reviews_path()),
+            serde_json::json!({ "from_pr_number": 790, "to_pr_number": 1119 }),
+            &read_only,
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // テナント外の利用者
+    let outsider = fx.app.insert_user_default().await;
+    fx.login(&outsider.clone()).await;
+    assert_eq!(
+        carry_over(&fx, 790, 1119, None).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 対照: 正しい入力は通る
+    fx.login(&fx.developer.clone()).await;
+    assert_eq!(
+        carry_over(&fx, 790, 1119, None).await.status(),
+        StatusCode::CREATED
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+    fx.app.cleanup_user(outsider.id).await;
+}
+
+/// 過去の連携先のラウンドも、`from_repo` で指せば引き継げる。
+#[tokio::test]
+async fn carry_over_reads_the_source_from_a_past_repository() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let old_integration = link_repo(&fx, "acme", "old-repo").await;
+    submit_round_with(&fx, 711, OLD_HEAD, &[("high", "旧リポジトリの指摘")]).await;
+
+    forge_integrations::Entity::delete_by_id(old_integration)
+        .exec(&fx.app.state.db)
+        .await
+        .expect("delete integration");
+    link_repo(&fx, "acme", "new-repo").await;
+
+    // 既定（現在の連携先）には元ラウンドが無い
+    assert_eq!(
+        carry_over(&fx, 711, 712, None).await.status(),
+        StatusCode::CONFLICT
+    );
+
+    // 旧リポジトリを指せば、同じ PR 番号へも引き継げる
+    let res = carry_over(&fx, 711, 711, Some("acme/old-repo")).await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let body = json(res).await;
+    let copy = &body["rounds"][0];
+    assert_eq!(copy["carried_from"]["repository"], "acme/old-repo");
+    assert_eq!(copy["carried_from"]["pr_number"], 711);
+    let history = &copy["findings"][0]["transitions"][0];
+    assert!(
+        history["note"]
+            .as_str()
+            .expect("note")
+            .contains("acme/old-repo の PR #711 R1"),
+        "別リポジトリの出どころが履歴に残る: {history}"
+    );
+    assert_eq!(findings_of(&fx, 711).await.len(), 1, "現在の連携先に写る");
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 写しの鎖と分岐は大元ごとに一件で、元 PR への帰還でも増えない。
+#[tokio::test]
+async fn carry_over_roots_do_not_duplicate_across_paths() {
+    let mut fx = setup().await;
+    link_repo(&fx, "acme", "app").await;
+    fx.login(&fx.reviewer.clone()).await;
+    submit_round_with(&fx, 790, OLD_HEAD, &[("high", "root")]).await;
+    for (from, to, expected) in [
+        (790, 791, StatusCode::CREATED),
+        (791, 792, StatusCode::CREATED),
+        (792, 790, StatusCode::CONFLICT),
+        (790, 792, StatusCode::CONFLICT),
+        (790, 793, StatusCode::CREATED),
+        (791, 793, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            carry_over(&fx, from, to, None).await.status(),
+            expected,
+            "{from} -> {to}"
+        );
+    }
+    let listed = json(
+        fx.app
+            .get_with_session(&format!("{}/pull-requests", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    let prs = listed.as_array().expect("PR list");
+    for pr in prs {
+        if pr["pr_number"] != 790 {
+            assert_eq!(pr["rounds"], 0);
+            assert!(pr["last_reviewed_at"].is_null());
+        }
+    }
+    for pr in [790, 791, 792, 793] {
+        assert_eq!(findings_of(&fx, pr).await.len(), 1);
+    }
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 遷移がプロジェクト FK を待つ間も、引き継ぎは先に元の指摘を待つ。
+/// 時間ではなく pg_blocking_pids で順序を確認する。繰り延べのタスク作成も含む。
+#[tokio::test]
+async fn carry_over_waits_for_source_transition_before_numbering() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+    use std::time::Duration;
+    for state in ["fixed", "deferred"] {
+        let mut fx = setup().await;
+        link_repo(&fx, "acme", "app").await;
+        fx.login(&fx.reviewer.clone()).await;
+        let (_, finding) = submit_round(&fx, 790, "low", "concurrent").await;
+        fx.login(&fx.developer.clone()).await;
+        let db = &fx.app.state.db;
+        let holder = db.begin().await.unwrap();
+        let pid: i32 = holder
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "pid")
+            .unwrap();
+        holder
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id FROM projects WHERE id = $1 FOR UPDATE",
+                [fx.project_id.into()],
+            ))
+            .await
+            .unwrap();
+        let control = async {
+            let transition_pid = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let row = db.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+                        "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1", [pid.into()])).await.unwrap();
+                    if let Some(row) = row { break row.try_get::<i32>("", "pid").unwrap(); }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("transition holds finding and waits for project");
+            let observe = async {
+                let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let row = db.query_one_raw(Statement::from_sql_and_values(DatabaseBackend::Postgres,
+                            "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%review_findings%' LIMIT 1", [transition_pid.into()])).await.unwrap();
+                        if row.is_some() { break; }
+                        tokio::task::yield_now().await;
+                    }
+                }).await;
+                holder.rollback().await.unwrap();
+                waited
+            };
+            let (response, waited) = tokio::join!(carry_over(&fx, 790, 791, None), observe);
+            waited.expect("carry-over must wait on the source finding before the project");
+            assert_eq!(
+                response.status(),
+                if state == "deferred" {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::CREATED
+                }
+            );
+        };
+        let (changed, ()) = tokio::join!(transition(&fx, &finding, state), control);
+        assert_eq!(changed.status(), StatusCode::OK);
+        if state == "fixed" {
+            assert_eq!(findings_of(&fx, 791).await[0]["state"], "fixed");
+        }
+        fx.app.cleanup_user(fx.reviewer.id).await;
+        fx.app.cleanup_user(fx.developer.id).await;
+    }
+}
+
+/// PR 一覧のレビュー時刻と番号は、後から写しを追加しても変わらない。
+#[tokio::test]
+async fn carried_rounds_do_not_change_pull_request_review_metadata() {
+    let mut fx = setup().await;
+    link_repo(&fx, "acme", "app").await;
+    fx.login(&fx.reviewer.clone()).await;
+    submit_round_with(&fx, 790, OLD_HEAD, &[("low", "source")]).await;
+    submit_round_with(&fx, 791, NEW_HEAD, &[]).await;
+    let before = json(
+        fx.app
+            .get_with_session(&format!("{}/pull-requests", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    let original = before
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pr| pr["pr_number"] == 791)
+        .unwrap();
+    for to in [791, 792] {
+        assert_eq!(
+            carry_over(&fx, 790, to, None).await.status(),
+            StatusCode::CREATED
+        );
+    }
+    let after = json(
+        fx.app
+            .get_with_session(&format!("{}/pull-requests", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    for pr in after.as_array().unwrap() {
+        match pr["pr_number"].as_i64().unwrap() {
+            791 => {
+                assert_eq!(pr["rounds"], original["rounds"]);
+                assert_eq!(pr["last_reviewed_at"], original["last_reviewed_at"]);
+            }
+            792 => {
+                assert_eq!(pr["rounds"], 0);
+                assert!(pr["last_reviewed_at"].is_null());
+            }
+            _ => {}
+        }
+    }
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 採番のロックは通知・タスクのプロジェクト FK 検査と競合しない。
+#[tokio::test]
+async fn round_numbering_does_not_block_project_foreign_keys() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+    let fx = setup().await;
+    let db = &fx.app.state.db;
+    let numbering = db.begin().await.unwrap();
+    let repo = service::reviews::RepoRef::unlinked();
+    assert_eq!(
+        service::reviews::next_round(&numbering, fx.project_id, &repo, 790)
+            .await
+            .unwrap(),
+        1
+    );
+    let foreign_key = db.begin().await.unwrap();
+    let compatible = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        foreign_key.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM projects WHERE id = $1 FOR KEY SHARE",
+            [fx.project_id.into()],
+        )),
+    )
+    .await;
+    numbering.rollback().await.unwrap();
+    foreign_key.rollback().await.unwrap();
+    compatible
+        .expect("numbering must allow FK key-share locks")
+        .unwrap();
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// ラウンドの作成者は open の指摘の内容を直せ、変わった欄だけが前後の値つきで残る（TASK-577）。
+#[tokio::test]
+async fn the_round_author_can_edit_an_open_finding_and_the_edit_is_recorded() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding) = submit_round(&fx, 901, "medium", "元の題").await;
+    assert!(
+        finding_row(&fx, &finding).await.edited_at.is_none(),
+        "直す前は edited_at が空"
+    );
+
+    let res = edit(
+        &fx,
+        &finding,
+        serde_json::json!({
+            "title": "直した題",
+            "body": "直した本文",
+            "file": null,
+            "line": 7,
+        }),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json(res).await;
+    assert_eq!(body["severity"], "medium", "重大度は変わらない");
+    assert_eq!(body["title"], "直した題");
+    assert_eq!(body["body"], "直した本文");
+    assert!(
+        body["file"].is_null(),
+        "null で位置のファイルを消す: {body}"
+    );
+    assert_eq!(body["line"], 7);
+    assert!(body["edited_at"].is_string(), "直した時刻を返す: {body}");
+    assert_eq!(body["state"], "open", "直しで状態は変わらない");
+    assert_eq!(
+        body["transitions"].as_array().map(Vec::len),
+        Some(1),
+        "直しは状態の遷移の履歴に混ぜない: {body}"
+    );
+
+    let edits = edits_of(&fx, &finding).await;
+    let edit_id = edits[0].3;
+    assert_eq!(
+        edits,
+        vec![
+            (
+                "body".into(),
+                Some("再現条件と根拠".into()),
+                Some("直した本文".into()),
+                edit_id,
+                fx.reviewer.id
+            ),
+            (
+                "file".into(),
+                Some("apps/frontend/src/App.vue".into()),
+                None,
+                edit_id,
+                fx.reviewer.id
+            ),
+            (
+                "line".into(),
+                Some("42".into()),
+                Some("7".into()),
+                edit_id,
+                fx.reviewer.id
+            ),
+            (
+                "title".into(),
+                Some("元の題".into()),
+                Some("直した題".into()),
+                edit_id,
+                fx.reviewer.id
+            ),
+        ],
+        "変わった欄ごとに 1 行、同じ直しは同じ edit_id で残る"
+    );
+
+    // 一覧にも直した時刻が載る
+    let list = json(
+        fx.app
+            .get_with_session(&format!("{}?pr=901", fx.findings_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(list[0]["edited_at"], body["edited_at"]);
+
+    // 今と同じ値だけを渡した直しは何も書かない（履歴も edited_at も変わらない）
+    let res = edit(&fx, &finding, serde_json::json!({ "title": "直した題" })).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json(res).await["edited_at"], body["edited_at"]);
+    assert_eq!(edits_of(&fx, &finding).await.len(), 4);
+
+    // 次の直しは別の edit_id で足される
+    let res = edit(&fx, &finding, serde_json::json!({ "line": null })).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let edits = edits_of(&fx, &finding).await;
+    assert_eq!(edits.len(), 5);
+    let line_edits: Vec<_> = edits.iter().filter(|row| row.0 == "line").collect();
+    assert_eq!(line_edits.len(), 2);
+    assert!(
+        line_edits
+            .iter()
+            .any(|row| row.1.as_deref() == Some("7") && row.2.is_none() && row.3 != edit_id)
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 直せるのは、その指摘を含むラウンドの作成者だけ（TASK-577）。
+#[tokio::test]
+async fn only_the_round_author_can_edit_a_finding() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding) = submit_round(&fx, 902, "high", "レビュワーの指摘").await;
+
+    fx.login(&fx.developer.clone()).await;
+    let res = edit(&fx, &finding, serde_json::json!({ "title": "他人が直す" })).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let row = finding_row(&fx, &finding).await;
+    assert_eq!(row.title, "レビュワーの指摘", "断ったら指摘は変わらない");
+    assert!(row.edited_at.is_none());
+    assert!(edits_of(&fx, &finding).await.is_empty());
+
+    // 対照: 作成者なら直せる
+    fx.login(&fx.reviewer.clone()).await;
+    assert_eq!(
+        edit(
+            &fx,
+            &finding,
+            serde_json::json!({ "title": "作成者が直す" })
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 別のプロジェクトの指摘 id を渡しても直せない。同じテナントの別プロジェクトでも、
+/// 別テナントの利用者が自分の道に差し込んでも 404 で、指摘は変わらない（IDOR の対照: TASK-577）。
+#[tokio::test]
+async fn a_finding_of_another_project_or_tenant_is_not_found_when_edited() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding) = submit_round(&fx, 903, "high", "守る指摘").await;
+
+    // 同じテナントの別プロジェクト: テナントのオーナーは両方に入れるが、指摘は元のプロジェクトのもの
+    let other_project = crate::common::insert_extra_project(&fx.app, fx.tenant_id).await;
+    let cross_project = fx
+        .app
+        .patch_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{other_project}/review-findings/{finding}/content",
+                fx.tenant_id
+            ),
+            serde_json::json!({ "title": "別プロジェクトから直す" }),
+        )
+        .await;
+    assert_eq!(cross_project.status(), StatusCode::NOT_FOUND);
+
+    // 別テナント: 自分のテナント・プロジェクトの道に、よその指摘 id を差し込む
+    let outsider = fx.app.insert_user_default().await;
+    let other = fx.app.insert_tenant_project(outsider.id).await;
+    fx.login(&outsider.clone()).await;
+    let cross_tenant = fx
+        .app
+        .patch_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/review-findings/{finding}/content",
+                other.tenant_id, other.project_id
+            ),
+            serde_json::json!({ "title": "別テナントから直す" }),
+        )
+        .await;
+    assert_eq!(cross_tenant.status(), StatusCode::NOT_FOUND);
+
+    // 元のプロジェクトの道へ入っても、テナントの外の者は通れない
+    let outside_path = edit(&fx, &finding, serde_json::json!({ "title": "外から直す" })).await;
+    assert_eq!(outside_path.status(), StatusCode::FORBIDDEN);
+
+    let row = finding_row(&fx, &finding).await;
+    assert_eq!(row.title, "守る指摘", "断ったら指摘は変わらない");
+    assert!(row.edited_at.is_none());
+    assert!(edits_of(&fx, &finding).await.is_empty());
+
+    // 対照: 正しいプロジェクトの道で作成者が直せば 200
+    fx.login(&fx.reviewer.clone()).await;
+    assert_eq!(
+        edit(&fx, &finding, serde_json::json!({ "title": "直した" }))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    fx.app.cleanup_user(outsider.id).await;
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 直せるのは open の間だけ。理由を本文に入れた 409 を返す（TASK-577）。
+#[tokio::test]
+async fn a_finding_that_is_not_open_cannot_be_edited() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding) = submit_round(&fx, 903, "medium", "修正済みにする指摘").await;
+
+    fx.login(&fx.developer.clone()).await;
+    assert_eq!(
+        transition(&fx, &finding, "fixed").await.status(),
+        StatusCode::OK
+    );
+
+    fx.login(&fx.reviewer.clone()).await;
+    let res = edit(&fx, &finding, serde_json::json!({ "title": "後から直す" })).await;
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    let message = json(res).await["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        message.contains("fixed") && message.contains("open の間だけ"),
+        "理由を返す: {message}"
+    );
+    let row = finding_row(&fx, &finding).await;
+    assert_eq!(row.title, "修正済みにする指摘");
+    assert!(edits_of(&fx, &finding).await.is_empty());
+
+    // 対照: 差し戻して open にすれば直せる
+    assert_eq!(
+        transition(&fx, &finding, "open").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        edit(&fx, &finding, serde_json::json!({ "title": "後から直す" }))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 直しの欄は起票と同じ上限で検め、通らなければ何も変えない（TASK-577）。
+#[tokio::test]
+async fn edits_are_validated_before_anything_changes() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding) = submit_round(&fx, 904, "low", "検めの指摘").await;
+
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({ "line": 0 }),
+        serde_json::json!({ "title": "" }),
+        serde_json::json!({ "file": "a".repeat(1001) }),
+    ] {
+        let res = edit(&fx, &finding, body.clone()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body} は入力の誤り");
+    }
+    let row = finding_row(&fx, &finding).await;
+    assert_eq!(row.title, "検めの指摘");
+    assert_eq!(row.line, Some(42));
+    assert!(row.edited_at.is_none());
+    assert!(edits_of(&fx, &finding).await.is_empty());
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 直しは `write:review` の書き込みとして扱う（TASK-577）。
+#[tokio::test]
+async fn editing_a_finding_requires_the_write_review_scope() {
+    let fx = setup().await;
+    let (_, finding) = submit_round(&fx, 905, "low", "鍵の指摘").await;
+    let path = format!("{}/{finding}/content", fx.findings_path());
+    let body = serde_json::json!({ "title": "鍵で直す" });
+
+    let read_only = fx
+        .app
+        .insert_pat(fx.reviewer.id, fx.tenant_id, vec![Scope::ReadReview], None)
+        .await;
+    let res = fx
+        .app
+        .patch_json_with_bearer(&path, body.clone(), &read_only)
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(finding_row(&fx, &finding).await.title, "鍵の指摘");
+
+    // 対照: write:review を持つ鍵なら直せる
+    let writer = fx
+        .app
+        .insert_pat(
+            fx.reviewer.id,
+            fx.tenant_id,
+            vec![Scope::ReadReview, Scope::WriteReview],
+            None,
+        )
+        .await;
+    let res = fx.app.patch_json_with_bearer(&path, body, &writer).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(finding_row(&fx, &finding).await.title, "鍵で直す");
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+async fn summary_of(fx: &Fixture, pr: i32) -> serde_json::Value {
+    json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr={pr}", fx.reviews_path()))
+            .await,
+    )
+    .await
+}
+
+/// 重大度は直せない。送れば 400 で断り、何も変えない（TASK-577）。
+#[tokio::test]
+async fn the_severity_of_a_finding_cannot_be_edited() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding) = submit_round(&fx, 907, "high", "重さは直せない指摘").await;
+
+    for body in [
+        serde_json::json!({ "severity": "low" }),
+        serde_json::json!({ "severity": null }),
+        serde_json::json!({ "title": "題も一緒に直す", "severity": "nit" }),
+    ] {
+        let res = edit(&fx, &finding, body.clone()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{body}");
+        let text = res.text().await.unwrap_or_default();
+        assert!(text.contains("severity は直せません"), "理由を返す: {text}");
+    }
+    let row = finding_row(&fx, &finding).await;
+    assert_eq!(row.severity.as_str(), "high");
+    assert_eq!(row.title, "重さは直せない指摘", "一緒に送った欄も変えない");
+    assert!(row.edited_at.is_none());
+    assert!(edits_of(&fx, &finding).await.is_empty());
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 内容を直しても、マージ可否の集計の判定は変わらない（TASK-577）。
+#[tokio::test]
+async fn editing_a_finding_does_not_change_the_merge_verdict() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding) = submit_round(&fx, 906, "high", "直しても塞ぐ指摘").await;
+
+    let before = summary_of(&fx, 906).await;
+    assert_eq!(before["blocking"], 1);
+    assert_eq!(before["mergeable"], false, "{before}");
+
+    assert_eq!(
+        edit(
+            &fx,
+            &finding,
+            serde_json::json!({
+                "title": "題を直した",
+                "body": "本文を直した",
+                "file": null,
+                "line": null,
+            }),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let after = summary_of(&fx, 906).await;
+    assert_eq!(after["blocking"], before["blocking"], "{after}");
+    assert_eq!(after["mergeable"], before["mergeable"], "{after}");
+    assert_eq!(
+        after["counts"], before["counts"],
+        "重大度 × 状態の件数も変わらない"
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// PR 一覧の行が、全重大度の承認待ち（fixed）の数と、リポジトリ・ホスト・PR の URL を返す。
+#[tokio::test]
+async fn pull_request_rows_carry_fixed_counts_and_host_fields() {
+    let mut fx = setup().await;
+    link_repo(&fx, "acme", "app").await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, ids) = submit_round_with(
+        &fx,
+        618,
+        OLD_HEAD,
+        &[
+            ("high", "high fixed"),
+            ("low", "low fixed"),
+            ("low", "low open"),
+        ],
+    )
+    .await;
+
+    fx.login(&fx.developer.clone()).await;
+    for id in &ids[..2] {
+        assert_eq!(
+            transition(&fx, id, "fixed").await.status(),
+            StatusCode::OK,
+            "修正者は fixed にできる"
+        );
+    }
+
+    let listed = json(
+        fx.app
+            .get_with_session(&format!("{}/pull-requests", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    let row = &listed.as_array().expect("PR list")[0];
+    assert_eq!(row["pr_number"], 618);
+    assert_eq!(row["unresolved"], 3);
+    assert_eq!(row["blocking"], 1);
+    assert_eq!(row["blocking_fixed"], 1);
+    assert_eq!(row["unresolved_fixed"], 2, "fixed は重大度を問わず数える");
+    assert_eq!(row["repository"], "acme/app");
+    assert_eq!(row["host"], "github");
+    assert!(
+        row.as_object().expect("row").contains_key("html_url") && row["html_url"].is_null(),
+        "webhook を受けていない PR 行の URL は null: {row}"
+    );
+
+    // webhook が届いて PR 行に URL が入ったあとは、その URL をそのまま返す
+    {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        let updated = fx
+            .app
+            .state
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE forge_pull_requests SET html_url = $1 WHERE project_id = $2 AND number = $3",
+                [
+                    "https://ghe.example.com/acme/app/pull/618".into(),
+                    fx.project_id.into(),
+                    618.into(),
+                ],
+            ))
+            .await
+            .expect("update html_url");
+        assert_eq!(
+            updated.rows_affected(),
+            1,
+            "起票で用意した PR 行が 1 つある"
+        );
+    }
+    let listed = json(
+        fx.app
+            .get_with_session(&format!("{}/pull-requests", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        listed.as_array().expect("PR list")[0]["html_url"],
+        "https://ghe.example.com/acme/app/pull/618"
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 連携の無いプロジェクトの行は、リポジトリもホストも持たない。
+#[tokio::test]
+async fn pull_request_rows_of_unlinked_projects_have_no_repository() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    submit_round(&fx, 618, "low", "unlinked").await;
+
+    let listed = json(
+        fx.app
+            .get_with_session(&format!("{}/pull-requests", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    let row = listed.as_array().expect("PR list")[0]
+        .as_object()
+        .expect("row")
+        .clone();
+    assert_eq!(row["unresolved_fixed"], 0);
+    for key in ["repository", "host", "html_url"] {
+        assert!(
+            row.contains_key(key) && row[key].is_null(),
+            "{key} は null: {row:?}"
+        );
+    }
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;

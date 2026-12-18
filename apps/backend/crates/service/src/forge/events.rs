@@ -41,9 +41,13 @@ pub enum ForgeEvent {
         /// 切り詰められた `commits` を API で埋めるときの終点にする
         after: String,
         /// ホストが `commits` を上限で切り詰めている。
-        /// 足りない分は `after` から遡って取り直さないと、そのコミットは二度と処理されない
+        /// 足りない分は取り直さないと、そのコミットは二度と処理されない
         commits_truncated: bool,
-        /// 古い順。`commits_truncated` のときは新しい側が欠けている
+        /// ペイロードに載っていたコミット。並びはホストで違うので、並びに頼らない。
+        /// `commits_truncated` のとき欠ける側もホストで違う。GitLab は新しい方の 20 件を載せ、
+        /// 古い側が欠ける（webhook events の頁）。Forgejo も新しい順に並べて先頭から上限までを残すので
+        /// 古い側が欠ける（Forgejo の `services/webhook/notifier.go`）。GitHub は 2048 件が上限で、
+        /// どちら側が欠けるかは文書に無い。取り直しは欠ける向きを仮定せず、集合として重ねる
         commits: Vec<ForgeCommit>,
     },
     /// PR の作成・更新。本文は公開情報なので運んでよい（タスク参照の抽出に使う）
@@ -56,10 +60,15 @@ pub enum ForgeEvent {
         author_handle: String,
         /// `open` / `closed`（マージ済みかは `merged_at` で表す）
         state: String,
+        #[serde(default)]
+        draft: Option<bool>,
         merged_at: Option<DateTime<Utc>>,
         /// 小文字 16 進
         head_sha: String,
         head_branch: String,
+        /// 欄を足す前に積まれたジョブには無いので、無ければ `None` で読む
+        #[serde(default)]
+        head_repo: Option<crate::forge::pull_requests::HeadRepo>,
         html_url: String,
         /// ホスト側で PR が最後に更新された時刻。配送順の逆転を見分ける世代に使う（§5）
         updated_at: DateTime<Utc>,
@@ -75,6 +84,13 @@ pub enum ForgeEvent {
         repo: ForgeRepo,
         branch: String,
     },
+    /// Issue の作成・編集・開閉。PR は含まない。今は Forgejo の受信口だけが作る
+    /// （GitHub の `issues` は正規化前のペイロードのまま運ぶ）。配信の本文は途中の状態に
+    /// なりうるので番号だけを運び、ジョブが Issue を取り直す
+    Issue {
+        repo: ForgeRepo,
+        number: i32,
+    },
 }
 
 /// 処理対象の PR action。それ以外の action は受信口で捨てる。
@@ -82,6 +98,8 @@ pub enum ForgeEvent {
 #[serde(rename_all = "snake_case")]
 pub enum PrAction {
     Opened,
+    ReadyForReview,
+    ConvertedToDraft,
     Edited,
     Synchronize,
     Reopened,

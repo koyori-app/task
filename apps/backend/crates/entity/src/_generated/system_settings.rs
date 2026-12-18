@@ -9,9 +9,9 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub singleton: bool,
     pub user_registration_enabled: bool,
-    pub drive_default_quota_mb: i64,
+    pub drive_default_quota_bytes: i64,
     pub updated_at: DateTimeWithTimeZone,
-    pub drive_system_max_quota_mb: i64,
+    pub drive_system_max_quota_bytes: i64,
 }
 
 impl ActiveModelBehavior for ActiveModel {}

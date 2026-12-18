@@ -90,7 +90,11 @@ pub(crate) fn pr_payload(
             "updated_at": updated_at,
             "merged_at": null,
             "merged": false,
-            "head": { "ref": "feat/oauth", "sha": "a3f92c1e7b81d4000000000000000000000000aa" },
+            "head": {
+                "ref": "feat/oauth",
+                "sha": "a3f92c1e7b81d4000000000000000000000000aa",
+                "repo": { "name": REPO_NAME, "owner": { "login": REPO_OWNER } }
+            },
             "base": { "ref": "main", "sha": "b17cd9000000000000000000000000000000000a" }
         },
         "repository": { "name": REPO_NAME, "owner": { "login": REPO_OWNER } },
@@ -146,7 +150,7 @@ pub(crate) async fn links(app: &TestApp, task_id: Uuid) -> Vec<(String, bool)> {
         .await
         .expect("query links")
         .into_iter()
-        .map(|link| (link.source, link.closes))
+        .map(|link| (sea_orm::ActiveEnum::to_value(&link.source), link.closes))
         .collect()
 }
 
@@ -277,7 +281,10 @@ async fn pull_request_links_title_and_body_references() {
 
     let row = pr_row(&app, fx.tp.project_id, 87).await;
     assert_eq!(row.title, format!("feat: OAuth {key}-1"));
-    assert_eq!(row.state, "open");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Open
+    );
     assert_eq!(row.author_handle, "yupix");
     assert_eq!(
         row.head_sha.as_deref(),
@@ -570,7 +577,10 @@ async fn pull_request_generations_do_not_roll_back() {
     );
     deliver(&app, &fx, &stale).await.expect("stale edited");
     let row = pr_row(&app, fx.tp.project_id, 20).await;
-    assert_eq!(row.state, "merged");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Merged
+    );
     assert_eq!(row.title, "merged title");
     assert!(
         links(&app, second).await.is_empty(),
@@ -643,7 +653,10 @@ async fn pull_request_generations_do_not_roll_back() {
         .expect("retry same second");
     let row = pr_row(&app, fx.tp.project_id, 20).await;
     assert_eq!(row.title, "api title");
-    assert_eq!(row.state, "merged");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Merged
+    );
     assert_eq!(
         row.head_sha.as_deref(),
         Some("c0ffee0000000000000000000000000000000000")
@@ -675,6 +688,47 @@ async fn pull_request_generations_do_not_roll_back() {
 /// タスクの閲覧権限が無い呼び出し元には返さない。対照としてオーナーには返る。
 // serial: GITHUB_API_BASE_URL を差し替えるため、他の GitHub テストと並列に走らせない。
 #[serial_test::serial]
+/// SHA-256 の repo の PR の head（64 桁の SHA）も切らずに保存する（TASK-129）。
+/// 列が 40 桁のままだと長さの違反で PR を書けない。
+#[tokio::test]
+async fn a_sha_256_pull_request_head_is_stored_whole() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let head = "a3f92c1e7b81d4000000000000000000000000aa".repeat(2)[..64].to_string();
+    let now = chrono::Utc::now();
+    let snapshot = service::forge::pull_requests::PullRequestSnapshot {
+        title: "feat: SHA-256".into(),
+        body: String::new(),
+        author_handle: "yupix".into(),
+        state: "open".into(),
+        draft: Some(false),
+        merged_at: None,
+        head_sha: head.clone(),
+        head_branch: "feat/sha256".into(),
+        head_repo: None,
+        html_url: format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/pull/91"),
+        updated_at: now,
+    };
+    let applied = service::forge::pull_requests::apply_pull_request(
+        &app.state.db,
+        fx.tp.project_id,
+        &repo(),
+        91,
+        snapshot,
+        false,
+        None,
+        || async { Err(anyhow::anyhow!("取り直さない")) },
+    )
+    .await
+    .expect("apply pull request");
+    assert!(applied);
+
+    let row = pr_row(&app, fx.tp.project_id, 91).await;
+    assert_eq!(row.head_sha.as_deref(), Some(head.as_str()));
+
+    app.cleanup_user(fx.owner_id).await;
+}
+
 #[tokio::test]
 async fn task_forge_requires_access_to_the_task() {
     let _mock_server = github_mock().await;

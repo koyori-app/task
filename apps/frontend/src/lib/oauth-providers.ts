@@ -10,10 +10,13 @@ const PROVIDER_LABELS: Record<string, string> = {
   github: 'GitHub',
   gitlab: 'GitLab',
   gitlab_selfhosted: 'GitLab (セルフホスト)',
+  forgejo: 'Forgejo',
   google: 'Google',
   oidc: 'OIDC',
   // サインインには使わず、PR をレビュワー本人の名義で Approve するための連携
   github_app: 'GitHub（PR 承認用）',
+  // サインインには使わず、アカウントを紐づけるだけの連携
+  discord: 'Discord',
 };
 
 export function providerLabel(provider: string): string {
@@ -30,6 +33,11 @@ export function providerLabel(provider: string): string {
  */
 export function isKnownProvider(value: string): boolean {
   return Object.hasOwn(PROVIDER_LABELS, value);
+}
+
+/** インスタンス URL の入力欄の例（`requires_instance_url` のプロバイダー）。 */
+export function instanceUrlPlaceholder(provider: string): string {
+  return provider === 'forgejo' ? 'https://forgejo.example.com' : 'https://gitlab.example.com';
 }
 
 /** 連携一覧の識別子を開始用 slug に変換する。 */
@@ -55,14 +63,17 @@ export type OAuthStartOptions = {
   errorRedirectAfter: string;
   /** `requires_instance_url` のプロバイダーだけ渡す。 */
   instanceUrl?: string;
+  /** 既に結んだ連携で本人確認する（連携は足さない）。 */
+  reauth?: boolean;
 };
 
-export function oauthStartUrl(provider: string, options: OAuthStartOptions): string {
+function oauthStartUrl(provider: string, options: OAuthStartOptions): string {
   const apiBase = import.meta.env.VITE_API_BASE ?? '/api';
   const params = new URLSearchParams();
   params.set('redirect_after', options.redirectAfter);
   params.set('error_redirect_after', options.errorRedirectAfter);
   if (options.instanceUrl) params.set('instance_url', options.instanceUrl);
+  if (options.reauth) params.set('reauth', 'true');
   return `${apiBase}/v1/auth/oauth/${provider}?${params.toString()}`;
 }
 

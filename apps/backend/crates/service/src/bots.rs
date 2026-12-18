@@ -1,14 +1,20 @@
 //! テナント BOT の所属と鍵の管理。
+use crate::audit::{self, AuditOrigin};
+use crate::auth::{
+    bind_personal_token_projects, bind_personal_token_tenants, personal_token_project_ids_by_token,
+    token_ids_bound_to, unbind_tenant_from_tokens,
+};
 use chrono::{DateTime, Duration, Utc};
 use common::error::AppError;
+use entity::audit_logs::ActorType;
 use entity::scopes::ScopeList;
-use entity::{audit_logs, personal_tokens, projects, tenant_members, tenants, users};
+use entity::users::AccountKind;
+use entity::{audit_logs, personal_tokens, tenant_members, tenants, users};
 use payload::{
     bots::*,
     personal_tokens::{CreatePersonalTokenResponse, PersonalTokenResponse},
 };
 use sea_orm::prelude::Uuid;
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
     DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
@@ -37,21 +43,18 @@ async fn require_admin<C: ConnectionTrait>(
     if actor.is_bot() || actor.is_suspended {
         return Err(AppError::Forbidden);
     }
-    let tenant = tenants::Entity::find_by_id(tenant_id)
+    tenants::Entity::find_by_id(tenant_id)
         .lock_shared()
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    if tenant.owner_id == actor_id {
-        return Ok(());
-    }
     let member = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .filter(tenant_members::Column::UserId.eq(actor_id))
         .lock_shared()
         .one(db)
         .await?;
-    if member.is_some_and(|m| m.role == tenant_members::TenantRole::Admin) {
+    if member.is_some_and(|m| m.role.can_administer()) {
         Ok(())
     } else {
         Err(AppError::Forbidden)
@@ -64,7 +67,7 @@ async fn bot(
     bot_id: Uuid,
 ) -> Result<users::Model, AppError> {
     users::Entity::find_by_id(bot_id)
-        .filter(users::Column::AccountKind.eq("bot"))
+        .filter(users::Column::AccountKind.eq(AccountKind::Bot))
         .filter(users::Column::BotTenantId.eq(tenant_id))
         .lock_exclusive()
         .one(txn)
@@ -83,12 +86,14 @@ async fn audit(
     audit_logs::ActiveModel {
         id: Set(Uuid::new_v4()),
         actor_id: Set(Some(actor_id)),
-        actor_type: Set("user".into()),
+        actor_type: Set(ActorType::User),
         action: Set(action.into()),
         resource_type: Set("bot".into()),
         resource_id: Set(bot_id.to_string()),
         tenant_id: Set(Some(tenant_id)),
-        metadata: Set(Some(serde_json::json!({"token_id": token_id}))),
+        metadata: Set(Some(
+            serde_json::json!({ "tenant_id": tenant_id, "token_id": token_id }),
+        )),
         ip_address: Set(None),
         user_agent: Set(None),
         created_at: Set(Utc::now().into()),
@@ -103,7 +108,7 @@ fn response(user: users::Model, role: tenant_members::TenantRole, tenant_id: Uui
         id: user.id,
         tenant_id,
         username: user.username,
-        account_kind: user.account_kind,
+        account_kind: user.account_kind.into(),
         is_suspended: user.is_suspended,
         role: role.into(),
     }
@@ -117,7 +122,7 @@ pub async fn list_bots(
     require_admin(db, tenant_id, actor_id).await?;
     let bots = users::Entity::find()
         .filter(users::Column::BotTenantId.eq(tenant_id))
-        .filter(users::Column::AccountKind.eq("bot"))
+        .filter(users::Column::AccountKind.eq(AccountKind::Bot))
         .order_by_asc(users::Column::Username)
         .order_by_asc(users::Column::Id)
         .all(db)
@@ -157,7 +162,7 @@ pub async fn create_bot(
     let user = users::ActiveModel {
         id: Set(id),
         username: Set(payload.username.trim().to_string()),
-        account_kind: Set("bot".into()),
+        account_kind: Set(AccountKind::Bot),
         bot_tenant_id: Set(Some(tenant_id)),
         email: Set(format!("{id}@bots.task.invalid")),
         email_verified: Set(false),
@@ -166,6 +171,7 @@ pub async fn create_bot(
         is_suspended: Set(false),
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
+        developer_mode: Set(false),
         bio: Set(None),
         avatar_url: Set(None),
         avatar_storage_key: Set(None),
@@ -202,11 +208,7 @@ pub async fn update_bot(
     active.is_suspended = Set(payload.is_suspended);
     active.update(&txn).await?;
     if payload.is_suspended {
-        personal_tokens::Entity::update_many()
-            .col_expr(personal_tokens::Column::Revoked, Expr::value(true))
-            .filter(personal_tokens::Column::UserId.eq(bot_id))
-            .exec(&txn)
-            .await?;
+        crate::auth::revoke_user_personal_tokens(&txn, bot_id).await?;
     }
     audit(
         &txn,
@@ -236,17 +238,21 @@ pub async fn list_bot_tokens(
     bot(&txn, tenant_id, bot_id).await?;
     let tokens = personal_tokens::Entity::find()
         .filter(personal_tokens::Column::UserId.eq(bot_id))
-        .filter(personal_tokens::Column::TenantId.eq(tenant_id))
+        .filter(personal_tokens::Column::Id.in_subquery(token_ids_bound_to(tenant_id)))
         .filter(personal_tokens::Column::Revoked.eq(false))
         .order_by_asc(personal_tokens::Column::Name)
         .order_by_asc(personal_tokens::Column::Id)
         .all(&txn)
         .await?;
+    let token_ids: Vec<Uuid> = tokens.iter().map(|token| token.id).collect();
+    let mut projects = personal_token_project_ids_by_token(&txn, &token_ids).await?;
     let result = tokens
         .into_iter()
-        .map(PersonalTokenResponse::try_from)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| AppError::Internal(e.into()))?;
+        .map(|token| {
+            let project_ids = projects.remove(&token.id).unwrap_or_default();
+            PersonalTokenResponse::from_parts(token, vec![tenant_id], project_ids)
+        })
+        .collect();
     txn.commit().await?;
     Ok(result)
 }
@@ -268,38 +274,29 @@ pub async fn create_bot_token(
     if bot(&txn, tenant_id, bot_id).await?.is_suspended {
         return Err(AppError::Forbidden);
     }
-    if let Some(ref ids) = payload.project_ids {
-        if ids.is_empty() {
-            return Err(AppError::BadRequest);
-        }
-        let unique: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
-        let found = projects::Entity::find()
-            .filter(projects::Column::TenantId.eq(tenant_id))
-            .filter(projects::Column::Id.is_in(unique.iter().copied()))
-            .all(&txn)
-            .await?;
-        if found.len() != unique.len() {
-            return Err(AppError::Forbidden);
-        }
-    }
     let (secret, hash) = crate::auth::generate_personal_token(token_secret)
         .map_err(|e| AppError::Internal(e.into()))?;
     let token_id = Uuid::new_v4();
     let token = personal_tokens::ActiveModel {
         id: Set(token_id),
         user_id: Set(bot_id),
-        tenant_id: Set(tenant_id),
         name: Set(payload.name),
         token_last_four: Set(secret[secret.len() - 4..].into()),
         token_hash: Set(hash),
         scopes: Set(ScopeList(payload.scopes)),
-        allowed_project_ids: Set(payload.project_ids.map(|v| serde_json::json!(v))),
+        oauth_client_id: Set(None),
+        project_restricted: Set(payload.project_ids.is_some()),
         expires_at: Set(Some(payload.expires_at.into())),
         last_used_at: Set(None),
         revoked: Set(false),
     }
     .insert(&txn)
     .await?;
+    bind_personal_token_tenants(&txn, token_id, &[tenant_id]).await?;
+    let project_ids = match &payload.project_ids {
+        Some(ids) => bind_personal_token_projects(&txn, token_id, &[tenant_id], ids).await?,
+        None => Vec::new(),
+    };
     audit(
         &txn,
         actor_id,
@@ -310,7 +307,12 @@ pub async fn create_bot_token(
     )
     .await?;
     txn.commit().await?;
-    CreatePersonalTokenResponse::new(secret, token).map_err(|e| AppError::Internal(e.into()))
+    Ok(CreatePersonalTokenResponse::new(
+        secret,
+        token,
+        vec![tenant_id],
+        project_ids,
+    ))
 }
 
 pub async fn revoke_bot_token(
@@ -325,7 +327,7 @@ pub async fn revoke_bot_token(
     bot(&txn, tenant_id, bot_id).await?;
     let token = personal_tokens::Entity::find_by_id(token_id)
         .filter(personal_tokens::Column::UserId.eq(bot_id))
-        .filter(personal_tokens::Column::TenantId.eq(tenant_id))
+        .filter(personal_tokens::Column::Id.in_subquery(token_ids_bound_to(tenant_id)))
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
@@ -345,41 +347,27 @@ pub async fn revoke_bot_token(
     Ok(())
 }
 
-/// 既存のテナント一括失効でも BOT の鍵と操作者を監査に残す。
+/// テナントの PAT を一括で失効させる。全体で 1 行と、BOT の鍵ごとの行を監査に残す。
 pub async fn revoke_all_tenant_tokens(
     db: &DatabaseConnection,
     tenant_id: Uuid,
     actor_id: Uuid,
+    origin: AuditOrigin,
 ) -> Result<(), AppError> {
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
-    let tenant = tenants::Entity::find_by_id(tenant_id)
-        .lock_shared()
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if tenant.owner_id != actor_id {
-        return Err(AppError::Forbidden);
-    }
     let bots = users::Entity::find()
         .filter(users::Column::BotTenantId.eq(tenant_id))
-        .filter(users::Column::AccountKind.eq("bot"))
+        .filter(users::Column::AccountKind.eq(AccountKind::Bot))
         .lock_exclusive()
         .all(&txn)
         .await?;
     let bot_ids: std::collections::HashSet<Uuid> = bots.into_iter().map(|user| user.id).collect();
-    let tokens = personal_tokens::Entity::find()
-        .filter(personal_tokens::Column::TenantId.eq(tenant_id))
-        .filter(personal_tokens::Column::Revoked.eq(false))
-        .all(&txn)
-        .await?;
-    personal_tokens::Entity::update_many()
-        .col_expr(personal_tokens::Column::Revoked, Expr::value(true))
-        .filter(personal_tokens::Column::TenantId.eq(tenant_id))
-        .filter(personal_tokens::Column::Revoked.eq(false))
-        .exec(&txn)
-        .await?;
-    for token in tokens {
+    // このテナントの束縛を外す。操作者の権限はこのテナントまでなので、ほかのテナントにも
+    // 結び付いたトークンは残し、束縛が 1 つも無くなったトークンだけを取り消す。
+    let unbound = unbind_tenant_from_tokens(&txn, tenant_id).await?;
+    let revoked_count = unbound.revoked.len();
+    for token in unbound.revoked {
         if bot_ids.contains(&token.user_id) {
             audit(
                 &txn,
@@ -392,6 +380,20 @@ pub async fn revoke_all_tenant_tokens(
             .await?;
         }
     }
+    audit::record(
+        &txn,
+        actor_id,
+        "tenant.pat.revoke_all",
+        "tenant",
+        &tenant_id.to_string(),
+        Some(tenant_id),
+        Some(serde_json::json!({
+            "revoked_count": revoked_count,
+            "unbound_count": unbound.kept,
+        })),
+        origin,
+    )
+    .await?;
     txn.commit().await?;
     Ok(())
 }

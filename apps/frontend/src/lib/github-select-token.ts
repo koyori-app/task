@@ -21,6 +21,34 @@ const PENDING_KEY = `${STORAGE_KEY_PREFIX}:pending`;
 const FRAGMENT_PARAM = 'github_select';
 
 /**
+ * 認可トークン（GitHub のユーザー認可で確かめたインストールの候補を引くためのもの）。
+ *
+ * callback は選択トークンと同じくフラグメント（`#github_installations=...`）で返す。
+ * 選択トークンとは別のキーに退避し、互いに上書きも破棄もしない。
+ */
+const AUTHORIZE_STORAGE_KEY_PREFIX = 'github-authorize-token';
+const AUTHORIZE_PENDING_KEY = `${AUTHORIZE_STORAGE_KEY_PREFIX}:pending`;
+const AUTHORIZE_FRAGMENT_PARAM = 'github_installations';
+
+/**
+ * Forgejo の選択トークン（Forgejo の OAuth2 の認可のあと、リポジトリを選ぶためのもの）。
+ *
+ * callback は `#forgejo_select=...` で返す。GitHub の選択トークンとは別のキーに退避する。
+ */
+const FORGEJO_STORAGE_KEY_PREFIX = 'forgejo-select-token';
+const FORGEJO_PENDING_KEY = `${FORGEJO_STORAGE_KEY_PREFIX}:pending`;
+const FORGEJO_FRAGMENT_PARAM = 'forgejo_select';
+
+/**
+ * GitLab の選択トークン（GitLab の OAuth2 の認可のあと、プロジェクトを選ぶためのもの）。
+ *
+ * callback は `#gitlab_select=...` で返す。GitHub・Forgejo の選択トークンとは別のキーに退避する。
+ */
+const GITLAB_STORAGE_KEY_PREFIX = 'gitlab-select-token';
+const GITLAB_PENDING_KEY = `${GITLAB_STORAGE_KEY_PREFIX}:pending`;
+const GITLAB_FRAGMENT_PARAM = 'gitlab_select';
+
+/**
  * 退避したトークンと、それを受け取ったページのパス。
  *
  * パスを添えるのは、引き取り先を着地ページに限るため。プロジェクト ID は
@@ -30,6 +58,18 @@ type PendingStash = { token: string; path: string };
 
 function projectKey(projectId: string) {
   return `${STORAGE_KEY_PREFIX}:${projectId}`;
+}
+
+function authorizeProjectKey(projectId: string) {
+  return `${AUTHORIZE_STORAGE_KEY_PREFIX}:${projectId}`;
+}
+
+function forgejoProjectKey(projectId: string) {
+  return `${FORGEJO_STORAGE_KEY_PREFIX}:${projectId}`;
+}
+
+function gitlabProjectKey(projectId: string) {
+  return `${GITLAB_STORAGE_KEY_PREFIX}:${projectId}`;
 }
 
 /**
@@ -88,15 +128,24 @@ export function stashSelectTokenFromUrl() {
 
   const url = new URL(window.location.href);
   const hash = new URLSearchParams(url.hash.slice(1));
-  const token = hash.get(FRAGMENT_PARAM);
-  if (!token) return;
+  // 選択トークンと認可トークンは別々の退避先へ入れる。backend はどちらかを単独の
+  // フラグメントで返すが、他の断片と同居していてもそれだけを抜いて残りは保つ。
+  let stashed = false;
+  for (const [param, pendingKey] of [
+    [FRAGMENT_PARAM, PENDING_KEY],
+    [AUTHORIZE_FRAGMENT_PARAM, AUTHORIZE_PENDING_KEY],
+    [FORGEJO_FRAGMENT_PARAM, FORGEJO_PENDING_KEY],
+    [GITLAB_FRAGMENT_PARAM, GITLAB_PENDING_KEY],
+  ] as const) {
+    const token = hash.get(param);
+    if (!token) continue;
+    const stash: PendingStash = { token, path: url.pathname };
+    writeStorage(pendingKey, JSON.stringify(stash));
+    hash.delete(param);
+    stashed = true;
+  }
+  if (!stashed) return;
 
-  const stash: PendingStash = { token, path: url.pathname };
-  writeStorage(PENDING_KEY, JSON.stringify(stash));
-
-  // backend はトークンを単独のフラグメントで返すが、他の断片と同居していても
-  // それだけを抜いて残りは保つ。
-  hash.delete(FRAGMENT_PARAM);
   const rest = hash.toString();
   url.hash = rest ? `#${rest}` : '';
   window.history.replaceState(window.history.state, '', url);
@@ -117,7 +166,7 @@ export function stashSelectTokenFromUrl() {
 export function takeSelectToken(projectId: string): string | null {
   if (typeof window === 'undefined') return null;
 
-  const pending = takePendingToken();
+  const pending = takePendingToken(PENDING_KEY);
   if (pending) {
     writeStorage(projectKey(projectId), pending);
     return pending;
@@ -126,13 +175,13 @@ export function takeSelectToken(projectId: string): string | null {
 }
 
 /** 着地ページで一時退避したトークンを 1 回だけ引き取る */
-function takePendingToken(): string | null {
-  const raw = readStorage(PENDING_KEY);
+function takePendingToken(pendingKey: string): string | null {
+  const raw = readStorage(pendingKey);
   if (!raw) return null;
 
   // 引き取りは 1 回だけ。パスが違って引き取らなかった分も、あとで別プロジェクトに
   // 紛れ込まないよう捨てる（トークンは backend 側も 10 分で切れる）。
-  removeStorage(PENDING_KEY);
+  removeStorage(pendingKey);
 
   let stash: PendingStash;
   try {
@@ -155,4 +204,80 @@ export function forgetSelectToken(projectId: string) {
   if (typeof window === 'undefined') return;
   removeStorage(projectKey(projectId));
   removeStorage(PENDING_KEY);
+}
+
+/**
+ * このプロジェクト向けの認可トークンを取り出す。
+ *
+ * 規則は {@link takeSelectToken} と同じ（着地ページと同じパスで 1 回だけ引き取り、
+ * 以降はプロジェクト単位の退避先から読む。引き取れたら以前のものを上書きする）。
+ */
+export function takeAuthorizeToken(projectId: string): string | null {
+  if (typeof window === 'undefined') return null;
+
+  const pending = takePendingToken(AUTHORIZE_PENDING_KEY);
+  if (pending) {
+    writeStorage(authorizeProjectKey(projectId), pending);
+    return pending;
+  }
+  return readStorage(authorizeProjectKey(projectId));
+}
+
+/** 使い終わった（または無効になった）認可トークンを捨てる */
+export function forgetAuthorizeToken(projectId: string) {
+  if (typeof window === 'undefined') return;
+  removeStorage(authorizeProjectKey(projectId));
+  removeStorage(AUTHORIZE_PENDING_KEY);
+}
+
+/**
+ * このプロジェクト向けの Forgejo の選択トークンを取り出す。
+ *
+ * 規則は {@link takeSelectToken} と同じ。
+ */
+export function takeForgejoSelectToken(projectId: string): string | null {
+  if (typeof window === 'undefined') return null;
+
+  const pending = takePendingToken(FORGEJO_PENDING_KEY);
+  if (pending) {
+    writeStorage(forgejoProjectKey(projectId), pending);
+    return pending;
+  }
+  return readStorage(forgejoProjectKey(projectId));
+}
+
+/** 選び直しの間、Forgejo の選択トークンをタブ内に保持する */
+export function keepForgejoSelectToken(projectId: string, token: string) {
+  if (typeof window === 'undefined') return;
+  writeStorage(forgejoProjectKey(projectId), token);
+}
+
+/** 使い終わった（または無効になった）Forgejo の選択トークンを捨てる */
+export function forgetForgejoSelectToken(projectId: string) {
+  if (typeof window === 'undefined') return;
+  removeStorage(forgejoProjectKey(projectId));
+  removeStorage(FORGEJO_PENDING_KEY);
+}
+
+/**
+ * このプロジェクト向けの GitLab の選択トークンを取り出す。
+ *
+ * 規則は {@link takeSelectToken} と同じ。
+ */
+export function takeGitlabSelectToken(projectId: string): string | null {
+  if (typeof window === 'undefined') return null;
+
+  const pending = takePendingToken(GITLAB_PENDING_KEY);
+  if (pending) {
+    writeStorage(gitlabProjectKey(projectId), pending);
+    return pending;
+  }
+  return readStorage(gitlabProjectKey(projectId));
+}
+
+/** 使い終わった（または無効になった）GitLab の選択トークンを捨てる */
+export function forgetGitlabSelectToken(projectId: string) {
+  if (typeof window === 'undefined') return;
+  removeStorage(gitlabProjectKey(projectId));
+  removeStorage(GITLAB_PENDING_KEY);
 }

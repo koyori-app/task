@@ -3,6 +3,7 @@ import { defineComponent, ref, type MaybeRefOrGetter } from 'vue';
 import { mount, flushPromises } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
+import { coveredBy, resetMutationIds, type MutationCovers } from '@/lib/task-mutation-ids';
 import { useTaskDetail } from '../useTaskDetail';
 
 const GET_TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
@@ -21,6 +22,9 @@ const {
   otherTask,
   putControl,
   labelsControl,
+  typesControl,
+  taskGetControl,
+  writeControl,
   fetchMock,
 } = vi.hoisted(() => {
   const TENANT_ID = 'tenant-1';
@@ -62,7 +66,7 @@ const {
   // PUT を保留して任意のタイミングで完了（成功/失敗）させるための deferred
   const putControl: {
     resolve?: (task: Record<string, unknown>) => void;
-    fail?: (status?: number) => void;
+    fail?: (status?: number, message?: string) => void;
     body?: Promise<unknown>;
   } = {};
 
@@ -72,11 +76,32 @@ const {
     data: [],
   };
 
+  // 種別一覧 GET の応答。タスクの種別を選ぶ候補になる
+  const typesControl: { data: unknown[] } = { data: [] };
+  // タスクの GET を返さずに止め、渡された signal を控える（移ったら中断されるかを見る）
+  const taskGetControl: { hold: boolean; signals: AbortSignal[] } = { hold: false, signals: [] };
+  // 書き込みに付いた変更の ID（X-Task-Mutation-Id）。DELETE は hold で応答を止められる
+  const writeControl: {
+    ids: { method: string; id: string | null }[];
+    holdDelete: boolean;
+    releaseDelete?: () => void;
+  } = { ids: [], holdDelete: false };
+
   const fetchMock = async (input: Request) => {
     const url = input.url;
     const method = input.method.toUpperCase();
+    if (method !== 'GET') {
+      writeControl.ids.push({ method, id: input.headers.get('X-Task-Mutation-Id') });
+    }
+    if (method === 'DELETE' && writeControl.holdDelete) {
+      await new Promise<void>((resolve) => (writeControl.releaseDelete = resolve));
+    }
 
     if (method === 'GET' && url.endsWith(`/tasks/${TASK_SEQ_KEY}`)) {
+      if (taskGetControl.hold) {
+        taskGetControl.signals.push(input.signal);
+        return new Promise<Response>(() => {});
+      }
       return jsonResponse(baseTask);
     }
     if (method === 'GET' && url.endsWith(`/tasks/${OTHER_TASK_SEQ_KEY}`)) {
@@ -90,6 +115,9 @@ const {
       if (labelsControl.mode === 'error') return jsonResponse({ message: 'boom' }, 500);
       return jsonResponse(labelsControl.data);
     }
+    if (method === 'GET' && url.endsWith('/task-types')) {
+      return jsonResponse(typesControl.data);
+    }
     if (
       method === 'PUT' &&
       (url.endsWith(`/tasks/${TASK_SEQ_KEY}`) || url.endsWith(`/tasks/${OTHER_TASK_SEQ_KEY}`))
@@ -98,7 +126,8 @@ const {
       putControl.body = input.clone().json();
       return new Promise<Response>((resolve) => {
         putControl.resolve = (task) => resolve(jsonResponse(task));
-        putControl.fail = (status = 400) => resolve(jsonResponse({ message: 'invalid' }, status));
+        putControl.fail = (status = 400, message = 'invalid') =>
+          resolve(jsonResponse({ message }, status));
       });
     }
     if (method === 'DELETE' && url.endsWith(`/tasks/${TASK_SEQ_KEY}`)) {
@@ -116,6 +145,9 @@ const {
     otherTask,
     putControl,
     labelsControl,
+    typesControl,
+    taskGetControl,
+    writeControl,
     fetchMock,
   };
 });
@@ -174,6 +206,12 @@ const scheduleQueryKey = [
   '/v1/tenants/{tenant_id}/schedule',
   { params: { path: { tenant_id: TENANT_ID }, query: { from: '2026-10-12', to: '2026-10-25' } } },
 ] as const;
+// ガントの期間なしの数。予定の key とは別なので、予定を落としても前方一致しない
+const unscheduledQueryKey = [
+  'get',
+  '/v1/tenants/{tenant_id}/schedule/unscheduled',
+  { params: { path: { tenant_id: TENANT_ID }, query: { limit: 200 } } },
+] as const;
 const searchQueryKey = [
   'get',
   TASK_SEARCH_PATH,
@@ -222,8 +260,15 @@ describe('useTaskDetail のキャッシュ同期', () => {
     putControl.body = undefined;
     labelsControl.mode = 'success';
     labelsControl.data = [];
+    typesControl.data = [];
     baseTask.labels = [];
+    delete (baseTask as Record<string, unknown>).task_type;
     baseTask.parent_task_id = null;
+    taskGetControl.hold = false;
+    taskGetControl.signals = [];
+    writeControl.ids = [];
+    writeControl.holdDelete = false;
+    resetMutationIds();
   });
 
   afterEach(() => {
@@ -494,6 +539,20 @@ describe('useTaskDetail のキャッシュ同期', () => {
     expect(detail.savedField.value).toBeNull();
     // 保存そのものは移る前のタスクのキャッシュへ反映される
     expect(queryClient.getQueryData(taskQueryKey)).toMatchObject({ title: '新しいタイトル' });
+  });
+
+  it('取得の途中で別のタスクへ移ったら、前のタスクの取得を中断する', async () => {
+    taskGetControl.hold = true;
+    const taskId = ref(TASK_SEQ_KEY);
+    mountHost(taskId);
+    await flushPromises();
+    expect(taskGetControl.signals).toHaveLength(1);
+    expect(taskGetControl.signals[0].aborted).toBe(false);
+
+    taskId.value = OTHER_TASK_SEQ_KEY;
+    await flushPromises();
+
+    expect(taskGetControl.signals[0].aborted).toBe(true);
   });
 
   it('楽観更新のあと別のタスクへ移ると、displayTask と進行中フラグに前のタスクの値が残らない', async () => {
@@ -851,6 +910,24 @@ describe('useTaskDetail のキャッシュ同期', () => {
       );
     });
 
+    it('説明の保存は前後の空白を削る。preserveWhitespace では 1 字も削らない（字下げでリストの入れ子が変わるため）', async () => {
+      mountHost();
+      await flushPromises();
+      const indented = '   - [x] a\n   - [ ] b\n';
+
+      detail.onSaveDescription(indented);
+      await flushPromises();
+      expect(await putControl.body).toEqual({ description: '- [x] a\n   - [ ] b' });
+
+      putControl.body = undefined;
+      putControl.resolve!({ ...baseTask, description: '- [x] a\n   - [ ] b' });
+      await flushPromises();
+
+      detail.onSaveDescription(indented, { preserveWhitespace: true });
+      await flushPromises();
+      expect(await putControl.body).toEqual({ description: indented });
+    });
+
     it('親以外の保存ではタスク本体を取り直さない', async () => {
       mountHost();
       await flushPromises();
@@ -941,6 +1018,65 @@ describe('useTaskDetail のキャッシュ同期', () => {
     });
   });
 
+  // 担当者全員の完了が必要なタスクを、未完了の担当者が残るまま完了へ移すと backend が 409 で止める
+  it.each([
+    [409, 'assignees-not-done', '担当者全員が完了にするまで完了へ移せません'],
+    // 409 でも理由が違えば担当者の文言にしない
+    [409, 'other-conflict', 'ステータスの更新に失敗しました'],
+    [500, 'invalid', 'ステータスの更新に失敗しました'],
+  ])(
+    'ステータス変更が %i（%s）で拒まれたら巻き戻し、理由に合う文言を出す',
+    async (status, reason, message) => {
+      mountHost();
+      await flushPromises();
+
+      detail.onStatusChange('status-done');
+      await flushPromises();
+      putControl.fail!(status, reason);
+      await flushPromises();
+
+      expect(detail.statusError.value).toBe(message);
+      expect(detail.selectedStatusId.value).toBe(baseTask.status_id);
+    },
+  );
+
+  // 完了から戻すと backend が担当者ごとの完了を全員分消す。詳細のキャッシュに写さないと
+  // 「全員完了」が残り、完了へ戻す操作が 409 になる
+  it('完了から戻したら、応答の担当者の完了状態をキャッシュへ写す', async () => {
+    const done = (userId: string) => ({
+      user_id: userId,
+      role: 'assignee',
+      completed_at: '2026-07-01T00:00:00Z',
+    });
+    const pending = (userId: string) => ({ user_id: userId, role: 'assignee', completed_at: null });
+    mountHost();
+    await flushPromises();
+    queryClient.setQueryData(taskQueryKey, {
+      ...baseTask,
+      status_id: 'status-done',
+      completed_at: '2026-07-01T00:00:00Z',
+      require_all_assignees_done: true,
+      assignees: [done('user-a'), done('user-b')],
+    });
+
+    detail.onStatusChange('status-1');
+    await flushPromises();
+    putControl.resolve!({
+      ...baseTask,
+      status_id: 'status-1',
+      completed_at: null,
+      require_all_assignees_done: true,
+      assignees: [pending('user-a'), pending('user-b')],
+    });
+    await flushPromises();
+
+    expect(queryClient.getQueryData(taskQueryKey)).toMatchObject({
+      status_id: 'status-1',
+      completed_at: null,
+      assignees: [pending('user-a'), pending('user-b')],
+    });
+  });
+
   it('削除成功時に検索キャッシュとカレンダーの予定が invalidate され、詳細キャッシュは除去される', async () => {
     mountHost();
     await flushPromises();
@@ -954,5 +1090,306 @@ describe('useTaskDetail のキャッシュ同期', () => {
     expect(queryClient.getQueryState(searchQueryKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(scheduleQueryKey)?.isInvalidated).toBe(true);
     expect(onAfterDelete).toHaveBeenCalledWith('/acme/projects/ENG/tasks');
+  });
+
+  describe('変更の ID（SSE の合図との照合）', () => {
+    const otherProjectList = [
+      'get',
+      LIST_TASKS_PATH,
+      { params: { path: { tenant_id: TENANT_ID, project_id: 'project-2' } } },
+    ] as const;
+
+    it('ステータスの変更に ID を付け、古い revision の成功でも一覧を取り直して覆う', async () => {
+      mountHost();
+      await flushPromises();
+      detail.onStatusChange('status-2');
+      await flushPromises();
+      const resolveFirst = putControl.resolve!;
+      detail.onStatusChange('status-3');
+      await flushPromises();
+      putControl.resolve!({ ...baseTask, status_id: 'status-3' });
+      await flushPromises();
+      queryClient.setQueryData(listQueryKey, { tasks: [] });
+      queryClient.setQueryData(otherProjectList, { tasks: [] });
+
+      resolveFirst({ ...baseTask, status_id: 'status-2' });
+      await flushPromises();
+
+      expect(queryClient.getQueryState(listQueryKey)?.isInvalidated).toBe(true);
+      // 送った先のプロジェクトの一覧だけを取り直す
+      expect(queryClient.getQueryState(otherProjectList)?.isInvalidated).toBe(false);
+      const [first] = writeControl.ids;
+      const covers = coveredBy(first.id!, PROJECT_ID) as MutationCovers;
+      expect(covers(listQueryKey)).toBe(true);
+      expect(covers(searchQueryKey)).toBe(true);
+      // 他のタスクの詳細（依存の相手など）は合図で取り直す
+      expect(covers(otherTaskQueryKey)).toBe(false);
+    });
+
+    it('ステータス以外の更新と、失敗したステータスの変更は ID で覆わない', async () => {
+      mountHost();
+      await flushPromises();
+      detail.onSaveTitle('新しいタイトル');
+      await flushPromises();
+      putControl.resolve!({ ...baseTask, title: '新しいタイトル' });
+      await flushPromises();
+      detail.onStatusChange('status-2');
+      await flushPromises();
+      putControl.fail!(409, 'conflict');
+      await flushPromises();
+
+      expect(writeControl.ids[0].id).toBeNull();
+      expect(coveredBy(writeControl.ids[1].id!, PROJECT_ID)).toBeNull();
+    });
+
+    it('削除は ID を付け、消したタスクの詳細と一覧を覆い、他のタスクの詳細は覆わない', async () => {
+      mountHost();
+      await flushPromises();
+      detail.confirmDelete();
+      await flushPromises();
+
+      const covers = coveredBy(writeControl.ids[0].id!, PROJECT_ID) as MutationCovers;
+      expect(covers(listQueryKey)).toBe(true);
+      expect(covers(taskQueryKey)).toBe(true);
+      expect(covers(otherTaskQueryKey)).toBe(false);
+    });
+
+    it('削除の応答までに別のタスクへ移っても、要求したタスクの詳細だけを捨てる', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      expect(queryClient.getQueryData(otherTaskQueryKey)).toBeDefined();
+
+      writeControl.releaseDelete!();
+      await flushPromises();
+
+      expect(queryClient.getQueryState(taskQueryKey)).toBeUndefined();
+      expect(queryClient.getQueryData(otherTaskQueryKey)).toBeDefined();
+    });
+  });
+
+  describe('ガントの期間なしの数', () => {
+    function seedUnscheduled() {
+      queryClient.setQueryData(unscheduledQueryKey, { total: 0, tasks: [], members: [] });
+    }
+
+    it('日付を入れると期間なしの数を取り直す（期間なしから出る）', async () => {
+      mountHost();
+      await flushPromises();
+      seedUnscheduled();
+
+      detail.onSavePlannedStartOn('2026-11-20');
+      await flushPromises();
+      putControl.resolve!({ ...baseTask, planned_start_on: '2026-11-20' });
+      await flushPromises();
+
+      expect(queryClient.getQueryState(unscheduledQueryKey)?.isInvalidated).toBe(true);
+    });
+
+    it('最後の日付を消すと期間なしの数を取り直す（期間なしに入る）', async () => {
+      const dated = baseTask as { soft_deadline: string | null };
+      dated.soft_deadline = '2026-11-20T00:00:00Z';
+      try {
+        mountHost();
+        await flushPromises();
+        seedUnscheduled();
+
+        detail.onSaveSoftDeadline(null);
+        await flushPromises();
+        putControl.resolve!({ ...baseTask, soft_deadline: null });
+        await flushPromises();
+
+        expect(await putControl.body).toEqual({ clear_soft_deadline: true });
+        expect(queryClient.getQueryState(unscheduledQueryKey)?.isInvalidated).toBe(true);
+      } finally {
+        dated.soft_deadline = null;
+      }
+    });
+
+    it('更新と削除で、ガントの依存の矢印（予定の関係）も取り直す', async () => {
+      const relationsKey = [
+        'get',
+        '/v1/tenants/{tenant_id}/schedule/relations',
+        { params: { path: { tenant_id: TENANT_ID }, query: { from: '2026-11-02' } } },
+      ] as const;
+      mountHost();
+      await flushPromises();
+      queryClient.setQueryData(relationsKey, { relations: [], truncated: false });
+
+      detail.onSaveTitle('新しいタイトル');
+      await flushPromises();
+      putControl.resolve!({ ...baseTask, title: '新しいタイトル' });
+      await flushPromises();
+      expect(queryClient.getQueryState(relationsKey)?.isInvalidated).toBe(true);
+
+      queryClient.setQueryData(relationsKey, { relations: [], truncated: false });
+      detail.confirmDelete();
+      await flushPromises();
+      expect(queryClient.getQueryState(relationsKey)?.isInvalidated).toBe(true);
+    });
+
+    it('削除すると期間なしの数を取り直す', async () => {
+      mountHost();
+      await flushPromises();
+      seedUnscheduled();
+
+      detail.confirmDelete();
+      await flushPromises();
+
+      expect(queryClient.getQueryState(unscheduledQueryKey)?.isInvalidated).toBe(true);
+    });
+  });
+});
+
+describe('useTaskDetail の種別', () => {
+  const bug = {
+    id: '00000000-0000-0000-0000-0000000000b1',
+    project_id: PROJECT_ID,
+    name: 'バグ',
+    color: '#ef4444',
+    position: 1,
+  };
+  const feature = { ...bug, id: '00000000-0000-0000-0000-0000000000b2', name: '機能', position: 2 };
+
+  let queryClient: QueryClient;
+  let detail: ReturnType<typeof useTaskDetail>;
+
+  function mountHost() {
+    const Host = defineComponent({
+      setup() {
+        detail = useTaskDetail({
+          tenantDisplayId: 'acme',
+          projectKey: 'ENG',
+          taskId: TASK_SEQ_KEY,
+        });
+        return () => null;
+      },
+    });
+    return mount(Host, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
+  }
+
+  beforeEach(() => {
+    queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    putControl.resolve = undefined;
+    putControl.body = undefined;
+    labelsControl.mode = 'success';
+    labelsControl.data = [];
+    typesControl.data = [bug, feature];
+    baseTask.labels = [];
+    baseTask.parent_task_id = null;
+    delete (baseTask as Record<string, unknown>).task_type;
+  });
+
+  it('種別の候補を projectTaskTypes に出す。取得前は undefined', async () => {
+    mountHost();
+    expect(detail.projectTaskTypes.value).toBeUndefined();
+    await flushPromises();
+
+    expect(detail.projectTaskTypes.value).toEqual([bug, feature]);
+  });
+
+  it('種別を選ぶと PUT に task_type_id を送り、楽観表示してから応答で確定する', async () => {
+    mountHost();
+    await flushPromises();
+
+    detail.onTaskTypeChange(bug.id);
+    await flushPromises();
+
+    await expect(putControl.body).resolves.toEqual({ task_type_id: bug.id });
+    expect(detail.displayTask.value?.task_type).toEqual(bug);
+    expect(detail.taskTypeUpdating.value).toBe(true);
+
+    putControl.resolve!({ ...baseTask, task_type: bug, updated_at: '2026-07-21T00:00:00Z' });
+    await flushPromises();
+
+    expect(detail.taskTypeUpdating.value).toBe(false);
+    expect(detail.taskTypeError.value).toBeNull();
+    expect(detail.savedField.value).toBe('task_type');
+    expect(queryClient.getQueryData(taskQueryKey)).toMatchObject({ task_type: bug });
+  });
+
+  it('null を選ぶと clear_task_type_id を送り、種別を外す', async () => {
+    (baseTask as Record<string, unknown>).task_type = bug;
+    mountHost();
+    await flushPromises();
+
+    detail.onTaskTypeChange(null);
+    await flushPromises();
+
+    await expect(putControl.body).resolves.toEqual({ clear_task_type_id: true });
+    expect(detail.displayTask.value?.task_type).toBeNull();
+
+    putControl.resolve!({ ...baseTask, task_type: null });
+    await flushPromises();
+    expect(queryClient.getQueryData(taskQueryKey)).toMatchObject({ task_type: null });
+  });
+
+  it('種別が無いタスクに「種別なし」を選んでも送らない', async () => {
+    mountHost();
+    await flushPromises();
+
+    detail.onTaskTypeChange(null);
+    await flushPromises();
+
+    expect(putControl.body).toBeUndefined();
+    expect(detail.taskTypeUpdating.value).toBe(false);
+  });
+
+  it('今と同じ種別を選んでも送らない', async () => {
+    (baseTask as Record<string, unknown>).task_type = bug;
+    mountHost();
+    await flushPromises();
+
+    detail.onTaskTypeChange(bug.id);
+    await flushPromises();
+
+    expect(putControl.body).toBeUndefined();
+    expect(detail.taskTypeUpdating.value).toBe(false);
+  });
+
+  it('保存に失敗したら元に戻し、理由を出して、タスクと候補を取り直す', async () => {
+    (baseTask as Record<string, unknown>).task_type = bug;
+    mountHost();
+    await flushPromises();
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+
+    detail.onTaskTypeChange(feature.id);
+    await flushPromises();
+    expect(detail.displayTask.value?.task_type).toEqual(feature);
+
+    putControl.fail!(404, 'not-found');
+    await flushPromises();
+
+    expect(detail.displayTask.value?.task_type).toEqual(bug);
+    expect(detail.taskTypeError.value).toBe('種別の更新に失敗しました');
+    expect(detail.taskTypeUpdating.value).toBe(false);
+    expect(detail.savedField.value).toBeNull();
+    const keys = invalidate.mock.calls.map(([filter]) =>
+      JSON.stringify((filter as { queryKey?: unknown } | undefined)?.queryKey),
+    );
+    expect(keys.some((key) => key?.includes('/task-types'))).toBe(true);
+    expect(keys.some((key) => key?.includes(`/tasks/{id}`))).toBe(true);
+  });
+
+  it('次の保存を始めると前の失敗の表示を消す', async () => {
+    mountHost();
+    await flushPromises();
+
+    detail.onTaskTypeChange(bug.id);
+    await flushPromises();
+    putControl.fail!(500, 'boom');
+    await flushPromises();
+    expect(detail.taskTypeError.value).toBe('種別の更新に失敗しました');
+
+    detail.onTaskTypeChange(feature.id);
+    await flushPromises();
+    expect(detail.taskTypeError.value).toBeNull();
   });
 });

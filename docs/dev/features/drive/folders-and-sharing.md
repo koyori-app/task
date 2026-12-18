@@ -2,7 +2,7 @@
 title: Drive のフォルダと共有
 description: Drive の階層フォルダ、プロジェクトフォルダの扱い、利用者指定と公開リンクによるフォルダ共有
 status: partial
-updated: 2026-11-04
+updated: 2026-12-16
 slug: dev/features/drive/folders-and-sharing
 sidebar:
   order: 2
@@ -37,7 +37,7 @@ sidebar:
 | ファイルをプロジェクトフォルダへ移動 | `drive_files.project_id` を移動先フォルダの `project_id` に更新する |
 | ファイルをプロジェクトフォルダ外へ移動 | `drive_files.project_id` を `NULL` にリセットする |
 
-作成・移動とフォルダの削除はテナント単位の Drive のロックで直列化し、ロック取得後に階層とプロジェクト権限を確認する。ファイルの移動でも移動元・移動先の権限が必要である。本文の更新とファイルの削除は対象ファイルの行ロック取得後に再認可する。既存データの `project_id` の不整合は [m20260904000000_drive_project_id_backfill.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260904000000_drive_project_id_backfill.rs) で補正する。
+作成・移動とフォルダの削除はテナント単位の Drive のロックで直列化し、ロック取得後に階層とプロジェクト権限を確認する。ファイルの移動でも移動元・移動先の権限が必要である。本文の更新とファイルの削除は対象ファイルの行ロック取得後に再認可する。既存データの `project_id` の不整合は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) で補正する。
 
 ### フォルダの一覧
 
@@ -132,7 +132,7 @@ sidebar:
 
 `shared_with_user_id` と `share_token` はどちらか一方のみ設定する（CHECK 制約）。両方 NULL または両方 NOT NULL は不正である。
 
-列の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 
@@ -161,7 +161,7 @@ sidebar:
 
 | 操作 | 誰が | スコープ |
 |---|---|---|
-| 共有の一覧・作成・取り消し | フォルダの作成者またはテナントオーナー。プロジェクトフォルダでは、作成者が現在そのプロジェクトに入れることも条件で、外れた作成者は `403` | 一覧は `read:drive`、作成と取り消しは `write:drive` |
+| 共有の一覧・作成・取り消し | フォルダの作成者、またはテナントのオーナー・`Admin`。プロジェクトフォルダでは、作成者と `Admin` が現在そのプロジェクトに入れることも条件で、入れなければ `403` | 一覧は `read:drive`、作成と取り消しは `write:drive` |
 | 公開リンクの閲覧 | 有効なトークンを持つ人 | スコープ不要。トークン自体を認証情報として扱う |
 
 ## 未実装と既知の制限

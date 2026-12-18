@@ -38,6 +38,19 @@ export const Default: Story = {
   },
 };
 
+export const AssignSelfOnCreate: Story = {
+  beforeEach: () => {
+    setActivePinia(createPinia());
+    usePreferencesStore().set('assignSelfOnCreate', true);
+  },
+  play: async ({ canvasElement }) => {
+    const toggle = await within(canvasElement).findByRole('switch', {
+      name: 'タスク作成時に自分を担当者にする',
+    });
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'));
+  },
+};
+
 export const ExperimentsShown: Story = {
   beforeEach: () => {
     setActivePinia(createPinia());
@@ -47,6 +60,51 @@ export const ExperimentsShown: Story = {
     const canvas = within(canvasElement);
     const toggle = await canvas.findByRole('switch', { name: '実験的機能を表示する' });
     await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'));
+  },
+};
+
+/** タスク一覧でサブタスクを最初から展開する設定。既定は無効で、有効にした値は mount の後に出る。 */
+export const ExpandSubtasksInList: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const toggle = await canvas.findByRole('switch', {
+      name: 'タスク一覧でサブタスクを最初から展開する',
+    });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    await expect(toggle).toHaveAttribute('aria-checked', 'false');
+    await expect(
+      canvas.getByText(/List 表示で、親タスクの行の下にサブタスクを開いた状態で出します/),
+    ).toBeInTheDocument();
+    await userEvent.click(toggle);
+    await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  },
+};
+
+export const ExpandSubtasksInListEnabled: Story = {
+  beforeEach: () => {
+    setActivePinia(createPinia());
+    usePreferencesStore().set('expandSubtasksInList', true);
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const toggle = await canvas.findByRole('switch', {
+      name: 'タスク一覧でサブタスクを最初から展開する',
+    });
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'));
+  },
+};
+
+/** タスク一覧にブロック関係の印を出す設定。既定は有効 */
+export const TaskListBlockMarks: Story = {
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const toggle = await canvas.findByRole('switch', {
+      name: 'タスク一覧にブロック関係の印を出す',
+    });
+    await waitFor(() => expect(toggle).toBeEnabled());
+    await expect(toggle).toHaveAttribute('aria-checked', 'true');
+    await userEvent.click(toggle);
+    await expect(toggle).toHaveAttribute('aria-checked', 'false');
   },
 };
 

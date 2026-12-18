@@ -17,7 +17,7 @@ use axum::{
 use axum_session::{SameSite, SessionConfig, SessionLayer, SessionMode, SessionStore};
 use axum_session_redispool::SessionRedisPool;
 use entity::{
-    github_integrations, oauth_connections, passkeys, personal_tokens, projects,
+    forge_integrations, oauth_connections, passkeys, personal_tokens, project_statuses, projects,
     scopes::{Scope, ScopeList},
     tenant_members, tenants, users,
 };
@@ -48,7 +48,7 @@ use http_body_util::BodyExt;
 use reqwest::{Client, Response, redirect::Policy};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter,
+    EntityTrait, QueryFilter, sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use testcontainers_modules::{
@@ -66,6 +66,9 @@ use tokio::{
 use tower::ServiceExt;
 use url::Url;
 use uuid::Uuid;
+
+pub mod forgejo;
+pub mod gitlab;
 
 static SCHEMA_READY: OnceCell<()> = OnceCell::const_new();
 
@@ -106,6 +109,8 @@ pub const TEST_ALLOW_NON_LOOPBACK_ENV: &str = "TEST_ALLOW_NON_LOOPBACK";
 pub struct TestEndpoints {
     pub database_url: String,
     pub redis_url: String,
+    /// 行き先が、スキーマを作り終えた雛形から複製した DB か（`ensure_schema` を省く）
+    pub schema_ready: bool,
 }
 
 static TEST_ENDPOINTS: OnceLock<TestEndpoints> = OnceLock::new();
@@ -126,6 +131,11 @@ static TEST_ENDPOINTS: OnceLock<TestEndpoints> = OnceLock::new();
 ///
 /// 行き先が loopback（または Unix socket）でなければ、`TEST_ALLOW_NON_LOOPBACK=1` が無い限り
 /// 繋ぐ前に止まる。
+///
+/// nextest に `TEST_DATABASE_URL` が渡されたときは、その DB `<db>` をそのまま使わず、雛形
+/// `<db>_tmpl` から枠ごとの `<db>_slot_<N>` を作り直して使う（[`prepare_slot_database`]）。
+/// 試験ごとに空の DB から始まるので、並列に回せる。`TEST_REDIS_URL` は、渡された DB 番号を
+/// 起点にして枠ごとの番号に分ける（[`slot_redis_url`]）。nextest の下で枠が読めなければ止まる。
 fn ensure_test_env() -> &'static TestEndpoints {
     TEST_ENDPOINTS.get_or_init(|| {
         let explicit_pg = non_empty_env(TEST_DATABASE_URL_ENV);
@@ -141,13 +151,15 @@ fn ensure_test_env() -> &'static TestEndpoints {
         } else {
             (None, None)
         };
-        let endpoints = TestEndpoints {
+        let explicit_redis_given = explicit_redis.is_some();
+        let mut endpoints = TestEndpoints {
             database_url: explicit_pg
                 .or(container_pg)
                 .expect("postgres url for tests"),
             redis_url: explicit_redis
                 .or(container_redis)
                 .expect("redis url for tests"),
+            schema_ready: false,
         };
 
         let allow_non_loopback = std::env::var(TEST_ALLOW_NON_LOOPBACK_ENV).is_ok_and(|v| v == "1");
@@ -158,6 +170,39 @@ fn ensure_test_env() -> &'static TestEndpoints {
             if let Err(reason) = check_test_endpoint(url, allow_non_loopback) {
                 panic!("{name}: {reason}");
             }
+        }
+
+        // nextest（1 プロセス = 1 試験）に行き先が渡されたら、枠ごとの DB を雛形から作り直して使う。
+        // 自前のコンテナ（プロセスごとに専用）と `cargo test`（枠が無い）は今までどおり。
+        // 枠が要るのは行き先が渡されたときだけ。そのとき枠が読めなければ、共有のまま進まず止まる
+        let slot = if !need_pg || explicit_redis_given {
+            nextest_slot().unwrap_or_else(|reason| panic!("{reason}"))
+        } else {
+            None
+        };
+        // redis は DB 番号で分ける。渡された行き先のデータは消さない（FLUSHDB しない）。
+        // Postgres が自前のコンテナでも、渡された redis は並列の試験が共有するので分ける
+        if explicit_redis_given && let Some((slot, _)) = &slot {
+            endpoints.redis_url = slot_redis_url(&endpoints.redis_url, *slot)
+                .unwrap_or_else(|reason| panic!("{TEST_REDIS_URL_ENV}: {reason}"));
+        }
+        if !need_pg && let Some((slot, run_id)) = slot {
+            let names = slot_database(&endpoints.database_url, slot)
+                .unwrap_or_else(|reason| panic!("{TEST_DATABASE_URL_ENV}: {reason}"));
+            let admin_url = endpoints.database_url.clone();
+            // 試験のランタイム上では block_on できないので、専用スレッドのランタイムで最後まで回す
+            let names = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime to prepare per-test database")
+                    .block_on(prepare_slot_database(&admin_url, &names, &run_id));
+                names
+            })
+            .join()
+            .expect("prepare per-test database");
+            endpoints.database_url = names.url;
+            endpoints.schema_ready = true;
         }
 
         // SAFETY: test process is single-threaded before Tokio workers spawn.
@@ -184,6 +229,302 @@ fn ensure_test_env() -> &'static TestEndpoints {
 
         endpoints
     })
+}
+
+/// nextest の枠番号と run の ID。枠番号は 0 始まりで、試験が動いている間だけ一意
+/// （終われば次の試験が再利用する）。run の ID は SQL の文字列に入れるので、字種を縛る。
+///
+/// nextest の下でない（`cargo test`）なら `None`。nextest の下なのに枠が読めないときは `Err`
+/// にする。黙って 1 つの DB を共有すると、並列の試験がスキーマの DDL でぶつかって落ち、
+/// 原因が nextest の版だと分からない。
+pub fn nextest_slot_from(
+    under_nextest: bool,
+    slot: Option<&str>,
+    run_id: Option<&str>,
+) -> Result<Option<(u32, String)>, String> {
+    if !under_nextest {
+        return Ok(None);
+    }
+    const NEEDS: &str = "行き先を渡して nextest で回すには nextest 0.9.90 以上が要る\
+                         （試験ごとの DB を枠番号で分ける）";
+    let slot = slot
+        .and_then(|s| s.parse::<u32>().ok())
+        .ok_or_else(|| format!("NEXTEST_TEST_GLOBAL_SLOT が読めない。{NEEDS}"))?;
+    let run_id = run_id
+        .filter(|id| !id.is_empty())
+        .filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .ok_or_else(|| format!("NEXTEST_RUN_ID が読めない。{NEEDS}"))?;
+    Ok(Some((slot, run_id.to_string())))
+}
+
+fn nextest_slot() -> Result<Option<(u32, String)>, String> {
+    nextest_slot_from(
+        std::env::var("NEXTEST").is_ok_and(|v| v == "1"),
+        std::env::var("NEXTEST_TEST_GLOBAL_SLOT").ok().as_deref(),
+        std::env::var("NEXTEST_RUN_ID").ok().as_deref(),
+    )
+}
+
+/// この試験が、雛形から作り直した自分専用の DB で動いているか。
+pub fn per_test_database() -> bool {
+    ensure_test_env().schema_ready
+}
+
+/// nextest の枠（`NEXTEST_TEST_GLOBAL_SLOT`）ごとの DB の名と行き先。
+#[derive(Debug, PartialEq, Eq)]
+pub struct SlotDatabase {
+    /// スキーマを作り終えた雛形の DB の名
+    pub template: String,
+    /// 枠の DB の名。試験ごとに雛形から作り直す
+    pub database: String,
+    /// 枠の DB の行き先
+    pub url: String,
+}
+
+/// Postgres の識別子の上限（バイト）。超えた分は黙って切り詰められ、別の枠と同じ名になる。
+const PG_IDENTIFIER_MAX: usize = 63;
+
+/// 渡された行き先の DB 名 `<db>` から、雛形 `<db>_tmpl` と枠 `<db>_slot_<slot>` を作る。
+pub fn slot_database(raw: &str, slot: u32) -> Result<SlotDatabase, String> {
+    let url = Url::parse(raw).map_err(|e| format!("not a URL ({e})"))?;
+    let base = url.path().trim_start_matches('/');
+    if base.is_empty() || !base.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(format!(
+            "database name {base:?} must be non-empty and consist of [A-Za-z0-9_] \
+             to derive per-test databases"
+        ));
+    }
+    let template = format!("{base}_tmpl");
+    let database = format!("{base}_slot_{slot}");
+    for name in [&template, &database] {
+        if name.len() > PG_IDENTIFIER_MAX {
+            return Err(format!(
+                "database name {name:?} exceeds {PG_IDENTIFIER_MAX} bytes"
+            ));
+        }
+    }
+    Ok(SlotDatabase {
+        url: with_database(&url, &database),
+        template,
+        database,
+    })
+}
+
+/// パス（DB 名）だけを差し替える。クエリは保つ。
+fn with_database(url: &Url, database: &str) -> String {
+    let mut url = url.clone();
+    url.set_path(&format!("/{database}"));
+    url.into()
+}
+
+/// Valkey の DB の数（既定）。
+const REDIS_DATABASES: u32 = 16;
+
+/// redis の行き先を、枠ごとの DB 番号に差し替える。
+///
+/// 渡された DB 番号を起点にして、枠 `slot` は `起点 + slot` 番を使う（番号が無ければ起点は 0）。
+/// 同じ Valkey へ 2 つの run を向けるときは、起点を変えて範囲が重ならないようにできる
+/// （`/0` を 8 並列、`/8` を 8 並列）。Unix socket の行き先（`redis+unix://` / `unix://`）は
+/// パスが socket の場所なので、DB 番号はクエリの `db` に置く。
+pub fn slot_redis_url(raw: &str, slot: u32) -> Result<String, String> {
+    let mut url = Url::parse(raw).map_err(|e| format!("not a URL ({e})"))?;
+    let unix_socket = matches!(url.scheme(), "redis+unix" | "valkey+unix" | "unix");
+    let given = if unix_socket {
+        url.query_pairs()
+            .find(|(key, _)| key == "db")
+            .map(|(_, value)| value.into_owned())
+    } else {
+        Some(url.path().trim_start_matches('/').to_string())
+    };
+    let base: u32 = match given.as_deref() {
+        None | Some("") => 0,
+        Some(db) => db
+            .parse()
+            .map_err(|_| format!("redis database {db:?} is not a number"))?,
+    };
+    // 起点そのものが範囲の外なら、並列数を下げても直らない。別の文で止める
+    if base >= REDIS_DATABASES {
+        return Err(format!(
+            "redis database {base} does not exist: DB 番号は 0〜{} で渡す",
+            REDIS_DATABASES - 1
+        ));
+    }
+    let db = base
+        .checked_add(slot)
+        .filter(|db| *db < REDIS_DATABASES)
+        .ok_or_else(|| {
+            format!(
+                "slot {slot} from database {base} has no redis database: Valkey の DB は \
+                 {REDIS_DATABASES} 個。`--test-threads` を {} 以下にする",
+                REDIS_DATABASES - base
+            )
+        })?;
+    if unix_socket {
+        let kept: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(key, _)| key != "db")
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.query_pairs_mut()
+            .clear()
+            .extend_pairs(kept)
+            .append_pair("db", &db.to_string());
+    } else {
+        url.set_path(&format!("/{db}"));
+    }
+    Ok(url.into())
+}
+
+/// 雛形の作り直しを直列にする advisory lock の鍵（"tasktmpl"）。
+/// advisory lock は DB ごとなので、行き先の DB 名が違う run とは干渉しない。
+const SLOT_TEMPLATE_LOCK: i64 = 0x7461_736b_746d_706c;
+
+async fn slot_admin_bool(db: &DatabaseConnection, sql: &str) -> bool {
+    db.query_one_raw(sea_orm::Statement::from_string(
+        sea_orm::DbBackend::Postgres,
+        sql.to_owned(),
+    ))
+    .await
+    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+    .and_then(|row| row.try_get_by_index::<bool>(0).ok())
+    .unwrap_or_else(|| panic!("{sql}: no boolean row"))
+}
+
+async fn slot_admin_exec(db: &DatabaseConnection, sql: &str) {
+    db.execute_unprepared(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// 雛形の印（`COMMENT ON DATABASE`）がこの run の物か。
+async fn slot_template_is_current(db: &DatabaseConnection, template: &str, run_id: &str) -> bool {
+    slot_admin_bool(
+        db,
+        &format!(
+            "SELECT COALESCE((SELECT shobj_description(oid, 'pg_database') = '{run_id}' \
+             FROM pg_database WHERE datname = '{template}'), false)"
+        ),
+    )
+    .await
+}
+
+/// 雛形から、この試験だけが使う枠の DB を作り直す。
+///
+/// 雛形は run（`run_id`）ごとに 1 回だけ作る。最初に来たプロセスが排他ロックの下でスキーマを
+/// 作り、印を置く。他のプロセスは共有ロックの下で印を読み、雛形を複製する。途中で落ちた雛形は
+/// 印が無いので、次のプロセスが作り直す。
+async fn prepare_slot_database(admin_url: &str, names: &SlotDatabase, run_id: &str) {
+    let SlotDatabase {
+        template, database, ..
+    } = names;
+    // advisory lock はセッション単位。取る・放すを同じ接続で行うため、接続は 1 本に限る
+    let mut options = sea_orm::ConnectOptions::new(admin_url);
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .sqlx_logging(false);
+    let admin = sea_orm::Database::connect(options)
+        .await
+        .expect("connect to prepare per-test database");
+
+    loop {
+        slot_admin_exec(
+            &admin,
+            &format!("SELECT pg_advisory_lock_shared({SLOT_TEMPLATE_LOCK})"),
+        )
+        .await;
+        if slot_template_is_current(&admin, template, run_id).await {
+            break;
+        }
+        assert!(
+            slot_admin_bool(
+                &admin,
+                &format!("SELECT pg_advisory_unlock_shared({SLOT_TEMPLATE_LOCK})"),
+            )
+            .await,
+            "release shared template lock"
+        );
+        slot_admin_exec(
+            &admin,
+            &format!("SELECT pg_advisory_lock({SLOT_TEMPLATE_LOCK})"),
+        )
+        .await;
+        // 待つ間に別のプロセスが作り終えていれば、作り直さない
+        if !slot_template_is_current(&admin, template, run_id).await {
+            build_slot_template(&admin, admin_url, template, run_id).await;
+        }
+        assert!(
+            slot_admin_bool(
+                &admin,
+                &format!("SELECT pg_advisory_unlock({SLOT_TEMPLATE_LOCK})"),
+            )
+            .await,
+            "release exclusive template lock"
+        );
+    }
+
+    // CREATE / DROP DATABASE はトランザクションの中で流せないので、1 文ずつ流す
+    slot_admin_exec(
+        &admin,
+        &format!(r#"DROP DATABASE IF EXISTS "{database}" WITH (FORCE)"#),
+    )
+    .await;
+    slot_admin_exec(
+        &admin,
+        &format!(r#"CREATE DATABASE "{database}" TEMPLATE "{template}""#),
+    )
+    .await;
+    assert!(
+        slot_admin_bool(
+            &admin,
+            &format!("SELECT pg_advisory_unlock_shared({SLOT_TEMPLATE_LOCK})"),
+        )
+        .await,
+        "release shared template lock"
+    );
+    admin.close().await.expect("close admin connection");
+}
+
+/// 雛形を作り直す。呼ぶ側が排他ロックを持つ。
+async fn build_slot_template(
+    admin: &DatabaseConnection,
+    admin_url: &str,
+    template: &str,
+    run_id: &str,
+) {
+    slot_admin_exec(
+        admin,
+        &format!(r#"DROP DATABASE IF EXISTS "{template}" WITH (FORCE)"#),
+    )
+    .await;
+    slot_admin_exec(admin, &format!(r#"CREATE DATABASE "{template}""#)).await;
+
+    let template_url = with_database(
+        &Url::parse(admin_url).expect("admin url was parsed before"),
+        template,
+    );
+    let mut options = sea_orm::ConnectOptions::new(&template_url);
+    options.sqlx_logging(false);
+    let db = sea_orm::Database::connect(options)
+        .await
+        .expect("connect template database");
+    apply_schema(&db).await;
+    // apalis の表。`TestApp` の `setup_*_storage` が呼ぶ物と同じで、複製後は適用済みの確認だけになる
+    let pool = setup_pool(&template_url).await.expect("template pg pool");
+    apalis_postgres::PostgresStorage::setup(&pool)
+        .await
+        .expect("setup apalis schema in template");
+    pool.close().await;
+    slot_admin_exec(&db, "ANALYZE").await;
+    // 接続が残ると複製（CREATE DATABASE … TEMPLATE）が失敗する
+    db.close().await.expect("close template connection");
+
+    // 印は最後に置く。ここまでに落ちた雛形は、次のプロセスが作り直す
+    slot_admin_exec(
+        admin,
+        &format!(r#"COMMENT ON DATABASE "{template}" IS '{run_id}'"#),
+    )
+    .await;
 }
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -228,7 +569,21 @@ fn is_loopback_host(host: &str) -> bool {
 fn pin_test_endpoints(settings: &mut settings::Settings, endpoints: &TestEndpoints) {
     settings.database_url = endpoints.database_url.clone();
     settings.redis_url = endpoints.redis_url.clone();
+    // MCP の OAuth で受けるクライアントも、環境や `.env` の値に左右させない
+    settings.oauth_allowed_client_ids = TEST_OAUTH_CLIENT.to_string();
+    // 本番の compose と同じく、手前のプロキシ 1 段を信用する（試験は X-Forwarded-For で接続元を分ける）
+    settings.trusted_proxy_hops = 1;
 }
+
+/// 試験ごとに別の接続元にするための IP（`10.x.y.z`）。
+pub fn random_test_ip() -> String {
+    let [a, b, c, ..] = Uuid::new_v4().into_bytes();
+    format!("10.{a}.{b}.{c}")
+}
+
+/// 試験用の OAuth のクライアント（`client_id`）。既定の許可リストはこの 1 件。
+/// メタデータは `TestApp::seed_oauth_client` が Redis のキャッシュに置く（外へ取りに行かない）。
+pub const TEST_OAUTH_CLIENT: &str = "https://client.test/oauth/metadata.json";
 
 fn set_default_env(key: &str, value: &str) {
     if std::env::var(key).is_err() {
@@ -318,151 +673,20 @@ fn test_session_config() -> SessionConfig {
         .with_database_key(Key::from(&[8u8; 64]))
 }
 
-async fn ensure_schema(db: &DatabaseConnection) {
-    SCHEMA_READY
-        .get_or_init(|| async {
-            // Sea-ORM の sync() は CREATE UNIQUE INDEX 由来のインデックスを
-            // ALTER TABLE DROP CONSTRAINT で削除しようとして失敗するため、
-            // 事前に DROP して sync() が素通りできるようにする
-            let _ = db
-                .execute_unprepared("DROP INDEX IF EXISTS idx_sprints_active_per_project")
-                .await;
-            // 使い回す DB に残った旧形の projects の UNIQUE。本番は
-            // m20261105010000_projects_key_unique_per_tenant が消す
-            let _ = db
-                .execute_unprepared(
-                    r#"
-DROP INDEX IF EXISTS idx_projects_personal_owner;
-DROP INDEX IF EXISTS "idx-projects-idx_projects_personal_owner";
-DROP INDEX IF EXISTS "idx-projects-projects_key_tenant_unique";
-"#,
-                )
-                .await;
-            // 行の残った DB へ sync() が NOT NULL 列を既定値なしで足すと落ちるため、先に足しておく
-            let _ = db
-                .execute_unprepared(
-                    "ALTER TABLE IF EXISTS task_attachments ADD COLUMN IF NOT EXISTS source VARCHAR(16) NOT NULL DEFAULT 'manual'",
-                )
-                .await;
+async fn ensure_schema(db: &DatabaseConnection, endpoints: &TestEndpoints) {
+    // 雛形から複製した DB はスキーマを持っている
+    if endpoints.schema_ready {
+        return;
+    }
+    SCHEMA_READY.get_or_init(|| apply_schema(db)).await;
+}
 
-            db.get_schema_registry("entity::*")
-                .sync(db)
-                .await
-                .expect("sync schema");
-
-            db.execute_unprepared(
-                "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT false;
-                 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN NOT NULL DEFAULT false;
-                 ALTER TABLE users ADD COLUMN IF NOT EXISTS sessions_revoked_at TIMESTAMPTZ;
-                 ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
-                 ALTER TABLE personal_tokens DROP COLUMN IF EXISTS token;",
-            )
-            .await
-            .expect("prepare user columns for integration tests");
-
-            db.execute_unprepared(
-                r#"
-ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_enabled BOOLEAN NOT NULL DEFAULT false;
-ALTER TABLE tenants ADD COLUMN IF NOT EXISTS require_2fa BOOLEAN NOT NULL DEFAULT false;
-UPDATE users SET totp_enabled = false WHERE totp_enabled IS NULL;
-ALTER TABLE users ALTER COLUMN totp_enabled SET NOT NULL;
-ALTER TABLE users ALTER COLUMN totp_enabled SET DEFAULT false;
-
-CREATE TABLE IF NOT EXISTS totp_credentials (
-    user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    secret_enc TEXT NOT NULL,
-    is_verified BOOLEAN NOT NULL DEFAULT false,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE IF NOT EXISTS recovery_codes (
-    id UUID PRIMARY KEY,
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    code_hash VARCHAR NOT NULL,
-    used_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON recovery_codes(user_id);
-"#,
-            )
-            .await
-            .expect("prepare 2fa schema");
-
-            db.execute_unprepared(
-                r#"
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ;
-ALTER TABLE tasks ADD COLUMN IF NOT EXISTS sprint_id UUID REFERENCES sprints(id) ON DELETE SET NULL;
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sprints_active_per_project
-    ON sprints(project_id)
-    WHERE status = 'active';
-"#,
-            )
-            .await
-            .expect("prepare sprints schema");
-
-            db.execute_unprepared(
-                r#"
-ALTER TABLE projects
-    ADD COLUMN IF NOT EXISTS is_personal BOOLEAN NOT NULL DEFAULT false,
-    ADD COLUMN IF NOT EXISTS personal_owner_id UUID REFERENCES users(id) ON DELETE CASCADE;
-"#,
-            )
-            .await
-            .expect("prepare personal project columns");
-
-            // sync() は entity 定義からカラムデフォルトを作らないため、
-            // `ensure_system_settings_row` の `INSERT INTO system_settings (singleton)` が
-            // NOT NULL 制約違反 (23502) になる。マイグレーション
-            // （m20260520000000_initial_schema.rs）と同じデフォルトを付与する。
-            db.execute_unprepared(
-                r#"
-ALTER TABLE system_settings
-    ALTER COLUMN user_registration_enabled SET DEFAULT true,
-    ALTER COLUMN drive_default_quota_mb SET DEFAULT 10240,
-    ALTER COLUMN updated_at SET DEFAULT now(),
-    ALTER COLUMN drive_system_max_quota_mb SET DEFAULT 102400;
-"#,
-            )
-            .await
-            .expect("prepare system_settings defaults");
-
-            // 同上。マイグレーション（m20261016010000_task_attachments_source.rs）と同じ既定値
-            db.execute_unprepared(
-                "ALTER TABLE task_attachments ALTER COLUMN source SET DEFAULT 'manual';",
-            )
-            .await
-            .expect("prepare task_attachments defaults");
-
-            // search_vector は GENERATED ALWAYS AS の tsvector カラムで entity 定義に無いため
-            // sync() が作らない。手動で追加する。
-            db.execute_unprepared(
-                r#"
-ALTER TABLE tasks
-    ADD COLUMN IF NOT EXISTS search_vector tsvector
-    GENERATED ALWAYS AS (
-        to_tsvector('pg_catalog.simple',
-            coalesce(title, '') || ' ' || coalesce(description, ''))
-    ) STORED;
-CREATE INDEX IF NOT EXISTS idx_tasks_search_vector ON tasks USING GIN(search_vector);
-"#,
-            )
-            .await
-            .expect("prepare search_vector column");
-
-            // pg_trgm の拡張と title の trigram index も migration（m20261020000000）にしか無い
-            db.execute_unprepared(
-                r#"
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
-CREATE INDEX IF NOT EXISTS idx_tasks_title_trgm ON tasks USING GIN (title gin_trgm_ops);
-"#,
-            )
-            .await
-            .expect("prepare pg_trgm index");
-
-        })
-        .await;
+async fn apply_schema(db: &DatabaseConnection) {
+    use migration::MigratorTrait;
+    // 使い回す DB に前の版のスキーマが残っていても、今のマイグレーションの形に作り直す
+    migration::Migrator::fresh(db)
+        .await
+        .expect("apply migrations");
 }
 
 #[derive(Clone, Debug)]
@@ -611,9 +835,13 @@ pub struct TestApp {
     pub state: AppState,
     pub base_url: String,
     pub mock: MockOAuthHandle,
+    /// Discord の token / userinfo の宛先（`/token`・`/users/@me`）
+    pub discord: wiremock::MockServer,
     /// サーバーの停止を真似る。`true` を送ると SSE の応答が閉じる。
     pub shutdown_tx: watch::Sender<bool>,
     sent_mails: Arc<Mutex<Vec<SentMail>>>,
+    /// `state.db` が発行した SQL（古い順）。クエリ数の回帰試験が読む
+    sql_log: Arc<Mutex<Vec<String>>>,
     client: Client,
     router: Router,
 }
@@ -634,6 +862,21 @@ pub struct Enabled2fa {
     pub recovery_codes: Vec<String>,
 }
 
+fn gitlab_test_settings(instance_url: &str) -> common::settings::GitlabIntegrationSettings {
+    common::settings::GitlabIntegrationSettings {
+        instances: vec![common::settings::GitlabInstanceSettings {
+            url: common::settings::canonical_instance_url(instance_url)
+                .expect("gitlab instance url"),
+            client_id: gitlab::GITLAB_CLIENT_ID.to_string(),
+            client_secret: gitlab::GITLAB_CLIENT_SECRET.to_string(),
+            bot_token: gitlab::GITLAB_BOT_TOKEN.to_string(),
+        }],
+        token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
+        frontend_base_url: "http://localhost:3000".to_string(),
+        webhook_base_url: gitlab::GITLAB_WEBHOOK_BASE_URL.to_string(),
+    }
+}
+
 impl TestApp {
     pub async fn new() -> Self {
         Self::new_with_webhook_loopback(false).await
@@ -649,6 +892,61 @@ impl TestApp {
         Self::build(settings).await
     }
 
+    /// 信用するプロキシの段数（`TRUSTED_PROXY_HOPS`）を差し替えて起こす。
+    pub async fn new_with_trusted_proxy_hops(hops: u8) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.trusted_proxy_hops = hops;
+        Self::build(settings).await
+    }
+
+    /// 再認証の有効期間（秒）を縮めて起こす。期限切れを短い待ちで試すため。
+    pub async fn new_with_reauth_window(secs: u64) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.reauth_window_secs = secs;
+        Self::build(settings).await
+    }
+
+    /// MCP の OAuth の許可リスト（`OAUTH_ALLOWED_CLIENT_IDS` の生の値）を差し替えて起こす。
+    pub async fn new_with_oauth_clients(allowed_client_ids: &str) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.oauth_allowed_client_ids = allowed_client_ids.to_string();
+        Self::build(settings).await
+    }
+
+    /// OAuth のクライアントのメタデータを Redis のキャッシュに置く。
+    pub async fn seed_oauth_client_metadata(
+        &self,
+        metadata: &service::oauth_server::client::ClientMetadata,
+    ) {
+        service::oauth_server::client::cache_client(&self.state.redis_client, metadata, 300)
+            .await
+            .expect("seed oauth client");
+    }
+
+    /// `refresh_token` の grant を宣言するクライアントを Redis のキャッシュに置く。
+    pub async fn seed_oauth_client(&self, client_id: &str, redirect_uris: &[&str]) {
+        self.seed_oauth_client_metadata(&service::oauth_server::client::ClientMetadata {
+            client_id: client_id.to_string(),
+            client_name: "Test Client".to_string(),
+            client_uri: None,
+            redirect_uris: redirect_uris.iter().map(|uri| (*uri).to_string()).collect(),
+            allow_refresh: true,
+        })
+        .await;
+    }
+
     pub async fn new_with_github() -> Self {
         init_tracing();
         load_github_test_env();
@@ -661,13 +959,129 @@ impl TestApp {
         Self::build(settings).await
     }
 
+    /// Forgejo の instance を `instance_url` だけ許可して起こす（`forgejo::ForgejoMock` と組で使う）。
+    pub async fn new_with_forgejo(instance_url: &str) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.forgejo = Some(common::settings::ForgejoSettings {
+            instances: vec![common::settings::ForgejoInstanceSettings {
+                url: common::settings::canonical_instance_url(instance_url)
+                    .expect("forgejo instance url"),
+                client_id: forgejo::FORGEJO_CLIENT_ID.to_string(),
+                client_secret: forgejo::FORGEJO_CLIENT_SECRET.to_string(),
+                bot_token: forgejo::FORGEJO_BOT_TOKEN.to_string(),
+            }],
+            token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
+            frontend_base_url: "http://localhost:3000".to_string(),
+            webhook_url: forgejo::FORGEJO_WEBHOOK_URL.to_string(),
+        });
+        Self::build(settings).await
+    }
+
+    /// GitLab に加えて GitHub App と Forgejo も設定した、混在の構成で起こす。
+    pub async fn new_with_every_forge(gitlab_url: &str, forgejo_url: &str) -> Self {
+        init_tracing();
+        load_github_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, ensure_test_env());
+        assert!(
+            settings.github_app.is_some(),
+            "GITHUB_APP_ID must enable github_app in tests"
+        );
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.gitlab = Some(gitlab_test_settings(gitlab_url));
+        settings.forgejo = Some(common::settings::ForgejoSettings {
+            instances: vec![common::settings::ForgejoInstanceSettings {
+                url: common::settings::canonical_instance_url(forgejo_url)
+                    .expect("forgejo instance url"),
+                client_id: forgejo::FORGEJO_CLIENT_ID.to_string(),
+                client_secret: forgejo::FORGEJO_CLIENT_SECRET.to_string(),
+                bot_token: forgejo::FORGEJO_BOT_TOKEN.to_string(),
+            }],
+            token_encryption_key: TEST_OAUTH_ENCRYPTION_KEY.to_string(),
+            frontend_base_url: "http://localhost:3000".to_string(),
+            webhook_url: forgejo::FORGEJO_WEBHOOK_URL.to_string(),
+        });
+        Self::build(settings).await
+    }
+
+    /// GitLab の instance を `instance_url` だけ許可して起こす（`gitlab::GitlabMock` と組で使う）。
+    /// 実際の設定は https だけを通すが、試験の mock は http なので設定の構造体を直に組む。
+    pub async fn new_with_gitlab(instance_url: &str) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.gitlab = Some(gitlab_test_settings(instance_url));
+        Self::build(settings).await
+    }
+
+    /// 本番と同じセッションの設定（`backend::server::session_config`）で起こす。署名も暗号も無い、
+    /// 素の cookie と素の Redis の値になる。ログイン中のセッションの持ち越しを縛る試験が使う。
+    pub async fn new_with_session_config(config: SessionConfig) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        Box::pin(Self::build_with_session_config(
+            settings,
+            config,
+            DriveConfig::from_env(),
+        ))
+        .await
+    }
+
+    /// Drive の設定（共同編集の認可のやり直しの間隔・版の窓など）を差し替えて起こす。
+    pub async fn new_with_drive_config(configure: impl FnOnce(&mut DriveConfig)) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        let mut drive_config = DriveConfig::from_env();
+        configure(&mut drive_config);
+        Box::pin(Self::build_with_session_config(
+            settings,
+            test_session_config(),
+            drive_config,
+        ))
+        .await
+    }
+
+    // 起動の future は大きいのでヒープに置く。大きな試験の future と合わさると、
+    // テストのスレッドの既定のスタック（2 MiB）を越える（github_issue_sync_suite で実発生）
     async fn build(settings: settings::Settings) -> Self {
+        Box::pin(Self::build_with_session_config(
+            settings,
+            test_session_config(),
+            DriveConfig::from_env(),
+        ))
+        .await
+    }
+
+    async fn build_with_session_config(
+        settings: settings::Settings,
+        session_config: SessionConfig,
+        drive_config: DriveConfig,
+    ) -> Self {
         // Each #[tokio::test] owns a separate runtime. Keep runtime-bound
         // connection pools scoped to the TestApp created on that runtime.
-        let db = sea_orm::Database::connect(&settings.database_url)
+        let mut db = sea_orm::Database::connect(&settings.database_url)
             .await
             .expect("connect database");
-        ensure_schema(&db).await;
+        ensure_schema(&db, ensure_test_env()).await;
+        let sql_log = Arc::new(Mutex::new(Vec::new()));
+        let log = sql_log.clone();
+        db.set_metric_callback(move |info| {
+            log.lock()
+                .expect("sql log lock")
+                .push(info.statement.sql.clone());
+        });
 
         // 実 SMTP へは繋がない。送信済みメールは `sent_mails()` で読む
         let (smtp_client, sent_mails) = SmtpClient::capture();
@@ -709,6 +1123,8 @@ impl TestApp {
         })
         .await;
 
+        let discord = wiremock::MockServer::start().await;
+
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind test listener");
@@ -737,6 +1153,19 @@ impl TestApp {
                 client_id: TEST_OAUTH_CLIENT_ID.to_string(),
                 client_secret: TEST_OAUTH_CLIENT_SECRET.to_string(),
             }),
+            discord: Some(ProviderConfig {
+                client_id: TEST_OAUTH_CLIENT_ID.to_string(),
+                client_secret: TEST_OAUTH_CLIENT_SECRET.to_string(),
+            }),
+            forgejo_instances: service::oauth::forgejo_instances(settings.forgejo.as_ref())
+                .expect("forgejo allowlist"),
+            discord_test_endpoints: Some(auth_core::provider::ProviderEndpoints {
+                authorize_url: format!("{}/authorize", discord.uri()),
+                token_url: format!("{}/token", discord.uri()),
+                userinfo_url: format!("{}/users/@me", discord.uri()),
+                scopes: vec!["identify"],
+                use_oidc_id_token: false,
+            }),
         };
 
         let state = AppState {
@@ -753,7 +1182,7 @@ impl TestApp {
             tenant_invitation_email_storage,
             review_summary_storage,
             storage,
-            drive_config: DriveConfig::from_env(),
+            drive_config,
             oauth_settings,
             http_client,
             webauthn,
@@ -761,24 +1190,41 @@ impl TestApp {
 
         let session_store = SessionStore::<SessionRedisPool>::new(
             Some(state.redis_client.conn.clone().into()),
-            test_session_config(),
+            session_config,
         )
         .await
         .expect("session store");
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (router, _) = routes::create_routes().split_for_parts();
+        // ルーターの組み立てはスタックを 1MB 近く使う。大きな試験関数（フレームが数百 KB）の中から
+        // 呼ぶと、試験スレッドの 2MB を使い切るので、専用のスレッドで組み立てる
+        let (router, _) = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| routes::create_routes().split_for_parts())
+            .expect("spawn router builder")
+            .join()
+            .expect("build router");
         let router = router
             .with_state(state.clone())
             .layer(Extension(state.redis_client.clone()))
             .layer(Extension(shutdown_rx))
+            // 本番（`src/server.rs`）と同じく、Cookie で認証する API に `Origin` の検査を掛ける。
+            // `/mcp` と OAuth の公開のエンドポイントは、本番と同じく検査の外に載る
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                handler::middlewares::csrf::csrf_origin_check,
+            ))
             .layer(SessionLayer::new(session_store));
+        let router = handler::mcp::mount(router, state.clone());
 
         let app_router = router.clone();
         tokio::spawn(async move {
-            axum::serve(listener, app_router)
-                .await
-                .expect("serve test app");
+            axum::serve(
+                listener,
+                app_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("serve test app");
         });
 
         let client = Client::builder()
@@ -791,11 +1237,23 @@ impl TestApp {
             state,
             base_url,
             mock,
+            discord,
             shutdown_tx,
             sent_mails,
+            sql_log,
             client,
             router,
         }
+    }
+
+    /// 記録した SQL を捨てる。`sql_since_clear` と組で、1 要求分の SQL を数える
+    pub fn clear_sql_log(&self) {
+        self.sql_log.lock().expect("sql log lock").clear();
+    }
+
+    /// `clear_sql_log` 以降に `state.db` が発行した SQL（古い順）
+    pub fn sql_since_clear(&self) -> Vec<String> {
+        self.sql_log.lock().expect("sql log lock").clone()
     }
 
     /// これまでに送信されたメール（古い順）。
@@ -855,7 +1313,7 @@ impl TestApp {
         let password_hash = create_password_hash(&password).expect("password hash");
 
         users::ActiveModel {
-            account_kind: Set("human".to_string()),
+            account_kind: Set(entity::users::AccountKind::Human),
             bot_tenant_id: Set(None),
             id: Set(id),
             username: Set(format!("test_{}", &id.to_string()[..8])),
@@ -869,6 +1327,7 @@ impl TestApp {
             is_suspended: Set(false),
             sessions_revoked_at: Set(None),
             totp_enabled: Set(false),
+            developer_mode: Set(false),
         }
         .insert(&self.state.db)
         .await
@@ -899,18 +1358,16 @@ impl TestApp {
             display_id: Set(format!("gh-{suffix}")),
             name: Set(format!("GitHub Test {suffix}")),
             description: Set(String::new()),
-            icon_url: Set(String::new()),
+            icon_url: Set(None),
             icon_emoji: Set(None),
-            owner_id: Set(owner_id),
+            icon_storage_key: Set(None),
             drive_quota_bytes: Set(None),
             require_2fa: Set(false),
-            owner_department: Set(None),
-            owner_position: Set(None),
-            owner_team: Set(None),
         }
         .insert(&self.state.db)
         .await
         .expect("insert tenant");
+        insert_owner_member(&self.state.db, tenant_id, owner_id).await;
 
         projects::ActiveModel {
             id: Set(project_id),
@@ -919,11 +1376,14 @@ impl TestApp {
             tenant_id: Set(tenant_id),
             icon_emoji: Set(None),
             icon_url: Set(None),
+            icon_storage_key: Set(None),
             // テナントごとに一意なキー。project key 制約 ^[A-Z][A-Z0-9]{1,9}$ を満たす。
             // 全テスト共通の "GHUB" 固定だと、同一 DB を共有する複数テストバイナリ間で衝突する。
             key: Set(format!("P{}", suffix.to_uppercase())),
-            is_personal: Set(false),
             personal_owner_id: Set(None),
+            inherit_tenant_members: Set(true),
+            default_status_id: Set(None),
+            default_done_status_id: Set(None),
         }
         .insert(&self.state.db)
         .await
@@ -944,10 +1404,22 @@ impl TestApp {
         scopes: Vec<Scope>,
         allowed_project_ids: Option<Vec<Uuid>>,
     ) -> String {
+        self.insert_pat_in_tenants(user_id, &[tenant_id], scopes, allowed_project_ids)
+            .await
+    }
+
+    /// 複数のテナントに結び付いた PAT を DB へ直に挿し、平文トークンを返す。
+    pub async fn insert_pat_in_tenants(
+        &self,
+        user_id: Uuid,
+        tenant_ids: &[Uuid],
+        scopes: Vec<Scope>,
+        allowed_project_ids: Option<Vec<Uuid>>,
+    ) -> String {
         insert_personal_token_for_test(
             &self.state.db,
             user_id,
-            tenant_id,
+            tenant_ids,
             &self.state.settings.personal_token_secret,
             scopes,
             allowed_project_ids,
@@ -965,6 +1437,11 @@ impl TestApp {
 
     pub fn session_client(&self) -> Client {
         self.client.clone()
+    }
+
+    /// `session_client` で控えたセッションへ戻す。
+    pub fn use_session_client(&mut self, client: Client) {
+        self.client = client;
     }
 
     pub fn base_url(&self) -> &str {
@@ -1062,6 +1539,20 @@ impl TestApp {
             .send()
             .await
             .expect("oauth start request")
+    }
+
+    /// 既に結んだ連携で本人確認する（再認証）。連携は足さぬ。
+    pub async fn oauth_start_reauth(&self) -> Response {
+        let url = format!(
+            "{}/v1/auth/oauth/gitlab_selfhosted?instance_url={}&reauth=true&redirect_after=/settings",
+            self.base_url,
+            urlencoding::encode(self.instance_url())
+        );
+        self.client
+            .get(&url)
+            .send()
+            .await
+            .expect("oauth reauth start request")
     }
 
     pub async fn follow_oauth_start(&self, start: Response) -> Response {
@@ -1208,6 +1699,21 @@ impl TestApp {
             .expect("delete request")
     }
 
+    pub async fn patch_json_with_bearer(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+        token: &str,
+    ) -> Response {
+        self.client
+            .patch(format!("{}{path}", self.base_url))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .json(&body)
+            .send()
+            .await
+            .expect("patch request")
+    }
+
     /// 本文を取らない更新を PAT で叩く（全件既読・1 件既読）。
     pub async fn patch_with_bearer(&self, path: &str, token: &str) -> Response {
         self.client
@@ -1229,6 +1735,26 @@ impl TestApp {
 
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// MCP の入口（`POST /mcp`）へ JSON-RPC を 1 件送る。
+    ///
+    /// セッション Cookie を持たない新しいクライアントで送る（`self.client` は Cookie を覚えている）。
+    /// Cookie や別のヘッダーを付けた要求は、テスト側で `session_client()` から組み立てる。
+    pub async fn mcp(&self, token: Option<&str>, body: serde_json::Value) -> Response {
+        let mut request = Client::new()
+            .post(format!("{}/mcp", self.base_url))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header("MCP-Protocol-Version", "2025-11-25");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        request
+            .body(body.to_string())
+            .send()
+            .await
+            .expect("mcp request")
     }
 
     pub async fn delete_json_with_session(&self, path: &str, body: serde_json::Value) -> Response {
@@ -1255,21 +1781,30 @@ impl TestApp {
             .exec(&self.state.db)
             .await;
 
-        let integrations = github_integrations::Entity::find()
-            .filter(github_integrations::Column::CreatedBy.eq(user_id))
+        let integrations = forge_integrations::Entity::find()
+            .filter(forge_integrations::Column::CreatedBy.eq(user_id))
             .all(&self.state.db)
             .await
-            .expect("list github integrations for cleanup");
+            .expect("list forge integrations for cleanup");
         for row in integrations {
-            let active: github_integrations::ActiveModel = row.into();
+            let active: forge_integrations::ActiveModel = row.into();
             active
                 .delete(&self.state.db)
                 .await
-                .expect("cleanup github integration");
+                .expect("cleanup forge integration");
         }
 
+        let owned_ids: Vec<Uuid> = tenant_members::Entity::find()
+            .filter(tenant_members::Column::UserId.eq(user_id))
+            .filter(tenant_members::Column::Role.eq(entity::tenant_members::TenantRole::Owner))
+            .all(&self.state.db)
+            .await
+            .expect("list owner rows for cleanup")
+            .into_iter()
+            .map(|member| member.tenant_id)
+            .collect();
         let owned_tenants = tenants::Entity::find()
-            .filter(tenants::Column::OwnerId.eq(user_id))
+            .filter(tenants::Column::Id.is_in(owned_ids))
             .all(&self.state.db)
             .await
             .expect("list tenants for cleanup");
@@ -1298,7 +1833,7 @@ pub async fn insert_user(db: &DatabaseConnection, is_admin: bool, is_suspended: 
     let password_hash = create_password_hash(&password).expect("password hash");
 
     users::ActiveModel {
-        account_kind: Set("human".to_string()),
+        account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
         id: Set(id),
         username: Set(format!("test_{}", &id.to_string()[..8])),
@@ -1312,6 +1847,7 @@ pub async fn insert_user(db: &DatabaseConnection, is_admin: bool, is_suspended: 
         is_suspended: Set(is_suspended),
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
+        developer_mode: Set(false),
     }
     .insert(db)
     .await
@@ -1339,7 +1875,7 @@ pub async fn insert_passkey_user(
     };
 
     users::ActiveModel {
-        account_kind: Set("human".to_string()),
+        account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
         id: Set(id),
         username: Set(format!("test_{}", &id.to_string()[..8])),
@@ -1354,6 +1890,7 @@ pub async fn insert_passkey_user(
             Some(password_hash)
         }),
         totp_enabled: Set(false),
+        developer_mode: Set(false),
         is_admin: Set(false),
         is_suspended: Set(false),
         sessions_revoked_at: Set(None),
@@ -1409,16 +1946,17 @@ pub fn current_totp_code(secret: &str, issuer: &str, email: &str) -> String {
 pub async fn insert_personal_token_for_test(
     db: &DatabaseConnection,
     user_id: Uuid,
-    tenant_id: Uuid,
+    tenant_ids: &[Uuid],
     secret: &str,
     scopes: Vec<Scope>,
     allowed_project_ids: Option<Vec<Uuid>>,
 ) -> String {
-    use backend::utils::auth::generate_personal_token;
+    use backend::utils::auth::{bind_personal_token_tenants, generate_personal_token};
 
     let (token, token_hash) = generate_personal_token(secret).expect("generate pat");
+    let token_id = Uuid::new_v4();
     personal_tokens::ActiveModel {
-        id: Set(Uuid::new_v4()),
+        id: Set(token_id),
         name: Set("integration-test".into()),
         token_hash: Set(token_hash),
         token_last_four: Set(token[token.len().saturating_sub(4)..].to_string()),
@@ -1426,13 +1964,29 @@ pub async fn insert_personal_token_for_test(
         last_used_at: Set(None),
         revoked: Set(false),
         user_id: Set(user_id),
-        tenant_id: Set(tenant_id),
         scopes: Set(ScopeList(scopes)),
-        allowed_project_ids: Set(allowed_project_ids.map(|ids| serde_json::json!(ids))),
+        oauth_client_id: Set(None),
+        project_restricted: Set(allowed_project_ids.is_some()),
     }
     .insert(db)
     .await
     .expect("insert pat");
+    bind_personal_token_tenants(db, token_id, tenant_ids)
+        .await
+        .expect("bind pat tenants");
+    // 発行の検査を通さずに直に挿す（テナント外のプロジェクトへ結び付ける試験があるため）
+    let project_ids = allowed_project_ids.unwrap_or_default();
+    if !project_ids.is_empty() {
+        entity::personal_token_projects::Entity::insert_many(project_ids.into_iter().map(
+            |project_id| entity::personal_token_projects::ActiveModel {
+                token_id: Set(token_id),
+                project_id: Set(project_id),
+            },
+        ))
+        .exec_without_returning(db)
+        .await
+        .expect("bind pat projects");
+    }
     token
 }
 
@@ -1461,24 +2015,38 @@ pub async fn insert_tenant(db: &DatabaseConnection, owner_id: Uuid) -> Uuid {
         display_id: Set(format!("t-{}", &id.to_string()[..8])),
         name: Set("Test Tenant".into()),
         description: Set(String::new()),
-        icon_url: Set(String::new()),
+        icon_url: Set(None),
         icon_emoji: Set(None),
-        owner_id: Set(owner_id),
+        icon_storage_key: Set(None),
         drive_quota_bytes: Set(None),
         require_2fa: Set(false),
-        owner_department: Set(None),
-        owner_position: Set(None),
-        owner_team: Set(None),
     }
     .insert(db)
     .await
     .expect("insert tenant");
+    insert_owner_member(db, id, owner_id).await;
     id
+}
+
+/// テナントの持ち主の所属行（`Owner`）。テナントを直に INSERT する試験が一緒に入れる
+pub async fn insert_owner_member(db: &DatabaseConnection, tenant_id: Uuid, owner_id: Uuid) {
+    tenant_members::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        tenant_id: Set(tenant_id),
+        user_id: Set(owner_id),
+        role: Set(entity::tenant_members::TenantRole::Owner),
+        department: Set(None),
+        position: Set(None),
+        team: Set(None),
+    }
+    .insert(db)
+    .await
+    .expect("insert owner member");
 }
 
 /// #568: プロジェクトメンバーはテナントメンバーの絞り込みなので、
 /// テストが `project_members` へ直接 INSERT する場合もテナントメンバーを先に用意する。
-/// 既に居る場合・テナントオーナーの場合は何もしない。
+/// 既に居る場合（オーナーも所属行を持つ）は何もしない。
 pub async fn ensure_tenant_member_for_project(
     db: &DatabaseConnection,
     project_id: Uuid,
@@ -1489,14 +2057,6 @@ pub async fn ensure_tenant_member_for_project(
         .await
         .expect("find project")
         .expect("project exists");
-    let tenant = tenants::Entity::find_by_id(project.tenant_id)
-        .one(db)
-        .await
-        .expect("find tenant")
-        .expect("tenant exists");
-    if tenant.owner_id == user_id {
-        return;
-    }
     let existing = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(project.tenant_id))
         .filter(tenant_members::Column::UserId.eq(user_id))
@@ -1520,6 +2080,19 @@ pub async fn ensure_tenant_member_for_project(
     .expect("insert tenant member");
 }
 
+/// プロジェクトの継承を切り、`project_members` に載せた人だけが入れる形にする。
+///
+/// TASK-501 より前は、メンバーを 1 人載せるとそれだけでプロジェクトが閉じた。閉じたプロジェクトを
+/// 前提に書かれた試験は、メンバーを載せた後にこれを呼んで同じ形を作る。
+pub async fn stop_inheriting(db: &DatabaseConnection, project_id: Uuid) {
+    execute_sql(
+        db,
+        "UPDATE projects SET inherit_tenant_members = false WHERE id = $1",
+        vec![project_id.into()],
+    )
+    .await;
+}
+
 /// 応答の本文を JSON として読む。
 pub async fn json_body(res: Response) -> serde_json::Value {
     res.json::<serde_json::Value>().await.expect("json body")
@@ -1536,9 +2109,12 @@ pub async fn insert_extra_project(app: &TestApp, tenant_id: Uuid) -> Uuid {
         tenant_id: Set(tenant_id),
         icon_emoji: Set(None),
         icon_url: Set(None),
+        icon_storage_key: Set(None),
         key: Set(format!("Q{}", suffix.to_uppercase())),
-        is_personal: Set(false),
         personal_owner_id: Set(None),
+        inherit_tenant_members: Set(true),
+        default_status_id: Set(None),
+        default_done_status_id: Set(None),
     }
     .insert(&app.state.db)
     .await
@@ -1550,6 +2126,50 @@ pub async fn insert_extra_project(app: &TestApp, tenant_id: Uuid) -> Uuid {
 /// （github_http が振る舞いを切り替える基準値 1_500_000_000_000 より下に収める）。
 pub fn unique_installation_id() -> i64 {
     300_000_000_000_i64 + (Uuid::new_v4().as_u128() % 900_000_000_000) as i64
+}
+
+/// ステータスを 1 行、API を通さずに入れる。`is_default` なら既定に向ける。完了のステータスは、
+/// `is_default_done` のときと、既定の完了がまだ無いときに、既定の完了に向ける（API の作成と同じ）。
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_status(
+    db: &DatabaseConnection,
+    id: Uuid,
+    project_id: Uuid,
+    name: &str,
+    color: &str,
+    position: i16,
+    category: project_statuses::StatusCategory,
+    is_default: bool,
+    is_default_done: bool,
+) -> Result<project_statuses::Model, sea_orm::DbErr> {
+    let status = project_statuses::ActiveModel {
+        id: Set(id),
+        project_id: Set(project_id),
+        name: Set(name.into()),
+        color: Set(color.into()),
+        position: Set(position),
+        category: Set(category),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await?;
+    if is_default {
+        projects::Entity::update_many()
+            .col_expr(projects::Column::DefaultStatusId, Expr::value(id))
+            .filter(projects::Column::Id.eq(project_id))
+            .exec(db)
+            .await?;
+    }
+    if status.is_done() {
+        let mut update = projects::Entity::update_many()
+            .col_expr(projects::Column::DefaultDoneStatusId, Expr::value(id))
+            .filter(projects::Column::Id.eq(project_id));
+        if !is_default_done {
+            update = update.filter(projects::Column::DefaultDoneStatusId.is_null());
+        }
+        update.exec(db).await?;
+    }
+    Ok(status)
 }
 
 /// プロジェクトにステータスを 1 件作る（`Todo` を既定、完了状態は後ろに置く）。
@@ -1570,7 +2190,7 @@ pub async fn create_status(
                 "color": "#336699",
                 "position": if is_done { 2 } else { 1 },
                 "is_default": name == "Todo",
-                "is_done_state": is_done,
+                "category": if is_done { "done" } else { "todo" },
             }),
         )
         .await;
@@ -1628,4 +2248,174 @@ pub async fn upload_drive_file(
 
 pub fn file_id_of(file: &serde_json::Value) -> Uuid {
     Uuid::parse_str(file["id"].as_str().expect("id is string")).expect("id is uuid")
+}
+
+/// `watchdog` の見張り。落とすと見張りは止まる。
+pub struct Watchdog(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+
+/// 試験を OS スレッドの見張りで守る。`limit` を過ぎても落とされなければ、何を待っていたかを
+/// 書いてプロセスごと落とす。
+///
+/// current_thread のランタイムで、失敗したジョブのリトライが休まず回り続けると、タイマーを
+/// 進める番が来ず、`tokio::time::timeout` が効かない。試験の止まりが外の timeout（45 分）まで続く。
+/// 正常な試験の最長（初回の schema 同期込みで 1 分余り）の三倍ほどを `limit` にすること。
+pub fn watchdog(waiting_for: &'static str, limit: std::time::Duration) -> Watchdog {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if rx.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("watchdog: {waiting_for} が {limit:?} を過ぎても終わらぬ。試験を落とす");
+            std::process::exit(1);
+        }
+    });
+    Watchdog(tx)
+}
+
+/// GitHub の連携行を DB へ直に入れる。トークンの列はジョブが毎回取り直すので中身は使われない
+pub async fn insert_github_integration(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    installation_id: i64,
+    repo_owner: &str,
+    repo_name: &str,
+    created_by: Uuid,
+) -> forge_integrations::Model {
+    let now = chrono::Utc::now().into();
+    service::forge::integration::insert_github(
+        db,
+        project_id,
+        installation_id,
+        repo_owner,
+        repo_name,
+        "unused".into(),
+        now,
+        created_by,
+        now,
+    )
+    .await
+    .expect("insert github integration")
+}
+
+/// リポジトリの行（`forge_repositories`）を、無ければ作って `id` を返す
+pub async fn ensure_forge_repository(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host: &str,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+) -> Uuid {
+    service::forge::repository::ensure(
+        db,
+        project_id,
+        &service::forge::events::ForgeRepo {
+            host: host.into(),
+            host_url: host_url.into(),
+            repo_owner: repo_owner.into(),
+            repo_name: repo_name.into(),
+        },
+    )
+    .await
+    .expect("ensure forge repository")
+}
+
+/// ラウンドが指す PR 行の `id`。無ければ `state = unknown` で作る（起票と同じ形）。
+/// 連携の無いプロジェクトのラウンドは 4 つの値を空文字で渡す
+pub async fn review_pull_request(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host: &str,
+    host_url: &str,
+    owner: &str,
+    name: &str,
+    number: i32,
+) -> Uuid {
+    service::reviews::ensure_pull_request_row(
+        db,
+        project_id,
+        &service::reviews::RepoRef {
+            host: host.into(),
+            host_url: host_url.into(),
+            owner: owner.into(),
+            name: name.into(),
+        },
+        number,
+    )
+    .await
+    .expect("ensure pull request row")
+}
+
+/// リポジトリの行。連携行や PR 行が指す名前を確かめるときに使う
+pub async fn forge_repository(
+    db: &sea_orm::DatabaseConnection,
+    id: Uuid,
+) -> entity::forge_repositories::Model {
+    entity::forge_repositories::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .expect("query forge repository")
+        .expect("forge repository row")
+}
+
+/// GitLab の連携行を DB へ直に入れる。`repo_owner` は入れ子の group を含みうる
+pub async fn insert_gitlab_integration(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    created_by: Uuid,
+) -> forge_integrations::Model {
+    let repository_id =
+        ensure_forge_repository(db, project_id, "gitlab", host_url, repo_owner, repo_name).await;
+    forge_integrations::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id),
+        host: Set("gitlab".into()),
+        host_url: Set(host_url.into()),
+        installation_id: Set(None),
+        repository_id: Set(repository_id),
+        access_token_enc: Set(None),
+        token_expires_at: Set(None),
+        repo_id: Set(Some(repo_id)),
+        webhook_id: Set(Some(repo_id + 1)),
+        webhook_secret_enc: Set(Some("unused".into())),
+        created_by: Set(created_by),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await
+    .expect("insert gitlab integration")
+}
+
+/// Forgejo の連携行を DB へ直に入れる
+pub async fn insert_forgejo_integration(
+    db: &sea_orm::DatabaseConnection,
+    project_id: Uuid,
+    host_url: &str,
+    repo_owner: &str,
+    repo_name: &str,
+    repo_id: i64,
+    created_by: Uuid,
+) -> forge_integrations::Model {
+    let repository_id =
+        ensure_forge_repository(db, project_id, "forgejo", host_url, repo_owner, repo_name).await;
+    forge_integrations::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id),
+        host: Set("forgejo".into()),
+        host_url: Set(host_url.into()),
+        installation_id: Set(None),
+        repository_id: Set(repository_id),
+        access_token_enc: Set(None),
+        token_expires_at: Set(None),
+        repo_id: Set(Some(repo_id)),
+        webhook_id: Set(Some(repo_id + 1)),
+        webhook_secret_enc: Set(Some("unused".into())),
+        created_by: Set(created_by),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await
+    .expect("insert forgejo integration")
 }

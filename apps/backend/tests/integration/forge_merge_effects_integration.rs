@@ -41,18 +41,17 @@ async fn insert_done_statuses(app: &TestApp, project_id: Uuid) -> (Uuid, Uuid) {
     let mut ids = Vec::new();
     // 既定でない方を先（position が小さい）に置き、position より is_default_done が優先されることを見る
     for (name, position, is_default_done) in [("Closed", 1, false), ("Done", 2, true)] {
-        let status = project_statuses::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            project_id: Set(project_id),
-            name: Set(name.into()),
-            color: Set("#22c55e".into()),
-            position: Set(position),
-            is_default: Set(false),
-            is_done_state: Set(true),
-            is_default_done: Set(is_default_done),
-            created_at: Set(chrono::Utc::now().into()),
-        }
-        .insert(&app.state.db)
+        let status = crate::common::insert_status(
+            &app.state.db,
+            Uuid::new_v4(),
+            project_id,
+            name,
+            "#22c55e",
+            position,
+            project_statuses::StatusCategory::Done,
+            false,
+            is_default_done,
+        )
         .await
         .expect("insert done status");
         ids.push(status.id);
@@ -326,6 +325,7 @@ async fn concurrent_merge_effects_run_once() {
 
     let at = "2026-10-01T00:10:00Z".parse().expect("timestamp");
     let event = PullRequestSnapshot {
+        draft: Some(false),
         title: "feat".into(),
         body,
         author_handle: "yupix".into(),
@@ -333,6 +333,7 @@ async fn concurrent_merge_effects_run_once() {
         merged_at: Some(at),
         head_sha: "a3f92c1e7b81d4000000000000000000000000aa".into(),
         head_branch: "feat/oauth".into(),
+        head_repo: None,
         html_url: format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/pull/41"),
         updated_at: at,
     };
@@ -343,8 +344,8 @@ async fn concurrent_merge_effects_run_once() {
         repo_name: REPO_NAME.into(),
     };
     let (first, second) = tokio::join!(
-        apply_merge_effects(&app.state.db, fx.tp.project_id, &repo, 41, &event),
-        apply_merge_effects(&app.state.db, fx.tp.project_id, &repo, 41, &event),
+        apply_merge_effects(&app.state.db, fx.tp.project_id, &repo, 41, &event, None),
+        apply_merge_effects(&app.state.db, fx.tp.project_id, &repo, 41, &event, None),
     );
     let processed = [first.expect("first"), second.expect("second")];
     assert_eq!(
@@ -399,7 +400,11 @@ async fn late_merge_event_completes_tasks_from_its_own_body() {
         .await
         .expect("edited after merge");
     let row = pr_row(&app, fx.tp.project_id, 42).await;
-    assert_eq!(row.state, "merged", "スナップショットのマージは表示に出す");
+    assert_eq!(
+        row.state,
+        entity::forge_pull_requests::PullRequestState::Merged,
+        "スナップショットのマージは表示に出す"
+    );
     assert_eq!(
         row.merge_effects_processed_at, None,
         "Closed を受けるまで副作用はしない"
@@ -618,6 +623,8 @@ async fn add_project_member(app: &TestApp, project_id: Uuid, user_id: Uuid) {
     .insert(&app.state.db)
     .await
     .expect("add project member");
+    // TASK-501 より前と同じく、載せた人だけが入れる形にする
+    crate::common::stop_inheriting(&app.state.db, project_id).await;
 }
 
 /// 確認済みにするとリンク先の全タスクの自動完了が止まり、そのタスクに履歴が積まれるので、
@@ -706,7 +713,7 @@ async fn insert_issue_link(app: &TestApp, project_id: Uuid, task_id: Uuid, numbe
             "INSERT INTO github_issue_links (id, project_id, integration_id, task_id, github_number,
                  synced_hash, github_updated_at, pending_push, updated_at, github_state)
              SELECT $1, $2, i.id, $3, $4, 'synced', now(), false, now(), 'open'
-             FROM github_integrations i WHERE i.project_id = $2",
+             FROM forge_integrations i WHERE i.project_id = $2",
             [
                 Uuid::new_v4().into(),
                 project_id.into(),
@@ -800,4 +807,71 @@ async fn merge_completion_pushes_back_to_the_source_issue() {
 
     forget_github_mock();
     app.cleanup_user(fx.owner_id).await;
+}
+
+/// 担当者全員の完了が必要なタスクは、未完了の担当者が残るかぎり PR のマージで完了にならない
+/// （対照として、同じ PR が閉じる通常のタスクは完了する）。全員が完了にした後なら完了になる。
+#[tokio::test]
+async fn merged_pull_request_leaves_tasks_with_pending_assignees_open() {
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let key = &fx.key;
+    let (done, _) = insert_done_statuses(&app, fx.tp.project_id).await;
+    let blocked = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let plain = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    let finished = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 3).await;
+    for (task, completed) in [(blocked, false), (finished, true)] {
+        let mut active: tasks::ActiveModel = task_row(&app, task).await.into();
+        active.require_all_assignees_done = Set(true);
+        active.update(&app.state.db).await.expect("set rule");
+        entity::task_assignees::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            task_id: Set(task),
+            user_id: Set(fx.owner_id),
+            role: Set("assignee".into()),
+            assigned_at: Set(chrono::Utc::now().into()),
+            completed_at: Set(completed.then(|| chrono::Utc::now().into())),
+        }
+        .insert(&app.state.db)
+        .await
+        .expect("insert assignee");
+    }
+
+    let body = format!("Closes {key}-1\nCloses {key}-2\nCloses {key}-3");
+    let opened = pr_payload(
+        fx.installation_id,
+        "opened",
+        90,
+        "feat",
+        Some(&body),
+        "2026-10-01T00:00:00Z",
+    );
+    deliver(&app, &fx, &opened).await.expect("opened");
+    let closed = merged(
+        pr_payload(
+            fx.installation_id,
+            "closed",
+            90,
+            "feat",
+            Some(&body),
+            "2026-10-01T00:10:00Z",
+        ),
+        "2026-10-01T00:10:00Z",
+    );
+    deliver(&app, &fx, &closed).await.expect("closed merged");
+
+    assert_eq!(task_row(&app, plain).await.status_id, done);
+    assert_eq!(
+        task_row(&app, finished).await.status_id,
+        done,
+        "全員が完了にしていれば完了になる"
+    );
+    let row = task_row(&app, blocked).await;
+    assert_eq!(
+        row.status_id, fx.status_id,
+        "未完了の担当者が残るタスクは開いたまま"
+    );
+    assert!(row.completed_at.is_none());
+    assert!(activities(&app, blocked, "status_changed").await.is_empty());
 }

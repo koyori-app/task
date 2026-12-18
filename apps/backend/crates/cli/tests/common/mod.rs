@@ -6,15 +6,14 @@
 // テストバイナリごとに使う足場が違うので、片方では未使用になるものがある。
 #![allow(dead_code)]
 
-use clap::Parser;
 use task_cli::cli::Cli;
-use task_cli::config::{ConfigStore, TaskConfig};
+use task_cli::config::{ConfigStore, HostEntry, TaskConfig};
 use task_cli::error::Result;
 use wiremock::MockServer;
 
 pub const TENANT: &str = "99999999-9999-4999-8999-999999999999";
 pub const PROJECT_ID: &str = "11111111-1111-4111-8111-111111111111";
-/// 40 桁の小文字 16 進。ゲートが厳密一致で比べるので、短縮 SHA は投入時に弾かれる。
+/// 40 桁の小文字 16 進（SHA-1）。ゲートが厳密一致で比べるので、短縮 SHA は投入時に弾かれる。
 pub const HEAD_SHA: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
 
 pub struct Harness {
@@ -27,7 +26,22 @@ pub async fn harness() -> Harness {
     harness_with(Some(TENANT), &[]).await
 }
 
-/// config の tenant_id と、環境変数を選べる足場。tenant の解決経路を確かめる。
+/// `api_url` を `default_host` にし、その登録にトークンと `default_tenant` を置いた設定。
+pub fn logged_in(api_url: &str, token: &str, default_tenant: Option<&str>) -> TaskConfig {
+    TaskConfig {
+        default_host: Some(api_url.into()),
+        hosts: [(
+            api_url.to_string(),
+            HostEntry {
+                token: Some(token.into()),
+                default_tenant: default_tenant.map(Into::into),
+            },
+        )]
+        .into(),
+    }
+}
+
+/// ホストの default_tenant と、環境変数を選べる足場。tenant の解決経路を確かめる。
 pub async fn harness_with(
     tenant_id: Option<&str>,
     env: &'static [(&'static str, &'static str)],
@@ -36,11 +50,7 @@ pub async fn harness_with(
     let home = tempfile::tempdir().unwrap();
     let store = ConfigStore::from_home(home.path());
     store
-        .save(&TaskConfig {
-            api_url: Some(server.uri()),
-            token: Some("token-1".into()),
-            tenant_id: tenant_id.map(Into::into),
-        })
+        .save(&logged_in(&server.uri(), "token-1", tenant_id))
         .unwrap();
 
     let context = task_cli::Context::new(ConfigStore::from_home(home.path()), |key| {
@@ -63,14 +73,24 @@ pub fn harness_without_config() -> (tempfile::TempDir, task_cli::Context) {
 }
 
 pub fn parse(args: &[&str]) -> Cli {
-    Cli::try_parse_from(args).expect("the test invoked the CLI with invalid arguments")
+    Cli::parse_args(args.iter().map(|arg| arg.to_string()))
+        .expect("the test invoked the CLI with invalid arguments")
 }
 
 impl Harness {
     pub async fn run(&self, args: &[&str]) -> Result<i32> {
-        let cli =
-            Cli::try_parse_from(args).expect("the test invoked the CLI with invalid arguments");
+        let cli = Cli::parse_args(args.iter().map(|arg| arg.to_string()))
+            .expect("the test invoked the CLI with invalid arguments");
         task_cli::run(cli, &self.context).await
+    }
+
+    pub fn with_updater(mut self, updater: task_cli::update::Updater) -> Self {
+        self.context = self.context.with_updater(updater);
+        self
+    }
+
+    pub async fn update_notice(&self) -> Option<String> {
+        task_cli::update_notice(&self.context).await
     }
 
     pub fn store(&self) -> &ConfigStore {
@@ -98,6 +118,7 @@ impl Harness {
 }
 
 /// `GET /v1/personal_tokens/me` の応答。tenant を自動で引くときの元になる。
+/// 束縛が 1 件のトークンの形（新しいサーバーは `tenant_id` と `tenant_ids` の両方を返す）。
 pub fn token_identity_json() -> serde_json::Value {
     serde_json::json!({
         "id": "77777777-7777-4777-8777-777777777777",
@@ -105,6 +126,7 @@ pub fn token_identity_json() -> serde_json::Value {
         "user_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "username": "yupix",
         "tenant_id": TENANT,
+        "tenant_ids": [TENANT],
         "scopes": ["read:task"],
         "allowed_project_ids": null,
         "expires_at": null,
@@ -122,6 +144,7 @@ pub fn project_json() -> serde_json::Value {
         "key": "APP",
         "is_personal": false,
         "personal_owner_id": null,
+        "inherit_tenant_members": true,
     })
 }
 
@@ -139,6 +162,7 @@ pub fn status_json(
         "name": name,
         "color": "#112233",
         "position": position,
+        "category": if is_done_state { "done" } else { "todo" },
         "is_default": is_default,
         "is_done_state": is_done_state,
         "is_default_done": is_default_done,
@@ -243,4 +267,86 @@ impl wiremock::Respond for Changing {
 
 pub fn project_path(suffix: &str) -> String {
     format!("/v1/tenants/{TENANT}/projects/{PROJECT_ID}/{suffix}")
+}
+
+/// 台本どおりに答える問い合わせ（`task init` のテスト用）。答えが尽きたら EOF（`None`）。
+/// 何を聞かれたかを `asked` に残す。
+pub struct ScriptedPrompt {
+    interactive: bool,
+    lines: std::cell::RefCell<std::collections::VecDeque<String>>,
+    secrets: std::cell::RefCell<std::collections::VecDeque<String>>,
+    piped: std::cell::RefCell<Option<String>>,
+    asked: std::cell::RefCell<Vec<String>>,
+}
+
+impl ScriptedPrompt {
+    /// 端末。`lines` は 1 行の問いへの答え、`secrets` はトークンの問いへの答え。
+    pub fn terminal(lines: &[&str], secrets: &[&str]) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            interactive: true,
+            lines: std::cell::RefCell::new(lines.iter().map(|s| s.to_string()).collect()),
+            secrets: std::cell::RefCell::new(secrets.iter().map(|s| s.to_string()).collect()),
+            piped: std::cell::RefCell::new(None),
+            asked: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    /// 端末でない標準入力。`piped` は繋がっている中身（無ければ何も繋がっていない）。
+    pub fn piped(piped: Option<&str>) -> std::rc::Rc<Self> {
+        std::rc::Rc::new(Self {
+            interactive: false,
+            lines: Default::default(),
+            secrets: Default::default(),
+            piped: std::cell::RefCell::new(piped.map(str::to_string)),
+            asked: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    /// 聞かれた問い（`line:<文>` / `secret:<文>` / `piped:<対象>`）。
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.borrow().clone()
+    }
+}
+
+impl task_cli::prompt::Prompt for ScriptedPrompt {
+    fn interactive(&self) -> bool {
+        self.interactive
+    }
+
+    fn line(&self, label: &str) -> Result<Option<String>> {
+        self.asked.borrow_mut().push(format!("line:{label}"));
+        Ok(self.lines.borrow_mut().pop_front())
+    }
+
+    fn secret(&self, label: &str) -> Result<Option<String>> {
+        self.asked.borrow_mut().push(format!("secret:{label}"));
+        Ok(self.secrets.borrow_mut().pop_front())
+    }
+
+    fn piped(&self, what: &str) -> Result<Option<String>> {
+        self.asked.borrow_mut().push(format!("piped:{what}"));
+        Ok(self.piped.borrow_mut().take())
+    }
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("git is installed");
+    assert!(status.success(), "git {args:?}");
+}
+
+/// 一時ディレクトリに git リポジトリを作る。`origin` を渡すとその URL を remote に足す。
+pub fn git_repo(origin: Option<&str>) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    if let Some(url) = origin {
+        git(dir.path(), &["remote", "add", "origin", url]);
+    }
+    dir
 }

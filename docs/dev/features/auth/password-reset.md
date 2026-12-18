@@ -2,7 +2,7 @@
 title: パスワードのリセットと変更
 description: 忘れたパスワードのリセットとログイン中のパスワード変更
 status: implemented
-updated: 2026-11-04
+updated: 2026-12-10
 sidebar:
   order: 4
 ---
@@ -46,21 +46,22 @@ sequenceDiagram
 
     U->>B: POST /v1/auth/password-reset/complete
     B->>R: トークンから user_id を取得（消費しない）
-    B->>D: パスワード更新、PAT 失効、連携の整理をコミット
+    B->>D: パスワード更新、PAT 失効、連携の整理（未コミット）
     B->>R: トークンを消費
+    B->>D: コミット
     B-->>U: 200
 ```
 
 `request` は、未登録・凍結中のメールアドレスにも同じ `200` を返す。キュー投入の失敗も外部には `200` のままにする。レートリミットの判定は利用者の検索より先に行うので、`429` の有無も登録の有無に左右されない。トークンはワーカー内で生成するので、Apalis の payload に秘密値は載らない。
 
-`complete` は、`validator` で `new_password` を検証してから（8 文字以上）トークンを確認する。トークンが無効・期限切れなら `400` を返す。トークンの消費は DB のコミットの後に行う。
+`complete` は、`validator` で `new_password` を検証してから（8 文字以上）トークンを確認する。トークンが無効・期限切れなら `400` を返す。トークンの消費は、同じトランザクションの更新の後、コミットの直前に行う。消費できなかったリクエストはロールバックして `400` を返すので、同じトークンで更新が確定するのは 1 件だけである。
 
 `complete` の同じトランザクションで `users.password_hash` と `sessions_revoked_at` を更新し、該当する利用者の `personal_tokens` を `revoked = true` にする。パスワードの無い OAuth 専用の利用者も、この経路でパスワードを設定できる。
 
 リセットのメールを受けた者を、この利用者の持ち主とみなす。次の OAuth の連携は同じトランザクションで外す。外した連携は、ログインした後に結び直せる。
 
 - `email_verified = false` の利用者の連携はすべて外す
-- `email_verified = true` の利用者でも、許可の一覧（`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS`）に無い instance の `gitlab_selfhosted` の連携は外す
+- `email_verified = true` の利用者でも、許可の一覧（`OAUTH_GITLAB_SELFHOSTED_INSTANCE_URLS`）に無い instance の `gitlab_selfhosted` の連携と、許可の一覧（`OAUTH_FORGEJO_INSTANCE_URLS`）に無い instance の `forgejo` の連携は外す
 
 ### ログイン中の変更
 
@@ -72,7 +73,9 @@ flowchart TD
     valid -- いいえ --> e400a["400"]
     valid -- はい --> has{"パスワードを持っているか"}
     has -- いいえ --> e400b["400 password-not-set"]
-    has -- はい --> cur{"current_password は正しいか"}
+    has -- はい --> limit{"利用者ごとの試行が上限を超えたか"}
+    limit -- はい --> e429["429 too-many-requests"]
+    limit -- いいえ --> cur{"current_password は正しいか"}
     cur -- いいえ --> e400c["400 invalid-current-password"]
     cur -- はい --> update["同じトランザクションで password_hash と sessions_revoked_at を更新し PAT を失効"]
     update --> session["現在のセッションの user_id と issued_at_ms を削除"]
@@ -82,6 +85,27 @@ flowchart TD
 他のセッションは `sessions_revoked_at` で次のリクエストのときに無効になる。
 
 OAuth のみで登録した利用者（`password_hash IS NULL`）はこのエンドポイントを使えず、`400` になる。パスワードを新規に設定するには `POST /v1/auth/password`（[OAuth ログインの API](/dev/features/auth/oauth#api)）かパスワードリセットを使う。
+
+### パスワードの試行回数の制限
+
+パスワードを検める入口は、ログイン（`POST /v1/auth/login`）、パスワードでの再認証（`POST /v1/auth/reauth/password`）、パスワードの変更（`POST /v1/auth/password/change`）の三つである。どれも Redis で試行を数え、上限を超えた試行には、パスワードを検めずに `429`（`too-many-requests`）を返す。正しいパスワードでも同じである。実装は `service::password_attempts` にある。
+
+| キー | 入口 | 上限 | 成功したとき |
+|---|---|---|---|
+| `pw_attempts:login:email:{email}` | ログイン | 10 回 | 消す |
+| `pw_attempts:login:client:{client_key}` | ログイン | 50 回 | その要求の 1 回分だけ戻す |
+| `pw_attempts:user:{user_id}` | 再認証とパスワードの変更（共有） | 5 回 | 消す |
+
+- 窓はどれも最初の試行から 900 秒で固定し、後の試行で伸ばさない（`EXPIRE ... NX`）。窓が過ぎればキーが消えて戻る
+- 上限までの誤りは今までどおり `401`（ログイン）か `400`（再認証・変更）で、上限 + 1 回目から `429` になる
+- 検める前に、Lua スクリプトで上限の確認と予約を原子的に行う。同時に来た要求もそれぞれ別の番号を得るので、並べて送っても上限を超えて検められない。予約の後に切断された試行は失敗として残る
+- ログインで、メールか接続元のどちらかが上限に達していれば、どちらのキーも数えずに `429` を返す。止められた試行で、もう一方の残りの回数は減らない
+- 接続元のキーを戻すのは、数が正のときだけである。窓が切り替わった後に古い要求の成功が戻しても、数は負にならない
+- ログインは利用者の検索より前に予約するので、`429` の有無はメールの登録の有無・パスワードの有無・確認の済み未済で変わらない。`{email}` は正規化したメールアドレスである
+- 接続元のキーは、成功しても消さずに 1 回分だけ戻す。自分の account でのログインで、接続元の数を 0 に戻せないようにするためである。`{client_key}` は `TRUSTED_PROXY_HOPS` で決まる接続元の IP（0 なら TCP の接続元、1 以上なら `X-Forwarded-For` の右からその番目）で、IP として読めなければ `unknown` である
+- ログインのキーと再認証・変更のキーは別である。外からログインを叩かれても、ログイン済みの本人の再認証は止まらない
+- 検めを伴わない拒否（BOT のアドレスの `403`、`password-not-set` の `400`、入力の検証の `400`、未ログインの `401`）は数えない
+- Redis に失敗したときは `500` を返し、検めに進まない
 
 ### セッションの無効化
 
@@ -136,10 +160,11 @@ https://app.example.com/auth/reset-password?token={token}
 | メールアドレスの列挙 | リクエストの結果は登録の有無によらず同じ応答（200）にする。キュー障害時も 200 にする |
 | Apalis board からの漏洩 | パスワードリセットのキューは board API に登録しない。登録するのは verification のみである |
 | トークンの総当たり | 32 バイト（256 ビット）の乱数を URL-safe な base64 にして使うので、総当たりは現実的でない |
-| トークンの再利用 | 完了時に消費して削除する。TTL 30 分で自動失効する。同時リクエストの排他はしない |
+| トークンの再利用 | 完了時に消費して削除する。TTL 30 分で自動失効する。同時リクエストは消費できた 1 件だけがコミットする |
 | 旧セッションの悪用 | `sessions_revoked_at` で完了前のセッションと Device Token を無効化し、PAT を失効させる |
 | 出所の確かでない OAuth の連携 | 完了時に、未確認の email の利用者の連携と、許可の一覧に無い instance の連携を外す |
 | メール爆撃 | `pw_reset:rl:{email}` で 60 秒に 1 回に制限する |
+| パスワードの総当たり（ログイン・再認証・変更） | [パスワードの試行回数の制限](#パスワードの試行回数の制限)で、メール・接続元・利用者ごとに 900 秒の試行回数を制限し、超えたら `429` を返す |
 | OAuth の利用者への誤ったパスワード変更 | `password_hash IS NULL` の場合、change エンドポイントは `400` を返す |
 | トークンのログ・キューへの漏洩 | リセットトークンは Redis のみに置く。Apalis の payload・構造化ログ・HTTP ログのクエリに載せない（運用は [パスワードリセットのフロー](/dev/design/password-reset-flow)） |
 
@@ -162,7 +187,7 @@ enqueue の失敗は `warn!(user_id, error)` で記録し、外部の HTTP 応�
 |---|---|---|---|
 | `users.sessions_revoked_at` | TIMESTAMPTZ | NULL 可 | パスワードのリセット・変更の完了時に現在時刻を設定する |
 
-列の定義は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 
@@ -180,7 +205,7 @@ enqueue の失敗は `warn!(user_id, error)` で記録し、外部の HTTP 応�
 | `request` | `200`。登録の有無に関わらず `{ "message": "入力されたメールアドレスにリセットリンクを送信しました（登録済みの場合）" }` を返す。レートリミットに当たると `429` |
 | `verify` | 有効なら `200`。無効・期限切れは `404`（`password-reset-token-not-found`） |
 | `complete` | `200`。`{ "message": "パスワードをリセットしました。再度ログインしてください。" }` を返す。トークンが無効・期限切れなら `400`（`invalid-password-reset-token`） |
-| `password/change` | `200`。`{ "message": "パスワードを変更しました。再度ログインしてください。" }` を返す |
+| `password/change` | `200`。`{ "message": "パスワードを変更しました。再度ログインしてください。" }` を返す。試行回数の上限を超えると `429`（`too-many-requests`） |
 
 ## 認可
 
@@ -218,7 +243,7 @@ enqueue の失敗は `warn!(user_id, error)` で記録し、外部の HTTP 応�
 
 ## 未実装と既知の制限
 
-- `complete` は同じトークンの同時リクエストを排他しない。両方ともコミットまで進むことがあり、その場合は後の消費が `400` を返すが、パスワードの更新は取り消されない
+- トークンの消費とコミットの間で失敗すると、パスワードは変わらずトークンだけが失効する。利用者はリセットメールを取り直す
 
 ## 決定の記録
 
@@ -232,3 +257,5 @@ enqueue の失敗は `warn!(user_id, error)` で記録し、外部の HTTP 応�
 | 2026-11-04 | トークンは Redis のみに保持し、DB の表を持たない | メール認証と同じ方針に揃える |
 | 2026-11-04 | セッションの失効はミリ秒で比べる | 失効の直後に発行したセッションまで落とさない |
 | 2026-11-04 | レートリミットの判定を利用者の検索より先に行う | `429` の有無を登録の有無に左右されないようにする |
+| 2026-12-03 | トークンの消費をコミットの直前に移す | コミットの後に消費すると、同じトークンの同時リクエストが両方コミットできた。消費より前の失敗ではトークンが残り、再試行できる |
+| 2026-12-03 | ログイン・再認証・パスワードの変更の試行回数を、固定の窓で制限する（ログインはメールごと 10 回と接続元ごと 50 回、再認証と変更は利用者ごと 5 回、窓は 900 秒） | 総当たりを止める。窓と再認証の回数は 2FA の検証に揃え、ログインは打ち間違いの余地を見て 10 回にした |

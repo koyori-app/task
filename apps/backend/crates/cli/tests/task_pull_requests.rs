@@ -36,6 +36,8 @@ fn pull_request_json(id: &str, number: i32) -> serde_json::Value {
         "commits_complete": true,
         "sources": ["manual"],
         "closes": false,
+        "role": "mention",
+        "head_branch": null,
         "unresolved": null,
     })
 }
@@ -93,7 +95,7 @@ async fn link_posts_the_number_and_whether_a_merge_completes_the_task() {
 }
 
 #[tokio::test]
-async fn link_explains_that_the_project_is_not_connected_to_github() {
+async fn link_explains_that_the_project_is_not_connected_to_a_forge() {
     let harness = harness().await;
     mount_project_lookup(&harness).await;
     Mock::given(method("POST"))
@@ -112,7 +114,8 @@ async fn link_explains_that_the_project_is_not_connected_to_github() {
         .unwrap_err();
     assert_eq!(err.exit_code, 1);
     assert!(
-        err.message.contains("not connected to a GitHub repository"),
+        err.message
+            .contains("not connected to a GitHub, Forgejo or GitLab repository"),
         "{}",
         err.message
     );

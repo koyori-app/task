@@ -15,7 +15,8 @@ use crate::common::{
 use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDate, Utc};
 use entity::{
-    milestones, project_statuses, scopes::Scope, sprints, task_assignees, tasks, time_logs,
+    milestones, project_statuses, scopes::Scope, sprints, task_assignees, task_relations, tasks,
+    time_logs,
 };
 use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 use serde_json::Value;
@@ -34,10 +35,26 @@ fn at(day: u32) -> DateTime<Utc> {
 fn url(tenant: Uuid, query: &str) -> String {
     format!("/v1/tenants/{tenant}/schedule?{query}")
 }
+
+fn relations_url(tenant: Uuid, query: &str) -> String {
+    format!("/v1/tenants/{tenant}/schedule/relations?{query}")
+}
 async fn get(app: &TestApp, tenant: Uuid, query: &str) -> Value {
     let res = app.get_with_session(&url(tenant, query)).await;
     if res.status() != StatusCode::OK {
         panic!("schedule: {} {}", res.status(), res.text().await.unwrap());
+    }
+    res.json().await.unwrap()
+}
+
+async fn get_relations(app: &TestApp, tenant: Uuid, query: &str) -> Value {
+    let res = app.get_with_session(&relations_url(tenant, query)).await;
+    if res.status() != StatusCode::OK {
+        panic!(
+            "schedule relations: {} {}",
+            res.status(),
+            res.text().await.unwrap()
+        );
     }
     res.json().await.unwrap()
 }
@@ -60,18 +77,21 @@ fn got(body: &Value) -> HashSet<String> {
 }
 async fn status(app: &TestApp, project: Uuid, done: bool) -> Uuid {
     let id = Uuid::new_v4();
-    project_statuses::ActiveModel {
-        id: Set(id),
-        project_id: Set(project),
-        name: Set(if done { "Done" } else { "Todo" }.into()),
-        color: Set("#123456".into()),
-        position: Set(if done { 1 } else { 0 }),
-        is_default: Set(!done),
-        is_done_state: Set(done),
-        is_default_done: Set(done),
-        created_at: Set(Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        id,
+        project,
+        if done { "Done" } else { "Todo" },
+        "#123456",
+        if done { 1 } else { 0 },
+        if done {
+            project_statuses::StatusCategory::Done
+        } else {
+            project_statuses::StatusCategory::Todo
+        },
+        !done,
+        done,
+    )
     .await
     .unwrap();
     id
@@ -102,6 +122,8 @@ async fn task(
         soft_deadline: Set(soft.map(Into::into)),
         hard_deadline: Set(hard.map(Into::into)),
         planned_start_on: Set(planned),
+        require_all_assignees_done: Set(false),
+        task_type_id: Set(None),
         estimated_minutes: Set(None),
         is_archived: Set(false),
         created_by: Set(creator),
@@ -116,6 +138,18 @@ async fn task(
     .unwrap();
     id
 }
+
+async fn relation(app: &TestApp, blocker: Uuid, blocked: Uuid) {
+    task_relations::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        blocker_task_id: Set(blocker),
+        blocked_task_id: Set(blocked),
+        created_at: Set(Utc::now().into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+}
 async fn assign(app: &TestApp, task: Uuid, user: Uuid, role: &str) {
     task_assignees::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -123,6 +157,7 @@ async fn assign(app: &TestApp, task: Uuid, user: Uuid, role: &str) {
         user_id: Set(user),
         role: Set(role.into()),
         assigned_at: Set(Utc::now().into()),
+        completed_at: Set(None),
     }
     .insert(&app.state.db)
     .await
@@ -570,12 +605,14 @@ async fn follows_project_visibility_guest_scope_and_tokens() {
         )
         .await;
     }
+    // TASK-501 より前と同じく、載せた人だけが入れる形にする
+    crate::common::stop_inheriting(&app.state.db, restricted).await;
     // viewer 自身の個人プロジェクト
     let personal = insert_extra_project(&app, t).await;
     let personal_todo = status(&app, personal, false).await;
     execute_sql(
         &app.state.db,
-        "UPDATE projects SET is_personal = true, personal_owner_id = $1 WHERE id = $2",
+        "UPDATE projects SET personal_owner_id = $1 WHERE id = $2",
         vec![viewer.id.into(), personal.into()],
     )
     .await;
@@ -600,6 +637,7 @@ async fn follows_project_visibility_guest_scope_and_tokens() {
         None,
     )
     .await;
+    relation(&app, public_task, restricted_task).await;
     // 期間に重なるスプリント・マイルストーンも同じ可視範囲に従う
     for project in [tp.project_id, restricted] {
         sprints::ActiveModel {
@@ -635,6 +673,8 @@ async fn follows_project_visibility_guest_scope_and_tokens() {
         by_viewer["sprints"][0]["project_id"],
         tp.project_id.to_string()
     );
+    let viewer_relations = get_relations(&app, t, RANGE).await;
+    assert_eq!(viewer_relations["relations"], serde_json::json!([]));
     // 見えないプロジェクトを指名しても返らない
     let named = get(&app, t, &format!("{RANGE}&project_id={restricted}")).await;
     assert!(ids(&named).is_empty());
@@ -785,4 +825,629 @@ async fn cursor_pages_without_gaps_and_repeats_sprints_and_milestones() {
     let exact = get(&app, t, &format!("{RANGE}&limit=3")).await;
     assert_eq!(ids(&exact).len(), 3);
     assert!(exact["next_cursor"].is_null());
+}
+
+fn unscheduled_url(tenant: Uuid, query: &str) -> String {
+    format!("/v1/tenants/{tenant}/schedule/unscheduled?{query}")
+}
+async fn get_unscheduled(app: &TestApp, tenant: Uuid, query: &str) -> Value {
+    let res = app.get_with_session(&unscheduled_url(tenant, query)).await;
+    if res.status() != StatusCode::OK {
+        panic!(
+            "unscheduled: {} {}",
+            res.status(),
+            res.text().await.unwrap()
+        );
+    }
+    res.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn unscheduled_returns_only_tasks_without_any_date() {
+    let mut app = TestApp::new().await;
+    let (user, tp, todo, done) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let p = tp.project_id;
+    let bare = task(&app, p, todo, user.id, None, None, None).await;
+    let bare2 = task(&app, p, todo, user.id, None, None, None).await;
+    task(&app, p, todo, user.id, Some(d(15)), None, None).await;
+    task(&app, p, todo, user.id, None, Some(at(15)), None).await;
+    task(&app, p, todo, user.id, None, None, Some(at(15))).await;
+    let bare_done = task(&app, p, done, user.id, None, None, None).await;
+    let archived = task(&app, p, todo, user.id, None, None, None).await;
+    execute_sql(
+        &app.state.db,
+        "UPDATE tasks SET is_archived = true WHERE id = $1",
+        vec![archived.into()],
+    )
+    .await;
+    let deleted = task(&app, p, todo, user.id, None, None, None).await;
+    execute_sql(
+        &app.state.db,
+        "UPDATE tasks SET deleted_at = now() WHERE id = $1",
+        vec![deleted.into()],
+    )
+    .await;
+    assign(&app, bare, user.id, "assignee").await;
+
+    // 既定では完了を除く
+    let body = get_unscheduled(&app, t, "").await;
+    assert_eq!(got(&body), set(&[bare, bare2]));
+    assert_eq!(body["total"], 2);
+    assert_members_match_assignees(&body);
+    // include_done=true で完了も入る
+    let with_done = get_unscheduled(&app, t, "include_done=true").await;
+    assert_eq!(got(&with_done), set(&[bare, bare2, bare_done]));
+    assert_eq!(with_done["total"], 3);
+    // 担当者で絞る
+    let mine = get_unscheduled(&app, t, &format!("user_id={}", user.id)).await;
+    assert_eq!(got(&mine), set(&[bare]));
+    assert_eq!(mine["total"], 1);
+    // 期間を持つものは予定の側に出る（対照）
+    assert!(!got(&get(&app, t, RANGE).await).contains(&bare.to_string()));
+}
+
+#[tokio::test]
+async fn unscheduled_follows_project_visibility_and_project_filter() {
+    let mut app = TestApp::new().await;
+    let (owner, tp, todo, _) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let viewer = app.insert_user_default().await;
+    let guest = app.insert_user_default().await;
+    let outsider = app.insert_user_default().await;
+    app.insert_tenant_project(outsider.id).await;
+    execute_sql(
+        &app.state.db,
+        "INSERT INTO tenant_members (id,tenant_id,user_id,role) VALUES ($1,$2,$3,'Member')",
+        vec![Uuid::new_v4().into(), t.into(), viewer.id.into()],
+    )
+    .await;
+    // 公開のもう一つのプロジェクト（プロジェクトの絞りで混ざらぬことを見る）
+    let other = insert_extra_project(&app, t).await;
+    let other_todo = status(&app, other, false).await;
+    // テナントのメンバーを継承しないプロジェクト（viewer は非メンバー、guest は明示メンバー）。
+    // 継承する既定のプロジェクトは、載せていないテナントのメンバーも入れる（TASK-501）
+    let restricted = insert_extra_project(&app, t).await;
+    let restricted_todo = status(&app, restricted, false).await;
+    execute_sql(
+        &app.state.db,
+        "UPDATE projects SET inherit_tenant_members = false WHERE id = $1",
+        vec![restricted.into()],
+    )
+    .await;
+    // guest はテナントのメンバーでなく、このプロジェクトの明示メンバーだけ（客分）
+    execute_sql(
+        &app.state.db,
+        "INSERT INTO project_members (id,project_id,user_id,role) VALUES ($1,$2,$3,'Member')",
+        vec![Uuid::new_v4().into(), restricted.into(), guest.id.into()],
+    )
+    .await;
+    // viewer の個人プロジェクト
+    let personal = insert_extra_project(&app, t).await;
+    let personal_todo = status(&app, personal, false).await;
+    execute_sql(
+        &app.state.db,
+        "UPDATE projects SET personal_owner_id = $1 WHERE id = $2",
+        vec![viewer.id.into(), personal.into()],
+    )
+    .await;
+    let public_task = task(&app, tp.project_id, todo, owner.id, None, None, None).await;
+    let other_task = task(&app, other, other_todo, owner.id, None, None, None).await;
+    let restricted_task = task(
+        &app,
+        restricted,
+        restricted_todo,
+        owner.id,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let personal_task = task(&app, personal, personal_todo, viewer.id, None, None, None).await;
+
+    // オーナー: 個人でないプロジェクトの全部
+    let by_owner = get_unscheduled(&app, t, "").await;
+    assert_eq!(
+        got(&by_owner),
+        set(&[public_task, other_task, restricted_task])
+    );
+    assert_eq!(by_owner["total"], 3);
+    // プロジェクトのガント: 指名したプロジェクトの課題だけ。他のプロジェクトは混ざらぬ
+    let scoped = get_unscheduled(&app, t, &format!("project_id={}", tp.project_id)).await;
+    assert_eq!(got(&scoped), set(&[public_task]));
+    assert_eq!(scoped["total"], 1);
+
+    // テナントメンバー: 公開プロジェクトだけ。自分の個人プロジェクトも返らない
+    app.login_session_no_content(&viewer.email, &viewer.password)
+        .await;
+    let by_viewer = get_unscheduled(&app, t, "").await;
+    assert_eq!(got(&by_viewer), set(&[public_task, other_task]));
+    assert!(!got(&by_viewer).contains(&personal_task.to_string()));
+    // 見えないプロジェクトを指名しても返らない（件数も 0）
+    let named = get_unscheduled(&app, t, &format!("project_id={restricted}")).await;
+    assert!(ids(&named).is_empty());
+    assert_eq!(named["total"], 0);
+
+    // 客分: 明示メンバーのプロジェクトだけ
+    app.login_session_no_content(&guest.email, &guest.password)
+        .await;
+    assert_eq!(
+        got(&get_unscheduled(&app, t, "").await),
+        set(&[restricted_task])
+    );
+
+    // 別テナントのユーザーは 403
+    app.login_session_no_content(&outsider.email, &outsider.password)
+        .await;
+    assert_eq!(
+        app.get_with_session(&unscheduled_url(t, "")).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // PAT: read:task が要る。プロジェクト束縛付きは予定と同じく 403
+    let no_task = app
+        .insert_pat(viewer.id, t, vec![Scope::ReadProject], None)
+        .await;
+    assert_eq!(
+        app.get_with_bearer(&unscheduled_url(t, ""), &no_task)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let read_task = app
+        .insert_pat(viewer.id, t, vec![Scope::ReadTask], None)
+        .await;
+    let res = app
+        .get_with_bearer(&unscheduled_url(t, ""), &read_task)
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        got(&res.json::<Value>().await.unwrap()),
+        set(&[public_task, other_task])
+    );
+    let bound = app
+        .insert_pat(
+            viewer.id,
+            t,
+            vec![Scope::ReadTask],
+            Some(vec![tp.project_id]),
+        )
+        .await;
+    assert_eq!(
+        app.get_with_bearer(&unscheduled_url(t, ""), &bound)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn unscheduled_cursor_pages_without_gaps() {
+    let mut app = TestApp::new().await;
+    let (user, tp, todo, _) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let mut all = Vec::new();
+    for _ in 0..5 {
+        all.push(task(&app, tp.project_id, todo, user.id, None, None, None).await);
+    }
+    let mut seen = Vec::new();
+    let mut query = "limit=2".to_owned();
+    loop {
+        let page = get_unscheduled(&app, t, &query).await;
+        assert_eq!(page["total"], 5);
+        assert!(page["tasks"].as_array().unwrap().len() <= 2);
+        seen.extend(ids(&page));
+        match page["next_cursor"].as_str() {
+            Some(c) => query = format!("limit=2&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 5, "重複か欠けがある");
+    assert_eq!(seen.into_iter().collect::<HashSet<_>>(), set(&all));
+    // 範囲外の limit は 400
+    assert_eq!(
+        app.get_with_session(&unscheduled_url(t, "limit=0"))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn relations_are_canonical_and_only_include_endpoints_in_the_response() {
+    let mut app = TestApp::new().await;
+    let (owner, tp, open, _) = setup(&mut app).await;
+    let other_project = insert_extra_project(&app, tp.tenant_id).await;
+
+    let from = task(
+        &app,
+        tp.project_id,
+        open,
+        owner.id,
+        Some(d(14)),
+        Some(at(15)),
+        None,
+    )
+    .await;
+    let to = task(
+        &app,
+        tp.project_id,
+        open,
+        owner.id,
+        Some(d(16)),
+        Some(at(17)),
+        None,
+    )
+    .await;
+    let range_hidden = task(
+        &app,
+        tp.project_id,
+        open,
+        owner.id,
+        Some(d(1)),
+        Some(at(2)),
+        None,
+    )
+    .await;
+    let filter_hidden = task(
+        &app,
+        other_project,
+        open,
+        owner.id,
+        Some(d(14)),
+        Some(at(15)),
+        None,
+    )
+    .await;
+
+    relation(&app, from, to).await;
+    relation(&app, from, range_hidden).await;
+    relation(&app, from, filter_hidden).await;
+
+    let page1 = get(
+        &app,
+        tp.tenant_id,
+        &format!("{RANGE}&project_id={}&limit=1", tp.project_id),
+    )
+    .await;
+    let cursor = page1["next_cursor"].as_str().expect("next cursor");
+    let page2 = get(
+        &app,
+        tp.tenant_id,
+        &format!(
+            "{RANGE}&project_id={}&limit=1&cursor={cursor}",
+            tp.project_id
+        ),
+    )
+    .await;
+    assert_ne!(ids(&page1), ids(&page2));
+
+    let body = get_relations(
+        &app,
+        tp.tenant_id,
+        &format!("{RANGE}&project_id={}&limit=1", tp.project_id),
+    )
+    .await;
+    assert_eq!(
+        body["relations"],
+        serde_json::json!([{
+            "from_task_id": from,
+            "to_task_id": to,
+            "type": "blocks"
+        }])
+    );
+    assert_eq!(body["truncated"], false);
+
+    let empty = get_relations(
+        &app,
+        tp.tenant_id,
+        &format!("{RANGE}&project_id={other_project}"),
+    )
+    .await;
+    assert_eq!(empty["relations"], serde_json::json!([]));
+    assert_eq!(empty["truncated"], false);
+}
+
+fn unscheduled_count_url(tenant: Uuid, query: &str) -> String {
+    format!("/v1/tenants/{tenant}/schedule/unscheduled/count?{query}")
+}
+async fn get_unscheduled_count(app: &TestApp, tenant: Uuid, query: &str) -> u64 {
+    let res = app
+        .get_with_session(&unscheduled_count_url(tenant, query))
+        .await;
+    if res.status() != StatusCode::OK {
+        panic!(
+            "unscheduled count: {} {}",
+            res.status(),
+            res.text().await.unwrap()
+        );
+    }
+    let body: Value = res.json().await.unwrap();
+    body["total"].as_u64().unwrap()
+}
+
+/// 旧い数え方の写し: クライアントの `matchesMembers`（lib/calendar/filters.ts）を、
+/// 担当者のいない課題の印 `unassigned` を渡して呼んだ時と同じ規則
+fn matches_members(assignees: &[String], member_ids: &[&str]) -> bool {
+    if member_ids.is_empty() {
+        return true;
+    }
+    if assignees.is_empty() {
+        return member_ids.contains(&"unassigned");
+    }
+    assignees.iter().any(|a| member_ids.contains(&a.as_str()))
+}
+
+/// 選んだ者を期間なしの口の問いに写す（クライアントの `memberScope` と同じ）
+fn member_query(member_ids: &[&str]) -> String {
+    let mut q: Vec<String> = member_ids
+        .iter()
+        .filter(|m| **m != "unassigned")
+        .map(|m| format!("user_id={m}"))
+        .collect();
+    if member_ids.contains(&"unassigned") {
+        q.push("include_unassigned=true".to_owned());
+    }
+    q.join("&")
+}
+
+/// 期間なしの一覧を next_cursor を辿って全部（旧いクライアントの fetchAllUnscheduled と同じ）
+async fn all_unscheduled(app: &TestApp, tenant: Uuid, query: &str) -> Vec<Value> {
+    let mut tasks = Vec::new();
+    let mut q = format!("limit=2&{query}");
+    loop {
+        let page = get_unscheduled(app, tenant, &q).await;
+        tasks.extend(page["tasks"].as_array().unwrap().iter().cloned());
+        match page["next_cursor"].as_str() {
+            Some(c) => q = format!("limit=2&{query}&cursor={c}"),
+            None => break,
+        }
+    }
+    tasks
+}
+
+#[tokio::test]
+async fn unscheduled_count_matches_client_member_filter() {
+    let mut app = TestApp::new().await;
+    let (a, tp, todo, done) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let p = tp.project_id;
+    let b = app.insert_user_default().await;
+    let c = app.insert_user_default().await;
+    // 担当なし 2・A だけ・B だけ・A と B・B と C。完了と日付ありは数えない（対照）
+    let mut assigned = Vec::new();
+    for who in [
+        vec![],
+        vec![],
+        vec![a.id],
+        vec![b.id],
+        vec![a.id, b.id],
+        vec![b.id, c.id],
+    ] {
+        let id = task(&app, p, todo, a.id, None, None, None).await;
+        for (i, user) in who.iter().enumerate() {
+            assign(&app, id, *user, if i == 0 { "primary" } else { "assignee" }).await;
+        }
+        assigned.push(id);
+    }
+    let done_task = task(&app, p, done, a.id, None, None, None).await;
+    assign(&app, done_task, a.id, "primary").await;
+    let dated = task(&app, p, todo, a.id, Some(d(15)), None, None).await;
+    assign(&app, dated, a.id, "primary").await;
+
+    let (sa, sb, sc) = (a.id.to_string(), b.id.to_string(), c.id.to_string());
+    let selections: Vec<Vec<&str>> = vec![
+        vec![],
+        vec![&sa],
+        vec![&sb],
+        vec![&sc],
+        vec!["unassigned"],
+        vec![&sa, "unassigned"],
+        vec![&sb, &sc],
+        vec![&sc, "unassigned"],
+    ];
+    for include_done in ["", "include_done=true"] {
+        // 旧い数え方: 担当者で絞らずに全部を引き、クライアントの規則で絞る
+        let everything = all_unscheduled(&app, t, include_done).await;
+        for members in &selections {
+            let old: HashSet<String> = everything
+                .iter()
+                .filter(|task| {
+                    let assignees: Vec<String> = task["assignees"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x["user_id"].as_str().unwrap().to_owned())
+                        .collect();
+                    matches_members(&assignees, members)
+                })
+                .map(|task| task["id"].as_str().unwrap().to_owned())
+                .collect();
+            let query = [member_query(members), include_done.to_owned()]
+                .into_iter()
+                .filter(|q| !q.is_empty())
+                .collect::<Vec<_>>()
+                .join("&");
+            let count = get_unscheduled_count(&app, t, &query).await;
+            assert_eq!(count, old.len() as u64, "{members:?} {include_done}");
+            // 一覧も同じ絞りで、全ページの中身と total が旧い数え方と同じ
+            let listed: HashSet<String> = all_unscheduled(&app, t, &query)
+                .await
+                .iter()
+                .map(|task| task["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(listed, old, "{members:?} {include_done}");
+            let first = get_unscheduled(&app, t, &query).await;
+            assert_eq!(first["total"], old.len() as u64, "{members:?}");
+        }
+    }
+    // 対照: 混在の fixture で各選び方の数が違うこと（絞りが効いていなければ揃ってしまう）
+    assert_eq!(get_unscheduled_count(&app, t, "").await, 6);
+    assert_eq!(
+        get_unscheduled_count(&app, t, "include_unassigned=true").await,
+        2
+    );
+    assert_eq!(
+        get_unscheduled_count(&app, t, &format!("user_id={}", c.id)).await,
+        1
+    );
+    assert_eq!(assigned.len(), 6);
+}
+
+#[tokio::test]
+async fn unscheduled_count_follows_project_visibility() {
+    let mut app = TestApp::new().await;
+    let (owner, tp, todo, _) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let viewer = app.insert_user_default().await;
+    execute_sql(
+        &app.state.db,
+        "INSERT INTO tenant_members (id,tenant_id,user_id,role) VALUES ($1,$2,$3,'Member')",
+        vec![Uuid::new_v4().into(), t.into(), viewer.id.into()],
+    )
+    .await;
+    let restricted = insert_extra_project(&app, t).await;
+    let restricted_todo = status(&app, restricted, false).await;
+    execute_sql(
+        &app.state.db,
+        "UPDATE projects SET inherit_tenant_members = false WHERE id = $1",
+        vec![restricted.into()],
+    )
+    .await;
+    task(&app, tp.project_id, todo, owner.id, None, None, None).await;
+    task(
+        &app,
+        restricted,
+        restricted_todo,
+        owner.id,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    // オーナーは両方、テナントのメンバーは見えるプロジェクトの分だけ。一覧の total と同じ数
+    assert_eq!(get_unscheduled_count(&app, t, "").await, 2);
+    assert_eq!(get_unscheduled(&app, t, "").await["total"], 2);
+    assert_eq!(
+        get_unscheduled_count(&app, t, &format!("project_id={restricted}")).await,
+        1
+    );
+    app.login_session_no_content(&viewer.email, &viewer.password)
+        .await;
+    assert_eq!(get_unscheduled_count(&app, t, "").await, 1);
+    assert_eq!(get_unscheduled(&app, t, "").await["total"], 1);
+    // 見えないプロジェクトを指名しても 0
+    assert_eq!(
+        get_unscheduled_count(&app, t, &format!("project_id={restricted}")).await,
+        0
+    );
+
+    // PAT: read:task が要る（一覧と同じ）。プロジェクト束縛付きは 403
+    let no_task = app
+        .insert_pat(viewer.id, t, vec![Scope::ReadProject], None)
+        .await;
+    assert_eq!(
+        app.get_with_bearer(&unscheduled_count_url(t, ""), &no_task)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let read_task = app
+        .insert_pat(viewer.id, t, vec![Scope::ReadTask], None)
+        .await;
+    let res = app
+        .get_with_bearer(&unscheduled_count_url(t, ""), &read_task)
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.json::<Value>().await.unwrap()["total"], 1);
+    let bound = app
+        .insert_pat(
+            viewer.id,
+            t,
+            vec![Scope::ReadTask],
+            Some(vec![tp.project_id]),
+        )
+        .await;
+    assert_eq!(
+        app.get_with_bearer(&unscheduled_count_url(t, ""), &bound)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn unscheduled_count_of_1001_is_one_count_and_the_last_page_has_the_last_task() {
+    let mut app = TestApp::new().await;
+    let (user, tp, todo, _) = setup(&mut app).await;
+    let t = tp.tenant_id;
+    let mut all = Vec::new();
+    for _ in 0..1001 {
+        all.push(task(&app, tp.project_id, todo, user.id, None, None, None).await);
+    }
+    let last = *all.iter().max().unwrap();
+
+    // 件数の口: 件数を数える文は一つで、タスクの行・担当者・利用者は引かない
+    app.clear_sql_log();
+    let started = std::time::Instant::now();
+    let res = app.get_with_session(&unscheduled_count_url(t, "")).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let count_body = res.bytes().await.unwrap();
+    let count_ms = started.elapsed().as_millis();
+    let sql = app.sql_since_clear();
+    let count = |needle: &str| sql.iter().filter(|s| s.contains(needle)).count();
+    assert_eq!(count("num_items"), 1, "{sql:#?}");
+    assert_eq!(count(r#"FROM "task_assignees""#), 0, "{sql:#?}");
+    // 本人の確かめで users を一度引くのは別（担当者の一覧は id の IN で引く）
+    assert_eq!(
+        count(r#"FROM "users" WHERE "users"."id" IN"#),
+        0,
+        "{sql:#?}"
+    );
+    let total = serde_json::from_slice::<Value>(&count_body).unwrap()["total"].clone();
+    assert_eq!(total, 1001);
+
+    // 一覧: 200 件ずつ 6 ページ。最後のページは 1 件で、最大の id のタスク
+    let mut pages = Vec::new();
+    let mut query = "limit=200".to_owned();
+    let mut list_bytes = 0usize;
+    let mut seen = Vec::new();
+    let mut page_ms = Vec::new();
+    loop {
+        app.clear_sql_log();
+        let started = std::time::Instant::now();
+        let res = app.get_with_session(&unscheduled_url(t, &query)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.bytes().await.unwrap();
+        page_ms.push(started.elapsed().as_millis());
+        list_bytes += bytes.len();
+        // 一覧はページごとに件数も数え直す（既存の答えのまま）
+        assert_eq!(
+            app.sql_since_clear()
+                .iter()
+                .filter(|s| s.contains("num_items"))
+                .count(),
+            1
+        );
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(page["total"], 1001);
+        pages.push(page["tasks"].as_array().unwrap().len());
+        seen.extend(ids(&page));
+        match page["next_cursor"].as_str() {
+            Some(c) => query = format!("limit=200&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(pages, vec![200, 200, 200, 200, 200, 1]);
+    assert_eq!(seen.last().unwrap(), &last.to_string());
+    assert_eq!(seen.len(), 1001);
+    eprintln!(
+        "MEASURE unscheduled 1001: count_bytes={} count_ms={} list_pages={} list_bytes={} page_ms={:?}",
+        count_body.len(),
+        count_ms,
+        pages.len(),
+        list_bytes,
+        page_ms
+    );
 }

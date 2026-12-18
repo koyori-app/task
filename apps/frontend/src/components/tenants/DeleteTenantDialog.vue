@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { useQueryClient } from '@tanstack/vue-query';
+import { navigate } from 'vike/client/router';
+import { usePageContext } from 'vike-vue/usePageContext';
 import { computed, ref, watch } from 'vue';
 
 import { Button, Dialog, Field, Input } from '@koyori-app/ui-vue';
+import ReauthDialog from '@/components/settings/ReauthDialog.vue';
+import { ReauthStatusError } from '@/composables/useReauthGate';
+import { REAUTH_STATUS_FAILURE, useTenantReauth } from '@/composables/useTenantReauth';
 import { apiClient } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
+import { useTenantStore } from '@/stores/tenant';
 
 type TenantResponse = Pick<components['schemas']['TenantResponse'], 'id' | 'name' | 'display_id'>;
 
@@ -18,14 +24,24 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:open': [open: boolean];
-  deleted: [tenant: TenantResponse];
 }>();
 
+const pageContext = usePageContext();
 const queryClient = useQueryClient();
+const tenantStore = useTenantStore();
+const isDeleting = ref(false);
 const deleteError = ref<string | null>(null);
 const confirmText = ref('');
 
 const deleteMutation = apiClient.useMutation('delete', TENANT_PATH);
+
+const settingsPath = `/${props.tenant.display_id}/settings`;
+const { withReauth } = useTenantReauth(
+  { kind: 'delete-tenant', tenantId: props.tenant.id },
+  settingsPath,
+  // 打ち込みの確認からやり直してもらう
+  () => emit('update:open', true),
+);
 
 /** 打ち間違いで消えないよう、URL と同じ文字列を打たせる。 */
 const canDelete = computed(() => confirmText.value === props.tenant.display_id);
@@ -42,21 +58,55 @@ watch(
 
 function onClose() {
   // 削除の最中は閉じない（結果を見逃さないため）
-  if (deleteMutation.isPending.value) return;
+  if (isDeleting.value) return;
   emit('update:open', false);
 }
 
 async function confirmDelete() {
-  if (!canDelete.value) return;
+  if (!canDelete.value || isDeleting.value) return;
+  const { id, display_id: displayId } = props.tenant;
   deleteError.value = null;
+  isDeleting.value = true;
   try {
-    await deleteMutation.mutateAsync({ params: { path: { id: props.tenant.id } } });
-    await queryClient.invalidateQueries({ queryKey: ['get', LIST_TENANTS_PATH] });
-    emit('update:open', false);
-    emit('deleted', props.tenant);
-  } catch {
-    deleteError.value = 'テナントを削除できませんでした';
+    const deleted = await withReauth(() =>
+      deleteMutation.mutateAsync({ params: { path: { id } } }),
+    );
+    if (!deleted) {
+      isDeleting.value = false;
+      return;
+    }
+  } catch (e) {
+    deleteError.value =
+      e instanceof ReauthStatusError ? REAUTH_STATUS_FAILURE : 'テナントを削除できませんでした';
+    isDeleting.value = false;
+    return;
   }
+
+  tenantStore.removeTenant(id);
+  // 一覧のキャッシュを先に変えると、このダイアログごと画面が「見つかりません」に替わる
+  if (pageContext.routeParams.tenant === displayId) await leaveDeletedTenant();
+  await dropFromCachedList(id);
+  emit('update:open', false);
+  isDeleting.value = false;
+}
+
+async function leaveDeletedTenant() {
+  const next = tenantStore.tenants[0];
+  const destination = next ? `/${next.display_id}/my-tasks` : '/settings/profile';
+  try {
+    await navigate(destination, { overwriteLastHistoryEntry: true });
+  } catch {
+    window.location.replace(destination);
+  }
+}
+
+async function dropFromCachedList(id: string) {
+  const queryKey = ['get', LIST_TENANTS_PATH];
+  await queryClient.cancelQueries({ queryKey });
+  queryClient.setQueriesData<{ id: string }[]>({ queryKey }, (list) =>
+    list?.filter((tenant) => tenant.id !== id),
+  );
+  void queryClient.invalidateQueries({ queryKey });
 }
 </script>
 
@@ -85,19 +135,15 @@ async function confirmDelete() {
       </div>
 
       <template #actions>
-        <Button
-          variant="tertiary"
-          :disabled="deleteMutation.isPending.value"
-          label="キャンセル"
-          @click="onClose"
-        />
+        <Button variant="tertiary" :disabled="isDeleting" label="キャンセル" @click="onClose" />
         <Button
           variant="danger"
-          :disabled="!canDelete || deleteMutation.isPending.value"
+          :disabled="!canDelete || isDeleting"
           label="テナントを削除"
           @click="confirmDelete"
         />
       </template>
     </Dialog>
   </div>
+  <ReauthDialog :return-path="settingsPath" />
 </template>

@@ -7,10 +7,17 @@
 # ここは CLI と共有 crate、依存定義の変更で、Postgres も Valkey も起こさず
 # CLI の試験を回す入口。
 #
+# Forgejo では task-cli の試験の担当はここだけ。backend.yml の cargo test は
+# --exclude task-cli で CLI を外す（発火の条件が重なり、二度走るのを避ける）。
+# そのため CLI が依存するもの（entity・common・payload・workspace-hack、
+# cargo の設定、依存定義、toolchain）の変更は全てここで拾う。
+#
 # GitHub 側との違い:
 #   - runs-on: docker（backend.yml と同じ）
 #   - cargo nextest ではなく cargo test -p task-cli。backend.yml と同じ理由で
 #     追加のツール取得を増やさない
+#   - 発火の条件に workspace-hack と cargo の設定を足している。GitHub 側は
+#     backend-test の doc の試験でも CLI を撃つが、Forgejo はここだけが撃つため
 
 name: CLI
 
@@ -22,6 +29,8 @@ on:
       - 'apps/backend/crates/common/**'
       - 'apps/backend/crates/entity/**'
       - 'apps/backend/crates/payload/**'
+      - 'apps/backend/crates/workspace-hack/**'
+      - 'apps/backend/.cargo/**'
       - 'apps/backend/Cargo.toml'
       - 'apps/backend/Cargo.lock'
       - 'rust-toolchain.toml'
@@ -32,6 +41,8 @@ on:
       - 'apps/backend/crates/common/**'
       - 'apps/backend/crates/entity/**'
       - 'apps/backend/crates/payload/**'
+      - 'apps/backend/crates/workspace-hack/**'
+      - 'apps/backend/.cargo/**'
       - 'apps/backend/Cargo.toml'
       - 'apps/backend/Cargo.lock'
       - 'rust-toolchain.toml'

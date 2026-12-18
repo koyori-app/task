@@ -29,20 +29,36 @@ const sampleTenant = {
   require_2fa: false,
 };
 
-const member = (id: string, username: string, role: string, userId: string) => ({
+/** 画像の読み込みを待たずに済むよう、data URI の SVG を使う（外へは出ない）。 */
+const AVATAR_IMAGE_URL = `data:image/svg+xml;utf8,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#2563eb"/><circle cx="4" cy="4" r="2" fill="#fff"/></svg>',
+)}`;
+
+const member = (
+  id: string,
+  username: string,
+  role: string,
+  userId: string,
+  avatarUrl: string | null = null,
+) => ({
   id,
   tenant_id: TENANT_UUID,
   user_id: userId,
   role,
-  user: { id: userId, username, avatar_url: null },
+  user: { id: userId, username, avatar_url: avatarUrl },
 });
 
+/** オーナーも `Owner` の所属行を持つ（API は一覧の先頭に返す）。 */
+const ownerMember = member('aaaaaaaa-0000-4000-8000-000000000001', 'shadcn', 'Owner', OWNER_ID);
+
 const sampleMembers = [
+  ownerMember,
   member(
     'aaaaaaaa-0000-4000-8000-000000000002',
     'rei.tanaka',
     'Admin',
     '00000000-0000-0000-0000-000000000003',
+    AVATAR_IMAGE_URL,
   ),
   member(
     'aaaaaaaa-0000-4000-8000-000000000003',
@@ -83,7 +99,18 @@ const sampleInvitations = [
   },
 ];
 
+/** 本人確認の印の有無。パスワードで確かめると印が立つ。 */
+const reauthStatus = (fresh: boolean) => ({
+  fresh,
+  expires_at: null,
+  remaining_secs: fresh ? 300 : null,
+  window_secs: 300,
+  methods: { password: true, passkey: false, oauth: [] },
+});
+
 type MockOptions = {
+  /** 直近の本人確認が無い */
+  staleAuth?: boolean;
   members?: typeof sampleMembers;
   me?: { id: string; username: string };
   rejectMembers?: boolean;
@@ -105,6 +132,9 @@ function mockFetch(overrides: MockOptions = {}) {
 
       if (/\/v1\/tenants\/?$/.test(pathname) && method === 'GET') {
         return jsonResponse([sampleTenant]);
+      }
+      if (pathname.endsWith('/v1/auth/reauth')) {
+        return jsonResponse(reauthStatus(!overrides.staleAuth));
       }
       if (pathname.includes('/v1/auth/me')) {
         const currentUser = overrides.me ?? { id: OWNER_ID, username: 'shadcn' };
@@ -196,7 +226,7 @@ const meta = {
     docs: {
       description: {
         component:
-          'テナント設定のメンバーページ。owner は API の synthetic row と、旧レスポンス向けの本人情報 fallback で表示する。一覧・ロール変更・除外は tenant_members API、招待の送信・保留中の一覧・再送・取り消しは tenant_invitations API に繋いでいる。',
+          'テナント設定のメンバーページ。owner は API が返す Owner の行で表示する。一覧・ロール変更・除外は tenant_members API、招待の送信・保留中の一覧・再送・取り消しは tenant_invitations API に繋いでいる。',
       },
     },
   },
@@ -247,6 +277,26 @@ export const ChangeRole: Story = {
   },
 };
 
+export const GrantAdminAsksForReauth: Story = {
+  name: 'Admin にする前に本人確認を求める',
+  beforeEach: mockFetch({ staleAuth: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+
+    await user.click(await canvas.findByRole('button', { name: /^daisuke\.satoのロール/ }));
+    await user.click(await page.findByRole('option', { name: /^Admin/ }));
+
+    const dialog = within(await page.findByRole('dialog', { name: '本人確認' }));
+    await waitFor(() => expect(dialog.getByText(/Admin の権限を渡す前に/)).toBeVisible());
+    const put = (fetchSpy!.mock.calls as [Request | string][]).find(
+      ([req]) => typeof req !== 'string' && req.method === 'PUT',
+    );
+    await expect(put).toBeUndefined();
+  },
+};
+
 export const RemoveMember: Story = {
   name: 'メンバーを外す（DELETE）',
   beforeEach: mockFetch(),
@@ -255,10 +305,11 @@ export const RemoveMember: Story = {
     const user = userEvent.setup();
 
     await user.click(await canvas.findByLabelText('asuka.kobayashiを外す'));
-    // 確認ダイアログを経てから送る
-    await expect(
-      canvas.findByRole('dialog', { name: 'メンバーを外しますか？' }),
-    ).resolves.toBeVisible();
+    // 確認ダイアログを経てから送る。dialog は DOM に出た後に開く（open が付き、現れる）ので、
+    // 出ただけでなく開ききって見えるのを待つ
+    await waitFor(() =>
+      expect(canvas.getByRole('dialog', { name: 'メンバーを外しますか？' })).toBeVisible(),
+    );
     await user.click(canvas.getByRole('button', { name: '外す' }));
 
     await waitFor(() => expect(canvas.queryByText('asuka.kobayashi')).not.toBeInTheDocument());
@@ -304,7 +355,7 @@ export const RemoveError: Story = {
 
 export const OwnerOnly: Story = {
   name: 'オーナーだけ',
-  beforeEach: mockFetch({ members: [] }),
+  beforeEach: mockFetch({ members: [ownerMember] }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.findByText('オーナー')).resolves.toBeInTheDocument();
@@ -325,11 +376,53 @@ export const MemberReadOnly: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(
-      canvas.findByRole('button', { name: /^rei\.tanakaのロール/ }),
+      canvas.findByRole('button', { name: /^asuka\.kobayashiのロール/ }),
     ).resolves.toBeDisabled();
-    await expect(canvas.findByLabelText('rei.tanakaを外す')).resolves.toBeDisabled();
+    await expect(canvas.findByLabelText('asuka.kobayashiを外す')).resolves.toBeDisabled();
     // 招待は管理者だけの操作なので、欄ごと出さない
     await expect(canvas.queryByRole('button', { name: '招待' })).not.toBeInTheDocument();
+  },
+};
+
+/** `Admin` を付ける・外すのはオーナーだけなので、Admin には他の Admin の行の操作を出さない。 */
+export const AdminView: Story = {
+  name: 'Admin から見た一覧（他の Admin は操作なし）',
+  parameters: {
+    currentUser: {
+      id: '00000000-0000-0000-0000-000000000003',
+      username: 'rei.tanaka',
+      avatar_url: null,
+    },
+  },
+  beforeEach: mockFetch({
+    me: { id: '00000000-0000-0000-0000-000000000003', username: 'rei.tanaka' },
+    members: [
+      ...sampleMembers,
+      member(
+        'aaaaaaaa-0000-4000-8000-000000000005',
+        'kenji.mori',
+        'Admin',
+        '00000000-0000-0000-0000-000000000006',
+      ),
+    ],
+  }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findByText('kenji.mori')).resolves.toBeInTheDocument();
+    await expect(
+      canvas.queryByRole('button', { name: /^kenji\.moriのロール/ }),
+    ).not.toBeInTheDocument();
+    await expect(canvas.queryByLabelText('kenji.moriを外す')).not.toBeInTheDocument();
+    await expect(canvas.getByLabelText('kenji.moriの所属を編集')).toBeInTheDocument();
+
+    // 対照: 自分のロールと、Member の行は操作できる
+    await expect(
+      canvas.getByRole('button', { name: 'rei.tanakaのロール: Admin' }),
+    ).toBeInTheDocument();
+    await expect(
+      canvas.getByRole('button', { name: /^daisuke\.satoのロール/ }),
+    ).toBeInTheDocument();
+    await expect(canvas.getByLabelText('daisuke.satoを外す')).toBeEnabled();
   },
 };
 

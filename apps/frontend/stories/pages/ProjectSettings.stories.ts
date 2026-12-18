@@ -13,7 +13,11 @@ const mockContext = {
 
 const TENANT_UUID = '11111111-1111-1111-1111-111111111111';
 
-const sampleTenants = (displayId: string) => [
+/** 見ている人のテナントでの関わり方。既定はオーナー（一般の保存と削除を出す） */
+type Viewer = { membership: 'Owner' | 'Member'; member_role: 'Admin' | 'Member' | null };
+const OWNER: Viewer = { membership: 'Owner', member_role: null };
+
+const sampleTenants = (displayId: string, viewer: Viewer = OWNER) => [
   {
     id: TENANT_UUID,
     display_id: displayId,
@@ -22,6 +26,7 @@ const sampleTenants = (displayId: string) => [
     icon_url: '',
     owner_id: '00000000-0000-0000-0000-000000000002',
     require_2fa: false,
+    ...viewer,
   },
 ];
 
@@ -47,6 +52,7 @@ const sampleStatuses = [
     is_default: true,
     is_done_state: false,
     is_default_done: false,
+    category: 'todo',
     created_at: '2026-07-18T00:00:00Z',
   },
   {
@@ -58,6 +64,7 @@ const sampleStatuses = [
     is_default: false,
     is_done_state: false,
     is_default_done: false,
+    category: 'review',
     created_at: '2026-07-18T00:00:00Z',
   },
   {
@@ -69,6 +76,7 @@ const sampleStatuses = [
     is_default: false,
     is_done_state: true,
     is_default_done: true,
+    category: 'done',
     created_at: '2026-07-18T00:00:00Z',
   },
 ];
@@ -89,6 +97,7 @@ const jsonResponse = (data: unknown, status = 200) =>
   });
 
 type MockOptions = {
+  viewer?: Viewer;
   rejectWrite?: number;
   rejectStatuses?: boolean;
   hangStatuses?: boolean;
@@ -97,17 +106,22 @@ type MockOptions = {
 };
 
 let fetchSpy: ReturnType<typeof fn> | null = null;
+/** プロジェクトの PUT の body。mock 側が Request を読み切るので、送った中身はここに控える。 */
+let putBodies: unknown[] = [];
 
 function mockFetch(overrides: MockOptions = {}) {
   return () => {
     const original = globalThis.fetch;
+    putBodies = [];
     let currentStatuses = structuredClone(overrides.statuses ?? sampleStatuses);
-    fetchSpy = fn().mockImplementation(async (req: Request | string) => {
-      const url = typeof req === 'string' ? req : req.url;
-      const method = typeof req === 'string' ? 'GET' : req.method;
+    fetchSpy = fn().mockImplementation(async (req: Request | string | URL, init?: RequestInit) => {
+      const url = req instanceof Request ? req.url : String(req);
+      const method = req instanceof Request ? req.method : 'GET';
       const pathname = new URL(url, 'http://localhost').pathname;
+      // API 以外（IconPicker が読む絵文字データなど）は本物の fetch に通す
+      if (!pathname.includes('/v1/')) return original(req, init);
       if (isListTenantsUrl(url)) {
-        return jsonResponse(sampleTenants(mockContext.routeParams.tenant));
+        return jsonResponse(sampleTenants(mockContext.routeParams.tenant, overrides.viewer));
       }
       if (pathname.endsWith('/statuses')) {
         if (overrides.hangStatuses) return new Promise<Response>(() => {});
@@ -144,7 +158,8 @@ function mockFetch(overrides: MockOptions = {}) {
           currentStatuses = currentStatuses.map((status) => ({ ...status, is_default: false }));
         }
         const index = currentStatuses.findIndex((status) => status.id === id);
-        currentStatuses[index] = { ...currentStatuses[index]!, ...body };
+        const merged = { ...currentStatuses[index]!, ...body };
+        currentStatuses[index] = { ...merged, is_done_state: merged.category === 'done' };
         return jsonResponse(currentStatuses[index]);
       }
       if (method === 'PUT' || method === 'DELETE') {
@@ -153,6 +168,7 @@ function mockFetch(overrides: MockOptions = {}) {
         }
         if (method === 'DELETE') return new Response(null, { status: 204 });
         const body = await (req as Request).json();
+        putBodies.push(body);
         return jsonResponse({ ...sampleProject, ...body });
       }
       // プロジェクト一覧（useResolvedProjectId 用）
@@ -223,6 +239,46 @@ export const Default: Story = {
   },
 };
 
+/** テナントの Member。一般は読み取りだけで、保存と削除を出さない。他の節には入れる */
+export const MemberReadOnly: Story = {
+  name: 'テナントの Member（一般は読み取りだけ・削除なし）',
+  beforeEach: mockFetch({ viewer: { membership: 'Member', member_role: 'Member' } }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    await expect(canvas.findByRole('heading', { name: '一般' })).resolves.toBeInTheDocument();
+    await expect(
+      canvas.findByText(
+        '名前・説明・アイコンを変更できるのは、テナントのオーナーと Admin だけです。',
+      ),
+    ).resolves.toBeInTheDocument();
+    await expect(canvas.queryByRole('button', { name: '変更を保存' })).toBeNull();
+    await expect(canvas.queryByLabelText('名前')).toBeNull();
+    const nav = await canvas.findByRole('navigation', { name: '設定セクション' });
+    await expect(within(nav).queryByRole('button', { name: '削除' })).toBeNull();
+    // ワークフローなど、API が入れる人に許している節へは入れる
+    await user.click(within(nav).getByRole('button', { name: 'ワークフロー' }));
+    await expect(canvas.findByLabelText('レビュー中の名前')).resolves.toHaveValue('レビュー中');
+  },
+};
+
+/** 保存が 403 になったとき、権限不足と分かる文言を出す */
+export const SaveForbidden: Story = {
+  name: '保存が 403（権限不足の文言）',
+  beforeEach: mockFetch({ rejectWrite: 403 }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    await canvas.findByLabelText('名前');
+    await user.click(canvas.getByRole('button', { name: '変更を保存' }));
+    await expect(
+      canvas.findByText(
+        'プロジェクトの設定を変更できるのは、テナントのオーナーと Admin だけです。',
+      ),
+    ).resolves.toBeInTheDocument();
+  },
+};
+
 export const SaveFlow: Story = {
   name: '編集→保存（PUT）',
   beforeEach: mockFetch(),
@@ -240,6 +296,55 @@ export const SaveFlow: Story = {
       .find((req) => req.method === 'PUT');
     await expect(put).toBeTruthy();
     await expect(put!.url).toContain(`/projects/${sampleProject.id}`);
+  },
+};
+
+export const IconSearchAndSave: Story = {
+  name: '絵文字を検索して選ぶ → PUT に icon_emoji が載る',
+  beforeEach: mockFetch(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+
+    await user.click(await canvas.findByRole('button', { name: /^アイコンを選択/ }));
+    const panel = within(await canvas.findByRole('dialog', { name: 'アイコンを選択' }));
+    const search = panel.getByRole('searchbox', { name: '絵文字を検索' });
+    await user.type(search, 'ろけっと');
+    // 名前はデータの読み込み後に付く。おすすめと検索結果の両方に出ることがある
+    await waitFor(() =>
+      expect(panel.getAllByRole('button', { name: 'ロケット' }).length).toBeGreaterThan(0),
+    );
+    await user.type(search, '{Enter}');
+    await expect(
+      canvas.findByRole('button', { name: 'アイコンを選択: ロケット' }),
+    ).resolves.toBeInTheDocument();
+
+    await user.click(canvas.getByRole('button', { name: '変更を保存' }));
+    await waitFor(() => expect(putBodies.at(-1)).toMatchObject({ icon_emoji: '🚀' }));
+  },
+};
+
+/** 検索欄はフォームの中にある。Enter でフォームが送信されると、書きかけの内容が保存される */
+export const IconSearchEnterDoesNotSubmit: Story = {
+  name: 'アイコンの検索欄で Enter → フォームを送信しない',
+  beforeEach: mockFetch(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+
+    await user.click(await canvas.findByRole('button', { name: /^アイコンを選択/ }));
+    const panel = within(await canvas.findByRole('dialog', { name: 'アイコンを選択' }));
+    const search = panel.getByRole('searchbox', { name: '絵文字を検索' });
+    const onSubmit = fn();
+    search.closest('form')!.addEventListener('submit', onSubmit);
+
+    // 検索語が空の Enter
+    await user.click(search);
+    await user.keyboard('{Enter}');
+    // 当たらない語の Enter
+    await user.type(search, 'zzzzzz{Enter}');
+
+    await expect(onSubmit).not.toHaveBeenCalled();
   },
 };
 
@@ -282,9 +387,8 @@ export const WorkflowListAndUuidResolution: Story = {
     await expect(canvas.getAllByRole('checkbox', { name: 'Default', checked: true })).toHaveLength(
       1,
     );
-    await expect(
-      canvas.getAllByRole('checkbox', { name: 'Done state', checked: true }),
-    ).toHaveLength(1);
+    await expect(canvas.getByRole('combobox', { name: 'レビュー中の区分' })).toHaveValue('review');
+    await expect(canvas.getByRole('combobox', { name: 'Doneの区分' })).toHaveValue('done');
 
     const statusesRequest = (fetchSpy!.mock.calls as [Request | string][])
       .map(([request]) => (typeof request === 'string' ? request : request.url))
@@ -329,7 +433,7 @@ export const WorkflowAddEditAndReorder: Story = {
 };
 
 export const WorkflowUniqueFlagsAndDelete: Story = {
-  name: 'Default・Done 一意切替・削除確認',
+  name: 'Default 切替・区分変更・削除確認',
   beforeEach: mockFetch(),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -343,10 +447,12 @@ export const WorkflowUniqueFlagsAndDelete: Story = {
     await waitFor(() =>
       expect(within(getReviewRow()).getByRole('checkbox', { name: 'Default' })).toBeChecked(),
     );
-    await user.click(within(getReviewRow()).getByRole('checkbox', { name: 'Done state' }));
-    await waitFor(() =>
-      expect(within(getReviewRow()).getByRole('checkbox', { name: 'Done state' })).toBeChecked(),
-    );
+    const getReviewCategory = () =>
+      within(getReviewRow()).getByRole('combobox', { name: 'レビュー中の区分' });
+    // 直前の更新が終わるまで select は無効。無効な間の操作は届かない
+    await waitFor(() => expect(getReviewCategory()).toBeEnabled());
+    await user.selectOptions(getReviewCategory(), '作業中');
+    await waitFor(() => expect(getReviewCategory()).toHaveValue('in_progress'));
 
     await user.click(canvas.getByRole('button', { name: 'Todoを削除' }));
     await expect(

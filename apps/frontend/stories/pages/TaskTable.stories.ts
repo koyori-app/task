@@ -1,8 +1,14 @@
+import { tokenizeTaskQuery } from '@/lib/task-query/tokenize';
+import { sortOf } from '@/lib/task-query/edit';
+import { activeTaskListSort, type TaskListSortingState } from '@/components/tasks/task-list-sort';
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
 import { expect, fn, screen, userEvent, waitFor, within } from 'storybook/test';
 import { provide, reactive, nextTick } from 'vue';
+import { createPinia, setActivePinia } from 'pinia';
 import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
+import { KFM_STORY_INPUTS } from '@/lib/kfm-story-fixtures/inputs';
 import TaskTablePage from '@/pages/@tenant/projects/@projectKey/tasks/+Page.vue';
+import { usePreferencesStore } from '@/stores/preferences';
 
 const PAGE_CONTEXT_KEY = 'vike-vue:usePageContext';
 
@@ -71,6 +77,7 @@ const sampleStatuses = [
     is_default: true,
     is_done_state: false,
     is_default_done: false,
+    category: 'todo',
     project_id: 'proj-eng',
     created_at: '2026-01-01T00:00:00Z',
   },
@@ -82,6 +89,7 @@ const sampleStatuses = [
     is_default: false,
     is_done_state: false,
     is_default_done: false,
+    category: 'todo',
     project_id: 'proj-eng',
     created_at: '2026-01-01T00:00:00Z',
   },
@@ -93,6 +101,7 @@ const sampleStatuses = [
     is_default: false,
     is_done_state: false,
     is_default_done: false,
+    category: 'todo',
     project_id: 'proj-eng',
     created_at: '2026-01-01T00:00:00Z',
   },
@@ -104,6 +113,7 @@ const sampleStatuses = [
     is_default: false,
     is_done_state: true,
     is_default_done: true,
+    category: 'done',
     project_id: 'proj-eng',
     created_at: '2026-01-01T00:00:00Z',
   },
@@ -295,19 +305,6 @@ const sampleLabels = [
   },
 ];
 
-const sampleSearchTasks = {
-  tasks: [
-    {
-      id: 'task-search-1',
-      seq_id: 42,
-      title: 'OAuth 検索結果',
-      highlight: '<em>OAuth</em> 認証 &amp; フローを更新する',
-      score: 0.98,
-    },
-  ],
-  total: 75,
-};
-
 /**
  * fetch モックで全 API エンドポイントを差し替える
  */
@@ -410,8 +407,8 @@ function createMockFetch(
     projects?: typeof sampleProjects;
     statuses?: typeof sampleStatuses;
     tasks?: { tasks: unknown[]; total: number };
-    searchTasks?: typeof sampleSearchTasks;
     rejectSearch?: boolean;
+    invalidQuery?: boolean;
     rejectAll?: boolean;
     rejectTenantsList?: boolean;
     rejectLabels?: boolean;
@@ -514,8 +511,98 @@ function createMockFetch(
       const body = (await req.clone().json()) as { status_id?: string };
       if (body.status_id) savedStatusIds.set(updateMatch[1]!, body.status_id);
     }
+    if (url.includes('/tasks/facets'))
+      return jsonResponse({
+        statuses: sampleStatuses.map((s) => ({ id: s.id, count: 2 })),
+        labels: sampleLabels.map((l) => ({ id: l.id, count: 12 })),
+        assignees: [],
+        authors: [],
+        priorities: [],
+        unassigned: 2,
+        unlabeled: 1,
+      });
     // List 表示はステータスごとに問い合わせる。件数（total）もその絞り込みで返す
     const query = new URL(url, 'http://localhost').searchParams;
+    const expression = query.get('q') ?? '';
+    if (expression && overrides.rejectSearch) return jsonResponse({ message: 'server error' }, 500);
+    if (expression && overrides.invalidQuery)
+      return jsonResponse(
+        {
+          message: 'invalid-task-query',
+          errors: [
+            { code: 'unknown-value', key: 'status', value: '無い名前', term: 'status:無い名前' },
+          ],
+        },
+        400,
+      );
+    const tokens = tokenizeTaskQuery(expression);
+    const words = tokens
+      .filter((t) => t.kind !== 'qualifier' && !t.negated)
+      .map((t) => (t.kind !== 'qualifier' ? t.text : ''));
+    function filterQuery<
+      T extends {
+        title?: string;
+        status_id?: string;
+        labels?: { id?: string; name?: string }[];
+        blockers?: unknown[];
+        blocking_count?: number;
+      },
+    >(tasks: T[]): T[] {
+      return tasks.filter((task) =>
+        tokens.every((t) => {
+          let match = true;
+          if (t.kind !== 'qualifier')
+            match = (task.title ?? '').includes(t.text) || t.text === '通知';
+          else if (t.key === 'status')
+            match = t.values.includes(
+              sampleStatuses.find((s) => s.id === task.status_id)?.name ?? '',
+            );
+          else if (t.key === 'label')
+            match =
+              task.labels?.some((l) =>
+                t.values.includes(
+                  l.name ?? sampleLabels.find((label) => label.id === l.id)?.name ?? '',
+                ),
+              ) ?? false;
+          // 一覧の既定の -is:blocked（TASK-610）。blocker の無いタスクは残る
+          else if (t.key === 'is' && t.values.includes('blocked')) match = !!task.blockers?.length;
+          else if (t.key === 'is' && t.values.includes('blocking')) match = !!task.blocking_count;
+          return t.negated ? !match : match;
+        }),
+      );
+    }
+    function withMatches(tasks: { id: string; title?: string }[]) {
+      return Object.fromEntries(
+        tasks.map((t) => [
+          t.id,
+          {
+            title: words.length ? [{ text: t.title ?? '', hit: true }] : null,
+            snippets: words.length
+              ? [
+                  {
+                    source: 'description',
+                    segments: [{ text: '通知の送信を確認します', hit: true }],
+                    truncated_start: false,
+                    truncated_end: false,
+                    comment: null,
+                  },
+                  {
+                    source: 'comment',
+                    segments: [{ text: '通知について確認しました', hit: true }],
+                    truncated_start: false,
+                    truncated_end: false,
+                    comment: {
+                      id: 'comment-1',
+                      author: { id: 'user-1', username: '佐藤', avatar_url: null },
+                      created_at: '2026-11-12T00:00:00Z',
+                    },
+                  },
+                ]
+              : [],
+          },
+        ]),
+      );
+    }
     const statusFilter = query.get('status_id');
     const labelFilter = query.get('label_id');
     const parentFilter = query.get('parent_task_id');
@@ -537,21 +624,23 @@ function createMockFetch(
           SortableStoryTask & { id: string; status_id: string; labels: Array<{ id: string }> }
         >
       ).map((task) => ({ ...task, status_id: savedStatusIds.get(task.id) ?? task.status_id }));
-      const filtered = all.filter(
+      const filtered = filterQuery(all).filter(
         (task) =>
           task.status_id === statusFilter &&
           (!labelFilter || task.labels.some((label) => label.id === labelFilter)),
       );
-      const sorted = sortStoryTasks(filtered, query.get('sort'));
-      return jsonResponse({ tasks: sorted, total: sorted.length });
+      const sorted = sortStoryTasks(
+        filtered,
+        expression ? taskListApiSort(sortOf(expression)) : query.get('sort'),
+      );
+      return jsonResponse({
+        tasks: sorted,
+        total: sorted.length,
+        next_cursor: null,
+        matches: withMatches(sorted),
+      });
     }
-    if (url.includes('/tasks/search')) {
-      if (overrides.rejectSearch) {
-        return jsonResponse({ message: 'search failed' }, 500);
-      }
-      return jsonResponse(overrides.searchTasks ?? sampleSearchTasks);
-    }
-    // 単体タスク詳細（分割ビューのペインが叩く）: /tasks/{seqKey}
+    // 単体タスク詳細（オーバーレイのペインが叩く）: /tasks/{seqKey}
     const detailMatch = url.match(/\/tasks\/([^/?]+)(?:\?|$)/);
     if (detailMatch) {
       // サブタスクは一覧に出ないが、詳細から開けるので探索対象に入れる
@@ -566,7 +655,20 @@ function createMockFetch(
       return jsonResponse({ ...task, labels: task.labels ?? [] });
     }
     if (url.includes('/tasks')) {
-      return jsonResponse(overrides.tasks ?? sampleTasks);
+      const tasks = filterQuery(
+        (overrides.tasks ?? sampleTasks).tasks as Array<{
+          id: string;
+          title: string;
+          status_id: string;
+          labels: { name: string }[];
+        }>,
+      );
+      return jsonResponse({
+        tasks,
+        total: tasks.length,
+        next_cursor: null,
+        matches: withMatches(tasks),
+      });
     }
     // 残ったプロジェクト系だけを最後に受ける
     if (url.includes('/v1/tenants/') && url.includes('/projects')) {
@@ -592,6 +694,7 @@ const mktStatuses = [
     is_default: true,
     is_done_state: false,
     is_default_done: false,
+    category: 'todo',
     project_id: 'proj-mkt',
     created_at: '2026-01-01T00:00:00Z',
   },
@@ -716,7 +819,10 @@ function createLabelFilterMockFetch(): LabelFilterMock {
     if (url.includes('/labels')) {
       return jsonResponse(sampleLabels);
     }
-    if (url.includes('/tasks') && url.includes('label_id=label-bug')) {
+    if (
+      url.includes('/tasks') &&
+      new URL(url, 'http://localhost').searchParams.get('q')?.includes('label:bug')
+    ) {
       await filteredTasksGate;
       return jsonResponse(bugFilteredTasks);
     }
@@ -766,6 +872,9 @@ function storyDecoratorReactive() {
   });
 }
 
+/** storyDecorator が今の物語に渡した QueryClient。問い合わせが静まるのを待つ物語が見る */
+let storyQueryClient: QueryClient | undefined;
+
 function storyDecorator(
   context: {
     urlPathname: string;
@@ -781,6 +890,7 @@ function storyDecorator(
           mutations: { retry: false },
         },
       });
+      storyQueryClient = queryClient;
       provide(VUE_QUERY_CLIENT, queryClient);
       provide(PAGE_CONTEXT_KEY, context);
     },
@@ -798,11 +908,15 @@ const meta = {
       description: {
         component:
           'プロジェクトタスク一覧の TanStack Table ビュー。fetch モックで全 API エンドポイントを差し替え。' +
-          ' 入力のデバウンス後にプロジェクトスコープのサーバー側検索 API へ接続する。',
+          ' 条件式を Enter で確定すると、同じ一覧 API で絞り込む。',
       },
     },
   },
   decorators: [storyDecorator()],
+  // 一覧は環境設定（Pinia）を読む。story ごとに空の store から始める
+  beforeEach: () => {
+    setActivePinia(createPinia());
+  },
 } satisfies Meta<typeof TaskTablePage>;
 
 export default meta;
@@ -833,67 +947,59 @@ export const Empty: Story = {
   },
 };
 
-export const SearchResults: Story = {
-  name: 'サーバー検索・正常',
+const filteredContext = (q: string, view = 'list') => ({
+  ...mockContext,
+  urlParsed: { search: { q, view } },
+});
+export const FilterCommitted: Story = {
+  decorators: [storyDecorator(filteredContext('通知 sort:priority'))],
+  beforeEach: mockFetch,
+};
+export const SuggestWhileTyping: Story = {
   beforeEach: mockFetch,
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const searchInput = await canvas.findByRole('searchbox', { name: 'タスクを検索' });
-    await userEvent.type(searchInput, 'OAuth');
-
-    await expect(canvas.findByText('OAuth 検索結果')).resolves.toBeInTheDocument();
-    const highlight = canvasElement.querySelector('td em');
-    await expect(highlight).toBeInTheDocument();
-    await expect(highlight).toHaveTextContent('OAuth');
-    await expect(highlight?.closest('td')).toHaveTextContent('OAuth 認証 & フローを更新する');
-    await expect(
-      canvas.findByText(/上位\s+1\s+件\s+\/\s+全\s+75\s+件/),
-    ).resolves.toBeInTheDocument();
-    await expect(canvas.findByText('ENG-42')).resolves.toBeInTheDocument();
-    await expect(canvas.queryByText('ログイン画面の UI 実装')).not.toBeInTheDocument();
+    await userEvent.type(
+      await within(canvasElement).findByRole('combobox', { name: 'タスクを検索' }),
+      'label:b',
+    );
   },
 };
-
-export const EmptySearchInput: Story = {
-  name: 'サーバー検索・空入力',
+export const SuggestKeys: Story = {
   beforeEach: mockFetch,
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const searchInput = await canvas.findByRole('searchbox', { name: 'タスクを検索' });
-    await userEvent.type(searchInput, '   ');
-    await new Promise((resolve) => setTimeout(resolve, 400));
-
-    await expect(canvas.findByText('OAuth 対応を実装する')).resolves.toBeInTheDocument();
-    await expect(canvas.queryByText('OAuth 検索結果')).not.toBeInTheDocument();
+    await userEvent.click(
+      await within(canvasElement).findByRole('combobox', { name: 'タスクを検索' }),
+    );
   },
 };
-
-export const SearchNoResults: Story = {
-  name: 'サーバー検索・0件',
-  beforeEach: () => createMockFetch({ searchTasks: { tasks: [], total: 0 } }),
+export const SyntaxCard: Story = {
+  beforeEach: mockFetch,
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const searchInput = await canvas.findByRole('searchbox', { name: 'タスクを検索' });
-    await userEvent.type(searchInput, '存在しないタスク');
-
-    await expect(canvas.findByText('検索結果がありません')).resolves.toBeInTheDocument();
-    await expect(
-      canvas.findByText(/上位\s+0\s+件\s+\/\s+全\s+0\s+件/),
-    ).resolves.toBeInTheDocument();
+    await userEvent.click(
+      await within(canvasElement).findByRole('button', { name: '書き方の早見表' }),
+    );
   },
 };
-
-export const SearchApiError: Story = {
-  name: 'サーバー検索・APIエラー',
+export const FilterNoResults: Story = {
+  decorators: [storyDecorator(filteredContext('存在しないタスク'))],
+  beforeEach: mockFetch,
+};
+export const FilterInvalidQuery: Story = {
+  decorators: [storyDecorator(filteredContext('status:無い名前'))],
+  beforeEach: () => createMockFetch({ invalidQuery: true }),
+};
+export const FilterApiError: Story = {
+  decorators: [storyDecorator(filteredContext('通知'))],
   beforeEach: () => createMockFetch({ rejectSearch: true }),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const searchInput = await canvas.findByRole('searchbox', { name: 'タスクを検索' });
-    await userEvent.type(searchInput, '失敗する検索');
-
-    await expect(canvas.findByText('検索に失敗しました')).resolves.toBeInTheDocument();
-    await expect(canvas.findByRole('button', { name: '再試行' })).resolves.toBeInTheDocument();
-  },
+};
+export const FilterTable: Story = {
+  decorators: [storyDecorator(filteredContext('通知 sort:priority', 'table'))],
+  beforeEach: mockFetch,
+};
+export const FilterNarrow: Story = {
+  ...FilterCommitted,
+  parameters: { viewport: { defaultViewport: 'mobile1' } },
+  globals: { viewport: { value: 'mobile1', isRotated: false } },
 };
 
 const listContext = {
@@ -944,6 +1050,76 @@ export const ListView: Story = {
     await waitFor(() =>
       expect(titlesInProgress()).toEqual(['OAuth 対応を実装する', '通知メール送信機能']),
     );
+  },
+};
+
+/** 点の位置にある要素（elementFromPoint）。要素の中心を指す */
+function hitAtCenter(el: Element): Element | null {
+  // 画面の外では elementFromPoint が null を返すので、画面幅に依らないよう先に寄せる
+  el.scrollIntoView({ block: 'center', inline: 'center' });
+  const rect = el.getBoundingClientRect();
+  return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+}
+
+/**
+ * スマホの幅の List 表示の当たり判定（TASK-524）。タイトルと 2 段目の全体で詳細を開き、
+ * ID の中心はコピーのボタンに当たる。列の切り替えは一覧の幅の container query なので、
+ * test-runner の画面幅によらず幅 390px の枠で狭い表示にする。
+ */
+export const ListViewNarrowHitArea: Story = {
+  name: 'List 表示の狭い幅の当たり判定',
+  decorators: [
+    storyDecorator(listContext),
+    () => ({ template: '<div style="width: 390px"><story /></div>' }),
+  ],
+  beforeEach: mockFetch,
+  play: async ({ canvasElement }) => {
+    const summary = await waitFor(() => {
+      const el = canvasElement.querySelector<HTMLElement>('[data-row-summary]');
+      if (!el || el.getBoundingClientRect().width === 0) throw new Error('2 段目がまだ出ていない');
+      return el;
+    });
+    const row = summary.closest<HTMLElement>('[data-dnd-task]')!;
+    const title = row.querySelector('[data-task-title-open]')!;
+    // 2 段目の期限・優先度の文字は、タイトルのボタン（after の的）に当たる
+    for (const text of summary.querySelectorAll(':scope > span')) {
+      await expect(hitAtCenter(text)?.closest('[data-task-title-open]')).toBe(title);
+    }
+    // ID の中心はコピーのボタン
+    const copy = summary.querySelector('[data-task-id-copy]')!;
+    await expect(hitAtCenter(copy)?.closest('[data-task-id-copy]')).toBe(copy);
+    // 未選択でもサブタスクの矢印が見えて押せる
+    const toggle = row.querySelector('button[aria-label="サブタスクを展開"]')!;
+    await expect(hitAtCenter(toggle)?.closest('button')).toBe(toggle);
+  },
+};
+
+// 共有の sampleTasks は書き換えない（既存の List 表示のストーリーの見た目が変わるため）
+export const ListViewChecklistProgress: Story = {
+  name: 'List 表示のチェックリスト達成率',
+  decorators: [storyDecorator(listContext)],
+  beforeEach: () =>
+    createMockFetch({
+      tasks: {
+        ...sampleTasks,
+        tasks: sampleTasks.tasks.map((task, index) =>
+          index === 0
+            ? { ...task, description: KFM_STORY_INPUTS['gfm-task-list'] }
+            : index === 1
+              ? { ...task, description: '- [x] 設計\n- [x] 実装' }
+              : task,
+        ),
+      },
+    }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findAllByText('2 / 5')).resolves.not.toHaveLength(0);
+    await expect(canvas.findAllByText('2 / 2')).resolves.not.toHaveLength(0);
+    // 説明にタスクリストが無い行には出さない。1 行に広い幅・狭い幅の 2 つずつ（どちらかが隠れる）
+    const rows = [...canvasElement.querySelectorAll<HTMLElement>('[data-dnd-task]')];
+    const counts = rows.map((row) => row.querySelectorAll('[data-checklist-progress]').length);
+    await expect(counts.filter((count) => count > 0)).toHaveLength(2);
+    await expect(counts.filter((count) => count === 0)).toHaveLength(rows.length - 2);
   },
 };
 
@@ -1362,7 +1538,8 @@ export const ListViewSubtasks: Story = {
     const user = userEvent.setup();
     const row = await canvas.findByLabelText('タスク「OAuth 対応を実装する」を選択');
     const toggle = within(row).getByRole('button', { name: 'サブタスクを展開' });
-    await expect(toggle).toHaveClass('opacity-0');
+    // 広い幅では、選択するまで矢印を隠す（狭い幅は常に出す）
+    await expect(toggle).toHaveClass('@3xl:opacity-0');
 
     await user.click(row);
     await expect(toggle).toHaveClass('opacity-100');
@@ -1376,13 +1553,68 @@ export const ListViewSubtasks: Story = {
       canvas.findByRole('textbox', { name: 'ログイン画面の UI 実装 のサブタスク名' }),
     ).resolves.toBeInTheDocument();
 
-    // 展開中にラベルで絞ると、親は残り、ラベルのない子は消える。
+    // 展開中にラベルで絞ると、絞り込みの間は一覧を平らに並べる（TASK-500 の絞り込み）。ラベルを持つ
+    // 親は行として残り、ラベルのない子は消え、子の枝と作成欄は描かない
     await user.click(await canvas.findByRole('button', { name: 'ラベル' }));
-    await user.click(await screen.findByRole('menuitemradio', { name: /bug/ }));
-    await expect(
-      canvas.findByRole('textbox', { name: 'OAuth 対応を実装する のサブタスク名' }),
-    ).resolves.toBeInTheDocument();
+    await user.click(await screen.findByRole('menuitemcheckbox', { name: /bug/ }));
+    // 消えたことだけを待つと、枝が子を引き直す間の空の姿でも通る。ラベルのない親が一覧から消え
+    // （親の一覧が絞られた）、問い合わせが全部静まってから、無いことを判じる
+    await waitFor(() =>
+      expect(
+        canvas.queryByLabelText('タスク「ログイン画面の UI 実装」を選択'),
+      ).not.toBeInTheDocument(),
+    );
+    await waitFor(() => expect(storyQueryClient!.isFetching()).toBe(0));
+    await expect(canvas.getByLabelText('タスク「OAuth 対応を実装する」を選択')).toBeInTheDocument();
     await expect(canvas.queryByText('PKCE の検証を追加する')).not.toBeInTheDocument();
+    await expect(canvas.queryByRole('textbox', { name: /のサブタスク名/ })).not.toBeInTheDocument();
+  },
+};
+
+/**
+ * 環境設定「タスク一覧でサブタスクを最初から展開する」を有効にした List 表示。
+ * 子のいる親（OAuth）は開き、子の無い親（ログイン画面）は閉じた見た目のままで作成欄も出ない。
+ */
+export const ListViewSubtasksExpandedByPreference: Story = {
+  name: 'List 表示のサブタスク初期展開（環境設定）',
+  decorators: [storyDecorator(listContext)],
+  beforeEach: () => {
+    usePreferencesStore().set('expandSubtasksInList', true);
+    return mockFetch();
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    const parent = await canvas.findByLabelText('タスク「OAuth 対応を実装する」を選択');
+    const empty = await canvas.findByLabelText('タスク「ログイン画面の UI 実装」を選択');
+
+    // 操作せずに、子のいる親の下にサブタスクが出ている
+    await expect(canvas.findByText('PKCE の検証を追加する')).resolves.toBeInTheDocument();
+    await expect(
+      within(parent).getByRole('button', { name: 'サブタスクを折りたたむ' }),
+    ).toHaveAttribute('aria-expanded', 'true');
+    // 子の無い親は、取得が終わると閉じた見た目になり、作成欄は出ない
+    await waitFor(() =>
+      expect(within(empty).getByRole('button', { name: 'サブタスクを展開' })).toHaveAttribute(
+        'aria-expanded',
+        'false',
+      ),
+    );
+    await expect(canvas.queryByRole('textbox', { name: /のサブタスク名/ })).not.toBeInTheDocument();
+
+    // 空の親の矢印を 1 回押すと、作成欄まで開く
+    // 閉じた矢印は行を選ぶと現れる
+    await user.click(empty);
+    await user.click(within(empty).getByRole('button', { name: 'サブタスクを展開' }));
+    await expect(
+      canvas.findByRole('textbox', { name: 'ログイン画面の UI 実装 のサブタスク名' }),
+    ).resolves.toBeInTheDocument();
+
+    // 矢印で閉じた親だけが閉じる
+    await user.click(within(parent).getByRole('button', { name: 'サブタスクを折りたたむ' }));
+    await waitFor(() =>
+      expect(canvas.queryByText('PKCE の検証を追加する')).not.toBeInTheDocument(),
+    );
   },
 };
 
@@ -1392,7 +1624,7 @@ export const ListViewDetailOverlay: Story = {
   beforeEach: () => createMockFetch({ comments: sampleComments }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    // 行のタイトルから詳細をオーバーレイで開く（分割ビューではない）
+    // 行のタイトルから詳細をオーバーレイで開く
     const user = userEvent.setup();
     await user.click(await canvas.findByRole('button', { name: 'OAuth 対応を実装する' }));
 
@@ -1436,7 +1668,8 @@ export const ListViewOverlaySubtaskBack: Story = {
 
     await user.click(await canvas.findByRole('button', { name: 'OAuth 対応を実装する' }));
     const dialog = await screen.findByRole('dialog');
-    await user.click(await within(dialog).findByRole('button', { name: /PKCE の検証を追加する/ }));
+    // サブタスクは一覧の行で、題のリンクを押すと開く
+    await user.click(await within(dialog).findByRole('link', { name: 'PKCE の検証を追加する' }));
     await expectOverlayHeading('PKCE の検証を追加する');
 
     // 子で Esc → 閉じずに親へ戻る
@@ -1596,6 +1829,9 @@ export const ColumnVisibility: Story = {
     // 列のドロップダウンを開く
     await user.click(await canvas.findByRole('button', { name: '列' }));
     const menu = within(document.body);
+    // ui-vue の menu は開くと menu-in の animation で opacity 0 から現れる。開ききるのを待ってから
+    // 押す（末尾の「開いたまま」の判じが、開く途中の姿を見ないように）
+    await waitFor(() => expect(menu.getByRole('menu', { name: '列' })).toBeVisible());
     // getCanHide: enableHiding: false の select 列は外せる列の一覧に出ない
     const priorityItem = await menu.findByRole('menuitemcheckbox', { name: 'priority' });
     await expect(menu.queryByRole('menuitemcheckbox', { name: 'select' })).not.toBeInTheDocument();
@@ -1643,9 +1879,10 @@ export const ProjectSwitch: Story = {
     await userEvent.click(await canvas.findByRole('button', { name: '新規タスク' }));
     const dialog = await screen.findByRole('dialog');
     await userEvent.click(await within(dialog).findByRole('button', { name: /^ラベル/ }));
-    const bugItem = await screen.findByRole('menuitemcheckbox', { name: /bug/ });
+    // 作成ダイアログのラベルは Picker なので、候補は option で選択は aria-selected に出る
+    const bugItem = await screen.findByRole('option', { name: /bug/ });
     await userEvent.click(bugItem);
-    await expect(bugItem).toHaveAttribute('aria-checked', 'true');
+    await expect(bugItem).toHaveAttribute('aria-selected', 'true');
     await userEvent.keyboard('{Escape}');
 
     if (!reactivePageContext) {
@@ -1674,9 +1911,9 @@ export const ProjectSwitch: Story = {
       within(dialogAfter).findByText('MKT にタスクを追加します'),
     ).resolves.toBeInTheDocument();
     await userEvent.click(await within(dialogAfter).findByRole('button', { name: /^ラベル/ }));
-    const campaignItem = await screen.findByRole('menuitemcheckbox', { name: /campaign/ });
-    await expect(campaignItem).toHaveAttribute('aria-checked', 'false');
-    await expect(screen.queryByRole('menuitemcheckbox', { name: /bug/ })).not.toBeInTheDocument();
+    const campaignItem = await screen.findByRole('option', { name: /campaign/ });
+    await expect(campaignItem).toHaveAttribute('aria-selected', 'false');
+    await expect(screen.queryByRole('option', { name: /bug/ })).not.toBeInTheDocument();
     await userEvent.keyboard('{Escape}');
     await userEvent.click(await within(dialogAfter).findByRole('button', { name: '閉じる' }));
 
@@ -1685,11 +1922,13 @@ export const ProjectSwitch: Story = {
     await userEvent.click(await canvas.findByRole('button', { name: 'ラベル' }));
     const labelMenu = within(document.body);
     await expect(
-      labelMenu.findByRole('menuitemradio', { name: /campaign/ }),
+      labelMenu.findByRole('menuitemcheckbox', { name: /campaign/ }),
     ).resolves.toBeInTheDocument();
-    await expect(labelMenu.queryByRole('menuitemradio', { name: /bug/ })).not.toBeInTheDocument();
     await expect(
-      labelMenu.queryByRole('menuitemradio', { name: /エンジニアリング/ }),
+      labelMenu.queryByRole('menuitemcheckbox', { name: /bug/ }),
+    ).not.toBeInTheDocument();
+    await expect(
+      labelMenu.queryByRole('menuitemcheckbox', { name: /エンジニアリング/ }),
     ).not.toBeInTheDocument();
   },
 };
@@ -1715,7 +1954,7 @@ export const LabelFilter: Story = {
 
     await user.click(await canvas.findByRole('button', { name: 'ラベル' }));
     const menu = within(document.body);
-    await user.click(await menu.findByRole('menuitemradio', { name: /bug/ }));
+    await user.click(await menu.findByRole('menuitemcheckbox', { name: /bug/ }));
 
     // フィルタ済みレスポンスが返るまで、旧条件（未絞り込み）のタスクを表示しない
     const pollUntil = performance.now() + 1000;
@@ -1740,7 +1979,13 @@ export const LabelsApiError: Story = {
     // ラベル取得失敗はツールバー内でエラー表示＋再試行を出す
     await expect(canvas.findByText('ラベルの取得に失敗しました')).resolves.toBeInTheDocument();
     await expect(canvas.findByRole('button', { name: '再試行' })).resolves.toBeInTheDocument();
-    await expect(canvas.queryByRole('button', { name: 'ラベル' })).not.toBeInTheDocument();
+    // 絞りの帯のラベルの釦は残る（名の一覧が無くても「ラベルなし」で絞れる。担当者の取得失敗と同じ扱い）。
+    // 取得できなかった名は並べず、「ラベルなし」だけを出す
+    await userEvent.click(canvas.getByRole('button', { name: 'ラベル' }));
+    await waitFor(() =>
+      expect(screen.getByRole('menuitemcheckbox', { name: 'ラベルなし' })).toBeVisible(),
+    );
+    await expect(screen.getAllByRole('menuitemcheckbox')).toHaveLength(1);
   },
 };
 
@@ -1772,52 +2017,23 @@ export const RowAccessibility: Story = {
     rowCheckbox.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
     await expect(rowCheckbox).toHaveFocus();
 
-    // 分割ビュー: 広い画面では素の左クリックで遷移せず、詳細を右ペインに inline 表示する。
-    // href（ディープリンク）は残しつつ、選択で右ペインが開き URL の ?selected= に反映される。
+    // 広い画面では素の左クリックで遷移せず、詳細をオーバーレイで開く。
+    // href（ディープリンク）は残しつつ、選択が URL の ?selected= に反映される。
     await userEvent.click(taskLink);
+    const dialog = await screen.findByRole('dialog');
     await expect(
-      canvas.findByRole('button', { name: '詳細を閉じる' }),
+      within(dialog).findByRole('button', { name: '詳細を閉じる' }),
     ).resolves.toBeInTheDocument();
     await expect(new URLSearchParams(window.location.search).get('selected')).toBe('ENG-1');
-  },
-};
-
-export const SplitPaneResize: Story = {
-  name: '一覧と詳細の境界をキーボードで動かす',
-  beforeEach() {
-    localStorage.removeItem('tasks-split-view');
-    const restoreFetch = mockFetch();
-    return () => {
-      restoreFetch();
-      localStorage.removeItem('tasks-split-view');
-    };
-  },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-
-    const titleCell = await canvas.findByText('OAuth 対応を実装する');
-    // 詳細が閉じている間は分割しない
+    // 一覧と詳細を左右に割らない
     await expect(canvas.queryByRole('separator')).not.toBeInTheDocument();
-    const taskLink = titleCell.closest('a');
-    if (!(taskLink instanceof HTMLAnchorElement)) {
-      throw new Error('task link not found');
-    }
-    await userEvent.click(taskLink);
-
-    const handle = await canvas.findByRole('separator', { name: 'タスク一覧と詳細' });
-    await expect(handle).toHaveAttribute('aria-controls', 'task-list-pane');
-    // 幅を測るまでは操作を受けない
-    await waitFor(() => expect(handle).not.toHaveAttribute('aria-disabled'));
-    const valueNow = () => Number(handle.getAttribute('aria-valuenow'));
-    const start = valueNow();
-    await expect(start).toBeGreaterThan(0);
-
-    handle.focus();
-    await userEvent.keyboard('{ArrowRight}');
-    await waitFor(() => expect(valueNow()).toBe(start + 10));
-    await userEvent.keyboard('{ArrowLeft}{ArrowLeft}');
-    await waitFor(() => expect(valueNow()).toBe(start - 10));
-    // 動かした幅は次に開いたときのために残す
-    await expect(localStorage.getItem('tasks-split-view')).toBe(String(start - 10));
   },
 };
+
+// Storybook の旧 API モックに合わせる変換。
+function taskListApiSort(sorting: TaskListSortingState): string {
+  const active = activeTaskListSort(sorting);
+  return active
+    ? `${active.id === 'due_date' ? 'deadline' : active.id}_${active.desc ? 'desc' : 'asc'}`
+    : 'created_at_desc';
+}

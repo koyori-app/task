@@ -1,34 +1,35 @@
 //! テナントへのメール招待（docs/dev/design/tenant-project-authz.md の「招待」）。
 //!
 //! 発行・一覧・取り消し・再送はメンバー管理と同じくオーナーとテナント Admin に許す。
+//! ただし `Admin` の招待の発行と再送はオーナーだけ（`service::access::require_can_manage_role`）。
 //! 承諾は招待先のアドレスでログインしている本人だけ（セッション必須）。
 
 use axum::{
     Json,
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Query, State, rejection::QueryRejection},
+    http::{HeaderMap, StatusCode},
 };
+use axum_session::Session;
+use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
-    TransactionTrait,
-};
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
+use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, CurrentUser};
+use crate::handlers::admin_audit::audit_origin;
 use crate::openapi::CrudErrors;
-use entity::{scopes::Scope, tenant_invitations, tenant_members, tenants, users};
+use entity::{scopes::Scope, tenant_members::TenantRole, users};
 use job::tenant_invitation_email;
 use payload::tenant_invitations::*;
 use payload::tenant_members::TenantMemberResponse;
-use service::db::is_postgres_unique_violation;
+use service::access::require_can_manage_role;
 use service::email::normalize_email;
 use service::tenant_invitations::{
-    find_by_token, inviter_still_admin, is_expired, is_member_email, lock_and_check_inviter,
-    release_send_slot, try_acquire_send_slot, try_consume_send_quota,
+    self, is_member_email, list_received_invitations, release_send_slot, try_acquire_send_slot,
+    try_consume_send_quota,
 };
 
 /// 発行・一覧・取り消し・再送に共通する前段。テナントが無ければ 404、管理者でなければ 403。
@@ -81,17 +82,6 @@ async fn release_on_error<T>(
     }
 }
 
-async fn load_invitation(
-    state: &AppState,
-    invitation_id: Uuid,
-) -> Result<tenant_invitations::Model, AppError> {
-    // 書き込みを確定した直後に読むので、無ければ（間で取り消された）404
-    tenant_invitations::Entity::find_by_id(invitation_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)
-}
-
 #[axum::debug_handler]
 #[utoipa::path(
     get,
@@ -111,11 +101,7 @@ pub async fn list_invitations(
     Path(tenant_id): Path<Uuid>,
 ) -> Result<Json<Vec<TenantInvitationResponse>>, AppError> {
     require_invitation_admin(&state, &auth, tenant_id, Scope::ReadTenant).await?;
-    let invitations = tenant_invitations::Entity::find()
-        .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
-        .order_by_desc(tenant_invitations::Column::CreatedAt)
-        .all(&state.db)
-        .await?;
+    let invitations = tenant_invitations::list_pending(&state.db, tenant_id).await?;
     Ok(Json(invitations.into_iter().map(Into::into).collect()))
 }
 
@@ -125,7 +111,7 @@ pub async fn list_invitations(
     path = "/",
     tag = "Tenant Invitations",
     summary = "メールで招待する",
-    description = "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。",
+    description = "同じアドレスへの保留中の招待があれば、ロールと期限を更新して作り直す（前のリンクは使えなくなる）。Admin の招待を出せるのはオーナーだけ（違えば 403）。Admin の招待には、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
     params(("tenant_id" = Uuid, Path, description = "テナントID")),
     request_body = CreateTenantInvitationRequest,
     responses(
@@ -137,16 +123,29 @@ pub async fn list_invitations(
     )
 )]
 pub async fn create_invitation(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path(tenant_id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<CreateTenantInvitationRequest>>,
 ) -> Result<(StatusCode, Json<TenantInvitationResponse>), AppError> {
+    if payload.role == TenantRole::Admin {
+        auth.require_recent_session(&state, &session)?;
+    }
     require_invitation_admin(&state, &auth, tenant_id, Scope::WriteTenant).await?;
     let email = normalize_email(&payload.email);
     if users::is_bot_email(&email) {
         return Err(AppError::Forbidden);
     }
+    // `Owner` の行を作るのはテナントの作成だけ
+    if payload.role.is_owner() {
+        return Err(AppError::BadRequestDetail(
+            "owner-role-not-assignable".into(),
+        ));
+    }
+    require_can_manage_role(&state.db, tenant_id, auth.user_id, &payload.role).await?;
     if is_member_email(&state.db, tenant_id, &email).await? {
         return Err(AppError::ConflictDetail("already-member".into()));
     }
@@ -160,23 +159,12 @@ pub async fn create_invitation(
         &email,
         &payload.role,
         auth.user_id,
+        audit_origin(&headers, &client_ip),
     )
     .await;
     let invitation_id = release_on_error(&state, tenant_id, &email, &slot, issued).await?;
-    let invitation = load_invitation(&state, invitation_id).await?;
+    let invitation = tenant_invitations::load(&state.db, invitation_id).await?;
     Ok((StatusCode::CREATED, Json(invitation.into())))
-}
-
-async fn find_invitation(
-    state: &AppState,
-    tenant_id: Uuid,
-    invitation_id: Uuid,
-) -> Result<tenant_invitations::Model, AppError> {
-    tenant_invitations::Entity::find_by_id(invitation_id)
-        .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)
 }
 
 #[axum::debug_handler]
@@ -185,7 +173,7 @@ async fn find_invitation(
     path = "/{invitation_id}/resend",
     tag = "Tenant Invitations",
     summary = "招待メールを送り直す",
-    description = "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。",
+    description = "期限を今から延ばし、トークンを発行し直して送る（前のリンクは使えなくなる）。Admin の招待を送り直せるのはオーナーだけ（違えば 403）。Admin の招待には、セッションと直近の本人確認（再認証）が要る。PAT と Device Token は 403、本人確認が無ければ 403（`reauth-required`）。",
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("invitation_id" = Uuid, Path, description = "招待ID"),
@@ -198,12 +186,20 @@ async fn find_invitation(
     )
 )]
 pub async fn resend_invitation(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path((tenant_id, invitation_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<TenantInvitationResponse>, AppError> {
     require_invitation_admin(&state, &auth, tenant_id, Scope::WriteTenant).await?;
-    let invitation = find_invitation(&state, tenant_id, invitation_id).await?;
+    let invitation =
+        tenant_invitations::find_in_tenant(&state.db, tenant_id, invitation_id).await?;
+    if invitation.role == TenantRole::Admin {
+        auth.require_recent_session(&state, &session)?;
+    }
+    require_can_manage_role(&state.db, tenant_id, auth.user_id, &invitation.role).await?;
     if users::is_bot_email(&invitation.email) {
         return Err(AppError::Forbidden);
     }
@@ -214,12 +210,13 @@ pub async fn resend_invitation(
     let slot = acquire_send_slot(&state, tenant_id, auth.user_id, &invitation.email).await?;
 
     // 再送した人を招待者にする。元の招待者が外されていても、再送した人は今
-    // require_invitation_admin を通っているので招待者として正当
+    // require_invitation_admin と require_can_manage_role を通っているので招待者として正当
     let resent = tenant_invitation_email::resend_and_enqueue(
         &state.pg_pool,
         tenant_id,
         invitation_id,
         auth.user_id,
+        audit_origin(&headers, &client_ip),
     )
     .await;
     if !release_on_error(&state, tenant_id, &invitation.email, &slot, resent).await? {
@@ -227,7 +224,7 @@ pub async fn resend_invitation(
         release_send_slot(&state.redis_client, tenant_id, &invitation.email, &slot).await?;
         return Err(AppError::NotFound);
     }
-    let invitation = load_invitation(&state, invitation_id).await?;
+    let invitation = tenant_invitations::load(&state.db, invitation_id).await?;
     Ok(Json(invitation.into()))
 }
 
@@ -249,36 +246,20 @@ pub async fn resend_invitation(
 pub async fn delete_invitation(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Path((tenant_id, invitation_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, AppError> {
     require_invitation_admin(&state, &auth, tenant_id, Scope::WriteTenant).await?;
-    let deleted = tenant_invitations::Entity::delete_many()
-        .filter(tenant_invitations::Column::Id.eq(invitation_id))
-        .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
-        .exec(&state.db)
-        .await?;
-    if deleted.rows_affected == 0 {
-        return Err(AppError::NotFound);
-    }
+    tenant_invitations::revoke(
+        &state.db,
+        tenant_id,
+        invitation_id,
+        auth.user_id,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// トークンから保留中の招待を引く。無ければ 404（取り消し・承諾済み・発行し直し・招待者が
-/// `Admin` でなくなったものを含む）、期限切れなら 410。
-async fn pending_by_token(
-    state: &AppState,
-    token: &str,
-) -> Result<tenant_invitations::Model, AppError> {
-    let invitation = find_by_token(&state.db, token, &state.settings.personal_token_secret)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if is_expired(&invitation) {
-        return Err(AppError::Gone);
-    }
-    if !inviter_still_admin(&state.db, &invitation).await? {
-        return Err(AppError::NotFound);
-    }
-    Ok(invitation)
 }
 
 #[axum::debug_handler]
@@ -291,7 +272,7 @@ async fn pending_by_token(
     request_body = InvitationTokenRequest,
     responses(
         (status = 200, description = "招待の中身", body = InvitationPreviewResponse),
-        (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）", body = ServerError),
+        (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）", body = ServerError),
         (status = 410, description = "招待の期限が切れている", body = ServerError),
         (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
     )
@@ -300,24 +281,14 @@ pub async fn preview_invitation(
     State(state): State<AppState>,
     Valid(Json(payload)): Valid<Json<InvitationTokenRequest>>,
 ) -> Result<Json<InvitationPreviewResponse>, AppError> {
-    let invitation = pending_by_token(&state, &payload.token).await?;
-    let tenant = tenants::Entity::find_by_id(invitation.tenant_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("invitation {} has no tenant row", invitation.id))?;
-    let inviter = users::Entity::find_by_id(invitation.invited_by)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("invitation {} has no inviter row", invitation.id))?;
-    Ok(Json(InvitationPreviewResponse {
-        tenant_id: tenant.id,
-        tenant_name: tenant.name,
-        tenant_display_id: tenant.display_id,
-        email: invitation.email,
-        role: invitation.role,
-        invited_by: inviter.username,
-        expires_at: invitation.expires_at.into(),
-    }))
+    Ok(Json(
+        tenant_invitations::preview(
+            &state.db,
+            &payload.token,
+            &state.settings.personal_token_secret,
+        )
+        .await?,
+    ))
 }
 
 #[axum::debug_handler]
@@ -332,7 +303,7 @@ pub async fn preview_invitation(
         (status = 201, description = "加わったメンバー", body = TenantMemberResponse),
         (status = 401, description = "ログインが必要です", body = ServerError),
         (status = 403, description = "招待先とログイン中のアドレスが違う（invitation-email-mismatch）", body = ServerError),
-        (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者が Admin でなくなった）", body = ServerError),
+        (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）", body = ServerError),
         (status = 409, description = "既にテナントのメンバー（already-member）", body = ServerError),
         (status = 410, description = "招待の期限が切れている", body = ServerError),
         (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
@@ -341,9 +312,16 @@ pub async fn preview_invitation(
 pub async fn accept_invitation(
     State(state): State<AppState>,
     user: CurrentUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<InvitationTokenRequest>>,
 ) -> Result<(StatusCode, Json<TenantMemberResponse>), AppError> {
-    let invitation = pending_by_token(&state, &payload.token).await?;
+    let invitation = tenant_invitations::pending_by_token(
+        &state.db,
+        &payload.token,
+        &state.settings.personal_token_secret,
+    )
+    .await?;
     // リンクの転送だけで別人が入らないよう、宛先のアドレスを持つ本人に限る。
     // ログインはメール確認済みでないと通らないが、OAuth 経由の利用者もいるので確かめ直す
     if normalize_email(&user.email) != invitation.email || !user.email_verified {
@@ -351,49 +329,110 @@ pub async fn accept_invitation(
             "invitation-email-mismatch".into(),
         ));
     }
-    if is_member_email(&state.db, invitation.tenant_id, &invitation.email).await? {
-        return Err(AppError::ConflictDetail("already-member".into()));
-    }
-
-    let txn = state.db.begin().await?;
-    // 確かめた後に招待者が外されていないか、書き込みと同じトランザクションで見直す。
-    // 権限の行を FOR SHARE で押さえるので、ここから確定までの降格・除名は承諾を待つ
-    if !lock_and_check_inviter(&txn, &invitation).await? {
-        return Err(AppError::NotFound);
-    }
-    // 同じトークンでの承諾が並んだとき、招待を消せた 1 つだけを通す。
-    // 間に取り消し・発行し直しが入った場合も消せないので 404 になる
-    let consumed = tenant_invitations::Entity::delete_many()
-        .filter(tenant_invitations::Column::Id.eq(invitation.id))
-        .filter(tenant_invitations::Column::Generation.eq(invitation.generation))
-        .exec(&txn)
-        .await?;
-    if consumed.rows_affected == 0 {
-        return Err(AppError::NotFound);
-    }
-    let member = match (tenant_members::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        tenant_id: Set(invitation.tenant_id),
-        user_id: Set(user.id),
-        role: Set(invitation.role),
-        department: Set(None),
-        position: Set(None),
-        team: Set(None),
-    })
-    .insert(&txn)
-    .await
-    {
-        Ok(member) => member,
-        // 確認の後に別経路（メンバー追加 API）で入っていた。招待は残す（ロールバック）
-        Err(e) if is_postgres_unique_violation(&e) => {
-            return Err(AppError::ConflictDetail("already-member".into()));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    txn.commit().await?;
-
+    let member = tenant_invitations::accept(
+        &state.db,
+        &user,
+        invitation,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(TenantMemberResponse::from_parts(member, user.0)),
     ))
+}
+
+fn ensure_verified_recipient(user: &users::Model) -> Result<String, AppError> {
+    if !user.email_verified {
+        return Err(AppError::ForbiddenDetail("email-not-verified".into()));
+    }
+    Ok(normalize_email(&user.email))
+}
+
+#[utoipa::path(
+    get,
+    path = "/",
+    tag = "Tenant Invitations",
+    summary = "自分宛ての有効な招待を一覧する",
+    params(ListReceivedInvitationsQuery),
+    responses(
+        (status = 200, description = "自分宛ての招待（作成日時の降順、既定 20 件・最大 100 件）", body = ReceivedTenantInvitationListResponse),
+        (status = 400, description = "一覧のクエリが不正です", body = ServerError),
+        (status = 401, description = "ログインが必要です", body = ServerError),
+        (status = 403, description = "メール確認済みのセッションが必要です", body = ServerError),
+        (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
+    )
+)]
+pub async fn list_my_invitations(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    query: Result<Query<ListReceivedInvitationsQuery>, QueryRejection>,
+) -> Result<Json<ReceivedTenantInvitationListResponse>, AppError> {
+    let email = ensure_verified_recipient(&user)?;
+    let Query(query) = query.map_err(|_| AppError::BadRequest)?;
+    Ok(Json(
+        list_received_invitations(&state.db, user.id, &email, &query).await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/{invitation_id}/accept",
+    tag = "Tenant Invitations",
+    summary = "自分宛ての招待を承諾する",
+    params(("invitation_id" = Uuid, Path, description = "招待 ID")),
+    responses(
+        (status = 201, description = "加わったメンバー", body = TenantMemberResponse),
+        (status = 401, description = "ログインが必要です", body = ServerError),
+        (status = 403, description = "メール確認済みのセッションが必要です", body = ServerError),
+        (status = 404, description = "使える招待が無い", body = ServerError),
+        (status = 409, description = "既にテナントのメンバー（already-member）", body = ServerError),
+        (status = 410, description = "招待の期限が切れている", body = ServerError),
+        (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
+    )
+)]
+pub async fn accept_my_invitation(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
+    Path(invitation_id): Path<Uuid>,
+) -> Result<(StatusCode, Json<TenantMemberResponse>), AppError> {
+    let email = ensure_verified_recipient(&user)?;
+    let invitation = tenant_invitations::pending_received(&state.db, invitation_id, &email).await?;
+    let member = tenant_invitations::accept(
+        &state.db,
+        &user,
+        invitation,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(TenantMemberResponse::from_parts(member, user.0)),
+    ))
+}
+
+#[utoipa::path(
+    delete,
+    path = "/{invitation_id}",
+    tag = "Tenant Invitations",
+    summary = "自分宛ての招待を辞退する",
+    params(("invitation_id" = Uuid, Path, description = "招待 ID")),
+    responses(
+        (status = 204, description = "辞退しました"),
+        (status = 401, description = "ログインが必要です", body = ServerError),
+        (status = 403, description = "メール確認済みのセッションが必要です", body = ServerError),
+        (status = 404, description = "招待が無い", body = ServerError),
+        (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
+    )
+)]
+pub async fn decline_invitation(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(invitation_id): Path<Uuid>,
+) -> Result<StatusCode, AppError> {
+    let email = ensure_verified_recipient(&user)?;
+    tenant_invitations::decline(&state.db, invitation_id, &email).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

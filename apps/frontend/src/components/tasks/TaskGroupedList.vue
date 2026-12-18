@@ -1,5 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, shallowRef, watch, type Ref } from 'vue';
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  watch,
+  type Ref,
+} from 'vue';
+import { getActivePinia } from 'pinia';
 import {
   handleNodePointerdown,
   isDragState,
@@ -27,6 +37,8 @@ import {
 import TaskAssigneePicker from '@/components/tasks/TaskAssigneePicker.vue';
 import { TASK_HEADER_GRID } from '@/components/tasks/task-grouped-columns';
 import TaskListSortHeader from '@/components/tasks/TaskListSortHeader.vue';
+import { usePreference } from '@/composables/useLocalSettings';
+import { useAuthStore } from '@/stores/auth';
 import {
   TASK_LIST_SORT_COLUMNS,
   type TaskListSortingState,
@@ -37,13 +49,24 @@ type LabelResponse = components['schemas']['LabelResponse'];
 type StatusResponse = components['schemas']['ProjectStatusResponse'];
 type ProjectMember = { id: string; username: string; avatar_url?: string | null };
 
+/**
+ * 見出しに並べる列。行（TaskGroupedRow）の列と数を揃える。
+ * ステータスはグループの見出しが表し、ID は名前の列の 2 段目にあって列を持たない。
+ * どちらの並べ替えもツールバーのメニューから選べる。
+ */
+const TASK_HEADER_COLUMNS = TASK_LIST_SORT_COLUMNS.filter(
+  (c) => c.id !== 'status' && c.id !== 'key',
+);
+
 const props = defineProps<{
   groups: TaskGroup[];
   /** タスク ID（`KEY-N`）を組み立てるプロジェクトキー */
   projectKey: string;
   tenantId: string | null | undefined;
   projectId: string | null | undefined;
-  labelId?: string | null;
+  subtaskFilters?: import('@/composables/useTaskSubtasks').TaskSubtaskFilters;
+  flat?: boolean;
+  hideEmptyGroups?: boolean;
   projectLabels: LabelResponse[];
   members: ProjectMember[];
   /** 担当者候補の取得状態。取得中・失敗を「候補 0 人」と混ぜない */
@@ -66,6 +89,10 @@ const props = defineProps<{
   /** タスクの作成。同上 */
   onCreate: (input: CreateTaskInput) => Promise<boolean>;
   sorting: TaskListSortingState;
+  /** 環境設定「タスク一覧でサブタスクを最初から展開する」。true なら上書きの無い親行を展開して描く */
+  expandSubtasks?: boolean;
+  /** 環境設定「タスク一覧にブロック関係の印を出す」 */
+  showBlockMarks?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -77,6 +104,7 @@ const emit = defineEmits<{
   'toggle:assignee': [task: TaskResponse, userId: string, checked: boolean];
   'toggle:label': [task: TaskResponse, labelId: string, checked: boolean];
   'update:sorting': [sorting: TaskListSortingState];
+  editBlocking: [task: TaskResponse];
 }>();
 
 // ---- 群のあいだの DnD（@formkit/drag-and-drop） ----
@@ -240,7 +268,14 @@ watch(
 // 折りたたみは画面内の一時状態。URL には載せない（共有したい情報ではない）
 const collapsed = ref<Record<string, boolean>>({});
 const selectedTaskId = ref<string | null>(null);
+/** 利用者が矢印で変えた行だけを持つ上書き。無い行は expandSubtasks に従う */
 const expandedTaskIds = ref<Record<string, boolean>>({});
+/**
+ * 枝が「取得が成功して子が 0 件」と報告した枝（true だけを持つ。暗黙の枝の矢印を閉じた見た目にする）。
+ * キーは枝の実体ごとの `グループ:行`。行が別グループへ移ると、新しい枝の mount と古い枝の unmount の
+ * 順序に依らず、古い枝の通知が新しい枝の記録を消さないようにする
+ */
+const emptyBranchIds = ref<Record<string, boolean>>({});
 
 function toggle(statusId: string) {
   collapsed.value = { ...collapsed.value, [statusId]: !collapsed.value[statusId] };
@@ -250,13 +285,154 @@ function selectTask(taskId: string) {
   selectedTaskId.value = taskId;
 }
 
-function toggleSubtasks(task: TaskResponse) {
-  selectedTaskId.value = task.id;
-  expandedTaskIds.value = {
-    ...expandedTaskIds.value,
-    [task.id]: !expandedTaskIds.value[task.id],
-  };
+/** 枝を描くか（枝の v-if に使う） */
+function isBranchOpen(task: TaskResponse): boolean {
+  return expandedTaskIds.value[task.id] ?? !!props.expandSubtasks;
 }
+
+/** オプションで開いた枝か（利用者が明示的に開いた枝ではない） */
+function isImplicitBranch(task: TaskResponse): boolean {
+  return expandedTaskIds.value[task.id] === undefined && !!props.expandSubtasks;
+}
+
+function branchKey(statusId: string, task: TaskResponse): string {
+  return `${statusId}:${task.id}`;
+}
+
+/** 行の矢印に渡す見た目の展開。暗黙の枝で子が 0 件なら閉じて見せる */
+function isRowExpanded(statusId: string, task: TaskResponse): boolean {
+  return (
+    isBranchOpen(task) &&
+    !(isImplicitBranch(task) && emptyBranchIds.value[branchKey(statusId, task)])
+  );
+}
+
+function toggleSubtasks(statusId: string, task: TaskResponse) {
+  selectedTaskId.value = task.id;
+  // 見た目で開いていれば閉じ、閉じていれば明示的に開く（空の暗黙の枝も 1 回で作成欄まで開く）
+  expandedTaskIds.value = { ...expandedTaskIds.value, [task.id]: !isRowExpanded(statusId, task) };
+}
+
+function setBranchEmpty(statusId: string, task: TaskResponse, empty: boolean) {
+  const key = branchKey(statusId, task);
+  if (!empty) {
+    if (!emptyBranchIds.value[key]) return;
+    const { [key]: _removed, ...rest } = emptyBranchIds.value;
+    emptyBranchIds.value = rest;
+    return;
+  }
+  emptyBranchIds.value = { ...emptyBranchIds.value, [key]: true };
+}
+
+// ---- 暗黙の枝は、親行が画面（の近く）に入ってから mount する ----
+// 自動展開を有効にすると親行ごとに子の取得が走る（100 行なら 100 本）。行がスクロール領域の
+// 200px 手前まで来たものから取る。利用者が矢印で開いた枝は待たずに mount する。
+// IntersectionObserver が無い環境（SSR を含む）では、mount の後に全部の枝を出す（従来どおり）
+const listRoot = ref<HTMLElement | null>(null);
+const isMounted = ref(false);
+/** 画面に入ったことのある行（キーは branchKey）。一度入れば、スクロールで外れても枝は残す */
+const seenRows = ref<Record<string, boolean>>({});
+/** 見張っている行の要素 → キー。行の差し替えで外れた要素の通知は、ここに無いので捨てる */
+const rowKeyOf = new Map<Element, string>();
+const rowElementOf = new Map<string, Element>();
+let rowObserver: IntersectionObserver | null = null;
+
+/** 一番近いスクロール領域。無ければ viewport */
+function scrollParentOf(el: HTMLElement | null): HTMLElement | null {
+  for (let node = el?.parentElement ?? null; node; node = node.parentElement) {
+    const { overflowY } = getComputedStyle(node);
+    if (overflowY === 'auto' || overflowY === 'scroll') return node;
+  }
+  return null;
+}
+
+function forgetRow(key: string) {
+  const el = rowElementOf.get(key);
+  if (!el) return;
+  rowElementOf.delete(key);
+  rowKeyOf.delete(el);
+  rowObserver?.unobserve(el);
+}
+
+/** 行の function ref。描き直しのたびに古い ref が null で、新しい ref が要素で呼ばれる */
+function observeRow(statusId: string, task: TaskResponse, target: unknown) {
+  const key = branchKey(statusId, task);
+  const el = (target as { $el?: unknown } | null)?.$el;
+  if (!(el instanceof Element)) {
+    forgetRow(key);
+    return;
+  }
+  if (seenRows.value[key] || rowElementOf.get(key) === el) return;
+  forgetRow(key);
+  rowElementOf.set(key, el);
+  rowKeyOf.set(el, key);
+  rowObserver?.observe(el);
+}
+
+onMounted(() => {
+  isMounted.value = true;
+  if (typeof IntersectionObserver === 'undefined') return;
+  rowObserver = new IntersectionObserver(
+    (entries) => {
+      const keys = entries
+        .filter((entry) => entry.isIntersecting)
+        .map((entry) => rowKeyOf.get(entry.target))
+        .filter((key): key is string => !!key);
+      if (!keys.length) return;
+      const next = { ...seenRows.value };
+      for (const key of keys) {
+        next[key] = true;
+        forgetRow(key);
+      }
+      seenRows.value = next;
+    },
+    { root: scrollParentOf(listRoot.value), rootMargin: '200px 0px' },
+  );
+  for (const el of rowKeyOf.keys()) rowObserver.observe(el);
+});
+onBeforeUnmount(() => rowObserver?.disconnect());
+
+/**
+ * 枝を mount するか。閉じたグループの中では mount しない（開閉のアニメーションは外側の枠が持つ）。
+ * 明示的に開いた枝はすぐ、暗黙の枝は行が画面に入ってから
+ */
+function shouldMountBranch(statusId: string, task: TaskResponse): boolean {
+  if (!isBranchOpen(task) || collapsed.value[statusId]) return false;
+  if (!isImplicitBranch(task)) return true;
+  if (!rowObserver) return isMounted.value;
+  return !!seenRows.value[branchKey(statusId, task)];
+}
+
+// プロジェクトが変わったら、行の記録と子の有無を捨てる
+watch(
+  () => [props.tenantId, props.projectId],
+  () => {
+    seenRows.value = {};
+    emptyBranchIds.value = {};
+  },
+);
+// 一覧から消えた行の記録を捨てる（残った行は描き直しても見張り直さない）
+watch(
+  () => props.groups,
+  (groups) => {
+    const live = new Set(
+      groups.flatMap((g) => g.tasks.map((task) => branchKey(g.status.id, task))),
+    );
+    const kept = Object.keys(seenRows.value).filter((key) => live.has(key));
+    if (kept.length === Object.keys(seenRows.value).length) return;
+    seenRows.value = Object.fromEntries(kept.map((key) => [key, true]));
+  },
+);
+
+// 設定を切り替えたら、利用者が個別に変えた行も含めて全行を設定に従わせる。
+// 子の有無（emptyBranchIds）は枝が再マウントされず通知し直さないので残す。
+// 枝が消えるとき（閉じる・行の移動）は枝が false を返して自分のキーの記録だけを消す
+watch(
+  () => props.expandSubtasks,
+  () => {
+    expandedTaskIds.value = {};
+  },
+);
 
 // ---- グループ末尾からの追加 ----
 // タイトルだけで作る。他の項目は作った行からそのまま触れる
@@ -277,6 +453,13 @@ function focusDraft(target: InputRef | InputRef[] | null) {
 const draftInputRef = ref<InputRef | InputRef[] | null>(null);
 /** 作成時にその場で決める項目。行と同じピッカーを使う */
 const draftAssigneeIds = ref<string[]>([]);
+const appliedDraftAssigneeIds = ref<string[]>([]);
+const authStore = getActivePinia() ? useAuthStore() : null;
+const assignSelfOnCreate = usePreference('assignSelfOnCreate');
+const defaultDraftAssigneeIds = computed(() => {
+  const userId = authStore?.user?.id;
+  return assignSelfOnCreate.value && userId ? [userId] : [];
+});
 const draftDeadline = ref('');
 const draftPriority = ref<TaskPriority | null>(null);
 const draftLabelIds = ref<string[]>([]);
@@ -293,6 +476,37 @@ function toggleDraftAssignee(userId: string, checked: boolean) {
     ? [...draftAssigneeIds.value, userId]
     : draftAssigneeIds.value.filter((id) => id !== userId);
 }
+
+/**
+ * 候補がまだ使えないか。再取得の失敗でもキャッシュ済みの候補が残っていれば使える
+ * （作成ダイアログの `membersError` と同じ判定）
+ */
+const draftMembersUnavailable = computed(
+  () =>
+    !!props.membersState?.loading || (!!props.membersState?.error && props.members.length === 0),
+);
+
+function applyDefaultDraftAssignees() {
+  if (addingStatusId.value === null || draftMembersUnavailable.value) return;
+  const selected = draftAssigneeIds.value;
+  const applied = appliedDraftAssigneeIds.value;
+  if (selected.length !== applied.length || !selected.every((id) => applied.includes(id))) return;
+  const ids = defaultDraftAssigneeIds.value.filter((id) =>
+    props.members.some((member) => member.id === id),
+  );
+  appliedDraftAssigneeIds.value = ids;
+  draftAssigneeIds.value = ids;
+}
+
+watch(
+  () => [props.members, draftMembersUnavailable.value, defaultDraftAssigneeIds.value] as const,
+  ([members, unavailable]) => {
+    if (unavailable) return;
+    applyDefaultDraftAssignees();
+    const known = new Set(members.map((member) => member.id));
+    draftAssigneeIds.value = draftAssigneeIds.value.filter((id) => known.has(id));
+  },
+);
 
 const draftPriorityItems = computed<DropdownItem[]>(() =>
   (Object.keys(PRIORITY_CONFIG) as TaskPriority[]).map((value) => ({
@@ -338,6 +552,8 @@ let draftGeneration = 0;
 function resetDraft() {
   draftTitle.value = '';
   draftAssigneeIds.value = [];
+  appliedDraftAssigneeIds.value = [];
+  applyDefaultDraftAssignees();
   draftDeadline.value = '';
   draftPriority.value = null;
   draftLabelIds.value = [];
@@ -383,11 +599,13 @@ async function commitAdding(statusId: string) {
 </script>
 
 <template>
-  <div class="@container flex flex-col">
+  <div ref="listRoot" class="@container flex flex-col">
     <!-- 行の 2 段と列の切り替えは、この根の幅で決める（task-grouped-columns.ts） -->
     <!-- 群どうしの余白も落とし先に含めるので、gap ではなく群の padding で空ける -->
     <section
-      v-for="group in groups"
+      v-for="group in groups.filter(
+        (g) => !hideEmptyGroups || g.isLoading || g.isError || g.total > 0,
+      )"
       :key="group.status.id"
       :data-dnd-status-id="group.status.id"
       class="pb-4 last:pb-0"
@@ -445,7 +663,7 @@ async function commitAdding(statusId: string) {
           <div :inert="collapsed[group.status.id] || undefined">
             <div :class="[TASK_HEADER_GRID, 'border-b text-xs text-muted-foreground']">
               <TaskListSortHeader
-                v-for="column in TASK_LIST_SORT_COLUMNS"
+                v-for="column in TASK_HEADER_COLUMNS"
                 :key="column.id"
                 :column="column"
                 :sorting="sorting"
@@ -468,9 +686,12 @@ async function commitAdding(statusId: string) {
             <div :ref="(el) => registerDndGroup(group.status.id, el)">
               <template v-for="task in dndTasksOf(group)" :key="task.id">
                 <TaskGroupedRow
+                  :ref="(el) => observeRow(group.status.id, task, el)"
                   data-dnd-task
                   :project-key="projectKey"
                   :task="task"
+                  :match="group.matches?.[task.id]"
+                  :show-subtask-toggle="!flat"
                   :statuses="statuses"
                   :project-labels="projectLabels"
                   :members="members"
@@ -478,9 +699,9 @@ async function commitAdding(statusId: string) {
                   :error="errors[task.id]"
                   :comment-pending="!!commentPendingTaskIds?.[task.id]"
                   :selected="selectedTaskId === task.id"
-                  :expanded="!!expandedTaskIds[task.id]"
+                  :expanded="isRowExpanded(group.status.id, task)"
                   @select="selectTask(task.id)"
-                  @toggle:subtasks="toggleSubtasks(task)"
+                  @toggle:subtasks="toggleSubtasks(group.status.id, task)"
                   @open="emit('open', task)"
                   @update:status="(statusId) => emit('update:status', task, statusId)"
                   @update:priority="(priority) => emit('update:priority', task, priority)"
@@ -489,16 +710,18 @@ async function commitAdding(statusId: string) {
                     (userId, checked) => emit('toggle:assignee', task, userId, checked)
                   "
                   @toggle:label="(labelId, checked) => emit('toggle:label', task, labelId, checked)"
+                  :show-block-marks="showBlockMarks"
+                  @edit-blocking="emit('editBlocking', task)"
                   :members-state="membersState"
                   :on-comment="(body: string) => onComment(task, body)"
                 />
                 <TaskSubtaskBranch
-                  v-if="expandedTaskIds[task.id]"
+                  v-if="!flat && shouldMountBranch(group.status.id, task)"
                   :project-key="projectKey"
                   :parent-task="task"
                   :filters="{
                     status_id: group.status.id,
-                    label_id: labelId ?? undefined,
+                    ...subtaskFilters,
                     is_archived: false,
                   }"
                   :tenant-id="tenantId"
@@ -511,6 +734,10 @@ async function commitAdding(statusId: string) {
                   :errors="errors"
                   :comment-pending-task-ids="commentPendingTaskIds"
                   :on-comment="onComment"
+                  :implicit="isImplicitBranch(task)"
+                  :show-block-marks="showBlockMarks"
+                  @edit-blocking="emit('editBlocking', $event)"
+                  @empty="(empty) => setBranchEmpty(group.status.id, task, empty)"
                   @collapse="expandedTaskIds = { ...expandedTaskIds, [task.id]: false }"
                   @open="emit('open', $event)"
                   @update:status="(child, statusId) => emit('update:status', child, statusId)"

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { PhInfo } from '@phosphor-icons/vue';
-import { computed } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import SettingToggleList from '@/components/settings/SettingToggleList.vue';
 import { Button } from '@koyori-app/ui-vue';
 import { useHydrated } from '@/composables/useHydrated';
+import { clearTrustedHosts, trustedHosts } from '@/lib/external-link';
 import { defaultValues } from '@/lib/local-settings';
 import { PREFERENCE_TABLE, type PreferenceKey } from '@/lib/preferences';
 import { useExperimentsStore } from '@/stores/experiments';
@@ -22,6 +23,14 @@ const hiddenEnabledCount = computed(() =>
     ? Object.values(experiments.values).filter(Boolean).length
     : 0,
 );
+
+// 外部のサイトを開く前の確認を省くドメインの数（リンクの確認のダイアログで覚えたもの）
+const trustedHostCount = ref(0);
+onMounted(() => (trustedHostCount.value = trustedHosts().length));
+function forgetTrustedHosts() {
+  clearTrustedHosts();
+  trustedHostCount.value = 0;
+}
 
 // 値の型は項目ごとに違う（切り替えは真偽、選び肢は value）。SettingToggleList が項目に合う値を渡す
 function change(key: string, value: boolean | string) {
@@ -52,6 +61,23 @@ function change(key: string, value: boolean | string) {
         :disabled="!ready"
         label="すべて既定に戻す"
         @click="store.resetAll()"
+      />
+    </div>
+
+    <div class="flex items-start justify-between gap-4 rounded-lg border p-4" data-trusted-hosts>
+      <div class="flex min-w-0 flex-col gap-1">
+        <p class="text-sm font-medium">確認せずに開くドメイン</p>
+        <p class="text-muted-foreground text-sm">
+          外部のサイトへのリンクを開くとき、確認を省くと選んだドメインが
+          {{ trustedHostCount }} 件あります。
+        </p>
+      </div>
+      <Button
+        variant="tertiary"
+        :disabled="trustedHostCount === 0"
+        label="すべて消す"
+        class="shrink-0"
+        @click="forgetTrustedHosts"
       />
     </div>
   </div>

@@ -15,15 +15,14 @@ use sea_orm::{
 };
 
 use crate::error::AppError;
+use entity::reactions::TargetType;
+use entity::users::AccountKind;
 use entity::{reactions, task_comments, tasks, users};
 
 /// 1 対象あたりの絵文字の種類の上限。
 pub const MAX_EMOJI_KINDS_PER_TARGET: usize = 20;
 /// 集計に載せる人数の上限。全員は `users_of` で引く。
 pub const SUMMARY_USERS_LIMIT: usize = 5;
-
-const TARGET_TASK: &str = "task";
-const TARGET_COMMENT: &str = "comment";
 
 /// リアクションを付ける先。
 #[derive(Clone, Copy, Debug)]
@@ -33,10 +32,10 @@ pub enum ReactionTarget {
 }
 
 impl ReactionTarget {
-    fn type_str(self) -> &'static str {
+    fn target_type(self) -> TargetType {
         match self {
-            Self::Task(_) => TARGET_TASK,
-            Self::Comment(_) => TARGET_COMMENT,
+            Self::Task(_) => TargetType::Task,
+            Self::Comment(_) => TargetType::Comment,
         }
     }
 
@@ -48,7 +47,7 @@ impl ReactionTarget {
 
     fn condition(self) -> Condition {
         Condition::all()
-            .add(reactions::Column::TargetType.eq(self.type_str()))
+            .add(reactions::Column::TargetType.eq(self.target_type()))
             .add(reactions::Column::TargetId.eq(self.id()))
     }
 }
@@ -128,7 +127,7 @@ pub async fn add(
     reactions::Entity::insert(reactions::ActiveModel {
         id: Set(Uuid::new_v4()),
         task_id: Set(task_id),
-        target_type: Set(target.type_str().to_owned()),
+        target_type: Set(target.target_type()),
         target_id: Set(target.id()),
         user_id: Set(user_id),
         emoji: Set(emoji.to_owned()),
@@ -215,12 +214,61 @@ pub async fn summaries_for_task<C: ConnectionTrait>(
     task_id: Uuid,
     viewer_id: Uuid,
 ) -> Result<Vec<ReactionSummary>, AppError> {
-    let rows = load_rows(db, ReactionTarget::Task(task_id).condition()).await?;
-    let drafts = aggregate(rows.iter(), viewer_id);
-    let names = load_user_names(db, drafts.iter().flat_map(|d| d.shown.iter().copied())).await?;
-    Ok(drafts
+    Ok(summaries_for_tasks(db, &[task_id], viewer_id)
+        .await?
+        .remove(&task_id)
+        .unwrap_or_default())
+}
+
+/// 複数タスク本体のリアクションを、行 1 回・ユーザー 1 回の問い合わせでまとめて引く。
+/// 返すのはタスク id ごとの一覧（各一覧は 1 件ずつ引いた時と同じ並び）。
+/// リアクションの無いタスクは空の一覧になる。タスクが 0 件なら問い合わせない。
+pub async fn summaries_for_tasks<C: ConnectionTrait>(
+    db: &C,
+    task_ids: &[Uuid],
+    viewer_id: Uuid,
+) -> Result<HashMap<Uuid, Vec<ReactionSummary>>, AppError> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = load_rows(
+        db,
+        Condition::all()
+            .add(reactions::Column::TargetType.eq(TargetType::Task))
+            .add(reactions::Column::TargetId.is_in(task_ids.iter().copied())),
+    )
+    .await?;
+
+    // 行は押した順に届くので、タスクごとに振り分けても各タスクの中の順は保たれる
+    let mut rows_by_task: HashMap<Uuid, Vec<&reactions::Model>> = HashMap::new();
+    for row in &rows {
+        rows_by_task.entry(row.target_id).or_default().push(row);
+    }
+    let drafts_by_task: HashMap<Uuid, Vec<Draft>> = rows_by_task
         .into_iter()
-        .map(|draft| draft.into_summary(&names))
+        .map(|(task_id, rows)| (task_id, aggregate(rows, viewer_id)))
+        .collect();
+
+    let names = load_user_names(
+        db,
+        drafts_by_task
+            .values()
+            .flatten()
+            .flat_map(|d| d.shown.iter().copied()),
+    )
+    .await?;
+    let mut drafts_by_task = drafts_by_task;
+    Ok(task_ids
+        .iter()
+        .map(|task_id| {
+            let summaries = drafts_by_task
+                .remove(task_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|draft| draft.into_summary(&names))
+                .collect();
+            (*task_id, summaries)
+        })
         .collect())
 }
 
@@ -237,7 +285,7 @@ pub async fn summaries_for_comments<C: ConnectionTrait>(
         db,
         Condition::all()
             .add(reactions::Column::TaskId.eq(task_id))
-            .add(reactions::Column::TargetType.eq(TARGET_COMMENT)),
+            .add(reactions::Column::TargetType.eq(TargetType::Comment)),
     )
     .await?;
 
@@ -286,7 +334,7 @@ async fn load_rows<C: ConnectionTrait>(
 async fn load_user_names<C: ConnectionTrait>(
     db: &C,
     user_ids: impl Iterator<Item = Uuid>,
-) -> Result<HashMap<Uuid, (String, Option<String>, String)>, AppError> {
+) -> Result<HashMap<Uuid, (String, Option<String>, AccountKind)>, AppError> {
     let mut user_ids: Vec<Uuid> = user_ids.collect();
     user_ids.sort_unstable();
     user_ids.dedup();
@@ -314,7 +362,7 @@ struct Draft {
 impl Draft {
     fn into_summary(
         self,
-        names: &HashMap<Uuid, (String, Option<String>, String)>,
+        names: &HashMap<Uuid, (String, Option<String>, AccountKind)>,
     ) -> ReactionSummary {
         ReactionSummary {
             emoji: self.emoji,
@@ -370,7 +418,7 @@ mod tests {
         reactions::Model {
             id: Uuid::new_v4(),
             task_id: Uuid::nil(),
-            target_type: TARGET_TASK.into(),
+            target_type: TargetType::Task,
             target_id: Uuid::nil(),
             user_id,
             emoji: emoji.into(),

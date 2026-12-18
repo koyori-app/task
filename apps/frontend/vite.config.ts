@@ -6,8 +6,6 @@ import { sentryVitePlugin } from '@sentry/vite-plugin';
 import { analyzer, unstableRolldownAdapter } from 'vite-bundle-analyzer';
 import { visualizer } from 'rollup-plugin-visualizer';
 
-/// <reference types="@batijs/core/types" />
-
 import { devtools } from '@tanstack/devtools-vite';
 import Inspect from 'vite-plugin-inspect';
 import VueDevTools from 'vite-plugin-vue-devtools';
@@ -144,7 +142,7 @@ function punycodeBuiltinPlugin() {
   };
 }
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   // Standalone build UI (vite build). Embedded client uses +onCreateApp inject.
   plugins: [
     ...getBundleVisualizerPlugins(),
@@ -179,6 +177,15 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/api/, ''),
       },
+      // MCP の OAuth のメタデータ。backend の同じパスへそのまま運ぶ
+      '/.well-known/oauth-protected-resource': {
+        target: buildEnv.API_BASE ?? 'http://localhost:3400',
+        changeOrigin: true,
+      },
+      '/.well-known/oauth-authorization-server': {
+        target: buildEnv.API_BASE ?? 'http://localhost:3400',
+        changeOrigin: true,
+      },
     },
     warmup: {
       clientFiles: [
@@ -190,8 +197,12 @@ export default defineConfig({
   },
   ssr: {
     // SSR の依存を dist/server に同梱し、配布イメージに node_modules を積まずに済ませる
-    // （apps/frontend/Dockerfile）。@zxcvbn-ts は以前から同梱していた
-    noExternal: true,
+    // （apps/frontend/Dockerfile）。dev の module runner は CommonJS の依存をそのまま実行できず
+    // SSR が落ちるので、全部の同梱は build だけにし、dev は以前から同梱していた @zxcvbn-ts に留める
+    noExternal:
+      command === 'build'
+        ? true
+        : ['@zxcvbn-ts/core', '@zxcvbn-ts/language-common', '@zxcvbn-ts/language-ja'],
     // jsdom は __dirname 相対で default-stylesheet.css 等を読むので同梱できない。
     // isomorphic-dompurify ごと外部に残し、Dockerfile がその閉包だけを node_modules に置く。
     // starry-night は実行時に vscode-oniguruma の onig.wasm を node_modules から読むので、同じく外部に残す
@@ -232,6 +243,15 @@ export default defineConfig({
         test: {
           name: 'unit',
           environment: 'happy-dom',
+          // 一つの試験の時間切れの上限を 15 秒にする（vitest の既定は 5 秒）。unit の project にだけ効く。
+          // 何のために: pre-push の hook は frontend の全単体試験を並べて撃つ。Coder の load average が 10〜18 の中では、
+          // 単独なら 1〜4 秒で通る試験が 5 秒を越えて次々に落ちた（#1209 とその後の実測: 5987ms、5118ms、6746ms）。
+          // 一本ずつ上限を足して追うのをやめ、unit の既定を上げる。#1209 で個別に 30 秒にした二本はそのまま残す。
+          // storybook と e2e の上限は変えない。
+          // 何が起きたら戻すか: 全単体試験を並べて撃っても、どの試験も 5 秒を十分下回るようになったら、既定に戻す。
+          testTimeout: 15_000,
+          // 偽の fetch に登録していない通信を試験の失敗にする（TASK-690）
+          setupFiles: ['./src/test-setup/unregistered-fetch.ts'],
           include: [
             'src/**/*.{test,spec}.{ts,tsx}',
             'server/**/*.{test,spec}.{ts,tsx}',
@@ -295,4 +315,4 @@ export default defineConfig({
     ],
     options: { typeAware: true, typeCheck: true },
   },
-});
+}));

@@ -2,7 +2,7 @@
 title: テナントの BOT アカウント
 description: テナントの Admin が作る PAT 専用の自動化アカウント
 status: implemented
-updated: 2026-11-05
+updated: 2026-12-11
 sidebar:
   order: 99
 ---
@@ -22,7 +22,7 @@ CLI の改修は範囲外で、既存の CLI に BOT の PAT を渡して使う�
 BOT は既存の利用者レコードに `account_kind=bot` と `bot_tenant_id` を持つ。
 所属、役割、プロジェクトの明示所属、PAT のスコープ判定を既存の仕組みと共有する。
 BOT の役割は Member 相当まで（テナントでもプロジェクトでも Member か Viewer）に縛る。
-BOT を Admin で作る、BOT を Admin に上げる、BOT を Admin でテナントやプロジェクトに加える操作は 400（`bot-role-too-strong`）で断る。
+BOT を Admin で作る、BOT を Admin に上げる、BOT を Admin でテナントやプロジェクトに加える操作は 400（`bot-role-too-strong`）で断る。テナントの Owner を BOT に渡す操作も同じである。
 自動化に Admin の力が要るようになったら、この上限を緩める余地を残している。
 BOT 自身の PAT では BOT 管理や PAT 発行を行えない。
 BOT は個人用プロジェクト（My Tasks の Inbox）を持たない。個人用プロジェクトのエンドポイントは BOT には 404 を返す。
@@ -78,7 +78,7 @@ BOT の PAT から新しい PAT や BOT を発行することはできない。
 
 BOT の行は CHECK 制約で縛る。宛先は `<利用者 UUID>@bots.task.invalid` に限り、パスワードと TOTP を持たず、プラットフォーム管理者にならない。
 
-列の定義は [m20261106000000_tenant_bots.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261106000000_tenant_bots.rs) にある。
+列の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 
@@ -94,7 +94,7 @@ BOT の管理のエンドポイントは次のとおりである。
 | DELETE | `/v1/tenants/{tenant_id}/bots/{bot_id}/tokens/{token_id}` | PAT の取り消し |
 
 `GET /v1/personal_tokens/me` と、利用者を返す応答は `account_kind` を含む。
-BOT に Admin の役割を渡す要求は 400 を返し、`message` は `bot-role-too-strong` になる。
+BOT に Admin か Owner の役割を渡す要求は 400 を返し、`message` は `bot-role-too-strong` になる。
 
 ## 認可
 

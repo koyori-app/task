@@ -9,7 +9,8 @@ use axum_session_redispool::SessionRedisPool;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, JoinType, QueryFilter,
+    QuerySelect, RelationTrait,
 };
 
 use common::error::AppError;
@@ -18,7 +19,7 @@ use payload::auth_2fa::Login2faResponse;
 
 use crate::auth::AuthError;
 
-async fn user_has_active_2fa(db: &DatabaseConnection, user_id: Uuid) -> Result<bool, AuthError> {
+async fn user_has_active_2fa<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<bool, AuthError> {
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -35,10 +36,35 @@ async fn user_has_active_2fa(db: &DatabaseConnection, user_id: Uuid) -> Result<b
 /// テナントの 2FA 強制（`require_2fa`）を満たすか。TOTP が有効か、パスキーを登録済みなら満たす
 /// （パスキー自体が MFA。docs/dev/features/auth/2fa.md の「テナントの強制」）。
 /// テナントの所属判定と強制の有効化で使うので、handler の `AppError` で返す。
-pub async fn user_satisfies_2fa(db: &DatabaseConnection, user_id: Uuid) -> Result<bool, AppError> {
+pub async fn user_satisfies_2fa<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
     if user_has_active_2fa(db, user_id)
         .await
         .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?
+    {
+        return Ok(true);
+    }
+    Ok(passkeys::Entity::find()
+        .filter(passkeys::Column::UserId.eq(user_id))
+        .one(db)
+        .await?
+        .is_some())
+}
+
+/// [`user_satisfies_2fa`] の、利用者行（`totp_enabled`）を認証時に読み済みの入口向け。
+/// users を読み直さない。TOTP の確認は `totp_enabled` が真のときだけ行う。
+pub async fn user_satisfies_2fa_with<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    totp_enabled: bool,
+) -> Result<bool, AppError> {
+    if totp_enabled
+        && totp_credentials::Entity::find_by_id(user_id)
+            .one(db)
+            .await?
+            .is_some_and(|c| c.is_verified)
     {
         return Ok(true);
     }
@@ -58,16 +84,8 @@ pub async fn user_in_require_2fa_tenant(
     db: &DatabaseConnection,
     user_id: Uuid,
 ) -> Result<bool, AuthError> {
-    let owns_required_tenant = tenants::Entity::find()
-        .filter(tenants::Column::OwnerId.eq(user_id))
-        .filter(tenants::Column::Require2fa.eq(true))
-        .one(db)
-        .await?
-        .is_some();
-    if owns_required_tenant {
-        return Ok(true);
-    }
-    // 2FA 必須は「そのテナントに所属しているか」で決まるので、テナントメンバーを見る（#568）
+    // 2FA 必須は「そのテナントに所属しているか」で決まるので、テナントメンバーを見る（#568）。
+    // オーナーも `Owner` の所属行を持つ
     let member_of_required_tenant = tenant_members::Entity::find()
         .join(JoinType::InnerJoin, tenant_members::Relation::Tenants.def())
         .filter(tenant_members::Column::UserId.eq(user_id))
@@ -123,16 +141,25 @@ pub async fn establish_login_session(
         return Err(AuthError::Forbidden);
     }
     let (requires_2fa, requires_2fa_setup) = login_2fa_flags(db, user).await?;
+    if !(requires_2fa || requires_2fa_setup) {
+        establish_full_session(session, user.id);
+        return Ok(None);
+    }
     session.renew();
     session.set("issued_at_ms", Utc::now().timestamp_millis());
     session.set("user_id", user.id);
-    if requires_2fa || requires_2fa_setup {
-        session.set("half_authed", true);
-        return Ok(Some(Login2faResponse {
-            requires_2fa,
-            requires_2fa_setup,
-        }));
-    }
+    session.set("half_authed", true);
+    Ok(Some(Login2faResponse {
+        requires_2fa,
+        requires_2fa_setup,
+    }))
+}
+
+/// 2FA の要らないログイン（パスキーなど）のセッションを確立する。
+/// `renew` はデータを引き継ぐので、前のログインの半認証を残さないよう `half_authed` を必ず書く。
+pub fn establish_full_session(session: &Session<SessionRedisPool>, user_id: Uuid) {
+    session.renew();
+    session.set("issued_at_ms", Utc::now().timestamp_millis());
+    session.set("user_id", user_id);
     session.set("half_authed", false);
-    Ok(None)
 }

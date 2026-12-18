@@ -8,6 +8,7 @@ use crate::custom_fields::{CustomFieldValueInput, TaskCustomFieldValueResponse};
 use crate::labels::LabelResponse;
 use crate::mentions::{MentionMap, MentionedUser};
 use crate::or_unknown::OrUnknown;
+use crate::task_types::TaskTypeResponse;
 use crate::users::UserSummary;
 use entity::{task_assignees, task_relations, tasks};
 
@@ -39,6 +40,10 @@ pub struct TaskResponse {
     /// 開始予定日（`YYYY-MM-DD`）。計画用の値で、締切との前後関係は検証しない
     #[schema(value_type = Option<String>, format = "date", nullable)]
     pub planned_start_on: Option<NaiveDate>,
+    /// true のとき、担当者全員が自分の分を完了にして初めてタスクが完了になる。
+    /// 古いサーバーの応答には無いので、無ければ false
+    #[serde(default)]
+    pub require_all_assignees_done: bool,
     #[schema(nullable)]
     pub estimated_minutes: Option<i32>,
     pub is_archived: bool,
@@ -47,6 +52,18 @@ pub struct TaskResponse {
     pub created_by: Option<UserSummary>,
     pub assignees: Vec<TaskAssigneeSummary>,
     pub labels: Vec<LabelResponse>,
+    /// タスクの種別。未設定なら null。古いサーバーの応答には無いので、無ければ null
+    #[serde(default)]
+    #[schema(nullable)]
+    pub task_type: Option<TaskTypeResponse>,
+    /// このタスクを止めている未完了の blocker（`seq_id` 昇順）。`is:blocked` に当たるタスクだけ
+    /// 非空になる。タスク自身が完了なら空。古いサーバーの応答には無いので、無ければ空
+    #[serde(default)]
+    pub blockers: Vec<TaskBlockerRef>,
+    /// このタスクが止めている未完了タスクの件数。`is:blocking` に当たるタスクだけ 1 以上。
+    /// 古いサーバーの応答には無いので、無ければ 0
+    #[serde(default)]
+    pub blocking_count: u64,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: DateTime<Utc>,
     #[schema(value_type = String, format = "date-time")]
@@ -57,10 +74,22 @@ pub struct TaskResponse {
     pub deleted_at: Option<DateTime<Utc>>,
 }
 
+/// 一覧の行に出す blocker の参照。表示名は一覧側のプロジェクトキーと `seq_id` から作る
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TaskBlockerRef {
+    #[schema(value_type = String, format = "uuid")]
+    pub id: Uuid,
+    pub seq_id: i32,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema, serde::Deserialize)]
 pub struct TaskAssigneeSummary {
     pub role: String,
     pub user: UserSummary,
+    /// 担当者が自分の分を完了にした時刻。未完了なら null。古いサーバーの応答には無い
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = "date-time", nullable)]
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 impl TaskResponse {
@@ -69,6 +98,9 @@ impl TaskResponse {
         created_by: Option<UserSummary>,
         assignees: Vec<TaskAssigneeSummary>,
         labels: Vec<LabelResponse>,
+        task_type: Option<TaskTypeResponse>,
+        blockers: Vec<TaskBlockerRef>,
+        blocking_count: u64,
     ) -> Self {
         Self {
             id: model.id,
@@ -85,11 +117,15 @@ impl TaskResponse {
             soft_deadline: model.soft_deadline.map(|dt| dt.with_timezone(&Utc)),
             hard_deadline: model.hard_deadline.map(|dt| dt.with_timezone(&Utc)),
             planned_start_on: model.planned_start_on,
+            require_all_assignees_done: model.require_all_assignees_done,
             estimated_minutes: model.estimated_minutes,
             is_archived: model.is_archived,
             created_by,
             assignees,
             labels,
+            task_type,
+            blockers,
+            blocking_count,
             created_at: model.created_at.with_timezone(&Utc),
             updated_at: model.updated_at.with_timezone(&Utc),
             completed_at: model.completed_at.map(|dt| dt.with_timezone(&Utc)),
@@ -109,6 +145,13 @@ pub struct AssigneeInput {
 /// frontend のタスク詳細 `+data.ts` の `MAX_DESCRIPTION_LENGTH` を同じ値に手で合わせる。
 pub const MAX_DESCRIPTION_LEN: u64 = 100_000;
 
+/// 担当者全員の完了が必要なタスクで、未完了の担当者が残るまま完了へ移そうとしたときの 409 の message
+pub const ASSIGNEES_NOT_DONE: &str = "assignees-not-done";
+/// `require_all_assignees_done` が off のタスクで担当者の完了を操作したときの 409 の message
+pub const COMPLETION_NOT_REQUIRED: &str = "completion-not-required";
+/// 完了済みのタスクで担当者の完了を取り消そうとしたときの 409 の message
+pub const TASK_ALREADY_DONE: &str = "task-already-done";
+
 #[derive(Validate, Deserialize, ToSchema, serde::Serialize)]
 pub struct CreateTaskRequest {
     #[validate(length(min = 1, max = 255))]
@@ -126,6 +169,9 @@ pub struct CreateTaskRequest {
     pub parent_task_id: Option<Uuid>,
     #[schema(value_type = Option<String>, format = "uuid")]
     pub milestone_id: Option<Uuid>,
+    /// タスクの種別。同じプロジェクトの種別だけ指定できる（別のプロジェクトの種別は 404）
+    #[schema(value_type = Option<String>, format = "uuid")]
+    pub task_type_id: Option<Uuid>,
     #[schema(value_type = Option<String>, format = "uuid")]
     pub sprint_id: Option<Uuid>,
     #[schema(value_type = Option<String>, format = "date-time")]
@@ -137,6 +183,9 @@ pub struct CreateTaskRequest {
     pub planned_start_on: Option<NaiveDate>,
     #[validate(range(min = 1))]
     pub estimated_minutes: Option<i32>,
+    /// 担当者全員の完了を必須にする。true で完了ステータスを指定すると 409
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_all_assignees_done: bool,
     #[serde(default)]
     pub assignees: Vec<AssigneeInput>,
     #[serde(default)]
@@ -168,6 +217,12 @@ pub struct UpdateTaskRequest {
     pub milestone_id: Option<Uuid>,
     #[serde(default)]
     pub clear_milestone_id: bool,
+    /// タスクの種別。同じプロジェクトの種別だけ指定できる（別のプロジェクトの種別は 404）
+    #[schema(value_type = Option<String>, format = "uuid")]
+    pub task_type_id: Option<Uuid>,
+    /// true で種別を外す。`task_type_id` と同時に指定すると外すほうが優先される
+    #[serde(default)]
+    pub clear_task_type_id: bool,
     #[schema(value_type = Option<String>, format = "uuid")]
     pub sprint_id: Option<Uuid>,
     #[serde(default)]
@@ -184,6 +239,9 @@ pub struct UpdateTaskRequest {
     pub planned_start_on: Option<NaiveDate>,
     #[serde(default)]
     pub clear_planned_start_on: bool,
+    /// 担当者全員の完了を必須にするかどうか。off にすると全員の完了を消す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_all_assignees_done: Option<bool>,
     #[validate(range(min = 1))]
     pub estimated_minutes: Option<i32>,
     #[serde(default)]
@@ -205,6 +263,10 @@ pub struct UpdateTaskRequest {
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListTasksQuery {
+    /// 一覧の条件式。空は条件なし。
+    pub q: Option<String>,
+    /// due: の今日を決める IANA タイムゾーン（既定 UTC）。
+    pub timezone: Option<String>,
     pub status_id: Option<Uuid>,
     /// 優先度で絞り込む。`critical_fire` / `critical` / `high` / `medium` / `low` / `trivial` のいずれか。
     ///
@@ -212,10 +274,17 @@ pub struct ListTasksQuery {
     /// `High` のような綴りや未知の値は 400 になる
     pub priority: Option<String>,
     pub assignee_id: Option<Uuid>,
+    /// `true` で担当者が 1 人もいないタスクだけを返す。役割は問わない。
+    ///
+    /// `assignee_id` と同時には指定できない（400）
+    #[serde(default)]
+    pub unassigned: bool,
     /// 作成者のユーザー ID。指定するとその人が作ったタスクだけを返す
     pub created_by: Option<Uuid>,
     pub label_id: Option<Uuid>,
     pub milestone_id: Option<Uuid>,
+    /// 種別で絞り込む
+    pub task_type_id: Option<Uuid>,
     pub sprint_id: Option<Uuid>,
     pub parent_task_id: Option<Uuid>,
     /// 開始予定日がこの日以降のタスクだけを返す（両端含む、`YYYY-MM-DD`）。
@@ -258,6 +327,9 @@ fn default_limit() -> u64 {
 
 #[derive(Serialize, ToSchema, serde::Deserialize)]
 pub struct TaskListResponse {
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    #[schema(value_type = std::collections::HashMap<String, crate::task_query::TaskSearchMatch>)]
+    pub matches: std::collections::HashMap<Uuid, crate::task_query::TaskSearchMatch>,
     pub tasks: Vec<TaskResponse>,
     /// 絞り込み後の総数。件数の表示とページ番号の算出に使う。
     /// **「まだ残っているか」の判断には使わない**（取得中に動くので終わらなくなる）
@@ -266,6 +338,18 @@ pub struct TaskListResponse {
     /// `cursor` を渡していない要求でも返すので、先頭ページから継いでいける
     #[schema(required, nullable)]
     pub next_cursor: Option<String>,
+}
+
+/// 表示用 ID で引いたタスク（`GET /v1/tenants/by-display-id/{display_id}/projects/by-key/{project_key}/tasks/{id}`）。
+///
+/// タスク取得と同じ [`TaskDetailResponse`] に、解決したテナントの ID を足す（プロジェクトの ID は
+/// `project_id` にある）。表示用 ID からの解決を、続く要求で繰り返さずに済む。
+#[derive(Serialize, ToSchema, serde::Deserialize)]
+pub struct TaskByDisplayIdsResponse {
+    /// テナントの ID
+    pub tenant_id: Uuid,
+    #[serde(flatten)]
+    pub task: TaskDetailResponse,
 }
 
 #[derive(Serialize, ToSchema, serde::Deserialize)]
@@ -281,6 +365,11 @@ pub struct TaskDetailResponse {
     #[serde(default)]
     #[schema(required)]
     pub reactions: Vec<crate::reactions::ReactionSummary>,
+    /// 添付ファイル（`GET /tasks/{id}/attachments` と同じ要素。新しい順）。
+    /// タスク一覧（`GET /tasks`）には載せない。
+    #[serde(default)]
+    #[schema(required)]
+    pub attachments: Vec<crate::task_extensions::TaskAttachmentResponse>,
 }
 
 /// 一括作成の 1 リクエストあたりの上限件数（handler の `BULK_MAX_TASKS` と同じ値）。
@@ -324,6 +413,9 @@ pub struct TaskAssigneeResponse {
     pub role: String,
     #[schema(value_type = String, format = "date-time")]
     pub assigned_at: DateTime<Utc>,
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = "date-time", nullable)]
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 impl From<task_assignees::Model> for TaskAssigneeResponse {
@@ -334,11 +426,12 @@ impl From<task_assignees::Model> for TaskAssigneeResponse {
             user_id: model.user_id,
             role: model.role,
             assigned_at: model.assigned_at.with_timezone(&Utc),
+            completed_at: model.completed_at.map(|dt| dt.with_timezone(&Utc)),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TaskRelationResponse {
     #[schema(value_type = String, format = "uuid")]
     pub id: Uuid,
@@ -361,14 +454,14 @@ impl From<task_relations::Model> for TaskRelationResponse {
     }
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct RelationEntry {
     pub relation_id: Uuid,
     #[serde(flatten)]
     pub task: TaskResponse,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct TaskRelationsResponse {
     #[schema(required, nullable)]
     pub parent: Option<TaskResponse>,
@@ -377,9 +470,117 @@ pub struct TaskRelationsResponse {
     pub blocked_by: Vec<RelationEntry>,
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Serialize, Deserialize, ToSchema)]
 pub struct AddRelationRequest {
     #[serde(rename = "type")]
     pub relation_type: String,
     pub target_task_id: Uuid,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UUID: &str = "11111111-1111-1111-1111-111111111111";
+
+    /// 担当者ごとの完了を知らない古いサーバーの応答も、CLI が読める。
+    #[test]
+    fn reads_responses_without_the_completion_fields() {
+        let assignee: TaskAssigneeSummary = serde_json::from_value(serde_json::json!({
+            "role": "assignee",
+            "user": { "id": UUID, "username": "alice", "avatar_url": null },
+        }))
+        .expect("assignee without completed_at");
+        assert!(assignee.completed_at.is_none());
+
+        let task: TaskResponse = serde_json::from_value(serde_json::json!({
+            "id": UUID,
+            "project_id": UUID,
+            "seq_id": 1,
+            "title": "t",
+            "description": null,
+            "status_id": UUID,
+            "priority": "medium",
+            "progress_pct": 0,
+            "parent_task_id": null,
+            "milestone_id": null,
+            "sprint_id": null,
+            "soft_deadline": null,
+            "hard_deadline": null,
+            "planned_start_on": null,
+            "estimated_minutes": null,
+            "is_archived": false,
+            "created_by": null,
+            "assignees": [],
+            "labels": [],
+            "created_at": "2026-11-01T00:00:00Z",
+            "updated_at": "2026-11-01T00:00:00Z",
+            "completed_at": null,
+            "deleted_at": null,
+        }))
+        .expect("task without require_all_assignees_done");
+        assert!(!task.require_all_assignees_done);
+        // 種別を知らない古いサーバーの応答も読める
+        assert!(task.task_type.is_none());
+        // ブロック関係を知らない古いサーバーの応答も読める
+        assert!(task.blockers.is_empty());
+        assert_eq!(task.blocking_count, 0);
+    }
+
+    /// `task_type` を埋め込んだ応答は、種別の定義ごと読める。
+    #[test]
+    fn reads_responses_with_a_task_type() {
+        let task: TaskResponse = serde_json::from_value(serde_json::json!({
+            "id": UUID,
+            "project_id": UUID,
+            "seq_id": 1,
+            "title": "t",
+            "description": null,
+            "status_id": UUID,
+            "priority": "medium",
+            "progress_pct": 0,
+            "parent_task_id": null,
+            "milestone_id": null,
+            "sprint_id": null,
+            "soft_deadline": null,
+            "hard_deadline": null,
+            "planned_start_on": null,
+            "estimated_minutes": null,
+            "is_archived": false,
+            "created_by": null,
+            "assignees": [],
+            "labels": [],
+            "task_type": {
+                "id": UUID,
+                "project_id": UUID,
+                "name": "バグ",
+                "color": "#ef4444",
+                "position": 1,
+            },
+            "created_at": "2026-11-01T00:00:00Z",
+            "updated_at": "2026-11-01T00:00:00Z",
+            "completed_at": null,
+            "deleted_at": null,
+        }))
+        .expect("task with task_type");
+        let task_type = task.task_type.expect("task_type");
+        assert_eq!(task_type.name, "バグ");
+        assert_eq!(task_type.position, 1);
+    }
+
+    /// 追加した設定は、使わないかぎり送らない（古いサーバーへの要求を変えない）。
+    #[test]
+    fn omits_the_unused_rule_when_sending() {
+        let create = serde_json::json!({ "title": "t", "status_id": UUID });
+        let create: CreateTaskRequest = serde_json::from_value(create).expect("create");
+        assert!(!create.require_all_assignees_done);
+        let sent = serde_json::to_value(&create).expect("serialize create");
+        assert!(sent.get("require_all_assignees_done").is_none());
+
+        let update: UpdateTaskRequest =
+            serde_json::from_value(serde_json::json!({})).expect("update");
+        assert!(update.require_all_assignees_done.is_none());
+        let sent = serde_json::to_value(&update).expect("serialize update");
+        assert!(sent.get("require_all_assignees_done").is_none());
+    }
 }

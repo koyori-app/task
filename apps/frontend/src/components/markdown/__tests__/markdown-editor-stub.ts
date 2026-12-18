@@ -11,13 +11,21 @@ import { defineComponent, h } from 'vue';
  *
  * 使い方 (import より前に置くこと。vi.mock は巻き上げられる):
  *   vi.mock('@/components/markdown/MarkdownEditor.vue', async () => ({
+ *     // 遅延読み込み（defineAsyncComponent）が default を取り出せるよう、モジュールと示す
+ *     __esModule: true,
  *     default: (await import('@/components/markdown/__tests__/markdown-editor-stub')).default,
  *   }));
  */
 export default defineComponent({
   name: 'MarkdownEditorStub',
-  props: { modelValue: { type: String, default: '' } },
-  emits: ['update:modelValue', 'blur', 'keydown'],
+  props: {
+    modelValue: { type: String, default: '' },
+    // 貼り付けたファイルのアップロード（実物の挙動は paste-upload-extension の単体テストと story が見る）。
+    // 呼び出し側のテストは、この代役から `update:uploading` を emit して送信・保存の抑止を見る
+    uploadFile: { type: Function, default: undefined },
+    uploadScope: { type: String, default: undefined },
+  },
+  emits: ['update:modelValue', 'blur', 'keydown', 'update:uploading'],
   setup(props, { emit, attrs, expose }) {
     expose({ focus: () => {} });
     return () =>

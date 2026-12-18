@@ -5,21 +5,29 @@ import { refDebounced } from '@vueuse/core';
 import { computed, nextTick, onMounted, ref } from 'vue';
 
 import { Button, Input } from '@koyori-app/ui-vue';
-import { GET_TASK_PATH } from '@/composables/useTaskDetail';
-import { fetchClient, taskSearchQueryOptions } from '@/lib/api-vue-query';
+import { GET_TASK_PATH, fetchTask } from '@/lib/task-query';
+import type { TenantUuid, ProjectUuid } from '@/lib/api-ids';
+import { taskSearchQueryOptions } from '@/lib/api-vue-query';
 import { taskSeqKey } from '@/lib/task-display';
 
 const SEARCH_DEBOUNCE_MS = 300;
 const SEARCH_LIMIT = 20;
 
-const props = defineProps<{
-  tenantId: string | null | undefined;
-  projectId: string | null | undefined;
-  projectKey: string;
-  /** 候補から除くタスク。深い子孫までは手元に無いので、残りは backend の 409 に任せる */
-  excludeTaskIds: string[];
-  disabled: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    tenantId: string | null | undefined;
+    projectId: string | null | undefined;
+    projectKey: string;
+    /** 候補から除くタスク。深い子孫までは手元に無いので、残りは backend の 409 に任せる */
+    excludeTaskIds: string[];
+    disabled: boolean;
+    /** 入力欄の aria-label。既定は親タスク用 */
+    inputLabel?: string;
+    /** 閉じるボタンの aria-label。既定は親タスク用 */
+    cancelLabel?: string;
+  }>(),
+  { inputLabel: '親にするタスクを検索', cancelLabel: '親タスクの選択をやめる' },
+);
 
 const emit = defineEmits<{
   select: [taskId: string];
@@ -52,21 +60,13 @@ const typedSeqKey = computed(() => {
 const keyQuery = useQuery(
   computed(() => {
     const path = {
-      tenant_id: props.tenantId ?? '',
-      project_id: props.projectId ?? '',
+      tenant_id: (props.tenantId ?? '') as TenantUuid,
+      project_id: (props.projectId ?? '') as ProjectUuid,
       id: typedSeqKey.value ?? '',
     };
     return {
       queryKey: ['get', GET_TASK_PATH, { params: { path } }],
-      queryFn: async ({ signal }: { signal: AbortSignal }) => {
-        const { data, error, response } = await fetchClient.GET(GET_TASK_PATH, {
-          params: { path },
-          signal,
-        });
-        if (response.status === 404) return null;
-        if (error) throw error;
-        return data;
-      },
+      queryFn: ({ signal }: { signal: AbortSignal }) => fetchTask({ path }, signal),
       enabled: canFetch.value && !!typedSeqKey.value,
       retry: false,
     };
@@ -107,7 +107,7 @@ onMounted(async () => {
       <Input
         ref="inputRef"
         class="min-w-0 flex-1"
-        aria-label="親にするタスクを検索"
+        :aria-label="inputLabel"
         placeholder="キーまたはタイトルで検索"
         autocomplete="off"
         :value="query"
@@ -118,7 +118,7 @@ onMounted(async () => {
         type="button"
         variant="ghost"
         class="shrink-0"
-        ariaLabel="親タスクの選択をやめる"
+        :ariaLabel="cancelLabel"
         @click="emit('cancel')"
       >
         <template #icon><X class="size-4" aria-hidden="true" /></template>

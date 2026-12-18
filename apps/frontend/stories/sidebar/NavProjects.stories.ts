@@ -17,6 +17,7 @@ const projects: ProjectNavItem[] = [
     description: 'Shared',
     key: 'design',
     is_personal: false,
+    inherit_tenant_members: true,
     icon_emoji: null,
     icon_url: null,
     personal_owner_id: null,
@@ -28,6 +29,7 @@ const projects: ProjectNavItem[] = [
     description: 'Personal',
     key: 'my',
     is_personal: true,
+    inherit_tenant_members: true,
     icon_emoji: '✅',
     icon_url: null,
     personal_owner_id: '00000000-0000-4000-8000-000000000099',
@@ -40,6 +42,8 @@ type StoryState = {
   error?: boolean;
   /** アイコンだけの表示（広い画面で畳んだサイドバー） */
   rail?: boolean;
+  /** プロジェクトを作れる人（テナントのオーナーと Admin）か */
+  canCreate?: boolean;
 };
 
 const renderWithState = (state: StoryState) => () => ({
@@ -59,6 +63,7 @@ const renderWithState = (state: StoryState) => () => ({
           :projects="state.projects"
           :loading="state.loading ?? false"
           :error="state.error ?? false"
+          :can-create="state.canCreate ?? false"
           @retry="onRetry"
         />
       </Sidebar>
@@ -76,24 +81,32 @@ export default meta;
 type Story = StoryObj;
 
 export const ProjectList: Story = {
-  render: renderWithState({ projects }),
+  render: renderWithState({ projects, canCreate: true }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByText('Design Engineering')).toBeInTheDocument();
-    // 行クリックで展開 → タスク/ラベル/設定の子リンク
+    // 行クリックで展開 → タスク/設定の子リンク
     await userEvent.click(canvas.getByRole('button', { name: /Design Engineering/ }));
     await expect(canvas.getByRole('link', { name: 'タスク' })).toHaveAttribute(
       'href',
       '/acme/projects/design/tasks',
     );
-    await expect(canvas.getByRole('link', { name: 'ラベル' })).toHaveAttribute(
-      'href',
-      '/acme/projects/design/labels',
-    );
     await expect(canvas.getByRole('link', { name: '設定' })).toHaveAttribute(
       'href',
       '/acme/projects/design/settings',
     );
+    // 作れる人には見出し横の「+」が出る
+    await expect(canvas.getByRole('button', { name: 'プロジェクトを作成' })).toBeInTheDocument();
+  },
+};
+
+/** テナントの Member など、プロジェクトを作れない人。見出し横の「+」を出さない */
+export const MemberWithoutCreate: Story = {
+  render: renderWithState({ projects }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByText('Design Engineering')).toBeInTheDocument();
+    await expect(canvas.queryByRole('button', { name: /プロジェクトを作成/ })).toBeNull();
   },
 };
 
@@ -111,6 +124,29 @@ export const Rail: Story = {
   },
 };
 
+/**
+ * レールで開いたプロジェクトは、見出しと中の項目を角丸の帯で囲み、ほかのアイコンと見分けられるようにする。
+ * 閉じたプロジェクトには帯を付けない。
+ */
+export const RailProjectOpen: Story = {
+  render: renderWithState({ projects, rail: true }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const trigger = canvas.getByRole('button', { name: 'Design Engineering' });
+    const group = trigger.closest('[data-project-group]') as HTMLElement;
+    const other = canvas
+      .getByRole('button', { name: 'My Tasks' })
+      .closest('[data-project-group]') as HTMLElement;
+    const transparent = 'rgba(0, 0, 0, 0)';
+    await expect(getComputedStyle(group).backgroundColor).toBe(transparent);
+
+    await userEvent.click(trigger);
+    await expect(canvas.getByRole('link', { name: 'タスク' })).toBeInTheDocument();
+    await expect(getComputedStyle(group).backgroundColor).not.toBe(transparent);
+    await expect(getComputedStyle(other).backgroundColor).toBe(transparent);
+  },
+};
+
 export const Loading: Story = {
   render: renderWithState({ projects: [], loading: true }),
   play: async ({ canvasElement }) => {
@@ -120,7 +156,7 @@ export const Loading: Story = {
 };
 
 export const Empty: Story = {
-  render: renderWithState({ projects: [] }),
+  render: renderWithState({ projects: [], canCreate: true }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.getByText('プロジェクトはまだありません。')).toBeInTheDocument();

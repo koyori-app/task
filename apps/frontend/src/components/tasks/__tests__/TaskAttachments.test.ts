@@ -308,12 +308,10 @@ describe('TaskAttachments', () => {
     await wrapper.setProps({ taskId: 'TASK-2' });
     await flushPromises();
     expect(wrapper.text()).not.toContain('はアップロード済みです');
-    expect(
-      wrapper
-        .findAll('button')
-        .find((button) => button.text() === 'ファイルを添付')!
-        .attributes('disabled'),
-    ).toBeUndefined();
+    // 入口（説明の見出しの 📎）は消費側にある。別のタスクでは選択を開ける
+    const picker = vi.spyOn(fileInput.element as HTMLInputElement, 'click');
+    (wrapper.vm as unknown as { openPicker: () => void }).openPicker();
+    expect(picker).toHaveBeenCalledOnce();
 
     // 元のタスクへ戻れば、元のタスクへの紐付けを再試行できる
     await wrapper.setProps({ taskId: 'TASK-1' });
@@ -363,15 +361,19 @@ describe('TaskAttachments', () => {
     });
     await fileInput.trigger('change');
     await flushPromises();
-    expect(wrapper.text()).toContain('アップロード中…');
+    // 進行中かどうかは、入口（📎）を置く消費側へ uploading で渡す
+    const exposed = wrapper.vm as unknown as { uploading: boolean; openPicker: () => void };
+    expect(exposed.uploading).toBe(true);
+    const picker = vi.spyOn(fileInput.element as HTMLInputElement, 'click');
+    exposed.openPicker();
+    expect(picker).not.toHaveBeenCalled();
 
     // TASK-1 のアップロード中に TASK-2 へ切り替えると、TASK-2 では添付できる
     await wrapper.setProps({ taskId: 'TASK-2' });
     await flushPromises();
-    const attachButton = wrapper
-      .findAll('button')
-      .find((button) => button.text() === 'ファイルを添付');
-    expect(attachButton?.attributes('disabled')).toBeUndefined();
+    expect(exposed.uploading).toBe(false);
+    exposed.openPicker();
+    expect(picker).toHaveBeenCalledOnce();
 
     // TASK-1 の失敗は TASK-2 の欄に出さず、TASK-1 へ戻ったときに出す
     failUpload();
@@ -393,39 +395,162 @@ describe('TaskAttachments', () => {
     expect(wrapper.get('[role="alert"]').text()).toContain('アップロードできませんでした');
   });
 
-  it('shows who may detach when the API rejects with 403', async () => {
-    vi.stubGlobal('fetch', async (request: Request) => {
-      if (request.method === 'GET' && request.url.endsWith('/attachments')) {
-        return Response.json({
-          attachments: [
-            {
-              id: 'attachment-1',
-              drive_file_id: 'file-1',
-              name: 'memo.txt',
-              mime_type: 'text/plain',
-              size: 5,
-              url: '/v1/drive/files/file-1/content',
-              created_at: '2026-10-01T00:00:00Z',
-            },
-          ],
-        });
-      }
-      if (request.method === 'DELETE') {
-        return Response.json({ message: 'forbidden' }, { status: 403 });
-      }
-      return Response.json({ message: 'not found' }, { status: 404 });
+  describe('添付の解除', () => {
+    const ME = 'user-me';
+    function row(id: string, name: string, createdBy?: string) {
+      return {
+        id,
+        drive_file_id: `file-${id}`,
+        name,
+        mime_type: 'text/plain',
+        size: 5,
+        url: `/v1/drive/files/file-${id}/content`,
+        created_at: '2026-10-01T00:00:00Z',
+        ...(createdBy ? { created_by: createdBy } : {}),
+      };
+    }
+    function stubApi(
+      attachments: ReturnType<typeof row>[],
+      onDelete: () => Response | Promise<Response> = () => new Response(null, { status: 204 }),
+    ) {
+      const deletes: string[] = [];
+      vi.stubGlobal('fetch', async (request: Request) => {
+        if (request.method === 'GET' && request.url.endsWith('/attachments')) {
+          return Response.json({ attachments });
+        }
+        if (request.method === 'DELETE') {
+          deletes.push(new URL(request.url).pathname);
+          return onDelete();
+        }
+        return Response.json({ message: 'not found' }, { status: 404 });
+      });
+      return deletes;
+    }
+    function mountAttachments(extra: { currentUserId?: string | null; isTenantAdmin?: boolean }) {
+      return mount(TaskAttachments, {
+        props: { tenantId: 'tenant-1', projectId: 'project-1', taskId: 'TASK-1', ...extra },
+        global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] },
+      });
+    }
+    const detachSelector = (name: string) => `button[aria-label="${name} の添付を解除"]`;
+    function confirmButton(wrapper: ReturnType<typeof mountAttachments>, label: string) {
+      const button = wrapper.findAll('dialog button').find((b) => b.text() === label);
+      if (!button) throw new Error(`button "${label}" not found`);
+      return button;
+    }
+
+    it('他人が付けた添付には解除ボタンを出さず、自分が付けた添付には出す', async () => {
+      stubApi([row('1', 'mine.txt', ME), row('2', 'theirs.txt', 'user-other')]);
+      const wrapper = mountAttachments({ currentUserId: ME });
+      await flushPromises();
+
+      expect(wrapper.find(detachSelector('mine.txt')).exists()).toBe(true);
+      expect(wrapper.find(detachSelector('theirs.txt')).exists()).toBe(false);
     });
 
-    const wrapper = mount(TaskAttachments, {
-      props: { tenantId: 'tenant-1', projectId: 'project-1', taskId: 'TASK-1' },
-      global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] },
-    });
-    await flushPromises();
-    await wrapper.get('button[aria-label="memo.txt の添付を解除"]').trigger('click');
-    await flushPromises();
+    it('テナントのオーナーと Admin には、他人が付けた添付にも出す', async () => {
+      stubApi([row('2', 'theirs.txt', 'user-other')]);
+      const wrapper = mountAttachments({ currentUserId: ME, isTenantAdmin: true });
+      await flushPromises();
 
-    expect(wrapper.get('[role="alert"]').text()).toContain('作成者またはテナントオーナーのみ');
-    expect(wrapper.text()).toContain('memo.txt');
+      expect(wrapper.find(detachSelector('theirs.txt')).exists()).toBe(true);
+    });
+
+    it('作成者の分からない行（古いサーバー）や利用者が分からない間は、オーナーと Admin 以外に出さない', async () => {
+      stubApi([row('1', 'legacy.txt'), row('2', 'mine.txt', ME)]);
+      const wrapper = mountAttachments({ currentUserId: ME });
+      await flushPromises();
+      expect(wrapper.find(detachSelector('legacy.txt')).exists()).toBe(false);
+
+      await wrapper.setProps({ currentUserId: null });
+      expect(wrapper.find(detachSelector('mine.txt')).exists()).toBe(false);
+
+      await wrapper.setProps({ isTenantAdmin: true });
+      expect(wrapper.find(detachSelector('legacy.txt')).exists()).toBe(true);
+    });
+
+    it('ボタンを押しただけでは DELETE を送らず、確認の「解除する」で送る', async () => {
+      const deletes = stubApi([row('1', 'mine.txt', ME)]);
+      const wrapper = mountAttachments({ currentUserId: ME });
+      await flushPromises();
+      const dialogs = wrapper.findAll('dialog');
+      for (const dialog of dialogs) {
+        (dialog.element as HTMLDialogElement).showModal = vi.fn();
+        (dialog.element as HTMLDialogElement).close = vi.fn();
+      }
+
+      await wrapper.get(detachSelector('mine.txt')).trigger('click');
+      await flushPromises();
+      expect(deletes).toEqual([]);
+      expect(wrapper.text()).toContain('添付を解除しますか？');
+      expect(wrapper.text()).toContain('ファイルは Drive に残ります');
+
+      await confirmButton(wrapper, '解除する').trigger('click');
+      await flushPromises();
+      expect(deletes).toEqual([
+        '/api/v1/tenants/tenant-1/projects/project-1/tasks/TASK-1/attachments/1',
+      ]);
+    });
+
+    it('確認の「キャンセル」では DELETE を送らない', async () => {
+      const deletes = stubApi([row('1', 'mine.txt', ME)]);
+      const wrapper = mountAttachments({ currentUserId: ME });
+      await flushPromises();
+
+      await wrapper.get(detachSelector('mine.txt')).trigger('click');
+      await flushPromises();
+      await confirmButton(wrapper, 'キャンセル').trigger('click');
+      await flushPromises();
+
+      expect(deletes).toEqual([]);
+      expect(wrapper.text()).toContain('mine.txt');
+    });
+
+    it('解除の応答を待つ間に別のタスクで開いた確認は、応答が届いても閉じない', async () => {
+      let finishDelete!: (response: Response) => void;
+      stubApi(
+        [row('1', 'first.txt', ME), row('2', 'second.txt', ME)],
+        () => new Promise<Response>((resolve) => (finishDelete = resolve)),
+      );
+      const wrapper = mountAttachments({ currentUserId: ME });
+      await flushPromises();
+
+      await wrapper.get(detachSelector('first.txt')).trigger('click');
+      await flushPromises();
+      await confirmButton(wrapper, '解除する').trigger('click');
+      await flushPromises();
+
+      await wrapper.setProps({ taskId: 'TASK-2' });
+      await flushPromises();
+      await wrapper.get(detachSelector('second.txt')).trigger('click');
+      await flushPromises();
+      expect(wrapper.text()).toContain('「second.txt」をこのタスクから外します');
+      // 応答を待っているのは別の添付なので、この確認は「解除中…」にせず、キャンセルで閉じられる
+      expect(confirmButton(wrapper, '解除する').attributes('disabled')).toBeDefined();
+      expect(confirmButton(wrapper, 'キャンセル').attributes('disabled')).toBeUndefined();
+
+      finishDelete(new Response(null, { status: 204 }));
+      await flushPromises();
+      expect(wrapper.text()).toContain('「second.txt」をこのタスクから外します');
+    });
+
+    it('API が 403 を返したら、解除できる人を明記する', async () => {
+      stubApi([row('1', 'memo.txt', ME)], () =>
+        Response.json({ message: 'forbidden' }, { status: 403 }),
+      );
+      const wrapper = mountAttachments({ currentUserId: ME });
+      await flushPromises();
+
+      await wrapper.get(detachSelector('memo.txt')).trigger('click');
+      await flushPromises();
+      await confirmButton(wrapper, '解除する').trigger('click');
+      await flushPromises();
+
+      expect(wrapper.get('[role="alert"]').text()).toBe(
+        '添付を解除できるのは、添付した人とテナントのオーナー・Admin だけです。',
+      );
+      expect(wrapper.text()).toContain('memo.txt');
+    });
   });
 
   it('keeps the list retryable when loading attachments fails', async () => {
@@ -453,6 +578,253 @@ describe('TaskAttachments', () => {
     await flushPromises();
 
     expect(listRequests).toBe(2);
-    expect(wrapper.text()).toContain('添付ファイルはありません');
+    expect(wrapper.text()).not.toContain('添付ファイルを読み込めませんでした');
+    expect(wrapper.find('[data-task-attachment-tiles]').exists()).toBe(false);
+  });
+
+  describe('タイルとサムネイル', () => {
+    const attachment = (id: string, name: string, mime: string, extra: object = {}) => ({
+      id,
+      drive_file_id: `file-${id}`,
+      name,
+      mime_type: mime,
+      size: 5,
+      url: `/v1/drive/files/file-${id}/content`,
+      created_at: '2026-10-01T00:00:00Z',
+      created_by: 'user-1',
+      ...extra,
+    });
+    const png = () => new Response(new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    /** タスクごとの添付の一覧と、中身の応答を差し替えられる fetch */
+    function stubFetch(
+      lists: Record<string, object[]>,
+      content: (url: string, request: Request) => Response | Promise<Response> = () => png(),
+    ) {
+      const contentRequests: Request[] = [];
+      vi.stubGlobal('fetch', async (input: Request | string, init?: RequestInit) => {
+        const request =
+          typeof input === 'string' ? new Request(`http://localhost${input}`, init) : input;
+        const match = /\/tasks\/([^/]+)\/attachments$/.exec(request.url);
+        if (match) return Response.json({ attachments: lists[match[1]] ?? [] });
+        contentRequests.push(request);
+        return content(request.url, request);
+      });
+      return contentRequests;
+    }
+
+    function mountAttachments(
+      props: Record<string, unknown> = {},
+      queryClient = new QueryClient(),
+    ) {
+      return mount(TaskAttachments, {
+        props: { tenantId: 'tenant-1', projectId: 'project-1', taskId: 'TASK-1', ...props },
+        global: { plugins: [[VueQueryPlugin, { queryClient }]] },
+      });
+    }
+
+    function spyUrls() {
+      let n = 0;
+      return {
+        create: vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:thumb-${++n}`),
+        revoke: vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {}),
+      };
+    }
+
+    it('0 件と読み込み中は何も描かない（見出しもボタンも無い）', async () => {
+      stubFetch({ 'TASK-1': [] });
+      const wrapper = mountAttachments();
+
+      // 閉じているダイアログ（プレビューと解除の確認）は DOM にあるが描かれない
+      const visible = () => {
+        const root = wrapper.get('[data-task-attachments]').element.cloneNode(true) as HTMLElement;
+        for (const dialog of root.querySelectorAll('dialog')) dialog.remove();
+        return root.textContent!.trim();
+      };
+      expect(visible()).toBe('');
+      await flushPromises();
+      expect(visible()).toBe('');
+      expect(wrapper.find('[data-task-attachment-tiles]').exists()).toBe(false);
+      // ファイルを選ぶ欄は、消費側の 📎 から開くために残す
+      expect(wrapper.find('input[type="file"]').exists()).toBe(true);
+    });
+
+    it('画像のタイルにサムネイルを出し、それ以外は種類のアイコンと拡張子を出す', async () => {
+      const requests = stubFetch({
+        'TASK-1': [
+          attachment('1', 'photo.png', 'image/png'),
+          attachment('2', 'archive.ZIP', 'application/zip'),
+          attachment('3', 'memo.txt', 'text/plain'),
+        ],
+      });
+      const urls = spyUrls();
+      const wrapper = mountAttachments({
+        members: [{ id: 'user-1', username: 'yupix', avatar_url: null }],
+      });
+      await flushPromises();
+
+      const tiles = wrapper.findAll('[data-task-attachment-tile]');
+      expect(tiles).toHaveLength(3);
+      // 固定の大きさで折り返して並べる
+      expect(wrapper.get('[data-task-attachment-tiles]').classes()).toEqual(
+        expect.arrayContaining(['flex', 'flex-wrap', 'gap-3']),
+      );
+      expect(tiles[0].classes()).toEqual(expect.arrayContaining(['h-[152px]', 'w-[164px]']));
+
+      expect(tiles[0].get('[data-task-attachment-thumbnail]').attributes('src')).toBe(
+        'blob:thumb-1',
+      );
+      expect(tiles[1].find('[data-task-attachment-thumbnail]').exists()).toBe(false);
+      expect(tiles[1].get('[data-task-attachment-open]').text()).toBe('zip');
+      expect(tiles[2].get('[data-task-attachment-open]').text()).toBe('txt');
+      // 中身を取るのは画像だけ。添付 id ごとに 1 本
+      expect(requests.map((request) => new URL(request.url).pathname)).toEqual([
+        '/api/v1/drive/files/file-1/content',
+      ]);
+      expect(urls.create).toHaveBeenCalledOnce();
+
+      // ファイル名と投稿者。サイズは出さない
+      expect(tiles[0].text()).toContain('photo.png');
+      expect(tiles[0].findComponent({ name: 'UserAvatar' }).exists()).toBe(true);
+      expect(wrapper.text()).not.toContain('KB');
+      // プレビューできない種類はダウンロードのリンクになる
+      expect(tiles[1].get('[data-task-attachment-open]').element.tagName).toBe('A');
+      expect(tiles[0].get('[data-task-attachment-open]').element.tagName).toBe('BUTTON');
+      // ダウンロードは今の文言で残る
+      expect(tiles[0].find('a[aria-label="photo.png をダウンロード"]').exists()).toBe(true);
+    });
+
+    it('投稿者がメンバーに見つからなければアバターを出さない', async () => {
+      stubFetch({
+        'TASK-1': [attachment('1', 'a.zip', 'application/zip', { created_by: 'gone' })],
+      });
+      const wrapper = mountAttachments({
+        members: [{ id: 'user-1', username: 'yupix', avatar_url: null }],
+      });
+      await flushPromises();
+      expect(wrapper.findComponent({ name: 'UserAvatar' }).exists()).toBe(false);
+    });
+
+    it('サムネイルの取得に失敗したら種類のアイコンに倒し、取り直さない', async () => {
+      const queryClient = new QueryClient();
+      const requests = stubFetch(
+        { 'TASK-1': [attachment('1', 'photo.png', 'image/png')] },
+        () => new Response(null, { status: 500 }),
+      );
+      const urls = spyUrls();
+      const wrapper = mountAttachments({}, queryClient);
+      await flushPromises();
+
+      const tile = wrapper.get('[data-task-attachment-tile]');
+      expect(tile.find('[data-task-attachment-thumbnail]').exists()).toBe(false);
+      expect(tile.get('[data-task-attachment-open]').text()).toBe('png');
+      expect(urls.create).not.toHaveBeenCalled();
+
+      // 一覧を取り直しても、同じ添付は取り直さない
+      await queryClient.invalidateQueries();
+      await flushPromises();
+      expect(requests).toHaveLength(1);
+    });
+
+    it('一覧を取り直しても、取得済みの添付のサムネイルは取り直さない', async () => {
+      const queryClient = new QueryClient();
+      const lists = { 'TASK-1': [attachment('1', 'photo.png', 'image/png')] };
+      const requests = stubFetch(lists);
+      const urls = spyUrls();
+      const wrapper = mountAttachments({}, queryClient);
+      await flushPromises();
+
+      // 新しい画像が増えた一覧。増えた分だけ取る
+      lists['TASK-1'] = [...lists['TASK-1'], attachment('2', 'next.png', 'image/png')];
+      await queryClient.invalidateQueries();
+      await flushPromises();
+
+      expect(requests).toHaveLength(2);
+      expect(urls.create).toHaveBeenCalledTimes(2);
+      expect(urls.revoke).not.toHaveBeenCalled();
+      expect(
+        wrapper.findAll('[data-task-attachment-thumbnail]').map((img) => img.attributes('src')),
+      ).toEqual(['blob:thumb-1', 'blob:thumb-2']);
+    });
+
+    it('一覧から消えた添付の object URL を revoke する', async () => {
+      const queryClient = new QueryClient();
+      const lists = {
+        'TASK-1': [attachment('1', 'a.png', 'image/png'), attachment('2', 'b.png', 'image/png')],
+      };
+      stubFetch(lists);
+      const urls = spyUrls();
+      const wrapper = mountAttachments({}, queryClient);
+      await flushPromises();
+      expect(urls.create).toHaveBeenCalledTimes(2);
+
+      lists['TASK-1'] = [lists['TASK-1'][1]];
+      await queryClient.invalidateQueries();
+      await flushPromises();
+
+      expect(urls.revoke.mock.calls).toEqual([['blob:thumb-1']]);
+      expect(
+        wrapper.findAll('[data-task-attachment-thumbnail]').map((img) => img.attributes('src')),
+      ).toEqual(['blob:thumb-2']);
+    });
+
+    it('タスクを切り替えたら全部 revoke し、古いタスク宛ての応答は捨てる', async () => {
+      // TASK-2 の中身だけ、応答を手で返す
+      let release!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => (release = resolve));
+      const requests = stubFetch(
+        {
+          'TASK-1': [attachment('1', 'a.png', 'image/png')],
+          'TASK-2': [attachment('2', 'slow.png', 'image/png')],
+          'TASK-3': [],
+        },
+        (url) => (url.includes('file-2') ? pending : png()),
+      );
+      const urls = spyUrls();
+      const wrapper = mountAttachments();
+      await flushPromises();
+      expect(urls.create).toHaveBeenCalledOnce();
+
+      await wrapper.setProps({ taskId: 'TASK-2' });
+      await flushPromises();
+      expect(urls.revoke.mock.calls).toEqual([['blob:thumb-1']]);
+      expect(wrapper.find('[data-task-attachment-thumbnail]').exists()).toBe(false);
+
+      // TASK-2 の取得が終わる前に TASK-3 へ移る。取得は止まり、届いた応答からは URL を作らない
+      const slow = requests.find((request) => request.url.includes('file-2'))!;
+      await wrapper.setProps({ taskId: 'TASK-3' });
+      await flushPromises();
+      expect(slow.signal.aborted).toBe(true);
+      release(png());
+      await flushPromises();
+
+      expect(urls.create).toHaveBeenCalledOnce();
+      expect(wrapper.find('[data-task-attachment-thumbnail]').exists()).toBe(false);
+    });
+
+    it('unmount で object URL を revoke し、取得を止める', async () => {
+      let release!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => (release = resolve));
+      const requests = stubFetch(
+        {
+          'TASK-1': [
+            attachment('1', 'a.png', 'image/png'),
+            attachment('2', 'slow.png', 'image/png'),
+          ],
+        },
+        (url) => (url.includes('file-2') ? pending : png()),
+      );
+      const urls = spyUrls();
+      const wrapper = mountAttachments();
+      await flushPromises();
+      expect(urls.create).toHaveBeenCalledOnce();
+
+      wrapper.unmount();
+      expect(urls.revoke.mock.calls).toEqual([['blob:thumb-1']]);
+      expect(requests.find((request) => request.url.includes('file-2'))!.signal.aborted).toBe(true);
+      release(png());
+      await flushPromises();
+      expect(urls.create).toHaveBeenCalledOnce();
+    });
   });
 });

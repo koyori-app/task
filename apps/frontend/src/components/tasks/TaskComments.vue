@@ -8,12 +8,14 @@ import TaskActivityEntry from '@/components/tasks/TaskActivityEntry.vue';
 import TaskCommentItem from '@/components/tasks/TaskCommentItem.vue';
 import { Button, Skeleton, Spinner } from '@koyori-app/ui-vue';
 import {
-  clearCommentDraft,
+  beginCommentDraftSend,
   getCommentDraft,
+  isCommentDraftSending,
   setCommentDraft,
 } from '@/composables/useCommentDrafts';
 import { useAuthStore } from '@/stores/auth';
 import { useNow } from '@/composables/useNow';
+import { useProjectFileUpload } from '@/composables/useProjectFileUpload';
 import type { ReactionController } from '@/composables/useReactions';
 import type { CommentThread } from '@/composables/useTaskComments';
 import { buildTimeline, type ActivityFilter, type ActivityLookups } from '@/lib/activity-timeline';
@@ -64,6 +66,8 @@ const props = defineProps<{
   lookups?: ActivityLookups;
   /** ログイン中ユーザーの ID。編集ボタンの出し分けに使う（TaskCommentItem 参照） */
   currentUserId?: string | null;
+  /** 見ている人がオーナーまたはテナント Admin か。他人のコメントの削除を出すかに使う（TaskCommentItem 参照） */
+  isTenantAdmin?: boolean;
   /** 投稿者のプロフィール画面の URL（TaskCommentItem 参照） */
   profileHref?: (userId: string) => string;
   /** 本文の札をプロフィールへの link にするテナント（表示用 id。CommentBody 参照） */
@@ -139,6 +143,24 @@ const newDraft = computed({
   set: (value: string) =>
     setCommentDraft(userId.value, draftTaskKey.value, openThreadId.value, value),
 });
+
+// 貼り付けたファイルはプロジェクトの Drive へ上げ、本文に行として入れる
+const uploadFile = useProjectFileUpload(
+  () => props.tenantId,
+  () => props.projectId,
+);
+/** 今の宛先が送信中か（下書きと同じ置き場に持つので、ペインを作り直しても効く） */
+const composerSending = computed(() =>
+  isCommentDraftSending(userId.value, draftTaskKey.value, openThreadId.value),
+);
+/** 入力欄を止めるか。今の宛先が送信中か、このペインの POST が進行中 */
+const composerBusy = computed(() => !!props.submitPending || composerSending.value);
+
+/** 入力欄が貼り付けたファイルを上げている最中か。その間は送信を止める（途中の本文を送らない） */
+const composerUploading = ref(false);
+// 入力欄は一覧とスレッド・タスクの間で使い回す。下書きと同じ組で分け、前の宛先への貼り付けの
+// 結果が今の下書きに入らないようにする
+const uploadScope = computed(() => `${draftTaskKey.value}/${openThreadId.value ?? ''}`);
 
 // 開いていたスレッドが消えた（削除・再取得で不在）ら一覧へ戻す
 watch(
@@ -254,23 +276,21 @@ function onComposerFocusOut(event: FocusEvent) {
  */
 async function submitDraft() {
   const body = newDraft.value.trim();
-  if (!body || props.submitPending) return;
+  if (!body || composerBusy.value || composerUploading.value) return;
   // 送信先と下書きの置き場は**開始時に固定する**。送信中も「コメント一覧へ戻る」は
   // 押せるし、スレッドが消えれば watch が一覧へ戻すので、await の後に
   // openThreadId を読み直すと別の下書きを消すことになる
   const threadId = openThreadId.value;
-  const taskId = draftTaskKey.value;
-  const uid = userId.value;
-  const sent = getCommentDraft(uid, taskId, threadId);
+  // 送信中には同期で入れる。同じ tick の二度押しも止まる
+  const finishSend = beginCommentDraftSend(userId.value, draftTaskKey.value, threadId);
   pinnedToBottom = true;
-
-  const posted = threadId ? await props.onSubmit(body, threadId) : await props.onSubmit(body);
-  if (!posted) return;
-
-  // 送った内容がまだ置いてあるときだけ消す。一度離れて同じスレッドへ戻り、
-  // 別の下書きを書き始めていたら、それは送信済みの本文ではないので残す
-  if (getCommentDraft(uid, taskId, threadId) !== sent) return;
-  clearCommentDraft(uid, taskId, threadId);
+  let posted = false;
+  try {
+    posted = threadId ? await props.onSubmit(body, threadId) : await props.onSubmit(body);
+  } finally {
+    // 送信中の解除と下書きの消去は同じ呼び出しで行う（下書きが残ったまま打てる瞬間を作らない）
+    finishSend(posted);
+  }
 }
 
 function showThread(threadId: string) {
@@ -308,10 +328,11 @@ async function deleteThread(threadId: string) {
     <!--
       少ないときは下端へ寄せる。justify-end は上へ溢れた分へスクロールできないブラウザーがあるので、
       中身の margin-top: auto で寄せる。
+      relative は、履歴の行の sr-only（absolute）をこの列に収め、Dialog のはみ出しにしないため（TASK-615）
     -->
     <div
       ref="feed"
-      class="-mx-4 flex min-h-0 flex-1 flex-col overflow-y-auto p-2"
+      class="relative -mx-4 flex min-h-0 flex-1 flex-col overflow-y-auto p-2"
       data-activity-feed
       @scroll.passive="onFeedScroll"
     >
@@ -321,10 +342,13 @@ async function deleteThread(threadId: string) {
           <TaskCommentItem
             :comment="openThread"
             :current-user-id="currentUserId"
+            :is-tenant-admin="isTenantAdmin"
             :mentions="mentions"
             :mention-candidates="mentionCandidates"
             :profile-href="profileHref"
             :mention-tenant="mentionTenant"
+            :tenant-id="tenantId"
+            :project-id="projectId"
             :reaction-controller="reactionController"
             :updating="updatingCommentId === openThread.id"
             :deleting="deletingCommentId === openThread.id"
@@ -348,10 +372,13 @@ async function deleteThread(threadId: string) {
             :key="reply.id"
             :comment="reply"
             :current-user-id="currentUserId"
+            :is-tenant-admin="isTenantAdmin"
             :mentions="mentions"
             :mention-candidates="mentionCandidates"
             :profile-href="profileHref"
             :mention-tenant="mentionTenant"
+            :tenant-id="tenantId"
+            :project-id="projectId"
             :reaction-controller="reactionController"
             :updating="updatingCommentId === reply.id"
             :deleting="deletingCommentId === reply.id"
@@ -434,10 +461,13 @@ async function deleteThread(threadId: string) {
                   time-only
                   :comment="entry.thread"
                   :current-user-id="currentUserId"
+                  :is-tenant-admin="isTenantAdmin"
                   :mentions="mentions"
                   :mention-candidates="mentionCandidates"
                   :profile-href="profileHref"
                   :mention-tenant="mentionTenant"
+                  :tenant-id="tenantId"
+                  :project-id="projectId"
                   :reaction-controller="reactionController"
                   :updating="updatingCommentId === entry.thread.id"
                   :deleting="deletingCommentId === entry.thread.id"
@@ -514,29 +544,33 @@ async function deleteThread(threadId: string) {
           v-model="newDraft"
           bare
           :min-height-class="composerExpanded ? 'min-h-14' : 'min-h-9'"
-          :disabled="submitPending"
+          :disabled="composerBusy"
           :aria-label="openThread ? '返信を入力' : 'コメントを入力'"
           :placeholder="openThread ? '返信を入力…' : 'コメントを入力…'"
           :candidates="mentionCandidates"
           :mentions="mentions"
+          :upload-file="uploadFile"
+          :upload-scope="uploadScope"
+          @update:uploading="composerUploading = $event"
+          @submit="submitDraft"
         />
         <div v-show="composerExpanded" class="flex items-center justify-between gap-1 p-0.5">
           <Button
             type="button"
             variant="ghost"
             ariaLabel="メンション"
-            :disabled="submitPending"
+            :disabled="composerBusy"
             @click="composer?.openMentionPicker()"
           >
             <template #icon><AtSign class="size-4" aria-hidden="true" /></template>
           </Button>
           <Button
             type="submit"
-            :ariaLabel="submitPending ? '送信中' : openThread ? '返信する' : 'コメントする'"
-            :disabled="submitPending || !newDraft.trim()"
+            :ariaLabel="composerBusy ? '送信中' : openThread ? '返信する' : 'コメントする'"
+            :disabled="composerBusy || composerUploading || !newDraft.trim()"
           >
             <template #icon>
-              <Spinner v-if="submitPending" hide-label />
+              <Spinner v-if="composerBusy" hide-label />
               <SendHorizontal v-else class="size-4" aria-hidden="true" />
             </template>
           </Button>

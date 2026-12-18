@@ -34,9 +34,33 @@ pub fn tenant_drive_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(crate::handlers::drive_files::update_file))
         .routes(routes!(crate::handlers::drive_files::update_file_content))
         .routes(routes!(crate::handlers::drive_files::delete_file))
+        .routes(routes!(
+            crate::handlers::drive_revisions::list_file_revisions
+        ))
+        .routes(routes!(crate::handlers::drive_revisions::get_file_revision))
         // Multipart / Json は axum 既定の 2 MB 上限も別に掛かるので、同じ値まで広げる
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(RequestBodyLimitLayer::new(body_limit))
+        .merge(collab_routes())
+}
+
+/// 共同編集の経路。状態（8 MiB）を base64 にした JSON が載る大きさにする。
+/// 各上限（更新・状態・Markdown・awareness）はハンドラーが実測で守る
+fn collab_routes() -> OpenApiRouter<AppState> {
+    const COLLAB_BODY_LIMIT: usize = 12 << 20;
+    OpenApiRouter::<AppState>::new()
+        .routes(routes!(
+            crate::handlers::drive_collab::get_collab_state,
+            crate::handlers::drive_collab::init_collab,
+        ))
+        .routes(routes!(crate::handlers::drive_collab::post_collab_update))
+        .routes(routes!(
+            crate::handlers::drive_collab::post_collab_awareness
+        ))
+        .routes(routes!(crate::handlers::drive_collab::flush_collab))
+        .routes(routes!(crate::handlers::drive_collab::stream_collab_events))
+        .layer(DefaultBodyLimit::max(COLLAB_BODY_LIMIT))
+        .layer(RequestBodyLimitLayer::new(COLLAB_BODY_LIMIT))
 }
 
 pub fn public_routes() -> OpenApiRouter<AppState> {

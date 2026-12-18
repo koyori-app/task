@@ -1,17 +1,25 @@
 <script setup lang="ts">
 import { Sidebar } from '@koyori-app/ui-vue';
-import { usePreference } from '@/composables/useLocalSettings';
+import { useExperimentFlag } from '@/composables/useLocalSettings';
 import { useRouteAlignedTenantId } from '@/composables/useRouteAlignedTenantId';
 import { useTenantStore } from '@/stores/tenant';
-import { useProjectsQuery } from '@/lib/api-vue-query';
+import { isTenantAdmin } from '@/lib/tenant-permissions';
+import { useMeQuery, useProjectsQuery, useUnreadNotificationCountQuery } from '@/lib/api-vue-query';
+import { unreadBadge } from '@/lib/notifications';
 import { usePageContext } from 'vike-vue/usePageContext';
 import { navigate } from 'vike/client/router';
 import { computed, watch } from 'vue';
 
-import { Calendar, ChartGantt, House, ListTodo } from '@lucide/vue';
+import { Bell, Calendar, ChartGantt, House, ListTodo } from '@lucide/vue';
 import NavMain from '@/components/sidebar/NavMain.vue';
+import NavAdmin from '@/components/sidebar/NavAdmin.vue';
 import NavProjects from '@/components/sidebar/NavProjects.vue';
 import { shouldCloseSidebarOnNavigate } from '@/components/sidebar/sidebar-navigation';
+import SidebarTenantHeader from '@/components/sidebar/SidebarTenantHeader.vue';
+import SidebarUserPanel from '@/components/sidebar/SidebarUserPanel.vue';
+import { useAuthSession } from '@/composables/useAuthSession';
+import { tenantStatusLabel } from '@/lib/tenant-status-label';
+import { useAuthStore } from '@/stores/auth';
 
 defineProps<{
   /** アイコンだけの表示（広い画面の畳んだ状態）。状態は呼び出し側が持つ */
@@ -25,6 +33,7 @@ const emit = defineEmits<{
 }>();
 
 const pageContext = usePageContext();
+const meQuery = useMeQuery();
 const tenantStore = useTenantStore();
 
 const routeTenantSlug = computed(() => {
@@ -32,14 +41,14 @@ const routeTenantSlug = computed(() => {
   return typeof tenant === 'string' ? tenant : '';
 });
 
-// テナント外のページ（/settings/... など）では、ヘッダーのテナント切り替えが選んでいるテナントのナビを出す
+// テナント外のページ（/settings/... など）では、レールで選んでいるテナントのナビを出す
 const tenantSlug = computed(
   () => routeTenantSlug.value || (tenantStore.selectedTenant?.display_id ?? ''),
 );
 
-// ガントは arc が alpha なので、環境設定の「実験的機能を表示する」を入れた人にだけ出す。
-// 残った値は SSR で読めぬので、mount の後に出る（usePreference が mount の前は既定値＝無効を返す）
-const showExperiments = usePreference('showExperiments');
+// ガントは arc が alpha なので、実験的機能の「ガントチャート」を有効にした人にだけ出す。
+// 残った値は SSR で読めないので、mount の後に出る（useExperimentFlag が mount の前は既定値＝無効を返す）
+const showGantt = useExperimentFlag('koyoriArcIntegration');
 
 const myTasksUrl = computed(() => (tenantSlug.value ? `/${tenantSlug.value}/my-tasks` : '#'));
 
@@ -49,6 +58,29 @@ const routeAlignedTenantId = useRouteAlignedTenantId(
 );
 
 const projectsQuery = useProjectsQuery(routeAlignedTenantId);
+// 共有プロジェクトを作れるのはテナントのオーナーと Admin だけ（作成 API が他は 403 にする）
+const canCreateProject = computed(() =>
+  isTenantAdmin(tenantStore.tenants.find((tenant) => tenant.id === routeAlignedTenantId.value)),
+);
+const unreadCountQuery = useUnreadNotificationCountQuery();
+const isAdmin = computed(() => meQuery.data.value?.is_admin === true);
+
+const tenantLabel = computed(() =>
+  tenantStatusLabel({
+    loading: tenantStore.isLoading,
+    error: tenantStore.error,
+    tenants: tenantStore.tenants,
+    selected: tenantStore.selectedTenant,
+  }),
+);
+
+const authStore = useAuthStore();
+const { logout } = useAuthSession();
+const user = computed(() => ({
+  name: authStore.user?.username ?? 'User',
+  email: authStore.user?.email ?? '',
+  avatar: authStore.user?.avatar_url ?? '',
+}));
 
 const navProjects = computed(() => projectsQuery.data.value ?? []);
 
@@ -88,12 +120,19 @@ const data = computed(() => ({
       isActive: pageContext.urlPathname === `/${pageContext.routeParams.tenant}/my-tasks`,
     },
     {
+      title: '通知',
+      url: '/notifications',
+      icon: Bell,
+      isActive: pageContext.urlPathname === '/notifications',
+      badge: unreadBadge(unreadCountQuery.data.value ?? 0),
+    },
+    {
       title: 'カレンダー',
       url: tenantSlug.value ? `/${tenantSlug.value}/calendar` : '#',
       icon: Calendar,
       isActive: pageContext.urlPathname === `/${pageContext.routeParams.tenant}/calendar`,
     },
-    ...(showExperiments.value
+    ...(showGantt.value
       ? [
           {
             title: 'ガント',
@@ -123,6 +162,18 @@ function closeOnNavigate(event: MouseEvent) {
     @rail-change="emit('update:rail', $event)"
     @click="closeOnNavigate"
   >
+    <template #header>
+      <SidebarTenantHeader
+        :tenant="tenantStore.selectedTenant"
+        :label="tenantLabel"
+        :rail="rail"
+        @close="emit('close')"
+      />
+    </template>
+    <!-- カードのリンクも Sidebar の中の <a> なので、closeOnNavigate が狭い画面の Drawer を閉じる -->
+    <template #footer>
+      <SidebarUserPanel :user="user" :on-logout="logout" :rail="rail" />
+    </template>
     <!-- テナントが決まらない（読み込み中・所属テナントが無い）うちはリンク先も一覧も作れないので、
            テナント依存のナビ自体を出さない。 -->
     <NavMain v-if="tenantSlug" :items="data.navMain" />
@@ -133,9 +184,11 @@ function closeOnNavigate(event: MouseEvent) {
       :current-path="pageContext.urlPathname"
       :loading="navProjectsLoading"
       :error="projectsQuery.isError.value"
-      :show-gantt="showExperiments"
+      :show-gantt="showGantt"
+      :can-create="canCreateProject"
       @retry="retryProjects"
       @create="onCreateProject"
     />
+    <NavAdmin v-if="isAdmin" :current-path="pageContext.urlPathname" />
   </Sidebar>
 </template>

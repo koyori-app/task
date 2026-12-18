@@ -21,10 +21,9 @@ const { getMock } = vi.hoisted(() => ({
   getMock: vi.fn(async () => ({ data: tenants, error: undefined })),
 }));
 
-vi.mock('@/lib/api-vue-query', () => ({
-  fetchClient: {
-    GET: getMock,
-  },
+vi.mock('@/lib/api-vue-query', async () => ({
+  fetchClient: { GET: getMock },
+  ...(await import('./tenants-query-mock')).tenantsQueryMock(getMock),
 }));
 
 import { useResolvedTenantId } from '../useResolvedTenantId';

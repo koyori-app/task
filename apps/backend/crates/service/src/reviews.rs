@@ -5,20 +5,25 @@
 
 // 受け入れ条件（docs/dev/features/review-findings/index.md から移した。テストの無い条件はページの「未実装と既知の制限」に残す）
 // - 要約コメントの鮮度: 投稿時点の PR head が最新ラウンドの `head_sha` と違えば「マージ可」と書かれない（対照: 一致すれば可）。head が取れないときも「マージ可」と書かれない
-// - 代行の痕跡: 要約コメントの本文に「オーナー代行での棄却 n 件」が出る
+// - 代行の痕跡: 要約コメントの本文に「代行での棄却 n 件」が出る
 // - 拒否系: `rejected` の主体はその指摘を出した本人に限る
 // - 遷移表と重大度制約、`gate` の判定順
 
-use sea_orm::sea_query::{Expr, LockType};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, QuerySelect, Statement, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
+    prelude::Uuid,
 };
 
+use crate::forge::events::ForgeRepo;
+use crate::forge::integration::{self, Integration};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
-    forge_pull_requests, github_integrations, project_statuses, projects, review_findings, reviews,
-    tasks, tenant_members, tenants,
+    forge_integrations, forge_pull_requests, forge_repositories, project_statuses, projects,
+    review_findings, reviews, tasks, tenant_members,
 };
 use payload::reviews::{ReviewGate, ReviewedPullRequest};
 
@@ -41,11 +46,29 @@ pub enum ReviewError {
     /// `fixed` を宣言した本人が `verified` に進めようとした。
     #[error("the fixer cannot verify their own fix")]
     SelfVerification,
+    /// 指摘の内容の直しを、その指摘を含むラウンドの作成者以外が行おうとした。
+    #[error("only the author of the finding's round can edit it")]
+    EditorOnly,
+    /// 内容を直せるのは `open` の間だけ。
+    #[error("a {0:?} finding cannot be edited")]
+    NotEditable(FindingState),
     /// マージ前必須の重大度を繰り延べようとした。
     #[error("severity {0:?} cannot be deferred")]
     NotDeferrable(FindingSeverity),
     #[error("project {0} has no default status; cannot create the deferred task")]
     NoDefaultStatus(Uuid),
+    /// 引き継ぎ元と引き継ぎ先が同じ PR。
+    #[error("carry-over source and destination are the same pull request")]
+    CarryOverSamePullRequest,
+    /// 引き継ぎ元の PR にラウンドが無い（番号や `from_repo` の取り違え）。
+    #[error("pull request #{0} has no review rounds to carry over")]
+    CarryOverSourceHasNoRounds(i32),
+    /// 引き継げる指摘が無い（解決済みか、引き継ぎ済み）。
+    #[error("pull request #{from_pr} has no findings to carry over to #{to_pr}")]
+    NothingToCarryOver { from_pr: i32, to_pr: i32 },
+    /// `repo` だけの指定で、過去のラウンドに同じ `owner/name` のホストが複数ある。
+    #[error("the repository matches review rounds on more than one host")]
+    AmbiguousPullRequestHost,
     #[error(transparent)]
     Db(#[from] sea_orm::DbErr),
 }
@@ -69,12 +92,32 @@ impl From<ReviewError> for common::error::AppError {
             )),
             ReviewError::ReviewerOnly
             | ReviewError::FindingAuthorOnly
-            | ReviewError::SelfVerification => Self::Forbidden,
+            | ReviewError::SelfVerification
+            | ReviewError::EditorOnly => Self::Forbidden,
+            // 直す人は合っているが、今の状態では直せない。遷移の誤りと同じ 409 で理由を返す
+            ReviewError::NotEditable(state) => Self::ConflictDetail(format!(
+                "{} の指摘は直せません（内容を直せるのは open の間だけです）",
+                state.as_str()
+            )),
             // 既定ステータスが無いプロジェクトでは繰り延べ先タスクを作れない。
             // 利用者が直せる状態の問題なので 409（指摘の状態は変えない）
             ReviewError::NoDefaultStatus(_) => Self::ConflictDetail(
                 "プロジェクトに既定ステータスが無いため、繰り延べ先のタスクを作れません".into(),
             ),
+            // 引き継ぎ元と引き継ぎ先の取り違えは入力の誤り
+            ReviewError::CarryOverSamePullRequest => {
+                Self::BadRequestDetail("引き継ぎ元と引き継ぎ先が同じ PR です".into())
+            }
+            // 元 PR の番号違いも 409 にして理由を届ける（CLI は 404 を固定文言に丸める）
+            ReviewError::CarryOverSourceHasNoRounds(pr) => Self::ConflictDetail(format!(
+                "PR #{pr} にレビューラウンドがありません（PR 番号と from_repo を確かめてください）"
+            )),
+            ReviewError::NothingToCarryOver { from_pr, to_pr } => Self::ConflictDetail(format!(
+                "PR #{from_pr} に引き継げる指摘がありません（未解決（open / fixing / fixed）で、PR #{to_pr} へまだ引き継いでいないものが対象です）"
+            )),
+            ReviewError::AmbiguousPullRequestHost => {
+                Self::ConflictDetail("ambiguous-pull-request-host".into())
+            }
             ReviewError::Db(err) => err.into(),
         }
     }
@@ -86,49 +129,176 @@ impl From<ReviewError> for common::error::AppError {
 /// リポジトリを含める。含めないと旧リポジトリの PR #10 と新リポジトリの PR #10 が
 /// 同じ PR として続き、旧リポジトリ向けの指摘を新リポジトリへ投稿してしまう（仕様 §3）。
 ///
-/// 連携が無いプロジェクトでは空。`NULL` ではなく空文字にするのは、`UNIQUE` が
-/// NULL 同士を別物として扱い、採番の防波堤にならないため。
+/// 連携が無いプロジェクトでは 4 つとも空文字。そのラウンドは、空のリポジトリの行
+/// （`forge_repositories`）に属す PR 行を指す。
+///
+/// GitHub と Forgejo で同じ `owner/name` を持てるので、ホスト（`host` / `host_url`）も
+/// キーに含める。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoRef {
-    pub integration_id: Option<Uuid>,
+    pub host: String,
+    pub host_url: String,
     pub owner: String,
     pub name: String,
 }
 
 impl RepoRef {
-    /// GitHub 連携の無いプロジェクトのラウンド。
+    /// 連携の無いプロジェクトのラウンド。
     pub fn unlinked() -> Self {
         Self {
-            integration_id: None,
+            host: String::new(),
+            host_url: String::new(),
             owner: String::new(),
             name: String::new(),
         }
     }
 
-    /// GitHub へ投稿する先を持つか。
+    /// ホストへ投稿する先を持つか。
     pub fn is_linked(&self) -> bool {
         !self.owner.is_empty() && !self.name.is_empty()
     }
 
     /// 連携行から作る。`None` なら [`RepoRef::unlinked`]。
-    pub fn from_integration(integration: Option<&github_integrations::Model>) -> Self {
+    pub fn from_integration(integration: Option<&Integration>) -> Self {
         integration
             .map(|row| Self {
-                integration_id: Some(row.id),
-                owner: row.repo_owner.clone(),
-                name: row.repo_name.clone(),
+                host: row.host().to_owned(),
+                host_url: row.host_url().to_owned(),
+                owner: row.repo_owner().to_owned(),
+                name: row.repo_name().to_owned(),
             })
             .unwrap_or_else(Self::unlinked)
     }
 
-    /// そのラウンドが見ていたリポジトリ。現在の連携先とは限らない。
-    pub fn of_round(review: &reviews::Model) -> Self {
-        Self {
-            integration_id: review.integration_id,
-            owner: review.repo_owner.clone(),
-            name: review.repo_name.clone(),
+    /// ホストとリポジトリが同じか。
+    pub fn same_repo(&self, other: &Self) -> bool {
+        self == other
+    }
+
+    fn forge_repo(&self) -> ForgeRepo {
+        ForgeRepo {
+            host: self.host.clone(),
+            host_url: self.host_url.clone(),
+            repo_owner: self.owner.clone(),
+            repo_name: self.name.clone(),
         }
     }
+
+    /// `reviews` の検索を、プロジェクトの、このリポジトリ（ホストを含む）の PR 行を指すラウンドに絞る条件。
+    /// `pr_number` が `Some` ならその PR だけ。PR 行が無ければ何も当たらない
+    pub fn condition(&self, project_id: Uuid, pr_number: Option<i32>) -> sea_orm::Condition {
+        let mut pull_requests = Query::select()
+            .column(forge_pull_requests::Column::Id)
+            .from(forge_pull_requests::Entity)
+            .and_where(forge_pull_requests::Column::ProjectId.eq(project_id))
+            .and_where(forge_pull_requests::Column::RepositoryId.in_subquery(
+                crate::forge::repository::ids_by_name(
+                    &self.host,
+                    &self.host_url,
+                    &self.owner,
+                    &self.name,
+                    false,
+                ),
+            ))
+            .to_owned();
+        if let Some(number) = pr_number {
+            pull_requests.and_where(forge_pull_requests::Column::Number.eq(number));
+        }
+        sea_orm::Condition::all()
+            .add(reviews::Column::ProjectId.eq(project_id))
+            .add(reviews::Column::PullRequestId.in_subquery(pull_requests))
+    }
+}
+
+/// ラウンドが指す PR 行と、そのリポジトリ。
+#[derive(Debug, Clone)]
+pub struct RoundTarget {
+    pub pull_request: forge_pull_requests::Model,
+    pub repo: RepoRef,
+}
+
+impl RoundTarget {
+    /// 通知に載せるリポジトリ名（`owner/name`）。連携の無いラウンドは空文字
+    pub fn label(&self) -> String {
+        if self.repo.is_linked() {
+            format!("{}/{}", self.repo.owner, self.repo.name)
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// PR 行の id から、PR 行とリポジトリをまとめて引く。
+pub async fn round_targets<C: ConnectionTrait>(
+    db: &C,
+    pull_request_ids: impl IntoIterator<Item = Uuid>,
+) -> Result<HashMap<Uuid, RoundTarget>, sea_orm::DbErr> {
+    let ids: HashSet<Uuid> = pull_request_ids.into_iter().collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    forge_pull_requests::Entity::find()
+        .filter(forge_pull_requests::Column::Id.is_in(ids))
+        .find_also_related(forge_repositories::Entity)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|(pull_request, repository)| {
+            let repository = repository.ok_or_else(|| {
+                sea_orm::DbErr::Custom(format!(
+                    "forge_pull_requests {} のリポジトリの行が無い",
+                    pull_request.id
+                ))
+            })?;
+            Ok((
+                pull_request.id,
+                RoundTarget {
+                    pull_request,
+                    repo: RepoRef {
+                        host: repository.host,
+                        host_url: repository.host_url,
+                        owner: repository.owner,
+                        name: repository.name,
+                    },
+                },
+            ))
+        })
+        .collect()
+}
+
+/// そのラウンドが指す PR 行とリポジトリ。現在の連携先とは限らない。
+pub async fn round_target<C: ConnectionTrait>(
+    db: &C,
+    review: &reviews::Model,
+) -> Result<RoundTarget, sea_orm::DbErr> {
+    round_targets(db, [review.pull_request_id])
+        .await?
+        .remove(&review.pull_request_id)
+        .ok_or_else(|| {
+            sea_orm::DbErr::RecordNotFound(format!(
+                "forge_pull_requests {}",
+                review.pull_request_id
+            ))
+        })
+}
+
+/// `(リポジトリ, PR 番号)` の PR 行。無ければ `None`（行を作らない）。
+pub async fn find_pull_request<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    repo: &RepoRef,
+    pr_number: i32,
+) -> Result<Option<forge_pull_requests::Model>, sea_orm::DbErr> {
+    let Some(repository_id) =
+        crate::forge::repository::find(db, project_id, &repo.forge_repo()).await?
+    else {
+        return Ok(None);
+    };
+    forge_pull_requests::Entity::find()
+        .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
+        .filter(forge_pull_requests::Column::Number.eq(pr_number))
+        .one(db)
+        .await
 }
 
 /// プロジェクトの現在の連携行。連携が無ければ `None`。
@@ -139,11 +309,8 @@ impl RepoRef {
 pub async fn current_integration<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
-) -> Result<Option<github_integrations::Model>, sea_orm::DbErr> {
-    github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(db)
-        .await
+) -> Result<Option<Integration>, sea_orm::DbErr> {
+    integration::find_for_project(db, project_id).await
 }
 
 /// プロジェクトの現在の連携先。連携が無ければ [`RepoRef::unlinked`]。
@@ -156,24 +323,108 @@ pub async fn current_repo<C: ConnectionTrait>(
     ))
 }
 
+/// 指定した `owner/name`（とホスト）の PR のラウンドを読む視界を決める。
+///
+/// `host` / `host_url` は省略できる（`Some("")` も省略として読む）。決め方の順:
+/// 1. 現在の連携先が同じ `owner/name` で、指定したホストとも合えばそれ
+/// 2. 過去のラウンドの `(host, host_url)` のうち、指定に合うものが 1 件ならそれ。
+///    複数なら [`ReviewError::AmbiguousPullRequestHost`]
+/// 3. 候補が無ければ、指定のホスト（無ければ GitHub）で絞る（読めるラウンドは無い）
+///
+/// ホストを移した後も、`repo` だけを渡す既存の CLI・MCP がそのまま現在の連携先を読める。
+pub async fn resolve_historical_repo_scope<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    pr_number: i32,
+    owner: &str,
+    name: &str,
+    host: Option<&str>,
+    host_url: Option<&str>,
+) -> Result<RepoRef, ReviewError> {
+    let host = host.filter(|value| !value.is_empty());
+    let host_url = host_url.filter(|value| !value.is_empty());
+    let wanted = |candidate_host: &str, candidate_url: &str| {
+        host.is_none_or(|value| value == candidate_host)
+            && host_url.is_none_or(|value| value == candidate_url)
+    };
+
+    let current = current_repo(db, project_id).await?;
+    if current.owner == owner && current.name == name && wanted(&current.host, &current.host_url) {
+        return Ok(current);
+    }
+
+    let mut candidates = Vec::new();
+    for row in db
+        .query_all_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT DISTINCT fr.host, fr.host_url
+               FROM reviews r
+               JOIN forge_pull_requests p ON p.id = r.pull_request_id
+               JOIN forge_repositories fr ON fr.id = p.repository_id
+              WHERE r.project_id = $1 AND fr.owner = $2 AND fr.name = $3 AND p.number = $4",
+            [
+                project_id.into(),
+                owner.into(),
+                name.into(),
+                pr_number.into(),
+            ],
+        ))
+        .await?
+    {
+        let candidate: (String, String) = (row.try_get("", "host")?, row.try_get("", "host_url")?);
+        if wanted(&candidate.0, &candidate.1) {
+            candidates.push(candidate);
+        }
+    }
+
+    let (host, host_url) = match candidates.as_slice() {
+        [(host, host_url)] => (host.clone(), host_url.clone()),
+        [] => {
+            let host = host.unwrap_or(integration::GITHUB_HOST);
+            let host_url = host_url.unwrap_or(if host == integration::GITHUB_HOST {
+                integration::GITHUB_HOST_URL
+            } else {
+                ""
+            });
+            (host.to_owned(), host_url.to_owned())
+        }
+        _ => return Err(ReviewError::AmbiguousPullRequestHost),
+    };
+    Ok(RepoRef {
+        host,
+        host_url,
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
 /// ラウンドの検索を (project, リポジトリ, pr) に絞る。
 fn scoped_rounds(
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> sea_orm::Select<reviews::Entity> {
-    reviews::Entity::find()
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
-        .filter(reviews::Column::PrNumber.eq(pr_number))
+    reviews::Entity::find().filter(repo.condition(project_id, Some(pr_number)))
+}
+
+/// レビューとして数えるラウンド。引き継ぎで作った写し（`carried_by` が有る行）を除く。
+///
+/// 写しは指摘の入れ物で、誰かがその head を見た記録ではない。「ラウンドが 1 件以上」
+/// 「最新ラウンドの head」「その head にラウンドを出した人」の判定はこちらで引く。
+fn review_rounds(
+    project_id: Uuid,
+    repo: &RepoRef,
+    pr_number: i32,
+) -> sea_orm::Select<reviews::Entity> {
+    scoped_rounds(project_id, repo, pr_number).filter(reviews::Column::CarriedBy.is_null())
 }
 
 /// PR 内の次のラウンド番号を返す。
 ///
 /// 同じ PR に同時にラウンドを作られると
-/// `UNIQUE (project_id, repo_owner, repo_name, pr_number, round)` にぶつかるため、
-/// プロジェクト行を掴んで採番から挿入までを直列化する。
+/// `UNIQUE (pull_request_id, round)` にぶつかるため、
+/// プロジェクト行を NO KEY UPDATE で掴んで採番から挿入までを直列化する。
+/// 互いには競合するが、通知やタスク挿入の FK 検査（KEY SHARE）は妨げない。
 /// レビューの起票は頻度が低く、この粒度で待たせても実害がない。
 pub async fn next_round<C: ConnectionTrait>(
     db: &C,
@@ -182,7 +433,7 @@ pub async fn next_round<C: ConnectionTrait>(
     pr_number: i32,
 ) -> Result<i32, sea_orm::DbErr> {
     projects::Entity::find_by_id(project_id)
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(db)
         .await?;
 
@@ -208,8 +459,9 @@ pub async fn review_participants<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
 ) -> Result<std::collections::HashSet<Uuid>, sea_orm::DbErr> {
-    let repo = RepoRef::of_round(review);
-    let rounds = scoped_rounds(review.project_id, &repo, review.pr_number)
+    let target = round_target(db, review).await?;
+    let repo = &target.repo;
+    let rounds = scoped_rounds(review.project_id, repo, target.pull_request.number)
         .all(db)
         .await?;
 
@@ -227,10 +479,17 @@ pub async fn review_participants<C: ConnectionTrait>(
     ids.extend(fixers);
 
     // PR の作者はホストの API 由来なので通知の根拠にしてよい（`forge::identity` の doc）。
-    // 要約ジョブが後から埋めるので、R1 の起票時点ではまだ空のことがある
-    if let Some(login) = rounds.iter().find_map(|round| round.pr_author.as_deref())
+    // webhook か要約ジョブが PR 行に入れるので、R1 の起票時点ではまだ空のことがある
+    // 未連携のラウンドは今までどおり GitHub の login として解決する
+    let (host, host_url) = if repo.host.is_empty() {
+        (integration::GITHUB_HOST, integration::GITHUB_HOST_URL)
+    } else {
+        (repo.host.as_str(), repo.host_url.as_str())
+    };
+    let login = target.pull_request.author_handle.as_str();
+    if !login.is_empty()
         && let Some(user_id) =
-            crate::forge::identity::user_id_for_login(db, "github", login).await?
+            crate::forge::identity::user_id_for_login(db, host, host_url, login).await?
     {
         ids.insert(user_id);
     }
@@ -238,18 +497,205 @@ pub async fn review_participants<C: ConnectionTrait>(
     Ok(ids)
 }
 
-/// PR 作者がまだ埋まっていないラウンド。要約ジョブが作者を控えるときの通知対象を、
-/// 控える前に確定するために使う。
-pub async fn rounds_without_pr_author<C: ConnectionTrait>(
+/// 引き継ぎで作った写しのラウンドと、その指摘。
+#[derive(Debug, Clone)]
+pub struct CarriedRound {
+    pub review: reviews::Model,
+    pub findings: Vec<review_findings::Model>,
+}
+
+/// 履歴や総評に書く、引き継ぎ元のラウンドの呼び名（`PR #790 R3`）。
+///
+/// リポジトリが違うときだけ接頭辞を付ける。連携前のラウンド（空のリポジトリ）は
+/// `連携前の` と書く。
+fn carry_origin_label(
+    from_repo: &RepoRef,
+    to_repo: &RepoRef,
+    pr_number: i32,
+    round: i32,
+) -> String {
+    let base = format!("PR #{pr_number} R{round}");
+    if from_repo.same_repo(to_repo) {
+        base
+    } else if from_repo.is_linked() {
+        format!("{}/{} の {base}", from_repo.owner, from_repo.name)
+    } else {
+        format!("連携前の {base}")
+    }
+}
+
+/// 別の PR の未解決（open / fixing / fixed）の指摘を、`to_pr` の新しいラウンドへ写す。
+///
+/// 元の記録には触れない。未解決の指摘を持つ元ラウンド 1 本につき、写しのラウンドを
+/// 1 本作る（`carried_by` を持ち、[`review_rounds`] には数えない）。写しの作成者と
+/// `head_sha` は元のラウンドのままにする。作成者を引き継いだ人にすると、PR の作者が
+/// 自分で引き継いで High を `rejected` にでき、マージ基準を 1 人で迂回できてしまう。
+/// 引き継ぎ済みの指摘は飛ばす（再実行しても増えない）。
+///
+/// 呼び出し側はトランザクションを渡すこと。
+pub async fn carry_over<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    from_repo: &RepoRef,
+    from_pr: i32,
+    to_repo: &RepoRef,
+    to_pr: i32,
+    actor_id: Uuid,
+) -> Result<Vec<CarriedRound>, ReviewError> {
+    let same_repo = from_repo.same_repo(to_repo);
+    if same_repo && from_pr == to_pr {
+        return Err(ReviewError::CarryOverSamePullRequest);
+    }
+
+    let source_rounds = scoped_rounds(project_id, from_repo, from_pr)
+        .order_by_asc(reviews::Column::Round)
+        .all(db)
+        .await?;
+    if source_rounds.is_empty() {
+        return Err(ReviewError::CarryOverSourceHasNoRounds(from_pr));
+    }
+
+    // 遷移と同じ指摘→プロジェクトの順にロックし、写す状態を確定する。
+    // 採番の NO KEY UPDATE は FK 検査の KEY SHARE と競合しないので、
+    // 遷移の通知・繰り延べタスク作成と循環せず、起票同士は直列になる。
+    let mut unresolved: Vec<review_findings::Model> = review_findings::Entity::find()
+        .filter(review_findings::Column::ReviewId.is_in(source_rounds.iter().map(|r| r.id)))
+        .order_by_asc(review_findings::Column::CreatedAt)
+        .order_by_asc(review_findings::Column::Id)
+        .lock(LockType::Share)
+        .all(db)
+        .await?
+        .into_iter()
+        .filter(|finding| finding.state.counts_as_unresolved())
+        .collect();
+
+    let mut next = next_round(db, project_id, to_repo, to_pr).await?;
+
+    // 引き継ぎ済みを除く。写しが今どの状態でも、引き継いだ事実は変わらない
+    if !unresolved.is_empty() {
+        let destination_ids: Vec<Uuid> = scoped_rounds(project_id, to_repo, to_pr)
+            .select_only()
+            .column(reviews::Column::Id)
+            .into_tuple()
+            .all(db)
+            .await?;
+        let already: std::collections::HashSet<Uuid> = review_findings::Entity::find()
+            .filter(review_findings::Column::ReviewId.is_in(destination_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|finding| finding.carried_root_finding_id.unwrap_or(finding.id))
+            .collect();
+        let mut seen = already;
+        unresolved
+            .retain(|finding| seen.insert(finding.carried_root_finding_id.unwrap_or(finding.id)));
+    }
+    if unresolved.is_empty() {
+        return Err(ReviewError::NothingToCarryOver { from_pr, to_pr });
+    }
+
+    let pull_request_id = ensure_pull_request_row(db, project_id, to_repo, to_pr).await?;
+
+    let now = chrono::Utc::now();
+    let mut carried = Vec::new();
+    for source in &source_rounds {
+        let mine: Vec<&review_findings::Model> = unresolved
+            .iter()
+            .filter(|finding| finding.review_id == source.id)
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let origin = carry_origin_label(from_repo, to_repo, from_pr, source.round);
+        let review = reviews::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_id: Set(project_id),
+            round: Set(next),
+            head_sha: Set(source.head_sha.clone()),
+            reviewer_id: Set(source.reviewer_id),
+            summary: Set(format!(
+                "{origin} から未解決の指摘 {} 件を引き継ぎ",
+                mine.len()
+            )),
+            summary_comment_id: Set(None),
+            carried_from_review_id: Set(Some(source.id)),
+            carried_by: Set(Some(actor_id)),
+            created_at: Set(now.into()),
+            pull_request_id: Set(pull_request_id),
+            author_notified_at: Set(None),
+        }
+        .insert(db)
+        .await?;
+        next += 1;
+
+        let mut findings = Vec::with_capacity(mine.len());
+        for original in mine {
+            let finding = review_findings::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                review_id: Set(review.id),
+                severity: Set(original.severity),
+                title: Set(original.title.clone()),
+                body: Set(original.body.clone()),
+                file: Set(original.file.clone()),
+                line: Set(original.line),
+                state: Set(original.state),
+                // 繰り延べ先タスクは引き継がない（未解決の写しは deferred ではない）
+                deferred_task_id: Set(None),
+                fixed_by: Set(original.fixed_by),
+                carried_from_finding_id: Set(Some(original.id)),
+                carried_root_finding_id: Set(Some(
+                    original.carried_root_finding_id.unwrap_or(original.id),
+                )),
+                created_at: Set(now.into()),
+                updated_at: Set(now.into()),
+                // 写しは写した時点の内容から始まる。元の直しの記録は元の指摘に残る
+                edited_at: Set(None),
+            }
+            .insert(db)
+            .await?;
+            record_transition(
+                db,
+                finding.id,
+                actor_id,
+                None,
+                finding.state,
+                Some(format!("{origin} の指摘 {} から引き継ぎ", original.id)),
+            )
+            .await?;
+            findings.push(finding);
+        }
+        carried.push(CarriedRound { review, findings });
+    }
+    Ok(carried)
+}
+
+/// PR の作者への起票の通知の判定がまだ済んでいない（`author_notified_at` が無い）ラウンド。
+pub async fn rounds_awaiting_author_notice<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<Vec<reviews::Model>, sea_orm::DbErr> {
     scoped_rounds(project_id, repo, pr_number)
-        .filter(reviews::Column::PrAuthor.is_null())
+        .filter(reviews::Column::AuthorNotifiedAt.is_null())
         .all(db)
         .await
+}
+
+/// PR の作者への起票の通知の判定が済んだ印を付ける。
+pub async fn mark_author_notified<C: ConnectionTrait>(
+    db: &C,
+    review_ids: &[Uuid],
+) -> Result<(), sea_orm::DbErr> {
+    if review_ids.is_empty() {
+        return Ok(());
+    }
+    reviews::Entity::update_many()
+        .col_expr(reviews::Column::AuthorNotifiedAt, Expr::current_timestamp())
+        .filter(reviews::Column::Id.is_in(review_ids.iter().copied()))
+        .exec(db)
+        .await?;
+    Ok(())
 }
 
 /// ラウンドに属する指摘。
@@ -316,13 +762,12 @@ pub fn requires_finding_author(from: FindingState, to: FindingState) -> bool {
 /// 出した人が、新リポジトリの PR #10 でもレビュー側と判定される（仕様 §3）。
 pub async fn is_reviewer_side<C: ConnectionTrait>(
     db: &C,
-    project_id: Uuid,
-    repo: &RepoRef,
-    pr_number: i32,
+    pull_request_id: Uuid,
     round: i32,
     actor_id: Uuid,
 ) -> Result<bool, sea_orm::DbErr> {
-    let found = scoped_rounds(project_id, repo, pr_number)
+    let found = reviews::Entity::find()
+        .filter(reviews::Column::PullRequestId.eq(pull_request_id))
         .filter(reviews::Column::Round.gte(round))
         .filter(reviews::Column::ReviewerId.eq(actor_id))
         .one(db)
@@ -334,8 +779,7 @@ pub async fn is_reviewer_side<C: ConnectionTrait>(
 ///
 /// [`may_reject_on_behalf`] の「作成者の不在」と同じ定義で、画面がラウンドごとの
 /// 代行ボタンの表示判定に使う（`ReviewResponse::reviewer_left_tenant`）。
-/// オーナーはテナント作成時に `tenant_members` 行を持たないが、テナントの利用者
-/// なので「不在」に数えない（数えると、オーナー自身のラウンドに代行の印が付く）。
+/// オーナーは `Owner` の所属行を持つので「不在」に数えない。
 pub async fn users_left_tenant<C: ConnectionTrait>(
     db: &C,
     tenant_id: Uuid,
@@ -344,9 +788,6 @@ pub async fn users_left_tenant<C: ConnectionTrait>(
     if user_ids.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
-    let Some(tenant) = tenants::Entity::find_by_id(tenant_id).one(db).await? else {
-        return Ok(std::collections::HashSet::new());
-    };
     let members: std::collections::HashSet<Uuid> = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .filter(tenant_members::Column::UserId.is_in(user_ids.to_vec()))
@@ -360,18 +801,18 @@ pub async fn users_left_tenant<C: ConnectionTrait>(
     Ok(user_ids
         .iter()
         .copied()
-        .filter(|id| *id != tenant.owner_id && !members.contains(id))
+        .filter(|id| !members.contains(id))
         .collect())
 }
 
-/// 取り下げをテナントオーナーが代行してよいか。
+/// 取り下げをテナントのオーナーと `Admin` が代行してよいか。
 ///
 /// 取り下げは本来「その指摘を出したラウンドの作成者だけ」。ただし除名・退会で作成者が
 /// テナントの利用者でなくなると、誤った指摘を取り下げる主体が永久に居なくなり、直して
 /// いないものを `fixed → verified` と記録するしかなくなる。監査記録に嘘を書かせない
-/// ための例外として、この場合に限りオーナーが代行できる（仕様 §3）。
+/// ための例外として、この場合に限りオーナーとテナント `Admin` が代行できる（仕様 §3）。
 ///
-/// 作成者が在籍しているうちはオーナーでも代行できない（役割規則を素通しにしない）。
+/// 作成者が在籍しているうちはオーナーも `Admin` も代行できない（役割規則を素通しにしない）。
 pub async fn may_reject_on_behalf<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
@@ -383,21 +824,16 @@ pub async fn may_reject_on_behalf<C: ConnectionTrait>(
     else {
         return Ok(false);
     };
-    let Some(tenant) = tenants::Entity::find_by_id(project.tenant_id)
-        .one(db)
-        .await?
-    else {
-        return Ok(false);
-    };
-    if tenant.owner_id != actor_id {
+    let actor_role = crate::access::tenant_role(db, project.tenant_id, actor_id).await?;
+    if !actor_role.is_some_and(|role| role.can_administer()) {
         return Ok(false);
     }
-    // オーナー自身が出した指摘なら、そもそも本人として取り下げられる
-    if review.reviewer_id == tenant.owner_id {
+    // 自分が出した指摘なら、そもそも本人として取り下げられる
+    if review.reviewer_id == actor_id {
         return Ok(false);
     }
     let still_a_member = tenant_members::Entity::find()
-        .filter(tenant_members::Column::TenantId.eq(tenant.id))
+        .filter(tenant_members::Column::TenantId.eq(project.tenant_id))
         .filter(tenant_members::Column::UserId.eq(review.reviewer_id))
         .one(db)
         .await?
@@ -423,15 +859,7 @@ pub async fn ensure_transition_allowed<C: ConnectionTrait>(
     let from = finding.state;
     let facts = TransitionFacts {
         reviewer_side: requires_reviewer_side(from, to)
-            && is_reviewer_side(
-                db,
-                review.project_id,
-                &RepoRef::of_round(review),
-                review.pr_number,
-                review.round,
-                actor_id,
-            )
-            .await?,
+            && is_reviewer_side(db, review.pull_request_id, review.round, actor_id).await?,
         may_reject_on_behalf: requires_finding_author(from, to)
             && review.reviewer_id != actor_id
             && may_reject_on_behalf(db, review, actor_id).await?,
@@ -472,7 +900,7 @@ pub fn check_transition(
     }
 
     // 取り下げは、その指摘を出したラウンドの作成者だけ
-    // （作成者がテナントから居なくなった場合に限りオーナーが代行できる）
+    // （作成者がテナントから居なくなった場合に限り、オーナーとテナント `Admin` が代行できる）
     if requires_finding_author(from, to)
         && review.reviewer_id != actor_id
         && !facts.may_reject_on_behalf
@@ -490,7 +918,7 @@ pub fn check_transition(
 /// 要求者がいま遷移できる先の state を、指摘ごとに返す（`FindingResponse::available_actions`）。
 ///
 /// 判定は候補ごとに [`check_transition`] を呼ぶだけで、規則を別に持たない。
-/// 材料（ラウンドの作成者・より新しいラウンドの作成者・作成者の不在・オーナー）は
+/// 材料（ラウンドの作成者・より新しいラウンドの作成者・作成者の不在・要求者のロール）は
 /// 一覧ぶんをまとめて引き、指摘の件数に比例して DB を往復しない。
 /// `rounds` は `findings` が属するラウンドを含むこと（同じプロジェクト内）。
 pub async fn available_actions<C: ConnectionTrait>(
@@ -509,31 +937,25 @@ pub async fn available_actions<C: ConnectionTrait>(
     let round_by_id: std::collections::HashMap<Uuid, &reviews::Model> =
         rounds.iter().map(|r| (r.id, r)).collect();
 
-    // 要求者が作成したラウンドのうち、各 (リポジトリ, PR) で最も新しいもの。
+    // 要求者が作成したラウンドのうち、各 PR 行で最も新しいもの。
     // ラウンド R の指摘について「R 以上のラウンドを出した」= レビュー側（is_reviewer_side）
-    let project_ids: Vec<Uuid> = rounds.iter().map(|r| r.project_id).collect();
-    let pr_numbers: Vec<i32> = rounds.iter().map(|r| r.pr_number).collect();
-    let mut own_latest: std::collections::HashMap<(Uuid, String, String, i32), i32> =
-        std::collections::HashMap::new();
+    let mut own_latest: std::collections::HashMap<Uuid, i32> = std::collections::HashMap::new();
     for own in reviews::Entity::find()
-        .filter(reviews::Column::ProjectId.is_in(project_ids))
-        .filter(reviews::Column::PrNumber.is_in(pr_numbers))
+        .filter(reviews::Column::PullRequestId.is_in(rounds.iter().map(|r| r.pull_request_id)))
         .filter(reviews::Column::ReviewerId.eq(actor_id))
         .all(db)
         .await?
     {
-        let key = (own.project_id, own.repo_owner, own.repo_name, own.pr_number);
-        let latest = own_latest.entry(key).or_insert(own.round);
+        let latest = own_latest.entry(own.pull_request_id).or_insert(own.round);
         *latest = (*latest).max(own.round);
     }
 
-    // 取り下げの代行（may_reject_on_behalf）: 要求者がオーナーで、作成者がオーナーでなく
+    // 取り下げの代行（may_reject_on_behalf）: 要求者がオーナーかテナント `Admin` で、作成者が
     // テナントの利用者でなくなっている
-    let is_owner = tenants::Entity::find_by_id(tenant_id)
-        .one(db)
+    let can_administer = crate::access::tenant_role(db, tenant_id, actor_id)
         .await?
-        .is_some_and(|t| t.owner_id == actor_id);
-    let left: std::collections::HashSet<Uuid> = if is_owner {
+        .is_some_and(|role| role.can_administer());
+    let left: std::collections::HashSet<Uuid> = if can_administer {
         let reviewer_ids: Vec<Uuid> = rounds.iter().map(|r| r.reviewer_id).collect();
         users_left_tenant(db, tenant_id, &reviewer_ids).await?
     } else {
@@ -546,14 +968,9 @@ pub async fn available_actions<C: ConnectionTrait>(
         };
         let facts = TransitionFacts {
             reviewer_side: own_latest
-                .get(&(
-                    review.project_id,
-                    review.repo_owner.clone(),
-                    review.repo_name.clone(),
-                    review.pr_number,
-                ))
+                .get(&review.pull_request_id)
                 .is_some_and(|latest| *latest >= review.round),
-            may_reject_on_behalf: is_owner && left.contains(&review.reviewer_id),
+            may_reject_on_behalf: can_administer && left.contains(&review.reviewer_id),
         };
         let actions = FindingState::iter()
             .filter(|to| check_transition(finding, review, *to, actor_id, facts).is_ok())
@@ -576,6 +993,8 @@ async fn find_live_deferred_task<C: ConnectionTrait>(
     tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
+        // 完了・再開は担当者ごとの完了と合わせて判定するので、タスク行を先にロックする
+        .lock(LockType::Update)
         .one(db)
         .await
 }
@@ -589,18 +1008,24 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     project_id: Uuid,
     task: tasks::Model,
 ) -> Result<(), ReviewError> {
-    let default_status = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(project_statuses::Column::IsDefault.eq(true))
-        .one(db)
+    let default_status = crate::statuses::default_status(db, project_id)
         .await?
         .ok_or(ReviewError::NoDefaultStatus(project_id))?;
 
+    // 完了から戻すときは、担当者ごとの完了も全員やり直しにする
+    let was_done = project_statuses::Entity::find_by_id(task.status_id)
+        .one(db)
+        .await?
+        .is_some_and(|status| status.is_done());
+    let task_id = task.id;
     let mut active: tasks::ActiveModel = task.into();
     active.status_id = Set(default_status.id);
     active.completed_at = Set(None);
     active.updated_at = Set(chrono::Utc::now().into());
     active.update(db).await?;
+    if was_done {
+        crate::task_completion::reset_assignee_completions(db, task_id).await?;
+    }
     Ok(())
 }
 
@@ -615,11 +1040,7 @@ pub async fn create_deferred_task<C: ConnectionTrait>(
     review: &reviews::Model,
     actor_id: Uuid,
 ) -> Result<tasks::Model, ReviewError> {
-    let status = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(project_statuses::Column::IsDefault.eq(true))
-        .order_by_asc(project_statuses::Column::Position)
-        .one(db)
+    let status = crate::statuses::default_status(db, project_id)
         .await?
         .ok_or(ReviewError::NoDefaultStatus(project_id))?;
 
@@ -633,7 +1054,11 @@ pub async fn create_deferred_task<C: ConnectionTrait>(
     };
     let description = format!(
         "PR #{} R{} のレビュー指摘（{:?}）を繰り延べたタスク。\n\n{}{}",
-        review.pr_number, review.round, finding.severity, finding.body, location
+        round_target(db, review).await?.pull_request.number,
+        review.round,
+        finding.severity,
+        finding.body,
+        location
     );
 
     let task = tasks::ActiveModel {
@@ -651,6 +1076,8 @@ pub async fn create_deferred_task<C: ConnectionTrait>(
         soft_deadline: Set(None),
         hard_deadline: Set(None),
         planned_start_on: Set(None),
+        require_all_assignees_done: Set(false),
+        task_type_id: Set(None),
         estimated_minutes: Set(None),
         is_archived: Set(false),
         created_by: Set(actor_id),
@@ -677,20 +1104,24 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
     let Some(task) = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
+        .lock(LockType::Update)
         .one(db)
         .await?
     else {
         return Ok(());
     };
 
-    let done = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .filter(project_statuses::Column::IsDoneState.eq(true))
-        // 既定の完了へ移す。印が無ければ並び順で最初の完了。
-        .order_by_desc(project_statuses::Column::IsDefaultDone)
-        .order_by_asc(project_statuses::Column::Position)
-        .one(db)
-        .await?;
+    let done = crate::statuses::default_done_status(db, project_id).await?;
+
+    // 担当者全員の完了が必要なタスクは、未完了の担当者が残るかぎり完了にしない
+    // （PR マージの自動完了と同じ判定）。タスクは開いたまま残り、手で完了にする
+    if done.is_some() && crate::task_completion::has_pending_assignees(db, &task).await? {
+        tracing::info!(
+            task_id = %task.id,
+            "deferred task still has assignees who have not completed their part; leaving it open"
+        );
+        return Ok(());
+    }
 
     let now = chrono::Utc::now();
     let mut active: tasks::ActiveModel = task.into();
@@ -772,6 +1203,138 @@ pub async fn apply_transition<C: ConnectionTrait>(
     Ok(updated)
 }
 
+/// 指摘の内容の直し（TASK-577）。`None` の欄は変えない。`file` / `line` は `Some(None)` で消す。
+///
+/// 重大度は持たない（直せない）。マージ可否の集計は重大度で数えるので、直しで集計は変わらない。
+#[derive(Debug, Clone, Default)]
+pub struct FindingEdit {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub file: Option<Option<String>>,
+    pub line: Option<Option<i32>>,
+}
+
+impl From<payload::reviews::UpdateFindingContentRequest> for FindingEdit {
+    fn from(request: payload::reviews::UpdateFindingContentRequest) -> Self {
+        Self {
+            title: request.title,
+            body: request.body,
+            file: request.file,
+            line: request.line,
+        }
+    }
+}
+
+/// 内容の直しの可否。直せるのはその指摘を含むラウンドの作成者だけで、`open` の間だけ。
+///
+/// 作成者かどうかを先に見る。作成者でない人には、状態を手がかりにした 409 ではなく 403 を返す。
+/// 状態を `open` に限るのは、修正側が着手や修正の宣言をした後に指摘の中身が変わると、
+/// 何を直したのかの記録が食い違うため。
+pub fn check_edit(
+    finding: &review_findings::Model,
+    review: &reviews::Model,
+    actor_id: Uuid,
+) -> Result<(), ReviewError> {
+    if review.reviewer_id != actor_id {
+        return Err(ReviewError::EditorOnly);
+    }
+    if finding.state != FindingState::Open {
+        return Err(ReviewError::NotEditable(finding.state));
+    }
+    Ok(())
+}
+
+/// 直しで変わる欄を `(欄の名, 前, 後)` で並べる。今と同じ値の欄は含めない。
+///
+/// 値は履歴の表と同じく文字列で持つ（`line` は 10 進の字、`None` は「無い」）。
+pub fn edit_changes(
+    finding: &review_findings::Model,
+    edit: &FindingEdit,
+) -> Vec<(&'static str, Option<String>, Option<String>)> {
+    let mut changes = Vec::new();
+    if let Some(title) = &edit.title
+        && *title != finding.title
+    {
+        changes.push(("title", Some(finding.title.clone()), Some(title.clone())));
+    }
+    if let Some(body) = &edit.body
+        && *body != finding.body
+    {
+        changes.push(("body", Some(finding.body.clone()), Some(body.clone())));
+    }
+    if let Some(file) = &edit.file
+        && *file != finding.file
+    {
+        changes.push(("file", finding.file.clone(), file.clone()));
+    }
+    if let Some(line) = edit.line
+        && line != finding.line
+    {
+        changes.push((
+            "line",
+            finding.line.map(|value| value.to_string()),
+            line.map(|value| value.to_string()),
+        ));
+    }
+    changes
+}
+
+/// 指摘の内容を直し、変わった欄を `review_finding_edits` に残す（TASK-577）。
+///
+/// 変わる欄が無ければ何も書かず、元の行と `false` を返す。`true` は書いたことを表し、
+/// 呼び出し側は要約の更新ジョブを積むかの判断に使う。
+pub async fn apply_edit<C: ConnectionTrait>(
+    db: &C,
+    finding: review_findings::Model,
+    review: &reviews::Model,
+    edit: FindingEdit,
+    actor_id: Uuid,
+) -> Result<(review_findings::Model, bool), ReviewError> {
+    check_edit(&finding, review, actor_id)?;
+    let changes = edit_changes(&finding, &edit);
+    if changes.is_empty() {
+        return Ok((finding, false));
+    }
+
+    let now = chrono::Utc::now();
+    let finding_id = finding.id;
+    let mut active: review_findings::ActiveModel = finding.into();
+    if let Some(title) = edit.title {
+        active.title = Set(title);
+    }
+    if let Some(body) = edit.body {
+        active.body = Set(body);
+    }
+    if let Some(file) = edit.file {
+        active.file = Set(file);
+    }
+    if let Some(line) = edit.line {
+        active.line = Set(line);
+    }
+    active.edited_at = Set(Some(now.into()));
+    active.updated_at = Set(now.into());
+    let updated = active.update(db).await?;
+
+    // 同じ直しで変わった欄は edit_id で束ね、時刻も揃える
+    let edit_id = Uuid::new_v4();
+    entity::review_finding_edits::Entity::insert_many(changes.into_iter().map(
+        |(field, before, after)| entity::review_finding_edits::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            finding_id: Set(finding_id),
+            edit_id: Set(edit_id),
+            actor_id: Set(actor_id),
+            field: Set(field.to_owned()),
+            before_value: Set(before),
+            after_value: Set(after),
+            created_at: Set(now.into()),
+        },
+    ))
+    .exec(db)
+    .await?;
+
+    Ok((updated, true))
+}
+
 /// 遷移履歴を 1 行残す。`from` が `None` の行は起票（登録）を表す。
 pub async fn record_transition<C: ConnectionTrait>(
     db: &C,
@@ -795,12 +1358,12 @@ pub async fn record_transition<C: ConnectionTrait>(
     Ok(())
 }
 
-/// オーナー代行で棄却された指摘の件数。
+/// 代行で棄却された指摘の件数。
 ///
-/// 代行の条件（作成者がテナントから居なくなっていること）はオーナー自身が除名で
+/// 代行の条件（作成者がテナントから居なくなっていること）はオーナーと `Admin` が除名で
 /// 作れるので、防ぐ代わりに痕跡を残す（仕様 §2 / §5）。数え方は「`rejected` へ
 /// 遷移させたのがその指摘を出したラウンドの作成者以外」——代行できるのは
-/// オーナーだけなので、これで代行だけが数えられる。
+/// オーナーとテナント `Admin` だけなので、これで代行だけが数えられる。
 ///
 /// 数えるのは**指摘の件数**であって遷移の回数ではない。`rejected → open` は
 /// 通るので、同じ指摘を open と rejected の間で往復させると遷移は何度でも増える。
@@ -852,10 +1415,7 @@ pub async fn severity_state_counts<C: ConnectionTrait>(
 ) -> Result<Vec<(FindingSeverity, FindingState, u64)>, sea_orm::DbErr> {
     let rows: Vec<(FindingSeverity, FindingState, i64)> = review_findings::Entity::find()
         .inner_join(reviews::Entity)
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
-        .filter(reviews::Column::PrNumber.eq(pr_number))
+        .filter(repo.condition(project_id, Some(pr_number)))
         .select_only()
         .column(review_findings::Column::Severity)
         .column(review_findings::Column::State)
@@ -870,6 +1430,219 @@ pub async fn severity_state_counts<C: ConnectionTrait>(
         .into_iter()
         .map(|(severity, state, count)| (severity, state, count.max(0) as u64))
         .collect())
+}
+
+/// Bot の review の状態（変更の要求・承認・その解除）を変える PR／MR。区間のロックの鍵と、同じ PR／MR を
+/// 連携している他のプロジェクトを探す鍵を兼ねる。forge に依らない。
+#[derive(Debug, Clone, Copy)]
+pub struct ForgePullRequestKey<'a> {
+    /// forge の種別（`github` / `forgejo` / `gitlab`）
+    pub host: &'a str,
+    pub host_url: &'a str,
+    /// ホストの数値の repo id。GitLab と Forgejo は持つ。GitHub は持たないので `None` で、名前で比べる
+    pub repo_id: Option<i64>,
+    pub owner: &'a str,
+    pub name: &'a str,
+    /// PR 番号／MR の iid
+    pub number: i32,
+}
+
+/// [`lock_review_state`] の advisory lock のクラス（2 引数の 1 つ目）。他の用途と空間を分ける
+pub const REVIEW_STATE_LOCK_CLASS: i32 = 7472;
+
+/// [`lock_review_state`] が待つ既定の上限。越えたら Err（ジョブの再試行に任せる）
+pub const REVIEW_STATE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 区間（forge の読み → 撃つ → 確かめ）の既定の上限。越えたら呼び手が transaction を rollback で
+/// 閉じてロックを外し、Err にする
+pub const REVIEW_STATE_SECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// 区間の内で文と文の間が空いてよい上限。区間の上限（[`REVIEW_STATE_SECTION_TIMEOUT`]）より必ず長い。
+/// 区間の上限が先に切れるのが常で、これは process が固まった時の最後の守り（Postgres が接続を切る）
+pub const REVIEW_STATE_IDLE_TIMEOUT: &str = "5min";
+const _: () = assert!(REVIEW_STATE_SECTION_TIMEOUT.as_secs() < 5 * 60);
+
+/// 区間の上限の組。既定は [`REVIEW_STATE_LOCK_TIMEOUT`] と [`REVIEW_STATE_SECTION_TIMEOUT`]（試験で縮める）
+#[derive(Debug, Clone, Copy)]
+pub struct ReviewStateLimits {
+    pub lock_timeout: std::time::Duration,
+    pub section_timeout: std::time::Duration,
+}
+
+impl Default for ReviewStateLimits {
+    fn default() -> Self {
+        Self {
+            lock_timeout: REVIEW_STATE_LOCK_TIMEOUT,
+            section_timeout: REVIEW_STATE_SECTION_TIMEOUT,
+        }
+    }
+}
+
+/// [`lock_review_state`] の鍵。`host` が forge の種別。repo は数値の id があればそれ、無ければ
+/// `owner/name` を小文字にした物。種類（変更の要求・承認・解除）は含めない（PR／MR の Bot の review の
+/// 状態は一つで、全てを直列にする）。`hashtext` は 32 bit なので別の鍵と重なりうるが、重なっても
+/// 無駄に直列になるだけで、誤りにはならないので許す
+pub fn review_state_lock_key(key: &ForgePullRequestKey<'_>) -> String {
+    let repo = match key.repo_id {
+        Some(id) => id.to_string(),
+        None => format!("{}/{}", key.owner, key.name).to_lowercase(),
+    };
+    format!(
+        "forge_review_state:{}:{}:{repo}:{}",
+        key.host, key.host_url, key.number
+    )
+}
+
+/// transaction を始め、その PR／MR の Bot の review の状態を変える区間のロックを取って返す。
+/// commit・rollback・接続の切断のどれでも外れる。
+///
+/// 要約のジョブはプロジェクトごとに走るので、同じ PR／MR を連携する別のプロジェクトのジョブが並びうる。
+/// 一方が「他のプロジェクトに未解決は無い」と読んでから解除するまでの間に、他方が変更の要求を付けると、
+/// 未解決があるのに外れたままになる。付与・解除・承認を、ホストの PR／MR ごとにこのロックで直列にする。
+///
+/// 区間の内には forge の読み → 撃つ → 確かめの読み直しの全てを置き、解除・承認の側は
+/// [`other_project_blocks_at_head`]、付与の側は [`project_blocks_at_head`] で読み直してから決める。
+/// 区間の内の DB の読みは全て返した transaction で行う（待ち手が pool を使い切っても、握り手が詰まらない）。
+/// 区間全体は呼び手が [`REVIEW_STATE_SECTION_TIMEOUT`] などで包み、越えたら rollback で閉じる。
+///
+/// Postgres の transaction 単位の advisory lock で、forge の API を待つ間も持つ（その間、DB の接続を
+/// 1 本握る）。取る順は、要約の更新のロック（Redis、project_id を含む）と要約・通知の DB の transaction を
+/// 閉じた後。引数を pool（`DatabaseConnection`）に限るので、開いた transaction の中からは取れない。
+/// 区間の内では行のロックも要約の更新のロックも取らないので、輪にならない。
+/// 取れなければ `lock_timeout` まで待ち、越えたら Err。
+pub async fn lock_review_state(
+    db: &sea_orm::DatabaseConnection,
+    key: &ForgePullRequestKey<'_>,
+    lock_timeout: std::time::Duration,
+) -> Result<sea_orm::DatabaseTransaction, DbErr> {
+    let txn = db.begin().await?;
+    let backend = txn.get_database_backend();
+    // SET は値を bind で受けないので、数と定数をそのまま書く（文は一つずつ撃つ）
+    for setting in [
+        format!("SET LOCAL lock_timeout = '{}ms'", lock_timeout.as_millis()),
+        format!("SET LOCAL idle_in_transaction_session_timeout = '{REVIEW_STATE_IDLE_TIMEOUT}'"),
+    ] {
+        txn.execute_raw(Statement::from_string(backend, setting))
+            .await?;
+    }
+    txn.execute_raw(Statement::from_sql_and_values(
+        backend,
+        "SELECT pg_advisory_xact_lock($1, hashtext($2))",
+        [
+            REVIEW_STATE_LOCK_CLASS.into(),
+            review_state_lock_key(key).into(),
+        ],
+    ))
+    .await?;
+    Ok(txn)
+}
+
+/// 連携の行から、その PR／MR の [`ForgePullRequestKey`]（ロックの鍵と、同じ PR／MR を連携する他の
+/// プロジェクトを探す鍵を兼ねる）。GitHub は repo の数値 id を持たないので名前で比べる。
+pub fn pull_request_key(integration: &Integration, number: i32) -> ForgePullRequestKey<'_> {
+    match integration {
+        Integration::Github(row) => ForgePullRequestKey {
+            host: integration.host(),
+            host_url: integration.host_url(),
+            repo_id: None,
+            owner: &row.repo_owner,
+            name: &row.repo_name,
+            number,
+        },
+        Integration::Forgejo(row) => ForgePullRequestKey {
+            host: integration.host(),
+            host_url: &row.host_url,
+            repo_id: Some(row.repo_id),
+            owner: &row.repo_owner,
+            name: &row.repo_name,
+            number,
+        },
+        Integration::Gitlab(row) => ForgePullRequestKey {
+            host: integration.host(),
+            host_url: &row.host_url,
+            repo_id: Some(row.repo_id),
+            owner: &row.repo_owner,
+            name: &row.repo_name,
+            number,
+        },
+    }
+}
+
+/// 同じホストの同じリポジトリを連携している、`project_id` **以外**のプロジェクトの連携の行。
+/// 中身（指摘）は読まない。他のプロジェクトの要約のジョブを積む時と、
+/// [`other_project_blocks_at_head`] が同じ集合を引く。
+///
+/// `repo_id` があれば連携行の `repo_id` で、無ければリポジトリの行の名前（大小を区別しない）で探す。
+pub async fn other_project_integrations<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    key: &ForgePullRequestKey<'_>,
+) -> Result<Vec<Integration>, DbErr> {
+    let others = forge_integrations::Entity::find()
+        .filter(forge_integrations::Column::Host.eq(key.host))
+        .filter(forge_integrations::Column::HostUrl.eq(key.host_url))
+        .filter(forge_integrations::Column::ProjectId.ne(project_id));
+    let others = match key.repo_id {
+        Some(repo_id) => others.filter(forge_integrations::Column::RepoId.eq(repo_id)),
+        None => others.filter(forge_integrations::Column::RepositoryId.in_subquery(
+            crate::forge::repository::ids_by_name(
+                key.host,
+                key.host_url,
+                key.owner,
+                key.name,
+                true,
+            ),
+        )),
+    };
+    let models = others.all(db).await?;
+    // 連携行は名前を持たず、リポジトリの行（`forge_repositories`）を指す。名前はそこから引く
+    integration::resolve(db, models).await
+}
+
+/// 同じホストの同じリポジトリの同じ PR／MR を連携している**他の**プロジェクトが、`head_sha` に未解決の
+/// High / Medium を持つか。返すのは有無だけで、他のプロジェクトの指摘は読み出さない。
+///
+/// Bot は forge のインスタンスで一人なので、Bot の review の状態は PR／MR に一つ。一方、要約はプロジェクト
+/// ごとに判じる。プロジェクト A が付けた変更の要求を、指摘の無いプロジェクト B の要約が外さない（承認しない）
+/// よう、[`lock_review_state`] の区間の内でこれを読み直してから決める。
+///
+/// 他のプロジェクトの連携行は、`repo_id` があれば連携行の `repo_id` で、無ければリポジトリの行の名前
+/// （大小を区別しない）で探す。数えるのは、最新のラウンドがこの `head_sha` に出ているものだけ（そのプロジェ
+/// クトの要約が付けるのも、この head のときだけ）。
+pub async fn other_project_blocks_at_head<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    key: &ForgePullRequestKey<'_>,
+    head_sha: &str,
+) -> Result<bool, DbErr> {
+    for other in other_project_integrations(db, project_id, key).await? {
+        let repo = RepoRef::from_integration(Some(&other));
+        if project_blocks_at_head(db, other.project_id(), &repo, key.number, head_sha).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// そのプロジェクトの最新のラウンドが `head_sha` に出ていて、High / Medium の未解決が残るか。
+/// 返すのは有無だけ。付与の側は [`lock_review_state`] の区間の内で自分の分をこれで読み直し、
+/// 無くなっておれば付けない。件数の定義は [`blocking_count`] に任せる。
+pub async fn project_blocks_at_head<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    repo: &RepoRef,
+    pr_number: i32,
+    head_sha: &str,
+) -> Result<bool, DbErr> {
+    if latest_head_sha(db, project_id, repo, pr_number)
+        .await?
+        .as_deref()
+        != Some(head_sha)
+    {
+        return Ok(false);
+    }
+    let counts = severity_state_counts(db, project_id, repo, pr_number).await?;
+    Ok(blocking_count(&counts) > 0)
 }
 
 /// マージを塞いでいる指摘の件数（High / Medium かつ open / fixed）。
@@ -914,7 +1687,7 @@ pub async fn latest_head_sha<C: ConnectionTrait>(
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<Option<String>, sea_orm::DbErr> {
-    let latest: Option<String> = scoped_rounds(project_id, repo, pr_number)
+    let latest: Option<String> = review_rounds(project_id, repo, pr_number)
         .select_only()
         .column(reviews::Column::HeadSha)
         .order_by_desc(reviews::Column::Round)
@@ -925,7 +1698,7 @@ pub async fn latest_head_sha<C: ConnectionTrait>(
 }
 
 /// `head_sha` に対するラウンドを出したレビュワー（重複なし）。
-/// マージ可でなくなったとき、承認を取り消す対象を決めるのに使う。
+/// マージ可でなくなったとき、承認の取り消しや変更要求の対象を決めるのに使う。
 pub async fn reviewer_ids_at_head<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
@@ -933,7 +1706,7 @@ pub async fn reviewer_ids_at_head<C: ConnectionTrait>(
     pr_number: i32,
     head_sha: &str,
 ) -> Result<Vec<Uuid>, sea_orm::DbErr> {
-    scoped_rounds(project_id, repo, pr_number)
+    review_rounds(project_id, repo, pr_number)
         .filter(reviews::Column::HeadSha.eq(head_sha))
         .select_only()
         .column(reviews::Column::ReviewerId)
@@ -943,41 +1716,70 @@ pub async fn reviewer_ids_at_head<C: ConnectionTrait>(
         .await
 }
 
-/// 要約ジョブが最後に GitHub で確かめた head と、その時刻。
+/// High / Medium の未解決指摘を含むラウンドを出したレビュワー（重複なし、head は問わない）。
+/// 変更要求は指摘を出した本人の名義で出すので、その人を決めるのに使う。
+///
+/// 重大度と状態の判定は [`FindingSeverity::blocks_merge`] / [`FindingState::counts_as_unresolved`]
+/// に任せ、SQL には書き写さない（定義を 1 か所に保つ）。
+pub async fn reviewer_ids_with_blocking_findings<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    repo: &RepoRef,
+    pr_number: i32,
+) -> Result<Vec<Uuid>, sea_orm::DbErr> {
+    let rows: Vec<(Uuid, FindingSeverity, FindingState)> = review_findings::Entity::find()
+        .inner_join(reviews::Entity)
+        .filter(repo.condition(project_id, Some(pr_number)))
+        .select_only()
+        .column(reviews::Column::ReviewerId)
+        .column(review_findings::Column::Severity)
+        .column(review_findings::Column::State)
+        .distinct()
+        .into_tuple()
+        .all(db)
+        .await?;
+
+    let mut ids: Vec<Uuid> = Vec::new();
+    for (reviewer_id, severity, state) in rows {
+        if severity.blocks_merge() && state.counts_as_unresolved() && !ids.contains(&reviewer_id) {
+            ids.push(reviewer_id);
+        }
+    }
+    Ok(ids)
+}
+
+/// PR 行の head と、PR 行を最後に更新した時刻。webhook（push）と要約ジョブが更新する。
 ///
 /// 画面はこれと最新ラウンドの `head_sha` を比べて「レビューが古い」を出す。
-/// push では更新されないので、時刻を添えて「いつ時点の確認か」を示す（仕様 §5 / §8）。
+/// 時刻を添えて「いつ時点の head か」を示す（仕様 §5 / §8）。PR 行が無ければどちらも `None`
 pub async fn cached_pr_head<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<(Option<String>, Option<chrono::DateTime<chrono::Utc>>), sea_orm::DbErr> {
-    let row: Option<(
-        Option<String>,
-        Option<chrono::DateTime<chrono::FixedOffset>>,
-    )> = scoped_rounds(project_id, repo, pr_number)
-        .select_only()
-        .column(reviews::Column::PrHeadSha)
-        .column(reviews::Column::PrHeadCheckedAt)
-        .order_by_desc(reviews::Column::Round)
-        .into_tuple()
-        .one(db)
-        .await?;
-    Ok(match row {
-        Some((sha, at)) => (sha, at.map(|t| t.with_timezone(&chrono::Utc))),
-        None => (None, None),
-    })
+    Ok(
+        match find_pull_request(db, project_id, repo, pr_number).await? {
+            Some(row) => {
+                let at = row
+                    .head_sha
+                    .is_some()
+                    .then(|| row.updated_at.with_timezone(&chrono::Utc));
+                (row.head_sha, at)
+            }
+            None => (None, None),
+        },
+    )
 }
 
-/// PR 内のラウンド数（= 最大の round）。
+/// PR 内のレビューのラウンド数（= 引き継ぎの写しを除く最大の round）。
 pub async fn round_count<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<i32, sea_orm::DbErr> {
-    let last: Option<i32> = scoped_rounds(project_id, repo, pr_number)
+    let last: Option<i32> = review_rounds(project_id, repo, pr_number)
         .select_only()
         .column(reviews::Column::Round)
         .order_by_desc(reviews::Column::Round)
@@ -999,20 +1801,76 @@ pub async fn reviewed_pull_requests<C: ConnectionTrait>(
     // 現在の連携先のラウンドだけを見る。連携を差し替えた後に旧リポジトリの
     // PR が一覧へ混ざらないようにする（仕様 §3）
     let rounds = reviews::Entity::find()
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
-        .order_by_asc(reviews::Column::PrNumber)
+        .filter(repo.condition(project_id, None))
         .order_by_asc(reviews::Column::Round)
         .all(db)
         .await?;
+    let targets = round_targets(db, rounds.iter().map(|round| round.pull_request_id)).await?;
+    let mut out: Vec<_> = aggregate_reviewed_pull_requests(db, &targets, rounds)
+        .await?
+        .into_iter()
+        .map(|row| row.pull_request)
+        .collect();
+    // 新しくレビューされた PR を上に
+    out.sort_by_key(|pr| std::cmp::Reverse(pr.last_reviewed_at));
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectReviewedPullRequest {
+    pub project_id: Uuid,
+    pub latest_head_sha: Option<String>,
+    pub pull_request: ReviewedPullRequest,
+}
+
+/// 指定プロジェクトの現在の連携先だけを、プロジェクト数に依らない往復で集計する。
+/// 連携の無いプロジェクトは、空のリポジトリの PR 行を指すラウンドを集計する。
+pub async fn reviewed_pull_requests_for_projects<C: ConnectionTrait>(
+    db: &C,
+    project_ids: &[Uuid],
+) -> Result<Vec<ProjectReviewedPullRequest>, sea_orm::DbErr> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let integrations: HashMap<_, _> = integration::find_for_projects(db, project_ids)
+        .await?
+        .into_iter()
+        .map(|row| (row.project_id(), row))
+        .collect();
+    let repos: HashMap<_, _> = project_ids
+        .iter()
+        .map(|id| (*id, RepoRef::from_integration(integrations.get(id))))
+        .collect();
+    let mut rounds = reviews::Entity::find()
+        .filter(Expr::cust_with_values(
+            "project_id = ANY($1)",
+            [project_ids.to_vec()],
+        ))
+        .order_by_asc(reviews::Column::ProjectId)
+        .order_by_asc(reviews::Column::Round)
+        .all(db)
+        .await?;
+    let targets = round_targets(db, rounds.iter().map(|round| round.pull_request_id)).await?;
+    rounds.retain(|round| {
+        targets
+            .get(&round.pull_request_id)
+            .is_some_and(|target| target.repo.same_repo(&repos[&round.project_id]))
+    });
+    aggregate_reviewed_pull_requests(db, &targets, rounds).await
+}
+
+async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
+    db: &C,
+    targets: &HashMap<Uuid, RoundTarget>,
+    rounds: Vec<reviews::Model>,
+) -> Result<Vec<ProjectReviewedPullRequest>, sea_orm::DbErr> {
     if rounds.is_empty() {
         return Ok(Vec::new());
     }
 
     let review_ids: Vec<Uuid> = rounds.iter().map(|r| r.id).collect();
     let findings: Vec<(Uuid, FindingSeverity, FindingState)> = review_findings::Entity::find()
-        .filter(review_findings::Column::ReviewId.is_in(review_ids))
+        .filter(Expr::cust_with_values("review_id = ANY($1)", [review_ids]))
         .select_only()
         .column(review_findings::Column::ReviewId)
         .column(review_findings::Column::Severity)
@@ -1021,48 +1879,78 @@ pub async fn reviewed_pull_requests<C: ConnectionTrait>(
         .all(db)
         .await?;
 
-    let pr_of_review: std::collections::HashMap<Uuid, i32> =
-        rounds.iter().map(|r| (r.id, r.pr_number)).collect();
-
-    let mut by_pr: std::collections::BTreeMap<i32, ReviewedPullRequest> =
-        std::collections::BTreeMap::new();
-    for round in &rounds {
-        let entry = by_pr
-            .entry(round.pr_number)
-            .or_insert_with(|| ReviewedPullRequest {
-                pr_number: round.pr_number,
-                rounds: 0,
-                pr_title: None,
-                pr_author: None,
-                unresolved: 0,
-                blocking: 0,
-                blocking_fixed: 0,
-                last_reviewed_at: round.created_at.with_timezone(&chrono::Utc),
-                state: "unknown".into(),
-                merged_at: None,
-                merge_effects_processed_at: None,
-                pull_request_id: None,
-            });
+    let target_of = |round: &reviews::Model| {
+        targets.get(&round.pull_request_id).ok_or_else(|| {
+            sea_orm::DbErr::RecordNotFound(format!("forge_pull_requests {}", round.pull_request_id))
+        })
+    };
+    let mut pr_of_review = HashMap::new();
+    let mut by_pr = BTreeMap::new();
+    for round in rounds {
+        let target = target_of(&round)?;
+        let key = (round.project_id, target.pull_request.number);
+        pr_of_review.insert(round.id, key);
+        let row = by_pr.entry(key).or_insert_with(|| {
+            let (pr, repo) = (&target.pull_request, &target.repo);
+            // 連携の無いプロジェクトの PR 行は、ラウンドを結ぶためだけの行なので PR 行として出さない
+            let linked = repo.is_linked();
+            ProjectReviewedPullRequest {
+                project_id: round.project_id,
+                latest_head_sha: None,
+                pull_request: ReviewedPullRequest {
+                    pr_number: pr.number,
+                    rounds: 0,
+                    pr_title: Some(pr.title.clone()).filter(|title| !title.is_empty()),
+                    pr_author: Some(pr.author_handle.clone()).filter(|author| !author.is_empty()),
+                    unresolved: 0,
+                    blocking: 0,
+                    blocking_fixed: 0,
+                    unresolved_fixed: 0,
+                    repository: linked.then(|| format!("{}/{}", repo.owner, repo.name)),
+                    host: linked.then(|| repo.host.clone()),
+                    host_url: linked.then(|| repo.host_url.clone()),
+                    // レビューの起票で作った行は、webhook が届くまで URL が空
+                    html_url: Some(pr.html_url.clone()).filter(|url| linked && !url.is_empty()),
+                    last_reviewed_at: None,
+                    state: if linked {
+                        pr.state.into()
+                    } else {
+                        entity::forge_pull_requests::PullRequestState::Unknown.into()
+                    },
+                    merged_at: pr
+                        .merged_at
+                        .filter(|_| linked)
+                        .map(|at| at.with_timezone(&chrono::Utc)),
+                    merge_effects_processed_at: pr
+                        .merge_effects_processed_at
+                        .filter(|_| linked)
+                        .map(|at| at.with_timezone(&chrono::Utc)),
+                    pull_request_id: linked.then_some(pr.id),
+                },
+            }
+        });
+        let entry = &mut row.pull_request;
         // ラウンドは round 昇順なので、最後に見たものが最新
-        entry.rounds = round.round;
-        entry.last_reviewed_at = round.created_at.with_timezone(&chrono::Utc);
-        if round.pr_title.is_some() {
-            entry.pr_title = round.pr_title.clone();
-        }
-        if round.pr_author.is_some() {
-            entry.pr_author = round.pr_author.clone();
+        if round.carried_by.is_none() {
+            entry.rounds = round.round;
+            entry.last_reviewed_at = Some(round.created_at.with_timezone(&chrono::Utc));
+            row.latest_head_sha = Some(round.head_sha);
         }
     }
 
     for (review_id, severity, state) in findings {
-        let Some(pr_number) = pr_of_review.get(&review_id) else {
+        let Some(row) = pr_of_review
+            .get(&review_id)
+            .and_then(|key| by_pr.get_mut(key))
+        else {
             continue;
         };
-        let Some(entry) = by_pr.get_mut(pr_number) else {
-            continue;
-        };
+        let entry = &mut row.pull_request;
         if state.counts_as_unresolved() {
             entry.unresolved += 1;
+            if state == FindingState::Fixed {
+                entry.unresolved_fixed += 1;
+            }
             if severity.blocks_merge() {
                 entry.blocking += 1;
                 if state == FindingState::Fixed {
@@ -1072,64 +1960,65 @@ pub async fn reviewed_pull_requests<C: ConnectionTrait>(
         }
     }
 
-    // PR 行とは自然キーで結ぶ。shortcut: host を見ていない（PR 行は GitHub のみ）。GitLab 対応時に host も含める
-    let pull_requests = forge_pull_requests::Entity::find()
-        .filter(forge_pull_requests::Column::ProjectId.eq(project_id))
-        .filter(forge_pull_requests::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(forge_pull_requests::Column::RepoName.eq(repo.name.clone()))
-        .filter(forge_pull_requests::Column::Number.is_in(by_pr.keys().copied()))
-        .all(db)
-        .await?;
-    for row in pull_requests {
-        if let Some(entry) = by_pr.get_mut(&row.number) {
-            entry.state = row.state;
-            entry.merged_at = row.merged_at.map(|at| at.with_timezone(&chrono::Utc));
-            entry.merge_effects_processed_at = row
-                .merge_effects_processed_at
-                .map(|at| at.with_timezone(&chrono::Utc));
-            entry.pull_request_id = Some(row.id);
-        }
-    }
-
-    let mut out: Vec<ReviewedPullRequest> = by_pr.into_values().collect();
-    // 新しくレビューされた PR を上に
-    out.sort_by_key(|pr| std::cmp::Reverse(pr.last_reviewed_at));
-    Ok(out)
+    Ok(by_pr.into_values().collect())
 }
 
 /// ラウンドを作る PR の行を `state = unknown` で用意する（docs/dev/features/tasks/github-tasks/index.md の「CLI との合流」）。
 ///
 /// 既に行があれば触らない。後から届いた webhook が同じ行へ合流する。
-/// 連携の無いプロジェクトのラウンドはリポジトリが決まらないので作らない。
-/// `reviews.pull_request_id` への FK 付け替えは未実施で、レビュー側とは自然キーで結ぶ。
+/// 連携の無いプロジェクトのラウンドには、4 つの値が空文字のリポジトリの行に属す PR 行を作る。
+/// 戻りは PR 行の `id`（`reviews.pull_request_id` に入れる）。
+///
+/// 同じ PR の最初の webhook と同時に走ると、`ON CONFLICT DO NOTHING` は先のトランザクションの
+/// 確定を待ち、何も入れずに戻る。そのときは読み直して同じ行を使う
 pub async fn ensure_pull_request_row<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
-) -> Result<(), sea_orm::DbErr> {
-    if !repo.is_linked() {
-        return Ok(());
+) -> Result<Uuid, sea_orm::DbErr> {
+    let repository_id =
+        crate::forge::repository::ensure(db, project_id, &repo.forge_repo()).await?;
+    let find = || {
+        forge_pull_requests::Entity::find()
+            .select_only()
+            .column(forge_pull_requests::Column::Id)
+            .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
+            .filter(forge_pull_requests::Column::Number.eq(pr_number))
+            .into_tuple::<Uuid>()
+            .one(db)
+    };
+    // 在る行には INSERT を試さない。`ON CONFLICT DO NOTHING` は、その行を更新中のトランザクション
+    // （要約ジョブ。PR 行 → プロジェクト行の順にロックする）の確定を待つので、プロジェクト行を
+    // 掴んだ起票・引き継ぎと循環する
+    if let Some(id) = find().await? {
+        return Ok(id);
     }
-    db.execute_raw(Statement::from_sql_and_values(
-        db.get_database_backend(),
-        "INSERT INTO forge_pull_requests (id, project_id, host, host_url, repo_owner, repo_name, number,
-                                          title, author_handle, state, html_url, commits_complete,
-                                          created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, '', '', 'unknown', '', false, now(), now())
-         ON CONFLICT (project_id, host, host_url, repo_owner, repo_name, number) DO NOTHING",
-        [
-            Uuid::new_v4().into(),
-            project_id.into(),
-            "github".into(),
-            crate::github::webhook_events::HOST_URL.into(),
-            repo.owner.clone().into(),
-            repo.name.clone().into(),
-            pr_number.into(),
-        ],
-    ))
-    .await?;
-    Ok(())
+    let inserted = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO forge_pull_requests (id, project_id, repository_id, number,
+                                              title, author_handle, state, html_url, commits_complete,
+                                              created_at, updated_at)
+             VALUES ($1, $2, $3, $4, '', '', 'unknown', '', false, now(), now())
+             ON CONFLICT (repository_id, number) DO NOTHING
+             RETURNING id",
+            [
+                Uuid::new_v4().into(),
+                project_id.into(),
+                repository_id.into(),
+                pr_number.into(),
+            ],
+        ))
+        .await?;
+    if let Some(row) = inserted {
+        return row.try_get("", "id");
+    }
+    find().await?.ok_or_else(|| {
+        sea_orm::DbErr::Custom(format!(
+            "forge_pull_requests の行を作れなかった（project_id = {project_id}、#{pr_number}）"
+        ))
+    })
 }
 
 /// タスクに結ばれた PR 行ごとの、マージを塞いでいる指摘の件数（[`blocking_count`] と同じ集計）。
@@ -1160,8 +2049,7 @@ pub async fn blocking_by_task_pull_request<C: ConnectionTrait>(
         "SELECT DISTINCT p.id AS pull_request_id, f.id AS finding_id, f.severity, f.state
          FROM forge_pull_request_links l
          JOIN forge_pull_requests p ON p.id = l.pull_request_id
-         JOIN reviews r ON r.project_id = p.project_id AND r.repo_owner = p.repo_owner
-                       AND r.repo_name = p.repo_name AND r.pr_number = p.number
+         JOIN reviews r ON r.pull_request_id = p.id
          LEFT JOIN review_findings f ON f.review_id = r.id
          WHERE l.task_id = $1 AND p.project_id = $2",
         [task_id.into(), project_id.into()],
@@ -1185,7 +2073,10 @@ pub async fn blocking_by_task_pull_request<C: ConnectionTrait>(
 /// 要約コメントに使う 1 PR ぶんの状態。
 pub struct SummarySnapshot {
     pub pr_number: i32,
+    /// レビューのラウンド数（引き継ぎの写しを除く）
     pub rounds: i32,
+    /// 引き継ぎの写しを含めて、ラウンドが 1 本でもあるか。要約コメントを書くかの判定に使う
+    pub has_rounds: bool,
     pub counts: Vec<(FindingSeverity, FindingState, u64)>,
     pub blocking: u64,
     /// 最新ラウンドがレビューした commit
@@ -1194,13 +2085,13 @@ pub struct SummarySnapshot {
     pub latest_reviewer_id: Option<Uuid>,
     /// 投稿時に GitHub から読んだ現在の head（取れなければ `None`）
     pub current_head_sha: Option<String>,
-    /// オーナー代行で棄却された件数
+    /// 代行で棄却された件数
     pub owner_override_rejections: u64,
     /// 最新ラウンドの総評
     pub latest_summary: String,
     /// task 側の指摘一覧への URL（設定が無ければ省く）
     pub findings_url: Option<String>,
-    /// task が承認を取り消したまま、今の head にラウンドを出していない人の GitHub login。
+    /// task が承認を取り消した（または変更を求めた）まま、今の head にラウンドを出していない人の GitHub login。
     /// その人の変更要求が GitHub でマージを止めるので、空でなければマージ可にしない。
     /// GitHub を読む要約ジョブが埋める（DB からは作れない）
     pub awaiting_rereview: Vec<String>,
@@ -1223,7 +2114,7 @@ impl SummarySnapshot {
     ///
     /// 集計 API と同じ規則（レビューが 1 件も無い PR を可にしない）に加えて、
     /// レビュー後にコミットが積まれていないことを確かめる。確かめられないときも可にしない。
-    /// task が承認を取り消した人の再レビュー待ちが残っていても可にしない。
+    /// task が変更を求めた人の再レビュー待ちが残っていても可にしない。
     #[must_use]
     pub fn merge_ready(&self) -> bool {
         self.clean_and_fresh() && self.awaiting_rereview.is_empty()
@@ -1251,7 +2142,11 @@ pub async fn summary_snapshot<C: ConnectionTrait>(
     let owner_override_rejections =
         owner_override_rejection_count(db, project_id, repo, pr_number).await?;
 
-    let latest = scoped_rounds(project_id, repo, pr_number)
+    let has_rounds = scoped_rounds(project_id, repo, pr_number)
+        .one(db)
+        .await?
+        .is_some();
+    let latest = review_rounds(project_id, repo, pr_number)
         .order_by_desc(reviews::Column::Round)
         .one(db)
         .await?;
@@ -1262,6 +2157,7 @@ pub async fn summary_snapshot<C: ConnectionTrait>(
     Ok(SummarySnapshot {
         pr_number,
         rounds,
+        has_rounds,
         counts,
         blocking,
         latest_head_sha,
@@ -1304,7 +2200,7 @@ pub fn render_summary_comment(
             .collect();
         let _ = writeln!(
             out,
-            "**再レビュー待ち** — High / Medium の未解決はありませんが、task が承認を取り消した \
+            "**再レビュー待ち** — High / Medium の未解決はありませんが、task が変更を求めた \
              {} の変更要求が残っています。今の HEAD（{}）をレビューしてください。",
             names.join("、"),
             short_sha(snapshot.latest_head_sha.as_deref())
@@ -1323,6 +2219,12 @@ pub fn render_summary_comment(
                  確認できませんでした。"
             ),
         };
+    } else if snapshot.blocking == 0 && snapshot.rounds == 0 {
+        // 引き継いだ指摘だけがあり、この PR のレビューはまだ無い
+        let _ = writeln!(
+            out,
+            "**未レビュー** — 引き継いだ指摘だけがあり、この PR のレビューはまだありません。"
+        );
     } else {
         let _ = writeln!(
             out,
@@ -1368,10 +2270,10 @@ pub fn render_summary_comment(
     let _ = writeln!(out);
 
     if snapshot.owner_override_rejections > 0 {
-        // 代行の条件はオーナー自身が作れるので、マージ可否を読むその場所に痕跡を出す
+        // 代行の条件はオーナーと `Admin` が作れるので、マージ可否を読むその場所に痕跡を出す
         let _ = writeln!(
             out,
-            "オーナー代行での棄却: {} 件",
+            "代行での棄却: {} 件",
             snapshot.owner_override_rejections
         );
         let _ = writeln!(out);
@@ -1402,32 +2304,39 @@ pub fn render_summary_comment(
     out
 }
 
-/// PR メタ（タイトル・作者）を、そのラウンドへキャッシュする。
-pub async fn cache_pr_meta<C: ConnectionTrait>(
+/// ホストの PR 取得 API で読んだ題・作者・head を PR 行に書く。
+///
+/// 書くのは `title`・`author_handle`・`head_sha`・`updated_at` だけ（`state`・`html_url`・
+/// `host_updated_at`・リンクは webhook のもの）。作者と head は、取れなかったら今の値を残す。
+///
+/// `seen_updated_at` はホストから読む前の PR 行の `updated_at`。その後に行が変わっていたら
+/// （読んでいる間に webhook が新しい題・head を書いた）何も書かない。
+pub async fn record_pull_request_meta<C: ConnectionTrait>(
     db: &C,
-    project_id: Uuid,
-    repo: &RepoRef,
-    pr_number: i32,
+    pull_request_id: Uuid,
+    seen_updated_at: chrono::DateTime<chrono::FixedOffset>,
     title: &str,
     author: Option<&str>,
     head_sha: Option<&str>,
 ) -> Result<(), sea_orm::DbErr> {
-    reviews::Entity::update_many()
-        .col_expr(reviews::Column::PrTitle, Expr::value(Some(title)))
-        .col_expr(reviews::Column::PrAuthor, Expr::value(author))
-        // head は確認時刻とセットで持つ。push では更新されないので、
-        // 「いつ時点の確認か」が無いと画面が鮮度を語れない（仕様 §5 / §8）
-        .col_expr(reviews::Column::PrHeadSha, Expr::value(head_sha))
-        .col_expr(
-            reviews::Column::PrHeadCheckedAt,
-            Expr::value(head_sha.map(|_| chrono::Utc::now())),
-        )
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
-        .filter(reviews::Column::PrNumber.eq(pr_number))
-        .exec(db)
-        .await?;
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        // updated_at は head を確かめた時刻として読まれる（`cached_pr_head`）ので、head が取れたときだけ進める
+        "UPDATE forge_pull_requests
+            SET title = $2,
+                author_handle = COALESCE(NULLIF($3, ''), author_handle),
+                head_sha = COALESCE($4, head_sha),
+                updated_at = CASE WHEN $4 IS NULL THEN updated_at ELSE now() END
+          WHERE id = $1 AND updated_at = $5",
+        [
+            pull_request_id.into(),
+            title.into(),
+            author.map(str::to_owned).into(),
+            head_sha.map(str::to_owned).into(),
+            seen_updated_at.into(),
+        ],
+    ))
+    .await?;
     Ok(())
 }
 
@@ -1464,10 +2373,7 @@ pub async fn cache_summary_comment_id<C: ConnectionTrait>(
             reviews::Column::SummaryCommentId,
             Expr::value(Some(comment_id)),
         )
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
-        .filter(reviews::Column::PrNumber.eq(pr_number))
+        .filter(repo.condition(project_id, Some(pr_number)))
         .exec(db)
         .await?;
     Ok(())
@@ -1566,6 +2472,48 @@ mod tests {
             AppError::from(ReviewError::SelfVerification),
             AppError::Forbidden
         ));
+
+        // 引き継ぎ: 元 PR の番号違いと、引き継ぐ指摘が無いときも理由を返す
+        let no_rounds = message(ReviewError::CarryOverSourceHasNoRounds(790));
+        assert!(
+            no_rounds.contains("#790") && no_rounds.contains("レビューラウンドがありません"),
+            "どの PR に無いのか分かる: {no_rounds}"
+        );
+        let nothing = message(ReviewError::NothingToCarryOver {
+            from_pr: 790,
+            to_pr: 1119,
+        });
+        assert!(
+            nothing.contains("#790")
+                && nothing.contains("#1119")
+                && nothing.contains("引き継げる指摘がありません"),
+            "元と先が分かる: {nothing}"
+        );
+        // 同じ PR は入力の誤りなので 400
+        assert!(matches!(
+            AppError::from(ReviewError::CarryOverSamePullRequest),
+            AppError::BadRequestDetail(_)
+        ));
+    }
+
+    #[test]
+    fn carry_origin_names_the_repository_only_when_it_differs() {
+        let repo = |owner: &str, name: &str| RepoRef {
+            host: "github".into(),
+            host_url: "https://github.com".into(),
+            owner: owner.into(),
+            name: name.into(),
+        };
+        let current = repo("acme", "app");
+        assert_eq!(carry_origin_label(&current, &current, 790, 3), "PR #790 R3");
+        assert_eq!(
+            carry_origin_label(&repo("acme", "old"), &current, 790, 3),
+            "acme/old の PR #790 R3"
+        );
+        assert_eq!(
+            carry_origin_label(&RepoRef::unlinked(), &current, 790, 3),
+            "連携前の PR #790 R3"
+        );
     }
 
     /// 繰り延べはマージ可否の集計から外れるため、マージ前必須の重大度には許さない。
@@ -1638,6 +2586,7 @@ mod tests {
         SummarySnapshot {
             pr_number: 618,
             rounds: 2,
+            has_rounds: true,
             counts,
             blocking,
             // 既定は「レビューした commit = 現在の head」（鮮度は満たしている）
@@ -1738,7 +2687,7 @@ mod tests {
         assert!(unknown.contains("鮮度不明"));
     }
 
-    /// task が承認を取り消した人の再レビュー待ちが残っていれば「マージ可」と書かない。
+    /// task が変更を求めた人の再レビュー待ちが残っていれば「マージ可」と書かない。
     #[test]
     fn summary_comment_waits_for_the_revoked_reviewer() {
         let waiting = SummarySnapshot {
@@ -1749,6 +2698,7 @@ mod tests {
         let body = render_summary_comment(&waiting, MARKER, "2026-08-26 10:00");
         assert!(!body.contains("マージ可"), "{body}");
         assert!(body.contains("再レビュー待ち"), "{body}");
+        assert!(body.contains("変更を求めた"), "{body}");
         assert!(body.contains("`alice`"), "{body}");
 
         // 指摘が残っていれば、再レビュー待ちより先にマージ不可を出す
@@ -1763,11 +2713,11 @@ mod tests {
         assert!(blocked.contains("マージ不可"), "{blocked}");
     }
 
-    /// オーナー代行での棄却は件数を出す（0 なら出さない）。
+    /// 代行での棄却は件数を出す（0 なら出さない）。
     #[test]
     fn summary_comment_shows_owner_override_rejections() {
         let plain = render_summary_comment(&snapshot(vec![]), MARKER, "2026-08-26 10:00");
-        assert!(!plain.contains("オーナー代行"));
+        assert!(!plain.contains("代行"));
 
         let overridden = render_summary_comment(
             &SummarySnapshot {
@@ -1777,7 +2727,45 @@ mod tests {
             MARKER,
             "2026-08-26 10:00",
         );
-        assert!(overridden.contains("オーナー代行での棄却: 2 件"));
+        assert!(overridden.contains("代行での棄却: 2 件"));
+    }
+
+    /// 引き継いだ指摘だけがある PR は「未レビュー」と書く（「マージ可」でも「マージ不可」でもない）。
+    /// 塞ぐ指摘があるときは、既存の「マージ不可」のまま。
+    #[test]
+    fn summary_comment_says_unreviewed_for_carried_findings_only() {
+        let carried_only = |counts| SummarySnapshot {
+            rounds: 0,
+            latest_head_sha: None,
+            latest_reviewer_id: None,
+            ..snapshot(counts)
+        };
+        let low = render_summary_comment(
+            &carried_only(vec![(FindingSeverity::Low, Open, 1)]),
+            MARKER,
+            "2026-08-26 10:00",
+        );
+        assert!(low.contains("**未レビュー**"), "{low}");
+        assert!(
+            !low.contains("マージ可") && !low.contains("マージ不可"),
+            "{low}"
+        );
+
+        let high = render_summary_comment(
+            &carried_only(vec![(FindingSeverity::High, Open, 1)]),
+            MARKER,
+            "2026-08-26 10:00",
+        );
+        assert!(high.contains("マージ不可"), "{high}");
+        assert!(!high.contains("未レビュー"), "{high}");
+
+        // 対照: レビューのラウンドがあれば未レビューとは書かない
+        let reviewed = render_summary_comment(
+            &snapshot(vec![(FindingSeverity::Low, Open, 1)]),
+            MARKER,
+            "2026-08-26 10:00",
+        );
+        assert!(!reviewed.contains("未レビュー"), "{reviewed}");
     }
 
     #[test]
@@ -1802,5 +2790,128 @@ mod tests {
             (FindingSeverity::Nit, Fixed, 13),
         ];
         assert_eq!(blocking_count(&counts), 20);
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+
+    fn review(reviewer_id: Uuid) -> reviews::Model {
+        reviews::Model {
+            id: Uuid::new_v4(),
+            project_id: Uuid::new_v4(),
+            round: 1,
+            head_sha: "a".repeat(40),
+            reviewer_id,
+            summary: String::new(),
+            summary_comment_id: None,
+            carried_from_review_id: None,
+            carried_by: None,
+            created_at: chrono::Utc::now().into(),
+            pull_request_id: Uuid::new_v4(),
+            author_notified_at: None,
+        }
+    }
+
+    fn finding(state: FindingState) -> review_findings::Model {
+        review_findings::Model {
+            id: Uuid::new_v4(),
+            review_id: Uuid::new_v4(),
+            severity: FindingSeverity::Medium,
+            title: "題".into(),
+            body: "本文".into(),
+            file: Some("src/App.vue".into()),
+            line: Some(42),
+            state,
+            deferred_task_id: None,
+            fixed_by: None,
+            carried_from_finding_id: None,
+            carried_root_finding_id: None,
+            created_at: chrono::Utc::now().into(),
+            updated_at: chrono::Utc::now().into(),
+            edited_at: None,
+        }
+    }
+
+    /// 直せるのはラウンドの作成者だけで、open の間だけ（TASK-577）。
+    #[test]
+    fn only_the_round_author_can_edit_and_only_while_open() {
+        let author = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let round = review(author);
+
+        assert!(check_edit(&finding(FindingState::Open), &round, author).is_ok());
+        assert!(matches!(
+            check_edit(&finding(FindingState::Open), &round, other),
+            Err(ReviewError::EditorOnly)
+        ));
+        for state in [
+            FindingState::Fixing,
+            FindingState::Fixed,
+            FindingState::Verified,
+            FindingState::Deferred,
+            FindingState::Rejected,
+        ] {
+            assert!(
+                matches!(
+                    check_edit(&finding(state), &round, author),
+                    Err(ReviewError::NotEditable(s)) if s == state
+                ),
+                "{state:?} は直せない"
+            );
+            // 作成者でなければ、状態にかかわらず 403 の側で断る
+            assert!(matches!(
+                check_edit(&finding(state), &round, other),
+                Err(ReviewError::EditorOnly)
+            ));
+        }
+    }
+
+    /// 409 は理由を本文に入れ、作成者でないことは 403 にする。
+    #[test]
+    fn edit_errors_map_to_forbidden_and_a_conflict_with_the_reason() {
+        use common::error::AppError;
+
+        assert!(matches!(
+            AppError::from(ReviewError::EditorOnly),
+            AppError::Forbidden
+        ));
+        match AppError::from(ReviewError::NotEditable(FindingState::Fixed)) {
+            AppError::ConflictDetail(message) => assert!(
+                message.contains("fixed") && message.contains("open の間だけ"),
+                "{message}"
+            ),
+            other => panic!("409 の詳細になっていない: {other:?}"),
+        }
+    }
+
+    /// 変わる欄だけを前後の値つきで並べ、今と同じ値は数えない。
+    #[test]
+    fn edit_changes_list_only_the_fields_that_change() {
+        let current = finding(FindingState::Open);
+        let same = FindingEdit {
+            title: Some("題".into()),
+            body: Some("本文".into()),
+            file: Some(Some("src/App.vue".into())),
+            line: Some(Some(42)),
+        };
+        assert!(edit_changes(&current, &same).is_empty());
+        assert!(edit_changes(&current, &FindingEdit::default()).is_empty());
+
+        let changed = FindingEdit {
+            title: None,
+            body: Some("直した本文".into()),
+            file: Some(None),
+            line: Some(Some(7)),
+        };
+        assert_eq!(
+            edit_changes(&current, &changed),
+            vec![
+                ("body", Some("本文".into()), Some("直した本文".into())),
+                ("file", Some("src/App.vue".into()), None),
+                ("line", Some("42".into()), Some("7".into())),
+            ]
+        );
     }
 }

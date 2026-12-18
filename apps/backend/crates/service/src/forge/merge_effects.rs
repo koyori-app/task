@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, TransactionTrait,
+    EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait, TransactionTrait,
     prelude::Uuid, sea_query::LockType,
 };
 
@@ -19,8 +19,8 @@ use super::events::ForgeRepo;
 use super::pull_requests::PullRequestSnapshot;
 use super::task_refs;
 use crate::error::AppError;
-use crate::notifications::notify_status_changed;
-use crate::task_activities::{record_activity, record_activity_once};
+use crate::task_activities::record_activity_once;
+use crate::task_events::{TaskEvent, TaskEventContext, dispatch};
 
 pub const PULL_REQUEST_MERGED_EVENT: &str = "forge_pull_request_merged";
 pub const MERGE_EFFECTS_ACKNOWLEDGED_EVENT: &str = "forge_merge_effects_acknowledged";
@@ -31,24 +31,28 @@ pub const MERGE_EFFECTS_ACKNOWLEDGED_EVENT: &str = "forge_merge_effects_acknowle
 ///
 /// 完了対象は現在のリンク表ではなく、イベントのタイトル・本文・head ブランチ（マージ時点の内容）と、
 /// マージ前に作られて今も残る `manual` 行から決める。共通処理が古いイベントとして読み飛ばした場合も行う。
+///
+/// `generation` は接続の世代（`integration::hold_generation`）。その連携行がもう無ければ何もせず `None`。
 pub async fn apply_merge_effects(
     db: &DatabaseConnection,
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
     event: &PullRequestSnapshot,
+    generation: Option<Uuid>,
 ) -> Result<Option<Vec<Uuid>>, anyhow::Error> {
     let Some(project) = projects::Entity::find_by_id(project_id).one(db).await? else {
         return Ok(None);
     };
 
     let txn = db.begin().await?;
+    // 読むだけなので、リポジトリの行は作らない
+    let Some(repository_id) = super::repository::find(&txn, project_id, repo).await? else {
+        return Ok(None);
+    };
     let Some(pull_request) = forge_pull_requests::Entity::find()
         .filter(forge_pull_requests::Column::ProjectId.eq(project_id))
-        .filter(forge_pull_requests::Column::Host.eq(&repo.host))
-        .filter(forge_pull_requests::Column::HostUrl.eq(&repo.host_url))
-        .filter(forge_pull_requests::Column::RepoOwner.eq(&repo.repo_owner))
-        .filter(forge_pull_requests::Column::RepoName.eq(&repo.repo_name))
+        .filter(forge_pull_requests::Column::RepositoryId.eq(repository_id))
         .filter(forge_pull_requests::Column::Number.eq(number))
         .lock(LockType::Update)
         .one(&txn)
@@ -56,6 +60,9 @@ pub async fn apply_merge_effects(
     else {
         return Ok(None);
     };
+    if !super::integration::hold_generation(&txn, generation).await? {
+        return Ok(None);
+    }
     // 並行ジョブの片方はロック待ちの後でここに来る。行ロック後に読み直した値で判定する
     if pull_request.merge_effects_processed_at.is_some() {
         return Ok(None);
@@ -73,7 +80,10 @@ pub async fn apply_merge_effects(
     if let Some(merged_at) = event.merged_at {
         for link in forge_pull_request_links::Entity::find()
             .filter(forge_pull_request_links::Column::PullRequestId.eq(pull_request_id))
-            .filter(forge_pull_request_links::Column::Source.eq("manual"))
+            .filter(
+                forge_pull_request_links::Column::Source
+                    .eq(entity::forge_pull_request_links::LinkSource::Manual),
+            )
             .filter(forge_pull_request_links::Column::CreatedAt.lte(merged_at))
             .all(&txn)
             .await?
@@ -107,17 +117,20 @@ pub async fn apply_merge_effects(
         let current = project_statuses::Entity::find_by_id(task.status_id)
             .one(&txn)
             .await?;
-        if current.as_ref().is_some_and(|status| status.is_done_state) {
+        if current.as_ref().is_some_and(|status| status.is_done()) {
             continue;
         }
-        let Some(done) = project_statuses::Entity::find()
-            .filter(project_statuses::Column::ProjectId.eq(task.project_id))
-            .filter(project_statuses::Column::IsDoneState.eq(true))
-            .order_by_desc(project_statuses::Column::IsDefaultDone)
-            .order_by_asc(project_statuses::Column::Position)
-            .one(&txn)
-            .await?
-        else {
+        // 担当者全員の完了が必要なタスクは、未完了の担当者が残るかぎり完了にしない。
+        // PR は処理済みになり再処理されないので、タスクは手で完了にする
+        if crate::task_completion::has_pending_assignees(&txn, &task).await? {
+            tracing::info!(
+                %task_id,
+                %pull_request_id,
+                "task still has assignees who have not completed their part; merged pull request leaves the task open"
+            );
+            continue;
+        }
+        let Some(done) = crate::statuses::default_done_status(&txn, task.project_id).await? else {
             tracing::warn!(
                 %task_id,
                 task_project_id = %task.project_id,
@@ -151,15 +164,20 @@ pub async fn apply_merge_effects(
             &format!("{PULL_REQUEST_MERGED_EVENT}:{pull_request_id}:{task_id}"),
         )
         .await?;
-        record_activity(
+        dispatch(
             &txn,
-            task_id,
-            None,
-            "status_changed",
-            serde_json::json!({ "from": from, "to": done.name }),
+            &TaskEventContext {
+                project_id: task_project_id,
+                task_id,
+                actor_id: None,
+                notify: true,
+            },
+            TaskEvent::StatusChanged {
+                from,
+                to: done.name.clone(),
+            },
         )
         .await?;
-        notify_status_changed(&txn, task_project_id, task_id, None, &from, &done.name).await?;
     }
 
     let mut active: forge_pull_requests::ActiveModel = pull_request.into();
@@ -225,7 +243,9 @@ pub async fn acknowledge_merge_effects(
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    if pull_request.state != "merged" || pull_request.merge_effects_processed_at.is_some() {
+    if pull_request.state != entity::forge_pull_requests::PullRequestState::Merged
+        || pull_request.merge_effects_processed_at.is_some()
+    {
         return Err(AppError::Conflict);
     }
 
@@ -237,7 +257,7 @@ pub async fn acknowledge_merge_effects(
         return Err(AppError::Forbidden);
     }
     let payload = serde_json::json!({
-        "host": pull_request.host,
+        "host": super::repository::get(&txn, pull_request.repository_id).await?.host,
         "pull_request_id": pull_request_id,
         "number": pull_request.number,
         "html_url": pull_request.html_url,

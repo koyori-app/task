@@ -10,7 +10,7 @@ pub struct Model {
     pub id: Uuid,
     pub username: String,
     #[sea_orm(default_value = "human")]
-    pub account_kind: String,
+    pub account_kind: super::super::users::AccountKind,
     pub bot_tenant_id: Option<Uuid>,
     #[sea_orm(column_type = "Text", nullable)]
     pub bio: Option<String>,
@@ -26,6 +26,7 @@ pub struct Model {
     pub totp_enabled: bool,
     #[sea_orm(column_type = "Text", nullable)]
     pub avatar_storage_key: Option<String>,
+    pub developer_mode: bool,
     #[sea_orm(has_many)]
     pub audit_logs: HasMany<super::audit_logs::Entity>,
     #[sea_orm(has_many)]
@@ -35,9 +36,11 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub drive_folders: HasMany<super::drive_folders::Entity>,
     #[sea_orm(has_many)]
+    pub forge_pull_request_roles: HasMany<super::forge_pull_request_roles::Entity>,
+    #[sea_orm(has_many)]
     pub forge_pull_requests: HasMany<super::forge_pull_requests::Entity>,
     #[sea_orm(has_many)]
-    pub github_integrations: HasMany<super::github_integrations::Entity>,
+    pub forge_integrations: HasMany<super::forge_integrations::Entity>,
     #[sea_orm(has_many)]
     pub milestones: HasMany<super::milestones::Entity>,
     #[sea_orm(has_many)]
@@ -67,13 +70,13 @@ pub struct Model {
     #[sea_orm(has_many)]
     pub task_comments: HasMany<super::task_comments::Entity>,
     #[sea_orm(has_many)]
+    pub task_description_revisions: HasMany<super::task_description_revisions::Entity>,
+    #[sea_orm(has_many)]
     pub task_timers: HasMany<super::task_timers::Entity>,
     #[sea_orm(has_many)]
     pub task_watchers: HasMany<super::task_watchers::Entity>,
     #[sea_orm(has_many)]
     pub tasks: HasMany<super::tasks::Entity>,
-    #[sea_orm(has_many)]
-    pub tenants: HasMany<super::tenants::Entity>,
     #[sea_orm(has_many)]
     pub time_logs: HasMany<super::time_logs::Entity>,
     #[sea_orm(has_one)]

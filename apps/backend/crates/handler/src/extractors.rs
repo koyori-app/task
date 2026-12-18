@@ -1,31 +1,38 @@
 use std::ops::Deref;
 
 use axum::{
-    extract::FromRequestParts,
+    extract::{FromRequestParts, Path},
     http::{header::AUTHORIZATION, request::Parts},
+    response::{IntoResponse, Response},
 };
 use axum_session_redispool::SessionRedisPool;
-use sea_orm::{
-    ColumnTrait, EntityTrait, QueryFilter,
-    prelude::{DateTimeWithTimeZone, Uuid},
-};
+use sea_orm::prelude::{DateTimeWithTimeZone, Uuid};
 
-use entity::{projects, scopes::Scope, tenants, users};
+use entity::{scopes::Scope, tenants, users};
 
 use std::collections::HashSet;
 
-use crate::auth_helpers::{
-    explicit_member_project_ids, is_shared_project_explicit_member, is_tenant_member,
-    project_is_open_or_member,
-};
+use crate::auth_helpers::explicit_member_project_ids;
 use crate::middlewares::sentry_context;
 use crate::{AppState, error::AppError};
+use common::ids::{ProjectId, TenantId};
+use service::access::{AccessSubject, authorize_tenant};
 use service::auth::{
     AuthError, DEVICE_TOKEN_PREFIX, authenticate_device_token, authenticate_personal_token,
+    personal_token_tenant_ids,
 };
-use service::login_session::user_satisfies_2fa;
+use service::login_session::user_satisfies_2fa_with;
+use service::oauth_server::ACCESS_TOKEN_PREFIX;
+use service::oauth_server::grant::authenticate_access_token;
+use service::reauth::require_recent_auth;
 
 type Session = axum_session::Session<SessionRedisPool>;
+
+/// MCP の入口宛ての要求に付ける目印。`/mcp` の入口と、ツールの内向きの呼び出しだけが
+/// 要求の extension に載せる。extension は外から偽装できないので、OAuth のアクセストークン
+/// （MCP の入口宛てに発行したもの）を REST API へ直接は使えない。
+#[derive(Clone, Copy)]
+pub(crate) struct McpAudience;
 
 async fn session_from_parts(parts: &mut Parts, state: &AppState) -> Result<Session, AuthError> {
     Session::from_request_parts(parts, state)
@@ -33,14 +40,16 @@ async fn session_from_parts(parts: &mut Parts, state: &AppState) -> Result<Sessi
         .map_err(|_| AuthError::Internal(anyhow::anyhow!("session layer missing")))
 }
 
-async fn user_from_session(session: &Session, state: &AppState) -> Result<users::Model, AuthError> {
+pub(crate) async fn user_from_session(
+    session: &Session,
+    state: &AppState,
+) -> Result<users::Model, AuthError> {
     let user_id = session
         .get::<Uuid>("user_id")
         .ok_or(AuthError::Unauthorized)?;
     let issued_at_ms = session.get::<i64>("issued_at_ms").unwrap_or(0);
 
-    let user = users::Entity::find_by_id(user_id)
-        .one(&state.db)
+    let user = service::account::find_user(&state.db, user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
 
@@ -60,7 +69,7 @@ fn session_is_half_authed(session: &Session) -> bool {
     session.get::<bool>("half_authed").unwrap_or(false)
 }
 
-fn bearer_token_from_parts(parts: &Parts) -> Option<String> {
+pub(crate) fn bearer_token_from_parts(parts: &Parts) -> Option<String> {
     parts
         .headers
         .get(AUTHORIZATION)
@@ -77,7 +86,8 @@ pub enum AuthMethod {
     PersonalToken {
         token_id: Uuid,
         token_name: String,
-        tenant_id: Uuid,
+        /// トークンを結び付けたテナント（昇順、1 件以上）。所属の証明ではなく、触れる範囲の上限
+        tenant_ids: Vec<Uuid>,
         allowed_project_ids: Option<Vec<Uuid>>,
         scopes: entity::scopes::ScopeList,
         expires_at: Option<DateTimeWithTimeZone>,
@@ -94,6 +104,9 @@ pub struct AuthUser {
     pub user_id: Uuid,
     pub username: String,
     pub method: AuthMethod,
+    /// 認証時に読んだ利用者行の値。認可で users を読み直さないために持つ（TASK-642）
+    pub is_bot: bool,
+    pub totp_enabled: bool,
 }
 
 impl AuthUser {
@@ -105,6 +118,19 @@ impl AuthUser {
                 Err(AppError::Forbidden)
             }
         }
+    }
+
+    /// 盗まれたセッションだけでは通さない操作向け。セッション専用にしたうえで、直近の本人確認を求める。
+    /// 本人確認の印はセッションにしか無いので、PAT と Device Token は通さない。
+    pub fn require_recent_session(
+        &self,
+        state: &AppState,
+        session: &Session,
+    ) -> Result<(), AppError> {
+        self.require_session()?;
+        // 失敗は `AuthError::ReauthRequired` の 1 種類だけ
+        require_recent_auth(session, state.settings.reauth_window_secs)
+            .map_err(|_| AppError::ForbiddenDetail("reauth-required".into()))
     }
 
     /// 端末管理（`/v1/users/me/devices`）向け。セッションと Device Token を通し、
@@ -132,35 +158,21 @@ impl AuthUser {
 
     /// テナントオーナー専用操作向け。PAT 境界チェック + オーナー確認を一括実施し、
     /// テナントモデルを返す（呼び出し側で再取得不要）。
-    /// `ensure_tenant_access` + `owner_id` 二重チェックの代替として使用する。
+    /// `ensure_tenant_access` + オーナー判定の二重チェックの代替として使用する。
     /// テナントが 2FA を強制していれば、オーナー本人も 2FA を満たす必要がある。
     pub async fn ensure_tenant_owner(
         &self,
         state: &AppState,
         tenant_id: Uuid,
     ) -> Result<tenants::Model, AppError> {
-        let tenant = self
-            .ensure_tenant_owner_skipping_2fa(state, tenant_id)
-            .await?;
-        ensure_tenant_2fa(state, &tenant, self.user_id).await?;
-        Ok(tenant)
-    }
-
-    /// `ensure_tenant_owner` から 2FA 強制の判定だけを除いたもの。
-    /// 2FA の無いオーナーが強制を無効化できるようにする救済経路（`set_tenant_require_2fa`）専用。
-    pub async fn ensure_tenant_owner_skipping_2fa(
-        &self,
-        state: &AppState,
-        tenant_id: Uuid,
-    ) -> Result<tenants::Model, AppError> {
-        // PAT は自テナント以外への操作を禁止
+        // PAT は結び付けたテナント以外への操作を禁止
         if let AuthMethod::PersonalToken {
-            tenant_id: pat_tenant,
+            tenant_ids,
             allowed_project_ids,
             ..
         } = &self.method
         {
-            if tenant_id != *pat_tenant {
+            if !tenant_ids.contains(&tenant_id) {
                 return Err(AppError::Forbidden);
             }
             // プロジェクト制限付き PAT はテナント全体操作不可
@@ -168,14 +180,13 @@ impl AuthUser {
                 return Err(AppError::Forbidden);
             }
         }
-        let tenant = tenants::Entity::find_by_id(tenant_id)
-            .one(&state.db)
-            .await?
-            .ok_or(AppError::NotFound)?;
-        if tenant.owner_id != self.user_id {
+        let tenant = service::tenants::find(&state.db, tenant_id).await?;
+        let role = service::access::tenant_role(&state.db, tenant_id, self.user_id).await?;
+        if !role.is_some_and(|role| role.is_owner()) {
             return Err(AppError::Forbidden);
         }
         sentry_context::set_tenant(tenant_id);
+        ensure_tenant_2fa(state, &tenant, self).await?;
         Ok(tenant)
     }
 
@@ -186,11 +197,8 @@ impl AuthUser {
         state: &AppState,
         tenant_id: Uuid,
     ) -> Result<(), AppError> {
-        let tenant = tenants::Entity::find_by_id(tenant_id)
-            .one(&state.db)
-            .await?
-            .ok_or(AppError::NotFound)?;
-        ensure_tenant_2fa(state, &tenant, self.user_id).await
+        let tenant = service::tenants::find(&state.db, tenant_id).await?;
+        ensure_tenant_2fa(state, &tenant, self).await
     }
 
     /// テナント / プロジェクト境界チェック。
@@ -205,10 +213,26 @@ impl AuthUser {
         // PAT のバインドは「どのテナントを触れるか」の制限であって、所属の証明ではない。
         // テナントから外した利用者のトークンが読み取りを保持しないよう、
         // 所属判定はセッションと同じ経路に通す。
-        has_tenant_access(state, self.user_id, tenant_id, project_id).await
+        tenant_access(
+            state,
+            self.user_id,
+            self.is_bot,
+            self.totp_enabled,
+            tenant_id,
+            project_id,
+        )
+        .await
     }
 
-    /// PAT の束縛（`tenant_id` / `allowed_project_ids`）だけを突き合わせる。所属判定はしない。
+    pub(crate) fn access_subject(&self) -> AccessSubject {
+        AccessSubject {
+            user_id: self.user_id,
+            is_bot: self.is_bot,
+            totp_enabled: self.totp_enabled,
+        }
+    }
+
+    /// PAT の束縛（`tenant_ids` / `allowed_project_ids`）だけを突き合わせる。所属判定はしない。
     /// セッションと Device Token は束縛を持たないので常に通る。
     pub fn ensure_token_binding(
         &self,
@@ -216,12 +240,12 @@ impl AuthUser {
         project_id: Option<Uuid>,
     ) -> Result<(), AppError> {
         if let AuthMethod::PersonalToken {
-            tenant_id: pat_tenant,
+            tenant_ids,
             allowed_project_ids,
             ..
         } = &self.method
         {
-            if tenant_id != *pat_tenant {
+            if !tenant_ids.contains(&tenant_id) {
                 return Err(AppError::Forbidden);
             }
             match project_id {
@@ -270,47 +294,39 @@ impl AuthUser {
     }
 }
 
-async fn verify_project_in_tenant(
-    state: &AppState,
-    tenant_id: Uuid,
-    project_id: Uuid,
-) -> Result<(), AppError> {
-    let exists = projects::Entity::find_by_id(project_id)
-        .filter(projects::Column::TenantId.eq(tenant_id))
-        .one(&state.db)
-        .await?
-        .is_some();
-    if exists {
-        Ok(())
-    } else {
-        Err(AppError::NotFound)
-    }
-}
-
 /// テナントに入れるか（＋プロジェクト指定時はその中に入れるか）。
-/// セッションと PAT の双方が通る唯一の所属判定。
-///
-/// project にだけ参加しテナントに参加しない客分（project-only guest）は、
-/// 名指しされたプロジェクトの中だけ通る。名指しの無いテナント全体の口は従来どおり 403
-/// （docs/dev/design/tenant-project-authz.md の「継承と明示」）。
-/// 一覧系 2 口（プロジェクト一覧・My Tasks）の客分への絞り込み開放は
-/// `ensure_tenant_access_or_guest_scope` が別途担う。
-///
-/// 所属があっても、テナントが 2FA を強制していて利用者が 2FA を満たさなければ 403
-/// （`2fa-setup-required`）。強制前に得たセッション・PAT・Device Token もここで止める。
-async fn has_tenant_access(
+/// 利用者 ID しか持たない入口（連携・PAT 発行）向けの互換口。利用者行を 1 回読んで
+/// [`tenant_access`] へ渡す。リクエスト元の認可は `AuthUser::ensure_tenant_access` を使う。
+pub(crate) async fn has_tenant_access(
     state: &AppState,
     user_id: Uuid,
     tenant_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<(), AppError> {
-    let tenant = tenants::Entity::find_by_id(tenant_id)
-        .one(&state.db)
+    let (is_bot, totp_enabled) = service::account::find_user(&state.db, user_id)
         .await?
-        .ok_or(AppError::NotFound)?;
-    // 2FA は所属が決まった後に見る（無関係な利用者へテナントの強制設定を漏らさない）
-    has_tenant_membership(state, &tenant, user_id, project_id).await?;
-    ensure_tenant_2fa(state, &tenant, user_id).await?;
+        .map_or((false, false), |user| (user.is_bot(), user.totp_enabled));
+    tenant_access(state, user_id, is_bot, totp_enabled, tenant_id, project_id).await
+}
+
+/// 所属と 2FA の判定は `service::access::authorize_tenant` の 1 箇所にある。
+/// ここは通ったときに Sentry へテナントを載せるだけ。
+/// 一覧系 2 口（プロジェクト一覧・My Tasks）の客分への絞り込み開放は
+/// `ensure_tenant_access_or_guest_scope` が別途担う。
+async fn tenant_access(
+    state: &AppState,
+    user_id: Uuid,
+    is_bot: bool,
+    totp_enabled: bool,
+    tenant_id: Uuid,
+    project_id: Option<Uuid>,
+) -> Result<(), AppError> {
+    let subject = AccessSubject {
+        user_id,
+        is_bot,
+        totp_enabled,
+    };
+    authorize_tenant(&state.db, subject, tenant_id, project_id).await?;
     sentry_context::set_tenant(tenant_id);
     Ok(())
 }
@@ -322,77 +338,73 @@ async fn has_tenant_access(
 /// セッション限りであるため）、セッションにも入れない。2FA は人の対話のサインインを守る物で、
 /// BOT は PAT でしか入らない。BOT の PAT を発行できるのは 2FA を満たした人の Admin だけ
 /// （`handlers::bots`）なので、強制の意図は発行の所で保たれる。人の PAT は従来どおり止める。
-pub(crate) async fn ensure_tenant_2fa(
+async fn ensure_tenant_2fa(
     state: &AppState,
     tenant: &tenants::Model,
-    user_id: Uuid,
+    auth: &AuthUser,
 ) -> Result<(), AppError> {
-    if !tenant.require_2fa || is_bot_user(state, user_id).await? {
+    if !tenant.require_2fa || auth.is_bot {
         return Ok(());
     }
-    if !user_satisfies_2fa(&state.db, user_id).await? {
+    if !user_satisfies_2fa_with(&state.db, auth.user_id, auth.totp_enabled).await? {
         return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
     }
     Ok(())
 }
 
-async fn is_bot_user(state: &AppState, user_id: Uuid) -> Result<bool, AppError> {
-    Ok(users::Entity::find_by_id(user_id)
-        .one(&state.db)
-        .await?
-        .is_some_and(|user| user.is_bot()))
+/// プロジェクト配下の口の入口。認証 → パス → PAT の束縛 → 所属と 2FA の順に通し、
+/// 通ったときだけ検査済みの `service::access::ProjectAccess` を持って返る。
+/// 認証は 1 要求に 1 回なので、これを取るハンドラーは `AuthUser` を別に取らず `auth` を使う。
+/// 認可は本文の解釈と scope の検査より先になる。
+pub struct ProjectAccess {
+    pub auth: AuthUser,
+    access: service::access::ProjectAccess,
 }
 
-/// `has_tenant_access` の所属判定（オーナー・テナントメンバー・客分）。
-async fn has_tenant_membership(
-    state: &AppState,
-    tenant: &tenants::Model,
-    user_id: Uuid,
-    project_id: Option<Uuid>,
-) -> Result<(), AppError> {
-    let tenant_id = tenant.id;
-    if tenant.owner_id == user_id {
-        if let Some(pid) = project_id {
-            verify_project_in_tenant(state, tenant_id, pid).await?;
-        }
-        return Ok(());
+impl Deref for ProjectAccess {
+    type Target = service::access::ProjectAccess;
+
+    fn deref(&self) -> &Self::Target {
+        &self.access
     }
+}
 
-    // テナントに入れるのはメンバーだけ。プロジェクト単位の絞り込みはその内側で行う。
-    // この 403 だけ理由を名指しする: オーナーでなくメンバー行も無い状態は、データ側の
-    // 不整合 (owner_id の付け替え・tenant_members の欠落) でも起きるため、一般の 403
-    // (プロジェクト非公開・スコープ不足) と見分けられないと「PAT が全 API で 403」の
-    // 原因へ利用者が辿り着けない。権限は一切広げない — status は 403 のまま、body の
-    // message だけを tenant-membership-missing にする
-    if !is_tenant_member(&state.db, tenant_id, user_id).await? {
-        // project-only の客分: テナントに行が無くても、名指しされたプロジェクトの
-        // `project_members` に明示指定があればそのプロジェクトの中だけ通す。
-        // 「メンバー未指定＝テナント全体に開放」の規則はテナントメンバー限りなので
-        // 公開規則（`project_is_open_or_member`）ではなく明示指定だけを見る。
-        // 個人プロジェクト（Inbox）の自動生成行は客分の口にならない
-        // （`is_shared_project_explicit_member` の doc）。
-        // 存在探りを許さないため、明示指定の確認をプロジェクト実在確認より先に行う
-        // （無関係な利用者への応答は従来どおり 403 のまま変わらない）
-        if let Some(pid) = project_id
-            && is_shared_project_explicit_member(&state.db, pid, user_id).await?
-        {
-            verify_project_in_tenant(state, tenant_id, pid).await?;
-            return Ok(());
-        }
-        return Err(AppError::ForbiddenDetail(
-            "tenant-membership-missing".into(),
-        ));
-    }
+/// 構造体の `Path` は取らないパラメーターを読み飛ばすので、3 つ目以降がある口でも使える
+#[derive(serde::Deserialize)]
+struct ProjectPath {
+    tenant_id: TenantId,
+    project_id: ProjectId,
+}
 
-    let Some(pid) = project_id else {
-        return Ok(());
-    };
-    verify_project_in_tenant(state, tenant_id, pid).await?;
+impl FromRequestParts<AppState> for ProjectAccess {
+    type Rejection = Response;
 
-    if project_is_open_or_member(&state.db, pid, user_id).await? {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden)
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth = AuthUser::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Path(ProjectPath {
+            tenant_id,
+            project_id,
+        }) = Path::<ProjectPath>::from_request_parts(parts, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        // 束縛の外なら DB を読まずに 403
+        auth.ensure_token_binding(tenant_id.into(), Some(project_id.into()))
+            .map_err(IntoResponse::into_response)?;
+        let access = service::access::ProjectAccess::authorize(
+            &state.db,
+            auth.access_subject(),
+            tenant_id,
+            project_id,
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
+        sentry_context::set_tenant(tenant_id.into());
+        Ok(Self { auth, access })
     }
 }
 
@@ -424,8 +436,11 @@ impl FromRequestParts<AppState> for AuthUser {
     ) -> Result<Self, Self::Rejection> {
         let auth = authenticate(parts, state).await?;
         sentry_context::set_user(auth.user_id);
-        // 他の認証方式のテナントは、アクセスを確かめる時点（`has_tenant_access` など）で載せる
-        if let AuthMethod::PersonalToken { tenant_id, .. } = &auth.method {
+        // 束縛が 1 件の PAT だけは、ここで載せられる。複数のときと他の認証方式は、
+        // アクセスを確かめる時点（`has_tenant_access` など）で要求のテナントを載せる
+        if let AuthMethod::PersonalToken { tenant_ids, .. } = &auth.method
+            && let [tenant_id] = tenant_ids.as_slice()
+        {
             sentry_context::set_tenant(*tenant_id);
         }
         Ok(auth)
@@ -437,41 +452,21 @@ async fn authenticate(parts: &mut Parts, state: &AppState) -> Result<AuthUser, A
         && token.starts_with(DEVICE_TOKEN_PREFIX)
     {
         device_token_user(state, &token).await
+    } else if let Some(token) = bearer_token_from_parts(parts)
+        && token.starts_with(ACCESS_TOKEN_PREFIX)
+    {
+        // OAuth のアクセストークンは MCP の入口宛てに発行する。目印の無い要求
+        // （外から来た `/v1/*`）では通さない
+        if parts.extensions.get::<McpAudience>().is_none() {
+            return Err(AuthError::Unauthorized);
+        }
+        let record = authenticate_access_token(&state.db, &state.settings, &token).await?;
+        personal_token_user(state, record).await
     } else if let Some(token) = bearer_token_from_parts(parts) {
         let record =
             authenticate_personal_token(&state.db, &state.settings.personal_token_secret, &token)
                 .await?;
-        let user = users::Entity::find_by_id(record.user_id)
-            .one(&state.db)
-            .await?
-            .ok_or(AuthError::Unauthorized)?;
-        if user.is_suspended {
-            return Err(AuthError::Suspended);
-        }
-        if user.is_bot() && user.bot_tenant_id != Some(record.tenant_id) {
-            return Err(AuthError::Forbidden);
-        }
-        Ok(AuthUser {
-            user_id: record.user_id,
-            username: user.username,
-            method: AuthMethod::PersonalToken {
-                token_id: record.id,
-                token_name: record.name,
-                tenant_id: record.tenant_id,
-                allowed_project_ids: match record.allowed_project_ids.as_ref() {
-                    None => None,
-                    Some(v) => {
-                        entity::personal_tokens::parse_allowed_project_ids(v).map_err(|e| {
-                            AuthError::Internal(anyhow::anyhow!(
-                                "allowed_project_ids parse error: {e}"
-                            ))
-                        })?
-                    }
-                },
-                scopes: record.scopes,
-                expires_at: record.expires_at,
-            },
-        })
+        personal_token_user(state, record).await
     } else {
         let session = session_from_parts(parts, state).await?;
         if session_is_half_authed(&session) {
@@ -485,15 +480,63 @@ async fn authenticate(parts: &mut Parts, state: &AppState) -> Result<AuthUser, A
             user_id: user.id,
             username: user.username,
             method: AuthMethod::Session,
+            is_bot: false,
+            totp_enabled: user.totp_enabled,
         })
     }
+}
+
+/// PAT の行か OAuth の許可の行（どちらも `personal_tokens`）から、認証済みの利用者を組み立てる。
+/// 束縛・停止・BOT の検査と使用の記録は、両方で同じである。
+async fn personal_token_user(
+    state: &AppState,
+    record: service::auth::PersonalTokenRecord,
+) -> Result<AuthUser, AuthError> {
+    // テナントの削除や一括失効で束縛が尽きたトークンは、行が残っていても使えない
+    let tenant_ids = personal_token_tenant_ids(&state.db, record.id).await?;
+    if tenant_ids.is_empty() {
+        return Err(AuthError::Unauthorized);
+    }
+    let user = service::account::find_user(&state.db, record.user_id)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+    if user.is_suspended {
+        return Err(AuthError::Suspended);
+    }
+    // BOT のトークンは、BOT の所属テナント 1 件だけに結び付く
+    if user.is_bot() && user.bot_tenant_id.map(|id| vec![id]).as_ref() != Some(&tenant_ids) {
+        return Err(AuthError::Forbidden);
+    }
+    let is_bot = user.is_bot();
+    // 制限の有無は列で決める。行が 0 件（束縛先のプロジェクトが全部消えた）でも制限なしにしない
+    let bound = if record.project_restricted {
+        service::auth::personal_token_project_ids(&state.db, record.id).await?
+    } else {
+        Vec::new()
+    };
+    let allowed_project_ids = record.allowed_project_ids(bound);
+    // すべての拒否を通った認証成功だけを使用として記録する（認可の 403 は使用に含む）
+    service::auth::record_personal_token_use(&state.db, &record).await?;
+    Ok(AuthUser {
+        user_id: record.user_id,
+        username: user.username,
+        method: AuthMethod::PersonalToken {
+            token_id: record.id,
+            token_name: record.name,
+            tenant_ids,
+            allowed_project_ids,
+            scopes: record.scopes,
+            expires_at: record.expires_at,
+        },
+        is_bot,
+        totp_enabled: user.totp_enabled,
+    })
 }
 
 async fn device_token_user(state: &AppState, token: &str) -> Result<AuthUser, AuthError> {
     let record =
         authenticate_device_token(&state.db, &state.settings.personal_token_secret, token).await?;
-    let user = users::Entity::find_by_id(record.user_id)
-        .one(&state.db)
+    let user = service::account::find_user(&state.db, record.user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
     if user.is_bot() || user.is_suspended {
@@ -512,6 +555,8 @@ async fn device_token_user(state: &AppState, token: &str) -> Result<AuthUser, Au
         method: AuthMethod::DeviceToken {
             token_id: record.id,
         },
+        is_bot: false,
+        totp_enabled: user.totp_enabled,
     })
 }
 
@@ -538,8 +583,7 @@ impl FromRequestParts<AppState> for HalfAuthedUser {
             .get::<Uuid>("user_id")
             .ok_or(AuthError::Unauthorized)?;
         let issued_at_ms = session.get::<i64>("issued_at_ms").unwrap_or(0);
-        let user = users::Entity::find_by_id(user_id)
-            .one(&state.db)
+        let user = service::account::find_user(&state.db, user_id)
             .await?
             .ok_or(AuthError::Unauthorized)?;
         // Suspend before session-revocation so admin suspend still returns 403 on 2FA verify.

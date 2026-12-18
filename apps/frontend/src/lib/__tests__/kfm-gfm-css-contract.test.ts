@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { KFM_CODE_TAG } from '../rehype-kfm-code/_tag';
 import { KFM_MERMAID_TAG } from '../remark-kfm-mermaid/_tag';
+import { KFM_EMBED_TAG } from '../remark-kfm-embed/_tag';
+import { KFM_PERMALINK_TAG } from '../remark-kfm-permalink/_tag';
 import { KFM_CONTENT_CLASS } from '../remark-gfm/content-class';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -14,7 +16,7 @@ const SIDECAR_CSS_PATHS = fs.globSync(path.join(__dirname, '../*/style.css'));
 const CONTAINER_SCOPED_PLUGINS = new Set(['remark-gfm']);
 // 免除は無検査の別枠ではない: 「自身が emit する名前空間を直に指す」という分類根拠
 // そのものを機械照合する。各エントリは自 namespace のセレクタ形 (selectorToken) と、
-// theme ブリッジ (.dark 等) として自分の custom property だけを宣言するルールを許す
+// theme ブリッジ (ダークの条件付き :root 等) として自分の custom property だけを宣言するルールを許す
 // 変数接頭辞 (ownVariablePrefix・宣言のみで描画に触れない) を持つ。
 const EMITTED_NAMESPACE_SCOPED_PLUGINS = new Map<
   string,
@@ -24,23 +26,26 @@ const EMITTED_NAMESPACE_SCOPED_PLUGINS = new Map<
   // (.kfm-alert-like) は別クラスとして拒む
   ['remark-koyori-alerts', { selectorToken: /\.kfm-alert(?:__[\w-]+|--[\w-]+)?(?![\w-])/ }],
   [
-    // starry-night 自身のルールは theme ブリッジ (.dark に --color-prettylights-syntax-*
+    // starry-night 自身のルールは theme ブリッジ (ダークの html に --color-prettylights-syntax-*
     // を複写) のみ。@import する upstream シート (:root 変数固定) は vendored 上流であり
     // 本検査の対象外 (検査対象はサイドカー自身が書き足すルール)。
     'rehype-starry-night',
     { selectorToken: /\.pl-[\w-]/, ownVariablePrefix: '--color-prettylights-syntax-' },
   ],
-  // メンションの札は自身が emit する span.kfm-mention と、状態の修飾 class だけを指す
-  // （単一ハイフンの継続は既知の状態名に限り、別クラスとしては拒む）
-  [
-    'remark-kfm-mention',
-    { selectorToken: /\.kfm-mention(?:-(?:member|outside|gone|unknown|self|avatar))?(?![\w-])/ },
-  ],
   // mermaid のサイドカーは自身が emit する kfm-mermaid 要素を直に指すため器を要さない。
   ['remark-kfm-mermaid', { selectorToken: new RegExp(`(?:^|[\\s>])${KFM_MERMAID_TAG}(?![\\w-])`) }],
+  // permalink のサイドカーも自身が emit する kfm-permalink 要素を起点にする (ヘッダと中の kfm-code はその子)
+  [
+    'remark-kfm-permalink',
+    { selectorToken: new RegExp(`(?:^|[\\s>])${KFM_PERMALINK_TAG}(?![\\w-])`) },
+  ],
+  // 埋め込みのサイドカーも自身が emit する kfm-embed 要素を起点にする (iframe とリンクはその子)
+  ['remark-kfm-embed', { selectorToken: new RegExp(`(?:^|[\\s>])${KFM_EMBED_TAG}(?![\\w-])`) }],
+  // 外部リンクの favicon は自身が emit する img.kfm-link-favicon だけを指す
+  ['rehype-kfm-link-favicon', { selectorToken: /\.kfm-link-favicon(?![\w-])/ }],
   [
     // kfm-code のサイドカーも自身が emit する kfm-code 要素と行 span (.pl-line) を直に指す。
-    // theme ブリッジ (:root / .dark) は --kfm-code-* の宣言のみ許す
+    // theme ブリッジ (:root / ダークの条件付き :root) は --kfm-code-* の宣言のみ許す
     'rehype-kfm-code',
     {
       selectorToken: new RegExp(`(?:^|[\\s>])${KFM_CODE_TAG}(?![\\w-])|\\.pl-line(?![\\w-])`),

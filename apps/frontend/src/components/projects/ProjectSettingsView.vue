@@ -6,6 +6,7 @@ import {
   PhGear,
   PhKanban,
   PhPlugsConnected,
+  PhShapes,
   PhTag,
   PhTextbox,
   PhUsers,
@@ -14,7 +15,7 @@ import {
 } from '@phosphor-icons/vue';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
-import { computed, ref, watch, type Component } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, watch, type Component } from 'vue';
 import { Button, Field, Input, Textarea } from '@koyori-app/ui-vue';
 import DeleteProjectDialog from '@/components/sidebar/DeleteProjectDialog.vue';
 import CustomFieldsSection from '@/components/projects/CustomFieldsSection.vue';
@@ -22,15 +23,18 @@ import EmojiIconPicker from '@/components/projects/EmojiIconPicker.vue';
 import IntegrationsSection from '@/components/projects/IntegrationsSection.vue';
 import LabelsSection from '@/components/projects/LabelsSection.vue';
 import MembersSection from '@/components/projects/MembersSection.vue';
+import TaskTypesSection from '@/components/projects/TaskTypesSection.vue';
 import WebhooksSection from '@/components/projects/WebhooksSection.vue';
 import WorkflowStatusesEditor from '@/components/projects/WorkflowStatusesEditor.vue';
-import { apiClient } from '@/lib/api-vue-query';
+import { apiClient, queryErrorStatus } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
 
 type ProjectResponse = components['schemas']['ProjectResponse'];
 
 const LIST_PROJECTS_PATH = '/v1/tenants/{tenant_id}/projects' as const;
 const PROJECT_PATH = '/v1/tenants/{tenant_id}/projects/{id}' as const;
+const apiBase = (import.meta.env.VITE_API_BASE ?? '/api').replace(/\/$/, '');
+const MAX_ICON_BYTES = 2 * 1024 * 1024;
 
 /** 設定セクション。残りは増分で追加 */
 type SettingsSection =
@@ -38,6 +42,7 @@ type SettingsSection =
   | 'members'
   | 'workflow'
   | 'labels'
+  | 'types'
   | 'fields'
   | 'integrations'
   | 'webhooks'
@@ -47,6 +52,8 @@ const props = defineProps<{
   tenantId: string;
   tenantSlug: string;
   project: ProjectResponse;
+  /** 名前・説明・アイコンの更新とプロジェクトの削除ができる人か（テナントのオーナーと Admin） */
+  canManage: boolean;
 }>();
 
 const queryClient = useQueryClient();
@@ -55,13 +62,47 @@ const submitError = ref<string | null>(null);
 const saveDone = ref(false);
 const isDeleteOpen = ref(false);
 const icon = ref<string | null>(props.project.icon_emoji ?? null);
+/** 保存済みの画像の URL。画像を外すと null にし、保存で clear_icon_url を送る */
+const iconUrl = ref<string | null>(props.project.icon_url ?? null);
+/** 選んだがまだ送っていない画像。保存のときに PUT の後でアップロードする */
+const image = shallowRef<{ file: File; preview: string } | null>(null);
+const imageError = ref<string>();
+const uploading = ref(false);
+
+function releaseImage() {
+  if (image.value) URL.revokeObjectURL(image.value.preview);
+  image.value = null;
+  imageError.value = undefined;
+}
+
+function selectImage(file: File) {
+  if (file.size > MAX_ICON_BYTES) {
+    imageError.value = '画像のサイズは 2 MiB までです。';
+    return;
+  }
+  releaseImage();
+  image.value = { file, preview: URL.createObjectURL(file) };
+}
+
+function removeImage() {
+  releaseImage();
+  iconUrl.value = null;
+}
+
+/** 絵文字を選ぶ・なしにすると画像は外れる（表示は画像が優先なので、残すと絵文字が見えない） */
+function selectEmoji(emoji: string | null) {
+  removeImage();
+  icon.value = emoji;
+}
+
+onBeforeUnmount(releaseImage);
 
 /**
  * アイコンは section ごとに持たせる。テンプレート側で key を条件分岐していたときは
  * 当てはまらない節が全部フォールバックの 1 つに落ち、一般・ラベル・カスタムフィールド・
  * 連携の 4 つが同じ絵になっていた。ここで必須にすれば足し忘れが型で分かる。
  */
-const sections: {
+const allSections: {
   key: SettingsSection;
   label: string;
   icon: Component;
@@ -71,23 +112,35 @@ const sections: {
   { key: 'members', label: 'メンバー', icon: PhUsers },
   { key: 'workflow', label: 'ワークフロー', icon: PhKanban },
   { key: 'labels', label: 'ラベル', icon: PhTag },
+  { key: 'types', label: '種別', icon: PhShapes },
   { key: 'fields', label: 'カスタムフィールド', icon: PhTextbox },
   { key: 'integrations', label: '連携', icon: PhPlugsConnected },
   { key: 'webhooks', label: 'Webhook', icon: PhWebhooksLogo },
   { key: 'danger', label: '削除', icon: PhWarning, danger: true },
 ];
 
+// 削除は管理できる人にだけ出す。それ以外の節（ワークフロー・ラベルなど）は
+// API がプロジェクトに入れる人へ許しているので、入口は残す
+const sections = computed(() =>
+  props.canManage ? allSections : allSections.filter((section) => section.key !== 'danger'),
+);
+
 /** `?section=` から初期表示セクションを決める（GitHub callback の戻り先が利用。#386） */
 function initialSection(): SettingsSection {
   const search = (pageContext as { urlParsed?: { search?: Record<string, string> } } | undefined)
     ?.urlParsed?.search;
   const requested = search?.section;
-  return sections.some((section) => section.key === requested)
+  return sections.value.some((section) => section.key === requested)
     ? (requested as SettingsSection)
     : 'general';
 }
 
 const activeSection = ref<SettingsSection>(initialSection());
+
+// 削除の節を開いたまま管理できなくなったら（権限の変更を取り込んだとき）一般へ戻す
+watch(sections, (next) => {
+  if (!next.some((section) => section.key === activeSection.value)) activeSection.value = 'general';
+});
 
 const nonBlankName = type('string').narrow((name) => name.trim().length >= 1);
 
@@ -107,21 +160,58 @@ const form = useForm({
   onSubmit: async ({ value }) => {
     submitError.value = null;
     saveDone.value = false;
+    const { id } = props.project;
+    const file = image.value?.file;
+    const originalIcon = props.project.icon_emoji ?? null;
+    // 画像を送るときは絵文字と URL を PUT で変えない。アップロードが絵文字を外し、URL を差し替える
+    // （アップロードだけ失敗したときに、絵文字も画像も無くならないようにする）
+    const iconChanges = file
+      ? {}
+      : {
+          ...(icon.value && icon.value !== originalIcon ? { icon_emoji: icon.value } : {}),
+          ...(!icon.value && originalIcon ? { clear_icon_emoji: true } : {}),
+          ...(!iconUrl.value && props.project.icon_url ? { clear_icon_url: true } : {}),
+        };
     try {
-      const originalIcon = props.project.icon_emoji ?? null;
       await updateMutation.mutateAsync({
-        params: { path: { tenant_id: props.tenantId, id: props.project.id } },
+        params: { path: { tenant_id: props.tenantId, id } },
         body: {
           name: value.name.trim(),
           description: value.description.trim(),
-          ...(icon.value && icon.value !== originalIcon ? { icon_emoji: icon.value } : {}),
-          ...(!icon.value && originalIcon ? { clear_icon_emoji: true } : {}),
+          ...iconChanges,
         },
       });
-      await queryClient.invalidateQueries({ queryKey: ['get', LIST_PROJECTS_PATH] });
+      if (file) {
+        uploading.value = true;
+        const form = new FormData();
+        form.append('file', file);
+        const response = await fetch(
+          `${apiBase}/v1/tenants/${props.tenantId}/projects/${id}/icon`,
+          { method: 'POST', credentials: 'include', body: form },
+        );
+        if (!response.ok) {
+          submitError.value =
+            response.status === 400 || response.status === 413
+              ? 'PNG・JPEG（2 MiB まで）の画像を選んでください。'
+              : 'アイコンの画像をアップロードできませんでした';
+          return;
+        }
+        const updated = (await response.json()) as ProjectResponse;
+        if (id !== props.project.id) return;
+        releaseImage();
+        iconUrl.value = updated.icon_url ?? null;
+        icon.value = updated.icon_emoji ?? null;
+      }
       saveDone.value = true;
-    } catch {
-      submitError.value = 'プロジェクトを更新できませんでした';
+    } catch (error) {
+      submitError.value =
+        queryErrorStatus(error) === 403
+          ? 'プロジェクトの設定を変更できるのは、テナントのオーナーと Admin だけです。'
+          : 'プロジェクトを更新できませんでした';
+    } finally {
+      uploading.value = false;
+      // アップロードだけ失敗しても、PUT で保存できた変更はサイドバーへ反映する
+      await queryClient.invalidateQueries({ queryKey: ['get', LIST_PROJECTS_PATH] });
     }
   },
 });
@@ -140,6 +230,8 @@ watch(
     submitError.value = null;
     saveDone.value = false;
     icon.value = props.project.icon_emoji ?? null;
+    iconUrl.value = props.project.icon_url ?? null;
+    releaseImage();
     form.reset({
       name: props.project.name,
       description: props.project.description,
@@ -147,7 +239,7 @@ watch(
   },
 );
 
-const isPending = computed(() => updateMutation.isPending.value);
+const isPending = computed(() => updateMutation.isPending.value || uploading.value);
 
 function onDeleted() {
   void navigate(`/${props.tenantSlug}/my-tasks`);
@@ -199,14 +291,55 @@ function onDeleted() {
 
       <!-- セクション本体 -->
       <div class="w-full min-w-0 max-w-[640px] flex-1">
+        <!-- 一般（管理できない人には読み取りだけ） -->
+        <div v-if="activeSection === 'general' && !canManage">
+          <h2 class="mb-6 border-b pb-4 text-xl font-semibold">一般</h2>
+          <dl class="mb-5 flex flex-col gap-4 text-sm">
+            <div v-if="project.icon_url || project.icon_emoji">
+              <dt class="mb-1 text-xs font-medium text-muted-foreground">アイコン</dt>
+              <dd class="text-2xl leading-none">
+                <img
+                  v-if="project.icon_url"
+                  :src="project.icon_url"
+                  alt=""
+                  class="size-8 rounded-md object-cover"
+                />
+                <template v-else>{{ project.icon_emoji }}</template>
+              </dd>
+            </div>
+            <div>
+              <dt class="mb-1 text-xs font-medium text-muted-foreground">名前</dt>
+              <dd>{{ project.name }}</dd>
+            </div>
+            <div>
+              <dt class="mb-1 text-xs font-medium text-muted-foreground">キー</dt>
+              <dd class="font-mono text-xs">{{ project.key }}</dd>
+            </div>
+            <div>
+              <dt class="mb-1 text-xs font-medium text-muted-foreground">説明</dt>
+              <dd class="whitespace-pre-wrap">{{ project.description || '説明はありません' }}</dd>
+            </div>
+          </dl>
+          <p role="status" class="text-sm text-muted-foreground">
+            名前・説明・アイコンを変更できるのは、テナントのオーナーと Admin だけです。
+          </p>
+        </div>
+
         <!-- 一般 -->
-        <form v-if="activeSection === 'general'" @submit.prevent="form.handleSubmit">
+        <form v-else-if="activeSection === 'general'" @submit.prevent="form.handleSubmit">
           <h2 class="mb-6 border-b pb-4 text-xl font-semibold">一般</h2>
 
           <div class="mb-5 flex items-start gap-4">
             <div class="shrink-0">
               <span class="mb-1.5 block text-sm font-medium">アイコン</span>
-              <EmojiIconPicker v-model="icon" />
+              <EmojiIconPicker
+                :model-value="icon"
+                :image-url="image?.preview ?? iconUrl"
+                :disabled="isPending"
+                :on-image-select="selectImage"
+                :on-image-remove="removeImage"
+                @update:model-value="selectEmoji"
+              />
             </div>
             <div class="min-w-0 flex-1">
               <form.Field name="name">
@@ -232,6 +365,10 @@ function onDeleted() {
               </form.Field>
             </div>
           </div>
+
+          <p v-if="imageError" role="alert" class="mb-4 text-sm text-destructive">
+            {{ imageError }}
+          </p>
 
           <div class="mb-5 max-w-[220px]">
             <Field
@@ -299,6 +436,13 @@ function onDeleted() {
           :project-id="project.id"
         />
 
+        <!-- 種別 -->
+        <TaskTypesSection
+          v-else-if="activeSection === 'types'"
+          :tenant-id="tenantId"
+          :project-id="project.id"
+        />
+
         <!-- カスタムフィールド -->
         <CustomFieldsSection
           v-else-if="activeSection === 'fields'"
@@ -346,6 +490,7 @@ function onDeleted() {
     </div>
 
     <DeleteProjectDialog
+      v-if="canManage"
       :open="isDeleteOpen"
       :tenant-id="tenantId"
       :project="project"

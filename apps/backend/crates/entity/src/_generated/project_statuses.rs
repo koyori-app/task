@@ -14,10 +14,8 @@ pub struct Model {
     pub name: String,
     pub color: String,
     pub position: i16,
-    pub is_default: bool,
-    pub is_done_state: bool,
-    pub is_default_done: bool,
     pub created_at: DateTimeWithTimeZone,
+    pub category: super::super::project_statuses::StatusCategory,
     #[sea_orm(
         belongs_to,
         from = "project_id",

@@ -19,6 +19,7 @@ pub struct Model {
     pub last_error: Option<String>,
     pub delivered_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
+    pub actor_id: Option<Uuid>,
     #[sea_orm(
         belongs_to,
         from = "webhook_id",

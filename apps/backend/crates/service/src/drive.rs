@@ -2,6 +2,7 @@
 
 use std::env;
 use std::path::Path;
+use std::time::Duration;
 
 use common::cache::redis::RedisConnection;
 use sea_orm::prelude::Uuid;
@@ -19,18 +20,24 @@ pub struct DriveConfig {
     pub default_quota_bytes: i64,
     /// `0` = 天井なし
     pub system_max_quota_bytes: i64,
+    /// 共同編集の SSE が認可をやり直す間隔（`DRIVE_COLLAB_REAUTH_SECS`、既定 30 秒）
+    pub collab_reauth_interval: Duration,
+    /// 共同編集の flush が同じ版を上書きする窓（`DRIVE_REVISION_ROLL_SECS`、既定 10 分）
+    pub revision_roll_window: Duration,
 }
 
 impl DriveConfig {
     pub fn from_env() -> Self {
         let upload_max_mb = env_u64("UPLOAD_MAX_SIZE_MB", 100);
-        let default_quota_mb = env_i64("DRIVE_DEFAULT_QUOTA_MB", 10240);
-        let system_max_mb = env_i64("DRIVE_SYSTEM_MAX_QUOTA_MB", 51200);
-
         Self {
             upload_max_bytes: upload_max_mb.saturating_mul(1024 * 1024),
-            default_quota_bytes: mb_to_bytes(default_quota_mb),
-            system_max_quota_bytes: mb_to_bytes(system_max_mb),
+            default_quota_bytes: env_i64(LEGACY_QUOTA_ENV[0].1, 10 * 1024 * 1024 * 1024),
+            system_max_quota_bytes: env_i64(LEGACY_QUOTA_ENV[1].1, 50 * 1024 * 1024 * 1024),
+            collab_reauth_interval: Duration::from_secs(env_u64("DRIVE_COLLAB_REAUTH_SECS", 30)),
+            revision_roll_window: Duration::from_secs(env_u64(
+                "DRIVE_REVISION_ROLL_SECS",
+                crate::drive_revisions::ROLL_WINDOW.as_secs(),
+            )),
         }
     }
 
@@ -57,12 +64,44 @@ fn env_i64(key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
-fn mb_to_bytes(mb: i64) -> i64 {
-    if mb == 0 {
-        0
-    } else {
-        mb.saturating_mul(1024 * 1024)
-    }
+/// (古い名前, 新しい名前)。`from_env` が読む名前は右側
+const LEGACY_QUOTA_ENV: [(&str, &str); 2] = [
+    ("DRIVE_DEFAULT_QUOTA_MB", "DRIVE_DEFAULT_QUOTA_BYTES"),
+    ("DRIVE_SYSTEM_MAX_QUOTA_MB", "DRIVE_SYSTEM_MAX_QUOTA_BYTES"),
+];
+
+/// 古い名前（MB）の環境変数が残っていれば、置き換え方を書いたエラーを返す。
+/// 黙って無視すると容量が既定に戻るので、起動を止めるために使う
+pub fn reject_legacy_quota_env() -> Result<(), String> {
+    legacy_quota_env_error(|key| env::var(key).ok()).map_or(Ok(()), Err)
+}
+
+/// 空文字・空白だけの古い名前は「無い」と扱う（compose は未設定を空文字で渡す）
+fn legacy_quota_env_error(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let lines: Vec<String> = LEGACY_QUOTA_ENV
+        .iter()
+        .filter_map(|(old, new)| {
+            let value = get(old)?.trim().to_string();
+            if value.is_empty() {
+                return None;
+            }
+            Some(
+                match value
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|mb| mb.checked_mul(1024 * 1024))
+                {
+                    Some(bytes) => {
+                        format!("`{old}={value}` は廃止した。消して `{new}={bytes}` を置く")
+                    }
+                    None => {
+                        format!("`{old}={value}` は廃止した。消して `{new}` に bytes の値を置く")
+                    }
+                },
+            )
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("; "))
 }
 
 /// テナントの有効クォータ（バイト）。`None` = 無制限。
@@ -125,11 +164,13 @@ pub async fn is_tenant_owner<C: ConnectionTrait>(
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
-    let tenant = tenants::Entity::find_by_id(tenant_id)
+    tenants::Entity::find_by_id(tenant_id)
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    Ok(tenant.owner_id == user_id)
+    Ok(crate::access::tenant_role(db, tenant_id, user_id)
+        .await?
+        .is_some_and(|role| role.is_owner()))
 }
 
 /// `mime_guess` がソースコードとして解決できない拡張子の上書き表。
@@ -224,28 +265,6 @@ pub fn is_editable_mime(mime: &str) -> bool {
     )
 }
 
-/// プロジェクト配下のリソース（ファイル・フォルダ）にアクセスできるか。
-///
-/// ファイル ID だけで引ける配信経路があるため、プロジェクトの所属だけを見ると
-/// テナント境界を越えられる。テナントに入れることを先に確かめてから、
-/// メンバー未指定のプロジェクトはテナント全体に開放する（#568）。
-///
-/// drive_files と drive_folders の両ハンドラーが同じ判定を使うので service に置く。
-pub async fn can_access_project<C: ConnectionTrait>(
-    db: &C,
-    tenant_id: Uuid,
-    project_id: Uuid,
-    user_id: Uuid,
-) -> Result<bool, AppError> {
-    if is_tenant_owner(db, tenant_id, user_id).await? {
-        return Ok(true);
-    }
-    if !crate::access::is_tenant_member(db, tenant_id, user_id).await? {
-        return Ok(false);
-    }
-    crate::access::project_is_open_or_member(db, project_id, user_id).await
-}
-
 /// テナントの Drive 階層を直列化するアドバイザリロック。
 ///
 /// 移動・作成をトランザクションへ入れるだけでは足りない。ACL と親の `project_id` を
@@ -288,34 +307,66 @@ pub fn is_project_root_folder(folder: &entity::drive_folders::Model) -> bool {
 
 /// フォルダの子孫フォルダ ID を集める（自身は含まない）。
 ///
-/// 階層は通常浅い（3〜5 段）が、深さを前提にしない反復で辿る。移動時に配下の
-/// `project_id` を揃えるために使う。
+/// 移動時に配下の `project_id` を揃えるために使う。再帰 CTE の 1 文で辿る。段ごとに
+/// 問い合わせると、深い木では段の数だけ往復が増え、テナントの Drive のロックを握った
+/// 移動のトランザクションがその分長くなる。深さは前提にしない。
 pub async fn descendant_folder_ids<C: ConnectionTrait>(
     conn: &C,
     folder_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    let mut collected = Vec::new();
-    let mut frontier = vec![folder_id];
+    use sea_orm::{DbBackend, Statement};
+    // 循環は validate_parent_folder が作らせないが、万一混ざっても止まるように、
+    // UNION（UNION ALL でなく）で既に出た ID を捨てる。起点が循環に入っていても起点は返さない
+    let rows = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"WITH RECURSIVE descendants(id) AS (
+                SELECT id FROM drive_folders WHERE parent_id = $1
+                UNION
+                SELECT child.id
+                FROM drive_folders AS child
+                JOIN descendants ON child.parent_id = descendants.id
+            )
+            SELECT id FROM descendants WHERE id <> $1"#,
+            [folder_id.into()],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| Ok(row.try_get("", "id")?))
+        .collect()
+}
 
-    while !frontier.is_empty() {
-        let children: Vec<Uuid> = entity::drive_folders::Entity::find()
-            .filter(entity::drive_folders::Column::ParentId.is_in(frontier.clone()))
-            .all(conn)
-            .await?
-            .into_iter()
-            .map(|folder| folder.id)
-            .collect();
-
-        // 循環は validate_parent_folder が作らせないが、万一混ざっても止まるように
-        // 既知の ID は辿らない
-        frontier = children
-            .into_iter()
-            .filter(|id| !collected.contains(id) && *id != folder_id)
-            .collect();
-        collected.extend(frontier.iter().copied());
+/// `start` から親を辿った列（`start` 自身を含む）に `target` が居るか。
+///
+/// フォルダを `start` の下へ移す前に、`start` が移すフォルダ（`target`）自身やその子孫で
+/// ないことを確かめるために使う。再帰 CTE の 1 文で辿る。段ごとに読むと、深い移動先ほど
+/// 往復が増え、テナントの Drive のロックを握ったトランザクションがその分長くなる。
+pub async fn ancestors_include<C: ConnectionTrait>(
+    conn: &C,
+    start: Uuid,
+    target: Uuid,
+) -> Result<bool, AppError> {
+    use sea_orm::{DbBackend, Statement};
+    // 循環は作らせないが、万一混ざっても止まるように、UNION（UNION ALL でなく）で
+    // 既に出た行を捨てる。一段ずつ辿る作りは、target を含まない循環で戻らなかった
+    let row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"WITH RECURSIVE ancestors(id, parent_id) AS (
+                SELECT id, parent_id FROM drive_folders WHERE id = $1
+                UNION
+                SELECT parent.id, parent.parent_id
+                FROM drive_folders AS parent
+                JOIN ancestors ON parent.id = ancestors.parent_id
+            )
+            SELECT EXISTS (SELECT 1 FROM ancestors WHERE id = $2) AS found"#,
+            [start.into(), target.into()],
+        ))
+        .await?;
+    match row {
+        Some(row) => Ok(row.try_get("", "found")?),
+        None => Ok(false),
     }
-
-    Ok(collected)
 }
 
 /// フォルダとその配下（フォルダ・ファイル）の `project_id` を揃える。
@@ -406,6 +457,78 @@ pub async fn try_acquire_public_share_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn legacy(pairs: &[(&str, &str)]) -> Option<String> {
+        legacy_quota_env_error(|key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn legacy_quota_env_is_rejected_with_bytes() {
+        let one = legacy(&[("DRIVE_DEFAULT_QUOTA_MB", "10240")]).expect("reject");
+        assert!(
+            one.contains("DRIVE_DEFAULT_QUOTA_BYTES=10737418240"),
+            "{one}"
+        );
+        assert!(!one.contains("DRIVE_SYSTEM_MAX_QUOTA"), "{one}");
+
+        let both = legacy(&[
+            ("DRIVE_DEFAULT_QUOTA_MB", "10240"),
+            ("DRIVE_SYSTEM_MAX_QUOTA_MB", "51200"),
+        ])
+        .expect("reject");
+        assert!(
+            both.contains("DRIVE_DEFAULT_QUOTA_BYTES=10737418240"),
+            "{both}"
+        );
+        assert!(
+            both.contains("DRIVE_SYSTEM_MAX_QUOTA_BYTES=53687091200"),
+            "{both}"
+        );
+
+        assert!(
+            legacy(&[
+                ("DRIVE_DEFAULT_QUOTA_MB", "10240"),
+                ("DRIVE_DEFAULT_QUOTA_BYTES", "10737418240"),
+            ])
+            .is_some()
+        );
+
+        let zero = legacy(&[("DRIVE_SYSTEM_MAX_QUOTA_MB", "0")]).expect("reject");
+        assert!(zero.contains("DRIVE_SYSTEM_MAX_QUOTA_BYTES=0"), "{zero}");
+    }
+
+    #[test]
+    fn legacy_quota_env_without_conversion_names_the_new_key_only() {
+        for value in ["abc", "8796093022208"] {
+            let msg = legacy(&[("DRIVE_DEFAULT_QUOTA_MB", value)]).expect("reject");
+            assert!(msg.contains("DRIVE_DEFAULT_QUOTA_BYTES"), "{msg}");
+            assert!(!msg.contains("DRIVE_DEFAULT_QUOTA_BYTES="), "{msg}");
+        }
+        let edge = legacy(&[("DRIVE_DEFAULT_QUOTA_MB", "8796093022207")]).expect("reject");
+        assert!(
+            edge.contains("DRIVE_DEFAULT_QUOTA_BYTES=9223372036853727232"),
+            "{edge}"
+        );
+    }
+
+    #[test]
+    fn legacy_quota_env_absent_or_blank_passes() {
+        assert_eq!(legacy(&[("DRIVE_DEFAULT_QUOTA_BYTES", "1")]), None);
+        assert_eq!(legacy(&[]), None);
+        assert_eq!(
+            legacy(&[
+                ("DRIVE_DEFAULT_QUOTA_MB", ""),
+                ("DRIVE_SYSTEM_MAX_QUOTA_MB", "  "),
+                ("DRIVE_DEFAULT_QUOTA_BYTES", "1"),
+            ]),
+            None
+        );
+    }
 
     /// `mime_guess` 単体では誤り（`.ts` = MPEG-TS）または未定義になる拡張子が、
     /// 上書き表によってテキストとして解決されることの回帰ガード。

@@ -1,41 +1,140 @@
-//! `~/.config/task/config.yaml` の読み書きと、実行時設定の解決。
+//! `~/.config/task/config.yaml` の読み書きと、接続先・資格情報の解決。
+//!
+//! ホームには資格情報（`hosts.<api_url>.token`）と既定値（`default_host`・`default_tenant`）だけを置く。
+//! 行き先（`api_url`・`tenant`・`project`）はリポジトリの `.koyori-task.yaml` に書く。
+//! トークンは、保存したときの `api_url` にしか送らない。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, Result};
+use crate::probe::{display_url, normalize_api_url};
+use crate::repo_config::RepoConfig;
 
-/// `config get` / `set` / `unset` が触れるキー。
-pub const CONFIG_KEYS: [&str; 3] = ["api_url", "token", "tenant_id"];
+/// `config get` / `set` / `unset` が触れるキー。トークンは `auth login` / `auth logout` だけが扱う。
+pub const CONFIG_KEYS: [&str; 2] = ["default_host", "default_tenant"];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// リポジトリの外（`.koyori-task.yaml` に `api_url` が無いとき）で使う接続先
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_host: Option<String>,
+    /// 正規化した `api_url` ごとの資格情報
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "hosts_or_empty"
+    )]
+    pub hosts: BTreeMap<String, HostEntry>,
+}
+
+/// 1 つの `api_url` の資格情報と既定値。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
+    /// リポジトリの外で、複数のテナントに束縛されたトークンを使うときの既定
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_tenant: Option<String>,
+}
+
+/// `hosts:` だけの行（null）や URL だけの行（null）を空として読む。
+fn hosts_or_empty<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, HostEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<BTreeMap<String, Option<HostEntry>>>::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(url, entry)| (url, entry.unwrap_or_default()))
+        .collect())
 }
 
 impl TaskConfig {
-    pub fn get(&self, key: &str) -> Option<&String> {
-        match key {
-            "api_url" => self.api_url.as_ref(),
-            "token" => self.token.as_ref(),
-            "tenant_id" => self.tenant_id.as_ref(),
-            _ => None,
-        }
+    /// 正規化した `api_url` に一致する登録のキー。手で書いたキーも正規化して比べる
+    fn host_key(&self, api_url: &str) -> Option<&String> {
+        self.hosts
+            .keys()
+            .find(|key| normalize_api_url(key).is_ok_and(|key| key == api_url))
     }
 
-    pub fn set(&mut self, key: &str, value: Option<String>) {
-        match key {
-            "api_url" => self.api_url = value,
-            "token" => self.token = value,
-            "tenant_id" => self.tenant_id = value,
-            _ => {}
+    /// 正規化した `api_url` の登録。
+    pub fn host(&self, api_url: &str) -> Option<&HostEntry> {
+        self.host_key(api_url).map(|key| &self.hosts[key])
+    }
+
+    /// 正規化した `api_url` の登録。無ければ作る。
+    pub fn host_mut(&mut self, api_url: &str) -> &mut HostEntry {
+        let key = self
+            .host_key(api_url)
+            .cloned()
+            .unwrap_or_else(|| api_url.to_string());
+        self.hosts.entry(key).or_default()
+    }
+
+    /// 中身の無くなった登録を消す。
+    pub fn drop_empty_hosts(&mut self) {
+        self.hosts
+            .retain(|_, entry| entry.token.is_some() || entry.default_tenant.is_some());
+    }
+}
+
+/// 旧形式（トップレベルの `api_url` / `token` / `tenant_id` と `profiles`）を見分けるための読み取り。
+#[derive(Deserialize)]
+struct Stored {
+    #[serde(flatten)]
+    config: TaskConfig,
+    #[serde(default)]
+    api_url: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    token: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    tenant_id: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    profiles: Option<serde_yaml_ng::Value>,
+}
+
+impl Stored {
+    /// 旧形式なら、移行の案内のエラー。自動では移さない（どのトークンをどの URL に残すかを決めない）
+    fn legacy_error(&self, path: &Path) -> Option<CliError> {
+        if self.api_url.is_none()
+            && self.token.is_none()
+            && self.tenant_id.is_none()
+            && self.profiles.is_none()
+        {
+            return None;
         }
+        let url_of = |value: Option<&serde_yaml_ng::Value>| {
+            value
+                .and_then(serde_yaml_ng::Value::as_str)
+                .map(display_url)
+        };
+        let mut urls: Vec<String> = url_of(self.api_url.as_ref()).into_iter().collect();
+        if let Some(serde_yaml_ng::Value::Mapping(profiles)) = &self.profiles {
+            urls.extend(
+                profiles
+                    .values()
+                    .filter_map(|profile| url_of(profile.get("api_url"))),
+            );
+        }
+        urls.dedup();
+        let path = path.display();
+        let mut message = format!(
+            "{path} uses the old format (api_url / token / tenant_id / profiles), which this version no longer reads; it was left unchanged.\n\
+             Move it aside (`mv {path} {path}.old`) and log in again:"
+        );
+        if urls.is_empty() {
+            message.push_str("\n  task auth login --api-url <url>");
+        }
+        for url in urls {
+            message.push_str(&format!("\n  task auth login --api-url {url}"));
+        }
+        Some(CliError::validation(message))
     }
 }
 
@@ -76,6 +175,11 @@ impl ConfigStore {
         self.dir.join("config.yaml")
     }
 
+    /// 新しい版を最後に確かめた時刻の置き場所。
+    pub fn update_state_path(&self) -> PathBuf {
+        self.dir.join("update-check.json")
+    }
+
     pub fn load(&self) -> Result<TaskConfig> {
         let path = self.path();
         if !path.exists() {
@@ -84,13 +188,20 @@ impl ConfigStore {
         let raw = std::fs::read_to_string(&path)
             .map_err(|err| CliError::new(format!("Cannot read {}: {err}", path.display())))?;
         // 空ファイルは YAML の null になる。設定が無い状態として扱う。
-        serde_yaml_ng::from_str::<Option<TaskConfig>>(&raw)
-            .map(Option::unwrap_or_default)
-            .map_err(|err| CliError::validation(format!("Cannot parse {}: {err}", path.display())))
+        let Some(stored) = serde_yaml_ng::from_str::<Option<Stored>>(&raw).map_err(|err| {
+            CliError::validation(format!("Cannot parse {}: {err}", path.display()))
+        })?
+        else {
+            return Ok(TaskConfig::default());
+        };
+        match stored.legacy_error(&path) {
+            Some(err) => Err(err),
+            None => Ok(stored.config),
+        }
     }
 
     pub fn save(&self, config: &TaskConfig) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)
+        create_private_dir(&self.dir)
             .map_err(|err| CliError::new(format!("Cannot create {}: {err}", self.dir.display())))?;
         let path = self.path();
         let body = serde_yaml_ng::to_string(config)
@@ -130,6 +241,23 @@ fn home_from_env_ordered(env: impl Fn(&str) -> Option<String>, windows: bool) ->
     }
     // USERPROFILE が無い Windows は稀だが、MSYS 系が置いた HOME があれば拾う
     lookup("HOME").map(PathBuf::from)
+}
+
+/// 設定ディレクトリを（無ければ）所有者だけが入れる権限（0700）で作る。
+/// 既にあるディレクトリの権限は変えない。
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
 }
 
 /// 新規作成の時点で所有者だけが読めるようにして書く。
@@ -176,25 +304,44 @@ fn restrict_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// tenant_id をどこで明示したか。403 の案内で、どれを外せばよいかを出し分ける。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TenantSource {
-    Env,
-    Config,
+/// 値をどこから取ったか。由来の表示（標準エラー・`auth status`）と 403 の案内に使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// コマンドラインのフラグ（名前を持つ）
+    Flag(&'static str),
+    /// 環境変数（名前を持つ）
+    Env(&'static str),
+    /// `.koyori-task.yaml`
+    RepoFile(PathBuf),
+    /// `~/.config/task/config.yaml`
+    HomeConfig(PathBuf),
 }
 
-impl TenantSource {
-    /// 403 だけでは束縛の食い違いと断定できないので、条件付きの文にする。
-    /// env は config に勝つので、env 由来に `config unset` を勧めても解消しない
-    pub fn forbidden_hint(self) -> &'static str {
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Env => {
-                "tenant_id is set by TASK_TENANT; if the token belongs to another tenant, unset it"
-            }
-            Self::Config => {
-                "tenant_id is set in config; if the token belongs to another tenant, run `task config unset tenant_id`"
-            }
+            Self::Flag(name) | Self::Env(name) => f.write_str(name),
+            Self::RepoFile(path) | Self::HomeConfig(path) => write!(f, "{}", path.display()),
         }
+    }
+}
+
+impl Source {
+    /// 明示したテナントで 403 を受けたときの案内。403 だけでは束縛の食い違いと断定できないので、
+    /// 条件付きの文にする。上位の指定は下位に勝つので、外すべきものを由来ごとに出し分ける
+    pub fn forbidden_hint(&self) -> String {
+        let fix = match self {
+            Self::Flag(name) => format!("pass another {name}"),
+            Self::Env(name) => format!("unset {name}"),
+            Self::RepoFile(path) => format!(
+                "fix `tenant` in {} or pass --tenant <name or UUID>",
+                path.display()
+            ),
+            Self::HomeConfig(_) => "run `task config unset default_tenant`".to_string(),
+        };
+        format!(
+            "The tenant was chosen by {self}; if the token cannot be used in that tenant, {fix}"
+        )
     }
 }
 
@@ -203,69 +350,125 @@ impl TenantSource {
 pub struct RuntimeConfig {
     pub api_url: String,
     pub token: String,
-    /// 明示された tenant_id と由来。無ければトークンの束縛先を `/me` から引く
-    pub tenant: Option<(String, TenantSource)>,
+    /// 明示されたテナント（名前か UUID）と由来。無ければトークンの束縛先を `/me` から引く
+    pub tenant: Option<(String, Source)>,
 }
 
-/// 環境変数を設定ファイルより優先して解決する。
+/// 空文字は未設定として扱う（`TASK_TOKEN=` で外したつもりの値を拾わない）。
+fn var(env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    env(key).filter(|value| !value.trim().is_empty())
+}
+
+/// 行き先の `api_url` を決める。フラグ > `TASK_API_URL` > `.koyori-task.yaml` > `default_host`。
 ///
-/// `TASK_API_URL` と `TASK_TOKEN` は組で扱う。項目ごとに上書きすると、config の
-/// トークンが env の別インスタンスへ送られる。両方が env にあれば config は読まない。
-/// `TASK_TENANT` は送り先を変えないので単独で効く。
-pub fn resolve_runtime_with(
-    store: &ConfigStore,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<RuntimeConfig> {
-    // 空文字は未設定として扱う（`TASK_TOKEN=` で外したつもりの値を拾わない）
-    let var = |key: &str| env(key).filter(|value| !value.is_empty());
-    let (api_url, token, file_tenant) = match (var("TASK_API_URL"), var("TASK_TOKEN")) {
-        // config は tenant_id も含めて読まない。env のトークンは別テナントのことが多く、
-        // config の tenant_id を残すと毎回 403 になる。壊れた config でも止めない
-        (Some(api_url), Some(token)) => (Some(api_url), Some(token), None),
-        (None, None) => {
-            let file = store.load()?;
-            (file.api_url, file.token, file.tenant_id)
-        }
-        (api_url, _) => {
-            let (set, unset) = if api_url.is_some() {
-                ("TASK_API_URL", "TASK_TOKEN")
-            } else {
-                ("TASK_TOKEN", "TASK_API_URL")
-            };
-            return Err(CliError::validation(format!(
-                "{set} is set without {unset}; the API URL and token must come from the same place. \
-                 Set {unset} too, or unset {set} and keep both api_url and token in {}.",
-                store.path().display(),
-            )));
-        }
-    };
-    let tenant = match var("TASK_TENANT") {
-        Some(id) => Some((id, TenantSource::Env)),
-        None => file_tenant.map(|id| (id, TenantSource::Config)),
-    };
-
-    let missing: Vec<&str> = [
-        api_url.is_none().then_some("api_url (TASK_API_URL)"),
-        token.is_none().then_some("token (TASK_TOKEN)"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    if !missing.is_empty() {
-        return Err(CliError::validation(format!(
-            "Missing required configuration: {}. Set both TASK_API_URL and TASK_TOKEN, or both api_url and token in {}.",
-            missing.join(", "),
-            store.path().display(),
+/// 正規化して返す。どれも無ければ `None`。`api_url` の無い旧い `.koyori-task.yaml` の中では、
+/// 登録が 2 件以上あると `default_host` がそのリポジトリの行き先とは限らないので、明示を求めて止める。
+pub fn resolve_api_url(
+    flag: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+    repo: Option<&RepoConfig>,
+    config: &TaskConfig,
+    config_path: &Path,
+) -> Result<Option<(String, Source)>> {
+    if let Some(url) = flag {
+        return Ok(Some((normalize_api_url(url)?, Source::Flag("--api-url"))));
+    }
+    if let Some(url) = var(env, "TASK_API_URL") {
+        return Ok(Some((
+            normalize_api_url(&url)?,
+            Source::Env("TASK_API_URL"),
         )));
     }
+    if let Some(repo) = repo {
+        if let Some(url) = &repo.api_url {
+            return Ok(Some((url.clone(), Source::RepoFile(repo.path.clone()))));
+        }
+        if config.hosts.len() >= 2 {
+            return Err(CliError::validation(format!(
+                "{} has no api_url, and {} has {} hosts. Add `api_url: <API URL>` to it, or pass --api-url <url>.",
+                repo.path.display(),
+                config_path.display(),
+                config.hosts.len()
+            )));
+        }
+    }
+    config
+        .default_host
+        .as_deref()
+        .map(|url| {
+            normalize_api_url(url)
+                .map(|url| (url, Source::HomeConfig(config_path.to_path_buf())))
+                .map_err(|err| {
+                    CliError::validation(format!(
+                        "default_host in {}: {}",
+                        config_path.display(),
+                        err.message
+                    ))
+                })
+        })
+        .transpose()
+}
 
-    Ok(RuntimeConfig {
-        // 末尾の `/` を落とさないとパスを繋いだ URL が `//v1/...` になる
-        api_url: api_url.unwrap().trim_end_matches('/').to_string(),
-        token: token.unwrap(),
-        tenant,
-    })
+/// `api_url` が決まらなかったときのエラー。
+pub fn no_api_url_error() -> CliError {
+    CliError::validation(
+        "No API URL is set. Run `task auth login --api-url <url>`, or pass --api-url, set TASK_API_URL, or put `api_url` in .koyori-task.yaml.",
+    )
+}
+
+/// トークンを決める。`TASK_TOKEN` > `hosts[<api_url>].token`。
+///
+/// `TASK_TOKEN` は、行き先を `--api-url` か `TASK_API_URL` で明示したときだけ使う
+/// （`.koyori-task.yaml` の `api_url` を書き換えられても、env のトークンが漏れない）。
+/// 保存したトークンは、保存したときの `api_url` にしか送らない。無ければ要求を送らずに止める
+/// （リポジトリが別のホストを指していても、手元のトークンが漏れない）。
+pub fn resolve_token(
+    api_url: &str,
+    api_url_source: &Source,
+    env: &dyn Fn(&str) -> Option<String>,
+    config: &TaskConfig,
+    config_path: &Path,
+) -> Result<(String, Source)> {
+    let env_token = var(env, "TASK_TOKEN");
+    if let Some(token) = &env_token
+        && matches!(api_url_source, Source::Flag(_) | Source::Env(_))
+    {
+        return Ok((token.trim().to_string(), Source::Env("TASK_TOKEN")));
+    }
+    if let Some(token) = config.host(api_url).and_then(|entry| entry.token.clone()) {
+        return Ok((token, Source::HomeConfig(config_path.to_path_buf())));
+    }
+    Err(CliError::validation(if env_token.is_some() {
+        format!(
+            "TASK_TOKEN is not sent to {api_url}, which was chosen by {api_url_source}; to use TASK_TOKEN, set the destination explicitly with TASK_API_URL or --api-url"
+        )
+    } else {
+        format!("Not logged in to {api_url}; run `task auth login --api-url {api_url}`")
+    }))
+}
+
+/// 明示のテナントを決める。フラグ > `TASK_TENANT` > `.koyori-task.yaml` > `hosts[<api_url>].default_tenant`。
+/// どれも無ければ `None`（トークンの束縛先から引く）。
+pub fn resolve_tenant(
+    flag: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+    repo: Option<&RepoConfig>,
+    host: Option<&HostEntry>,
+    config_path: &Path,
+) -> Option<(String, Source)> {
+    if let Some(tenant) = flag {
+        return Some((tenant.trim().to_string(), Source::Flag("--tenant")));
+    }
+    if let Some(tenant) = var(env, "TASK_TENANT") {
+        return Some((tenant.trim().to_string(), Source::Env("TASK_TENANT")));
+    }
+    if let Some(repo) = repo
+        && let Some(tenant) = &repo.tenant
+    {
+        return Some((tenant.clone(), Source::RepoFile(repo.path.clone())));
+    }
+    host.and_then(|entry| entry.default_tenant.clone())
+        .map(|tenant| (tenant, Source::HomeConfig(config_path.to_path_buf())))
 }
 
 #[cfg(test)]
@@ -288,6 +491,20 @@ mod tests {
                 .iter()
                 .find(|(name, _)| name == key)
                 .map(|(_, value)| value.clone())
+        }
+    }
+
+    fn logged_in(api_url: &str, token: &str) -> TaskConfig {
+        TaskConfig {
+            default_host: Some(api_url.into()),
+            hosts: [(
+                api_url.to_string(),
+                HostEntry {
+                    token: Some(token.into()),
+                    default_tenant: None,
+                },
+            )]
+            .into(),
         }
     }
 
@@ -400,14 +617,15 @@ mod tests {
         assert_eq!(store.load().unwrap(), TaskConfig::default());
 
         store
-            .save(&TaskConfig {
-                api_url: Some("https://task.invalid/".into()),
-                token: Some("secret".into()),
-                tenant_id: Some("tenant-1".into()),
-            })
+            .save(&logged_in("https://task.invalid", "secret"))
             .unwrap();
 
-        assert_eq!(store.load().unwrap().token.as_deref(), Some("secret"));
+        assert_eq!(
+            store.load().unwrap().hosts["https://task.invalid"]
+                .token
+                .as_deref(),
+            Some("secret")
+        );
     }
 
     /// 作成した瞬間から 0600 であること。
@@ -415,6 +633,19 @@ mod tests {
     /// `fs::write` で作ると 0644 で生まれ、chmod が走るまでの間、同じマシンの
     /// 他の利用者にトークンが読める。書き込みだけを直接呼んで、あとからの
     /// chmod に頼らずに閉じていることを確かめる。
+    #[cfg(unix)]
+    #[test]
+    fn creates_the_config_directory_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_home, store) = store();
+        store.save(&TaskConfig::default()).unwrap();
+
+        let dir = store.path().parent().unwrap().to_path_buf();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     #[cfg(unix)]
     #[test]
     fn creates_the_token_file_already_restricted_without_relying_on_chmod() {
@@ -444,10 +675,7 @@ mod tests {
         std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
 
         store
-            .save(&TaskConfig {
-                token: Some("new".into()),
-                ..Default::default()
-            })
+            .save(&logged_in("https://task.invalid", "new"))
             .unwrap();
 
         let mode = std::fs::metadata(store.path())
@@ -463,19 +691,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let (_home, store) = store();
-        store
-            .save(&TaskConfig {
-                token: Some("a".into()),
-                ..Default::default()
-            })
-            .unwrap();
+        store.save(&logged_in("https://task.invalid", "a")).unwrap();
         // 上書き時にモード指定が効かない経路を踏ませる（2 回目でも 0600 のままか）
-        store
-            .save(&TaskConfig {
-                token: Some("b".into()),
-                ..Default::default()
-            })
-            .unwrap();
+        store.save(&logged_in("https://task.invalid", "b")).unwrap();
 
         let mode = std::fs::metadata(store.path())
             .unwrap()
@@ -493,181 +711,284 @@ mod tests {
         assert_eq!(store.load().unwrap(), TaskConfig::default());
     }
 
-    #[test]
-    fn prefers_environment_values_and_removes_a_trailing_api_slash() {
-        let (_home, store) = store();
-        store
-            .save(&TaskConfig {
-                api_url: Some("https://file.invalid".into()),
-                token: Some("file-token".into()),
-                tenant_id: Some("file-tenant".into()),
-            })
-            .unwrap();
-
-        let resolved = resolve_runtime_with(&store, |key| match key {
-            "TASK_API_URL" => Some("https://api.invalid/".into()),
-            "TASK_TOKEN" => Some("env-token".into()),
-            "TASK_TENANT" => Some("env-tenant".into()),
-            _ => None,
-        })
-        .unwrap();
-
-        assert_eq!(
-            resolved,
-            RuntimeConfig {
-                api_url: "https://api.invalid".into(),
-                token: "env-token".into(),
-                tenant: Some(("env-tenant".into(), TenantSource::Env)),
-            }
-        );
-    }
-
-    fn save_complete_file(store: &ConfigStore) {
-        store
-            .save(&TaskConfig {
-                api_url: Some("https://file.invalid".into()),
-                token: Some("file-token".into()),
-                tenant_id: Some("file-tenant".into()),
-            })
-            .unwrap();
-    }
-
-    /// 片側だけを config で補うと、config のトークンが env の別インスタンスへ飛ぶ。
-    /// config が完全でも止める。
-    #[test]
-    fn rejects_the_url_or_the_token_set_alone_in_the_environment() {
-        let (_home, store) = store();
-        save_complete_file(&store);
-
-        for (set, unset) in [
-            ("TASK_API_URL", "TASK_TOKEN"),
-            ("TASK_TOKEN", "TASK_API_URL"),
-        ] {
-            let err = resolve_runtime_with(&store, env_of(&[(set, "env-value")])).unwrap_err();
-
-            assert_eq!(err.exit_code, 2, "{set}");
-            assert!(
-                err.message
-                    .starts_with(&format!("{set} is set without {unset};")),
-                "{}",
-                err.message
-            );
-            assert!(
-                err.message.contains(&store.path().display().to_string()),
-                "{}",
-                err.message
-            );
+    fn repo(api_url: Option<&str>, tenant: Option<&str>) -> RepoConfig {
+        RepoConfig {
+            path: "/repo/.koyori-task.yaml".into(),
+            api_url: api_url.map(Into::into),
+            tenant: tenant.map(Into::into),
+            project: None,
+            unknown_keys: Vec::new(),
         }
     }
 
-    /// `TASK_TENANT` は送り先を変えないので、URL とトークンが config でも単独で効く。
-    #[test]
-    fn takes_the_tenant_alone_from_the_environment() {
-        let (_home, store) = store();
-        save_complete_file(&store);
-
-        let resolved =
-            resolve_runtime_with(&store, env_of(&[("TASK_TENANT", "env-tenant")])).unwrap();
-
-        assert_eq!(
-            resolved,
-            RuntimeConfig {
-                api_url: "https://file.invalid".into(),
-                token: "file-token".into(),
-                tenant: Some(("env-tenant".into(), TenantSource::Env)),
-            }
-        );
+    fn two_hosts() -> TaskConfig {
+        let mut config = logged_in("https://a.invalid", "a-token");
+        config.host_mut("https://b.invalid").token = Some("b-token".into());
+        config
     }
 
+    const PATH: &str = "/home/me/.config/task/config.yaml";
+
+    fn api_url_of(
+        flag: Option<&str>,
+        env: &[(&str, &str)],
+        repo: Option<&RepoConfig>,
+        config: &TaskConfig,
+    ) -> Result<Option<(String, Source)>> {
+        resolve_api_url(flag, &env_of(env), repo, config, Path::new(PATH))
+    }
+
+    /// フラグ > TASK_API_URL > .koyori-task.yaml > default_host。どれも正規化して返す。
     #[test]
-    fn treats_an_empty_variable_as_unset_in_the_runtime_settings() {
-        let (_home, store) = store();
-        save_complete_file(&store);
+    fn the_api_url_comes_from_the_flag_then_the_env_then_the_repository_then_the_home() {
+        let config = logged_in("https://home.invalid", "t");
+        let file = repo(Some("https://repo.invalid"), None);
+        let env = [("TASK_API_URL", "HTTPS://Env.invalid:443/")];
 
-        let resolved = resolve_runtime_with(
-            &store,
-            env_of(&[
-                ("TASK_API_URL", ""),
-                ("TASK_TOKEN", ""),
-                ("TASK_TENANT", ""),
-            ]),
-        )
-        .unwrap();
         assert_eq!(
-            resolved,
-            RuntimeConfig {
-                api_url: "https://file.invalid".into(),
-                token: "file-token".into(),
-                tenant: Some(("file-tenant".into(), TenantSource::Config)),
-            }
+            api_url_of(Some("https://flag.invalid/"), &env, Some(&file), &config).unwrap(),
+            Some(("https://flag.invalid".into(), Source::Flag("--api-url")))
         );
-
-        // 片方が空なら、もう片方だけが渡された状態
-        let err = resolve_runtime_with(
-            &store,
-            env_of(&[("TASK_API_URL", "https://api.invalid"), ("TASK_TOKEN", "")]),
-        )
-        .unwrap_err();
+        assert_eq!(
+            api_url_of(None, &env, Some(&file), &config).unwrap(),
+            Some(("https://env.invalid".into(), Source::Env("TASK_API_URL")))
+        );
+        assert_eq!(
+            api_url_of(None, &[("TASK_API_URL", "")], Some(&file), &config).unwrap(),
+            Some((
+                "https://repo.invalid".into(),
+                Source::RepoFile("/repo/.koyori-task.yaml".into())
+            ))
+        );
+        assert_eq!(
+            api_url_of(None, &[], None, &config).unwrap(),
+            Some((
+                "https://home.invalid".into(),
+                Source::HomeConfig(PATH.into())
+            ))
+        );
+        assert_eq!(
+            api_url_of(None, &[], None, &TaskConfig::default()).unwrap(),
+            None
+        );
+        let err = api_url_of(Some("https://u:p@h"), &[], None, &config).unwrap_err();
         assert_eq!(err.exit_code, 2);
-        assert!(
-            err.message
-                .starts_with("TASK_API_URL is set without TASK_TOKEN;"),
-            "{}",
-            err.message
-        );
     }
 
+    /// `api_url` の無い旧い `.koyori-task.yaml` は、登録が 1 件なら default_host を使い、
+    /// 2 件以上なら明示を求めて止める（どのホストのリポジトリか決められない）。
     #[test]
-    fn names_every_missing_setting_and_exits_two() {
-        let (_home, store) = store();
-        let err = resolve_runtime_with(&store, |_| None).unwrap_err();
-
-        assert_eq!(err.exit_code, 2);
-        for expected in ["api_url (TASK_API_URL)", "token (TASK_TOKEN)"] {
-            assert!(err.message.contains(expected), "{}", err.message);
-        }
-        // tenant_id は任意（トークンから引く）なので不足として挙げない
-        assert!(!err.message.contains("tenant_id"), "{}", err.message);
-    }
-
-    #[test]
-    fn resolves_without_tenant_id() {
-        let (_home, store) = store();
-        store
-            .save(&TaskConfig {
-                api_url: Some("https://api.invalid".into()),
-                token: Some("token-1".into()),
-                tenant_id: None,
-            })
-            .unwrap();
-
-        let resolved = resolve_runtime_with(&store, |_| None).unwrap();
-
+    fn an_old_repository_file_uses_the_default_host_only_with_a_single_host() {
+        let old = repo(None, None);
         assert_eq!(
-            resolved,
-            RuntimeConfig {
-                api_url: "https://api.invalid".into(),
-                token: "token-1".into(),
-                tenant: None,
-            }
+            api_url_of(None, &[], Some(&old), &logged_in("https://a.invalid", "t"))
+                .unwrap()
+                .map(|(url, _)| url),
+            Some("https://a.invalid".into())
         );
+
+        let err = api_url_of(None, &[], Some(&old), &two_hosts()).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        assert!(err.message.contains("has no api_url"), "{}", err.message);
+        assert!(err.message.contains("2 hosts"), "{}", err.message);
+
+        // 明示があれば止めない。リポジトリの外では default_host をそのまま使う
+        assert!(api_url_of(Some("https://b.invalid"), &[], Some(&old), &two_hosts()).is_ok());
+        assert!(api_url_of(None, &[], None, &two_hosts()).unwrap().is_some());
     }
 
+    /// 保存したトークンは、保存したときの `api_url` にしか使わない。
     #[test]
-    fn drops_a_key_from_the_file_when_it_is_unset() {
-        let (_home, store) = store();
-        let mut config = TaskConfig {
-            api_url: Some("https://task.invalid".into()),
-            token: Some("secret".into()),
-            tenant_id: None,
+    fn a_saved_token_is_used_only_for_its_own_api_url() {
+        let config = two_hosts();
+        let path = Path::new(PATH);
+        let home = Source::HomeConfig(path.into());
+        let token = |api_url: &str, env: &[(&str, &str)]| {
+            resolve_token(api_url, &home, &env_of(env), &config, path)
         };
-        store.save(&config).unwrap();
 
-        config.set("token", None);
-        store.save(&config).unwrap();
+        assert_eq!(token("https://b.invalid", &[]).unwrap().0, "b-token");
+        let err = token("https://evil.invalid", &[]).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        assert_eq!(
+            err.message,
+            "Not logged in to https://evil.invalid; run `task auth login --api-url https://evil.invalid`"
+        );
+        // 空文字の TASK_TOKEN は未設定
+        assert_eq!(
+            token("https://a.invalid", &[("TASK_TOKEN", "")]).unwrap().0,
+            "a-token"
+        );
+    }
 
-        let raw = std::fs::read_to_string(store.path()).unwrap();
-        assert!(!raw.contains("token"), "{raw}");
-        assert_eq!(store.load().unwrap().token, None);
+    /// `TASK_TOKEN` は、行き先を `--api-url` か `TASK_API_URL` で明示したときだけ使う。
+    #[test]
+    fn task_token_is_used_only_for_an_explicit_api_url() {
+        let config = two_hosts();
+        let path = Path::new(PATH);
+        let env = env_of(&[("TASK_TOKEN", "env-token")]);
+        let token =
+            |api_url: &str, source: Source| resolve_token(api_url, &source, &env, &config, path);
+
+        // 明示した行き先では、保存した値に勝つ
+        for source in [Source::Flag("--api-url"), Source::Env("TASK_API_URL")] {
+            assert_eq!(
+                token("https://evil.invalid", source.clone()).unwrap(),
+                ("env-token".into(), Source::Env("TASK_TOKEN"))
+            );
+            assert_eq!(token("https://a.invalid", source).unwrap().0, "env-token");
+        }
+        // ファイルや default_host が選んだ行き先には送らない。保存した値があればそれを使う
+        for source in [
+            Source::RepoFile("/repo/.koyori-task.yaml".into()),
+            Source::HomeConfig(PATH.into()),
+        ] {
+            let err = token("https://evil.invalid", source.clone()).unwrap_err();
+            assert_eq!(err.exit_code, 2);
+            assert_eq!(
+                err.message,
+                format!(
+                    "TASK_TOKEN is not sent to https://evil.invalid, which was chosen by {source}; to use TASK_TOKEN, set the destination explicitly with TASK_API_URL or --api-url"
+                )
+            );
+            assert_eq!(
+                token("https://a.invalid", source).unwrap(),
+                ("a-token".into(), Source::HomeConfig(PATH.into()))
+            );
+        }
+    }
+
+    /// 手で書いた登録のキーも正規化して比べる。
+    #[test]
+    fn host_keys_are_compared_after_normalization() {
+        let mut config = TaskConfig::default();
+        config.hosts.insert(
+            "HTTPS://Task.invalid:443/api/".into(),
+            HostEntry {
+                token: Some("t".into()),
+                default_tenant: None,
+            },
+        );
+        assert!(config.host("https://task.invalid/api").is_some());
+        config.host_mut("https://task.invalid/api").default_tenant = Some("acme".into());
+        assert_eq!(config.hosts.len(), 1);
+
+        config.host_mut("https://task.invalid/api").token = None;
+        config.host_mut("https://task.invalid/api").default_tenant = None;
+        config.drop_empty_hosts();
+        assert!(config.hosts.is_empty());
+    }
+
+    /// フラグ > TASK_TENANT > .koyori-task.yaml > ホストの default_tenant。
+    #[test]
+    fn the_tenant_comes_from_the_flag_then_the_env_then_the_repository_then_the_host() {
+        let file = repo(None, Some("repo-tenant"));
+        let host = HostEntry {
+            token: None,
+            default_tenant: Some("home-tenant".into()),
+        };
+        let path = Path::new(PATH);
+        let env = env_of(&[("TASK_TENANT", "env-tenant")]);
+        let none = env_of(&[]);
+
+        assert_eq!(
+            resolve_tenant(Some("flag"), &env, Some(&file), Some(&host), path),
+            Some(("flag".into(), Source::Flag("--tenant")))
+        );
+        assert_eq!(
+            resolve_tenant(None, &env, Some(&file), Some(&host), path),
+            Some(("env-tenant".into(), Source::Env("TASK_TENANT")))
+        );
+        assert_eq!(
+            resolve_tenant(None, &none, Some(&file), Some(&host), path),
+            Some((
+                "repo-tenant".into(),
+                Source::RepoFile("/repo/.koyori-task.yaml".into())
+            ))
+        );
+        assert_eq!(
+            resolve_tenant(None, &none, None, Some(&host), path),
+            Some(("home-tenant".into(), Source::HomeConfig(path.into())))
+        );
+        assert_eq!(resolve_tenant(None, &none, None, None, path), None);
+    }
+
+    /// 旧形式は自動で移さず、資格情報を落とした URL と `auth login` を案内して止める。
+    #[test]
+    fn the_old_format_is_rejected_with_the_login_command() {
+        let (_home, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let path = store.path().display().to_string();
+
+        for (raw, urls) in [
+            (
+                "api_url: https://alice:secret@a.invalid/api\ntoken: old\ntenant_id: x\n",
+                &["https://a.invalid/api"][..],
+            ),
+            (
+                "profiles:\n  work:\n    api_url: https://b.invalid\n    token: b\n",
+                &["https://b.invalid"][..],
+            ),
+            ("token: t\n", &[][..]),
+        ] {
+            std::fs::write(store.path(), raw).unwrap();
+            let err = store.load().unwrap_err();
+            assert_eq!(err.exit_code, 2, "{raw:?}");
+            assert!(
+                err.message
+                    .starts_with(&format!("{path} uses the old format")),
+                "{}",
+                err.message
+            );
+            assert!(
+                err.message.contains(&format!("mv {path} {path}.old")),
+                "{}",
+                err.message
+            );
+            assert!(!err.message.contains("secret"), "{}", err.message);
+            for url in urls {
+                assert!(
+                    err.message
+                        .contains(&format!("task auth login --api-url {url}")),
+                    "{}",
+                    err.message
+                );
+            }
+            // ファイルは書き換えない
+            assert_eq!(std::fs::read_to_string(store.path()).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn round_trips_hosts_and_reads_null_entries() {
+        let (_home, store) = store();
+        let config = two_hosts();
+        store.save(&config).unwrap();
+        assert_eq!(store.load().unwrap(), config);
+
+        std::fs::write(store.path(), "hosts:\n  https://a.invalid:\n").unwrap();
+        assert_eq!(
+            store.load().unwrap().hosts["https://a.invalid"],
+            HostEntry::default()
+        );
+    }
+
+    #[test]
+    fn the_forbidden_hint_names_what_to_change() {
+        assert!(
+            Source::Env("TASK_TENANT")
+                .forbidden_hint()
+                .ends_with("unset TASK_TENANT")
+        );
+        assert!(
+            Source::RepoFile("/repo/.koyori-task.yaml".into())
+                .forbidden_hint()
+                .contains("fix `tenant` in /repo/.koyori-task.yaml")
+        );
+        assert!(
+            Source::HomeConfig(PATH.into())
+                .forbidden_hint()
+                .ends_with("run `task config unset default_tenant`")
+        );
     }
 }

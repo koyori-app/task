@@ -1,12 +1,6 @@
 use axum::{Json, extract::State, http::StatusCode};
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use chrono::Utc;
-use sea_orm::sea_query::Expr;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, EntityTrait, QueryFilter,
-    TransactionTrait,
-};
 use tracing::warn;
 
 use crate::AppState;
@@ -15,12 +9,11 @@ use crate::openapi::{
     PasswordChangeErrors, PasswordResetCompleteErrors, PasswordResetRequestErrors,
     PasswordResetVerifyErrors,
 };
-use entity::{oauth_connections, personal_tokens, users};
 use job::{PasswordResetEmailJob, password_reset_email};
 use payload::password_reset::*;
-use service::auth::{AuthError, create_password_hash, verify_password};
+use service::auth::{AuthError, create_password_hash_async, verify_password_async};
 use service::email::normalize_email;
-use service::{password_reset, password_reset_log};
+use service::{account, password_attempts, password_reset, password_reset_log};
 
 type AuthSession = axum_session::Session<SessionRedisPool>;
 
@@ -29,7 +22,7 @@ type AuthSession = axum_session::Session<SessionRedisPool>;
     path = "/password-reset/request",
     tag = "Auth",
     request_body = PasswordResetRequestBody,
-    responses((status = 200, body = MessageResponse), PasswordResetRequestErrors)
+    responses((status = 200, body = MessageResponse, description = "受け付けました"), PasswordResetRequestErrors)
 )]
 pub async fn password_reset_request(
     State(state): State<AppState>,
@@ -42,11 +35,7 @@ pub async fn password_reset_request(
     {
         return Err(AuthError::TooManyRequests);
     }
-    if let Some(user) = users::Entity::find()
-        .filter(users::Column::Email.eq(&email))
-        .one(&state.db)
-        .await?
-    {
+    if let Some(user) = account::find_user_by_email(&state.db, &email).await? {
         if user.is_bot() || user.is_suspended {
             return Ok(Json(MessageResponse {
                 message: "入力されたメールアドレスにリセットリンクを送信しました（登録済みの場合）"
@@ -74,7 +63,7 @@ pub async fn password_reset_request(
     path = "/password-reset/verify",
     tag = "Auth",
     request_body = PasswordResetVerifyBody,
-    responses((status = 200), PasswordResetVerifyErrors)
+    responses((status = 200, description = "トークンは有効"), PasswordResetVerifyErrors)
 )]
 pub async fn password_reset_verify(
     State(state): State<AppState>,
@@ -84,13 +73,7 @@ pub async fn password_reset_verify(
         .await
         .map_err(AuthError::Internal)?
         .ok_or(AuthError::PasswordResetTokenNotFound)?;
-    let user = users::Entity::find_by_id(user_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AuthError::PasswordResetTokenNotFound)?;
-    if user.is_bot() {
-        return Err(AuthError::PasswordResetTokenNotFound);
-    }
+    password_reset::ensure_reset_target(&state.db, user_id).await?;
     Ok(StatusCode::OK)
 }
 
@@ -99,69 +82,32 @@ pub async fn password_reset_verify(
     path = "/password-reset/complete",
     tag = "Auth",
     request_body = PasswordResetCompleteBody,
-    responses((status = 200, body = MessageResponse), PasswordResetCompleteErrors)
+    responses((status = 200, body = MessageResponse, description = "パスワードを再設定しました"), PasswordResetCompleteErrors)
 )]
 pub async fn password_reset_complete(
     State(state): State<AppState>,
     Valid(Json(payload)): Valid<Json<PasswordResetCompleteBody>>,
 ) -> Result<Json<MessageResponse>, AuthError> {
-    // lookup でトークン有効性を確認し、DB 更新を先に commit してから consume する。
-    // consume を commit 前に実行すると DB 失敗時にトークンだけ失効し再試行不能になる。
+    // lookup（消費しない）で無効なトークンをハッシュの前に弾く。消費は users の行ロックを
+    // 持ったままコミットの直前に行う。同時リクエストは行ロックで直列になり、消費できた 1 件だけが
+    // コミットする。消費より前の失敗ではトークンが残るので、同じトークンで再試行できる。
     let user_id = password_reset::lookup_token_user_id(&state.redis_client, &payload.token)
         .await
         .map_err(AuthError::Internal)?
         .ok_or(AuthError::InvalidPasswordResetToken)?;
-    let password_hash = create_password_hash(&payload.new_password)?;
+    let password_hash = create_password_hash_async(payload.new_password.clone()).await?;
 
-    let txn = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| AuthError::Internal(e.into()))?;
-    let user = users::Entity::find_by_id(user_id)
-        .one(&txn)
-        .await?
-        .ok_or_else(|| AuthError::Internal(anyhow::anyhow!("user missing for token")))?;
-
-    if user.is_bot() {
-        return Err(AuthError::Forbidden);
-    }
-    let email_verified = user.email_verified;
-    let mut active: users::ActiveModel = user.into();
-    active.password_hash = Set(Some(password_hash));
-    active.sessions_revoked_at = Set(Some(Utc::now().into()));
-    active.update(&txn).await?;
-    personal_tokens::Entity::update_many()
-        .col_expr(personal_tokens::Column::Revoked, Expr::value(true))
-        .filter(personal_tokens::Column::UserId.eq(user_id))
-        .filter(personal_tokens::Column::Revoked.eq(false))
-        .exec(&txn)
-        .await?;
-    // reset の mail を受けた者が、この利用者の持ち主である。出所の確かでない OAuth の連携は外す:
-    // email の確認がまだの利用者の連携は全て、確認済みの利用者でも許可の一覧に無い instance の
-    // gitlab_selfhosted の連携。外した連携は、ログインした後に結び直せる
-    let detached = oauth_connections::Entity::delete_many()
-        .filter(oauth_connections::Column::UserId.eq(user_id))
-        .filter(unconfirmed_connections(&state, email_verified))
-        .exec(&txn)
-        .await?
-        .rows_affected;
-    txn.commit()
-        .await
-        .map_err(|e| AuthError::Internal(e.into()))?;
+    let detached = password_reset::complete_reset(
+        &state.db,
+        &state.redis_client,
+        &state.oauth_settings,
+        &payload.token,
+        user_id,
+        password_hash,
+    )
+    .await?;
     if detached > 0 {
         tracing::info!(user_id = %user_id, detached, "password reset detached oauth connections");
-    }
-
-    // commit 成功後にトークンを消費。Redis 失敗時もパスワードは既に変更済み（許容）。
-    let consumed_id = password_reset::consume_token(&state.redis_client, &payload.token)
-        .await
-        .map_err(AuthError::Internal)?
-        .ok_or(AuthError::InvalidPasswordResetToken)?;
-    if consumed_id != user_id {
-        return Err(AuthError::Internal(anyhow::anyhow!(
-            "token user_id mismatch"
-        )));
     }
 
     password_reset_log::reset_completed(user_id);
@@ -170,32 +116,12 @@ pub async fn password_reset_complete(
     }))
 }
 
-/// password reset で外す OAuth の連携の条件。
-fn unconfirmed_connections(state: &AppState, email_verified: bool) -> Condition {
-    if !email_verified {
-        return Condition::all();
-    }
-    let allowed: Vec<String> = state
-        .oauth_settings
-        .gitlab_selfhosted_instances
-        .iter()
-        .map(|instance| instance.url.clone())
-        .collect();
-    Condition::all()
-        .add(oauth_connections::Column::Provider.eq("gitlab_selfhosted"))
-        .add(
-            Condition::any()
-                .add(oauth_connections::Column::InstanceUrl.is_null())
-                .add(oauth_connections::Column::InstanceUrl.is_not_in(allowed)),
-        )
-}
-
 #[utoipa::path(
     post,
     path = "/password/change",
     tag = "Auth",
     request_body = PasswordChangeBody,
-    responses((status = 200, body = MessageResponse), PasswordChangeErrors)
+    responses((status = 200, body = MessageResponse, description = "パスワードを変更しました"), PasswordChangeErrors)
 )]
 pub async fn password_change(
     session: AuthSession,
@@ -205,32 +131,16 @@ pub async fn password_change(
 ) -> Result<Json<MessageResponse>, AuthError> {
     let current_hash = user
         .password_hash
-        .as_deref()
+        .clone()
         .ok_or(AuthError::PasswordNotSet)?;
-    if !verify_password(&payload.current_password, current_hash)? {
+    password_attempts::reserve_password_check(&state.redis_client, user.id).await?;
+    if !verify_password_async(payload.current_password, Some(current_hash)).await? {
         return Err(AuthError::InvalidCurrentPassword);
     }
+    password_attempts::clear_password_checks(&state.redis_client, user.id).await?;
     let user_id = user.id;
-    let password_hash = create_password_hash(&payload.new_password)?;
-    let mut active: users::ActiveModel = user.0.into();
-    active.password_hash = Set(Some(password_hash));
-    active.sessions_revoked_at = Set(Some(Utc::now().into()));
-
-    let txn = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| AuthError::Internal(e.into()))?;
-    active.update(&txn).await?;
-    personal_tokens::Entity::update_many()
-        .col_expr(personal_tokens::Column::Revoked, Expr::value(true))
-        .filter(personal_tokens::Column::UserId.eq(user_id))
-        .filter(personal_tokens::Column::Revoked.eq(false))
-        .exec(&txn)
-        .await?;
-    txn.commit()
-        .await
-        .map_err(|e| AuthError::Internal(e.into()))?;
+    let password_hash = create_password_hash_async(payload.new_password).await?;
+    password_reset::change_password(&state.db, user.0, password_hash).await?;
     session.remove("user_id");
     session.remove("issued_at_ms");
     password_reset_log::password_changed(user_id);

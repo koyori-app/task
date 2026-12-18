@@ -3,9 +3,9 @@ use backend::{AppState, server::run, utils::smtp::SmtpClient};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let settings = backend::settings::load_settings()?;
+    backend::utils::drive::reject_legacy_quota_env().map_err(std::io::Error::other)?;
     let _guard = backend::observability::client_options(&settings)?.map(sentry::init);
     let db = sea_orm::Database::connect(&settings.database_url).await?;
-    db.get_schema_registry("entity::*").sync(&db).await?;
 
     let smtp_client = SmtpClient::new(
         &settings.smtp_host,
@@ -45,7 +45,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     let drive_config = backend::utils::drive::DriveConfig::from_env();
-    let oauth_settings = backend::utils::oauth::OAuthSettings::from_env()?;
+    let oauth_settings = backend::utils::oauth::OAuthSettings::from_env()?
+        .with_forgejo(settings.forgejo.as_ref())?;
     let http_client = backend::utils::http::create_http_client().map_err(|err| {
         std::io::Error::other(format!("HTTP client initialization failed: {err}"))
     })?;
@@ -68,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tenant_id = %t.id,
                 quota_bytes = ?t.drive_quota_bytes,
                 system_max_bytes = system_max,
-                "tenant drive quota exceeds system_max — update tenant quota or raise DRIVE_SYSTEM_MAX_QUOTA_MB"
+                "tenant drive quota exceeds system_max — update tenant quota or raise DRIVE_SYSTEM_MAX_QUOTA_BYTES"
             );
         }
     }

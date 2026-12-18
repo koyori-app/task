@@ -12,7 +12,7 @@ pub struct Model {
     pub task_id: Uuid,
     pub closes: bool,
     #[sea_orm(primary_key, auto_increment = false)]
-    pub source: String,
+    pub source: super::super::forge_pull_request_links::LinkSource,
     pub created_at: DateTimeWithTimeZone,
     #[sea_orm(
         belongs_to,

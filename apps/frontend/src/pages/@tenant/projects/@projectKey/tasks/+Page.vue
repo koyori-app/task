@@ -1,7 +1,10 @@
 <script setup lang="ts">
+import {
+  LazyCreateTaskDialog as CreateTaskDialog,
+  LazyTaskDetailOverlay as TaskDetailOverlay,
+} from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
-import { Loader2, Search, Signal, SignalHigh, SignalLow, SignalMedium, X } from '@lucide/vue';
-import type { LucideIcon } from '@lucide/vue';
+import { Loader2 } from '@lucide/vue';
 import type {
   ColumnDef,
   ColumnFiltersState,
@@ -25,16 +28,11 @@ import {
   useTable,
 } from '@tanstack/vue-table';
 import { PhRows, PhTable } from '@phosphor-icons/vue';
-import { computed, h, onMounted, onUnmounted, ref, watch, type Component } from 'vue';
-import { useQuery, keepPreviousData } from '@tanstack/vue-query';
+import { computed, h, ref, watch, type Component } from 'vue';
+import { useQuery } from '@tanstack/vue-query';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
-import {
-  StorageSerializers,
-  createReusableTemplate,
-  useLocalStorage,
-  useMediaQuery,
-} from '@vueuse/core';
+import { useMediaQuery } from '@vueuse/core';
 
 import {
   AvatarGroup,
@@ -44,60 +42,60 @@ import {
   DataList,
   DataListRow,
   Dropdown,
-  Input,
   Pagination,
-  Spinner,
-  SplitPane,
   type DataListColumn,
   type DataListProps,
   type DropdownItem,
 } from '@koyori-app/ui-vue';
-import TaskDetailPane, { type TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
-import CreateTaskDialog from '@/components/tasks/CreateTaskDialog.vue';
+import type { TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
 import TaskListSortMenu from '@/components/tasks/TaskListSortMenu.vue';
-import TaskTitleLink from '@/components/tasks/TaskTitleLink.vue';
+import TaskTableTitleCell from '@/components/tasks/TaskTableTitleCell.vue';
+import { usePreference } from '@/composables/useLocalSettings';
 import { useResolvedProjectId } from '@/composables/useResolvedProjectId';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
-import { fetchClient, taskSearchQueryOptions, useAssignableUsersQuery } from '@/lib/api-vue-query';
-import { formatDeadline, taskDetailHref, taskSeqKey } from '@/lib/task-display';
-import type { components } from '@/generated/api';
 import {
-  buildTasksListQueryParams,
-  taskListPlaceholderData,
-  useTaskLabelFilter,
-  watchAvailableTaskLabels,
-} from './task-list-label-filter';
-import { keepTaskListFocusAcrossSplit } from './task-list-split-focus';
+  fetchClient,
+  PROJECT_SETTINGS_STALE_TIME_MS,
+  useAssignableUsersQuery,
+} from '@/lib/api-vue-query';
+import { PRIORITY_CONFIG, formatDeadline, taskDetailHref, taskSeqKey } from '@/lib/task-display';
+import type { components } from '@/generated/api';
+import { buildTasksListQueryParams, taskListPlaceholderData } from './task-list-query';
 import { popOverlayParent, pushOverlayParent } from '@/components/tasks/overlay-parent-stack';
 import {
+  DEFAULT_TASK_LIST_QUERY,
   parseTaskListUrlState,
   useTaskListUrlSync,
+  useLegacyLabelMigration,
   type TaskListView,
 } from './task-list-url-state';
 import TaskGroupedList from '@/components/tasks/TaskGroupedList.vue';
 import TaskGroupQuery from '@/components/tasks/TaskGroupQuery.vue';
 import type { TaskGroup } from '@/components/tasks/task-grouped-columns';
-import TaskDetailOverlay from '@/components/tasks/TaskDetailOverlay.vue';
+import TaskBlockHoverCard from '@/components/tasks/TaskBlockHoverCard.vue';
 import { useTaskRowMutations } from '@/composables/useTaskRowMutations';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
-import { taskListApiSort, type TaskListSortingState } from '@/components/tasks/task-list-sort';
+import { type TaskListSortingState } from '@/components/tasks/task-list-sort';
 
+import TaskQueryField from '@/components/tasks/query/TaskQueryField.vue';
+import TaskFilterBar from '@/components/tasks/query/TaskFilterBar.vue';
+import {
+  sortOf,
+  setSort,
+  hasNonDefaultFilter,
+  hiddenBlockedCountQuery,
+  removeQualifierValue,
+} from '@/lib/task-query/edit';
+import type { SuggestData } from '@/lib/task-query/suggest';
+import { taskQueryErrorsOf, describeTaskQueryError } from '@/lib/task-query/errors';
 // ---- 定数 ----
 const LIST_TASKS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks' as const;
 const LIST_STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
 /** List 表示でステータスごとに最初に取る件数。「もっと見る」でこの単位ずつ増やす */
 const GROUP_PAGE_SIZE = 20;
 const LIST_LABELS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/labels' as const;
+const LIST_TASK_TYPES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/task-types' as const;
 const TASKS_PAGE_SIZE = 20;
-const SEARCH_PAGE_SIZE = 50;
-const SEARCH_DEBOUNCE_MS = 300;
-
-type TaskSearchQueryKeyParams = {
-  params?: {
-    path?: { tenant_id?: string; project_id?: string };
-  };
-};
-
 // ---- 型定義 ----
 type ApiPriority = components['schemas']['TaskPriority'];
 type UserSummary = components['schemas']['UserSummary'];
@@ -115,6 +113,8 @@ interface TaskRow {
   labels: TaskLabel[];
   due_date?: string;
   completed_at?: string;
+  blockers: TaskResponse['blockers'];
+  blocking_count: TaskResponse['blocking_count'];
 }
 
 // ---- ページコンテキスト ----
@@ -136,7 +136,7 @@ const {
   projectsQuery,
 } = useResolvedProjectId(tenantId, projectKey);
 
-// ---- 分割ビュー: 選択タスクと詳細ペイン ----
+// ---- 選択タスクと詳細のオーバーレイ ----
 // selectedTaskId は URL/詳細ページと同形の seq key（例: "ENG-42"）を保持する。
 // これにより詳細クエリのキャッシュがフルページ詳細（@taskId）と共有される。
 const selectedTaskId = ref<string | null>(null);
@@ -144,37 +144,12 @@ const selectedTaskId = ref<string | null>(null);
 // 一覧の行・タスク作成・プロジェクト切替のように外から選択が変わったら捨てる。
 const overlayParentStack = ref<string[]>([]);
 
-// 広い画面でのみ inline 分割を出す。狭い画面は従来どおり詳細ページへ遷移させる。
+// 広い画面では表示形式（List / Table）によらず詳細をオーバーレイ（overlayTaskSeqKey）で開く。
+// 狭い画面は従来どおり詳細ページへ遷移させる。
 const canInline = useMediaQuery('(min-width: 1024px)');
 // Table と検索結果の列を畳む幅。サイドバーをドロワーに替える境目（+Layout.vue）に揃える
 const isNarrow = useMediaQuery('(max-width: 768px)');
-// Table 表示だけが右ペインを出す。List 表示の詳細はオーバーレイ（overlayTaskSeqKey）。
-const showDetail = computed(() => canInline.value && !!selectedTaskId.value && !isListView.value);
-
-// 一覧は詳細の開閉で SplitPane の内と外を行き来するので、テンプレートを 1 か所で定義して使い回す。
-const [DefineTaskList, ReuseTaskList] = createReusableTemplate();
-const pageRoot = ref<HTMLElement | null>(null);
-const taskListEl = ref<HTMLElement | null>(null);
 const taskListScroller = ref<HTMLElement | null>(null);
-keepTaskListFocusAcrossSplit(
-  () => (showDetail.value ? selectedTaskId.value : null),
-  pageRoot,
-  taskListEl,
-  taskListScroller,
-);
-// 一覧ペインの幅（px）。境界を動かした値だけを残し、無ければ mount 時の親の幅の 60%。
-const savedListPaneSize = useLocalStorage<number | null>('tasks-split-view', null, {
-  serializer: StorageSerializers.number,
-});
-const listPaneSize = ref<number>();
-onMounted(() => {
-  listPaneSize.value =
-    savedListPaneSize.value ?? Math.round((pageRoot.value?.clientWidth ?? 0) * 0.6);
-});
-function onListPaneSizeChange(size: number) {
-  listPaneSize.value = size;
-  savedListPaneSize.value = size;
-}
 
 // 一覧の状態（選択・ページ・検索語・ラベル・並び替え）を URL クエリから読む
 // （クライアントのみ）。復元先の ref はこの後で定義するので、値だけ先に取る。
@@ -195,13 +170,13 @@ watch(projectKey, () => {
 });
 
 /**
- * 行のクリック。広い画面では右ペインで開き、狭い画面は詳細ページへ送る。
+ * 行のクリック。広い画面ではオーバーレイで開き、狭い画面は詳細ページへ送る。
  *
  * **判定は描画時ではなくクリック時に読む。** `useMediaQuery` は
  * `useSupported`（内部で `useMounted`）に依存するためマウント前は必ず false で、
  * マウント後に true へ変わる。この値を列定義の `cell` へ焼き込むと、TanStack の
  * `FlexRender` がセルを描き直さず false のまま固まり、広い画面なのに詳細ページへ
- * 飛ぶ（右ペインは出ているのに一覧のクリックだけ遷移する形で本番で発生した）。
+ * 飛ぶ（詳細は開けるのに一覧のクリックだけ遷移する形で本番で発生した）。
  */
 function onSelectRow(seqId: number) {
   if (!canInline.value) {
@@ -212,8 +187,30 @@ function onSelectRow(seqId: number) {
   selectedTaskId.value = taskSeqKey(projectKey.value, seqId);
 }
 
-function closeDetail() {
-  selectedTaskId.value = null;
+/**
+ * 行のブロック関係のチップと、そのホバーカードの「ブロック関係を編集」。
+ * 広い画面は詳細のオーバーレイで開いてブロック関係へ送り、
+ * 狭い画面は詳細ページの `#blocking` へ遷移する。同じタスクでも nonce を進めて送り直す
+ */
+const focusBlocking = ref<{ key: string; nonce: number } | null>(null);
+const focusBlockingNonce = computed(() =>
+  focusBlocking.value && focusBlocking.value.key === selectedTaskId.value
+    ? focusBlocking.value.nonce
+    : 0,
+);
+// 別のタスクへ移ったら（行・子タスク・参照・閉じる・プロジェクトの切り替えのどれでも）送り先を捨てる。
+// 残すと同じタスクへ戻ったときに作り直した詳細がまたブロック関係へ送る
+watch(selectedTaskId, (key) => {
+  if (focusBlocking.value?.key !== key) focusBlocking.value = null;
+});
+function openBlockingSection(seqId: number) {
+  if (!canInline.value) {
+    void navigate(`${taskDetailHref(tenantDisplayId.value, projectKey.value, seqId)}#blocking`);
+    return;
+  }
+  const nonce = (focusBlocking.value?.nonce ?? 0) + 1;
+  onSelectRow(seqId);
+  focusBlocking.value = { key: taskSeqKey(projectKey.value, seqId), nonce };
 }
 
 function isRowActive(seqId: number) {
@@ -228,65 +225,20 @@ const VIEW_OPTIONS: { value: TaskListView; label: string; icon: Component }[] = 
 ];
 const view = ref<TaskListView>(initialListState.view);
 const isListView = computed(() => view.value === 'list');
+// 環境設定。true なら List 表示の親行を、サブタスクを開いた状態で描く
+const expandSubtasks = usePreference('expandSubtasksInList');
+// 環境設定。行のブロック関係のチップとホバーカードだけを切り替える（既定の -is:blocked は変えない）
+const showBlockMarks = usePreference('taskListBlockMarks');
 
-const searchInput = ref(initialListState.q);
-const submittedSearchQuery = ref(initialListState.q);
-let searchDebounceTimer: ReturnType<typeof setTimeout> | undefined;
-
-function updateSubmittedSearchQuery() {
-  submittedSearchQuery.value = searchInput.value.trim();
-}
-
-function scheduleSearch(value: string | number) {
-  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
-  searchInput.value = String(value);
-  if (!searchInput.value.trim()) {
-    submittedSearchQuery.value = '';
-    return;
-  }
-  searchDebounceTimer = setTimeout(updateSubmittedSearchQuery, SEARCH_DEBOUNCE_MS);
-}
-
-function submitSearch() {
-  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
-  updateSubmittedSearchQuery();
-}
-
-function clearSearch() {
-  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
-  searchInput.value = '';
-  submittedSearchQuery.value = '';
-}
-
-onUnmounted(() => {
-  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+const query = ref(initialListState.q);
+// 既定の -is:blocked だけなら絞り込み扱いにせず、List の親子と空のステータス群を保つ
+const filtering = computed(() => hasNonDefaultFilter(query.value));
+const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const queryOpened = ref(false);
+watch(projectKey, () => {
+  query.value = DEFAULT_TASK_LIST_QUERY;
+  queryOpened.value = false;
 });
-
-const taskSearchQuery = useQuery(
-  computed(() => ({
-    ...taskSearchQueryOptions(
-      tenantId.value ?? '',
-      projectId.value ?? '',
-      submittedSearchQuery.value,
-      { limit: SEARCH_PAGE_SIZE, offset: 0 },
-    ),
-    enabled: !!tenantId.value && !!projectId.value && !!submittedSearchQuery.value,
-    placeholderData: (previousData, previousQuery) => {
-      const previousParams = previousQuery?.queryKey[2] as TaskSearchQueryKeyParams | undefined;
-      const previousPath = previousParams?.params?.path;
-      if (
-        previousPath?.tenant_id === tenantId.value &&
-        previousPath.project_id === projectId.value
-      ) {
-        return keepPreviousData(previousData);
-      }
-      return undefined;
-    },
-  })),
-);
-
-const isSearchActive = computed(() => !!submittedSearchQuery.value);
-
 // ---- サーバーサイドページネーション ----
 const pagination = ref<PaginationState>({
   // URL は 1 始まり（人が読む値）、TanStack は 0 始まり
@@ -299,20 +251,7 @@ watch(projectKey, () => {
   pagination.value = { ...pagination.value, pageIndex: 0 };
 });
 
-// ---- ラベルフィルタ ----
-// null は「すべて」。切り替え時は先頭ページへ戻す
-const { selectedLabelId } = useTaskLabelFilter(pagination, projectKey, initialListState.labelId);
-
-// ---- クエリ②: タスク一覧 ----
-/**
- * Table 表示の一覧（ページャつき）を使うか。
- *
- * List 表示はステータス別の `groupQueries` から作るので、この一覧は使わない。
- * 使わないまま取りに行くと、余分なリクエストが増えるだけでなく、ローディングと
- * エラーがこの query に紐付いているために List が出せない・List 全体が
- * エラー画面になる。検索中も表示に使わないので同じく止める。
- */
-const usesTaskList = computed(() => !isListView.value && !isSearchActive.value);
+const usesTaskList = computed(() => !isListView.value);
 
 const tasksQuery = useQuery({
   queryKey: computed(() => [
@@ -322,7 +261,8 @@ const tasksQuery = useQuery({
       tenantId.value!,
       projectId.value!,
       pagination.value,
-      selectedLabelId.value,
+      query.value,
+      timezone,
     ),
   ]),
   queryFn: async ({ signal }) => {
@@ -332,7 +272,8 @@ const tasksQuery = useQuery({
         tenantId.value!,
         projectId.value!,
         pagination.value,
-        selectedLabelId.value,
+        query.value,
+        timezone,
       ),
       signal,
     });
@@ -340,13 +281,15 @@ const tasksQuery = useQuery({
     return data;
   },
   enabled: computed(() => !!tenantId.value && !!projectId.value && usesTaskList.value),
+  retry: false,
   placeholderData: (previousData, previousQuery) => {
     // ラベルフィルタが変わったときは旧条件のデータを見せない（ページング時のみ維持）
     return taskListPlaceholderData(
       previousData,
       previousQuery,
       projectId.value,
-      selectedLabelId.value,
+      query.value,
+      timezone,
     );
   },
 });
@@ -357,6 +300,11 @@ const fetchedTaskTotal = computed(() => tasksQuery.data.value?.total ?? null);
 /** 表示用。未取得は 0 件として出す */
 const taskTotal = computed(() => fetchedTaskTotal.value ?? 0);
 const isCreateDialogOpen = ref(false);
+/** 作成ダイアログは初めて開くときに mount する。以後は閉じる演出のために open で開閉する */
+const createDialogMounted = ref(false);
+watch(isCreateDialogOpen, (open) => {
+  if (open) createDialogMounted.value = true;
+});
 
 // ---- クエリ③: ステータス一覧 ----
 const statusesQuery = useQuery({
@@ -374,6 +322,7 @@ const statusesQuery = useQuery({
     return data;
   },
   enabled: computed(() => !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
 });
 
 // ---- クエリ④: ラベル一覧（フィルタ用） ----
@@ -392,6 +341,27 @@ const labelsQuery = useQuery({
     return data;
   },
   enabled: computed(() => !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
+});
+
+// ---- クエリ④': 種別一覧（作成ダイアログの候補） ----
+const taskTypesQuery = useQuery({
+  queryKey: computed(() => [
+    'get',
+    LIST_TASK_TYPES_PATH,
+    { params: { path: { tenant_id: tenantId.value!, project_id: projectId.value! } } },
+  ]),
+  queryFn: async ({ signal }) => {
+    const { data, error } = await fetchClient.GET(LIST_TASK_TYPES_PATH, {
+      params: { path: { tenant_id: tenantId.value!, project_id: projectId.value! } },
+      signal,
+    });
+    if (error) throw error;
+    return data;
+  },
+  // 作成ダイアログの候補にしか使わないので、開いたときだけ取る
+  enabled: computed(() => isCreateDialogOpen.value && !!tenantId.value && !!projectId.value),
+  staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
 });
 
 // ラベルも未取得を null で区別する（表示用は空配列へ畳む）
@@ -401,7 +371,9 @@ const projectLabels = computed(() => fetchedProjectLabels.value ?? []);
 // ---- クエリ④: 担当者候補（List 表示の行から割り当てる）----
 // 担当者の候補が要るのは List 表示のピッカーと作成モーダル。どちらも出ていなければ
 // 取りに行かない（Table 表示でモーダルを閉じたままなら問い合わせは発生しない）
-const needsAssignableUsers = computed(() => isListView.value || isCreateDialogOpen.value);
+const needsAssignableUsers = computed(
+  () => isListView.value || isCreateDialogOpen.value || queryOpened.value,
+);
 const membersQuery = useAssignableUsersQuery(
   () => (needsAssignableUsers.value ? tenantId.value : null),
   () => (needsAssignableUsers.value ? projectId.value : null),
@@ -456,14 +428,12 @@ const rowMutations = useTaskRowMutations({
   tenantId: () => tenantId.value,
   projectId: () => projectId.value,
 });
-// ---- List 表示: 詳細のオーバーレイ ----
+// ---- 詳細のオーバーレイ ----
 //
-// 選択は表示形式によらず selectedTaskId に一本化し、List 表示のときだけ
+// 選択は表示形式によらず selectedTaskId に一本化し、広い画面ではそのまま
 // オーバーレイとして読み替える。ここを別の ref に分けると、検索結果のクリックや
-// タスク作成のように selectedTaskId しか触らない経路が List 表示で無反応になる。
-const overlayTaskSeqKey = computed(() =>
-  isListView.value && canInline.value ? selectedTaskId.value : null,
-);
+// タスク作成のように selectedTaskId しか触らない経路が無反応になる。
+const overlayTaskSeqKey = computed(() => (canInline.value ? selectedTaskId.value : null));
 
 /**
  * 閉じても最後に開いたタスクを持ち続け、オーバーレイを外さずに open だけを false にする。
@@ -499,12 +469,6 @@ function openTaskRefFromOverlay(ref: TaskRefLink) {
   openInOverlay(ref.seqKey);
 }
 
-/** 分割ビューの説明の KEY-N。子タスクと同じく右ペインの選択を差し替える */
-function openTaskRefInPane(ref: TaskRefLink) {
-  if (ref.projectKey !== projectKey.value) return void navigate(ref.href);
-  selectedTaskId.value = ref.seqKey;
-}
-
 function openInOverlay(next: string) {
   overlayParentStack.value = pushOverlayParent(
     overlayParentStack.value,
@@ -523,11 +487,81 @@ function onOverlayOpenChange(open: boolean) {
   selectedTaskId.value = next;
 }
 
-watchAvailableTaskLabels(selectedLabelId, fetchedProjectLabels);
-const selectedLabelName = computed(
-  () => projectLabels.value.find((label) => label.id === selectedLabelId.value)?.name ?? null,
+const legacyLabelPending = useLegacyLabelMigration({
+  legacyLabelId: initialListState.legacyLabelId,
+  labels: fetchedProjectLabels,
+  isError: labelsQuery.isError,
+  query,
+});
+const facetsQuery = useQuery({
+  queryKey: computed(() => [
+    'get',
+    '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/facets',
+    { params: { path: { tenant_id: tenantId.value!, project_id: projectId.value! } } },
+  ]),
+  queryFn: async () => {
+    const { data, error } = await fetchClient.GET(
+      '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/facets',
+      { params: { path: { tenant_id: tenantId.value!, project_id: projectId.value! } } },
+    );
+    if (error) throw error;
+    return data;
+  },
+  enabled: computed(() => queryOpened.value && !!tenantId.value && !!projectId.value),
+  staleTime: 30_000,
+  retry: false,
+});
+// 補完の元データ。テンプレートにオブジェクトリテラルで書くと再描画のたびに作り直され、
+// 補完欄が選択中の候補を見失う。元が変わったときだけ作り直す。
+const suggestData = computed<SuggestData>(() => ({
+  statuses: workflowStatuses.value,
+  labels: projectLabels.value,
+  members: projectMembers.value,
+  facets: facetsQuery.data.value,
+}));
+const matches = computed(() => tasksQuery.data.value?.matches ?? {});
+const queryErrors = computed(() =>
+  isListView.value
+    ? (taskGroups.value.find((g) => g.queryErrors)?.queryErrors ?? null)
+    : taskQueryErrorsOf(tasksQuery.error.value),
 );
-
+// ---- 既定の -is:blocked で隠したブロック中のタスクの件数 ----
+// 並び順を外した条件で数えるので、並び替えでは取り直さない。キーは一覧と同じ接頭辞なので、
+// タスクの更新・ブロック関係の変更・SSE の無効化で一覧と一緒に取り直す
+const hiddenBlockedQuery = computed(() => hiddenBlockedCountQuery(query.value));
+const hiddenBlockedParams = computed(() => ({
+  params: {
+    path: { tenant_id: tenantId.value!, project_id: projectId.value! },
+    query: { limit: 1, q: hiddenBlockedQuery.value ?? '', timezone },
+  },
+}));
+const hiddenBlockedCount = useQuery({
+  queryKey: computed(() => ['get', LIST_TASKS_PATH, hiddenBlockedParams.value]),
+  queryFn: async ({ signal }) => {
+    const { data, error } = await fetchClient.GET(LIST_TASKS_PATH, {
+      ...hiddenBlockedParams.value,
+      signal,
+    });
+    if (error) throw error;
+    return data;
+  },
+  enabled: computed(() => !!tenantId.value && !!projectId.value && !!hiddenBlockedQuery.value),
+  retry: false,
+});
+const hiddenBlockedTotal = computed(() =>
+  hiddenBlockedQuery.value && !queryErrors.value ? (hiddenBlockedCount.data.value?.total ?? 0) : 0,
+);
+function showBlockedTasks() {
+  query.value = removeQualifierValue(query.value, 'is', 'blocked', true);
+}
+const filteredTotal = computed(() =>
+  isListView.value
+    ? taskGroups.value.length === workflowStatuses.value.length &&
+      !taskGroups.value.some((g) => g.isLoading || g.isError)
+      ? taskGroups.value.reduce((n, g) => n + g.total, 0)
+      : null
+    : fetchedTaskTotal.value,
+);
 /** status_id → { name, color, is_done_state } 解決用 Map */
 const statusMap = computed(() => {
   const statuses = statusesQuery.data.value ?? [];
@@ -559,6 +593,8 @@ const taskRows = computed<TaskRow[]>(() => {
       labels: t.labels,
       due_date: t.soft_deadline ?? undefined,
       completed_at: t.completed_at ?? undefined,
+      blockers: t.blockers,
+      blocking_count: t.blocking_count,
     };
   });
 });
@@ -622,24 +658,17 @@ const features = tableFeatures({
 });
 type TaskTableFeatures = typeof features;
 
-const PRIORITY_CONFIG: Record<ApiPriority, { label: string; color: string; icon: LucideIcon }> = {
-  CriticalFire: { label: '緊急', color: '#dc2626', icon: Signal },
-  Critical: { label: '重大', color: '#ef4444', icon: Signal },
-  High: { label: '高', color: '#f97316', icon: SignalHigh },
-  Medium: { label: '中', color: '#eab308', icon: SignalMedium },
-  Low: { label: '低', color: '#6b7280', icon: SignalLow },
-  Trivial: { label: '些細', color: '#9ca3af', icon: SignalLow },
-};
-
 function taskKey(task: TaskRow) {
   return `${task.project_key}-${task.seq_id}`;
 }
 
 type CreatedTask = components['schemas']['TaskDetailResponse'];
 
-function onTaskCreated(task: CreatedTask) {
+function onTaskCreated(task: CreatedTask, { keepOpen }: { keepOpen: boolean }) {
+  // 続けて作成するときは開いたままにする（一覧はダイアログが invalidate する）
+  if (keepOpen) return;
   isCreateDialogOpen.value = false;
-  // 分割ビューが出せる画面では作成タスクを右ペインで開く。狭い画面は詳細ページへ遷移。
+  // 広い画面では作成タスクをオーバーレイで開く。狭い画面は詳細ページへ遷移。
   if (canInline.value) {
     overlayParentStack.value = [];
     selectedTaskId.value = taskSeqKey(projectKey.value, task.seq_id);
@@ -680,26 +709,23 @@ const columns: ColumnDef<TaskTableFeatures, TaskRow>[] = [
     header: 'タイトル',
     cell: ({ row }) => {
       const task = row.original;
-      const pc = PRIORITY_CONFIG[task.priority];
-      const link = h(TaskTitleLink, {
+      // 幅の判定（isNarrow）はセルの描画の中で読み、形は部品に任せる
+      return h(TaskTableTitleCell, {
         tenantDisplayId: tenantDisplayId.value,
         projectKey: projectKey.value,
         seqId: task.seq_id,
         title: task.title,
-        lines: isNarrow.value ? 2 : 1,
+        priority: task.priority,
+        narrow: isNarrow.value,
+        segments: matches.value[task.id]?.title ?? undefined,
+        snippets: matches.value[task.id]?.snippets ?? [],
         onSelect: onSelectRow,
+        taskId: task.id,
+        blockers: task.blockers,
+        blockingCount: task.blocking_count,
+        showBlockMarks: showBlockMarks.value,
+        onEditBlocking: openBlockingSection,
       });
-      const icon = h(pc.icon, { class: 'size-4 shrink-0', style: { color: pc.color } });
-      if (!isNarrow.value)
-        return h('div', { class: 'flex items-center gap-2 min-w-0' }, [icon, link]);
-      // 狭い幅は ID の列を畳み、タイトルの下へ移す
-      return h('div', { class: 'min-w-0 py-1' }, [
-        link,
-        h('div', { class: 'mt-0.5 flex items-center gap-1.5' }, [
-          h('span', { class: 'font-mono text-xs text-muted-foreground' }, taskKey(task)),
-          icon,
-        ]),
-      ]);
     },
   },
   {
@@ -742,8 +768,9 @@ const columns: ColumnDef<TaskTableFeatures, TaskRow>[] = [
           h(Badge, {
             key: label.id,
             class: 'whitespace-nowrap',
-            label: label.name,
-            dotColor: label.color,
+            // 絵文字を持つラベルは色の点を出さず、絵文字を名前の前に置く
+            label: label.icon_emoji ? `${label.icon_emoji} ${label.name}` : label.name,
+            dotColor: label.icon_emoji ? undefined : label.color,
           }),
         ),
       );
@@ -802,8 +829,12 @@ const columns: ColumnDef<TaskTableFeatures, TaskRow>[] = [
 ];
 
 // ---- テーブル状態 ----
-const sorting = ref<SortingState>(initialListState.sorting);
-const taskGroupApiSort = computed(() => taskListApiSort(sorting.value));
+const sorting = computed<SortingState>({
+  get: () => sortOf(query.value),
+  set: (value) => {
+    query.value = setSort(query.value, value);
+  },
+});
 
 function onListSortingChange(next: TaskListSortingState) {
   sorting.value = next;
@@ -811,17 +842,25 @@ function onListSortingChange(next: TaskListSortingState) {
 const columnFilters = ref<ColumnFiltersState>([]);
 const columnVisibility = ref<ColumnVisibilityState>({});
 const rowSelection = ref({});
+watch(
+  query,
+  () => {
+    if (legacyLabelPending.value) return;
+    pagination.value = { ...pagination.value, pageIndex: 0 };
+    rowSelection.value = {};
+  },
+  { flush: 'sync' },
+);
 
 // ---- URL 同期 ----
 // 選択・ページ・検索語・ラベル・並び替えを URL へ書き戻し、件数が分かったら
 // 範囲外のページを丸める（配線ごと task-list-url-state に寄せてテストしている）。
 useTaskListUrlSync({
+  legacyLabelPending,
   selectedTaskId,
   view,
   pagination,
-  submittedSearchQuery,
-  selectedLabelId,
-  sorting,
+  query,
   taskTotal: fetchedTaskTotal,
   isPagerActive: usesTaskList,
 });
@@ -834,6 +873,7 @@ const table = useTable({
   columns,
   getRowId: (row: TaskRow) => row.id,
   manualPagination: true,
+  manualSorting: true,
   get rowCount() {
     return taskTotal.value;
   },
@@ -919,25 +959,6 @@ const isSomePageRowsSelected = computed(
   () => table.getIsSomePageRowsSelected() && !table.getIsAllPageRowsSelected(),
 );
 
-const SEARCH_COLUMNS: DataListColumn[] = [
-  { id: 'key', label: 'ID', width: '6rem' },
-  { id: 'title', label: 'タイトル' },
-  { id: 'highlight', label: '一致箇所' },
-];
-/** 狭い幅の検索結果は列を 1 つにして、一致箇所と ID をタイトルの下へ積む */
-const NARROW_SEARCH_COLUMNS: DataListColumn[] = [{ id: 'title', label: 'タイトル' }];
-
-/** ラベルでの絞り込み。「すべて」は value を空にして選択なしに戻す */
-const labelFilterItems = computed<DropdownItem[]>(() => [
-  { value: '', label: 'すべて', kind: 'radio', checked: !selectedLabelId.value },
-  ...projectLabels.value.map((label) => ({
-    value: label.id,
-    label: label.name,
-    kind: 'radio' as const,
-    checked: label.id === selectedLabelId.value,
-  })),
-]);
-
 /** 外せる列の表示切り替え。checkbox なので選んでもメニューは閉じない */
 const columnItems = computed<DropdownItem[]>(() =>
   table
@@ -953,7 +974,7 @@ const columnItems = computed<DropdownItem[]>(() =>
 </script>
 
 <template>
-  <div ref="pageRoot" class="flex min-h-0 flex-1 flex-col gap-3">
+  <div class="flex min-h-0 flex-1 flex-col gap-3">
     <!-- ローディング / エラー表示 -->
     <div v-if="isInitialLoading" class="flex justify-center py-8">
       <Loader2 class="h-6 w-6 animate-spin text-muted-foreground" />
@@ -979,85 +1000,52 @@ const columnItems = computed<DropdownItem[]>(() =>
       プロジェクトが見つかりません
     </div>
 
-    <!-- 一覧（左）＋ 詳細ペイン（右）の分割ビュー。詳細が閉じているときは一覧だけ -->
+    <!-- 一覧。詳細はオーバーレイで開く -->
     <template v-else-if="canCreate">
-      <DefineTaskList>
-        <div ref="taskListEl" class="@container flex h-full min-h-0 flex-col gap-3">
-          <!-- サーバー側検索ツールバー。狭い幅は検索と操作の 2 段に分ける -->
-          <div class="flex flex-wrap items-center gap-2 @3xl:flex-nowrap">
-            <form
-              class="flex w-full items-center gap-2 @3xl:max-w-md"
-              role="search"
-              @submit.prevent="submitSearch"
-            >
-              <!-- 消去は suffix のボタンだけにする（ブラウザの検索欄の × は隠す） -->
-              <Input
-                type="search"
-                class="min-w-0 flex-1 [&_input::-webkit-search-cancel-button]:hidden"
-                placeholder="タスクを検索..."
-                aria-label="タスクを検索"
-                :value="searchInput"
-                :on-value-change="scheduleSearch"
-              >
-                <template #prefix><Search class="size-4" /></template>
-                <template #suffix>
-                  <Button
-                    v-if="searchInput"
-                    type="button"
-                    variant="ghost"
-                    ariaLabel="検索をクリア"
-                    @click="clearSearch"
-                  >
-                    <template #icon><X class="size-4" /></template>
-                  </Button>
-                </template>
-              </Input>
-              <!-- 入力すると検索が走り、狭い幅ではキーボードの確定でも送れるので畳む -->
-              <Button
-                type="submit"
-                variant="tertiary"
-                class="@max-3xl:hidden"
-                :disabled="!searchInput.trim()"
-                :label="taskSearchQuery.isFetching.value && isSearchActive ? '検索中…' : '検索'"
-              >
-                <template #icon>
-                  <Spinner v-if="taskSearchQuery.isFetching.value && isSearchActive" hide-label />
-                  <Search v-else class="size-4" />
-                </template>
-              </Button>
-            </form>
-            <Button class="@3xl:ml-auto" label="新規タスク" @click="isCreateDialogOpen = true" />
-            <!-- ラベル取得失敗はタスク一覧をブロックせず、ツールバー内で再試行を出す -->
-            <div
-              v-if="!isSearchActive && labelsQuery.isError.value && !projectLabels.length"
-              class="flex items-center gap-1.5 text-xs text-destructive"
-            >
-              <span>ラベルの取得に失敗しました</span>
-              <Button variant="tertiary" label="再試行" @click="labelsQuery.refetch()" />
-            </div>
-            <Dropdown
-              v-if="!isSearchActive && projectLabels.length"
-              variant="tertiary"
-              :class="selectedLabelId ? '[&>button]:text-link' : ''"
-              :label="selectedLabelName ?? 'ラベル'"
-              :items="labelFilterItems"
-              :on-select="(value: string) => (selectedLabelId = value || null)"
+      <div class="flex min-h-0 flex-1 flex-col">
+        <div class="@container flex h-full min-h-0 flex-col gap-3">
+          <div class="flex items-center gap-2">
+            <TaskQueryField
+              v-model="query"
+              :suggest-data="suggestData"
+              @focus="queryOpened = true"
             />
+            <Button label="新規タスク" @click="isCreateDialogOpen = true" />
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <TaskFilterBar
+              v-model="query"
+              :statuses="workflowStatuses"
+              :labels="projectLabels"
+              :members="projectMembers"
+              :members-state="projectMembersState"
+              @open:assignee="queryOpened = true"
+            />
+            <span v-if="labelsQuery.isError.value" class="text-xs text-destructive"
+              >ラベルの取得に失敗しました
+              <Button variant="tertiary" label="再試行" @click="labelsQuery.refetch()"
+            /></span>
             <TaskListSortMenu
-              v-if="!isSearchActive && isListView"
-              class="@3xl:hidden"
+              class="ml-auto"
               :sorting="sorting"
               @update:sorting="onListSortingChange"
             />
-            <!-- 列を並べない狭い幅の List では意味がない -->
             <Dropdown
-              v-if="!isSearchActive"
               :class="isListView && '@max-3xl:hidden'"
               variant="tertiary"
               label="列"
               :items="columnItems"
               :on-select="(id: string) => table.getColumn(id)?.toggleVisibility()"
             />
+          </div>
+
+          <div
+            v-if="hiddenBlockedTotal > 0"
+            class="flex items-center gap-2 text-xs text-muted-foreground"
+            data-hidden-blocked
+          >
+            <span>ブロック中の {{ hiddenBlockedTotal }} 件を隠しています</span
+            ><Button variant="ghost" label="表示する" @click="showBlockedTasks" />
           </div>
 
           <!-- 表示形式の切り替え。既定は List -->
@@ -1082,8 +1070,17 @@ const columnItems = computed<DropdownItem[]>(() =>
             </button>
           </div>
 
+          <div v-if="filtering" class="flex items-center gap-2 text-xs text-muted-foreground">
+            <span v-if="filteredTotal !== null">{{ filteredTotal }} 件</span
+            ><Button
+              v-if="!queryErrors"
+              variant="ghost"
+              label="条件をすべて消す"
+              @click="query = ''"
+            />
+          </div>
           <CreateTaskDialog
-            v-if="tenantId && projectId"
+            v-if="tenantId && projectId && createDialogMounted"
             v-model:open="isCreateDialogOpen"
             :tenant-id="tenantId"
             :project-id="projectId"
@@ -1092,11 +1089,15 @@ const columnItems = computed<DropdownItem[]>(() =>
             :labels="labelsQuery.data.value"
             :labels-loading="labelsQuery.isLoading.value"
             :labels-error="labelsQuery.isError.value && !projectLabels.length"
+            :task-types="taskTypesQuery.data.value"
+            :task-types-loading="taskTypesQuery.isLoading.value"
+            :task-types-error="taskTypesQuery.isError.value && !taskTypesQuery.data.value"
             :members="membersQuery.data.value"
             :members-loading="membersQuery.isLoading.value"
             :members-error="membersQuery.isError.value && !projectMembers.length"
             @created="onTaskCreated"
             @retry-labels="labelsQuery.refetch()"
+            @retry-task-types="taskTypesQuery.refetch()"
             @retry-members="membersQuery.refetch()"
           />
 
@@ -1112,90 +1113,29 @@ const columnItems = computed<DropdownItem[]>(() =>
             :status="status"
             :tenant-id="tenantId"
             :project-id="projectId"
-            :label-id="selectedLabelId"
-            :sort="taskGroupApiSort"
+            :q="query"
+            :timezone="timezone"
+            :root-only="!filtering"
+            :oldest-first="sorting.length === 0"
             :page-size="GROUP_PAGE_SIZE"
-            :enabled="!isSearchActive"
+            :enabled="true"
             @update:group="setTaskGroup"
           />
 
           <!-- スクロールするテーブル領域（ツールバーとページネーションは固定） -->
           <div ref="taskListScroller" class="min-h-0 flex-1 overflow-y-auto">
-            <!-- 検索結果。API は検索ヒットの最小情報のみ返すため、虚偽の状態値は補完しない。 -->
-            <div
-              v-if="
-                isSearchActive && taskSearchQuery.isLoading.value && !taskSearchQuery.data.value
-              "
-              class="flex justify-center py-8"
-            >
-              <Loader2 class="h-6 w-6 animate-spin text-muted-foreground" />
+            <div v-if="queryErrors" role="alert" class="p-4 text-sm">
+              <p v-for="(error, index) in queryErrors" :key="index">
+                {{ describeTaskQueryError(error) }}
+              </p>
+              <Button variant="ghost" label="条件をすべて消す" @click="query = ''" />
             </div>
-            <div
-              v-else-if="isSearchActive && taskSearchQuery.isError.value"
-              class="flex flex-col items-center gap-2 py-8 text-sm text-destructive"
+            <p
+              v-else-if="filtering && filteredTotal === 0"
+              class="py-8 text-center text-sm text-muted-foreground"
             >
-              <span>検索に失敗しました</span>
-              <Button variant="tertiary" label="再試行" @click="taskSearchQuery.refetch()" />
-            </div>
-            <template v-else-if="isSearchActive">
-              <DataList
-                id="task-search-results"
-                label="検索結果"
-                tabindex="-1"
-                :class="isNarrow && '[--koyori-data-list-min-width:0]'"
-                :heading-level="2"
-                :columns="isNarrow ? NARROW_SEARCH_COLUMNS : SEARCH_COLUMNS"
-                :count="taskSearchQuery.data.value?.total ?? 0"
-                :status="taskSearchQuery.data.value?.tasks.length ? 'ready' : 'empty'"
-                message="検索結果がありません"
-              >
-                <DataListRow
-                  v-for="task in taskSearchQuery.data.value?.tasks ?? []"
-                  :key="task.id"
-                  :class="isRowActive(task.seq_id) && 'bg-muted'"
-                >
-                  <!-- highlight は backend の ilike/tsvector/no-match 全経路で動的文字列を
-                     html_escape 済み。唯一 backend が付与する <em> のみ HTML として描画する。 -->
-                  <td v-if="isNarrow" class="py-1">
-                    <TaskTitleLink
-                      :tenant-display-id="tenantDisplayId"
-                      :project-key="projectKey"
-                      :seq-id="task.seq_id"
-                      :title="task.title"
-                      lines="all"
-                      @select="onSelectRow"
-                    />
-                    <p
-                      class="mt-1 text-xs break-words text-muted-foreground"
-                      v-html="task.highlight"
-                    />
-                    <p class="mt-0.5 font-mono text-xs text-muted-foreground">
-                      {{ projectKey }}-{{ task.seq_id }}
-                    </p>
-                  </td>
-                  <template v-else>
-                    <td class="font-mono text-xs text-muted-foreground">
-                      {{ projectKey }}-{{ task.seq_id }}
-                    </td>
-                    <td>
-                      <TaskTitleLink
-                        :tenant-display-id="tenantDisplayId"
-                        :project-key="projectKey"
-                        :seq-id="task.seq_id"
-                        :title="task.title"
-                        @select="onSelectRow"
-                      />
-                    </td>
-                    <td class="truncate text-xs text-muted-foreground" v-html="task.highlight" />
-                  </template>
-                </DataListRow>
-              </DataList>
-              <div class="text-xs text-muted-foreground">
-                上位 {{ taskSearchQuery.data.value?.tasks.length ?? 0 }} 件 / 全
-                {{ taskSearchQuery.data.value?.total ?? 0 }} 件
-              </div>
-            </template>
-
+              条件に合うタスクはありません
+            </p>
             <!-- List 表示: ステータスごとに並べる（既定） -->
             <TaskGroupedList
               v-else-if="isListView"
@@ -1203,7 +1143,9 @@ const columnItems = computed<DropdownItem[]>(() =>
               :groups="taskGroups"
               :tenant-id="tenantId"
               :project-id="projectId"
-              :label-id="selectedLabelId"
+              :subtask-filters="{ q: query || undefined, timezone }"
+              :flat="filtering"
+              :hide-empty-groups="filtering"
               :statuses="workflowStatuses"
               :project-labels="projectLabels"
               :members="projectMembers"
@@ -1213,7 +1155,10 @@ const columnItems = computed<DropdownItem[]>(() =>
               :comment-pending-task-ids="rowMutations.commentPendingTaskIds.value"
               :create-errors="rowMutations.createErrors.value"
               :sorting="sorting"
+              :expand-subtasks="expandSubtasks"
+              :show-block-marks="showBlockMarks"
               @open="openOverlay"
+              @edit-blocking="(task) => openBlockingSection(task.seq_id)"
               @more="loadMoreInGroup"
               @update:status="(task, statusId) => rowMutations.setStatus(task, statusId)"
               @update:priority="(task, priority) => rowMutations.setPriority(task, priority)"
@@ -1246,7 +1191,13 @@ const columnItems = computed<DropdownItem[]>(() =>
               :columns="taskListColumns"
               :count="fetchedTaskTotal ?? undefined"
               :status="taskListStatus"
-              :message="taskListStatus === 'empty' ? 'タスクが見つかりません' : undefined"
+              :message="
+                taskListStatus === 'empty'
+                  ? filtering
+                    ? '条件に合うタスクはありません'
+                    : 'タスクが見つかりません'
+                  : undefined
+              "
               :on-retry="() => void tasksQuery.refetch()"
               :sort="taskListSort"
               :on-sort-change="onTaskListSortChange"
@@ -1268,11 +1219,22 @@ const columnItems = computed<DropdownItem[]>(() =>
               </DataListRow>
             </DataList>
           </div>
+          <TaskBlockHoverCard
+            :container="taskListScroller"
+            :tenant-id="tenantId"
+            :project-id="projectId"
+            :project-key="projectKey"
+            :tenant-display-id="tenantDisplayId"
+            :statuses="workflowStatuses"
+            :disabled="!showBlockMarks"
+            @edit-blocking="openBlockingSection"
+            @open-task="onSelectRow"
+          />
 
           <!-- ページネーション（API total 連動のサーバーサイド）。
                List 表示はステータスごとに「もっと見る」で伸ばすのでページャは出さない -->
           <div
-            v-if="!isSearchActive && !isListView"
+            v-if="!isListView"
             class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground"
           >
             <div class="flex items-center gap-2">
@@ -1297,40 +1259,10 @@ const columnItems = computed<DropdownItem[]>(() =>
             />
           </div>
         </div>
-      </DefineTaskList>
-
-      <!-- text-base: SplitPane のルートが付ける koyori の文字サイズを、一覧・詳細では使わない -->
-      <SplitPane
-        v-if="showDetail"
-        label="タスク一覧と詳細"
-        primary-id="task-list-pane"
-        :size="listPaneSize"
-        :min-size="320"
-        :min-secondary-size="280"
-        :on-size-change="onListPaneSizeChange"
-        class="min-h-0 flex-1 text-base"
-      >
-        <template #primary>
-          <ReuseTaskList />
-        </template>
-        <template #secondary>
-          <TaskDetailPane
-            :key="selectedTaskId ?? ''"
-            :tenant-display-id="tenantDisplayId"
-            :project-key="projectKey"
-            :task-id="selectedTaskId ?? ''"
-            @close="closeDetail"
-            @open-task="openOverlay"
-            @open-task-ref="openTaskRefInPane"
-          />
-        </template>
-      </SplitPane>
-      <div v-else class="flex min-h-0 flex-1 flex-col">
-        <ReuseTaskList />
       </div>
     </template>
 
-    <!-- List 表示の詳細は分割ではなくオーバーレイ -->
+    <!-- 詳細は表示形式によらずオーバーレイ -->
     <TaskDetailOverlay
       v-if="overlayRenderedTaskSeqKey"
       :key="overlayRenderedTaskSeqKey"
@@ -1338,6 +1270,7 @@ const columnItems = computed<DropdownItem[]>(() =>
       :tenant-display-id="tenantDisplayId"
       :project-key="projectKey"
       :task-id="overlayRenderedTaskSeqKey"
+      :focus-blocking-nonce="focusBlockingNonce"
       @open-task="openTaskFromOverlay"
       @open-task-ref="openTaskRefFromOverlay"
       @update:open="onOverlayOpenChange"

@@ -6,34 +6,40 @@ import { TENANT_EMOJI_CHOICES } from '@/components/tenants/tenant-icon';
 const props = defineProps<{
   /** 画像 URL。空なら絵文字を出す */
   imageUrl: string;
-  emoji: string;
+  /** 未設定は null */
+  emoji: string | null;
   disabled?: boolean;
+  onImageSelect: (file: File) => void;
+  onImageRemove: () => void;
 }>();
 
 const emit = defineEmits<{
-  'update:emoji': [value: string];
-  'update:imageUrl': [value: string];
+  'update:emoji': [value: string | null];
 }>();
 
-/*
- * 画像のアップロードは専用 API の実装後に使える。それまでは画像の操作
- * （onImageSelect / onImageRemove / accept）を渡さず、IconPicker は画像のボタンを出さない。
- * 絵文字を選ぶと画像は外れる。
- */
 function selectEmoji(emoji: string) {
+  props.onImageRemove();
   emit('update:emoji', emoji);
-  emit('update:imageUrl', '');
+}
+
+function clear() {
+  props.onImageRemove();
+  emit('update:emoji', null);
 }
 </script>
 
 <template>
   <IconPicker
-    class="w-[272px]"
     label="テナントアイコンを変更"
     :image-url="props.imageUrl || undefined"
-    :emoji="props.emoji"
+    :emoji="props.emoji ?? undefined"
     :emojis="TENANT_EMOJI_CHOICES"
     :disabled="props.disabled"
     :on-emoji-change="selectEmoji"
+    :on-clear="clear"
+    accept="image/png,image/jpeg"
+    image-hint="PNG・JPEG、2 MiB まで"
+    :on-image-select="props.onImageSelect"
+    :on-image-remove="props.onImageRemove"
   />
 </template>

@@ -4,26 +4,32 @@ use chrono::{DateTime, NaiveDate, NaiveTime, TimeZone, Utc};
 use entity::tasks::TaskPriority;
 use payload::forge::{LinkTaskPullRequestRequest, TaskForgePullRequest, TaskForgeResponse};
 use payload::projects::ProjectResponse;
-use payload::task_comments::{CreateCommentRequest, TaskCommentResponse};
+use payload::statuses::ProjectStatusResponse;
+use payload::task_comments::{CommentListResponse, CreateCommentRequest, TaskCommentResponse};
 use payload::task_extensions::SearchTasksResponse;
 use payload::tasks::{
-    AssigneeInput, BulkCreateTasksRequest, BulkCreateTasksResponse, CreateTaskRequest,
-    TaskDetailResponse, TaskListResponse, UpdateTaskRequest,
+    AddRelationRequest, AssigneeInput, BulkCreateTasksRequest, BulkCreateTasksResponse,
+    CreateTaskRequest, RelationEntry, TaskDetailResponse, TaskListResponse, TaskRelationResponse,
+    TaskRelationsResponse, TaskResponse, UpdateTaskRequest,
 };
 use sea_orm::ActiveEnum;
+use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::Context;
-use crate::api::ApiClient;
-use crate::cli::{TaskClearArgs, TaskFieldArgs, TaskPrCommand, TasksCommand};
+use crate::api::{ApiClient, WebLocation};
+use crate::cli::{TaskClearArgs, TaskFieldArgs, TaskPrCommand, TaskRelationsCommand, TasksCommand};
+use crate::commands::projects::single_line;
 use crate::error::{CliError, Result};
 use crate::output::{OutputOptions, print};
+use crate::resolve::lookup_user_ids;
 use crate::resolve::{
     TaskRef, default_status_id, find_done_status_id, list_labels, list_milestones, list_sprints,
-    list_statuses, parse_task_ref, pick_default_status, pick_label_id, pick_milestone_id,
-    pick_sprint_id, pick_status_by_name, resolve_label_id, resolve_milestone_id, resolve_project,
-    resolve_sprint_id, resolve_status_id, resolve_user_id,
+    list_statuses, list_task_types, parse_task_ref, pick_default_status, pick_label_id,
+    pick_milestone_id, pick_sprint_id, pick_status_by_name, pick_task_type_id, resolve_label_id,
+    resolve_milestone_id, resolve_project, resolve_sprint_id, resolve_status_id,
+    resolve_task_type_id, resolve_user_id,
 };
 
 /// タスクの担当者に付く役割。API は自由文字列だが、画面と統合テストはこの綴りを使う。
@@ -35,14 +41,56 @@ const MAX_LIST_LIMIT: u64 = 200;
 const MAX_SEARCH_LIMIT: u64 = 100;
 use crate::text_input::{read_stdin, resolve_body};
 
-pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions) -> Result<i32> {
+/// `--json <項目>` で選べる、一覧の項目の名前。CLI が足す 3 つ（`key`・`url`・`status`）に、
+/// `TaskResponse` の直列化の順を続ける。型が増減したら下のテストが落ちる。
+const TASK_LIST_FIELDS: [&str; 30] = [
+    "key",
+    "url",
+    "status",
+    "id",
+    "project_id",
+    "seq_id",
+    "title",
+    "description",
+    "status_id",
+    "priority",
+    "progress_pct",
+    "parent_task_id",
+    "milestone_id",
+    "sprint_id",
+    "soft_deadline",
+    "hard_deadline",
+    "planned_start_on",
+    "require_all_assignees_done",
+    "estimated_minutes",
+    "is_archived",
+    "created_by",
+    "assignees",
+    "labels",
+    "task_type",
+    "blockers",
+    "blocking_count",
+    "created_at",
+    "updated_at",
+    "completed_at",
+    "deleted_at",
+];
+
+pub async fn run(
+    context: &Context,
+    command: TasksCommand,
+    output: OutputOptions,
+    json_fields: Option<Vec<String>>,
+) -> Result<i32> {
     match command {
         TasksCommand::List {
             project,
             priority,
             status,
             label,
+            task_type,
             assignee,
+            unassigned,
             milestone,
             sprint,
             parent,
@@ -59,9 +107,23 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
             let sort = sort.as_deref().map(parse_sort).transpose()?;
             let limit = check_limit(limit, MAX_LIST_LIMIT)?;
             let offset = offset_for(page, limit)?;
+            if let Some(fields) = &json_fields {
+                check_list_fields(fields)?;
+            }
+
+            let project = context.project(project)?;
 
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
+            // 状態の一覧は 1 回だけ取る。`--status` の名前の解決と、表と `status` 項目の表示に使う
+            let wants_status = json_fields
+                .as_ref()
+                .is_some_and(|fields| fields.iter().any(|field| field == "status"));
+            let statuses = if status.is_some() || !output.json || wants_status {
+                Some(list_statuses(api, project.id).await?)
+            } else {
+                None
+            };
 
             let mut query: Vec<(&str, String)> = vec![
                 ("limit", limit.to_string()),
@@ -74,17 +136,24 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
             if let Some(sort) = sort {
                 query.push(("sort", sort.to_string()));
             }
-            if let Some(name) = &status {
-                let id = resolve_status_id(api, project.id, name).await?;
+            if let (Some(name), Some(statuses)) = (&status, &statuses) {
+                let id = pick_status_by_name(statuses, name)?;
                 query.push(("status_id", id.to_string()));
             }
             if let Some(name) = &label {
                 let id = resolve_label_id(api, project.id, name).await?;
                 query.push(("label_id", id.to_string()));
             }
+            if let Some(name) = &task_type {
+                let id = resolve_task_type_id(api, project.id, name).await?;
+                query.push(("task_type_id", id.to_string()));
+            }
             if let Some(name) = &assignee {
                 let id = resolve_user_id(api, project.id, name).await?;
                 query.push(("assignee_id", id.to_string()));
+            }
+            if unassigned {
+                query.push(("unassigned", "true".to_string()));
             }
             if let Some(name) = &milestone {
                 let id = resolve_milestone_id(api, project.id, name).await?;
@@ -97,7 +166,7 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
             if let Some(reference) = &parent {
                 // 親は `KEY-N` でも指せるようにする。API は UUID を要求するので、
                 // 詳細を 1 度引いて ID に直す
-                let id = resolve_parent_task_id(api, &project, reference).await?;
+                let id = resolve_task_id(api, &project, reference).await?;
                 query.push(("parent_task_id", id.to_string()));
             }
             if let Some(date) = planned_start_from {
@@ -111,10 +180,22 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
                 .get(&borrow(&tasks_path(api, project.id)), &query)
                 .await?;
             let tasks = tasks_for_display(tasks);
-            if output.json {
-                print(&tasks, output);
-            } else {
-                print_listing(&tasks, output, page);
+            let statuses = statuses.unwrap_or_default();
+            match (&json_fields, output.json) {
+                (_, false) => print_listing(&project, &tasks, &statuses, page),
+                // 項目なしの `--json` は今の出力に `key` を足すだけ（スキルが読む項目は変えない）
+                (None, true) => print(&listing_with_keys(&project, &tasks), output),
+                (Some(fields), true) => {
+                    let web = if fields.iter().any(|field| field == "url") {
+                        web_location_for_output(api).await
+                    } else {
+                        None
+                    };
+                    print(
+                        &picked_listing(&project, &tasks, fields, &statuses, web.as_ref()),
+                        output,
+                    );
+                }
             }
         }
         TasksCommand::Search {
@@ -130,6 +211,8 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
             }
             let limit = check_limit(limit, MAX_SEARCH_LIMIT)?;
             let offset = offset_for(page, limit)?;
+
+            let project = context.project(project)?;
 
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
@@ -164,6 +247,11 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
             // 本文の読み取りは API を叩く前に済ませる（ファイルが無いときに
             // タスクを作ってから落ちるのを避ける）
             let description = resolve_body(description, description_file, "description")?;
+            check_description_not_empty(
+                description.as_deref(),
+                "Omit --description / --description-file to create a task without one.",
+            )?;
+            let project = context.project(project)?;
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
             let status_id = match status {
@@ -186,20 +274,30 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
                 progress_pct: resolved.progress_pct,
                 parent_task_id: resolved.parent_task_id,
                 milestone_id: resolved.milestone_id,
+                task_type_id: resolved.task_type_id,
                 sprint_id: resolved.sprint_id,
                 soft_deadline: resolved.soft_deadline,
                 hard_deadline: resolved.hard_deadline,
                 planned_start_on: resolved.planned_start_on,
                 estimated_minutes: resolved.estimated_minutes,
+                require_all_assignees_done: false,
                 assignees: resolved.assignees.take().unwrap_or_default(),
                 label_ids: resolved.set_label_ids.take().unwrap_or_default(),
                 custom_field_values: vec![],
             };
             check_deadline_order(body.soft_deadline, body.hard_deadline)?;
+            // 画面の URL の取得は作る前に済ませる（作ったあとに叩くと、失敗したときに
+            // 呼び出し側が再実行して二重に起票する）。失敗しても作成は止めず、URL だけ付けない
+            let web = web_location_for_output(api).await;
             let created: TaskDetailResponse = api
                 .post(&borrow(&tasks_path(api, project.id)), &body)
                 .await?;
-            print(&task_for_display(created), output);
+            let created = CreatedTask::new(&project, web.as_ref(), task_for_display(created));
+            if output.json {
+                print(&created, output);
+            } else {
+                println!("{}", created.line());
+            }
         }
         TasksCommand::BulkCreate {
             project,
@@ -213,16 +311,26 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
                 .enumerate()
                 .map(|(i, item)| prepare_bulk_item(i, item, status.as_deref()))
                 .collect::<Result<Vec<_>>>()?;
+            let project = context.project(project)?;
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
             let body = resolve_bulk_request(api, &project, prepared).await?;
+            // 作る前に済ませ、失敗しても作成は止めない（`tasks create` と同じ理由）
+            let web = web_location_for_output(api).await;
             let created: BulkCreateTasksResponse = api
                 .post(&borrow(&bulk_create_path(api, project.id)), &body)
                 .await?;
+            let created = CreatedTasks {
+                tasks: created
+                    .tasks
+                    .into_iter()
+                    .map(|detail| CreatedTask::new(&project, web.as_ref(), detail))
+                    .collect(),
+            };
             if output.json {
                 print(&created, output);
             } else {
-                for line in bulk_created_lines(&project, &created) {
+                for line in bulk_created_lines(&created) {
                     println!("{line}");
                 }
             }
@@ -232,7 +340,7 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
             project,
             raw,
         } => {
-            let target = check_task_target(&task_ref, project.as_deref())?;
+            let target = check_task_target(context, &task_ref, project)?;
             let api = &context.connect().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let task: TaskDetailResponse = api
@@ -255,7 +363,11 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
         } => {
             let priority = priority.as_deref().map(parse_priority).transpose()?;
             let description = resolve_body(description, description_file, "description")?;
-            let target = check_task_target(&task_ref, project.as_deref())?;
+            check_description_not_empty(
+                description.as_deref(),
+                "To remove the description, use --clear-description.",
+            )?;
+            let target = check_task_target(context, &task_ref, project)?;
             let api = &context.connect().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let status_id = match status {
@@ -285,7 +397,7 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
             print(&task_for_display(updated), output);
         }
         TasksCommand::Complete { task_ref, project } => {
-            let target = check_task_target(&task_ref, project.as_deref())?;
+            let target = check_task_target(context, &task_ref, project)?;
             let api = &context.connect().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let status_id = find_done_status_id(api, project.id).await?;
@@ -313,7 +425,7 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
                 // 引数・投入の検証エラーは 2（README の終了コード表）
                 return Err(CliError::validation("Comment body is required"));
             }
-            let target = check_task_target(&task_ref, project.as_deref())?;
+            let target = check_task_target(context, &task_ref, project)?;
             let api = &context.connect().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let mut segments = task_path(api, project.id, &task_id);
@@ -329,8 +441,21 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
                 .await?;
             print(&comment_for_display(comment), output);
         }
+        TasksCommand::Comments { task_ref, project } => {
+            let target = check_task_target(context, &task_ref, project)?;
+            let api = &context.connect().await?;
+            let (project, task_id) = resolve_task_target(api, target).await?;
+            let list = comments_for_display(fetch_comments(api, project.id, &task_id).await?);
+            if output.json {
+                print(&list, output);
+            } else {
+                for line in comment_lines(&list) {
+                    println!("{line}");
+                }
+            }
+        }
         TasksCommand::Delete { task_ref, project } => {
-            let target = check_task_target(&task_ref, project.as_deref())?;
+            let target = check_task_target(context, &task_ref, project)?;
             let api = &context.connect().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             api.delete(&borrow(&task_path(api, project.id, &task_id)))
@@ -342,6 +467,7 @@ pub async fn run(context: &Context, command: TasksCommand, output: OutputOptions
             }
         }
         TasksCommand::Pr { command } => run_pull_requests(context, command, output).await?,
+        TasksCommand::Relations { command } => run_relations(context, command, output).await?,
     }
     Ok(0)
 }
@@ -354,7 +480,7 @@ async fn run_pull_requests(
 ) -> Result<()> {
     match command {
         TaskPrCommand::List { task_ref, project } => {
-            let target = check_task_target(&task_ref, project.as_deref())?;
+            let target = check_task_target(context, &task_ref, project)?;
             let api = &context.connect().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let forge = task_forge(api, project.id, &task_id).await?;
@@ -370,7 +496,7 @@ async fn run_pull_requests(
             closes,
             project,
         } => {
-            let target = check_task_target(&task_ref, project.as_deref())?;
+            let target = check_task_target(context, &task_ref, project)?;
             let api = &context.connect().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let mut segments = task_forge_path(api, project.id, &task_id);
@@ -392,7 +518,7 @@ async fn run_pull_requests(
             number,
             project,
         } => {
-            let target = check_task_target(&task_ref, project.as_deref())?;
+            let target = check_task_target(context, &task_ref, project)?;
             let api = &context.connect().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             // API は PR の ID で外すので、一覧から番号で引く
@@ -409,6 +535,106 @@ async fn run_pull_requests(
         }
     }
     Ok(())
+}
+
+/// タスクの依存関係（docs/dev/features/tasks/1.core.md の「依存関係」）。
+async fn run_relations(
+    context: &Context,
+    command: TaskRelationsCommand,
+    output: OutputOptions,
+) -> Result<()> {
+    match command {
+        TaskRelationsCommand::List { task_ref, project } => {
+            let target = check_task_target(context, &task_ref, project)?;
+            let api = &context.connect().await?;
+            let (project, task_id) = resolve_task_target(api, target).await?;
+            let relations: TaskRelationsResponse = api
+                .get(&borrow(&relations_path(api, project.id, &task_id)), &[])
+                .await?;
+            let relations = relations_for_display(relations);
+            if output.json {
+                print(&relations, output);
+            } else {
+                for line in relation_lines(&project, &relations) {
+                    println!("{line}");
+                }
+            }
+        }
+        TaskRelationsCommand::Add {
+            task_ref,
+            target: other_ref,
+            relation_type,
+            project,
+        } => {
+            let target = check_task_target(context, &task_ref, project)?;
+            // 形の誤りは接続の前に返す
+            parse_task_ref(&other_ref)?;
+            let api = &context.connect().await?;
+            let (project, task_id) = resolve_task_target(api, target).await?;
+            let target_task_id = resolve_task_id(api, &project, &other_ref).await?;
+            let body = AddRelationRequest {
+                relation_type,
+                target_task_id,
+            };
+            let relation: TaskRelationResponse = api
+                .post(&borrow(&relations_path(api, project.id, &task_id)), &body)
+                .await?;
+            if output.json {
+                print(&relation, output);
+            } else {
+                println!(
+                    "Added {}: {task_id} {} {other_ref}",
+                    relation.id, body.relation_type
+                );
+            }
+        }
+        TaskRelationsCommand::Remove {
+            task_ref,
+            relation_id,
+            project,
+        } => {
+            let target = check_task_target(context, &task_ref, project)?;
+            let api = &context.connect().await?;
+            let (project, task_id) = resolve_task_target(api, target).await?;
+            let mut segments = relations_path(api, project.id, &task_id);
+            segments.push(relation_id.to_string());
+            api.delete(&borrow(&segments)).await?;
+            if output.json {
+                print(&json!({ "removed": relation_id }), output);
+            } else {
+                println!("Removed {relation_id}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn relations_path(api: &ApiClient, project_id: Uuid, task_id: &str) -> Vec<String> {
+    let mut segments = task_path(api, project_id, task_id);
+    segments.push("relations".into());
+    segments
+}
+
+/// `{関係}\t{key}\t{関係の ID|-}\t{title}`。親子は関係の ID を持たない（`remove` で外せない）。
+fn relation_lines(project: &ProjectResponse, relations: &TaskRelationsResponse) -> Vec<String> {
+    let row = |kind: &str, task: &TaskResponse, id: Option<Uuid>| {
+        format!(
+            "{kind}\t{}\t{}\t{}",
+            task_key(project, task.seq_id),
+            id.map_or_else(|| "-".to_string(), |id| id.to_string()),
+            single_line(&task.title)
+        )
+    };
+    let entry = |kind, entry: &RelationEntry| row(kind, &entry.task, Some(entry.relation_id));
+    let mut lines = Vec::new();
+    lines.extend(relations.parent.iter().map(|t| row("parent", t, None)));
+    lines.extend(relations.subtasks.iter().map(|t| row("subtask", t, None)));
+    lines.extend(relations.blocks.iter().map(|e| entry("blocks", e)));
+    lines.extend(relations.blocked_by.iter().map(|e| entry("blocked_by", e)));
+    if lines.is_empty() {
+        lines.push("No relations".to_string());
+    }
+    lines
 }
 
 fn task_forge_path(api: &ApiClient, project_id: Uuid, task_id: &str) -> Vec<String> {
@@ -487,7 +713,12 @@ fn format_pull_request(pull_request: &TaskForgePullRequest) -> String {
         pull_request_name(pull_request),
         pull_request.state,
         if pull_request.closes { "closes" } else { "-" },
-        pull_request.sources.join(","),
+        pull_request
+            .sources
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
         pull_request.title,
     )
 }
@@ -540,6 +771,8 @@ fn update_request(fields: UpdateFields) -> UpdateTaskRequest {
         clear_parent_task_id: clears.clear_parent,
         milestone_id: resolved.milestone_id,
         clear_milestone_id: clears.clear_milestone,
+        task_type_id: resolved.task_type_id,
+        clear_task_type_id: clears.clear_type,
         sprint_id: resolved.sprint_id,
         clear_sprint_id: clears.clear_sprint,
         soft_deadline: resolved.soft_deadline,
@@ -548,6 +781,7 @@ fn update_request(fields: UpdateFields) -> UpdateTaskRequest {
         clear_hard_deadline: clears.clear_hard_deadline,
         planned_start_on: resolved.planned_start_on,
         clear_planned_start_on: clears.clear_planned_start,
+        require_all_assignees_done: None,
         estimated_minutes: resolved.estimated_minutes,
         clear_estimated_minutes: clears.clear_estimate,
         is_archived: fields.is_archived,
@@ -569,6 +803,7 @@ struct ResolvedFields {
     progress_pct: Option<i16>,
     parent_task_id: Option<Uuid>,
     milestone_id: Option<Uuid>,
+    task_type_id: Option<Uuid>,
     sprint_id: Option<Uuid>,
     /// `--label` による置き換え。未指定なら None（ラベルを触らない）
     set_label_ids: Option<Vec<Uuid>>,
@@ -594,6 +829,7 @@ impl TaskClearArgs {
             clear_estimate: false,
             clear_parent: false,
             clear_milestone: false,
+            clear_type: false,
             clear_sprint: false,
             clear_assignees: false,
         }
@@ -621,6 +857,8 @@ struct BulkItem {
     progress: Option<i16>,
     milestone: Option<String>,
     sprint: Option<String>,
+    #[serde(rename = "type")]
+    task_type: Option<String>,
 }
 
 /// 名前の解決より前にできる検査を終えた要素。
@@ -700,6 +938,7 @@ fn prepare_bulk_item(
             parent: item.parent,
             milestone: item.milestone,
             sprint: item.sprint,
+            task_type: item.task_type,
             labels: item.labels,
             add_labels: vec![],
             remove_labels: vec![],
@@ -716,6 +955,13 @@ async fn resolve_bulk_request(
     items: Vec<PreparedItem>,
 ) -> Result<BulkCreateTasksRequest> {
     let mut resolver = FieldResolver::new(api, project);
+    resolver
+        .prefetch_users(
+            items
+                .iter()
+                .flat_map(|item| item.fields.assignees.iter().map(String::as_str)),
+        )
+        .await;
     let mut statuses = None;
     let mut tasks = Vec::with_capacity(items.len());
     for item in items {
@@ -751,11 +997,13 @@ async fn resolve_bulk_item(
         progress_pct: resolved.progress_pct,
         parent_task_id: resolved.parent_task_id,
         milestone_id: resolved.milestone_id,
+        task_type_id: resolved.task_type_id,
         sprint_id: resolved.sprint_id,
         soft_deadline: resolved.soft_deadline,
         hard_deadline: resolved.hard_deadline,
         planned_start_on: resolved.planned_start_on,
         estimated_minutes: resolved.estimated_minutes,
+        require_all_assignees_done: false,
         assignees: resolved.assignees.take().unwrap_or_default(),
         label_ids: resolved.set_label_ids.take().unwrap_or_default(),
         custom_field_values: vec![],
@@ -768,15 +1016,59 @@ fn bulk_create_path(api: &ApiClient, project_id: Uuid) -> Vec<String> {
     segments
 }
 
-/// `KEY-N  title` を入力順に。
-fn bulk_created_lines(project: &ProjectResponse, created: &BulkCreateTasksResponse) -> Vec<String> {
+/// 作成の応答。起票した番号と画面の URL を、`list` を取り直さずに知れるよう、
+/// 今までの項目（`TaskDetailResponse`）の前に足す。
+#[derive(Serialize)]
+struct CreatedTask {
+    /// `TASK-532` の形
+    key: String,
+    /// 画面の URL。`api_url` が `<画面の URL>/api` の形でない、またはトークンに `read:tenant` が
+    /// 無いと `null`
+    url: Option<String>,
+    #[serde(flatten)]
+    task: TaskDetailResponse,
+}
+
+impl CreatedTask {
+    fn new(project: &ProjectResponse, web: Option<&WebLocation>, task: TaskDetailResponse) -> Self {
+        let seq_id = task.task.seq_id;
+        Self {
+            key: task_key(project, seq_id),
+            url: web.map(|web| web.task_url(&project.key, seq_id)),
+            task,
+        }
+    }
+
+    /// `{key}\t{url}`。URL が無ければ `{key}` だけ。
+    fn line(&self) -> String {
+        match &self.url {
+            Some(url) => format!("{}\t{url}", self.key),
+            None => self.key.clone(),
+        }
+    }
+}
+
+/// `BulkCreateTasksResponse` と同じ包み。
+#[derive(Serialize)]
+struct CreatedTasks {
+    tasks: Vec<CreatedTask>,
+}
+
+fn task_key(project: &ProjectResponse, seq_id: i32) -> String {
+    format!("{}-{seq_id}", project.key)
+}
+
+/// `{key}\t{url}\t{title}` を入力順に。URL が無ければ空の列。
+fn bulk_created_lines(created: &CreatedTasks) -> Vec<String> {
     created
         .tasks
         .iter()
-        .map(|detail| {
+        .map(|task| {
             format!(
-                "{}-{}  {}",
-                project.key, detail.task.seq_id, detail.task.title
+                "{}\t{}\t{}",
+                task.key,
+                task.url.as_deref().unwrap_or(""),
+                single_line(&task.task.task.title)
             )
         })
         .collect()
@@ -799,7 +1091,10 @@ struct FieldResolver<'a> {
     labels: Option<Vec<payload::labels::LabelResponse>>,
     milestones: Option<Vec<payload::milestones::MilestoneResponse>>,
     sprints: Option<Vec<payload::sprints::SprintResponse>>,
+    task_types: Option<Vec<payload::task_types::TaskTypeResponse>>,
     users: std::collections::HashMap<String, Uuid>,
+    /// `prefetch_users` で引けなかった名前の失敗。順番の走査がその位置で返す。
+    failed_users: std::collections::HashMap<String, CliError>,
     parents: std::collections::HashMap<String, Uuid>,
 }
 
@@ -811,7 +1106,9 @@ impl<'a> FieldResolver<'a> {
             labels: None,
             milestones: None,
             sprints: None,
+            task_types: None,
             users: Default::default(),
+            failed_users: Default::default(),
             parents: Default::default(),
         }
     }
@@ -849,20 +1146,71 @@ impl<'a> FieldResolver<'a> {
         pick_sprint_id(self.sprints.as_deref().unwrap_or_default(), name)
     }
 
+    async fn task_type(&mut self, name: &str) -> Result<Uuid> {
+        // UUID は一覧を取らずにそのまま使う（単体の解決と同じ）
+        if let Ok(uuid) = Uuid::parse_str(name) {
+            return Ok(uuid);
+        }
+        if self.task_types.is_none() {
+            self.task_types = Some(list_task_types(self.api, self.project.id).await?);
+        }
+        pick_task_type_id(self.task_types.as_deref().unwrap_or_default(), name)
+    }
+
     async fn user(&mut self, name: &str) -> Result<Uuid> {
         if let Some(id) = self.users.get(name) {
             return Ok(*id);
+        }
+        if let Some(err) = self.failed_users.remove(name) {
+            return Err(err);
         }
         let id = resolve_user_id(self.api, self.project.id, name).await?;
         self.users.insert(name.to_string(), id);
         Ok(id)
     }
 
+    /// 異なる担当者名を、まとめた照会（`?usernames=`、上限ごと）で引いて覚える。
+    ///
+    /// 一括作成は名前の数だけ照会していたので、名前の数によらず一度（上限を超えれば
+    /// 上限ごとに一度）にする（TASK-627）。使う権限は名前引きと同じ（候補の一覧は引かない）。
+    /// UUID は照会しない。曖昧な名前の失敗はここでは返さず取っておき、`user` が要素の
+    /// 順に走る位置で返す。一致しなかった名前と、まとめた照会そのものの失敗は覚えず、
+    /// `user` が名前ごとの照会（`resolve_user_id`）で引き直して、今までどおりの文で返す。
+    async fn prefetch_users<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
+        let mut seen = std::collections::HashSet::new();
+        let pending: Vec<&str> = names
+            .into_iter()
+            .filter(|name| {
+                Uuid::parse_str(name).is_err()
+                    && !self.users.contains_key(*name)
+                    && seen.insert(*name)
+            })
+            .collect();
+        if pending.len() < 2 {
+            return;
+        }
+        for chunk in pending.chunks(payload::project_members::ASSIGNABLE_USERNAMES_MAX) {
+            let Ok(results) = lookup_user_ids(self.api, self.project.id, chunk).await else {
+                continue;
+            };
+            for (name, result) in results {
+                match result {
+                    Ok(id) => {
+                        self.users.insert(name, id);
+                    }
+                    Err(err) => {
+                        self.failed_users.insert(name, err);
+                    }
+                }
+            }
+        }
+    }
+
     async fn parent(&mut self, reference: &str) -> Result<Uuid> {
         if let Some(id) = self.parents.get(reference) {
             return Ok(*id);
         }
-        let id = resolve_parent_task_id(self.api, self.project, reference).await?;
+        let id = resolve_task_id(self.api, self.project, reference).await?;
         self.parents.insert(reference.to_string(), id);
         Ok(id)
     }
@@ -921,6 +1269,9 @@ async fn resolve_fields_with(
     if let Some(name) = &fields.sprint {
         resolved.sprint_id = Some(resolver.sprint(name).await?);
     }
+    if let Some(name) = &fields.task_type {
+        resolved.task_type_id = Some(resolver.task_type(name).await?);
+    }
     if !fields.labels.is_empty() {
         resolved.set_label_ids = Some(resolver.labels(&fields.labels).await?);
     }
@@ -944,8 +1295,8 @@ async fn resolve_fields_with(
     Ok(resolved)
 }
 
-/// 親タスクは `KEY-N` でも指せる。API は UUID を要求するので詳細を 1 度引く。
-async fn resolve_parent_task_id(
+/// API が UUID を要求する親タスクと依存の相手は、`KEY-N` でも指せる。`KEY-N` なら詳細を 1 度引く。
+async fn resolve_task_id(
     api: &ApiClient,
     project: &ProjectResponse,
     reference: &str,
@@ -1007,7 +1358,7 @@ fn parse_sort(raw: &str) -> Result<&'static str> {
 
 /// サーバーは上限を超えた要求を黙って丸めるので、頼んだ件数と返る件数がずれる。
 /// 気付けないままページを送ると行が飛ぶので、手前で断る。
-fn check_limit(limit: u64, max: u64) -> Result<u64> {
+pub(crate) fn check_limit(limit: u64, max: u64) -> Result<u64> {
     if limit == 0 || limit > max {
         return Err(CliError::validation(format!(
             "--limit must be between 1 and {max} (got {limit})"
@@ -1016,7 +1367,7 @@ fn check_limit(limit: u64, max: u64) -> Result<u64> {
     Ok(limit)
 }
 
-fn offset_for(page: u64, limit: u64) -> Result<u64> {
+pub(crate) fn offset_for(page: u64, limit: u64) -> Result<u64> {
     if page == 0 {
         return Err(CliError::validation("--page starts at 1"));
     }
@@ -1024,11 +1375,167 @@ fn offset_for(page: u64, limit: u64) -> Result<u64> {
 }
 
 /// 人間向けの一覧。総件数を出さないと、既定の 50 件で切れていることに気付けない。
-fn print_listing(tasks: &TaskListResponse, output: OutputOptions, page: u64) {
-    if !tasks.tasks.is_empty() {
-        print(tasks, output);
+/// 本文は出さない（長い本文が一覧の読み取りを埋める）。要るときは `--json` か `tasks show`。
+fn print_listing(
+    project: &ProjectResponse,
+    tasks: &TaskListResponse,
+    statuses: &[ProjectStatusResponse],
+    page: u64,
+) {
+    for task in &tasks.tasks {
+        println!("{}", task_row(project, task, statuses));
     }
     println!("{}", listing_summary(tasks, page));
+}
+
+/// `{key}\t{状態}\t{title}\t{ラベル}\t{更新日時}`。状態が一覧に無ければ `status_id`。
+/// タイトルとラベル名は改行・タブを空白に畳む（1 件 1 行・タブ区切りを崩さない）。
+fn task_row(
+    project: &ProjectResponse,
+    task: &TaskResponse,
+    statuses: &[ProjectStatusResponse],
+) -> String {
+    let status =
+        status_name(statuses, task.status_id).unwrap_or_else(|| task.status_id.to_string());
+    let labels = task
+        .labels
+        .iter()
+        .map(|label| single_line(&label.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{}\t{}\t{}\t{}\t{}",
+        task_key(project, task.seq_id),
+        single_line(&status),
+        single_line(&task.title),
+        labels,
+        task.updated_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    )
+}
+
+fn status_name(statuses: &[ProjectStatusResponse], id: Uuid) -> Option<String> {
+    statuses
+        .iter()
+        .find(|status| status.id == id)
+        .map(|status| status.name.clone())
+}
+
+/// 項目なしの `--json`。`TaskListResponse` の形のまま、各行に `key` だけを足す。
+#[derive(Serialize)]
+struct ListedTask<'a> {
+    key: String,
+    #[serde(flatten)]
+    task: &'a TaskResponse,
+}
+
+#[derive(Serialize)]
+struct TaskListing<'a> {
+    tasks: Vec<ListedTask<'a>>,
+    total: u64,
+    next_cursor: &'a Option<String>,
+}
+
+fn listing_with_keys<'a>(project: &ProjectResponse, list: &'a TaskListResponse) -> TaskListing<'a> {
+    TaskListing {
+        tasks: list
+            .tasks
+            .iter()
+            .map(|task| ListedTask {
+                key: task_key(project, task.seq_id),
+                task,
+            })
+            .collect(),
+        total: list.total,
+        next_cursor: &list.next_cursor,
+    }
+}
+
+/// 選んだ項目だけの 1 行。serde_json の `Map` は順を保たないので、指定の順を自分で持つ。
+struct Picked(Vec<(String, serde_json::Value)>);
+
+impl Serialize for Picked {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(name, value)| (name, value)))
+    }
+}
+
+#[derive(Serialize)]
+struct PickedListing<'a> {
+    tasks: Vec<Picked>,
+    total: u64,
+    next_cursor: &'a Option<String>,
+}
+
+/// `--json key,title`。包み（`tasks` / `total` / `next_cursor`）は項目なしと同じにして、
+/// jq の道筋を揃える。各行は指定した項目だけを、指定した順で出す。
+fn picked_listing<'a>(
+    project: &ProjectResponse,
+    list: &'a TaskListResponse,
+    fields: &[String],
+    statuses: &[ProjectStatusResponse],
+    web: Option<&WebLocation>,
+) -> PickedListing<'a> {
+    // 同じ項目を 2 回書いても、JSON の同じキーを 2 つ出さない
+    let mut names: Vec<&String> = Vec::new();
+    for field in fields {
+        if !names.contains(&field) {
+            names.push(field);
+        }
+    }
+    let tasks = list
+        .tasks
+        .iter()
+        .map(|task| {
+            let serde_json::Value::Object(mut all) =
+                serde_json::to_value(task).unwrap_or(serde_json::Value::Null)
+            else {
+                return Picked(Vec::new());
+            };
+            all.insert("key".into(), json!(task_key(project, task.seq_id)));
+            all.insert(
+                "status".into(),
+                status_name(statuses, task.status_id).map_or(serde_json::Value::Null, Into::into),
+            );
+            all.insert(
+                "url".into(),
+                web.map_or(serde_json::Value::Null, |web| {
+                    web.task_url(&project.key, task.seq_id).into()
+                }),
+            );
+            Picked(
+                names
+                    .iter()
+                    .map(|name| {
+                        let value = all.get(*name).cloned().unwrap_or(serde_json::Value::Null);
+                        ((*name).clone(), value)
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    PickedListing {
+        tasks,
+        total: list.total,
+        next_cursor: &list.next_cursor,
+    }
+}
+
+/// 選べない名前は、選べる項目を並べて断る（送信前）。
+fn check_list_fields(fields: &[String]) -> Result<()> {
+    match fields
+        .iter()
+        .find(|field| !TASK_LIST_FIELDS.contains(&field.as_str()))
+    {
+        Some(unknown) => Err(CliError::validation(format!(
+            "Unknown JSON field: {unknown}. Available fields: {}",
+            TASK_LIST_FIELDS.join(", ")
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn print_hits(project: &ProjectResponse, hits: &SearchTasksResponse, page: u64, limit: u64) {
@@ -1095,7 +1602,7 @@ fn listing_summary(tasks: &TaskListResponse, page: u64) -> String {
     )
 }
 
-fn page_summary(shown: usize, total: u64, page: u64, has_next: bool) -> String {
+pub(crate) fn page_summary(shown: usize, total: u64, page: u64, has_next: bool) -> String {
     if has_next {
         format!(
             "{shown} 件表示 / 全 {total} 件（--page {} で続き）",
@@ -1104,6 +1611,42 @@ fn page_summary(shown: usize, total: u64, page: u64, has_next: bool) -> String {
     } else {
         format!("{shown} 件表示 / 全 {total} 件")
     }
+}
+
+/// 一覧・作成の応答に入れる画面の URL の元。作成時の参照は POST の前に済ませる。
+///
+/// URL は付加情報なので、403 以外の失敗（テナント一覧の 5xx・通信）でも一覧・作成は止めない。
+/// 止めると、作れるはずのタスクが作れず、再実行を促すだけになる。注意を標準エラーに 1 行出して `url: null` で続ける。
+async fn web_location_for_output(api: &ApiClient) -> Option<WebLocation> {
+    match api.web_location().await {
+        Ok(web) => web,
+        Err(err) => {
+            eprintln!(
+                "warning: cannot look up the web URL, so the result has no url: {}",
+                err.message
+            );
+            None
+        }
+    }
+}
+
+/// 空（空白だけ）の本文は、途中のコマンドが失敗して空のファイルができた結果のことが多い。
+/// そのまま送ると本文が消えるので、API を叩く前に断る。
+///
+/// 空白とみなすのは `trim` の対象に加えて、BOM（U+FEFF。Windows のエディタや PowerShell の
+/// リダイレクトが先頭に付ける）とゼロ幅の文字（U+200B〜U+200D・U+2060）。
+fn check_description_not_empty(description: Option<&str>, hint: &str) -> Result<()> {
+    let blank = |text: &str| {
+        text.chars().all(|c| {
+            c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}' | '\u{2060}')
+        })
+    };
+    if description.is_some_and(blank) {
+        return Err(CliError::validation(format!(
+            "The description is empty. {hint}"
+        )));
+    }
+    Ok(())
 }
 
 /// 綴りは entity の `string_value` を正とする。CLI に一覧を写さない。
@@ -1139,15 +1682,23 @@ fn borrow(segments: &[String]) -> Vec<&str> {
 
 /// 参照から「どのプロジェクトのどのタスクか」を、API を呼ばずに決められる範囲で決める。
 ///
-/// UUID 指定は所属プロジェクトを含まないので `--project` が要る。ここで弾かないと、
-/// 直せる誤りが接続や設定の失敗に隠れる。
-fn check_task_target(task_ref: &str, project_key: Option<&str>) -> Result<(String, String)> {
+/// UUID 指定は所属プロジェクトを含まないので `--project`（か `.koyori-task.yaml` の `project`）が
+/// 要る。ここで弾かないと、直せる誤りが接続や設定の失敗に隠れる。`KEY-N` は参照内のキーを使い、
+/// 既定値を見ない（別のプロジェクトのタスクを指せなくなるため）。
+fn check_task_target(
+    context: &Context,
+    task_ref: &str,
+    project: Option<String>,
+) -> Result<(String, String)> {
     match parse_task_ref(task_ref)? {
         TaskRef::Uuid(uuid) => {
-            let project_key = project_key.ok_or_else(|| {
-                CliError::validation("--project is required when using a task UUID")
+            let project_key = context.project_or_default(project)?.ok_or_else(|| {
+                CliError::validation(format!(
+                    "--project is required when using a task UUID (or put `project` in {})",
+                    crate::repo_config::FILE_NAME
+                ))
             })?;
-            Ok((project_key.to_string(), uuid.to_string()))
+            Ok((project_key, uuid.to_string()))
         }
         TaskRef::Seq {
             project_key,
@@ -1168,6 +1719,90 @@ async fn resolve_task_target(
 fn comment_for_display(mut comment: TaskCommentResponse) -> TaskCommentResponse {
     comment.body = payload::mentions::to_plain(&comment.body, &comment.mentions);
     comment
+}
+
+/// タスクのコメントをスレッドごと取る。`tasks show --full`（TASK-327）が同じ取得を使えるよう、
+/// コマンドから切り離しておく。
+async fn fetch_comments(
+    api: &ApiClient,
+    project_id: Uuid,
+    task_id: &str,
+) -> Result<CommentListResponse> {
+    let mut segments = task_path(api, project_id, task_id);
+    segments.push("comments".into());
+    api.get(&borrow(&segments), &[]).await
+}
+
+/// コメント一覧を人に見せる形にする。親と返信の本文のメンション印は `@今の名` に戻す
+/// （`comment_for_display` と同じ規則）。順序と形は変えない。
+fn comments_for_display(mut list: CommentListResponse) -> CommentListResponse {
+    let mentions = &list.mentions;
+    for thread in &mut list.comments {
+        if let Some(body) = &thread.body {
+            thread.body = Some(payload::mentions::to_plain(body, mentions));
+        }
+        for reply in &mut thread.replies {
+            if let Some(body) = &reply.body {
+                reply.body = Some(payload::mentions::to_plain(body, mentions));
+            }
+        }
+    }
+    list
+}
+
+/// コメントを古い順の文章にする。返信は親の下に 4 字深く出す。
+/// 本文は改行で分けて字下げするだけで、Markdown は解釈しない。
+fn comment_lines(list: &CommentListResponse) -> Vec<String> {
+    if list.comments.is_empty() {
+        return vec!["No comments".to_string()];
+    }
+    // API は親が新しい順で来る。読むときは古い順にする
+    let mut threads: Vec<_> = list.comments.iter().collect();
+    threads.sort_by_key(|thread| thread.created_at);
+    let mut lines = Vec::new();
+    for (index, thread) in threads.into_iter().enumerate() {
+        if index > 0 {
+            lines.push(String::new());
+        }
+        push_comment(
+            &mut lines,
+            0,
+            &thread.user.name,
+            thread.created_at,
+            thread.body.as_deref(),
+        );
+        for reply in &thread.replies {
+            push_comment(
+                &mut lines,
+                4,
+                &reply.user.name,
+                reply.created_at,
+                reply.body.as_deref(),
+            );
+        }
+    }
+    lines
+}
+
+fn push_comment(
+    lines: &mut Vec<String>,
+    depth: usize,
+    author: &str,
+    created_at: DateTime<Utc>,
+    body: Option<&str>,
+) {
+    let pad = " ".repeat(depth);
+    // 作成者名の改行やタブで行が増える・列がずれると、別の発言に見える
+    lines.push(format!(
+        "{pad}{}\t{}",
+        single_line(author),
+        created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    ));
+    // 削除済みは本文が無い。CRLF の `\r` は端末で行頭へ戻る制御になるので落とす
+    let body = body.unwrap_or("(deleted)").replace('\r', "");
+    for line in body.split('\n') {
+        lines.push(format!("{pad}  {line}"));
+    }
 }
 
 /// 作成・取得・更新したタスクを人に見せる形にする。説明文のメンション印は `@今の名` に戻す
@@ -1193,14 +1828,26 @@ fn task_for_show(detail: TaskDetailResponse, raw: bool) -> TaskDetailResponse {
 
 /// 一覧は説明文の `mentions` の表を持たぬので、印は id を出さぬ定型の句に落とす。
 fn tasks_for_display(mut list: TaskListResponse) -> TaskListResponse {
-    let none = payload::mentions::MentionMap::new();
-    for task in &mut list.tasks {
-        task.description = task
-            .description
-            .take()
-            .map(|body| payload::mentions::to_plain(&body, &none));
-    }
+    list.tasks.iter_mut().for_each(hide_mentions);
     list
+}
+
+/// 依存関係の応答も `mentions` の表を持たないので、一覧と同じく印を落とす。
+fn relations_for_display(mut relations: TaskRelationsResponse) -> TaskRelationsResponse {
+    relations.parent.iter_mut().for_each(hide_mentions);
+    relations.subtasks.iter_mut().for_each(hide_mentions);
+    for entry in relations.blocks.iter_mut().chain(&mut relations.blocked_by) {
+        hide_mentions(&mut entry.task);
+    }
+    relations
+}
+
+fn hide_mentions(task: &mut TaskResponse) {
+    let none = payload::mentions::MentionMap::new();
+    task.description = task
+        .description
+        .take()
+        .map(|body| payload::mentions::to_plain(&body, &none));
 }
 
 #[cfg(test)]
@@ -1340,14 +1987,31 @@ mod tests {
         assert!(json["title"].is_null());
     }
 
-    /// 空文字は「本文を空にする」意図。`clear_description` とは別扱いで、そのまま送る。
     #[test]
-    fn an_update_sends_an_empty_description_as_is() {
-        let body = update_body(None, Some(""), None);
-        let json = serde_json::to_value(&body).unwrap();
-
-        assert_eq!(json["description"], "");
-        assert_eq!(json["clear_description"], false);
+    fn an_empty_description_is_refused_with_exit_code_2() {
+        // BOM・ゼロ幅の文字は `trim` の対象外なので、別に空とみなす
+        for empty in [
+            "",
+            " \n\t",
+            "\u{feff}",
+            "\u{feff}\r\n",
+            "\u{200b}",
+            " \u{feff}\u{200b}\u{200c}\u{200d}\u{2060}\n",
+        ] {
+            let err =
+                check_description_not_empty(Some(empty), "Use --clear-description.").unwrap_err();
+            assert_eq!(err.exit_code, 2);
+            assert!(
+                err.message.contains("--clear-description"),
+                "{}",
+                err.message
+            );
+        }
+        assert!(check_description_not_empty(None, "").is_ok());
+        assert!(check_description_not_empty(Some("x"), "").is_ok());
+        // 対照: 中身があれば、BOM やゼロ幅の文字が付いていても通す
+        assert!(check_description_not_empty(Some("\u{feff}x"), "").is_ok());
+        assert!(check_description_not_empty(Some("\u{200b}本文"), "").is_ok());
     }
 
     /// 未指定のラベルで空配列を送ると、API 側は「全解除」と解釈する。
@@ -1410,6 +2074,7 @@ mod tests {
     #[test]
     fn task_listing_uses_the_cursor_even_when_the_total_disagrees() {
         let tasks = TaskListResponse {
+            matches: Default::default(),
             tasks: vec![],
             total: 0,
             next_cursor: Some("next".into()),
@@ -1651,6 +2316,205 @@ mod tests {
         .unwrap()
     }
 
+    fn project_for(key: &str) -> ProjectResponse {
+        serde_json::from_value(json!({
+            "id": "11111111-1111-4111-8111-111111111111",
+            "name": "App",
+            "description": "",
+            "tenant_id": "99999999-9999-4999-8999-999999999999",
+            "icon_emoji": null,
+            "icon_url": null,
+            "key": key,
+            "is_personal": false,
+            "personal_owner_id": null,
+            "inherit_tenant_members": true,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_created_task_starts_with_the_key_and_url_and_keeps_every_other_field() {
+        let project = project_for("APP");
+        let detail = task_detail_with("説明", json!({}));
+        let plain = serde_json::to_value(&detail).unwrap();
+
+        let created = CreatedTask::new(&project, None, detail);
+        let value = serde_json::to_value(&created).unwrap();
+        let object = value.as_object().unwrap();
+
+        assert_eq!(object["key"], "APP-7");
+        assert!(object["url"].is_null());
+        // 今までの項目は 1 つも欠けず、値も同じ
+        for (name, field) in plain.as_object().unwrap() {
+            assert_eq!(&object[name], field, "{name}");
+        }
+        assert_eq!(object.len(), plain.as_object().unwrap().len() + 2);
+        // 並びは key・url が先
+        let text = serde_json::to_string(&created).unwrap();
+        assert!(text.starts_with(r#"{"key":"APP-7","url":null,"#), "{text}");
+        assert_eq!(created.line(), "APP-7");
+    }
+
+    #[test]
+    fn bulk_created_lines_have_the_key_url_and_title_with_an_empty_url_column_when_unknown() {
+        let project = project_for("APP");
+        let with_url = CreatedTask {
+            url: Some("https://h/acme/projects/APP/tasks/APP-7".into()),
+            ..CreatedTask::new(&project, None, task_detail_with("", json!({})))
+        };
+        let without_url = CreatedTask::new(&project, None, task_detail_with("", json!({})));
+        assert_eq!(
+            with_url.line(),
+            "APP-7\thttps://h/acme/projects/APP/tasks/APP-7"
+        );
+
+        let lines = bulk_created_lines(&CreatedTasks {
+            tasks: vec![with_url, without_url],
+        });
+
+        assert_eq!(
+            lines,
+            vec![
+                "APP-7\thttps://h/acme/projects/APP/tasks/APP-7\tGolden task",
+                "APP-7\t\tGolden task",
+            ]
+        );
+    }
+
+    #[test]
+    fn bulk_created_titles_are_single_line() {
+        let mut task = task_detail_with("", json!({}));
+        task.task.title = "first\tsecond\nthird\rfourth".into();
+        let lines = bulk_created_lines(&CreatedTasks {
+            tasks: vec![CreatedTask::new(&project_for("APP"), None, task)],
+        });
+        assert_eq!(lines, ["APP-7\t\tfirst second third fourth"]);
+    }
+
+    #[test]
+    fn task_list_fields_match_the_response_type() {
+        // CLI が足す項目
+        const COMPUTED: [&str; 3] = ["key", "url", "status"];
+        let detail = task_detail_with("", json!({}));
+        let serialized = serde_json::to_value(&detail.task).unwrap();
+        let mut expected: Vec<String> = COMPUTED.iter().map(|name| name.to_string()).collect();
+        expected.extend(serialized.as_object().unwrap().keys().cloned());
+        expected.sort();
+        let mut actual: Vec<String> = TASK_LIST_FIELDS
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "TaskResponse の項目が増減したら TASK_LIST_FIELDS を直す"
+        );
+    }
+
+    #[test]
+    fn an_unknown_list_field_is_refused_with_the_available_ones() {
+        let err = check_list_fields(&["key".into(), "titel".into()]).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        assert!(
+            err.message.contains("Unknown JSON field: titel"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("Available fields:"), "{}", err.message);
+        assert!(err.message.contains("key"), "{}", err.message);
+        assert!(check_list_fields(&["key".into(), "title".into(), "status".into()]).is_ok());
+    }
+
+    fn listed(tasks: Vec<serde_json::Value>) -> TaskListResponse {
+        serde_json::from_value(json!({ "tasks": tasks, "total": 1, "next_cursor": null })).unwrap()
+    }
+
+    fn task_json(title: &str) -> serde_json::Value {
+        let mut task = serde_json::to_value(task_detail_with("本文", json!({})).task).unwrap();
+        task["title"] = json!(title);
+        task
+    }
+
+    #[test]
+    fn picked_fields_come_out_in_the_requested_order_and_only_those() {
+        let project = project_for("APP");
+        let list = listed(vec![task_json("題")]);
+        let fields: Vec<String> = ["title", "key", "status", "url", "title"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+
+        let out = picked_listing(&project, &list, &fields, &[], None);
+        let text = serde_json::to_string(&out).unwrap();
+
+        // 状態が一覧に無ければ null。URL が引けなければ null。重複は 1 回だけ
+        assert_eq!(
+            text,
+            r#"{"tasks":[{"title":"題","key":"APP-7","status":null,"url":null}],"total":1,"next_cursor":null}"#
+        );
+    }
+
+    #[test]
+    fn the_listing_with_keys_is_the_plain_listing_plus_a_key() {
+        let project = project_for("APP");
+        let list = listed(vec![task_json("題")]);
+
+        let mut with_keys = serde_json::to_value(listing_with_keys(&project, &list)).unwrap();
+        for task in with_keys["tasks"].as_array_mut().unwrap() {
+            assert_eq!(task["key"], "APP-7");
+            task.as_object_mut().unwrap().remove("key");
+        }
+
+        assert_eq!(with_keys, serde_json::to_value(&list).unwrap());
+    }
+
+    #[test]
+    fn a_table_row_has_no_description_and_stays_on_one_line() {
+        let project = project_for("APP");
+        let mut task = task_json("1 行目\n2 行目\tタブ");
+        task["labels"] = json!([{
+            "id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd", "name": "a\nb", "description": "",
+            "color": "#112233", "icon_url": null, "project_id": null,
+        }]);
+        let list = listed(vec![task]);
+
+        let row = task_row(&project, &list.tasks[0], &[]);
+
+        assert!(!row.contains("本文"), "{row}");
+        assert_eq!(row.lines().count(), 1, "{row:?}");
+        assert_eq!(row.split('\t').count(), 5, "{row:?}");
+        assert!(row.starts_with("APP-7\t"), "{row}");
+        assert!(row.contains("\t1 行目 2 行目 タブ\ta b\t"), "{row:?}");
+    }
+
+    #[test]
+    fn task_show_prints_attachments() {
+        // `attachments` が無い応答（古いサーバー）も読める
+        let without = task_detail_with("説明", json!({}));
+        assert!(without.attachments.is_empty());
+
+        let file_id = Uuid::new_v4();
+        let mut value = serde_json::to_value(&without).unwrap();
+        value["attachments"] = json!([{
+            "id": Uuid::new_v4(),
+            "drive_file_id": file_id,
+            "name": "spec.pdf",
+            "mime_type": "application/pdf",
+            "size": 1024,
+            "url": format!("/v1/drive/files/{file_id}/content"),
+            "created_at": "2026-01-02T00:00:00Z",
+            "source": "manual",
+        }]);
+        let detail: payload::tasks::TaskDetailResponse = serde_json::from_value(value).unwrap();
+        let shown = task_for_show(detail, false);
+
+        for json_mode in [false, true] {
+            let out = crate::output::render(&shown, OutputOptions::new(json_mode));
+            assert!(out.contains("spec.pdf"), "{out}");
+            assert!(out.contains("/v1/drive/files/"), "{out}");
+        }
+    }
+
     #[test]
     fn task_output_has_names_instead_of_description_mention_markers() {
         let alice = Uuid::new_v4();
@@ -1699,6 +2563,7 @@ mod tests {
         let alice = Uuid::new_v4();
         let one = task_detail_with(&format!("<@{alice}> 確認"), json!({}));
         let list = TaskListResponse {
+            matches: Default::default(),
             tasks: vec![one.task],
             total: 1,
             next_cursor: None,
@@ -1713,8 +2578,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn relation_lines_carry_the_relation_id_and_never_a_description_marker() {
+        let task = |seq_id: i32, title: &str| {
+            let mut task = task_json(title);
+            task["seq_id"] = json!(seq_id);
+            task["description"] = json!(format!("<@{}> 確認", uuid(5)));
+            task
+        };
+        let entry = |seq_id: i32, title: &str, id: u128| {
+            let mut task = task(seq_id, title);
+            task["relation_id"] = json!(uuid(id));
+            task
+        };
+        let relations = relations_for_display(
+            serde_json::from_value(json!({
+                "parent": task(1, "親"),
+                "subtasks": [task(2, "子")],
+                "blocks": [entry(3, "後\tタブ", 30)],
+                "blocked_by": [entry(4, "先", 40)],
+            }))
+            .unwrap(),
+        );
+
+        let out = serde_json::to_string(&relations).unwrap();
+        assert!(!out.contains("<@"), "{out}");
+        assert_eq!(
+            relation_lines(&project_for("APP"), &relations),
+            [
+                "parent\tAPP-1\t-\t親".to_string(),
+                "subtask\tAPP-2\t-\t子".to_string(),
+                format!("blocks\tAPP-3\t{}\t後 タブ", uuid(30)),
+                format!("blocked_by\tAPP-4\t{}\t先", uuid(40)),
+            ]
+        );
+
+        let empty = json!({ "parent": null, "subtasks": [], "blocks": [], "blocked_by": [] });
+        assert_eq!(
+            relation_lines(&project_for("APP"), &serde_json::from_value(empty).unwrap()),
+            ["No relations"]
+        );
+    }
+
     fn linked_pull_request(id: u128, repo: &str, number: i32) -> serde_json::Value {
-        let (owner, name) = repo.split_once('/').unwrap();
+        let (owner, name) = repo.rsplit_once('/').unwrap();
         json!({
             "id": uuid(id),
             "project_id": uuid(100),
@@ -1732,6 +2639,8 @@ mod tests {
             "commits_complete": false,
             "sources": ["manual"],
             "closes": false,
+            "role": "mention",
+            "head_branch": null,
             "unresolved": null,
         })
     }
@@ -1741,7 +2650,7 @@ mod tests {
         pull_requests: Vec<serde_json::Value>,
     ) -> TaskForgeResponse {
         let repository = repository.map(|repo| {
-            let (owner, name) = repo.split_once('/').unwrap();
+            let (owner, name) = repo.rsplit_once('/').unwrap();
             json!({
                 "host": "github",
                 "host_url": "https://github.com",
@@ -1815,10 +2724,152 @@ mod tests {
         let mut pull_request: TaskForgePullRequest =
             serde_json::from_value(linked_pull_request(1, "acme/app", 87)).unwrap();
         pull_request.closes = true;
-        pull_request.sources = vec!["body".into(), "manual".into()];
+        pull_request.sources = vec![
+            entity::forge_pull_request_links::LinkSource::Body.into(),
+            entity::forge_pull_request_links::LinkSource::Manual.into(),
+        ];
         assert_eq!(
             format_pull_request(&pull_request),
             "acme/app#87\topen\tcloses\tbody,manual\tt"
         );
+    }
+
+    const ALICE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    fn comment_user(name: &str) -> serde_json::Value {
+        json!({ "id": ALICE, "name": name, "account_kind": "human", "avatar_url": null })
+    }
+
+    fn comment_node(
+        name: &str,
+        body: Option<&str>,
+        at: &str,
+        replies: serde_json::Value,
+    ) -> serde_json::Value {
+        json!({
+            "id": Uuid::new_v4(),
+            "user": comment_user(name),
+            "body": body,
+            "replies": replies,
+            "created_at": at,
+            "updated_at": at,
+            "is_deleted": body.is_none(),
+        })
+    }
+
+    fn comment_list(
+        comments: Vec<serde_json::Value>,
+        mentions: serde_json::Value,
+    ) -> CommentListResponse {
+        serde_json::from_value(json!({ "comments": comments, "mentions": mentions })).unwrap()
+    }
+
+    #[test]
+    fn comments_are_listed_oldest_first_with_replies_indented() {
+        // API は親が新しい順で来る
+        let list = comment_list(
+            vec![
+                comment_node("bob", Some("新しい"), "2026-01-03T00:00:00Z", json!([])),
+                comment_node(
+                    "alice",
+                    Some("1 行目\n2 行目"),
+                    "2026-01-02T03:04:05Z",
+                    json!([{
+                        "id": Uuid::new_v4(),
+                        "user": comment_user("carol"),
+                        "body": "返信",
+                        "created_at": "2026-01-02T04:00:00Z",
+                        "updated_at": "2026-01-02T04:00:00Z",
+                        "is_deleted": false,
+                    }]),
+                ),
+            ],
+            json!({}),
+        );
+
+        assert_eq!(
+            comment_lines(&list),
+            vec![
+                "alice\t2026-01-02T03:04:05Z",
+                "  1 行目",
+                "  2 行目",
+                "    carol\t2026-01-02T04:00:00Z",
+                "      返信",
+                "",
+                "bob\t2026-01-03T00:00:00Z",
+                "  新しい",
+            ]
+        );
+    }
+
+    /// 作成者名の改行・タブは 1 行に畳み、本文の CRLF の `\r` は落とす。
+    #[test]
+    fn comment_lines_keep_one_line_per_author_and_drop_carriage_returns() {
+        let list = comment_list(
+            vec![comment_node(
+                "al\nice\tx",
+                Some("1 行目\r\n2 行目\r"),
+                "2026-01-02T00:00:00Z",
+                json!([]),
+            )],
+            json!({}),
+        );
+
+        assert_eq!(
+            comment_lines(&list),
+            vec!["al ice x\t2026-01-02T00:00:00Z", "  1 行目", "  2 行目",]
+        );
+    }
+
+    #[test]
+    fn a_deleted_comment_shows_a_placeholder_and_an_empty_list_says_so() {
+        let list = comment_list(
+            vec![comment_node(
+                "alice",
+                None,
+                "2026-01-02T00:00:00Z",
+                json!([]),
+            )],
+            json!({}),
+        );
+        assert_eq!(
+            comment_lines(&list),
+            vec!["alice\t2026-01-02T00:00:00Z", "  (deleted)"]
+        );
+        assert_eq!(
+            comment_lines(&comment_list(vec![], json!({}))),
+            vec!["No comments"]
+        );
+    }
+
+    #[test]
+    fn comment_list_output_has_names_instead_of_mention_markers() {
+        let ghost = Uuid::new_v4();
+        let list = comment_list(
+            vec![comment_node(
+                "bob",
+                Some(&format!("<@{ALICE}> へ")),
+                "2026-01-02T00:00:00Z",
+                json!([{
+                    "id": Uuid::new_v4(),
+                    "user": comment_user("carol"),
+                    "body": format!("<@{ghost}> も"),
+                    "created_at": "2026-01-02T01:00:00Z",
+                    "updated_at": "2026-01-02T01:00:00Z",
+                    "is_deleted": false,
+                }]),
+            )],
+            json!({ ALICE: { "status": "member", "name": "alice", "avatar_url": null } }),
+        );
+
+        let shown = comments_for_display(list);
+
+        assert_eq!(shown.comments[0].body.as_deref(), Some("@alice へ"));
+        assert_eq!(
+            shown.comments[0].replies[0].body.as_deref(),
+            Some("@（不明な利用者） も")
+        );
+        let out = crate::output::render(&shown, crate::output::OutputOptions::new(true));
+        assert!(!out.contains("<@"), "{out}");
     }
 }

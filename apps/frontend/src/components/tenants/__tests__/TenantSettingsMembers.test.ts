@@ -12,7 +12,9 @@ const {
   inviteMutateAsync,
   resendMutateAsync,
   revokeMutateAsync,
+  getReauthStatus,
 } = vi.hoisted(() => ({
+  getReauthStatus: vi.fn(),
   membersData: { value: [] as unknown[] },
   invitationsData: { value: [] as unknown[] },
   meData: { value: null as unknown },
@@ -24,6 +26,9 @@ const {
 }));
 
 vi.mock('@/lib/api-vue-query', () => ({
+  ASSIGNABLE_USERS_PATH: '/v1/tenants/{tenant_id}/projects/{project_id}/assignable-users',
+  LIST_PROJECTS_PATH: '/v1/tenants/{tenant_id}/projects',
+  fetchClient: { GET: getReauthStatus },
   apiClient: {
     useQuery: (_method: string, path: string) => ({
       data: path.endsWith('/invitations') ? invitationsData : membersData,
@@ -43,6 +48,8 @@ vi.mock('@/lib/api-vue-query', () => ({
   useMeQuery: () => ({ data: meData }),
 }));
 
+import { useReauthGate } from '@/composables/useReauthGate';
+import { REAUTH_RESUME_NOTICE } from '@/lib/one-time-notice';
 import TenantSettingsMembers from '../TenantSettingsMembers.vue';
 import {
   accessibleText,
@@ -62,15 +69,16 @@ const MEMBER_ID = '44444444-4444-4444-8444-444444444444';
 function member(
   userId: string,
   username: string,
-  role: 'Admin' | 'Member',
-  accountKind = 'human',
+  role: 'Owner' | 'Admin' | 'Member',
+  accountKind: 'human' | 'bot' = 'human',
+  avatarUrl: string | null = null,
 ): TenantMemberResponse {
   return {
     id: `row-${userId}`,
     tenant_id: TENANT_ID,
     user_id: userId,
     role,
-    user: { id: userId, username, account_kind: accountKind, avatar_url: null },
+    user: { id: userId, username, account_kind: accountKind, avatar_url: avatarUrl },
     department: null,
     position: null,
     team: null,
@@ -83,7 +91,7 @@ let wrapper: VueWrapper;
 function mountMembers(
   asUserId = ADMIN_ID,
   rows = [
-    member(OWNER_ID, 'owner', 'Admin'),
+    member(OWNER_ID, 'owner', 'Owner'),
     member(ADMIN_ID, 'admin', 'Admin'),
     member(MEMBER_ID, 'member', 'Member'),
   ],
@@ -124,6 +132,7 @@ describe('TenantSettingsMembers', () => {
     inviteMutateAsync.mockReset().mockResolvedValue(undefined);
     resendMutateAsync.mockReset().mockResolvedValue(undefined);
     revokeMutateAsync.mockReset().mockResolvedValue(undefined);
+    getReauthStatus.mockReset();
   });
 
   afterEach(() => {
@@ -133,8 +142,8 @@ describe('TenantSettingsMembers', () => {
 
   it('BOT の行の役の選び手には Admin を出さず、人の行には出す', () => {
     const BOT_ID = '55555555-5555-4555-8555-555555555555';
-    const wrapper = mountMembers(ADMIN_ID, [
-      member(OWNER_ID, 'owner', 'Admin'),
+    const wrapper = mountMembers(OWNER_ID, [
+      member(OWNER_ID, 'owner', 'Owner'),
       member(ADMIN_ID, 'admin', 'Admin'),
       member(MEMBER_ID, 'member', 'Member'),
       member(BOT_ID, 'release-bot', 'Member', 'bot'),
@@ -145,6 +154,223 @@ describe('TenantSettingsMembers', () => {
     expect(roleNames('release-botのロール').some((name) => name.startsWith('Admin'))).toBe(false);
     expect(roleNames('release-botのロール').some((name) => name.startsWith('Member'))).toBe(true);
     expect(roleNames('memberのロール').some((name) => name.startsWith('Admin'))).toBe(true);
+  });
+
+  describe('Admin の付け外しはオーナーだけ', () => {
+    const OTHER_ADMIN_ID = '66666666-6666-4666-8666-666666666666';
+    const rows = [
+      member(OWNER_ID, 'owner', 'Owner'),
+      member(ADMIN_ID, 'admin', 'Admin'),
+      member(OTHER_ADMIN_ID, 'other', 'Admin'),
+      member(MEMBER_ID, 'member', 'Member'),
+    ];
+    const offersAdmin = (label: string) =>
+      pickerOptions(pickerTrigger(wrapper.element, label)).some((option) =>
+        accessibleText(option).startsWith('Admin'),
+      );
+    const rowOf = (username: string) =>
+      wrapper
+        .findAll('li')
+        .find((li) => li.find('a').exists() && li.find('a').text() === username)!;
+
+    it('Admin から見た他の Admin の行は、ロールの選択と外すボタンの代わりに文字を出す', () => {
+      mountMembers(ADMIN_ID, rows);
+      const other = rowOf('other');
+      expect(other.find('[aria-label^="otherのロール"]').exists()).toBe(false);
+      expect(other.find('button[aria-label="otherを外す"]').exists()).toBe(false);
+      expect(other.findAll('span').some((span) => span.text() === 'Admin')).toBe(true);
+      expect(other.find('button[aria-label="otherの所属を編集"]').exists()).toBe(true);
+      // 自分の行は降格できるよう選択を残し、今の値を表示する
+      expect(pickerTrigger(wrapper.element, 'adminのロール').getAttribute('aria-label')).toBe(
+        'adminのロール: Admin',
+      );
+    });
+
+    it('Admin には、行と招待のロールの選択肢に Admin を出さない', () => {
+      mountMembers(ADMIN_ID, rows);
+      expect(offersAdmin('memberのロール')).toBe(false);
+      expect(offersAdmin('招待するロール')).toBe(false);
+    });
+
+    it('オーナーは Admin の行を操作でき、行と招待で Admin を選べる', () => {
+      mountMembers(OWNER_ID, rows);
+      expect(offersAdmin('otherのロール')).toBe(true);
+      expect(
+        wrapper.get('button[aria-label="otherを外す"]').attributes('disabled'),
+      ).toBeUndefined();
+      expect(offersAdmin('memberのロール')).toBe(true);
+      expect(offersAdmin('招待するロール')).toBe(true);
+    });
+
+    it('Admin の招待の再送はオーナーにだけ出し、取り消しはどちらにも出す', () => {
+      invitationsData.value = (['Admin', 'Member'] as const).map((role) => ({
+        id: `invitation-${role}`,
+        tenant_id: TENANT_ID,
+        email: `${role}@example.com`,
+        role,
+        expires_at: '2999-01-08T00:00:00Z',
+        created_at: '2999-01-01T00:00:00Z',
+      }));
+      for (const [userId, resendable] of [
+        [ADMIN_ID, false],
+        [OWNER_ID, true],
+      ] as const) {
+        mountMembers(userId, rows);
+        expect(
+          wrapper.find('button[aria-label="Admin@example.comへ招待を送り直す"]').exists(),
+        ).toBe(resendable);
+        expect(
+          wrapper.find('button[aria-label="Member@example.comへ招待を送り直す"]').exists(),
+        ).toBe(true);
+        expect(
+          wrapper.find('button[aria-label="Admin@example.comへの招待を取り消す"]').exists(),
+        ).toBe(true);
+        wrapper.unmount();
+      }
+    });
+  });
+
+  describe('Admin を付ける前の本人確認', () => {
+    const gate = useReauthGate();
+
+    beforeEach(() => {
+      getReauthStatus.mockResolvedValue({
+        data: {
+          fresh: false,
+          expires_at: null,
+          remaining_secs: null,
+          window_secs: 300,
+          methods: { password: true, passkey: false, oauth: [] },
+        },
+      });
+      invitationsData.value = (['Admin', 'Member'] as const).map((role) => ({
+        id: `invitation-${role}`,
+        tenant_id: TENANT_ID,
+        email: `${role}@example.com`,
+        role,
+        expires_at: '2999-01-08T00:00:00Z',
+        created_at: '2999-01-01T00:00:00Z',
+      }));
+      mountMembers(OWNER_ID);
+    });
+
+    async function pickRole(label: string, role: string) {
+      pickerOption(pickerTrigger(wrapper.element, label), role).click();
+      await flushPromises();
+    }
+    async function invite() {
+      await wrapper.get('input[type="email"]').setValue('new@example.com');
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+    }
+    async function resend(role: string) {
+      await wrapper
+        .get(`button[aria-label="${role}@example.comへ招待を送り直す"]`)
+        .trigger('click');
+      await flushPromises();
+    }
+    async function answer(ok: boolean) {
+      expect(gate.state.resume).toEqual({ kind: 'grant-tenant-admin', tenantId: TENANT_ID });
+      expect(gate.state.open).toBe(true);
+      gate.finish(ok);
+      await flushPromises();
+    }
+
+    it('Admin への変更は、確かめてから送る。取り消したら送らず、ロールの表示も変えない', async () => {
+      await pickRole('memberのロール', 'Admin');
+      await answer(false);
+      expect(updateMutateAsync).not.toHaveBeenCalled();
+      expect(accessibleText(pickerTrigger(wrapper.element, 'memberのロール'))).toContain('Member');
+      expect(wrapper.find('p[role="alert"]').exists()).toBe(false);
+
+      await pickRole('memberのロール', 'Admin');
+      await answer(true);
+      expect(updateMutateAsync).toHaveBeenCalledExactlyOnceWith({
+        params: { path: { tenant_id: TENANT_ID, user_id: MEMBER_ID } },
+        body: { role: 'Admin' },
+      });
+    });
+
+    it('Admin の招待を取り消したら、送らずにアドレスを残す', async () => {
+      await pickRole('招待するロール', 'Admin');
+      await invite();
+      await answer(false);
+      expect(inviteMutateAsync).not.toHaveBeenCalled();
+      expect((wrapper.get('input[type="email"]').element as HTMLInputElement).value).toBe(
+        'new@example.com',
+      );
+      expect(wrapper.find('p[role="status"]').exists()).toBe(false);
+
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      await answer(true);
+      expect(inviteMutateAsync).toHaveBeenCalledExactlyOnceWith({
+        params: { path: { tenant_id: TENANT_ID } },
+        body: { email: 'new@example.com', role: 'Admin' },
+      });
+    });
+
+    it('Admin の招待の再送も確かめてから送る', async () => {
+      await resend('Admin');
+      await answer(false);
+      expect(resendMutateAsync).not.toHaveBeenCalled();
+      await resend('Admin');
+      await answer(true);
+      expect(resendMutateAsync).toHaveBeenCalledOnce();
+    });
+
+    it('Admin を付けない操作は確かめずに送る', async () => {
+      await pickRole('memberのロール', 'Viewer');
+      await pickRole('adminのロール', 'Member');
+      await invite();
+      await resend('Member');
+
+      expect(getReauthStatus).not.toHaveBeenCalled();
+      expect(updateMutateAsync).toHaveBeenCalledTimes(2);
+      expect(inviteMutateAsync).toHaveBeenCalledOnce();
+      expect(resendMutateAsync).toHaveBeenCalledOnce();
+    });
+
+    it('本人確認の状態を問えなければ、送らずに知らせる', async () => {
+      getReauthStatus.mockRejectedValue(new TypeError('Failed to fetch'));
+      await pickRole('memberのロール', 'Admin');
+      expect(updateMutateAsync).not.toHaveBeenCalled();
+      expect(wrapper.get('p[role="alert"]').text()).toContain(
+        '本人確認の状態を確かめられませんでした。',
+      );
+    });
+
+    it('連携で確かめて戻ったら、案内だけを出す', async () => {
+      wrapper.unmount();
+      window.sessionStorage.setItem(
+        REAUTH_RESUME_NOTICE,
+        JSON.stringify({ kind: 'grant-tenant-admin', tenantId: TENANT_ID, via: 'github' }),
+      );
+      mountMembers(OWNER_ID);
+      await flushPromises();
+
+      expect(wrapper.get('p[role="status"]').text()).toBe(
+        '本人確認ができました。もう一度操作してください。',
+      );
+      expect(updateMutateAsync).not.toHaveBeenCalled();
+      expect(inviteMutateAsync).not.toHaveBeenCalled();
+    });
+  });
+
+  it('アバターの画像があるメンバーは画像を、無いメンバーは頭文字を出す', () => {
+    const wrapper = mountMembers(ADMIN_ID, [
+      member(OWNER_ID, 'owner', 'Owner', 'human', 'https://example.test/owner.png'),
+      member(MEMBER_ID, 'member', 'Member'),
+    ]);
+    const rowOf = (username: string) => {
+      const row = wrapper.findAll('li').find((li) => li.find(`a`).text() === username);
+      if (!row) throw new Error(`row "${username}" not found`);
+      return row;
+    };
+
+    expect(rowOf('owner').get('img').attributes('src')).toBe('https://example.test/owner.png');
+    expect(rowOf('member').find('img').exists()).toBe(false);
+    expect(rowOf('member').get('[role=img]').text()).toBe('m');
   });
 
   it('Admin 本人の除名は塞ぐが、他のメンバーは外せる', async () => {
@@ -231,17 +457,24 @@ describe('TenantSettingsMembers', () => {
       '招待・ロール変更・所属の編集・除外',
       'BOT の管理',
       '共有プロジェクトの作成・設定変更・削除とメンバー・Webhook の管理',
-      'PAT の発行',
+      'テナントの設定の変更',
+      '2FA 強制の切り替えと PAT の一括失効',
+      '他人のコメントや添付などの整理',
+      '自分がメンバーに載っていないものには入れなくなります',
       'メンバーと Webhook の管理だけは続けられます',
+      'Admin に戻せるのはテナントオーナーだけです',
       '自分が Admin に戻るか、テナントオーナーか他の Admin が再送するまで承諾できなくなります',
     ]) {
       expect(text).toContain(lost);
     }
+    // PAT の発行は Member と Viewer にもできるので、降格で失うものに挙げない
+    expect(text).not.toContain('PAT の発行');
     await actionButton('キャンセル').trigger('click');
     expect(updateMutateAsync).not.toHaveBeenCalled();
     expect(pickerTrigger(wrapper.element, 'adminのロール').getAttribute('aria-label')).toBe(
       'adminのロール: Admin',
     );
+    const invalidate = vi.spyOn(QueryClient.prototype, 'invalidateQueries');
     await select();
     await actionButton('変更する').trigger('click');
     await flushPromises();
@@ -249,6 +482,11 @@ describe('TenantSettingsMembers', () => {
       params: { path: { tenant_id: TENANT_ID, user_id: ADMIN_ID } },
       body: { role: 'Member' },
     });
+    // 入れなくなったプロジェクトをサイドバーに残さない
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: ['get', '/v1/tenants/{tenant_id}/projects'],
+    });
+    invalidate.mockRestore();
     expect(wrapper.find('dialog[open]').exists()).toBe(false);
   });
 
@@ -355,7 +593,7 @@ describe('TenantSettingsMembers', () => {
 
   it('所属をダイアログから保存すると、部署・役職・チームだけを送る（role は送らない）', async () => {
     const wrapper = mountMembers(ADMIN_ID, [
-      member(OWNER_ID, 'owner', 'Admin'),
+      member(OWNER_ID, 'owner', 'Owner'),
       member(ADMIN_ID, 'admin', 'Admin'),
       { ...member(MEMBER_ID, 'member', 'Member'), department: '開発部', team: '基盤' },
     ]);
@@ -401,7 +639,7 @@ describe('TenantSettingsMembers', () => {
     wrapper.unmount();
     const reloaded = mountMembers(OWNER_ID, [
       {
-        ...member(OWNER_ID, 'owner', 'Admin'),
+        ...member(OWNER_ID, 'owner', 'Owner'),
         department: '経営企画',
         position: '代表',
         team: '役員',
@@ -419,6 +657,28 @@ describe('TenantSettingsMembers', () => {
     // 対照: 他のメンバーの操作は残っている
     expect(wrapper.find('button[aria-label="memberを外す"]').exists()).toBe(true);
     expect(wrapper.find('button[aria-label="memberの所属を編集"]').exists()).toBe(true);
+  });
+
+  it('Owner の行は Admin から見てもロールの選択と外すボタンを出さず、説明を出す', () => {
+    const wrapper = mountMembers(ADMIN_ID);
+    expect(wrapper.find('[aria-label="ownerのロール"]').exists()).toBe(false);
+    expect(wrapper.find('button[aria-label="ownerを外す"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('テナントの設定と削除を含む、すべての操作ができる');
+    // 対照: Member の行には選び手が出て、そこに Owner と Admin は並ばない
+    const options = pickerOptions(pickerTrigger(wrapper.element, 'memberのロール')).map((option) =>
+      accessibleText(option),
+    );
+    expect(options.some((name) => name.startsWith('Viewer'))).toBe(true);
+    expect(options.some((name) => name.startsWith('Admin'))).toBe(false);
+    expect(options.some((name) => name.startsWith('Owner'))).toBe(false);
+  });
+
+  it('一覧に本人の行を補わない（オーナーも API の行だけを出す）', () => {
+    const wrapper = mountMembers(OWNER_ID, [member(MEMBER_ID, 'member', 'Member')]);
+    expect(wrapper.findAll('li').some((li) => li.text().includes('(あなた)'))).toBe(false);
+    // 自分の行が無ければ管理者として扱わない
+    expect(wrapper.find('input[type="email"]').exists()).toBe(false);
+    expect(wrapper.find('button[aria-label="memberの所属を編集"]').exists()).toBe(false);
   });
 
   it('所属の編集ボタンは管理者にだけ出し、他人のオーナー行には出さない', () => {

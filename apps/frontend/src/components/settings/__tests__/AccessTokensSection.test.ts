@@ -1,16 +1,18 @@
 // テストケースの一覧（docs/dev/features/account-settings.md から移した）
 // - 一覧表示（伏せ字・スコープ数・期限・最終使用）、発行リクエストの内容（90 日既定・無期限）
-// - 名前とスコープの入力チェック、403 の表示、取り消しの確認ダイアログと失敗時の表示、オーナーのテナントが無い場合の無効化
+// - 名前とスコープの入力チェック、403 の表示（所属していないこと・2FA 強制の案内）、取り消しの確認ダイアログと失敗時の表示、所属するテナントが無い場合の無効化、Member と Viewer の発行
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
+import { Picker } from '@koyori-app/ui-vue';
 import AccessTokensSection from '../AccessTokensSection.vue';
 import type { components } from '@/generated/api';
 
 const USER_ID = '00000000-0000-0000-0000-000000000001';
 const OTHER_USER_ID = '00000000-0000-0000-0000-000000000002';
 const TENANT_ID = '11111111-1111-1111-1111-111111111111';
+const SECOND_TENANT_ID = '44444444-4444-4444-4444-444444444444';
 
 const user: components['schemas']['UserResponse'] = {
   id: USER_ID,
@@ -28,11 +30,29 @@ const user: components['schemas']['UserResponse'] = {
 function tenant(
   ownerId: string,
   memberRole: components['schemas']['TenantRole'] | null = null,
+  id = TENANT_ID,
+  name = 'Acme Inc',
+  guest = false,
 ): components['schemas']['TenantListItemResponse'] {
+  if (guest) {
+    // API と同じ形: 客分には owner_id・require_2fa・member_role を返さない
+    return {
+      id,
+      display_id: 'acme',
+      name,
+      description: '',
+      icon_url: '',
+      owner_id: null,
+      drive_quota_bytes: null,
+      require_2fa: null,
+      membership: 'Guest',
+      member_role: null,
+    };
+  }
   return {
-    id: TENANT_ID,
-    display_id: 'acme',
-    name: 'Acme Inc',
+    id,
+    display_id: id === TENANT_ID ? 'acme' : 'beta',
+    name,
     description: '',
     icon_url: '',
     owner_id: ownerId,
@@ -51,7 +71,7 @@ function token(
     id: '22222222-2222-2222-2222-222222222222',
     name: 'CLI on MacBook',
     token_last_four: '7f3a',
-    tenant_id: TENANT_ID,
+    tenant_ids: [TENANT_ID],
     project_ids: null,
     scopes: ['read:task', 'write:task', 'read:project'],
     expires_at: null,
@@ -66,7 +86,13 @@ type MockState = {
   tokens: components['schemas']['PersonalTokenResponse'][];
   tenantOwnerId?: string;
   tenantMemberRole?: components['schemas']['TenantRole'] | null;
+  /** true なら、プロジェクトだけに参加するテナント（membership が Guest）として返す */
+  tenantGuest?: boolean;
+  /** true なら、オーナーのテナントを 2 つ（Acme Inc・Beta LLC）返す */
+  twoTenants?: boolean;
   createStatus?: number;
+  /** 発行の失敗時に返す message（既定は 'error'） */
+  createMessage?: string;
   deleteStatus?: number;
 };
 
@@ -83,7 +109,15 @@ function stubFetch(state: MockState) {
     const pathname = new URL(req.url, 'http://localhost').pathname;
 
     if (req.method === 'GET' && pathname.endsWith('/v1/tenants')) {
-      return jsonResponse([tenant(state.tenantOwnerId ?? USER_ID, state.tenantMemberRole ?? null)]);
+      const ownerId = state.tenantOwnerId ?? USER_ID;
+      const memberRole = state.tenantMemberRole ?? null;
+      if (state.tenantGuest) {
+        return jsonResponse([tenant(OTHER_USER_ID, null, TENANT_ID, 'Acme Inc', true)]);
+      }
+      return jsonResponse([
+        tenant(ownerId, memberRole),
+        ...(state.twoTenants ? [tenant(ownerId, memberRole, SECOND_TENANT_ID, 'Beta LLC')] : []),
+      ]);
     }
     if (req.method === 'GET' && pathname.endsWith('/v1/personal_tokens')) {
       return jsonResponse(state.tokens);
@@ -91,8 +125,14 @@ function stubFetch(state: MockState) {
     if (req.method === 'POST' && pathname.endsWith('/v1/personal_tokens')) {
       const body = (await req.clone().json()) as Record<string, unknown>;
       createBodies.push(body);
-      if (state.createStatus) return jsonResponse({ message: 'error' }, state.createStatus);
-      const created = token({ name: String(body.name), token_last_four: 'b21c' });
+      if (state.createStatus) {
+        return jsonResponse({ message: state.createMessage ?? 'error' }, state.createStatus);
+      }
+      const created = token({
+        name: String(body.name),
+        token_last_four: 'b21c',
+        tenant_ids: body.tenant_ids as string[],
+      });
       state.tokens = [...state.tokens, created];
       return jsonResponse({ ...created, token: 'pat_plain-token-value' }, 201);
     }
@@ -185,7 +225,7 @@ describe('AccessTokensSection', () => {
     expect(wrapper.text()).toContain('トークンはまだありません。');
   });
 
-  it('発行フォームから name / tenant_id / scopes / expires_at(90日) を送る', async () => {
+  it('発行フォームから name / tenant_ids / scopes / expires_at(90日) を送る', async () => {
     const { createBodies } = stubFetch({ tokens: [] });
     const wrapper = mountSection();
     await flushPromises();
@@ -207,12 +247,13 @@ describe('AccessTokensSection', () => {
     expect(createBodies).toHaveLength(1);
     const body = createBodies[0] as {
       name: string;
-      tenant_id: string;
+      tenant_ids: string[];
       scopes: string[];
       expires_at: string;
     };
     expect(body.name).toBe('CI deploy');
-    expect(body.tenant_id).toBe(TENANT_ID);
+    // 候補が 1 つなら選択済み
+    expect(body.tenant_ids).toEqual([TENANT_ID]);
     expect(body.scopes).toEqual(['read:task', 'write:task']);
     // 既定の有効期限は 90 日
     const days = (new Date(body.expires_at).getTime() - new Date().getTime()) / 86400000;
@@ -326,8 +367,8 @@ describe('AccessTokensSection', () => {
     expect(wrapper.text()).toContain('スコープを 1 つ以上選択してください。');
   });
 
-  it('403 のときはオーナーと Admin に限ることを伝える', async () => {
-    stubFetch({ tokens: [], createStatus: 403 });
+  it('403 が理由を名指ししないとき（Origin の検査など）は、所属していないと言わず汎用の文を出す', async () => {
+    stubFetch({ tokens: [], createStatus: 403, createMessage: 'forbidden' });
     const wrapper = mountSection();
     await flushPromises();
 
@@ -340,7 +381,47 @@ describe('AccessTokensSection', () => {
     await wrapper.find('form').trigger('submit');
     await flushPromises();
 
-    expect(wrapper.text()).toContain('オーナーと Admin だけです。');
+    expect(wrapper.text()).toContain(
+      'トークンを発行できませんでした。時間をおいて再度お試しください。',
+    );
+    expect(wrapper.text()).not.toContain('所属していないため');
+  });
+
+  it('403 が tenant-membership-missing のときは所属していないことを伝える', async () => {
+    stubFetch({ tokens: [], createStatus: 403, createMessage: 'tenant-membership-missing' });
+    const wrapper = mountSection();
+    await flushPromises();
+
+    clickBodyButton('トークンを発行');
+    await flushPromises();
+
+    await wrapper.find('#token-name').setValue('CI deploy');
+    clickScopeCheckbox('read:task');
+    await flushPromises();
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain(
+      '選択したテナントに所属していないため、トークンを発行できません。',
+    );
+  });
+
+  it('403 が 2fa-setup-required のときは 2 段階認証の設定を促す', async () => {
+    stubFetch({ tokens: [], createStatus: 403, createMessage: '2fa-setup-required' });
+    const wrapper = mountSection();
+    await flushPromises();
+
+    clickBodyButton('トークンを発行');
+    await flushPromises();
+
+    await wrapper.find('#token-name').setValue('CI deploy');
+    clickScopeCheckbox('read:task');
+    await flushPromises();
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(wrapper.text()).toContain('2 段階認証を必須にしています');
+    expect(wrapper.text()).not.toContain('所属していないため');
   });
 
   it('取り消しは確認ダイアログを経て DELETE を送り、一覧から消す', async () => {
@@ -391,12 +472,15 @@ describe('AccessTokensSection', () => {
     expect(wrapper.text()).toContain('CLI on MacBook');
   });
 
-  it('オーナーでも Admin でもなければ、発行ボタンを無効にし理由を出す', async () => {
-    stubFetch({ tokens: [], tenantOwnerId: OTHER_USER_ID });
+  it('所属するテナントが無ければ、発行ボタンを無効にし理由を出す', async () => {
+    // プロジェクトだけに参加するテナント（Guest）は候補にならない
+    stubFetch({ tokens: [], tenantGuest: true });
     const wrapper = mountSection();
     await flushPromises();
 
-    expect(wrapper.text()).toContain('テナントオーナーと Admin だけです。');
+    expect(wrapper.text()).toContain(
+      'トークンを発行できるテナントがありません。テナントに所属すると発行できます。',
+    );
     expect(bodyButton('トークンを発行')?.disabled).toBe(true);
   });
 
@@ -412,12 +496,81 @@ describe('AccessTokensSection', () => {
     expect(wrapper.text()).toContain('Acme Inc');
   });
 
-  it('role が Admin の member なら発行ボタンが有効になる', async () => {
-    stubFetch({ tokens: [], tenantOwnerId: OTHER_USER_ID, tenantMemberRole: 'Admin' });
+  it('候補が 2 つ以上なら未選択で始まり、選ばずに送るとエラーを出して送らない', async () => {
+    const { createBodies } = stubFetch({ tokens: [], twoTenants: true });
     const wrapper = mountSection();
     await flushPromises();
 
-    expect(wrapper.text()).not.toContain('テナントオーナーと Admin だけです。');
-    expect(bodyButton('トークンを発行')?.disabled).toBe(false);
+    clickBodyButton('トークンを発行');
+    await flushPromises();
+
+    expect(wrapper.findComponent(Picker).props('selectedValues')).toEqual([]);
+
+    await wrapper.find('#token-name').setValue('CI deploy');
+    clickScopeCheckbox('read:task');
+    await flushPromises();
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(createBodies).toHaveLength(0);
+    expect(wrapper.text()).toContain('テナントを 1 つ以上選択してください。');
   });
+
+  it('テナントを 2 つ選ぶと tenant_ids に両方入り、一覧の行に両方の名前が出る', async () => {
+    const { createBodies } = stubFetch({ tokens: [], twoTenants: true });
+    const wrapper = mountSection();
+    await flushPromises();
+
+    clickBodyButton('トークンを発行');
+    await flushPromises();
+
+    await wrapper.find('#token-name').setValue('CI deploy');
+    clickScopeCheckbox('read:task');
+    const picker = wrapper.findComponent(Picker);
+    (picker.props('onSelectionChange') as (values: string[]) => void)([
+      TENANT_ID,
+      SECOND_TENANT_ID,
+    ]);
+    await flushPromises();
+    await wrapper.find('form').trigger('submit');
+    await flushPromises();
+
+    expect(createBodies).toHaveLength(1);
+    expect((createBodies[0] as { tenant_ids: string[] }).tenant_ids).toEqual([
+      TENANT_ID,
+      SECOND_TENANT_ID,
+    ]);
+    expect(wrapper.find('[data-testid="token-list"]').text()).toContain('Acme Inc、Beta LLC');
+  });
+
+  it('2 テナントのトークンは、取り消しダイアログにも両方の名前を出す', async () => {
+    stubFetch({ tokens: [token({ tenant_ids: [TENANT_ID, SECOND_TENANT_ID] })], twoTenants: true });
+    mountSection();
+    await flushPromises();
+
+    clickBodyButton('取り消し');
+    await flushPromises();
+
+    expect(document.body.textContent).toContain(
+      'テナント「Acme Inc、Beta LLC」の「CLI on MacBook」',
+    );
+  });
+
+  it.each(['Admin', 'Member', 'Viewer'] as const)(
+    'role が %s の member なら発行ボタンが有効になり、候補にそのテナントが出る',
+    async (role) => {
+      stubFetch({ tokens: [], tenantOwnerId: OTHER_USER_ID, tenantMemberRole: role });
+      const wrapper = mountSection();
+      await flushPromises();
+
+      expect(wrapper.text()).not.toContain('トークンを発行できるテナントがありません。');
+      expect(bodyButton('トークンを発行')?.disabled).toBe(false);
+
+      clickBodyButton('トークンを発行');
+      await flushPromises();
+
+      expect(wrapper.findComponent(Picker).props('selectedValues')).toEqual([TENANT_ID]);
+      expect(wrapper.text()).toContain('Acme Inc');
+    },
+  );
 });

@@ -370,7 +370,7 @@ async fn loopback_is_rejected_on_create_update_and_delivery_by_default() {
         .expect("store old destination");
     fx.create_task("送信しないタスク").await;
     assert_eq!(
-        job::webhook_delivery::send_pending_once(&job_state(&fx.app))
+        job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
             .await
             .expect("sweep"),
         0
@@ -403,7 +403,7 @@ async fn delivery_connection_errors_do_not_expose_discord_urls() {
     let id = fx.create_webhook(&url, &["task.created"], "discord").await;
     fx.create_task("接続に失敗するタスク").await;
     assert_eq!(
-        job::webhook_delivery::send_pending_once(&job_state(&fx.app))
+        job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
             .await
             .expect("sweep"),
         0
@@ -445,6 +445,87 @@ async fn rejects_unsafe_url_and_short_secret() {
         StatusCode::BAD_REQUEST,
         "短い secret は拒否する"
     );
+}
+
+/// 値の外の `format` は本文の読み取りで 422 になり、行を作らない・変えない。
+/// 省くと `json`。権限の無い利用者の正しい要求は 403 のまま。
+#[tokio::test]
+async fn format_outside_the_set_is_rejected_before_writing() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    let url = "https://203.0.113.10/hook";
+    let count = |fx: &Fixture| {
+        let db = fx.app.state.db.clone();
+        let project_id = fx.project_id;
+        async move {
+            webhooks::Entity::find()
+                .filter(webhooks::Column::ProjectId.eq(project_id))
+                .all(&db)
+                .await
+                .expect("load webhooks")
+                .len()
+        }
+    };
+
+    let res = fx
+        .app
+        .post_json_with_session(
+            &fx.webhooks_path(),
+            serde_json::json!({"url": url, "secret": SECRET, "events": ["task.created"], "format": "xml"}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(count(&fx).await, 0, "拒否した作成は行を作らない");
+
+    // 対照: discord と、省いたときの json
+    let discord = fx.create_webhook(url, &["task.created"], "discord").await;
+    let res = fx
+        .app
+        .post_json_with_session(
+            &fx.webhooks_path(),
+            serde_json::json!({"url": url, "secret": SECRET, "events": ["task.created"]}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let omitted: serde_json::Value = res.json().await.expect("json");
+    assert_eq!(omitted["format"], "json");
+
+    let res = fx
+        .app
+        .put_json_with_session(
+            &format!("{}/{discord}", fx.webhooks_path()),
+            serde_json::json!({"format": "xml"}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        fx.webhook(discord).await.format,
+        webhooks::WebhookFormat::Discord,
+        "拒否した更新は行を変えない"
+    );
+    let res = fx
+        .app
+        .put_json_with_session(
+            &format!("{}/{discord}", fx.webhooks_path()),
+            serde_json::json!({"format": "json"}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let updated: serde_json::Value = res.json().await.expect("json");
+    assert_eq!(updated["format"], "json");
+
+    // 422 が権限の検査を置き換えていない
+    fx.login(&member).await;
+    let res = fx
+        .app
+        .post_json_with_session(
+            &fx.webhooks_path(),
+            serde_json::json!({"url": url, "secret": SECRET, "events": ["task.created"], "format": "discord"}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    fx.login(&owner).await;
+    assert_eq!(count(&fx).await, 2);
 }
 
 /// 他プロジェクトの Webhook ID は 404（存在を漏らさない）。
@@ -526,13 +607,6 @@ async fn review_round_enqueues_one_delivery() {
     );
     assert!(delivery.payload["project"]["key"].is_string());
     assert!(fx.deliveries(unsubscribed).await.is_empty());
-
-    // 届かない宛先の配信を残すと、他のテストの掃き出しが送信の timeout を待つ
-    webhooks::Entity::delete_many()
-        .filter(webhooks::Column::ProjectId.eq(fx.project_id))
-        .exec(&fx.app.state.db)
-        .await
-        .expect("cleanup webhooks");
 }
 
 /// 2xx で配信済みになり、署名ヘッダは HMAC-SHA256(secret, 本文) と一致する。
@@ -545,7 +619,7 @@ async fn delivers_json_with_signature() {
         .await;
     fx.create_task("署名を確かめる").await;
 
-    job::webhook_delivery::send_pending_once(&job_state(&fx.app))
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
         .await
         .expect("sweep");
 
@@ -592,7 +666,7 @@ async fn failure_schedules_retry_with_backoff() {
     fx.create_task("失敗する").await;
 
     let before = chrono::Utc::now();
-    job::webhook_delivery::send_pending_once(&job_state(&fx.app))
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
         .await
         .expect("sweep");
 
@@ -636,7 +710,7 @@ async fn five_exhausted_deliveries_deactivate_webhook() {
                 active.update(&fx.app.state.db).await.expect("advance");
             }
         }
-        job::webhook_delivery::send_pending_once(&state)
+        job::webhook_delivery::send_pending_for_project(&state, fx.project_id)
             .await
             .expect("sweep");
     }
@@ -721,15 +795,18 @@ async fn concurrent_success_and_fifth_failure_keep_webhook_active() {
         .mount(&server)
         .await;
 
+    let project_id = fx.project_id;
     let first_state = job_state(&fx.app);
-    let first =
-        tokio::spawn(async move { job::webhook_delivery::send_pending_once(&first_state).await });
+    let first = tokio::spawn(async move {
+        job::webhook_delivery::send_pending_for_project(&first_state, project_id).await
+    });
     tokio::time::timeout(Duration::from_secs(5), ready.notified())
         .await
         .expect("first delivery started");
     let second_state = job_state(&fx.app);
-    let second =
-        tokio::spawn(async move { job::webhook_delivery::send_pending_once(&second_state).await });
+    let second = tokio::spawn(async move {
+        job::webhook_delivery::send_pending_for_project(&second_state, project_id).await
+    });
     first.await.expect("first worker").expect("first sweep");
     second.await.expect("second worker").expect("second sweep");
 
@@ -771,7 +848,7 @@ async fn webhook_delete_releases_pending_delivery_without_deadlock() {
     // DELETE が親行を掴んだ後、ワーカーが子行を拾う順を再現する。
     tokio::time::timeout(
         Duration::from_secs(5),
-        job::webhook_delivery::send_pending_once(&job_state(&fx.app)),
+        job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id),
     )
     .await
     .expect("worker must skip locked webhook")
@@ -840,7 +917,7 @@ async fn discord_format_sends_content_and_embeds_without_signature() {
         .await;
     fx.create_task("Discord に流す").await;
 
-    job::webhook_delivery::send_pending_once(&job_state(&fx.app))
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
         .await
         .expect("sweep");
 
@@ -869,7 +946,7 @@ async fn redeliver_creates_new_delivery() {
         .create_webhook(&server.uri(), &["task.created"], "json")
         .await;
     fx.create_task("再送する").await;
-    job::webhook_delivery::send_pending_once(&job_state(&fx.app))
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
         .await
         .expect("sweep");
     let original = fx.deliveries(id).await.remove(0);
@@ -981,5 +1058,345 @@ async fn tenant_admin_can_create_webhooks() {
         created.status(),
         StatusCode::CREATED,
         "テナント Admin は作れる"
+    );
+}
+
+/// プロジェクトに絞った掃き出しは、他のプロジェクトの配信に触れない（TASK-487）。
+/// 共有 DB では、他の試験が残した届かない宛先の配信がこれに当たる。
+#[tokio::test]
+async fn sweep_for_a_project_leaves_other_projects_deliveries() {
+    let other = setup().await;
+    // 閉じたポート。送れば接続の拒否で attempt が進む
+    let unreachable = other
+        .create_webhook("http://127.0.0.1:1/hook", &["task.created"], "json")
+        .await;
+    other.create_task("残す配信").await;
+
+    let fx = setup().await;
+    let server = mock_server(200).await;
+    let id = fx
+        .create_webhook(&server.uri(), &["task.created"], "json")
+        .await;
+    fx.create_task("届く配信").await;
+
+    let sent = job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep");
+    assert_eq!(sent, 1);
+    assert!(fx.deliveries(id).await[0].delivered_at.is_some());
+    assert_eq!(server.received_requests().await.expect("requests").len(), 1);
+    let left = other.deliveries(unreachable).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].attempt, 0, "他のプロジェクトの配信は拾わない");
+    assert!(left[0].next_attempt_at.is_some());
+
+    // 対照: 自分のプロジェクトとして掃き出せば拾う
+    let sent =
+        job::webhook_delivery::send_pending_for_project(&job_state(&other.app), other.project_id)
+            .await
+            .expect("sweep other");
+    assert_eq!(sent, 0);
+    assert_eq!(other.deliveries(unreachable).await[0].attempt, 1);
+}
+
+async fn link_discord(db: &sea_orm::DatabaseConnection, user_id: Uuid, discord_id: &str) {
+    let now = chrono::Utc::now().into();
+    entity::oauth_connections::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        user_id: Set(user_id),
+        provider: Set("discord".into()),
+        provider_user_id: Set(discord_id.into()),
+        provider_email: Set(None),
+        instance_url: Set(None),
+        access_token_enc: Set(None),
+        refresh_token_enc: Set(None),
+        token_expires_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+        provider_login: Set(Some(format!("u_{discord_id}"))),
+    }
+    .insert(db)
+    .await
+    .expect("insert discord connection");
+}
+
+/// レビューイベントの Discord Webhook は、連携済みで通知設定の `discord_mention` が有効な
+/// 関係者（操作者を除く）だけをメンションし、`format=json` の payload には Discord ID を混ぜない。
+#[tokio::test]
+async fn discord_review_webhooks_mention_opted_in_participants_excluding_actor() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    let subscriber = fx.app.insert_user_default().await;
+    let unlinked = fx.app.insert_user_default().await;
+    for extra in [&subscriber, &unlinked] {
+        crate::common::ensure_tenant_member_for_project(&fx.app.state.db, fx.project_id, extra.id)
+            .await;
+        let added = fx
+            .app
+            .post_json_with_session(
+                &format!(
+                    "/v1/tenants/{}/projects/{}/members",
+                    fx.tenant_id, fx.project_id
+                ),
+                serde_json::json!({"user_id": extra.id, "role": "Member"}),
+            )
+            .await;
+        assert_eq!(added.status(), StatusCode::CREATED);
+    }
+
+    let owner_discord = format!(
+        "1111111111{:08}",
+        Uuid::new_v4().as_fields().0 % 100_000_000
+    );
+    let member_discord = format!(
+        "2222222222{:08}",
+        Uuid::new_v4().as_fields().0 % 100_000_000
+    );
+    let sub_discord = format!(
+        "3333333333{:08}",
+        Uuid::new_v4().as_fields().0 % 100_000_000
+    );
+    link_discord(&fx.app.state.db, owner.id, &owner_discord).await;
+    link_discord(&fx.app.state.db, member.id, &member_discord).await;
+    link_discord(&fx.app.state.db, subscriber.id, &sub_discord).await;
+
+    let settings_path = format!("/v1/users/me/notification-settings/{}", fx.project_id);
+    for user in [&subscriber, &unlinked] {
+        fx.login(user).await;
+        let res = fx
+            .app
+            .put_json_with_session(
+                &settings_path,
+                serde_json::json!({
+                    "email_events": [],
+                    "in_app_events": ["review_round_any"],
+                }),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    fx.login(&owner).await;
+    let discord_server = mock_server(204).await;
+    let json_server = mock_server(200).await;
+    let events = ["review.round_created", "review.finding_changed"];
+    let discord_hook = fx
+        .create_webhook(&discord_server.uri(), &events, "discord")
+        .await;
+    let _json_hook = fx.create_webhook(&json_server.uri(), &events, "json").await;
+
+    let reviews_path = format!(
+        "/v1/tenants/{}/projects/{}/reviews",
+        fx.tenant_id, fx.project_id
+    );
+    let findings_path = format!(
+        "/v1/tenants/{}/projects/{}/review-findings",
+        fx.tenant_id, fx.project_id
+    );
+
+    // 1. owner が R1 を起票 → 購読者（subscriber）だけメンションされ、起票者（owner）と未連携（unlinked）は入らない
+    let created = fx
+        .app
+        .post_json_with_session(
+            &reviews_path,
+            serde_json::json!({
+                "pr_number": 619,
+                "head_sha": "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e",
+                "summary": "R1 総評",
+                "findings": [{"severity": "high", "title": "指摘 1", "body": "詳細"}],
+            }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let finding_id = created.json::<serde_json::Value>().await.expect("json")["findings"][0]["id"]
+        .as_str()
+        .expect("finding id")
+        .to_string();
+
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep r1");
+
+    let discord_reqs = discord_server.received_requests().await.expect("discord");
+    assert_eq!(discord_reqs.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&discord_reqs[0].body).expect("json");
+    assert!(
+        body["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("<@{sub_discord}> [Koyori] PR #619")),
+        "{body}"
+    );
+    assert!(!body["content"].as_str().unwrap().contains(&owner_discord));
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": [sub_discord]})
+    );
+
+    // format=json の送信本文と保存された payload には Discord の利用者 ID を出さない
+    let json_reqs = json_server.received_requests().await.expect("json reqs");
+    assert_eq!(json_reqs.len(), 1);
+    let raw_json = String::from_utf8_lossy(&json_reqs[0].body);
+    assert!(!raw_json.contains(&sub_discord), "{raw_json}");
+    assert!(
+        !fx.deliveries(discord_hook).await[0]
+            .payload
+            .to_string()
+            .contains(&sub_discord)
+    );
+
+    // 2. member が指摘を fixed に更新 → レビュワー（owner）だけメンションされ、操作者（member）と購読者（subscriber）は入らない
+    fx.login(&member).await;
+    let patched = fx
+        .app
+        .patch_json_with_session(
+            &format!("{findings_path}/{finding_id}"),
+            serde_json::json!({"state": "fixed"}),
+        )
+        .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+
+    // 配信までに操作者（member）が名前を変え、レビュワー（owner）がその旧名を使っても、
+    // 操作者はユーザー名ではなく配信に積んだ利用者 ID で除く（users.username は一意でない）
+    let rename = |id: Uuid, name: String| {
+        let db = fx.app.state.db.clone();
+        async move {
+            entity::users::ActiveModel {
+                id: Set(id),
+                username: Set(name),
+                ..Default::default()
+            }
+            .update(&db)
+            .await
+            .expect("rename");
+        }
+    };
+    let username = |id: Uuid| {
+        let db = fx.app.state.db.clone();
+        async move {
+            entity::users::Entity::find_by_id(id)
+                .one(&db)
+                .await
+                .expect("user")
+                .expect("user")
+                .username
+        }
+    };
+    let (owner_name, member_name) = (username(owner.id).await, username(member.id).await);
+    rename(member.id, format!("renamed-{member_name}")).await;
+    rename(owner.id, member_name.clone()).await;
+
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep fixed");
+    rename(owner.id, owner_name).await;
+    rename(member.id, member_name).await;
+
+    let discord_reqs = discord_server.received_requests().await.expect("discord");
+    assert_eq!(discord_reqs.len(), 2);
+    let body: serde_json::Value = serde_json::from_slice(&discord_reqs[1].body).expect("json");
+    assert!(
+        body["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("<@{owner_discord}> [Koyori]")),
+        "{body}"
+    );
+    assert!(!body["content"].as_str().unwrap().contains(&member_discord));
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": [owner_discord]})
+    );
+
+    // 3. subscriber が discord_mention を OFF にし、owner が R2 を起票 →
+    //    関係者になった member（既定 ON）はメンションされ、OFF にした subscriber は除外される
+    fx.login(&subscriber).await;
+    let off = fx
+        .app
+        .put_json_with_session(
+            &settings_path,
+            serde_json::json!({
+                "email_events": [],
+                "in_app_events": ["review_round_any"],
+                "discord_mention": false,
+            }),
+        )
+        .await;
+    assert_eq!(off.status(), StatusCode::OK);
+
+    fx.login(&owner).await;
+    let created_r2 = fx
+        .app
+        .post_json_with_session(
+            &reviews_path,
+            serde_json::json!({
+                "pr_number": 619,
+                "head_sha": "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e",
+                "summary": "R2 総評",
+                "findings": [{"severity": "low", "title": "指摘 2", "body": "詳細"}],
+            }),
+        )
+        .await;
+    assert_eq!(created_r2.status(), StatusCode::CREATED);
+
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep r2");
+
+    let discord_reqs = discord_server.received_requests().await.expect("discord");
+    assert_eq!(discord_reqs.len(), 3);
+    let body: serde_json::Value = serde_json::from_slice(&discord_reqs[2].body).expect("json");
+    assert!(
+        body["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("<@{member_discord}> [Koyori] PR #619")),
+        "{body}"
+    );
+    assert!(!body["content"].as_str().unwrap().contains(&sub_discord));
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": [member_discord]})
+    );
+
+    // 4. member も discord_mention を OFF にしたあと owner が指摘を verified に更新 → 誰もメンションされない
+    fx.login(&member).await;
+    let off_member = fx
+        .app
+        .put_json_with_session(
+            &settings_path,
+            serde_json::json!({
+                "email_events": [],
+                "in_app_events": ["review_finding_changed"],
+                "discord_mention": false,
+            }),
+        )
+        .await;
+    assert_eq!(off_member.status(), StatusCode::OK);
+
+    fx.login(&owner).await;
+    let verified = fx
+        .app
+        .patch_json_with_session(
+            &format!("{findings_path}/{finding_id}"),
+            serde_json::json!({"state": "verified"}),
+        )
+        .await;
+    assert_eq!(verified.status(), StatusCode::OK);
+
+    job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+        .await
+        .expect("sweep verified");
+
+    let discord_reqs = discord_server.received_requests().await.expect("discord");
+    assert_eq!(discord_reqs.len(), 4);
+    let body: serde_json::Value = serde_json::from_slice(&discord_reqs[3].body).expect("json");
+    assert!(
+        body["content"].as_str().unwrap().starts_with("[Koyori]"),
+        "{body}"
+    );
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": []})
     );
 }

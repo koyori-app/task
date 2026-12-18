@@ -12,6 +12,9 @@ import {
   resolveMentionAutocompleteTooltipParent,
   setMentionNames,
 } from '@/lib/comment-mention-extensions';
+import type { UploadedFile } from '@/lib/drive-upload';
+import { ignoreRepeatedModEnter } from '@/lib/mod-enter-repeat';
+import { pasteUploadExtensions, resetPasteUploads } from '@/lib/paste-upload-extension';
 
 /**
  * コメント用の入力欄（CodeMirror 6）。
@@ -26,6 +29,8 @@ import {
  * 手で打った `@name`（候補から選ばなかった物）は素の文字のままで、メンションにはならない。
  *
  * IME の変換中は候補を確定しない（Enter は変換の確定に使われるため、変換中は補完へ渡さない）。
+ *
+ * Mod-Enter（Mac は Ctrl-Enter も）で `submit` を emit する（変換中と disabled の間は送らない）。
  *
  * SSR しない: CodeMirror は DOM を要求するため、マウント後にクライアントで組み立てる
  * （MarkdownEditor と同じ。器の div は常に出るのでレイアウトは前後で変わらない）。
@@ -46,6 +51,16 @@ const props = withDefaults(
     candidates?: readonly MentionCandidate[];
     /** 本文に出る印の id から引ける表示情報（API の `mentions`） */
     mentions?: MentionTable;
+    /**
+     * 貼り付けたファイルを上げる関数。渡した時だけ、ファイルの貼り付けを受けて本文に行を入れる
+     * （`useProjectFileUpload` で作る）。省略すれば貼り付けは文字だけを扱う
+     */
+    uploadFile?: (file: File, signal: AbortSignal) => Promise<UploadedFile>;
+    /**
+     * 貼り付けの宛先を表す値（タスクとスレッドなど）。変わったら進行中のアップロードを捨てる。
+     * 部品を使い回して宛先だけ替える所で、前の宛先の結果が今の本文に入らないようにする
+     */
+    uploadScope?: string;
   }>(),
   {
     placeholder: '',
@@ -55,11 +70,17 @@ const props = withDefaults(
     bare: false,
     candidates: () => [],
     mentions: () => ({}),
+    uploadFile: undefined,
+    uploadScope: undefined,
   },
 );
 
 const emit = defineEmits<{
   'update:modelValue': [value: string];
+  /** 貼り付けたファイルを上げている最中か。呼び出し側は true の間、送信・保存を止める */
+  'update:uploading': [value: boolean];
+  /** Mod-Enter。呼び出し側は送信・保存する */
+  submit: [];
 }>();
 
 const host = useTemplateRef<HTMLDivElement>('host');
@@ -70,23 +91,48 @@ let mentionTooltipParent: HTMLElement | null = null;
 /** 印の id を札の字へ引く表。候補（選んだばかりの者）を先に、API の表で上書きする。 */
 const nameTable = computed<MentionTable>(() => nameTableOf(props.candidates, props.mentions));
 
+/** Mod-Enter（Mac は Ctrl-Enter も）。変換中と disabled の間は送らず、空行も入れない */
+function submitFromKey(target: EditorView): boolean {
+  if (target.composing || props.disabled) return true;
+  emit('submit');
+  return true;
+}
+
 function extensions(): Extension[] {
   if (!mentionTooltipParent) {
     throw new Error('CommentEditor: mentionTooltipParent is unset');
   }
   return [
     history(),
+    // メンションの paste より先に見るため、前に置く
+    ...(props.uploadFile
+      ? [
+          pasteUploadExtensions({
+            upload: (file, signal) => props.uploadFile!(file, signal),
+            disabled: () => props.disabled,
+            onUploadingChange: (value) => emit('update:uploading', value),
+          }),
+        ]
+      : []),
     ...mentionExtensions({
       tooltipParent: mentionTooltipParent,
       candidates: () => props.candidates,
       names: nameTable.value,
       disabled: () => props.disabled,
     }),
-    keymap.of([...defaultKeymap, ...historyKeymap]),
+    ignoreRepeatedModEnter,
+    // 既定の Mod-Enter（空行の挿入）より先に置く（先に登録した束が優先される）
+    keymap.of([
+      { key: 'Mod-Enter', run: submitFromKey },
+      { mac: 'Ctrl-Enter', run: submitFromKey },
+      ...defaultKeymap,
+      ...historyKeymap,
+    ]),
     EditorView.lineWrapping,
     theme,
+    // disabled の間も editable は保ち、readOnly だけで編集を止める。contenteditable を外すと
+    // フォーカスが body へ落ち、キーで送った直後の打鍵が一覧の単打ショートカット（T など）に届く
     EditorState.readOnly.of(props.disabled),
-    EditorView.editable.of(!props.disabled),
     ...(props.placeholder ? [placeholderExt(props.placeholder)] : []),
     EditorView.contentAttributes.of({
       ...(props.ariaLabel ? { 'aria-label': props.ariaLabel } : {}),
@@ -103,7 +149,11 @@ function extensions(): Extension[] {
 
 /** 器 (Tailwind) に枠を任せ、CodeMirror 側は寸法・余白・札の見た目だけ持つ */
 const theme = EditorView.theme({
-  '&': { height: '100%', backgroundColor: 'transparent', color: 'inherit', fontSize: 'inherit' },
+  // `&` はテーマ class を持つ要素すべてに当たり、候補の箱の器（tooltipParent の直下に CodeMirror が作る
+  // 空の div）にも付く。高さは編集器本体（.cm-editor）だけに与え、dialog の中で器が dialog と同じ
+  // 高さの空白になって dialog 自体がスクロールしないようにする（TASK-505）
+  '&.cm-editor': { height: '100%' },
+  '&': { backgroundColor: 'transparent', color: 'inherit', fontSize: 'inherit' },
   '&.cm-focused': { outline: 'none' },
   '.cm-content': { padding: '0.5rem 0.75rem', caretColor: 'var(--foreground)' },
   '.cm-line': { padding: '0' },
@@ -136,7 +186,18 @@ watch(
     // 自分が emit した値が戻ってきただけなら触らない（caret が末尾へ飛ぶのを防ぐ）
     if (next === lastEmitted) return;
     if (next === view.state.doc.toString()) return;
+    // 外から本文が差し替わったら、前の本文への貼り付けは捨てる
+    resetPasteUploads(view);
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: next } });
+  },
+);
+
+// 宛先が替わったら進行中の貼り付けを捨てる。空の下書き同士の切り替えでは本文が '' のままで、
+// 上の watch に当たらない
+watch(
+  () => props.uploadScope,
+  () => {
+    if (view) resetPasteUploads(view);
   },
 );
 
@@ -145,14 +206,17 @@ watch(nameTable, (table) => {
   if (view) setMentionNames(view, table);
 });
 
-// disabled / placeholder の変更は state ごと作り直す（MarkdownEditor と同じ理由）
-watch(
-  () => [props.disabled, props.placeholder],
-  () => {
-    if (!view) return;
-    view.setState(EditorState.create({ doc: props.modelValue, extensions: extensions() }));
-  },
-);
+// disabled / placeholder の変更は state ごと作り直す（MarkdownEditor と同じ理由）。
+// uploadFile の有無も同じ（テナントとプロジェクトが mount の後で分かる所で、拡張を足し直す）。
+// 関数が入れ替わっただけ（上げる先のプロジェクトが替わった）では作り直さないよう、有無だけを見る
+// caret の位置は引き継ぐ。送信・保存が失敗して下書きが残った時に、続きが先頭に入らないようにする
+// （本文が外から差し替わっていたら位置が合わないので、同じ本文の時だけ）
+watch([() => props.disabled, () => props.placeholder, () => !!props.uploadFile], () => {
+  if (!view) return;
+  const doc = props.modelValue;
+  const selection = doc === view.state.doc.toString() ? view.state.selection : undefined;
+  view.setState(EditorState.create({ doc, selection, extensions: extensions() }));
+});
 
 function focus() {
   view?.focus();
@@ -175,7 +239,7 @@ defineExpose({ focus, openMentionPicker });
     :class="[
       bare
         ? ''
-        : 'border-input focus-within:border-ring focus-within:ring-ring/50 dark:bg-input/30 rounded-md border shadow-xs transition-[color,box-shadow] focus-within:ring-[3px]',
+        : 'border-input focus-within:border-ring focus-within:ring-ring/50 rounded-md border shadow-xs transition-[color,box-shadow] focus-within:ring-[3px]',
       minHeightClass,
       disabled ? 'cursor-not-allowed opacity-50' : '',
     ]"

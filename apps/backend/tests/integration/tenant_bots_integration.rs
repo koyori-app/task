@@ -72,12 +72,13 @@ async fn tenant_bots_identity_bounds_admin_only_and_self_minting() {
     assert_eq!(identity["account_kind"], "bot");
     assert_eq!(identity["user_id"], bot.to_string());
     assert_eq!(identity["tenant_id"], tenant.tenant_id.to_string());
+    assert_eq!(identity["tenant_ids"], json!([tenant.tenant_id]));
     assert_eq!(identity["allowed_project_ids"], json!([tenant.project_id]));
     // BOT Admin でも自分の PAT から鍵を増やせない。
     let own = app
         .post_json_with_bearer(
             "/v1/personal_tokens",
-            json!({"name":"multiply", "tenant_id":tenant.tenant_id,"scopes":["api"]}),
+            json!({"name":"multiply", "tenant_ids":[tenant.tenant_id],"scopes":["api"]}),
             &token,
         )
         .await;
@@ -331,7 +332,7 @@ async fn tenant_bots_existing_sessions_and_interactive_entrypoints_rejected() {
         .unwrap()
         .unwrap();
     let mut active: users::ActiveModel = user.into();
-    active.account_kind = Set("bot".into());
+    active.account_kind = Set(entity::users::AccountKind::Bot);
     active.bot_tenant_id = Set(Some(tenant.tenant_id));
     active.password_hash = Set(None);
     active.email = Set(format!("{}@bots.task.invalid", owner.id));
@@ -404,7 +405,7 @@ async fn tenant_bots_oauth_existing_connection_cannot_issue_session() {
         .unwrap()
         .unwrap();
     let mut active: users::ActiveModel = user.into();
-    active.account_kind = Set("bot".into());
+    active.account_kind = Set(entity::users::AccountKind::Bot);
     active.bot_tenant_id = Set(Some(tenant.tenant_id));
     active.email = Set(format!("{user_id}@bots.task.invalid"));
     active.password_hash = Set(None);
@@ -647,7 +648,7 @@ async fn tenant_bots_passkey_with_valid_signature_cannot_issue_session() {
                 .unwrap()
                 .unwrap();
             let mut active: users::ActiveModel = user.into();
-            active.account_kind = Set("bot".into());
+            active.account_kind = Set(entity::users::AccountKind::Bot);
             active.bot_tenant_id = Set(Some(tenant.tenant_id));
             active.email = Set(format!("{}@bots.task.invalid", owner.id));
             active.password_hash = Set(None);
@@ -836,7 +837,9 @@ async fn tenant_bots_owner_bulk_revocation_also_records_token_audit() {
         .unwrap()
         .unwrap();
     assert_eq!(audit.actor_id, Some(owner.id));
-    assert!(audit.metadata.unwrap().get("token_id").is_some());
+    let metadata = audit.metadata.unwrap();
+    assert!(metadata.get("token_id").is_some());
+    assert_eq!(metadata["tenant_id"], serde_json::json!(tenant.tenant_id));
 }
 
 async fn require_2fa(app: &TestApp, tenant_id: Uuid) {
@@ -866,7 +869,7 @@ async fn tenant_bots_pat_is_exempt_from_tenant_2fa_but_human_pat_is_not() {
     let human_token = insert_personal_token_for_test(
         &app.state.db,
         owner.id,
-        tenant.tenant_id,
+        &[tenant.tenant_id],
         &app.state.settings.personal_token_secret,
         vec![Scope::ReadProject],
         None,
@@ -1022,6 +1025,25 @@ async fn tenant_bots_role_is_capped_at_member() {
         "BOT を Admin でテナントへ加える",
     )
     .await;
+    // Owner も BOT には渡せない（作成・昇格・追加のどれも同じ理由で断る）
+    assert_role_too_strong(
+        app.post_json_with_session(&bots, json!({"username": "owner-bot", "role": "Owner"}))
+            .await,
+        "Owner の BOT を作る",
+    )
+    .await;
+    assert_role_too_strong(
+        app.put_json_with_session(&format!("{members}/{bot}"), json!({"role": "Owner"}))
+            .await,
+        "BOT をテナントの Owner へ上げる",
+    )
+    .await;
+    assert_role_too_strong(
+        app.post_json_with_session(&members, json!({"user_id": bot, "role": "Owner"}))
+            .await,
+        "BOT を Owner でテナントへ加える",
+    )
+    .await;
     assert_eq!(
         app.put_json_with_session(&format!("{members}/{bot}"), json!({"role": "Viewer"}))
             .await
@@ -1143,7 +1165,6 @@ async fn tenant_bots_cannot_create_personal_project() {
     let personal_of = |user_id: Uuid| {
         entity::projects::Entity::find()
             .filter(entity::projects::Column::TenantId.eq(tenant.tenant_id))
-            .filter(entity::projects::Column::IsPersonal.eq(true))
             .filter(entity::projects::Column::PersonalOwnerId.eq(user_id))
             .count(&app.state.db)
     };
@@ -1162,7 +1183,7 @@ async fn tenant_bots_cannot_create_personal_project() {
     let human_token = insert_personal_token_for_test(
         &app.state.db,
         owner.id,
-        tenant.tenant_id,
+        &[tenant.tenant_id],
         &app.state.settings.personal_token_secret,
         vec![Scope::ReadProject],
         None,
@@ -1189,7 +1210,7 @@ async fn tenant_bots_pat_bound_to_foreign_tenant_is_rejected_at_authentication()
     let own = insert_personal_token_for_test(
         &app.state.db,
         bot,
-        tenant.tenant_id,
+        &[tenant.tenant_id],
         &secret,
         vec![Scope::ReadProject],
         None,
@@ -1204,7 +1225,7 @@ async fn tenant_bots_pat_bound_to_foreign_tenant_is_rejected_at_authentication()
     let foreign_token = insert_personal_token_for_test(
         &app.state.db,
         bot,
-        foreign.tenant_id,
+        &[foreign.tenant_id],
         &secret,
         vec![Scope::ReadProject],
         None,
@@ -1212,6 +1233,22 @@ async fn tenant_bots_pat_bound_to_foreign_tenant_is_rejected_at_authentication()
     .await;
     assert_eq!(
         app.get_with_bearer("/v1/personal_tokens/me", &foreign_token)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // 所属テナントを含んでいても、複数に結び付いた BOT の PAT は通さない
+    let both_token = insert_personal_token_for_test(
+        &app.state.db,
+        bot,
+        &[tenant.tenant_id, foreign.tenant_id],
+        &secret,
+        vec![Scope::ReadProject],
+        None,
+    )
+    .await;
+    assert_eq!(
+        app.get_with_bearer("/v1/personal_tokens/me", &both_token)
             .await
             .status(),
         StatusCode::FORBIDDEN

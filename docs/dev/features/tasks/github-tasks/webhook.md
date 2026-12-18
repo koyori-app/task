@@ -2,7 +2,7 @@
 title: Git ホスティング連携の Webhook
 description: ホストの Webhook を受け、正規化して PR・コミット・ブランチのリンクとマージ時の自動完了へつなぐ処理
 status: partial
-updated: 2026-11-04
+updated: 2026-12-07
 slug: dev/features/tasks/github-tasks/webhook
 sidebar:
   order: 1
@@ -10,7 +10,7 @@ sidebar:
 
 ## 概要
 
-[Git ホスティング連携](/dev/features/tasks/github-tasks)のうち、ホストの Webhook を受けてタスク側の処理へ渡す部分を書く。受信エンドポイントで署名検証と正規化を行い、受信記録とジョブ投入を 1 トランザクションで確定し、ジョブが PR・コミット・ブランチのリンクとマージ時の自動完了を処理する。実装済みのホストは GitHub である。列の定義と判断の理由は親ページの[データ](/dev/features/tasks/github-tasks#データ)と[決定の記録](/dev/features/tasks/github-tasks#決定の記録)の節に書く。
+[Git ホスティング連携](/dev/features/tasks/github-tasks)のうち、ホストの Webhook を受けてタスク側の処理へ渡す部分を書く。受信エンドポイントで署名検証と正規化を行い、受信記録とジョブ投入を 1 トランザクションで確定し、ジョブが PR・コミット・ブランチのリンクとマージ時の自動完了を処理する。実装済みのホストは GitHub と Forgejo である。列の定義と判断の理由は親ページの[データ](/dev/features/tasks/github-tasks#データ)と[決定の記録](/dev/features/tasks/github-tasks#決定の記録)の節に書く。
 
 ## 振る舞い
 
@@ -21,15 +21,17 @@ sidebar:
 | ホスト | エンドポイント | 署名検証 | 備考 |
 |---|---|---|---|
 | GitHub | `POST /v1/github/webhook` | `X-Hub-Signature-256` HMAC | `X-GitHub-Event` が `push` / `pull_request` / `create` / `delete` なら正規化する。`issues` はペイロードのままジョブへ積み、ジョブがタスクへ反映する |
+| Forgejo | `POST /v1/forgejo/webhook` | `X-Forgejo-Signature` HMAC（連携ごとの秘密鍵） | `X-Forgejo-Event` が `push` / `pull_request` / `pull_request_sync` / `create` / `delete` / `issues` なら正規化する。処理しない event・action は `200` を返して捨て、ジョブを積まない |
 
-正規化イベント（`service::forge::events`）は次の 4 種類である。
+正規化イベント（`service::forge::events`）は次の 5 種類である。
 
 | イベント | 持つもの |
 |---|---|
 | `Push` | `repo: ForgeRepo` / `ref_name` / `forced` / `before: Option<String>` / `after` / `commits_truncated` / `commits: Vec<ForgeCommit>` |
-| `PullRequest` | `repo: ForgeRepo` / `action: PrAction` / `number` / `title` / `body` / `author_handle` / `state` / `merged_at` / `head_sha` / `head_branch` / `html_url` / `updated_at`。`action` は `Opened` / `Edited` / `Synchronize` / `Closed { merged }` / `Reopened` |
+| `PullRequest` | `repo: ForgeRepo` / `action: PrAction` / `number` / `title` / `body` / `author_handle` / `state` / `draft: Option<bool>` / `merged_at` / `head_sha` / `head_branch` / `head_repo`（head のブランチがあるリポジトリの `owner` / `name`。フォークが消えた PR では無い）/ `html_url` / `updated_at`。`action` は `Opened` / `ReadyForReview` / `ConvertedToDraft` / `Edited` / `Synchronize` / `Closed { merged }` / `Reopened` |
 | `BranchCreated` | `repo: ForgeRepo` / `branch` / `html_url` |
 | `BranchDeleted` | `repo: ForgeRepo` / `branch` |
+| `Issue` | `repo: ForgeRepo` / `number`。作るのは Forgejo の受信だけで、`opened` / `edited` / `closed` / `reopened` に限る（`deleted` は捨てる）。配信の本文は途中の状態になりうるので運ばず、ジョブが Bot で Issue を取り直す（[Issue の取り込みと同期](/dev/features/tasks/github-app#issue-の取り込みと同期)） |
 
 - `ForgeRepo` は[リポジトリの識別](/dev/features/tasks/github-tasks#リポジトリの識別)の 4 列である。GitHub の `host_url` は `https://github.com` 固定である
 - ホスト固有の語彙（GitHub の `installation`、GitLab の `object_kind` / `iid`、Forgejo の `X-Forgejo-Event`）は受信エンドポイントの外へ出さない
@@ -37,6 +39,17 @@ sidebar:
 - 処理しない action（`labeled` 等）も受信時に正規化せず、ジョブを積んで受信のログだけを残す
 - `PullRequest` のイベントはホスト側の更新時刻 `updated_at` を必ず持つ。受信エンドポイントがペイロードから取り出して詰める。GitHub は `pull_request.updated_at` である
 - GitHub の `issues` イベントは[GitHub App 基盤](/dev/features/tasks/github-app)のとおりで、正規化の対象外である
+
+Forgejo の受信は次の順に処理する。
+
+1. ペイロードの `repository.html_url` から、許可の一覧のどの instance かを決める。一覧に無ければ `403` を返す
+2. その instance の `repo_id` を持つ連携のうち、保存した秘密鍵で `X-Forgejo-Signature` が一致する行だけを対象にする。1 行も無ければ `403` を返す
+3. 正規化し、改名・移管で `owner` / `name` が変わっていれば対象の行に書き戻す。`repo_id` は変わらないので照合には使い続けられる
+4. 対象の行ごとにジョブを積む
+
+Forgejo の PR の action のうち処理するのは `opened` / `synchronized` / `edited` / `reopened` / `closed` である。Forgejo には `ready_for_review` / `converted_to_draft` が無く、ドラフトの解除とドラフト化は `edited` で届く。ワーカーは保存済みの `draft` と届いた `draft` の差で判定する。`pull_request` の event でも同期（push）が届くので、処理は本文の `action` で決める。
+
+ワーカーは処理の前に、ジョブが持つ連携の行がまだあるかを確かめる。解除や再接続で行が消えたり入れ替わったりしていれば、何も書かずに終える。
 
 ### 切り詰められた push
 
@@ -50,13 +63,25 @@ sidebar:
 - 取り直せなければジョブを成功させず再試行する。配信 ID は受信時点で記録済みで、成功にすると欠けたコミットは二度と処理されない
 - 続きの投入は `backfill:{配信 ID}:{連携 ID}:{プロジェクト ID}:{after}:{ページ}` を鍵として受信記録（`forge_webhook_deliveries`）へ入れ、取れたときだけ行う。鍵の INSERT とジョブ投入は受信時と同じく 1 トランザクションで確定する
 
+Forgejo の push は総件数 `total_commits` を持つので、`commits` の件数がそれより少なければ切り詰めとみなす。取り直しは Bot のトークンで行う（`service::forgejo::commits`）。既存ブランチへの push は `compare/{before}...{after}` を 1 回引いて返ったコミットを全部使い、ブランチを作った push は `after` から履歴の直近 50 件（1 ページ）だけを読む。続きを辿ると、ブランチを作るたびに連携より前の履歴まで根元まで読むことになるためである。compare の結果も Forgejo 側で切り詰められていれば、取りこぼした件数を警告のログに残す。force push で `before` のコミットが消えていると compare は `404` を返す。このときは取り直さずにジョブを成功させ、届いた分のコミットだけを処理する。
+
 ### 登録
 
 GitHub は登録が要らない。App の webhook は App 側の設定 1 つで、インストール先リポジトリのイベントは自動で届く。必要な権限と購読イベントは [GitHub App 基盤](/dev/features/tasks/github-app)の GitHub App の権限に書く。権限を増やした後は、既存インストールのオーナーが承認するまで新しいイベントは届かない。
 
+Forgejo は連携の確定時に、リポジトリへ hook を 1 つ登録する（[GitHub App 基盤の Forgejo の連携](/dev/features/tasks/github-app#forgejo-の連携)）。秘密鍵は連携ごとに作る。購読する event は次のとおりである。
+
+| event | 用途 |
+|---|---|
+| `push` | コミットのリンク |
+| `create` / `delete` | ブランチのリンク |
+| `issues_only` | Issue の同期（[GitHub App 基盤の Issue の取り込みと同期](/dev/features/tasks/github-app#issue-の取り込みと同期)） |
+| `pull_request_only` | PR のリンクとマージ時の自動完了 |
+| `pull_request_sync` | PR への push |
+
 ### 冪等性
 
-ホストは障害時に同一イベントを複数回送信することがある。配信固有 ID（GitHub は `X-GitHub-Delivery`）で二重処理を防ぐ。受信記録は Postgres に置き、ジョブ投入と同じトランザクションで確定する。受信記録を作るのは署名検証を通った後である。
+ホストは障害時に同一イベントを複数回送信することがある。配信固有 ID（GitHub は `X-GitHub-Delivery`、Forgejo は `X-Forgejo-Delivery`）で二重処理を防ぐ。Forgejo は同じリポジトリを連携したプロジェクトごとに別の hook から配信するので、受信記録の鍵は `{連携 ID}:{配信 ID}` にする。受信記録は Postgres に置き、ジョブ投入と同じトランザクションで確定する。受信記録を作るのは署名検証を通った後である。
 
 受信エンドポイントは、署名検証、ペイロードの正規化、対象の連携の検索の順に進み、最後に受信記録とジョブを 1 トランザクションで確定する。
 
@@ -83,7 +108,7 @@ apalis のキューは同じ Postgres（`apalis.jobs`）なので、受信記録
 
 実体（`forge_pull_requests` / `forge_commits`）とリンク表の INSERT は常に UPSERT で行い、再送でも行が増えない。アクティビティ行は「そのタスクにとって初めてのリンク」のときだけ積み、判定は `task_activities.dedupe_key` の UNIQUE で行う（[アクティビティ](/dev/features/tasks/github-tasks#アクティビティ)の小節）。
 
-`Closed { merged: true }` 時のタスク遷移は、タスクが既に done 系ステータス（`is_done_state = true`）の場合はスキップして二重遷移を防ぐ。
+`Closed { merged: true }` 時のタスク遷移は、タスクが既に done 系ステータス（区分が `done`）の場合はスキップして二重遷移を防ぐ。
 
 ### イベントごとの処理
 
@@ -92,7 +117,9 @@ apalis のキューは同じ Postgres（`apalis.jobs`）なので、受信記録
 | イベント | 処理内容 |
 |---|---|
 | `Push` | 切り詰められていれば欠けたコミットを取り直したうえで、`commits[]` ごとにメッセージをパースし、リンク先があれば `forge_commits` を UPSERT してリンクとアクティビティを作る。リンク先が 1 件も無いコミットは積まない。`forced` でも新 SHA を積むだけである |
-| `PullRequest / Opened` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[コミット集合の同期](#pr-のコミット集合の同期) |
+| `PullRequest / ConvertedToDraft` | [PR イベント共通の前処理](#pr-イベント共通の前処理)。タスクの状態は戻さない |
+| `PullRequest / ReadyForReview` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[レビュー待ちへの移動](#レビュー待ちへの移動) |
+| `PullRequest / Opened` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[コミット集合の同期](#pr-のコミット集合の同期)。ドラフトなら作業中、非ドラフトなら[レビュー待ちへの移動](#レビュー待ちへの移動)も行う |
 | `PullRequest / Edited` | [PR イベント共通の前処理](#pr-イベント共通の前処理) |
 | `PullRequest / Synchronize` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[コミット集合の同期](#pr-のコミット集合の同期) |
 | `PullRequest / Closed { merged: true }` | [PR イベント共通の前処理](#pr-イベント共通の前処理)と[マージ時副作用](#マージ時副作用)。古いイベントでも副作用が未処理なら一度だけ実行する |
@@ -158,8 +185,9 @@ PR 行をロックし、`merge_effects_processed_at IS NULL` の場合だけ、�
 
 実装は `service::forge::merge_effects::apply_merge_effects` で、共通処理の COMMIT の後に別トランザクションで呼ぶ。
 
-- 完了先はタスクのプロジェクトの `is_default_done` のステータス、無ければ `is_done_state` の先頭である
+- 完了先はタスクのプロジェクトの既定の完了ステータス（`projects.default_done_status_id`）である
 - 完了系ステータスが 1 つも無いプロジェクトのタスクは完了させずログに残す
+- [担当者全員の完了が必要](/dev/features/tasks/core#担当者)なタスクで、未完了の担当者が残るものは完了にせず、開いたままログに残す。PR は処理済みになり再処理されないので、そのタスクは手で完了にする
 - 遷移したタスクには `forge_pull_request_merged` と `status_changed` を積む。どちらも `user_id` は NULL である
 - 通常のステータス変更と同じく `status_changed` の通知を出す
 - 必須カスタムフィールドの検査は GitHub Issue の同期と同じく行わない
@@ -206,6 +234,19 @@ GitHub の「PR のコミット一覧」は 250 件が上限で、それを超�
 ### コミットの取り込みの範囲
 
 コミットの取り込み経路は 2 つで、webhook の `Push` と、`Opened` / `Synchronize` を契機に引く PR のコミット一覧である。後者は `Push` を受けていないコミットの実体・タスクリンク・アクティビティも作る。どちらも「webhook を受けた PR / push」の範囲に限り、連携開始時にリポジトリ全体を遡る処理は無い。`POST /github/import` は Issue 専用である。
+
+### レビュー待ちへの移動
+
+ドラフトPRを初めて観測したときは、実装対象のタスクを各プロジェクトの作業中ステータス（区分が `in_progress`）へ移す。ドラフトへ戻した場合はタスクを動かさない。作業中とレビュー待ちの並び順は制約せず、どちらも現在位置より後ろにある場合だけ移す。
+
+PR を初めて非ドラフト・open の状態で観測したときと、保存済みのドラフト状態が true から false に変わったとき、PR が「実装」するタスクを各タスクのプロジェクトのレビュー待ちステータス（区分が `review`）へ移す。同じ区分のステータスが複数あるプロジェクトでは、区分の中で並び順が最初のステータスへ移す。GitHub の `ready_for_review` より後の push が先に届いた場合も、そのスナップショットで解除を検出する。手で指定した役割を優先し、指定がなければクローズキーワードと題の末尾の `(KEY-N)` から判定する。言及だけのタスクは動かさない。
+
+- 移動先がないプロジェクト、削除・アーカイブ済みのタスク、完了済みのタスクは動かさない
+- 既にレビュー待ちのタスクと、並び順でレビュー待ち以降にあるタスクは動かさない
+- PR の更新時刻が古ければ移動せず、同じ時刻なら API から取得した現在の非ドラフト・open 状態を確かめる
+- PR 行とリンクの更新、タスクの遷移、`status_changed` の履歴、ステータス変更通知を同じトランザクションで確定する。操作した利用者は未指定となる
+- ドラフトへ戻してもタスクを戻さない。過去のジョブでドラフト状態が不明なものは自動移動しない
+- 既存の PR 行でドラフト状態が不明な場合、最初の `opened` / `ready_for_review` 以外の観測ではタスクを動かさず、以降の変化を追跡する
 
 ## 未実装と既知の制限
 

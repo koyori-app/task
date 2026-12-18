@@ -17,5 +17,6 @@ export const DEFAULT_STATUS_PREVIEW = [
   { name: 'Backlog', color: '#94a3b8', isDefault: false, isDone: false },
   { name: 'Todo', color: '#3b82f6', isDefault: true, isDone: false },
   { name: 'In Progress', color: '#f59e0b', isDefault: false, isDone: false },
+  { name: 'In Review', color: '#a855f7', isDefault: false, isDone: false },
   { name: 'Done', color: '#22c55e', isDefault: false, isDone: true },
 ] as const;

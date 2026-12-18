@@ -11,7 +11,7 @@ import {
   PROJECT_KEY_PATTERN,
   suggestKey,
 } from '@/components/projects/project-key';
-import { apiClient } from '@/lib/api-vue-query';
+import { apiClient, queryErrorStatus } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
 
 type ProjectResponse = components['schemas']['ProjectResponse'];
@@ -61,8 +61,11 @@ const form = useForm({
       });
       await queryClient.invalidateQueries({ queryKey: ['get', LIST_PROJECTS_PATH] });
       void navigate(`/${props.tenantSlug}/projects/${saved.key}/tasks`);
-    } catch {
-      submitError.value = 'プロジェクトを作成できませんでした';
+    } catch (error) {
+      submitError.value =
+        queryErrorStatus(error) === 403
+          ? 'プロジェクトを作成できるのは、テナントのオーナーと Admin だけです。'
+          : 'プロジェクトを作成できませんでした';
     }
   },
 });
@@ -77,8 +80,7 @@ function onCancel() {
 <template>
   <div class="mx-auto w-full max-w-[720px]">
     <div class="mb-6">
-      <h1 class="mb-1 text-3xl font-bold tracking-tight">プロジェクトを作成</h1>
-      <p class="text-sm text-muted-foreground">新しいタスクのためのワークスペースを用意します。</p>
+      <h1 class="text-3xl font-bold tracking-tight">プロジェクトを作成</h1>
     </div>
 
     <form @submit.prevent="form.handleSubmit">

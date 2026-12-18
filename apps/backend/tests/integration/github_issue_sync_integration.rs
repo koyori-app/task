@@ -3,7 +3,10 @@ use axum::http::StatusCode;
 use backend::utils::github::sync::{
     apply_issue_event, import_project, mark_pending_push, push_task,
 };
-use entity::{github_integrations, github_issue_links, project_statuses, task_activities, tasks};
+use entity::{
+    forge_integrations, github_issue_links, project_statuses, task_activities, task_assignees,
+    tasks,
+};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
     QueryFilter, QueryOrder, Statement,
@@ -138,18 +141,21 @@ async fn seed_statuses(app: &TestApp, project_id: Uuid) -> (Uuid, Uuid) {
         [("Todo", 0i16, true, false), ("Done", 1i16, false, true)]
     {
         let id = Uuid::new_v4();
-        project_statuses::ActiveModel {
-            id: Set(id),
-            project_id: Set(project_id),
-            name: Set(name.into()),
-            color: Set("#888888".into()),
-            position: Set(position),
-            is_default: Set(is_default),
-            is_done_state: Set(is_done),
-            is_default_done: Set(is_done),
-            created_at: Set(chrono::Utc::now().into()),
-        }
-        .insert(&app.state.db)
+        crate::common::insert_status(
+            &app.state.db,
+            id,
+            project_id,
+            name,
+            "#888888",
+            position,
+            if is_done {
+                project_statuses::StatusCategory::Done
+            } else {
+                project_statuses::StatusCategory::Todo
+            },
+            is_default,
+            is_done,
+        )
         .await
         .expect("insert status");
         ids.push(id);
@@ -161,22 +167,16 @@ async fn insert_integration(
     app: &TestApp,
     project_id: Uuid,
     created_by: Uuid,
-) -> github_integrations::Model {
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        installation_id: Set(unique_installation_id()),
-        repo_owner: Set(REPO_OWNER.into()),
-        repo_name: Set(REPO_NAME.into()),
-        // ジョブ側はトークンを毎回取り直すため、この列の中身は同期に使われない。
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(created_by),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+) -> forge_integrations::Model {
+    crate::common::insert_github_integration(
+        &app.state.db,
+        project_id,
+        unique_installation_id(),
+        REPO_OWNER,
+        REPO_NAME,
+        created_by,
+    )
     .await
-    .expect("insert integration")
 }
 
 async fn project_tasks(app: &TestApp, project_id: Uuid) -> Vec<tasks::Model> {
@@ -536,8 +536,177 @@ async fn github_issue_sync_suite() {
         app.cleanup_user(owner.id).await;
     }
 
-    // 5. 書き戻し — タスク側の変更を PATCH し、同じ内容の再送・跳ね返りでは書かない
+    // 4b. 担当者ごとの完了 — Issue の close では担当者の完了を残し、reopen（完了から未完了）で全員分消す
     {
+        let owner = app.insert_user(false, false).await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        let (_, done_id) = seed_statuses(&app, tp.project_id).await;
+        insert_integration(&app, tp.project_id, owner.id).await;
+        import_project(
+            &app.state.db,
+            &app.state.http_client,
+            &github,
+            tp.project_id,
+        )
+        .await
+        .expect("import");
+        let task = project_tasks(&app, tp.project_id).await.remove(0);
+        let mut active: tasks::ActiveModel = task.clone().into();
+        active.require_all_assignees_done = Set(true);
+        active.update(&app.state.db).await.expect("set rule");
+        let other = app.insert_user(false, false).await;
+        for user_id in [owner.id, other.id] {
+            task_assignees::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                task_id: Set(task.id),
+                user_id: Set(user_id),
+                role: Set("assignee".into()),
+                assigned_at: Set(chrono::Utc::now().into()),
+                completed_at: Set(Some(chrono::Utc::now().into())),
+            }
+            .insert(&app.state.db)
+            .await
+            .expect("insert assignee");
+        }
+        let completed = || async {
+            task_assignees::Entity::find()
+                .filter(task_assignees::Column::TaskId.eq(task.id))
+                .filter(task_assignees::Column::CompletedAt.is_not_null())
+                .all(&app.state.db)
+                .await
+                .expect("query assignees")
+                .len()
+        };
+
+        apply_issue_event(
+            &app.state.db,
+            tp.project_id,
+            &serde_json::json!({
+                "action": "closed",
+                "issue": issue_json(1, "ログインできない", Some("再現手順"), "closed", T_EVENT),
+            }),
+        )
+        .await
+        .expect("apply closed event");
+        assert_eq!(
+            project_tasks(&app, tp.project_id).await[0].status_id,
+            done_id
+        );
+        assert_eq!(completed().await, 2, "close では担当者の完了を消さない");
+
+        apply_issue_event(
+            &app.state.db,
+            tp.project_id,
+            &serde_json::json!({
+                "action": "reopened",
+                "issue": issue_json(1, "ログインできない", Some("再現手順"), "open", T_ECHO),
+            }),
+        )
+        .await
+        .expect("apply reopened event");
+        assert_ne!(
+            project_tasks(&app, tp.project_id).await[0].status_id,
+            done_id
+        );
+        assert_eq!(completed().await, 0, "reopen で担当者の完了を全員分消す");
+
+        app.cleanup_user(other.id).await;
+        app.cleanup_user(owner.id).await;
+    }
+
+    // 4c. Issue の reopen による担当者の完了の巻き戻しは、担当者の削除（タスク行 → 担当者行の順）と
+    // 重なってもデッドロックしない。削除側に見立てたトランザクションでタスク行を握ったまま
+    // reopen を始め、同じトランザクションで担当者行を消す。reopen が先に担当者行を更新する順序だと、
+    // 互いに相手の行を待ってデッドロックになる
+    {
+        use sea_orm::{ConnectionTrait, TransactionTrait};
+        let owner = app.insert_user(false, false).await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        let (_, done_id) = seed_statuses(&app, tp.project_id).await;
+        insert_integration(&app, tp.project_id, owner.id).await;
+        import_project(
+            &app.state.db,
+            &app.state.http_client,
+            &github,
+            tp.project_id,
+        )
+        .await
+        .expect("import");
+        let task = project_tasks(&app, tp.project_id).await.remove(0);
+        let mut active: tasks::ActiveModel = task.clone().into();
+        active.require_all_assignees_done = Set(true);
+        active.update(&app.state.db).await.expect("set rule");
+        let other = app.insert_user(false, false).await;
+        for user_id in [owner.id, other.id] {
+            task_assignees::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                task_id: Set(task.id),
+                user_id: Set(user_id),
+                role: Set("assignee".into()),
+                assigned_at: Set(chrono::Utc::now().into()),
+                completed_at: Set(Some(chrono::Utc::now().into())),
+            }
+            .insert(&app.state.db)
+            .await
+            .expect("insert assignee");
+        }
+        apply_issue_event(
+            &app.state.db,
+            tp.project_id,
+            &serde_json::json!({
+                "action": "closed",
+                "issue": issue_json(1, "ログインできない", Some("再現手順"), "closed", T_EVENT),
+            }),
+        )
+        .await
+        .expect("apply closed event");
+        assert_eq!(
+            project_tasks(&app, tp.project_id).await[0].status_id,
+            done_id
+        );
+
+        let txn = app.state.db.begin().await.expect("begin");
+        txn.execute_unprepared(&format!(
+            "SELECT id FROM tasks WHERE id = '{}' FOR NO KEY UPDATE",
+            task.id
+        ))
+        .await
+        .expect("lock task row");
+        let reopened_event = serde_json::json!({
+            "action": "reopened",
+            "issue": issue_json(1, "ログインできない", Some("再現手順"), "open", T_ECHO),
+        });
+        let reopen = apply_issue_event(&app.state.db, tp.project_id, &reopened_event);
+        tokio::pin!(reopen);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut reopen)
+                .await
+                .is_err(),
+            "タスク行のロックが解けるまで reopen は進まない"
+        );
+        txn.execute_unprepared(&format!(
+            "DELETE FROM task_assignees WHERE task_id = '{}' AND user_id = '{}'",
+            task.id, other.id
+        ))
+        .await
+        .expect("担当者の削除がデッドロックで失敗した");
+        txn.commit().await.expect("commit");
+        reopen.await.expect("reopen はデッドロックせず終わる");
+        let rows = task_assignees::Entity::find()
+            .filter(task_assignees::Column::TaskId.eq(task.id))
+            .all(&app.state.db)
+            .await
+            .expect("query assignees");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].completed_at.is_none(), "reopen で完了を消す");
+
+        app.cleanup_user(other.id).await;
+        app.cleanup_user(owner.id).await;
+    }
+
+    // 5. 書き戻し — タスク側の変更を PATCH し、同じ内容の再送・跳ね返りでは書かない
+    // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
+    Box::pin(async {
         let owner = app.insert_user(false, false).await;
         let tp = app.insert_tenant_project(owner.id).await;
         let (_, done_id) = seed_statuses(&app, tp.project_id).await;
@@ -555,9 +724,14 @@ async fn github_issue_sync_suite() {
         let before_patches = patch_count(&mock_server).await;
 
         // 変更が無ければ書き戻さない
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push unchanged");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push unchanged");
         assert_eq!(
             patch_count(&mock_server).await,
             before_patches,
@@ -585,9 +759,14 @@ async fn github_issue_sync_suite() {
             "pending_push を立てたら updated_at も進む"
         );
 
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push changed");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push changed");
         assert_eq!(
             patch_count(&mock_server).await,
             before_patches + 1,
@@ -598,9 +777,14 @@ async fn github_issue_sync_suite() {
             "書き戻し後は pending_push が消える"
         );
 
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push again");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push again");
         assert_eq!(
             patch_count(&mock_server).await,
             before_patches + 1,
@@ -672,7 +856,8 @@ async fn github_issue_sync_suite() {
         assert_issue_activities(&app, tp.project_id, 1, &["github_issue_imported"]).await;
 
         app.cleanup_user(owner.id).await;
-    }
+    })
+    .await;
 
     // 6. 遅延・再送された古いイベントは新しい内容を巻き戻さない
     {
@@ -691,18 +876,17 @@ async fn github_issue_sync_suite() {
 
         // Issue が open のままタイトルだけ編集されても、タスク固有のワークフロー状態は保持する。
         let in_progress_id = Uuid::new_v4();
-        project_statuses::ActiveModel {
-            id: Set(in_progress_id),
-            project_id: Set(tp.project_id),
-            name: Set("In Progress".into()),
-            color: Set("#888888".into()),
-            position: Set(1),
-            is_default: Set(false),
-            is_done_state: Set(false),
-            is_default_done: Set(false),
-            created_at: Set(chrono::Utc::now().into()),
-        }
-        .insert(&app.state.db)
+        crate::common::insert_status(
+            &app.state.db,
+            in_progress_id,
+            tp.project_id,
+            "In Progress",
+            "#888888",
+            1,
+            project_statuses::StatusCategory::Todo,
+            false,
+            false,
+        )
         .await
         .expect("insert in-progress status");
         let task = project_tasks(&app, tp.project_id).await.remove(0);
@@ -778,7 +962,7 @@ async fn github_issue_sync_suite() {
         .expect("import");
         let task = project_tasks(&app, tp.project_id).await.remove(0);
 
-        github_integrations::Entity::delete_by_id(integration.id)
+        forge_integrations::Entity::delete_by_id(integration.id)
             .exec(&app.state.db)
             .await
             .expect("delete integration");
@@ -792,9 +976,14 @@ async fn github_issue_sync_suite() {
 
         // リンクが消えているので、残っていた書き戻しジョブが走っても GitHub を叩かない
         let before_patches = patch_count(&mock_server).await;
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push after unlink");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push after unlink");
         assert_eq!(
             patch_count(&mock_server).await,
             before_patches,
@@ -824,9 +1013,14 @@ async fn github_issue_sync_suite() {
         let mut active: tasks::ActiveModel = task.clone().into();
         active.title = Set("ローカルで直した".into());
         active.update(&app.state.db).await.expect("update task");
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push");
 
         // 書き戻しより前（T_EVENT）に GitHub 側で起きていた編集の webhook が、遅れて届く
         apply_issue_event(
@@ -860,7 +1054,8 @@ async fn github_issue_sync_suite() {
     }
 
     // 9. GET /tasks/{id}/forge の issue — 取り込み元と同期した開閉状態を返し、リンクが無ければ null
-    {
+    // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
+    Box::pin(async {
         let owner = app.insert_user(false, false).await;
         let tp = app.insert_tenant_project(owner.id).await;
         let (todo_id, _) = seed_statuses(&app, tp.project_id).await;
@@ -952,22 +1147,251 @@ async fn github_issue_sync_suite() {
             issue["state"], "closed",
             "書き戻すまでは GitHub 側の状態のまま"
         );
-        push_task(&app.state.db, &app.state.http_client, &github, task.id)
-            .await
-            .expect("push reopened");
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task.id,
+        )
+        .await
+        .expect("push reopened");
         let issue = get_issue(task.id).await;
         assert_eq!(issue["pending_push"], false);
         assert_eq!(issue["state"], "open");
         assert!(synced_at(&issue) > applied_at, "書き戻しで最終同期が進む");
 
         // 連携を解除するとリンクごと消え、取り込んでいないタスクと同じく null
-        github_integrations::Entity::delete_by_id(integration.id)
+        forge_integrations::Entity::delete_by_id(integration.id)
             .exec(&app.state.db)
             .await
             .expect("delete integration");
         assert!(get_issue(task.id).await.is_null());
 
         app.reset_session_client();
+        app.cleanup_user(owner.id).await;
+    })
+    .await;
+
+    // Issue の本文の取り込みで説明文が上書きされたら、取り込み前の本文を版から戻せる
+    // 1 つの async fn が大きく、debug ビルドでスタックが溢れるので別の future にする
+    Box::pin(async {
+        use entity::task_description_revisions;
+
+        let owner = app.insert_user(false, false).await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        seed_statuses(&app, tp.project_id).await;
+        insert_integration(&app, tp.project_id, owner.id).await;
+        import_project(
+            &app.state.db,
+            &app.state.http_client,
+            &github,
+            tp.project_id,
+        )
+        .await
+        .expect("import");
+        let task_id = link_for_number(&app, tp.project_id, 1).await.task_id;
+
+        apply_issue_event(
+            &app.state.db,
+            tp.project_id,
+            &serde_json::json!({
+                "action": "edited",
+                "issue": issue_json(1, "ログインできない", Some("書き換えた本文"), "open", T_EVENT),
+            }),
+        )
+        .await
+        .expect("apply edited");
+
+        let revisions = task_description_revisions::Entity::find()
+            .filter(task_description_revisions::Column::TaskId.eq(task_id))
+            .order_by_desc(task_description_revisions::Column::CreatedAt)
+            .all(&app.state.db)
+            .await
+            .expect("query revisions");
+        let bodies: Vec<(&str, Option<Uuid>)> = revisions
+            .iter()
+            .map(|r| (r.body.as_str(), r.editor_id))
+            .collect();
+        assert_eq!(bodies, [("書き換えた本文", None), ("再現手順", None)]);
+
+        // 取り込みの途中で利用者が説明を書き換えて元の版を消しても、取り込みが古い本文を
+        // 版に補完し直さない（取り込みはタスク行をロックしてから説明文を読む）
+        // 1 つの future が大きくなるとスタックが溢れるので、ここも別の future にする
+        let deleted_id = revisions[0].id;
+        Box::pin(async {
+            use sea_orm::{QuerySelect, TransactionTrait, sea_query::LockType};
+            let user_txn = app.state.db.begin().await.expect("begin user txn");
+            let locked = tasks::Entity::find_by_id(task_id)
+                .lock(LockType::Update)
+                .one(&user_txn)
+                .await
+                .expect("lock task")
+                .expect("task");
+            let db = app.state.db.clone();
+            let project_id = tp.project_id;
+            let sync = tokio::spawn(async move {
+                apply_issue_event(
+                    &db,
+                    project_id,
+                    &serde_json::json!({
+                        "action": "edited",
+                        "issue": issue_json(1, "ログインできない", Some("取り込みの本文"), "open", T_PUSH),
+                    }),
+                )
+                .await
+            });
+            // 取り込みがタスク行のロック待ちに入るまで待つ
+            let mut waiting = false;
+            for _ in 0..100 {
+                let row = app
+                    .state
+                    .db
+                    .query_one_raw(Statement::from_string(
+                        DatabaseBackend::Postgres,
+                        "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+                    ))
+                    .await
+                    .expect("pg_stat_activity")
+                    .expect("row");
+                if row.try_get::<i64>("", "n").expect("n") > 0 {
+                    waiting = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(waiting, "取り込みがタスク行のロックを待つ");
+            let before_at = locked.updated_at;
+            let mut active: tasks::ActiveModel = locked.into();
+            active.description = Set(Some("利用者の本文".into()));
+            active.updated_at = Set(chrono::Utc::now().into());
+            active.update(&user_txn).await.expect("user edit");
+            backend::utils::task_description_revisions::record(
+                &user_txn,
+                task_id,
+                Some("書き換えた本文"),
+                before_at,
+                Some("利用者の本文"),
+                Some(owner.id),
+            )
+            .await
+            .expect("record user edit");
+            backend::utils::task_description_revisions::delete(&user_txn, task_id, deleted_id)
+                .await
+                .expect("delete revision");
+            user_txn.commit().await.expect("commit user txn");
+            sync.await.expect("join").expect("apply during edit");
+
+            let bodies: Vec<String> = task_description_revisions::Entity::find()
+                .filter(task_description_revisions::Column::TaskId.eq(task_id))
+                .order_by_desc(task_description_revisions::Column::CreatedAt)
+                .all(&app.state.db)
+                .await
+                .expect("query revisions")
+                .into_iter()
+                .map(|r| r.body)
+                .collect();
+            assert_eq!(
+                bodies,
+                ["取り込みの本文", "利用者の本文", "再現手順"],
+                "消した版の本文が取り込みで戻らない"
+            );
+        })
+        .await;
+
+        app.cleanup_user(owner.id).await;
+    })
+    .await;
+
+    // 10. 書き戻しと解除の直列化（suite の future が大きくなりすぎるので別の関数にする）
+    Box::pin(push_and_disconnect_are_serialized(
+        &app,
+        &mock_server,
+        &github,
+    ))
+    .await;
+}
+
+/// 解除が先に確定したら PATCH せず、書き戻しが先なら解除が待つ。
+async fn push_and_disconnect_are_serialized(
+    app: &TestApp,
+    mock_server: &MockServer,
+    github: &common::settings::GithubAppSettings,
+) {
+    for disconnect_first in [true, false] {
+        use sea_orm::TransactionTrait;
+        let owner = app.insert_user(false, false).await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        seed_statuses(app, tp.project_id).await;
+        let integration = insert_integration(app, tp.project_id, owner.id).await;
+        import_project(&app.state.db, &app.state.http_client, github, tp.project_id)
+            .await
+            .expect("import");
+        let task_id = link_for_number(app, tp.project_id, 1).await.task_id;
+        let task = tasks::Entity::find_by_id(task_id)
+            .one(&app.state.db)
+            .await
+            .expect("query task")
+            .expect("task");
+        let mut active: tasks::ActiveModel = task.into();
+        active.title = Set("解除と競る書き戻し".into());
+        active.update(&app.state.db).await.expect("update task");
+        mark_pending_push(&app.state.db, task_id)
+            .await
+            .expect("mark pending");
+        let before_patches = patch_count(mock_server).await;
+        let push = push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task_id,
+        );
+
+        if disconnect_first {
+            let txn = app.state.db.begin().await.expect("begin");
+            forge_integrations::Entity::delete_by_id(integration.id)
+                .exec(&txn)
+                .await
+                .expect("delete integration");
+            let (pushed, ()) = tokio::join!(push, async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                txn.commit().await.expect("commit disconnect");
+            });
+            pushed.expect("push");
+            assert_eq!(
+                patch_count(mock_server).await,
+                before_patches,
+                "解除した旧リポジトリへ書かない"
+            );
+        } else {
+            Mock::given(method("PATCH"))
+                .and(path_regex(r"^/repos/acme/backend/issues/\d+$"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(issue_json(1, "書き戻し後", None, "open", T_PUSH))
+                        .set_delay(std::time::Duration::from_millis(1500)),
+                )
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(mock_server)
+                .await;
+            let db = app.state.db.clone();
+            let (pushed, waited) = tokio::join!(push, async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let started = std::time::Instant::now();
+                forge_integrations::Entity::delete_by_id(integration.id)
+                    .exec(&db)
+                    .await
+                    .expect("delete integration");
+                started.elapsed()
+            });
+            pushed.expect("push");
+            assert!(
+                waited >= std::time::Duration::from_millis(900),
+                "解除は書き戻しの完了を待つ（{waited:?}）"
+            );
+            assert_eq!(patch_count(mock_server).await, before_patches + 1);
+        }
+
         app.cleanup_user(owner.id).await;
     }
 }

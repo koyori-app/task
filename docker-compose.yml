@@ -48,7 +48,7 @@ services:
       timeout: 5s
       retries: 10
 
-  # マイグレーション適用 + SeaORM sync 用の index drop（one-shot）
+  # マイグレーション適用（one-shot）
   migration:
     build:
       context: ./apps/backend

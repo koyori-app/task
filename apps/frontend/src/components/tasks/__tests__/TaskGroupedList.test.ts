@@ -1,6 +1,26 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
-import { nextTick } from 'vue';
+import { defineComponent, nextTick, type Component } from 'vue';
+import { createPinia, setActivePinia, type Pinia } from 'pinia';
+import { useAuthStore } from '@/stores/auth';
+import { usePreferencesStore } from '@/stores/preferences';
+
+// 実物の TaskSubtaskBranch を使う試験のため、取得だけをリアクティブな値に差し替える
+const subtasksState = await vi.hoisted(async () => {
+  const { ref } = await import('vue');
+  return {
+    loading: ref(false),
+    pending: ref(false),
+    error: ref(false),
+    subtasks: ref<unknown[]>([]),
+    createPending: ref(false),
+    createError: ref<string | null>(null),
+    createSubtask: async () => true,
+    refetch: () => {},
+  };
+});
+
+vi.mock('@/composables/useTaskSubtasks', () => ({ useTaskSubtasks: () => subtasksState }));
 
 import TaskGroupedList from '@/components/tasks/TaskGroupedList.vue';
 import type { TaskGroup } from '@/components/tasks/task-grouped-columns';
@@ -8,6 +28,48 @@ import type { components } from '@/generated/api';
 import type { CreateTaskInput } from '@/composables/useTaskRowMutations';
 
 enableAutoUnmount(afterEach);
+afterEach(() => setActivePinia(undefined));
+
+/**
+ * 試験用の IntersectionObserver。happy-dom のものは通知を出さない。
+ * `autoReveal` の間は、見張り始めた要素をすぐ「画面内」と通知する（全部の行が見えている画面）。
+ */
+class FakeIntersectionObserver {
+  static instances: FakeIntersectionObserver[] = [];
+  static autoReveal = true;
+  readonly observed = new Set<Element>();
+  readonly options: IntersectionObserverInit | undefined;
+  constructor(
+    private readonly callback: IntersectionObserverCallback,
+    options?: IntersectionObserverInit,
+  ) {
+    this.options = options;
+    FakeIntersectionObserver.instances.push(this);
+  }
+  observe(el: Element) {
+    this.observed.add(el);
+    if (FakeIntersectionObserver.autoReveal) queueMicrotask(() => this.reveal([el]));
+  }
+  unobserve(el: Element) {
+    this.observed.delete(el);
+  }
+  disconnect() {
+    this.observed.clear();
+  }
+  /** 要素が画面に入ったと通知する（見張りを外した要素は通知しない、本物と同じ） */
+  reveal(els: Element[], target = this) {
+    const entries = els
+      .filter((el) => this.observed.has(el))
+      .map((el) => ({ target: el, isIntersecting: true }) as IntersectionObserverEntry);
+    if (entries.length) this.callback(entries, target as unknown as IntersectionObserver);
+  }
+}
+beforeEach(() => {
+  FakeIntersectionObserver.instances = [];
+  FakeIntersectionObserver.autoReveal = true;
+  vi.stubGlobal('IntersectionObserver', FakeIntersectionObserver);
+});
+afterEach(() => vi.unstubAllGlobals());
 
 type StatusResponse = components['schemas']['ProjectStatusResponse'];
 type LabelResponse = components['schemas']['LabelResponse'];
@@ -21,6 +83,7 @@ const status: StatusResponse = {
   is_default: true,
   is_done_state: false,
   is_default_done: false,
+  category: 'todo',
   project_id: 'project-1',
   created_at: '2026-06-01T00:00:00Z',
 };
@@ -80,9 +143,12 @@ function mountList(
   onCreate = vi.fn(async (_input: CreateTaskInput) => true),
   groups: TaskGroup[] = [group],
   statuses: StatusResponse[] = [status],
+  options: { expandSubtasks?: boolean; stubs?: Record<string, Component>; pinia?: Pinia } = {},
 ) {
   const wrapper = mount(TaskGroupedList, {
+    global: { stubs: options.stubs, plugins: options.pinia ? [options.pinia] : [] },
     props: {
+      expandSubtasks: options.expandSubtasks,
       groups,
       tenantId: 'tenant-1',
       projectId: 'project-1',
@@ -120,7 +186,93 @@ async function openAddRow(wrapper: ReturnType<typeof mountList>['wrapper'], stat
   await nextTick();
 }
 
+describe('TaskGroupedList の列の見出し', () => {
+  it('見出しは行の 5 列と同じ数で並び、列を持たない ID は出さない', () => {
+    const { wrapper } = mountList();
+    const header = sectionOf(wrapper, 'Todo').get('[class*="@3xl:grid-cols-"].border-b');
+    const cells = header.element.children;
+
+    expect(cells).toHaveLength(5);
+    // 見出しの名前はメニューのトリガーにある。メニューの項目の文字は混ぜない
+    const labels = Array.from(
+      cells,
+      (cell) => cell.querySelector('span.font-medium')?.textContent?.trim() ?? '',
+    );
+    expect(labels).toEqual(['タスク', '担当', '期限', '優先度', '']);
+  });
+});
+
 describe('TaskGroupedList のタスク追加', () => {
+  it('候補の取得後に自分を選び、連続追加でも初期選択し、外した選択を保持する', async () => {
+    const pinia = createPinia();
+    useAuthStore(pinia).setUser({
+      id: 'user-1',
+      username: 'yupix',
+      email: 'yupix@example.com',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+    });
+    usePreferencesStore(pinia).set('assignSelfOnCreate', true);
+    const { wrapper, onCreate } = mountList(undefined, undefined, undefined, { pinia });
+    await wrapper.setProps({ members: [], membersState: { loading: true } });
+    await openAddRow(wrapper);
+    const picker = wrapper.getComponent({ name: 'TaskAssigneePicker' });
+    expect(picker.props('selected')).toEqual([]);
+    await wrapper.setProps({ members, membersState: { loading: false } });
+    expect(picker.props('selected')).toEqual([members[0]]);
+
+    const save = wrapper.findAll('button').find((b) => b.text().includes('保存'))!;
+    for (const title of ['1 件目', '2 件目']) {
+      await wrapper.get('input[aria-label="Todo にタスクを追加"]').setValue(title);
+      await save.trigger('click');
+      await flushPromises();
+      expect(picker.props('selected')).toEqual([members[0]]);
+    }
+
+    picker.vm.$emit('toggle', 'user-1', false);
+    await wrapper.setProps({ members: [...members] });
+    await wrapper.get('input[aria-label="Todo にタスクを追加"]').setValue('3 件目');
+    await save.trigger('click');
+    expect(onCreate.mock.calls.map(([input]) => input.assigneeIds)).toEqual([
+      ['user-1'],
+      ['user-1'],
+      [],
+    ]);
+
+    await flushPromises();
+    await wrapper.setProps({ members: members.slice(1) });
+    expect(picker.props('selected')).toEqual([]);
+  });
+
+  it('再取得に失敗しても、キャッシュ済みの候補に自分が居れば自分を選ぶ', async () => {
+    const pinia = createPinia();
+    useAuthStore(pinia).setUser({
+      id: 'user-1',
+      username: 'yupix',
+      email: 'yupix@example.com',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+    });
+    usePreferencesStore(pinia).set('assignSelfOnCreate', true);
+    const { wrapper } = mountList(undefined, undefined, undefined, { pinia });
+    await wrapper.setProps({ members, membersState: { loading: false, error: true } });
+    await openAddRow(wrapper);
+    const picker = wrapper.getComponent({ name: 'TaskAssigneePicker' });
+    expect(picker.props('selected')).toEqual([members[0]]);
+
+    // 候補が 1 件も無いまま失敗しているなら、選ばない
+    await wrapper.setProps({ members: [], membersState: { loading: false, error: true } });
+    await wrapper.get('input[aria-label="Todo にタスクを追加"]').trigger('keydown', {
+      key: 'Escape',
+    });
+    await openAddRow(wrapper);
+    expect(wrapper.getComponent({ name: 'TaskAssigneePicker' }).props('selected')).toEqual([]);
+  });
+
   it('タイトルだけでも作れる（未指定の項目は送らない）', async () => {
     const { wrapper, onCreate } = mountList();
     await openAddRow(wrapper);
@@ -345,4 +497,394 @@ describe('TaskGroupedList のタスク追加', () => {
     const input = wrapper.get<HTMLInputElement>('input[aria-label="Todo にタスクを追加"]');
     expect(document.activeElement).toBe(input.element);
   });
+});
+
+describe('TaskGroupedList のサブタスクの初期展開', () => {
+  const BranchStub = defineComponent({
+    name: 'TaskSubtaskBranch',
+    props: { parentTask: { type: Object, required: true }, implicit: Boolean },
+    emits: ['empty', 'collapse'],
+    template:
+      '<div data-subtask-branch :data-task-id="parentTask.id" :data-implicit="String(implicit)" />',
+  });
+
+  const twoRows: TaskGroup[] = [
+    { ...group, tasks: [taskFixture('task-a', 'A'), taskFixture('task-b', 'B')], total: 2 },
+  ];
+
+  type Wrapper = ReturnType<typeof mountList>['wrapper'];
+
+  async function mountExpanded(expandSubtasks: boolean | undefined) {
+    const { wrapper } = mountList(undefined, twoRows, [status], {
+      expandSubtasks,
+      stubs: { TaskSubtaskBranch: BranchStub },
+    });
+    await flushPromises();
+    return wrapper;
+  }
+
+  function branchOf(wrapper: Wrapper, id: string) {
+    return wrapper.find(`[data-subtask-branch][data-task-id="${id}"]`);
+  }
+
+  /** index 番目の親行の矢印（展開中は「折りたたむ」、閉じていれば「展開」）。 */
+  function arrowOf(wrapper: Wrapper, index: number) {
+    return sectionOf(wrapper, 'Todo')
+      .findAll('button[aria-expanded]')
+      .filter((b) => b.attributes('aria-label')?.startsWith('サブタスクを'))[index];
+  }
+
+  it('既定（prop 無し）では枝を描かず、矢印は閉じている', async () => {
+    const wrapper = await mountExpanded(undefined);
+
+    expect(wrapper.findAll('[data-subtask-branch]')).toHaveLength(0);
+    expect(arrowOf(wrapper, 0).attributes('aria-expanded')).toBe('false');
+  });
+
+  it('有効にすると、すべての親行の下に暗黙の枝を描き、矢印は開いている', async () => {
+    const wrapper = await mountExpanded(true);
+
+    expect(branchOf(wrapper, 'task-a').attributes('data-implicit')).toBe('true');
+    expect(branchOf(wrapper, 'task-b').attributes('data-implicit')).toBe('true');
+    expect(arrowOf(wrapper, 0).attributes('aria-expanded')).toBe('true');
+    expect(arrowOf(wrapper, 1).attributes('aria-expanded')).toBe('true');
+  });
+
+  it('展開中に増えた行（もっと見る）にも枝を描く', async () => {
+    const wrapper = await mountExpanded(true);
+    await wrapper.setProps({
+      groups: [{ ...group, tasks: [...twoRows[0].tasks, taskFixture('task-c', 'C')], total: 3 }],
+    });
+    await flushPromises();
+
+    expect(branchOf(wrapper, 'task-c').exists()).toBe(true);
+  });
+
+  it('矢印で閉じた行だけが閉じ、もう一度押すと明示的な展開で戻る', async () => {
+    const wrapper = await mountExpanded(true);
+
+    await arrowOf(wrapper, 0).trigger('click');
+    expect(branchOf(wrapper, 'task-a').exists()).toBe(false);
+    expect(branchOf(wrapper, 'task-b').exists()).toBe(true);
+    expect(arrowOf(wrapper, 0).attributes('aria-expanded')).toBe('false');
+
+    await arrowOf(wrapper, 0).trigger('click');
+    expect(branchOf(wrapper, 'task-a').attributes('data-implicit')).toBe('false');
+    expect(arrowOf(wrapper, 0).attributes('aria-expanded')).toBe('true');
+  });
+
+  it('設定を切り替えると上書きを捨て、全行が設定に従う', async () => {
+    const wrapper = await mountExpanded(true);
+    await arrowOf(wrapper, 0).trigger('click'); // task-a を閉じる
+    await arrowOf(wrapper, 0).trigger('click'); // task-a を明示的に開く
+    await arrowOf(wrapper, 1).trigger('click'); // task-b を閉じる
+
+    await wrapper.setProps({ expandSubtasks: false });
+    expect(wrapper.findAll('[data-subtask-branch]')).toHaveLength(0);
+
+    await wrapper.setProps({ expandSubtasks: true });
+    expect(branchOf(wrapper, 'task-a').attributes('data-implicit')).toBe('true');
+    expect(branchOf(wrapper, 'task-b').attributes('data-implicit')).toBe('true');
+  });
+
+  it('子が 0 件と報告された暗黙の枝は矢印だけ閉じて見せ、枝は残す', async () => {
+    const wrapper = await mountExpanded(true);
+    const branchA = wrapper.findAllComponents(BranchStub)[0];
+
+    branchA.vm.$emit('empty', true);
+    await nextTick();
+    expect(arrowOf(wrapper, 0).attributes('aria-expanded')).toBe('false');
+    expect(branchOf(wrapper, 'task-a').exists()).toBe(true);
+
+    branchA.vm.$emit('empty', false);
+    await nextTick();
+    expect(arrowOf(wrapper, 0).attributes('aria-expanded')).toBe('true');
+  });
+
+  it('空の暗黙の枝の矢印は 1 回で明示的な展開になる', async () => {
+    const wrapper = await mountExpanded(true);
+    wrapper.findAllComponents(BranchStub)[0].vm.$emit('empty', true);
+    await nextTick();
+
+    await arrowOf(wrapper, 0).trigger('click');
+    expect(branchOf(wrapper, 'task-a').attributes('data-implicit')).toBe('false');
+    expect(arrowOf(wrapper, 0).attributes('aria-expanded')).toBe('true');
+  });
+
+  it('枝が collapse を返した行は閉じる', async () => {
+    const wrapper = await mountExpanded(true);
+    await arrowOf(wrapper, 0).trigger('click');
+    await arrowOf(wrapper, 0).trigger('click'); // 明示的に開く
+
+    wrapper.findAllComponents(BranchStub)[0].vm.$emit('collapse');
+    await nextTick();
+    expect(branchOf(wrapper, 'task-a').exists()).toBe(false);
+  });
+});
+
+describe('TaskGroupedList の暗黙の枝は画面に入った行から mount する', () => {
+  const BranchStub = defineComponent({
+    name: 'TaskSubtaskBranch',
+    props: { parentTask: { type: Object, required: true }, implicit: Boolean },
+    template: '<div data-subtask-branch :data-task-id="parentTask.id" />',
+  });
+  const manyRows: TaskGroup[] = [
+    {
+      ...group,
+      tasks: Array.from({ length: 100 }, (_, i) => taskFixture(`task-${i}`, `T${i}`)),
+      total: 100,
+    },
+  ];
+  type Wrapper = ReturnType<typeof mountList>['wrapper'];
+
+  async function mountMany(expandSubtasks = true, groups = manyRows) {
+    FakeIntersectionObserver.autoReveal = false;
+    const { wrapper } = mountList(undefined, groups, [status], {
+      expandSubtasks,
+      stubs: { TaskSubtaskBranch: BranchStub },
+    });
+    await flushPromises();
+    return wrapper;
+  }
+  const observer = () => FakeIntersectionObserver.instances[0]!;
+  const rowElements = (wrapper: Wrapper) =>
+    wrapper.findAll('[data-dnd-task]').map((row) => row.element);
+  const branchIds = (wrapper: Wrapper) =>
+    wrapper.findAll('[data-subtask-branch]').map((b) => b.attributes('data-task-id'));
+  async function reveal(els: Element[]) {
+    observer().reveal(els);
+    await flushPromises();
+  }
+
+  it('100 行あっても、画面に入るまでは枝（子の取得）を 1 本も作らない', async () => {
+    const wrapper = await mountMany();
+
+    expect(observer().observed.size).toBe(100);
+    expect(observer().options?.rootMargin).toBe('200px 0px');
+    expect(branchIds(wrapper)).toEqual([]);
+  });
+
+  it('交差した行の枝だけを mount し、外れても枝は残す', async () => {
+    const wrapper = await mountMany();
+    await reveal(rowElements(wrapper).slice(0, 10));
+
+    expect(branchIds(wrapper)).toEqual(Array.from({ length: 10 }, (_, i) => `task-${i}`));
+    // 見えた行は見張りを外す
+    expect(observer().observed.size).toBe(90);
+  });
+
+  it('閉じたグループでは枝を外し、開き直すと見えた行の枝を戻す', async () => {
+    const wrapper = await mountMany();
+    await reveal(rowElements(wrapper).slice(0, 3));
+    await wrapper.get('[aria-label="Todo を折りたたむ"]').trigger('click');
+    await flushPromises();
+    expect(branchIds(wrapper)).toEqual([]);
+
+    await wrapper.get('[aria-label="Todo を折りたたむ"]').trigger('click');
+    await flushPromises();
+    expect(branchIds(wrapper)).toEqual(['task-0', 'task-1', 'task-2']);
+  });
+
+  it('矢印で開いた枝は、画面に入るのを待たずに mount する', async () => {
+    const wrapper = await mountMany(false);
+    const arrow = wrapper
+      .findAll('button[aria-expanded]')
+      .find((b) => b.attributes('aria-label')?.startsWith('サブタスクを'))!;
+
+    await arrow.trigger('click');
+    await flushPromises();
+
+    expect(branchIds(wrapper)).toEqual(['task-0']);
+  });
+
+  it('一覧から外れた行の遅れた通知では枝を作らず、戻った行は見張り直す', async () => {
+    const wrapper = await mountMany(true, [
+      { ...group, tasks: [taskFixture('task-a', 'A')], total: 1 },
+    ]);
+    const [oldRow] = rowElements(wrapper);
+    await wrapper.setProps({ groups: [{ ...group, tasks: [], total: 0 }] });
+    await flushPromises();
+    expect(observer().observed.has(oldRow!)).toBe(false);
+
+    // 見張りを外した後に届いた通知（本物でも外す前に積まれた通知は届きうる）
+    observer().observed.add(oldRow!);
+    await reveal([oldRow!]);
+    await wrapper.setProps({
+      groups: [{ ...group, tasks: [taskFixture('task-a', 'A')], total: 1 }],
+    });
+    await flushPromises();
+
+    expect(branchIds(wrapper)).toEqual([]);
+    const [newRow] = rowElements(wrapper);
+    await reveal([newRow!]);
+    expect(branchIds(wrapper)).toEqual(['task-a']);
+  });
+
+  it('IntersectionObserver の無い環境では、mount の後に全部の枝を出す', async () => {
+    vi.stubGlobal('IntersectionObserver', undefined);
+    const { wrapper } = mountList(undefined, manyRows, [status], {
+      expandSubtasks: true,
+      stubs: { TaskSubtaskBranch: BranchStub },
+    });
+    await flushPromises();
+
+    expect(branchIds(wrapper)).toHaveLength(100);
+  });
+});
+
+describe('TaskGroupedList のサブタスクの子の有無（実物の枝）', () => {
+  const oneRow: TaskGroup[] = [{ ...group, tasks: [taskFixture('task-a', 'A')], total: 1 }];
+  const doingMoved: TaskGroup[] = [
+    { ...group, tasks: [], total: 0 },
+    { ...doingGroup, tasks: [taskFixture('task-a', 'A')], total: 1 },
+  ];
+
+  type Wrapper = ReturnType<typeof mountList>['wrapper'];
+
+  async function mountReal(expandSubtasks: boolean, groups: TaskGroup[] = oneRow) {
+    const { wrapper } = mountList(undefined, groups, [status, doingStatus], { expandSubtasks });
+    await flushPromises();
+    return wrapper;
+  }
+
+  function arrowOf(wrapper: Wrapper, statusName = 'Todo') {
+    return sectionOf(wrapper, statusName)
+      .findAll('button[aria-expanded]')
+      .find((b) => b.attributes('aria-label')?.startsWith('サブタスクを'))!;
+  }
+
+  beforeEach(() => {
+    subtasksState.loading.value = false;
+    subtasksState.pending.value = false;
+    subtasksState.error.value = false;
+    subtasksState.subtasks.value = [];
+  });
+
+  it('取得が成功して 0 件なら暗黙の枝の矢印は閉じて見える（対照: 子がいれば開いて見える）', async () => {
+    const empty = await mountReal(true);
+    await flushPromises();
+    expect(arrowOf(empty).attributes('aria-expanded')).toBe('false');
+
+    subtasksState.subtasks.value = [taskFixture('child', '子')];
+    const filled = await mountReal(true);
+    expect(arrowOf(filled).attributes('aria-expanded')).toBe('true');
+  });
+
+  it('取得に失敗した暗黙の枝は空として扱わず、矢印は開いたまま失敗を出す', async () => {
+    subtasksState.error.value = true;
+    const wrapper = await mountReal(true);
+    await flushPromises();
+
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('true');
+    expect(wrapper.text()).toContain('サブタスクを読み込めませんでした');
+  });
+
+  it('取得結果がまだ無い間は空として扱わず、届いて 0 件なら閉じて見える', async () => {
+    subtasksState.pending.value = true;
+    const wrapper = await mountReal(true);
+    await flushPromises();
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('true');
+
+    subtasksState.pending.value = false;
+    await flushPromises();
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('false');
+  });
+
+  it('子 0 件と記録された行が別のグループへ移っても、古い記録で矢印を閉じて見せない', async () => {
+    const wrapper = await mountReal(true);
+    await flushPromises();
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('false');
+
+    // 移動先の枝は取り直し中（結果が無い）
+    subtasksState.pending.value = true;
+    await wrapper.setProps({ groups: doingMoved });
+    await flushPromises();
+
+    expect(arrowOf(wrapper, 'Doing').attributes('aria-expanded')).toBe('true');
+  });
+
+  it('子 0 件の行が前方のグループへ移っても（移動先が取得済みで即 0 件）、矢印は閉じて見え、1 回で作成欄が出る', async () => {
+    const inDoing: TaskGroup[] = [
+      { ...group, tasks: [], total: 0 },
+      { ...doingGroup, tasks: [taskFixture('task-a', 'A')], total: 1 },
+    ];
+    const inTodo: TaskGroup[] = [
+      { ...group, tasks: [taskFixture('task-a', 'A')], total: 1 },
+      { ...doingGroup, tasks: [], total: 0 },
+    ];
+    // 結果 0 件・pending でない（キャッシュが残っていて移動先の枝は mount 直後に空と報告する）
+    const wrapper = await mountReal(true, inDoing);
+    await flushPromises();
+    expect(arrowOf(wrapper, 'Doing').attributes('aria-expanded')).toBe('false');
+
+    await wrapper.setProps({ groups: inTodo });
+    await flushPromises();
+    expect(arrowOf(wrapper, 'Todo').attributes('aria-expanded')).toBe('false');
+
+    await arrowOf(wrapper, 'Todo').trigger('click');
+    await flushPromises();
+    expect(arrowOf(wrapper, 'Todo').attributes('aria-expanded')).toBe('true');
+    expect(wrapper.find('[data-subtask-branch]').exists()).toBe(true);
+  });
+
+  it('子 0 件の行が後方のグループへ移っても（移動先が即 0 件）、矢印は閉じて見え、1 回で作成欄が出る', async () => {
+    const wrapper = await mountReal(true);
+    await flushPromises();
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('false');
+
+    await wrapper.setProps({ groups: doingMoved });
+    await flushPromises();
+    expect(arrowOf(wrapper, 'Doing').attributes('aria-expanded')).toBe('false');
+
+    await arrowOf(wrapper, 'Doing').trigger('click');
+    await flushPromises();
+    expect(arrowOf(wrapper, 'Doing').attributes('aria-expanded')).toBe('true');
+    expect(wrapper.find('[data-subtask-branch]').exists()).toBe(true);
+  });
+
+  it('手動で開いた子 0 件の行は、設定を有効にしても矢印を 1 回で作成欄まで開ける', async () => {
+    const wrapper = await mountReal(false);
+    // 手動で開く。明示的な展開なので 0 件でも作成欄を出す
+    await arrowOf(wrapper).trigger('click');
+    await flushPromises();
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('true');
+    expect(wrapper.find('[data-subtask-branch]').exists()).toBe(true);
+
+    // 設定を有効にする。上書きは捨てられ、枝は暗黙になる（0 件なので何も描かず、矢印は閉じて見える）
+    await wrapper.setProps({ expandSubtasks: true });
+    await flushPromises();
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('false');
+    expect(wrapper.find('[data-subtask-branch]').exists()).toBe(false);
+
+    // 1 回で明示的な展開になり、作成欄が出る
+    await arrowOf(wrapper).trigger('click');
+    await flushPromises();
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('true');
+    expect(wrapper.find('[data-subtask-branch]').exists()).toBe(true);
+  });
+
+  it('子がいる行は設定を有効にしても矢印が開いたまま（対照）', async () => {
+    subtasksState.subtasks.value = [taskFixture('child', '子')];
+    const wrapper = await mountReal(false);
+    await arrowOf(wrapper).trigger('click');
+    await wrapper.setProps({ expandSubtasks: true });
+    await flushPromises();
+
+    expect(arrowOf(wrapper).attributes('aria-expanded')).toBe('true');
+  });
+});
+
+it('hides empty groups while filtered and keeps matching rows flat', async () => {
+  const { wrapper } = mountList(
+    undefined,
+    [
+      { ...group, total: 1, tasks: [taskFixture('task-1', 'match')] },
+      { ...doingGroup, total: 0, tasks: [] },
+    ],
+    [status, doingStatus],
+  );
+  await wrapper.setProps({ flat: true, hideEmptyGroups: true });
+  expect(wrapper.findAll('section')).toHaveLength(1);
+  expect(wrapper.find('[aria-label="Doing を折りたたむ"]').exists()).toBe(false);
+  expect(wrapper.find('[aria-label="サブタスクを展開"]').exists()).toBe(false);
 });

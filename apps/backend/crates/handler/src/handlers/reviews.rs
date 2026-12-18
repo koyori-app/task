@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{cmp::Reverse, collections::HashMap};
 
 use axum::{
     Json,
@@ -6,11 +6,7 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::sea_query::LockType;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
-};
+use sea_orm::prelude::Uuid;
 use serde::Deserialize;
 use utoipa::IntoParams;
 use validator::Validate;
@@ -20,8 +16,9 @@ use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use entity::review_findings::{FindingSeverity, FindingState};
-use entity::{review_finding_transitions, review_findings, reviews, scopes::Scope, users};
+use entity::scopes::Scope;
 use payload::reviews::*;
+
 #[derive(Debug, Deserialize, Validate, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct PrQuery {
@@ -33,6 +30,11 @@ pub struct PrQuery {
     /// 連携を差し替える前のラウンドや、連携を張る前に溜めたラウンド（空文字で指定）を
     /// 読むために使う。無いと「履歴として残る」と言いながら読む手段が無い（仕様 §5）。
     pub repo: Option<String>,
+    /// 見るホスト（`github` / `forgejo` / `gitlab`）。`repo` と一緒に使う。省略すると現在の連携先、
+    /// 無ければ過去のラウンドから 1 つに決まるホスト（複数なら 409）
+    pub host: Option<String>,
+    /// 見るホストの URL（`https://github.com` など）。`repo` と一緒に使う
+    pub host_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Validate, IntoParams)]
@@ -43,43 +45,14 @@ pub struct FindingListQuery {
     pub pr: i32,
     /// 見るリポジトリ（`owner/name`）。既定は現在の連携先（`PrQuery::repo` と同じ）
     pub repo: Option<String>,
+    /// 見るホスト（`PrQuery::host` と同じ）
+    pub host: Option<String>,
+    /// 見るホストの URL（`PrQuery::host_url` と同じ）
+    pub host_url: Option<String>,
     /// 状態での絞り込み（カンマ区切り。例: `open,fixed`）
     pub state: Option<String>,
     /// 重大度での絞り込み（カンマ区切り。例: `high,medium`）
     pub severity: Option<String>,
-}
-
-/// 読み取りの視界を決める。`repo` の指定があればそれ、無ければ現在の連携先。
-///
-/// 指定は `owner/name`。空文字は「連携が無かった頃のラウンド」を指す。
-/// 形式が違えば 400（黙って現在の連携先へ落とすと、読めていないことに気づけない）。
-async fn resolve_repo_scope(
-    state: &AppState,
-    project_id: Uuid,
-    repo: Option<&str>,
-) -> Result<service::reviews::RepoRef, AppError> {
-    let Some(raw) = repo else {
-        return Ok(service::reviews::current_repo(&state.db, project_id).await?);
-    };
-    if raw.is_empty() {
-        return Ok(service::reviews::RepoRef::unlinked());
-    }
-    let Some((owner, name)) = raw.split_once('/') else {
-        return Err(AppError::BadRequestDetail(format!(
-            "repo は owner/name の形で指定してください（受け取った値: {raw}）"
-        )));
-    };
-    if owner.is_empty() || name.is_empty() || name.contains('/') {
-        return Err(AppError::BadRequestDetail(format!(
-            "repo は owner/name の形で指定してください（受け取った値: {raw}）"
-        )));
-    }
-    Ok(service::reviews::RepoRef {
-        // 過去の連携の行は残っていないことがあるので、控えの文字列だけで絞る
-        integration_id: None,
-        owner: owner.to_string(),
-        name: name.to_string(),
-    })
 }
 
 /// カンマ区切りのクエリを列挙値へ。未知の値が混ざっていたら 400 にする
@@ -126,66 +99,6 @@ async fn ensure_write_access(
         .await
 }
 
-/// 指摘に紐づく遷移履歴を、実行者つきでまとめて引く。
-async fn load_transitions<C: ConnectionTrait>(
-    db: &C,
-    finding_ids: &[Uuid],
-) -> Result<HashMap<Uuid, Vec<FindingTransitionResponse>>, AppError> {
-    if finding_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let rows = review_finding_transitions::Entity::find()
-        .filter(review_finding_transitions::Column::FindingId.is_in(finding_ids.to_vec()))
-        .order_by_asc(review_finding_transitions::Column::CreatedAt)
-        .order_by_asc(review_finding_transitions::Column::Id)
-        .all(db)
-        .await?;
-
-    let actor_ids: Vec<Uuid> = rows.iter().map(|row| row.actor_id).collect();
-    let actors = load_users(db, &actor_ids).await?;
-
-    let mut by_finding: HashMap<Uuid, Vec<FindingTransitionResponse>> = HashMap::new();
-    for row in rows {
-        let actor = actors
-            .get(&row.actor_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("transition actor {} has no user row", row.actor_id))?;
-        by_finding
-            .entry(row.finding_id)
-            .or_default()
-            .push(FindingTransitionResponse::from_parts(row, actor));
-    }
-    Ok(by_finding)
-}
-
-/// 利用者行をまとめて引く。FK があるため全件そろう前提で、欠けたら握り潰さず 500 にする。
-async fn load_users<C: ConnectionTrait>(
-    db: &C,
-    ids: &[Uuid],
-) -> Result<HashMap<Uuid, users::Model>, AppError> {
-    if ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = users::Entity::find()
-        .filter(users::Column::Id.is_in(ids.to_vec()))
-        .all(db)
-        .await?;
-    Ok(rows.into_iter().map(|user| (user.id, user)).collect())
-}
-
-async fn find_review<C: ConnectionTrait>(
-    db: &C,
-    project_id: Uuid,
-    review_id: Uuid,
-) -> Result<reviews::Model, AppError> {
-    reviews::Entity::find_by_id(review_id)
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .one(db)
-        .await?
-        .ok_or(AppError::NotFound)
-}
-
 #[axum::debug_handler]
 #[utoipa::path(
     post,
@@ -212,131 +125,102 @@ pub async fn create_review(
 ) -> Result<(StatusCode, Json<ReviewDetailResponse>), AppError> {
     ensure_write_access(&state, &auth, tenant_id, project_id).await?;
 
-    let txn = state.db.begin().await?;
-
-    // ラウンドは確定時に指摘ごと作る。確定後の追記は API として提供しない
-    // （「どの head を見た時点の判断か」を濁さないため。仕様 §3）
-    // どのリポジトリの PR を見たかを控える。連携先は差し替えられるので、
-    // これが無いと別リポジトリの同番 PR が同じ PR として続く（仕様 §3）
-    let repo = service::reviews::current_repo(&txn, project_id).await?;
-    let round = service::reviews::next_round(&txn, project_id, &repo, payload.pr_number).await?;
-    service::reviews::ensure_pull_request_row(&txn, project_id, &repo, payload.pr_number).await?;
-    let now = chrono::Utc::now();
-
-    let review = reviews::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        integration_id: Set(repo.integration_id),
-        repo_owner: Set(repo.owner.clone()),
-        repo_name: Set(repo.name.clone()),
-        pr_number: Set(payload.pr_number),
-        round: Set(round),
-        head_sha: Set(payload.head_sha),
-        reviewer_id: Set(auth.user_id),
-        summary: Set(payload.summary),
-        pr_title: Set(None),
-        pr_author: Set(None),
-        // 要約ジョブが投稿時に埋める（鮮度の確認とコメントの控え）
-        pr_head_sha: Set(None),
-        pr_head_checked_at: Set(None),
-        summary_comment_id: Set(None),
-        created_at: Set(now.into()),
-    }
-    .insert(&txn)
-    .await?;
-
-    let mut findings = Vec::with_capacity(payload.findings.len());
-    for input in payload.findings {
-        let finding = review_findings::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            review_id: Set(review.id),
-            severity: Set(input.severity),
-            title: Set(input.title),
-            body: Set(input.body),
-            file: Set(input.file),
-            line: Set(input.line),
-            state: Set(FindingState::Open),
-            deferred_task_id: Set(None),
-            fixed_by: Set(None),
-            created_at: Set(now.into()),
-            updated_at: Set(now.into()),
-        }
-        .insert(&txn)
-        .await?;
-
-        // 起票も履歴に残す（from が NULL の行）
-        service::reviews::record_transition(
-            &txn,
-            finding.id,
-            auth.user_id,
-            None,
-            FindingState::Open,
-            Some(format!("{} を見て指摘", review.head_sha)),
-        )
-        .await?;
-        findings.push(finding);
-    }
-
-    // 通知も同じ txn で作る。起票が巻き戻ったのに通知だけ残る事態を避ける
-    service::notifications::notify_review_round_created(&txn, &review, &findings, auth.user_id)
-        .await?;
-    service::webhooks::emit(
-        &txn,
-        project_id,
-        auth.user_id,
-        service::webhooks::EVENT_REVIEW_ROUND_CREATED,
-        service::notifications::review_round_payload(&txn, &review, &findings).await?,
-    )
-    .await?;
-
-    let reviewer = users::Entity::find_by_id(auth.user_id)
-        .one(&txn)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("reviewer {} has no user row", auth.user_id))?;
-
-    txn.commit().await?;
+    let created =
+        service::review_rounds::create_round(&state.db, project_id, auth.user_id, payload).await?;
 
     // 要約コメントの反映は非同期。投稿に失敗しても起票は巻き戻さない（仕様 §7）
-    job::review_summary::enqueue_best_effort(
+    job::review_summary::enqueue_best_effort_with_peers(
         &state.review_summary_storage,
         &state.redis_client,
+        &state.db,
         project_id,
         // 鍵の単位はラウンドが見たリポジトリ（連携を差し替えても混ざらない）。
         // ジョブも同じ値を持って走り、実行時に連携が差し替わっていたら降りる
-        &review.repo_owner,
-        &review.repo_name,
-        review.pr_number,
+        &created.repo.host,
+        &created.repo.host_url,
+        &created.repo.owner,
+        &created.repo.name,
+        created.pr_number,
     )
     .await;
 
-    let finding_ids: Vec<Uuid> = findings.iter().map(|f| f.id).collect();
-    let mut transitions = load_transitions(&state.db, &finding_ids).await?;
-    let mut actions = service::reviews::available_actions(
-        &state.db,
-        tenant_id,
-        std::slice::from_ref(&review),
-        &findings,
-        auth.user_id,
-    )
-    .await?;
-    let pr_number = review.pr_number;
-    let round = review.round;
-    let count = findings.len() as u64;
-
-    let detail = ReviewDetailResponse {
-        // 起票者はいまこのテナントで操作している本人なので、不在ではあり得ない
-        review: ReviewResponse::from_parts(review, reviewer, false, count),
-        findings: findings
-            .into_iter()
-            .map(|finding| {
-                let history = transitions.remove(&finding.id).unwrap_or_default();
-                let available = actions.remove(&finding.id).unwrap_or_default();
-                FindingResponse::from_parts(finding, pr_number, round, history, available)
-            })
-            .collect(),
-    };
+    let detail =
+        service::review_rounds::created_round_detail(&state.db, tenant_id, auth.user_id, created)
+            .await?;
 
     Ok((StatusCode::CREATED, Json(detail)))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    post,
+    path = "/carry-over",
+    operation_id = "carry_over_review",
+    tag = "Reviews",
+    summary = "別の PR の未解決の指摘を引き継ぐ",
+    description = "出し直した PR へ、元の PR の未解決（open / fixing / fixed）の指摘を写す。元の PR の記録は変えない。未解決の指摘を持つ元ラウンド 1 本につき、写しのラウンドを 1 本作る（作成者と head は元のまま。引き継いだ人は権限を得ない）。写しのラウンドはレビューに数えない。引き継ぎ済みの指摘は飛ばす。",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("project_id" = Uuid, Path, description = "プロジェクトID"),
+    ),
+    request_body = CarryOverReviewRequest,
+    responses(
+        (status = 201, description = "作った写しのラウンドと指摘", body = CarryOverReviewResponse),
+        (status = 400, description = "引き継ぎ元と先が同じ PR、または入力の形式違い", body = ServerError),
+        (status = 409, description = "元の PR にラウンドが無い、または引き継げる指摘が無い", body = ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn carry_over_review(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
+    Valid(Json(payload)): Valid<Json<CarryOverReviewRequest>>,
+) -> Result<(StatusCode, Json<CarryOverReviewResponse>), AppError> {
+    ensure_write_access(&state, &auth, tenant_id, project_id).await?;
+
+    let from_repo = service::review_rounds::resolve_repo_scope(
+        &state.db,
+        project_id,
+        payload.from_pr_number,
+        payload.from_repo.as_deref(),
+        payload.from_host.as_deref(),
+        payload.from_host_url.as_deref(),
+    )
+    .await?;
+
+    let (to_repo, carried) = service::review_rounds::carry_over_rounds(
+        &state.db,
+        project_id,
+        auth.user_id,
+        &from_repo,
+        payload.from_pr_number,
+        payload.to_pr_number,
+    )
+    .await?;
+
+    // 要約コメントの反映は非同期。投稿に失敗しても引き継ぎは巻き戻さない
+    job::review_summary::enqueue_best_effort_with_peers(
+        &state.review_summary_storage,
+        &state.redis_client,
+        &state.db,
+        project_id,
+        &to_repo.host,
+        &to_repo.host_url,
+        &to_repo.owner,
+        &to_repo.name,
+        payload.to_pr_number,
+    )
+    .await;
+
+    let rounds =
+        service::review_rounds::carried_rounds_detail(&state.db, tenant_id, auth.user_id, carried)
+            .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CarryOverReviewResponse { rounds }),
+    ))
 }
 
 #[axum::debug_handler]
@@ -366,41 +250,19 @@ pub async fn list_reviews(
 
     // 一覧が見るのは既定で現在の連携先のラウンドだけ。連携を差し替えた後に旧リポジトリの
     // 同番 PR のラウンドが混ざらないようにする（仕様 §3。`repo` で明示もできる）
-    let repo = resolve_repo_scope(&state, project_id, query.repo.as_deref()).await?;
-    let rounds = reviews::Entity::find()
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
-        .filter(reviews::Column::PrNumber.eq(query.pr))
-        .order_by_desc(reviews::Column::Round)
-        .all(&state.db)
-        .await?;
-
-    let reviewer_ids: Vec<Uuid> = rounds.iter().map(|r| r.reviewer_id).collect();
-    let reviewers = load_users(&state.db, &reviewer_ids).await?;
-    // 作成者が居なくなったラウンドは、オーナーが取り下げを代行できる（仕様 §3）。
-    // 画面が代行ボタンを出す判定に使うので、ラウンドごとに不在を返す
-    let left = service::reviews::users_left_tenant(&state.db, tenant_id, &reviewer_ids).await?;
-
-    let mut out = Vec::with_capacity(rounds.len());
-    for round in rounds {
-        let count = review_findings::Entity::find()
-            .filter(review_findings::Column::ReviewId.eq(round.id))
-            .count(&state.db)
-            .await?;
-        let reviewer = reviewers
-            .get(&round.reviewer_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("reviewer {} has no user row", round.reviewer_id))?;
-        let reviewer_left = left.contains(&round.reviewer_id);
-        out.push(ReviewResponse::from_parts(
-            round,
-            reviewer,
-            reviewer_left,
-            count,
-        ));
-    }
-    Ok(Json(out))
+    let repo = service::review_rounds::resolve_repo_scope(
+        &state.db,
+        project_id,
+        query.pr,
+        query.repo.as_deref(),
+        query.host.as_deref(),
+        query.host_url.as_deref(),
+    )
+    .await?;
+    Ok(Json(
+        service::review_rounds::list_rounds(&state.db, tenant_id, project_id, &repo, query.pr)
+            .await?,
+    ))
 }
 
 #[axum::debug_handler]
@@ -428,7 +290,15 @@ pub async fn get_review_summary(
 ) -> Result<Json<ReviewSummaryResponse>, AppError> {
     ensure_read_access(&state, &auth, tenant_id, project_id).await?;
 
-    let repo = resolve_repo_scope(&state, project_id, query.repo.as_deref()).await?;
+    let repo = service::review_rounds::resolve_repo_scope(
+        &state.db,
+        project_id,
+        query.pr,
+        query.repo.as_deref(),
+        query.host.as_deref(),
+        query.host_url.as_deref(),
+    )
+    .await?;
     let counts =
         service::reviews::severity_state_counts(&state.db, project_id, &repo, query.pr).await?;
     let blocking = service::reviews::blocking_count(&counts);
@@ -506,6 +376,109 @@ pub async fn list_reviewed_pull_requests(
     ))
 }
 
+#[utoipa::path(
+    get,
+    path = "/me/reviews/pull-requests",
+    operation_id = "list_cross_tenant_reviewed_pull_requests",
+    tag = "Reviews",
+    params(ListCrossTenantReviewedPullRequestsQuery),
+    responses(
+        (status = 200, description = "アクセスできるプロジェクトのレビュー済み PR 一覧", body = CrossTenantReviewedPullRequestsResponse),
+        (status = 400, description = "クエリの指定が無効です", body = ServerError),
+        (status = 401, description = "ログインまたはセッションが必要です", body = ServerError),
+        (status = 403, description = "この操作は許可されていません", body = ServerError),
+        (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
+    )
+)]
+pub async fn list_cross_tenant_reviewed_pull_requests(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Query(query): Query<ListCrossTenantReviewedPullRequestsQuery>,
+) -> Result<Json<CrossTenantReviewedPullRequestsResponse>, AppError> {
+    auth.require_scope(Scope::ReadReview)?;
+    let states = parse_csv::<ReviewedPrState>("state", query.state.as_deref())?;
+    let author = query
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let (projects, tenants) =
+        crate::auth_helpers::accessible_projects_across_tenants(&state.db, auth.user_id).await?;
+    let projects: HashMap<_, _> = projects
+        .into_iter()
+        .filter(|project| {
+            query.tenant_id.is_none_or(|id| id == project.tenant_id)
+                && query.project_id.is_none_or(|id| id == project.id)
+                && auth
+                    .ensure_token_binding(project.tenant_id, Some(project.id))
+                    .is_ok()
+        })
+        .map(|project| (project.id, project))
+        .collect();
+    let ids: Vec<_> = projects.keys().copied().collect();
+    let mut items: Vec<_> = service::reviews::reviewed_pull_requests_for_projects(&state.db, &ids)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            let pr = &row.pull_request;
+            states.as_ref().is_none_or(|states| {
+                let pr_state = pr.state.to_string();
+                states.iter().any(|state| state.as_str() == pr_state)
+            }) && query
+                .unresolved
+                .is_none_or(|unresolved| unresolved == (pr.unresolved > 0))
+                && author.is_none_or(|author| {
+                    pr.pr_author
+                        .as_deref()
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(author))
+                })
+        })
+        .map(|row| {
+            let project = &projects[&row.project_id];
+            let tenant = &tenants[&project.tenant_id];
+            CrossTenantReviewedPullRequest {
+                tenant: ReviewTenantSummary {
+                    id: tenant.id,
+                    display_id: tenant.display_id.clone(),
+                    name: tenant.name.clone(),
+                },
+                project: ReviewProjectSummary {
+                    id: project.id,
+                    key: project.key.clone(),
+                    name: project.name.clone(),
+                },
+                latest_head_sha: row.latest_head_sha,
+                pull_request: row.pull_request,
+            }
+        })
+        .collect();
+    items.sort_unstable_by(|a, b| {
+        let a_key = (
+            Reverse(a.pull_request.last_reviewed_at),
+            &a.tenant.display_id,
+            &a.project.key,
+            Reverse(a.pull_request.pr_number),
+        );
+        let b_key = (
+            Reverse(b.pull_request.last_reviewed_at),
+            &b.tenant.display_id,
+            &b.project.key,
+            Reverse(b.pull_request.pr_number),
+        );
+        a_key.cmp(&b_key)
+    });
+    let total = items.len() as u64;
+    let pull_requests = items
+        .into_iter()
+        .skip(usize::try_from(query.offset).unwrap_or(usize::MAX))
+        .take(query.limit.clamp(1, 200) as usize)
+        .collect();
+    Ok(Json(CrossTenantReviewedPullRequestsResponse {
+        pull_requests,
+        total,
+    }))
+}
+
 #[axum::debug_handler]
 #[utoipa::path(
     get,
@@ -530,52 +503,17 @@ pub async fn get_review(
 ) -> Result<Json<ReviewDetailResponse>, AppError> {
     ensure_read_access(&state, &auth, tenant_id, project_id).await?;
 
-    let review = find_review(&state.db, project_id, review_id).await?;
-    let findings = review_findings::Entity::find()
-        .filter(review_findings::Column::ReviewId.eq(review.id))
-        .order_by_asc(review_findings::Column::CreatedAt)
-        .order_by_asc(review_findings::Column::Id)
-        .all(&state.db)
-        .await?;
-
-    let reviewer = users::Entity::find_by_id(review.reviewer_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("reviewer {} has no user row", review.reviewer_id))?;
-
-    let finding_ids: Vec<Uuid> = findings.iter().map(|f| f.id).collect();
-    let mut transitions = load_transitions(&state.db, &finding_ids).await?;
-    let mut actions = if auth.require_scope(Scope::WriteReview).is_ok() {
-        service::reviews::available_actions(
+    Ok(Json(
+        service::review_rounds::round_detail(
             &state.db,
             tenant_id,
-            std::slice::from_ref(&review),
-            &findings,
+            project_id,
+            review_id,
             auth.user_id,
+            auth.require_scope(Scope::WriteReview).is_ok(),
         )
-        .await?
-    } else {
-        HashMap::new()
-    };
-    let pr_number = review.pr_number;
-    let round = review.round;
-    let count = findings.len() as u64;
-    let reviewer_left =
-        service::reviews::users_left_tenant(&state.db, tenant_id, &[review.reviewer_id])
-            .await?
-            .contains(&review.reviewer_id);
-
-    Ok(Json(ReviewDetailResponse {
-        review: ReviewResponse::from_parts(review, reviewer, reviewer_left, count),
-        findings: findings
-            .into_iter()
-            .map(|finding| {
-                let history = transitions.remove(&finding.id).unwrap_or_default();
-                let available = actions.remove(&finding.id).unwrap_or_default();
-                FindingResponse::from_parts(finding, pr_number, round, history, available)
-            })
-            .collect(),
-    }))
+        .await?,
+    ))
 }
 
 #[axum::debug_handler]
@@ -606,60 +544,29 @@ pub async fn list_review_findings(
     let states = parse_csv::<FindingState>("state", query.state.as_deref())?;
     let severities = parse_csv::<FindingSeverity>("severity", query.severity.as_deref())?;
 
-    let repo = resolve_repo_scope(&state, project_id, query.repo.as_deref()).await?;
-    let rounds = reviews::Entity::find()
-        .filter(reviews::Column::ProjectId.eq(project_id))
-        .filter(reviews::Column::RepoOwner.eq(repo.owner.clone()))
-        .filter(reviews::Column::RepoName.eq(repo.name.clone()))
-        .filter(reviews::Column::PrNumber.eq(query.pr))
-        .order_by_asc(reviews::Column::Round)
-        .all(&state.db)
-        .await?;
-    let round_by_id: HashMap<Uuid, (i32, i32)> = rounds
-        .iter()
-        .map(|r| (r.id, (r.pr_number, r.round)))
-        .collect();
-    if round_by_id.is_empty() {
-        return Ok(Json(Vec::new()));
-    }
-
-    let mut find = review_findings::Entity::find().filter(
-        review_findings::Column::ReviewId.is_in(round_by_id.keys().copied().collect::<Vec<_>>()),
-    );
-    if let Some(states) = states {
-        find = find.filter(review_findings::Column::State.is_in(states));
-    }
-    if let Some(severities) = severities {
-        find = find.filter(review_findings::Column::Severity.is_in(severities));
-    }
-    let findings = find
-        .order_by_asc(review_findings::Column::CreatedAt)
-        .order_by_asc(review_findings::Column::Id)
-        .all(&state.db)
-        .await?;
-
-    let finding_ids: Vec<Uuid> = findings.iter().map(|f| f.id).collect();
-    let mut transitions = load_transitions(&state.db, &finding_ids).await?;
-    let mut actions = if auth.require_scope(Scope::WriteReview).is_ok() {
-        service::reviews::available_actions(&state.db, tenant_id, &rounds, &findings, auth.user_id)
-            .await?
-    } else {
-        HashMap::new()
-    };
+    let repo = service::review_rounds::resolve_repo_scope(
+        &state.db,
+        project_id,
+        query.pr,
+        query.repo.as_deref(),
+        query.host.as_deref(),
+        query.host_url.as_deref(),
+    )
+    .await?;
 
     Ok(Json(
-        findings
-            .into_iter()
-            .map(|finding| {
-                let (pr_number, round) = round_by_id
-                    .get(&finding.review_id)
-                    .copied()
-                    .unwrap_or((query.pr, 0));
-                let history = transitions.remove(&finding.id).unwrap_or_default();
-                let available = actions.remove(&finding.id).unwrap_or_default();
-                FindingResponse::from_parts(finding, pr_number, round, history, available)
-            })
-            .collect(),
+        service::review_rounds::list_findings(
+            &state.db,
+            tenant_id,
+            project_id,
+            &repo,
+            query.pr,
+            states,
+            severities,
+            auth.user_id,
+            auth.require_scope(Scope::WriteReview).is_ok(),
+        )
+        .await?,
     ))
 }
 
@@ -691,95 +598,95 @@ pub async fn update_review_finding_state(
 ) -> Result<Json<FindingResponse>, AppError> {
     ensure_write_access(&state, &auth, tenant_id, project_id).await?;
 
-    let txn = state.db.begin().await?;
-
-    // 指摘の行を掴んでから状態を読む。掴まないと、同じ open の指摘へ deferred が
-    // 同時に届いたとき双方が繰り延べ先タスクを起票し、後勝ちのリンクだけが残って
-    // もう 1 件が参照されない孤児になる（仕様 §3）
-    let finding = review_findings::Entity::find_by_id(finding_id)
-        .lock(LockType::Update)
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    // 他プロジェクトの指摘 ID を渡されても存在を漏らさない
-    let review = find_review(&txn, project_id, finding.review_id).await?;
-
-    // 遷移の前後を通知に載せるので、apply_transition へ渡す前に控える
-    let from = finding.state;
-    let note = payload.note.clone();
-
-    let updated = service::reviews::apply_transition(
-        &txn,
-        finding,
-        &review,
-        payload.state,
+    let changed = service::review_rounds::transition_finding(
+        &state.db,
+        project_id,
+        finding_id,
         auth.user_id,
+        payload.state,
         payload.note,
     )
     .await?;
 
-    service::notifications::notify_review_finding_changed(
-        &txn,
-        &review,
-        &updated,
-        from,
-        payload.state,
-        auth.user_id,
-        note.as_deref(),
-    )
-    .await?;
-    service::webhooks::emit(
-        &txn,
-        project_id,
-        auth.user_id,
-        service::webhooks::EVENT_REVIEW_FINDING_CHANGED,
-        service::notifications::review_finding_payload(
-            &txn,
-            &review,
-            &updated,
-            from,
-            payload.state,
-            auth.user_id,
-            note.as_deref(),
-        )
-        .await?,
-    )
-    .await?;
-
-    txn.commit().await?;
-
-    job::review_summary::enqueue_best_effort(
+    let target = &changed.target;
+    job::review_summary::enqueue_best_effort_with_peers(
         &state.review_summary_storage,
         &state.redis_client,
+        &state.db,
         project_id,
         // 鍵の単位はラウンドが見たリポジトリ（連携を差し替えても混ざらない）。
         // ジョブも同じ値を持って走り、実行時に連携が差し替わっていたら降りる
-        &review.repo_owner,
-        &review.repo_name,
-        review.pr_number,
+        &target.repo.host,
+        &target.repo.host_url,
+        &target.repo.owner,
+        &target.repo.name,
+        target.pull_request.number,
     )
     .await;
 
-    let transitions = load_transitions(&state.db, &[updated.id])
-        .await?
-        .remove(&updated.id)
-        .unwrap_or_default();
-    let available = service::reviews::available_actions(
-        &state.db,
-        tenant_id,
-        std::slice::from_ref(&review),
-        std::slice::from_ref(&updated),
-        auth.user_id,
-    )
-    .await?
-    .remove(&updated.id)
-    .unwrap_or_default();
+    Ok(Json(
+        service::review_rounds::finding_response(&state.db, tenant_id, auth.user_id, changed)
+            .await?,
+    ))
+}
 
-    Ok(Json(FindingResponse::from_parts(
-        updated,
-        review.pr_number,
-        review.round,
-        transitions,
-        available,
-    )))
+#[axum::debug_handler]
+#[utoipa::path(
+    patch,
+    path = "/{id}/content",
+    operation_id = "update_review_finding_content",
+    tag = "Reviews",
+    summary = "指摘の内容を直す",
+    description = "題・本文・位置（file / line）を直す。省略した欄は変えず、`file` / `line` は `null` で消す。重大度は直せず、`severity` を送ると 400 を返す（重さを変えたいときは、指摘を取り下げて出し直す）。\n\n直せるのはその指摘を含むラウンドの作成者だけで、状態が `open` の間だけ。変わった欄は前後の値つきで履歴に残し、応答の `edited_at` に直した時刻を入れる。今と同じ値だけを渡した場合は何も書かずに 200 を返す。マージ可否の集計は重大度で数えるので、直しでは変わらない。",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("project_id" = Uuid, Path, description = "プロジェクトID"),
+        ("id" = Uuid, Path, description = "指摘ID"),
+    ),
+    request_body = UpdateFindingContentRequest,
+    responses(
+        (status = 200, description = "直した後の指摘", body = FindingResponse),
+        (status = 403, description = "その指摘を含むラウンドの作成者でない", body = ServerError),
+        (status = 409, description = "状態が open でない", body = ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn update_review_finding_content(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, project_id, finding_id)): Path<(Uuid, Uuid, Uuid)>,
+    Valid(Json(payload)): Valid<Json<UpdateFindingContentRequest>>,
+) -> Result<Json<FindingResponse>, AppError> {
+    ensure_write_access(&state, &auth, tenant_id, project_id).await?;
+
+    let changed = service::review_rounds::edit_finding(
+        &state.db,
+        project_id,
+        finding_id,
+        auth.user_id,
+        payload.into(),
+    )
+    .await?;
+
+    // 要約コメントは指摘の題を載せるので、直したら更新する
+    if changed.changed {
+        let target = &changed.target;
+        job::review_summary::enqueue_best_effort_with_peers(
+            &state.review_summary_storage,
+            &state.redis_client,
+            &state.db,
+            project_id,
+            &target.repo.host,
+            &target.repo.host_url,
+            &target.repo.owner,
+            &target.repo.name,
+            target.pull_request.number,
+        )
+        .await;
+    }
+
+    Ok(Json(
+        service::review_rounds::finding_response(&state.db, tenant_id, auth.user_id, changed)
+            .await?,
+    ))
 }

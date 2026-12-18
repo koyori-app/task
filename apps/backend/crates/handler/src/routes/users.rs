@@ -5,6 +5,9 @@ use utoipa_axum::routes;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::<AppState>::new()
         .routes(routes!(
+            crate::handlers::reviews::list_cross_tenant_reviewed_pull_requests
+        ))
+        .routes(routes!(
             crate::handlers::task_notifications::list_notifications
         ))
         .routes(routes!(

@@ -30,7 +30,7 @@ pub struct WatcherListResponse {
 
 // 通知の応答 DTO は CLI（`task notifications`）が読むので `Deserialize` を付ける。
 // 設定更新は CLI が送るので `Serialize` も要る（AGENTS.md の DTO 規則）。
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct NotificationTaskSummary {
     #[schema(value_type = String, format = "uuid")]
     pub id: Uuid,
@@ -39,7 +39,7 @@ pub struct NotificationTaskSummary {
 }
 
 /// 通知が属するプロジェクトの要約。API パスと画面 URL の組み立てに使う。
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct NotificationProjectSummary {
     #[schema(value_type = String, format = "uuid")]
     pub tenant_id: Uuid,
@@ -119,10 +119,18 @@ pub struct ListNotificationsQuery {
 pub const DEFAULT_NOTIFICATIONS_LIMIT: u64 = 50;
 pub const MAX_NOTIFICATIONS_LIMIT: u64 = 100;
 
+const fn default_discord_mention() -> bool {
+    common::notifications::DEFAULT_DISCORD_MENTION
+}
+
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct NotificationSettingsResponse {
     pub email_events: Vec<String>,
     pub in_app_events: Vec<String>,
+    /// レビューの Discord Webhook（`format=discord`）で、連携済みの Discord アカウントへメンションを含めるか
+    #[serde(default = "default_discord_mention")]
+    #[schema(required = true)]
+    pub discord_mention: bool,
 }
 
 #[derive(Validate, Serialize, Deserialize, ToSchema)]
@@ -131,4 +139,7 @@ pub struct UpdateNotificationSettingsRequest {
     pub email_events: Vec<String>,
     #[validate(custom(function = "validate_known_event_types"))]
     pub in_app_events: Vec<String>,
+    /// レビューの Discord Webhook でメンションを含めるか。省略時は現在値（未設定なら既定の `true`）を保つ
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discord_mention: Option<bool>,
 }

@@ -166,6 +166,8 @@ async fn tenant_members_gate_tenant_and_project_access() {
         )
         .await;
     assert_eq!(assigned.status(), StatusCode::CREATED);
+    // TASK-501 より前と同じく、載せた人だけが入れる形にする
+    crate::common::stop_inheriting(&app.state.db, tp.project_id).await;
 
     app.reset_session_client();
     app.login_session(&member.email, &member.password).await;
@@ -177,7 +179,7 @@ async fn tenant_members_gate_tenant_and_project_access() {
     assert_eq!(
         app.get_with_session(&project_path).await.status(),
         StatusCode::FORBIDDEN,
-        "メンバーを指定したプロジェクトは、指定された人以外は入れない"
+        "継承を切ったプロジェクトは、指定された人以外は入れない"
     );
 
     app.cleanup_user(assignee.id).await;
@@ -409,6 +411,8 @@ async fn removing_tenant_member_keeps_project_scoping() {
         )
         .await;
     assert_eq!(assigned.status(), StatusCode::CREATED);
+    // TASK-501 より前と同じく、載せた人だけが入れる形にする
+    crate::common::stop_inheriting(&app.state.db, tp.project_id).await;
 
     app.reset_session_client();
     app.login_session(&bob.email, &bob.password).await;
@@ -783,6 +787,8 @@ async fn deleting_user_keeps_project_scoping() {
         )
         .await;
     assert_eq!(assigned.status(), StatusCode::CREATED);
+    // TASK-501 より前と同じく、載せた人だけが入れる形にする
+    crate::common::stop_inheriting(&app.state.db, tp.project_id).await;
 
     app.reset_session_client();
     app.login_session(&bob.email, &bob.password).await;
@@ -840,13 +846,10 @@ async fn deleting_user_keeps_project_scoping() {
     app.cleanup_user(owner.id).await;
 }
 
-/// 明示 ACE の一覧は、呼び出し側が見られるプロジェクトだけを名指しする。
-///
-/// テナント Admin はメンバーを除名できるが、プロジェクトの閲覧は `list_projects` と同じ
-/// 境界で絞られる。自分が入れない絞り込み済みプロジェクトの名前や key を、この口から
-/// 引けてはならない。件数だけを `hidden_count` で返す。
+/// 明示 ACE の一覧を読めるオーナーとテナント Admin には、載っていない閉じたプロジェクトも
+/// 名指しで見え、`hidden_count` は 0 になる（TASK-733）。一般メンバーは 403。
 #[tokio::test]
-async fn explicit_projects_hide_projects_the_caller_cannot_see() {
+async fn explicit_projects_name_closed_projects_to_the_owner_and_admins() {
     let mut app = TestApp::new().await;
 
     let owner = app.insert_user(false, false).await;
@@ -872,7 +875,7 @@ async fn explicit_projects_hide_projects_the_caller_cannot_see() {
             .await;
         assert_eq!(res.status(), StatusCode::CREATED);
     }
-    // alice だけを指定して絞り込む。admin はこのプロジェクトに入れなくなる
+    // alice だけを指定して絞り込む
     let assigned = app
         .post_json_with_session(
             &project_members_path,
@@ -880,36 +883,22 @@ async fn explicit_projects_hide_projects_the_caller_cannot_see() {
         )
         .await;
     assert_eq!(assigned.status(), StatusCode::CREATED);
+    // TASK-501 より前と同じく、載せた人だけが入れる形にする
+    crate::common::stop_inheriting(&app.state.db, tp.project_id).await;
 
-    // オーナーには名指しで見える
-    let by_owner: Value = app
-        .get_with_session(&explicit_path)
-        .await
-        .json()
-        .await
-        .expect("explicit projects json");
-    assert_eq!(
-        by_owner["explicit_projects"].as_array().map(Vec::len),
-        Some(1)
-    );
-    assert_eq!(by_owner["hidden_count"], 0);
-
-    // 入れないテナント Admin には件数だけ
-    app.reset_session_client();
-    app.login_session(&admin.email, &admin.password).await;
-    let by_admin = app.get_with_session(&explicit_path).await;
-    assert_eq!(
-        by_admin.status(),
-        StatusCode::OK,
-        "テナント Admin は口自体には入れる"
-    );
-    let by_admin: Value = by_admin.json().await.expect("explicit projects json");
-    assert_eq!(
-        by_admin["explicit_projects"].as_array().map(Vec::len),
-        Some(0),
-        "入れないプロジェクトの名前や key は出さない"
-    );
-    assert_eq!(by_admin["hidden_count"], 1, "件数だけは伝える");
+    for user in [&owner, &admin] {
+        app.reset_session_client();
+        app.login_session(&user.email, &user.password).await;
+        let res = app.get_with_session(&explicit_path).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value = res.json().await.expect("explicit projects json");
+        assert_eq!(
+            body["explicit_projects"].as_array().map(Vec::len),
+            Some(1),
+            "{body}"
+        );
+        assert_eq!(body["hidden_count"], 0);
+    }
 
     // 一般メンバーには口自体を閉じる
     app.reset_session_client();
@@ -927,7 +916,7 @@ async fn explicit_projects_hide_projects_the_caller_cannot_see() {
 /// 個人 Inbox の自動生成行は、客分の口にならない。
 ///
 /// Inbox を初めて開くと本人の `project_members` 行が自動で入る。この行は管理者が手で置いた
-/// 明示 ACE ではなく、在籍中の入口は `is_personal` 分岐が担う。除名の後まで効かせると、
+/// 明示 ACE ではなく、在籍中の入口は 個人プロジェクトの分岐が担う。除名の後まで効かせると、
 /// テナントを去った人がそのテナントの Inbox に客分として入り続け、テナント一覧に
 /// Guest として出てしまう。
 #[tokio::test]
@@ -1096,7 +1085,9 @@ async fn tenant_admin_edits_member_org_profile() {
     assert_eq!(profile["position"], "課長");
     assert_eq!(profile["team"], "基盤");
 
-    // role だけの PUT（降格）で 3 欄は消えない
+    // role だけの PUT（降格）で 3 欄は消えない。Admin を降格できるのはオーナーだけ（TASK-738）
+    app.reset_session_client();
+    app.login_session(&owner.email, &owner.password).await;
     let res = app
         .put_json_with_session(&target_path, serde_json::json!({ "role": "Member" }))
         .await;
@@ -1105,6 +1096,8 @@ async fn tenant_admin_edits_member_org_profile() {
     assert_eq!(body["role"], "Member");
     assert_eq!(body["department"], "開発部");
     assert_eq!(body["team"], "基盤");
+    app.reset_session_client();
+    app.login_session(&admin.email, &admin.password).await;
 
     // 降格の後に所属だけを保存しても、role は Member のまま（古い role で巻き戻さない）
     let res = app
@@ -1163,10 +1156,10 @@ async fn tenant_admin_edits_member_org_profile() {
     app.cleanup_user(owner.id).await;
 }
 
-/// オーナー本人が自分の所属を保存できる（TASK-443）。保存先はテナントの行で、`tenant_members` に
-/// 行は増えない。開くのは本人の所属だけで、ロール変更・削除・他の人による編集は従来どおり通らない。
+/// オーナー本人が自分の所属を保存できる（TASK-443）。保存先は `Owner` の所属行（TASK-702）。
+/// 開くのは本人の所属だけで、ロール変更・削除・他の人による編集は通らない。
 #[tokio::test]
-async fn owner_sets_own_org_profile_without_member_row() {
+async fn owner_sets_own_org_profile_on_the_owner_row() {
     let mut app = TestApp::new().await;
 
     let owner = app.insert_user(false, false).await;
@@ -1196,7 +1189,7 @@ async fn owner_sets_own_org_profile_without_member_row() {
         );
     }
 
-    // 保存前は一覧の合成行もプロフィールも null
+    // 保存前は一覧のオーナーの行もプロフィールも null
     let members: Value = app
         .get_with_session(&members_path)
         .await
@@ -1215,7 +1208,7 @@ async fn owner_sets_own_org_profile_without_member_row() {
     assert_eq!(res.status(), StatusCode::OK);
     let body: Value = res.json().await.expect("updated json");
     assert_eq!(body["user_id"], owner.id.to_string());
-    assert_eq!(body["role"], "Admin");
+    assert_eq!(body["role"], "Owner");
     assert_eq!(body["department"], "経営企画");
     assert_eq!(body["position"], "代表");
     assert_eq!(body["team"], "役員");
@@ -1298,35 +1291,34 @@ async fn owner_sets_own_org_profile_without_member_row() {
     ] {
         assert_eq!(
             app.put_json_with_session(&owner_path, body).await.status(),
-            StatusCode::NOT_FOUND
+            StatusCode::BAD_REQUEST
         );
     }
-    // 行が無いオーナーは外せない
+    // オーナーの行は本人でも外せない
     assert_eq!(
         app.delete_with_session(&owner_path).await.status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
-
-    // 所属の保存でオーナーが `tenant_members` に入ると、通知の宛先などが変わってしまう
-    assert!(
-        !service::access::is_tenant_member(&app.state.db, tp.tenant_id, owner.id)
+    assert_eq!(
+        service::access::tenant_role(&app.state.db, tp.tenant_id, owner.id)
             .await
-            .expect("is_tenant_member"),
-        "オーナーの行を足さない"
+            .expect("tenant_role"),
+        Some(entity::tenant_members::TenantRole::Owner),
+        "オーナーの行はロールごと残る"
     );
 
-    // テナント Admin はオーナーの所属を変えられない。行の無い相手への PUT と同じ 404
+    // テナント Admin はオーナーの所属を変えられず、外せない
     app.reset_session_client();
     app.login_session(&admin.email, &admin.password).await;
     assert_eq!(
         app.put_json_with_session(&owner_path, serde_json::json!({ "department": "乗っ取り" }))
             .await
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         app.delete_with_session(&owner_path).await.status(),
-        StatusCode::NOT_FOUND
+        StatusCode::FORBIDDEN
     );
     // 対照: 同じ Admin が自分の所属を直すのは従来どおり通る
     assert_eq!(
@@ -1362,60 +1354,5 @@ async fn owner_sets_own_org_profile_without_member_row() {
 
     app.cleanup_user(admin.id).await;
     app.cleanup_user(plain.id).await;
-    app.cleanup_user(owner.id).await;
-}
-
-/// `tenant_members` に実在の行があるオーナーは、他のメンバーと同じに行で所属を持つ。
-#[tokio::test]
-async fn owner_org_profile_follows_member_row() {
-    let mut app = TestApp::new().await;
-
-    let owner = app.insert_user(false, false).await;
-    let with_row = app.insert_tenant_project(owner.id).await;
-
-    app.reset_session_client();
-    app.login_session(&owner.email, &owner.password).await;
-
-    // 実在の行があるオーナー: 他のメンバーと同じに更新でき、一覧とプロフィールに出る
-    let members_path = format!("/v1/tenants/{}/members", with_row.tenant_id);
-    assert_eq!(
-        app.post_json_with_session(
-            &members_path,
-            serde_json::json!({ "user_id": owner.id, "role": "Admin" }),
-        )
-        .await
-        .status(),
-        StatusCode::CREATED
-    );
-    let res = app
-        .put_json_with_session(
-            &format!("{members_path}/{}", owner.id),
-            serde_json::json!({ "department": "経営企画", "position": "代表", "team": "役員" }),
-        )
-        .await;
-    assert_eq!(res.status(), StatusCode::OK);
-    let members: Value = app
-        .get_with_session(&members_path)
-        .await
-        .json()
-        .await
-        .expect("members json");
-    let row = member_row(&members, owner.id);
-    assert_eq!(row["department"], "経営企画");
-    assert_eq!(row["position"], "代表");
-    assert_eq!(row["team"], "役員");
-    let profile: Value = app
-        .get_with_session(&format!(
-            "/v1/tenants/{}/users/{}",
-            with_row.tenant_id, owner.id
-        ))
-        .await
-        .json()
-        .await
-        .expect("profile json");
-    assert_eq!(profile["department"], "経営企画");
-    assert_eq!(profile["position"], "代表");
-    assert_eq!(profile["team"], "役員");
-
     app.cleanup_user(owner.id).await;
 }

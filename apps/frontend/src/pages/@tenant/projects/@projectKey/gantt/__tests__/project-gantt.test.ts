@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
 import { type Ref, ref } from 'vue';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import { createPinia } from 'pinia';
+import { GANTT_PALETTE } from '@/lib/gantt/chart';
 
 const { GET, project } = vi.hoisted(() => ({
   GET: vi.fn(),
@@ -56,12 +58,25 @@ vi.mock('@koyori-app/arc-vue', async () => {
 vi.mock('@koyori-app/arc-vue/style.css', () => ({}));
 vi.mock('@/components/tasks/TaskDetailOverlay.vue', async () => {
   const { defineComponent, h } = await import('vue');
-  return { default: defineComponent({ name: 'TaskDetailOverlay', setup: () => () => h('div') }) };
+  return {
+    // 遅延読み込み（defineAsyncComponent）が default を取り出せるよう、モジュールと示す
+    __esModule: true,
+    default: defineComponent({ name: 'TaskDetailOverlay', setup: () => () => h('div') }),
+  };
 });
 
 import Page from '../+Page.vue';
 
 enableAutoUnmount(afterEach);
+// 期間なしの一覧の先読み（idle）は、このファイルでは起こさない（要求の数を揺らさない）。先読みは gantt-unscheduled.test.ts で見る
+beforeEach(() => {
+  vi.stubGlobal('requestIdleCallback', () => 0);
+  vi.stubGlobal('cancelIdleCallback', () => {});
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 afterEach(() => {
   GET.mockReset();
   project.initialId = 'p-eng';
@@ -90,14 +105,33 @@ const TASKS = [
   scheduleTask('t-ops', { id: 'p-ops', key: 'OPS' }),
 ];
 
+/** 期間の無い課題（開始予定日も締切も無い）。プロジェクトの絞りが数にも効くかを見る */
+const UNSCHEDULED = [
+  { ...scheduleTask('u-eng', { id: 'p-eng', key: 'ENG' }), soft_deadline: null },
+  { ...scheduleTask('u-ops-1', { id: 'p-ops', key: 'OPS' }), soft_deadline: null },
+  { ...scheduleTask('u-ops-2', { id: 'p-ops', key: 'OPS' }), soft_deadline: null },
+];
+
 function mountPage() {
   // 本物の API と同じく、project_id があればそのプロジェクトの課題だけを返す
   GET.mockImplementation(
-    async (_path: string, { params }: { params: { query: { project_id?: string[] } } }) => {
+    async (path: string, { params }: { params: { query: { project_id?: string[] } } }) => {
       const wanted = params.query.project_id;
+      const scope = <T extends { project: { id: string } }>(list: T[]) =>
+        wanted ? list.filter((task) => wanted.includes(task.project.id)) : list;
+      if (path.endsWith('/schedule/relations')) {
+        return { data: { relations: [], truncated: false } };
+      }
+      if (path.endsWith('/schedule/unscheduled/count')) {
+        return { data: { total: scope(UNSCHEDULED).length } };
+      }
+      if (path.endsWith('/schedule/unscheduled')) {
+        const tasks = scope(UNSCHEDULED);
+        return { data: { total: tasks.length, tasks, members: [], next_cursor: null } };
+      }
       return {
         data: {
-          tasks: wanted ? TASKS.filter((task) => wanted.includes(task.project.id)) : TASKS,
+          tasks: scope(TASKS),
           members: [],
           sprints: [],
           milestones: [],
@@ -108,7 +142,9 @@ function mountPage() {
     },
   );
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return mount(Page, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
+  return mount(Page, {
+    global: { plugins: [[VueQueryPlugin, { queryClient }], createPinia()] },
+  });
 }
 
 describe('プロジェクトのガント', () => {
@@ -116,12 +152,18 @@ describe('プロジェクトのガント', () => {
     const wrapper = mountPage();
     await flushPromises();
 
+    expect(wrapper.get('h1').text()).toBe('ガント');
+    expect(wrapper.text()).not.toContain(
+      'このプロジェクトのタスクを、予定開始から目安の期限までの棒と、厳守の期限の菱形で見る',
+    );
     expect(GET).toHaveBeenCalled();
     for (const [, { params }] of GET.mock.calls) {
       expect(params.query.project_id).toEqual(['p-eng']);
     }
     const bars = wrapper.getComponent({ name: 'GanttChart' }).props('tasks') as { id: string }[];
     expect(bars.map((bar) => bar.id)).toEqual(['t-eng']);
+    // 期間なしの数も、そのプロジェクトの分だけ
+    expect(wrapper.get('[data-testid="gantt-unscheduled"]').text()).toBe('期間なし 1 件');
   });
 
   it('プロジェクトの id が解けるまでは予定を引かず、解けたら project_id 付きで一度だけ引く', async () => {
@@ -136,10 +178,47 @@ describe('プロジェクトのガント', () => {
     project.projectId!.value = 'p-eng';
     await flushPromises();
 
-    expect(GET).toHaveBeenCalledTimes(1);
-    expect(GET.mock.calls[0]![1].params.query.project_id).toEqual(['p-eng']);
+    // 予定・期間なしの件数・関係の三つの口を、どれも project_id 付きで一度ずつ引く（期間なしの一覧は開くまで引かない）
+    expect(GET).toHaveBeenCalledTimes(3);
+    expect(
+      GET.mock.calls.map(([path]) => path as string).sort((a, b) => a.localeCompare(b)),
+    ).toEqual([
+      '/v1/tenants/{tenant_id}/schedule',
+      '/v1/tenants/{tenant_id}/schedule/relations',
+      '/v1/tenants/{tenant_id}/schedule/unscheduled/count',
+    ]);
+    for (const [, { params }] of GET.mock.calls) {
+      expect(params.query.project_id).toEqual(['p-eng']);
+    }
     const bars = wrapper.getComponent({ name: 'GanttChart' }).props('tasks') as { id: string }[];
     expect(bars.map((bar) => bar.id)).toEqual(['t-eng']);
+  });
+
+  it('左の一覧の群れの見出しと凡例の見本を、図と同じ palette の色の名で塗る', async () => {
+    const wrapper = mountPage();
+    await flushPromises();
+
+    // token を書き写すと、palette を直した時に図の外だけが古い色で残る（群れの見出しが土日の帯の色になった）
+    const style = (selector: string) => (wrapper.get(selector).element as HTMLElement).style;
+    const groups = wrapper.findAll('[data-testid^="gantt-group-"]');
+    expect(groups.length).toBeGreaterThan(0);
+    for (const group of groups) {
+      expect((group.element as HTMLElement).style.background).toBe(GANTT_PALETTE.GroupRow);
+    }
+    expect(style('[data-testid="gantt-legend-bar"]').background).toBe(
+      `linear-gradient(to right, ${GANTT_PALETTE.TierLow} 40%, ${GANTT_PALETTE.BarBg} 40%)`,
+    );
+    expect(style('[data-testid="gantt-legend-hard"]').background).toBe(GANTT_PALETTE.HardDeadline);
+    expect(style('[data-testid="gantt-legend-overdue"]').background).toBe(GANTT_PALETTE.WarnBg);
+    expect(style('[data-testid="gantt-legend-overdue"]').borderColor).toBe(
+      GANTT_PALETTE.WarnStroke,
+    );
+    expect(style('[data-testid="gantt-legend-today"]').background).toBe(GANTT_PALETTE.Today);
+    expect(style('[data-testid="gantt-legend-dep"]').background).toBe(GANTT_PALETTE.Dep);
+    expect(style('[data-testid="gantt-legend-dep-delayed"]').borderColor).toBe(
+      GANTT_PALETTE.DepDelayed,
+    );
+    expect(style('[data-testid="gantt-legend-dep-done"]').background).toBe(GANTT_PALETTE.DepDone);
   });
 
   it('プロジェクトが見つからない時は予定を引かず、見つからない旨を出す', async () => {

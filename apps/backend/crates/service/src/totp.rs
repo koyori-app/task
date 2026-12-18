@@ -5,13 +5,14 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
 };
-use argon2::password_hash::rand_core::{OsRng, RngCore};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use entity::totp_credentials;
 use image::Luma;
 use qrcode::QrCode;
 use redis::Script;
-use sea_orm::prelude::Uuid;
+use sea_orm::prelude::{Expr, Uuid};
+use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
 use totp_rs::{Algorithm, Secret, TOTP};
 
 use crate::auth::{AuthError, create_personal_token_hash};
@@ -53,7 +54,7 @@ pub fn encrypt_totp_secret(plain_secret: &str, key: &str) -> Result<String, Auth
     let cipher = Aes256Gcm::new_from_slice(&aes_key)
         .map_err(|e| AuthError::Internal(anyhow::anyhow!("aes key: {e}")))?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    crate::random::fill(&mut nonce_bytes);
     let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
         .encrypt(&nonce, plain_secret.as_bytes())
@@ -137,7 +138,7 @@ pub fn qr_code_png_data_uri(otpauth_uri: &str) -> Result<String, AuthError> {
 
 fn random_recovery_segment() -> String {
     let mut buf = [0u8; 4];
-    OsRng.fill_bytes(&mut buf);
+    crate::random::fill(&mut buf);
     buf.iter()
         .map(|b| RECOVERY_ALPHABET[(*b as usize) % RECOVERY_ALPHABET.len()] as char)
         .collect()
@@ -214,6 +215,46 @@ pub async fn reserve_2fa_attempt(
         return Err(AuthError::TooManyRequests);
     }
     Ok(TwoFactorAttempt { count })
+}
+
+/// 未検証の行だけを新しい秘密で置き換える（無ければ作る）。検証済みの行があれば何もせず false。
+/// 1 文にするのは、同時に通った verify-setup の検証済みの行を消さないため。
+pub async fn replace_unverified_totp_secret<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    secret_enc: &str,
+) -> Result<bool, DbErr> {
+    let result = common::db::execute_bound(
+        db,
+        "INSERT INTO totp_credentials (user_id, secret_enc, is_verified, created_at) \
+         VALUES (?, ?, false, ?) \
+         ON CONFLICT (user_id) DO UPDATE \
+         SET secret_enc = EXCLUDED.secret_enc, created_at = EXCLUDED.created_at \
+         WHERE totp_credentials.is_verified = false",
+        vec![
+            user_id.into(),
+            secret_enc.into(),
+            chrono::Utc::now().fixed_offset().into(),
+        ],
+    )
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// 読んだ秘密のままの未検証の行を検証済みにする。行が入れ替わったか検証済みなら false。
+pub async fn mark_totp_verified<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    secret_enc: &str,
+) -> Result<bool, DbErr> {
+    let result = totp_credentials::Entity::update_many()
+        .col_expr(totp_credentials::Column::IsVerified, Expr::value(true))
+        .filter(totp_credentials::Column::UserId.eq(user_id))
+        .filter(totp_credentials::Column::SecretEnc.eq(secret_enc))
+        .filter(totp_credentials::Column::IsVerified.eq(false))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected == 1)
 }
 
 pub async fn clear_2fa_attempts(

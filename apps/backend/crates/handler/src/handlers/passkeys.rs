@@ -7,28 +7,30 @@ use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use chrono::Utc;
+use sea_orm::ActiveValue::Set;
 use sea_orm::prelude::Uuid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, TransactionTrait,
-};
 use serde::Serialize;
 use webauthn_rs::prelude::{
     CredentialID, DiscoverableKey, Passkey, PublicKeyCredential, RegisterPublicKeyCredential,
+    WebauthnError,
 };
 
 use crate::AppState;
 use crate::extractors::CurrentUser;
 use crate::openapi::SessionAuthErrors;
-use entity::{passkeys as passkey_entity, users};
+use entity::passkeys as passkey_entity;
 use payload::passkeys::*;
 use service::auth::AuthError;
 use service::email::normalize_email;
+use service::login_session::establish_full_session;
 use service::passkey_challenges;
 use service::passkeys::{
-    MAX_PASSKEYS_PER_USER, count_user_passkeys, find_by_credential_id,
-    insert_passkey_under_user_lock, is_last_auth_method, load_user_passkeys, model_to_passkey,
-    passkey_to_model_fields, update_passkey_after_authentication,
+    MAX_PASSKEYS_PER_USER, client_data_is_same_origin, count_user_passkeys, credential_id_len_ok,
+    find_by_credential_id, insert_passkey_under_user_lock, load_passkey_login_user,
+    load_user_passkeys, model_to_passkey, passkey_to_model_fields, passkeys_for_email_auth,
+    update_passkey_after_authentication,
 };
+use service::reauth::{mark_reauthed, require_recent_auth};
 
 type AppSession = Session<SessionRedisPool>;
 
@@ -64,38 +66,20 @@ fn challenge_response(
     Ok(Json(value))
 }
 
-/// メール指定時: ユーザー不在・未確認・パスキー無しでも同一形状のダミーチャレンジを返す。
-async fn passkeys_for_email_auth(
-    db: &sea_orm::DatabaseConnection,
-    email: &str,
-) -> Result<Vec<Passkey>, AuthError> {
-    let user = users::Entity::find()
-        .filter(users::Column::Email.eq(email))
-        .one(db)
-        .await?;
-
-    let Some(user) = user.filter(|u| u.email_verified && !u.is_bot()) else {
-        return Ok(vec![]);
-    };
-
-    let passkeys = load_user_passkeys(db, user.id)
-        .await
-        .map_err(AuthError::Internal)?;
-    Ok(passkeys)
-}
-
 #[axum::debug_handler]
 #[utoipa::path(
     post,
     path = "/passkeys/registration/start",
     tag = "Auth",
     summary = "パスキー登録チャレンジ発行",
+    description = "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",
     responses(
         (status = 200, description = "PublicKeyCredentialCreationOptions (WebAuthn JSON)"),
         SessionAuthErrors,
     )
 )]
 pub async fn registration_start(
+    session: AppSession,
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<serde_json::Value>, AuthError> {
@@ -103,6 +87,8 @@ pub async fn registration_start(
         .email_verified
         .then_some(())
         .ok_or(AuthError::Forbidden)?;
+    // セッション cookie だけで鍵を足せると、cookie を盗んだ者が居座れる。直近の本人確認を求める
+    require_recent_auth(&session, state.settings.reauth_window_secs)?;
 
     let lock_acquired = passkey_challenges::acquire_registration_lock(&state.redis_client, user.id)
         .await
@@ -173,6 +159,7 @@ pub async fn registration_start(
     )
 )]
 pub async fn registration_finish(
+    session: AppSession,
     State(state): State<AppState>,
     user: CurrentUser,
     Valid(Json(payload)): Valid<Json<PasskeyRegistrationFinishRequest>>,
@@ -181,6 +168,11 @@ pub async fn registration_finish(
         .email_verified
         .then_some(())
         .ok_or(AuthError::Forbidden)?;
+    // start の後に有効期間が過ぎたら断る。次の start をすぐ始められるよう、ロックは放す
+    if let Err(e) = require_recent_auth(&session, state.settings.reauth_window_secs) {
+        let _ = passkey_challenges::release_registration_lock(&state.redis_client, user.id).await;
+        return Err(e);
+    }
 
     if !passkey_challenges::registration_lock_held(&state.redis_client, user.id)
         .await
@@ -193,6 +185,14 @@ pub async fn registration_finish(
         let _ = passkey_challenges::release_registration_lock(&state.redis_client, user.id).await;
     };
 
+    // 応答の形と clientData の検めは、challenge を取り出す前に行う。ここで断る間は challenge とロックを
+    // 残し、client が start を呼び直さずに、正しい応答を送り直せるようにする（認証の finish と同じ順）。
+    let credential: RegisterPublicKeyCredential =
+        serde_json::from_value(payload.credential).map_err(|_| AuthError::BadRequest)?;
+    if !client_data_is_same_origin(&credential.response.client_data_json) {
+        return Err(WebauthnError::CredentialCrossOrigin.into());
+    }
+
     let reg_state = match passkey_challenges::take_registration(&state.redis_client, user.id).await
     {
         Ok(Some(s)) => s,
@@ -203,14 +203,6 @@ pub async fn registration_finish(
         Err(e) => {
             release_lock().await;
             return Err(AuthError::Internal(e));
-        }
-    };
-
-    let credential: RegisterPublicKeyCredential = match serde_json::from_value(payload.credential) {
-        Ok(c) => c,
-        Err(_) => {
-            release_lock().await;
-            return Err(AuthError::BadRequest);
         }
     };
     let passkey = match state
@@ -231,6 +223,11 @@ pub async fn registration_finish(
             return Err(AuthError::Internal(e));
         }
     };
+    // 仕様（WebAuthn Level 3 §7.1 の 25）は、1023 byte を超える credential ID を断るよう求める
+    if !credential_id_len_ok(&credential_id) {
+        release_lock().await;
+        return Err(AuthError::BadRequest);
+    }
     let now = Utc::now();
 
     let insert_result = insert_passkey_under_user_lock(
@@ -311,7 +308,7 @@ pub async fn authentication_start(
     challenge_response(rcr, challenge_id)
 }
 
-async fn finish_passkey_authentication(
+pub(crate) async fn finish_passkey_authentication(
     state: &AppState,
     credential: &PublicKeyCredential,
     auth_state: webauthn_rs::prelude::PasskeyAuthentication,
@@ -345,6 +342,11 @@ pub async fn authentication_finish(
     let credential: PublicKeyCredential =
         serde_json::from_value(payload.credential).map_err(|_| AuthError::BadRequest)?;
 
+    // webauthn-rs 0.5.5 は認証で crossOrigin を見ない。frame の中から呼ばれた応答は断る
+    if !client_data_is_same_origin(&credential.response.client_data_json) {
+        return Err(WebauthnError::CredentialCrossOrigin.into());
+    }
+
     if let Some(auth_state) = passkey_challenges::take_discoverable_authentication(
         &state.redis_client,
         payload.challenge_id,
@@ -362,18 +364,7 @@ pub async fn authentication_finish(
             .filter(|row| row.user_id == user_id)
             .ok_or(AuthError::InvalidCredentials)?;
 
-        let user = users::Entity::find_by_id(stored.user_id)
-            .one(&state.db)
-            .await?
-            .ok_or(AuthError::InvalidCredentials)?;
-
-        if !user.email_verified {
-            return Err(AuthError::InvalidCredentials);
-        }
-
-        if user.is_bot() || user.is_suspended {
-            return Err(AuthError::Suspended);
-        }
+        let user = load_passkey_login_user(&state.db, stored.user_id).await?;
 
         let mut passkey = model_to_passkey(&stored).map_err(AuthError::Internal)?;
         let auth_result = state.webauthn.finish_discoverable_authentication(
@@ -384,9 +375,8 @@ pub async fn authentication_finish(
 
         update_passkey_after_authentication(&state.db, stored, &mut passkey, &auth_result).await?;
 
-        session.renew();
-        session.set("issued_at_ms", Utc::now().timestamp_millis());
-        session.set("user_id", user.id);
+        establish_full_session(&session, user.id);
+        mark_reauthed(&session);
         return Ok(StatusCode::NO_CONTENT);
     }
 
@@ -401,24 +391,12 @@ pub async fn authentication_finish(
         .await?
         .ok_or(AuthError::InvalidCredentials)?;
 
-    let user = users::Entity::find_by_id(stored.user_id)
-        .one(&state.db)
-        .await?
-        .ok_or(AuthError::InvalidCredentials)?;
-
-    if !user.email_verified {
-        return Err(AuthError::InvalidCredentials);
-    }
-
-    if user.is_bot() || user.is_suspended {
-        return Err(AuthError::Suspended);
-    }
+    let user = load_passkey_login_user(&state.db, stored.user_id).await?;
 
     finish_passkey_authentication(&state, &credential, auth_state, stored).await?;
 
-    session.renew();
-    session.set("issued_at_ms", Utc::now().timestamp_millis());
-    session.set("user_id", user.id);
+    establish_full_session(&session, user.id);
+    mark_reauthed(&session);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -437,10 +415,7 @@ pub async fn list_passkeys(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<PasskeyListResponse>, AuthError> {
-    let rows = passkey_entity::Entity::find()
-        .filter(passkey_entity::Column::UserId.eq(user.id))
-        .all(&state.db)
-        .await?;
+    let rows = service::passkeys::list_user_passkeys(&state.db, user.id).await?;
 
     Ok(Json(PasskeyListResponse {
         passkeys: rows.into_iter().map(to_list_item).collect(),
@@ -465,15 +440,7 @@ pub async fn rename_passkey(
     Path(id): Path<Uuid>,
     Valid(Json(payload)): Valid<Json<PasskeyRenameRequest>>,
 ) -> Result<StatusCode, AuthError> {
-    let row = passkey_entity::Entity::find_by_id(id)
-        .filter(passkey_entity::Column::UserId.eq(user.id))
-        .one(&state.db)
-        .await?
-        .ok_or(AuthError::PasskeyNotFound)?;
-
-    let mut active: passkey_entity::ActiveModel = row.into();
-    active.name = Set(payload.name);
-    active.update(&state.db).await?;
+    service::passkeys::rename_passkey(&state.db, user.id, id, payload.name).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -484,48 +451,21 @@ pub async fn rename_passkey(
     path = "/passkeys/{id}",
     tag = "Auth",
     summary = "パスキー削除",
+    description = "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",
     responses(
         (status = 204, description = "削除完了"),
         SessionAuthErrors,
     )
 )]
 pub async fn delete_passkey(
+    session: AppSession,
     State(state): State<AppState>,
     user: CurrentUser,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AuthError> {
-    state
-        .db
-        .transaction::<_, (), AuthError>(|txn| {
-            Box::pin(async move {
-                let row = passkey_entity::Entity::find_by_id(id)
-                    .filter(passkey_entity::Column::UserId.eq(user.id))
-                    .one(txn)
-                    .await?
-                    .ok_or(AuthError::PasskeyNotFound)?;
-
-                // count と削除を同一トランザクション内に収め、並行削除による
-                // 「全パスキー削除」競合を防止する。
-                let count = count_user_passkeys(txn, user.id).await?;
-                if is_last_auth_method(txn, user.id, count)
-                    .await
-                    .map_err(AuthError::Internal)?
-                {
-                    return Err(AuthError::LastAuthMethod);
-                }
-
-                passkey_entity::Entity::delete_by_id(row.id)
-                    .exec(txn)
-                    .await?;
-
-                Ok(())
-            })
-        })
-        .await
-        .map_err(|e| match e {
-            sea_orm::TransactionError::Connection(db_err) => AuthError::from(db_err),
-            sea_orm::TransactionError::Transaction(auth_err) => auth_err,
-        })?;
+    // 正規の鍵を消して締め出す手口を防ぐ。直近の本人確認を求める
+    require_recent_auth(&session, state.settings.reauth_window_secs)?;
+    service::passkeys::delete_passkey(&state.db, user.id, id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }

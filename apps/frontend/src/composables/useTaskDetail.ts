@@ -6,18 +6,47 @@ import { navigate } from 'vike/client/router';
 import type { EditableField, MutatingField } from '@/components/tasks/editable-field';
 import { useResolvedProjectId } from '@/composables/useResolvedProjectId';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
-import { fetchClient, apiClient, TASK_SEARCH_PATH } from '@/lib/api-vue-query';
+import {
+  fetchClient,
+  apiClient,
+  PROJECT_SETTINGS_STALE_TIME_MS,
+  TASK_SEARCH_PATH,
+} from '@/lib/api-vue-query';
+import { isTenantAdmin as isAdminOf } from '@/lib/tenant-permissions';
 import { clampProgressPct, localDateInputToIso, taskListHref } from '@/lib/task-display';
 import type { components } from '@/generated/api';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
+import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
+import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
+import { invalidateTaskLists, selfCovers, type MutationScope } from '@/lib/task-list-invalidation';
+import { trackMutation } from '@/lib/task-mutation-ids';
+import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
-export const GET_TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
-const LIST_STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
-const LIST_TASKS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks' as const;
+export { GET_TASK_PATH } from '@/lib/task-query';
+import { GET_TASK_PATH, fetchTask } from '@/lib/task-query';
+export const LIST_STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
 const LIST_LABELS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/labels' as const;
+const LIST_TASK_TYPES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/task-types' as const;
 // カレンダー（オーバーレイで詳細を開いたまま裏に残る）の帯も同じタスクを持つ
 const SCHEDULE_PATH = '/v1/tenants/{tenant_id}/schedule' as const;
+/** 更新のあと、一覧のほかに自分で取り直すもの（`invalidateAfterTaskMutation`） */
+const TASK_MUTATION_PATHS = [
+  TASK_SEARCH_PATH,
+  ACTIVITIES_PATH,
+  TASK_RELATIONS_PATH,
+  SCHEDULE_PATH,
+  UNSCHEDULED_PATH,
+  SCHEDULE_RELATIONS_PATH,
+];
+/** 削除のあと、一覧のほかに自分で取り直すもの（`invalidateAfterTaskDelete`） */
+const TASK_DELETE_PATHS = [
+  TASK_SEARCH_PATH,
+  TASK_RELATIONS_PATH,
+  SCHEDULE_PATH,
+  UNSCHEDULED_PATH,
+  SCHEDULE_RELATIONS_PATH,
+];
 /** 「保存しました」を出しておく時間（ミリ秒） */
 const SAVED_NOTICE_MS = 2000;
 
@@ -74,6 +103,16 @@ export interface UseTaskDetailParams {
    * KFM を描画しないための取り直し導線。
    */
   onAfterFieldSaved?: (field: MutatingField) => void;
+  /**
+   * SSR が表示用 ID から解いた UUID（フルページ詳細の `+data.ts`）。渡すと、テナント一覧・
+   * プロジェクト一覧からの解き直しを待たずにタスクの取得を始める。表示用 ID が今の
+   * `tenantDisplayId`・`projectKey` と同じときだけ使う。一覧が解けたら一覧の方を使う。
+   */
+  resolvedIds?: MaybeRefOrGetter<
+    | { tenantDisplayId: string; projectKey: string; tenantId: string; projectId: string }
+    | null
+    | undefined
+  >;
 }
 
 /**
@@ -89,22 +128,38 @@ export function useTaskDetail(params: UseTaskDetailParams) {
 
   const queryClient = useQueryClient();
 
+  const seededIds = computed(() => {
+    const ids = toValue(params.resolvedIds);
+    return ids &&
+      ids.tenantDisplayId === tenantDisplayId.value &&
+      ids.projectKey === projectKey.value
+      ? ids
+      : null;
+  });
   const {
-    tenantId,
+    tenantId: listedTenantId,
+    resolvedTenant,
     isTenantNotFound,
     isResolving: isTenantResolving,
     isError: isTenantResolveError,
   } = useResolvedTenantId(tenantDisplayId);
+  const tenantId = computed<TenantUuid | null>(
+    () => listedTenantId.value ?? (seededIds.value?.tenantId as TenantUuid | undefined) ?? null,
+  );
   const {
-    projectId,
+    projectId: listedProjectId,
     isProjectNotFound,
     isResolving: isProjectResolving,
     isError: isProjectResolveError,
   } = useResolvedProjectId(tenantId, projectKey);
+  const projectId = computed<ProjectUuid | null>(
+    () => listedProjectId.value ?? (seededIds.value?.projectId as ProjectUuid | undefined) ?? null,
+  );
 
   const statusError = ref<string | null>(null);
   const priorityError = ref<string | null>(null);
   const labelsError = ref<string | null>(null);
+  const taskTypeError = ref<string | null>(null);
   const parentError = ref<string | null>(null);
   const deleteError = ref<string | null>(null);
   const fieldErrors = ref<Partial<Record<EditableField, string>>>({});
@@ -136,6 +191,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     optimisticTask.value = {};
     pendingFieldRevisions.value = {};
     parentError.value = null;
+    taskTypeError.value = null;
   });
 
   const taskQueryKey = computed(
@@ -157,21 +213,11 @@ export function useTaskDetail(params: UseTaskDetailParams) {
 
   const taskQuery = useQuery({
     queryKey: taskQueryKey,
-    queryFn: async ({ signal }) => {
-      const { data, error, response } = await fetchClient.GET(GET_TASK_PATH, {
-        params: {
-          path: {
-            tenant_id: tenantId.value!,
-            project_id: projectId.value!,
-            id: taskId.value,
-          },
-        },
+    queryFn: ({ signal }) =>
+      fetchTask(
+        { path: { tenant_id: tenantId.value!, project_id: projectId.value!, id: taskId.value } },
         signal,
-      });
-      if (response.status === 404) return null;
-      if (error) throw error;
-      return data;
-    },
+      ),
     enabled: computed(() => !!tenantId.value && !!projectId.value && !!taskId.value),
   });
 
@@ -190,6 +236,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       return data;
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value),
+    staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
   });
 
   const labelsQuery = useQuery({
@@ -207,6 +254,25 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       return data;
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value),
+    staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
+  });
+
+  const taskTypesQuery = useQuery({
+    queryKey: computed(() => [
+      'get',
+      LIST_TASK_TYPES_PATH,
+      { params: { path: { tenant_id: tenantId.value!, project_id: projectId.value! } } },
+    ]),
+    queryFn: async ({ signal }) => {
+      const { data, error } = await fetchClient.GET(LIST_TASK_TYPES_PATH, {
+        params: { path: { tenant_id: tenantId.value!, project_id: projectId.value! } },
+        signal,
+      });
+      if (error) throw error;
+      return data;
+    },
+    enabled: computed(() => !!tenantId.value && !!projectId.value),
+    staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
   });
 
   watch(
@@ -239,6 +305,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   const statusUpdating = computed(() => pendingFieldRevisions.value.status_id !== undefined);
   const priorityUpdating = computed(() => pendingFieldRevisions.value.priority !== undefined);
   const labelsUpdating = computed(() => pendingFieldRevisions.value.labels !== undefined);
+  const taskTypeUpdating = computed(() => pendingFieldRevisions.value.task_type !== undefined);
   const parentUpdating = computed(() => pendingFieldRevisions.value.parent_task_id !== undefined);
 
   const updateTaskMutation = apiClient.useMutation('put', GET_TASK_PATH);
@@ -252,13 +319,17 @@ export function useTaskDetail(params: UseTaskDetailParams) {
    * `task_activities` を積むので、ここで取り直さないとアクティビティ欄だけが
    * 古いまま残る（画面上は更新できているので気づきにくい）。
    */
-  function invalidateAfterTaskMutation() {
+  function invalidateAfterTaskMutation(scope: MutationScope) {
     return Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
+      invalidateTaskLists(queryClient, scope, { kind: 'project' }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_PATH] }),
+      // 期間なしの口は別の key なので、予定の key では前方一致しない。日付を全て消すと入る
+      queryClient.invalidateQueries({ queryKey: ['get', UNSCHEDULED_PATH] }),
+      // ガントの依存の矢印。完了や日付で辺の状態が変わり、関係の相手もここで変わりうる
+      queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] }),
     ]);
   }
 
@@ -268,29 +339,22 @@ export function useTaskDetail(params: UseTaskDetailParams) {
    * `invalidateQueries` は表示中のクエリの再取得を待つため、ここで履歴を混ぜると
    * 「消したタスクの履歴を取り終わるまで一覧へ戻れない」ことになる（遷移が遅れる）。
    */
-  function invalidateAfterTaskDelete() {
+  function invalidateAfterTaskDelete(scope: MutationScope) {
     // 親側で開いているサブタスク一覧も更新する。ただし削除対象自身の relations query も
     // active なため、これを待つと消したタスクの再取得が終わるまで一覧へ戻れない。
     void queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] });
     // カレンダーの再取得（全件）も待つと戻りが遅れるので待たない
     void queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_PATH] });
+    void queryClient.invalidateQueries({ queryKey: ['get', UNSCHEDULED_PATH] });
+    // 消した課題の関係も消える
+    void queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] });
     return Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
+      invalidateTaskLists(queryClient, scope, { kind: 'project' }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
     ]);
   }
 
-  const deleteTaskMutation = apiClient.useMutation('delete', GET_TASK_PATH, {
-    onSuccess: async () => {
-      deleteError.value = null;
-      queryClient.removeQueries({ queryKey: taskQueryKey.value, exact: true });
-      await invalidateAfterTaskDelete();
-      onAfterDelete(listHref.value);
-    },
-    onError: () => {
-      deleteError.value = 'タスクの削除に失敗しました';
-    },
-  });
+  const deleteTaskMutation = apiClient.useMutation('delete', GET_TASK_PATH);
 
   function rollbackOptimistic(field: MutatingField, revision: number, error: unknown) {
     if (pendingFieldRevisions.value[field] !== revision) return;
@@ -303,7 +367,13 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     pendingFieldRevisions.value = nextPending;
 
     if (field === 'status_id') {
-      statusError.value = 'ステータスの更新に失敗しました';
+      // 409 には別の理由もありうるので、本文の message で担当者の未完了だけを判定する
+      const notDone =
+        error instanceof OpenApiVueQueryError &&
+        (error.error as { message?: unknown } | null)?.message === 'assignees-not-done';
+      statusError.value = notDone
+        ? '担当者全員が完了にするまで完了へ移せません'
+        : 'ステータスの更新に失敗しました';
       const currentStatusId = taskQuery.data.value?.status_id;
       if (currentStatusId) selectedStatusId.value = currentStatusId;
       return;
@@ -314,6 +384,10 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     }
     if (field === 'labels') {
       labelsError.value = 'ラベルの更新に失敗しました';
+      return;
+    }
+    if (field === 'task_type') {
+      taskTypeError.value = '種別の更新に失敗しました';
       return;
     }
     if (field === 'parent_task_id') {
@@ -337,14 +411,19 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     if (revision > (appliedFieldRevisions.get(appliedKey) ?? 0)) {
       appliedFieldRevisions.set(appliedKey, revision);
       // 状態を変えると backend が completed_at も書き換える（完了へ移れば入り、出れば空になる）。
-      // 期限の遅れはこれで数えるので、状態と一緒に応答から取る
+      // 期限の遅れはこれで数えるので、状態と一緒に応答から取る。
+      // 完了から戻すと backend が担当者ごとの完了も全員分消すので、assignees も応答から取る
+      // （古いままだと「全員完了」と表示され、完了へ戻す操作が 409 になる）
       queryClient.setQueryData<TaskDetail | null>(queryKey, (current) =>
         current
           ? {
               ...current,
               [field]: data[field],
               updated_at: laterIso(current.updated_at, data.updated_at),
-              ...(field === 'status_id' && { completed_at: data.completed_at }),
+              ...(field === 'status_id' && {
+                completed_at: data.completed_at,
+                assignees: data.assignees,
+              }),
             }
           : data,
       );
@@ -366,6 +445,8 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       priorityError.value = null;
     } else if (field === 'labels') {
       labelsError.value = null;
+    } else if (field === 'task_type') {
+      taskTypeError.value = null;
     } else if (field === 'parent_task_id') {
       parentError.value = null;
     } else {
@@ -389,6 +470,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     if (field === 'status_id') statusError.value = null;
     else if (field === 'priority') priorityError.value = null;
     else if (field === 'labels') labelsError.value = null;
+    else if (field === 'task_type') taskTypeError.value = null;
     else if (field === 'parent_task_id') parentError.value = null;
     else fieldErrors.value = { ...fieldErrors.value, [field]: undefined };
     if (savedField.value === field) savedField.value = null;
@@ -397,20 +479,29 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // 破棄されるため、unmount 後も完走する mutateAsync の Promise 側で
     // キャッシュ更新と invalidate を行う。query key も開始時点で固定する。
     const queryKey = taskQueryKey.value;
+    const scope = { tenantId: tenantId.value, projectId: projectId.value };
+    // ステータスの変更は要求に変更の ID を付け、同じ変更の SSE の合図で一覧を取り直さない
+    const tracked =
+      field === 'status_id'
+        ? trackMutation(scope.projectId, selfCovers(TASK_MUTATION_PATHS))
+        : null;
     updateTaskMutation
       .mutateAsync({
         params: {
           path: {
-            tenant_id: tenantId.value,
-            project_id: projectId.value,
+            tenant_id: scope.tenantId,
+            project_id: scope.projectId,
             id: taskId.value,
           },
         },
         body,
+        ...(tracked && { headers: tracked.next() }),
       })
       .then((data: TaskDetail) => {
         applyMutationSuccess(field, revision, data, queryKey);
-        void invalidateAfterTaskMutation();
+        // 古い revision の成功でも一覧は取り直す（revision は表示の更新だけを決める）
+        void invalidateAfterTaskMutation(scope);
+        tracked?.done();
         // 親の変更は元の親と新しい親にも及ぶので、タスク本体も prefix 一致で取り直す
         if (field === 'parent_task_id') {
           void queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] });
@@ -418,12 +509,22 @@ export function useTaskDetail(params: UseTaskDetailParams) {
         params.onAfterFieldSaved?.(field);
       })
       .catch((error: unknown) => {
+        if (tracked) {
+          tracked.fail();
+          // 通信が切れた（確定したか分からない）ときは、成功と同じ範囲を取り直す
+          if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskMutation(scope);
+        }
         rollbackOptimistic(field, revision, error);
         // ラベルは task.labels 全量を送るため、削除済みラベルが混ざると 400 になる。
         // タスクとラベル一覧を再取得して古いキャッシュを解消し、再操作できる状態に戻す
         if (field === 'labels') {
           void queryClient.invalidateQueries({ queryKey });
           void queryClient.invalidateQueries({ queryKey: ['get', LIST_LABELS_PATH] });
+        }
+        // 消された種別を選ぶと 404 になる。タスクと候補を取り直して、選べる種別を直す
+        if (field === 'task_type') {
+          void queryClient.invalidateQueries({ queryKey });
+          void queryClient.invalidateQueries({ queryKey: ['get', LIST_TASK_TYPES_PATH] });
         }
       });
   }
@@ -442,16 +543,35 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     mutateTask({ priority: nextPriority }, { priority: nextPriority }, 'priority');
   }
 
+  /** `null` で種別を外す。API は値と clear フラグを別に持つ */
+  function onTaskTypeChange(taskTypeId: string | null) {
+    const current = taskQuery.data.value;
+    if (!current || taskTypeId === (current.task_type?.id ?? null)) return;
+    // 候補に無い ID（候補の取得前や、別の画面で消された種別）は楽観表示を作れないので、応答を待つ
+    const next = taskTypeId
+      ? (taskTypesQuery.data.value ?? []).find((taskType) => taskType.id === taskTypeId)
+      : null;
+    mutateTask(
+      taskTypeId ? { task_type_id: taskTypeId } : { clear_task_type_id: true },
+      next === undefined ? {} : { task_type: next },
+      'task_type',
+    );
+  }
+
   function onSaveTitle(value: string) {
     const current = taskQuery.data.value;
     if (!current || value === current.title) return;
     mutateTask({ title: value }, { title: value }, 'title');
   }
 
-  function onSaveDescription(value: string | null) {
+  /**
+   * 説明の保存。前後の空白は削る。ただし `preserveWhitespace` では削らない
+   * （チェックボックスの切り替えは 1 字だけを替える操作で、先頭の字下げを削るとリストの入れ子が変わる）
+   */
+  function onSaveDescription(value: string | null, options?: { preserveWhitespace?: boolean }) {
     const current = taskQuery.data.value;
     if (!current) return;
-    const normalized = value?.trim() ?? '';
+    const normalized = options?.preserveWhitespace ? (value ?? '') : (value?.trim() ?? '');
     const currentDescription = current.description ?? '';
     if (normalized === currentDescription) return;
 
@@ -551,21 +671,46 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   function confirmDelete() {
     if (!tenantId.value || !projectId.value || !taskId.value) return;
     deleteError.value = null;
-    deleteTaskMutation.mutate({
-      params: {
-        path: {
-          tenant_id: tenantId.value,
-          project_id: projectId.value,
-          id: taskId.value,
+    // 要求の時点のタスクのキー。応答までに別のタスクを開いても、そちらを消さない
+    const scope = { tenantId: tenantId.value, projectId: projectId.value };
+    const queryKey = taskQueryKey.value;
+    const deletedPath = queryKey[2].params.path;
+    // 消したタスク自身の詳細は合図で読み直さない（他のタスクの詳細は合図で取り直す）
+    const tracked = trackMutation(
+      scope.projectId,
+      selfCovers(TASK_DELETE_PATHS, (key) => {
+        const path = (key[2] as (typeof queryKey)[2] | undefined)?.params?.path;
+        return (
+          key[1] === GET_TASK_PATH &&
+          path?.tenant_id === deletedPath.tenant_id &&
+          path.project_id === deletedPath.project_id &&
+          path.id === deletedPath.id
+        );
+      }),
+    );
+    deleteTaskMutation
+      .mutateAsync({ params: { path: { ...deletedPath } }, headers: tracked.next() })
+      .then(
+        async () => {
+          deleteError.value = null;
+          queryClient.removeQueries({ queryKey, exact: true });
+          const refresh = invalidateAfterTaskDelete(scope);
+          tracked.done();
+          await refresh;
+          onAfterDelete(listHref.value);
         },
-      },
-    });
+        (error: unknown) => {
+          tracked.fail();
+          if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskDelete(scope);
+          deleteError.value = 'タスクの削除に失敗しました';
+        },
+      );
   }
 
   const isLoading = computed(
     () =>
-      isTenantResolving.value ||
-      isProjectResolving.value ||
+      // SSR が解いた UUID があれば、一覧の解決を待たない
+      (!seededIds.value && (isTenantResolving.value || isProjectResolving.value)) ||
       taskQuery.isLoading.value ||
       statusesQuery.isLoading.value,
   );
@@ -589,12 +734,19 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // 解決済み ID（消費側で必要になれば使う）
     tenantId,
     projectId,
+    /** 見ている人がオーナーまたはテナント Admin か。他人のコメントの削除・添付の解除を出すかに使う */
+    isTenantAdmin: computed(() => isAdminOf(resolvedTenant.value)),
     // Hub バインド用
     displayTask,
     statuses: computed(() => statusesQuery.data.value ?? []),
     projectLabels: computed(() => labelsQuery.data.value ?? []),
     projectLabelsLoading: computed(() => labelsQuery.isLoading.value),
     projectLabelsError: computed(() => labelsQuery.isError.value),
+    /** 未取得（読み込み中・失敗）は undefined。Hub は表示のみにする */
+    projectTaskTypes: computed(() => taskTypesQuery.data.value),
+    taskTypeUpdating,
+    taskTypeError,
+    onTaskTypeChange,
     selectedStatusId,
     statusUpdating,
     statusError,

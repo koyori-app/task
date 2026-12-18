@@ -13,7 +13,8 @@ pub struct TenantResponse {
     pub display_id: String,
     pub name: String,
     pub description: String,
-    pub icon_url: String,
+    #[schema(nullable)]
+    pub icon_url: Option<String>,
     #[schema(nullable)]
     pub icon_emoji: Option<String>,
     #[schema(value_type = String, format = "uuid")]
@@ -23,8 +24,9 @@ pub struct TenantResponse {
     pub require_2fa: bool,
 }
 
-impl From<tenants::Model> for TenantResponse {
-    fn from(model: tenants::Model) -> Self {
+impl TenantResponse {
+    /// `owner_id` は `tenant_members` の `Owner` の行の利用者
+    pub fn from_parts(model: tenants::Model, owner_id: Uuid) -> Self {
         Self {
             id: model.id,
             display_id: model.display_id,
@@ -32,7 +34,7 @@ impl From<tenants::Model> for TenantResponse {
             description: model.description,
             icon_url: model.icon_url,
             icon_emoji: model.icon_emoji,
-            owner_id: model.owner_id,
+            owner_id,
             drive_quota_bytes: model.drive_quota_bytes,
             require_2fa: model.require_2fa,
         }
@@ -63,18 +65,39 @@ pub struct UpdateTenantRequest {
     /// 画像を持たないテナントのアイコン。projects.icon_emoji と同じ上限。
     #[validate(length(max = 8))]
     pub icon_emoji: Option<String>,
+    /// 絵文字を外して未設定に戻す。`icon_emoji` より優先する
+    #[serde(default)]
+    pub clear_icon_emoji: bool,
 }
 
-/// テナント一覧における、この利用者から見た関わり方の印。
+/// テナントアイコンの multipart リクエスト。
+#[derive(ToSchema)]
+pub struct TenantIconUpload {
+    #[schema(value_type = String, format = Binary)]
+    pub file: Vec<u8>,
+}
+
+/// テナントとの関わり方（オーナー・メンバー・ゲスト）。テナント一覧では閲覧者の、プロフィールでは対象の利用者の関わり方を表す。
 /// `TenantRole` と同じ流儀（PascalCase の文字列）で返す。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub enum TenantMembershipKind {
-    /// `tenants.owner_id` の本人
+    /// `tenant_members` の `Owner` の行の本人
     Owner,
-    /// `tenant_members` に行がある（ロールの内訳は `TenantRole` が別途表す）
+    /// `tenant_members` に `Owner` 以外の行がある（ロールの内訳は `TenantRole` が別途表す）
     Member,
     /// project-only の客分（`project_members` の明示指定だけで関わる）
     Guest,
+}
+
+/// `GET /v1/tenants` の要素のうち、テナントを指すのに要る項目だけ（CLI が読む）。
+///
+/// 応答の全体（`TenantListItemResponse`）で読むと、CLI が使わない項目の増減で止まる。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TenantRef {
+    pub id: Uuid,
+    pub display_id: String,
+    #[serde(default)]
+    pub name: String,
 }
 
 /// `GET /v1/tenants` 専用のレスポンス。テナントの欄に `membership` の印を加えたもの。
@@ -90,7 +113,8 @@ pub struct TenantListItemResponse {
     pub display_id: String,
     pub name: String,
     pub description: String,
-    pub icon_url: String,
+    #[schema(nullable)]
+    pub icon_url: Option<String>,
     #[schema(nullable)]
     pub icon_emoji: Option<String>,
     /// テナント設定の欄。客分（membership=Guest）には返さない（null）
@@ -105,7 +129,7 @@ pub struct TenantListItemResponse {
     /// この利用者から見た関わり方（Owner / Member / Guest）
     pub membership: TenantMembershipKind,
     /// membership=Member の時だけ、その member の role（Admin / Member / Viewer）。
-    /// Owner と Guest では null。Admin 境界の口（鍵の発行など）を GUI が
+    /// Owner と Guest では null。Admin 境界の口（メンバー管理・BOT の管理など）を GUI が
     /// 選択肢を作る段で見分けるための欄。
     #[schema(nullable)]
     pub member_role: Option<TenantRole>,
@@ -114,6 +138,7 @@ pub struct TenantListItemResponse {
 impl TenantListItemResponse {
     pub fn from_parts(
         model: tenants::Model,
+        owner_id: Option<Uuid>,
         membership: TenantMembershipKind,
         member_role: Option<TenantRole>,
     ) -> Self {
@@ -131,7 +156,7 @@ impl TenantListItemResponse {
             description: model.description,
             icon_url: model.icon_url,
             icon_emoji: model.icon_emoji,
-            owner_id: (!is_guest).then_some(model.owner_id),
+            owner_id: owner_id.filter(|_| !is_guest),
             drive_quota_bytes: if is_guest {
                 None
             } else {
@@ -141,5 +166,45 @@ impl TenantListItemResponse {
             membership,
             member_role,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CLI は `GET /v1/tenants` を `TenantRef` で読む。サーバーが返す全体の応答を読み戻せる。
+    #[test]
+    fn a_tenant_ref_reads_the_list_item_the_server_returns() {
+        let item = TenantListItemResponse {
+            id: Uuid::from_u128(1),
+            display_id: "acme".into(),
+            name: "Acme".into(),
+            description: String::new(),
+            icon_url: None,
+            icon_emoji: None,
+            owner_id: None,
+            drive_quota_bytes: None,
+            require_2fa: None,
+            membership: TenantMembershipKind::Member,
+            member_role: None,
+        };
+
+        let tenant: TenantRef =
+            serde_json::from_value(serde_json::to_value(&item).unwrap()).unwrap();
+
+        assert_eq!(tenant.id, item.id);
+        assert_eq!(tenant.display_id, "acme");
+        assert_eq!(tenant.name, "Acme");
+    }
+
+    #[test]
+    fn a_tenant_ref_without_a_name_is_still_readable() {
+        let tenant: TenantRef = serde_json::from_value(serde_json::json!({
+            "id": Uuid::from_u128(1),
+            "display_id": "acme",
+        }))
+        .unwrap();
+        assert_eq!(tenant.name, "");
     }
 }

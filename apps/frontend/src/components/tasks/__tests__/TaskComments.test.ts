@@ -3,12 +3,16 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/test-utils';
-import { nextTick } from 'vue';
+import { nextTick, watch } from 'vue';
+import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { createPinia, setActivePinia } from 'pinia';
 import TaskComments from '../TaskComments.vue';
 import { useAuthStore } from '@/stores/auth';
 import { resetCommentDrafts } from '@/composables/useCommentDrafts';
+import { stubRenderServer } from '@/composables/__tests__/render-server-stub';
+import { resetRenderedComments } from '@/composables/useRenderedComment';
 import { openMentionPickerSpy } from './comment-editor-stub';
+import { failEndpoints } from '@/test-setup/failing-endpoints';
 import type { CommentThread } from '@/composables/useTaskComments';
 import type { ActivityItem } from '@/lib/task-activity';
 
@@ -19,13 +23,23 @@ vi.mock('@/components/tasks/CommentEditor.vue', async () => ({
 }));
 
 enableAutoUnmount(afterEach);
+// happy-dom に ResizeObserver が無い（HoverCard が位置の追従に使う）
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+};
 let pinia: ReturnType<typeof createPinia>;
 beforeEach(() => {
   resetCommentDrafts();
   pinia = createPinia();
   setActivePinia(pinia);
   signInAs('user-1');
+  // 描画の口（POST /internal/render-description）は通信の失敗で答え、素の本文に倒す。
+  // 描画の結果を見る試験は stubRenderServer で差し替える
+  failEndpoints('/internal/render-description');
 });
+afterEach(() => vi.unstubAllGlobals());
 
 function signInAs(id: string) {
   useAuthStore().setUser({
@@ -73,7 +87,8 @@ function activity(id: string, created_at: string, overrides: Partial<ActivityIte
 
 function mountComments(props: Partial<InstanceType<typeof TaskComments>['$props']> = {}) {
   return mount(TaskComments, {
-    global: { plugins: [pinia] },
+    // 札のある本文は MentionHoverCard を置く（プロフィールの取得に QueryClient を使う）
+    global: { plugins: [pinia, [VueQueryPlugin, { queryClient: new QueryClient() }]] },
     props: {
       threads: [],
       onSubmit: vi.fn(async () => true),
@@ -232,6 +247,136 @@ describe('TaskComments', () => {
     expect((textarea.element as HTMLTextAreaElement).value).toBe('');
   });
 
+  describe('貼り付けたファイルのアップロード中', () => {
+    const editors = (w: VueWrapper) => w.findAllComponents({ name: 'CommentEditorStub' });
+
+    it('入力欄が上げている間は送信を止め、終われば送れる', async () => {
+      const onSubmit = vi.fn(async () => true);
+      const wrapper = mountComments({ onSubmit });
+      await wrapper.get('textarea[aria-label="コメントを入力"]').setValue('画像つきのコメント');
+      const send = wrapper.get('button[type="submit"]');
+      expect(send.attributes('disabled')).toBeUndefined();
+
+      editors(wrapper)[0]!.vm.$emit('update:uploading', true);
+      await nextTick();
+      expect(send.attributes('disabled')).toBeDefined();
+      // ボタンを押さずに form を submit しても送らない（途中の本文を送らない）
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      editors(wrapper)[0]!.vm.$emit('update:uploading', false);
+      await nextTick();
+      expect(send.attributes('disabled')).toBeUndefined();
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      expect(onSubmit).toHaveBeenCalledWith('画像つきのコメント');
+    });
+
+    it('編集の入力欄が上げている間は保存を止め、終われば保存できる', async () => {
+      const onUpdate = vi.fn(async () => true);
+      const wrapper = mountComments({
+        threads: [thread('c-1', '元の本文')],
+        currentUserId: user.id,
+        onUpdate,
+      });
+      await menuItems(wrapper, 'コメントを編集')[0]!.trigger('click');
+      await wrapper.get('textarea[aria-label="コメントを編集"]').setValue('直した本文');
+      const save = wrapper.findAll('button').find((button) => button.text() === '保存')!;
+      const editor = editors(wrapper).find((e) => e.props('ariaLabel') === 'コメントを編集')!;
+
+      editor.vm.$emit('update:uploading', true);
+      await nextTick();
+      expect(save.attributes('disabled')).toBeDefined();
+      await save.trigger('click');
+      await flushPromises();
+      expect(onUpdate).not.toHaveBeenCalled();
+
+      editor.vm.$emit('update:uploading', false);
+      await nextTick();
+      expect(save.attributes('disabled')).toBeUndefined();
+      await save.trigger('click');
+      await flushPromises();
+      expect(onUpdate).toHaveBeenCalledWith('c-1', '直した本文');
+    });
+
+    it('入力欄の submit（Ctrl+Enter）で送り、空の間とアップロード中は送らない', async () => {
+      const onSubmit = vi.fn(async () => true);
+      const wrapper = mountComments({ onSubmit });
+      const composer = () => editors(wrapper)[0]!;
+
+      composer().vm.$emit('submit');
+      await flushPromises();
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      await wrapper.get('textarea[aria-label="コメントを入力"]').setValue('キーで送る');
+      composer().vm.$emit('update:uploading', true);
+      await nextTick();
+      composer().vm.$emit('submit');
+      await flushPromises();
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      composer().vm.$emit('update:uploading', false);
+      await nextTick();
+      composer().vm.$emit('submit');
+      await flushPromises();
+      expect(onSubmit).toHaveBeenCalledWith('キーで送る');
+    });
+
+    it('編集の入力欄の submit（Ctrl+Enter）で保存し、アップロード中と保存中は保存しない', async () => {
+      const onUpdate = vi.fn(async () => true);
+      const wrapper = mountComments({
+        threads: [thread('c-1', '元の本文')],
+        currentUserId: user.id,
+        onUpdate,
+      });
+      await menuItems(wrapper, 'コメントを編集')[0]!.trigger('click');
+      await wrapper.get('textarea[aria-label="コメントを編集"]').setValue('直した本文');
+      const editor = () => editors(wrapper).find((e) => e.props('ariaLabel') === 'コメントを編集')!;
+
+      editor().vm.$emit('update:uploading', true);
+      await nextTick();
+      editor().vm.$emit('submit');
+      await flushPromises();
+      expect(onUpdate).not.toHaveBeenCalled();
+      editor().vm.$emit('update:uploading', false);
+
+      await wrapper.setProps({ updatingCommentId: 'c-1' });
+      editor().vm.$emit('submit');
+      await flushPromises();
+      expect(onUpdate).not.toHaveBeenCalled();
+
+      await wrapper.setProps({ updatingCommentId: null });
+      editor().vm.$emit('submit');
+      await flushPromises();
+      expect(onUpdate).toHaveBeenCalledWith('c-1', '直した本文');
+    });
+
+    it('テナントとプロジェクトが分かる時だけ、入力欄と編集の入力欄へ uploadFile を渡す', async () => {
+      const without = mountComments({ threads: [thread('c-1', '本文')], currentUserId: user.id });
+      await menuItems(without, 'コメントを編集')[0]!.trigger('click');
+      expect(editors(without).map((e) => e.props('uploadFile'))).toEqual([undefined, undefined]);
+      without.unmount();
+
+      const wrapper = mountComments({
+        threads: [thread('c-1', '本文')],
+        currentUserId: user.id,
+        tenantId: 't-1',
+        projectId: 'p-1',
+        taskId: 'ENG-1',
+      });
+      await menuItems(wrapper, 'コメントを編集')[0]!.trigger('click');
+      expect(editors(wrapper).map((e) => typeof e.props('uploadFile'))).toEqual([
+        'function',
+        'function',
+      ]);
+      // 宛先（タスクとスレッド）ごとに貼り付けを分ける。コメントの編集はコメントごと
+      const scopes = editors(wrapper).map((e) => e.props('uploadScope'));
+      expect(scopes).toContain('t-1/p-1/ENG-1/');
+      expect(scopes).toContain('c-1');
+    });
+  });
+
   it('投稿が失敗（拒否）したら下書きを残し、submitError を表示する', async () => {
     const onSubmit = vi.fn(async () => false);
     const wrapper = mountComments({ onSubmit });
@@ -310,8 +455,85 @@ describe('TaskComments', () => {
     ).toBe('');
   });
 
-  // 同じスレッドへ戻って書き直した下書きも、送信済みの本文ではないので残す
-  it('送信中に離れて同じスレッドへ戻り書き直したら、その下書きは消さない', async () => {
+  describe('送信中の入力欄（POST の結果だけで解く）', () => {
+    const composer = (w: VueWrapper) =>
+      w.get<HTMLTextAreaElement>('textarea[aria-label="コメントを入力"]').element;
+
+    function deferredSubmit() {
+      const pending: ((posted: boolean) => void)[] = [];
+      const onSubmit = vi.fn(() => new Promise<boolean>((resolve) => pending.push(resolve)));
+      return { onSubmit, resolve: (posted: boolean) => pending.shift()!(posted) };
+    }
+
+    it('送信中は入力欄と送信を止め、成功で空になって打てる。下書きを残したまま打てる瞬間を作らない', async () => {
+      const { onSubmit, resolve } = deferredSubmit();
+      const wrapper = mountComments({ taskId: 'a', onSubmit });
+      await wrapper.get('textarea[aria-label="コメントを入力"]').setValue('送る本文');
+      await wrapper.get('form').trigger('submit');
+
+      expect(composer(wrapper).disabled).toBe(true);
+      expect(wrapper.get('button[type="submit"]').attributes('disabled')).toBeDefined();
+      // 送信中の再送（Ctrl+Enter）は呼ばない
+      wrapper.findComponent({ name: 'CommentEditorStub' }).vm.$emit('submit');
+      await flushPromises();
+      expect(onSubmit).toHaveBeenCalledTimes(1);
+
+      // 入力欄の状態の移り変わりを同期で記録する
+      const editor = wrapper.findComponent({ name: 'CommentEditorStub' });
+      const seen: [boolean, string][] = [];
+      const stop = watch(
+        () => [editor.props('disabled') as boolean, editor.props('modelValue') as string] as const,
+        ([disabled, value]) => seen.push([disabled, value]),
+        { flush: 'sync' },
+      );
+      resolve(true);
+      await flushPromises();
+      stop();
+
+      expect(composer(wrapper).disabled).toBe(false);
+      expect(composer(wrapper).value).toBe('');
+      expect(seen.some(([disabled, value]) => !disabled && value === '送る本文')).toBe(false);
+    });
+
+    it('失敗したら下書きを残して打てるようにする', async () => {
+      const { onSubmit, resolve } = deferredSubmit();
+      const wrapper = mountComments({ taskId: 'a', onSubmit });
+      await wrapper.get('textarea[aria-label="コメントを入力"]').setValue('失敗する本文');
+      await wrapper.get('form').trigger('submit');
+      expect(composer(wrapper).disabled).toBe(true);
+
+      resolve(false);
+      await flushPromises();
+      expect(composer(wrapper).disabled).toBe(false);
+      expect(composer(wrapper).value).toBe('失敗する本文');
+    });
+
+    it('送信中に作り直した入力欄も送信中で、送り直せない。成功で空になる', async () => {
+      const first = deferredSubmit();
+      const before = mountComments({ taskId: 'a', onSubmit: first.onSubmit });
+      await before.get('textarea[aria-label="コメントを入力"]').setValue('一度だけ送る');
+      await before.get('form').trigger('submit');
+      before.unmount();
+
+      const again = vi.fn(async () => true);
+      const after = mountComments({ taskId: 'a', onSubmit: again });
+      expect(composer(after).value).toBe('一度だけ送る');
+      expect(composer(after).disabled).toBe(true);
+      await after.get('form').trigger('submit');
+      after.findComponent({ name: 'CommentEditorStub' }).vm.$emit('submit');
+      await flushPromises();
+      expect(again).not.toHaveBeenCalled();
+
+      first.resolve(true);
+      await flushPromises();
+      expect(composer(after).disabled).toBe(false);
+      expect(composer(after).value).toBe('');
+    });
+  });
+
+  // 送信中の宛先の入力欄は止まるので、利用者は送信済みの下書きを書き換えられない。
+  // 書き換わっていた場合に消さないことは useCommentDrafts の単体テストが見る
+  it('送信中に離れて同じスレッドへ戻ると、その入力欄も送信中で止まり、成功で空になる', async () => {
     let resolveSubmit: ((posted: boolean) => void) | undefined;
     const onSubmit = vi.fn(
       () =>
@@ -330,18 +552,27 @@ describe('TaskComments', () => {
     await openThread();
     await wrapper.get('textarea[aria-label="返信を入力"]').setValue('返信します');
     await wrapper.get('form').trigger('submit');
+    // 本物の useTaskComments と同じく、POST の間はこのペインの submitPending が true
+    await wrapper.setProps({ submitPending: true });
 
-    // 一覧へ戻り、同じスレッドを開き直して別の下書きを書く
+    // 同じペインでは一覧の入力欄も止まる（1 つの composable で POST を重ねない）。
+    // 同じスレッドを開き直すと、そこも送信中
     await wrapper.get('button[aria-label="コメント一覧へ戻る"]').trigger('click');
+    expect(
+      wrapper.get<HTMLTextAreaElement>('textarea[aria-label="コメントを入力"]').element.disabled,
+    ).toBe(true);
     await openThread();
-    await wrapper.get('textarea[aria-label="返信を入力"]').setValue('書き直した返信');
+    const reply = () =>
+      wrapper.get<HTMLTextAreaElement>('textarea[aria-label="返信を入力"]').element;
+    expect(reply().disabled).toBe(true);
+    expect(reply().value).toBe('返信します');
 
+    await wrapper.setProps({ submitPending: false });
     resolveSubmit!(true);
     await flushPromises();
 
-    expect(
-      wrapper.get<HTMLTextAreaElement>('textarea[aria-label="返信を入力"]').element.value,
-    ).toBe('書き直した返信');
+    expect(reply().disabled).toBe(false);
+    expect(reply().value).toBe('');
   });
 
   it('編集は onUpdate をコメント ID と新本文で呼ぶ', async () => {
@@ -367,7 +598,11 @@ describe('TaskComments', () => {
 
   it('削除は確認を挟んでから onDelete を呼ぶ', async () => {
     const onDelete = vi.fn(async () => true);
-    const wrapper = mountComments({ threads: [thread('c-1', '消すコメント')], onDelete });
+    const wrapper = mountComments({
+      threads: [thread('c-1', '消すコメント')],
+      currentUserId: user.id,
+      onDelete,
+    });
 
     await menuItems(wrapper, 'コメントを削除')[0]!.trigger('click');
     expect(onDelete).not.toHaveBeenCalled();
@@ -384,7 +619,11 @@ describe('TaskComments', () => {
 
   it('削除が backend に拒否されたら確認 UI を残し、拒否理由を対象コメントの中に出す', async () => {
     const onDelete = vi.fn(async () => false);
-    const wrapper = mountComments({ threads: [thread('c-1', '消せないコメント')], onDelete });
+    const wrapper = mountComments({
+      threads: [thread('c-1', '消せないコメント')],
+      currentUserId: user.id,
+      onDelete,
+    });
 
     await menuItems(wrapper, 'コメントを削除')[0]!.trigger('click');
     const confirmButton = wrapper.findAll('button').find((button) => button.text() === '削除する');
@@ -406,7 +645,11 @@ describe('TaskComments', () => {
 
   it('スレッドを開いたまま削除に成功したら一覧へ戻す', async () => {
     const onDelete = vi.fn(async () => true);
-    const wrapper = mountComments({ threads: [thread('c-1', '消すスレッド')], onDelete });
+    const wrapper = mountComments({
+      threads: [thread('c-1', '消すスレッド')],
+      currentUserId: user.id,
+      onDelete,
+    });
 
     const replyOpenButton = wrapper.findAll('button').find((button) => button.text() === '返信');
     await replyOpenButton!.trigger('click');
@@ -469,7 +712,19 @@ describe('TaskComments', () => {
 
     const editButtons = menuItems(wrapper, 'コメントを編集');
     expect(editButtons).toHaveLength(1);
-    // 削除ボタンはテナントオーナーも許されるため全コメントに出る
+    // 削除は投稿者本人とテナントのオーナー・Admin だけ。どちらでもなければ他人のコメントには出さない
+    expect(menuItems(wrapper, 'コメントを削除')).toHaveLength(1);
+  });
+
+  it('テナントのオーナーと Admin には、他人のコメントの削除も出す（編集は出さない）', () => {
+    const other = { id: 'user-2', name: '佐藤花子' };
+    const wrapper = mountComments({
+      threads: [thread('c-1', '自分のコメント'), thread('c-2', '他人のコメント', { user: other })],
+      currentUserId: user.id,
+      isTenantAdmin: true,
+    });
+
+    expect(menuItems(wrapper, 'コメントを編集')).toHaveLength(1);
     expect(menuItems(wrapper, 'コメントを削除')).toHaveLength(2);
   });
 
@@ -886,6 +1141,12 @@ describe('TaskComments', () => {
 
 describe('TaskComments のメンション', () => {
   const ALICE = '11111111-1111-4111-8111-111111111111';
+  // 本文の描画はサーバの口で行う。同じ描画で答える代役に替える
+  beforeEach(() => {
+    resetRenderedComments();
+    stubRenderServer();
+  });
+  afterEach(() => vi.unstubAllGlobals());
 
   it('本文の <@id> を、対応表の名の札に描く（一覧でも返信でも id は出さない）', async () => {
     const wrapper = mountComments({
@@ -907,10 +1168,10 @@ describe('TaskComments のメンション', () => {
       mentions: { [ALICE]: { status: 'member', name: 'alice' } },
     });
     await vi.waitFor(
-      () => expect(wrapper.find('[data-task-comment] .kfm-mention').exists()).toBe(true),
+      () => expect(wrapper.find('[data-task-comment] .koyori-mention').exists()).toBe(true),
       { timeout: 10_000 },
     );
-    expect(wrapper.get('[data-task-comment] .kfm-mention').text()).toBe('@alice');
+    expect(wrapper.get('[data-task-comment] .koyori-mention').text()).toBe('@alice');
     expect(wrapper.text()).not.toContain(ALICE);
 
     await wrapper
@@ -918,10 +1179,10 @@ describe('TaskComments のメンション', () => {
       .find((b) => b.text() === '1件の返信')!
       .trigger('click');
     await vi.waitFor(
-      () => expect(wrapper.findAll('[data-task-comment] .kfm-mention')).toHaveLength(2),
+      () => expect(wrapper.findAll('[data-task-comment] .koyori-mention')).toHaveLength(2),
       { timeout: 10_000 },
     );
-    const chips = wrapper.findAll('[data-task-comment] .kfm-mention');
+    const chips = wrapper.findAll('[data-task-comment] .koyori-mention');
     expect(chips).toHaveLength(2);
     expect(chips.every((c) => c.text() === '@alice')).toBe(true);
   }, 30_000);

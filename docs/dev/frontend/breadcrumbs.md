@@ -1,7 +1,7 @@
 ---
 title: パンくず
 description: 共通レイアウトのパンくずの段の組み立て、取得中と失敗時の表示、BreadcrumbList への変換
-updated: 2026-11-04
+updated: 2026-12-16
 slug: dev/frontend/breadcrumbs
 sidebar:
   order: 2
@@ -15,9 +15,9 @@ sidebar:
 
 | 種類 | 対象ページ | 段 |
 |---|---|---|
-| `static` | `/`、`/settings/profile`、`/settings/security`、`/settings/tokens` | 画面名だけの一段 |
+| `static` | `/`、`/settings/profile`、`/settings/security`、`/settings/tokens`、`/settings/apps` | 画面名だけの一段 |
 | `home` | `/{tenant}`、`my-tasks`、`calendar`、`users/{user_id}` | ホーム > 画面名（`/{tenant}` はホームのみ） |
-| `tenant` | `settings`、`settings/members`、`projects/new` | ホーム > 画面名 |
+| `tenant` | `settings`、`settings/members`、`settings/security`、`settings/audit-logs`、`projects/new` | ホーム > 画面名 |
 | `project` | プロジェクトの `tasks`、`settings`、`reviews`、`labels`、`docs` | ホーム > プロジェクト名 > 画面名（`tasks` は画面名なし） |
 | `document` | `docs/{file_id}` | ホーム > プロジェクト名 > ドキュメント > ドキュメント名 |
 | `task` | `tasks/{KEY-N}` | ホーム > プロジェクト名 > 親タスク名 > タスク名（親が無ければ親の段なし） |
@@ -46,7 +46,7 @@ Guest には `tenant` 種類の段を出さない。テナント全体の設定�
 
 共通レイアウトのルートは `breadcrumbRoute` に列挙する。未登録のページとエラーページでは配列を空にし、パンくずの nav を描かない。直前のページの段を引き継ぐ状態を持たないので、登録し忘れても別のタスク名を表示することは無い。
 
-現在 `breadcrumbRoute` に登録していないページは、サインイン前のページ（`/signin` など）に加えて `/settings/preferences`、`/settings/experiments`、`/{tenant}/gantt` である。これらのページにパンくずは出ない。
+現在 `breadcrumbRoute` に登録していないページは、サインイン前のページ（`/signin` など）に加えて `/settings/preferences`、`/settings/theme`、`/settings/experiments`、`/{tenant}/gantt` である。これらのページにパンくずは出ない。
 
 ## 取得中と失敗時
 
@@ -56,7 +56,9 @@ Guest には `tenant` 種類の段を出さない。テナント全体の設定�
 
 ## 長い名前と狭い画面
 
-長い名前も省略せず全文を表示する。狭い画面でも全段を一列に保ち、パンくずのリスト内を横スクロールさせて、ページ全体の横幅を広げない。
+長い名前も省略せず全文を表示する。全段を一列に保ち、パンくずのリスト内を横スクロールさせて、ページ全体の横幅を広げない。
+
+狭い画面（幅 768px 以下）ではパンくずを出さない。本文の上の帯には開閉ボタンと今のテナントだけを置き、上位の画面へはサイドバーから移る。
 
 ## BreadcrumbList への変換
 
@@ -76,3 +78,4 @@ Guest には `tenant` 種類の段を出さない。テナント全体の設定�
 | 日付 | 決定 | 理由 |
 |---|---|---|
 | 2026-09-09 | 親は直近の 1 段だけを表示する | 祖先を順に取得する通信を増やさず、直近の親へ移動を繰り返せば上位へ辿れる |
+| 2026-11-28 | 狭い画面（幅 768px 以下）ではパンくずを出さない（TASK-601） | 本文の上の帯に開閉ボタンと今のテナントを並べると、パンくずの入る幅が残らない。上位の画面へはサイドバーから移れる |

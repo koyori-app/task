@@ -9,10 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use apalis::prelude::{
-    BoxDynError, Data, TaskSink, WorkerBuilder, WorkerContext, WorkerError, WorkerStateError,
-};
-use apalis_postgres::{CompactType, Config, JsonCodec, PgNotify, PostgresStorage};
+use apalis::prelude::{BoxDynError, Data, TaskSink, WorkerBuilder, WorkerContext};
+use apalis_postgres::{Config, PostgresStorage};
 use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
@@ -22,7 +20,7 @@ use job::supervise::{Generation, run_generation, supervise, worker_id};
 
 use crate::common::TestApp;
 
-type ProbeStorage = PostgresStorage<u32, CompactType, JsonCodec<CompactType>, PgNotify>;
+type ProbeStorage = PostgresStorage<u32>;
 
 const KEEP_ALIVE: Duration = Duration::from_secs(1);
 /// 自然には回収されない長さ。回収はテストが旧世代の行の `last_seen` を戻して起こす
@@ -36,10 +34,17 @@ fn new_queue(prefix: &str) -> (String, String) {
 }
 
 fn probe_storage(app: &TestApp, queue: &str) -> ProbeStorage {
-    let config = Config::new(queue)
-        .set_keep_alive(KEEP_ALIVE)
-        .set_reenqueue_orphaned_after(REENQUEUE_AFTER);
-    PostgresStorage::<u32>::new_with_notify(&app.state.pg_pool, &config)
+    // 孤児とみなす長さは heartbeat_interval × missed_heartbeats
+    let config = Config::default()
+        .queue(queue)
+        .heartbeat_interval(KEEP_ALIVE)
+        .missed_heartbeats((REENQUEUE_AFTER.as_secs() / KEEP_ALIVE.as_secs()) as usize);
+    PostgresStorage::new(&app.state.pg_pool).with_config(config)
+}
+
+/// ワーカーが使う backend。通知と定期の poll を併用する（本番と同じ作り）
+fn probe_backend(storage: &ProbeStorage) -> job::WorkerBackend<u32> {
+    job::worker_backend(storage, Duration::from_millis(100))
 }
 
 #[derive(Default)]
@@ -59,23 +64,19 @@ async fn probe(_n: u32) -> Result<(), BoxDynError> {
     Ok(())
 }
 
-fn blocking_generation(
-    storage: &ProbeStorage,
-    gate: &Arc<Gate>,
-    mut ctx: WorkerContext,
-) -> Generation {
-    let worker = WorkerBuilder::new(ctx.name())
-        .backend(storage.clone())
+fn blocking_generation(storage: &ProbeStorage, gate: &Arc<Gate>, ctx: WorkerContext) -> Generation {
+    let worker = WorkerBuilder::new(ctx)
+        .backend(probe_backend(storage))
         .data(gate.clone())
         .build(blocking_probe);
-    Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+    Box::pin(async move { worker.run().await })
 }
 
-fn probe_generation(storage: &ProbeStorage, mut ctx: WorkerContext) -> Generation {
-    let worker = WorkerBuilder::new(ctx.name())
-        .backend(storage.clone())
+fn probe_generation(storage: &ProbeStorage, ctx: WorkerContext) -> Generation {
+    let worker = WorkerBuilder::new(ctx)
+        .backend(probe_backend(storage))
         .build(probe);
-    Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+    Box::pin(async move { worker.run().await })
 }
 
 /// キューに 1 件だけ積んだジョブの (status, lock_by)
@@ -93,6 +94,28 @@ async fn job_row(db: &DatabaseConnection, queue: &str) -> (String, Option<String
         row.try_get("", "status").expect("status"),
         row.try_get("", "lock_by").expect("lock_by"),
     )
+}
+
+/// ワーカーが掴んでいる行か。掴んだ行は、ハンドラーの実行中に Queued から Running へ書き換わる
+/// （書き換えはハンドラーの開始の後に非同期で行われ、どちらの状態も回収の対象になる）
+fn held_by(row: &(String, Option<String>), worker: &str) -> bool {
+    matches!(row.0.as_str(), "Queued" | "Running") && row.1.as_deref() == Some(worker)
+}
+
+/// キューに 1 件だけ積んだジョブの `last_result`（回収された行は、完了するまでこの印が残る）
+async fn job_last_result(db: &DatabaseConnection, queue: &str) -> String {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT last_result::text AS last_result FROM apalis.jobs WHERE job_type = $1",
+            [queue.into()],
+        ))
+        .await
+        .expect("select job")
+        .expect("job row");
+    row.try_get::<Option<String>>("", "last_result")
+        .expect("last_result")
+        .unwrap_or_default()
 }
 
 async fn worker_ids(db: &DatabaseConnection, queue: &str) -> Vec<String> {
@@ -124,6 +147,14 @@ where
 
 /// 死んだ世代が掴んでいたジョブは、別 ID の次世代の heartbeat 側の孤児回収で Pending に戻り、
 /// 次世代が実行し直す。同じ ID で復帰すると `last_seen` が更新され続けて回収されない。
+///
+/// 待ちは、行の状態か、ハンドラーに着いたという知らせだけに置く。次の二つを時間で当てにしない。
+/// - ハンドラーに着いた時点では、掴んだ印（`lock_by`）がまだ書かれていないことがあり、書かれた後も、
+///   状態は Queued から Running へ書き換わる（どちらも非同期）。印が書かれる前に世代 1 を消すと、
+///   行は Pending のまま残る。状態は Queued と決め打たず、掴み手で見る。
+/// - 世代 2 を止める（`pause`）と、取り込み（Fetch）の最中に当たったとき、状態機械が Fetch に固まって
+///   heartbeat が二度と走らず、回収が起きない。本番は `pause` を使わず、この試験だけが踏む
+///   （調査は TASK-575）。止めずに、回収された行を世代 2 がそのまま取り直すのを見る。
 #[tokio::test]
 async fn orphaned_job_of_dead_generation_is_requeued_and_rerun_by_next_generation() {
     let app = TestApp::new().await;
@@ -135,7 +166,7 @@ async fn orphaned_job_of_dead_generation_is_requeued_and_rerun_by_next_generatio
     let (tx, rx) = watch::channel(false);
 
     let id1 = worker_id(&logical, 1);
-    let ctx1 = WorkerContext::new::<()>(&id1);
+    let ctx1 = WorkerContext::new(&id1);
     let gen1 = tokio::spawn(run_generation(
         ctx1.clone(),
         blocking_generation(&storage, &gate, ctx1),
@@ -144,28 +175,30 @@ async fn orphaned_job_of_dead_generation_is_requeued_and_rerun_by_next_generatio
     timeout(DEADLINE, gate.reached.notified())
         .await
         .expect("generation 1 picks up the job");
-    // ジョブを掴んだまま世代 1 のタスクが消える
+    // 掴んだ印が書かれるのを待ってから、ジョブを掴んだまま世代 1 のタスクを消す
+    wait_until("generation 1's lock is persisted", || async {
+        held_by(&job_row(db, &queue).await, &id1)
+    })
+    .await;
     gen1.abort();
     let _ = gen1.await;
-    assert_eq!(
-        job_row(db, &queue).await,
-        ("Running".to_string(), Some(id1.clone()))
-    );
+    assert!(held_by(&job_row(db, &queue).await, &id1));
 
     let id2 = worker_id(&logical, 2);
-    let ctx2 = WorkerContext::new::<()>(&id2);
+    let ctx2 = WorkerContext::new(&id2);
     let gen2 = tokio::spawn(run_generation(
         ctx2.clone(),
-        blocking_generation(&storage, &gate, ctx2.clone()),
+        blocking_generation(&storage, &gate, ctx2),
         rx,
     ));
-    // 登録前に止めると keep_alive が WORKER_DOES_NOT_EXIST で落ちるので、登録を待ってから取り込みを止める
+    // 登録前に旧世代の行を動かしても、回収は走らない（世代 2 の行が無い）ので、登録を待つ
     wait_until("generation 2 registers", || async {
         worker_ids(db, &queue).await.contains(&id2)
     })
     .await;
-    ctx2.pause().expect("pause generation 2");
-    // 取り込みを止めてから旧世代の行を回収対象にする。回収は heartbeat 側（KEEP_ALIVE ごと）が行う
+    // 旧世代の行を回収対象にする。回収は世代 2 の heartbeat 側（KEEP_ALIVE ごと）が行い、
+    // Pending に戻った行を世代 2 が取り直してハンドラーに着く。旧世代の行が新しいうちは掴まれた
+    // ままなので、世代 2 が着くのは回収の後に限られる
     db.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "UPDATE apalis.workers SET last_seen = now() - interval '2 hours' WHERE id = $1",
@@ -173,15 +206,20 @@ async fn orphaned_job_of_dead_generation_is_requeued_and_rerun_by_next_generatio
     ))
     .await
     .expect("age generation 1 row");
-    wait_until("the orphaned job returns to Pending", || async {
-        job_row(db, &queue).await == ("Pending".to_string(), None)
-    })
-    .await;
-
-    ctx2.resume().expect("resume generation 2");
     timeout(DEADLINE, gate.reached.notified())
         .await
-        .expect("generation 2 re-runs the job");
+        .expect("generation 2 re-runs the orphaned job");
+    // 世代 2 が掴んだ行。掴み手が世代 2 に替わり、回収された印は、完了するまで残る
+    wait_until("generation 2's lock is persisted", || async {
+        held_by(&job_row(db, &queue).await, &id2)
+    })
+    .await;
+    assert!(
+        job_last_result(db, &queue)
+            .await
+            .contains("Re-enqueued due to worker heartbeat timeout"),
+        "the job was not requeued by the heartbeat"
+    );
     gate.release.notify_one();
     wait_until("the job is Done", || async {
         job_row(db, &queue).await.0 == "Done"
@@ -256,20 +294,14 @@ async fn shutdown_before_first_poll_ends_generation_without_restart() {
     let storage = probe_storage(&app, &queue);
 
     let (_tx, stopped) = watch::channel(true);
-    let ctx = WorkerContext::new::<()>(&worker_id(&logical, 1));
+    let ctx = WorkerContext::new(&worker_id(&logical, 1));
     let res = timeout(
         DEADLINE,
         run_generation(ctx.clone(), probe_generation(&storage, ctx), stopped),
     )
     .await
     .expect("generation ends");
-    assert!(
-        matches!(
-            res,
-            Ok(()) | Err(WorkerError::StateError(WorkerStateError::AlreadyStarted))
-        ),
-        "unexpected result: {res:?}"
-    );
+    assert!(res.is_ok(), "unexpected result: {res:?}");
 
     let (tx, rx) = watch::channel(false);
     let builds = Arc::new(AtomicUsize::new(0));

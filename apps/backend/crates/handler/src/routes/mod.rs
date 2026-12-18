@@ -12,7 +12,10 @@ pub mod admin;
 pub mod auth;
 pub mod desktop;
 pub mod drive;
+pub mod forgejo;
 pub mod github;
+pub mod gitlab;
+pub mod oauth_grants;
 pub mod personal_tokens;
 pub mod reviews;
 pub mod tenants;
@@ -30,14 +33,30 @@ pub fn create_routes() -> OpenApiRouter<AppState> {
                 .nest("/auth", crate::routes::auth::routes())
                 .nest("/desktop", crate::routes::desktop::routes())
                 .nest("/personal_tokens", crate::routes::personal_tokens::routes())
+                .nest("/oauth_grants", crate::routes::oauth_grants::routes())
                 .nest("/users", crate::routes::users::routes())
                 .nest("/tenants", crate::routes::tenants::routes())
                 .nest("/invitations", crate::routes::tenants::invitation_routes())
                 .nest("/github", crate::routes::github::public_github_routes())
+                .nest("/forgejo", crate::routes::forgejo::public_forgejo_routes())
+                .nest("/gitlab", crate::routes::gitlab::public_gitlab_routes())
                 .nest("/drive", crate::routes::drive::public_routes())
                 .nest(
                     "/avatars",
                     OpenApiRouter::new().routes(routes!(crate::handlers::avatars::get_avatar)),
+                )
+                .nest(
+                    "/tenant-icons",
+                    OpenApiRouter::new().routes(routes!(crate::handlers::tenants::get_tenant_icon)),
+                )
+                .nest(
+                    "/project-icons",
+                    OpenApiRouter::new()
+                        .routes(routes!(crate::handlers::projects::get_project_icon)),
+                )
+                .nest(
+                    "/favicons",
+                    OpenApiRouter::new().routes(routes!(crate::handlers::favicons::get_favicon)),
                 ),
         )
         // レイヤーは登録済みのルートにのみ適用されるため、nest の後に付ける。

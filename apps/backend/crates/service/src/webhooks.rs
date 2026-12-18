@@ -3,6 +3,7 @@
 //! イベントの発火点は [`emit`] で `webhook_deliveries` に 1 行ずつ積むだけ（outbox）。
 //! 送信は `job::webhook_delivery` の掃き出しループが行う。
 
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -10,14 +11,16 @@ use hmac::{Hmac, KeyInit, Mac};
 use sea_orm::entity::prelude::Json;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    prelude::Uuid,
+    QueryOrder, QuerySelect, prelude::Uuid,
 };
 use sha2::Sha256;
 
 use crate::error::AppError;
 use crate::settings::Settings;
+use common::ids::ProjectId;
 use common::notifications::{TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED};
-use entity::{projects, users, webhook_deliveries, webhooks};
+use entity::{projects, reviews, users, webhook_deliveries, webhooks};
+use payload::webhooks::{CreateWebhookRequest, UpdateWebhookRequest};
 
 pub const EVENT_TASK_CREATED: &str = "task.created";
 pub const EVENT_COMMENT_CREATED: &str = "comment.created";
@@ -31,10 +34,6 @@ pub const EVENTS: &[&str] = &[
     EVENT_REVIEW_ROUND_CREATED,
     EVENT_REVIEW_FINDING_CHANGED,
 ];
-
-pub const FORMAT_JSON: &str = "json";
-pub const FORMAT_DISCORD: &str = "discord";
-pub const FORMATS: &[&str] = &[FORMAT_JSON, FORMAT_DISCORD];
 
 /// secret の最短長。短い secret は署名を推測されやすい
 pub const MIN_SECRET_LEN: usize = 16;
@@ -102,7 +101,9 @@ pub async fn resolve_url(
     Ok((parsed, addresses))
 }
 
-fn validate_addresses(allow_loopback: bool, addresses: &[SocketAddr]) -> Result<(), AppError> {
+/// 接続先アドレスの検査（private / link-local / メタデータ / CGNAT / loopback の拒否）。
+/// favicon プロキシ（`service::favicon`）も同じ規則で使う。
+pub fn validate_addresses(allow_loopback: bool, addresses: &[SocketAddr]) -> Result<(), AppError> {
     if addresses.is_empty() {
         return Err(AppError::BadRequestDetail(
             "url の接続先がありません".into(),
@@ -161,16 +162,6 @@ pub fn validate_events(events: &[String]) -> Result<(), AppError> {
         )));
     }
     Ok(())
-}
-
-pub fn validate_format(format: &str) -> Result<(), AppError> {
-    if FORMATS.contains(&format) {
-        Ok(())
-    } else {
-        Err(AppError::BadRequestDetail(format!(
-            "format は json か discord です（受け取った値: {format}）"
-        )))
-    }
 }
 
 pub fn validate_secret(secret: &str) -> Result<(), AppError> {
@@ -273,6 +264,7 @@ pub async fn emit<C: ConnectionTrait>(
             last_error: Set(None),
             delivered_at: Set(None),
             created_at: Set(now.into()),
+            actor_id: Set(Some(actor_id)),
         }
         .insert(db)
         .await?;
@@ -308,10 +300,69 @@ fn discord_style(event: &str) -> (&'static str, u32) {
     }
 }
 
-/// Discord の Incoming Webhook に送る本文（`content` + `embeds`）。
+/// Discord の `content` 上限（2000 文字）と、`allowed_mentions.users` の上限（100 件）
+const MAX_DISCORD_CONTENT_CHARS: usize = 2000;
+const MAX_DISCORD_MENTIONS: usize = 100;
+/// メンションが多いときでも本文の先頭に残す要約の文字数
+const MIN_DISCORD_SUMMARY_CHARS: usize = 200;
+
+/// Discord の利用者 ID（snowflake: 1〜20 桁の ASCII 数字）か。
+/// メンション構文 `<@id>` へ埋め込む前に確かめ、任意文字列や `@everyone` の混入を防ぐ。
+pub(crate) fn is_discord_snowflake(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// レビュー系イベントの Discord Webhook 送信時にメンションする Discord 利用者 ID を返す。
+///
+/// 送信時に引くことで、`format=json` の payload や配信履歴に Discord の利用者 ID を残さず、
+/// R1 起票直後に要約ジョブが解決した PR 作成者や、配信前の設定変更・連携解除も反映する。
+pub async fn review_discord_mentions<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    event: &str,
+    payload: &Json,
+    actor_id: Option<Uuid>,
+) -> Result<Vec<String>, AppError> {
+    let include_round_subscribers = match event {
+        EVENT_REVIEW_ROUND_CREATED => true,
+        EVENT_REVIEW_FINDING_CHANGED => false,
+        _ => return Ok(Vec::new()),
+    };
+    let Some(review_id) = payload
+        .get("review_id")
+        .and_then(Json::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(review) = reviews::Entity::find_by_id(review_id)
+        .filter(reviews::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+    else {
+        return Ok(Vec::new());
+    };
+    // 操作者は配信に積んだ利用者 ID で除く。列を足す前に積んだ配信は payload の `actor.id` に頼る
+    // （`review.finding_changed` の `actor` はユーザー名なので、その配信では除けない）
+    let actor_id = actor_id.or_else(|| {
+        payload
+            .pointer("/actor/id")
+            .and_then(Json::as_str)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    });
+    crate::notifications::review_discord_mentions(db, &review, actor_id, include_round_subscribers)
+        .await
+}
+
+/// Discord の Incoming Webhook に送る本文（`content` + `allowed_mentions` + `embeds`）。
 ///
 /// レビュー系の要約は通知メールの件名・本文 1 行目と同じ文言にする。
 pub fn discord_message(event: &str, payload: &Json) -> Json {
+    discord_message_with_mentions(event, payload, &[])
+}
+
+/// メンション対象（Discord の利用者 ID）付きの Discord Incoming Webhook 本文を組み立てる。
+pub fn discord_message_with_mentions(event: &str, payload: &Json, mentions: &[String]) -> Json {
     let (summary, detail) = match event {
         EVENT_REVIEW_ROUND_CREATED | EVENT_REVIEW_FINDING_CHANGED => {
             // in-app の payload は actor を名前の文字列で持つ（Webhook では id つきの object）
@@ -377,10 +428,184 @@ pub fn discord_message(event: &str, payload: &Json) -> Json {
     if let Some(timestamp) = payload.get("timestamp").and_then(Json::as_str) {
         embed["timestamp"] = timestamp.into();
     }
+
+    // タグが途中で切れない範囲で先頭に `<@id> ` を並べ、入れた ID だけを allowed_mentions に載せる
+    let mention_budget = MAX_DISCORD_CONTENT_CHARS
+        .saturating_sub(summary.chars().count().min(MIN_DISCORD_SUMMARY_CHARS));
+    let mut seen = HashSet::new();
+    let mut allowed_users = Vec::new();
+    let mut prefix = String::new();
+    for id in mentions {
+        if allowed_users.len() >= MAX_DISCORD_MENTIONS {
+            break;
+        }
+        if !is_discord_snowflake(id) || !seen.insert(id.as_str()) {
+            continue;
+        }
+        let token = format!("<@{id}> ");
+        if prefix.len() + token.len() > mention_budget {
+            break;
+        }
+        prefix.push_str(&token);
+        allowed_users.push(id.clone());
+    }
+    let content = format!("{prefix}{summary}");
+
     serde_json::json!({
-        "content": clip(&summary, 2000),
+        "content": clip(&content, MAX_DISCORD_CONTENT_CHARS),
+        "allowed_mentions": {
+            "parse": [],
+            "users": allowed_users,
+        },
         "embeds": [embed],
     })
+}
+
+const DEFAULT_DELIVERY_LIMIT: u64 = 50;
+
+/// 他プロジェクトの ID を渡されても存在を漏らさない（404）。
+async fn find_webhook<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    id: Uuid,
+) -> Result<webhooks::Model, AppError> {
+    webhooks::Entity::find_by_id(id)
+        .filter(webhooks::Column::ProjectId.eq(project_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+pub async fn list_webhooks<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+) -> Result<Vec<webhooks::Model>, AppError> {
+    Ok(webhooks::Entity::find()
+        .filter(webhooks::Column::ProjectId.eq(project_id))
+        .order_by_asc(webhooks::Column::CreatedAt)
+        .all(db)
+        .await?)
+}
+
+pub async fn create_webhook<C: ConnectionTrait>(
+    db: &C,
+    settings: &Settings,
+    project_id: ProjectId,
+    created_by: Uuid,
+    payload: CreateWebhookRequest,
+) -> Result<webhooks::Model, AppError> {
+    validate_url(settings, &payload.url).await?;
+    validate_secret(&payload.secret)?;
+    validate_events(&payload.events)?;
+
+    Ok(webhooks::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(project_id.into()),
+        url: Set(payload.url),
+        secret_enc: Set(encrypt_secret(settings, &payload.secret)?),
+        events: Set(payload.events),
+        format: Set(payload
+            .format
+            .unwrap_or(entity::webhooks::WebhookFormat::Json)),
+        is_active: Set(true),
+        failure_streak: Set(0),
+        created_by: Set(created_by),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(db)
+    .await?)
+}
+
+pub async fn update_webhook<C: ConnectionTrait>(
+    db: &C,
+    settings: &Settings,
+    project_id: ProjectId,
+    id: Uuid,
+    payload: UpdateWebhookRequest,
+) -> Result<webhooks::Model, AppError> {
+    let webhook = find_webhook(db, project_id, id).await?;
+
+    let mut active: webhooks::ActiveModel = webhook.into();
+    if let Some(url) = payload.url {
+        validate_url(settings, &url).await?;
+        active.url = Set(url);
+    }
+    if let Some(secret) = payload.secret {
+        validate_secret(&secret)?;
+        active.secret_enc = Set(encrypt_secret(settings, &secret)?);
+    }
+    if let Some(events) = payload.events {
+        validate_events(&events)?;
+        active.events = Set(events);
+    }
+    if let Some(format) = payload.format {
+        active.format = Set(format);
+    }
+    if let Some(is_active) = payload.is_active {
+        active.is_active = Set(is_active);
+        if is_active {
+            // 止まった Webhook を戻したら数え直す（すぐにまた止まらないように）
+            active.failure_streak = Set(0);
+        }
+    }
+    Ok(active.update(db).await?)
+}
+
+pub async fn delete_webhook<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    id: Uuid,
+) -> Result<(), AppError> {
+    let webhook = find_webhook(db, project_id, id).await?;
+    webhooks::Entity::delete_by_id(webhook.id).exec(db).await?;
+    Ok(())
+}
+
+pub async fn list_webhook_deliveries<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    id: Uuid,
+    limit: Option<u64>,
+) -> Result<Vec<webhook_deliveries::Model>, AppError> {
+    let webhook = find_webhook(db, project_id, id).await?;
+    Ok(webhook_deliveries::Entity::find()
+        .filter(webhook_deliveries::Column::WebhookId.eq(webhook.id))
+        .order_by_desc(webhook_deliveries::Column::CreatedAt)
+        .order_by_desc(webhook_deliveries::Column::Id)
+        .limit(limit.unwrap_or(DEFAULT_DELIVERY_LIMIT))
+        .all(db)
+        .await?)
+}
+
+pub async fn redeliver_webhook_delivery<C: ConnectionTrait>(
+    db: &C,
+    project_id: ProjectId,
+    id: Uuid,
+    delivery_id: Uuid,
+) -> Result<webhook_deliveries::Model, AppError> {
+    let webhook = find_webhook(db, project_id, id).await?;
+    let original = webhook_deliveries::Entity::find_by_id(delivery_id)
+        .filter(webhook_deliveries::Column::WebhookId.eq(webhook.id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+
+    let now = chrono::Utc::now();
+    Ok(webhook_deliveries::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        webhook_id: Set(webhook.id),
+        event: Set(original.event),
+        payload: Set(original.payload),
+        status_code: Set(None),
+        attempt: Set(0),
+        next_attempt_at: Set(Some(now.into())),
+        last_error: Set(None),
+        delivered_at: Set(None),
+        created_at: Set(now.into()),
+        actor_id: Set(original.actor_id),
+    }
+    .insert(db)
+    .await?)
 }
 
 #[cfg(test)]
@@ -510,6 +735,66 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn discord_message_with_mentions_prefixes_content_and_whitelists_users() {
+        let payload = serde_json::json!({
+            "event": "review.round_created",
+            "project": {"id": Uuid::nil(), "key": "KOY", "name": "Koyori"},
+            "actor": {"id": Uuid::nil(), "username": "alice"},
+            "pr_number": 619,
+            "round": 1,
+            "reviewer": "alice",
+            "counts": {"high": 1, "medium": 0, "low": 0, "nit": 0},
+        });
+        let mentions = vec![
+            "123456789012345678".to_string(),
+            "123456789012345678".to_string(),
+            "@everyone".to_string(),
+            String::new(),
+            "987654321098765432".to_string(),
+        ];
+        let message =
+            discord_message_with_mentions(EVENT_REVIEW_ROUND_CREATED, &payload, &mentions);
+        assert_eq!(
+            message["content"],
+            "<@123456789012345678> <@987654321098765432> [Koyori] PR #619 のレビュー R1（high 1 / medium 0 / low 0 / nit 0）"
+        );
+        assert_eq!(
+            message["allowed_mentions"],
+            serde_json::json!({
+                "parse": [],
+                "users": ["123456789012345678", "987654321098765432"],
+            })
+        );
+    }
+
+    #[test]
+    fn discord_message_with_mentions_caps_users_and_never_cuts_mention_tags() {
+        let payload = serde_json::json!({
+            "event": "review.round_created",
+            "pr_number": 619,
+            "round": 1,
+            "reviewer": "alice",
+            "counts": {"high": 0, "medium": 1, "low": 0, "nit": 0},
+        });
+        // Discord の allowed_mentions.users 上限（100）かつ 2000 文字上限を越える件数
+        let mentions: Vec<String> = (0..110)
+            .map(|i| format!("{:019}", 100_000_000_000_000_000u64 + i))
+            .collect();
+        let message =
+            discord_message_with_mentions(EVENT_REVIEW_ROUND_CREATED, &payload, &mentions);
+        let content = message["content"].as_str().unwrap();
+        let users = message["allowed_mentions"]["users"].as_array().unwrap();
+        assert!(content.chars().count() <= MAX_DISCORD_CONTENT_CHARS);
+        assert!(users.len() <= MAX_DISCORD_MENTIONS);
+        assert!(!users.is_empty());
+        for user in users {
+            let id = user.as_str().unwrap();
+            assert!(content.contains(&format!("<@{id}> ")));
+        }
+        assert!(content.contains("[Koyori] PR #619"));
     }
 
     #[test]

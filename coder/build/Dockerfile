@@ -1,14 +1,17 @@
 # task の開発用 Coder ワークスペースのイメージ。
 #
 # /home/coder はワークスペースごとのボリュームで覆われるので、ここで入れるものは
-# /home/coder の外に置く。自己更新するツール（Claude Code / Codex / Cursor CLI / T3 Code / Paradev）は
+# /home/coder の外に置く。自己更新するツール（Claude Code / Codex / Cursor CLI）は
 # main.tf の startup_script がホームへ入れる。
 FROM ubuntu:24.04
 
-# rust-toolchain.toml と合わせる。ずれても rustup がリポジトリの指定版を自動で取得する
+# rust-toolchain.toml と同じ版にする。Renovate が rust-toolchain.toml・apps/backend/Dockerfile と
+# 同じ PR で上げる（.github/renovate.json5 の rust-toolchain の群れ）。
+# ずれても rustup がリポジトリの指定版を自動で取得する
 ARG RUST_VERSION=1.95.0
-# .node-version と合わせる
-ARG NODE_VERSION=24.22.0
+# .node-version と同じ版にする。Renovate が .node-version と同じ PR で上げる
+# （.github/renovate.json5 の node-runtime の群れ）
+ARG NODE_VERSION=24.23.0
 
 # mold は apps/backend/.cargo/config.toml が要求する。iproute2 / procps は scripts/restart_*_dev.sh、
 # docker は統合テストのハーネス（testcontainers）と docker compose が使う
@@ -18,13 +21,6 @@ RUN apt-get update \
         ca-certificates curl git gh gnupg openssh-client sudo unzip xz-utils \
         ripgrep jq less vim iproute2 procps postgresql-client \
         docker.io docker-compose-v2 docker-buildx \
-    && rm -rf /var/lib/apt/lists/*
-
-# Tailscale（公式の apt リポジトリ）。状態は起動スクリプトがホームに置く
-RUN curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
-    && curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends tailscale \
     && rm -rf /var/lib/apt/lists/*
 
 # 起動スクリプトが非対話で clone できるよう、GitHub のホスト鍵（公式 API が公開しているもの）を登録する
@@ -45,16 +41,29 @@ RUN userdel -r ubuntu \
 # CARGO_HOME は実行時に既定の ~/.cargo へ戻し、レジストリのキャッシュをホームのボリュームに残す。
 # npm -g の行き先もホームにして、Codex を sudo なしで更新できるようにする
 ENV RUSTUP_HOME=/opt/rustup \
-    PATH=/home/coder/.local/bin:/home/coder/superset/bin:/home/coder/.cargo/bin:/opt/cargo/bin:$PATH \
+    PATH=/home/coder/.local/bin:/home/coder/.cargo/bin:/opt/cargo/bin:$PATH \
     NPM_CONFIG_PREFIX=/home/coder/.local \
     COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     LANG=C.UTF-8
 
-# Python と uv（uv は必要な版の Python も自分で入れられる）、日本語フォント（スクリーンショットや PDF 用）
+# 日本語フォント（スクリーンショットや PDF 用）
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-venv python3-pip fontconfig fonts-noto-cjk fonts-noto-cjk-extra \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh
+    && apt-get install -y --no-install-recommends fontconfig fonts-noto-cjk fonts-noto-cjk-extra \
+    && rm -rf /var/lib/apt/lists/*
+
+# Playwright の Chromium（Storybook のテスト・スクリーンショット）が要る OS のライブラリとフォント。
+# `pnpm exec playwright install-deps chromium` が入れるものと同じ。/home/coder の外なので、
+# 実行中に sudo で入れてもワークスペースを作り直すと消える。Playwright を上げて足りなくなったら
+# `pnpm exec playwright install-deps --dry-run chromium` の一覧に合わせる
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 \
+        libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 \
+        libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 xvfb \
+        fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic \
+        xfonts-scalable fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf \
+        fonts-freefont-ttf \
+    && rm -rf /var/lib/apt/lists/*
 
 USER coder
 WORKDIR /home/coder

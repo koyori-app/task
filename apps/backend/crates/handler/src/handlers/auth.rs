@@ -7,21 +7,18 @@ use axum::{
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
-use sea_orm::{ColumnTrait, QueryFilter};
 
-use crate::extractors::{AuthUser, CurrentUser};
+use crate::extractors::{AuthUser, CurrentUser, LoggedInUser};
 use crate::openapi::{
     CredentialErrors, RegisterErrors, ResendVerificationErrors, SessionAuthErrors,
     UnauthorizedErrors, VerifyEmailErrors,
 };
 use crate::{
     AppState,
+    client_ip::ClientIp,
     error::{AppError, ServerError},
-    handlers::admin_audit::record_audit,
+    handlers::admin_audit::audit_origin,
 };
-use entity::{system_settings, users};
 use job::AlreadyRegisteredEmailJob;
 use job::VerificationEmailJob;
 use job::already_registered_email;
@@ -29,15 +26,17 @@ use job::verification_email;
 use payload::auth::*;
 use payload::auth_2fa::Login2faResponse;
 use payload::users::{UpdateProfileRequest, UserResponse};
-use service::auth::{AuthError, create_password_hash, dummy_password_hash, verify_password};
+use service::account::{self, ProfileChanges};
+use service::auth::{AuthError, create_password_hash_async, verify_password_async};
 use service::avatar::{
     AVATAR_MAX_BYTES, avatar_url as avatar_public_url, delete_avatar_object, detect_image_format,
     new_avatar_key,
 };
-use service::db::{is_postgres_unique_violation, with_transaction};
 use service::email::normalize_email;
 use service::email_verification;
 use service::login_session::establish_login_session;
+use service::password_attempts;
+use service::reauth::mark_reauthed;
 use service::storage::StorageError;
 
 #[axum::debug_handler]
@@ -56,6 +55,7 @@ use service::storage::StorageError;
 pub async fn login(
     session: Session<SessionRedisPool>,
     State(state): State<AppState>,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<LoginRequest>>,
 ) -> Result<impl IntoResponse, AuthError> {
     let LoginRequest { email, password } = payload;
@@ -63,22 +63,19 @@ pub async fn login(
     if entity::users::is_bot_email(&email) {
         return Err(AuthError::Forbidden);
     }
+    // 利用者の検索より前に予約し、429 がメールの登録の有無で変わらないようにする
+    let client = client_ip.rate_limit_key();
+    password_attempts::reserve_login_attempt(&state.redis_client, &email, &client).await?;
 
-    let user = users::Entity::find()
-        .filter(users::Column::Email.eq(&email))
-        .one(&state.db)
-        .await?;
+    let user = account::find_user_by_email(&state.db, &email).await?;
 
-    let password_hash = match user.as_ref().and_then(|u| u.password_hash.as_deref()) {
-        Some(hash) => hash,
-        None => dummy_password_hash()?,
-    };
-
-    if !verify_password(&password, password_hash)? {
+    let password_hash = user.as_ref().and_then(|u| u.password_hash.clone());
+    if !verify_password_async(password, password_hash).await? {
         return Err(AuthError::InvalidCredentials);
     }
 
     let user = user.ok_or(AuthError::InvalidCredentials)?;
+    password_attempts::clear_login_attempts(&state.redis_client, &email, &client).await?;
 
     if !user.email_verified {
         return Err(AuthError::EmailNotVerified);
@@ -87,6 +84,8 @@ pub async fn login(
     if let Some(response) = establish_login_session(&session, &state.db, &user).await? {
         return Ok((StatusCode::OK, Json(response)).into_response());
     }
+    // パスワードで本人と確かめたので、パスキーの追加と削除の再認証を満たす
+    mark_reauthed(&session);
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -121,19 +120,7 @@ pub async fn register(
         return Err(AuthError::Forbidden);
     }
 
-    service::system_settings::ensure_system_settings_row(&state.db).await?;
-
-    let settings = system_settings::Entity::find()
-        .filter(system_settings::Column::Singleton.eq(true))
-        .one(&state.db)
-        .await?
-        .ok_or(AuthError::Internal(anyhow::anyhow!(
-            "system_settings singleton row missing after ensure"
-        )))?;
-
-    if !settings.user_registration_enabled {
-        return Err(AuthError::Forbidden);
-    }
+    account::ensure_registration_open(&state.db).await?;
 
     // #26: 既知アドレスへのメールフラッディング対策。存在オラクルにならないよう、
     // 新規/既存の分岐より前で一律にレート制限を掛ける（枠なしは常に 429）。
@@ -144,42 +131,10 @@ pub async fn register(
         return Err(AuthError::TooManyRequests);
     }
 
-    let password_hash = create_password_hash(&password)?;
+    let password_hash = create_password_hash_async(password).await?;
 
-    let user = users::ActiveModel {
-        account_kind: Set("human".to_string()),
-        bot_tenant_id: Set(None),
-        id: Set(Uuid::new_v4()),
-        username: Set(username),
-        bio: Set(Some(String::new())),
-        avatar_url: Set(None),
-        avatar_storage_key: Set(None),
-        email: Set(email.clone()),
-        email_verified: Set(false),
-        password_hash: Set(Some(password_hash)),
-        is_admin: Set(false),
-        is_suspended: Set(false),
-        sessions_revoked_at: Set(None),
-        totp_enabled: Set(false),
-    };
-
-    let insert_result = with_transaction::<Uuid, AuthError, _>(&state.db, |txn| {
-        Box::pin(async move {
-            let res = users::Entity::insert(user.clone())
-                .exec(txn)
-                .await
-                .map_err(|e| {
-                    if is_postgres_unique_violation(&e) {
-                        AuthError::DuplicateEmail
-                    } else {
-                        AuthError::Internal(anyhow::anyhow!("insert user: {e}"))
-                    }
-                })?;
-
-            Ok(res.last_insert_id)
-        })
-    })
-    .await;
+    let insert_result =
+        account::insert_user(&state.db, username, email.clone(), password_hash).await;
 
     // #26: メールアドレス列挙対策。既存メールでも未使用時と同一の 201 レスポンスを返す。
     // 既存メール宛には確認メールの代わりに「登録済みです」通知メールを送る。
@@ -232,25 +187,9 @@ pub async fn verify_email(
         .map_err(|e| AuthError::Internal(anyhow::anyhow!("redis consume verification token: {e}")))?
         .ok_or(AuthError::InvalidVerificationToken)?;
 
-    let user = users::Entity::find_by_id(user_id)
-        .one(&state.db)
-        .await?
-        .ok_or_else(|| {
-            AuthError::Internal(anyhow::anyhow!(
-                "email verification token referenced missing user"
-            ))
-        })?;
-
-    if user.is_bot() {
-        return Err(AuthError::Forbidden);
-    }
-    if user.email_verified {
+    if !account::mark_email_verified(&state.db, user_id).await? {
         return Ok(Json("Email already verified".to_string()));
     }
-
-    let mut active: users::ActiveModel = user.into();
-    active.email_verified = Set(true);
-    active.update(&state.db).await?;
 
     Ok(Json("Email verified".to_string()))
 }
@@ -280,9 +219,7 @@ pub async fn resend_verification_email(
         return Err(AuthError::TooManyRequests);
     }
 
-    let user = users::Entity::find()
-        .filter(users::Column::Email.eq(email.clone()))
-        .one(&state.db)
+    let user = account::find_user_by_email(&state.db, &email)
         .await?
         .ok_or(AuthError::UserNotFound)?;
 
@@ -324,8 +261,7 @@ pub async fn me(
 ) -> Result<Json<UserResponse>, AuthError> {
     auth.require_session_or_device_token()
         .map_err(|_| AuthError::Forbidden)?;
-    let user = users::Entity::find_by_id(auth.user_id)
-        .one(&state.db)
+    let user = account::find_user(&state.db, auth.user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
     Ok(Json(user.into()))
@@ -348,6 +284,7 @@ pub async fn update_me(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<UpdateProfileRequest>>,
 ) -> Result<Json<UserResponse>, AuthError> {
     let UpdateProfileRequest {
@@ -355,75 +292,21 @@ pub async fn update_me(
         bio,
         avatar_url,
         clear_avatar_url,
+        developer_mode,
     } = payload;
 
-    let current = user.0;
-    let before_username = current.username.clone();
-    let user_id = current.id;
-    let mut active: users::ActiveModel = current.clone().into();
-    let mut changed_fields = Vec::new();
-
-    if let Some(username) = username
-        && username != current.username
-    {
-        active.username = Set(username);
-        changed_fields.push("username");
-    }
-    if let Some(bio) = bio
-        && current.bio.as_deref() != Some(bio.as_str())
-    {
-        active.bio = Set(Some(bio));
-        changed_fields.push("bio");
-    }
-    if clear_avatar_url && current.avatar_url.is_some() {
-        active.avatar_url = Set(None);
-        changed_fields.push("avatar_url");
-    } else if let Some(avatar_url) = avatar_url
-        && current.avatar_url.as_deref() != Some(avatar_url.as_str())
-    {
-        active.avatar_url = Set(Some(avatar_url));
-        changed_fields.push("avatar_url");
-    }
-
-    // 指定の有無ではなく現在値との差を見て、同じ値の UPDATE と空の監査ログを残さない。
-    if changed_fields.is_empty() {
-        return Ok(Json(current.into()));
-    }
-
-    // 消去・外部 URL への置き換えで使われなくなるアップロード済み画像。コミット後に消す
-    let orphaned_key = if changed_fields.contains(&"avatar_url") {
-        current.avatar_storage_key.clone()
-    } else {
-        None
-    };
-    if orphaned_key.is_some() {
-        active.avatar_storage_key = Set(None);
-    }
-
-    // 更新と監査ログを同一トランザクションに載せ、片方だけ残る状態を作らない。
-    let updated = with_transaction::<_, AuthError, _>(&state.db, move |txn| {
-        Box::pin(async move {
-            let updated = active.update(txn).await?;
-            record_audit(
-                txn,
-                user_id,
-                "user.profile.update",
-                "user",
-                &user_id.to_string(),
-                None,
-                Some(serde_json::json!({
-                    "changed_fields": changed_fields,
-                    "username": {
-                        "before": before_username,
-                        "after": updated.username.clone(),
-                    },
-                })),
-                &headers,
-            )
-            .await?;
-            Ok(updated)
-        })
-    })
+    let (updated, orphaned_key) = account::update_profile(
+        &state.db,
+        user.0.id,
+        ProfileChanges {
+            username,
+            bio,
+            avatar_url,
+            clear_avatar_url,
+            developer_mode,
+        },
+        audit_origin(&headers, &client_ip),
+    )
     .await?;
 
     if let Some(key) = orphaned_key {
@@ -465,6 +348,7 @@ pub async fn upload_avatar(
     State(state): State<AppState>,
     user: CurrentUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     mut multipart: Multipart,
 ) -> Result<Json<UserResponse>, AppError> {
     let mut file = None;
@@ -494,43 +378,20 @@ pub async fn upload_avatar(
         .await
         .map_err(|e| AppError::Internal(e.into()))?;
 
-    let current = user.0;
-    let user_id = current.id;
-    let old_key = current.avatar_storage_key.clone();
-    let mut active: users::ActiveModel = current.into();
-    active.avatar_url = Set(Some(avatar_public_url(
-        &state.oauth_settings.app_base_url,
-        &key,
-    )));
-    active.avatar_storage_key = Set(Some(key.clone()));
+    let user_id = user.0.id;
+    let new_url = avatar_public_url(&state.oauth_settings.app_base_url, &key);
+    let new_key = key.clone();
 
-    let result = with_transaction::<_, AppError, _>(&state.db, move |txn| {
-        Box::pin(async move {
-            let updated = active.update(txn).await?;
-            // update_me と同じ形にして、監査ログの読み手が経路で分岐しなくて済むようにする
-            record_audit(
-                txn,
-                user_id,
-                "user.profile.update",
-                "user",
-                &user_id.to_string(),
-                None,
-                Some(serde_json::json!({
-                    "changed_fields": ["avatar_url"],
-                    "username": {
-                        "before": updated.username.clone(),
-                        "after": updated.username.clone(),
-                    },
-                })),
-                &headers,
-            )
-            .await?;
-            Ok(updated)
-        })
-    })
+    let result = account::set_avatar(
+        &state.db,
+        user_id,
+        new_url,
+        new_key,
+        audit_origin(&headers, &client_ip),
+    )
     .await;
-    let updated = match result {
-        Ok(updated) => updated,
+    let (updated, old_key) = match result {
+        Ok(done) => done,
         Err(e) => {
             delete_avatar_object(state.storage.as_ref(), &key).await;
             return Err(e);
@@ -558,7 +419,8 @@ pub async fn upload_avatar(
 pub async fn logout(
     session: Session<SessionRedisPool>,
     State(_): State<AppState>,
-    _auth: AuthUser,
+    // 半認証のまま離れるセッションも終えられるように、半認証も受ける
+    _user: LoggedInUser,
 ) -> Result<StatusCode, AuthError> {
     session.remove("user_id");
     session.remove("half_authed");

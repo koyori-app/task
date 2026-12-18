@@ -25,12 +25,17 @@
  * - mermaid のフォールバック表示は消費側で
  *   `@/lib/remark-kfm-mermaid/style.css` を明示 import する。
  * - コードブロック着色の見た目も同方式: 消費側で `@/lib/rehype-starry-night/style.css` を
- *   明示 import する (実体は @wooorm/starry-night の light シート固定 ＋ .dark ブリッジ。
+ *   明示 import する (実体は @wooorm/starry-night の light シート固定 ＋ ダークブリッジ（html の data-theme が light 以外）。
  *   選定理由は同 CSS のコメントを参照)。
  * - コードブロックの枠 (帯・行番号・横スクロール) も同方式: 消費側で
  *   `@/lib/rehype-kfm-code/style.css` を starry-night の style.css と同じ場所で
  *   明示 import する (二枚組)。コピーボタンは client 専用 entry の custom element 登録
  *   (_client-registry) が担う。
+ * - GitHub のパーマリンクをコードの抜粋として出す枠も同方式: 消費側で
+ *   `@/lib/remark-kfm-permalink/style.css` を rehype-kfm-code の style.css と同じ場所で
+ *   明示 import する (抜粋は client の custom element が backend から取って差し込む)。
+ * - 外部リンクの favicon の見た目も同方式: 消費側で `@/lib/rehype-kfm-link-favicon/style.css`
+ *   を明示 import する (画像は backend の `/api/v1/favicons/{host}` が配信する)。
  *
  * renderDescription はモジュールトップレベル singleton = プロセス全体 (SSR では全
  * リクエスト・全 tenant) で共有される。L1 キャッシュが full-text キーであることが
@@ -42,8 +47,13 @@
 import remarkBreaks from 'remark-breaks';
 
 import { rehypeKfmCode } from '@/lib/rehype-kfm-code';
+import { rehypeKfmDriveUrl } from '@/lib/rehype-kfm-drive-url';
+import { rehypeKfmLinkFavicon } from '@/lib/rehype-kfm-link-favicon';
+import { rehypeKfmTaskOffset, remarkKfmTaskOffset } from '@/lib/rehype-kfm-task-offset';
 import { remarkGfm } from '@/lib/remark-gfm';
 import { remarkKfmMermaid } from '@/lib/remark-kfm-mermaid';
+import { remarkKfmEmbed } from '@/lib/remark-kfm-embed';
+import { remarkKfmPermalink } from '@/lib/remark-kfm-permalink';
 import { remarkKfmRawHtml } from '@/lib/remark-kfm-raw-html';
 import { remarkKfmMention } from '@/lib/remark-kfm-mention';
 import { remarkKfmTaskRef } from '@/lib/remark-kfm-task-ref';
@@ -107,34 +117,58 @@ export const renderDescription = createRenderer({
       // rehype 層 (starry-night / 将来の language-* 拡張) は mermaid フェンスを見ない。
       // remarkKfmTaskRef は GFM の後ろ (autolink 済みの link の内側を触らない) かつ alerts の
       // 後ろ (alerts は先頭 text の position で原文照合するため、先に分割すると alert 化しない)。
+      // remarkKfmPermalink は GFM の後ろ (素の URL が autolink で link になった後の段落を見る)。
+      // remarkKfmEmbed も同じ理由で GFM の後ろ。対象の URL はパーマリンクと重ならない。
+      // remarkKfmTaskOffset は他の層が段落や text を触る前の構文木から位置を取るため先頭に置く。
       // remarkKfmMention も同じ位置（印は text ノードの分割で札にする。表が渡されぬ描画では何もしない）。
       remarkPlugins: [
+        remarkKfmTaskOffset,
         remarkKfmRawHtml,
         remarkGfm,
         remarkKoyoriAlerts,
         remarkKfmMermaid,
+        remarkKfmPermalink,
+        remarkKfmEmbed,
         remarkKfmTaskRef,
         remarkKfmMention,
       ],
       // GitHub 同様のコードブロック着色。rehype 層 (remark-rehype の後段) に挿す。
       // rehypeKfmCode は着色済みの子を行分割して <kfm-code> で包むため、必ず
       // starry-night の後ろ (行分割は着色より後でしか成立しない)。
-      rehypePlugins: [rehypeStarryNight, rehypeKfmCode],
+      // rehypeKfmLinkFavicon は `a` しか触らず他と干渉しない。最終 HTML に近い rehype 層の最後に置く。
+      // rehypeKfmDriveUrl は Drive のファイルの URL を持つ `img` と `a` だけを触る。相対 URL なので
+      // favicon の対象と重ならない。足したリンクに favicon が付かないよう、その後ろに置く。
+      rehypePlugins: [
+        rehypeKfmTaskOffset,
+        rehypeStarryNight,
+        rehypeKfmCode,
+        rehypeKfmLinkFavicon,
+        rehypeKfmDriveUrl,
+      ],
     },
     // comment profile = github ＋ remarkBreaks。GitHub の comment 欄の流儀
     // (空行を挟まぬ単一改行を <br> として出す)。レビュー指摘の本文の消費側が使う。
     // remarkBreaks は mdast の text 内改行を break へ割るだけで、他プラグインと干渉しない。
     comment: {
       remarkPlugins: [
+        remarkKfmTaskOffset,
         remarkKfmRawHtml,
         remarkGfm,
         remarkKoyoriAlerts,
         remarkKfmMermaid,
+        remarkKfmPermalink,
+        remarkKfmEmbed,
         remarkKfmTaskRef,
         remarkKfmMention,
         remarkBreaks,
       ],
-      rehypePlugins: [rehypeStarryNight, rehypeKfmCode],
+      rehypePlugins: [
+        rehypeKfmTaskOffset,
+        rehypeStarryNight,
+        rehypeKfmCode,
+        rehypeKfmLinkFavicon,
+        rehypeKfmDriveUrl,
+      ],
     },
     // Phase 2 seam: kfm profile はここへ remark / rehype 層を足す (コアは不変)。
   },

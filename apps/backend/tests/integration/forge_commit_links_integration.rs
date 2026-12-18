@@ -8,8 +8,8 @@
 use crate::common::{TestApp, TestTenantProject};
 use apalis::prelude::Data;
 use entity::{
-    forge_commit_links, forge_commits, forge_webhook_deliveries, github_integrations,
-    oauth_connections, project_members, project_statuses, projects, task_activities, tasks,
+    forge_commit_links, forge_commits, forge_webhook_deliveries, oauth_connections,
+    project_members, project_statuses, projects, task_activities, tasks,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use job::github_webhook::{GithubWebhookJob, QUEUE_NAME};
@@ -84,20 +84,15 @@ pub(crate) async fn insert_integration(
     installation_id: i64,
     created_by: Uuid,
 ) {
-    github_integrations::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        installation_id: Set(installation_id),
-        repo_owner: Set(REPO_OWNER.into()),
-        repo_name: Set(REPO_NAME.into()),
-        access_token_enc: Set("unused".into()),
-        token_expires_at: Set(chrono::Utc::now().into()),
-        created_by: Set(created_by),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
-    .await
-    .expect("insert integration");
+    crate::common::insert_github_integration(
+        &app.state.db,
+        project_id,
+        installation_id,
+        REPO_OWNER,
+        REPO_NAME,
+        created_by,
+    )
+    .await;
 }
 
 /// Task ユーザーに GitHub を連携させる（OAuth ログインの代わりに接続行を直に入れる）。
@@ -123,18 +118,17 @@ pub(crate) async fn link_github_login(app: &TestApp, user_id: Uuid, login: &str)
 }
 
 pub(crate) async fn insert_status(app: &TestApp, project_id: Uuid) -> Uuid {
-    project_statuses::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        project_id: Set(project_id),
-        name: Set("Todo".into()),
-        color: Set("#888888".into()),
-        position: Set(0),
-        is_default: Set(true),
-        is_done_state: Set(false),
-        is_default_done: Set(false),
-        created_at: Set(chrono::Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        project_id,
+        "Todo",
+        "#888888",
+        0,
+        project_statuses::StatusCategory::Todo,
+        true,
+        false,
+    )
     .await
     .expect("insert status")
     .id
@@ -149,9 +143,12 @@ pub(crate) async fn insert_project(app: &TestApp, tenant_id: Uuid, key: &str) ->
         tenant_id: Set(tenant_id),
         icon_emoji: Set(None),
         icon_url: Set(None),
+        icon_storage_key: Set(None),
         key: Set(key.into()),
-        is_personal: Set(false),
         personal_owner_id: Set(None),
+        inherit_tenant_members: Set(true),
+        default_status_id: Set(None),
+        default_done_status_id: Set(None),
     }
     .insert(&app.state.db)
     .await
@@ -182,6 +179,8 @@ pub(crate) async fn insert_task(
         soft_deadline: Set(None),
         hard_deadline: Set(None),
         planned_start_on: Set(None),
+        require_all_assignees_done: Set(false),
+        task_type_id: Set(None),
         estimated_minutes: Set(None),
         is_archived: Set(false),
         created_by: Set(created_by),
@@ -697,14 +696,6 @@ async fn commit_author_resolves_to_linked_user_who_can_view_the_project() {
     link_github_login(&app, fx.owner_id, &format!("owner-{unique}")).await;
     link_github_login(&app, outsider.id, &format!("outsider-{unique}")).await;
 
-    // 同じログイン名の接続が 2 人に張られた状態。保存側の付け替えはトランザクション外で走る
-    // 経路があるので、同時ログインなどで一時的に並びうる。「ちょうど 1 件」の分岐が最後の安全弁。
-    // 2 人ともプロジェクトを見られる側にする。照合は ORDER BY を持たないので、片方を見られない
-    // 人にすると「先頭を採る」退行が行順序次第で可視性に弾かれ、検出できないことがある
-    let duplicated = format!("dup-{unique}");
-    link_github_login(&app, member.id, &duplicated).await;
-    link_github_login(&app, fx.owner_id, &duplicated).await;
-
     // テナントには居ない、共有プロジェクトへ明示参加しただけのゲスト。メンバー指定のあるプロジェクトは
     // テナントメンバーに閉じるので、上のメンバーのケースと混ざらないよう別プロジェクトにする
     let guest = app.insert_user(false, false).await;
@@ -737,8 +728,6 @@ async fn commit_author_resolves_to_linked_user_who_can_view_the_project() {
         (&main, format!("nobody-{unique}"), None),
         // 連携はしているが、リンク先のプロジェクトに入れない
         (&main, format!("outsider-{unique}"), None),
-        // 同じログイン名が 2 件。どちらもプロジェクトを見られるが、1 人に定まらないので解決しない
-        (&main, duplicated.clone(), None),
         // 作者のメールアドレスが GitHub アカウントに結び付いていない
         (&main, String::new(), None),
         // ゲストは明示参加した共有プロジェクトで解決される
@@ -769,6 +758,83 @@ async fn commit_author_resolves_to_linked_user_who_can_view_the_project() {
     app.cleanup_user(member.id).await;
     app.cleanup_user(outsider.id).await;
     app.cleanup_user(guest.id).await;
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// SHA-256 の repo のコミット（64 桁の SHA）も切らずに保存する（TASK-129）。
+/// 列が 40 桁のままだと長さの違反で書けない。40 桁目までが同じ別のコミットも別の行になる。
+#[tokio::test]
+async fn a_sha_256_commit_is_stored_whole() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let task_id = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+
+    let sha256 = format!("{}{}", sha(), &sha()[..24]);
+    let twin = format!("{}{}", &sha256[..40], "f".repeat(24));
+    assert_ne!(sha256, twin);
+    let commits: Vec<ForgeCommit> = [&sha256, &twin]
+        .iter()
+        .map(|full| {
+            let mut c = commit(&format!("fix: {}-1", fx.key));
+            c.sha = full.to_string();
+            c.html_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/commit/{full}");
+            c
+        })
+        .collect();
+    apply_push(&app.state.db, fx.tp.project_id, &repo(), &commits)
+        .await
+        .expect("apply push");
+
+    let mut stored: Vec<String> = forge_commits::Entity::find()
+        .filter(forge_commits::Column::ProjectId.eq(fx.tp.project_id))
+        .all(&app.state.db)
+        .await
+        .expect("select")
+        .into_iter()
+        .map(|row| row.sha)
+        .collect();
+    stored.sort();
+    let mut expected = vec![sha256.clone(), twin.clone()];
+    expected.sort();
+    assert_eq!(stored, expected);
+    assert_eq!(link_rows(&app, task_id).await, 2);
+
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// GitHub の SHA-256 の repo（2026-12 から preview）の push も、webhook から取り込んで
+/// 64 桁の SHA を切らずに保存する（TASK-129）
+#[tokio::test]
+async fn a_sha_256_push_webhook_is_taken_in_whole() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let task_id = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+
+    let sha256 = format!("{}{}", sha(), &sha()[..24]);
+    assert_eq!(sha256.len(), 64);
+    let message = format!("fix: ログイン修正 {}-1", fx.key);
+    let mut body = push_payload(
+        fx.installation_id,
+        &[(sha256.to_uppercase().as_str(), message.as_str())],
+    );
+    // ブランチを作った push の before は 64 桁のゼロ SHA
+    body["before"] = "0".repeat(64).into();
+    let delivery = Uuid::new_v4().to_string();
+
+    assert_eq!(post_push(&app, &delivery, &body, None).await, 200);
+    let jobs = queued_jobs(&app, fx.tp.project_id).await;
+    assert_eq!(jobs.len(), 1);
+    run_jobs(&app, &jobs).await;
+
+    let commit_row = forge_commits::Entity::find()
+        .filter(forge_commits::Column::ProjectId.eq(fx.tp.project_id))
+        .one(&app.state.db)
+        .await
+        .expect("query commit")
+        .expect("commit row");
+    assert_eq!(commit_row.sha, sha256);
+    assert_eq!(link_rows(&app, task_id).await, 1);
+
     app.cleanup_user(fx.owner_id).await;
 }
 
@@ -865,4 +931,118 @@ async fn push_links_each_reference_within_the_tenant() {
 
     app.cleanup_user(fx.owner_id).await;
     app.cleanup_user(other.owner_id).await;
+}
+
+/// TASK-628: 同じキーを繰り返し含む push は、参照をまとめて 1 回で解決し、コミットの実体は
+/// コミットとリンク先のプロジェクトの組ごとに 1 回だけ UPSERT する。作者の照合と表示の可否も
+/// 同じ入力では 1 回だけ見る。プロジェクトをまたぐ場合のリンク・履歴・作者の表示と、再配送で
+/// 増えないことは今までどおり。修正前はコミットごとに解決し、リンク先のタスクごとに UPSERT していた — 赤。
+#[tokio::test]
+async fn push_resolves_repeated_refs_once_and_upserts_per_commit_and_project() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let unique = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let task1 = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let task2 = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    // 同じテナントの別プロジェクト。テナントのメンバーを受け継がせず、作者（テナントメンバー）を入れない
+    let sibling_key = format!("Q{}", &fx.key[1..]);
+    let sibling_project = insert_project(&app, fx.tp.tenant_id, &sibling_key).await;
+    let sibling_status = insert_status(&app, sibling_project).await;
+    let sibling_task = insert_task(&app, sibling_project, sibling_status, fx.owner_id, 1).await;
+    let member = app.insert_user(false, false).await;
+    crate::common::ensure_tenant_member_for_project(&app.state.db, fx.tp.project_id, member.id)
+        .await;
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE projects SET inherit_tenant_members = false WHERE id = $1",
+            [sibling_project.into()],
+        ))
+        .await
+        .expect("restrict sibling project");
+    let login = format!("member-{unique}");
+    link_github_login(&app, member.id, &login).await;
+
+    // 5 つのコミットが同じ 3 つのタスク（本プロジェクトの 2 件と別プロジェクトの 1 件）を指す。
+    // 1 つの本文に同じキーが二度出るものも混ぜる
+    let key = &fx.key;
+    let commits: Vec<ForgeCommit> = (0..5)
+        .map(|i| {
+            let mut c = commit(&format!(
+                "fix: {key}-1 {key}-2 {sibling_key}-1{}",
+                if i % 2 == 0 {
+                    format!(" refs {key}-1")
+                } else {
+                    String::new()
+                }
+            ));
+            c.author_handle = login.clone();
+            c
+        })
+        .collect();
+
+    let count = |sql: &[String], needle: &str| sql.iter().filter(|s| s.contains(needle)).count();
+    app.clear_sql_log();
+    apply_push(&app.state.db, fx.tp.project_id, &repo(), &commits)
+        .await
+        .expect("apply push");
+    let sql = app.sql_since_clear();
+    // 参照の解決はプロジェクトのキーで 1 本、プロジェクトごとのタスクで 2 本
+    assert_eq!(count(&sql, r#"FROM "tasks""#), 2, "{sql:#?}");
+    // 実体は 5 コミット × 2 プロジェクト（タスクの数 3 ではない）
+    assert_eq!(count(&sql, "INSERT INTO forge_commits"), 10, "{sql:#?}");
+    // 作者の照合は 1 回
+    assert_eq!(count(&sql, r#"FROM "oauth_connections""#), 1, "{sql:#?}");
+    // 表示の可否はプロジェクトごとに 1 回（所属行のロールの照合が入口）
+    assert_eq!(
+        count(
+            &sql,
+            r#"SELECT "tenant_members"."role" FROM "tenant_members""#
+        ),
+        2,
+        "{sql:#?}"
+    );
+    // リンクと履歴はコミットとタスクの組ごと（5 × 3）
+    assert_eq!(
+        count(&sql, "INSERT INTO forge_commit_links"),
+        15,
+        "{sql:#?}"
+    );
+
+    assert_eq!(project_commit_rows(&app, fx.tp.project_id).await, 5);
+    assert_eq!(project_commit_rows(&app, sibling_project).await, 5);
+    for task_id in [task1, task2, sibling_task] {
+        assert_eq!(link_rows(&app, task_id).await, 5);
+        assert_eq!(commit_activities(&app, task_id).await.len(), 5);
+    }
+    // 作者は本プロジェクトでは表示し、入れない別プロジェクトでは表示しない
+    for task_id in [task1, task2] {
+        assert!(
+            commit_activities(&app, task_id)
+                .await
+                .iter()
+                .all(|a| a.user_id == Some(member.id))
+        );
+    }
+    assert!(
+        commit_activities(&app, sibling_task)
+            .await
+            .iter()
+            .all(|a| a.user_id.is_none())
+    );
+
+    // 再配送しても増えない
+    apply_push(&app.state.db, fx.tp.project_id, &repo(), &commits)
+        .await
+        .expect("apply push again");
+    assert_eq!(project_commit_rows(&app, fx.tp.project_id).await, 5);
+    assert_eq!(project_commit_rows(&app, sibling_project).await, 5);
+    for task_id in [task1, task2, sibling_task] {
+        assert_eq!(link_rows(&app, task_id).await, 5);
+        assert_eq!(commit_activities(&app, task_id).await.len(), 5);
+    }
+
+    app.cleanup_user(member.id).await;
+    app.cleanup_user(fx.owner_id).await;
 }

@@ -46,7 +46,7 @@ async fn upload_text_file(app: &TestApp, tenant_id: Uuid, file_name: &str, body:
 /// SUM が NULL になり素通りするので 1 件目までは成功し、2 件目のアップロード
 /// （クォータ事前チェックで使用量を読む）と使用量取得が 500 になっていた。
 #[tokio::test]
-#[serial_test::file_serial(drive)]
+#[serial_test::serial(drive)]
 async fn drive_usage_sums_multiple_files() {
     let mut app = TestApp::new().await;
 
@@ -71,6 +71,9 @@ async fn drive_usage_sums_multiple_files() {
         Some(15),
         "複数ファイルのサイズが合算される"
     );
+    // ハーネスは容量の環境変数を置かないので from_env の既定（bytes）が出る
+    assert_eq!(body["quota_bytes"].as_i64(), Some(10737418240));
+    assert_eq!(body["system_max_bytes"].as_i64(), Some(53687091200));
 
     app.cleanup_user(owner.id).await;
 }

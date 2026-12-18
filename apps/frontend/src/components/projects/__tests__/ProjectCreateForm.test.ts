@@ -91,6 +91,14 @@ describe('ProjectCreateForm', () => {
     expect(navigateMock).toHaveBeenCalledWith('/acme/projects/NEWPROJ/tasks');
   });
 
+  it('未設定のトリガーは「アイコンを選択: 未設定」', async () => {
+    mountForm();
+    await flushPromises();
+
+    const trigger = document.body.querySelector('button[aria-haspopup="dialog"]');
+    expect(trigger?.getAttribute('aria-label')).toBe('アイコンを選択: 未設定');
+  });
+
   it('キー空欄なら key を送らない（backend 自動生成に委ねる）', async () => {
     createMutateAsync.mockResolvedValue(createdProject);
     mountForm();
@@ -129,6 +137,22 @@ describe('ProjectCreateForm', () => {
     await flushPromises();
 
     expect(document.body.textContent).toContain('プロジェクトを作成できませんでした');
+    expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it('403 は権限不足と明記する', async () => {
+    createMutateAsync.mockRejectedValue({ response: { status: 403 } });
+    mountForm();
+    await flushPromises();
+
+    await input('name').setValue('X Project');
+    await formEl().trigger('submit');
+    await flushPromises();
+
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain(
+      'プロジェクトを作成できるのは、テナントのオーナーと Admin だけです。',
+    );
+    expect(document.body.textContent).not.toContain('プロジェクトを作成できませんでした');
     expect(navigateMock).not.toHaveBeenCalled();
   });
 });

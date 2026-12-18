@@ -1,15 +1,15 @@
 ---
 title: サービス管理者と監査ログ
-description: テナントを横断するサービス管理者のフラグ、管理者専用 API、管理者操作の監査ログ
+description: テナントを横断するサービス管理者のフラグ、管理者専用 API、管理者とテナントの管理操作の監査ログ
 status: partial
-updated: 2026-11-04
+updated: 2026-12-16
 sidebar:
   order: 4
 ---
 
 ## 概要
 
-この機能は、`users.is_admin` によるテナント横断の全権管理者の識別と、管理者操作を `audit_logs` に記録して検索・閲覧する監査ログからなる。サービス全体を運用する管理者のための機能である。使う表は `users` と `tenants`、`audit_logs`、`system_settings` で、他の機能には依存しない。管理者 API はテナント・プロジェクト・タスクの内容を読むだけで、編集はできない。
+この機能は、`users.is_admin` によるテナント横断の全権管理者の識別と、管理者操作やテナントの管理操作を `audit_logs` に記録して検索・閲覧する監査ログからなる。サービス全体を運用する管理者のための機能で、監査ログだけは、テナントのオーナーと `Admin` も自分のテナントの分を読める。使う表は `users` と `tenants`、`audit_logs`、`system_settings` で、他の機能には依存しない。管理者 API はテナント・プロジェクト・タスクの内容を読むだけで、編集はできない。
 
 ## 振る舞い
 
@@ -106,7 +106,7 @@ flowchart TD
 
 ### 監査ログに記録するアクション
 
-管理者の操作と、本人によるプロフィール更新を記録する。
+管理者の操作と、テナントの管理操作と、本人によるプロフィール更新と、タスクの説明の版の削除を記録する。
 
 | アクション | `resource_type` | トリガー |
 |---|---|---|
@@ -120,9 +120,22 @@ flowchart TD
 | `user.2fa.reset` | `user` | 2FA の強制リセット（管理者操作） |
 | `user.passkey.delete` | `user` | パスキーの強制削除（管理者操作） |
 | `user.oauth.disconnect` | `user` | OAuth 連携の強制解除（管理者操作） |
-| `tenant.delete` | `tenant` | テナントの強制削除（管理者のみ） |
+| `tenant.delete` | `tenant` | オーナーによる削除と、管理者の強制削除 |
+| `tenant.update` | `tenant` | テナントの名前・説明・アイコンの変更。アイコン画像のアップロードを含む |
+| `tenant.require_2fa.update` | `tenant` | 2FA の強制の切り替え |
+| `tenant.drive_quota.update` | `tenant` | Drive の容量の変更 |
+| `tenant.pat.revoke_all` | `tenant` | PAT の一括失効。0 件でも記録する |
+| `tenant.member.add` | `user` | メンバーの追加と、招待の承諾。承諾の操作者は承諾した本人 |
+| `tenant.member.role.change` | `user` | メンバーのロールの変更 |
+| `tenant.member.remove` | `user` | メンバーの除名と、自分での離脱 |
+| `tenant.invitation.create` | `tenant_invitation` | 招待の作成。同じ宛先への作り直しを含む |
+| `tenant.invitation.resend` | `tenant_invitation` | 招待の再送 |
+| `tenant.invitation.revoke` | `tenant_invitation` | 招待の取り消し |
 | `system.settings.update` | `system` | システム設定の変更 |
 | `user.profile.update` | `user` | 本人によるユーザー名・アバターの更新 |
+| `task.description_revision.delete` | `task_description_revision` | [タスクの説明の版](/dev/features/tasks/core#説明文)の削除（`resource_id` は版の ID、`tenant_id` つき） |
+
+テナントの設定とロールの更新は、値が変わらなければ記録しない。部署・役職・チームだけの変更と、招待の辞退も記録しない。
 
 `metadata` の形は `openapi.json` から読めないので、アクションごとに次に示す。`user.2fa.reset` の `metadata` は NULL である。
 
@@ -149,24 +162,52 @@ flowchart TD
 { "provider": "github" }
 
 // tenant.delete
-{ "tenant_name": "Example Corp" }
+{ "tenant_id": "uuid", "tenant_display_id": "example", "tenant_name": "Example Corp" }
+
+// tenant.update（before と after は変わった欄だけ）
+{ "changed_fields": ["name", "icon_url"], "before": { "name": "A" }, "after": { "name": "B" } }
+
+// tenant.require_2fa.update
+{ "before": false, "after": true }
+
+// tenant.drive_quota.update（単位は bytes。null は個別の設定なし）
+{ "before": null, "after": 1073741824 }
+
+// tenant.pat.revoke_all（unbound_count は、ほかのテナントにも結び付いていて結び付きだけを外した数）
+{ "revoked_count": 3, "unbound_count": 1 }
+
+// tenant.member.add / tenant.member.role.change / tenant.member.remove（居ない側は null）
+{ "tenant_id": "uuid", "username": "bob", "before": "Member", "after": "Admin" }
+
+// tenant.member.add（招待の承諾）
+{ "tenant_id": "uuid", "username": "bob", "before": null, "after": "Member", "invitation_id": "uuid", "invited_by": "uuid" }
+
+// tenant.invitation.create / tenant.invitation.resend / tenant.invitation.revoke
+{ "tenant_id": "uuid", "email": "bob@example.com", "role": "Member" }
 
 // system.settings.update
 {
   "changed_fields": ["user_registration_enabled"],
-  "before": { "user_registration_enabled": true, "drive_default_quota_mb": 10240, "drive_system_max_quota_mb": 102400 },
-  "after": { "user_registration_enabled": false, "drive_default_quota_mb": 10240, "drive_system_max_quota_mb": 102400 }
+  "before": { "user_registration_enabled": true, "drive_default_quota_bytes": 10737418240, "drive_system_max_quota_bytes": 107374182400 },
+  "after": { "user_registration_enabled": false, "drive_default_quota_bytes": 10737418240, "drive_system_max_quota_bytes": 107374182400 }
 }
 
 // user.profile.update
 { "changed_fields": ["username"], "username": { "before": "alice", "after": "alice2" } }
+
+// task.description_revision.delete（版の本文は載せない）
+{ "task_id": "uuid", "project_id": "uuid", "revision_created_at": "...", "revision_editor_id": "uuid" }
 ```
+
+メンバー・招待・BOT の記録は `resource_id` がテナントの ID ではないので、テナントの削除で `tenant_id` の列が NULL になっても追えるよう、`metadata` に `tenant_id` を載せる。
+
+`tenant.update` の `icon_url` は `changed_fields` に名前だけを載せ、値は載せない。`description` の前後の値は先頭の 1,000 文字までである。PAT と招待のトークンは、ハッシュや末尾の文字も含めて載せない。
 
 ### 記録のタイミング
 
 操作が成功した後に INSERT する。バリデーションエラーなどの失敗した操作は記録しない。
 
-管理者操作では対象の更新と監査ログの INSERT は別のトランザクションなので、INSERT に失敗すると、操作は成立したまま応答が `500` になる。`user.profile.update` と `tenant.delete` だけは対象の更新・削除と同じトランザクションで記録する。`tenant.delete` は削除より前に INSERT する。
+管理者操作では対象の更新と監査ログの INSERT は別のトランザクションなので、INSERT に失敗すると、操作は成立したまま応答が `500` になる。`user.profile.update`・`task.description_revision.delete` と、`tenant.` で始まるテナントの管理操作は、対象の更新・削除と同じトランザクションで記録する。記録に失敗すれば操作も取り消される。`tenant.delete` は削除より前に INSERT する。
 
 監査ログは追記専用である。更新・削除する API は無く、DB では `app_role` というロールが存在する環境に限り `UPDATE` / `DELETE` を剥奪する。`app_role` は外部プロビジョニング前提で、存在しない環境もある。
 
@@ -200,13 +241,13 @@ flowchart TD
 |---|---|---|---|
 | `id` | UUID | PK | |
 | `actor_id` | UUID | NULL 可, FK users SET NULL | 操作者。NULL はシステムの自動実行 |
-| `actor_type` | VARCHAR | NOT NULL | `user` / `system` |
+| `actor_type` | VARCHAR | NOT NULL, CHECK（`audit_logs_actor_type_check`） | `user` / `system` |
 | `action` | VARCHAR | NOT NULL | ドット記法のアクション名。例は `user.admin.grant` |
-| `resource_type` | VARCHAR | NOT NULL | 対象の種別。`user` / `tenant` / `system` |
+| `resource_type` | VARCHAR | NOT NULL | 対象の種別。`user` / `tenant` / `tenant_invitation` / `system` など |
 | `resource_id` | VARCHAR | NOT NULL | 対象の ID（UUID の文字列など） |
 | `tenant_id` | UUID | NULL 可, FK tenants SET NULL | テナントスコープの操作のみ設定する |
 | `metadata` | JSONB | NULL 可 | 変更前後・補足情報など |
-| `ip_address` | VARCHAR(45) | NULL 可 | `X-Forwarded-For` の先頭、無ければ `X-Real-IP` |
+| `ip_address` | VARCHAR(45) | NULL 可 | `TRUSTED_PROXY_HOPS` で決まる接続元。0 なら TCP の接続元、1 以上なら `X-Forwarded-For` の右からその番目。IP として読めなければ NULL |
 | `user_agent` | VARCHAR | NULL 可 | |
 | `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() | |
 
@@ -215,10 +256,10 @@ flowchart TD
 | 列 | 型 | 既定値 | 説明 |
 |---|---|---|---|
 | `user_registration_enabled` | BOOLEAN | `true` | 新規登録を受け付けるか。パスワードの登録と OAuth の新規作成が参照する |
-| `drive_default_quota_mb` | BIGINT | `10240` | 保存するだけで Drive からは読まない（[未実装と既知の制限](#未実装と既知の制限)の節） |
-| `drive_system_max_quota_mb` | BIGINT | `102400` | 同上 |
+| `drive_default_quota_bytes` | BIGINT | `10737418240` | 単位は bytes。保存するだけで Drive からは読まない（[未実装と既知の制限](#未実装と既知の制限)の節） |
+| `drive_system_max_quota_bytes` | BIGINT | `107374182400` | 単位は bytes。同上 |
 
-3 つの表の定義と監査ログのインデックス・権限は [m20260520000000_initial_schema.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20260520000000_initial_schema.rs) にある。
+3 つの表の定義と監査ログのインデックス・権限は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。
 
 ## API
 
@@ -234,6 +275,7 @@ flowchart TD
 | POST | `/v1/admin/users/{id}/reset-2fa` | 2FA を強制リセットする |
 | DELETE | `/v1/admin/users/{id}/passkeys/{passkey_id}` | パスキーを強制削除する |
 | DELETE | `/v1/admin/users/{id}/oauth/{provider}` | OAuth 連携を強制解除する |
+| GET | `/v1/admin/users/{id}/auth-methods` | パスキーと OAuth 連携の一覧。利用者がいなければ `404` |
 
 テナントと閲覧は次のとおりである。
 
@@ -244,6 +286,8 @@ flowchart TD
 | DELETE | `/v1/admin/tenants/{id}` | テナントを強制削除する |
 | GET | `/v1/admin/tenants/{id}/projects` | テナント配下のプロジェクト一覧（読み取り専用） |
 | GET | `/v1/admin/tenants/{id}/projects/{pid}/tasks` | プロジェクト配下のタスク一覧（読み取り専用）。`id` / `project_id` / `title` のみを返し、削除済みを除く |
+
+`GET /v1/admin/users/{id}/auth-methods` は、パスキーの削除と OAuth 連携の解除に要る `passkey_id` と `provider` を画面が得るための API である。パスキーは `id`・`name`・`created_at`・`last_used_at`、OAuth 連携は `provider`・`provider_login`・`provider_email`・`instance_url`・`created_at` だけを返す。公開鍵・`credential_id`・`sign_count`・トークン・`provider_user_id` は返さない。並びはどちらも `created_at` の昇順である。
 
 監査ログとシステム設定は次のとおりである。
 
@@ -267,7 +311,22 @@ flowchart TD
 | `limit` | int | 既定 50。`1..=200` に補正する |
 | `cursor` | string | ページネーションのカーソル。`created_at` と `id` の複合で、不正なら `400` |
 
-`PATCH /v1/admin/system/settings` の項目は `user_registration_enabled`（既定 `true`）、`drive_default_quota_mb`（既定 `10240`）、`drive_system_max_quota_mb`（既定 `102400`）である。負の値と、`drive_system_max_quota_mb > 0` のときにそれを超える `drive_default_quota_mb` は `400` を返す。値が変わらなければ監査ログを記録しない。
+テナントのオーナーと `Admin` は、自分のテナントの監査ログを次の API で読む。
+
+| メソッド | パス | 説明 |
+|---|---|---|
+| GET | `/v1/tenants/{tenant_id}/audit-logs` | テナントの監査ログの閲覧 |
+
+クエリは `/v1/admin/audit-logs` から `tenant_id` を除いたもので、絞り込み・並び・件数の補正・カーソルの規則も同じである。返すのは、`tenant_id` がパスのテナントと一致し、`action` が `tenant.` か `bot.` で始まる行だけである。テナントの削除は、確定後に `tenant_id` が NULL になるので出ない。`bot.` で始まる行は接続元を記録していないので、`ip_address` と `user_agent` が null になる。
+
+応答の各行は、管理者用の行に次の 2 つの欄を足したものである。どちらも id・ユーザー名・アカウントの種別・アバターの URL だけで、メールアドレスは含まない。
+
+| 欄 | 内容 |
+|---|---|
+| `actor` | 操作者。`actor_id` が無ければ null。除名した人も引ける |
+| `resource_user` | `resource_type` が `user` か `bot` のときの対象。それ以外と、引けないときは null |
+
+`PATCH /v1/admin/system/settings` の項目は `user_registration_enabled`（既定 `true`）、`drive_default_quota_bytes`（既定 `10737418240`）、`drive_system_max_quota_bytes`（既定 `107374182400`）である。容量の 2 項目の単位は bytes である。負の値と、`drive_system_max_quota_bytes > 0` のときにそれを超える `drive_default_quota_bytes` は `400` を返す。この 3 つ以外の項目（古い `drive_default_quota_mb` など）が混ざっていれば `422` を返し、何も変えない。値が変わらなければ監査ログを記録しない。
 
 ## 認可
 
@@ -275,6 +334,7 @@ flowchart TD
 |---|---|---|
 | `/v1/admin/**` のすべて | `is_admin = true` の利用者（`AdminUser`） | セッション専用。PAT・Device Token は不可 |
 | ジョブ管理画面 | 管理者のセッション（`require_admin_session`） | セッション専用 |
+| `/v1/tenants/{tenant_id}/audit-logs` | そのテナントのオーナーと `Admin`。テナントの 2FA の強制も確かめる | セッション専用。PAT・Device Token は不可 |
 
 `AdminUser` は次の順に判定する。
 
@@ -285,17 +345,34 @@ flowchart TD
 
 ## 画面
 
-フロントエンドにあるのは、`GET /v1/auth/me` の応答に含まれる `is_admin` の型だけである。URL は [URL 仕様](/dev/frontend/url-spec)に予定として載っている。
+利用者の認証の復旧と一般登録の設定を扱う画面がある。どのページも `AdminShell`（`apps/frontend/src/components/admin/AdminShell.vue`）で包み、`GET /v1/auth/me` の `is_admin` が `false` なら中身を描かずに案内だけを出す。権限の判定は API の `AdminUser` が行う。
+
+| URL | 内容 |
+|---|---|
+| `/admin/users` | 全利用者の一覧（名前・メール・管理者・停止・2FA）と、利用者の作成のフォーム。作成した利用者はメール確認済みにする |
+| `/admin/users/{id}` | 1 人の利用者の詳細。状態の表示と、管理者権限の付け外し・停止と解除・パスワードリセットメールの送信・2FA の強制リセット・パスキーの削除・OAuth 連携の解除 |
+| `/admin/settings` | 一般の利用者登録（`user_registration_enabled`）の有効と無効 |
+
+テナントの監査ログは、テナント設定の `/{tenant}/settings/audit-logs`（`components/tenants/TenantAuditLogs.vue`）で読む。`AdminShell` では包まない。日時・操作者・操作・対象・変化・IP アドレス・User-Agent を新しい順に並べ、50 件ずつ読み足す。オーナーと `Admin` 以外には案内だけを出し、API を呼ばない。
+
+サービス管理者の画面の決まりは次のとおりである。
+
+- サイドバーには `is_admin` の利用者にだけ「管理」の欄を出し、上の 2 つの一覧へのリンクを置く（`components/sidebar/NavAdmin.vue`）
+- 利用者の詳細の操作は、どれも確認ダイアログを経る。ダイアログには対象の名前とメールを並べ、操作の影響を書く
+- 自分自身の降格と停止のボタンは押せなくする。最後の管理者の降格と停止は API の拒否をそのまま伝える
+- 失敗は操作ごとに `403`・`404`・`409` の文言を分けて出す（`lib/admin-users.ts` の `adminErrorMessage`）
+- 表示中の利用者が変わったら、前の利用者の認証方法と確認待ちの操作を捨てる
 
 ## 未実装と既知の制限
 
-- 管理画面が無い。`/admin` 配下のページも、管理者用のコンポーネントも無い
+- 管理者用の画面のうち、管理者ダッシュボード（`/admin`）、テナントの管理、テナントを横断する監査ログの画面が無い。利用者の強制削除とシステム設定の Drive のクォータも画面から操作できない
+- テナントの監査ログの画面に絞り込みが無い。API では絞り込める
 - 監査ログの保持期間によるアーカイブ・物理削除が無く、行は残り続ける
-- システム設定の `drive_default_quota_mb` / `drive_system_max_quota_mb` は保存されるだけである。Drive の有効クォータは環境変数 `DRIVE_DEFAULT_QUOTA_MB` / `DRIVE_SYSTEM_MAX_QUOTA_MB` だけで決まる（[Drive のクォータ](/dev/features/drive/quota#未実装と既知の制限)）
+- システム設定の `drive_default_quota_bytes` / `drive_system_max_quota_bytes` は保存されるだけである。Drive の有効クォータは環境変数 `DRIVE_DEFAULT_QUOTA_BYTES` / `DRIVE_SYSTEM_MAX_QUOTA_BYTES` だけで決まる（[Drive のクォータ](/dev/features/drive/quota#未実装と既知の制限)）
 
 ### 記録していないアクション
 
-一般の利用者の重要な操作は、`user.profile.update` を除き記録していない。次のアクションは未実装である。
+一般の利用者の重要な操作のうち、次のアクションは未実装である。
 
 | アクション | `resource_type` | 対応する機能 |
 |---|---|---|
@@ -350,3 +427,9 @@ flowchart TD
 | 2026-11-04 | 強制削除で `project_members` の行を消さない | 消すと、その人しか指定されていなかったプロジェクトがメンバー 0 件になり、テナント全体に開放されてしまう |
 | 2026-11-04 | `AdminUser` は有効な Bearer を `401` でなく `403` にする | Desktop は Device Token への `401` を失効とみなしてログアウトする |
 | 2026-11-04 | `tenant.delete` の監査ログを削除と同じトランザクションで、削除より前に INSERT する | 削除の後に同じ `tenant_id` で挿入すると外部キー違反で失敗し、削除が成立したまま `500` になってログも残らない。先に挿入すれば `ON DELETE SET NULL` で確定後に `tenant_id` が NULL になるだけで済む |
+| 2026-11-07 | 管理者向けに対象の認証方法を返す API（`GET /v1/admin/users/{id}/auth-methods`）を足し、秘密値を返さない | パスキーの削除と OAuth 連携の解除には `passkey_id` と `provider` が要るが、管理者が対象の値を知る手段が無かった |
+| 2026-12-03 | 監査ログの接続元を `X-Forwarded-For` の先頭から、信用するプロキシの段数（`TRUSTED_PROXY_HOPS`、既定 0）で右から数えた値に変え、`X-Real-IP` を読まない | 先頭はクライアントが書けるので偽装できた。IP として読めない値は NULL にし、45 文字を超える値で INSERT が失敗しないようにする |
+| 2026-12-16 | テナントの管理操作を、操作と同じトランザクションで監査ログに記録する。招待の再送と承諾も含め、値が変わらない更新は含めない（TASK-736） | テナントの中で誰が設定・メンバー・招待を変えたかが残らなかった。画面から人を入れる方法は招待だけなので、承諾を残さないとほとんどの参加が記録に出ない |
+| 2026-12-16 | テナントの監査ログで、操作者の IP アドレスと User-Agent をオーナーと `Admin` に見せる（TASK-737） | 見慣れない接続元から、アカウントの乗っ取りに気づける |
+| 2026-12-16 | テナントの監査ログの閲覧はセッション専用にする（TASK-737） | `read_api` と `api` はすべての `read:*` を満たすので、スコープを足すと、発行済みのトークンでも招待先のメールアドレスや IP アドレスが読めてしまう |
+| 2026-12-16 | テナントの監査ログに出すのは、`tenant.` と `bot.` で始まる操作だけにする。新しい種類の操作は、明示して足すまで出さない（TASK-737） | `task.description_revision.delete` は一般のメンバーも行い、`Admin` が入れない他人の個人プロジェクトの行も入る |

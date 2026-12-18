@@ -244,8 +244,8 @@ describe('activityLine', () => {
   it('優先度は内部の値を出さず、日本語の名前と色にする', () => {
     expect(line('priority_changed', { from: 'critical_fire', to: 'high' })).toMatchObject({
       label: '優先度',
-      from: { text: '緊急', color: '#dc2626' },
-      to: { text: '高', color: '#f97316' },
+      from: { text: '緊急', color: 'var(--priority-critical-fire)' },
+      to: { text: '高', color: 'var(--priority-high)' },
     });
   });
 
@@ -260,6 +260,23 @@ describe('activityLine', () => {
     ['urgent', 'urgent'],
   ])('優先度 %s を %s と出す', (to, text) => {
     expect(line('priority_changed', { from: 'low', to })).toMatchObject({ to: { text } });
+  });
+
+  it('種別は名前で出し、外したときは「なし」にする', () => {
+    expect(line('task_type_changed', { from: 'タスク', to: 'バグ' })).toEqual({
+      kind: 'change',
+      label: '種別',
+      from: { text: 'タスク' },
+      to: { text: 'バグ' },
+    });
+    expect(line('task_type_changed', { from: 'バグ', to: null })).toEqual({
+      kind: 'change',
+      label: '種別',
+      from: { text: 'バグ' },
+      to: { text: 'なし' },
+    });
+    // 付いていなかった種別を付けるとき、変更前は無い
+    expect(line('task_type_changed', { from: null, to: 'バグ' })).toMatchObject({ from: null });
   });
 
   it.each([
@@ -313,6 +330,30 @@ describe('activityLine', () => {
     });
   });
 
+  it('絵文字を持つラベルは色を出さず、絵文字を名前の前に置く', () => {
+    const lookups = {
+      labels: [
+        { id: 'l1', name: 'デザイン', color: '#e11d48', icon_emoji: '🫟' },
+        { id: 'l2', name: 'bug', color: '#3b82f6', icon_emoji: null },
+      ],
+    };
+    const added = line('label_added', { label_id: 'l1', name: 'デザイン' }, lookups);
+    expect(added).toEqual({
+      kind: 'membership',
+      label: 'ラベル',
+      added: true,
+      value: { text: '🫟 デザイン' },
+    });
+    expect(added.kind === 'membership' && 'color' in added.value).toBe(false);
+    // 対照: 絵文字を持たないラベルは今までどおり名前と色
+    expect(line('label_added', { label_id: 'l2', name: 'bug' }, lookups)).toEqual({
+      kind: 'membership',
+      label: 'ラベル',
+      added: true,
+      value: { text: 'bug', color: '#3b82f6' },
+    });
+  });
+
   it('コミットは短縮 SHA とメッセージを出し、http(s) 以外の URL はリンクにしない', () => {
     const sha = 'a3f92c1e7b81d4000000000000000000000000aa';
     expect(
@@ -353,12 +394,18 @@ describe('activityLine', () => {
     ['task_created', {}, 'タスクを作成'],
     ['archived', {}, 'タスクをアーカイブ'],
     ['comment_edited', {}, 'コメントを編集'],
+    ['description_revision_deleted', { revision_id: 'r1' }, '説明の変更履歴から版を削除'],
     [
       'github_issue_synced',
       { repo_owner: 'acme', repo_name: 'backend', issue_number: 42 },
       'GitHub Issue（acme/backend#42）からタスクを同期',
     ],
     ['github_issue_synced', null, 'GitHub Issueからタスクを同期'],
+    [
+      'github_issue_imported',
+      { repo_owner: 'acme', repo_name: 'backend', issue_number: 42, host: 'forgejo' },
+      'Forgejo Issue（acme/backend#42）からタスクを作成',
+    ],
     [
       'forge_merge_effects_acknowledged',
       { number: 87 },

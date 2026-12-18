@@ -1,3 +1,4 @@
+import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { persistedPinia, seedSettings } from '@/components/settings/__tests__/test-pinia';
@@ -9,11 +10,21 @@ import ExperimentsPage from '../experiments/+Page.vue';
 import PreferencesPage from '../preferences/+Page.vue';
 
 enableAutoUnmount(afterEach);
-beforeEach(() => localStorage.clear());
+beforeEach(() => {
+  localStorage.clear();
+  // 開発者向けの欄が読む GET /me は返さない（取得前の表示のまま）
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(() => new Promise(() => {})),
+  );
+});
+afterEach(() => vi.unstubAllGlobals());
 
 async function mountPage(page: typeof PreferencesPage, path: string) {
   pageContext.urlPathname = path;
-  const wrapper = mount(page, { global: { plugins: [persistedPinia()] } });
+  const wrapper = mount(page, {
+    global: { plugins: [persistedPinia(), [VueQueryPlugin, { queryClient: new QueryClient() }]] },
+  });
   await flushPromises();
   return wrapper;
 }

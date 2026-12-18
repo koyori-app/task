@@ -3,19 +3,15 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, prelude::Uuid};
-
-use sea_orm::{ConnectionTrait, Statement, TransactionTrait};
-
-use common::db::table_exists;
-use entity::{projects, tenants};
+use sea_orm::prelude::Uuid;
 
 use crate::{
-    AppState, error::AppError, extractors::AdminUser, handlers::admin_audit::record_audit,
-    openapi::CrudErrors,
+    AppState, client_ip::ClientIp, error::AppError, extractors::AdminUser,
+    handlers::admin_audit::audit_origin, openapi::CrudErrors,
 };
 use payload::admin_tenants::*;
 use payload::tenants::TenantResponse;
+use service::admin_tenants;
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -35,13 +31,19 @@ pub async fn list_tenants(
     State(state): State<AppState>,
     _admin: AdminUser,
 ) -> Result<Json<AdminTenantListResponse>, AppError> {
-    let tenants = tenants::Entity::find()
-        .order_by_asc(tenants::Column::Name)
-        .all(&state.db)
-        .await?;
-    Ok(Json(AdminTenantListResponse {
-        tenants: tenants.into_iter().map(Into::into).collect(),
-    }))
+    let tenants = admin_tenants::list_all(&state.db)
+        .await?
+        .into_iter()
+        // Owner の行が欠けたテナントは飛ばす（1 件で一覧の全体を落とさない）
+        .filter_map(|(tenant, owner_id)| {
+            let Some(owner_id) = owner_id else {
+                tracing::error!(tenant_id = %tenant.id, "tenant has no owner row");
+                return None;
+            };
+            Some(TenantResponse::from_parts(tenant, owner_id))
+        })
+        .collect();
+    Ok(Json(AdminTenantListResponse { tenants }))
 }
 
 #[axum::debug_handler]
@@ -62,11 +64,9 @@ pub async fn get_tenant(
     _admin: AdminUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<TenantResponse>, AppError> {
-    let tenant = tenants::Entity::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    Ok(Json(tenant.into()))
+    let tenant = service::tenants::find(&state.db, id).await?;
+    let owner_id = crate::auth_helpers::require_tenant_owner_id(&state.db, id).await?;
+    Ok(Json(TenantResponse::from_parts(tenant, owner_id)))
 }
 
 #[axum::debug_handler]
@@ -86,36 +86,17 @@ pub async fn delete_tenant(
     State(state): State<AppState>,
     admin: AdminUser,
     headers: HeaderMap,
+    client_ip: ClientIp,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    let tenant = tenants::Entity::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    // 監査ログを削除より先に書き、同じトランザクションで確定する。
-    // 削除後に消したテナントの ID を `audit_logs.tenant_id`（外部キー）へ入れると違反になる。
-    // 先に書いておけば、削除時に外部キー（ON DELETE SET NULL）がログの tenant_id を NULL にする。
-    // 削除後も追えるよう、テナントの識別情報は metadata に残す。
-    let txn = state.db.begin().await?;
-    record_audit(
-        &txn,
+    admin_tenants::delete(
+        &state.db,
+        state.storage.as_ref(),
+        id,
         admin.user_id,
-        "tenant.delete",
-        "tenant",
-        &id.to_string(),
-        Some(id),
-        Some(serde_json::json!({
-            "tenant_id": id,
-            "tenant_display_id": tenant.display_id,
-            "tenant_name": tenant.name,
-        })),
-        &headers,
+        audit_origin(&headers, &client_ip),
     )
     .await?;
-    tenants::Entity::delete_by_id(id).exec(&txn).await?;
-    txn.commit().await?;
-
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -136,20 +117,8 @@ pub async fn list_tenant_projects(
     _admin: AdminUser,
     Path(tenant_id): Path<Uuid>,
 ) -> Result<Json<AdminProjectListResponse>, AppError> {
-    if tenants::Entity::find_by_id(tenant_id)
-        .one(&state.db)
-        .await?
-        .is_none()
-    {
-        return Err(AppError::NotFound);
-    }
-    let projects = projects::Entity::find()
-        .filter(projects::Column::TenantId.eq(tenant_id))
-        .order_by_asc(projects::Column::Name)
-        .all(&state.db)
-        .await?;
     Ok(Json(AdminProjectListResponse {
-        projects: projects.into_iter().map(Into::into).collect(),
+        projects: admin_tenants::list_projects(&state.db, tenant_id).await?,
     }))
 }
 
@@ -173,40 +142,7 @@ pub async fn list_tenant_project_tasks(
     _admin: AdminUser,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<AdminTaskListResponse>, AppError> {
-    let project_exists = projects::Entity::find_by_id(project_id)
-        .filter(projects::Column::TenantId.eq(tenant_id))
-        .one(&state.db)
-        .await?
-        .is_some();
-    if !project_exists {
-        return Err(AppError::NotFound);
-    }
-    if !table_exists(&state.db, "tasks").await? {
-        return Ok(Json(AdminTaskListResponse { tasks: vec![] }));
-    }
-
-    let sql = "SELECT id, project_id, title FROM tasks
-         WHERE project_id = $1 AND deleted_at IS NULL
-         ORDER BY created_at DESC";
-    let rows = state
-        .db
-        .query_all_raw(Statement::from_sql_and_values(
-            state.db.get_database_backend(),
-            sql,
-            vec![project_id.into()],
-        ))
-        .await?;
-
-    let tasks = rows
-        .into_iter()
-        .filter_map(|row| {
-            Some(AdminTaskRow {
-                id: row.try_get_by_index(0).ok()?,
-                project_id: row.try_get_by_index(1).ok()?,
-                title: row.try_get_by_index(2).ok()?,
-            })
-        })
-        .collect();
-
-    Ok(Json(AdminTaskListResponse { tasks }))
+    Ok(Json(AdminTaskListResponse {
+        tasks: admin_tenants::list_project_tasks(&state.db, tenant_id, project_id).await?,
+    }))
 }

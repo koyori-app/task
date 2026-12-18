@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::{Validate, ValidationError};
 
+use crate::or_unknown::OrUnknown;
 use crate::tenant_members::OrgProfile;
+use crate::tenants::TenantMembershipKind;
+use entity::users::AccountKind;
 
 /// Public user profile — excludes password_hash, sessions_revoked_at, and other secrets.
 #[derive(Debug, Clone, Serialize, ToSchema, serde::Deserialize)]
@@ -13,8 +16,8 @@ pub struct UserResponse {
     #[schema(value_type = String, format = "username")]
     pub username: String,
     #[serde(default = "default_account_kind")]
-    #[schema(required = false)]
-    pub account_kind: String,
+    #[schema(inline, required = false)]
+    pub account_kind: OrUnknown<AccountKind>,
     #[schema(nullable)]
     pub bio: Option<String>,
     #[schema(nullable)]
@@ -27,6 +30,10 @@ pub struct UserResponse {
     pub totp_enabled: bool,
     /// パスワードでサインインできるか。ハッシュを出さずに認証方法の表示を出し分けるために返す。
     pub has_password: bool,
+    /// 開発者モード。有効なとき、画面のメニューに ID のコピーを出す。
+    #[serde(default)]
+    #[schema(required = false)]
+    pub developer_mode: bool,
 }
 
 /// 他リソースのレスポンスに埋め込む軽量なユーザー情報
@@ -36,8 +43,8 @@ pub struct UserSummary {
     pub id: Uuid,
     pub username: String,
     #[serde(default = "default_account_kind")]
-    #[schema(required = false)]
-    pub account_kind: String,
+    #[schema(inline, required = false)]
+    pub account_kind: OrUnknown<AccountKind>,
     #[schema(nullable)]
     pub avatar_url: Option<String>,
 }
@@ -49,8 +56,8 @@ pub struct UserProfileResponse {
     pub id: Uuid,
     pub username: String,
     #[serde(default = "default_account_kind")]
-    #[schema(required = false)]
-    pub account_kind: String,
+    #[schema(inline, required = false)]
+    pub account_kind: OrUnknown<AccountKind>,
     #[schema(nullable)]
     pub bio: Option<String>,
     #[schema(nullable)]
@@ -64,19 +71,27 @@ pub struct UserProfileResponse {
     /// このテナントでのチーム。未設定・客分では null
     #[schema(nullable)]
     pub team: Option<String>,
+    /// このテナントとの関わり方。オーナー・メンバー・客分（Guest）
+    #[schema(schema_with = membership_schema)]
+    pub membership: OrUnknown<TenantMembershipKind>,
 }
 
 impl UserProfileResponse {
-    pub fn from_parts(user: entity::users::Model, org: OrgProfile) -> Self {
+    pub fn from_parts(
+        user: entity::users::Model,
+        org: OrgProfile,
+        membership: TenantMembershipKind,
+    ) -> Self {
         Self {
             id: user.id,
             username: user.username,
-            account_kind: user.account_kind,
+            account_kind: user.account_kind.into(),
             bio: user.bio,
             avatar_url: user.avatar_url,
             department: org.department,
             position: org.position,
             team: org.team,
+            membership: membership.into(),
         }
     }
 }
@@ -86,7 +101,7 @@ impl From<entity::users::Model> for UserSummary {
         Self {
             id: model.id,
             username: model.username,
-            account_kind: model.account_kind,
+            account_kind: model.account_kind.into(),
             avatar_url: model.avatar_url,
         }
     }
@@ -97,7 +112,7 @@ impl From<entity::users::Model> for UserResponse {
         Self {
             id: model.id,
             username: model.username,
-            account_kind: model.account_kind,
+            account_kind: model.account_kind.into(),
             bio: model.bio,
             avatar_url: model.avatar_url,
             email: model.email,
@@ -106,6 +121,7 @@ impl From<entity::users::Model> for UserResponse {
             is_suspended: model.is_suspended,
             totp_enabled: model.totp_enabled,
             has_password: model.password_hash.is_some(),
+            developer_mode: model.developer_mode,
         }
     }
 }
@@ -145,6 +161,15 @@ pub struct UpdateProfileRequest {
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub clear_avatar_url: bool,
+    /// 開発者モード。省略したら変更しない。
+    pub developer_mode: Option<bool>,
+}
+
+/// `membership` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。
+fn membership_schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+    crate::or_unknown::described_schema::<TenantMembershipKind>(
+        "このテナントとの関わり方。オーナー・メンバー・客分（Guest）",
+    )
 }
 
 #[cfg(test)]
@@ -157,7 +182,26 @@ mod tests {
             bio: None,
             avatar_url: avatar_url.map(str::to_owned),
             clear_avatar_url,
+            developer_mode: None,
         }
+    }
+
+    #[test]
+    fn user_response_without_developer_mode_reads_as_false() {
+        let json = serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000001",
+            "username": "alice",
+            "bio": null,
+            "avatar_url": null,
+            "email": "alice@example.com",
+            "email_verified": true,
+            "is_admin": false,
+            "is_suspended": false,
+            "totp_enabled": false,
+            "has_password": true,
+        });
+        let user: UserResponse = serde_json::from_value(json).unwrap();
+        assert!(!user.developer_mode);
     }
 
     #[test]
@@ -196,18 +240,20 @@ mod tests {
 }
 
 /// 種別を返さない旧 API の利用者は人として読む。
-pub(crate) fn default_account_kind() -> String {
-    "human".into()
+pub(crate) fn default_account_kind() -> OrUnknown<AccountKind> {
+    AccountKind::Human.into()
 }
 
 #[cfg(test)]
 mod legacy_kind_tests {
+    use entity::users::AccountKind;
+
     #[test]
     fn legacy_user_summary_defaults_to_human() {
         let user: super::UserSummary = serde_json::from_value(serde_json::json!({
             "id": sea_orm::prelude::Uuid::new_v4(), "username": "legacy", "avatar_url": null
         }))
         .expect("legacy user summary");
-        assert_eq!(user.account_kind, "human");
+        assert_eq!(user.account_kind, AccountKind::Human);
     }
 }

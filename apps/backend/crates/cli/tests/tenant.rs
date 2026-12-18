@@ -8,11 +8,12 @@ mod common;
 use common::*;
 use serde_json::json;
 use std::path::Path;
-use task_cli::config::{ConfigStore, TaskConfig};
+use task_cli::config::ConfigStore;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const ME: &str = "/v1/personal_tokens/me";
+const TENANTS: &str = "/v1/tenants";
 const PERMISSION_DENIED: &str = "Permission denied: insufficient access for this resource";
 
 fn projects_path() -> String {
@@ -81,6 +82,8 @@ async fn an_explicit_tenant_from_config_or_env_skips_the_token_endpoint() {
 
         assert_eq!(harness.run(&["task", "projects", "list"]).await.unwrap(), 0);
         assert_eq!(harness.calls_to(ME).await, 0);
+        // UUID の明示は名前の解決ではない。一覧も引かない
+        assert_eq!(harness.calls_to(TENANTS).await, 0);
     }
 }
 
@@ -116,17 +119,16 @@ async fn list_projects_with_the_env_pair(home: &Path, tenant_env: Option<&'stati
     server.verify().await;
 }
 
-/// URL とトークンが両方 env にあれば、config の tenant_id も見ずにトークンから引く。
-/// env のトークンは別テナントのことが多く、config の tenant_id を残すと毎回 403 になる。
+/// 別のホストの default_tenant は使わない。env の URL の登録に無ければトークンから引く。
 #[tokio::test]
-async fn the_env_url_and_token_ignore_the_config_tenant_and_resolve_it_from_the_token() {
+async fn the_env_url_does_not_take_the_default_tenant_of_another_host() {
     let home = tempfile::tempdir().unwrap();
     ConfigStore::from_home(home.path())
-        .save(&TaskConfig {
-            api_url: Some("http://127.0.0.1:9".into()),
-            token: Some("file-token".into()),
-            tenant_id: Some("88888888-8888-4888-8888-888888888888".into()),
-        })
+        .save(&logged_in(
+            "http://127.0.0.1:9",
+            "file-token",
+            Some("88888888-8888-4888-8888-888888888888"),
+        ))
         .unwrap();
 
     list_projects_with_the_env_pair(home.path(), None).await;
@@ -140,16 +142,183 @@ async fn an_empty_task_tenant_is_resolved_from_the_token() {
     list_projects_with_the_env_pair(home.path(), Some("")).await;
 }
 
-/// 両方が env にあれば config は読まないので、壊れていても接続できる。
+/// 旧形式の設定は、env で URL とトークンを渡していても読まずに止める（要求は送らない）。
 #[tokio::test]
-async fn the_env_url_and_token_connect_even_when_the_config_is_broken() {
+async fn an_old_format_config_stops_even_with_the_env_url_and_token() {
+    let server = MockServer::start().await;
     let home = tempfile::tempdir().unwrap();
     let store = ConfigStore::from_home(home.path());
     std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-    std::fs::write(store.path(), "tenant_id: [invalid-type]\n").unwrap();
-    assert!(store.load().is_err(), "the config must fail to parse");
+    std::fs::write(store.path(), "api_url: https://old.invalid\ntoken: t\n").unwrap();
 
-    list_projects_with_the_env_pair(home.path(), None).await;
+    let uri = server.uri();
+    let context = task_cli::Context::new(store, move |key| match key {
+        "TASK_API_URL" => Some(uri.clone()),
+        "TASK_TOKEN" => Some("env-token".into()),
+        _ => None,
+    });
+    let err = task_cli::run(parse(&["task", "projects", "list"]), &context)
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code, 2);
+    assert!(
+        err.message.contains("uses the old format"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message
+            .contains("task auth login --api-url https://old.invalid"),
+        "{}",
+        err.message
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+const OTHER_TENANT: &str = "88888888-8888-4888-8888-888888888888";
+
+/// 複数のテナントで使えるトークンの `/me` の応答。旧 CLI 向けの `tenant_id` は付かない。
+fn multi_tenant_identity() -> ResponseTemplate {
+    let mut body = token_identity_json();
+    body.as_object_mut().unwrap().remove("tenant_id");
+    body["tenant_ids"] = json!([TENANT, OTHER_TENANT]);
+    ResponseTemplate::new(200).set_body_json(body)
+}
+
+async fn mount_identity(harness: &Harness, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(ME))
+        .respond_with(response)
+        .mount(&harness.server)
+        .await;
+}
+
+/// `GET /v1/tenants` の応答。名前の指定と、候補の表示に使う。
+async fn mount_tenants(harness: &Harness) {
+    Mock::given(method("GET"))
+        .and(path(TENANTS))
+        .respond_with(ResponseTemplate::new(200).set_body_json(tenant_list_json()))
+        .mount(&harness.server)
+        .await;
+}
+
+fn tenant_list_json() -> serde_json::Value {
+    // サーバーの応答は `TenantListItemResponse` なので、CLI が使わない項目も付く
+    json!([
+        {
+            "id": OTHER_TENANT, "display_id": "dmm", "name": "DMM", "description": "",
+            "icon_url": "", "icon_emoji": null, "owner_id": null, "drive_quota_bytes": null,
+            "require_2fa": null, "membership": "Member", "member_role": "Member",
+        },
+        {
+            "id": TENANT, "display_id": "acme", "name": "Acme", "description": "",
+            "icon_url": "", "icon_emoji": null, "owner_id": null, "drive_quota_bytes": null,
+            "require_2fa": null, "membership": "Owner", "member_role": null,
+        },
+    ])
+}
+
+/// 黙って 1 つを選ぶと、別のテナントへ書き込みかねない。明示を求めて止まり、要求は送らない。
+#[tokio::test]
+async fn a_token_bound_to_several_tenants_requires_an_explicit_tenant() {
+    let harness = harness_with(None, &[]).await;
+    mount_identity(&harness, multi_tenant_identity()).await;
+    mount_projects(&harness, project_list()).await;
+    let before = harness.store().load().unwrap();
+
+    let err = harness
+        .run(&["task", "projects", "list"])
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code, 2);
+    assert!(err.message.contains(TENANT), "{}", err.message);
+    assert!(err.message.contains(OTHER_TENANT), "{}", err.message);
+    assert!(err.message.contains("TASK_TENANT"), "{}", err.message);
+    assert_eq!(harness.calls_to(ME).await, 1);
+    assert_eq!(harness.calls_to(&projects_path()).await, 0);
+    assert_eq!(harness.store().load().unwrap(), before);
+}
+
+/// 名前が引けるなら、候補を ID だけでなく名前（slug）つきで並べる。
+#[tokio::test]
+async fn the_several_tenants_error_lists_the_names_when_they_can_be_looked_up() {
+    let harness = harness_with(None, &[]).await;
+    mount_identity(&harness, multi_tenant_identity()).await;
+    mount_tenants(&harness).await;
+
+    let err = harness
+        .run(&["task", "projects", "list"])
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code, 2);
+    assert!(err.message.contains("acme"), "{}", err.message);
+    assert!(err.message.contains("dmm"), "{}", err.message);
+    assert!(err.message.contains(TENANT), "{}", err.message);
+    assert!(err.message.contains(OTHER_TENANT), "{}", err.message);
+    assert_eq!(harness.calls_to(&projects_path()).await, 0);
+}
+
+/// 対照: 同じトークンでも、テナントを明示すれば 1 つに決まり、`/me` は要らない。
+#[tokio::test]
+async fn an_explicit_tenant_selects_one_of_several_without_the_token_endpoint() {
+    let harness = harness_with(None, &[("TASK_TENANT", TENANT)]).await;
+    mount_identity(&harness, multi_tenant_identity()).await;
+    mount_projects(&harness, project_list()).await;
+
+    assert_eq!(harness.run(&["task", "projects", "list"]).await.unwrap(), 0);
+    assert_eq!(harness.calls_to(ME).await, 0);
+    assert_eq!(harness.calls_to(&projects_path()).await, 1);
+}
+
+/// 旧サーバーは `tenant_ids` を返さない。`tenant_id` だけの応答も 1 件として読める。
+#[tokio::test]
+async fn resolves_the_tenant_from_a_server_that_only_reports_tenant_id() {
+    let harness = harness_with(None, &[]).await;
+    let mut body = token_identity_json();
+    body.as_object_mut().unwrap().remove("tenant_ids");
+    mount_identity(&harness, ResponseTemplate::new(200).set_body_json(body)).await;
+    mount_projects(&harness, project_list()).await;
+
+    assert_eq!(harness.run(&["task", "projects", "list"]).await.unwrap(), 0);
+    assert_eq!(harness.calls_to(&projects_path()).await, 1);
+}
+
+/// 版がずれて、CLI が使わない項目（`name` / `user_id` など）が応答に無くても、
+/// テナントの解決は止まらない。止まるのはその項目を読む `auth whoami` だけ。
+#[tokio::test]
+async fn resolves_the_tenant_when_the_token_response_lacks_fields_the_cli_does_not_use() {
+    let harness = harness_with(None, &[]).await;
+    mount_identity(
+        &harness,
+        ResponseTemplate::new(200).set_body_json(json!({ "tenant_ids": [TENANT] })),
+    )
+    .await;
+    mount_projects(&harness, project_list()).await;
+
+    assert_eq!(harness.run(&["task", "projects", "list"]).await.unwrap(), 0);
+    assert_eq!(harness.calls_to(&projects_path()).await, 1);
+}
+
+/// 束縛が空のトークンは、行き先が無いことを伝えて止まる。
+#[tokio::test]
+async fn a_token_without_any_tenant_stops_with_an_explanation() {
+    let harness = harness_with(None, &[]).await;
+    let mut body = token_identity_json();
+    let object = body.as_object_mut().unwrap();
+    object.remove("tenant_id");
+    object.insert("tenant_ids".into(), json!([]));
+    mount_identity(&harness, ResponseTemplate::new(200).set_body_json(body)).await;
+
+    let err = harness
+        .run(&["task", "projects", "list"])
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.message, "The token is not bound to any tenant");
+    assert_eq!(harness.calls_to(&projects_path()).await, 0);
 }
 
 #[tokio::test]
@@ -242,15 +411,23 @@ async fn a_forbidden_response_names_the_explicit_tenant_to_remove() {
     let cases: [(Harness, &str); 2] = [
         (
             harness_with(Some(TENANT), &[]).await,
-            "tenant_id is set in config; if the token belongs to another tenant, run `task config unset tenant_id`",
+            "; if the token cannot be used in that tenant, run `task config unset default_tenant`",
         ),
         // env は config に勝つので、両方あれば env の解除を案内する
         (
             harness_with(Some(TENANT), &[("TASK_TENANT", TENANT)]).await,
-            "tenant_id is set by TASK_TENANT; if the token belongs to another tenant, unset it",
+            "The tenant was chosen by TASK_TENANT; if the token cannot be used in that tenant, unset TASK_TENANT",
         ),
     ];
     for (harness, hint) in cases {
+        let hint = if hint.starts_with(';') {
+            format!(
+                "The tenant was chosen by {}{hint}",
+                harness.store().path().display()
+            )
+        } else {
+            hint.to_string()
+        };
         mount_projects(&harness, ResponseTemplate::new(403)).await;
 
         let err = harness
@@ -335,13 +512,107 @@ async fn local_commands_work_without_any_connection_settings() {
 
     for args in [
         &["task", "config", "list"][..],
-        &["task", "config", "set", "tenant_id", TENANT],
-        &["task", "config", "get", "tenant_id"],
-        &["task", "config", "unset", "tenant_id"],
-        &["task", "auth", "token", "token-1"],
+        &["task", "config", "get", "default_host"],
+        &[
+            "task",
+            "config",
+            "set",
+            "default_host",
+            "http://127.0.0.1:9",
+            "--no-verify",
+        ],
+        &["task", "config", "set", "default_tenant", TENANT],
+        &["task", "config", "get", "default_tenant"],
+        &["task", "config", "unset", "default_tenant"],
         &["task", "auth", "logout"],
+        &["task", "config", "unset", "default_host"],
     ] {
         let code = task_cli::run(parse(args), &context).await.unwrap();
         assert_eq!(code, 0, "{args:?}");
     }
+}
+
+/// テナントは名前（slug）でも指せる。ID に直してから、そのテナントのパスを叩く。
+#[tokio::test]
+async fn a_tenant_name_is_resolved_to_its_id() {
+    for harness in [
+        harness_with(None, &[("TASK_TENANT", "acme")]).await,
+        harness_with(Some("acme"), &[]).await,
+        // 大文字小文字は区別しない（完全一致が無いときだけ）
+        harness_with(None, &[("TASK_TENANT", "ACME")]).await,
+    ] {
+        mount_tenants(&harness).await;
+        mount_projects(&harness, project_list()).await;
+
+        assert_eq!(harness.run(&["task", "projects", "list"]).await.unwrap(), 0);
+
+        assert_eq!(harness.calls_to(&projects_path()).await, 1);
+        assert_eq!(harness.calls_to(TENANTS).await, 1);
+        assert_eq!(harness.calls_to(ME).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_tenant_name_lists_the_usable_tenants() {
+    let harness = harness_with(None, &[("TASK_TENANT", "nope")]).await;
+    mount_tenants(&harness).await;
+    mount_projects(&harness, project_list()).await;
+
+    let err = harness
+        .run(&["task", "projects", "list"])
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code, 2);
+    for expected in ["nope", "acme", "dmm", TENANT, OTHER_TENANT] {
+        assert!(err.message.contains(expected), "{}", err.message);
+    }
+    assert_eq!(harness.calls_to(&projects_path()).await, 0);
+}
+
+/// 名前の解決には `read:tenant` が要る。無いときは UUID を使う案内を出し、
+/// 「tenant を外す」案内（束縛の食い違いの話）は付けない。
+#[tokio::test]
+async fn a_tenant_name_without_the_tenant_scope_points_at_the_uuid() {
+    let harness = harness_with(None, &[("TASK_TENANT", "acme")]).await;
+    Mock::given(method("GET"))
+        .and(path(TENANTS))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&harness.server)
+        .await;
+    mount_projects(&harness, project_list()).await;
+
+    let err = harness
+        .run(&["task", "projects", "list"])
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.exit_code, 4);
+    assert!(err.message.contains("read:tenant"), "{}", err.message);
+    assert!(err.message.contains("UUID"), "{}", err.message);
+    assert!(
+        !err.message.contains("The tenant was chosen by"),
+        "{}",
+        err.message
+    );
+    assert_eq!(harness.calls_to(&projects_path()).await, 0);
+}
+
+/// `tenants list` はテナントを引かずに、トークンで使えるテナントの ID と名前を出す。
+#[tokio::test]
+async fn tenants_list_prints_ids_and_names_without_resolving_a_tenant() {
+    let harness = harness_with(None, &[]).await;
+    mount_tenants(&harness).await;
+
+    assert_eq!(harness.run(&["task", "tenants", "list"]).await.unwrap(), 0);
+    assert_eq!(
+        harness
+            .run(&["task", "--json", "tenants", "list"])
+            .await
+            .unwrap(),
+        0
+    );
+
+    assert_eq!(harness.calls_to(ME).await, 0);
+    assert_eq!(harness.calls_to(TENANTS).await, 2);
 }

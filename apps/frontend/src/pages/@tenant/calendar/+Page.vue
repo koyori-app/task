@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { LazyTaskDetailOverlay as TaskDetailOverlay } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
 import { ChevronLeft, ChevronRight, Loader2 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
@@ -9,7 +10,6 @@ import { usePageContext } from 'vike-vue/usePageContext';
 
 import CalendarTimeline from '@/components/calendar/CalendarTimeline.vue';
 import { popOverlayParent, pushOverlayParent } from '@/components/tasks/overlay-parent-stack';
-import TaskDetailOverlay from '@/components/tasks/TaskDetailOverlay.vue';
 import type { TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
 import { Button, Dropdown, type DropdownItem } from '@koyori-app/ui-vue';
 import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
@@ -150,6 +150,24 @@ watch(
 // カレンダーはテナント横断なので、プロジェクトは seq key（KEY-N）の KEY から取る
 const overlayProjectKey = computed(() => overlayTaskSeqKey.value?.replace(/-\d+$/, '') ?? '');
 
+// 同じページへのクライアント遷移（サイドバーのカレンダーを押す・戻る等）ではページが作り直されない
+// ので、URL を読み直して状態を合わせる。今の状態と同じ項目は入れない（ガントと同じ）
+watch(
+  () => pageContext.urlParsed?.searchAll,
+  (searchAll) => {
+    const next = parseCalendarUrlState(searchAll, today);
+    if (next.from !== from.value) from.value = next.from;
+    if (next.memberIds.join('\n') !== memberIds.value.join('\n')) memberIds.value = next.memberIds;
+    if (next.projectIds.join('\n') !== projectIds.value.join('\n')) {
+      projectIds.value = next.projectIds;
+    }
+    if (next.selected !== selectedTaskId.value) {
+      overlayParentStack.value = [];
+      selectedTaskId.value = next.selected;
+    }
+  },
+);
+
 function openTask(task: ScheduleTask) {
   if (!canInline.value) {
     void navigate(taskDetailHref(tenantDisplayId.value, task.project.key, task.seq_id));
@@ -204,7 +222,6 @@ function retryFailed() {
   <div class="flex w-full min-w-0 flex-col gap-4">
     <div>
       <h1 class="text-2xl font-semibold tracking-tight">カレンダー</h1>
-      <p class="text-sm text-muted-foreground">メンバーごとのタスクの予定（2 週間）</p>
     </div>
 
     <div class="flex flex-wrap items-center gap-2">

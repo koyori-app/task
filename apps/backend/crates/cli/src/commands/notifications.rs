@@ -48,11 +48,13 @@ pub async fn run(
             project,
             in_app,
             email,
+            discord_mention,
         } => {
             // 綴り違いは送る前に弾く。サーバーの検証に任せると、どの値が未知なのかが
             // 応答から読み取りにくい（`review` の絞り込みと同じ流儀）
             let in_app = parse_event_types(in_app.as_deref(), "--in-app")?;
             let email = parse_event_types(email.as_deref(), "--email")?;
+            let project = context.project(project)?;
             // UUID はプロジェクト API（`read:project`）を経ずにそのまま渡す。
             // 設定 API は `read:task` / `write:task` だけで通るので、キーを引くときだけ余計に要る。
             // 接続前に分けるのは、UUID ならテナントも要らず `/me` を叩かずに済むため
@@ -73,7 +75,7 @@ pub async fn run(
             ];
             let current: NotificationSettingsResponse = api.get(&path, &[]).await?;
             // 指定の無い側は現在値を保つ。片方だけ渡したときに、もう片方を空にしない
-            let settings = if in_app.is_none() && email.is_none() {
+            let settings = if in_app.is_none() && email.is_none() && discord_mention.is_none() {
                 current
             } else {
                 api.put(
@@ -81,6 +83,7 @@ pub async fn run(
                     &UpdateNotificationSettingsRequest {
                         email_events: email.unwrap_or(current.email_events),
                         in_app_events: in_app.unwrap_or(current.in_app_events),
+                        discord_mention,
                     },
                 )
                 .await?

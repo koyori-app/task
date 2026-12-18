@@ -8,10 +8,12 @@
 use std::io::Read;
 use std::process::Stdio;
 
+use common::forge_repo::{OwnerShape, split_repo};
 use entity::review_findings::{FindingSeverity, FindingState};
 use payload::reviews::{
-    CreateFindingInput, CreateReviewRequest, FindingResponse, ReviewDetailResponse, ReviewResponse,
-    ReviewSummaryResponse, UpdateFindingStateRequest,
+    CarryOverReviewRequest, CarryOverReviewResponse, CreateFindingInput, CreateReviewRequest,
+    CrossTenantReviewedPullRequestsResponse, FindingResponse, ReviewDetailResponse, ReviewResponse,
+    ReviewSummaryResponse, ReviewedPrState, UpdateFindingContentRequest, UpdateFindingStateRequest,
 };
 use sea_orm::Iterable;
 use serde::Serialize;
@@ -20,17 +22,112 @@ use validator::{Validate, ValidationError, ValidationErrors, ValidationErrorsKin
 
 use crate::Context;
 use crate::cli::ReviewCommand;
+use crate::commands::tasks::{check_limit, offset_for, page_summary};
 use crate::error::{CliError, Result};
 use crate::output::{OutputOptions, print};
-use crate::resolve::resolve_project;
+use crate::resolve::{is_uuid, resolve_project, resolve_project_key};
+use crate::text_input::resolve_body;
 
 /// 実行後に呼び出し側へ返す終了コード。ゲートは通してよい理由が揃わなければ 1 で終わる。
 pub async fn run(context: &Context, command: ReviewCommand, output: OutputOptions) -> Result<i32> {
     match command {
+        ReviewCommand::PullRequests {
+            project,
+            state,
+            unresolved,
+            author,
+            limit,
+            page,
+        } => {
+            let state = validate_csv(state.as_deref(), &ReviewedPrState::ALL, "state")?;
+            let limit = check_limit(limit, 200)?;
+            let offset = offset_for(page, limit)?;
+            // テナント横断の一覧なので、絞り込みは明示の `--tenant` だけ（TASK_TENANT と
+            // `.koyori-task.yaml` の `tenant` は使わない）
+            let tenant = context.tenant_flag().map(str::to_owned);
+            let (api, tenant_id, project_id) = match (tenant, project) {
+                (None, Some(key)) if !is_uuid(&key) => {
+                    let api = context.connect().await?;
+                    let project = resolve_project(&api, &key).await?;
+                    let tenant_id = api.tenant_id().to_owned();
+                    (api, Some(tenant_id), Some(project.id.to_string()))
+                }
+                (tenant, project) => {
+                    let api = context.connect_token_only()?;
+                    let tenant_id = match tenant {
+                        Some(tenant) => Some(api.resolve_tenant_arg(&tenant).await?),
+                        None => None,
+                    };
+                    let project_id = match (&tenant_id, project) {
+                        (Some(tenant_id), Some(key)) if !is_uuid(&key) => Some(
+                            resolve_project_key(&api, tenant_id, &key)
+                                .await?
+                                .id
+                                .to_string(),
+                        ),
+                        (_, project) => project,
+                    };
+                    (api, tenant_id, project_id)
+                }
+            };
+            let mut query = vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+            query.extend(
+                [
+                    ("tenant_id", tenant_id),
+                    ("project_id", project_id),
+                    ("state", state),
+                    ("unresolved", unresolved.map(|value| value.to_string())),
+                    ("author", author),
+                ]
+                .into_iter()
+                .filter_map(|(key, value)| Some((key, value?))),
+            );
+            let response: CrossTenantReviewedPullRequestsResponse = api
+                .get(&["v1", "users", "me", "reviews", "pull-requests"], &query)
+                .await?;
+            if output.json {
+                print(&response, output);
+            } else {
+                let shown = response.pull_requests.len();
+                for row in response.pull_requests {
+                    let pr = row.pull_request;
+                    let rounds = if pr.rounds == 0 {
+                        "-".to_string()
+                    } else {
+                        format!("R{}", pr.rounds)
+                    };
+                    let title = pr
+                        .pr_title
+                        .unwrap_or_default()
+                        .replace(['\r', '\n', '\t'], " ");
+                    println!(
+                        "{}/{}\tPR #{}\t{}\t{rounds}\tunresolved={}\tblocking={}\tfixed={}\t{}\t{title}",
+                        row.tenant.display_id,
+                        row.project.key,
+                        pr.pr_number,
+                        pr.state,
+                        pr.unresolved,
+                        pr.blocking,
+                        pr.unresolved_fixed,
+                        pr.repository.as_deref().unwrap_or("-"),
+                    );
+                }
+                println!(
+                    "{}",
+                    page_summary(
+                        shown,
+                        response.total,
+                        page,
+                        offset.saturating_add(shown as u64) < response.total
+                    )
+                );
+            }
+        }
         ReviewCommand::Submit { file, project, pr } => {
             let pr = pr.as_deref().map(parse_pr_number).transpose()?;
             let payload = parse_submit_payload(&read_json_input(&file)?, pr)?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
+            let project = context.project(project)?;
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
             let created: ReviewDetailResponse = api
@@ -48,15 +145,62 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
                 .await?;
             print(&created, output);
         }
+        ReviewCommand::CarryOver {
+            project,
+            from_pr,
+            to_pr,
+            from_repo,
+            from_host,
+            from_host_url,
+        } => {
+            let from_pr = parse_pr_flag("--from-pr", &from_pr)?;
+            let to_pr = parse_pr_flag("--to-pr", &to_pr)?;
+            let from_repo =
+                validate_repo_flag("--from-repo", from_repo.as_deref(), from_host.as_deref())?;
+            // 元のリポジトリを指していなければ、サーバーは現在の連携先と見る。
+            // 同じ PR 番号はその場合だけ「同じ PR」になる（明示した別リポジトリなら通る）
+            if from_pr == to_pr && from_repo.is_none() {
+                return Err(CliError::validation(
+                    "--from-pr and --to-pr must be different pull requests".to_string(),
+                ));
+            }
+            // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
+            let project = context.project(project)?;
+            let api = &context.connect().await?;
+            let project = resolve_project(api, &project).await?;
+            let carried: CarryOverReviewResponse = api
+                .post(
+                    &[
+                        "v1",
+                        "tenants",
+                        api.tenant_id(),
+                        "projects",
+                        &project.id.to_string(),
+                        "reviews",
+                        "carry-over",
+                    ],
+                    &CarryOverReviewRequest {
+                        from_pr_number: from_pr,
+                        from_repo,
+                        from_host,
+                        from_host_url,
+                        to_pr_number: to_pr,
+                    },
+                )
+                .await?;
+            print(&carried, output);
+        }
         ReviewCommand::List {
             project,
             pr,
             repo,
+            host,
+            host_url,
             state,
             severity,
         } => {
             let pr = parse_pr_number(&pr)?;
-            let repo = validate_repo(repo.as_deref())?;
+            let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             let state = validate_csv(
                 state.as_deref(),
                 &FindingState::iter().collect::<Vec<_>>(),
@@ -68,11 +212,14 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
                 "severity",
             )?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
+            let project = context.project(project)?;
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
 
             let mut query = vec![("pr", pr.to_string())];
             push_optional(&mut query, "repo", repo);
+            push_optional(&mut query, "host", host);
+            push_optional(&mut query, "host_url", host_url);
             push_optional(&mut query, "state", state);
             push_optional(&mut query, "severity", severity);
 
@@ -97,15 +244,24 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
                 }
             }
         }
-        ReviewCommand::Rounds { project, pr, repo } => {
+        ReviewCommand::Rounds {
+            project,
+            pr,
+            repo,
+            host,
+            host_url,
+        } => {
             let pr = parse_pr_number(&pr)?;
-            let repo = validate_repo(repo.as_deref())?;
+            let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
+            let project = context.project(project)?;
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
 
             let mut query = vec![("pr", pr.to_string())];
             push_optional(&mut query, "repo", repo);
+            push_optional(&mut query, "host", host);
+            push_optional(&mut query, "host_url", host_url);
 
             let rounds: Vec<ReviewResponse> = api
                 .get(
@@ -136,6 +292,7 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
         } => {
             let state = parse_state(&state)?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
+            let project = context.project(project)?;
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
             let updated: FindingResponse = api
@@ -154,22 +311,79 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
                 .await?;
             print(&updated, output);
         }
+        ReviewCommand::Edit {
+            id,
+            project,
+            title,
+            body,
+            body_file,
+            file,
+            clear_file,
+            line,
+            clear_line,
+        } => {
+            let request = UpdateFindingContentRequest {
+                // 重大度は直せない（旗も持たない）。送らなければ API も断らない
+                severity: None,
+                title,
+                body: resolve_body(body, body_file, "finding body")?,
+                // 消すのは明示の旗だけ。空文字を「消す」と読むと、打ち間違いで位置が消える
+                file: if clear_file {
+                    Some(None)
+                } else {
+                    file.map(Some)
+                },
+                line: if clear_line {
+                    Some(None)
+                } else {
+                    line.as_deref()
+                        .map(|raw| parse_pr_flag("--line", raw).map(Some))
+                        .transpose()?
+                },
+            };
+            check_content_rules(&request)?;
+            // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
+            let project = context.project(project)?;
+            let api = &context.connect().await?;
+            let project = resolve_project(api, &project).await?;
+            let updated: FindingResponse = api
+                .patch(
+                    &[
+                        "v1",
+                        "tenants",
+                        api.tenant_id(),
+                        "projects",
+                        &project.id.to_string(),
+                        "review-findings",
+                        &id,
+                        "content",
+                    ],
+                    &request,
+                )
+                .await?;
+            print(&updated, output);
+        }
         ReviewCommand::Summary {
             project,
             pr,
             repo,
+            host,
+            host_url,
             head,
             no_head_check,
             allow_unlinked,
         } => {
             let pr = parse_pr_number(&pr)?;
-            let repo = validate_repo(repo.as_deref())?;
+            let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
+            let project = context.project(project)?;
             let api = &context.connect().await?;
             let project = resolve_project(api, &project).await?;
 
             let mut query = vec![("pr", pr.to_string())];
             push_optional(&mut query, "repo", repo);
+            push_optional(&mut query, "host", host);
+            push_optional(&mut query, "host_url", host_url);
 
             let summary: ReviewSummaryResponse = api
                 .get(
@@ -231,11 +445,16 @@ fn push_optional(
 }
 
 fn parse_pr_number(raw: &str) -> Result<i32> {
+    parse_pr_flag("--pr", raw)
+}
+
+/// PR 番号のフラグを検証する。メッセージにはどのフラグが誤りかを入れる。
+fn parse_pr_flag(flag: &str, raw: &str) -> Result<i32> {
     raw.parse::<i32>()
         .ok()
         .filter(|value| *value >= 1)
         .ok_or_else(|| {
-            CliError::validation(format!("--pr must be a positive integer (got: {raw})"))
+            CliError::validation(format!("{flag} must be a positive integer (got: {raw})"))
         })
 }
 
@@ -279,16 +498,23 @@ fn validate_csv<T: Spelled + Copy>(
 /// 連携を差し替えると旧リポジトリのラウンドが既定の視界から外れるので、過去の
 /// 連携先を明示して読めるようにする。空文字は「連携を張る前に溜めたラウンド」を指す
 /// （サーバーが空文字列で控えている）ため、未指定に丸めない。
-fn validate_repo(raw: Option<&str>) -> Result<Option<String>> {
+///
+/// owner の形は `host` で決まる。`gitlab` なら入れ子の名前空間（`group/sub/name`）を許し、
+/// ほか（未指定を含む）は一段の `owner/name` だけ。
+fn validate_repo(raw: Option<&str>, host: Option<&str>) -> Result<Option<String>> {
+    validate_repo_flag("--repo", raw, host)
+}
+
+/// [`validate_repo`] の本体。メッセージにはどのフラグが誤りかを入れる。
+fn validate_repo_flag(flag: &str, raw: Option<&str>, host: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = raw else { return Ok(None) };
     let value = raw.trim();
     if value.is_empty() {
         return Ok(Some(String::new()));
     }
-    let parts: Vec<&str> = value.split('/').collect();
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+    if split_repo(value, OwnerShape::for_host(host)).is_none() {
         return Err(CliError::validation(format!(
-            "--repo must be owner/name, or \"\" for rounds recorded before the integration (got: {raw})"
+            "{flag} must be owner/name, or \"\" for rounds recorded before the integration (got: {raw})"
         )));
     }
     Ok(Some(value.to_string()))
@@ -349,7 +575,8 @@ pub fn parse_submit_payload(
             .and_then(Value::as_str)
             .unwrap_or_default();
         return Err(CliError::validation(format!(
-            "`head_sha` must be the full 40-character commit SHA (got: {raw})"
+            "`head_sha` must be {} (got: {raw})",
+            common::validation::COMMIT_SHA_EXPECTED
         )));
     }
 
@@ -391,6 +618,24 @@ fn check_payload_rules(request: &CreateReviewRequest) -> Result<()> {
     collect_violations(&errors, "", &mut lines);
     Err(CliError::validation(format!(
         "review JSON does not satisfy the API's limits:\n{}",
+        lines.join("\n")
+    )))
+}
+
+/// 直しの要求を送る前に、API と同じ規則（[`UpdateFindingContentRequest`] の検証）で見る。
+fn check_content_rules(request: &UpdateFindingContentRequest) -> Result<()> {
+    let Err(errors) = request.validate() else {
+        return Ok(());
+    };
+    let mut lines = Vec::new();
+    collect_violations(&errors, "", &mut lines);
+    // 欄をまたぐ規則（直す欄が無い・file と line の上限）は欄の名を持たないので、文だけを出す
+    let lines: Vec<String> = lines
+        .into_iter()
+        .map(|line| line.replacen("  __all__: ", "  ", 1))
+        .collect();
+    Err(CliError::validation(format!(
+        "the edit does not satisfy the API's limits:\n{}",
         lines.join("\n")
     )))
 }
@@ -497,7 +742,7 @@ fn format_finding(finding: &FindingResponse) -> String {
         (Some(file), None) => format!(" {file}"),
         (None, _) => String::new(),
     };
-    format!(
+    let mut line = format!(
         "{}\t{:<6}\t{:<8}\tR{}\t{}{}",
         finding.id,
         finding.severity.as_str().to_uppercase(),
@@ -505,17 +750,41 @@ fn format_finding(finding: &FindingResponse) -> String {
         finding.round,
         finding.title,
         location,
-    )
+    );
+    if let Some(source) = finding.carried_from_finding_id {
+        line.push_str(&format!("\tcarried from finding {source}"));
+    }
+    if let Some(edited_at) = finding.edited_at {
+        line.push_str(&format!(
+            "\tedited {}",
+            edited_at.format("%Y-%m-%d %H:%M UTC")
+        ));
+    }
+    line
 }
 
 fn format_round(round: &ReviewResponse) -> String {
-    format!(
+    let mut line = format!(
         "R{}\t{}\t{}\t{} findings",
         round.round,
         &round.head_sha[..round.head_sha.len().min(12)],
         round.reviewer.username,
-        round.finding_count,
-    )
+        round.finding_count
+    );
+    if let Some(actor) = &round.carried_by {
+        if let Some(from) = &round.carried_from {
+            line.push_str(&format!(
+                "\tcarried from PR #{} R{} by {}",
+                from.pr_number, from.round, actor.username
+            ));
+        } else {
+            line.push_str(&format!(
+                "\tcarried from deleted round by {}",
+                actor.username
+            ));
+        }
+    }
+    line
 }
 
 /// 照合する HEAD。`--head` があればそれ、無ければ実行ディレクトリの HEAD。
@@ -620,6 +889,12 @@ impl Spelled for FindingState {
     }
 }
 
+impl Spelled for ReviewedPrState {
+    fn spelling(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
 fn join<T: Spelled>(values: &[T]) -> String {
     values
         .iter()
@@ -635,7 +910,7 @@ mod tests {
     use payload::reviews::SeverityStateCount;
     use serde_json::json;
 
-    /// 40 桁の小文字 16 進。ゲートが厳密一致で比べるので、短縮 SHA は投入時に弾かれる。
+    /// 40 桁の小文字 16 進（SHA-1）。ゲートが厳密一致で比べるので、短縮 SHA は投入時に弾かれる。
     const HEAD_SHA: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
 
     fn valid_round() -> Value {
@@ -654,6 +929,15 @@ mod tests {
     }
 
     #[test]
+    fn carried_findings_show_the_source() {
+        let mut copied = finding(None, None);
+        let source = uuid::Uuid::new_v4();
+        copied.carried_from_finding_id = Some(source);
+        assert!(format_finding(&copied).contains(&format!("carried from finding {source}")));
+        assert!(!format_finding(&finding(None, None)).contains("carried from"));
+    }
+
+    #[test]
     fn turns_a_valid_round_into_the_api_request() {
         let payload = parse_submit_payload(&valid_round(), None).unwrap();
 
@@ -664,6 +948,21 @@ mod tests {
         assert_eq!(payload.findings[0].severity, FindingSeverity::Medium);
         assert_eq!(payload.findings[0].file.as_deref(), Some("src/App.vue"));
         assert_eq!(payload.findings[0].line, Some(42));
+    }
+
+    /// SHA-256 の repo の 64 桁も受ける。前後の空白（`git rev-parse` の改行など）は落とす
+    #[test]
+    fn accepts_a_sha_256_head_sha_and_trims_it() {
+        let sha256 = HEAD_SHA.repeat(2)[..64].to_string();
+        for raw in [
+            sha256.clone(),
+            format!("{sha256}\n"),
+            format!("{HEAD_SHA}\n"),
+        ] {
+            let payload = parse_submit_payload(&json!({ "pr": 1, "head_sha": raw }), None)
+                .unwrap_or_else(|err| panic!("{raw:?}: {}", err.message));
+            assert_eq!(payload.head_sha, raw.trim(), "{raw:?}");
+        }
     }
 
     #[test]
@@ -696,17 +995,27 @@ mod tests {
     /// なので書き間違えやすく、通してしまうとそのラウンドは指摘を全部解消しても
     /// 抜けられない（「同じ commit に見えるのに再レビューが要る」と出る）。
     #[test]
-    fn rejects_a_head_sha_that_is_not_forty_lowercase_hex_digits() {
-        for sha in [
+    fn rejects_a_head_sha_that_is_not_40_or_64_lowercase_hex_digits() {
+        let digits = |len: usize| HEAD_SHA.repeat(2)[..len].to_string();
+        let mut cases: Vec<String> = [
             "60cdd77",                                   // 短縮 SHA
             "60CDD7795F94FA4E4148CE996C2EFB4C363E3F5E",  // 大文字
             "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e0", // 41 桁
             "zzcdd7795f94fa4e4148ce996c2efb4c363e3f5e",  // 16 進でない文字
-        ] {
+        ]
+        .iter()
+        .map(|sha| sha.to_string())
+        .collect();
+        // SHA-1 と SHA-256 の桁数の前後
+        cases.extend([39, 41, 63, 65].map(digits));
+        cases.push(digits(64).to_uppercase());
+        // 二つの SHA が改行で区切られたものは、前後の空白を落としても一つの SHA ではない
+        cases.push(format!("{HEAD_SHA}\n{HEAD_SHA}"));
+        for sha in cases {
             let err = parse_submit_payload(&json!({ "pr": 1, "head_sha": sha }), None).unwrap_err();
             assert!(
                 err.message
-                    .contains("must be the full 40-character commit SHA"),
+                    .contains("must be the full commit SHA (40 or 64 lowercase hex characters)"),
                 "{sha}: {}",
                 err.message
             );
@@ -947,22 +1256,60 @@ mod tests {
 
     #[test]
     fn accepts_owner_name_and_the_empty_repository_but_nothing_else() {
-        assert_eq!(
-            validate_repo(Some("acme/old")).unwrap().as_deref(),
-            Some("acme/old")
-        );
-        // 連携を張る前に溜めたラウンドは空文字で指す。未指定に丸めると到達手段が無くなる
-        assert_eq!(validate_repo(Some("")).unwrap().as_deref(), Some(""));
-        assert_eq!(validate_repo(None).unwrap(), None);
+        // 一段のホスト（未指定・github・forgejo）は今までどおり owner/name だけ
+        for host in [None, Some("github"), Some("forgejo")] {
+            assert_eq!(
+                validate_repo(Some("acme/old"), host).unwrap().as_deref(),
+                Some("acme/old"),
+                "{host:?}"
+            );
+            // 連携を張る前に溜めたラウンドは空文字で指す。未指定に丸めると到達手段が無くなる
+            assert_eq!(validate_repo(Some(""), host).unwrap().as_deref(), Some(""));
+            assert_eq!(validate_repo(None, host).unwrap(), None);
 
-        for value in ["acme", "acme/", "/old", "acme/old/extra"] {
-            let err = validate_repo(Some(value)).unwrap_err();
+            for value in ["acme", "acme/", "/old", "acme/old/extra", "acme//old"] {
+                let err = validate_repo(Some(value), host).unwrap_err();
+                assert!(
+                    err.message.starts_with("--repo must be owner/name"),
+                    "{value} {host:?}"
+                );
+                assert_eq!(err.exit_code, 2, "{value}");
+            }
+        }
+    }
+
+    #[test]
+    fn gitlab_host_accepts_a_nested_namespace() {
+        let gitlab = Some("gitlab");
+        for value in ["group/app", "group/sub/app", "Group/Sub/App"] {
+            assert_eq!(
+                validate_repo(Some(value), gitlab).unwrap().as_deref(),
+                Some(value)
+            );
+        }
+        for value in [
+            "app",
+            "group/",
+            "/app",
+            "group//app",
+            "group/../app",
+            "group/s b/app",
+        ] {
+            let err = validate_repo(Some(value), gitlab).unwrap_err();
             assert!(
                 err.message.starts_with("--repo must be owner/name"),
                 "{value}"
             );
-            assert_eq!(err.exit_code, 2, "{value}");
         }
+        // --from-repo は --from-host で形が決まる
+        assert_eq!(
+            validate_repo_flag("--from-repo", Some("group/sub/app"), gitlab)
+                .unwrap()
+                .as_deref(),
+            Some("group/sub/app")
+        );
+        let err = validate_repo_flag("--from-repo", Some("group/sub/app"), None).unwrap_err();
+        assert!(err.message.starts_with("--from-repo must be owner/name"));
     }
 
     fn summary(
@@ -1094,11 +1441,25 @@ mod tests {
             state: FindingState::Open.into(),
             deferred_task_id: None,
             fixed_by: None,
+            carried_from_finding_id: None,
             created_at: Utc.timestamp_opt(0, 0).unwrap(),
             updated_at: Utc.timestamp_opt(0, 0).unwrap(),
+            edited_at: None,
             transitions: vec![],
             available_actions: vec![],
         }
+    }
+
+    /// 直した指摘は一行の末尾に直した時刻を添える（TASK-577）。直していなければ何も足さない。
+    #[test]
+    fn renders_when_a_finding_was_edited() {
+        let plain = format_finding(&finding(Some("src/App.vue"), Some(42)));
+        assert!(!plain.contains("edited"), "{plain}");
+
+        let mut edited = finding(Some("src/App.vue"), Some(42));
+        edited.edited_at = Some(Utc.timestamp_opt(1_795_000_000, 0).unwrap());
+        let line = format_finding(&edited);
+        assert!(line.ends_with("\tedited 2026-11-18 11:06 UTC"), "{line}");
     }
 
     #[test]
@@ -1143,5 +1504,26 @@ mod tests {
             join(&FindingState::iter().collect::<Vec<_>>()),
             "open, fixing, fixed, verified, deferred, rejected"
         );
+    }
+}
+
+#[cfg(test)]
+mod carried_round_tests {
+    use super::*;
+    #[test]
+    fn labels_carried_rounds() {
+        let mut round: ReviewResponse = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::nil(), "project_id": uuid::Uuid::nil(), "pr_number": 2,
+            "round": 1, "head_sha": "abc", "summary": "", "finding_count": 1,
+            "created_at": "2026-01-01T00:00:00Z", "reviewer_left_tenant": false,
+            "reviewer": {"id": uuid::Uuid::nil(), "username": "reviewer", "avatar_url": null},
+            "carried_by": {"id": uuid::Uuid::nil(), "username": "dev", "avatar_url": null},
+            "carried_from": {"review_id": uuid::Uuid::nil(), "pr_number": 790, "round": 3, "repository": null}
+        })).unwrap();
+        assert!(format_round(&round).contains("carried from PR #790 R3 by dev"));
+        round.carried_from = None;
+        assert!(format_round(&round).contains("carried from deleted round by dev"));
+        round.carried_by = None;
+        assert_eq!(format_round(&round), "R1\tabc\treviewer\t1 findings");
     }
 }

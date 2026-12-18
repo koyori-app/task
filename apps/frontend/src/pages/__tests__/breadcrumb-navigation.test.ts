@@ -8,11 +8,6 @@ import TaskPage from '../@tenant/projects/@projectKey/tasks/@taskId/+Page.vue';
 import ProjectPage from '../@tenant/projects/@projectKey/tasks/+Page.vue';
 import HomePage from '../@tenant/+Page.vue';
 
-vi.mock('@/components/header/AppHeader.vue', () => ({
-  default: { template: '<div />' },
-  __isKeepAlive: false,
-  __isTeleport: false,
-}));
 vi.mock('vike/client/router', () => ({ navigate: vi.fn() }));
 enableAutoUnmount(afterEach);
 afterEach(() => vi.unstubAllGlobals());
@@ -66,6 +61,7 @@ const status = {
   is_default: true,
   is_done_state: false,
   is_default_done: false,
+  category: 'todo',
 };
 const requests: string[] = [];
 const rejected: string[] = [];
@@ -84,6 +80,7 @@ beforeEach(() => {
           '/v1/auth/me',
           { id: 'user-1', email: 'guest@example.com', username: 'guest', email_verified: true },
         ],
+        ['/v1/invitations', { invitations: [], total: 0, next_cursor: null }],
         ['/v1/tenants', [tenant]],
         [`/v1/tenants/${tenant.id}/projects`, [project]],
         [`/v1/tenants/${tenant.id}/users/me/tasks`, { tasks: [], total: 0 }],
@@ -101,6 +98,7 @@ beforeEach(() => {
         [`${projectBase}/tasks`, { tasks: [child], total: 1, next_cursor: null }],
         [`${projectBase}/statuses`, [status]],
         [`${projectBase}/labels`, []],
+        [`${projectBase}/task-types`, []],
         [`${projectBase}/assignable-users`, []],
         // タスク詳細の「似ているタスク」。認可は search と同じ（ReadTask）
         [`${projectBase}/tasks/similar`, { tasks: [] }],
@@ -163,7 +161,7 @@ function mountPage(pathname: string) {
         },
         'vike-vue:useData': { descriptionHtml: null, descriptionSource: null },
       },
-      stubs: { ClientOnly: true, AppHeader: true, AppSidebar: true, AppSidebarSkeleton: true },
+      stubs: { ClientOnly: true, AppTenantRail: true, AppSidebar: true, AppSidebarSkeleton: true },
     },
   });
 }

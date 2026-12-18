@@ -1,17 +1,21 @@
 //! Koyori Desktop の認証（Authorization Code + PKCE、loopback）。
 //! 規則は docs/dev/design/personal-access-tokens-authz.md の「Desktop 認証」。
 
-use argon2::password_hash::rand_core::{OsRng, RngCore};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use common::cache::redis::RedisConnection;
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, QueryFilter, QueryOrder,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use entity::device_tokens;
+use crate::auth::AuthError;
+use common::error::AppError;
+use entity::{device_tokens, users};
 
 /// 認可コードの寿命。
 pub const CODE_TTL_SECS: u64 = 300;
@@ -53,7 +57,7 @@ pub async fn issue_code(
     pending: &PendingCode,
 ) -> Result<String, anyhow::Error> {
     let mut buf = [0u8; 32];
-    OsRng.fill_bytes(&mut buf);
+    crate::random::fill(&mut buf);
     let code = URL_SAFE_NO_PAD.encode(buf);
 
     let mut conn = redis
@@ -94,9 +98,8 @@ pub async fn take_code(
 
 /// 交換エンドポイントの試行を 1 回数え、窓内の上限以内なら true。
 ///
-/// `client_key` は接続元の識別子（プロキシが付ける X-Forwarded-For 等）。
-/// ponytail: ヘッダは偽装できるので回避は可能。code は 256 bit で総当たりは成立せず、
-/// これは多重の守りの 1 枚。信頼できるプロキシ設定が入ったらその値に差し替える
+/// `client_key` は `TRUSTED_PROXY_HOPS` で決まる接続元の IP（`handler::client_ip`）。
+/// code は 256 bit で総当たりは成立せず、これは多重の守りの 1 枚。
 pub async fn try_acquire_token_attempt(
     redis: &RedisConnection,
     client_key: &str,
@@ -161,6 +164,77 @@ pub async fn record_device_token_use(
     if stale {
         let mut active: device_tokens::ActiveModel = token.clone().into();
         active.last_used_at = Set(Some(now.into()));
+        active.update(db).await?;
+    }
+    Ok(())
+}
+
+/// code を承認した利用者が、今も Device Token を受け取れるかを確かめる。
+/// 不在・bot・停止・承認より後の全失効は `Unauthorized`。
+pub async fn ensure_code_user<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    issued_at_ms: i64,
+) -> Result<(), AuthError> {
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+    if user.is_bot()
+        || user.is_suspended
+        || user
+            .sessions_revoked_at
+            .is_some_and(|revoked_at| revoked_at.timestamp_millis() >= issued_at_ms)
+    {
+        return Err(AuthError::Unauthorized);
+    }
+    Ok(())
+}
+
+/// 利用者の有効な端末（失効済み・期限切れ・全失効より前のものを除く）を新しい順に返す。
+pub async fn list_devices<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<Vec<device_tokens::Model>, AppError> {
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let mut query = device_tokens::Entity::find()
+        .filter(device_tokens::Column::UserId.eq(user_id))
+        .filter(device_tokens::Column::RevokedAt.is_null())
+        .filter(device_tokens::Column::ExpiresAt.gt(Utc::now()));
+    if let Some(revoked_at) = user.sessions_revoked_at {
+        query = query.filter(device_tokens::Column::CreatedAt.gt(revoked_at));
+    }
+    let rows = query
+        .order_by_desc(device_tokens::Column::CreatedAt)
+        .order_by_desc(device_tokens::Column::Id)
+        .all(db)
+        .await?;
+    Ok(rows)
+}
+
+/// 端末を失効させる。`calling_device` は Device Token で呼ばれたときのその端末で、自身以外は `Forbidden`。
+pub async fn revoke_device<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    id: Uuid,
+    calling_device: Option<Uuid>,
+) -> Result<(), AppError> {
+    let row = device_tokens::Entity::find_by_id(id)
+        .filter(device_tokens::Column::UserId.eq(user_id))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if let Some(token_id) = calling_device
+        && token_id != id
+    {
+        return Err(AppError::Forbidden);
+    }
+    if row.revoked_at.is_none() {
+        let mut active: device_tokens::ActiveModel = row.into();
+        active.revoked_at = Set(Some(Utc::now().into()));
         active.update(db).await?;
     }
     Ok(())

@@ -49,6 +49,7 @@ export function breadcrumbRoute(pathname: string, params: Record<string, string 
   const task = encodeURIComponent(params.taskId ?? '');
   const user = encodeURIComponent(params.userId ?? '');
   const file = encodeURIComponent(params.fileId ?? '');
+  const pr = encodeURIComponent(params.prNumber ?? '');
   const tenantBase = `/${tenant}`;
   const projectBase = `${tenantBase}/projects/${project}`;
   const routes = new Map<string, { kind: RouteKind; name: string }>([
@@ -56,6 +57,13 @@ export function breadcrumbRoute(pathname: string, params: Record<string, string 
     ['/settings/profile', { kind: 'static', name: 'プロフィール' }],
     ['/settings/security', { kind: 'static', name: 'セキュリティ' }],
     ['/settings/tokens', { kind: 'static', name: 'API トークン' }],
+    ['/settings/apps', { kind: 'static', name: '連携中のアプリ' }],
+    ['/notifications', { kind: 'static', name: '通知' }],
+    ['/admin/users', { kind: 'static', name: '管理: ユーザー' }],
+    ['/admin/settings', { kind: 'static', name: '管理: システム設定' }],
+    ...(user
+      ? ([[`/admin/users/${user}`, { kind: 'static', name: 'ユーザー詳細' }]] as const)
+      : []),
     ...(tenant
       ? ([
           [tenantBase, { kind: 'home', name: 'ホーム' }],
@@ -63,6 +71,8 @@ export function breadcrumbRoute(pathname: string, params: Record<string, string 
           [`${tenantBase}/calendar`, { kind: 'home', name: 'カレンダー' }],
           [`${tenantBase}/settings`, { kind: 'tenant', name: 'テナント設定' }],
           [`${tenantBase}/settings/members`, { kind: 'tenant', name: 'メンバー' }],
+          [`${tenantBase}/settings/security`, { kind: 'tenant', name: 'セキュリティ' }],
+          [`${tenantBase}/settings/audit-logs`, { kind: 'tenant', name: '監査ログ' }],
           [`${tenantBase}/projects/new`, { kind: 'tenant', name: 'プロジェクト作成' }],
           ...(user
             ? ([[`${tenantBase}/users/${user}`, { kind: 'home', name: 'プロフィール' }]] as const)
@@ -74,7 +84,10 @@ export function breadcrumbRoute(pathname: string, params: Record<string, string 
           [`${projectBase}/tasks`, { kind: 'project', name: '' }],
           [`${projectBase}/settings`, { kind: 'project', name: 'プロジェクト設定' }],
           [`${projectBase}/reviews`, { kind: 'project', name: 'レビュー' }],
-          [`${projectBase}/labels`, { kind: 'project', name: 'ラベル' }],
+          // PR の詳細も、一覧と同じ「レビュー」の段で出す
+          ...(pr
+            ? ([[`${projectBase}/reviews/${pr}`, { kind: 'project', name: 'レビュー' }]] as const)
+            : []),
           [`${projectBase}/docs`, { kind: 'project', name: 'ドキュメント' }],
           ...(file
             ? ([[`${projectBase}/docs/${file}`, { kind: 'document', name: '' }]] as const)

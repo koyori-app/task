@@ -1,67 +1,49 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
+use axum_session::Session;
+use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder,
-};
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
-use crate::auth_helpers::require_tenant_owner;
+use crate::client_ip::ClientIp;
 use crate::error::AppError;
-use crate::extractors::{AuthMethod, AuthUser};
+use crate::extractors::{AuthMethod, AuthUser, has_tenant_access};
+use crate::handlers::admin_audit::audit_origin;
 use crate::openapi::{CrudErrors, PersonalTokenAuthErrors, SessionAuthErrors};
 use entity::scopes::ScopeList;
-use entity::{
-    personal_tokens::{self},
-    projects,
-};
 use payload::personal_tokens::*;
 use service::auth;
 use service::auth::AuthError;
+use service::personal_tokens;
 
-fn token_last_four(token: &str) -> String {
-    token[token.len().saturating_sub(4)..].to_string()
-}
-
-async fn validate_project_ids(
+/// 利用者が、選んだテナントにトークンを結び付けられるかを確かめ、重複を落とした一覧を返す
+/// （順序は保つ）。PAT の発行と、MCP の OAuth の同意・コードの交換が同じ規則で使う。
+///
+/// 条件は、選んだ各テナントに所属していること（オーナー・Admin・Member・Viewer）と、
+/// テナントの 2FA の強制だけである。ロールで scope は絞らない。届く範囲は、要求のたびに
+/// scope・束縛・本人の今のロールで決まる
+/// （docs/dev/design/personal-access-tokens-authz.md の発行の認可）。
+/// 1 件でも通らなければ全体を拒否する。
+pub(crate) async fn ensure_can_bind_tenants(
     state: &AppState,
-    tenant_id: Uuid,
-    project_ids: &[Uuid],
-) -> Result<(), AppError> {
-    if project_ids.is_empty() {
-        return Err(AppError::BadRequest);
-    }
-
-    let unique_ids: std::collections::HashSet<Uuid> = project_ids.iter().copied().collect();
-
-    let count = projects::Entity::find()
-        .filter(projects::Column::TenantId.eq(tenant_id))
-        .filter(projects::Column::Id.is_in(unique_ids.iter().copied().collect::<Vec<_>>()))
-        .count(&state.db)
-        .await?;
-
-    if count != unique_ids.len() as u64 {
-        return Err(AppError::Forbidden);
-    }
-    Ok(())
-}
-
-async fn get_owned_token(
-    state: &AppState,
-    token_id: Uuid,
     user_id: Uuid,
-) -> Result<personal_tokens::Model, AppError> {
-    personal_tokens::Entity::find_by_id(token_id)
-        .filter(personal_tokens::Column::UserId.eq(user_id))
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)
+    tenant_ids: &[Uuid],
+) -> Result<Vec<Uuid>, AppError> {
+    let mut seen = std::collections::HashSet::new();
+    let tenant_ids: Vec<Uuid> = tenant_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    for &tenant_id in &tenant_ids {
+        has_tenant_access(state, user_id, tenant_id, None).await?;
+    }
+    Ok(tenant_ids)
 }
 
 #[axum::debug_handler(state = AppState)]
@@ -84,8 +66,7 @@ pub async fn get_current_personal_token(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> Result<Json<PersonalTokenIdentityResponse>, AuthError> {
-    let user = entity::users::Entity::find_by_id(auth.user_id)
-        .one(&state.db)
+    let user = service::account::find_user(&state.db, auth.user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
     personal_token_identity(auth, user.account_kind).await
@@ -93,12 +74,12 @@ pub async fn get_current_personal_token(
 
 async fn personal_token_identity(
     auth: AuthUser,
-    account_kind: String,
+    account_kind: entity::users::AccountKind,
 ) -> Result<Json<PersonalTokenIdentityResponse>, AuthError> {
     let AuthMethod::PersonalToken {
         token_id,
         token_name,
-        tenant_id,
+        tenant_ids,
         allowed_project_ids,
         scopes,
         expires_at,
@@ -112,8 +93,13 @@ async fn personal_token_identity(
         name: token_name,
         user_id: auth.user_id,
         username: auth.username,
-        account_kind,
-        tenant_id,
+        account_kind: account_kind.into(),
+        // 旧 CLI 向け。複数のときに返すと、旧 CLI がその 1 つへ黙って書き込む
+        tenant_id: match tenant_ids.as_slice() {
+            [only] => Some(*only),
+            _ => None,
+        },
+        tenant_ids,
         scopes: scopes.0.into_iter().map(Into::into).collect(),
         allowed_project_ids,
         expires_at: expires_at.map(|value| value.with_timezone(&chrono::Utc)),
@@ -128,7 +114,7 @@ mod identity_tests {
     use super::*;
 
     fn personal_token_auth_in(
-        tenant_id: Uuid,
+        tenant_ids: Vec<Uuid>,
         scopes: ScopeList,
         project_ids: Option<Vec<Uuid>>,
     ) -> AuthUser {
@@ -138,16 +124,18 @@ mod identity_tests {
             method: AuthMethod::PersonalToken {
                 token_id: Uuid::new_v4(),
                 token_name: "review-bot".into(),
-                tenant_id,
+                tenant_ids,
                 allowed_project_ids: project_ids,
                 scopes,
                 expires_at: Some((Utc::now() + Duration::days(30)).into()),
             },
+            is_bot: false,
+            totp_enabled: false,
         }
     }
 
     fn personal_token_auth(scopes: ScopeList, project_ids: Option<Vec<Uuid>>) -> AuthUser {
-        personal_token_auth_in(Uuid::new_v4(), scopes, project_ids)
+        personal_token_auth_in(vec![Uuid::new_v4()], scopes, project_ids)
     }
 
     #[tokio::test]
@@ -155,7 +143,7 @@ mod identity_tests {
         let projects = vec![Uuid::new_v4()];
         let auth = personal_token_auth(ScopeList(vec![]), Some(projects.clone()));
 
-        let Json(identity) = personal_token_identity(auth, "human".into())
+        let Json(identity) = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect("PAT identity");
 
@@ -169,21 +157,35 @@ mod identity_tests {
     #[tokio::test]
     async fn identity_reports_the_bound_tenant() {
         let tenant_id = Uuid::new_v4();
-        let auth = personal_token_auth_in(tenant_id, ScopeList(vec![]), None);
+        let auth = personal_token_auth_in(vec![tenant_id], ScopeList(vec![]), None);
 
-        let Json(identity) = personal_token_identity(auth, "human".into())
+        let Json(identity) = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect("PAT identity");
 
-        // 鍵だけ渡された者が行き先を知れるように、バインド先の陣を返す
-        assert_eq!(identity.tenant_id, tenant_id);
+        // 鍵だけ渡された者が行き先を知れるように、結び付いたテナントを返す
+        assert_eq!(identity.tenant_ids, vec![tenant_id]);
+        assert_eq!(identity.tenant_id, Some(tenant_id));
+    }
+
+    #[tokio::test]
+    async fn identity_omits_the_legacy_tenant_id_for_several_tenants() {
+        let tenants = vec![Uuid::new_v4(), Uuid::new_v4()];
+        let auth = personal_token_auth_in(tenants.clone(), ScopeList(vec![]), None);
+
+        let Json(identity) = personal_token_identity(auth, entity::users::AccountKind::Human)
+            .await
+            .expect("PAT identity");
+
+        assert_eq!(identity.tenant_ids, tenants);
+        assert_eq!(identity.tenant_id, None);
     }
 
     #[tokio::test]
     async fn identity_accepts_a_narrow_scope() {
         let auth = personal_token_auth(ScopeList(vec![Scope::ReadTask]), None);
 
-        let Json(identity) = personal_token_identity(auth, "human".into())
+        let Json(identity) = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect("PAT identity");
 
@@ -197,9 +199,11 @@ mod identity_tests {
             user_id: Uuid::new_v4(),
             username: "session-user".into(),
             method: AuthMethod::Session,
+            is_bot: false,
+            totp_enabled: false,
         };
 
-        let error = personal_token_identity(auth, "human".into())
+        let error = personal_token_identity(auth, entity::users::AccountKind::Human)
             .await
             .expect_err("session must not use PAT identity");
 
@@ -228,19 +232,13 @@ pub async fn list_personal_tokens(
 ) -> Result<Json<Vec<PersonalTokenResponse>>, AppError> {
     auth.require_session()?;
 
-    let tokens = personal_tokens::Entity::find()
-        .filter(personal_tokens::Column::UserId.eq(auth.user_id))
-        .filter(personal_tokens::Column::Revoked.eq(false))
-        .order_by_asc(personal_tokens::Column::Name)
-        .order_by_asc(personal_tokens::Column::Id)
-        .all(&state.db)
-        .await?;
-
-    let resp = tokens
+    let resp = personal_tokens::list_active(&state.db, auth.user_id)
+        .await?
         .into_iter()
-        .map(PersonalTokenResponse::try_from)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| AppError::Internal(e.into()))?;
+        .map(|(token, tenant_ids, project_ids)| {
+            PersonalTokenResponse::from_parts(token, tenant_ids, project_ids)
+        })
+        .collect();
     Ok(Json(resp))
 }
 
@@ -266,43 +264,28 @@ pub async fn create_personal_token(
     Valid(Json(payload)): Valid<Json<CreatePersonalTokenRequest>>,
 ) -> Result<(StatusCode, Json<CreatePersonalTokenResponse>), AppError> {
     auth.require_session()?;
-    // tenant_members と同じく、PAT を結び付けるテナントの所属と 2FA の強制を先に確かめる。
-    // 強制の前に取った本認証のセッションでも、2FA を満たさなければ発行できない
-    auth.ensure_tenant_access(&state, payload.tenant_id, None)
-        .await?;
-    // 発行はオーナーとテナント Admin に許す。PAT は発行者本人として動き
-    // （user_id は発行者に固定）、得られる力は発行者の持つ力を超えぬため、
-    // 主に閉じても守れる物が増えない（docs/personal-access-tokens-authz.md）。
-    require_tenant_admin(&state.db, payload.tenant_id, auth.user_id).await?;
-
-    if let Some(ref project_ids) = payload.project_ids {
-        validate_project_ids(&state, payload.tenant_id, project_ids).await?;
-    }
+    let tenant_ids = ensure_can_bind_tenants(&state, auth.user_id, &payload.tenant_ids).await?;
 
     let secret = &state.settings.personal_token_secret;
     let (token_value, token_hash) =
         auth::generate_personal_token(secret).map_err(|e| AppError::Internal(e.into()))?;
 
-    let allowed_project_ids = payload.project_ids.map(|ids| serde_json::json!(ids));
-
-    let model = personal_tokens::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        name: Set(payload.name),
-        token_last_four: Set(token_last_four(&token_value)),
-        token_hash: Set(token_hash),
-        expires_at: Set(payload.expires_at.map(Into::into)),
-        last_used_at: Set(None),
-        revoked: Set(false),
-        user_id: Set(auth.user_id),
-        scopes: Set(ScopeList(payload.scopes)),
-        tenant_id: Set(payload.tenant_id),
-        allowed_project_ids: Set(allowed_project_ids),
-    }
-    .insert(&state.db)
+    let (model, project_ids) = personal_tokens::create(
+        &state.db,
+        auth.user_id,
+        payload.name,
+        &token_value,
+        token_hash,
+        payload.expires_at,
+        ScopeList(payload.scopes),
+        &tenant_ids,
+        payload.project_ids.as_deref(),
+    )
     .await?;
 
-    let resp = CreatePersonalTokenResponse::new(token_value, model)
-        .map_err(|e| AppError::Internal(e.into()))?;
+    let mut tenant_ids = tenant_ids;
+    tenant_ids.sort_unstable();
+    let resp = CreatePersonalTokenResponse::new(token_value, model, tenant_ids, project_ids);
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -328,8 +311,9 @@ pub async fn get_personal_token(
     Path(id): Path<Uuid>,
 ) -> Result<Json<PersonalTokenResponse>, AppError> {
     auth.require_session()?;
-    let token = get_owned_token(&state, id, auth.user_id).await?;
-    let resp = PersonalTokenResponse::try_from(token).map_err(|e| AppError::Internal(e.into()))?;
+    let (token, tenant_ids, project_ids) =
+        personal_tokens::get(&state.db, id, auth.user_id).await?;
+    let resp = PersonalTokenResponse::from_parts(token, tenant_ids, project_ids);
     Ok(Json(resp))
 }
 
@@ -351,15 +335,7 @@ pub async fn revoke_personal_token(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     auth.require_session()?;
-    let token = get_owned_token(&state, id, auth.user_id).await?;
-
-    if token.revoked {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    let mut active: personal_tokens::ActiveModel = token.into();
-    active.revoked = Set(true);
-    active.update(&state.db).await?;
+    personal_tokens::revoke(&state.db, id, auth.user_id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -369,7 +345,8 @@ pub async fn revoke_personal_token(
     delete,
     path = "/revoke-all",
     tag = "Personal Tokens",
-    summary = "テナント配下のすべての個人用トークンを取り消し",
+    summary = "テナントの束縛をすべてのトークンから外す（束縛が無くなったトークンは取り消す）",
+    description = "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。",
     request_body = RevokeAllPersonalTokensRequest,
     responses(
         (status = 204, description = "取り消しました"),
@@ -377,17 +354,24 @@ pub async fn revoke_personal_token(
     )
 )]
 pub async fn revoke_all_personal_tokens(
+    session: Session<SessionRedisPool>,
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: HeaderMap,
+    client_ip: ClientIp,
     Valid(Json(payload)): Valid<Json<RevokeAllPersonalTokensRequest>>,
 ) -> Result<StatusCode, AppError> {
-    auth.require_session()?;
-    // revoke-all は主に限ったまま（この境目はこの変更では広げない。
-    // 広げるべきかは別途裁きを仰ぐ）。判定は共用の require_tenant_owner に寄せる
-    // ——無いテナントは NotFound、主でなければ Forbidden で従前と同じ。
-    require_tenant_owner(&state.db, payload.confirm_tenant_id, auth.user_id).await?;
+    auth.require_recent_session(&state, &session)?;
+    let tenant_id = payload.confirm_tenant_id;
+    auth.ensure_tenant_access(&state, tenant_id, None).await?;
+    require_tenant_admin(&state.db, tenant_id, auth.user_id).await?;
 
-    service::bots::revoke_all_tenant_tokens(&state.db, payload.confirm_tenant_id, auth.user_id)
-        .await?;
+    service::bots::revoke_all_tenant_tokens(
+        &state.db,
+        tenant_id,
+        auth.user_id,
+        audit_origin(&headers, &client_ip),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }

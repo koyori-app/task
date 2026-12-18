@@ -535,3 +535,157 @@ async fn smtp_failures_wait_for_backoff_and_can_recover() {
     assert_eq!(fx.app.sent_mails().len(), 1);
     server.abort();
 }
+
+/// 担当の通知をメール待ちにした fixture（member が `assigned` をメールで受ける）。
+async fn email_ready(titles: &[&str]) -> Fixture {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    fx.login(&member).await;
+    let res = fx
+        .app
+        .put_json_with_session(
+            &fx.settings_path(),
+            serde_json::json!({"email_events": ["assigned"], "in_app_events": ["assigned"]}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    fx.login(&owner).await;
+    for title in titles {
+        assign_task(&fx, title).await;
+    }
+    fx
+}
+
+/// 接続を受けて `delay` 待ってから 421 を返す SMTP。
+async fn slow_failing_smtp(delay: std::time::Duration) -> service::smtp::SmtpClient {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = stream.write_all(b"421 slow and unavailable\r\n").await;
+            });
+        }
+    });
+    service::smtp::SmtpClient::new("127.0.0.1", port, "test", "test", "sender@example.com").unwrap()
+}
+
+/// TASK-649: SMTP を待つ間、通知の行ロックを持たない。リース中の行は別の掃き出しが拾わず、
+/// 世代が変わった行へは古い送信の結果を書かない。
+/// 修正前は SMTP の間も FOR UPDATE を持ち続け、別の接続の NOWAIT が失敗した — 赤。
+#[tokio::test]
+async fn smtp_wait_holds_no_row_lock_and_results_follow_the_lease() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let fx = email_ready(&["遅い SMTP"]).await;
+    let member = fx.member.clone();
+    let id = fx.notifications_of(member.id).await[0].id;
+    let mut state = job_state(&fx.app);
+    state.smtp_client = slow_failing_smtp(std::time::Duration::from_millis(1500)).await;
+
+    let sweeping = tokio::spawn({
+        let state = state.clone();
+        async move { job::notification_email::send_pending_once(&state).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!sweeping.is_finished(), "SMTP を待っている");
+    // 別の接続から NOWAIT で同じ行を掴める（ロックを持ち越していない）
+    let other = sea_orm::Database::connect(&fx.app.state.settings.database_url)
+        .await
+        .unwrap();
+    let txn = sea_orm::TransactionTrait::begin(&other).await.unwrap();
+    txn.query_one_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT id FROM notifications WHERE id = $1 FOR UPDATE NOWAIT",
+        [id.into()],
+    ))
+    .await
+    .expect("SMTP の間は行ロックが無い");
+    txn.rollback().await.unwrap();
+    // リース中なので、別の掃き出しは拾わない
+    assert_eq!(
+        job::notification_email::send_pending_once(&job_state(&fx.app))
+            .await
+            .unwrap(),
+        0
+    );
+    let leased = fx.notifications_of(member.id).await.remove(0);
+    assert!(
+        leased.email_queued_at.unwrap() > chrono::Utc::now(),
+        "リースは先にある"
+    );
+    assert_eq!(leased.email_attempts, 0);
+
+    // 送信中に世代を変える（期限切れの後に別の掃き出しが拾い直した状態）
+    other
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE notifications SET email_queued_at = now() + interval '1 hour' WHERE id = $1",
+            [id.into()],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sweeping.await.unwrap().unwrap(), 0);
+    let after = fx.notifications_of(member.id).await.remove(0);
+    assert_eq!(after.email_attempts, 0, "古い世代の失敗は書かない");
+    assert!(after.emailed_at.is_none());
+}
+
+/// TASK-649: 2 つの掃き出しが同時に回っても、1 通は 1 回だけ送り、確定した件数の和が通知の数になる。
+#[tokio::test]
+async fn concurrent_sweepers_send_each_mail_once() {
+    let fx = email_ready(&["一", "二", "三", "四", "五"]).await;
+    let (a, b) = (job_state(&fx.app), job_state(&fx.app));
+    let (x, y) = tokio::join!(
+        job::notification_email::send_pending_once(&a),
+        job::notification_email::send_pending_once(&b)
+    );
+    assert_eq!(x.unwrap() + y.unwrap(), 5);
+    assert_eq!(fx.app.sent_mails().len(), 5, "重複なし");
+    assert!(
+        fx.notifications_of(fx.member.id)
+            .await
+            .iter()
+            .all(|n| n.emailed_at.is_some())
+    );
+}
+
+/// TASK-649: 期限切れのリースは拾い直される（送信中に止まった掃き出しの行を回収する）。
+#[tokio::test]
+async fn expired_lease_is_picked_up_again() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let fx = email_ready(&["回収"]).await;
+    let id = fx.notifications_of(fx.member.id).await[0].id;
+    // 止まった掃き出しが残したリース（期限前）
+    let lease = |sql: &'static str| {
+        let db = fx.app.state.db.clone();
+        async move {
+            db.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                [id.into()],
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    lease("UPDATE notifications SET email_queued_at = now() + interval '2 minutes' WHERE id = $1")
+        .await;
+    let state = job_state(&fx.app);
+    assert_eq!(
+        job::notification_email::send_pending_once(&state)
+            .await
+            .unwrap(),
+        0
+    );
+    lease("UPDATE notifications SET email_queued_at = now() - interval '1 second' WHERE id = $1")
+        .await;
+    assert_eq!(
+        job::notification_email::send_pending_once(&state)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(fx.app.sent_mails().len(), 1);
+}

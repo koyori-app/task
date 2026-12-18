@@ -6,19 +6,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apalis::prelude::{
-    BackoffConfig, BoxDynError, Data, IntervalStrategy, StrategyBuilder, TaskSink,
-};
-use apalis_postgres::{Config, JsonCodec, PgPool, PostgresStorage};
+use apalis::prelude::{BoxDynError, Data, TaskSink};
+use apalis_postgres::{Config, PgPool, PostgresStorage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use common::settings::Settings;
+use service::forge::integration::{self, Integration};
 
 use crate::JobState;
 
 pub const QUEUE_NAME: &str = "github_issue_sync";
-pub const MAX_RETRIES: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -34,23 +32,18 @@ pub enum GithubIssueSyncJob {
     Push { task_id: Uuid },
 }
 
-pub type GithubIssueSyncStorage = PostgresStorage<
-    GithubIssueSyncJob,
-    apalis_postgres::CompactType,
-    JsonCodec<apalis_postgres::CompactType>,
-    apalis_postgres::PgNotify,
->;
+pub type GithubIssueSyncStorage = PostgresStorage<GithubIssueSyncJob>;
 
 pub fn build_storage(pool: &PgPool, _settings: &Settings) -> GithubIssueSyncStorage {
-    let config = Config::new(QUEUE_NAME).with_poll_interval(
-        StrategyBuilder::new()
-            .apply(
-                IntervalStrategy::new(Duration::from_secs(2))
-                    .with_backoff(BackoffConfig::default()),
-            )
-            .build(),
-    );
-    PostgresStorage::new_with_notify(pool, &config)
+    PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
+}
+
+/// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
+/// ワーカーの世代ごとに作り直す（通知の接続は世代ごとに張る）。
+pub fn worker_backend(
+    storage: &GithubIssueSyncStorage,
+) -> crate::WorkerBackend<GithubIssueSyncJob> {
+    crate::worker_backend(storage, Duration::from_secs(2))
 }
 
 pub async fn setup(
@@ -67,26 +60,43 @@ pub async fn enqueue(
 ) -> Result<(), anyhow::Error> {
     let mut storage = storage.clone();
     storage
-        .push(job)
+        .push_task(crate::new_task(job))
         .await
         .map_err(|e| anyhow::anyhow!("push github issue sync job: {e}"))?;
     Ok(())
 }
 
-pub async fn process(job: GithubIssueSyncJob, state: Data<JobState>) -> Result<(), BoxDynError> {
+/// 取り込みはプロジェクトの今の連携先のホストへ振り分ける。設定の無いホストは読み飛ばす
+async fn import_project(state: &JobState, project_id: Uuid) -> Result<usize, anyhow::Error> {
+    let current = integration::find_for_project(&state.db, project_id).await?;
+    if let Some(Integration::Gitlab(row)) = &current {
+        let Some(gitlab) = state.settings.gitlab.as_ref() else {
+            tracing::warn!(%project_id, "gitlab is not configured; skipping issue import");
+            return Ok(0);
+        };
+        return service::gitlab::sync::import_project(&state.db, gitlab, row).await;
+    }
+    if let Some(Integration::Forgejo(row)) = current {
+        let Some(forgejo) = state.settings.forgejo.as_ref() else {
+            tracing::warn!(%project_id, "forgejo is not configured; skipping issue import");
+            return Ok(0);
+        };
+        return service::forgejo::sync::import_project(&state.db, forgejo, &row).await;
+    }
     let Some(github) = state.settings.github_app.as_ref() else {
-        tracing::warn!("github app is not configured; skipping issue sync");
-        return Ok(());
+        tracing::warn!(%project_id, "github app is not configured; skipping issue import");
+        return Ok(0);
     };
+    service::github::import_project(&state.db, &state.http_client, github, project_id).await
+}
 
+pub async fn process(job: GithubIssueSyncJob, state: Data<JobState>) -> Result<(), BoxDynError> {
     match job {
         GithubIssueSyncJob::Import {
             project_id,
             lock_token,
         } => {
-            let result =
-                service::github::import_project(&state.db, &state.http_client, github, project_id)
-                    .await;
+            let result = import_project(&state, project_id).await;
             // 成否によらず取り込み枠を返す（失敗のまま塞ぐと、ユーザー自身の
             // やり直しまで TTL のあいだ弾かれる）
             if let Some(lock_token) = lock_token
@@ -103,7 +113,8 @@ pub async fn process(job: GithubIssueSyncJob, state: Data<JobState>) -> Result<(
             tracing::info!(%project_id, imported, "github issue import finished");
         }
         GithubIssueSyncJob::Push { task_id } => {
-            service::github::push_task(&state.db, &state.http_client, github, task_id).await?;
+            service::github::push_task(&state.db, &state.http_client, &state.settings, task_id)
+                .await?;
         }
     }
     Ok(())

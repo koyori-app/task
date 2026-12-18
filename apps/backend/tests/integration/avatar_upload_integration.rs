@@ -2,6 +2,7 @@
 // - アップロードで `avatar_url` と `avatar_storage_key` が入ること、認証なしの配信（`Content-Type` / `Cache-Control`）
 // - 2 MiB ちょうどは通り超えると 413、画像でない・空のバイト列の 400
 // - 再アップロード・`clear_avatar_url`・外部 URL への変更・管理者の利用者削除で旧画像が 404 になること（アバター以外の更新では残る対照込み）
+// - アップロードと同時の `PATCH /v1/auth/me` が書き終わりを待って 500 にならないこと、同時の 2 アップロードで残る画像が最後の 1 枚だけのこと
 // - Bearer 拒否、不正なキー形式・存在しないキーの 404
 //
 //! アバター画像のアップロード（POST /v1/auth/me/avatar）と配信（GET /v1/avatars/{key}）。
@@ -9,9 +10,9 @@
 use crate::common::{TestApp, TestUser};
 use axum::http::{StatusCode, header};
 use entity::scopes::Scope;
-use entity::users;
+use entity::{audit_logs, users};
 use reqwest::multipart::{Form, Part};
-use sea_orm::EntityTrait;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -57,6 +58,15 @@ async fn stored_key(app: &TestApp, user: &TestUser) -> Option<String> {
         .expect("find user")
         .expect("user row")
         .avatar_storage_key
+}
+
+async fn profile_audit_logs(app: &TestApp, user: &TestUser) -> Vec<audit_logs::Model> {
+    audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("user.profile.update"))
+        .filter(audit_logs::Column::ActorId.eq(Some(user.id)))
+        .all(&app.state.db)
+        .await
+        .expect("query audit logs")
 }
 
 /// 認証なし（Cookie を持たないクライアント）で配信 URL を叩く。
@@ -145,6 +155,7 @@ async fn rejects_non_image_bytes() {
     let empty = upload(&app, Vec::new()).await;
     assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
     assert_eq!(stored_key(&app, &user).await, None);
+    assert!(profile_audit_logs(&app, &user).await.is_empty());
 
     app.cleanup_user(user.id).await;
 }
@@ -276,4 +287,144 @@ async fn malformed_key_is_not_found() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn profile_update_waits_for_a_concurrent_avatar_write() {
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, QuerySelect, Set, TransactionTrait};
+
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+
+    // アップロードが利用者の行をロックして書いている最中を作る
+    let holder = app.state.db.begin().await.expect("begin");
+    let row = users::Entity::find_by_id(user.id)
+        .lock_exclusive()
+        .one(&holder)
+        .await
+        .expect("lock")
+        .expect("user row");
+    let pid = holder
+        .query_one_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("pid")
+        .expect("pid row")
+        .try_get::<i32>("", "pid")
+        .expect("pid value");
+    let key = service::avatar::new_avatar_key("png");
+
+    let commit_upload = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let blocked = app.state.db.query_one_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))) AS blocked",
+                    [pid.into()],
+                )).await.unwrap().unwrap().try_get::<bool>("", "blocked").unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("PATCH waits for the user row");
+        let mut active: users::ActiveModel = row.into();
+        active.avatar_url = Set(Some(service::avatar::avatar_url(app.base_url(), &key)));
+        active.avatar_storage_key = Set(Some(key.clone()));
+        active.update(&holder).await.expect("upload write");
+        holder.commit().await.expect("commit");
+    };
+    let (res, ()) = tokio::join!(
+        app.patch_json_with_session(
+            "/v1/auth/me",
+            serde_json::json!({ "avatar_url": "https://example.com/a.png" }),
+        ),
+        commit_upload,
+    );
+
+    assert_eq!(res.status(), StatusCode::OK);
+    let row = users::Entity::find_by_id(user.id)
+        .one(&app.state.db)
+        .await
+        .expect("find user")
+        .expect("user row");
+    assert_eq!(row.avatar_url.as_deref(), Some("https://example.com/a.png"));
+    assert_eq!(row.avatar_storage_key, None);
+
+    app.cleanup_user(user.id).await;
+}
+
+#[tokio::test]
+async fn concurrent_avatar_uploads_keep_only_the_final_object() {
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+
+    let (a, b) = tokio::join!(upload(&app, png_of_size(32)), upload(&app, png_of_size(64)));
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(b.status(), StatusCode::OK);
+    let a: serde_json::Value = a.json().await.expect("body a");
+    let b: serde_json::Value = b.json().await.expect("body b");
+    let key_of = |body: &serde_json::Value| {
+        let url = body["avatar_url"].as_str().expect("avatar_url");
+        url.rsplit('/').next().expect("key").to_string()
+    };
+    let (a, b) = (key_of(&a), key_of(&b));
+    assert_ne!(a, b);
+
+    let current = stored_key(&app, &user).await.expect("avatar_storage_key");
+    assert!(current == a || current == b);
+    for key in [a, b] {
+        let expected = if key == current {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        assert_eq!(get_public(&app, &key).await.status(), expected, "{key}");
+    }
+
+    app.cleanup_user(user.id).await;
+}
+
+/// アップロードは、update_me と同じ形の監査ログの全部の列（IP と User-Agent を含む）を埋める。
+#[tokio::test]
+async fn upload_records_the_whole_audit_row() {
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+
+    let res = app
+        .session_client()
+        .post(format!("{}/v1/auth/me/avatar", app.base_url()))
+        .header("x-forwarded-for", "203.0.113.42")
+        .header(header::USER_AGENT, "ProfileAuditTest/1.0")
+        .multipart(avatar_form(png_of_size(64)))
+        .send()
+        .await
+        .expect("upload request");
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().await.expect("body");
+
+    let logs = profile_audit_logs(&app, &user).await;
+    assert_eq!(logs.len(), 1);
+    let log = &logs[0];
+    assert_eq!(log.actor_id, Some(user.id));
+    assert_eq!(log.actor_type, audit_logs::ActorType::User);
+    assert_eq!(log.action, "user.profile.update");
+    assert_eq!(log.resource_type, "user");
+    assert_eq!(log.resource_id, user.id.to_string());
+    assert_eq!(log.tenant_id, None);
+    assert_eq!(
+        log.metadata,
+        Some(serde_json::json!({
+            "changed_fields": ["avatar_url"],
+            "username": { "before": body["username"], "after": body["username"] },
+        }))
+    );
+    assert_eq!(log.ip_address.as_deref(), Some("203.0.113.42"));
+    assert_eq!(log.user_agent.as_deref(), Some("ProfileAuditTest/1.0"));
+
+    app.cleanup_user(user.id).await;
 }

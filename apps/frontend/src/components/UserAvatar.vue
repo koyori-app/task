@@ -2,6 +2,7 @@
 import { Avatar } from '@koyori-app/ui-vue';
 import { computed, type HTMLAttributes } from 'vue';
 
+import { openIdCopyMenu } from '@/composables/useIdCopyMenu';
 import {
   USER_AVATAR_INACTIVE_CLASS,
   USER_AVATAR_INITIALS_CLASS,
@@ -69,11 +70,21 @@ const BOT_BADGE_TEXT: Record<UserAvatarSize, string> = {
  * 札は Avatar を読み上げから外した時（decorative）も読む。名だけでは BOT と分からぬため。
  */
 const isBot = computed(() => props.user.account_kind === 'bot');
+
+/** 開発者モードのとき、右クリックで ID のコピーを出す。id を渡されていない所では出さない */
+function onContextMenu(event: MouseEvent) {
+  if (!props.user.id) return;
+  openIdCopyMenu(event, {
+    kind: 'user',
+    id: props.user.id,
+    name: props.user.name ?? props.user.username ?? '',
+  });
+}
 // 空文字の avatar_url も画像なし。画像の読み込みに失敗した時は koyori が頭文字へ落とす
 </script>
 
 <template>
-  <span v-if="isBot" class="relative inline-flex shrink-0">
+  <span v-if="isBot" class="relative inline-flex shrink-0" @contextmenu="onContextMenu">
     <Avatar
       :name="user.name ?? user.username ?? ''"
       :src="user.avatar_url || undefined"
@@ -116,5 +127,6 @@ const isBot = computed(() => props.user.account_kind === 'bot');
     "
     :aria-hidden="decorative || undefined"
     v-bind="$attrs"
+    @contextmenu="onContextMenu"
   />
 </template>

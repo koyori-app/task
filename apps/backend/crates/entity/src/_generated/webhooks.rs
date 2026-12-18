@@ -12,7 +12,7 @@ pub struct Model {
     pub url: String,
     pub secret_enc: String,
     pub events: Vec<String>,
-    pub format: String,
+    pub format: super::super::webhooks::WebhookFormat,
     pub is_active: bool,
     pub failure_streak: i16,
     pub created_by: Uuid,

@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
     EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use uuid::Uuid;
@@ -11,8 +11,37 @@ use webauthn_rs::prelude::{AttestationMetadata, AuthenticationResult, Credential
 use crate::auth::AuthError;
 use entity::oauth_connections;
 use entity::passkeys::{self, Entity as PasskeyEntity};
+use entity::users;
 
 pub const MAX_PASSKEYS_PER_USER: u64 = 20;
+
+/// credential ID の長さの上限（WebAuthn Level 3 §7.1 の 25）。
+pub const MAX_CREDENTIAL_ID_BYTES: usize = 1023;
+
+/// credential ID の長さが仕様の上限に収まっているか。
+pub fn credential_id_len_ok(credential_id: &[u8]) -> bool {
+    credential_id.len() <= MAX_CREDENTIAL_ID_BYTES
+}
+
+/// `clientDataJSON` が別の origin の frame から来た印（`crossOrigin: true` か `topOrigin`）を
+/// 持たず、読めるか。
+///
+/// webauthn-rs 0.5.5 は `crossOrigin` を登録でしか検めず、認証では見ない（仕様の §7.2 の 13・14 は
+/// 認証でも検めるよう求める）。task は自前の frame の中で WebAuthn を呼ばないので、
+/// この印が付いた応答はすべて断る。読めない JSON も断る。
+pub fn client_data_is_same_origin(client_data_json: &[u8]) -> bool {
+    let Ok(serde_json::Value::Object(client_data)) = serde_json::from_slice(client_data_json)
+    else {
+        return false;
+    };
+    if client_data.contains_key("topOrigin") {
+        return false;
+    }
+    matches!(
+        client_data.get("crossOrigin"),
+        None | Some(serde_json::Value::Bool(false))
+    )
+}
 
 /// `Passkey` の attestation メタデータから AAGUID（16 バイト）を抽出する。
 /// 取得不可・ゼロ AAGUID の場合は `None`。
@@ -211,19 +240,166 @@ async fn oauth_connection_count<C: ConnectionTrait>(
     // 2 つの判定は直列にならない。パスキー削除のコミット前に解除の側がパスキーの件数を読むと、
     // 判定を通ったあと、このロックの解放を待って連携を削除し、認証手段がゼロになる余地が残る。
     //
-    // 連携専用のプロバイダー（PR 承認用の GitHub）はログイン手段に数えない
+    // 連携専用のプロバイダーはログイン手段に数えない
     let rows = oauth_connections::Entity::find()
         .filter(oauth_connections::Column::UserId.eq(user_id))
-        .filter(oauth_connections::Column::Provider.ne(crate::oauth::GITHUB_APP_PROVIDER))
+        .filter(oauth_connections::Column::Provider.is_not_in(crate::oauth::LINK_ONLY_PROVIDERS))
         .lock_exclusive()
         .all(db)
         .await?;
     Ok(rows.len() as u64)
 }
 
+/// メール指定時: ユーザー不在・未確認・パスキー無しでも同一形状のダミーチャレンジを返す。
+pub async fn passkeys_for_email_auth(
+    db: &DatabaseConnection,
+    email: &str,
+) -> Result<Vec<Passkey>, AuthError> {
+    let user = users::Entity::find()
+        .filter(users::Column::Email.eq(email))
+        .one(db)
+        .await?;
+
+    let Some(user) = user.filter(|u| u.email_verified && !u.is_bot()) else {
+        return Ok(vec![]);
+    };
+
+    let passkeys = load_user_passkeys(db, user.id)
+        .await
+        .map_err(AuthError::Internal)?;
+    Ok(passkeys)
+}
+
+/// パスキーでログインする利用者を引く。不在・未確認は `InvalidCredentials`、bot・停止は `Suspended`。
+pub async fn load_passkey_login_user<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<users::Model, AuthError> {
+    let user = users::Entity::find_by_id(user_id)
+        .one(db)
+        .await?
+        .ok_or(AuthError::InvalidCredentials)?;
+
+    if !user.email_verified {
+        return Err(AuthError::InvalidCredentials);
+    }
+
+    if user.is_bot() || user.is_suspended {
+        return Err(AuthError::Suspended);
+    }
+
+    Ok(user)
+}
+
+pub async fn list_user_passkeys<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+) -> Result<Vec<passkeys::Model>, DbErr> {
+    PasskeyEntity::find()
+        .filter(passkeys::Column::UserId.eq(user_id))
+        .all(db)
+        .await
+}
+
+pub async fn rename_passkey<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    id: Uuid,
+    name: String,
+) -> Result<(), AuthError> {
+    let row = PasskeyEntity::find_by_id(id)
+        .filter(passkeys::Column::UserId.eq(user_id))
+        .one(db)
+        .await?
+        .ok_or(AuthError::PasskeyNotFound)?;
+
+    let mut active: passkeys::ActiveModel = row.into();
+    active.name = Set(name);
+    active.update(db).await?;
+
+    Ok(())
+}
+
+/// パスキーを消す。最後の認証の手段なら `LastAuthMethod`。
+pub async fn delete_passkey(
+    db: &DatabaseConnection,
+    user_id: Uuid,
+    id: Uuid,
+) -> Result<(), AuthError> {
+    db.transaction::<_, (), AuthError>(|txn| {
+        Box::pin(async move {
+            let row = PasskeyEntity::find_by_id(id)
+                .filter(passkeys::Column::UserId.eq(user_id))
+                .one(txn)
+                .await?
+                .ok_or(AuthError::PasskeyNotFound)?;
+
+            // count と削除を同一トランザクション内に収め、並行削除による
+            // 「全パスキー削除」競合を防止する。
+            let count = count_user_passkeys(txn, user_id).await?;
+            if is_last_auth_method(txn, user_id, count)
+                .await
+                .map_err(AuthError::Internal)?
+            {
+                return Err(AuthError::LastAuthMethod);
+            }
+
+            PasskeyEntity::delete_by_id(row.id).exec(txn).await?;
+
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| match e {
+        sea_orm::TransactionError::Connection(db_err) => AuthError::from(db_err),
+        sea_orm::TransactionError::Transaction(auth_err) => auth_err,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_id_up_to_1023_bytes_is_accepted() {
+        assert!(credential_id_len_ok(&[0u8; 16]));
+        assert!(credential_id_len_ok(&vec![0u8; MAX_CREDENTIAL_ID_BYTES]));
+    }
+
+    #[test]
+    fn credential_id_over_1023_bytes_is_rejected() {
+        assert!(!credential_id_len_ok(&vec![
+            0u8;
+            MAX_CREDENTIAL_ID_BYTES + 1
+        ]));
+    }
+
+    #[test]
+    fn client_data_without_cross_origin_marks_is_accepted() {
+        let plain =
+            br#"{"type":"webauthn.get","challenge":"x","origin":"https://task.example.com"}"#;
+        assert!(client_data_is_same_origin(plain));
+        let explicit_false = br#"{"type":"webauthn.get","challenge":"x","origin":"https://task.example.com","crossOrigin":false}"#;
+        assert!(client_data_is_same_origin(explicit_false));
+    }
+
+    #[test]
+    fn client_data_with_cross_origin_true_is_rejected() {
+        let framed = br#"{"type":"webauthn.get","challenge":"x","origin":"https://task.example.com","crossOrigin":true}"#;
+        assert!(!client_data_is_same_origin(framed));
+    }
+
+    #[test]
+    fn client_data_with_top_origin_is_rejected() {
+        let top = br#"{"type":"webauthn.get","challenge":"x","origin":"https://task.example.com","crossOrigin":false,"topOrigin":"https://evil.example"}"#;
+        assert!(!client_data_is_same_origin(top));
+    }
+
+    #[test]
+    fn client_data_that_is_not_json_is_rejected() {
+        assert!(!client_data_is_same_origin(b"not json"));
+        assert!(!client_data_is_same_origin(b"[]"));
+    }
 
     #[test]
     fn sign_counter_rejects_replay_when_counter_increments_normally() {

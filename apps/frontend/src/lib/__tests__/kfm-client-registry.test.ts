@@ -1,4 +1,7 @@
 // SSR ガード（customElements 不在で no-op）、二重 define の安全性
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerKfmCustomElements } from '../markup-renderer/_client-registry';
 import type { KfmCustomElementDefinition } from '../markup-renderer/_client-registry';
@@ -34,11 +37,14 @@ describe('registerKfmCustomElements (🔴 client ガード)', () => {
     expect(second).toEqual({ skipped: false, defined: 0 });
   });
 
-  it('既定の登録タグは kfm-code / kfm-mermaid の 2 件', () => {
+  it('既定の登録タグは kfm-code / kfm-mermaid / kfm-media / kfm-permalink / kfm-embed の 5 件', () => {
     const result = registerKfmCustomElements();
-    expect(result).toEqual({ skipped: false, defined: 2 });
+    expect(result).toEqual({ skipped: false, defined: 5 });
+    expect(customElements.get('kfm-permalink')).toBeTypeOf('function');
+    expect(customElements.get('kfm-embed')).toBeTypeOf('function');
     expect(customElements.get('kfm-code')).toBeTypeOf('function');
     expect(customElements.get('kfm-mermaid')).toBeTypeOf('function');
+    expect(customElements.get('kfm-media')).toBeTypeOf('function');
   });
 });
 
@@ -51,5 +57,28 @@ describe('composition root の client 汚染ガード (🔴 バンドル退行�
     // ないので、この試験が機構 (再追加した瞬間に赤くなる関門) である。
     const root = await import('../markup-renderer');
     expect(Object.keys(root)).not.toContain('registerKfmCustomElements');
+  });
+});
+
+describe('KFM の描画器をクライアントから読まない (TASK-650)', () => {
+  // 描画器（remark / rehype / starry-night / isomorphic-dompurify）を import するのは、サーバで動く
+  // data hook と server の口だけにする。部品から読むと（動的 import でも）描画器一式が
+  // クライアントのチャンクに載り、starry-night が外部 CDN から onig.wasm を取りに行く
+  it('描画器を import するのはサーバで動く所だけ', () => {
+    const frontend = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+    const importers = ['src', 'server']
+      .flatMap((dir) => fs.globSync(path.join(frontend, dir, '**/*.{ts,vue}')))
+      .filter((file) => !/(__tests__|\.test\.|\.stories\.)/.test(file))
+      .filter((file) =>
+        /(from|import\()\s*'@\/lib\/markup-renderer'/.test(fs.readFileSync(file, 'utf8')),
+      )
+      .map((file) => path.relative(frontend, file))
+      .sort();
+
+    expect(importers).toEqual([
+      'server/middlewares/render-batch.ts',
+      'src/pages/@tenant/projects/@projectKey/docs/@fileId/+data.ts',
+      'src/pages/@tenant/projects/@projectKey/tasks/@taskId/+data.ts',
+    ]);
   });
 });

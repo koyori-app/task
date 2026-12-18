@@ -47,6 +47,27 @@ describe('PreferencesSection（環境設定の画面）', () => {
     expect(toggle.attributes('disabled')).toBeUndefined();
   });
 
+  it('「タスク一覧でサブタスクを最初から展開する」の切り替えが在り、既定は無効', async () => {
+    const { wrapper } = await mountSection();
+
+    const toggle = wrapper.get('[data-setting="expandSubtasksInList"] [role="switch"]');
+    expect(wrapper.get('[data-setting="expandSubtasksInList"]').text()).toContain(
+      'タスク一覧でサブタスクを最初から展開する',
+    );
+    expect(toggle.attributes('aria-checked')).toBe('false');
+  });
+
+  it('作成時の自動割当は既定で無効で、切り替えると保存される', async () => {
+    const { wrapper, pinia } = await mountSection();
+    const toggle = wrapper.get('[data-setting="assignSelfOnCreate"] [role="switch"]');
+    expect(toggle.attributes('aria-checked')).toBe('false');
+
+    await toggle.trigger('click');
+
+    expect(usePreferencesStore(pinia).values.assignSelfOnCreate).toBe(true);
+    expect(JSON.parse(localStorage.getItem('preferences')!).values.assignSelfOnCreate).toBe(true);
+  });
+
   it('切り替えると store と localStorage に残る', async () => {
     const { wrapper, pinia } = await mountSection();
 
@@ -141,7 +162,12 @@ describe('PreferencesSection（環境設定の画面）', () => {
     const html = await renderToString(app);
 
     expect(html).toContain('aria-checked="false"');
-    expect(html).not.toContain('aria-checked="true"');
+    // 既定で点けの設定（一覧のブロック関係の印、ガントの依存の矢印、日付の行の自動送り）だけが点け。
+    // 残った showExperiments は読まぬ
+    expect(html.match(/aria-checked="true"/g) ?? []).toHaveLength(3);
+    expect(html).toMatch(/data-setting="taskListBlockMarks"[^]*?aria-checked="true"/);
+    expect(html).toMatch(/data-setting="ganttDependencies"[^]*?aria-checked="true"/);
+    expect(html).toMatch(/data-setting="advanceDateRowOnPick"[^]*?aria-checked="true"/);
     expect(html).toMatch(/<button[^>]*role="switch"[^>]*disabled/);
     // 有効のフラグの知らせも、残った値が要るので SSR では出ない
     expect(html).not.toContain('data-hidden-experiments-notice');
@@ -213,7 +239,16 @@ describe('PreferencesSection（環境設定の画面）', () => {
     seedSettings({ preferences: { emojiFont: 'fluent', showExperiments: true } });
     const { wrapper, pinia } = await mountSection();
 
-    expect(usePreferencesStore(pinia).values).toEqual({ showExperiments: true, emojiFont: 'os' });
+    expect(usePreferencesStore(pinia).values).toEqual({
+      showExperiments: true,
+      emojiFont: 'os',
+      expandSubtasksInList: false,
+      taskListBlockMarks: true,
+      assignSelfOnCreate: false,
+      ganttProgressLine: false,
+      ganttDependencies: true,
+      advanceDateRowOnPick: true,
+    });
     expect(wrapper.get<HTMLSelectElement>('[data-setting="emojiFont"] select').element.value).toBe(
       'os',
     );
@@ -230,5 +265,17 @@ describe('PreferencesSection（環境設定の画面）', () => {
     expect(html).toMatch(/<select[^>]*id="setting-emojiFont"[^>]*value="os"[^>]*disabled/);
     // 何も選ばれていない select は最初の選び肢を出すので、最初は OS の既定であること
     expect(html).toMatch(/<select[^>]*id="setting-emojiFont"[^>]*>(<!--\[-->)?<option value="os">/);
+  });
+
+  it('確認せずに開くドメインの件数を出し、すべて消せる', async () => {
+    localStorage.setItem('external-link-trusted-hosts', '["a.example","b.example"]');
+    const { wrapper } = await mountSection();
+    const block = wrapper.get('[data-trusted-hosts]');
+    expect(block.text()).toContain('2 件');
+
+    await block.get('button').trigger('click');
+    expect(block.text()).toContain('0 件');
+    expect(block.get('button').element.disabled).toBe(true);
+    expect(localStorage.getItem('external-link-trusted-hosts')).toBeNull();
   });
 });

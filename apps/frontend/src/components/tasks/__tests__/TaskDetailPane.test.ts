@@ -12,6 +12,7 @@ const task: TaskDetail = {
   created_at: '2026-07-16T00:00:00Z',
   custom_field_values: [],
   reactions: [],
+  attachments: [],
   id: 'task-id',
   is_archived: false,
   labels: [],
@@ -28,6 +29,7 @@ const task: TaskDetail = {
 
 const confirmDelete = vi.fn();
 const onChangeParent = vi.fn();
+const onSaveDescription = vi.fn();
 const savedFieldRef = ref<string | null>(null);
 // 既定は未解決（他のテストで取得を走らせない）。似ているタスクのテストだけ値を入れる
 const resolvedIds = {
@@ -67,7 +69,7 @@ vi.mock('@/composables/useTaskDetail', () => ({
       isError: computed(() => false),
       onStatusChange: vi.fn(),
       onSaveTitle: vi.fn(),
-      onSaveDescription: vi.fn(),
+      onSaveDescription,
       onSaveProgressPct: vi.fn(),
       onSaveSoftDeadline: vi.fn(),
       onSaveHardDeadline: vi.fn(),
@@ -80,7 +82,10 @@ vi.mock('@/composables/useTaskDetail', () => ({
 }));
 
 import TaskDetailPane from '../TaskDetailPane.vue';
+import TaskDescriptionHistory from '../TaskDescriptionHistory.vue';
+import TaskBlockingPanel from '../TaskBlockingPanel.vue';
 import TaskSubtaskPanel from '../TaskSubtaskPanel.vue';
+import { failEndpoints } from '@/test-setup/failing-endpoints';
 
 enableAutoUnmount(afterEach);
 
@@ -90,6 +95,8 @@ const RENDER_DESCRIPTION_PATH = '/internal/render-description';
 beforeEach(() => {
   // コメント欄が auth store（下書きの持ち主）を読む
   setActivePinia(createPinia());
+  // ログイン中の利用者の取得は通信の失敗で答え、未ログインに倒す。通信を見る試験は自分の fetch に差し替える
+  failEndpoints('/api/v1/auth/me');
 });
 
 afterEach(() => {
@@ -136,13 +143,12 @@ describe('TaskDetailPane', () => {
     expect(capturedParams!.taskId()).toBe('ENG-42');
   });
 
-  it('閉じるタブのクリックで close を emit する', async () => {
+  it('自前の閉じるボタンは描かない（閉じるのは器のオーバーレイ）', () => {
     const wrapper = mountPane();
-    await wrapper.get('button[aria-label="詳細を閉じる"]').trigger('click');
-    expect(wrapper.emitted('close')).toBeTruthy();
+    expect(wrapper.find('button[aria-label="詳細を閉じる"]').exists()).toBe(false);
   });
 
-  // オーバーレイもこのペインを描くので、ここの配線で右ペインとオーバーレイの両方を見る
+  // ペインを描くのはオーバーレイなので、ここの配線でオーバーレイを見る
   it('savedField が parent_task_id のときだけサブタスク欄へ parentSaved を渡す', async () => {
     const wrapper = mountPane();
     expect(wrapper.getComponent(TaskSubtaskPanel).props('parentSaved')).toBe(false);
@@ -161,6 +167,12 @@ describe('TaskDetailPane', () => {
     const wrapper = mountPane();
     wrapper.getComponent(TaskSubtaskPanel).vm.$emit('change-parent', 'parent-id');
     expect(onChangeParent).toHaveBeenCalledWith('parent-id');
+  });
+
+  it('ブロック関係欄で開いたタスクを open-task として emit する', () => {
+    const wrapper = mountPane();
+    wrapper.getComponent(TaskBlockingPanel).vm.$emit('open', { id: 'other-id' });
+    expect(wrapper.emitted('open-task')?.[0]).toEqual([{ id: 'other-id' }]);
   });
 
   /*
@@ -263,6 +275,16 @@ describe('TaskDetailPane', () => {
       ]);
     });
 
+    it('本文の容れ物の外のカードリンクも開く', async () => {
+      const { wrapper } = await mountWithTaskRef('/acme/projects/ENG/tasks/ENG-7');
+      const link = document.createElement('a');
+      link.className = 'kfm-task-ref';
+      link.href = '/acme/projects/ENG/tasks/ENG-7';
+      wrapper.element.appendChild(link);
+      click(link);
+      expect(wrapper.emitted('open-task-ref')?.[0]?.[0]).toMatchObject({ seqKey: 'ENG-7' });
+    });
+
     it('別プロジェクトの KEY-N もプロジェクトを添えて渡す（扱いは器が決める）', async () => {
       const { wrapper, link } = await mountWithTaskRef('/acme/projects/OPS/tasks/OPS-3');
       click(link);
@@ -323,11 +345,25 @@ describe('TaskDetailPane', () => {
       expect(wrapper.find('[data-similar-tasks]').exists()).toBe(false);
     });
 
-    it('候補の左クリックは遷移させず open-task-ref を emit する', async () => {
-      const wrapper = mountWithSimilar([
-        { id: 'task-7', seq_id: 7, title: '似ているペイン用タスク', score: 0.6 },
-      ]);
+    it('候補は一覧の行で出し、左クリックは遷移させずペインの中で開く（open-task）', async () => {
+      // 応答はタスクの応答を平らに持つ（行に出すステータス・担当・ラベルなど）
+      const hit = {
+        id: 'task-7',
+        seq_id: 7,
+        title: '似ているペイン用タスク',
+        status_id: 'status-id',
+        priority: 'High',
+        assignees: [],
+        labels: [],
+        is_archived: false,
+        score: 0.6,
+      };
+      const wrapper = mountWithSimilar([hit]);
       await vi.waitFor(() => expect(wrapper.find('[data-similar-tasks] a').exists()).toBe(true));
+
+      const row = wrapper.get('[data-similar-tasks] [data-task-row]');
+      expect(row.attributes('data-task-seq-key')).toBe('ENG-7');
+      expect(row.get('[data-task-row-card]').attributes('data-task-id')).toBe('task-7');
 
       const event = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
       const reachedDocument = vi.fn();
@@ -338,9 +374,51 @@ describe('TaskDetailPane', () => {
       expect(event.defaultPrevented).toBe(true);
       // vike のリンク横取り（document の click）まで届くと詳細ページへ遷移してしまう
       expect(reachedDocument).not.toHaveBeenCalled();
-      expect(wrapper.emitted('open-task-ref')).toEqual([
-        [{ projectKey: 'ENG', seqKey: 'ENG-7', href: '/acme/projects/ENG/tasks/ENG-7' }],
-      ]);
+      expect(wrapper.emitted('open-task')).toEqual([[hit]]);
+    });
+  });
+
+  describe('説明の変更履歴', () => {
+    async function openHistory() {
+      resolvedIds.tenantId.value = 'tenant-uuid';
+      resolvedIds.projectId.value = 'project-uuid';
+      onSaveDescription.mockReset();
+      // 履歴以外の欄は 404 で各欄の失敗表示に倒す
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => Response.json({ message: 'not-found' }, { status: 404 })),
+      );
+      const wrapper = mount(TaskDetailPane, {
+        props: { tenantDisplayId: 'acme', projectKey: 'ENG', taskId: 'ENG-42' },
+        global: { plugins: [[VueQueryPlugin, { queryClient }]] },
+        attachTo: document.body,
+      });
+      expect(wrapper.findComponent(TaskDescriptionHistory).exists()).toBe(false);
+      await wrapper.get('button[aria-label="説明の変更履歴"]').trigger('click');
+      const history = wrapper.getComponent(TaskDescriptionHistory);
+      expect(history.props('open')).toBe(true);
+      expect(history.props('taskId')).toBe('ENG-42');
+      // 履歴の表示は遅延読み込み（defineAsyncComponent）。読み込みの途中で外すと後片付けで通信が切れる。
+      // 読み込みの初回は 1 秒を越えうる（負荷の下では vi.waitFor の既定の 1 秒に収まらなかった）ので、
+      // 時間で待たず、同じ module の読み込みが済むのを待ってから描画を流す
+      await import('@/components/documents/DocumentHistory.vue');
+      await flushPromises();
+      expect(wrapper.find('#document-history').exists()).toBe(true);
+      return { wrapper, history };
+    }
+
+    it('履歴ボタンでダイアログを開き、戻すと版の原文を説明として保存して閉じる', async () => {
+      const { history } = await openHistory();
+      history.vm.$emit('restore', '  前の本文\n');
+      await nextTick();
+      expect(onSaveDescription).toHaveBeenCalledWith('  前の本文\n', { preserveWhitespace: true });
+      expect(history.props('open')).toBe(false);
+    });
+
+    it('空の版に戻すと説明を消す（clear_description になる null で保存する）', async () => {
+      const { history } = await openHistory();
+      history.vm.$emit('restore', '');
+      expect(onSaveDescription).toHaveBeenCalledWith(null, { preserveWhitespace: true });
     });
   });
 

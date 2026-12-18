@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
 import { Button, Field, Input } from '@koyori-app/ui-vue';
+import { useSignedInRedirect } from '@/composables/useSignedInRedirect';
 import { useOAuthProvidersQuery } from '@/lib/api-vue-query';
-import { providerLabel, startOAuth } from '@/lib/oauth-providers';
+import { instanceUrlPlaceholder, providerLabel, startOAuth } from '@/lib/oauth-providers';
 
 const props = withDefaults(defineProps<{ redirectAfter?: string; errorRedirectAfter?: string }>(), {
   redirectAfter: '/',
@@ -10,10 +11,11 @@ const props = withDefaults(defineProps<{ redirectAfter?: string; errorRedirectAf
 });
 
 const { data } = useOAuthProvidersQuery();
-// 連携専用のプロバイダー（PR 承認用の GitHub）はサインインに使えないので出さない
+// 連携専用のプロバイダー（PR 承認用の GitHub と Discord）はサインインに使えないので出さない
 const signInProviders = computed(() => data.value?.providers.filter((p) => p.sign_in) ?? []);
 const instanceUrls = ref<Record<string, string>>({});
 const showOAuthError = ref(false);
+const { redirectIfSignedIn } = useSignedInRedirect();
 
 onMounted(() => {
   // OAuth コールバックが失敗すると backend が ?oauth_error= 付きで戻す。
@@ -21,9 +23,11 @@ onMounted(() => {
   showOAuthError.value = params.has('oauth_error');
 });
 
-function onStart(provider: string, requiresInstanceUrl: boolean) {
+async function onStart(provider: string, requiresInstanceUrl: boolean) {
   const instanceUrl = requiresInstanceUrl ? instanceUrls.value[provider]?.trim() : undefined;
   if (requiresInstanceUrl && !instanceUrl) return;
+  // 別のタブで既にログインしていれば、OAuth を始めずに戻り先へ進む（始めると連携の追加とみなされる）
+  if (await redirectIfSignedIn(props.redirectAfter)) return;
   startOAuth(provider, {
     redirectAfter: props.redirectAfter,
     // プロバイダーエラー時は OAuth ボタンのあるページ（signin/signup）へ戻してエラーを表示させる。
@@ -52,7 +56,7 @@ function onStart(provider: string, requiresInstanceUrl: boolean) {
           <Input
             type="url"
             input-mode="url"
-            placeholder="https://gitlab.example.com"
+            :placeholder="instanceUrlPlaceholder(provider.provider)"
             :value="instanceUrls[provider.provider] ?? ''"
             :on-value-change="(v: string) => (instanceUrls[provider.provider] = v)"
           />

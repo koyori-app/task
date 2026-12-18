@@ -1,13 +1,22 @@
 import createFetchClient, { type Middleware } from 'openapi-fetch';
 import { createClient } from '@koyori-app/openapi-vue-query';
 import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
-import { useQuery } from '@tanstack/vue-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
 /** Session /me cache duration — auth source of truth refresh interval. */
 export const AUTH_ME_STALE_TIME_MS = 60_000;
+/**
+ * プロジェクトの設定から引く一覧（ステータス・ラベル・種別・担当者候補）の staleTime。
+ * 設定の画面が変更のたびに invalidate するので、その間の取り直しは要らない
+ */
+export const PROJECT_SETTINGS_STALE_TIME_MS = 60_000;
 export const TASK_SEARCH_STALE_TIME_MS = 30_000;
+export const MY_INVITATIONS_PATH = '/v1/invitations' as const;
+const MY_INVITATIONS_PAGE_SIZE = 20;
+const TENANT_AUDIT_LOGS_PATH = '/v1/tenants/{tenant_id}/audit-logs' as const;
+const TENANT_AUDIT_LOGS_PAGE_SIZE = 50;
 
 export const LIST_PROJECTS_PATH = '/v1/tenants/{tenant_id}/projects' as const;
 export const TASK_SEARCH_PATH =
@@ -65,11 +74,11 @@ export function isSessionRejected(error: unknown): boolean {
 }
 
 /** /me の再試行。拒否は確定なので再試行せず、5xx・通信断だけ 2 回まで。 */
-export const ME_RETRY_COUNT = 2;
+const ME_RETRY_COUNT = 2;
 export function meRetry(failureCount: number, error: unknown): boolean {
   return !isSessionRejected(error) && failureCount < ME_RETRY_COUNT;
 }
-export const meRetryDelay = (attempt: number) => Math.min(1000 * 2 ** attempt, 10_000);
+const meRetryDelay = (attempt: number) => Math.min(1000 * 2 ** attempt, 10_000);
 
 /** Typed TanStack Vue Query helpers for task OpenAPI paths. */
 export const apiClient = createClient<paths>(fetchClient);
@@ -85,6 +94,14 @@ export const projectLabelsQueryOptions = (
   projectId: ProjectUuid | null | undefined,
 ) =>
   apiClient.queryOptions('get', '/v1/tenants/{tenant_id}/projects/{project_id}/labels', {
+    params: { path: { tenant_id: tenantId ?? '', project_id: projectId ?? '' } },
+  });
+
+export const projectTaskTypesQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  projectId: ProjectUuid | null | undefined,
+) =>
+  apiClient.queryOptions('get', '/v1/tenants/{tenant_id}/projects/{project_id}/task-types', {
     params: { path: { tenant_id: tenantId ?? '', project_id: projectId ?? '' } },
   });
 
@@ -128,7 +145,7 @@ export function useProjectsQuery(tenantId: MaybeRefOrGetter<TenantUuid | null | 
   );
 }
 
-const ASSIGNABLE_USERS_PATH =
+export const ASSIGNABLE_USERS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/assignable-users' as const;
 
 /**
@@ -162,6 +179,7 @@ export function useAssignableUsersQuery(
           return data;
         },
         enabled: !!tenantUuid && !!projectUuid,
+        staleTime: PROJECT_SETTINGS_STALE_TIME_MS,
       };
     }),
   );
@@ -174,10 +192,18 @@ const USER_PROFILE_PATH = '/v1/tenants/{tenant_id}/users/{user_id}' as const;
  *
  * テナントに関わらない利用者も 404 で返る（存在を明かさない）。
  * それ以外の失敗は `status` を付けて投げる（閲覧者が客分なら 403）。
+ *
+ * `options.staleTime` はキャッシュを新鮮と見なす間（ms）。メンションの札のカードは `Infinity` を渡し、
+ * 同じ人を開き直しても取りに行かない。プロフィールの画面は渡さず、開くたびに取り直す。
+ *
+ * `options.abortable` を偽にすると、取得に AbortSignal を渡さない。TanStack Query は signal を使わぬ取得を、
+ * 最後の購読者が外れても（カードを閉じる・別の人へ移る）中断せず、結果をキャッシュに入れる。
+ * 既定は渡す（プロフィールの画面を離れたら中断する）。
  */
 export function useUserProfileQuery(
   tenantId: MaybeRefOrGetter<TenantUuid | null | undefined>,
   userId: MaybeRefOrGetter<string>,
+  options?: { staleTime?: number; abortable?: boolean },
 ) {
   return useQuery(
     computed(() => {
@@ -187,10 +213,11 @@ export function useUserProfileQuery(
       const params = { params: { path: { tenant_id: tenantUuid!, user_id: userUuid } } };
       return {
         queryKey: ['get', USER_PROFILE_PATH, params],
-        queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        // signal は context の getter で、触れた時点で「使った」と見なされる（分割代入で受けない）
+        queryFn: async (context: { signal: AbortSignal }) => {
           const { data, error, response } = await fetchClient.GET(USER_PROFILE_PATH, {
             ...params,
-            signal,
+            ...(options?.abortable === false ? {} : { signal: context.signal }),
           });
           if (response.status === 404) return null;
           if (error) throw Object.assign(new Error(error.message), { status: response.status });
@@ -198,6 +225,7 @@ export function useUserProfileQuery(
         },
         enabled: !!tenantUuid && !!userUuid,
         retry: false,
+        ...(options?.staleTime !== undefined ? { staleTime: options.staleTime } : {}),
       };
     }),
   );
@@ -210,6 +238,125 @@ export function useMeQuery(options?: { enabled?: MaybeRefOrGetter<boolean> }) {
     retryDelay: meRetryDelay,
     ...(options?.enabled !== undefined ? { enabled: options.enabled } : {}),
   });
+}
+
+export function useMyInvitationsQuery(options?: { enabled?: MaybeRefOrGetter<boolean> }) {
+  return useInfiniteQuery({
+    queryKey: ['get', MY_INVITATIONS_PATH],
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam, signal }) => {
+      const { data, error, response } = await fetchClient.GET(MY_INVITATIONS_PATH, {
+        params: { query: { limit: MY_INVITATIONS_PAGE_SIZE, cursor: pageParam ?? undefined } },
+        signal,
+      });
+      if (!response.ok || !data) {
+        throw Object.assign(new Error(error?.message ?? 'Invitation list unavailable'), {
+          status: response.status,
+        });
+      }
+      return data;
+    },
+    getNextPageParam: (lastPage) =>
+      typeof lastPage.next_cursor === 'string' && lastPage.next_cursor.length > 0
+        ? lastPage.next_cursor
+        : undefined,
+    staleTime: AUTH_ME_STALE_TIME_MS,
+    retry: false,
+    enabled: () => toValue(options?.enabled) ?? true,
+  });
+}
+
+export function useTenantAuditLogsQuery(
+  tenantId: string,
+  options?: { enabled?: MaybeRefOrGetter<boolean> },
+) {
+  const path = { tenant_id: tenantId };
+  return useInfiniteQuery({
+    queryKey: ['get', TENANT_AUDIT_LOGS_PATH, { params: { path } }],
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam, signal }) => {
+      const { data, error, response } = await fetchClient.GET(TENANT_AUDIT_LOGS_PATH, {
+        params: {
+          path,
+          query: { limit: TENANT_AUDIT_LOGS_PAGE_SIZE, cursor: pageParam ?? undefined },
+        },
+        signal,
+      });
+      if (!response.ok || !data) {
+        throw Object.assign(new Error(error?.message ?? 'Audit logs unavailable'), {
+          status: response.status,
+        });
+      }
+      return data;
+    },
+    getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
+    retry: false,
+    enabled: () => toValue(options?.enabled) ?? true,
+  });
+}
+
+export function useAcceptMyInvitationMutation() {
+  return apiClient.useMutation('post', '/v1/invitations/{invitation_id}/accept');
+}
+
+export function useDeclineInvitationMutation() {
+  return apiClient.useMutation('delete', '/v1/invitations/{invitation_id}');
+}
+
+/** 一覧とサイドバーの未読数は、この前方一致の queryKey でまとめて invalidate する */
+export const NOTIFICATIONS_PATH = '/v1/users/me/notifications' as const;
+const NOTIFICATIONS_PAGE_SIZE = 30;
+
+async function fetchNotifications(query: { limit: number; cursor?: string }, signal: AbortSignal) {
+  const { data, error, response } = await fetchClient.GET(NOTIFICATIONS_PATH, {
+    params: { query },
+    signal,
+  });
+  if (!response.ok || !data) {
+    throw Object.assign(new Error(error?.message ?? 'Notification list unavailable'), {
+      status: response.status,
+    });
+  }
+  return data;
+}
+
+export function useNotificationsQuery() {
+  return useInfiniteQuery({
+    queryKey: ['get', NOTIFICATIONS_PATH, 'list'],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam, signal }) =>
+      fetchNotifications(
+        { limit: NOTIFICATIONS_PAGE_SIZE, cursor: pageParam ?? undefined },
+        signal,
+      ),
+    getNextPageParam: (lastPage) =>
+      typeof lastPage.next_cursor === 'string' && lastPage.next_cursor.length > 0
+        ? lastPage.next_cursor
+        : undefined,
+    retry: false,
+  });
+}
+
+/** サイドバーの未読数。通知を届ける SSE が無いので 60 秒ごとに取り直す */
+export function useUnreadNotificationCountQuery() {
+  return useQuery({
+    queryKey: ['get', NOTIFICATIONS_PATH, 'unread-count'],
+    queryFn: async ({ signal }) => {
+      const data = await fetchNotifications({ limit: 1 }, signal);
+      return typeof data.unread_count === 'number' ? data.unread_count : 0;
+    },
+    refetchInterval: 60_000,
+    staleTime: 30_000,
+    retry: false,
+  });
+}
+
+export function useMarkNotificationReadMutation() {
+  return apiClient.useMutation('patch', '/v1/users/me/notifications/{id}/read');
+}
+
+export function useMarkAllNotificationsReadMutation() {
+  return apiClient.useMutation('patch', '/v1/users/me/notifications/read-all');
 }
 
 /** 有効な OAuth ログインプロバイダー一覧（backend 起動時に固定されるため長めにキャッシュ）。 */
@@ -235,6 +382,31 @@ export function useRevokePersonalTokenMutation() {
   return apiClient.useMutation('delete', '/v1/personal_tokens/{id}');
 }
 
+/** MCP の OAuth の同意画面: 認可の要求を確かめ、画面に出す中身を得る。 */
+export function usePreviewAuthorizationMutation() {
+  return apiClient.useMutation('post', '/v1/oauth_grants/preview');
+}
+
+export function useApproveAuthorizationMutation() {
+  return apiClient.useMutation('post', '/v1/oauth_grants/authorize');
+}
+
+export function useDenyAuthorizationMutation() {
+  return apiClient.useMutation('post', '/v1/oauth_grants/deny');
+}
+
+/** 連携中のアプリ（自分の OAuth の許可）。 */
+export const oauthGrantsQueryOptions = () =>
+  apiClient.queryOptions('get', '/v1/oauth_grants', undefined, { retry: false });
+
+export function useOAuthGrantsQuery() {
+  return apiClient.useQuery('get', '/v1/oauth_grants', undefined, { retry: false });
+}
+
+export function useRevokeOAuthGrantMutation() {
+  return apiClient.useMutation('delete', '/v1/oauth_grants/{id}');
+}
+
 export const devicesQueryOptions = () =>
   apiClient.queryOptions('get', '/v1/users/me/devices', undefined, { retry: false });
 
@@ -250,10 +422,18 @@ export function useCreateDesktopAuthCodeMutation() {
   return apiClient.useMutation('post', '/v1/desktop/auth/codes');
 }
 
-export function useTenantsQuery() {
+/** テナント一覧の取得の定義。store・URL の解決・画面がこの 1 つを共有する（TASK-653） */
+export const tenantsQueryOptions = () =>
+  apiClient.queryOptions('get', '/v1/tenants', undefined, {
+    staleTime: AUTH_ME_STALE_TIME_MS,
+    retry: false,
+  });
+
+export function useTenantsQuery(options?: { enabled?: MaybeRefOrGetter<boolean> }) {
   return apiClient.useQuery('get', '/v1/tenants', undefined, {
     staleTime: AUTH_ME_STALE_TIME_MS,
     retry: false,
+    ...(options?.enabled !== undefined ? { enabled: options.enabled } : {}),
   });
 }
 
@@ -373,11 +553,21 @@ export function useTotpSetupMutation() {
 }
 
 export function useTotpVerifySetupMutation() {
-  return apiClient.useMutation('post', '/v1/auth/2fa/totp/verify-setup');
+  return apiClient.useMutation('post', '/v1/auth/2fa/totp/verify-setup', { gcTime: 0 }); // リカバリーコードを返す。キャッシュに残さない
 }
 
 export function useVerifyTwoFactorMutation() {
   return apiClient.useMutation('post', '/v1/auth/2fa/verify');
+}
+
+export function useDeleteTotpMutation() {
+  return apiClient.useMutation('delete', '/v1/auth/2fa/totp');
+}
+
+export function useRegenerateRecoveryCodesMutation() {
+  return apiClient.useMutation('post', '/v1/auth/2fa/recovery-codes/regenerate', {
+    gcTime: 0, // リカバリーコードを返す。キャッシュに残さない
+  });
 }
 
 export function useRegisterMutation() {
@@ -445,10 +635,23 @@ export function usePasswordChangeMutation() {
 export const DRIVE_FOLDERS_PATH = '/v1/tenants/{tenant_id}/drive/folders' as const;
 export const DRIVE_FILES_PATH = '/v1/tenants/{tenant_id}/drive/files' as const;
 export const DRIVE_FILE_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}' as const;
-export const DRIVE_FILE_CONTENT_UPDATE_PATH =
-  '/v1/tenants/{tenant_id}/drive/files/{id}/content' as const;
-export const DRIVE_FILE_TASKS_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/tasks' as const;
-export const DRIVE_FILE_CONTENT_PATH = '/v1/drive/files/{id}/content' as const;
+const DRIVE_FILE_CONTENT_UPDATE_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/content' as const;
+const DRIVE_FILE_TASKS_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/tasks' as const;
+const DRIVE_FILE_CONTENT_PATH = '/v1/drive/files/{id}/content' as const;
+// ドキュメントの共同編集（docs/dev/design/document-collab.md）
+export const DRIVE_FILE_COLLAB_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/collab' as const;
+export const DRIVE_FILE_COLLAB_UPDATES_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/collab/updates' as const;
+export const DRIVE_FILE_COLLAB_AWARENESS_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/collab/awareness' as const;
+export const DRIVE_FILE_COLLAB_FLUSH_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/collab/flush' as const;
+/** SSE。EventSource で開くので fetchClient は通さない */
+export const DRIVE_FILE_COLLAB_EVENTS_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/collab/events' as const;
+const DRIVE_FILE_REVISIONS_PATH = '/v1/tenants/{tenant_id}/drive/files/{id}/revisions' as const;
+const DRIVE_FILE_REVISION_PATH =
+  '/v1/tenants/{tenant_id}/drive/files/{id}/revisions/{revision_id}' as const;
 
 /** ドキュメント一覧の取得件数（API の上限）。 */
 export const DOCUMENT_LIST_LIMIT = 200;
@@ -497,6 +700,58 @@ export const driveFileTasksQueryOptions = (
     params: { path: { tenant_id: tenantId ?? '', id: fileId } },
   });
 
+/** ドキュメントの版の一覧（新しい順、本文なし） */
+export const driveFileRevisionsQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  fileId: string,
+) =>
+  apiClient.queryOptions('get', DRIVE_FILE_REVISIONS_PATH, {
+    params: { path: { tenant_id: tenantId ?? '', id: fileId } },
+  });
+
+/** ドキュメントの 1 つの版（本文つき）。版は書き換わらないこともあるが、窓の中は上書きされる */
+export const driveFileRevisionQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  fileId: string,
+  revisionId: string,
+) =>
+  apiClient.queryOptions('get', DRIVE_FILE_REVISION_PATH, {
+    params: { path: { tenant_id: tenantId ?? '', id: fileId, revision_id: revisionId } },
+  });
+
+const TASK_DESCRIPTION_REVISIONS_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions' as const;
+export const TASK_DESCRIPTION_REVISION_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions/{revision_id}' as const;
+
+/** タスクの説明の版の一覧（新しい順、本文なし） */
+export const taskDescriptionRevisionsQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  projectId: ProjectUuid | null | undefined,
+  taskId: string,
+) =>
+  apiClient.queryOptions('get', TASK_DESCRIPTION_REVISIONS_PATH, {
+    params: { path: { tenant_id: tenantId ?? '', project_id: projectId ?? '', id: taskId } },
+  });
+
+/** タスクの説明の 1 つの版（本文つき。版は書き換わらない） */
+export const taskDescriptionRevisionQueryOptions = (
+  tenantId: TenantUuid | null | undefined,
+  projectId: ProjectUuid | null | undefined,
+  taskId: string,
+  revisionId: string,
+) =>
+  apiClient.queryOptions('get', TASK_DESCRIPTION_REVISION_PATH, {
+    params: {
+      path: {
+        tenant_id: tenantId ?? '',
+        project_id: projectId ?? '',
+        id: taskId,
+        revision_id: revisionId,
+      },
+    },
+  });
+
 /**
  * ファイル本文（テキスト）。配信は `Last-Modified` 付きで `Cache-Control` が無く、
  * ブラウザが経験則で古い本文を返しうるので、毎回 `ETag` で確かめさせる（`no-cache`）。
@@ -531,4 +786,63 @@ export function createTestApiClient(fetchImpl: (input: Request) => Promise<Respo
       fetch: fetchImpl,
     }),
   );
+}
+
+// ---- 管理者（認証復旧・一般登録ポリシー） ----
+
+export function useAdminUsersQuery() {
+  return apiClient.useQuery('get', '/v1/admin/users', undefined, { retry: false });
+}
+
+/** id が変わったらキーも取得先も追従する（前の利用者の認証方法を残さない）。 */
+export function useAdminAuthMethodsQuery(id: MaybeRefOrGetter<string>) {
+  return useQuery(
+    computed(() => {
+      const params = { params: { path: { id: toValue(id) } } };
+      return {
+        queryKey: ['get', '/v1/admin/users/{id}/auth-methods', params],
+        queryFn: async ({ signal }: { signal: AbortSignal }) => {
+          const { data, error } = await fetchClient.GET('/v1/admin/users/{id}/auth-methods', {
+            ...params,
+            signal,
+          });
+          if (error) throw error;
+          return data!;
+        },
+        retry: false,
+      };
+    }),
+  );
+}
+
+export function useAdminCreateUserMutation() {
+  return apiClient.useMutation('post', '/v1/admin/users');
+}
+
+export function useAdminUpdateUserMutation() {
+  return apiClient.useMutation('patch', '/v1/admin/users/{id}');
+}
+
+export function useAdminPasswordResetMutation() {
+  return apiClient.useMutation('post', '/v1/admin/users/{id}/password-reset');
+}
+
+export function useAdminReset2faMutation() {
+  return apiClient.useMutation('post', '/v1/admin/users/{id}/reset-2fa');
+}
+
+export function useAdminDeletePasskeyMutation() {
+  return apiClient.useMutation('delete', '/v1/admin/users/{id}/passkeys/{passkey_id}');
+}
+
+export function useAdminDisconnectOAuthMutation() {
+  return apiClient.useMutation('delete', '/v1/admin/users/{id}/oauth/{provider}');
+}
+
+export function useAdminSystemSettingsQuery() {
+  return apiClient.useQuery('get', '/v1/admin/system/settings', undefined, { retry: false });
+}
+
+export function useAdminUpdateSystemSettingsMutation() {
+  return apiClient.useMutation('patch', '/v1/admin/system/settings');
 }

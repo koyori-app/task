@@ -6,6 +6,7 @@ use payload::project_members::AssignableUserResponse;
 use payload::projects::ProjectResponse;
 use payload::sprints::SprintResponse;
 use payload::statuses::ProjectStatusResponse;
+use payload::task_types::TaskTypeResponse;
 use uuid::Uuid;
 
 use crate::api::ApiClient;
@@ -48,8 +49,23 @@ pub fn parse_task_ref(value: &str) -> Result<TaskRef> {
 }
 
 pub async fn list_projects(api: &ApiClient) -> Result<Vec<ProjectResponse>> {
-    api.get(&["v1", "tenants", api.tenant_id(), "projects"], &[])
+    list_projects_in_tenant(api, api.tenant_id()).await
+}
+
+async fn list_projects_in_tenant(api: &ApiClient, tenant_id: &str) -> Result<Vec<ProjectResponse>> {
+    api.get(&["v1", "tenants", tenant_id, "projects"], &[])
         .await
+}
+
+/// 制限付きの PAT でプロジェクトのキーを引けないときの案内。`task init` も同じ文を出す。
+pub(crate) const RESTRICTED_TOKEN_HINT: &str = "This token is limited to specific projects, so project keys and KEY-N task references cannot be looked up. Use the project UUID (--project, or `project` in .koyori-task.yaml) and task UUIDs. The token also needs the read:project scope.";
+
+/// 終了コードは一覧の 403 と同じ 4。
+pub(crate) fn restricted_token_error() -> CliError {
+    CliError {
+        exit_code: 4,
+        message: RESTRICTED_TOKEN_HINT.to_string(),
+    }
 }
 
 pub async fn resolve_project(api: &ApiClient, key_or_id: &str) -> Result<ProjectResponse> {
@@ -61,11 +77,24 @@ pub async fn resolve_project(api: &ApiClient, key_or_id: &str) -> Result<Project
             )
             .await;
     }
-    list_projects(api)
+    // 制限付きの PAT ではプロジェクトの一覧が 403 になり、権限不足の文だけでは何を直せばよいか
+    // 読めない。分かっているときは送る前に止め、UUID を使うよう案内する（終了コードは 403 と同じ 4）
+    if api.project_restricted() {
+        return Err(restricted_token_error());
+    }
+    resolve_project_key(api, api.tenant_id(), key_or_id).await
+}
+
+pub(crate) async fn resolve_project_key(
+    api: &ApiClient,
+    tenant_id: &str,
+    key: &str,
+) -> Result<ProjectResponse> {
+    list_projects_in_tenant(api, tenant_id)
         .await?
         .into_iter()
-        .find(|project| project.key.eq_ignore_ascii_case(key_or_id))
-        .ok_or_else(|| CliError::not_found(format!("Project not found: {key_or_id}")))
+        .find(|project| project.key.eq_ignore_ascii_case(key))
+        .ok_or_else(|| CliError::not_found(format!("Project not found: {key}")))
 }
 
 pub async fn list_statuses(
@@ -203,6 +232,29 @@ pub fn pick_label_id(items: &[LabelResponse], name: &str) -> Result<Uuid> {
     )
 }
 
+pub async fn list_task_types(api: &ApiClient, project_id: Uuid) -> Result<Vec<TaskTypeResponse>> {
+    list_under_project(api, project_id, "task-types", &[]).await
+}
+
+pub async fn resolve_task_type_id(api: &ApiClient, project_id: Uuid, name: &str) -> Result<Uuid> {
+    if let Ok(uuid) = Uuid::parse_str(name) {
+        return Ok(uuid);
+    }
+    pick_task_type_id(&list_task_types(api, project_id).await?, name)
+}
+
+/// 取得済みの一覧から名前で引く（一括作成が一覧を使い回すための入口）。
+pub fn pick_task_type_id(items: &[TaskTypeResponse], name: &str) -> Result<Uuid> {
+    if let Ok(uuid) = Uuid::parse_str(name) {
+        return Ok(uuid);
+    }
+    pick_named_id(
+        "Type",
+        name,
+        items.iter().map(|item| (item.id, item.name.as_str())),
+    )
+}
+
 pub async fn list_milestones(api: &ApiClient, project_id: Uuid) -> Result<Vec<MilestoneResponse>> {
     list_under_project(api, project_id, "milestones", &[]).await
 }
@@ -261,6 +313,42 @@ pub async fn list_assignable_users(
 /// 名前を 1 つ引くだけの `?username=` は `read:task` でも通るので、一覧を読むだけの
 /// PAT でも `--assignee` を名前で書ける。候補の列挙には `write:task` が要るため、
 /// 綴りを外したときの候補は読めないことがある。そのときは候補なしで返す。
+/// 複数の担当者名を一度に引き（`?usernames=`）、名前ごとの ID を返す。
+///
+/// 一致した名前は `resolve_user_id` と同じ突き合わせ（大文字小文字を無視した完全一致、
+/// 曖昧なら失敗）で決める。一致しなかった名前は返さない。候補つきの「見つからない」の
+/// 文は `resolve_user_id` が組むので、呼び出し側はその名前だけをそちらで引き直す。
+/// `names` は `ASSIGNABLE_USERNAMES_MAX` 件まで（呼び出し側で分ける）。
+pub async fn lookup_user_ids(
+    api: &ApiClient,
+    project_id: Uuid,
+    names: &[&str],
+) -> Result<Vec<(String, Result<Uuid>)>> {
+    let matched: Vec<AssignableUserResponse> = list_under_project(
+        api,
+        project_id,
+        "assignable-users",
+        &[("usernames", names.join(","))],
+    )
+    .await?;
+    Ok(names
+        .iter()
+        .filter(|name| {
+            matched
+                .iter()
+                .any(|user| user.username.eq_ignore_ascii_case(name))
+        })
+        .map(|name| {
+            let picked = pick_named_id(
+                "Assignable user",
+                name,
+                matched.iter().map(|user| (user.id, user.username.as_str())),
+            );
+            (name.to_string(), picked)
+        })
+        .collect())
+}
+
 pub async fn resolve_user_id(api: &ApiClient, project_id: Uuid, name: &str) -> Result<Uuid> {
     if let Ok(uuid) = Uuid::parse_str(name) {
         return Ok(uuid);
@@ -379,6 +467,11 @@ mod tests {
             name: name.into(),
             color: "#000000".into(),
             position,
+            category: if is_done_state {
+                entity::project_statuses::StatusCategory::Done.into()
+            } else {
+                entity::project_statuses::StatusCategory::Todo.into()
+            },
             is_default,
             is_done_state,
             is_default_done: false,
@@ -540,5 +633,11 @@ mod tests {
         let err = not_found_with_candidates("Sprint", "week-1", vec![]);
 
         assert!(err.message.contains("none"), "{}", err.message);
+    }
+
+    #[test]
+    fn the_restricted_token_hint_names_the_repository_file() {
+        assert!(RESTRICTED_TOKEN_HINT.contains(crate::repo_config::FILE_NAME));
+        assert_eq!(restricted_token_error().exit_code, 4);
     }
 }

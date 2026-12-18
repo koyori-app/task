@@ -18,18 +18,21 @@ async fn body(app: &TestApp, tp: &TestTenantProject, query: &str) -> Value {
 }
 async fn status(app: &TestApp, project: Uuid, done: bool) -> Uuid {
     let id = Uuid::new_v4();
-    project_statuses::ActiveModel {
-        id: Set(id),
-        project_id: Set(project),
-        name: Set(if done { "Done" } else { "Todo" }.into()),
-        color: Set("#123456".into()),
-        position: Set(if done { 1 } else { 0 }),
-        is_default: Set(!done),
-        is_done_state: Set(done),
-        is_default_done: Set(done),
-        created_at: Set(Utc::now().into()),
-    }
-    .insert(&app.state.db)
+    crate::common::insert_status(
+        &app.state.db,
+        id,
+        project,
+        if done { "Done" } else { "Todo" },
+        "#123456",
+        if done { 1 } else { 0 },
+        if done {
+            project_statuses::StatusCategory::Done
+        } else {
+            project_statuses::StatusCategory::Todo
+        },
+        !done,
+        done,
+    )
     .await
     .unwrap();
     id
@@ -73,6 +76,8 @@ async fn seed(
             )),
             hard_deadline: Set(None),
             planned_start_on: Set(None),
+            require_all_assignees_done: Set(false),
+            task_type_id: Set(None),
             estimated_minutes: Set(None),
             is_archived: Set(false),
             created_by: Set(user),
@@ -92,6 +97,7 @@ async fn seed(
         user_id: Set(user),
         role: Set("primary".into()),
         assigned_at: Set(now.into()),
+        completed_at: Set(None),
     }))
     .exec(&app.state.db)
     .await
@@ -287,6 +293,8 @@ async fn projects_counts_and_updates_follow_member_and_guest_access() {
         ],
     )
     .await;
+    // TASK-501 より前と同じく、載せた人だけが入れる形にする
+    crate::common::stop_inheriting(&app.state.db, other.project_id).await;
     for id in [public_ids[0], private_ids[0]] {
         execute_sql(&app.state.db,"INSERT INTO task_activities (id,task_id,user_id,event_type,payload,created_at) VALUES ($1,$2,$3,'task_created','{}',now())",vec![Uuid::new_v4().into(),id.into(),owner.id.into()]).await;
     }
@@ -412,4 +420,99 @@ async fn token_scope_and_tenant_bindings_are_enforced() {
             .status(),
         StatusCode::FORBIDDEN
     );
+}
+
+/// TASK-631: タスクの表示に要るステータスは、表示する頁のタスクの分と、頁に出るプロジェクトの
+/// 既定の完了状態だけを 1 本で読む。見えるプロジェクトが 100 あっても、読む条件に入る値は頁の分だけで、
+/// 表示が 0 件なら読まない。既定の完了状態の無いプロジェクトのタスクは `done_status_id` が null。
+/// 修正前は見えるプロジェクト全部のステータスを読んでいた（条件に 100 を超える値）— 赤。
+#[tokio::test]
+async fn task_statuses_are_read_only_for_the_shown_page() {
+    use entity::projects;
+    let mut app = TestApp::new().await;
+    let (user, tp, todo, done) = setup(&mut app).await;
+    // 同じテナントにプロジェクトを 99 足す（どれも 2 つのステータスを持つ）
+    for i in 0..99 {
+        let id = Uuid::new_v4();
+        projects::ActiveModel {
+            id: Set(id),
+            name: Set(format!("extra {i:02}")),
+            description: Set(String::new()),
+            tenant_id: Set(tp.tenant_id),
+            icon_emoji: Set(None),
+            icon_url: Set(None),
+            icon_storage_key: Set(None),
+            key: Set(format!("X{i:02}")),
+            personal_owner_id: Set(None),
+            inherit_tenant_members: Set(true),
+            default_status_id: Set(None),
+            default_done_status_id: Set(None),
+        }
+        .insert(&app.state.db)
+        .await
+        .unwrap();
+        status(&app, id, false).await;
+        status(&app, id, true).await;
+    }
+    seed(&app, &tp, user.id, todo, 3).await;
+    // 既定の完了状態の無いプロジェクトのタスクも混ぜる（同じテナントの 1 つから完了状態を外す）
+    let bare = Uuid::new_v4();
+    projects::ActiveModel {
+        id: Set(bare),
+        name: Set("bare".into()),
+        description: Set(String::new()),
+        tenant_id: Set(tp.tenant_id),
+        icon_emoji: Set(None),
+        icon_url: Set(None),
+        icon_storage_key: Set(None),
+        key: Set("BARE".into()),
+        personal_owner_id: Set(None),
+        inherit_tenant_members: Set(true),
+        default_status_id: Set(None),
+        default_done_status_id: Set(None),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let bare_todo = status(&app, bare, false).await;
+    let bare_tp = TestTenantProject {
+        tenant_id: tp.tenant_id,
+        project_id: bare,
+    };
+    let bare_tasks = seed(&app, &bare_tp, user.id, bare_todo, 2).await;
+
+    let statuses_reads = |sql: &[String]| -> Vec<String> {
+        sql.iter()
+            .filter(|s| s.contains(r#"FROM "project_statuses""#))
+            .cloned()
+            .collect()
+    };
+    app.clear_sql_log();
+    let shown = body(&app, &tp, "filter=today&limit=5").await;
+    let reads = statuses_reads(&app.sql_since_clear());
+    assert_eq!(reads.len(), 1, "{reads:#?}");
+    // 条件に入る値は頁の分（ステータス 2 + プロジェクト 2）。プロジェクトの数（101）に依らない
+    let placeholders = reads[0].matches('$').count();
+    assert!(placeholders <= 10, "{placeholders}: {}", reads[0]);
+
+    let tasks = shown["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 5);
+    for task in tasks {
+        let id: Uuid = task["task"]["id"].as_str().unwrap().parse().unwrap();
+        if bare_tasks.contains(&id) {
+            assert!(task["done_status_id"].is_null(), "{task}");
+            assert_eq!(task["task"]["status"]["id"], bare_todo.to_string());
+        } else {
+            assert_eq!(task["done_status_id"], done.to_string(), "{task}");
+            assert_eq!(task["task"]["status"]["id"], todo.to_string());
+        }
+    }
+    // プロジェクト別の集計は見える全プロジェクト（101）のまま
+    assert_eq!(shown["projects"].as_array().unwrap().len(), 101);
+
+    // 表示が 0 件ならステータスを読まない
+    app.clear_sql_log();
+    let none = body(&app, &tp, "filter=overdue").await;
+    assert!(none["tasks"].as_array().unwrap().is_empty());
+    assert!(statuses_reads(&app.sql_since_clear()).is_empty());
 }

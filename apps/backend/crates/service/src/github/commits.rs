@@ -9,11 +9,10 @@
 
 use chrono::{DateTime, Utc};
 use reqwest::{Client, Method};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, prelude::Uuid};
+use sea_orm::{DatabaseConnection, prelude::Uuid};
 use serde::Deserialize;
 
 use common::settings::GithubAppSettings;
-use entity::github_integrations;
 
 use super::client::api_base;
 use super::sync::installation_token;
@@ -92,7 +91,12 @@ pub struct PushRange<'a> {
     pub page: u32,
 }
 
-fn request(http: &Client, method: Method, url: &str, token: &str) -> reqwest::RequestBuilder {
+pub(super) fn request(
+    http: &Client,
+    method: Method,
+    url: &str,
+    token: &str,
+) -> reqwest::RequestBuilder {
     http.request(method, url)
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
@@ -178,9 +182,7 @@ pub async fn fetch_push_commits_page(
     project_id: Uuid,
     range: PushRange<'_>,
 ) -> Result<BackfillPage, anyhow::Error> {
-    let integration = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(db)
+    let integration = crate::forge::integration::find_github_for_project(db, project_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))?;
     let token = installation_token(http, settings, integration.installation_id).await?;
@@ -213,9 +215,7 @@ pub async fn fetch_pull_request_commits_page(
     number: i32,
     page: u32,
 ) -> Result<PullRequestCommitsPage, anyhow::Error> {
-    let integration = github_integrations::Entity::find()
-        .filter(github_integrations::Column::ProjectId.eq(project_id))
-        .one(db)
+    let integration = crate::forge::integration::find_github_for_project(db, project_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))?;
     let token = installation_token(http, settings, integration.installation_id).await?;

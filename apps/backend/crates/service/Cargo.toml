@@ -3,21 +3,30 @@ name = "service"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# 統合テストが Discord の宛先を loopback のモックへ向けるためのもの。通常のビルドでは有効にしない
+test-support = []
+
 [dependencies]
 entity = { path = "../entity" }
 common = { path = "../common" }
 payload = { path = "../payload" }
+validator = { workspace = true }
 aes-gcm = "0.11"
 anyhow = { workspace = true }
 auth-core = { workspace = true }
+auth-core-discord = { workspace = true }
 auth-core-github = { workspace = true }
 auth-core-gitlab = { workspace = true }
+auth-core-forgejo = { workspace = true }
 forge-core = { workspace = true }
 forge-github = { workspace = true }
-argon2 = "0.5.3"
+forge-forgejo = { workspace = true }
+forge-gitlab = { workspace = true }
+argon2 = "0.6.0"
 axum = { workspace = true }
-axum_session = { version = "0.20.0" }
-axum_session_redispool = { version = "0.11.0" }
+axum_session = { version = "0.23.1" }
+axum_session_redispool = { version = "0.14.0" }
 base64 = "0.23.0"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -27,8 +36,9 @@ hmac = "0.13"
 image = { version = "0.25", default-features = false, features = ["png"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
 mime_guess = "2"
-object_store = { version = "0.11", features = ["aws", "http"] }
-qrcode = "0.14"
+object_store = { version = "0.14", features = ["aws", "http"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+qrcode = "0.15"
 rand = "0.10"
 redis = { workspace = true }
 redis_pool = { workspace = true }
@@ -38,11 +48,12 @@ sea-orm = { workspace = true, features = ["with-chrono", "postgres-array"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
+yrs = "0.28.2"
 subtle = "2.4"
 thiserror = { workspace = true }
 async-trait = "0.1"
 dotenvy = { workspace = true }
-tokio = { version = "1.52.1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net"] }
+tokio = { version = "1.52.1", features = ["fs", "io-util", "macros", "rt-multi-thread", "net", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
 tracing = { workspace = true }

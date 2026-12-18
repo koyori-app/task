@@ -1,5 +1,4 @@
 use apalis::layers::WorkerBuilderExt;
-use apalis::layers::retry::RetryPolicy;
 use apalis::prelude::WorkerBuilder;
 use apalis_board::axum::{
     framework::{ApiBuilder, RegisterRoute},
@@ -26,27 +25,33 @@ use handler::AppState;
 use handler::middlewares::logging::logging_middleware;
 use job::{
     JobState,
-    already_registered_email::{
-        self, MAX_RETRIES as ALREADY_REGISTERED_MAX_RETRIES, QUEUE_NAME as ALREADY_REGISTERED_QUEUE,
-    },
+    already_registered_email::{self, QUEUE_NAME as ALREADY_REGISTERED_QUEUE},
     deadline_soon,
     failure_report::JobFailureReportLayer,
     github_issue_sync::{self, QUEUE_NAME as GITHUB_ISSUE_SYNC_QUEUE},
     github_webhook::{self, QUEUE_NAME as GITHUB_WEBHOOK_QUEUE},
     notification_email, notification_retention,
-    password_reset_email::{
-        self, MAX_RETRIES as PW_RESET_MAX_RETRIES, QUEUE_NAME as PW_RESET_QUEUE,
-    },
+    password_reset_email::{self, QUEUE_NAME as PW_RESET_QUEUE},
     review_summary::{
         self, MAX_RETRIES as REVIEW_SUMMARY_MAX_RETRIES, QUEUE_NAME as REVIEW_SUMMARY_QUEUE,
     },
     supervise::supervise,
-    tenant_invitation_email::{
-        self, MAX_RETRIES as TENANT_INVITATION_MAX_RETRIES, QUEUE_NAME as TENANT_INVITATION_QUEUE,
-    },
-    verification_email::{self, MAX_RETRIES, QUEUE_NAME},
+    tenant_invitation_email::{self, QUEUE_NAME as TENANT_INVITATION_QUEUE},
+    verification_email::{self, QUEUE_NAME},
     webhook_delivery,
 };
+
+/// ログインのセッションの設定。本番だけ Secure と SameSite=None にする。署名の鍵と DB の暗号の鍵は
+/// 据えない（既定のまま）ので、cookie は素の id で、Redis の値は素の JSON になる。
+pub fn session_config(is_prod: bool) -> SessionConfig {
+    SessionConfig::default()
+        .with_secure(is_prod)
+        .with_cookie_same_site(if is_prod {
+            SameSite::None
+        } else {
+            SameSite::Lax
+        })
+}
 
 pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let log_filter = tracing_subscriber::EnvFilter::new(
@@ -69,17 +74,9 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let settings = &state.settings;
     let addr = settings.listen_addr.clone();
 
-    let session_config = SessionConfig::default()
-        .with_secure(is_prod)
-        .with_cookie_same_site(if is_prod {
-            SameSite::None
-        } else {
-            SameSite::Lax
-        });
-
     let session_store = SessionStore::<SessionRedisPool>::new(
         Some(state.redis_client.conn.clone().into()),
-        session_config,
+        session_config(is_prod),
     )
     .await?;
 
@@ -103,7 +100,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
 
     let email_storage = state.verification_email_storage.as_ref().clone();
     let board_api = ApiBuilder::new(Router::new())
-        .register(email_storage)
+        .register(QUEUE_NAME, email_storage)
         .build();
 
     // ワーカーには AppState 全体ではなく、実際に使う依存だけを渡す（job → handler の循環回避）。
@@ -127,16 +124,16 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let email_worker_concurrency = verification_email::worker_concurrency(settings);
     let email_worker = tokio::spawn(supervise(
         format!("{QUEUE_NAME}-worker"),
-        move |mut ctx| {
-            let worker = WorkerBuilder::new(ctx.name())
-                .backend(email_worker_storage.clone())
-                .retry(RetryPolicy::retries(MAX_RETRIES))
+        move |ctx| {
+            let worker = WorkerBuilder::new(ctx)
+                .backend(verification_email::worker_backend(&email_worker_storage))
+                .concurrency(email_worker_concurrency)
+                .retry(job::retry_policy())
                 .layer(JobFailureReportLayer::new(QUEUE_NAME))
                 .enable_tracing()
-                .concurrency(email_worker_concurrency)
                 .data(email_worker_state.clone())
                 .build(verification_email::process);
-            Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+            Box::pin(async move { worker.run().await })
         },
         shutdown_rx.clone(),
     ));
@@ -146,16 +143,18 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let pw_reset_worker_concurrency = password_reset_email::worker_concurrency(settings);
     let pw_reset_worker = tokio::spawn(supervise(
         format!("{PW_RESET_QUEUE}-worker"),
-        move |mut ctx| {
-            let worker = WorkerBuilder::new(ctx.name())
-                .backend(pw_reset_worker_storage.clone())
-                .retry(RetryPolicy::retries(PW_RESET_MAX_RETRIES))
+        move |ctx| {
+            let worker = WorkerBuilder::new(ctx)
+                .backend(password_reset_email::worker_backend(
+                    &pw_reset_worker_storage,
+                ))
+                .concurrency(pw_reset_worker_concurrency)
+                .retry(job::retry_policy())
                 .layer(JobFailureReportLayer::new(PW_RESET_QUEUE))
                 .enable_tracing()
-                .concurrency(pw_reset_worker_concurrency)
                 .data(pw_reset_worker_state.clone())
                 .build(password_reset_email::process);
-            Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+            Box::pin(async move { worker.run().await })
         },
         shutdown_rx.clone(),
     ));
@@ -166,16 +165,18 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         already_registered_email::worker_concurrency(settings);
     let already_registered_worker = tokio::spawn(supervise(
         format!("{ALREADY_REGISTERED_QUEUE}-worker"),
-        move |mut ctx| {
-            let worker = WorkerBuilder::new(ctx.name())
-                .backend(already_registered_worker_storage.clone())
-                .retry(RetryPolicy::retries(ALREADY_REGISTERED_MAX_RETRIES))
+        move |ctx| {
+            let worker = WorkerBuilder::new(ctx)
+                .backend(already_registered_email::worker_backend(
+                    &already_registered_worker_storage,
+                ))
+                .concurrency(already_registered_worker_concurrency)
+                .retry(job::retry_policy())
                 .layer(JobFailureReportLayer::new(ALREADY_REGISTERED_QUEUE))
                 .enable_tracing()
-                .concurrency(already_registered_worker_concurrency)
                 .data(already_registered_worker_state.clone())
                 .build(already_registered_email::process);
-            Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+            Box::pin(async move { worker.run().await })
         },
         shutdown_rx.clone(),
     ));
@@ -184,15 +185,17 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let tenant_invitation_worker_state = job_state.clone();
     let tenant_invitation_worker = tokio::spawn(supervise(
         format!("{TENANT_INVITATION_QUEUE}-worker"),
-        move |mut ctx| {
-            let worker = WorkerBuilder::new(ctx.name())
-                .backend(tenant_invitation_worker_storage.clone())
-                .retry(RetryPolicy::retries(TENANT_INVITATION_MAX_RETRIES))
+        move |ctx| {
+            let worker = WorkerBuilder::new(ctx)
+                .backend(tenant_invitation_email::worker_backend(
+                    &tenant_invitation_worker_storage,
+                ))
+                .retry(job::retry_policy())
                 .layer(JobFailureReportLayer::new(TENANT_INVITATION_QUEUE))
                 .enable_tracing()
                 .data(tenant_invitation_worker_state.clone())
                 .build(tenant_invitation_email::process);
-            Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+            Box::pin(async move { worker.run().await })
         },
         shutdown_rx.clone(),
     ));
@@ -202,16 +205,16 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let github_worker_concurrency = github_webhook::worker_concurrency(settings);
     let github_worker = tokio::spawn(supervise(
         format!("{GITHUB_WEBHOOK_QUEUE}-worker"),
-        move |mut ctx| {
-            let worker = WorkerBuilder::new(ctx.name())
-                .backend(github_worker_storage.clone())
-                .retry(RetryPolicy::retries(github_webhook::MAX_RETRIES))
+        move |ctx| {
+            let worker = WorkerBuilder::new(ctx)
+                .backend(github_webhook::worker_backend(&github_worker_storage))
+                .concurrency(github_worker_concurrency)
+                .retry(job::retry_policy())
                 .layer(JobFailureReportLayer::new(GITHUB_WEBHOOK_QUEUE))
                 .enable_tracing()
-                .concurrency(github_worker_concurrency)
                 .data(github_worker_state.clone())
                 .build(github_webhook::process);
-            Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+            Box::pin(async move { worker.run().await })
         },
         shutdown_rx.clone(),
     ));
@@ -221,16 +224,18 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let review_summary_worker_concurrency = review_summary::worker_concurrency(settings);
     let review_summary_worker = tokio::spawn(supervise(
         format!("{REVIEW_SUMMARY_QUEUE}-worker"),
-        move |mut ctx| {
-            let worker = WorkerBuilder::new(ctx.name())
-                .backend(review_summary_worker_storage.clone())
-                .retry(RetryPolicy::retries(REVIEW_SUMMARY_MAX_RETRIES))
+        move |ctx| {
+            let worker = WorkerBuilder::new(ctx)
+                .backend(review_summary::worker_backend(
+                    &review_summary_worker_storage,
+                ))
+                .concurrency(review_summary_worker_concurrency)
+                .retry(job::retry_policy_within(REVIEW_SUMMARY_MAX_RETRIES))
                 .layer(JobFailureReportLayer::new(REVIEW_SUMMARY_QUEUE))
                 .enable_tracing()
-                .concurrency(review_summary_worker_concurrency)
                 .data(review_summary_worker_state.clone())
                 .build(review_summary::process);
-            Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+            Box::pin(async move { worker.run().await })
         },
         shutdown_rx.clone(),
     ));
@@ -241,16 +246,18 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     let issue_sync_worker_concurrency = github_issue_sync::worker_concurrency(settings);
     let issue_sync_worker = tokio::spawn(supervise(
         format!("{GITHUB_ISSUE_SYNC_QUEUE}-worker"),
-        move |mut ctx| {
-            let worker = WorkerBuilder::new(ctx.name())
-                .backend(issue_sync_worker_storage.clone())
-                .retry(RetryPolicy::retries(github_issue_sync::MAX_RETRIES))
+        move |ctx| {
+            let worker = WorkerBuilder::new(ctx)
+                .backend(github_issue_sync::worker_backend(
+                    &issue_sync_worker_storage,
+                ))
+                .concurrency(issue_sync_worker_concurrency)
+                .retry(job::retry_policy())
                 .layer(JobFailureReportLayer::new(GITHUB_ISSUE_SYNC_QUEUE))
                 .enable_tracing()
-                .concurrency(issue_sync_worker_concurrency)
                 .data(issue_sync_worker_state.clone())
                 .build(github_issue_sync::process);
-            Box::pin(async move { worker.run_with_ctx(&mut ctx).await })
+            Box::pin(async move { worker.run().await })
         },
         shutdown_rx.clone(),
     ));
@@ -286,6 +293,26 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx.clone(),
     ));
 
+    // 索引の無い Markdown ファイルの本文を読んで節の索引を作る（service::drive_sections）。起動時に 1 回
+    let backfill_db = state.db.clone();
+    let backfill_storage = state.storage.clone();
+    let mut backfill_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            result = service::drive_sections::backfill_missing(&backfill_db, backfill_storage.as_ref()) => match result {
+                Ok(report) if report.indexed == 0 && report.failed == 0 => {}
+                Ok(report) => info!(
+                    indexed = report.indexed,
+                    skipped = report.skipped,
+                    failed = report.failed,
+                    "drive section index backfilled"
+                ),
+                Err(e) => warn!(error = %e, "drive section index backfill failed"),
+            },
+            _ = backfill_shutdown.changed() => {}
+        }
+    });
+
     // 保持期間を過ぎた通知の掃除（job::notification_retention）。1 日 1 回、起動直後にも走る
     tokio::spawn(notification_retention::run_sweeper(
         job_state_for_sweeper.clone(),
@@ -305,21 +332,22 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx.clone(),
     ));
 
-    let api = observability::with_request_tracking(
-        router
-            .merge(Scalar::with_url("/scalar", openapi.clone()))
-            .with_state(state.clone())
-            // タスク変更の発行レイヤーと SSE の終了に使う
-            .layer(Extension(state.redis_client.clone()))
-            .layer(Extension(shutdown_rx.clone()))
-            .layer(cors)
-            .layer(middleware::from_fn_with_state(
-                state.clone(),
-                handler::middlewares::csrf::csrf_origin_check,
-            ))
-            .layer(middleware::from_fn(logging_middleware))
-            .layer(SessionLayer::new(session_store.clone())),
-    );
+    let api_inner = router
+        .merge(Scalar::with_url("/scalar", openapi.clone()))
+        .with_state(state.clone())
+        // タスク変更の発行レイヤーと SSE の終了に使う
+        .layer(Extension(state.redis_client.clone()))
+        .layer(Extension(shutdown_rx.clone()))
+        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            handler::middlewares::csrf::csrf_origin_check,
+        ))
+        .layer(middleware::from_fn(logging_middleware))
+        .layer(SessionLayer::new(session_store.clone()));
+    // `/mcp` は Bearer 必須で Cookie を見ないので、CORS・CSRF・セッションの外に足す。
+    // ツールは `api_inner` を内向きに呼び直すので、Sentry の追跡は外側の 1 回だけになる
+    let api = observability::with_request_tracking(handler::mcp::mount(api_inner, state.clone()));
 
     // apalis-board の UI はビルド時に API=/api/v1・静的ファイル=/ 直下を前提とする。
     // /jobs にネストすると JS/WASM が 404 になり真っ白になる。
@@ -348,13 +376,16 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     info!("Listening on http://{addr}");
     info!("Apalis board: http://{addr}/");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal_inner().await;
-            let _ = shutdown_tx.send(true);
-            info!("shutting down HTTP server; Apalis workers finishing in-flight jobs");
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal_inner().await;
+        let _ = shutdown_tx.send(true);
+        info!("shutting down HTTP server; Apalis workers finishing in-flight jobs");
+    })
+    .await?;
 
     for handle in [
         email_worker,
