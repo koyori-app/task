@@ -419,34 +419,27 @@ async fn sprint_of(app: &TestApp, id: Uuid) -> Option<Uuid> {
         .sprint_id
 }
 
-/// 2 件のタスクを作って `sprint` に割り当て、(小さい ID, 大きい ID) を返す。小さい ID の行は `touch` で
-/// 書き直し、物理順（走査順）で大きい ID の後ろへ送る
+/// 2 件のタスクを作り、大きい ID → 小さい ID の順に 1 件ずつ `sprint` へ割り当てて (小さい ID, 大きい ID) を
+/// 返す。`sprint_id` を書き直した行は物理順（走査順）でも `sprint_id` の索引でも後ろに並ぶので、小さい ID が
+/// 大きい ID の後ろへ回る（索引の無い列だけの書き直しは HOT になり、索引の順が変わらない）
 async fn two_tasks_in(
     app: &TestApp,
     tp: &TestTenantProject,
     status: Uuid,
     sprint: Uuid,
-    touch: &str,
 ) -> (Uuid, Uuid) {
     let a = create_task(app, tp, status, "A").await;
     let b = create_task(app, tp, status, "B").await;
-    let assign = app
-        .post_json_with_session(
-            &format!("{}/{}/tasks", sprints_base(tp), sprint),
-            serde_json::json!({ "task_ids": [a, b] }),
-        )
-        .await;
-    assert_eq!(assign.status(), StatusCode::OK);
     let (low, high) = if a < b { (a, b) } else { (b, a) };
-    app.state
-        .db
-        .execute_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            touch,
-            [low.into()],
-        ))
-        .await
-        .expect("move the lower id behind the higher one");
+    for id in [high, low] {
+        let assign = app
+            .post_json_with_session(
+                &format!("{}/{}/tasks", sprints_base(tp), sprint),
+                serde_json::json!({ "task_ids": [id] }),
+            )
+            .await;
+        assert_eq!(assign.status(), StatusCode::OK);
+    }
     (low, high)
 }
 
@@ -467,14 +460,7 @@ async fn sprint_complete_and_delete_lock_tasks_in_id_order() {
         )
         .await;
     assert_eq!(start.status(), StatusCode::OK);
-    let (low, high) = two_tasks_in(
-        &app,
-        &tp,
-        todo,
-        active,
-        "UPDATE tasks SET title = title WHERE id = $1",
-    )
-    .await;
+    let (low, high) = two_tasks_in(&app, &tp, todo, active).await;
     let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
     let client = app.session_client();
     let url = format!(
@@ -504,14 +490,16 @@ async fn sprint_complete_and_delete_lock_tasks_in_id_order() {
 
     // 削除: 削除済みのタスク（小さい ID）も外部キーが書くので、先に取る
     let planning = create_sprint(&app, &tp, "Planning").await;
-    let (low, high) = two_tasks_in(
-        &app,
-        &tp,
-        todo,
-        planning,
-        "UPDATE tasks SET deleted_at = now() WHERE id = $1",
-    )
-    .await;
+    let (low, high) = two_tasks_in(&app, &tp, todo, planning).await;
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE tasks SET deleted_at = now() WHERE id = $1",
+            [low.into()],
+        ))
+        .await
+        .expect("soft-delete the lower id");
     let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
     let client = app.session_client();
     let url = format!("{}{}/{}", app.base_url(), sprints_base(&tp), planning);
