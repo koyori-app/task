@@ -130,7 +130,7 @@ pub async fn apply_merge_effects(
     for task_id in closing {
         let Some(task) = tasks::Entity::find_by_id(task_id)
             .filter(tasks::Column::DeletedAt.is_null())
-            .lock(LockType::Update)
+            .lock(LockType::NoKeyUpdate)
             .one(&txn)
             .await?
         else {

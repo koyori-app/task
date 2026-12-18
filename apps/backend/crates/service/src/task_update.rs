@@ -220,7 +220,7 @@ pub async fn update_task(
     let task = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;

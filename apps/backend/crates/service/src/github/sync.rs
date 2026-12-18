@@ -223,7 +223,7 @@ pub async fn apply_issue_in(
     let link = match found {
         Some(found) => {
             tasks::Entity::find_by_id(found.task_id)
-                .lock(LockType::Update)
+                .lock(LockType::NoKeyUpdate)
                 .one(txn)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("linked task {} is gone", found.task_id))?;

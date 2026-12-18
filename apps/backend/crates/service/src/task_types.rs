@@ -4,11 +4,13 @@
 //!
 //! 種別の定義を書く 4 操作（作成・更新・並べ替え・削除）は、トランザクションの最初の文で
 //! [`lock_definitions`] を呼ぶ。プロジェクト単位の advisory lock で、何も持たずに待つので、ほかのロックと
-//! 輪にならない。4 操作は、これ以外の明示ロック（プロジェクト行・種別の行）を取らない。
+//! 輪にならない。作成・更新・並べ替えは、これ以外の明示ロック（プロジェクト行・種別の行）を取らない。
 //!
 //! タスクに種別を付ける側（作成・更新）は、`milestone_id` と同じく、ロックなしで [`find_in_project`] で
 //! 確かめて書くだけにする。確認のあとに種別が削除されたら FK が書き込みを弾くので、[`assignment_error`] で
-//! `NotFound` にする。削除は 1 文で、付いていたタスクは FK の `ON DELETE SET NULL` で未設定に戻る。
+//! `NotFound` にする。削除は advisory の後に、種別の行（`FOR UPDATE`）→ 付いているタスク行（ID 順、
+//! `FOR NO KEY UPDATE`）の順に取ってから消す。付いていたタスクは FK の `ON DELETE SET NULL` で未設定に戻る。
+//! FK に任せるとタスク行を物理順に書き、ID 順に取るほかの経路とデッドロックするため。
 //!
 //! 既定の種別の補完（SQL）とプロジェクト作成時の投入はロックを取らない。補完は `ON CONFLICT` と挿入順の固定で
 //! 並行実行に耐える。
@@ -18,12 +20,13 @@ use std::collections::HashSet;
 use sea_orm::sea_query::{CaseStatement, Expr};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, QueryFilter, QueryOrder, SqlErr, TransactionTrait, prelude::Uuid,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, SqlErr, TransactionTrait, prelude::Uuid,
+    sea_query::LockType,
 };
 
 use crate::error::AppError;
 use common::ids::ProjectId;
-use entity::project_task_types;
+use entity::{project_task_types, tasks};
 use payload::task_types::{CreateTaskTypeRequest, ReorderTaskTypesRequest, UpdateTaskTypeRequest};
 
 /// 新しいプロジェクトに入れる既定の種別（名前, 色）。並びがそのまま `position` になる。
@@ -83,12 +86,12 @@ pub async fn lock_definitions<C: ConnectionTrait>(
     Ok(())
 }
 
-/// タスクの挿入・更新の失敗を `AppError` にする。種別を確かめたあとに削除され、FK が書き込みを弾いたら
-/// `NotFound`（削除が先に終わっていた場合と同じ結果）。
+/// タスクの挿入・更新の失敗を `AppError` にする。種別かマイルストーンを確かめたあとに削除され、FK が
+/// 書き込みを弾いたら `NotFound`（削除が先に終わっていた場合と同じ結果）。
 pub fn assignment_error(err: DbErr) -> AppError {
     match err.sql_err() {
         Some(SqlErr::ForeignKeyConstraintViolation(message))
-            if message.contains("task_type_id") =>
+            if message.contains("task_type_id") || message.contains("milestone_id") =>
         {
             AppError::NotFound
         }
@@ -253,17 +256,24 @@ pub async fn delete_task_type(
     project_id: ProjectId,
     id: Uuid,
 ) -> Result<(), AppError> {
-    // 1 文の DELETE。付いていたタスクは FK の ON DELETE SET NULL で、同じ文の中で未設定に戻る
     let txn = db.begin().await?;
     lock_definitions(&txn, project_id.into()).await?;
-    let result = project_task_types::Entity::delete_many()
-        .filter(project_task_types::Column::Id.eq(id))
+    project_task_types::Entity::find_by_id(id)
         .filter(project_task_types::Column::ProjectId.eq(project_id))
+        .lock(LockType::Update)
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    // 外部キーの ON DELETE SET NULL はタスク行を物理順に書くので、先に ID 順で取る。削除済みのタスクも書かれるので含める
+    tasks::Entity::find()
+        .filter(tasks::Column::TaskTypeId.eq(id))
+        .order_by_asc(tasks::Column::Id)
+        .lock(LockType::NoKeyUpdate)
+        .all(&txn)
+        .await?;
+    project_task_types::Entity::delete_by_id(id)
         .exec(&txn)
         .await?;
-    if result.rows_affected == 0 {
-        return Err(AppError::NotFound);
-    }
     txn.commit().await?;
     Ok(())
 }

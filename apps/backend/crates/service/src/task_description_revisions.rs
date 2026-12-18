@@ -139,7 +139,7 @@ pub async fn get<C: ConnectionTrait>(
 
 /// 版を 1 つ消す。最新の版は現在の説明文と同じなので消さない（`ConflictDetail`）。
 ///
-/// 呼び出し側はタスク行を `FOR UPDATE` で取ったトランザクションを渡す。`record` と直列にして、
+/// 呼び出し側はタスク行を `FOR NO KEY UPDATE` で取ったトランザクションを渡す。`record` と直列にして、
 /// 最新の判定が版の追加とずれないようにするため。
 pub async fn delete<C: ConnectionTrait>(
     txn: &C,
@@ -182,7 +182,7 @@ pub async fn delete_revision(
     let task = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
