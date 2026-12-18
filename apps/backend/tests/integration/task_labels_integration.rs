@@ -689,3 +689,98 @@ async fn label_replacement_racing_a_kept_label_deletion_does_not_deadlock() {
         .collect();
     assert_eq!(final_ids, vec![x.to_string()]);
 }
+
+/// 付けるラベルが、存在の確認の後・挿入の前に削除されて確定しても、500 でなく 400 になる（TASK-808）。
+/// 削除を確定させずに持ったまま要求を送ると、存在の確認（普通の SELECT）は消える前の行を見て通り、
+/// 挿入の外部キーの検査が削除を待つ。削除を確定させると、挿入が外部キー違反（23503）になる。
+#[tokio::test]
+async fn adding_a_label_deleted_mid_request_is_bad_request() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let project_path = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
+
+    let status = app
+        .post_json_with_session(
+            &format!("{project_path}/statuses"),
+            serde_json::json!({
+                "name": "Backlog", "color": "#336699", "position": 0, "is_default": true,
+            }),
+        )
+        .await;
+    assert_eq!(status.status(), StatusCode::CREATED);
+    let status: Value = status.json().await.expect("status json");
+    let created = app
+        .post_json_with_session(
+            &format!("{project_path}/tasks"),
+            serde_json::json!({ "title": "消えるラベル", "status_id": status["id"] }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.expect("created task json");
+    let task_id = created["id"].as_str().expect("task id").to_string();
+    let task_path = format!("{project_path}/tasks/{task_id}");
+
+    for (i, route) in ["update", "bulk", "create"].into_iter().enumerate() {
+        let label = app
+            .post_json_with_session(
+                &format!("{project_path}/labels"),
+                serde_json::json!({ "name": format!("gone-{i}"), "color": "#e11d48" }),
+            )
+            .await;
+        assert_eq!(label.status(), StatusCode::CREATED);
+        let label: Value = label.json().await.expect("label json");
+        let label_id: Uuid = label["id"].as_str().unwrap().parse().unwrap();
+
+        let blocker = app.state.db.begin().await.expect("begin blocker");
+        blocker
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM labels WHERE id = $1",
+                [label_id.into()],
+            ))
+            .await
+            .expect("delete label");
+        let blocker_pid = blocker_pid(&blocker).await;
+
+        let client = app.client().clone();
+        let request = match route {
+            "update" => client
+                .put(format!("{}{task_path}", app.base_url()))
+                .json(&serde_json::json!({ "label_ids": [label_id] })),
+            "bulk" => client
+                .post(format!("{}{project_path}/tasks/bulk", app.base_url()))
+                .json(&serde_json::json!({
+                    "task_ids": [task_id], "update": { "add_label_ids": [label_id] },
+                })),
+            _ => client
+                .post(format!("{}{project_path}/tasks", app.base_url()))
+                .json(&serde_json::json!({
+                    "title": "作成", "status_id": status["id"], "label_ids": [label_id],
+                })),
+        };
+        let sending = tokio::spawn(async move { request.send().await.expect("send request") });
+        wait_until_blocked(&app, blocker_pid, 1, || false).await;
+        blocker.commit().await.expect("commit label deletion");
+
+        let response = tokio::time::timeout(Duration::from_secs(10), sending)
+            .await
+            .expect("request finishes")
+            .expect("join request");
+        if route == "bulk" {
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            let body: Value = response.json().await.expect("bulk json");
+            assert_eq!(body["updated"], 0, "{route}");
+            assert_eq!(body["failed"][0]["task_id"], task_id, "{route}");
+            assert_eq!(body["failed"][0]["reason"], "bad-request", "{route}");
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{route}");
+        }
+    }
+
+    let task = app.get_with_session(&task_path).await;
+    let task: Value = task.json().await.expect("task json");
+    assert_eq!(task["labels"].as_array().expect("labels").len(), 0);
+}

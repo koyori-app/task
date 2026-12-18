@@ -422,12 +422,7 @@ async fn update_task_once(
                 .await?;
         }
         for lid in unique.into_iter().filter(|id| !before_ids.contains(id)) {
-            task_labels::ActiveModel {
-                task_id: Set(task_id),
-                label_id: Set(lid),
-            }
-            .insert(&txn)
-            .await?;
+            insert_task_label(&txn, task_id, lid).await?;
         }
         let after_labels = task_label_entries(&txn, task_id).await?;
         dispatch_label_diff(&txn, &ctx, &before_labels, &after_labels).await?;
@@ -554,6 +549,29 @@ async fn update_task_once(
     let linked = dispatch(&txn, &ctx, TaskEvent::Updated).await?.pending_push;
     txn.commit().await?;
     Ok((updated, linked))
+}
+
+/// タスクにラベルを付ける。存在を確かめた後、挿入までにラベルが削除されて外部キーが弾いたら、
+/// 確かめた時点で無かったときと同じ 400 にする（TASK-808）
+pub(crate) async fn insert_task_label<C: ConnectionTrait>(
+    db: &C,
+    task_id: Uuid,
+    label_id: Uuid,
+) -> Result<(), AppError> {
+    task_labels::ActiveModel {
+        task_id: Set(task_id),
+        label_id: Set(label_id),
+    }
+    .insert(db)
+    .await
+    .map_err(|err| {
+        if common::db::is_postgres_foreign_key_violation(&err, "task_labels_label_id_fkey") {
+            AppError::BadRequest
+        } else {
+            err.into()
+        }
+    })?;
+    Ok(())
 }
 
 /// 一括更新の 1 件ぶん（1 件 1 トランザクション）。戻り値の bool は `update_task` と同じ。
@@ -695,12 +713,7 @@ pub async fn bulk_update_one(
                     .await?
                     .is_some();
                 if !exists {
-                    task_labels::ActiveModel {
-                        task_id: Set(task_id),
-                        label_id: Set(lid),
-                    }
-                    .insert(&txn)
-                    .await?;
+                    insert_task_label(&txn, task_id, lid).await?;
                 }
             }
         }
