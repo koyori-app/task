@@ -577,4 +577,42 @@ mod tests {
              該当ハンドラーの #[utoipa::path] の path を nest 位置からの相対パスに直してください: {offenders:#?}"
         );
     }
+
+    /// パスの `{…}` は OpenAPI では `in: path` の引数として宣言が必須。`params(...)` を
+    /// 書き忘れると生成した型が `path?: never` になり、画面が `as never` で呼ぶことになる（TASK-770）。
+    #[test]
+    fn openapi_path_variables_are_declared_as_path_params() {
+        let (_, openapi) = OpenApiRouter::<crate::AppState>::new()
+            .merge(create_routes())
+            .split_for_parts();
+        let doc = serde_json::to_value(&openapi).expect("serialize openapi");
+
+        let mut missing = Vec::new();
+        for (path, item) in doc["paths"].as_object().expect("paths object") {
+            // セグメントの一部だけが変数（`/files/{id}.json` など）でも拾う
+            let vars: Vec<&str> = path
+                .split('{')
+                .skip(1)
+                .filter_map(|s| s.split_once('}').map(|(var, _)| var))
+                .collect();
+            for (method, op) in item.as_object().expect("path item") {
+                let declared: Vec<&str> = op["parameters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["in"] == "path")
+                    .filter_map(|p| p["name"].as_str())
+                    .collect();
+                for var in &vars {
+                    if !declared.contains(var) {
+                        missing.push(format!("{method} {path}: {var}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "パスの変数を params(...) で Path として宣言していない: {missing:#?}"
+        );
+    }
 }

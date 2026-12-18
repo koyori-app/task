@@ -57,9 +57,7 @@ async function markOneRead(item: NotificationItem) {
   if (item.read_at || pendingIds.value.has(item.id)) return;
   pendingIds.value.add(item.id);
   try {
-    // shortcut: openapi.json に `{id}` の path 引数の宣言が無く、型が path を受け付けない。
-    // 実行時は openapi-fetch が params.path で置き換える。backend の utoipa に params を足したら外す
-    await markRead.mutateAsync({ params: { path: { id: item.id } } } as never);
+    await markRead.mutateAsync({ params: { path: { id: item.id } } });
     await refreshNotifications();
   } catch {
     toast.error('既読にできませんでした');
