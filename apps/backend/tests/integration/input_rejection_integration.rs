@@ -2,6 +2,8 @@
 // - 入力を読めない要求（検証の規則に合わない・JSON の構文違い・必須の欄が無い・Content-Type が無い・
 //   クエリやパスの形違い）は、どれも 400 の `ServerError`（JSON）で返る。422 / 415 / text/plain にしない
 // - 対照: 正しい本文は 201
+// - 本文の上限を超えた要求は、抽出器の上限（`DefaultBodyLimit`）でも `RequestBodyLimitLayer` でも、
+//   413 の `ServerError`（JSON、`content-too-large`）で返る。text/plain にしない（TASK-805）
 
 use reqwest::{StatusCode, header};
 use uuid::Uuid;
@@ -83,6 +85,54 @@ async fn unreadable_input_is_a_json_400() {
         )
         .await;
     assert_eq!(res.status(), StatusCode::CREATED);
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 413 で、本文が `{"message":"content-too-large"}` の JSON であること。
+async fn assert_json_413(res: reqwest::Response, case: &str) {
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE, "{case}");
+    assert_eq!(
+        res.headers()[header::CONTENT_TYPE],
+        "application/json",
+        "{case}"
+    );
+    let body: serde_json::Value = res.json().await.expect(case);
+    assert_eq!(
+        body,
+        serde_json::json!({"message": "content-too-large"}),
+        "{case}"
+    );
+}
+
+#[tokio::test]
+async fn oversized_body_is_a_json_413() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(false, false).await;
+    app.reset_session_client();
+    app.login_session(&user.email, &user.password).await;
+
+    // `Json` の抽出器の上限（axum の既定 2 MB）を超える
+    let res = app
+        .client()
+        .post(format!("{}/v1/tenants", app.base_url))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(vec![b' '; 2 * 1024 * 1024 + 1])
+        .send()
+        .await
+        .expect("post");
+    assert_json_413(res, "Json の上限").await;
+
+    // `RequestBodyLimitLayer` の上限（アバター）を超える。Content-Length でハンドラーより前に返る
+    let res = app
+        .client()
+        .post(format!("{}/v1/auth/me/avatar", app.base_url))
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=x")
+        .body(vec![0u8; handler::handlers::auth::AVATAR_BODY_LIMIT + 1])
+        .send()
+        .await
+        .expect("post");
+    assert_json_413(res, "RequestBodyLimitLayer の上限").await;
 
     app.cleanup_user(user.id).await;
 }
