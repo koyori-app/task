@@ -237,6 +237,7 @@ pub async fn carry_over_review(
     ),
     responses(
         (status = 200, description = "ラウンド一覧（新しい順）", body = [ReviewResponse]),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
         (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
@@ -280,6 +281,7 @@ pub async fn list_reviews(
     ),
     responses(
         (status = 200, description = "重大度 × 状態の件数とマージ可否", body = ReviewSummaryResponse),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
         (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
@@ -532,6 +534,7 @@ pub async fn get_review(
     ),
     responses(
         (status = 200, description = "指摘一覧（ラウンド順）", body = [FindingResponse]),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、state / severity に未知の値がある、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
         (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )

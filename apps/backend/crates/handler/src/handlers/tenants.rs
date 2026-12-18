@@ -34,6 +34,7 @@ use service::tenants;
     request_body = CreateTenantRequest,
     responses(
         (status = 201, description = "作成されたテナント", body = TenantResponse),
+        (status = 400, description = "入力が不正です（表示ID・名前が空など）", body = ServerError),
         TenantCreateErrors,
     )
 )]
@@ -146,6 +147,7 @@ pub async fn get_tenant(
     request_body = UpdateTenantRequest,
     responses(
         (status = 200, description = "更新後のテナント", body = TenantResponse),
+        (status = 400, description = "入力が不正です（名前が空、アイコンの絵文字が長すぎるなど）", body = ServerError),
         CrudErrors,
     )
 )]
