@@ -1496,7 +1496,9 @@ async fn pull_request_operations() {
     let fx = Fx::new().await;
     link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
     let (author, watcher) = (fx.member().await, fx.member().await);
-    link_github_login(&fx.app, author.id, "octo").await;
+    // 1 つの DB を共有する `cargo test` でも他の試験の接続とぶつからない名前にする
+    let login = format!("octo-{}", Uuid::new_v4().simple());
+    link_github_login(&fx.app, author.id, &login).await;
     let events = ["status_changed", "pr_merged"];
     fx.settings(&watcher, &events, &["pr_merged"]).await;
     let task = fx.task(json!({})).await;
@@ -1522,7 +1524,7 @@ async fn pull_request_operations() {
     let opened = PullRequestSnapshot {
         title: format!("feat: 連携 ({key}-1)"),
         body: format!("Closes {key}-1"),
-        author_handle: "octo".into(),
+        author_handle: login.clone(),
         state: "open".into(),
         draft: Some(false),
         merged_at: None,
@@ -1573,7 +1575,7 @@ async fn pull_request_operations() {
                         "host": "github",
                         "number": 5,
                         "title": opened.title,
-                        "author_handle": "octo",
+                        "author_handle": login,
                         "html_url": html_url,
                         "state": "open",
                         "source": "title",
@@ -1650,7 +1652,7 @@ async fn pull_request_operations() {
                         "host": "github",
                         "number": 5,
                         "title": opened.title,
-                        "author_handle": "octo",
+                        "author_handle": login,
                         "html_url": html_url,
                         "state": "merged",
                     }),
@@ -1703,7 +1705,7 @@ async fn pull_request_operations() {
                     "host": "github",
                     "number": 5,
                     "title": opened.title,
-                    "author_handle": "octo",
+                    "author_handle": login,
                     "html_url": html_url,
                     "state": "merged",
                     "source": "manual",
@@ -1998,7 +2000,8 @@ async fn commit_link_and_merge_acknowledgement() {
     let fx = Fx::new().await;
     link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
     let (author, watcher) = (fx.member().await, fx.member().await);
-    link_github_login(&fx.app, author.id, "octo").await;
+    let login = format!("octo-{}", Uuid::new_v4().simple());
+    link_github_login(&fx.app, author.id, &login).await;
     let events = ["status_changed", "pr_merged", "comment_added"];
     fx.settings(&watcher, &events, &events).await;
     let task = fx.task(json!({})).await;
@@ -2022,7 +2025,7 @@ async fn commit_link_and_merge_acknowledgement() {
     let commits = [ForgeCommit {
         sha: HEAD.into(),
         message: format!("fix: 直す\n\nCloses {key}-1"),
-        author_handle: "octo".into(),
+        author_handle: login.clone(),
         author_name: "Octo Cat".into(),
         committed_at: utc("2026-10-01T00:00:00Z"),
         html_url: "https://github.com/acme/backend/commit/60cdd77".into(),
@@ -2047,7 +2050,7 @@ async fn commit_link_and_merge_acknowledgement() {
                     "host": "github",
                     "sha": HEAD,
                     "message": "fix: 直す",
-                    "author_handle": "octo",
+                    "author_handle": login,
                     "author_name": "Octo Cat",
                     "html_url": "https://github.com/acme/backend/commit/60cdd77",
                 }),
