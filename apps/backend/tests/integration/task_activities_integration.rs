@@ -2,7 +2,10 @@ use crate::common::{TestApp, json_body};
 use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
 use entity::task_activities;
-use sea_orm::{ActiveValue::Set, EntityTrait, prelude::Uuid};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait,
+    QueryFilter, Statement, TransactionTrait, prelude::Uuid,
+};
 use serde_json::Value;
 
 // アクティビティ一覧のページングの統合テスト。
@@ -435,5 +438,210 @@ async fn rows_outside_the_typed_shape_are_returned_as_stored() {
             })
             .collect();
         assert_eq!(actual, expected, "{path}");
+    }
+}
+
+/// 試験用のタスクを 1 件作り、タスクの API のパスとタスク ID を返す。
+async fn setup_archive_task() -> (TestApp, String, Uuid) {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    app.reset_session_client();
+    app.login_session(&owner.email, &owner.password).await;
+    let status_id = create_default_status(&app, tp.tenant_id, tp.project_id).await;
+    let tasks_path = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        tp.tenant_id, tp.project_id
+    );
+    let created = app
+        .post_json_with_session(
+            &tasks_path,
+            serde_json::json!({ "title": "アーカイブ", "status_id": status_id }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let task_id = json_body(created).await["id"]
+        .as_str()
+        .expect("task id")
+        .parse()
+        .expect("uuid");
+    (app, format!("{tasks_path}/{task_id}"), task_id)
+}
+
+/// 指定した種別の履歴の行数。
+async fn count_activities(app: &TestApp, task_id: Uuid, event_type: &str) -> u64 {
+    task_activities::Entity::find()
+        .filter(task_activities::Column::TaskId.eq(task_id))
+        .filter(task_activities::Column::EventType.eq(event_type))
+        .count(&app.state.db)
+        .await
+        .expect("count activities")
+}
+
+async fn post_status(app: &TestApp, path: &str) -> (StatusCode, Value) {
+    let res = app
+        .post_json_with_session(path, serde_json::json!({}))
+        .await;
+    let status = res.status();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+/// タスク行を `FOR UPDATE` で持つトランザクションと、その接続の pid。
+async fn hold_task_row(app: &TestApp, task_id: Uuid) -> (sea_orm::DatabaseTransaction, i32) {
+    let blocker = app.state.db.begin().await.unwrap();
+    blocker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
+            [task_id.into()],
+        ))
+        .await
+        .unwrap();
+    let pid: i32 = blocker
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pid")
+        .unwrap();
+    (blocker, pid)
+}
+
+/// `pid` の接続を待っている要求が `n` 本になるまで待つ。
+async fn wait_blocked(app: &TestApp, pid: i32, n: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let row = app
+                .state
+                .db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    // 2 本目は 1 本目の後ろに並ぶので、間接に待つ接続も数える
+                    "WITH RECURSIVE blocked(pid) AS ( \
+                         SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                         UNION \
+                         SELECT a.pid FROM pg_stat_activity a \
+                         JOIN blocked b ON b.pid = ANY(pg_blocking_pids(a.pid)) \
+                     ) SELECT count(*)::bigint AS n FROM blocked",
+                    [pid.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            if row.try_get::<i64>("", "n").unwrap() >= n {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("requests blocked on task row");
+}
+
+fn spawn_post(app: &TestApp, path: &str) -> tokio::task::JoinHandle<reqwest::Response> {
+    let client = app.session_client();
+    let url = format!("{}{path}", app.base_url());
+    tokio::spawn(async move {
+        client
+            .post(url)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap()
+    })
+}
+
+/// 同じ状態へのアーカイブ・解除は 200 で、履歴も `updated_at` も変えない。
+#[tokio::test]
+async fn archiving_to_the_same_state_writes_nothing() {
+    let (app, task_path, task_id) = setup_archive_task().await;
+    let archive = format!("{task_path}/archive");
+    let unarchive = format!("{task_path}/unarchive");
+
+    let (status, first) = post_status(&app, &archive).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["is_archived"], true);
+    let (status, second) = post_status(&app, &archive).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["is_archived"], true);
+    assert_eq!(second["updated_at"], first["updated_at"]);
+    assert_eq!(count_activities(&app, task_id, "archived").await, 1);
+
+    let (status, first) = post_status(&app, &unarchive).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["is_archived"], false);
+    let (status, second) = post_status(&app, &unarchive).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["is_archived"], false);
+    assert_eq!(second["updated_at"], first["updated_at"]);
+    assert_eq!(count_activities(&app, task_id, "unarchived").await, 1);
+}
+
+/// 対照: 状態が変わるたびに履歴が 1 行ずつ増える。
+#[tokio::test]
+async fn archiving_back_and_forth_records_each_change() {
+    let (app, task_path, task_id) = setup_archive_task().await;
+    for action in ["archive", "unarchive", "archive"] {
+        let (status, _) = post_status(&app, &format!("{task_path}/{action}")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(count_activities(&app, task_id, "archived").await, 2);
+    assert_eq!(count_activities(&app, task_id, "unarchived").await, 1);
+}
+
+/// 同時に 2 本のアーカイブが来ても、どちらも 200 で履歴は 1 行。
+#[tokio::test]
+async fn concurrent_archives_record_once() {
+    let (app, task_path, task_id) = setup_archive_task().await;
+    let archive = format!("{task_path}/archive");
+    let (blocker, pid) = hold_task_row(&app, task_id).await;
+    let first = spawn_post(&app, &archive);
+    let second = spawn_post(&app, &archive);
+    wait_blocked(&app, pid, 2).await;
+    blocker.commit().await.unwrap();
+    let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        (first.await.unwrap(), second.await.unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(a.status(), StatusCode::OK);
+    assert_eq!(b.status(), StatusCode::OK);
+    assert_eq!(count_activities(&app, task_id, "archived").await, 1);
+}
+
+/// 存在しないタスク・削除済みのタスク・待っている間に削除されたタスクは 404。
+#[tokio::test]
+async fn archiving_a_missing_or_deleted_task_is_not_found() {
+    let (app, task_path, task_id) = setup_archive_task().await;
+    let missing = task_path.replace(&task_id.to_string(), &Uuid::new_v4().to_string());
+    let (status, _) = post_status(&app, &format!("{missing}/archive")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 読んだ後に削除される: 待っている間に削除を確定させる
+    let (blocker, pid) = hold_task_row(&app, task_id).await;
+    let pending = spawn_post(&app, &format!("{task_path}/archive"));
+    wait_blocked(&app, pid, 1).await;
+    blocker
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE tasks SET deleted_at = now() WHERE id = $1",
+            [task_id.into()],
+        ))
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(count_activities(&app, task_id, "archived").await, 0);
+
+    for action in ["archive", "unarchive"] {
+        let (status, _) = post_status(&app, &format!("{task_path}/{action}")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
