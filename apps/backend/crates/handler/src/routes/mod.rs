@@ -110,6 +110,8 @@ mod tests {
 
     /// 業務の規則で 409 を返す API は、応答に 409 を宣言する。`CrudErrors` には 409 が無く、
     /// 宣言を忘れると OpenAPI と frontend の型から 409 が消える（TASK-792）。
+    /// 一意制約の違反も `AppError::from(DbErr)` が 409 に変えるので、名前などの重複で
+    /// 一意制約に当たる作成・更新の API も含める（TASK-795）。
     /// 一覧は 409 を宣言している API の全体で、宣言の削除と追加のどちらでも落ちる。
     /// shortcut: 409 を返すかはコードから機械的に分からないので一覧で固定する。新しく 409 を返す API を足したら加える
     #[test]
@@ -146,12 +148,16 @@ mod tests {
             "connect_forgejo_repository",
             "connect_github_repository",
             "connect_gitlab_project",
+            "create_custom_field",
             "create_folder",
             "create_invitation",
+            "create_label",
             "create_project",
             "create_review",
             "create_share",
+            "create_status",
             "create_task",
+            "create_task_type",
             "create_tenant",
             "create_user",
             "delete_folder",
@@ -162,9 +168,11 @@ mod tests {
             "disconnect_connection",
             "flush_collab",
             "get_review_summary",
+            "github_callback",
             "import_forgejo_issues",
             "import_github_issues",
             "import_gitlab_issues",
+            "import_labels",
             "init_collab",
             "link_task_pull_request",
             "list_connections",
@@ -189,12 +197,17 @@ mod tests {
             "stop_timer",
             "totp_setup",
             "totp_verify_setup",
+            "update_custom_field",
             "update_folder",
+            "update_label",
+            "update_notification_settings",
             "update_project_member",
             "update_review_finding_content",
             "update_review_finding_state",
             "update_sprint",
+            "update_status",
             "update_task",
+            "update_task_type",
         ]);
         let missing: Vec<_> = expected.difference(&declared).collect();
         let unlisted: Vec<_> = declared.difference(&expected).collect();

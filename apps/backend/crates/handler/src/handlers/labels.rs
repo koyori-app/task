@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::ProjectAccess;
 use crate::openapi::CrudErrors;
 use axum::{
@@ -48,6 +48,7 @@ pub async fn list_labels(
     request_body = CreateLabelRequest,
     responses(
         (status = 201, description = "作成されたラベル", body = LabelResponse),
+        (status = 409, description = "同じ名前のラベルがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -77,6 +78,7 @@ pub async fn create_label(
     request_body = UpdateLabelRequest,
     responses(
         (status = 200, description = "更新後のラベル", body = LabelResponse),
+        (status = 409, description = "変更後の名前のラベルがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -170,6 +172,7 @@ pub async fn export_labels(
     request_body = ImportLabelRequest,
     responses(
         (status = 200, description = "インポート後のラベル一覧", body = [LabelResponse]),
+        (status = 409, description = "同時のインポートや作成が同じ名前のラベルを先に作った（一意制約の違反）", body = ServerError),
         CrudErrors,
     )
 )]
