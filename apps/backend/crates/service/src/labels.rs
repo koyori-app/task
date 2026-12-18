@@ -125,8 +125,8 @@ pub async fn import_labels(
     items.sort_by(|a, b| a.name.cmp(&b.name));
     let txn = db.begin().await?;
     lock_names(&txn, project_id).await?;
-    // 飛ばすときは、今ある名前を先に読んで書かない。既存の名前にも INSERT すると、その行の
-    // 名前の変更（`update_label`）の確定を待ち、変更の側も新しい名前の作成を待ってデッドロックする
+    // 飛ばすときは、今ある名前を先に読んで書かない（既存の名前への無駄な書き込みを省く）。
+    // 名前の変更（`update_label`）とは上の advisory lock で直列になるので、待ちの輪はできない
     let existing: std::collections::HashSet<String> = match payload.on_conflict {
         ImportConflict::Skip => labels::Entity::find()
             .filter(Column::ProjectId.eq(project_id))
