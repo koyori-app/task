@@ -4,7 +4,7 @@
 use crate::common::{TestApp, TestTenantProject, TestUser, json_body};
 use crate::forge_commit_links_integration::{REPO_NAME, REPO_OWNER, setup};
 use crate::review_summary_integration::{
-    PR_NUMBER, REVIEWED_HEAD, author_notifications, job_state, link_integration, mount_mocks,
+    PR_NUMBER, REVIEWED_HEAD, author_notifications, job_state, link_integration, mount_mocks_by,
     seed_statuses,
 };
 use axum::http::StatusCode;
@@ -115,11 +115,29 @@ async fn webhook(
     updated_at: &str,
     merged: bool,
 ) {
+    webhook_by(
+        app, project_id, repo, number, head_sha, updated_at, merged, "yupix",
+    )
+    .await;
+}
+
+/// 作者を `author` にした `webhook`
+#[allow(clippy::too_many_arguments)]
+async fn webhook_by(
+    app: &TestApp,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+    number: i32,
+    head_sha: &str,
+    updated_at: &str,
+    merged: bool,
+    author: &str,
+) {
     let updated_at: chrono::DateTime<chrono::Utc> = updated_at.parse().expect("timestamp");
     let event = PullRequestSnapshot {
         title: "hook title".into(),
         body: String::new(),
-        author_handle: "yupix".into(),
+        author_handle: author.into(),
         state: if merged { "closed" } else { "open" }.into(),
         draft: Some(false),
         merged_at: merged.then_some(updated_at),
@@ -453,8 +471,10 @@ struct JobFixture {
     app: TestApp,
     mock_server: MockServer,
     reviewer: TestUser,
-    /// モックの PR 作者（`yupix`）に結んだ利用者
+    /// モックの PR 作者（`author_login`）に結んだ利用者
     author: TestUser,
+    /// 試験ごとに一意な PR 作者の login（固定値は 1 つの DB を共有する実行で接続の UNIQUE に当たる）
+    author_login: String,
     tp: TestTenantProject,
     reviewer_token: String,
 }
@@ -473,6 +493,7 @@ async fn job_fixture() -> JobFixture {
     seed_statuses(&app, tp.project_id).await;
     link_integration(&app, tp.project_id, reviewer.id).await;
     crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, author.id).await;
+    let author_login = format!("yupix-{}", Uuid::new_v4().simple());
     let now = chrono::Utc::now();
     entity::oauth_connections::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -486,19 +507,20 @@ async fn job_fixture() -> JobFixture {
         token_expires_at: Set(None),
         created_at: Set(now.into()),
         updated_at: Set(now.into()),
-        provider_login: Set(Some("yupix".into())),
+        provider_login: Set(Some(author_login.clone())),
     }
     .insert(&app.state.db)
     .await
     .expect("insert oauth connection");
     let marker = service::github::pr_comments::summary_marker(tp.project_id);
-    mount_mocks(&mock_server, false, &marker).await;
+    mount_mocks_by(&mock_server, false, &marker, &author_login).await;
     let reviewer_token = token(&app, reviewer.id, &tp).await;
     JobFixture {
         app,
         mock_server,
         reviewer,
         author,
+        author_login,
         tp,
         reviewer_token,
     }
@@ -541,7 +563,7 @@ impl JobFixture {
     }
 
     async fn webhook(&self) {
-        webhook(
+        webhook_by(
             &self.app,
             self.tp.project_id,
             &github(REPO_NAME),
@@ -549,6 +571,7 @@ impl JobFixture {
             REVIEWED_HEAD,
             "2026-10-01T00:00:00Z",
             false,
+            &self.author_login,
         )
         .await;
     }
@@ -580,7 +603,7 @@ async fn the_summary_job_records_the_pull_request_meta_on_the_pull_request_row()
 
     let after = pull_request(&fx.app, review.pull_request_id).await;
     assert_eq!(after.title, "feat: レビュー指摘管理");
-    assert_eq!(after.author_handle, "yupix");
+    assert_eq!(after.author_handle, fx.author_login);
     assert_eq!(after.head_sha.as_deref(), Some(REVIEWED_HEAD));
     assert!(after.updated_at > before.updated_at);
     assert_eq!(
@@ -609,14 +632,14 @@ async fn the_summary_job_records_the_pull_request_meta_on_the_pull_request_row()
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "title": "改題",
-            "user": { "login": "yupix" },
+            "user": { "login": fx.author_login },
             "state": "open"
         })))
         .with_priority(1)
         .mount(&fx.mock_server)
         .await;
     let marker = service::github::pr_comments::summary_marker(fx.tp.project_id);
-    mount_mocks(&fx.mock_server, false, &marker).await;
+    mount_mocks_by(&fx.mock_server, false, &marker, &fx.author_login).await;
 
     fx.run_job().await;
 

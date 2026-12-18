@@ -6,7 +6,7 @@
 use crate::common::{TestApp, TestTenantProject, TestUser, json_body};
 use crate::forge_commit_links_integration::link_github_login;
 use crate::review_summary_integration::{
-    PR_NUMBER, REPO_NAME, REPO_OWNER, REVIEWED_HEAD, job_state, link_integration, mount_mocks,
+    PR_NUMBER, REPO_NAME, REPO_OWNER, REVIEWED_HEAD, job_state, link_integration, mount_mocks_by,
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -1418,7 +1418,9 @@ async fn a_late_resolved_author_is_notified_once() {
     let fx = Fx::new().await;
     link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
     let marker = service::github::pr_comments::summary_marker(fx.tp.project_id);
-    mount_mocks(&mock_server, false, &marker).await;
+    // モックの PR の作者。1 つの DB を共有する `cargo test` でも他の試験の接続とぶつからない名前にする
+    let login = format!("yupix-{}", Uuid::new_v4().simple());
+    mount_mocks_by(&mock_server, false, &marker, &login).await;
     let author = fx.member().await;
     fx.settings(
         &author,
@@ -1426,8 +1428,7 @@ async fn a_late_resolved_author_is_notified_once() {
         &["review_round_created"],
     )
     .await;
-    // モックの PR の作者
-    link_github_login(&fx.app, author.id, "yupix").await;
+    link_github_login(&fx.app, author.id, &login).await;
     let review = fx
         .post(
             "/reviews",
