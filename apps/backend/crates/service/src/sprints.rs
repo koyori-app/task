@@ -269,6 +269,14 @@ pub async fn delete_sprint(
         return Err(AppError::Conflict);
     }
 
+    // 外部キーの ON DELETE SET NULL はタスク行を物理順に書くので、先に ID 順で取る。削除済みのタスクも書かれるので含める
+    tasks::Entity::find()
+        .filter(tasks::Column::SprintId.eq(id))
+        .order_by_asc(tasks::Column::Id)
+        .lock(LockType::NoKeyUpdate)
+        .all(&txn)
+        .await?;
+
     sprints::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
     Ok(())
@@ -334,7 +342,6 @@ pub async fn complete_sprint(
         return Err(AppError::BadRequest);
     }
 
-    let done_statuses = done_status_ids(db, project_id).await?;
     let txn = db.begin().await?;
 
     let mut sprint_ids = vec![id];
@@ -367,11 +374,16 @@ pub async fn complete_sprint(
         }
     }
 
-    let incomplete = tasks::Entity::find()
+    // 完了済みのタスクも ID 順にロックしてから区分を読む。タスク行を持つ間は、居るステータスの完了区分が動かない
+    let sprint_tasks = tasks::Entity::find()
         .filter(tasks::Column::SprintId.eq(id))
         .filter(tasks::Column::DeletedAt.is_null())
+        .order_by_asc(tasks::Column::Id)
+        .lock(LockType::NoKeyUpdate)
         .all(&txn)
-        .await?
+        .await?;
+    let done_statuses = done_status_ids(&txn, project_id).await?;
+    let incomplete = sprint_tasks
         .into_iter()
         .filter(|t| !done_statuses.contains(&t.status_id))
         .collect::<Vec<_>>();
@@ -427,9 +439,12 @@ pub async fn assign_tasks_to_sprint(
         .filter(tasks::Column::Id.is_in(unique_ids.clone()))
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
+        .order_by_asc(tasks::Column::Id)
+        .lock(LockType::NoKeyUpdate)
         .all(&txn)
         .await?;
 
+    // 待つ間に削除されたタスクは条件から外れ、件数が合わなくなる
     if found.len() != unique_ids.len() {
         return Err(AppError::NotFound);
     }

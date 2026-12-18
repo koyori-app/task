@@ -771,3 +771,107 @@ async fn completion_with_a_non_done_default_done_pointer_does_not_spin() {
     assert_eq!(r.status(), StatusCode::CONFLICT);
     assert_eq!(fx.state(task).await, (fx.todo, false));
 }
+
+// ---- 一括更新のスプリントのロックの順（TASK-781） ----
+
+/// 一括更新でスプリントを設定するときは、スプリント行をタスク行より先に取る。スプリント行で待つ間、
+/// タスク行は空いている（修正前はタスク行を持ってから外部キーの検査でスプリント行を待っていた）
+#[tokio::test]
+async fn bulk_sprint_change_takes_the_sprint_row_before_the_task_row() {
+    let (app, _tp, _user, task_id, path) = setup().await;
+    let sprint = |name: &'static str| {
+        let app = &app;
+        let path = &path;
+        async move {
+            let r = app
+                .post_json_with_session(
+                    &format!("{path}/sprints"),
+                    json!({"name": name, "start_date": "2026-09-01", "end_date": "2026-09-14"}),
+                )
+                .await;
+            assert_eq!(r.status(), StatusCode::CREATED);
+            let body: Value = r.json().await.unwrap();
+            body["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+        }
+    };
+    let bulk = |sprint_id: Uuid| {
+        let client = app.session_client();
+        let url = format!("{}{path}/tasks/bulk", app.base_url());
+        async move {
+            let r = client
+                .post(url)
+                .json(&json!({"task_ids": [task_id], "update": {"sprint_id": sprint_id}}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            r.json::<Value>().await.unwrap()
+        }
+    };
+    let sprint_of = || async {
+        let task: Value = app
+            .get_with_session(&format!("{path}/tasks/{task_id}"))
+            .await
+            .json()
+            .await
+            .unwrap();
+        task["sprint_id"].clone()
+    };
+
+    let open = sprint("open").await;
+    let blocker = app.state.db.begin().await.unwrap();
+    blocker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM sprints WHERE id = $1 FOR UPDATE",
+            [open.into()],
+        ))
+        .await
+        .unwrap();
+    let pid: i32 = blocker
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "pid")
+        .unwrap();
+    let pending = tokio::spawn(bulk(open));
+    wait_blocked(&app, pid, 1).await;
+    let probe = app.state.db.begin().await.unwrap();
+    let free = probe
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM tasks WHERE id = $1 FOR UPDATE NOWAIT",
+            [task_id.into()],
+        ))
+        .await
+        .is_ok();
+    probe.rollback().await.unwrap();
+    assert!(free, "スプリント行で待つ間はタスク行を持たない");
+    blocker.commit().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["updated"], 1);
+    assert_eq!(sprint_of().await, json!(open.to_string()));
+
+    // 対照: 完了済みのスプリントも今と同じく設定でき、無いスプリントは not-found
+    let closed = sprint("closed").await;
+    for action in ["start", "complete"] {
+        let r = app
+            .post_json_with_session(&format!("{path}/sprints/{closed}/{action}"), json!({}))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    let result = bulk(closed).await;
+    assert_eq!(result["updated"], 1);
+    assert_eq!(sprint_of().await, json!(closed.to_string()));
+    let result = bulk(Uuid::new_v4()).await;
+    assert_eq!(result["updated"], 0);
+    assert_eq!(result["failed"][0]["reason"], "not-found");
+    assert_eq!(sprint_of().await, json!(closed.to_string()));
+}
