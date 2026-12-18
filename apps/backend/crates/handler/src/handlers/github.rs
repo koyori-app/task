@@ -663,8 +663,16 @@ async fn finish_callback(
             return callback_error_redirect(redirect_to, "installation_gone");
         }
         Ok(Err(e)) => return unavailable(e).await,
-        // 別のホストと連携済み、または同時の連携に負けた。JSON の 409 ではなく設定画面へ戻す
+        // 別のホストと連携済み、または同時の連携に負けた。JSON の 409 ではなく設定画面へ戻す。
+        // 検証は通っているので控えておく（連携を解除した後、鮮度が切れていてもやり直せるように）
         Err(AppError::ConflictDetail(detail)) if detail == "integration-already-connected" => {
+            install_state::store_pending_installation(
+                &state.redis_client,
+                payload.project_id,
+                installation_id,
+            )
+            .await
+            .map_err(AppError::Internal)?;
             return callback_error_redirect(redirect_to, "integration_already_connected");
         }
         Err(e) => {
@@ -1452,6 +1460,7 @@ pub async fn select_authorized_github_installation(
     responses(
         (status = 200, description = "受信成功"),
         (status = 403, description = "署名不一致"),
+        (status = 413, description = "本文が大きすぎる"),
     )
 )]
 pub async fn github_webhook(

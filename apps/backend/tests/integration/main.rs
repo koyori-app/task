@@ -58,6 +58,7 @@ mod gitlab_left_webhook_integration;
 mod gitlab_review_summary_integration;
 mod gitlab_snippets_integration;
 mod gitlab_webhook_integration;
+mod input_rejection_integration;
 mod job_max_attempts_integration;
 mod job_retry_limit_integration;
 mod label_icon_emoji_integration;

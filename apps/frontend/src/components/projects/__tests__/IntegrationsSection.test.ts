@@ -1024,7 +1024,7 @@ describe('IntegrationsSection', () => {
     mountSection({ callbackError: 'integration_already_connected' });
     await flushPromises();
 
-    expect(document.body.textContent).toContain('このプロジェクトは別のホストと連携しています');
+    expect(document.body.textContent).toContain('このプロジェクトはすでに連携しています');
   });
 
   it.each([

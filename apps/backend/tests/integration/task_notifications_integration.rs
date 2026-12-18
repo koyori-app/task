@@ -449,7 +449,7 @@ async fn notification_settings_get_update_and_validation() {
     assert_eq!(fetched["in_app_events"], updated["in_app_events"]);
     assert_eq!(fetched["discord_mention"], serde_json::json!(false));
 
-    // 不正なイベントタイプ → 422
+    // 不正なイベントタイプ → 400
     let invalid_resp = app
         .put_json_with_session(
             &settings_path,

@@ -45,13 +45,10 @@ async fn outsider_gets_the_authorization_answer_before_body_validation() {
     let broken = app
         .post_json_with_bearer(&path, json!({}), &owner_pat)
         .await;
-    assert!(
-        matches!(
-            broken.status(),
-            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-        ),
-        "入れる人の壊れた本文は本文の検査で落ちる: {}",
-        broken.status()
+    assert_eq!(
+        broken.status(),
+        StatusCode::BAD_REQUEST,
+        "入れる人の壊れた本文は本文の検査で落ちる"
     );
     let created = app
         .post_json_with_bearer(

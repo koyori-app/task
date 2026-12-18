@@ -82,7 +82,7 @@ pub async fn password_reset_verify(
     path = "/password-reset/complete",
     tag = "Auth",
     request_body = PasswordResetCompleteBody,
-    responses((status = 200, body = MessageResponse, description = "パスワードを再設定しました"), (status = 400, description = "トークンが無効か期限切れです（ServerError）。入力の検証の失敗は検証エラーのテキスト", content((String = "text/plain"), (ServerError = "application/json"))), PasswordResetCompleteErrors)
+    responses((status = 200, body = MessageResponse, description = "パスワードを再設定しました"), (status = 400, description = "トークンが無効か期限切れ、または入力が検証の規則を満たしていません", body = ServerError), PasswordResetCompleteErrors)
 )]
 pub async fn password_reset_complete(
     State(state): State<AppState>,
@@ -121,7 +121,7 @@ pub async fn password_reset_complete(
     path = "/password/change",
     tag = "Auth",
     request_body = PasswordChangeBody,
-    responses((status = 200, body = MessageResponse, description = "パスワードを変更しました"), (status = 400, description = "現在のパスワードが違うか、パスワードが未設定です（ServerError）。入力の検証の失敗は検証エラーのテキスト", content((String = "text/plain"), (ServerError = "application/json"))), PasswordChangeErrors)
+    responses((status = 200, body = MessageResponse, description = "パスワードを変更しました"), (status = 400, description = "現在のパスワードが違う、パスワードが未設定、または入力が検証の規則を満たしていません", body = ServerError), PasswordChangeErrors)
 )]
 pub async fn password_change(
     session: AuthSession,

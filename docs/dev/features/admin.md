@@ -326,7 +326,7 @@ flowchart TD
 | `actor` | 操作者。`actor_id` が無ければ null。除名した人も引ける |
 | `resource_user` | `resource_type` が `user` か `bot` のときの対象。それ以外と、引けないときは null |
 
-`PATCH /v1/admin/system/settings` の項目は `user_registration_enabled`（既定 `true`）、`drive_default_quota_bytes`（既定 `10737418240`）、`drive_system_max_quota_bytes`（既定 `107374182400`）である。容量の 2 項目の単位は bytes である。負の値と、`drive_system_max_quota_bytes > 0` のときにそれを超える `drive_default_quota_bytes` は `400` を返す。この 3 つ以外の項目（古い `drive_default_quota_mb` など）が混ざっていれば `422` を返し、何も変えない。値が変わらなければ監査ログを記録しない。
+`PATCH /v1/admin/system/settings` の項目は `user_registration_enabled`（既定 `true`）、`drive_default_quota_bytes`（既定 `10737418240`）、`drive_system_max_quota_bytes`（既定 `107374182400`）である。容量の 2 項目の単位は bytes である。負の値と、`drive_system_max_quota_bytes > 0` のときにそれを超える `drive_default_quota_bytes` は `400` を返す。この 3 つ以外の項目（古い `drive_default_quota_mb` など）が混ざっていれば `400` を返し、何も変えない。値が変わらなければ監査ログを記録しない。
 
 ## 認可
 
