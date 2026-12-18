@@ -366,7 +366,7 @@ export const TaskTypeSelected: Story = {
     await user.click(canvas.getByRole('button', { name: /^種別/ }));
     await user.click(await canvas.findByRole('option', { name: 'バグ' }));
     const trigger = canvas.getByRole('button', { name: /^種別/ });
-    await expect(trigger).toHaveTextContent('バグ');
+    await waitFor(() => expect(trigger).toHaveTextContent('バグ'));
     await expect(trigger.querySelector('[style*="background-color"]')).not.toBeNull();
 
     await user.click(canvas.getByRole('button', { name: '作成' }));
@@ -412,18 +412,19 @@ export const LabelMenuOpen: Story = {
     await user.click(await canvas.findByRole('button', { name: 'ラベル' }));
     const search = await canvas.findByLabelText('ラベルを検索');
     await user.type(search, 'bug');
-    await expect(canvas.queryByRole('option', { name: 'feature' })).toBeNull();
+    // 絞り込みが描画に出るのを待つ。負荷が高いと入力の直後には反映されていない（TASK-641）
+    await waitFor(() => expect(canvas.queryByRole('option', { name: 'feature' })).toBeNull());
     const bug = await canvas.findByRole('option', { name: 'bug' });
     await expect(bug).toHaveTextContent('🐛');
     await user.clear(search);
     await user.click(await canvas.findByRole('option', { name: 'bug' }));
-    await expect(canvas.getByRole('option', { name: 'bug' })).toHaveAttribute(
-      'aria-selected',
-      'true',
+    await waitFor(() =>
+      expect(canvas.getByRole('option', { name: 'bug' })).toHaveAttribute('aria-selected', 'true'),
     );
-    const image = canvas.getByRole('option', { name: 'feature' }).querySelector('img');
-    await expect(image).toHaveAttribute('src', labelImageUrl);
-    const docs = canvas.getByRole('option', { name: 'docs' });
+    // 検索を消したあとの全件の描画も、入力と同じく待ってから確かめる
+    const feature = await canvas.findByRole('option', { name: 'feature' });
+    await expect(feature.querySelector('img')).toHaveAttribute('src', labelImageUrl);
+    const docs = await canvas.findByRole('option', { name: 'docs' });
     await expect(docs.querySelectorAll('[style*="background-color"]')).toHaveLength(1);
   },
 };
