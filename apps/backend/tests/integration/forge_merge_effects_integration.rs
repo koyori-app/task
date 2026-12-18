@@ -1026,3 +1026,54 @@ async fn merge_across_projects_moves_each_task_to_its_own_default_done() {
     forget_github_mock();
     app.cleanup_user(fx.owner_id).await;
 }
+
+// ---- タスク行のロックの強さ（TASK-782） ----
+
+/// マージはタスク行を `FOR NO KEY UPDATE` で取る。大きい ID の行で止めた間、先に取った小さい ID の行も
+/// 外部キーの検査（`KEY SHARE`）は待たずに取れ、書き込み（`NO KEY UPDATE`）は待つ（修正前は `FOR UPDATE`
+/// なので、検査も待たされた）
+#[tokio::test]
+async fn merge_holding_task_rows_does_not_block_foreign_key_checks() {
+    use crate::sprints_integration::{hold, task_row_lockable};
+
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let (done, _) = insert_done_statuses(&app, fx.tp.project_id).await;
+    let first = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let second = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    let (low, high) = if first < second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let body = format!("Closes {key}-1\nCloses {key}-2", key = fx.key);
+    deliver_opened(&app, &fx, 84, &body).await;
+
+    let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
+    let (merged_ok, (key_share, no_key_update)) =
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(deliver_merge(&app, &fx, 84, &body), async {
+                crate::task_update_concurrency_integration::wait_blocked(&app, pid, 1).await;
+                let probes = (
+                    task_row_lockable(&app, low, "FOR KEY SHARE").await,
+                    task_row_lockable(&app, low, "FOR NO KEY UPDATE").await,
+                );
+                holder.commit().await.expect("release");
+                probes
+            })
+        })
+        .await
+        .expect("merge finishes");
+    assert!(key_share, "外部キーの検査はマージが持つ行を待たない");
+    assert!(!no_key_update, "書き込みどうしは直列のまま");
+    assert!(merged_ok);
+    for task in [low, high] {
+        let row = task_row(&app, task).await;
+        assert_eq!(row.status_id, done);
+        assert!(row.completed_at.is_some());
+    }
+
+    forget_github_mock();
+    app.cleanup_user(fx.owner_id).await;
+}

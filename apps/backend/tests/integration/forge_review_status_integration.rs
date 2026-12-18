@@ -534,3 +534,64 @@ async fn ready_for_review_overlapping_a_category_change_skips_the_status_that_be
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }
+
+/// レビュー待ちへの移動はタスク行を `FOR NO KEY UPDATE` で取る。大きい ID の行で止めた間、先に取った
+/// 小さい ID の行も外部キーの検査（`KEY SHARE`）は待たずに取れ、書き込みは待つ（修正前は検査も待たされた）
+#[tokio::test]
+#[serial_test::serial]
+async fn ready_for_review_holding_task_rows_does_not_block_foreign_key_checks() {
+    use crate::sprints_integration::{hold, task_row_lockable};
+
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    review_status(&app, fx.tp.project_id, "Done", 4, true).await;
+    let first = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let second = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    let (low, high) = if first < second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let body = format!("Closes {0}-1\nCloses {0}-2", fx.key);
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        782,
+        "draft",
+        Some(&body),
+        "2026-12-01T10:00:00Z",
+    );
+    event["pull_request"]["draft"] = true.into();
+    deliver(&app, &fx, &event).await.unwrap();
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["draft"] = false.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T10:00:01Z".into();
+
+    let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
+    let (delivered, (key_share, no_key_update)) =
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(deliver(&app, &fx, &event), async {
+                crate::task_update_concurrency_integration::wait_blocked(&app, pid, 1).await;
+                let probes = (
+                    task_row_lockable(&app, low, "FOR KEY SHARE").await,
+                    task_row_lockable(&app, low, "FOR NO KEY UPDATE").await,
+                );
+                holder.commit().await.expect("release");
+                probes
+            })
+        })
+        .await
+        .expect("delivery finishes");
+    assert!(
+        key_share,
+        "外部キーの検査はレビュー待ちへの移動が持つ行を待たない"
+    );
+    assert!(!no_key_update, "書き込みどうしは直列のまま");
+    delivered.unwrap();
+    assert_eq!(status(&app, low).await, review);
+    assert_eq!(status(&app, high).await, review);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}

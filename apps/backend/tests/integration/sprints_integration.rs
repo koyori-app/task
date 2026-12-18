@@ -373,7 +373,7 @@ use crate::task_update_concurrency_integration::{change_category, wait_blocked};
 use sea_orm::{DatabaseBackend, DatabaseTransaction, TransactionTrait};
 
 /// `sql`（`$1` に `id`）でロックを取ったトランザクションと、その接続の pid
-async fn hold(app: &TestApp, sql: &str, id: Uuid) -> (DatabaseTransaction, i32) {
+pub(crate) async fn hold(app: &TestApp, sql: &str, id: Uuid) -> (DatabaseTransaction, i32) {
     let txn = app.state.db.begin().await.expect("begin holder");
     txn.execute_raw(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
@@ -396,12 +396,17 @@ async fn hold(app: &TestApp, sql: &str, id: Uuid) -> (DatabaseTransaction, i32) 
 }
 
 /// 別の接続から、タスク行を待たずに取れるか
-async fn task_row_is_free(app: &TestApp, id: Uuid) -> bool {
+pub(crate) async fn task_row_is_free(app: &TestApp, id: Uuid) -> bool {
+    task_row_lockable(app, id, "FOR UPDATE").await
+}
+
+/// 別の接続から、タスク行を `strength`（`FOR KEY SHARE` など）で待たずに取れるか
+pub(crate) async fn task_row_lockable(app: &TestApp, id: Uuid, strength: &str) -> bool {
     let txn = app.state.db.begin().await.expect("begin probe");
     let free = txn
         .execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT id FROM tasks WHERE id = $1 FOR UPDATE NOWAIT",
+            format!("SELECT id FROM tasks WHERE id = $1 {strength} NOWAIT"),
             [id.into()],
         ))
         .await

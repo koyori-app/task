@@ -1209,3 +1209,44 @@ async fn assigning_a_type_deleted_after_the_check_is_not_found_on_create() {
     let listed = json_body(app.get_with_session(&tasks).await).await;
     assert_eq!(listed["tasks"].as_array().expect("tasks").len(), 1);
 }
+
+/// 削除は、種別の行 → 付いているタスク行（ID 順）の順に取ってから消す。大きい ID の行を持って待たせる間、
+/// 削除済みの小さい ID の行はもう取られている（修正前は外部キーの `SET NULL` が物理順に書くので空いていた）
+#[tokio::test]
+async fn deleting_a_type_locks_its_tasks_in_id_order() {
+    use crate::milestones_integration::{soft_delete, two_tasks_with};
+    use crate::sprints_integration::{hold, task_row_is_free};
+
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(true, false).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let status_id = create_status(&app, &tp, "Todo", false).await;
+    let base = types_base(tp.tenant_id, tp.project_id);
+    let bug = create_type(&app, &base, "バグ", "#ef4444").await;
+    let (low, high) =
+        two_tasks_with(&app, &tp, status_id, json!({ "task_type_id": bug["id"] })).await;
+    soft_delete(&app, low).await;
+
+    let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
+    let client = app.session_client();
+    let url = format!("{}{base}/{}", app.base_url(), bug["id"].as_str().unwrap());
+    let delete =
+        tokio::spawn(async move { client.delete(url).send().await.expect("delete").status() });
+    wait_until_blocked_count(&app, pid, 1, "削除").await;
+    assert!(
+        !task_row_is_free(&app, low).await,
+        "削除は大きい ID の行を待つ前に、削除済みの小さい ID の行を取っている"
+    );
+    holder.commit().await.expect("release");
+    assert_eq!(delete.await.expect("join"), StatusCode::NO_CONTENT);
+    for id in [low, high] {
+        let row = entity::tasks::Entity::find_by_id(id)
+            .one(&app.state.db)
+            .await
+            .expect("load")
+            .expect("task");
+        assert!(row.task_type_id.is_none());
+    }
+}
