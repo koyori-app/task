@@ -1,4 +1,11 @@
 //! プロジェクトのラベル。
+//!
+//! # ロックの方針
+//!
+//! インポートと名前の変更は、トランザクションの最初の文で [`lock_names`] を取り、プロジェクト単位で直列にする。
+//! インポートは名前の順に作るか書き、名前の変更は旧名の行を書いてから新しい名前の作成を待つ。重なると、
+//! インポートが新しい名前を作った後に、名前の変更が持つ行を待って輪になる（TASK-806）。advisory は何も持たずに
+//! 待つので、ほかのロックと輪にならない。作成・削除・名前を変えない更新は 1 文で 1 つしか持たないので取らない。
 
 use common::ids::ProjectId;
 use entity::labels;
@@ -39,15 +46,30 @@ pub async fn create_label<C: ConnectionTrait>(
     .await?)
 }
 
-pub async fn update_label<C: ConnectionTrait>(
-    db: &C,
+/// ラベルのインポートと名前の変更を、プロジェクト単位で直列にする。トランザクションの**最初の文**として呼ぶ。
+async fn lock_names<C: ConnectionTrait>(txn: &C, project_id: ProjectId) -> Result<(), AppError> {
+    common::db::execute_bound(
+        txn,
+        "SELECT pg_advisory_xact_lock(806, hashtext(?))",
+        vec![project_id.to_string().into()],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn update_label(
+    db: &DatabaseConnection,
     project_id: ProjectId,
     id: Uuid,
     payload: UpdateLabelRequest,
 ) -> Result<labels::Model, AppError> {
+    let txn = db.begin().await?;
+    if payload.name.is_some() {
+        lock_names(&txn, project_id).await?;
+    }
     let label = labels::Entity::find_by_id(id)
         .filter(labels::Column::ProjectId.eq(project_id))
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
     let mut active: labels::ActiveModel = label.into();
@@ -70,7 +92,9 @@ pub async fn update_label<C: ConnectionTrait>(
     } else if let Some(v) = payload.icon_emoji {
         active.icon_emoji = Set(Some(v));
     }
-    Ok(active.update(db).await?)
+    let label = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(label)
 }
 
 pub async fn delete_label<C: ConnectionTrait>(
@@ -100,6 +124,7 @@ pub async fn import_labels(
     // 安定ソートなので、同じ名前の重複は送られた順のまま（上書きでは後の方が残る）
     items.sort_by(|a, b| a.name.cmp(&b.name));
     let txn = db.begin().await?;
+    lock_names(&txn, project_id).await?;
     // 飛ばすときは、今ある名前を先に読んで書かない。既存の名前にも INSERT すると、その行の
     // 名前の変更（`update_label`）の確定を待ち、変更の側も新しい名前の作成を待ってデッドロックする
     let existing: std::collections::HashSet<String> = match payload.on_conflict {
