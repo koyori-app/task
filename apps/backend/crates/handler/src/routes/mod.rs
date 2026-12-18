@@ -589,9 +589,11 @@ mod tests {
 
         let mut missing = Vec::new();
         for (path, item) in doc["paths"].as_object().expect("paths object") {
+            // セグメントの一部だけが変数（`/files/{id}.json` など）でも拾う
             let vars: Vec<&str> = path
-                .split('/')
-                .filter_map(|s| s.strip_prefix('{')?.strip_suffix('}'))
+                .split('{')
+                .skip(1)
+                .filter_map(|s| s.split_once('}').map(|(var, _)| var))
                 .collect();
             for (method, op) in item.as_object().expect("path item") {
                 let declared: Vec<&str> = op["parameters"]
