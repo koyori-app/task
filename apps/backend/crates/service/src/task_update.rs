@@ -181,7 +181,7 @@ pub async fn update_task(
 ) -> Result<(tasks::Model, bool), AppError> {
     let once = || update_task_once(db, tenant_id, project_id, task_id, actor_id, payload);
     if payload.clear_parent_task_id || payload.parent_task_id.is_some() {
-        crate::projects::retry_serializable(once).await
+        crate::projects::retry_serializable("change parent task", task_id, once).await
     } else {
         once().await
     }
