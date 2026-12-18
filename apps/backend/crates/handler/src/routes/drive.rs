@@ -1,5 +1,4 @@
 use axum::extract::DefaultBodyLimit;
-use tower_http::limit::RequestBodyLimitLayer;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -22,7 +21,7 @@ pub fn tenant_drive_routes() -> OpenApiRouter<AppState> {
     // ファイル本体と本文更新の上限 `upload_max_bytes` は各ハンドラーが実測で守る
     let body_limit = DriveConfig::from_env().upload_max_bytes as usize + 64 * 1024;
 
-    OpenApiRouter::<AppState>::new()
+    let router = OpenApiRouter::<AppState>::new()
         .routes(routes!(
             crate::handlers::drive_files::list_files,
             crate::handlers::drive_files::upload_file,
@@ -39,16 +38,15 @@ pub fn tenant_drive_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(crate::handlers::drive_revisions::get_file_revision))
         // Multipart / Json は axum 既定の 2 MB 上限も別に掛かるので、同じ値まで広げる
-        .layer(DefaultBodyLimit::max(body_limit))
-        .layer(RequestBodyLimitLayer::new(body_limit))
-        .merge(collab_routes())
+        .layer(DefaultBodyLimit::max(body_limit));
+    super::limit_body(router, body_limit).merge(collab_routes())
 }
 
 /// 共同編集の経路。状態（8 MiB）を base64 にした JSON が載る大きさにする。
 /// 各上限（更新・状態・Markdown・awareness）はハンドラーが実測で守る
 fn collab_routes() -> OpenApiRouter<AppState> {
     const COLLAB_BODY_LIMIT: usize = 12 << 20;
-    OpenApiRouter::<AppState>::new()
+    let router = OpenApiRouter::<AppState>::new()
         .routes(routes!(
             crate::handlers::drive_collab::get_collab_state,
             crate::handlers::drive_collab::init_collab,
@@ -59,8 +57,8 @@ fn collab_routes() -> OpenApiRouter<AppState> {
         ))
         .routes(routes!(crate::handlers::drive_collab::flush_collab))
         .routes(routes!(crate::handlers::drive_collab::stream_collab_events))
-        .layer(DefaultBodyLimit::max(COLLAB_BODY_LIMIT))
-        .layer(RequestBodyLimitLayer::new(COLLAB_BODY_LIMIT))
+        .layer(DefaultBodyLimit::max(COLLAB_BODY_LIMIT));
+    super::limit_body(router, COLLAB_BODY_LIMIT)
 }
 
 pub fn public_routes() -> OpenApiRouter<AppState> {
