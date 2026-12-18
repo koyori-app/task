@@ -186,11 +186,18 @@ pub const SWEEP_INTERVAL_SECS: u64 = 300;
 /// まだ走る書き戻しのジョブ（[`queued_push_tasks`]）があるタスクは積まない。`push_all` は
 /// 毎回新しい行を足すので、書き戻しが進まないあいだ 5 分ごとに同じ要求の行が溜まるため。
 /// 走っている最中のジョブが新しい要求を拾わずに終わっても、要求は残るので次のスイープが積む。
+/// 積み直すタスクの終わった書き戻しの行は先に消す。ホストの障害で毎回失敗するあいだも、
+/// 要求 1 件の行は「走る 1 行」か「直前の終わった 1 行」に収まる。
+/// どのホストの同期も無効なら積まない（ジョブは何もせずに終わり、行だけが溜まる）。
 /// 返すのは積んだ件数
 pub async fn sweep_pending(
     db: &sea_orm::DatabaseConnection,
     storage: &GithubIssueSyncStorage,
+    settings: &Settings,
 ) -> Result<usize, anyhow::Error> {
+    if !settings.any_forge_issue_sync_enabled() {
+        return Ok(0);
+    }
     let queued = queued_push_tasks(db).await?;
     let task_ids: Vec<Uuid> = service::github::sync::find_pending_push_tasks(db)
         .await?
@@ -198,13 +205,17 @@ pub async fn sweep_pending(
         .filter(|task_id| !queued.contains(task_id))
         .collect();
     let count = task_ids.len();
+    if count > 0 {
+        delete_ended_pushes(db, &task_ids).await?;
+    }
     enqueue_pushes(storage, task_ids).await?;
     Ok(count)
 }
 
 /// まだ走る（待機・取得済み・実行中・再試行待ちの）書き戻しのジョブの対象のタスク。
 /// 条件は apalis の `get_jobs` が拾う行（`Pending` と、回数の残る `Failed`）に、
-/// ワーカーが取った後の `Queued` / `Running` を足したもの
+/// ワーカーが取った後の `Queued` / `Running` を足したもの。
+/// jsonb への変換は、状態と `job_type` で絞った行にだけかける（MATERIALIZED で順を固定する）
 async fn queued_push_tasks(
     db: &sea_orm::DatabaseConnection,
 ) -> Result<std::collections::HashSet<Uuid>, sea_orm::DbErr> {
@@ -212,16 +223,41 @@ async fn queued_push_tasks(
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT DISTINCT (convert_from(job, 'UTF8')::jsonb ->> 'task_id')::uuid AS task_id \
-             FROM apalis.jobs \
-             WHERE job_type = $1 \
-               AND convert_from(job, 'UTF8')::jsonb ->> 'kind' = 'push' \
-               AND (status IN ('Pending', 'Queued', 'Running') \
-                    OR (status = 'Failed' AND attempts < max_attempts))",
+            "WITH live AS MATERIALIZED ( \
+               SELECT convert_from(job, 'UTF8')::jsonb AS payload FROM apalis.jobs \
+               WHERE job_type = $1 \
+                 AND (status IN ('Pending', 'Queued', 'Running') \
+                      OR (status = 'Failed' AND attempts < max_attempts))) \
+             SELECT DISTINCT (payload ->> 'task_id')::uuid AS task_id FROM live \
+             WHERE payload ->> 'kind' = 'push'",
             [QUEUE_NAME.into()],
         ))
         .await?;
     rows.iter().map(|row| row.try_get("", "task_id")).collect()
+}
+
+/// 指定のタスクの、終わった（完了・打ち切り・回数切れの失敗）書き戻しの行を消す。
+/// 取り込みのジョブと他のキューには触れない
+async fn delete_ended_pushes(
+    db: &sea_orm::DatabaseConnection,
+    task_ids: &[Uuid],
+) -> Result<(), sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "WITH ended AS MATERIALIZED ( \
+           SELECT id, convert_from(job, 'UTF8')::jsonb AS payload FROM apalis.jobs \
+           WHERE job_type = $1 \
+             AND (status IN ('Done', 'Killed') \
+                  OR (status = 'Failed' AND attempts >= max_attempts))) \
+         DELETE FROM apalis.jobs USING ended \
+         WHERE apalis.jobs.id = ended.id \
+           AND ended.payload ->> 'kind' = 'push' \
+           AND (ended.payload ->> 'task_id')::uuid = ANY($2)",
+        [QUEUE_NAME.into(), task_ids.to_vec().into()],
+    ))
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
