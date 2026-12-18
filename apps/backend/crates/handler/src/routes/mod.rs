@@ -257,6 +257,37 @@ mod tests {
             missing.is_empty(),
             "400 を返すのに応答に宣言していない（または operationId が変わった）: {missing:?}"
         );
+
+        // `Valid` と `Query` の拒否は text/plain の文字列で、`AppError` の 400 だけが JSON の ServerError。
+        // 検証の経路しか無い操作に JSON を、service の 400 もある操作に text だけを宣言しない
+        let text_only = std::collections::BTreeSet::from(["create_tenant", "update_tenant"]);
+        for item in doc["paths"].as_object().expect("paths object").values() {
+            for op in item.as_object().into_iter().flat_map(|o| o.values()) {
+                let Some(id) = op["operationId"]
+                    .as_str()
+                    .filter(|id| expected.contains(id))
+                else {
+                    continue;
+                };
+                let content = op["responses"]["400"]["content"]
+                    .as_object()
+                    .expect("400 content");
+                let types: Vec<_> = content.keys().map(String::as_str).collect();
+                let want: &[&str] = if text_only.contains(id) {
+                    &["text/plain"]
+                } else {
+                    &["application/json", "text/plain"]
+                };
+                assert_eq!(types, want, "{id} の 400 の content type");
+                assert_eq!(content["text/plain"]["schema"]["type"], "string", "{id}");
+                if let Some(json) = content.get("application/json") {
+                    assert_eq!(
+                        json["schema"]["$ref"], "#/components/schemas/ServerError",
+                        "{id}"
+                    );
+                }
+            }
+        }
     }
 
     /// `#[utoipa::path]` の path は nest 位置からの**相対**パス。`routes()` 側で

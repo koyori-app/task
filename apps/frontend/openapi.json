@@ -7766,11 +7766,11 @@
             }
           },
           "400": {
-            "description": "入力が不正です（表示ID・名前が空など）",
+            "description": "入力が不正です（表示ID・名前が空など）。本文は検証エラーのテキスト",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "string"
                 }
               }
             }
@@ -8111,11 +8111,11 @@
             }
           },
           "400": {
-            "description": "入力が不正です（名前が空、アイコンの絵文字が長すぎるなど）",
+            "description": "入力が不正です（名前が空、アイコンの絵文字が長すぎるなど）。本文は検証エラーのテキスト",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "string"
                 }
               }
             }
@@ -13657,8 +13657,13 @@
             }
           },
           "400": {
-            "description": "入力が不正です（名前が空、キーの形が違うなど）",
+            "description": "入力が不正です（名前が空、キーの形が違うなど）。本文の検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -13911,8 +13916,13 @@
             }
           },
           "400": {
-            "description": "入力が不正です（名前が空、個人プロジェクトの継承の変更、メンバーがいないまま継承を切るなど）",
+            "description": "入力が不正です（名前が空、個人プロジェクトの継承の変更、メンバーがいないまま継承を切るなど）。本文の検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -20079,8 +20089,13 @@
             }
           },
           "400": {
-            "description": "クエリが不正です（pr が 1 未満、state / severity に未知の値がある、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）",
+            "description": "クエリが不正です（pr が 1 未満、state / severity に未知の値がある、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -20539,8 +20554,13 @@
             }
           },
           "400": {
-            "description": "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）",
+            "description": "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -21100,8 +21120,13 @@
             }
           },
           "400": {
-            "description": "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）",
+            "description": "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
