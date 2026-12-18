@@ -49,7 +49,8 @@ async fn first_notification_settings_save_racing_another_save_succeeds() {
         project_id: Set(tp.project_id),
         email_events: Set(vec![]),
         in_app_events: Set(vec![]),
-        discord_mention: Set(true),
+        // 既定値（true）と違う値にして、送らなければ残すことを見分ける
+        discord_mention: Set(false),
     }
     .insert(&holding)
     .await
@@ -72,7 +73,7 @@ async fn first_notification_settings_save_racing_another_save_succeeds() {
     assert_eq!(body["email_events"], json!(["assigned"]));
     assert_eq!(body["in_app_events"], json!(["mentioned"]));
     // discord_mention を送らなければ、先に保存された値を残す
-    assert_eq!(body["discord_mention"], true);
+    assert_eq!(body["discord_mention"], false);
 }
 
 async fn hold_label(app: &TestApp, tp: &TestTenantProject) -> DatabaseTransaction {
@@ -153,4 +154,50 @@ async fn label_import_racing_another_create_overwrites_the_existing_label() {
     assert_eq!(bug["description"], "取り込んだ");
     // icon_emoji を送らなければ、既存の絵文字を残す
     assert_eq!(bug["icon_emoji"], "🐞");
+}
+
+/// 飛ばすインポートは今ある名前に書き込まない。名前の変更が確定していない行を待つと、
+/// 変更の側も新しい名前の作成を待ってデッドロックするため
+#[tokio::test]
+async fn label_import_that_skips_does_not_wait_for_a_rename_in_progress() {
+    let (app, tp, _) = setup().await;
+    let z = labels::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set("z".into()),
+        description: Set(String::new()),
+        color: Set("#111111".into()),
+        icon_url: Set(None),
+        project_id: Set(Some(tp.project_id)),
+        icon_emoji: Set(None),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    // 別の要求が z の名前を変えている途中（確定していない）
+    let renaming = app.state.db.begin().await.unwrap();
+    labels::ActiveModel {
+        id: Set(z.id),
+        name: Set("y".into()),
+        ..Default::default()
+    }
+    .update(&renaming)
+    .await
+    .unwrap();
+
+    let body = json!({
+        "version": 1,
+        "labels": [
+            { "name": "a", "color": "#222222", "description": "" },
+            { "name": "z", "color": "#333333", "description": "" },
+        ],
+    });
+    let response = tokio::time::timeout(Duration::from_secs(5), import(&app, &tp, body))
+        .await
+        .expect("the import must not wait for the rename")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let list: Value = response.json().await.unwrap();
+    assert_eq!(label(&list, "a")["color"], "#222222");
+    assert_eq!(label(&list, "z")["color"], "#111111");
+    renaming.commit().await.unwrap();
 }
