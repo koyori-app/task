@@ -1,6 +1,12 @@
 use crate::common::TestApp;
 use axum::http::StatusCode;
+use entity::{notifications, task_activities, task_comments};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, EntityTrait,
+    PaginatorTrait, QueryFilter, Statement, TransactionTrait,
+};
 use serde_json::Value;
+use std::time::Duration;
 
 /// テナントに所属させたうえでログインし直す。
 ///
@@ -218,4 +224,253 @@ async fn task_comments_integration_suite() {
         StatusCode::NO_CONTENT,
         "テナントオーナーは投稿者でなくても削除できる"
     );
+}
+
+// --- 編集・削除の重なり（コメント行で直列になること） ---
+
+struct LockFx {
+    app: TestApp,
+    project_id: uuid::Uuid,
+    task_id: uuid::Uuid,
+    comments: String,
+}
+
+async fn setup_lock_fx() -> LockFx {
+    let mut app = TestApp::new().await;
+    let (tp, task_id, _owner) = setup_task(&mut app).await;
+    let comments = format!(
+        "/v1/tenants/{}/projects/{}/tasks/{}/comments",
+        tp.tenant_id, tp.project_id, task_id
+    );
+    LockFx {
+        app,
+        project_id: tp.project_id,
+        task_id: task_id.parse().expect("uuid"),
+        comments,
+    }
+}
+
+impl LockFx {
+    async fn post(&self, body: serde_json::Value) -> String {
+        let res = self.app.post_json_with_session(&self.comments, body).await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let json: Value = res.json().await.expect("json");
+        json["id"].as_str().expect("comment id").to_string()
+    }
+
+    async fn activities(&self, event_type: &str) -> u64 {
+        task_activities::Entity::find()
+            .filter(task_activities::Column::TaskId.eq(self.task_id))
+            .filter(task_activities::Column::EventType.eq(event_type))
+            .count(&self.app.state.db)
+            .await
+            .expect("count activities")
+    }
+
+    async fn mentioned(&self, user_id: uuid::Uuid) -> u64 {
+        notifications::Entity::find()
+            .filter(notifications::Column::UserId.eq(user_id))
+            .filter(notifications::Column::NotificationType.eq("mentioned"))
+            .count(&self.app.state.db)
+            .await
+            .expect("count notifications")
+    }
+
+    /// コメント行を `lock` の強さで持つトランザクションと、その接続の pid。
+    async fn hold_comment(&self, comment_id: &str, lock: &str) -> (DatabaseTransaction, i32) {
+        let blocker = self.app.state.db.begin().await.unwrap();
+        let id: uuid::Uuid = comment_id.parse().unwrap();
+        blocker
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!("SELECT id FROM task_comments WHERE id = $1 {lock}"),
+                [id.into()],
+            ))
+            .await
+            .unwrap();
+        let pid: i32 = blocker
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "pid")
+            .unwrap();
+        (blocker, pid)
+    }
+
+    /// `pid` の接続を（間接にも）待っている要求が `n` 本になるまで待つ。
+    async fn wait_blocked(&self, pid: i32, n: i64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = self
+                    .app
+                    .state
+                    .db
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "WITH RECURSIVE blocked(pid) AS ( \
+                             SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) \
+                             UNION \
+                             SELECT a.pid FROM pg_stat_activity a \
+                             JOIN blocked b ON b.pid = ANY(pg_blocking_pids(a.pid)) \
+                         ) SELECT count(*)::bigint AS n FROM blocked",
+                        [pid.into()],
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if row.try_get::<i64>("", "n").unwrap() >= n {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("requests blocked on comment row");
+    }
+
+    fn spawn(
+        &self,
+        method: reqwest::Method,
+        comment_id: &str,
+        body: Option<Value>,
+    ) -> tokio::task::JoinHandle<reqwest::Response> {
+        let client = self.app.session_client();
+        let url = format!("{}{}/{comment_id}", self.app.base_url(), self.comments);
+        tokio::spawn(async move {
+            let req = client.request(method, url);
+            let req = match body {
+                Some(body) => req.json(&body),
+                None => req,
+            };
+            req.send().await.unwrap()
+        })
+    }
+}
+
+async fn join2(
+    a: tokio::task::JoinHandle<reqwest::Response>,
+    b: tokio::task::JoinHandle<reqwest::Response>,
+) -> (StatusCode, StatusCode) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        (a.await.unwrap().status(), b.await.unwrap().status())
+    })
+    .await
+    .unwrap()
+}
+
+/// 同時に 2 本の削除が来たら、片方だけが通り `comment_deleted` は 1 行。
+#[tokio::test]
+async fn concurrent_deletes_record_once() {
+    let fx = setup_lock_fx().await;
+    let id = fx.post(serde_json::json!({ "body": "消すコメント" })).await;
+    let (blocker, pid) = fx.hold_comment(&id, "FOR UPDATE").await;
+    let first = fx.spawn(reqwest::Method::DELETE, &id, None);
+    let second = fx.spawn(reqwest::Method::DELETE, &id, None);
+    fx.wait_blocked(pid, 2).await;
+    blocker.commit().await.unwrap();
+    let (a, b) = join2(first, second).await;
+    let mut statuses = [a, b];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND]);
+    assert_eq!(fx.activities("comment_deleted").await, 1);
+}
+
+/// 待っている間に削除されたコメントの編集は 404 で、本文・履歴・通知を書かない。
+#[tokio::test]
+async fn edit_after_concurrent_delete_is_not_found() {
+    let fx = setup_lock_fx().await;
+    let alice = fx.app.insert_user(false, false).await;
+    crate::common::ensure_tenant_member_for_project(&fx.app.state.db, fx.project_id, alice.id)
+        .await;
+    let id = fx.post(serde_json::json!({ "body": "元の本文" })).await;
+    let (blocker, pid) = fx.hold_comment(&id, "FOR UPDATE").await;
+    let pending = fx.spawn(
+        reqwest::Method::PUT,
+        &id,
+        Some(serde_json::json!({ "body": format!("<@{}> 編集", alice.id) })),
+    );
+    fx.wait_blocked(pid, 1).await;
+    blocker
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE task_comments SET deleted_at = now() WHERE id = $1",
+            [id.parse::<uuid::Uuid>().unwrap().into()],
+        ))
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let stored = task_comments::Entity::find_by_id(id.parse::<uuid::Uuid>().unwrap())
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.body, "元の本文");
+    assert_eq!(fx.activities("comment_edited").await, 0);
+    assert_eq!(fx.mentioned(alice.id).await, 0);
+}
+
+/// 同じ人を新しく名指しする編集が重なっても、両方通り `mentioned` は 1 件。
+#[tokio::test]
+async fn concurrent_edits_mention_once() {
+    let fx = setup_lock_fx().await;
+    let alice = fx.app.insert_user(false, false).await;
+    crate::common::ensure_tenant_member_for_project(&fx.app.state.db, fx.project_id, alice.id)
+        .await;
+    let id = fx.post(serde_json::json!({ "body": "元の本文" })).await;
+    let (blocker, pid) = fx.hold_comment(&id, "FOR UPDATE").await;
+    let first = fx.spawn(
+        reqwest::Method::PUT,
+        &id,
+        Some(serde_json::json!({ "body": format!("<@{}> 1 本目", alice.id) })),
+    );
+    let second = fx.spawn(
+        reqwest::Method::PUT,
+        &id,
+        Some(serde_json::json!({ "body": format!("<@{}> 2 本目", alice.id) })),
+    );
+    fx.wait_blocked(pid, 2).await;
+    blocker.commit().await.unwrap();
+    assert_eq!(join2(first, second).await, (StatusCode::OK, StatusCode::OK));
+    assert_eq!(fx.activities("comment_edited").await, 2);
+    assert_eq!(fx.mentioned(alice.id).await, 1);
+}
+
+/// 編集がコメント行を待っている間も、そのコメントへの返信は待たずに通る。
+#[tokio::test]
+async fn reply_is_not_blocked_by_pending_edit() {
+    let fx = setup_lock_fx().await;
+    let id = fx.post(serde_json::json!({ "body": "親" })).await;
+    // 編集・リアクションと同じ強さで持つ
+    let (blocker, pid) = fx.hold_comment(&id, "FOR NO KEY UPDATE").await;
+    let pending = fx.spawn(
+        reqwest::Method::PUT,
+        &id,
+        Some(serde_json::json!({ "body": "編集" })),
+    );
+    fx.wait_blocked(pid, 1).await;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        fx.app.post_json_with_session(
+            &fx.comments,
+            serde_json::json!({ "body": "返信", "parent_comment_id": id }),
+        ),
+    )
+    .await
+    .expect("reply must not wait for the comment row");
+    assert_eq!(reply.status(), StatusCode::CREATED);
+    blocker.commit().await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
 }
