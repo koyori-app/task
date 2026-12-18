@@ -181,17 +181,47 @@ pub const SWEEP_INTERVAL_SECS: u64 = 300;
 
 /// タスク更新時のジョブ登録に失敗した書き戻し要求（pending_push が立ったまま
 /// のリンク）を拾い直す。要求はタスク更新と同一トランザクションで永続化されて
-/// いるため、ここで再登録すれば取りこぼしがない。積む側では重複を除かない
-/// （`push_all` は毎回新しい行を足す）が、二重に積まれても後のジョブは
-/// `push_task` のハッシュ比較で no-op になるだけで害はない。
+/// いるため、ここで再登録すれば取りこぼしがない。
+///
+/// まだ走る書き戻しのジョブ（[`queued_push_tasks`]）があるタスクは積まない。`push_all` は
+/// 毎回新しい行を足すので、書き戻しが進まないあいだ 5 分ごとに同じ要求の行が溜まるため。
+/// 走っている最中のジョブが新しい要求を拾わずに終わっても、要求は残るので次のスイープが積む。
+/// 返すのは積んだ件数
 pub async fn sweep_pending(
     db: &sea_orm::DatabaseConnection,
     storage: &GithubIssueSyncStorage,
 ) -> Result<usize, anyhow::Error> {
-    let task_ids = service::github::sync::find_pending_push_tasks(db).await?;
+    let queued = queued_push_tasks(db).await?;
+    let task_ids: Vec<Uuid> = service::github::sync::find_pending_push_tasks(db)
+        .await?
+        .into_iter()
+        .filter(|task_id| !queued.contains(task_id))
+        .collect();
     let count = task_ids.len();
     enqueue_pushes(storage, task_ids).await?;
     Ok(count)
+}
+
+/// まだ走る（待機・取得済み・実行中・再試行待ちの）書き戻しのジョブの対象のタスク。
+/// 条件は apalis の `get_jobs` が拾う行（`Pending` と、回数の残る `Failed`）に、
+/// ワーカーが取った後の `Queued` / `Running` を足したもの
+async fn queued_push_tasks(
+    db: &sea_orm::DatabaseConnection,
+) -> Result<std::collections::HashSet<Uuid>, sea_orm::DbErr> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT (convert_from(job, 'UTF8')::jsonb ->> 'task_id')::uuid AS task_id \
+             FROM apalis.jobs \
+             WHERE job_type = $1 \
+               AND convert_from(job, 'UTF8')::jsonb ->> 'kind' = 'push' \
+               AND (status IN ('Pending', 'Queued', 'Running') \
+                    OR (status = 'Failed' AND attempts < max_attempts))",
+            [QUEUE_NAME.into()],
+        ))
+        .await?;
+    rows.iter().map(|row| row.try_get("", "task_id")).collect()
 }
 
 #[cfg(test)]

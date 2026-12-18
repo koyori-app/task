@@ -743,6 +743,23 @@ impl Fx {
         }
         linked
     }
+
+    /// プロジェクトのリンクの全部に、書き戻しの要求だけが立ち、ジョブの登録に失敗した状態にする
+    async fn mark_pending_push(&self) {
+        github_issue_links::Entity::update_many()
+            .col_expr(
+                github_issue_links::Column::PendingPush,
+                sea_orm::sea_query::Expr::value(true),
+            )
+            .col_expr(
+                github_issue_links::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now()),
+            )
+            .filter(github_issue_links::Column::ProjectId.eq(self.tp.project_id))
+            .exec(&self.app.state.db)
+            .await
+            .expect("mark pending push");
+    }
 }
 
 /// リンクのあるタスクが多くても、一括更新は書き戻しのジョブを 1 回の INSERT でまとめて積む
@@ -781,20 +798,7 @@ async fn the_sweep_enqueues_every_pending_push_in_one_insert() {
     link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
     let linked = fx.linked_tasks(31).await;
     let db = &fx.app.state.db;
-    // 要求だけが立ち、ジョブの登録に失敗した状態
-    github_issue_links::Entity::update_many()
-        .col_expr(
-            github_issue_links::Column::PendingPush,
-            sea_orm::sea_query::Expr::value(true),
-        )
-        .col_expr(
-            github_issue_links::Column::UpdatedAt,
-            sea_orm::sea_query::Expr::value(Utc::now()),
-        )
-        .filter(github_issue_links::Column::ProjectId.eq(fx.tp.project_id))
-        .exec(db)
-        .await
-        .expect("mark pending push");
+    fx.mark_pending_push().await;
 
     crate::common::start_push_insert_log(db).await;
     let count = job::github_issue_sync::sweep_pending(db, &fx.app.state.github_issue_sync_storage)
@@ -807,6 +811,63 @@ async fn the_sweep_enqueues_every_pending_push_in_one_insert() {
     let effects = fx.take().await;
     assert_eq!(effects.pending_push, linked);
     assert_eq!(effects.push_jobs, linked);
+}
+
+/// スイープは、まだ走る書き戻しのジョブ（待機・取得済み・実行中・再試行待ち）があるタスクを
+/// 積み増さない（積み増すと、書き戻しが進まないあいだ 5 分ごとに行が溜まる）。
+/// 対照: ジョブが終わった（完了・打ち切り・回数切れの失敗）タスクは積み直す
+#[tokio::test]
+async fn the_sweep_skips_tasks_whose_push_job_is_still_queued() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    // (1 回目のジョブを進める状態, 残りの試行回数, 2 回目のスイープで積み直すか)
+    let cases = [
+        ("Pending", 1, false),
+        ("Queued", 1, false),
+        ("Running", 1, false),
+        ("Failed", 1, false),
+        ("Failed", 0, true),
+        ("Done", 1, true),
+        ("Killed", 1, true),
+    ];
+    let linked = fx.linked_tasks(cases.len() as i32).await;
+    let db = &fx.app.state.db;
+    let storage = &fx.app.state.github_issue_sync_storage;
+    fx.mark_pending_push().await;
+    job::github_issue_sync::sweep_pending(db, storage)
+        .await
+        .expect("first sweep");
+
+    for (task_id, (status, retries_left, _)) in linked.iter().zip(cases) {
+        let updated = db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE apalis.jobs SET status = $1, attempts = max_attempts - $2 \
+                 WHERE job_type = $3 AND convert_from(job, 'UTF8') LIKE $4",
+                [
+                    status.into(),
+                    retries_left.into(),
+                    job::github_issue_sync::QUEUE_NAME.into(),
+                    format!("%{task_id}%").into(),
+                ],
+            ))
+            .await
+            .expect("advance push job")
+            .rows_affected();
+        assert_eq!(updated, 1, "1 回目のスイープはタスクごとに 1 件積む");
+    }
+
+    job::github_issue_sync::sweep_pending(db, storage)
+        .await
+        .expect("second sweep");
+    let effects = fx.take().await;
+    assert_eq!(effects.pending_push, linked, "要求はどれも残る");
+    let expected: Vec<Uuid> = linked
+        .iter()
+        .zip(cases)
+        .flat_map(|(task_id, (_, _, again))| std::iter::repeat_n(*task_id, 1 + again as usize))
+        .collect();
+    assert_eq!(effects.push_jobs, expected);
 }
 
 /// 担当者の追加（他人・自分）・完了・取り消し・削除と、最後の 1 人の完了による移動
