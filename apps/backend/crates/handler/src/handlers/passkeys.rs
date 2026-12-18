@@ -16,6 +16,7 @@ use webauthn_rs::prelude::{
 };
 
 use crate::AppState;
+use crate::error::ServerError;
 use crate::extractors::CurrentUser;
 use crate::openapi::SessionAuthErrors;
 use entity::passkeys as passkey_entity;
@@ -75,6 +76,7 @@ fn challenge_response(
     description = "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",
     responses(
         (status = 200, description = "PublicKeyCredentialCreationOptions (WebAuthn JSON)"),
+        (status = 409, description = "別の登録が進行中（`passkey-registration-in-progress`）か、パスキーが上限の数に達している（`passkey-limit-exceeded`）", body = ServerError),
         SessionAuthErrors,
     )
 )]
@@ -155,6 +157,7 @@ pub async fn registration_start(
     request_body = PasskeyRegistrationFinishRequest,
     responses(
         (status = 201, description = "登録完了"),
+        (status = 409, description = "パスキーが上限の数に達している（`passkey-limit-exceeded`）", body = ServerError),
         SessionAuthErrors,
     )
 )]

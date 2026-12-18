@@ -110,6 +110,7 @@ mod tests {
 
     /// 業務の規則で 409 を返す API は、応答に 409 を宣言する。`CrudErrors` には 409 が無く、
     /// 宣言を忘れると OpenAPI と frontend の型から 409 が消える（TASK-792）。
+    /// 一覧は 409 を宣言している API の全体で、宣言の削除と追加のどちらでも落ちる。
     /// shortcut: 409 を返すかはコードから機械的に分からないので一覧で固定する。新しく 409 を返す API を足したら加える
     #[test]
     fn conflicting_operations_declare_409() {
@@ -118,46 +119,92 @@ mod tests {
             .split_for_parts();
         let doc = serde_json::to_value(&openapi).expect("serialize openapi");
 
-        let mut declares_409 = std::collections::BTreeMap::new();
+        let mut declared = std::collections::BTreeSet::new();
         for item in doc["paths"].as_object().expect("paths object").values() {
             for op in item.as_object().into_iter().flat_map(|o| o.values()) {
-                if let Some(id) = op["operationId"].as_str() {
-                    declares_409.insert(id.to_string(), op["responses"].get("409").is_some());
+                if let Some(id) = op["operationId"].as_str()
+                    && op["responses"].get("409").is_some()
+                {
+                    declared.insert(id);
                 }
             }
         }
 
-        let expected = [
-            "create_task",
-            "update_task",
+        let expected = std::collections::BTreeSet::from([
+            "accept_invitation",
+            "accept_my_invitation",
+            "acknowledge_merge_effects",
             "add_assignee",
-            "complete_assignee",
-            "reopen_assignee",
+            "add_member",
+            "add_project_member",
             "add_relation",
-            "update_sprint",
-            "delete_sprint",
-            "start_sprint",
-            "complete_sprint",
             "assign_tasks_to_sprint",
+            "attach_task_file",
+            "carry_over_review",
+            "complete_assignee",
+            "complete_sprint",
+            "connect_forgejo_repository",
+            "connect_github_repository",
+            "connect_gitlab_project",
+            "create_folder",
+            "create_invitation",
+            "create_project",
+            "create_review",
+            "create_share",
+            "create_task",
+            "create_tenant",
+            "create_user",
+            "delete_folder",
+            "delete_share",
+            "delete_sprint",
+            "delete_task_description_revision",
+            "detach_task_file",
+            "disconnect_connection",
+            "flush_collab",
+            "get_review_summary",
+            "import_forgejo_issues",
+            "import_github_issues",
+            "import_gitlab_issues",
+            "init_collab",
+            "link_task_pull_request",
+            "list_connections",
+            "list_folders",
+            "list_review_findings",
+            "list_reviews",
+            "list_shares",
+            "oauth_callback",
+            "oauth_start",
+            "password_reset",
+            "post_collab_update",
+            "registration_finish",
+            "registration_start",
+            "remove_project_member",
+            "reopen_assignee",
+            "resend_invitation",
+            "resend_verification_email",
+            "select_authorized_github_installation",
+            "set_initial_password",
+            "start_sprint",
             "start_timer",
             "stop_timer",
-            "attach_task_file",
-            "create_user",
-            "password_reset",
-            "create_project",
-            "connect_github_repository",
-            "select_authorized_github_installation",
-            "list_reviews",
-            "get_review_summary",
-            "list_review_findings",
-        ];
-        let missing: Vec<_> = expected
-            .iter()
-            .filter(|id| declares_409.get(**id) != Some(&true))
-            .collect();
+            "totp_setup",
+            "totp_verify_setup",
+            "update_folder",
+            "update_project_member",
+            "update_review_finding_content",
+            "update_review_finding_state",
+            "update_sprint",
+            "update_task",
+        ]);
+        let missing: Vec<_> = expected.difference(&declared).collect();
+        let unlisted: Vec<_> = declared.difference(&expected).collect();
         assert!(
             missing.is_empty(),
             "409 を返すのに応答に宣言していない（または operationId が変わった）: {missing:?}"
+        );
+        assert!(
+            unlisted.is_empty(),
+            "409 を新しく宣言した API を一覧に加えてください: {unlisted:?}"
         );
     }
 

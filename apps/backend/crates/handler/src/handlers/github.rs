@@ -947,7 +947,7 @@ pub async fn list_github_repositories(
     request_body = GithubConnectRequest,
     responses(
         (status = 204, description = "連携完了"),
-        (status = 409, description = "プロジェクトが GitHub 以外のホストとすでに連携している（`integration-already-connected`）", body = ServerError),
+        (status = 409, description = "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）", body = ServerError),
         CrudErrors,
     )
 )]

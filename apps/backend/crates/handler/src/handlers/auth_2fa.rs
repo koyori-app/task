@@ -32,6 +32,7 @@ use service::two_factor;
     summary = "TOTP 2FA セットアップ開始",
     responses(
         (status = 200, description = "QR コード用データ", body = TotpSetupResponse),
+        (status = 409, description = "2FA がすでに有効（`2fa-already-enabled`）", body = ServerError),
         SessionAuthErrors,
     )
 )]
@@ -52,6 +53,7 @@ pub async fn totp_setup(
     request_body = TotpCodeRequest,
     responses(
         (status = 200, description = "リカバリーコード（初回のみ）", body = VerifySetupResponse),
+        (status = 409, description = "2FA がすでに有効（`2fa-already-enabled`）", body = ServerError),
         SessionAuthErrors,
     )
 )]
