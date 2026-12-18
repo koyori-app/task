@@ -84,6 +84,26 @@ pub async fn enqueue_push_best_effort(
     }
 }
 
+/// [`enqueue_push_best_effort`] の複数件版。1 回の INSERT（apalis の UNNEST）でまとめて積むので、
+/// 件数が多くても DB の往復は 1 回で済む。
+pub async fn enqueue_pushes_best_effort(
+    storage: &GithubIssueSyncStorage,
+    settings: &Settings,
+    task_ids: Vec<Uuid>,
+) {
+    if task_ids.is_empty() || !settings.any_forge_issue_sync_enabled() {
+        return;
+    }
+    let count = task_ids.len();
+    let tasks = task_ids
+        .into_iter()
+        .map(|task_id| crate::new_task(GithubIssueSyncJob::Push { task_id }));
+    let mut storage = storage.clone();
+    if let Err(e) = storage.push_all(futures::stream::iter(tasks)).await {
+        tracing::warn!(error = %e, count, "enqueue github issue pushes failed; sweep will retry");
+    }
+}
+
 /// 取り込みはプロジェクトの今の連携先のホストへ振り分ける。設定の無いホストは読み飛ばす
 async fn import_project(state: &JobState, project_id: Uuid) -> Result<usize, anyhow::Error> {
     let current = integration::find_for_project(&state.db, project_id).await?;
