@@ -266,6 +266,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     // タスク更新後のジョブ登録が失敗しても、要求は DB に残っているのでここで回収する。
     let sweep_db = state.db.clone();
     let sweep_storage = state.github_issue_sync_storage.clone();
+    let sweep_settings = state.settings.clone();
     let mut sweep_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(
@@ -275,7 +276,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    match github_issue_sync::sweep_pending(&sweep_db, &sweep_storage).await {
+                    match github_issue_sync::sweep_pending(&sweep_db, &sweep_storage, &sweep_settings).await {
                         Ok(0) => {}
                         Ok(n) => info!(count = n, "github issue push sweep re-enqueued"),
                         Err(e) => warn!(error = %e, "github issue push sweep failed"),
