@@ -527,6 +527,11 @@ pub async fn push_task(
         .one(&txn)
         .await?
     else {
+        // 削除したタスクは戻らない。要求を残すと、スイープが 5 分ごとに積み直し続ける
+        if link.pending_push {
+            clear_pending_push(&txn, &link).await?;
+            txn.commit().await?;
+        }
         return Ok(());
     };
 
@@ -539,6 +544,11 @@ pub async fn push_task(
         .await?
         .filter(|row| row.id() == link.integration_id)
     else {
+        // リンクの連携とプロジェクトの連携が違う。どちらの列も後から変わらないので解けない
+        if link.pending_push {
+            clear_pending_push(&txn, &link).await?;
+            txn.commit().await?;
+        }
         return Ok(());
     };
 
