@@ -1,6 +1,8 @@
 use crate::common::{TestApp, TestUser, insert_tenant};
 use axum::http::StatusCode;
 use entity::scopes::Scope;
+use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseTransaction, Statement, TransactionTrait};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// create_project が既定ステータスを seed することの回帰テスト（#368）。
@@ -802,6 +804,244 @@ async fn hidden_project_does_not_leak_its_repository_into_the_list() {
     );
 
     for u in [&owner, &alice, &bob] {
+        app.cleanup_user(u.id).await;
+    }
+}
+
+// プロジェクトとテナントの削除は、使用中の行を待ち続けず、譲ってやり直す（TASK-784）。
+// 譲る前は、削除がプロジェクト行を持ったままタスク行を待ち、タスクを保存する側はタスク行を持ったまま
+// 外部キーの検査でプロジェクト行を待って、デッドロックしていた。
+
+/// 削除の応答を待つ上限
+const DELETE_RESPONSE_LIMIT: Duration = Duration::from_secs(10);
+
+async fn backend_pid(txn: &DatabaseTransaction) -> i32 {
+    txn.query_one_raw(Statement::from_string(
+        DatabaseBackend::Postgres,
+        "SELECT pg_backend_pid() AS pid",
+    ))
+    .await
+    .expect("query pid")
+    .expect("pid row")
+    .try_get("", "pid")
+    .expect("pid")
+}
+
+/// タスク行を `FOR NO KEY UPDATE` で持つ（タスクの保存と同じ強さ）トランザクションを開く
+async fn hold_task(app: &TestApp, task_id: Uuid) -> (DatabaseTransaction, i32) {
+    let txn = app.state.db.begin().await.expect("begin");
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE",
+        [task_id.into()],
+    ))
+    .await
+    .expect("lock task");
+    let pid = backend_pid(&txn).await;
+    (txn, pid)
+}
+
+fn spawn_delete(
+    app: &TestApp,
+    path: &str,
+) -> tokio::task::JoinHandle<reqwest::Result<reqwest::Response>> {
+    let client = app.session_client();
+    let url = format!("{}{path}", app.base_url());
+    tokio::spawn(async move { client.delete(url).send().await })
+}
+
+async fn delete_response(
+    delete: tokio::task::JoinHandle<reqwest::Result<reqwest::Response>>,
+) -> StatusCode {
+    tokio::time::timeout(DELETE_RESPONSE_LIMIT, delete)
+        .await
+        .expect("削除の応答は上限の時間のうちに返る")
+        .expect("join")
+        .expect("send")
+        .status()
+}
+
+/// 試験のトランザクションがタスク行を持つ間に `delete_path` を消させ、削除がタスク行を待ったのを
+/// 確かめてから、同じトランザクションで通知を INSERT する（プロジェクト行の外部キーの検査で、削除が
+/// 持つプロジェクト行を待つ）。削除が譲るので INSERT は成功し、確定の後で削除も 204 になる。
+/// 譲らない削除とはデッドロックになり、どちらかが失敗する。
+pub(crate) async fn delete_while_a_task_is_saved(
+    app: &TestApp,
+    delete_path: &str,
+    project_id: Uuid,
+    task_id: Uuid,
+    user_id: Uuid,
+) {
+    let (txn, pid) = hold_task(app, task_id).await;
+    let delete = spawn_delete(app, delete_path);
+    crate::task_update_concurrency_integration::wait_blocked(app, pid, 1).await;
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO notifications (id, user_id, task_id, project_id, notification_type, payload) \
+         VALUES ($1, $2, $3, $4, 'assigned', '{}'::jsonb)",
+        [
+            Uuid::new_v4().into(),
+            user_id.into(),
+            task_id.into(),
+            project_id.into(),
+        ],
+    ))
+    .await
+    .expect("削除と重なった保存も、削除が確定する前なら成功する");
+    txn.commit().await.expect("commit");
+    assert_eq!(delete_response(delete).await, StatusCode::NO_CONTENT);
+}
+
+/// プロジェクトに付いた行の数（タスク・マイルストーン・スプリント・コメント）
+async fn project_rows(app: &TestApp, project_id: Uuid, task_id: Uuid) -> [i64; 4] {
+    let row = app
+        .state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT (SELECT count(*) FROM tasks WHERE project_id = $1) AS tasks, \
+                    (SELECT count(*) FROM milestones WHERE project_id = $1) AS milestones, \
+                    (SELECT count(*) FROM sprints WHERE project_id = $1) AS sprints, \
+                    (SELECT count(*) FROM task_comments WHERE task_id = $2) AS comments",
+            [project_id.into(), task_id.into()],
+        ))
+        .await
+        .expect("count rows")
+        .expect("row");
+    ["tasks", "milestones", "sprints", "comments"]
+        .map(|column| row.try_get::<i64>("", column).expect(column))
+}
+
+/// タスク・マイルストーン・スプリント・コメントを 1 つずつ作り、タスクの ID を返す
+async fn seed_project(app: &TestApp, tenant_id: Uuid, project_id: Uuid, user_id: Uuid) -> Uuid {
+    let task_id =
+        crate::admin_tenants_integration::insert_task(app, project_id, user_id, "残らない").await;
+    let base = format!("/v1/tenants/{tenant_id}/projects/{project_id}");
+    for (path, body) in [
+        (
+            format!("{base}/milestones"),
+            serde_json::json!({"name": "m", "due_date": "2026-12-31"}),
+        ),
+        (
+            format!("{base}/sprints"),
+            serde_json::json!({"name": "s", "goal": "g", "start_date": "2026-12-01", "end_date": "2026-12-14"}),
+        ),
+        (
+            format!("{base}/tasks/{task_id}/comments"),
+            serde_json::json!({"body": "c"}),
+        ),
+    ] {
+        let res = app.post_json_with_session(&path, body).await;
+        assert_eq!(res.status(), StatusCode::CREATED, "{path}");
+    }
+    assert_eq!(project_rows(app, project_id, task_id).await, [1, 1, 1, 1]);
+    task_id
+}
+
+#[tokio::test]
+async fn deleting_a_project_yields_to_a_task_being_saved() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    login(&mut app, &owner).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let task_id =
+        crate::admin_tenants_integration::insert_task(&app, tp.project_id, owner.id, "保存中")
+            .await;
+
+    delete_while_a_task_is_saved(
+        &app,
+        &format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id),
+        tp.project_id,
+        task_id,
+        owner.id,
+    )
+    .await;
+    assert_eq!(project_rows(&app, tp.project_id, task_id).await[0], 0);
+    app.cleanup_user(owner.id).await;
+}
+
+/// やり直しの回数を使い切るまでタスク行を持ち続けても、最後の 1 回が待つので、放せば削除は 204 になる
+#[tokio::test]
+async fn deleting_a_project_waits_on_the_last_attempt() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    login(&mut app, &owner).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let task_id =
+        crate::admin_tenants_integration::insert_task(&app, tp.project_id, owner.id, "長い保存")
+            .await;
+
+    let (txn, pid) = hold_task(&app, task_id).await;
+    let delete = spawn_delete(
+        &app,
+        &format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id),
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!delete.is_finished(), "持っている間は返らない");
+    crate::task_update_concurrency_integration::wait_blocked(&app, pid, 1).await;
+    txn.commit().await.expect("commit");
+    assert_eq!(delete_response(delete).await, StatusCode::NO_CONTENT);
+    assert_eq!(project_rows(&app, tp.project_id, task_id).await[0], 0);
+    app.cleanup_user(owner.id).await;
+}
+
+/// 重ならない削除は 204 で、付いていた行は残らず、別のプロジェクトの行は変わらない
+#[tokio::test]
+async fn deleting_a_project_removes_only_its_rows() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    login(&mut app, &owner).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let other = crate::common::insert_extra_project(&app, tp.tenant_id).await;
+    let task_id = seed_project(&app, tp.tenant_id, tp.project_id, owner.id).await;
+    let other_task_id = seed_project(&app, tp.tenant_id, other, owner.id).await;
+
+    let res = app
+        .delete_with_session(&format!(
+            "/v1/tenants/{}/projects/{}",
+            tp.tenant_id, tp.project_id
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(project_rows(&app, tp.project_id, task_id).await, [0; 4]);
+    assert_eq!(project_rows(&app, other, other_task_id).await, [1, 1, 1, 1]);
+    app.cleanup_user(owner.id).await;
+}
+
+/// 管理できない人は 403、無いプロジェクトは 404 で、行は残る
+#[tokio::test]
+async fn deleting_a_project_is_refused_and_keeps_rows() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    let member = app.insert_user_default().await;
+    login(&mut app, &owner).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let task_id = seed_project(&app, tp.tenant_id, tp.project_id, owner.id).await;
+    add_tenant_member(&mut app, tp.tenant_id, &owner, &member, "Member").await;
+
+    login(&mut app, &member).await;
+    let res = app
+        .delete_with_session(&format!(
+            "/v1/tenants/{}/projects/{}",
+            tp.tenant_id, tp.project_id
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    login(&mut app, &owner).await;
+    let res = app
+        .delete_with_session(&format!(
+            "/v1/tenants/{}/projects/{}",
+            tp.tenant_id,
+            Uuid::new_v4()
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        project_rows(&app, tp.project_id, task_id).await,
+        [1, 1, 1, 1]
+    );
+    for u in [&owner, &member] {
         app.cleanup_user(u.id).await;
     }
 }

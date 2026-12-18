@@ -505,3 +505,58 @@ async fn tenant_without_icon_has_null_icon_url() {
 
     app.cleanup_user(owner.id).await;
 }
+
+/// テナントが消え、監査ログ `tenant.delete` は 1 行だけで、そのテナントだけに結び付いた PAT は
+/// 取り消されている（やり直しても二重にならない）
+pub(crate) async fn assert_tenant_deleted_once(app: &TestApp, tenant_id: Uuid, token_owner: Uuid) {
+    use entity::{audit_logs, personal_tokens};
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+    assert!(
+        tenants::Entity::find_by_id(tenant_id)
+            .one(&app.state.db)
+            .await
+            .expect("find tenant")
+            .is_none()
+    );
+    let logs = audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("tenant.delete"))
+        .filter(audit_logs::Column::ResourceId.eq(tenant_id.to_string()))
+        .all(&app.state.db)
+        .await
+        .expect("find audit logs");
+    assert_eq!(logs.len(), 1, "監査ログは 1 行だけ");
+    let tokens = personal_tokens::Entity::find()
+        .filter(personal_tokens::Column::UserId.eq(token_owner))
+        .all(&app.state.db)
+        .await
+        .expect("find tokens");
+    assert_eq!(tokens.len(), 1);
+    assert!(tokens[0].revoked, "束縛が尽きた PAT は取り消す");
+}
+
+/// オーナーによるテナントの削除も、タスクを保存中の相手に譲り、相手の保存を失敗させない（TASK-784）
+#[tokio::test]
+async fn deleting_a_tenant_yields_to_a_task_being_saved() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    app.insert_pat(owner.id, tp.tenant_id, vec![Scope::Api], None)
+        .await;
+    let task_id =
+        crate::admin_tenants_integration::insert_task(&app, tp.project_id, owner.id, "保存中")
+            .await;
+
+    crate::projects_integration::delete_while_a_task_is_saved(
+        &app,
+        &format!("/v1/tenants/{}", tp.tenant_id),
+        tp.project_id,
+        task_id,
+        owner.id,
+    )
+    .await;
+    assert_tenant_deleted_once(&app, tp.tenant_id, owner.id).await;
+    app.cleanup_user(owner.id).await;
+}
