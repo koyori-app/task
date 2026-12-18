@@ -22,6 +22,36 @@ pub mod tenants;
 pub mod users;
 pub mod webhooks;
 
+/// `RequestBodyLimitLayer` を掛け、そのルートの全操作に 413 を宣言する。このレイヤーは本文を読まない
+/// 操作（GET など）でも、Content-Length が上限を超えればハンドラーの前に 413 を返す。本文の形
+/// （ServerError）は `openapi::register_schemas` が足す（TASK-805）
+pub(crate) fn limit_body(
+    mut router: OpenApiRouter<AppState>,
+    limit: usize,
+) -> OpenApiRouter<AppState> {
+    for item in router.get_openapi_mut().paths.paths.values_mut() {
+        let ops = [
+            &mut item.get,
+            &mut item.put,
+            &mut item.post,
+            &mut item.delete,
+            &mut item.patch,
+        ];
+        for op in ops.into_iter().flatten() {
+            op.responses
+                .responses
+                .entry("413".to_string())
+                .or_insert_with(|| {
+                    utoipa::openapi::ResponseBuilder::new()
+                        .description("本文が上限を超えています")
+                        .build()
+                        .into()
+                });
+        }
+    }
+    router.layer(tower_http::limit::RequestBodyLimitLayer::new(limit))
+}
+
 pub fn create_routes() -> OpenApiRouter<AppState> {
     // ドライブはユーザーがアップロードしたファイルをそのまま配信するため、
     // ブラウザの MIME スニッフィング（application/octet-stream を HTML と解釈する等）を全経路で止める。
@@ -283,9 +313,10 @@ mod tests {
     }
 
     /// 400 の JSON の schema が ServerError を受けるか。`#[to_schema]` の宣言は中身を展開するので、
-    /// `$ref` のほか `message` だけを持つ object も ServerError とみなす。oneOf はどれかが受ければよい
+    /// `$ref` のほか `message` だけを持つ object も ServerError とみなす。anyOf はどれかが受ければよい。
+    /// oneOf は受けない（ServerError に重なる型と並べると、両方に合う本文が仕様違反になる）
     fn accepts_server_error(schema: &serde_json::Value) -> bool {
-        if let Some(items) = schema["oneOf"].as_array() {
+        if let Some(items) = schema["anyOf"].as_array() {
             return items.iter().any(accepts_server_error);
         }
         schema["$ref"] == "#/components/schemas/ServerError"
@@ -326,6 +357,7 @@ mod tests {
                 );
                 let reads_input = path.contains('{')
                     || !op["requestBody"].is_null()
+                    || !op["responses"]["413"].is_null()
                     || op["parameters"].as_array().is_some_and(|p| !p.is_empty());
                 if reads_input && !accepts_server_error(&bad_request["application/json"]["schema"])
                 {
@@ -348,6 +380,81 @@ mod tests {
         assert!(
             missing.is_empty(),
             "入力を読むのに ServerError の 400（本文なら 413 も）を宣言していない: {missing:?}"
+        );
+
+        // タスク一覧の 400 は、条件式の誤り（`TaskQueryErrorResponse`）と抽出器の拒否（ServerError）の
+        // どちらの本文も受ける
+        let list_tasks = &ops["list_tasks"]["responses"]["400"]["content"]["application/json"];
+        for body in [
+            serde_json::json!({"message": "invalid-task-query", "errors": []}),
+            serde_json::json!({"message": "Failed to deserialize query string"}),
+        ] {
+            let accepted = list_tasks["schema"]["anyOf"]
+                .as_array()
+                .expect("list_tasks の 400 が anyOf でない")
+                .iter()
+                .any(|item| {
+                    let name = item["$ref"].as_str().expect("$ref").rsplit('/').next();
+                    let schema = &doc["components"]["schemas"][name.expect("name")];
+                    let object = body.as_object().expect("object");
+                    schema["required"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(|key| object.contains_key(key.as_str().expect("key")))
+                        && (schema["additionalProperties"] != false
+                            || object.keys().all(|k| !schema["properties"][k].is_null()))
+                });
+            assert!(accepted, "list_tasks の 400 が {body} を受けない");
+        }
+
+        // `RequestBodyLimitLayer` は本文を読まない操作でも Content-Length で 413 を返す。掛けるのは
+        // 全操作に 413 を宣言する `limit_body` だけにする
+        let routes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes");
+        let mut layered = 0;
+        for entry in std::fs::read_dir(&routes_dir).expect("read routes dir") {
+            let path = entry.expect("dir entry").path();
+            let src = std::fs::read_to_string(&path).expect("read");
+            let count = src
+                .matches(concat!("RequestBodyLimitLayer", "::new("))
+                .count();
+            if path.ends_with("mod.rs") {
+                layered += count;
+            } else {
+                assert_eq!(
+                    count, 0,
+                    "{path:?} が limit_body を通さずに上限を掛けている"
+                );
+            }
+        }
+        assert_eq!(
+            layered, 1,
+            "limit_body の外で RequestBodyLimitLayer を掛けている"
+        );
+        let (_, drive) = drive::tenant_drive_routes().split_for_parts();
+        let drive = serde_json::to_value(&drive).expect("serialize drive");
+        let mut limited = Vec::new();
+        for item in drive["paths"].as_object().expect("paths object").values() {
+            for op in item.as_object().into_iter().flat_map(|o| o.values()) {
+                limited.push(op["operationId"].as_str().expect("operationId"));
+            }
+        }
+        // 本文を読まない操作（GET の一覧・共同編集の状態など）を含めて拾えていること
+        assert!(
+            limited.contains(&"get_collab_state") && limited.contains(&"list_files"),
+            "{limited:?}"
+        );
+        let missing: Vec<_> = limited
+            .iter()
+            .filter(|id| {
+                !accepts_server_error(
+                    &ops[**id]["responses"]["413"]["content"]["application/json"]["schema"],
+                )
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "上限のレイヤーが効くのに ServerError の 413 を宣言していない: {missing:?}"
         );
 
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
