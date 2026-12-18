@@ -116,7 +116,7 @@ pub async fn list_invitations(
     request_body = CreateTenantInvitationRequest,
     responses(
         (status = 201, description = "発行した招待", body = TenantInvitationResponse),
-        (status = 400, description = "メールアドレスの形が正しくない（検証エラーのテキスト）、または Owner のロールを指定した（ServerError）", content((String = "text/plain"), (ServerError = "application/json"))),
+        (status = 400, description = "メールアドレスの形が正しくない、または Owner のロールを指定した", body = ServerError),
         (status = 409, description = "既にテナントのメンバー（already-member）", body = ServerError),
         (status = 429, description = "同じアドレスへ続けて送ろうとした", body = ServerError),
         CrudErrors,
