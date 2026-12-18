@@ -48,6 +48,11 @@ pub fn register_schemas(openapi: &mut OpenApi) {
 /// 操作にも同じ形で載せる（TASK-799）。個別の宣言があればその説明を残し、本文の形が無ければ
 /// ServerError を足し、別の型（タスク一覧の `TaskQueryErrorResponse` など）なら ServerError との
 /// oneOf にする。
+///
+/// 本文を読む操作（`requestBody` がある操作と、本文を `Bytes` などで読むので 413 を個別に宣言した
+/// Webhook など）は、上限を超えた本文に ServerError の 413 を返す（TASK-805）。上限は本文を
+/// 読む抽出器（`DefaultBodyLimit`。既定 2 MB）と、一部のルートの `RequestBodyLimitLayer` で効く。
+/// 本文を読まない操作には効かないので、全操作には載せない。
 fn register_input_rejection(openapi: &mut OpenApi) {
     let server_error = || Ref::from_schema_name(ServerError::name());
     for (path, item) in openapi.paths.paths.iter_mut() {
@@ -61,6 +66,24 @@ fn register_input_rejection(openapi: &mut OpenApi) {
             &mut item.patch,
         ];
         for op in ops.into_iter().flatten() {
+            if op.request_body.is_some() || op.responses.responses.contains_key("413") {
+                let too_large = op
+                    .responses
+                    .responses
+                    .entry("413".to_string())
+                    .or_insert_with(|| {
+                        ResponseBuilder::new()
+                            .description("本文が上限を超えています")
+                            .build()
+                            .into()
+                    });
+                if let RefOr::T(too_large) = too_large {
+                    too_large
+                        .content
+                        .entry("application/json".to_string())
+                        .or_insert_with(|| RefOr::T(Content::new(Some(server_error()))));
+                }
+            }
             let reads_input = has_path_vars
                 || op.request_body.is_some()
                 || op.parameters.as_ref().is_some_and(|p| !p.is_empty());

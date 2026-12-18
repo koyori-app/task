@@ -334,6 +334,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -1099,6 +1109,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -1322,6 +1342,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -1811,6 +1841,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -2018,6 +2058,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -2108,6 +2158,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -2306,6 +2366,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -2396,6 +2466,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -2500,6 +2580,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -2739,6 +2829,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -3609,6 +3709,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -3699,6 +3809,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -3799,6 +3919,16 @@
           },
           "409": {
             "description": "パスキーが上限の数に達している（`passkey-limit-exceeded`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -4053,6 +4183,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -4186,6 +4326,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -4234,6 +4384,16 @@
           },
           "400": {
             "description": "トークンが無効か期限切れ、または入力が検証の規則を満たしていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -4302,6 +4462,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4399,6 +4569,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました",
             "content": {
@@ -4469,6 +4649,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4652,6 +4842,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -4814,6 +5014,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "429": {
             "description": "試行が多すぎます。時間をおいて再度お試しください",
             "content": {
@@ -4885,6 +5095,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -5026,6 +5246,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "429": {
             "description": "しばらくしてから再度お試しください",
             "content": {
@@ -5111,6 +5341,16 @@
           },
           "400": {
             "description": "認証用リンクが無効か、または有効期限切れです（token が空のときも）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -5270,6 +5510,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -5350,6 +5600,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -6119,6 +6379,16 @@
           },
           "403": {
             "description": "署名不一致・該当する連携なし"
+          },
+          "413": {
+            "description": "本文が大きすぎる",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           }
         }
       }
@@ -6405,6 +6675,16 @@
           },
           "403": {
             "description": "署名不一致"
+          },
+          "413": {
+            "description": "本文が大きすぎる",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           }
         }
       }
@@ -6682,7 +6962,14 @@
             "description": "連携が無い、または GitLab の連携でない"
           },
           "413": {
-            "description": "本文が大きすぎる"
+            "description": "本文が大きすぎる",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           }
         }
       }
@@ -6862,6 +7149,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました",
             "content": {
@@ -6932,6 +7229,16 @@
           },
           "410": {
             "description": "招待の期限が切れている",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -7296,6 +7603,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -7390,6 +7707,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -7480,6 +7807,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -7766,6 +8103,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -7945,6 +8292,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -8463,6 +8820,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -8824,6 +9191,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9462,6 +9839,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -9563,6 +9950,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9786,6 +10183,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -10190,6 +10597,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -10562,6 +10979,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12283,6 +12710,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "422": {
             "description": "リクエストは受理できません（例: editor 権限は Phase 2 以降）",
             "content": {
@@ -12608,6 +13045,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12951,6 +13398,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "422": {
             "description": "リクエストは受理できません（例: editor 権限は Phase 2 以降）",
             "content": {
@@ -13260,6 +13717,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -13618,6 +14085,16 @@
           },
           "409": {
             "description": "既にテナントのメンバー（already-member）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -14144,6 +14621,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -14282,6 +14769,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -14772,6 +15269,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -15022,6 +15529,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -15709,6 +16226,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -15986,6 +16513,16 @@
           },
           "409": {
             "description": "変更後の名前のカスタムフィールドがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -16664,6 +17201,16 @@
           },
           "409": {
             "description": "別のホストと連携中（integration-already-connected）、Bot が書き込めない（forgejo-bot-access-missing）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -17564,6 +18111,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -17690,6 +18247,16 @@
           },
           "409": {
             "description": "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -18571,6 +19138,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -18829,6 +19406,16 @@
           },
           "409": {
             "description": "別のホストと連携中（integration-already-connected）、bot が足りない（gitlab-bot-access-missing）、GitLab の版が古い（gitlab-version-unsupported）、Webhook を登録できない（gitlab-webhook-rejected・gitlab-signing-token-unsupported）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -19732,6 +20319,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -20009,6 +20606,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -20162,6 +20769,16 @@
           },
           "409": {
             "description": "変更後の名前のラベルがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -20561,6 +21178,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -20706,6 +21333,16 @@
           },
           "409": {
             "description": "最後のAdminは降格できません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -21113,6 +21750,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -21391,6 +22038,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -21871,6 +22528,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -22025,6 +22692,16 @@
           },
           "409": {
             "description": "状態が open でない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -22355,6 +23032,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -22491,6 +23178,16 @@
           },
           "409": {
             "description": "元の PR にラウンドが無い、または引き継げる指摘が無い",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -23201,6 +23898,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -23493,6 +24200,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -23772,6 +24489,16 @@
           },
           "409": {
             "description": "スプリントが進行中（active）でない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -24087,6 +24814,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -24362,6 +25099,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -24494,6 +25241,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -24651,6 +25408,16 @@
           },
           "409": {
             "description": "変更後の名前のステータスがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -25069,6 +25836,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -25202,6 +25979,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -25359,6 +26146,16 @@
           },
           "409": {
             "description": "変更後の名前のタスク種別がプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -25754,6 +26551,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -26025,6 +26832,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -26494,6 +27311,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -26631,6 +27458,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -26773,6 +27610,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -27493,6 +28340,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -28192,6 +29049,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -28348,6 +29215,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -29083,6 +29960,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -29508,6 +30395,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -29664,6 +30561,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -31097,6 +32004,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -31382,6 +32299,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -32089,6 +33016,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -32507,6 +33444,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -32795,6 +33742,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -34029,6 +34986,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -34176,6 +35143,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -34710,6 +35687,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -36448,6 +37435,16 @@
           },
           "409": {
             "description": "まだ設定の無いプロジェクトへ同時に保存し、後から書いた方が一意制約に当たった",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {

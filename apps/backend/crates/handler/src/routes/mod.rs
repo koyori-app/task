@@ -301,6 +301,10 @@ mod tests {
     /// 400 を JSON で宣言し、text/plain の 400 がどこにも無いことを確かめる（TASK-799）。
     /// `Valid<…>` を使うハンドラーはソースから拾い、宣言から入力が抜けて一括の 400 を逃していないかも
     /// 見る（TASK-798）。一覧を手で保たない
+    ///
+    /// 本文を読む操作は、上限を超えた本文に ServerError の JSON の 413 を返す（TASK-805）。
+    /// `requestBody` を持つ操作と、本文を読む抽出器（`Json` / `Form` / `Multipart` / `Bytes` /
+    /// `String` / `Request`）をソースから拾った操作が、どれも 413 を JSON で宣言していることも見る
     #[test]
     fn input_reading_operations_declare_json_400() {
         let (_, mut openapi) = OpenApiRouter::<crate::AppState>::new()
@@ -328,17 +332,28 @@ mod tests {
                 {
                     missing.push(id.to_string());
                 }
+                let too_large = &op["responses"]["413"]["content"];
+                assert!(
+                    too_large["text/plain"].is_null(),
+                    "{id} が text/plain の 413 を宣言している"
+                );
+                if !op["requestBody"].is_null()
+                    && !accepts_server_error(&too_large["application/json"]["schema"])
+                {
+                    missing.push(format!("{id}（413）"));
+                }
             }
         }
         // 走査が壊れて何も見ないと、以降の検査は素通りしてしまう
         assert!(ops.len() > 200, "操作を拾えていない: {}", ops.len());
         assert!(
             missing.is_empty(),
-            "入力を読むのに ServerError の 400 を宣言していない: {missing:?}"
+            "入力を読むのに ServerError の 400（本文なら 413 も）を宣言していない: {missing:?}"
         );
 
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
         let mut found = Vec::new();
+        let mut body_readers = Vec::new();
         for entry in std::fs::read_dir(&dir).expect("read handlers dir") {
             let path = entry.expect("dir entry").path();
             if path.extension().is_none_or(|ext| ext != "rs") {
@@ -353,17 +368,51 @@ mod tests {
                 let name = &sig["pub async fn ".len()..sig.find('(').expect("fn (")];
                 // 属性の範囲は、直前の関数のものを拾わないよう前の関数の末尾以降に限る
                 let attr = attr.rfind("\n}\n").map_or(attr, |end| &attr[end..]);
+                let id = attr
+                    .split_once("operation_id = \"")
+                    .map_or(name, |(_, tail)| tail.split('"').next().expect("id"));
                 if sig.contains("Valid<") {
-                    let id = attr
-                        .split_once("operation_id = \"")
-                        .map_or(name, |(_, tail)| tail.split('"').next().expect("id"));
                     found.push(id.to_string());
+                }
+                // 戻り値の `Json<…>` を拾わないよう、引数だけを見る
+                let args = &sig[..sig.rfind(") ->").unwrap_or(sig.len())];
+                let reads_body = [
+                    "Json<",
+                    "Form<",
+                    "Multipart",
+                    ": Bytes",
+                    ": String,",
+                    ": Request,",
+                ]
+                .iter()
+                .any(|t| args.contains(t));
+                if attr.contains("#[utoipa::path(") && reads_body {
+                    body_readers.push(id.to_string());
                 }
                 rest = &rest[at + "pub async fn ".len()..];
             }
         }
         // 走査が壊れて何も拾わないと、以降の検査は素通りしてしまう
         assert!(found.len() > 50, "Valid の抽出を拾えていない: {found:?}");
+        assert!(
+            body_readers.len() > 80,
+            "本文を読む抽出を拾えていない: {body_readers:?}"
+        );
+        let missing: Vec<_> = body_readers
+            .iter()
+            .filter(|id| {
+                let op = ops
+                    .get(id.as_str())
+                    .unwrap_or_else(|| panic!("{id} が OpenAPI に無い"));
+                !accepts_server_error(
+                    &op["responses"]["413"]["content"]["application/json"]["schema"],
+                )
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "本文を読むのに ServerError の 413 を宣言していない: {missing:?}"
+        );
 
         let missing: Vec<_> = found
             .iter()
