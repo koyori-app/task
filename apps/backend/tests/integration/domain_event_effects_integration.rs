@@ -2530,3 +2530,55 @@ async fn a_parent_change_that_keeps_failing_to_serialize_is_a_conflict() {
     db.execute_unprepared(drop).await.expect("drop trigger");
     assert_eq!(fx.take().await, Effects::default());
 }
+
+/// ブロック関係の追加も、直列化の失敗が続けば 3 回で諦めて 409 を返し、何も残さない
+#[tokio::test]
+async fn a_relation_add_that_keeps_failing_to_serialize_is_a_conflict() {
+    let fx = Fx::new().await;
+    let task = fx.task(json!({})).await;
+    let other = fx.task(json!({ "title": "相手" })).await;
+
+    // 関係の行を書くたびに直列化の失敗かデッドロックを投げ、試した回数をシーケンス（巻き戻らない）で数える
+    let db = &fx.app.state.db;
+    let attempts = || async {
+        db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT last_value FROM test_relation_attempts",
+        ))
+        .await
+        .expect("read sequence")
+        .expect("row")
+        .try_get::<i64>("", "last_value")
+        .expect("last_value")
+    };
+    let drop = "DROP TRIGGER IF EXISTS test_fail_to_serialize ON task_relations; \
+                DROP FUNCTION IF EXISTS test_fail_relation(); \
+                DROP SEQUENCE IF EXISTS test_relation_attempts";
+    for code in ["40001", "40P01"] {
+        db.execute_unprepared(drop).await.expect("drop trigger");
+        for sql in [
+            "CREATE SEQUENCE test_relation_attempts".to_string(),
+            format!(
+                "CREATE FUNCTION test_fail_relation() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN PERFORM nextval('test_relation_attempts'); \
+                 RAISE EXCEPTION 'could not serialize' USING ERRCODE = '{code}'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER test_fail_to_serialize BEFORE INSERT ON task_relations FOR EACH ROW \
+                 WHEN (NEW.blocker_task_id = '{task}') EXECUTE FUNCTION test_fail_relation()"
+            ),
+        ] {
+            db.execute_unprepared(&sql).await.expect("install trigger");
+        }
+
+        fx.post(
+            &format!("/tasks/{task}/relations"),
+            json!({ "type": "blocks", "target_task_id": other }),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(attempts().await, 3, "{code}");
+    }
+    db.execute_unprepared(drop).await.expect("drop trigger");
+    assert_eq!(fx.take().await, Effects::default());
+}

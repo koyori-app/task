@@ -183,6 +183,22 @@ pub async fn add(
         _ => return Err(AppError::BadRequest),
     };
 
+    // 逆向きの追加と重なると直列化の失敗になる。やり直すと相手の関係が見え、循環の 409 になる
+    crate::projects::retry_serializable(|| {
+        add_once(db, project_id, task, actor_id, payload, blocker, blocked)
+    })
+    .await
+}
+
+async fn add_once(
+    db: &DatabaseConnection,
+    project_id: Uuid,
+    task: &tasks::Model,
+    actor_id: Uuid,
+    payload: &AddRelationRequest,
+    blocker: Uuid,
+    blocked: Uuid,
+) -> Result<task_relations::Model, AppError> {
     // SERIALIZABLE: prevent concurrent inverse relations from bypassing cycle detection
     // (READ COMMITTED allows both T1/T2 to pass would_create_cycle before either commits).
     let txn = db

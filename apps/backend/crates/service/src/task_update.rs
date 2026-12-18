@@ -166,9 +166,6 @@ async fn is_ancestor_of<C: ConnectionTrait>(
     }
 }
 
-/// 親を変える更新（SERIALIZABLE）を試す回数。使い切ったら 409
-const SERIALIZABLE_ATTEMPTS: usize = 3;
-
 /// タスクを 1 件更新する。戻り値の bool は「Issue への書き戻しの印を立てた」
 /// （呼び出し側がコミット後にジョブを積む）。
 ///
@@ -182,24 +179,11 @@ pub async fn update_task(
     actor_id: Uuid,
     payload: &UpdateTaskRequest,
 ) -> Result<(tasks::Model, bool), AppError> {
-    let parent_changes = payload.clear_parent_task_id || payload.parent_task_id.is_some();
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        match update_task_once(db, tenant_id, project_id, task_id, actor_id, payload).await {
-            Err(err)
-                if parent_changes && crate::projects::has_sql_state(&err, &["40001", "40P01"]) =>
-            {
-                if attempts == SERIALIZABLE_ATTEMPTS {
-                    // 循環の 409 と見分けられるよう、本文を分けて元のエラーをログに残す
-                    tracing::warn!(%task_id, error = %err, "parent change kept failing to serialize");
-                    return Err(AppError::ConflictDetail(
-                        "ほかの更新と重なりました。もう一度お試しください".to_string(),
-                    ));
-                }
-            }
-            result => return result,
-        }
+    let once = || update_task_once(db, tenant_id, project_id, task_id, actor_id, payload);
+    if payload.clear_parent_task_id || payload.parent_task_id.is_some() {
+        crate::projects::retry_serializable(once).await
+    } else {
+        once().await
     }
 }
 
