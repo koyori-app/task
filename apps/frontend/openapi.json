@@ -1011,6 +1011,16 @@
               }
             }
           },
+          "409": {
+            "description": "メールアドレスがすでに使われている",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -1641,6 +1651,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "同じ宛先へリセットメールを続けて送ろうとした",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -13620,6 +13640,16 @@
               }
             }
           },
+          "409": {
+            "description": "指定したキーがすでに使われている、または空いているキーを作れなかった",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -16156,6 +16186,16 @@
               }
             }
           },
+          "409": {
+            "description": "インストールにリポジトリが無い（`github-installation-no-repositories`）、または一覧を読み切れない（`github-installation-repositories-incomplete`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "410": {
             "description": "インストールが GitHub 側で削除済み",
             "content": {
@@ -16276,6 +16316,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "プロジェクトが GitHub 以外のホストとすでに連携している（`integration-already-connected`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -19942,6 +19992,16 @@
               }
             }
           },
+          "409": {
+            "description": "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -20378,6 +20438,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -20919,6 +20989,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -21545,6 +21625,16 @@
               }
             }
           },
+          "409": {
+            "description": "スプリントが planning でない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -21655,6 +21745,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "スプリントが planning でない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -21792,6 +21892,16 @@
               }
             }
           },
+          "409": {
+            "description": "スプリントが進行中（active）でない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -21911,6 +22021,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "スプリントが planning でない、または進行中のスプリントがすでにある",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -22047,6 +22167,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "スプリントが完了済み",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -24195,6 +24325,16 @@
               }
             }
           },
+          "409": {
+            "description": "完了済みのスプリントを指定した、または担当者が全員完了していないのに完了のステータスを指定した",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -25090,6 +25230,16 @@
               }
             }
           },
+          "409": {
+            "description": "完了済みのスプリントを指定した、親が自分自身か子孫になる、または担当者が全員完了していないのに完了のステータスへ移そうとした",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -25721,6 +25871,16 @@
               }
             }
           },
+          "409": {
+            "description": "すでに担当者として登録済み",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -26119,6 +26279,16 @@
               }
             }
           },
+          "409": {
+            "description": "`require_all_assignees_done` が off（`completion-not-required`）、または最後の 1 人の完了でタスクを移す既定の完了ステータスが無いか完了の区分でない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -26248,6 +26418,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`require_all_assignees_done` が off（`completion-not-required`）、またはタスクが完了済み（`task-already-done`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -26510,6 +26690,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "すでに手動で添付済み、または本文の保存と競合した",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -29276,6 +29466,16 @@
               }
             }
           },
+          "409": {
+            "description": "依存関係が循環する、またはすでに登録済み",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -30165,6 +30365,16 @@
               }
             }
           },
+          "409": {
+            "description": "このタスクで自分のタイマーがすでに動いている",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -30405,6 +30615,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "このタスクで自分のタイマーが動いていない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }

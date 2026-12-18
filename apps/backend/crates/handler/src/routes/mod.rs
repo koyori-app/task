@@ -108,6 +108,59 @@ mod tests {
         );
     }
 
+    /// 業務の規則で 409 を返す API は、応答に 409 を宣言する。`CrudErrors` には 409 が無く、
+    /// 宣言を忘れると OpenAPI と frontend の型から 409 が消える（TASK-792）。
+    /// shortcut: 409 を返すかはコードから機械的に分からないので一覧で固定する。新しく 409 を返す API を足したら加える
+    #[test]
+    fn conflicting_operations_declare_409() {
+        let (_, openapi) = OpenApiRouter::<crate::AppState>::new()
+            .merge(create_routes())
+            .split_for_parts();
+        let doc = serde_json::to_value(&openapi).expect("serialize openapi");
+
+        let mut declares_409 = std::collections::BTreeMap::new();
+        for item in doc["paths"].as_object().expect("paths object").values() {
+            for op in item.as_object().into_iter().flat_map(|o| o.values()) {
+                if let Some(id) = op["operationId"].as_str() {
+                    declares_409.insert(id.to_string(), op["responses"].get("409").is_some());
+                }
+            }
+        }
+
+        let expected = [
+            "create_task",
+            "update_task",
+            "add_assignee",
+            "complete_assignee",
+            "reopen_assignee",
+            "add_relation",
+            "update_sprint",
+            "delete_sprint",
+            "start_sprint",
+            "complete_sprint",
+            "assign_tasks_to_sprint",
+            "start_timer",
+            "stop_timer",
+            "attach_task_file",
+            "create_user",
+            "password_reset",
+            "create_project",
+            "connect_github_repository",
+            "select_authorized_github_installation",
+            "list_reviews",
+            "get_review_summary",
+            "list_review_findings",
+        ];
+        let missing: Vec<_> = expected
+            .iter()
+            .filter(|id| declares_409.get(**id) != Some(&true))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "409 を返すのに応答に宣言していない（または operationId が変わった）: {missing:?}"
+        );
+    }
+
     /// `#[utoipa::path]` の path は nest 位置からの**相対**パス。`routes()` 側で
     /// `.nest("/drive", ...)` しているのに `path = "/v1/drive/share/{token}"` と絶対で書くと、
     /// `/v1/drive/v1/drive/share/{token}` に登録されて 404 になる（#277 / #678 で実発生）。

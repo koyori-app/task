@@ -237,6 +237,7 @@ pub async fn carry_over_review(
     ),
     responses(
         (status = 200, description = "ラウンド一覧（新しい順）", body = [ReviewResponse]),
+        (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -279,6 +280,7 @@ pub async fn list_reviews(
     ),
     responses(
         (status = 200, description = "重大度 × 状態の件数とマージ可否", body = ReviewSummaryResponse),
+        (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -530,6 +532,7 @@ pub async fn get_review(
     ),
     responses(
         (status = 200, description = "指摘一覧（ラウンド順）", body = [FindingResponse]),
+        (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
 )]

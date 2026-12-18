@@ -2,7 +2,7 @@
 
 use crate::AppState;
 use crate::client_ip::ClientIp;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AdminUser;
 use crate::handlers::admin_audit::record_audit;
 use crate::openapi::CrudErrors;
@@ -51,6 +51,7 @@ pub async fn list_users(
     request_body = AdminCreateUserRequest,
     responses(
         (status = 201, description = "作成されたユーザー", body = UserResponse),
+        (status = 409, description = "メールアドレスがすでに使われている", body = ServerError),
         CrudErrors,
     )
 )]
@@ -253,6 +254,7 @@ pub async fn get_auth_methods(
     request_body = AdminPasswordResetRequest,
     responses(
         (status = 200, description = "リセットメール送信", body = AdminPasswordResetResponse),
+        (status = 409, description = "同じ宛先へリセットメールを続けて送ろうとした", body = ServerError),
         CrudErrors,
     )
 )]
