@@ -736,3 +736,38 @@ pub(crate) async fn change_category(
         .await
         .map(|_| ())
 }
+
+/// 既定の完了が完了でないステータスを指していても（壊れたデータ）、引き直しを繰り返さずに 409 を返す
+#[tokio::test]
+async fn completion_with_a_non_done_default_done_pointer_does_not_spin() {
+    let fx = MoveFx::new().await;
+    let task = fx
+        .task_with(json!({
+            "title": "task",
+            "status_id": fx.todo,
+            "assignees": [{"user_id": fx.user.id, "role": "assignee"}],
+            "require_all_assignees_done": true,
+        }))
+        .await;
+    fx.app
+        .state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE projects SET default_done_status_id = $1 WHERE id = $2",
+            [fx.todo_b.into(), fx.project_id.into()],
+        ))
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(
+        Duration::from_secs(10),
+        fx.app.post_json_with_session(
+            &format!("{}/tasks/{task}/assignees/{}/complete", fx.path, fx.user.id),
+            json!({}),
+        ),
+    )
+    .await
+    .expect("returns without spinning");
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(fx.state(task).await, (fx.todo, false));
+}

@@ -84,6 +84,7 @@ pub async fn lock_status<C: ConnectionTrait>(
 // ロックなしで引いた行を KEY SHARE で取り直し、条件を満たさなくなっていれば引き直す。
 // 1 文で FOR KEY SHARE を付けると、分類の変更を待った後に条件を外れた前の行が返る。
 // 引き直しは別のステータスの書き込みが確定したときだけ起きるので、回数は有限。
+// 取ったまま条件を外れている行がまた返ったら、ロック中は変わらないので無いものとして扱う。
 async fn lock_matching<C, F, Fut>(
     txn: &C,
     project_id: Uuid,
@@ -95,14 +96,18 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<Option<project_statuses::Model>, DbErr>>,
 {
+    let mut rejected = None;
     loop {
         let Some(found) = find().await? else {
             return Ok(None);
         };
-        if let Some(locked) = lock_status(txn, project_id, found.id).await?
-            && matches(&locked)
-        {
-            return Ok(Some(locked));
+        if rejected == Some(found.id) {
+            return Ok(None);
+        }
+        match lock_status(txn, project_id, found.id).await? {
+            Some(locked) if matches(&locked) => return Ok(Some(locked)),
+            Some(locked) => rejected = Some(locked.id),
+            None => {}
         }
     }
 }
