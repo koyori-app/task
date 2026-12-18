@@ -12,8 +12,7 @@ use sea_orm::{
 
 use common::error::AppError;
 use entity::{
-    labels, milestones, project_statuses, project_task_counters, sprints, task_assignees,
-    task_labels, tasks,
+    labels, milestones, project_task_counters, sprints, task_assignees, task_labels, tasks,
 };
 use payload::tasks::{BulkCreateTasksRequest, CreateTaskRequest};
 use sea_orm::{ColumnTrait, QueryFilter};
@@ -106,9 +105,8 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         return Err(AppError::BadRequest);
     }
 
-    let status = project_statuses::Entity::find_by_id(payload.status_id)
-        .filter(project_statuses::Column::ProjectId.eq(ctx.project_id))
-        .one(txn)
+    // 移す先のステータス行を採番の行より先に KEY SHARE で取る（分類の変更と同じ向き）
+    let status = crate::statuses::lock_status(txn, ctx.project_id, payload.status_id)
         .await?
         .ok_or(AppError::NotFound)?;
 
@@ -180,7 +178,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         created_by: Set(ctx.actor_id),
         created_at: Set(chrono::Utc::now().into()),
         updated_at: Set(chrono::Utc::now().into()),
-        completed_at: Set(status.is_done().then(|| chrono::Utc::now().into())),
+        completed_at: Set(crate::statuses::completed_at_in(&status, None)),
         deleted_at: Set(None),
     }
     .insert(txn)

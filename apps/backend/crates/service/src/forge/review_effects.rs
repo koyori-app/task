@@ -3,6 +3,8 @@
 
 use super::pull_requests::{PullRequestRole, pull_request_role};
 use entity::{project_statuses, tasks};
+use std::collections::{BTreeMap, BTreeSet};
+
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction,
     EntityTrait, FromQueryResult, QueryFilter, QuerySelect, Statement, prelude::Uuid,
@@ -12,6 +14,7 @@ use sea_orm::{
 #[derive(FromQueryResult)]
 struct Target {
     id: Uuid,
+    project_id: Uuid,
     key: String,
     seq_id: i32,
     sources: String,
@@ -28,7 +31,7 @@ pub async fn advance_implementation_tasks(
 ) -> Result<(), anyhow::Error> {
     let targets = Target::find_by_statement(Statement::from_sql_and_values(
         txn.get_database_backend(),
-        "SELECT t.id, p.key, t.seq_id, string_agg(l.source, ',' ORDER BY l.source) AS sources,
+        "SELECT t.id, t.project_id, p.key, t.seq_id, string_agg(l.source, ',' ORDER BY l.source) AS sources,
                 bool_or(l.closes) AS closes, r.role AS role_override
          FROM forge_pull_request_links l
          JOIN tasks t ON t.id = l.task_id
@@ -36,9 +39,10 @@ pub async fn advance_implementation_tasks(
          LEFT JOIN forge_pull_request_roles r ON r.pull_request_id = l.pull_request_id AND r.task_id = t.id
          WHERE l.pull_request_id = $1 AND p.tenant_id = $2
            AND t.deleted_at IS NULL AND t.is_archived = false
-         GROUP BY t.id, p.key, r.role ORDER BY t.id",
+         GROUP BY t.id, t.project_id, p.key, r.role ORDER BY t.id",
         [pull_request_id.into(), tenant_id.into()],
     )).all(txn).await?;
+    let mut implementations = Vec::new();
     for target in targets {
         let sources = target
             .sources
@@ -59,6 +63,21 @@ pub async fn advance_implementation_tasks(
         {
             continue;
         }
+        implementations.push(target);
+    }
+    // 移す先（プロジェクトごとの区分の先頭）を、タスク行より先に KEY SHARE で取る
+    let mut moves_to = BTreeMap::new();
+    for project_id in implementations
+        .iter()
+        .map(|t| t.project_id)
+        .collect::<BTreeSet<_>>()
+    {
+        let status =
+            crate::statuses::lock_first_in_category(txn, project_id, target_status).await?;
+        moves_to.insert(project_id, status);
+    }
+    // targets は ID 順なので、タスク行も ID 順に取る
+    for target in implementations {
         let Some(task) = tasks::Entity::find_by_id(target.id)
             .filter(tasks::Column::DeletedAt.is_null())
             .filter(tasks::Column::IsArchived.eq(false))
@@ -68,9 +87,7 @@ pub async fn advance_implementation_tasks(
         else {
             continue;
         };
-        let Some(review) =
-            crate::statuses::first_in_category(txn, task.project_id, target_status).await?
-        else {
+        let Some(review) = moves_to.get(&task.project_id).cloned().flatten() else {
             continue;
         };
         let Some(current) = project_statuses::Entity::find_by_id(task.status_id)
