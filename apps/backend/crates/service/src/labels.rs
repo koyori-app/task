@@ -5,7 +5,7 @@ use entity::labels;
 use payload::labels::{CreateLabelRequest, ImportConflict, ImportLabelRequest, UpdateLabelRequest};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, TransactionTrait, prelude::Uuid,
+    EntityTrait, QueryFilter, TransactionTrait, prelude::Uuid, sea_query::OnConflict,
 };
 use validator::Validate;
 
@@ -94,41 +94,39 @@ pub async fn import_labels(
     project_id: ProjectId,
     payload: ImportLabelRequest,
 ) -> Result<Vec<labels::Model>, AppError> {
+    use labels::Column;
+    let mut items: Vec<_> = payload.labels.iter().collect();
+    // 同時のインポートが互いの名前を逆の順に入れて待ち合わないよう、名前の順に入れる。
+    // 安定ソートなので、同じ名前の重複は送られた順のまま（上書きでは後の方が残る）
+    items.sort_by(|a, b| a.name.cmp(&b.name));
     let txn = db.begin().await?;
-    for item in &payload.labels {
+    for item in items {
         item.validate().map_err(|_| AppError::BadRequest)?;
-        let existing = labels::Entity::find()
-            .filter(labels::Column::ProjectId.eq(project_id))
-            .filter(labels::Column::Name.eq(&item.name))
-            .one(&txn)
-            .await?;
-
-        match existing {
-            Some(l) => {
-                if matches!(payload.on_conflict, ImportConflict::Overwrite) {
-                    let mut active: labels::ActiveModel = l.into();
-                    active.color = Set(item.color.clone());
-                    active.description = Set(item.description.clone());
-                    if let Some(icon_emoji) = &item.icon_emoji {
-                        active.icon_emoji = Set(icon_emoji.clone());
-                    }
-                    active.update(&txn).await?;
+        // 読んでから作ると、同時に同じ名前を作った側に負けて一意制約に当たるので、
+        // 衝突は ON CONFLICT で扱う（TASK-801）
+        let mut on_conflict = OnConflict::columns([Column::ProjectId, Column::Name]);
+        let on_conflict = match payload.on_conflict {
+            ImportConflict::Skip => on_conflict.do_nothing().to_owned(),
+            ImportConflict::Overwrite => {
+                let mut update = vec![Column::Color, Column::Description];
+                if item.icon_emoji.is_some() {
+                    update.push(Column::IconEmoji);
                 }
+                on_conflict.update_columns(update).to_owned()
             }
-            None => {
-                labels::ActiveModel {
-                    id: Set(Uuid::new_v4()),
-                    name: Set(item.name.clone()),
-                    description: Set(item.description.clone()),
-                    color: Set(item.color.clone()),
-                    icon_url: Set(None),
-                    project_id: Set(Some(project_id.into())),
-                    icon_emoji: Set(item.icon_emoji.clone().flatten()),
-                }
-                .insert(&txn)
-                .await?;
-            }
-        }
+        };
+        labels::Entity::insert(labels::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            name: Set(item.name.clone()),
+            description: Set(item.description.clone()),
+            color: Set(item.color.clone()),
+            icon_url: Set(None),
+            project_id: Set(Some(project_id.into())),
+            icon_emoji: Set(item.icon_emoji.clone().flatten()),
+        })
+        .on_conflict(on_conflict)
+        .exec_without_returning(&txn)
+        .await?;
     }
     txn.commit().await?;
 
