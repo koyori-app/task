@@ -2320,3 +2320,131 @@ async fn only_the_updated_event_requests_a_push() {
     assert!(effects.notifications.is_empty());
     assert!(effects.pending_push.is_empty());
 }
+
+/// 親の変更と一緒に種別を付ける更新（SERIALIZABLE）が、種別の改名の確定を待つと直列化の失敗（40001）になる。
+/// やり直して 200 になり、履歴・書き戻しの要求・ジョブは成功した 1 回分だけ残る（修正前は 500 で何も残らない）
+#[tokio::test]
+async fn a_parent_change_retried_after_a_task_type_rename_records_once() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let bug = project_task_types::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(fx.tp.project_id),
+        name: Set("バグ".into()),
+        color: Set("#111111".into()),
+        position: Set(100),
+        created_at: Set(Utc::now().into()),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .expect("insert task type")
+    .id;
+    let parent = fx.task(json!({ "title": "親" })).await;
+    let task = fx.task(json!({})).await;
+    fx.link_issue(task, 1).await;
+
+    // 改名は `(project_id, name)` の UNIQUE の列を変えるので、種別の行を `FOR UPDATE` の強さで持つ
+    let (holder, pid) = crate::sprints_integration::hold(
+        &fx.app,
+        "UPDATE project_task_types SET name = '不具合' WHERE id = $1",
+        bug,
+    )
+    .await;
+    let url = format!(
+        "{}{}",
+        fx.app.base_url(),
+        fx.path(&format!("/tasks/{task}"))
+    );
+    let client = fx.app.session_client();
+    let update = tokio::spawn(async move {
+        client
+            .put(url)
+            .json(&json!({ "parent_task_id": parent, "task_type_id": bug }))
+            .send()
+            .await
+            .expect("update")
+            .status()
+    });
+    crate::task_update_concurrency_integration::wait_blocked(&fx.app, pid, 1).await;
+    holder.commit().await.expect("commit rename");
+    assert_eq!(update.await.expect("join"), StatusCode::OK);
+
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                task,
+                &fx.owner,
+                "task_type_changed",
+                json!({ "from": null, "to": "不具合" }),
+            )],
+            notifications: vec![],
+            deliveries: vec![],
+            pending_push: vec![task],
+            push_jobs: vec![task],
+        }
+    );
+}
+
+/// 直列化の失敗が続けば、3 回で諦めて 409 を返し、何も残さない。やり直すのは親を変える更新だけで、
+/// ほかの更新は 1 回で返す（今と同じ 500）
+#[tokio::test]
+async fn a_parent_change_that_keeps_failing_to_serialize_is_a_conflict() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let parent = fx.task(json!({ "title": "親" })).await;
+    let task = fx.task(json!({})).await;
+    fx.link_issue(task, 1).await;
+
+    // このタスクの行を書くたびに 40001 を投げ、試した回数をシーケンス（巻き戻らない）で数える
+    let db = &fx.app.state.db;
+    for sql in [
+        "CREATE SEQUENCE test_serialize_attempts".to_string(),
+        "CREATE FUNCTION test_fail_to_serialize() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM nextval('test_serialize_attempts'); \
+         RAISE EXCEPTION 'could not serialize' USING ERRCODE = '40001'; END $$"
+            .to_string(),
+        format!(
+            "CREATE TRIGGER test_fail_to_serialize BEFORE UPDATE ON tasks FOR EACH ROW \
+             WHEN (OLD.id = '{task}') EXECUTE FUNCTION test_fail_to_serialize()"
+        ),
+    ] {
+        db.execute_unprepared(&sql).await.expect("install trigger");
+    }
+    let attempts = || async {
+        db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT last_value FROM test_serialize_attempts",
+        ))
+        .await
+        .expect("read sequence")
+        .expect("row")
+        .try_get::<i64>("", "last_value")
+        .expect("last_value")
+    };
+    let fx = &fx;
+    let put = |body: Value| async move {
+        fx.app
+            .put_json_with_session(&fx.path(&format!("/tasks/{task}")), body)
+            .await
+            .status()
+    };
+
+    assert_eq!(
+        put(json!({ "parent_task_id": parent, "priority": "High" })).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(attempts().await, 3);
+    assert_eq!(
+        put(json!({ "priority": "High" })).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(attempts().await, 4);
+    db.execute_unprepared(
+        "DROP TRIGGER test_fail_to_serialize ON tasks; \
+         DROP FUNCTION test_fail_to_serialize(); DROP SEQUENCE test_serialize_attempts",
+    )
+    .await
+    .expect("drop trigger");
+    assert_eq!(fx.take().await, Effects::default());
+}
