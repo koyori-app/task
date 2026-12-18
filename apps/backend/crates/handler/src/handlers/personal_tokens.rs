@@ -14,7 +14,7 @@ use crate::client_ip::ClientIp;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser, has_tenant_access};
 use crate::handlers::admin_audit::audit_origin;
-use crate::openapi::{CrudErrors, InvalidInputError, PersonalTokenAuthErrors, SessionAuthErrors};
+use crate::openapi::{BadInputErrors, CrudErrors, PersonalTokenAuthErrors, SessionAuthErrors};
 use entity::scopes::ScopeList;
 use payload::personal_tokens::*;
 use service::auth;
@@ -256,7 +256,8 @@ pub async fn list_personal_tokens(
             body = CreatePersonalTokenResponse
         ),
         SessionAuthErrors,
-        InvalidInputError,
+        // プロジェクトの指定（`project_ids: []` など）を service が JSON の 400 で拒む
+        BadInputErrors,
     )
 )]
 pub async fn create_personal_token(

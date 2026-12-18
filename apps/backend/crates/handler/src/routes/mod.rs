@@ -295,7 +295,8 @@ mod tests {
     /// text/plain の 400 を宣言していることを確かめる（TASK-798）。一覧を手で保たない
     #[test]
     fn valid_extractors_declare_400() {
-        // 検証の規則が 1 つも無い型（`Valid` が落ちない）の操作。text/plain の 400 を宣言しない
+        // 検証の規則が 1 つも無い型（`Valid` が落ちない）の操作。text/plain の 400 を宣言しない。
+        // 型に `#[validate]` を足したら、400 を宣言してここから外す（このテストは足し忘れを拾わない）
         let ruleless = std::collections::BTreeSet::from([
             "add_member",
             "add_project_member",
@@ -322,7 +323,11 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&dir).expect("read handlers dir") {
-            let src = std::fs::read_to_string(entry.expect("dir entry").path()).expect("read");
+            let path = entry.expect("dir entry").path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(path).expect("read");
             let mut rest = src.as_str();
             while let Some(at) = rest.find("pub async fn ") {
                 let attr = &rest[rest[..at].rfind("#[utoipa::path(").unwrap_or(at)..at];
