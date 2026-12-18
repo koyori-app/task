@@ -69,6 +69,9 @@ const CALLBACK_ERRORS: Record<string, string> = {
     'あなたの GitHub アカウントから使えるインストールがありません。「別の GitHub アカウント・組織を追加」からインストールしてください。',
   integration_already_connected:
     'このプロジェクトは別のホストと連携しています。先にその連携を解除してください。',
+  installation_missing:
+    'GitHub からインストールの情報が届きませんでした。「別の GitHub アカウント・組織を追加」から、もう一度インストールしてください。',
+  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
 };
 
 // callback が付けた値は、読んだらすぐ URL から落とす（下の clearCallbackQuery）。

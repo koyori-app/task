@@ -350,7 +350,6 @@ pub async fn github_callback(
             }
         };
 
-    let app = github_app(&state.http_client, github);
     // GitHub からの着地点なので、以降の失敗は素のエラーではなく設定画面へ理由付きで戻す。
     let redirect_to = match settings_redirect_url(
         &state.db,
@@ -373,11 +372,49 @@ pub async fn github_callback(
     // TODO(調査用ログ): 切り分けが済んだら削除する
     tracing::info!(redirect_to = %redirect_to, "github callback: redirect target resolved");
 
+    // 理由を付けていない失敗（Redis・DB の障害など）も、JSON ではなく設定画面へ戻す。
+    // 障害を隠さないよう、ここで error として残す。
+    match finish_callback(
+        &state,
+        github,
+        &auth,
+        &payload,
+        &query,
+        access,
+        &redirect_to,
+    )
+    .await
+    {
+        Ok(response) => Ok(response),
+        Err(e) => {
+            tracing::error!(
+                error = ?e,
+                tenant_id = %payload.tenant_id,
+                project_id = %payload.project_id,
+                "github callback: failed after the redirect target was resolved"
+            );
+            callback_error_redirect(&redirect_to, "internal_error")
+        }
+    }
+}
+
+/// 戻り先が決まった後の callback。`Err` は呼び出し側が `internal_error` で設定画面へ戻す。
+async fn finish_callback(
+    state: &AppState,
+    github: &GithubAppSettings,
+    auth: &AuthUser,
+    payload: &GithubOAuthStatePayload,
+    query: &GithubCallbackQuery,
+    access: IntegrationAccess,
+    redirect_to: &str,
+) -> Result<Response, AppError> {
+    let app = github_app(&state.http_client, github);
+
     // 経路はクエリの形（installation_id の有無）ではなく、state の種別で決める。
     // クエリは利用者が書き換えられるので、それで経路を選ばせない。
     let installation_id = match payload.kind {
         GithubOAuthStateKind::Authorize => {
-            return authorize_callback(&state, github, &auth, &payload, &query, &redirect_to).await;
+            return authorize_callback(state, github, auth, payload, query, redirect_to).await;
         }
         GithubOAuthStateKind::Install => {
             // プロジェクト Admin の ACE だけで通る人は、インストール画面から戻っても
@@ -390,9 +427,9 @@ pub async fn github_callback(
                     "github callback: project admin without tenant trust; redirecting to user authorization"
                 );
                 return redirect_to_github_authorize(
-                    &state,
+                    state,
                     github,
-                    &auth,
+                    auth,
                     payload.tenant_id,
                     payload.project_id,
                 )
@@ -400,7 +437,7 @@ pub async fn github_callback(
             }
             let Some(installation_id) = query.installation_id else {
                 tracing::warn!("github callback: install state without installation_id");
-                return Err(AppError::BadRequest);
+                return callback_error_redirect(redirect_to, "installation_missing");
             };
             installation_id
         }
@@ -430,7 +467,7 @@ pub async fn github_callback(
                 // 数えるのは、本人がオーナーか入れるテナント Admin であるプロジェクトのものだけ。
                 // それ以外のプロジェクトが使っているインストールは、新規と同じ確認（鮮度と code）へ回す。
                 None if installation_used_in_tenant(
-                    &state,
+                    state,
                     payload.tenant_id,
                     auth.user_id,
                     installation_id,
@@ -473,7 +510,7 @@ pub async fn github_callback(
                 installation_id,
                 "github callback: no authorization code; enable user authorization on the app"
             );
-            return callback_error_redirect(&redirect_to, "installation_authorization_required");
+            return callback_error_redirect(redirect_to, "installation_authorization_required");
         };
         match app.verify_installation_access(code, installation_id).await {
             Ok(true) => {}
@@ -482,12 +519,12 @@ pub async fn github_callback(
                     installation_id,
                     "github callback: installation does not belong to the authenticated user"
                 );
-                return callback_error_redirect(&redirect_to, "installation_forbidden");
+                return callback_error_redirect(redirect_to, "installation_forbidden");
             }
             // 拒否ではなく GitHub 側の不調。アンインストールを促さないよう理由を分ける。
             Err(e) => {
                 tracing::warn!(error = %e, "github callback: installation ownership check failed");
-                return callback_error_redirect(&redirect_to, "github_unavailable");
+                return callback_error_redirect(redirect_to, "github_unavailable");
             }
         }
     }
@@ -515,7 +552,7 @@ pub async fn github_callback(
             } else {
                 "github_unavailable"
             };
-            return callback_error_redirect(&redirect_to, reason);
+            return callback_error_redirect(redirect_to, reason);
         }
     };
 
@@ -530,7 +567,7 @@ pub async fn github_callback(
         )
         .await
         .map_err(AppError::Internal)?;
-        callback_error_redirect(&redirect_to, "github_unavailable")
+        callback_error_redirect(redirect_to, "github_unavailable")
     };
     let access = match app.installation_access_token(installation.id).await {
         Ok(access) => access,
@@ -563,7 +600,7 @@ pub async fn github_callback(
             installation_id,
             "github callback: installation has no accessible repositories"
         );
-        return callback_error_redirect(&redirect_to, "no_repositories");
+        return callback_error_redirect(redirect_to, "no_repositories");
     }
 
     // 複数見えるときは連携せず、選択トークンを発行して設定ページへ戻す。
@@ -623,12 +660,12 @@ pub async fn github_callback(
         // 設定画面へ理由付きで戻す（一時障害なら控えて、鮮度が切れても再試行できるようにする）。
         Ok(Err(e)) if is_installation_gone(&e) => {
             tracing::warn!(error = %e, "github callback: installation disappeared while connecting");
-            return callback_error_redirect(&redirect_to, "installation_gone");
+            return callback_error_redirect(redirect_to, "installation_gone");
         }
         Ok(Err(e)) => return unavailable(e).await,
         // 別のホストと連携済み、または同時の連携に負けた。JSON の 409 ではなく設定画面へ戻す
         Err(AppError::ConflictDetail(detail)) if detail == "integration-already-connected" => {
-            return callback_error_redirect(&redirect_to, "integration_already_connected");
+            return callback_error_redirect(redirect_to, "integration_already_connected");
         }
         Err(e) => {
             tracing::warn!(
@@ -656,7 +693,7 @@ pub async fn github_callback(
         tracing::warn!(error = %e, "discard pending github installation failed; TTL will expire it");
     }
 
-    Ok(Redirect::temporary(&redirect_to).into_response())
+    Ok(Redirect::temporary(redirect_to).into_response())
 }
 
 /// インストールの callback から、GitHub のユーザー認可へ回す。

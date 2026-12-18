@@ -1237,16 +1237,21 @@ async fn authorize_flow_scenarios(app: &mut TestApp, mock_server: &MockServer) {
             "失敗では認可トークンを発行しない: {location}"
         );
 
-        // インストールの経路の state は、installation_id が無ければ 400（経路は state で決まる）
+        // インストールの経路の state は、installation_id が無ければ認可の経路に入らない
+        // （経路は state で決まる）。400 の JSON ではなく理由付きで設定画面へ戻す（TASK-804）
         let install_state = get_install_state(app, &tp_b2).await;
-        assert_eq!(
-            app.get_with_session(&authorize_callback_path(
-                &install_state,
-                &owner_code(unique_installation_id())
-            ))
-            .await
-            .status(),
-            StatusCode::BAD_REQUEST
+        let location = redirect_location(
+            app,
+            &authorize_callback_path(&install_state, &owner_code(unique_installation_id())),
+        )
+        .await;
+        assert!(
+            location.contains("github_error=installation_missing"),
+            "unexpected redirect location: {location}"
+        );
+        assert!(
+            !location.contains("github_installations="),
+            "インストールの経路では認可トークンを発行しない: {location}"
         );
     }
 
