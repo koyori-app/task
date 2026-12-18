@@ -184,7 +184,7 @@ pub async fn add(
     };
 
     // 逆向きの追加と重なると直列化の失敗になる。やり直すと相手の関係が見え、循環の 409 になる
-    crate::projects::retry_serializable(|| {
+    crate::projects::retry_serializable("add task relation", task.id, || {
         add_once(db, project_id, task, actor_id, payload, blocker, blocked)
     })
     .await
