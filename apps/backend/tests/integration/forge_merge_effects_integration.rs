@@ -758,6 +758,7 @@ async fn queued_push_jobs(app: &TestApp, task_id: Uuid) -> i64 {
 /// GitHub Issue から取り込んだタスクをマージで完了にしたら、通常のタスク更新と同じく
 /// 書き戻しの印（`pending_push`）を同じトランザクションで立て、コミット後に書き戻しを積む。
 /// GitHub は `Closes KEY-N` を Issue 番号として読まないので、書き戻さないと Issue が開いたまま残る。
+/// 完了させたタスクが複数でも、書き戻しのジョブは 1 回の INSERT でまとめて積む。
 /// 対照: 参照だけで完了させないタスクには印を立てない
 #[tokio::test]
 async fn merge_completion_pushes_back_to_the_source_issue() {
@@ -769,10 +770,12 @@ async fn merge_completion_pushes_back_to_the_source_issue() {
     let (done, _) = insert_done_statuses(&app, fx.tp.project_id).await;
     let closing = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
     let mentioned = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    let also_closing = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 3).await;
     insert_issue_link(&app, fx.tp.project_id, closing, 11).await;
     insert_issue_link(&app, fx.tp.project_id, mentioned, 12).await;
+    insert_issue_link(&app, fx.tp.project_id, also_closing, 13).await;
 
-    let body = format!("Closes {key}-1\n{key}-2");
+    let body = format!("Closes {key}-1\n{key}-2\nCloses {key}-3");
     let opened = pr_payload(
         fx.installation_id,
         "opened",
@@ -793,14 +796,19 @@ async fn merge_completion_pushes_back_to_the_source_issue() {
         ),
         "2026-10-01T00:10:00Z",
     );
+    crate::common::start_push_insert_log(&app.state.db).await;
     deliver(&app, &fx, &closed).await.expect("closed merged");
+    let inserts = crate::common::take_push_insert_log(&app.state.db).await;
 
-    assert_eq!(task_row(&app, closing).await.status_id, done);
-    assert!(
-        pending_push(&app, closing).await,
-        "完了を取り込み元 Issue へ書き戻す印"
-    );
-    assert_eq!(queued_push_jobs(&app, closing).await, 1);
+    for task in [closing, also_closing] {
+        assert_eq!(task_row(&app, task).await.status_id, done);
+        assert!(
+            pending_push(&app, task).await,
+            "完了を取り込み元 Issue へ書き戻す印"
+        );
+        assert_eq!(queued_push_jobs(&app, task).await, 1);
+    }
+    assert_eq!(inserts, vec![2], "1 回の INSERT で全件を積む");
     assert_eq!(task_row(&app, mentioned).await.status_id, fx.status_id);
     assert!(!pending_push(&app, mentioned).await);
     assert_eq!(queued_push_jobs(&app, mentioned).await, 0);

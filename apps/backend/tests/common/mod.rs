@@ -2130,6 +2130,52 @@ pub fn unique_installation_id() -> i64 {
     300_000_000_000_i64 + (Uuid::new_v4().as_u128() % 900_000_000_000) as i64
 }
 
+/// 書き戻しのキュー（apalis.jobs）への INSERT を、文ごとに行数で記録し始める。
+/// 記録は [`take_push_insert_log`] で取り出して片付ける
+pub async fn start_push_insert_log(db: &DatabaseConnection) {
+    db.execute_unprepared(
+        "CREATE TABLE push_insert_log (n bigint NOT NULL);
+         CREATE FUNCTION log_push_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO push_insert_log
+                 SELECT COUNT(*) FROM new_rows WHERE job_type = TG_ARGV[0];
+             RETURN NULL;
+         END $$;",
+    )
+    .await
+    .expect("create push insert log");
+    db.execute_unprepared(&format!(
+        "CREATE TRIGGER log_push_insert AFTER INSERT ON apalis.jobs
+         REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT
+         EXECUTE FUNCTION log_push_insert('{}')",
+        backend::jobs::github_issue_sync::QUEUE_NAME
+    ))
+    .await
+    .expect("create push insert trigger");
+}
+
+/// [`start_push_insert_log`] からの書き戻しの INSERT ごとの行数（書き戻しを含まない文は除く）
+pub async fn take_push_insert_log(db: &DatabaseConnection) -> Vec<i64> {
+    let inserts = db
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT n FROM push_insert_log WHERE n > 0",
+        ))
+        .await
+        .expect("read push insert log")
+        .into_iter()
+        .map(|row| row.try_get::<i64>("", "n").expect("n"))
+        .collect();
+    db.execute_unprepared(
+        "DROP TRIGGER log_push_insert ON apalis.jobs;
+         DROP FUNCTION log_push_insert();
+         DROP TABLE push_insert_log;",
+    )
+    .await
+    .expect("drop push insert log");
+    inserts
+}
+
 /// ステータスを 1 行、API を通さずに入れる。`is_default` なら既定に向ける。完了のステータスは、
 /// `is_default_done` のときと、既定の完了がまだ無いときに、既定の完了に向ける（API の作成と同じ）。
 #[allow(clippy::too_many_arguments)]

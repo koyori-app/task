@@ -732,6 +732,83 @@ async fn a_bulk_update_records_without_notifying() {
     );
 }
 
+impl Fx {
+    /// Issue に結んだタスクを作る。番号は 1 から順に振る
+    async fn linked_tasks(&self, count: i32) -> Vec<Uuid> {
+        let mut linked = Vec::new();
+        for number in 1..=count {
+            let task = self.task(json!({})).await;
+            self.link_issue(task, number).await;
+            linked.push(task);
+        }
+        linked
+    }
+}
+
+/// リンクのあるタスクが多くても、一括更新は書き戻しのジョブを 1 回の INSERT でまとめて積む
+/// （1 件ずつだと件数ぶん DB を往復して応答が延びる）。対照: リンクの無いタスクは積まない
+#[tokio::test]
+async fn a_bulk_update_enqueues_every_push_job_in_one_insert() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    // ページサイズなどの境界（30 件）を越える件数にする
+    let linked = fx.linked_tasks(31).await;
+    let plain = fx.task(json!({})).await;
+    let mut task_ids = linked.clone();
+    task_ids.push(plain);
+
+    let db = &fx.app.state.db;
+    crate::common::start_push_insert_log(db).await;
+    let updated = fx
+        .post(
+            "/tasks/bulk",
+            json!({ "task_ids": task_ids, "update": { "status_id": fx.doing } }),
+            StatusCode::OK,
+        )
+        .await;
+    let inserts = crate::common::take_push_insert_log(db).await;
+    assert_eq!(updated["updated"], 32);
+    let effects = fx.take().await;
+    assert_eq!(effects.pending_push, linked);
+    assert_eq!(effects.push_jobs, linked);
+    assert_eq!(inserts, vec![31], "1 回の INSERT で全件を積む");
+}
+
+/// 積めずに残った書き戻しの要求を、スイープは 1 回の INSERT でまとめて積み直す
+#[tokio::test]
+async fn the_sweep_enqueues_every_pending_push_in_one_insert() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let linked = fx.linked_tasks(31).await;
+    let db = &fx.app.state.db;
+    // 要求だけが立ち、ジョブの登録に失敗した状態
+    github_issue_links::Entity::update_many()
+        .col_expr(
+            github_issue_links::Column::PendingPush,
+            sea_orm::sea_query::Expr::value(true),
+        )
+        .col_expr(
+            github_issue_links::Column::UpdatedAt,
+            sea_orm::sea_query::Expr::value(Utc::now()),
+        )
+        .filter(github_issue_links::Column::ProjectId.eq(fx.tp.project_id))
+        .exec(db)
+        .await
+        .expect("mark pending push");
+
+    crate::common::start_push_insert_log(db).await;
+    let count = job::github_issue_sync::sweep_pending(db, &fx.app.state.github_issue_sync_storage)
+        .await
+        .expect("sweep");
+    let inserts = crate::common::take_push_insert_log(db).await;
+    // スイープは全プロジェクトを見るので、DB を共有する他の試験の残りも拾いうる
+    assert!(count >= linked.len(), "{count}");
+    assert_eq!(inserts, vec![count as i64], "1 回の INSERT で全件を積む");
+    let effects = fx.take().await;
+    assert_eq!(effects.pending_push, linked);
+    assert_eq!(effects.push_jobs, linked);
+}
+
 /// 担当者の追加（他人・自分）・完了・取り消し・削除と、最後の 1 人の完了による移動
 #[tokio::test]
 async fn assignee_operations() {

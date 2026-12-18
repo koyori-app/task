@@ -91,17 +91,31 @@ pub async fn enqueue_pushes_best_effort(
     settings: &Settings,
     task_ids: Vec<Uuid>,
 ) {
-    if task_ids.is_empty() || !settings.any_forge_issue_sync_enabled() {
+    if !settings.any_forge_issue_sync_enabled() {
         return;
     }
     let count = task_ids.len();
+    if let Err(e) = enqueue_pushes(storage, task_ids).await {
+        tracing::warn!(error = %e, count, "enqueue github issue pushes failed; sweep will retry");
+    }
+}
+
+/// 書き戻しのジョブを 1 回の INSERT（apalis の UNNEST）でまとめて積む。空なら DB に触らない
+async fn enqueue_pushes(
+    storage: &GithubIssueSyncStorage,
+    task_ids: Vec<Uuid>,
+) -> Result<(), anyhow::Error> {
+    if task_ids.is_empty() {
+        return Ok(());
+    }
     let tasks = task_ids
         .into_iter()
         .map(|task_id| crate::new_task(GithubIssueSyncJob::Push { task_id }));
     let mut storage = storage.clone();
-    if let Err(e) = storage.push_all(futures::stream::iter(tasks)).await {
-        tracing::warn!(error = %e, count, "enqueue github issue pushes failed; sweep will retry");
-    }
+    storage
+        .push_all(futures::stream::iter(tasks))
+        .await
+        .map_err(|e| anyhow::anyhow!("push github issue sync jobs: {e}"))
 }
 
 /// 取り込みはプロジェクトの今の連携先のホストへ振り分ける。設定の無いホストは読み飛ばす
@@ -175,9 +189,7 @@ pub async fn sweep_pending(
 ) -> Result<usize, anyhow::Error> {
     let task_ids = service::github::sync::find_pending_push_tasks(db).await?;
     let count = task_ids.len();
-    for task_id in task_ids {
-        enqueue(storage, GithubIssueSyncJob::Push { task_id }).await?;
-    }
+    enqueue_pushes(storage, task_ids).await?;
     Ok(count)
 }
 
