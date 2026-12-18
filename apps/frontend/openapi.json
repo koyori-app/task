@@ -957,6 +957,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -1601,6 +1616,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -1808,6 +1833,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -1883,6 +1923,21 @@
         "responses": {
           "204": {
             "description": "無効化完了"
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -2050,6 +2105,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -2136,6 +2206,21 @@
           "204": {
             "description": "完全認証に昇格"
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -2221,6 +2306,16 @@
           },
           "204": {
             "description": "ログインに成功しました（本文なし）"
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "401": {
             "description": "メールアドレスまたはパスワードが正しくありません",
@@ -2444,11 +2539,11 @@
             }
           },
           "400": {
-            "description": "入力内容が制約を満たしていません",
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "string"
                 }
               }
             }
@@ -3385,6 +3480,16 @@
           "200": {
             "description": "PublicKeyCredentialRequestOptions (WebAuthn JSON) + challenge_id"
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -3460,6 +3565,21 @@
         "responses": {
           "201": {
             "description": "登録完了"
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -3689,6 +3809,16 @@
           "204": {
             "description": "更新完了"
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -3769,19 +3899,11 @@
             "description": "リダイレクト"
           },
           "400": {
-            "description": "リクエストが不正です",
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "type": "string"
                 }
               }
             }
@@ -3905,19 +4027,16 @@
             }
           },
           "400": {
-            "description": "リクエストが不正です",
+            "description": "トークンが無効か期限切れです（ServerError）。入力の検証の失敗は検証エラーのテキスト",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -3969,19 +4088,11 @@
             }
           },
           "400": {
-            "description": "リクエストが不正です",
+            "description": "メールアドレスの形が正しくありません。本文は検証エラーのテキスト",
             "content": {
-              "application/json": {
+              "text/plain": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "type": "string"
                 }
               }
             }
@@ -4042,6 +4153,16 @@
         "responses": {
           "200": {
             "description": "トークンは有効"
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
             "description": "トークンが無効または期限切れです",
@@ -4108,19 +4229,16 @@
             }
           },
           "400": {
-            "description": "リクエストが不正です",
+            "description": "現在のパスワードが違うか、パスワードが未設定です（ServerError）。入力の検証の失敗は検証エラーのテキスト",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4420,6 +4538,21 @@
           "204": {
             "description": "再認証に成功"
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -4513,6 +4646,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "429": {
             "description": "同一メールアドレスへの登録リクエストが連続しています。時間をおいて再度お試しください",
             "content": {
@@ -4588,6 +4731,16 @@
         "responses": {
           "200": {
             "description": "認証メールを送信しました",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
             "content": {
               "text/plain": {
                 "schema": {
@@ -4716,19 +4869,16 @@
             }
           },
           "400": {
-            "description": "認証用リンクが無効か、または有効期限切れです",
+            "description": "認証用リンクが無効か、または有効期限切れです（ServerError）。token が空なら検証エラーのテキスト",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4820,6 +4970,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -4900,6 +5060,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DesktopAuthTokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -6294,6 +6464,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインが必要です",
             "content": {
@@ -6380,6 +6560,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/InvitationPreviewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -6677,8 +6867,13 @@
             }
           },
           "400": {
-            "description": "認可の要求を受けられません",
+            "description": "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -6789,8 +6984,13 @@
             }
           },
           "400": {
-            "description": "認可の要求を受けられません",
+            "description": "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -6883,8 +7083,13 @@
             }
           },
           "400": {
-            "description": "認可の要求を受けられません",
+            "description": "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -7142,6 +7347,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CreatePersonalTokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -8734,6 +8949,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -9024,6 +9254,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -9258,6 +9503,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ListFilesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -9702,6 +9957,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DriveFileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -11337,6 +11602,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -12599,8 +12879,13 @@
             }
           },
           "400": {
-            "description": "メールアドレスの形が正しくない",
+            "description": "メールアドレスの形が正しくない（検証エラーのテキスト）、または Owner のロールを指定した（ServerError）",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -13086,6 +13371,16 @@
               }
             }
           },
+          "400": {
+            "description": "Bot に許されない強さのロール（`bot-role-too-strong`）か、Owner のロール（`owner-role-not-assignable`）を指定した",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -13216,6 +13511,21 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TenantMemberResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -14555,6 +14865,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -14808,6 +15133,21 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectCustomFieldResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -18282,6 +18622,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -18531,6 +18881,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -18670,6 +19035,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LabelResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -19035,6 +19410,16 @@
               }
             }
           },
+          "400": {
+            "description": "Bot に許されない強さのロールを指定した（`bot-role-too-strong`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -19174,6 +19559,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectMemberResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bot に許されない強さのロールを指定した（`bot-role-too-strong`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -19549,6 +19944,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -19799,6 +20204,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MilestoneResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -20246,6 +20661,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -20386,6 +20811,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/FindingResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -20699,6 +21134,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -20834,8 +21279,13 @@
             }
           },
           "400": {
-            "description": "引き継ぎ元と先が同じ PR、または入力の形式違い",
+            "description": "引き継ぎ元と先が同じ PR、または入力の形式違い。入力の検証の失敗はテキスト、それ以外は ServerError",
             "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -21512,6 +21962,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -21762,6 +22227,21 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SprintResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -22312,6 +22792,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -22555,6 +23045,21 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectStatusResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -22824,6 +23329,21 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectStatusResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -23200,6 +23720,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -23466,6 +24001,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskTypeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -23829,6 +24374,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -24072,6 +24627,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectTaskViewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -24506,6 +25071,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -24639,6 +25219,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -24759,6 +25354,21 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BulkCreateTasksResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -25411,6 +26021,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -26052,6 +26677,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -26200,6 +26835,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskAssigneeResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -27272,6 +27917,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -27410,6 +28070,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskCommentResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -28721,6 +29391,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskForgePullRequest"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -30037,6 +30717,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -30297,6 +30987,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TimeLogResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -31423,6 +32123,21 @@
               }
             }
           },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -31552,6 +32267,21 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WebhookResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -31803,6 +32533,16 @@
                   "items": {
                     "$ref": "#/components/schemas/WebhookDeliveryResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -33652,6 +34392,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NotificationSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }

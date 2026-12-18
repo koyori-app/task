@@ -4,7 +4,7 @@ use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -118,6 +118,7 @@ pub async fn similar_tasks(
     responses(
         (status = 200, description = "一括更新結果", body = BulkUpdateResponse),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn bulk_update_tasks(
@@ -230,6 +231,7 @@ pub async fn list_task_views(
     responses(
         (status = 201, description = "作成されたビュー", body = ProjectTaskViewResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_task_view(
@@ -262,6 +264,7 @@ pub async fn create_task_view(
     responses(
         (status = 200, description = "更新されたビュー", body = ProjectTaskViewResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_task_view(

@@ -2,7 +2,7 @@ use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, InvalidInputError};
 use axum::{
     Json,
     extract::{Path, State},
@@ -56,6 +56,7 @@ pub async fn list_time_logs(
     responses(
         (status = 201, description = "作成されたログ", body = TimeLogResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_time_log(
@@ -89,6 +90,7 @@ pub async fn create_time_log(
     responses(
         (status = 200, description = "更新後のログ", body = TimeLogResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_time_log(

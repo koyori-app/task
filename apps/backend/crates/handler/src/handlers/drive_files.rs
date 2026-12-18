@@ -25,7 +25,7 @@ use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, OptionalAuthUser};
 use crate::handlers::admin_audit::audit_origin;
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, InvalidInputError};
 use entity::{drive_files, scopes::Scope};
 use payload::drive_files::*;
 use service::drive::{
@@ -120,6 +120,7 @@ pub(crate) async fn authorize_file_write<C: ConnectionTrait>(
     responses(
         (status = 200, description = "ファイル一覧", body = ListFilesResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn list_files(
@@ -487,6 +488,7 @@ pub async fn list_file_tasks(
     responses(
         (status = 200, description = "更新されたファイル", body = DriveFileResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_file(
