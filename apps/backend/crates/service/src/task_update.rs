@@ -406,11 +406,22 @@ async fn update_task_once(
                 return Err(AppError::BadRequest);
             }
         }
-        task_labels::Entity::delete_many()
-            .filter(task_labels::Column::TaskId.eq(task_id))
-            .exec(&txn)
-            .await?;
-        for lid in unique {
+        // 残す行には触れない。全部消して入れ直すと、残すラベルの削除の連鎖削除と
+        // 入れ直しの外部キーの検査が互いを待ってデッドロックする（TASK-807）。
+        let before_ids: Vec<Uuid> = before_labels.iter().map(|(id, _)| *id).collect();
+        let removed: Vec<Uuid> = before_ids
+            .iter()
+            .filter(|id| !unique.contains(id))
+            .copied()
+            .collect();
+        if !removed.is_empty() {
+            task_labels::Entity::delete_many()
+                .filter(task_labels::Column::TaskId.eq(task_id))
+                .filter(task_labels::Column::LabelId.is_in(removed))
+                .exec(&txn)
+                .await?;
+        }
+        for lid in unique.into_iter().filter(|id| !before_ids.contains(id)) {
             task_labels::ActiveModel {
                 task_id: Set(task_id),
                 label_id: Set(lid),
