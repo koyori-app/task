@@ -42,8 +42,14 @@ export function activityText(item: ActivityItem): string {
       const owner = str(item.payload?.repo_owner);
       const repo = str(item.payload?.repo_name);
       const number = issueNumber(item.payload?.issue_number);
-      // `host` の無い履歴は GitHub（Forgejo の同期だけが `host` を積む）
-      const host = item.payload?.host === 'forgejo' ? 'Forgejo' : 'GitHub';
+      // `host` は Forgejo と GitLab の取り込み・同期が積む。無い履歴は GitHub。
+      // `lib/forge-host.ts` はこのファイルの `httpUrl` を読むので、循環を避けてここで分ける
+      const host =
+        item.payload?.host === 'forgejo'
+          ? 'Forgejo'
+          : item.payload?.host === 'gitlab'
+            ? 'GitLab'
+            : 'GitHub';
       const source =
         owner && repo && number ? `${host} Issue（${owner}/${repo}#${number}）` : `${host} Issue`;
       return item.event_type === 'github_issue_imported'
@@ -121,6 +127,8 @@ export function activityText(item: ActivityItem): string {
       return '説明の変更履歴から版を削除しました';
     case 'archived':
       return 'タスクをアーカイブしました';
+    case 'unarchived':
+      return 'タスクのアーカイブを解除しました';
     case 'forge_merge_effects_acknowledged': {
       const number = issueNumber(item.payload?.number);
       const pr = number ? `PR #${number}` : 'PR';
