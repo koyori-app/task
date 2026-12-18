@@ -2396,21 +2396,15 @@ async fn a_parent_change_that_keeps_failing_to_serialize_is_a_conflict() {
     let task = fx.task(json!({})).await;
     fx.link_issue(task, 1).await;
 
-    // このタスクの行を書くたびに 40001 を投げ、試した回数をシーケンス（巻き戻らない）で数える
+    // このタスクの行を書くたびに直列化の失敗かデッドロックを投げ、試した回数をシーケンス（巻き戻らない）で数える
     let db = &fx.app.state.db;
-    for sql in [
-        "CREATE SEQUENCE test_serialize_attempts".to_string(),
-        "CREATE FUNCTION test_fail_to_serialize() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN PERFORM nextval('test_serialize_attempts'); \
-         RAISE EXCEPTION 'could not serialize' USING ERRCODE = '40001'; END $$"
-            .to_string(),
-        format!(
-            "CREATE TRIGGER test_fail_to_serialize BEFORE UPDATE ON tasks FOR EACH ROW \
-             WHEN (OLD.id = '{task}') EXECUTE FUNCTION test_fail_to_serialize()"
-        ),
-    ] {
-        db.execute_unprepared(&sql).await.expect("install trigger");
-    }
+    let fx = &fx;
+    let put = |body: Value| async move {
+        fx.app
+            .put_json_with_session(&fx.path(&format!("/tasks/{task}")), body)
+            .await
+            .status()
+    };
     let attempts = || async {
         db.query_one_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -2422,29 +2416,40 @@ async fn a_parent_change_that_keeps_failing_to_serialize_is_a_conflict() {
         .try_get::<i64>("", "last_value")
         .expect("last_value")
     };
-    let fx = &fx;
-    let put = |body: Value| async move {
-        fx.app
-            .put_json_with_session(&fx.path(&format!("/tasks/{task}")), body)
-            .await
-            .status()
-    };
+    // 同じ DB へ繰り返し回しても前の実行の残りに当たらないよう、消してから作る
+    let drop = "DROP TRIGGER IF EXISTS test_fail_to_serialize ON tasks; \
+                DROP FUNCTION IF EXISTS test_fail_to_serialize(); \
+                DROP SEQUENCE IF EXISTS test_serialize_attempts";
+    for code in ["40001", "40P01"] {
+        db.execute_unprepared(drop).await.expect("drop trigger");
+        for sql in [
+            "CREATE SEQUENCE test_serialize_attempts".to_string(),
+            format!(
+                "CREATE FUNCTION test_fail_to_serialize() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN PERFORM nextval('test_serialize_attempts'); \
+                 RAISE EXCEPTION 'could not serialize' USING ERRCODE = '{code}'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER test_fail_to_serialize BEFORE UPDATE ON tasks FOR EACH ROW \
+                 WHEN (OLD.id = '{task}') EXECUTE FUNCTION test_fail_to_serialize()"
+            ),
+        ] {
+            db.execute_unprepared(&sql).await.expect("install trigger");
+        }
 
-    assert_eq!(
-        put(json!({ "parent_task_id": parent, "priority": "High" })).await,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(attempts().await, 3);
-    assert_eq!(
-        put(json!({ "priority": "High" })).await,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(attempts().await, 4);
-    db.execute_unprepared(
-        "DROP TRIGGER test_fail_to_serialize ON tasks; \
-         DROP FUNCTION test_fail_to_serialize(); DROP SEQUENCE test_serialize_attempts",
-    )
-    .await
-    .expect("drop trigger");
+        assert_eq!(
+            put(json!({ "parent_task_id": parent, "priority": "High" })).await,
+            StatusCode::CONFLICT,
+            "{code}"
+        );
+        assert_eq!(attempts().await, 3, "{code}");
+        assert_eq!(
+            put(json!({ "priority": "High" })).await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{code}"
+        );
+        assert_eq!(attempts().await, 4, "{code}");
+    }
+    db.execute_unprepared(drop).await.expect("drop trigger");
     assert_eq!(fx.take().await, Effects::default());
 }
