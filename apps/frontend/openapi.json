@@ -7713,7 +7713,7 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
               "application/json": {
                 "schema": {

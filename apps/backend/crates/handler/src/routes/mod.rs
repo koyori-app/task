@@ -340,7 +340,11 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&dir).expect("read handlers dir") {
-            let src = std::fs::read_to_string(entry.expect("dir entry").path()).expect("read");
+            let path = entry.expect("dir entry").path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let src = std::fs::read_to_string(path).expect("read");
             let mut rest = src.as_str();
             while let Some(at) = rest.find("pub async fn ") {
                 let attr = &rest[rest[..at].rfind("#[utoipa::path(").unwrap_or(at)..at];
