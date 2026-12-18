@@ -2133,8 +2133,12 @@ pub fn unique_installation_id() -> i64 {
 /// 書き戻しのキュー（apalis.jobs）への INSERT を、文ごとに行数で記録し始める。
 /// 記録は [`take_push_insert_log`] で取り出して片付ける
 pub async fn start_push_insert_log(db: &DatabaseConnection) {
+    // 前の試験が途中で落ちて残した分を消してから作る（DB を共有する cargo test で連鎖して落ちないように）
     db.execute_unprepared(
-        "CREATE TABLE push_insert_log (n bigint NOT NULL);
+        "DROP TRIGGER IF EXISTS log_push_insert ON apalis.jobs;
+         DROP FUNCTION IF EXISTS log_push_insert();
+         DROP TABLE IF EXISTS push_insert_log;
+         CREATE TABLE push_insert_log (n bigint NOT NULL);
          CREATE FUNCTION log_push_insert() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              INSERT INTO push_insert_log

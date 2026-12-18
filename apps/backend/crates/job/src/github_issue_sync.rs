@@ -181,8 +181,9 @@ pub const SWEEP_INTERVAL_SECS: u64 = 300;
 
 /// タスク更新時のジョブ登録に失敗した書き戻し要求（pending_push が立ったまま
 /// のリンク）を拾い直す。要求はタスク更新と同一トランザクションで永続化されて
-/// いるため、ここで再登録すれば取りこぼしがない。二重登録になっても
-/// `push_task` がハッシュ比較で no-op になるだけで害はない。
+/// いるため、ここで再登録すれば取りこぼしがない。積む側では重複を除かない
+/// （`push_all` は毎回新しい行を足す）が、二重に積まれても後のジョブは
+/// `push_task` のハッシュ比較で no-op になるだけで害はない。
 pub async fn sweep_pending(
     db: &sea_orm::DatabaseConnection,
     storage: &GithubIssueSyncStorage,
