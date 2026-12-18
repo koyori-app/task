@@ -1185,7 +1185,8 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
     let from_status_id = task.status_id;
     let completed_at = task.completed_at;
     let mut active: tasks::ActiveModel = task.into();
-    // 完了ステータスがあれば完了に、無ければソフト削除で残さない
+    // 完了ステータスがあれば完了に、無ければソフト削除で残さない。既定の完了が完了でない
+    // ステータスを指す壊れた参照（API からは作れない）でも `done` は None になり、ソフト削除になる
     let moved_to = match done {
         Some(status) => {
             active.status_id = Set(status.id);
