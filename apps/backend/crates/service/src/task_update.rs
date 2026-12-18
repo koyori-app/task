@@ -191,7 +191,11 @@ pub async fn update_task(
                 if parent_changes && crate::projects::has_sql_state(&err, &["40001", "40P01"]) =>
             {
                 if attempts == SERIALIZABLE_ATTEMPTS {
-                    return Err(AppError::Conflict);
+                    // 循環の 409 と見分けられるよう、本文を分けて元のエラーをログに残す
+                    tracing::warn!(%task_id, error = %err, "parent change kept failing to serialize");
+                    return Err(AppError::ConflictDetail(
+                        "ほかの更新と重なりました。もう一度お試しください".to_string(),
+                    ));
                 }
             }
             result => return result,
