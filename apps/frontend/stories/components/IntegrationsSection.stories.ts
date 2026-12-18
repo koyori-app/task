@@ -457,7 +457,7 @@ export const CallbackIntegrationAlreadyConnected: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.findByRole('alert')).resolves.toHaveTextContent(
-      'このプロジェクトは別のホストと連携しています。先にその連携を解除してください。',
+      'このプロジェクトはすでに連携しています。別のホストと連携している場合は、先にその連携を解除してください。',
     );
     // 読んだ理由は URL から落とす（リロードで蘇らない）
     await expect(window.location.search).not.toContain('github_error');
