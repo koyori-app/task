@@ -7,7 +7,7 @@ use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use payload::sprints::*;
@@ -120,6 +120,7 @@ pub async fn get_sprint(
     request_body = UpdateSprintRequest,
     responses(
         (status = 200, description = "更新後のスプリント", body = SprintResponse),
+        (status = 409, description = "スプリントが planning でない", body = ServerError),
         CrudErrors,
     )
 )]
@@ -149,6 +150,7 @@ pub async fn update_sprint(
     ),
     responses(
         (status = 204, description = "削除しました"),
+        (status = 409, description = "スプリントが planning でない", body = ServerError),
         CrudErrors,
     )
 )]
@@ -177,6 +179,7 @@ pub async fn delete_sprint(
     ),
     responses(
         (status = 200, description = "開始後のスプリント", body = SprintResponse),
+        (status = 409, description = "スプリントが planning でない、または進行中のスプリントがすでにある", body = ServerError),
         CrudErrors,
     )
 )]
@@ -206,6 +209,7 @@ pub async fn start_sprint(
     request_body = CompleteSprintRequest,
     responses(
         (status = 200, description = "完了後のスプリント", body = SprintResponse),
+        (status = 409, description = "スプリントが進行中（active）でない", body = ServerError),
         CrudErrors,
     )
 )]
@@ -237,6 +241,7 @@ pub async fn complete_sprint(
     request_body = AssignTasksRequest,
     responses(
         (status = 200, description = "割り当て後のタスク一覧", body = [TaskResponse]),
+        (status = 409, description = "スプリントが完了済み", body = ServerError),
         CrudErrors,
     )
 )]
