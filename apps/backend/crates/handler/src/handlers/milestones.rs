@@ -9,7 +9,7 @@ use sea_orm::prelude::Uuid;
 use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::ProjectAccess;
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, InvalidInputError};
 use payload::milestones::*;
 #[axum::debug_handler]
 #[utoipa::path(
@@ -51,6 +51,7 @@ pub async fn list_milestones(
     responses(
         (status = 201, description = "作成されたマイルストーン", body = MilestoneResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_milestone(
@@ -115,6 +116,7 @@ pub async fn get_milestone(
     responses(
         (status = 200, description = "更新後のマイルストーン", body = MilestoneResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_milestone(

@@ -5,7 +5,7 @@ use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AdminUser;
 use crate::handlers::admin_audit::record_audit;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use axum::{
     Json,
     extract::{Path, State},
@@ -53,6 +53,7 @@ pub async fn list_users(
         (status = 201, description = "作成されたユーザー", body = UserResponse),
         (status = 409, description = "メールアドレスがすでに使われている", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn create_user(
@@ -256,6 +257,7 @@ pub async fn get_auth_methods(
         (status = 200, description = "リセットメール送信", body = AdminPasswordResetResponse),
         (status = 409, description = "同じ宛先へリセットメールを続けて送ろうとした", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn password_reset(

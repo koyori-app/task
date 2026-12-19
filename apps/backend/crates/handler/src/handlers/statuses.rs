@@ -9,7 +9,7 @@ use sea_orm::prelude::Uuid;
 use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors};
 use payload::statuses::*;
 
 #[axum::debug_handler]
@@ -59,6 +59,7 @@ pub async fn list_statuses(
         (status = 201, description = "作成されたステータス", body = ProjectStatusResponse),
         (status = 409, description = "同じ名前のステータスがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn create_status(
@@ -94,6 +95,7 @@ pub async fn create_status(
         (status = 200, description = "更新後のステータス", body = ProjectStatusResponse),
         (status = 409, description = "変更後の名前のステータスがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn update_status(
