@@ -174,7 +174,6 @@ pub async fn export_labels(
     request_body = ImportLabelRequest,
     responses(
         (status = 200, description = "インポート後のラベル一覧", body = [LabelResponse]),
-        (status = 409, description = "同時のインポートや作成が同じ名前のラベルを先に作った（一意制約の違反）", body = ServerError),
         CrudErrors,
         BadInputErrors,
     )

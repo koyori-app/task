@@ -20693,16 +20693,6 @@
               }
             }
           },
-          "409": {
-            "description": "同時のインポートや作成が同じ名前のラベルを先に作った（一意制約の違反）",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ServerError"
-                }
-              }
-            }
-          },
           "413": {
             "description": "本文が上限を超えています",
             "content": {
@@ -37526,16 +37516,6 @@
                       "example": "internal-error"
                     }
                   }
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "まだ設定の無いプロジェクトへ同時に保存し、後から書いた方が一意制約に当たった",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
