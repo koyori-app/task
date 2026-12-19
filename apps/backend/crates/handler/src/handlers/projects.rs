@@ -43,6 +43,7 @@ async fn require_project_manager<C: sea_orm::ConnectionTrait>(
     request_body = CreateProjectRequest,
     responses(
         (status = 201, description = "作成されたプロジェクト", body = ProjectResponse),
+        (status = 400, description = "入力が不正です（名前が空、キーの形が違うなど）。本文の検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
         (status = 409, description = "指定したキーがすでに使われている、または空いているキーを作れなかった", body = ServerError),
         CrudErrors,
     )
@@ -129,6 +130,7 @@ pub async fn get_project(
     request_body = UpdateProjectRequest,
     responses(
         (status = 200, description = "更新後のプロジェクト", body = ProjectResponse),
+        (status = 400, description = "入力が不正です（名前が空、個人プロジェクトの継承の変更、メンバーがいないまま継承を切るなど）。本文の検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
         CrudErrors,
     )
 )]
