@@ -2,13 +2,18 @@
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
 use entity::tasks;
-use payload::task_activities::ActivityEvent;
+use payload::task_activities::{
+    ActivityEvent, CommitActivity, IssueActivity, PullRequestActivity, PullRequestRefActivity,
+};
 use payload::tasks::AssigneeInput;
 use sea_orm::{ActiveEnum, ConnectionTrait, prelude::Uuid};
 
 use crate::error::AppError;
+use crate::forge::commits::COMMIT_LINKED_EVENT;
+use crate::forge::merge_effects::{MERGE_EFFECTS_ACKNOWLEDGED_EVENT, PULL_REQUEST_MERGED_EVENT};
+use crate::forge::pull_requests::PULL_REQUEST_LINKED_EVENT;
 use crate::notifications::{notify_assigned, notify_description_mentioned, notify_status_changed};
-use crate::task_activities::record_activity;
+use crate::task_activities::{record_activity, record_activity_once};
 use crate::webhooks;
 
 /// タスクに起きた出来事。変更した側はこれを作って `dispatch` に渡すだけで、
@@ -95,6 +100,26 @@ pub enum TaskEvent<'a> {
     AssigneeReopened {
         user_id: Uuid,
     },
+    /// 連携先の Issue からのタスクの作成
+    IssueImported(IssueActivity),
+    /// 連携先の Issue の変更の反映
+    IssueSynced(IssueActivity),
+    CommitLinked {
+        commit_id: Uuid,
+        activity: CommitActivity,
+    },
+    PullRequestLinked {
+        pull_request_id: Uuid,
+        activity: PullRequestActivity,
+    },
+    PullRequestUnlinked(PullRequestRefActivity),
+    /// PR のマージによる完了。ステータスの変更は `StatusChanged` で別に渡す
+    PullRequestMerged {
+        pull_request_id: Uuid,
+        activity: PullRequestActivity,
+    },
+    /// マージ時の副作用を実行しないまま確認済みにした
+    MergeEffectsAcknowledged(PullRequestRefActivity),
 }
 
 impl TaskEvent<'_> {
@@ -151,7 +176,62 @@ impl TaskEvent<'_> {
             Self::AssigneeRemoved { user_id } => ActivityEvent::AssigneeRemoved { user_id },
             Self::AssigneeCompleted { user_id } => ActivityEvent::AssigneeCompleted { user_id },
             Self::AssigneeReopened { user_id } => ActivityEvent::AssigneeReopened { user_id },
+            Self::IssueImported(activity) => ActivityEvent::GithubIssueImported(activity),
+            Self::IssueSynced(activity) => ActivityEvent::GithubIssueSynced(activity),
+            Self::CommitLinked { activity, .. } => ActivityEvent::ForgeCommitLinked(activity),
+            Self::PullRequestLinked { activity, .. } => {
+                ActivityEvent::ForgePullRequestLinked(activity)
+            }
+            Self::PullRequestUnlinked(activity) => {
+                ActivityEvent::ForgePullRequestUnlinked(activity)
+            }
+            Self::PullRequestMerged { activity, .. } => {
+                ActivityEvent::ForgePullRequestMerged(activity)
+            }
+            Self::MergeEffectsAcknowledged(activity) => {
+                ActivityEvent::ForgeMergeEffectsAcknowledged(activity)
+            }
         })
+    }
+
+    /// 再送や再試行でも 1 回だけ記録する出来事の鍵。何度でも記録する出来事は None。
+    /// 既存の行と照合するので、綴りを変えない
+    fn dedupe_key(&self, task_id: Uuid) -> Option<String> {
+        let (event_type, source_id) = match self {
+            Self::CommitLinked { commit_id, .. } => (COMMIT_LINKED_EVENT, commit_id),
+            Self::PullRequestLinked {
+                pull_request_id, ..
+            } => (PULL_REQUEST_LINKED_EVENT, pull_request_id),
+            Self::PullRequestMerged {
+                pull_request_id, ..
+            } => (PULL_REQUEST_MERGED_EVENT, pull_request_id),
+            Self::MergeEffectsAcknowledged(activity) => {
+                (MERGE_EFFECTS_ACKNOWLEDGED_EVENT, &activity.pull_request_id)
+            }
+            Self::Created { .. }
+            | Self::DescriptionMentioned { .. }
+            | Self::RelationAdded { .. }
+            | Self::RelationRemoved { .. }
+            | Self::DescriptionRevisionDeleted { .. }
+            | Self::StatusChanged { .. }
+            | Self::CompletionRuleChanged { .. }
+            | Self::PriorityChanged { .. }
+            | Self::TaskTypeChanged { .. }
+            | Self::DeadlineChanged { .. }
+            | Self::PlannedStartChanged { .. }
+            | Self::Archived
+            | Self::Unarchived
+            | Self::LabelAdded { .. }
+            | Self::LabelRemoved { .. }
+            | Self::AssigneeAdded { .. }
+            | Self::AssigneeRemoved { .. }
+            | Self::AssigneeCompleted { .. }
+            | Self::AssigneeReopened { .. }
+            | Self::IssueImported(_)
+            | Self::IssueSynced(_)
+            | Self::PullRequestUnlinked(_) => return None,
+        };
+        Some(format!("{event_type}:{source_id}:{task_id}"))
     }
 }
 
@@ -159,7 +239,8 @@ impl TaskEvent<'_> {
 pub struct TaskEventContext {
     pub project_id: Uuid,
     pub task_id: Uuid,
-    /// 操作者。PR のマージなど操作者のいない変更は None
+    /// 操作者。PR のマージなど操作者のいない変更は None。
+    /// コミットと PR の自動のリンクでは、そのプロジェクトを見られる作者
     pub actor_id: Option<Uuid>,
     /// false なら通知を出さない（一括更新）
     pub notify: bool,
@@ -269,7 +350,14 @@ pub async fn dispatch<C: ConnectionTrait>(
         | TaskEvent::AssigneeReopened { .. }
         | TaskEvent::RelationAdded { .. }
         | TaskEvent::RelationRemoved { .. }
-        | TaskEvent::DescriptionRevisionDeleted { .. } => {}
+        | TaskEvent::DescriptionRevisionDeleted { .. }
+        | TaskEvent::IssueImported(_)
+        | TaskEvent::IssueSynced(_)
+        | TaskEvent::CommitLinked { .. }
+        | TaskEvent::PullRequestLinked { .. }
+        | TaskEvent::PullRequestUnlinked(_)
+        | TaskEvent::PullRequestMerged { .. }
+        | TaskEvent::MergeEffectsAcknowledged(_) => {}
     }
     Ok(())
 }
@@ -281,7 +369,13 @@ async fn record<C: ConnectionTrait>(
 ) -> Result<(), AppError> {
     if let Some(activity) = event.activity() {
         let (event_type, payload) = activity.into_row();
-        record_activity(txn, ctx.task_id, ctx.actor_id, &event_type, payload).await?;
+        match event.dedupe_key(ctx.task_id) {
+            Some(key) => {
+                record_activity_once(txn, ctx.task_id, ctx.actor_id, &event_type, payload, &key)
+                    .await?
+            }
+            None => record_activity(txn, ctx.task_id, ctx.actor_id, &event_type, payload).await?,
+        }
     }
     Ok(())
 }
@@ -465,9 +559,103 @@ mod tests {
                 Some((event_type.to_string(), payload.clone())),
                 "{event_type} {payload}"
             );
+            assert_eq!(
+                event.dedupe_key(id),
+                None,
+                "{event_type} は何度でも記録する"
+            );
         }
         // 説明文のメンションは記録を持たない
         let none = TaskEvent::DescriptionMentioned { mentioned: &[id] };
         assert!(none.activity().is_none());
+        assert!(none.dedupe_key(id).is_none());
+    }
+
+    // 連携の payload の形は `payload::task_activities` の試験が固定する。ここは種別と鍵の綴りを見る
+    #[test]
+    fn forge_kinds_and_dedupe_keys_are_fixed() {
+        let source: Uuid = "0197a5b0-0000-7000-8000-000000000001".parse().unwrap();
+        let task: Uuid = "0197a5b0-0000-7000-8000-000000000002".parse().unwrap();
+        let issue = IssueActivity {
+            repo_owner: "acme".into(),
+            repo_name: "backend".into(),
+            issue_number: 12,
+            host: None,
+        };
+        let commit = CommitActivity {
+            host: "github".into(),
+            sha: "60cdd77".into(),
+            message: "fix: 直す".into(),
+            author_handle: "octo".into(),
+            author_name: "Octo Cat".into(),
+            html_url: "https://example.com/commit/60cdd77".into(),
+        };
+        let pull_request = PullRequestActivity {
+            host: "github".into(),
+            number: 5,
+            title: "feat: x".into(),
+            author_handle: "octo".into(),
+            html_url: "https://example.com/pull/5".into(),
+            state: "open".into(),
+            source: None,
+        };
+        let pull_request_ref = PullRequestRefActivity {
+            host: "github".into(),
+            number: 5,
+            html_url: "https://example.com/pull/5".into(),
+            pull_request_id: source,
+        };
+        let keyed = |event_type: &str| {
+            Some(format!(
+                "{event_type}:0197a5b0-0000-7000-8000-000000000001:0197a5b0-0000-7000-8000-000000000002"
+            ))
+        };
+        let cases = [
+            (
+                TaskEvent::IssueImported(issue.clone()),
+                "github_issue_imported",
+                None,
+            ),
+            (TaskEvent::IssueSynced(issue), "github_issue_synced", None),
+            (
+                TaskEvent::CommitLinked {
+                    commit_id: source,
+                    activity: commit,
+                },
+                COMMIT_LINKED_EVENT,
+                keyed("forge_commit_linked"),
+            ),
+            (
+                TaskEvent::PullRequestLinked {
+                    pull_request_id: source,
+                    activity: pull_request.clone(),
+                },
+                PULL_REQUEST_LINKED_EVENT,
+                keyed("forge_pull_request_linked"),
+            ),
+            (
+                TaskEvent::PullRequestMerged {
+                    pull_request_id: source,
+                    activity: pull_request,
+                },
+                PULL_REQUEST_MERGED_EVENT,
+                keyed("forge_pull_request_merged"),
+            ),
+            (
+                TaskEvent::PullRequestUnlinked(pull_request_ref.clone()),
+                crate::forge::pull_requests::PULL_REQUEST_UNLINKED_EVENT,
+                None,
+            ),
+            (
+                TaskEvent::MergeEffectsAcknowledged(pull_request_ref),
+                MERGE_EFFECTS_ACKNOWLEDGED_EVENT,
+                keyed("forge_merge_effects_acknowledged"),
+            ),
+        ];
+        for (event, event_type, key) in cases {
+            let row = event.activity().map(ActivityEvent::into_row);
+            assert_eq!(row.map(|(kind, _)| kind).as_deref(), Some(event_type));
+            assert_eq!(event.dedupe_key(task), key, "{event_type}");
+        }
     }
 }

@@ -20,9 +20,11 @@ use sea_orm::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::forge::integration::{self, GITHUB_HOST, GithubIntegration, Integration};
 use common::settings::{GithubAppSettings, Settings};
 use entity::{github_issue_links, project_statuses, tasks};
+use payload::task_activities::IssueActivity;
 
 use super::client::github_app;
 use super::issues::{self, GithubIssue, PER_PAGE};
@@ -214,7 +216,7 @@ pub async fn apply_issue_in(
         .one(txn)
         .await?;
 
-    let (task_id, event_type) = if let Some(link) = link {
+    let (task_id, imported) = if let Some(link) = link {
         let watermark = link.github_updated_at.with_timezone(&chrono::Utc);
         if freshness == Freshness::Snapshot && issue.updated_at <= watermark {
             // すでに新しい内容を適用済み。遅延・再送された古いイベントは捨てる。
@@ -296,7 +298,7 @@ pub async fn apply_issue_in(
         link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
         link_active.updated_at = Set(chrono::Utc::now().into());
         link_active.update(txn).await?;
-        (task_id, "github_issue_synced")
+        (task_id, false)
     } else {
         let status = resolve_status(txn, project_id, content.closed).await?;
         let seq_id = crate::tasks::next_seq_id(txn, project_id).await?;
@@ -344,19 +346,31 @@ pub async fn apply_issue_in(
         }
         .insert(txn)
         .await?;
-        (task.id, "github_issue_imported")
+        (task.id, true)
     };
 
-    let mut payload = serde_json::json!({
-        "repo_owner": integration.repo_owner(),
-        "repo_name": integration.repo_name(),
-        "issue_number": issue.number,
-    });
-    // `host` の無い履歴は GitHub として読む（この欄を足す前の行と同じ形のまま）
-    if integration.host() != GITHUB_HOST {
-        payload["host"] = integration.host().into();
-    }
-    crate::task_activities::record_activity(txn, task_id, None, event_type, payload).await?;
+    let activity = IssueActivity {
+        repo_owner: integration.repo_owner().to_string(),
+        repo_name: integration.repo_name().to_string(),
+        issue_number: issue.number,
+        // `host` の無い履歴は GitHub として読む（この欄を足す前の行と同じ形のまま）
+        host: (integration.host() != GITHUB_HOST).then(|| integration.host().to_string()),
+    };
+    dispatch(
+        txn,
+        &TaskEventContext {
+            project_id,
+            task_id,
+            actor_id: None,
+            notify: true,
+        },
+        if imported {
+            TaskEvent::IssueImported(activity)
+        } else {
+            TaskEvent::IssueSynced(activity)
+        },
+    )
+    .await?;
 
     Ok(())
 }

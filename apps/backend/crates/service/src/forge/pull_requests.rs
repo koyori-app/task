@@ -16,12 +16,13 @@ use serde::{Deserialize, Serialize};
 use entity::forge_pull_request_links::LinkSource;
 use entity::forge_pull_requests::PullRequestState;
 use entity::{forge_pull_request_links, forge_pull_request_roles, forge_pull_requests, projects};
+use payload::task_activities::{PullRequestActivity, PullRequestRefActivity};
 use sea_orm::ActiveEnum;
 
 use super::commits::can_view_project;
 use super::events::ForgeRepo;
 use super::task_refs::{self, ResolvedTaskRef};
-use crate::task_activities::{record_activity, record_activity_once};
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 
 pub const PULL_REQUEST_LINKED_EVENT: &str = "forge_pull_request_linked";
 pub const PULL_REQUEST_UNLINKED_EVENT: &str = "forge_pull_request_unlinked";
@@ -245,15 +246,6 @@ where
     )
     .await?;
     for (target, source) in linked {
-        let payload = serde_json::json!({
-            "host": repo.host,
-            "number": number,
-            "title": snapshot.title,
-            "author_handle": snapshot.author_handle,
-            "html_url": snapshot.html_url,
-            "state": state.to_value(),
-            "source": source.to_value(),
-        });
         let user_id = match author {
             Some(user_id)
                 if can_view_project(&txn, project.tenant_id, target.project_id, user_id)
@@ -263,16 +255,26 @@ where
             }
             _ => None,
         };
-        record_activity_once(
+        dispatch(
             &txn,
-            target.task_id,
-            user_id,
-            PULL_REQUEST_LINKED_EVENT,
-            payload,
-            &format!(
-                "{PULL_REQUEST_LINKED_EVENT}:{pull_request_id}:{}",
-                target.task_id
-            ),
+            &TaskEventContext {
+                project_id: target.project_id,
+                task_id: target.task_id,
+                actor_id: user_id,
+                notify: true,
+            },
+            TaskEvent::PullRequestLinked {
+                pull_request_id,
+                activity: PullRequestActivity {
+                    host: repo.host.clone(),
+                    number,
+                    title: snapshot.title.clone(),
+                    author_handle: snapshot.author_handle.clone(),
+                    html_url: snapshot.html_url.clone(),
+                    state: state.to_value(),
+                    source: Some(source.to_value()),
+                },
+            },
         )
         .await?;
     }
@@ -404,21 +406,26 @@ pub async fn link_manually(
         [pull_request_id.into(), task_id.into(), closes.into()],
     ))
     .await?;
-    record_activity_once(
+    dispatch(
         &txn,
-        task_id,
-        Some(user_id),
-        PULL_REQUEST_LINKED_EVENT,
-        serde_json::json!({
-            "host": repo.host,
-            "number": number,
-            "title": row.try_get::<String>("", "title")?,
-            "author_handle": row.try_get::<String>("", "author_handle")?,
-            "html_url": row.try_get::<String>("", "html_url")?,
-            "state": row.try_get::<String>("", "state")?,
-            "source": LinkSource::Manual,
-        }),
-        &format!("{PULL_REQUEST_LINKED_EVENT}:{pull_request_id}:{task_id}"),
+        &TaskEventContext {
+            project_id,
+            task_id,
+            actor_id: Some(user_id),
+            notify: true,
+        },
+        TaskEvent::PullRequestLinked {
+            pull_request_id,
+            activity: PullRequestActivity {
+                host: repo.host.clone(),
+                number,
+                title: row.try_get("", "title")?,
+                author_handle: row.try_get("", "author_handle")?,
+                html_url: row.try_get("", "html_url")?,
+                state: row.try_get("", "state")?,
+                source: Some(LinkSource::Manual.to_value()),
+            },
+        },
     )
     .await?;
     txn.commit().await?;
@@ -427,8 +434,10 @@ pub async fn link_manually(
 
 /// PR ↔ タスクのリンクを参照元によらずすべて外す（§8）。PR 行は残す。
 /// 外す行が無ければ `false`。手の操作なので履歴は外すたびに 1 行積む。
+/// `project_id` はタスクのプロジェクト。
 pub async fn unlink(
     db: &DatabaseConnection,
+    project_id: Uuid,
     task_id: Uuid,
     pull_request_id: Uuid,
     user_id: Uuid,
@@ -455,16 +464,22 @@ pub async fn unlink(
         .filter(forge_pull_request_roles::Column::TaskId.eq(task_id))
         .exec(&txn)
         .await?;
-    record_activity(
+    let host = super::repository::get(&txn, pull_request.repository_id)
+        .await?
+        .host;
+    dispatch(
         &txn,
-        task_id,
-        Some(user_id),
-        PULL_REQUEST_UNLINKED_EVENT,
-        serde_json::json!({
-            "host": super::repository::get(&txn, pull_request.repository_id).await?.host,
-            "number": pull_request.number,
-            "html_url": pull_request.html_url,
-            "pull_request_id": pull_request_id,
+        &TaskEventContext {
+            project_id,
+            task_id,
+            actor_id: Some(user_id),
+            notify: true,
+        },
+        TaskEvent::PullRequestUnlinked(PullRequestRefActivity {
+            host,
+            number: pull_request.number,
+            html_url: pull_request.html_url,
+            pull_request_id,
         }),
     )
     .await?;
