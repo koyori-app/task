@@ -517,3 +517,103 @@ async fn bulk_create_response_reads_do_not_grow_with_the_task_count() {
         "作成後の詳細の読み取りが件数で増えている (1 件, 20 件): {seen:?}"
     );
 }
+
+/// 単体・一括作成の assignees で空の role を入口で 400 にし、重複はタスクごとに初出を採用する（TASK-815）。
+#[tokio::test]
+async fn create_and_bulk_create_validate_assignee_roles_and_deduplicate_per_task() {
+    let fx = setup().await;
+    let bulk_url = format!("{}/bulk-create", fx.base);
+    let before = count_tasks(&fx).await;
+
+    // 単体作成: 空の role は 400 で作成されない
+    let single_empty = fx
+        .app
+        .post_json_with_session(
+            &fx.base,
+            json!({
+                "title": "single empty role",
+                "status_id": fx.status_id,
+                "assignees": [{ "user_id": fx.owner.id, "role": "" }],
+            }),
+        )
+        .await;
+    assert_eq!(single_empty.status(), StatusCode::BAD_REQUEST);
+    let single_text = single_empty.text().await.unwrap();
+    assert!(
+        single_text.contains("assignees[0]") && single_text.contains("role"),
+        "single body: {single_text}"
+    );
+    assert_eq!(count_tasks(&fx).await, before);
+
+    // 一括作成: 先頭タスクは正常、次のタスクで同一利用者の後続重複だけ空の role → 全件 400 で作成されない
+    let bulk_empty = fx
+        .app
+        .post_json_with_session(
+            &bulk_url,
+            json!({
+                "tasks": [
+                    items(&fx.status_id, 1)[0].clone(),
+                    {
+                        "title": "second with empty duplicate role",
+                        "status_id": fx.status_id,
+                        "assignees": [
+                            { "user_id": fx.owner.id, "role": "a" },
+                            { "user_id": fx.owner.id, "role": "" },
+                        ],
+                    },
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(bulk_empty.status(), StatusCode::BAD_REQUEST);
+    let bulk_text = bulk_empty.text().await.unwrap();
+    assert!(
+        bulk_text.contains("tasks[1]")
+            && bulk_text.contains("assignees[1]")
+            && bulk_text.contains("role"),
+        "bulk body: {bulk_text}"
+    );
+    assert_eq!(count_tasks(&fx).await, before);
+
+    // 一括作成: 同じ利用者が 2 タスクに登場し、それぞれ別の先頭 role（1 文字含む）と重複を持つ → 201、各タスクで初出のみ採用
+    let ok = fx
+        .app
+        .post_json_with_session(
+            &bulk_url,
+            json!({
+                "tasks": [
+                    {
+                        "title": "first",
+                        "status_id": fx.status_id,
+                        "assignees": [
+                            { "user_id": fx.owner.id, "role": "a" },
+                            { "user_id": fx.owner.id, "role": "reviewer" },
+                        ],
+                    },
+                    {
+                        "title": "second",
+                        "status_id": fx.status_id,
+                        "assignees": [
+                            { "user_id": fx.owner.id, "role": "reviewer" },
+                            { "user_id": fx.owner.id, "role": "primary" },
+                        ],
+                    },
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(ok.status(), StatusCode::CREATED);
+    let body: Value = ok.json().await.unwrap();
+    let created = body["tasks"].as_array().unwrap();
+    assert_eq!(created.len(), 2);
+    for (i, expected_role) in [(0, "a"), (1, "reviewer")] {
+        let assignees = created[i]["assignees"].as_array().unwrap();
+        assert_eq!(assignees.len(), 1, "task {i}");
+        assert_eq!(
+            assignees[0]["user"]["id"],
+            fx.owner.id.to_string(),
+            "task {i}"
+        );
+        assert_eq!(assignees[0]["role"], expected_role, "task {i}");
+    }
+}
