@@ -975,7 +975,7 @@ dependencies = [
  "dashmap",
  "forwarded-header-value",
  "futures",
- "hmac 0.13.0",
+ "hmac",
  "http 1.5.0",
  "http-body",
  "rand 0.10.4",
@@ -1026,7 +1026,7 @@ dependencies = [
  "futures",
  "handler",
  "hex",
- "hmac 0.13.0",
+ "hmac",
  "http-body-util",
  "job",
  "libc",
@@ -1543,9 +1543,9 @@ dependencies = [
 
 [[package]]
 name = "constant_time_eq"
-version = "0.3.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c74b8349d32d297c9134b8c88677813a227df8f779daa29bfc29c183fe3dca6"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "convert_case"
@@ -2280,7 +2280,7 @@ source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966
 dependencies = [
  "chrono",
  "forge-core",
- "hmac 0.13.0",
+ "hmac",
  "reqwest",
  "serde",
  "serde_json",
@@ -2311,7 +2311,7 @@ source = "git+https://github.com/koyori-app/auth-core.git?rev=a4ee391069238ef966
 dependencies = [
  "base64 0.23.1",
  "chrono",
- "hmac 0.13.0",
+ "hmac",
  "reqwest",
  "serde",
  "serde_json",
@@ -2588,7 +2588,7 @@ dependencies = [
  "forge-gitlab",
  "futures",
  "hex",
- "hmac 0.13.0",
+ "hmac",
  "http-body-util",
  "job",
  "payload",
@@ -2694,16 +2694,7 @@ version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
 dependencies = [
- "hmac 0.13.0",
-]
-
-[[package]]
-name = "hmac"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
-dependencies = [
- "digest 0.10.7",
+ "hmac",
 ]
 
 [[package]]
@@ -5844,7 +5835,7 @@ dependencies = [
  "forge-gitlab",
  "futures",
  "hex",
- "hmac 0.13.0",
+ "hmac",
  "image",
  "lettre",
  "mime_guess",
@@ -5875,17 +5866,6 @@ dependencies = [
  "webauthn-rs",
  "workspace-hack",
  "yrs",
-]
-
-[[package]]
-name = "sha1"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3bf829a2d51ab4a5ddf1352d8470c140cadc8301b2ae1789db023f01cedd6ba"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
 ]
 
 [[package]]
@@ -6158,7 +6138,7 @@ dependencies = [
  "percent-encoding",
  "rust_decimal",
  "serde",
- "sha1 0.11.0",
+ "sha1",
  "sha2 0.11.3",
  "sqlx-core",
  "thiserror 2.0.21",
@@ -6186,7 +6166,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hkdf",
- "hmac 0.13.0",
+ "hmac",
  "itoa",
  "log",
  "md-5",
@@ -6397,7 +6377,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.2",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -6764,18 +6744,20 @@ dependencies = [
 
 [[package]]
 name = "totp-rs"
-version = "5.7.2"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50e69a15e21b2ff22c415446983978bded3244195f17d59cb113551c1e806f91"
+checksum = "49d0f9b7aa5def86d3a8d8ba926fe8c1990924dd715d2b5fc54a4aa3788c11c1"
 dependencies = [
  "base32",
  "constant_time_eq",
- "hmac 0.12.1",
- "rand 0.9.4",
- "sha1 0.10.6",
- "sha2 0.10.9",
+ "hmac",
+ "percent-encoding",
+ "rand 0.10.4",
+ "serde",
+ "sha1",
+ "sha2 0.11.3",
  "url",
- "urlencoding",
+ "zeroize",
 ]
 
 [[package]]
@@ -8043,9 +8025,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.8.2"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
  "zeroize_derive",
 ]
