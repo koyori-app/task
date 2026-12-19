@@ -456,7 +456,7 @@ async fn rejects_developer_mode_change_without_session_or_with_bad_type() {
         .await;
     assert_eq!(
         bad_type.status(),
-        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::BAD_REQUEST,
         "型違いは本文の読み取りで拒否"
     );
 

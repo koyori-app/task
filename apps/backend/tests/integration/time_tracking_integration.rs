@@ -236,10 +236,10 @@ async fn time_tracking_integration_suite() {
             }),
         )
         .await;
-    assert!(
-        bad.status() == StatusCode::UNPROCESSABLE_ENTITY || bad.status() == StatusCode::BAD_REQUEST,
-        "invalid logged_minutes should be rejected, got {}",
-        bad.status()
+    assert_eq!(
+        bad.status(),
+        StatusCode::BAD_REQUEST,
+        "invalid logged_minutes should be rejected"
     );
 
     app.cleanup_user(member.id).await;
