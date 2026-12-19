@@ -773,11 +773,10 @@ pub(crate) async fn review_discord_mentions<C: ConnectionTrait>(
 pub async fn notify_review_round_created<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
-    findings: &[review_findings::Model],
     actor_id: Uuid,
+    payload: &Json,
 ) -> Result<(), AppError> {
     let (recipients, subscribers) = review_recipients(db, review, Some(actor_id), true).await?;
-    let payload = review_round_payload(db, review, findings).await?;
     notify_users_if_enabled(
         db,
         review.project_id,
@@ -785,7 +784,7 @@ pub async fn notify_review_round_created<C: ConnectionTrait>(
         &recipients,
         &subscribers,
         TYPE_REVIEW_ROUND_CREATED,
-        &payload,
+        payload,
     )
     .await?;
     Ok(())
@@ -841,14 +840,10 @@ pub async fn notify_review_round_created_to<C: ConnectionTrait>(
 pub async fn notify_review_finding_changed<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
-    finding: &review_findings::Model,
-    from: FindingState,
-    to: FindingState,
     actor_id: Uuid,
-    note: Option<&str>,
+    payload: &Json,
 ) -> Result<(), AppError> {
     let (recipients, _) = review_recipients(db, review, Some(actor_id), false).await?;
-    let payload = review_finding_payload(db, review, finding, from, to, actor_id, note).await?;
     notify_users_if_enabled(
         db,
         review.project_id,
@@ -856,7 +851,7 @@ pub async fn notify_review_finding_changed<C: ConnectionTrait>(
         &recipients,
         &HashSet::new(),
         TYPE_REVIEW_FINDING_CHANGED,
-        &payload,
+        payload,
     )
     .await?;
     Ok(())

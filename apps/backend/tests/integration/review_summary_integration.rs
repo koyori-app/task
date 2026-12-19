@@ -634,9 +634,16 @@ async fn the_pull_request_author_is_notified_once() {
     concurrent.round = Set(round);
     concurrent.summary = Set("並行起票".into());
     let concurrent = concurrent.insert(&txn).await.unwrap();
-    service::notifications::notify_review_round_created(&txn, &concurrent, &[], reviewer.id)
-        .await
-        .unwrap();
+    service::events::pull_request::dispatch(
+        &txn,
+        service::events::pull_request::PullRequestEvent::ReviewRoundCreated {
+            review: &concurrent,
+            findings: &[],
+            actor_id: reviewer.id,
+        },
+    )
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
     processing.await.unwrap().expect("post review summary");
     let mut notified_rounds: Vec<i64> = entity::notifications::Entity::find()

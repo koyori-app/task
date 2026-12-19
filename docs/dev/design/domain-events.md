@@ -23,7 +23,7 @@ service クレートの `service::events` に置く。ハンドラー・ジョ�
 | 型 | 置き場所 | 対象 |
 |---|---|---|
 | `TaskEvent` | `events::task` | 1 つのタスクに起きた出来事。アクティビティを積める |
-| `PullRequestEvent`（未実装） | `events::pull_request` | PR に起きた出来事。レビューのラウンドと指摘、PR のマージの通知。アクティビティを持たない |
+| `PullRequestEvent` | `events::pull_request` | PR に起きた出来事。レビューのラウンドと指摘、PR のマージの通知。アクティビティを持たない |
 
 レビューと PR のマージの通知は、タスクに結ばれない宛先を含むので `TaskEvent` に入れない。マージの通知も同じ性質を持つので、型の名前は `ReviewEvent` ではなく `PullRequestEvent` にする。
 
@@ -94,10 +94,18 @@ PR のリンクの解除は手の操作なので、外すたびに 1 行記録�
 | 連携（コミットのリンク、PR のリンクと解除、マージによる完了、マージの効果の確認、Issue の取り込みと同期） | `CommitLinked`、`PullRequestLinked`、`PullRequestUnlinked`、`PullRequestMerged`、`MergeEffectsAcknowledged`、`IssueImported`、`IssueSynced` | アクティビティだけ。通知も Webhook も出さない |
 | コメント（投稿・編集・削除） | `CommentAdded`、`CommentEdited`、`CommentDeleted` | アクティビティ `comment_added`・`comment_edited`・`comment_deleted`。投稿では、名指しされた人をウォッチャーに登録して `mentioned` を通知し、残りのウォッチャー（投稿者と `mentioned` を実際に受け取った人を除く）へ `comment_added` を通知し、`comment.created` の Webhook を積む。Webhook の本文はメンションの印を今の表示名に戻したもので、呼び出し側が作って渡す。編集では新しく名指しされた人だけに `mentioned` を通知し、`comment_added` は出さない。削除はアクティビティだけ |
 
+`PullRequestEvent` は `service::events::pull_request::dispatch` に渡す。アクティビティは積まない。
+
+| 領域 | 出来事 | 副作用 |
+|---|---|---|
+| レビューのラウンドの起票と引き継ぎ | `ReviewRoundCreated` | 関係者と `review_round_any` の購読者（操作者を除く）へ `review_round_created` を通知し、`review.round_created` の Webhook を積む。payload は 1 回だけ組み、通知と Webhook で共有する |
+| レビュー指摘の状態の遷移 | `ReviewFindingChanged` | 関係者（操作者を除く）へ `review_finding_changed` を通知し、`review.finding_changed` の Webhook を積む。payload は通知と Webhook で共有する |
+| 起票の後で PR の作者が分かった（要約のジョブ） | `ReviewAuthorResolved` | 作者 1 人へ `review_round_created` を通知する。同じラウンドを通知済みなら何もしない。Webhook は出さない |
+| PR のマージ | `Merged` | `pr_merged` を 1 人 1 通で通知する。候補はリンク先の生存タスクの担当者とウォッチャーを先、レビュアーを後に並べ、可視性と通知設定を通った最初の候補のプロジェクトとタスクに結ぶ。落ちた候補は通知済みにしない |
+
 残りの領域は、次の順に移す。
 
-1. レビューと PR のマージの通知。`PullRequestEvent` を足す
-2. Issue への書き戻し。`Updated` を足し、個別の呼び出しを塞ぐ
+1. Issue への書き戻し。`Updated` を足し、個別の呼び出しを塞ぐ
 
 移す前の副作用は、統合テスト `domain_event_effects_integration` が操作ごとに固定している。移すときは、このテストの期待値を変えずに通す。
 

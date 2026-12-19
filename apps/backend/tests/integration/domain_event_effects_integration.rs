@@ -1701,6 +1701,159 @@ async fn pull_request_operations() {
     );
 }
 
+/// `pr_merged` は 1 人 1 通。リンク先のタスクの側で可視性か設定に落ちた人も、
+/// 後ろの候補（レビュアー）として通れば届く（落ちた候補を通知済みにしない）
+#[tokio::test]
+async fn a_merge_notifies_through_the_first_candidate_that_passes() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let db = &fx.app.state.db;
+    let alice = fx.member().await;
+    let repo = ForgeRepo {
+        host: "github".into(),
+        host_url: "https://github.com".into(),
+        repo_owner: REPO_OWNER.into(),
+        repo_name: REPO_NAME.into(),
+    };
+    let opened = PullRequestSnapshot {
+        title: "feat: 連携".into(),
+        body: String::new(),
+        author_handle: "octo".into(),
+        state: "open".into(),
+        draft: Some(false),
+        merged_at: None,
+        head_sha: HEAD.into(),
+        head_branch: "feat".into(),
+        head_repo: None,
+        html_url: "https://github.com/acme/backend/pull/5".into(),
+        updated_at: utc("2026-10-01T00:00:00Z"),
+    };
+    let apply = |snapshot: PullRequestSnapshot| {
+        service::forge::pull_requests::apply_pull_request(
+            db,
+            fx.tp.project_id,
+            &repo,
+            5,
+            snapshot,
+            false,
+            None,
+            || async { anyhow::bail!("取り直しは要らない") },
+        )
+    };
+    apply(opened.clone()).await.expect("opened");
+    let pull_request = entity::forge_pull_requests::Entity::find()
+        .filter(entity::forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
+        .one(db)
+        .await
+        .expect("query pull request")
+        .expect("pull request")
+        .id;
+
+    // レビュアーは持ち主と alice（alice のラウンドは持ち主のものの写し）
+    let review = fx
+        .post(
+            "/reviews",
+            json!({ "pr_number": 5, "head_sha": HEAD, "summary": "総評", "findings": [] }),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut second: entity::reviews::ActiveModel =
+        entity::reviews::Entity::find_by_id(uuid_of(&review["id"]))
+            .one(db)
+            .await
+            .expect("query review")
+            .expect("review")
+            .into();
+    second.id = Set(Uuid::new_v4());
+    second.round = Set(2);
+    second.reviewer_id = Set(alice.id);
+    second.insert(db).await.expect("insert second round");
+
+    // よそのテナントのプロジェクトのタスクが、この PR に結ばれている
+    let stranger = fx.app.insert_user_default().await;
+    let elsewhere = fx.app.insert_tenant_project(stranger.id).await;
+    let status = crate::common::insert_status(
+        db,
+        Uuid::new_v4(),
+        elsewhere.project_id,
+        "Todo",
+        "#888888",
+        0,
+        StatusCategory::Todo,
+        true,
+        false,
+    )
+    .await
+    .expect("insert status");
+    let local = fx.task(json!({})).await;
+    let mut remote: tasks::ActiveModel = tasks::Entity::find_by_id(local)
+        .one(db)
+        .await
+        .expect("query task")
+        .expect("task")
+        .into();
+    let remote_id = Uuid::new_v4();
+    remote.id = Set(remote_id);
+    remote.project_id = Set(elsewhere.project_id);
+    remote.status_id = Set(status.id);
+    remote.insert(db).await.expect("insert remote task");
+    entity::forge_pull_request_links::ActiveModel {
+        pull_request_id: Set(pull_request),
+        task_id: Set(remote_id),
+        closes: Set(false),
+        source: Set(entity::forge_pull_request_links::LinkSource::Manual),
+        created_at: Set(Utc::now().into()),
+    }
+    .insert(db)
+    .await
+    .expect("insert link");
+    // 3 人ともそのタスクのウォッチャー。持ち主はそのテナントに居ない（可視性で落ちる）。
+    // alice は居るが、そのプロジェクトでは `pr_merged` を切っている（設定で落ちる）
+    crate::common::ensure_tenant_member_for_project(db, elsewhere.project_id, alice.id).await;
+    notification_settings::ActiveModel {
+        user_id: Set(alice.id),
+        project_id: Set(elsewhere.project_id),
+        in_app_events: Set(vec!["status_changed".into()]),
+        email_events: Set(vec![]),
+        discord_mention: Set(true),
+    }
+    .insert(db)
+    .await
+    .expect("insert notification settings");
+    for user in [&fx.owner, &alice, &stranger] {
+        fx.watch(remote_id, user).await;
+    }
+    fx.take().await;
+
+    let merged_at = utc("2026-10-02T00:00:00Z");
+    apply(PullRequestSnapshot {
+        state: "closed".into(),
+        merged_at: Some(merged_at),
+        updated_at: merged_at,
+        ..opened
+    })
+    .await
+    .expect("merged");
+
+    let mut sent: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = notifications::Entity::find()
+        .filter(notifications::Column::NotificationType.eq("pr_merged"))
+        .filter(notifications::Column::UserId.is_in([fx.owner.id, alice.id, stranger.id]))
+        .all(db)
+        .await
+        .expect("query notifications")
+        .into_iter()
+        .map(|row| (row.user_id, row.project_id, row.task_id))
+        .collect();
+    sent.sort();
+    let mut expected = vec![
+        (fx.owner.id, Some(fx.tp.project_id), None),
+        (alice.id, Some(fx.tp.project_id), None),
+        (stranger.id, Some(elsewhere.project_id), Some(remote_id)),
+    ];
+    expected.sort();
+    assert_eq!(sent, expected);
+}
+
 /// コミットのリンクと、マージの効果の確認は、履歴だけを 1 回残す。
 /// 通知・Webhook・書き戻しの要求は出さず、ステータスも動かさない
 #[tokio::test]

@@ -281,7 +281,11 @@ where
 
     // 宛先にリンク先タスクの担当者が入るので、リンクを揃えてから送る
     if became_merged {
-        crate::notifications::notify_pull_request_merged(&txn, pull_request_id).await?;
+        crate::events::pull_request::dispatch(
+            &txn,
+            crate::events::pull_request::PullRequestEvent::Merged { pull_request_id },
+        )
+        .await?;
     }
 
     // PR の世代判定・リンク更新・レビュー遷移をまとめて確定する。

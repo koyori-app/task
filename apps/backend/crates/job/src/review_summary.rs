@@ -1864,8 +1864,15 @@ async fn notify_pr_author<C: ConnectionTrait>(
             continue;
         }
         let findings = service::reviews::round_findings(db, round.id).await?;
-        service::notifications::notify_review_round_created_to(db, &round, &findings, author_id)
-            .await?;
+        service::events::pull_request::dispatch(
+            db,
+            service::events::pull_request::PullRequestEvent::ReviewAuthorResolved {
+                review: &round,
+                findings: &findings,
+                author_id,
+            },
+        )
+        .await?;
     }
     Ok(())
 }
