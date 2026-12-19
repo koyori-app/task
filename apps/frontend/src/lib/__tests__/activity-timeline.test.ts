@@ -12,7 +12,13 @@ const NOW = new Date(2026, 10, 4, 15, 0);
 const yupix = { id: 'user-1', name: 'yupix' };
 const tanaka = { id: 'user-2', name: '田中' };
 
-function activity(id: string, created_at: string, overrides: Partial<ActivityItem> = {}) {
+// 欄の欠けた行と未知の種別も作るので、種別と payload は型で縛らない
+type ActivityOverrides = Partial<Omit<ActivityItem, 'event_type' | 'payload'>> & {
+  event_type?: string;
+  payload?: unknown;
+};
+
+function activity(id: string, created_at: string, overrides: ActivityOverrides = {}) {
   return {
     id,
     created_at,

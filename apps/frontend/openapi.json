@@ -33725,33 +33725,575 @@
         "description": "アカウントの種類",
         "enum": ["human", "bot"]
       },
-      "ActivityItem": {
-        "type": "object",
-        "required": ["id", "event_type", "payload", "created_at"],
-        "properties": {
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "event_type": {
-            "type": "string"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "payload": {},
-          "user": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/ActivityUser"
+      "ActivityEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["task_created"]
               },
-              {
-                "type": "null"
+              "payload": {
+                "type": "object"
               }
-            ]
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["archived"]
+              },
+              "payload": {
+                "type": "object"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["unarchived"]
+              },
+              "payload": {
+                "type": "object"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["status_changed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["priority_changed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["task_type_changed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                  "from": {
+                    "type": ["string", "null"]
+                  },
+                  "to": {
+                    "type": ["string", "null"]
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["completion_rule_changed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["require_all_assignees_done"],
+                "properties": {
+                  "require_all_assignees_done": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["deadline_changed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["field", "from", "to"],
+                "properties": {
+                  "field": {
+                    "type": "string",
+                    "description": "`soft_deadline` か `hard_deadline`"
+                  },
+                  "from": {
+                    "type": ["string", "null"],
+                    "format": "date-time"
+                  },
+                  "to": {
+                    "type": ["string", "null"],
+                    "format": "date-time"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["planned_start_changed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["from", "to"],
+                "properties": {
+                  "from": {
+                    "type": ["string", "null"],
+                    "format": "date"
+                  },
+                  "to": {
+                    "type": ["string", "null"],
+                    "format": "date"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["assignee_added"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["user_id"],
+                "properties": {
+                  "role": {
+                    "type": ["string", "null"],
+                    "description": "一括更新では付かない"
+                  },
+                  "user_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["assignee_removed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["user_id"],
+                "properties": {
+                  "user_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["assignee_completed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["user_id"],
+                "properties": {
+                  "user_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["assignee_reopened"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["user_id"],
+                "properties": {
+                  "user_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["label_added"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["label_id", "name"],
+                "properties": {
+                  "label_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["label_removed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["label_id", "name"],
+                "properties": {
+                  "label_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "name": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["comment_added"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["comment_id"],
+                "properties": {
+                  "comment_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["comment_edited"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["comment_id"],
+                "properties": {
+                  "comment_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["comment_deleted"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["comment_id"],
+                "properties": {
+                  "comment_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["relation_added"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["type", "target_seq_id"],
+                "properties": {
+                  "target_seq_id": {
+                    "type": "integer",
+                    "format": "int32"
+                  },
+                  "type": {
+                    "type": "string",
+                    "description": "`blocked_by` で追加しても `blocks`"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["relation_removed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["type", "target_seq_id"],
+                "properties": {
+                  "target_seq_id": {
+                    "type": "integer",
+                    "format": "int32"
+                  },
+                  "type": {
+                    "type": "string",
+                    "description": "解除した向きの `blocks` か `blocked_by`"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["description_revision_deleted"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["revision_id", "revision_created_at", "revision_editor_id"],
+                "properties": {
+                  "revision_created_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "revision_editor_id": {
+                    "type": ["string", "null"],
+                    "format": "uuid"
+                  },
+                  "revision_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["github_issue_imported"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/IssueActivity"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["github_issue_synced"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/IssueActivity"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["forge_commit_linked"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/CommitActivity"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["forge_pull_request_linked"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/PullRequestActivity"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["forge_pull_request_merged"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/PullRequestActivity"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["forge_pull_request_unlinked"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/PullRequestRefActivity"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "event_type"],
+            "properties": {
+              "event_type": {
+                "type": "string",
+                "enum": ["forge_merge_effects_acknowledged"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/PullRequestRefActivity"
+              }
+            }
           }
-        }
+        ],
+        "description": "履歴の種別と、種別ごとの `payload`。\n\n`oneOf` は今書いている種別の形を表す。古い行は欄が欠けることや余分な欄を持つことがあり、\n一覧に無い種別も保存されたまま返る。"
+      },
+      "ActivityItem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ActivityEvent",
+            "description": "保存された `event_type` と `payload`。型はスキーマにだけ付け、値は読み直さずに返す"
+          },
+          {
+            "type": "object",
+            "required": ["id", "created_at"],
+            "properties": {
+              "created_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "user": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ActivityUser"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        ]
       },
       "ActivityListResponse": {
         "type": "object",
@@ -34780,6 +35322,32 @@
             "format": "uuid"
           },
           "name": {
+            "type": "string"
+          }
+        }
+      },
+      "CommitActivity": {
+        "type": "object",
+        "description": "コミットのリンク",
+        "required": ["host", "sha", "message", "author_handle", "author_name", "html_url"],
+        "properties": {
+          "author_handle": {
+            "type": "string"
+          },
+          "author_name": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "html_url": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string",
+            "description": "メッセージの先頭行"
+          },
+          "sha": {
             "type": "string"
           }
         }
@@ -36698,6 +37266,27 @@
           }
         }
       },
+      "IssueActivity": {
+        "type": "object",
+        "description": "Issue の取り込みと同期",
+        "required": ["repo_owner", "repo_name", "issue_number"],
+        "properties": {
+          "host": {
+            "type": ["string", "null"],
+            "description": "GitHub では付かない"
+          },
+          "issue_number": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "repo_name": {
+            "type": "string"
+          },
+          "repo_owner": {
+            "type": "string"
+          }
+        }
+      },
       "IssueState": {
         "type": "string",
         "description": "ホストの Issue の状態",
@@ -37931,6 +38520,57 @@
           },
           "name": {
             "type": "string"
+          }
+        }
+      },
+      "PullRequestActivity": {
+        "type": "object",
+        "description": "PR のリンクと、マージによるタスクの完了",
+        "required": ["host", "number", "title", "author_handle", "html_url", "state"],
+        "properties": {
+          "author_handle": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "html_url": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "source": {
+            "type": ["string", "null"],
+            "description": "初回のリンクの参照元。マージでは付かない"
+          },
+          "state": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "PullRequestRefActivity": {
+        "type": "object",
+        "description": "PR のリンクの解除と、マージの効果の確認",
+        "required": ["host", "number", "html_url", "pull_request_id"],
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "html_url": {
+            "type": "string"
+          },
+          "number": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "pull_request_id": {
+            "type": "string",
+            "format": "uuid"
           }
         }
       },

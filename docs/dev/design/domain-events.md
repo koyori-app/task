@@ -81,4 +81,4 @@ service クレートの `service::events` に置く。ハンドラー・ジョ�
 
 移す前の副作用は、統合テスト `domain_event_effects_integration` が操作ごとに固定している。移すときは、このテストの期待値を変えずに通す。
 
-`task_activities.event_type` は文字列の列のままにし、既存の行は書き換えない。
+`task_activities.event_type` は文字列の列のままにし、既存の行は書き換えない。書く側は `payload::task_activities::ActivityEvent` で種別と `payload` を組む。読む側は型へ読み直さず、保存された値をそのまま返す。

@@ -351,3 +351,89 @@ async fn activities_paging_is_not_shifted_by_rows_added_while_reading() {
         "読み始めた時点の履歴を取りこぼしている"
     );
 }
+
+/// 型（`payload::task_activities::ActivityEvent`）に合わない行も、保存されたまま返る。
+///
+/// 古い版が積んだ行は欄が欠けていたり余分だったりし、新しい版の種別も知らない。
+/// 1 行でも読み直しに失敗して 500 になると、そのタスクの履歴が丸ごと見えなくなる。
+#[tokio::test]
+async fn rows_outside_the_typed_shape_are_returned_as_stored() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let tasks_path = format!(
+        "/v1/tenants/{}/projects/{}/tasks",
+        tp.tenant_id, tp.project_id
+    );
+
+    app.reset_session_client();
+    app.login_session(&owner.email, &owner.password).await;
+
+    let status_id = create_default_status(&app, tp.tenant_id, tp.project_id).await;
+    let created = app
+        .post_json_with_session(
+            &tasks_path,
+            serde_json::json!({ "title": "型に合わない履歴", "status_id": status_id }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let task_id = json_body(created).await["id"]
+        .as_str()
+        .expect("task id")
+        .to_string();
+    let task_uuid = Uuid::parse_str(&task_id).expect("uuid");
+
+    // 新しい順。未知の種別、欄の欠けた既知の種別、余分な欄を持つ既知の種別
+    let stored = [
+        ("brand_new", serde_json::json!({ "anything": [1, null] })),
+        ("status_changed", serde_json::json!({})),
+        (
+            "priority_changed",
+            serde_json::json!({ "from": "low", "to": "high", "legacy": true }),
+        ),
+    ];
+    // タスク作成の履歴より新しくする（ダッシュボードは新しい 3 件だけを返す）
+    let base = Utc::now() + Duration::minutes(1);
+    task_activities::Entity::insert_many(stored.iter().enumerate().map(
+        |(i, (event_type, payload))| task_activities::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            task_id: Set(task_uuid),
+            user_id: Set(Some(owner.id)),
+            event_type: Set((*event_type).into()),
+            dedupe_key: Set(None),
+            payload: Set(payload.clone()),
+            created_at: Set((base - Duration::seconds(i as i64)).into()),
+        },
+    ))
+    .exec(&app.state.db)
+    .await
+    .expect("insert activities");
+
+    let expected: Vec<(String, Value)> = stored
+        .iter()
+        .map(|(event_type, payload)| ((*event_type).into(), payload.clone()))
+        .collect();
+    for path in [
+        format!("{tasks_path}/{task_id}/activities?limit=3"),
+        format!("/v1/tenants/{}/users/me/dashboard", tp.tenant_id),
+    ] {
+        let response = app.get_with_session(&path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = json_body(response).await;
+        let actual: Vec<(String, Value)> = body["activities"]
+            .as_array()
+            .expect("activities array")
+            .iter()
+            .map(|item| {
+                // ダッシュボードは 1 件を `activity` に包む
+                let item = item.get("activity").unwrap_or(item);
+                (
+                    item["event_type"].as_str().expect("event_type").into(),
+                    item["payload"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected, "{path}");
+    }
+}

@@ -17,6 +17,7 @@ use crate::notifications::{notify_comment_added, notify_mentioned};
 use crate::task_activities::{extract_mentions, record_activity};
 use common::cursor::{decode_cursor, encode_cursor};
 use entity::{task_activities, task_comments, tasks, users};
+use payload::task_activities::RawActivity;
 use payload::task_comments::*;
 
 /// 履歴一覧のカーソル。並び順（`created_at DESC, id DESC`）のキーをそのまま持つ。
@@ -404,9 +405,11 @@ pub async fn list_activities<C: ConnectionTrait>(
             });
             ActivityItem {
                 id: row.id,
-                event_type: row.event_type,
+                event: RawActivity {
+                    event_type: row.event_type,
+                    payload: row.payload,
+                },
                 user,
-                payload: row.payload.clone(),
                 created_at: row.created_at.with_timezone(&Utc),
             }
         })

@@ -74,7 +74,13 @@ function menuItems(wrapper: VueWrapper, label: string) {
   return wrapper.findAll('[role="menuitem"]').filter((item) => item.text() === label);
 }
 
-function activity(id: string, created_at: string, overrides: Partial<ActivityItem> = {}) {
+// 欄の欠けた行も作るので、種別と payload は型で縛らない
+type ActivityOverrides = Partial<Omit<ActivityItem, 'event_type' | 'payload'>> & {
+  event_type?: string;
+  payload?: unknown;
+};
+
+function activity(id: string, created_at: string, overrides: ActivityOverrides = {}) {
   return {
     id,
     created_at,

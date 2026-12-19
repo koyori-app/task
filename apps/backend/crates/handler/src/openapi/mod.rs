@@ -183,10 +183,14 @@ mod tests {
 
     /// 応答の列挙欄のうち `OrUnknown` で包まないもの（スキーマ名, 欄名）。
     ///
-    /// どれも DTO が `Deserialize` を持たず、CLI が読めない（CLI は payload の型で読む）。
+    /// 種別のタグを除き、DTO が `Deserialize` を持たず、CLI が読めない（CLI は payload の型で読む）。
     /// 画面はサーバーと同時に配るので、知らない値を受けることがない。
     /// DTO に `Deserialize` を付けたら、ここから外して欄を `OrUnknown` で包む。
+    ///
+    /// 種別のタグ（`ActivityEvent.event_type`）は例外で、実行時の型（`RawActivity`）が
+    /// 文字列のまま持つので、知らない値でも落ちない。
     const UNWRAPPED_RESPONSE_ENUMS: &[(&str, &str)] = &[
+        ("ActivityEvent", "event_type"),
         ("CreatePersonalTokenResponse", "scopes"),
         ("DriveFolderShareResponse", "permission"),
         ("ExplicitProjectAce", "role"),
