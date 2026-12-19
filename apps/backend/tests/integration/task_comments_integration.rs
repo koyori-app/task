@@ -1,9 +1,9 @@
 use crate::common::TestApp;
 use axum::http::StatusCode;
-use entity::{notifications, task_activities, task_comments};
+use entity::{notifications, task_activities, task_comments, task_watchers, webhook_deliveries};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseTransaction, EntityTrait,
-    PaginatorTrait, QueryFilter, Statement, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, Statement, TransactionTrait,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -278,12 +278,22 @@ impl LockFx {
 
     /// コメント行を `lock` の強さで持つトランザクションと、その接続の pid。
     async fn hold_comment(&self, comment_id: &str, lock: &str) -> (DatabaseTransaction, i32) {
+        self.hold_row("task_comments", comment_id.parse().unwrap(), lock)
+            .await
+    }
+
+    /// `table` の `id` の行を `lock` の強さで持つトランザクションと、その接続の pid。
+    async fn hold_row(
+        &self,
+        table: &str,
+        id: uuid::Uuid,
+        lock: &str,
+    ) -> (DatabaseTransaction, i32) {
         let blocker = self.app.state.db.begin().await.unwrap();
-        let id: uuid::Uuid = comment_id.parse().unwrap();
         blocker
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                format!("SELECT id FROM task_comments WHERE id = $1 {lock}"),
+                format!("SELECT id FROM {table} WHERE id = $1 {lock}"),
                 [id.into()],
             ))
             .await
@@ -348,6 +358,79 @@ impl LockFx {
             };
             req.send().await.unwrap()
         })
+    }
+
+    /// `parent_id` への返信の投稿を別のタスクで送る。
+    fn spawn_reply(&self, parent_id: &str) -> tokio::task::JoinHandle<reqwest::Response> {
+        let client = self.app.session_client();
+        let url = format!("{}{}", self.app.base_url(), self.comments);
+        let body = serde_json::json!({ "body": "返信", "parent_comment_id": parent_id });
+        tokio::spawn(async move { client.post(url).json(&body).send().await.unwrap() })
+    }
+
+    /// `comment.created` を購読する Webhook と、ウォッチャーにしたメンバーを足す。
+    /// 返信が書かれれば、配信行と `comment_added` の通知が 1 件ずつ増える。
+    async fn watch_and_hook(&self) -> (uuid::Uuid, uuid::Uuid) {
+        let alice = self.app.insert_user(false, false).await;
+        crate::common::ensure_tenant_member_for_project(
+            &self.app.state.db,
+            self.project_id,
+            alice.id,
+        )
+        .await;
+        task_watchers::ActiveModel {
+            task_id: Set(self.task_id),
+            user_id: Set(alice.id),
+            created_at: Set(chrono::Utc::now().into()),
+        }
+        .insert(&self.app.state.db)
+        .await
+        .expect("insert watcher");
+        let hooks = self.comments.split("/tasks/").next().unwrap().to_string() + "/webhooks";
+        let res = self
+            .app
+            .post_json_with_session(
+                &hooks,
+                serde_json::json!({
+                    "url": "https://203.0.113.10/api/webhooks/1/x",
+                    "secret": "0123456789abcdef-secret",
+                    "events": ["comment.created"],
+                    "format": "json",
+                }),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let hook: Value = res.json().await.unwrap();
+        (alice.id, hook["id"].as_str().unwrap().parse().unwrap())
+    }
+
+    /// 返信が残したもの（返信の行・`comment_added` の履歴・通知・配信行）の件数。
+    async fn reply_effects(
+        &self,
+        parent_id: &str,
+        alice: uuid::Uuid,
+        hook: uuid::Uuid,
+    ) -> [u64; 4] {
+        let db = &self.app.state.db;
+        let parent: uuid::Uuid = parent_id.parse().unwrap();
+        [
+            task_comments::Entity::find()
+                .filter(task_comments::Column::ParentCommentId.eq(parent))
+                .count(db)
+                .await
+                .unwrap(),
+            self.activities("comment_added").await,
+            notifications::Entity::find()
+                .filter(notifications::Column::UserId.eq(alice))
+                .count(db)
+                .await
+                .unwrap(),
+            webhook_deliveries::Entity::find()
+                .filter(webhook_deliveries::Column::WebhookId.eq(hook))
+                .count(db)
+                .await
+                .unwrap(),
+        ]
     }
 }
 
@@ -473,4 +556,140 @@ async fn reply_is_not_blocked_by_pending_edit() {
         .unwrap()
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+}
+
+// --- 返信と親の削除の重なり（親のコメント行で直列になること） ---
+
+/// 親の削除が先に行を持っていれば、待っていた返信は削除の確定後の行を見て 400 になり、何も書かない。
+#[tokio::test]
+async fn reply_after_concurrent_parent_delete_is_rejected() {
+    let fx = setup_lock_fx().await;
+    let parent = fx.post(serde_json::json!({ "body": "親" })).await;
+    let (alice, hook) = fx.watch_and_hook().await;
+    // 削除がコメントを書き換えた後、履歴の INSERT（タスク行の KEY SHARE）で止まるようにする
+    let (blocker, pid) = fx.hold_row("tasks", fx.task_id, "FOR UPDATE").await;
+    let delete = fx.spawn(reqwest::Method::DELETE, &parent, None);
+    fx.wait_blocked(pid, 1).await;
+    let reply = fx.spawn_reply(&parent);
+    fx.wait_blocked(pid, 2).await;
+    blocker.commit().await.unwrap();
+    assert_eq!(
+        join2(delete, reply).await,
+        (StatusCode::NO_CONTENT, StatusCode::BAD_REQUEST)
+    );
+    // comment_added は親の投稿の 1 行だけ
+    assert_eq!(fx.reply_effects(&parent, alice, hook).await, [0, 1, 0, 0]);
+}
+
+/// 返信が先に親を確かめていれば、削除はその確定を待ち、両方通る。返信は削除済みの親の下に残る。
+#[tokio::test]
+async fn reply_before_concurrent_parent_delete_is_kept() {
+    let fx = setup_lock_fx().await;
+    let parent = fx.post(serde_json::json!({ "body": "親" })).await;
+    let (alice, hook) = fx.watch_and_hook().await;
+    // 返信が親を確かめ、行を INSERT した後、履歴の INSERT で止まるようにする
+    let (blocker, pid) = fx.hold_row("tasks", fx.task_id, "FOR UPDATE").await;
+    let reply = fx.spawn_reply(&parent);
+    fx.wait_blocked(pid, 1).await;
+    let delete = fx.spawn(reqwest::Method::DELETE, &parent, None);
+    fx.wait_blocked(pid, 2).await;
+    blocker.commit().await.unwrap();
+    assert_eq!(
+        join2(reply, delete).await,
+        (StatusCode::CREATED, StatusCode::NO_CONTENT)
+    );
+    assert_eq!(fx.reply_effects(&parent, alice, hook).await, [1, 2, 1, 1]);
+    let list: Value = fx
+        .app
+        .get_with_session(&fx.comments)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["comments"][0]["is_deleted"], true);
+    assert_eq!(list["comments"][0]["replies"].as_array().unwrap().len(), 1);
+}
+
+/// 親の行を編集・リアクション（`NO KEY UPDATE`）やほかの返信（`KEY SHARE`）の強さで持っていても、返信は待たない。
+#[tokio::test]
+async fn reply_is_not_blocked_by_parent_row_locks() {
+    let fx = setup_lock_fx().await;
+    let parent = fx.post(serde_json::json!({ "body": "親" })).await;
+    for lock in ["FOR NO KEY UPDATE", "FOR KEY SHARE"] {
+        let (blocker, _pid) = fx.hold_comment(&parent, lock).await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), fx.spawn_reply(&parent))
+            .await
+            .unwrap_or_else(|_| panic!("reply must not wait for {lock}"))
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::CREATED, "{lock}");
+        blocker.rollback().await.unwrap();
+    }
+}
+
+/// 親の検査の応答は今と同じ: 無い親・別のタスクの親は 404、返信への返信・削除済みへの返信は 400。
+/// 生きている親への返信は 201 で、ウォッチャーへの通知と配信行も 1 件ずつ。
+#[tokio::test]
+async fn reply_parent_checks() {
+    let fx = setup_lock_fx().await;
+    let parent = fx.post(serde_json::json!({ "body": "親" })).await;
+    let (alice, hook) = fx.watch_and_hook().await;
+    let reply = fx
+        .post(serde_json::json!({ "body": "返信", "parent_comment_id": parent }))
+        .await;
+    assert_eq!(fx.reply_effects(&parent, alice, hook).await, [1, 2, 1, 1]);
+
+    // 同じプロジェクトの別のタスクに付いたコメント
+    let status = entity::project_statuses::Entity::find()
+        .filter(entity::project_statuses::Column::ProjectId.eq(fx.project_id))
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let tasks = fx.comments.split("/tasks/").next().unwrap().to_string() + "/tasks";
+    let other: Value = fx
+        .app
+        .post_json_with_session(
+            &tasks,
+            serde_json::json!({ "title": "別のタスク", "status_id": status.id }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let other_comment: Value = fx
+        .app
+        .post_json_with_session(
+            &format!("{tasks}/{}/comments", other["id"].as_str().unwrap()),
+            serde_json::json!({ "body": "別のタスクのコメント" }),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+
+    let deleted = fx.post(serde_json::json!({ "body": "消す親" })).await;
+    let res = fx
+        .app
+        .delete_with_session(&format!("{}/{deleted}", fx.comments))
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    for (parent_id, expected) in [
+        (uuid::Uuid::new_v4().to_string(), StatusCode::NOT_FOUND),
+        (
+            other_comment["id"].as_str().unwrap().to_string(),
+            StatusCode::NOT_FOUND,
+        ),
+        (reply, StatusCode::BAD_REQUEST),
+        (deleted, StatusCode::BAD_REQUEST),
+    ] {
+        let res = fx
+            .app
+            .post_json_with_session(
+                &fx.comments,
+                serde_json::json!({ "body": "返信", "parent_comment_id": parent_id }),
+            )
+            .await;
+        assert_eq!(res.status(), expected, "{parent_id}");
+    }
 }

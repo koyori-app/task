@@ -141,10 +141,14 @@ pub async fn create_comment(
     user_id: Uuid,
     payload: CreateCommentRequest,
 ) -> Result<TaskCommentResponse, AppError> {
+    let txn = db.begin().await?;
     if let Some(parent_id) = payload.parent_comment_id {
+        // 親の削除（`FOR UPDATE`）とだけ直列にする。`KEY SHARE` は編集・リアクションの
+        // `NO KEY UPDATE` やほかの返信とは競合しない。削除が先なら確定後の行で 400 にする
         let parent = task_comments::Entity::find_by_id(parent_id)
             .filter(task_comments::Column::TaskId.eq(task.id))
-            .one(db)
+            .lock(LockType::KeyShare)
+            .one(&txn)
             .await?
             .ok_or(AppError::NotFound)?;
         if parent.parent_comment_id.is_some() {
@@ -155,9 +159,8 @@ pub async fn create_comment(
         }
     }
 
-    let mentions_in_body = extract_mentions(db, &payload.body, project_id).await?;
+    let mentions_in_body = extract_mentions(&txn, &payload.body, project_id).await?;
 
-    let txn = db.begin().await?;
     // created_at と updated_at は同一の now を入れる。frontend は
     // updated_at != created_at を「編集済み」と解釈するため、now() を
     // 2 回呼ぶとマイクロ秒差で未編集コメントに「(編集済み)」が付く
@@ -206,15 +209,17 @@ pub async fn create_comment(
 /// コメントの行をロックして読む。無いか削除済みなら 404。
 ///
 /// 編集・削除を同じ行で直列にし、後の側は先の側が書いた後の行で判定する。
-/// 返信の投稿の外部キーの検査（`KEY SHARE`）は待たせないよう `NO KEY UPDATE` で取る（`reactions` と同じ）。
+/// 編集は返信の投稿（親の `KEY SHARE`）を待たせないよう `NO KEY UPDATE` で取る（`reactions` と同じ）。
+/// 削除だけは `UPDATE` で取り、親を確かめている最中の返信と直列にする。
 async fn lock_live_comment<C: ConnectionTrait>(
     txn: &C,
     task_id: Uuid,
     comment_id: Uuid,
+    lock: LockType,
 ) -> Result<task_comments::Model, AppError> {
     task_comments::Entity::find_by_id(comment_id)
         .filter(task_comments::Column::TaskId.eq(task_id))
-        .lock(LockType::NoKeyUpdate)
+        .lock(lock)
         .one(txn)
         .await?
         .filter(|c| c.deleted_at.is_none())
@@ -230,7 +235,7 @@ pub async fn update_comment(
     payload: UpdateCommentRequest,
 ) -> Result<TaskCommentResponse, AppError> {
     let txn = db.begin().await?;
-    let comment = lock_live_comment(&txn, task_id, comment_id).await?;
+    let comment = lock_live_comment(&txn, task_id, comment_id, LockType::NoKeyUpdate).await?;
     if comment.user_id != user_id {
         return Err(AppError::Forbidden);
     }
@@ -281,7 +286,7 @@ pub async fn delete_comment(
     user_id: Uuid,
 ) -> Result<(), AppError> {
     let txn = db.begin().await?;
-    let comment = lock_live_comment(&txn, task_id, comment_id).await?;
+    let comment = lock_live_comment(&txn, task_id, comment_id, LockType::Update).await?;
     let admin = is_tenant_admin(&txn, tenant_id, user_id).await?;
     if comment.user_id != user_id && !admin {
         return Err(AppError::Forbidden);
