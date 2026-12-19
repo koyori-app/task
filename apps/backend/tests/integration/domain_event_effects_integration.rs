@@ -1345,8 +1345,13 @@ async fn review_operations() {
             ),
             _ => (vec![], vec![]),
         };
+        let mut webhook_fields = payload.clone();
+        webhook_fields
+            .as_object_mut()
+            .expect("object")
+            .remove("actor");
         deliveries.push(
-            fx.delivery("review.finding_changed", &alice, payload.clone())
+            fx.delivery("review.finding_changed", &alice, webhook_fields)
                 .await,
         );
         assert_eq!(

@@ -278,7 +278,7 @@ pub async fn review_discord_mentions<C: ConnectionTrait>(
         return Ok(Vec::new());
     };
     // 操作者は配信に積んだ利用者 ID で除く。列を足す前に積んだ配信は payload の `actor.id` に頼る
-    // （`review.finding_changed` の `actor` はユーザー名なので、その配信では除けない）
+    // （旧形式で `actor_id` も `actor.id` も持たない `review.finding_changed` の配信では除けない）
     let actor_id = actor_id.or_else(|| {
         payload
             .pointer("/actor/id")

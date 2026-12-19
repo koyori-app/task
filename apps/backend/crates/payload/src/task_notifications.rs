@@ -182,7 +182,7 @@ pub struct CarriedFrom {
     pub round: i32,
 }
 
-/// 指摘の状態の遷移。Webhook（`review.finding_changed`）の payload と同じ
+/// 指摘の状態の遷移。通知の `actor` はユーザー名の文字列で、Webhook（`review.finding_changed`）では `id` と `username` を持つオブジェクトになる
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ReviewFindingNotification {
     #[schema(value_type = String, format = "uuid")]
