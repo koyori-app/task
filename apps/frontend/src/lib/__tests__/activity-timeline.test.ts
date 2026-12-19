@@ -412,6 +412,17 @@ describe('activityLine', () => {
       { repo_owner: 'acme', repo_name: 'backend', issue_number: 42, host: 'forgejo' },
       'Forgejo Issue（acme/backend#42）からタスクを作成',
     ],
+    ['unarchived', {}, 'タスクのアーカイブを解除'],
+    [
+      'github_issue_imported',
+      { repo_owner: 'acme', repo_name: 'backend', issue_number: 42, host: 'gitlab' },
+      'GitLab Issue（acme/backend#42）からタスクを作成',
+    ],
+    [
+      'github_issue_synced',
+      { repo_owner: 'acme', repo_name: 'backend', issue_number: 42, host: 'gitlab' },
+      'GitLab Issue（acme/backend#42）からタスクを同期',
+    ],
     [
       'forge_merge_effects_acknowledged',
       { number: 87 },
