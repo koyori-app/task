@@ -13,8 +13,8 @@ use std::collections::HashMap;
 
 use crate::access::is_tenant_admin;
 use crate::error::AppError;
-use crate::notifications::{notify_comment_added, notify_mentioned};
-use crate::task_activities::{extract_mentions, record_activity};
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
+use crate::task_activities::extract_mentions;
 use common::cursor::{decode_cursor, encode_cursor};
 use entity::{task_activities, task_comments, tasks, users};
 use payload::task_activities::RawActivity;
@@ -154,7 +154,7 @@ pub async fn create_comment(
         }
     }
 
-    let mentions = extract_mentions(db, &payload.body, project_id).await?;
+    let mentions_in_body = extract_mentions(db, &payload.body, project_id).await?;
 
     let txn = db.begin().await?;
     // created_at と updated_at は同一の now を入れる。frontend は
@@ -174,45 +174,25 @@ pub async fn create_comment(
     .insert(&txn)
     .await?;
 
-    record_activity(
-        &txn,
-        task.id,
-        Some(user_id),
-        "comment_added",
-        serde_json::json!({ "comment_id": comment.id }),
-    )
-    .await?;
-    let actually_mentioned =
-        notify_mentioned(&txn, project_id, task.id, &mentions, comment.id, user_id).await?;
-    notify_comment_added(
-        &txn,
-        project_id,
-        task.id,
-        comment.id,
-        user_id,
-        &actually_mentioned,
-    )
-    .await?;
-    let author = users::Entity::find_by_id(user_id)
-        .one(&txn)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("comment author {} has no user row", user_id))?;
-    // メンション印（`<@利用者ID>`）を `@今の名` に戻してから外（webhook）へ出す。印は id を含むので生では出さぬ
+    // メンション印（`<@利用者ID>`）を今の名前に解決する。応答と Webhook の本文の両方が使う
     let mentions =
         crate::mentions::resolve_in_bodies(&txn, project_id, [comment.body.as_str()]).await?;
-    crate::webhooks::emit(
-        &txn,
+    let plain_body = payload::mentions::to_plain(&comment.body, &mentions);
+    let ctx = TaskEventContext {
         project_id,
-        user_id,
-        crate::webhooks::EVENT_COMMENT_CREATED,
-        serde_json::json!({
-            "task": { "id": task.id, "seq_id": task.seq_id, "title": &task.title },
-            "comment": {
-                "id": comment.id,
-                "author": author.username,
-                "body": payload::mentions::to_plain(&comment.body, &mentions),
-            },
-        }),
+        task_id: task.id,
+        actor_id: Some(user_id),
+        notify: true,
+    };
+    dispatch(
+        &txn,
+        &ctx,
+        TaskEvent::CommentAdded {
+            task,
+            comment: &comment,
+            mentioned: &mentions_in_body,
+            plain_body: &plain_body,
+        },
     )
     .await?;
     txn.commit().await?;
@@ -259,23 +239,18 @@ pub async fn update_comment(
     active.body = Set(payload.body);
     active.updated_at = Set(chrono::Utc::now().into());
     let updated = active.update(&txn).await?;
-    record_activity(
+    dispatch(
         &txn,
-        task_id,
-        Some(user_id),
-        "comment_edited",
-        serde_json::json!({ "comment_id": comment_id }),
-    )
-    .await?;
-    // 編集時は新規メンションのみ通知する。notify_comment_added は呼ばない
-    // （ウォッチャー全員への再通知は過剰なため、編集コメントは意図的に対象外）
-    let _ = notify_mentioned(
-        &txn,
-        project_id,
-        task_id,
-        &added_mentions,
-        comment_id,
-        user_id,
+        &TaskEventContext {
+            project_id,
+            task_id,
+            actor_id: Some(user_id),
+            notify: true,
+        },
+        TaskEvent::CommentEdited {
+            comment_id,
+            added_mentions: &added_mentions,
+        },
     )
     .await?;
     txn.commit().await?;
@@ -288,6 +263,7 @@ pub async fn update_comment(
 pub async fn delete_comment(
     db: &DatabaseConnection,
     tenant_id: Uuid,
+    project_id: Uuid,
     task_id: Uuid,
     comment_id: Uuid,
     user_id: Uuid,
@@ -310,12 +286,15 @@ pub async fn delete_comment(
     active.deleted_at = Set(Some(chrono::Utc::now().into()));
     active.updated_at = Set(chrono::Utc::now().into());
     active.update(&txn).await?;
-    record_activity(
+    dispatch(
         &txn,
-        task_id,
-        Some(user_id),
-        "comment_deleted",
-        serde_json::json!({ "comment_id": comment_id }),
+        &TaskEventContext {
+            project_id,
+            task_id,
+            actor_id: Some(user_id),
+            notify: true,
+        },
+        TaskEvent::CommentDeleted { comment_id },
     )
     .await?;
     txn.commit().await?;

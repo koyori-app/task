@@ -1,18 +1,21 @@
 //! タスクの出来事と、その副作用の振り分け（docs/dev/design/domain-events.md）。
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
-use entity::tasks;
+use entity::{task_comments, tasks, users};
 use payload::task_activities::{
     ActivityEvent, CommitActivity, IssueActivity, PullRequestActivity, PullRequestRefActivity,
 };
 use payload::tasks::AssigneeInput;
-use sea_orm::{ActiveEnum, ConnectionTrait, prelude::Uuid};
+use sea_orm::{ActiveEnum, ConnectionTrait, EntityTrait, prelude::Uuid};
 
 use crate::error::AppError;
 use crate::forge::commits::COMMIT_LINKED_EVENT;
 use crate::forge::merge_effects::{MERGE_EFFECTS_ACKNOWLEDGED_EVENT, PULL_REQUEST_MERGED_EVENT};
 use crate::forge::pull_requests::PULL_REQUEST_LINKED_EVENT;
-use crate::notifications::{notify_assigned, notify_description_mentioned, notify_status_changed};
+use crate::notifications::{
+    notify_assigned, notify_comment_added, notify_description_mentioned, notify_mentioned,
+    notify_status_changed,
+};
 use crate::task_activities::{record_activity, record_activity_once};
 use crate::webhooks;
 
@@ -100,6 +103,23 @@ pub enum TaskEvent<'a> {
     AssigneeReopened {
         user_id: Uuid,
     },
+    /// コメントの投稿。投稿者は操作者
+    CommentAdded {
+        task: &'a tasks::Model,
+        comment: &'a task_comments::Model,
+        /// 本文で名指しされた人（`extract_mentions` の結果）
+        mentioned: &'a [Uuid],
+        /// メンションの印を今の表示名に戻した本文。Webhook に出す（印は ID を含むので生では出さない）
+        plain_body: &'a str,
+    },
+    /// コメントの編集。通知は編集で新しく名指しされた人だけ
+    CommentEdited {
+        comment_id: Uuid,
+        added_mentions: &'a [Uuid],
+    },
+    CommentDeleted {
+        comment_id: Uuid,
+    },
     /// 連携先の Issue からのタスクの作成
     IssueImported(IssueActivity),
     /// 連携先の Issue の変更の反映
@@ -176,6 +196,11 @@ impl TaskEvent<'_> {
             Self::AssigneeRemoved { user_id } => ActivityEvent::AssigneeRemoved { user_id },
             Self::AssigneeCompleted { user_id } => ActivityEvent::AssigneeCompleted { user_id },
             Self::AssigneeReopened { user_id } => ActivityEvent::AssigneeReopened { user_id },
+            Self::CommentAdded { comment, .. } => ActivityEvent::CommentAdded {
+                comment_id: comment.id,
+            },
+            Self::CommentEdited { comment_id, .. } => ActivityEvent::CommentEdited { comment_id },
+            Self::CommentDeleted { comment_id } => ActivityEvent::CommentDeleted { comment_id },
             Self::IssueImported(activity) => ActivityEvent::GithubIssueImported(activity),
             Self::IssueSynced(activity) => ActivityEvent::GithubIssueSynced(activity),
             Self::CommitLinked { activity, .. } => ActivityEvent::ForgeCommitLinked(activity),
@@ -227,6 +252,9 @@ impl TaskEvent<'_> {
             | Self::AssigneeRemoved { .. }
             | Self::AssigneeCompleted { .. }
             | Self::AssigneeReopened { .. }
+            | Self::CommentAdded { .. }
+            | Self::CommentEdited { .. }
+            | Self::CommentDeleted { .. }
             | Self::IssueImported(_)
             | Self::IssueSynced(_)
             | Self::PullRequestUnlinked(_) => return None,
@@ -336,6 +364,72 @@ pub async fn dispatch<C: ConnectionTrait>(
                     .await?;
             }
         }
+        TaskEvent::CommentAdded {
+            task,
+            comment,
+            mentioned,
+            plain_body,
+        } => {
+            let author_id = required_actor(ctx, "comment_added")?;
+            if ctx.notify {
+                // メンションが届いた人には comment_added を重ねない
+                let actually_mentioned = notify_mentioned(
+                    txn,
+                    ctx.project_id,
+                    ctx.task_id,
+                    mentioned,
+                    comment.id,
+                    author_id,
+                )
+                .await?;
+                notify_comment_added(
+                    txn,
+                    ctx.project_id,
+                    ctx.task_id,
+                    comment.id,
+                    author_id,
+                    &actually_mentioned,
+                )
+                .await?;
+            }
+            let author = users::Entity::find_by_id(author_id)
+                .one(txn)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("comment author {} has no user row", author_id))?;
+            webhooks::emit(
+                txn,
+                ctx.project_id,
+                author_id,
+                webhooks::EVENT_COMMENT_CREATED,
+                serde_json::json!({
+                    "task": { "id": task.id, "seq_id": task.seq_id, "title": &task.title },
+                    "comment": {
+                        "id": comment.id,
+                        "author": author.username,
+                        "body": plain_body,
+                    },
+                }),
+            )
+            .await?;
+        }
+        TaskEvent::CommentEdited {
+            comment_id,
+            added_mentions,
+        } => {
+            // ウォッチャー全員への再通知は過剰なので、comment_added は出さない
+            if ctx.notify {
+                let author_id = required_actor(ctx, "comment_edited")?;
+                notify_mentioned(
+                    txn,
+                    ctx.project_id,
+                    ctx.task_id,
+                    added_mentions,
+                    comment_id,
+                    author_id,
+                )
+                .await?;
+            }
+        }
         TaskEvent::CompletionRuleChanged { .. }
         | TaskEvent::PriorityChanged { .. }
         | TaskEvent::TaskTypeChanged { .. }
@@ -351,6 +445,7 @@ pub async fn dispatch<C: ConnectionTrait>(
         | TaskEvent::RelationAdded { .. }
         | TaskEvent::RelationRemoved { .. }
         | TaskEvent::DescriptionRevisionDeleted { .. }
+        | TaskEvent::CommentDeleted { .. }
         | TaskEvent::IssueImported(_)
         | TaskEvent::IssueSynced(_)
         | TaskEvent::CommitLinked { .. }
@@ -558,6 +653,78 @@ mod tests {
                 event.activity().map(ActivityEvent::into_row),
                 Some((event_type.to_string(), payload.clone())),
                 "{event_type} {payload}"
+            );
+            assert_eq!(
+                event.dedupe_key(id),
+                None,
+                "{event_type} は何度でも記録する"
+            );
+        }
+        // コメントの投稿は Model を借りるので、ほかの出来事と別に見る
+        let at_fixed = at.fixed_offset();
+        let comment = task_comments::Model {
+            id,
+            task_id: id,
+            user_id: id,
+            body: "本文".into(),
+            parent_comment_id: None,
+            created_at: at_fixed,
+            updated_at: at_fixed,
+            deleted_at: None,
+        };
+        let task = tasks::Model {
+            id,
+            project_id: id,
+            seq_id: 1,
+            title: "題".into(),
+            description: None,
+            status_id: id,
+            priority: tasks::TaskPriority::Medium,
+            progress_pct: 0,
+            parent_task_id: None,
+            milestone_id: None,
+            sprint_id: None,
+            soft_deadline: None,
+            hard_deadline: None,
+            planned_start_on: None,
+            require_all_assignees_done: false,
+            task_type_id: None,
+            estimated_minutes: None,
+            is_archived: false,
+            created_by: id,
+            created_at: at_fixed,
+            updated_at: at_fixed,
+            completed_at: None,
+            deleted_at: None,
+            search_vector: None,
+        };
+        let comment_cases = [
+            (
+                TaskEvent::CommentAdded {
+                    task: &task,
+                    comment: &comment,
+                    mentioned: &[],
+                    plain_body: "本文",
+                },
+                "comment_added",
+            ),
+            (
+                TaskEvent::CommentEdited {
+                    comment_id: id,
+                    added_mentions: &[],
+                },
+                "comment_edited",
+            ),
+            (
+                TaskEvent::CommentDeleted { comment_id: id },
+                "comment_deleted",
+            ),
+        ];
+        for (event, event_type) in comment_cases {
+            assert_eq!(
+                event.activity().map(ActivityEvent::into_row),
+                Some((event_type.to_string(), json!({ "comment_id": id }))),
+                "{event_type}"
             );
             assert_eq!(
                 event.dedupe_key(id),

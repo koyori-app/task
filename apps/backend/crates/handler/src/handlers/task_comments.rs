@@ -134,7 +134,7 @@ pub async fn delete_comment(
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
     let task = resolve_task(&state, tenant_id, project_id, &id).await?;
-    svc::delete_comment(&state.db, tenant_id, task.id, cid, auth.user_id).await?;
+    svc::delete_comment(&state.db, tenant_id, project_id, task.id, cid, auth.user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
