@@ -860,6 +860,7 @@ pub struct TestTenantProject {
 
 pub struct Enabled2fa {
     pub recovery_codes: Vec<String>,
+    pub totp_secret: String,
 }
 
 fn gitlab_test_settings(instance_url: &str) -> common::settings::GitlabIntegrationSettings {
@@ -1505,6 +1506,7 @@ impl TestApp {
         self.reset_session_client();
         Enabled2fa {
             recovery_codes: codes,
+            totp_secret: secret,
         }
     }
 

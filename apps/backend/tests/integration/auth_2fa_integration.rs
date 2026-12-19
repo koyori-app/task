@@ -1,10 +1,23 @@
-use crate::common::TestApp;
+use crate::common::{TestApp, TestUser, current_totp_code, insert_tenant, json_body};
 use axum::http::StatusCode;
-use entity::{totp_credentials, users};
+use entity::{recovery_codes, scopes::Scope, totp_credentials, users};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter,
     Statement, TransactionTrait,
 };
+use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const REGENERATE: &str = "/v1/auth/2fa/recovery-codes/regenerate";
+
+async fn login_with_totp(app: &mut TestApp, user: &TestUser, secret: &str) {
+    app.login_half_authed(user).await;
+    let code = current_totp_code(secret, &app.state.settings.totp_issuer, &user.email);
+    let verify = app
+        .post_json_with_session("/v1/auth/2fa/verify", serde_json::json!({ "code": code }))
+        .await;
+    assert_eq!(verify.status(), StatusCode::NO_CONTENT);
+}
 
 #[tokio::test]
 async fn auth_2fa_integration_suite() {
@@ -370,4 +383,170 @@ async fn auth_2fa_integration_suite() {
 
         app.cleanup_user(user.id).await;
     }
+}
+
+#[tokio::test]
+async fn regenerate_recovery_codes_replaces_old_codes() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    let enabled = app.enable_2fa(&user).await;
+    login_with_totp(&mut app, &user, &enabled.totp_secret).await;
+
+    let code = current_totp_code(
+        &enabled.totp_secret,
+        &app.state.settings.totp_issuer,
+        &user.email,
+    );
+    let res = app
+        .post_json_with_session(REGENERATE, serde_json::json!({ "code": code }))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let body = json_body(res).await;
+    let new_codes: Vec<String> =
+        serde_json::from_value(body["recovery_codes"].clone()).expect("recovery_codes array");
+    assert_eq!(new_codes.len(), 10);
+    assert!(new_codes.iter().all(|c| !c.is_empty()));
+
+    let new_set: HashSet<&str> = new_codes.iter().map(String::as_str).collect();
+    assert_eq!(new_set.len(), 10, "regenerated codes must be unique");
+
+    let old_set: HashSet<&str> = enabled.recovery_codes.iter().map(String::as_str).collect();
+    assert!(
+        new_set.is_disjoint(&old_set),
+        "regenerated codes must not overlap initial codes"
+    );
+
+    let rows = recovery_codes::Entity::find()
+        .filter(recovery_codes::Column::UserId.eq(user.id))
+        .all(&app.state.db)
+        .await
+        .expect("load recovery codes");
+    assert_eq!(rows.len(), 10);
+    assert!(rows.iter().all(|row| row.used_at.is_none()));
+
+    let expected_hashes: HashSet<String> = new_codes
+        .iter()
+        .map(|c| {
+            let normalized = service::totp::normalize_recovery_code(c);
+            service::totp::hash_recovery_code(&normalized, &app.state.settings.recovery_code_secret)
+                .expect("hash recovery code")
+        })
+        .collect();
+    let actual_hashes: HashSet<String> = rows.into_iter().map(|row| row.code_hash).collect();
+    assert_eq!(actual_hashes, expected_hashes);
+
+    app.reset_session_client();
+    app.login_half_authed(&user).await;
+
+    let old_verify = app
+        .post_json_with_session(
+            "/v1/auth/2fa/verify",
+            serde_json::json!({ "recovery_code": &enabled.recovery_codes[0] }),
+        )
+        .await;
+    assert_eq!(old_verify.status(), StatusCode::UNAUTHORIZED);
+    let old_body = json_body(old_verify).await;
+    assert_eq!(old_body["message"], "invalid-2fa-code");
+
+    let new_verify = app
+        .post_json_with_session(
+            "/v1/auth/2fa/verify",
+            serde_json::json!({ "recovery_code": &new_codes[0] }),
+        )
+        .await;
+    assert_eq!(new_verify.status(), StatusCode::NO_CONTENT);
+
+    app.cleanup_user(user.id).await;
+}
+
+#[tokio::test]
+async fn regenerate_recovery_codes_rejects_wrong_totp() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    let enabled = app.enable_2fa(&user).await;
+    login_with_totp(&mut app, &user, &enabled.totp_secret).await;
+
+    let totp = service::totp::build_totp(
+        &enabled.totp_secret,
+        &app.state.settings.totp_issuer,
+        &user.email,
+    )
+    .expect("build totp");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("unix epoch")
+        .as_secs();
+    let forbidden_codes: HashSet<String> = (-2i64..=2)
+        .map(|offset| totp.generate(now.saturating_add_signed(offset * totp.step as i64)))
+        .collect();
+    let wrong_code = (0..=5)
+        .map(|n| format!("{n:06}"))
+        .find(|candidate| !forbidden_codes.contains(candidate))
+        .expect("select wrong totp code");
+
+    let res = app
+        .post_json_with_session(REGENERATE, serde_json::json!({ "code": wrong_code }))
+        .await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    let body = json_body(res).await;
+    assert_eq!(body["message"], "invalid-2fa-code");
+
+    app.reset_session_client();
+    app.login_half_authed(&user).await;
+    let verify = app
+        .post_json_with_session(
+            "/v1/auth/2fa/verify",
+            serde_json::json!({ "recovery_code": &enabled.recovery_codes[0] }),
+        )
+        .await;
+    assert_eq!(verify.status(), StatusCode::NO_CONTENT);
+
+    app.cleanup_user(user.id).await;
+}
+
+#[tokio::test]
+async fn regenerate_recovery_codes_requires_enabled_2fa() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+
+    let res = app
+        .post_json_with_session(REGENERATE, serde_json::json!({ "code": "123456" }))
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(res).await;
+    assert_eq!(body["message"], "2fa-not-enabled");
+
+    app.cleanup_user(user.id).await;
+}
+
+#[tokio::test]
+async fn regenerate_recovery_codes_rejects_pat() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    let enabled = app.enable_2fa(&user).await;
+
+    let tenant_id = insert_tenant(&app.state.db, user.id).await;
+    let pat = app
+        .insert_pat(user.id, tenant_id, vec![Scope::Api], None)
+        .await;
+
+    let me = app.get_with_bearer("/v1/personal_tokens/me", &pat).await;
+    assert_eq!(me.status(), StatusCode::OK);
+
+    let code = current_totp_code(
+        &enabled.totp_secret,
+        &app.state.settings.totp_issuer,
+        &user.email,
+    );
+    let res = app
+        .post_json_with_bearer(REGENERATE, serde_json::json!({ "code": code }), &pat)
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    let body = json_body(res).await;
+    assert_eq!(body["message"], "forbidden");
+
+    app.cleanup_user(user.id).await;
 }
