@@ -14,8 +14,8 @@ use sea_orm::{
 
 use crate::custom_fields::ensure_required_custom_fields;
 use crate::error::AppError;
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::task_activities::record_activity;
-use crate::task_events::{TaskEvent, TaskEventContext, dispatch};
 use entity::{project_statuses, task_assignees, tasks};
 use payload::tasks::{ASSIGNEES_NOT_DONE, COMPLETION_NOT_REQUIRED, TASK_ALREADY_DONE};
 
