@@ -1,8 +1,6 @@
 use crate::common::{TestApp, TestTenantProject, unique_installation_id};
 use axum::http::StatusCode;
-use backend::utils::github::sync::{
-    apply_issue_event, import_project, mark_pending_push, push_task,
-};
+use backend::utils::github::sync::{apply_issue_event, import_project, push_task};
 use entity::{
     forge_integrations, github_issue_links, project_statuses, task_activities, task_assignees,
     tasks,
@@ -11,9 +9,28 @@ use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
     QueryFilter, QueryOrder, Statement,
 };
+use service::events::task::{TaskEvent, TaskEventContext, dispatch};
 use uuid::Uuid;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// 利用者の保存と同じに、書き戻しの要求を立てる（リンクがあれば true）。
+async fn mark_pending_push(
+    db: &sea_orm::DatabaseConnection,
+    task_id: Uuid,
+) -> Result<bool, service::error::AppError> {
+    let task = tasks::Entity::find_by_id(task_id)
+        .one(db)
+        .await?
+        .expect("task");
+    let ctx = TaskEventContext {
+        project_id: task.project_id,
+        task_id,
+        actor_id: None,
+        notify: false,
+    };
+    Ok(dispatch(db, &ctx, TaskEvent::Updated).await?.pending_push)
+}
 
 const REPO_OWNER: &str = "acme";
 const REPO_NAME: &str = "backend";

@@ -281,15 +281,26 @@ impl Fx {
     async fn edit_task(&self, title: &str, body: &str, status: Uuid) -> Uuid {
         let task = self.only_task().await;
         let id = task.id;
+        let ctx = service::events::task::TaskEventContext {
+            project_id: task.project_id,
+            task_id: id,
+            actor_id: None,
+            notify: false,
+        };
         let mut active: tasks::ActiveModel = task.into();
         active.title = Set(title.into());
         active.description = Set(Some(body.into()));
         active.status_id = Set(status);
         active.update(&self.app.state.db).await.expect("edit task");
         assert!(
-            service::github::sync::mark_pending_push(&self.app.state.db, id)
-                .await
-                .expect("mark")
+            service::events::task::dispatch(
+                &self.app.state.db,
+                &ctx,
+                service::events::task::TaskEvent::Updated
+            )
+            .await
+            .expect("mark")
+            .pending_push
         );
         id
     }

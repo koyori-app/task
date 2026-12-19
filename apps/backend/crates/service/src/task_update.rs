@@ -503,7 +503,13 @@ pub async fn update_task(
     if let Some(ref values) = payload.custom_field_values {
         upsert_task_custom_field_values(&txn, project_id, task_id, values).await?;
     }
-    let linked = crate::github::sync::mark_pending_push(&txn, task_id).await?;
+    let ctx = TaskEventContext {
+        project_id,
+        task_id,
+        actor_id: Some(actor_id),
+        notify: true,
+    };
+    let linked = dispatch(&txn, &ctx, TaskEvent::Updated).await?.pending_push;
     txn.commit().await?;
     Ok((updated, linked))
 }
@@ -674,7 +680,7 @@ pub async fn bulk_update_one(
         dispatch_label_diff(&txn, &ctx, &before_labels, &after_labels).await?;
     }
 
-    let linked = crate::github::sync::mark_pending_push(&txn, task_id).await?;
+    let linked = dispatch(&txn, &ctx, TaskEvent::Updated).await?.pending_push;
     txn.commit().await?;
     Ok(linked)
 }

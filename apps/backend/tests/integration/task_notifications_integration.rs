@@ -1,8 +1,9 @@
 use crate::common::TestApp;
 use axum::http::StatusCode;
 use entity::scopes::Scope;
-use sea_orm::EntityTrait;
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::Value;
+use service::events::task::{TaskEvent, TaskEventContext, dispatch};
 
 #[tokio::test]
 async fn task_notifications_integration_suite() {
@@ -1601,13 +1602,18 @@ async fn watcher_notifications_take_constant_queries() {
     .await;
 
     app.clear_sql_log();
-    service::notifications::notify_status_changed(
+    dispatch(
         &app.state.db,
-        tp.project_id,
-        task_id,
-        Some(owner.id),
-        "Todo",
-        "Done",
+        &TaskEventContext {
+            project_id: tp.project_id,
+            task_id,
+            actor_id: Some(owner.id),
+            notify: true,
+        },
+        TaskEvent::StatusChanged {
+            from: "Todo".into(),
+            to: "Done".into(),
+        },
     )
     .await
     .expect("notify");
@@ -1641,17 +1647,32 @@ async fn mentions_to_many_users_are_chunked_and_rolled_back_together() {
     let mut users = bulk_users(&app, owner.id, 1001).await;
     users.push(users[0]);
 
-    let notified = service::notifications::notify_description_mentioned(
+    dispatch(
         &app.state.db,
-        tp.project_id,
-        task_id,
-        &users,
-        owner.id,
+        &TaskEventContext {
+            project_id: tp.project_id,
+            task_id,
+            actor_id: Some(owner.id),
+            notify: true,
+        },
+        TaskEvent::DescriptionMentioned { mentioned: &users },
     )
     .await
     .expect("notify");
-    assert_eq!(notified.len(), 1001, "二重の名指しは 1 回");
-    assert_eq!(notified, users[..1001], "入力の順");
+    // 行数（二重の名指しは 1 回）は下の count で見る。ここは届いた人の集合
+    let notified: std::collections::HashSet<uuid::Uuid> = entity::notifications::Entity::find()
+        .filter(entity::notifications::Column::TaskId.eq(task_id))
+        .all(&app.state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.user_id)
+        .collect();
+    assert_eq!(
+        notified,
+        users[..1001].iter().copied().collect(),
+        "名指しした全員に届く"
+    );
     let count = |table: &'static str| {
         let db = app.state.db.clone();
         async move {
@@ -1683,12 +1704,15 @@ async fn mentions_to_many_users_are_chunked_and_rolled_back_together() {
     let txn = app.state.db.begin().await.unwrap();
     let mut bad = users[..5].to_vec();
     bad.push(uuid::Uuid::new_v4());
-    let result = service::notifications::notify_description_mentioned(
+    let result = dispatch(
         &txn,
-        tp2.project_id,
-        task2,
-        &bad,
-        owner.id,
+        &TaskEventContext {
+            project_id: tp2.project_id,
+            task_id: task2,
+            actor_id: Some(owner.id),
+            notify: true,
+        },
+        TaskEvent::DescriptionMentioned { mentioned: &bad },
     )
     .await;
     assert!(result.is_err(), "外部キー違反で失敗する");

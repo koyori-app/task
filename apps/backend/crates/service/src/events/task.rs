@@ -1,22 +1,24 @@
 //! タスクの出来事と、その副作用の振り分け（docs/dev/design/domain-events.md）。
 
 use chrono::{DateTime, FixedOffset, NaiveDate, Utc};
-use entity::{task_comments, tasks, users};
+use entity::{github_issue_links, task_comments, tasks, users};
 use payload::task_activities::{
     ActivityEvent, CommitActivity, IssueActivity, PullRequestActivity, PullRequestRefActivity,
 };
 use payload::tasks::AssigneeInput;
-use sea_orm::{ActiveEnum, ConnectionTrait, EntityTrait, prelude::Uuid};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ActiveEnum, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, prelude::Uuid};
 
+use super::activity::{record_activity, record_activity_once};
+use super::notify::{
+    notify_assigned, notify_comment_added, notify_description_mentioned, notify_mentioned,
+    notify_status_changed,
+};
+use super::webhook::emit;
 use crate::error::AppError;
 use crate::forge::commits::COMMIT_LINKED_EVENT;
 use crate::forge::merge_effects::{MERGE_EFFECTS_ACKNOWLEDGED_EVENT, PULL_REQUEST_MERGED_EVENT};
 use crate::forge::pull_requests::PULL_REQUEST_LINKED_EVENT;
-use crate::notifications::{
-    notify_assigned, notify_comment_added, notify_description_mentioned, notify_mentioned,
-    notify_status_changed,
-};
-use crate::task_activities::{record_activity, record_activity_once};
 use crate::webhooks;
 
 /// タスクに起きた出来事。変更した側はこれを作って `dispatch` に渡すだけで、
@@ -140,6 +142,9 @@ pub enum TaskEvent<'a> {
     },
     /// マージ時の副作用を実行しないまま確認済みにした
     MergeEffectsAcknowledged(PullRequestRefActivity),
+    /// 題・本文・完了のどれかを変えうる保存をした。記録も通知も無く、
+    /// 連携先の Issue への書き戻しの要求だけを立てる
+    Updated,
 }
 
 impl TaskEvent<'_> {
@@ -148,7 +153,7 @@ impl TaskEvent<'_> {
     fn activity(&self) -> Option<ActivityEvent> {
         Some(match self.clone() {
             Self::Created { .. } => ActivityEvent::TaskCreated {},
-            Self::DescriptionMentioned { .. } => return None,
+            Self::DescriptionMentioned { .. } | Self::Updated => return None,
             Self::RelationAdded {
                 relation_type,
                 target_seq_id,
@@ -257,7 +262,8 @@ impl TaskEvent<'_> {
             | Self::CommentDeleted { .. }
             | Self::IssueImported(_)
             | Self::IssueSynced(_)
-            | Self::PullRequestUnlinked(_) => return None,
+            | Self::PullRequestUnlinked(_)
+            | Self::Updated => return None,
         };
         Some(format!("{event_type}:{source_id}:{task_id}"))
     }
@@ -274,13 +280,24 @@ pub struct TaskEventContext {
     pub notify: bool,
 }
 
+/// `dispatch` の結果。
+#[derive(Debug, Clone, Copy)]
+pub struct Dispatched {
+    /// 書き戻しの要求を立てた。確定の後で書き戻しのジョブを登録してよい
+    /// （`TaskEvent::Updated` を渡し、タスクに連携先の Issue があるときだけ true）
+    pub pending_push: bool,
+}
+
 /// 呼び出し側のトランザクション内で呼ぶ。DB への書き込みだけを行う
 /// （ジョブの登録や外部への通信は、コミット後に呼び出し側が行う）。
 pub async fn dispatch<C: ConnectionTrait>(
     txn: &C,
     ctx: &TaskEventContext,
     event: TaskEvent<'_>,
-) -> Result<(), AppError> {
+) -> Result<Dispatched, AppError> {
+    let mut dispatched = Dispatched {
+        pending_push: false,
+    };
     // 作成だけは記録が通知の後になるので、その腕の中で書く
     if !matches!(event, TaskEvent::Created { .. }) {
         record(txn, ctx, &event).await?;
@@ -319,7 +336,7 @@ pub async fn dispatch<C: ConnectionTrait>(
                 }
             }
             record(txn, ctx, &event).await?;
-            webhooks::emit(
+            emit(
                 txn,
                 ctx.project_id,
                 actor_id,
@@ -396,7 +413,7 @@ pub async fn dispatch<C: ConnectionTrait>(
                 .one(txn)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("comment author {} has no user row", author_id))?;
-            webhooks::emit(
+            emit(
                 txn,
                 ctx.project_id,
                 author_id,
@@ -453,8 +470,32 @@ pub async fn dispatch<C: ConnectionTrait>(
         | TaskEvent::PullRequestUnlinked(_)
         | TaskEvent::PullRequestMerged { .. }
         | TaskEvent::MergeEffectsAcknowledged(_) => {}
+        TaskEvent::Updated => {
+            dispatched.pending_push = mark_pending_push(txn, ctx.task_id).await?;
+        }
     }
-    Ok(())
+    Ok(dispatched)
+}
+
+/// 書き戻しの要求を、変更と同じトランザクションで立てる（リンクがあれば `true`）。
+///
+/// 確定後のジョブの登録に失敗しても要求は失われない
+/// （`github::sync::find_pending_push_tasks` のスイープが拾う）。
+async fn mark_pending_push<C: ConnectionTrait>(
+    db: &C,
+    task_id: Uuid,
+) -> Result<bool, sea_orm::DbErr> {
+    let result = github_issue_links::Entity::update_many()
+        .col_expr(github_issue_links::Column::PendingPush, Expr::value(true))
+        // push_task の条件付き更新が「読み取った後に立った要求」を見分けられるよう版として進める。
+        .col_expr(
+            github_issue_links::Column::UpdatedAt,
+            Expr::value(chrono::Utc::now()),
+        )
+        .filter(github_issue_links::Column::TaskId.eq(task_id))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected > 0)
 }
 
 async fn record<C: ConnectionTrait>(
@@ -463,13 +504,11 @@ async fn record<C: ConnectionTrait>(
     event: &TaskEvent<'_>,
 ) -> Result<(), AppError> {
     if let Some(activity) = event.activity() {
-        let (event_type, payload) = activity.into_row();
         match event.dedupe_key(ctx.task_id) {
             Some(key) => {
-                record_activity_once(txn, ctx.task_id, ctx.actor_id, &event_type, payload, &key)
-                    .await?
+                record_activity_once(txn, ctx.task_id, ctx.actor_id, &activity, &key).await?
             }
-            None => record_activity(txn, ctx.task_id, ctx.actor_id, &event_type, payload).await?,
+            None => record_activity(txn, ctx.task_id, ctx.actor_id, &activity).await?,
         }
     }
     Ok(())
@@ -736,6 +775,9 @@ mod tests {
         let none = TaskEvent::DescriptionMentioned { mentioned: &[id] };
         assert!(none.activity().is_none());
         assert!(none.dedupe_key(id).is_none());
+        // 保存は書き戻しの要求だけで、記録を持たない
+        assert!(TaskEvent::Updated.activity().is_none());
+        assert!(TaskEvent::Updated.dedupe_key(id).is_none());
     }
 
     // 連携の payload の形は `payload::task_activities` の試験が固定する。ここは種別と鍵の綴りを見る

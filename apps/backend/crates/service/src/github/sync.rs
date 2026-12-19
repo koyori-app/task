@@ -438,27 +438,6 @@ pub async fn import_project(
     Ok(imported)
 }
 
-/// タスク更新トランザクション内で書き戻し要求を記録する（リンクがあれば `true`）。
-///
-/// タスクの更新と同じトランザクションで pending_push を立てることで、コミット後の
-/// ジョブ登録に失敗しても要求自体は失われない（[`find_pending_push_tasks`] のスイープが拾う）。
-pub async fn mark_pending_push<C: ConnectionTrait>(
-    db: &C,
-    task_id: Uuid,
-) -> Result<bool, sea_orm::DbErr> {
-    let result = github_issue_links::Entity::update_many()
-        .col_expr(github_issue_links::Column::PendingPush, Expr::value(true))
-        // push_task の条件付き更新が「読み取った後に立った要求」を見分けられるよう版として進める。
-        .col_expr(
-            github_issue_links::Column::UpdatedAt,
-            Expr::value(chrono::Utc::now()),
-        )
-        .filter(github_issue_links::Column::TaskId.eq(task_id))
-        .exec(db)
-        .await?;
-    Ok(result.rows_affected > 0)
-}
-
 /// 書き戻し待ちラベルの付いたタスク ID 一覧（ジョブ登録失敗の取りこぼしを掃くスイープ用）。
 pub async fn find_pending_push_tasks(db: &DatabaseConnection) -> Result<Vec<Uuid>, sea_orm::DbErr> {
     Ok(github_issue_links::Entity::find()

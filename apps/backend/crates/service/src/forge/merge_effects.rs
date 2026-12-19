@@ -153,16 +153,16 @@ pub async fn apply_merge_effects(
         active.update(&txn).await?;
         // 通常のタスク更新と同じく、取り込み元 Issue への書き戻し要求を同じトランザクションで残す。
         // コミット後に積めなくても、印が残るのでスイープが拾う
-        if crate::github::sync::mark_pending_push(&txn, task_id).await? {
-            pending_push.push(task_id);
-        }
-
         let ctx = TaskEventContext {
             project_id: task_project_id,
             task_id,
             actor_id: None,
             notify: true,
         };
+        if dispatch(&txn, &ctx, TaskEvent::Updated).await?.pending_push {
+            pending_push.push(task_id);
+        }
+
         dispatch(
             &txn,
             &ctx,

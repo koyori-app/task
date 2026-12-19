@@ -2,7 +2,7 @@
 //!
 //! 通知の行そのものが送信待ちの行列（outbox）で、`email_queued_at` が立っていて
 //! `emailed_at` が NULL の行を拾って送る。立てるのは
-//! `service::notifications::create_notification`（`notification_settings.email_events`）。
+//! `service::events::notify`（`notification_settings.email_events`）。
 //!
 //! ponytail: apalis ではなくループにしたのは、通知を作る service から apalis へは積めない
 //! （依存の向きが service → job）ため。待ちが 1 周（30 秒 × 50 件）で捌けなくなったら

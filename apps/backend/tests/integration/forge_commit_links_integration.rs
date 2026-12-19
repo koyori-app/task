@@ -910,12 +910,18 @@ async fn push_links_each_reference_within_the_tenant() {
 
     // 手で行う操作の履歴は dedupe_key が NULL のままで、同じ操作を 2 回すれば 2 行積まれる
     for _ in 0..2 {
-        service::task_activities::record_activity(
+        service::events::task::dispatch(
             &app.state.db,
-            task1,
-            Some(fx.owner_id),
-            "status_changed",
-            serde_json::json!({ "to": "Todo" }),
+            &service::events::task::TaskEventContext {
+                project_id: fx.tp.project_id,
+                task_id: task1,
+                actor_id: Some(fx.owner_id),
+                notify: false,
+            },
+            service::events::task::TaskEvent::StatusChanged {
+                from: "Backlog".into(),
+                to: "Todo".into(),
+            },
         )
         .await
         .expect("record manual activity");

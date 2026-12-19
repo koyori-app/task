@@ -26,9 +26,8 @@ use common::cache::redis::RedisConnection;
 use common::error::AppError;
 use common::notifications::TYPE_DEADLINE_SOON;
 use entity::{notifications, project_statuses, projects, task_assignees, task_watchers, tasks};
-use service::notifications::{
-    BatchNotification, create_notifications_if_enabled, notifiable_user_ids,
-};
+use service::events::notify::{BatchNotification, notify_deadline_soon};
+use service::notifications::notifiable_user_ids;
 
 use crate::JobState;
 
@@ -129,7 +128,7 @@ pub async fn run_sweeper(state: JobState, mut shutdown: watch::Receiver<bool>) {
 /// 対象のタスクは判定時刻 `now` を固定したまま、id の順に [`PAGE_SIZE`] 件ずつ読む（TASK-629）。
 /// 頁の大きさを変えて撃つときは [`send_at_paged`]。
 /// 頁ごとに、担当者・ウォッチャー・送信済みの通知をタスクの id でまとめて読み、通知できる利用者は
-/// プロジェクトごとに一度だけ読む。通知設定と作成は [`create_notifications_if_enabled`] がまとめる。
+/// プロジェクトごとに一度だけ読む。通知設定と作成は [`notify_deadline_soon`] がまとめる。
 pub async fn send_at<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<u64, AppError> {
     send_at_paged(db, now, PAGE_SIZE).await
 }
@@ -258,7 +257,7 @@ async fn send_page<C: ConnectionTrait>(
 
     let mut sent = 0;
     for (project_id, items) in by_project {
-        sent += create_notifications_if_enabled(db, project_id, TYPE_DEADLINE_SOON, items).await?;
+        sent += notify_deadline_soon(db, project_id, items).await?;
     }
     Ok(sent)
 }

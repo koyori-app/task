@@ -1,62 +1,7 @@
-use sea_orm::entity::prelude::Json;
-use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    Statement, prelude::Uuid,
-};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, prelude::Uuid};
 
 use crate::error::AppError;
-use entity::{labels, project_statuses, task_activities, task_labels, tasks};
-
-pub async fn record_activity<C: ConnectionTrait>(
-    db: &C,
-    task_id: Uuid,
-    user_id: Option<Uuid>,
-    event_type: &str,
-    payload: Json,
-) -> Result<(), AppError> {
-    task_activities::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        task_id: Set(task_id),
-        user_id: Set(user_id),
-        event_type: Set(event_type.to_string()),
-        payload: Set(payload),
-        created_at: Set(chrono::Utc::now().into()),
-        dedupe_key: Set(None),
-    }
-    .insert(db)
-    .await?;
-    Ok(())
-}
-
-/// 連携由来の出来事を、同じ `dedupe_key` につき 1 回だけ積む
-/// （docs/dev/features/tasks/github-tasks/index.md の「アクティビティ」）。
-///
-/// 既存行を数えて判定しない。並行する 2 つの処理の事前確認はすれ違うが、UNIQUE はすれ違わない。
-pub async fn record_activity_once<C: ConnectionTrait>(
-    db: &C,
-    task_id: Uuid,
-    user_id: Option<Uuid>,
-    event_type: &str,
-    payload: Json,
-    dedupe_key: &str,
-) -> Result<(), AppError> {
-    db.execute_raw(Statement::from_sql_and_values(
-        db.get_database_backend(),
-        "INSERT INTO task_activities (id, task_id, user_id, event_type, payload, created_at, dedupe_key)
-         VALUES ($1, $2, $3, $4, $5, now(), $6)
-         ON CONFLICT (dedupe_key) DO NOTHING",
-        [
-            Uuid::new_v4().into(),
-            task_id.into(),
-            user_id.into(),
-            event_type.into(),
-            payload.into(),
-            dedupe_key.into(),
-        ],
-    ))
-    .await?;
-    Ok(())
-}
+use entity::{labels, project_statuses, task_labels, tasks};
 
 pub async fn status_name<C: ConnectionTrait>(db: &C, status_id: Uuid) -> Result<String, AppError> {
     project_statuses::Entity::find_by_id(status_id)
