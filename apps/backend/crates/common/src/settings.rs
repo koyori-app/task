@@ -326,7 +326,7 @@ impl Settings {
     pub fn require_github_app(&self) -> Result<&GithubAppSettings, crate::error::AppError> {
         self.github_app
             .as_ref()
-            .ok_or(crate::error::AppError::NotFound)
+            .ok_or(crate::error::AppError::FeatureDisabled)
     }
 
     pub fn forgejo_enabled(&self) -> bool {

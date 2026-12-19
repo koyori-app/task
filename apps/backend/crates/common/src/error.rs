@@ -53,6 +53,8 @@ pub enum AppError {
     /// 429 に `Retry-After: <秒>` を添える。
     #[error("too many requests")]
     TooManyRequestsRetryAfter(u64),
+    #[error("feature disabled")]
+    FeatureDisabled,
 }
 
 impl From<sea_orm::DbErr> for AppError {
@@ -153,6 +155,13 @@ impl IntoResponse for AppError {
                 }),
             )
                 .into_response(),
+            AppError::FeatureDisabled => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ServerError {
+                    message: "feature-disabled".into(),
+                }),
+            )
+                .into_response(),
         }
     }
 }
@@ -192,7 +201,12 @@ mod tests {
     #[test]
     fn expected_errors_are_not_captured() {
         let events = sentry::test::with_captured_events(|| {
-            for error in [AppError::NotFound, AppError::Forbidden, AppError::Conflict] {
+            for error in [
+                AppError::NotFound,
+                AppError::Forbidden,
+                AppError::Conflict,
+                AppError::FeatureDisabled,
+            ] {
                 let _ = error.into_response();
             }
         });

@@ -142,6 +142,18 @@ function isNotFound(error: unknown): boolean {
   return error instanceof OpenApiVueQueryError && error.response?.status === 404;
 }
 
+function isGithubAppDisabled(error: unknown): boolean {
+  if (isNotFound(error)) return true;
+  if (!(error instanceof OpenApiVueQueryError) || error.response?.status !== 503) return false;
+  const body = error.error;
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    'message' in body &&
+    (body as { message?: unknown }).message === 'feature-disabled'
+  );
+}
+
 // Forgejo を設定していない環境では 404 になり、カードを出さない
 const forgejoQuery = useQuery(
   computed(() => ({
@@ -645,8 +657,8 @@ async function confirmDisconnect() {
       連携状態を読み込み中…
     </p>
 
-    <!-- GitHub App を設定していない環境は 404。GitHub の欄ごと出さない -->
-    <template v-else-if="isNotFound(integrationQuery.error.value)" />
+    <!-- GitHub App を設定していない環境は 503（feature-disabled、旧 404）。GitHub の欄ごと出さない -->
+    <template v-else-if="isGithubAppDisabled(integrationQuery.error.value)" />
 
     <div v-else-if="integrationQuery.isError.value" class="flex items-center gap-3">
       <p role="alert" class="text-sm text-destructive">連携状態を取得できませんでした</p>
@@ -936,7 +948,7 @@ async function confirmDisconnect() {
       </p>
     </div>
 
-    <!-- GitHub の取得の成否（未設定の 404 や一時的な障害）に関わらず出す -->
+    <!-- GitHub の取得の成否（未設定の 503 / 旧 404 や一時的な障害）に関わらず出す -->
     <ForgejoIntegrationCard
       v-if="forgejoIntegration"
       class="mt-3"

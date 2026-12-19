@@ -3646,3 +3646,69 @@ async fn project_admin_disconnect_scenarios(app: &mut TestApp, mock_server: &Moc
     }
     app.reset_session_client();
 }
+
+/// GitHub App 未設定の環境では 404 ではなく 503 (`feature-disabled`) を返す（TASK-30）。
+/// 修正前の main では `require_github_app()` が `AppError::NotFound` (404) を返すため fail する。
+#[serial_test::serial]
+#[tokio::test]
+async fn github_app_disabled_returns_503() {
+    async fn assert_disabled(response: reqwest::Response, label: &str, expect_no_store: bool) {
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{label}: expected 503 Service Unavailable"
+        );
+        assert!(
+            response.headers().get("retry-after").is_none(),
+            "{label}: Retry-After must not be set"
+        );
+        if expect_no_store {
+            let cache_control = response
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                cache_control,
+                Some("no-store"),
+                "{label}: Cache-Control must be no-store"
+            );
+        }
+        let body: serde_json::Value = response.json().await.expect("error json body");
+        assert_eq!(
+            body,
+            serde_json::json!({ "message": "feature-disabled" }),
+            "{label}: unexpected response body"
+        );
+    }
+
+    let mut app = TestApp::new_without_github().await;
+
+    // 署名検証より先に未設定で 503 になる。
+    let webhook = app
+        .post_json("/v1/github/webhook", serde_json::json!({}))
+        .await;
+    assert_disabled(webhook, "POST /v1/github/webhook", false).await;
+
+    let user = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(user.id).await;
+    app.login_session(&user.email, &user.password).await;
+
+    let integration = app.get_with_session(&integration_path(&tp)).await;
+    assert_disabled(integration, "GET /github/integration", false).await;
+
+    let install = app.get_with_session(&install_path(&tp)).await;
+    assert_disabled(install, "GET /github/install", false).await;
+
+    let callback = app
+        .get_with_session(&callback_path("unused-state", 12345))
+        .await;
+    assert_disabled(callback, "GET /v1/github/callback", false).await;
+
+    let sha = "a".repeat(40);
+    let snippet_url =
+        format!("/v1/github/snippet?owner=acme&repo=demo&sha={sha}&path=src/lib.rs&start=1&end=5");
+    let snippet = app.get_with_session(&snippet_url).await;
+    assert_disabled(snippet, "GET /v1/github/snippet", true).await;
+
+    app.cleanup_user(user.id).await;
+}

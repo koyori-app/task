@@ -17,7 +17,7 @@ use crate::extractors::{AuthUser, has_tenant_access};
 use crate::handlers::project_members::{
     ProjectAdminGround, project_admin_ground, require_project_admin,
 };
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, GithubAppDisabled};
 use crate::settings::GithubAppSettings;
 use job::github_issue_sync::{self, GithubIssueSyncJob};
 use job::github_webhook::{self, GithubWebhookJob};
@@ -200,6 +200,7 @@ pub fn verify_webhook_signature(secret: &str, signature_header: &str, body: &[u8
     responses(
         (status = 200, body = GithubInstallUrlResponse, description = "GitHub インストール URL"),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn start_github_install(
@@ -246,6 +247,7 @@ pub async fn start_github_install(
     responses(
         (status = 200, body = GithubInstallUrlResponse, description = "GitHub のユーザー認可 URL"),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn start_github_authorize(
@@ -272,6 +274,7 @@ pub async fn start_github_authorize(
         (status = 302, description = "設定画面へリダイレクト"),
         (status = 400, description = "無効な state / setup_action=request"),
         (status = 403, description = "ユーザー不一致"),
+        GithubAppDisabled,
     )
 )]
 pub async fn github_callback(
@@ -904,7 +907,11 @@ fn select_token_from_headers(headers: &HeaderMap) -> Result<&str, AppError> {
         ("project_id" = Uuid, Path),
         ("X-Github-Select-Token" = String, Header),
     ),
-    responses((status = 200, body = GithubRepositoriesResponse, description = "リポジトリ一覧"), CrudErrors)
+    responses(
+        (status = 200, body = GithubRepositoriesResponse, description = "リポジトリ一覧"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn list_github_repositories(
     State(state): State<AppState>,
@@ -945,7 +952,11 @@ pub async fn list_github_repositories(
         ("project_id" = Uuid, Path),
     ),
     request_body = GithubConnectRequest,
-    responses((status = 204, description = "連携完了"), CrudErrors)
+    responses(
+        (status = 204, description = "連携完了"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn connect_github_repository(
     State(state): State<AppState>,
@@ -1046,7 +1057,11 @@ pub async fn connect_github_repository(
         ("tenant_id" = Uuid, Path),
         ("project_id" = Uuid, Path),
     ),
-    responses((status = 200, body = GithubReusableInstallationsResponse, description = "再利用できるインストール一覧"), CrudErrors)
+    responses(
+        (status = 200, body = GithubReusableInstallationsResponse, description = "再利用できるインストール一覧"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn list_reusable_github_installations(
     State(state): State<AppState>,
@@ -1104,6 +1119,7 @@ pub async fn list_reusable_github_installations(
         (status = 200, body = GithubReuseResponse, description = "選択トークン"),
         (status = 410, description = "インストールが GitHub 側で削除済み", body = ServerError),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn reuse_github_installation(
@@ -1221,7 +1237,11 @@ async fn resolve_authorize_token(
         ("project_id" = Uuid, Path),
         ("X-Github-Authorize-Token" = String, Header),
     ),
-    responses((status = 200, body = GithubAuthorizedInstallationsResponse, description = "利用者が見えるインストール一覧"), CrudErrors)
+    responses(
+        (status = 200, body = GithubAuthorizedInstallationsResponse, description = "利用者が見えるインストール一覧"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn list_authorized_github_installations(
     State(state): State<AppState>,
@@ -1266,6 +1286,7 @@ pub async fn list_authorized_github_installations(
         (status = 200, body = GithubReuseResponse, description = "選択トークン"),
         (status = 410, description = "インストールが GitHub 側で削除済み", body = ServerError),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn select_authorized_github_installation(
@@ -1406,6 +1427,7 @@ pub async fn select_authorized_github_installation(
     responses(
         (status = 200, description = "受信成功"),
         (status = 403, description = "署名不一致"),
+        GithubAppDisabled,
     )
 )]
 pub async fn github_webhook(
@@ -1539,7 +1561,11 @@ pub async fn github_webhook(
         ("tenant_id" = Uuid, Path),
         ("project_id" = Uuid, Path),
     ),
-    responses((status = 200, body = GithubIntegrationResponse, description = "GitHub 連携の状態"), CrudErrors)
+    responses(
+        (status = 200, body = GithubIntegrationResponse, description = "GitHub 連携の状態"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn get_github_integration(
     State(state): State<AppState>,
@@ -1588,7 +1614,11 @@ pub async fn get_github_integration(
         ("tenant_id" = Uuid, Path),
         ("project_id" = Uuid, Path),
     ),
-    responses((status = 204, description = "解除完了"), CrudErrors)
+    responses(
+        (status = 204, description = "解除完了"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn delete_github_integration(
     State(state): State<AppState>,
@@ -1666,6 +1696,7 @@ pub async fn delete_github_integration(
         (status = 202, description = "取り込みジョブを登録しました"),
         (status = 409, description = "取り込みは既に実行中です", body = ServerError),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn import_github_issues(
