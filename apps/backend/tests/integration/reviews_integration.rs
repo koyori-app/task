@@ -4068,3 +4068,161 @@ async fn concurrent_deferrals_create_one_task() {
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
 }
+
+// ---- 繰り延べ先タスクの移す先と完了の時刻（TASK-780） ----
+
+async fn mismatched(fx: &Fixture) -> i64 {
+    crate::task_update_concurrency_integration::mismatched_completion(&fx.app, fx.project_id).await
+}
+
+async fn add_done_b(fx: &Fixture) -> Uuid {
+    crate::common::insert_status(
+        &fx.app.state.db,
+        Uuid::new_v4(),
+        fx.project_id,
+        "Done B",
+        "#888888",
+        2,
+        project_statuses::StatusCategory::Done,
+        false,
+        false,
+    )
+    .await
+    .expect("insert status")
+    .id
+}
+
+/// 繰り延べを、既定のステータスを完了に変える操作と重ねると、繰り延べ先タスクに `completed_at` が入る。
+/// 取り消しを、既定の完了を未完了に変える操作と重ねると、付け替わった先の完了ステータスへ移る
+#[tokio::test]
+async fn deferral_transitions_overlapping_a_category_change_keep_completed_at_in_step() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let todo = status_id_of(&fx, "Todo").await;
+    let done = status_id_of(&fx, "Done").await;
+    let done_b = add_done_b(&fx).await;
+
+    // 繰り延べ × 既定のステータスを完了へ
+    let (_, held_finding) = submit_round(&fx, 760, "low", "止める側").await;
+    let held = deferred_task_of(transition(&fx, &held_finding, "deferred").await).await;
+    let (_, finding) = submit_round(&fx, 761, "low", "繰り延べる側").await;
+    let (changed, res) = crate::task_update_concurrency_integration::overlap(
+        &fx.app,
+        held,
+        || {
+            crate::task_update_concurrency_integration::change_category(
+                &fx.app,
+                fx.project_id,
+                todo,
+                "done",
+            )
+        },
+        || transition(&fx, &finding, "deferred"),
+    )
+    .await;
+    changed.expect("category change");
+    let task = deferred_task_of(res).await;
+    let row = task_row(&fx, task).await;
+    assert_eq!(row.status_id, todo);
+    assert!(row.completed_at.is_some());
+    assert_eq!(mismatched(&fx).await, 0);
+
+    // 取り消し × 既定の完了を未完了へ。既定のステータスは未完了へ戻しておく
+    crate::task_update_concurrency_integration::change_category(
+        &fx.app,
+        fx.project_id,
+        todo,
+        "todo",
+    )
+    .await
+    .expect("restore todo");
+    assert_eq!(
+        transition(&fx, &held_finding, "open").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(task_row(&fx, held).await.status_id, done);
+    let (changed, res) = crate::task_update_concurrency_integration::overlap(
+        &fx.app,
+        held,
+        || {
+            crate::task_update_concurrency_integration::change_category(
+                &fx.app,
+                fx.project_id,
+                done,
+                "todo",
+            )
+        },
+        || transition(&fx, &finding, "open"),
+    )
+    .await;
+    changed.expect("category change");
+    assert_eq!(res.status(), StatusCode::OK);
+    let row = task_row(&fx, task).await;
+    assert_eq!(row.status_id, done_b);
+    assert!(row.completed_at.is_some());
+    assert_eq!(mismatched(&fx).await, 0);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 既定のステータスの区分が `done` のプロジェクトで繰り延べ・再繰り延べると `completed_at` が入る。
+/// 既に完了に居る繰り延べ先タスクを取り消しても、`completed_at` は前の値を保つ
+#[tokio::test]
+async fn deferred_tasks_take_completed_at_from_the_status_they_move_to() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let todo = status_id_of(&fx, "Todo").await;
+    let done = status_id_of(&fx, "Done").await;
+
+    // 完了に居る繰り延べ先タスクの取り消し
+    let (_, finding) = submit_round(&fx, 762, "low", "完了済み").await;
+    let task = deferred_task_of(transition(&fx, &finding, "deferred").await).await;
+    let earlier: chrono::DateTime<chrono::FixedOffset> =
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+    let mut active: tasks::ActiveModel = task_row(&fx, task).await.into();
+    active.status_id = Set(done);
+    active.completed_at = Set(Some(earlier));
+    active
+        .update(&fx.app.state.db)
+        .await
+        .expect("complete task");
+    assert_eq!(
+        transition(&fx, &finding, "open").await.status(),
+        StatusCode::OK
+    );
+    let row = task_row(&fx, task).await;
+    assert_eq!(row.status_id, done);
+    assert_eq!(row.completed_at, Some(earlier));
+
+    // 既定のステータスを完了の区分にする
+    crate::task_update_concurrency_integration::change_category(
+        &fx.app,
+        fx.project_id,
+        todo,
+        "done",
+    )
+    .await
+    .expect("todo becomes done");
+    // 再繰り延べ（既定へ開き直す）と、新しい繰り延べ（既定で作る）
+    assert_eq!(
+        deferred_task_of(transition(&fx, &finding, "deferred").await).await,
+        task
+    );
+    let row = task_row(&fx, task).await;
+    assert_eq!(row.status_id, todo);
+    assert_eq!(
+        row.completed_at,
+        Some(earlier),
+        "完了のまま移るので値を保つ"
+    );
+    let (_, fresh) = submit_round(&fx, 763, "low", "新しい繰り延べ").await;
+    let created = deferred_task_of(transition(&fx, &fresh, "deferred").await).await;
+    let row = task_row(&fx, created).await;
+    assert_eq!(row.status_id, todo);
+    assert!(row.completed_at.is_some());
+    assert_eq!(mismatched(&fx).await, 0);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}

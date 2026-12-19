@@ -467,3 +467,70 @@ async fn several_statuses_of_a_category_move_tasks_to_the_first_by_position() {
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }
+
+/// レビュー待ちの先頭のステータスを完了に変える操作と重ねると、そこへは移らず、変更後の
+/// レビュー待ちの先頭へ移る（TASK-780）
+#[tokio::test]
+#[serial_test::serial]
+async fn ready_for_review_overlapping_a_category_change_skips_the_status_that_became_done() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let qa = crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        fx.tp.project_id,
+        "QA",
+        "#a855f7",
+        3,
+        project_statuses::StatusCategory::Review,
+        false,
+        false,
+    )
+    .await
+    .unwrap()
+    .id;
+    review_status(&app, fx.tp.project_id, "Done", 4, true).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let held = insert_task(&app, fx.tp.project_id, review, fx.owner_id, 2).await;
+    let body = format!("Closes {}-1", fx.key);
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        704,
+        "draft",
+        Some(&body),
+        "2026-12-01T10:00:00Z",
+    );
+    event["pull_request"]["draft"] = true.into();
+    deliver(&app, &fx, &event).await.unwrap();
+    event["action"] = "ready_for_review".into();
+    event["pull_request"]["draft"] = false.into();
+    event["pull_request"]["updated_at"] = "2026-12-01T10:00:01Z".into();
+
+    let (changed, delivered) = crate::task_update_concurrency_integration::overlap(
+        &app,
+        held,
+        || {
+            crate::task_update_concurrency_integration::change_category(
+                &app,
+                fx.tp.project_id,
+                review,
+                "done",
+            )
+        },
+        || deliver(&app, &fx, &event),
+    )
+    .await;
+    changed.expect("category change");
+    delivered.unwrap();
+    assert_eq!(status(&app, task).await, qa);
+    assert_eq!(
+        crate::task_update_concurrency_integration::mismatched_completion(&app, fx.tp.project_id)
+            .await,
+        0
+    );
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}

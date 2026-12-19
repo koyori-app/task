@@ -103,24 +103,25 @@ async fn require_integration(
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))
 }
 
-/// Issue の開閉状態に対応するステータスを引く。
-/// closed は既定の完了ステータス、open は既定ステータス。
-async fn resolve_status<C: ConnectionTrait>(
-    db: &C,
+/// Issue の開閉状態に対応するステータスを、タスク行より先に `FOR KEY SHARE` で取る。
+/// closed は既定の完了ステータス、open は既定ステータス。無ければ `None`（要るときだけ [`missing_status`]）
+async fn lock_resolved_status<C: ConnectionTrait>(
+    txn: &C,
     project_id: Uuid,
     closed: bool,
-) -> Result<project_statuses::Model, anyhow::Error> {
-    let status = if closed {
-        crate::statuses::default_done_status(db, project_id).await?
+) -> Result<Option<project_statuses::Model>, sea_orm::DbErr> {
+    if closed {
+        crate::statuses::lock_default_done_status(txn, project_id).await
     } else {
-        crate::statuses::default_status(db, project_id).await?
-    };
-    status.ok_or_else(|| {
-        anyhow::anyhow!(
-            "project {project_id} has no {} status",
-            if closed { "done" } else { "default" }
-        )
-    })
+        crate::statuses::lock_default_status(txn, project_id).await
+    }
+}
+
+fn missing_status(project_id: Uuid, closed: bool) -> anyhow::Error {
+    anyhow::anyhow!(
+        "project {project_id} has no {} status",
+        if closed { "done" } else { "default" }
+    )
 }
 
 /// ホストから読んだ Issue 1 件（PR は含めない）。
@@ -195,7 +196,7 @@ pub async fn lock_issue(
 
 /// [`apply_issue`] の本体。連携行の確認は呼び出し側が同じトランザクションで済ませておく。
 ///
-/// - タスク行 → リンク行の順に行ロックして並行適用を直列化する
+/// - 移す先のステータス行（KEY SHARE）→ タスク行 → リンク行の順に行ロックして並行適用を直列化する
 /// - `Snapshot` なら、Issue の `updated_at` が最後に適用した時刻以前のものを捨てる
 /// - 直前に同期した内容と同じなら、内容は触らず時刻と版だけ進める
 /// - 水位は後退させない
@@ -217,6 +218,8 @@ pub async fn apply_issue_in(
         .filter(github_issue_links::Column::GithubNumber.eq(issue.number))
         .one(txn)
         .await?;
+    // 移す先はタスク行より先に取る（ステータスの分類の変更と同じ向き）。ステータスを変えないときは使わない
+    let resolved = lock_resolved_status(txn, project_id, content.closed).await?;
     let link = match found {
         Some(found) => {
             tasks::Entity::find_by_id(found.task_id)
@@ -272,9 +275,9 @@ pub async fn apply_issue_in(
             .await?;
         // 完了から未完了へ戻すときは、担当者ごとの完了も消す（close 側は止めない）
         let reopened = !content.closed && current_status.as_ref().is_some_and(|s| s.is_done());
-        let status_id = match current_status {
-            Some(status) if status.is_done() == content.closed => task.status_id,
-            _ => resolve_status(txn, project_id, content.closed).await?.id,
+        let target = match current_status {
+            Some(status) if status.is_done() == content.closed => status,
+            _ => resolved.ok_or_else(|| missing_status(project_id, content.closed))?,
         };
         // 完了済みのまま再同期されたときに完了日時を上書きしない。
         let completed_at = task.completed_at;
@@ -286,12 +289,8 @@ pub async fn apply_issue_in(
         let mut active: tasks::ActiveModel = task.into();
         active.title = Set(content.title.clone());
         active.description = Set(after_description.clone());
-        active.status_id = Set(status_id);
-        active.completed_at = Set(if content.closed {
-            completed_at.or_else(|| Some(chrono::Utc::now().into()))
-        } else {
-            None
-        });
+        active.status_id = Set(target.id);
+        active.completed_at = Set(crate::statuses::completed_at_in(&target, completed_at));
         active.updated_at = Set(chrono::Utc::now().into());
         active.update(txn).await?;
         crate::task_description_revisions::record(
@@ -319,7 +318,7 @@ pub async fn apply_issue_in(
         link_active.update(txn).await?;
         (task_id, false)
     } else {
-        let status = resolve_status(txn, project_id, content.closed).await?;
+        let status = resolved.ok_or_else(|| missing_status(project_id, content.closed))?;
         let seq_id = crate::tasks::next_seq_id(txn, project_id).await?;
         let now = chrono::Utc::now();
         let task = tasks::ActiveModel {
@@ -344,7 +343,7 @@ pub async fn apply_issue_in(
             created_by: Set(integration.created_by()),
             created_at: Set(now.into()),
             updated_at: Set(now.into()),
-            completed_at: Set(content.closed.then(|| now.into())),
+            completed_at: Set(status.is_done().then(|| now.into())),
             deleted_at: Set(None),
         }
         .insert(txn)

@@ -103,11 +103,31 @@ pub async fn apply_merge_effects(
         state: "merged".into(),
         source: None,
     };
-    let mut pending_push = Vec::new();
-    for task_id in closes
+    let closing: Vec<Uuid> = closes
         .into_iter()
         .filter_map(|(task_id, closes)| closes.then_some(task_id))
-    {
+        .collect();
+    // 移す先（プロジェクトごとの既定の完了）を、タスク行より先に KEY SHARE で取る。
+    // タスク行を持ったまま外部キーの検査で既定の完了の行を待つと、分類の変更とデッドロックする
+    let mut done_by_project: BTreeMap<Uuid, Option<project_statuses::Model>> = BTreeMap::new();
+    if !closing.is_empty() {
+        let projects: BTreeSet<Uuid> = tasks::Entity::find()
+            .select_only()
+            .column(tasks::Column::ProjectId)
+            .filter(tasks::Column::Id.is_in(closing.clone()))
+            .into_tuple::<Uuid>()
+            .all(&txn)
+            .await?
+            .into_iter()
+            .collect();
+        for project_id in projects {
+            let done = crate::statuses::lock_default_done_status(&txn, project_id).await?;
+            done_by_project.insert(project_id, done);
+        }
+    }
+    let mut pending_push = Vec::new();
+    // closes は BTreeMap なので、タスク行は ID 順に取る
+    for task_id in closing {
         let Some(task) = tasks::Entity::find_by_id(task_id)
             .filter(tasks::Column::DeletedAt.is_null())
             .lock(LockType::Update)
@@ -132,7 +152,8 @@ pub async fn apply_merge_effects(
             );
             continue;
         }
-        let Some(done) = crate::statuses::default_done_status(&txn, task.project_id).await? else {
+        // 取った後にタスクのプロジェクトが変わることは無い（移動の API が無い）
+        let Some(done) = done_by_project.get(&task.project_id).cloned().flatten() else {
             tracing::warn!(
                 %task_id,
                 task_project_id = %task.project_id,
@@ -148,7 +169,7 @@ pub async fn apply_merge_effects(
         let completed_at = task.completed_at;
         let mut active: tasks::ActiveModel = task.into();
         active.status_id = Set(done.id);
-        active.completed_at = Set(Some(completed_at.unwrap_or_else(|| now.into())));
+        active.completed_at = Set(crate::statuses::completed_at_in(&done, completed_at));
         active.updated_at = Set(now.into());
         active.update(&txn).await?;
         // 通常のタスク更新と同じく、取り込み元 Issue への書き戻し要求を同じトランザクションで残す。

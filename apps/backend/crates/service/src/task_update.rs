@@ -210,6 +210,12 @@ pub async fn update_task(
         }
     }
 
+    // 移す先のステータス行はタスク行より先に取る（分類の変更と同じ向き）。今と同じ `status_id` でも取る
+    let target_status = match payload.status_id {
+        Some(v) => crate::statuses::lock_status(&txn, project_id, v).await?,
+        None => None,
+    };
+
     // 本体・ラベル・担当者のスナップショットを同じロックの下で取得する。
     let task = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
@@ -242,11 +248,7 @@ pub async fn update_task(
         active.description = Set(Some(v.clone()));
     }
     if let Some(v) = payload.status_id {
-        let status = project_statuses::Entity::find_by_id(v)
-            .filter(project_statuses::Column::ProjectId.eq(project_id))
-            .one(&txn)
-            .await?
-            .ok_or(AppError::NotFound)?;
+        let status = target_status.ok_or(AppError::NotFound)?;
         if v != task_snapshot.status_id {
             let was_done = project_statuses::Entity::find_by_id(task_snapshot.status_id)
                 .one(&txn)
@@ -263,15 +265,10 @@ pub async fn update_task(
             )
             .await?;
         }
-        active.completed_at = if status.is_done() {
-            match active.completed_at.clone() {
-                sea_orm::ActiveValue::Set(Some(completed_at))
-                | sea_orm::ActiveValue::Unchanged(Some(completed_at)) => Set(Some(completed_at)),
-                _ => Set(Some(chrono::Utc::now().into())),
-            }
-        } else {
-            Set(None)
-        };
+        active.completed_at = Set(crate::statuses::completed_at_in(
+            &status,
+            task_snapshot.completed_at,
+        ));
         active.status_id = Set(v);
     }
     if let Some(v) = payload.require_all_assignees_done {
@@ -531,6 +528,11 @@ pub async fn bulk_update_one(
         // 一括更新は通知しない（docs/dev/features/tasks/7.extensions.md）
         notify: false,
     };
+    // 移す先のステータス行はタスク行より先に取る。変わるかを見る前に取り、無いときの 404 は変わるときだけ返す
+    let target_status = match update.status_id {
+        Some(v) => crate::statuses::lock_status(&txn, project_id, v).await?,
+        None => None,
+    };
     // 担当者ごとの完了の判定がずれないよう、タスク行をロックしてから読む
     let task = crate::task_completion::lock_task(&txn, project_id, task_id).await?;
     let snapshot = task.clone();
@@ -541,27 +543,17 @@ pub async fn bulk_update_one(
     if let Some(status_id) = update.status_id {
         // ステータスが変わらない場合は completed_at もアクティビティも更新しない
         if status_id != snapshot.status_id {
-            let status = project_statuses::Entity::find_by_id(status_id)
-                .filter(project_statuses::Column::ProjectId.eq(project_id))
-                .one(&txn)
-                .await?
-                .ok_or(AppError::NotFound)?;
+            let status = target_status.ok_or(AppError::NotFound)?;
             let was_done = project_statuses::Entity::find_by_id(snapshot.status_id)
                 .one(&txn)
                 .await?
                 .is_some_and(|old| old.is_done());
             status_move = Some((was_done, status.is_done()));
             active.status_id = Set(status_id);
-            // 単体更新 API と同じルール: done 状態なら既存 completed_at を保持、なければ now()
-            active.completed_at = if status.is_done() {
-                Set(Some(
-                    snapshot
-                        .completed_at
-                        .unwrap_or_else(|| chrono::Utc::now().into()),
-                ))
-            } else {
-                Set(None)
-            };
+            active.completed_at = Set(crate::statuses::completed_at_in(
+                &status,
+                snapshot.completed_at,
+            ));
             let from = status_name(&txn, snapshot.status_id).await?;
             let to = status_name(&txn, status_id).await?;
             dispatch(&txn, &ctx, TaskEvent::StatusChanged { from, to }).await?;

@@ -1012,12 +1012,9 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     task: tasks::Model,
+    default_status: &project_statuses::Model,
     actor_id: Uuid,
 ) -> Result<bool, AppError> {
-    let default_status = crate::statuses::default_status(db, project_id)
-        .await?
-        .ok_or(ReviewError::NoDefaultStatus(project_id))?;
-
     let current = project_statuses::Entity::find_by_id(task.status_id)
         .one(db)
         .await?
@@ -1025,9 +1022,10 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     // 完了から戻すときは、担当者ごとの完了も全員やり直しにする
     let was_done = current.is_done();
     let task_id = task.id;
+    let completed_at = crate::statuses::completed_at_in(default_status, task.completed_at);
     let mut active: tasks::ActiveModel = task.into();
     active.status_id = Set(default_status.id);
-    active.completed_at = Set(None);
+    active.completed_at = Set(completed_at);
     active.updated_at = Set(chrono::Utc::now().into());
     active.update(db).await?;
     if was_done {
@@ -1042,7 +1040,7 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
         task_id,
         actor_id,
         current.name,
-        default_status.name,
+        default_status.name.clone(),
     )
     .await
 }
@@ -1068,22 +1066,19 @@ async fn dispatch_deferred_status_change<C: ConnectionTrait>(
 
 /// 繰り延べ先の通常タスクを起票する。
 ///
-/// 指摘の内容をタスク本文に写し、優先度は Low 固定。ステータスはプロジェクトの
-/// 既定ステータス（無ければエラー）。
+/// 指摘の内容をタスク本文に写し、優先度は Low 固定。ステータスは呼び出し側が
+/// タスク行より先に取ったプロジェクトの既定ステータス。
 ///
 /// 説明文は指摘の本文の写しなので、メンションの印があっても名指しの通知もウォッチャーの
 /// 登録もしない（利用者がタスクで名指ししたものではない）。
-pub async fn create_deferred_task<C: ConnectionTrait>(
+async fn create_deferred_task<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
+    status: &project_statuses::Model,
     finding: &review_findings::Model,
     review: &reviews::Model,
     actor_id: Uuid,
 ) -> Result<tasks::Model, AppError> {
-    let status = crate::statuses::default_status(db, project_id)
-        .await?
-        .ok_or(ReviewError::NoDefaultStatus(project_id))?;
-
     let seq_id = crate::tasks::next_seq_id(db, project_id).await?;
     let now = chrono::Utc::now();
 
@@ -1123,7 +1118,7 @@ pub async fn create_deferred_task<C: ConnectionTrait>(
         created_by: Set(actor_id),
         created_at: Set(now.into()),
         updated_at: Set(now.into()),
-        completed_at: Set(None),
+        completed_at: Set(crate::statuses::completed_at_in(status, None)),
         deleted_at: Set(None),
     }
     .insert(db)
@@ -1164,6 +1159,8 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
     task_id: Uuid,
     actor_id: Uuid,
 ) -> Result<bool, AppError> {
+    // 移す先（既定の完了）はタスク行より先に取る
+    let done = crate::statuses::lock_default_done_status(db, project_id).await?;
     let Some(task) = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
@@ -1173,8 +1170,6 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
     else {
         return Ok(false);
     };
-
-    let done = crate::statuses::default_done_status(db, project_id).await?;
 
     // 担当者全員の完了が必要なタスクは、未完了の担当者が残るかぎり完了にしない
     // （PR マージの自動完了と同じ判定）。タスクは開いたまま残り、手で完了にする
@@ -1188,12 +1183,14 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
 
     let now = chrono::Utc::now();
     let from_status_id = task.status_id;
+    let completed_at = task.completed_at;
     let mut active: tasks::ActiveModel = task.into();
-    // 完了ステータスがあれば完了に、無ければソフト削除で残さない
+    // 完了ステータスがあれば完了に、無ければソフト削除で残さない。既定の完了が完了でない
+    // ステータスを指す壊れた参照（API からは作れない）でも `done` は None になり、ソフト削除になる
     let moved_to = match done {
         Some(status) => {
             active.status_id = Set(status.id);
-            active.completed_at = Set(Some(now.into()));
+            active.completed_at = Set(crate::statuses::completed_at_in(&status, completed_at));
             (status.id != from_status_id).then_some(status.name)
         }
         None => {
@@ -1235,6 +1232,10 @@ pub async fn apply_transition<C: ConnectionTrait>(
     let mut deferred_task_id = finding.deferred_task_id;
     let mut pending_push = None;
     if to == FindingState::Deferred {
+        // 移す先（既定のステータス）は、指摘の行の後・タスク行（作成では採番の行）より先に取る
+        let default_status = crate::statuses::lock_default_status(db, review.project_id)
+            .await?
+            .ok_or(ReviewError::NoDefaultStatus(review.project_id))?;
         // 前回のタスクが残っていれば開き直し、消えていれば代替を 1 件起票する
         let live = match finding.deferred_task_id {
             Some(task_id) => find_live_deferred_task(db, review.project_id, task_id).await?,
@@ -1243,14 +1244,23 @@ pub async fn apply_transition<C: ConnectionTrait>(
         match live {
             Some(task) => {
                 let task_id = task.id;
-                if reopen_deferred_task(db, review.project_id, task, actor_id).await? {
+                if reopen_deferred_task(db, review.project_id, task, &default_status, actor_id)
+                    .await?
+                {
                     pending_push = Some(task_id);
                 }
                 deferred_task_id = Some(task_id);
             }
             None => {
-                let task =
-                    create_deferred_task(db, review.project_id, &finding, review, actor_id).await?;
+                let task = create_deferred_task(
+                    db,
+                    review.project_id,
+                    &default_status,
+                    &finding,
+                    review,
+                    actor_id,
+                )
+                .await?;
                 deferred_task_id = Some(task.id);
             }
         }

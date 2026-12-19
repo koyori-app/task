@@ -153,6 +153,8 @@ pub async fn complete_assignee<C: ConnectionTrait>(
     task_id: Uuid,
     user_id: Uuid,
 ) -> Result<CompletionOutcome, AppError> {
+    // 移す先（既定の完了）はタスク行より先に取る。最後の 1 人でなければ使わない
+    let done = crate::statuses::lock_default_done_status(txn, project_id).await?;
     let (task, assignee) = lock_task_and_assignee(txn, project_id, task_id, user_id).await?;
     let ctx = TaskEventContext {
         project_id,
@@ -179,9 +181,7 @@ pub async fn complete_assignee<C: ConnectionTrait>(
         });
     }
 
-    let done = crate::statuses::default_done_status(txn, project_id)
-        .await?
-        .ok_or(AppError::Conflict)?;
+    let done = done.ok_or(AppError::Conflict)?;
     // 直接移すときと同じ条件。未入力なら全体が巻き戻り、最後の人の完了も記録されない
     ensure_required_custom_fields(txn, project_id, task_id, None).await?;
 
@@ -190,7 +190,7 @@ pub async fn complete_assignee<C: ConnectionTrait>(
     let completed_at = task.completed_at;
     let mut active: tasks::ActiveModel = task.into();
     active.status_id = Set(done.id);
-    active.completed_at = Set(Some(completed_at.unwrap_or_else(|| now.into())));
+    active.completed_at = Set(crate::statuses::completed_at_in(&done, completed_at));
     active.updated_at = Set(now.into());
     let task = active.update(txn).await?;
     dispatch(

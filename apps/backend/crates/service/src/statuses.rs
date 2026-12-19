@@ -4,6 +4,7 @@ use crate::error::AppError;
 use entity::project_statuses::{self, StatusCategory};
 use entity::{projects, tasks};
 use payload::statuses::{CreateStatusRequest, ReorderRequest, UpdateStatusRequest};
+use sea_orm::prelude::DateTimeWithTimeZone;
 use sea_orm::sea_query::{CaseStatement, Expr, Func, LockType, Query};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
@@ -34,7 +35,7 @@ async fn pointed<C: ConnectionTrait>(
 }
 
 /// プロジェクトの既定のステータス。無ければ `None`
-pub async fn default_status<C: ConnectionTrait>(
+async fn default_status<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
 ) -> Result<Option<project_statuses::Model>, DbErr> {
@@ -42,7 +43,7 @@ pub async fn default_status<C: ConnectionTrait>(
 }
 
 /// プロジェクトの既定の完了ステータス。無ければ `None`
-pub async fn default_done_status<C: ConnectionTrait>(
+async fn default_done_status<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
 ) -> Result<Option<project_statuses::Model>, DbErr> {
@@ -50,7 +51,7 @@ pub async fn default_done_status<C: ConnectionTrait>(
 }
 
 /// 区分の中で並び順が最初のステータス。無ければ `None`
-pub async fn first_in_category<C: ConnectionTrait>(
+async fn first_in_category<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     category: StatusCategory,
@@ -62,6 +63,107 @@ pub async fn first_in_category<C: ConnectionTrait>(
         .order_by_asc(project_statuses::Column::Id)
         .one(db)
         .await
+}
+
+// 以下の lock_* は、タスクを移す・作る経路がタスク行より先に呼ぶ。分類の変更・削除が取る
+// FOR UPDATE とだけ競合する KEY SHARE で移す先を持ち、タスク行を持ったままステータス行を待たない。
+
+/// ID で引いたステータスを `FOR KEY SHARE` で取る。別のプロジェクトのものや無いものは `None`
+pub async fn lock_status<C: ConnectionTrait>(
+    txn: &C,
+    project_id: Uuid,
+    status_id: Uuid,
+) -> Result<Option<project_statuses::Model>, DbErr> {
+    project_statuses::Entity::find_by_id(status_id)
+        .filter(project_statuses::Column::ProjectId.eq(project_id))
+        .lock(LockType::KeyShare)
+        .one(txn)
+        .await
+}
+
+// ロックなしで引いた行を KEY SHARE で取り直し、条件を満たさなくなっていれば引き直す。
+// 1 文で FOR KEY SHARE を付けると、分類の変更を待った後に条件を外れた前の行が返る。
+// 引き直しは別のステータスの書き込みが確定したときだけ起きるので、回数は有限。
+// 取ったまま条件を外れている行がまた返ったら、ロック中は変わらないので無いものとして扱う。
+async fn lock_matching<C, F, Fut>(
+    txn: &C,
+    project_id: Uuid,
+    find: F,
+    matches: impl Fn(&project_statuses::Model) -> bool,
+) -> Result<Option<project_statuses::Model>, DbErr>
+where
+    C: ConnectionTrait,
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<project_statuses::Model>, DbErr>>,
+{
+    let mut rejected = None;
+    loop {
+        let Some(found) = find().await? else {
+            return Ok(None);
+        };
+        if rejected == Some(found.id) {
+            return Ok(None);
+        }
+        match lock_status(txn, project_id, found.id).await? {
+            Some(locked) if matches(&locked) => return Ok(Some(locked)),
+            Some(locked) => rejected = Some(locked.id),
+            None => {}
+        }
+    }
+}
+
+/// 既定のステータスを `FOR KEY SHARE` で取る。無ければ `None`
+pub async fn lock_default_status<C: ConnectionTrait>(
+    txn: &C,
+    project_id: Uuid,
+) -> Result<Option<project_statuses::Model>, DbErr> {
+    // 既定は分類を問わない。行が消えたときだけ引き直す
+    lock_matching(
+        txn,
+        project_id,
+        || default_status(txn, project_id),
+        |_| true,
+    )
+    .await
+}
+
+/// 既定の完了ステータスを `FOR KEY SHARE` で取る。無ければ `None`
+pub async fn lock_default_done_status<C: ConnectionTrait>(
+    txn: &C,
+    project_id: Uuid,
+) -> Result<Option<project_statuses::Model>, DbErr> {
+    lock_matching(
+        txn,
+        project_id,
+        || default_done_status(txn, project_id),
+        project_statuses::Model::is_done,
+    )
+    .await
+}
+
+/// 区分の中で並び順が最初のステータスを `FOR KEY SHARE` で取る。無ければ `None`
+pub async fn lock_first_in_category<C: ConnectionTrait>(
+    txn: &C,
+    project_id: Uuid,
+    category: StatusCategory,
+) -> Result<Option<project_statuses::Model>, DbErr> {
+    lock_matching(
+        txn,
+        project_id,
+        || first_in_category(txn, project_id, category),
+        |status| status.category == category,
+    )
+    .await
+}
+
+/// 移す先のステータスで `completed_at` を決める。区分が `done` なら今の値か現在時刻、ほかは `None`
+pub fn completed_at_in(
+    status: &project_statuses::Model,
+    current: Option<DateTimeWithTimeZone>,
+) -> Option<DateTimeWithTimeZone> {
+    status
+        .is_done()
+        .then(|| current.unwrap_or_else(|| chrono::Utc::now().into()))
 }
 
 // プロジェクトの行のロックの中で呼ぶ。`project` の 2 つの参照を DB へ書く
