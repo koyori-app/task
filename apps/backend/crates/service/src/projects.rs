@@ -392,3 +392,132 @@ fn is_lock_contention(err: &AppError) -> bool {
         Some("55P03" | "40P01")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::sync::Mutex;
+
+    use sea_orm::sqlx::error::{DatabaseError, ErrorKind};
+
+    use super::*;
+
+    /// SQLSTATE だけを持つ偽のデータベースのエラー
+    #[derive(Debug)]
+    struct FakeDbError(&'static str);
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "sqlstate {}", self.0)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.0))
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    fn sqlx_err(code: &'static str) -> std::sync::Arc<sea_orm::sqlx::Error> {
+        sea_orm::sqlx::Error::Database(Box::new(FakeDbError(code))).into()
+    }
+
+    fn exec_err(code: &'static str) -> AppError {
+        DbErr::Exec(RuntimeErr::SqlxError(sqlx_err(code))).into()
+    }
+
+    fn query_err(code: &'static str) -> AppError {
+        DbErr::Query(RuntimeErr::SqlxError(sqlx_err(code))).into()
+    }
+
+    #[test]
+    fn lock_contention_is_lock_timeout_or_deadlock_from_exec_or_query() {
+        for code in ["55P03", "40P01"] {
+            assert!(is_lock_contention(&exec_err(code)), "Exec {code}");
+            assert!(is_lock_contention(&query_err(code)), "Query {code}");
+        }
+        // 直列化の失敗・一意制約などは譲らない
+        for code in ["40001", "23505", "23503"] {
+            assert!(!is_lock_contention(&exec_err(code)), "Exec {code}");
+            assert!(!is_lock_contention(&query_err(code)), "Query {code}");
+        }
+        // SqlxError でない DbErr、Internal でないエラーも譲らない
+        assert!(!is_lock_contention(
+            &DbErr::Exec(RuntimeErr::Internal("55P03".into())).into()
+        ));
+        assert!(!is_lock_contention(&DbErr::Custom("40P01".into()).into()));
+        assert!(!is_lock_contention(&AppError::NotFound));
+        assert!(!is_lock_contention(&AppError::Conflict));
+    }
+
+    /// `results` を先頭から順に返す `attempt` で `delete_yielding` を回し、渡された上限を記録する
+    async fn run_yielding(
+        results: Vec<Result<u32, AppError>>,
+    ) -> (Result<u32, AppError>, Vec<Option<Duration>>) {
+        let results = Mutex::new(results.into_iter());
+        let calls = Mutex::new(Vec::new());
+        let result = delete_yielding(|limit| {
+            calls.lock().unwrap().push(limit);
+            let next = results.lock().unwrap().next().expect("呼ばれすぎ");
+            async move { next }
+        })
+        .await;
+        (result, calls.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn yielding_returns_success_at_once() {
+        let (result, calls) = run_yielding(vec![Ok(7)]).await;
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls, vec![Some(DELETE_LOCK_TIMEOUT)]);
+    }
+
+    #[tokio::test]
+    async fn yielding_returns_non_contention_error_at_once() {
+        let (result, calls) = run_yielding(vec![Err(AppError::NotFound)]).await;
+        assert!(matches!(result, Err(AppError::NotFound)));
+        assert_eq!(calls.len(), 1);
+        let (result, calls) = run_yielding(vec![Err(exec_err("23503"))]).await;
+        assert!(matches!(result, Err(AppError::Internal(_))));
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn yielding_retries_contention_until_success() {
+        let (result, calls) =
+            run_yielding(vec![Err(exec_err("55P03")), Err(query_err("40P01")), Ok(3)]).await;
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(calls, vec![Some(DELETE_LOCK_TIMEOUT); 3]);
+    }
+
+    #[tokio::test]
+    async fn yielding_makes_last_attempt_without_limit() {
+        let mut results: Vec<_> = (0..DELETE_BOUNDED_ATTEMPTS)
+            .map(|_| Err(exec_err("55P03")))
+            .collect();
+        results.push(Err(exec_err("40P01")));
+        let (result, calls) = run_yielding(results).await;
+        // 上限なしの最後の 1 回の結果は、競合でもそのまま返す
+        assert!(is_lock_contention(&result.unwrap_err()));
+        let mut expected = vec![Some(DELETE_LOCK_TIMEOUT); DELETE_BOUNDED_ATTEMPTS];
+        expected.push(None);
+        assert_eq!(calls, expected);
+    }
+}
