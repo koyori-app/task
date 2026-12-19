@@ -185,6 +185,7 @@ pub async fn regenerate_recovery_codes(
 #[utoipa::path(
     post,
     path = "/{tenant_id}/require-2fa",
+    params(("tenant_id" = Uuid, Path, description = "テナントID")),
     tag = "Tenants",
     summary = "テナント 2FA 強制ポリシー変更",
     description = "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。有効にするときは、強制の有無によらず本人の 2FA が要る。",
