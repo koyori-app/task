@@ -1896,6 +1896,101 @@ async fn a_merge_notifies_through_the_first_candidate_that_passes() {
     assert_eq!(sent, expected);
 }
 
+/// `pr_merged` の宛先が 2 つのリンク先タスクの候補になるとき、通知はタスクの ID の
+/// 若い方に結ぶ（DB が行を返す順に左右されない）。行は ID の大きい方から入れる
+#[tokio::test]
+async fn a_merge_binds_the_notification_to_the_lowest_task_id() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let db = &fx.app.state.db;
+    let alice = fx.member().await;
+    let repo = ForgeRepo {
+        host: "github".into(),
+        host_url: "https://github.com".into(),
+        repo_owner: REPO_OWNER.into(),
+        repo_name: REPO_NAME.into(),
+    };
+    let opened = PullRequestSnapshot {
+        title: "feat: 連携".into(),
+        body: String::new(),
+        author_handle: "octo".into(),
+        state: "open".into(),
+        draft: Some(false),
+        merged_at: None,
+        head_sha: HEAD.into(),
+        head_branch: "feat".into(),
+        head_repo: None,
+        html_url: "https://github.com/acme/backend/pull/5".into(),
+        updated_at: utc("2026-10-01T00:00:00Z"),
+    };
+    let apply = |snapshot: PullRequestSnapshot| {
+        service::forge::pull_requests::apply_pull_request(
+            db,
+            fx.tp.project_id,
+            &repo,
+            5,
+            snapshot,
+            false,
+            None,
+            || async { anyhow::bail!("取り直しは要らない") },
+        )
+    };
+    apply(opened.clone()).await.expect("opened");
+    let pull_request = entity::forge_pull_requests::Entity::find()
+        .filter(entity::forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
+        .one(db)
+        .await
+        .expect("query pull request")
+        .expect("pull request")
+        .id;
+
+    let template = tasks::Entity::find_by_id(fx.task(json!({})).await)
+        .one(db)
+        .await
+        .expect("query task")
+        .expect("task");
+    let (high, low) = (Uuid::from_u128(u128::MAX), Uuid::from_u128(1));
+    for (seq_id, id) in [(1001, high), (1002, low)] {
+        let mut row: tasks::ActiveModel = template.clone().into();
+        row.id = Set(id);
+        row.seq_id = Set(seq_id);
+        row.insert(db).await.expect("insert task");
+        entity::forge_pull_request_links::ActiveModel {
+            pull_request_id: Set(pull_request),
+            task_id: Set(id),
+            closes: Set(false),
+            source: Set(entity::forge_pull_request_links::LinkSource::Manual),
+            created_at: Set(Utc::now().into()),
+        }
+        .insert(db)
+        .await
+        .expect("insert link");
+        fx.watch(id, &alice).await;
+    }
+    fx.take().await;
+
+    let merged_at = utc("2026-10-02T00:00:00Z");
+    apply(PullRequestSnapshot {
+        state: "closed".into(),
+        merged_at: Some(merged_at),
+        updated_at: merged_at,
+        ..opened
+    })
+    .await
+    .expect("merged");
+
+    let sent: Vec<Option<Uuid>> = notifications::Entity::find()
+        .filter(notifications::Column::NotificationType.eq("pr_merged"))
+        .filter(notifications::Column::UserId.eq(alice.id))
+        .all(db)
+        .await
+        .expect("query notifications")
+        .into_iter()
+        .map(|row| row.task_id)
+        .collect();
+    assert_eq!(sent, vec![Some(low)]);
+}
+
 /// コミットのリンクと、マージの効果の確認は、履歴だけを 1 回残す。
 /// 通知・Webhook・書き戻しの要求は出さず、ステータスも動かさない
 #[tokio::test]
