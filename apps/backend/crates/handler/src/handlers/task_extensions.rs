@@ -149,6 +149,7 @@ pub async fn bulk_update_tasks(
 
     let mut updated = 0u32;
     let mut failed = Vec::new();
+    let mut push_task_ids = Vec::new();
 
     for task_id in unique_ids {
         match service::task_update::bulk_update_one(
@@ -163,12 +164,7 @@ pub async fn bulk_update_tasks(
         {
             Ok(linked) => {
                 if linked {
-                    job::github_issue_sync::enqueue_push_best_effort(
-                        &state.github_issue_sync_storage,
-                        &state.settings,
-                        task_id,
-                    )
-                    .await;
+                    push_task_ids.push(task_id);
                 }
                 updated += 1
             }
@@ -178,6 +174,13 @@ pub async fn bulk_update_tasks(
             }),
         }
     }
+    // 1 件ずつ積むと件数ぶん DB を往復して応答が延びるので、最後にまとめて積む
+    job::github_issue_sync::enqueue_pushes_best_effort(
+        &state.github_issue_sync_storage,
+        &state.settings,
+        push_task_ids,
+    )
+    .await;
 
     Ok(Json(BulkUpdateResponse { updated, failed }))
 }

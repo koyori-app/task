@@ -91,17 +91,31 @@ pub async fn enqueue_pushes_best_effort(
     settings: &Settings,
     task_ids: Vec<Uuid>,
 ) {
-    if task_ids.is_empty() || !settings.any_forge_issue_sync_enabled() {
+    if !settings.any_forge_issue_sync_enabled() {
         return;
     }
     let count = task_ids.len();
+    if let Err(e) = enqueue_pushes(storage, task_ids).await {
+        tracing::warn!(error = %e, count, "enqueue github issue pushes failed; sweep will retry");
+    }
+}
+
+/// 書き戻しのジョブを 1 回の INSERT（apalis の UNNEST）でまとめて積む。空なら DB に触らない
+async fn enqueue_pushes(
+    storage: &GithubIssueSyncStorage,
+    task_ids: Vec<Uuid>,
+) -> Result<(), anyhow::Error> {
+    if task_ids.is_empty() {
+        return Ok(());
+    }
     let tasks = task_ids
         .into_iter()
         .map(|task_id| crate::new_task(GithubIssueSyncJob::Push { task_id }));
     let mut storage = storage.clone();
-    if let Err(e) = storage.push_all(futures::stream::iter(tasks)).await {
-        tracing::warn!(error = %e, count, "enqueue github issue pushes failed; sweep will retry");
-    }
+    storage
+        .push_all(futures::stream::iter(tasks))
+        .await
+        .map_err(|e| anyhow::anyhow!("push github issue sync jobs: {e}"))
 }
 
 /// 取り込みはプロジェクトの今の連携先のホストへ振り分ける。設定の無いホストは読み飛ばす
@@ -167,17 +181,16 @@ pub const SWEEP_INTERVAL_SECS: u64 = 300;
 
 /// タスク更新時のジョブ登録に失敗した書き戻し要求（pending_push が立ったまま
 /// のリンク）を拾い直す。要求はタスク更新と同一トランザクションで永続化されて
-/// いるため、ここで再登録すれば取りこぼしがない。二重登録になっても
-/// `push_task` がハッシュ比較で no-op になるだけで害はない。
+/// いるため、ここで再登録すれば取りこぼしがない。積む側では重複を除かない
+/// （`push_all` は毎回新しい行を足す）が、二重に積まれても後のジョブは
+/// `push_task` のハッシュ比較で no-op になるだけで害はない。
 pub async fn sweep_pending(
     db: &sea_orm::DatabaseConnection,
     storage: &GithubIssueSyncStorage,
 ) -> Result<usize, anyhow::Error> {
     let task_ids = service::github::sync::find_pending_push_tasks(db).await?;
     let count = task_ids.len();
-    for task_id in task_ids {
-        enqueue(storage, GithubIssueSyncJob::Push { task_id }).await?;
-    }
+    enqueue_pushes(storage, task_ids).await?;
     Ok(count)
 }
 
