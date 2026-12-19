@@ -11,7 +11,16 @@ use common::error::AppError;
 use entity::{task_relations, tasks};
 use payload::tasks::{AddRelationRequest, RelationEntry, TaskRelationsResponse, TaskResponse};
 
-use crate::task_activities::record_activity;
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
+
+fn event_ctx(project_id: Uuid, task_id: Uuid, actor_id: Uuid) -> TaskEventContext {
+    TaskEventContext {
+        project_id,
+        task_id,
+        actor_id: Some(actor_id),
+        notify: true,
+    }
+}
 use crate::task_responses::{build_task_response, build_task_responses};
 use crate::tasks::resolve_task;
 
@@ -206,17 +215,11 @@ pub async fn add(
     } else {
         payload.relation_type.as_str()
     };
-    record_activity(
-        &txn,
-        task.id,
-        Some(actor_id),
-        "relation_added",
-        serde_json::json!({
-            "type": relation_type,
-            "target_seq_id": target_task.seq_id,
-        }),
-    )
-    .await?;
+    let event = TaskEvent::RelationAdded {
+        relation_type,
+        target_seq_id: target_task.seq_id,
+    };
+    dispatch(&txn, &event_ctx(project_id, task.id, actor_id), event).await?;
     txn.commit().await?;
     Ok(rel)
 }
@@ -254,17 +257,11 @@ pub async fn remove(
     task_relations::Entity::delete_by_id(relation_id)
         .exec(&txn)
         .await?;
-    record_activity(
-        &txn,
-        task.id,
-        Some(actor_id),
-        "relation_removed",
-        serde_json::json!({
-            "type": relation_type,
-            "target_seq_id": other_task.seq_id,
-        }),
-    )
-    .await?;
+    let event = TaskEvent::RelationRemoved {
+        relation_type,
+        target_seq_id: other_task.seq_id,
+    };
+    dispatch(&txn, &event_ctx(project_id, task.id, actor_id), event).await?;
     txn.commit().await?;
     Ok(())
 }

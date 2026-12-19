@@ -16,7 +16,6 @@ use payload::tasks::UpdateTaskRequest;
 use crate::access::require_project_access;
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch, dispatch_label_diff};
-use crate::notifications::notify_description_mentioned;
 use crate::task_activities::{extract_mentions, priority_label, status_name, task_label_entries};
 use crate::task_types;
 
@@ -486,7 +485,8 @@ pub async fn update_task(
             .into_iter()
             .filter(|id| !old_mentioned.contains(id))
             .collect();
-        notify_description_mentioned(&txn, project_id, task_id, &added, actor_id).await?;
+        let event = TaskEvent::DescriptionMentioned { mentioned: &added };
+        dispatch(&txn, &ctx, event).await?;
     }
 
     record_task_field_activities(&txn, task_id, actor_id, project_id, &task_snapshot, payload)
