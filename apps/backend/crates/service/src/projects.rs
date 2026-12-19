@@ -1,12 +1,15 @@
 //! プロジェクト本体の作成・一覧・更新・削除。
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::time::Duration;
 
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, TransactionTrait,
+    DatabaseTransaction, DbErr, EntityTrait, PaginatorTrait, QueryFilter, RuntimeErr, Statement,
+    TransactionTrait,
 };
 
 use crate::access::{listable_projects, visible_among_projects};
@@ -285,15 +288,36 @@ pub async fn update_project(
 }
 
 /// プロジェクトを消し、アップロードした画像も消す。消す前に読んだ Forgejo / GitLab の連携行を返す
-/// （Webhook の片付けは呼び出し側がする）。
+/// （Webhook の片付けは呼び出し側がする）。使用中の行に当たったら譲ってやり直す（[`delete_yielding`]）。
 pub async fn delete_project(
     db: &DatabaseConnection,
     storage: &dyn StorageBackend,
     tenant_id: Uuid,
     id: Uuid,
 ) -> Result<(Option<ForgejoIntegration>, Option<GitlabIntegration>), AppError> {
+    let (icon_key, forgejo, gitlab) =
+        delete_yielding(|lock_timeout| delete_project_once(db, tenant_id, id, lock_timeout))
+            .await?;
+    if let Some(key) = icon_key {
+        project_icon::delete_object(storage, &key).await;
+    }
+    Ok((forgejo, gitlab))
+}
+
+type DeletedProject = (
+    Option<String>,
+    Option<ForgejoIntegration>,
+    Option<GitlabIntegration>,
+);
+
+async fn delete_project_once(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    id: Uuid,
+    lock_timeout: Option<Duration>,
+) -> Result<DeletedProject, AppError> {
+    let txn = begin_delete(db, lock_timeout).await?;
     // 画像の差し替えと競っても、消す行が持っていた画像を消せるよう、行をロックして読み直す
-    let txn = db.begin().await?;
     let project = project_icon::lock_project(&txn, tenant_id, id).await?;
     // Forgejo の hook は消した後に片付ける（連携行は CASCADE で消える）
     let forgejo = crate::forge::integration::find_forgejo_for_project(&txn, id).await?;
@@ -301,8 +325,199 @@ pub async fn delete_project(
     let gitlab = crate::forge::integration::find_gitlab_for_project(&txn, id).await?;
     projects::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
-    if let Some(key) = project.icon_storage_key {
-        project_icon::delete_object(storage, &key).await;
+    Ok((project.icon_storage_key, forgejo, gitlab))
+}
+
+/// 削除がロックを待つ上限。デッドロックの検出（既定の 1 秒）より短くし、削除の側が先に諦める
+const DELETE_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
+const DELETE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// 上限つきで試す回数。使い切ったら、上限を付けずにもう 1 回だけ試す
+const DELETE_BOUNDED_ATTEMPTS: usize = 5;
+
+/// プロジェクト・テナントの削除を、使用中の行に譲りながら試す。
+///
+/// 削除はプロジェクト行（テナント行）を専有したまま、配下の 20 あまりの表の行を `CASCADE` で取る。
+/// ほかの経路はそれらの行を先に持ってから外部キーの検査でプロジェクト行を待つので、どの順に揃えても
+/// 逆向きが残る。そこで削除の側が譲る。`attempt` には待ちの上限を渡し、上限を越えた（55P03）か
+/// デッドロック（40P01）なら全部巻き戻して間を空け、やり直す。最後の 1 回は `None`（上限なし）を渡し、
+/// 待ち続ける。それ以外のエラー（404・403 など）はそのまま返す。
+/// `attempt` は 1 つのトランザクションで完結させ、確定後の処理（画像の削除など）は入れない。
+pub(crate) async fn delete_yielding<T, F, Fut>(attempt: F) -> Result<T, AppError>
+where
+    F: Fn(Option<Duration>) -> Fut,
+    Fut: Future<Output = Result<T, AppError>>,
+{
+    for _ in 0..DELETE_BOUNDED_ATTEMPTS {
+        match attempt(Some(DELETE_LOCK_TIMEOUT)).await {
+            Err(err) if is_lock_contention(&err) => {
+                tokio::time::sleep(DELETE_RETRY_INTERVAL).await;
+            }
+            result => return result,
+        }
     }
-    Ok((forgejo, gitlab))
+    attempt(None).await
+}
+
+/// [`delete_yielding`] の 1 回分のトランザクションを開く。上限があれば最初の文で `lock_timeout` を打つ
+pub(crate) async fn begin_delete(
+    db: &DatabaseConnection,
+    lock_timeout: Option<Duration>,
+) -> Result<DatabaseTransaction, DbErr> {
+    let txn = db.begin().await?;
+    if let Some(limit) = lock_timeout {
+        // SET は値を bind で受けないので、数をそのまま書く
+        txn.execute_raw(Statement::from_string(
+            txn.get_database_backend(),
+            format!("SET LOCAL lock_timeout = '{}ms'", limit.as_millis()),
+        ))
+        .await?;
+    }
+    Ok(txn)
+}
+
+/// ロックの待ちの上限切れ（55P03）かデッドロック（40P01）か
+fn is_lock_contention(err: &AppError) -> bool {
+    let AppError::Internal(err) = err else {
+        return false;
+    };
+    let Some(DbErr::Exec(RuntimeErr::SqlxError(err)) | DbErr::Query(RuntimeErr::SqlxError(err))) =
+        err.downcast_ref::<DbErr>()
+    else {
+        return false;
+    };
+    matches!(
+        err.as_database_error()
+            .and_then(|err| err.code())
+            .as_deref(),
+        Some("55P03" | "40P01")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::sync::Mutex;
+
+    use sea_orm::sqlx::error::{DatabaseError, ErrorKind};
+
+    use super::*;
+
+    /// SQLSTATE だけを持つ偽のデータベースのエラー
+    #[derive(Debug)]
+    struct FakeDbError(&'static str);
+
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "sqlstate {}", self.0)
+        }
+    }
+
+    impl std::error::Error for FakeDbError {}
+
+    impl DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.0))
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+    }
+
+    fn sqlx_err(code: &'static str) -> std::sync::Arc<sea_orm::sqlx::Error> {
+        sea_orm::sqlx::Error::Database(Box::new(FakeDbError(code))).into()
+    }
+
+    fn exec_err(code: &'static str) -> AppError {
+        DbErr::Exec(RuntimeErr::SqlxError(sqlx_err(code))).into()
+    }
+
+    fn query_err(code: &'static str) -> AppError {
+        DbErr::Query(RuntimeErr::SqlxError(sqlx_err(code))).into()
+    }
+
+    #[test]
+    fn lock_contention_is_lock_timeout_or_deadlock_from_exec_or_query() {
+        for code in ["55P03", "40P01"] {
+            assert!(is_lock_contention(&exec_err(code)), "Exec {code}");
+            assert!(is_lock_contention(&query_err(code)), "Query {code}");
+        }
+        // 直列化の失敗・一意制約などは譲らない
+        for code in ["40001", "23505", "23503"] {
+            assert!(!is_lock_contention(&exec_err(code)), "Exec {code}");
+            assert!(!is_lock_contention(&query_err(code)), "Query {code}");
+        }
+        // SqlxError でない DbErr、Internal でないエラーも譲らない
+        assert!(!is_lock_contention(
+            &DbErr::Exec(RuntimeErr::Internal("55P03".into())).into()
+        ));
+        assert!(!is_lock_contention(&DbErr::Custom("40P01".into()).into()));
+        assert!(!is_lock_contention(&AppError::NotFound));
+        assert!(!is_lock_contention(&AppError::Conflict));
+    }
+
+    /// `results` を先頭から順に返す `attempt` で `delete_yielding` を回し、渡された上限を記録する
+    async fn run_yielding(
+        results: Vec<Result<u32, AppError>>,
+    ) -> (Result<u32, AppError>, Vec<Option<Duration>>) {
+        let results = Mutex::new(results.into_iter());
+        let calls = Mutex::new(Vec::new());
+        let result = delete_yielding(|limit| {
+            calls.lock().unwrap().push(limit);
+            let next = results.lock().unwrap().next().expect("呼ばれすぎ");
+            async move { next }
+        })
+        .await;
+        (result, calls.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn yielding_returns_success_at_once() {
+        let (result, calls) = run_yielding(vec![Ok(7)]).await;
+        assert_eq!(result.unwrap(), 7);
+        assert_eq!(calls, vec![Some(DELETE_LOCK_TIMEOUT)]);
+    }
+
+    #[tokio::test]
+    async fn yielding_returns_non_contention_error_at_once() {
+        let (result, calls) = run_yielding(vec![Err(AppError::NotFound)]).await;
+        assert!(matches!(result, Err(AppError::NotFound)));
+        assert_eq!(calls.len(), 1);
+        let (result, calls) = run_yielding(vec![Err(exec_err("23503"))]).await;
+        assert!(matches!(result, Err(AppError::Internal(_))));
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn yielding_retries_contention_until_success() {
+        let (result, calls) =
+            run_yielding(vec![Err(exec_err("55P03")), Err(query_err("40P01")), Ok(3)]).await;
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(calls, vec![Some(DELETE_LOCK_TIMEOUT); 3]);
+    }
+
+    #[tokio::test]
+    async fn yielding_makes_last_attempt_without_limit() {
+        let mut results: Vec<_> = (0..DELETE_BOUNDED_ATTEMPTS)
+            .map(|_| Err(exec_err("55P03")))
+            .collect();
+        results.push(Err(exec_err("40P01")));
+        let (result, calls) = run_yielding(results).await;
+        // 上限なしの最後の 1 回の結果は、競合でもそのまま返す
+        assert!(is_lock_contention(&result.unwrap_err()));
+        let mut expected = vec![Some(DELETE_LOCK_TIMEOUT); DELETE_BOUNDED_ATTEMPTS];
+        expected.push(None);
+        assert_eq!(calls, expected);
+    }
 }

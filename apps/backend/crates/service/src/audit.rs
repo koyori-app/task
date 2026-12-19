@@ -180,6 +180,7 @@ async fn page<C: ConnectionTrait>(
 }
 
 /// 操作の出どころ。リクエストからの取り出しは handler が行う。
+#[derive(Clone)]
 pub struct AuditOrigin {
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
