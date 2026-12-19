@@ -440,6 +440,8 @@ pub async fn delete_task<C: ConnectionTrait>(
 }
 
 /// タスクのアーカイブの状態を切り替え、活動（`archived` / `unarchived`）を残す。
+/// 判定はロックして読んだ行で行い、既に求める状態なら何も書かずにその行を返す
+/// （同時に 2 本来ても履歴は 1 行）。読んだ後に削除されていれば 404。
 pub async fn set_archived(
     db: &DatabaseConnection,
     task: tasks::Model,
@@ -453,6 +455,11 @@ pub async fn set_archived(
         notify: true,
     };
     let txn = db.begin().await?;
+    let task = crate::task_completion::lock_task(&txn, task.project_id, task.id).await?;
+    if task.is_archived == archived {
+        txn.commit().await?;
+        return Ok(task);
+    }
     let mut active: tasks::ActiveModel = task.into();
     active.is_archived = Set(archived);
     active.updated_at = Set(chrono::Utc::now().into());
