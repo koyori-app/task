@@ -1207,7 +1207,8 @@ async fn activity_only_operations() {
     }
 }
 
-/// レビューの起票・指摘の遷移・引き継ぎ。通知と Webhook は同じ payload を持ち、履歴は積まない
+/// レビューの起票・指摘の遷移・引き継ぎ。通知と Webhook は同じ payload を持ち、履歴は
+/// 繰り延べ先タスクの分だけ積む
 #[tokio::test]
 async fn review_operations() {
     let mut fx = Fx::new().await;
@@ -1300,25 +1301,66 @@ async fn review_operations() {
         let res = fx.app.patch_json_with_session(&fx.path(&url), body).await;
         assert_eq!(res.status(), StatusCode::OK, "{from} -> {to}");
         let mut payload = changed(from, to, note);
-        if to == "deferred" {
-            let row = entity::review_findings::Entity::find_by_id(uuid_of(&finding))
-                .one(&fx.app.state.db)
-                .await
-                .expect("query finding")
-                .expect("finding");
-            payload["deferred_task_id"] = json!(row.deferred_task_id.expect("deferred task"));
-        }
+        let deferred_task = entity::review_findings::Entity::find_by_id(uuid_of(&finding))
+            .one(&fx.app.state.db)
+            .await
+            .expect("query finding")
+            .expect("finding")
+            .deferred_task_id;
+        // 繰り延べ先タスクの起票とクローズは、タスクの履歴と Webhook を残す（TASK-775）。
+        // ウォッチャーが居ないので status_changed の通知は無く、Issue のリンクも無いので要求も無い
+        let (activities, mut deliveries) = match (from, to) {
+            ("open", "deferred") => {
+                let task = deferred_task.expect("deferred task");
+                payload["deferred_task_id"] = json!(task);
+                (
+                    vec![activity(task, &alice, "task_created", json!({}))],
+                    vec![
+                        fx.delivery(
+                            "task.created",
+                            &alice,
+                            json!({ "task": {
+                                "id": task,
+                                "seq_id": 1,
+                                "title": "[レビュー指摘] 境界値が未検証",
+                                "priority": "low",
+                                "status": "Todo",
+                                "assignees": [],
+                                "hard_deadline": null,
+                                "created_by": alice.id,
+                            } }),
+                        )
+                        .await,
+                    ],
+                )
+            }
+            ("deferred", "open") => (
+                vec![activity(
+                    deferred_task.expect("deferred task"),
+                    &alice,
+                    "status_changed",
+                    json!({ "from": "Todo", "to": "Done" }),
+                )],
+                vec![],
+            ),
+            _ => (vec![], vec![]),
+        };
+        deliveries.push(
+            fx.delivery("review.finding_changed", &alice, payload.clone())
+                .await,
+        );
         assert_eq!(
             fx.take().await,
             Effects {
+                activities,
                 notifications: vec![fx.notification(
                     &owner,
                     "review_finding_changed",
                     None,
-                    payload.clone(),
+                    payload,
                     false
                 )],
-                deliveries: vec![fx.delivery("review.finding_changed", &alice, payload).await],
+                deliveries,
                 ..Default::default()
             },
             "{from} -> {to}"
