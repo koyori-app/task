@@ -9,7 +9,10 @@ use sea_orm::{
 use std::collections::HashSet;
 
 use common::error::AppError;
-use entity::{labels, milestones, project_statuses, sprints, task_assignees, task_labels, tasks};
+use entity::{
+    labels, milestones, project_statuses, project_task_types, sprints, task_assignees, task_labels,
+    tasks,
+};
 use payload::task_extensions::BulkUpdateFields;
 use payload::tasks::UpdateTaskRequest;
 
@@ -187,12 +190,27 @@ pub async fn update_task(
         notify: true,
     };
 
-    // 種別は確かめるだけで、ロックは取らない（`milestone_id` と同じ。service::task_types の方針）。確認のあとに
-    // 削除されたら FK が更新を弾き、assignment_error が 404 にする
+    // 付ける種別・マイルストーンの行はタスク行より先に `FOR KEY SHARE` で取る（削除の「消す行 → タスク行」と
+    // 同じ向き。service::task_types の方針）。親を変える SERIALIZABLE の更新では、待った後に 40001 になる
     if !payload.clear_task_type_id
         && let Some(type_id) = payload.task_type_id
     {
-        task_types::find_in_project(&txn, project_id, type_id).await?;
+        project_task_types::Entity::find_by_id(type_id)
+            .filter(project_task_types::Column::ProjectId.eq(project_id))
+            .lock(LockType::KeyShare)
+            .one(&txn)
+            .await?
+            .ok_or(AppError::NotFound)?;
+    }
+    if !payload.clear_milestone_id
+        && let Some(milestone_id) = payload.milestone_id
+    {
+        milestones::Entity::find_by_id(milestone_id)
+            .filter(milestones::Column::ProjectId.eq(project_id))
+            .lock(LockType::KeyShare)
+            .one(&txn)
+            .await?
+            .ok_or(AppError::NotFound)?;
     }
 
     // スプリント完了・一括割り当てと同じく、スプリント → タスクの順にロックする。
@@ -220,7 +238,7 @@ pub async fn update_task(
     let task = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
@@ -283,11 +301,7 @@ pub async fn update_task(
     if payload.clear_milestone_id {
         active.milestone_id = Set(None);
     } else if let Some(v) = payload.milestone_id {
-        milestones::Entity::find_by_id(v)
-            .filter(milestones::Column::ProjectId.eq(project_id))
-            .one(&txn)
-            .await?
-            .ok_or(AppError::NotFound)?;
+        // 確認とロックは、タスク行を取る前に済ませている
         active.milestone_id = Set(Some(v));
     }
     // 外す指定が値の指定より優先される（`clear_*` の他の項目と同じ）

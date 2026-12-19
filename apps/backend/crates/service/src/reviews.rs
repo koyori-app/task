@@ -996,7 +996,7 @@ async fn find_live_deferred_task<C: ConnectionTrait>(
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
         // 完了・再開は担当者ごとの完了と合わせて判定するので、タスク行を先にロックする
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(db)
         .await
 }
@@ -1164,7 +1164,7 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
     let Some(task) = tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(db)
         .await?
     else {

@@ -8,8 +8,9 @@ use payload::milestones::{
     CreateMilestoneRequest, MilestoneDetail, TaskCounts, UpdateMilestoneRequest,
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
+    sea_query::LockType,
 };
 
 use crate::error::AppError;
@@ -119,19 +120,27 @@ pub async fn update_milestone<C: ConnectionTrait>(
     Ok(active.update(db).await?)
 }
 
-pub async fn delete_milestone<C: ConnectionTrait>(
-    db: &C,
+/// マイルストーンを消す。付いていたタスク（削除済みも）は FK の `ON DELETE SET NULL` で未設定に戻る。
+pub async fn delete_milestone(
+    db: &DatabaseConnection,
     project_id: ProjectId,
     id: Uuid,
 ) -> Result<(), AppError> {
-    // tasks.milestone_id cascades to NULL via FK ON DELETE SET NULL
-    let result = milestones::Entity::delete_many()
-        .filter(milestones::Column::Id.eq(id))
+    let txn = db.begin().await?;
+    milestones::Entity::find_by_id(id)
         .filter(milestones::Column::ProjectId.eq(project_id))
-        .exec(db)
+        .lock(LockType::Update)
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    // 外部キーの ON DELETE SET NULL はタスク行を物理順に書くので、先に ID 順で取る。削除済みのタスクも書かれるので含める
+    tasks::Entity::find()
+        .filter(tasks::Column::MilestoneId.eq(id))
+        .order_by_asc(tasks::Column::Id)
+        .lock(LockType::NoKeyUpdate)
+        .all(&txn)
         .await?;
-    if result.rows_affected == 0 {
-        return Err(AppError::NotFound);
-    }
+    milestones::Entity::delete_by_id(id).exec(&txn).await?;
+    txn.commit().await?;
     Ok(())
 }

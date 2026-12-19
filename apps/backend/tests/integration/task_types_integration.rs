@@ -759,9 +759,9 @@ async fn deleting_a_type_keeps_its_tasks_untyped() {
     assert!(detail["task_type"].is_null());
 }
 
-/// 種別の削除は 1 文で、付いていたタスクの行を `SET NULL` で待つ。タスクの更新が種別の行を（タスク行を取ったあとに）
-/// 求めると、今と同じ種別を送った更新と削除がデッドロックになり、片方が 500 になる。更新は種別の行を求めない
-/// （確認はロックなしの読み取りで、値が変わらない UPDATE は FK の検査も走らない）ので、削除がタスク行を待つだけになる。
+/// 種別の削除は種別の行 → 付いているタスク行の順に取る。タスクの更新が種別の行をタスク行を取ったあとに求めると、
+/// 今と同じ種別を送った更新と削除がデッドロックになり、片方が 500 になる。更新は種別の行をタスク行より先に
+/// `FOR KEY SHARE` で取るので、削除は更新を待つだけになる。
 /// 更新がタスク行を待っている間に削除を重ね、タスク行を解放して、両方が成功することを見る。
 #[tokio::test]
 async fn re_sending_the_current_type_while_it_is_deleted_does_not_deadlock() {
@@ -1083,11 +1083,11 @@ async fn type_definition_writes_queue_on_the_project_lock() {
     assert_eq!(names(&list_types(&app, &base).await), [survivor]);
 }
 
-/// タスクに付ける種別は、書く前にロックなしで確かめるだけにする（`milestone_id` と同じ）。確認のあとに削除されたら、
-/// FK が書き込みを弾く。それを 500 ではなく 404 にする（削除が先に終わっていた場合と同じ結果）。
-/// 更新: タスク行を握って更新を待たせ、その間に種別を削除する（削除は待たない）。
+/// 単体更新は付ける種別の行をタスク行より先に `FOR KEY SHARE` で取るので、確認のあとに種別が消えることは無い。
+/// タスク行を握って更新を待たせ、その間に種別を削除すると、削除は更新を待つ。更新は 200 で、そのあとの削除で
+/// 種別は未設定に戻る（削除が更新より先に確定したときの 404 は、マイルストーンと共通の 3 者の試験で見る）。
 #[tokio::test]
-async fn assigning_a_type_deleted_after_the_check_is_not_found_on_update() {
+async fn deleting_a_type_waits_for_an_update_assigning_it() {
     let mut app = TestApp::new().await;
     let owner = app.insert_user(true, false).await;
     app.login_session_no_content(&owner.email, &owner.password)
@@ -1127,21 +1127,16 @@ async fn assigning_a_type_deleted_after_the_check_is_not_found_on_update() {
         tokio::spawn(async move { update_client.put(task_url).json(&update_body).send().await });
     wait_until_blocked_count(&app, pid, 1, "更新").await;
 
-    // 種別は確認のあと。削除は待たずに通る
-    let deleted = client
-        .delete(format!(
-            "{}{base}/{}",
-            app.base_url(),
-            bug["id"].as_str().unwrap()
-        ))
-        .send()
-        .await
-        .expect("send");
-    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    // 更新が種別の行を持っているので、削除はそれを待つ
+    let delete_url = format!("{}{base}/{}", app.base_url(), bug["id"].as_str().unwrap());
+    let delete = tokio::spawn(async move { client.delete(delete_url).send().await });
+    wait_until_blocked_count(&app, pid, 2, "更新と削除").await;
     txn.commit().await.expect("commit");
 
     let update = update.await.expect("join").expect("send");
-    assert_eq!(update.status(), StatusCode::NOT_FOUND, "更新");
+    assert_eq!(update.status(), StatusCode::OK, "更新");
+    let delete = delete.await.expect("join").expect("send");
+    assert_eq!(delete.status(), StatusCode::NO_CONTENT, "削除");
     let row = entity::tasks::Entity::find_by_id(task_id)
         .one(&app.state.db)
         .await
@@ -1208,4 +1203,71 @@ async fn assigning_a_type_deleted_after_the_check_is_not_found_on_create() {
     assert_eq!(create.status(), StatusCode::NOT_FOUND, "作成");
     let listed = json_body(app.get_with_session(&tasks).await).await;
     assert_eq!(listed["tasks"].as_array().expect("tasks").len(), 1);
+}
+
+/// 削除は、種別の行 → 付いているタスク行（ID 順）の順に取ってから消す。大きい ID の行を持って待たせる間、
+/// 削除済みの小さい ID の行はもう取られている（修正前は外部キーの `SET NULL` が物理順に書くので空いていた）
+#[tokio::test]
+async fn deleting_a_type_locks_its_tasks_in_id_order() {
+    use crate::milestones_integration::{soft_delete, two_tasks_with};
+    use crate::sprints_integration::{hold, task_row_is_free};
+
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(true, false).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let status_id = create_status(&app, &tp, "Todo", false).await;
+    let base = types_base(tp.tenant_id, tp.project_id);
+    let bug = create_type(&app, &base, "バグ", "#ef4444").await;
+    let (low, high) =
+        two_tasks_with(&app, &tp, status_id, json!({ "task_type_id": bug["id"] })).await;
+    soft_delete(&app, low).await;
+
+    let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
+    let client = app.session_client();
+    let url = format!("{}{base}/{}", app.base_url(), bug["id"].as_str().unwrap());
+    let delete =
+        tokio::spawn(async move { client.delete(url).send().await.expect("delete").status() });
+    wait_until_blocked_count(&app, pid, 1, "削除").await;
+    assert!(
+        !task_row_is_free(&app, low).await,
+        "削除は大きい ID の行を待つ前に、削除済みの小さい ID の行を取っている"
+    );
+    holder.commit().await.expect("release");
+    assert_eq!(delete.await.expect("join"), StatusCode::NO_CONTENT);
+    for id in [low, high] {
+        let row = entity::tasks::Entity::find_by_id(id)
+            .one(&app.state.db)
+            .await
+            .expect("load")
+            .expect("task");
+        assert!(row.task_type_id.is_none());
+    }
+}
+
+/// 削除・付ける単体更新・タスク行を ID 順に取る第三者の 3 者が輪にならない（マイルストーンと同じ形）
+#[tokio::test]
+async fn assigning_a_type_does_not_deadlock_with_delete_and_id_order() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(true, false).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let status_id = create_status(&app, &tp, "Todo", false).await;
+    let base = types_base(tp.tenant_id, tp.project_id);
+    let bug: Uuid = create_type(&app, &base, "バグ", "#ef4444").await["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid");
+    crate::milestones_integration::assigning_does_not_deadlock_with_delete_and_id_order(
+        &app,
+        &tp,
+        status_id,
+        "task_type_id",
+        bug,
+        format!("{base}/{bug}"),
+    )
+    .await;
 }

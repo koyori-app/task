@@ -106,8 +106,9 @@ pub struct CompletionOutcome {
     pub pending_push: bool,
 }
 
-/// タスク行を `FOR UPDATE` で取る。担当者・完了に触る経路は、必ず最初にこれを呼ぶ
+/// タスク行を `FOR NO KEY UPDATE` で取る。担当者・完了に触る経路は、必ず最初にこれを呼ぶ
 /// （ロック順は「タスク行 → 担当者行」で統一する。逆順があるとデッドロックする）。
+/// `FOR UPDATE` にしないのは、ほかのタスクの親やリンクが行う外部キーの検査（`KEY SHARE`）を待たせないため。
 pub async fn lock_task<C: ConnectionTrait>(
     txn: &C,
     project_id: Uuid,
@@ -116,7 +117,7 @@ pub async fn lock_task<C: ConnectionTrait>(
     tasks::Entity::find_by_id(task_id)
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(txn)
         .await?
         .ok_or(AppError::NotFound)

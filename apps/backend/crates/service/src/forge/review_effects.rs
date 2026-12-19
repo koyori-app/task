@@ -81,7 +81,7 @@ pub async fn advance_implementation_tasks(
         let Some(task) = tasks::Entity::find_by_id(target.id)
             .filter(tasks::Column::DeletedAt.is_null())
             .filter(tasks::Column::IsArchived.eq(false))
-            .lock(LockType::Update)
+            .lock(LockType::NoKeyUpdate)
             .one(txn)
             .await?
         else {
