@@ -125,7 +125,9 @@ async fn page<C: ConnectionTrait>(
     if let Some(action) = &params.action
         && !action.is_empty()
     {
-        query = query.filter(audit_logs::Column::Action.starts_with(action.as_str()));
+        query = query.filter(
+            audit_logs::Column::Action.like(format!("{}%", common::db::escape_like(action))),
+        );
     }
     if let Some(rt) = &params.resource_type {
         query = query.filter(audit_logs::Column::ResourceType.eq(rt.as_str()));
