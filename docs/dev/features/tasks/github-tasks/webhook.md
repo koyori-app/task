@@ -2,7 +2,7 @@
 title: Git ホスティング連携の Webhook
 description: ホストの Webhook を受け、正規化して PR・コミット・ブランチのリンクとマージ時の自動完了へつなぐ処理
 status: partial
-updated: 2026-12-07
+updated: 2026-12-19
 slug: dev/features/tasks/github-tasks/webhook
 sidebar:
   order: 1
@@ -105,6 +105,10 @@ flowchart TD
 ```
 
 apalis のキューは同じ Postgres（`apalis.jobs`）なので、受信記録とジョブ投入を 1 つのトランザクションに入れられる。ジョブ投入後の失敗はキュー側の再試行に任せる。
+
+受信記録（`forge_webhook_deliveries`）は、サーバー起動直後とその後 24 時間ごとに掃除する（`job::forge_webhook_retention`）。対象は全ホスト・全種類の鍵で、元配信と切り詰められた push の続きの鍵（`backfill:...`）の両方を含む。作成時刻から 720 時間（30 日）を超えた行だけを削除し、ちょうど 720 時間の行は残す。元配信と続きの鍵は、それぞれの作成時刻で独立に判定する。掃除でキューのジョブ、送信履歴、リンク、アクティビティは消さない。
+
+受信記録が残っている間は、保持期間を過ぎて掃除が走る前でも同じ鍵の再送を重複として抑止する。掃除で行が消えた後に通常の検証を通った同じ鍵が届いたときは、新規の配信として受け入れてジョブを積む。
 
 実体（`forge_pull_requests` / `forge_commits`）とリンク表の INSERT は常に UPSERT で行い、再送でも行が増えない。アクティビティ行は「そのタスクにとって初めてのリンク」のときだけ積み、判定は `task_activities.dedupe_key` の UNIQUE で行う（[アクティビティ](/dev/features/tasks/github-tasks#アクティビティ)の小節）。
 
@@ -259,7 +263,6 @@ PR を初めて非ドラフト・open の状態で観測したときと、保存
 
 - 登録が要るホストでは、連携表に hook の id と secret（暗号化）を持つ設計である。`forge_integrations` を作るときに入れる列で、現状の表には無い
 - `updated_at` は Forgejo なら `pull_request.updated_at`、GitLab なら `object_attributes.updated_at` から取り出す。取り出せないホストを足すときは、そのホストの適用規則を先に決める必要がある
-- 古い受信記録の掃除が無い。設計では掃除ジョブで 30 日分だけ残す。ホストの再送は長くても数時間で終わり、UNIQUE を保つのに必要なのは再送が届きうる期間だけである。`created_at` のインデックスは用意してあるが、今は行を消す処理が無い
 - ホストの上限を超える PR のコミット集合を確定できない。確定させる必要が出たら、上限のない `GET /repos/{owner}/{repo}/commits?sha={head_sha}` 側で base との差分を組む方針である
 - 連携開始時の過去分の取り込みが無い。必要になったら「open な PR と既定ブランチの直近 N コミット」を取り込む拡張を足す方針である
 - Automation の投入が無い。Automation は[自動化](/dev/features/tasks/automation)のとおり存在せず、トリガー `pull_request_merged`（旧名 `github_pr_merged` も別名として受ける）の永続ジョブは、実装するときにマージ時副作用のトランザクションで積む設計である

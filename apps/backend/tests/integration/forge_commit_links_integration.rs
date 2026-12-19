@@ -15,7 +15,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use job::github_webhook::{GithubWebhookJob, QUEUE_NAME};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
-    PaginatorTrait, QueryFilter, Statement,
+    PaginatorTrait, QueryFilter, Statement, TransactionTrait,
 };
 use service::forge::commits::{COMMIT_LINKED_EVENT, apply_push};
 use service::forge::events::{ForgeCommit, ForgeEvent, ForgeRepo};
@@ -1051,4 +1051,324 @@ async fn push_resolves_repeated_refs_once_and_upserts_per_commit_and_project() {
 
     app.cleanup_user(member.id).await;
     app.cleanup_user(fx.owner_id).await;
+}
+
+/// 保持期間（30 日）を超えた受信記録は掃除され、キューの既存ジョブを消さずに
+/// 同じ配信 ID の再送を新規として受け入れる（期限超過でも削除前は重複扱い）。
+#[tokio::test]
+async fn forge_webhook_delivery_retention_purges_old_and_allows_redelivery() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+
+    let sha = sha();
+    let message = format!("fix: {}-1", fx.key);
+    let body = push_payload(fx.installation_id, &[(sha.as_str(), message.as_str())]);
+    let delivery = Uuid::new_v4().to_string();
+
+    assert_eq!(post_push(&app, &delivery, &body, None).await, 200);
+    assert_eq!(delivery_rows(&app, &delivery).await, 1);
+    assert_eq!(queued_jobs(&app, fx.tp.project_id).await.len(), 1);
+
+    // 受信記録の作成時刻だけを 31 日前に戻す
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE forge_webhook_deliveries \
+             SET created_at = CURRENT_TIMESTAMP - INTERVAL '31 days' \
+             WHERE delivery_id = $1",
+            [delivery.clone().into()],
+        ))
+        .await
+        .expect("backdate delivery row");
+
+    // 期限超過後でも削除前は重複扱いとなり、ジョブは増えない
+    assert_eq!(post_push(&app, &delivery, &body, None).await, 200);
+    assert_eq!(delivery_rows(&app, &delivery).await, 1);
+    assert_eq!(queued_jobs(&app, fx.tp.project_id).await.len(), 1);
+
+    let deleted = job::forge_webhook_retention::purge_once(&app.state.db)
+        .await
+        .expect("purge old forge webhook deliveries");
+    assert!(deleted >= 1, "30 日を超えた受信記録が 1 件以上消える");
+
+    assert_eq!(
+        delivery_rows(&app, &delivery).await,
+        0,
+        "30 日を超えた受信記録は掃除で消える"
+    );
+    assert_eq!(
+        queued_jobs(&app, fx.tp.project_id).await.len(),
+        1,
+        "掃除でキュー内の既存ジョブは消さない"
+    );
+
+    // 削除後に同じ配信 ID を 2 回再送すると、1 回目だけ新規投入され 2 回目は重複になる
+    assert_eq!(post_push(&app, &delivery, &body, None).await, 200);
+    assert_eq!(post_push(&app, &delivery, &body, None).await, 200);
+    assert_eq!(delivery_rows(&app, &delivery).await, 1);
+    assert_eq!(queued_jobs(&app, fx.tp.project_id).await.len(), 2);
+
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 保持期間（30 × 24 時間）の境界ちょうどは残し、1 マイクロ秒でも超えた行だけを消す。
+/// 異なる host_url の同一配信 ID、連携 ID 付きの鍵、元配信と backfill 鍵の寿命が互いに独立であることを確かめる。
+#[tokio::test]
+async fn forge_webhook_delivery_retention_boundary_and_key_isolation() {
+    use std::collections::BTreeSet;
+
+    // 仕様の保持期間（30 × 24 時間）を実装定数に頼らずマイクロ秒で持つ
+    const RETENTION_US: i64 = 30 * 24 * 60 * 60 * 1_000_000;
+
+    let app = TestApp::new().await;
+    let tx = app.state.db.begin().await.expect("begin tx");
+
+    // 同一 DB を共有する先行テスト由来の期限超過行があれば基準前に片付ける
+    job::forge_webhook_retention::purge_once(&tx)
+        .await
+        .expect("baseline purge");
+
+    let tag = Uuid::new_v4();
+    let int_id = Uuid::new_v4();
+    let proj_id = Uuid::new_v4();
+
+    // (host, host_url, delivery_id, CURRENT_TIMESTAMP からの経過マイクロ秒, 削除されるべきか)
+    let cases: Vec<(&str, &str, String, i64, bool)> = vec![
+        (
+            "github",
+            "https://github.com",
+            format!("exact-{tag}"),
+            RETENTION_US,
+            false,
+        ),
+        (
+            "github",
+            "https://github.com",
+            format!("older-1us-{tag}"),
+            RETENTION_US + 1,
+            true,
+        ),
+        (
+            "github",
+            "https://github.com",
+            format!("newer-1us-{tag}"),
+            RETENTION_US - 1,
+            false,
+        ),
+        // 異なる host_url の同一配信 ID: 古い側だけ消え、新しい側は残る
+        (
+            "github",
+            "https://github.com",
+            format!("shared-{tag}"),
+            RETENTION_US + 60_000_000,
+            true,
+        ),
+        (
+            "github",
+            "https://ghe.example.com",
+            format!("shared-{tag}"),
+            RETENTION_US - 60_000_000,
+            false,
+        ),
+        // 連携 ID 付きの鍵（Forgejo / GitLab）
+        (
+            "forgejo",
+            "https://code.example.com",
+            format!("{int_id}:old-{tag}"),
+            RETENTION_US + 1,
+            true,
+        ),
+        (
+            "forgejo",
+            "https://code.example.com",
+            format!("{int_id}:exact-{tag}"),
+            RETENTION_US,
+            false,
+        ),
+        (
+            "gitlab",
+            "https://gitlab.example.com",
+            format!("{int_id}:old-{tag}"),
+            RETENTION_US + 1,
+            true,
+        ),
+        (
+            "gitlab",
+            "https://gitlab.example.com",
+            format!("{int_id}:new-{tag}"),
+            RETENTION_US - 1,
+            false,
+        ),
+        // 古い元配信と新しい backfill 鍵、古い backfill 鍵（寿命は独立）
+        (
+            "github",
+            "https://github.com",
+            format!("orig-{tag}"),
+            RETENTION_US + 3_600_000_000,
+            true,
+        ),
+        (
+            "github",
+            "https://github.com",
+            format!("backfill:orig-{tag}:{int_id}:{proj_id}:deadbeef:2"),
+            RETENTION_US - 3_600_000_000,
+            false,
+        ),
+        (
+            "github",
+            "https://github.com",
+            format!("backfill:orig-{tag}:{int_id}:{proj_id}:deadbeef:3"),
+            RETENTION_US + 1,
+            true,
+        ),
+    ];
+
+    let mut inserted_ids = Vec::with_capacity(cases.len());
+    let mut expected_deleted = 0u64;
+    let mut expected_remaining = BTreeSet::new();
+
+    for (host, host_url, delivery_id, age_us, should_delete) in cases {
+        let id = Uuid::new_v4();
+        inserted_ids.push(id);
+        if should_delete {
+            expected_deleted += 1;
+        } else {
+            expected_remaining.insert(id);
+        }
+        tx.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO forge_webhook_deliveries (id, host, host_url, delivery_id, created_at) \
+             VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP - ($5::bigint * INTERVAL '1 microsecond'))",
+            [
+                id.into(),
+                host.into(),
+                host_url.into(),
+                delivery_id.into(),
+                age_us.into(),
+            ],
+        ))
+        .await
+        .expect("insert delivery case");
+    }
+
+    let deleted = job::forge_webhook_retention::purge_once(&tx)
+        .await
+        .expect("purge_once in tx");
+    assert_eq!(deleted, expected_deleted, "期限超過の行だけを削除する");
+
+    let remaining: BTreeSet<Uuid> = forge_webhook_deliveries::Entity::find()
+        .filter(forge_webhook_deliveries::Column::Id.is_in(inserted_ids))
+        .all(&tx)
+        .await
+        .expect("query remaining deliveries")
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(
+        remaining, expected_remaining,
+        "境界ちょうど・期限内の行と独立した新しい鍵だけが残る"
+    );
+
+    let deleted_again = job::forge_webhook_retention::purge_once(&tx)
+        .await
+        .expect("second purge_once in tx");
+    assert_eq!(deleted_again, 0, "再実行では追加削除が起きない");
+
+    tx.rollback().await.expect("rollback tx");
+}
+
+/// スイーパーを複数同時起動しても初回の掃除で古い行だけを消し、新しい行は残し、
+/// shutdown 通知で両方とも終了する。また DB 接続エラー時は Err を返す。
+#[tokio::test]
+async fn forge_webhook_delivery_retention_sweeper_lifecycle_and_db_error() {
+    use std::time::Duration;
+
+    let app = TestApp::new().await;
+    let old_id = Uuid::new_v4();
+    let fresh_id = Uuid::new_v4();
+    let tag = Uuid::new_v4();
+
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO forge_webhook_deliveries (id, host, host_url, delivery_id, created_at) \
+             VALUES ($1, 'github', 'https://github.com', $2, CURRENT_TIMESTAMP - INTERVAL '31 days'), \
+                    ($3, 'github', 'https://github.com', $4, CURRENT_TIMESTAMP)",
+            [
+                old_id.into(),
+                format!("sweeper-old-{tag}").into(),
+                fresh_id.into(),
+                format!("sweeper-fresh-{tag}").into(),
+            ],
+        ))
+        .await
+        .expect("insert sweeper test rows");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sweeper1 = tokio::spawn(job::forge_webhook_retention::run_sweeper(
+        job_state(&app),
+        shutdown_rx.clone(),
+    ));
+    let sweeper2 = tokio::spawn(job::forge_webhook_retention::run_sweeper(
+        job_state(&app),
+        shutdown_rx,
+    ));
+
+    // 固定 sleep に頼らず、期限付きで古い行の削除完了を待つ
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let exists = forge_webhook_deliveries::Entity::find_by_id(old_id)
+                .one(&app.state.db)
+                .await
+                .expect("query old row")
+                .is_some();
+            if !exists {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("sweeper should purge expired row on startup");
+
+    shutdown_tx.send(true).expect("send shutdown");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        sweeper1.await.expect("sweeper 1 joined");
+        sweeper2.await.expect("sweeper 2 joined");
+    })
+    .await
+    .expect("both sweepers should stop on shutdown");
+
+    assert!(
+        forge_webhook_deliveries::Entity::find_by_id(fresh_id)
+            .one(&app.state.db)
+            .await
+            .expect("query fresh row")
+            .is_some(),
+        "新しい行は複数スイーパーの同時実行でも消えない"
+    );
+
+    forge_webhook_deliveries::Entity::delete_by_id(fresh_id)
+        .exec(&app.state.db)
+        .await
+        .expect("cleanup fresh row");
+
+    // 共有プールを閉じずに専用接続を閉じて DB エラーを確かめる
+    let dedicated = sea_orm::Database::connect(&app.state.settings.database_url)
+        .await
+        .expect("connect dedicated db");
+    let closed = dedicated.clone();
+    dedicated.close().await.expect("close dedicated db");
+    let err = job::forge_webhook_retention::purge_once(&closed)
+        .await
+        .expect_err("purge_once on closed connection should return Err");
+    assert!(!err.to_string().is_empty());
+
+    // 共有プールは引き続き使える
+    forge_webhook_deliveries::Entity::find()
+        .count(&app.state.db)
+        .await
+        .expect("shared pool remains usable");
 }
