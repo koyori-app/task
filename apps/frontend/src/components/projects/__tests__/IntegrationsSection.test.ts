@@ -1019,6 +1019,25 @@ describe('IntegrationsSection', () => {
     expect(bodyButton('連携する')).toBeTruthy();
   });
 
+  it('別のホストと連携済みで戻されたら、先に解除するよう案内する', async () => {
+    stubFetch({ connected: false });
+    mountSection({ callbackError: 'integration_already_connected' });
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('このプロジェクトはすでに連携しています');
+  });
+
+  it.each([
+    ['installation_missing', 'GitHub からインストールの情報が届きませんでした'],
+    ['internal_error', '連携の処理中にエラーが発生しました'],
+  ])('%s で戻されたら理由を出す', async (reason, message) => {
+    stubFetch({ connected: false });
+    mountSection({ callbackError: reason });
+    await flushPromises();
+
+    expect(document.body.textContent).toContain(message);
+  });
+
   describe('連携を変えられない人（can_manage: false）', () => {
     const REASON =
       '連携の設定を変えられるのは、テナントのオーナーと Admin、プロジェクトの Admin です。';
