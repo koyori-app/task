@@ -90,41 +90,6 @@ pub async fn task_label_entries<C: ConnectionTrait>(
     Ok(entries)
 }
 
-/// 前後スナップショットの差分から label_added / label_removed を 1 ラベルにつき
-/// 1 件ずつ記録する（docs/dev/features/tasks/4.collaboration.md の event_type 定義に対応）。
-/// 集合に変化が無ければ何も記録しない。
-pub async fn record_label_diff<C: ConnectionTrait>(
-    db: &C,
-    task_id: Uuid,
-    user_id: Option<Uuid>,
-    before: &[(Uuid, String)],
-    after: &[(Uuid, String)],
-) -> Result<(), AppError> {
-    let before_ids: std::collections::HashSet<Uuid> = before.iter().map(|(id, _)| *id).collect();
-    let after_ids: std::collections::HashSet<Uuid> = after.iter().map(|(id, _)| *id).collect();
-    for (id, name) in after.iter().filter(|(id, _)| !before_ids.contains(id)) {
-        record_activity(
-            db,
-            task_id,
-            user_id,
-            "label_added",
-            serde_json::json!({ "label_id": id, "name": name }),
-        )
-        .await?;
-    }
-    for (id, name) in before.iter().filter(|(id, _)| !after_ids.contains(id)) {
-        record_activity(
-            db,
-            task_id,
-            user_id,
-            "label_removed",
-            serde_json::json!({ "label_id": id, "name": name }),
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 pub fn priority_label(priority: tasks::TaskPriority) -> &'static str {
     match priority {
         tasks::TaskPriority::CriticalFire => "critical_fire",

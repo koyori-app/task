@@ -69,15 +69,17 @@ service クレートの `service::events` に置く。ハンドラー・ジョ�
 | 領域 | 出来事 | 副作用 |
 |---|---|---|
 | ステータス変更（単体更新、一括更新、担当者の完了、PR のマージ、レビュー待ちへの移動） | `StatusChanged` | アクティビティ `status_changed`、ウォッチャーへの通知（一括更新を除く） |
+| タスクの項目（完了ルール・優先度・種別・期限・開始予定・アーカイブ） | `CompletionRuleChanged`、`PriorityChanged`、`TaskTypeChanged`、`DeadlineChanged`、`PlannedStartChanged`、`Archived`、`Unarchived` | アクティビティだけ |
+| ラベル（単体更新、一括更新） | `LabelAdded`、`LabelRemoved`（`dispatch_label_diff` が前後の差分から 1 ラベルずつ渡す） | アクティビティだけ |
+| 担当者（単体更新、担当者の追加と削除、一括更新、自分の分の完了と取り消し） | `AssigneeAdded`、`AssigneeRemoved`、`AssigneeCompleted`、`AssigneeReopened` | アクティビティ。`AssigneeAdded` は、ロールがあり通知する文脈なら担当者をウォッチャーに登録し、本人でなければ `assigned` を通知する。一括更新はロールを持たず、通知もウォッチャーの登録もしない |
 
 残りの領域は、次の順に移す。
 
-1. タスクの項目（優先度・種別・期限・開始予定・完了ルール・アーカイブ）、担当者、ラベル。担当者は通知とウォッチャーの登録を伴う
-2. タスクの作成、説明文のメンション、関連、説明文の版の削除。作成は `task.created` の Webhook を伴う
-3. 外部の forge に由来する出来事。`dedupe_key` は出来事の種類と ID から `events` の中で作り、1 回だけ積む
-4. コメント（追加・編集・削除）。メンションの通知、コメントの通知、`comment.created` の Webhook を伴う
-5. レビューと PR のマージの通知。`PullRequestEvent` を足す
-6. Issue への書き戻し。`Updated` を足し、個別の呼び出しを塞ぐ
+1. タスクの作成、説明文のメンション、関連、説明文の版の削除。作成は `task.created` の Webhook を伴う
+2. 外部の forge に由来する出来事。`dedupe_key` は出来事の種類と ID から `events` の中で作り、1 回だけ積む
+3. コメント（追加・編集・削除）。メンションの通知、コメントの通知、`comment.created` の Webhook を伴う
+4. レビューと PR のマージの通知。`PullRequestEvent` を足す
+5. Issue への書き戻し。`Updated` を足し、個別の呼び出しを塞ぐ
 
 移す前の副作用は、統合テスト `domain_event_effects_integration` が操作ごとに固定している。移すときは、このテストの期待値を変えずに通す。
 

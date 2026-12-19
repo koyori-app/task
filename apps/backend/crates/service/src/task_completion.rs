@@ -15,7 +15,6 @@ use sea_orm::{
 use crate::custom_fields::ensure_required_custom_fields;
 use crate::error::AppError;
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
-use crate::task_activities::record_activity;
 use entity::{project_statuses, task_assignees, tasks};
 use payload::tasks::{ASSIGNEES_NOT_DONE, COMPLETION_NOT_REQUIRED, TASK_ALREADY_DONE};
 
@@ -154,19 +153,18 @@ pub async fn complete_assignee<C: ConnectionTrait>(
     user_id: Uuid,
 ) -> Result<CompletionOutcome, AppError> {
     let (task, assignee) = lock_task_and_assignee(txn, project_id, task_id, user_id).await?;
+    let ctx = TaskEventContext {
+        project_id,
+        task_id,
+        actor_id: Some(user_id),
+        notify: true,
+    };
 
     if assignee.completed_at.is_none() {
         let mut active: task_assignees::ActiveModel = assignee.into();
         active.completed_at = Set(Some(Utc::now().into()));
         active.update(txn).await?;
-        record_activity(
-            txn,
-            task_id,
-            Some(user_id),
-            "assignee_completed",
-            serde_json::json!({ "user_id": user_id }),
-        )
-        .await?;
+        dispatch(txn, &ctx, TaskEvent::AssigneeCompleted { user_id }).await?;
     }
 
     let current = project_statuses::Entity::find_by_id(task.status_id)
@@ -196,12 +194,7 @@ pub async fn complete_assignee<C: ConnectionTrait>(
     let task = active.update(txn).await?;
     dispatch(
         txn,
-        &TaskEventContext {
-            project_id,
-            task_id,
-            actor_id: Some(user_id),
-            notify: true,
-        },
+        &ctx,
         TaskEvent::StatusChanged {
             from,
             to: done.name,
@@ -232,14 +225,13 @@ pub async fn reopen_assignee<C: ConnectionTrait>(
         let mut active: task_assignees::ActiveModel = assignee.into();
         active.completed_at = Set(None);
         active.update(txn).await?;
-        record_activity(
-            txn,
+        let ctx = TaskEventContext {
+            project_id,
             task_id,
-            Some(user_id),
-            "assignee_reopened",
-            serde_json::json!({ "user_id": user_id }),
-        )
-        .await?;
+            actor_id: Some(user_id),
+            notify: true,
+        };
+        dispatch(txn, &ctx, TaskEvent::AssigneeReopened { user_id }).await?;
     }
     Ok(task)
 }

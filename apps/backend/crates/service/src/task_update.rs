@@ -15,12 +15,9 @@ use payload::tasks::UpdateTaskRequest;
 
 use crate::access::require_project_access;
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
-use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
-use crate::notifications::{notify_assigned, notify_description_mentioned};
-use crate::task_activities::{
-    extract_mentions, priority_label, record_activity, record_label_diff, status_name,
-    task_label_entries,
-};
+use crate::events::task::{TaskEvent, TaskEventContext, dispatch, dispatch_label_diff};
+use crate::notifications::notify_description_mentioned;
+use crate::task_activities::{extract_mentions, priority_label, status_name, task_label_entries};
 use crate::task_types;
 
 async fn record_task_field_activities<C: ConnectionTrait>(
@@ -31,49 +28,35 @@ async fn record_task_field_activities<C: ConnectionTrait>(
     before: &tasks::Model,
     payload: &UpdateTaskRequest,
 ) -> Result<(), AppError> {
+    let ctx = TaskEventContext {
+        project_id,
+        task_id,
+        actor_id: Some(user_id),
+        notify: true,
+    };
     if let Some(new_status_id) = payload.status_id
         && new_status_id != before.status_id
     {
         let from = status_name(db, before.status_id).await?;
         let to = status_name(db, new_status_id).await?;
-        dispatch(
-            db,
-            &TaskEventContext {
-                project_id,
-                task_id,
-                actor_id: Some(user_id),
-                notify: true,
-            },
-            TaskEvent::StatusChanged { from, to },
-        )
-        .await?;
+        dispatch(db, &ctx, TaskEvent::StatusChanged { from, to }).await?;
     }
     if let Some(new_rule) = payload.require_all_assignees_done
         && new_rule != before.require_all_assignees_done
     {
-        record_activity(
-            db,
-            task_id,
-            Some(user_id),
-            "completion_rule_changed",
-            serde_json::json!({ "require_all_assignees_done": new_rule }),
-        )
-        .await?;
+        let event = TaskEvent::CompletionRuleChanged {
+            require_all_assignees_done: new_rule,
+        };
+        dispatch(db, &ctx, event).await?;
     }
     if let Some(new_priority) = payload.priority
         && new_priority != before.priority
     {
-        record_activity(
-            db,
-            task_id,
-            Some(user_id),
-            "priority_changed",
-            serde_json::json!({
-                "from": priority_label(before.priority),
-                "to": priority_label(new_priority),
-            }),
-        )
-        .await?;
+        let event = TaskEvent::PriorityChanged {
+            from: priority_label(before.priority).to_string(),
+            to: priority_label(new_priority).to_string(),
+        };
+        dispatch(db, &ctx, event).await?;
     }
     if payload.clear_task_type_id || payload.task_type_id.is_some() {
         let new_type_id = if payload.clear_task_type_id {
@@ -84,14 +67,7 @@ async fn record_task_field_activities<C: ConnectionTrait>(
         if new_type_id != before.task_type_id {
             let from = task_types::task_type_name(db, before.task_type_id).await?;
             let to = task_types::task_type_name(db, new_type_id).await?;
-            record_activity(
-                db,
-                task_id,
-                Some(user_id),
-                "task_type_changed",
-                serde_json::json!({ "from": from, "to": to }),
-            )
-            .await?;
+            dispatch(db, &ctx, TaskEvent::TaskTypeChanged { from, to }).await?;
         }
     }
     if payload.clear_soft_deadline || payload.soft_deadline.is_some() {
@@ -102,18 +78,12 @@ async fn record_task_field_activities<C: ConnectionTrait>(
             payload.soft_deadline.or(before_soft)
         };
         if new_soft != before_soft {
-            record_activity(
-                db,
-                task_id,
-                Some(user_id),
-                "deadline_changed",
-                serde_json::json!({
-                    "field": "soft_deadline",
-                    "from": before_soft,
-                    "to": new_soft,
-                }),
-            )
-            .await?;
+            let event = TaskEvent::DeadlineChanged {
+                field: "soft_deadline",
+                from: before_soft,
+                to: new_soft,
+            };
+            dispatch(db, &ctx, event).await?;
         }
     }
     if payload.clear_hard_deadline || payload.hard_deadline.is_some() {
@@ -124,18 +94,12 @@ async fn record_task_field_activities<C: ConnectionTrait>(
             payload.hard_deadline.or(before_hard)
         };
         if new_hard != before_hard {
-            record_activity(
-                db,
-                task_id,
-                Some(user_id),
-                "deadline_changed",
-                serde_json::json!({
-                    "field": "hard_deadline",
-                    "from": before_hard,
-                    "to": new_hard,
-                }),
-            )
-            .await?;
+            let event = TaskEvent::DeadlineChanged {
+                field: "hard_deadline",
+                from: before_hard,
+                to: new_hard,
+            };
+            dispatch(db, &ctx, event).await?;
         }
     }
     if payload.clear_planned_start_on || payload.planned_start_on.is_some() {
@@ -146,33 +110,23 @@ async fn record_task_field_activities<C: ConnectionTrait>(
         };
         if new_start != before.planned_start_on {
             // deadline_changed に相乗りすると画面が「期限を変更」と表示するので別の種別にする
-            record_activity(
-                db,
-                task_id,
-                Some(user_id),
-                "planned_start_changed",
-                serde_json::json!({
-                    "from": before.planned_start_on,
-                    "to": new_start,
-                }),
-            )
-            .await?;
+            let event = TaskEvent::PlannedStartChanged {
+                from: before.planned_start_on,
+                to: new_start,
+            };
+            dispatch(db, &ctx, event).await?;
         }
     }
     if let Some(archived) = payload.is_archived
         && archived != before.is_archived
     {
-        let event_type = if archived { "archived" } else { "unarchived" };
-        record_activity(
-            db,
-            task_id,
-            Some(user_id),
-            event_type,
-            serde_json::json!({}),
-        )
-        .await?;
+        let event = if archived {
+            TaskEvent::Archived
+        } else {
+            TaskEvent::Unarchived
+        };
+        dispatch(db, &ctx, event).await?;
     }
-    let _ = project_id;
     Ok(())
 }
 
@@ -226,6 +180,12 @@ pub async fn update_task(
             .await?
     } else {
         db.begin().await?
+    };
+    let ctx = TaskEventContext {
+        project_id,
+        task_id,
+        actor_id: Some(actor_id),
+        notify: true,
     };
 
     // 種別は確かめるだけで、ロックは取らない（`milestone_id` と同じ。service::task_types の方針）。確認のあとに
@@ -429,7 +389,7 @@ pub async fn update_task(
             .await?;
         }
         let after_labels = task_label_entries(&txn, task_id).await?;
-        record_label_diff(&txn, task_id, Some(actor_id), &before_labels, &after_labels).await?;
+        dispatch_label_diff(&txn, &ctx, &before_labels, &after_labels).await?;
     }
 
     if parent_changes {
@@ -484,37 +444,21 @@ pub async fn update_task(
             }
             .insert(&txn)
             .await?;
-            record_activity(
-                &txn,
-                task_id,
-                Some(actor_id),
-                "assignee_added",
-                serde_json::json!({ "user_id": assignee.user_id, "role": assignee.role }),
-            )
-            .await?;
-            notify_assigned(
-                &txn,
-                project_id,
-                task_id,
-                assignee.user_id,
-                actor_id,
-                &assignee.role,
-            )
-            .await?;
+            let event = TaskEvent::AssigneeAdded {
+                user_id: assignee.user_id,
+                role: Some(assignee.role.clone()),
+            };
+            dispatch(&txn, &ctx, event).await?;
         }
         for assignee in current {
             if !seen.contains(&assignee.user_id) {
                 task_assignees::Entity::delete_by_id(assignee.id)
                     .exec(&txn)
                     .await?;
-                record_activity(
-                    &txn,
-                    task_id,
-                    Some(actor_id),
-                    "assignee_removed",
-                    serde_json::json!({ "user_id": assignee.user_id }),
-                )
-                .await?;
+                let event = TaskEvent::AssigneeRemoved {
+                    user_id: assignee.user_id,
+                };
+                dispatch(&txn, &ctx, event).await?;
             }
         }
     }
@@ -574,6 +518,13 @@ pub async fn bulk_update_one(
     update: &BulkUpdateFields,
 ) -> Result<bool, AppError> {
     let txn = db.begin().await?;
+    let ctx = TaskEventContext {
+        project_id,
+        task_id,
+        actor_id: Some(user_id),
+        // 一括更新は通知しない（docs/dev/features/tasks/7.extensions.md）
+        notify: false,
+    };
     // 担当者ごとの完了の判定がずれないよう、タスク行をロックしてから読む
     let task = crate::task_completion::lock_task(&txn, project_id, task_id).await?;
     let snapshot = task.clone();
@@ -607,18 +558,7 @@ pub async fn bulk_update_one(
             };
             let from = status_name(&txn, snapshot.status_id).await?;
             let to = status_name(&txn, status_id).await?;
-            dispatch(
-                &txn,
-                &TaskEventContext {
-                    project_id,
-                    task_id,
-                    actor_id: Some(user_id),
-                    // 一括更新は通知しない（docs/dev/features/tasks/7.extensions.md）
-                    notify: false,
-                },
-                TaskEvent::StatusChanged { from, to },
-            )
-            .await?;
+            dispatch(&txn, &ctx, TaskEvent::StatusChanged { from, to }).await?;
         }
     }
 
@@ -655,14 +595,11 @@ pub async fn bulk_update_one(
             }
             .insert(&txn)
             .await?;
-            record_activity(
-                &txn,
-                task_id,
-                Some(user_id),
-                "assignee_added",
-                serde_json::json!({ "user_id": assignee_id }),
-            )
-            .await?;
+            let event = TaskEvent::AssigneeAdded {
+                user_id: assignee_id,
+                role: None,
+            };
+            dispatch(&txn, &ctx, event).await?;
         }
     }
 
@@ -734,7 +671,7 @@ pub async fn bulk_update_one(
 
     if let Some(before_labels) = before_labels {
         let after_labels = task_label_entries(&txn, task_id).await?;
-        record_label_diff(&txn, task_id, Some(user_id), &before_labels, &after_labels).await?;
+        dispatch_label_diff(&txn, &ctx, &before_labels, &after_labels).await?;
     }
 
     let linked = crate::github::sync::mark_pending_push(&txn, task_id).await?;

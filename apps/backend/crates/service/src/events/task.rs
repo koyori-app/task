@@ -1,27 +1,98 @@
 //! タスクの出来事と、その副作用の振り分け（docs/dev/design/domain-events.md）。
 
+use chrono::{DateTime, NaiveDate, Utc};
 use payload::task_activities::ActivityEvent;
 use sea_orm::{ConnectionTrait, prelude::Uuid};
 
 use crate::error::AppError;
-use crate::notifications::notify_status_changed;
+use crate::notifications::{notify_assigned, notify_status_changed};
 use crate::task_activities::record_activity;
 
 /// タスクに起きた出来事。変更した側はこれを作って `dispatch` に渡すだけで、
 /// どの副作用を出すかは `dispatch` が決める。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskEvent {
-    StatusChanged { from: String, to: String },
+    StatusChanged {
+        from: String,
+        to: String,
+    },
+    CompletionRuleChanged {
+        require_all_assignees_done: bool,
+    },
+    /// `from` / `to` は `task_activities::priority_label` の綴り
+    PriorityChanged {
+        from: String,
+        to: String,
+    },
+    /// 種別の名前。種別なしは None
+    TaskTypeChanged {
+        from: Option<String>,
+        to: Option<String>,
+    },
+    /// `field` は `soft_deadline` か `hard_deadline`
+    DeadlineChanged {
+        field: &'static str,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+    },
+    PlannedStartChanged {
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    },
+    Archived,
+    Unarchived,
+    LabelAdded {
+        label_id: Uuid,
+        name: String,
+    },
+    LabelRemoved {
+        label_id: Uuid,
+        name: String,
+    },
+    /// `role` が None なのは一括更新（payload に `role` を書かず、通知もウォッチャーの登録もしない）
+    AssigneeAdded {
+        user_id: Uuid,
+        role: Option<String>,
+    },
+    AssigneeRemoved {
+        user_id: Uuid,
+    },
+    AssigneeCompleted {
+        user_id: Uuid,
+    },
+    AssigneeReopened {
+        user_id: Uuid,
+    },
 }
 
 impl TaskEvent {
     /// `task_activities` に書く種別と payload。形は docs/dev/features/tasks/4.collaboration.md の表
     fn activity(&self) -> ActivityEvent {
-        match self {
-            Self::StatusChanged { from, to } => ActivityEvent::StatusChanged {
-                from: from.clone(),
-                to: to.clone(),
+        match self.clone() {
+            Self::StatusChanged { from, to } => ActivityEvent::StatusChanged { from, to },
+            Self::CompletionRuleChanged {
+                require_all_assignees_done,
+            } => ActivityEvent::CompletionRuleChanged {
+                require_all_assignees_done,
             },
+            Self::PriorityChanged { from, to } => ActivityEvent::PriorityChanged { from, to },
+            Self::TaskTypeChanged { from, to } => ActivityEvent::TaskTypeChanged { from, to },
+            Self::DeadlineChanged { field, from, to } => ActivityEvent::DeadlineChanged {
+                field: field.to_string(),
+                from,
+                to,
+            },
+            Self::PlannedStartChanged { from, to } => {
+                ActivityEvent::PlannedStartChanged { from, to }
+            }
+            Self::Archived => ActivityEvent::Archived {},
+            Self::Unarchived => ActivityEvent::Unarchived {},
+            Self::LabelAdded { label_id, name } => ActivityEvent::LabelAdded { label_id, name },
+            Self::LabelRemoved { label_id, name } => ActivityEvent::LabelRemoved { label_id, name },
+            Self::AssigneeAdded { user_id, role } => ActivityEvent::AssigneeAdded { user_id, role },
+            Self::AssigneeRemoved { user_id } => ActivityEvent::AssigneeRemoved { user_id },
+            Self::AssigneeCompleted { user_id } => ActivityEvent::AssigneeCompleted { user_id },
+            Self::AssigneeReopened { user_id } => ActivityEvent::AssigneeReopened { user_id },
         }
     }
 }
@@ -44,15 +115,65 @@ pub async fn dispatch<C: ConnectionTrait>(
     event: TaskEvent,
 ) -> Result<(), AppError> {
     let (event_type, payload) = event.activity().into_row();
+    record_activity(txn, ctx.task_id, ctx.actor_id, &event_type, payload).await?;
     // ワイルドカードの腕を書かない。variant を足したら副作用を全部決めないとコンパイルできない
     match event {
         TaskEvent::StatusChanged { from, to } => {
-            record_activity(txn, ctx.task_id, ctx.actor_id, &event_type, payload).await?;
             if ctx.notify {
                 notify_status_changed(txn, ctx.project_id, ctx.task_id, ctx.actor_id, &from, &to)
                     .await?;
             }
         }
+        TaskEvent::AssigneeAdded { user_id, role } => {
+            if ctx.notify
+                && let Some(role) = &role
+            {
+                let assigned_by = ctx.actor_id.ok_or_else(|| {
+                    AppError::Internal(anyhow::anyhow!("assignee_added には操作者が要る"))
+                })?;
+                notify_assigned(txn, ctx.project_id, ctx.task_id, user_id, assigned_by, role)
+                    .await?;
+            }
+        }
+        TaskEvent::CompletionRuleChanged { .. }
+        | TaskEvent::PriorityChanged { .. }
+        | TaskEvent::TaskTypeChanged { .. }
+        | TaskEvent::DeadlineChanged { .. }
+        | TaskEvent::PlannedStartChanged { .. }
+        | TaskEvent::Archived
+        | TaskEvent::Unarchived
+        | TaskEvent::LabelAdded { .. }
+        | TaskEvent::LabelRemoved { .. }
+        | TaskEvent::AssigneeRemoved { .. }
+        | TaskEvent::AssigneeCompleted { .. }
+        | TaskEvent::AssigneeReopened { .. } => {}
+    }
+    Ok(())
+}
+
+/// 前後のラベルの (id, 名前) の差分から、1 ラベルにつき 1 件ずつ
+/// `LabelAdded` / `LabelRemoved` を渡す。集合が変わらなければ何もしない。
+pub async fn dispatch_label_diff<C: ConnectionTrait>(
+    txn: &C,
+    ctx: &TaskEventContext,
+    before: &[(Uuid, String)],
+    after: &[(Uuid, String)],
+) -> Result<(), AppError> {
+    let before_ids: std::collections::HashSet<Uuid> = before.iter().map(|(id, _)| *id).collect();
+    let after_ids: std::collections::HashSet<Uuid> = after.iter().map(|(id, _)| *id).collect();
+    for (id, name) in after.iter().filter(|(id, _)| !before_ids.contains(id)) {
+        let event = TaskEvent::LabelAdded {
+            label_id: *id,
+            name: name.clone(),
+        };
+        dispatch(txn, ctx, event).await?;
+    }
+    for (id, name) in before.iter().filter(|(id, _)| !after_ids.contains(id)) {
+        let event = TaskEvent::LabelRemoved {
+            label_id: *id,
+            name: name.clone(),
+        };
+        dispatch(txn, ctx, event).await?;
     }
     Ok(())
 }
@@ -60,20 +181,120 @@ pub async fn dispatch<C: ConnectionTrait>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    // 画面と既存の行がこの形を読む
+    // 画面と既存の行がこの形を読む。種別名と payload を出来事ごとに固定する
     #[test]
-    fn status_changed_activity_shape_is_fixed() {
-        let event = TaskEvent::StatusChanged {
-            from: "Backlog".into(),
-            to: "Done".into(),
-        };
-        assert_eq!(
-            event.activity().into_row(),
+    fn activity_shapes_are_fixed() {
+        let id = Uuid::nil();
+        let at: DateTime<Utc> = "2026-01-02T03:04:05Z".parse().unwrap();
+        let day: NaiveDate = "2026-01-02".parse().unwrap();
+        let cases = [
             (
-                "status_changed".to_string(),
-                serde_json::json!({ "from": "Backlog", "to": "Done" })
-            )
-        );
+                TaskEvent::StatusChanged {
+                    from: "Backlog".into(),
+                    to: "Done".into(),
+                },
+                "status_changed",
+                json!({ "from": "Backlog", "to": "Done" }),
+            ),
+            (
+                TaskEvent::CompletionRuleChanged {
+                    require_all_assignees_done: true,
+                },
+                "completion_rule_changed",
+                json!({ "require_all_assignees_done": true }),
+            ),
+            (
+                TaskEvent::PriorityChanged {
+                    from: "low".into(),
+                    to: "critical_fire".into(),
+                },
+                "priority_changed",
+                json!({ "from": "low", "to": "critical_fire" }),
+            ),
+            (
+                TaskEvent::TaskTypeChanged {
+                    from: None,
+                    to: Some("Bug".into()),
+                },
+                "task_type_changed",
+                json!({ "from": null, "to": "Bug" }),
+            ),
+            (
+                TaskEvent::DeadlineChanged {
+                    field: "hard_deadline",
+                    from: Some(at),
+                    to: None,
+                },
+                "deadline_changed",
+                json!({ "field": "hard_deadline", "from": at, "to": null }),
+            ),
+            (
+                TaskEvent::PlannedStartChanged {
+                    from: None,
+                    to: Some(day),
+                },
+                "planned_start_changed",
+                json!({ "from": null, "to": day }),
+            ),
+            (TaskEvent::Archived, "archived", json!({})),
+            (TaskEvent::Unarchived, "unarchived", json!({})),
+            (
+                TaskEvent::LabelAdded {
+                    label_id: id,
+                    name: "bug".into(),
+                },
+                "label_added",
+                json!({ "label_id": id, "name": "bug" }),
+            ),
+            (
+                TaskEvent::LabelRemoved {
+                    label_id: id,
+                    name: "bug".into(),
+                },
+                "label_removed",
+                json!({ "label_id": id, "name": "bug" }),
+            ),
+            (
+                TaskEvent::AssigneeAdded {
+                    user_id: id,
+                    role: Some("reviewer".into()),
+                },
+                "assignee_added",
+                json!({ "user_id": id, "role": "reviewer" }),
+            ),
+            // 一括更新は role を書かない
+            (
+                TaskEvent::AssigneeAdded {
+                    user_id: id,
+                    role: None,
+                },
+                "assignee_added",
+                json!({ "user_id": id }),
+            ),
+            (
+                TaskEvent::AssigneeRemoved { user_id: id },
+                "assignee_removed",
+                json!({ "user_id": id }),
+            ),
+            (
+                TaskEvent::AssigneeCompleted { user_id: id },
+                "assignee_completed",
+                json!({ "user_id": id }),
+            ),
+            (
+                TaskEvent::AssigneeReopened { user_id: id },
+                "assignee_reopened",
+                json!({ "user_id": id }),
+            ),
+        ];
+        for (event, event_type, payload) in cases {
+            assert_eq!(
+                event.activity().into_row(),
+                (event_type.to_string(), payload),
+                "{event:?}"
+            );
+        }
     }
 }
