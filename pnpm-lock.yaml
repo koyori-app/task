@@ -129,8 +129,8 @@ importers:
         specifier: 'catalog:'
         version: 1.8.0
       '@formkit/drag-and-drop':
-        specifier: 0.7.0
-        version: 0.7.0
+        specifier: 0.9.0
+        version: 0.9.0
       '@koyori-app/arc':
         specifier: 'catalog:'
         version: 0.1.0-alpha.9
@@ -1158,8 +1158,8 @@ packages:
   '@floating-ui/utils@0.2.12':
     resolution: {integrity: sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==}
 
-  '@formkit/drag-and-drop@0.7.0':
-    resolution: {integrity: sha512-nKK0tdxa9cXgr7mpQHQ/1Z9wS/oe3gI57U8jNlWYsoges0eH2ah7Fa6PBltXkIHZlnkQXAFmKorwUBXq6jsBwA==}
+  '@formkit/drag-and-drop@0.9.0':
+    resolution: {integrity: sha512-kZUpre39XIqCVlNpunuWR8BxwEdEiJ7dxU24hj//diWJfUksjJBrd9bWXHZaEKfcoJhu8ro6aI7Inpc/SiyT4A==}
     peerDependencies:
       '@marko/runtime-tags': '>=6.0.166'
     peerDependenciesMeta:
@@ -9338,7 +9338,7 @@ snapshots:
 
   '@floating-ui/utils@0.2.12': {}
 
-  '@formkit/drag-and-drop@0.7.0': {}
+  '@formkit/drag-and-drop@0.9.0': {}
 
   '@hapi/hoek@9.3.0': {}
 
