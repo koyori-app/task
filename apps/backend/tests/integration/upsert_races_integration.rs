@@ -76,11 +76,11 @@ async fn first_notification_settings_save_racing_another_save_succeeds() {
     assert_eq!(body["discord_mention"], false);
 }
 
-async fn hold_label(app: &TestApp, tp: &TestTenantProject) -> DatabaseTransaction {
+async fn hold_label(app: &TestApp, tp: &TestTenantProject, name: &str) -> DatabaseTransaction {
     let holding = app.state.db.begin().await.unwrap();
     labels::ActiveModel {
         id: Set(Uuid::new_v4()),
-        name: Set("bug".into()),
+        name: Set(name.into()),
         description: Set("先に作った".into()),
         color: Set("#111111".into()),
         icon_url: Set(None),
@@ -118,7 +118,7 @@ fn label<'a>(list: &'a Value, name: &str) -> &'a Value {
 #[tokio::test]
 async fn label_import_racing_another_create_skips_the_existing_label() {
     let (app, tp, _) = setup().await;
-    let holding = hold_label(&app, &tp).await;
+    let holding = hold_label(&app, &tp, "bug").await;
     let body = json!({
         "version": 1,
         "labels": [
@@ -138,7 +138,7 @@ async fn label_import_racing_another_create_skips_the_existing_label() {
 #[tokio::test]
 async fn label_import_racing_another_create_overwrites_the_existing_label() {
     let (app, tp, _) = setup().await;
-    let holding = hold_label(&app, &tp).await;
+    let holding = hold_label(&app, &tp, "bug").await;
     let body = json!({
         "version": 1,
         "on_conflict": "overwrite",
@@ -200,4 +200,78 @@ async fn label_import_that_skips_does_not_wait_for_a_rename_in_progress() {
     assert_eq!(label(&list, "a")["color"], "#222222");
     assert_eq!(label(&list, "z")["color"], "#111111");
     renaming.commit().await.unwrap();
+}
+
+/// 上書きのインポートが a を作った後に、名前の変更が z を a に変え始めても、デッドロックしない（TASK-806）。
+/// インポートを m の確定していない作成で止め、その間に名前の変更を送ってから m を確定させる
+#[tokio::test]
+async fn label_overwrite_import_racing_a_rename_into_its_new_name_does_not_deadlock() {
+    let (app, tp, _) = setup().await;
+    let z = labels::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set("z".into()),
+        description: Set(String::new()),
+        color: Set("#111111".into()),
+        icon_url: Set(None),
+        project_id: Set(Some(tp.project_id)),
+        icon_emoji: Set(None),
+    }
+    .insert(&app.state.db)
+    .await
+    .unwrap();
+    let holding = hold_label(&app, &tp, "m").await;
+
+    // インポートは a を作り、m の確定を待つ
+    let body = json!({
+        "version": 1,
+        "on_conflict": "overwrite",
+        "labels": [
+            { "name": "a", "color": "#222222", "description": "" },
+            { "name": "m", "color": "#333333", "description": "" },
+            { "name": "z", "color": "#444444", "description": "" },
+        ],
+    });
+    let importing = tokio::spawn(import(&app, &tp, body));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!importing.is_finished(), "the import must wait for m");
+
+    // 名前の変更が z を a に変え始める
+    let url = format!(
+        "{}/v1/tenants/{}/projects/{}/labels/{}",
+        app.base_url(),
+        tp.tenant_id,
+        tp.project_id,
+        z.id
+    );
+    let renaming = tokio::spawn(
+        app.session_client()
+            .put(url)
+            .json(&json!({ "name": "a" }))
+            .send(),
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !renaming.is_finished(),
+        "the rename must wait for the import"
+    );
+
+    holding.commit().await.unwrap();
+    let wait = |task: tokio::task::JoinHandle<reqwest::Result<Response>>| async move {
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    };
+    let imported = wait(importing).await;
+    let renamed = wait(renaming).await;
+
+    assert_eq!(imported.status(), StatusCode::OK);
+    // インポートが先に a を作ったので、名前の変更は一意制約に当たる
+    assert_eq!(renamed.status(), StatusCode::CONFLICT);
+    let list: Value = imported.json().await.unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    assert_eq!(label(&list, "a")["color"], "#222222");
+    assert_eq!(label(&list, "m")["color"], "#333333");
+    assert_eq!(label(&list, "z")["color"], "#444444");
 }
