@@ -76,10 +76,19 @@ function compareStrings(left: string, right: string) {
   return l.length - r.length;
 }
 
-/** backend は親の循環（自分自身・子孫を親にする）を 409、消えたタスクを 404 で拒む */
+/**
+ * backend は親の循環（自分自身・子孫を親にする）を 409 `conflict`、消えたタスクを 404 で拒む。
+ * 本文が `conflict` 以外の 409 は、ほかの更新と重なってやり直しを使い切ったとき
+ */
 function parentErrorMessage(error: unknown) {
-  const status = error instanceof OpenApiVueQueryError ? error.response?.status : undefined;
-  if (status === 409) return '自分自身や子孫のタスクは親にできません';
+  const isApiError = error instanceof OpenApiVueQueryError;
+  const status = isApiError ? error.response?.status : undefined;
+  if (status === 409) {
+    const message = isApiError ? (error.error as { message?: unknown } | null)?.message : undefined;
+    return message === 'conflict'
+      ? '自分自身や子孫のタスクは親にできません'
+      : 'ほかの更新と重なりました。もう一度お試しください';
+  }
   if (status === 404) return 'タスクが見つかりません。削除された可能性があります';
   return '親タスクの更新に失敗しました';
 }

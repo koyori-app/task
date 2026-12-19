@@ -380,6 +380,45 @@ fn is_lock_contention(err: &AppError) -> bool {
     has_sql_state(err, &["55P03", "40P01"])
 }
 
+/// SERIALIZABLE で走る書き込みを試す回数。使い切ったら 409
+const SERIALIZABLE_ATTEMPTS: usize = 3;
+
+/// SERIALIZABLE で走る書き込み（`attempt` は 1 回分のトランザクション）を、直列化の失敗（40001）や
+/// デッドロック（40P01）なら全部巻き戻して最初からやり直す（書き込みは確定した 1 回分だけ残る）。
+/// 間は空けない（40001 はすぐのやり直しが Postgres の推奨。デッドロックは相手が進むので待てば通る）。
+/// `operation` と `task_id` は、使い切ったときのログでどの要求かを辿るためだけに使う
+pub(crate) async fn retry_serializable<T, F, Fut>(
+    operation: &'static str,
+    task_id: Uuid,
+    mut attempt: F,
+) -> Result<T, AppError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, AppError>>,
+{
+    let mut attempts = 0;
+    loop {
+        attempts += 1;
+        match attempt().await {
+            Err(err) if has_sql_state(&err, &["40001", "40P01"]) => {
+                if attempts == SERIALIZABLE_ATTEMPTS {
+                    // 循環の 409 と見分けられるよう、本文を分けて元のエラーをログに残す
+                    tracing::warn!(
+                        operation,
+                        %task_id,
+                        error = %err,
+                        "serializable write kept failing to serialize"
+                    );
+                    return Err(AppError::ConflictDetail(
+                        "ほかの更新と重なりました。もう一度お試しください".to_string(),
+                    ));
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Postgres のエラーで、SQLSTATE が `codes` のどれかか
 pub(crate) fn has_sql_state(err: &AppError, codes: &[&str]) -> bool {
     let AppError::Internal(err) = err else {

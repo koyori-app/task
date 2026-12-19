@@ -923,3 +923,49 @@ async fn updates_making_each_other_the_parent_end_in_one_success_and_one_conflic
         "片方だけが親を持つ: {parents:?}"
     );
 }
+
+/// 互いを逆向きにブロックする 2 本の関係の追加を、どちらも相手の関係を読む前の版で走らせる。循環の検査は両方とも
+/// 通るので、SERIALIZABLE が片方を直列化の失敗（40001）にする。その 1 本はやり直して循環を見つけ 409 になる
+/// （修正前は 500）。どちらの順でも循環はできない
+#[tokio::test]
+async fn inverse_blocking_relations_end_in_one_success_and_one_conflict() {
+    let fx = MoveFx::new().await;
+    let (a, b) = (fx.task(fx.todo).await, fx.task(fx.todo).await);
+    // 2 本とも循環の検査（最初の文）を終えてから、関係の行の外部キーの検査（タスク行の KEY SHARE）で待たせる
+    let (holder, pid) = crate::sprints_integration::hold(
+        &fx.app,
+        "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
+        a,
+    )
+    .await;
+    let add = |task: Uuid, target: Uuid| {
+        fx.send(
+            "POST",
+            format!("/tasks/{task}/relations"),
+            json!({"type": "blocks", "target_task_id": target}),
+        )
+    };
+    let (first, second) = (add(a, b), add(b, a));
+    wait_blocked(&fx.app, pid, 2).await;
+    holder.commit().await.unwrap();
+
+    let mut statuses = [first.await.unwrap(), second.await.unwrap()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    let edges = fx
+        .app
+        .state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS n FROM task_relations \
+             WHERE blocker_task_id IN ($1, $2) OR blocked_task_id IN ($1, $2)",
+            [a.into(), b.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap();
+    assert_eq!(edges, 1, "片方の向きだけが残る");
+}
