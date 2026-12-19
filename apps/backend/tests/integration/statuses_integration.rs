@@ -1834,3 +1834,81 @@ async fn status_change_waiting_for_tasks_does_not_block_key_share() {
     assert_eq!(changed, StatusCode::OK);
     assert_eq!(fx.pending_push().await, HashSet::from([task]));
 }
+
+async fn soft_delete_task(app: &TestApp, tp: &TestTenantProject, task_id: Uuid) {
+    let res = app
+        .delete_with_session(&format!(
+            "/v1/tenants/{}/projects/{}/tasks/{task_id}",
+            tp.tenant_id, tp.project_id
+        ))
+        .await;
+    assert!(res.status().is_success(), "delete task: {}", res.status());
+}
+
+async fn task_row(app: &TestApp, id: Uuid) -> tasks::Model {
+    tasks::Entity::find_by_id(id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// 削除済みのタスクだけが残るステータスは、移す先を渡さなくても消せ、削除済みのタスクは
+/// 既定のステータスへ移る（削除済みのタスクの `status_id` が外部キーで DELETE を止めていた）。
+/// 既定のステータスそのものは、削除済みのタスクが居ても今までどおり消せない。
+#[tokio::test]
+async fn a_status_holding_only_deleted_tasks_can_be_deleted_and_moves_them_to_the_default() {
+    let (app, tp, _done_id, default_id, _old_task_id, _next_task_id) = setup().await;
+    let extra = create_status(&app, &tp, "Extra", false, false).await;
+    let deleted = create_task(&app, &tp, extra, "deleted").await;
+    soft_delete_task(&app, &tp, deleted).await;
+    let deleted_in_default = create_task(&app, &tp, default_id, "deleted in default").await;
+    soft_delete_task(&app, &tp, deleted_in_default).await;
+
+    assert_eq!(
+        delete_status(&app, &tp, extra).await,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        project_statuses::Entity::find_by_id(extra)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let moved = task_row(&app, deleted).await;
+    assert_eq!(moved.status_id, default_id);
+    assert!(moved.deleted_at.is_some(), "削除済みのまま移す");
+
+    assert_eq!(
+        delete_status(&app, &tp, default_id).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        task_row(&app, deleted_in_default).await.status_id,
+        default_id
+    );
+}
+
+/// 生存タスクと削除済みのタスクが居るステータスは、今までどおり移す先が要り、渡した先へ両方とも移る。
+#[tokio::test]
+async fn deleting_a_status_moves_live_and_deleted_tasks_to_the_given_status() {
+    let (app, tp, done_id, _default_id, _old_task_id, _next_task_id) = setup().await;
+    let extra = create_status(&app, &tp, "Extra", false, false).await;
+    let live = create_task(&app, &tp, extra, "live").await;
+    let deleted = create_task(&app, &tp, extra, "deleted").await;
+    soft_delete_task(&app, &tp, deleted).await;
+
+    assert_eq!(
+        delete_status(&app, &tp, extra).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        remove_done(&app, &tp, extra, done_id, true).await,
+        StatusCode::NO_CONTENT
+    );
+    let live = task_row(&app, live).await;
+    assert_eq!(live.status_id, done_id);
+    assert!(live.completed_at.is_some());
+    assert_eq!(task_row(&app, deleted).await.status_id, done_id);
+}
