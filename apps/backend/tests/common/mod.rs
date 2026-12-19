@@ -1017,6 +1017,8 @@ impl TestApp {
         pin_test_endpoints(&mut settings, endpoints);
         settings.email_verification_app_url = "http://localhost:3000".to_string();
         settings.gitlab = Some(gitlab_test_settings(instance_url));
+        // GitLab だけの構成にする。同じプロセスで先に走った GitHub の試験が環境変数を残していることがある
+        settings.github_app = None;
         Self::build(settings).await
     }
 
