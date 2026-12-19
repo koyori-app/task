@@ -561,4 +561,47 @@ mod tests {
         expected.push(None);
         assert_eq!(calls, expected);
     }
+
+    /// `results` を先頭から順に返す `attempt` で `retry_serializable` を回し、呼ばれた回数を返す
+    async fn run_serializable(
+        results: Vec<Result<u32, AppError>>,
+    ) -> (Result<u32, AppError>, usize) {
+        let results = Mutex::new(results.into_iter());
+        let calls = Mutex::new(0);
+        let result = retry_serializable("test", Uuid::nil(), || {
+            *calls.lock().unwrap() += 1;
+            let next = results.lock().unwrap().next().expect("呼ばれすぎ");
+            async move { next }
+        })
+        .await;
+        (result, calls.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn serializable_retries_serialization_failure_and_deadlock_until_success() {
+        let (result, calls) =
+            run_serializable(vec![Err(exec_err("40001")), Err(query_err("40P01")), Ok(5)]).await;
+        assert_eq!(result.unwrap(), 5);
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn serializable_returns_other_error_at_once() {
+        let (result, calls) = run_serializable(vec![Err(exec_err("55P03"))]).await;
+        assert!(matches!(result, Err(AppError::Internal(_))));
+        assert_eq!(calls, 1);
+        let (result, calls) = run_serializable(vec![Err(AppError::Conflict)]).await;
+        assert!(matches!(result, Err(AppError::Conflict)));
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn serializable_gives_conflict_detail_after_last_attempt() {
+        let results = (0..SERIALIZABLE_ATTEMPTS)
+            .map(|i| Err(exec_err(if i % 2 == 0 { "40001" } else { "40P01" })))
+            .collect();
+        let (result, calls) = run_serializable(results).await;
+        assert!(matches!(result, Err(AppError::ConflictDetail(_))));
+        assert_eq!(calls, SERIALIZABLE_ATTEMPTS);
+    }
 }
