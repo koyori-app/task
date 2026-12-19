@@ -8,6 +8,7 @@
 use crate::common::{
     TestApp, TestTenantProject, TestUser, create_status, insert_extra_project, insert_tenant,
 };
+use crate::mcp_more_tools_integration::insert_member;
 use axum::http::StatusCode;
 use backend::utils::desktop_auth::s256_challenge;
 use entity::scopes::Scope;
@@ -1476,6 +1477,143 @@ async fn update_task_adds_and_removes_labels_by_name() {
     assert_eq!(
         ids_of(&fetched["labels"], |label| &label["id"]),
         sorted(&[bug, ui])
+    );
+}
+
+#[tokio::test]
+async fn update_task_adds_and_removes_assignees_by_name() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let me = username(&app, fx.user.id).await;
+    let created = call(
+        &app,
+        &token,
+        "create_task",
+        json!({ "project": fx.project_key, "title": "担当者を付け外す", "assignees": [me] }),
+    )
+    .await
+    .json();
+    let reference = format!("{}-{}", fx.project_key, created["seq_id"]);
+    let assignee_ids =
+        |fetched: &Value| ids_of(&fetched["assignees"], |assignee| &assignee["user"]["id"]);
+
+    // 知らない名前は候補を付けて断り、担当者は変わらない
+    let outcome = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": reference, "add_assignees": ["nobody"] }),
+    )
+    .await;
+    assert_eq!(
+        outcome.error(),
+        format!("Assignable user not found: nobody (this project has {me})")
+    );
+
+    let member = insert_member(&app, fx.tp.tenant_id).await;
+    let member_name = username(&app, member.id).await;
+    call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": reference, "add_assignees": [member_name.to_uppercase()] }),
+    )
+    .await
+    .json();
+    let fetched = call(&app, &token, "get_task", json!({ "task": reference }))
+        .await
+        .json();
+    assert_eq!(assignee_ids(&fetched), sorted(&[fx.user.id, member.id]));
+
+    // 外すのは名前でも UUID でもよく、ほかの担当者は残る
+    call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": reference, "remove_assignees": [me] }),
+    )
+    .await
+    .json();
+    let fetched = call(&app, &token, "get_task", json!({ "task": reference }))
+        .await
+        .json();
+    assert_eq!(assignee_ids(&fetched), sorted(&[member.id]));
+    assert_eq!(fetched["assignees"][0]["role"], "assignee");
+
+    call(
+        &app,
+        &token,
+        "update_task",
+        json!({
+            "task": reference,
+            "add_assignees": [fx.user.id.to_string()],
+            "remove_assignees": [member.id.to_string()],
+        }),
+    )
+    .await
+    .json();
+    let fetched = call(&app, &token, "get_task", json!({ "task": reference }))
+        .await
+        .json();
+    assert_eq!(assignee_ids(&fetched), sorted(&[fx.user.id]));
+}
+
+#[tokio::test]
+async fn update_task_assignees_need_the_write_scope() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let writer = api_pat(&app, &fx).await;
+    let me = username(&app, fx.user.id).await;
+    let created = call(
+        &app,
+        &writer,
+        "create_task",
+        json!({ "project": fx.project_key, "title": "担当者を変えられない", "assignees": [me] }),
+    )
+    .await
+    .json();
+    let reference = format!("{}-{}", fx.project_key, created["seq_id"]);
+    let member = insert_member(&app, fx.tp.tenant_id).await;
+    let reader = app
+        .insert_pat(
+            fx.user.id,
+            fx.tp.tenant_id,
+            vec![Scope::ReadProject, Scope::ReadTask],
+            None,
+        )
+        .await;
+
+    for arguments in [
+        json!({ "task": reference, "add_assignees": [member.id.to_string()] }),
+        json!({ "task": reference, "remove_assignees": [me] }),
+    ] {
+        let outcome = call(&app, &reader, "update_task", arguments).await;
+        assert_eq!(outcome.error(), "403 forbidden");
+    }
+    let fetched = call(&app, &reader, "get_task", json!({ "task": reference }))
+        .await
+        .json();
+    assert_eq!(
+        ids_of(&fetched["assignees"], |assignee| &assignee["user"]["id"]),
+        sorted(&[fx.user.id])
+    );
+
+    // 対照: write:task のある PAT なら同じ変更が通る
+    call(
+        &app,
+        &writer,
+        "update_task",
+        json!({ "task": reference, "add_assignees": [member.id.to_string()] }),
+    )
+    .await
+    .json();
+    let fetched = call(&app, &writer, "get_task", json!({ "task": reference }))
+        .await
+        .json();
+    assert_eq!(
+        ids_of(&fetched["assignees"], |assignee| &assignee["user"]["id"]),
+        sorted(&[fx.user.id, member.id])
     );
 }
 

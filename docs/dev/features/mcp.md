@@ -347,7 +347,7 @@ UUID は確かめずに API へ渡す。
 | `search_tasks` | `project`、`q`、`limit`、`offset` | `GET …/tasks/search` |
 | `get_task` | `task`、`project` | `GET …/tasks/{task}` |
 | `create_task` | `project`、`title`、`description`、`status`、`priority`、`parent_task_id`、`labels`、`assignees`、`task_type`、`milestone`、`sprint`、`soft_deadline`、`hard_deadline`、`planned_start_on`、`estimated_minutes` | `POST …/projects/{project}/tasks` |
-| `update_task` | `task`、`project`、`title`、`description`、`clear_description`、`status`、`priority`、`progress_pct`、`add_labels`、`remove_labels`、`is_archived` | `PUT …/tasks/{task}` |
+| `update_task` | `task`、`project`、`title`、`description`、`clear_description`、`status`、`priority`、`progress_pct`、`add_labels`、`remove_labels`、`add_assignees`、`remove_assignees`、`is_archived` | `PUT …/tasks/{task}` |
 | `list_task_comments` | `task`、`project` | `GET …/tasks/{task}/comments` |
 | `add_task_comment` | `task`、`project`、`body`、`parent_comment_id` | `POST …/tasks/{task}/comments` |
 | `list_task_pull_requests` | `task`、`project` | `GET …/tasks/{task}/forge` |
@@ -386,6 +386,8 @@ UUID は確かめずに API へ渡す。
 省いた引数は API へ送らず、API の既定の値が使われる。
 
 `update_task` は渡した項目だけを変える。
+`add_assignees` と `remove_assignees` は、ラベルと同じく差分で受ける。足す担当者の役割は `create_task` と同じ `assignee` で、残る担当者の役割と自分の分の完了は変えない。同じ人を足しも外しもしたときは外す方が勝つ。
+更新の API は担当者を置き換えで受けるので、`update_task` はいまの担当者を `GET …/tasks/{task}` で読んでから置き換えの一覧を送る。読んでから送るまでの間に画面などで足された担当者は外れる。
 `soft_deadline` と `hard_deadline` は RFC 3339 か `YYYY-MM-DD` で渡し、`YYYY-MM-DD` はその日の始まりの UTC として読む。
 `priority` の値は API が検証する。
 
@@ -538,7 +540,8 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 - OAuth の接続では、`start_sprint` と `complete_sprint` が 403 `forbidden` になる
 - CLI の `sprints list`、`sprints burndown`、`my complete` に当たる専用のツールは無い。`list_project_options` の `sprints`、`get_sprint`、`update_task` を使う
 - `list_my_tasks` の `today` と `week` は UTC で決まる
-- `update_task` で変えられるのは、表に挙げた項目だけである。期限、親タスク、担当者などの変更は REST API か CLI を使う
+- `update_task` の担当者の変更は、いまの担当者を読んでから置き換える。その間にほかから足された担当者は外れる
+- `update_task` で変えられるのは、表に挙げた項目だけである。期限、親タスクなどの変更は REST API か CLI を使う
 - Claude Code のクラウド環境の network secrets で PAT を渡せるかは確かめていない
 - 動的なクライアントの登録（DCR）は受けない
 - `private_key_jwt` でのクライアントの認証は受けない
@@ -604,3 +607,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-11-28 | `list_reviewed_pull_requests` を追加する（TASK-604） | 複数テナントに束縛された同じトークンで、テナントを選び直さずにレビュー済み PR を探せる |
 | 2026-12-02 | 依存関係のツールを 3 個足す（TASK-616） | REST API にある一覧、追加、削除を、CLI と MCP からも行えるようにする。`target` は `KEY-N` でも受ける。相手は同じプロジェクトに限るので、プロジェクトの一覧からではなく `task` のプロジェクトの中で引く |
 | 2026-12-07 | `submit_review` の `head_sha` は 64 桁（SHA-256 の repo）も受ける（TASK-129） | 規則は API と同じ `common::validation::COMMIT_SHA_REGEX` を使い、断る文面も CLI と同じ句（`COMMIT_SHA_EXPECTED`）にする |
+| 2026-12-19 | `update_task` に `add_assignees` と `remove_assignees` を足し、MCP の層で置き換えに直して送る（TASK-818） | 既存のタスクの担当者を MCP から変えるツールが無かった。ラベルの `add_labels` と `remove_labels` と同じ差分の形にする。差分を受ける API を足すと、payload、OpenAPI、CLI まで変わる。置き換えは残る担当者の行に触れないので、役割と自分の分の完了は残る |

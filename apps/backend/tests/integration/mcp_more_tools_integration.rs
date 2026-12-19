@@ -37,7 +37,7 @@ async fn pat(app: &TestApp, fx: &Fixture, scopes: Vec<Scope>) -> String {
 }
 
 /// テナントの一般のメンバー（オーナーでない）を足す。
-async fn insert_member(app: &TestApp, tenant_id: Uuid) -> crate::common::TestUser {
+pub(crate) async fn insert_member(app: &TestApp, tenant_id: Uuid) -> crate::common::TestUser {
     let user = app.insert_user_default().await;
     tenant_members::ActiveModel {
         id: Set(Uuid::new_v4()),
