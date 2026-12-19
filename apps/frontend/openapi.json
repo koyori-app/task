@@ -5705,6 +5705,16 @@
           },
           "403": {
             "description": "ユーザー不一致"
+          },
+          "409": {
+            "description": "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）。設定画面へ戻さず JSON で返す",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           }
         }
       }
@@ -14599,6 +14609,16 @@
               }
             }
           },
+          "409": {
+            "description": "同じ名前のカスタムフィールドがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -14842,6 +14862,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "変更後の名前のカスタムフィールドがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -18306,6 +18336,16 @@
               }
             }
           },
+          "409": {
+            "description": "同じ名前のラベルがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -18545,6 +18585,16 @@
               }
             }
           },
+          "409": {
+            "description": "同時のインポートや作成が同じ名前のラベルを先に作った（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -18674,6 +18724,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "変更後の名前のラベルがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -22553,6 +22613,16 @@
               }
             }
           },
+          "409": {
+            "description": "同じ名前のステータスがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -22808,6 +22878,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "変更後の名前のステータスがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -23174,6 +23254,16 @@
               }
             }
           },
+          "409": {
+            "description": "同じ名前のタスク種別がプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -23430,6 +23520,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "変更後の名前のタスク種別がプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -33606,6 +33706,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "まだ設定の無いプロジェクトへ同時に保存し、後から書いた方が一意制約に当たった",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }

@@ -272,6 +272,7 @@ pub async fn start_github_authorize(
         (status = 302, description = "設定画面へリダイレクト"),
         (status = 400, description = "無効な state / setup_action=request"),
         (status = 403, description = "ユーザー不一致"),
+        (status = 409, description = "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）。設定画面へ戻さず JSON で返す", body = ServerError),
     )
 )]
 pub async fn github_callback(
