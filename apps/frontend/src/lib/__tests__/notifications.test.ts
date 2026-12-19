@@ -22,7 +22,8 @@ function item(
     read_at: null,
     created_at: '2026-12-01T00:00:00Z',
     ...overrides,
-  };
+    // 古い行や未知の種別も保存されたまま返るので、型に合わない値も渡して試す
+  } as NotificationItem;
 }
 
 describe('notificationText', () => {

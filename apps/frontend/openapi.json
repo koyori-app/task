@@ -34990,6 +34990,25 @@
           }
         }
       },
+      "CarriedFrom": {
+        "type": "object",
+        "description": "引き継ぎ元のラウンド",
+        "required": ["review_id", "pr_number", "round"],
+        "properties": {
+          "pr_number": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "review_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "CarriedFromRound": {
         "type": "object",
         "description": "引き継ぎの写しが指す、元のラウンド。",
@@ -36160,6 +36179,31 @@
           },
           "task": {
             "$ref": "#/components/schemas/MyTaskItem"
+          }
+        }
+      },
+      "DeadlineSoonNotification": {
+        "type": "object",
+        "description": "期限が近いこと",
+        "required": ["task_id", "seq_key", "title", "kind", "deadline"],
+        "properties": {
+          "deadline": {
+            "type": "string",
+            "description": "RFC 3339 の時刻。送信済みの照合に文字列のまま使うので、時刻の型にしない"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`soft` / `hard`"
+          },
+          "seq_key": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
           }
         }
       },
@@ -37523,6 +37567,24 @@
         "type": "string",
         "enum": ["description", "comment"]
       },
+      "MentionNotification": {
+        "type": "object",
+        "description": "メンション。コメントなら `comment_id`、タスクの説明文なら `source` が付く",
+        "required": ["author"],
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "comment_id": {
+            "type": ["string", "null"],
+            "format": "uuid"
+          },
+          "source": {
+            "type": ["string", "null"],
+            "description": "説明文のメンションでは `task_description`"
+          }
+        }
+      },
       "MentionStatus": {
         "type": "string",
         "description": "メンションされた者が、いま画面に出してよい状態か。",
@@ -37738,57 +37800,220 @@
           }
         }
       },
-      "NotificationItem": {
-        "type": "object",
-        "required": ["id", "notification_type", "payload", "cursor", "created_at"],
-        "properties": {
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "cursor": {
-            "type": "string",
-            "description": "この行を指すカーソル。catch-up では受け取った最新の行のこの値を控え、\n次回 `after` に渡す（`next_cursor` は取り切ると `null` になるので控えに使えない）"
-          },
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "notification_type": {
-            "type": "string"
-          },
-          "payload": {},
-          "project": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NotificationProjectSummary",
-                "description": "`project_id` から引いた要約。引けなければ `null`"
+      "NotificationEvent": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["payload", "notification_type"],
+            "properties": {
+              "notification_type": {
+                "type": "string",
+                "enum": ["assigned"]
               },
-              {
-                "type": "null"
+              "payload": {
+                "type": "object",
+                "required": ["assigned_by", "role"],
+                "properties": {
+                  "assigned_by": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "type": "string"
+                  }
+                }
               }
-            ]
+            }
           },
-          "project_id": {
-            "type": ["string", "null"],
-            "format": "uuid",
-            "description": "通知が属するプロジェクト。タスクに紐づかない通知（レビュー等）でも入る"
-          },
-          "read_at": {
-            "type": ["string", "null"],
-            "format": "date-time"
-          },
-          "task": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/NotificationTaskSummary"
+          {
+            "type": "object",
+            "required": ["payload", "notification_type"],
+            "properties": {
+              "notification_type": {
+                "type": "string",
+                "enum": ["mentioned"]
               },
-              {
-                "type": "null"
+              "payload": {
+                "$ref": "#/components/schemas/MentionNotification"
               }
-            ]
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "notification_type"],
+            "properties": {
+              "notification_type": {
+                "type": "string",
+                "enum": ["comment_added"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["comment_id", "author"],
+                "properties": {
+                  "author": {
+                    "type": "string"
+                  },
+                  "comment_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "notification_type"],
+            "properties": {
+              "notification_type": {
+                "type": "string",
+                "enum": ["status_changed"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["from", "to", "changed_by"],
+                "properties": {
+                  "changed_by": {
+                    "type": "string"
+                  },
+                  "from": {
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "notification_type"],
+            "properties": {
+              "notification_type": {
+                "type": "string",
+                "enum": ["deadline_soon"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/DeadlineSoonNotification"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "notification_type"],
+            "properties": {
+              "notification_type": {
+                "type": "string",
+                "enum": ["pr_merged"]
+              },
+              "payload": {
+                "type": "object",
+                "required": ["number", "title", "html_url", "repo_owner", "repo_name"],
+                "properties": {
+                  "html_url": {
+                    "type": "string"
+                  },
+                  "number": {
+                    "type": "integer",
+                    "format": "int32"
+                  },
+                  "repo_name": {
+                    "type": "string"
+                  },
+                  "repo_owner": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "notification_type"],
+            "properties": {
+              "notification_type": {
+                "type": "string",
+                "enum": ["review_round_created"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/ReviewRoundNotification"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["payload", "notification_type"],
+            "properties": {
+              "notification_type": {
+                "type": "string",
+                "enum": ["review_finding_changed"]
+              },
+              "payload": {
+                "$ref": "#/components/schemas/ReviewFindingNotification"
+              }
+            }
           }
-        }
+        ],
+        "description": "通知の種別と、種別ごとの `payload`。\n\n`oneOf` は今書いている種別の形を表す。古い行は欄が欠けることや余分な欄を持つことがあり、\n一覧に無い種別も保存されたまま返る。"
+      },
+      "NotificationItem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/NotificationEvent",
+            "description": "保存された `notification_type` と `payload`。型はスキーマにだけ付け、値は読み直さずに返す"
+          },
+          {
+            "type": "object",
+            "required": ["id", "cursor", "created_at"],
+            "properties": {
+              "created_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "cursor": {
+                "type": "string",
+                "description": "この行を指すカーソル。catch-up では受け取った最新の行のこの値を控え、\n次回 `after` に渡す（`next_cursor` は取り切ると `null` になるので控えに使えない）"
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "project": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/NotificationProjectSummary",
+                    "description": "`project_id` から引いた要約。引けなければ `null`"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "project_id": {
+                "type": ["string", "null"],
+                "format": "uuid",
+                "description": "通知が属するプロジェクト。タスクに紐づかない通知（レビュー等）でも入る"
+              },
+              "read_at": {
+                "type": ["string", "null"],
+                "format": "date-time"
+              },
+              "task": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/NotificationTaskSummary"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        ]
       },
       "NotificationListResponse": {
         "type": "object",
@@ -38889,6 +39114,96 @@
         ],
         "description": "ラウンドと、そのラウンドで出した指摘。"
       },
+      "ReviewFindingCounts": {
+        "type": "object",
+        "description": "重要度ごとの指摘の件数",
+        "required": ["high", "medium", "low", "nit"],
+        "properties": {
+          "high": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "low": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "medium": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nit": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ReviewFindingNotification": {
+        "type": "object",
+        "description": "指摘の状態の遷移。Webhook（`review.finding_changed`）の payload と同じ",
+        "required": [
+          "project_id",
+          "review_id",
+          "finding_id",
+          "repo",
+          "pr_number",
+          "round",
+          "title",
+          "severity",
+          "from",
+          "to",
+          "actor",
+          "note"
+        ],
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "deferred_task_id": {
+            "type": ["string", "null"],
+            "format": "uuid",
+            "description": "繰り延べ先のタスク。`deferred` への遷移で、タスクがあるときだけ付く"
+          },
+          "finding_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "from": {
+            "type": "string"
+          },
+          "note": {
+            "type": ["string", "null"],
+            "description": "無くても `null` で書く"
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "review_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "severity": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          }
+        }
+      },
       "ReviewGate": {
         "type": "string",
         "description": "PR のマージ判定の表示区分（仕様 §5）。\n\n判定は `service::reviews::review_gate`。`mergeable` と違い、鮮度（レビュー後に\nコミットが積まれたか）まで見る片道降格の結果。",
@@ -38992,6 +39307,69 @@
             "description": "PR 内の連番（1 始まり）。表示は R1, R2, …"
           },
           "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "ReviewRoundNotification": {
+        "type": "object",
+        "description": "レビューのラウンドの起票。Webhook（`review.round_created`）の payload と同じ",
+        "required": [
+          "project_id",
+          "review_id",
+          "repo",
+          "pr_number",
+          "round",
+          "head_sha",
+          "reviewer",
+          "counts",
+          "summary_excerpt"
+        ],
+        "properties": {
+          "carried_by": {
+            "type": ["string", "null"],
+            "description": "引き継いだ人。引き継ぎの写しにだけ付く"
+          },
+          "carried_from": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CarriedFrom",
+                "description": "引き継ぎ元。引き継ぎの写しにだけ付き、元のラウンドが消えていれば `null`"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "counts": {
+            "$ref": "#/components/schemas/ReviewFindingCounts"
+          },
+          "head_sha": {
+            "type": "string"
+          },
+          "pr_number": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "review_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reviewer": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "summary_excerpt": {
             "type": "string"
           }
         }

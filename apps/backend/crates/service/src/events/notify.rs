@@ -1,6 +1,5 @@
 //! 通知の作成。`notify_deadline_soon` のほかは `events` の dispatch だけが呼ぶ。
 
-use sea_orm::entity::prelude::Json;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
@@ -16,12 +15,17 @@ use entity::{
 };
 
 use crate::notifications::{
-    BATCH_ROWS, PAYLOAD_SOURCE_TASK_DESCRIPTION, TYPE_ASSIGNED, TYPE_COMMENT_ADDED, TYPE_MENTIONED,
-    TYPE_PR_MERGED, TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED, TYPE_STATUS_CHANGED,
+    BATCH_ROWS, PAYLOAD_SOURCE_TASK_DESCRIPTION, TYPE_PR_MERGED, TYPE_REVIEW_ROUND_CREATED,
     email_allows, email_enabled, ensure_watcher, in_app_allows, in_app_enabled,
     notifiable_user_ids, review_recipients, settings_for, username,
 };
 use common::notifications::TYPE_DEADLINE_SOON;
+// job クレートは payload に依存しないので、期限の通知の中身はここから渡す
+pub use payload::task_notifications::DeadlineSoonNotification;
+use payload::task_notifications::{
+    CarriedFrom, MentionNotification, NotificationEvent, ReviewFindingCounts,
+    ReviewFindingNotification, ReviewRoundNotification,
+};
 
 /// これから作る通知 1 件。種別と payload は呼び出しで共通
 struct NewNotification {
@@ -34,10 +38,10 @@ struct NewNotification {
 /// 通知をまとめて INSERT する。空なら何もしない。呼び出し元の接続（トランザクション）の上で行う
 async fn insert_notifications<C: ConnectionTrait>(
     db: &C,
-    notification_type: &str,
-    payload: &Json,
+    event: NotificationEvent,
     rows: Vec<NewNotification>,
 ) -> Result<(), AppError> {
+    let (notification_type, payload) = event.into_row();
     let now = chrono::Utc::now();
     let models: Vec<notifications::ActiveModel> = rows
         .into_iter()
@@ -46,7 +50,7 @@ async fn insert_notifications<C: ConnectionTrait>(
             user_id: Set(row.user_id),
             task_id: Set(row.task_id),
             project_id: Set(Some(row.project_id)),
-            notification_type: Set(notification_type.to_string()),
+            notification_type: Set(notification_type.clone()),
             payload: Set(payload.clone()),
             read_at: Set(None),
             created_at: Set(now.into()),
@@ -67,7 +71,7 @@ async fn insert_notifications<C: ConnectionTrait>(
 pub struct BatchNotification {
     pub user_id: Uuid,
     pub task_id: Option<Uuid>,
-    pub payload: Json,
+    pub payload: DeadlineSoonNotification,
 }
 
 /// 一つのプロジェクトの、宛先ごとに payload の違う期限の通知（`deadline_soon`）を、in-app が
@@ -100,7 +104,7 @@ pub async fn notify_deadline_soon<C: ConnectionTrait>(
                 task_id: Set(item.task_id),
                 project_id: Set(Some(project_id)),
                 notification_type: Set(notification_type.to_string()),
-                payload: Set(item.payload),
+                payload: Set(NotificationEvent::DeadlineSoon(item.payload).into_row().1),
                 read_at: Set(None),
                 created_at: Set(now.into()),
                 email_queued_at: Set(email_allows(row, notification_type).then(|| now.into())),
@@ -126,9 +130,9 @@ async fn notify_users_if_enabled<C: ConnectionTrait>(
     task_id: Option<Uuid>,
     user_ids: &[Uuid],
     always_in_app: &HashSet<Uuid>,
-    notification_type: &str,
-    payload: &Json,
+    event: NotificationEvent,
 ) -> Result<Vec<Uuid>, AppError> {
+    let notification_type = event.notification_type();
     let settings = settings_for(db, project_id, user_ids).await?;
     let mut notified = Vec::new();
     let mut rows = Vec::new();
@@ -145,7 +149,7 @@ async fn notify_users_if_enabled<C: ConnectionTrait>(
             email: email_allows(row, notification_type),
         });
     }
-    insert_notifications(db, notification_type, payload, rows).await?;
+    insert_notifications(db, event, rows).await?;
     Ok(notified)
 }
 
@@ -159,12 +163,12 @@ pub(super) async fn create_notification<C: ConnectionTrait>(
     user_id: Uuid,
     project_id: Option<Uuid>,
     task_id: Option<Uuid>,
-    notification_type: &str,
-    payload: Json,
+    event: NotificationEvent,
 ) -> Result<(), AppError> {
     let now = chrono::Utc::now();
+    let (notification_type, payload) = event.into_row();
     let email_queued_at = match project_id {
-        Some(project_id) if email_enabled(db, user_id, project_id, notification_type).await? => {
+        Some(project_id) if email_enabled(db, user_id, project_id, &notification_type).await? => {
             Some(now.into())
         }
         _ => None,
@@ -174,7 +178,7 @@ pub(super) async fn create_notification<C: ConnectionTrait>(
         user_id: Set(user_id),
         task_id: Set(task_id),
         project_id: Set(project_id),
-        notification_type: Set(notification_type.to_string()),
+        notification_type: Set(notification_type),
         payload: Set(payload),
         read_at: Set(None),
         created_at: Set(now.into()),
@@ -192,8 +196,7 @@ async fn notify_user_if_enabled<C: ConnectionTrait>(
     user_id: Uuid,
     project_id: Uuid,
     task_id: Uuid,
-    notification_type: &str,
-    payload: Json,
+    event: NotificationEvent,
 ) -> Result<(), AppError> {
     notify_users_if_enabled(
         db,
@@ -201,8 +204,7 @@ async fn notify_user_if_enabled<C: ConnectionTrait>(
         Some(task_id),
         &[user_id],
         &HashSet::new(),
-        notification_type,
-        &payload,
+        event,
     )
     .await?;
     Ok(())
@@ -231,11 +233,10 @@ pub(super) async fn notify_assigned<C: ConnectionTrait>(
         assignee_id,
         project_id,
         task_id,
-        TYPE_ASSIGNED,
-        serde_json::json!({
-            "assigned_by": assigner_name,
-            "role": role,
-        }),
+        NotificationEvent::Assigned {
+            assigned_by: assigner_name,
+            role: role.to_string(),
+        },
     )
     .await
 }
@@ -244,8 +245,7 @@ pub(super) async fn notify_watchers<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
     task_id: Uuid,
-    notification_type: &str,
-    payload: Json,
+    event: NotificationEvent,
     exclude: &[Uuid],
 ) -> Result<(), AppError> {
     let exclude_set: HashSet<Uuid> = exclude.iter().copied().collect();
@@ -265,8 +265,7 @@ pub(super) async fn notify_watchers<C: ConnectionTrait>(
         Some(task_id),
         &recipients,
         &HashSet::new(),
-        notification_type,
-        &payload,
+        event,
     )
     .await?;
     Ok(())
@@ -282,10 +281,11 @@ pub(super) async fn notify_mentioned<C: ConnectionTrait>(
     comment_id: Uuid,
     author_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    let payload: Json = serde_json::json!({
-        "comment_id": comment_id,
-        "author": author_name(db, author_id).await?,
-    });
+    let payload = MentionNotification {
+        comment_id: Some(comment_id),
+        source: None,
+        author: author_name(db, author_id).await?,
+    };
     send_mentions(
         db,
         project_id,
@@ -307,10 +307,11 @@ pub(super) async fn notify_description_mentioned<C: ConnectionTrait>(
     mentioned_user_ids: &[Uuid],
     author_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
-    let payload: Json = serde_json::json!({
-        "source": PAYLOAD_SOURCE_TASK_DESCRIPTION,
-        "author": author_name(db, author_id).await?,
-    });
+    let payload = MentionNotification {
+        comment_id: None,
+        source: Some(PAYLOAD_SOURCE_TASK_DESCRIPTION.to_string()),
+        author: author_name(db, author_id).await?,
+    };
     send_mentions(
         db,
         project_id,
@@ -336,7 +337,7 @@ async fn send_mentions<C: ConnectionTrait>(
     task_id: Uuid,
     mentioned_user_ids: &[Uuid],
     author_id: Uuid,
-    payload: Json,
+    payload: MentionNotification,
 ) -> Result<Vec<Uuid>, AppError> {
     let mut seen = HashSet::new();
     let recipients: Vec<Uuid> = mentioned_user_ids
@@ -371,8 +372,7 @@ async fn send_mentions<C: ConnectionTrait>(
         Some(task_id),
         &recipients,
         &HashSet::new(),
-        TYPE_MENTIONED,
-        &payload,
+        NotificationEvent::Mentioned(payload),
     )
     .await
 }
@@ -390,18 +390,16 @@ pub(super) async fn notify_comment_added<C: ConnectionTrait>(
         .await?
         .map(|u| u.username)
         .unwrap_or_else(|| "unknown".into());
-    let payload: Json = serde_json::json!({
-        "comment_id": comment_id,
-        "author": author_name,
-    });
     let mut exclude = vec![author_id];
     exclude.extend_from_slice(mentioned_user_ids);
     notify_watchers(
         db,
         project_id,
         task_id,
-        TYPE_COMMENT_ADDED,
-        payload,
+        NotificationEvent::CommentAdded {
+            comment_id,
+            author: author_name,
+        },
         &exclude,
     )
     .await
@@ -424,12 +422,11 @@ pub(super) async fn notify_status_changed<C: ConnectionTrait>(
         db,
         project_id,
         task_id,
-        TYPE_STATUS_CHANGED,
-        serde_json::json!({
-            "from": from,
-            "to": to,
-            "changed_by": actor_name,
-        }),
+        NotificationEvent::StatusChanged {
+            from: from.to_string(),
+            to: to.to_string(),
+            changed_by: actor_name,
+        },
         actor_id.as_slice(),
     )
     .await
@@ -440,7 +437,7 @@ pub(super) async fn review_round_payload<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
     findings: &[review_findings::Model],
-) -> Result<Json, AppError> {
+) -> Result<ReviewRoundNotification, AppError> {
     let reviewer = username(db, review.reviewer_id).await?;
     let target = crate::reviews::round_target(db, review).await?;
     // 引き継ぎの写しのときだけ、引き継いだ人と元のラウンド（とその PR 番号）を足す
@@ -487,42 +484,39 @@ fn round_created_payload(
     findings: &[review_findings::Model],
     reviewer: &str,
     carried: Option<(&str, Option<(&reviews::Model, i32)>)>,
-) -> Json {
+) -> ReviewRoundNotification {
     let count = |severity: FindingSeverity| {
         findings
             .iter()
             .filter(|finding| finding.severity == severity)
             .count()
     };
-    let mut payload = serde_json::json!({
-        "project_id": review.project_id,
-        "review_id": review.id,
-        "repo": repo,
-        "pr_number": pr_number,
-        "round": review.round,
-        "head_sha": review.head_sha,
-        "reviewer": reviewer,
-        "counts": {
-            "high": count(FindingSeverity::High),
-            "medium": count(FindingSeverity::Medium),
-            "low": count(FindingSeverity::Low),
-            "nit": count(FindingSeverity::Nit),
+    ReviewRoundNotification {
+        project_id: review.project_id,
+        review_id: review.id,
+        repo: repo.to_string(),
+        pr_number,
+        round: review.round,
+        head_sha: review.head_sha.clone(),
+        reviewer: reviewer.to_string(),
+        counts: ReviewFindingCounts {
+            high: count(FindingSeverity::High),
+            medium: count(FindingSeverity::Medium),
+            low: count(FindingSeverity::Low),
+            nit: count(FindingSeverity::Nit),
         },
         // 総評は長文になりうる。一覧に出すぶんだけ切る（char 境界で切って壊さない）
-        "summary_excerpt": review.summary.chars().take(200).collect::<String>(),
-    });
-    if let Some((carried_by, from)) = carried {
-        payload["carried_by"] = serde_json::json!(carried_by);
+        summary_excerpt: review.summary.chars().take(200).collect(),
+        carried_by: carried.map(|(carried_by, _)| carried_by.to_string()),
         // 元のラウンドが消えていれば null（`carried_from_review_id` は SET NULL）
-        payload["carried_from"] = from.map_or(Json::Null, |(from, pr_number)| {
-            serde_json::json!({
-                "review_id": from.id,
-                "pr_number": pr_number,
-                "round": from.round,
+        carried_from: carried.map(|(_, from)| {
+            from.map(|(from, pr_number)| CarriedFrom {
+                review_id: from.id,
+                pr_number,
+                round: from.round,
             })
-        });
+        }),
     }
-    payload
 }
 
 /// ラウンドの起票を関係者と購読者へ知らせる。
@@ -534,7 +528,7 @@ pub(super) async fn notify_review_round_created<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
     actor_id: Uuid,
-    payload: &Json,
+    payload: ReviewRoundNotification,
 ) -> Result<(), AppError> {
     let (recipients, subscribers) = review_recipients(db, review, Some(actor_id), true).await?;
     notify_users_if_enabled(
@@ -543,8 +537,7 @@ pub(super) async fn notify_review_round_created<C: ConnectionTrait>(
         None,
         &recipients,
         &subscribers,
-        TYPE_REVIEW_ROUND_CREATED,
-        payload,
+        NotificationEvent::ReviewRoundCreated(payload),
     )
     .await?;
     Ok(())
@@ -587,8 +580,7 @@ pub(super) async fn notify_review_round_created_to<C: ConnectionTrait>(
         user_id,
         Some(review.project_id),
         None,
-        TYPE_REVIEW_ROUND_CREATED,
-        payload,
+        NotificationEvent::ReviewRoundCreated(payload),
     )
     .await
 }
@@ -601,7 +593,7 @@ pub(super) async fn notify_review_finding_changed<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
     actor_id: Uuid,
-    payload: &Json,
+    payload: ReviewFindingNotification,
 ) -> Result<(), AppError> {
     let (recipients, _) = review_recipients(db, review, Some(actor_id), false).await?;
     notify_users_if_enabled(
@@ -610,8 +602,7 @@ pub(super) async fn notify_review_finding_changed<C: ConnectionTrait>(
         None,
         &recipients,
         &HashSet::new(),
-        TYPE_REVIEW_FINDING_CHANGED,
-        payload,
+        NotificationEvent::ReviewFindingChanged(payload),
     )
     .await?;
     Ok(())
@@ -626,30 +617,27 @@ pub(super) async fn review_finding_payload<C: ConnectionTrait>(
     to: FindingState,
     actor_id: Uuid,
     note: Option<&str>,
-) -> Result<Json, AppError> {
+) -> Result<ReviewFindingNotification, AppError> {
     let target = crate::reviews::round_target(db, review).await?;
-    let mut payload = serde_json::json!({
-        "project_id": review.project_id,
-        "review_id": review.id,
-        "finding_id": finding.id,
-        "repo": target.label(),
-        "pr_number": target.pull_request.number,
-        "round": review.round,
-        "title": finding.title,
-        "severity": finding.severity.as_str(),
-        "from": from.as_str(),
-        "to": to.as_str(),
-        "actor": username(db, actor_id).await?,
-        "note": note,
-    });
-    // 繰り延べ先タスクへ遷移できるよう、起票・再オープン直後の値を載せる
-    // （`finding` は遷移後の行）
-    if to == FindingState::Deferred
-        && let Some(task_id) = finding.deferred_task_id
-    {
-        payload["deferred_task_id"] = serde_json::json!(task_id);
-    }
-    Ok(payload)
+    Ok(ReviewFindingNotification {
+        project_id: review.project_id,
+        review_id: review.id,
+        finding_id: finding.id,
+        repo: target.label(),
+        pr_number: target.pull_request.number,
+        round: review.round,
+        title: finding.title.clone(),
+        severity: finding.severity.as_str().to_string(),
+        from: from.as_str().to_string(),
+        to: to.as_str().to_string(),
+        actor: username(db, actor_id).await?,
+        note: note.map(str::to_string),
+        // 繰り延べ先タスクへ遷移できるよう、起票・再オープン直後の値を載せる
+        // （`finding` は遷移後の行）
+        deferred_task_id: finding
+            .deferred_task_id
+            .filter(|_| to == FindingState::Deferred),
+    })
 }
 
 /// PR のマージを関係者へ知らせる（`pr_merged`）。
@@ -668,13 +656,13 @@ pub(super) async fn notify_pull_request_merged<C: ConnectionTrait>(
         return Ok(());
     };
     let repo = crate::forge::repository::get(db, pr.repository_id).await?;
-    let payload = serde_json::json!({
-        "number": pr.number,
-        "title": pr.title,
-        "html_url": pr.html_url,
-        "repo_owner": repo.repo_owner,
-        "repo_name": repo.repo_name,
-    });
+    let event = NotificationEvent::PrMerged {
+        number: pr.number,
+        title: pr.title,
+        html_url: pr.html_url,
+        repo_owner: repo.repo_owner,
+        repo_name: repo.repo_name,
+    };
 
     // (宛先, 通知のプロジェクト, タスク)。先に並べたものが優先される
     let mut candidates: Vec<(Uuid, Uuid, Option<Uuid>)> = Vec::new();
@@ -753,7 +741,7 @@ pub(super) async fn notify_pull_request_merged<C: ConnectionTrait>(
         });
         notified.insert(user_id);
     }
-    insert_notifications(db, TYPE_PR_MERGED, &payload, rows).await
+    insert_notifications(db, event, rows).await
 }
 
 #[cfg(test)]
@@ -776,22 +764,42 @@ mod carry_payload_tests {
             pull_request_id: Uuid::new_v4(),
             author_notified_at: None,
         };
-        let normal = round_created_payload(&source, "acme/app", 12, &[], "reviewer", None);
+        // 保存する JSON で見る。欄ごと無いことと null を取り違えない
+        let stored = |payload| NotificationEvent::ReviewRoundCreated(payload).into_row().1;
+        let normal = stored(round_created_payload(
+            &source,
+            "acme/app",
+            12,
+            &[],
+            "reviewer",
+            None,
+        ));
         assert_eq!(normal["repo"], "acme/app");
         assert_eq!(normal["pr_number"], 12);
         assert!(normal.get("carried_by").is_none());
         assert!(normal.get("carried_from").is_none());
-        let copied = round_created_payload(
+        let copied = stored(round_created_payload(
             &source,
             "acme/app",
             12,
             &[],
             "reviewer",
             Some(("dev", Some((&source, 790)))),
-        );
+        ));
         assert_eq!(copied["carried_by"], "dev");
         assert_eq!(copied["carried_from"]["review_id"], source.id.to_string());
         assert_eq!(copied["carried_from"]["pr_number"], 790);
         assert_eq!(copied["carried_from"]["round"], 3);
+        // 引き継ぎ元が消えた写しは、欄を残して null にする
+        let orphan = stored(round_created_payload(
+            &source,
+            "acme/app",
+            12,
+            &[],
+            "reviewer",
+            Some(("dev", None)),
+        ));
+        assert_eq!(orphan["carried_by"], "dev");
+        assert_eq!(orphan.get("carried_from"), Some(&serde_json::Value::Null));
     }
 }

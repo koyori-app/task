@@ -187,14 +187,16 @@ mod tests {
     /// 画面はサーバーと同時に配るので、知らない値を受けることがない。
     /// DTO に `Deserialize` を付けたら、ここから外して欄を `OrUnknown` で包む。
     ///
-    /// 種別のタグ（`ActivityEvent.event_type`）は例外で、実行時の型（`RawActivity`）が
-    /// 文字列のまま持つので、知らない値でも落ちない。
+    /// 種別のタグ（`ActivityEvent.event_type` と `NotificationEvent.notification_type`）は例外で、
+    /// 実行時の型（`RawActivity` / `RawNotification`）が文字列のまま持つので、知らない値でも
+    /// 落ちない。`RawNotification` は CLI も読む。
     const UNWRAPPED_RESPONSE_ENUMS: &[(&str, &str)] = &[
         ("ActivityEvent", "event_type"),
         ("CreatePersonalTokenResponse", "scopes"),
         ("DriveFolderShareResponse", "permission"),
         ("ExplicitProjectAce", "role"),
         ("InvitationPreviewResponse", "role"),
+        ("NotificationEvent", "notification_type"),
         ("PersonalTokenResponse", "scopes"),
         ("ProjectCustomFieldResponse", "field_type"),
         ("ReceivedTenantInvitationResponse", "role"),
