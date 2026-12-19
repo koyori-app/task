@@ -1636,6 +1636,69 @@ async fn status_changes_request_issue_push_only_when_completion_changes() {
     }
 }
 
+/// 完了が変わったタスクが多くても、書き戻しのジョブは 1 回の INSERT でまとめて積む
+/// （1 件ずつだと、件数ぶんの DB の往復で応答が延びる）
+#[tokio::test]
+async fn status_change_enqueues_every_push_job_in_one_insert() {
+    let fx = PushFixture::new().await;
+    fx.status("Spare done", "done").await;
+    let source = fx.status("Source", "todo").await;
+    // ページサイズなどの境界（30 件）を越える件数にする
+    let mut moved = Vec::new();
+    for _ in 0..31 {
+        moved.push(fx.linked_task(source).await);
+    }
+    let db = &fx.app.state.db;
+    // 書き戻しのキューへの INSERT を、文ごとに行数で記録する
+    db.execute_unprepared(
+        "CREATE TABLE push_insert_log (n bigint NOT NULL);
+         CREATE FUNCTION log_push_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO push_insert_log
+                 SELECT COUNT(*) FROM new_rows WHERE job_type = TG_ARGV[0];
+             RETURN NULL;
+         END $$;",
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared(&format!(
+        "CREATE TRIGGER log_push_insert AFTER INSERT ON apalis.jobs
+         REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT
+         EXECUTE FUNCTION log_push_insert('{}')",
+        job::github_issue_sync::QUEUE_NAME
+    ))
+    .await
+    .unwrap();
+
+    let result = fx
+        .update(source, serde_json::json!({ "category": "done" }))
+        .await;
+
+    let inserts: Vec<i64> = db
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT n FROM push_insert_log WHERE n > 0",
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get::<i64>("", "n").unwrap())
+        .collect();
+    db.execute_unprepared(
+        "DROP TRIGGER log_push_insert ON apalis.jobs;
+         DROP FUNCTION log_push_insert();
+         DROP TABLE push_insert_log;",
+    )
+    .await
+    .unwrap();
+    assert!(result.is_success(), "{result}");
+    assert_eq!(fx.pending_push().await, moved.iter().copied().collect());
+    for task in &moved {
+        assert_eq!(fx.push_jobs(*task).await, 1);
+    }
+    assert_eq!(inserts, vec![31], "1 回の INSERT で全件を積む");
+}
+
 /// 途中で失敗した分類の変更は、要求も一緒に巻き戻す。最後の完了を外す要求は 400 で、何も立てない
 #[tokio::test]
 async fn failed_status_changes_leave_no_issue_push_request() {
