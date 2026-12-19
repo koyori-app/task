@@ -10,7 +10,7 @@ use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 use tracing::warn;
 
-use crate::extractors::{AuthUser, CurrentUser, OptionalAuthUser, user_from_session};
+use crate::extractors::{CurrentUser, OptionalAuthUser, user_from_session};
 use crate::openapi::OAuthErrors;
 use auth_core::client::{TokenResponse, exchange_code};
 use auth_core::pkce::{generate_pkce_pair, generate_state};
@@ -558,15 +558,12 @@ pub async fn disconnect_connection(
     Path(provider): Path<String>,
     Query(query): Query<DisconnectQuery>,
     State(state): State<AppState>,
-    auth: AuthUser,
+    user: CurrentUser,
 ) -> Result<StatusCode, OAuthError> {
-    auth.require_session()
-        .map_err(|_| OAuthError::Unauthorized)?;
-
     connections::disconnect_connection(
         &state.db,
         &state.oauth_settings,
-        auth.user_id,
+        user.id,
         &provider,
         query.instance_url.as_deref(),
     )
@@ -590,16 +587,14 @@ pub async fn disconnect_connection(
 pub async fn set_initial_password(
     State(state): State<AppState>,
     session: Session<SessionRedisPool>,
-    auth: AuthUser,
+    user: CurrentUser,
     Valid(Json(payload)): Valid<Json<SetPasswordRequest>>,
 ) -> Result<StatusCode, OAuthError> {
-    auth.require_session()
-        .map_err(|_| OAuthError::Unauthorized)?;
     // 初回のパスワードは、パスワードでの再認証の手段になる。cookie だけで通すと、盗んだ者が自分の
     // パスワードを付けて、そのパスワードで再認証を満たせてしまう
     require_recent_auth(&session, state.settings.reauth_window_secs)?;
 
-    connections::set_initial_password(&state.db, auth.user_id, payload.password.clone()).await?;
+    connections::set_initial_password(&state.db, user.id, payload.password.clone()).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
