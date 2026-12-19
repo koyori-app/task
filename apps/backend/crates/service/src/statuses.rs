@@ -122,9 +122,10 @@ pub async fn create_status(
     }
     let txn = db.begin().await?;
     // 既定の参照はプロジェクトの行が持つ。その行のロックで、このプロジェクトの
-    // ステータスの書き込みを直列にする（update_status と同じ順）。
+    // ステータスの書き込みを直列にする（update_status と同じ順）。NO KEY UPDATE なので、
+    // タスクの保存の外部キーの検査（KEY SHARE）は待たせない。
     let mut project = projects::Entity::find_by_id(project_id)
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
@@ -151,31 +152,46 @@ pub async fn create_status(
     Ok((status, project))
 }
 
-/// ステータスを更新する。更新後のステータスとプロジェクトを返す
+/// プロジェクトの全ステータスを `NO KEY UPDATE` で読み、対象の 1 行だけを `UPDATE` で取り直す。
+///
+/// 対象の行は、そこへタスクを移す保存の外部キーの検査（KEY SHARE）の確定を待ち、
+/// 移動中のタスクを取りこぼさない。ほかの行はタスクの保存を待たせない。
+async fn lock_statuses(
+    txn: &DatabaseTransaction,
+    project_id: Uuid,
+    id: Uuid,
+) -> Result<(Vec<project_statuses::Model>, project_statuses::Model), AppError> {
+    let statuses = project_statuses::Entity::find()
+        .filter(project_statuses::Column::ProjectId.eq(project_id))
+        .lock(LockType::NoKeyUpdate)
+        .all(txn)
+        .await?;
+    let status = project_statuses::Entity::find_by_id(id)
+        .filter(project_statuses::Column::ProjectId.eq(project_id))
+        .lock(LockType::Update)
+        .one(txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok((statuses, status))
+}
+
+/// ステータスを更新する。更新後のステータスとプロジェクトと、確定後に書き戻しのジョブを
+/// 積むタスク（完了が変わり、Issue とのリンクがあるもの）を返す
 pub async fn update_status(
     db: &DatabaseConnection,
     project_id: Uuid,
     id: Uuid,
     payload: UpdateStatusRequest,
-) -> Result<(project_statuses::Model, projects::Model), AppError> {
+) -> Result<(project_statuses::Model, projects::Model, Vec<Uuid>), AppError> {
     let txn = db.begin().await?;
     // Serialize status changes for the project. In particular, two concurrent requests
     // must not both observe themselves as the next Done state.
     let mut project = projects::Entity::find_by_id(project_id)
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    let statuses = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .lock(LockType::Update)
-        .all(&txn)
-        .await?;
-    let status = statuses
-        .iter()
-        .find(|status| status.id == id)
-        .cloned()
-        .ok_or(AppError::NotFound)?;
+    let (statuses, status) = lock_statuses(&txn, project_id, id).await?;
     let was_done = status.is_done();
     let becomes_done = payload.category.unwrap_or(status.category) == StatusCategory::Done;
     // 既定と既定の完了は外すだけの操作ができない。別のステータスへ付け替える。
@@ -207,6 +223,13 @@ pub async fn update_status(
         project.default_done_status_id = fallback_done;
     }
     let mut active: project_statuses::ActiveModel = status.into();
+    let mut push_task_ids = Vec::new();
+    if was_done != becomes_done {
+        // ロック順は「タスク行（ID 順）→ リンク行 → 担当者行」。タスク行を取った後は
+        // 居るタスクの集まりが動かないので、要求を立てたタスクと完了を書き換えるタスクが一致する
+        crate::task_completion::lock_tasks_in_status(&txn, id).await?;
+        push_task_ids = crate::events::task::request_push_in_status(&txn, id).await?;
+    }
     if demoting_done {
         // 完了でなくなったので、このステータスに居るタスクの完了時刻と担当者の完了を消す。
         tasks::Entity::update_many()
@@ -251,7 +274,7 @@ pub async fn update_status(
     save_default_pointers(&txn, &project).await?;
 
     txn.commit().await?;
-    Ok((updated, project))
+    Ok((updated, project, push_task_ids))
 }
 
 /// ステータスの並びを `payload.ids` の順にする。プロジェクトと並び替え後のステータスを返す
@@ -269,15 +292,16 @@ pub async fn reorder_statuses(
     let txn = db.begin().await?;
     // Same lock order as create_status / update_status: take the stable project
     // row first, then the whole status set, so concurrent status writes for this
-    // project serialize instead of racing on an unlocked read.
+    // project serialize instead of racing on an unlocked read. NO KEY UPDATE keeps
+    // task saves' FK checks (KEY SHARE) on these rows from waiting.
     let project = projects::Entity::find_by_id(project_id)
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
     let existing = project_statuses::Entity::find()
         .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .all(&txn)
         .await?;
     if payload.ids.len() != existing.len() {
@@ -329,23 +353,15 @@ pub async fn delete_status(
     project_id: Uuid,
     id: Uuid,
     migrate_to_status_id: Option<Uuid>,
-) -> Result<(), AppError> {
+) -> Result<Vec<Uuid>, AppError> {
     let txn = db.begin().await?;
     let mut project = projects::Entity::find_by_id(project_id)
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    let statuses = project_statuses::Entity::find()
-        .filter(project_statuses::Column::ProjectId.eq(project_id))
-        .lock(LockType::Update)
-        .all(&txn)
-        .await?;
-    let status = statuses
-        .iter()
-        .find(|status| status.id == id)
-        .cloned()
-        .ok_or(AppError::NotFound)?;
+    let (statuses, status) = lock_statuses(&txn, project_id, id).await?;
+    let mut push_task_ids = Vec::new();
 
     if project.default_status_id == Some(id) {
         return Err(AppError::BadRequest);
@@ -380,10 +396,13 @@ pub async fn delete_status(
 
         let mut update =
             tasks::Entity::update_many().col_expr(tasks::Column::StatusId, Expr::value(migrate_to));
-        // 完了から未完了へ移すタスクは、担当者の完了も消す。ロック順は「タスク行 → 担当者行」
-        // なので、先にタスク行を取ってから担当者行を更新する
+        // ロック順は「タスク行（ID 順）→ リンク行 → 担当者行」。移す前に居るタスクを全部取る
+        crate::task_completion::lock_tasks_in_status(&txn, id).await?;
+        if status.is_done() != target_status.is_done() {
+            push_task_ids = crate::events::task::request_push_in_status(&txn, id).await?;
+        }
+        // 完了から未完了へ移すタスクは、担当者の完了も消す
         if status.is_done() && !target_status.is_done() {
-            crate::task_completion::lock_tasks_in_status(&txn, id).await?;
             crate::task_completion::reset_assignee_completions_in_status(&txn, id).await?;
         }
         update = if target_status.is_done() {
@@ -414,5 +433,5 @@ pub async fn delete_status(
             .await?;
     }
     txn.commit().await?;
-    Ok(())
+    Ok(push_task_ids)
 }

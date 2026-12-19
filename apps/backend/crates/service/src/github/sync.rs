@@ -195,7 +195,7 @@ pub async fn lock_issue(
 
 /// [`apply_issue`] の本体。連携行の確認は呼び出し側が同じトランザクションで済ませておく。
 ///
-/// - リンク行を行ロックして並行適用を直列化する
+/// - タスク行 → リンク行の順に行ロックして並行適用を直列化する
 /// - `Snapshot` なら、Issue の `updated_at` が最後に適用した時刻以前のものを捨てる
 /// - 直前に同期した内容と同じなら、内容は触らず時刻と版だけ進める
 /// - 水位は後退させない
@@ -209,12 +209,32 @@ pub async fn apply_issue_in(
     let content = &issue.content;
     let hash = content.hash();
 
-    let link = github_issue_links::Entity::find()
+    // ロック順は「タスク行 → リンク行」（ステータスの分類の変更と同じ）。リンクはロックせずに引き、
+    // タスク行を取ってから読み直す。同じ Issue の反映と作成は `lock_issue` が直列にし、
+    // 連携の解除は `hold_generation` が止めるので、ロックせずに引いても二重には作らない
+    let found = github_issue_links::Entity::find()
         .filter(github_issue_links::Column::ProjectId.eq(project_id))
         .filter(github_issue_links::Column::GithubNumber.eq(issue.number))
-        .lock(LockType::Update)
         .one(txn)
         .await?;
+    let link = match found {
+        Some(found) => {
+            tasks::Entity::find_by_id(found.task_id)
+                .lock(LockType::Update)
+                .one(txn)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("linked task {} is gone", found.task_id))?;
+            // 読み直せなければエラーにして、ジョブの再試行に任せる
+            Some(
+                github_issue_links::Entity::find_by_id(found.id)
+                    .lock(LockType::Update)
+                    .one(txn)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("issue link {} is gone", found.id))?,
+            )
+        }
+        None => None,
+    };
 
     let (task_id, imported) = if let Some(link) = link {
         let watermark = link.github_updated_at.with_timezone(&chrono::Utc);
@@ -240,9 +260,8 @@ pub async fn apply_issue_in(
             return Ok(());
         }
         // 説明文は行ロックの下で読む。読んだ後に利用者が書き換えて版を消すと、古い本文を
-        // 版に補完し直してしまう（削除した版が復活する）
+        // 版に補完し直してしまう（削除した版が復活する）。行は上で取ってあるので読み直すだけ
         let task = tasks::Entity::find_by_id(link.task_id)
-            .lock(LockType::Update)
             .one(txn)
             .await?
             .ok_or_else(|| anyhow::anyhow!("linked task {} is gone", link.task_id))?;

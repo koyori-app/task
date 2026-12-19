@@ -1334,3 +1334,503 @@ async fn listing_reads_the_default_pointers_and_the_statuses_at_one_point_in_tim
         reader.abort();
     }
 }
+
+// ---- 完了の変化を Issue へ書き戻す（TASK-774） ----
+
+fn link_epoch() -> chrono::DateTime<chrono::Utc> {
+    "2026-01-01T00:00:00Z".parse().unwrap()
+}
+
+/// Issue とのリンクと、Webhook を持つプロジェクト
+struct PushFixture {
+    app: TestApp,
+    tp: TestTenantProject,
+    integration_id: Uuid,
+    next_number: std::cell::Cell<i32>,
+}
+
+impl PushFixture {
+    async fn new() -> Self {
+        let mut app = TestApp::new_with_github().await;
+        let user = app.insert_user_default().await;
+        app.login_session_no_content(&user.email, &user.password)
+            .await;
+        let tp = app.insert_tenant_project(user.id).await;
+        let integration = crate::common::insert_github_integration(
+            &app.state.db,
+            tp.project_id,
+            crate::common::unique_installation_id(),
+            "acme",
+            "backend",
+            user.id,
+        )
+        .await;
+        let response = app
+            .post_json_with_session(
+                &format!(
+                    "/v1/tenants/{}/projects/{}/webhooks",
+                    tp.tenant_id, tp.project_id
+                ),
+                serde_json::json!({
+                    "url": "https://203.0.113.10/api/webhooks/1/x",
+                    "secret": "0123456789abcdef-secret",
+                    "events": ["task.created", "comment.created",
+                               "review.round_created", "review.finding_changed"],
+                    "format": "json",
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        Self {
+            app,
+            tp,
+            integration_id: integration.id,
+            next_number: std::cell::Cell::new(1),
+        }
+    }
+
+    async fn status(&self, name: &str, category: &str) -> Uuid {
+        let response = self
+            .app
+            .post_json_with_session(
+                &format!(
+                    "/v1/tenants/{}/projects/{}/statuses",
+                    self.tp.tenant_id, self.tp.project_id
+                ),
+                serde_json::json!({
+                    "name": name, "color": "#336699", "position": 0,
+                    "is_default": false, "category": category,
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        response.json::<serde_json::Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// Issue に結んだタスクを作る
+    async fn linked_task(&self, status_id: Uuid) -> Uuid {
+        let task = create_task(&self.app, &self.tp, status_id, "linked").await;
+        let number = self.next_number.get();
+        self.next_number.set(number + 1);
+        use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+        entity::github_issue_links::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_id: Set(self.tp.project_id),
+            integration_id: Set(self.integration_id),
+            task_id: Set(task),
+            github_number: Set(number),
+            synced_hash: Set("synced".into()),
+            github_updated_at: Set(link_epoch().into()),
+            pending_push: Set(false),
+            updated_at: Set(link_epoch().into()),
+            github_state: Set(entity::github_issue_links::IssueState::Open),
+            last_synced_at: Set(None),
+        }
+        .insert(&self.app.state.db)
+        .await
+        .unwrap();
+        task
+    }
+
+    async fn soft_delete(&self, task: Uuid) {
+        tasks::Entity::update_many()
+            .col_expr(
+                tasks::Column::DeletedAt,
+                sea_orm::sea_query::Expr::value(chrono::Utc::now()),
+            )
+            .filter(tasks::Column::Id.eq(task))
+            .exec(&self.app.state.db)
+            .await
+            .unwrap();
+    }
+
+    /// 要求が立ったタスク。要求と版（`updated_at`）は一緒に動く
+    async fn pending_push(&self) -> HashSet<Uuid> {
+        let links = entity::github_issue_links::Entity::find()
+            .filter(entity::github_issue_links::Column::ProjectId.eq(self.tp.project_id))
+            .all(&self.app.state.db)
+            .await
+            .unwrap();
+        for link in &links {
+            assert_eq!(
+                link.pending_push,
+                link.updated_at > link_epoch(),
+                "要求を立てたら版も進め、立てなければ版も据え置く"
+            );
+        }
+        links
+            .into_iter()
+            .filter(|link| link.pending_push)
+            .map(|link| link.task_id)
+            .collect()
+    }
+
+    async fn count(&self, sql: &str) -> i64 {
+        self.app
+            .state
+            .db
+            .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                sql,
+                [self.tp.project_id.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap()
+    }
+
+    /// 書き戻しのジョブの件数（タスクごと）
+    async fn push_jobs(&self, task: Uuid) -> i64 {
+        self.app
+            .state
+            .db
+            .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT COUNT(*)::bigint AS n FROM apalis.jobs \
+                 WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+                [
+                    job::github_issue_sync::QUEUE_NAME.into(),
+                    format!("%{task}%").into(),
+                ],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "n")
+            .unwrap()
+    }
+
+    /// 履歴・通知・Webhook の配信行の件数
+    async fn side_effects(&self) -> (i64, i64, i64) {
+        (
+            self.count(
+                "SELECT COUNT(*)::bigint AS n FROM task_activities a \
+                 JOIN tasks t ON t.id = a.task_id WHERE t.project_id = $1",
+            )
+            .await,
+            self.count("SELECT COUNT(*)::bigint AS n FROM notifications WHERE project_id = $1")
+                .await,
+            self.count(
+                "SELECT COUNT(*)::bigint AS n FROM webhook_deliveries d \
+                 JOIN webhooks w ON w.id = d.webhook_id WHERE w.project_id = $1",
+            )
+            .await,
+        )
+    }
+
+    fn statuses_path(&self) -> String {
+        format!(
+            "/v1/tenants/{}/projects/{}/statuses",
+            self.tp.tenant_id, self.tp.project_id
+        )
+    }
+
+    async fn update(&self, id: Uuid, payload: serde_json::Value) -> StatusCode {
+        update_status(&self.app, &self.tp, id, payload).await
+    }
+
+    async fn delete(&self, id: Uuid, migrate_to: Uuid) -> StatusCode {
+        self.app
+            .delete_with_session(&format!(
+                "{}/{id}?migrate_to_status_id={migrate_to}",
+                self.statuses_path()
+            ))
+            .await
+            .status()
+    }
+}
+
+enum StatusChange {
+    Category(&'static str),
+    Rename,
+    DeleteTo(&'static str),
+}
+
+/// 完了区分をまたぐときだけ、移ったタスクのリンクに要求が立ち、確定後にジョブが積まれる。
+/// ほかのステータス・移し先に前から居た・削除済みのタスクには立たない。履歴・通知・配信行は出さない
+#[tokio::test]
+async fn status_changes_request_issue_push_only_when_completion_changes() {
+    use StatusChange::*;
+    let cases = [
+        ("done", Category("todo"), true),
+        ("todo", Category("done"), true),
+        ("done", DeleteTo("todo"), true),
+        ("todo", DeleteTo("done"), true),
+        ("done", Rename, false),
+        ("todo", Category("in_progress"), false),
+        ("done", DeleteTo("done"), false),
+        ("todo", DeleteTo("in_progress"), false),
+    ];
+    for (source_category, change, crosses) in cases {
+        let fx = PushFixture::new().await;
+        // 完了を外しても 0 個にならないよう、もう 1 つ完了ステータスを置く
+        let spare_done = fx.status("Spare done", "done").await;
+        let source = fx.status("Source", source_category).await;
+        let moved = fx.linked_task(source).await;
+        let other = fx.linked_task(spare_done).await;
+        let target = match change {
+            DeleteTo(category) => Some(fx.status("Target", category).await),
+            _ => None,
+        };
+        let resident = match target {
+            Some(target) => Some(fx.linked_task(target).await),
+            None => None,
+        };
+        // 削除済みのタスクが残るステータスは消せない（別件）ので、更新のときだけ置く
+        let deleted = match change {
+            DeleteTo(_) => None,
+            _ => {
+                let task = fx.linked_task(source).await;
+                fx.soft_delete(task).await;
+                Some(task)
+            }
+        };
+        let before = fx.side_effects().await;
+
+        let result = match change {
+            Category(category) => {
+                fx.update(source, serde_json::json!({ "category": category }))
+                    .await
+            }
+            Rename => {
+                fx.update(
+                    source,
+                    serde_json::json!({ "name": "Renamed", "color": "#123456" }),
+                )
+                .await
+            }
+            DeleteTo(_) => fx.delete(source, target.unwrap()).await,
+        };
+        assert!(result.is_success(), "{result}");
+
+        let expected: HashSet<Uuid> = if crosses {
+            [moved].into()
+        } else {
+            HashSet::new()
+        };
+        assert_eq!(fx.pending_push().await, expected);
+        assert_eq!(fx.push_jobs(moved).await, i64::from(crosses));
+        for task in [Some(other), resident, deleted].into_iter().flatten() {
+            assert_eq!(fx.push_jobs(task).await, 0);
+        }
+        assert_eq!(
+            fx.side_effects().await,
+            before,
+            "履歴・通知・配信行は出さない"
+        );
+    }
+}
+
+/// 途中で失敗した分類の変更は、要求も一緒に巻き戻す。最後の完了を外す要求は 400 で、何も立てない
+#[tokio::test]
+async fn failed_status_changes_leave_no_issue_push_request() {
+    let fx = PushFixture::new().await;
+    let only_done = fx.status("Only done", "done").await;
+    let task = fx.linked_task(only_done).await;
+    // 既定の完了を移す更新を、トリガーで失敗させる
+    let spare_done = fx.status("Spare done", "done").await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let function = format!("fail_push_rollback_{suffix}");
+    let trigger = format!("fail_push_rollback_trigger_{suffix}");
+    fx.app
+        .state
+        .db
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION {function}() RETURNS trigger AS $$
+             BEGIN RAISE EXCEPTION 'forced failure'; END;
+             $$ LANGUAGE plpgsql;
+             CREATE TRIGGER {trigger} BEFORE UPDATE OF default_done_status_id ON projects
+             FOR EACH ROW WHEN (NEW.default_done_status_id = '{spare_done}'::uuid)
+             EXECUTE FUNCTION {function}();"
+        ))
+        .await
+        .unwrap();
+    let result = fx
+        .update(only_done, serde_json::json!({ "category": "todo" }))
+        .await;
+    fx.app
+        .state
+        .db
+        .execute_unprepared(&format!(
+            "DROP TRIGGER {trigger} ON projects; DROP FUNCTION {function}();"
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fx.pending_push().await, HashSet::new());
+    assert_eq!(fx.push_jobs(task).await, 0);
+    let row = tasks::Entity::find_by_id(task)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status_id, only_done);
+    assert!(row.completed_at.is_some(), "完了も元のまま");
+
+    // 完了ステータスを 1 つにしてから外そうとすると 400
+    assert_eq!(
+        fx.delete(spare_done, only_done).await,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        fx.update(only_done, serde_json::json!({ "category": "todo" }))
+            .await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(fx.pending_push().await, HashSet::new());
+    assert_eq!(fx.push_jobs(task).await, 0);
+}
+
+async fn backend_pid<C: ConnectionTrait>(conn: &C) -> i32 {
+    conn.query_one_raw(sea_orm::Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT pg_backend_pid() AS pid",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get::<i32>("", "pid")
+    .unwrap()
+}
+
+/// `pid` の接続を待っているセッションが現れるまで待つ
+async fn wait_blocked_by(app: &TestApp, pid: i32) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = app
+                .state
+                .db
+                .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT COUNT(*)::bigint AS n FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid))",
+                    [pid.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            if row.try_get::<i64>("", "n").unwrap() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("blocked on the task row");
+}
+
+/// Issue の反映はタスク行を待つ間、リンク行を持たない（ロック順は「タスク行 → リンク行」）
+#[tokio::test]
+async fn issue_apply_waits_for_the_task_row_before_the_link_row() {
+    let fx = PushFixture::new().await;
+    let todo = fx.status("Open", "todo").await;
+    let task = fx.linked_task(todo).await;
+    let holder = fx.app.state.db.begin().await.unwrap();
+    tasks::Entity::find_by_id(task)
+        .lock(LockType::Update)
+        .one(&holder)
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = backend_pid(&holder).await;
+    let db = fx.app.state.db.clone();
+    let project_id = fx.tp.project_id;
+    let applying = tokio::spawn(async move {
+        let payload = serde_json::json!({
+            "action": "edited",
+            "issue": {
+                "number": 1, "title": "Issue で編集", "body": null,
+                "state": "open", "updated_at": "2026-08-02T00:00:00Z",
+            },
+        });
+        service::github::sync::apply_issue_event(&db, project_id, &payload).await
+    });
+    wait_blocked_by(&fx.app, pid).await;
+
+    let probe = fx.app.state.db.begin().await.unwrap();
+    let link = entity::github_issue_links::Entity::find()
+        .filter(entity::github_issue_links::Column::TaskId.eq(task))
+        .lock_with_behavior(LockType::Update, sea_orm::sea_query::LockBehavior::Nowait)
+        .one(&probe)
+        .await;
+    probe.rollback().await.unwrap();
+    assert!(
+        matches!(link, Ok(Some(_))),
+        "反映がタスク行を待つ間、リンク行は空いている: {link:?}"
+    );
+
+    holder.commit().await.unwrap();
+    let applied = tokio::time::timeout(Duration::from_secs(10), applying)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(applied);
+    let row = tasks::Entity::find_by_id(task)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.title, "Issue で編集");
+}
+
+/// 分類の変更はタスク行を待つ間、プロジェクト行とほかのステータス行の外部キーの検査（KEY SHARE）を
+/// 止めない。止めると、タスク行を持って通知や移動を書く保存とデッドロックする
+#[tokio::test]
+async fn status_change_waiting_for_tasks_does_not_block_key_share() {
+    let fx = PushFixture::new().await;
+    let other = fx.status("Other", "done").await;
+    let source = fx.status("Source", "todo").await;
+    let task = fx.linked_task(source).await;
+    let holder = fx.app.state.db.begin().await.unwrap();
+    tasks::Entity::find_by_id(task)
+        .lock(LockType::Update)
+        .one(&holder)
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = backend_pid(&holder).await;
+    let client = fx.app.session_client();
+    let url = format!("{}{}/{source}", fx.app.base_url(), fx.statuses_path());
+    let changing = tokio::spawn(async move {
+        client
+            .put(url)
+            .json(&serde_json::json!({ "category": "done" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    });
+    wait_blocked_by(&fx.app, pid).await;
+
+    let project = projects::Entity::find_by_id(fx.tp.project_id)
+        .lock_with_behavior(LockType::KeyShare, sea_orm::sea_query::LockBehavior::Nowait)
+        .one(&holder)
+        .await;
+    assert!(
+        matches!(project, Ok(Some(_))),
+        "プロジェクト行の KEY SHARE は待たない: {project:?}"
+    );
+    let status = project_statuses::Entity::find_by_id(other)
+        .lock_with_behavior(LockType::KeyShare, sea_orm::sea_query::LockBehavior::Nowait)
+        .one(&holder)
+        .await;
+    assert!(
+        matches!(status, Ok(Some(_))),
+        "ほかのステータス行の KEY SHARE は待たない: {status:?}"
+    );
+
+    holder.commit().await.unwrap();
+    let changed = tokio::time::timeout(Duration::from_secs(10), changing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(fx.pending_push().await, HashSet::from([task]));
+}

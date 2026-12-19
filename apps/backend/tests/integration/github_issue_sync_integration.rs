@@ -1326,6 +1326,65 @@ async fn github_issue_sync_suite() {
         &github,
     ))
     .await;
+
+    // 11. ステータスの分類の変更で完了が変わったタスクは、Issue の開閉も書き戻す
+    Box::pin(status_category_change_pushes_issue_state(
+        &app,
+        &mock_server,
+        &github,
+    ))
+    .await;
+}
+
+/// 分類の変更の後に書き戻すと、PATCH の `state` が完了に合わせて変わる
+async fn status_category_change_pushes_issue_state(
+    app: &TestApp,
+    mock_server: &MockServer,
+    github: &common::settings::GithubAppSettings,
+) {
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let (todo_id, _done_id) = seed_statuses(app, tp.project_id).await;
+    insert_integration(app, tp.project_id, owner.id).await;
+    import_project(&app.state.db, &app.state.http_client, github, tp.project_id)
+        .await
+        .expect("import");
+    let task_id = link_for_number(app, tp.project_id, 1).await.task_id;
+
+    for (category, state) in [("done", "closed"), ("todo", "open")] {
+        // payload クレートに依存しないよう、API と同じ JSON から作る
+        let request = serde_json::from_value(serde_json::json!({ "category": category }))
+            .expect("update status request");
+        let (_, _, pushed) =
+            service::statuses::update_status(&app.state.db, tp.project_id, todo_id, request)
+                .await
+                .expect("change category");
+        assert_eq!(pushed, vec![task_id]);
+        assert!(link_for_number(app, tp.project_id, 1).await.pending_push);
+        let before_patches = patch_count(mock_server).await;
+        push_task(
+            &app.state.db,
+            &app.state.http_client,
+            &app.state.settings,
+            task_id,
+        )
+        .await
+        .expect("push");
+        assert_eq!(patch_count(mock_server).await, before_patches + 1);
+        let patch = mock_server
+            .received_requests()
+            .await
+            .expect("received requests")
+            .into_iter()
+            .rev()
+            .find(|r| r.method == wiremock::http::Method::PATCH)
+            .expect("patch");
+        let body: serde_json::Value = serde_json::from_slice(&patch.body).expect("patch body");
+        assert_eq!(body["state"], state, "{body}");
+        assert!(!link_for_number(app, tp.project_id, 1).await.pending_push);
+    }
+
+    app.cleanup_user(owner.id).await;
 }
 
 /// 解除が先に確定したら PATCH せず、書き戻しが先なら解除が待つ。
