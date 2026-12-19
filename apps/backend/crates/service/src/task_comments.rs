@@ -7,6 +7,7 @@ use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
     prelude::{DateTimeWithTimeZone, Uuid},
+    sea_query::LockType,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -202,6 +203,24 @@ pub async fn create_comment(
     Ok(response)
 }
 
+/// コメントの行をロックして読む。無いか削除済みなら 404。
+///
+/// 編集・削除を同じ行で直列にし、後の側は先の側が書いた後の行で判定する。
+/// 返信の投稿の外部キーの検査（`KEY SHARE`）は待たせないよう `NO KEY UPDATE` で取る（`reactions` と同じ）。
+async fn lock_live_comment<C: ConnectionTrait>(
+    txn: &C,
+    task_id: Uuid,
+    comment_id: Uuid,
+) -> Result<task_comments::Model, AppError> {
+    task_comments::Entity::find_by_id(comment_id)
+        .filter(task_comments::Column::TaskId.eq(task_id))
+        .lock(LockType::NoKeyUpdate)
+        .one(txn)
+        .await?
+        .filter(|c| c.deleted_at.is_none())
+        .ok_or(AppError::NotFound)
+}
+
 pub async fn update_comment(
     db: &DatabaseConnection,
     project_id: Uuid,
@@ -210,21 +229,15 @@ pub async fn update_comment(
     user_id: Uuid,
     payload: UpdateCommentRequest,
 ) -> Result<TaskCommentResponse, AppError> {
-    let comment = task_comments::Entity::find_by_id(comment_id)
-        .filter(task_comments::Column::TaskId.eq(task_id))
-        .one(db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if comment.deleted_at.is_some() {
-        return Err(AppError::NotFound);
-    }
+    let txn = db.begin().await?;
+    let comment = lock_live_comment(&txn, task_id, comment_id).await?;
     if comment.user_id != user_id {
         return Err(AppError::Forbidden);
     }
 
-    let old_body = comment.body.clone();
-    let old_mentions = extract_mentions(db, &old_body, project_id).await?;
-    let new_mentions = extract_mentions(db, &payload.body, project_id).await?;
+    // 編集前のメンションはロックして読んだ本文から拾う。重なった編集は先の本文と比べる
+    let old_mentions = extract_mentions(&txn, &comment.body, project_id).await?;
+    let new_mentions = extract_mentions(&txn, &payload.body, project_id).await?;
 
     // 編集前から存在するメンションを除き、新規に追加されたメンションのみ通知
     let old_set: std::collections::HashSet<Uuid> = old_mentions.into_iter().collect();
@@ -234,7 +247,6 @@ pub async fn update_comment(
         .collect();
 
     let comment_id = comment.id;
-    let txn = db.begin().await?;
     let mut active: task_comments::ActiveModel = comment.into();
     active.body = Set(payload.body);
     active.updated_at = Set(chrono::Utc::now().into());
@@ -268,20 +280,13 @@ pub async fn delete_comment(
     comment_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
-    let comment = task_comments::Entity::find_by_id(comment_id)
-        .filter(task_comments::Column::TaskId.eq(task_id))
-        .one(db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    if comment.deleted_at.is_some() {
-        return Err(AppError::NotFound);
-    }
-    let admin = is_tenant_admin(db, tenant_id, user_id).await?;
+    let txn = db.begin().await?;
+    let comment = lock_live_comment(&txn, task_id, comment_id).await?;
+    let admin = is_tenant_admin(&txn, tenant_id, user_id).await?;
     if comment.user_id != user_id && !admin {
         return Err(AppError::Forbidden);
     }
     let comment_id = comment.id;
-    let txn = db.begin().await?;
     let mut active: task_comments::ActiveModel = comment.into();
     active.deleted_at = Set(Some(chrono::Utc::now().into()));
     active.updated_at = Set(chrono::Utc::now().into());
