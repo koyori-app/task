@@ -366,3 +366,315 @@ async fn start_sprint_waits_on_project_row() {
         .await;
     assert_eq!(restart.status(), StatusCode::OK);
 }
+
+// ---- スプリントのロックの順（TASK-781） ----
+
+use crate::task_update_concurrency_integration::{change_category, wait_blocked};
+use sea_orm::{DatabaseBackend, DatabaseTransaction, TransactionTrait};
+
+/// `sql`（`$1` に `id`）でロックを取ったトランザクションと、その接続の pid
+async fn hold(app: &TestApp, sql: &str, id: Uuid) -> (DatabaseTransaction, i32) {
+    let txn = app.state.db.begin().await.expect("begin holder");
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        sql,
+        [id.into()],
+    ))
+    .await
+    .expect("take lock");
+    let pid: i32 = txn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid",
+        ))
+        .await
+        .expect("pid")
+        .expect("pid row")
+        .try_get("", "pid")
+        .expect("pid");
+    (txn, pid)
+}
+
+/// 別の接続から、タスク行を待たずに取れるか
+async fn task_row_is_free(app: &TestApp, id: Uuid) -> bool {
+    let txn = app.state.db.begin().await.expect("begin probe");
+    let free = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM tasks WHERE id = $1 FOR UPDATE NOWAIT",
+            [id.into()],
+        ))
+        .await
+        .is_ok();
+    txn.rollback().await.expect("rollback probe");
+    free
+}
+
+async fn sprint_of(app: &TestApp, id: Uuid) -> Option<Uuid> {
+    entity::tasks::Entity::find_by_id(id)
+        .one(&app.state.db)
+        .await
+        .expect("load task")
+        .expect("task exists")
+        .sprint_id
+}
+
+/// 2 件のタスクを作り、大きい ID → 小さい ID の順に 1 件ずつ `sprint` へ割り当てて (小さい ID, 大きい ID) を
+/// 返す。`sprint_id` を書き直した行は物理順（走査順）でも `sprint_id` の索引でも後ろに並ぶので、小さい ID が
+/// 大きい ID の後ろへ回る（索引の無い列だけの書き直しは HOT になり、索引の順が変わらない）
+async fn two_tasks_in(
+    app: &TestApp,
+    tp: &TestTenantProject,
+    status: Uuid,
+    sprint: Uuid,
+) -> (Uuid, Uuid) {
+    let a = create_task(app, tp, status, "A").await;
+    let b = create_task(app, tp, status, "B").await;
+    let (low, high) = if a < b { (a, b) } else { (b, a) };
+    for id in [high, low] {
+        let assign = app
+            .post_json_with_session(
+                &format!("{}/{}/tasks", sprints_base(tp), sprint),
+                serde_json::json!({ "task_ids": [id] }),
+            )
+            .await;
+        assert_eq!(assign.status(), StatusCode::OK);
+    }
+    (low, high)
+}
+
+/// 完了と削除は、スプリントのタスク行を ID 順に先に取る。大きい ID の行を持って待たせる間、小さい ID の行は
+/// もう取られている（修正前は物理順に 1 件ずつ書くので、大きい ID で待つ間に小さい ID は空いていた）
+#[tokio::test]
+async fn sprint_complete_and_delete_lock_tasks_in_id_order() {
+    let mut app = TestApp::new().await;
+    let (_user, tp) = setup_project(&mut app).await;
+    let todo = create_status(&app, &tp, "Todo", false).await;
+
+    // 完了: 未完了の 2 件がバックログへ移る
+    let active = create_sprint(&app, &tp, "Active").await;
+    let start = app
+        .post_json_with_session(
+            &format!("{}/{}/start", sprints_base(&tp), active),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(start.status(), StatusCode::OK);
+    let (low, high) = two_tasks_in(&app, &tp, todo, active).await;
+    let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
+    let client = app.session_client();
+    let url = format!(
+        "{}{}/{}/complete",
+        app.base_url(),
+        sprints_base(&tp),
+        active
+    );
+    let complete = tokio::spawn(async move {
+        client
+            .post(url)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("complete")
+            .status()
+    });
+    wait_blocked(&app, pid, 1).await;
+    assert!(
+        !task_row_is_free(&app, low).await,
+        "完了は大きい ID の行を待つ前に小さい ID の行を取っている"
+    );
+    holder.commit().await.expect("release");
+    assert_eq!(complete.await.expect("join"), StatusCode::OK);
+    assert_eq!(sprint_of(&app, low).await, None);
+    assert_eq!(sprint_of(&app, high).await, None);
+
+    // 削除: 削除済みのタスク（小さい ID）も外部キーが書くので、先に取る
+    let planning = create_sprint(&app, &tp, "Planning").await;
+    let (low, high) = two_tasks_in(&app, &tp, todo, planning).await;
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE tasks SET deleted_at = now() WHERE id = $1",
+            [low.into()],
+        ))
+        .await
+        .expect("soft-delete the lower id");
+    let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
+    let client = app.session_client();
+    let url = format!("{}{}/{}", app.base_url(), sprints_base(&tp), planning);
+    let delete =
+        tokio::spawn(async move { client.delete(url).send().await.expect("delete").status() });
+    wait_blocked(&app, pid, 1).await;
+    assert!(
+        !task_row_is_free(&app, low).await,
+        "削除は大きい ID の行を待つ前に、削除済みの小さい ID の行を取っている"
+    );
+    holder.commit().await.expect("release");
+    assert_eq!(delete.await.expect("join"), StatusCode::NO_CONTENT);
+    assert_eq!(sprint_of(&app, low).await, None);
+    assert_eq!(sprint_of(&app, high).await, None);
+}
+
+/// 割り当てはタスク行をロックしてから削除済みかを見る。待つ間に削除されたタスクがあれば 404 で、
+/// ほかのタスクも割り当てない（修正前は削除済みの行に書いて 200 を返した）
+#[tokio::test]
+async fn assign_rejects_a_task_deleted_while_it_waited() {
+    let mut app = TestApp::new().await;
+    let (_user, tp) = setup_project(&mut app).await;
+    let todo = create_status(&app, &tp, "Todo", false).await;
+    let sprint = create_sprint(&app, &tp, "Sprint").await;
+    let kept = create_task(&app, &tp, todo, "kept").await;
+    let deleted = create_task(&app, &tp, todo, "deleted").await;
+
+    let (holder, pid) = hold(
+        &app,
+        "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
+        deleted,
+    )
+    .await;
+    let client = app.session_client();
+    let url = format!("{}{}/{}/tasks", app.base_url(), sprints_base(&tp), sprint);
+    let assign = tokio::spawn(async move {
+        client
+            .post(url)
+            .json(&serde_json::json!({ "task_ids": [kept, deleted] }))
+            .send()
+            .await
+            .expect("assign")
+            .status()
+    });
+    wait_blocked(&app, pid, 1).await;
+    holder
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE tasks SET deleted_at = now() WHERE id = $1",
+            [deleted.into()],
+        ))
+        .await
+        .expect("delete task");
+    holder.commit().await.expect("release");
+    assert_eq!(assign.await.expect("join"), StatusCode::NOT_FOUND);
+    assert_eq!(sprint_of(&app, kept).await, None);
+    assert_eq!(sprint_of(&app, deleted).await, None);
+}
+
+/// 完了は、タスク行を取った後の区分で未完了を決める。スプリント行を持って待たせる間に、タスクの居る
+/// 完了ステータスを未完了に変えると、そのタスクも移る（修正前は待つ前に読んだ区分で残していた）
+#[tokio::test]
+async fn sprint_complete_judges_incomplete_after_locking_tasks() {
+    let mut app = TestApp::new().await;
+    let (_user, tp) = setup_project(&mut app).await;
+    let done = create_status(&app, &tp, "Done", true).await;
+    // 完了ステータスを 0 個にはできないので、区分を変える方とは別に残す
+    create_status(&app, &tp, "Shipped", true).await;
+    let sprint = create_sprint(&app, &tp, "Sprint").await;
+    let start = app
+        .post_json_with_session(
+            &format!("{}/{}/start", sprints_base(&tp), sprint),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(start.status(), StatusCode::OK);
+    let task = create_task(&app, &tp, done, "was done").await;
+    let assign = app
+        .post_json_with_session(
+            &format!("{}/{}/tasks", sprints_base(&tp), sprint),
+            serde_json::json!({ "task_ids": [task] }),
+        )
+        .await;
+    assert_eq!(assign.status(), StatusCode::OK);
+
+    let (holder, pid) = hold(
+        &app,
+        "SELECT id FROM sprints WHERE id = $1 FOR UPDATE",
+        sprint,
+    )
+    .await;
+    let client = app.session_client();
+    let url = format!(
+        "{}{}/{}/complete",
+        app.base_url(),
+        sprints_base(&tp),
+        sprint
+    );
+    let complete = tokio::spawn(async move {
+        client
+            .post(url)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .expect("complete")
+            .status()
+    });
+    wait_blocked(&app, pid, 1).await;
+    change_category(&app, tp.project_id, done, "todo")
+        .await
+        .expect("change category");
+    holder.commit().await.expect("release");
+    assert_eq!(complete.await.expect("join"), StatusCode::OK);
+    assert_eq!(sprint_of(&app, task).await, None);
+}
+
+/// 対照: ロックの順を変えても、完了・割り当て・削除の結果は変わらない
+#[tokio::test]
+async fn sprint_operations_keep_their_results() {
+    let mut app = TestApp::new().await;
+    let (user, tp) = setup_project(&mut app).await;
+    let todo = create_status(&app, &tp, "Todo", false).await;
+    let done = create_status(&app, &tp, "Done", true).await;
+    let base = sprints_base(&tp);
+
+    // 完了で未完了だけが行き先のスプリントへ移り、完了済みは残る
+    let first = create_sprint(&app, &tp, "First").await;
+    let next = create_sprint(&app, &tp, "Next").await;
+    let r = app
+        .post_json_with_session(&format!("{base}/{first}/start"), serde_json::json!({}))
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let open = create_task(&app, &tp, todo, "open").await;
+    let closed = create_task(&app, &tp, done, "closed").await;
+    let r = app
+        .post_json_with_session(
+            &format!("{base}/{first}/tasks"),
+            serde_json::json!({ "task_ids": [open, closed] }),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = app
+        .post_json_with_session(
+            &format!("{base}/{first}/complete"),
+            serde_json::json!({ "move_incomplete_to_sprint_id": next }),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(sprint_of(&app, open).await, Some(next));
+    assert_eq!(sprint_of(&app, closed).await, Some(first));
+
+    // 別のプロジェクトのタスクを含む割り当ては 404 で、全件そのまま
+    let other = app.insert_tenant_project(user.id).await;
+    let other_status = create_status(&app, &other, "Todo", false).await;
+    let foreign = create_task(&app, &other, other_status, "foreign").await;
+    let fresh = create_task(&app, &tp, todo, "fresh").await;
+    let r = app
+        .post_json_with_session(
+            &format!("{base}/{next}/tasks"),
+            serde_json::json!({ "task_ids": [fresh, foreign] }),
+        )
+        .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(sprint_of(&app, fresh).await, None);
+    assert_eq!(sprint_of(&app, foreign).await, None);
+
+    // planning の削除は 204 でタスクの sprint_id が NULL。active の削除は 409
+    let r = app.delete_with_session(&format!("{base}/{next}")).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(sprint_of(&app, open).await, None);
+    let active = create_sprint(&app, &tp, "Active").await;
+    let r = app
+        .post_json_with_session(&format!("{base}/{active}/start"), serde_json::json!({}))
+        .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = app.delete_with_session(&format!("{base}/{active}")).await;
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+}

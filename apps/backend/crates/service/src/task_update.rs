@@ -528,6 +528,18 @@ pub async fn bulk_update_one(
         // 一括更新は通知しない（docs/dev/features/tasks/7.extensions.md）
         notify: false,
     };
+    // スプリント行はタスク行より先に取る（スプリントの完了・割り当てと同じ向き）。外部キーの検査と同じ強さで、
+    // 完了済みのスプリントへの割り当ても今と同じく通す
+    if !update.clear_sprint_id
+        && let Some(sprint_id) = update.sprint_id
+    {
+        sprints::Entity::find_by_id(sprint_id)
+            .filter(sprints::Column::ProjectId.eq(project_id))
+            .lock(LockType::KeyShare)
+            .one(&txn)
+            .await?
+            .ok_or(AppError::NotFound)?;
+    }
     // 移す先のステータス行はタスク行より先に取る。変わるかを見る前に取り、無いときの 404 は変わるときだけ返す
     let target_status = match update.status_id {
         Some(v) => crate::statuses::lock_status(&txn, project_id, v).await?,
@@ -563,11 +575,6 @@ pub async fn bulk_update_one(
     if update.clear_sprint_id {
         active.sprint_id = Set(None);
     } else if let Some(sprint_id) = update.sprint_id {
-        sprints::Entity::find_by_id(sprint_id)
-            .filter(sprints::Column::ProjectId.eq(project_id))
-            .one(&txn)
-            .await?
-            .ok_or(AppError::NotFound)?;
         active.sprint_id = Set(Some(sprint_id));
     }
 
