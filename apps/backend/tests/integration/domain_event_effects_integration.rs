@@ -743,6 +743,65 @@ impl Fx {
         }
         linked
     }
+
+    /// プロジェクトのリンクの全部に、書き戻しの要求だけが立ち、ジョブの登録に失敗した状態にする
+    async fn mark_pending_push(&self) {
+        github_issue_links::Entity::update_many()
+            .col_expr(
+                github_issue_links::Column::PendingPush,
+                sea_orm::sea_query::Expr::value(true),
+            )
+            .col_expr(
+                github_issue_links::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now()),
+            )
+            .filter(github_issue_links::Column::ProjectId.eq(self.tp.project_id))
+            .exec(&self.app.state.db)
+            .await
+            .expect("mark pending push");
+    }
+
+    /// タスクの書き戻しのジョブを、指定の状態と残りの試行回数へ進める。返すのは進めた行数
+    async fn advance_push_jobs(&self, task_id: Uuid, status: &str, retries_left: i32) -> u64 {
+        self.app
+            .state
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE apalis.jobs SET status = $1, attempts = max_attempts - $2 \
+                 WHERE job_type = $3 AND convert_from(job, 'UTF8') LIKE $4",
+                [
+                    status.into(),
+                    retries_left.into(),
+                    job::github_issue_sync::QUEUE_NAME.into(),
+                    format!("%{task_id}%").into(),
+                ],
+            ))
+            .await
+            .expect("advance push job")
+            .rows_affected()
+    }
+
+    /// タスクの書き戻しのジョブの状態の一覧
+    async fn push_job_statuses(&self, task_id: Uuid) -> Vec<String> {
+        self.app
+            .state
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status FROM apalis.jobs \
+                 WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2 ORDER BY status",
+                [
+                    job::github_issue_sync::QUEUE_NAME.into(),
+                    format!("%{task_id}%").into(),
+                ],
+            ))
+            .await
+            .expect("query push jobs")
+            .iter()
+            .map(|row| row.try_get("", "status").expect("status"))
+            .collect()
+    }
 }
 
 /// リンクのあるタスクが多くても、一括更新は書き戻しのジョブを 1 回の INSERT でまとめて積む
@@ -781,25 +840,16 @@ async fn the_sweep_enqueues_every_pending_push_in_one_insert() {
     link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
     let linked = fx.linked_tasks(31).await;
     let db = &fx.app.state.db;
-    // 要求だけが立ち、ジョブの登録に失敗した状態
-    github_issue_links::Entity::update_many()
-        .col_expr(
-            github_issue_links::Column::PendingPush,
-            sea_orm::sea_query::Expr::value(true),
-        )
-        .col_expr(
-            github_issue_links::Column::UpdatedAt,
-            sea_orm::sea_query::Expr::value(Utc::now()),
-        )
-        .filter(github_issue_links::Column::ProjectId.eq(fx.tp.project_id))
-        .exec(db)
-        .await
-        .expect("mark pending push");
+    fx.mark_pending_push().await;
 
     crate::common::start_push_insert_log(db).await;
-    let count = job::github_issue_sync::sweep_pending(db, &fx.app.state.github_issue_sync_storage)
-        .await
-        .expect("sweep");
+    let count = job::github_issue_sync::sweep_pending(
+        db,
+        &fx.app.state.github_issue_sync_storage,
+        &fx.app.state.settings,
+    )
+    .await
+    .expect("sweep");
     let inserts = crate::common::take_push_insert_log(db).await;
     // スイープは全プロジェクトを見るので、DB を共有する他の試験の残りも拾いうる
     assert!(count >= linked.len(), "{count}");
@@ -807,6 +857,134 @@ async fn the_sweep_enqueues_every_pending_push_in_one_insert() {
     let effects = fx.take().await;
     assert_eq!(effects.pending_push, linked);
     assert_eq!(effects.push_jobs, linked);
+}
+
+/// スイープは、まだ走る書き戻しのジョブ（待機・取得済み・実行中・再試行待ち）があるタスクを
+/// 積み増さない（積み増すと、書き戻しが進まないあいだ 5 分ごとに行が溜まる）。
+/// ジョブが終わった（完了・打ち切り・回数切れの失敗）タスクは、終わった行を消して積み直す。
+/// ホストの障害で毎回失敗しても、何周しても要求 1 件の行は 1 つに収まる
+#[tokio::test]
+async fn the_sweep_skips_tasks_whose_push_job_is_still_queued() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    // (1 回目のジョブを進める状態, 残りの試行回数, 2 回目のスイープで積み直すか)
+    let cases = [
+        ("Pending", 1, false),
+        ("Queued", 1, false),
+        ("Running", 1, false),
+        ("Failed", 1, false),
+        ("Failed", 0, true),
+        ("Done", 1, true),
+        ("Killed", 1, true),
+    ];
+    let linked = fx.linked_tasks(cases.len() as i32).await;
+    let db = &fx.app.state.db;
+    let storage = &fx.app.state.github_issue_sync_storage;
+    let settings = &fx.app.state.settings;
+    fx.mark_pending_push().await;
+    job::github_issue_sync::sweep_pending(db, storage, settings)
+        .await
+        .expect("first sweep");
+
+    for (task_id, (status, retries_left, _)) in linked.iter().zip(cases) {
+        assert_eq!(
+            fx.advance_push_jobs(*task_id, status, retries_left).await,
+            1,
+            "1 回目のスイープはタスクごとに 1 件積む"
+        );
+    }
+
+    job::github_issue_sync::sweep_pending(db, storage, settings)
+        .await
+        .expect("second sweep");
+    for (task_id, (status, _, again)) in linked.iter().zip(cases) {
+        let expected = if again { "Pending" } else { status };
+        assert_eq!(fx.push_job_statuses(*task_id).await, [expected], "{status}");
+    }
+
+    // 3 回目: どれも回数切れで失敗した（ホストの障害）。終わった行は積み直す前に消える
+    for task_id in &linked {
+        fx.advance_push_jobs(*task_id, "Failed", 0).await;
+    }
+    job::github_issue_sync::sweep_pending(db, storage, settings)
+        .await
+        .expect("third sweep");
+    let effects = fx.take().await;
+    assert_eq!(effects.pending_push, linked, "要求はどれも残る");
+    assert_eq!(effects.push_jobs, linked, "タスクごとに 1 行");
+}
+
+/// どのホストの同期も無効なら、スイープは積まない（ジョブは何もせずに終わり、行だけが溜まる）
+#[tokio::test]
+async fn the_sweep_enqueues_nothing_when_no_forge_sync_is_enabled() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let linked = fx.linked_tasks(2).await;
+    fx.mark_pending_push().await;
+    let mut settings = fx.app.state.settings.clone();
+    settings.github_app = None;
+    settings.forgejo = None;
+    settings.gitlab = None;
+
+    let count = job::github_issue_sync::sweep_pending(
+        &fx.app.state.db,
+        &fx.app.state.github_issue_sync_storage,
+        &settings,
+    )
+    .await
+    .expect("sweep");
+    assert_eq!(count, 0);
+    let effects = fx.take().await;
+    assert_eq!(
+        effects.pending_push, linked,
+        "要求は残す（設定を入れれば書き戻す）"
+    );
+    assert!(effects.push_jobs.is_empty());
+}
+
+/// 書き戻しは、二度と書けない要求（削除したタスク、連携の違うリンク）を下ろす。
+/// 対照: ホストの設定が無いだけの要求は、設定を入れれば書けるので残す
+#[tokio::test]
+async fn push_drops_requests_that_can_never_be_written() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let linked = fx.linked_tasks(3).await;
+    let (unconfigured, deleted, moved) = (linked[0], linked[1], linked[2]);
+    fx.mark_pending_push().await;
+    let db = &fx.app.state.db;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE tasks SET deleted_at = now() WHERE id = $1",
+        [deleted.into()],
+    ))
+    .await
+    .expect("delete task");
+    let other = fx.app.insert_tenant_project(fx.owner.id).await;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE github_issue_links SET project_id = $1 WHERE task_id = $2",
+        [other.project_id.into(), moved.into()],
+    ))
+    .await
+    .expect("move link");
+    let mut settings = fx.app.state.settings.clone();
+    settings.github_app = None;
+
+    for task_id in &linked {
+        service::github::sync::push_task(db, &fx.app.state.http_client, &settings, *task_id)
+            .await
+            .expect("push");
+    }
+    let pending: HashSet<Uuid> = github_issue_links::Entity::find()
+        .filter(github_issue_links::Column::TaskId.is_in(linked.clone()))
+        .filter(github_issue_links::Column::PendingPush.eq(true))
+        .all(db)
+        .await
+        .expect("query links")
+        .into_iter()
+        .map(|link| link.task_id)
+        .collect();
+    assert_eq!(pending, HashSet::from([unconfigured]));
 }
 
 /// 担当者の追加（他人・自分）・完了・取り消し・削除と、最後の 1 人の完了による移動
