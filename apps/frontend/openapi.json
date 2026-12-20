@@ -106,6 +106,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -278,6 +288,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -310,6 +330,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -454,6 +484,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -547,6 +587,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -647,6 +697,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AdminProjectListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -760,6 +820,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AdminTaskListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -958,16 +1028,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -1036,6 +1109,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -1077,6 +1160,16 @@
         "responses": {
           "204": {
             "description": "削除完了"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -1189,6 +1282,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -1243,6 +1346,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -1288,6 +1401,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AdminAuthMethodsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -1397,6 +1520,16 @@
           "204": {
             "description": "解除完了"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -1502,6 +1635,16 @@
         "responses": {
           "204": {
             "description": "削除完了"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -1617,11 +1760,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -1690,6 +1841,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -1731,6 +1892,16 @@
         "responses": {
           "204": {
             "description": "2FA リセット完了"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -1834,16 +2005,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -1880,6 +2054,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -1925,16 +2109,19 @@
             "description": "無効化完了"
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -1971,6 +2158,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -2106,16 +2303,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -2166,6 +2366,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -2207,16 +2417,19 @@
             "description": "完全認証に昇格"
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -2253,6 +2466,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -2308,11 +2531,19 @@
             "description": "ログインに成功しました（本文なし）"
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -2349,6 +2580,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -2539,11 +2780,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -2580,6 +2829,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -3404,6 +3663,16 @@
           "204": {
             "description": "認証成功（2FA スキップ）"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -3436,6 +3705,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -3481,11 +3760,19 @@
             "description": "PublicKeyCredentialRequestOptions (WebAuthn JSON) + challenge_id"
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -3522,6 +3809,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -3567,16 +3864,19 @@
             "description": "登録完了"
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -3619,6 +3919,16 @@
           },
           "409": {
             "description": "パスキーが上限の数に達している（`passkey-limit-exceeded`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -3735,6 +4045,16 @@
           "204": {
             "description": "削除完了"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -3810,11 +4130,19 @@
             "description": "更新完了"
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -3851,6 +4179,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -3899,11 +4237,19 @@
             "description": "リダイレクト"
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -3980,6 +4326,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -4027,13 +4383,18 @@
             }
           },
           "400": {
-            "description": "トークンが無効か期限切れです（ServerError）。入力の検証の失敗は検証エラーのテキスト",
+            "description": "トークンが無効か期限切れ、または入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ServerError"
                 }
-              },
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -4088,11 +4449,29 @@
             }
           },
           "400": {
-            "description": "メールアドレスの形が正しくありません。本文は検証エラーのテキスト",
+            "description": "メールアドレスの形が正しくありません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4155,11 +4534,19 @@
             "description": "トークンは有効"
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -4178,6 +4565,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4229,13 +4626,8 @@
             }
           },
           "400": {
-            "description": "現在のパスワードが違うか、パスワードが未設定です（ServerError）。入力の検証の失敗は検証エラーのテキスト",
+            "description": "現在のパスワードが違う、パスワードが未設定、または入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -4257,6 +4649,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4394,6 +4796,16 @@
           "204": {
             "description": "再認証に成功"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -4426,6 +4838,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4539,16 +4961,19 @@
             "description": "再認証に成功"
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -4585,6 +5010,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4647,11 +5082,29 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4740,11 +5193,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -4781,6 +5242,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -4869,13 +5340,18 @@
             }
           },
           "400": {
-            "description": "認証用リンクが無効か、または有効期限切れです（ServerError）。token が空なら検証エラーのテキスト",
+            "description": "認証用リンクが無効か、または有効期限切れです（token が空のときも）",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ServerError"
                 }
-              },
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -4930,6 +5406,16 @@
               "image/webp": {}
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "404": {
             "description": "キーの形式が不正か、画像がありません",
             "content": {
@@ -4971,11 +5457,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -5012,6 +5506,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -5065,11 +5569,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -5088,6 +5600,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -5191,6 +5713,16 @@
                   "type": "string"
                 },
                 "description": "本文の ETag"
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
               }
             }
           },
@@ -5316,6 +5848,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "404": {
             "description": "共有リンクが見つかりません",
             "content": {
@@ -5419,6 +5961,16 @@
                   "items": {
                     "$ref": "#/components/schemas/DriveFileResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -5529,6 +6081,16 @@
               "image/svg+xml": {}
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "未認証",
             "content": {
@@ -5589,7 +6151,14 @@
             "description": "設定画面へリダイレクト（選択トークンは URL フラグメント）"
           },
           "400": {
-            "description": "無効な state"
+            "description": "無効な state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "403": {
             "description": "利用者の不一致"
@@ -5806,10 +6375,27 @@
             "description": "受信成功"
           },
           "400": {
-            "description": "本文が読めない"
+            "description": "本文が読めない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "403": {
             "description": "署名不一致・該当する連携なし"
+          },
+          "413": {
+            "description": "本文が大きすぎる",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           }
         }
       }
@@ -5871,7 +6457,14 @@
             "description": "設定画面へリダイレクト"
           },
           "400": {
-            "description": "無効な state / setup_action=request"
+            "description": "無効な state / setup_action=request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "403": {
             "description": "ユーザー不一致"
@@ -6087,8 +6680,28 @@
           "200": {
             "description": "受信成功"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "403": {
             "description": "署名不一致"
+          },
+          "413": {
+            "description": "本文が大きすぎる",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           }
         }
       }
@@ -6130,7 +6743,14 @@
             "description": "設定画面へリダイレクト（選択トークンは URL フラグメント）"
           },
           "400": {
-            "description": "無効な state"
+            "description": "無効な state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "403": {
             "description": "利用者の不一致"
@@ -6343,7 +6963,14 @@
             "description": "受信成功（重複も 200）"
           },
           "400": {
-            "description": "ヘッダーの値が空か大きすぎる"
+            "description": "ヘッダーの値が空か大きすぎる",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "署名が無い・署名か時刻が合わない"
@@ -6352,7 +6979,14 @@
             "description": "連携が無い、または GitLab の連携でない"
           },
           "413": {
-            "description": "本文が大きすぎる"
+            "description": "本文が大きすぎる",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           }
         }
       }
@@ -6465,11 +7099,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -6524,6 +7166,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました",
             "content": {
@@ -6565,11 +7217,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -6586,6 +7246,16 @@
           },
           "410": {
             "description": "招待の期限が切れている",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -6627,6 +7297,16 @@
         "responses": {
           "204": {
             "description": "辞退しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインが必要です",
@@ -6695,6 +7375,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TenantMemberResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -6867,13 +7557,8 @@
             }
           },
           "400": {
-            "description": "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError",
+            "description": "認可の要求を受けられません",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -6935,6 +7620,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -6984,13 +7679,8 @@
             }
           },
           "400": {
-            "description": "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError",
+            "description": "認可の要求を受けられません",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -7030,6 +7720,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -7083,13 +7783,8 @@
             }
           },
           "400": {
-            "description": "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError",
+            "description": "認可の要求を受けられません",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -7129,6 +7824,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -7175,6 +7880,16 @@
         "responses": {
           "204": {
             "description": "解除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -7352,16 +8067,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -7398,6 +8116,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -7521,6 +8249,16 @@
           "204": {
             "description": "取り消しました"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -7575,6 +8313,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -7620,6 +8368,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PersonalTokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -7717,6 +8475,16 @@
         "responses": {
           "204": {
             "description": "取り消しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -7817,6 +8585,16 @@
               "image/jpeg": {}
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "404": {
             "description": "キーの形式が不正か、画像がありません",
             "content": {
@@ -7852,6 +8630,16 @@
             "content": {
               "image/png": {},
               "image/jpeg": {}
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
             }
           },
           "404": {
@@ -7986,11 +8774,11 @@
             }
           },
           "400": {
-            "description": "入力が不正です（表示ID・名前が空など）。本文は検証エラーのテキスト",
+            "description": "入力が不正です（表示ID・名前が空など）",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -8045,6 +8833,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -8112,6 +8910,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskByDisplayIdsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -8215,6 +9023,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TenantResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -8331,11 +9149,11 @@
             }
           },
           "400": {
-            "description": "入力が不正です（名前が空、アイコンの絵文字が長すぎるなど）。本文は検証エラーのテキスト",
+            "description": "入力が不正です（名前が空、アイコンの絵文字が長すぎるなど）",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -8394,6 +9212,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -8434,6 +9262,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -8863,6 +9701,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -8955,16 +9803,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -9001,6 +9852,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9064,6 +9925,16 @@
           "204": {
             "description": "更新しました"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -9096,6 +9967,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9155,6 +10036,16 @@
                   "items": {
                     "$ref": "#/components/schemas/PersonalTokenResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9260,16 +10151,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -9306,6 +10200,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9367,6 +10271,16 @@
         "responses": {
           "204": {
             "description": "失効しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -9513,11 +10427,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -9572,6 +10494,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9628,6 +10560,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -9678,6 +10620,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9741,6 +10693,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -9791,6 +10753,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9845,6 +10817,16 @@
           "204": {
             "description": "削除完了"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -9895,6 +10877,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -9967,11 +10959,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -10026,6 +11026,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -10149,6 +11159,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -10501,6 +11521,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -10551,6 +11581,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11083,6 +12123,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -11133,6 +12183,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11206,6 +12266,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -11256,6 +12326,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11320,6 +12400,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -11370,6 +12460,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11451,6 +12551,16 @@
                   "items": {
                     "$ref": "#/components/schemas/DriveFolderResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11608,16 +12718,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -11690,6 +12803,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11768,6 +12891,16 @@
         "responses": {
           "204": {
             "description": "削除成功"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -11931,6 +13064,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -11999,6 +13142,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12084,6 +13237,16 @@
                   "items": {
                     "$ref": "#/components/schemas/DriveFolderShareResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12250,6 +13413,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -12318,6 +13491,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12406,6 +13589,16 @@
         "responses": {
           "204": {
             "description": "削除成功"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -12561,6 +13754,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -12611,6 +13814,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12664,6 +13877,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -12718,6 +13941,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -12767,6 +14000,16 @@
                   "items": {
                     "$ref": "#/components/schemas/TenantInvitationResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -12884,13 +14127,8 @@
             }
           },
           "400": {
-            "description": "メールアドレスの形が正しくない（検証エラーのテキスト）、または Owner のロールを指定した（ServerError）",
+            "description": "メールアドレスの形が正しくない、または Owner のロールを指定した",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -12962,6 +14200,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "429": {
             "description": "同じアドレスへ続けて送ろうとした",
             "content": {
@@ -13023,6 +14271,16 @@
         "responses": {
           "204": {
             "description": "取り消しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -13134,6 +14392,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TenantInvitationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -13260,6 +14528,16 @@
                   "items": {
                     "$ref": "#/components/schemas/TenantMemberResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -13450,6 +14728,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -13521,16 +14809,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -13589,6 +14880,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -13639,6 +14940,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -13754,6 +15065,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -13856,6 +15177,16 @@
                   "items": {
                     "$ref": "#/components/schemas/ProjectResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -13972,13 +15303,8 @@
             }
           },
           "400": {
-            "description": "入力が不正です（名前が空、キーの形が違うなど）。本文の検証の失敗はテキスト、それ以外は ServerError",
+            "description": "入力が不正です（名前が空、キーの形が違うなど）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -14050,6 +15376,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -14105,6 +15441,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -14231,13 +15577,8 @@
             }
           },
           "400": {
-            "description": "入力が不正です（名前が空、個人プロジェクトの継承の変更、メンバーがいないまま継承を切るなど）。本文の検証の失敗はテキスト、それ以外は ServerError",
+            "description": "入力が不正です（名前が空、個人プロジェクトの継承の変更、メンバーがいないまま継承を切るなど）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -14299,6 +15640,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -14348,6 +15699,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -14636,6 +15997,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -14745,6 +16116,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CustomFieldListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -14871,16 +16252,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -14941,6 +16325,16 @@
           },
           "409": {
             "description": "同じ名前のカスタムフィールドがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -15010,6 +16404,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -15143,16 +16547,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -15213,6 +16620,16 @@
           },
           "409": {
             "description": "変更後の名前のカスタムフィールドがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -15305,6 +16722,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/DocumentSearchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -15418,6 +16845,16 @@
               "text/event-stream": {
                 "schema": {
                   "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -15538,6 +16975,16 @@
         "responses": {
           "200": {
             "description": "確認済みにしました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -15671,6 +17118,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -15785,6 +17242,16 @@
           "204": {
             "description": "連携完了"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -15849,6 +17316,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -15900,6 +17377,16 @@
         "responses": {
           "202": {
             "description": "取り込みジョブを登録しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -16022,6 +17509,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -16124,6 +17621,16 @@
         "responses": {
           "204": {
             "description": "解除完了"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -16244,6 +17751,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -16353,6 +17870,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GithubInstallUrlResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -16472,6 +17999,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GithubAuthorizedInstallationsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -16597,6 +18134,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -16671,6 +18218,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -16730,6 +18287,16 @@
         "responses": {
           "204": {
             "description": "連携完了"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -16795,6 +18362,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -16846,6 +18423,16 @@
         "responses": {
           "202": {
             "description": "取り込みジョブを登録しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -16970,6 +18557,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -17077,6 +18674,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GithubReusableInstallationsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -17192,6 +18799,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -17293,6 +18910,16 @@
         "responses": {
           "204": {
             "description": "解除完了"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -17409,6 +19036,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GithubRepositoriesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -17534,6 +19171,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -17590,6 +19237,16 @@
           },
           "410": {
             "description": "インストールが GitHub 側で削除済み",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -17864,6 +19521,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -17915,6 +19582,16 @@
         "responses": {
           "202": {
             "description": "取り込みジョブを登録しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -18037,6 +19714,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -18143,6 +19830,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GitlabDisconnectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -18390,6 +20087,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -18502,6 +20209,16 @@
                   "items": {
                     "$ref": "#/components/schemas/LabelResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -18628,11 +20345,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -18701,6 +20426,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -18756,6 +20491,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LabelExport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -18887,16 +20632,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -18957,6 +20705,16 @@
           },
           "409": {
             "description": "同時のインポートや作成が同じ名前のラベルを先に作った（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -19045,11 +20803,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -19118,6 +20884,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -19177,6 +20953,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -19290,6 +21076,16 @@
                   "items": {
                     "$ref": "#/components/schemas/ProjectMemberResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -19489,6 +21285,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -19642,6 +21448,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -19701,6 +21517,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -19828,6 +21654,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -19950,11 +21786,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -20009,6 +21853,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -20078,6 +21932,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MilestoneDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -20214,11 +22078,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -20273,6 +22145,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -20336,6 +22218,16 @@
         "responses": {
           "204": {
             "description": "削除しました（タスクの milestone_id は NULL リセット）"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -20509,13 +22401,8 @@
             }
           },
           "400": {
-            "description": "クエリが不正です（pr が 1 未満、state / severity に未知の値がある、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError",
+            "description": "クエリが不正です（pr が 1 未満、state / severity に未知の値がある、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -20667,11 +22554,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -20732,6 +22627,16 @@
           },
           "409": {
             "description": "現在の状態からは行えない遷移、または High / Medium の繰り延べ",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -20821,11 +22726,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -20886,6 +22799,16 @@
           },
           "409": {
             "description": "状態が open でない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -20994,13 +22917,8 @@
             }
           },
           "400": {
-            "description": "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError",
+            "description": "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -21140,11 +23058,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -21205,6 +23131,16 @@
           },
           "409": {
             "description": "同時起票でラウンド番号が衝突しました",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -21284,13 +23220,8 @@
             }
           },
           "400": {
-            "description": "引き継ぎ元と先が同じ PR、または入力の形式違い。入力の検証の失敗はテキスト、それ以外は ServerError",
+            "description": "引き継ぎ元と先が同じ PR、または入力の形式違い",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -21362,6 +23293,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -21420,6 +23361,16 @@
                   "items": {
                     "$ref": "#/components/schemas/ReviewedPullRequest"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -21575,13 +23526,8 @@
             }
           },
           "400": {
-            "description": "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError",
+            "description": "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
@@ -21722,6 +23668,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -21842,6 +23798,16 @@
                   "items": {
                     "$ref": "#/components/schemas/SprintResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -21968,16 +23934,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -22032,6 +24001,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -22101,6 +24080,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SprintDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -22237,16 +24226,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -22315,6 +24307,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -22374,6 +24376,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -22518,6 +24530,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -22574,6 +24596,16 @@
           },
           "409": {
             "description": "スプリントが進行中（active）でない",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -22647,6 +24679,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SprintResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -22798,11 +24840,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -22871,6 +24921,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -22929,6 +24989,16 @@
                   "items": {
                     "$ref": "#/components/schemas/ProjectStatusResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -23055,16 +25125,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -23125,6 +25198,16 @@
           },
           "409": {
             "description": "同じ名前のステータスがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -23205,6 +25288,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -23255,6 +25348,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -23339,16 +25442,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -23409,6 +25515,16 @@
           },
           "409": {
             "description": "変更後の名前のステータスがプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -23486,6 +25602,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -23599,6 +25725,16 @@
                   "items": {
                     "$ref": "#/components/schemas/TaskTypeResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -23726,16 +25862,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -23796,6 +25935,16 @@
           },
           "409": {
             "description": "同じ名前のタスク種別がプロジェクトにすでにある（一意制約の違反）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -23877,6 +26026,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -23927,6 +26086,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -24011,11 +26180,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -24084,6 +26261,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -24144,6 +26331,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -24254,6 +26451,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskViewListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -24380,11 +26587,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -24439,6 +26654,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -24504,6 +26729,16 @@
         "responses": {
           "204": {
             "description": "削除成功"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -24637,11 +26872,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -24696,6 +26939,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -24950,7 +27203,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/TaskQueryErrorResponse"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/TaskQueryErrorResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ServerError"
+                    }
+                  ]
                 }
               }
             }
@@ -25077,16 +27337,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -25147,6 +27410,16 @@
           },
           "409": {
             "description": "完了済みのスプリントを指定した、または担当者が全員完了していないのに完了のステータスを指定した",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -25225,16 +27498,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -25289,6 +27565,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -25364,16 +27650,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -25432,6 +27721,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -25485,6 +27784,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskFacetsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -25626,6 +27935,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/SearchTasksResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -25774,6 +28093,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -25892,6 +28221,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskDetailResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -26027,16 +28366,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -26105,6 +28447,16 @@
               }
             }
           },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -26163,6 +28515,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -26305,6 +28667,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -26423,6 +28795,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -26548,6 +28930,16 @@
                   "items": {
                     "$ref": "#/components/schemas/TaskAssigneeResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -26683,11 +29075,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -26748,6 +29148,16 @@
           },
           "409": {
             "description": "すでに担当者として登録済み",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -26845,11 +29255,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -26904,6 +29322,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -26976,6 +29404,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -27106,6 +29544,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskDetailResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -27253,6 +29701,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -27381,6 +29839,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskAttachmentListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -27525,6 +29993,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -27581,6 +30059,16 @@
           },
           "409": {
             "description": "すでに手動で添付済み、または本文の保存と競合した",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -27659,6 +30147,16 @@
         "responses": {
           "204": {
             "description": "解除成功"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -27788,6 +30286,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CommentListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -27923,16 +30431,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -27987,6 +30498,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -28080,11 +30601,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -28139,6 +30668,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -28211,6 +30750,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -28353,6 +30902,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -28488,6 +31047,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ReactionSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -28633,6 +31202,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -28751,6 +31330,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ListTaskDescriptionRevisionsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -28887,6 +31476,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -29009,6 +31608,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -29142,6 +31751,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -29266,6 +31885,16 @@
         "responses": {
           "204": {
             "description": "外しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -29401,11 +32030,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -29466,6 +32103,16 @@
           },
           "409": {
             "description": "プロジェクトがどのホストとも連携していない（github-integration-missing）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -29545,6 +32192,16 @@
         "responses": {
           "204": {
             "description": "外した"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -29689,6 +32346,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -29739,6 +32406,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -29816,6 +32493,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ReactionSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -29945,6 +32632,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ReactionSummary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -30080,6 +32777,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -30198,6 +32905,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskRelationsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -30332,6 +33049,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -30388,6 +33115,16 @@
           },
           "409": {
             "description": "依存関係が循環する、すでに登録済み、またはほかの更新と重なり、やり直しても確定できなかった",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -30466,6 +33203,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -30588,6 +33335,16 @@
                   "items": {
                     "$ref": "#/components/schemas/TimeLogResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -30723,11 +33480,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -30782,6 +33547,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -30850,6 +33625,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TimeLogSummaryResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -30997,11 +33782,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -31056,6 +33849,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -31128,6 +33931,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -31247,6 +34060,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TaskTimerResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -31383,6 +34206,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -31501,6 +34334,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/TimeLogResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -31637,6 +34480,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -31720,6 +34573,16 @@
           "201": {
             "description": "ウォッチしました"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -31800,6 +34663,16 @@
         "responses": {
           "204": {
             "description": "ウォッチを解除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -31887,6 +34760,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WatcherListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -32003,6 +34886,16 @@
                   "items": {
                     "$ref": "#/components/schemas/WebhookResponse"
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -32129,16 +35022,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -32193,6 +35089,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -32277,16 +35183,19 @@
             }
           },
           "400": {
-            "description": "入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError",
+            "description": "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）",
             "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              },
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ServerError"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -32341,6 +35250,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -32404,6 +35323,16 @@
         "responses": {
           "204": {
             "description": "削除しました"
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
           },
           "401": {
             "description": "ログインまたはセッションが必要です",
@@ -32543,11 +35472,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -32685,6 +35622,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -32787,6 +35734,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -32837,6 +35794,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -32979,6 +35946,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ScheduleResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -33179,6 +36156,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -33346,6 +36333,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -33493,6 +36490,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -33634,6 +36641,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -33733,6 +36750,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -33903,6 +36930,16 @@
               }
             }
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -34013,6 +37050,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/UserProfileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -34191,6 +37238,16 @@
           "204": {
             "description": "失効しました"
           },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "401": {
             "description": "ログインまたはセッションが必要です",
             "content": {
@@ -34288,6 +37345,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NotificationSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -34402,11 +37469,19 @@
             }
           },
           "400": {
-            "description": "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+            "description": "入力が検証の規則を満たしていません",
             "content": {
-              "text/plain": {
+              "application/json": {
                 "schema": {
-                  "type": "string"
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -34467,6 +37542,16 @@
           },
           "409": {
             "description": "まだ設定の無いプロジェクトへ同時に保存し、後から書いた方が一意制約に当たった",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -34558,6 +37643,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NotificationListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -34731,6 +37826,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NotificationItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
