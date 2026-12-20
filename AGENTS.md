@@ -36,7 +36,7 @@ entity → common → payload → service → job → handler → backend(bin)
 - **handler は DB を直接操作しない。** `handler/Cargo.toml` に `sea-orm`・`sqlx`・`apalis-postgres` を足さない。`AppState` の `db`（`service::DbHandle`）・`pg_pool`（`job::JobPool`）・`*_storage`（`job::JobStorage`）は、service / job の関数へ渡すだけの型にしてある
   - handler から呼ぶ service の関数は、接続を `DbConn`（`service::db_handle`。クレートの外へ公開しない）で受け、先頭で `let db = db.conn();` とする。`&DatabaseConnection` は `&impl DbConn<Conn = DatabaseConnection>`、`C: ConnectionTrait` は `C: DbConn`、トランザクションを始めるなら `C: DbConn<Conn: TransactionTrait>` と書く
   - handler から接続を受ける job の関数は `&service::DbHandle` を取り、service へそのまま渡す
-  - service / job / common は、handler へ接続・トランザクション・プールを返さず、DB のクレート（`sea_orm`・`sqlx` など）を再公開しない。`DbConn` で受ける関数は、`Select` や条件、接続かトランザクションを受けるクロージャを引数に取らない。ここまでは機械で検査しないので、service / job / common の公開の関数を足す・変えるときのレビューで見る。機械で落ちるのは、handler の依存（`crates/handler/src/db_guard.rs`）と、包んだ型を開く変更（`DbHandle`・`JobPool`・`JobStorage` の doc テスト）
+  - service / job / common は、handler へ接続・トランザクション・プールを返さず、DB のクレート（`sea_orm`・`sqlx` など）を再公開しない。`DbConn` で受ける関数は、`Select` や条件、接続かトランザクションを受けるクロージャを引数に取らない。ここまでは機械で検査しないので、service / job / common の公開の関数を足す・変えるときのレビューで見る。機械で落ちるのは、handler の依存（`crates/handler/src/db_guard.rs`）と、包んだ型に `Deref` を付ける・フィールドを公開する・`DbConn` を公開する変更（`DbHandle`・`JobPool`・`JobStorage` の doc テスト）。包んだ型に接続を返すメソッドを足す変更は落ちない
 - **CLI が読むレスポンス DTO には `Deserialize` を、送るリクエスト DTO には `Serialize` を付ける。**
   付け忘れると CLI 側がコンパイルできない。CLI は payload の型でそのまま送受信するので、
   フィールド名の食い違いは実行時ではなくコンパイル時に出る（#647 の手書き型のドリフト対策）

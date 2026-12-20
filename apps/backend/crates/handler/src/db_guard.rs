@@ -2,7 +2,7 @@
 //!
 //! handler は `sea-orm` などに依存せず、`AppState` の接続は service / job が包んだ型で持つ。
 //! ここでは、依存が戻っていないことを見る。
-//! 包んだ型そのものの検査は、型の定義に付けた doc テストにある（`service::DbHandle`・`job::JobPool`）。
+//! 包んだ型そのものの検査は、型の定義に付けた doc テストにある（`service::DbHandle`・`job::JobPool`・`job::JobStorage`）。
 //! 下のクレートが生の接続を handler へ返さないことは、機械では見ていない（AGENTS.md の規則）。
 
 /// DB へ繋ぐ・SQL を組むクレート。名前がこれか、これに `-` が続くものを handler の依存に置かない

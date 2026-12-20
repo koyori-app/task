@@ -190,7 +190,7 @@ pub struct AuditOrigin {
 }
 
 /// 監査ログを 1 行挿入する。対象操作と同一トランザクションに載せたい場合は
-/// `DatabaseTransaction` を渡す（`ConnectionTrait` なのでどちらも受けられる）。
+/// `DatabaseTransaction` を渡す（`DbConn` なのでどちらも受けられる）。
 #[allow(clippy::too_many_arguments)]
 pub async fn record<C: DbConn>(
     db: &C,
