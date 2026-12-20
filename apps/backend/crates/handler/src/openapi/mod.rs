@@ -10,11 +10,11 @@ use utoipa::{PartialSchema, ToSchema};
 
 pub use crate::error::ServerError;
 pub use responses::{
-    CredentialErrors, CrudErrors, DesktopAuthTokenErrors, DriveFolderErrors, InternalOnlyError,
-    OAuthErrors, PasswordChangeErrors, PasswordResetCompleteErrors, PasswordResetRequestErrors,
-    PasswordResetVerifyErrors, PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors,
-    ResendVerificationErrors, SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors,
-    VerifyEmailErrors,
+    BadInputErrors, CredentialErrors, CrudErrors, DesktopAuthTokenErrors, DriveFolderErrors,
+    InternalOnlyError, InvalidInputError, OAuthErrors, PasswordChangeErrors,
+    PasswordResetCompleteErrors, PasswordResetRequestErrors, PasswordResetVerifyErrors,
+    PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors, ResendVerificationErrors,
+    SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors, VerifyEmailErrors,
 };
 
 /// スキーマのうち、ハンドラだけでは OpenAPI に載らないものを登録する。

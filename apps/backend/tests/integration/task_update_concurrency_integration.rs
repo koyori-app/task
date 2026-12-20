@@ -875,3 +875,97 @@ async fn bulk_sprint_change_takes_the_sprint_row_before_the_task_row() {
     assert_eq!(result["failed"][0]["reason"], "not-found");
     assert_eq!(sprint_of().await, json!(closed.to_string()));
 }
+
+/// 互いを親にする 2 本の更新を、どちらも相手の親を読む前の版（スナップショット）で走らせる。循環の検査は両方とも
+/// 通るので、SERIALIZABLE が片方を直列化の失敗（40001）にする。その 1 本はやり直して循環を見つけ 409 になる
+/// （修正前は 500）。どちらの順でも循環はできない
+#[tokio::test]
+async fn updates_making_each_other_the_parent_end_in_one_success_and_one_conflict() {
+    let fx = MoveFx::new().await;
+    let (a, b) = (fx.task(fx.todo).await, fx.task(fx.todo).await);
+    // 2 本とも最初の文（移す先のステータス行の KEY SHARE）で待たせ、同じ時点の版を持たせてから放す
+    let (holder, pid) = crate::sprints_integration::hold(
+        &fx.app,
+        "SELECT id FROM project_statuses WHERE id = $1 FOR UPDATE",
+        fx.todo,
+    )
+    .await;
+    let put = |task: Uuid, parent: Uuid| {
+        fx.send(
+            "PUT",
+            format!("/tasks/{task}"),
+            json!({"status_id": fx.todo, "parent_task_id": parent}),
+        )
+    };
+    let (first, second) = (put(a, b), put(b, a));
+    wait_blocked(&fx.app, pid, 2).await;
+    holder.commit().await.unwrap();
+
+    let mut statuses = [first.await.unwrap(), second.await.unwrap()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let db = &fx.app.state.db;
+    let parent_of = |id: Uuid| async move {
+        db.query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT parent_task_id FROM tasks WHERE id = $1",
+            [id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<Option<Uuid>>("", "parent_task_id")
+        .unwrap()
+    };
+    let parents = (parent_of(a).await, parent_of(b).await);
+    assert!(
+        parents == (Some(b), None) || parents == (None, Some(a)),
+        "片方だけが親を持つ: {parents:?}"
+    );
+}
+
+/// 互いを逆向きにブロックする 2 本の関係の追加を、どちらも相手の関係を読む前の版で走らせる。循環の検査は両方とも
+/// 通るので、SERIALIZABLE が片方を直列化の失敗（40001）にする。その 1 本はやり直して循環を見つけ 409 になる
+/// （修正前は 500）。どちらの順でも循環はできない
+#[tokio::test]
+async fn inverse_blocking_relations_end_in_one_success_and_one_conflict() {
+    let fx = MoveFx::new().await;
+    let (a, b) = (fx.task(fx.todo).await, fx.task(fx.todo).await);
+    // 2 本とも循環の検査（最初の文）を終えてから、関係の行の外部キーの検査（タスク行の KEY SHARE）で待たせる
+    let (holder, pid) = crate::sprints_integration::hold(
+        &fx.app,
+        "SELECT id FROM tasks WHERE id = $1 FOR UPDATE",
+        a,
+    )
+    .await;
+    let add = |task: Uuid, target: Uuid| {
+        fx.send(
+            "POST",
+            format!("/tasks/{task}/relations"),
+            json!({"type": "blocks", "target_task_id": target}),
+        )
+    };
+    let (first, second) = (add(a, b), add(b, a));
+    wait_blocked(&fx.app, pid, 2).await;
+    holder.commit().await.unwrap();
+
+    let mut statuses = [first.await.unwrap(), second.await.unwrap()];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::CREATED, StatusCode::CONFLICT]);
+    let edges = fx
+        .app
+        .state
+        .db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS n FROM task_relations \
+             WHERE blocker_task_id IN ($1, $2) OR blocked_task_id IN ($1, $2)",
+            [a.into(), b.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "n")
+        .unwrap();
+    assert_eq!(edges, 1, "片方の向きだけが残る");
+}

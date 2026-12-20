@@ -143,17 +143,11 @@ pub async fn delete_owned(
     owner_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
-    // 束縛が尽きた PAT を、テナントの削除（束縛の Cascade）より先に同じトランザクションで取り消す。
-    // しないと、行が `revoked = false` で残って単体取得だけが空の束縛で返る。
-    // 先にテナント行をロックし、一括失効（テナント行 → 束縛行）と同じ順で取る（逆順だとデッドロックする）
-    let txn = db.begin().await?;
-    let tenant = tenant_icon::lock_tenant_as(&txn, id, owner_id, TenantRole::is_owner).await?;
-    record_deletion(&txn, &tenant, owner_id, origin).await?;
-    auth::unbind_tenant_from_tokens(&txn, id).await?;
-    // プロジェクトも Cascade で消えるので、その画像も消す
-    let project_icon_keys = project_icon::lock_tenant_icon_keys(&txn, id).await?;
-    tenants::Entity::delete_by_id(id).exec(&txn).await?;
-    txn.commit().await?;
+    // 使用中の行に当たったら譲ってやり直す。監査ログ・束縛の解除もトランザクションの中なので二重にならない
+    let (tenant, project_icon_keys) = crate::projects::delete_yielding(|lock_timeout| {
+        delete_owned_once(db, id, owner_id, origin.clone(), lock_timeout)
+    })
+    .await?;
     if let Some(key) = tenant.icon_storage_key {
         tenant_icon::delete_object(storage, &key).await;
     }
@@ -161,4 +155,25 @@ pub async fn delete_owned(
         project_icon::delete_object(storage, &key).await;
     }
     Ok(())
+}
+
+async fn delete_owned_once(
+    db: &DatabaseConnection,
+    id: Uuid,
+    owner_id: Uuid,
+    origin: AuditOrigin,
+    lock_timeout: Option<std::time::Duration>,
+) -> Result<(tenants::Model, Vec<String>), AppError> {
+    // 束縛が尽きた PAT を、テナントの削除（束縛の Cascade）より先に同じトランザクションで取り消す。
+    // しないと、行が `revoked = false` で残って単体取得だけが空の束縛で返る。
+    // 先にテナント行をロックし、一括失効（テナント行 → 束縛行）と同じ順で取る（逆順だとデッドロックする）
+    let txn = crate::projects::begin_delete(db, lock_timeout).await?;
+    let tenant = tenant_icon::lock_tenant_as(&txn, id, owner_id, TenantRole::is_owner).await?;
+    record_deletion(&txn, &tenant, owner_id, origin).await?;
+    auth::unbind_tenant_from_tokens(&txn, id).await?;
+    // プロジェクトも Cascade で消えるので、その画像も消す
+    let project_icon_keys = project_icon::lock_tenant_icon_keys(&txn, id).await?;
+    tenants::Entity::delete_by_id(id).exec(&txn).await?;
+    txn.commit().await?;
+    Ok((tenant, project_icon_keys))
 }

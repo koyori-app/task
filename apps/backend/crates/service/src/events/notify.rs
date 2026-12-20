@@ -3,7 +3,7 @@
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    prelude::Uuid,
+    QueryOrder, prelude::Uuid,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -676,6 +676,8 @@ pub(super) async fn notify_pull_request_merged<C: ConnectionTrait>(
     let linked_tasks = tasks::Entity::find()
         .filter(tasks::Column::Id.is_in(task_ids))
         .filter(tasks::Column::DeletedAt.is_null())
+        // 2 つのタスクの候補になる人を、DB の返す順に左右されず同じタスクに結ぶ
+        .order_by_asc(tasks::Column::Id)
         .all(db)
         .await?;
     for task in linked_tasks {

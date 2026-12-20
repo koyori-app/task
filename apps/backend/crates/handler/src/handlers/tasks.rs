@@ -8,9 +8,9 @@ use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use entity::tasks;
 use payload::task_query::*;
 use payload::tasks::*;
@@ -84,7 +84,9 @@ pub async fn list_tasks(
     request_body = CreateTaskRequest,
     responses(
         (status = 201, description = "作成されたタスク", body = TaskDetailResponse),
+        (status = 409, description = "完了済みのスプリントを指定した、または担当者が全員完了していないのに完了のステータスを指定した", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn create_task(
@@ -126,6 +128,7 @@ pub async fn create_task(
     responses(
         (status = 201, description = "作成されたタスク（入力と同じ順）", body = BulkCreateTasksResponse),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn bulk_create_tasks(
@@ -262,7 +265,9 @@ async fn find_task_by_display_ids(
     request_body = UpdateTaskRequest,
     responses(
         (status = 200, description = "更新後のタスク", body = TaskDetailResponse),
+        (status = 409, description = "完了済みのスプリントを指定した、親が自分自身か子孫になる、担当者が全員完了していないのに完了のステータスへ移そうとした、または親の変更がほかの更新と重なり、やり直しても確定できなかった", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn update_task(
@@ -430,7 +435,9 @@ pub async fn list_assignees(
     request_body = AddAssigneeRequest,
     responses(
         (status = 201, description = "追加された担当者", body = TaskAssigneeResponse),
+        (status = 409, description = "すでに担当者として登録済み", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn add_assignee(
@@ -471,6 +478,7 @@ pub async fn add_assignee(
     responses(
         (status = 200, description = "更新後の担当者", body = TaskAssigneeResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_assignee(
@@ -535,6 +543,7 @@ pub async fn remove_assignee(
     ),
     responses(
         (status = 200, description = "更新後のタスク", body = TaskDetailResponse),
+        (status = 409, description = "`require_all_assignees_done` が off（`completion-not-required`）、または最後の 1 人の完了でタスクを移す既定の完了ステータスが無いか完了の区分でない", body = ServerError),
         CrudErrors,
     )
 )]
@@ -580,6 +589,7 @@ pub async fn complete_assignee(
     ),
     responses(
         (status = 200, description = "更新後のタスク", body = TaskDetailResponse),
+        (status = 409, description = "`require_all_assignees_done` が off（`completion-not-required`）、またはタスクが完了済み（`task-already-done`）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -647,6 +657,7 @@ pub async fn list_relations(
     request_body = AddRelationRequest,
     responses(
         (status = 201, description = "追加された依存関係", body = TaskRelationResponse),
+        (status = 409, description = "依存関係が循環する、すでに登録済み、またはほかの更新と重なり、やり直しても確定できなかった", body = ServerError),
         CrudErrors,
     )
 )]

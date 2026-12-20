@@ -272,6 +272,7 @@ pub async fn start_github_authorize(
         (status = 302, description = "設定画面へリダイレクト"),
         (status = 400, description = "無効な state / setup_action=request"),
         (status = 403, description = "ユーザー不一致"),
+        (status = 409, description = "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）。設定画面へ戻さず JSON で返す", body = ServerError),
     )
 )]
 pub async fn github_callback(
@@ -945,7 +946,11 @@ pub async fn list_github_repositories(
         ("project_id" = Uuid, Path),
     ),
     request_body = GithubConnectRequest,
-    responses((status = 204, description = "連携完了"), CrudErrors)
+    responses(
+        (status = 204, description = "連携完了"),
+        (status = 409, description = "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）", body = ServerError),
+        CrudErrors,
+    )
 )]
 pub async fn connect_github_repository(
     State(state): State<AppState>,
@@ -1264,6 +1269,7 @@ pub async fn list_authorized_github_installations(
     request_body = GithubAuthorizedSelectRequest,
     responses(
         (status = 200, body = GithubReuseResponse, description = "選択トークン"),
+        (status = 409, description = "インストールにリポジトリが無い（`github-installation-no-repositories`）、または一覧を読み切れない（`github-installation-repositories-incomplete`）", body = ServerError),
         (status = 410, description = "インストールが GitHub 側で削除済み", body = ServerError),
         CrudErrors,
     )

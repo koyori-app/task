@@ -3,7 +3,7 @@
 use sea_orm::prelude::Uuid;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Statement, TransactionTrait,
+    QuerySelect, Statement,
 };
 
 use common::db::table_exists;
@@ -41,8 +41,30 @@ pub async fn delete(
     actor_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
+    // 使用中の行に当たったら譲ってやり直す（`tenants::delete_owned` と同じ）
+    let (tenant, project_icon_keys) = crate::projects::delete_yielding(|lock_timeout| {
+        delete_once(db, id, actor_id, origin.clone(), lock_timeout)
+    })
+    .await?;
+    if let Some(key) = tenant.icon_storage_key {
+        crate::tenant_icon::delete_object(storage, &key).await;
+    }
+    for key in project_icon_keys {
+        crate::project_icon::delete_object(storage, &key).await;
+    }
+
+    Ok(())
+}
+
+async fn delete_once(
+    db: &DatabaseConnection,
+    id: Uuid,
+    actor_id: Uuid,
+    origin: AuditOrigin,
+    lock_timeout: Option<std::time::Duration>,
+) -> Result<(tenants::Model, Vec<String>), AppError> {
     // テナント行は最初に FOR UPDATE で取る。一括失効（テナント行 → 束縛行）と逆順になるとデッドロックする。
-    let txn = db.begin().await?;
+    let txn = crate::projects::begin_delete(db, lock_timeout).await?;
     let tenant = tenants::Entity::find_by_id(id)
         .lock_exclusive()
         .one(&txn)
@@ -55,14 +77,7 @@ pub async fn delete(
     let project_icon_keys = crate::project_icon::lock_tenant_icon_keys(&txn, id).await?;
     tenants::Entity::delete_by_id(id).exec(&txn).await?;
     txn.commit().await?;
-    if let Some(key) = tenant.icon_storage_key {
-        crate::tenant_icon::delete_object(storage, &key).await;
-    }
-    for key in project_icon_keys {
-        crate::project_icon::delete_object(storage, &key).await;
-    }
-
-    Ok(())
+    Ok((tenant, project_icon_keys))
 }
 
 /// テナントのプロジェクトを名前順に返す。テナントが無ければ 404。

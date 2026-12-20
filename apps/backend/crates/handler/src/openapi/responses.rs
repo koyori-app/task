@@ -2,7 +2,10 @@
 
 #![allow(dead_code)]
 
-use utoipa::IntoResponses;
+use std::collections::BTreeMap;
+
+use utoipa::openapi::{Content, Ref, RefOr, Response, ResponseBuilder};
+use utoipa::{IntoResponses, PartialSchema, ToSchema};
 
 use crate::error::ServerError;
 
@@ -65,12 +68,8 @@ pub enum RegisterErrors {
 }
 
 #[derive(IntoResponses)]
+/// 400 は text/plain と JSON の両方を返すので、`verify_email` の宣言に直接書く。
 pub enum VerifyEmailErrors {
-    #[response(
-        status = 400,
-        description = "認証用リンクが無効か、または有効期限切れです"
-    )]
-    InvalidToken(#[to_schema] ServerError),
     #[response(
         status = 500,
         description = "サーバー側で問題が発生しました。時間をおいて再度お試しください"
@@ -150,6 +149,33 @@ pub enum TenantCreateErrors {
         description = "サーバー側で問題が発生しました。時間をおいて再度お試しください"
     )]
     Internal(#[to_schema] ServerError),
+}
+
+/// `Valid` の検証に落ちた 400。axum-valid は検証エラーを text/plain の文字列で返す。
+#[derive(IntoResponses)]
+#[response(
+    status = 400,
+    description = "入力が検証の規則を満たしていません。本文は検証エラーのテキスト",
+    content_type = "text/plain"
+)]
+pub struct InvalidInputError(String);
+
+/// `Valid` の検証（text/plain）に加えて、service が `AppError` の 400（ServerError）も返す API 用。
+/// derive の `IntoResponses` は 1 つの応答に content type を 1 つしか書けないので手で組む。
+pub struct BadInputErrors;
+
+impl IntoResponses for BadInputErrors {
+    fn responses() -> BTreeMap<String, RefOr<Response>> {
+        let response = ResponseBuilder::new()
+            .description("入力が不正です。検証の失敗は検証エラーのテキスト、それ以外は ServerError")
+            .content("text/plain", Content::new(Some(String::schema())))
+            .content(
+                "application/json",
+                Content::new(Some(Ref::from_schema_name(ServerError::name()))),
+            )
+            .build();
+        BTreeMap::from([("400".to_string(), response.into())])
+    }
 }
 
 #[derive(IntoResponses)]
@@ -254,8 +280,12 @@ pub enum ResendVerificationErrors {
 
 #[derive(IntoResponses)]
 pub enum PasswordResetRequestErrors {
-    #[response(status = 400, description = "リクエストが不正です")]
-    BadRequest(#[to_schema] ServerError),
+    #[response(
+        status = 400,
+        description = "メールアドレスの形が正しくありません。本文は検証エラーのテキスト",
+        content_type = "text/plain"
+    )]
+    BadRequest(String),
     #[response(status = 429, description = "しばらくしてから再度お試しください")]
     TooManyRequests(#[to_schema] ServerError),
     #[response(status = 500, description = "サーバー側で問題が発生しました")]
@@ -271,9 +301,8 @@ pub enum PasswordResetVerifyErrors {
 }
 
 #[derive(IntoResponses)]
+/// 400 は text/plain と JSON の両方を返すので、`password_reset_complete` の宣言に直接書く。
 pub enum PasswordResetCompleteErrors {
-    #[response(status = 400, description = "リクエストが不正です")]
-    BadRequest(#[to_schema] ServerError),
     #[response(status = 500, description = "サーバー側で問題が発生しました")]
     Internal(#[to_schema] ServerError),
 }
@@ -282,8 +311,6 @@ pub enum PasswordResetCompleteErrors {
 pub enum PasswordChangeErrors {
     #[response(status = 401, description = "ログインが必要です")]
     Unauthorized(#[to_schema] ServerError),
-    #[response(status = 400, description = "リクエストが不正です")]
-    BadRequest(#[to_schema] ServerError),
     #[response(
         status = 429,
         description = "試行が多すぎます。時間をおいて再度お試しください"

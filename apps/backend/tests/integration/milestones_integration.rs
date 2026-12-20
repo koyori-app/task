@@ -476,6 +476,41 @@ async fn assigning_a_milestone_deleted_after_the_check_is_not_found() {
     assert_eq!(row_counts(&app).await, before);
 }
 
+/// 親の変更と一緒に付ける単体更新（SERIALIZABLE）も、確かめた後に消えたマイルストーンは 404 になる。待った後の
+/// `FOR KEY SHARE` は直列化の失敗（40001）になるが、やり直すとマイルストーンが無いと分かる（修正前は 500）
+#[tokio::test]
+async fn assigning_a_deleted_milestone_together_with_a_new_parent_is_not_found() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let todo = create_status(&app, &tp, "Todo", false).await;
+    let milestone = create_milestone(&app, &tp, "v1").await;
+    let parent = create_task_with(&app, &tp, json!({ "title": "親", "status_id": todo })).await;
+    let task = create_task_with(&app, &tp, json!({ "title": "子", "status_id": todo })).await;
+    let before = row_counts(&app).await;
+
+    let (holder, pid) = hold(&app, "DELETE FROM milestones WHERE id = $1", milestone).await;
+    let url = format!("{}{}/{task}", app.base_url(), tasks_base(&tp));
+    let client = app.session_client();
+    let update = tokio::spawn(async move {
+        client
+            .put(url)
+            .json(&json!({ "parent_task_id": parent, "milestone_id": milestone }))
+            .send()
+            .await
+            .expect("update")
+            .status()
+    });
+    wait_blocked(&app, pid, 1).await;
+    holder.commit().await.expect("commit delete");
+
+    assert_eq!(update.await.expect("join"), StatusCode::NOT_FOUND);
+    assert_eq!(milestone_of(&app, task).await, None);
+    assert_eq!(row_counts(&app).await, before);
+}
+
 /// 対照: 重ならない削除は付いていたタスク（削除済みも）だけを未設定に戻し、別のマイルストーンのタスクは
 /// 変えない。生きているマイルストーンは作成でも更新でも付けられる。無い ID と別のプロジェクトの ID は 404
 #[tokio::test]
