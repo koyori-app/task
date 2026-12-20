@@ -208,6 +208,75 @@ mod tests {
         );
     }
 
+    /// 入力の検証や形の違いで 400 を返す API は、応答に 400 を宣言する。`CrudErrors` には
+    /// 400 が無く、宣言を忘れると OpenAPI と frontend の型から 400 が消える（TASK-75）。
+    /// shortcut: 400 は本文・クエリを読む API のほぼ全部が返しうるので、確かめた API だけを固定する。
+    /// 宣言の漏れを見つけたら加える
+    #[test]
+    fn validating_operations_declare_400() {
+        let (_, openapi) = OpenApiRouter::<crate::AppState>::new()
+            .merge(create_routes())
+            .split_for_parts();
+        let doc = serde_json::to_value(&openapi).expect("serialize openapi");
+
+        let mut declared = std::collections::BTreeSet::new();
+        for item in doc["paths"].as_object().expect("paths object").values() {
+            for op in item.as_object().into_iter().flat_map(|o| o.values()) {
+                if let Some(id) = op["operationId"].as_str()
+                    && op["responses"].get("400").is_some()
+                {
+                    declared.insert(id);
+                }
+            }
+        }
+
+        let expected = std::collections::BTreeSet::from([
+            "create_project",
+            "create_tenant",
+            "get_review_summary",
+            "list_review_findings",
+            "list_reviews",
+            "update_project",
+            "update_tenant",
+        ]);
+        let missing: Vec<_> = expected.difference(&declared).collect();
+        assert!(
+            missing.is_empty(),
+            "400 を返すのに応答に宣言していない（または operationId が変わった）: {missing:?}"
+        );
+
+        // `Valid` と `Query` の拒否は text/plain の文字列で、`AppError` の 400 だけが JSON の ServerError。
+        // 検証の経路しか無い操作に JSON を、service の 400 もある操作に text だけを宣言しない
+        let text_only = std::collections::BTreeSet::from(["create_tenant", "update_tenant"]);
+        for item in doc["paths"].as_object().expect("paths object").values() {
+            for op in item.as_object().into_iter().flat_map(|o| o.values()) {
+                let Some(id) = op["operationId"]
+                    .as_str()
+                    .filter(|id| expected.contains(id))
+                else {
+                    continue;
+                };
+                let content = op["responses"]["400"]["content"]
+                    .as_object()
+                    .expect("400 content");
+                let types: Vec<_> = content.keys().map(String::as_str).collect();
+                let want: &[&str] = if text_only.contains(id) {
+                    &["text/plain"]
+                } else {
+                    &["application/json", "text/plain"]
+                };
+                assert_eq!(types, want, "{id} の 400 の content type");
+                assert_eq!(content["text/plain"]["schema"]["type"], "string", "{id}");
+                if let Some(json) = content.get("application/json") {
+                    assert_eq!(
+                        json["schema"]["$ref"], "#/components/schemas/ServerError",
+                        "{id}"
+                    );
+                }
+            }
+        }
+    }
+
     /// `#[utoipa::path]` の path は nest 位置からの**相対**パス。`routes()` 側で
     /// `.nest("/drive", ...)` しているのに `path = "/v1/drive/share/{token}"` と絶対で書くと、
     /// `/v1/drive/v1/drive/share/{token}` に登録されて 404 になる（#277 / #678 で実発生）。
