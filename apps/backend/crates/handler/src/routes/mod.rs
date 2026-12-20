@@ -201,7 +201,6 @@ mod tests {
             "disconnect_connection",
             "flush_collab",
             "get_review_summary",
-            "github_callback",
             "import_forgejo_issues",
             "import_github_issues",
             "import_gitlab_issues",

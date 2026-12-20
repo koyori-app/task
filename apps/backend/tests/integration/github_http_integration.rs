@@ -1237,16 +1237,21 @@ async fn authorize_flow_scenarios(app: &mut TestApp, mock_server: &MockServer) {
             "失敗では認可トークンを発行しない: {location}"
         );
 
-        // インストールの経路の state は、installation_id が無ければ 400（経路は state で決まる）
+        // インストールの経路の state は、installation_id が無ければ認可の経路に入らない
+        // （経路は state で決まる）。400 の JSON ではなく理由付きで設定画面へ戻す（TASK-804）
         let install_state = get_install_state(app, &tp_b2).await;
-        assert_eq!(
-            app.get_with_session(&authorize_callback_path(
-                &install_state,
-                &owner_code(unique_installation_id())
-            ))
-            .await
-            .status(),
-            StatusCode::BAD_REQUEST
+        let location = redirect_location(
+            app,
+            &authorize_callback_path(&install_state, &owner_code(unique_installation_id())),
+        )
+        .await;
+        assert!(
+            location.contains("github_error=installation_missing"),
+            "unexpected redirect location: {location}"
+        );
+        assert!(
+            !location.contains("github_installations="),
+            "インストールの経路では認可トークンを発行しない: {location}"
         );
     }
 
@@ -3026,6 +3031,23 @@ async fn forgejo_project_scenarios(app: &mut TestApp) {
     let body: serde_json::Value = response.json().await.expect("conflict json");
     assert_eq!(body["message"], "integration-already-connected");
     assert_eq!(forgejo_row_now().await, Some(forgejo_row.clone()));
+
+    // インストールから戻った callback は、409 の JSON ではなく理由付きで設定画面へ戻す（TASK-800）
+    let state_token = get_install_state(app, &forgejo).await;
+    let conflicted_id = unique_installation_id();
+    let location = redirect_location(app, &callback_path(&state_token, conflicted_id)).await;
+    assert!(
+        location.contains("github_error=integration_already_connected"),
+        "unexpected redirect location: {location}"
+    );
+    assert_eq!(forgejo_row_now().await, Some(forgejo_row.clone()));
+    // 連携を解除した後、鮮度が切れていてもやり直せるよう、検証済みのインストールを控える
+    assert_eq!(
+        github_oauth_state::peek_pending_installation(&app.state.redis_client, forgejo.project_id)
+            .await
+            .expect("peek pending installation"),
+        Some(conflicted_id),
+    );
 
     // 対照: 未連携のプロジェクトへの接続は今までどおり通る
     let token = reuse_token(app, &empty, source_row.id).await;

@@ -6468,16 +6468,6 @@
           },
           "403": {
             "description": "ユーザー不一致"
-          },
-          "409": {
-            "description": "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）。設定画面へ戻さず JSON で返す",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ServerError"
-                }
-              }
-            }
           }
         }
       }
