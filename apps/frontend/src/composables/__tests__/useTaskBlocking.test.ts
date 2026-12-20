@@ -11,8 +11,15 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
     holdPost: boolean;
     releasePost: (() => void) | null;
     failStatus: number | null;
+    failMessage: string;
     networkError: boolean;
-  } = { holdPost: false, releasePost: null, failStatus: null, networkError: false };
+  } = {
+    holdPost: false,
+    releasePost: null,
+    failStatus: null,
+    failMessage: 'failed',
+    networkError: false,
+  };
   const requestLog: { method: string; url: string; body?: unknown }[] = [];
 
   function response(body: unknown, status = 200) {
@@ -60,7 +67,7 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
         });
       }
       if (control.networkError) throw new TypeError('Failed to fetch');
-      if (control.failStatus) return response({ message: 'failed' }, control.failStatus);
+      if (control.failStatus) return response({ message: control.failMessage }, control.failStatus);
       return request.method === 'POST'
         ? response({ relation_id: 'rel-new' }, 201)
         : response(null, 204);
@@ -111,6 +118,7 @@ describe('useTaskBlocking', () => {
     control.holdPost = false;
     control.releasePost = null;
     control.failStatus = null;
+    control.failMessage = 'failed';
     control.networkError = false;
     requestLog.length = 0;
   });
@@ -151,13 +159,20 @@ describe('useTaskBlocking', () => {
   });
 
   it.each([
-    [409, '循環する関係や同じ関係は設定できません'],
-    [404, 'タスクが見つかりません。削除された可能性があります'],
-    [503, 'ブロック関係を更新できませんでした'],
-  ])('追加が %i なら文言を出し false を返す', async (status, message) => {
+    [409, 'conflict', '循環する関係や同じ関係は設定できません'],
+    // 並行する更新と重なってやり直しを使い切った 409 は、循環と言わない
+    [
+      409,
+      'ほかの更新と重なりました。もう一度お試しください',
+      'ほかの更新と重なりました。もう一度お試しください',
+    ],
+    [404, 'not-found', 'タスクが見つかりません。削除された可能性があります'],
+    [503, 'failed', 'ブロック関係を更新できませんでした'],
+  ])('追加が %i（%s）なら文言を出し false を返す', async (status, body, message) => {
     mountHost();
     await flushPromises();
     control.failStatus = status;
+    control.failMessage = body;
 
     await expect(blocking.addRelation('blocks', 'other-1')).resolves.toBe(false);
     expect(blocking.mutationError.value).toBe(message);

@@ -11,7 +11,7 @@ use sea_orm::prelude::Uuid;
 use tracing::warn;
 
 use crate::extractors::{AuthUser, CurrentUser, OptionalAuthUser, user_from_session};
-use crate::openapi::OAuthErrors;
+use crate::openapi::{InvalidInputError, OAuthErrors};
 use auth_core::client::{TokenResponse, exchange_code};
 use auth_core::pkce::{generate_pkce_pair, generate_state};
 use auth_core::provider::{ProviderUserInfo, build_authorize_url};
@@ -585,6 +585,7 @@ pub async fn disconnect_connection(
     responses(
         (status = 204, description = "パスワードを設定しました"),
         OAuthErrors,
+        InvalidInputError,
     )
 )]
 pub async fn set_initial_password(

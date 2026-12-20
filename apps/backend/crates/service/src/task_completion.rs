@@ -71,14 +71,14 @@ pub async fn reset_assignee_completions<C: ConnectionTrait>(
 /// あるステータスにいる全タスクの行を `FOR NO KEY UPDATE`（後に続く `UPDATE` と同じ強さ）で取る
 /// （`ORDER BY id` で取る順を固定する）。一括でタスクの完了や `status_id` を書き換える経路は、
 /// 先にこれを呼んで「タスク行 → リンク行 → 担当者行」の順に揃える。
+/// ステータスの削除は削除済みのタスクも移すので、削除済みのタスクの行も取る。
 pub async fn lock_tasks_in_status<C: ConnectionTrait>(
     db: &C,
     status_id: Uuid,
 ) -> Result<(), DbErr> {
     common::db::execute_bound(
         db,
-        "SELECT id FROM tasks WHERE status_id = $1 AND deleted_at IS NULL ORDER BY id \
-         FOR NO KEY UPDATE",
+        "SELECT id FROM tasks WHERE status_id = $1 ORDER BY id FOR NO KEY UPDATE",
         vec![Value::from(status_id)],
     )
     .await?;

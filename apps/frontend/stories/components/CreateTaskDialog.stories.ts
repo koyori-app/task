@@ -365,8 +365,10 @@ export const TaskTypeSelected: Story = {
     await user.type(await canvas.findByLabelText(/タイトル/), '種別つきで作成');
     await user.click(canvas.getByRole('button', { name: /^種別/ }));
     await user.click(await canvas.findByRole('option', { name: 'バグ' }));
+    await waitFor(() =>
+      expect(canvas.getByRole('button', { name: /^種別/ })).toHaveTextContent('バグ'),
+    );
     const trigger = canvas.getByRole('button', { name: /^種別/ });
-    await expect(trigger).toHaveTextContent('バグ');
     await expect(trigger.querySelector('[style*="background-color"]')).not.toBeNull();
 
     await user.click(canvas.getByRole('button', { name: '作成' }));
@@ -411,19 +413,22 @@ export const LabelMenuOpen: Story = {
     const user = userEvent.setup();
     await user.click(await canvas.findByRole('button', { name: 'ラベル' }));
     const search = await canvas.findByLabelText('ラベルを検索');
+    // 打つ前に feature が出ていることを確かめ、下の否定形の確認が空振りで通らないようにする
+    await canvas.findByRole('option', { name: 'feature' });
     await user.type(search, 'bug');
-    await expect(canvas.queryByRole('option', { name: 'feature' })).toBeNull();
+    // 絞り込みが描画に出るのを待つ。負荷が高いと入力の直後には反映されていない（TASK-641）
+    await waitFor(() => expect(canvas.queryByRole('option', { name: 'feature' })).toBeNull());
     const bug = await canvas.findByRole('option', { name: 'bug' });
     await expect(bug).toHaveTextContent('🐛');
     await user.clear(search);
     await user.click(await canvas.findByRole('option', { name: 'bug' }));
-    await expect(canvas.getByRole('option', { name: 'bug' })).toHaveAttribute(
-      'aria-selected',
-      'true',
+    await waitFor(() =>
+      expect(canvas.getByRole('option', { name: 'bug' })).toHaveAttribute('aria-selected', 'true'),
     );
-    const image = canvas.getByRole('option', { name: 'feature' }).querySelector('img');
-    await expect(image).toHaveAttribute('src', labelImageUrl);
-    const docs = canvas.getByRole('option', { name: 'docs' });
+    // 検索を消したあとの全件の描画も、入力と同じく待ってから確かめる
+    const feature = await canvas.findByRole('option', { name: 'feature' });
+    await expect(feature.querySelector('img')).toHaveAttribute('src', labelImageUrl);
+    const docs = await canvas.findByRole('option', { name: 'docs' });
     await expect(docs.querySelectorAll('[style*="background-color"]')).toHaveLength(1);
   },
 };
@@ -679,7 +684,9 @@ export const DeadlineOrderError: Story = {
     await user.type(await canvas.findByLabelText(/タイトル/), '期限の矛盾');
     await pickDate(user, canvas, 'softDeadline', '2026-07-20');
     await pickDate(user, canvas, 'hardDeadline', '2026-07-20');
-    await expect(doc.querySelector(DATE_PANEL)).toHaveTextContent(DEADLINE_ORDER_MESSAGE);
+    await waitFor(() =>
+      expect(doc.querySelector(DATE_PANEL)).toHaveTextContent(DEADLINE_ORDER_MESSAGE),
+    );
     await user.keyboard('{Escape}');
     await waitFor(() => expect(doc.querySelector(DATE_PANEL)).toBeNull());
     await expect(canvas.getByRole('button', { name: /^日付/ })).toHaveAttribute(

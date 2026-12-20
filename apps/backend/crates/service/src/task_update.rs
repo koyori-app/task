@@ -168,7 +168,26 @@ async fn is_ancestor_of<C: ConnectionTrait>(
 
 /// タスクを 1 件更新する。戻り値の bool は「Issue への書き戻しの印を立てた」
 /// （呼び出し側がコミット後にジョブを積む）。
+///
+/// 親を変える更新は循環の検査のために SERIALIZABLE で走り、重なった更新・削除・改名と直列化の失敗（40001）や
+/// デッドロック（40P01）になりうる。そのときは全部巻き戻して最初からやり直す（書き込みは確定した 1 回分だけ残る）
 pub async fn update_task(
+    db: &DatabaseConnection,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    task_id: Uuid,
+    actor_id: Uuid,
+    payload: &UpdateTaskRequest,
+) -> Result<(tasks::Model, bool), AppError> {
+    let once = || update_task_once(db, tenant_id, project_id, task_id, actor_id, payload);
+    if payload.clear_parent_task_id || payload.parent_task_id.is_some() {
+        crate::projects::retry_serializable("change parent task", task_id, once).await
+    } else {
+        once().await
+    }
+}
+
+async fn update_task_once(
     db: &DatabaseConnection,
     tenant_id: Uuid,
     project_id: Uuid,
@@ -191,7 +210,8 @@ pub async fn update_task(
     };
 
     // 付ける種別・マイルストーンの行はタスク行より先に `FOR KEY SHARE` で取る（削除の「消す行 → タスク行」と
-    // 同じ向き。service::task_types の方針）。親を変える SERIALIZABLE の更新では、待った後に 40001 になる
+    // 同じ向き。service::task_types の方針）。親を変える SERIALIZABLE の更新では、待った後に 40001 になり、
+    // やり直して消えていれば 404
     if !payload.clear_task_type_id
         && let Some(type_id) = payload.task_type_id
     {

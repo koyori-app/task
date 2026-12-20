@@ -968,10 +968,16 @@ describe('useTaskDetail のキャッシュ同期', () => {
     });
 
     it.each([
-      [409, '自分自身や子孫のタスクは親にできません'],
-      [404, 'タスクが見つかりません。削除された可能性があります'],
-      [500, '親タスクの更新に失敗しました'],
-    ])('%i で拒まれたら親を巻き戻し、理由を出す', async (status, message) => {
+      [409, 'conflict', '自分自身や子孫のタスクは親にできません'],
+      // 並行する更新と重なってやり直しを使い切った 409 は、循環と言わない
+      [
+        409,
+        'ほかの更新と重なりました。もう一度お試しください',
+        'ほかの更新と重なりました。もう一度お試しください',
+      ],
+      [404, 'not-found', 'タスクが見つかりません。削除された可能性があります'],
+      [500, 'internal-error', '親タスクの更新に失敗しました'],
+    ])('%i（%s）で拒まれたら親を巻き戻し、理由を出す', async (status, body, message) => {
       baseTask.parent_task_id = 'parent-old';
       mountHost();
       await flushPromises();
@@ -980,7 +986,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
       await flushPromises();
       expect(detail.displayTask.value?.parent_task_id).toBe('descendant');
 
-      putControl.fail!(status);
+      putControl.fail!(status, body);
       await flushPromises();
 
       expect(detail.displayTask.value?.parent_task_id).toBe('parent-old');

@@ -201,6 +201,7 @@ pub async fn list_members(
     request_body = AddMemberRequest,
     responses(
         (status = 201, description = "追加されたメンバー", body = ProjectMemberResponse),
+        (status = 400, description = "Bot に許されない強さのロールを指定した（`bot-role-too-strong`）", body = ServerError),
         (status = 409, description = "既にメンバーとして登録済み", body = ServerError),
         CrudErrors,
     )
@@ -244,6 +245,7 @@ pub async fn add_member(
     request_body = UpdateMemberRequest,
     responses(
         (status = 200, description = "更新後のメンバー", body = ProjectMemberResponse),
+        (status = 400, description = "Bot に許されない強さのロールを指定した（`bot-role-too-strong`）", body = ServerError),
         (status = 409, description = "最後のAdminは降格できません", body = ServerError),
         CrudErrors,
     )

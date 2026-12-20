@@ -10,7 +10,7 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use payload::task_comments::*;
 use service::task_comments as svc;
 
@@ -59,6 +59,7 @@ pub async fn list_comments(
     responses(
         (status = 201, description = "作成されたコメント", body = TaskCommentResponse),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn create_comment(
@@ -91,6 +92,7 @@ pub async fn create_comment(
     responses(
         (status = 200, description = "更新後のコメント", body = TaskCommentResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_comment(

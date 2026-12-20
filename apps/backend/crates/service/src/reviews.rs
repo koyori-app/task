@@ -1019,8 +1019,8 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    // 完了から戻すときは、担当者ごとの完了も全員やり直しにする
-    let was_done = current.is_done();
+    // 完了から未完了へ戻すときは、担当者ごとの完了も全員やり直しにする（既定が完了なら完了のまま移るので消さない）
+    let reopened = current.is_done() && !default_status.is_done();
     let task_id = task.id;
     let completed_at = crate::statuses::completed_at_in(default_status, task.completed_at);
     let mut active: tasks::ActiveModel = task.into();
@@ -1028,7 +1028,7 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     active.completed_at = Set(completed_at);
     active.updated_at = Set(chrono::Utc::now().into());
     active.update(db).await?;
-    if was_done {
+    if reopened {
         crate::task_completion::reset_assignee_completions(db, task_id).await?;
     }
     if current.id == default_status.id {

@@ -142,7 +142,7 @@ fn preview_of(
     request_body = AuthorizationParams,
     responses(
         (status = 200, description = "同意画面に出す中身", body = AuthorizationPreviewResponse),
-        (status = 400, description = "認可の要求を受けられません", body = ServerError),
+        (status = 400, description = "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
         SessionAuthErrors,
     )
 )]
@@ -166,7 +166,7 @@ pub async fn preview_authorization(
     request_body = ApproveAuthorizationRequest,
     responses(
         (status = 200, description = "クライアントのコールバック（`code`・`state`・`iss` 付き）", body = AuthorizationRedirectResponse),
-        (status = 400, description = "認可の要求を受けられません", body = ServerError),
+        (status = 400, description = "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
         CrudErrors,
     )
 )]
@@ -222,7 +222,7 @@ pub async fn approve_authorization(
     request_body = AuthorizationParams,
     responses(
         (status = 200, description = "クライアントのコールバック（`error=access_denied`・`state`・`iss` 付き）", body = AuthorizationRedirectResponse),
-        (status = 400, description = "認可の要求を受けられません", body = ServerError),
+        (status = 400, description = "認可の要求を受けられません。入力の検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
         SessionAuthErrors,
     )
 )]

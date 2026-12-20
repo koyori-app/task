@@ -143,6 +143,7 @@ mod tenants_integration;
 mod test_database_isolation_integration;
 mod test_env_guard_integration;
 mod time_tracking_integration;
+mod unique_name_conflicts_integration;
 mod user_profile_integration;
 mod webauthn_integration;
 mod webhooks_integration;

@@ -128,6 +128,13 @@ pub async fn upsert<C: ConnectionTrait + TransactionTrait>(
             if repo_changed {
                 // 旧リポジトリの Issue に紐づくリンクを残すと、書き戻しや再インポートが
                 // 新リポジトリの同番号 Issue を上書きする。連携先変更と同一トランザクションで消す。
+                // 消す前に ID 順で取る（書き戻しの一括の要求と取る順を揃え、デッドロックしないため）。
+                common::db::execute_bound(
+                    &txn,
+                    "SELECT id FROM github_issue_links WHERE project_id = $1 ORDER BY id FOR UPDATE",
+                    vec![project_id.into()],
+                )
+                .await?;
                 github_issue_links::Entity::delete_many()
                     .filter(github_issue_links::Column::ProjectId.eq(project_id))
                     .exec(&txn)

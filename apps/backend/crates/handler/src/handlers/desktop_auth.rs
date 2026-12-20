@@ -15,7 +15,7 @@ use crate::AppState;
 use crate::client_ip::ClientIp;
 use crate::error::AppError;
 use crate::extractors::{AuthMethod, AuthUser};
-use crate::openapi::{CrudErrors, DesktopAuthTokenErrors, SessionAuthErrors};
+use crate::openapi::{CrudErrors, DesktopAuthTokenErrors, InvalidInputError, SessionAuthErrors};
 use payload::desktop_auth::*;
 use service::auth::AuthError;
 use service::desktop_auth::{self, PendingCode};
@@ -31,6 +31,7 @@ use service::desktop_auth::{self, PendingCode};
     responses(
         (status = 201, description = "認可コード", body = DesktopAuthCodeResponse),
         SessionAuthErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_desktop_auth_code(
@@ -63,6 +64,7 @@ pub async fn create_desktop_auth_code(
     responses(
         (status = 201, description = "発行した Device Token", body = DesktopAuthTokenResponse),
         DesktopAuthTokenErrors,
+        InvalidInputError,
     )
 )]
 pub async fn exchange_desktop_auth_token(

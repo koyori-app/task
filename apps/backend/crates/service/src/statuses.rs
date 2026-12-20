@@ -479,14 +479,25 @@ pub async fn delete_status(
         }
     }
 
-    let task_count = tasks::Entity::find()
+    let live_count = tasks::Entity::find()
         .filter(tasks::Column::StatusId.eq(id))
         .filter(tasks::Column::DeletedAt.is_null())
         .count(&txn)
         .await?;
+    let task_count = tasks::Entity::find()
+        .filter(tasks::Column::StatusId.eq(id))
+        .count(&txn)
+        .await?;
 
+    // 削除済みのタスクも外部キーで DELETE を止めるので一緒に移す。生存タスクが居なければ
+    // 移す先は省けて、既定のステータスへ移す
     if task_count > 0 {
-        let migrate_to = migrate_to_status_id.ok_or(AppError::BadRequest)?;
+        let migrate_to = if live_count > 0 {
+            migrate_to_status_id
+        } else {
+            migrate_to_status_id.or(project.default_status_id)
+        }
+        .ok_or(AppError::BadRequest)?;
         if migrate_to == id {
             return Err(AppError::BadRequest);
         }
@@ -523,17 +534,12 @@ pub async fn delete_status(
         };
         update
             .filter(tasks::Column::StatusId.eq(id))
-            .filter(tasks::Column::DeletedAt.is_null())
-            .exec(&txn)
-            .await?;
-        project_statuses::Entity::delete_by_id(id)
-            .exec(&txn)
-            .await?;
-    } else {
-        project_statuses::Entity::delete_by_id(id)
             .exec(&txn)
             .await?;
     }
+    project_statuses::Entity::delete_by_id(id)
+        .exec(&txn)
+        .await?;
     txn.commit().await?;
     Ok(push_task_ids)
 }

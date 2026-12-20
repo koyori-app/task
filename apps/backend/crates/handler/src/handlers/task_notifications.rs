@@ -7,7 +7,7 @@ use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthMethod, AuthUser};
 use crate::handlers::tasks::resolve_task;
 use crate::openapi::CrudErrors;
@@ -90,6 +90,7 @@ pub async fn stop_watch(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[axum::debug_handler]
 #[utoipa::path(
     get,
     path = "/me/notifications",
@@ -97,7 +98,6 @@ pub async fn stop_watch(
     params(ListNotificationsQuery),
     responses((status = 200, body = NotificationListResponse, description = "通知一覧"), CrudErrors)
 )]
-#[axum::debug_handler]
 pub async fn list_notifications(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -154,7 +154,7 @@ pub async fn get_notification_settings(
 }
 
 #[utoipa::path(put, path = "/me/notification-settings/{project_id}", tag = "Notifications", request_body = UpdateNotificationSettingsRequest,
-    params(("project_id" = Uuid, Path)), responses((status = 200, body = NotificationSettingsResponse, description = "更新後の通知設定"), CrudErrors))]
+    params(("project_id" = Uuid, Path)), responses((status = 200, body = NotificationSettingsResponse, description = "更新後の通知設定"), (status = 409, description = "まだ設定の無いプロジェクトへ同時に保存し、後から書いた方が一意制約に当たった", body = ServerError), CrudErrors, crate::openapi::InvalidInputError))]
 #[axum::debug_handler]
 pub async fn update_notification_settings(
     State(state): State<AppState>,

@@ -773,6 +773,14 @@ pub async fn insert_gitlab<C: ConnectionTrait>(
 
 /// 連携行を消す（ホストを問わない）
 pub async fn delete<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<(), DbErr> {
+    // ON DELETE CASCADE は Issue のリンク行を走査の順で消すので、先に ID 順で取る
+    // （書き戻しの一括の要求と取る順を揃え、デッドロックしないため）
+    common::db::execute_bound(
+        db,
+        "SELECT id FROM github_issue_links WHERE integration_id = $1 ORDER BY id FOR UPDATE",
+        vec![id.into()],
+    )
+    .await?;
     forge_integrations::Entity::delete_by_id(id)
         .exec(db)
         .await?;
