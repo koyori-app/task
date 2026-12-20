@@ -253,12 +253,13 @@ pub struct Settings {
 }
 
 /// `OAUTH_ALLOWED_CLIENT_IDS` が未設定・空のときに受ける `client_id`。
-/// claude.ai のコネクタ、Claude Code、ChatGPT、Codex CLI の順。
-pub const DEFAULT_OAUTH_ALLOWED_CLIENT_IDS: [&str; 4] = [
+/// claude.ai のコネクタ、Claude Code、ChatGPT、Codex CLI、Hermes Agent の順。
+pub const DEFAULT_OAUTH_ALLOWED_CLIENT_IDS: [&str; 5] = [
     "https://claude.ai/oauth/mcp-oauth-client-metadata",
     "https://claude.ai/oauth/claude-code-client-metadata",
     "https://chatgpt.com/oauth/client.json",
     "https://chatgpt.com/oauth/codex/client.json",
+    "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json",
 ];
 
 /// MCP の OAuth で受けるクライアント。
@@ -283,7 +284,7 @@ impl AllowedClients {
 impl Settings {
     /// `oauth_allowed_client_ids` の読み方。
     ///
-    /// - 未設定・空文字・空白だけ: 既定の 4 つ。本番の compose は未設定の変数を空文字で渡すので、
+    /// - 未設定・空文字・空白だけ: 既定の 5 つ。本番の compose は未設定の変数を空文字で渡すので、
     ///   空を「全部拒否」とは読まない
     /// - `*` 1 つだけ: 任意の `client_id`
     /// - `none` 1 つだけ: 全部拒否
@@ -873,12 +874,13 @@ mod tests {
     }
 
     #[test]
-    fn oauth_allowed_clients_defaults_to_the_four_known_clients() {
+    fn oauth_allowed_clients_defaults_to_the_five_known_clients() {
         let defaults = list(&[
             "https://claude.ai/oauth/mcp-oauth-client-metadata",
             "https://claude.ai/oauth/claude-code-client-metadata",
             "https://chatgpt.com/oauth/client.json",
             "https://chatgpt.com/oauth/codex/client.json",
+            "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json",
         ]);
         for raw in ["", " ", "  \t ", ",", " , ,"] {
             assert_eq!(allowed(raw), defaults, "{raw:?}");
@@ -894,7 +896,7 @@ mod tests {
 
     #[test]
     fn oauth_allowed_clients_reads_an_explicit_list() {
-        // 1 件だけ書けばその 1 件。既定の 4 つは入らない
+        // 1 件だけ書けばその 1 件。既定の 5 つは入らない
         let one = allowed("https://x.example/c.json");
         assert_eq!(one, list(&["https://x.example/c.json"]));
         assert!(!one.allows(DEFAULT_OAUTH_ALLOWED_CLIENT_IDS[0]));

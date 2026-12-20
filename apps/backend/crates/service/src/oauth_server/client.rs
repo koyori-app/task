@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn default_allowlist_takes_the_four_known_clients() {
+    fn default_allowlist_takes_the_five_known_clients() {
         let settings = test_settings("https://app.example.com", "");
         for id in common::settings::DEFAULT_OAUTH_ALLOWED_CLIENT_IDS {
             assert!(client_is_allowed(&settings, id), "{id}");
@@ -738,6 +738,78 @@ mod tests {
         assert!(!redirect_uri_matches(
             &metadata.redirect_uris,
             "http://127.0.0.1:41000/callback/abc"
+        ));
+    }
+
+    // 2026-12-21 に取得した Hermes Agent の文書（取得したままの形）
+    const HERMES_AGENT: &str = r#"{
+  "client_id": "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json",
+  "client_name": "Hermes Agent",
+  "client_uri": "https://hermes-agent.nousresearch.com",
+  "logo_uri": "https://nousresearch.github.io/hermes-agent/docs/img/logo.png",
+  "application_type": "native",
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "redirect_uris": [
+    "http://127.0.0.1:27890/callback",
+    "http://localhost:27890/callback",
+    "http://127.0.0.1:27891/callback",
+    "http://localhost:27891/callback",
+    "http://127.0.0.1:27892/callback",
+    "http://localhost:27892/callback",
+    "http://127.0.0.1:27893/callback",
+    "http://localhost:27893/callback",
+    "http://127.0.0.1:27894/callback",
+    "http://localhost:27894/callback"
+  ]
+}"#;
+
+    #[test]
+    fn hermes_agent_document_is_accepted_with_its_ten_loopback_callbacks() {
+        let id = "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json";
+        assert!(validate_client_id_url(id).is_ok());
+        assert!(client_is_allowed(
+            &test_settings("https://app.example.com", ""),
+            id
+        ));
+        // application_type は読まないので、native でも断らない
+        let metadata = validate_document(id, HERMES_AGENT.as_bytes()).expect("Hermes Agent");
+        assert_eq!(metadata.client_name, "Hermes Agent");
+        assert_eq!(
+            metadata.client_uri.as_deref(),
+            Some("https://hermes-agent.nousresearch.com")
+        );
+        assert!(metadata.allow_refresh);
+        let mut expected = Vec::new();
+        for port in 27890..=27894 {
+            expected.push(format!("http://127.0.0.1:{port}/callback"));
+            expected.push(format!("http://localhost:{port}/callback"));
+        }
+        assert_eq!(metadata.redirect_uris, expected);
+        // 10 本とも、localhost も 127.0.0.1 も、そのまま合う
+        for presented in &expected {
+            assert!(
+                super::super::redirect_uri_is_loopback(presented),
+                "{presented}"
+            );
+            assert!(
+                redirect_uri_matches(&metadata.redirect_uris, presented),
+                "{presented}"
+            );
+        }
+        // loopback なのでポートは比べない。パスと host の違いは通さない
+        assert!(redirect_uri_matches(
+            &metadata.redirect_uris,
+            "http://localhost:50000/callback"
+        ));
+        assert!(!redirect_uri_matches(
+            &metadata.redirect_uris,
+            "http://localhost:27890/callback/abc"
+        ));
+        assert!(!redirect_uri_matches(
+            &metadata.redirect_uris,
+            "http://[::1]:27890/callback"
         ));
     }
 
