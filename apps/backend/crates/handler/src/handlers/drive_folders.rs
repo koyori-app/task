@@ -63,6 +63,7 @@ pub async fn list_folders(
     responses(
         (status = 201, description = "作成されたフォルダ", body = DriveFolderResponse),
         DriveFolderErrors,
+        crate::openapi::BadInputErrors,
     ),
     security(("bearerAuth" = []))
 )]
