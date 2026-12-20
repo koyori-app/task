@@ -377,6 +377,11 @@ pub(crate) async fn begin_delete(
 
 /// ロックの待ちの上限切れ（55P03）かデッドロック（40P01）か
 fn is_lock_contention(err: &AppError) -> bool {
+    has_sql_state(err, &["55P03", "40P01"])
+}
+
+/// Postgres のエラーで、SQLSTATE が `codes` のどれかか
+pub(crate) fn has_sql_state(err: &AppError, codes: &[&str]) -> bool {
     let AppError::Internal(err) = err else {
         return false;
     };
@@ -385,12 +390,9 @@ fn is_lock_contention(err: &AppError) -> bool {
     else {
         return false;
     };
-    matches!(
-        err.as_database_error()
-            .and_then(|err| err.code())
-            .as_deref(),
-        Some("55P03" | "40P01")
-    )
+    err.as_database_error()
+        .and_then(|err| err.code())
+        .is_some_and(|code| codes.contains(&code.as_ref()))
 }
 
 #[cfg(test)]

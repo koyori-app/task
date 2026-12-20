@@ -263,7 +263,7 @@ async fn find_task_by_display_ids(
     request_body = UpdateTaskRequest,
     responses(
         (status = 200, description = "更新後のタスク", body = TaskDetailResponse),
-        (status = 409, description = "完了済みのスプリントを指定した、親が自分自身か子孫になる、または担当者が全員完了していないのに完了のステータスへ移そうとした", body = ServerError),
+        (status = 409, description = "完了済みのスプリントを指定した、親が自分自身か子孫になる、担当者が全員完了していないのに完了のステータスへ移そうとした、または親の変更がほかの更新と重なり、やり直しても確定できなかった", body = ServerError),
         CrudErrors,
     )
 )]
