@@ -266,11 +266,19 @@ async fn update_task_once(
     let existing_soft = task.soft_deadline.map(|dt| dt.with_timezone(&Utc));
     let existing_hard = task.hard_deadline.map(|dt| dt.with_timezone(&Utc));
     if let Some(ref assignees) = payload.assignees {
+        let current = task_assignees::Entity::find()
+            .filter(task_assignees::Column::TaskId.eq(task_id))
+            .all(&txn)
+            .await?;
         for assignee in assignees {
             if assignee.role.is_empty() {
                 return Err(AppError::BadRequest);
             }
-            require_project_access(&txn, tenant_id, project_id, assignee.user_id).await?;
+            // 残る担当者の行には触れないので、確かめるのは新しく足す人だけ。プロジェクトに入れなく
+            // なった人が残っていても、ほかの人を足し外しできる
+            if !current.iter().any(|old| old.user_id == assignee.user_id) {
+                require_project_access(&txn, tenant_id, project_id, assignee.user_id).await?;
+            }
         }
     }
 

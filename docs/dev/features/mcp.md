@@ -2,7 +2,7 @@
 title: MCP サーバー
 description: MCP クライアントが PAT か OAuth でタスクを読み書きし、ドライブの Markdown を読めるエンドポイント
 status: partial
-updated: 2026-12-16
+updated: 2026-12-20
 sidebar:
   order: 7
 ---
@@ -387,6 +387,7 @@ UUID は確かめずに API へ渡す。
 
 `update_task` は渡した項目だけを変える。
 `add_assignees` と `remove_assignees` は、ラベルと同じく差分で受ける。足す担当者の役割は `create_task` と同じ `assignee` で、残る担当者の役割と自分の分の完了は変えない。同じ人を足しも外しもしたときは外す方が勝つ。
+`remove_assignees` の名前は、いまの担当者から先に引く。完全一致を優先し、無ければ大文字小文字を無視する。それでも複数の人が当たれば、候補を返して UUID の指定を求める。
 更新の API は担当者を置き換えで受けるので、`update_task` はいまの担当者を `GET …/tasks/{task}` で読んでから置き換えの一覧を送る。読んでから送るまでの間に画面などで足された担当者は外れる。
 `soft_deadline` と `hard_deadline` は RFC 3339 か `YYYY-MM-DD` で渡し、`YYYY-MM-DD` はその日の始まりの UTC として読む。
 `priority` の値は API が検証する。

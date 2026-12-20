@@ -510,6 +510,31 @@ fn replaced_assignees(
     assignees
 }
 
+/// いまの担当者から名前で 1 人を選ぶ。居なければ `None`。
+/// 同名を許すので、足す側と同じ規則（`pick_named`）で選び、決まらなければ UUID を求める
+fn current_assignee_named(
+    current: &[CurrentAssignee],
+    name: &str,
+) -> Result<Option<Uuid>, ToolFailure> {
+    if !current
+        .iter()
+        .any(|assignee| assignee.username.eq_ignore_ascii_case(name))
+    {
+        return Ok(None);
+    }
+    let ids: Vec<String> = current
+        .iter()
+        .map(|assignee| assignee.user_id.to_string())
+        .collect();
+    let candidates: Vec<(&str, &str)> = ids
+        .iter()
+        .zip(current)
+        .map(|(id, assignee)| (id.as_str(), assignee.username.as_str()))
+        .collect();
+    const KIND: &str = "Assignee";
+    resolve::listed_uuid(KIND, resolve::pick_named(KIND, name, &candidates)?).map(Some)
+}
+
 /// 外す担当者の ID。いまの担当者から先に名前で引くので、プロジェクトを抜けて
 /// 担当できる人の一覧に無くなった人も名前で外せる
 async fn assignee_to_remove(
@@ -520,11 +545,8 @@ async fn assignee_to_remove(
     if let Ok(uuid) = Uuid::parse_str(value) {
         return Ok(uuid);
     }
-    if let Some(assignee) = current
-        .iter()
-        .find(|assignee| assignee.username.eq_ignore_ascii_case(value))
-    {
-        return Ok(assignee.user_id);
+    if let Some(id) = current_assignee_named(current, value)? {
+        return Ok(id);
     }
     names.user(value).await
 }
@@ -1201,6 +1223,41 @@ mod tests {
         // 足しも外しもした人は外れる（ラベルと同じ）
         let replaced = replaced_assignees(&current, &[added], &[added, kept]);
         assert_eq!(pairs(&replaced), vec![(removed, "assignee")]);
+    }
+
+    #[test]
+    fn assignee_to_remove_prefers_the_exact_name_and_rejects_ambiguity() {
+        let assignee = |username: &str| CurrentAssignee {
+            user_id: Uuid::new_v4(),
+            username: username.into(),
+            role: "assignee".into(),
+        };
+
+        // 大文字小文字だけが違う 2 人は、並びによらず完全一致の人を選ぶ
+        let current = [assignee("Alice"), assignee("alice")];
+        for expected in &current {
+            assert_eq!(
+                current_assignee_named(&current, &expected.username).unwrap(),
+                Some(expected.user_id)
+            );
+        }
+        let failure = current_assignee_named(&current, "ALICE").unwrap_err();
+        assert!(failure.message.contains("specify a UUID"));
+
+        // 同名の 2 人は、どちらも候補に挙げて UUID を求める
+        let current = [assignee("alice"), assignee("alice")];
+        let failure = current_assignee_named(&current, "alice").unwrap_err();
+        for candidate in &current {
+            assert!(failure.message.contains(&candidate.user_id.to_string()));
+        }
+
+        // 1 人に決まるなら大文字小文字は問わない。居なければ担当できる人の一覧へ回す
+        let current = [assignee("alice"), assignee("bob")];
+        assert_eq!(
+            current_assignee_named(&current, "ALICE").unwrap(),
+            Some(current[0].user_id)
+        );
+        assert_eq!(current_assignee_named(&current, "carol").unwrap(), None);
     }
 
     #[test]
