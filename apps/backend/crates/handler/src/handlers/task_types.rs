@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::ProjectAccess;
 use crate::openapi::CrudErrors;
 use axum::{
@@ -49,6 +49,7 @@ pub async fn list_task_types(
     request_body = CreateTaskTypeRequest,
     responses(
         (status = 201, description = "作成されたタスク種別", body = TaskTypeResponse),
+        (status = 409, description = "同じ名前のタスク種別がプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -79,6 +80,7 @@ pub async fn create_task_type(
     request_body = UpdateTaskTypeRequest,
     responses(
         (status = 200, description = "更新後のタスク種別", body = TaskTypeResponse),
+        (status = 409, description = "変更後の名前のタスク種別がプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
     )
 )]

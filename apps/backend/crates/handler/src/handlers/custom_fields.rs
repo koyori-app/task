@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::ProjectAccess;
 use crate::openapi::CrudErrors;
 use axum::{
@@ -50,6 +50,7 @@ pub async fn list_custom_fields(
     request_body = CreateCustomFieldRequest,
     responses(
         (status = 201, description = "作成されたカスタムフィールド", body = ProjectCustomFieldResponse),
+        (status = 409, description = "同じ名前のカスタムフィールドがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -81,6 +82,7 @@ pub async fn create_custom_field(
     request_body = UpdateCustomFieldRequest,
     responses(
         (status = 200, description = "更新後のカスタムフィールド", body = ProjectCustomFieldResponse),
+        (status = 409, description = "変更後の名前のカスタムフィールドがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
     )
 )]
