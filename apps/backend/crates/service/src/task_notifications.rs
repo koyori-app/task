@@ -6,7 +6,7 @@ use common::notifications::{
     TYPE_PR_MERGED, TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED, TYPE_STATUS_CHANGED,
 };
 use sea_orm::prelude::DateTimeWithTimeZone;
-use sea_orm::sea_query::{Expr, Order};
+use sea_orm::sea_query::{Expr, OnConflict, Order};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, prelude::Uuid,
@@ -443,29 +443,26 @@ pub async fn update_notification_settings<C: ConnectionTrait>(
     project_id: Uuid,
     payload: UpdateNotificationSettingsRequest,
 ) -> Result<NotificationSettingsResponse, AppError> {
-    let existing = notification_settings::Entity::find()
-        .filter(notification_settings::Column::UserId.eq(user_id))
-        .filter(notification_settings::Column::ProjectId.eq(project_id))
-        .one(db)
-        .await?;
-    let model = if let Some(row) = existing {
-        let discord_mention = payload.discord_mention.unwrap_or(row.discord_mention);
-        let mut active: notification_settings::ActiveModel = row.into();
-        active.email_events = Set(payload.email_events.clone());
-        active.in_app_events = Set(payload.in_app_events.clone());
-        active.discord_mention = Set(discord_mention);
-        active.update(db).await?
-    } else {
-        notification_settings::ActiveModel {
-            user_id: Set(user_id),
-            project_id: Set(project_id),
-            email_events: Set(payload.email_events.clone()),
-            in_app_events: Set(payload.in_app_events.clone()),
-            discord_mention: Set(payload.discord_mention.unwrap_or(DEFAULT_DISCORD_MENTION)),
-        }
-        .insert(db)
-        .await?
-    };
+    use notification_settings::Column;
+    // 読んでから作ると、同時の初回保存の片方が一意制約に当たるので 1 文で upsert する（TASK-801）
+    let mut update = vec![Column::EmailEvents, Column::InAppEvents];
+    if payload.discord_mention.is_some() {
+        update.push(Column::DiscordMention);
+    }
+    let model = notification_settings::Entity::insert(notification_settings::ActiveModel {
+        user_id: Set(user_id),
+        project_id: Set(project_id),
+        email_events: Set(payload.email_events),
+        in_app_events: Set(payload.in_app_events),
+        discord_mention: Set(payload.discord_mention.unwrap_or(DEFAULT_DISCORD_MENTION)),
+    })
+    .on_conflict(
+        OnConflict::columns([Column::UserId, Column::ProjectId])
+            .update_columns(update)
+            .to_owned(),
+    )
+    .exec_with_returning(db)
+    .await?;
     Ok(NotificationSettingsResponse {
         email_events: model.email_events,
         in_app_events: model.in_app_events,
