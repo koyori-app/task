@@ -167,7 +167,7 @@ pub async fn create_review(
     request_body = CarryOverReviewRequest,
     responses(
         (status = 201, description = "作った写しのラウンドと指摘", body = CarryOverReviewResponse),
-        (status = 400, description = "引き継ぎ元と先が同じ PR、または入力の形式違い。入力の検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
+        (status = 400, description = "引き継ぎ元と先が同じ PR、または入力の形式違い", body = ServerError),
         (status = 409, description = "元の PR にラウンドが無い、または引き継げる指摘が無い", body = ServerError),
         CrudErrors,
     )
@@ -238,7 +238,7 @@ pub async fn carry_over_review(
     ),
     responses(
         (status = 200, description = "ラウンド一覧（新しい順）", body = [ReviewResponse]),
-        (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
         (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
@@ -282,7 +282,7 @@ pub async fn list_reviews(
     ),
     responses(
         (status = 200, description = "重大度 × 状態の件数とマージ可否", body = ReviewSummaryResponse),
-        (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
         (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
@@ -535,7 +535,7 @@ pub async fn get_review(
     ),
     responses(
         (status = 200, description = "指摘一覧（ラウンド順）", body = [FindingResponse]),
-        (status = 400, description = "クエリが不正です（pr が 1 未満、state / severity に未知の値がある、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）。クエリの型や検証の失敗はテキスト、それ以外は ServerError", content((String = "text/plain"), (ServerError = "application/json"))),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、state / severity に未知の値がある、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
         (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )

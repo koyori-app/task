@@ -423,6 +423,7 @@ pub async fn list_passkeys(
 #[utoipa::path(
     patch,
     path = "/passkeys/{id}",
+    params(("id" = Uuid, Path, description = "パスキーID")),
     tag = "Auth",
     summary = "パスキー名変更",
     request_body = PasskeyRenameRequest,
@@ -447,6 +448,7 @@ pub async fn rename_passkey(
 #[utoipa::path(
     delete,
     path = "/passkeys/{id}",
+    params(("id" = Uuid, Path, description = "パスキーID")),
     tag = "Auth",
     summary = "パスキー削除",
     description = "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",

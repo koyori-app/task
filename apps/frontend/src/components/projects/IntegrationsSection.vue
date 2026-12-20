@@ -67,6 +67,11 @@ const CALLBACK_ERRORS: Record<string, string> = {
   authorization_denied: 'GitHub での確認を完了できませんでした。もう一度お試しください。',
   no_installations:
     'あなたの GitHub アカウントから使えるインストールがありません。「別の GitHub アカウント・組織を追加」からインストールしてください。',
+  integration_already_connected:
+    'このプロジェクトはすでに連携しています。別のホストと連携している場合は、先にその連携を解除してください。',
+  installation_missing:
+    'GitHub からインストールの情報が届きませんでした。「別の GitHub アカウント・組織を追加」から、もう一度インストールしてください。',
+  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
 };
 
 // callback が付けた値は、読んだらすぐ URL から落とす（下の clearCallbackQuery）。
@@ -363,8 +368,23 @@ watch(
   () => resetImportState(),
 );
 
+let installGeneration = 0;
+
+// 別タブ等で連携が完了した時点で古いインストール失敗を破棄する。
+// 解除後に古いエラーが戻ることと、連携前に開始した失敗応答が遅れて表示されるのを防ぐ
+watch(
+  () => integration.value?.connected,
+  (connected) => {
+    if (connected) {
+      installGeneration += 1;
+      installError.value = null;
+    }
+  },
+);
+
 async function startInstall() {
   if (!canManage.value) return;
+  const generation = installGeneration;
   installError.value = null;
   installPending.value = true;
   try {
@@ -375,7 +395,9 @@ async function startInstall() {
     // GitHub App のインストール画面（外部 URL）へ遷移する
     window.location.assign(data.url);
   } catch {
-    installError.value = 'GitHub のインストール URL を取得できませんでした';
+    if (generation === installGeneration) {
+      installError.value = 'GitHub のインストール URL を取得できませんでした';
+    }
     installPending.value = false;
   }
 }

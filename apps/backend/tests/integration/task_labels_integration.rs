@@ -18,6 +18,16 @@ async fn blocker_pid(txn: &sea_orm::DatabaseTransaction) -> i32 {
 }
 
 async fn wait_until_both_requests_are_blocked(app: &TestApp, blocker_pid: i32) {
+    wait_until_blocked(app, blocker_pid, 2, || false).await;
+}
+
+/// `blocker_pid` を直接・間接に待つ接続が `expected` 個になるか、`done` が真になるまで待つ。
+async fn wait_until_blocked(
+    app: &TestApp,
+    blocker_pid: i32,
+    expected: i64,
+    done: impl Fn() -> bool,
+) {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let row: QueryResult = app
@@ -38,14 +48,14 @@ async fn wait_until_both_requests_are_blocked(app: &TestApp, blocker_pid: i32) {
                 .expect("query blocked task updates")
                 .expect("blocked task updates count");
             let count: i64 = row.try_get("", "count").expect("blocked request count");
-            if count >= 2 {
+            if count >= expected || done() {
                 break;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("both label replacements should wait for the task row lock");
+    .expect("requests should wait for the blocker");
 }
 
 /// タスクのラベル付与（作成時 label_ids・更新時 label_ids 置き換え・レスポンス埋め込み）の統合テスト。
@@ -571,4 +581,206 @@ async fn concurrent_label_replacements_do_not_merge_sets() {
     );
     let final_id = final_labels[0]["id"].as_str().expect("final label id");
     assert!(label_ids.iter().any(|id| id == final_id));
+}
+
+/// タスクのラベルの置き換えと、残すラベルの削除が重なってもデッドロックしない（TASK-807）。
+/// 置き換えを、足すラベル x の外部キーの検査で止め、その間にタスクに付いたままのラベル y を消す。
+/// 全部消して入れ直す実装では、置き換えが (T, y) を消して持ち、削除が連鎖削除でそれを待ち、
+/// 置き換えが (T, y) を入れ直す外部キーの検査で削除を待って、片方が 40P01 → 500 になる。
+#[tokio::test]
+async fn label_replacement_racing_a_kept_label_deletion_does_not_deadlock() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let project_path = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
+
+    let status = app
+        .post_json_with_session(
+            &format!("{project_path}/statuses"),
+            serde_json::json!({
+                "name": "Backlog", "color": "#336699", "position": 0, "is_default": true,
+            }),
+        )
+        .await;
+    assert_eq!(status.status(), StatusCode::CREATED);
+    let status: Value = status.json().await.expect("status json");
+
+    let mut label_ids = Vec::new();
+    for name in ["bug", "feature"] {
+        let response = app
+            .post_json_with_session(
+                &format!("{project_path}/labels"),
+                serde_json::json!({ "name": name, "color": "#e11d48" }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body: Value = response.json().await.expect("label json");
+        let id: Uuid = body["id"].as_str().expect("label id").parse().unwrap();
+        label_ids.push(id);
+    }
+    // 置き換えは ID 順に入れるので、先に入れる方を x（止める側）にする
+    label_ids.sort();
+    let (x, y) = (label_ids[0], label_ids[1]);
+
+    let created = app
+        .post_json_with_session(
+            &format!("{project_path}/tasks"),
+            serde_json::json!({ "title": "置換と削除", "status_id": status["id"], "label_ids": [y] }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.expect("created task json");
+    let task_path = format!("{project_path}/tasks/{}", created["id"].as_str().unwrap());
+
+    // x の行を持って、置き換えの (T, x) の外部キーの検査（FOR KEY SHARE）を止める
+    let blocker = app.state.db.begin().await.expect("begin blocker");
+    blocker
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT id FROM labels WHERE id = $1 FOR UPDATE",
+            [x.into()],
+        ))
+        .await
+        .expect("lock label x")
+        .expect("locked label x");
+    let blocker_pid = blocker_pid(&blocker).await;
+
+    let client = app.client().clone();
+    let url = format!("{}{task_path}", app.base_url());
+    let replacing = tokio::spawn(async move {
+        client
+            .put(url)
+            .json(&serde_json::json!({ "label_ids": [x, y] }))
+            .send()
+            .await
+            .expect("replace labels")
+    });
+    wait_until_blocked(&app, blocker_pid, 1, || false).await;
+
+    let client = app.client().clone();
+    let url = format!("{}{project_path}/labels/{y}", app.base_url());
+    let deleting =
+        tokio::spawn(async move { client.delete(url).send().await.expect("delete label") });
+    // 全部消す実装では削除が置き換えを待つ。差分だけ消す実装では待たずに終わる
+    wait_until_blocked(&app, blocker_pid, 2, || deleting.is_finished()).await;
+    blocker.commit().await.expect("release label x");
+
+    let join = |task: tokio::task::JoinHandle<reqwest::Response>| async move {
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("request finishes")
+            .expect("join request")
+    };
+    let replaced = join(replacing).await;
+    let deleted = join(deleting).await;
+    assert_eq!(replaced.status(), StatusCode::OK);
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let final_response = app.get_with_session(&task_path).await;
+    assert_eq!(final_response.status(), StatusCode::OK);
+    let final_body: Value = final_response.json().await.expect("final task json");
+    let final_ids: Vec<&str> = final_body["labels"]
+        .as_array()
+        .expect("final labels")
+        .iter()
+        .map(|l| l["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(final_ids, vec![x.to_string()]);
+}
+
+/// 付けるラベルが、存在の確認の後・挿入の前に削除されて確定しても、500 でなく 400 になる（TASK-808）。
+/// 削除を確定させずに持ったまま要求を送ると、存在の確認（普通の SELECT）は消える前の行を見て通り、
+/// 挿入の外部キーの検査が削除を待つ。削除を確定させると、挿入が外部キー違反（23503）になる。
+#[tokio::test]
+async fn adding_a_label_deleted_mid_request_is_bad_request() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let project_path = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
+
+    let status = app
+        .post_json_with_session(
+            &format!("{project_path}/statuses"),
+            serde_json::json!({
+                "name": "Backlog", "color": "#336699", "position": 0, "is_default": true,
+            }),
+        )
+        .await;
+    assert_eq!(status.status(), StatusCode::CREATED);
+    let status: Value = status.json().await.expect("status json");
+    let created = app
+        .post_json_with_session(
+            &format!("{project_path}/tasks"),
+            serde_json::json!({ "title": "消えるラベル", "status_id": status["id"] }),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.expect("created task json");
+    let task_id = created["id"].as_str().expect("task id").to_string();
+    let task_path = format!("{project_path}/tasks/{task_id}");
+
+    for (i, route) in ["update", "bulk", "create"].into_iter().enumerate() {
+        let label = app
+            .post_json_with_session(
+                &format!("{project_path}/labels"),
+                serde_json::json!({ "name": format!("gone-{i}"), "color": "#e11d48" }),
+            )
+            .await;
+        assert_eq!(label.status(), StatusCode::CREATED);
+        let label: Value = label.json().await.expect("label json");
+        let label_id: Uuid = label["id"].as_str().unwrap().parse().unwrap();
+
+        let blocker = app.state.db.begin().await.expect("begin blocker");
+        blocker
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "DELETE FROM labels WHERE id = $1",
+                [label_id.into()],
+            ))
+            .await
+            .expect("delete label");
+        let blocker_pid = blocker_pid(&blocker).await;
+
+        let client = app.client().clone();
+        let request = match route {
+            "update" => client
+                .put(format!("{}{task_path}", app.base_url()))
+                .json(&serde_json::json!({ "label_ids": [label_id] })),
+            "bulk" => client
+                .post(format!("{}{project_path}/tasks/bulk", app.base_url()))
+                .json(&serde_json::json!({
+                    "task_ids": [task_id], "update": { "add_label_ids": [label_id] },
+                })),
+            _ => client
+                .post(format!("{}{project_path}/tasks", app.base_url()))
+                .json(&serde_json::json!({
+                    "title": "作成", "status_id": status["id"], "label_ids": [label_id],
+                })),
+        };
+        let sending = tokio::spawn(async move { request.send().await.expect("send request") });
+        wait_until_blocked(&app, blocker_pid, 1, || false).await;
+        blocker.commit().await.expect("commit label deletion");
+
+        let response = tokio::time::timeout(Duration::from_secs(10), sending)
+            .await
+            .expect("request finishes")
+            .expect("join request");
+        if route == "bulk" {
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            let body: Value = response.json().await.expect("bulk json");
+            assert_eq!(body["updated"], 0, "{route}");
+            assert_eq!(body["failed"][0]["task_id"], task_id, "{route}");
+            assert_eq!(body["failed"][0]["reason"], "bad-request", "{route}");
+        } else {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{route}");
+        }
+    }
+
+    let task = app.get_with_session(&task_path).await;
+    let task: Value = task.json().await.expect("task json");
+    assert_eq!(task["labels"].as_array().expect("labels").len(), 0);
 }

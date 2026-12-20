@@ -12,9 +12,7 @@ use sea_orm::{
 };
 
 use common::error::AppError;
-use entity::{
-    labels, milestones, project_task_counters, sprints, task_assignees, task_labels, tasks,
-};
+use entity::{labels, milestones, project_task_counters, sprints, task_assignees, tasks};
 use payload::tasks::{BulkCreateTasksRequest, CreateTaskRequest};
 use sea_orm::{ColumnTrait, QueryFilter};
 
@@ -220,12 +218,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         }
     }
     for lid in &unique_label_ids {
-        task_labels::ActiveModel {
-            task_id: Set(model.id),
-            label_id: Set(*lid),
-        }
-        .insert(txn)
-        .await?;
+        crate::task_update::insert_task_label(txn, model.id, *lid).await?;
     }
 
     if status.is_done() {
