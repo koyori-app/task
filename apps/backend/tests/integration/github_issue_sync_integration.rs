@@ -557,7 +557,7 @@ async fn github_issue_sync_suite() {
     {
         let owner = app.insert_user(false, false).await;
         let tp = app.insert_tenant_project(owner.id).await;
-        let (_, done_id) = seed_statuses(&app, tp.project_id).await;
+        let (todo_id, done_id) = seed_statuses(&app, tp.project_id).await;
         insert_integration(&app, tp.project_id, owner.id).await;
         import_project(
             &app.state.db,
@@ -626,6 +626,57 @@ async fn github_issue_sync_suite() {
             done_id
         );
         assert_eq!(completed().await, 0, "reopen で担当者の完了を全員分消す");
+
+        // 既定のステータスが完了の区分なら、reopen でも完了のまま移るので担当者の完了は消さない
+        let event = |state: &str, at: &str| {
+            serde_json::json!({
+                "action": if state == "open" { "reopened" } else { "closed" },
+                "issue": issue_json(1, "ログインできない", Some("再現手順"), state, at),
+            })
+        };
+        apply_issue_event(
+            &app.state.db,
+            tp.project_id,
+            &event("closed", "2026-08-05T00:00:00Z"),
+        )
+        .await
+        .expect("apply closed again");
+        app.state
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE task_assignees SET completed_at = now() WHERE task_id = $1",
+                [task.id.into()],
+            ))
+            .await
+            .expect("complete assignees");
+        assert_eq!(
+            project_tasks(&app, tp.project_id).await[0].status_id,
+            done_id
+        );
+        crate::task_update_concurrency_integration::change_category(
+            &app,
+            tp.project_id,
+            todo_id,
+            "done",
+        )
+        .await
+        .expect("default becomes done");
+        apply_issue_event(
+            &app.state.db,
+            tp.project_id,
+            &event("open", "2026-08-06T00:00:00Z"),
+        )
+        .await
+        .expect("apply reopened into done default");
+        let moved = project_tasks(&app, tp.project_id).await.remove(0);
+        assert_eq!(moved.status_id, todo_id);
+        assert!(moved.completed_at.is_some(), "完了のまま移る");
+        assert_eq!(
+            completed().await,
+            2,
+            "既定が完了なら reopen でも担当者の完了を消さない"
+        );
 
         app.cleanup_user(other.id).await;
         app.cleanup_user(owner.id).await;
