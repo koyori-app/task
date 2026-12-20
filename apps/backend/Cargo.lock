@@ -3283,6 +3283,7 @@ dependencies = [
  "chrono",
  "common",
  "entity",
+ "futures",
  "redis",
  "reqwest",
  "sea-orm",
