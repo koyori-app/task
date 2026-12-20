@@ -425,10 +425,12 @@ async function commitMove() {
       body: { planned_start_on: p.start },
     });
     if (error) {
+      // 400 の本文は、入力の検証の失敗なら text/plain の文字列、それ以外は ServerError
+      const detail = typeof error === 'string' ? error : error.message;
       moveMessage.value =
         response.status === 403 || response.status === 404
           ? 'このタスクは変更できません'
-          : `開始予定日を変更できませんでした${error.message ? `（${error.message}）` : ''}`;
+          : `開始予定日を変更できませんでした${detail ? `（${detail}）` : ''}`;
       preview.value = null;
       return;
     }
