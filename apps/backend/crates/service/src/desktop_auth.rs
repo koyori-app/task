@@ -1,13 +1,14 @@
 //! Koyori Desktop の認証（Authorization Code + PKCE、loopback）。
 //! 規則は docs/dev/design/personal-access-tokens-authz.md の「Desktop 認証」。
 
+use crate::db_handle::DbConn;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use common::cache::redis::RedisConnection;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -126,12 +127,13 @@ pub async fn try_acquire_token_attempt(
 
 /// Device Token を発行して保存し、(平文, 行) を返す。平文はこの呼び出し元が 1 度だけ返す。
 pub async fn create_device_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     secret: &str,
     user_id: Uuid,
     name: String,
     authorized_at: chrono::DateTime<Utc>,
 ) -> Result<(String, device_tokens::Model), anyhow::Error> {
+    let db = db.conn();
     let (token, token_hash) = crate::auth::generate_device_token(secret)
         .map_err(|e| anyhow::anyhow!("generate device token: {e}"))?;
     let now = Utc::now();
@@ -154,9 +156,10 @@ pub async fn create_device_token(
 
 /// 認証に使われた Device Token の `last_used_at` を、間隔を空けて更新する。
 pub async fn record_device_token_use(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     token: &device_tokens::Model,
 ) -> Result<(), sea_orm::DbErr> {
+    let db = db.conn();
     let now = Utc::now();
     let stale = token.last_used_at.is_none_or(|t| {
         now.signed_duration_since(t).num_seconds() >= LAST_USED_WRITE_INTERVAL_SECS
@@ -171,11 +174,12 @@ pub async fn record_device_token_use(
 
 /// code を承認した利用者が、今も Device Token を受け取れるかを確かめる。
 /// 不在・bot・停止・承認より後の全失効は `Unauthorized`。
-pub async fn ensure_code_user<C: ConnectionTrait>(
+pub async fn ensure_code_user<C: DbConn>(
     db: &C,
     user_id: Uuid,
     issued_at_ms: i64,
 ) -> Result<(), AuthError> {
+    let db = db.conn();
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -192,10 +196,11 @@ pub async fn ensure_code_user<C: ConnectionTrait>(
 }
 
 /// 利用者の有効な端末（失効済み・期限切れ・全失効より前のものを除く）を新しい順に返す。
-pub async fn list_devices<C: ConnectionTrait>(
+pub async fn list_devices<C: DbConn>(
     db: &C,
     user_id: Uuid,
 ) -> Result<Vec<device_tokens::Model>, AppError> {
+    let db = db.conn();
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -216,12 +221,13 @@ pub async fn list_devices<C: ConnectionTrait>(
 }
 
 /// 端末を失効させる。`calling_device` は Device Token で呼ばれたときのその端末で、自身以外は `Forbidden`。
-pub async fn revoke_device<C: ConnectionTrait>(
+pub async fn revoke_device<C: DbConn>(
     db: &C,
     user_id: Uuid,
     id: Uuid,
     calling_device: Option<Uuid>,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let row = device_tokens::Entity::find_by_id(id)
         .filter(device_tokens::Column::UserId.eq(user_id))
         .one(db)

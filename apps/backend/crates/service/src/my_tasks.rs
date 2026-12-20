@@ -1,5 +1,6 @@
 //! 個人プロジェクト（Inbox）の用意と、自分に割り当てられたタスクの一覧。
 
+use crate::db_handle::DbConn;
 use std::collections::HashSet;
 
 use chrono::Utc;
@@ -76,10 +77,11 @@ async fn seed_personal_project_defaults<C: ConnectionTrait>(
 
 /// 利用者の個人プロジェクトを返す。無ければ作る。
 pub async fn get_or_create_personal_project(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<projects::Model, AppError> {
+    let db = db.conn();
     // BOT は個人用プロジェクトを持たない。持てば、その Admin として外の人を客分に招けてしまう。
     // BOT には無い資源なので 404 にする（既に行が在っても見せない）
     if users::Entity::find_by_id(user_id)
@@ -252,13 +254,14 @@ pub fn build_my_task_item(
 
 /// 自分に割り当てられたタスクの一覧。今入れるプロジェクトの分だけを返す。
 /// `guest_project_ids` があれば、そのプロジェクトの分だけに絞る。
-pub async fn list_my_tasks<C: ConnectionTrait>(
+pub async fn list_my_tasks<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     guest_project_ids: Option<HashSet<Uuid>>,
     q: &ListMyTasksQuery,
 ) -> Result<MyTasksListResponse, AppError> {
+    let db = db.conn();
     // 担当の行は、プロジェクトに入れなくなった後も残る
     let project_ids = match guest_project_ids {
         Some(ids) => ids,

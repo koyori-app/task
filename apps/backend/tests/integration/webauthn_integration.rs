@@ -68,18 +68,13 @@ pub(super) async fn soft_register_finish(
     );
 }
 
-fn dummy_passkey_model(user_id: Uuid, index: u8) -> passkeys::ActiveModel {
-    let now = Utc::now().into();
-    passkeys::ActiveModel {
-        id: Set(Uuid::new_v4()),
-        user_id: Set(user_id),
-        credential_id: Set(vec![index; 32]),
-        public_key: Set(vec![1, 2, 3, index]),
-        aaguid: Set(None),
-        sign_count: Set(0),
-        name: Set(format!("dummy-{index}")),
-        last_used_at: Set(None),
-        created_at: Set(now),
+fn dummy_passkey_model(index: u8) -> backend::utils::passkeys::NewPasskey {
+    backend::utils::passkeys::NewPasskey {
+        credential_id: vec![index; 32],
+        public_key: vec![1, 2, 3, index],
+        aaguid: None,
+        sign_count: 0,
+        name: format!("dummy-{index}"),
     }
 }
 
@@ -121,7 +116,7 @@ async fn webauthn_integration_suite() {
             .insert_passkey_user(true, Some("TestPassword123!"))
             .await;
         app.login_session(&user.email, &user.password).await;
-        insert_passkey_under_user_lock(&app.state.db, user.id, dummy_passkey_model(user.id, 1))
+        insert_passkey_under_user_lock(&app.state.db, user.id, dummy_passkey_model(1))
             .await
             .expect("seed passkey");
 
@@ -159,7 +154,7 @@ async fn webauthn_integration_suite() {
             .insert_passkey_user(true, Some("TestPassword123!"))
             .await;
         app.login_session(&user.email, &user.password).await;
-        insert_passkey_under_user_lock(&app.state.db, user.id, dummy_passkey_model(user.id, 1))
+        insert_passkey_under_user_lock(&app.state.db, user.id, dummy_passkey_model(1))
             .await
             .expect("seed passkey");
 
@@ -328,7 +323,7 @@ async fn webauthn_integration_suite() {
         let app = TestApp::new().await;
         let user = insert_passkey_user(&app.state.db, true, Some("TestPassword123!")).await;
         for i in 0..19u8 {
-            insert_passkey_under_user_lock(&app.state.db, user.id, dummy_passkey_model(user.id, i))
+            insert_passkey_under_user_lock(&app.state.db, user.id, dummy_passkey_model(i))
                 .await
                 .expect("seed passkey");
         }
@@ -342,8 +337,8 @@ async fn webauthn_integration_suite() {
         let db = app.state.db.clone();
         let uid = user.id;
         let (r1, r2) = tokio::join!(
-            insert_passkey_under_user_lock(&db, uid, dummy_passkey_model(uid, 100)),
-            insert_passkey_under_user_lock(&db, uid, dummy_passkey_model(uid, 101)),
+            insert_passkey_under_user_lock(&db, uid, dummy_passkey_model(100)),
+            insert_passkey_under_user_lock(&db, uid, dummy_passkey_model(101)),
         );
 
         let results = [r1, r2];

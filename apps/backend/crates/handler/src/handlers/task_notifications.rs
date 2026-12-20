@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
@@ -20,7 +20,7 @@ use service::task_notifications::{self as svc, NotificationScope, PatBinding};
 ///
 /// どちらの区分のスコープも無ければ、DB を引く前に Forbidden。
 async fn notification_scope_for(
-    db: &sea_orm::DatabaseConnection,
+    db: &service::DbHandle,
     auth: &AuthUser,
     task_scope: Scope,
     review_scope: Scope,

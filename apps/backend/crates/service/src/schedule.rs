@@ -1,5 +1,6 @@
 //! 予定（ガント）に出すタスク・スプリント・マイルストーンと、期間の無いタスクの読み出し。
 
+use crate::db_handle::DbConn;
 use std::collections::{HashMap, HashSet};
 
 use chrono::NaiveDate;
@@ -45,13 +46,14 @@ struct ScheduleCursor {
 }
 
 /// 期間に重なるタスク・スプリント・マイルストーン。
-pub async fn get_schedule<C: ConnectionTrait>(
+pub async fn get_schedule<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     guest_ids: Option<HashSet<Uuid>>,
     q: &ScheduleQuery,
 ) -> Result<ScheduleResponse, AppError> {
+    let db = db.conn();
     if q.from > q.to || (q.to - q.from).num_days() > MAX_RANGE_DAYS {
         return Err(AppError::BadRequest);
     }
@@ -208,13 +210,14 @@ fn unscheduled_tasks_query(
 }
 
 /// 開始予定日も締切も持たないタスク。
-pub async fn get_unscheduled<C: ConnectionTrait>(
+pub async fn get_unscheduled<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     guest_ids: Option<HashSet<Uuid>>,
     q: &UnscheduledQuery,
 ) -> Result<UnscheduledResponse, AppError> {
+    let db = db.conn();
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(AppError::BadRequest);
@@ -265,13 +268,14 @@ pub async fn get_unscheduled<C: ConnectionTrait>(
 }
 
 /// 開始予定日も締切も持たないタスクの件数。
-pub async fn get_unscheduled_count<C: ConnectionTrait>(
+pub async fn get_unscheduled_count<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     guest_ids: Option<HashSet<Uuid>>,
     q: &UnscheduledCountQuery,
 ) -> Result<UnscheduledCountResponse, AppError> {
+    let db = db.conn();
     // 見えるプロジェクトと絞りは一覧と同じ口・同じ関数を通す（件数と一覧で規則がずれないように）
     let project_map = schedule_projects(db, tenant_id, user_id, guest_ids, &q.project_id).await?;
     let total = unscheduled_tasks_query(
@@ -376,13 +380,14 @@ async fn schedule_tasks<C: ConnectionTrait>(
 }
 
 /// 期間内のタスク同士のブロッキング関係。
-pub async fn get_schedule_relations<C: ConnectionTrait>(
+pub async fn get_schedule_relations<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     guest_ids: Option<HashSet<Uuid>>,
     q: &ScheduleQuery,
 ) -> Result<ScheduleRelationsResponse, AppError> {
+    let db = db.conn();
     if q.from > q.to || (q.to - q.from).num_days() > MAX_RANGE_DAYS {
         return Err(AppError::BadRequest);
     }

@@ -1,5 +1,6 @@
 //! Drive のフォルダと共有のユースケース（作成・更新・削除・共有・公開リンク）。
 
+use crate::db_handle::DbConn;
 use chrono::Utc;
 use entity::{
     drive_files, drive_folder_shares,
@@ -46,11 +47,12 @@ fn is_share_expired(expires_at: Option<&sea_orm::prelude::DateTimeWithTimeZone>)
 
 // --- DB helpers ---
 
-pub async fn find_in_tenant<C: ConnectionTrait>(
+pub async fn find_in_tenant<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     folder_id: Uuid,
 ) -> Result<drive_folders::Model, AppError> {
+    let conn = conn.conn();
     drive_folders::Entity::find_by_id(folder_id)
         .filter(drive_folders::Column::TenantId.eq(tenant_id))
         .one(conn)
@@ -77,12 +79,13 @@ pub async fn require_share_admin<C: ConnectionTrait>(
 /// 一般フォルダ（`project_id` なし）はテナント所属で足りる。プロジェクトフォルダは
 /// そのプロジェクトに入れる人だけに許す（共有受信者は読み取り専用。
 /// drive_files の upload / authorize_write と同方針）。
-pub async fn require_project_write<C: ConnectionTrait>(
+pub async fn require_project_write<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     project_id: Option<Uuid>,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let conn = conn.conn();
     let Some(project_id) = project_id else {
         return Ok(());
     };
@@ -117,11 +120,12 @@ pub async fn has_user_share<C: ConnectionTrait>(
 }
 
 /// フォルダかその祖先に、このトークンの有効な公開リンクがあるか。
-pub async fn has_token_share<C: ConnectionTrait>(
+pub async fn has_token_share<C: DbConn>(
     conn: &C,
     folder_id: Uuid,
     token: &str,
 ) -> Result<bool, AppError> {
+    let conn = conn.conn();
     let mut current = Some(folder_id);
     while let Some(fid) = current {
         let share = drive_folder_shares::Entity::find()
@@ -209,11 +213,12 @@ fn parse_share_permission(permission: &str) -> Result<SharePermission, AppError>
 
 // --- Folder CRUD ---
 
-pub async fn list<C: ConnectionTrait>(
+pub async fn list<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     query: &ListFoldersQuery,
 ) -> Result<Vec<drive_folders::Model>, AppError> {
+    let conn = conn.conn();
     let mut selector =
         drive_folders::Entity::find().filter(drive_folders::Column::TenantId.eq(tenant_id));
     if let Some(project_id) = query.project_id {
@@ -228,12 +233,13 @@ pub async fn list<C: ConnectionTrait>(
     Ok(selector.all(conn).await?)
 }
 
-pub async fn create<C: ConnectionTrait + TransactionTrait>(
+pub async fn create<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     payload: CreateFolderRequest,
 ) -> Result<drive_folders::Model, AppError> {
+    let db = db.conn();
     // 親の project_id を継承する。継承しないと、プロジェクトフォルダの下に作った
     // フォルダとその中のファイルがテナント一般ファイル扱いになり、プロジェクトの
     // 非メンバーから見えてしまう（配信の認可は project_id で判定するため）。
@@ -265,13 +271,14 @@ pub async fn create<C: ConnectionTrait + TransactionTrait>(
     Ok(model)
 }
 
-pub async fn update<C: ConnectionTrait + TransactionTrait>(
+pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     tenant_id: Uuid,
     folder_id: Uuid,
     user_id: Uuid,
     payload: UpdateFolderRequest,
 ) -> Result<drive_folders::Model, AppError> {
+    let db = db.conn();
     if payload.name.is_none() && payload.parent_id.is_none() {
         // 変更が無いなら読むだけ。ロックを取る必要も無い
         return find_in_tenant(db, tenant_id, folder_id).await;
@@ -342,12 +349,13 @@ pub async fn update<C: ConnectionTrait + TransactionTrait>(
     Ok(refreshed)
 }
 
-pub async fn delete<C: ConnectionTrait + TransactionTrait>(
+pub async fn delete<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     tenant_id: Uuid,
     folder_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     // 子の有無を読んでから消すまでの間に、その子として新しいフォルダを挿入されうる。
     // drive_folders.parent_id は ON DELETE SET NULL なので、割り込まれた子は
     // parent_id = NULL かつ project_id = Some のままドライブ直下へ出る。これは
@@ -374,12 +382,13 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
 
 // --- Shares ---
 
-pub async fn list_shares<C: ConnectionTrait>(
+pub async fn list_shares<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     folder_id: Uuid,
     user_id: Uuid,
 ) -> Result<Vec<drive_folder_shares::Model>, AppError> {
+    let conn = conn.conn();
     let folder = find_in_tenant(conn, tenant_id, folder_id).await?;
     require_share_admin(conn, &folder, user_id).await?;
     Ok(drive_folder_shares::Entity::find()
@@ -388,13 +397,14 @@ pub async fn list_shares<C: ConnectionTrait>(
         .await?)
 }
 
-pub async fn create_share<C: ConnectionTrait>(
+pub async fn create_share<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     folder_id: Uuid,
     user_id: Uuid,
     payload: CreateShareRequest,
 ) -> Result<drive_folder_shares::Model, AppError> {
+    let conn = conn.conn();
     let folder = find_in_tenant(conn, tenant_id, folder_id).await?;
     require_share_admin(conn, &folder, user_id).await?;
 
@@ -427,13 +437,14 @@ pub async fn create_share<C: ConnectionTrait>(
     Ok(share.insert(conn).await?)
 }
 
-pub async fn delete_share<C: ConnectionTrait>(
+pub async fn delete_share<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     folder_id: Uuid,
     share_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let conn = conn.conn();
     let folder = find_in_tenant(conn, tenant_id, folder_id).await?;
     require_share_admin(conn, &folder, user_id).await?;
     let share = share_in_folder(conn, folder_id, share_id).await?;
@@ -445,10 +456,11 @@ pub async fn delete_share<C: ConnectionTrait>(
 
 // --- Public link ---
 
-pub async fn public_folder<C: ConnectionTrait>(
+pub async fn public_folder<C: DbConn>(
     conn: &C,
     token: &str,
 ) -> Result<PublicFolderResponse, AppError> {
+    let conn = conn.conn();
     let share = active_share_by_token(conn, token).await?;
     let folder = drive_folders::Entity::find_by_id(share.folder_id)
         .one(conn)
@@ -470,10 +482,11 @@ pub async fn public_folder<C: ConnectionTrait>(
     })
 }
 
-pub async fn public_files<C: ConnectionTrait>(
+pub async fn public_files<C: DbConn>(
     conn: &C,
     token: &str,
 ) -> Result<Vec<drive_files::Model>, AppError> {
+    let conn = conn.conn();
     let share = active_share_by_token(conn, token).await?;
     Ok(drive_files::Entity::find()
         .filter(drive_files::Column::FolderId.eq(share.folder_id))

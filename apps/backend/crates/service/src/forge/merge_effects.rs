@@ -4,13 +4,14 @@
 //! どちらも PR 行をロックして `merge_effects_processed_at IS NULL` を確かめてから列を設定するので、
 //! 再送・並行ジョブ・確認済み操作のどの組み合わせでも副作用は一度だけになる。
 
+use crate::db_handle::DbConn;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, JoinType, QueryFilter, QuerySelect, RelationTrait, TransactionTrait,
-    prelude::Uuid, sea_query::LockType,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
+    JoinType, QueryFilter, QuerySelect, RelationTrait, TransactionTrait, prelude::Uuid,
+    sea_query::LockType,
 };
 
 use entity::{forge_pull_request_links, forge_pull_requests, project_statuses, projects, tasks};
@@ -223,11 +224,12 @@ fn closes_by_task(targets: impl IntoIterator<Item = (Uuid, bool)>) -> BTreeMap<U
 
 /// パスのプロジェクトの PR に今リンクされているタスクと、そのプロジェクト（`(task_id, project_id)`）。
 /// 別プロジェクトの PR なら空
-pub async fn linked_tasks<C: ConnectionTrait>(
+pub async fn linked_tasks<C: DbConn>(
     db: &C,
     project_id: Uuid,
     pull_request_id: Uuid,
 ) -> Result<Vec<(Uuid, Uuid)>, DbErr> {
+    let db = db.conn();
     forge_pull_request_links::Entity::find()
         .join(
             JoinType::InnerJoin,
@@ -254,12 +256,13 @@ pub async fn linked_tasks<C: ConnectionTrait>(
 /// `authorized_project_ids` は呼び出し側が編集権限を確かめたプロジェクトで、リンク先タスクの
 /// プロジェクトが一つでも含まれなければ 403（確かめた後に別プロジェクトへのリンクが増えた場合も）。
 pub async fn acknowledge_merge_effects(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     pull_request_id: Uuid,
     user_id: Uuid,
     authorized_project_ids: &BTreeSet<Uuid>,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let pull_request = forge_pull_requests::Entity::find_by_id(pull_request_id)
         .filter(forge_pull_requests::Column::ProjectId.eq(project_id))

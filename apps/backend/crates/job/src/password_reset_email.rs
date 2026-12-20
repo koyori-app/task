@@ -27,16 +27,19 @@ impl PasswordResetEmailJob {
     }
 }
 
-pub type PasswordResetEmailStorage = PostgresStorage<PasswordResetEmailJob>;
+pub type PasswordResetEmailStorage = crate::JobStorage<PasswordResetEmailJob>;
 
-pub fn build_storage(pool: &PgPool, _settings: &Settings) -> PasswordResetEmailStorage {
+pub fn build_storage(
+    pool: &PgPool,
+    _settings: &Settings,
+) -> PostgresStorage<PasswordResetEmailJob> {
     PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
 /// ワーカーの世代ごとに作り直す（通知の接続は世代ごとに張る）。
 pub fn worker_backend(
-    storage: &PasswordResetEmailStorage,
+    storage: &PostgresStorage<PasswordResetEmailJob>,
 ) -> crate::WorkerBackend<PasswordResetEmailJob> {
     crate::worker_backend(storage, Duration::from_secs(2))
 }
@@ -46,14 +49,14 @@ pub async fn setup(
     settings: &Settings,
 ) -> Result<Arc<PasswordResetEmailStorage>, anyhow::Error> {
     PostgresStorage::setup(pool).await?;
-    Ok(Arc::new(build_storage(pool, settings)))
+    Ok(Arc::new(crate::JobStorage(build_storage(pool, settings))))
 }
 
 pub async fn enqueue(
     storage: &PasswordResetEmailStorage,
     job: PasswordResetEmailJob,
 ) -> Result<(), anyhow::Error> {
-    let mut storage = storage.clone();
+    let mut storage = storage.0.clone();
     storage
         .push_task(crate::new_task(job))
         .await

@@ -1,5 +1,6 @@
 //! 管理者によるユーザー管理（`/v1/admin/users`）のユースケース。
 
+use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::Expr;
@@ -178,15 +179,17 @@ async fn delete_user_cascade(db: &DatabaseConnection, user_id: Uuid) -> Result<(
     Ok(())
 }
 
-pub async fn list_users<C: ConnectionTrait>(db: &C) -> Result<Vec<users::Model>, AppError> {
+pub async fn list_users<C: DbConn>(db: &C) -> Result<Vec<users::Model>, AppError> {
+    let db = db.conn();
     Ok(users::Entity::find().all(db).await?)
 }
 
 /// 人間の利用者を作る。メールアドレスが重なれば `Conflict`。
-pub async fn create_user<C: ConnectionTrait>(
+pub async fn create_user<C: DbConn>(
     db: &C,
     payload: AdminCreateUserRequest,
 ) -> Result<users::Model, AppError> {
+    let db = db.conn();
     let email = normalize_email(&payload.email);
     if users::is_bot_email(&email) {
         return Err(AppError::BadRequest);
@@ -231,13 +234,14 @@ pub struct UpdatedUser {
 }
 
 /// 管理者権限・停止を変える。停止にするときはセッションと PAT を失効させる。
-pub async fn update_user<C: ConnectionTrait>(
+pub async fn update_user<C: DbConn>(
     db: &C,
     actor_id: Uuid,
     id: Uuid,
     is_admin: Option<bool>,
     is_suspended: Option<bool>,
 ) -> Result<UpdatedUser, AppError> {
+    let db = db.conn();
     if is_admin == Some(false) && actor_id == id {
         return Err(AppError::Forbidden);
     }
@@ -277,10 +281,11 @@ pub async fn update_user<C: ConnectionTrait>(
 
 /// 利用者を強制削除（墓標化）する。返すのは削除前の行。
 pub async fn delete_user(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     actor_id: Uuid,
     id: Uuid,
 ) -> Result<users::Model, AppError> {
+    let db = db.conn();
     if actor_id == id {
         return Err(AppError::Forbidden);
     }
@@ -296,10 +301,11 @@ pub async fn delete_user(
 }
 
 /// 利用者のパスキーと OAuth 連携（どちらも作成の古い順）。
-pub async fn auth_methods<C: ConnectionTrait>(
+pub async fn auth_methods<C: DbConn>(
     db: &C,
     id: Uuid,
 ) -> Result<(Vec<passkeys::Model>, Vec<oauth_connections::Model>), AppError> {
+    let db = db.conn();
     if users::Entity::find_by_id(id).one(db).await?.is_none() {
         return Err(AppError::NotFound);
     }
@@ -317,10 +323,8 @@ pub async fn auth_methods<C: ConnectionTrait>(
 }
 
 /// 管理操作の対象にできる利用者。居なければ `NotFound`、ボットは `Forbidden`。
-pub async fn find_human_user<C: ConnectionTrait>(
-    db: &C,
-    id: Uuid,
-) -> Result<users::Model, AppError> {
+pub async fn find_human_user<C: DbConn>(db: &C, id: Uuid) -> Result<users::Model, AppError> {
+    let db = db.conn();
     let user = users::Entity::find_by_id(id)
         .one(db)
         .await?
@@ -331,16 +335,14 @@ pub async fn find_human_user<C: ConnectionTrait>(
     Ok(user)
 }
 
-pub async fn reset_2fa<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<(), AppError> {
+pub async fn reset_2fa<C: DbConn>(db: &C, id: Uuid) -> Result<(), AppError> {
+    let db = db.conn();
     find_human_user(db, id).await?;
     reset_2fa_for_user(db, id).await
 }
 
-pub async fn delete_passkey<C: ConnectionTrait>(
-    db: &C,
-    id: Uuid,
-    passkey_id: Uuid,
-) -> Result<(), AppError> {
+pub async fn delete_passkey<C: DbConn>(db: &C, id: Uuid, passkey_id: Uuid) -> Result<(), AppError> {
+    let db = db.conn();
     find_human_user(db, id).await?;
 
     if !table_exists(db, "passkeys").await? {
@@ -360,11 +362,8 @@ pub async fn delete_passkey<C: ConnectionTrait>(
     Ok(())
 }
 
-pub async fn delete_oauth<C: ConnectionTrait>(
-    db: &C,
-    id: Uuid,
-    provider: &str,
-) -> Result<(), AppError> {
+pub async fn delete_oauth<C: DbConn>(db: &C, id: Uuid, provider: &str) -> Result<(), AppError> {
+    let db = db.conn();
     find_human_user(db, id).await?;
 
     if !table_exists(db, "oauth_connections").await? {

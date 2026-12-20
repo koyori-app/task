@@ -1,12 +1,12 @@
 //! 監査ログの記録ヘルパー。
 
 use axum::http::HeaderMap;
-use sea_orm::ConnectionTrait;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
-use service::audit::AuditOrigin;
+use service::{DbHandle, audit::AuditOrigin};
 
 use crate::client_ip::ClientIp;
+use crate::error::AppError;
 
 /// 監査ログに残す IP と User-Agent をリクエストから取り出す。
 pub fn audit_origin(headers: &HeaderMap, client_ip: &ClientIp) -> AuditOrigin {
@@ -22,11 +22,11 @@ pub fn audit_origin(headers: &HeaderMap, client_ip: &ClientIp) -> AuditOrigin {
     }
 }
 
-/// 監査ログを 1 行挿入する。対象操作と同一トランザクションに載せたい場合は
-/// `DatabaseTransaction` を渡す（`ConnectionTrait` なのでどちらも受けられる）。
+/// 監査ログを 1 行挿入する。対象操作と同一トランザクションに載せたい場合は、
+/// service の中で `service::audit::record` を呼ぶ。
 #[allow(clippy::too_many_arguments)]
-pub async fn record_audit<C: ConnectionTrait>(
-    db: &C,
+pub async fn record_audit(
+    db: &DbHandle,
     actor_id: Uuid,
     action: &str,
     resource_type: &str,
@@ -35,7 +35,7 @@ pub async fn record_audit<C: ConnectionTrait>(
     metadata: Option<serde_json::Value>,
     headers: &HeaderMap,
     client_ip: &ClientIp,
-) -> Result<(), sea_orm::DbErr> {
+) -> Result<(), AppError> {
     service::audit::record(
         db,
         actor_id,
@@ -46,5 +46,6 @@ pub async fn record_audit<C: ConnectionTrait>(
         metadata,
         audit_origin(headers, client_ip),
     )
-    .await
+    .await?;
+    Ok(())
 }

@@ -1,31 +1,34 @@
 //! プロジェクトのラベル。
 
+use crate::db_handle::DbConn;
 use common::ids::ProjectId;
 use entity::labels;
 use payload::labels::{CreateLabelRequest, ImportConflict, ImportLabelRequest, UpdateLabelRequest};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, TransactionTrait, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    TransactionTrait, prelude::Uuid,
 };
 use validator::Validate;
 
 use crate::error::AppError;
 
-pub async fn list_labels<C: ConnectionTrait>(
+pub async fn list_labels<C: DbConn>(
     db: &C,
     project_id: ProjectId,
 ) -> Result<Vec<labels::Model>, AppError> {
+    let db = db.conn();
     Ok(labels::Entity::find()
         .filter(labels::Column::ProjectId.eq(project_id))
         .all(db)
         .await?)
 }
 
-pub async fn create_label<C: ConnectionTrait>(
+pub async fn create_label<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     payload: CreateLabelRequest,
 ) -> Result<labels::Model, AppError> {
+    let db = db.conn();
     Ok(labels::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(payload.name),
@@ -39,12 +42,13 @@ pub async fn create_label<C: ConnectionTrait>(
     .await?)
 }
 
-pub async fn update_label<C: ConnectionTrait>(
+pub async fn update_label<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
     payload: UpdateLabelRequest,
 ) -> Result<labels::Model, AppError> {
+    let db = db.conn();
     let label = labels::Entity::find_by_id(id)
         .filter(labels::Column::ProjectId.eq(project_id))
         .one(db)
@@ -73,11 +77,12 @@ pub async fn update_label<C: ConnectionTrait>(
     Ok(active.update(db).await?)
 }
 
-pub async fn delete_label<C: ConnectionTrait>(
+pub async fn delete_label<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let result = labels::Entity::delete_many()
         .filter(labels::Column::Id.eq(id))
         .filter(labels::Column::ProjectId.eq(project_id))
@@ -90,10 +95,11 @@ pub async fn delete_label<C: ConnectionTrait>(
 }
 
 pub async fn import_labels(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     payload: ImportLabelRequest,
 ) -> Result<Vec<labels::Model>, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     for item in &payload.labels {
         item.validate().map_err(|_| AppError::BadRequest)?;

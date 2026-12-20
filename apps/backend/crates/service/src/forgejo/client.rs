@@ -5,6 +5,7 @@
 //! `Authorization` の方式が変わる（Bot のアクセストークンは `token`、利用者の OAuth2 の
 //! トークンは `Bearer`）ので、種別ごとに構築関数を分け、ほかからは作らない。
 
+use crate::db_handle::DbConn;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -78,11 +79,12 @@ pub fn user_client(
 ///
 /// 更新はしない（hook の削除のようなベストエフォートの操作で使う。切れていれば Bot に任せる）。
 pub async fn saved_user_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     oauth: &OAuthSettings,
     host_url: &str,
     user_id: Uuid,
 ) -> Result<Option<String>, anyhow::Error> {
+    let db = db.conn();
     let Some(row) = oauth_connections::Entity::find()
         .filter(oauth_connections::Column::UserId.eq(user_id))
         .filter(oauth_connections::Column::Provider.eq(FORGEJO_PROVIDER))

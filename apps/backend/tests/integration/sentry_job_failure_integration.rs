@@ -32,7 +32,7 @@ const SETTLE: Duration = Duration::from_secs(3);
 const WATCHDOG: Duration = Duration::from_secs(240);
 
 fn probe_storage(app: &TestApp, queue: &str) -> ProbeStorage {
-    PostgresStorage::new(&app.state.pg_pool).with_config(Config::default().queue(queue))
+    PostgresStorage::new(&app.pg_pool).with_config(Config::default().queue(queue))
 }
 
 async fn always_fails(email: String) -> Result<(), BoxDynError> {

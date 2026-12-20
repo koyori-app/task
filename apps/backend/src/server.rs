@@ -14,6 +14,7 @@ use axum::{
 };
 use axum_session::{SameSite, SessionConfig, SessionLayer, SessionStore};
 use axum_session_redispool::SessionRedisPool;
+use sea_orm::{DatabaseConnection, sqlx::PgPool};
 use tokio::sync::watch;
 use tower_http::cors::{AllowHeaders, CorsLayer};
 use tracing::{info, warn};
@@ -53,7 +54,23 @@ pub fn session_config(is_prod: bool) -> SessionConfig {
         })
 }
 
-pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
+/// apalis 用の接続プールを作る。
+pub async fn setup_pool(database_url: &str) -> Result<PgPool, sea_orm::sqlx::Error> {
+    // 通常時の予算: ワーカー 7 本の LISTEN が 1 本ずつ常時占有し、残り 9 本を heartbeat・poll・
+    // 孤児回収・ハンドラーからの投入が共有する。世代交代中は旧リスナーの接続が UNLISTEN まで残る
+    sea_orm::sqlx::postgres::PgPoolOptions::new()
+        .max_connections(16)
+        .connect(database_url)
+        .await
+}
+
+/// `db` と `pg_pool` は `state` が包んで持つものと同じ接続。ワーカーと apalis-board は生の接続で組む
+/// （`AppState` からは取り出せない）。
+pub async fn run(
+    state: AppState,
+    db: DatabaseConnection,
+    pg_pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let log_filter = tracing_subscriber::EnvFilter::new(
         std::env::var("RUST_LOG").unwrap_or_else(|_| "info,sqlx=warn".into()),
     );
@@ -98,7 +115,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         .allow_headers(AllowHeaders::mirror_request())
         .allow_credentials(true);
 
-    let email_storage = state.verification_email_storage.as_ref().clone();
+    let email_storage = verification_email::build_storage(&pg_pool, settings);
     let board_api = ApiBuilder::new(Router::new())
         .register(QUEUE_NAME, email_storage)
         .build();
@@ -106,7 +123,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     // ワーカーには AppState 全体ではなく、実際に使う依存だけを渡す（job → handler の循環回避）。
     let job_state = JobState {
         settings: state.settings.clone(),
-        db: state.db.clone(),
+        db: db.clone(),
         redis_client: state.redis_client.clone(),
         smtp_client: state.smtp_client.clone(),
         http_client: state.http_client.clone(),
@@ -119,7 +136,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     // 各ワーカーは監督ループの下で動かし、heartbeat の失敗などで終了したら世代を作り直す
     // （job::supervise）。
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let email_worker_storage = state.verification_email_storage.as_ref().clone();
+    let email_worker_storage = verification_email::build_storage(&pg_pool, settings);
     let email_worker_state = job_state.clone();
     let email_worker_concurrency = verification_email::worker_concurrency(settings);
     let email_worker = tokio::spawn(supervise(
@@ -138,7 +155,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx.clone(),
     ));
 
-    let pw_reset_worker_storage = state.password_reset_email_storage.as_ref().clone();
+    let pw_reset_worker_storage = password_reset_email::build_storage(&pg_pool, settings);
     let pw_reset_worker_state = job_state.clone();
     let pw_reset_worker_concurrency = password_reset_email::worker_concurrency(settings);
     let pw_reset_worker = tokio::spawn(supervise(
@@ -159,7 +176,8 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx.clone(),
     ));
 
-    let already_registered_worker_storage = state.already_registered_email_storage.as_ref().clone();
+    let already_registered_worker_storage =
+        already_registered_email::build_storage(&pg_pool, settings);
     let already_registered_worker_state = job_state.clone();
     let already_registered_worker_concurrency =
         already_registered_email::worker_concurrency(settings);
@@ -181,7 +199,8 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx.clone(),
     ));
 
-    let tenant_invitation_worker_storage = state.tenant_invitation_email_storage.as_ref().clone();
+    let tenant_invitation_worker_storage =
+        tenant_invitation_email::build_storage(&pg_pool, settings);
     let tenant_invitation_worker_state = job_state.clone();
     let tenant_invitation_worker = tokio::spawn(supervise(
         format!("{TENANT_INVITATION_QUEUE}-worker"),
@@ -200,7 +219,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx.clone(),
     ));
 
-    let github_worker_storage = state.github_webhook_storage.as_ref().clone();
+    let github_worker_storage = github_webhook::build_storage(&pg_pool, settings);
     let github_worker_state = job_state.clone();
     let github_worker_concurrency = github_webhook::worker_concurrency(settings);
     let github_worker = tokio::spawn(supervise(
@@ -219,7 +238,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
         shutdown_rx.clone(),
     ));
 
-    let review_summary_worker_storage = state.review_summary_storage.as_ref().clone();
+    let review_summary_worker_storage = review_summary::build_storage(&pg_pool, settings);
     let review_summary_worker_state = job_state.clone();
     let review_summary_worker_concurrency = review_summary::worker_concurrency(settings);
     let review_summary_worker = tokio::spawn(supervise(
@@ -241,7 +260,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     let job_state_for_sweeper = job_state.clone();
-    let issue_sync_worker_storage = state.github_issue_sync_storage.as_ref().clone();
+    let issue_sync_worker_storage = github_issue_sync::build_storage(&pg_pool, settings);
     let issue_sync_worker_state = job_state;
     let issue_sync_worker_concurrency = github_issue_sync::worker_concurrency(settings);
     let issue_sync_worker = tokio::spawn(supervise(
@@ -264,7 +283,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
 
     // 書き戻し要求（pending_push）の取りこぼしを定期的に拾い直す。
     // タスク更新後のジョブ登録が失敗しても、要求は DB に残っているのでここで回収する。
-    let sweep_db = state.db.clone();
+    let sweep_db = db.clone();
     let sweep_storage = state.github_issue_sync_storage.clone();
     let sweep_settings = state.settings.clone();
     let mut sweep_shutdown = shutdown_rx.clone();
@@ -295,7 +314,7 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     // 索引の無い Markdown ファイルの本文を読んで節の索引を作る（service::drive_sections）。起動時に 1 回
-    let backfill_db = state.db.clone();
+    let backfill_db = db;
     let backfill_storage = state.storage.clone();
     let mut backfill_shutdown = shutdown_rx.clone();
     tokio::spawn(async move {

@@ -1,10 +1,11 @@
 //! 自分のアカウント（ログイン・登録・メール確認・プロフィール）の DB アクセス。
 
+use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, QueryFilter,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
+    QueryFilter,
 };
 use uuid::Uuid;
 
@@ -25,25 +26,27 @@ pub struct ProfileChanges {
     pub developer_mode: Option<bool>,
 }
 
-pub async fn find_user_by_email<C: ConnectionTrait>(
+pub async fn find_user_by_email<C: DbConn>(
     db: &C,
     email: &str,
 ) -> Result<Option<users::Model>, DbErr> {
+    let db = db.conn();
     users::Entity::find()
         .filter(users::Column::Email.eq(email))
         .one(db)
         .await
 }
 
-pub async fn find_user<C: ConnectionTrait>(
-    db: &C,
-    id: Uuid,
-) -> Result<Option<users::Model>, DbErr> {
+pub async fn find_user<C: DbConn>(db: &C, id: Uuid) -> Result<Option<users::Model>, DbErr> {
+    let db = db.conn();
     users::Entity::find_by_id(id).one(db).await
 }
 
 /// 新規登録を受け付けているかを確かめる。止めていれば `Forbidden`。
-pub async fn ensure_registration_open(db: &DatabaseConnection) -> Result<(), AuthError> {
+pub async fn ensure_registration_open(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+) -> Result<(), AuthError> {
+    let db = db.conn();
     common::system_settings::ensure_system_settings_row(db).await?;
 
     let settings = system_settings::Entity::find()
@@ -62,11 +65,12 @@ pub async fn ensure_registration_open(db: &DatabaseConnection) -> Result<(), Aut
 
 /// 未確認の利用者を 1 人足す。メールが登録済みなら `DuplicateEmail`。
 pub async fn insert_user(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     username: String,
     email: String,
     password_hash: String,
 ) -> Result<Uuid, AuthError> {
+    let db = db.conn();
     let user = users::ActiveModel {
         account_kind: Set(entity::users::AccountKind::Human),
         bot_tenant_id: Set(None),
@@ -105,10 +109,8 @@ pub async fn insert_user(
 }
 
 /// メールを確認済みにする。今回確認したら `true`、既に確認済みなら `false`。
-pub async fn mark_email_verified<C: ConnectionTrait>(
-    db: &C,
-    user_id: Uuid,
-) -> Result<bool, AuthError> {
+pub async fn mark_email_verified<C: DbConn>(db: &C, user_id: Uuid) -> Result<bool, AuthError> {
+    let db = db.conn();
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -134,11 +136,12 @@ pub async fn mark_email_verified<C: ConnectionTrait>(
 
 /// プロフィールを更新する。戻り値の 2 つ目は、commit の後に呼び出し側が消す古い画像のキー。
 pub async fn update_profile(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     changes: ProfileChanges,
     origin: AuditOrigin,
 ) -> Result<(users::Model, Option<String>), AuthError> {
+    let db = db.conn();
     let ProfileChanges {
         username,
         bio,
@@ -227,12 +230,13 @@ pub async fn update_profile(
 
 /// アップロード済みの画像をアバターにする。戻り値の 2 つ目は、呼び出し側が消す古い画像のキー。
 pub async fn set_avatar(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     new_url: String,
     new_key: String,
     origin: AuditOrigin,
 ) -> Result<(users::Model, Option<String>), AppError> {
+    let db = db.conn();
     with_transaction::<_, AppError, _>(db, move |txn| {
         Box::pin(async move {
             // 同時の書き込みの確定を待ってから読み、その時点のキーを古いキーとして消す
@@ -267,10 +271,11 @@ pub async fn set_avatar(
 }
 
 /// 編集者の ID を利用者の概要にする。消えた利用者は落とす
-pub async fn user_summaries<C: ConnectionTrait>(
+pub async fn user_summaries<C: DbConn>(
     db: &C,
     ids: impl IntoIterator<Item = Uuid>,
 ) -> Result<HashMap<Uuid, UserSummary>, AppError> {
+    let db = db.conn();
     let ids: Vec<Uuid> = ids.into_iter().collect();
     if ids.is_empty() {
         return Ok(HashMap::new());

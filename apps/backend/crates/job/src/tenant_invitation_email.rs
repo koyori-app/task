@@ -42,16 +42,19 @@ impl TenantInvitationEmailJob {
     }
 }
 
-pub type TenantInvitationEmailStorage = PostgresStorage<TenantInvitationEmailJob>;
+pub type TenantInvitationEmailStorage = crate::JobStorage<TenantInvitationEmailJob>;
 
-pub fn build_storage(pool: &PgPool, _settings: &Settings) -> TenantInvitationEmailStorage {
+pub fn build_storage(
+    pool: &PgPool,
+    _settings: &Settings,
+) -> PostgresStorage<TenantInvitationEmailJob> {
     PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
 /// ワーカーの世代ごとに作り直す（通知の接続は世代ごとに張る）。
 pub fn worker_backend(
-    storage: &TenantInvitationEmailStorage,
+    storage: &PostgresStorage<TenantInvitationEmailJob>,
 ) -> crate::WorkerBackend<TenantInvitationEmailJob> {
     crate::worker_backend(storage, Duration::from_secs(2))
 }
@@ -61,7 +64,7 @@ pub async fn setup(
     settings: &Settings,
 ) -> Result<Arc<TenantInvitationEmailStorage>, anyhow::Error> {
     PostgresStorage::setup(pool).await?;
-    Ok(Arc::new(build_storage(pool, settings)))
+    Ok(Arc::new(crate::JobStorage(build_storage(pool, settings))))
 }
 
 /// 招待の行を書いたトランザクションのまま送信ジョブを積み、まとめて確定する。
@@ -130,14 +133,14 @@ async fn record_audit_in(
 /// 招待を発行する。同じ宛先の保留中の招待があれば、ロール・招待者・期限を更新して世代を上げる
 /// （前のリンクは通らなくなる）。送信ジョブも同じトランザクションで積む。招待の id を返す。
 pub async fn issue_and_enqueue(
-    pool: &PgPool,
+    pool: &crate::JobPool,
     tenant_id: Uuid,
     email: &str,
     role: &TenantRole,
     invited_by: Uuid,
     origin: AuditOrigin,
 ) -> Result<Uuid, anyhow::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.0.begin().await?;
     lock_tenant_in(&mut tx, tenant_id).await?;
     let (id, generation): (String, i32) = sqlx::query_as(
         "INSERT INTO tenant_invitations
@@ -180,13 +183,13 @@ pub async fn issue_and_enqueue(
 /// 同じトランザクションで積む。招待者は送り直した人に替える（元の招待者が外されていても、
 /// 送り直した招待が使えるように）。招待がそのテナントに無ければ `false`。
 pub async fn resend_and_enqueue(
-    pool: &PgPool,
+    pool: &crate::JobPool,
     tenant_id: Uuid,
     invitation_id: Uuid,
     resent_by: Uuid,
     origin: AuditOrigin,
 ) -> Result<bool, anyhow::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.0.begin().await?;
     lock_tenant_in(&mut tx, tenant_id).await?;
     let resent: Option<(i32, String, String)> = sqlx::query_as(
         "UPDATE tenant_invitations

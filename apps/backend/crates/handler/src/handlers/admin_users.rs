@@ -14,11 +14,11 @@ use axum::{
 use axum_valid::Valid;
 use payload::admin_users::*;
 use payload::users::UserResponse;
-use sea_orm::prelude::Uuid;
 use service::auth::generate_email_verification_token;
 use service::email::normalize_email;
 use service::password_reset;
 use service::password_reset_delivery;
+use uuid::Uuid;
 
 // 本体は service にある。統合テストがこのパスで使う
 pub use service::admin_users::ensure_not_last_admin;

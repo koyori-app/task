@@ -1,5 +1,6 @@
 //! タスクの共通ロジック。
 
+use crate::db_handle::DbConn;
 use chrono::NaiveDate;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
@@ -303,11 +304,12 @@ pub async fn find_similar(
 }
 
 /// 表示用のテナント ID とプロジェクトキーから、両方の ID を引く。見つからなければ `NotFound`。
-pub async fn find_project_by_display_ids<C: ConnectionTrait>(
+pub async fn find_project_by_display_ids<C: DbConn>(
     db: &C,
     display_id: &str,
     project_key: &str,
 ) -> Result<(Uuid, Uuid), AppError> {
+    let db = db.conn();
     let tenant = entity::tenants::Entity::find()
         .filter(entity::tenants::Column::DisplayId.eq(display_id))
         .one(db)
@@ -322,12 +324,13 @@ pub async fn find_project_by_display_ids<C: ConnectionTrait>(
 }
 
 /// パスの `id`（UUID か `KEY-N`）からタスクを引く。見つからなければ `NotFound`。
-pub async fn resolve_task<C: ConnectionTrait>(
+pub async fn resolve_task<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
     id_str: &str,
 ) -> Result<tasks::Model, AppError> {
+    let db = db.conn();
     if let Ok(uuid) = id_str.parse::<Uuid>() {
         return tasks::Entity::find_by_id(uuid)
             .filter(tasks::Column::ProjectId.eq(project_id))
@@ -358,10 +361,11 @@ pub async fn resolve_task<C: ConnectionTrait>(
 
 /// タスクを 1 件、1 トランザクションで作る。
 pub async fn create_task(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     ctx: &CreateTaskContext,
     payload: CreateTaskRequest,
 ) -> Result<tasks::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let model = create_task_in_txn(&txn, ctx, payload).await?;
     txn.commit().await?;
@@ -371,10 +375,11 @@ pub async fn create_task(
 /// 複数のタスクを 1 トランザクションで作る（入力と同じ順）。1 件でも失敗したら全件を戻し、
 /// `tasks[i]: 理由` の 400 にする。
 pub async fn bulk_create_tasks(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     ctx: &CreateTaskContext,
     payload: BulkCreateTasksRequest,
 ) -> Result<Vec<tasks::Model>, AppError> {
+    let db = db.conn();
     let project_id = ctx.project_id;
     let txn = db.begin().await?;
     // ロック順は単体作成と同じ「カウンター → sprint」。sprint は UUID 昇順でまとめて取り、
@@ -422,12 +427,13 @@ pub fn bulk_error_reason(err: &AppError) -> String {
 }
 
 /// タスクをソフト削除する。作成者かテナントのオーナー・`Admin` だけが消せる。
-pub async fn delete_task<C: ConnectionTrait>(
+pub async fn delete_task<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     task: tasks::Model,
     actor_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     if task.created_by != actor_id && !is_tenant_admin(db, tenant_id, actor_id).await? {
         return Err(AppError::Forbidden);
     }
@@ -441,11 +447,12 @@ pub async fn delete_task<C: ConnectionTrait>(
 /// 判定はロックして読んだ行で行い、既に求める状態なら何も書かずにその行を返す
 /// （同時に 2 本来ても履歴は 1 行）。読んだ後に削除されていれば 404。
 pub async fn set_archived(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     task: tasks::Model,
     actor_id: Uuid,
     archived: bool,
 ) -> Result<tasks::Model, AppError> {
+    let db = db.conn();
     let ctx = TaskEventContext {
         project_id: task.project_id,
         task_id: task.id,
