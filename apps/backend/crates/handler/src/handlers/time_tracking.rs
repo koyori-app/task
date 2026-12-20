@@ -1,5 +1,5 @@
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
 use crate::openapi::CrudErrors;
@@ -187,6 +187,7 @@ pub async fn get_time_summary(
     ),
     responses(
         (status = 201, description = "開始されたタイマー", body = TaskTimerResponse),
+        (status = 409, description = "このタスクで自分のタイマーがすでに動いている", body = ServerError),
         CrudErrors,
     )
 )]
@@ -216,6 +217,7 @@ pub async fn start_timer(
     ),
     responses(
         (status = 200, description = "生成されたログ", body = TimeLogResponse),
+        (status = 409, description = "このタスクで自分のタイマーが動いていない", body = ServerError),
         CrudErrors,
     )
 )]

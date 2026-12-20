@@ -43,6 +43,7 @@ async fn require_project_manager<C: sea_orm::ConnectionTrait>(
     request_body = CreateProjectRequest,
     responses(
         (status = 201, description = "作成されたプロジェクト", body = ProjectResponse),
+        (status = 409, description = "指定したキーがすでに使われている、または空いているキーを作れなかった", body = ServerError),
         CrudErrors,
     )
 )]

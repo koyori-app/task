@@ -362,6 +362,7 @@ pub async fn list_task_attachments(
             description = "本文から付いていた添付（`source = body`）を手動へ昇格した",
             body = TaskAttachmentResponse
         ),
+        (status = 409, description = "すでに手動で添付済み、または本文の保存と競合した", body = ServerError),
         CrudErrors,
     )
 )]

@@ -8,7 +8,7 @@ use axum_valid::Valid;
 use sea_orm::prelude::Uuid;
 
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use entity::tasks;
@@ -84,6 +84,7 @@ pub async fn list_tasks(
     request_body = CreateTaskRequest,
     responses(
         (status = 201, description = "作成されたタスク", body = TaskDetailResponse),
+        (status = 409, description = "完了済みのスプリントを指定した、または担当者が全員完了していないのに完了のステータスを指定した", body = ServerError),
         CrudErrors,
     )
 )]
@@ -262,6 +263,7 @@ async fn find_task_by_display_ids(
     request_body = UpdateTaskRequest,
     responses(
         (status = 200, description = "更新後のタスク", body = TaskDetailResponse),
+        (status = 409, description = "完了済みのスプリントを指定した、親が自分自身か子孫になる、または担当者が全員完了していないのに完了のステータスへ移そうとした", body = ServerError),
         CrudErrors,
     )
 )]
@@ -430,6 +432,7 @@ pub async fn list_assignees(
     request_body = AddAssigneeRequest,
     responses(
         (status = 201, description = "追加された担当者", body = TaskAssigneeResponse),
+        (status = 409, description = "すでに担当者として登録済み", body = ServerError),
         CrudErrors,
     )
 )]
@@ -535,6 +538,7 @@ pub async fn remove_assignee(
     ),
     responses(
         (status = 200, description = "更新後のタスク", body = TaskDetailResponse),
+        (status = 409, description = "`require_all_assignees_done` が off（`completion-not-required`）、または最後の 1 人の完了でタスクを移す既定の完了ステータスが無いか完了の区分でない", body = ServerError),
         CrudErrors,
     )
 )]
@@ -580,6 +584,7 @@ pub async fn complete_assignee(
     ),
     responses(
         (status = 200, description = "更新後のタスク", body = TaskDetailResponse),
+        (status = 409, description = "`require_all_assignees_done` が off（`completion-not-required`）、またはタスクが完了済み（`task-already-done`）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -647,6 +652,7 @@ pub async fn list_relations(
     request_body = AddRelationRequest,
     responses(
         (status = 201, description = "追加された依存関係", body = TaskRelationResponse),
+        (status = 409, description = "依存関係が循環する、またはすでに登録済み", body = ServerError),
         CrudErrors,
     )
 )]

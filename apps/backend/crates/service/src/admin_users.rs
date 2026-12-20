@@ -182,7 +182,7 @@ pub async fn list_users<C: ConnectionTrait>(db: &C) -> Result<Vec<users::Model>,
     Ok(users::Entity::find().all(db).await?)
 }
 
-/// 人間の利用者を作る。メール・ユーザー名が重なれば `Conflict`。
+/// 人間の利用者を作る。メールアドレスが重なれば `Conflict`。
 pub async fn create_user<C: ConnectionTrait>(
     db: &C,
     payload: AdminCreateUserRequest,
