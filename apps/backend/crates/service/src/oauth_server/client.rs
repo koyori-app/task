@@ -476,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn default_allowlist_takes_the_five_known_clients() {
+    fn default_allowlist_takes_the_known_clients() {
         let settings = test_settings("https://app.example.com", "");
         for id in common::settings::DEFAULT_OAUTH_ALLOWED_CLIENT_IDS {
             assert!(client_is_allowed(&settings, id), "{id}");
@@ -741,7 +741,7 @@ mod tests {
         ));
     }
 
-    // 2026-12-21 に取得した Hermes Agent の文書（取得したままの形）
+    // 2026-12-21 に取得した Hermes Agent の文書（取得したままの形）。旧い版の URL
     const HERMES_AGENT: &str = r#"{
   "client_id": "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json",
   "client_name": "Hermes Agent",
@@ -765,21 +765,46 @@ mod tests {
   ]
 }"#;
 
-    #[test]
-    fn hermes_agent_document_is_accepted_with_its_ten_loopback_callbacks() {
-        let id = "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json";
+    // 2026-12-20T17:57:09Z（UTC）に取得した Hermes Agent の文書（取得したままの形）。新しい版の URL
+    const HERMES_AGENT_NEW: &str = r#"{
+  "client_id": "https://hermesagent.com/oauth/client-metadata.json",
+  "client_name": "Hermes Agent",
+  "client_uri": "https://hermesagent.com",
+  "logo_uri": "https://hermesagent.com/assets/hermes-agent/icon.png",
+  "application_type": "native",
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none",
+  "redirect_uris": [
+    "http://127.0.0.1:27890/callback",
+    "http://localhost:27890/callback",
+    "http://127.0.0.1:27891/callback",
+    "http://localhost:27891/callback",
+    "http://127.0.0.1:27892/callback",
+    "http://localhost:27892/callback",
+    "http://127.0.0.1:27893/callback",
+    "http://localhost:27893/callback",
+    "http://127.0.0.1:27894/callback",
+    "http://localhost:27894/callback"
+  ]
+}"#;
+
+    /// Hermes Agent の文書が、既定の許可と検証を通り、10 本の loopback の戻り先を持つこと。
+    fn assert_hermes_agent_document(id: &str, body: &str, client_uri: &str) {
         assert!(validate_client_id_url(id).is_ok());
         assert!(client_is_allowed(
             &test_settings("https://app.example.com", ""),
             id
         ));
         // application_type は読まないので、native でも断らない
-        let metadata = validate_document(id, HERMES_AGENT.as_bytes()).expect("Hermes Agent");
+        let metadata = validate_document(id, body.as_bytes()).expect("Hermes Agent");
         assert_eq!(metadata.client_name, "Hermes Agent");
-        assert_eq!(
-            metadata.client_uri.as_deref(),
-            Some("https://hermes-agent.nousresearch.com")
-        );
+        assert_eq!(metadata.client_uri.as_deref(), Some(client_uri));
         assert!(metadata.allow_refresh);
         let mut expected = Vec::new();
         for port in 27890..=27894 {
@@ -811,6 +836,24 @@ mod tests {
             &metadata.redirect_uris,
             "http://[::1]:27890/callback"
         ));
+    }
+
+    #[test]
+    fn hermes_agent_document_is_accepted_with_its_ten_loopback_callbacks() {
+        assert_hermes_agent_document(
+            "https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json",
+            HERMES_AGENT,
+            "https://hermes-agent.nousresearch.com",
+        );
+    }
+
+    #[test]
+    fn hermes_agent_new_document_is_accepted_with_its_ten_loopback_callbacks() {
+        assert_hermes_agent_document(
+            "https://hermesagent.com/oauth/client-metadata.json",
+            HERMES_AGENT_NEW,
+            "https://hermesagent.com",
+        );
     }
 
     fn special(raw: &str) -> bool {

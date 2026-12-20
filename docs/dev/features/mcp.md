@@ -110,12 +110,12 @@ backend は `client_id` の URL からメタデータの文書を取り、`clien
 
 | 値 | 受けるクライアント |
 |---|---|
-| 未設定、空文字 | 既定の 5 つ |
+| 未設定、空文字 | 既定の 6 つ |
 | `*` | 任意の https の `client_id` |
 | `none` | なし。新しい同意も、既存の許可も止まる |
-| それ以外 | 書いた `client_id` だけ。既定の 5 つは含まない |
+| それ以外 | 書いた `client_id` だけ。既定の 6 つは含まない |
 
-既定の 5 つは次のとおりである。
+既定の 6 つは次のとおりである。
 
 | クライアント | `client_id` | 戻り先 |
 |---|---|---|
@@ -123,7 +123,8 @@ backend は `client_id` の URL からメタデータの文書を取り、`clien
 | Claude Code | `https://claude.ai/oauth/claude-code-client-metadata` | loopback |
 | ChatGPT | `https://chatgpt.com/oauth/client.json` | https |
 | Codex CLI | `https://chatgpt.com/oauth/codex/client.json` | loopback |
-| Hermes Agent | `https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json` | loopback |
+| Hermes Agent（旧い版でログインした接続） | `https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json` | loopback |
+| Hermes Agent | `https://hermesagent.com/oauth/client-metadata.json` | loopback |
 
 本番の compose は、`.env` に書いた `OAUTH_ALLOWED_CLIENT_IDS` を backend に渡す。
 一覧から外したクライアントの許可は、backend を再起動した時点で使えなくなる。一覧に戻せば、期限の内の許可は再び使える。
@@ -554,7 +555,7 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 - 同じクライアントで接続し直すと、古い許可が期限まで一覧に残り、同じ名前が並ぶ。作成日時は持たないので、最終使用と期限で見分ける
 - パスワードの再設定や一括失効などで取り消した許可の `oauth_tokens` の行は、利用者を削除するまで残る
 - リフレッシュトークンの再利用は猶予なく許可を取り消すので、応答が届かなかった再送や、同時の更新でも、接続し直しになる
-- Codex の IDE 拡張とクラウドの Codex が、どの `client_id` で接続するかは確かめていない。既定の 5 つと違えば、`OAUTH_ALLOWED_CLIENT_IDS` に足す
+- Codex の IDE 拡張とクラウドの Codex が、どの `client_id` で接続するかは確かめていない。既定の 6 つと違えば、`OAUTH_ALLOWED_CLIENT_IDS` に足す
 - claude.ai、ChatGPT、Codex からの実際の接続は確かめていない
 - Claude Code から PAT で接続すること（`.mcp.json` の `headers` と、local スコープの上書きの両方）は確かめていない
 - このリポジトリの `.mcp.json` で、Claude Code のクラウド環境から接続できるかは確かめていない
@@ -606,3 +607,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-12-02 | 依存関係のツールを 3 個足す（TASK-616） | REST API にある一覧、追加、削除を、CLI と MCP からも行えるようにする。`target` は `KEY-N` でも受ける。相手は同じプロジェクトに限るので、プロジェクトの一覧からではなく `task` のプロジェクトの中で引く |
 | 2026-12-07 | `submit_review` の `head_sha` は 64 桁（SHA-256 の repo）も受ける（TASK-129） | 規則は API と同じ `common::validation::COMMIT_SHA_REGEX` を使い、断る文面も CLI と同じ句（`COMMIT_SHA_EXPECTED`）にする |
 | 2026-12-21 | 既定の許可の一覧に Hermes Agent を足す | 文書は Claude Code・Codex CLI と同じ型（`none` の公開クライアントで、戻り先は loopback の http）で、今の検証をそのまま通る。既定に無いと、運用者が一覧を書くまで接続できない |
+| 2026-12-21 | Hermes Agent の新しい URL（`hermesagent.com`）も既定に足し、旧い URL も残す | Hermes Agent は新しい版で `client_id` の URL を移した。旧い URL は、旧い版で済ませたログインを使い続ける時に使われるので、外すとその接続が止まる。新しい文書も、戻り先と認証方式は旧い文書と同じで、今の検証をそのまま通る |
