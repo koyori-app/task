@@ -88,8 +88,7 @@ function setRequire2fa(enabled: boolean) {
     'require-2fa',
     async () => {
       const updated = await require2faMutation.mutateAsync({
-        // openapi.json のこの API に path の引数が無く、型が `undefined` になる
-        params: { path: { tenant_id: tenantId } as never },
+        params: { path: { tenant_id: tenantId } },
         body: { enabled },
       });
       await updateCachedList(tenantId, updated.require_2fa);
