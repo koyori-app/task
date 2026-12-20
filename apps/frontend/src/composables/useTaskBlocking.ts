@@ -33,8 +33,13 @@ export type UseTaskBlockingParams = {
   enabled?: MaybeRefOrGetter<boolean>;
 };
 
-function addErrorMessage(status: number | undefined) {
-  if (status === 409) return '循環する関係や同じ関係は設定できません';
+/** 409 の本文が `conflict` なら循環・重複。それ以外は、ほかの更新と重なってやり直しを使い切った */
+function addErrorMessage(status: number | undefined, message: unknown) {
+  if (status === 409) {
+    return message === 'conflict'
+      ? '循環する関係や同じ関係は設定できません'
+      : 'ほかの更新と重なりました。もう一度お試しください';
+  }
   if (status === 404) return 'タスクが見つかりません。削除された可能性があります';
   return 'ブロック関係を更新できませんでした';
 }
@@ -121,7 +126,8 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
       const result = await request(tracked.next());
       if (result.error) {
         tracked.fail();
-        return { scope, status: result.response.status };
+        const message = (result.error as { message?: unknown } | null)?.message;
+        return { scope, status: result.response.status, message };
       }
       const refresh = invalidateAfterMutation(scope);
       tracked.done();
@@ -143,7 +149,7 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
     pending.value = true;
     mutationError.value = null;
     try {
-      const { status } = await send((headers) =>
+      const { status, message } = await send((headers) =>
         fetchClient.POST(TASK_RELATIONS_PATH, {
           params: { path: path.value },
           body: { type, target_task_id: targetTaskId },
@@ -151,7 +157,7 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
         }),
       );
       if (status !== null) {
-        reportError(generation, addErrorMessage(status));
+        reportError(generation, addErrorMessage(status, message));
         return false;
       }
       return true;

@@ -652,7 +652,7 @@ pub async fn list_relations(
     request_body = AddRelationRequest,
     responses(
         (status = 201, description = "追加された依存関係", body = TaskRelationResponse),
-        (status = 409, description = "依存関係が循環する、またはすでに登録済み", body = ServerError),
+        (status = 409, description = "依存関係が循環する、すでに登録済み、またはほかの更新と重なり、やり直しても確定できなかった", body = ServerError),
         CrudErrors,
     )
 )]
