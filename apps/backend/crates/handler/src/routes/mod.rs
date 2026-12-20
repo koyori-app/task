@@ -22,6 +22,36 @@ pub mod tenants;
 pub mod users;
 pub mod webhooks;
 
+/// `RequestBodyLimitLayer` を掛け、そのルートの全操作に 413 を宣言する。このレイヤーは本文を読まない
+/// 操作（GET など）でも、Content-Length が上限を超えればハンドラーの前に 413 を返す。本文の形
+/// （ServerError）は `openapi::register_schemas` が足す（TASK-805）
+pub(crate) fn limit_body(
+    mut router: OpenApiRouter<AppState>,
+    limit: usize,
+) -> OpenApiRouter<AppState> {
+    for item in router.get_openapi_mut().paths.paths.values_mut() {
+        let ops = [
+            &mut item.get,
+            &mut item.put,
+            &mut item.post,
+            &mut item.delete,
+            &mut item.patch,
+        ];
+        for op in ops.into_iter().flatten() {
+            op.responses
+                .responses
+                .entry("413".to_string())
+                .or_insert_with(|| {
+                    utoipa::openapi::ResponseBuilder::new()
+                        .description("本文が上限を超えています")
+                        .build()
+                        .into()
+                });
+        }
+    }
+    router.layer(tower_http::limit::RequestBodyLimitLayer::new(limit))
+}
+
 pub fn create_routes() -> OpenApiRouter<AppState> {
     // ドライブはユーザーがアップロードしたファイルをそのまま配信するため、
     // ブラウザの MIME スニッフィング（application/octet-stream を HTML と解釈する等）を全経路で止める。
@@ -60,6 +90,9 @@ pub fn create_routes() -> OpenApiRouter<AppState> {
                 ),
         )
         // レイヤーは登録済みのルートにのみ適用されるため、nest の後に付ける。
+        .layer(axum::middleware::map_response(
+            crate::middlewares::input_rejection::rejection_as_json,
+        ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -168,11 +201,9 @@ mod tests {
             "disconnect_connection",
             "flush_collab",
             "get_review_summary",
-            "github_callback",
             "import_forgejo_issues",
             "import_github_issues",
             "import_gitlab_issues",
-            "import_labels",
             "init_collab",
             "link_task_pull_request",
             "list_connections",
@@ -200,7 +231,6 @@ mod tests {
             "update_custom_field",
             "update_folder",
             "update_label",
-            "update_notification_settings",
             "update_project_member",
             "update_review_finding_content",
             "update_review_finding_state",
@@ -258,9 +288,7 @@ mod tests {
             "400 を返すのに応答に宣言していない（または operationId が変わった）: {missing:?}"
         );
 
-        // `Valid` と `Query` の拒否は text/plain の文字列で、`AppError` の 400 だけが JSON の ServerError。
-        // 検証の経路しか無い操作に JSON を、service の 400 もある操作に text だけを宣言しない
-        let text_only = std::collections::BTreeSet::from(["create_tenant", "update_tenant"]);
+        // 検証の失敗も `AppError` の 400 も、本文は ServerError の JSON（TASK-799）
         for item in doc["paths"].as_object().expect("paths object").values() {
             for op in item.as_object().into_iter().flat_map(|o| o.values()) {
                 let Some(id) = op["operationId"]
@@ -273,55 +301,163 @@ mod tests {
                     .as_object()
                     .expect("400 content");
                 let types: Vec<_> = content.keys().map(String::as_str).collect();
-                let want: &[&str] = if text_only.contains(id) {
-                    &["text/plain"]
-                } else {
-                    &["application/json", "text/plain"]
-                };
-                assert_eq!(types, want, "{id} の 400 の content type");
-                assert_eq!(content["text/plain"]["schema"]["type"], "string", "{id}");
-                if let Some(json) = content.get("application/json") {
-                    assert_eq!(
-                        json["schema"]["$ref"], "#/components/schemas/ServerError",
-                        "{id}"
-                    );
-                }
+                assert_eq!(types, ["application/json"], "{id} の 400 の content type");
+                assert!(
+                    accepts_server_error(&content["application/json"]["schema"]),
+                    "{id} の 400 が ServerError でない"
+                );
             }
         }
     }
 
-    /// `Valid<…>` で本文・クエリを検証するハンドラーは、検証に落ちると axum-valid が
-    /// text/plain の 400 を返す。ハンドラーのソースから `Valid` の抽出を拾い、その操作が
-    /// text/plain の 400 を宣言していることを確かめる（TASK-798）。一覧を手で保たない
-    #[test]
-    fn valid_extractors_declare_400() {
-        // 検証の規則が 1 つも無い型（`Valid` が落ちない）の操作。text/plain の 400 を宣言しない。
-        // 型に `#[validate]` を足したら、400 を宣言してここから外す（このテストは足し忘れを拾わない）
-        let ruleless = std::collections::BTreeSet::from([
-            "add_member",
-            "add_project_member",
-            "attach_task_file",
-            "revoke_all_personal_tokens",
-            "set_tenant_require_2fa",
-            "update_project_member",
-            "update_user",
-        ]);
+    /// 400 の JSON の schema が ServerError を受けるか。`#[to_schema]` の宣言は中身を展開するので、
+    /// `$ref` のほか `message` だけを持つ object も ServerError とみなす。anyOf はどれかが受ければよい。
+    /// oneOf は受けない（ServerError に重なる型と並べると、両方に合う本文が仕様違反になる）
+    fn accepts_server_error(schema: &serde_json::Value) -> bool {
+        if let Some(items) = schema["anyOf"].as_array() {
+            return items.iter().any(accepts_server_error);
+        }
+        schema["$ref"] == "#/components/schemas/ServerError"
+            || (schema["type"] == "object"
+                && schema["properties"]
+                    .as_object()
+                    .is_some_and(|p| p.len() == 1 && p["message"]["type"] == "string"))
+    }
 
-        let (_, openapi) = OpenApiRouter::<crate::AppState>::new()
+    /// 入力（本文・パス・クエリ）を読む操作は、読めない入力に ServerError の JSON の 400 を返す
+    /// （`middlewares::input_rejection`）。`register_schemas` を通した文書で、その操作がすべて
+    /// 400 を JSON で宣言し、text/plain の 400 がどこにも無いことを確かめる（TASK-799）。
+    /// `Valid<…>` を使うハンドラーはソースから拾い、宣言から入力が抜けて一括の 400 を逃していないかも
+    /// 見る（TASK-798）。一覧を手で保たない
+    ///
+    /// 本文を読む操作は、上限を超えた本文に ServerError の JSON の 413 を返す（TASK-805）。
+    /// `requestBody` を持つ操作と、本文を読む抽出器（`Json` / `Form` / `Multipart` / `Bytes` /
+    /// `String` / `Request`）をソースから拾った操作が、どれも 413 を JSON で宣言していることも見る
+    #[test]
+    fn input_reading_operations_declare_json_400() {
+        let (_, mut openapi) = OpenApiRouter::<crate::AppState>::new()
             .merge(create_routes())
             .split_for_parts();
+        crate::openapi::register_schemas(&mut openapi);
         let doc = serde_json::to_value(&openapi).expect("serialize openapi");
         let mut ops = std::collections::BTreeMap::new();
-        for item in doc["paths"].as_object().expect("paths object").values() {
+        let mut missing = Vec::new();
+        for (path, item) in doc["paths"].as_object().expect("paths object") {
             for op in item.as_object().into_iter().flat_map(|o| o.values()) {
-                if let Some(id) = op["operationId"].as_str() {
-                    ops.insert(id.to_string(), op.clone());
+                let Some(id) = op["operationId"].as_str() else {
+                    continue;
+                };
+                ops.insert(id.to_string(), op.clone());
+                let bad_request = &op["responses"]["400"]["content"];
+                assert!(
+                    bad_request["text/plain"].is_null(),
+                    "{id} が text/plain の 400 を宣言している"
+                );
+                let reads_input = path.contains('{')
+                    || !op["requestBody"].is_null()
+                    || !op["responses"]["413"].is_null()
+                    || op["parameters"].as_array().is_some_and(|p| !p.is_empty());
+                if reads_input && !accepts_server_error(&bad_request["application/json"]["schema"])
+                {
+                    missing.push(id.to_string());
+                }
+                let too_large = &op["responses"]["413"]["content"];
+                assert!(
+                    too_large["text/plain"].is_null(),
+                    "{id} が text/plain の 413 を宣言している"
+                );
+                if !op["requestBody"].is_null()
+                    && !accepts_server_error(&too_large["application/json"]["schema"])
+                {
+                    missing.push(format!("{id}（413）"));
                 }
             }
         }
+        // 走査が壊れて何も見ないと、以降の検査は素通りしてしまう
+        assert!(ops.len() > 200, "操作を拾えていない: {}", ops.len());
+        assert!(
+            missing.is_empty(),
+            "入力を読むのに ServerError の 400（本文なら 413 も）を宣言していない: {missing:?}"
+        );
+
+        // タスク一覧の 400 は、条件式の誤り（`TaskQueryErrorResponse`）と抽出器の拒否（ServerError）の
+        // どちらの本文も受ける
+        let list_tasks = &ops["list_tasks"]["responses"]["400"]["content"]["application/json"];
+        for body in [
+            serde_json::json!({"message": "invalid-task-query", "errors": []}),
+            serde_json::json!({"message": "Failed to deserialize query string"}),
+        ] {
+            let accepted = list_tasks["schema"]["anyOf"]
+                .as_array()
+                .expect("list_tasks の 400 が anyOf でない")
+                .iter()
+                .any(|item| {
+                    let name = item["$ref"].as_str().expect("$ref").rsplit('/').next();
+                    let schema = &doc["components"]["schemas"][name.expect("name")];
+                    let object = body.as_object().expect("object");
+                    schema["required"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .all(|key| object.contains_key(key.as_str().expect("key")))
+                        && (schema["additionalProperties"] != false
+                            || object.keys().all(|k| !schema["properties"][k].is_null()))
+                });
+            assert!(accepted, "list_tasks の 400 が {body} を受けない");
+        }
+
+        // `RequestBodyLimitLayer` は本文を読まない操作でも Content-Length で 413 を返す。掛けるのは
+        // 全操作に 413 を宣言する `limit_body` だけにする
+        let routes_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/routes");
+        let mut layered = 0;
+        for entry in std::fs::read_dir(&routes_dir).expect("read routes dir") {
+            let path = entry.expect("dir entry").path();
+            let src = std::fs::read_to_string(&path).expect("read");
+            let count = src
+                .matches(concat!("RequestBodyLimitLayer", "::new("))
+                .count();
+            if path.ends_with("mod.rs") {
+                layered += count;
+            } else {
+                assert_eq!(
+                    count, 0,
+                    "{path:?} が limit_body を通さずに上限を掛けている"
+                );
+            }
+        }
+        assert_eq!(
+            layered, 1,
+            "limit_body の外で RequestBodyLimitLayer を掛けている"
+        );
+        let (_, drive) = drive::tenant_drive_routes().split_for_parts();
+        let drive = serde_json::to_value(&drive).expect("serialize drive");
+        let mut limited = Vec::new();
+        for item in drive["paths"].as_object().expect("paths object").values() {
+            for op in item.as_object().into_iter().flat_map(|o| o.values()) {
+                limited.push(op["operationId"].as_str().expect("operationId"));
+            }
+        }
+        // 本文を読まない操作（GET の一覧・共同編集の状態など）を含めて拾えていること
+        assert!(
+            limited.contains(&"get_collab_state") && limited.contains(&"list_files"),
+            "{limited:?}"
+        );
+        let missing: Vec<_> = limited
+            .iter()
+            .filter(|id| {
+                !accepts_server_error(
+                    &ops[**id]["responses"]["413"]["content"]["application/json"]["schema"],
+                )
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "上限のレイヤーが効くのに ServerError の 413 を宣言していない: {missing:?}"
+        );
 
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/handlers");
         let mut found = Vec::new();
+        let mut body_readers = Vec::new();
         for entry in std::fs::read_dir(&dir).expect("read handlers dir") {
             let path = entry.expect("dir entry").path();
             if path.extension().is_none_or(|ext| ext != "rs") {
@@ -336,36 +472,66 @@ mod tests {
                 let name = &sig["pub async fn ".len()..sig.find('(').expect("fn (")];
                 // 属性の範囲は、直前の関数のものを拾わないよう前の関数の末尾以降に限る
                 let attr = attr.rfind("\n}\n").map_or(attr, |end| &attr[end..]);
+                let id = attr
+                    .split_once("operation_id = \"")
+                    .map_or(name, |(_, tail)| tail.split('"').next().expect("id"));
                 if sig.contains("Valid<") {
-                    let id = attr
-                        .split_once("operation_id = \"")
-                        .map_or(name, |(_, tail)| tail.split('"').next().expect("id"));
                     found.push(id.to_string());
+                }
+                // 戻り値の `Json<…>` を拾わないよう、引数だけを見る
+                let args = &sig[..sig.rfind(") ->").unwrap_or(sig.len())];
+                let reads_body = [
+                    "Json<",
+                    "Form<",
+                    "Multipart",
+                    ": Bytes",
+                    ": String,",
+                    ": Request,",
+                ]
+                .iter()
+                .any(|t| args.contains(t));
+                if attr.contains("#[utoipa::path(") && reads_body {
+                    body_readers.push(id.to_string());
                 }
                 rest = &rest[at + "pub async fn ".len()..];
             }
         }
         // 走査が壊れて何も拾わないと、以降の検査は素通りしてしまう
         assert!(found.len() > 50, "Valid の抽出を拾えていない: {found:?}");
-
-        let mut missing = Vec::new();
-        for id in &found {
-            let op = ops
-                .get(id)
-                .unwrap_or_else(|| panic!("{id} が OpenAPI に無い"));
-            let text = &op["responses"]["400"]["content"]["text/plain"];
-            if ruleless.contains(id.as_str()) {
-                assert!(
-                    text.is_null(),
-                    "{id} は検証の規則が無いのに text/plain の 400 を宣言している"
-                );
-            } else if text["schema"]["type"] != "string" {
-                missing.push(id);
-            }
-        }
+        assert!(
+            body_readers.len() > 80,
+            "本文を読む抽出を拾えていない: {body_readers:?}"
+        );
+        let missing: Vec<_> = body_readers
+            .iter()
+            .filter(|id| {
+                let op = ops
+                    .get(id.as_str())
+                    .unwrap_or_else(|| panic!("{id} が OpenAPI に無い"));
+                !accepts_server_error(
+                    &op["responses"]["413"]["content"]["application/json"]["schema"],
+                )
+            })
+            .collect();
         assert!(
             missing.is_empty(),
-            "Valid で検証するのに text/plain の 400 を宣言していない: {missing:?}"
+            "本文を読むのに ServerError の 413 を宣言していない: {missing:?}"
+        );
+
+        let missing: Vec<_> = found
+            .iter()
+            .filter(|id| {
+                let op = ops
+                    .get(id.as_str())
+                    .unwrap_or_else(|| panic!("{id} が OpenAPI に無い"));
+                !accepts_server_error(
+                    &op["responses"]["400"]["content"]["application/json"]["schema"],
+                )
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "Valid で検証するのに ServerError の 400 を宣言していない: {missing:?}"
         );
     }
 
@@ -409,6 +575,44 @@ mod tests {
             offenders.is_empty(),
             "prefix が二重連結されているか /v1 の外に出ています。\n\
              該当ハンドラーの #[utoipa::path] の path を nest 位置からの相対パスに直してください: {offenders:#?}"
+        );
+    }
+
+    /// パスの `{…}` は OpenAPI では `in: path` の引数として宣言が必須。`params(...)` を
+    /// 書き忘れると生成した型が `path?: never` になり、画面が `as never` で呼ぶことになる（TASK-770）。
+    #[test]
+    fn openapi_path_variables_are_declared_as_path_params() {
+        let (_, openapi) = OpenApiRouter::<crate::AppState>::new()
+            .merge(create_routes())
+            .split_for_parts();
+        let doc = serde_json::to_value(&openapi).expect("serialize openapi");
+
+        let mut missing = Vec::new();
+        for (path, item) in doc["paths"].as_object().expect("paths object") {
+            // セグメントの一部だけが変数（`/files/{id}.json` など）でも拾う
+            let vars: Vec<&str> = path
+                .split('{')
+                .skip(1)
+                .filter_map(|s| s.split_once('}').map(|(var, _)| var))
+                .collect();
+            for (method, op) in item.as_object().expect("path item") {
+                let declared: Vec<&str> = op["parameters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["in"] == "path")
+                    .filter_map(|p| p["name"].as_str())
+                    .collect();
+                for var in &vars {
+                    if !declared.contains(var) {
+                        missing.push(format!("{method} {path}: {var}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "パスの変数を params(...) で Path として宣言していない: {missing:#?}"
         );
     }
 }

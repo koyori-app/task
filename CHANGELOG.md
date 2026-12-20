@@ -2,6 +2,53 @@
 
 このファイルは git-cliff（cliff.toml）が生成する。手で編集しない。
 
+## [0.1.74](https://github.com/koyori-app/task/compare/v0.1.73...v0.1.74) - 2026-12-20
+
+タスク更新が同時に走るときの競合を修正し、外部 Issue への書き戻しの重複を減らすとともに、履歴・通知の処理と API のエラー応答の記載を整える
+
+### 修正
+
+- **backend**: ステータスの分類の変更と削除で変わった完了を Issue に書き戻す ([TASK-774](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-774)) ([#1487](https://github.com/koyori-app/task/pull/1487))
+- **backend**: レビューの指摘の繰り延べで作る・畳む・開き直すタスクに履歴・Webhook・通知を残す ([TASK-775](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-775)) ([#1488](https://github.com/koyori-app/task/pull/1488))
+- **frontend**: アーカイブの解除と GitLab の Issue の履歴を正しく表示する ([TASK-776](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-776)) ([#1489](https://github.com/koyori-app/task/pull/1489))
+- **backend**: 状態の変わらないアーカイブで履歴を増やさない ([TASK-777](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-777)) ([#1490](https://github.com/koyori-app/task/pull/1490))
+- **backend**: 削除済みのコメントを編集できないようにする ([TASK-778](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-778)) ([#1491](https://github.com/koyori-app/task/pull/1491))
+- **backend**: 削除と重なった返信が削除済みのコメントに付かないようにする ([TASK-779](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-779)) ([#1492](https://github.com/koyori-app/task/pull/1492))
+- **backend**: タスクの移動と分類の変更が重なっても完了の時刻がステータスと食い違わないようにする ([TASK-780](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-780)) ([#1493](https://github.com/koyori-app/task/pull/1493))
+- **backend**: スプリントの完了・割り当て・削除でタスクを ID 順にロックする ([TASK-781](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-781)) ([#1495](https://github.com/koyori-app/task/pull/1495))
+- **backend**: マイルストーンと種別の削除をタスクの更新と重ねてもデッドロックしないようにする ([TASK-782](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-782)) ([#1496](https://github.com/koyori-app/task/pull/1496))
+- **backend**: プロジェクトとテナントの削除が、重なったタスクの保存とデッドロックしないようにする ([TASK-784](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-784)) ([#1497](https://github.com/koyori-app/task/pull/1497))
+- **backend**: 削除済みのタスクが残るステータスを消せるようにする ([TASK-785](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-785)) ([#1498](https://github.com/koyori-app/task/pull/1498))
+- **backend**: PR のマージの通知が結ぶタスクを決まった順で選ぶ ([TASK-786](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-786)) ([#1499](https://github.com/koyori-app/task/pull/1499))
+- **backend**: ステータスの分類の変更と連携の解除・付け替えが Issue のリンク行でデッドロックしないようにする ([TASK-788](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-788)) ([#1502](https://github.com/koyori-app/task/pull/1502))
+- **backend**: 既定のステータスが完了の区分なら、開き直しで担当者の完了を消さない ([TASK-791](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-791)) ([#1504](https://github.com/koyori-app/task/pull/1504))
+- **backend**: 親を変える更新の直列化の失敗とデッドロックをやり直し、使い切ったら 409 にする ([TASK-793](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-793)) ([#1507](https://github.com/koyori-app/task/pull/1507))
+- **backend**: 逆向きのブロック関係の同時追加を 500 ではなく 409 にする ([TASK-796](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-796)) ([#1511](https://github.com/koyori-app/task/pull/1511))
+- **backend**: 書き戻しのスイープが同じ要求のジョブを 5 分ごとに積み増さないようにする ([TASK-797](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-797))（[TASK-803](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-803) を解決） ([#1513](https://github.com/koyori-app/task/pull/1513))
+
+### 性能
+
+- **backend**: ステータスの分類の変更で Issue への書き戻しのジョブをまとめて登録する ([TASK-789](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-789)) ([#1503](https://github.com/koyori-app/task/pull/1503))
+- **backend**: 一括更新・スイープ・PR のマージの効果でも Issue への書き戻しのジョブをまとめて登録する ([TASK-794](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-794)) ([#1508](https://github.com/koyori-app/task/pull/1508))
+
+### リファクタリング
+
+- **backend**: イベントの置き場所を service::events にし、移行前の副作用をテストで固定する ([TASK-714](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-714)) ([#1478](https://github.com/koyori-app/task/pull/1478))
+- タスクの履歴の payload を種別ごとに型付けする ([TASK-715](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-715)) ([#1479](https://github.com/koyori-app/task/pull/1479))
+- **backend**: タスクの項目・担当者・ラベルの変更をイベント経由にする ([TASK-716](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-716)) ([#1480](https://github.com/koyori-app/task/pull/1480))
+- **backend**: タスクの作成・説明文のメンション・関連・版の削除をイベント経由にする ([TASK-716](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-716)) ([#1481](https://github.com/koyori-app/task/pull/1481))
+- **backend**: 連携に由来する履歴をイベント経由にする ([TASK-716](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-716)) ([#1482](https://github.com/koyori-app/task/pull/1482))
+- **backend**: コメントの履歴・通知・Webhook をイベント経由にする ([TASK-717](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-717)) ([#1483](https://github.com/koyori-app/task/pull/1483))
+- **backend**: レビューと PR の通知・Webhook をイベント経由にする ([TASK-718](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-718)) ([#1484](https://github.com/koyori-app/task/pull/1484))
+- **backend**: Issue への書き戻しをイベント経由にし、個別の呼び出しを塞ぐ ([TASK-719](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-719)) ([#1485](https://github.com/koyori-app/task/pull/1485))
+- 通知の payload を種別ごとに型付けする ([TASK-715](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-715))（[TASK-695](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-695) を解決） ([#1486](https://github.com/koyori-app/task/pull/1486))
+
+### ドキュメント
+
+- **backend**: 409 を返す API の OpenAPI に 409 の応答を宣言する ([TASK-792](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-792)) ([#1505](https://github.com/koyori-app/task/pull/1505))
+- **backend**: テナント・プロジェクトの作成・更新とレビューの読み取りの OpenAPI に 400 を宣言する ([TASK-75](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-75)) ([#1509](https://github.com/koyori-app/task/pull/1509))
+- **backend**: 一意制約の違反で 409 を返す API の OpenAPI に 409 を宣言する ([TASK-795](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-795)) ([#1510](https://github.com/koyori-app/task/pull/1510))
+- **backend**: 入力を検証する API の OpenAPI に 400 を宣言する ([TASK-798](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-798)) ([#1514](https://github.com/koyori-app/task/pull/1514))
 ## [0.1.73](https://github.com/koyori-app/task/compare/v0.1.72...v0.1.73) - 2026-12-18
 
 テナントの監査ログと管理者アクセスを追加し、GitLab の変更要求と Discord のレビューメンションに対応するとともに、DB のスキーマと Drive の容量設定を整理する

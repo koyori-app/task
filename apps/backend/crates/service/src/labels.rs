@@ -1,11 +1,18 @@
 //! プロジェクトのラベル。
+//!
+//! # ロックの方針
+//!
+//! インポートと名前の変更は、トランザクションの最初の文で [`lock_names`] を取り、プロジェクト単位で直列にする。
+//! インポートは名前の順に作るか書き、名前の変更は旧名の行を書いてから新しい名前の作成を待つ。重なると、
+//! インポートが新しい名前を作った後に、名前の変更が持つ行を待って輪になる（TASK-806）。advisory は何も持たずに
+//! 待つので、ほかのロックと輪にならない。作成・削除・名前を変えない更新は 1 文で 1 つしか持たないので取らない。
 
 use common::ids::ProjectId;
 use entity::labels;
 use payload::labels::{CreateLabelRequest, ImportConflict, ImportLabelRequest, UpdateLabelRequest};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, TransactionTrait, prelude::Uuid,
+    EntityTrait, QueryFilter, TransactionTrait, prelude::Uuid, sea_query::OnConflict,
 };
 use validator::Validate;
 
@@ -39,15 +46,30 @@ pub async fn create_label<C: ConnectionTrait>(
     .await?)
 }
 
-pub async fn update_label<C: ConnectionTrait>(
-    db: &C,
+/// ラベルのインポートと名前の変更を、プロジェクト単位で直列にする。トランザクションの**最初の文**として呼ぶ。
+async fn lock_names<C: ConnectionTrait>(txn: &C, project_id: ProjectId) -> Result<(), AppError> {
+    common::db::execute_bound(
+        txn,
+        "SELECT pg_advisory_xact_lock(806, hashtext(?))",
+        vec![project_id.to_string().into()],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn update_label(
+    db: &DatabaseConnection,
     project_id: ProjectId,
     id: Uuid,
     payload: UpdateLabelRequest,
 ) -> Result<labels::Model, AppError> {
+    let txn = db.begin().await?;
+    if payload.name.is_some() {
+        lock_names(&txn, project_id).await?;
+    }
     let label = labels::Entity::find_by_id(id)
         .filter(labels::Column::ProjectId.eq(project_id))
-        .one(db)
+        .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
     let mut active: labels::ActiveModel = label.into();
@@ -70,7 +92,9 @@ pub async fn update_label<C: ConnectionTrait>(
     } else if let Some(v) = payload.icon_emoji {
         active.icon_emoji = Set(Some(v));
     }
-    Ok(active.update(db).await?)
+    let label = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(label)
 }
 
 pub async fn delete_label<C: ConnectionTrait>(
@@ -94,41 +118,55 @@ pub async fn import_labels(
     project_id: ProjectId,
     payload: ImportLabelRequest,
 ) -> Result<Vec<labels::Model>, AppError> {
+    use labels::Column;
+    let mut items: Vec<_> = payload.labels.iter().collect();
+    // 同時のインポートが互いの名前を逆の順に入れて待ち合わないよう、名前の順に入れる。
+    // 安定ソートなので、同じ名前の重複は送られた順のまま（上書きでは後の方が残る）
+    items.sort_by(|a, b| a.name.cmp(&b.name));
     let txn = db.begin().await?;
-    for item in &payload.labels {
+    lock_names(&txn, project_id).await?;
+    // 飛ばすときは、今ある名前を先に読んで書かない（既存の名前への無駄な書き込みを省く）。
+    // 名前の変更（`update_label`）とは上の advisory lock で直列になるので、待ちの輪はできない
+    let existing: std::collections::HashSet<String> = match payload.on_conflict {
+        ImportConflict::Skip => labels::Entity::find()
+            .filter(Column::ProjectId.eq(project_id))
+            .all(&txn)
+            .await?
+            .into_iter()
+            .map(|label| label.name)
+            .collect(),
+        ImportConflict::Overwrite => Default::default(),
+    };
+    for item in items {
         item.validate().map_err(|_| AppError::BadRequest)?;
-        let existing = labels::Entity::find()
-            .filter(labels::Column::ProjectId.eq(project_id))
-            .filter(labels::Column::Name.eq(&item.name))
-            .one(&txn)
-            .await?;
-
-        match existing {
-            Some(l) => {
-                if matches!(payload.on_conflict, ImportConflict::Overwrite) {
-                    let mut active: labels::ActiveModel = l.into();
-                    active.color = Set(item.color.clone());
-                    active.description = Set(item.description.clone());
-                    if let Some(icon_emoji) = &item.icon_emoji {
-                        active.icon_emoji = Set(icon_emoji.clone());
-                    }
-                    active.update(&txn).await?;
-                }
-            }
-            None => {
-                labels::ActiveModel {
-                    id: Set(Uuid::new_v4()),
-                    name: Set(item.name.clone()),
-                    description: Set(item.description.clone()),
-                    color: Set(item.color.clone()),
-                    icon_url: Set(None),
-                    project_id: Set(Some(project_id.into())),
-                    icon_emoji: Set(item.icon_emoji.clone().flatten()),
-                }
-                .insert(&txn)
-                .await?;
-            }
+        if existing.contains(&item.name) {
+            continue;
         }
+        // 読んだ後に同時に同じ名前を作った側に負けると一意制約に当たるので、
+        // 衝突は ON CONFLICT で扱う（TASK-801）
+        let mut on_conflict = OnConflict::columns([Column::ProjectId, Column::Name]);
+        let on_conflict = match payload.on_conflict {
+            ImportConflict::Skip => on_conflict.do_nothing().to_owned(),
+            ImportConflict::Overwrite => {
+                let mut update = vec![Column::Color, Column::Description];
+                if item.icon_emoji.is_some() {
+                    update.push(Column::IconEmoji);
+                }
+                on_conflict.update_columns(update).to_owned()
+            }
+        };
+        labels::Entity::insert(labels::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            name: Set(item.name.clone()),
+            description: Set(item.description.clone()),
+            color: Set(item.color.clone()),
+            icon_url: Set(None),
+            project_id: Set(Some(project_id.into())),
+            icon_emoji: Set(item.icon_emoji.clone().flatten()),
+        })
+        .on_conflict(on_conflict)
+        .exec_without_returning(&txn)
+        .await?;
     }
     txn.commit().await?;
 
