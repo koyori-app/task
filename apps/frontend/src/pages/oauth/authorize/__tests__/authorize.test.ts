@@ -85,6 +85,15 @@ const loopbackPreview: Preview = {
   scopes: [...ALL_SCOPES],
 };
 
+const hermesLoopbackPreview: Preview = {
+  client_id: 'https://hermesagent.com/oauth/client-metadata.json',
+  client_name: 'Hermes Agent',
+  client_host: 'hermesagent.com',
+  redirect_host: 'localhost:27890',
+  redirect_is_loopback: true,
+  scopes: [...ALL_SCOPES],
+};
+
 type MockState = {
   meStatus: number;
   tenants: Tenant[];
@@ -517,6 +526,19 @@ describe('/oauth/authorize: scope', () => {
 });
 
 describe('/oauth/authorize: loopback のクライアント', () => {
+  it('注意書きは製品名を決め打たず、アプリが名乗る名前を自称として出す', async () => {
+    stubFetch({ preview: hermesLoopbackPreview });
+
+    const wrapper = await openPage(RAW_QUERY);
+
+    const warning = wrapper.get('[data-testid="loopback-warning"]').text();
+    expect(warning).toContain('名前（「Hermes Agent」）はアプリが名乗っているだけです。');
+    expect(warning).toContain('そのアプリから自分で接続を始めた直後でなければ、拒否してください。');
+    // 別のクライアントの名で「拒否して」と読ませない
+    expect(warning).not.toContain('Claude Code');
+    expect(warning).not.toContain('Codex');
+  });
+
   it('注意書きとポートまでの戻り先を出し、テナント未選択・書き込みの scope を外した状態で始める', async () => {
     const { calls } = stubFetch({ preview: loopbackPreview });
 

@@ -12,7 +12,7 @@ sidebar:
 backend は MCP（Model Context Protocol）のサーバーを `POST /mcp` で公開する。
 Claude Code などの MCP クライアントは、URL と PAT を設定するか、OAuth で接続を許可すると、タスクを読み書きでき、ドライブの Markdown の文書を検索して読める。
 CLI を入れにくい環境で、CLI の代わりに使うためのものである。
-OAuth の認可サーバーも backend が兼ね、claude.ai、Claude Code、ChatGPT、Codex からコネクタとして接続できる。
+OAuth の認可サーバーも backend が兼ね、claude.ai、Claude Code、ChatGPT、Codex、Hermes Agent からコネクタとして接続できる。
 ツールは 37 個で、タスクを実装する流れで使うもの、レビュー指摘とレビュー済み PR を扱うもの、タスクの一括作成と削除、依存関係、自分のタスク、スプリント、通知、テナントの一覧、ドライブの文書を読むものがある。
 
 ## 用語
@@ -520,9 +520,9 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 - クライアントが求めた scope のチェックボックス。`read:drive` を含め、すべてチェックした状態で始める
 - 「許可する」と「拒否する」
 
-戻り先が利用者の端末（loopback）のクライアントでは、表示を次のように変える。対象は Claude Code と Codex CLI である。
+戻り先が利用者の端末（loopback）のクライアントでは、表示を次のように変える。既定の一覧では、Claude Code、Codex CLI、Hermes Agent が当たる。
 
-- 「この端末で動くアプリが接続を求めています。自分で Claude Code や Codex から接続を始めた直後でなければ、拒否してください。」を出す
+- 「この端末で動くアプリが接続を求めています。名前（「〈アプリが名乗る名前〉」）はアプリが名乗っているだけです。そのアプリから自分で接続を始めた直後でなければ、拒否してください。」を出す。名前は文書の `client_name` で、製品の名は決め打たない
 - 戻り先をポートまで出す
 - テナントは、候補が 1 件でも選んでいない状態で始める
 - `write:task` と `write:review` はチェックを外した状態で始める
