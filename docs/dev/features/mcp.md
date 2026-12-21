@@ -2,7 +2,7 @@
 title: MCP サーバー
 description: MCP クライアントが PAT か OAuth でタスクを読み書きし、ドライブの Markdown を読めるエンドポイント
 status: partial
-updated: 2026-12-20
+updated: 2026-12-21
 sidebar:
   order: 7
 ---
@@ -30,6 +30,7 @@ OAuth の認可サーバーも backend が兼ね、claude.ai、Claude Code、Cha
 公開 URL は `<公開の origin>/api/mcp` である。backend から見たパスは `/mcp` で、frontend のサーバーが `/api/mcp` を backend の `/mcp` へ転送する。
 frontend のサーバーが backend へ転送するのは、`/api/v1/` で始まるパス、`/api/mcp`、OAuth の 4 つのパスだけである。
 OAuth の 4 つのパスは [API](#api) の節の表にある。
+転送しない道のうち、MCP の SDK が発見や登録で撃つ道（`POST /register` と、`/.well-known/` の下の他の文書。`/.well-known/openid-configuration` など）は、画面の HTML ではなく JSON の 404 を返す。本文は `{"error":"not_found","error_description":"…"}` である。
 
 通信は Streamable HTTP で、サーバーはセッションを持たない。
 1 つの要求に、`Content-Type: application/json` の応答を 1 つ返す。
@@ -544,7 +545,7 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 - `update_task` の担当者の変更は、いまの担当者を読んでから置き換える。その間にほかから足された担当者は外れる
 - `update_task` で変えられるのは、表に挙げた項目だけである。期限、親タスクなどの変更は REST API か CLI を使う
 - Claude Code のクラウド環境の network secrets で PAT を渡せるかは確かめていない
-- 動的なクライアントの登録（DCR）は受けない
+- 動的なクライアントの登録（DCR）は受けない。認可サーバーの文書に `registration_endpoint` は出さず、慣例の `POST /register` には JSON の 404 を返す
 - `private_key_jwt` でのクライアントの認証は受けない
 - scope を後から足す手順（403 `insufficient_scope`）は無い。ツールの scope の不足は、従来どおり `isError` の結果で返る
 - `read:drive` を渡せるようにする前に同意した許可は `read:drive` を持たない。`search_documents` と `get_document` は `403 forbidden` になる。使うには、「連携中のアプリ」で接続を解除し、クライアントから接続し直す
@@ -609,3 +610,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-12-02 | 依存関係のツールを 3 個足す（TASK-616） | REST API にある一覧、追加、削除を、CLI と MCP からも行えるようにする。`target` は `KEY-N` でも受ける。相手は同じプロジェクトに限るので、プロジェクトの一覧からではなく `task` のプロジェクトの中で引く |
 | 2026-12-07 | `submit_review` の `head_sha` は 64 桁（SHA-256 の repo）も受ける（TASK-129） | 規則は API と同じ `common::validation::COMMIT_SHA_REGEX` を使い、断る文面も CLI と同じ句（`COMMIT_SHA_EXPECTED`）にする |
 | 2026-12-19 | `update_task` に `add_assignees` と `remove_assignees` を足し、MCP の層で置き換えに直して送る（TASK-818） | 既存のタスクの担当者を MCP から変えるツールが無かった。ラベルの `add_labels` と `remove_labels` と同じ差分の形にする。差分を受ける API を足すと、payload、OpenAPI、CLI まで変わる。置き換えは残る担当者の行に触れないので、役割と自分の分の完了は残る |
+| 2026-12-21 | MCP の SDK が撃つ「無い」道に、画面の HTML でなく JSON の 404 を返す（TASK-831） | `/register` は利用者の登録画面の道で、Vike は method を見ずに 200 の HTML を返す。SDK（Python）は `registration_endpoint` が無くても慣例の `/register` へ登録を POST し、HTML を JSON として読めずに 「Invalid registration response」で落ちた。`/.well-known/` の下の無い文書も、本文が画面の HTML だった。`POST /register` と `/.well-known/*` だけを Elysia の側で JSON の 404 にし、`GET /register` と他の頁は変えない |
