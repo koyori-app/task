@@ -7,7 +7,12 @@ use backend::utils::passkeys::{
 };
 use chrono::Utc;
 use entity::{oauth_connections, passkeys, users};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    TransactionTrait,
+};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use url::Url;
 use uuid::Uuid;
 use webauthn_authenticator_rs::prelude::WebauthnAuthenticator;
@@ -25,9 +30,9 @@ pub(super) fn webauthn_origin(app_url: &str) -> Url {
     Url::parse(&origin).expect("origin url")
 }
 
-pub(super) async fn soft_register_finish(
+pub(super) async fn soft_register_finish<T: webauthn_authenticator_rs::AuthenticatorBackend>(
     app: &TestApp,
-    wa: &mut WebauthnAuthenticator<SoftToken>,
+    wa: &mut WebauthnAuthenticator<T>,
     name: &str,
 ) {
     let start = app
@@ -737,6 +742,392 @@ async fn registration_finish_rejects_cross_origin_marks_before_consuming_the_cha
             .expect("count passkeys"),
         1
     );
+
+    app.cleanup_user(user.id).await;
+}
+
+fn unique_test_ip() -> String {
+    let b = *Uuid::new_v4().as_bytes();
+    format!("10.{}.{}.{}", b[0], b[1], b[2])
+}
+
+fn with_invalid_signature(credential: &serde_json::Value) -> serde_json::Value {
+    let mut tampered = credential.clone();
+    tampered["response"]["signature"] = serde_json::Value::String(b64url_encode(b"invalid"));
+    tampered
+}
+
+/// 登録で作った認証器の中身を複製できるようにする（WebauthnAuthenticator は中身を取り出せない）。
+#[derive(Clone)]
+struct SharedSoftToken(Arc<Mutex<SoftToken>>);
+
+impl webauthn_authenticator_rs::AuthenticatorBackend for SharedSoftToken {
+    fn perform_register(
+        &mut self,
+        origin: Url,
+        options: webauthn_rs_proto::PublicKeyCredentialCreationOptions,
+        timeout_ms: u32,
+    ) -> Result<
+        webauthn_rs_proto::RegisterPublicKeyCredential,
+        webauthn_authenticator_rs::prelude::WebauthnCError,
+    > {
+        self.0
+            .lock()
+            .expect("lock")
+            .perform_register(origin, options, timeout_ms)
+    }
+
+    fn perform_auth(
+        &mut self,
+        origin: Url,
+        options: webauthn_rs_proto::PublicKeyCredentialRequestOptions,
+        timeout_ms: u32,
+    ) -> Result<
+        webauthn_rs_proto::PublicKeyCredential,
+        webauthn_authenticator_rs::prelude::WebauthnCError,
+    > {
+        self.0
+            .lock()
+            .expect("lock")
+            .perform_auth(origin, options, timeout_ms)
+    }
+}
+
+async fn start_authentication(
+    app: &TestApp,
+    body: serde_json::Value,
+) -> (String, RequestChallengeResponse) {
+    let start = app
+        .post_json_with_session("/v1/auth/passkeys/authentication/start", body)
+        .await;
+    assert_eq!(start.status(), StatusCode::OK, "authentication start");
+    let mut json: serde_json::Value = start.json().await.expect("auth json");
+    let challenge_id = json
+        .as_object_mut()
+        .expect("object")
+        .remove("challenge_id")
+        .expect("challenge_id")
+        .as_str()
+        .expect("challenge_id str")
+        .to_string();
+    let rcr: RequestChallengeResponse = serde_json::from_value(json).expect("parse rcr");
+    (challenge_id, rcr)
+}
+
+// TASK-841: 署名を確かめる前に停止中かを判定すると、credential ID を知るだけで停止の有無が分かる。
+#[tokio::test]
+async fn invalid_signature_does_not_reveal_suspension() {
+    let mut app = TestApp::new().await;
+    let user = app
+        .insert_passkey_user(true, Some("TestPassword123!"))
+        .await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let (soft, _) = SoftToken::new(true).expect("softtoken");
+    let mut wa = WebauthnAuthenticator::new(soft);
+    soft_register_finish(&app, &mut wa, "key").await;
+
+    let mut active: users::ActiveModel = users::Entity::find_by_id(user.id)
+        .one(&app.state.db)
+        .await
+        .expect("load user")
+        .expect("user")
+        .into();
+    active.is_suspended = Set(true);
+    active.update(&app.state.db).await.expect("suspend");
+
+    let stored_passkey = passkeys::Entity::find()
+        .filter(passkeys::Column::UserId.eq(user.id))
+        .one(&app.state.db)
+        .await
+        .expect("load passkey")
+        .expect("passkey");
+    let origin = webauthn_origin(&app.state.settings.email_verification_app_url);
+    // SoftToken は discoverable credential を作れないので、discoverable のチャレンジには
+    // 登録済みの credential を allowCredentials に足して署名し、userHandle を補う
+    let discoverable_credential = |rcr: &mut RequestChallengeResponse, cred_id: &[u8]| {
+        rcr.public_key.allow_credentials = vec![webauthn_rs_proto::AllowCredentials {
+            type_: "public-key".to_string(),
+            id: cred_id.to_vec().into(),
+            transports: None,
+        }];
+    };
+    let with_user_handle = |mut credential: serde_json::Value, user_id: Uuid| {
+        credential["response"]["userHandle"] =
+            serde_json::Value::String(b64url_encode(user_id.as_bytes()));
+        credential
+    };
+    for discoverable in [false, true] {
+        app.reset_session_client();
+        let body = if discoverable {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "email": user.email })
+        };
+        let (challenge_id, mut rcr) = start_authentication(&app, body).await;
+        if discoverable {
+            discoverable_credential(&mut rcr, &stored_passkey.credential_id);
+        }
+        let mut genuine = serde_json::to_value(
+            wa.do_authentication(origin.clone(), rcr)
+                .expect("softtoken authentication"),
+        )
+        .expect("credential json");
+        if discoverable {
+            genuine = with_user_handle(genuine, user.id);
+        }
+
+        let bad = app
+            .post_json_with_session(
+                "/v1/auth/passkeys/authentication/finish",
+                serde_json::json!({
+                    "challenge_id": challenge_id,
+                    "credential": with_invalid_signature(&genuine),
+                }),
+            )
+            .await;
+        assert_eq!(
+            bad.status(),
+            StatusCode::BAD_REQUEST,
+            "discoverable={discoverable}: bad signature must not reveal suspension"
+        );
+        let body = bad.text().await.unwrap_or_default();
+        assert!(body.contains("webauthn-error"), "{body}");
+
+        // 対照: 正しい署名なら停止中として 403 になり、セッションは発行されない
+        // （challenge は不正な応答で消費済みなので、新しい challenge で署名し直す）
+        let (challenge_id, mut rcr) = start_authentication(
+            &app,
+            if discoverable {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({ "email": user.email })
+            },
+        )
+        .await;
+        if discoverable {
+            discoverable_credential(&mut rcr, &stored_passkey.credential_id);
+        }
+        let mut genuine = serde_json::to_value(
+            wa.do_authentication(origin.clone(), rcr)
+                .expect("softtoken authentication"),
+        )
+        .expect("credential json");
+        if discoverable {
+            genuine = with_user_handle(genuine, user.id);
+        }
+        let good = app
+            .post_json_with_session(
+                "/v1/auth/passkeys/authentication/finish",
+                serde_json::json!({
+                    "challenge_id": challenge_id,
+                    "credential": genuine,
+                }),
+            )
+            .await;
+        assert_eq!(
+            good.status(),
+            StatusCode::FORBIDDEN,
+            "discoverable={discoverable}"
+        );
+        let body = good.text().await.unwrap_or_default();
+        assert!(body.contains("account-suspended"), "{body}");
+    }
+
+    app.cleanup_user(user.id).await;
+}
+
+// TASK-842: 同じ credential の同時認証で sign_count の検査と更新が分かれず、1 本だけ通る。
+#[tokio::test]
+async fn concurrent_authentication_with_same_counter_accepts_only_one() {
+    let mut app = TestApp::new().await;
+    let user = app
+        .insert_passkey_user(true, Some("TestPassword123!"))
+        .await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let (soft, _) = SoftToken::new(true).expect("softtoken");
+    let shared = SharedSoftToken(Arc::new(Mutex::new(soft)));
+    let mut wa = WebauthnAuthenticator::new(shared.clone());
+    soft_register_finish(&app, &mut wa, "key").await;
+
+    let snapshot = shared
+        .0
+        .lock()
+        .expect("lock")
+        .to_cbor()
+        .expect("serialize softtoken");
+    let clone_token = || -> SoftToken { SoftToken::from_cbor(&snapshot).expect("clone softtoken") };
+    let mut wa1 = WebauthnAuthenticator::new(clone_token());
+    let mut wa2 = WebauthnAuthenticator::new(clone_token());
+    app.reset_session_client();
+
+    let origin = webauthn_origin(&app.state.settings.email_verification_app_url);
+    let (challenge1, rcr1) =
+        start_authentication(&app, serde_json::json!({ "email": user.email })).await;
+    let (challenge2, rcr2) =
+        start_authentication(&app, serde_json::json!({ "email": user.email })).await;
+    let cred1 = serde_json::to_value(wa1.do_authentication(origin.clone(), rcr1).expect("auth1"))
+        .expect("cred1 json");
+    let cred2 = serde_json::to_value(wa2.do_authentication(origin, rcr2).expect("auth2"))
+        .expect("cred2 json");
+
+    // 両方の要求が署名の検証まで進んで更新で待つよう、UPDATE を表ロックで止める
+    let txn = app.state.db.begin().await.expect("begin lock txn");
+    txn.execute_unprepared("LOCK TABLE passkeys IN SHARE MODE")
+        .await
+        .expect("lock table");
+
+    let base = app.base_url.clone();
+    let client1 = app.client().clone();
+    let client2 = app.client().clone();
+    let body1 = serde_json::json!({ "challenge_id": challenge1, "credential": cred1 });
+    let body2 = serde_json::json!({ "challenge_id": challenge2, "credential": cred2 });
+    let url = format!("{base}/v1/auth/passkeys/authentication/finish");
+    let url1 = url.clone();
+    let url2 = url;
+    let t1 = tokio::spawn(async move {
+        client1
+            .post(url1)
+            .json(&body1)
+            .send()
+            .await
+            .expect("req1")
+            .status()
+    });
+    let t2 = tokio::spawn(async move {
+        client2
+            .post(url2)
+            .json(&body2)
+            .send()
+            .await
+            .expect("req2")
+            .status()
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    txn.rollback().await.expect("release lock");
+
+    let s1 = t1.await.expect("join1");
+    let s2 = t2.await.expect("join2");
+    let successes = [s1, s2]
+        .iter()
+        .filter(|s| **s == StatusCode::NO_CONTENT)
+        .count();
+    let rejected = [s1, s2]
+        .iter()
+        .filter(|s| **s == StatusCode::UNAUTHORIZED)
+        .count();
+    assert_eq!(
+        successes, 1,
+        "exactly one concurrent authentication succeeds: {s1} {s2}"
+    );
+    assert_eq!(
+        rejected, 1,
+        "the other is rejected as invalid credentials: {s1} {s2}"
+    );
+
+    let stored = passkeys::Entity::find()
+        .filter(passkeys::Column::UserId.eq(user.id))
+        .one(&app.state.db)
+        .await
+        .expect("load passkey")
+        .expect("passkey");
+    assert_eq!(stored.sign_count, 1, "sign_count is not rolled back");
+
+    // 古いカウンター (1) の署名は、その後も通らない
+    app.reset_session_client();
+    let (challenge3, rcr3) =
+        start_authentication(&app, serde_json::json!({ "email": user.email })).await;
+    let mut stale = WebauthnAuthenticator::new(clone_token());
+    let cred3 = serde_json::to_value(
+        stale
+            .do_authentication(
+                webauthn_origin(&app.state.settings.email_verification_app_url),
+                rcr3,
+            )
+            .expect("stale auth"),
+    )
+    .expect("cred3 json");
+    let res = app
+        .post_json_with_session(
+            "/v1/auth/passkeys/authentication/finish",
+            serde_json::json!({ "challenge_id": challenge3, "credential": cred3 }),
+        )
+        .await;
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    assert!(
+        status == StatusCode::UNAUTHORIZED || status == StatusCode::BAD_REQUEST,
+        "stale counter must be rejected: {status} {body}"
+    );
+    let stored = passkeys::Entity::find()
+        .filter(passkeys::Column::UserId.eq(user.id))
+        .one(&app.state.db)
+        .await
+        .expect("load passkey")
+        .expect("passkey");
+    assert_eq!(stored.sign_count, 1, "sign_count is not rolled back");
+
+    app.cleanup_user(user.id).await;
+}
+
+// TASK-843: authentication/start は接続元ごとに回数制限される。
+#[tokio::test]
+async fn authentication_start_is_rate_limited_per_client() {
+    let app = TestApp::new().await;
+    let user = app
+        .insert_passkey_user(true, Some("TestPassword123!"))
+        .await;
+    let url = format!("{}/v1/auth/passkeys/authentication/start", app.base_url);
+    let ip = unique_test_ip();
+    let limit = passkey_challenges::AUTH_START_RATE_LIMIT;
+
+    for i in 0..limit {
+        let body = if i % 2 == 0 {
+            serde_json::json!({ "email": user.email })
+        } else {
+            serde_json::json!({})
+        };
+        let res = app
+            .client()
+            .post(&url)
+            .header("x-forwarded-for", &ip)
+            .json(&body)
+            .send()
+            .await
+            .expect("start request");
+        assert_eq!(res.status(), StatusCode::OK, "call {i} within the limit");
+    }
+
+    for body in [
+        serde_json::json!({ "email": user.email }),
+        serde_json::json!({ "email": "nobody@example.com" }),
+        serde_json::json!({}),
+    ] {
+        let res = app
+            .client()
+            .post(&url)
+            .header("x-forwarded-for", &ip)
+            .json(&body)
+            .send()
+            .await
+            .expect("over-limit start request");
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let text = res.text().await.unwrap_or_default();
+        assert!(text.contains("too-many-requests"), "{text}");
+    }
+
+    // 別の接続元は通る
+    let other = unique_test_ip();
+    let res = app
+        .client()
+        .post(&url)
+        .header("x-forwarded-for", &other)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .expect("other client start request");
+    assert_eq!(res.status(), StatusCode::OK);
 
     app.cleanup_user(user.id).await;
 }

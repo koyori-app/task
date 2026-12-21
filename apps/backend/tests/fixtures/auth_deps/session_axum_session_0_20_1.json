@@ -5,9 +5,10 @@
     "half_authed",
     "issued_at_ms",
     "reauthed_at_ms",
+    "reauthed_user_id",
     "user_id"
   ],
-  "redis_value_template": "{\"data\":{\"user_id\":\"\\\"__USER_ID__\\\"\",\"issued_at_ms\":\"__NOW_MS__\",\"half_authed\":\"false\",\"reauthed_at_ms\":\"__NOW_MS__\"},\"longterm\":false}",
+  "redis_value_template": "{\"data\":{\"user_id\":\"\\\"__USER_ID__\\\"\",\"issued_at_ms\":\"__NOW_MS__\",\"half_authed\":\"false\",\"reauthed_at_ms\":\"__NOW_MS__\",\"reauthed_user_id\":\"\\\"__USER_ID__\\\"\"},\"longterm\":false}",
   "redis_ttl_secs": 21600,
   "login_set_cookies": {
     "dev": [

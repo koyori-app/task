@@ -18,6 +18,13 @@ use entity::{passkeys, tenant_members, tenants, totp_credentials, users};
 use payload::auth_2fa::Login2faResponse;
 
 use crate::auth::AuthError;
+use crate::reauth::clear_reauth;
+
+/// セッションのデータをすべて消す（ログアウト・パスワード変更）。OAuth の開始待ちなども一緒に消える。
+/// `destroy()` は並列リクエストの実行中に Redis の削除を飛ばすので、空のマップを保存する `clear()` を使う。
+pub fn clear_login_session(session: &Session<SessionRedisPool>) {
+    session.clear();
+}
 
 async fn user_has_active_2fa<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<bool, AuthError> {
     let user = users::Entity::find_by_id(user_id)
@@ -146,6 +153,8 @@ pub async fn establish_login_session(
         return Ok(None);
     }
     session.renew();
+    // `renew` はデータを引き継ぐので、前のログインの再認証の記録を残さない
+    clear_reauth(session);
     session.set("issued_at_ms", Utc::now().timestamp_millis());
     session.set("user_id", user.id);
     session.set("half_authed", true);
@@ -159,6 +168,7 @@ pub async fn establish_login_session(
 /// `renew` はデータを引き継ぐので、前のログインの半認証を残さないよう `half_authed` を必ず書く。
 pub fn establish_full_session(session: &Session<SessionRedisPool>, user_id: Uuid) {
     session.renew();
+    clear_reauth(session);
     session.set("issued_at_ms", Utc::now().timestamp_millis());
     session.set("user_id", user_id);
     session.set("half_authed", false);

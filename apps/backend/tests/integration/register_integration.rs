@@ -1,7 +1,10 @@
 use crate::common::TestApp;
 use axum::http::StatusCode;
 use entity::users;
-use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait,
+    QueryFilter,
+};
 
 const REGISTER_SUCCESS_MESSAGE: &str = "Register successful";
 
@@ -122,4 +125,121 @@ async fn register_integration_suite() {
         app.cleanup_user(created.id).await;
         app.cleanup_user(existing.id).await;
     }
+}
+
+async fn queued_verification_jobs_for(app: &TestApp, user_id: uuid::Uuid) -> i64 {
+    let row = app
+        .state
+        .db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS count FROM apalis.jobs \
+             WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+            [
+                job::verification_email::QUEUE_NAME.into(),
+                format!("%{user_id}%").into(),
+            ],
+        ))
+        .await
+        .expect("count verification email jobs")
+        .expect("count row");
+    row.try_get::<i64>("", "count").expect("count column")
+}
+
+async fn set_email_verified(app: &TestApp, user_id: uuid::Uuid, verified: bool) {
+    let user = users::Entity::find_by_id(user_id)
+        .one(&app.state.db)
+        .await
+        .expect("load user")
+        .expect("user");
+    let mut active: users::ActiveModel = user.into();
+    active.email_verified = Set(verified);
+    active
+        .update(&app.state.db)
+        .await
+        .expect("update email_verified");
+}
+
+// TASK-809: 認証メールの再送 API は、未登録・確認済み・BOT・停止中でも同じ 200 と同じ本文を返し、
+// メールを送るジョブは稼働中で未確認の利用者にだけ積む。
+#[tokio::test]
+async fn resend_verification_email_hides_account_state() {
+    let mut app = TestApp::new().await;
+
+    // BOT をテナントに作る
+    let owner = app.insert_user_default().await;
+    let tenant = app.insert_tenant_project(owner.id).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let res = app
+        .post_json_with_session(
+            &format!("/v1/tenants/{}/bots", tenant.tenant_id),
+            serde_json::json!({ "username": "resend-bot", "role": "Member" }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created: serde_json::Value = res.json().await.expect("bot json");
+    let bot_id = uuid::Uuid::parse_str(created["id"].as_str().expect("bot id")).expect("uuid");
+    let bot_email = users::Entity::find_by_id(bot_id)
+        .one(&app.state.db)
+        .await
+        .expect("load bot")
+        .expect("bot")
+        .email;
+
+    let verified = app.insert_user_default().await;
+    let unverified = app.insert_user_default().await;
+    set_email_verified(&app, unverified.id, false).await;
+    let suspended = app.insert_user(false, true).await;
+    set_email_verified(&app, suspended.id, false).await;
+    let unregistered = format!("resend-missing-{}@example.com", uuid::Uuid::new_v4());
+
+    let mut responses = Vec::new();
+    for email in [
+        unregistered.clone(),
+        verified.email.clone(),
+        unverified.email.clone(),
+        bot_email.clone(),
+        suspended.email.clone(),
+    ] {
+        let res = app
+            .post_json(
+                "/v1/auth/resend-verification-email",
+                serde_json::json!({ "email": email }),
+            )
+            .await;
+        let status = res.status();
+        let body = res.text().await.unwrap_or_default();
+        responses.push((email, status, body));
+    }
+    let (_, expected_status, expected_body) = &responses[0];
+    assert_eq!(*expected_status, StatusCode::OK);
+    for (email, status, body) in &responses {
+        assert_eq!(*status, StatusCode::OK, "{email}: status");
+        assert_eq!(body, expected_body, "{email}: body");
+    }
+
+    assert_eq!(queued_verification_jobs_for(&app, unverified.id).await, 1);
+    assert_eq!(queued_verification_jobs_for(&app, verified.id).await, 0);
+    assert_eq!(queued_verification_jobs_for(&app, suspended.id).await, 0);
+    assert_eq!(queued_verification_jobs_for(&app, bot_id).await, 0);
+
+    // クールダウン中の再送は、未登録でも登録済みでも同じ 429
+    for email in [unregistered, verified.email.clone()] {
+        let res = app
+            .post_json(
+                "/v1/auth/resend-verification-email",
+                serde_json::json!({ "email": email }),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS, "{email}");
+        let body = res.text().await.unwrap_or_default();
+        assert!(body.contains("too-many-requests"), "{body}");
+    }
+
+    app.cleanup_user(unverified.id).await;
+    app.cleanup_user(verified.id).await;
+    app.cleanup_user(suspended.id).await;
+    app.cleanup_user(bot_id).await;
+    app.cleanup_user(owner.id).await;
 }

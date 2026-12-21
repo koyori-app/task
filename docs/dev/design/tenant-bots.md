@@ -1,7 +1,7 @@
 ---
 title: テナント BOT の認証と管理
 description: BOT の認証の拒否、メールの停止、管理 API、役割の上限について、判断の理由を残すページ
-updated: 2026-12-16
+updated: 2026-12-22
 sidebar:
   order: 8
 ---
@@ -48,7 +48,8 @@ BOT のメールは UUID から作る `@bots.task.invalid` のアドレスとす
 | --- | --- | --- |
 | `auth::login` | `POST /auth/login` | BOT 専用アドレスと共通セッション発行処理 |
 | `auth::register` | `POST /auth/register` | BOT 専用ドメインを人の登録に使う操作 |
-| `auth::{verify_email,resend_verification_email}` | `POST /auth/{verify-email,resend-verification-email}` | 利用者種別 |
+| `auth::verify_email` | `POST /auth/verify-email` | 利用者種別 |
+| `auth::resend_verification_email` | `POST /auth/resend-verification-email` | BOT・停止中・確認済み・未登録は存在を隠す同じ 200 を返し、確認メールのジョブを積まない |
 | `passkeys::{registration_start,registration_finish}` | `POST /auth/passkeys/registration/{start,finish}` | セッションの利用者種別 |
 | `passkeys::{authentication_start,authentication_finish}` | `POST /auth/passkeys/authentication/{start,finish}` | 開始はアカウント有無を隠す既存挙動を保ち、署名確認後のセッション発行前に BOT を拒否 |
 | `oauth::oauth_start` | `GET /auth/oauth/{provider}` | 認証済み利用者の種別を確認し BOT を拒否する |

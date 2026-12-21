@@ -1,9 +1,9 @@
-use crate::common::TestApp;
+use crate::common::{TestApp, current_totp_code, secret_from_otpauth_uri};
 use axum::http::StatusCode;
 use entity::{totp_credentials, users};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, PaginatorTrait, QueryFilter,
-    Statement, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, Statement, TransactionTrait,
 };
 
 #[tokio::test]
@@ -370,4 +370,202 @@ async fn auth_2fa_integration_suite() {
 
         app.cleanup_user(user.id).await;
     }
+}
+
+async fn reset_last_used_step(app: &TestApp, user_id: uuid::Uuid) {
+    let row = totp_credentials::Entity::find_by_id(user_id)
+        .one(&app.state.db)
+        .await
+        .expect("load totp credential")
+        .expect("totp credential");
+    let mut active: totp_credentials::ActiveModel = row.into();
+    active.last_used_step = Set(None);
+    active
+        .update(&app.state.db)
+        .await
+        .expect("reset last_used_step");
+}
+
+fn totp_code_for_step(secret: &str, issuer: &str, email: &str, step: u64) -> String {
+    let totp = service::totp::build_totp(secret, issuer, email).expect("totp");
+    totp.generate(step * totp.step)
+}
+
+fn current_step() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_secs()
+        / 30
+}
+
+async fn setup_secret(app: &mut TestApp) -> String {
+    let setup = app
+        .post_json_with_session("/v1/auth/2fa/totp/setup", serde_json::json!({}))
+        .await;
+    assert_eq!(setup.status(), StatusCode::OK);
+    let body: serde_json::Value = setup.json().await.expect("setup json");
+    secret_from_otpauth_uri(body["otpauth_uri"].as_str().expect("otpauth_uri"))
+}
+
+async fn attempts_count(app: &TestApp, user_id: uuid::Uuid) -> Option<i64> {
+    let mut conn = app
+        .state
+        .redis_client
+        .conn
+        .acquire()
+        .await
+        .expect("redis acquire");
+    redis::cmd("GET")
+        .arg(format!("2fa_attempts:{user_id}"))
+        .query_async(&mut conn)
+        .await
+        .expect("redis GET")
+}
+
+// TASK-812: verify-setup で使ったコードは、有効時間内でも 2fa/verify に再利用できない。
+#[tokio::test]
+async fn verify_setup_code_cannot_be_reused_for_2fa_verify() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+
+    let secret = setup_secret(&mut app).await;
+    let code = current_totp_code(&secret, &app.state.settings.totp_issuer, &user.email);
+    let verify_setup = app
+        .post_json_with_session(
+            "/v1/auth/2fa/totp/verify-setup",
+            serde_json::json!({ "code": code }),
+        )
+        .await;
+    assert_eq!(verify_setup.status(), StatusCode::OK);
+
+    app.reset_session_client();
+    app.login_half_authed(&user).await;
+    let reuse = app
+        .post_json_with_session("/v1/auth/2fa/verify", serde_json::json!({ "code": code }))
+        .await;
+    assert_eq!(reuse.status(), StatusCode::UNAUTHORIZED);
+    let body = reuse.text().await.unwrap_or_default();
+    assert!(body.contains("invalid-2fa-code"), "{body}");
+
+    app.cleanup_user(user.id).await;
+}
+
+// TASK-812: 一度通った TOTP コードと過去ステップのコードは拒まれて試行回数が増え、次のステップは通る。
+#[tokio::test]
+async fn totp_code_cannot_be_replayed_and_next_step_still_works() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    let _enabled = app.enable_2fa(&user).await;
+    let secret = {
+        let row = totp_credentials::Entity::find_by_id(user.id)
+            .one(&app.state.db)
+            .await
+            .expect("load totp credential")
+            .expect("totp credential");
+        service::totp::decrypt_totp_secret(&row.secret_enc, &app.state.settings.totp_encryption_key)
+            .expect("decrypt secret")
+    };
+    reset_last_used_step(&app, user.id).await;
+
+    let issuer = app.state.settings.totp_issuer.clone();
+    let step = current_step();
+    let code = totp_code_for_step(&secret, &issuer, &user.email, step);
+
+    app.reset_session_client();
+    app.login_half_authed(&user).await;
+    let first = app
+        .post_json_with_session("/v1/auth/2fa/verify", serde_json::json!({ "code": code }))
+        .await;
+    assert_eq!(
+        first.status(),
+        StatusCode::NO_CONTENT,
+        "fresh code is accepted"
+    );
+
+    // 同じコードの再利用は拒否され、試行回数が増える
+    app.reset_session_client();
+    app.login_half_authed(&user).await;
+    let replay = app
+        .post_json_with_session("/v1/auth/2fa/verify", serde_json::json!({ "code": code }))
+        .await;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    let body = replay.text().await.unwrap_or_default();
+    assert!(body.contains("invalid-2fa-code"), "{body}");
+    assert_eq!(attempts_count(&app, user.id).await, Some(1));
+
+    // 1 つ前のステップのコードも通らない
+    app.reset_session_client();
+    app.login_half_authed(&user).await;
+    let past = totp_code_for_step(&secret, &issuer, &user.email, step - 1);
+    let past_res = app
+        .post_json_with_session("/v1/auth/2fa/verify", serde_json::json!({ "code": past }))
+        .await;
+    assert_eq!(past_res.status(), StatusCode::UNAUTHORIZED);
+    let body = past_res.text().await.unwrap_or_default();
+    assert!(body.contains("invalid-2fa-code"), "{body}");
+    assert_eq!(attempts_count(&app, user.id).await, Some(2));
+
+    // 対照: 次のステップのコードは通る
+    app.reset_session_client();
+    app.login_half_authed(&user).await;
+    let next = totp_code_for_step(&secret, &issuer, &user.email, step + 1);
+    let next_res = app
+        .post_json_with_session("/v1/auth/2fa/verify", serde_json::json!({ "code": next }))
+        .await;
+    assert_eq!(next_res.status(), StatusCode::NO_CONTENT);
+
+    app.cleanup_user(user.id).await;
+}
+
+// TASK-812: 同じ未使用ステップのコードを同時に送っても 1 本しか通らない。
+#[tokio::test]
+async fn concurrent_totp_verify_accepts_only_one() {
+    let mut app1 = TestApp::new().await;
+    let user = app1.insert_user_default().await;
+    let _enabled = app1.enable_2fa(&user).await;
+    let secret = {
+        let row = totp_credentials::Entity::find_by_id(user.id)
+            .one(&app1.state.db)
+            .await
+            .expect("load totp credential")
+            .expect("totp credential");
+        service::totp::decrypt_totp_secret(
+            &row.secret_enc,
+            &app1.state.settings.totp_encryption_key,
+        )
+        .expect("decrypt secret")
+    };
+    reset_last_used_step(&app1, user.id).await;
+
+    let mut app2 = TestApp::new().await;
+    app1.reset_session_client();
+    app1.login_half_authed(&user).await;
+    app2.reset_session_client();
+    app2.login_half_authed(&user).await;
+
+    let code = current_totp_code(&secret, &app1.state.settings.totp_issuer, &user.email);
+    let body = serde_json::json!({ "code": code });
+    let (r1, r2) = tokio::join!(
+        app1.post_json_with_session("/v1/auth/2fa/verify", body.clone()),
+        app2.post_json_with_session("/v1/auth/2fa/verify", body.clone()),
+    );
+    let statuses = [r1.status(), r2.status()];
+    let successes = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::NO_CONTENT)
+        .count();
+    let rejected = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::UNAUTHORIZED)
+        .count();
+    assert_eq!(
+        successes, 1,
+        "only one concurrent verify may succeed: {statuses:?}"
+    );
+    assert_eq!(rejected, 1, "the other is rejected: {statuses:?}");
+
+    app1.cleanup_user(user.id).await;
 }

@@ -87,8 +87,11 @@ pub async fn oauth_start(
     // ログイン中の開始は、連携を足す操作になる。cookie だけで通すと、盗んだ者が自分の外部アカウントを
     // 結び、その連携で再認証を満たせてしまう（再認証の手段を足す操作なので、再認証を要する）。
     // 連携専用のプロバイダーは、ログインにも再認証にも使えず、足しても手段は増えないので求めない
-    if !reauth && optional_auth.0.is_some() && OAuthSettings::is_sign_in_provider(&provider) {
-        require_recent_auth(&session, state.settings.reauth_window_secs)?;
+    if !reauth
+        && let Some(auth) = optional_auth.0.as_ref()
+        && OAuthSettings::is_sign_in_provider(&provider)
+    {
+        require_recent_auth(&session, auth.user_id, state.settings.reauth_window_secs)?;
     }
 
     let instance_url = if OAuthSettings::is_self_hosted_provider(&provider) {
@@ -393,7 +396,7 @@ pub async fn oauth_callback(
             .await
             .map_err(OAuthError::from)?;
         if twofa_required.is_none() {
-            mark_reauthed(&session);
+            mark_reauthed(&session, user_model.id);
         }
         twofa_required
     };
@@ -449,7 +452,7 @@ async fn finish_oauth_reauth(
         token,
     )
     .await?;
-    mark_reauthed(session);
+    mark_reauthed(session, user_id);
     let frontend_redirect = build_frontend_redirect(
         &state.settings.email_verification_app_url,
         &payload.redirect_after,
@@ -598,7 +601,7 @@ pub async fn set_initial_password(
         .map_err(|_| OAuthError::Unauthorized)?;
     // 初回のパスワードは、パスワードでの再認証の手段になる。cookie だけで通すと、盗んだ者が自分の
     // パスワードを付けて、そのパスワードで再認証を満たせてしまう
-    require_recent_auth(&session, state.settings.reauth_window_secs)?;
+    require_recent_auth(&session, auth.user_id, state.settings.reauth_window_secs)?;
 
     connections::set_initial_password(&state.db, auth.user_id, payload.password.clone()).await?;
 

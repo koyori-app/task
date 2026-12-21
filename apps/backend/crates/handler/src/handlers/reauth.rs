@@ -23,7 +23,7 @@ use service::passkeys::{
     client_data_is_same_origin, count_user_passkeys, find_by_credential_id, load_user_passkeys,
 };
 use service::password_attempts;
-use service::reauth::{REAUTH_SESSION_KEY, fresh_until, mark_reauthed, remaining_secs};
+use service::reauth::{fresh_until, mark_reauthed, reauthed_at_ms, remaining_secs};
 
 type AppSession = Session<SessionRedisPool>;
 
@@ -45,7 +45,7 @@ pub async fn reauth_status(
     user: CurrentUser,
 ) -> Result<Json<ReauthStatusResponse>, AuthError> {
     let now_ms = Utc::now().timestamp_millis();
-    let reauthed_at = session.get::<i64>(REAUTH_SESSION_KEY);
+    let reauthed_at = reauthed_at_ms(&session, user.id);
     let window = state.settings.reauth_window_secs;
     let expires_at = fresh_until(reauthed_at, now_ms, window)
         .and_then(DateTime::from_timestamp_millis)
@@ -109,7 +109,7 @@ pub async fn reauth_password(
         return Err(AuthError::InvalidCurrentPassword);
     }
     password_attempts::clear_password_checks(&state.redis_client, user.id).await?;
-    mark_reauthed(&session);
+    mark_reauthed(&session, user.id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -180,7 +180,7 @@ pub async fn reauth_passkey_finish(
         .filter(|row| row.user_id == user.id)
         .ok_or(AuthError::InvalidCredentials)?;
 
-    finish_passkey_authentication(&state, &credential, auth_state, stored).await?;
-    mark_reauthed(&session);
+    finish_passkey_authentication(&state, &credential, auth_state, stored.id).await?;
+    mark_reauthed(&session, user.id);
     Ok(StatusCode::NO_CONTENT)
 }

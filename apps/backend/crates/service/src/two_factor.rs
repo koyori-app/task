@@ -22,10 +22,10 @@ use crate::auth::AuthError;
 use crate::login_session::{user_in_require_2fa_tenant, user_satisfies_2fa};
 use crate::tenant_icon::lock_tenant_as;
 use crate::totp::{
-    self, clear_2fa_attempts, decrypt_totp_secret, encrypt_totp_secret, generate_recovery_codes,
-    generate_totp_secret_base32, hash_recovery_code, mark_totp_verified, normalize_recovery_code,
-    otpauth_uri, qr_code_png_data_uri, recovery_code_matches, replace_unverified_totp_secret,
-    verify_totp_code,
+    self, clear_2fa_attempts, consume_totp_step, decrypt_totp_secret, encrypt_totp_secret,
+    generate_recovery_codes, generate_totp_secret_base32, hash_recovery_code, mark_totp_verified,
+    matched_totp_step, normalize_recovery_code, otpauth_uri, qr_code_png_data_uri,
+    recovery_code_matches, replace_unverified_totp_secret,
 };
 
 async fn load_user<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<users::Model, AuthError> {
@@ -129,7 +129,9 @@ pub async fn verify_totp_or_recovery(
         .one(db)
         .await?
         .ok_or(AuthError::Unauthorized)?;
-    if verify_totp_code(&secret, &settings.totp_issuer, &user.email, code.trim())? {
+    if let Some(step) = matched_totp_step(&secret, &settings.totp_issuer, &user.email, code.trim())?
+        && consume_totp_step(db, user_id, step).await?
+    {
         clear_2fa_attempts(redis, user_id).await?;
         Ok(())
     } else {
@@ -189,20 +191,21 @@ pub async fn complete_totp_setup(
     let attempt = totp::reserve_2fa_attempt(redis, user_id).await?;
 
     let secret = decrypt_totp_secret(&cred.secret_enc, &settings.totp_encryption_key)?;
-    if !verify_totp_code(
+    let Some(step) = matched_totp_step(
         &secret,
         &settings.totp_issuer,
         &user_model.email,
         code.trim(),
-    )? {
+    )?
+    else {
         return Err(attempt.failure());
-    }
+    };
 
     let codes = generate_recovery_codes();
     let txn = db.begin().await?;
 
     // 検証の間に setup が秘密を入れ替えたか、同時の verify-setup が先に通っていれば有効にしない
-    if !mark_totp_verified(&txn, user_id, &cred.secret_enc).await? {
+    if !mark_totp_verified(&txn, user_id, &cred.secret_enc, step).await? {
         txn.rollback().await?;
         return Err(attempt.failure());
     }

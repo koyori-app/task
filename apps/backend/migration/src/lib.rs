@@ -13,6 +13,7 @@ mod m20261210200000_icon_columns;
 mod m20261210210000_drive_quota_bytes;
 mod m20261210220000_personal_token_projects;
 mod m20261213000000_notification_discord_mention;
+mod m20261222000000_totp_last_used_step;
 pub mod squash;
 
 pub use squash::adopt_squashed_history;
@@ -36,6 +37,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210210000_drive_quota_bytes::Migration),
             Box::new(m20261210220000_personal_token_projects::Migration),
             Box::new(m20261213000000_notification_discord_mention::Migration),
+            Box::new(m20261222000000_totp_last_used_step::Migration),
         ]
     }
 }

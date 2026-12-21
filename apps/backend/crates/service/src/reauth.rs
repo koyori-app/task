@@ -19,6 +19,8 @@ use entity::oauth_connections;
 
 /// セッションに持つ印の鍵（本人確認をした時刻、ミリ秒）。
 pub const REAUTH_SESSION_KEY: &str = "reauthed_at_ms";
+/// 印を立てた利用者の ID。セッションの `user_id` と一致するときだけ有効にする。
+pub const REAUTH_USER_SESSION_KEY: &str = "reauthed_user_id";
 
 /// 時計のずれの許容（ミリ秒）。複数の API が別々の時計を持つ場合に、立てた直後の印を拒まないため。
 const CLOCK_SKEW_MS: i64 = 5_000;
@@ -36,16 +38,36 @@ pub fn is_fresh(reauthed_at_ms: Option<i64>, now_ms: i64, window_secs: u64) -> b
 }
 
 /// 今、本人確認をしたとセッションに残す。
-pub fn mark_reauthed(session: &Session<SessionRedisPool>) {
+pub fn mark_reauthed(session: &Session<SessionRedisPool>, user_id: Uuid) {
     session.set(REAUTH_SESSION_KEY, Utc::now().timestamp_millis());
+    session.set(REAUTH_USER_SESSION_KEY, user_id);
+}
+
+/// セッションの再認証記録を消す（ログイン確立時など、印を立て直さない経路で使う）。
+pub fn clear_reauth(session: &Session<SessionRedisPool>) {
+    session.remove(REAUTH_SESSION_KEY);
+    session.remove(REAUTH_USER_SESSION_KEY);
+}
+
+/// この利用者に対する再認証の時刻（ミリ秒）。セッションの `user_id` と印の利用者 ID が
+/// 一致するときだけ返す（別の利用者が同じセッションでログインし直したときは無効）。
+pub fn reauthed_at_ms(session: &Session<SessionRedisPool>, user_id: Uuid) -> Option<i64> {
+    if session.get::<Uuid>("user_id") != Some(user_id) {
+        return None;
+    }
+    if session.get::<Uuid>(REAUTH_USER_SESSION_KEY) != Some(user_id) {
+        return None;
+    }
+    session.get::<i64>(REAUTH_SESSION_KEY)
 }
 
 /// 直近の本人確認が有効期間の内でなければ `ReauthRequired`（403）を返す。
 pub fn require_recent_auth(
     session: &Session<SessionRedisPool>,
+    user_id: Uuid,
     window_secs: u64,
 ) -> Result<(), AuthError> {
-    let at = session.get::<i64>(REAUTH_SESSION_KEY);
+    let at = reauthed_at_ms(session, user_id);
     if is_fresh(at, Utc::now().timestamp_millis(), window_secs) {
         Ok(())
     } else {
