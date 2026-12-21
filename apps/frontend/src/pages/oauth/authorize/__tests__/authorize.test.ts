@@ -526,17 +526,18 @@ describe('/oauth/authorize: scope', () => {
 });
 
 describe('/oauth/authorize: loopback のクライアント', () => {
-  it('注意書きは製品名を決め打たず、アプリが名乗る名前を自称として出す', async () => {
+  it('注意書きは固定の文で、アプリが名乗る名前を含めない', async () => {
     stubFetch({ preview: hermesLoopbackPreview });
 
     const wrapper = await openPage(RAW_QUERY);
 
     const warning = wrapper.get('[data-testid="loopback-warning"]').text();
-    expect(warning).toContain('名前（「Hermes Agent」）はアプリが名乗っているだけです。');
-    expect(warning).toContain('そのアプリから自分で接続を始めた直後でなければ、拒否してください。');
-    // 別のクライアントの名で「拒否して」と読ませない
-    expect(warning).not.toContain('Claude Code');
-    expect(warning).not.toContain('Codex');
+    expect(warning).toBe(
+      'この端末で動くアプリが接続を求めています。上に出ている名前はアプリが名乗っているだけです。そのアプリから自分で接続を始めた直後でなければ、拒否してください。',
+    );
+    // 名前は自称なので、注意書きの枠の中には入れない。見出しの下にだけ出す
+    expect(warning).not.toContain('Hermes Agent');
+    expect(wrapper.get('[data-testid="client-name"]').text()).toBe('Hermes Agent');
   });
 
   it('注意書きとポートまでの戻り先を出し、テナント未選択・書き込みの scope を外した状態で始める', async () => {

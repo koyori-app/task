@@ -108,6 +108,38 @@ fn string_list(value: &Value) -> Option<Vec<&str>> {
     value.as_array()?.iter().map(Value::as_str).collect()
 }
 
+/// `client_name` に在れば文書を断る字。
+///
+/// 見えない字や向きを変える字は、同意の画面に出す名を別の名に見せられる。正直な文書は使わない
+/// ので、落とさず断る。落とすと、`Hermes\u{200B}Agent` が `HermesAgent` になるように、
+/// 名乗りを書き換えることになる。
+///
+/// 絵文字の並びに要る字は通す。ZWJ（U+200D）、異体字選択子（U+FE00〜FE0F・U+E0100〜E01EF）、
+/// 旗のタグ文字（U+E0020〜E007F）である。
+fn is_disallowed_in_client_name(c: char) -> bool {
+    // C0（改行とタブを含む）、DEL、C1
+    c.is_control()
+        || matches!(
+            c,
+            // bidi の制御（ALM、LRM・RLM、LRE〜RLO、LRI〜PDI）
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                // ゼロ幅の字（ZWSP・ZWNJ、WORD JOINER と見えない演算子、BOM）
+                | '\u{200B}'
+                | '\u{200C}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+                // 行と段落の区切り、見えない区切り、soft hyphen
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{180E}'
+                | '\u{00AD}'
+        )
+}
+
 fn redirect_uri_is_acceptable(raw: &str) -> bool {
     let Ok(url) = Url::parse(raw) else {
         return false;
@@ -139,7 +171,12 @@ pub fn validate_document(client_id: &str, body: &[u8]) -> Result<ClientMetadata,
     let client_name = document
         .get("client_name")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .ok_or_else(invalid)?;
+    // 前後の改行も断るので、trim の前に見る
+    if client_name.chars().any(is_disallowed_in_client_name) {
+        return Err(invalid());
+    }
+    let client_name = Some(client_name.trim())
         .filter(|name| !name.is_empty())
         .ok_or_else(invalid)?
         .chars()
@@ -589,6 +626,76 @@ mod tests {
         assert!(rejected(
             serde_json::json!({ "client_secret_expires_at": 0 })
         ));
+    }
+
+    #[test]
+    fn client_name_with_invisible_or_control_characters_is_rejected() {
+        let disallowed = [
+            ("NUL", '\u{0000}'),
+            ("タブ", '\t'),
+            ("LF", '\n'),
+            ("CR", '\r'),
+            ("ESC", '\u{001B}'),
+            ("DEL", '\u{007F}'),
+            ("C1 の NEL", '\u{0085}'),
+            ("C1 の CSI", '\u{009B}'),
+            ("ALM", '\u{061C}'),
+            ("LRM", '\u{200E}'),
+            ("RLM", '\u{200F}'),
+            ("LRE", '\u{202A}'),
+            ("RLE", '\u{202B}'),
+            ("PDF", '\u{202C}'),
+            ("LRO", '\u{202D}'),
+            ("RLO", '\u{202E}'),
+            ("LRI", '\u{2066}'),
+            ("RLI", '\u{2067}'),
+            ("FSI", '\u{2068}'),
+            ("PDI", '\u{2069}'),
+            ("ZWSP", '\u{200B}'),
+            ("ZWNJ", '\u{200C}'),
+            ("WORD JOINER", '\u{2060}'),
+            ("INVISIBLE TIMES", '\u{2062}'),
+            ("BOM", '\u{FEFF}'),
+            ("LINE SEPARATOR", '\u{2028}'),
+            ("PARAGRAPH SEPARATOR", '\u{2029}'),
+            ("MONGOLIAN VOWEL SEPARATOR", '\u{180E}'),
+            ("SOFT HYPHEN", '\u{00AD}'),
+        ];
+        for (label, c) in disallowed {
+            assert!(
+                rejected(serde_json::json!({ "client_name": format!("Hermes{c}Agent") })),
+                "{label}"
+            );
+        }
+        // 前後に付いていても、trim で落とさずに断る
+        assert!(rejected(
+            serde_json::json!({ "client_name": "\nHermes Agent" })
+        ));
+        assert!(rejected(
+            serde_json::json!({ "client_name": "Hermes Agent\u{202E}" })
+        ));
+    }
+
+    #[test]
+    fn client_name_keeps_japanese_and_emoji_sequences() {
+        for name in [
+            "Hermes Agent",
+            "日本語のアプリ",
+            // ZWJ の並び
+            "\u{1F9D1}\u{200D}\u{1F4BB} 開発の助手",
+            // 異体字選択子（絵文字の表示と、漢字の異体字）
+            "\u{2764}\u{FE0F} Agent",
+            "\u{845B}\u{E0100}城",
+            // 肌の色の修飾
+            "\u{1F44D}\u{1F3FD} Agent",
+            // 旗のタグ文字
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F} Agent",
+            // 改行でない空白は前後を落として通す
+            " Hermes\u{00A0}Agent ",
+        ] {
+            let kept = validated(serde_json::json!({ "client_name": name })).expect(name);
+            assert_eq!(kept.client_name, name.trim(), "{name}");
+        }
     }
 
     #[test]
