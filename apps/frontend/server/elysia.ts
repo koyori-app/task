@@ -1,5 +1,6 @@
 import { apiProxyPlugin } from '#/middlewares/api-proxy';
 import { frameGuard } from '#/middlewares/frame-guard';
+import { oauthDiscovery404Plugin } from '#/middlewares/oauth-discovery-404';
 import { pwaManifestPlugin } from '#/pwa';
 import { prehydrationQueryGuard } from '#/middlewares/prehydration-query-guard';
 import { renderDescriptionPlugin } from '#/middlewares/render-description';
@@ -55,6 +56,10 @@ export function getApp() {
   app.use(renderDescriptionPlugin);
 
   app.use(apiProxyPlugin);
+
+  // MCP の OAuth クライアントが「無ければ 404」と見て撃つ道（POST /register と /.well-known/ の下の
+  // 無い文書）に、Vike の画面の HTML でなく JSON の 404 を返す。api-proxy が運ぶ 2 つの文書は先に当たる。
+  app.use(oauthDiscovery404Plugin);
 
   return app;
 }
