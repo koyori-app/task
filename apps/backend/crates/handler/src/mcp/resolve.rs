@@ -5,12 +5,15 @@
 //! `crates/cli/src/commands/tasks.rs` の `FieldResolver`）と同じ。`handler` から `cli` は
 //! 参照できないので、要る分を写している。片方を変えたら、もう片方も合わせる。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::inner::{InnerApi, ToolFailure};
+
+/// 担当者の種類名（エラーの見出し。CLI と同じ綴り）
+const ASSIGNABLE_USER_KIND: &str = "Assignable user";
 
 fn is_uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok()
@@ -479,12 +482,57 @@ impl<'a> ProjectNames<'a> {
         listed_uuid(named.kind(), id)
     }
 
+    /// 異なる担当者名を、まとめた照会（`?usernames=`、上限ごと）で引いて覚える
+    /// （`crates/cli/src/commands/tasks.rs` の `prefetch_users`、TASK-627）。
+    ///
+    /// UUID は照会しない。一致しなかった名前・曖昧な名前・照会の失敗は覚えず、
+    /// `user` が要素の順に名前ごとの照会で従来どおりの文面を返す。
+    pub(super) async fn prefetch_users<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
+        let mut seen = HashSet::new();
+        let pending: Vec<&str> = names
+            .into_iter()
+            .filter(|name| {
+                Uuid::parse_str(name).is_err()
+                    && !self.users.contains_key(*name)
+                    && seen.insert(*name)
+            })
+            .collect();
+        if pending.len() < 2 {
+            return;
+        }
+        for chunk in pending.chunks(payload::project_members::ASSIGNABLE_USERNAMES_MAX) {
+            let Ok(matched) = list_collection(
+                self.api,
+                self.tenant_id,
+                self.project_id,
+                "assignable-users",
+                &[("usernames", chunk.join(","))],
+                String::new,
+            )
+            .await
+            else {
+                return;
+            };
+            for name in chunk {
+                let candidates: Vec<(&str, &str)> = matched
+                    .iter()
+                    .filter(|user| str_field(user, "username").eq_ignore_ascii_case(name))
+                    .map(|user| (str_field(user, "id"), str_field(user, "username")))
+                    .collect();
+                if let Ok(id) = pick_named(ASSIGNABLE_USER_KIND, name, &candidates)
+                    .and_then(|id| listed_uuid(ASSIGNABLE_USER_KIND, id))
+                {
+                    self.users.insert((*name).to_string(), id);
+                }
+            }
+        }
+    }
+
     /// 担当者はユーザー名で指す（`crates/cli/src/resolve.rs` の `resolve_user_id`）。
     ///
     /// 名前を 1 つ引くだけの `?username=` は `read:task` でも通る。一致が無ければ候補を
     /// 添えるために全件を引き直す。
     pub(super) async fn user(&mut self, value: &str) -> Result<Uuid, ToolFailure> {
-        const KIND: &str = "Assignable user";
         if let Ok(uuid) = Uuid::parse_str(value) {
             return Ok(uuid);
         }
@@ -508,7 +556,10 @@ impl<'a> ProjectNames<'a> {
             .iter()
             .any(|user| str_field(user, "username").eq_ignore_ascii_case(value))
         {
-            let id = listed_uuid(KIND, pick_named(KIND, value, &pairs(&matched, "username"))?)?;
+            let id = listed_uuid(
+                ASSIGNABLE_USER_KIND,
+                pick_named(ASSIGNABLE_USER_KIND, value, &pairs(&matched, "username"))?,
+            )?;
             self.users.insert(value.to_string(), id);
             return Ok(id);
         }
@@ -525,7 +576,7 @@ impl<'a> ProjectNames<'a> {
         .await
         .unwrap_or_default();
         Err(not_found_with_candidates(
-            KIND,
+            ASSIGNABLE_USER_KIND,
             value,
             &candidates
                 .iter()
@@ -887,5 +938,224 @@ mod tests {
             pick_tenant(&tenants[2..], "nope").unwrap_err().message,
             "Tenant not found: nope (this token can be used in: Solo (3))"
         );
+    }
+
+    /// `assignable-users` の照会に応えるルーター。受け取ったクエリ（復号済み）を記録する
+    struct AssignableUsersMock {
+        router: axum::Router,
+        queries: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl AssignableUsersMock {
+        fn calls(&self) -> Vec<String> {
+            self.queries.lock().unwrap().clone()
+        }
+    }
+
+    fn assignable_users_mock(
+        users: Vec<(Uuid, &'static str)>,
+        failure: Option<axum::http::StatusCode>,
+    ) -> AssignableUsersMock {
+        use axum::{
+            Json,
+            body::Body,
+            http::Request,
+            response::{IntoResponse, Response},
+        };
+        let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = queries.clone();
+        let router = axum::Router::new().fallback(move |request: Request<Body>| {
+            let recorded = recorded.clone();
+            let users = users.clone();
+            async move {
+                let raw = request.uri().query().unwrap_or_default().to_string();
+                let query = urlencoding::decode(&raw)
+                    .map(|value| value.into_owned())
+                    .unwrap_or_default();
+                recorded.lock().unwrap().push(query.clone());
+                if let Some(status) = failure {
+                    return (status, Json(json!({ "message": "boom" }))).into_response();
+                }
+                let param = |key: &str| {
+                    query.split('&').find_map(|pair| {
+                        pair.strip_prefix(key)
+                            .and_then(|rest| rest.strip_prefix('='))
+                            .map(str::to_string)
+                    })
+                };
+                let matching = |predicate: &dyn Fn(&str) -> bool| -> Response {
+                    let items: Vec<Value> = users
+                        .iter()
+                        .filter(|(_, username)| predicate(username))
+                        .map(|(id, username)| json!({ "id": id.to_string(), "username": username }))
+                        .collect();
+                    Json(Value::Array(items)).into_response()
+                };
+                if let Some(usernames) = param("usernames") {
+                    let names: Vec<String> = usernames.split(',').map(str::to_string).collect();
+                    return matching(&|username| {
+                        names.iter().any(|name| username.eq_ignore_ascii_case(name))
+                    });
+                }
+                if let Some(username) = param("username") {
+                    return matching(&|name| name.eq_ignore_ascii_case(&username));
+                }
+                // 候補の全件
+                matching(&|_| true)
+            }
+        });
+        AssignableUsersMock { router, queries }
+    }
+
+    fn api_for(router: &axum::Router) -> InnerApi {
+        let (parts, ()) = axum::http::Request::builder()
+            .uri("/mcp")
+            .header(axum::http::header::AUTHORIZATION, "Bearer pat-1")
+            .body(())
+            .unwrap()
+            .into_parts();
+        InnerApi::from_parts(router, &parts).unwrap()
+    }
+
+    #[tokio::test]
+    async fn prefetch_users_skips_the_batch_for_no_names_uuids_or_one_distinct_name() {
+        let alice = Uuid::from_u128(1);
+        let mock = assignable_users_mock(vec![(alice, "alice")], None);
+        let api = api_for(&mock.router);
+        let mut names = ProjectNames::new(&api, "t", "p");
+        let uuid = Uuid::from_u128(9).to_string();
+
+        names.prefetch_users(std::iter::empty()).await;
+        names.prefetch_users([uuid.as_str()]).await;
+        names.prefetch_users(["alice", "alice"]).await;
+
+        assert!(mock.calls().is_empty(), "{:?}", mock.calls());
+        assert_eq!(names.user("alice").await.unwrap(), alice);
+        assert_eq!(mock.calls(), vec!["username=alice".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn prefetch_users_batches_distinct_names_and_splits_at_the_limit() {
+        let users: Vec<(Uuid, &'static str)> = (0..21)
+            .map(|index| {
+                (
+                    Uuid::from_u128(index + 1),
+                    Box::leak(format!("user{index}").into_boxed_str()) as &'static str,
+                )
+            })
+            .collect();
+        let mock = assignable_users_mock(users.clone(), None);
+        let api = api_for(&mock.router);
+
+        // 2〜20 人なら 1 回のまとめ照会で済み、`user()` は個別に照会しない
+        let mut names = ProjectNames::new(&api, "t", "p");
+        names.prefetch_users(["user0", "user1", "user2"]).await;
+        assert_eq!(
+            mock.calls(),
+            vec!["usernames=user0,user1,user2".to_string()]
+        );
+        assert_eq!(names.user("user1").await.unwrap(), users[1].0);
+        assert_eq!(mock.calls().len(), 1);
+
+        // 上限（20 人）を越えると上限ごとに分かれる
+        let mock = assignable_users_mock(users.clone(), None);
+        let api = api_for(&mock.router);
+        let mut names = ProjectNames::new(&api, "t", "p");
+        let all: Vec<String> = (0..21).map(|index| format!("user{index}")).collect();
+        names.prefetch_users(all.iter().map(String::as_str)).await;
+        let calls = mock.calls();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls[0],
+            format!(
+                "usernames={}",
+                (0..20)
+                    .map(|index| format!("user{index}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        );
+        assert_eq!(calls[1], "usernames=user20");
+        assert_eq!(names.user("user20").await.unwrap(), users[20].0);
+        assert_eq!(mock.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn prefetch_users_leaves_unknown_and_ambiguous_names_to_user() {
+        let alice_lower = Uuid::from_u128(1);
+        let alice_upper = Uuid::from_u128(2);
+        let bob = Uuid::from_u128(3);
+        let users = vec![(alice_lower, "Alice"), (alice_upper, "alice"), (bob, "bob")];
+        let mock = assignable_users_mock(users, None);
+        let api = api_for(&mock.router);
+
+        let mut names = ProjectNames::new(&api, "t", "p");
+        names.prefetch_users(["ALICE", "bob"]).await;
+        assert_eq!(names.user("bob").await.unwrap(), bob);
+        let ambiguous = names.user("ALICE").await.unwrap_err();
+        assert_eq!(
+            ambiguous.message,
+            format!(
+                "Ambiguous Assignable user: ALICE (candidates: Alice ({alice_lower}), alice ({alice_upper})); specify a UUID"
+            )
+        );
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "usernames=ALICE,bob".to_string(),
+                "username=ALICE".to_string()
+            ]
+        );
+
+        let mock = assignable_users_mock(vec![(alice_lower, "Alice"), (bob, "bob")], None);
+        let api = api_for(&mock.router);
+        let mut names = ProjectNames::new(&api, "t", "p");
+        names.prefetch_users(["ghost", "bob"]).await;
+        let not_found = names.user("ghost").await.unwrap_err();
+        assert_eq!(
+            not_found.message,
+            "Assignable user not found: ghost (this project has Alice, bob)"
+        );
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "usernames=ghost,bob".to_string(),
+                "username=ghost".to_string(),
+                String::new()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn prefetch_users_stops_on_a_failed_batch_and_user_explains_it() {
+        for status in [
+            axum::http::StatusCode::FORBIDDEN,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let mock = assignable_users_mock(Vec::new(), Some(status));
+            let api = api_for(&mock.router);
+            let mut names = ProjectNames::new(&api, "t", "p");
+            let all: Vec<String> = (0..21).map(|index| format!("user{index}")).collect();
+
+            names.prefetch_users(all.iter().map(String::as_str)).await;
+
+            // 1 つ目のまとめ照会が失敗したら、後続のまとめ照会は撃たない
+            let calls = mock.calls();
+            assert_eq!(calls.len(), 1, "{status}: {calls:?}");
+            assert!(calls[0].starts_with("usernames="), "{calls:?}");
+
+            let failure = names.user("user0").await.unwrap_err();
+            if status == axum::http::StatusCode::FORBIDDEN {
+                assert!(
+                    failure
+                        .text()
+                        .contains("could not look up the assignee \"user0\""),
+                    "{}",
+                    failure.text()
+                );
+            } else {
+                assert_eq!(failure.text(), "500 boom");
+            }
+        }
     }
 }

@@ -264,6 +264,91 @@ async fn bulk_create_tasks_needs_write_task() {
     assert_eq!(task_count(&app, &fx).await, 0);
 }
 
+#[tokio::test]
+async fn bulk_create_tasks_resolves_distinct_assignees_in_one_batch() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let first = insert_member(&app, fx.tp.tenant_id).await;
+    let second = insert_member(&app, fx.tp.tenant_id).await;
+    let names = [
+        username(&app, fx.user.id).await,
+        username(&app, first.id).await,
+        username(&app, second.id).await,
+    ];
+    let users = [fx.user.id, first.id, second.id];
+
+    app.clear_sql_log();
+    let created = call(
+        &app,
+        &token,
+        "bulk_create_tasks",
+        json!({
+            "project": fx.project_key,
+            "tasks": [
+                { "title": "一件目", "assignees": [names[0]] },
+                { "title": "二件目", "assignees": [names[1]] },
+                { "title": "三件目", "assignees": [names[2]] },
+            ],
+        }),
+    )
+    .await
+    .json();
+    let tasks = created["tasks"].as_array().expect("tasks");
+    for (index, user_id) in users.iter().enumerate() {
+        assert_eq!(
+            tasks[index]["assignees"][0]["user"]["id"],
+            user_id.to_string(),
+            "{created}"
+        );
+    }
+    let sql = app.sql_since_clear();
+    // 担当者候補の名前引き（`users_matching_names`）の文だけを数える。応答に載せる担当者の
+    // 行は別の文（並び順の無い `id IN`）で引かれる
+    let lookups = sql
+        .iter()
+        .filter(|statement| {
+            statement.contains(r#"FROM "users" WHERE "users"."id" IN"#)
+                && statement.contains(r#"ORDER BY "users"."username" ASC"#)
+        })
+        .count();
+    assert_eq!(lookups, 1, "担当者の名前引きはまとめて 1 回: {sql:#?}");
+}
+
+#[tokio::test]
+async fn bulk_create_tasks_with_an_unknown_assignee_names_the_element_and_creates_none() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let me = username(&app, fx.user.id).await;
+    let member = insert_member(&app, fx.tp.tenant_id).await;
+    let member_name = username(&app, member.id).await;
+
+    let outcome = call(
+        &app,
+        &token,
+        "bulk_create_tasks",
+        json!({
+            "project": fx.project_key,
+            "tasks": [
+                { "title": "ok", "assignees": [me] },
+                { "title": "ng", "assignees": [member_name, "ghost"] },
+            ],
+        }),
+    )
+    .await;
+    let mut listed = [me, member_name];
+    listed.sort();
+    assert_eq!(
+        outcome.error(),
+        format!(
+            "tasks[1]: Assignable user not found: ghost (this project has {})",
+            listed.join(", ")
+        )
+    );
+    assert_eq!(task_count(&app, &fx).await, 0, "1 件も作らない");
+}
+
 // ---- delete_task ----
 
 #[tokio::test]

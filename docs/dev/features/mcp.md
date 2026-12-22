@@ -351,7 +351,7 @@ UUID は確かめずに API へ渡す。
 | `search_tasks` | `project`、`q`、`limit`、`offset` | `GET …/tasks/search` |
 | `get_task` | `task`、`project` | `GET …/tasks/{task}` |
 | `create_task` | `project`、`title`、`description`、`status`、`priority`、`parent_task_id`、`labels`、`assignees`、`task_type`、`milestone`、`sprint`、`soft_deadline`、`hard_deadline`、`planned_start_on`、`estimated_minutes` | `POST …/projects/{project}/tasks` |
-| `update_task` | `task`、`project`、`title`、`description`、`clear_description`、`status`、`priority`、`progress_pct`、`add_labels`、`remove_labels`、`add_assignees`、`remove_assignees`、`is_archived` | `PUT …/tasks/{task}` |
+| `update_task` | `task`、`project`、`title`、`description`、`clear_description`、`status`、`priority`、`progress_pct`、`add_labels`、`remove_labels`、`add_assignees`、`remove_assignees`、`is_archived`、`parent_task_id`、`clear_parent_task_id` | `parent_task_id` が `KEY-N` なら `GET …/tasks/{parent}`、`PUT …/tasks/{task}` |
 | `list_task_comments` | `task`、`project` | `GET …/tasks/{task}/comments` |
 | `add_task_comment` | `task`、`project`、`body`、`parent_comment_id` | `POST …/tasks/{task}/comments` |
 | `list_task_pull_requests` | `task`、`project` | `GET …/tasks/{task}/forge` |
@@ -395,6 +395,7 @@ UUID は確かめずに API へ渡す。
 更新の API は担当者を置き換えで受けるので、`update_task` はいまの担当者を `GET …/tasks/{task}` で読んでから置き換えの一覧を送る。読んでから送るまでの間に画面などで足された担当者は外れる。
 `soft_deadline` と `hard_deadline` は RFC 3339 か `YYYY-MM-DD` で渡し、`YYYY-MM-DD` はその日の始まりの UTC として読む。
 `priority` の値は API が検証する。
+`parent_task_id` は同じプロジェクトの `KEY-N` か UUID で指す。`KEY-N` は `task` のプロジェクトの中で引くので `read:project` は要らない。別のプロジェクトのキーや無い番号は `404 not-found`、自己参照と循環は `409 conflict` になる。`clear_parent_task_id` を `true` にすると親から外れる。両方を渡したときは解除が優先される。
 
 個別の PR を扱うツールは番号の `pr` で指す。規則は[レビュー指摘](/dev/features/review-findings)にある。
 `list_reviewed_pull_requests` は `tenant` と `project` を省略すると束縛された全テナントを横断する。`state` は配列で渡す。テナントとプロジェクトの指定には UUID を使え、名前やキーの解決にはそれぞれ `read:tenant`、`read:project` が要る。
@@ -546,7 +547,7 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 - CLI の `sprints list`、`sprints burndown`、`my complete` に当たる専用のツールは無い。`list_project_options` の `sprints`、`get_sprint`、`update_task` を使う
 - `list_my_tasks` の `today` と `week` は UTC で決まる
 - `update_task` の担当者の変更は、いまの担当者を読んでから置き換える。その間にほかから足された担当者は外れる
-- `update_task` で変えられるのは、表に挙げた項目だけである。期限、親タスクなどの変更は REST API か CLI を使う
+- `update_task` で変えられるのは、表に挙げた項目だけである。期限などの変更は REST API か CLI を使う
 - Claude Code のクラウド環境の network secrets で PAT を渡せるかは確かめていない
 - 動的なクライアントの登録（DCR）は受けない。認可サーバーの文書に `registration_endpoint` は出さず、慣例の `POST /register` には JSON の 404 を返す
 - `private_key_jwt` でのクライアントの認証は受けない
@@ -617,3 +618,4 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-12-21 | 既定の許可の一覧に Hermes Agent を足す | 文書は Claude Code・Codex CLI と同じ型（`none` の公開クライアントで、戻り先は loopback の http）で、今の検証をそのまま通る。既定に無いと、運用者が一覧を書くまで接続できない |
 | 2026-12-21 | Hermes Agent の新しい URL（`hermesagent.com`）も既定に足し、旧い URL も残す | Hermes Agent は新しい版で `client_id` の URL を移した。旧い URL は、旧い版で済ませたログインを使い続ける時に使われるので、外すとその接続が止まる。新しい文書も、戻り先と認証方式は旧い文書と同じで、今の検証をそのまま通る |
 | 2026-12-22 | `client_name` の見えない字と向きを変える字は、落とさず文書を断る。同意の画面の loopback の注意書きには名前を入れない | 名前はクライアントの自称で、bidi の制御やゼロ幅の字で別の名に見せられる。正直な文書はこれらの字を使わないので、断っても困らない。落とすと、`Hermes` と `Agent` の間のゼロ幅の字が消えて別の名になるように、名乗りを書き換える。注意書きは利用者が読む指示なので、自称の名を混ぜない |
+| 2026-12-22 | `update_task` で親タスクを付け替え・解除できるようにする（TASK-851） | REST API は既に `parent_task_id` と `clear_parent_task_id` に対応している。`KEY-N` の引き方は関係の追加と同じく、`task` のプロジェクトの中で引く |

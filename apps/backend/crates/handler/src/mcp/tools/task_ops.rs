@@ -156,7 +156,7 @@ impl TaskMcp {
         let tenant_id = resolve::tenant_id(&api, args.tenant.as_deref()).await?;
         let project_id = resolve::project_id(&api, &tenant_id, &args.project).await?;
         // 状態とラベルなどの一覧は要素の間で使い回し、種類ごとに 1 回だけ引く。
-        // 担当者は引けた名前ごとに取っておく
+        // 担当者は全要素の名前を先にまとめて引き、引けた名前ごとに取っておく
         let mut names = resolve::ProjectNames::new(&api, &tenant_id, &project_id);
         let mut statuses = None;
         // 引数の `status` は要素より先に 1 回だけ引く。誤りを要素の失敗に見せず、
@@ -169,6 +169,13 @@ impl TaskMcp {
             ),
             None => None,
         };
+        names
+            .prefetch_users(
+                parsed
+                    .iter()
+                    .flat_map(|task| task.assignees.iter().map(String::as_str)),
+            )
+            .await;
         let mut bodies = Vec::with_capacity(parsed.len());
         for (index, mut task) in parsed.into_iter().enumerate() {
             if task.status.is_none() {
