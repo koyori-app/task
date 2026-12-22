@@ -12,8 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const REGENERATE: &str = "/v1/auth/2fa/recovery-codes/regenerate";
 
+/// 有効化（verify-setup）で使った時間枠は再利用できないので、印を消してから同じ枠のコードで通す。
 async fn login_with_totp(app: &mut TestApp, user: &TestUser, secret: &str) {
     app.login_half_authed(user).await;
+    reset_last_used_step(app, user.id).await;
     let code = current_totp_code(secret, &app.state.settings.totp_issuer, &user.email);
     let verify = app
         .post_json_with_session("/v1/auth/2fa/verify", serde_json::json!({ "code": code }))
@@ -393,6 +395,8 @@ async fn regenerate_recovery_codes_replaces_old_codes() {
     let user = app.insert_user_default().await;
     let enabled = app.enable_2fa(&user).await;
     login_with_totp(&mut app, &user, &enabled.totp_secret).await;
+    // ログインで使った時間枠のコードを再生成にもう一度使うため
+    reset_last_used_step(&app, user.id).await;
 
     let code = current_totp_code(
         &enabled.totp_secret,
