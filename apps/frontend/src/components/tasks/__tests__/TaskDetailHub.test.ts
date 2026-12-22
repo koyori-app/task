@@ -524,6 +524,23 @@ describe('TaskDetailHub', () => {
     expect(wrapper.emitted('save:soft_deadline')).toEqual([['2026-08-23']]);
   });
 
+  // 日付の 3 行は v-for の中にあるので、文字列 ref だと配列が入りフォーカスが効かなくなる
+  it('日付の編集を開くと入力欄にフォーカスが移る', async () => {
+    const wrapper = mount(TaskDetailHub, {
+      props: {
+        task,
+        projectKey: 'TEST',
+        statuses: [],
+        statusId: task.status_id,
+      },
+      attachTo: document.body,
+    });
+
+    await wrapper.get('button[aria-label="ハード期限を編集"]').trigger('click');
+    const input = wrapper.get<HTMLInputElement>('input[aria-label="ハード期限"]');
+    expect(document.activeElement).toBe(input.element);
+  });
+
   it('開始予定日は日付文字列のまま送り、期限より後なら送らずに警告する', async () => {
     const wrapper = mount(TaskDetailHub, {
       props: {

@@ -283,6 +283,11 @@ const uploadFile = useProjectFileUpload(
 /** 説明の入力欄が貼り付けたファイルを上げている最中か。その間は保存を止める（途中の本文を保存しない） */
 const descriptionUploading = ref(false);
 const editingControlRef = ref<HTMLElement | ComponentPublicInstance | null>(null);
+/** 日付は v-for の中にあるので、文字列 ref だと配列になる。編集中の欄だけを単体で持つ */
+function setDateControl(el: Element | ComponentPublicInstance | null, field: EditableField) {
+  if (el) editingControlRef.value = el as HTMLElement | ComponentPublicInstance;
+  else if (editingField.value === field) editingControlRef.value = null;
+}
 /** 編集に入った時点で読み込み中だった編集器。ref が付いたらフォーカスする */
 let focusWhenReady: EditableField | null = null;
 watch(editingControlRef, (control) => {
@@ -475,6 +480,7 @@ async function startEditing(field: EditableField) {
     return;
   }
   editingField.value = field;
+  editingControlRef.value = null;
   focusWhenReady = null;
   switch (field) {
     case 'title':
@@ -521,6 +527,7 @@ function focusEditingControl() {
 
 function cancelEditing() {
   editingField.value = null;
+  editingControlRef.value = null;
   draftValue.value = '';
 }
 
@@ -1084,7 +1091,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                 >
                   <div v-if="editingField === row.field" class="flex min-h-9 items-center gap-1">
                     <Input
-                      ref="editingControlRef"
+                      :ref="(el) => setDateControl(el, row.field)"
                       :data-editing="row.field"
                       type="date"
                       class="max-w-40"
