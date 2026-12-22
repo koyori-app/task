@@ -240,36 +240,41 @@ pub async fn update_comment(
         return Err(AppError::Forbidden);
     }
 
-    // 編集前のメンションはロックして読んだ本文から拾う。重なった編集は先の本文と比べる
-    let old_mentions = extract_mentions(&txn, &comment.body, project_id).await?;
-    let new_mentions = extract_mentions(&txn, &payload.body, project_id).await?;
+    let updated = if comment.body == payload.body {
+        comment
+    } else {
+        // 編集前のメンションはロックして読んだ本文から拾う。重なった編集は先の本文と比べる
+        let old_mentions = extract_mentions(&txn, &comment.body, project_id).await?;
+        let new_mentions = extract_mentions(&txn, &payload.body, project_id).await?;
 
-    // 編集前から存在するメンションを除き、新規に追加されたメンションのみ通知
-    let old_set: std::collections::HashSet<Uuid> = old_mentions.into_iter().collect();
-    let added_mentions: Vec<Uuid> = new_mentions
-        .into_iter()
-        .filter(|id| !old_set.contains(id))
-        .collect();
+        // 編集前から存在するメンションを除き、新規に追加されたメンションのみ通知
+        let old_set: std::collections::HashSet<Uuid> = old_mentions.into_iter().collect();
+        let added_mentions: Vec<Uuid> = new_mentions
+            .into_iter()
+            .filter(|id| !old_set.contains(id))
+            .collect();
 
-    let comment_id = comment.id;
-    let mut active: task_comments::ActiveModel = comment.into();
-    active.body = Set(payload.body);
-    active.updated_at = Set(chrono::Utc::now().into());
-    let updated = active.update(&txn).await?;
-    dispatch(
-        &txn,
-        &TaskEventContext {
-            project_id,
-            task_id,
-            actor_id: Some(user_id),
-            notify: true,
-        },
-        TaskEvent::CommentEdited {
-            comment_id,
-            added_mentions: &added_mentions,
-        },
-    )
-    .await?;
+        let comment_id = comment.id;
+        let mut active: task_comments::ActiveModel = comment.into();
+        active.body = Set(payload.body);
+        active.updated_at = Set(chrono::Utc::now().into());
+        let updated = active.update(&txn).await?;
+        dispatch(
+            &txn,
+            &TaskEventContext {
+                project_id,
+                task_id,
+                actor_id: Some(user_id),
+                notify: true,
+            },
+            TaskEvent::CommentEdited {
+                comment_id,
+                added_mentions: &added_mentions,
+            },
+        )
+        .await?;
+        updated
+    };
     txn.commit().await?;
     let mut response: TaskCommentResponse = updated.into();
     response.mentions =
