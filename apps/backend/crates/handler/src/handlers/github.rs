@@ -6,10 +6,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use hmac::{Hmac, KeyInit, Mac};
-use sea_orm::prelude::Uuid;
 use sha2::Sha256;
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};

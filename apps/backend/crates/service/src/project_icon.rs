@@ -1,5 +1,6 @@
 //! プロジェクトのアイコン画像。キーと保存は `icon_image` をテナントと共有する。
 
+use crate::db_handle::DbConn;
 use bytes::Bytes;
 use common::error::AppError;
 use entity::projects;
@@ -52,13 +53,14 @@ pub async fn lock_tenant_icon_keys(
 }
 
 pub async fn upload(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     storage: &dyn StorageBackend,
     base_url: &str,
     tenant_id: Uuid,
     id: Uuid,
     bytes: Bytes,
 ) -> Result<projects::Model, AppError> {
+    let db = db.conn();
     let key = icon_image::store(storage, PREFIX, bytes).await?;
 
     let staged = async {

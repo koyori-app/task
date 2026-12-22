@@ -1,6 +1,7 @@
+use crate::db_handle::DbConn;
 use common::error::AppError;
 use payload::task_query::*;
-use sea_orm::{ConnectionTrait, DbBackend, FromQueryResult, Statement};
+use sea_orm::{DbBackend, FromQueryResult, Statement};
 use uuid::Uuid;
 #[derive(FromQueryResult)]
 struct CountRow {
@@ -16,10 +17,8 @@ struct PriorityRow {
 struct TotalRow {
     count: i64,
 }
-pub async fn facets<C: ConnectionTrait>(
-    db: &C,
-    project_id: Uuid,
-) -> Result<TaskFacetsResponse, AppError> {
+pub async fn facets<C: DbConn>(db: &C, project_id: Uuid) -> Result<TaskFacetsResponse, AppError> {
+    let db = db.conn();
     let predicate = "t.project_id = $1 AND t.deleted_at IS NULL AND t.is_archived = false";
     let mut groups = Vec::new();
     for (key, join) in [

@@ -90,8 +90,8 @@ fn run_failing_job(
             .block_on(async {
                 let app = TestApp::new().await;
                 let queue = format!("retry_limit_{}", Uuid::new_v4().simple());
-                let mut storage: ProbeStorage = PostgresStorage::new(&app.state.pg_pool)
-                    .with_config(Config::default().queue(&queue));
+                let mut storage: ProbeStorage =
+                    PostgresStorage::new(&app.pg_pool).with_config(Config::default().queue(&queue));
                 storage
                     .push_task(
                         TaskBuilder::new("victim@example.com".to_owned())

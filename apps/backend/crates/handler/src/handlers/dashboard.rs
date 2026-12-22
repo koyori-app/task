@@ -2,7 +2,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::{AppState, error::AppError, extractors::AuthUser, openapi::CrudErrors};
 use entity::scopes::Scope;

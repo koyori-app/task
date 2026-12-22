@@ -7,8 +7,8 @@ use axum::{
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::extractors::{CurrentUser, OptionalAuthUser, user_from_session};
 use crate::openapi::{InvalidInputError, OAuthErrors};

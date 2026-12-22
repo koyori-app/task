@@ -1,5 +1,6 @@
 //! プロジェクトの既定のステータスと、区分ごとの先頭のステータスを引く。
 
+use crate::db_handle::DbConn;
 use crate::error::AppError;
 use entity::project_statuses::{self, StatusCategory};
 use entity::{projects, tasks};
@@ -196,10 +197,11 @@ fn next_done(statuses: &[project_statuses::Model], except: Uuid) -> Option<Uuid>
 }
 
 /// プロジェクトとそのステータス（position 順）。プロジェクトが無ければ NotFound
-pub async fn list_statuses<C: ConnectionTrait>(
+pub async fn list_statuses<C: DbConn>(
     db: &C,
     project_id: Uuid,
 ) -> Result<(projects::Model, Vec<project_statuses::Model>), AppError> {
+    let db = db.conn();
     // 既定の参照とステータスを 1 文で読む。2 文に分けると、既定の付け替えの COMMIT をまたいで
     // 「どの行も既定でない」「完了でない行が既定の完了」の組が返る
     projects::Entity::find_by_id(project_id)
@@ -213,10 +215,11 @@ pub async fn list_statuses<C: ConnectionTrait>(
 
 /// ステータスを作る。作ったステータスと、既定の参照を更新した後のプロジェクトを返す
 pub async fn create_status(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     payload: CreateStatusRequest,
 ) -> Result<(project_statuses::Model, projects::Model), AppError> {
+    let db = db.conn();
     // 完了ステータスは複数持てる。既定の完了（「完了にする」操作の移動先）は
     // 完了ステータスにしか付けられない。
     if payload.is_default_done && payload.category != StatusCategory::Done {
@@ -280,11 +283,12 @@ async fn lock_statuses(
 /// ステータスを更新する。更新後のステータスとプロジェクトと、確定後に書き戻しのジョブを
 /// 積むタスク（完了が変わり、Issue とのリンクがあるもの）を返す
 pub async fn update_status(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     id: Uuid,
     payload: UpdateStatusRequest,
 ) -> Result<(project_statuses::Model, projects::Model, Vec<Uuid>), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     // Serialize status changes for the project. In particular, two concurrent requests
     // must not both observe themselves as the next Done state.
@@ -381,10 +385,11 @@ pub async fn update_status(
 
 /// ステータスの並びを `payload.ids` の順にする。プロジェクトと並び替え後のステータスを返す
 pub async fn reorder_statuses(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     payload: ReorderRequest,
 ) -> Result<(projects::Model, Vec<project_statuses::Model>), AppError> {
+    let db = db.conn();
     // 並べ替えは全件の並びを渡す。ステータスを 1 件も持たないプロジェクトでも空の入力は受けない
     // （0 件同士で件数の検査を通り、WHEN の無い CASE が構文エラーになって 500 だった）。
     if payload.ids.is_empty() {
@@ -451,11 +456,12 @@ pub async fn reorder_statuses(
 
 /// ステータスを消す。タスクが残っていれば `migrate_to_status_id` へ移す
 pub async fn delete_status(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     id: Uuid,
     migrate_to_status_id: Option<Uuid>,
 ) -> Result<Vec<Uuid>, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let mut project = projects::Entity::find_by_id(project_id)
         .lock(LockType::NoKeyUpdate)

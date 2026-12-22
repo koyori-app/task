@@ -1,3 +1,4 @@
+use crate::db_handle::DbConn;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, prelude::Uuid,
@@ -16,11 +17,12 @@ pub use common::notifications::{
     TYPE_REVIEW_ROUND_ANY, TYPE_REVIEW_ROUND_CREATED, TYPE_STATUS_CHANGED,
 };
 
-pub async fn ensure_watcher<C: ConnectionTrait>(
+pub async fn ensure_watcher<C: DbConn>(
     db: &C,
     task_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     task_watchers::Entity::insert(task_watchers::ActiveModel {
         task_id: Set(task_id),
         user_id: Set(user_id),

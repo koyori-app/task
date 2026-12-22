@@ -12,7 +12,7 @@ use axum::{
 use axum_valid::Valid;
 use chrono::Utc;
 use reqwest::Url;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};

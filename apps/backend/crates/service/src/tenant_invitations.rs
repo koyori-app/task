@@ -5,6 +5,7 @@
 //! 配信済みのリンクを壊さない。再送・再招待で世代を上げたときだけ前のリンクが通らなくなる。
 //! 平文のトークンは DB にも apalis.jobs にも残らない。
 
+use crate::db_handle::DbConn;
 use std::sync::LazyLock;
 
 use base64::Engine;
@@ -116,12 +117,13 @@ struct CountRow {
     total: i64,
 }
 
-pub async fn list_received_invitations<C: ConnectionTrait>(
+pub async fn list_received_invitations<C: DbConn>(
     db: &C,
     user_id: Uuid,
     email: &str,
     query: &ListReceivedInvitationsQuery,
 ) -> Result<ReceivedTenantInvitationListResponse, AppError> {
+    let db = db.conn();
     let limit = query
         .limit
         .unwrap_or(DEFAULT_RECEIVED_INVITATIONS_LIMIT)
@@ -256,11 +258,12 @@ pub fn token_matches(
 /// このアドレスの利用者が既にテナントに居るか（オーナーを含む）。テナントが無ければ `false`。
 /// 発行・再送・承諾のほか、送信ジョブも送る前に確かめる（投入の後にメンバー追加 API で
 /// 入った人へ、承諾が already-member になるリンクを送らない）。
-pub async fn is_member_email<C: ConnectionTrait>(
+pub async fn is_member_email<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     email: &str,
 ) -> Result<bool, sea_orm::DbErr> {
+    let db = db.conn();
     let Some(user) = users::Entity::find()
         .filter(users::Column::Email.eq(email))
         .one(db)
@@ -344,10 +347,11 @@ pub async fn find_by_token<C: ConnectionTrait>(
 }
 
 /// テナントの保留中の招待。期限切れも返す。新しい順。
-pub async fn list_pending<C: ConnectionTrait>(
+pub async fn list_pending<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
 ) -> Result<Vec<tenant_invitations::Model>, DbErr> {
+    let db = db.conn();
     tenant_invitations::Entity::find()
         .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
         .order_by_desc(tenant_invitations::Column::CreatedAt)
@@ -355,10 +359,11 @@ pub async fn list_pending<C: ConnectionTrait>(
         .await
 }
 
-pub async fn load<C: ConnectionTrait>(
+pub async fn load<C: DbConn>(
     db: &C,
     invitation_id: Uuid,
 ) -> Result<tenant_invitations::Model, AppError> {
+    let db = db.conn();
     // 書き込みを確定した直後に読むので、無ければ（間で取り消された）404
     tenant_invitations::Entity::find_by_id(invitation_id)
         .one(db)
@@ -366,11 +371,12 @@ pub async fn load<C: ConnectionTrait>(
         .ok_or(AppError::NotFound)
 }
 
-pub async fn find_in_tenant<C: ConnectionTrait>(
+pub async fn find_in_tenant<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     invitation_id: Uuid,
 ) -> Result<tenant_invitations::Model, AppError> {
+    let db = db.conn();
     tenant_invitations::Entity::find_by_id(invitation_id)
         .filter(tenant_invitations::Column::TenantId.eq(tenant_id))
         .one(db)
@@ -380,12 +386,13 @@ pub async fn find_in_tenant<C: ConnectionTrait>(
 
 /// 招待を取り消す。無ければ 404。
 pub async fn revoke(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     invitation_id: Uuid,
     actor_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     // 監査ログの外部キーがテナント行を取る。招待の行より先に取らないと、テナントの削除と逆順になる
     crate::project_members::lock_membership_changes(&txn, tenant_id).await?;
@@ -431,11 +438,12 @@ pub async fn ensure_pending<C: ConnectionTrait>(
 
 /// トークンから保留中の招待を引く。無ければ 404（取り消し・承諾済み・発行し直し・招待者が
 /// そのロールを付けられなくなったものを含む）、期限切れなら 410。
-pub async fn pending_by_token<C: ConnectionTrait>(
+pub async fn pending_by_token<C: DbConn>(
     db: &C,
     token: &str,
     secret: &str,
 ) -> Result<tenant_invitations::Model, AppError> {
+    let db = db.conn();
     let invitation = find_by_token(db, token, secret)
         .await?
         .ok_or(AppError::NotFound)?;
@@ -444,11 +452,12 @@ pub async fn pending_by_token<C: ConnectionTrait>(
 }
 
 /// 承諾画面に出す招待の中身。
-pub async fn preview<C: ConnectionTrait>(
+pub async fn preview<C: DbConn>(
     db: &C,
     token: &str,
     secret: &str,
 ) -> Result<InvitationPreviewResponse, AppError> {
+    let db = db.conn();
     let invitation = pending_by_token(db, token, secret).await?;
     let tenant = tenants::Entity::find_by_id(invitation.tenant_id)
         .one(db)
@@ -470,11 +479,12 @@ pub async fn preview<C: ConnectionTrait>(
 }
 
 /// 宛先のアドレスで引いた保留中の招待。宛先が違えば 404。
-pub async fn pending_received<C: ConnectionTrait>(
+pub async fn pending_received<C: DbConn>(
     db: &C,
     invitation_id: Uuid,
     email: &str,
 ) -> Result<tenant_invitations::Model, AppError> {
+    let db = db.conn();
     let invitation = tenant_invitations::Entity::find_by_id(invitation_id)
         .filter(tenant_invitations::Column::Email.eq(email))
         .one(db)
@@ -485,11 +495,8 @@ pub async fn pending_received<C: ConnectionTrait>(
 }
 
 /// 自分宛ての招待を辞退する。無ければ 404。
-pub async fn decline<C: ConnectionTrait>(
-    db: &C,
-    invitation_id: Uuid,
-    email: &str,
-) -> Result<(), AppError> {
+pub async fn decline<C: DbConn>(db: &C, invitation_id: Uuid, email: &str) -> Result<(), AppError> {
+    let db = db.conn();
     let deleted = tenant_invitations::Entity::delete_many()
         .filter(tenant_invitations::Column::Id.eq(invitation_id))
         .filter(tenant_invitations::Column::Email.eq(email))
@@ -503,11 +510,12 @@ pub async fn decline<C: ConnectionTrait>(
 
 /// 招待を消して、利用者をテナントのメンバーに入れる。
 pub async fn accept(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user: &users::Model,
     invitation: tenant_invitations::Model,
     origin: AuditOrigin,
 ) -> Result<tenant_members::Model, AppError> {
+    let db = db.conn();
     if is_member_email(db, invitation.tenant_id, &invitation.email).await? {
         return Err(AppError::ConflictDetail("already-member".into()));
     }

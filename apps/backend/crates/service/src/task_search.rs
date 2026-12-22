@@ -1,5 +1,6 @@
 //! タスクの全文検索と類似タスク候補。
 
+use crate::db_handle::DbConn;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
@@ -22,13 +23,14 @@ fn use_pg_bigm_search() -> bool {
 }
 
 /// 検索語（trim 済み・非空）でプロジェクト内のタスクを全文検索する。
-pub async fn search<C: ConnectionTrait>(
+pub async fn search<C: DbConn>(
     db: &C,
     project_id: Uuid,
     query: &str,
     limit: u64,
     offset: u64,
 ) -> Result<SearchTasksResponse, AppError> {
+    let db = db.conn();
     let mentions = mention_search_terms(db, project_id, query).await?;
 
     // pg_bigm は LIKE + gin_bigm_ops で使う拡張であり tsvector 設定名ではない。
@@ -41,13 +43,14 @@ pub async fn search<C: ConnectionTrait>(
 }
 
 /// title が似ているタスクを類似度の高い順に返す（`title` は trim 済み・非空）。
-pub async fn similar<C: ConnectionTrait>(
+pub async fn similar<C: DbConn>(
     db: &C,
     project_id: Uuid,
     title: &str,
     exclude_task_id: Option<Uuid>,
     limit: u64,
 ) -> Result<SimilarTasksResponse, AppError> {
+    let db = db.conn();
     let hits = crate::tasks::find_similar(db, project_id, title, exclude_task_id, limit).await?;
     let models = tasks::Entity::find()
         .filter(tasks::Column::Id.is_in(hits.iter().map(|hit| hit.id)))

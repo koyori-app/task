@@ -3,7 +3,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
 };
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::auth_helpers::require_tenant_admin;
 use crate::{AppState, error::AppError, extractors::AuthUser, openapi::CrudErrors};

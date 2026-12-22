@@ -1,5 +1,6 @@
 //! タスクのコメントと履歴のユースケース。
 
+use crate::db_handle::DbConn;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait,
@@ -36,12 +37,13 @@ fn comment_body(model: &task_comments::Model) -> Option<String> {
     }
 }
 
-pub async fn list_comments<C: ConnectionTrait>(
+pub async fn list_comments<C: DbConn>(
     db: &C,
     project_id: Uuid,
     task_id: Uuid,
     viewer_id: Uuid,
 ) -> Result<CommentListResponse, AppError> {
+    let db = db.conn();
     let all = task_comments::Entity::find()
         .filter(task_comments::Column::TaskId.eq(task_id))
         .order_by_asc(task_comments::Column::CreatedAt)
@@ -135,12 +137,13 @@ pub async fn list_comments<C: ConnectionTrait>(
 }
 
 pub async fn create_comment(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     task: &tasks::Model,
     user_id: Uuid,
     payload: CreateCommentRequest,
 ) -> Result<TaskCommentResponse, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     if let Some(parent_id) = payload.parent_comment_id {
         // 親の削除（`FOR UPDATE`）とだけ直列にする。`KEY SHARE` は編集・リアクションの
@@ -227,13 +230,14 @@ async fn lock_live_comment<C: ConnectionTrait>(
 }
 
 pub async fn update_comment(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     task_id: Uuid,
     comment_id: Uuid,
     user_id: Uuid,
     payload: UpdateCommentRequest,
 ) -> Result<TaskCommentResponse, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let comment = lock_live_comment(&txn, task_id, comment_id, LockType::NoKeyUpdate).await?;
     if comment.user_id != user_id {
@@ -283,13 +287,14 @@ pub async fn update_comment(
 }
 
 pub async fn delete_comment(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     project_id: Uuid,
     task_id: Uuid,
     comment_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let comment = lock_live_comment(&txn, task_id, comment_id, LockType::Update).await?;
     let admin = is_tenant_admin(&txn, tenant_id, user_id).await?;
@@ -316,11 +321,12 @@ pub async fn delete_comment(
     Ok(())
 }
 
-pub async fn list_activities<C: ConnectionTrait>(
+pub async fn list_activities<C: DbConn>(
     db: &C,
     task_id: Uuid,
     q: &ListActivitiesQuery,
 ) -> Result<ActivityListResponse, AppError> {
+    let db = db.conn();
     // 履歴は操作のたびに増えるので、全件返さず範囲を切る
     let limit = q.limit.clamp(1, MAX_ACTIVITIES_LIMIT);
     let base = task_activities::Entity::find().filter(task_activities::Column::TaskId.eq(task_id));

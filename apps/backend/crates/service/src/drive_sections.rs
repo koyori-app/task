@@ -1,6 +1,7 @@
 //! Drive の Markdown 本文を見出しごとの節に切って `drive_file_sections` に索引し、
 //! プロジェクトの中で本文を検索する（docs/dev/features/drive/files.md の「本文の索引」「本文の検索」）。
 
+use crate::db_handle::DbConn;
 use std::borrow::Cow;
 
 use futures::StreamExt;
@@ -396,7 +397,7 @@ struct SearchRow {
 /// プロジェクトのファイルの節を、全部の語を含むもの（ILIKE の部分一致の AND）で引く。
 ///
 /// 認可は呼び出し側で済ませること。`total` は当たった節の数（`limit` / `offset` を掛ける前）。
-pub async fn search<C: ConnectionTrait>(
+pub async fn search<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
@@ -404,6 +405,7 @@ pub async fn search<C: ConnectionTrait>(
     limit: u64,
     offset: u64,
 ) -> Result<DocumentSearchResponse, AppError> {
+    let db = db.conn();
     let mut values: Vec<sea_orm::Value> = vec![tenant_id.into(), project_id.into()];
     let mut conditions = String::from("f.tenant_id = $1 AND f.project_id = $2");
     for term in terms {

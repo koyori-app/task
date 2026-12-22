@@ -7,6 +7,7 @@
 //! インポートが新しい名前を作った後に、名前の変更が持つ行を待って輪になる（TASK-806）。advisory は何も持たずに
 //! 待つので、ほかのロックと輪にならない。作成・削除・名前を変えない更新は 1 文で 1 つしか持たないので取らない。
 
+use crate::db_handle::DbConn;
 use common::ids::ProjectId;
 use entity::labels;
 use payload::labels::{CreateLabelRequest, ImportConflict, ImportLabelRequest, UpdateLabelRequest};
@@ -18,21 +19,23 @@ use validator::Validate;
 
 use crate::error::AppError;
 
-pub async fn list_labels<C: ConnectionTrait>(
+pub async fn list_labels<C: DbConn>(
     db: &C,
     project_id: ProjectId,
 ) -> Result<Vec<labels::Model>, AppError> {
+    let db = db.conn();
     Ok(labels::Entity::find()
         .filter(labels::Column::ProjectId.eq(project_id))
         .all(db)
         .await?)
 }
 
-pub async fn create_label<C: ConnectionTrait>(
+pub async fn create_label<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     payload: CreateLabelRequest,
 ) -> Result<labels::Model, AppError> {
+    let db = db.conn();
     Ok(labels::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(payload.name),
@@ -58,11 +61,12 @@ async fn lock_names<C: ConnectionTrait>(txn: &C, project_id: ProjectId) -> Resul
 }
 
 pub async fn update_label(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     id: Uuid,
     payload: UpdateLabelRequest,
 ) -> Result<labels::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     if payload.name.is_some() {
         lock_names(&txn, project_id).await?;
@@ -97,11 +101,12 @@ pub async fn update_label(
     Ok(label)
 }
 
-pub async fn delete_label<C: ConnectionTrait>(
+pub async fn delete_label<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let result = labels::Entity::delete_many()
         .filter(labels::Column::Id.eq(id))
         .filter(labels::Column::ProjectId.eq(project_id))
@@ -114,11 +119,12 @@ pub async fn delete_label<C: ConnectionTrait>(
 }
 
 pub async fn import_labels(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     payload: ImportLabelRequest,
 ) -> Result<Vec<labels::Model>, AppError> {
     use labels::Column;
+    let db = db.conn();
     let mut items: Vec<_> = payload.labels.iter().collect();
     // 同時のインポートが互いの名前を逆の順に入れて待ち合わないよう、名前の順に入れる。
     // 安定ソートなので、同じ名前の重複は送られた順のまま（上書きでは後の方が残る）

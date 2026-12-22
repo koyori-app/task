@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
 };
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::{
     AppState, client_ip::ClientIp, error::AppError, extractors::AdminUser,

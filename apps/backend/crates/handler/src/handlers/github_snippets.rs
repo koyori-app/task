@@ -12,8 +12,8 @@ use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use payload::github::{GithubSnippetQuery, GithubSnippetResponse};
-use sea_orm::prelude::Uuid;
 use service::github::snippets::{SnippetOutcome, find_integrations, parse_request, snippet_for};
+use uuid::Uuid;
 
 /// 本文に貼った GitHub のパーマリンクが指す行を、連携リポジトリから返す。
 // 見せる相手は「そのリポジトリを連携しているプロジェクトのどれかに入れる利用者」。

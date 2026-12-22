@@ -3,6 +3,7 @@
 //! イベントの発火点は [`emit`] で `webhook_deliveries` に 1 行ずつ積むだけ（outbox）。
 //! 送信は `job::webhook_delivery` の掃き出しループが行う。
 
+use crate::db_handle::DbConn;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -411,10 +412,11 @@ async fn find_webhook<C: ConnectionTrait>(
         .ok_or(AppError::NotFound)
 }
 
-pub async fn list_webhooks<C: ConnectionTrait>(
+pub async fn list_webhooks<C: DbConn>(
     db: &C,
     project_id: ProjectId,
 ) -> Result<Vec<webhooks::Model>, AppError> {
+    let db = db.conn();
     Ok(webhooks::Entity::find()
         .filter(webhooks::Column::ProjectId.eq(project_id))
         .order_by_asc(webhooks::Column::CreatedAt)
@@ -422,13 +424,14 @@ pub async fn list_webhooks<C: ConnectionTrait>(
         .await?)
 }
 
-pub async fn create_webhook<C: ConnectionTrait>(
+pub async fn create_webhook<C: DbConn>(
     db: &C,
     settings: &Settings,
     project_id: ProjectId,
     created_by: Uuid,
     payload: CreateWebhookRequest,
 ) -> Result<webhooks::Model, AppError> {
+    let db = db.conn();
     validate_url(settings, &payload.url).await?;
     validate_secret(&payload.secret)?;
     validate_events(&payload.events)?;
@@ -451,13 +454,14 @@ pub async fn create_webhook<C: ConnectionTrait>(
     .await?)
 }
 
-pub async fn update_webhook<C: ConnectionTrait>(
+pub async fn update_webhook<C: DbConn>(
     db: &C,
     settings: &Settings,
     project_id: ProjectId,
     id: Uuid,
     payload: UpdateWebhookRequest,
 ) -> Result<webhooks::Model, AppError> {
+    let db = db.conn();
     let webhook = find_webhook(db, project_id, id).await?;
 
     let mut active: webhooks::ActiveModel = webhook.into();
@@ -486,22 +490,24 @@ pub async fn update_webhook<C: ConnectionTrait>(
     Ok(active.update(db).await?)
 }
 
-pub async fn delete_webhook<C: ConnectionTrait>(
+pub async fn delete_webhook<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let webhook = find_webhook(db, project_id, id).await?;
     webhooks::Entity::delete_by_id(webhook.id).exec(db).await?;
     Ok(())
 }
 
-pub async fn list_webhook_deliveries<C: ConnectionTrait>(
+pub async fn list_webhook_deliveries<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
     limit: Option<u64>,
 ) -> Result<Vec<webhook_deliveries::Model>, AppError> {
+    let db = db.conn();
     let webhook = find_webhook(db, project_id, id).await?;
     Ok(webhook_deliveries::Entity::find()
         .filter(webhook_deliveries::Column::WebhookId.eq(webhook.id))
@@ -512,12 +518,13 @@ pub async fn list_webhook_deliveries<C: ConnectionTrait>(
         .await?)
 }
 
-pub async fn redeliver_webhook_delivery<C: ConnectionTrait>(
+pub async fn redeliver_webhook_delivery<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
     delivery_id: Uuid,
 ) -> Result<webhook_deliveries::Model, AppError> {
+    let db = db.conn();
     let webhook = find_webhook(db, project_id, id).await?;
     let original = webhook_deliveries::Entity::find_by_id(delivery_id)
         .filter(webhook_deliveries::Column::WebhookId.eq(webhook.id))
