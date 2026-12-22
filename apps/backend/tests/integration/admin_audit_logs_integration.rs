@@ -188,3 +188,47 @@ async fn audit_logs_rejects_bad_input_and_non_admins() {
     app.cleanup_user(user.id).await;
     app.cleanup_user(admin.id).await;
 }
+
+/// `action` の前方一致は `%` `_` `\` をワイルドカードやエスケープとして解釈しない。
+#[tokio::test]
+async fn admin_action_prefix_is_literal() {
+    let mut app = TestApp::new().await;
+    let admin = app.insert_user(true, false).await;
+    app.reset_session_client();
+    app.login_session(&admin.email, &admin.password).await;
+
+    let rt = format!("test-{}", Uuid::new_v4());
+    let base = DateTime::<Utc>::from_timestamp(Utc::now().timestamp(), 0).expect("timestamp");
+    let at = |secs: i64| base - Duration::seconds(secs);
+
+    let underscore = insert_log(&app, Some(admin.id), "member_role", &rt, at(1)).await;
+    let percent = insert_log(&app, Some(admin.id), "member%role", &rt, at(2)).await;
+    let backslash = insert_log(&app, Some(admin.id), r"member\role", &rt, at(3)).await;
+    let plain = insert_log(&app, Some(admin.id), "memberXrole", &rt, at(4)).await;
+
+    assert_eq!(
+        list_ids(&app, &format!("resource_type={rt}&action=member_")).await,
+        vec![underscore.to_string()]
+    );
+    assert_eq!(
+        list_ids(&app, &format!("resource_type={rt}&action=member%25")).await,
+        vec![percent.to_string()]
+    );
+    assert_eq!(
+        list_ids(&app, &format!("resource_type={rt}&action=member%5C")).await,
+        vec![backslash.to_string()]
+    );
+
+    let expected_all = vec![
+        underscore.to_string(),
+        percent.to_string(),
+        backslash.to_string(),
+        plain.to_string(),
+    ];
+    let omitted = list_ids(&app, &format!("resource_type={rt}")).await;
+    let empty = list_ids(&app, &format!("resource_type={rt}&action=")).await;
+    assert_eq!(omitted, expected_all);
+    assert_eq!(empty, omitted);
+
+    app.cleanup_user(admin.id).await;
+}
