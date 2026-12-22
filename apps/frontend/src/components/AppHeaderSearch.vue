@@ -28,7 +28,9 @@ type Hit = components['schemas']['SearchTaskHit'];
 const tenantStore = useTenantStore();
 const tenant = computed(() => tenantStore.selectedTenant);
 // 一覧から選んだテナントの id（API が返した UUID）
-const projectsQuery = useProjectsQuery(() => (tenant.value?.id as TenantUuid | undefined) ?? null);
+const tenantId = computed(() => (tenant.value?.id as TenantUuid | undefined) ?? null);
+// 一覧から選んだテナントの id（API が返した UUID）
+const projectsQuery = useProjectsQuery(tenantId);
 const projects = computed<Project[]>(() => (projectsQuery.data.value ?? []).slice(0, MAX_PROJECTS));
 const projectIds = computed(() => projects.value.map((project) => project.id));
 
@@ -40,7 +42,7 @@ const term = refDebounced(
 
 // プロジェクトごとの検索を 1 つの問い合わせにまとめる。失敗したプロジェクトは飛ばし、引けた分だけ出す
 const search = useQuery({
-  queryKey: computed(() => ['header-task-search', tenant.value?.id, projectIds.value, term.value]),
+  queryKey: computed(() => ['header-task-search', tenantId.value, projectIds.value, term.value]),
   enabled: computed(() => !!tenant.value && term.value.length > 0 && projects.value.length > 0),
   staleTime: 30_000,
   retry: false,
@@ -49,7 +51,7 @@ const search = useQuery({
       projects.value.map(async (project) => {
         const { data } = await fetchClient.GET(TASK_SEARCH_PATH, {
           params: {
-            path: { tenant_id: tenant.value?.id ?? '', project_id: project.id },
+            path: { tenant_id: tenantId.value ?? '', project_id: project.id },
             query: { q: term.value, limit: PER_PROJECT },
           },
         });
