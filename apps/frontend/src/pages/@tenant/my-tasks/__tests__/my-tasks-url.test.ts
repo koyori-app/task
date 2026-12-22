@@ -53,7 +53,8 @@ function respondWith(total: number) {
   GET.mockImplementation(
     async (path: string, { params }: { params: { query: Record<string, unknown> } }) => {
       if (path === '/v1/tenants') return { data: [{ id: 'tenant-id', display_id: 'acme' }] };
-      const limit = Number(params.query.limit);
+      // backend と同じく 1 回の limit は 200 までに切る
+      const limit = Math.min(Number(params.query.limit), 200);
       const offset = Number(params.query.offset);
       const tasks = Array.from({ length: Math.max(0, Math.min(limit, total - offset)) }, (_, i) =>
         task(offset + i + 1),
@@ -134,6 +135,35 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
 
     expect(queries().slice(before)).toEqual([expect.objectContaining({ limit: 150, offset: 0 })]);
     expect(wrapper.findAll('a').length).toBe(150);
+  });
+
+  it('200 件を超えても「もっと見る」で続きを読み、invalidate で表示中の件数を全部取り直す', async () => {
+    respondWith(300);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    pageContext.value!.urlParsed.search = { shown: '200' };
+    const wrapper = mount(Page, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
+    await flushPromises();
+    expect(wrapper.findAll('a').length).toBe(200);
+
+    await tab(wrapper, 'もっと見る').trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('a').length).toBe(250);
+    expect(wrapper.text()).toContain('タスク250');
+    expect(queries().slice(-2)).toEqual([
+      expect.objectContaining({ limit: 200, offset: 0 }),
+      expect.objectContaining({ limit: 50, offset: 200 }),
+    ]);
+
+    const before = queries().length;
+    await queryClient.invalidateQueries({
+      queryKey: ['get', '/v1/tenants/{tenant_id}/users/me/tasks'],
+    });
+    await flushPromises();
+    expect(queries().slice(before)).toEqual([
+      expect.objectContaining({ limit: 200, offset: 0 }),
+      expect.objectContaining({ limit: 50, offset: 200 }),
+    ]);
+    expect(wrapper.findAll('a').length).toBe(250);
   });
 
   it('テナント一覧が後から届いても（再読み込み・共有リンク）?shown= を 50 件に戻さない', async () => {

@@ -95,12 +95,23 @@ function myTasksQueryKey(resolvedTenantId: string, filter: MyTasksTab, queryLimi
 const tasksQuery = useQuery({
   queryKey: computed(() => myTasksQueryKey(tenantId.value!, activeFilter.value, limit.value)),
   queryFn: async ({ queryKey, signal }) => {
-    const { data, error } = await fetchClient.GET(MY_TASKS_PATH, {
-      params: queryKey[2].params,
-      signal,
-    });
-    if (error) throw error;
-    return data;
+    const { path, query } = queryKey[2].params;
+    const tasks: MyTaskItem[] = [];
+    let total = 0;
+    // API の 1 回の limit は MY_TASKS_MAX_SHOWN まで。表示中の件数がそれを超えたら続きを分けて取る
+    while (tasks.length < query.limit) {
+      const chunkLimit = Math.min(MY_TASKS_MAX_SHOWN, query.limit - tasks.length);
+      const { data, error } = await fetchClient.GET(MY_TASKS_PATH, {
+        params: { path, query: { ...query, limit: chunkLimit, offset: tasks.length } },
+        signal,
+      });
+      if (error) throw error;
+      const page = data?.tasks ?? [];
+      tasks.push(...page);
+      total = data?.total ?? total;
+      if (page.length < chunkLimit) break;
+    }
+    return { tasks, total };
   },
   enabled: computed(() => !!tenantId.value),
   placeholderData: (previousData, previousQuery) => {
@@ -170,14 +181,12 @@ const glowState = computed(() =>
       ? 'empty'
       : 'idle',
 );
-const hasMoreTasks = computed(
-  () => allTasks.value.length < taskTotal.value && limit.value < MY_TASKS_MAX_SHOWN,
-);
+const hasMoreTasks = computed(() => allTasks.value.length < taskTotal.value);
 
 function loadMore() {
   if (tasksQuery.isFetching.value || !hasMoreTasks.value) return;
   // 復元で 100 件を 1 回で取った後も、表示中の件数に 1 回分を足して先頭から取り直す
-  limit.value = Math.min(limit.value + MY_TASKS_PAGE_LIMIT, MY_TASKS_MAX_SHOWN);
+  limit.value += MY_TASKS_PAGE_LIMIT;
 }
 
 const groupedTasks = computed(() => {
