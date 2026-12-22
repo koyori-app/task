@@ -1,4 +1,5 @@
-use sea_orm::{ConnectionTrait, prelude::Uuid};
+use service::DbHandle;
+use uuid::Uuid;
 
 use crate::error::AppError;
 
@@ -14,8 +15,8 @@ pub use service::drive::is_tenant_owner;
 /// 主（owner）だけに許す口の共通判定。テナントが無ければ NotFound、主でなければ Forbidden
 /// （`is_tenant_owner` が存在確認を兼ねる）。主の定義が変わる時はここ一箇所を直す——
 /// handler ごとにロールを直に比べる手書きを作らないこと。
-pub async fn require_tenant_owner<C: ConnectionTrait>(
-    db: &C,
+pub async fn require_tenant_owner(
+    db: &DbHandle,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
@@ -27,18 +28,15 @@ pub async fn require_tenant_owner<C: ConnectionTrait>(
 }
 
 /// オーナーが誰か（`Owner` の行の利用者）。行が無いのは不変条件の破れなので 500
-pub async fn require_tenant_owner_id<C: ConnectionTrait>(
-    db: &C,
-    tenant_id: Uuid,
-) -> Result<Uuid, AppError> {
+pub async fn require_tenant_owner_id(db: &DbHandle, tenant_id: Uuid) -> Result<Uuid, AppError> {
     service::access::tenant_owner_id(db, tenant_id)
         .await?
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("tenant {tenant_id} has no owner row")))
 }
 
 /// オーナーとテナント `Admin` に許す口の共通判定（テナントの設定・メンバー管理・招待・共有プロジェクトの作成・更新・削除）。
-pub async fn require_tenant_admin<C: ConnectionTrait>(
-    db: &C,
+pub async fn require_tenant_admin(
+    db: &DbHandle,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {

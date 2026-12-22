@@ -27,12 +27,16 @@ entity → common → payload → service → job → handler → backend(bin)
 | `payload` | リクエスト/レスポンス DTO。**依存は entity + common のみに閉じる** |
 | `service` | ビジネスロジック・横断サービス（旧 `src/utils`） |
 | `job` | apalis ジョブ。ワーカーは `AppState` ではなく `JobState` を受け取る |
-| `handler` | axum ハンドラー / extractors / routes / openapi / middlewares / `AppState` |
+| `handler` | axum ハンドラー / extractors / routes / openapi / middlewares / `AppState`。**DB を直接操作しない** |
 | `backend` | `main` / `server` / `export_openapi` の glue のみ |
 | `cli` | CLI（`task`）。payload / entity / common を読むだけで、逆向きに参照されない |
 | `workspace-hack` | cargo-hakari が生成する feature 固定クレート。**手で編集しない**。依存を変えたら `cargo hakari generate` で再生成（CI の backend-fmt で `--diff` 検査。未インストールなら `cargo install cargo-hakari --locked`） |
 
 - 新しい DTO は payload、ロジックは service へ。ハンドラー間で共有したい処理も service に降ろす
+- **handler は DB を直接操作しない。** `handler/Cargo.toml` に `sea-orm`・`sqlx`・`apalis-postgres` を足さない。`AppState` の `db`（`service::DbHandle`）・`pg_pool`（`job::JobPool`）・`*_storage`（`job::JobStorage`）は、service / job の関数へ渡すだけの型にしてある
+  - handler から呼ぶ service の関数は、接続を `DbConn`（`service::db_handle`。クレートの外へ公開しない）で受け、先頭で `let db = db.conn();` とする。`&DatabaseConnection` は `&impl DbConn<Conn = DatabaseConnection>`、`C: ConnectionTrait` は `C: DbConn`、トランザクションを始めるなら `C: DbConn<Conn: TransactionTrait>` と書く
+  - handler から接続を受ける job の関数は `&service::DbHandle` を取り、service へそのまま渡す
+  - service / job / common は、handler へ接続・トランザクション・プールを返さず、DB のクレート（`sea_orm`・`sqlx` など）を再公開しない。`DbConn` で受ける関数は、`Select` や条件、接続かトランザクションを受けるクロージャを引数に取らない。ここまでは機械で検査しないので、service / job / common の公開の関数を足す・変えるときのレビューで見る。機械で落ちるのは、handler の依存（`crates/handler/src/db_guard.rs`）と、包んだ型に `Deref` を付ける・フィールドを公開する・`DbConn` を公開する変更（`DbHandle`・`JobPool`・`JobStorage` の doc テスト）。包んだ型に接続を返すメソッドを足す変更は落ちない
 - **CLI が読むレスポンス DTO には `Deserialize` を、送るリクエスト DTO には `Serialize` を付ける。**
   付け忘れると CLI 側がコンパイルできない。CLI は payload の型でそのまま送受信するので、
   フィールド名の食い違いは実行時ではなくコンパイル時に出る（#647 の手書き型のドリフト対策）
@@ -108,7 +112,7 @@ cargo test --workspace --lib
 ## テスト・PR の流儀
 
 - バグ修正 PR には**修正前の main で fail する回帰テスト**を付ける（バグの証明として機能させる）
-- 統合テストは `tests/common` の `TestApp` を使う。拒否系（403/404）と対照の成功系（200/201、過剰拒否でないこと）をセットで書く
+- 統合テストは `tests/common` の `TestApp` を使う。`app.state.db` は生の接続なので、SeaORM を直に呼べる（`TestState`）。独自の `PostgresStorage` を組む試験は `app.pg_pool` を使う。拒否系（403/404）と対照の成功系（200/201、過剰拒否でないこと）をセットで書く
 - frontend の単体テスト（happy-dom）では、偽の fetch に登録していない通信はテストの後片付けで失敗になる（`apps/frontend/src/test-setup/unregistered-fetch.ts`）。テストが応答を見ないエンドポイントは `failEndpoints`（`src/test-setup/failing-endpoints.ts`）で名指しして通信の失敗として返す。遅延読み込みの部品は `vi.waitFor` の既定の 1 秒で待たず、同じ module を `await import` してから `flushPromises` で描画を流して確かめる（負荷の下で 1 秒を越えて落ちた。TASK-690・TASK-691）
 - 外部 API のモックが返す件数は、その API の境界（GitHub のページサイズ既定 30 件など）を**越えた値**にする。境界ちょうどにすると、ページングの欠落のような「境界で切れるバグ」をテストが隠す（#595 で実発生。30 件のモックが 31 件目以降の欠落を隠していた）
 - エラーは握り潰さず `?` で伝播する（`unwrap_or(false)` / `let _ =` でのもみ消しが実バグを隠した前例あり）

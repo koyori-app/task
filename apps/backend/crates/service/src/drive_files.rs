@@ -1,5 +1,6 @@
 //! Drive のファイルのユースケース（一覧・アップロードの確定・更新・本文差し替え・削除・クォータ）。
 
+use crate::db_handle::DbConn;
 use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
@@ -41,11 +42,12 @@ fn list_limit(limit: u32) -> u32 {
 }
 
 /// テナントの中のファイルを読む。ロックを取ったあとに読み直す経路では txn を渡す。
-pub async fn find_in_tenant<C: ConnectionTrait>(
+pub async fn find_in_tenant<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     file_id: Uuid,
 ) -> Result<drive_files::Model, AppError> {
+    let conn = conn.conn();
     drive_files::Entity::find_by_id(file_id)
         .filter(drive_files::Column::TenantId.eq(tenant_id))
         .one(conn)
@@ -54,10 +56,8 @@ pub async fn find_in_tenant<C: ConnectionTrait>(
 }
 
 /// テナントで絞らずにファイルを読む（URL に tenant_id を含まない配信の経路用）。
-pub async fn find<C: ConnectionTrait>(
-    conn: &C,
-    file_id: Uuid,
-) -> Result<drive_files::Model, AppError> {
+pub async fn find<C: DbConn>(conn: &C, file_id: Uuid) -> Result<drive_files::Model, AppError> {
+    let conn = conn.conn();
     drive_files::Entity::find_by_id(file_id)
         .one(conn)
         .await?
@@ -67,11 +67,12 @@ pub async fn find<C: ConnectionTrait>(
 /// プロジェクトファイルのメタデータ読み取り権限を確認する。
 /// project_id が NULL（テナントレベルファイル）は常に許可。
 /// プロジェクトファイルは、そのプロジェクトに入れる人とフォルダ共有受信者のみ許可。
-pub async fn authorize_read<C: ConnectionTrait>(
+pub async fn authorize_read<C: DbConn>(
     conn: &C,
     file: &drive_files::Model,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let conn = conn.conn();
     let Some(project_id) = file.project_id else {
         return Ok(());
     };
@@ -91,11 +92,12 @@ pub async fn authorize_read<C: ConnectionTrait>(
 /// ロックを取ったトランザクションからも呼べるように接続を受け取る。移動を伴う経路は
 /// ロックの内側で読み直したファイルを渡すこと（外で認可すると、ロック待ちのあいだの
 /// 移動を見落とす）。
-pub async fn authorize_write<C: ConnectionTrait>(
+pub async fn authorize_write<C: DbConn>(
     conn: &C,
     file: &drive_files::Model,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let conn = conn.conn();
     let Some(project_id) = file.project_id else {
         return Ok(());
     };
@@ -106,12 +108,13 @@ pub async fn authorize_write<C: ConnectionTrait>(
 }
 
 /// ファイルの一覧と、絞り込み後の総数。
-pub async fn list<C: ConnectionTrait>(
+pub async fn list<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     query: &ListFilesQuery,
 ) -> Result<(Vec<drive_files::Model>, u64), AppError> {
+    let conn = conn.conn();
     let limit = list_limit(query.limit);
 
     // フォルダ指定時: そのフォルダがプロジェクト配下なら ACL を確認する
@@ -158,12 +161,13 @@ pub async fn list<C: ConnectionTrait>(
     Ok((files, total))
 }
 
-pub async fn get<C: ConnectionTrait>(
+pub async fn get<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     file_id: Uuid,
     user_id: Uuid,
 ) -> Result<drive_files::Model, AppError> {
+    let conn = conn.conn();
     let file = find_in_tenant(conn, tenant_id, file_id).await?;
     authorize_read(conn, &file, user_id).await?;
     Ok(file)
@@ -171,12 +175,13 @@ pub async fn get<C: ConnectionTrait>(
 
 /// ファイルに結び付いたタスク（手動の添付と本文から抽出した参照）。
 /// 呼び出し側が入れないプロジェクトのタスクは含めない。
-pub async fn linked_tasks<C: ConnectionTrait>(
+pub async fn linked_tasks<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     file_id: Uuid,
     user_id: Uuid,
 ) -> Result<Vec<DriveFileTaskLink>, AppError> {
+    let conn = conn.conn();
     let file = find_in_tenant(conn, tenant_id, file_id).await?;
     authorize_read(conn, &file, user_id).await?;
 
@@ -267,10 +272,8 @@ struct FileTaskRow {
     status_category: project_statuses::StatusCategory,
 }
 
-pub async fn find_tenant<C: ConnectionTrait>(
-    conn: &C,
-    tenant_id: Uuid,
-) -> Result<tenants::Model, AppError> {
+pub async fn find_tenant<C: DbConn>(conn: &C, tenant_id: Uuid) -> Result<tenants::Model, AppError> {
+    let conn = conn.conn();
     tenants::Entity::find_by_id(tenant_id)
         .one(conn)
         .await?
@@ -278,11 +281,12 @@ pub async fn find_tenant<C: ConnectionTrait>(
 }
 
 /// クォータ事前チェック（既に上限に達していれば即拒否）
-pub async fn ensure_quota_not_reached<C: ConnectionTrait>(
+pub async fn ensure_quota_not_reached<C: DbConn>(
     conn: &C,
     tenant: &tenants::Model,
     config: &DriveConfig,
 ) -> Result<(), AppError> {
+    let conn = conn.conn();
     let used = tenant_used_bytes(conn, tenant.id).await?;
     if let Some(q) = effective_quota(tenant, config)
         && used >= q
@@ -309,11 +313,12 @@ pub struct UploadedFile {
 
 /// アップロードしたファイルの行を確定する。ストレージには触らない
 /// （失敗時のキーの後始末は呼び出し側が持つ）。
-pub async fn create_uploaded<C: ConnectionTrait + TransactionTrait>(
+pub async fn create_uploaded<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     config: &DriveConfig,
     uploaded: UploadedFile,
 ) -> Result<drive_files::Model, AppError> {
+    let db = db.conn();
     let UploadedFile {
         file_id,
         tenant_id,
@@ -381,13 +386,14 @@ pub async fn create_uploaded<C: ConnectionTrait + TransactionTrait>(
 }
 
 /// 名前の変更とフォルダの移動。
-pub async fn update<C: ConnectionTrait + TransactionTrait>(
+pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     tenant_id: Uuid,
     file_id: Uuid,
     user_id: Uuid,
     payload: UpdateFileRequest,
 ) -> Result<drive_files::Model, AppError> {
+    let db = db.conn();
     // 取得・認可・更新をすべて同じロックの内側で行う。ロックの外で読むと、そのフォルダが
     // 別プロジェクトへ移動している最中に古い project_id を書いてしまう。
     // **認可もロックの内側でやり直す。** 外で認可すると、ロックを待っているあいだに
@@ -491,7 +497,7 @@ async fn read_revision_base<C: ConnectionTrait>(
 /// 本文を差し替え、版を残す。`None` は「flush が追い越されたので書かなかった」。
 /// 呼び出し側は認可と MIME の検査を済ませておく（認可はロックの内側でやり直す）
 #[allow(clippy::too_many_arguments)]
-pub async fn replace_content<C: ConnectionTrait + TransactionTrait>(
+pub async fn replace_content<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     storage: &dyn StorageBackend,
     redis: &RedisConnection,
@@ -502,6 +508,7 @@ pub async fn replace_content<C: ConnectionTrait + TransactionTrait>(
     content: String,
     guard: ContentGuard,
 ) -> Result<Option<drive_files::Model>, AppError> {
+    let db = db.conn();
     let bytes = Bytes::from(content.into_bytes());
     // 参照の抽出用（Bytes の複製は参照カウントだけ）
     let body = bytes.clone();
@@ -651,13 +658,14 @@ pub async fn replace_content<C: ConnectionTrait + TransactionTrait>(
     }
 }
 
-pub async fn delete<C: ConnectionTrait + TransactionTrait>(
+pub async fn delete<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     storage: &dyn StorageBackend,
     tenant_id: Uuid,
     file_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     // 取得・認可・削除を同じトランザクションの内側で行う。別々の接続で読んでから消すと、
     // その間に別のリクエストがこのファイルを呼び出し元の入れないプロジェクトへ移しても、
     // 古い認可結果のまま消せる（update と同じ筋）
@@ -680,11 +688,12 @@ pub async fn delete<C: ConnectionTrait + TransactionTrait>(
     Ok(())
 }
 
-pub async fn usage<C: ConnectionTrait>(
+pub async fn usage<C: DbConn>(
     conn: &C,
     tenant_id: Uuid,
     config: &DriveConfig,
 ) -> Result<DriveUsageResponse, AppError> {
+    let conn = conn.conn();
     let tenant = find_tenant(conn, tenant_id).await?;
     let used_bytes = tenant_used_bytes(conn, tenant_id).await?;
     let quota = effective_quota(&tenant, config);
@@ -699,13 +708,14 @@ pub async fn usage<C: ConnectionTrait>(
 
 /// テナントのクォータを設定する。ロールはテナント行のロックの中でも確かめる。
 pub async fn set_quota(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     user_id: Uuid,
     quota_bytes: Option<i64>,
     config: &DriveConfig,
     origin: AuditOrigin,
 ) -> Result<DriveUsageResponse, AppError> {
+    let db = db.conn();
     if let Some(quota_bytes) = quota_bytes {
         if quota_bytes < 0 {
             return Err(AppError::BadRequest);

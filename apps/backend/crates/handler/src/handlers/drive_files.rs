@@ -15,9 +15,8 @@ use axum_valid::Valid;
 use bytes::Bytes;
 use chrono::Utc;
 use futures::{SinkExt, StreamExt, channel::mpsc as fmpsc};
-use sea_orm::ConnectionTrait;
-use sea_orm::prelude::Uuid;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
@@ -96,15 +95,15 @@ pub(crate) async fn authorize_file_access(
 
 /// プロジェクトファイルの書き込み権限を確認する（共有受信者は読み取り専用のため除外）。
 ///
-/// ロックを取ったトランザクションからも呼べるように接続を受け取る。移動を伴う経路は
-/// ロックの内側で読み直したファイルを渡すこと（外で認可すると、ロック待ちのあいだの
+/// 移動を伴う経路は、service の中でロックを取り、読み直したファイルを
+/// `service::drive_files::authorize_write` へ渡すこと（外で認可すると、ロック待ちのあいだの
 /// 移動を見落とす）。
-pub(crate) async fn authorize_file_write<C: ConnectionTrait>(
-    conn: &C,
+pub(crate) async fn authorize_file_write(
+    db: &service::DbHandle,
     file: &drive_files::Model,
     user: &AuthUser,
 ) -> Result<(), AppError> {
-    file_service::authorize_write(conn, file, user.user_id).await
+    file_service::authorize_write(db, file, user.user_id).await
 }
 
 #[axum::debug_handler]

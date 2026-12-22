@@ -284,7 +284,7 @@ fn not_found_with_candidates(kind: &str, name: &str, candidates: &[&str]) -> Too
 ///
 /// 完全一致を優先し、無ければ大文字小文字を無視する。同名の候補が残れば UUID を求める。
 /// UUID の形の判定は呼ぶ側がする
-fn pick_named<'a>(
+pub(super) fn pick_named<'a>(
     kind: &str,
     name: &str,
     candidates: &[(&'a str, &'a str)],
@@ -331,7 +331,7 @@ fn pairs<'a>(items: &'a [Value], name_field: &str) -> Vec<(&'a str, &'a str)> {
 }
 
 /// 一覧から読んだ ID。UUID でないのは API の応答が壊れたときだけ
-fn listed_uuid(kind: &str, id: &str) -> Result<Uuid, ToolFailure> {
+pub(super) fn listed_uuid(kind: &str, id: &str) -> Result<Uuid, ToolFailure> {
     Uuid::parse_str(id).map_err(|_| ToolFailure::new(format!("{kind} id is not a UUID")))
 }
 

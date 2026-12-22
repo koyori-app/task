@@ -4,6 +4,7 @@
 //! トランザクションの範囲と、応答に要る付帯の読み取り。要約ジョブの投入と認可は
 //! ハンドラーに残す（service は `job` に依存しない）。
 
+use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use common::error::AppError;
@@ -49,7 +50,7 @@ pub struct ChangedFinding {
 /// 形式が違えば 400（黙って現在の連携先へ落とすと、読めていないことに気づけない）。
 /// ホストは `host` / `host_url` で指定でき、省略すると
 /// [`crate::reviews::resolve_historical_repo_scope`] の規則で決まる。
-pub async fn resolve_repo_scope<C: ConnectionTrait>(
+pub async fn resolve_repo_scope<C: DbConn>(
     db: &C,
     project_id: Uuid,
     pr_number: i32,
@@ -57,6 +58,7 @@ pub async fn resolve_repo_scope<C: ConnectionTrait>(
     host: Option<&str>,
     host_url: Option<&str>,
 ) -> Result<RepoRef, AppError> {
+    let db = db.conn();
     let host_given = host.is_some_and(|v| !v.is_empty()) || host_url.is_some_and(|v| !v.is_empty());
     let Some(raw) = repo else {
         // ホストだけを指定されても、現在の連携先へ黙って落とさない
@@ -224,12 +226,13 @@ async fn finding_counts<C: ConnectionTrait>(
 }
 
 /// ラウンドを指摘ごと起票し、通知と webhook の行まで同じトランザクションで書く。
-pub async fn create_round<C: ConnectionTrait + TransactionTrait>(
+pub async fn create_round<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     project_id: Uuid,
     reviewer_id: Uuid,
     payload: CreateReviewRequest,
 ) -> Result<CreatedRound, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
 
     // ラウンドは確定時に指摘ごと作る。確定後の追記は API として提供しない
@@ -329,12 +332,13 @@ pub async fn create_round<C: ConnectionTrait + TransactionTrait>(
 }
 
 /// 起票したラウンドの応答。コミット後に、履歴と呼び手が行える操作を読む。
-pub async fn created_round_detail<C: ConnectionTrait>(
+pub async fn created_round_detail<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     created: CreatedRound,
 ) -> Result<ReviewDetailResponse, AppError> {
+    let db = db.conn();
     let CreatedRound {
         review,
         findings,
@@ -372,7 +376,7 @@ pub async fn created_round_detail<C: ConnectionTrait>(
 
 /// 別の PR の未解決の指摘を現在の連携先の PR へ写し、通知と webhook の行まで同じ
 /// トランザクションで書く。引き継ぎ先のリポジトリと、作った写しのラウンドを返す。
-pub async fn carry_over_rounds<C: ConnectionTrait + TransactionTrait>(
+pub async fn carry_over_rounds<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     project_id: Uuid,
     user_id: Uuid,
@@ -380,6 +384,7 @@ pub async fn carry_over_rounds<C: ConnectionTrait + TransactionTrait>(
     from_pr_number: i32,
     to_pr_number: i32,
 ) -> Result<(RepoRef, Vec<CarriedRound>), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     // 引き継ぎ先は常に現在の連携先（起票と同じ）
     let to_repo = crate::reviews::current_repo(&txn, project_id).await?;
@@ -412,12 +417,13 @@ pub async fn carry_over_rounds<C: ConnectionTrait + TransactionTrait>(
 }
 
 /// 引き継ぎで作った写しのラウンドの応答。コミット後に付帯の情報を読む。
-pub async fn carried_rounds_detail<C: ConnectionTrait>(
+pub async fn carried_rounds_detail<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     carried: Vec<CarriedRound>,
 ) -> Result<Vec<ReviewDetailResponse>, AppError> {
+    let db = db.conn();
     let reviews_made: Vec<reviews::Model> = carried.iter().map(|c| c.review.clone()).collect();
     let findings_made: Vec<review_findings::Model> = carried
         .iter()
@@ -471,13 +477,14 @@ pub async fn carried_rounds_detail<C: ConnectionTrait>(
 }
 
 /// PR のラウンド一覧（新しい順）。
-pub async fn list_rounds<C: ConnectionTrait>(
+pub async fn list_rounds<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<Vec<ReviewResponse>, AppError> {
+    let db = db.conn();
     let rounds = reviews::Entity::find()
         .filter(repo.condition(project_id, Some(pr_number)))
         .order_by_desc(reviews::Column::Round)
@@ -517,7 +524,7 @@ pub async fn list_rounds<C: ConnectionTrait>(
 }
 
 /// ラウンドの詳細（指摘つき）。`can_write` が偽なら、行える操作は読まずに空で返す。
-pub async fn round_detail<C: ConnectionTrait>(
+pub async fn round_detail<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
@@ -525,6 +532,7 @@ pub async fn round_detail<C: ConnectionTrait>(
     user_id: Uuid,
     can_write: bool,
 ) -> Result<ReviewDetailResponse, AppError> {
+    let db = db.conn();
     let review = find_review(db, project_id, review_id).await?;
     let findings = review_findings::Entity::find()
         .filter(review_findings::Column::ReviewId.eq(review.id))
@@ -583,7 +591,7 @@ pub async fn round_detail<C: ConnectionTrait>(
 
 /// PR の指摘一覧（ラウンド順）。状態と重大度で絞り込める。
 #[allow(clippy::too_many_arguments)]
-pub async fn list_findings<C: ConnectionTrait>(
+pub async fn list_findings<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
@@ -594,6 +602,7 @@ pub async fn list_findings<C: ConnectionTrait>(
     user_id: Uuid,
     can_write: bool,
 ) -> Result<Vec<FindingResponse>, AppError> {
+    let db = db.conn();
     let rounds = reviews::Entity::find()
         .filter(repo.condition(project_id, Some(pr_number)))
         .order_by_asc(reviews::Column::Round)
@@ -645,7 +654,7 @@ pub async fn list_findings<C: ConnectionTrait>(
 }
 
 /// 指摘の状態を進め、通知と webhook の行まで同じトランザクションで書く。
-pub async fn transition_finding<C: ConnectionTrait + TransactionTrait>(
+pub async fn transition_finding<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     project_id: Uuid,
     finding_id: Uuid,
@@ -653,6 +662,7 @@ pub async fn transition_finding<C: ConnectionTrait + TransactionTrait>(
     to: FindingState,
     note: Option<String>,
 ) -> Result<ChangedFinding, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
 
     // 指摘の行を掴んでから状態を読む。掴まないと、同じ open の指摘へ deferred が
@@ -699,13 +709,14 @@ pub async fn transition_finding<C: ConnectionTrait + TransactionTrait>(
 }
 
 /// 指摘の内容（題・本文・位置）を直す。
-pub async fn edit_finding<C: ConnectionTrait + TransactionTrait>(
+pub async fn edit_finding<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     project_id: Uuid,
     finding_id: Uuid,
     actor_id: Uuid,
     edit: FindingEdit,
 ) -> Result<ChangedFinding, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
 
     // 状態の遷移と同じく指摘の行を掴んでから状態を読む。掴まないと、直しと遷移
@@ -734,12 +745,13 @@ pub async fn edit_finding<C: ConnectionTrait + TransactionTrait>(
 }
 
 /// 状態を進めた・直した後の指摘の応答。コミット後に、履歴と呼び手が行える操作を読む。
-pub async fn finding_response<C: ConnectionTrait>(
+pub async fn finding_response<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     changed: ChangedFinding,
 ) -> Result<FindingResponse, AppError> {
+    let db = db.conn();
     let ChangedFinding {
         finding: updated,
         review,

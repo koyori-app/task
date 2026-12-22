@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let redis_client = common::cache::redis::RedisConnection::new(&settings.redis_url);
     redis_client.ping().await?;
 
-    let pg_pool = backend::jobs::setup_pool(&settings.database_url).await?;
+    let pg_pool = backend::server::setup_pool(&settings.database_url).await?;
     let verification_email_storage =
         backend::jobs::setup_verification_email_storage(&pg_pool, &settings).await?;
     let github_webhook_storage =
@@ -80,8 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState {
         settings,
-        db,
-        pg_pool,
+        db: db.clone().into(),
+        pg_pool: pg_pool.clone().into(),
         redis_client,
         smtp_client,
         verification_email_storage,
@@ -97,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         http_client,
         webauthn,
     };
-    run(state).await?;
+    run(state, db, pg_pool).await?;
 
     Ok(())
 }

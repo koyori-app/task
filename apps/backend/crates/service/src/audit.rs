@@ -1,5 +1,6 @@
 //! 利用者の操作の監査ログ（`audit_logs`）の記録と一覧。
 
+use crate::db_handle::DbConn;
 use std::collections::HashSet;
 
 use base64::Engine;
@@ -50,10 +51,11 @@ fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>, AppError> {
 const TENANT_VISIBLE_ACTIONS: [&str; 2] = ["tenant.", "bot."];
 
 /// 監査ログを新しい順（同じ時刻は ID の降順）に返す。続きがあれば次のカーソルを付ける。
-pub async fn list<C: ConnectionTrait>(
+pub async fn list<C: DbConn>(
     db: &C,
     params: &AuditLogQuery,
 ) -> Result<AuditLogListResponse, AppError> {
+    let db = db.conn();
     let (rows, next_cursor) = page(db, params, Condition::all()).await?;
     Ok(AuditLogListResponse {
         logs: rows.into_iter().map(Into::into).collect(),
@@ -62,11 +64,12 @@ pub async fn list<C: ConnectionTrait>(
 }
 
 /// `tenant_id` の行のうち、テナントの管理者に見せる操作だけを [`list`] と同じ並びで返す。
-pub async fn list_for_tenant<C: ConnectionTrait>(
+pub async fn list_for_tenant<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     params: TenantAuditLogQuery,
 ) -> Result<TenantAuditLogListResponse, AppError> {
+    let db = db.conn();
     let params = AuditLogQuery {
         action: params.action,
         resource_type: params.resource_type,
@@ -125,7 +128,9 @@ async fn page<C: ConnectionTrait>(
     if let Some(action) = &params.action
         && !action.is_empty()
     {
-        query = query.filter(audit_logs::Column::Action.starts_with(action.as_str()));
+        query = query.filter(
+            audit_logs::Column::Action.like(format!("{}%", common::db::escape_like(action))),
+        );
     }
     if let Some(rt) = &params.resource_type {
         query = query.filter(audit_logs::Column::ResourceType.eq(rt.as_str()));
@@ -187,9 +192,9 @@ pub struct AuditOrigin {
 }
 
 /// 監査ログを 1 行挿入する。対象操作と同一トランザクションに載せたい場合は
-/// `DatabaseTransaction` を渡す（`ConnectionTrait` なのでどちらも受けられる）。
+/// `DatabaseTransaction` を渡す（`DbConn` なのでどちらも受けられる）。
 #[allow(clippy::too_many_arguments)]
-pub async fn record<C: ConnectionTrait>(
+pub async fn record<C: DbConn>(
     db: &C,
     actor_id: Uuid,
     action: &str,
@@ -199,6 +204,7 @@ pub async fn record<C: ConnectionTrait>(
     metadata: Option<serde_json::Value>,
     origin: AuditOrigin,
 ) -> Result<(), DbErr> {
+    let db = db.conn();
     audit_logs::ActiveModel {
         id: Set(Uuid::new_v4()),
         actor_id: Set(Some(actor_id)),

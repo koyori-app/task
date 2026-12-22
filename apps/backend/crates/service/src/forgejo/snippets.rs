@@ -10,6 +10,7 @@
 //! 誰に見せてよいかはここでは決めない。呼び出し側（handler）が、連携行のプロジェクトに
 //! 入れる利用者かを確かめてから [`snippet_for`] を呼ぶ。
 
+use crate::db_handle::DbConn;
 use common::cache::redis::RedisConnection;
 use common::settings::ForgejoSettings;
 use forge_core::Repository;
@@ -61,12 +62,13 @@ pub fn parse_request(query: &ForgejoSnippetQuery) -> Option<SnippetRequest> {
 /// `host_url` の `owner/repo` を連携しているプロジェクトの Forgejo の連携行を、テナントの ID と
 /// 一緒に古い順で返す。`user_id` に関わりのあるプロジェクトだけ（GitHub の抜粋と同じ絞り込み）。
 pub async fn find_integrations(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     host_url: &str,
     owner: &str,
     repo: &str,
 ) -> Result<Vec<(ForgejoIntegration, Uuid)>, DbErr> {
+    let db = db.conn();
     let query = integration::by_repo_ci(FORGEJO_HOST, host_url, owner, repo);
     find_candidates(db, user_id, query)
         .await?

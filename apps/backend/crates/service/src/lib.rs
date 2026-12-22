@@ -15,6 +15,7 @@ pub mod avatar;
 pub mod bootstrap_admin;
 pub mod custom_fields;
 pub mod dashboard;
+mod db_handle;
 pub mod deadline_filter;
 pub mod desktop_auth;
 pub mod drive;
@@ -96,6 +97,7 @@ pub mod webhooks;
 pub use common::db;
 pub use common::system_settings;
 pub use common::validation;
+pub use db_handle::DbHandle;
 
 pub mod bots;
 

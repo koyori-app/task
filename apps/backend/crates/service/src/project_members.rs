@@ -1,5 +1,6 @@
 //! プロジェクトのメンバー（明示 ACE）の管理と、プロジェクトを管理できる人の判定。
 
+use crate::db_handle::DbConn;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::prelude::Uuid;
@@ -17,11 +18,12 @@ use entity::tenant_members::TenantRole;
 use entity::{project_members, projects, task_watchers, tasks, tenant_members, tenants, users};
 
 /// `ids` の利用者を名前の昇順で返す。`names` があれば、その名前に一致した利用者だけにする。
-pub async fn users_matching_names<C: ConnectionTrait>(
+pub async fn users_matching_names<C: DbConn>(
     db: &C,
     ids: Vec<Uuid>,
     names: Option<&[String]>,
 ) -> Result<Vec<users::Model>, AppError> {
+    let db = db.conn();
     let users = users::Entity::find()
         .filter(users::Column::Id.is_in(ids))
         .order_by_asc(users::Column::Username)
@@ -41,11 +43,12 @@ pub async fn users_matching_names<C: ConnectionTrait>(
 }
 
 /// 利用者ごとのテナントの所属行。所属は所属行にある（オーナーも持つ）
-pub async fn org_members_by_user<C: ConnectionTrait>(
+pub async fn org_members_by_user<C: DbConn>(
     db: &C,
     tenant_id: TenantId,
     user_ids: impl IntoIterator<Item = Uuid>,
 ) -> Result<HashMap<Uuid, tenant_members::Model>, AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     Ok(tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
@@ -76,12 +79,13 @@ async fn get_project_in_tenant<C: ConnectionTrait>(
 /// 保証する）。ただしそれはロックの外で走るので、書き込む側はロックの中でこれを呼び、ロールを
 /// 読み直す。ロック待ちの間に降格・除名された人には管理させない。
 /// 個人プロジェクト（Inbox）はテナント `Admin` のロールでは触れない。
-pub async fn require_project_admin<C: ConnectionTrait>(
+pub async fn require_project_admin<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     project_admin_ground(db, tenant_id, project_id, user_id)
         .await?
         .map(|_| ())
@@ -103,12 +107,13 @@ pub enum ProjectAdminGround {
 ///
 /// テナントの信頼（オーナー・テナント `Admin`）と ACE を見分けたい呼び出し元のためのもの。
 /// プロジェクトがテナントに無ければ 404。
-pub async fn project_admin_ground<C: ConnectionTrait>(
+pub async fn project_admin_ground<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
     user_id: Uuid,
 ) -> Result<Option<ProjectAdminGround>, AppError> {
+    let db = db.conn();
     let project = get_project_in_tenant(db, tenant_id, project_id).await?;
     match tenant_role(db, tenant_id, user_id).await? {
         Some(TenantRole::Owner) => return Ok(Some(ProjectAdminGround::TenantOwner)),
@@ -236,12 +241,13 @@ async fn would_drop_last_admin<C: ConnectionTrait>(
 /// プロジェクトのメンバー行を、表示用の利用者と組にして返す。管理できる人だけが読める。
 ///
 /// FK があるため利用者は必ず居るはずで、居なければ握り潰さず 500 にする。
-pub async fn list_members<C: ConnectionTrait>(
+pub async fn list_members<C: DbConn>(
     db: &C,
     tenant_id: TenantId,
     project_id: ProjectId,
     actor_id: Uuid,
 ) -> Result<Vec<(project_members::Model, users::Model)>, AppError> {
+    let db = db.conn();
     let project_id: Uuid = project_id.into();
     require_project_admin(db, tenant_id.into(), project_id, actor_id).await?;
     let members = project_members::Entity::find()
@@ -269,13 +275,14 @@ pub async fn list_members<C: ConnectionTrait>(
 
 /// プロジェクトにメンバーを足す。既にメンバーなら `Conflict`。
 pub async fn add_member(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: TenantId,
     project_id: ProjectId,
     actor_id: Uuid,
     user_id: Uuid,
     role: ProjectRole,
 ) -> Result<(project_members::Model, users::Model), AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let project_id: Uuid = project_id.into();
     // 認可はロックの後で見る。ロック待ちの間に自分の Admin 行が消されると、
@@ -324,13 +331,14 @@ pub async fn add_member(
 
 /// メンバーのロールを変える。最後の在籍 Admin の降格は `Conflict`。
 pub async fn update_member(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: TenantId,
     project_id: ProjectId,
     actor_id: Uuid,
     member_user_id: Uuid,
     role: ProjectRole,
 ) -> Result<(project_members::Model, users::Model), AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let project_id: Uuid = project_id.into();
     // 数えてから書くので、同じプロジェクトのメンバー変更を直列化する。
@@ -360,12 +368,13 @@ pub async fn update_member(
 
 /// メンバーを外す。最後の在籍 Admin と、継承しない共有プロジェクトの最後の 1 行は `Conflict`。
 pub async fn remove_member(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: TenantId,
     project_id: ProjectId,
     actor_id: Uuid,
     member_user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let project_id: Uuid = project_id.into();
     // 数えてから書くので、同じプロジェクトのメンバー変更を直列化する。

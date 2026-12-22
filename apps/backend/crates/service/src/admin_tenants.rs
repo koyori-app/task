@@ -1,5 +1,6 @@
 //! 管理者によるテナントの一覧・強制削除と、配下のプロジェクト・タスクの読み取り。
 
+use crate::db_handle::DbConn;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
@@ -16,9 +17,8 @@ use crate::audit::AuditOrigin;
 use crate::storage::StorageBackend;
 
 /// 全テナントを名前順に、オーナーの ID と組で返す。`Owner` の行が欠けたテナントは `None`。
-pub async fn list_all<C: ConnectionTrait>(
-    db: &C,
-) -> Result<Vec<(tenants::Model, Option<Uuid>)>, AppError> {
+pub async fn list_all<C: DbConn>(db: &C) -> Result<Vec<(tenants::Model, Option<Uuid>)>, AppError> {
+    let db = db.conn();
     let tenants = tenants::Entity::find()
         .order_by_asc(tenants::Column::Name)
         .all(db)
@@ -35,12 +35,13 @@ pub async fn list_all<C: ConnectionTrait>(
 }
 
 pub async fn delete(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     storage: &dyn StorageBackend,
     id: Uuid,
     actor_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     // 使用中の行に当たったら譲ってやり直す（`tenants::delete_owned` と同じ）
     let (tenant, project_icon_keys) = crate::projects::delete_yielding(|lock_timeout| {
         delete_once(db, id, actor_id, origin.clone(), lock_timeout)
@@ -81,10 +82,11 @@ async fn delete_once(
 }
 
 /// テナントのプロジェクトを名前順に返す。テナントが無ければ 404。
-pub async fn list_projects<C: ConnectionTrait>(
+pub async fn list_projects<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
 ) -> Result<Vec<ProjectResponse>, AppError> {
+    let db = db.conn();
     if tenants::Entity::find_by_id(tenant_id)
         .one(db)
         .await?
@@ -101,11 +103,12 @@ pub async fn list_projects<C: ConnectionTrait>(
 }
 
 /// プロジェクトのタスクを新しい順に返す。プロジェクトがテナントに無ければ 404。
-pub async fn list_project_tasks<C: ConnectionTrait>(
+pub async fn list_project_tasks<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
 ) -> Result<Vec<AdminTaskRow>, AppError> {
+    let db = db.conn();
     let project_exists = projects::Entity::find_by_id(project_id)
         .filter(projects::Column::TenantId.eq(tenant_id))
         .one(db)

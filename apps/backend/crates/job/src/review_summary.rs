@@ -126,15 +126,17 @@ impl ReviewSummaryJob {
     }
 }
 
-pub type ReviewSummaryStorage = PostgresStorage<ReviewSummaryJob>;
+pub type ReviewSummaryStorage = crate::JobStorage<ReviewSummaryJob>;
 
-pub fn build_storage(pool: &PgPool, _settings: &Settings) -> ReviewSummaryStorage {
+pub fn build_storage(pool: &PgPool, _settings: &Settings) -> PostgresStorage<ReviewSummaryJob> {
     PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
 /// ワーカーの世代ごとに作り直す（通知の接続は世代ごとに張る）。
-pub fn worker_backend(storage: &ReviewSummaryStorage) -> crate::WorkerBackend<ReviewSummaryJob> {
+pub fn worker_backend(
+    storage: &PostgresStorage<ReviewSummaryJob>,
+) -> crate::WorkerBackend<ReviewSummaryJob> {
     crate::worker_backend(storage, Duration::from_secs(POLL_INTERVAL_SECS))
 }
 
@@ -143,7 +145,7 @@ pub async fn setup(
     settings: &Settings,
 ) -> Result<Arc<ReviewSummaryStorage>, anyhow::Error> {
     PostgresStorage::setup(pool).await?;
-    Ok(Arc::new(build_storage(pool, settings)))
+    Ok(Arc::new(crate::JobStorage(build_storage(pool, settings))))
 }
 
 pub async fn enqueue(
@@ -159,7 +161,7 @@ async fn enqueue_after(
     job: ReviewSummaryJob,
     delay: Duration,
 ) -> Result<(), anyhow::Error> {
-    let mut storage = storage.clone();
+    let mut storage = storage.0.clone();
     if delay.is_zero() {
         storage
             .push_task(crate::new_task(job))
@@ -223,7 +225,7 @@ pub async fn enqueue_best_effort(
 pub async fn enqueue_best_effort_with_peers(
     storage: &ReviewSummaryStorage,
     redis: &RedisConnection,
-    db: &sea_orm::DatabaseConnection,
+    db: &service::DbHandle,
     project_id: Uuid,
     host: &str,
     host_url: &str,
@@ -271,7 +273,7 @@ struct PeerRepo {
 }
 
 async fn peer_repos(
-    db: &sea_orm::DatabaseConnection,
+    db: &service::DbHandle,
     project_id: Uuid,
     host: &str,
     host_url: &str,

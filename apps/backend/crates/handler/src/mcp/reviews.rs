@@ -664,7 +664,6 @@ impl TaskMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sea_orm::Iterable;
     use serde_json::json;
 
     fn spelled<T: serde::Serialize>(values: &[T]) -> Vec<String> {
@@ -689,7 +688,7 @@ mod tests {
             SeverityArg::Low,
             SeverityArg::Nit,
         ];
-        let entity: Vec<&str> = FindingSeverity::iter()
+        let entity: Vec<&str> = FindingSeverity::all()
             .map(FindingSeverity::as_str)
             .collect();
         assert_eq!(spelled(&severities), entity);
@@ -703,7 +702,7 @@ mod tests {
             StateArg::Deferred,
             StateArg::Rejected,
         ];
-        let entity: Vec<&str> = FindingState::iter().map(FindingState::as_str).collect();
+        let entity: Vec<&str> = FindingState::all().map(FindingState::as_str).collect();
         assert_eq!(spelled(&states), entity);
         assert_eq!(states.map(StateArg::as_str).to_vec(), entity);
 

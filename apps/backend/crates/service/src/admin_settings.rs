@@ -1,9 +1,10 @@
 //! システム設定（`system_settings` の 1 行）の読み取りと更新。
 
+use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel,
-    QueryFilter, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter,
+    prelude::Uuid,
 };
 
 use common::error::AppError;
@@ -12,7 +13,8 @@ use payload::admin_settings::UpdateSystemSettingsRequest;
 
 use crate::audit::AuditOrigin;
 
-pub async fn load<C: ConnectionTrait>(db: &C) -> Result<system_settings::Model, AppError> {
+pub async fn load<C: DbConn>(db: &C) -> Result<system_settings::Model, AppError> {
+    let db = db.conn();
     system_settings::Entity::find()
         .filter(system_settings::Column::Singleton.eq(true))
         .one(db)
@@ -31,12 +33,13 @@ fn validate_quota_pair(default_bytes: i64, system_max_bytes: i64) -> Result<(), 
 }
 
 /// 設定を更新して監査ログを残し、更新後の行を返す。変更が無ければ読んだ行をそのまま返す。
-pub async fn update<C: ConnectionTrait>(
+pub async fn update<C: DbConn>(
     db: &C,
     actor_id: Uuid,
     payload: UpdateSystemSettingsRequest,
     origin: AuditOrigin,
 ) -> Result<system_settings::Model, AppError> {
+    let db = db.conn();
     let before = load(db).await?;
     let mut active = before.clone().into_active_model();
     let mut changed_fields: Vec<&str> = Vec::new();

@@ -6,10 +6,8 @@ use axum::{
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use chrono::Utc;
-use sea_orm::ActiveValue::Set;
-use sea_orm::prelude::Uuid;
 use serde::Serialize;
+use uuid::Uuid;
 use webauthn_rs::prelude::{
     CredentialID, DiscoverableKey, Passkey, PublicKeyCredential, RegisterPublicKeyCredential,
     WebauthnError,
@@ -26,10 +24,10 @@ use service::email::normalize_email;
 use service::login_session::establish_full_session;
 use service::passkey_challenges;
 use service::passkeys::{
-    MAX_PASSKEYS_PER_USER, client_data_is_same_origin, count_user_passkeys, credential_id_len_ok,
-    find_by_credential_id, insert_passkey_under_user_lock, load_passkey_login_user,
-    load_user_passkeys, model_to_passkey, passkey_to_model_fields, passkeys_for_email_auth,
-    update_passkey_after_authentication,
+    MAX_PASSKEYS_PER_USER, NewPasskey, client_data_is_same_origin, count_user_passkeys,
+    credential_id_len_ok, find_by_credential_id, insert_passkey_under_user_lock,
+    load_passkey_login_user, load_user_passkeys, model_to_passkey, passkey_to_model_fields,
+    passkeys_for_email_auth, update_passkey_after_authentication,
 };
 use service::reauth::{mark_reauthed, require_recent_auth};
 
@@ -232,21 +230,15 @@ pub async fn registration_finish(
         release_lock().await;
         return Err(AuthError::BadRequest);
     }
-    let now = Utc::now();
-
     let insert_result = insert_passkey_under_user_lock(
         &state.db,
         user.id,
-        passkey_entity::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            user_id: Set(user.id),
-            credential_id: Set(credential_id),
-            public_key: Set(public_key),
-            aaguid: Set(aaguid),
-            sign_count: Set(sign_count),
-            name: Set(payload.name),
-            last_used_at: Set(None),
-            created_at: Set(now.into()),
+        NewPasskey {
+            credential_id,
+            public_key,
+            aaguid,
+            sign_count,
+            name: payload.name,
         },
     )
     .await;

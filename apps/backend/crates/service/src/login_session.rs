@@ -4,6 +4,7 @@
 //! 効いたり効かなかったりする（実際に OAuth 経路だけすり抜けていた）。
 //! handler 間で共有するのでここに一本化する。
 
+use crate::db_handle::DbConn;
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use chrono::Utc;
@@ -55,11 +56,12 @@ pub async fn user_satisfies_2fa<C: ConnectionTrait>(
 
 /// [`user_satisfies_2fa`] の、利用者行（`totp_enabled`）を認証時に読み済みの入口向け。
 /// users を読み直さない。TOTP の確認は `totp_enabled` が真のときだけ行う。
-pub async fn user_satisfies_2fa_with<C: ConnectionTrait>(
+pub async fn user_satisfies_2fa_with<C: DbConn>(
     db: &C,
     user_id: Uuid,
     totp_enabled: bool,
 ) -> Result<bool, AppError> {
+    let db = db.conn();
     if totp_enabled
         && totp_credentials::Entity::find_by_id(user_id)
             .one(db)
@@ -134,9 +136,10 @@ async fn login_2fa_flags(
 /// 2FA 必須時は `half_authed` セッションを返す（OAuth 経路からも呼ぶ）。
 pub async fn establish_login_session(
     session: &Session<SessionRedisPool>,
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user: &users::Model,
 ) -> Result<Option<Login2faResponse>, AuthError> {
+    let db = db.conn();
     if user.is_bot() {
         return Err(AuthError::Forbidden);
     }

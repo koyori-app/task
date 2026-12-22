@@ -26,11 +26,13 @@ use backend::{
     AppState,
     jobs::{
         setup_already_registered_email_storage, setup_github_issue_sync_storage,
-        setup_github_webhook_storage, setup_password_reset_email_storage, setup_pool,
+        setup_github_webhook_storage, setup_password_reset_email_storage,
         setup_review_summary_storage, setup_tenant_invitation_email_storage,
         setup_verification_email_storage,
     },
-    routes, settings,
+    routes,
+    server::setup_pool,
+    settings,
     utils::{
         auth::create_password_hash,
         drive::DriveConfig,
@@ -831,8 +833,32 @@ async fn userinfo(State(state): State<MockOAuthState>) -> impl IntoResponse {
     })
 }
 
+/// 試験が読む `AppState`。`db` だけは生の接続を見せる（試験は SeaORM を直に呼ぶ）。
+/// ほかのフィールドは `Deref` で `AppState` のものを読む。
+pub struct TestState {
+    /// `AppState.db` が包んでいるのと同じ接続
+    pub db: DatabaseConnection,
+    app: AppState,
+}
+
+impl std::ops::Deref for TestState {
+    type Target = AppState;
+
+    fn deref(&self) -> &AppState {
+        &self.app
+    }
+}
+
+impl std::ops::DerefMut for TestState {
+    fn deref_mut(&mut self) -> &mut AppState {
+        &mut self.app
+    }
+}
+
 pub struct TestApp {
-    pub state: AppState,
+    pub state: TestState,
+    /// `state.pg_pool` が包んでいるのと同じプール。独自の `PostgresStorage` を組む試験が使う
+    pub pg_pool: apalis_postgres::PgPool,
     pub base_url: String,
     pub mock: MockOAuthHandle,
     /// Discord の token / userinfo の宛先（`/token`・`/users/@me`）
@@ -860,6 +886,7 @@ pub struct TestTenantProject {
 
 pub struct Enabled2fa {
     pub recovery_codes: Vec<String>,
+    pub totp_secret: String,
 }
 
 fn gitlab_test_settings(instance_url: &str) -> common::settings::GitlabIntegrationSettings {
@@ -956,6 +983,16 @@ impl TestApp {
             settings.github_app.is_some(),
             "GITHUB_APP_ID must enable github_app in tests"
         );
+        Self::build(settings).await
+    }
+
+    pub async fn new_without_github() -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.github_app = None;
         Self::build(settings).await
     }
 
@@ -1172,8 +1209,8 @@ impl TestApp {
 
         let state = AppState {
             settings,
-            db,
-            pg_pool,
+            db: db.clone().into(),
+            pg_pool: pg_pool.clone().into(),
             redis_client,
             smtp_client,
             verification_email_storage,
@@ -1236,7 +1273,8 @@ impl TestApp {
             .expect("reqwest client");
 
         Self {
-            state,
+            state: TestState { db, app: state },
+            pg_pool,
             base_url,
             mock,
             discord,
@@ -1507,6 +1545,7 @@ impl TestApp {
         self.reset_session_client();
         Enabled2fa {
             recovery_codes: codes,
+            totp_secret: secret,
         }
     }
 

@@ -3,6 +3,7 @@
 pub mod already_registered_email;
 pub mod deadline_soon;
 pub mod failure_report;
+pub mod forge_webhook_retention;
 pub mod github_issue_sync;
 pub mod github_webhook;
 pub mod notification_email;
@@ -31,6 +32,62 @@ pub use review_summary::{ReviewSummaryJob, ReviewSummaryStorage};
 pub use tenant_invitation_email::{TenantInvitationEmailJob, TenantInvitationEmailStorage};
 pub use verification_email::{QUEUE_NAME, VerificationEmailJob, VerificationEmailStorage};
 
+/// `AppState` が持つ apalis 用の接続プール。job の関数へ渡すことだけができる。
+///
+/// `PgPool` は `begin_with` で任意の SQL を発行できるので、中のプールを取り出す口は作らない。
+///
+/// ```
+/// fn wrap(pool: apalis_postgres::PgPool) -> job::JobPool {
+///     pool.into()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn raw(pool: &job::JobPool) -> &apalis_postgres::PgPool {
+///     pool
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn raw(pool: &job::JobPool) -> &apalis_postgres::PgPool {
+///     &pool.0
+/// }
+/// ```
+#[derive(Clone)]
+pub struct JobPool(pub(crate) PgPool);
+
+impl From<PgPool> for JobPool {
+    fn from(pool: PgPool) -> Self {
+        Self(pool)
+    }
+}
+
+/// `AppState` が持つジョブの投入先。job の `enqueue` へ渡すことだけができる。
+///
+/// `PostgresStorage` は `pool()` で [`JobPool`] の中身と同じプールを返すので、同じく包む。
+/// ワーカーと apalis-board には、生のプールから `build_storage` で組んだものを渡す。
+///
+/// ```
+/// fn same(storage: &job::JobStorage<job::VerificationEmailJob>) -> &job::VerificationEmailStorage {
+///     storage
+/// }
+/// ```
+///
+/// ```compile_fail
+/// type Raw = apalis_postgres::PostgresStorage<job::VerificationEmailJob>;
+/// fn raw(storage: &job::VerificationEmailStorage) -> &Raw {
+///     storage
+/// }
+/// ```
+///
+/// ```compile_fail
+/// type Raw = apalis_postgres::PostgresStorage<job::VerificationEmailJob>;
+/// fn raw(storage: &job::VerificationEmailStorage) -> &Raw {
+///     &storage.0
+/// }
+/// ```
+pub struct JobStorage<T>(pub(crate) PostgresStorage<T>);
+
 /// ワーカーが必要とする依存の束。
 /// AppState（handler クレート）を受け取ると job → handler の循環になるため、
 /// ワーカーは実際に使う要素だけをここから受け取る。
@@ -49,7 +106,7 @@ pub struct JobState {
     pub github_issue_sync_storage: Arc<github_issue_sync::GithubIssueSyncStorage>,
     /// 切り詰められた push の続きのジョブを、投入の鍵（受信記録）と同じトランザクションで
     /// 積むために持つ。storage 経由では別接続になり、鍵とジョブが一緒に確定しない。
-    pub pg_pool: PgPool,
+    pub pg_pool: JobPool,
     /// 利用者の連携トークン（`oauth_connections`）を復号・更新するための設定。
     /// 要約ジョブがレビュワー本人の名義で PR を Approve するのに使う
     pub oauth_settings: service::oauth::OAuthSettings,
@@ -131,15 +188,6 @@ pub fn worker_backend<Args>(
         ))
         .interval_with_backoff(poll_interval, BackoffConfig::default());
     storage.clone().poll_with_strategy(strategy)
-}
-
-pub async fn setup_pool(database_url: &str) -> Result<PgPool, anyhow::Error> {
-    // 通常時の予算: ワーカー 7 本の LISTEN が 1 本ずつ常時占有し、残り 9 本を heartbeat・poll・
-    // 孤児回収・ハンドラーからの投入が共有する。世代交代中は旧リスナーの接続が UNLISTEN まで残る
-    Ok(sqlx::postgres::PgPoolOptions::new()
-        .max_connections(16)
-        .connect(database_url)
-        .await?)
 }
 
 pub async fn setup_verification_email_storage(

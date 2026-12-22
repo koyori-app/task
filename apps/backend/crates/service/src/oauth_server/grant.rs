@@ -8,6 +8,7 @@
 //! `oauth_tokens` の行」。`oauth_tokens` をロックしてから `personal_tokens` をロックする処理は作らない
 //! （[`crate::auth::unbind_tenant_from_tokens`] と逆順に待ち合わない）。
 
+use crate::db_handle::DbConn;
 use std::sync::LazyLock;
 
 use base64::Engine;
@@ -201,11 +202,12 @@ pub async fn code_was_replayed(redis: &RedisConnection, code: &str) -> Result<bo
 /// 印を読めなかったとき（Redis の失敗）も、確かめられないまま有効な許可を残さない。
 pub async fn create_grant_for_code(
     redis: &RedisConnection,
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     secret: &str,
     code: &str,
     pending: &PendingAuthorization,
 ) -> Result<IssuedTokens, GrantError> {
+    let db = db.conn();
     let tokens = create_grant(db, secret, pending).await?;
     match code_was_replayed(redis, code).await {
         Ok(false) => Ok(tokens),
@@ -353,11 +355,12 @@ pub async fn create_grant(
 /// 回し済みのトークンがもう一度来たら、猶予なく許可ごと取り消す（応答が届かなかった再送と
 /// 同時の更新も含む）。同じトークンの同時の要求は、許可の行のロックで直列になる。
 pub async fn rotate_refresh_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     settings: &Settings,
     refresh_token: &str,
     client_id: &str,
 ) -> Result<IssuedTokens, GrantError> {
+    let db = db.conn();
     if !refresh_token.starts_with(REFRESH_TOKEN_PREFIX) {
         return Err(GrantError::InvalidGrant);
     }
@@ -461,10 +464,11 @@ pub async fn rotate_refresh_token(
 /// 許可リストから外したクライアントの許可は、外した時点で使えなくなる
 /// （リストに戻せば、期限の内なら再び使える）。束縛・停止などの検査は、PAT と同じ経路が続けて行う。
 pub async fn authenticate_access_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     settings: &Settings,
     token: &str,
 ) -> Result<personal_tokens::Model, AuthError> {
+    let db = db.conn();
     let token_hash = auth::create_personal_token_hash(token, &settings.personal_token_secret)?;
     let now = Utc::now().fixed_offset();
     let token = oauth_tokens::Entity::find()
@@ -494,7 +498,8 @@ pub async fn authenticate_access_token(
 
 /// 許可を取り消し、そのトークンの行を消す。PAT の行（`oauth_client_id` が NULL）には触れない。
 /// 行が無くてもエラーにしない。
-pub async fn revoke_grant<C: ConnectionTrait>(conn: &C, grant_id: Uuid) -> Result<(), DbErr> {
+pub async fn revoke_grant<C: DbConn>(conn: &C, grant_id: Uuid) -> Result<(), DbErr> {
+    let conn = conn.conn();
     personal_tokens::Entity::update_many()
         .col_expr(personal_tokens::Column::Revoked, Expr::value(true))
         .filter(personal_tokens::Column::Id.eq(grant_id))
@@ -511,11 +516,12 @@ pub async fn revoke_grant<C: ConnectionTrait>(conn: &C, grant_id: Uuid) -> Resul
 /// アクセストークンかリフレッシュトークンから、その許可を取り消す（RFC 7009）。
 /// 見つからなくてもエラーにしない。`client_id` が渡されていて許可のものと違えば、何もしない。
 pub async fn revoke_by_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     secret: &str,
     token: &str,
     client_id: Option<&str>,
 ) -> Result<(), GrantError> {
+    let db = db.conn();
     if !token.starts_with(ACCESS_TOKEN_PREFIX) && !token.starts_with(REFRESH_TOKEN_PREFIX) {
         return Ok(());
     }
@@ -543,10 +549,11 @@ pub async fn revoke_by_token(
 /// 利用者の使える許可と、その束縛（昇順）。失効済み・期限切れ・束縛の尽きたもの・
 /// 許可リストに無いクライアントのものは出さない。
 pub async fn list_grants(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     settings: &Settings,
     user_id: Uuid,
 ) -> Result<Vec<(personal_tokens::Model, Vec<Uuid>)>, DbErr> {
+    let db = db.conn();
     let grants = personal_tokens::Entity::find()
         .filter(personal_tokens::Column::UserId.eq(user_id))
         .filter(personal_tokens::Column::OauthClientId.is_not_null())
@@ -575,10 +582,11 @@ pub async fn list_grants(
 
 /// 自分の許可を 1 件引く（設定画面の解除）。PAT の行と他人の許可は `None`。
 pub async fn find_owned_grant(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     grant_id: Uuid,
 ) -> Result<Option<personal_tokens::Model>, DbErr> {
+    let db = db.conn();
     personal_tokens::Entity::find_by_id(grant_id)
         .filter(personal_tokens::Column::UserId.eq(user_id))
         .filter(personal_tokens::Column::OauthClientId.is_not_null())

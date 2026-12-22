@@ -14,6 +14,7 @@ mod avatar_upload_integration;
 mod cross_tenant_reviews_integration;
 mod custom_fields_integration;
 mod dashboard_integration;
+mod db_error_integration;
 mod deadline_soon_integration;
 mod desktop_auth_integration;
 mod discord_oauth_integration;

@@ -1,3 +1,4 @@
+use crate::db_handle::DbConn;
 use sea_orm::{ConnectionTrait, prelude::Uuid};
 
 use crate::error::AppError;
@@ -24,10 +25,11 @@ pub async fn build_project_responses<C: ConnectionTrait>(
         .collect())
 }
 
-pub async fn build_project_response<C: ConnectionTrait>(
+pub async fn build_project_response<C: DbConn>(
     db: &C,
     model: projects::Model,
 ) -> Result<ProjectResponse, AppError> {
+    let db = db.conn();
     let repo = repository::current(db, model.id)
         .await?
         .map(repository::to_response);

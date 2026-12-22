@@ -21,7 +21,6 @@ use forge_gitlab::webhook::SigningToken;
 use job::github_webhook::{self, GithubWebhookJob};
 use payload::gitlab::*;
 use rand::Rng;
-use sea_orm::prelude::Uuid;
 use service::forge::events::{ForgeEvent, ForgeRepo};
 use service::forge::integration::{self, GITLAB_HOST, GitlabIntegration as GitlabRow, Integration};
 use service::gitlab::client::{
@@ -35,6 +34,7 @@ use service::gitlab::webhook::{
     WEBHOOK_SIGNATURE_HEADER, WEBHOOK_TIMESTAMP_HEADER,
 };
 use service::gitlab::webhook_events::{self, Dropped};
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::AppError;
@@ -781,12 +781,6 @@ impl IntoResponse for WebhookError {
     }
 }
 
-impl From<sea_orm::DbErr> for WebhookError {
-    fn from(error: sea_orm::DbErr) -> Self {
-        Self::Internal(error.into())
-    }
-}
-
 #[axum::debug_handler]
 #[utoipa::path(
     post,
@@ -909,7 +903,10 @@ pub async fn gitlab_webhook(
         .settings
         .require_gitlab()
         .map_err(|_| WebhookError::NotFound)?;
-    let Some(row) = integration::find_gitlab_by_id(&state.db, integration_id).await? else {
+    let Some(row) = integration::find_gitlab_by_id(&state.db, integration_id)
+        .await
+        .map_err(|e| WebhookError::Internal(e.into()))?
+    else {
         return Err(WebhookError::NotFound);
     };
 

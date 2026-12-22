@@ -376,6 +376,8 @@ async fn filters_match_the_admin_endpoint() {
     let at = |secs| (f.base - Duration::seconds(secs)).to_rfc3339_opts(SecondsFormat::Secs, true);
     for (query, expected) in [
         ("action=tenant.member.".to_owned(), vec![added]),
+        ("action=tenant.member_".to_owned(), vec![]),
+        ("action=%25".to_owned(), vec![]),
         (format!("actor_id={}", f.admin.id), vec![added]),
         ("resource_type=user".to_owned(), vec![added]),
         (format!("resource_id={}", f.admin.id), vec![added]),

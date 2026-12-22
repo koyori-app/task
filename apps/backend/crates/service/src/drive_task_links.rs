@@ -163,7 +163,7 @@ pub async fn sync_body_links<C: ConnectionTrait>(
 /// ファイルをプロジェクトへ移した時に呼ぶ。プロジェクトファイルはそのプロジェクトのタスクに
 /// だけ結ぶので、移動前に付いた行を残すと、移動元のプロジェクトのタスクの添付一覧から
 /// 移動先にしか置かれていないファイルの名前が見え続ける
-pub async fn unlink_body_outside_project<C: ConnectionTrait>(
+pub(crate) async fn unlink_body_outside_project<C: ConnectionTrait>(
     db: &C,
     files: SimpleExpr,
     project_id: Uuid,

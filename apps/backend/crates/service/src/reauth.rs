@@ -8,10 +8,11 @@
 //! 連携の追加や 2FA の登録では立てない。盗まれたセッションで、自分の連携や 2FA を足して
 //! 印を手に入れられてしまうため。
 
+use crate::db_handle::DbConn;
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use chrono::Utc;
-use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, DbErr, EntityTrait, QueryFilter};
 use uuid::Uuid;
 
 use crate::auth::AuthError;
@@ -72,10 +73,11 @@ pub fn remaining_secs(reauthed_at_ms: Option<i64>, now_ms: i64, window_secs: u64
 }
 
 /// 利用者の OAuth の連携の一覧。
-pub async fn oauth_connections_of<C: ConnectionTrait>(
+pub async fn oauth_connections_of<C: DbConn>(
     db: &C,
     user_id: Uuid,
 ) -> Result<Vec<oauth_connections::Model>, DbErr> {
+    let db = db.conn();
     oauth_connections::Entity::find()
         .filter(oauth_connections::Column::UserId.eq(user_id))
         .all(db)
