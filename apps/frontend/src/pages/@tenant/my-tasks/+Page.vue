@@ -27,11 +27,10 @@ import {
   type MyTasksTab,
 } from '@/lib/my-tasks-url-state';
 import { PRIORITY_CONFIG, formatDeadline, taskDetailHref, taskSeqKey } from '@/lib/task-display';
+import { MY_TASKS_PATH } from '@/lib/task-query';
 
 type MyTaskItem = components['schemas']['MyTaskItem'];
 type TaskResponse = components['schemas']['TaskResponse'];
-
-const TASKS_PATH = '/v1/tenants/{tenant_id}/users/me/tasks' as const;
 
 const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
@@ -56,8 +55,8 @@ const tabs: { key: MyTasksTab; label: string }[] = [
 // タブと読み込んだ件数は URL（`?tab=`・`?shown=`）に持ち、タスクを開いて戻っても同じ画面に戻す
 const urlState = computed(() => parseMyTasksUrlState(pageContext.urlParsed?.search));
 const activeFilter = ref<MyTasksTab>(urlState.value.tab);
-const offset = ref(0);
-// 次に取る件数。URL から復元するときは読み込んでいた件数を 1 回で取る
+// 表示中の件数。常に先頭からその件数を取るので、オーバーレイで変更・削除された後の
+// invalidate でも表示中の一覧が全部取り直される（URL から復元するときも 1 回で取る）
 const limit = ref(urlState.value.shown);
 const loadedTasks = ref<MyTaskItem[]>([]);
 const taskTotal = ref(0);
@@ -80,30 +79,23 @@ watch(
   { immediate: true },
 );
 
-function myTasksQueryKey(
-  resolvedTenantId: string,
-  filter: MyTasksTab,
-  queryLimit: number,
-  queryOffset: number,
-) {
+function myTasksQueryKey(resolvedTenantId: string, filter: MyTasksTab, queryLimit: number) {
   return [
     'get',
-    TASKS_PATH,
+    MY_TASKS_PATH,
     {
       params: {
         path: { tenant_id: resolvedTenantId },
-        query: { filter, timezone, limit: queryLimit, offset: queryOffset },
+        query: { filter, timezone, limit: queryLimit, offset: 0 },
       },
     },
   ] as const;
 }
 
 const tasksQuery = useQuery({
-  queryKey: computed(() =>
-    myTasksQueryKey(tenantId.value!, activeFilter.value, limit.value, offset.value),
-  ),
+  queryKey: computed(() => myTasksQueryKey(tenantId.value!, activeFilter.value, limit.value)),
   queryFn: async ({ queryKey, signal }) => {
-    const { data, error } = await fetchClient.GET(TASKS_PATH, {
+    const { data, error } = await fetchClient.GET(MY_TASKS_PATH, {
       params: queryKey[2].params,
       signal,
     });
@@ -121,7 +113,6 @@ const tasksQuery = useQuery({
 watch(
   activeFilter,
   () => {
-    offset.value = 0;
     limit.value = MY_TASKS_PAGE_LIMIT;
   },
   { flush: 'sync' },
@@ -131,7 +122,6 @@ watch(tenantId, (_next, prev) => {
   // 初回の解決（null → ID。テナント一覧がキャッシュに無いとき）では、URL から読んだ件数を保つ。
   // 戻すと再読み込みや共有リンクで `?shown=` が 50 件に戻り、URL からも消える
   if (!prev) return;
-  offset.value = 0;
   limit.value = MY_TASKS_PAGE_LIMIT;
   loadedTasks.value = [];
   taskTotal.value = 0;
@@ -141,21 +131,18 @@ watch(
   () => tasksQuery.data.value,
   (data) => {
     if (!data || tasksQuery.isPlaceholderData.value) return;
-    loadedTasks.value =
-      offset.value === 0
-        ? data.tasks
-        : [...loadedTasks.value.slice(0, offset.value), ...data.tasks];
+    loadedTasks.value = data.tasks;
     taskTotal.value = data.total;
   },
   { immediate: true },
 );
 
 // 履歴は積まず、今の項目を書き換える（タスク一覧・カレンダーと同じ）
-watch([activeFilter, offset, limit, selectedTaskId], () => {
+watch([activeFilter, limit, selectedTaskId], () => {
   if (typeof window === 'undefined') return;
   const url = applyMyTasksUrlState(new URL(window.location.href), {
     tab: activeFilter.value,
-    shown: offset.value + limit.value,
+    shown: limit.value,
     selected: selectedTaskId.value,
   });
   window.history.replaceState(window.history.state, '', url);
@@ -164,14 +151,13 @@ watch([activeFilter, offset, limit, selectedTaskId], () => {
 // 同じページへのクライアント遷移（`?tab=week` を見ている間にサイドバーの My Tasks を押す等）は
 // ページが作り直されないので、URL の変化に追従する。今の状態と同じなら何もしない
 watch(urlState, (next) => {
-  const shown = Math.min(offset.value + limit.value, MY_TASKS_MAX_SHOWN);
+  const shown = Math.min(limit.value, MY_TASKS_MAX_SHOWN);
   if (next.selected !== selectedTaskId.value) {
     overlayParentStack.value = [];
     selectedTaskId.value = next.selected;
   }
   if (next.tab === activeFilter.value && next.shown === shown) return;
   activeFilter.value = next.tab;
-  offset.value = 0;
   limit.value = next.shown;
 });
 
@@ -184,13 +170,14 @@ const glowState = computed(() =>
       ? 'empty'
       : 'idle',
 );
-const hasMoreTasks = computed(() => allTasks.value.length < taskTotal.value);
+const hasMoreTasks = computed(
+  () => allTasks.value.length < taskTotal.value && limit.value < MY_TASKS_MAX_SHOWN,
+);
 
 function loadMore() {
   if (tasksQuery.isFetching.value || !hasMoreTasks.value) return;
-  // 復元で 100 件を 1 回で取った後も、読み込んだ続きから 1 回分ずつ取る
-  offset.value = loadedTasks.value.length;
-  limit.value = MY_TASKS_PAGE_LIMIT;
+  // 復元で 100 件を 1 回で取った後も、表示中の件数に 1 回分を足して先頭から取り直す
+  limit.value = Math.min(limit.value + MY_TASKS_PAGE_LIMIT, MY_TASKS_MAX_SHOWN);
 }
 
 const groupedTasks = computed(() => {

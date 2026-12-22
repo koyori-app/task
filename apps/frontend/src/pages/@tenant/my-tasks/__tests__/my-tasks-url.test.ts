@@ -112,9 +112,28 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
 
     await tab(wrapper, 'もっと見る').trigger('click');
     await flushPromises();
-    expect(queries().at(-1)).toMatchObject({ limit: 50, offset: 100 });
+    expect(queries().at(-1)).toMatchObject({ limit: 150, offset: 0 });
     expect(wrapper.findAll('a').length).toBe(150);
     expect(urlParams().get('shown')).toBe('150');
+  });
+
+  it('一覧のキャッシュを invalidate すると表示中の件数分を先頭から取り直す', async () => {
+    respondWith(300);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    pageContext.value!.urlParsed.search = { shown: '100' };
+    const wrapper = mount(Page, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
+    await flushPromises();
+    await tab(wrapper, 'もっと見る').trigger('click');
+    await flushPromises();
+    const before = queries().length;
+
+    await queryClient.invalidateQueries({
+      queryKey: ['get', '/v1/tenants/{tenant_id}/users/me/tasks'],
+    });
+    await flushPromises();
+
+    expect(queries().slice(before)).toEqual([expect.objectContaining({ limit: 150, offset: 0 })]);
+    expect(wrapper.findAll('a').length).toBe(150);
   });
 
   it('テナント一覧が後から届いても（再読み込み・共有リンク）?shown= を 50 件に戻さない', async () => {

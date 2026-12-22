@@ -300,7 +300,7 @@ export const Paginated: Story = {
       (activeMock!.fetchSpy.mock.calls as [Request | string][])
         .map(([req]) => (typeof req === 'string' ? req : req.url))
         .filter((url) => url.includes('/users/me/tasks'));
-    await expect(taskRequestUrls().some((url) => url.includes('offset=50'))).toBe(true);
+    await expect(taskRequestUrls().some((url) => url.includes('limit=100'))).toBe(true);
 
     await userEvent.click(canvas.getByRole('button', { name: 'すべて' }));
     await waitFor(async () => {

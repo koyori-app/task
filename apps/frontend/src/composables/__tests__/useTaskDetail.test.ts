@@ -212,6 +212,17 @@ const unscheduledQueryKey = [
   '/v1/tenants/{tenant_id}/schedule/unscheduled',
   { params: { path: { tenant_id: TENANT_ID }, query: { limit: 200 } } },
 ] as const;
+// My Tasks。詳細をオーバーレイで開くので、裏の一覧も取り直す
+const myTasksQueryKey = [
+  'get',
+  '/v1/tenants/{tenant_id}/users/me/tasks',
+  {
+    params: {
+      path: { tenant_id: TENANT_ID },
+      query: { filter: 'today', limit: 50, offset: 0 },
+    },
+  },
+] as const;
 const searchQueryKey = [
   'get',
   TASK_SEARCH_PATH,
@@ -249,6 +260,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
     queryClient.setQueryData(listQueryKey, { tasks: [baseTask] });
     queryClient.setQueryData(searchQueryKey, { tasks: [baseTask] });
     queryClient.setQueryData(scheduleQueryKey, { tasks: [] });
+    queryClient.setQueryData(myTasksQueryKey, { tasks: [], total: 0 });
   }
 
   beforeEach(() => {
@@ -439,6 +451,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
     expect(queryClient.getQueryState(searchQueryKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(listQueryKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(scheduleQueryKey)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(myTasksQueryKey)?.isInvalidated).toBe(true);
   });
 
   it('保存が確定したら savedField にそのフィールドが入り、2 秒で消える', async () => {
@@ -1095,6 +1108,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
     expect(queryClient.getQueryState(listQueryKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(searchQueryKey)?.isInvalidated).toBe(true);
     expect(queryClient.getQueryState(scheduleQueryKey)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(myTasksQueryKey)?.isInvalidated).toBe(true);
     expect(onAfterDelete).toHaveBeenCalledWith('/acme/projects/ENG/tasks');
   });
 

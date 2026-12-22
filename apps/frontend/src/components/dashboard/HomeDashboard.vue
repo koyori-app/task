@@ -22,6 +22,7 @@ import {
   type HomeDashboardUrlState,
 } from '@/lib/home-dashboard-url-state';
 import { taskDetailHref, taskListHref, taskSeqKey, PRIORITY_CONFIG } from '@/lib/task-display';
+import { MY_TASKS_PATH } from '@/lib/task-query';
 import { activityActor, activityText, relativeTime } from '@/lib/task-activity';
 import { useNow } from '@/composables/useNow';
 import { useHydrated } from '@/composables/useHydrated';
@@ -39,7 +40,6 @@ const props = defineProps<{
   initialUrlState?: HomeDashboardUrlState;
 }>();
 const DASHBOARD_PATH = '/v1/tenants/{tenant_id}/users/me/dashboard' as const;
-const MY_TASKS_PATH = '/v1/tenants/{tenant_id}/users/me/tasks' as const;
 const TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
 type DashboardTask = components['schemas']['DashboardTask'];
 const tabs: {
