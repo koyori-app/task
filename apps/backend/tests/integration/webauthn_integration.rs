@@ -746,11 +746,6 @@ async fn registration_finish_rejects_cross_origin_marks_before_consuming_the_cha
     app.cleanup_user(user.id).await;
 }
 
-fn unique_test_ip() -> String {
-    let b = *Uuid::new_v4().as_bytes();
-    format!("10.{}.{}.{}", b[0], b[1], b[2])
-}
-
 fn with_invalid_signature(credential: &serde_json::Value) -> serde_json::Value {
     let mut tampered = credential.clone();
     tampered["response"]["signature"] = serde_json::Value::String(b64url_encode(b"invalid"));
@@ -797,9 +792,18 @@ async fn start_authentication(
     app: &TestApp,
     body: serde_json::Value,
 ) -> (String, RequestChallengeResponse) {
+    // 回数制限の枠を試験ごとに分けるよう、毎回別の接続元として送る
     let start = app
-        .post_json_with_session("/v1/auth/passkeys/authentication/start", body)
-        .await;
+        .client()
+        .post(format!(
+            "{}/v1/auth/passkeys/authentication/start",
+            app.base_url
+        ))
+        .header("x-forwarded-for", crate::common::random_test_ip())
+        .json(&body)
+        .send()
+        .await
+        .expect("start request");
     assert_eq!(start.status(), StatusCode::OK, "authentication start");
     let mut json: serde_json::Value = start.json().await.expect("auth json");
     let challenge_id = json
@@ -1034,18 +1038,16 @@ async fn concurrent_authentication_with_same_counter_accepts_only_one() {
         .expect("passkey");
     assert_eq!(stored.sign_count, 1, "sign_count is not rolled back");
 
-    // 古いカウンター (1) の署名は、その後も通らない
+    // 正規の認証器で次へ進めて sign_count = 2 にする
     app.reset_session_client();
     let (challenge3, rcr3) =
         start_authentication(&app, serde_json::json!({ "email": user.email })).await;
-    let mut stale = WebauthnAuthenticator::new(clone_token());
     let cred3 = serde_json::to_value(
-        stale
-            .do_authentication(
-                webauthn_origin(&app.state.settings.email_verification_app_url),
-                rcr3,
-            )
-            .expect("stale auth"),
+        wa1.do_authentication(
+            webauthn_origin(&app.state.settings.email_verification_app_url),
+            rcr3,
+        )
+        .expect("next auth"),
     )
     .expect("cred3 json");
     let res = app
@@ -1054,11 +1056,11 @@ async fn concurrent_authentication_with_same_counter_accepts_only_one() {
             serde_json::json!({ "challenge_id": challenge3, "credential": cred3 }),
         )
         .await;
-    let status = res.status();
-    let body = res.text().await.unwrap_or_default();
-    assert!(
-        status == StatusCode::UNAUTHORIZED || status == StatusCode::BAD_REQUEST,
-        "stale counter must be rejected: {status} {body}"
+    assert_eq!(
+        res.status(),
+        StatusCode::NO_CONTENT,
+        "next counter succeeds: {}",
+        res.text().await.unwrap_or_default()
     );
     let stored = passkeys::Entity::find()
         .filter(passkeys::Column::UserId.eq(user.id))
@@ -1066,7 +1068,43 @@ async fn concurrent_authentication_with_same_counter_accepts_only_one() {
         .await
         .expect("load passkey")
         .expect("passkey");
-    assert_eq!(stored.sign_count, 1, "sign_count is not rolled back");
+    assert_eq!(stored.sign_count, 2);
+
+    // 古いカウンター (1) の署名は 401 invalid-credentials で拒否され、sign_count も巻き戻らない
+    app.reset_session_client();
+    let (challenge4, rcr4) =
+        start_authentication(&app, serde_json::json!({ "email": user.email })).await;
+    let mut stale = WebauthnAuthenticator::new(clone_token());
+    let cred4 = serde_json::to_value(
+        stale
+            .do_authentication(
+                webauthn_origin(&app.state.settings.email_verification_app_url),
+                rcr4,
+            )
+            .expect("stale auth"),
+    )
+    .expect("cred4 json");
+    let res = app
+        .post_json_with_session(
+            "/v1/auth/passkeys/authentication/finish",
+            serde_json::json!({ "challenge_id": challenge4, "credential": cred4 }),
+        )
+        .await;
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "stale counter must be rejected: {status} {body}"
+    );
+    assert!(body.contains("invalid-credentials"), "{body}");
+    let stored = passkeys::Entity::find()
+        .filter(passkeys::Column::UserId.eq(user.id))
+        .one(&app.state.db)
+        .await
+        .expect("load passkey")
+        .expect("passkey");
+    assert_eq!(stored.sign_count, 2, "sign_count is not rolled back");
 
     app.cleanup_user(user.id).await;
 }
@@ -1079,7 +1117,7 @@ async fn authentication_start_is_rate_limited_per_client() {
         .insert_passkey_user(true, Some("TestPassword123!"))
         .await;
     let url = format!("{}/v1/auth/passkeys/authentication/start", app.base_url);
-    let ip = unique_test_ip();
+    let ip = crate::common::random_test_ip();
     let limit = passkey_challenges::AUTH_START_RATE_LIMIT;
 
     for i in 0..limit {
@@ -1118,7 +1156,7 @@ async fn authentication_start_is_rate_limited_per_client() {
     }
 
     // 別の接続元は通る
-    let other = unique_test_ip();
+    let other = crate::common::random_test_ip();
     let res = app
         .client()
         .post(&url)

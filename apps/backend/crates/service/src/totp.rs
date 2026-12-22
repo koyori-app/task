@@ -158,6 +158,7 @@ pub fn verify_totp_code(
 pub async fn consume_totp_step<C: ConnectionTrait>(
     db: &C,
     user_id: Uuid,
+    secret_enc: &str,
     step: i64,
 ) -> Result<bool, DbErr> {
     let result = totp_credentials::Entity::update_many()
@@ -166,6 +167,7 @@ pub async fn consume_totp_step<C: ConnectionTrait>(
             Expr::value(Some(step)),
         )
         .filter(totp_credentials::Column::UserId.eq(user_id))
+        .filter(totp_credentials::Column::SecretEnc.eq(secret_enc))
         .filter(totp_credentials::Column::IsVerified.eq(true))
         .filter(
             Condition::any()

@@ -72,9 +72,9 @@ sequenceDiagram
     F->>F: navigator.credentials.get
     F->>B: POST /v1/auth/passkeys/authentication/finish
     B->>R: チャレンジの状態を取り出して削除
-    B->>D: credential_id で passkeys と利用者を取得
-    B->>B: 署名と sign_count を検証
-    B->>D: sign_count と last_used_at を更新
+    B->>D: credential_id で passkeys を取得
+    B->>B: 署名を検証し、行ロックの下で sign_count と last_used_at を検査・更新
+    B->>D: 利用者を取得してメール確認・停止・BOT を判定
     B->>B: セッションを発行（2FA なし）
     B-->>F: 204
 ```

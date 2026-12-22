@@ -334,11 +334,32 @@ pub(crate) async fn finish_passkey_authentication(
     auth_state: webauthn_rs::prelude::PasskeyAuthentication,
     passkey_id: Uuid,
 ) -> Result<(), AuthError> {
-    let auth_result = state
+    let auth_result = match state
         .webauthn
-        .finish_passkey_authentication(credential, &auth_state)?;
+        .finish_passkey_authentication(credential, &auth_state)
+    {
+        Ok(result) => result,
+        // webauthn-rs は開始時点の保存値でカウンターを判定し、同値・逆行と 0 への巻き戻りを
+        // 同じエラーで返すため、応答のカウンターから区別して契約どおりに返す
+        Err(WebauthnError::CredentialPossibleCompromise) => {
+            let counter = authenticator_sign_count(credential).ok_or(AuthError::BadRequest)?;
+            return Err(if counter > 0 {
+                AuthError::InvalidCredentials
+            } else {
+                AuthError::PossibleCredentialClone
+            });
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     update_passkey_after_authentication(&state.db, passkey_id, &auth_result).await
+}
+
+/// authenticatorData の signCount（先頭 32 バイトの rpIdHash と 1 バイトの flags の後ろ）。
+fn authenticator_sign_count(credential: &PublicKeyCredential) -> Option<u32> {
+    let data: &[u8] = &credential.response.authenticator_data;
+    let bytes: [u8; 4] = data.get(33..37)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
 }
 
 #[axum::debug_handler]

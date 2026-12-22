@@ -130,7 +130,7 @@ pub async fn verify_totp_or_recovery(
         .await?
         .ok_or(AuthError::Unauthorized)?;
     if let Some(step) = matched_totp_step(&secret, &settings.totp_issuer, &user.email, code.trim())?
-        && consume_totp_step(db, user_id, step).await?
+        && consume_totp_step(db, user_id, &cred.secret_enc, step).await?
     {
         clear_2fa_attempts(redis, user_id).await?;
         Ok(())
