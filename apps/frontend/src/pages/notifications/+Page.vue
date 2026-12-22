@@ -77,9 +77,13 @@ function projectOf(item: NotificationItem) {
 /** 期限通知の生の日時（「2026/12/22 9:00:00」）は短く読みやすい形に直して出す */
 function textOf(item: NotificationItem) {
   if (item.notification_type !== 'deadline_soon') return notificationText(item);
-  const { kind, deadline } = item.payload;
+  // 古い行は payload や欄が欠けることがある。null を渡すと 1970 年になるので、値の型も見る
+  const kind = item.payload?.kind;
+  const deadline = item.payload?.deadline;
   const label = kind === 'soft' ? '仮締め' : kind === 'hard' ? 'Deadline' : '期限';
-  const at = new Date(deadline);
+  const at = new Date(
+    typeof deadline === 'string' || typeof deadline === 'number' ? deadline : NaN,
+  );
   if (Number.isNaN(at.getTime())) return `${label}が近づいています`;
   return `${label}が近づいています（${at.toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' })}）`;
 }
@@ -229,9 +233,17 @@ async function onMarkAllRead() {
                 />
                 <span v-if="!item.read_at" class="sr-only">未読</span>
                 <span
+                  v-if="titleOf(item)"
                   class="truncate text-sm"
                   :class="item.read_at ? 'text-muted-foreground' : 'font-medium'"
-                  >{{ titleOf(item) ?? textOf(item) }}</span
+                  >{{ titleOf(item) }}</span
+                >
+                <!-- タスクの無い通知は本文が題そのもの。折り返して全文を読めるようにする -->
+                <span
+                  v-else
+                  class="text-sm"
+                  :class="item.read_at ? 'text-muted-foreground' : 'font-medium'"
+                  >{{ textOf(item) }}</span
                 >
               </span>
               <span
@@ -244,9 +256,11 @@ async function onMarkAllRead() {
               >
             </component>
             <div class="flex shrink-0 items-center gap-2 pt-0.5">
-              <span v-if="projectOf(item)" class="text-xs text-muted-foreground">{{
-                projectOf(item)!.name
-              }}</span>
+              <span
+                v-if="projectOf(item)?.name ?? item.project?.key"
+                class="text-xs text-muted-foreground"
+                >{{ projectOf(item)?.name ?? item.project?.key }}</span
+              >
               <time
                 :datetime="item.created_at"
                 :title="new Date(item.created_at).toLocaleString('ja-JP')"

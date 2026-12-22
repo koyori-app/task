@@ -316,6 +316,29 @@ describe('ProjectSettingsView', () => {
     expect(document.body.querySelector('#name')).toBeNull();
   });
 
+  it('節のリンクは修飾キー付きクリックを止めず、通常クリックで節を切り替える', async () => {
+    mountView();
+    await flushPromises();
+    const link = document.body.querySelector<HTMLAnchorElement>(
+      'nav[aria-label="設定セクション"] a[href="?section=workflow"]',
+    )!;
+
+    const modified = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true });
+    link.dispatchEvent(modified);
+    await flushPromises();
+    expect(modified.defaultPrevented).toBe(false);
+    expect(link.getAttribute('aria-current')).toBeNull();
+
+    const plain = new MouseEvent('click', { bubbles: true, cancelable: true });
+    link.dispatchEvent(plain);
+    await flushPromises();
+    expect(plain.defaultPrevented).toBe(true);
+    expect(
+      document.body.querySelector('nav[aria-label="設定セクション"] a[aria-current="page"]')
+        ?.textContent,
+    ).toContain('ワークフロー');
+  });
+
   it('?section が未知の値なら一般セクションを表示する', async () => {
     mountView({ searchSection: 'unknown-section' });
     await flushPromises();

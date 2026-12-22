@@ -59,6 +59,7 @@ const sampleRows = (): Row[] => [
     read_at: null,
   }),
   row(3, { payload: { author: 'carol' } }),
+  row(4, { notification_type: 'deadline_soon', payload: null, task: null }),
 ];
 
 type MockOptions = { rows?: () => Row[]; listStatus?: number; markStatus?: number; hang?: boolean };
@@ -174,7 +175,7 @@ export const Default: Story = {
       canvas.findByText('alice があなたを担当に追加しました'),
     ).resolves.toBeInTheDocument();
     const rows = canvas.getAllByTestId('notification-row');
-    await expect(rows).toHaveLength(3);
+    await expect(rows).toHaveLength(4);
     await expect(rows[0]).toHaveAttribute('data-unread', 'true');
     await expect(within(rows[0]!).getByText('未読')).toBeInTheDocument();
     await expect(rows[2]).not.toHaveAttribute('data-unread');
@@ -191,6 +192,12 @@ export const Default: Story = {
       'href',
       '/acme/projects/FE/reviews/618',
     );
+    // タスクの無い通知は本文を省略せず折り返す。プロジェクト一覧が引けなくても key を出す
+    const reviewText = within(rows[1]!).getByText(/bob が PR #618 のレビュー/);
+    await expect(reviewText).not.toHaveClass('truncate');
+    await expect(within(rows[1]!).getByText('FE')).toBeInTheDocument();
+    // 古い行で payload が null でも落ちず、1970 年の日時も出さない
+    await expect(within(rows[3]!).getByText('期限が近づいています')).toBeInTheDocument();
   },
 };
 

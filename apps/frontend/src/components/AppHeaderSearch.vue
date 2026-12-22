@@ -16,9 +16,8 @@ import { useTenantStore } from '@/stores/tenant';
  * ヘッダーのタスク検索（見た目の試作）。今のテナントのプロジェクトを横断して題を引き、選ぶとそのタスクを開く。
  * タスク一覧のページは、一覧を絞り込む検索欄をヘッダーの同じ場所へ出すので、こちらは隠れる（+Layout.vue）。
  */
-// shortcut: テナント横断の検索 API が無いので、プロジェクトごとの検索を並べて呼ぶ。数が多いテナントでは
-// 先頭の MAX_PROJECTS 件しか引かない。横断の API ができたら 1 回の呼び出しに替える
-const MAX_PROJECTS = 8;
+// shortcut: テナント横断の検索 API が無いので、プロジェクトごとの検索を並べて呼ぶ。
+// 横断の API ができたら 1 回の呼び出しに替える
 const PER_PROJECT = 5;
 const TASK_SEARCH_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/search' as const;
 
@@ -29,9 +28,8 @@ const tenantStore = useTenantStore();
 const tenant = computed(() => tenantStore.selectedTenant);
 // 一覧から選んだテナントの id（API が返した UUID）
 const tenantId = computed(() => (tenant.value?.id as TenantUuid | undefined) ?? null);
-// 一覧から選んだテナントの id（API が返した UUID）
 const projectsQuery = useProjectsQuery(tenantId);
-const projects = computed<Project[]>(() => (projectsQuery.data.value ?? []).slice(0, MAX_PROJECTS));
+const projects = computed<Project[]>(() => projectsQuery.data.value ?? []);
 const projectIds = computed(() => projects.value.map((project) => project.id));
 
 const text = ref('');
@@ -40,7 +38,8 @@ const term = refDebounced(
   200,
 );
 
-// プロジェクトごとの検索を 1 つの問い合わせにまとめる。失敗したプロジェクトは飛ばし、引けた分だけ出す
+// プロジェクトごとの検索を 1 つの問い合わせにまとめる。失敗したプロジェクトは飛ばして引けた分を出し、
+// 失敗は一覧の案内で知らせる（黙って 0 件と見せない）
 const search = useQuery({
   queryKey: computed(() => ['header-task-search', tenantId.value, projectIds.value, term.value]),
   enabled: computed(() => !!tenant.value && term.value.length > 0 && projects.value.length > 0),
@@ -49,16 +48,32 @@ const search = useQuery({
   queryFn: () =>
     Promise.all(
       projects.value.map(async (project) => {
-        const { data } = await fetchClient.GET(TASK_SEARCH_PATH, {
-          params: {
-            path: { tenant_id: tenantId.value ?? '', project_id: project.id },
-            query: { q: term.value, limit: PER_PROJECT },
-          },
-        });
-        return { project, hits: (data?.tasks ?? []) as Hit[] };
+        try {
+          const { data, error } = await fetchClient.GET(TASK_SEARCH_PATH, {
+            params: {
+              path: { tenant_id: tenantId.value ?? '', project_id: project.id },
+              query: { q: term.value, limit: PER_PROJECT },
+            },
+          });
+          return { project, hits: error ? [] : ((data?.tasks ?? []) as Hit[]), failed: !!error };
+        } catch {
+          return { project, hits: [] as Hit[], failed: true };
+        }
       }),
     ),
 });
+
+const failureNote = computed(() => {
+  if (!term.value || !projects.value.length) return null;
+  const results = search.data.value ?? [];
+  if (search.isError.value || (results.length > 0 && results.every((result) => result.failed))) {
+    return '検索に失敗しました。もう一度お試しください';
+  }
+  return results.some((result) => result.failed)
+    ? '一部のプロジェクトを検索できませんでした'
+    : null;
+});
+const hasHits = computed(() => (search.data.value ?? []).some((result) => result.hits.length > 0));
 
 /** 候補の value（`プロジェクトの key/連番`）から開く先を引く */
 const hrefs = new Map<string, string>();
@@ -67,7 +82,7 @@ const options = computed<ComboboxSection[]>(() => {
   hrefs.clear();
   const slug = tenant.value?.display_id;
   if (!slug || !term.value) return [];
-  return (search.data.value ?? [])
+  const sections = (search.data.value ?? [])
     .filter(({ hits }) => hits.length > 0)
     .map(({ project, hits }) => ({
       heading: project.name,
@@ -77,6 +92,10 @@ const options = computed<ComboboxSection[]>(() => {
         return { value, label: hit.title, meta: taskSeqKey(project.key, hit.seq_id) };
       }),
     }));
+  if (!sections.length && failureNote.value) {
+    return [{ options: [{ value: '', label: failureNote.value, disabled: true }] }];
+  }
+  return sections;
 });
 
 function open(value: string) {
@@ -100,5 +119,8 @@ function open(value: string) {
     :on-select="open"
   >
     <template #prefix><Search class="size-4 shrink-0" /></template>
+    <template v-if="failureNote && hasHits" #footer>
+      <span class="text-xs text-muted-foreground">{{ failureNote }}</span>
+    </template>
   </Combobox>
 </template>
