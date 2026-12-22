@@ -1027,7 +1027,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                     <!-- 更新中は項目だけを止める。Dropdown ごと disabled にすると一覧が閉じる -->
                     <Dropdown
                       top-layer
-                      class="-ml-3 min-w-0"
+                      class="-ml-3 min-w-0 flex-1 [&>button]:w-full"
                       label="ラベルを編集"
                       :icon="null"
                       :disabled="projectLabelsLoading"

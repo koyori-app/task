@@ -488,7 +488,7 @@ async function confirmRemove() {
 </script>
 
 <template>
-  <div class="min-h-0 flex-1 overflow-auto">
+  <div class="-mx-2 min-h-0 flex-1 overflow-auto px-2">
     <div class="mx-auto w-full max-w-5xl py-6">
       <div class="mb-6">
         <h1 class="m-0 text-2xl font-bold tracking-tight">メンバー</h1>

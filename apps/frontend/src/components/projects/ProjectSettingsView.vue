@@ -244,6 +244,15 @@ const isPending = computed(() => updateMutation.isPending.value || uploading.val
 function onDeleted() {
   void navigate(`/${props.tenantSlug}/my-tasks`);
 }
+
+/** 節はページの中で切り替える。修飾キー付きのクリックは新しいタブで開けるよう素のリンクに任せる */
+function onSectionClick(section: SettingsSection, event: MouseEvent) {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
+    return;
+  event.preventDefault();
+  event.stopPropagation();
+  activeSection.value = section;
+}
 </script>
 
 <template>
@@ -272,7 +281,7 @@ function onDeleted() {
               :href="`?section=${section.key}`"
               :current="activeSection === section.key"
               :tone="section.danger ? 'danger' : undefined"
-              @click.prevent.stop="activeSection = section.key"
+              @click="onSectionClick(section.key, $event)"
             >
               <template #icon><component :is="section.icon" class="size-4" /></template>
             </SidebarLink>
