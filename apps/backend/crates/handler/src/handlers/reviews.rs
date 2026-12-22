@@ -6,15 +6,15 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
 use serde::Deserialize;
 use utoipa::IntoParams;
+use uuid::Uuid;
 use validator::Validate;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, InvalidInputError};
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::scopes::Scope;
 use payload::reviews::*;
@@ -115,6 +115,7 @@ async fn ensure_write_access(
         (status = 201, description = "作成されたラウンドと指摘", body = ReviewDetailResponse),
         (status = 409, description = "同時起票でラウンド番号が衝突しました", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_review(
@@ -237,6 +238,8 @@ pub async fn carry_over_review(
     ),
     responses(
         (status = 200, description = "ラウンド一覧（新しい順）", body = [ReviewResponse]),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
+        (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -279,6 +282,8 @@ pub async fn list_reviews(
     ),
     responses(
         (status = 200, description = "重大度 × 状態の件数とマージ可否", body = ReviewSummaryResponse),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
+        (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -530,6 +535,8 @@ pub async fn get_review(
     ),
     responses(
         (status = 200, description = "指摘一覧（ラウンド順）", body = [FindingResponse]),
+        (status = 400, description = "クエリが不正です（pr が 1 未満、state / severity に未知の値がある、repo が owner/name の形でない、repo 無しで host / host_url を指定したなど）", body = ServerError),
+        (status = 409, description = "repo に合うホストが複数あり決められない（`ambiguous-pull-request-host`）", body = ServerError),
         CrudErrors,
     )
 )]
@@ -588,6 +595,7 @@ pub async fn list_review_findings(
         (status = 403, description = "レビュー側限定の遷移、または自分の修正の確認", body = ServerError),
         (status = 409, description = "現在の状態からは行えない遷移、または High / Medium の繰り延べ", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_review_finding_state(
@@ -658,6 +666,7 @@ pub async fn update_review_finding_state(
         (status = 403, description = "その指摘を含むラウンドの作成者でない", body = ServerError),
         (status = 409, description = "状態が open でない", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_review_finding_content(

@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::AppError;
@@ -20,7 +20,7 @@ use service::task_notifications::{self as svc, NotificationScope, PatBinding};
 ///
 /// どちらの区分のスコープも無ければ、DB を引く前に Forbidden。
 async fn notification_scope_for(
-    db: &sea_orm::DatabaseConnection,
+    db: &service::DbHandle,
     auth: &AuthUser,
     task_scope: Scope,
     review_scope: Scope,
@@ -46,7 +46,7 @@ async fn notification_scope_for(
     svc::notification_scope(db, auth.user_id, auth.totp_enabled, pat).await
 }
 
-#[utoipa::path(get, path = "/{id}/watchers", tag = "Tasks", responses((status = 200, body = WatcherListResponse, description = "ウォッチャー一覧"), CrudErrors))]
+#[utoipa::path(get, path = "/{id}/watchers", tag = "Tasks", params(("tenant_id" = Uuid, Path, description = "テナントID"), ("project_id" = Uuid, Path, description = "プロジェクトID"), ("id" = String, Path, description = "タスクID")), responses((status = 200, body = WatcherListResponse, description = "ウォッチャー一覧"), CrudErrors))]
 #[axum::debug_handler]
 pub async fn list_watchers(
     State(state): State<AppState>,
@@ -60,7 +60,7 @@ pub async fn list_watchers(
     Ok(Json(svc::list_watchers(&state.db, task.id).await?))
 }
 
-#[utoipa::path(post, path = "/{id}/watch", tag = "Tasks", responses((status = 201, description = "ウォッチしました"), CrudErrors))]
+#[utoipa::path(post, path = "/{id}/watch", tag = "Tasks", params(("tenant_id" = Uuid, Path, description = "テナントID"), ("project_id" = Uuid, Path, description = "プロジェクトID"), ("id" = String, Path, description = "タスクID")), responses((status = 201, description = "ウォッチしました"), CrudErrors))]
 #[axum::debug_handler]
 pub async fn start_watch(
     State(state): State<AppState>,
@@ -75,7 +75,7 @@ pub async fn start_watch(
     Ok(StatusCode::CREATED)
 }
 
-#[utoipa::path(delete, path = "/{id}/watch", tag = "Tasks", responses((status = 204, description = "ウォッチを解除しました"), CrudErrors))]
+#[utoipa::path(delete, path = "/{id}/watch", tag = "Tasks", params(("tenant_id" = Uuid, Path, description = "テナントID"), ("project_id" = Uuid, Path, description = "プロジェクトID"), ("id" = String, Path, description = "タスクID")), responses((status = 204, description = "ウォッチを解除しました"), CrudErrors))]
 #[axum::debug_handler]
 pub async fn stop_watch(
     State(state): State<AppState>,
@@ -90,6 +90,7 @@ pub async fn stop_watch(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[axum::debug_handler]
 #[utoipa::path(
     get,
     path = "/me/notifications",
@@ -97,7 +98,6 @@ pub async fn stop_watch(
     params(ListNotificationsQuery),
     responses((status = 200, body = NotificationListResponse, description = "通知一覧"), CrudErrors)
 )]
-#[axum::debug_handler]
 pub async fn list_notifications(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -110,7 +110,7 @@ pub async fn list_notifications(
     ))
 }
 
-#[utoipa::path(patch, path = "/me/notifications/{id}/read", tag = "Notifications", responses((status = 200, body = NotificationItem, description = "既読にした通知"), CrudErrors))]
+#[utoipa::path(patch, path = "/me/notifications/{id}/read", tag = "Notifications", params(("id" = Uuid, Path, description = "通知ID")), responses((status = 200, body = NotificationItem, description = "既読にした通知"), CrudErrors))]
 #[axum::debug_handler]
 pub async fn mark_notification_read(
     State(state): State<AppState>,
@@ -154,7 +154,7 @@ pub async fn get_notification_settings(
 }
 
 #[utoipa::path(put, path = "/me/notification-settings/{project_id}", tag = "Notifications", request_body = UpdateNotificationSettingsRequest,
-    params(("project_id" = Uuid, Path)), responses((status = 200, body = NotificationSettingsResponse, description = "更新後の通知設定"), CrudErrors))]
+    params(("project_id" = Uuid, Path)), responses((status = 200, body = NotificationSettingsResponse, description = "更新後の通知設定"), CrudErrors, crate::openapi::InvalidInputError))]
 #[axum::debug_handler]
 pub async fn update_notification_settings(
     State(state): State<AppState>,

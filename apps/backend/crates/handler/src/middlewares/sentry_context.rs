@@ -7,7 +7,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 /// Sentry へ渡すリクエストヘッダー。`Cookie` や独自のトークンヘッダーを新設しても
 /// 漏れないよう、除外ではなく許可で絞る。`Referer` はトークン付きの URL を含み得るので入れない。

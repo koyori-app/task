@@ -6,10 +6,10 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use hmac::{Hmac, KeyInit, Mac};
-use sea_orm::prelude::Uuid;
 use sha2::Sha256;
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
@@ -17,7 +17,7 @@ use crate::extractors::{AuthUser, has_tenant_access};
 use crate::handlers::project_members::{
     ProjectAdminGround, project_admin_ground, require_project_admin,
 };
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, GithubAppDisabled};
 use crate::settings::GithubAppSettings;
 use job::github_issue_sync::{self, GithubIssueSyncJob};
 use job::github_webhook::{self, GithubWebhookJob};
@@ -200,6 +200,7 @@ pub fn verify_webhook_signature(secret: &str, signature_header: &str, body: &[u8
     responses(
         (status = 200, body = GithubInstallUrlResponse, description = "GitHub インストール URL"),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn start_github_install(
@@ -246,6 +247,7 @@ pub async fn start_github_install(
     responses(
         (status = 200, body = GithubInstallUrlResponse, description = "GitHub のユーザー認可 URL"),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn start_github_authorize(
@@ -272,6 +274,7 @@ pub async fn start_github_authorize(
         (status = 302, description = "設定画面へリダイレクト"),
         (status = 400, description = "無効な state / setup_action=request"),
         (status = 403, description = "ユーザー不一致"),
+        GithubAppDisabled,
     )
 )]
 pub async fn github_callback(
@@ -350,7 +353,6 @@ pub async fn github_callback(
             }
         };
 
-    let app = github_app(&state.http_client, github);
     // GitHub からの着地点なので、以降の失敗は素のエラーではなく設定画面へ理由付きで戻す。
     let redirect_to = match settings_redirect_url(
         &state.db,
@@ -373,11 +375,49 @@ pub async fn github_callback(
     // TODO(調査用ログ): 切り分けが済んだら削除する
     tracing::info!(redirect_to = %redirect_to, "github callback: redirect target resolved");
 
+    // 理由を付けていない失敗（Redis・DB の障害など）も、JSON ではなく設定画面へ戻す。
+    // 障害を隠さないよう、ここで error として残す。
+    match finish_callback(
+        &state,
+        github,
+        &auth,
+        &payload,
+        &query,
+        access,
+        &redirect_to,
+    )
+    .await
+    {
+        Ok(response) => Ok(response),
+        Err(e) => {
+            tracing::error!(
+                error = ?e,
+                tenant_id = %payload.tenant_id,
+                project_id = %payload.project_id,
+                "github callback: failed after the redirect target was resolved"
+            );
+            callback_error_redirect(&redirect_to, "internal_error")
+        }
+    }
+}
+
+/// 戻り先が決まった後の callback。`Err` は呼び出し側が `internal_error` で設定画面へ戻す。
+async fn finish_callback(
+    state: &AppState,
+    github: &GithubAppSettings,
+    auth: &AuthUser,
+    payload: &GithubOAuthStatePayload,
+    query: &GithubCallbackQuery,
+    access: IntegrationAccess,
+    redirect_to: &str,
+) -> Result<Response, AppError> {
+    let app = github_app(&state.http_client, github);
+
     // 経路はクエリの形（installation_id の有無）ではなく、state の種別で決める。
     // クエリは利用者が書き換えられるので、それで経路を選ばせない。
     let installation_id = match payload.kind {
         GithubOAuthStateKind::Authorize => {
-            return authorize_callback(&state, github, &auth, &payload, &query, &redirect_to).await;
+            return authorize_callback(state, github, auth, payload, query, redirect_to).await;
         }
         GithubOAuthStateKind::Install => {
             // プロジェクト Admin の ACE だけで通る人は、インストール画面から戻っても
@@ -390,9 +430,9 @@ pub async fn github_callback(
                     "github callback: project admin without tenant trust; redirecting to user authorization"
                 );
                 return redirect_to_github_authorize(
-                    &state,
+                    state,
                     github,
-                    &auth,
+                    auth,
                     payload.tenant_id,
                     payload.project_id,
                 )
@@ -400,7 +440,7 @@ pub async fn github_callback(
             }
             let Some(installation_id) = query.installation_id else {
                 tracing::warn!("github callback: install state without installation_id");
-                return Err(AppError::BadRequest);
+                return callback_error_redirect(redirect_to, "installation_missing");
             };
             installation_id
         }
@@ -430,7 +470,7 @@ pub async fn github_callback(
                 // 数えるのは、本人がオーナーか入れるテナント Admin であるプロジェクトのものだけ。
                 // それ以外のプロジェクトが使っているインストールは、新規と同じ確認（鮮度と code）へ回す。
                 None if installation_used_in_tenant(
-                    &state,
+                    state,
                     payload.tenant_id,
                     auth.user_id,
                     installation_id,
@@ -473,7 +513,7 @@ pub async fn github_callback(
                 installation_id,
                 "github callback: no authorization code; enable user authorization on the app"
             );
-            return callback_error_redirect(&redirect_to, "installation_authorization_required");
+            return callback_error_redirect(redirect_to, "installation_authorization_required");
         };
         match app.verify_installation_access(code, installation_id).await {
             Ok(true) => {}
@@ -482,12 +522,12 @@ pub async fn github_callback(
                     installation_id,
                     "github callback: installation does not belong to the authenticated user"
                 );
-                return callback_error_redirect(&redirect_to, "installation_forbidden");
+                return callback_error_redirect(redirect_to, "installation_forbidden");
             }
             // 拒否ではなく GitHub 側の不調。アンインストールを促さないよう理由を分ける。
             Err(e) => {
                 tracing::warn!(error = %e, "github callback: installation ownership check failed");
-                return callback_error_redirect(&redirect_to, "github_unavailable");
+                return callback_error_redirect(redirect_to, "github_unavailable");
             }
         }
     }
@@ -515,7 +555,7 @@ pub async fn github_callback(
             } else {
                 "github_unavailable"
             };
-            return callback_error_redirect(&redirect_to, reason);
+            return callback_error_redirect(redirect_to, reason);
         }
     };
 
@@ -530,7 +570,7 @@ pub async fn github_callback(
         )
         .await
         .map_err(AppError::Internal)?;
-        callback_error_redirect(&redirect_to, "github_unavailable")
+        callback_error_redirect(redirect_to, "github_unavailable")
     };
     let access = match app.installation_access_token(installation.id).await {
         Ok(access) => access,
@@ -563,7 +603,7 @@ pub async fn github_callback(
             installation_id,
             "github callback: installation has no accessible repositories"
         );
-        return callback_error_redirect(&redirect_to, "no_repositories");
+        return callback_error_redirect(redirect_to, "no_repositories");
     }
 
     // 複数見えるときは連携せず、選択トークンを発行して設定ページへ戻す。
@@ -623,9 +663,21 @@ pub async fn github_callback(
         // 設定画面へ理由付きで戻す（一時障害なら控えて、鮮度が切れても再試行できるようにする）。
         Ok(Err(e)) if is_installation_gone(&e) => {
             tracing::warn!(error = %e, "github callback: installation disappeared while connecting");
-            return callback_error_redirect(&redirect_to, "installation_gone");
+            return callback_error_redirect(redirect_to, "installation_gone");
         }
         Ok(Err(e)) => return unavailable(e).await,
+        // 別のホストと連携済み、または同時の連携に負けた。JSON の 409 ではなく設定画面へ戻す。
+        // 検証は通っているので控えておく（連携を解除した後、鮮度が切れていてもやり直せるように）
+        Err(AppError::ConflictDetail(detail)) if detail == "integration-already-connected" => {
+            install_state::store_pending_installation(
+                &state.redis_client,
+                payload.project_id,
+                installation_id,
+            )
+            .await
+            .map_err(AppError::Internal)?;
+            return callback_error_redirect(redirect_to, "integration_already_connected");
+        }
         Err(e) => {
             tracing::warn!(
                 project_id = %payload.project_id,
@@ -652,7 +704,7 @@ pub async fn github_callback(
         tracing::warn!(error = %e, "discard pending github installation failed; TTL will expire it");
     }
 
-    Ok(Redirect::temporary(&redirect_to).into_response())
+    Ok(Redirect::temporary(redirect_to).into_response())
 }
 
 /// インストールの callback から、GitHub のユーザー認可へ回す。
@@ -904,7 +956,11 @@ fn select_token_from_headers(headers: &HeaderMap) -> Result<&str, AppError> {
         ("project_id" = Uuid, Path),
         ("X-Github-Select-Token" = String, Header),
     ),
-    responses((status = 200, body = GithubRepositoriesResponse, description = "リポジトリ一覧"), CrudErrors)
+    responses(
+        (status = 200, body = GithubRepositoriesResponse, description = "リポジトリ一覧"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn list_github_repositories(
     State(state): State<AppState>,
@@ -945,7 +1001,12 @@ pub async fn list_github_repositories(
         ("project_id" = Uuid, Path),
     ),
     request_body = GithubConnectRequest,
-    responses((status = 204, description = "連携完了"), CrudErrors)
+    responses(
+        (status = 204, description = "連携完了"),
+        (status = 409, description = "プロジェクトが GitHub 以外のホストとすでに連携している、または同時の連携に負けた（`integration-already-connected`）", body = ServerError),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn connect_github_repository(
     State(state): State<AppState>,
@@ -1046,7 +1107,11 @@ pub async fn connect_github_repository(
         ("tenant_id" = Uuid, Path),
         ("project_id" = Uuid, Path),
     ),
-    responses((status = 200, body = GithubReusableInstallationsResponse, description = "再利用できるインストール一覧"), CrudErrors)
+    responses(
+        (status = 200, body = GithubReusableInstallationsResponse, description = "再利用できるインストール一覧"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn list_reusable_github_installations(
     State(state): State<AppState>,
@@ -1104,6 +1169,7 @@ pub async fn list_reusable_github_installations(
         (status = 200, body = GithubReuseResponse, description = "選択トークン"),
         (status = 410, description = "インストールが GitHub 側で削除済み", body = ServerError),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn reuse_github_installation(
@@ -1221,7 +1287,11 @@ async fn resolve_authorize_token(
         ("project_id" = Uuid, Path),
         ("X-Github-Authorize-Token" = String, Header),
     ),
-    responses((status = 200, body = GithubAuthorizedInstallationsResponse, description = "利用者が見えるインストール一覧"), CrudErrors)
+    responses(
+        (status = 200, body = GithubAuthorizedInstallationsResponse, description = "利用者が見えるインストール一覧"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn list_authorized_github_installations(
     State(state): State<AppState>,
@@ -1264,8 +1334,10 @@ pub async fn list_authorized_github_installations(
     request_body = GithubAuthorizedSelectRequest,
     responses(
         (status = 200, body = GithubReuseResponse, description = "選択トークン"),
+        (status = 409, description = "インストールにリポジトリが無い（`github-installation-no-repositories`）、または一覧を読み切れない（`github-installation-repositories-incomplete`）", body = ServerError),
         (status = 410, description = "インストールが GitHub 側で削除済み", body = ServerError),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn select_authorized_github_installation(
@@ -1406,6 +1478,8 @@ pub async fn select_authorized_github_installation(
     responses(
         (status = 200, description = "受信成功"),
         (status = 403, description = "署名不一致"),
+        (status = 413, description = "本文が大きすぎる"),
+        GithubAppDisabled,
     )
 )]
 pub async fn github_webhook(
@@ -1539,7 +1613,11 @@ pub async fn github_webhook(
         ("tenant_id" = Uuid, Path),
         ("project_id" = Uuid, Path),
     ),
-    responses((status = 200, body = GithubIntegrationResponse, description = "GitHub 連携の状態"), CrudErrors)
+    responses(
+        (status = 200, body = GithubIntegrationResponse, description = "GitHub 連携の状態"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn get_github_integration(
     State(state): State<AppState>,
@@ -1588,7 +1666,11 @@ pub async fn get_github_integration(
         ("tenant_id" = Uuid, Path),
         ("project_id" = Uuid, Path),
     ),
-    responses((status = 204, description = "解除完了"), CrudErrors)
+    responses(
+        (status = 204, description = "解除完了"),
+        CrudErrors,
+        GithubAppDisabled,
+    )
 )]
 pub async fn delete_github_integration(
     State(state): State<AppState>,
@@ -1666,6 +1748,7 @@ pub async fn delete_github_integration(
         (status = 202, description = "取り込みジョブを登録しました"),
         (status = 409, description = "取り込みは既に実行中です", body = ServerError),
         CrudErrors,
+        GithubAppDisabled,
     )
 )]
 pub async fn import_github_issues(

@@ -5,6 +5,7 @@
 //! GitHub のイベントが入る。この表はここの関数からだけ引き、GitHub の経路は必ず
 //! `host = 'github'` で絞る。
 
+use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use sea_orm::{
@@ -292,7 +293,7 @@ pub fn github() -> Select<forge_integrations::Entity> {
     forge_integrations::Entity::find().filter(forge_integrations::Column::Host.eq(GITHUB_HOST))
 }
 
-pub async fn github_all<C: ConnectionTrait>(
+pub(crate) async fn github_all<C: ConnectionTrait>(
     db: &C,
     query: Select<forge_integrations::Entity>,
 ) -> Result<Vec<GithubIntegration>, DbErr> {
@@ -303,7 +304,7 @@ pub async fn github_all<C: ConnectionTrait>(
         .collect()
 }
 
-pub async fn github_one<C: ConnectionTrait>(
+pub(crate) async fn github_one<C: ConnectionTrait>(
     db: &C,
     query: Select<forge_integrations::Entity>,
 ) -> Result<Option<GithubIntegration>, DbErr> {
@@ -314,10 +315,11 @@ pub async fn github_one<C: ConnectionTrait>(
 }
 
 /// プロジェクトの連携行（ホストを問わない）
-pub async fn find_for_project<C: ConnectionTrait>(
+pub async fn find_for_project<C: DbConn>(
     db: &C,
     project_id: Uuid,
 ) -> Result<Option<Integration>, DbErr> {
+    let db = db.conn();
     let model = forge_integrations::Entity::find()
         .filter(forge_integrations::Column::ProjectId.eq(project_id))
         .one(db)
@@ -354,10 +356,11 @@ pub async fn find_for_projects<C: ConnectionTrait>(
 }
 
 /// プロジェクトの GitHub の連携行。Forgejo と連携しているプロジェクトは `None`（未連携と同じ）
-pub async fn find_github_for_project<C: ConnectionTrait>(
+pub async fn find_github_for_project<C: DbConn>(
     db: &C,
     project_id: Uuid,
 ) -> Result<Option<GithubIntegration>, DbErr> {
+    let db = db.conn();
     github_one(
         db,
         github().filter(forge_integrations::Column::ProjectId.eq(project_id)),
@@ -486,10 +489,11 @@ pub fn by_repo_ci(
 }
 
 /// プロジェクトの Forgejo の連携行。GitHub と連携しているプロジェクトは `None`（未連携と同じ）
-pub async fn find_forgejo_for_project<C: ConnectionTrait>(
+pub async fn find_forgejo_for_project<C: DbConn>(
     db: &C,
     project_id: Uuid,
 ) -> Result<Option<ForgejoIntegration>, DbErr> {
+    let db = db.conn();
     let model = forgejo()
         .filter(forge_integrations::Column::ProjectId.eq(project_id))
         .one(db)
@@ -498,11 +502,12 @@ pub async fn find_forgejo_for_project<C: ConnectionTrait>(
 }
 
 /// Webhook の受信用。同じリポジトリを複数のプロジェクトが連携できるので複数返る
-pub async fn find_forgejo_by_repo_id<C: ConnectionTrait>(
+pub async fn find_forgejo_by_repo_id<C: DbConn>(
     db: &C,
     host_url: &str,
     repo_id: i64,
 ) -> Result<Vec<ForgejoIntegration>, DbErr> {
+    let db = db.conn();
     let models = forgejo()
         .filter(forge_integrations::Column::HostUrl.eq(host_url))
         .filter(forge_integrations::Column::RepoId.eq(repo_id))
@@ -528,11 +533,12 @@ pub async fn find_forgejo_by_id<C: ConnectionTrait>(
 }
 
 /// 同じリポジトリ（`host_url`, `repo_id`）の連携行が持つ hook の id。残った hook の掃除で使う
-pub async fn forgejo_webhook_ids<C: ConnectionTrait>(
+pub async fn forgejo_webhook_ids<C: DbConn>(
     db: &C,
     host_url: &str,
     repo_id: i64,
 ) -> Result<Vec<i64>, DbErr> {
+    let db = db.conn();
     Ok(find_forgejo_by_repo_id(db, host_url, repo_id)
         .await?
         .into_iter()
@@ -594,12 +600,13 @@ pub async fn insert_forgejo<C: ConnectionTrait>(
 }
 
 /// 改名・移管で変わった owner / name を Forgejo の行に書き戻す（[`rename`]）
-pub async fn rename_forgejo<C: TransactionTrait>(
+pub async fn rename_forgejo<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     row: &ForgejoIntegration,
     repo_owner: &str,
     repo_name: &str,
 ) -> Result<(), DbErr> {
+    let db = db.conn();
     rename(
         db,
         row.id,
@@ -613,12 +620,13 @@ pub async fn rename_forgejo<C: TransactionTrait>(
 }
 
 /// 改名・移動で変わった名前空間と名前を GitLab の行に書き戻す（[`rename`]）
-pub async fn rename_gitlab<C: TransactionTrait>(
+pub async fn rename_gitlab<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     row: &GitlabIntegration,
     repo_owner: &str,
     repo_name: &str,
 ) -> Result<(), DbErr> {
+    let db = db.conn();
     rename(
         db,
         row.id,
@@ -708,10 +716,11 @@ async fn rename<C: TransactionTrait>(
 }
 
 /// プロジェクトの GitLab の連携行。GitHub・Forgejo と連携しているプロジェクトは `None`
-pub async fn find_gitlab_for_project<C: ConnectionTrait>(
+pub async fn find_gitlab_for_project<C: DbConn>(
     db: &C,
     project_id: Uuid,
 ) -> Result<Option<GitlabIntegration>, DbErr> {
+    let db = db.conn();
     let model = forge_integrations::Entity::find()
         .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
         .filter(forge_integrations::Column::ProjectId.eq(project_id))
@@ -721,10 +730,11 @@ pub async fn find_gitlab_for_project<C: ConnectionTrait>(
 }
 
 /// 連携行の id から GitLab の行を引く。GitLab の行でなければ `None`（受け口の宛先は連携ごと）
-pub async fn find_gitlab_by_id<C: ConnectionTrait>(
+pub async fn find_gitlab_by_id<C: DbConn>(
     db: &C,
     id: Uuid,
 ) -> Result<Option<GitlabIntegration>, DbErr> {
+    let db = db.conn();
     let model = forge_integrations::Entity::find()
         .filter(forge_integrations::Column::Host.eq(GITLAB_HOST))
         .filter(forge_integrations::Column::Id.eq(id))
@@ -773,6 +783,14 @@ pub async fn insert_gitlab<C: ConnectionTrait>(
 
 /// 連携行を消す（ホストを問わない）
 pub async fn delete<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<(), DbErr> {
+    // ON DELETE CASCADE は Issue のリンク行を走査の順で消すので、先に ID 順で取る
+    // （書き戻しの一括の要求と取る順を揃え、デッドロックしないため）
+    common::db::execute_bound(
+        db,
+        "SELECT id FROM github_issue_links WHERE integration_id = $1 ORDER BY id FOR UPDATE",
+        vec![id.into()],
+    )
+    .await?;
     forge_integrations::Entity::delete_by_id(id)
         .exec(db)
         .await?;

@@ -2,10 +2,10 @@
 
 use crate::AppState;
 use crate::client_ip::ClientIp;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AdminUser;
 use crate::handlers::admin_audit::record_audit;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use axum::{
     Json,
     extract::{Path, State},
@@ -14,11 +14,11 @@ use axum::{
 use axum_valid::Valid;
 use payload::admin_users::*;
 use payload::users::UserResponse;
-use sea_orm::prelude::Uuid;
 use service::auth::generate_email_verification_token;
 use service::email::normalize_email;
 use service::password_reset;
 use service::password_reset_delivery;
+use uuid::Uuid;
 
 // 本体は service にある。統合テストがこのパスで使う
 pub use service::admin_users::ensure_not_last_admin;
@@ -51,7 +51,9 @@ pub async fn list_users(
     request_body = AdminCreateUserRequest,
     responses(
         (status = 201, description = "作成されたユーザー", body = UserResponse),
+        (status = 409, description = "メールアドレスがすでに使われている", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn create_user(
@@ -253,7 +255,9 @@ pub async fn get_auth_methods(
     request_body = AdminPasswordResetRequest,
     responses(
         (status = 200, description = "リセットメール送信", body = AdminPasswordResetResponse),
+        (status = 409, description = "同じ宛先へリセットメールを続けて送ろうとした", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn password_reset(

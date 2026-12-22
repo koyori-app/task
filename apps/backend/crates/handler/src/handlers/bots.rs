@@ -11,7 +11,7 @@ use payload::{
     bots::*,
     personal_tokens::{CreatePersonalTokenResponse, PersonalTokenResponse},
 };
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 async fn authorize(state: &AppState, auth: &AuthUser, tenant_id: Uuid) -> Result<(), AppError> {
     auth.require_session()?;
@@ -34,7 +34,7 @@ pub async fn list_bots(
 }
 
 #[utoipa::path(post, path = "/{tenant_id}/bots", tag = "Bots", request_body = CreateBotRequest,
-    params(("tenant_id" = Uuid, Path)), responses((status = 201, body = BotResponse, description = "作成した BOT"), crate::openapi::SessionAuthErrors))]
+    params(("tenant_id" = Uuid, Path)), responses((status = 201, body = BotResponse, description = "作成した BOT"), crate::openapi::BadInputErrors, crate::openapi::SessionAuthErrors))]
 pub async fn create_bot(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -74,7 +74,7 @@ pub async fn list_bot_tokens(
 }
 
 #[utoipa::path(post, path = "/{tenant_id}/bots/{bot_id}/tokens", tag = "Bots", request_body = CreateBotTokenRequest,
-    params(("tenant_id" = Uuid, Path), ("bot_id" = Uuid, Path)), responses((status = 201, body = CreatePersonalTokenResponse, description = "発行したトークン"), crate::openapi::SessionAuthErrors))]
+    params(("tenant_id" = Uuid, Path), ("bot_id" = Uuid, Path)), responses((status = 201, body = CreatePersonalTokenResponse, description = "発行したトークン"), crate::openapi::BadInputErrors, crate::openapi::SessionAuthErrors))]
 pub async fn create_bot_token(
     State(state): State<AppState>,
     auth: AuthUser,

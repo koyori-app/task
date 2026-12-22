@@ -7,8 +7,8 @@ use std::future::Future;
 use std::pin::Pin;
 
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, ExecResult, Statement, TransactionError,
-    TransactionTrait, Value,
+    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, ExecResult, RuntimeErr, Statement,
+    TransactionError, TransactionTrait, Value,
 };
 
 /// `LIKE` / `ILIKE` のパターンへ利用者入力を埋めるとき、ワイルドカード（`%` `_`）と
@@ -30,6 +30,17 @@ pub fn is_postgres_unique_violation(err: &DbErr) -> bool {
         err.sql_err(),
         Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
     )
+}
+
+/// 外部キー制約 `constraint` の違反（SQLSTATE 23503）か。同じ表のほかの外部キーの違反と区別するため、制約名で見る。
+pub fn is_postgres_foreign_key_violation(err: &DbErr, constraint: &str) -> bool {
+    let (DbErr::Exec(RuntimeErr::SqlxError(err)) | DbErr::Query(RuntimeErr::SqlxError(err))) = err
+    else {
+        return false;
+    };
+    err.as_database_error().is_some_and(|err| {
+        err.code().as_deref() == Some("23503") && err.constraint() == Some(constraint)
+    })
 }
 
 /// [`DatabaseConnection::transaction`] の薄いラッパ。

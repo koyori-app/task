@@ -4,6 +4,7 @@ use crate::auth::{
     bind_personal_token_projects, bind_personal_token_tenants, personal_token_project_ids_by_token,
     token_ids_bound_to, unbind_tenant_from_tokens,
 };
+use crate::db_handle::DbConn;
 use chrono::{DateTime, Duration, Utc};
 use common::error::AppError;
 use entity::audit_logs::ActorType;
@@ -115,10 +116,11 @@ fn response(user: users::Model, role: tenant_members::TenantRole, tenant_id: Uui
 }
 
 pub async fn list_bots(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     actor_id: Uuid,
 ) -> Result<Vec<BotResponse>, AppError> {
+    let db = db.conn();
     require_admin(db, tenant_id, actor_id).await?;
     let bots = users::Entity::find()
         .filter(users::Column::BotTenantId.eq(tenant_id))
@@ -145,11 +147,12 @@ pub async fn list_bots(
 }
 
 pub async fn create_bot(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     actor_id: Uuid,
     payload: CreateBotRequest,
 ) -> Result<BotResponse, AppError> {
+    let db = db.conn();
     if payload.username.trim().is_empty() {
         return Err(AppError::BadRequest);
     }
@@ -195,12 +198,13 @@ pub async fn create_bot(
 }
 
 pub async fn update_bot(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     bot_id: Uuid,
     actor_id: Uuid,
     payload: UpdateBotRequest,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
     let user = bot(&txn, tenant_id, bot_id).await?;
@@ -228,11 +232,12 @@ pub async fn update_bot(
 }
 
 pub async fn list_bot_tokens(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     bot_id: Uuid,
     actor_id: Uuid,
 ) -> Result<Vec<PersonalTokenResponse>, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
     bot(&txn, tenant_id, bot_id).await?;
@@ -258,13 +263,14 @@ pub async fn list_bot_tokens(
 }
 
 pub async fn create_bot_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     token_secret: &str,
     tenant_id: Uuid,
     bot_id: Uuid,
     actor_id: Uuid,
     payload: CreateBotTokenRequest,
 ) -> Result<CreatePersonalTokenResponse, AppError> {
+    let db = db.conn();
     if !bot_token_expiry_is_valid(payload.expires_at, Utc::now()) || payload.name.trim().is_empty()
     {
         return Err(AppError::BadRequest);
@@ -316,12 +322,13 @@ pub async fn create_bot_token(
 }
 
 pub async fn revoke_bot_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     bot_id: Uuid,
     token_id: Uuid,
     actor_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
     bot(&txn, tenant_id, bot_id).await?;
@@ -349,11 +356,12 @@ pub async fn revoke_bot_token(
 
 /// テナントの PAT を一括で失効させる。全体で 1 行と、BOT の鍵ごとの行を監査に残す。
 pub async fn revoke_all_tenant_tokens(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     actor_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
     let bots = users::Entity::find()

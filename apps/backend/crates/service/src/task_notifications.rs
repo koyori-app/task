@@ -1,12 +1,13 @@
 //! タスクのウォッチャー・通知一覧・通知設定のユースケース。
 
+use crate::db_handle::DbConn;
 use chrono::{DateTime, Utc};
 use common::notifications::{
     DEFAULT_DISCORD_MENTION, TYPE_ASSIGNED, TYPE_COMMENT_ADDED, TYPE_DEADLINE_SOON, TYPE_MENTIONED,
     TYPE_PR_MERGED, TYPE_REVIEW_FINDING_CHANGED, TYPE_REVIEW_ROUND_CREATED, TYPE_STATUS_CHANGED,
 };
 use sea_orm::prelude::DateTimeWithTimeZone;
-use sea_orm::sea_query::{Expr, Order};
+use sea_orm::sea_query::{Expr, OnConflict, Order};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, prelude::Uuid,
@@ -59,12 +60,13 @@ const PAT_REVIEW_NOTIFICATION_TYPES: [&str; 2] =
 /// テナントに束縛しない。docs/dev/design/personal-access-tokens-authz.md の Desktop 認証）。
 /// PAT は「PAT が束縛されたテナントのプロジェクト ∩ `allowed_project_ids`」まで絞る（バインドは
 /// 所属の証明ではないので、所属判定込みの視界との積を取る）。
-pub async fn notification_scope<C: ConnectionTrait>(
+pub async fn notification_scope<C: DbConn>(
     db: &C,
     user_id: Uuid,
     totp_enabled: bool,
     pat: Option<PatBinding<'_>>,
 ) -> Result<NotificationScope, AppError> {
+    let db = db.conn();
     // オーナー・テナントメンバーとして入れるプロジェクト（2FA 強制のテナントは満たすまで外す）
     let visible = owned_or_member_visible_projects(db, user_id, totp_enabled).await?;
     let Some(PatBinding {
@@ -122,10 +124,11 @@ fn accessible_notification_condition(scope: &NotificationScope) -> Condition {
     condition
 }
 
-pub async fn list_watchers<C: ConnectionTrait>(
+pub async fn list_watchers<C: DbConn>(
     db: &C,
     task_id: Uuid,
 ) -> Result<WatcherListResponse, AppError> {
+    let db = db.conn();
     let rows = task_watchers::Entity::find()
         .filter(task_watchers::Column::TaskId.eq(task_id))
         .order_by_asc(task_watchers::Column::CreatedAt)
@@ -158,11 +161,12 @@ pub async fn list_watchers<C: ConnectionTrait>(
     })
 }
 
-pub async fn remove_watcher<C: ConnectionTrait>(
+pub async fn remove_watcher<C: DbConn>(
     db: &C,
     task_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     task_watchers::Entity::delete_many()
         .filter(task_watchers::Column::TaskId.eq(task_id))
         .filter(task_watchers::Column::UserId.eq(user_id))
@@ -261,12 +265,13 @@ async fn notification_items<C: ConnectionTrait>(
         .collect())
 }
 
-pub async fn list_notifications<C: ConnectionTrait>(
+pub async fn list_notifications<C: DbConn>(
     db: &C,
     user_id: Uuid,
     scope: &NotificationScope,
     q: &ListNotificationsQuery,
 ) -> Result<NotificationListResponse, AppError> {
+    let db = db.conn();
     if q.cursor.is_some() && q.after.is_some() {
         return Err(AppError::BadRequestDetail(
             "cursor and after cannot be used together".into(),
@@ -355,12 +360,13 @@ pub async fn list_notifications<C: ConnectionTrait>(
     })
 }
 
-pub async fn mark_notification_read<C: ConnectionTrait>(
+pub async fn mark_notification_read<C: DbConn>(
     db: &C,
     user_id: Uuid,
     scope: &NotificationScope,
     id: Uuid,
 ) -> Result<NotificationItem, AppError> {
+    let db = db.conn();
     let notification = notifications::Entity::find_by_id(id)
         .filter(notifications::Column::UserId.eq(user_id))
         .filter(accessible_notification_condition(scope))
@@ -381,11 +387,12 @@ pub async fn mark_notification_read<C: ConnectionTrait>(
         .ok_or(AppError::NotFound)
 }
 
-pub async fn mark_all_notifications_read<C: ConnectionTrait>(
+pub async fn mark_all_notifications_read<C: DbConn>(
     db: &C,
     user_id: Uuid,
     scope: &NotificationScope,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let mut update = notifications::Entity::update_many()
         .col_expr(
             notifications::Column::ReadAt,
@@ -399,10 +406,8 @@ pub async fn mark_all_notifications_read<C: ConnectionTrait>(
 }
 
 /// 通知設定の認可に使う、プロジェクトのテナント。プロジェクトが無ければ NotFound。
-pub async fn project_tenant_id<C: ConnectionTrait>(
-    db: &C,
-    project_id: Uuid,
-) -> Result<Uuid, AppError> {
+pub async fn project_tenant_id<C: DbConn>(db: &C, project_id: Uuid) -> Result<Uuid, AppError> {
+    let db = db.conn();
     let project = projects::Entity::find_by_id(project_id)
         .one(db)
         .await?
@@ -410,11 +415,12 @@ pub async fn project_tenant_id<C: ConnectionTrait>(
     Ok(project.tenant_id)
 }
 
-pub async fn get_notification_settings<C: ConnectionTrait>(
+pub async fn get_notification_settings<C: DbConn>(
     db: &C,
     user_id: Uuid,
     project_id: Uuid,
 ) -> Result<NotificationSettingsResponse, AppError> {
+    let db = db.conn();
     let settings = notification_settings::Entity::find()
         .filter(notification_settings::Column::UserId.eq(user_id))
         .filter(notification_settings::Column::ProjectId.eq(project_id))
@@ -437,35 +443,33 @@ pub async fn get_notification_settings<C: ConnectionTrait>(
     })
 }
 
-pub async fn update_notification_settings<C: ConnectionTrait>(
+pub async fn update_notification_settings<C: DbConn>(
     db: &C,
     user_id: Uuid,
     project_id: Uuid,
     payload: UpdateNotificationSettingsRequest,
 ) -> Result<NotificationSettingsResponse, AppError> {
-    let existing = notification_settings::Entity::find()
-        .filter(notification_settings::Column::UserId.eq(user_id))
-        .filter(notification_settings::Column::ProjectId.eq(project_id))
-        .one(db)
-        .await?;
-    let model = if let Some(row) = existing {
-        let discord_mention = payload.discord_mention.unwrap_or(row.discord_mention);
-        let mut active: notification_settings::ActiveModel = row.into();
-        active.email_events = Set(payload.email_events.clone());
-        active.in_app_events = Set(payload.in_app_events.clone());
-        active.discord_mention = Set(discord_mention);
-        active.update(db).await?
-    } else {
-        notification_settings::ActiveModel {
-            user_id: Set(user_id),
-            project_id: Set(project_id),
-            email_events: Set(payload.email_events.clone()),
-            in_app_events: Set(payload.in_app_events.clone()),
-            discord_mention: Set(payload.discord_mention.unwrap_or(DEFAULT_DISCORD_MENTION)),
-        }
-        .insert(db)
-        .await?
-    };
+    use notification_settings::Column;
+    let db = db.conn();
+    // 読んでから作ると、同時の初回保存の片方が一意制約に当たるので 1 文で upsert する（TASK-801）
+    let mut update = vec![Column::EmailEvents, Column::InAppEvents];
+    if payload.discord_mention.is_some() {
+        update.push(Column::DiscordMention);
+    }
+    let model = notification_settings::Entity::insert(notification_settings::ActiveModel {
+        user_id: Set(user_id),
+        project_id: Set(project_id),
+        email_events: Set(payload.email_events),
+        in_app_events: Set(payload.in_app_events),
+        discord_mention: Set(payload.discord_mention.unwrap_or(DEFAULT_DISCORD_MENTION)),
+    })
+    .on_conflict(
+        OnConflict::columns([Column::UserId, Column::ProjectId])
+            .update_columns(update)
+            .to_owned(),
+    )
+    .exec_with_returning(db)
+    .await?;
     Ok(NotificationSettingsResponse {
         email_events: model.email_events,
         in_app_events: model.in_app_events,

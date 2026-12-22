@@ -1,11 +1,12 @@
 //! テナントの作成・取得・一覧・オーナーによる削除。設定と画像の更新は `tenant_icon`。
 
+use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction,
+    DbErr, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 
 use common::error::AppError;
@@ -26,10 +27,11 @@ pub struct RelatedTenant {
 }
 
 pub async fn create(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     owner_id: Uuid,
     payload: CreateTenantRequest,
 ) -> Result<tenants::Model, AppError> {
+    let db = db.conn();
     let id = Uuid::new_v4();
     // テナントとオーナーの所属行は 1 つのトランザクションで作る（オーナーの居ないテナントを残さない）
     let txn = db.begin().await?;
@@ -62,7 +64,8 @@ pub async fn create(
 }
 
 /// テナントの行。無ければ 404。
-pub async fn find<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<tenants::Model, AppError> {
+pub async fn find<C: DbConn>(db: &C, id: Uuid) -> Result<tenants::Model, AppError> {
+    let db = db.conn();
     tenants::Entity::find_by_id(id)
         .one(db)
         .await?
@@ -70,10 +73,11 @@ pub async fn find<C: ConnectionTrait>(db: &C, id: Uuid) -> Result<tenants::Model
 }
 
 /// 所属行のあるテナントと、project-only の客分として関わるテナント。
-pub async fn list_related<C: ConnectionTrait>(
+pub async fn list_related<C: DbConn>(
     db: &C,
     user_id: Uuid,
 ) -> Result<Vec<RelatedTenant>, AppError> {
+    let db = db.conn();
     // 所属の判定は認証方式によらず同じ（束縛の数だけクエリを回さない）。
     // tenant_id → 自分の role。membership の判定と member_role の欄の両方に使う。
     let joined_roles: HashMap<Uuid, TenantRole> = tenant_members::Entity::find()
@@ -137,23 +141,18 @@ pub(crate) async fn record_deletion(
 
 /// オーナーがテナントを消す。無ければ 404、オーナーでなければ 403。
 pub async fn delete_owned(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     storage: &dyn StorageBackend,
     id: Uuid,
     owner_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
-    // 束縛が尽きた PAT を、テナントの削除（束縛の Cascade）より先に同じトランザクションで取り消す。
-    // しないと、行が `revoked = false` で残って単体取得だけが空の束縛で返る。
-    // 先にテナント行をロックし、一括失効（テナント行 → 束縛行）と同じ順で取る（逆順だとデッドロックする）
-    let txn = db.begin().await?;
-    let tenant = tenant_icon::lock_tenant_as(&txn, id, owner_id, TenantRole::is_owner).await?;
-    record_deletion(&txn, &tenant, owner_id, origin).await?;
-    auth::unbind_tenant_from_tokens(&txn, id).await?;
-    // プロジェクトも Cascade で消えるので、その画像も消す
-    let project_icon_keys = project_icon::lock_tenant_icon_keys(&txn, id).await?;
-    tenants::Entity::delete_by_id(id).exec(&txn).await?;
-    txn.commit().await?;
+    let db = db.conn();
+    // 使用中の行に当たったら譲ってやり直す。監査ログ・束縛の解除もトランザクションの中なので二重にならない
+    let (tenant, project_icon_keys) = crate::projects::delete_yielding(|lock_timeout| {
+        delete_owned_once(db, id, owner_id, origin.clone(), lock_timeout)
+    })
+    .await?;
     if let Some(key) = tenant.icon_storage_key {
         tenant_icon::delete_object(storage, &key).await;
     }
@@ -161,4 +160,25 @@ pub async fn delete_owned(
         project_icon::delete_object(storage, &key).await;
     }
     Ok(())
+}
+
+async fn delete_owned_once(
+    db: &DatabaseConnection,
+    id: Uuid,
+    owner_id: Uuid,
+    origin: AuditOrigin,
+    lock_timeout: Option<std::time::Duration>,
+) -> Result<(tenants::Model, Vec<String>), AppError> {
+    // 束縛が尽きた PAT を、テナントの削除（束縛の Cascade）より先に同じトランザクションで取り消す。
+    // しないと、行が `revoked = false` で残って単体取得だけが空の束縛で返る。
+    // 先にテナント行をロックし、一括失効（テナント行 → 束縛行）と同じ順で取る（逆順だとデッドロックする）
+    let txn = crate::projects::begin_delete(db, lock_timeout).await?;
+    let tenant = tenant_icon::lock_tenant_as(&txn, id, owner_id, TenantRole::is_owner).await?;
+    record_deletion(&txn, &tenant, owner_id, origin).await?;
+    auth::unbind_tenant_from_tokens(&txn, id).await?;
+    // プロジェクトも Cascade で消えるので、その画像も消す
+    let project_icon_keys = project_icon::lock_tenant_icon_keys(&txn, id).await?;
+    tenants::Entity::delete_by_id(id).exec(&txn).await?;
+    txn.commit().await?;
+    Ok((tenant, project_icon_keys))
 }

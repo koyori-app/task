@@ -39,7 +39,7 @@ fn probe_storage(app: &TestApp, queue: &str) -> ProbeStorage {
         .queue(queue)
         .heartbeat_interval(KEEP_ALIVE)
         .missed_heartbeats((REENQUEUE_AFTER.as_secs() / KEEP_ALIVE.as_secs()) as usize);
-    PostgresStorage::new(&app.state.pg_pool).with_config(config)
+    PostgresStorage::new(&app.pg_pool).with_config(config)
 }
 
 /// ワーカーが使う backend。通知と定期の poll を併用する（本番と同じ作り）

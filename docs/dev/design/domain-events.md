@@ -1,7 +1,7 @@
 ---
 title: ドメインイベント
 description: タスクに起きた出来事を 1 つの型で表し、アクティビティと通知への振り分けを 1 箇所で行う仕組みと、トランザクションの内外の分け方
-updated: 2026-12-17
+updated: 2026-12-19
 sidebar:
   order: 11
 ---
@@ -58,9 +58,9 @@ service クレートの `service::events` に置く。ハンドラー・ジョ�
 
 `StatusChanged` からは書き戻しを起こさない。起こすと、題や本文の変更と重なったときに要求が二重になり、レビュー待ちへの移動のように完了かどうかが変わらない変更でも、中身の無い書き戻しが走る。
 
-`dispatch` は `Dispatched` を返す。`pending_push` が `true` なら、要求を立てた（タスクにリンクがあった）ことを表す。呼び出し側は確定の後に `job::github_issue_sync::enqueue_push_best_effort` で書き戻しのジョブを登録する。この関数は、Issue の同期がどのホストでも無効なら何もせず、登録に失敗しても警告だけにして定期のスイープに任せる。
+`dispatch` は `Dispatched` を返す。`pending_push` が `true` なら、要求を立てた（タスクにリンクがあった）ことを表す。呼び出し側は確定の後に `job::github_issue_sync::enqueue_push_best_effort` で書き戻しのジョブを登録する。この関数は、Issue の同期がどのホストでも無効なら何もせず、登録に失敗しても警告だけにして定期のスイープに任せる。一括更新と PR のマージの効果は、要求を立てたタスクの ID を集めておき、確定の後に `job::github_issue_sync::enqueue_pushes_best_effort` でまとめて登録する。スイープも拾った要求を 1 回の INSERT で積み直す。
 
-ステータスの分類の変更と削除は、1 回の操作で多数のタスクの完了を変える。この 2 つはタスクごとに `Updated` を渡さず、`events::task::request_push_in_status` で、そのステータスに居る生存タスクのリンクの要求を 1 つの SQL で立て、`updated_at` も進める。呼ぶのは完了区分をまたぐとき（完了から完了以外へ、またはその逆）だけで、タスク行を ID 順にロックした後、`status_id` と完了を書き換える前に呼ぶ。返したタスクの ID について、ハンドラーが確定の後に書き戻しのジョブを登録する。アクティビティ・通知・Webhook は出さない。
+ステータスの分類の変更と削除は、1 回の操作で多数のタスクの完了を変える。この 2 つはタスクごとに `Updated` を渡さず、`events::task::request_push_in_status` で、そのステータスに居る生存タスクのリンクの要求を 1 つの SQL で立て、`updated_at` も進める。立てる前にリンク行を ID 順にロックし、連携の解除・リポジトリの変更でリンク行を消す経路と取る順を揃える。呼ぶのは完了区分をまたぐとき（完了から完了以外へ、またはその逆）だけで、タスク行を ID 順にロックした後、`status_id` と完了を書き換える前に呼ぶ。返したタスクの ID について、ハンドラーが確定の後に `job::github_issue_sync::enqueue_pushes_best_effort` で書き戻しのジョブをまとめて登録する。件数によらず 1 回の INSERT で済み、応答は件数ぶんの往復を待たない。アクティビティ・通知・Webhook は出さない。
 
 ## 1 回だけ記録する出来事
 
@@ -124,7 +124,7 @@ PR のリンクの解除は手の操作なので、外すたびに 1 行記録�
 | 領域 | 出来事 | 副作用 |
 |---|---|---|
 | レビューのラウンドの起票と引き継ぎ | `ReviewRoundCreated` | 関係者と `review_round_any` の購読者（操作者を除く）へ `review_round_created` を通知し、`review.round_created` の Webhook を積む。payload は 1 回だけ組み、通知と Webhook で共有する |
-| レビュー指摘の状態の遷移 | `ReviewFindingChanged` | 関係者（操作者を除く）へ `review_finding_changed` を通知し、`review.finding_changed` の Webhook を積む。payload は通知と Webhook で共有する |
+| レビュー指摘の状態の遷移 | `ReviewFindingChanged` | 関係者（操作者を除く）へ `review_finding_changed` を通知し、`review.finding_changed` の Webhook を積む。payload は `review_finding_payload` から共有するが、`actor` は通知がユーザー名の文字列、Webhook は共通フィールド優先で `{ id, username }` のオブジェクトになる |
 | 起票の後で PR の作者が分かった（要約のジョブ） | `ReviewAuthorResolved` | 作者 1 人へ `review_round_created` を通知する。同じラウンドを通知済みなら何もしない。Webhook は出さない |
 | PR のマージ | `Merged` | `pr_merged` を 1 人 1 通で通知する。候補はリンク先の生存タスクの担当者とウォッチャーを先、レビュアーを後に並べ、可視性と通知設定を通った最初の候補のプロジェクトとタスクに結ぶ。落ちた候補は通知済みにしない |
 

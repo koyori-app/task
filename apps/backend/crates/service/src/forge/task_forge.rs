@@ -1,6 +1,7 @@
 //! タスクに結ばれた PR / コミット / ブランチの読み出しと、ブランチのリンクの削除
 //! （docs/dev/features/tasks/github-tasks/index.md の「API」）。
 
+use crate::db_handle::DbConn;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveEnum, ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter,
@@ -92,12 +93,13 @@ struct CommitRow {
 }
 
 /// タスクに結ばれた PR・コミット・ブランチと、プロジェクトの今のリポジトリ
-pub async fn get<C: ConnectionTrait>(
+pub async fn get<C: DbConn>(
     db: &C,
     task: &tasks::Model,
     project_id: Uuid,
     can_read_review: bool,
 ) -> Result<TaskForgeResponse, AppError> {
+    let db = db.conn();
     let pull_requests = pull_requests(db, task, can_read_review, None).await?;
 
     let backend = db.get_database_backend();
@@ -219,12 +221,13 @@ async fn branches<C: ConnectionTrait>(
 
 /// タスクに結ばれた PR を参照元ごとの行からまとめる。`only` を渡すとその PR だけ。
 /// `can_read_review` は呼び出し側が review 系のスコープで決める（write:review は read:review を包含）
-pub async fn pull_requests<C: ConnectionTrait>(
+pub async fn pull_requests<C: DbConn>(
     db: &C,
     task: &tasks::Model,
     can_read_review: bool,
     only: Option<Uuid>,
 ) -> Result<Vec<TaskForgePullRequest>, AppError> {
+    let db = db.conn();
     // レビューの中身は review 系のスコープで守る
     let unresolved = crate::reviews::blocking_by_task_pull_request(
         db,
@@ -306,11 +309,12 @@ pub async fn pull_requests<C: ConnectionTrait>(
 }
 
 /// タスクのブランチのリンクを外す。そのタスクのリンクでなければ `false`
-pub async fn delete_branch_link<C: ConnectionTrait>(
+pub async fn delete_branch_link<C: DbConn>(
     db: &C,
     task_id: Uuid,
     link_id: Uuid,
 ) -> Result<bool, DbErr> {
+    let db = db.conn();
     let deleted = forge_branch_links::Entity::delete_many()
         .filter(forge_branch_links::Column::Id.eq(link_id))
         .filter(forge_branch_links::Column::TaskId.eq(task_id))

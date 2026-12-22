@@ -4,7 +4,12 @@ use entity::{project_statuses, tasks};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 use uuid::Uuid;
 
-async fn insert_task(app: &TestApp, project_id: Uuid, created_by: Uuid, title: &str) -> Uuid {
+pub(crate) async fn insert_task(
+    app: &TestApp,
+    project_id: Uuid,
+    created_by: Uuid,
+    title: &str,
+) -> Uuid {
     let status_id = Uuid::new_v4();
     crate::common::insert_status(
         &app.state.db,
@@ -191,6 +196,37 @@ async fn non_admin_cannot_delete_tenant() {
         .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
+    app.cleanup_user(owner.id).await;
+    app.cleanup_user(admin.id).await;
+}
+
+/// 管理者によるテナントの削除も、タスクを保存中の相手に譲り、相手の保存を失敗させない（TASK-784）
+#[tokio::test]
+async fn admin_deleting_a_tenant_yields_to_a_task_being_saved() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    app.insert_pat(
+        owner.id,
+        tp.tenant_id,
+        vec![entity::scopes::Scope::Api],
+        None,
+    )
+    .await;
+    let task_id = insert_task(&app, tp.project_id, owner.id, "保存中").await;
+    let admin = app.insert_user(true, false).await;
+    app.reset_session_client();
+    app.login_session(&admin.email, &admin.password).await;
+
+    crate::projects_integration::delete_while_a_task_is_saved(
+        &app,
+        &format!("/v1/admin/tenants/{}", tp.tenant_id),
+        tp.project_id,
+        task_id,
+        owner.id,
+    )
+    .await;
+    crate::tenants_integration::assert_tenant_deleted_once(&app, tp.tenant_id, owner.id).await;
     app.cleanup_user(owner.id).await;
     app.cleanup_user(admin.id).await;
 }

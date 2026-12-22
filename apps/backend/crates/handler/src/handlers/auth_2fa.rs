@@ -6,7 +6,7 @@ use axum::{
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::{
     AppState,
@@ -16,7 +16,7 @@ use crate::{
     error::ServerError,
     extractors::{AuthUser, HalfAuthedUser, LoggedInUser},
     handlers::admin_audit::audit_origin,
-    openapi::{CrudErrors, SessionAuthErrors},
+    openapi::{BadInputErrors, CrudErrors, SessionAuthErrors},
 };
 use payload::auth_2fa::*;
 use payload::tenants::TenantResponse;
@@ -32,6 +32,7 @@ use service::two_factor;
     summary = "TOTP 2FA セットアップ開始",
     responses(
         (status = 200, description = "QR コード用データ", body = TotpSetupResponse),
+        (status = 409, description = "2FA がすでに有効（`2fa-already-enabled`）", body = ServerError),
         SessionAuthErrors,
     )
 )]
@@ -52,7 +53,9 @@ pub async fn totp_setup(
     request_body = TotpCodeRequest,
     responses(
         (status = 200, description = "リカバリーコード（初回のみ）", body = VerifySetupResponse),
+        (status = 409, description = "2FA がすでに有効（`2fa-already-enabled`）", body = ServerError),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn totp_verify_setup(
@@ -87,6 +90,7 @@ pub async fn totp_verify_setup(
     responses(
         (status = 204, description = "完全認証に昇格"),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn verify_2fa(
@@ -124,6 +128,7 @@ pub async fn verify_2fa(
     responses(
         (status = 204, description = "無効化完了"),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn delete_totp(
@@ -154,6 +159,7 @@ pub async fn delete_totp(
     responses(
         (status = 200, description = "新しいリカバリーコード", body = VerifySetupResponse),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn regenerate_recovery_codes(
@@ -179,6 +185,7 @@ pub async fn regenerate_recovery_codes(
 #[utoipa::path(
     post,
     path = "/{tenant_id}/require-2fa",
+    params(("tenant_id" = Uuid, Path, description = "テナントID")),
     tag = "Tenants",
     summary = "テナント 2FA 強制ポリシー変更",
     description = "オーナーとテナント Admin だけができる。直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。強制下で 2FA を満たさなければ、オーナーも 403（`2fa-setup-required`）。有効にするときは、強制の有無によらず本人の 2FA が要る。",

@@ -40,6 +40,17 @@ const BOT_LOGIN: &str = "task-app[bot]";
 pub(super) const REVIEWED_HEAD: &str = "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e";
 
 pub(super) async fn mount_mocks(server: &MockServer, existing_comment: bool, marker: &str) {
+    mount_mocks_by(server, existing_comment, marker, "yupix").await;
+}
+
+/// PR の作者を `author` にした `mount_mocks`。作者に接続を結ぶ試験は、試験ごとに一意な login を渡す
+/// （固定の login は 1 つの DB を共有する実行で `idx_oauth_connections_provider_login` に当たる）
+pub(super) async fn mount_mocks_by(
+    server: &MockServer,
+    existing_comment: bool,
+    marker: &str,
+    author: &str,
+) {
     Mock::given(method("POST"))
         .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
@@ -55,7 +66,7 @@ pub(super) async fn mount_mocks(server: &MockServer, existing_comment: bool, mar
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "title": "feat: レビュー指摘管理",
-            "user": { "login": "yupix" },
+            "user": { "login": author },
             "head": { "sha": REVIEWED_HEAD },
             "state": "open"
         })))
@@ -517,7 +528,8 @@ async fn the_pull_request_author_is_notified_once() {
     link_integration(&app, tp.project_id, reviewer.id).await;
     crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, author.id).await;
 
-    // モックの PR 作者（`yupix`）を Task の利用者に結ぶ接続
+    // モックの PR 作者を Task の利用者に結ぶ接続
+    let login = format!("yupix-{}", Uuid::new_v4().simple());
     let now = chrono::Utc::now();
     entity::oauth_connections::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -531,14 +543,14 @@ async fn the_pull_request_author_is_notified_once() {
         token_expires_at: Set(None),
         created_at: Set(now.into()),
         updated_at: Set(now.into()),
-        provider_login: Set(Some("yupix".into())),
+        provider_login: Set(Some(login.clone())),
     }
     .insert(&app.state.db)
     .await
     .expect("insert oauth connection");
 
     let marker = service::github::pr_comments::summary_marker(tp.project_id);
-    mount_mocks(&mock_server, false, &marker).await;
+    mount_mocks_by(&mock_server, false, &marker, &login).await;
 
     app.reset_session_client();
     app.login_session_no_content(&reviewer.email, &reviewer.password)

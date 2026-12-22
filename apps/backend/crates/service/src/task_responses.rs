@@ -1,3 +1,4 @@
+use crate::db_handle::DbConn;
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
@@ -222,22 +223,24 @@ async fn block_relations<C: ConnectionTrait>(
     Ok((blockers, counts))
 }
 
-pub async fn build_task_response<C: ConnectionTrait>(
+pub async fn build_task_response<C: DbConn>(
     db: &C,
     task: tasks::Model,
 ) -> Result<TaskResponse, AppError> {
+    let db = db.conn();
     let mut responses = build_task_responses(db, vec![task]).await?;
     responses
         .pop()
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty task response batch")))
 }
 
-pub async fn build_task_detail_response<C: ConnectionTrait>(
+pub async fn build_task_detail_response<C: DbConn>(
     db: &C,
     project_id: Uuid,
     task: tasks::Model,
     viewer_id: Uuid,
 ) -> Result<TaskDetailResponse, AppError> {
+    let db = db.conn();
     let mut responses = build_task_detail_responses(db, project_id, vec![task], viewer_id).await?;
     responses
         .pop()
@@ -245,12 +248,13 @@ pub async fn build_task_detail_response<C: ConnectionTrait>(
 }
 
 /// 複数タスクの詳細を、タスクの数によらない回数の問い合わせでまとめて組む（入力と同じ並び）。
-pub async fn build_task_detail_responses<C: ConnectionTrait>(
+pub async fn build_task_detail_responses<C: DbConn>(
     db: &C,
     project_id: Uuid,
     tasks: Vec<tasks::Model>,
     viewer_id: Uuid,
 ) -> Result<Vec<TaskDetailResponse>, AppError> {
+    let db = db.conn();
     if tasks.is_empty() {
         return Ok(Vec::new());
     }

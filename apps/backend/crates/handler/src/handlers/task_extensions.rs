@@ -4,7 +4,7 @@ use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -12,8 +12,8 @@ use axum::{
 };
 use axum_valid::Valid;
 use payload::task_extensions::*;
-use sea_orm::prelude::Uuid;
 use std::collections::HashSet;
+use uuid::Uuid;
 
 const BULK_MAX_TASKS: usize = 100;
 
@@ -118,6 +118,7 @@ pub async fn similar_tasks(
     responses(
         (status = 200, description = "一括更新結果", body = BulkUpdateResponse),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn bulk_update_tasks(
@@ -149,6 +150,7 @@ pub async fn bulk_update_tasks(
 
     let mut updated = 0u32;
     let mut failed = Vec::new();
+    let mut push_task_ids = Vec::new();
 
     for task_id in unique_ids {
         match service::task_update::bulk_update_one(
@@ -163,12 +165,7 @@ pub async fn bulk_update_tasks(
         {
             Ok(linked) => {
                 if linked {
-                    job::github_issue_sync::enqueue_push_best_effort(
-                        &state.github_issue_sync_storage,
-                        &state.settings,
-                        task_id,
-                    )
-                    .await;
+                    push_task_ids.push(task_id);
                 }
                 updated += 1
             }
@@ -178,6 +175,13 @@ pub async fn bulk_update_tasks(
             }),
         }
     }
+    // 1 件ずつ積むと件数ぶん DB を往復して応答が延びるので、最後にまとめて積む
+    job::github_issue_sync::enqueue_pushes_best_effort(
+        &state.github_issue_sync_storage,
+        &state.settings,
+        push_task_ids,
+    )
+    .await;
 
     Ok(Json(BulkUpdateResponse { updated, failed }))
 }
@@ -227,6 +231,7 @@ pub async fn list_task_views(
     responses(
         (status = 201, description = "作成されたビュー", body = ProjectTaskViewResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_task_view(
@@ -259,6 +264,7 @@ pub async fn create_task_view(
     responses(
         (status = 200, description = "更新されたビュー", body = ProjectTaskViewResponse),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_task_view(
@@ -362,6 +368,7 @@ pub async fn list_task_attachments(
             description = "本文から付いていた添付（`source = body`）を手動へ昇格した",
             body = TaskAttachmentResponse
         ),
+        (status = 409, description = "すでに手動で添付済み、または本文の保存と競合した", body = ServerError),
         CrudErrors,
     )
 )]

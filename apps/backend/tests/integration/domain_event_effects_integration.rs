@@ -6,7 +6,7 @@
 use crate::common::{TestApp, TestTenantProject, TestUser, json_body};
 use crate::forge_commit_links_integration::link_github_login;
 use crate::review_summary_integration::{
-    PR_NUMBER, REPO_NAME, REPO_OWNER, REVIEWED_HEAD, job_state, link_integration, mount_mocks,
+    PR_NUMBER, REPO_NAME, REPO_OWNER, REVIEWED_HEAD, job_state, link_integration, mount_mocks_by,
 };
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
@@ -732,6 +732,261 @@ async fn a_bulk_update_records_without_notifying() {
     );
 }
 
+impl Fx {
+    /// Issue に結んだタスクを作る。番号は 1 から順に振る
+    async fn linked_tasks(&self, count: i32) -> Vec<Uuid> {
+        let mut linked = Vec::new();
+        for number in 1..=count {
+            let task = self.task(json!({})).await;
+            self.link_issue(task, number).await;
+            linked.push(task);
+        }
+        linked
+    }
+
+    /// プロジェクトのリンクの全部に、書き戻しの要求だけが立ち、ジョブの登録に失敗した状態にする
+    async fn mark_pending_push(&self) {
+        github_issue_links::Entity::update_many()
+            .col_expr(
+                github_issue_links::Column::PendingPush,
+                sea_orm::sea_query::Expr::value(true),
+            )
+            .col_expr(
+                github_issue_links::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now()),
+            )
+            .filter(github_issue_links::Column::ProjectId.eq(self.tp.project_id))
+            .exec(&self.app.state.db)
+            .await
+            .expect("mark pending push");
+    }
+
+    /// タスクの書き戻しのジョブを、指定の状態と残りの試行回数へ進める。返すのは進めた行数
+    async fn advance_push_jobs(&self, task_id: Uuid, status: &str, retries_left: i32) -> u64 {
+        self.app
+            .state
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE apalis.jobs SET status = $1, attempts = max_attempts - $2 \
+                 WHERE job_type = $3 AND convert_from(job, 'UTF8') LIKE $4",
+                [
+                    status.into(),
+                    retries_left.into(),
+                    job::github_issue_sync::QUEUE_NAME.into(),
+                    format!("%{task_id}%").into(),
+                ],
+            ))
+            .await
+            .expect("advance push job")
+            .rows_affected()
+    }
+
+    /// タスクの書き戻しのジョブの状態の一覧
+    async fn push_job_statuses(&self, task_id: Uuid) -> Vec<String> {
+        self.app
+            .state
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT status FROM apalis.jobs \
+                 WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2 ORDER BY status",
+                [
+                    job::github_issue_sync::QUEUE_NAME.into(),
+                    format!("%{task_id}%").into(),
+                ],
+            ))
+            .await
+            .expect("query push jobs")
+            .iter()
+            .map(|row| row.try_get("", "status").expect("status"))
+            .collect()
+    }
+}
+
+/// リンクのあるタスクが多くても、一括更新は書き戻しのジョブを 1 回の INSERT でまとめて積む
+/// （1 件ずつだと件数ぶん DB を往復して応答が延びる）。対照: リンクの無いタスクは積まない
+#[tokio::test]
+async fn a_bulk_update_enqueues_every_push_job_in_one_insert() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    // ページサイズなどの境界（30 件）を越える件数にする
+    let linked = fx.linked_tasks(31).await;
+    let plain = fx.task(json!({})).await;
+    let mut task_ids = linked.clone();
+    task_ids.push(plain);
+
+    let db = &fx.app.state.db;
+    crate::common::start_push_insert_log(db).await;
+    let updated = fx
+        .post(
+            "/tasks/bulk",
+            json!({ "task_ids": task_ids, "update": { "status_id": fx.doing } }),
+            StatusCode::OK,
+        )
+        .await;
+    let inserts = crate::common::take_push_insert_log(db).await;
+    assert_eq!(updated["updated"], 32);
+    let effects = fx.take().await;
+    assert_eq!(effects.pending_push, linked);
+    assert_eq!(effects.push_jobs, linked);
+    assert_eq!(inserts, vec![31], "1 回の INSERT で全件を積む");
+}
+
+/// 積めずに残った書き戻しの要求を、スイープは 1 回の INSERT でまとめて積み直す
+#[tokio::test]
+async fn the_sweep_enqueues_every_pending_push_in_one_insert() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let linked = fx.linked_tasks(31).await;
+    let db = &fx.app.state.db;
+    fx.mark_pending_push().await;
+
+    crate::common::start_push_insert_log(db).await;
+    let count = job::github_issue_sync::sweep_pending(
+        db,
+        &fx.app.state.github_issue_sync_storage,
+        &fx.app.state.settings,
+    )
+    .await
+    .expect("sweep");
+    let inserts = crate::common::take_push_insert_log(db).await;
+    // スイープは全プロジェクトを見るので、DB を共有する他の試験の残りも拾いうる
+    assert!(count >= linked.len(), "{count}");
+    assert_eq!(inserts, vec![count as i64], "1 回の INSERT で全件を積む");
+    let effects = fx.take().await;
+    assert_eq!(effects.pending_push, linked);
+    assert_eq!(effects.push_jobs, linked);
+}
+
+/// スイープは、まだ走る書き戻しのジョブ（待機・取得済み・実行中・再試行待ち）があるタスクを
+/// 積み増さない（積み増すと、書き戻しが進まないあいだ 5 分ごとに行が溜まる）。
+/// ジョブが終わった（完了・打ち切り・回数切れの失敗）タスクは、終わった行を消して積み直す。
+/// ホストの障害で毎回失敗しても、何周しても要求 1 件の行は 1 つに収まる
+#[tokio::test]
+async fn the_sweep_skips_tasks_whose_push_job_is_still_queued() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    // (1 回目のジョブを進める状態, 残りの試行回数, 2 回目のスイープで積み直すか)
+    let cases = [
+        ("Pending", 1, false),
+        ("Queued", 1, false),
+        ("Running", 1, false),
+        ("Failed", 1, false),
+        ("Failed", 0, true),
+        ("Done", 1, true),
+        ("Killed", 1, true),
+    ];
+    let linked = fx.linked_tasks(cases.len() as i32).await;
+    let db = &fx.app.state.db;
+    let storage = &fx.app.state.github_issue_sync_storage;
+    let settings = &fx.app.state.settings;
+    fx.mark_pending_push().await;
+    job::github_issue_sync::sweep_pending(db, storage, settings)
+        .await
+        .expect("first sweep");
+
+    for (task_id, (status, retries_left, _)) in linked.iter().zip(cases) {
+        assert_eq!(
+            fx.advance_push_jobs(*task_id, status, retries_left).await,
+            1,
+            "1 回目のスイープはタスクごとに 1 件積む"
+        );
+    }
+
+    job::github_issue_sync::sweep_pending(db, storage, settings)
+        .await
+        .expect("second sweep");
+    for (task_id, (status, _, again)) in linked.iter().zip(cases) {
+        let expected = if again { "Pending" } else { status };
+        assert_eq!(fx.push_job_statuses(*task_id).await, [expected], "{status}");
+    }
+
+    // 3 回目: どれも回数切れで失敗した（ホストの障害）。終わった行は積み直す前に消える
+    for task_id in &linked {
+        fx.advance_push_jobs(*task_id, "Failed", 0).await;
+    }
+    job::github_issue_sync::sweep_pending(db, storage, settings)
+        .await
+        .expect("third sweep");
+    let effects = fx.take().await;
+    assert_eq!(effects.pending_push, linked, "要求はどれも残る");
+    assert_eq!(effects.push_jobs, linked, "タスクごとに 1 行");
+}
+
+/// どのホストの同期も無効なら、スイープは積まない（ジョブは何もせずに終わり、行だけが溜まる）
+#[tokio::test]
+async fn the_sweep_enqueues_nothing_when_no_forge_sync_is_enabled() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let linked = fx.linked_tasks(2).await;
+    fx.mark_pending_push().await;
+    let mut settings = fx.app.state.settings.clone();
+    settings.github_app = None;
+    settings.forgejo = None;
+    settings.gitlab = None;
+
+    let count = job::github_issue_sync::sweep_pending(
+        &fx.app.state.db,
+        &fx.app.state.github_issue_sync_storage,
+        &settings,
+    )
+    .await
+    .expect("sweep");
+    assert_eq!(count, 0);
+    let effects = fx.take().await;
+    assert_eq!(
+        effects.pending_push, linked,
+        "要求は残す（設定を入れれば書き戻す）"
+    );
+    assert!(effects.push_jobs.is_empty());
+}
+
+/// 書き戻しは、二度と書けない要求（削除したタスク、連携の違うリンク）を下ろす。
+/// 対照: ホストの設定が無いだけの要求は、設定を入れれば書けるので残す
+#[tokio::test]
+async fn push_drops_requests_that_can_never_be_written() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let linked = fx.linked_tasks(3).await;
+    let (unconfigured, deleted, moved) = (linked[0], linked[1], linked[2]);
+    fx.mark_pending_push().await;
+    let db = &fx.app.state.db;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE tasks SET deleted_at = now() WHERE id = $1",
+        [deleted.into()],
+    ))
+    .await
+    .expect("delete task");
+    let other = fx.app.insert_tenant_project(fx.owner.id).await;
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE github_issue_links SET project_id = $1 WHERE task_id = $2",
+        [other.project_id.into(), moved.into()],
+    ))
+    .await
+    .expect("move link");
+    let mut settings = fx.app.state.settings.clone();
+    settings.github_app = None;
+
+    for task_id in &linked {
+        service::github::sync::push_task(db, &fx.app.state.http_client, &settings, *task_id)
+            .await
+            .expect("push");
+    }
+    let pending: HashSet<Uuid> = github_issue_links::Entity::find()
+        .filter(github_issue_links::Column::TaskId.is_in(linked.clone()))
+        .filter(github_issue_links::Column::PendingPush.eq(true))
+        .all(db)
+        .await
+        .expect("query links")
+        .into_iter()
+        .map(|link| link.task_id)
+        .collect();
+    assert_eq!(pending, HashSet::from([unconfigured]));
+}
+
 /// 担当者の追加（他人・自分）・完了・取り消し・削除と、最後の 1 人の完了による移動
 #[tokio::test]
 async fn assignee_operations() {
@@ -1358,8 +1613,13 @@ async fn review_operations() {
             ),
             _ => (vec![], vec![]),
         };
+        let mut webhook_fields = payload.clone();
+        webhook_fields
+            .as_object_mut()
+            .expect("object")
+            .remove("actor");
         deliveries.push(
-            fx.delivery("review.finding_changed", &alice, payload.clone())
+            fx.delivery("review.finding_changed", &alice, webhook_fields)
                 .await,
         );
         assert_eq!(
@@ -1431,7 +1691,9 @@ async fn a_late_resolved_author_is_notified_once() {
     let fx = Fx::new().await;
     link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
     let marker = service::github::pr_comments::summary_marker(fx.tp.project_id);
-    mount_mocks(&mock_server, false, &marker).await;
+    // モックの PR の作者。1 つの DB を共有する `cargo test` でも他の試験の接続とぶつからない名前にする
+    let login = format!("yupix-{}", Uuid::new_v4().simple());
+    mount_mocks_by(&mock_server, false, &marker, &login).await;
     let author = fx.member().await;
     fx.settings(
         &author,
@@ -1439,8 +1701,7 @@ async fn a_late_resolved_author_is_notified_once() {
         &["review_round_created"],
     )
     .await;
-    // モックの PR の作者
-    link_github_login(&fx.app, author.id, "yupix").await;
+    link_github_login(&fx.app, author.id, &login).await;
     let review = fx
         .post(
             "/reviews",
@@ -1509,7 +1770,9 @@ async fn pull_request_operations() {
     let fx = Fx::new().await;
     link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
     let (author, watcher) = (fx.member().await, fx.member().await);
-    link_github_login(&fx.app, author.id, "octo").await;
+    // 1 つの DB を共有する `cargo test` でも他の試験の接続とぶつからない名前にする
+    let login = format!("octo-{}", Uuid::new_v4().simple());
+    link_github_login(&fx.app, author.id, &login).await;
     let events = ["status_changed", "pr_merged"];
     fx.settings(&watcher, &events, &["pr_merged"]).await;
     let task = fx.task(json!({})).await;
@@ -1535,7 +1798,7 @@ async fn pull_request_operations() {
     let opened = PullRequestSnapshot {
         title: format!("feat: 連携 ({key}-1)"),
         body: format!("Closes {key}-1"),
-        author_handle: "octo".into(),
+        author_handle: login.clone(),
         state: "open".into(),
         draft: Some(false),
         merged_at: None,
@@ -1586,7 +1849,7 @@ async fn pull_request_operations() {
                         "host": "github",
                         "number": 5,
                         "title": opened.title,
-                        "author_handle": "octo",
+                        "author_handle": login,
                         "html_url": html_url,
                         "state": "open",
                         "source": "title",
@@ -1663,7 +1926,7 @@ async fn pull_request_operations() {
                         "host": "github",
                         "number": 5,
                         "title": opened.title,
-                        "author_handle": "octo",
+                        "author_handle": login,
                         "html_url": html_url,
                         "state": "merged",
                     }),
@@ -1716,7 +1979,7 @@ async fn pull_request_operations() {
                     "host": "github",
                     "number": 5,
                     "title": opened.title,
-                    "author_handle": "octo",
+                    "author_handle": login,
                     "html_url": html_url,
                     "state": "merged",
                     "source": "manual",
@@ -1909,6 +2172,101 @@ async fn a_merge_notifies_through_the_first_candidate_that_passes() {
     assert_eq!(sent, expected);
 }
 
+/// `pr_merged` の宛先が 2 つのリンク先タスクの候補になるとき、通知はタスクの ID の
+/// 若い方に結ぶ（DB が行を返す順に左右されない）。行は ID の大きい方から入れる
+#[tokio::test]
+async fn a_merge_binds_the_notification_to_the_lowest_task_id() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let db = &fx.app.state.db;
+    let alice = fx.member().await;
+    let repo = ForgeRepo {
+        host: "github".into(),
+        host_url: "https://github.com".into(),
+        repo_owner: REPO_OWNER.into(),
+        repo_name: REPO_NAME.into(),
+    };
+    let opened = PullRequestSnapshot {
+        title: "feat: 連携".into(),
+        body: String::new(),
+        author_handle: "octo".into(),
+        state: "open".into(),
+        draft: Some(false),
+        merged_at: None,
+        head_sha: HEAD.into(),
+        head_branch: "feat".into(),
+        head_repo: None,
+        html_url: "https://github.com/acme/backend/pull/5".into(),
+        updated_at: utc("2026-10-01T00:00:00Z"),
+    };
+    let apply = |snapshot: PullRequestSnapshot| {
+        service::forge::pull_requests::apply_pull_request(
+            db,
+            fx.tp.project_id,
+            &repo,
+            5,
+            snapshot,
+            false,
+            None,
+            || async { anyhow::bail!("取り直しは要らない") },
+        )
+    };
+    apply(opened.clone()).await.expect("opened");
+    let pull_request = entity::forge_pull_requests::Entity::find()
+        .filter(entity::forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
+        .one(db)
+        .await
+        .expect("query pull request")
+        .expect("pull request")
+        .id;
+
+    let template = tasks::Entity::find_by_id(fx.task(json!({})).await)
+        .one(db)
+        .await
+        .expect("query task")
+        .expect("task");
+    let (high, low) = (Uuid::from_u128(u128::MAX), Uuid::from_u128(1));
+    for (seq_id, id) in [(1001, high), (1002, low)] {
+        let mut row: tasks::ActiveModel = template.clone().into();
+        row.id = Set(id);
+        row.seq_id = Set(seq_id);
+        row.insert(db).await.expect("insert task");
+        entity::forge_pull_request_links::ActiveModel {
+            pull_request_id: Set(pull_request),
+            task_id: Set(id),
+            closes: Set(false),
+            source: Set(entity::forge_pull_request_links::LinkSource::Manual),
+            created_at: Set(Utc::now().into()),
+        }
+        .insert(db)
+        .await
+        .expect("insert link");
+        fx.watch(id, &alice).await;
+    }
+    fx.take().await;
+
+    let merged_at = utc("2026-10-02T00:00:00Z");
+    apply(PullRequestSnapshot {
+        state: "closed".into(),
+        merged_at: Some(merged_at),
+        updated_at: merged_at,
+        ..opened
+    })
+    .await
+    .expect("merged");
+
+    let sent: Vec<Option<Uuid>> = notifications::Entity::find()
+        .filter(notifications::Column::NotificationType.eq("pr_merged"))
+        .filter(notifications::Column::UserId.eq(alice.id))
+        .all(db)
+        .await
+        .expect("query notifications")
+        .into_iter()
+        .map(|row| row.task_id)
+        .collect();
+    assert_eq!(sent, vec![Some(low)]);
+}
+
 /// コミットのリンクと、マージの効果の確認は、履歴だけを 1 回残す。
 /// 通知・Webhook・書き戻しの要求は出さず、ステータスも動かさない
 #[tokio::test]
@@ -1916,7 +2274,8 @@ async fn commit_link_and_merge_acknowledgement() {
     let fx = Fx::new().await;
     link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
     let (author, watcher) = (fx.member().await, fx.member().await);
-    link_github_login(&fx.app, author.id, "octo").await;
+    let login = format!("octo-{}", Uuid::new_v4().simple());
+    link_github_login(&fx.app, author.id, &login).await;
     let events = ["status_changed", "pr_merged", "comment_added"];
     fx.settings(&watcher, &events, &events).await;
     let task = fx.task(json!({})).await;
@@ -1940,7 +2299,7 @@ async fn commit_link_and_merge_acknowledgement() {
     let commits = [ForgeCommit {
         sha: HEAD.into(),
         message: format!("fix: 直す\n\nCloses {key}-1"),
-        author_handle: "octo".into(),
+        author_handle: login.clone(),
         author_name: "Octo Cat".into(),
         committed_at: utc("2026-10-01T00:00:00Z"),
         html_url: "https://github.com/acme/backend/commit/60cdd77".into(),
@@ -1965,7 +2324,7 @@ async fn commit_link_and_merge_acknowledgement() {
                     "host": "github",
                     "sha": HEAD,
                     "message": "fix: 直す",
-                    "author_handle": "octo",
+                    "author_handle": login,
                     "author_name": "Octo Cat",
                     "html_url": "https://github.com/acme/backend/commit/60cdd77",
                 }),
@@ -2233,4 +2592,189 @@ async fn only_the_updated_event_requests_a_push() {
     assert!(effects.activities.is_empty());
     assert!(effects.notifications.is_empty());
     assert!(effects.pending_push.is_empty());
+}
+
+/// 親の変更と一緒に種別を付ける更新（SERIALIZABLE）が、種別の改名の確定を待つと直列化の失敗（40001）になる。
+/// やり直して 200 になり、履歴・書き戻しの要求・ジョブは成功した 1 回分だけ残る（修正前は 500 で何も残らない）
+#[tokio::test]
+async fn a_parent_change_retried_after_a_task_type_rename_records_once() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let bug = project_task_types::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        project_id: Set(fx.tp.project_id),
+        name: Set("バグ".into()),
+        color: Set("#111111".into()),
+        position: Set(100),
+        created_at: Set(Utc::now().into()),
+    }
+    .insert(&fx.app.state.db)
+    .await
+    .expect("insert task type")
+    .id;
+    let parent = fx.task(json!({ "title": "親" })).await;
+    let task = fx.task(json!({})).await;
+    fx.link_issue(task, 1).await;
+
+    // 改名は `(project_id, name)` の UNIQUE の列を変えるので、種別の行を `FOR UPDATE` の強さで持つ
+    let (holder, pid) = crate::sprints_integration::hold(
+        &fx.app,
+        "UPDATE project_task_types SET name = '不具合' WHERE id = $1",
+        bug,
+    )
+    .await;
+    let url = format!(
+        "{}{}",
+        fx.app.base_url(),
+        fx.path(&format!("/tasks/{task}"))
+    );
+    let client = fx.app.session_client();
+    let update = tokio::spawn(async move {
+        client
+            .put(url)
+            .json(&json!({ "parent_task_id": parent, "task_type_id": bug }))
+            .send()
+            .await
+            .expect("update")
+            .status()
+    });
+    crate::task_update_concurrency_integration::wait_blocked(&fx.app, pid, 1).await;
+    holder.commit().await.expect("commit rename");
+    assert_eq!(update.await.expect("join"), StatusCode::OK);
+
+    assert_eq!(
+        fx.take().await,
+        Effects {
+            activities: vec![activity(
+                task,
+                &fx.owner,
+                "task_type_changed",
+                json!({ "from": null, "to": "不具合" }),
+            )],
+            notifications: vec![],
+            deliveries: vec![],
+            pending_push: vec![task],
+            push_jobs: vec![task],
+        }
+    );
+}
+
+/// 直列化の失敗が続けば、3 回で諦めて 409 を返し、何も残さない。やり直すのは親を変える更新だけで、
+/// ほかの更新は 1 回で返す（今と同じ 500）
+#[tokio::test]
+async fn a_parent_change_that_keeps_failing_to_serialize_is_a_conflict() {
+    let fx = Fx::new().await;
+    link_integration(&fx.app, fx.tp.project_id, fx.owner.id).await;
+    let parent = fx.task(json!({ "title": "親" })).await;
+    let task = fx.task(json!({})).await;
+    fx.link_issue(task, 1).await;
+
+    // このタスクの行を書くたびに直列化の失敗かデッドロックを投げ、試した回数をシーケンス（巻き戻らない）で数える
+    let db = &fx.app.state.db;
+    let fx = &fx;
+    let put = |body: Value| async move {
+        fx.app
+            .put_json_with_session(&fx.path(&format!("/tasks/{task}")), body)
+            .await
+            .status()
+    };
+    let attempts = || async {
+        db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT last_value FROM test_serialize_attempts",
+        ))
+        .await
+        .expect("read sequence")
+        .expect("row")
+        .try_get::<i64>("", "last_value")
+        .expect("last_value")
+    };
+    // 同じ DB へ繰り返し回しても前の実行の残りに当たらないよう、消してから作る
+    let drop = "DROP TRIGGER IF EXISTS test_fail_to_serialize ON tasks; \
+                DROP FUNCTION IF EXISTS test_fail_to_serialize(); \
+                DROP SEQUENCE IF EXISTS test_serialize_attempts";
+    for code in ["40001", "40P01"] {
+        db.execute_unprepared(drop).await.expect("drop trigger");
+        for sql in [
+            "CREATE SEQUENCE test_serialize_attempts".to_string(),
+            format!(
+                "CREATE FUNCTION test_fail_to_serialize() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN PERFORM nextval('test_serialize_attempts'); \
+                 RAISE EXCEPTION 'could not serialize' USING ERRCODE = '{code}'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER test_fail_to_serialize BEFORE UPDATE ON tasks FOR EACH ROW \
+                 WHEN (OLD.id = '{task}') EXECUTE FUNCTION test_fail_to_serialize()"
+            ),
+        ] {
+            db.execute_unprepared(&sql).await.expect("install trigger");
+        }
+
+        assert_eq!(
+            put(json!({ "parent_task_id": parent, "priority": "High" })).await,
+            StatusCode::CONFLICT,
+            "{code}"
+        );
+        assert_eq!(attempts().await, 3, "{code}");
+        assert_eq!(
+            put(json!({ "priority": "High" })).await,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{code}"
+        );
+        assert_eq!(attempts().await, 4, "{code}");
+    }
+    db.execute_unprepared(drop).await.expect("drop trigger");
+    assert_eq!(fx.take().await, Effects::default());
+}
+
+/// ブロック関係の追加も、直列化の失敗が続けば 3 回で諦めて 409 を返し、何も残さない
+#[tokio::test]
+async fn a_relation_add_that_keeps_failing_to_serialize_is_a_conflict() {
+    let fx = Fx::new().await;
+    let task = fx.task(json!({})).await;
+    let other = fx.task(json!({ "title": "相手" })).await;
+
+    // 関係の行を書くたびに直列化の失敗かデッドロックを投げ、試した回数をシーケンス（巻き戻らない）で数える
+    let db = &fx.app.state.db;
+    let attempts = || async {
+        db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT last_value FROM test_relation_attempts",
+        ))
+        .await
+        .expect("read sequence")
+        .expect("row")
+        .try_get::<i64>("", "last_value")
+        .expect("last_value")
+    };
+    let drop = "DROP TRIGGER IF EXISTS test_fail_to_serialize ON task_relations; \
+                DROP FUNCTION IF EXISTS test_fail_relation(); \
+                DROP SEQUENCE IF EXISTS test_relation_attempts";
+    for code in ["40001", "40P01"] {
+        db.execute_unprepared(drop).await.expect("drop trigger");
+        for sql in [
+            "CREATE SEQUENCE test_relation_attempts".to_string(),
+            format!(
+                "CREATE FUNCTION test_fail_relation() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN PERFORM nextval('test_relation_attempts'); \
+                 RAISE EXCEPTION 'could not serialize' USING ERRCODE = '{code}'; END $$"
+            ),
+            format!(
+                "CREATE TRIGGER test_fail_to_serialize BEFORE INSERT ON task_relations FOR EACH ROW \
+                 WHEN (NEW.blocker_task_id = '{task}') EXECUTE FUNCTION test_fail_relation()"
+            ),
+        ] {
+            db.execute_unprepared(&sql).await.expect("install trigger");
+        }
+
+        fx.post(
+            &format!("/tasks/{task}/relations"),
+            json!({ "type": "blocks", "target_task_id": other }),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        assert_eq!(attempts().await, 3, "{code}");
+    }
+    db.execute_unprepared(drop).await.expect("drop trigger");
+    assert_eq!(fx.take().await, Effects::default());
 }

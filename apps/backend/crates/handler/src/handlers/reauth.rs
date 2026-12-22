@@ -15,7 +15,7 @@ use crate::AppState;
 use crate::error::ServerError;
 use crate::extractors::CurrentUser;
 use crate::handlers::passkeys::finish_passkey_authentication;
-use crate::openapi::SessionAuthErrors;
+use crate::openapi::{BadInputErrors, SessionAuthErrors};
 use payload::reauth::*;
 use service::auth::{AuthError, verify_password_async};
 use service::passkey_challenges;
@@ -91,6 +91,7 @@ pub async fn reauth_status(
         (status = 204, description = "再認証に成功"),
         (status = 429, description = "試行が多すぎます。時間をおいて再度お試しください", body = ServerError),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn reauth_password(

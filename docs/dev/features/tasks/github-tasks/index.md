@@ -425,7 +425,7 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 
 ### PUT /tasks/{id}/forge/pull-requests/{pull_request_id}/role
 
-リクエストは `{ "role": "implementation" }` の形である。`role` は `implementation` か `mention` で、それ以外は本文の読み取りで 422 を返す。
+リクエストは `{ "role": "implementation" }` の形である。`role` は `implementation` か `mention` で、それ以外は本文の読み取りで 400 を返す。
 
 - 成功すると 200 で、`GET /tasks/{id}/forge` の `pull_requests[]` と同じ形の PR を 1 件返す
 - その PR とタスクのリンクが 1 行も無ければ 404 を返し、何も書かない。リンクの行をロックしてから書くので、リンクを外す操作とは直列になる

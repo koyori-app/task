@@ -45,6 +45,8 @@ type MockOptions = {
   authorized?: boolean;
   /** POST /github/authorized-installations/select を、この本文の 403 で失敗させる */
   authorizedSelectForbidden?: string;
+  /** GitHub のインストールの callback から、この理由（`github_error`）で戻された状態にする */
+  callbackError?: string;
   /** Forgejo の連携の状態。省略時は Forgejo を設定していない環境（404） */
   forgejo?: 'connected' | 'not-connected';
   /** Forgejo の認可から戻った状態にする（選択トークンをフラグメントで渡す） */
@@ -81,6 +83,12 @@ function mockFetch(options: MockOptions = {}) {
     }
     if (options.forgejoSelect) {
       window.history.replaceState(window.history.state, '', '#forgejo_select=story-forgejo-token');
+    }
+    if (options.callbackError) {
+      // story の iframe のクエリ（id など）は残し、github_error だけを足す
+      const url = new URL(window.location.href);
+      url.searchParams.set('github_error', options.callbackError);
+      window.history.replaceState(window.history.state, '', url);
     }
     if (options.authorized) {
       // callback はトークンをフラグメントで返す。セクションがマウント時に退避して URL から落とす。
@@ -440,6 +448,19 @@ export const LoadError: Story = {
     const canvas = within(canvasElement);
     await expect(canvas.findByText('連携状態を取得できませんでした')).resolves.toBeInTheDocument();
     await expect(canvas.findByRole('button', { name: '再試行' })).resolves.toBeInTheDocument();
+  },
+};
+
+export const CallbackIntegrationAlreadyConnected: Story = {
+  name: 'インストールから戻ったが別のホストと連携済み（解除を促す）',
+  beforeEach: mockFetch({ callbackError: 'integration_already_connected' }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findByRole('alert')).resolves.toHaveTextContent(
+      'このプロジェクトはすでに連携しています。別のホストと連携している場合は、先にその連携を解除してください。',
+    );
+    // 読んだ理由は URL から落とす（リロードで蘇らない）
+    await expect(window.location.search).not.toContain('github_error');
   },
 };
 

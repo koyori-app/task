@@ -12,6 +12,7 @@
 //! 誰に見せてよいかはここでは決めない。呼び出し側（handler）が、連携行のプロジェクトに
 //! 入れる利用者かを確かめてから [`snippet_for`] を呼ぶ。
 
+use crate::db_handle::DbConn;
 use common::cache::redis::RedisConnection;
 use common::forge_repo::{OwnerShape, split_repo};
 use common::settings::{GitlabInstanceSettings, GitlabIntegrationSettings, canonical_instance_url};
@@ -123,12 +124,13 @@ pub fn resolve_instance<'a>(
 /// 一緒に古い順で返す。`user_id` に関わりのあるプロジェクトだけ（GitHub・Forgejo の抜粋と同じ
 /// 絞り込み）。
 pub async fn find_integrations(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     host_url: &str,
     owner: &str,
     repo: &str,
 ) -> Result<Vec<(GitlabIntegration, Uuid)>, DbErr> {
+    let db = db.conn();
     let query = integration::by_repo_ci(GITLAB_HOST, host_url, owner, repo);
     find_candidates(db, user_id, query)
         .await?

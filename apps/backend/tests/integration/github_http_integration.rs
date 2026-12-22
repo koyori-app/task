@@ -1237,16 +1237,21 @@ async fn authorize_flow_scenarios(app: &mut TestApp, mock_server: &MockServer) {
             "失敗では認可トークンを発行しない: {location}"
         );
 
-        // インストールの経路の state は、installation_id が無ければ 400（経路は state で決まる）
+        // インストールの経路の state は、installation_id が無ければ認可の経路に入らない
+        // （経路は state で決まる）。400 の JSON ではなく理由付きで設定画面へ戻す（TASK-804）
         let install_state = get_install_state(app, &tp_b2).await;
-        assert_eq!(
-            app.get_with_session(&authorize_callback_path(
-                &install_state,
-                &owner_code(unique_installation_id())
-            ))
-            .await
-            .status(),
-            StatusCode::BAD_REQUEST
+        let location = redirect_location(
+            app,
+            &authorize_callback_path(&install_state, &owner_code(unique_installation_id())),
+        )
+        .await;
+        assert!(
+            location.contains("github_error=installation_missing"),
+            "unexpected redirect location: {location}"
+        );
+        assert!(
+            !location.contains("github_installations="),
+            "インストールの経路では認可トークンを発行しない: {location}"
         );
     }
 
@@ -3027,6 +3032,23 @@ async fn forgejo_project_scenarios(app: &mut TestApp) {
     assert_eq!(body["message"], "integration-already-connected");
     assert_eq!(forgejo_row_now().await, Some(forgejo_row.clone()));
 
+    // インストールから戻った callback は、409 の JSON ではなく理由付きで設定画面へ戻す（TASK-800）
+    let state_token = get_install_state(app, &forgejo).await;
+    let conflicted_id = unique_installation_id();
+    let location = redirect_location(app, &callback_path(&state_token, conflicted_id)).await;
+    assert!(
+        location.contains("github_error=integration_already_connected"),
+        "unexpected redirect location: {location}"
+    );
+    assert_eq!(forgejo_row_now().await, Some(forgejo_row.clone()));
+    // 連携を解除した後、鮮度が切れていてもやり直せるよう、検証済みのインストールを控える
+    assert_eq!(
+        github_oauth_state::peek_pending_installation(&app.state.redis_client, forgejo.project_id)
+            .await
+            .expect("peek pending installation"),
+        Some(conflicted_id),
+    );
+
     // 対照: 未連携のプロジェクトへの接続は今までどおり通る
     let token = reuse_token(app, &empty, source_row.id).await;
     assert_eq!(
@@ -3645,4 +3667,70 @@ async fn project_admin_disconnect_scenarios(app: &mut TestApp, mock_server: &Moc
         app.cleanup_user(user.id).await;
     }
     app.reset_session_client();
+}
+
+/// GitHub App 未設定の環境では 404 ではなく 503 (`feature-disabled`) を返す（TASK-30）。
+/// 修正前の main では `require_github_app()` が `AppError::NotFound` (404) を返すため fail する。
+#[serial_test::serial]
+#[tokio::test]
+async fn github_app_disabled_returns_503() {
+    async fn assert_disabled(response: reqwest::Response, label: &str, expect_no_store: bool) {
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{label}: expected 503 Service Unavailable"
+        );
+        assert!(
+            response.headers().get("retry-after").is_none(),
+            "{label}: Retry-After must not be set"
+        );
+        if expect_no_store {
+            let cache_control = response
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                cache_control,
+                Some("no-store"),
+                "{label}: Cache-Control must be no-store"
+            );
+        }
+        let body: serde_json::Value = response.json().await.expect("error json body");
+        assert_eq!(
+            body,
+            serde_json::json!({ "message": "feature-disabled" }),
+            "{label}: unexpected response body"
+        );
+    }
+
+    let mut app = TestApp::new_without_github().await;
+
+    // 署名検証より先に未設定で 503 になる。
+    let webhook = app
+        .post_json("/v1/github/webhook", serde_json::json!({}))
+        .await;
+    assert_disabled(webhook, "POST /v1/github/webhook", false).await;
+
+    let user = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(user.id).await;
+    app.login_session(&user.email, &user.password).await;
+
+    let integration = app.get_with_session(&integration_path(&tp)).await;
+    assert_disabled(integration, "GET /github/integration", false).await;
+
+    let install = app.get_with_session(&install_path(&tp)).await;
+    assert_disabled(install, "GET /github/install", false).await;
+
+    let callback = app
+        .get_with_session(&callback_path("unused-state", 12345))
+        .await;
+    assert_disabled(callback, "GET /v1/github/callback", false).await;
+
+    let sha = "a".repeat(40);
+    let snippet_url =
+        format!("/v1/github/snippet?owner=acme&repo=demo&sha={sha}&path=src/lib.rs&start=1&end=5");
+    let snippet = app.get_with_session(&snippet_url).await;
+    assert_disabled(snippet, "GET /v1/github/snippet", true).await;
+
+    app.cleanup_user(user.id).await;
 }

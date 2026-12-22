@@ -22,6 +22,8 @@ type MockState = {
   canManage?: boolean;
   /** 400 以上を設定すると GET /github/integration が失敗する */
   integrationStatus?: number;
+  /** GET /github/integration が失敗するときの message（省略時は 'error'） */
+  integrationMessage?: string;
   /** 400 以上を設定すると GET /github/install が失敗する */
   installStatus?: number;
   /** 400 以上を設定すると DELETE /github/integration が失敗する */
@@ -48,6 +50,8 @@ type MockState = {
   reuseStatus?: number;
   /** このトークンの GET /github/repositories だけ、response が解決するまで返さない */
   holdRepositories?: { token: string; response: Promise<Response> };
+  /** GET /github/install を、この Promise が解決するまで返さない */
+  holdInstall?: Promise<Response>;
   /** POST /github/connect を、この Promise が解決するまで返さない */
   holdConnect?: Promise<Response>;
   /** POST /github/reuse を、この Promise が解決するまで返さない */
@@ -141,6 +145,7 @@ function stubFetch(state: MockState) {
     const pathname = new URL(url, 'http://localhost').pathname;
 
     if (method === 'GET' && pathname.endsWith('/github/install')) {
+      if (state.holdInstall) return state.holdInstall;
       if (state.installStatus) return jsonResponse({ message: 'error' }, state.installStatus);
       return jsonResponse({ url: INSTALL_URL });
     }
@@ -165,7 +170,10 @@ function stubFetch(state: MockState) {
     }
     if (method === 'GET' && pathname.endsWith('/github/integration')) {
       if (state.integrationStatus)
-        return jsonResponse({ message: 'error' }, state.integrationStatus);
+        return jsonResponse(
+          { message: state.integrationMessage ?? 'error' },
+          state.integrationStatus,
+        );
       return jsonResponse(
         state.connected
           ? {
@@ -655,10 +663,11 @@ describe('IntegrationsSection', () => {
     expect(assignSpy).toHaveBeenCalledWith(INSTALL_URL);
   });
 
-  it('インストール URL の取得に失敗したらエラーを表示する', async () => {
-    stubFetch({ connected: false, installStatus: 500 });
+  it('インストール URL の取得に失敗したらエラーを表示し、連携完了を観測したら解除後も残さない', async () => {
+    const state: MockState = { connected: false, installStatus: 500 };
+    stubFetch(state);
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
-    mountSection();
+    const { queryClient } = mountSection();
     await flushPromises();
 
     clickBodyButton('連携する');
@@ -669,6 +678,73 @@ describe('IntegrationsSection', () => {
     expect(document.body.textContent).toContain('GitHub のインストール URL を取得できませんでした');
     expect(assignSpy).not.toHaveBeenCalled();
     // 失敗後は再度押せる
+    expect(bodyButton('別の GitHub アカウント・組織を追加')?.disabled).toBe(false);
+
+    // 未連携のまま再取得されても最新の失敗は消えない
+    await queryClient.refetchQueries();
+    await flushPromises();
+    expect(document.body.textContent).toContain('GitHub のインストール URL を取得できませんでした');
+
+    // 別タブ等で連携が完了した
+    state.connected = true;
+    await queryClient.refetchQueries();
+    await flushPromises();
+    expect(bodyButton('連携を解除')).toBeTruthy();
+    expect(document.body.textContent).not.toContain(
+      'GitHub のインストール URL を取得できませんでした',
+    );
+
+    // その後に解除されても古いエラーは戻らない
+    state.connected = false;
+    await queryClient.refetchQueries();
+    await flushPromises();
+    expect(bodyButton('連携する')).toBeTruthy();
+    expect(document.body.textContent).not.toContain(
+      'GitHub のインストール URL を取得できませんでした',
+    );
+
+    // 解除後の新しい試行が失敗すれば再び表示される
+    clickBodyButton('別の GitHub アカウント・組織を追加');
+    await flushPromises();
+    expect(document.body.textContent).toContain('GitHub のインストール URL を取得できませんでした');
+  });
+
+  it('連携完了前に開始したインストール URL 取得が遅延して失敗してもエラーを出さない', async () => {
+    let releaseInstall!: (response: Response) => void;
+    const state: MockState = {
+      connected: false,
+      holdInstall: new Promise((resolve) => {
+        releaseInstall = resolve;
+      }),
+    };
+    stubFetch(state);
+    const { queryClient } = mountSection();
+    await flushPromises();
+
+    clickBodyButton('連携する');
+    await flushPromises();
+    clickBodyButton('別の GitHub アカウント・組織を追加');
+    await flushPromises();
+    expect(bodyButton('接続中…')?.disabled).toBe(true);
+
+    // 応答を待つ間に別タブ等で連携・解除が起きた
+    state.connected = true;
+    await queryClient.refetchQueries();
+    await flushPromises();
+    expect(bodyButton('連携を解除')).toBeTruthy();
+
+    state.connected = false;
+    await queryClient.refetchQueries();
+    await flushPromises();
+    expect(bodyButton('連携する')).toBeTruthy();
+
+    // 連携前の試行が遅れて失敗してもエラーは出さず、処理中状態は解除される
+    releaseInstall(jsonResponse({ message: 'error' }, 500));
+    await flushPromises();
+
+    expect(document.body.textContent).not.toContain(
+      'GitHub のインストール URL を取得できませんでした',
+    );
     expect(bodyButton('別の GitHub アカウント・組織を追加')?.disabled).toBe(false);
   });
 
@@ -1017,6 +1093,25 @@ describe('IntegrationsSection', () => {
     // 消えている相手にはできない「アンインストールしてから」を促さない
     expect(document.body.textContent).not.toContain('一度アンインストール');
     expect(bodyButton('連携する')).toBeTruthy();
+  });
+
+  it('別のホストと連携済みで戻されたら、先に解除するよう案内する', async () => {
+    stubFetch({ connected: false });
+    mountSection({ callbackError: 'integration_already_connected' });
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('このプロジェクトはすでに連携しています');
+  });
+
+  it.each([
+    ['installation_missing', 'GitHub からインストールの情報が届きませんでした'],
+    ['internal_error', '連携の処理中にエラーが発生しました'],
+  ])('%s で戻されたら理由を出す', async (reason, message) => {
+    stubFetch({ connected: false });
+    mountSection({ callbackError: reason });
+    await flushPromises();
+
+    expect(document.body.textContent).toContain(message);
   });
 
   describe('連携を変えられない人（can_manage: false）', () => {
@@ -1827,17 +1922,62 @@ describe('Forgejo の連携カード', () => {
   });
 
   it.each([
-    { status: 404, githubError: false },
-    { status: 500, githubError: true },
-  ])('GitHub の取得が $status でも Forgejo のカードを出す', async ({ status, githubError }) => {
-    stubFetch({ connected: false, integrationStatus: status, forgejo: { connected: false } });
-    mountSection();
-    await flushPromises();
+    { label: '404（旧未設定応答）', status: 404, message: undefined, githubError: false },
+    {
+      label: '503 feature-disabled（未設定）',
+      status: 503,
+      message: 'feature-disabled',
+      githubError: false,
+    },
+    {
+      label: '503 その他（一時障害）',
+      status: 503,
+      message: 'service-unavailable',
+      githubError: true,
+    },
+    {
+      label: '500 feature-disabled（サーバー障害）',
+      status: 500,
+      message: 'feature-disabled',
+      githubError: true,
+    },
+    { label: '500（サーバー障害）', status: 500, message: undefined, githubError: true },
+  ])(
+    'GitHub の取得が $label でも Forgejo のカードを出す',
+    async ({ status, message, githubError }) => {
+      const state: MockState = {
+        connected: false,
+        integrationStatus: status,
+        integrationMessage: message,
+        forgejo: { connected: false },
+      };
+      stubFetch(state);
+      mountSection();
+      await flushPromises();
 
-    expect(forgejoButton('連携する')).toBeTruthy();
-    // GitHub App を設定していない環境（404）は GitHub の欄ごと出さない
-    expect(document.body.textContent?.includes('連携状態を取得できませんでした')).toBe(githubError);
-  });
+      const githubCard = () =>
+        [...document.body.querySelectorAll('p')]
+          .find((p) => p.textContent?.trim() === 'GitHub')
+          ?.closest('.rounded-\\[10px\\]');
+
+      expect(forgejoButton('連携する')).toBeTruthy();
+      expect(document.body.textContent?.includes('連携状態を取得できませんでした')).toBe(
+        githubError,
+      );
+      if (githubError) {
+        expect(bodyButton('再試行')).toBeTruthy();
+        state.integrationStatus = undefined;
+        state.integrationMessage = undefined;
+        clickBodyButton('再試行');
+        await flushPromises();
+        expect(document.body.textContent).not.toContain('連携状態を取得できませんでした');
+        expect(githubCard()).toBeTruthy();
+      } else {
+        expect(githubCard()).toBeUndefined();
+        expect(bodyButton('再試行')).toBeUndefined();
+      }
+    },
+  );
 
   it('「連携する」でインスタンスを渡して Forgejo の認可画面へ進む', async () => {
     const fetchMock = stubFetch({ connected: false, forgejo: { connected: false } });

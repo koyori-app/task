@@ -4,12 +4,12 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors};
 use payload::statuses::*;
 
 #[axum::debug_handler]
@@ -57,7 +57,9 @@ pub async fn list_statuses(
     request_body = CreateStatusRequest,
     responses(
         (status = 201, description = "作成されたステータス", body = ProjectStatusResponse),
+        (status = 409, description = "同じ名前のステータスがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn create_status(
@@ -91,7 +93,9 @@ pub async fn create_status(
     request_body = UpdateStatusRequest,
     responses(
         (status = 200, description = "更新後のステータス", body = ProjectStatusResponse),
+        (status = 409, description = "変更後の名前のステータスがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn update_status(
@@ -176,14 +180,12 @@ pub async fn delete_status(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// 完了が変わったタスクの書き戻しのジョブを、確定の後に積む（失敗はスイープに任せる）
+/// 完了が変わったタスクの書き戻しのジョブを、確定の後にまとめて積む（失敗はスイープに任せる）
 async fn enqueue_pushes(state: &AppState, task_ids: Vec<Uuid>) {
-    for task_id in task_ids {
-        job::github_issue_sync::enqueue_push_best_effort(
-            &state.github_issue_sync_storage,
-            &state.settings,
-            task_id,
-        )
-        .await;
-    }
+    job::github_issue_sync::enqueue_pushes_best_effort(
+        &state.github_issue_sync_storage,
+        &state.settings,
+        task_ids,
+    )
+    .await;
 }

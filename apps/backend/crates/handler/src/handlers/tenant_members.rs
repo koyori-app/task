@@ -6,7 +6,7 @@ use axum::{
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
@@ -14,7 +14,7 @@ use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::admin_audit::audit_origin;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors};
 use entity::{scopes::Scope, tenant_members::TenantRole};
 use payload::tenant_members::*;
 use payload::tenants::TenantMembershipKind;
@@ -99,6 +99,7 @@ pub async fn get_user_profile(
     request_body = AddTenantMemberRequest,
     responses(
         (status = 201, description = "追加されたメンバー", body = TenantMemberResponse),
+        (status = 400, description = "Bot に許されない強さのロール（`bot-role-too-strong`）か、Owner のロール（`owner-role-not-assignable`）を指定した", body = ServerError),
         (status = 409, description = "既にメンバーとして登録済み", body = ServerError),
         CrudErrors,
     )
@@ -150,6 +151,7 @@ pub async fn add_member(
     responses(
         (status = 200, description = "変更後のメンバー", body = TenantMemberResponse),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn update_member(

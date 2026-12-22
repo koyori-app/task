@@ -1,6 +1,7 @@
 //! ドキュメントの変更履歴（版）。ファイル本文を書くのと同じトランザクションで残す。
 //! 規則は docs/dev/design/document-collab.md の「版」。
 
+use crate::db_handle::DbConn;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -157,10 +158,8 @@ async fn prune<C: ConnectionTrait>(txn: &C, file_id: Uuid) -> Result<(), AppErro
 }
 
 /// 新しい順
-pub async fn list<C: ConnectionTrait>(
-    conn: &C,
-    file_id: Uuid,
-) -> Result<Vec<RevisionMeta>, AppError> {
+pub async fn list<C: DbConn>(conn: &C, file_id: Uuid) -> Result<Vec<RevisionMeta>, AppError> {
+    let conn = conn.conn();
     Ok(drive_file_revisions::Entity::find()
         .select_only()
         .column(drive_file_revisions::Column::Id)
@@ -177,11 +176,12 @@ pub async fn list<C: ConnectionTrait>(
         .await?)
 }
 
-pub async fn get<C: ConnectionTrait>(
+pub async fn get<C: DbConn>(
     conn: &C,
     file_id: Uuid,
     revision_id: Uuid,
 ) -> Result<Option<drive_file_revisions::Model>, AppError> {
+    let conn = conn.conn();
     Ok(drive_file_revisions::Entity::find_by_id(revision_id)
         .filter(drive_file_revisions::Column::FileId.eq(file_id))
         .one(conn)

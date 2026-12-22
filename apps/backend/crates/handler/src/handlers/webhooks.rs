@@ -10,13 +10,13 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
 use crate::handlers::project_members::require_project_admin;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use entity::scopes::Scope;
 use payload::webhooks::*;
 
@@ -103,6 +103,7 @@ pub async fn list_webhooks(
     responses(
         (status = 201, description = "作成した Webhook", body = CreateWebhookResponse),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn create_webhook(
@@ -146,6 +147,7 @@ pub async fn create_webhook(
     responses(
         (status = 200, description = "更新後の Webhook", body = WebhookResponse),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn update_webhook(
@@ -209,6 +211,7 @@ pub async fn delete_webhook(
     responses(
         (status = 200, description = "配信履歴", body = [WebhookDeliveryResponse]),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn list_webhook_deliveries(

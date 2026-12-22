@@ -1507,6 +1507,49 @@ async fn reopening_a_deferred_task_clears_assignee_completions() {
     fx.app.cleanup_user(fx.developer.id).await;
 }
 
+/// 既定のステータスが完了の区分なら、完了済みの繰り延べ先タスクを開き直しても完了のまま移るので、
+/// 担当者の完了は消さない（未完了へ戻る対照は `reopening_a_deferred_task_clears_assignee_completions`）。
+#[tokio::test]
+async fn reopening_into_a_done_default_keeps_assignee_completions() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (reviewer_id, developer_id) = (fx.reviewer.id, fx.developer.id);
+    let todo = status_id_of(&fx, "Todo").await;
+
+    let (_, finding_id) = submit_round(&fx, 724, "low", "既定が完了").await;
+    let task_id = deferred_task_of(transition(&fx, &finding_id, "deferred").await).await;
+    require_all_assignees(&fx, task_id, &[(reviewer_id, true), (developer_id, true)]).await;
+    assert_eq!(
+        transition(&fx, &finding_id, "open").await.status(),
+        StatusCode::OK
+    );
+    assert!(task_row(&fx, task_id).await.completed_at.is_some());
+
+    crate::task_update_concurrency_integration::change_category(
+        &fx.app,
+        fx.project_id,
+        todo,
+        "done",
+    )
+    .await
+    .expect("todo becomes done");
+    assert_eq!(
+        deferred_task_of(transition(&fx, &finding_id, "deferred").await).await,
+        task_id
+    );
+    let row = task_row(&fx, task_id).await;
+    assert_eq!(row.status_id, todo);
+    assert!(row.completed_at.is_some(), "完了のまま移る");
+    assert_eq!(
+        completed_assignees(&fx, task_id).await,
+        2,
+        "完了のまま移るので、担当者の完了は消さない"
+    );
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
 /// 指摘ゼロのラウンドも正当（「指摘なし」の記録）。
 #[tokio::test]
 async fn a_round_without_findings_is_valid() {

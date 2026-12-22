@@ -65,12 +65,8 @@ pub enum RegisterErrors {
 }
 
 #[derive(IntoResponses)]
+/// 400 の理由はこの API に固有なので、`verify_email` の宣言に直接書く。
 pub enum VerifyEmailErrors {
-    #[response(
-        status = 400,
-        description = "認証用リンクが無効か、または有効期限切れです"
-    )]
-    InvalidToken(#[to_schema] ServerError),
     #[response(
         status = 500,
         description = "サーバー側で問題が発生しました。時間をおいて再度お試しください"
@@ -135,6 +131,13 @@ pub enum DesktopAuthTokenErrors {
 )]
 pub struct InternalOnlyError(#[to_schema] ServerError);
 
+#[derive(IntoResponses)]
+#[response(
+    status = 503,
+    description = "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）"
+)]
+pub struct GithubAppDisabled(#[to_schema] ServerError);
+
 /// テナント作成専用のエラー。`display_id` の重複で 409 を返し得るため
 /// `CrudErrors` から 404 を除き 409 を足した形状。
 #[derive(IntoResponses)]
@@ -151,6 +154,19 @@ pub enum TenantCreateErrors {
     )]
     Internal(#[to_schema] ServerError),
 }
+
+/// `Valid` の検証に落ちた 400。拒否は `middlewares::input_rejection` が ServerError に揃える。
+#[derive(IntoResponses)]
+#[response(status = 400, description = "入力が検証の規則を満たしていません")]
+pub struct InvalidInputError(#[to_schema] ServerError);
+
+/// `Valid` の検証に加えて、service も `AppError` の 400 を返す API 用。
+#[derive(IntoResponses)]
+#[response(
+    status = 400,
+    description = "入力が不正です（検証の規則を満たさない、または内容が受け付けられない）"
+)]
+pub struct BadInputErrors(#[to_schema] ServerError);
 
 #[derive(IntoResponses)]
 pub enum CrudErrors {
@@ -254,7 +270,7 @@ pub enum ResendVerificationErrors {
 
 #[derive(IntoResponses)]
 pub enum PasswordResetRequestErrors {
-    #[response(status = 400, description = "リクエストが不正です")]
+    #[response(status = 400, description = "メールアドレスの形が正しくありません")]
     BadRequest(#[to_schema] ServerError),
     #[response(status = 429, description = "しばらくしてから再度お試しください")]
     TooManyRequests(#[to_schema] ServerError),
@@ -271,9 +287,8 @@ pub enum PasswordResetVerifyErrors {
 }
 
 #[derive(IntoResponses)]
+/// 400 の理由はこの API に固有なので、`password_reset_complete` の宣言に直接書く。
 pub enum PasswordResetCompleteErrors {
-    #[response(status = 400, description = "リクエストが不正です")]
-    BadRequest(#[to_schema] ServerError),
     #[response(status = 500, description = "サーバー側で問題が発生しました")]
     Internal(#[to_schema] ServerError),
 }
@@ -282,8 +297,6 @@ pub enum PasswordResetCompleteErrors {
 pub enum PasswordChangeErrors {
     #[response(status = 401, description = "ログインが必要です")]
     Unauthorized(#[to_schema] ServerError),
-    #[response(status = 400, description = "リクエストが不正です")]
-    BadRequest(#[to_schema] ServerError),
     #[response(
         status = 429,
         description = "試行が多すぎます。時間をおいて再度お試しください"

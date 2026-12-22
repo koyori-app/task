@@ -438,11 +438,122 @@ struct UpdateTaskArgs {
     /// Label names or UUIDs to remove, keeping the others
     #[serde(alias = "remove_label_ids")]
     remove_labels: Option<Vec<String>>,
+    /// Assignee usernames or user UUIDs to add, keeping the others
+    add_assignees: Option<Vec<String>>,
+    /// Assignee usernames or user UUIDs to remove, keeping the others
+    remove_assignees: Option<Vec<String>>,
     /// true moves the task into the archive, false brings it back
     is_archived: Option<bool>,
+    /// Parent task ref (KEY-N or UUID) in the same project (use clear_parent_task_id to remove it)
+    #[serde(default, deserialize_with = "blank_as_none")]
+    parent_task_id: Option<String>,
+    /// Detach from the parent task
+    clear_parent_task_id: Option<bool>,
     /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
     #[serde(default, deserialize_with = "blank_as_none")]
     tenant: Option<String>,
+}
+
+/// いまの担当者（タスクの応答の `assignees` の 1 件）
+struct CurrentAssignee {
+    user_id: Uuid,
+    username: String,
+    role: String,
+}
+
+/// タスクの応答から、いまの担当者を並びの順に取り出す
+fn current_assignees(task: &Value) -> Result<Vec<CurrentAssignee>, ToolFailure> {
+    let malformed = || ToolFailure::new("The task response has no readable assignees");
+    task["assignees"]
+        .as_array()
+        .ok_or_else(malformed)?
+        .iter()
+        .map(|assignee| {
+            let user_id = assignee["user"]["id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .ok_or_else(malformed)?;
+            Ok(CurrentAssignee {
+                user_id,
+                username: assignee["user"]["username"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                role: assignee["role"].as_str().ok_or_else(malformed)?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// 担当者の差分を、更新 API が受ける置き換えの一覧にする。
+///
+/// 残る担当者はいまの役割のまま、いまの順で並べ、足す人をその後ろに渡した順で並べる。
+/// 同じ人を足しも外しもしたときは、ラベルと同じく外す方を優先する。API の置き換えは
+/// 残る担当者の行に触れないので、役割と自分の分の完了も残る
+fn replaced_assignees(
+    current: &[CurrentAssignee],
+    add: &[Uuid],
+    remove: &[Uuid],
+) -> Vec<AssigneeInput> {
+    let mut assignees: Vec<AssigneeInput> = current
+        .iter()
+        .filter(|assignee| !remove.contains(&assignee.user_id))
+        .map(|assignee| AssigneeInput {
+            user_id: assignee.user_id,
+            role: assignee.role.clone(),
+        })
+        .collect();
+    for &user_id in add {
+        if remove.contains(&user_id) || assignees.iter().any(|kept| kept.user_id == user_id) {
+            continue;
+        }
+        assignees.push(AssigneeInput {
+            user_id,
+            role: ASSIGNEE_ROLE.to_string(),
+        });
+    }
+    assignees
+}
+
+/// いまの担当者から名前で 1 人を選ぶ。居なければ `None`。
+/// 同名を許すので、足す側と同じ規則（`pick_named`）で選び、決まらなければ UUID を求める
+fn current_assignee_named(
+    current: &[CurrentAssignee],
+    name: &str,
+) -> Result<Option<Uuid>, ToolFailure> {
+    if !current
+        .iter()
+        .any(|assignee| assignee.username.eq_ignore_ascii_case(name))
+    {
+        return Ok(None);
+    }
+    let ids: Vec<String> = current
+        .iter()
+        .map(|assignee| assignee.user_id.to_string())
+        .collect();
+    let candidates: Vec<(&str, &str)> = ids
+        .iter()
+        .zip(current)
+        .map(|(id, assignee)| (id.as_str(), assignee.username.as_str()))
+        .collect();
+    const KIND: &str = "Assignee";
+    resolve::listed_uuid(KIND, resolve::pick_named(KIND, name, &candidates)?).map(Some)
+}
+
+/// 外す担当者の ID。いまの担当者から先に名前で引くので、プロジェクトを抜けて
+/// 担当できる人の一覧に無くなった人も名前で外せる
+async fn assignee_to_remove(
+    names: &mut resolve::ProjectNames<'_>,
+    current: &[CurrentAssignee],
+    value: &str,
+) -> Result<Uuid, ToolFailure> {
+    if let Ok(uuid) = Uuid::parse_str(value) {
+        return Ok(uuid);
+    }
+    if let Some(id) = current_assignee_named(current, value)? {
+        return Ok(id);
+    }
+    names.user(value).await
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -513,6 +624,28 @@ impl TaskPath {
         ];
         segments.extend_from_slice(tail);
         segments
+    }
+
+    /// 同じプロジェクトの別タスクの UUID。UUID はそのまま使い、何も呼ばない。`KEY-N` は
+    /// このタスクのプロジェクトの中で引く（別のプロジェクトのキーは API が 404 で断る）。
+    /// プロジェクトの一覧を引かないので、`read:project` は要らない
+    pub(super) async fn resolve_sibling_id(
+        &self,
+        api: &InnerApi,
+        field: &str,
+        reference: &str,
+    ) -> Result<Uuid, ToolFailure> {
+        let resolve::TaskRef::Seq { task_id, .. } = resolve::parse_task_ref(reference)? else {
+            return parse_uuid(field, reference);
+        };
+        let other = TaskPath {
+            tenant_id: self.tenant_id.clone(),
+            project_id: self.project_id.clone(),
+            // キーは大文字と数字だけ。API は綴りで照合するので、小文字で渡されても通るように揃える
+            task_id: task_id.to_ascii_uppercase(),
+        };
+        let found = api.get(&other.segments(&[]), &[]).await?;
+        parse_uuid(field, found["id"].as_str().unwrap_or_default())
     }
 }
 
@@ -679,6 +812,12 @@ impl TaskMcp {
         parts: &Parts,
         args: UpdateTaskArgs,
     ) -> Result<Value, ToolFailure> {
+        let clear_parent_task_id = args.clear_parent_task_id.unwrap_or(false);
+        let parent_ref = args.parent_task_id.filter(|_| !clear_parent_task_id);
+        // 参照の形の誤りは、何も呼ぶ前に返す
+        if let Some(parent) = parent_ref.as_deref() {
+            resolve::parse_task_ref(parent)?;
+        }
         let api = self.inner(parts)?;
         let path = TaskPath::resolve(
             &api,
@@ -687,6 +826,13 @@ impl TaskMcp {
             args.project.as_deref(),
         )
         .await?;
+        let parent_task_id = match parent_ref.as_deref() {
+            Some(parent) => Some(
+                path.resolve_sibling_id(&api, "parent_task_id", parent)
+                    .await?,
+            ),
+            None => None,
+        };
         let status_id = resolve_status(
             &api,
             &path.tenant_id,
@@ -699,6 +845,24 @@ impl TaskMcp {
         let remove_label_ids = names
             .labels(&args.remove_labels.unwrap_or_default())
             .await?;
+        let add_assignees = args.add_assignees.unwrap_or_default();
+        let remove_assignees = args.remove_assignees.unwrap_or_default();
+        // 更新 API は担当者を置き換えで受けるので、いまの担当者を読んで差分を当てる。
+        // 読んでから送るまでの間に画面などで足された担当者は、この置き換えで外れる
+        let assignees = if add_assignees.is_empty() && remove_assignees.is_empty() {
+            None
+        } else {
+            let current = current_assignees(&api.get(&path.segments(&[]), &[]).await?)?;
+            let mut add = Vec::with_capacity(add_assignees.len());
+            for value in &add_assignees {
+                add.push(names.user(value).await?);
+            }
+            let mut remove = Vec::with_capacity(remove_assignees.len());
+            for value in &remove_assignees {
+                remove.push(assignee_to_remove(&mut names, &current, value).await?);
+            }
+            Some(replaced_assignees(&current, &add, &remove))
+        };
 
         // 指定の無い項目は `None` / 既定値のまま送る。API は `None` を「変更なし」と読む
         // （CLI の `update_request` と同じ送り方）
@@ -709,8 +873,8 @@ impl TaskMcp {
             status_id,
             priority: None,
             progress_pct: args.progress_pct,
-            parent_task_id: None,
-            clear_parent_task_id: false,
+            parent_task_id,
+            clear_parent_task_id,
             milestone_id: None,
             clear_milestone_id: false,
             task_type_id: None,
@@ -730,7 +894,7 @@ impl TaskMcp {
             label_ids: None,
             add_label_ids,
             remove_label_ids,
-            assignees: None,
+            assignees,
             custom_field_values: None,
         })?;
         set_priority(&mut body, args.priority);
@@ -1065,6 +1229,113 @@ mod tests {
         .unwrap();
         assert_eq!(args.add_labels, Some(vec!["a".to_string()]));
         assert_eq!(args.remove_labels, Some(vec!["b".to_string()]));
+    }
+
+    fn pairs(assignees: &[AssigneeInput]) -> Vec<(Uuid, &str)> {
+        assignees
+            .iter()
+            .map(|assignee| (assignee.user_id, assignee.role.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn assignee_changes_keep_the_others_and_their_roles() {
+        let (kept, removed, added) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let current = [
+            CurrentAssignee {
+                user_id: kept,
+                username: "kept".into(),
+                role: "reviewer".into(),
+            },
+            CurrentAssignee {
+                user_id: removed,
+                username: "removed".into(),
+                role: "assignee".into(),
+            },
+        ];
+        // 足す人の重複と、すでに担当の人は 1 人に数える
+        let replaced = replaced_assignees(&current, &[added, kept, added], &[removed]);
+        assert_eq!(
+            pairs(&replaced),
+            vec![(kept, "reviewer"), (added, ASSIGNEE_ROLE)]
+        );
+
+        // 足しも外しもした人は外れる（ラベルと同じ）
+        let replaced = replaced_assignees(&current, &[added], &[added, kept]);
+        assert_eq!(pairs(&replaced), vec![(removed, "assignee")]);
+    }
+
+    #[test]
+    fn assignee_to_remove_prefers_the_exact_name_and_rejects_ambiguity() {
+        let assignee = |username: &str| CurrentAssignee {
+            user_id: Uuid::new_v4(),
+            username: username.into(),
+            role: "assignee".into(),
+        };
+
+        // 大文字小文字だけが違う 2 人は、並びによらず完全一致の人を選ぶ
+        let current = [assignee("Alice"), assignee("alice")];
+        for expected in &current {
+            assert_eq!(
+                current_assignee_named(&current, &expected.username).unwrap(),
+                Some(expected.user_id)
+            );
+        }
+        let failure = current_assignee_named(&current, "ALICE").unwrap_err();
+        assert!(failure.message.contains("specify a UUID"));
+
+        // 同名の 2 人は、どちらも候補に挙げて UUID を求める
+        let current = [assignee("alice"), assignee("alice")];
+        let failure = current_assignee_named(&current, "alice").unwrap_err();
+        for candidate in &current {
+            assert!(failure.message.contains(&candidate.user_id.to_string()));
+        }
+
+        // 1 人に決まるなら大文字小文字は問わない。居なければ担当できる人の一覧へ回す
+        let current = [assignee("alice"), assignee("bob")];
+        assert_eq!(
+            current_assignee_named(&current, "ALICE").unwrap(),
+            Some(current[0].user_id)
+        );
+        assert_eq!(current_assignee_named(&current, "carol").unwrap(), None);
+    }
+
+    #[test]
+    fn current_assignees_are_read_from_the_task_response() {
+        let id = Uuid::new_v4();
+        let task = json!({
+            "assignees": [
+                { "role": "assignee", "user": { "id": id.to_string(), "username": "yupix" }, "completed_at": null },
+            ],
+        });
+        let current = current_assignees(&task).unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].user_id, id);
+        assert_eq!(current[0].username, "yupix");
+        assert_eq!(current[0].role, "assignee");
+
+        assert!(current_assignees(&json!({})).is_err());
+    }
+
+    #[test]
+    fn update_task_accepts_a_parent_and_a_clear_flag() {
+        let args: UpdateTaskArgs = serde_json::from_value(json!({
+            "task": "KEY-1",
+            "parent_task_id": "",
+            "clear_parent_task_id": true,
+        }))
+        .unwrap();
+        assert_eq!(args.parent_task_id, None);
+        assert_eq!(args.clear_parent_task_id, Some(true));
+
+        let args: UpdateTaskArgs = serde_json::from_value(json!({
+            "task": "KEY-1",
+            "parent_task_id": "KEY-2",
+            "clear_parent_task_id": false,
+        }))
+        .unwrap();
+        assert_eq!(args.parent_task_id.as_deref(), Some("KEY-2"));
+        assert_eq!(args.clear_parent_task_id, Some(false));
     }
 
     #[test]

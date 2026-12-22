@@ -6,18 +6,17 @@ use axum::{
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use chrono::Utc;
-use sea_orm::ActiveValue::Set;
-use sea_orm::prelude::Uuid;
 use serde::Serialize;
+use uuid::Uuid;
 use webauthn_rs::prelude::{
     CredentialID, DiscoverableKey, Passkey, PublicKeyCredential, RegisterPublicKeyCredential,
     WebauthnError,
 };
 
 use crate::AppState;
+use crate::error::ServerError;
 use crate::extractors::CurrentUser;
-use crate::openapi::SessionAuthErrors;
+use crate::openapi::{BadInputErrors, InvalidInputError, SessionAuthErrors};
 use entity::passkeys as passkey_entity;
 use payload::passkeys::*;
 use service::auth::AuthError;
@@ -25,10 +24,10 @@ use service::email::normalize_email;
 use service::login_session::establish_full_session;
 use service::passkey_challenges;
 use service::passkeys::{
-    MAX_PASSKEYS_PER_USER, client_data_is_same_origin, count_user_passkeys, credential_id_len_ok,
-    find_by_credential_id, insert_passkey_under_user_lock, load_passkey_login_user,
-    load_user_passkeys, model_to_passkey, passkey_to_model_fields, passkeys_for_email_auth,
-    update_passkey_after_authentication,
+    MAX_PASSKEYS_PER_USER, NewPasskey, client_data_is_same_origin, count_user_passkeys,
+    credential_id_len_ok, find_by_credential_id, insert_passkey_under_user_lock,
+    load_passkey_login_user, load_user_passkeys, model_to_passkey, passkey_to_model_fields,
+    passkeys_for_email_auth, update_passkey_after_authentication,
 };
 use service::reauth::{mark_reauthed, require_recent_auth};
 
@@ -75,6 +74,7 @@ fn challenge_response(
     description = "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",
     responses(
         (status = 200, description = "PublicKeyCredentialCreationOptions (WebAuthn JSON)"),
+        (status = 409, description = "別の登録が進行中（`passkey-registration-in-progress`）か、パスキーが上限の数に達している（`passkey-limit-exceeded`）", body = ServerError),
         SessionAuthErrors,
     )
 )]
@@ -155,7 +155,9 @@ pub async fn registration_start(
     request_body = PasskeyRegistrationFinishRequest,
     responses(
         (status = 201, description = "登録完了"),
+        (status = 409, description = "パスキーが上限の数に達している（`passkey-limit-exceeded`）", body = ServerError),
         SessionAuthErrors,
+        BadInputErrors,
     )
 )]
 pub async fn registration_finish(
@@ -228,21 +230,15 @@ pub async fn registration_finish(
         release_lock().await;
         return Err(AuthError::BadRequest);
     }
-    let now = Utc::now();
-
     let insert_result = insert_passkey_under_user_lock(
         &state.db,
         user.id,
-        passkey_entity::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            user_id: Set(user.id),
-            credential_id: Set(credential_id),
-            public_key: Set(public_key),
-            aaguid: Set(aaguid),
-            sign_count: Set(sign_count),
-            name: Set(payload.name),
-            last_used_at: Set(None),
-            created_at: Set(now.into()),
+        NewPasskey {
+            credential_id,
+            public_key,
+            aaguid,
+            sign_count,
+            name: payload.name,
         },
     )
     .await;
@@ -265,6 +261,7 @@ pub async fn registration_finish(
     responses(
         (status = 200, description = "PublicKeyCredentialRequestOptions (WebAuthn JSON) + challenge_id"),
         SessionAuthErrors,
+        InvalidInputError,
     )
 )]
 pub async fn authentication_start(
@@ -426,12 +423,14 @@ pub async fn list_passkeys(
 #[utoipa::path(
     patch,
     path = "/passkeys/{id}",
+    params(("id" = Uuid, Path, description = "パスキーID")),
     tag = "Auth",
     summary = "パスキー名変更",
     request_body = PasskeyRenameRequest,
     responses(
         (status = 204, description = "更新完了"),
         SessionAuthErrors,
+        InvalidInputError,
     )
 )]
 pub async fn rename_passkey(
@@ -449,6 +448,7 @@ pub async fn rename_passkey(
 #[utoipa::path(
     delete,
     path = "/passkeys/{id}",
+    params(("id" = Uuid, Path, description = "パスキーID")),
     tag = "Auth",
     summary = "パスキー削除",
     description = "直近の本人確認（再認証）が要る。無ければ 403（`reauth-required`）。",

@@ -67,6 +67,11 @@ const CALLBACK_ERRORS: Record<string, string> = {
   authorization_denied: 'GitHub での確認を完了できませんでした。もう一度お試しください。',
   no_installations:
     'あなたの GitHub アカウントから使えるインストールがありません。「別の GitHub アカウント・組織を追加」からインストールしてください。',
+  integration_already_connected:
+    'このプロジェクトはすでに連携しています。別のホストと連携している場合は、先にその連携を解除してください。',
+  installation_missing:
+    'GitHub からインストールの情報が届きませんでした。「別の GitHub アカウント・組織を追加」から、もう一度インストールしてください。',
+  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
 };
 
 // callback が付けた値は、読んだらすぐ URL から落とす（下の clearCallbackQuery）。
@@ -140,6 +145,18 @@ const integration = computed(() => integrationQuery.data.value);
 
 function isNotFound(error: unknown): boolean {
   return error instanceof OpenApiVueQueryError && error.response?.status === 404;
+}
+
+function isGithubAppDisabled(error: unknown): boolean {
+  if (isNotFound(error)) return true;
+  if (!(error instanceof OpenApiVueQueryError) || error.response?.status !== 503) return false;
+  const body = error.error;
+  return (
+    typeof body === 'object' &&
+    body !== null &&
+    'message' in body &&
+    (body as { message?: unknown }).message === 'feature-disabled'
+  );
 }
 
 // Forgejo を設定していない環境では 404 になり、カードを出さない
@@ -363,8 +380,23 @@ watch(
   () => resetImportState(),
 );
 
+let installGeneration = 0;
+
+// 別タブ等で連携が完了した時点で古いインストール失敗を破棄する。
+// 解除後に古いエラーが戻ることと、連携前に開始した失敗応答が遅れて表示されるのを防ぐ
+watch(
+  () => integration.value?.connected,
+  (connected) => {
+    if (connected) {
+      installGeneration += 1;
+      installError.value = null;
+    }
+  },
+);
+
 async function startInstall() {
   if (!canManage.value) return;
+  const generation = installGeneration;
   installError.value = null;
   installPending.value = true;
   try {
@@ -375,7 +407,9 @@ async function startInstall() {
     // GitHub App のインストール画面（外部 URL）へ遷移する
     window.location.assign(data.url);
   } catch {
-    installError.value = 'GitHub のインストール URL を取得できませんでした';
+    if (generation === installGeneration) {
+      installError.value = 'GitHub のインストール URL を取得できませんでした';
+    }
     installPending.value = false;
   }
 }
@@ -645,8 +679,8 @@ async function confirmDisconnect() {
       連携状態を読み込み中…
     </p>
 
-    <!-- GitHub App を設定していない環境は 404。GitHub の欄ごと出さない -->
-    <template v-else-if="isNotFound(integrationQuery.error.value)" />
+    <!-- GitHub App を設定していない環境は 503（feature-disabled、旧 404）。GitHub の欄ごと出さない -->
+    <template v-else-if="isGithubAppDisabled(integrationQuery.error.value)" />
 
     <div v-else-if="integrationQuery.isError.value" class="flex items-center gap-3">
       <p role="alert" class="text-sm text-destructive">連携状態を取得できませんでした</p>
@@ -936,7 +970,7 @@ async function confirmDisconnect() {
       </p>
     </div>
 
-    <!-- GitHub の取得の成否（未設定の 404 や一時的な障害）に関わらず出す -->
+    <!-- GitHub の取得の成否（未設定の 503 / 旧 404 や一時的な障害）に関わらず出す -->
     <ForgejoIntegrationCard
       v-if="forgejoIntegration"
       class="mt-3"

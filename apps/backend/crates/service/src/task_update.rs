@@ -1,5 +1,6 @@
 //! タスクの更新（単体・一括の 1 件）。
 
+use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
@@ -168,7 +169,27 @@ async fn is_ancestor_of<C: ConnectionTrait>(
 
 /// タスクを 1 件更新する。戻り値の bool は「Issue への書き戻しの印を立てた」
 /// （呼び出し側がコミット後にジョブを積む）。
+///
+/// 親を変える更新は循環の検査のために SERIALIZABLE で走り、重なった更新・削除・改名と直列化の失敗（40001）や
+/// デッドロック（40P01）になりうる。そのときは全部巻き戻して最初からやり直す（書き込みは確定した 1 回分だけ残る）
 pub async fn update_task(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    task_id: Uuid,
+    actor_id: Uuid,
+    payload: &UpdateTaskRequest,
+) -> Result<(tasks::Model, bool), AppError> {
+    let db = db.conn();
+    let once = || update_task_once(db, tenant_id, project_id, task_id, actor_id, payload);
+    if payload.clear_parent_task_id || payload.parent_task_id.is_some() {
+        crate::projects::retry_serializable("change parent task", task_id, once).await
+    } else {
+        once().await
+    }
+}
+
+async fn update_task_once(
     db: &DatabaseConnection,
     tenant_id: Uuid,
     project_id: Uuid,
@@ -191,7 +212,8 @@ pub async fn update_task(
     };
 
     // 付ける種別・マイルストーンの行はタスク行より先に `FOR KEY SHARE` で取る（削除の「消す行 → タスク行」と
-    // 同じ向き。service::task_types の方針）。親を変える SERIALIZABLE の更新では、待った後に 40001 になる
+    // 同じ向き。service::task_types の方針）。親を変える SERIALIZABLE の更新では、待った後に 40001 になり、
+    // やり直して消えていれば 404
     if !payload.clear_task_type_id
         && let Some(type_id) = payload.task_type_id
     {
@@ -246,11 +268,19 @@ pub async fn update_task(
     let existing_soft = task.soft_deadline.map(|dt| dt.with_timezone(&Utc));
     let existing_hard = task.hard_deadline.map(|dt| dt.with_timezone(&Utc));
     if let Some(ref assignees) = payload.assignees {
+        let current = task_assignees::Entity::find()
+            .filter(task_assignees::Column::TaskId.eq(task_id))
+            .all(&txn)
+            .await?;
         for assignee in assignees {
             if assignee.role.is_empty() {
                 return Err(AppError::BadRequest);
             }
-            require_project_access(&txn, tenant_id, project_id, assignee.user_id).await?;
+            // 残る担当者の行には触れないので、確かめるのは新しく足す人だけ。プロジェクトに入れなく
+            // なった人が残っていても、ほかの人を足し外しできる
+            if !current.iter().any(|old| old.user_id == assignee.user_id) {
+                require_project_access(&txn, tenant_id, project_id, assignee.user_id).await?;
+            }
         }
     }
 
@@ -386,17 +416,23 @@ pub async fn update_task(
                 return Err(AppError::BadRequest);
             }
         }
-        task_labels::Entity::delete_many()
-            .filter(task_labels::Column::TaskId.eq(task_id))
-            .exec(&txn)
-            .await?;
-        for lid in unique {
-            task_labels::ActiveModel {
-                task_id: Set(task_id),
-                label_id: Set(lid),
-            }
-            .insert(&txn)
-            .await?;
+        // 残す行には触れない。全部消して入れ直すと、残すラベルの削除の連鎖削除と
+        // 入れ直しの外部キーの検査が互いを待ってデッドロックする（TASK-807）。
+        let before_ids: Vec<Uuid> = before_labels.iter().map(|(id, _)| *id).collect();
+        let removed: Vec<Uuid> = before_ids
+            .iter()
+            .filter(|id| !unique.contains(id))
+            .copied()
+            .collect();
+        if !removed.is_empty() {
+            task_labels::Entity::delete_many()
+                .filter(task_labels::Column::TaskId.eq(task_id))
+                .filter(task_labels::Column::LabelId.is_in(removed))
+                .exec(&txn)
+                .await?;
+        }
+        for lid in unique.into_iter().filter(|id| !before_ids.contains(id)) {
+            insert_task_label(&txn, task_id, lid).await?;
         }
         let after_labels = task_label_entries(&txn, task_id).await?;
         dispatch_label_diff(&txn, &ctx, &before_labels, &after_labels).await?;
@@ -525,15 +561,39 @@ pub async fn update_task(
     Ok((updated, linked))
 }
 
+/// タスクにラベルを付ける。存在を確かめた後、挿入までにラベルが削除されて外部キーが弾いたら、
+/// 確かめた時点で無かったときと同じ 400 にする（TASK-808）
+pub(crate) async fn insert_task_label<C: ConnectionTrait>(
+    db: &C,
+    task_id: Uuid,
+    label_id: Uuid,
+) -> Result<(), AppError> {
+    task_labels::ActiveModel {
+        task_id: Set(task_id),
+        label_id: Set(label_id),
+    }
+    .insert(db)
+    .await
+    .map_err(|err| {
+        if common::db::is_postgres_foreign_key_violation(&err, "task_labels_label_id_fkey") {
+            AppError::BadRequest
+        } else {
+            err.into()
+        }
+    })?;
+    Ok(())
+}
+
 /// 一括更新の 1 件ぶん（1 件 1 トランザクション）。戻り値の bool は `update_task` と同じ。
 pub async fn bulk_update_one(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     project_id: Uuid,
     task_id: Uuid,
     user_id: Uuid,
     update: &BulkUpdateFields,
 ) -> Result<bool, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let ctx = TaskEventContext {
         project_id,
@@ -664,12 +724,7 @@ pub async fn bulk_update_one(
                     .await?
                     .is_some();
                 if !exists {
-                    task_labels::ActiveModel {
-                        task_id: Set(task_id),
-                        label_id: Set(lid),
-                    }
-                    .insert(&txn)
-                    .await?;
+                    insert_task_label(&txn, task_id, lid).await?;
                 }
             }
         }

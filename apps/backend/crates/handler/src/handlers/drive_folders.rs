@@ -15,9 +15,9 @@ use entity::scopes::Scope;
 use payload::drive_files::DriveFileResponse;
 use payload::drive_folder_shares::DriveFolderShareResponse;
 use payload::drive_folders::*;
-use sea_orm::prelude::Uuid;
 use service::drive::try_acquire_public_share_request;
 use service::drive_folders;
+use uuid::Uuid;
 
 // --- Folder CRUD ---
 
@@ -63,6 +63,7 @@ pub async fn list_folders(
     responses(
         (status = 201, description = "作成されたフォルダ", body = DriveFolderResponse),
         DriveFolderErrors,
+        crate::openapi::BadInputErrors,
     ),
     security(("bearerAuth" = []))
 )]

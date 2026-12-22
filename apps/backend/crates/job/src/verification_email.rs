@@ -31,16 +31,16 @@ impl VerificationEmailJob {
     }
 }
 
-pub type VerificationEmailStorage = PostgresStorage<VerificationEmailJob>;
+pub type VerificationEmailStorage = crate::JobStorage<VerificationEmailJob>;
 
-pub fn build_storage(pool: &PgPool, _settings: &Settings) -> VerificationEmailStorage {
+pub fn build_storage(pool: &PgPool, _settings: &Settings) -> PostgresStorage<VerificationEmailJob> {
     PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
 /// ワーカーの世代ごとに作り直す（通知の接続は世代ごとに張る）。
 pub fn worker_backend(
-    storage: &VerificationEmailStorage,
+    storage: &PostgresStorage<VerificationEmailJob>,
 ) -> crate::WorkerBackend<VerificationEmailJob> {
     crate::worker_backend(storage, Duration::from_secs(2))
 }
@@ -50,14 +50,14 @@ pub async fn setup(
     settings: &Settings,
 ) -> Result<Arc<VerificationEmailStorage>, anyhow::Error> {
     PostgresStorage::setup(pool).await?;
-    Ok(Arc::new(build_storage(pool, settings)))
+    Ok(Arc::new(crate::JobStorage(build_storage(pool, settings))))
 }
 
 pub async fn enqueue(
     storage: &VerificationEmailStorage,
     job: VerificationEmailJob,
 ) -> Result<(), anyhow::Error> {
-    let mut storage = storage.clone();
+    let mut storage = storage.0.clone();
     storage
         .push_task(crate::new_task(job))
         .await

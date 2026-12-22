@@ -6,13 +6,13 @@ use axum::{
     http::StatusCode,
 };
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::handlers::tasks::resolve_task;
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, InvalidInputError};
 use payload::forge::{
     LinkTaskPullRequestRequest, SetTaskPullRequestRoleRequest, TaskForgePullRequest,
     TaskForgeResponse,
@@ -73,6 +73,7 @@ pub async fn get_task_forge(
         (status = 201, description = "リンクした PR", body = TaskForgePullRequest),
         (status = 409, description = "プロジェクトがどのホストとも連携していない（github-integration-missing）", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn link_task_pull_request(

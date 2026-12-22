@@ -2,6 +2,7 @@
 //!
 //! セッションの操作・リダイレクト・確認メールの enqueue は handler が持つ。
 
+use crate::db_handle::DbConn;
 use auth_core::client::TokenResponse;
 use auth_core::crypto::{decrypt_token, encrypt_token};
 use auth_core::provider::ProviderUserInfo;
@@ -9,8 +10,8 @@ use auth_core::url_guard::normalize_instance_url;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
+    PaginatorTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 use tracing::warn;
 
@@ -30,7 +31,8 @@ pub struct ResolvedOAuthUser {
 }
 
 /// ログイン中の利用者が bot なら断る（bot は OAuth を始められない）。
-pub async fn ensure_not_bot<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<(), OAuthError> {
+pub async fn ensure_not_bot<C: DbConn>(db: &C, user_id: Uuid) -> Result<(), OAuthError> {
+    let db = db.conn();
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -42,10 +44,8 @@ pub async fn ensure_not_bot<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result
 }
 
 /// セッションを確立する利用者を取る。
-pub async fn load_login_user<C: ConnectionTrait>(
-    db: &C,
-    user_id: Uuid,
-) -> Result<users::Model, OAuthError> {
+pub async fn load_login_user<C: DbConn>(db: &C, user_id: Uuid) -> Result<users::Model, OAuthError> {
+    let db = db.conn();
     users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -55,7 +55,7 @@ pub async fn load_login_user<C: ConnectionTrait>(
 /// 再認証の照合。結んである連携が本人の物と照合できたら、交換したトークンをその行へ保存する。
 /// 照合が違えば行に触らず [`OAuthError::ReauthMismatch`] を返す。
 pub async fn reauth_with_connection(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     settings: &OAuthSettings,
     user_id: Uuid,
     db_provider: &str,
@@ -63,6 +63,7 @@ pub async fn reauth_with_connection(
     provider_info: &ProviderUserInfo,
     token: &TokenResponse,
 ) -> Result<(), OAuthError> {
+    let db = db.conn();
     let normalized_instance = match instance_url {
         Some(url) => Some(normalize_instance_url(url).map_err(OAuthError::Internal)?),
         None => None,
@@ -89,11 +90,12 @@ pub async fn reauth_with_connection(
 
 /// 利用者の連携の一覧。ログイン名の控えが無い行は、プロバイダーに問い合わせて補完する。
 pub async fn list_connections(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     settings: &OAuthSettings,
     http: &reqwest::Client,
     user_id: Uuid,
 ) -> Result<Vec<oauth_connections::Model>, OAuthError> {
+    let db = db.conn();
     let rows = oauth_connections::Entity::find()
         .filter(oauth_connections::Column::UserId.eq(user_id))
         .all(db)
@@ -108,12 +110,13 @@ pub async fn list_connections(
 
 /// 連携を解除する。最後のログイン手段になる連携は解除させない。
 pub async fn disconnect_connection(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     settings: &OAuthSettings,
     user_id: Uuid,
     provider: &str,
     instance_url: Option<&str>,
 ) -> Result<(), OAuthError> {
+    let db = db.conn();
     let db_provider = resolve_disconnect_provider(settings, provider)?;
 
     if OAuthSettings::is_self_hosted_provider(&db_provider) && instance_url.is_none() {
@@ -170,11 +173,12 @@ pub async fn disconnect_connection(
 }
 
 /// パスワードを持たない利用者に、初回のパスワードを付ける。
-pub async fn set_initial_password<C: ConnectionTrait>(
+pub async fn set_initial_password<C: DbConn>(
     db: &C,
     user_id: Uuid,
     password: String,
 ) -> Result<(), OAuthError> {
+    let db = db.conn();
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -199,7 +203,7 @@ pub async fn set_initial_password<C: ConnectionTrait>(
 /// `link_user_id` があれば連携を足し、どちらでもなければ利用者を作る。
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_user_and_connection(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     settings: &OAuthSettings,
     provider_slug: &str,
     db_provider: &str,
@@ -208,6 +212,7 @@ pub async fn resolve_user_and_connection(
     token: &TokenResponse,
     link_user_id: Option<Uuid>,
 ) -> Result<ResolvedOAuthUser, OAuthError> {
+    let db = db.conn();
     let normalized_instance = match instance_url {
         Some(url) => Some(normalize_instance_url(url).map_err(OAuthError::Internal)?),
         None => None,

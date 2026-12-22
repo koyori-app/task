@@ -11,6 +11,7 @@
 //!
 //! 送るのはキュー名・タスク ID・試行回数だけで、ジョブの引数もエラー文も載せない。
 //! 原因はタスク ID を手掛かりに、ログの `task.failed` と `apalis.jobs.last_result` で追う。
+//! Issue への書き戻しの行は、スイープが積み直す前に消すので、`last_result` は直近の 1 行にしか残らない。
 
 use std::collections::VecDeque;
 use std::future::Future;

@@ -2,7 +2,7 @@
 //!
 //! - ホストが `open`・`closed` 以外の状態を送っても取り込みは落ちず、`unknown` で保存する
 //! - `forge_pull_requests.state` へ値の外の文字列を書くと DB が拒む
-//! - ビューの `view_type` が値の外なら 422（行を作らない・変えない）
+//! - ビューの `view_type` が値の外なら 400（行を作らない・変えない）
 //! - 応答の値の綴りは今までの文字列のまま
 
 use axum::http::StatusCode;
@@ -193,7 +193,7 @@ async fn view_type_outside_the_set_is_rejected_before_writing() {
             serde_json::json!({"name": "v", "view_type": "kanban"}),
         )
         .await;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         views(&app).await.len(),
         before,
@@ -224,7 +224,7 @@ async fn view_type_outside_the_set_is_rejected_before_writing() {
             serde_json::json!({"view_type": "kanban"}),
         )
         .await;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let row = project_task_views::Entity::find_by_id(board_id)
         .one(&app.state.db)
         .await

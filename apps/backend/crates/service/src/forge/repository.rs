@@ -1,5 +1,6 @@
 //! プロジェクトの現在の連携先。
 
+use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use sea_orm::sea_query::{Expr, ExprTrait, Func, Query, SelectStatement};
@@ -25,10 +26,8 @@ fn from_integration(integration: Integration) -> ForgeRepo {
 }
 
 /// プロジェクトの現在の連携先。連携が無ければ `None`
-pub async fn current<C: ConnectionTrait>(
-    db: &C,
-    project_id: Uuid,
-) -> Result<Option<ForgeRepo>, AppError> {
+pub async fn current<C: DbConn>(db: &C, project_id: Uuid) -> Result<Option<ForgeRepo>, AppError> {
+    let db = db.conn();
     Ok(integration::find_for_project(db, project_id)
         .await?
         .map(from_integration))

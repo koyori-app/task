@@ -1,7 +1,7 @@
 use crate::AppState;
-use crate::error::AppError;
+use crate::error::{AppError, ServerError};
 use crate::extractors::ProjectAccess;
-use crate::openapi::CrudErrors;
+use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use axum::{
     Json,
     extract::{Path, State},
@@ -9,7 +9,7 @@ use axum::{
 };
 use axum_valid::Valid;
 use payload::labels::*;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -48,7 +48,9 @@ pub async fn list_labels(
     request_body = CreateLabelRequest,
     responses(
         (status = 201, description = "作成されたラベル", body = LabelResponse),
+        (status = 409, description = "同じ名前のラベルがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn create_label(
@@ -77,7 +79,9 @@ pub async fn create_label(
     request_body = UpdateLabelRequest,
     responses(
         (status = 200, description = "更新後のラベル", body = LabelResponse),
+        (status = 409, description = "変更後の名前のラベルがプロジェクトにすでにある（一意制約の違反）", body = ServerError),
         CrudErrors,
+        InvalidInputError,
     )
 )]
 pub async fn update_label(
@@ -171,6 +175,7 @@ pub async fn export_labels(
     responses(
         (status = 200, description = "インポート後のラベル一覧", body = [LabelResponse]),
         CrudErrors,
+        BadInputErrors,
     )
 )]
 pub async fn import_labels(

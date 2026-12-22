@@ -16,7 +16,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use rand::Rng;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::AppError;
@@ -682,6 +682,7 @@ async fn current_repository_names(
         (status = 200, description = "受信成功"),
         (status = 400, description = "本文が読めない"),
         (status = 403, description = "署名不一致・該当する連携なし"),
+        (status = 413, description = "本文が大きすぎる"),
     )
 )]
 pub async fn forgejo_webhook(

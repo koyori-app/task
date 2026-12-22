@@ -12,7 +12,7 @@ use axum::{
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
@@ -20,7 +20,7 @@ use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
 use crate::extractors::{AuthUser, CurrentUser};
 use crate::handlers::admin_audit::audit_origin;
-use crate::openapi::CrudErrors;
+use crate::openapi::{CrudErrors, InvalidInputError};
 use entity::{scopes::Scope, tenant_members::TenantRole, users};
 use job::tenant_invitation_email;
 use payload::tenant_invitations::*;
@@ -116,7 +116,7 @@ pub async fn list_invitations(
     request_body = CreateTenantInvitationRequest,
     responses(
         (status = 201, description = "発行した招待", body = TenantInvitationResponse),
-        (status = 400, description = "メールアドレスの形が正しくない", body = ServerError),
+        (status = 400, description = "メールアドレスの形が正しくない、または Owner のロールを指定した", body = ServerError),
         (status = 409, description = "既にテナントのメンバー（already-member）", body = ServerError),
         (status = 429, description = "同じアドレスへ続けて送ろうとした", body = ServerError),
         CrudErrors,
@@ -275,6 +275,7 @@ pub async fn delete_invitation(
         (status = 404, description = "招待が無い（取り消し・承諾済み・発行し直し・招待者がそのロールを付けられなくなった）", body = ServerError),
         (status = 410, description = "招待の期限が切れている", body = ServerError),
         (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
+        InvalidInputError,
     )
 )]
 pub async fn preview_invitation(
@@ -307,6 +308,7 @@ pub async fn preview_invitation(
         (status = 409, description = "既にテナントのメンバー（already-member）", body = ServerError),
         (status = 410, description = "招待の期限が切れている", body = ServerError),
         (status = 500, description = "サーバー側で問題が発生しました", body = ServerError),
+        InvalidInputError,
     )
 )]
 pub async fn accept_invitation(

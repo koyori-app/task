@@ -447,7 +447,7 @@ async fn rejects_unsafe_url_and_short_secret() {
     );
 }
 
-/// 値の外の `format` は本文の読み取りで 422 になり、行を作らない・変えない。
+/// 値の外の `format` は本文の読み取りで 400 になり、行を作らない・変えない。
 /// 省くと `json`。権限の無い利用者の正しい要求は 403 のまま。
 #[tokio::test]
 async fn format_outside_the_set_is_rejected_before_writing() {
@@ -474,7 +474,7 @@ async fn format_outside_the_set_is_rejected_before_writing() {
             serde_json::json!({"url": url, "secret": SECRET, "events": ["task.created"], "format": "xml"}),
         )
         .await;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert_eq!(count(&fx).await, 0, "拒否した作成は行を作らない");
 
     // 対照: discord と、省いたときの json
@@ -497,7 +497,7 @@ async fn format_outside_the_set_is_rejected_before_writing() {
             serde_json::json!({"format": "xml"}),
         )
         .await;
-    assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         fx.webhook(discord).await.format,
         webhooks::WebhookFormat::Discord,
@@ -514,7 +514,7 @@ async fn format_outside_the_set_is_rejected_before_writing() {
     let updated: serde_json::Value = res.json().await.expect("json");
     assert_eq!(updated["format"], "json");
 
-    // 422 が権限の検査を置き換えていない
+    // 400 が権限の検査を置き換えていない
     fx.login(&member).await;
     let res = fx
         .app
@@ -1290,7 +1290,16 @@ async fn discord_review_webhooks_mention_opted_in_participants_excluding_actor()
         .await
         .expect("sweep fixed");
     rename(owner.id, owner_name).await;
-    rename(member.id, member_name).await;
+    rename(member.id, member_name.clone()).await;
+
+    let json_reqs = json_server.received_requests().await.expect("json reqs");
+    assert_eq!(json_reqs.len(), 2);
+    let json_body: serde_json::Value = serde_json::from_slice(&json_reqs[1].body).expect("json");
+    assert_eq!(json_body["event"], "review.finding_changed");
+    assert_eq!(
+        json_body["actor"],
+        serde_json::json!({"id": member.id, "username": member_name})
+    );
 
     let discord_reqs = discord_server.received_requests().await.expect("discord");
     assert_eq!(discord_reqs.len(), 2);
@@ -1306,6 +1315,22 @@ async fn discord_review_webhooks_mention_opted_in_participants_excluding_actor()
     assert_eq!(
         body["allowed_mentions"],
         serde_json::json!({"parse": [], "users": [owner_discord]})
+    );
+    let embed = &body["embeds"][0];
+    assert!(
+        embed["description"]
+            .as_str()
+            .expect("description")
+            .starts_with(&format!("{member_name} が")),
+        "{embed}"
+    );
+    assert!(
+        embed["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .any(|field| field["name"] == "実行者" && field["value"] == member_name),
+        "{embed}"
     );
 
     // 3. subscriber が discord_mention を OFF にし、owner が R2 を起票 →
