@@ -40,7 +40,7 @@ use service::github::snippets::{SnippetOutcome, find_integrations, parse_request
         (status = 400, description = "クエリの形式が不正", body = ServerError),
         (status = 422, description = "行として表示できないファイル（バイナリ・大きすぎる）", body = ServerError),
         (status = 429, description = "取得回数の上限を超えた", body = ServerError),
-        (status = 503, description = "GitHub から取得できない（レート制限・障害）。`Retry-After` の秒数の間は取りに行かない", body = ServerError),
+        (status = 503, description = "GitHub App が未設定（`feature-disabled`、`Retry-After` なし）、または GitHub から取得できない（`github-unavailable`、`Retry-After` の秒数の間は取りに行かない）", body = ServerError),
         CrudErrors
     )
 )]

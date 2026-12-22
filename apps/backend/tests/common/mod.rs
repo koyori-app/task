@@ -960,6 +960,16 @@ impl TestApp {
         Self::build(settings).await
     }
 
+    pub async fn new_without_github() -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.github_app = None;
+        Self::build(settings).await
+    }
+
     /// Forgejo の instance を `instance_url` だけ許可して起こす（`forgejo::ForgejoMock` と組で使う）。
     pub async fn new_with_forgejo(instance_url: &str) -> Self {
         init_tracing();
