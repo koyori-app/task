@@ -43809,7 +43809,7 @@
       },
       "ReviewFindingNotification": {
         "type": "object",
-        "description": "指摘の状態の遷移。Webhook（`review.finding_changed`）の payload と同じ",
+        "description": "指摘の状態の遷移。通知の `actor` はユーザー名の文字列で、Webhook（`review.finding_changed`）では `id` と `username` を持つオブジェクトになる",
         "required": [
           "project_id",
           "review_id",

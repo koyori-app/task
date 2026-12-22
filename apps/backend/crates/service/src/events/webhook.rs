@@ -14,6 +14,7 @@ use entity::{projects, users, webhook_deliveries, webhooks};
 /// **呼び出し側のトランザクション内で呼ぶ**（outbox）。イベントが巻き戻ったのに
 /// 配信だけ残る・その逆を起こさない。`fields` はイベント固有の中身で、共通の
 /// `event` / `timestamp` / `project_id` / `project` / `actor` をここで足す。
+/// キーが重なったときは共通の値を優先し、`fields` の値で上書きしない。
 pub(super) async fn emit<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
@@ -51,7 +52,9 @@ pub(super) async fn emit<C: ConnectionTrait>(
         "actor": { "id": actor.id, "username": actor.username },
     });
     if let (Some(out), Json::Object(extra)) = (payload.as_object_mut(), fields) {
-        out.extend(extra);
+        for (key, value) in extra {
+            out.entry(key).or_insert(value);
+        }
     }
 
     for hook in hooks {
