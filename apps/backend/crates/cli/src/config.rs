@@ -264,6 +264,10 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// その場で切り詰めると、書き込みの途中で止まったときに既存の設定（全ホストのトークン）が
 /// 空か壊れた YAML になる。`tempfile::NamedTempFile` は Unix では作成時点から 0600 なので、
 /// 緩い権限の既存ファイルに新しいトークンを書く間も他者に読まれず、置き換えた後も 0600 のまま。
+///
+/// `path` がシンボリックリンクなら、リンク自体は残し、リンク先の実体を置き換える
+/// （リンクを通常ファイルにすると、リンク先に古いトークンが残る）。壊れたリンクは
+/// リンク先のパスへ新しく作る（親ディレクトリが無ければエラーで、リンクは触らない）。
 fn write_private(path: &Path, body: &str) -> Result<()> {
     write_private_with(path, |file| {
         use std::io::Write;
@@ -276,15 +280,38 @@ fn write_private_with(
     path: &Path,
     write_fn: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let write_error = |err: &dyn std::fmt::Display| {
         CliError::new(format!("Cannot write {}: {err}", path.display()))
     };
+    let target = resolve_symlink(path).map_err(|err| write_error(&err))?;
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|err| write_error(&err))?;
     write_fn(tmp.as_file_mut()).map_err(|err| write_error(&err))?;
     tmp.as_file().sync_all().map_err(|err| write_error(&err))?;
-    tmp.persist(path).map_err(|err| write_error(&err.error))?;
+    tmp.persist(&target)
+        .map_err(|err| write_error(&err.error))?;
     Ok(())
+}
+
+/// シンボリックリンクなら、リンクをたどった書き込み先を返す。
+fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    let is_symlink =
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if !is_symlink {
+        return Ok(path.to_path_buf());
+    }
+    match std::fs::canonicalize(path) {
+        Ok(real) => Ok(real),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let link = std::fs::read_link(path)?;
+            if link.is_absolute() {
+                Ok(link)
+            } else {
+                Ok(path.parent().unwrap_or_else(|| Path::new(".")).join(link))
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// 値をどこから取ったか。由来の表示（標準エラー・`auth status`）と 403 の案内に使う。
@@ -709,6 +736,104 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("config.yaml")]);
+    }
+
+    /// 置き換え（rename）に失敗しても、置き換え先は変わらず一時ファイルも残らない。
+    #[test]
+    fn a_failed_persist_leaves_the_target_and_no_temp_file() {
+        let (_home, store) = store();
+        let dir = store.path();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep"), "old").unwrap();
+
+        let result = store.save(&logged_in("https://task.invalid", "new"));
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("keep")).unwrap(), "old");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("keep")]);
+    }
+
+    /// 設定がシンボリックリンクでも、リンクを保ったままリンク先の実体を置き換える。
+    #[cfg(unix)]
+    #[test]
+    fn keeps_a_symlinked_config_as_a_link_and_replaces_its_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (home, store) = store();
+        let real_dir = home.path().join("dotfiles");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("task-config.yaml");
+        std::fs::write(&real, "token: old\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        symlink(&real, store.path()).unwrap();
+
+        store
+            .save(&logged_in("https://task.invalid", "new-token"))
+            .unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(store.path())
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(store.path()).unwrap(), real);
+        let raw = std::fs::read_to_string(&real).unwrap();
+        assert!(raw.contains("new-token"), "{raw}");
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            store.load().unwrap().hosts["https://task.invalid"]
+                .token
+                .as_deref(),
+            Some("new-token")
+        );
+        let entries: Vec<_> = std::fs::read_dir(real_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("task-config.yaml")]);
+    }
+
+    /// 壊れたリンクはリンク先のパスに新しく作る（リンクは残る）。
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_symlink_stays_a_link_and_the_target_is_created() {
+        use std::os::unix::fs::symlink;
+
+        let (home, store) = store();
+        let real = home.path().join("missing-config.yaml");
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        symlink(&real, store.path()).unwrap();
+
+        store
+            .save(&logged_in("https://task.invalid", "new-token"))
+            .unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(store.path())
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(&real)
+                .unwrap()
+                .contains("new-token")
+        );
+        assert_eq!(
+            store.load().unwrap().hosts["https://task.invalid"]
+                .token
+                .as_deref(),
+            Some("new-token")
+        );
     }
 
     /// 緩い権限の既存ファイルは別の inode に置き換える。旧 inode に新しいトークンは書かれない。
