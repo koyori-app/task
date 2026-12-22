@@ -667,6 +667,208 @@ async fn update_task_resolves_the_status_by_name() {
 }
 
 #[tokio::test]
+async fn update_task_sets_reparents_and_clears_the_parent_task() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let (first_ref, first_id) = create_task(&app, &token, &fx, "親 1").await;
+    let (second_ref, second_id) = create_task(&app, &token, &fx, "親 2").await;
+    let (child_ref, child_id) = create_task(&app, &token, &fx, "子").await;
+
+    // UUID で親を付ける
+    let updated = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": first_id }),
+    )
+    .await
+    .json();
+    assert_eq!(updated["parent_task_id"], first_id);
+
+    // KEY-N（小文字でも）で同じ親を指し、別の親へ付け替える
+    let updated = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": first_ref.to_lowercase() }),
+    )
+    .await
+    .json();
+    assert_eq!(updated["parent_task_id"], first_id);
+    let updated = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": second_ref }),
+    )
+    .await
+    .json();
+    assert_eq!(updated["parent_task_id"], second_id);
+
+    // clear_parent_task_id で外す
+    let updated = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "clear_parent_task_id": true }),
+    )
+    .await
+    .json();
+    assert!(updated["parent_task_id"].is_null(), "{updated}");
+
+    // 両方を渡したときは解除が優先される
+    call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": first_ref }),
+    )
+    .await
+    .json();
+    let updated = call(
+        &app,
+        &token,
+        "update_task",
+        json!({
+            "task": child_ref,
+            "parent_task_id": second_ref,
+            "clear_parent_task_id": true,
+        }),
+    )
+    .await
+    .json();
+    assert!(updated["parent_task_id"].is_null(), "{updated}");
+    let row = tasks::Entity::find_by_id(child_id.parse::<Uuid>().expect("uuid"))
+        .one(&app.state.db)
+        .await
+        .expect("find task")
+        .expect("task row");
+    assert_eq!(row.parent_task_id, None);
+}
+
+#[tokio::test]
+async fn update_task_rejects_bad_or_cyclic_parents() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let token = api_pat(&app, &fx).await;
+    let (parent_ref, parent_id) = create_task(&app, &token, &fx, "親").await;
+    let (child_ref, child_id) = create_task(&app, &token, &fx, "子").await;
+    call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": parent_id }),
+    )
+    .await
+    .json();
+
+    let outcome = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": "bad" }),
+    )
+    .await;
+    assert_eq!(outcome.error(), "Invalid task reference: bad");
+
+    let outcome = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": format!("{}-9999", fx.project_key) }),
+    )
+    .await;
+    assert_eq!(outcome.error(), "404 not-found");
+
+    // 別のプロジェクトのキーは、タスクのプロジェクトの中で引けず 404
+    let elsewhere = insert_extra_project(&app, fx.tp.tenant_id).await;
+    let foreign = format!("{}-1", project_key(&app, elsewhere).await);
+    let outcome = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": foreign }),
+    )
+    .await;
+    assert_eq!(outcome.error(), "404 not-found");
+
+    // 自己参照と循環は 409
+    let outcome = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": child_ref, "parent_task_id": child_id }),
+    )
+    .await;
+    assert_eq!(outcome.error(), "409 conflict");
+    let outcome = call(
+        &app,
+        &token,
+        "update_task",
+        json!({ "task": parent_ref, "parent_task_id": child_ref }),
+    )
+    .await;
+    assert_eq!(outcome.error(), "409 conflict");
+}
+
+#[tokio::test]
+async fn update_task_parent_follows_the_scopes_and_the_project_binding() {
+    let mut app = TestApp::new().await;
+    let fx = fixture(&mut app).await;
+    let api = api_pat(&app, &fx).await;
+    let (parent_ref, parent_id) = create_task(&app, &api, &fx, "親").await;
+    let (_, child_id) = create_task(&app, &api, &fx, "子").await;
+    let project = fx.tp.project_id.to_string();
+
+    // read:task だけでは変えられない
+    let reader = app
+        .insert_pat(fx.user.id, fx.tp.tenant_id, vec![Scope::ReadTask], None)
+        .await;
+    let outcome = call(
+        &app,
+        &reader,
+        "update_task",
+        json!({ "task": child_id, "project": project, "parent_task_id": parent_id }),
+    )
+    .await;
+    assert_eq!(outcome.error(), "403 forbidden");
+
+    // write:task だけ（read:project なし）でも、UUID の task・project と KEY-N の親で通る
+    let writer = app
+        .insert_pat(fx.user.id, fx.tp.tenant_id, vec![Scope::WriteTask], None)
+        .await;
+    let updated = call(
+        &app,
+        &writer,
+        "update_task",
+        json!({ "task": child_id, "project": project, "parent_task_id": parent_ref }),
+    )
+    .await
+    .json();
+    assert_eq!(updated["parent_task_id"], parent_id);
+
+    // 許したプロジェクトの外
+    let allowed = insert_extra_project(&app, fx.tp.tenant_id).await;
+    let narrowed = app
+        .insert_pat(
+            fx.user.id,
+            fx.tp.tenant_id,
+            vec![Scope::Api],
+            Some(vec![allowed]),
+        )
+        .await;
+    let outcome = call(
+        &app,
+        &narrowed,
+        "update_task",
+        json!({ "task": child_id, "project": project, "parent_task_id": parent_id }),
+    )
+    .await;
+    assert_eq!(outcome.error(), "403 forbidden");
+}
+
+#[tokio::test]
 async fn add_task_comment_shows_up_in_list_task_comments() {
     let mut app = TestApp::new().await;
     let fx = fixture(&mut app).await;

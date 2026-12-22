@@ -440,6 +440,11 @@ struct UpdateTaskArgs {
     remove_labels: Option<Vec<String>>,
     /// true moves the task into the archive, false brings it back
     is_archived: Option<bool>,
+    /// Parent task ref (KEY-N or UUID) in the same project (use clear_parent_task_id to remove it)
+    #[serde(default, deserialize_with = "blank_as_none")]
+    parent_task_id: Option<String>,
+    /// Detach from the parent task
+    clear_parent_task_id: Option<bool>,
     /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
     #[serde(default, deserialize_with = "blank_as_none")]
     tenant: Option<String>,
@@ -513,6 +518,28 @@ impl TaskPath {
         ];
         segments.extend_from_slice(tail);
         segments
+    }
+
+    /// 同じプロジェクトの別タスクの UUID。UUID はそのまま使い、何も呼ばない。`KEY-N` は
+    /// このタスクのプロジェクトの中で引く（別のプロジェクトのキーは API が 404 で断る）。
+    /// プロジェクトの一覧を引かないので、`read:project` は要らない
+    pub(super) async fn resolve_sibling_id(
+        &self,
+        api: &InnerApi,
+        field: &str,
+        reference: &str,
+    ) -> Result<Uuid, ToolFailure> {
+        let resolve::TaskRef::Seq { task_id, .. } = resolve::parse_task_ref(reference)? else {
+            return parse_uuid(field, reference);
+        };
+        let other = TaskPath {
+            tenant_id: self.tenant_id.clone(),
+            project_id: self.project_id.clone(),
+            // キーは大文字と数字だけ。API は綴りで照合するので、小文字で渡されても通るように揃える
+            task_id: task_id.to_ascii_uppercase(),
+        };
+        let found = api.get(&other.segments(&[]), &[]).await?;
+        parse_uuid(field, found["id"].as_str().unwrap_or_default())
     }
 }
 
@@ -679,6 +706,12 @@ impl TaskMcp {
         parts: &Parts,
         args: UpdateTaskArgs,
     ) -> Result<Value, ToolFailure> {
+        let clear_parent_task_id = args.clear_parent_task_id.unwrap_or(false);
+        let parent_ref = args.parent_task_id.filter(|_| !clear_parent_task_id);
+        // 参照の形の誤りは、何も呼ぶ前に返す
+        if let Some(parent) = parent_ref.as_deref() {
+            resolve::parse_task_ref(parent)?;
+        }
         let api = self.inner(parts)?;
         let path = TaskPath::resolve(
             &api,
@@ -687,6 +720,13 @@ impl TaskMcp {
             args.project.as_deref(),
         )
         .await?;
+        let parent_task_id = match parent_ref.as_deref() {
+            Some(parent) => Some(
+                path.resolve_sibling_id(&api, "parent_task_id", parent)
+                    .await?,
+            ),
+            None => None,
+        };
         let status_id = resolve_status(
             &api,
             &path.tenant_id,
@@ -709,8 +749,8 @@ impl TaskMcp {
             status_id,
             priority: None,
             progress_pct: args.progress_pct,
-            parent_task_id: None,
-            clear_parent_task_id: false,
+            parent_task_id,
+            clear_parent_task_id,
             milestone_id: None,
             clear_milestone_id: false,
             task_type_id: None,
@@ -1065,6 +1105,27 @@ mod tests {
         .unwrap();
         assert_eq!(args.add_labels, Some(vec!["a".to_string()]));
         assert_eq!(args.remove_labels, Some(vec!["b".to_string()]));
+    }
+
+    #[test]
+    fn update_task_accepts_a_parent_and_a_clear_flag() {
+        let args: UpdateTaskArgs = serde_json::from_value(json!({
+            "task": "KEY-1",
+            "parent_task_id": "",
+            "clear_parent_task_id": true,
+        }))
+        .unwrap();
+        assert_eq!(args.parent_task_id, None);
+        assert_eq!(args.clear_parent_task_id, Some(true));
+
+        let args: UpdateTaskArgs = serde_json::from_value(json!({
+            "task": "KEY-1",
+            "parent_task_id": "KEY-2",
+            "clear_parent_task_id": false,
+        }))
+        .unwrap();
+        assert_eq!(args.parent_task_id.as_deref(), Some("KEY-2"));
+        assert_eq!(args.clear_parent_task_id, Some(false));
     }
 
     #[test]

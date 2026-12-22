@@ -351,7 +351,7 @@ UUID は確かめずに API へ渡す。
 | `search_tasks` | `project`、`q`、`limit`、`offset` | `GET …/tasks/search` |
 | `get_task` | `task`、`project` | `GET …/tasks/{task}` |
 | `create_task` | `project`、`title`、`description`、`status`、`priority`、`parent_task_id`、`labels`、`assignees`、`task_type`、`milestone`、`sprint`、`soft_deadline`、`hard_deadline`、`planned_start_on`、`estimated_minutes` | `POST …/projects/{project}/tasks` |
-| `update_task` | `task`、`project`、`title`、`description`、`clear_description`、`status`、`priority`、`progress_pct`、`add_labels`、`remove_labels`、`is_archived` | `PUT …/tasks/{task}` |
+| `update_task` | `task`、`project`、`title`、`description`、`clear_description`、`status`、`priority`、`progress_pct`、`add_labels`、`remove_labels`、`is_archived`、`parent_task_id`、`clear_parent_task_id` | `parent_task_id` が `KEY-N` なら `GET …/tasks/{parent}`、`PUT …/tasks/{task}` |
 | `list_task_comments` | `task`、`project` | `GET …/tasks/{task}/comments` |
 | `add_task_comment` | `task`、`project`、`body`、`parent_comment_id` | `POST …/tasks/{task}/comments` |
 | `list_task_pull_requests` | `task`、`project` | `GET …/tasks/{task}/forge` |
@@ -392,6 +392,7 @@ UUID は確かめずに API へ渡す。
 `update_task` は渡した項目だけを変える。
 `soft_deadline` と `hard_deadline` は RFC 3339 か `YYYY-MM-DD` で渡し、`YYYY-MM-DD` はその日の始まりの UTC として読む。
 `priority` の値は API が検証する。
+`parent_task_id` は同じプロジェクトの `KEY-N` か UUID で指す。`KEY-N` は `task` のプロジェクトの中で引くので `read:project` は要らない。別のプロジェクトのキーや無い番号は `404 not-found`、自己参照と循環は `409 conflict` になる。`clear_parent_task_id` を `true` にすると親から外れる。両方を渡したときは解除が優先される。
 
 個別の PR を扱うツールは番号の `pr` で指す。規則は[レビュー指摘](/dev/features/review-findings)にある。
 `list_reviewed_pull_requests` は `tenant` と `project` を省略すると束縛された全テナントを横断する。`state` は配列で渡す。テナントとプロジェクトの指定には UUID を使え、名前やキーの解決にはそれぞれ `read:tenant`、`read:project` が要る。
@@ -542,7 +543,7 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 - OAuth の接続では、`start_sprint` と `complete_sprint` が 403 `forbidden` になる
 - CLI の `sprints list`、`sprints burndown`、`my complete` に当たる専用のツールは無い。`list_project_options` の `sprints`、`get_sprint`、`update_task` を使う
 - `list_my_tasks` の `today` と `week` は UTC で決まる
-- `update_task` で変えられるのは、表に挙げた項目だけである。期限、親タスク、担当者などの変更は REST API か CLI を使う
+- `update_task` で変えられるのは、表に挙げた項目だけである。期限、担当者などの変更は REST API か CLI を使う
 - Claude Code のクラウド環境の network secrets で PAT を渡せるかは確かめていない
 - 動的なクライアントの登録（DCR）は受けない。認可サーバーの文書に `registration_endpoint` は出さず、慣例の `POST /register` には JSON の 404 を返す
 - `private_key_jwt` でのクライアントの認証は受けない
@@ -607,6 +608,7 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-11-21 | 既存の許可の scope は書き換えず、接続し直しを求める | 許可は利用者が画面で選んだ scope を持つ。自動で足すと、同意していないドライブの本文を外部のクライアントに渡すことになる |
 | 2026-11-28 | `list_reviewed_pull_requests` を追加する（TASK-604） | 複数テナントに束縛された同じトークンで、テナントを選び直さずにレビュー済み PR を探せる |
 | 2026-12-02 | 依存関係のツールを 3 個足す（TASK-616） | REST API にある一覧、追加、削除を、CLI と MCP からも行えるようにする。`target` は `KEY-N` でも受ける。相手は同じプロジェクトに限るので、プロジェクトの一覧からではなく `task` のプロジェクトの中で引く |
+| 2026-12-22 | `update_task` で親タスクを付け替え・解除できるようにする（TASK-851） | REST API は既に `parent_task_id` と `clear_parent_task_id` に対応している。`KEY-N` の引き方は関係の追加と同じく、`task` のプロジェクトの中で引く |
 | 2026-12-07 | `submit_review` の `head_sha` は 64 桁（SHA-256 の repo）も受ける（TASK-129） | 規則は API と同じ `common::validation::COMMIT_SHA_REGEX` を使い、断る文面も CLI と同じ句（`COMMIT_SHA_EXPECTED`）にする |
 | 2026-12-21 | MCP の SDK が撃つ「無い」道に、画面の HTML でなく JSON の 404 を返す（TASK-831） | `/register` は利用者の登録画面の道で、Vike は method を見ずに 200 の HTML を返す。SDK（Python）は `registration_endpoint` が無くても慣例の `/register` へ登録を POST し、HTML を JSON として読めずに 「Invalid registration response」で落ちた。`/.well-known/` の下の無い文書も、本文が画面の HTML だった。`POST /register` と `/.well-known/*` だけを Elysia の側で JSON の 404 にし、`GET /register` と他の頁は変えない |
 | 2026-12-21 | 既定の許可の一覧に Hermes Agent を足す | 文書は Claude Code・Codex CLI と同じ型（`none` の公開クライアントで、戻り先は loopback の http）で、今の検証をそのまま通る。既定に無いと、運用者が一覧を書くまで接続できない |
