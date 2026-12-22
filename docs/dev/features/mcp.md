@@ -608,9 +608,9 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-11-21 | 既存の許可の scope は書き換えず、接続し直しを求める | 許可は利用者が画面で選んだ scope を持つ。自動で足すと、同意していないドライブの本文を外部のクライアントに渡すことになる |
 | 2026-11-28 | `list_reviewed_pull_requests` を追加する（TASK-604） | 複数テナントに束縛された同じトークンで、テナントを選び直さずにレビュー済み PR を探せる |
 | 2026-12-02 | 依存関係のツールを 3 個足す（TASK-616） | REST API にある一覧、追加、削除を、CLI と MCP からも行えるようにする。`target` は `KEY-N` でも受ける。相手は同じプロジェクトに限るので、プロジェクトの一覧からではなく `task` のプロジェクトの中で引く |
-| 2026-12-22 | `update_task` で親タスクを付け替え・解除できるようにする（TASK-851） | REST API は既に `parent_task_id` と `clear_parent_task_id` に対応している。`KEY-N` の引き方は関係の追加と同じく、`task` のプロジェクトの中で引く |
 | 2026-12-07 | `submit_review` の `head_sha` は 64 桁（SHA-256 の repo）も受ける（TASK-129） | 規則は API と同じ `common::validation::COMMIT_SHA_REGEX` を使い、断る文面も CLI と同じ句（`COMMIT_SHA_EXPECTED`）にする |
 | 2026-12-21 | MCP の SDK が撃つ「無い」道に、画面の HTML でなく JSON の 404 を返す（TASK-831） | `/register` は利用者の登録画面の道で、Vike は method を見ずに 200 の HTML を返す。SDK（Python）は `registration_endpoint` が無くても慣例の `/register` へ登録を POST し、HTML を JSON として読めずに 「Invalid registration response」で落ちた。`/.well-known/` の下の無い文書も、本文が画面の HTML だった。`POST /register` と `/.well-known/*` だけを Elysia の側で JSON の 404 にし、`GET /register` と他の頁は変えない |
 | 2026-12-21 | 既定の許可の一覧に Hermes Agent を足す | 文書は Claude Code・Codex CLI と同じ型（`none` の公開クライアントで、戻り先は loopback の http）で、今の検証をそのまま通る。既定に無いと、運用者が一覧を書くまで接続できない |
 | 2026-12-21 | Hermes Agent の新しい URL（`hermesagent.com`）も既定に足し、旧い URL も残す | Hermes Agent は新しい版で `client_id` の URL を移した。旧い URL は、旧い版で済ませたログインを使い続ける時に使われるので、外すとその接続が止まる。新しい文書も、戻り先と認証方式は旧い文書と同じで、今の検証をそのまま通る |
 | 2026-12-22 | `client_name` の見えない字と向きを変える字は、落とさず文書を断る。同意の画面の loopback の注意書きには名前を入れない | 名前はクライアントの自称で、bidi の制御やゼロ幅の字で別の名に見せられる。正直な文書はこれらの字を使わないので、断っても困らない。落とすと、`Hermes` と `Agent` の間のゼロ幅の字が消えて別の名になるように、名乗りを書き換える。注意書きは利用者が読む指示なので、自称の名を混ぜない |
+| 2026-12-22 | `update_task` で親タスクを付け替え・解除できるようにする（TASK-851） | REST API は既に `parent_task_id` と `clear_parent_task_id` に対応している。`KEY-N` の引き方は関係の追加と同じく、`task` のプロジェクトの中で引く |
