@@ -16,8 +16,8 @@ catalogs:
       specifier: 0.1.0-alpha.9
       version: 0.1.0-alpha.9
     '@koyori-app/ui-vue':
-      specifier: 0.15.3
-      version: 0.15.3
+      specifier: 0.16.0
+      version: 0.16.0
     '@lezer/highlight':
       specifier: 1.2.5
       version: 1.2.5
@@ -142,7 +142,7 @@ importers:
         version: 0.1.4(@tanstack/vue-query@5.104.0(vue@3.5.47(typescript@6.0.3)))(openapi-fetch@0.17.0)(openapi-typescript-helpers@0.1.0)(vue@3.5.47(typescript@6.0.3))
       '@koyori-app/ui-vue':
         specifier: 'catalog:'
-        version: 0.15.3(vue@3.5.47(typescript@6.0.3))
+        version: 0.16.0(vue@3.5.47(typescript@6.0.3))
       '@lezer/highlight':
         specifier: 'catalog:'
         version: 1.2.5
@@ -1502,8 +1502,8 @@ packages:
       openapi-typescript-helpers: ^0.1.0
       vue: ^3.5.35
 
-  '@koyori-app/ui-vue@0.15.3':
-    resolution: {integrity: sha512-CbK5zz+Bea0HAQbiz9KeFf/vLmjdXn0dOkD8/UkfBmyh2a/4bxusSmksOkpovbsFf7ls0cnv8eTExh6SdWDg3g==}
+  '@koyori-app/ui-vue@0.16.0':
+    resolution: {integrity: sha512-Db0JkfAbeMe1eFs8VOCFd0Bdj2QhtRFq66WbYZLTi2JgHsRx1xQmgoCWthpbSjTzd/F5EUaDFPwqVZsJZrox5w==}
     peerDependencies:
       vue: ^3.5.0
 
@@ -9736,7 +9736,7 @@ snapshots:
       openapi-typescript-helpers: 0.1.0
       vue: 3.5.47(typescript@6.0.3)
 
-  '@koyori-app/ui-vue@0.15.3(vue@3.5.47(typescript@6.0.3))':
+  '@koyori-app/ui-vue@0.16.0(vue@3.5.47(typescript@6.0.3))':
     dependencies:
       vue: 3.5.47(typescript@6.0.3)
 
