@@ -57,8 +57,7 @@ pub enum AppError {
 
 impl From<sea_orm::DbErr> for AppError {
     fn from(err: sea_orm::DbErr) -> Self {
-        let msg = err.to_string();
-        if msg.contains("duplicate key") || msg.contains("UNIQUE constraint failed") {
+        if crate::db::is_postgres_unique_violation(&err) {
             return AppError::Conflict;
         }
         AppError::Internal(err.into())
@@ -204,5 +203,22 @@ mod tests {
     fn capture_without_client_is_a_no_op() {
         let response = AppError::Internal(anyhow::anyhow!("boom")).into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn db_error_text_alone_is_not_a_conflict() {
+        for message in ["duplicate key", "UNIQUE constraint failed"] {
+            let err = sea_orm::DbErr::Custom(message.to_owned());
+            let app_err = AppError::from(err);
+            match app_err {
+                AppError::Internal(inner) => {
+                    let original = inner
+                        .downcast_ref::<sea_orm::DbErr>()
+                        .expect("inner anyhow error should wrap the original DbErr");
+                    assert_eq!(original.to_string(), format!("Custom Error: {message}"));
+                }
+                other => panic!("expected AppError::Internal for {message:?}, got {other:?}"),
+            }
+        }
     }
 }
