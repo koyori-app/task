@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import LoadErrorState from '@/components/LoadErrorState.vue';
-import { Loader2 } from '@lucide/vue';
+import { CalendarDays, Flag, Loader2 } from '@lucide/vue';
 import { computed, ref, watch } from 'vue';
 import { keepPreviousData, useQuery } from '@tanstack/vue-query';
 import { navigate } from 'vike/client/router';
@@ -18,7 +18,12 @@ import {
   parseMyTasksUrlState,
   type MyTasksTab,
 } from '@/lib/my-tasks-url-state';
-import { taskDetailHref } from '@/lib/task-display';
+import {
+  PRIORITY_CONFIG,
+  formatDeadline,
+  taskDetailHref,
+  type ApiPriority,
+} from '@/lib/task-display';
 
 type MyTaskItem = components['schemas']['MyTaskItem'];
 
@@ -171,22 +176,16 @@ function navigateToTask(task: MyTaskItem, event: MouseEvent) {
   void navigate(taskDetailHref(tenantDisplayId.value, task.project.key, task.seq_id));
 }
 
-function formatDeadline(task: MyTaskItem) {
-  const d = task.soft_deadline ?? task.hard_deadline;
-  if (!d) return '—';
-  return new Date(d).toLocaleDateString('ja-JP');
-}
-
-function priorityLabel(p: string) {
-  const map: Record<string, string> = {
-    CriticalFire: '🔥',
-    Critical: '‼️',
-    High: '⬆️',
-    Medium: '➡️',
-    Low: '⬇️',
-    Trivial: '💤',
+function taskDisplay(task: MyTaskItem) {
+  return {
+    task,
+    deadline: formatDeadline(task.soft_deadline ?? task.hard_deadline, {
+      done: task.status.is_done_state,
+    }),
+    priority: Object.hasOwn(PRIORITY_CONFIG, task.priority)
+      ? PRIORITY_CONFIG[task.priority as ApiPriority]
+      : null,
   };
-  return map[p] ?? p;
 }
 
 function retryFailed() {
@@ -231,16 +230,16 @@ function retryFailed() {
       <section v-if="groupedTasks.personal.length" class="space-y-2">
         <h2 class="text-sm font-medium text-muted-foreground">個人 Inbox</h2>
         <div
-          v-for="task in groupedTasks.personal"
-          :key="task.id"
+          v-for="row in groupedTasks.personal.map(taskDisplay)"
+          :key="row.task.id"
           class="flex items-center gap-3 rounded-md border px-3 py-2"
         >
           <a
-            :href="taskDetailHref(tenantDisplayId, task.project.key, task.seq_id)"
+            :href="taskDetailHref(tenantDisplayId, row.task.project.key, row.task.seq_id)"
             class="flex-1 text-link hover:underline"
-            @click="navigateToTask(task, $event)"
+            @click="navigateToTask(row.task, $event)"
           >
-            {{ task.title }}
+            {{ row.task.title }}
           </a>
           <span
             class="inline-flex shrink-0 items-center gap-1.5 rounded bg-muted px-2 py-0.5 text-xs"
@@ -248,13 +247,36 @@ function retryFailed() {
           >
             <span
               class="size-2 rounded-full"
-              :style="{ backgroundColor: task.status.color }"
+              :style="{ backgroundColor: row.task.status.color }"
               aria-hidden="true"
             />
-            {{ task.status.name }}
+            {{ row.task.status.name }}
           </span>
-          <span class="text-xs text-muted-foreground">{{ formatDeadline(task) }}</span>
-          <span>{{ priorityLabel(task.priority) }}</span>
+          <span
+            class="inline-flex shrink-0 items-center gap-1 text-xs"
+            :class="row.deadline?.overdue ? 'text-destructive' : 'text-muted-foreground'"
+            data-testid="task-deadline"
+          >
+            <template v-if="row.deadline">
+              <CalendarDays class="size-3.5 shrink-0" aria-hidden="true" />
+              <span class="sr-only">期限</span>
+              <span>{{ row.deadline.label }}</span>
+            </template>
+            <template v-else>—</template>
+          </span>
+          <span
+            class="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
+            data-testid="task-priority"
+          >
+            <Flag
+              v-if="row.priority"
+              class="size-3.5 shrink-0"
+              :style="{ color: row.priority.color }"
+              aria-hidden="true"
+            />
+            <span class="sr-only">優先度</span>
+            <span>{{ row.priority?.label ?? row.task.priority }}</span>
+          </span>
         </div>
       </section>
 
@@ -267,16 +289,16 @@ function retryFailed() {
           {{ projectTasks[0]?.project.name }}
         </h2>
         <div
-          v-for="task in projectTasks"
-          :key="task.id"
+          v-for="row in projectTasks.map(taskDisplay)"
+          :key="row.task.id"
           class="flex items-center gap-3 rounded-md border px-3 py-2"
         >
           <a
-            :href="taskDetailHref(tenantDisplayId, task.project.key, task.seq_id)"
+            :href="taskDetailHref(tenantDisplayId, row.task.project.key, row.task.seq_id)"
             class="flex-1 text-link hover:underline"
-            @click="navigateToTask(task, $event)"
+            @click="navigateToTask(row.task, $event)"
           >
-            {{ task.title }}
+            {{ row.task.title }}
           </a>
           <span
             class="inline-flex shrink-0 items-center gap-1.5 rounded bg-muted px-2 py-0.5 text-xs"
@@ -284,14 +306,37 @@ function retryFailed() {
           >
             <span
               class="size-2 rounded-full"
-              :style="{ backgroundColor: task.status.color }"
+              :style="{ backgroundColor: row.task.status.color }"
               aria-hidden="true"
             />
-            {{ task.status.name }}
+            {{ row.task.status.name }}
           </span>
-          <span class="rounded bg-muted px-2 py-0.5 text-xs">{{ task.project.key }}</span>
-          <span class="text-xs text-muted-foreground">{{ formatDeadline(task) }}</span>
-          <span>{{ priorityLabel(task.priority) }}</span>
+          <span class="rounded bg-muted px-2 py-0.5 text-xs">{{ row.task.project.key }}</span>
+          <span
+            class="inline-flex shrink-0 items-center gap-1 text-xs"
+            :class="row.deadline?.overdue ? 'text-destructive' : 'text-muted-foreground'"
+            data-testid="task-deadline"
+          >
+            <template v-if="row.deadline">
+              <CalendarDays class="size-3.5 shrink-0" aria-hidden="true" />
+              <span class="sr-only">期限</span>
+              <span>{{ row.deadline.label }}</span>
+            </template>
+            <template v-else>—</template>
+          </span>
+          <span
+            class="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
+            data-testid="task-priority"
+          >
+            <Flag
+              v-if="row.priority"
+              class="size-3.5 shrink-0"
+              :style="{ color: row.priority.color }"
+              aria-hidden="true"
+            />
+            <span class="sr-only">優先度</span>
+            <span>{{ row.priority?.label ?? row.task.priority }}</span>
+          </span>
         </div>
       </section>
 

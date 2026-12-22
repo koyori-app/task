@@ -153,3 +153,82 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
     expect(queries().at(-1)).toMatchObject({ filter: 'today', limit: 50, offset: 0 });
   });
 });
+
+describe('My Tasks の行の期限と優先度は共通の表示を使う（TASK-823）', () => {
+  function taskWith(overrides: Record<string, unknown>) {
+    return { ...task(1), ...overrides };
+  }
+
+  function respondWithTasks(tasks: unknown[]) {
+    GET.mockImplementation(async (path: string) => {
+      if (path === '/v1/tenants') return { data: [{ id: 'tenant-id', display_id: 'acme' }] };
+      return { data: { tasks, total: tasks.length } };
+    });
+  }
+
+  const daysAgo = (days: number) => new Date(new Date().getTime() - days * 86400000).toISOString();
+
+  it('個人 Inbox・プロジェクト両方の行で優先度のラベルとアイコンを出す', async () => {
+    respondWithTasks([
+      taskWith({
+        id: 'personal',
+        project: { id: 'p-personal', key: 'MY', name: 'My', is_personal: true },
+        priority: 'High',
+      }),
+      taskWith({ id: 'project', priority: 'Medium' }),
+    ]);
+    const wrapper = mountPage();
+    await flushPromises();
+
+    const priorities = wrapper.findAll('[data-testid="task-priority"]');
+    expect(priorities.map((node) => node.text())).toEqual(['優先度高', '優先度中']);
+    for (const node of priorities) {
+      expect(node.find('svg').exists()).toBe(true);
+    }
+  });
+
+  it('未完了で期限を過ぎたタスクは超過の字と超過の色を出す', async () => {
+    respondWithTasks([taskWith({ soft_deadline: daysAgo(3) })]);
+    const wrapper = mountPage();
+    await flushPromises();
+
+    const deadline = wrapper.find('[data-testid="task-deadline"]');
+    expect(deadline.text()).toContain('3日超過');
+    expect(deadline.classes()).toContain('text-destructive');
+  });
+
+  it('完了したタスクは期限を過ぎていても超過の色にしない', async () => {
+    respondWithTasks([
+      taskWith({
+        hard_deadline: daysAgo(3),
+        status: { id: 's-2', name: 'Done', color: '#0a0', is_done_state: true },
+      }),
+    ]);
+    const wrapper = mountPage();
+    await flushPromises();
+
+    const deadline = wrapper.find('[data-testid="task-deadline"]');
+    expect(deadline.classes()).toContain('text-muted-foreground');
+    expect(deadline.classes()).not.toContain('text-destructive');
+  });
+
+  it('期限の無いタスクは — を薄い色で出す', async () => {
+    respondWithTasks([taskWith({})]);
+    const wrapper = mountPage();
+    await flushPromises();
+
+    const deadline = wrapper.find('[data-testid="task-deadline"]');
+    expect(deadline.text()).toBe('—');
+    expect(deadline.classes()).toContain('text-muted-foreground');
+  });
+
+  it('未知の優先度でも落ちずにそのまま表示する', async () => {
+    respondWithTasks([taskWith({ priority: 'Unknown' })]);
+    const wrapper = mountPage();
+    await flushPromises();
+
+    const priority = wrapper.find('[data-testid="task-priority"]');
+    expect(priority.text()).toBe('優先度Unknown');
+    expect(priority.find('svg').exists()).toBe(false);
+  });
+});
