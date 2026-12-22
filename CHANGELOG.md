@@ -2,6 +2,24 @@
 
 このファイルは git-cliff（cliff.toml）が生成する。手で編集しない。
 
+## [0.1.75](https://github.com/koyori-app/task/compare/v0.1.74...v0.1.75) - 2026-12-22
+
+ラベル操作が重なったときのデッドロックと競合を修正し、GitHub App 連携の失敗の伝え方と API のエラー応答を整えるとともに、MCP の既定の許可リストに Hermes Agent を足す
+
+### 修正
+
+- **backend**: 入力を読めない要求の応答を ServerError の JSON に揃える ([TASK-799](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-799))（[TASK-805](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-805) を解決） ([#1515](https://github.com/koyori-app/task/pull/1515))
+- **backend**: GitHub App のインストールから戻ったときの失敗を設定画面へ理由付きで戻す ([TASK-800](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-800))（[TASK-804](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-804) を解決） ([#1516](https://github.com/koyori-app/task/pull/1516))
+- **backend**: 通知設定の初回保存とラベルのインポートが同時に走っても 409 にしない ([TASK-801](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-801)) ([#1517](https://github.com/koyori-app/task/pull/1517))
+- **backend**: 上書きのラベルのインポートと名前の変更が重なってもデッドロックしない ([TASK-806](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-806)) ([#1519](https://github.com/koyori-app/task/pull/1519))
+- **backend**: タスクのラベルの置き換えと削除が重なってもデッドロックしない ([TASK-807](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-807))（[TASK-808](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-808) を解決） ([#1520](https://github.com/koyori-app/task/pull/1520))
+- **frontend**: GitHub 連携後に古いインストール失敗のエラーを出さない ([TASK-118](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-118)) ([#1524](https://github.com/koyori-app/task/pull/1524))
+- DCR を受けない登録の口と .well-known の無い文書に JSON の 404 を返す ([TASK-831](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-831)) ([#1537](https://github.com/koyori-app/task/pull/1537))
+- **backend**: MCP の既定の許可リストに Hermes Agent を足す ([TASK-830](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-830)) ([#1536](https://github.com/koyori-app/task/pull/1536))
+
+### ドキュメント
+
+- **backend**: パスの変数を OpenAPI に path の引数として宣言する ([TASK-770](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-770)) ([#1518](https://github.com/koyori-app/task/pull/1518))
 ## [0.1.74](https://github.com/koyori-app/task/compare/v0.1.73...v0.1.74) - 2026-12-20
 
 タスク更新が同時に走るときの競合を修正し、外部 Issue への書き戻しの重複を減らすとともに、履歴・通知の処理と API のエラー応答の記載を整える
