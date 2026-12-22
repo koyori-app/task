@@ -83,6 +83,25 @@ describe('AppHeaderSearch', () => {
     expect(wrapper.text()).toContain('一部のプロジェクトを検索できませんでした');
   });
 
+  it('失敗した検索は同じ語を打ち直すと再検索する', async () => {
+    vi.useFakeTimers();
+    setProjects(1);
+    GET.mockImplementationOnce(async () => ({ error: { message: 'boom' } }));
+    const wrapper = mountSearch();
+    await searchFor(wrapper, 'タスク');
+    expect(GET).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain('検索に失敗しました。もう一度お試しください');
+
+    GET.mockImplementation(async () => ({
+      data: { tasks: [{ id: 't-1', seq_id: 7, title: '回復後のタスク' }] },
+    }));
+    await searchFor(wrapper, '');
+    await searchFor(wrapper, 'タスク');
+
+    expect(GET).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).toContain('回復後のタスク');
+  });
+
   it('すべての検索が失敗したら失敗の案内を出す', async () => {
     vi.useFakeTimers();
     setProjects(2);

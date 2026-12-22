@@ -43,7 +43,8 @@ const term = refDebounced(
 const search = useQuery({
   queryKey: computed(() => ['header-task-search', tenantId.value, projectIds.value, term.value]),
   enabled: computed(() => !!tenant.value && term.value.length > 0 && projects.value.length > 0),
-  staleTime: 30_000,
+  // 失敗を含む結果は古いものとして扱い、同じ語を打ち直せばすぐ再検索できるようにする
+  staleTime: (query) => (query.state.data?.some((result) => result.failed) ? 0 : 30_000),
   retry: false,
   queryFn: () =>
     Promise.all(
