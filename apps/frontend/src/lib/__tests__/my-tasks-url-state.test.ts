@@ -27,11 +27,11 @@ describe('parseMyTasksUrlState', () => {
     expect(parseMyTasksUrlState({ tab: 'tomorrow' }).tab).toBe('today');
   });
 
-  it('shown は 50 の倍数へ切り上げ、200 で頭打ち、不正な値は 50', () => {
+  it('shown は 50 の倍数へ切り上げ、不正な値は 50', () => {
     expect(parseMyTasksUrlState({ shown: '51' }).shown).toBe(100);
     expect(parseMyTasksUrlState({ shown: '1' }).shown).toBe(50);
     expect(parseMyTasksUrlState({ shown: '0' }).shown).toBe(50);
-    expect(parseMyTasksUrlState({ shown: '250' }).shown).toBe(200);
+    expect(parseMyTasksUrlState({ shown: '250' }).shown).toBe(250);
     expect(parseMyTasksUrlState({ shown: '-100' }).shown).toBe(50);
     expect(parseMyTasksUrlState({ shown: '1.5' }).shown).toBe(50);
     expect(parseMyTasksUrlState({ shown: 'x' }).shown).toBe(50);
@@ -48,15 +48,15 @@ describe('applyMyTasksUrlState', () => {
     expect(url.search).toBe('');
   });
 
-  it('tab と shown を書き、shown は 200 で頭打ち', () => {
+  it('tab と shown を書き、200 を超える件数もそのまま書く', () => {
     const url = applyMyTasksUrlState(new URL(BASE), { tab: 'overdue', shown: 250, selected: null });
     expect(url.searchParams.get('tab')).toBe('overdue');
-    expect(url.searchParams.get('shown')).toBe('200');
+    expect(url.searchParams.get('shown')).toBe('250');
   });
 
   it('書いて読めば同じ状態になる', () => {
     for (const tab of MY_TASKS_TABS) {
-      for (const shown of [50, 100, 150, 200]) {
+      for (const shown of [50, 100, 150, 200, 250, 300]) {
         const url = applyMyTasksUrlState(new URL(BASE), { tab, shown, selected: null });
         expect(parseMyTasksUrlState(Object.fromEntries(url.searchParams))).toEqual({
           tab,

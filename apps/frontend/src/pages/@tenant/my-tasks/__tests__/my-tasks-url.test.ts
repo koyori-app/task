@@ -153,6 +153,7 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
       expect.objectContaining({ limit: 200, offset: 0 }),
       expect.objectContaining({ limit: 50, offset: 200 }),
     ]);
+    expect(urlParams().get('shown')).toBe('250');
 
     const before = queries().length;
     await queryClient.invalidateQueries({
@@ -164,6 +165,19 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
       expect.objectContaining({ limit: 50, offset: 200 }),
     ]);
     expect(wrapper.findAll('a').length).toBe(250);
+  });
+
+  it('200 件を超える件数は URL から復元する', async () => {
+    respondWith(300);
+    const wrapper = mountPage({ shown: '250' });
+    await flushPromises();
+
+    expect(queries()).toEqual([
+      expect.objectContaining({ limit: 200, offset: 0 }),
+      expect.objectContaining({ limit: 50, offset: 200 }),
+    ]);
+    expect(wrapper.findAll('a').length).toBe(250);
+    expect(wrapper.text()).toContain('タスク250');
   });
 
   it('テナント一覧が後から届いても（再読み込み・共有リンク）?shown= を 50 件に戻さない', async () => {

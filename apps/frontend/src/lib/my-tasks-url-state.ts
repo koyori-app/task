@@ -7,12 +7,12 @@ export type MyTasksTab = (typeof MY_TASKS_TABS)[number];
 
 /** 1 回に取る件数（「もっと見る」1 回分） */
 export const MY_TASKS_PAGE_LIMIT = 50;
-/** URL から復元する件数の上限。マイタスク API の `limit` の上限と同じ */
-export const MY_TASKS_MAX_SHOWN = 200;
+/** 1 回の取得で API に渡す `limit` の上限。表示件数はこの上限を超えて増やせる */
+export const MY_TASKS_FETCH_LIMIT = 200;
 
 export type MyTasksUrlState = {
   tab: MyTasksTab;
-  /** 読み込んで表示している件数。`MY_TASKS_PAGE_LIMIT` の倍数で、上限は `MY_TASKS_MAX_SHOWN` */
+  /** 読み込んで表示している件数。`MY_TASKS_PAGE_LIMIT` の倍数 */
   shown: number;
   /** オーバーレイで開いているタスクの seq key（例: "ENG-42"）。無ければ null */
   selected: string | null;
@@ -39,7 +39,7 @@ export function parseMyTasksUrlState(
 function normalizeShown(raw: string | undefined): number {
   if (raw === undefined || !/^\d+$/.test(raw)) return MY_TASKS_PAGE_LIMIT;
   const pages = Math.ceil(Number(raw) / MY_TASKS_PAGE_LIMIT);
-  return Math.min(Math.max(pages, 1) * MY_TASKS_PAGE_LIMIT, MY_TASKS_MAX_SHOWN);
+  return Math.max(pages, 1) * MY_TASKS_PAGE_LIMIT;
 }
 
 /** 状態を URL へ書き戻す。今日のタブと 1 回分の件数は書かない。扱わないキーは触らない */
@@ -48,7 +48,7 @@ export function applyMyTasksUrlState(url: URL, state: MyTasksUrlState): URL {
   if (state.tab === DEFAULT_MY_TASKS_URL_STATE.tab) next.searchParams.delete('tab');
   else next.searchParams.set('tab', state.tab);
   if (state.shown <= MY_TASKS_PAGE_LIMIT) next.searchParams.delete('shown');
-  else next.searchParams.set('shown', String(Math.min(state.shown, MY_TASKS_MAX_SHOWN)));
+  else next.searchParams.set('shown', String(state.shown));
   if (state.selected) next.searchParams.set('selected', state.selected);
   else next.searchParams.delete('selected');
   return next;

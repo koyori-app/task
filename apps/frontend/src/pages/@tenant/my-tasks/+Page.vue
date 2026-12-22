@@ -19,7 +19,7 @@ import type { components } from '@/generated/api';
 import type { TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
 import { fetchClient } from '@/lib/api-vue-query';
 import {
-  MY_TASKS_MAX_SHOWN,
+  MY_TASKS_FETCH_LIMIT,
   MY_TASKS_PAGE_LIMIT,
   applyMyTasksUrlState,
   myTasksEmptyMessage,
@@ -98,9 +98,9 @@ const tasksQuery = useQuery({
     const { path, query } = queryKey[2].params;
     const tasks: MyTaskItem[] = [];
     let total = 0;
-    // API の 1 回の limit は MY_TASKS_MAX_SHOWN まで。表示中の件数がそれを超えたら続きを分けて取る
+    // API の 1 回の limit は MY_TASKS_FETCH_LIMIT まで。表示中の件数がそれを超えたら続きを分けて取る
     while (tasks.length < query.limit) {
-      const chunkLimit = Math.min(MY_TASKS_MAX_SHOWN, query.limit - tasks.length);
+      const chunkLimit = Math.min(MY_TASKS_FETCH_LIMIT, query.limit - tasks.length);
       const { data, error } = await fetchClient.GET(MY_TASKS_PATH, {
         params: { path, query: { ...query, limit: chunkLimit, offset: tasks.length } },
         signal,
@@ -162,7 +162,7 @@ watch([activeFilter, limit, selectedTaskId], () => {
 // 同じページへのクライアント遷移（`?tab=week` を見ている間にサイドバーの My Tasks を押す等）は
 // ページが作り直されないので、URL の変化に追従する。今の状態と同じなら何もしない
 watch(urlState, (next) => {
-  const shown = Math.min(limit.value, MY_TASKS_MAX_SHOWN);
+  const shown = limit.value;
   if (next.selected !== selectedTaskId.value) {
     overlayParentStack.value = [];
     selectedTaskId.value = next.selected;
