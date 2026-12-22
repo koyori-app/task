@@ -97,6 +97,10 @@ export const LoopbackClient: Story = {
     await expect(canvas.getByTestId('loopback-warning')).toHaveTextContent(
       'この端末で動くアプリが接続を求めています。',
     );
+    await expect(canvas.getByTestId('loopback-warning')).toHaveTextContent(
+      '上に出ている名前はアプリが名乗っているだけです。',
+    );
+    await expect(canvas.getByTestId('loopback-warning')).not.toHaveTextContent('Codex');
     await expect(canvas.getByTestId('redirect-host')).toHaveTextContent('127.0.0.1:53124');
     await expect(canvas.getByRole('checkbox', { name: /write:task/ })).not.toBeChecked();
     await expect(canvas.getByRole('checkbox', { name: /read:task/ })).toBeChecked();

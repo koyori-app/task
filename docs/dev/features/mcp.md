@@ -12,7 +12,7 @@ sidebar:
 backend は MCP（Model Context Protocol）のサーバーを `POST /mcp` で公開する。
 Claude Code などの MCP クライアントは、URL と PAT を設定するか、OAuth で接続を許可すると、タスクを読み書きでき、ドライブの Markdown の文書を検索して読める。
 CLI を入れにくい環境で、CLI の代わりに使うためのものである。
-OAuth の認可サーバーも backend が兼ね、claude.ai、Claude Code、ChatGPT、Codex からコネクタとして接続できる。
+OAuth の認可サーバーも backend が兼ね、claude.ai、Claude Code、ChatGPT、Codex、Hermes Agent からコネクタとして接続できる。
 ツールは 37 個で、タスクを実装する流れで使うもの、レビュー指摘とレビュー済み PR を扱うもの、タスクの一括作成と削除、依存関係、自分のタスク、スプリント、通知、テナントの一覧、ドライブの文書を読むものがある。
 
 ## 用語
@@ -77,6 +77,7 @@ SDK の rmcp 3.11 が対応するバージョンの要求を受ける。
 
 クライアントの登録は CIMD だけで行う。
 backend は `client_id` の URL からメタデータの文書を取り、`client_id` が URL と一致すること、`redirect_uris`、認証方式を確かめる。
+画面に出す `client_name` に、制御の字（改行とタブを含む）、向きを変える字（bidi の制御）、ゼロ幅の字、行と段落の区切りがあれば、文書を断る。字を落とすと名乗りを書き換えることになるので、落とさない。絵文字の並びに要る ZWJ と異体字選択子、日本語は通す。
 受ける認証方式は `none` だけで、クライアントの認証を付けたトークンの要求は 401 `invalid_client` で断る。
 文書は 5 KB までを読み、リダイレクトは追わず、特殊用途のアドレスへ解決する URL は取りに行かない。
 取得した文書は、応答の `Cache-Control` の `max-age` を 60 秒から 86400 秒の間に丸めた時間だけ保存する。`max-age` が無ければ 300 秒である。`no-store` か `no-cache` の付いた文書は、下限の 60 秒だけ保存する。
@@ -111,12 +112,12 @@ backend は `client_id` の URL からメタデータの文書を取り、`clien
 
 | 値 | 受けるクライアント |
 |---|---|
-| 未設定、空文字 | 既定の 4 つ |
+| 未設定、空文字 | 既定の 6 つ |
 | `*` | 任意の https の `client_id` |
 | `none` | なし。新しい同意も、既存の許可も止まる |
-| それ以外 | 書いた `client_id` だけ。既定の 4 つは含まない |
+| それ以外 | 書いた `client_id` だけ。既定の 6 つは含まない |
 
-既定の 4 つは次のとおりである。
+既定の 6 つは次のとおりである。
 
 | クライアント | `client_id` | 戻り先 |
 |---|---|---|
@@ -124,6 +125,8 @@ backend は `client_id` の URL からメタデータの文書を取り、`clien
 | Claude Code | `https://claude.ai/oauth/claude-code-client-metadata` | loopback |
 | ChatGPT | `https://chatgpt.com/oauth/client.json` | https |
 | Codex CLI | `https://chatgpt.com/oauth/codex/client.json` | loopback |
+| Hermes Agent（旧い版でログインした接続） | `https://nousresearch.github.io/hermes-agent/docs/oauth/client-metadata.json` | loopback |
+| Hermes Agent | `https://hermesagent.com/oauth/client-metadata.json` | loopback |
 
 本番の compose は、`.env` に書いた `OAUTH_ALLOWED_CLIENT_IDS` を backend に渡す。
 一覧から外したクライアントの許可は、backend を再起動した時点で使えなくなる。一覧に戻せば、期限の内の許可は再び使える。
@@ -518,9 +521,9 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 - クライアントが求めた scope のチェックボックス。`read:drive` を含め、すべてチェックした状態で始める
 - 「許可する」と「拒否する」
 
-戻り先が利用者の端末（loopback）のクライアントでは、表示を次のように変える。対象は Claude Code と Codex CLI である。
+戻り先が利用者の端末（loopback）のクライアントでは、表示を次のように変える。既定の一覧では、Claude Code、Codex CLI、Hermes Agent が当たる。
 
-- 「この端末で動くアプリが接続を求めています。自分で Claude Code や Codex から接続を始めた直後でなければ、拒否してください。」を出す
+- 「この端末で動くアプリが接続を求めています。上に出ている名前はアプリが名乗っているだけです。そのアプリから自分で接続を始めた直後でなければ、拒否してください。」を出す。固定の文で、製品の名も、アプリが名乗る名前も入れない。名前は見出しの下にだけ出す
 - 戻り先をポートまで出す
 - テナントは、候補が 1 件でも選んでいない状態で始める
 - `write:task` と `write:review` はチェックを外した状態で始める
@@ -554,7 +557,7 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 - 同じクライアントで接続し直すと、古い許可が期限まで一覧に残り、同じ名前が並ぶ。作成日時は持たないので、最終使用と期限で見分ける
 - パスワードの再設定や一括失効などで取り消した許可の `oauth_tokens` の行は、利用者を削除するまで残る
 - リフレッシュトークンの再利用は猶予なく許可を取り消すので、応答が届かなかった再送や、同時の更新でも、接続し直しになる
-- Codex の IDE 拡張とクラウドの Codex が、どの `client_id` で接続するかは確かめていない。既定の 4 つと違えば、`OAUTH_ALLOWED_CLIENT_IDS` に足す
+- Codex の IDE 拡張とクラウドの Codex が、どの `client_id` で接続するかは確かめていない。既定の 6 つと違えば、`OAUTH_ALLOWED_CLIENT_IDS` に足す
 - claude.ai、ChatGPT、Codex からの実際の接続は確かめていない
 - Claude Code から PAT で接続すること（`.mcp.json` の `headers` と、local スコープの上書きの両方）は確かめていない
 - このリポジトリの `.mcp.json` で、Claude Code のクラウド環境から接続できるかは確かめていない
@@ -606,3 +609,6 @@ OAuth で渡せる scope は、ツールが使う `read:tenant`、`read:project`
 | 2026-12-02 | 依存関係のツールを 3 個足す（TASK-616） | REST API にある一覧、追加、削除を、CLI と MCP からも行えるようにする。`target` は `KEY-N` でも受ける。相手は同じプロジェクトに限るので、プロジェクトの一覧からではなく `task` のプロジェクトの中で引く |
 | 2026-12-07 | `submit_review` の `head_sha` は 64 桁（SHA-256 の repo）も受ける（TASK-129） | 規則は API と同じ `common::validation::COMMIT_SHA_REGEX` を使い、断る文面も CLI と同じ句（`COMMIT_SHA_EXPECTED`）にする |
 | 2026-12-21 | MCP の SDK が撃つ「無い」道に、画面の HTML でなく JSON の 404 を返す（TASK-831） | `/register` は利用者の登録画面の道で、Vike は method を見ずに 200 の HTML を返す。SDK（Python）は `registration_endpoint` が無くても慣例の `/register` へ登録を POST し、HTML を JSON として読めずに 「Invalid registration response」で落ちた。`/.well-known/` の下の無い文書も、本文が画面の HTML だった。`POST /register` と `/.well-known/*` だけを Elysia の側で JSON の 404 にし、`GET /register` と他の頁は変えない |
+| 2026-12-21 | 既定の許可の一覧に Hermes Agent を足す | 文書は Claude Code・Codex CLI と同じ型（`none` の公開クライアントで、戻り先は loopback の http）で、今の検証をそのまま通る。既定に無いと、運用者が一覧を書くまで接続できない |
+| 2026-12-21 | Hermes Agent の新しい URL（`hermesagent.com`）も既定に足し、旧い URL も残す | Hermes Agent は新しい版で `client_id` の URL を移した。旧い URL は、旧い版で済ませたログインを使い続ける時に使われるので、外すとその接続が止まる。新しい文書も、戻り先と認証方式は旧い文書と同じで、今の検証をそのまま通る |
+| 2026-12-22 | `client_name` の見えない字と向きを変える字は、落とさず文書を断る。同意の画面の loopback の注意書きには名前を入れない | 名前はクライアントの自称で、bidi の制御やゼロ幅の字で別の名に見せられる。正直な文書はこれらの字を使わないので、断っても困らない。落とすと、`Hermes` と `Agent` の間のゼロ幅の字が消えて別の名になるように、名乗りを書き換える。注意書きは利用者が読む指示なので、自称の名を混ぜない |
