@@ -1,5 +1,6 @@
 //! タスクの添付一覧。添付一覧 API とタスク詳細の応答で共有する。
 
+use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use sea_orm::sea_query::Expr;
@@ -15,10 +16,11 @@ use entity::{drive_files, task_attachments};
 use payload::task_extensions::TaskAttachmentResponse;
 
 /// タスクの添付を新しい順に返す（Drive ファイルの行との JOIN 1 回）。
-pub async fn list_for_task<C: ConnectionTrait>(
+pub async fn list_for_task<C: DbConn>(
     db: &C,
     task_id: Uuid,
 ) -> Result<Vec<TaskAttachmentResponse>, AppError> {
+    let db = db.conn();
     Ok(list_for_tasks(db, &[task_id])
         .await?
         .remove(&task_id)
@@ -55,7 +57,7 @@ pub async fn list_for_tasks<C: ConnectionTrait>(
 
 /// Drive のファイルをタスクに添付する。先頭の bool は「新しく作った」
 /// （true = 201、false = 本文由来を手動へ昇格 = 200）。
-pub async fn attach<C: ConnectionTrait>(
+pub async fn attach<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
@@ -63,6 +65,7 @@ pub async fn attach<C: ConnectionTrait>(
     user_id: Uuid,
     drive_file_id: Uuid,
 ) -> Result<(bool, task_attachments::Model, drive_files::Model), AppError> {
+    let db = db.conn();
     let file = drive_files::Entity::find_by_id(drive_file_id)
         .one(db)
         .await?
@@ -135,13 +138,14 @@ pub async fn attach<C: ConnectionTrait>(
 }
 
 /// 手動の添付を解除する。作成者かテナントのオーナー・`Admin` だけが解除できる。
-pub async fn detach<C: ConnectionTrait>(
+pub async fn detach<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     task_id: Uuid,
     attachment_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let attachment = task_attachments::Entity::find()
         .filter(task_attachments::Column::Id.eq(attachment_id))
         .filter(task_attachments::Column::TaskId.eq(task_id))

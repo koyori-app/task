@@ -12,7 +12,7 @@ use axum::{
 use axum_session::Session;
 use axum_session_redispool::SessionRedisPool;
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;

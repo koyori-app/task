@@ -12,8 +12,8 @@ use axum::{
 };
 use axum_valid::Valid;
 use payload::task_extensions::*;
-use sea_orm::prelude::Uuid;
 use std::collections::HashSet;
+use uuid::Uuid;
 
 const BULK_MAX_TASKS: usize = 100;
 

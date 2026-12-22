@@ -1,5 +1,6 @@
 //! タスクの更新（単体・一括の 1 件）。
 
+use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
@@ -172,13 +173,14 @@ async fn is_ancestor_of<C: ConnectionTrait>(
 /// 親を変える更新は循環の検査のために SERIALIZABLE で走り、重なった更新・削除・改名と直列化の失敗（40001）や
 /// デッドロック（40P01）になりうる。そのときは全部巻き戻して最初からやり直す（書き込みは確定した 1 回分だけ残る）
 pub async fn update_task(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     project_id: Uuid,
     task_id: Uuid,
     actor_id: Uuid,
     payload: &UpdateTaskRequest,
 ) -> Result<(tasks::Model, bool), AppError> {
+    let db = db.conn();
     let once = || update_task_once(db, tenant_id, project_id, task_id, actor_id, payload);
     if payload.clear_parent_task_id || payload.parent_task_id.is_some() {
         crate::projects::retry_serializable("change parent task", task_id, once).await
@@ -266,11 +268,19 @@ async fn update_task_once(
     let existing_soft = task.soft_deadline.map(|dt| dt.with_timezone(&Utc));
     let existing_hard = task.hard_deadline.map(|dt| dt.with_timezone(&Utc));
     if let Some(ref assignees) = payload.assignees {
+        let current = task_assignees::Entity::find()
+            .filter(task_assignees::Column::TaskId.eq(task_id))
+            .all(&txn)
+            .await?;
         for assignee in assignees {
             if assignee.role.is_empty() {
                 return Err(AppError::BadRequest);
             }
-            require_project_access(&txn, tenant_id, project_id, assignee.user_id).await?;
+            // 残る担当者の行には触れないので、確かめるのは新しく足す人だけ。プロジェクトに入れなく
+            // なった人が残っていても、ほかの人を足し外しできる
+            if !current.iter().any(|old| old.user_id == assignee.user_id) {
+                require_project_access(&txn, tenant_id, project_id, assignee.user_id).await?;
+            }
         }
     }
 
@@ -576,13 +586,14 @@ pub(crate) async fn insert_task_label<C: ConnectionTrait>(
 
 /// 一括更新の 1 件ぶん（1 件 1 トランザクション）。戻り値の bool は `update_task` と同じ。
 pub async fn bulk_update_one(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     project_id: Uuid,
     task_id: Uuid,
     user_id: Uuid,
     update: &BulkUpdateFields,
 ) -> Result<bool, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let ctx = TaskEventContext {
         project_id,

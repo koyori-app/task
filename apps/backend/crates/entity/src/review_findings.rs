@@ -21,6 +21,11 @@ pub enum FindingSeverity {
 }
 
 impl FindingSeverity {
+    /// 全ての値。`sea-orm` に依存しない handler が、写しの型と突き合わせるのに使う
+    pub fn all() -> impl Iterator<Item = Self> {
+        <Self as sea_orm::Iterable>::iter()
+    }
+
     /// マージ前に解消が必要な重大度か。
     pub fn blocks_merge(self) -> bool {
         matches!(self, Self::High | Self::Medium)
@@ -85,6 +90,11 @@ pub enum FindingState {
 }
 
 impl FindingState {
+    /// 全ての値。`sea-orm` に依存しない handler が、写しの型と突き合わせるのに使う
+    pub fn all() -> impl Iterator<Item = Self> {
+        <Self as sea_orm::Iterable>::iter()
+    }
+
     /// API・メッセージで使う表記（`FromStr` の裏返し）。
     pub fn as_str(self) -> &'static str {
         match self {

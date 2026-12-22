@@ -26,7 +26,13 @@ import {
   parseMyTasksUrlState,
   type MyTasksTab,
 } from '@/lib/my-tasks-url-state';
-import { PRIORITY_CONFIG, formatDeadline, taskDetailHref, taskSeqKey } from '@/lib/task-display';
+import {
+  PRIORITY_CONFIG,
+  formatDeadline,
+  taskDetailHref,
+  taskSeqKey,
+  type ApiPriority,
+} from '@/lib/task-display';
 import { MY_TASKS_PATH } from '@/lib/task-query';
 
 type MyTaskItem = components['schemas']['MyTaskItem'];
@@ -253,14 +259,18 @@ function onOverlayOpenChange(open: boolean) {
   selectedTaskId.value = next;
 }
 
-/** 優先度の見た目。知らない値（古いデータ・見本）は null にして何も出さない */
+/** 優先度の見た目。知らない値（古いデータ・見本）は null にし、欄には値をそのまま出す */
 function priorityOf(task: MyTaskItem) {
-  return PRIORITY_CONFIG[task.priority] ?? null;
+  return Object.hasOwn(PRIORITY_CONFIG, task.priority)
+    ? PRIORITY_CONFIG[task.priority as ApiPriority]
+    : null;
 }
 
+/** 完了したタスクは期限を過ぎていても超過にしない。期限が無ければ null */
 function deadlineOf(task: MyTaskItem) {
-  const d = task.soft_deadline ?? task.hard_deadline;
-  return d ? (formatDeadline(d) ?? { label: '—', overdue: false }) : { label: '—', overdue: false };
+  return formatDeadline(task.soft_deadline ?? task.hard_deadline, {
+    done: task.status.is_done_state,
+  });
 }
 
 function retryFailed() {
@@ -365,19 +375,34 @@ function retryFailed() {
                 <div
                   class="flex shrink-0 items-center gap-3 self-center text-xs text-muted-foreground"
                 >
+                  <!-- 欄は固定幅にして、行をまたいで位置を揃える -->
                   <span
-                    class="inline-flex items-center gap-1"
-                    :class="deadlineOf(task).overdue && 'text-destructive'"
+                    class="inline-flex w-24 shrink-0 items-center gap-1"
+                    :class="
+                      deadlineOf(task)?.overdue ? 'text-destructive' : 'text-muted-foreground'
+                    "
+                    data-testid="task-deadline"
                   >
-                    <PhCalendarBlank class="size-3.5" aria-hidden="true" />
-                    {{ deadlineOf(task).label }}
+                    <template v-if="deadlineOf(task)">
+                      <PhCalendarBlank class="size-3.5 shrink-0" aria-hidden="true" />
+                      <span class="sr-only">期限</span>
+                      <span class="truncate">{{ deadlineOf(task)!.label }}</span>
+                    </template>
+                    <template v-else>—</template>
                   </span>
                   <span
-                    v-if="priorityOf(task)"
-                    class="inline-flex w-14 items-center gap-1 text-(--koyori-color-text-secondary)"
+                    class="inline-flex w-16 shrink-0 items-center gap-1 text-(--koyori-color-text-secondary)"
+                    data-testid="task-priority"
                   >
-                    <component :is="priorityOf(task)!.icon" class="size-3.5" />
-                    {{ priorityOf(task)!.label }}
+                    <component
+                      :is="priorityOf(task)!.icon"
+                      v-if="priorityOf(task)"
+                      class="size-3.5 shrink-0"
+                      :style="{ color: priorityOf(task)!.color }"
+                      aria-hidden="true"
+                    />
+                    <span class="sr-only">優先度</span>
+                    <span class="truncate">{{ priorityOf(task)?.label ?? task.priority }}</span>
                   </span>
                 </div>
               </div>

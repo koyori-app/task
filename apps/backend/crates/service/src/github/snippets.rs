@@ -20,6 +20,7 @@
 //! 誰に見せてよいかはここでは決めない。呼び出し側（handler）が、連携行のプロジェクトに
 //! 入れる利用者かを確かめてから [`snippet_for`] を呼ぶ。
 
+use crate::db_handle::DbConn;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -227,11 +228,12 @@ pub(crate) fn checked_request(
 /// 認可ではない（入れるかどうかは呼び出し側が候補ごとに確かめる）。絞らずに件数で切ると、
 /// 同じリポジトリを多くのテナントが連携しているときに、無関係なテナントの行で枠が埋まる。
 pub async fn find_integrations(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     owner: &str,
     repo: &str,
 ) -> Result<Vec<(GithubIntegration, Uuid)>, DbErr> {
+    let db = db.conn();
     let query = integration::by_repo_ci(
         integration::GITHUB_HOST,
         integration::GITHUB_HOST_URL,

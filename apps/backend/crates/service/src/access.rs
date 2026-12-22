@@ -3,6 +3,7 @@
 //! 認可（handler）と通知の宛先抽出（service）が同じルールを見る必要があるため、
 //! ここに一本化する。handler 側は `auth_helpers` が再公開している。
 
+use crate::db_handle::DbConn;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::{
@@ -31,11 +32,12 @@ pub fn listable_projects(tenant_id: Uuid) -> sea_orm::Select<projects::Entity> {
 /// その人のこのテナントでのロール。所属行が無ければ `None`。
 ///
 /// オーナーの判定はここを通す（`Owner` の行は 1 テナントに 1 行）。
-pub async fn tenant_role<C: ConnectionTrait>(
+pub async fn tenant_role<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<Option<TenantRole>, sea_orm::DbErr> {
+    let db = db.conn();
     tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
         .filter(tenant_members::Column::UserId.eq(user_id))
@@ -47,11 +49,12 @@ pub async fn tenant_role<C: ConnectionTrait>(
 }
 
 /// オーナーまたはテナント `Admin` か（[`TenantRole::can_administer`]）。テナントが無ければ NotFound。
-pub async fn is_tenant_admin<C: ConnectionTrait>(
+pub async fn is_tenant_admin<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
+    let db = db.conn();
     crate::tenants::find(db, tenant_id).await?;
     Ok(tenant_role(db, tenant_id, user_id)
         .await?
@@ -62,12 +65,13 @@ pub async fn is_tenant_admin<C: ConnectionTrait>(
 ///
 /// 規則は [`TenantRole::can_manage_role`]。今のロールを見て判定するときは、対象の行を
 /// 押さえたトランザクションの中で呼ぶ。
-pub async fn require_can_manage_role<C: ConnectionTrait>(
+pub async fn require_can_manage_role<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     actor_id: Uuid,
     role: &TenantRole,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     match tenant_role(db, tenant_id, actor_id).await? {
         Some(actor) if actor.can_manage_role(role) => Ok(()),
         _ => Err(AppError::Forbidden),
@@ -75,10 +79,11 @@ pub async fn require_can_manage_role<C: ConnectionTrait>(
 }
 
 /// テナントのオーナー（`Owner` の行の利用者）。
-pub async fn tenant_owner_id<C: ConnectionTrait>(
+pub async fn tenant_owner_id<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
 ) -> Result<Option<Uuid>, sea_orm::DbErr> {
+    let db = db.conn();
     Ok(tenant_owner_ids(db, &[tenant_id]).await?.remove(&tenant_id))
 }
 
@@ -196,11 +201,12 @@ pub async fn guest_tenant_ids<C: ConnectionTrait>(
 /// 公開規則（メンバー未指定＝テナント全体に開放）はここでは見ない —
 /// 公開 project は客分に開かないため、明示指定の行だけを数える。
 /// 個人プロジェクトの行も数えない（`is_shared_project_explicit_member` の doc）。
-pub async fn explicit_member_project_ids<C: ConnectionTrait>(
+pub async fn explicit_member_project_ids<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<HashSet<Uuid>, AppError> {
+    let db = db.conn();
     let project_ids: Vec<Uuid> = project_members::Entity::find()
         .filter(project_members::Column::UserId.eq(user_id))
         .select_only()
@@ -388,12 +394,13 @@ pub struct AccessSubject {
 /// 所属があっても、テナントが 2FA を強制していて利用者が 2FA を満たさなければ 403
 /// （`2fa-setup-required`）。強制前に得たセッション・PAT・Device Token もここで止める。
 /// BOT は強制の対象から外す（TOTP もパスキーも持てない）。
-pub async fn authorize_tenant<C: ConnectionTrait>(
+pub async fn authorize_tenant<C: DbConn>(
     db: &C,
     subject: AccessSubject,
     tenant_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<TenantAccessSnapshot, AppError> {
+    let db = db.conn();
     let snapshot = tenant_access_snapshot(
         db,
         subject.user_id,
@@ -478,12 +485,13 @@ pub struct ProjectAccess {
 }
 
 impl ProjectAccess {
-    pub async fn authorize<C: ConnectionTrait>(
+    pub async fn authorize<C: DbConn>(
         db: &C,
         subject: AccessSubject,
         tenant_id: TenantId,
         project_id: ProjectId,
     ) -> Result<Self, AppError> {
+        let db = db.conn();
         let snapshot =
             authorize_tenant(db, subject, tenant_id.into(), Some(project_id.into())).await?;
         Ok(Self {
@@ -513,10 +521,11 @@ impl ProjectAccess {
 
 /// 単一プロジェクトの所属と 2FA の判定を、横断一覧に必要な集合へ適用する。
 /// トークンの束縛は認証情報を持つ呼び出し側で適用する。
-pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
+pub async fn accessible_projects_across_tenants<C: DbConn>(
     db: &C,
     user_id: Uuid,
 ) -> Result<(Vec<projects::Model>, HashMap<Uuid, tenants::Model>), AppError> {
+    let db = db.conn();
     let tenant_memberships = tenant_members::Entity::find()
         .filter(tenant_members::Column::UserId.eq(user_id))
         .select_only()
@@ -619,12 +628,13 @@ pub async fn accessible_projects_across_tenants<C: ConnectionTrait>(
 ///
 /// ファイル ID だけで引ける配信経路があるため、所属もここで確かめる。`tenant_id` の
 /// メンバーでない人（ゲストを含む）と、`tenant_id` に無いプロジェクトは `false`。
-pub async fn can_access_project<C: ConnectionTrait>(
+pub async fn can_access_project<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
+    let db = db.conn();
     match tenant_role(db, tenant_id, user_id).await? {
         Some(role) => role_can_access_project(db, tenant_id, &role, project_id, user_id).await,
         None => Ok(false),
@@ -656,11 +666,12 @@ pub async fn role_can_access_project<C: ConnectionTrait>(
 /// 1 人ずつ問い合わせると人数分のクエリになるため、候補一覧はここで集合として返す。
 ///
 /// **テナントに入れることは呼び出し側で確認済みの前提。**
-pub async fn assignable_user_ids<C: ConnectionTrait>(
+pub async fn assignable_user_ids<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
 ) -> Result<Vec<Uuid>, AppError> {
+    let db = db.conn();
     let Some(project) = projects::Entity::find_by_id(project_id).one(db).await? else {
         return Ok(Vec::new());
     };

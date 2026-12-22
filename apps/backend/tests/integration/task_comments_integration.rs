@@ -527,6 +527,152 @@ async fn concurrent_edits_mention_once() {
     assert_eq!(fx.mentioned(alice.id).await, 1);
 }
 
+/// 同じ本文での編集は時刻・履歴・通知を変えず、解決済み `mentions` を返す。
+/// 空白だけの差分は変更として扱い、再送で時刻を保ち、他人は同文でも 403 になる。
+#[tokio::test]
+async fn unchanged_comment_preserves_timestamp_and_history() {
+    let mut fx = setup_lock_fx().await;
+    let alice = fx.app.insert_user(false, false).await;
+    crate::common::ensure_tenant_member_for_project(&fx.app.state.db, fx.project_id, alice.id)
+        .await;
+
+    let body = format!("<@{}> 元の本文", alice.id);
+    let create_res = fx
+        .app
+        .post_json_with_session(&fx.comments, serde_json::json!({ "body": body }))
+        .await;
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created: Value = create_res.json().await.expect("created comment json");
+    let comment_id = created["id"].as_str().expect("comment id");
+    let comment_uuid: uuid::Uuid = comment_id.parse().expect("uuid");
+    let comment_path = format!("{}/{comment_id}", fx.comments);
+
+    assert_eq!(created["created_at"], created["updated_at"]);
+    assert!(
+        created["mentions"]
+            .as_object()
+            .expect("mentions object")
+            .contains_key(&alice.id.to_string()),
+        "作成時の応答に解決済み mentions が含まれる"
+    );
+    let initial_row = task_comments::Entity::find_by_id(comment_uuid)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mentioned_after_create = fx.mentioned(alice.id).await;
+    assert_eq!(mentioned_after_create, 1);
+
+    // 同じ本文で PUT しても時刻・履歴・通知は変わらず、解決済み mentions を返す
+    let noop_res = fx
+        .app
+        .put_json_with_session(&comment_path, serde_json::json!({ "body": body }))
+        .await;
+    assert_eq!(noop_res.status(), StatusCode::OK);
+    let noop: Value = noop_res.json().await.expect("noop json");
+    assert_eq!(noop["id"], created["id"]);
+    assert_eq!(noop["body"], created["body"]);
+    assert_eq!(noop["created_at"], created["created_at"]);
+    assert_eq!(noop["updated_at"], created["updated_at"]);
+    assert_eq!(noop["mentions"], created["mentions"]);
+
+    let after_noop = task_comments::Entity::find_by_id(comment_uuid)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_noop.created_at, initial_row.created_at);
+    assert_eq!(after_noop.updated_at, initial_row.updated_at);
+    assert_eq!(fx.activities("comment_edited").await, 0);
+    assert_eq!(fx.mentioned(alice.id).await, mentioned_after_create);
+
+    // 末尾に半角空白だけを足すと完全一致しないため更新され、履歴が 1 件付く
+    let body_with_space = format!("{body} ");
+    let edit_res = fx
+        .app
+        .put_json_with_session(
+            &comment_path,
+            serde_json::json!({ "body": body_with_space }),
+        )
+        .await;
+    assert_eq!(edit_res.status(), StatusCode::OK);
+    let edited: Value = edit_res.json().await.expect("edited json");
+    assert_eq!(edited["body"], body_with_space);
+    assert_eq!(edited["created_at"], created["created_at"]);
+    assert_ne!(edited["updated_at"], created["updated_at"]);
+    assert_eq!(edited["mentions"], created["mentions"]);
+
+    let edited_row = task_comments::Entity::find_by_id(comment_uuid)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited_row.body, body_with_space);
+    assert_ne!(edited_row.updated_at, initial_row.updated_at);
+    assert_eq!(fx.activities("comment_edited").await, 1);
+    assert_eq!(fx.mentioned(alice.id).await, mentioned_after_create);
+
+    // 編集後の本文を再送しても updated_at と履歴 1 件を保つ
+    let resend_res = fx
+        .app
+        .put_json_with_session(
+            &comment_path,
+            serde_json::json!({ "body": body_with_space }),
+        )
+        .await;
+    assert_eq!(resend_res.status(), StatusCode::OK);
+    let resent: Value = resend_res.json().await.expect("resent json");
+    assert_eq!(resent["body"], body_with_space);
+    assert_eq!(resent["updated_at"], edited["updated_at"]);
+    assert_eq!(resent["mentions"], edited["mentions"]);
+
+    let after_resend = task_comments::Entity::find_by_id(comment_uuid)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_resend.updated_at, edited_row.updated_at);
+    assert_eq!(fx.activities("comment_edited").await, 1);
+
+    // 別メンバーは同じ本文を送っても投稿者確認で 403
+    login_as_tenant_member(&mut fx.app, fx.project_id).await;
+    let forbidden_res = fx
+        .app
+        .put_json_with_session(
+            &comment_path,
+            serde_json::json!({ "body": body_with_space }),
+        )
+        .await;
+    assert_eq!(forbidden_res.status(), StatusCode::FORBIDDEN);
+}
+
+/// 元の本文と異なる同一本文への編集が 2 件重なったら、先行だけが更新し履歴と通知は 1 件。
+#[tokio::test]
+async fn concurrent_identical_edits_record_once() {
+    let fx = setup_lock_fx().await;
+    let alice = fx.app.insert_user(false, false).await;
+    crate::common::ensure_tenant_member_for_project(&fx.app.state.db, fx.project_id, alice.id)
+        .await;
+    let id = fx.post(serde_json::json!({ "body": "元の本文" })).await;
+    let new_body = format!("<@{}> 同じ編集後の本文", alice.id);
+    let (blocker, pid) = fx.hold_comment(&id, "FOR UPDATE").await;
+    let first = fx.spawn(
+        reqwest::Method::PUT,
+        &id,
+        Some(serde_json::json!({ "body": new_body })),
+    );
+    let second = fx.spawn(
+        reqwest::Method::PUT,
+        &id,
+        Some(serde_json::json!({ "body": new_body })),
+    );
+    fx.wait_blocked(pid, 2).await;
+    blocker.commit().await.unwrap();
+    assert_eq!(join2(first, second).await, (StatusCode::OK, StatusCode::OK));
+    assert_eq!(fx.activities("comment_edited").await, 1);
+    assert_eq!(fx.mentioned(alice.id).await, 1);
+}
+
 /// 編集がコメント行を待っている間も、そのコメントへの返信は待たずに通る。
 #[tokio::test]
 async fn reply_is_not_blocked_by_pending_edit() {

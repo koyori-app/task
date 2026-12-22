@@ -3,12 +3,12 @@
 //! 作成・付け替え・解除は、同じ `installation_id` を鍵にした advisory lock で直列化する。
 //! 認可、Redis の state、ジョブの投入はハンドラーに残す。
 
+use crate::db_handle::DbConn;
 use common::error::AppError;
 use common::settings::GithubAppSettings;
 use sea_orm::prelude::Uuid;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, TransactionSession,
-    TransactionTrait,
+    ColumnTrait, DbErr, EntityTrait, QueryFilter, QueryOrder, TransactionSession, TransactionTrait,
 };
 
 use crate::forge::integration::{self, GithubIntegration, Integration};
@@ -18,12 +18,13 @@ use entity::{forge_integrations, github_issue_links, projects, tenants};
 /// インストール完了後に戻す frontend の設定ページ URL。
 /// frontend のルートは display_id / プロジェクトキー基準（`/{display_id}/projects/{key}/settings`）
 /// のため、UUID から引き直して組み立てる（UUID 直書きの旧 URL は実在せず 404 になっていた）。
-pub async fn settings_redirect_url<C: ConnectionTrait>(
+pub async fn settings_redirect_url<C: DbConn>(
     db: &C,
     frontend_base_url: &str,
     tenant_id: Uuid,
     project_id: Uuid,
 ) -> Result<String, AppError> {
+    let db = db.conn();
     let tenant = tenants::Entity::find_by_id(tenant_id)
         .one(db)
         .await?
@@ -50,7 +51,7 @@ pub async fn settings_redirect_url<C: ConnectionTrait>(
 /// 消滅か一時障害）。呼び出し元ごとに復旧の仕方が違う（callback は設定画面へ理由付きで
 /// 戻す、選択確定 API はステータスで返す）ので、DB などの失敗（外側の `Err`）と分けて返す。
 #[allow(clippy::too_many_arguments)]
-pub async fn upsert<C: ConnectionTrait + TransactionTrait>(
+pub async fn upsert<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     http: &reqwest::Client,
     github: &GithubAppSettings,
@@ -60,6 +61,7 @@ pub async fn upsert<C: ConnectionTrait + TransactionTrait>(
     repo_owner: &str,
     repo_name: &str,
 ) -> Result<Result<(), anyhow::Error>, AppError> {
+    let db = db.conn();
     let app = github_app(http, github);
     let now = chrono::Utc::now();
 
@@ -188,7 +190,7 @@ pub fn integration_already_connected() -> AppError {
 /// `installation_id` は呼び手が入口で読んだ値。ロック待ちの間に付け替えられていれば
 /// 新しい値で取り直す。`may_uninstall` が真で、ほかのプロジェクトが使っていなければ、
 /// GitHub 側のインストールも消す。
-pub async fn disconnect<C: ConnectionTrait + TransactionTrait>(
+pub async fn disconnect<C: DbConn<Conn: TransactionTrait>>(
     db: &C,
     http: &reqwest::Client,
     github: &GithubAppSettings,
@@ -196,6 +198,7 @@ pub async fn disconnect<C: ConnectionTrait + TransactionTrait>(
     mut installation_id: i64,
     may_uninstall: bool,
 ) -> Result<i64, AppError> {
+    let db = db.conn();
     loop {
         let txn = db.begin().await?;
 
@@ -255,11 +258,12 @@ pub async fn disconnect<C: ConnectionTrait + TransactionTrait>(
 }
 
 /// そのテナントのプロジェクトのうち、このインストールを使っているもの。
-pub async fn project_ids_using_installation<C: ConnectionTrait>(
+pub async fn project_ids_using_installation<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     installation_id: i64,
 ) -> Result<Vec<Uuid>, DbErr> {
+    let db = db.conn();
     Ok(integration::github()
         .filter(forge_integrations::Column::InstallationId.eq(installation_id))
         .inner_join(projects::Entity)
@@ -272,10 +276,11 @@ pub async fn project_ids_using_installation<C: ConnectionTrait>(
 }
 
 /// テナントの GitHub 連携行（古い順）。
-pub async fn list_for_tenant<C: ConnectionTrait>(
+pub async fn list_for_tenant<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
 ) -> Result<Vec<GithubIntegration>, DbErr> {
+    let db = db.conn();
     integration::github_all(
         db,
         integration::github()
@@ -288,11 +293,12 @@ pub async fn list_for_tenant<C: ConnectionTrait>(
 }
 
 /// テナントの GitHub 連携行を ID で 1 件引く。
-pub async fn find_in_tenant<C: ConnectionTrait>(
+pub async fn find_in_tenant<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     integration_id: Uuid,
 ) -> Result<Option<GithubIntegration>, DbErr> {
+    let db = db.conn();
     integration::github_one(
         db,
         integration::github()
@@ -304,11 +310,12 @@ pub async fn find_in_tenant<C: ConnectionTrait>(
 }
 
 /// webhook の宛先になる連携行。`repo`（owner, name）が無ければ installation 配下の全件。
-pub async fn for_webhook<C: ConnectionTrait>(
+pub async fn for_webhook<C: DbConn>(
     db: &C,
     installation_id: i64,
     repo: Option<(&str, &str)>,
 ) -> Result<Vec<forge_integrations::Model>, DbErr> {
+    let db = db.conn();
     let mut query = integration::github()
         .filter(forge_integrations::Column::InstallationId.eq(installation_id));
 

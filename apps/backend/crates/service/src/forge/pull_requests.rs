@@ -4,6 +4,7 @@
 //! `title` / `body` / `branch` 由来のリンク集合の再構築を 1 トランザクションで行う。
 //! マージ時の副作用（タスク完了）と PR のコミット集合の同期はここでは行わない。
 
+use crate::db_handle::DbConn;
 use std::future::Future;
 
 use chrono::{DateTime, Utc};
@@ -93,7 +94,7 @@ pub struct HeadRepo {
 /// `false` を返す。世代を持たない経路（GitHub・手動リンク）は `None`。
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_pull_request<F, Fut>(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
@@ -106,6 +107,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<PullRequestSnapshot, anyhow::Error>>,
 {
+    let db = db.conn();
     // 連携ごとプロジェクトが消えていれば、キーを解決するテナントも決まらない
     let Some(project) = projects::Entity::find_by_id(project_id).one(db).await? else {
         return Ok(false);
@@ -336,12 +338,13 @@ async fn lock_pull_request(
 }
 
 /// 控えてある PR の head のリポジトリ。行が無い・まだ分からなければ `None`。
-pub async fn stored_head_repo<C: ConnectionTrait>(
+pub async fn stored_head_repo<C: DbConn>(
     db: &C,
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
 ) -> Result<Option<HeadRepo>, sea_orm::DbErr> {
+    let db = db.conn();
     let Some(repository_id) = super::repository::find(db, project_id, repo).await? else {
         return Ok(None);
     };
@@ -364,7 +367,7 @@ pub async fn stored_head_repo<C: ConnectionTrait>(
 /// 履歴は自動リンクと同じ鍵で PR ↔ タスクにつき 1 回。`user_id` は操作者。PR 行の id を返す。
 #[allow(clippy::too_many_arguments)]
 pub async fn link_manually(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
@@ -373,6 +376,7 @@ pub async fn link_manually(
     closes: bool,
     user_id: Uuid,
 ) -> Result<Uuid, anyhow::Error> {
+    let db = db.conn();
     let txn = db.begin().await?;
     lock_pull_request(&txn, project_id, repo, number).await?;
     let repository_id = super::repository::ensure(&txn, project_id, repo).await?;
@@ -440,12 +444,13 @@ pub async fn link_manually(
 /// 外す行が無ければ `false`。手の操作なので履歴は外すたびに 1 行積む。
 /// `project_id` はタスクのプロジェクト。
 pub async fn unlink(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     task_id: Uuid,
     pull_request_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, anyhow::Error> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let Some(pull_request) = forge_pull_requests::Entity::find_by_id(pull_request_id)
         .one(&txn)
@@ -496,12 +501,13 @@ pub async fn unlink(
 /// リンクの行を `FOR UPDATE` で掴んでから書くので、`unlink` とは直列になる（先に外されていれば
 /// `false`、後から外されれば `unlink` が上書きも消す）。同時の上書きは後勝ち。
 pub async fn set_role(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     task_id: Uuid,
     pull_request_id: Uuid,
     role: PullRequestRole,
     user_id: Uuid,
 ) -> Result<bool, anyhow::Error> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let links = txn
         .query_all_raw(Statement::from_sql_and_values(

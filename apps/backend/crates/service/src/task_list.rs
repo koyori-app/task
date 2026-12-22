@@ -1,5 +1,6 @@
 //! タスク一覧（絞り込み・並び・keyset ページング）。
 
+use crate::db_handle::DbConn;
 use sea_orm::sea_query::{CaseStatement, Expr, ExprTrait, Func, NullOrdering, SimpleExpr};
 use sea_orm::{
     ActiveEnum, ColumnTrait, Condition, ConnectionTrait, EntityTrait, Iterable, JoinType, Order,
@@ -439,12 +440,13 @@ fn nullable_datetime_keyset_after(
 
 /// タスクの一覧を 1 ページぶん返す。条件式（`q`）の誤りは内側の `Err` で返す
 /// （呼び出し側が 400 の応答に直す）。
-pub async fn list_tasks<C: ConnectionTrait>(
+pub async fn list_tasks<C: DbConn>(
     db: &C,
     project_id: Uuid,
     viewer_id: Uuid,
     q: ListTasksQuery,
 ) -> Result<Result<TaskListResponse, Vec<TaskQueryError>>, AppError> {
+    let db = db.conn();
     let timezone = q.timezone.as_deref().unwrap_or("UTC");
     if timezone.len() > 100 || !crate::timezone::exists(db, timezone).await? {
         return Err(AppError::BadRequest);

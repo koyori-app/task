@@ -6,7 +6,7 @@ use axum::{
 };
 use std::collections::BTreeSet;
 
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};

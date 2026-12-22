@@ -22,6 +22,8 @@ type MockState = {
   canManage?: boolean;
   /** 400 以上を設定すると GET /github/integration が失敗する */
   integrationStatus?: number;
+  /** GET /github/integration が失敗するときの message（省略時は 'error'） */
+  integrationMessage?: string;
   /** 400 以上を設定すると GET /github/install が失敗する */
   installStatus?: number;
   /** 400 以上を設定すると DELETE /github/integration が失敗する */
@@ -168,7 +170,10 @@ function stubFetch(state: MockState) {
     }
     if (method === 'GET' && pathname.endsWith('/github/integration')) {
       if (state.integrationStatus)
-        return jsonResponse({ message: 'error' }, state.integrationStatus);
+        return jsonResponse(
+          { message: state.integrationMessage ?? 'error' },
+          state.integrationStatus,
+        );
       return jsonResponse(
         state.connected
           ? {
@@ -1917,17 +1922,62 @@ describe('Forgejo の連携カード', () => {
   });
 
   it.each([
-    { status: 404, githubError: false },
-    { status: 500, githubError: true },
-  ])('GitHub の取得が $status でも Forgejo のカードを出す', async ({ status, githubError }) => {
-    stubFetch({ connected: false, integrationStatus: status, forgejo: { connected: false } });
-    mountSection();
-    await flushPromises();
+    { label: '404（旧未設定応答）', status: 404, message: undefined, githubError: false },
+    {
+      label: '503 feature-disabled（未設定）',
+      status: 503,
+      message: 'feature-disabled',
+      githubError: false,
+    },
+    {
+      label: '503 その他（一時障害）',
+      status: 503,
+      message: 'service-unavailable',
+      githubError: true,
+    },
+    {
+      label: '500 feature-disabled（サーバー障害）',
+      status: 500,
+      message: 'feature-disabled',
+      githubError: true,
+    },
+    { label: '500（サーバー障害）', status: 500, message: undefined, githubError: true },
+  ])(
+    'GitHub の取得が $label でも Forgejo のカードを出す',
+    async ({ status, message, githubError }) => {
+      const state: MockState = {
+        connected: false,
+        integrationStatus: status,
+        integrationMessage: message,
+        forgejo: { connected: false },
+      };
+      stubFetch(state);
+      mountSection();
+      await flushPromises();
 
-    expect(forgejoButton('連携する')).toBeTruthy();
-    // GitHub App を設定していない環境（404）は GitHub の欄ごと出さない
-    expect(document.body.textContent?.includes('連携状態を取得できませんでした')).toBe(githubError);
-  });
+      const githubCard = () =>
+        [...document.body.querySelectorAll('p')]
+          .find((p) => p.textContent?.trim() === 'GitHub')
+          ?.closest('.rounded-\\[10px\\]');
+
+      expect(forgejoButton('連携する')).toBeTruthy();
+      expect(document.body.textContent?.includes('連携状態を取得できませんでした')).toBe(
+        githubError,
+      );
+      if (githubError) {
+        expect(bodyButton('再試行')).toBeTruthy();
+        state.integrationStatus = undefined;
+        state.integrationMessage = undefined;
+        clickBodyButton('再試行');
+        await flushPromises();
+        expect(document.body.textContent).not.toContain('連携状態を取得できませんでした');
+        expect(githubCard()).toBeTruthy();
+      } else {
+        expect(githubCard()).toBeUndefined();
+        expect(bodyButton('再試行')).toBeUndefined();
+      }
+    },
+  );
 
   it('「連携する」でインスタンスを渡して Forgejo の認可画面へ進む', async () => {
     const fetchMock = stubFetch({ connected: false, forgejo: { connected: false } });

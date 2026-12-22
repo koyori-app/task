@@ -11,9 +11,8 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use uuid::Uuid;
 
-use super::super::inner::{InnerApi, ToolFailure};
+use super::super::inner::ToolFailure;
 use super::super::resolve;
 use super::{TaskArgs, TaskMcp, TaskPath, blank_as_none, finish, parse_uuid, to_body};
 
@@ -64,26 +63,6 @@ struct RemoveTaskRelationArgs {
     tenant: Option<String>,
 }
 
-/// 相手のタスクの UUID。UUID はそのまま使い、何も呼ばない。`KEY-N` は `task` のプロジェクトの中で引く
-/// （別のプロジェクトのキーは API が 404 で断る）。プロジェクトの一覧を引かないので、`read:project` は要らない
-async fn target_task_id(
-    api: &InnerApi,
-    path: &TaskPath,
-    target: &str,
-) -> Result<Uuid, ToolFailure> {
-    let resolve::TaskRef::Seq { task_id, .. } = resolve::parse_task_ref(target)? else {
-        return parse_uuid("target", target);
-    };
-    let other = TaskPath {
-        tenant_id: path.tenant_id.clone(),
-        project_id: path.project_id.clone(),
-        // キーは大文字と数字だけ。API は綴りで照合するので、小文字で渡されても通るように揃える
-        task_id: task_id.to_ascii_uppercase(),
-    };
-    let found = api.get(&other.segments(&[]), &[]).await?;
-    parse_uuid("target", found["id"].as_str().unwrap_or_default())
-}
-
 impl TaskMcp {
     async fn run_add_task_relation(
         &self,
@@ -102,7 +81,9 @@ impl TaskMcp {
         .await?;
         let body = to_body(&AddRelationRequest {
             relation_type: args.relation_type.as_str().to_string(),
-            target_task_id: target_task_id(&api, &path, &args.target).await?,
+            target_task_id: path
+                .resolve_sibling_id(&api, "target", &args.target)
+                .await?,
         })?;
         api.post(&path.segments(&["relations"]), &body).await
     }

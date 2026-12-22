@@ -1,3 +1,4 @@
+use crate::db_handle::DbConn;
 use bytes::Bytes;
 use common::error::AppError;
 use entity::tenant_members::TenantRole;
@@ -108,13 +109,14 @@ async fn record_update(
 }
 
 pub async fn update_tenant(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     storage: &dyn StorageBackend,
     id: Uuid,
     user_id: Uuid,
     payload: UpdateTenantRequest,
     origin: AuditOrigin,
 ) -> Result<tenants::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let tenant = lock_tenant_as(&txn, id, user_id, TenantRole::can_administer).await?;
     let mut old_key = None;
@@ -150,7 +152,7 @@ pub async fn update_tenant(
 }
 
 pub async fn upload(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     storage: &dyn StorageBackend,
     base_url: &str,
     id: Uuid,
@@ -158,6 +160,7 @@ pub async fn upload(
     bytes: Bytes,
     origin: AuditOrigin,
 ) -> Result<tenants::Model, AppError> {
+    let db = db.conn();
     let key = icon_image::store(storage, PREFIX, bytes).await?;
 
     let staged = async {

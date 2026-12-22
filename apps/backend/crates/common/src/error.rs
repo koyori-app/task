@@ -53,12 +53,13 @@ pub enum AppError {
     /// 429 に `Retry-After: <秒>` を添える。
     #[error("too many requests")]
     TooManyRequestsRetryAfter(u64),
+    #[error("feature disabled")]
+    FeatureDisabled,
 }
 
 impl From<sea_orm::DbErr> for AppError {
     fn from(err: sea_orm::DbErr) -> Self {
-        let msg = err.to_string();
-        if msg.contains("duplicate key") || msg.contains("UNIQUE constraint failed") {
+        if crate::db::is_postgres_unique_violation(&err) {
             return AppError::Conflict;
         }
         AppError::Internal(err.into())
@@ -153,6 +154,13 @@ impl IntoResponse for AppError {
                 }),
             )
                 .into_response(),
+            AppError::FeatureDisabled => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ServerError {
+                    message: "feature-disabled".into(),
+                }),
+            )
+                .into_response(),
         }
     }
 }
@@ -192,7 +200,12 @@ mod tests {
     #[test]
     fn expected_errors_are_not_captured() {
         let events = sentry::test::with_captured_events(|| {
-            for error in [AppError::NotFound, AppError::Forbidden, AppError::Conflict] {
+            for error in [
+                AppError::NotFound,
+                AppError::Forbidden,
+                AppError::Conflict,
+                AppError::FeatureDisabled,
+            ] {
                 let _ = error.into_response();
             }
         });
@@ -204,5 +217,22 @@ mod tests {
     fn capture_without_client_is_a_no_op() {
         let response = AppError::Internal(anyhow::anyhow!("boom")).into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn db_error_text_alone_is_not_a_conflict() {
+        for message in ["duplicate key", "UNIQUE constraint failed"] {
+            let err = sea_orm::DbErr::Custom(message.to_owned());
+            let app_err = AppError::from(err);
+            match app_err {
+                AppError::Internal(inner) => {
+                    let original = inner
+                        .downcast_ref::<sea_orm::DbErr>()
+                        .expect("inner anyhow error should wrap the original DbErr");
+                    assert_eq!(original.to_string(), format!("Custom Error: {message}"));
+                }
+                other => panic!("expected AppError::Internal for {message:?}, got {other:?}"),
+            }
+        }
     }
 }

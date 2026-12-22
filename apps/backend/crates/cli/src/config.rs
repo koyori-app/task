@@ -206,8 +206,7 @@ impl ConfigStore {
         let path = self.path();
         let body = serde_yaml_ng::to_string(config)
             .map_err(|err| CliError::new(format!("Cannot serialize config: {err}")))?;
-        write_private(&path, &body)?;
-        restrict_permissions(&path)
+        write_private(&path, &body)
     }
 }
 
@@ -260,48 +259,73 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 新規作成の時点で所有者だけが読めるようにして書く。
+/// 同じディレクトリの一時ファイルに書いて rename で置き換える。
 ///
-/// `fs::write` が作るファイルは `0o666 & !umask`（多くの環境で 0644）なので、
-/// あとから chmod するまでの間、同じマシンの他の利用者にトークンが読める。
-/// 作成時のモードで塞ぐ。
-#[cfg(unix)]
-fn write_private(path: &Path, body: &str) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|err| CliError::new(format!("Cannot write {}: {err}", path.display())))?;
-    file.write_all(body.as_bytes())
-        .map_err(|err| CliError::new(format!("Cannot write {}: {err}", path.display())))
-}
-
-#[cfg(not(unix))]
-fn write_private(path: &Path, body: &str) -> Result<()> {
-    std::fs::write(path, body)
-        .map_err(|err| CliError::new(format!("Cannot write {}: {err}", path.display())))
-}
-
-/// 既にあるファイルの権限を直す。
+/// その場で切り詰めると、書き込みの途中で止まったときに既存の設定（全ホストのトークン）が
+/// 空か壊れた YAML になる。`tempfile::NamedTempFile` は Unix では作成時点から 0600 なので、
+/// 緩い権限の既存ファイルに新しいトークンを書く間も他者に読まれず、置き換えた後も 0600 のまま。
 ///
-/// 作成時のモードは新規作成にしか効かないので、緩い権限で作られた既存の設定を
-/// 引き継いだときのために、書いたあとにも付け直す。
-#[cfg(unix)]
-fn restrict_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|err| CliError::new(format!("Cannot chmod {}: {err}", path.display())))
+/// `path` がシンボリックリンクなら、リンク自体は残し、リンク先の実体を置き換える
+/// （リンクを通常ファイルにすると、リンク先に古いトークンが残る）。壊れたリンクは
+/// リンク先のパスへ新しく作る（親ディレクトリが無ければエラーで、リンクは触らない）。
+fn write_private(path: &Path, body: &str) -> Result<()> {
+    write_private_with(path, |file| {
+        use std::io::Write;
+        file.write_all(body.as_bytes())
+    })
 }
 
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> Result<()> {
+/// `write_private` の書き込み部分。途中で失敗させて元のファイルが残ることを試せるように分ける。
+fn write_private_with(
+    path: &Path,
+    write_fn: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let write_error = |err: &dyn std::fmt::Display| {
+        CliError::new(format!("Cannot write {}: {err}", path.display()))
+    };
+    let target = resolve_symlink(path).map_err(|err| write_error(&err))?;
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|err| write_error(&err))?;
+    write_fn(tmp.as_file_mut()).map_err(|err| write_error(&err))?;
+    tmp.as_file().sync_all().map_err(|err| write_error(&err))?;
+    tmp.persist(&target)
+        .map_err(|err| write_error(&err.error))?;
     Ok(())
+}
+
+/// シンボリックリンクなら、連鎖の終わりの書き込み先を返す。
+///
+/// 存在すれば `fs::canonicalize` で実体へ解決する。壊れた連鎖は `read_link` を上限付きで
+/// たどり、最後のリンク先（まだ無いパス）を返す。循環で無限にたどらないよう上限を設ける。
+fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let is_symlink =
+            std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_symlink {
+            return Ok(current);
+        }
+        match std::fs::canonicalize(&current) {
+            Ok(real) => return Ok(real),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let link = std::fs::read_link(&current)?;
+                current = if link.is_absolute() {
+                    link
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                };
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "too many levels of symbolic links",
+    ))
 }
 
 /// 値をどこから取ったか。由来の表示（標準エラー・`auth status`）と 403 の案内に使う。
@@ -663,7 +687,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    /// 緩い権限で作られていた既存の設定も、書き込み後の chmod で直す。
+    /// 緩い権限で作られていた既存の設定も、rename で置き換えた後は 0600 になる。
     #[cfg(unix)]
     #[test]
     fn tightens_a_config_file_that_was_already_world_readable() {
@@ -700,6 +724,280 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// 書き込みの途中で失敗しても、既存の設定はそのまま残り、一時ファイルも残らない。
+    #[test]
+    fn a_failed_write_keeps_the_previous_config_and_leaves_no_temp_file() {
+        use std::io::Write;
+
+        let (_home, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), "token: old\n").unwrap();
+
+        let result = write_private_with(&store.path(), |file| {
+            file.write_all(b"token: half")?;
+            Err(std::io::Error::other("disk full"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(store.path()).unwrap(),
+            "token: old\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(store.path().parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.yaml")]);
+    }
+
+    /// 置き換え（rename）に失敗しても、置き換え先は変わらず一時ファイルも残らない。
+    #[test]
+    fn a_failed_persist_leaves_the_target_and_no_temp_file() {
+        let (_home, store) = store();
+        let dir = store.path();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keep"), "old").unwrap();
+
+        let result = store.save(&logged_in("https://task.invalid", "new"));
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("keep")).unwrap(), "old");
+        // 一時ファイルは親ディレクトリに作られるので、そちらに残っていないことを見る
+        let entries: Vec<_> = std::fs::read_dir(store.path().parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.yaml")]);
+        let inner: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(inner, vec![std::ffi::OsString::from("keep")]);
+    }
+
+    /// 設定がシンボリックリンクでも、リンクを保ったままリンク先の実体を置き換える。
+    #[cfg(unix)]
+    #[test]
+    fn keeps_a_symlinked_config_as_a_link_and_replaces_its_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (home, store) = store();
+        let real_dir = home.path().join("dotfiles");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("task-config.yaml");
+        std::fs::write(&real, "token: old\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        symlink(&real, store.path()).unwrap();
+
+        store
+            .save(&logged_in("https://task.invalid", "new-token"))
+            .unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(store.path())
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(store.path()).unwrap(), real);
+        let raw = std::fs::read_to_string(&real).unwrap();
+        assert!(raw.contains("new-token"), "{raw}");
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            store.load().unwrap().hosts["https://task.invalid"]
+                .token
+                .as_deref(),
+            Some("new-token")
+        );
+        let entries: Vec<_> = std::fs::read_dir(real_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("task-config.yaml")]);
+    }
+
+    /// 壊れたリンクはリンク先のパスに新しく作る（リンクは残る）。
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_symlink_stays_a_link_and_the_target_is_created() {
+        use std::os::unix::fs::symlink;
+
+        let (home, store) = store();
+        let real = home.path().join("missing-config.yaml");
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        symlink(&real, store.path()).unwrap();
+
+        store
+            .save(&logged_in("https://task.invalid", "new-token"))
+            .unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(store.path())
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(&real)
+                .unwrap()
+                .contains("new-token")
+        );
+        assert_eq!(
+            store.load().unwrap().hosts["https://task.invalid"]
+                .token
+                .as_deref(),
+            Some("new-token")
+        );
+    }
+
+    /// リンクが連鎖していても、中間のリンクを通常ファイルにせず最後の実体を置き換える。
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_chain_keeps_every_link_and_replaces_the_final_target() {
+        use std::os::unix::fs::symlink;
+
+        let (home, store) = store();
+        let real_dir = home.path().join("dotfiles");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("task-config.yaml");
+        std::fs::write(&real, "token: old\n").unwrap();
+        let link_c = real_dir.join("link-c");
+        let link_b = real_dir.join("link-b");
+        symlink("task-config.yaml", &link_c).unwrap();
+        symlink("link-c", &link_b).unwrap();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        symlink(&link_b, store.path()).unwrap();
+
+        store
+            .save(&logged_in("https://task.invalid", "new-token"))
+            .unwrap();
+
+        for link in [store.path(), link_b.clone(), link_c.clone()] {
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{}",
+                link.display()
+            );
+        }
+        assert!(
+            std::fs::read_to_string(&real)
+                .unwrap()
+                .contains("new-token")
+        );
+        assert_eq!(
+            store.load().unwrap().hosts["https://task.invalid"]
+                .token
+                .as_deref(),
+            Some("new-token")
+        );
+    }
+
+    /// 壊れたリンクの連鎖は、最後のリンク先に作られ、途中のリンクも残る。
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_symlink_chain_stays_links_and_creates_the_final_target() {
+        use std::os::unix::fs::symlink;
+
+        let (home, store) = store();
+        let dir = home.path().join("links");
+        std::fs::create_dir_all(&dir).unwrap();
+        let final_target = dir.join("config.yaml");
+        let link_b = dir.join("link-b");
+        symlink("config.yaml", &link_b).unwrap();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        symlink(&link_b, store.path()).unwrap();
+
+        store
+            .save(&logged_in("https://task.invalid", "new-token"))
+            .unwrap();
+
+        for link in [store.path(), link_b.clone()] {
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{}",
+                link.display()
+            );
+        }
+        assert!(
+            std::fs::read_to_string(&final_target)
+                .unwrap()
+                .contains("new-token")
+        );
+        assert_eq!(
+            store.load().unwrap().hosts["https://task.invalid"]
+                .token
+                .as_deref(),
+            Some("new-token")
+        );
+    }
+
+    /// 循環するリンクはエラーにし、リンクも中身も変えない。
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_is_an_error_and_changes_nothing() {
+        use std::os::unix::fs::symlink;
+
+        let (_home, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let link_b = store.path().parent().unwrap().join("link-b");
+        symlink("config.yaml", &link_b).unwrap();
+        symlink("link-b", store.path()).unwrap();
+
+        let result = store.save(&logged_in("https://task.invalid", "new-token"));
+
+        assert!(result.is_err());
+        for link in [store.path(), link_b] {
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        let entries: Vec<_> = std::fs::read_dir(store.path().parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 2);
+    }
+
+    /// 緩い権限の既存ファイルは別の inode に置き換える。旧 inode に新しいトークンは書かれない。
+    #[cfg(unix)]
+    #[test]
+    fn replaces_a_world_readable_config_without_writing_into_the_old_file() {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (_home, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), "token: old\n").unwrap();
+        std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let old_inode = std::fs::metadata(store.path()).unwrap().ino();
+        // 置き換えの前から開いている相手（旧 inode）の fd
+        let mut old_file = std::fs::File::open(store.path()).unwrap();
+
+        store
+            .save(&logged_in("https://task.invalid", "new-token"))
+            .unwrap();
+
+        let metadata = std::fs::metadata(store.path()).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_ne!(metadata.ino(), old_inode);
+        let mut old_contents = String::new();
+        old_file.read_to_string(&mut old_contents).unwrap();
+        assert!(!old_contents.contains("new-token"));
     }
 
     #[test]

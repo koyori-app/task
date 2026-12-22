@@ -11,7 +11,7 @@ use payload::{
     bots::*,
     personal_tokens::{CreatePersonalTokenResponse, PersonalTokenResponse},
 };
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 async fn authorize(state: &AppState, auth: &AuthUser, tenant_id: Uuid) -> Result<(), AppError> {
     auth.require_session()?;

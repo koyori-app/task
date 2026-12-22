@@ -1,5 +1,6 @@
 //! スプリントの一覧・作成・取得・更新・削除・開始・完了と、タスクの割り当て。
 
+use crate::db_handle::DbConn;
 use std::collections::HashSet;
 
 use crate::error::AppError;
@@ -158,11 +159,12 @@ async fn build_sprint_detail<C: ConnectionTrait>(
 }
 
 /// プロジェクトのスプリント。`status` があればその状態のものだけ
-pub async fn list_sprints<C: ConnectionTrait>(
+pub async fn list_sprints<C: DbConn>(
     db: &C,
     project_id: Uuid,
     status: Option<&str>,
 ) -> Result<Vec<sprints::Model>, AppError> {
+    let db = db.conn();
     let mut query = sprints::Entity::find().filter(sprints::Column::ProjectId.eq(project_id));
     if let Some(status) = status {
         let status = parse_sprint_status(status)?;
@@ -172,12 +174,13 @@ pub async fn list_sprints<C: ConnectionTrait>(
 }
 
 /// planning のスプリントを作る
-pub async fn create_sprint<C: ConnectionTrait>(
+pub async fn create_sprint<C: DbConn>(
     db: &C,
     project_id: Uuid,
     created_by: Uuid,
     payload: CreateSprintRequest,
 ) -> Result<sprints::Model, AppError> {
+    let db = db.conn();
     validate_date_range(payload.start_date, payload.end_date)?;
 
     Ok(sprints::ActiveModel {
@@ -197,22 +200,24 @@ pub async fn create_sprint<C: ConnectionTrait>(
 }
 
 /// スプリントの詳細（タスクの件数とバーンダウン）
-pub async fn get_sprint_detail<C: ConnectionTrait>(
+pub async fn get_sprint_detail<C: DbConn>(
     db: &C,
     project_id: Uuid,
     id: Uuid,
 ) -> Result<SprintDetail, AppError> {
+    let db = db.conn();
     let sprint = load_sprint(db, project_id, id).await?;
     build_sprint_detail(db, sprint).await
 }
 
 /// planning のスプリントを更新する
 pub async fn update_sprint(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     id: Uuid,
     payload: UpdateSprintRequest,
 ) -> Result<sprints::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
 
     let sprint = sprints::Entity::find_by_id(id)
@@ -253,10 +258,11 @@ pub async fn update_sprint(
 
 /// planning のスプリントを消す
 pub async fn delete_sprint(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
 
     let sprint = sprints::Entity::find_by_id(id)
@@ -284,10 +290,11 @@ pub async fn delete_sprint(
 
 /// planning のスプリントを active にする。active は 1 プロジェクトに 1 つまで
 pub async fn start_sprint(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     id: Uuid,
 ) -> Result<sprints::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
 
     // The sprint row cannot be the mutex: another start locks a different sprint.
@@ -327,11 +334,12 @@ pub async fn start_sprint(
 
 /// active のスプリントを完了し、未完了のタスクをバックログか別のスプリントへ移す
 pub async fn complete_sprint(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     id: Uuid,
     payload: CompleteSprintRequest,
 ) -> Result<sprints::Model, AppError> {
+    let db = db.conn();
     if payload.move_incomplete_to_backlog && payload.move_incomplete_to_sprint_id.is_some() {
         return Err(AppError::BadRequest);
     }
@@ -412,11 +420,12 @@ pub async fn complete_sprint(
 
 /// タスクをスプリントへ割り当てる。割り当てたタスクの応答を返す
 pub async fn assign_tasks_to_sprint(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     id: Uuid,
     task_ids: Vec<Uuid>,
 ) -> Result<Vec<TaskResponse>, AppError> {
+    let db = db.conn();
     let unique_ids: Vec<Uuid> = {
         let mut ids = task_ids;
         ids.sort();

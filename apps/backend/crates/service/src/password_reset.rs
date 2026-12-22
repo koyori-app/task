@@ -1,12 +1,13 @@
 //! パスワードリセットトークンを Redis に保持する（メール認証と同様の双方向マッピング）。
 //! リセットとパスワード変更の DB の更新もここに置く。
 
+use crate::db_handle::DbConn;
 use std::sync::LazyLock;
 
 use chrono::Utc;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
-    DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection, EntityTrait,
+    QueryFilter, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -183,10 +184,8 @@ pub async fn try_acquire_rate_limit(
 }
 
 /// リセットの対象の利用者が居ることを確かめる。不在・bot は `PasswordResetTokenNotFound`。
-pub async fn ensure_reset_target<C: ConnectionTrait>(
-    db: &C,
-    user_id: Uuid,
-) -> Result<(), AuthError> {
+pub async fn ensure_reset_target<C: DbConn>(db: &C, user_id: Uuid) -> Result<(), AuthError> {
+    let db = db.conn();
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -200,13 +199,14 @@ pub async fn ensure_reset_target<C: ConnectionTrait>(
 /// パスワードを置き換え、PAT を失効させ、出所の確かでない OAuth の連携を外し、トークンを消費する。
 /// 外した連携の件数を返す。
 pub async fn complete_reset(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     redis: &RedisConnection,
     oauth_settings: &OAuthSettings,
     token: &str,
     user_id: Uuid,
     password_hash: String,
 ) -> Result<u64, AuthError> {
+    let db = db.conn();
     let txn = db
         .begin()
         .await
@@ -287,10 +287,11 @@ fn unconfirmed_connections(settings: &OAuthSettings, email_verified: bool) -> Co
 
 /// ログイン中の利用者のパスワードを置き換え、PAT を失効させる。
 pub async fn change_password(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user: users::Model,
     password_hash: String,
 ) -> Result<(), AuthError> {
+    let db = db.conn();
     let user_id = user.id;
     let mut active: users::ActiveModel = user.into();
     active.password_hash = Set(Some(password_hash));

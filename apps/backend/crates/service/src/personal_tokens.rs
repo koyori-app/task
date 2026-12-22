@@ -1,5 +1,6 @@
 //! 自分のパーソナルアクセストークン（PAT）の DB アクセス。
 
+use crate::db_handle::DbConn;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
@@ -31,10 +32,11 @@ pub async fn find_owned<C: ConnectionTrait>(
 }
 
 /// 取り消していない自分の PAT と、その束縛（テナント、プロジェクト）。
-pub async fn list_active<C: ConnectionTrait>(
+pub async fn list_active<C: DbConn>(
     db: &C,
     user_id: Uuid,
 ) -> Result<Vec<(personal_tokens::Model, Vec<Uuid>, Vec<Uuid>)>, AppError> {
+    let db = db.conn();
     let tokens = personal_tokens::Entity::find()
         .filter(personal_tokens::Column::UserId.eq(user_id))
         .filter(personal_tokens::Column::Revoked.eq(false))
@@ -63,7 +65,7 @@ pub async fn list_active<C: ConnectionTrait>(
 /// PAT を発行し、テナントとプロジェクトに束縛する。戻り値の 2 つ目は束縛したプロジェクト。
 #[allow(clippy::too_many_arguments)]
 pub async fn create(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     name: String,
     token_value: &str,
@@ -73,6 +75,7 @@ pub async fn create(
     tenant_ids: &[Uuid],
     project_ids: Option<&[Uuid]>,
 ) -> Result<(personal_tokens::Model, Vec<Uuid>), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let model = personal_tokens::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -100,11 +103,12 @@ pub async fn create(
 }
 
 /// 自分の PAT 1 件と、その束縛（テナント、プロジェクト）。
-pub async fn get<C: ConnectionTrait>(
+pub async fn get<C: DbConn>(
     db: &C,
     token_id: Uuid,
     user_id: Uuid,
 ) -> Result<(personal_tokens::Model, Vec<Uuid>, Vec<Uuid>), AppError> {
+    let db = db.conn();
     let token = find_owned(db, token_id, user_id).await?;
     let tenant_ids = auth::personal_token_tenant_ids(db, token.id).await?;
     // 束縛が尽きたトークンは一覧にも出さず認証でも通らないので、単体取得も 404 にそろえる
@@ -116,11 +120,8 @@ pub async fn get<C: ConnectionTrait>(
 }
 
 /// 自分の PAT を取り消す。取り消し済みなら何もしない。
-pub async fn revoke<C: ConnectionTrait>(
-    db: &C,
-    token_id: Uuid,
-    user_id: Uuid,
-) -> Result<(), AppError> {
+pub async fn revoke<C: DbConn>(db: &C, token_id: Uuid, user_id: Uuid) -> Result<(), AppError> {
+    let db = db.conn();
     let token = find_owned(db, token_id, user_id).await?;
 
     if token.revoked {

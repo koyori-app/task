@@ -1,5 +1,6 @@
 //! プロジェクト本体の作成・一覧・更新・削除。
 
+use crate::db_handle::DbConn;
 use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
@@ -49,11 +50,12 @@ fn validate_project_key(key: &str) -> bool {
 const INVALID_PROJECT_KEY_MESSAGE: &str = "key は 2〜10 文字で、先頭は大文字英字、残りは大文字英字または数字で入力してください（例: ENG, BACK）";
 
 /// テナントのプロジェクトを 1 件読む。無ければ `NotFound`。
-pub async fn find_project<C: ConnectionTrait>(
+pub async fn find_project<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     id: Uuid,
 ) -> Result<projects::Model, AppError> {
+    let db = db.conn();
     projects::Entity::find_by_id(id)
         .filter(projects::Column::TenantId.eq(tenant_id))
         .one(db)
@@ -63,11 +65,12 @@ pub async fn find_project<C: ConnectionTrait>(
 
 /// プロジェクトを、ドライブのフォルダー・既定のステータス・既定の種別ごと作る。
 pub async fn create_project(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     user_id: Uuid,
     payload: CreateProjectRequest,
 ) -> Result<ProjectResponse, AppError> {
+    let db = db.conn();
     let explicit_key = payload.key;
     let mut key = match explicit_key.as_ref() {
         Some(k) if validate_project_key(k) => k.clone(),
@@ -186,12 +189,13 @@ async fn seed_default_statuses(
 }
 
 /// 利用者に見せるプロジェクトの一覧（個人プロジェクトを除く）。
-pub async fn list_projects<C: ConnectionTrait>(
+pub async fn list_projects<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     guest_project_ids: Option<HashSet<Uuid>>,
 ) -> Result<Vec<ProjectResponse>, AppError> {
+    let db = db.conn();
     // project-only の客分には、明示 member の project だけに絞って返す（公開 project は
     // 含めぬ）。frontend の project 解決（projectKey→UUID）がこの一覧に依存するため、
     // 403 ではなく絞って開く（docs/dev/design/tenant-project-authz.md）
@@ -217,12 +221,13 @@ pub async fn list_projects<C: ConnectionTrait>(
 /// プロジェクトの名前・説明・アイコン・継承を更新する。`project` は [`find_project`] で読んだ行。
 /// 本体を変えてよい人かは呼び出し側が先に確かめる。継承の切り替えはここでロックの中で確かめる。
 pub async fn update_project(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     storage: &dyn StorageBackend,
     project: &projects::Model,
     user_id: Uuid,
     payload: UpdateProjectRequest,
 ) -> Result<ProjectResponse, AppError> {
+    let db = db.conn();
     let (tenant_id, id) = (project.tenant_id, project.id);
     let txn = db.begin().await?;
     if let Some(inherit) = payload.inherit_tenant_members {
@@ -290,11 +295,12 @@ pub async fn update_project(
 /// プロジェクトを消し、アップロードした画像も消す。消す前に読んだ Forgejo / GitLab の連携行を返す
 /// （Webhook の片付けは呼び出し側がする）。使用中の行に当たったら譲ってやり直す（[`delete_yielding`]）。
 pub async fn delete_project(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     storage: &dyn StorageBackend,
     tenant_id: Uuid,
     id: Uuid,
 ) -> Result<(Option<ForgejoIntegration>, Option<GitlabIntegration>), AppError> {
+    let db = db.conn();
     let (icon_key, forgejo, gitlab) =
         delete_yielding(|lock_timeout| delete_project_once(db, tenant_id, id, lock_timeout))
             .await?;

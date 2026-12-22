@@ -55,7 +55,7 @@ async fn assignee_writes_reuse_the_transaction_connection() {
         .min_connections(1)
         .acquire_timeout(Duration::from_millis(300));
     let mut state = app.state.clone();
-    state.db = sea_orm::Database::connect(options).await.unwrap();
+    state.db = sea_orm::Database::connect(options).await.unwrap().into();
     let router = Router::new()
         .route(
             "/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}",

@@ -1,6 +1,7 @@
 //! タスクの説明文の変更履歴（版）。説明文を書き換えるのと同じトランザクションで残す。
 //! 規則は docs/dev/features/tasks/1.core.md の「説明文」。
 
+use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait,
@@ -108,10 +109,8 @@ async fn prune<C: ConnectionTrait>(txn: &C, task_id: Uuid) -> Result<(), AppErro
 }
 
 /// 新しい順
-pub async fn list<C: ConnectionTrait>(
-    conn: &C,
-    task_id: Uuid,
-) -> Result<Vec<RevisionMeta>, AppError> {
+pub async fn list<C: DbConn>(conn: &C, task_id: Uuid) -> Result<Vec<RevisionMeta>, AppError> {
+    let conn = conn.conn();
     Ok(task_description_revisions::Entity::find()
         .select_only()
         .column(task_description_revisions::Column::Id)
@@ -126,11 +125,12 @@ pub async fn list<C: ConnectionTrait>(
         .await?)
 }
 
-pub async fn get<C: ConnectionTrait>(
+pub async fn get<C: DbConn>(
     conn: &C,
     task_id: Uuid,
     revision_id: Uuid,
 ) -> Result<Option<task_description_revisions::Model>, AppError> {
+    let conn = conn.conn();
     Ok(task_description_revisions::Entity::find_by_id(revision_id)
         .filter(task_description_revisions::Column::TaskId.eq(task_id))
         .one(conn)
@@ -169,7 +169,7 @@ pub async fn delete<C: ConnectionTrait>(
 /// 版の編集者本人か、プロジェクトを管理できる人だけが消せる（`Forbidden`）。
 #[allow(clippy::too_many_arguments)]
 pub async fn delete_revision(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     project_id: Uuid,
     task_id: Uuid,
@@ -177,6 +177,7 @@ pub async fn delete_revision(
     actor_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     // update_task と同じくタスク行だけを取り、版の追加と最新の判定を直列にする
     let task = tasks::Entity::find_by_id(task_id)

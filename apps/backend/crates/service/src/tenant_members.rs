@@ -1,5 +1,6 @@
 //! テナントのメンバー（所属行）の管理。
 
+use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use sea_orm::prelude::Uuid;
@@ -54,10 +55,11 @@ async fn find_member_for_update<C: ConnectionTrait>(
 /// テナントの所属行を、表示用の利用者と組にして返す。オーナーの行が先頭。
 ///
 /// FK があるため利用者は必ず居るはずで、居なければ握り潰さず 500 にする。
-pub async fn list_members<C: ConnectionTrait>(
+pub async fn list_members<C: DbConn>(
     db: &C,
     tenant_id: TenantId,
 ) -> Result<Vec<(tenant_members::Model, users::Model)>, AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let members = tenant_members::Entity::find()
         .filter(tenant_members::Column::TenantId.eq(tenant_id))
@@ -87,11 +89,12 @@ pub async fn list_members<C: ConnectionTrait>(
 
 /// テナントに関わる利用者（所属行あり、または明示のプロジェクトメンバー）と、その所属行。
 /// 所属行が無ければ客分。
-pub async fn user_profile<C: ConnectionTrait>(
+pub async fn user_profile<C: DbConn>(
     db: &C,
     tenant_id: TenantId,
     user_id: Uuid,
 ) -> Result<(users::Model, Option<tenant_members::Model>), AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let member = find_member_row(db, tenant_id, user_id).await?;
     // users はテナント横断の表なので、テナントに関わらない人は 403 ではなく 404 にして存在を明かさない
@@ -142,13 +145,14 @@ async fn record_role_audit<C: ConnectionTrait>(
 
 /// テナントにメンバーを足す。既にメンバーなら `Conflict`。`Admin` として足せるのはオーナーだけ。
 pub async fn add_member(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: TenantId,
     actor_id: Uuid,
     user_id: Uuid,
     role: TenantRole,
     origin: AuditOrigin,
 ) -> Result<(tenant_members::Model, users::Model), AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let txn = db.begin().await?;
     let user = users::Entity::find_by_id(user_id)
@@ -207,13 +211,14 @@ pub async fn add_member(
 /// `Admin` の付け外しはオーナーだけ（自分の `Admin` を降ろすのは除く）。ロールが動かない
 /// 更新では見ないので、他の Admin の所属は Admin も変えられる。
 pub async fn update_member(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: TenantId,
     actor_id: Uuid,
     user_id: Uuid,
     payload: UpdateTenantMemberRequest,
     origin: AuditOrigin,
 ) -> Result<(tenant_members::Model, users::Model), AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let txn = db.begin().await?;
     // 監査ログの外部キーがテナント行を取る。所属の行より先に取らないと、テナントの削除と逆順になる
@@ -287,12 +292,13 @@ pub async fn update_member(
 /// テナントからメンバーを外す。ボットとオーナーの行は外せない。
 /// 他の `Admin` を外せるのはオーナーだけ（自分が抜けるのは除く）。
 pub async fn remove_member(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: TenantId,
     actor_id: Uuid,
     user_id: Uuid,
     origin: AuditOrigin,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     // プロジェクト側の「最後の Admin を残す」判定は、テナントに在籍している Admin だけを
     // 数える（`project_members::would_drop_last_admin`）。除名はその数え方の入力を変えるので、
@@ -354,12 +360,13 @@ pub struct ExplicitProjects {
 }
 
 /// 対象がテナントに居るかは問わない（除名した後に「まだ何が残っているか」を確かめる用途がある）。
-pub async fn explicit_projects<C: ConnectionTrait>(
+pub async fn explicit_projects<C: DbConn>(
     db: &C,
     tenant_id: TenantId,
     actor_id: Uuid,
     user_id: Uuid,
 ) -> Result<ExplicitProjects, AppError> {
+    let db = db.conn();
     let tenant_id: Uuid = tenant_id.into();
     let rows = project_members::Entity::find()
         .filter(project_members::Column::UserId.eq(user_id))

@@ -17,6 +17,7 @@
 //! 既定の種別の補完（SQL）とプロジェクト作成時の投入はロックを取らない。補完は `ON CONFLICT` と挿入順の固定で
 //! 並行実行に耐える。
 
+use crate::db_handle::DbConn;
 use std::collections::HashSet;
 
 use sea_orm::sea_query::{CaseStatement, Expr};
@@ -177,10 +178,11 @@ pub async fn task_type_name<C: ConnectionTrait>(
 }
 
 /// プロジェクトの種別を並び順（`position`、`id` の昇順）で返す。
-pub async fn list_task_types<C: ConnectionTrait>(
+pub async fn list_task_types<C: DbConn>(
     db: &C,
     project_id: ProjectId,
 ) -> Result<Vec<project_task_types::Model>, AppError> {
+    let db = db.conn();
     Ok(project_task_types::Entity::find()
         .filter(project_task_types::Column::ProjectId.eq(project_id))
         .order_by_asc(project_task_types::Column::Position)
@@ -190,10 +192,11 @@ pub async fn list_task_types<C: ConnectionTrait>(
 }
 
 pub async fn create_task_type(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     payload: CreateTaskTypeRequest,
 ) -> Result<project_task_types::Model, AppError> {
+    let db = db.conn();
     // 定義の書き込みはプロジェクト単位で直列にする（service::task_types の方針）。最初の文で取る
     let txn = db.begin().await?;
     lock_definitions(&txn, project_id.into()).await?;
@@ -218,11 +221,12 @@ pub async fn create_task_type(
 }
 
 pub async fn update_task_type(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     id: Uuid,
     payload: UpdateTaskTypeRequest,
 ) -> Result<project_task_types::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     lock_definitions(&txn, project_id.into()).await?;
     let task_type = find_in_project(&txn, project_id.into(), id).await?;
@@ -239,10 +243,11 @@ pub async fn update_task_type(
 }
 
 pub async fn reorder_task_types(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     payload: ReorderTaskTypesRequest,
 ) -> Result<Vec<project_task_types::Model>, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     lock_definitions(&txn, project_id.into()).await?;
     let existing = list_task_types(&txn, project_id).await?;
@@ -254,10 +259,11 @@ pub async fn reorder_task_types(
 }
 
 pub async fn delete_task_type(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     lock_definitions(&txn, project_id.into()).await?;
     project_task_types::Entity::find_by_id(id)

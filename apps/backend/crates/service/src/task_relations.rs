@@ -1,5 +1,6 @@
 //! タスクの依存関係（一覧・追加・削除）。
 
+use crate::db_handle::DbConn;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
     EntityTrait, IsolationLevel, QueryFilter, QueryOrder, TransactionTrait, prelude::Uuid,
@@ -53,11 +54,12 @@ async fn would_create_cycle<C: ConnectionTrait>(
     Ok(row.try_get("", "cycle")?)
 }
 
-pub async fn list<C: ConnectionTrait>(
+pub async fn list<C: DbConn>(
     db: &C,
     project_id: Uuid,
     task: &tasks::Model,
 ) -> Result<TaskRelationsResponse, AppError> {
+    let db = db.conn();
     let parent = if let Some(parent_id) = task.parent_task_id {
         tasks::Entity::find_by_id(parent_id)
             .filter(tasks::Column::ProjectId.eq(project_id))
@@ -162,13 +164,14 @@ pub async fn list<C: ConnectionTrait>(
 }
 
 pub async fn add(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     project_id: Uuid,
     task: &tasks::Model,
     actor_id: Uuid,
     payload: &AddRelationRequest,
 ) -> Result<task_relations::Model, AppError> {
+    let db = db.conn();
     resolve_task(
         db,
         tenant_id,
@@ -241,12 +244,13 @@ async fn add_once(
 }
 
 pub async fn remove(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     task: &tasks::Model,
     relation_id: Uuid,
     actor_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let rel = task_relations::Entity::find_by_id(relation_id)
         .one(db)
         .await?

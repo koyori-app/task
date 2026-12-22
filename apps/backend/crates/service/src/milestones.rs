@@ -1,5 +1,6 @@
 //! プロジェクトのマイルストーン。
 
+use crate::db_handle::DbConn;
 use std::collections::HashSet;
 
 use common::ids::ProjectId;
@@ -8,29 +9,30 @@ use payload::milestones::{
     CreateMilestoneRequest, MilestoneDetail, TaskCounts, UpdateMilestoneRequest,
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
-    sea_query::LockType,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid, sea_query::LockType,
 };
 
 use crate::error::AppError;
 
-pub async fn list_milestones<C: ConnectionTrait>(
+pub async fn list_milestones<C: DbConn>(
     db: &C,
     project_id: ProjectId,
 ) -> Result<Vec<milestones::Model>, AppError> {
+    let db = db.conn();
     Ok(milestones::Entity::find()
         .filter(milestones::Column::ProjectId.eq(project_id))
         .all(db)
         .await?)
 }
 
-pub async fn create_milestone<C: ConnectionTrait>(
+pub async fn create_milestone<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     created_by: Uuid,
     payload: CreateMilestoneRequest,
 ) -> Result<milestones::Model, AppError> {
+    let db = db.conn();
     Ok(milestones::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id.into()),
@@ -45,11 +47,12 @@ pub async fn create_milestone<C: ConnectionTrait>(
     .await?)
 }
 
-pub async fn get_milestone<C: ConnectionTrait>(
+pub async fn get_milestone<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
 ) -> Result<MilestoneDetail, AppError> {
+    let db = db.conn();
     let milestone = milestones::Entity::find_by_id(id)
         .filter(milestones::Column::ProjectId.eq(project_id))
         .one(db)
@@ -93,12 +96,13 @@ pub async fn get_milestone<C: ConnectionTrait>(
     })
 }
 
-pub async fn update_milestone<C: ConnectionTrait>(
+pub async fn update_milestone<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
     payload: UpdateMilestoneRequest,
 ) -> Result<milestones::Model, AppError> {
+    let db = db.conn();
     let milestone = milestones::Entity::find_by_id(id)
         .filter(milestones::Column::ProjectId.eq(project_id))
         .one(db)
@@ -122,10 +126,11 @@ pub async fn update_milestone<C: ConnectionTrait>(
 
 /// マイルストーンを消す。付いていたタスク（削除済みも）は FK の `ON DELETE SET NULL` で未設定に戻る。
 pub async fn delete_milestone(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     milestones::Entity::find_by_id(id)
         .filter(milestones::Column::ProjectId.eq(project_id))

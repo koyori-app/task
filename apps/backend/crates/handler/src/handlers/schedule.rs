@@ -3,7 +3,7 @@ use axum::{
     extract::{Path, State},
 };
 use axum_extra::extract::Query;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::{AppState, error::AppError, extractors::AuthUser, openapi::CrudErrors};
 use entity::scopes::Scope;
