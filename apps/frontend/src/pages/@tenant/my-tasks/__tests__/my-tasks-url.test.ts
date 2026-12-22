@@ -166,7 +166,17 @@ describe('My Tasks の行の期限と優先度は共通の表示を使う（TASK
     });
   }
 
-  const daysAgo = (days: number) => new Date(new Date().getTime() - days * 86400000).toISOString();
+  // 日付の境界や夏時間で期待値が変わらないよう、時刻を固定する
+  const NOW = new Date(2026, 5, 15, 12, 0, 0).getTime();
+  const daysAgo = (days: number) => new Date(NOW - days * 86400000).toISOString();
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   it('個人 Inbox・プロジェクト両方の行で優先度のラベルとアイコンを出す', async () => {
     respondWithTasks([
@@ -184,6 +194,33 @@ describe('My Tasks の行の期限と優先度は共通の表示を使う（TASK
     expect(priorities.map((node) => node.text())).toEqual(['優先度高', '優先度中']);
     for (const node of priorities) {
       expect(node.find('svg').exists()).toBe(true);
+      expect(node.classes()).toEqual(expect.arrayContaining(['w-16', 'shrink-0']));
+      expect(node.find('span.truncate').exists()).toBe(true);
+    }
+  });
+
+  it('期限と優先度の欄は行をまたいで位置が揃う固定幅を持つ', async () => {
+    respondWithTasks([
+      taskWith({
+        id: 'personal',
+        project: { id: 'p-personal', key: 'MY', name: 'My', is_personal: true },
+        soft_deadline: daysAgo(1),
+        priority: 'High',
+      }),
+      taskWith({ id: 'project', soft_deadline: null, priority: 'Low' }),
+    ]);
+    const wrapper = mountPage();
+    await flushPromises();
+
+    const deadlines = wrapper.findAll('[data-testid="task-deadline"]');
+    expect(deadlines).toHaveLength(2);
+    for (const node of deadlines) {
+      expect(node.classes()).toEqual(expect.arrayContaining(['w-24', 'shrink-0']));
+    }
+    expect(deadlines[0]!.find('span.truncate').exists()).toBe(true);
+    for (const node of wrapper.findAll('[data-testid="task-priority"]')) {
+      expect(node.classes()).toEqual(expect.arrayContaining(['w-16', 'shrink-0']));
+      expect(node.find('span.truncate').exists()).toBe(true);
     }
   });
 
@@ -195,6 +232,7 @@ describe('My Tasks の行の期限と優先度は共通の表示を使う（TASK
     const deadline = wrapper.find('[data-testid="task-deadline"]');
     expect(deadline.text()).toContain('3日超過');
     expect(deadline.classes()).toContain('text-destructive');
+    expect(deadline.classes()).toContain('w-24');
   });
 
   it('完了したタスクは期限を過ぎていても超過の色にしない', async () => {

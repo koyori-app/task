@@ -253,19 +253,19 @@ function retryFailed() {
             {{ row.task.status.name }}
           </span>
           <span
-            class="inline-flex shrink-0 items-center gap-1 text-xs"
+            class="inline-flex w-24 shrink-0 items-center gap-1 text-xs"
             :class="row.deadline?.overdue ? 'text-destructive' : 'text-muted-foreground'"
             data-testid="task-deadline"
           >
             <template v-if="row.deadline">
               <CalendarDays class="size-3.5 shrink-0" aria-hidden="true" />
               <span class="sr-only">期限</span>
-              <span>{{ row.deadline.label }}</span>
+              <span class="truncate">{{ row.deadline.label }}</span>
             </template>
             <template v-else>—</template>
           </span>
           <span
-            class="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
+            class="inline-flex w-16 shrink-0 items-center gap-1 text-xs text-muted-foreground"
             data-testid="task-priority"
           >
             <Flag
@@ -275,7 +275,7 @@ function retryFailed() {
               aria-hidden="true"
             />
             <span class="sr-only">優先度</span>
-            <span>{{ row.priority?.label ?? row.task.priority }}</span>
+            <span class="truncate">{{ row.priority?.label ?? row.task.priority }}</span>
           </span>
         </div>
       </section>
@@ -313,19 +313,19 @@ function retryFailed() {
           </span>
           <span class="rounded bg-muted px-2 py-0.5 text-xs">{{ row.task.project.key }}</span>
           <span
-            class="inline-flex shrink-0 items-center gap-1 text-xs"
+            class="inline-flex w-24 shrink-0 items-center gap-1 text-xs"
             :class="row.deadline?.overdue ? 'text-destructive' : 'text-muted-foreground'"
             data-testid="task-deadline"
           >
             <template v-if="row.deadline">
               <CalendarDays class="size-3.5 shrink-0" aria-hidden="true" />
               <span class="sr-only">期限</span>
-              <span>{{ row.deadline.label }}</span>
+              <span class="truncate">{{ row.deadline.label }}</span>
             </template>
             <template v-else>—</template>
           </span>
           <span
-            class="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
+            class="inline-flex w-16 shrink-0 items-center gap-1 text-xs text-muted-foreground"
             data-testid="task-priority"
           >
             <Flag
@@ -335,7 +335,7 @@ function retryFailed() {
               aria-hidden="true"
             />
             <span class="sr-only">優先度</span>
-            <span>{{ row.priority?.label ?? row.task.priority }}</span>
+            <span class="truncate">{{ row.priority?.label ?? row.task.priority }}</span>
           </span>
         </div>
       </section>
