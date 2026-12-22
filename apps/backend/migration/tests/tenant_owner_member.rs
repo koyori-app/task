@@ -9,9 +9,9 @@ use support::{position, rows, scratch_db, steps_down_to};
 const OWNER_INDEX: &str = "CREATE UNIQUE INDEX idx_tenant_members_owner ON public.tenant_members \
      USING btree (tenant_id) WHERE ((role)::text = 'Owner'::text)";
 /// 所属行の全部（id・テナント・利用者・ロール・所属）
-const MEMBERS: &str = "SELECT concat_ws('|', right(id::text, 3), right(tenant_id::text, 3),
+const MEMBERS: &str = "SELECT concat_ws('|', id, right(tenant_id::text, 3),
                               right(user_id::text, 1), role, department, \"position\", team)
-                         FROM tenant_members ORDER BY 1";
+                         FROM tenant_members ORDER BY tenant_id, user_id, id";
 /// `up` の前の「テナントごとのオーナーと、画面に出る所属」。所属行があれば行、無ければ tenants の列
 const OWNERS_BEFORE: &str =
     "SELECT concat_ws('|', right(t.id::text, 3), right(t.owner_id::text, 1),
@@ -134,23 +134,30 @@ async fn assert_migrated(db: &DatabaseConnection, before: &[String]) {
         ["101|1|開発|部長|基盤", "102|2|営業|東日本", "103|1"]
     );
     // オーナーが持っていた所属行は id も所属もそのままで、ロールだけが変わる。ほかの行は変わらない
-    let members = rows(db, MEMBERS).await;
-    let kept: Vec<&str> = members
-        .iter()
-        .map(String::as_str)
-        .filter(|row| row.starts_with("20"))
+    // 足したのは、所属行の無かったオーナー 2 人（id は gen_random_uuid）の行だけ
+    let members: Vec<String> = rows(db, MEMBERS)
+        .await
+        .into_iter()
+        .map(|row| {
+            let (_, rest) = row.split_once('|').expect("id");
+            if rest.starts_with("101|1|") || rest.starts_with("103|1|") {
+                format!("<generated>|{rest}")
+            } else {
+                row
+            }
+        })
         .collect();
     assert_eq!(
-        kept,
+        members,
         [
-            "201|102|2|Owner|営業|東日本",
-            "202|102|3|Member|経理",
-            "203|102|4|Viewer",
-            "204|103|2|Member",
+            "<generated>|101|1|Owner|開発|部長|基盤".to_string(),
+            format!("{}|102|2|Owner|営業|東日本", id(201)),
+            format!("{}|102|3|Member|経理", id(202)),
+            format!("{}|102|4|Viewer", id(203)),
+            "<generated>|103|1|Owner".to_string(),
+            format!("{}|103|2|Member", id(204)),
         ]
     );
-    // 足したのは、所属行の無かったオーナー 2 人の行だけ
-    assert_eq!(members.len(), 6);
     let columns = columns(db, "tenants").await;
     assert!(
         !columns.iter().any(|c| c.starts_with("owner_")),
@@ -167,6 +174,21 @@ async fn owners_become_owner_rows_and_keep_their_profile() {
 
     Migrator::up(&db, None).await.expect("up");
 
+    assert_migrated(&db, &before).await;
+
+    // gen_random_uuid の末尾が既存行の末尾（201/202）と同じでも既存行と取り違えない
+    db.execute_unprepared(&format!(
+        "UPDATE tenant_members SET id = '11111111-1111-4111-8111-111111111202'
+          WHERE tenant_id = '{}' AND user_id = '{}';
+         UPDATE tenant_members SET id = '22222222-2222-4222-8222-222222222201'
+          WHERE tenant_id = '{}' AND user_id = '{}'",
+        id(101),
+        id(1),
+        id(103),
+        id(1),
+    ))
+    .await
+    .expect("set generated ids");
     assert_migrated(&db, &before).await;
 }
 
@@ -298,9 +320,14 @@ async fn down_restores_the_owner_columns_and_up_migrates_again() {
         ]
     );
     // up の前にオーナーが持っていた所属行（201）は戻らない。ほかの行は残る
-    let members = rows(&db, MEMBERS).await;
-    assert_eq!(members.len(), 3);
-    assert!(members.iter().all(|row| !row.starts_with("201")));
+    assert_eq!(
+        rows(&db, MEMBERS).await,
+        [
+            format!("{}|102|3|Member|経理", id(202)),
+            format!("{}|102|4|Viewer", id(203)),
+            format!("{}|103|2|Member", id(204)),
+        ]
+    );
 
     Migrator::up(&db, None).await.expect("up again");
     assert_eq!(rows(&db, OWNERS_AFTER).await, before);
