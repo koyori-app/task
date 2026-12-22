@@ -206,8 +206,7 @@ impl ConfigStore {
         let path = self.path();
         let body = serde_yaml_ng::to_string(config)
             .map_err(|err| CliError::new(format!("Cannot serialize config: {err}")))?;
-        write_private(&path, &body)?;
-        restrict_permissions(&path)
+        write_private(&path, &body)
     }
 }
 
@@ -260,47 +259,31 @@ pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-/// 新規作成の時点で所有者だけが読めるようにして書く。
+/// 同じディレクトリの一時ファイルに書いて rename で置き換える。
 ///
-/// `fs::write` が作るファイルは `0o666 & !umask`（多くの環境で 0644）なので、
-/// あとから chmod するまでの間、同じマシンの他の利用者にトークンが読める。
-/// 作成時のモードで塞ぐ。
-#[cfg(unix)]
+/// その場で切り詰めると、書き込みの途中で止まったときに既存の設定（全ホストのトークン）が
+/// 空か壊れた YAML になる。`tempfile::NamedTempFile` は Unix では作成時点から 0600 なので、
+/// 緩い権限の既存ファイルに新しいトークンを書く間も他者に読まれず、置き換えた後も 0600 のまま。
 fn write_private(path: &Path, body: &str) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|err| CliError::new(format!("Cannot write {}: {err}", path.display())))?;
-    file.write_all(body.as_bytes())
-        .map_err(|err| CliError::new(format!("Cannot write {}: {err}", path.display())))
+    write_private_with(path, |file| {
+        use std::io::Write;
+        file.write_all(body.as_bytes())
+    })
 }
 
-#[cfg(not(unix))]
-fn write_private(path: &Path, body: &str) -> Result<()> {
-    std::fs::write(path, body)
-        .map_err(|err| CliError::new(format!("Cannot write {}: {err}", path.display())))
-}
-
-/// 既にあるファイルの権限を直す。
-///
-/// 作成時のモードは新規作成にしか効かないので、緩い権限で作られた既存の設定を
-/// 引き継いだときのために、書いたあとにも付け直す。
-#[cfg(unix)]
-fn restrict_permissions(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|err| CliError::new(format!("Cannot chmod {}: {err}", path.display())))
-}
-
-#[cfg(not(unix))]
-fn restrict_permissions(_path: &Path) -> Result<()> {
+/// `write_private` の書き込み部分。途中で失敗させて元のファイルが残ることを試せるように分ける。
+fn write_private_with(
+    path: &Path,
+    write_fn: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let write_error = |err: &dyn std::fmt::Display| {
+        CliError::new(format!("Cannot write {}: {err}", path.display()))
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|err| write_error(&err))?;
+    write_fn(tmp.as_file_mut()).map_err(|err| write_error(&err))?;
+    tmp.as_file().sync_all().map_err(|err| write_error(&err))?;
+    tmp.persist(path).map_err(|err| write_error(&err.error))?;
     Ok(())
 }
 
@@ -663,7 +646,7 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    /// 緩い権限で作られていた既存の設定も、書き込み後の chmod で直す。
+    /// 緩い権限で作られていた既存の設定も、rename で置き換えた後は 0600 になる。
     #[cfg(unix)]
     #[test]
     fn tightens_a_config_file_that_was_already_world_readable() {
@@ -700,6 +683,59 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// 書き込みの途中で失敗しても、既存の設定はそのまま残り、一時ファイルも残らない。
+    #[test]
+    fn a_failed_write_keeps_the_previous_config_and_leaves_no_temp_file() {
+        use std::io::Write;
+
+        let (_home, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), "token: old\n").unwrap();
+
+        let result = write_private_with(&store.path(), |file| {
+            file.write_all(b"token: half")?;
+            Err(std::io::Error::other("disk full"))
+        });
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read_to_string(store.path()).unwrap(),
+            "token: old\n"
+        );
+        let entries: Vec<_> = std::fs::read_dir(store.path().parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.yaml")]);
+    }
+
+    /// 緩い権限の既存ファイルは別の inode に置き換える。旧 inode に新しいトークンは書かれない。
+    #[cfg(unix)]
+    #[test]
+    fn replaces_a_world_readable_config_without_writing_into_the_old_file() {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let (_home, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), "token: old\n").unwrap();
+        std::fs::set_permissions(store.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let old_inode = std::fs::metadata(store.path()).unwrap().ino();
+        // 置き換えの前から開いている相手（旧 inode）の fd
+        let mut old_file = std::fs::File::open(store.path()).unwrap();
+
+        store
+            .save(&logged_in("https://task.invalid", "new-token"))
+            .unwrap();
+
+        let metadata = std::fs::metadata(store.path()).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_ne!(metadata.ino(), old_inode);
+        let mut old_contents = String::new();
+        old_file.read_to_string(&mut old_contents).unwrap();
+        assert!(!old_contents.contains("new-token"));
     }
 
     #[test]
