@@ -28,6 +28,7 @@ use job::{
     already_registered_email::{self, QUEUE_NAME as ALREADY_REGISTERED_QUEUE},
     deadline_soon,
     failure_report::JobFailureReportLayer,
+    forge_webhook_retention,
     github_issue_sync::{self, QUEUE_NAME as GITHUB_ISSUE_SYNC_QUEUE},
     github_webhook::{self, QUEUE_NAME as GITHUB_WEBHOOK_QUEUE},
     notification_email, notification_retention,
@@ -316,6 +317,13 @@ pub async fn run(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
 
     // 保持期間を過ぎた通知の掃除（job::notification_retention）。1 日 1 回、起動直後にも走る
     tokio::spawn(notification_retention::run_sweeper(
+        job_state_for_sweeper.clone(),
+        shutdown_rx.clone(),
+    ));
+
+    // 保持期間（30 日）を過ぎた Forge Webhook 受信記録の掃除（job::forge_webhook_retention）。
+    // 1 日 1 回、起動直後にも走る
+    tokio::spawn(forge_webhook_retention::run_sweeper(
         job_state_for_sweeper.clone(),
         shutdown_rx.clone(),
     ));
