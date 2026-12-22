@@ -5,7 +5,7 @@ use axum::{
     response::Response,
 };
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::auth_helpers::{require_tenant_admin, require_tenant_owner};
@@ -21,8 +21,8 @@ use service::projects::find_project;
 /// プロジェクト本体の更新・削除を許す人。共有プロジェクトはオーナー + テナント `Admin`、
 /// 個人プロジェクト（Inbox）はオーナーのみ。テナント `Admin` は明示 ACE で他人の Inbox に
 /// 入れることがあるので、テナントロールだけで本体を触れないよう 個人プロジェクトかどうかで切る。
-async fn require_project_manager<C: sea_orm::ConnectionTrait>(
-    db: &C,
+async fn require_project_manager(
+    db: &service::DbHandle,
     project: &projects::Model,
     user_id: Uuid,
 ) -> Result<(), AppError> {

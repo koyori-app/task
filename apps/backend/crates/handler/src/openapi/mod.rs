@@ -12,7 +12,7 @@ use utoipa::{PartialSchema, ToSchema};
 pub use crate::error::ServerError;
 pub use responses::{
     BadInputErrors, CredentialErrors, CrudErrors, DesktopAuthTokenErrors, DriveFolderErrors,
-    InternalOnlyError, InvalidInputError, OAuthErrors, PasswordChangeErrors,
+    GithubAppDisabled, InternalOnlyError, InvalidInputError, OAuthErrors, PasswordChangeErrors,
     PasswordResetCompleteErrors, PasswordResetRequestErrors, PasswordResetVerifyErrors,
     PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors, ResendVerificationErrors,
     SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors, VerifyEmailErrors,

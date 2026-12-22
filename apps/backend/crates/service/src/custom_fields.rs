@@ -1,3 +1,4 @@
+use crate::db_handle::DbConn;
 use crate::error::AppError;
 // DTO 型（CustomFieldDefinitionSummary 等）は payload 側へ移動済み。ここはロジックのみ。
 use chrono::NaiveDate;
@@ -297,10 +298,11 @@ async fn next_position<C: ConnectionTrait>(db: &C, project_id: ProjectId) -> Res
     Ok(max.saturating_add(1))
 }
 
-pub async fn list_custom_fields<C: ConnectionTrait>(
+pub async fn list_custom_fields<C: DbConn>(
     db: &C,
     project_id: ProjectId,
 ) -> Result<Vec<project_custom_fields::Model>, AppError> {
+    let db = db.conn();
     Ok(project_custom_fields::Entity::find()
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))
         .order_by_asc(project_custom_fields::Column::Position)
@@ -309,11 +311,12 @@ pub async fn list_custom_fields<C: ConnectionTrait>(
         .await?)
 }
 
-pub async fn create_custom_field<C: ConnectionTrait>(
+pub async fn create_custom_field<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     payload: CreateCustomFieldRequest,
 ) -> Result<project_custom_fields::Model, AppError> {
+    let db = db.conn();
     if payload.field_type == project_custom_fields::CustomFieldType::Select {
         validate_select_options(&payload.options)?;
     } else if payload.options.is_some() {
@@ -336,12 +339,13 @@ pub async fn create_custom_field<C: ConnectionTrait>(
     .await?)
 }
 
-pub async fn update_custom_field<C: ConnectionTrait>(
+pub async fn update_custom_field<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     field_id: Uuid,
     payload: UpdateCustomFieldRequest,
 ) -> Result<project_custom_fields::Model, AppError> {
+    let db = db.conn();
     let field = project_custom_fields::Entity::find_by_id(field_id)
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))
         .one(db)
@@ -370,11 +374,12 @@ pub async fn update_custom_field<C: ConnectionTrait>(
     Ok(active.update(db).await?)
 }
 
-pub async fn delete_custom_field<C: ConnectionTrait>(
+pub async fn delete_custom_field<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     field_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let result = project_custom_fields::Entity::delete_many()
         .filter(project_custom_fields::Column::Id.eq(field_id))
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))

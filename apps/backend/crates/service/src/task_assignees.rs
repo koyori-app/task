@@ -1,9 +1,10 @@
 //! タスクの担当者（一覧・追加・ロール変更・削除・自分の分の完了と取り消し）。
 
+use crate::db_handle::DbConn;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QuerySelect, TransactionTrait, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QuerySelect, TransactionTrait, prelude::Uuid,
 };
 
 use common::error::AppError;
@@ -14,10 +15,11 @@ use crate::access::require_project_access;
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::task_completion;
 
-pub async fn list<C: ConnectionTrait>(
+pub async fn list<C: DbConn>(
     db: &C,
     task_id: Uuid,
 ) -> Result<Vec<task_assignees::Model>, AppError> {
+    let db = db.conn();
     let assignees = task_assignees::Entity::find()
         .filter(task_assignees::Column::TaskId.eq(task_id))
         .all(db)
@@ -26,13 +28,14 @@ pub async fn list<C: ConnectionTrait>(
 }
 
 pub async fn add(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     project_id: Uuid,
     task_id: Uuid,
     actor_id: Uuid,
     payload: &AddAssigneeRequest,
 ) -> Result<task_assignees::Model, AppError> {
+    let db = db.conn();
     require_project_access(db, tenant_id, project_id, payload.user_id).await?;
     let role = payload.role.clone();
     let txn = db.begin().await?;
@@ -72,12 +75,13 @@ pub async fn add(
 }
 
 pub async fn update_role(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     task_id: Uuid,
     user_id: Uuid,
     role: String,
 ) -> Result<task_assignees::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     crate::task_completion::lock_task(&txn, project_id, task_id).await?;
     let assignee = task_assignees::Entity::find()
@@ -94,12 +98,13 @@ pub async fn update_role(
 }
 
 pub async fn remove(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     task_id: Uuid,
     user_id: Uuid,
     actor_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     // 完了処理と同じ順（タスク行 → 担当者行）でロックする
     crate::task_completion::lock_task(&txn, project_id, task_id).await?;
@@ -126,11 +131,12 @@ pub async fn remove(
 
 /// 自分の担当分を完了にする（本人かどうかは呼び出し側が確かめる）。
 pub async fn complete(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     task_id: Uuid,
     user_id: Uuid,
 ) -> Result<task_completion::CompletionOutcome, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let outcome = task_completion::complete_assignee(&txn, project_id, task_id, user_id).await?;
     txn.commit().await?;
@@ -139,11 +145,12 @@ pub async fn complete(
 
 /// 自分の担当分の完了を取り消す（本人かどうかは呼び出し側が確かめる）。
 pub async fn reopen(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
     task_id: Uuid,
     user_id: Uuid,
 ) -> Result<tasks::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let task = task_completion::reopen_assignee(&txn, project_id, task_id, user_id).await?;
     txn.commit().await?;

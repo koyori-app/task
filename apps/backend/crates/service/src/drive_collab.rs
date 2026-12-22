@@ -4,6 +4,7 @@
 //! サーバーは Yjs の中身を読まない。届いた更新を番号（seq）を振って預かり、畳み、中継するだけ。
 //! ファイル本文（Markdown）への書き出しはクライアントが flush で送る。
 
+use crate::db_handle::DbConn;
 use std::future::ready;
 
 use chrono::Utc;
@@ -136,7 +137,11 @@ async fn compose<C: ConnectionTrait>(
 }
 
 /// 今の状態を返す。行は書き換えない
-pub async fn load(db: &DatabaseConnection, file_id: Uuid) -> Result<Option<CollabState>, AppError> {
+pub async fn load(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+    file_id: Uuid,
+) -> Result<Option<CollabState>, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     // 畳む処理（行の排他ロック）と同時に読むと、古い状態と消えた後の更新を組み合わせてしまう
     let Some(row) = drive_file_collab::Entity::find_by_id(file_id)
@@ -264,7 +269,12 @@ pub async fn append_update<C: ConnectionTrait>(
 }
 
 /// まだ畳んでいない更新を状態へ畳む
-pub async fn compact(db: &DatabaseConnection, file_id: Uuid, epoch: Uuid) -> Result<(), AppError> {
+pub async fn compact(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+    file_id: Uuid,
+    epoch: Uuid,
+) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let row = lock_row(&txn, file_id, epoch).await?;
     let updates = pending_updates(&txn, file_id).await?;
@@ -319,7 +329,7 @@ pub async fn mark_flushed<C: ConnectionTrait>(
 
 /// ファイル行をロックして書き込みの認可をやり直し、最初の状態を出す
 pub async fn init_locked(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     file_id: Uuid,
     user_id: Uuid,
@@ -327,6 +337,7 @@ pub async fn init_locked(
     schema: i32,
     etag: &str,
 ) -> Result<CollabState, AppError> {
+    let db = db.conn();
     // ロックの順は tenants → drive_files → drive_file_collab（本文の更新と同じ）
     let txn = db.begin().await?;
     tenants::Entity::find_by_id(tenant_id)
@@ -348,7 +359,7 @@ pub async fn init_locked(
 
 /// ファイル行の共有ロックの内側で認可をやり直して更新を預かり、振った番号を返す
 pub async fn append_update_locked(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     file_id: Uuid,
     user_id: Uuid,
@@ -356,6 +367,7 @@ pub async fn append_update_locked(
     schema: i32,
     update: Vec<u8>,
 ) -> Result<i64, AppError> {
+    let db = db.conn();
     // 状態が本文の定義元なので、flush と同じくファイル行のロックの内側で認可をやり直す。
     // 共有ロックで、更新どうしは待たせずにファイルの移動とだけ順番をつける
     let txn = db.begin().await?;
@@ -375,7 +387,7 @@ pub async fn append_update_locked(
 /// 本文が違えば何も書かずに `None`
 #[allow(clippy::too_many_arguments)]
 pub async fn mark_flushed_if_unchanged(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     file_id: Uuid,
     user_id: Uuid,
@@ -384,6 +396,7 @@ pub async fn mark_flushed_if_unchanged(
     schema: i32,
     seq: i64,
 ) -> Result<Option<drive_files::Model>, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let locked = drive_files::Entity::find_by_id(file_id)
         .filter(drive_files::Column::TenantId.eq(tenant_id))
@@ -401,7 +414,11 @@ pub async fn mark_flushed_if_unchanged(
 }
 
 /// 書き済みの番号。状態が無ければ 0
-pub async fn flushed_seq(db: &DatabaseConnection, file_id: Uuid) -> Result<i64, AppError> {
+pub async fn flushed_seq(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+    file_id: Uuid,
+) -> Result<i64, AppError> {
+    let db = db.conn();
     Ok(drive_file_collab::Entity::find_by_id(file_id)
         .one(db)
         .await?

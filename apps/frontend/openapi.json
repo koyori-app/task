@@ -6466,6 +6466,24 @@
           },
           "403": {
             "description": "ユーザー不一致"
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -6647,7 +6665,7 @@
             }
           },
           "503": {
-            "description": "GitHub から取得できない（レート制限・障害）。`Retry-After` の秒数の間は取りに行かない",
+            "description": "GitHub App が未設定（`feature-disabled`、`Retry-After` なし）、または GitHub から取得できない（`github-unavailable`、`Retry-After` の秒数の間は取りに行かない）",
             "content": {
               "application/json": {
                 "schema": {
@@ -6687,6 +6705,24 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -17943,6 +17979,24 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -18057,6 +18111,24 @@
           },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
             "content": {
               "application/json": {
                 "schema": {
@@ -18233,6 +18305,24 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -18377,6 +18467,24 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -18488,6 +18596,24 @@
           },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
             "content": {
               "application/json": {
                 "schema": {
@@ -18626,6 +18752,24 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -18732,6 +18876,24 @@
           },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
             "content": {
               "application/json": {
                 "schema": {
@@ -18868,6 +19030,24 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       },
@@ -18965,6 +19145,24 @@
           },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
             "content": {
               "application/json": {
                 "schema": {
@@ -19094,6 +19292,24 @@
           },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
             "content": {
               "application/json": {
                 "schema": {
@@ -19245,6 +19461,24 @@
           },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）",
             "content": {
               "application/json": {
                 "schema": {
@@ -43549,7 +43783,7 @@
       },
       "ReviewFindingNotification": {
         "type": "object",
-        "description": "指摘の状態の遷移。Webhook（`review.finding_changed`）の payload と同じ",
+        "description": "指摘の状態の遷移。通知の `actor` はユーザー名の文字列で、Webhook（`review.finding_changed`）では `id` と `username` を持つオブジェクトになる",
         "required": [
           "project_id",
           "review_id",

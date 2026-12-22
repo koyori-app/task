@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_valid::Valid;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};

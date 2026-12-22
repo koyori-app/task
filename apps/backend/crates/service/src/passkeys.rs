@@ -1,5 +1,6 @@
 //! パスキー DB ↔ webauthn-rs `Passkey` 変換
 
+use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
@@ -82,11 +83,11 @@ pub fn verify_sign_counter(
 /// 行を `FOR UPDATE` でロックしてからカウンターを検査・更新し、同時の認証で検査と更新が
 /// 分かれないようにする（ロックした最新の行に対して `update_credential` も行う）。
 pub async fn update_passkey_after_authentication(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     passkey_id: Uuid,
     auth_result: &AuthenticationResult,
 ) -> Result<(), AuthError> {
-    let txn = db.begin().await?;
+    let txn = db.conn().begin().await?;
     let stored = PasskeyEntity::find_by_id(passkey_id)
         .lock_exclusive()
         .one(&txn)
@@ -143,9 +144,10 @@ pub fn model_to_passkey(model: &passkeys::Model) -> Result<Passkey, anyhow::Erro
 }
 
 pub async fn load_user_passkeys(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: uuid::Uuid,
 ) -> Result<Vec<Passkey>, anyhow::Error> {
+    let db = db.conn();
     let rows = PasskeyEntity::find()
         .filter(passkeys::Column::UserId.eq(user_id))
         .all(db)
@@ -154,13 +156,23 @@ pub async fn load_user_passkeys(
     rows.iter().map(model_to_passkey).collect()
 }
 
+/// 登録するパスキー。
+pub struct NewPasskey {
+    pub credential_id: Vec<u8>,
+    pub public_key: Vec<u8>,
+    pub aaguid: Option<Vec<u8>>,
+    pub sign_count: i64,
+    pub name: String,
+}
+
 /// ユーザ行を `FOR UPDATE` でロックしたうえで件数上限を確認し、パスキーを INSERT する。
 /// TTL 切れ直後の並行 finish による上限超過挿入を防ぐ。
 pub async fn insert_passkey_under_user_lock(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
-    model: passkeys::ActiveModel,
+    passkey: NewPasskey,
 ) -> Result<(), AuthError> {
+    let db = db.conn();
     use crate::db::is_postgres_unique_violation;
     use entity::users;
 
@@ -177,6 +189,17 @@ pub async fn insert_passkey_under_user_lock(
         return Err(AuthError::PasskeyLimitExceeded);
     }
 
+    let model = passkeys::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        user_id: Set(user_id),
+        credential_id: Set(passkey.credential_id),
+        public_key: Set(passkey.public_key),
+        aaguid: Set(passkey.aaguid),
+        sign_count: Set(passkey.sign_count),
+        name: Set(passkey.name),
+        last_used_at: Set(None),
+        created_at: Set(Utc::now().into()),
+    };
     match model.insert(&txn).await {
         Ok(_) => {
             txn.commit().await?;
@@ -193,10 +216,11 @@ pub async fn insert_passkey_under_user_lock(
     }
 }
 
-pub async fn count_user_passkeys<C: ConnectionTrait>(
+pub async fn count_user_passkeys<C: DbConn>(
     db: &C,
     user_id: uuid::Uuid,
 ) -> Result<u64, sea_orm::DbErr> {
+    let db = db.conn();
     PasskeyEntity::find()
         .filter(passkeys::Column::UserId.eq(user_id))
         .count(db)
@@ -204,9 +228,10 @@ pub async fn count_user_passkeys<C: ConnectionTrait>(
 }
 
 pub async fn find_by_credential_id(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     credential_id: &[u8],
 ) -> Result<Option<passkeys::Model>, sea_orm::DbErr> {
+    let db = db.conn();
     PasskeyEntity::find()
         .filter(passkeys::Column::CredentialId.eq(credential_id))
         .one(db)
@@ -262,9 +287,10 @@ async fn oauth_connection_count<C: ConnectionTrait>(
 
 /// メール指定時: ユーザー不在・未確認・パスキー無しでも同一形状のダミーチャレンジを返す。
 pub async fn passkeys_for_email_auth(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     email: &str,
 ) -> Result<Vec<Passkey>, AuthError> {
+    let db = db.conn();
     let user = users::Entity::find()
         .filter(users::Column::Email.eq(email))
         .one(db)
@@ -281,10 +307,11 @@ pub async fn passkeys_for_email_auth(
 }
 
 /// パスキーでログインする利用者を引く。不在・未確認は `InvalidCredentials`、bot・停止は `Suspended`。
-pub async fn load_passkey_login_user<C: ConnectionTrait>(
+pub async fn load_passkey_login_user<C: DbConn>(
     db: &C,
     user_id: Uuid,
 ) -> Result<users::Model, AuthError> {
+    let db = db.conn();
     let user = users::Entity::find_by_id(user_id)
         .one(db)
         .await?
@@ -301,22 +328,24 @@ pub async fn load_passkey_login_user<C: ConnectionTrait>(
     Ok(user)
 }
 
-pub async fn list_user_passkeys<C: ConnectionTrait>(
+pub async fn list_user_passkeys<C: DbConn>(
     db: &C,
     user_id: Uuid,
 ) -> Result<Vec<passkeys::Model>, DbErr> {
+    let db = db.conn();
     PasskeyEntity::find()
         .filter(passkeys::Column::UserId.eq(user_id))
         .all(db)
         .await
 }
 
-pub async fn rename_passkey<C: ConnectionTrait>(
+pub async fn rename_passkey<C: DbConn>(
     db: &C,
     user_id: Uuid,
     id: Uuid,
     name: String,
 ) -> Result<(), AuthError> {
+    let db = db.conn();
     let row = PasskeyEntity::find_by_id(id)
         .filter(passkeys::Column::UserId.eq(user_id))
         .one(db)
@@ -332,10 +361,11 @@ pub async fn rename_passkey<C: ConnectionTrait>(
 
 /// パスキーを消す。最後の認証の手段なら `LastAuthMethod`。
 pub async fn delete_passkey(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     user_id: Uuid,
     id: Uuid,
 ) -> Result<(), AuthError> {
+    let db = db.conn();
     db.transaction::<_, (), AuthError>(|txn| {
         Box::pin(async move {
             let row = PasskeyEntity::find_by_id(id)

@@ -1,5 +1,6 @@
 //! Drive クォータ・設定ヘルパー。
 
+use crate::db_handle::DbConn;
 use std::env;
 use std::path::Path;
 use std::time::Duration;
@@ -159,11 +160,12 @@ pub fn current_storage_type() -> entity::drive_files::StorageType {
 }
 
 /// テナントオーナー判定（drive_files / drive_folders の共通ヘルパー）。
-pub async fn is_tenant_owner<C: ConnectionTrait>(
+pub async fn is_tenant_owner<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
+    let db = db.conn();
     tenants::Entity::find_by_id(tenant_id)
         .one(db)
         .await?

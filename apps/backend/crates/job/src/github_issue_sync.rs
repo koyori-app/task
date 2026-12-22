@@ -32,16 +32,16 @@ pub enum GithubIssueSyncJob {
     Push { task_id: Uuid },
 }
 
-pub type GithubIssueSyncStorage = PostgresStorage<GithubIssueSyncJob>;
+pub type GithubIssueSyncStorage = crate::JobStorage<GithubIssueSyncJob>;
 
-pub fn build_storage(pool: &PgPool, _settings: &Settings) -> GithubIssueSyncStorage {
+pub fn build_storage(pool: &PgPool, _settings: &Settings) -> PostgresStorage<GithubIssueSyncJob> {
     PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
 /// ワーカーの世代ごとに作り直す（通知の接続は世代ごとに張る）。
 pub fn worker_backend(
-    storage: &GithubIssueSyncStorage,
+    storage: &PostgresStorage<GithubIssueSyncJob>,
 ) -> crate::WorkerBackend<GithubIssueSyncJob> {
     crate::worker_backend(storage, Duration::from_secs(2))
 }
@@ -51,14 +51,14 @@ pub async fn setup(
     settings: &Settings,
 ) -> Result<Arc<GithubIssueSyncStorage>, anyhow::Error> {
     PostgresStorage::setup(pool).await?;
-    Ok(Arc::new(build_storage(pool, settings)))
+    Ok(Arc::new(crate::JobStorage(build_storage(pool, settings))))
 }
 
 pub async fn enqueue(
     storage: &GithubIssueSyncStorage,
     job: GithubIssueSyncJob,
 ) -> Result<(), anyhow::Error> {
-    let mut storage = storage.clone();
+    let mut storage = storage.0.clone();
     storage
         .push_task(crate::new_task(job))
         .await
@@ -111,7 +111,7 @@ async fn enqueue_pushes(
     let tasks = task_ids
         .into_iter()
         .map(|task_id| crate::new_task(GithubIssueSyncJob::Push { task_id }));
-    let mut storage = storage.clone();
+    let mut storage = storage.0.clone();
     storage
         .push_all(futures::stream::iter(tasks))
         .await

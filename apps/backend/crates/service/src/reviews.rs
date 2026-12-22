@@ -9,6 +9,7 @@
 // - 拒否系: `rejected` の主体はその指摘を出した本人に限る
 // - 遷移表と重大度制約、`gate` の判定順
 
+use crate::db_handle::DbConn;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sea_orm::sea_query::{Expr, LockType, Query};
@@ -316,10 +317,8 @@ pub async fn current_integration<C: ConnectionTrait>(
 }
 
 /// プロジェクトの現在の連携先。連携が無ければ [`RepoRef::unlinked`]。
-pub async fn current_repo<C: ConnectionTrait>(
-    db: &C,
-    project_id: Uuid,
-) -> Result<RepoRef, sea_orm::DbErr> {
+pub async fn current_repo<C: DbConn>(db: &C, project_id: Uuid) -> Result<RepoRef, sea_orm::DbErr> {
+    let db = db.conn();
     Ok(RepoRef::from_integration(
         current_integration(db, project_id).await?.as_ref(),
     ))
@@ -1455,12 +1454,13 @@ pub async fn record_transition<C: ConnectionTrait>(
 /// 数えるのは**指摘の件数**であって遷移の回数ではない。`rejected → open` は
 /// 通るので、同じ指摘を open と rejected の間で往復させると遷移は何度でも増える。
 /// 回数で出すと、指摘 1 件の痕跡が「代行での棄却 5 件」に見える。
-pub async fn owner_override_rejection_count<C: ConnectionTrait>(
+pub async fn owner_override_rejection_count<C: DbConn>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<u64, sea_orm::DbErr> {
+    let db = db.conn();
     let rounds = scoped_rounds(project_id, repo, pr_number).all(db).await?;
     if rounds.is_empty() {
         return Ok(0);
@@ -1494,12 +1494,13 @@ pub async fn owner_override_rejection_count<C: ConnectionTrait>(
 }
 
 /// PR 単位の集計（重大度 × 状態の件数）。
-pub async fn severity_state_counts<C: ConnectionTrait>(
+pub async fn severity_state_counts<C: DbConn>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<Vec<(FindingSeverity, FindingState, u64)>, sea_orm::DbErr> {
+    let db = db.conn();
     let rows: Vec<(FindingSeverity, FindingState, i64)> = review_findings::Entity::find()
         .inner_join(reviews::Entity)
         .filter(repo.condition(project_id, Some(pr_number)))
@@ -1660,11 +1661,12 @@ pub fn pull_request_key(integration: &Integration, number: i32) -> ForgePullRequ
 /// [`other_project_blocks_at_head`] が同じ集合を引く。
 ///
 /// `repo_id` があれば連携行の `repo_id` で、無ければリポジトリの行の名前（大小を区別しない）で探す。
-pub async fn other_project_integrations<C: ConnectionTrait>(
+pub async fn other_project_integrations<C: DbConn>(
     db: &C,
     project_id: Uuid,
     key: &ForgePullRequestKey<'_>,
 ) -> Result<Vec<Integration>, DbErr> {
+    let db = db.conn();
     let others = forge_integrations::Entity::find()
         .filter(forge_integrations::Column::Host.eq(key.host))
         .filter(forge_integrations::Column::HostUrl.eq(key.host_url))
@@ -1768,12 +1770,13 @@ pub fn review_gate(
 ///
 /// 現在の HEAD と突き合わせるのは呼び出し側（CLI）。読み取り API から GitHub を
 /// 呼ばないのは、マージ前ゲートの応答時間と可用性を GitHub に握らせないため（仕様 §5）。
-pub async fn latest_head_sha<C: ConnectionTrait>(
+pub async fn latest_head_sha<C: DbConn>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<Option<String>, sea_orm::DbErr> {
+    let db = db.conn();
     let latest: Option<String> = review_rounds(project_id, repo, pr_number)
         .select_only()
         .column(reviews::Column::HeadSha)
@@ -1839,12 +1842,13 @@ pub async fn reviewer_ids_with_blocking_findings<C: ConnectionTrait>(
 ///
 /// 画面はこれと最新ラウンドの `head_sha` を比べて「レビューが古い」を出す。
 /// 時刻を添えて「いつ時点の head か」を示す（仕様 §5 / §8）。PR 行が無ければどちらも `None`
-pub async fn cached_pr_head<C: ConnectionTrait>(
+pub async fn cached_pr_head<C: DbConn>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<(Option<String>, Option<chrono::DateTime<chrono::Utc>>), sea_orm::DbErr> {
+    let db = db.conn();
     Ok(
         match find_pull_request(db, project_id, repo, pr_number).await? {
             Some(row) => {
@@ -1860,12 +1864,13 @@ pub async fn cached_pr_head<C: ConnectionTrait>(
 }
 
 /// PR 内のレビューのラウンド数（= 引き継ぎの写しを除く最大の round）。
-pub async fn round_count<C: ConnectionTrait>(
+pub async fn round_count<C: DbConn>(
     db: &C,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
 ) -> Result<i32, sea_orm::DbErr> {
+    let db = db.conn();
     let last: Option<i32> = review_rounds(project_id, repo, pr_number)
         .select_only()
         .column(reviews::Column::Round)
@@ -1880,11 +1885,12 @@ pub async fn round_count<C: ConnectionTrait>(
 ///
 /// 画面の PR 一覧が使う。ラウンドと指摘をそれぞれ 1 回ずつ引いてメモリで畳む
 /// （PR ごとにクエリを出すと件数に比例して往復が増える）。
-pub async fn reviewed_pull_requests<C: ConnectionTrait>(
+pub async fn reviewed_pull_requests<C: DbConn>(
     db: &C,
     repo: &RepoRef,
     project_id: Uuid,
 ) -> Result<Vec<ReviewedPullRequest>, sea_orm::DbErr> {
+    let db = db.conn();
     // 現在の連携先のラウンドだけを見る。連携を差し替えた後に旧リポジトリの
     // PR が一覧へ混ざらないようにする（仕様 §3）
     let rounds = reviews::Entity::find()
@@ -1912,10 +1918,11 @@ pub struct ProjectReviewedPullRequest {
 
 /// 指定プロジェクトの現在の連携先だけを、プロジェクト数に依らない往復で集計する。
 /// 連携の無いプロジェクトは、空のリポジトリの PR 行を指すラウンドを集計する。
-pub async fn reviewed_pull_requests_for_projects<C: ConnectionTrait>(
+pub async fn reviewed_pull_requests_for_projects<C: DbConn>(
     db: &C,
     project_ids: &[Uuid],
 ) -> Result<Vec<ProjectReviewedPullRequest>, sea_orm::DbErr> {
+    let db = db.conn();
     if project_ids.is_empty() {
         return Ok(Vec::new());
     }

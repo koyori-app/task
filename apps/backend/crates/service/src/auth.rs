@@ -1,3 +1,4 @@
+use crate::db_handle::DbConn;
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use tokio::sync::Semaphore;
@@ -491,10 +492,11 @@ pub type PersonalTokenRecord = personal_tokens::Model;
 
 /// Bearer トークンを検証し、有効な PAT レコードを返す。
 pub async fn authenticate_personal_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     secret: &str,
     token_plaintext: &str,
 ) -> Result<PersonalTokenRecord, AuthError> {
+    let db = db.conn();
     let token_hash = create_personal_token_hash(token_plaintext, secret)?;
 
     let token = PersonalTokenEntity::find()
@@ -519,10 +521,11 @@ pub async fn authenticate_personal_token(
 }
 
 /// PAT が結び付けられたテナント（`tenant_id` 昇順）。
-pub async fn personal_token_tenant_ids<C: ConnectionTrait>(
+pub async fn personal_token_tenant_ids<C: DbConn>(
     conn: &C,
     token_id: Uuid,
 ) -> Result<Vec<Uuid>, DbErr> {
+    let conn = conn.conn();
     personal_token_tenants::Entity::find()
         .select_only()
         .column(personal_token_tenants::Column::TenantId)
@@ -574,10 +577,11 @@ pub async fn bind_personal_token_tenants<C: ConnectionTrait>(
 }
 
 /// PAT が結び付けられたプロジェクト（`project_id` 昇順）。制限の有無は `project_restricted` が決める。
-pub async fn personal_token_project_ids<C: ConnectionTrait>(
+pub async fn personal_token_project_ids<C: DbConn>(
     conn: &C,
     token_id: Uuid,
 ) -> Result<Vec<Uuid>, DbErr> {
+    let conn = conn.conn();
     personal_token_projects::Entity::find()
         .select_only()
         .column(personal_token_projects::Column::ProjectId)
@@ -780,9 +784,10 @@ fn last_used_is_stale(last_used_at: Option<DateTimeWithTimeZone>, now: DateTime<
 /// 行は `update_many` で `id` を絞って書く。SELECT と UPDATE の間に行が消えても（テナントや
 /// 利用者の削除による Cascade）0 件更新で済み、使用記録のために要求を落とさない。
 pub async fn record_personal_token_use(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     token: &PersonalTokenRecord,
 ) -> Result<(), sea_orm::DbErr> {
+    let db = db.conn();
     let now = Utc::now();
     if last_used_is_stale(token.last_used_at, now) {
         personal_tokens::Entity::update_many()
@@ -800,10 +805,11 @@ pub async fn record_personal_token_use(
 /// Bearer の Device Token を検証し、有効なレコードを返す。
 /// `users.sessions_revoked_at` との比較は利用者を引く側（extractor）で行う。
 pub async fn authenticate_device_token(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     secret: &str,
     token_plaintext: &str,
 ) -> Result<device_tokens::Model, AuthError> {
+    let db = db.conn();
     let token_hash = create_personal_token_hash(token_plaintext, secret)?;
 
     let token = device_tokens::Entity::find()

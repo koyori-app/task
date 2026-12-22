@@ -1,5 +1,6 @@
 //! アプリ設定から GitHub App クライアントを組み立てる。
 
+use crate::db_handle::DbConn;
 use common::settings::GithubAppSettings;
 use forge_github::{GithubApp, GithubAppCredentials, GithubAppOAuthCredentials};
 use reqwest::Client;
@@ -113,13 +114,14 @@ pub fn github_app(http: &Client, settings: &GithubAppSettings) -> GithubApp {
 /// 更新時刻が同じ webhook のどちらが後か決められないときに使う。取れなければエラーを返し、
 /// 呼び出し側（ジョブ）は推測で確定せずに再試行する。
 pub async fn fetch_pull_request(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     http: &Client,
     settings: &GithubAppSettings,
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
 ) -> Result<PullRequestSnapshot, anyhow::Error> {
+    let db = db.conn();
     let integration = crate::forge::integration::find_github_for_project(db, project_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))?;

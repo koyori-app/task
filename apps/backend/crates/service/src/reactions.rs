@@ -2,6 +2,7 @@
 //!
 //! 通知も `task_activities` の履歴も出さない（docs/features/tasks/4.collaboration.md §6）。
 
+use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use payload::reactions::{ReactionSummary, ReactionUsersResponse};
@@ -53,11 +54,12 @@ impl ReactionTarget {
 }
 
 /// そのタスクに属するコメントを引く。無ければ 404。
-pub async fn find_comment<C: ConnectionTrait>(
+pub async fn find_comment<C: DbConn>(
     db: &C,
     task_id: Uuid,
     comment_id: Uuid,
 ) -> Result<task_comments::Model, AppError> {
+    let db = db.conn();
     task_comments::Entity::find_by_id(comment_id)
         .filter(task_comments::Column::TaskId.eq(task_id))
         .one(db)
@@ -102,12 +104,13 @@ async fn lock_target<C: ConnectionTrait>(
 
 /// リアクションを付ける。同じ人が同じ絵文字を付け直しても 1 件のまま（冪等）。
 pub async fn add(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     task_id: Uuid,
     target: ReactionTarget,
     user_id: Uuid,
     emoji: &str,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     lock_target(&txn, task_id, target).await?;
 
@@ -150,12 +153,13 @@ pub async fn add(
 }
 
 /// 自分の分を外す。無ければ何もしない。
-pub async fn remove<C: ConnectionTrait>(
+pub async fn remove<C: DbConn>(
     db: &C,
     target: ReactionTarget,
     user_id: Uuid,
     emoji: &str,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     reactions::Entity::delete_many()
         .filter(target.condition())
         .filter(reactions::Column::UserId.eq(user_id))
@@ -166,12 +170,13 @@ pub async fn remove<C: ConnectionTrait>(
 }
 
 /// 1 つの絵文字の集計。
-pub async fn summary<C: ConnectionTrait>(
+pub async fn summary<C: DbConn>(
     db: &C,
     target: ReactionTarget,
     emoji: &str,
     viewer_id: Uuid,
 ) -> Result<ReactionSummary, AppError> {
+    let db = db.conn();
     let rows = load_rows(
         db,
         target.condition().add(reactions::Column::Emoji.eq(emoji)),
@@ -187,11 +192,12 @@ pub async fn summary<C: ConnectionTrait>(
 }
 
 /// 1 つの絵文字を押した全員（押した順）。
-pub async fn users_of<C: ConnectionTrait>(
+pub async fn users_of<C: DbConn>(
     db: &C,
     target: ReactionTarget,
     emoji: &str,
 ) -> Result<ReactionUsersResponse, AppError> {
+    let db = db.conn();
     let rows = load_rows(
         db,
         target.condition().add(reactions::Column::Emoji.eq(emoji)),

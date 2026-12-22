@@ -6,7 +6,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_session_redispool::SessionRedisPool;
-use sea_orm::prelude::{DateTimeWithTimeZone, Uuid};
+use uuid::Uuid;
 
 use entity::{scopes::Scope, tenants, users};
 
@@ -90,7 +90,7 @@ pub enum AuthMethod {
         tenant_ids: Vec<Uuid>,
         allowed_project_ids: Option<Vec<Uuid>>,
         scopes: entity::scopes::ScopeList,
-        expires_at: Option<DateTimeWithTimeZone>,
+        expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
     },
     /// Koyori Desktop の Bearer。スコープ・テナント束縛はセッションと同等で、
     /// セッション専用の口（`require_session`）だけは通さない。

@@ -138,8 +138,7 @@ function approve() {
         class="rounded-lg border border-amber-600/50 bg-amber-600/10 p-3 text-sm"
         data-testid="loopback-warning"
       >
-        この端末で動くアプリが接続を求めています。自分で Claude Code や Codex
-        から接続を始めた直後でなければ、拒否してください。
+        この端末で動くアプリが接続を求めています。上に出ている名前はアプリが名乗っているだけです。そのアプリから自分で接続を始めた直後でなければ、拒否してください。
       </p>
     </template>
 

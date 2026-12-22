@@ -1,5 +1,6 @@
 //! ホームのダッシュボード（自分のタスク・進捗・最近の更新）。
 
+use crate::db_handle::DbConn;
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
@@ -66,13 +67,14 @@ async fn page_statuses<C: ConnectionTrait>(
 }
 
 /// `guest_ids` は、客分として見えるプロジェクトの集合（客分でなければ `None`）。
-pub async fn get_dashboard<C: ConnectionTrait>(
+pub async fn get_dashboard<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     user_id: Uuid,
     guest_ids: Option<HashSet<Uuid>>,
     q: &DashboardQuery,
 ) -> Result<DashboardResponse, AppError> {
+    let db = db.conn();
     let filter = q.filter.as_deref().unwrap_or("today");
     let predicate =
         crate::deadline_filter::predicate(filter, "due_date", "c.today", "c.week_start")

@@ -31,6 +31,8 @@ rpassword = "7"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = "0.10.0"
+# 設定ファイルを同じディレクトリの一時ファイル（Unix は 0600）に書いて rename で置き換えるのに使う。
+tempfile = "3"
 tokio = { version = "1.52.1", features = ["macros", "rt"] }
 uuid = { version = "1", features = ["serde"] }
 # payload の DTO に付いている上限・範囲の規則をそのまま走らせる。
@@ -38,6 +40,5 @@ validator = { workspace = true }
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
-tempfile = "3"
 wiremock = "0.6"
 tokio = { version = "1.52.1", features = ["macros", "rt", "rt-multi-thread"] }

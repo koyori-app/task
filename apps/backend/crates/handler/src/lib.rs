@@ -3,17 +3,15 @@
 
 use std::sync::Arc;
 
-use apalis_postgres::PgPool;
 use common::cache::redis::RedisConnection;
 use common::settings::Settings;
 use job::{
-    AlreadyRegisteredEmailStorage, GithubIssueSyncStorage, GithubWebhookStorage,
+    AlreadyRegisteredEmailStorage, GithubIssueSyncStorage, GithubWebhookStorage, JobPool,
     PasswordResetEmailStorage, ReviewSummaryStorage, TenantInvitationEmailStorage,
     VerificationEmailStorage,
 };
-use sea_orm::DatabaseConnection;
 use service::{
-    drive::DriveConfig, oauth::OAuthSettings, smtp::SmtpClient, storage::StorageBackend,
+    DbHandle, drive::DriveConfig, oauth::OAuthSettings, smtp::SmtpClient, storage::StorageBackend,
 };
 use webauthn_rs::prelude::Webauthn;
 
@@ -22,6 +20,8 @@ pub use common::{error, settings};
 
 pub mod auth_helpers;
 pub mod client_ip;
+#[cfg(test)]
+mod db_guard;
 pub mod extractors;
 pub mod handlers;
 pub mod mcp;
@@ -32,8 +32,9 @@ pub mod routes;
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Settings,
-    pub db: DatabaseConnection,
-    pub pg_pool: PgPool,
+    /// service / job へ渡すだけの不透明な接続。handler から SQL は発行できない
+    pub db: DbHandle,
+    pub pg_pool: JobPool,
     pub redis_client: RedisConnection,
     pub smtp_client: SmtpClient,
     pub verification_email_storage: Arc<VerificationEmailStorage>,

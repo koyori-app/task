@@ -2572,7 +2572,6 @@ name = "handler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "apalis-postgres",
  "auth-core",
  "axum",
  "axum-extra",
@@ -2597,7 +2596,6 @@ dependencies = [
  "reqwest",
  "rmcp",
  "schemars 1.2.3",
- "sea-orm",
  "sentry",
  "serde",
  "serde_json",

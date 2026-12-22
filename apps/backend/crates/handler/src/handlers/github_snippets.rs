@@ -12,8 +12,8 @@ use crate::error::{AppError, ServerError};
 use crate::extractors::AuthUser;
 use crate::openapi::CrudErrors;
 use payload::github::{GithubSnippetQuery, GithubSnippetResponse};
-use sea_orm::prelude::Uuid;
 use service::github::snippets::{SnippetOutcome, find_integrations, parse_request, snippet_for};
+use uuid::Uuid;
 
 /// 本文に貼った GitHub のパーマリンクが指す行を、連携リポジトリから返す。
 // 見せる相手は「そのリポジトリを連携しているプロジェクトのどれかに入れる利用者」。
@@ -40,7 +40,7 @@ use service::github::snippets::{SnippetOutcome, find_integrations, parse_request
         (status = 400, description = "クエリの形式が不正", body = ServerError),
         (status = 422, description = "行として表示できないファイル（バイナリ・大きすぎる）", body = ServerError),
         (status = 429, description = "取得回数の上限を超えた", body = ServerError),
-        (status = 503, description = "GitHub から取得できない（レート制限・障害）。`Retry-After` の秒数の間は取りに行かない", body = ServerError),
+        (status = 503, description = "GitHub App が未設定（`feature-disabled`、`Retry-After` なし）、または GitHub から取得できない（`github-unavailable`、`Retry-After` の秒数の間は取りに行かない）", body = ServerError),
         CrudErrors
     )
 )]

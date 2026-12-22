@@ -10,7 +10,7 @@ use axum::{
 };
 use axum_valid::Valid;
 use payload::time_tracking::*;
-use sea_orm::prelude::Uuid;
+use uuid::Uuid;
 
 #[axum::debug_handler]
 #[utoipa::path(

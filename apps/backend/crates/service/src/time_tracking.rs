@@ -2,6 +2,7 @@
 
 use crate::access::is_tenant_admin;
 use crate::db::{is_postgres_unique_violation, with_transaction};
+use crate::db_handle::DbConn;
 use crate::error::AppError;
 use chrono::{Duration, Utc};
 use entity::{task_timers, tasks, time_logs, users};
@@ -38,10 +39,11 @@ async fn require_log_owner_or_tenant_admin<C: ConnectionTrait>(
 }
 
 /// タスクの作業時間ログ（記録日・作成日の新しい順）
-pub async fn list_time_logs<C: ConnectionTrait>(
+pub async fn list_time_logs<C: DbConn>(
     db: &C,
     task_id: Uuid,
 ) -> Result<Vec<time_logs::Model>, AppError> {
+    let db = db.conn();
     Ok(time_logs::Entity::find()
         .filter(time_logs::Column::TaskId.eq(task_id))
         .order_by_desc(time_logs::Column::LoggedAt)
@@ -51,12 +53,13 @@ pub async fn list_time_logs<C: ConnectionTrait>(
 }
 
 /// 手動で作業時間ログを足す
-pub async fn create_time_log<C: ConnectionTrait>(
+pub async fn create_time_log<C: DbConn>(
     db: &C,
     task_id: Uuid,
     user_id: Uuid,
     payload: CreateTimeLogRequest,
 ) -> Result<time_logs::Model, AppError> {
+    let db = db.conn();
     Ok(time_logs::ActiveModel {
         id: Set(Uuid::new_v4()),
         task_id: Set(task_id),
@@ -71,7 +74,7 @@ pub async fn create_time_log<C: ConnectionTrait>(
 }
 
 /// 自分の作業時間ログを編集する
-pub async fn update_time_log<C: ConnectionTrait>(
+pub async fn update_time_log<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     task_id: Uuid,
@@ -79,6 +82,7 @@ pub async fn update_time_log<C: ConnectionTrait>(
     user_id: Uuid,
     payload: UpdateTimeLogRequest,
 ) -> Result<time_logs::Model, AppError> {
+    let db = db.conn();
     let log = time_logs::Entity::find_by_id(log_id)
         .filter(time_logs::Column::TaskId.eq(task_id))
         .one(db)
@@ -101,13 +105,14 @@ pub async fn update_time_log<C: ConnectionTrait>(
 }
 
 /// 作業時間ログを消す（自分のログか、テナントのオーナー・`Admin`）
-pub async fn delete_time_log<C: ConnectionTrait>(
+pub async fn delete_time_log<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     task_id: Uuid,
     log_id: Uuid,
     user_id: Uuid,
 ) -> Result<(), AppError> {
+    let db = db.conn();
     let log = time_logs::Entity::find_by_id(log_id)
         .filter(time_logs::Column::TaskId.eq(task_id))
         .one(db)
@@ -119,10 +124,11 @@ pub async fn delete_time_log<C: ConnectionTrait>(
 }
 
 /// タスクの見積もりと実績、ユーザーごとの実績
-pub async fn time_summary<C: ConnectionTrait>(
+pub async fn time_summary<C: DbConn>(
     db: &C,
     task: &tasks::Model,
 ) -> Result<TimeLogSummaryResponse, AppError> {
+    let db = db.conn();
     let logs = time_logs::Entity::find()
         .filter(time_logs::Column::TaskId.eq(task.id))
         .all(db)
@@ -173,11 +179,12 @@ pub async fn time_summary<C: ConnectionTrait>(
 }
 
 /// タイマーを始める。既に動いていれば Conflict
-pub async fn start_timer<C: ConnectionTrait>(
+pub async fn start_timer<C: DbConn>(
     db: &C,
     task_id: Uuid,
     user_id: Uuid,
 ) -> Result<task_timers::Model, AppError> {
+    let db = db.conn();
     let existing = task_timers::Entity::find()
         .filter(task_timers::Column::TaskId.eq(task_id))
         .filter(task_timers::Column::UserId.eq(user_id))
@@ -203,10 +210,11 @@ pub async fn start_timer<C: ConnectionTrait>(
 
 /// タイマーを止めて、経過時間を作業時間ログにする。タイマーが無ければ Conflict
 pub async fn stop_timer(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     task_id: Uuid,
     user_id: Uuid,
 ) -> Result<time_logs::Model, AppError> {
+    let db = db.conn();
     with_transaction::<time_logs::Model, AppError, _>(db, |txn| {
         Box::pin(async move {
             let deleted = DeletedTimerRow::find_by_statement(Statement::from_sql_and_values(
@@ -243,11 +251,12 @@ pub async fn stop_timer(
 }
 
 /// 自分のタイマーが動いているかと、その経過時間
-pub async fn timer_status<C: ConnectionTrait>(
+pub async fn timer_status<C: DbConn>(
     db: &C,
     task_id: Uuid,
     user_id: Uuid,
 ) -> Result<TimerStatusResponse, AppError> {
+    let db = db.conn();
     let timer = task_timers::Entity::find()
         .filter(task_timers::Column::TaskId.eq(task_id))
         .filter(task_timers::Column::UserId.eq(user_id))

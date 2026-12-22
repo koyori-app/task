@@ -39,15 +39,17 @@ pub struct GithubWebhookJob {
     pub backfill_page: Option<u32>,
 }
 
-pub type GithubWebhookStorage = PostgresStorage<GithubWebhookJob>;
+pub type GithubWebhookStorage = crate::JobStorage<GithubWebhookJob>;
 
-pub fn build_storage(pool: &PgPool, _settings: &Settings) -> GithubWebhookStorage {
+pub fn build_storage(pool: &PgPool, _settings: &Settings) -> PostgresStorage<GithubWebhookJob> {
     PostgresStorage::new(pool).with_config(Config::default().queue(QUEUE_NAME))
 }
 
 /// ワーカーが使う backend。INSERT の通知（LISTEN）と、取りこぼしを拾う定期の poll を併用する。
 /// ワーカーの世代ごとに作り直す（通知の接続は世代ごとに張る）。
-pub fn worker_backend(storage: &GithubWebhookStorage) -> crate::WorkerBackend<GithubWebhookJob> {
+pub fn worker_backend(
+    storage: &PostgresStorage<GithubWebhookJob>,
+) -> crate::WorkerBackend<GithubWebhookJob> {
     crate::worker_backend(storage, Duration::from_secs(2))
 }
 
@@ -56,14 +58,14 @@ pub async fn setup(
     settings: &Settings,
 ) -> Result<Arc<GithubWebhookStorage>, anyhow::Error> {
     PostgresStorage::setup(pool).await?;
-    Ok(Arc::new(build_storage(pool, settings)))
+    Ok(Arc::new(crate::JobStorage(build_storage(pool, settings))))
 }
 
 pub async fn enqueue(
     storage: &GithubWebhookStorage,
     job: GithubWebhookJob,
 ) -> Result<(), anyhow::Error> {
-    let mut storage = storage.clone();
+    let mut storage = storage.0.clone();
     storage
         .push_task(crate::new_task(job))
         .await
@@ -78,13 +80,13 @@ pub async fn enqueue(
 /// ジョブ投入に失敗したら受信記録ごとロールバックするので、再送は初回として処理される。
 /// 呼ぶのは署名検証を通した後に限る（先に記録すると配信 ID を先取りされる）。
 pub async fn enqueue_delivery(
-    pool: &PgPool,
+    pool: &crate::JobPool,
     host: &str,
     host_url: &str,
     delivery_id: &str,
     jobs: Vec<GithubWebhookJob>,
 ) -> Result<bool, anyhow::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.0.begin().await?;
     let recorded = sqlx::query(
         "INSERT INTO forge_webhook_deliveries (id, host, host_url, delivery_id, created_at)
          VALUES (gen_random_uuid(), $1, $2, $3, now())

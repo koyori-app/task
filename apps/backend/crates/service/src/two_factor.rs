@@ -2,6 +2,7 @@
 //!
 //! 暗号・試行回数などの部品は [`crate::totp`] にある。セッションの操作は handler が持つ。
 
+use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::Expr;
@@ -64,13 +65,14 @@ async fn insert_recovery_code_hashes(
 
 /// TOTP かリカバリーコードで本人を確かめる。試行の予約を最初に行う。
 pub async fn verify_totp_or_recovery(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     redis: &RedisConnection,
     settings: &Settings,
     user_id: Uuid,
     code: Option<&str>,
     recovery_code: Option<&str>,
 ) -> Result<(), AuthError> {
+    let db = db.conn();
     let attempt = totp::reserve_2fa_attempt(redis, user_id).await?;
 
     if let Some(recovery) = recovery_code {
@@ -140,11 +142,12 @@ pub async fn verify_totp_or_recovery(
 }
 
 /// TOTP の秘密を作って保存し、登録用の URI と QR コードを返す。
-pub async fn start_totp_setup<C: ConnectionTrait>(
+pub async fn start_totp_setup<C: DbConn>(
     db: &C,
     settings: &Settings,
     user_id: Uuid,
 ) -> Result<TotpSetupResponse, AuthError> {
+    let db = db.conn();
     let user_model = load_user(db, user_id).await?;
     if user_model.totp_enabled {
         return Err(AuthError::TwoFactorAlreadyEnabled);
@@ -169,12 +172,13 @@ pub async fn start_totp_setup<C: ConnectionTrait>(
 
 /// 初回のコードを検証して 2FA を有効にし、リカバリーコードを返す。
 pub async fn complete_totp_setup(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     redis: &RedisConnection,
     settings: &Settings,
     user_id: Uuid,
     code: &str,
 ) -> Result<Vec<String>, AuthError> {
+    let db = db.conn();
     let user_model = load_user(db, user_id).await?;
     if user_model.totp_enabled {
         return Err(AuthError::TwoFactorAlreadyEnabled);
@@ -229,13 +233,14 @@ pub async fn complete_totp_setup(
 
 /// コードを検証して 2FA を無効にする。
 pub async fn disable_totp(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     redis: &RedisConnection,
     settings: &Settings,
     user_id: Uuid,
     code: Option<&str>,
     recovery_code: Option<&str>,
 ) -> Result<(), AuthError> {
+    let db = db.conn();
     let user = load_user(db, user_id).await?;
     if !user.totp_enabled {
         return Err(AuthError::TwoFactorNotEnabled);
@@ -264,12 +269,13 @@ pub async fn disable_totp(
 
 /// コードを検証してリカバリーコードを作り直す。
 pub async fn regenerate_recovery_codes(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     redis: &RedisConnection,
     settings: &Settings,
     user_id: Uuid,
     code: &str,
 ) -> Result<Vec<String>, AuthError> {
+    let db = db.conn();
     let user = load_user(db, user_id).await?;
     if !user.totp_enabled {
         return Err(AuthError::TwoFactorNotEnabled);
@@ -289,12 +295,13 @@ pub async fn regenerate_recovery_codes(
 
 /// テナントの 2FA 強制ポリシーを変える。ロールはテナント行のロックの中でも確かめる。
 pub async fn set_tenant_require_2fa(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
     user_id: Uuid,
     enabled: bool,
     origin: AuditOrigin,
 ) -> Result<tenants::Model, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let tenant = lock_tenant_as(&txn, tenant_id, user_id, TenantRole::can_administer).await?;
     // 2FA を満たさない本人が有効にすると、自分もテナントの口から締め出される

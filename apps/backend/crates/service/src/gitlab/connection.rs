@@ -3,6 +3,7 @@
 //! 認可、Webhook の作成・削除、失敗したときの補償はハンドラーに残す（外部の HTTP は
 //! ロックの中で呼ばない）。
 
+use crate::db_handle::DbConn;
 use common::error::AppError;
 use sea_orm::prelude::Uuid;
 use sea_orm::{DatabaseConnection, TransactionTrait};
@@ -14,7 +15,7 @@ use crate::github::connection::integration_already_connected;
 /// 消した旧い行（あれば）を返す。
 #[allow(clippy::too_many_arguments)]
 pub async fn replace(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     integration_id: Uuid,
     project_id: Uuid,
     host_url: &str,
@@ -25,6 +26,7 @@ pub async fn replace(
     webhook_secret_enc: String,
     created_by: Uuid,
 ) -> Result<Option<GitlabIntegration>, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let previous = match integration::lock_for_project(&txn, project_id).await? {
         Some(Integration::Github(_) | Integration::Forgejo(_)) => {
@@ -63,9 +65,10 @@ pub async fn replace(
 
 /// プロジェクトの GitLab の連携行を消して返す。無ければ `NotFound`
 pub async fn disconnect(
-    db: &DatabaseConnection,
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: Uuid,
 ) -> Result<GitlabIntegration, AppError> {
+    let db = db.conn();
     let txn = db.begin().await?;
     let Some(Integration::Gitlab(row)) = integration::lock_for_project(&txn, project_id).await?
     else {

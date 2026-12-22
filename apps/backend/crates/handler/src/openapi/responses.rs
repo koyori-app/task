@@ -131,6 +131,13 @@ pub enum DesktopAuthTokenErrors {
 )]
 pub struct InternalOnlyError(#[to_schema] ServerError);
 
+#[derive(IntoResponses)]
+#[response(
+    status = 503,
+    description = "GitHub App が未設定のため利用できません（`message` は `feature-disabled`、`Retry-After` なし）"
+)]
+pub struct GithubAppDisabled(#[to_schema] ServerError);
+
 /// テナント作成専用のエラー。`display_id` の重複で 409 を返し得るため
 /// `CrudErrors` から 404 を除き 409 を足した形状。
 #[derive(IntoResponses)]
