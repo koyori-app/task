@@ -399,6 +399,96 @@ async fn device_token_can_read_own_profile_but_not_edit_it() {
     app.cleanup_user(user.id).await;
 }
 
+/// セッション専用の OAuth 連携解除と初回パスワード設定を有効な Bearer で呼んだときは
+/// 認証方式の不一致として 403 `forbidden` を返す（401 だと Desktop がトークン失効とみなす）。
+/// 無効なトークンは 401 `unauthorized` のまま、Cookie 同送でも Bearer を優先する。
+#[tokio::test]
+async fn oauth_session_only_endpoints_reject_bearers() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user_default().await;
+    let tenant_id = insert_tenant(&app.state.db, user.id).await;
+    let (device, _) = login_and_get_device_token(&mut app, &user).await;
+    let pat = app
+        .insert_pat(user.id, tenant_id, vec![Scope::ReadReview], None)
+        .await;
+
+    let clients = [
+        ("without_cookie", reqwest::Client::new()),
+        ("with_session_cookie", app.session_client()),
+    ];
+    let cases = [
+        (
+            "device_token",
+            device.as_str(),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        ("pat", pat.as_str(), StatusCode::FORBIDDEN, "forbidden"),
+        (
+            "invalid_device_token",
+            "kdt_not_a_real_token",
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+        ),
+    ];
+
+    for (cookie_mode, client) in &clients {
+        for (auth_kind, token, expected_status, expected_message) in &cases {
+            let delete_res = client
+                .delete(format!(
+                    "{}/v1/auth/oauth/connections/github",
+                    app.base_url()
+                ))
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("disconnect_connection request");
+            assert_eq!(
+                delete_res.status(),
+                *expected_status,
+                "DELETE /v1/auth/oauth/connections/github ({auth_kind}, {cookie_mode})"
+            );
+            let delete_body: serde_json::Value = delete_res
+                .json()
+                .await
+                .expect("disconnect_connection error body");
+            assert_eq!(
+                delete_body["message"], *expected_message,
+                "DELETE /v1/auth/oauth/connections/github message ({auth_kind}, {cookie_mode})"
+            );
+
+            let post_res = client
+                .post(format!("{}/v1/auth/password", app.base_url()))
+                .bearer_auth(token)
+                .json(&serde_json::json!({ "password": "FirstPassword123!" }))
+                .send()
+                .await
+                .expect("set_initial_password request");
+            assert_eq!(
+                post_res.status(),
+                *expected_status,
+                "POST /v1/auth/password ({auth_kind}, {cookie_mode})"
+            );
+            let post_body: serde_json::Value = post_res
+                .json()
+                .await
+                .expect("set_initial_password error body");
+            assert_eq!(
+                post_body["message"], *expected_message,
+                "POST /v1/auth/password message ({auth_kind}, {cookie_mode})"
+            );
+        }
+    }
+
+    // 拒否後も同じ Device Token は失効していない
+    let me = app.get_with_bearer("/v1/auth/me", &device).await;
+    assert_eq!(me.status(), StatusCode::OK);
+    let me_body: serde_json::Value = me.json().await.expect("me body");
+    assert_eq!(me_body["id"], user.id.to_string());
+
+    app.cleanup_user(user.id).await;
+}
+
 /// セッション専用の口（PAT 管理・テナント作成と削除・プロジェクト削除）は Device Token では通らない。
 /// 同じ利用者のセッションなら通る（対照）。
 #[tokio::test]
