@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import TaskMatchText from './query/TaskMatchText.vue';
 import TaskMatchSnippets from './query/TaskMatchSnippets.vue';
-import { computed, nextTick, onScopeDispose, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import {
   PhCalendarBlank,
   PhCalendarPlus,
@@ -87,21 +87,9 @@ const emit = defineEmits<{
 // ここで別に持つと同じ優先度が 2 つの見た目で出る
 const PRIORITIES = Object.keys(PRIORITY_CONFIG) as TaskResponse['priority'][];
 
-// 更新中は操作を無効にするが、すぐ終わる更新では無効の見た目を出さない。出すと、ラベルを選ぶたびに
-// 行の操作と一覧の項目の色が一瞬だけ変わってちらつく。二重の更新は useTaskRowMutations が断る
-const BUSY_DELAY_MS = 300;
-const isBusy = ref(false);
-let busyTimer: ReturnType<typeof setTimeout> | undefined;
-watch(
-  () => props.pendingField !== undefined,
-  (pending) => {
-    clearTimeout(busyTimer);
-    if (pending) busyTimer = setTimeout(() => (isBusy.value = true), BUSY_DELAY_MS);
-    else isBusy.value = false;
-  },
-  { immediate: true },
-);
-onScopeDispose(() => clearTimeout(busyTimer));
+// 更新中は、始まった時点で操作を無効にする。遅らせると、その間の操作は見た目では受け付けられたのに
+// useTaskRowMutations が黙って捨てる
+const isBusy = computed(() => props.pendingField !== undefined);
 // 完了の状態にある task は期限切れにしない（formatDeadline の注釈を参照）
 const isDone = computed(
   () => props.statuses.find((status) => status.id === props.task.status_id)?.is_done_state ?? false,

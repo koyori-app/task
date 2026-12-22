@@ -553,22 +553,15 @@ describe('TaskGroupedRow の期限と最終期限', () => {
 });
 
 describe('TaskGroupedRow の更新中の見た目', () => {
-  it('すぐ終わる更新では操作を無効にせず、長引いたときだけ無効にする', async () => {
-    vi.useFakeTimers();
-    try {
-      const wrapper = mountRow();
-      const deadline = () => wrapper.get('button[aria-label="期限を設定"]').attributes('disabled');
+  it('更新が始まった時点で操作を無効にし、終われば戻す', async () => {
+    const wrapper = mountRow();
+    const deadline = () => wrapper.get('button[aria-label="期限を設定"]').attributes('disabled');
 
-      await wrapper.setProps({ pendingField: 'label_ids' });
-      expect(deadline()).toBeUndefined();
+    await wrapper.setProps({ pendingField: 'label_ids' });
+    // 待たずに無効になる。無効にするまでの間の操作は useTaskRowMutations が黙って捨てる
+    expect(deadline()).toBeDefined();
 
-      await vi.advanceTimersByTimeAsync(300);
-      expect(deadline()).toBeDefined();
-
-      await wrapper.setProps({ pendingField: undefined });
-      expect(deadline()).toBeUndefined();
-    } finally {
-      vi.useRealTimers();
-    }
+    await wrapper.setProps({ pendingField: undefined });
+    expect(deadline()).toBeUndefined();
   });
 });
