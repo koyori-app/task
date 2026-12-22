@@ -83,8 +83,8 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
     const wrapper = mountPage({ tab: 'week' });
     await flushPromises();
     expect(queries()[0]).toMatchObject({ filter: 'week', limit: 50, offset: 0 });
-    expect(tab(wrapper, '今週').attributes('data-variant')).toBe('primary');
-    expect(tab(wrapper, '今日').attributes('data-variant')).toBe('tertiary');
+    expect(tab(wrapper, '今週').attributes('aria-pressed')).toBe('true');
+    expect(tab(wrapper, '今日').attributes('aria-pressed')).toBe('false');
   });
 
   it('タブを押すと URL に tab が載り、今日へ戻すと消える。履歴は積まない', async () => {
@@ -149,7 +149,7 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
     await flushPromises();
     pageContext.value!.urlParsed = { search: {} };
     await flushPromises();
-    expect(tab(wrapper, '今日').attributes('data-variant')).toBe('primary');
+    expect(tab(wrapper, '今日').attributes('aria-pressed')).toBe('true');
     expect(queries().at(-1)).toMatchObject({ filter: 'today', limit: 50, offset: 0 });
   });
 });

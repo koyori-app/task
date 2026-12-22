@@ -189,7 +189,7 @@ async function openAddRow(wrapper: ReturnType<typeof mountList>['wrapper'], stat
 describe('TaskGroupedList の列の見出し', () => {
   it('見出しは行の 5 列と同じ数で並び、列を持たない ID は出さない', () => {
     const { wrapper } = mountList();
-    const header = sectionOf(wrapper, 'Todo').get('[class*="@3xl:grid-cols-"].border-b');
+    const header = sectionOf(wrapper, 'Todo').get('[data-task-column-head]');
     const cells = header.element.children;
 
     expect(cells).toHaveLength(5);
@@ -682,6 +682,18 @@ describe('TaskGroupedList の暗黙の枝は画面に入った行から mount �
     await wrapper.get('[aria-label="Todo を折りたたむ"]').trigger('click');
     await flushPromises();
     expect(branchIds(wrapper)).toEqual(['task-0', 'task-1', 'task-2']);
+  });
+
+  it('ステータスの名前を押しても、グループを開閉する', async () => {
+    const wrapper = await mountMany();
+    const toggle = () => wrapper.get('[aria-label="Todo を折りたたむ"]');
+    expect(toggle().attributes('aria-expanded')).toBe('true');
+
+    await wrapper.get('[data-task-group-label]').trigger('click');
+    expect(toggle().attributes('aria-expanded')).toBe('false');
+
+    await wrapper.get('[data-task-group-label]').trigger('click');
+    expect(toggle().attributes('aria-expanded')).toBe('true');
   });
 
   it('矢印で開いた枝は、画面に入るのを待たずに mount する', async () => {

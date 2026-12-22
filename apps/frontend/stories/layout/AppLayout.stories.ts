@@ -7,6 +7,7 @@ import { computed, provide, ref } from 'vue';
 import { Button, Drawer, Toaster } from '@koyori-app/ui-vue';
 import { PhSidebarSimple } from '@phosphor-icons/vue';
 
+import AppHeader from '@/components/AppHeader.vue';
 import AppSidebar from '@/components/sidebar/AppSidebar.vue';
 import AppTenantRail from '@/components/tenant-rail/AppTenantRail.vue';
 import TenantIcon from '@/components/tenant-rail/TenantIcon.vue';
@@ -119,12 +120,21 @@ function realLayoutDecorator() {
 }
 
 /**
- * +Layout と同じ並び（左からテナントのレール、サイドバー、本文。ヘッダーは無い）を組む。
+ * +Layout と同じ並び（左からテナントのレール、サイドバー、本文。本文の上に帯を置く）を組む。
  * +Layout は認証や devtools まで抱えるので、開閉の状態だけを同じ形で持たせる。
  * `narrow` は狭い画面（レールとサイドバーをモーダルの Drawer に並べる）。
  */
 const renderLayout = (narrow: boolean) => () => ({
-  components: { AppSidebar, AppTenantRail, Button, Drawer, PhSidebarSimple, TenantIcon, Toaster },
+  components: {
+    AppHeader,
+    AppSidebar,
+    AppTenantRail,
+    Button,
+    Drawer,
+    PhSidebarSimple,
+    TenantIcon,
+    Toaster,
+  },
   setup() {
     const rail = ref(false);
     const drawerOpen = ref(false);
@@ -148,7 +158,7 @@ const renderLayout = (narrow: boolean) => () => ({
     return { narrow, rail, drawerOpen, tenantStore, currentTenantLabel, toggle, stayOnPage };
   },
   template: `
-    <div class="flex h-svh overflow-hidden" @click="stayOnPage">
+    <div class="flex h-svh overflow-hidden bg-background" @click="stayOnPage">
       <div class="flex shrink-0 [--koyori-drawer-width:20rem]">
         <Drawer
           label="ナビゲーション"
@@ -164,11 +174,12 @@ const renderLayout = (narrow: boolean) => () => ({
             <AppTenantRail @close="drawerOpen = false" />
             <div
               class="flex min-h-0"
-              :class="narrow ? 'min-w-0 flex-1 border-l' : 'shrink-0 border-x'"
+              :class="narrow ? 'min-w-0 flex-1' : 'shrink-0'"
               data-slot="sidebar-frame"
             >
               <AppSidebar
                 :rail="!narrow && rail"
+                :hide-user="!narrow"
                 @update:rail="rail = $event"
                 @close="drawerOpen = false"
               />
@@ -176,34 +187,41 @@ const renderLayout = (narrow: boolean) => () => ({
           </div>
         </Drawer>
       </div>
-      <main class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
-        <header class="flex shrink-0 items-center gap-2 px-4" :class="narrow ? 'h-12' : 'h-16'">
-          <Button
-            variant="ghost"
-            ariaLabel="サイドバーを開閉"
-            :ariaExpanded="narrow ? drawerOpen : !rail"
-            ariaControls="app-sidebar"
-            @click="toggle"
-          >
-            <template #icon><PhSidebarSimple /></template>
-          </Button>
-          <button
-            v-if="narrow"
-            type="button"
-            class="flex min-w-0 items-center gap-2 rounded-md px-1 py-1 font-medium text-sm hover:bg-accent"
-            aria-haspopup="dialog"
-            aria-controls="app-sidebar"
-            data-slot="current-tenant"
-            @click="drawerOpen = true"
-          >
-            <TenantIcon :tenant="tenantStore.selectedTenant" :size="24" />
-            <span class="truncate">{{ currentTenantLabel }}</span>
-          </button>
-        </header>
-        <div class="flex flex-col gap-4 p-4 pt-0 text-sm text-muted-foreground">
-          <p v-for="n in 40" :key="n">本文 {{ n }}</p>
-        </div>
-      </main>
+      <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+        <AppHeader v-show="!narrow" />
+        <main
+          class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-pane"
+          :class="narrow ? '' : 'rounded-tl-[28px]'"
+        >
+          <header class="flex shrink-0 items-center gap-2 px-4" :class="narrow ? 'h-12' : 'h-16'">
+            <template v-if="narrow">
+              <Button
+                variant="ghost"
+                ariaLabel="サイドバーを開閉"
+                :ariaExpanded="drawerOpen"
+                ariaControls="app-sidebar"
+                @click="toggle"
+              >
+                <template #icon><PhSidebarSimple /></template>
+              </Button>
+              <button
+                type="button"
+                class="flex min-w-0 items-center gap-2 rounded-md px-1 py-1 font-medium text-sm hover:bg-accent"
+                aria-haspopup="dialog"
+                aria-controls="app-sidebar"
+                data-slot="current-tenant"
+                @click="drawerOpen = true"
+              >
+                <TenantIcon :tenant="tenantStore.selectedTenant" :size="24" />
+                <span class="truncate">{{ currentTenantLabel }}</span>
+              </button>
+            </template>
+          </header>
+          <div class="flex flex-col gap-4 p-4 pt-0 text-sm text-muted-foreground">
+            <p v-for="n in 40" :key="n">本文 {{ n }}</p>
+          </div>
+        </main>
+      </div>
       <Toaster />
     </div>
   `,
@@ -230,12 +248,13 @@ export const Default: Story = {
     await canvas.findByRole('navigation', { name: 'ナビゲーション' });
     const main = canvas.getByRole('main');
     const rail = canvasElement.querySelector<HTMLElement>('[data-slot="app-tenant-rail"]')!;
-    await expect(canvasElement.querySelector('[data-slot="app-header"]')).toBeNull();
-    // レールは本文の外で、画面の上端から下端まで伸びる
+    const header = canvasElement.querySelector<HTMLElement>('[data-slot="app-header"]')!;
+    await expect(header).not.toBeNull();
+    // レールは本文の外で、画面の上端から下端まで伸びる。本文は帯の下から始まる
     await expect(main.contains(rail)).toBe(false);
     await expect(rail.getBoundingClientRect().top).toBe(0);
     await expect(rail.getBoundingClientRect().width).toBe(64);
-    await expect(main.getBoundingClientRect().top).toBe(0);
+    await expect(main.getBoundingClientRect().top).toBe(header.getBoundingClientRect().bottom);
     await expect(getComputedStyle(main).overflowY).toBe('auto');
 
     // 見出しにテナント名が出る（押せない）
@@ -262,31 +281,29 @@ export const Default: Story = {
       '/settings/profile',
     );
 
-    // 境目の線は 1 本だけ。Sidebar 自身は枠を持たず、包む要素が左右の線を引く
+    // 境目は線を引かず、本文の面の色と左上の角丸で分ける
     const sidebar = canvasElement.querySelector<HTMLElement>('#app-sidebar')!;
     const frame = canvasElement.querySelector<HTMLElement>('[data-slot="sidebar-frame"]')!;
     await expect(getComputedStyle(sidebar).borderLeftWidth).toBe('0px');
     await expect(getComputedStyle(sidebar).borderRightWidth).toBe('0px');
-    await expect(getComputedStyle(frame).borderLeftWidth).toBe('1px');
+    await expect(getComputedStyle(frame).borderLeftWidth).toBe('0px');
     await expect(getComputedStyle(rail).borderRightWidth).toBe('0px');
+    await expect(getComputedStyle(main).borderTopLeftRadius).toBe('28px');
 
-    const toggle = canvas.getByRole('button', { name: 'サイドバーを開閉' });
-    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-
-    await userEvent.click(toggle);
-    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    // 広い画面にヘッダーの開閉ボタンは無く、サイドバーの下端のボタンで畳む
+    await expect(canvas.queryByRole('button', { name: 'サイドバーを開閉' })).toBeNull();
+    await userEvent.click(canvas.getByRole('button', { name: 'サイドバーを縮小' }));
     await expect(sidebar).toHaveAttribute('data-sidebar-rail', 'true');
     // 畳んでもリンクは名前ごと残る
     await expect(canvas.getByRole('link', { name: 'My Tasks' })).toBeInTheDocument();
     // 畳んでもテナントのメニューには届く
     await expect(canvas.getByRole('button', { name: 'テナントのメニュー' })).toBeInTheDocument();
-    // 畳むと歯車は消え、アバターのボタンだけが残る（読み上げ名はユーザー名）
-    await expect(canvas.queryByRole('link', { name: 'アカウント設定' })).toBeNull();
+    // 畳んでも帯の歯車とユーザーのボタンは残る
+    await expect(canvas.getByRole('link', { name: 'アカウント設定' })).toBeInTheDocument();
     await expect(canvas.getByRole('button', { name: 'yupix' })).toBeInTheDocument();
 
-    // 端のつまみでも戻せる
-    await userEvent.click(canvas.getByRole('button', { name: 'アイコンだけの表示' }));
-    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    // ボタンの名前が変わるので、押して戻せる
+    await userEvent.click(canvas.getByRole('button', { name: 'サイドバーを広げる' }));
     await expect(sidebar).toHaveAttribute('data-sidebar-rail', 'false');
   },
 };
@@ -314,7 +331,7 @@ export const SidebarRail: Story = {
   render: renderLayout(false),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(canvas.getByRole('button', { name: 'サイドバーを開閉' }));
+    await userEvent.click(canvas.getByRole('button', { name: 'サイドバーを縮小' }));
     // 絵文字は畳む前から DOM にある。畳んだ後のアイコンだけの表示で見えるのを待つ
     const icon = await canvas.findByText('📥');
     await waitFor(() => expect(icon).toBeVisible());

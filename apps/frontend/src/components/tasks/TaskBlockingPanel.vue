@@ -153,9 +153,15 @@ watch(
 </script>
 
 <template>
-  <div id="blocking" class="border-t pt-5" data-task-blocking>
-    <div class="mb-1 flex min-h-8 items-center gap-2">
-      <h2 class="text-sm font-medium text-muted-foreground">ブロック関係</h2>
+  <section id="blocking" data-task-blocking>
+    <div class="mb-1.5 flex min-h-8 items-center gap-2">
+      <h2 class="text-sm font-semibold">ブロック関係</h2>
+      <span
+        v-if="!blocking.loading.value && !blocking.error.value"
+        class="text-xs text-muted-foreground"
+      >
+        {{ related.length ? `${related.length} 件` : 'なし' }}
+      </span>
       <span
         v-if="!blocking.loading.value && !blocking.error.value && openBlockerCount > 0"
         class="text-xs tabular-nums text-destructive"
@@ -167,7 +173,7 @@ watch(
         v-if="!blocking.loading.value && !blocking.error.value"
         top-layer
         class="ml-auto"
-        variant="tertiary"
+        variant="ghost"
         label="関係を追加"
         :disabled="blocking.mutating.value"
         :items="ADD_ITEMS"
@@ -215,7 +221,7 @@ watch(
         ブロック関係はありません
       </p>
       <template v-else>
-        <div class="flex min-w-0" data-task-blocking-chart>
+        <div class="flex min-w-0 rounded-2xl bg-fill px-2 py-1" data-task-blocking-chart>
           <!-- ラベルの列。図の見出しの高さぶん下げて、行を棒とそろえる -->
           <ul ref="labels" class="w-52 shrink-0" :style="{ paddingTop: `${HEADER_H}px` }">
             <li
@@ -311,5 +317,5 @@ watch(
         />
       </template>
     </template>
-  </div>
+  </section>
 </template>

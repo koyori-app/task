@@ -80,7 +80,7 @@ function onCreated(file: DriveFile) {
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-4xl flex-col gap-4 px-4 pt-2 pb-10">
+  <div class="mx-auto flex w-full max-w-5xl flex-col gap-4 px-4 pt-2 pb-10">
     <div class="flex items-center gap-2">
       <h1 class="text-xl font-semibold">ドキュメント</h1>
       <Button class="ml-auto" :disabled="!rootFolderId" label="新規作成" @click="createOpen = true">

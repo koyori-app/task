@@ -161,7 +161,7 @@ const sampleTaskDetail = {
   ],
   custom_field_values: [],
   reactions: [] as ReactionSummary[],
-  /** 種別は任意。既定は未設定（引き金は「種別」） */
+  /** 種別は任意。既定は未設定（引き金は「未設定」） */
   task_type: null as (typeof sampleTaskTypes)[number] | null,
 };
 
@@ -650,8 +650,10 @@ export const Default: Story = {
       canvas.findByRole('heading', { name: 'OAuth 対応を実装する' }),
     ).resolves.toBeInTheDocument();
     await expect(canvas.findByText('ENG-1')).resolves.toBeInTheDocument();
-    // 種別が無いタスクの引き金は「種別」（以前の固定の「タスク」ではない）
-    await expect(canvas.findByRole('button', { name: '種別' })).resolves.toHaveTextContent('種別');
+    // 種別が無いタスクの引き金は「未設定」（以前の固定の「タスク」ではない）
+    await expect(canvas.findByRole('button', { name: '種別' })).resolves.toHaveTextContent(
+      '未設定',
+    );
     await expect(
       canvas.findByText('OIDC フローとセッション管理を実装する。'),
     ).resolves.toBeInTheDocument();
@@ -870,13 +872,13 @@ export const WithForge: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const page = within(canvasElement.ownerDocument.body);
-    // 実装の PR は題の上の行に、状態のアイコンと番号だけのピルで出る
+    // 実装の PR は題の上の行に、状態のアイコン・番号・状態の文字で出る（枠で囲わない）
     const pill = await canvas.findByRole('button', { name: '#231 の操作' });
     const title = canvas.getByRole('heading', { level: 1 });
     await expect(pill.getBoundingClientRect().bottom).toBeLessThanOrEqual(
       title.getBoundingClientRect().top,
     );
-    await expect(within(pill).getByText('Open')).toHaveClass('sr-only');
+    await expect(within(pill).getByText('Open')).toBeVisible();
     // リポジトリ欄の一覧には出ない。言及の PR だけが並ぶ
     const section = canvasElement.querySelector<HTMLElement>('[data-task-forge-section]')!;
     const forge = within(section);

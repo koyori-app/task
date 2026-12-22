@@ -149,16 +149,17 @@ describe('TaskSubtaskPanel', () => {
       expect(rows[0].text()).toContain('bug');
       expect(rows[0].get('[data-task-status-icon]').attributes('data-fill')).toBe('empty');
       expect(rows[1].get('[data-task-status-icon]').attributes('data-fill')).toBe('done');
-      // 件数の数字と、色の点 + ステータス名の古い行は出さない
-      expect(wrapper.get('h2').element.parentElement!.textContent).not.toMatch(/\d/);
+      // 見出しの横に完了の数を添える。色の点 + ステータス名の古い行は出さない
+      expect(wrapper.get('h2').element.parentElement!.textContent).toContain('1 / 2 完了');
       expect(wrapper.find('li > button').exists()).toBe(false);
     });
 
-    it('行の区切りは行の間だけ（外枠の線を引かない）', () => {
+    it('行は線で区切らず、行ごとの面を隙間で離して並べる', () => {
       subtasksState.subtasks.value = [subtask('a', '設計')];
       const list = mountPanel(false, {}, { statuses }).get('[data-task-subtask-list]');
 
-      expect(list.classes()).toContain('divide-y');
+      expect(list.classes()).toContain('gap-0.5');
+      expect(list.classes()).not.toContain('divide-y');
       expect(list.classes()).not.toContain('border-y');
       // 狭い器で期限と優先度を隠すので、器はコンテナクエリの基準になる
       expect(list.classes()).toContain('@container');
@@ -217,7 +218,10 @@ describe('TaskSubtaskPanel', () => {
 
       const addButtons = wrapper.findAll('button').filter((b) => b.text() === 'サブタスクを追加');
       expect(addButtons).toHaveLength(1);
-      expect(addButtons[0].element.parentElement).toBe(wrapper.get('h2').element.parentElement);
+      // 見出しと件数の束の右隣（同じ行）に置く
+      expect(addButtons[0].element.parentElement).toBe(
+        wrapper.get('h2').element.parentElement!.parentElement,
+      );
     });
   });
 

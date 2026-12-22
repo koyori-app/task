@@ -86,7 +86,7 @@ const isNotFound = computed(() => isTenantNotFound.value || isProjectNotFound.va
 </script>
 
 <template>
-  <div class="flex flex-col gap-6 px-4 pt-2 pb-10">
+  <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 py-6">
     <div
       v-if="legacyHref !== null && redirectFailedHref === legacyHref"
       class="text-muted-foreground flex flex-col items-center gap-2 py-16 text-center text-sm"

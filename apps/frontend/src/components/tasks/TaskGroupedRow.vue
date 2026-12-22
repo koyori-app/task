@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import TaskMatchText from './query/TaskMatchText.vue';
 import TaskMatchSnippets from './query/TaskMatchSnippets.vue';
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onScopeDispose, ref, watch } from 'vue';
 import {
   PhCalendarBlank,
   PhCalendarPlus,
@@ -26,6 +26,8 @@ import LabelMark from '@/components/tasks/LabelMark.vue';
 import TaskBlockMark from '@/components/tasks/TaskBlockMark.vue';
 import TaskChecklistProgress from '@/components/tasks/TaskChecklistProgress.vue';
 import TaskIdCopyButton from '@/components/tasks/TaskIdCopyButton.vue';
+import TaskStatusIcon from '@/components/tasks/TaskStatusIcon.vue';
+import { statusFill } from '@/lib/task-status-icon';
 import UserAvatar from '@/components/UserAvatar.vue';
 import { countChecklist } from '@/lib/task-checklist';
 import { DEADLINE_ORDER_MESSAGE, softNotBeforeHard } from '@/lib/task-date';
@@ -85,7 +87,21 @@ const emit = defineEmits<{
 // ここで別に持つと同じ優先度が 2 つの見た目で出る
 const PRIORITIES = Object.keys(PRIORITY_CONFIG) as TaskResponse['priority'][];
 
-const isBusy = computed(() => props.pendingField !== undefined);
+// 更新中は操作を無効にするが、すぐ終わる更新では無効の見た目を出さない。出すと、ラベルを選ぶたびに
+// 行の操作と一覧の項目の色が一瞬だけ変わってちらつく。二重の更新は useTaskRowMutations が断る
+const BUSY_DELAY_MS = 300;
+const isBusy = ref(false);
+let busyTimer: ReturnType<typeof setTimeout> | undefined;
+watch(
+  () => props.pendingField !== undefined,
+  (pending) => {
+    clearTimeout(busyTimer);
+    if (pending) busyTimer = setTimeout(() => (isBusy.value = true), BUSY_DELAY_MS);
+    else isBusy.value = false;
+  },
+  { immediate: true },
+);
+onScopeDispose(() => clearTimeout(busyTimer));
 // 完了の状態にある task は期限切れにしない（formatDeadline の注釈を参照）
 const isDone = computed(
   () => props.statuses.find((status) => status.id === props.task.status_id)?.is_done_state ?? false,
@@ -101,12 +117,11 @@ const checklist = computed(() => countChecklist(props.task.description));
 // 狭い幅の 2 段目はラベルを先頭の 1 つと「+N」に畳む。全件は詳細で見る
 const firstLabel = computed(() => props.task.labels[0] ?? null);
 const hiddenLabelCount = computed(() => Math.max(0, props.task.labels.length - 1));
-const statusColor = computed(
-  () => props.statuses.find((status) => status.id === props.task.status_id)?.color ?? null,
+const currentStatus = computed(() =>
+  props.statuses.find((status) => status.id === props.task.status_id),
 );
-const statusName = computed(
-  () => props.statuses.find((status) => status.id === props.task.status_id)?.name ?? '—',
-);
+const statusName = computed(() => currentStatus.value?.name ?? '—');
+const fill = computed(() => statusFill(props.statuses, props.task.status_id));
 
 // ---- 期限のインライン編集 ----
 const editingDeadline = ref(false);
@@ -192,6 +207,43 @@ const statusItems = computed<DropdownItem[]>(() =>
   })),
 );
 
+// ---- 完了の波 ----
+const statusMarkRef = ref<HTMLElement | null>(null);
+const EASE_OUT = 'cubic-bezier(0.23, 1, 0.32, 1)';
+const RING = 'pointer-events-none absolute -inset-0.5 rounded-full';
+const RING_LINE = `${RING} bg-[radial-gradient(closest-side,transparent_50%,color-mix(in_srgb,var(--lead)_45%,transparent)_82%,var(--lead)_96%,transparent_100%)]`;
+const RING_SOFT = `${RING} bg-[radial-gradient(closest-side,color-mix(in_srgb,var(--lead)_60%,transparent),transparent)] blur-xs`;
+
+function selectStatus(statusId: string) {
+  emit('update:status', statusId);
+  const next = props.statuses.find((status) => status.id === statusId);
+  if (next?.is_done_state && !isDone.value) playCompletion();
+}
+
+/**
+ * 完了にした瞬間だけ、丸から輪を広げる。広がりは出だしを速く、消え方は一定にして、
+ * 輪が大きくなりきる前に薄れないようにする。WAAPI なので途中で押し直しても止まらず重なるだけ
+ */
+function playCompletion() {
+  const mark = statusMarkRef.value;
+  if (!mark?.animate || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const wave = (className: string, to: number, duration: number, delay = 0) => {
+    const ring = document.createElement('span');
+    ring.className = className;
+    ring.setAttribute('aria-hidden', 'true');
+    mark.append(ring);
+    const timing = { duration, delay, fill: 'backwards' as const };
+    ring.animate({ transform: ['scale(.7)', `scale(${to})`] }, { ...timing, easing: EASE_OUT });
+    ring
+      .animate({ opacity: [0.9, 0] }, { ...timing, easing: 'linear' })
+      .finished.finally(() => ring.remove());
+  };
+  mark.animate({ transform: ['scale(.85)', 'scale(1)'] }, { duration: 300, easing: EASE_OUT });
+  wave(RING_SOFT, 2.6, 500);
+  wave(RING_LINE, 3.6, 800);
+  wave(RING_LINE, 2.6, 800, 140);
+}
+
 function hasLabel(labelId: string) {
   return props.task.labels.some((label) => label.id === labelId);
 }
@@ -238,7 +290,7 @@ function selectFromKeyboard(event: KeyboardEvent) {
 </script>
 
 <template>
-  <div class="group border-b border-border/60" :data-state="selected ? 'selected' : undefined">
+  <div class="group" :data-state="selected ? 'selected' : undefined">
     <!--
       最後の行の下の線を消すかは、行を並べる側が決める（TaskSubtaskBranch が
       last:border-b-0 を渡す）。ここに置くと、親の形で :last-child が変わったとき
@@ -249,8 +301,8 @@ function selectFromKeyboard(event: KeyboardEvent) {
     <div
       :class="[
         TASK_ROW_GRID,
-        'transition-colors hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset',
-        selected && 'bg-muted/55',
+        'rounded-xl transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
+        selected && 'bg-soft hover:bg-soft',
       ]"
       tabindex="0"
       :aria-label="`タスク「${task.title}」を選択`"
@@ -264,18 +316,17 @@ function selectFromKeyboard(event: KeyboardEvent) {
         :class="depth === 1 ? 'pl-4 @3xl:pl-4' : undefined"
       >
         <!--
-          広い幅は矢印を丸の左に置く。狭い幅は丸の下へ積み、タイトルの幅を削らない。
+          広い幅は矢印を丸の左に置く。狭い幅は入れ物を外し（contents）、矢印だけをタイトルの行の右端へ送る
+          （丸の下に積むと、左端に丸と矢印が毎行 2 つずつ並んで騒がしい）。
           選択で矢印が出ても、丸とタイトルの位置は動かない。
           狭い幅は選択していなくても出す。2 段目まで詳細を開く的なので、空白で選択して
           矢印を出す手順が使いにくい（TASK-524）
         -->
-        <div
-          class="flex shrink-0 flex-col-reverse items-center @3xl:flex-row @3xl:items-start @3xl:gap-2"
-        >
+        <div class="contents @3xl:flex @3xl:shrink-0 @3xl:flex-row @3xl:items-start @3xl:gap-2">
           <button
             v-if="showSubtaskToggle"
             type="button"
-            class="grid size-6 shrink-0 @3xl:mt-1.5 place-items-center rounded transition-[background-color,opacity] duration-150 motion-reduce:transition-none"
+            class="mt-1.5 grid size-6 shrink-0 place-items-center rounded transition-[background-color,opacity] duration-150 motion-reduce:transition-none @max-3xl:order-last"
             :class="
               selected || expanded
                 ? 'bg-muted text-foreground opacity-100 hover:bg-muted-foreground/15'
@@ -302,19 +353,11 @@ function selectFromKeyboard(event: KeyboardEvent) {
             :disabled="isBusy"
             :icon="null"
             :items="statusItems"
-            :on-select="(id: string) => emit('update:status', id)"
+            :on-select="selectStatus"
           >
             <template #trigger>
-              <span
-                class="grid size-4 place-items-center rounded-full border-2"
-                :style="statusColor ? { borderColor: statusColor } : undefined"
-              >
-                <span
-                  v-if="statusColor"
-                  class="block size-1.5 rounded-full"
-                  :style="{ backgroundColor: statusColor }"
-                  aria-hidden="true"
-                />
+              <span ref="statusMarkRef" class="relative grid size-5 place-items-center">
+                <TaskStatusIcon :status="currentStatus" :fill="fill" :size="20" />
               </span>
             </template>
           </Dropdown>
@@ -362,17 +405,9 @@ function selectFromKeyboard(event: KeyboardEvent) {
               :blocking-count="task.blocking_count"
               @edit="emit('editBlocking')"
             />
-            <span
-              v-for="label in task.labels"
-              :key="label.id"
-              class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground"
-            >
-              <LabelMark :label="label" />
-              {{ label.name }}
-            </span>
-
             <!--
-              ラベルの付け外し。行にカーソルを合わせたときだけ出す。一覧は根の中に出るので、
+              ラベルの付け外し。行にカーソルを合わせたときだけ出す。ラベルの札の前に置く
+              （後ろに置くと、選ぶたびに札が増えてボタンと一覧の位置が右へずれる）。一覧は根の中に出るので、
               開いている間（フォーカスが中にある間）も根を見せておく。
               更新中は項目だけを止める。Dropdown ごと disabled にすると一覧が閉じ、続けて選べない
             -->
@@ -388,11 +423,20 @@ function selectFromKeyboard(event: KeyboardEvent) {
             >
               <template #icon><PhTag class="size-4" /></template>
             </Dropdown>
+            <span
+              v-for="label in task.labels"
+              :key="label.id"
+              class="inline-flex h-5 items-center gap-1.5 rounded-full bg-fill px-2 text-xs text-(--koyori-color-text-secondary)"
+            >
+              <LabelMark :label="label" />
+              {{ label.name }}
+            </span>
           </div>
 
           <!--
             狭い幅の 2 段目。担当・期限・優先度は小さな的で誤タップしやすいので、ここでは
-            表示だけにして詳細で変える。旗と担当は右端から固定幅で並べ、行をまたいで縦に揃える
+            表示だけにして詳細で変える。ID・期限・優先度・ラベルは左から一続きに詰め、担当だけを右端に置く
+            （期限と優先度を右に固定幅の列で並べると、左の群との間が行ごとに空いてばらついて見える）
           -->
           <div
             class="mt-1 flex items-center gap-2 text-xs text-muted-foreground @3xl:hidden"
@@ -401,13 +445,13 @@ function selectFromKeyboard(event: KeyboardEvent) {
             <!--
               左の群は 1 行（ID のボタンと同じ 24px）だけを見せる入れ物。1 行目に入らない要素は
               折り返して 2 行目へ回り、overflow-clip で見えなくなる。要素は丸ごと出るか出ないかの
-              どちらかで、はみ出しも当たり判定も入れ物が切るので、右の固定幅の列には届かない。
+              どちらかで、はみ出しも当たり判定も入れ物が切るので、右端の担当には届かない。
               重ならないことは入れ物が守り、中の要素の縮み方では守らない。先に置いたものが残る
-              （ID → 達成率 → ラベル）。hidden でなく clip にするのは、ページ内検索や scrollIntoView が
+              （ID → 期限 → 優先度 → 達成率 → ラベル）。hidden でなく clip にするのは、ページ内検索や scrollIntoView が
               入れ物をスクロールして、隠した 2 行目を出したまま ID の行を消さないようにするため
             -->
             <div
-              class="flex h-6 min-w-0 flex-1 flex-wrap content-start items-center gap-x-1.5 overflow-clip"
+              class="flex h-6 min-w-0 flex-1 flex-wrap content-start items-center gap-x-2.5 overflow-clip"
               data-row-summary-left
             >
               <!--
@@ -420,6 +464,21 @@ function selectFromKeyboard(event: KeyboardEvent) {
                 :project-key="projectKey"
                 :seq-id="task.seq_id"
               />
+              <!-- 長い期限（「12月31日（123日超過）」など）は幅の上限で省略する（TASK-484） -->
+              <span
+                v-if="deadline"
+                class="max-w-28 shrink-0 truncate"
+                :class="deadline.overdue && 'text-destructive'"
+                data-row-deadline
+                ><span class="sr-only">期限</span>{{ deadline.label }}</span
+              >
+              <span class="flex shrink-0 items-center gap-1" data-row-priority>
+                <PhFlag
+                  class="size-4 shrink-0"
+                  :style="{ color: PRIORITY_CONFIG[task.priority].color }"
+                  aria-hidden="true"
+                /><span class="sr-only">優先度</span>{{ PRIORITY_CONFIG[task.priority].label }}
+              </span>
               <TaskChecklistProgress
                 v-if="checklist"
                 class="font-mono"
@@ -443,28 +502,12 @@ function selectFromKeyboard(event: KeyboardEvent) {
                 class="flex min-w-0 flex-[1_1_4rem] items-center gap-1.5"
                 data-row-label
               >
-                <span aria-hidden="true">·</span>
                 <LabelMark :label="firstLabel" />
                 <span class="min-w-0 truncate">{{ firstLabel.name }}</span>
                 <span v-if="hiddenLabelCount" class="shrink-0">+{{ hiddenLabelCount }}</span>
               </span>
             </div>
-            <span
-              class="w-16 shrink-0 truncate text-right"
-              :class="deadline?.overdue && 'text-destructive'"
-            >
-              <template v-if="deadline"
-                ><span class="sr-only">期限</span>{{ deadline.label }}</template
-              >
-            </span>
-            <span class="flex w-12 shrink-0 items-center gap-1">
-              <PhFlag
-                class="size-4 shrink-0"
-                :style="{ color: PRIORITY_CONFIG[task.priority].color }"
-                aria-hidden="true"
-              /><span class="sr-only">優先度</span>{{ PRIORITY_CONFIG[task.priority].label }}
-            </span>
-            <span class="flex w-10 shrink-0 items-center justify-end gap-0.5">
+            <span class="flex shrink-0 items-center justify-end gap-0.5">
               <template v-if="assignees[0]">
                 <span class="sr-only"
                   >担当: {{ assignees.map((user) => user.username).join('、') }}</span
@@ -512,7 +555,7 @@ function selectFromKeyboard(event: KeyboardEvent) {
         <button
           v-else-if="deadline"
           type="button"
-          class="inline-flex items-center gap-1.5 rounded px-1 py-0.5 break-keep hover:bg-muted"
+          class="inline-flex items-center gap-1.5 rounded-full px-2 py-1 break-keep hover:bg-accent"
           :class="deadline.overdue ? 'text-destructive' : 'text-muted-foreground'"
           :disabled="isBusy"
           @click="startEditingDeadline"

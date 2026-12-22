@@ -19,6 +19,8 @@ const props = defineProps<{
   onLogout?: () => void | Promise<void>;
   /** サイドバーを畳んだ状態。アバターだけを出し、歯車は出さない */
   rail?: boolean;
+  /** ヘッダーに置く形。アバターと名前だけの札にし、メールアドレスと歯車は出さない（歯車はヘッダーが持つ） */
+  chip?: boolean;
 }>();
 
 const pageContext = usePageContext();
@@ -57,7 +59,8 @@ function onSelect(value: string) {
 <template>
   <UserPanel
     :name="user.name"
-    :description="user.email || undefined"
+    :description="chip ? undefined : user.email || undefined"
+    :class="chip ? 'bg-transparent p-1' : ''"
     :src="user.avatar || undefined"
     card-label="アカウント"
     :items="items"
@@ -67,7 +70,7 @@ function onSelect(value: string) {
     <template #item-icon="{ item }">
       <component :is="itemIcons[item.value as keyof typeof itemIcons]" :size="16" />
     </template>
-    <template #action>
+    <template v-if="!chip" #action>
       <a
         href="/settings/profile"
         aria-label="アカウント設定"

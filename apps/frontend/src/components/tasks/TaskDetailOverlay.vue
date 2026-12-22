@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { X } from '@lucide/vue';
 import { Button, Dialog } from '@koyori-app/ui-vue';
+import GlowLight from '@/components/GlowLight.vue';
 import TaskDetailPane, { type TaskRefLink } from '@/components/tasks/TaskDetailPane.vue';
 import {
   shouldKeepOverlayOnEscape,
@@ -48,7 +49,7 @@ function onClose() {
 
 <template>
   <div
-    class="contents [--koyori-dialog-width:70rem] [--koyori-dialog-height:calc(100vh-3rem)]"
+    class="contents [--koyori-dialog-width:80rem] [--koyori-dialog-height:calc(100vh-3rem)]"
     @keydown="onKeydown"
   >
     <!-- 見出しは詳細側が出すので、title は plain で視覚的に隠れてダイアログの名前にだけ残る -->
@@ -61,6 +62,7 @@ function onClose() {
         閉じるボタンは器が描く。ペインの header は読み込み中・失敗・見つからない時には出ないので、
         そこに置くと削除済み・権限の無いタスクを開いたときに閉じる手段が Esc と背景だけになる。
         Hub の header 右端の pr-12 がこの置き場で、header の高さ（h-12）に縦位置を揃える。
+        2 列の幅では右の列（器の縁まで広がる面）の見出しの行に入る。
         dialog 自体が位置指定の基準になる。明示操作なので、下書きがあっても 1 回で閉じる
       -->
       <div v-if="open" class="absolute top-0 right-2 z-10 flex h-12 items-center">
@@ -74,16 +76,19 @@ function onClose() {
           <template #icon><X class="size-4" /></template>
         </Button>
       </div>
-      <TaskDetailPane
-        v-if="open"
-        :tenant-display-id="tenantDisplayId"
-        :project-key="projectKey"
-        :task-id="taskId"
-        :focus-blocking-nonce="focusBlockingNonce"
-        @close="emit('update:open', false)"
-        @open-task="emit('open-task', $event)"
-        @open-task-ref="emit('open-task-ref', $event)"
-      />
+      <!-- 中身の下に光を薄く敷き、開いた瞬間に 1 度だけ強める。中の面は不透明なので光は透けない -->
+      <div v-if="open" class="relative isolate flex min-h-0 flex-1 flex-col">
+        <GlowLight state="sheet" flare-on-mount class="opacity-50" />
+        <TaskDetailPane
+          :tenant-display-id="tenantDisplayId"
+          :project-key="projectKey"
+          :task-id="taskId"
+          :focus-blocking-nonce="focusBlockingNonce"
+          @close="emit('update:open', false)"
+          @open-task="emit('open-task', $event)"
+          @open-task-ref="emit('open-task-ref', $event)"
+        />
+      </div>
     </Dialog>
   </div>
 </template>

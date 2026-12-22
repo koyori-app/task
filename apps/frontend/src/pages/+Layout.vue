@@ -3,6 +3,7 @@
 <script setup lang="ts">
 import AppSidebarSkeleton from '@/components/sidebar/AppSidebarSkeleton.vue';
 import AppBreadcrumbs from '@/components/AppBreadcrumbs.vue';
+import AppHeader from '@/components/AppHeader.vue';
 import { useBreadcrumbs } from '@/composables/useBreadcrumbs';
 import AppTenantRail from '@/components/tenant-rail/AppTenantRail.vue';
 import TenantIcon from '@/components/tenant-rail/TenantIcon.vue';
@@ -38,8 +39,8 @@ const { meQuery, logout, isTransientError, retryMe, sessionExpired } = useAuthSe
 const isEmailVerified = computed(() => meQuery.data.value?.email_verified ?? true);
 
 // ---- サイドバーの開閉 ----
-// 広い画面は常設で、開閉ボタンはアイコンだけの表示（rail）を切り替える。
-// 狭い画面はモーダルの Drawer で、開閉ボタンは Drawer を開け閉めする。
+// 広い画面は常設で、サイドバーの下端のボタン（と Ctrl/⌘+B）がアイコンだけの表示（rail）を切り替える。
+// 狭い画面はモーダルの Drawer で、本文の上の帯の開閉ボタンが Drawer を開け閉めする。
 const isMobile = useMediaQuery('(max-width: 768px)');
 // rail は cookie に残す。名前と値は旧サイドバーのものを引き継ぐ（sidebar_state=false が畳んだ状態 = rail）
 const SIDEBAR_COOKIE = 'sidebar_state';
@@ -104,10 +105,12 @@ const AppSidebar = defineAsyncComponent(() => import('@/components/sidebar/AppSi
     @logout="logout"
   />
   <!--
-    ヘッダーは置かない。左からテナントのレール、サイドバー、本文を横に並べ、スクロールは本文だけにする。
+    左からテナントのレール、サイドバー、本文を横に並べ、スクロールは本文だけにする。
+    広い画面では本文の上に帯（検索・設定・ユーザー）を置く。レールとサイドバーは画面の上端まで届く。
     狭い画面ではレールとサイドバーを Drawer に入れて横に並べる（幅 320px）。
+    外枠（レール・サイドバー）は surface、本文は一段沈んだ pane の面にし、境目は線ではなく面の色と左上の角丸で分ける。
   -->
-  <div v-else-if="meQuery.data.value" class="flex h-svh overflow-hidden">
+  <div v-else-if="meQuery.data.value" class="flex h-svh overflow-hidden bg-background">
     <div class="flex shrink-0 [--koyori-drawer-width:20rem]">
       <Drawer
         label="ナビゲーション"
@@ -117,18 +120,20 @@ const AppSidebar = defineAsyncComponent(() => import('@/components/sidebar/AppSi
         @close="drawerOpen = false"
       >
         <!-- modal の dialog は縦並びなので、横並びはこの入れ物が持つ。
-             Sidebar 自身の枠と角丸は消し、境目の線は包む要素が 1 本だけ引く -->
+             Sidebar 自身の枠と角丸は消し、レールとサイドバーは同じ面に続ける -->
         <div
           class="flex h-full min-h-0 [--koyori-sidebar-border:0] [--koyori-sidebar-radius:0]"
           data-slot="app-navigation"
         >
           <AppTenantRail @close="drawerOpen = false" />
-          <div
-            class="flex min-h-0"
-            :class="isMobile ? 'min-w-0 flex-1 border-l' : 'shrink-0 border-x'"
-          >
+          <div class="flex min-h-0" :class="isMobile ? 'min-w-0 flex-1' : 'shrink-0'">
             <Suspense>
-              <AppSidebar :rail="sidebarRail" @update:rail="setRail" @close="drawerOpen = false" />
+              <AppSidebar
+                :rail="sidebarRail"
+                :hide-user="!isMobile"
+                @update:rail="setRail"
+                @close="drawerOpen = false"
+              />
               <template #fallback>
                 <AppSidebarSkeleton :rail="sidebarRail" />
               </template>
@@ -137,43 +142,59 @@ const AppSidebar = defineAsyncComponent(() => import('@/components/sidebar/AppSi
         </div>
       </Drawer>
     </div>
-    <main class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
-      <header class="flex shrink-0 items-center gap-2" :class="isMobile ? 'h-12' : 'h-16'">
-        <div class="flex w-full min-w-0 items-center gap-2 px-4">
-          <Button
-            variant="ghost"
-            ariaLabel="サイドバーを開閉"
-            :ariaExpanded="isMobile ? drawerOpen : !rail"
-            ariaControls="app-sidebar"
-            @click="toggleSidebar"
-          >
-            <template #icon><PhSidebarSimple /></template>
-          </Button>
-          <!-- 狭い画面はパンくずの代わりに今のテナントを出す。押すと Drawer を開く -->
-          <button
-            v-if="isMobile"
-            type="button"
-            class="flex min-w-0 items-center gap-2 rounded-md px-1 py-1 font-medium text-sm hover:bg-accent"
-            aria-haspopup="dialog"
-            aria-controls="app-sidebar"
-            data-slot="current-tenant"
-            @click="drawerOpen = true"
-          >
-            <TenantIcon :tenant="tenantStore.selectedTenant" :size="24" />
-            <span class="truncate">{{ currentTenantLabel }}</span>
-          </button>
-          <template v-else>
-            <!-- koyori の縦線は左右に余白を持ち高さいっぱいに伸びるため、右だけ空けて高さ 1rem で中央に置く -->
-            <hr aria-orientation="vertical" class="koyori-separator ml-0 mr-2 h-4 self-center" />
-            <AppBreadcrumbs v-bind="breadcrumbs" />
-          </template>
+    <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+      <!-- 狭い画面では隠すだけにして、ページが差し込む先（#app-header-search）を残す -->
+      <AppHeader v-show="!isMobile" :on-logout="logout" />
+      <!-- 角丸は本文の面の左上だけ。overflow で中身（貼り付く見出しなど）も角の内側に切る -->
+      <main
+        class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto bg-pane"
+        :class="isMobile ? '' : 'rounded-tl-[28px]'"
+      >
+        <header class="flex shrink-0 items-center gap-2" :class="isMobile ? 'h-12' : 'h-16'">
+          <div class="flex w-full min-w-0 items-center gap-2 px-4">
+            <Button
+              v-if="isMobile"
+              variant="ghost"
+              ariaLabel="サイドバーを開閉"
+              :ariaExpanded="drawerOpen"
+              ariaControls="app-sidebar"
+              @click="toggleSidebar"
+            >
+              <template #icon><PhSidebarSimple /></template>
+            </Button>
+            <!-- 狭い画面はパンくずの代わりに今のテナントを出す。押すと Drawer を開く -->
+            <button
+              v-if="isMobile"
+              type="button"
+              class="flex min-w-0 items-center gap-2 rounded-md px-1 py-1 font-medium text-sm hover:bg-accent"
+              aria-haspopup="dialog"
+              aria-controls="app-sidebar"
+              data-slot="current-tenant"
+              @click="drawerOpen = true"
+            >
+              <TenantIcon :tenant="tenantStore.selectedTenant" :size="24" />
+              <span class="truncate">{{ currentTenantLabel }}</span>
+            </button>
+            <AppBreadcrumbs v-else v-bind="breadcrumbs" />
+            <!-- ページが右端に出す操作（新規タスクなど）を差し込む口 -->
+            <div
+              id="app-header-actions"
+              class="ml-auto flex shrink-0 items-center gap-2 empty:hidden"
+            />
+          </div>
+        </header>
+        <!-- 高さいっぱいに収めて中でスクロールするページ（data-fill-height）のときだけ、高さを本文の面に収める。
+             ほかのページは中身の高さのまま伸び、本文の面がスクロールする -->
+        <!-- 高さを閉じ込めて一覧の中だけをスクロールさせるのは広い画面だけ。狭い画面（Drawer に切り替わる幅）では、
+             上の検索や絞り込みが固定されると一覧の見える範囲が小さすぎるので、ページ全体をスクロールさせる -->
+        <div
+          class="flex flex-1 flex-col gap-4 p-4 pt-0 min-[769px]:has-[>[data-fill-height]]:min-h-0"
+        >
+          <PendingInvitationsBanner />
+          <slot />
         </div>
-      </header>
-      <div class="flex flex-1 flex-col gap-4 p-4 pt-0">
-        <PendingInvitationsBanner />
-        <slot />
-      </div>
-    </main>
+      </main>
+    </div>
   </div>
   <Toaster />
   <ExternalLinkGuard />

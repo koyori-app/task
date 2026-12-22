@@ -14,11 +14,14 @@ export type MyTasksUrlState = {
   tab: MyTasksTab;
   /** 読み込んで表示している件数。`MY_TASKS_PAGE_LIMIT` の倍数で、上限は `MY_TASKS_MAX_SHOWN` */
   shown: number;
+  /** オーバーレイで開いているタスクの seq key（例: "ENG-42"）。無ければ null */
+  selected: string | null;
 };
 
 const DEFAULT_MY_TASKS_URL_STATE: MyTasksUrlState = {
   tab: 'today',
   shown: MY_TASKS_PAGE_LIMIT,
+  selected: null,
 };
 
 /** `search` は Vike の `urlParsed.search` */
@@ -29,7 +32,8 @@ export function parseMyTasksUrlState(
   const tab = MY_TASKS_TABS.includes(rawTab as MyTasksTab)
     ? (rawTab as MyTasksTab)
     : DEFAULT_MY_TASKS_URL_STATE.tab;
-  return { tab, shown: normalizeShown(search?.shown) };
+  const selected = search?.selected ? search.selected : null;
+  return { tab, shown: normalizeShown(search?.shown), selected };
 }
 
 function normalizeShown(raw: string | undefined): number {
@@ -45,6 +49,8 @@ export function applyMyTasksUrlState(url: URL, state: MyTasksUrlState): URL {
   else next.searchParams.set('tab', state.tab);
   if (state.shown <= MY_TASKS_PAGE_LIMIT) next.searchParams.delete('shown');
   else next.searchParams.set('shown', String(Math.min(state.shown, MY_TASKS_MAX_SHOWN)));
+  if (state.selected) next.searchParams.set('selected', state.selected);
+  else next.searchParams.delete('selected');
   return next;
 }
 

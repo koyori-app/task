@@ -148,19 +148,18 @@ async function confirmDelete() {
 
 <template>
   <article
-    class="group/comment relative flex items-start gap-2 rounded-lg p-2"
-    :class="!editing && 'hover:bg-accent'"
+    class="group/comment relative flex items-start gap-2.5 p-2"
     data-task-comment
     :data-comment-id="comment.id"
   >
     <!-- 投稿者のアイコン。avatar_url が無いユーザーは頭文字で描く。名前は隣に字で出す -->
-    <!-- 履歴の行（TaskActivityEntry）と同じ 20px + 同じ gap にして、本文の開始位置を 1 本にそろえる -->
-    <span class="flex h-6 w-5 shrink-0 items-center justify-center">
+    <!-- 履歴の行（TaskActivityEntry）と同じ 24px + 同じ gap にして、本文の開始位置を 1 本にそろえる -->
+    <span class="flex size-6 shrink-0 items-center justify-center">
       <UserAvatar :user="comment.user" size="sm" decorative />
     </span>
 
     <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-      <!-- 時刻はホバーの面にも載るので、4.5:1 を保てる text-secondary にする -->
+      <!-- 時刻は列の沈んだ面に載るので、4.5:1 を保てる text-secondary にする -->
       <header
         class="flex min-h-6 flex-wrap items-center gap-x-1.5 text-xs text-(--koyori-color-text-secondary)"
         :class="showHeaderAddButton ? 'pr-16' : 'pr-8'"
@@ -168,7 +167,7 @@ async function confirmDelete() {
         <component
           :is="profileHref ? 'a' : 'span'"
           :href="profileHref?.(comment.user.id)"
-          class="text-sm font-medium text-foreground"
+          class="text-sm font-semibold text-foreground"
           :class="profileHref && 'hover:underline'"
           data-comment-author
           >{{ comment.user.name }}</component
@@ -242,16 +241,24 @@ async function confirmDelete() {
         </div>
       </div>
 
-      <!-- CommentBody が KFM 描画と sanitize の唯一の境界になる。 -->
-      <CommentBody
+      <!--
+        CommentBody が KFM 描画と sanitize の唯一の境界になる。
+        コメントは吹き出し（投稿者の側の角だけ小さい）にして、1 行の文で出す履歴と見分ける
+      -->
+      <div
         v-else
-        :body="comment.body ?? ''"
-        :comment-id="comment.id"
-        :mentions="mentions"
-        :current-user-id="currentUserId"
-        :mention-tenant="mentionTenant"
-        :tenant-id="tenantId"
-      />
+        class="mt-0.5 rounded-[4px_16px_16px_16px] bg-background px-3 py-2"
+        data-comment-bubble
+      >
+        <CommentBody
+          :body="comment.body ?? ''"
+          :comment-id="comment.id"
+          :mentions="mentions"
+          :current-user-id="currentUserId"
+          :mention-tenant="mentionTenant"
+          :tenant-id="tenantId"
+        />
+      </div>
 
       <ReactionBar
         v-if="reactionController && !comment.is_deleted && !editing"

@@ -78,7 +78,7 @@ function onCancel() {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-[720px]">
+  <div class="w-full">
     <div class="mb-6">
       <h1 class="text-3xl font-bold tracking-tight">プロジェクトを作成</h1>
     </div>

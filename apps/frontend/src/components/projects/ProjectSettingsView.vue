@@ -16,7 +16,7 @@ import {
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
 import { computed, onBeforeUnmount, ref, shallowRef, watch, type Component } from 'vue';
-import { Button, Field, Input, Textarea } from '@koyori-app/ui-vue';
+import { Button, Field, Input, NavList, SidebarLink, Textarea } from '@koyori-app/ui-vue';
 import DeleteProjectDialog from '@/components/sidebar/DeleteProjectDialog.vue';
 import CustomFieldsSection from '@/components/projects/CustomFieldsSection.vue';
 import EmojiIconPicker from '@/components/projects/EmojiIconPicker.vue';
@@ -247,7 +247,7 @@ function onDeleted() {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-[1080px]">
+  <div class="w-full">
     <div class="mb-6">
       <h1 class="mb-1 text-3xl font-bold tracking-tight">プロジェクト設定</h1>
       <p class="text-sm text-muted-foreground">
@@ -256,41 +256,32 @@ function onDeleted() {
       </p>
     </div>
 
-    <!-- モバイルは縦積み＋ナビ横スクロール、md 以上で横並び -->
+    <!-- 狭い画面は縦積み、md 以上で横並び -->
     <div class="flex flex-col gap-6 md:flex-row md:items-start md:gap-8">
-      <!-- セクションナビ -->
-      <nav
-        class="flex w-full gap-1 overflow-x-auto md:sticky md:top-2 md:w-[200px] md:shrink-0 md:flex-col md:gap-px"
-        aria-label="設定セクション"
-      >
-        <template v-for="section in sections" :key="section.key">
-          <div
-            v-if="section.danger"
-            class="mx-2 my-2 hidden h-px bg-border md:block"
-            aria-hidden="true"
-          />
-          <button
-            type="button"
-            class="flex shrink-0 items-center gap-2.5 whitespace-nowrap rounded-md px-2.5 py-1.5 text-left text-sm md:w-full"
-            :class="[
-              activeSection === section.key ? 'bg-accent font-medium' : 'hover:bg-accent/50',
-              section.danger ? 'text-destructive' : '',
-            ]"
-            :aria-current="activeSection === section.key ? 'true' : undefined"
-            @click="activeSection = section.key"
-          >
-            <component
-              :is="section.icon"
-              class="size-4"
-              :class="section.danger ? '' : 'text-muted-foreground'"
-            />
-            <span class="flex-1">{{ section.label }}</span>
-          </button>
-        </template>
-      </nav>
+      <!-- セクションナビ。アカウント設定と同じ NavList と SidebarLink で並べる -->
+      <aside class="md:sticky md:top-2 md:w-[200px] md:shrink-0">
+        <NavList label="設定セクション">
+          <template v-for="section in sections" :key="section.key">
+            <hr v-if="section.danger" class="koyori-separator my-1" />
+            <!--
+              節はページの中で切り替える。href は ?section= で同じ節を指し、新しいタブでも開ける。
+              stop が無いと Vike のルーターがクリックを拾ってページ遷移にし、入力中の内容とスクロール位置を失う
+            -->
+            <SidebarLink
+              :label="section.label"
+              :href="`?section=${section.key}`"
+              :current="activeSection === section.key"
+              :tone="section.danger ? 'danger' : undefined"
+              @click.prevent.stop="activeSection = section.key"
+            >
+              <template #icon><component :is="section.icon" class="size-4" /></template>
+            </SidebarLink>
+          </template>
+        </NavList>
+      </aside>
 
       <!-- セクション本体 -->
-      <div class="w-full min-w-0 max-w-[640px] flex-1">
+      <div class="w-full min-w-0 flex-1">
         <!-- 一般（管理できない人には読み取りだけ） -->
         <div v-if="activeSection === 'general' && !canManage">
           <h2 class="mb-6 border-b pb-4 text-xl font-semibold">一般</h2>

@@ -88,11 +88,12 @@ const openMenuId = ref<string | null>(null);
   <span
     v-for="pullRequest in pullRequests"
     :key="pullRequest.id"
-    class="inline-flex"
+    class="-mx-2 inline-flex"
     data-implementation-pull-request
   >
     <HoverCard :label="`#${pullRequest.number} の PR`" :disabled="openMenuId === pullRequest.id">
-      <span class="relative inline-flex h-7 items-center rounded-md border">
+      <!-- 題の上の行の文字として出す（枠で囲わない）。押すと操作のメニュー -->
+      <span class="relative inline-flex items-center">
         <Dropdown
           top-layer
           :label="`#${pullRequest.number} の操作`"
@@ -109,15 +110,17 @@ const openMenuId = ref<string | null>(null);
           "
         >
           <template #trigger>
-            <span class="flex items-center gap-1 text-xs">
+            <span class="flex items-center gap-1.5 text-muted-foreground">
               <component
                 :is="pullRequestState(pullRequest.state).icon"
                 class="size-3.5 shrink-0"
                 :class="pullRequestState(pullRequest.state).class"
                 aria-hidden="true"
               />
-              <span class="sr-only">{{ pullRequestState(pullRequest.state).label }}</span>
-              <span class="font-mono">#{{ pullRequest.number }}</span>
+              <span class="font-medium">#{{ pullRequest.number }}</span>
+              <span class="text-xs font-normal">{{
+                pullRequestState(pullRequest.state).label
+              }}</span>
             </span>
           </template>
         </Dropdown>

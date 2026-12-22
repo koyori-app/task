@@ -10,7 +10,15 @@ import { usePageContext } from 'vike-vue/usePageContext';
 import { navigate } from 'vike/client/router';
 import { computed, watch } from 'vue';
 
-import { Bell, Calendar, ChartGantt, House, ListTodo } from '@lucide/vue';
+import {
+  Bell,
+  Calendar,
+  ChartGantt,
+  ChevronsLeft,
+  ChevronsRight,
+  House,
+  ListTodo,
+} from '@lucide/vue';
 import NavMain from '@/components/sidebar/NavMain.vue';
 import NavAdmin from '@/components/sidebar/NavAdmin.vue';
 import NavProjects from '@/components/sidebar/NavProjects.vue';
@@ -24,6 +32,8 @@ import { useAuthStore } from '@/stores/auth';
 defineProps<{
   /** アイコンだけの表示（広い画面の畳んだ状態）。状態は呼び出し側が持つ */
   rail?: boolean;
+  /** 下端のユーザーを出さない（広い画面ではヘッダーが持つ） */
+  hideUser?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -155,13 +165,7 @@ function closeOnNavigate(event: MouseEvent) {
 </script>
 
 <template>
-  <Sidebar
-    id="app-sidebar"
-    label="ナビゲーション"
-    :rail="rail"
-    @rail-change="emit('update:rail', $event)"
-    @click="closeOnNavigate"
-  >
+  <Sidebar id="app-sidebar" label="ナビゲーション" :rail="rail" @click="closeOnNavigate">
     <template #header>
       <SidebarTenantHeader
         :tenant="tenantStore.selectedTenant"
@@ -171,8 +175,28 @@ function closeOnNavigate(event: MouseEvent) {
       />
     </template>
     <!-- カードのリンクも Sidebar の中の <a> なので、closeOnNavigate が狭い画面の Drawer を閉じる -->
+    <!-- 広い画面（ユーザーはヘッダーが持つ）では、下端に畳むボタンを置く。Sidebar に rail-change を渡さないので、
+         見出しに乗せたときだけ出る畳むボタンは出ない。狭い画面の Drawer は畳めないので、ユーザーを出す -->
     <template #footer>
-      <SidebarUserPanel :user="user" :on-logout="logout" :rail="rail" />
+      <SidebarUserPanel v-if="!hideUser" :user="user" :on-logout="logout" :rail="rail" />
+      <button
+        v-else
+        type="button"
+        class="flex h-9 items-center gap-2 rounded-full text-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        :class="rail ? 'w-9 justify-center' : 'w-full px-3'"
+        :aria-label="rail ? 'サイドバーを広げる' : undefined"
+        :title="rail ? 'サイドバーを広げる' : undefined"
+        aria-controls="app-sidebar"
+        data-sidebar-collapse
+        @click="emit('update:rail', !rail)"
+      >
+        <component
+          :is="rail ? ChevronsRight : ChevronsLeft"
+          class="size-4 shrink-0"
+          aria-hidden="true"
+        />
+        <span v-if="!rail">サイドバーを縮小</span>
+      </button>
     </template>
     <!-- テナントが決まらない（読み込み中・所属テナントが無い）うちはリンク先も一覧も作れないので、
            テナント依存のナビ自体を出さない。 -->

@@ -61,6 +61,7 @@ function mountLayout(urlPathname: string, queryClient = newQueryClient()) {
         AppSidebar: true,
         AppSidebarSkeleton: true,
         AppBreadcrumbs: true,
+        AppHeader: true,
         PendingInvitationsBanner: true,
       },
     },
@@ -114,18 +115,21 @@ describe('+Layout', () => {
     expect(wrapper.text()).not.toContain('ページ本体');
   });
 
-  it('ヘッダーを置かず、レールとサイドバーを本文の外に並べて本文だけをスクロールさせる', async () => {
+  it('帯（検索・設定・ユーザー）とレールとサイドバーを本文の外に並べて本文だけをスクロールさせる', async () => {
     stubSignedIn();
 
     const wrapper = mountLayout('/my-tasks');
     await flushPromises();
 
-    expect(wrapper.find('[data-slot="app-header"]').exists()).toBe(false);
-
-    // 画面の高さに固定した外枠が、ナビと本文を横に並べる
+    // 画面の高さに固定した外枠が、ナビと本文の列を横に並べる。本文の列は、帯を本文の上に重ねる
     const scrollContainer = wrapper.get('main');
     expect(scrollContainer.find('pending-invitations-banner-stub').exists()).toBe(true);
-    const shell = scrollContainer.element.parentElement!;
+    const column = scrollContainer.element.parentElement!;
+    expect([...column.classList]).toEqual(expect.arrayContaining(['flex', 'flex-col', 'min-h-0']));
+    const header = wrapper.get('app-header-stub').element;
+    expect(header.parentElement).toBe(column);
+    expect(scrollContainer.element.contains(header)).toBe(false);
+    const shell = column.parentElement!;
     expect([...shell.classList]).toEqual(
       expect.arrayContaining(['flex', 'h-svh', 'overflow-hidden']),
     );
@@ -174,28 +178,39 @@ describe('+Layout', () => {
     });
   });
 
-  // 広い画面の開閉ボタンはアイコンだけの表示（rail）を切り替え、旧サイドバーと同じ cookie に残す。
+  // 広い画面はサイドバーの下端のボタンと Ctrl/⌘+B でアイコンだけの表示（rail）を切り替え、旧サイドバーと同じ cookie に残す。
   // 値の意味も引き継ぐ（sidebar_state=false が畳んだ状態）ので、既存の利用者の状態がそのまま効く
-  describe('広い画面の開閉ボタン', () => {
+  describe('広い画面のサイドバーの縮小', () => {
     afterEach(() => {
       document.cookie = 'sidebar_state=; path=/; max-age=0';
+    });
+    const isRail = (wrapper: ReturnType<typeof mountLayout>) =>
+      wrapper.get('app-sidebar-stub').attributes('rail');
+    const pressToggle = () =>
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', ctrlKey: true }));
+
+    it('本文の上に開閉ボタンを出さない（サイドバーの下端のボタンに任せる）', async () => {
+      stubSignedIn();
+      const wrapper = mountLayout('/my-tasks');
+      await flushPromises();
+
+      expect(wrapper.find('button[aria-label="サイドバーを開閉"]').exists()).toBe(false);
     });
 
     it('rail を切り替えて cookie に残す', async () => {
       stubSignedIn();
       const wrapper = mountLayout('/my-tasks');
       await flushPromises();
+      expect(isRail(wrapper)).toBe('false');
 
-      const toggle = wrapper.get('button[aria-label="サイドバーを開閉"]');
-      expect(toggle.attributes('aria-controls')).toBe('app-sidebar');
-      expect(toggle.attributes('aria-expanded')).toBe('true');
-
-      await toggle.trigger('click');
-      expect(toggle.attributes('aria-expanded')).toBe('false');
+      pressToggle();
+      await flushPromises();
+      expect(isRail(wrapper)).toBe('true');
       expect(document.cookie).toContain('sidebar_state=false');
 
-      await toggle.trigger('click');
-      expect(toggle.attributes('aria-expanded')).toBe('true');
+      pressToggle();
+      await flushPromises();
+      expect(isRail(wrapper)).toBe('false');
       expect(document.cookie).toContain('sidebar_state=true');
     });
 
@@ -205,8 +220,7 @@ describe('+Layout', () => {
       const wrapper = mountLayout('/my-tasks');
       await flushPromises();
 
-      const toggle = wrapper.get('button[aria-label="サイドバーを開閉"]');
-      expect(toggle.attributes('aria-expanded')).toBe('false');
+      expect(isRail(wrapper)).toBe('true');
     });
   });
 

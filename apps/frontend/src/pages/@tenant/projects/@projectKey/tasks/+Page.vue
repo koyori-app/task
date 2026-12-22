@@ -4,7 +4,7 @@ import {
   LazyTaskDetailOverlay as TaskDetailOverlay,
 } from '@/components/lazy-components';
 import LoadErrorState from '@/components/LoadErrorState.vue';
-import { Loader2 } from '@lucide/vue';
+import GlowLight from '@/components/GlowLight.vue';
 import type {
   ColumnDef,
   ColumnFiltersState,
@@ -28,7 +28,7 @@ import {
   useTable,
 } from '@tanstack/vue-table';
 import { PhRows, PhTable } from '@phosphor-icons/vue';
-import { computed, h, ref, watch, type Component } from 'vue';
+import { computed, h, onMounted, ref, watch, type Component } from 'vue';
 import { useQuery } from '@tanstack/vue-query';
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
@@ -70,6 +70,7 @@ import {
   type TaskListView,
 } from './task-list-url-state';
 import TaskGroupedList from '@/components/tasks/TaskGroupedList.vue';
+import TaskListSkeleton from '@/components/tasks/TaskListSkeleton.vue';
 import TaskGroupQuery from '@/components/tasks/TaskGroupQuery.vue';
 import type { TaskGroup } from '@/components/tasks/task-grouped-columns';
 import TaskBlockHoverCard from '@/components/tasks/TaskBlockHoverCard.vue';
@@ -149,6 +150,13 @@ const overlayParentStack = ref<string[]>([]);
 const canInline = useMediaQuery('(min-width: 1024px)');
 // Table と検索結果の列を畳む幅。サイドバーをドロワーに替える境目（+Layout.vue）に揃える
 const isNarrow = useMediaQuery('(max-width: 768px)');
+// 検索欄と新規タスクをヘッダーへ差し込むか。差し込み先（+Layout.vue）が在る広い画面だけ。
+// 在るかは mount の後にしか分からないので、それまではページの中に描く
+const headerMounted = ref(false);
+onMounted(() => {
+  headerMounted.value = !!document.getElementById('app-header-search');
+});
+const inHeader = computed(() => headerMounted.value && !isNarrow.value);
 const taskListScroller = ref<HTMLElement | null>(null);
 
 // 一覧の状態（選択・ページ・検索語・ラベル・並び替え）を URL クエリから読む
@@ -609,6 +617,23 @@ const isError = computed(
   () => isTenantResolveError.value || isProjectResolveError.value || statusesQuery.isError.value,
 );
 
+/** List 表示で、絞り込みも隠したブロック中も無く、どのステータスにもタスクが無い */
+const isListEmpty = computed(
+  () =>
+    isListView.value &&
+    !filtering.value &&
+    filteredTotal.value === 0 &&
+    hiddenBlockedTotal.value === 0,
+);
+/** 光は出し続けない。読み込み中と空の間だけ出し、あとはページを開いた瞬間に 1 度光らせるだけにする */
+const glowState = computed(() =>
+  isInitialLoading.value ||
+  (isListView.value && taskGroups.value.some((g) => g.isLoading && !g.tasks.length))
+    ? 'loading'
+    : isListEmpty.value
+      ? 'empty'
+      : 'idle',
+);
 /** 失敗した取得だけをやり直す（解決に失敗したテナント・プロジェクトも含む） */
 function retryFailed() {
   if (isTenantResolveError.value) void tenantsQuery.refetch();
@@ -974,11 +999,14 @@ const columnItems = computed<DropdownItem[]>(() =>
 </script>
 
 <template>
-  <div class="flex min-h-0 flex-1 flex-col gap-3">
-    <!-- ローディング / エラー表示 -->
-    <div v-if="isInitialLoading" class="flex justify-center py-8">
-      <Loader2 class="h-6 w-6 animate-spin text-muted-foreground" />
+  <div class="relative isolate flex min-h-0 flex-1 flex-col gap-3" data-fill-height>
+    <!-- 光は本文の面いっぱいに出す。親の余白（p-4）の分だけ外へ広げ、左右と下端を面の端まで届かせる。
+         一覧では青 1 色にし、開いた瞬間の光は出さない（読み込み中と空のときだけ） -->
+    <div class="pointer-events-none absolute -inset-x-4 top-0 -bottom-4">
+      <GlowLight :state="glowState" tone="blue" />
     </div>
+    <!-- ローディング / エラー表示 -->
+    <TaskListSkeleton v-if="isInitialLoading" />
 
     <LoadErrorState
       v-else-if="isError"
@@ -1004,17 +1032,30 @@ const columnItems = computed<DropdownItem[]>(() =>
     <template v-else-if="canCreate">
       <div class="flex min-h-0 flex-1 flex-col">
         <div class="@container flex h-full min-h-0 flex-col gap-3">
-          <div class="flex items-center gap-2">
-            <TaskQueryField
-              v-model="query"
-              :suggest-data="suggestData"
-              @focus="queryOpened = true"
-            />
-            <Button label="新規タスク" @click="isCreateDialogOpen = true" />
+          <!-- 広い画面では、検索欄をヘッダーの中央へ、新規タスクをパンくずの行の右端へ差し込む（+Layout.vue）。
+               狭い画面にはヘッダーが無いので、検索欄はここに置く。新規タスクは狭い画面でも一番上の行の右端へ
+               差し込む（検索欄の横に並べると欄が狭くなり、条件の札が折り返して 2 行になる） -->
+          <div class="flex items-center gap-2 empty:hidden">
+            <Teleport to="#app-header-search" :disabled="!inHeader">
+              <TaskQueryField
+                v-model="query"
+                :suggest-data="suggestData"
+                @focus="queryOpened = true"
+              />
+            </Teleport>
+            <Teleport to="#app-header-actions" :disabled="!headerMounted">
+              <Button label="新規タスク" @click="isCreateDialogOpen = true" />
+            </Teleport>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
+          <!-- 狭い画面では折り返さず、1 段を横にスクロールさせる（折り返すと 3 段になり、一覧が下へ押される）。
+               画面の端まで広げ、上下はフォーカスの輪のぶんを空ける。メニューは切られないよう top-layer に出す -->
+          <div
+            class="flex flex-wrap items-center gap-2 max-[769px]:-mx-4 max-[769px]:-my-1 max-[769px]:flex-nowrap max-[769px]:overflow-x-auto max-[769px]:px-4 max-[769px]:py-1 max-[769px]:[scrollbar-width:none]"
+            data-task-toolbar
+          >
             <TaskFilterBar
               v-model="query"
+              class="max-[769px]:shrink-0 max-[769px]:flex-nowrap max-[769px]:[&>*]:shrink-0"
               :statuses="workflowStatuses"
               :labels="projectLabels"
               :members="projectMembers"
@@ -1033,6 +1074,7 @@ const columnItems = computed<DropdownItem[]>(() =>
             <Dropdown
               :class="isListView && '@max-3xl:hidden'"
               variant="tertiary"
+              top-layer
               label="列"
               :items="columnItems"
               :on-select="(id: string) => table.getColumn(id)?.toggleVisibility()"
@@ -1049,7 +1091,7 @@ const columnItems = computed<DropdownItem[]>(() =>
           </div>
 
           <!-- 表示形式の切り替え。既定は List -->
-          <div class="flex items-center gap-1 border-b" role="tablist" aria-label="表示形式">
+          <div class="flex items-center gap-1" role="tablist" aria-label="表示形式">
             <button
               v-for="option in VIEW_OPTIONS"
               :id="`task-list-view-${option.value}`"
@@ -1057,11 +1099,11 @@ const columnItems = computed<DropdownItem[]>(() =>
               type="button"
               role="tab"
               :aria-selected="view === option.value"
-              class="-mb-px flex items-center gap-1.5 border-b-2 px-2.5 py-1.5 text-sm transition-colors"
+              class="flex h-8 items-center gap-1.5 rounded-full px-3.5 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground motion-reduce:transition-none"
               :class="
                 view === option.value
-                  ? 'border-foreground font-semibold text-foreground'
-                  : 'border-transparent text-muted-foreground hover:text-foreground'
+                  ? 'bg-soft font-semibold text-foreground'
+                  : 'font-medium text-muted-foreground hover:bg-accent hover:text-foreground'
               "
               @click="view = option.value"
             >
@@ -1122,8 +1164,15 @@ const columnItems = computed<DropdownItem[]>(() =>
             @update:group="setTaskGroup"
           />
 
-          <!-- スクロールするテーブル領域（ツールバーとページネーションは固定） -->
-          <div ref="taskListScroller" class="min-h-0 flex-1 overflow-y-auto">
+          <!-- スクロールするテーブル領域（ツールバーとページネーションは固定）。
+               isolate で重なりをこの中に閉じる。閉じないと、貼り付く見出し（z-20）が上の絞り込みのメニューの上に出る -->
+          <!-- 左右に 8px 広げる: スクロール領域は横も切るので、端に付く操作のフォーカスの輪と見出しの帯が欠ける -->
+          <!-- 狭い画面ではここをスクロール領域にしない（ページ全体がスクロールする。+Layout.vue）。
+               領域のままだと、貼り付く見出しがスクロールしないこの箱を基準にして貼り付かない -->
+          <div
+            ref="taskListScroller"
+            class="isolate -mx-2 min-h-0 flex-1 px-2 min-[769px]:overflow-y-auto"
+          >
             <div v-if="queryErrors" role="alert" class="p-4 text-sm">
               <p v-for="(error, index) in queryErrors" :key="index">
                 {{ describeTaskQueryError(error) }}
@@ -1136,6 +1185,20 @@ const columnItems = computed<DropdownItem[]>(() =>
             >
               条件に合うタスクはありません
             </p>
+            <!-- 何も無いときは空のステータスを並べず、最初の 1 件を作る導線を大きく出す -->
+            <div
+              v-else-if="isListEmpty"
+              class="grid justify-items-center gap-3 pt-18 text-center"
+              data-task-list-empty
+            >
+              <p class="text-[36px] leading-[1.3] font-normal text-balance text-foreground">
+                タスクはまだありません
+              </p>
+              <p class="text-(--koyori-color-text-secondary)">
+                最初のタスクを作って、進み具合を見えるようにしましょう。
+              </p>
+              <Button label="タスクを作る" @click="isCreateDialogOpen = true" />
+            </div>
             <!-- List 表示: ステータスごとに並べる（既定） -->
             <TaskGroupedList
               v-else-if="isListView"
