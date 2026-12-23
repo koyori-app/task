@@ -26,7 +26,7 @@ use common::error::AppError;
 use entity::review_findings::{FindingSeverity, FindingState};
 use entity::{
     forge_integrations, forge_pull_requests, forge_repositories, project_statuses, projects,
-    review_findings, reviews, tasks, tenant_members,
+    review_findings, reviews, tasks, tenant_members, users,
 };
 use payload::reviews::{ReviewGate, ReviewedPullRequest};
 
@@ -1804,6 +1804,42 @@ pub async fn reviewer_ids_at_head<C: ConnectionTrait>(
         .into_tuple()
         .all(db)
         .await
+}
+
+/// 本人名義で自動で出すレビューの操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoReviewAction {
+    /// 承認（取り消された承認の再承認も含む）
+    Approve,
+    /// 新規の変更要求と承認の取り消し
+    RequestChanges,
+}
+
+/// `ids` のうち、`action` を自動で行う設定が有効な人の ID。
+///
+/// 見つからない人（消された利用者など）は含めない。DB エラーはそのまま返す
+/// （呼び出し側は設定を確かめられない人に投稿しない）。
+pub async fn enabled_reviewers<C: ConnectionTrait>(
+    db: &C,
+    ids: &[Uuid],
+    action: AutoReviewAction,
+) -> Result<HashSet<Uuid>, sea_orm::DbErr> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let column = match action {
+        AutoReviewAction::Approve => users::Column::ReviewAutoApprove,
+        AutoReviewAction::RequestChanges => users::Column::ReviewAutoRequestChanges,
+    };
+    let enabled: Vec<Uuid> = users::Entity::find()
+        .filter(users::Column::Id.is_in(ids.iter().copied()))
+        .filter(column.eq(true))
+        .select_only()
+        .column(users::Column::Id)
+        .into_tuple()
+        .all(db)
+        .await?;
+    Ok(enabled.into_iter().collect())
 }
 
 /// High / Medium の未解決指摘を含むラウンドを出したレビュワー（重複なし、head は問わない）。

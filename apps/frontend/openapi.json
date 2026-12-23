@@ -46552,6 +46552,14 @@
             "type": ["boolean", "null"],
             "description": "開発者モード。省略したら変更しない。"
           },
+          "review_auto_approve": {
+            "type": ["boolean", "null"],
+            "description": "自動承認。省略したら変更しない。"
+          },
+          "review_auto_request_changes": {
+            "type": ["boolean", "null"],
+            "description": "自動の変更要求。省略したら変更しない。"
+          },
           "username": {
             "type": ["string", "null"],
             "format": "username"
@@ -47035,6 +47043,14 @@
           },
           "is_suspended": {
             "type": "boolean"
+          },
+          "review_auto_approve": {
+            "type": "boolean",
+            "description": "レビューがマージ可のとき、本人名義で自動承認する（再承認も含む）。"
+          },
+          "review_auto_request_changes": {
+            "type": "boolean",
+            "description": "未解決の High / Medium があるとき、本人名義で自動で変更を要求し、承認を取り消す。"
           },
           "totp_enabled": {
             "type": "boolean"

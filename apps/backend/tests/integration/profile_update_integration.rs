@@ -1,6 +1,7 @@
 // テストケースの一覧（docs/dev/features/account-settings.md から移した）
 // - 更新と永続化、省略項目を壊さないこと、`clear_avatar_url`、空 PATCH、スキーム拒否、長さ制限、未ログイン拒否、Bearer 拒否
 // - 開発者モードの切り替えと監査ログ、同じ値・省略で変えないこと、アバターを消さないこと、未ログイン・PAT・型違いの拒否
+// - レビューの自動化設定（両既定・片方ずつ・同時・省略・null・同値・別利用者への非干渉・監査）と拒否
 
 use crate::common::{TestApp, insert_tenant};
 use axum::http::StatusCode;
@@ -464,6 +465,175 @@ async fn rejects_developer_mode_change_without_session_or_with_bad_type() {
         me_json(&app).await["developer_mode"],
         false,
         "拒否された要求で値は変わらない"
+    );
+
+    app.cleanup_user(user.id).await;
+}
+
+/// レビューの自動化設定（TASK-685）: 既定は両方有効。片方ずつ・同時に切り替わり、
+/// 省略・null・同値では変わらず、監査ログには差のあった列だけが残る。別の利用者には影響しない。
+#[tokio::test]
+async fn toggles_review_automation_and_records_audit() {
+    let mut app = TestApp::new().await;
+
+    let user = app.insert_user(false, false).await;
+    let other = app.insert_user(false, false).await;
+    app.reset_session_client();
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+
+    let me = me_json(&app).await;
+    assert_eq!(me["review_auto_approve"], true, "既定は有効");
+    assert_eq!(me["review_auto_request_changes"], true, "既定は有効");
+    let audits_before = profile_audit_count(&app, user.id).await;
+
+    // 片方だけ OFF
+    let res = app
+        .patch_json_with_session(
+            "/v1/auth/me",
+            serde_json::json!({ "review_auto_approve": false }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.json::<serde_json::Value>().await.expect("patch body");
+    assert_eq!(body["review_auto_approve"], false);
+    assert_eq!(body["review_auto_request_changes"], true);
+    let after = me_json(&app).await;
+    assert_eq!(after["review_auto_approve"], false, "DB に永続化されている");
+    assert_eq!(after["review_auto_request_changes"], true);
+    assert_eq!(profile_audit_count(&app, user.id).await, audits_before + 1);
+    let audit = audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("user.profile.update"))
+        .filter(audit_logs::Column::ActorId.eq(Some(user.id)))
+        .one(&app.state.db)
+        .await
+        .expect("query profile audit log")
+        .expect("profile audit log row");
+    assert_eq!(
+        audit.metadata.expect("metadata")["changed_fields"],
+        serde_json::json!(["review_auto_approve"])
+    );
+
+    // 両方を同時に切り替える（承認は戻し、変更要求は止める）
+    let res = app
+        .patch_json_with_session(
+            "/v1/auth/me",
+            serde_json::json!({
+                "review_auto_approve": true,
+                "review_auto_request_changes": false,
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.json::<serde_json::Value>().await.expect("patch body");
+    assert_eq!(body["review_auto_approve"], true);
+    assert_eq!(body["review_auto_request_changes"], false);
+    let after = me_json(&app).await;
+    assert_eq!(after["review_auto_approve"], true);
+    assert_eq!(after["review_auto_request_changes"], false);
+    assert_eq!(profile_audit_count(&app, user.id).await, audits_before + 2);
+    let logs = audit_logs::Entity::find()
+        .filter(audit_logs::Column::Action.eq("user.profile.update"))
+        .filter(audit_logs::Column::ActorId.eq(Some(user.id)))
+        .all(&app.state.db)
+        .await
+        .expect("query audit logs");
+    assert_eq!(
+        logs[logs.len() - 1].metadata.as_ref().expect("metadata")["changed_fields"],
+        serde_json::json!(["review_auto_approve", "review_auto_request_changes"])
+    );
+
+    // 省略・null・同値では変わらず、監査ログも増えない
+    for body in [
+        serde_json::json!({ "bio": "x" }),
+        serde_json::json!({ "review_auto_approve": null, "review_auto_request_changes": null }),
+        serde_json::json!({ "review_auto_approve": true }),
+        serde_json::json!({ "review_auto_request_changes": false }),
+    ] {
+        let res = app
+            .patch_json_with_session("/v1/auth/me", body.clone())
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{body}");
+    }
+    let after = me_json(&app).await;
+    assert_eq!(after["review_auto_approve"], true, "省略・null で変えない");
+    assert_eq!(
+        after["review_auto_request_changes"], false,
+        "省略・null で変えない"
+    );
+    assert_eq!(
+        profile_audit_count(&app, user.id).await,
+        audits_before + 3,
+        "同値・null の再送では監査ログを増やさない（bio の変更の 1 件だけ増える）"
+    );
+
+    // 別の利用者には影響しない
+    let other_row = users::Entity::find_by_id(other.id)
+        .one(&app.state.db)
+        .await
+        .expect("find other")
+        .expect("other row");
+    assert!(other_row.review_auto_approve);
+    assert!(other_row.review_auto_request_changes);
+
+    app.cleanup_user(user.id).await;
+    app.cleanup_user(other.id).await;
+}
+
+/// レビューの設定を変えられるのは本人のセッションだけ。未ログイン・PAT・型違いは拒否し、
+/// 値も監査ログも変えない。
+#[tokio::test]
+async fn rejects_review_automation_change_without_session_or_with_bad_type() {
+    let mut app = TestApp::new().await;
+
+    let user = app.insert_user(false, false).await;
+    let tenant_id = insert_tenant(&app.state.db, user.id).await;
+    let pat = app
+        .insert_pat(user.id, tenant_id, vec![Scope::WriteTask], None)
+        .await;
+    let body = serde_json::json!({
+        "review_auto_approve": false,
+        "review_auto_request_changes": false,
+    });
+
+    app.reset_session_client();
+    let anonymous = app
+        .patch_json_with_session("/v1/auth/me", body.clone())
+        .await;
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    let by_pat = reqwest::Client::new()
+        .patch(format!("{}/v1/auth/me", app.base_url()))
+        .bearer_auth(&pat)
+        .json(&body)
+        .send()
+        .await
+        .expect("pat request");
+    assert_eq!(by_pat.status(), StatusCode::FORBIDDEN);
+
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let bad_type = app
+        .patch_json_with_session(
+            "/v1/auth/me",
+            serde_json::json!({ "review_auto_approve": "yes" }),
+        )
+        .await;
+    assert_eq!(bad_type.status(), StatusCode::BAD_REQUEST);
+
+    let me = me_json(&app).await;
+    assert_eq!(
+        me["review_auto_approve"], true,
+        "拒否された要求で値は変わらない"
+    );
+    assert_eq!(
+        me["review_auto_request_changes"], true,
+        "拒否された要求で値は変わらない"
+    );
+    assert_eq!(
+        profile_audit_count(&app, user.id).await,
+        0,
+        "拒否された要求は監査に残さない"
     );
 
     app.cleanup_user(user.id).await;

@@ -34,6 +34,14 @@ pub struct UserResponse {
     #[serde(default)]
     #[schema(required = false)]
     pub developer_mode: bool,
+    /// レビューがマージ可のとき、本人名義で自動承認する（再承認も含む）。
+    #[serde(default = "default_true")]
+    #[schema(required = false)]
+    pub review_auto_approve: bool,
+    /// 未解決の High / Medium があるとき、本人名義で自動で変更を要求し、承認を取り消す。
+    #[serde(default = "default_true")]
+    #[schema(required = false)]
+    pub review_auto_request_changes: bool,
 }
 
 /// 他リソースのレスポンスに埋め込む軽量なユーザー情報
@@ -122,6 +130,8 @@ impl From<entity::users::Model> for UserResponse {
             totp_enabled: model.totp_enabled,
             has_password: model.password_hash.is_some(),
             developer_mode: model.developer_mode,
+            review_auto_approve: model.review_auto_approve,
+            review_auto_request_changes: model.review_auto_request_changes,
         }
     }
 }
@@ -163,6 +173,10 @@ pub struct UpdateProfileRequest {
     pub clear_avatar_url: bool,
     /// 開発者モード。省略したら変更しない。
     pub developer_mode: Option<bool>,
+    /// 自動承認。省略したら変更しない。
+    pub review_auto_approve: Option<bool>,
+    /// 自動の変更要求。省略したら変更しない。
+    pub review_auto_request_changes: Option<bool>,
 }
 
 /// `membership` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。
@@ -183,6 +197,8 @@ mod tests {
             avatar_url: avatar_url.map(str::to_owned),
             clear_avatar_url,
             developer_mode: None,
+            review_auto_approve: None,
+            review_auto_request_changes: None,
         }
     }
 
@@ -202,6 +218,14 @@ mod tests {
         });
         let user: UserResponse = serde_json::from_value(json).unwrap();
         assert!(!user.developer_mode);
+        assert!(
+            user.review_auto_approve,
+            "旧応答では自動承認を有効として読む"
+        );
+        assert!(
+            user.review_auto_request_changes,
+            "旧応答では自動の変更要求を有効として読む"
+        );
     }
 
     #[test]
@@ -242,6 +266,11 @@ mod tests {
 /// 種別を返さない旧 API の利用者は人として読む。
 pub(crate) fn default_account_kind() -> OrUnknown<AccountKind> {
     AccountKind::Human.into()
+}
+
+/// レビューの設定を返さない旧 API の利用者は、既定どおり両方有効として読む。
+fn default_true() -> bool {
+    true
 }
 
 #[cfg(test)]
