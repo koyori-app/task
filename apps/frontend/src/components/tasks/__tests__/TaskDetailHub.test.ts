@@ -654,6 +654,29 @@ describe('TaskDetailHub', () => {
     expect(wrapper.text()).toContain('30%');
   });
 
+  // 完了にすると進捗が自動で 100 になる。欄を開いている間にそれが届いた場合
+  it.each([
+    { name: '入力していなければ、開いたときの進捗を送り返さない', typed: null, sent: undefined },
+    { name: '対照: 入力した値は送る', typed: '50', sent: [[50]] },
+  ])('進捗の欄を開いている間に進捗が 100 へ変わる: $name', async ({ typed, sent }) => {
+    const wrapper = mount(TaskDetailHub, {
+      props: { task, projectKey: 'TEST', statuses: [], statusId: task.status_id },
+    });
+
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '30%')!
+      .trigger('click');
+    const progressInput = wrapper.get('input[aria-label="進捗率"]');
+    if (typed !== null) await progressInput.setValue(typed);
+    await wrapper.setProps({ task: { ...task, progress_pct: 100 } });
+    await progressInput.trigger('blur');
+
+    expect(wrapper.emitted('save:progress_pct')).toEqual(sent);
+    expect(wrapper.find('input[aria-label="進捗率"]').exists()).toBe(false);
+    expect(wrapper.text()).toContain('100%');
+  });
+
   it('emits delete-request when the kebab menu delete item is selected', async () => {
     const wrapper = mount(TaskDetailHub, {
       props: {
