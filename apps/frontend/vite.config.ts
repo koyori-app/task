@@ -24,6 +24,15 @@ const dirname =
 
 dotenv.config({ path: path.resolve(dirname, '.env'), quiet: true });
 
+// 添付の PDF のプレビューを実ブラウザで撃つ project（pdf-browser）の対象。コンマ区切りで選ぶ。
+// 例: PDF_PREVIEW_BROWSERS=chromium,firefox,webkit
+const pdfPreviewBrowsers = (process.env.PDF_PREVIEW_BROWSERS ?? 'chromium')
+  .split(',')
+  .map((name) => name.trim())
+  .filter((name): name is 'chromium' | 'firefox' | 'webkit' =>
+    ['chromium', 'firefox', 'webkit'].includes(name),
+  );
+
 const coderAllowedHost = buildEnv.CODER_AGENT_URL
   ? `.${new URL(buildEnv.CODER_AGENT_URL).hostname}`
   : undefined;
@@ -251,6 +260,29 @@ export default defineConfig(({ command }) => ({
             '../../.github/scripts/**/*.{test,spec}.mts',
           ],
           globals: true,
+        },
+      },
+      {
+        // 実ブラウザで、添付の PDF が描かれることと、PDF を名乗る別の物が文書として開かれぬことを検める。
+        // unit と同じく、root の vike や tailwind の plugin は持ち込まず、自前の plugin と alias だけで組む
+        extends: false,
+        plugins: [vue()],
+        resolve: {
+          alias: {
+            '@/sentry.browser.config': path.resolve(dirname, 'sentry.browser.config.ts'),
+            '#': path.resolve(dirname, 'server'),
+            '@': path.resolve(dirname, 'src'),
+          },
+        },
+        test: {
+          name: 'pdf-browser',
+          include: ['src/**/*.browser.ts'],
+          browser: {
+            enabled: true,
+            headless: true,
+            provider: playwright({}),
+            instances: pdfPreviewBrowsers.map((browser) => ({ browser })),
+          },
         },
       },
       {

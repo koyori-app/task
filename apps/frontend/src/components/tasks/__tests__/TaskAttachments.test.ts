@@ -4,6 +4,20 @@ import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
 import TaskAttachments from '../TaskAttachments.vue';
 
+// 描く部品は pdf.js を読み込むので、この試験では受け取ったバイト数を出すだけの物に替える
+vi.mock('../PdfPreview.vue', async () => {
+  const { defineComponent, h } = await import('vue');
+  return {
+    default: defineComponent({
+      name: 'PdfPreview',
+      props: { data: { type: ArrayBuffer, required: true }, name: { type: String, default: '' } },
+      setup(props) {
+        return () => h('div', { 'data-pdf-preview': String(props.data.byteLength) });
+      },
+    }),
+  };
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -109,8 +123,8 @@ describe('TaskAttachments', () => {
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview');
   });
 
-  it('loads PDFs in a sandbox and rejects non-PDF content', async () => {
-    let valid = true;
+  it('renders PDFs from their bytes without opening them as a document, and rejects non-PDF content', async () => {
+    let body = '%PDF-1.4\n';
     vi.stubGlobal('fetch', async (request: Request | string) => {
       const url = typeof request === 'string' ? request : request.url;
       if (url.endsWith('/attachments')) {
@@ -128,7 +142,7 @@ describe('TaskAttachments', () => {
           ],
         });
       }
-      return new Response(valid ? '%PDF-1.4\n' : '<script>alert(1)</script>');
+      return new Response(body);
     });
     const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
     vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
@@ -140,20 +154,39 @@ describe('TaskAttachments', () => {
     const dialog = wrapper.get('dialog').element as HTMLDialogElement;
     dialog.showModal = vi.fn();
     dialog.close = vi.fn();
+    const openPdf = async () => {
+      await wrapper.get('button[title="spec.pdf をプレビュー"]').trigger('click');
+      await flushPromises();
+    };
+    // PDF をどんな形でも文書として開かぬこと。blob の URL を作らず、文書を開く要素も出さぬ
+    const expectNotOpenedAsDocument = () => {
+      expect(createObjectURL).not.toHaveBeenCalled();
+      expect(wrapper.find('dialog iframe').exists()).toBe(false);
+      expect(wrapper.find('dialog object').exists()).toBe(false);
+      expect(wrapper.find('dialog embed').exists()).toBe(false);
+      expect(wrapper.find('dialog script').exists()).toBe(false);
+    };
 
-    await wrapper.get('button[title="spec.pdf をプレビュー"]').trigger('click');
-    await flushPromises();
-    expect(wrapper.get('dialog iframe').attributes('sandbox')).toBe('');
-    expect(createObjectURL).toHaveBeenCalledOnce();
+    await openPdf();
+    expect(wrapper.get('dialog [data-pdf-preview]').attributes('data-pdf-preview')).toBe('9');
+    expectNotOpenedAsDocument();
 
+    // 先頭が %PDF- でない物は、描く部品へ渡さず断る
     await wrapper.get('button[aria-label="プレビューを閉じる"]').trigger('click');
-    valid = false;
-    await wrapper.get('button[title="spec.pdf をプレビュー"]').trigger('click');
-    await flushPromises();
+    body = '<script>alert(1)</script>';
+    await openPdf();
     expect(wrapper.get('dialog [role="alert"]').text()).toContain(
       'PDF ファイルとして表示できません',
     );
-    expect(wrapper.find('dialog iframe').exists()).toBe(false);
+    expect(wrapper.find('dialog [data-pdf-preview]').exists()).toBe(false);
+    expectNotOpenedAsDocument();
+
+    // 先頭だけ %PDF- で中身が HTML の物も、文書としては開かれぬ（バイト列として描く部品へ渡るだけ）
+    await wrapper.get('button[aria-label="プレビューを閉じる"]').trigger('click');
+    body = '%PDF-1.4\n<html><script>alert(1)</script></html>';
+    await openPdf();
+    expect(wrapper.find('dialog [data-pdf-preview]').exists()).toBe(true);
+    expectNotOpenedAsDocument();
   });
 
   it('does not upload without the matching project folder', async () => {

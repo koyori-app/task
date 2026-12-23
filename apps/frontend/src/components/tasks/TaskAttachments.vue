@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { Download, File as FileIcon, FileImage, FileText, X } from '@lucide/vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 
 import { Button, Dialog } from '@koyori-app/ui-vue';
 import UserAvatar from '@/components/UserAvatar.vue';
+import PdfPreview from './PdfPreview.vue';
 import type { components } from '@/generated/api';
 import { fetchClient } from '@/lib/api-vue-query';
 
@@ -91,6 +92,8 @@ const previewDialog = ref<HTMLDialogElement | null>(null);
 const previewFile = ref<Attachment | null>(null);
 const previewMode = ref<PreviewMode | null>(null);
 const previewUrl = ref<string | null>(null);
+// PDF は URL にせず、中身のバイト列だけを持つ（文書として開かぬ）
+const previewPdf = shallowRef<ArrayBuffer | null>(null);
 const previewText = ref('');
 const previewLoading = ref(false);
 const previewError = ref<string | null>(null);
@@ -115,6 +118,7 @@ function clearPreview() {
   previewController = null;
   if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
   previewUrl.value = null;
+  previewPdf.value = null;
   previewFile.value = null;
   previewMode.value = null;
   previewText.value = '';
@@ -179,11 +183,12 @@ async function openPreview(file: Attachment) {
       const content = await blob.text();
       if (controller.signal.aborted) return;
       previewText.value = content;
+    } else if (mode === 'pdf') {
+      const data = await blob.arrayBuffer();
+      if (controller.signal.aborted) return;
+      previewPdf.value = data;
     } else {
-      previewUrl.value =
-        mode === 'pdf'
-          ? URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }))
-          : imageBlobUrl(file, blob);
+      previewUrl.value = imageBlobUrl(file, blob);
     }
   } catch (error) {
     if (!controller.signal.aborted) {
@@ -579,12 +584,10 @@ async function removeAttachment(attachmentId: string) {
         :alt="previewFile?.name"
         class="mx-auto max-h-[75vh] max-w-full object-contain"
       />
-      <iframe
-        v-else-if="previewMode === 'pdf' && previewUrl"
-        :src="previewUrl"
-        :title="previewFile?.name"
-        sandbox=""
-        class="h-[75vh] w-full"
+      <PdfPreview
+        v-else-if="previewMode === 'pdf' && previewPdf"
+        :data="previewPdf"
+        :name="previewFile?.name"
       />
       <pre
         v-else-if="previewMode === 'text'"
