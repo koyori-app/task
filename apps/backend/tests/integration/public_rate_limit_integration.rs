@@ -190,6 +190,43 @@ async fn anonymous_limit_is_sixty_per_ip_and_shared_across_public_endpoints() {
 }
 
 #[tokio::test]
+async fn missing_public_lookup_targets_still_count_against_the_anonymous_limit() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client");
+    let ip = random_test_ip();
+
+    // 存在しない display_id と、形式の不正なタスク参照も 1 要求として数える。
+    for index in 0..30 {
+        let path = format!("/v1/public/missing-{index}/projects/NOPE");
+        let res = get_with_ip(&client, app.base_url(), &path, &ip).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "lookup {index}");
+    }
+    for index in 0..30 {
+        let path = format!("/v1/public/{}/tasks/not-a-ref", fx.display_id);
+        let res = get_with_ip(&client, app.base_url(), &path, &ip).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "task ref {index}");
+    }
+    let over = get_with_ip(
+        &client,
+        app.base_url(),
+        &format!("/v1/public/{}/projects/{}", fx.display_id, fx.project_key),
+        &ip,
+    )
+    .await;
+    assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        over.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+}
+
+#[tokio::test]
 async fn concurrent_requests_stop_exactly_at_the_limit() {
     let mut app = TestApp::new().await;
     let fx = setup(&mut app).await;

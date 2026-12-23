@@ -163,6 +163,10 @@ impl ApiClient {
     /// 行き先のテナントの slug。名前で指したならその slug、無ければ `GET /v1/tenants` で引く。
     /// `read:tenant` が無い（403）か一覧に無ければ `None`。ほかの失敗は返す。
     pub(crate) async fn tenant_slug(&self) -> Result<Option<String>> {
+        if self.anonymous {
+            // 匿名では tenant_id が display_id そのもの。認証の要る一覧は引かない
+            return Ok(Some(self.display_tenant().to_string()));
+        }
         if let Some(slug) = &self.tenant_slug {
             return Ok(Some(slug.clone()));
         }
@@ -336,6 +340,10 @@ impl ApiClient {
     /// 明示 tenant で 403 を受けたら、tenant を外す案内を 1 行添える。
     /// 自動解決した tenant はトークンの束縛先そのものなので添えない
     fn http_error(&self, status: StatusCode, body: &str) -> CliError {
+        // 匿名は資格情報を送っていない。401 は「公開されていないか、対象が無い」の 5 にする
+        if self.anonymous && status == StatusCode::UNAUTHORIZED {
+            return CliError::not_found("Resource not found or is no longer public");
+        }
         let mut err = CliError::http(status.as_u16(), body);
         if let (StatusCode::FORBIDDEN, Some(source)) = (status, &self.tenant_source) {
             err.message = format!("{}\n{}", err.message, source.forbidden_hint());

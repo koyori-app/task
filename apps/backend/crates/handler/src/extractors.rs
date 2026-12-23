@@ -431,7 +431,12 @@ pub enum ReadCredentials {
 
 impl ReadCredentials {
     /// 表示用 ID を引く前に、認証失敗（401）と scope（403）だけを見る。
-    pub fn check_read_preconditions(&self, scopes: &[Scope]) -> Result<(), AppError> {
+    /// 匿名はここで回数制限を数える（逆引きの 404 も上限に数えるため）。
+    pub async fn check_read_preconditions(
+        &self,
+        state: &AppState,
+        scopes: &[Scope],
+    ) -> Result<(), AppError> {
         match self {
             Self::Authenticated(auth) => {
                 for scope in scopes {
@@ -440,8 +445,24 @@ impl ReadCredentials {
                 Ok(())
             }
             Self::Failed(_) => Err(AppError::Unauthorized),
-            Self::Anonymous { .. } => Ok(()),
+            Self::Anonymous { client_key } => {
+                service::public_access::try_acquire_public_read(&state.redis_client, client_key)
+                    .await
+            }
         }
+    }
+
+    /// [`Self::check_read_preconditions`] で数え済みの要求向け: 匿名の回数制限を重ねて数えない。
+    pub async fn authorize_read_scopes_prechecked(
+        &self,
+        state: &AppState,
+        tenant_id: Uuid,
+        project_id: Uuid,
+        scopes: &[Scope],
+        kind: service::access::ReadKind,
+    ) -> Result<service::access::ProjectRead, AppError> {
+        self.authorize_read_scopes_inner(state, tenant_id, project_id, scopes, kind, false)
+            .await
     }
 
     /// 認証済みなら scope と束縛を確かめ、service の読み取り認可へ渡す。
@@ -453,6 +474,19 @@ impl ReadCredentials {
         project_id: Uuid,
         scopes: &[Scope],
         kind: service::access::ReadKind,
+    ) -> Result<service::access::ProjectRead, AppError> {
+        self.authorize_read_scopes_inner(state, tenant_id, project_id, scopes, kind, true)
+            .await
+    }
+
+    async fn authorize_read_scopes_inner(
+        &self,
+        state: &AppState,
+        tenant_id: Uuid,
+        project_id: Uuid,
+        scopes: &[Scope],
+        kind: service::access::ReadKind,
+        count_anonymous: bool,
     ) -> Result<service::access::ProjectRead, AppError> {
         match self {
             Self::Authenticated(auth) => {
@@ -472,8 +506,13 @@ impl ReadCredentials {
                 Ok(read)
             }
             Self::Anonymous { client_key } => {
-                service::public_access::try_acquire_public_read(&state.redis_client, client_key)
+                if count_anonymous {
+                    service::public_access::try_acquire_public_read(
+                        &state.redis_client,
+                        client_key,
+                    )
                     .await?;
+                }
                 let read = service::access::authorize_project_read(
                     &state.db, None, tenant_id, project_id, kind,
                 )
@@ -559,6 +598,8 @@ impl FromRequestParts<AppState> for ReadCredentials {
                 }
                 Err(AuthError::Suspended) => Err(AuthError::Suspended.into_response()),
                 Err(AuthError::Internal(e)) => Err(AuthError::Internal(e).into_response()),
+                // BOT の PAT 束縛不整合は AuthUser と同じく 403 のまま返す
+                Err(AuthError::Forbidden) => Err(AuthError::Forbidden.into_response()),
                 Err(_) => Ok(Self::Failed(ReadFailure::Bearer)),
             };
         }

@@ -481,4 +481,4 @@ TASK_API_URL=https://task.example.com TASK_TENANT=acme task tasks list --project
 
 匿名で読めるのは、`tasks show` / `list` / `search` / `comments` / `pr list` / `relations list`、`projects show` / `statuses` / `labels`、`sprints list` / `show` / `burndown`、`review list` / `rounds` / `summary`、明示 `--project` 付きの `review pull-requests` である。`tasks show` は `KEY-N` なら公開の逆引きを直接読む。UUID のタスクにはプロジェクトのキーが要る。一覧の絞り込みのうち担当者名と種別名の解決は認証が要るため、匿名では送信前に終了コード 2 で止める。
 
-書き込みと、公開で読めないコマンドは、入力を読んだり API を呼んだりする前に終了コード 2 で止める。匿名で非公開・対象なしの応答は終了コード 5、認証に失敗した応答は終了コード 3、通信やサーバーの失敗は 1 である。トークンがあるときの挙動は変わらない。
+書き込みと、公開で読めないコマンドは、入力を読んだり API を呼んだりする前に終了コード 2 で止める。匿名で非公開・対象なしの応答と公開解除後の 401 は終了コード 5、トークンの認証に失敗した応答は終了コード 3、通信やサーバーの失敗は 1 である。トークンがあるときの挙動は変わらない。

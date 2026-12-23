@@ -298,7 +298,7 @@ impl Context {
                         runtime.api_url, runtime.api_url
                     )));
                 }
-                let Some((tenant, _)) = runtime.tenant.take() else {
+                let Some((tenant, tenant_source)) = runtime.tenant.take() else {
                     return Err(CliError::validation(
                         "Anonymous mode needs a tenant display_id: pass --tenant <display_id>, set TASK_TENANT, or put `tenant` in .koyori-task.yaml",
                     ));
@@ -308,7 +308,7 @@ impl Context {
                         "Anonymous mode needs a tenant display_id",
                     ));
                 }
-                runtime.tenant = Some((tenant, Source::Flag("--tenant")));
+                runtime.tenant = Some((tenant, tenant_source));
                 ApiClient::new(runtime)?.resolve_tenant().await
             }
         }

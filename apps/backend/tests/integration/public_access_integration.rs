@@ -4,9 +4,12 @@
 //! 匿名・認証済みの非所属者・所属者で比較する。設定 API の権限、個人プロジェクト、
 //! 公開逆引き、認証失敗と cookie の優先、no-store もここで固定する。
 
-use crate::common::{TestApp, TestTenantProject, TestUser, random_test_ip};
+use crate::common::{
+    TestApp, TestTenantProject, TestUser, execute_sql, insert_tenant, random_test_ip,
+    upload_drive_file,
+};
 use axum::http::StatusCode;
-use entity::{projects, scopes::Scope, tenants};
+use entity::{drive_folders, projects, scopes::Scope, tenants, users};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -632,5 +635,145 @@ async fn public_reads_are_not_stored() {
             .get("cache-control")
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
+    );
+}
+
+#[tokio::test]
+async fn a_bot_token_bound_to_another_tenant_keeps_403_on_public_reads() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    set_public(&mut app, &fx.owner, &fx.tp, true, true, false, false).await;
+
+    let bot_id = Uuid::new_v4();
+    users::ActiveModel {
+        id: Set(bot_id),
+        account_kind: Set(users::AccountKind::Bot),
+        bot_tenant_id: Set(Some(fx.tp.tenant_id)),
+        username: Set(format!("bot_{}", &bot_id.to_string()[..8])),
+        email: Set(format!("{bot_id}@bots.task.invalid")),
+        email_verified: Set(true),
+        password_hash: Set(None),
+        is_admin: Set(false),
+        is_suspended: Set(false),
+        sessions_revoked_at: Set(None),
+        totp_enabled: Set(false),
+        developer_mode: Set(false),
+        bio: Set(None),
+        avatar_url: Set(None),
+        avatar_storage_key: Set(None),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert bot");
+    let other_tenant = insert_tenant(&app.state.db, fx.stranger.id).await;
+    let token = app
+        .insert_pat(bot_id, other_tenant, vec![Scope::ReadApi], None)
+        .await;
+
+    let base = format!(
+        "/v1/tenants/{}/projects/{}",
+        fx.tp.tenant_id, fx.tp.project_id
+    );
+    let res = bearer_get(&app, &base, &token).await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn non_members_are_not_blocked_by_2fa_when_reading_public_content() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    let base = format!(
+        "/v1/tenants/{}/projects/{}",
+        fx.tp.tenant_id, fx.tp.project_id
+    );
+
+    // 添付付きの公開プロジェクトを用意する
+    app.reset_session_client();
+    app.login_session_no_content(&fx.owner.email, &fx.owner.password)
+        .await;
+    let root_folder = drive_folders::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set("project root".into()),
+        parent_id: Set(None),
+        tenant_id: Set(fx.tp.tenant_id),
+        project_id: Set(Some(fx.tp.project_id)),
+        created_by: Set(fx.owner.id),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert root folder");
+    let uploaded = upload_drive_file(
+        &app,
+        fx.tp.tenant_id,
+        Some(root_folder.id),
+        "spec.txt",
+        "text/plain",
+        b"public spec",
+    )
+    .await;
+    let file_id: Uuid = uploaded["id"].as_str().expect("file id").parse().unwrap();
+    assert_eq!(
+        app.post_json_with_session(
+            &format!("{base}/tasks/{}/attachments", fx.task_id),
+            json!({ "drive_file_id": file_id }),
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
+    set_public(&mut app, &fx.owner, &fx.tp, true, true, true, false).await;
+    execute_sql(
+        &app.state.db,
+        "UPDATE tenants SET require_2fa = true WHERE id = $1",
+        vec![fx.tp.tenant_id.into()],
+    )
+    .await;
+
+    // 所属者は 2FA 未設定なので拒否される（所属後の 2FA 拒否は維持）
+    let member_denied = app.get(&format!("{base}/tasks/{}", fx.task_id)).await;
+    assert_eq!(member_denied.status(), StatusCode::FORBIDDEN);
+    let member_body: Value = member_denied.json().await.expect("body");
+    assert_eq!(member_body["message"], "2fa-setup-required");
+    let member_file = app.get(&format!("/v1/drive/files/{file_id}/content")).await;
+    assert_eq!(member_file.status(), StatusCode::FORBIDDEN);
+    let member_file_body: Value = member_file.json().await.expect("body");
+    assert_eq!(member_file_body["message"], "2fa-setup-required");
+
+    // 非所属者には 2FA の強制を適用せず、公開なら読める（匿名と同じ）
+    app.reset_session_client();
+    app.login_session_no_content(&fx.stranger.email, &fx.stranger.password)
+        .await;
+    let stranger_ok = app.get(&format!("{base}/tasks/{}", fx.task_id)).await;
+    assert_eq!(stranger_ok.status(), StatusCode::OK);
+    let stranger_file = app.get(&format!("/v1/drive/files/{file_id}/content")).await;
+    assert_eq!(stranger_file.status(), StatusCode::OK);
+    let lookup = app
+        .get(&format!(
+            "/v1/public/{}/tasks/{}-{}",
+            fx.display_id, fx.project_key, fx.task_seq
+        ))
+        .await;
+    assert_eq!(lookup.status(), StatusCode::OK);
+
+    // 非公開なら元の所属拒否（2FA の強制設定を漏らさない）
+    execute_sql(
+        &app.state.db,
+        "UPDATE projects SET is_public = false WHERE id = $1",
+        vec![fx.tp.project_id.into()],
+    )
+    .await;
+    app.reset_session_client();
+    app.login_session_no_content(&fx.stranger.email, &fx.stranger.password)
+        .await;
+    let stranger_denied = app.get(&format!("{base}/tasks/{}", fx.task_id)).await;
+    assert_eq!(stranger_denied.status(), StatusCode::FORBIDDEN);
+    let body: Value = stranger_denied.json().await.expect("body");
+    assert_ne!(body["message"], "2fa-setup-required");
+    assert_eq!(
+        app.get(&format!("/v1/drive/files/{file_id}/content"))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
     );
 }

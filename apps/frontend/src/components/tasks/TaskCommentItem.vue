@@ -57,8 +57,6 @@ const props = defineProps<{
   profileHref?: (userId: string) => string;
   /** 絵文字リアクションの操作。渡さなければリアクションの UI を出さない */
   reactionController?: ReactionController;
-  /** 表示制限を変えられる人か（作成者かプロジェクト Admin 以上）。詳細の can_manage_visibility */
-  canManageVisibility?: boolean;
   /** 表示制限の変更が進行中 */
   visibilityPending?: boolean;
   /** 表示制限の変更。成功で true */
@@ -94,9 +92,8 @@ const isAuthor = computed(
 );
 const canDelete = computed(() => isAuthor.value || !!props.isTenantAdmin);
 
-const canManageVisibility = computed(
-  () => !!props.canManageVisibility && (isAuthor.value || !!props.isTenantAdmin),
-);
+// コメントの表示制限を変えられるのは投稿者本人かプロジェクト Admin 以上（API が判定して返す）
+const canManageVisibility = computed(() => props.comment.can_manage_visibility === true);
 const menuItems = computed(() => [
   ...(hasReactions.value ? [{ value: 'reactions', label: 'リアクションを見る' }] : []),
   ...(isAuthor.value ? [{ value: 'edit', label: 'コメントを編集' }] : []),

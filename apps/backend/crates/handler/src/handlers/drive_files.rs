@@ -50,12 +50,10 @@ async fn authorize_authenticated_file_content(
     auth_user: &AuthUser,
 ) -> Result<(), AppError> {
     auth_user.require_scope(Scope::ReadDrive)?;
-    // プロジェクトファイルの枝は所属判定（ensure_tenant_access）を通らずに通すので、2FA 強制をここで見る
-    auth_user.ensure_tenant_2fa(state, file.tenant_id).await?;
 
     // この経路は URL に tenant_id を含まず、ファイル ID だけで引く。テナントレベルファイル
     // （project_id が NULL）を無条件に許可すると、ID を知る第三者に内容が渡るため、
-    // ファイル自身の tenant_id に対してテナント境界を確認する。
+    // ファイル自身の tenant_id に対してテナント境界を確認する（2FA は所属の後で見る）。
     let Some(project_id) = file.project_id else {
         return auth_user
             .ensure_tenant_access(state, file.tenant_id, None)
@@ -69,7 +67,10 @@ async fn authorize_authenticated_file_content(
     // オーナー・プロジェクトに入れる人・フォルダ共有の受信者の順に見る。
     // 権限が無くても、公開添付として読めるなら許可する（元の 403 は保ったまま追加判定）
     match file_service::authorize_read(&state.db, file, auth_user.user_id).await {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            // プロジェクトファイルの枝は所属判定（ensure_tenant_access）を通らずに通すので、2FA 強制をここで見る
+            auth_user.ensure_tenant_2fa(state, file.tenant_id).await
+        }
         Err(AppError::Forbidden) => {
             if service::task_attachments::is_public_attachment(&state.db, file).await? {
                 Ok(())

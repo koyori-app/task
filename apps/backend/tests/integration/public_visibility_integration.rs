@@ -535,7 +535,7 @@ async fn public_attachments_follow_flags_and_task_visibility() {
     let mut app = TestApp::new().await;
     let fx = setup(&mut app).await;
     login(&mut app, &fx.owner).await;
-    let (task_id, _) = create_task(
+    let (task_id, task_seq) = create_task(
         &mut app,
         &fx,
         json!({ "title": "添付つきタスク", "status_id": fx.status_id }),
@@ -576,6 +576,18 @@ async fn public_attachments_follow_flags_and_task_visibility() {
     .await;
     let file_id: Uuid = uploaded["id"].as_str().expect("file id").parse().unwrap();
 
+    // テナント共通ファイル（project_id なし）も添付できるが、公開ではメタデータも出さない。
+    let common = upload_drive_file(
+        &app,
+        fx.tp.tenant_id,
+        None,
+        "customers.txt",
+        "text/plain",
+        b"secret list",
+    )
+    .await;
+    let common_id: Uuid = common["id"].as_str().expect("file id").parse().unwrap();
+
     for target in [task_id, hidden_task] {
         let attached = app
             .post_json_with_session(
@@ -585,6 +597,15 @@ async fn public_attachments_follow_flags_and_task_visibility() {
             .await;
         assert_eq!(attached.status(), StatusCode::CREATED);
     }
+    assert_eq!(
+        app.post_json_with_session(
+            &format!("{}/tasks/{task_id}/attachments", base(&fx)),
+            json!({ "drive_file_id": common_id }),
+        )
+        .await
+        .status(),
+        StatusCode::CREATED
+    );
 
     let content_path = format!("/v1/drive/files/{file_id}/content");
     let list_path = format!("{}/tasks/{task_id}/attachments", base(&fx));
@@ -618,6 +639,23 @@ async fn public_attachments_follow_flags_and_task_visibility() {
         detail["attachments"].as_array().expect("attachments").len(),
         1
     );
+    assert!(
+        !detail.to_string().contains(&common_id.to_string()),
+        "共通ファイルのメタデータは詳細にも出ない"
+    );
+    let lookup: Value = anon_json(
+        &app,
+        &format!(
+            "/v1/public/{}/tasks/{}-{task_seq}",
+            fx.display_id, fx.project_key
+        ),
+    )
+    .await;
+    assert_eq!(
+        lookup["attachments"].as_array().expect("attachments").len(),
+        1
+    );
+    assert!(!lookup.to_string().contains(&common_id.to_string()));
     let content = anon_get(&app, &content_path).await;
     assert_eq!(content.status(), StatusCode::OK);
     assert_eq!(content.text().await.expect("body"), "public spec");
@@ -644,4 +682,169 @@ async fn public_attachments_follow_flags_and_task_visibility() {
         anon_get(&app, &missing).await.status(),
         StatusCode::NOT_FOUND
     );
+    // 共通ファイルの本文も 404。
+    assert_eq!(
+        anon_get(&app, &format!("/v1/drive/files/{common_id}/content"))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn public_relations_parent_is_sanitized_and_hidden_parent_filter_matches_nothing() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    login(&mut app, &fx.owner).await;
+    let (grandparent, _) = create_task(
+        &mut app,
+        &fx,
+        json!({
+            "title": "隠れた祖父",
+            "status_id": fx.status_id,
+            "members_only": true
+        }),
+    )
+    .await;
+    let (parent, _) = create_task(
+        &mut app,
+        &fx,
+        json!({
+            "title": "公開の親",
+            "status_id": fx.status_id,
+            "parent_task_id": grandparent
+        }),
+    )
+    .await;
+    let (child, _) = create_task(
+        &mut app,
+        &fx,
+        json!({
+            "title": "公開の子",
+            "status_id": fx.status_id,
+            "parent_task_id": parent
+        }),
+    )
+    .await;
+    let (hidden_blocker, _) = create_task(
+        &mut app,
+        &fx,
+        json!({
+            "title": "隠れたブロッカー",
+            "status_id": fx.status_id,
+            "members_only": true
+        }),
+    )
+    .await;
+    let rel = app
+        .post_json_with_session(
+            &format!("{}/tasks/{parent}/relations", base(&fx)),
+            json!({ "target_task_id": hidden_blocker, "type": "blocked_by" }),
+        )
+        .await;
+    assert_eq!(rel.status(), StatusCode::CREATED);
+    enable_public(&mut app, &fx, false).await;
+
+    let relations: Value = anon_json(&app, &format!("{}/tasks/{child}/relations", base(&fx))).await;
+    assert_eq!(relations["parent"]["id"], parent.to_string());
+    assert!(relations["parent"]["parent_task_id"].is_null());
+    assert_eq!(
+        relations["parent"]["blockers"]
+            .as_array()
+            .expect("blockers")
+            .len(),
+        0
+    );
+    let text = relations.to_string();
+    assert!(!text.contains(&grandparent.to_string()));
+    assert!(!text.contains(&hidden_blocker.to_string()));
+
+    // 隠れた親の UUID を指定しても子は返らない。
+    let filtered: Value = anon_json(
+        &app,
+        &format!("{}/tasks?parent_task_id={grandparent}", base(&fx)),
+    )
+    .await;
+    assert_eq!(filtered["tasks"].as_array().expect("tasks").len(), 0);
+    let visible: Value = anon_json(
+        &app,
+        &format!("{}/tasks?parent_task_id={parent}", base(&fx)),
+    )
+    .await;
+    assert_eq!(visible["tasks"].as_array().expect("tasks").len(), 1);
+    assert_eq!(visible["tasks"][0]["id"], child.to_string());
+}
+
+#[tokio::test]
+async fn anonymous_assignee_filters_do_not_reveal_unknown_names() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    login(&mut app, &fx.owner).await;
+    create_task(
+        &mut app,
+        &fx,
+        json!({ "title": "公開タスク", "status_id": fx.status_id }),
+    )
+    .await;
+    enable_public(&mut app, &fx, false).await;
+
+    // 存在しない名前でも公開では 400 にせず 0 件。所属者には従来どおり 400。
+    let anon: Value = anon_json(&app, &format!("{}/tasks?q=assignee:nobody-here", base(&fx))).await;
+    assert_eq!(anon["tasks"].as_array().expect("tasks").len(), 0);
+    let owner = app
+        .get(&format!("{}/tasks?q=assignee:nobody-here", base(&fx)))
+        .await;
+    assert_eq!(owner.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn comment_visibility_permission_is_returned_per_comment() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    login(&mut app, &fx.owner).await;
+    let (task_id, _) = create_task(
+        &mut app,
+        &fx,
+        json!({ "title": "コメント権限のタスク", "status_id": fx.status_id }),
+    )
+    .await;
+    let owner_comment =
+        create_comment(&mut app, &fx, task_id, "オーナーのコメント", None, false).await;
+    login(&mut app, &fx.member).await;
+    let member_comment =
+        create_comment(&mut app, &fx, task_id, "メンバーのコメント", None, false).await;
+
+    let comments: Value = app
+        .get(&format!("{}/tasks/{task_id}/comments", base(&fx)))
+        .await
+        .json()
+        .await
+        .expect("member comments");
+    let find = |value: &Value, id: Uuid| -> bool {
+        value["comments"]
+            .as_array()
+            .expect("comments")
+            .iter()
+            .find(|c| c["id"] == id.to_string())
+            .expect("comment")["can_manage_visibility"]
+            .as_bool()
+            .expect("bool")
+    };
+    assert!(!find(&comments, owner_comment));
+    assert!(find(&comments, member_comment));
+
+    login(&mut app, &fx.owner).await;
+    let comments: Value = app
+        .get(&format!("{}/tasks/{task_id}/comments", base(&fx)))
+        .await
+        .json()
+        .await
+        .expect("owner comments");
+    assert!(find(&comments, owner_comment));
+    assert!(find(&comments, member_comment));
+
+    enable_public(&mut app, &fx, false).await;
+    let anon: Value = anon_json(&app, &format!("{}/tasks/{task_id}/comments", base(&fx))).await;
+    assert!(!find(&anon, owner_comment));
+    assert!(!find(&anon, member_comment));
 }

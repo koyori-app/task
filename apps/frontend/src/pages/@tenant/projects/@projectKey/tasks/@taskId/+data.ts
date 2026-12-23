@@ -68,11 +68,40 @@ const MAX_DESCRIPTION_LENGTH = 100_000;
 const SSR_FETCH_BUDGET_MS = 3000;
 
 const MESSAGES: Record<number, string> = {
-  401: 'このタスクは閲覧できません。',
-  403: 'このタスクは閲覧できません。',
+  401: 'このタスクを見るにはサインインが必要です。',
+  403: 'このアカウントでは閲覧できません。',
   404: 'このタスクは閲覧できません。',
   429: 'アクセスが集中しています。しばらくしてから再試行してください。',
 };
+
+function messageFor(status: number, detail?: string | null): string {
+  if (status === 403 && detail === 'account-suspended') {
+    return 'このアカウントは停止されています。';
+  }
+  return MESSAGES[status] ?? 'タスクを読み込めませんでした。';
+}
+
+async function errorFromResponse(route: TaskRoute, response: Response): Promise<ErrorData> {
+  const status = response.status;
+  let detail: string | null = null;
+  if (status === 403) {
+    try {
+      const body = (await response.json()) as { message?: unknown };
+      detail = typeof body.message === 'string' ? body.message : null;
+    } catch {
+      detail = null;
+    }
+  }
+  return {
+    mode: 'error',
+    route,
+    descriptionHtml: null,
+    descriptionSource: null,
+    resolved: null,
+    status,
+    message: messageFor(status, detail),
+  };
+}
 
 function isUuid(value: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
@@ -118,7 +147,7 @@ function errorData(route: TaskRoute, status: number): ErrorData {
     descriptionSource: null,
     resolved: null,
     status,
-    message: MESSAGES[status] ?? 'タスクを読み込めませんでした。',
+    message: messageFor(status),
   };
 }
 
@@ -221,7 +250,7 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
         signal,
       );
       if (!response.ok) {
-        return errorData(route, response.status);
+        return await errorFromResponse(route, response);
       }
       const publicAccess: PublicAccess = {
         attachments: response.headers.get('x-public-attachments') === 'true',
@@ -250,7 +279,7 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
       signal,
     );
     if (!projectResponse.ok) {
-      return errorData(route, projectResponse.status);
+      return await errorFromResponse(route, projectResponse);
     }
     const publicAccess: PublicAccess = {
       attachments: projectResponse.headers.get('x-public-attachments') === 'true',
@@ -263,7 +292,7 @@ export async function data(pageContext: PageContextServer): Promise<Data> {
       signal,
     );
     if (!taskResponse.ok) {
-      return errorData(route, taskResponse.status);
+      return await errorFromResponse(route, taskResponse);
     }
     const task = (await taskResponse.json()) as TaskDetail;
     const resolved: ResolvedTaskIds = {

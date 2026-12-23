@@ -1,6 +1,7 @@
 import { enhance, MiddlewareOrder, type UniversalMiddleware } from '@universal-middleware/core';
 
-const TASK_PATH = /^\/[^/]+\/projects\/[^/]+\/tasks\/[^/]+\/?$/;
+const TASK_PATH =
+  /^\/[^/]+\/projects\/[^/]+\/tasks\/[^/]+(?:\/|\/index\.pageContext\.json|\/index\.server\.pageContext\.json)?$/;
 
 /**
  * タスク詳細ページの HTML と遷移用データの応答に `Cache-Control: no-store` を付ける。

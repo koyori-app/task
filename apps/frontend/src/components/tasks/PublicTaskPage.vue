@@ -1,27 +1,21 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
-import { Alert, Button } from '@koyori-app/ui-vue';
+import { Alert } from '@koyori-app/ui-vue';
+import type { components } from '@/generated/api';
 import { publicClient } from '@/lib/api';
+import { lookup, toPlainText, type MentionTable } from '@/lib/comment-mention';
 import { collectPages } from '@/lib/cursor-pages';
+import { signInUrl } from '@/composables/useRedirectAfter';
 import type {
   ErrorData,
   PublicTaskData,
 } from '@/pages/@tenant/projects/@projectKey/tasks/@taskId/+data';
 
-type CommentThread = {
-  id: string;
-  user: { name: string };
-  body: string | null;
-  is_deleted: boolean;
-  replies: { id: string; user: { name: string }; body: string | null; is_deleted: boolean }[];
-};
-type Attachment = { id: string; drive_file_id: string; name?: string };
-type ReviewRow = {
-  id: string;
-  round: number;
-  summary?: string | null;
-  reviewer?: { name?: string };
-};
+type CommentThread = components['schemas']['CommentThread'];
+type Attachment = components['schemas']['TaskAttachmentResponse'];
+type ReviewedPullRequest = components['schemas']['ReviewedPullRequest'];
+type TaskForge = components['schemas']['TaskForgeResponse'];
+type TaskRelations = components['schemas']['TaskRelationsResponse'];
 
 const props = defineProps<{ data: PublicTaskData | ErrorData }>();
 
@@ -42,19 +36,37 @@ const descriptionText = computed(
 
 const statusName = ref<string | null>(null);
 const comments = ref<CommentThread[]>([]);
+const mentions = ref<MentionTable>({});
 const activities = ref<{ id: string; event_type: string; created_at: string }[]>([]);
-const relations = ref<{
-  subtasks: { id: string; title: string }[];
-  blocks: { task: { id: string; title: string } }[];
-  blocked_by: { task: { id: string; title: string } }[];
-} | null>(null);
+const relations = ref<TaskRelations | null>(null);
 const attachments = ref<Attachment[]>([]);
-const reviews = ref<ReviewRow[]>([]);
-const forge = ref<{
-  pull_requests: { id: string; number: number; title?: string | null; state: string }[];
-} | null>(null);
+const reviews = ref<ReviewedPullRequest[]>([]);
+const forge = ref<TaskForge | null>(null);
 const loadError = ref<string | null>(null);
+const loadErrorStatus = ref<number | null>(null);
 const loading = ref(false);
+
+// レビューはプロジェクト内の PR 集計なので、このタスクに結び付いた PR だけに絞る
+const taskReviews = computed(() => {
+  const prs = forge.value?.pull_requests ?? [];
+  return reviews.value.filter((review) =>
+    prs.some(
+      (pr) =>
+        pr.number === review.pr_number && review.repository === `${pr.repo_owner}/${pr.repo_name}`,
+    ),
+  );
+});
+
+const signInHref = computed(() =>
+  signInUrl(
+    `/${encodeURIComponent(props.data.route.tenant)}/projects/${encodeURIComponent(props.data.route.projectKey)}/tasks/${encodeURIComponent(props.data.route.taskId)}`,
+  ),
+);
+
+function plainBody(body: string | null | undefined): string {
+  if (!body) return '';
+  return toPlainText(body, (id) => lookup(mentions.value, id));
+}
 
 let controller: AbortController | null = null;
 let generation = 0;
@@ -63,10 +75,11 @@ function apiBase() {
   return import.meta.env.VITE_API_BASE ?? '/api';
 }
 
-function errorMessage(status: number): string {
+function errorMessage(status: number, detail?: string | null): string {
+  if (status === 403 && detail === 'account-suspended') return 'このアカウントは停止されています。';
   if (status === 404) return 'このタスクは閲覧できません。';
-  if (status === 401) return '認証が必要です。';
-  if (status === 403) return 'このタスクは閲覧できません。';
+  if (status === 401) return 'このタスクを見るにはサインインが必要です。';
+  if (status === 403) return 'このアカウントでは閲覧できません。';
   if (status === 429) return 'アクセスが集中しています。しばらくしてから再試行してください。';
   return 'タスクを読み込めませんでした。';
 }
@@ -77,6 +90,8 @@ function throwOnError(res: { error?: unknown; response?: Response }) {
 }
 
 async function load() {
+  // SSR 中は Node 側から匿名 API を叩かない（補足はクライアントでだけ読む）
+  if (import.meta.env.SSR) return;
   if (props.data.mode !== 'public') return;
   const current = ++generation;
   controller?.abort();
@@ -115,11 +130,14 @@ async function load() {
     throwOnError(statusRes);
     statusName.value =
       statusRes.data?.find((status) => status.id === task.value?.status_id)?.name ?? null;
-    comments.value = commentsRes.flatMap((page) => page.comments as CommentThread[]);
+    for (const page of commentsRes) {
+      Object.assign(mentions.value, page.mentions ?? {});
+    }
+    comments.value = commentsRes.flatMap((page) => page.comments);
     throwOnError(activitiesRes);
-    activities.value = (activitiesRes.data?.activities ?? []) as typeof activities.value;
+    activities.value = activitiesRes.data?.activities ?? [];
     throwOnError(relationsRes);
-    relations.value = (relationsRes.data ?? null) as unknown as typeof relations.value;
+    relations.value = relationsRes.data ?? null;
 
     if (publicAccess.value.attachments) {
       const attachmentRes = await publicClient.GET(
@@ -128,26 +146,29 @@ async function load() {
       );
       if (current !== generation) return;
       throwOnError(attachmentRes);
-      attachments.value = (attachmentRes.data?.attachments ?? []) as Attachment[];
+      attachments.value = attachmentRes.data?.attachments ?? [];
     }
     const forgeRes = await publicClient.GET(
       '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge',
       { params: { path }, signal },
     );
     if (current !== generation) return;
-    if (!forgeRes.error) forge.value = forgeRes.data as unknown as typeof forge.value;
+    if (!forgeRes.error) forge.value = forgeRes.data ?? null;
     if (publicAccess.value.reviews) {
       const reviewsRes = await publicClient.GET(
         '/v1/tenants/{tenant_id}/projects/{project_id}/reviews/pull-requests',
         { params: { path: { tenant_id: tenantId, project_id: projectId } }, signal },
       );
       if (current !== generation) return;
-      if (!reviewsRes.error) reviews.value = (reviewsRes.data ?? []) as unknown as ReviewRow[];
+      if (!reviewsRes.error) reviews.value = reviewsRes.data ?? [];
     }
   } catch (error) {
     if (current !== generation || signal.aborted) return;
-    const status = (error as { response?: Response } | null)?.response?.status ?? 0;
-    loadError.value = errorMessage(status);
+    const caught = error as { response?: Response; error?: { message?: unknown } } | null;
+    const status = caught?.response?.status ?? 0;
+    const detail = typeof caught?.error?.message === 'string' ? caught.error.message : null;
+    loadErrorStatus.value = status;
+    loadError.value = errorMessage(status, detail);
   } finally {
     if (current === generation) loading.value = false;
   }
@@ -163,6 +184,7 @@ watch(
   () => {
     controller?.abort();
     comments.value = [];
+    mentions.value = {};
     activities.value = [];
     relations.value = null;
     attachments.value = [];
@@ -170,6 +192,7 @@ watch(
     forge.value = null;
     statusName.value = null;
     loadError.value = null;
+    loadErrorStatus.value = null;
     void load();
   },
   { immediate: true },
@@ -188,8 +211,9 @@ function retry() {
 <template>
   <div v-if="data.mode === 'error'" class="mx-auto flex min-h-svh max-w-xl flex-col gap-4 p-6">
     <Alert :message="data.message" />
-    <div>
+    <div class="flex items-center gap-2">
       <button type="button" class="rounded border px-2 py-1 text-sm" @click="retry">再試行</button>
+      <a v-if="data.status === 401" class="text-sm underline" :href="signInHref">サインイン</a>
     </div>
   </div>
   <div v-else-if="task" class="mx-auto flex min-h-svh max-w-3xl flex-col gap-4 p-6">
@@ -203,6 +227,7 @@ function retry() {
     <div v-if="loadError" class="flex items-center gap-2">
       <Alert :message="loadError" />
       <button type="button" class="rounded border px-2 py-1 text-sm" @click="retry">再試行</button>
+      <a v-if="loadErrorStatus === 401" class="text-sm underline" :href="signInHref">サインイン</a>
     </div>
     <section v-if="descriptionHtml" class="kfm-content" v-html="descriptionHtml" />
     <section v-else-if="descriptionText" class="whitespace-pre-wrap text-sm">
@@ -229,11 +254,13 @@ function retry() {
       <ul v-for="thread in comments" :key="thread.id" class="flex flex-col gap-1 text-sm">
         <li>
           <strong>{{ thread.user.name }}</strong>
-          <p class="whitespace-pre-wrap">{{ thread.body }}</p>
+          <p v-if="thread.is_deleted" class="text-muted-foreground text-sm">削除されたコメント</p>
+          <p v-else class="whitespace-pre-wrap">{{ plainBody(thread.body) }}</p>
         </li>
         <li v-for="reply in thread.replies" :key="reply.id" class="ml-4 border-l pl-3">
           <strong>{{ reply.user.name }}</strong>
-          <p class="whitespace-pre-wrap">{{ reply.body }}</p>
+          <p v-if="reply.is_deleted" class="text-muted-foreground text-sm">削除されたコメント</p>
+          <p v-else class="whitespace-pre-wrap">{{ plainBody(reply.body) }}</p>
         </li>
       </ul>
     </section>
@@ -242,9 +269,9 @@ function retry() {
       <h2 class="font-medium">関連タスク</h2>
       <ul class="flex flex-col gap-1 text-sm">
         <li v-for="item in relations.subtasks" :key="item.id">{{ item.title }}</li>
-        <li v-for="item in relations.blocks" :key="`b-${item.task.id}`">{{ item.task.title }}</li>
-        <li v-for="item in relations.blocked_by" :key="`bb-${item.task.id}`">
-          {{ item.task.title }}
+        <li v-for="item in relations.blocks" :key="`b-${item.id}`">{{ item.title }}</li>
+        <li v-for="item in relations.blocked_by" :key="`bb-${item.id}`">
+          {{ item.title }}
         </li>
       </ul>
     </section>
@@ -258,10 +285,14 @@ function retry() {
       </ul>
     </section>
 
-    <section v-if="publicAccess.reviews && reviews.length" class="flex flex-col gap-2">
+    <section v-if="publicAccess.reviews && taskReviews.length" class="flex flex-col gap-2">
       <h2 class="font-medium">レビュー</h2>
       <ul class="flex flex-col gap-1 text-sm">
-        <li v-for="review in reviews" :key="review.id">R{{ review.round }}</li>
+        <li v-for="review in taskReviews" :key="`${review.repository}-${review.pr_number}`">
+          PR #{{ review.pr_number }}
+          {{ review.rounds > 0 ? `R${review.rounds}` : '-' }}
+          {{ review.pr_title ?? '' }}
+        </li>
       </ul>
     </section>
 

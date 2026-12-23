@@ -373,6 +373,7 @@ const dirty = computed(
     estimate.value !== '' ||
     progress.value !== '' ||
     priority.value !== 'Medium' ||
+    membersOnly.value ||
     taskTypeId.value !== '' ||
     selectedLabelIds.value.length > 0 ||
     !sameIds(selectedAssigneeIds.value, appliedAssigneeIds.value),
@@ -439,6 +440,7 @@ function resetForm() {
   estimate.value = '';
   progress.value = '';
   priority.value = 'Medium';
+  membersOnly.value = false;
   taskTypeId.value = '';
   selectedLabelIds.value = [];
   selectedAssigneeIds.value = [];

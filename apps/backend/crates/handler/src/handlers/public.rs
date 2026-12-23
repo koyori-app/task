@@ -59,11 +59,13 @@ pub async fn get_public_project(
     Path((display_id, key)): Path<(String, String)>,
 ) -> Result<Response, AppError> {
     let scopes = [Scope::ReadTenant, Scope::ReadProject];
-    credentials.check_read_preconditions(&scopes)?;
+    credentials
+        .check_read_preconditions(&state, &scopes)
+        .await?;
     let (tenant_id, project_id) =
         service::tasks::find_project_by_display_ids(&state.db, &display_id, &key).await?;
     let read = credentials
-        .authorize_read_scopes(&state, tenant_id, project_id, &scopes, ReadKind::Lookup)
+        .authorize_read_scopes_prechecked(&state, tenant_id, project_id, &scopes, ReadKind::Lookup)
         .await?;
     let project = service::projects::find_project(&state.db, tenant_id, project_id).await?;
     let response = service::project_responses::build_project_response(&state.db, project).await?;
@@ -95,12 +97,14 @@ pub async fn get_public_task(
     Path((display_id, task_ref)): Path<(String, String)>,
 ) -> Result<Response, AppError> {
     let scopes = [Scope::ReadTenant, Scope::ReadProject, Scope::ReadTask];
-    credentials.check_read_preconditions(&scopes)?;
+    credentials
+        .check_read_preconditions(&state, &scopes)
+        .await?;
     let (key, _) = split_display_task_ref(&task_ref)?;
     let (tenant_id, project_id) =
         service::tasks::find_project_by_display_ids(&state.db, &display_id, key).await?;
     let read = credentials
-        .authorize_read_scopes(&state, tenant_id, project_id, &scopes, ReadKind::Lookup)
+        .authorize_read_scopes_prechecked(&state, tenant_id, project_id, &scopes, ReadKind::Lookup)
         .await?;
     let task =
         service::tasks::resolve_public_task_by_key(&state.db, project_id, key, &task_ref).await?;

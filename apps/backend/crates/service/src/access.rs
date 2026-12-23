@@ -729,9 +729,8 @@ pub async fn authorize_project_read<C: DbConn>(
                     })
                 }
                 Err(err @ (AppError::Forbidden | AppError::ForbiddenDetail(_))) => {
-                    if snapshot.require_2fa && !subject.is_bot && !snapshot.satisfies_2fa {
-                        return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
-                    }
+                    // 2FA は所属が決まった後に見る。ここは所属で拒否された人なので、
+                    // 公開の判定へ進める（無関係な利用者へ強制設定を漏らさない）
                     let Some(row) = project_public_row(db, tenant_id, project_id).await? else {
                         // 逆引きは 404。通常 GET は元の 403（存在を隠す境界を維持する）。
                         return if kind == ReadKind::Lookup {

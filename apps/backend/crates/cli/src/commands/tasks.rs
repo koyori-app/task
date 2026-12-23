@@ -1751,6 +1751,7 @@ async fn fetch_comments(
     let mut segments = task_path(api, project_id, task_id);
     segments.push("comments".into());
     let mut cursor: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
     let mut comments = Vec::new();
     let mut mentions = payload::mentions::MentionMap::new();
     loop {
@@ -1763,8 +1764,13 @@ async fn fetch_comments(
         comments.extend(page.comments);
         mentions.extend(page.mentions);
         match next {
-            Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
-            _ => break,
+            Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+            Some(_) => {
+                return Err(CliError::new(
+                    "API returned a repeated cursor; aborting to avoid an infinite loop",
+                ));
+            }
+            None => break,
         }
     }
     Ok(CommentListResponse { comments, mentions })

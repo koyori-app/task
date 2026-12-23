@@ -165,6 +165,21 @@ pub async fn list_comments<C: DbConn>(
         }
     }
 
+    // 表示制限を変えられるのは投稿者本人かプロジェクト Admin 以上（set_visibility と同じ）
+    let viewer_id = read.user_id();
+    let is_project_admin = match viewer_id {
+        Some(user_id) => crate::project_members::project_admin_ground(
+            db,
+            read.tenant_id().into(),
+            project_id,
+            user_id,
+        )
+        .await?
+        .is_some(),
+        None => false,
+    };
+    let can_manage = |author_id: Uuid| viewer_id == Some(author_id) || is_project_admin;
+
     let comments = top_level
         .into_iter()
         .map(|parent| {
@@ -181,6 +196,7 @@ pub async fn list_comments<C: DbConn>(
                     is_deleted: reply.deleted_at.is_some(),
                     reactions: reactions_of(&reply),
                     members_only: reply.members_only,
+                    can_manage_visibility: can_manage(reply.user_id),
                 })
                 .collect();
             CommentThread {
@@ -193,6 +209,7 @@ pub async fn list_comments<C: DbConn>(
                 is_deleted: parent.deleted_at.is_some(),
                 reactions: reactions_of(&parent),
                 members_only: parent.members_only,
+                can_manage_visibility: can_manage(parent.user_id),
             }
         })
         .collect();

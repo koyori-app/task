@@ -526,7 +526,6 @@ function onDeleteDialogCancel(event: Event) {
             :deleting-comment-id="deletingCommentId"
             :delete-error="commentDeleteError"
             :delete-error-comment-id="deleteErrorCommentId"
-            :can-manage-visibility="canManageVisibility"
             :visibility-pending-id="visibilityCommentId"
             :visibility-error="commentVisibilityError"
             :on-set-comment-visibility="setCommentVisibility"

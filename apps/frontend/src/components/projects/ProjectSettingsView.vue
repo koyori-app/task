@@ -189,7 +189,11 @@ const sections = computed(() => {
   let list = props.canManage
     ? allSections
     : allSections.filter((section) => section.key !== 'danger');
-  if (props.project.is_personal || publicAccessState.value === 'hidden') {
+  if (
+    props.project.is_personal ||
+    publicAccessState.value === 'loading' ||
+    publicAccessState.value === 'hidden'
+  ) {
     list = list.filter((section) => section.key !== 'public');
   }
   return list;
@@ -200,6 +204,8 @@ function initialSection(): SettingsSection {
   const search = (pageContext as { urlParsed?: { search?: Record<string, string> } } | undefined)
     ?.urlParsed?.search;
   const requested = search?.section;
+  // 公開は読み込み中はタブに出さないが、?section=public で開いたなら読み込んで判定する
+  if (requested === 'public' && !props.project.is_personal) return 'public';
   return sections.value.some((section) => section.key === requested)
     ? (requested as SettingsSection)
     : 'general';
@@ -212,15 +218,12 @@ watch(sections, (next) => {
   if (!next.some((section) => section.key === activeSection.value)) activeSection.value = 'general';
 });
 
-// 公開の節を開いたときだけ管理用の設定を読む（権限の無い人には 403 で節を隠す）
+// 読み込み中は公開タブを出さないため、設定を開いたときに管理用の値を先に読む
+// （権限の無い人には 403 で節を隠す）
 watch(
-  activeSection,
-  (section) => {
-    if (
-      section === 'public' &&
-      publicAccessState.value === 'loading' &&
-      !props.project.is_personal
-    ) {
+  () => [props.project.id, props.project.is_personal] as const,
+  () => {
+    if (!props.project.is_personal && publicAccessState.value === 'loading') {
       void loadPublicAccess();
     }
   },

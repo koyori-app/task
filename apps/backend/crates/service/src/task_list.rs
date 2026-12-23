@@ -460,6 +460,7 @@ pub async fn list_tasks<C: DbConn>(
         &resolve::ResolveContext {
             project_id,
             viewer_id: read.user_id(),
+            public,
         },
         parsed,
     )
@@ -509,6 +510,13 @@ pub async fn list_tasks<C: DbConn>(
     }
     if let Some(pid) = q.parent_task_id {
         query = query.filter(tasks::Column::ParentTaskId.eq(pid));
+        if public {
+            // 隠れた親の UUID を指定しても子が返らないよう、親の可視性も照合する
+            query = query.filter(Expr::cust_with_values(
+                "EXISTS (SELECT 1 FROM tasks parent WHERE parent.id = tasks.parent_task_id AND parent.id = $1 AND parent.project_id = tasks.project_id AND parent.deleted_at IS NULL AND parent.members_only = false)",
+                vec![sea_orm::Value::from(pid)],
+            ));
+        }
     }
     if let Some(uid) = q.created_by {
         query = query.filter(tasks::Column::CreatedBy.eq(uid));

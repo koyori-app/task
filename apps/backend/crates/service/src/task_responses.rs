@@ -318,21 +318,14 @@ pub async fn build_task_detail_response_read<C: DbConn>(
         crate::custom_fields::load_tasks_custom_field_values(db, project_id, &task_ids),
         crate::mentions::resolve_per_body(db, project_id, &description_refs),
         crate::reactions::summaries_for_tasks(db, &task_ids, read.user_id()),
-        async {
-            if read.can_read_attachments() {
-                crate::task_attachments::list_for_tasks(db, &task_ids).await
-            } else {
-                Ok(HashMap::new())
-            }
-        },
+        crate::task_attachments::list_public_for_tasks(db, read, &task_ids),
         build_task_responses_read(db, vec![task], read),
     )?;
     let task = task_responses
         .into_iter()
         .next()
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("empty task detail response")))?;
-    let mut mentions = mentions.into_iter().next().unwrap_or_default();
-    let _ = &mut mentions;
+    let mentions = mentions.into_iter().next().unwrap_or_default();
     Ok(TaskDetailResponse {
         custom_field_values: custom_field_values.remove(&task_id).unwrap_or_default(),
         reactions: reactions.into_values().next().unwrap_or_default(),

@@ -119,11 +119,63 @@ function stubBackend(options: Backend) {
       }
       if (path === `${TASK_BASE}/forge`) {
         return jsonResponse({
-          pull_requests: [{ id: 'pr1', number: 7, title: 'PR 題', state: 'open' }],
+          pull_requests: [
+            {
+              id: 'pr1',
+              number: 7,
+              title: 'PR 題',
+              state: 'open',
+              repo_owner: 'acme',
+              repo_name: 'app',
+            },
+          ],
+          commits: [],
+          branches: [],
+          repository: null,
+          issue: null,
         });
       }
       if (path === `${BASE}/reviews/pull-requests`) {
-        return jsonResponse([{ id: 'r1', round: 2 }]);
+        return jsonResponse([
+          {
+            pr_number: 7,
+            rounds: 2,
+            pr_title: 'PR 題',
+            pr_author: 'alice',
+            unresolved: 0,
+            blocking: 0,
+            blocking_fixed: 0,
+            unresolved_fixed: 0,
+            repository: 'acme/app',
+            host: 'github',
+            host_url: 'https://github.com',
+            html_url: null,
+            last_reviewed_at: null,
+            state: 'open',
+            merged_at: null,
+            merge_effects_processed_at: null,
+            pull_request_id: null,
+          },
+          {
+            pr_number: 99,
+            rounds: 5,
+            pr_title: '別タスクの PR',
+            pr_author: 'bob',
+            unresolved: 0,
+            blocking: 0,
+            blocking_fixed: 0,
+            unresolved_fixed: 0,
+            repository: 'acme/app',
+            host: 'github',
+            host_url: 'https://github.com',
+            html_url: null,
+            last_reviewed_at: null,
+            state: 'open',
+            merged_at: null,
+            merge_effects_processed_at: null,
+            pull_request_id: null,
+          },
+        ]);
       }
       return jsonResponse({ message: 'not found' }, 404);
     }),
@@ -182,9 +234,78 @@ describe('PublicTaskPage', () => {
     await vi.waitFor(() => expect(wrapper.text()).toContain('spec.pdf'));
 
     expect(wrapper.find('a').attributes('href')).toBe('/api/v1/drive/files/file-1/content');
+    expect(wrapper.text()).toContain('PR #7');
     expect(wrapper.text()).toContain('R2');
+    expect(wrapper.text()).not.toContain('別タスクの PR');
     expect(requests.some((r) => r.includes('/attachments'))).toBe(true);
     expect(requests.some((r) => r.includes('/reviews/pull-requests'))).toBe(true);
+  });
+
+  it('renders mentions as names and marks deleted comments', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        const path = new URL(url, 'http://localhost').pathname;
+        if (path === `${BASE}/statuses`) return jsonResponse([]);
+        if (path === `${TASK_BASE}/comments`) {
+          return jsonResponse({
+            comments: [
+              {
+                id: 'c1',
+                user: { name: 'Alice' },
+                body: '確認は <@11111111-2222-3333-4444-555555555555> まで',
+                is_deleted: false,
+                replies: [
+                  {
+                    id: 'r1',
+                    user: { name: 'Bob' },
+                    body: null,
+                    is_deleted: true,
+                  },
+                ],
+              },
+            ],
+            mentions: {
+              '11111111-2222-3333-4444-555555555555': {
+                status: 'member',
+                name: '田中',
+                avatar_url: null,
+              },
+            },
+          });
+        }
+        if (path === `${TASK_BASE}/activities`) {
+          return jsonResponse({ activities: [], total: 0, next_cursor: null });
+        }
+        if (path === `${TASK_BASE}/relations`) {
+          return jsonResponse({ parent: null, subtasks: [], blocks: [], blocked_by: [] });
+        }
+        if (path === `${TASK_BASE}/forge`) {
+          return jsonResponse({ pull_requests: [], commits: [], branches: [] });
+        }
+        return jsonResponse({ message: 'not found' }, 404);
+      }),
+    );
+    const wrapper = mount(PublicTaskPage, { props: { data: taskData() } });
+    await flushPromises();
+    await vi.waitFor(() => expect(wrapper.text()).toContain('田中'));
+    expect(wrapper.text()).toContain('@田中');
+    expect(wrapper.text()).not.toContain('<@11111111');
+    expect(wrapper.text()).toContain('削除されたコメント');
+  });
+
+  it('offers a sign-in link for a 401 error and distinguishes suspended accounts', async () => {
+    const wrapper = mount(PublicTaskPage, {
+      props: { data: { ...errorData(), status: 401, message: 'サインインが必要です。' } },
+    });
+    expect(wrapper.find('a').attributes('href')).toContain('/signin?redirect_after=');
+    const suspended = mount(PublicTaskPage, {
+      props: {
+        data: { ...errorData(), status: 403, message: 'このアカウントは停止されています。' },
+      },
+    });
+    expect(suspended.text()).toContain('このアカウントは停止されています。');
   });
 
   it('shows a distinct message for rate limiting', async () => {

@@ -22,7 +22,6 @@ fn event_ctx(project_id: Uuid, task_id: Uuid, actor_id: Uuid) -> TaskEventContex
         notify: true,
     }
 }
-use crate::task_responses::build_task_response;
 use crate::tasks::resolve_task;
 
 /// `blocker → blocked` を足すと循環になるか（`blocked` から依存を辿って `blocker` に届くか）。
@@ -166,11 +165,13 @@ pub async fn list<C: DbConn>(
         });
     }
 
+    let parent =
+        crate::task_responses::build_task_responses_read(db, parent.into_iter().collect(), read)
+            .await?
+            .into_iter()
+            .next();
     Ok(TaskRelationsResponse {
-        parent: match parent {
-            Some(parent) => Some(build_task_response(db, parent).await?),
-            None => None,
-        },
+        parent,
         subtasks: crate::task_responses::build_task_responses_read(db, subtasks, read).await?,
         blocks,
         blocked_by,

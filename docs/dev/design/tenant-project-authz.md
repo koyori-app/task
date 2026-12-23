@@ -383,7 +383,7 @@ frontend は `membership` と `member_role` から、権限の無い操作を出
 
 未認証の読み取りは接続元 IP ごとに全対象合計で 60 秒に 60 回までとする。認証に成功した要求はこの枠を消費しない。超過は 429 と `Retry-After` を返す。公開読み取りの対象応答には `Cache-Control: no-store` を付け、解除や表示制限の変更の後にキャッシュで旧い内容を復元させない。
 
-task CLI は、トークンが無く行き先を `--api-url` か `TASK_API_URL` で明示したときだけ匿名で公開 API を読む。匿名で読めるのは `tasks show/list/search/comments`、`tasks pr list`、`tasks relations list`、`projects show/statuses/labels`、`sprints list/show/burndown`、`review list/rounds/summary`、明示 `--project` 付きの `review pull-requests` である。書き込みと、一覧の解決に認証が要る絞り込みは送信前に終了コード 2 で止める。匿名で非公開・対象なしの応答は終了コード 5、認証失敗は 3 である。
+task CLI は、トークンが無く行き先を `--api-url` か `TASK_API_URL` で明示したときだけ匿名で公開 API を読む。匿名で読めるのは `tasks show/list/search/comments`、`tasks pr list`、`tasks relations list`、`projects show/statuses/labels`、`sprints list/show/burndown`、`review list/rounds/summary`、明示 `--project` 付きの `review pull-requests` である。書き込みと、一覧の解決に認証が要る絞り込みは送信前に終了コード 2 で止める。匿名で非公開・対象なしの応答と、公開解除後に既存 API が返す 401 は終了コード 5、トークンの認証失敗は 3 である。
 
 ## 決定の記録
 

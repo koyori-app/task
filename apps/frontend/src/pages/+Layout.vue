@@ -1,10 +1,11 @@
 <!-- https://vike.dev/Layout -->
 
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, watch } from 'vue';
 import { usePageContext } from 'vike-vue/usePageContext';
 import AppLayout from '@/components/AppLayout.vue';
 import PublicTaskPage from '@/components/tasks/PublicTaskPage.vue';
+import { cancelSessionExpiredRedirect } from '@/lib/api-vue-query';
 
 const pageContext = usePageContext();
 
@@ -18,6 +19,15 @@ const publicData = computed(() => {
   if (!keys.every((key) => String(params[key] ?? '') === data.route![key])) return null;
   return data;
 });
+
+// 前の画面で予約した 401 のサインイン転送を、公開画面へ移ったら解除する
+watch(
+  publicData,
+  (data) => {
+    if (data) cancelSessionExpiredRedirect();
+  },
+  { immediate: true },
+);
 </script>
 
 <template>

@@ -74,8 +74,6 @@ const props = defineProps<{
   mentionTenant?: string;
   /** 絵文字リアクションの操作。渡さなければリアクションの UI を出さない */
   reactionController?: ReactionController;
-  /** タスクの表示制限を変えられる人か（詳細の can_manage_visibility） */
-  canManageVisibility?: boolean;
   /** 表示制限の変更が進行中のコメント ID */
   visibilityPendingId?: string | null;
   /** 表示制限の変更の失敗メッセージ */
@@ -379,7 +377,6 @@ async function deleteThread(threadId: string) {
             :on-delete="() => deleteThread(openThread!.id)"
             :on-clear-update-error="onClearUpdateError"
             :on-clear-delete-error="onClearDeleteError"
-            :can-manage-visibility="canManageVisibility"
             :visibility-pending="visibilityPendingId === openThread.id"
             :on-set-visibility="
               (membersOnly: boolean) => setThreadVisibility(openThread!.id, membersOnly)
@@ -414,7 +411,6 @@ async function deleteThread(threadId: string) {
             :on-delete="() => onDelete(reply.id)"
             :on-clear-update-error="onClearUpdateError"
             :on-clear-delete-error="onClearDeleteError"
-            :can-manage-visibility="canManageVisibility"
             :visibility-pending="visibilityPendingId === reply.id"
             :on-set-visibility="
               (membersOnly: boolean) => setThreadVisibility(reply.id, membersOnly)
@@ -499,7 +495,6 @@ async function deleteThread(threadId: string) {
                   :mention-tenant="mentionTenant"
                   :tenant-id="tenantId"
                   :project-id="projectId"
-                  :can-manage-visibility="canManageVisibility"
                   :visibility-pending="visibilityPendingId === entry.thread.id"
                   :on-set-visibility="
                     (membersOnly: boolean) => setThreadVisibility(entry.thread.id, membersOnly)

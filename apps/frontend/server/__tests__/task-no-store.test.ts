@@ -23,6 +23,8 @@ describe('taskNoStore', () => {
     '/acme/projects/ENG/tasks/ENG-1',
     '/acme/projects/ENG/tasks/ENG-1/',
     '/acme/projects/ENG/tasks/00000000-0000-0000-0000-000000000000',
+    '/acme/projects/ENG/tasks/ENG-1/index.pageContext.json',
+    '/acme/projects/ENG/tasks/ENG-1/index.server.pageContext.json',
   ])('sets no-store on %s even on errors', async (pathname) => {
     const response = await get(pathname);
     expect(response.headers.get('cache-control')).toBe('no-store');

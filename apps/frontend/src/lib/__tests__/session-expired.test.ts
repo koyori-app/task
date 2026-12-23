@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import createFetchClient from 'openapi-fetch';
 import type { paths } from '@/generated/api';
 import {
+  cancelSessionExpiredRedirect,
   isSessionRejected,
   meRetry,
   sessionExpired,
@@ -43,6 +44,15 @@ describe('sessionExpiredMiddleware', () => {
     expect(assignSpy).not.toHaveBeenCalled();
     vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
     expect(assignSpy).toHaveBeenCalledWith('/signin');
+  });
+
+  it('cancels the pending redirect and notice when the public page takes over', async () => {
+    await clientReturning(401, 'unauthorized').GET('/v1/tenants');
+    expect(sessionExpired.value).toBe(true);
+    cancelSessionExpiredRedirect();
+    expect(sessionExpired.value).toBe(false);
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    expect(assignSpy).not.toHaveBeenCalled();
   });
 
   it.each(['invalid-credentials', 'invalid-2fa-code'])('ignores sign-in failure %s', async (m) => {

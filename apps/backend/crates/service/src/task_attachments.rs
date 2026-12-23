@@ -62,29 +62,48 @@ pub async fn list_public_for_task<C: DbConn>(
     read: &crate::access::ProjectRead,
     task_id: Uuid,
 ) -> Result<Vec<TaskAttachmentResponse>, AppError> {
+    Ok(list_public_for_tasks(db, read, &[task_id])
+        .await?
+        .remove(&task_id)
+        .unwrap_or_default())
+}
+
+/// 複数タスク版の [`list_public_for_task`]。タスク詳細と逆引きはこちらを使う。
+pub async fn list_public_for_tasks<C: DbConn>(
+    db: &C,
+    read: &crate::access::ProjectRead,
+    task_ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<TaskAttachmentResponse>>, AppError> {
     if !read.can_read_attachments() {
-        return Ok(Vec::new());
-    }
-    if !read.is_public() {
-        return list_for_task(db, task_id).await;
+        return Ok(HashMap::new());
     }
     let db = db.conn();
+    if !read.is_public() {
+        return list_for_tasks(db, task_ids).await;
+    }
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let rows = task_attachments::Entity::find()
-        .filter(task_attachments::Column::TaskId.eq(task_id))
+        .filter(task_attachments::Column::TaskId.is_in(task_ids.iter().copied()))
         .order_by_desc(task_attachments::Column::CreatedAt)
         .find_also_related(drive_files::Entity)
         .all(db)
         .await?;
     let project_id: Uuid = read.project_id().into();
     let tenant_id: Uuid = read.tenant_id().into();
-    let mut result = Vec::new();
+    let mut by_task: HashMap<Uuid, Vec<TaskAttachmentResponse>> =
+        task_ids.iter().map(|id| (*id, Vec::new())).collect();
     for (row, file) in rows {
         let file = file.ok_or(AppError::NotFound)?;
         if file.project_id == Some(project_id) && file.tenant_id == tenant_id {
-            result.push(TaskAttachmentResponse::from_parts(row, file));
+            by_task
+                .entry(row.task_id)
+                .or_default()
+                .push(TaskAttachmentResponse::from_parts(row, file));
         }
     }
-    Ok(result)
+    Ok(by_task)
 }
 
 /// その Drive ファイルが公開添付として読めるか。プロジェクト付きファイルで、公開有効かつ

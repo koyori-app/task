@@ -35,6 +35,17 @@ export const SESSION_EXPIRED_REDIRECT_DELAY_MS = 2_000;
 /** 操作中の 401 でセッション切れを検知したか。レイアウトが「セッションが切れました」を出す。 */
 export const sessionExpired = ref(false);
 
+let sessionExpiredRedirect: ReturnType<typeof setTimeout> | null = null;
+
+/** 予約済みのサインイン画面への転送と表示を解除する（公開画面へ移ったとき）。 */
+export function cancelSessionExpiredRedirect() {
+  if (sessionExpiredRedirect !== null) {
+    clearTimeout(sessionExpiredRedirect);
+    sessionExpiredRedirect = null;
+  }
+  sessionExpired.value = false;
+}
+
 /**
  * 操作中の API が「セッションが無い」401 を返したら、表示を出して /signin へ送る。
  * ログイン失敗（invalid-credentials / invalid-2fa-code）や、/me 自身（useAuthSession が扱う）は
@@ -53,7 +64,10 @@ export const sessionExpiredMiddleware: Middleware = {
     // /auth/2fa は 401 を自分で「セッション切れ」として見せる
     if (['/signin', '/signup', '/auth/2fa'].includes(window.location.pathname)) return undefined;
     sessionExpired.value = true;
-    setTimeout(() => window.location.assign('/signin'), SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    sessionExpiredRedirect = setTimeout(
+      () => window.location.assign('/signin'),
+      SESSION_EXPIRED_REDIRECT_DELAY_MS,
+    );
     return undefined;
   },
 };

@@ -112,6 +112,9 @@ pub struct CommentReply {
     /// メンバーだけに表示するか
     #[serde(default)]
     pub members_only: bool,
+    /// この返信の表示制限を変えられるか（投稿者本人かプロジェクト Admin 以上）
+    #[serde(default)]
+    pub can_manage_visibility: bool,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -135,6 +138,9 @@ pub struct CommentThread {
     /// メンバーだけに表示するか
     #[serde(default)]
     pub members_only: bool,
+    /// このコメントの表示制限を変えられるか（投稿者本人かプロジェクト Admin 以上）
+    #[serde(default)]
+    pub can_manage_visibility: bool,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -258,12 +264,14 @@ mod tests {
                     is_deleted: true,
                     reactions: vec![],
                     members_only: false,
+                    can_manage_visibility: false,
                 }],
                 created_at: now,
                 updated_at: now,
                 is_deleted: false,
                 reactions: vec![],
                 members_only: false,
+                can_manage_visibility: false,
             }],
             mentions: MentionMap::new(),
         };

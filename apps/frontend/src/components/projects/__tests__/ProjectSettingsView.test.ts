@@ -220,6 +220,32 @@ describe('ProjectSettingsView', () => {
       expect(switches()[0]!.getAttribute('aria-checked')).toBe('false');
     });
 
+    it('読み込みが終わるまで公開タブを出さない', async () => {
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => (release = resolve));
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          if (new URL(url, 'http://localhost').pathname.endsWith('/public-access')) {
+            await pending;
+            return new Response(JSON.stringify({ ...baseAccess, allow_public_projects: true }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+        }),
+      );
+      mountView();
+      await flushPromises();
+      const hasPublicTab = () =>
+        [...document.body.querySelectorAll('button')].some((b) => b.textContent?.trim() === '公開');
+      expect(hasPublicTab()).toBe(false);
+      release();
+      await vi.waitFor(() => expect(hasPublicTab()).toBe(true));
+    });
+
     it('403 のときは公開セクションを出さない', async () => {
       stubPublicApi(baseAccess, { getStatus: 403 });
       mountView({ searchSection: 'public' });
@@ -571,7 +597,17 @@ describe('ProjectSettingsView', () => {
       upload = vi.fn(async () =>
         Response.json({ ...sampleProject, icon_emoji: null, icon_url: uploadedUrl }),
       );
-      vi.stubGlobal('fetch', upload);
+      // 画面を開いたときの公開設定の読み取りは別の口へ返す（画像のアップロードだけを数える）
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          if (new URL(url, 'http://localhost').pathname.endsWith('/public-access')) {
+            return Promise.resolve(Response.json({ message: 'forbidden' }, { status: 403 }));
+          }
+          return (upload as (...args: unknown[]) => Promise<Response>)(input, init);
+        }),
+      );
       vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
       vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
       updateMutateAsync.mockResolvedValue(sampleProject);

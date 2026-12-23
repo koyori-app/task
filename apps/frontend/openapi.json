@@ -41490,6 +41490,10 @@
           "body": {
             "type": ["string", "null"]
           },
+          "can_manage_visibility": {
+            "type": "boolean",
+            "description": "この返信の表示制限を変えられるか（投稿者本人かプロジェクト Admin 以上）"
+          },
           "created_at": {
             "type": "string",
             "format": "date-time"
@@ -41535,6 +41539,10 @@
         "properties": {
           "body": {
             "type": ["string", "null"]
+          },
+          "can_manage_visibility": {
+            "type": "boolean",
+            "description": "このコメントの表示制限を変えられるか（投稿者本人かプロジェクト Admin 以上）"
           },
           "created_at": {
             "type": "string",

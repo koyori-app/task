@@ -11,8 +11,10 @@ use uuid::Uuid;
 
 pub struct ResolveContext {
     pub project_id: Uuid,
-    /// 公開読み取りでは閲覧者が居ない（`@me` は未知の値として 400 の候補になる）
+    /// 公開読み取りでは閲覧者が居ない（`@me` は未知の値として扱う）
     pub viewer_id: Option<Uuid>,
+    /// 公開読み取りか。担当者・作成者の名前が引けなくても 400 にせず 0 件にする
+    pub public: bool,
 }
 pub struct ResolvedText {
     pub text: String,
@@ -115,6 +117,8 @@ pub async fn resolve<C: ConnectionTrait>(
                 };
                 if let Some(found) = found {
                     ids.extend(found);
+                } else if ctx.public && matches!(f.key, Key::Assignee | Key::Author) {
+                    // 公開では所属者名の存在を探れないよう、未知の名前は 0 件にする
                 } else {
                     errors.push(parse::error(
                         TaskQueryErrorCode::UnknownValue,

@@ -98,6 +98,10 @@ const {
   deleteError,
   deletePending,
   confirmDelete,
+  canManageVisibility,
+  visibilityPending,
+  visibilityError,
+  setTaskVisibility,
 } = useTaskDetail({
   tenantDisplayId,
   projectKey,
@@ -160,6 +164,9 @@ const {
   submitComment,
   updateComment,
   deleteComment,
+  setCommentVisibility,
+  visibilityError: commentVisibilityError,
+  visibilityCommentId,
 } = useTaskComments({ tenantId, projectId, taskId });
 
 // 担当者の割り当て（詳細でも一覧の行と同じ口を使う）
@@ -470,6 +477,27 @@ const similarQuery = useSimilarTasks({
     </template>
     <!-- モックに合わせ、コメント（アクティビティ）は右の欄に置く -->
     <template #sidebar-actions>
+      <label
+        v-if="canManageVisibility"
+        class="flex items-center gap-1 text-xs text-muted-foreground"
+      >
+        <input
+          type="checkbox"
+          :checked="displayTask?.members_only ?? false"
+          :disabled="visibilityPending"
+          aria-label="このタスクをメンバーのみにする"
+          @change="setTaskVisibility(!(displayTask?.members_only ?? false))"
+        />
+        メンバーのみ
+      </label>
+      <span
+        v-else-if="displayTask?.members_only"
+        class="rounded border px-1 text-xs text-muted-foreground"
+        >メンバーのみ</span
+      >
+      <p v-if="visibilityError" role="alert" class="text-xs text-destructive">
+        {{ visibilityError }}
+      </p>
       <TaskActivityFilter v-if="!activityThreadId" v-model="activityFilter" />
     </template>
     <template #sidebar>
@@ -508,6 +536,9 @@ const similarQuery = useSimilarTasks({
         :deleting-comment-id="deletingCommentId"
         :delete-error="commentDeleteError"
         :delete-error-comment-id="deleteErrorCommentId"
+        :visibility-pending-id="visibilityCommentId"
+        :visibility-error="commentVisibilityError"
+        :on-set-comment-visibility="setCommentVisibility"
         :on-submit="submitComment"
         :on-update="updateComment"
         :on-delete="deleteComment"
