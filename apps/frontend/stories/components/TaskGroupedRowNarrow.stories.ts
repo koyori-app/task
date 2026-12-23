@@ -345,6 +345,10 @@ export const Copied: Story = {
         .map((el) => ({ el, box: el.getBoundingClientRect() }))
         .filter(({ box }) => box.top < left.getBoundingClientRect().bottom - 0.5)
         .map(({ el, box }) => ({ part: el.textContent, left: box.left, width: box.width }));
+    // 字（tailwind.css の Web フォント、display=swap）が後から差し替わると幅が変わるので、揃ってから測る。
+    // 先に配置を確定させ、行の字の読み込みを始めさせてから待つ
+    layout();
+    await document.fonts.ready;
     const before = layout();
     const copy = left.querySelector<HTMLElement>('[data-task-id-copy]')!;
     const idle = copy.getAttribute('aria-label');
