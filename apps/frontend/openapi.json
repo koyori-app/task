@@ -39310,7 +39310,8 @@
         "required": ["user_id", "role"],
         "properties": {
           "role": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "user_id": {
             "type": "string",

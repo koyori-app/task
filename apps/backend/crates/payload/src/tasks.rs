@@ -134,9 +134,11 @@ impl TaskResponse {
     }
 }
 
-#[derive(Clone, Deserialize, ToSchema, serde::Serialize)]
+#[derive(Clone, Validate, Deserialize, ToSchema, serde::Serialize)]
 pub struct AssigneeInput {
     pub user_id: Uuid,
+    #[validate(length(min = 1))]
+    #[schema(min_length = 1)]
     pub role: String,
 }
 
@@ -187,6 +189,7 @@ pub struct CreateTaskRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_all_assignees_done: bool,
     #[serde(default)]
+    #[validate(nested)]
     pub assignees: Vec<AssigneeInput>,
     #[serde(default)]
     pub label_ids: Vec<Uuid>,
@@ -256,6 +259,7 @@ pub struct UpdateTaskRequest {
     pub remove_label_ids: Vec<Uuid>,
     /// 担当者集合を置き換える。空配列で全解除、None は変更なし。既存の担当者の役割は維持する。
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[validate(nested)]
     pub assignees: Option<Vec<AssigneeInput>>,
     pub custom_field_values: Option<Vec<CustomFieldValueInput>>,
 }

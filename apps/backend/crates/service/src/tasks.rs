@@ -1,5 +1,7 @@
 //! タスクの共通ロジック。
 
+use std::collections::HashSet;
+
 use crate::db_handle::DbConn;
 use chrono::NaiveDate;
 use sea_orm::sea_query::LockType;
@@ -96,7 +98,7 @@ fn schedule_with_parent_defaults(
 pub async fn create_task_in_txn<C: ConnectionTrait>(
     txn: &C,
     ctx: &CreateTaskContext,
-    payload: CreateTaskRequest,
+    mut payload: CreateTaskRequest,
 ) -> Result<tasks::Model, AppError> {
     if let (Some(s), Some(h)) = (payload.soft_deadline, payload.hard_deadline)
         && s >= h
@@ -183,6 +185,9 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
     .insert(txn)
     .await
     .map_err(crate::task_types::assignment_error)?;
+
+    let mut seen = HashSet::new();
+    payload.assignees.retain(|a| seen.insert(a.user_id));
 
     for a in &payload.assignees {
         require_project_access(txn, ctx.tenant_id, ctx.project_id, a.user_id).await?;

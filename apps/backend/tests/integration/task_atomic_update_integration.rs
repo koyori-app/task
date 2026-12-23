@@ -81,31 +81,50 @@ async fn task_update_commits_or_rolls_back_fields_labels_and_assignees_together(
         "title": "updated", "description": "after", "progress_pct": 40,
         "soft_deadline": "2026-10-01T00:00:00Z", "hard_deadline": "2026-10-10T00:00:00Z",
         "add_label_ids": [labels[1], labels[1]], "remove_label_ids": [labels[0]],
-        "assignees": [{ "user_id": member.id, "role": "assignee" }],
+        "assignees": [
+            { "user_id": member.id, "role": "assignee" },
+            { "user_id": member.id, "role": "reviewer" },
+        ],
     });
 
     // 不在・認可・入力拒否でも、複合更新は一切適用されない。
-    for (field, value, expected) in [
+    for (field, value, expected, required_parts) in [
         (
             "add_label_ids",
             json!([Uuid::new_v4()]),
             StatusCode::BAD_REQUEST,
+            vec![],
         ),
         (
             "assignees",
             json!([{ "user_id": outsider.id, "role": "assignee" }]),
             StatusCode::FORBIDDEN,
+            vec![],
         ),
         (
             "assignees",
             json!([{ "user_id": member.id, "role": "" }]),
             StatusCode::BAD_REQUEST,
+            vec!["assignees[0]", "role"],
+        ),
+        (
+            "assignees",
+            json!([
+                { "user_id": member.id, "role": "assignee" },
+                { "user_id": member.id, "role": "" },
+            ]),
+            StatusCode::BAD_REQUEST,
+            vec!["assignees[1]", "role"],
         ),
     ] {
         let mut rejected = update.clone();
         rejected[field] = value;
         let response = app.put_json_with_session(&task_path, rejected).await;
         assert_eq!(response.status(), expected);
+        let text = response.text().await.unwrap();
+        for part in required_parts {
+            assert!(text.contains(part), "missing {part:?} in body: {text}");
+        }
         assert_eq!(snapshot(&app, task_id).await, before);
     }
     let response = app
@@ -158,6 +177,7 @@ async fn task_update_commits_or_rolls_back_fields_labels_and_assignees_together(
     assert!(actual_labels.contains(&labels[1]) && actual_labels.contains(&labels[2]));
     assert_eq!(updated["assignees"].as_array().unwrap().len(), 1);
     assert_eq!(updated["assignees"][0]["user"]["id"], member.id.to_string());
+    assert_eq!(updated["assignees"][0]["role"], "assignee");
     let committed = snapshot(&app, task_id).await;
     assert_eq!(
         committed["notifications"].as_array().unwrap().len(),
