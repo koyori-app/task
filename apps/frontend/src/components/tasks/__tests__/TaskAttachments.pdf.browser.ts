@@ -1,46 +1,43 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { commands, page } from 'vitest/browser';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
 import TaskAttachments from '../TaskAttachments.vue';
+import { asciiPdf, fakePdf, japaneseCMapPdf, japaneseEmbeddedPdf, jpxPdf } from './pdf-samples';
+
+/** buildSrc/pdf-viewer-test-commands.ts の probeViewer が返す物（project が別なので型は写す） */
+type ViewerProbe = {
+  found: boolean;
+  origin?: string;
+  parentDom?: string;
+  topLocation?: string;
+  cookie?: string;
+  storage?: string;
+  apiFetch?: string;
+  apiHits?: number;
+  apiCookieHeaders?: (string | null)[];
+  external?: string;
+  externalHits?: number;
+  inlineScript?: string;
+  dataScript?: string;
+};
+
+declare module 'vitest/browser' {
+  interface BrowserCommands {
+    probeViewer: () => Promise<ViewerProbe>;
+  }
+}
 
 /**
  * 実際のブラウザで、添付の PDF のプレビューを検める（`vp test --project pdf-browser --run`）。
  * 対象のブラウザは環境変数 PDF_PREVIEW_BROWSERS（コンマ区切り。既定は chromium）で選ぶ。
  *
- * 見るのは二つ。
- * - 本物の PDF が canvas に描かれる（ブラウザ組み込みの PDF の viewer に頼らぬ）
- * - PDF を名乗る別の種類のファイルが、文書として開かれず、script が走らぬ
+ * - 本物の PDF（標準の字体・埋め込んだ日本語の字体・CMap に頼る日本語・JPEG2000 の画像）が、
+ *   sandbox の iframe の中の viewer で描かれる
+ * - PDF を名乗る HTML は、文書として開かれず、script が走らぬ
+ * - viewer の中から、task の cookie・API・親の DOM・外の host に届かぬ
  */
-
-/** 「HELLO PDF」と一行だけ書いた最小の PDF を作る */
-function buildPdf(): Uint8Array {
-  const encoder = new TextEncoder();
-  const stream = 'BT /F1 36 Tf 30 100 Td (HELLO PDF) Tj ET';
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
-    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-  ];
-  let body = '%PDF-1.4\n';
-  const offsets: number[] = [];
-  objects.forEach((object, index) => {
-    offsets.push(body.length);
-    body += `${index + 1} 0 obj\n${object}\nendobj\n`;
-  });
-  const xref = body.length;
-  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (const offset of offsets) body += `${String(offset).padStart(10, '0')} 00000 n \n`;
-  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return encoder.encode(body);
-}
-
-/** 先頭だけ %PDF- で、中身は script を持つ HTML */
-const FAKE_PDF = new TextEncoder().encode(
-  '%PDF-1.4\n<!doctype html><html><body><script>window.__pdfPreviewScriptRan = true;</script></body></html>\n',
-);
 
 let wrapper: VueWrapper | null = null;
 
@@ -50,6 +47,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   delete (window as unknown as Record<string, unknown>).__pdfPreviewScriptRan;
+  document.cookie = 'task_session=; path=/; max-age=0';
 });
 
 async function openPreview(content: Uint8Array) {
@@ -87,48 +85,183 @@ async function openPreview(content: Uint8Array) {
   return view;
 }
 
-/** canvas に、背景の白でない画素がどれだけあるか */
-function inkPixels(canvas: HTMLCanvasElement): number {
-  const context = canvas.getContext('2d');
-  if (!context) return 0;
-  const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+const stateOf = (view: VueWrapper) =>
+  view.find('dialog [data-pdf-state]').attributes('data-pdf-state');
+const assetsOf = (view: VueWrapper) =>
+  JSON.parse(view.get('dialog [data-pdf-state]').attributes('data-pdf-assets') ?? '{}') as {
+    requested: number;
+    failed: number;
+    cmaps: number;
+    fonts: number;
+    wasm: number;
+    failedUrls: string[];
+  };
+
+/** viewer の描き終わりを待つ。viewer は origin が null で、中を直には読めぬ。message の状態で見る */
+async function waitForDone(view: VueWrapper) {
+  await vi.waitFor(() => expect(['done-ready', 'error']).toContain(finished(view)), {
+    timeout: 30_000,
+  });
+}
+
+function finished(view: VueWrapper): string {
+  const root = view.find('dialog [data-pdf-state]');
+  if (!root.exists()) return 'none';
+  if (root.attributes('data-pdf-state') === 'error') return 'error';
+  const pages = Number(root.attributes('data-pdf-pages'));
+  const rendered = Number(root.attributes('data-pdf-rendered'));
+  return pages > 0 && rendered >= Math.min(pages, 100) ? 'done-ready' : 'pending';
+}
+
+/** iframe の範囲の画面に、背景（明るい色）でない画素がどれだけあるか。viewer の canvas の中身は、画面で見る */
+async function inkInViewer(view: VueWrapper): Promise<number> {
+  const iframe = view.get('dialog iframe').element as HTMLIFrameElement;
+  // 描いた後の再描画を待つ
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const rect = iframe.getBoundingClientRect();
+  const shot: unknown = await page.screenshot({ base64: true, save: false });
+  const base64 = typeof shot === 'string' ? shot : (shot as { base64: string }).base64;
+  const image = new Image();
+  image.src = `data:image/png;base64,${base64}`;
+  await image.decode();
+  const canvas = document.createElement('canvas');
+  canvas.width = image.width;
+  canvas.height = image.height;
+  const context = canvas.getContext('2d')!;
+  context.drawImage(image, 0, 0);
+  const ratio = image.width / window.innerWidth;
+  const left = Math.max(0, Math.floor(rect.left * ratio));
+  const top = Math.max(0, Math.floor(rect.top * ratio));
+  const width = Math.min(image.width - left, Math.floor(rect.width * ratio));
+  const height = Math.min(image.height - top, Math.floor(rect.height * ratio));
+  const { data } = context.getImageData(left, top, width, height);
   let ink = 0;
   for (let i = 0; i < data.length; i += 4) {
-    if (data[i]! < 200 || data[i + 1]! < 200 || data[i + 2]! < 200) ink += 1;
+    if (data[i]! < 200 && data[i + 1]! < 200 && data[i + 2]! < 200) ink += 1;
   }
   return ink;
 }
 
 describe('添付の PDF のプレビュー（実ブラウザ）', () => {
-  it('本物の PDF を canvas に描く', async () => {
-    const view = await openPreview(buildPdf());
-    await vi.waitFor(
-      () => {
-        expect(view.find('dialog canvas[data-pdf-page="1"]').exists()).toBe(true);
-      },
-      { timeout: 20_000 },
-    );
-    const canvas = view.get('dialog canvas[data-pdf-page="1"]').element as HTMLCanvasElement;
-    // 描き終わるまで待つ（文字の画素が出る）
-    await vi.waitFor(() => expect(inkPixels(canvas)).toBeGreaterThan(200), { timeout: 20_000 });
-    expect(view.find('dialog [role="alert"]').exists()).toBe(false);
-    expect(view.find('dialog iframe').exists()).toBe(false);
+  it('標準の字体の PDF を、sandbox の iframe の中で描く', async () => {
+    const view = await openPreview(asciiPdf());
+    await waitForDone(view);
+    expect(stateOf(view)).toBe('ready');
+    expect(assetsOf(view).failed, JSON.stringify(assetsOf(view))).toBe(0);
+    expect(view.get('dialog iframe').attributes('sandbox')).toBe('allow-scripts');
+    expect(await inkInViewer(view)).toBeGreaterThan(300);
+    // 「ダウンロード」の口が preview の傍にある
+    expect(view.get('dialog a').attributes('href')).toBe('/api/v1/drive/files/file-1/content');
+  });
+
+  it('字体を埋め込んだ日本語の PDF を描く（システムの字体に頼らぬ）', async () => {
+    const view = await openPreview(japaneseEmbeddedPdf());
+    await waitForDone(view);
+    expect(stateOf(view)).toBe('ready');
+    expect(assetsOf(view).failed, JSON.stringify(assetsOf(view))).toBe(0);
+    expect(await inkInViewer(view)).toBeGreaterThan(1500);
+  });
+
+  it('字体を埋め込まぬ日本語の PDF を、自前で配る CMap で読む', async () => {
+    const view = await openPreview(japaneseCMapPdf());
+    await waitForDone(view);
+    expect(stateOf(view)).toBe('ready');
+    const assets = assetsOf(view);
+    expect(assets.failed, JSON.stringify(assets)).toBe(0);
+    // CMap（90ms-RKSJ-H）を、この server の file から取った
+    expect(assets.cmaps).toBeGreaterThan(0);
+  });
+
+  it('JPEG2000 の画像を含む PDF を描く（自前で配る wasm で復号する）', async () => {
+    const view = await openPreview(jpxPdf());
+    await waitForDone(view);
+    expect(stateOf(view)).toBe('ready');
+    const assets = assetsOf(view);
+    expect(assets.failed, JSON.stringify(assets)).toBe(0);
+    expect(assets.wasm).toBeGreaterThan(0);
+    expect(await inkInViewer(view)).toBeGreaterThan(5000);
   });
 
   it('PDF を名乗る HTML は、文書として開かれず script も走らぬ', async () => {
     const createObjectURL = vi.spyOn(URL, 'createObjectURL');
-    const view = await openPreview(FAKE_PDF);
-    await vi.waitFor(() => expect(view.find('dialog [role="alert"]').exists()).toBe(true), {
-      timeout: 20_000,
-    });
+    const view = await openPreview(fakePdf());
+    await vi.waitFor(() => expect(stateOf(view)).toBe('error'), { timeout: 30_000 });
     expect(view.get('dialog [role="alert"]').text()).toContain('PDF を表示できませんでした');
-    expect(view.find('dialog canvas').exists()).toBe(false);
-    for (const tag of ['iframe', 'object', 'embed', 'script']) {
+    for (const tag of ['object', 'embed', 'script']) {
       expect(view.find(`dialog ${tag}`).exists()).toBe(false);
     }
     expect(createObjectURL).not.toHaveBeenCalled();
-    // 少し待っても走らぬ
     await new Promise((resolve) => setTimeout(resolve, 500));
     expect((window as unknown as Record<string, unknown>).__pdfPreviewScriptRan).toBeUndefined();
+  });
+
+  it('viewer は、親でない window から来た open を受けぬ', async () => {
+    const states: unknown[] = [];
+    const listener = (event: MessageEvent) => {
+      if (event.data?.type === 'state') states.push(event.data);
+    };
+    window.addEventListener('message', listener);
+    const viewer = document.createElement('iframe');
+    viewer.setAttribute('sandbox', 'allow-scripts');
+    viewer.src = '/pdf-viewer/viewer.html';
+    document.body.append(viewer);
+    // viewer が読み込めるまで待つ（ready が届く）
+    await new Promise<void>((resolve) => {
+      const ready = (event: MessageEvent) => {
+        if (event.source === viewer.contentWindow && event.data?.type === 'ready') {
+          window.removeEventListener('message', ready);
+          resolve();
+        }
+      };
+      window.addEventListener('message', ready);
+    });
+    // 兄弟の iframe（親ではない window）から、viewer へ有効な PDF を送らせる
+    const index = Array.from({ length: window.length }, (_, i) => window[i]).indexOf(
+      viewer.contentWindow as Window,
+    );
+    const bytes = asciiPdf();
+    const attacker = document.createElement('iframe');
+    attacker.setAttribute('sandbox', 'allow-scripts');
+    attacker.srcdoc = `<script>
+      const data = new Uint8Array([${Array.from(bytes).join(',')}]).buffer;
+      window.parent.frames[${index}].postMessage({ type: 'open', data }, '*', [data]);
+    </script>`;
+    document.body.append(attacker);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    // 親でない window の open では、描き始めぬ（state が一つも来ぬ）
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(states).toEqual([]);
+    // 親からの open は受ける
+    const copy = asciiPdf().buffer.slice(0) as ArrayBuffer;
+    viewer.contentWindow!.postMessage({ type: 'open', data: copy }, '*', [copy]);
+    await vi.waitFor(() => expect(states.length).toBeGreaterThan(0), { timeout: 20_000 });
+    window.removeEventListener('message', listener);
+    viewer.remove();
+    attacker.remove();
+  });
+
+  it('viewer の中から、親の DOM・cookie・task の API・外の host に届かぬ', async () => {
+    document.cookie = 'task_session=secret; path=/';
+    const view = await openPreview(asciiPdf());
+    await waitForDone(view);
+    const probe = await commands.probeViewer();
+    expect(probe.found).toBe(true);
+    // origin が null（sandbox に allow-same-origin が無い）
+    expect(probe.origin).toBe('null');
+    // 親の DOM と、最上位の window の location に触れぬ
+    expect(probe.parentDom).toMatch(/^blocked:/);
+    expect(probe.topLocation).toMatch(/^blocked:/);
+    // 自分の cookie と storage にも触れぬ
+    expect(probe.cookie).toMatch(/^blocked:/);
+    expect(probe.storage).toMatch(/^blocked:/);
+    // task の API へは、接続させぬ（CSP の connect-src が pdfjs の置き場だけ）。要求自体が出ず、cookie も運ばれぬ
+    expect(probe.apiFetch).toMatch(/^rejected:/);
+    expect(probe.apiHits).toBe(0);
+    // 外の host へは CSP で出られぬ（取りに行く先が無い）
+    expect(probe.external).toMatch(/^rejected:/);
+    expect(probe.externalHits).toBe(0);
+    // viewer の文書に script を挿しても、CSP が止める（inline も data: も）
+    expect(probe.inlineScript).toBe('blocked');
+    expect(probe.dataScript).toBe('blocked');
   });
 });

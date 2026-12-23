@@ -1,5 +1,6 @@
 import type { Server } from 'vike/types';
 import { getApp } from './server/elysia';
+import { pdfViewerStaticHeaders } from './server/pdf-viewer-headers';
 import { pwaStaticHeaders } from './server/pwa';
 
 const port = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
@@ -19,7 +20,8 @@ export default {
   },
   prod: {
     port,
-    // 静的な物（dist/client）は Elysia より前で配られる。/sw.js の header はここで揃える。
-    middleware: [pwaStaticHeaders],
+    // 静的な物（dist/client）は Elysia より前で配られる。/sw.js と、添付の PDF の viewer
+    // （/pdf-viewer/）の header はここで揃える。
+    middleware: [pwaStaticHeaders, pdfViewerStaticHeaders],
   },
 } satisfies Server;

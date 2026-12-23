@@ -51,6 +51,8 @@ minimumReleaseAgeExclude:
   - '@koyori-app/arc-vue@0.1.0-alpha.9'
 overrides:
   vite: 'catalog:'
+  # pdfjs-dist の任意の依存。Node 向けの native 部品で、ブラウザで動かす物には要らぬので入れぬ
+  '@napi-rs/canvas': '-'
 peerDependencyRules:
   allowAny:
     - '@vitest/coverage-v8'

@@ -19,6 +19,8 @@ import { zstdCompressSync } from 'node:zlib';
 import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
 import { playwright } from '@vitest/browser-playwright';
 import { buildEnv } from './buildSrc/env';
+import { pdfViewerAssets } from './buildSrc/pdf-viewer';
+import { probeViewer } from './buildSrc/pdf-viewer-test-commands';
 const dirname =
   typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 
@@ -160,6 +162,8 @@ export default defineConfig(({ command }) => ({
     ...(sentryPlugin ? [sentryPlugin] : []),
     tailwindcss(),
     vue(),
+    // 添付の PDF の viewer（public/pdf-viewer/）が使う pdf.js の file を配る
+    pdfViewerAssets(),
   ],
   resolve: {
     alias: {
@@ -266,7 +270,7 @@ export default defineConfig(({ command }) => ({
         // 実ブラウザで、添付の PDF が描かれることと、PDF を名乗る別の物が文書として開かれぬことを検める。
         // unit と同じく、root の vike や tailwind の plugin は持ち込まず、自前の plugin と alias だけで組む
         extends: false,
-        plugins: [vue()],
+        plugins: [vue(), pdfViewerAssets()],
         resolve: {
           alias: {
             '@/sentry.browser.config': path.resolve(dirname, 'sentry.browser.config.ts'),
@@ -281,6 +285,8 @@ export default defineConfig(({ command }) => ({
             enabled: true,
             headless: true,
             provider: playwright({}),
+            // viewer の frame の中から、外へ届く道を試す（届かぬ事を縛る）
+            commands: { probeViewer },
             instances: pdfPreviewBrowsers.map((browser) => ({ browser })),
           },
         },

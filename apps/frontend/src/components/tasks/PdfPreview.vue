@@ -1,96 +1,142 @@
 <script setup lang="ts">
-import type { PDFDocumentLoadingTask } from 'pdfjs-dist';
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 
 /**
- * PDF の中身（バイト列）を pdf.js で解いて canvas に描く。
+ * PDF の中身（バイト列）を、`sandbox="allow-scripts"` の iframe の中の viewer（public/pdf-viewer/）に
+ * 描かせる。viewer は pdf.js を動かす。
  *
- * ファイルを文書として開かない。blob の URL も iframe も object も embed も使わぬので、
- * PDF を名乗る別の種類のファイルが、アプリと同じ origin の文書として開かれて script が走る筋は無い。
- * ブラウザ組み込みの PDF の viewer にも頼らぬので、Chromium が sandbox 付きの iframe の
- * PDF を描かぬこと、Safari や Firefox で viewer の扱いが違うことに左右されない。
+ * - ファイルを文書として開かない。blob の URL も使わず、PDF のバイト列を postMessage で渡すだけなので、
+ *   PDF を名乗る別の種類のファイルが、アプリと同じ origin の文書として開かれる筋は無い。
+ * - iframe に `allow-same-origin` を付けない。viewer の origin は null になり、pdf.js の解析が
+ *   将来の不具合で破られても、task の cookie・storage・API・この画面の DOM には届かない。
+ * - ブラウザ組み込みの PDF の viewer に頼らぬので、Chromium が sandbox 付きの iframe の PDF を
+ *   描かぬこと、ブラウザごとの viewer の違いに左右されない。
+ *
+ * viewer との約束（message の形）は public/pdf-viewer/viewer.js の頭に書く。
  */
 const props = defineProps<{
-  /** PDF のバイト列。pdf.js の worker へ渡すと中身が移るので、呼び出し側は使い回さぬこと */
+  /** PDF のバイト列。viewer へ移す（transfer）ので、呼び出し側は使い回さぬこと */
   data: ArrayBuffer;
-  /** 頁の canvas の代替の文に使う名前 */
+  /** iframe の title に使う名前 */
   name?: string;
 }>();
 
-/** 描く頁数の上限。それより後ろはダウンロードで見てもらう */
-const MAX_PAGES = 100;
+const VIEWER_URL = '/pdf-viewer/viewer.html';
+/** viewer からの「読み込めた」が来るまでの上限 */
+const LOAD_TIMEOUT_MS = 30_000;
 
-const pages = ref<HTMLDivElement | null>(null);
-const status = ref<'loading' | 'ready' | 'error'>('loading');
+type ViewState = 'loading' | 'ready' | 'error';
+
+const frame = ref<HTMLIFrameElement | null>(null);
+const state = ref<ViewState>('loading');
+const pages = ref(0);
+const rendered = ref(0);
 const truncatedAt = ref<number | null>(null);
-let task: PDFDocumentLoadingTask | null = null;
-let disposed = false;
+const assets = ref<{
+  requested: number;
+  failed: number;
+  cmaps: number;
+  fonts: number;
+  wasm: number;
+  failedUrls: string[];
+}>({ requested: 0, failed: 0, cmaps: 0, fonts: 0, wasm: 0, failedUrls: [] });
+let sent = false;
+let timer: ReturnType<typeof setTimeout> | undefined;
 
-async function renderAll() {
-  try {
-    const [pdfjs, worker] = await Promise.all([
-      import('pdfjs-dist'),
-      import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
-    ]);
-    if (disposed) return;
-    pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
-    // 6.x の pdf.js には、PDF の中の関数や字体を文字列から実行する経路（旧 isEvalSupported）が無い。
-    // XFA の書式（script を含みうる）も描かぬ
-    task = pdfjs.getDocument({
-      data: new Uint8Array(props.data),
-      enableXfa: false,
-    });
-    const doc = await task.promise;
-    if (disposed) return;
-    const total = Math.min(doc.numPages, MAX_PAGES);
-    if (doc.numPages > MAX_PAGES) truncatedAt.value = MAX_PAGES;
-    const width = pages.value?.clientWidth || 800;
-    const ratio = Math.min(globalThis.devicePixelRatio || 1, 2);
-    status.value = 'ready';
-    for (let n = 1; n <= total; n += 1) {
-      const page = await doc.getPage(n);
-      if (disposed || !pages.value) return;
-      const base = page.getViewport({ scale: 1 });
-      const scale = (width / base.width) * ratio;
-      const viewport = page.getViewport({ scale });
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.floor(viewport.width);
-      canvas.height = Math.floor(viewport.height);
-      canvas.className = 'mx-auto mb-3 block h-auto max-w-full bg-white shadow';
-      canvas.setAttribute('role', 'img');
-      canvas.setAttribute('aria-label', `${props.name ?? 'PDF'} ${n} / ${doc.numPages} ページ`);
-      canvas.dataset.pdfPage = String(n);
-      pages.value.append(canvas);
-      await page.render({ canvas, viewport }).promise;
-    }
-  } catch {
-    if (!disposed) status.value = 'error';
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function sendPdf() {
+  const target = frame.value?.contentWindow;
+  if (sent || !target) return;
+  sent = true;
+  // 宛先の origin は null で指名できぬので '*'。渡すのは、利用者が開いた PDF の中身だけ。
+  // バイト列は transfer で移す（コピーしない）
+  target.postMessage({ type: 'open', data: props.data, name: props.name }, '*', [props.data]);
+}
+
+function onMessage(event: MessageEvent) {
+  // viewer の iframe は sandbox で origin が null になる。origin では送り手を判じられぬので、
+  // この iframe の window から来た message だけを受ける（event.source を比べる）
+  if (event.source === null || event.source !== frame.value?.contentWindow) return;
+  const body: unknown = event.data;
+  if (!isRecord(body)) return;
+  if (body.type === 'ready') {
+    sendPdf();
+    return;
+  }
+  if (body.type !== 'state') return;
+  if (body.state === 'error') {
+    state.value = 'error';
+    return;
+  }
+  if (body.state !== 'loading' && body.state !== 'rendering' && body.state !== 'done') return;
+  state.value = body.state === 'loading' ? 'loading' : 'ready';
+  pages.value = count(body.pages);
+  rendered.value = count(body.rendered);
+  truncatedAt.value = body.truncatedAt === null ? null : count(body.truncatedAt) || null;
+  if (isRecord(body.assets)) {
+    assets.value = {
+      requested: count(body.assets.requested),
+      failed: count(body.assets.failed),
+      cmaps: count(body.assets.cmaps),
+      fonts: count(body.assets.fonts),
+      wasm: count(body.assets.wasm),
+      // 取り損ねた file の名（診断用）。文字列だけを、数と長さを絞って受ける
+      failedUrls: Array.isArray(body.assets.failedUrls)
+        ? body.assets.failedUrls
+            .filter((url): url is string => typeof url === 'string')
+            .slice(0, 5)
+            .map((url) => url.slice(0, 200))
+        : [],
+    };
   }
 }
 
-onMounted(renderAll);
+onMounted(() => {
+  window.addEventListener('message', onMessage);
+  timer = setTimeout(() => {
+    if (!sent) state.value = 'error';
+  }, LOAD_TIMEOUT_MS);
+});
 
 onBeforeUnmount(() => {
-  disposed = true;
-  // 読み込みを止め、worker も終わらせる
-  void task?.destroy().catch(() => {});
-  task = null;
+  window.removeEventListener('message', onMessage);
+  clearTimeout(timer);
 });
 </script>
 
 <template>
-  <div>
-    <p v-if="status === 'loading'" class="py-12 text-center text-sm text-muted-foreground">
+  <div
+    :data-pdf-state="state"
+    :data-pdf-pages="pages"
+    :data-pdf-rendered="rendered"
+    :data-pdf-assets="JSON.stringify(assets)"
+  >
+    <p v-if="state === 'loading'" class="py-3 text-center text-sm text-muted-foreground">
       PDF を読み込み中…
     </p>
     <p
-      v-else-if="status === 'error'"
+      v-else-if="state === 'error'"
       role="alert"
       class="py-12 text-center text-sm text-destructive"
     >
       PDF を表示できませんでした
     </p>
-    <div ref="pages" class="max-h-[75vh] overflow-auto" :class="{ hidden: status === 'error' }" />
+    <iframe
+      ref="frame"
+      :src="VIEWER_URL"
+      :title="name ?? 'PDF'"
+      sandbox="allow-scripts"
+      referrerpolicy="no-referrer"
+      class="h-[75vh] w-full border-0 bg-white"
+      :class="{ hidden: state === 'error' }"
+    />
     <p v-if="truncatedAt" class="pt-2 text-center text-xs text-muted-foreground">
       先頭の {{ truncatedAt }} ページまで表示しています。全体はダウンロードで見られます。
     </p>
