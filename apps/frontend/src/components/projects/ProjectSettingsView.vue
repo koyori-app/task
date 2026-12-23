@@ -154,7 +154,9 @@ async function loadPublicAccess() {
   }
 }
 
-async function savePublicAccess(next: Partial<Pick<PublicAccess, 'is_public' | 'public_attachments' | 'public_reviews'>>) {
+async function savePublicAccess(
+  next: Partial<Pick<PublicAccess, 'is_public' | 'public_attachments' | 'public_reviews'>>,
+) {
   if (!publicAccess.value || publicSaving.value) return;
   publicSaving.value = true;
   publicError.value = null;
@@ -184,7 +186,9 @@ onMounted(() => {
 });
 
 const sections = computed(() => {
-  let list = props.canManage ? allSections : allSections.filter((section) => section.key !== 'danger');
+  let list = props.canManage
+    ? allSections
+    : allSections.filter((section) => section.key !== 'danger');
   if (props.project.is_personal || publicAccessState.value === 'hidden') {
     list = list.filter((section) => section.key !== 'public');
   }
@@ -212,7 +216,11 @@ watch(sections, (next) => {
 watch(
   activeSection,
   (section) => {
-    if (section === 'public' && publicAccessState.value === 'loading' && !props.project.is_personal) {
+    if (
+      section === 'public' &&
+      publicAccessState.value === 'loading' &&
+      !props.project.is_personal
+    ) {
       void loadPublicAccess();
     }
   },
@@ -516,8 +524,16 @@ function onDeleted() {
               <div
                 v-for="item in [
                   { key: 'is_public', label: '公開', desc: 'プロジェクトの読み取りを公開します。' },
-                  { key: 'public_attachments', label: '添付も公開', desc: 'このプロジェクトのタスクの添付ファイルを公開します。' },
-                  { key: 'public_reviews', label: 'レビューも公開', desc: 'PR レビューの指摘・ラウンド・要約を公開します。' },
+                  {
+                    key: 'public_attachments',
+                    label: '添付も公開',
+                    desc: 'このプロジェクトのタスクの添付ファイルを公開します。',
+                  },
+                  {
+                    key: 'public_reviews',
+                    label: 'レビューも公開',
+                    desc: 'PR レビューの指摘・ラウンド・要約を公開します。',
+                  },
                 ] as const"
                 :key="item.key"
                 class="flex items-start gap-3 border-b py-3"
@@ -533,7 +549,11 @@ function onDeleted() {
                   :aria-label="item.label"
                   :disabled="publicSaving"
                   class="relative mt-0.5 h-5 w-9 shrink-0 rounded-full border transition-colors disabled:opacity-50"
-                  :class="publicAccess[item.key] ? 'border-primary bg-primary' : 'border-input bg-secondary'"
+                  :class="
+                    publicAccess[item.key]
+                      ? 'border-primary bg-primary'
+                      : 'border-input bg-secondary'
+                  "
                   @click="savePublicAccess({ [item.key]: !publicAccess[item.key] })"
                 >
                   <span

@@ -402,7 +402,7 @@ pub async fn list_activities<C: DbConn>(
         // 隠れたコメント・タスクを指す履歴は、件数とページ境界を数える前に除く
         base = base
             .filter(sea_orm::sea_query::Expr::cust_with_values(
-                "(NOT (payload ? 'comment_id') OR EXISTS (SELECT 1 FROM task_comments c WHERE c.id::text = payload->>'comment_id' AND c.task_id = $1 AND c.members_only = false))",
+                "(NOT (payload ? 'comment_id') OR EXISTS (SELECT 1 FROM task_comments c WHERE c.id::text = payload->>'comment_id' AND c.task_id = $1 AND c.members_only = false AND (c.parent_comment_id IS NULL OR EXISTS (SELECT 1 FROM task_comments p WHERE p.id = c.parent_comment_id AND p.task_id = $1 AND p.members_only = false))))",
                 [task_id],
             ))
             .filter(sea_orm::sea_query::Expr::cust_with_values(

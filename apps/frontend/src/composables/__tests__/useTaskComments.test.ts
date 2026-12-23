@@ -218,7 +218,11 @@ describe('useTaskComments', () => {
 
     expect(posted).toBe(true);
     const post = requestLog.find((r) => r.method === 'POST');
-    expect(post?.body).toEqual({ body: '新しいコメント', parent_comment_id: null, members_only: false });
+    expect(post?.body).toEqual({
+      body: '新しいコメント',
+      parent_comment_id: null,
+      members_only: false,
+    });
     // invalidate による取り直しで新しい一覧が threads へ反映される
     expect(comments.threads.value.map((t) => t.id)).toEqual(['c-new']);
   });

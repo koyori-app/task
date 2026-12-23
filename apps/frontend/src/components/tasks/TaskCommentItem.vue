@@ -116,8 +116,7 @@ const menuItems = computed(() => [
 function onMenuSelect(value: string) {
   if (value === 'edit') void startEditing();
   else if (value === 'reactions') reactionBarRef.value?.openPeople();
-  else if (value === 'visibility')
-    void props.onSetVisibility?.(!props.comment.members_only);
+  else if (value === 'visibility') void props.onSetVisibility?.(!props.comment.members_only);
   else openDeleteConfirm();
 }
 

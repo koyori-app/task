@@ -18,13 +18,7 @@ const RESOLVED = {
   projectId: PROJECT_UUID,
 };
 const ROUTE = { tenant: 'acme', projectKey: 'ENG', taskId: 'ENG-42' };
-const DESCRIPTION = [
-  '# 見出し',
-  '',
-  '**強調** と `code`',
-  '',
-  '関連: ENG-7',
-].join('\n');
+const DESCRIPTION = ['# 見出し', '', '**強調** と `code`', '', '関連: ENG-7'].join('\n');
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
   return new Response(JSON.stringify(body), {

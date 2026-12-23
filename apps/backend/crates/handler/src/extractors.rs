@@ -598,8 +598,10 @@ impl FromRequestParts<AppState> for ReadCredentials {
             }));
         }
         if session_is_half_authed(&session) {
+            // 検証済みの半認証（利用者あり・停止なし・失効なし）は匿名相当として扱う。
+            // 検証に失敗した半認証は上の分岐で Failed(HalfSession) になる。
             sentry_context::set_user(user.id);
-            return Ok(Self::Failed(ReadFailure::HalfSession));
+            return Ok(Self::Anonymous { client_key });
         }
         sentry_context::set_user(user.id);
         Ok(Self::Authenticated(AuthUser {

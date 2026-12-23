@@ -81,10 +81,7 @@ function isUuid(value: string): boolean {
 /** 空・ドットセグメント・区切り文字を含むパス要素を拒否する。 */
 function validSegment(value: string): boolean {
   return (
-    value.length > 0 &&
-    value !== '.' &&
-    value !== '..' &&
-    !/[\/\\?#%\u0000-\u001f]/.test(value)
+    value.length > 0 && value !== '.' && value !== '..' && !/[\/\\?#%\u0000-\u001f]/.test(value)
   );
 }
 

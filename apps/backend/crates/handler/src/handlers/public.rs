@@ -6,10 +6,9 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderValue, header},
+    http::HeaderValue,
     response::{IntoResponse, Response},
 };
-use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};

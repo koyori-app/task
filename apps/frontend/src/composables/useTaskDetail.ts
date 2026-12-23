@@ -388,7 +388,11 @@ export function useTaskDetail(params: UseTaskDetailParams) {
         queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
         queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
         queryClient.invalidateQueries({ queryKey: ['get', TASK_COMMENTS_PATH] }),
-        invalidateTaskLists(queryClient, { tenantId: tenantId.value, projectId: projectId.value }, { kind: 'project' }),
+        invalidateTaskLists(
+          queryClient,
+          { tenantId: tenantId.value, projectId: projectId.value },
+          { kind: 'project' },
+        ),
       ]);
       return true;
     } catch (error) {

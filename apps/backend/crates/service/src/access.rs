@@ -732,10 +732,36 @@ pub async fn authorize_project_read<C: DbConn>(
                     if snapshot.require_2fa && !subject.is_bot && !snapshot.satisfies_2fa {
                         return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
                     }
-                    match public_project_read(db, tenant_id, project_id, kind).await? {
-                        Some(read) => Ok(read),
-                        None if kind == ReadKind::Lookup => Err(AppError::NotFound),
-                        None => Err(err),
+                    let Some(row) = project_public_row(db, tenant_id, project_id).await? else {
+                        // 逆引きは 404。通常 GET は元の 403（存在を隠す境界を維持する）。
+                        return if kind == ReadKind::Lookup {
+                            Err(AppError::NotFound)
+                        } else {
+                            Err(err)
+                        };
+                    };
+                    if !row.is_public {
+                        // 非公開なら通常は元の 403、逆引きは 404。
+                        return if kind == ReadKind::Lookup {
+                            Err(AppError::NotFound)
+                        } else {
+                            Err(err)
+                        };
+                    }
+                    let options = PublicOptions {
+                        attachments: row.public_attachments,
+                        reviews: row.public_reviews,
+                    };
+                    let allowed = match kind {
+                        ReadKind::Standard | ReadKind::Lookup => true,
+                        ReadKind::Attachments => options.attachments,
+                        ReadKind::Reviews => options.reviews,
+                    };
+                    if allowed {
+                        Ok(public_read(tenant_id, project_id, options))
+                    } else {
+                        // 公開はされているが追加設定が無効な添付・レビューは 404。
+                        Err(AppError::NotFound)
                     }
                 }
                 Err(err) => Err(err),

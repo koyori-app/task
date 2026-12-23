@@ -108,7 +108,11 @@ const props = defineProps<{
    * 投稿の確定（useTaskComments.submitComment）。成功で true を返したら
    * 下書きを消す。失敗時は下書きを残し、submitError が拒否理由を表示する。
    */
-  onSubmit: (body: string, parentCommentId?: string | null, membersOnly?: boolean) => Promise<boolean>;
+  onSubmit: (
+    body: string,
+    parentCommentId?: string | null,
+    membersOnly?: boolean,
+  ) => Promise<boolean>;
   /** 編集の確定（useTaskComments.updateComment） */
   onUpdate: (commentId: string, body: string) => Promise<boolean>;
   /** 削除の確定（useTaskComments.deleteComment） */
@@ -377,7 +381,9 @@ async function deleteThread(threadId: string) {
             :on-clear-delete-error="onClearDeleteError"
             :can-manage-visibility="canManageVisibility"
             :visibility-pending="visibilityPendingId === openThread.id"
-            :on-set-visibility="(membersOnly: boolean) => setThreadVisibility(openThread!.id, membersOnly)"
+            :on-set-visibility="
+              (membersOnly: boolean) => setThreadVisibility(openThread!.id, membersOnly)
+            "
           />
 
           <div v-if="openThread.replies.length" class="flex items-center gap-2 px-2 pt-2 pb-1">
@@ -410,7 +416,9 @@ async function deleteThread(threadId: string) {
             :on-clear-delete-error="onClearDeleteError"
             :can-manage-visibility="canManageVisibility"
             :visibility-pending="visibilityPendingId === reply.id"
-            :on-set-visibility="(membersOnly: boolean) => setThreadVisibility(reply.id, membersOnly)"
+            :on-set-visibility="
+              (membersOnly: boolean) => setThreadVisibility(reply.id, membersOnly)
+            "
           />
 
           <p
@@ -627,6 +635,6 @@ async function deleteThread(threadId: string) {
       <p v-if="visibilityError" role="alert" class="pt-1 text-xs text-destructive">
         {{ visibilityError }}
       </p>
-</form>
+    </form>
   </section>
 </template>

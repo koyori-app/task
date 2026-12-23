@@ -249,6 +249,7 @@ async function setAllowPublic(next: boolean) {
     if (error || !data) throw error ?? new Error('failed');
     allowPublic.value = data.allow_public_projects;
     void queryClient.invalidateQueries({ queryKey: ['get', LIST_TENANTS_PATH] });
+    void tenantStore.loadTenants();
   } catch {
     allowPublic.value = previous;
     publicError.value = '保存できませんでした。';

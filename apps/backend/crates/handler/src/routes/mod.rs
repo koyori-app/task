@@ -103,7 +103,8 @@ pub fn create_routes() -> OpenApiRouter<AppState> {
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         ))
-        .layer(axum::middleware::from_fn(
+        // MatchedPath は経路解決の後に挿入されるため、route_layer で経路解決後に掛ける
+        .route_layer(axum::middleware::from_fn(
             crate::middlewares::no_store_public_reads::no_store_public_reads,
         ))
 }

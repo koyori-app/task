@@ -788,3 +788,35 @@ export const MentionInsideCodeStaysText: Story = {
     await expect(canvas.getByLabelText('説明').textContent).toContain(`<@${MENTION_ALICE}>`);
   },
 };
+
+/** 作成時に「メンバーのみ」を付けると POST の本文に載り、成功後に外れる */
+export const MembersOnlyOnCreate: Story = {
+  name: 'メンバーのみで作成すると members_only が送られる',
+  beforeEach() {
+    const mock = mockCreate();
+    createdSpy.mockClear();
+    const unpin = pinKeepOpenOff();
+    return () => {
+      unpin();
+      mock.restore();
+    };
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await user.type(await canvas.findByLabelText(/タイトル/), '限定タスク');
+    const checkbox = canvas.getByRole('checkbox', { name: 'メンバーのみ' });
+    await expect(checkbox).not.toBeChecked();
+    await user.click(checkbox);
+    await expect(checkbox).toBeChecked();
+    const submit = await canvas.findByRole('button', { name: '作成' });
+    await waitFor(() => expect(submit).toBeEnabled());
+    await user.click(submit);
+    await waitFor(() => expect(postedRequest()).toBeDefined());
+    const request = postedRequest();
+    await expect(request.clone().json()).resolves.toMatchObject({
+      title: '限定タスク',
+      members_only: true,
+    });
+  },
+};

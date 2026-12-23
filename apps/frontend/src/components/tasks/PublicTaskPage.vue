@@ -3,7 +3,10 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { Alert, Button } from '@koyori-app/ui-vue';
 import { publicClient } from '@/lib/api';
 import { collectPages } from '@/lib/cursor-pages';
-import type { ErrorData, PublicTaskData } from '@/pages/@tenant/projects/@projectKey/tasks/@taskId/+data';
+import type {
+  ErrorData,
+  PublicTaskData,
+} from '@/pages/@tenant/projects/@projectKey/tasks/@taskId/+data';
 
 type CommentThread = {
   id: string;
@@ -13,7 +16,12 @@ type CommentThread = {
   replies: { id: string; user: { name: string }; body: string | null; is_deleted: boolean }[];
 };
 type Attachment = { id: string; drive_file_id: string; name?: string };
-type ReviewRow = { id: string; round: number; summary?: string | null; reviewer?: { name?: string } };
+type ReviewRow = {
+  id: string;
+  round: number;
+  summary?: string | null;
+  reviewer?: { name?: string };
+};
 
 const props = defineProps<{ data: PublicTaskData | ErrorData }>();
 
@@ -28,15 +36,23 @@ const descriptionHtml = computed(() =>
     ? props.data.descriptionHtml
     : null,
 );
-const descriptionText = computed(() => task.value?.description ?? props.data.descriptionSource ?? '');
+const descriptionText = computed(
+  () => task.value?.description ?? props.data.descriptionSource ?? '',
+);
 
 const statusName = ref<string | null>(null);
 const comments = ref<CommentThread[]>([]);
 const activities = ref<{ id: string; event_type: string; created_at: string }[]>([]);
-const relations = ref<{ subtasks: { id: string; title: string }[]; blocks: { task: { id: string; title: string } }[]; blocked_by: { task: { id: string; title: string } }[] } | null>(null);
+const relations = ref<{
+  subtasks: { id: string; title: string }[];
+  blocks: { task: { id: string; title: string } }[];
+  blocked_by: { task: { id: string; title: string } }[];
+} | null>(null);
 const attachments = ref<Attachment[]>([]);
 const reviews = ref<ReviewRow[]>([]);
-const forge = ref<{ pull_requests: { id: string; number: number; title?: string | null; state: string }[] } | null>(null);
+const forge = ref<{
+  pull_requests: { id: string; number: number; title?: string | null; state: string }[];
+} | null>(null);
 const loadError = ref<string | null>(null);
 const loading = ref(false);
 
@@ -53,6 +69,11 @@ function errorMessage(status: number): string {
   if (status === 403) return 'このタスクは閲覧できません。';
   if (status === 429) return 'アクセスが集中しています。しばらくしてから再試行してください。';
   return 'タスクを読み込めませんでした。';
+}
+
+/** openapi-fetch のエラーは本文だけで応答を持たないので、状態コードを読める形で投げる。 */
+function throwOnError(res: { error?: unknown; response?: Response }) {
+  if (res.error) throw { response: res.response, error: res.error };
 }
 
 async function load() {
@@ -78,7 +99,7 @@ async function load() {
           '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments',
           { params: { path, query: cursor ? { cursor } : {} }, signal },
         );
-        if (res.error) throw res.error;
+        throwOnError(res);
         return { data: res.data!, response: res.response };
       }, signal),
       publicClient.GET('/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/activities', {
@@ -91,13 +112,13 @@ async function load() {
       }),
     ]);
     if (current !== generation) return;
-    if (statusRes.error) throw statusRes.error;
+    throwOnError(statusRes);
     statusName.value =
       statusRes.data?.find((status) => status.id === task.value?.status_id)?.name ?? null;
     comments.value = commentsRes.flatMap((page) => page.comments as CommentThread[]);
-    if (activitiesRes.error) throw activitiesRes.error;
+    throwOnError(activitiesRes);
     activities.value = (activitiesRes.data?.activities ?? []) as typeof activities.value;
-    if (relationsRes.error) throw relationsRes.error;
+    throwOnError(relationsRes);
     relations.value = (relationsRes.data ?? null) as unknown as typeof relations.value;
 
     if (publicAccess.value.attachments) {
@@ -106,7 +127,7 @@ async function load() {
         { params: { path }, signal },
       );
       if (current !== generation) return;
-      if (attachmentRes.error) throw attachmentRes.error;
+      throwOnError(attachmentRes);
       attachments.value = (attachmentRes.data?.attachments ?? []) as Attachment[];
     }
     const forgeRes = await publicClient.GET(
@@ -133,7 +154,12 @@ async function load() {
 }
 
 watch(
-  () => [props.data.mode, props.data.route.tenant, props.data.route.projectKey, props.data.route.taskId],
+  () => [
+    props.data.mode,
+    props.data.route.tenant,
+    props.data.route.projectKey,
+    props.data.route.taskId,
+  ],
   () => {
     controller?.abort();
     comments.value = [];
@@ -205,11 +231,7 @@ function retry() {
           <strong>{{ thread.user.name }}</strong>
           <p class="whitespace-pre-wrap">{{ thread.body }}</p>
         </li>
-        <li
-          v-for="reply in thread.replies"
-          :key="reply.id"
-          class="ml-4 border-l pl-3"
-        >
+        <li v-for="reply in thread.replies" :key="reply.id" class="ml-4 border-l pl-3">
           <strong>{{ reply.user.name }}</strong>
           <p class="whitespace-pre-wrap">{{ reply.body }}</p>
         </li>

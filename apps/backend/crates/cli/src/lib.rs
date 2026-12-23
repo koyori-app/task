@@ -314,14 +314,14 @@ impl Context {
         }
     }
 
-    /// この実行が匿名（行き先の明示があり、使えるトークンが無い）か。
-    pub(crate) fn is_anonymous(&self) -> Result<bool> {
+    /// この実行が匿名（行き先の明示があり、使えるトークンが無い）なら、その行き先を返す。
+    pub(crate) fn anonymous_api_url(&self) -> Result<Option<String>> {
         let (api_url, config) = self.api_url()?;
         let Some((api_url, api_url_source)) = api_url else {
-            return Ok(false);
+            return Ok(None);
         };
         if !matches!(api_url_source, Source::Flag(_) | Source::Env(_)) {
-            return Ok(false);
+            return Ok(None);
         }
         Ok(matches!(
             config::resolve_token(
@@ -332,7 +332,8 @@ impl Context {
                 &self.store.path(),
             ),
             ResolvedToken::Missing
-        ))
+        )
+        .then_some(api_url))
     }
 
     /// テナントを含まないパスだけを叩く口（`auth whoami` と通知）。テナントを引かない。
@@ -368,11 +369,19 @@ pub async fn run(cli: Cli, context: &Context) -> Result<i32> {
     let context = &base.for_run(cli.api_url.clone(), cli.tenant.clone());
 
     // 匿名（トークン無し）で読めるのは公開 API の読み取りだけ。書き込みや一覧の解決を
-    // 要する口は、入力を読んだり API を叩いたりする前に 2 で止める
-    if context.is_anonymous()? && !anonymous_allowed(&cli.command) {
-        return Err(CliError::validation(
-            "This command requires authentication. Run `task auth login --api-url <url>`; anonymous mode only reads public projects.",
-        ));
+    // 要する口は、入力を読んだり API を叩いたりする前に 2 で止める。
+    // 接続を要らないコマンドは、リポジトリの設定ファイルも読まずにそのまま通す
+    let local_command = matches!(
+        cli.command,
+        Command::Auth { .. } | Command::Config { .. } | Command::Init(..) | Command::SelfUpdate
+    );
+    if !local_command
+        && !anonymous_allowed(&cli.command)
+        && let Some(api_url) = context.anonymous_api_url()?
+    {
+        return Err(CliError::validation(format!(
+            "Not logged in to {api_url}; run `task auth login --api-url {api_url}`"
+        )));
     }
 
     // 設定を要らないコマンド（`config` と `auth login` / `logout`）を、設定不足で落とさない。

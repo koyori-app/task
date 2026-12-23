@@ -520,7 +520,8 @@ async fn guest_login_requires_2fa_setup_under_require_2fa() {
         "① require_2fa テナントの客分にはセットアップ要求が立つ"
     );
 
-    // ② 2FA 設定完了前は、名指しの project の API も 403
+    // ② 2FA 設定完了前は、名指しの project の API も 401（検証済みの半認証は
+    // 公開読み取りでは匿名相当として扱われ、非公開プロジェクトは 401 になる）
     assert_eq!(
         app.get_with_session(&format!(
             "/v1/tenants/{}/projects/{}",
@@ -528,8 +529,8 @@ async fn guest_login_requires_2fa_setup_under_require_2fa() {
         ))
         .await
         .status(),
-        StatusCode::FORBIDDEN,
-        "② half-authenticated のままでは客分の project も 403"
+        StatusCode::UNAUTHORIZED,
+        "② half-authenticated のままでは客分の project も 401"
     );
 
     app.cleanup_user(s.guest.id).await;

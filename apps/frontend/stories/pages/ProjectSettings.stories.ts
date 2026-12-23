@@ -103,6 +103,12 @@ type MockOptions = {
   hangStatuses?: boolean;
   noProject?: boolean;
   statuses?: typeof sampleStatuses;
+  publicAccess?: {
+    is_public?: boolean;
+    public_attachments?: boolean;
+    public_reviews?: boolean;
+    allow_public_projects?: boolean;
+  };
 };
 
 let fetchSpy: ReturnType<typeof fn> | null = null;
@@ -114,6 +120,13 @@ function mockFetch(overrides: MockOptions = {}) {
     const original = globalThis.fetch;
     putBodies = [];
     let currentStatuses = structuredClone(overrides.statuses ?? sampleStatuses);
+    let currentPublicAccess = {
+      is_public: false,
+      public_attachments: false,
+      public_reviews: false,
+      allow_public_projects: true,
+      ...overrides.publicAccess,
+    };
     fetchSpy = fn().mockImplementation(async (req: Request | string | URL, init?: RequestInit) => {
       const url = req instanceof Request ? req.url : String(req);
       const method = req instanceof Request ? req.method : 'GET';
@@ -161,6 +174,18 @@ function mockFetch(overrides: MockOptions = {}) {
         const merged = { ...currentStatuses[index]!, ...body };
         currentStatuses[index] = { ...merged, is_done_state: merged.category === 'done' };
         return jsonResponse(currentStatuses[index]);
+      }
+      if (pathname.endsWith('/public-access')) {
+        if (method === 'GET') return jsonResponse(currentPublicAccess);
+        if (method === 'PUT') {
+          if (overrides.rejectWrite) {
+            return jsonResponse({ message: 'error' }, overrides.rejectWrite);
+          }
+          const body = await (req as Request).json();
+          putBodies.push(body);
+          currentPublicAccess = { ...currentPublicAccess, ...body };
+          return jsonResponse(currentPublicAccess);
+        }
       }
       if (method === 'PUT' || method === 'DELETE') {
         if (overrides.rejectWrite) {
@@ -509,5 +534,31 @@ export const NotFound: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await expect(canvas.findByText('プロジェクトが見つかりません')).resolves.toBeInTheDocument();
+  },
+};
+
+export const PublicSection: Story = {
+  name: '公開セクション: テナント未許可の注記と公開への切り替え',
+  beforeEach: mockFetch({ publicAccess: { allow_public_projects: false } }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    await user.click(await canvas.findByRole('button', { name: '公開' }));
+    await expect(canvas.findByRole('heading', { name: '公開' })).resolves.toBeInTheDocument();
+    await expect(
+      canvas.findByText(
+        /テナントのオーナーが「インターネットへの公開を許可」を有効にしていないため/,
+      ),
+    ).resolves.toBeInTheDocument();
+
+    const toggle = await canvas.findByRole('switch', { name: '公開' });
+    await expect(toggle).toHaveAttribute('aria-checked', 'false');
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'));
+    await expect(putBodies.at(-1)).toMatchObject({
+      is_public: true,
+      public_attachments: false,
+      public_reviews: false,
+    });
   },
 };

@@ -13,7 +13,7 @@ use axum::{
 
 /// 公開の読み取りが成立しうる GET のパステンプレート。
 pub const PUBLIC_READ_PATHS: &[&str] = &[
-    "/v1/tenants/{tenant_id}/projects/{project_id}",
+    "/v1/tenants/{tenant_id}/projects/{id}",
     "/v1/tenants/{tenant_id}/projects/{project_id}/statuses",
     "/v1/tenants/{tenant_id}/projects/{project_id}/labels",
     "/v1/tenants/{tenant_id}/projects/{project_id}/custom-fields",

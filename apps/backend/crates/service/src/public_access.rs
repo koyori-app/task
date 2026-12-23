@@ -3,8 +3,8 @@
 use common::cache::redis::RedisConnection;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QuerySelect, TransactionTrait, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QuerySelect, TransactionTrait, prelude::Uuid,
 };
 
 use crate::access::{AccessSubject, authorize_tenant, tenant_role};
