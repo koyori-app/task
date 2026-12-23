@@ -48,6 +48,18 @@ minimumReleaseAgeExclude:
   - '@koyori-app/ui-vue'
   - '@koyori-app/arc@0.1.0-alpha.9'
   - '@koyori-app/arc-vue@0.1.0-alpha.9'
+  - '@vue/compiler-core@3.6.0-rc.19'
+  - '@vue/compiler-dom@3.6.0-rc.19'
+  - '@vue/compiler-sfc@3.6.0-rc.19'
+  - '@vue/compiler-ssr@3.6.0-rc.19'
+  - '@vue/compiler-vapor@3.6.0-rc.19'
+  - '@vue/reactivity@3.6.0-rc.19'
+  - '@vue/runtime-core@3.6.0-rc.19'
+  - '@vue/runtime-dom@3.6.0-rc.19'
+  - '@vue/runtime-vapor@3.6.0-rc.19'
+  - '@vue/server-renderer@3.6.0-rc.19'
+  - '@vue/shared@3.6.0-rc.19'
+  - vue@3.6.0-rc.19
 overrides:
   vite: 'catalog:'
 peerDependencyRules:

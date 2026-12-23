@@ -555,6 +555,7 @@ describe('TaskGroupedList のサブタスクの初期展開', () => {
     await wrapper.setProps({
       groups: [{ ...group, tasks: [...twoRows[0].tasks, taskFixture('task-c', 'C')], total: 3 }],
     });
+    await flushPromises();
 
     expect(branchOf(wrapper, 'task-c').exists()).toBe(true);
   });
