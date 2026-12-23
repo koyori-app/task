@@ -27,7 +27,7 @@
 // - 直しとマージ可否: 題・本文・位置を直しても、集計の判定（塞いでいる件数・マージ可否）は変わらない
 // - 直しの境界（IDOR）: 別プロジェクト（同じテナント）・別テナントの指摘 id を渡すと 404 で、指摘は変わらず履歴も残らない（対照: 正しいプロジェクトの道なら 200）
 
-use crate::common::TestApp;
+use crate::common::{TestApp, progress_of, set_auto_progress, set_progress};
 use axum::http::StatusCode;
 use entity::scopes::Scope;
 use entity::{
@@ -4265,6 +4265,55 @@ async fn deferred_tasks_take_completed_at_from_the_status_they_move_to() {
     assert_eq!(row.status_id, todo);
     assert!(row.completed_at.is_some());
     assert_eq!(mismatched(&fx).await, 0);
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 繰り延べ先タスクの起票・取り消し・再度の繰り延べでも、完了に合わせて進捗を 100% にし、元に戻す
+/// （TASK-686）
+#[tokio::test]
+async fn deferred_tasks_follow_the_auto_progress_setting() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let todo = status_id_of(&fx, "Todo").await;
+    set_auto_progress(&fx.app.state.db, fx.project_id, true).await;
+
+    let (_, finding) = submit_round(&fx, 764, "low", "進捗").await;
+    let task = deferred_task_of(transition(&fx, &finding, "deferred").await).await;
+    assert_eq!(progress_of(&fx.app.state.db, task).await, (0, None));
+    set_progress(&fx.app.state.db, task, 37, None).await;
+
+    // 取り消しで完了へ、再度の繰り延べで既定（未完了）へ戻る
+    assert_eq!(
+        transition(&fx, &finding, "open").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(progress_of(&fx.app.state.db, task).await, (100, Some(37)));
+    let again = deferred_task_of(transition(&fx, &finding, "deferred").await).await;
+    assert_eq!(again, task);
+    assert_eq!(progress_of(&fx.app.state.db, task).await, (37, None));
+
+    // 既定が完了のとき。居たタスクは分類の変更で 100% になり、取り消しと再度の繰り延べは完了間の移動
+    crate::task_update_concurrency_integration::change_category(
+        &fx.app,
+        fx.project_id,
+        todo,
+        "done",
+    )
+    .await
+    .expect("todo becomes done");
+    assert_eq!(progress_of(&fx.app.state.db, task).await, (100, Some(37)));
+    for state in ["open", "deferred"] {
+        assert_eq!(
+            transition(&fx, &finding, state).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(progress_of(&fx.app.state.db, task).await, (100, Some(37)));
+    }
+    let (_, fresh) = submit_round(&fx, 765, "low", "新しい繰り延べ").await;
+    let created = deferred_task_of(transition(&fx, &fresh, "deferred").await).await;
+    assert_eq!(progress_of(&fx.app.state.db, created).await, (100, Some(0)));
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;

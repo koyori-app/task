@@ -98,7 +98,17 @@ fn schedule_with_parent_defaults(
 pub async fn create_task_in_txn<C: ConnectionTrait>(
     txn: &C,
     ctx: &CreateTaskContext,
+    payload: CreateTaskRequest,
+) -> Result<tasks::Model, AppError> {
+    create_task_with(txn, ctx, payload, None).await
+}
+
+/// `auto_progress` は、一括作成が全件に使う「完了時に進捗を 100% にする」の値。`None` なら要るときに読む
+async fn create_task_with<C: ConnectionTrait>(
+    txn: &C,
+    ctx: &CreateTaskContext,
     mut payload: CreateTaskRequest,
+    auto_progress: Option<bool>,
 ) -> Result<tasks::Model, AppError> {
     if let (Some(s), Some(h)) = (payload.soft_deadline, payload.hard_deadline)
         && s >= h
@@ -157,7 +167,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         parent.as_ref(),
     );
 
-    let model = tasks::ActiveModel {
+    let mut active = tasks::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(ctx.project_id),
         seq_id: Set(seq_id),
@@ -166,6 +176,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         status_id: Set(payload.status_id),
         priority: Set(payload.priority.unwrap_or(tasks::TaskPriority::Medium)),
         progress_pct: Set(payload.progress_pct.unwrap_or(0)),
+        progress_before_done: Set(None),
         parent_task_id: Set(payload.parent_task_id),
         milestone_id: Set(payload.milestone_id),
         task_type_id: Set(payload.task_type_id),
@@ -181,10 +192,22 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         updated_at: Set(chrono::Utc::now().into()),
         completed_at: Set(crate::statuses::completed_at_in(&status, None)),
         deleted_at: Set(None),
-    }
-    .insert(txn)
-    .await
-    .map_err(crate::task_types::assignment_error)?;
+    };
+    let auto_progress = status.is_done()
+        && match auto_progress {
+            Some(value) => value,
+            None => crate::task_progress::enabled(txn, ctx.project_id).await?,
+        };
+    crate::task_progress::apply(
+        &mut active,
+        Some((false, status.is_done())),
+        auto_progress,
+        None,
+    );
+    let model = active
+        .insert(txn)
+        .await
+        .map_err(crate::task_types::assignment_error)?;
 
     let mut seen = HashSet::new();
     payload.assignees.retain(|a| seen.insert(a.user_id));
@@ -395,9 +418,10 @@ pub async fn bulk_create_tasks(
             .all(&txn)
             .await?;
     }
+    let auto_progress = crate::task_progress::enabled(&txn, project_id).await?;
     let mut models = Vec::with_capacity(payload.tasks.len());
     for (i, item) in payload.tasks.into_iter().enumerate() {
-        let model = create_task_in_txn(&txn, ctx, item)
+        let model = create_task_with(&txn, ctx, item, Some(auto_progress))
             .await
             .map_err(|e| match e {
                 AppError::Internal(_) => e,
@@ -499,6 +523,7 @@ mod tests {
             status_id: Uuid::nil(),
             priority: tasks::TaskPriority::Medium,
             progress_pct: 0,
+            progress_before_done: None,
             parent_task_id: None,
             milestone_id: None,
             sprint_id: None,

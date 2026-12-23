@@ -753,6 +753,7 @@ mod tests {
             status_id: id,
             priority: tasks::TaskPriority::Medium,
             progress_pct: 0,
+            progress_before_done: None,
             parent_task_id: None,
             milestone_id: None,
             sprint_id: None,

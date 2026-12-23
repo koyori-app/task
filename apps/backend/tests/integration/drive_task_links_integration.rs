@@ -66,6 +66,7 @@ async fn insert_task(app: &TestApp, project: &Project, created_by: Uuid, seq_id:
         status_id: Set(project.status_id),
         priority: Set(tasks::TaskPriority::Medium),
         progress_pct: Set(0),
+        progress_before_done: Set(None),
         parent_task_id: Set(None),
         milestone_id: Set(None),
         sprint_id: Set(None),

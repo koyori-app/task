@@ -15,6 +15,7 @@ mod m20261210220000_personal_token_projects;
 mod m20261213000000_notification_discord_mention;
 mod m20261222000000_totp_last_used_step;
 mod m20261223060000_user_review_automation;
+mod m20261223120000_auto_progress_on_done;
 mod m20261224000000_webhook_sending_until;
 pub mod squash;
 
@@ -42,6 +43,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222000000_totp_last_used_step::Migration),
             Box::new(m20261224000000_webhook_sending_until::Migration),
             Box::new(m20261223060000_user_review_automation::Migration),
+            Box::new(m20261223120000_auto_progress_on_done::Migration),
         ]
     }
 }

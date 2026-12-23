@@ -1,4 +1,6 @@
-use crate::common::{TestApp, TestTenantProject, TestUser};
+use crate::common::{
+    TestApp, TestTenantProject, TestUser, progress_of, set_auto_progress, set_progress,
+};
 use axum::{
     Router,
     body::Body,
@@ -968,4 +970,91 @@ async fn inverse_blocking_relations_end_in_one_success_and_one_conflict() {
         .try_get::<i64>("", "n")
         .unwrap();
     assert_eq!(edges, 1, "片方の向きだけが残る");
+}
+
+// ---- 完了時に進捗を 100% にする設定（TASK-686） ----
+
+/// 分類の変更と移動が重なっても、進捗は確定した区分に合う
+#[tokio::test]
+async fn progress_follows_the_category_that_a_concurrent_change_committed() {
+    // (移す先を未完了から完了へ変えるか, 移すタスク, 前から居たタスク)
+    for (promote, moved_to, held_to) in [
+        (true, (100, Some(37)), (100, Some(20))),
+        (false, (37, None), (20, None)),
+    ] {
+        let fx = MoveFx::new().await;
+        let db = &fx.app.state.db;
+        set_auto_progress(db, fx.project_id, true).await;
+        let (target, category) = if promote {
+            (fx.todo_b, "done")
+        } else {
+            (fx.done, "todo")
+        };
+        let held = fx.task(target).await;
+        let task = fx.task(fx.todo).await;
+        if promote {
+            set_progress(db, held, 20, None).await;
+        } else {
+            set_progress(db, held, 100, Some(20)).await;
+        }
+        set_progress(db, task, 37, None).await;
+        let statuses = fx
+            .overlap(
+                held,
+                || fx.change_category(target, category),
+                || {
+                    fx.send(
+                        "PUT",
+                        format!("/tasks/{task}"),
+                        json!({"status_id": target}),
+                    )
+                },
+            )
+            .await;
+        assert_eq!(statuses, (StatusCode::OK, StatusCode::OK));
+        assert_eq!(progress_of(db, task).await, moved_to, "promote={promote}");
+        assert_eq!(progress_of(db, held).await, held_to, "promote={promote}");
+    }
+}
+
+/// 進捗の更新と完了が重なったら、確定した順に適用した値になる。親を同時に変える更新は
+/// 直列化の失敗でやり直しても、確定後の進捗を退避する
+#[tokio::test]
+async fn progress_update_overlapping_completion_is_applied_in_commit_order() {
+    let fx = MoveFx::new().await;
+    let db = &fx.app.state.db;
+    set_auto_progress(db, fx.project_id, true).await;
+    let parent = fx.task(fx.todo).await;
+    let edit = json!({"progress_pct": 60});
+    let finish = json!({"status_id": fx.done});
+    let finish_with_parent = json!({"status_id": fx.done, "parent_task_id": parent});
+    for (first, second, expected, reopened) in [
+        (&edit, &finish, (100, Some(60)), 60),
+        (&edit, &finish_with_parent, (100, Some(60)), 60),
+        (&finish, &edit, (60, None), 60),
+        (&finish, &finish, (100, Some(37)), 37),
+    ] {
+        let task = fx.task(fx.todo).await;
+        set_progress(db, task, 37, None).await;
+        let path = format!("/tasks/{task}");
+        let statuses = fx
+            .overlap(
+                task,
+                || fx.send("PUT", path.clone(), first.clone()),
+                || fx.send("PUT", path.clone(), second.clone()),
+            )
+            .await;
+        assert_eq!(
+            statuses,
+            (StatusCode::OK, StatusCode::OK),
+            "{first} {second}"
+        );
+        assert_eq!(progress_of(db, task).await, expected, "{first} {second}");
+        let status = fx
+            .send("PUT", path, json!({"status_id": fx.todo}))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(progress_of(db, task).await, (reopened, None));
+    }
 }

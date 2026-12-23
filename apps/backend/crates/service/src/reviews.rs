@@ -1025,6 +1025,15 @@ async fn reopen_deferred_task<C: ConnectionTrait>(
     let mut active: tasks::ActiveModel = task.into();
     active.status_id = Set(default_status.id);
     active.completed_at = Set(completed_at);
+    let auto_progress = !current.is_done()
+        && default_status.is_done()
+        && crate::task_progress::enabled(db, project_id).await?;
+    crate::task_progress::apply(
+        &mut active,
+        Some((current.is_done(), default_status.is_done())),
+        auto_progress,
+        None,
+    );
     active.updated_at = Set(chrono::Utc::now().into());
     active.update(db).await?;
     if reopened {
@@ -1095,7 +1104,7 @@ async fn create_deferred_task<C: ConnectionTrait>(
         location
     );
 
-    let task = tasks::ActiveModel {
+    let mut active = tasks::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),
         seq_id: Set(seq_id),
@@ -1104,6 +1113,7 @@ async fn create_deferred_task<C: ConnectionTrait>(
         status_id: Set(status.id),
         priority: Set(tasks::TaskPriority::Low),
         progress_pct: Set(0),
+        progress_before_done: Set(None),
         parent_task_id: Set(None),
         milestone_id: Set(None),
         sprint_id: Set(None),
@@ -1119,9 +1129,15 @@ async fn create_deferred_task<C: ConnectionTrait>(
         updated_at: Set(now.into()),
         completed_at: Set(crate::statuses::completed_at_in(status, None)),
         deleted_at: Set(None),
-    }
-    .insert(db)
-    .await?;
+    };
+    let auto_progress = status.is_done() && crate::task_progress::enabled(db, project_id).await?;
+    crate::task_progress::apply(
+        &mut active,
+        Some((false, status.is_done())),
+        auto_progress,
+        None,
+    );
+    let task = active.insert(db).await?;
 
     // リンクが無いので書き戻しの要求（Updated）は渡さない
     dispatch(
@@ -1190,6 +1206,12 @@ pub async fn close_deferred_task<C: ConnectionTrait>(
         Some(status) => {
             active.status_id = Set(status.id);
             active.completed_at = Set(crate::statuses::completed_at_in(&status, completed_at));
+            let was_done = project_statuses::Entity::find_by_id(from_status_id)
+                .one(db)
+                .await?
+                .is_some_and(|from| from.is_done());
+            let auto_progress = !was_done && crate::task_progress::enabled(db, project_id).await?;
+            crate::task_progress::apply(&mut active, Some((was_done, true)), auto_progress, None);
             (status.id != from_status_id).then_some(status.name)
         }
         None => {

@@ -1447,6 +1447,7 @@ impl TestApp {
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
             default_done_status_id: Set(None),
+            auto_progress_on_done: Set(false),
         }
         .insert(&self.state.db)
         .await
@@ -2183,6 +2184,7 @@ pub async fn insert_extra_project(app: &TestApp, tenant_id: Uuid) -> Uuid {
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        auto_progress_on_done: Set(false),
     }
     .insert(&app.state.db)
     .await
@@ -2536,4 +2538,34 @@ pub async fn insert_forgejo_integration(
     .insert(db)
     .await
     .expect("insert forgejo integration")
+}
+
+/// 「完了時に進捗を 100% にする」（`projects.auto_progress_on_done`）を DB で直接切り替える
+pub async fn set_auto_progress(db: &DatabaseConnection, project_id: Uuid, on: bool) {
+    execute_sql(
+        db,
+        "UPDATE projects SET auto_progress_on_done = $2 WHERE id = $1",
+        vec![project_id.into(), on.into()],
+    )
+    .await;
+}
+
+/// タスクの進捗と退避（`progress_before_done`）を DB で直接入れる
+pub async fn set_progress(db: &DatabaseConnection, task_id: Uuid, now: i16, saved: Option<i16>) {
+    execute_sql(
+        db,
+        "UPDATE tasks SET progress_pct = $2, progress_before_done = $3 WHERE id = $1",
+        vec![task_id.into(), now.into(), saved.into()],
+    )
+    .await;
+}
+
+/// タスクの (進捗, 退避)
+pub async fn progress_of(db: &DatabaseConnection, task_id: Uuid) -> (i16, Option<i16>) {
+    let task = entity::tasks::Entity::find_by_id(task_id)
+        .one(db)
+        .await
+        .expect("query task")
+        .expect("task row");
+    (task.progress_pct, task.progress_before_done)
 }

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use crate::common::{TestApp, TestTenantProject};
+use crate::common::{TestApp, TestTenantProject, progress_of, set_auto_progress, set_progress};
 use axum::http::StatusCode;
 use entity::project_statuses::StatusCategory;
 use entity::{project_statuses, projects, task_assignees, tasks};
@@ -724,6 +724,8 @@ async fn promoting_a_second_done_status_completes_its_tasks_and_keeps_the_first(
 #[tokio::test]
 async fn promoting_a_done_status_rolls_back_flags_and_task_timestamps_on_partial_failure() {
     let (app, tp, old_done_id, next_done_id, old_task_id, next_task_id) = setup().await;
+    set_auto_progress(&app.state.db, tp.project_id, true).await;
+    set_progress(&app.state.db, next_task_id, 37, None).await;
     let suffix = Uuid::new_v4().simple().to_string();
     let function_name = format!("fail_done_switch_{suffix}");
     let trigger_name = format!("fail_done_switch_trigger_{suffix}");
@@ -774,6 +776,11 @@ async fn promoting_a_done_status_rolls_back_flags_and_task_timestamps_on_partial
         .unwrap();
     assert!(old_task.completed_at.is_some());
     assert!(next_task.completed_at.is_none());
+    assert_eq!(
+        progress_of(&app.state.db, next_task_id).await,
+        (37, None),
+        "進捗と退避も一緒に巻き戻る"
+    );
 }
 
 async fn reorder(app: &TestApp, tp: &TestTenantProject, ids: &serde_json::Value) -> StatusCode {
@@ -2063,4 +2070,95 @@ async fn deleting_a_status_moves_live_and_deleted_tasks_to_the_given_status() {
     assert_eq!(live.status_id, done_id);
     assert!(live.completed_at.is_some());
     assert_eq!(task_row(&app, deleted).await.status_id, done_id);
+}
+
+/// 完了の区分をまたぐ分類の変更と削除は、居たタスクの進捗をまとめて 100% にし、まとめて戻す
+/// （TASK-686）。アーカイブ済みは対象で、削除済みは変えない。ほかのステータスのタスクも変えない
+#[tokio::test]
+async fn category_changes_and_deletion_apply_progress_to_every_live_task() {
+    use StatusChange::*;
+    type Progress = (i16, Option<i16>);
+    // 生存 3 件・アーカイブ済み・削除済みの順
+    const OPEN: [Progress; 5] = [(10, None), (0, None), (100, None), (55, None), (70, None)];
+    const FULL: [Progress; 5] = [
+        (100, Some(10)),
+        (100, Some(0)),
+        (100, Some(100)),
+        (100, Some(55)),
+        (70, None),
+    ];
+    // 完了に居る側。3 件目は手で直した値で、退避が無い
+    const DONE: [Progress; 5] = [
+        (100, Some(10)),
+        (100, Some(0)),
+        (60, None),
+        (100, Some(55)),
+        (100, Some(70)),
+    ];
+    const RESTORED: [Progress; 5] = [
+        (10, None),
+        (0, None),
+        (60, None),
+        (55, None),
+        (100, Some(70)),
+    ];
+    let cases = [
+        // 完了へ入る。設定が無効なら変えない
+        ("todo", Category("done"), true, OPEN, FULL),
+        ("todo", Category("done"), false, OPEN, OPEN),
+        ("todo", DeleteTo("done"), true, OPEN, FULL),
+        ("todo", DeleteTo("done"), false, OPEN, OPEN),
+        // 完了を離れる。設定が無効でも戻す
+        ("done", Category("todo"), true, DONE, RESTORED),
+        ("done", Category("todo"), false, DONE, RESTORED),
+        ("done", DeleteTo("todo"), true, DONE, RESTORED),
+        ("done", DeleteTo("todo"), false, DONE, RESTORED),
+        // 完了の区分をまたがない
+        ("done", DeleteTo("done"), true, DONE, DONE),
+        ("todo", DeleteTo("in_progress"), true, OPEN, OPEN),
+        ("todo", Category("in_progress"), true, OPEN, OPEN),
+        ("done", Rename, true, DONE, DONE),
+    ];
+    for (i, (source_category, change, enabled, before, after)) in cases.into_iter().enumerate() {
+        let fx = PushFixture::new().await;
+        let db = &fx.app.state.db;
+        let spare_done = fx.status("Spare done", "done").await;
+        let source = fx.status("Source", source_category).await;
+        let resident = create_task(&fx.app, &fx.tp, spare_done, "resident").await;
+        set_progress(db, resident, 33, None).await;
+        let mut moved = Vec::new();
+        for progress in before {
+            let task = create_task(&fx.app, &fx.tp, source, "moved").await;
+            set_progress(db, task, progress.0, progress.1).await;
+            moved.push(task);
+        }
+        crate::common::execute_sql(
+            db,
+            "UPDATE tasks SET is_archived = true WHERE id = $1",
+            vec![moved[3].into()],
+        )
+        .await;
+        fx.soft_delete(moved[4]).await;
+        set_auto_progress(db, fx.tp.project_id, enabled).await;
+
+        let result = match change {
+            Category(category) => {
+                fx.update(source, serde_json::json!({ "category": category }))
+                    .await
+            }
+            Rename => {
+                fx.update(source, serde_json::json!({ "name": "Renamed" }))
+                    .await
+            }
+            DeleteTo(category) => {
+                let target = fx.status("Target", category).await;
+                fx.delete(source, target).await
+            }
+        };
+        assert!(result.is_success(), "case {i}: {result}");
+        for (n, task) in moved.iter().enumerate() {
+            assert_eq!(progress_of(db, *task).await, after[n], "case {i} task {n}");
+        }
+        assert_eq!(progress_of(db, resident).await, (33, None), "case {i}");
+    }
 }

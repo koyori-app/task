@@ -76,6 +76,7 @@ pub mod task_completion;
 pub mod task_description_revisions;
 pub mod task_list;
 pub mod task_notifications;
+mod task_progress;
 pub mod task_relations;
 pub mod task_responses;
 pub mod task_search;

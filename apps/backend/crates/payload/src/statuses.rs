@@ -109,6 +109,7 @@ mod tests {
             inherit_tenant_members: true,
             default_status_id: default,
             default_done_status_id: done,
+            auto_progress_on_done: false,
         }
     }
 

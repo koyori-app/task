@@ -293,6 +293,14 @@ pub async fn apply_issue_in(
         active.description = Set(after_description.clone());
         active.status_id = Set(target.id);
         active.completed_at = Set(crate::statuses::completed_at_in(&target, completed_at));
+        let auto_progress =
+            !was_done && target.is_done() && crate::task_progress::enabled(txn, project_id).await?;
+        crate::task_progress::apply(
+            &mut active,
+            Some((was_done, target.is_done())),
+            auto_progress,
+            None,
+        );
         active.updated_at = Set(chrono::Utc::now().into());
         active.update(txn).await?;
         crate::task_description_revisions::record(
@@ -323,7 +331,7 @@ pub async fn apply_issue_in(
         let status = resolved.ok_or_else(|| missing_status(project_id, content.closed))?;
         let seq_id = crate::tasks::next_seq_id(txn, project_id).await?;
         let now = chrono::Utc::now();
-        let task = tasks::ActiveModel {
+        let mut active = tasks::ActiveModel {
             id: Set(Uuid::new_v4()),
             project_id: Set(project_id),
             seq_id: Set(seq_id),
@@ -332,6 +340,7 @@ pub async fn apply_issue_in(
             status_id: Set(status.id),
             priority: Set(tasks::TaskPriority::Medium),
             progress_pct: Set(0),
+            progress_before_done: Set(None),
             parent_task_id: Set(None),
             milestone_id: Set(None),
             sprint_id: Set(None),
@@ -347,9 +356,16 @@ pub async fn apply_issue_in(
             updated_at: Set(now.into()),
             completed_at: Set(status.is_done().then(|| now.into())),
             deleted_at: Set(None),
-        }
-        .insert(txn)
-        .await?;
+        };
+        let auto_progress =
+            status.is_done() && crate::task_progress::enabled(txn, project_id).await?;
+        crate::task_progress::apply(
+            &mut active,
+            Some((false, status.is_done())),
+            auto_progress,
+            None,
+        );
+        let task = active.insert(txn).await?;
 
         github_issue_links::ActiveModel {
             id: Set(Uuid::new_v4()),
