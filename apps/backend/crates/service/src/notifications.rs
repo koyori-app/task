@@ -258,19 +258,38 @@ pub(crate) async fn review_recipients<C: ConnectionTrait>(
     Ok((recipients, subscribers))
 }
 
-/// レビューの Discord Webhook でメンションする Discord 利用者 ID（snowflake）を返す。
-pub(crate) async fn review_discord_mentions<C: ConnectionTrait>(
+/// 同じ PR のラウンドの作成者。再レビュー待ちの宛先で、修正を確認できない修正者と
+/// PR の作者は入れない。操作した本人と、そのプロジェクトに入れない利用者は落とす。
+pub(crate) async fn review_round_authors<C: ConnectionTrait>(
     db: &C,
     review: &reviews::Model,
     actor_id: Option<Uuid>,
-    include_round_subscribers: bool,
+) -> Result<Vec<Uuid>, AppError> {
+    let authors: HashSet<Uuid> = reviews::Entity::find()
+        .filter(reviews::Column::ProjectId.eq(review.project_id))
+        .filter(reviews::Column::PullRequestId.eq(review.pull_request_id))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|round| round.reviewer_id)
+        .collect();
+    let notifiable = notifiable_user_ids(db, review.project_id).await?;
+    Ok(authors
+        .into_iter()
+        .filter(|user_id| Some(*user_id) != actor_id && notifiable.contains(user_id))
+        .collect())
+}
+
+/// `recipients` のうち、Discord Webhook でメンションする人の Discord 利用者 ID（snowflake）を返す。
+pub(crate) async fn discord_mentions<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    recipients: Vec<Uuid>,
 ) -> Result<Vec<String>, AppError> {
-    let (recipients, _) =
-        review_recipients(db, review, actor_id, include_round_subscribers).await?;
     if recipients.is_empty() {
         return Ok(Vec::new());
     }
-    let settings = settings_for(db, review.project_id, &recipients).await?;
+    let settings = settings_for(db, project_id, &recipients).await?;
     let enabled: Vec<Uuid> = recipients
         .into_iter()
         .filter(|user_id| discord_mention_allows(settings.get(user_id)))

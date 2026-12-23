@@ -270,11 +270,12 @@ pub async fn review_discord_mentions<C: ConnectionTrait>(
     payload: &Json,
     actor_id: Option<Uuid>,
 ) -> Result<Vec<String>, AppError> {
-    let include_round_subscribers = match event {
-        EVENT_REVIEW_ROUND_CREATED => true,
-        EVENT_REVIEW_FINDING_CHANGED | EVENT_REVIEW_READY_FOR_RECHECK => false,
-        _ => return Ok(Vec::new()),
-    };
+    if !matches!(
+        event,
+        EVENT_REVIEW_ROUND_CREATED | EVENT_REVIEW_FINDING_CHANGED | EVENT_REVIEW_READY_FOR_RECHECK
+    ) {
+        return Ok(Vec::new());
+    }
     let Some(review_id) = payload
         .get("review_id")
         .and_then(Json::as_str)
@@ -297,8 +298,15 @@ pub async fn review_discord_mentions<C: ConnectionTrait>(
             .and_then(Json::as_str)
             .and_then(|s| Uuid::parse_str(s).ok())
     });
-    crate::notifications::review_discord_mentions(db, &review, actor_id, include_round_subscribers)
-        .await
+    let recipients = if event == EVENT_REVIEW_READY_FOR_RECHECK {
+        crate::notifications::review_round_authors(db, &review, actor_id).await?
+    } else {
+        let include_round_subscribers = event == EVENT_REVIEW_ROUND_CREATED;
+        crate::notifications::review_recipients(db, &review, actor_id, include_round_subscribers)
+            .await?
+            .0
+    };
+    crate::notifications::discord_mentions(db, project_id, recipients).await
 }
 
 /// Discord の Incoming Webhook に送る本文（`content` + `allowed_mentions` + `embeds`）。

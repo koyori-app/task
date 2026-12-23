@@ -1100,12 +1100,29 @@ async fn sweep_for_a_project_leaves_other_projects_deliveries() {
 }
 
 async fn link_discord(db: &sea_orm::DatabaseConnection, user_id: Uuid, discord_id: &str) {
+    link_account(
+        db,
+        user_id,
+        "discord",
+        discord_id,
+        &format!("u_{discord_id}"),
+    )
+    .await;
+}
+
+async fn link_account(
+    db: &sea_orm::DatabaseConnection,
+    user_id: Uuid,
+    provider: &str,
+    provider_user_id: &str,
+    login: &str,
+) {
     let now = chrono::Utc::now().into();
     entity::oauth_connections::ActiveModel {
         id: Set(Uuid::new_v4()),
         user_id: Set(user_id),
-        provider: Set("discord".into()),
-        provider_user_id: Set(discord_id.into()),
+        provider: Set(provider.into()),
+        provider_user_id: Set(provider_user_id.into()),
         provider_email: Set(None),
         instance_url: Set(None),
         access_token_enc: Set(None),
@@ -1113,11 +1130,11 @@ async fn link_discord(db: &sea_orm::DatabaseConnection, user_id: Uuid, discord_i
         token_expires_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
-        provider_login: Set(Some(format!("u_{discord_id}"))),
+        provider_login: Set(Some(login.into())),
     }
     .insert(db)
     .await
-    .expect("insert discord connection");
+    .expect("insert oauth connection");
 }
 
 /// レビューイベントの Discord Webhook は、連携済みで通知設定の `discord_mention` が有効な
@@ -2492,18 +2509,21 @@ async fn ready_for_recheck_enqueue_failure_rolls_back_the_transition() {
     assert_eq!(fx.fixed_counts(ready).await, [1]);
 }
 
-/// Discord は操作者・起票だけの購読者・メンションを切った人を除いてメンションし、JSON には
-/// Discord の ID を出さない。積んだ後に購読を変えても、再試行と手動再送は元の event で届く。
+/// Discord はラウンドの作成者だけをメンションする（操作者・途中の修正者・PR の作者・起票だけの
+/// 購読者・メンションを切った作成者には付けない）。JSON には Discord の ID を出さない。積んだ後に購読を変えても、再試行と手動再送は元の event で届く。
 #[tokio::test]
 async fn ready_for_recheck_is_delivered_to_discord_and_json() {
     let mut fx = setup().await;
     let (owner, member) = (fx.owner.clone(), fx.member.clone());
     let subscriber = fx.add_project_member().await;
     let muted = fx.add_project_member().await;
+    let fixer = fx.add_project_member().await;
+    let author = fx.add_project_member().await;
     let discord_id =
         |prefix: u32| format!("{prefix}{:08}", Uuid::new_v4().as_fields().0 % 100_000_000);
     let owner_discord = discord_id(444_444_444);
-    let others = [&member, &subscriber, &muted].map(|user| (user.id, discord_id(555_555_555)));
+    let others = [&member, &subscriber, &muted, &fixer, &author]
+        .map(|user| (user.id, discord_id(555_555_555)));
     link_discord(&fx.app.state.db, owner.id, &owner_discord).await;
     for (user_id, id) in &others {
         link_discord(&fx.app.state.db, *user_id, id).await;
@@ -2551,9 +2571,39 @@ async fn ready_for_recheck_is_delivered_to_discord_and_json() {
     let reviewer = fx.review_token(owner.id).await;
     let muted_reviewer = fx.review_token(muted.id).await;
     let developer = fx.review_token(member.id).await;
-    let (_, r1) = fx.submit_round(&reviewer, 618, &["high", "low"]).await;
+    let (review_id, r1) = fx.submit_round(&reviewer, 618, &["high", "low"]).await;
     let (_, r2) = fx.submit_round(&muted_reviewer, 618, &["nit"]).await;
-    for finding in r1.into_iter().chain(r2) {
+    let db = &fx.app.state.db;
+    let author_login = format!("author-{}", author.id.simple());
+    link_account(
+        db,
+        author.id,
+        "github",
+        &format!("gh-{}", author.id),
+        &author_login,
+    )
+    .await;
+    let review = entity::reviews::Entity::find_by_id(review_id)
+        .one(db)
+        .await
+        .expect("review")
+        .expect("review");
+    entity::forge_pull_requests::ActiveModel {
+        id: Set(review.pull_request_id),
+        author_handle: Set(author_login),
+        ..Default::default()
+    }
+    .update(db)
+    .await
+    .expect("set author");
+    // 対照: 指摘ごとの通知では、修正者も PR の作者も関係者に入る
+    fx.set_finding(&fx.review_token(fixer.id).await, r1[0], "fixed")
+        .await;
+    let participants = service::reviews::review_participants(db, &review)
+        .await
+        .expect("participants");
+    assert!(participants.contains(&fixer.id) && participants.contains(&author.id));
+    for finding in [r1[1], r2[0]] {
         fx.set_finding(&developer, finding, "fixed").await;
     }
     let sweep = async |fx: &Fixture| {
