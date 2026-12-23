@@ -235,12 +235,13 @@ describe('TaskGroupedRow のタイトルと補足', () => {
     expect(left.classes()).toEqual(
       expect.arrayContaining(['h-6', 'flex-wrap', 'overflow-clip', 'min-w-0', 'flex-1']),
     );
-    // ID → 達成率 → ラベルの順で、ラベルの「·」・点・名前・+N は 1 つの塊
+    // ID → 優先度 → 達成率 → ラベルの順（期限は無いので出ない）で、ラベルの点・名前・+N は 1 つの塊
     const parts = left.element.children;
-    expect(parts).toHaveLength(3);
+    expect(parts).toHaveLength(4);
     expect(parts[0]?.hasAttribute('data-task-id-copy')).toBe(true);
-    expect(parts[1]?.hasAttribute('data-checklist-progress')).toBe(true);
-    expect(parts[2]?.hasAttribute('data-row-label')).toBe(true);
+    expect(parts[1]?.hasAttribute('data-row-priority')).toBe(true);
+    expect(parts[2]?.hasAttribute('data-checklist-progress')).toBe(true);
+    expect(parts[3]?.hasAttribute('data-row-label')).toBe(true);
     expect(left.findAll('[data-row-label]')).toHaveLength(1);
     expect(left.get('[data-row-label]').text()).toContain('UX改善');
     expect(left.get('[data-row-label]').text()).toContain('+2');
@@ -279,22 +280,25 @@ describe('TaskGroupedRow のタイトルと補足', () => {
     delete (navigator as { clipboard?: unknown }).clipboard;
   });
 
-  it('狭い幅の開閉の矢印は丸の下に積み、選択しても丸とタイトルを動かさない', () => {
-    const stack = mountWith({}).get('button[aria-label="サブタスクを展開"]').element.parentElement;
+  it('狭い幅の開閉の矢印はタイトルの行の右端へ送り、選択しても丸とタイトルを動かさない', () => {
+    const toggle = mountWith({}).get('button[aria-label="サブタスクを展開"]');
+    const stack = toggle.element.parentElement;
 
-    expect(stack?.className).toContain('flex-col-reverse');
+    // 狭い幅は入れ物を外して（contents）矢印だけを最後へ、広い幅は丸の左に並べる
+    expect(toggle.classes()).toContain('@max-3xl:order-last');
+    expect(stack?.className).toContain('contents');
     expect(stack?.className).toContain('@3xl:flex-row');
     expect(stack?.querySelector('button[aria-label^="ステータス"]')).not.toBeNull();
   });
 
   // TASK-484: 「12月31日（123日超過）」のような長い期限で列が伸びると、狭い画面で ID に重なる
-  it('狭い幅の期限の列は固定幅で、長い期限は省略する', () => {
+  it('狭い幅の期限は幅に上限を持ち、長い期限は省略する', () => {
     const deadline = mountWith({ soft_deadline: '2020-01-01T00:00:00Z' })
       .get('[data-row-summary]')
       .get('.text-destructive');
 
     expect(deadline.classes()).toEqual(
-      expect.arrayContaining(['w-16', 'shrink-0', 'truncate', 'text-right']),
+      expect.arrayContaining(['max-w-28', 'shrink-0', 'truncate']),
     );
     expect(deadline.classes()).not.toContain('min-w-11');
     expect(deadline.classes()).not.toContain('whitespace-nowrap');
@@ -545,5 +549,19 @@ describe('TaskGroupedRow の期限と最終期限', () => {
     expect((wrapper.get('input[aria-label="期限"]').element as HTMLInputElement).value).toBe(
       '2026-08-21',
     );
+  });
+});
+
+describe('TaskGroupedRow の更新中の見た目', () => {
+  it('更新が始まった時点で操作を無効にし、終われば戻す', async () => {
+    const wrapper = mountRow();
+    const deadline = () => wrapper.get('button[aria-label="期限を設定"]').attributes('disabled');
+
+    await wrapper.setProps({ pendingField: 'label_ids' });
+    // 待たずに無効になる。無効にするまでの間の操作は useTaskRowMutations が黙って捨てる
+    expect(deadline()).toBeDefined();
+
+    await wrapper.setProps({ pendingField: undefined });
+    expect(deadline()).toBeUndefined();
   });
 });

@@ -9,7 +9,7 @@ const meQuery = useMeQuery();
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-4xl flex-col gap-6 py-6">
+  <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 py-6">
     <header class="flex flex-col gap-1">
       <h1 class="text-2xl font-bold">アカウント設定</h1>
     </header>

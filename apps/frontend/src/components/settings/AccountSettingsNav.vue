@@ -10,7 +10,7 @@ import {
   PhSunHorizon,
   PhUser,
 } from '@phosphor-icons/vue';
-import { SidebarLink } from '@koyori-app/ui-vue';
+import { NavList, SidebarLink } from '@koyori-app/ui-vue';
 import { computed, type Component } from 'vue';
 import { usePreference } from '@/composables/useLocalSettings';
 
@@ -47,8 +47,8 @@ defineProps<{ currentPath: string }>();
 </script>
 
 <template>
-  <nav class="flex flex-col gap-(--koyori-space-xs)" aria-label="アカウント設定">
-    <!-- サイドバー（Drawer）のナビと同じ SidebarLink で並べ、見た目と振る舞いを揃える -->
+  <NavList label="アカウント設定">
+    <!-- サイドバー（Drawer）のナビと同じ NavList と SidebarLink で並べ、見た目とホバーの帯の動きを揃える -->
     <template v-for="(group, groupIndex) in groups" :key="groupIndex">
       <hr v-if="groupIndex > 0" class="koyori-separator my-1" data-nav-separator />
       <SidebarLink
@@ -63,5 +63,5 @@ defineProps<{ currentPath: string }>();
         <template #icon><component :is="item.icon" class="size-4" /></template>
       </SidebarLink>
     </template>
-  </nav>
+  </NavList>
 </template>

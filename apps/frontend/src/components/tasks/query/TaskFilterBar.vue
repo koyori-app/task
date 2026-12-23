@@ -198,7 +198,8 @@ function select(_key: (typeof keys)[number], encoded: string) {
       v-for="menu in menus"
       :key="menu.key"
       variant="tertiary"
-      :class="menu.active ? '[&>button]:bg-muted' : ''"
+      top-layer
+      :class="menu.active ? '[&>button]:[--button-background:var(--soft)]' : ''"
       :label="menu.label"
       :items="menu.items"
       :on-select="(value) => select(menu.key, value)"

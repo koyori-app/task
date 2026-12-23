@@ -510,7 +510,7 @@ function onDeleteDialogCancel(event: Event) {
         <template #header-actions>
           <dialog
             ref="deleteDialogRef"
-            class="fixed top-1/2 left-1/2 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-lg border bg-background p-6 shadow-lg backdrop:bg-black/50 open:flex open:flex-col open:gap-4"
+            class="fixed top-1/2 left-1/2 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-lg border border-(--koyori-color-border-raised) bg-background p-6 shadow-lg backdrop:bg-black/50 open:flex open:flex-col open:gap-4"
             aria-labelledby="delete-task-pane-dialog-title"
             @cancel="onDeleteDialogCancel"
           >

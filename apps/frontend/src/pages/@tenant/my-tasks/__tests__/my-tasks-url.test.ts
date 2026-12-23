@@ -53,7 +53,8 @@ function respondWith(total: number) {
   GET.mockImplementation(
     async (path: string, { params }: { params: { query: Record<string, unknown> } }) => {
       if (path === '/v1/tenants') return { data: [{ id: 'tenant-id', display_id: 'acme' }] };
-      const limit = Number(params.query.limit);
+      // backend と同じく 1 回の limit は 200 までに切る
+      const limit = Math.min(Number(params.query.limit), 200);
       const offset = Number(params.query.offset);
       const tasks = Array.from({ length: Math.max(0, Math.min(limit, total - offset)) }, (_, i) =>
         task(offset + i + 1),
@@ -83,8 +84,8 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
     const wrapper = mountPage({ tab: 'week' });
     await flushPromises();
     expect(queries()[0]).toMatchObject({ filter: 'week', limit: 50, offset: 0 });
-    expect(tab(wrapper, '今週').attributes('data-variant')).toBe('primary');
-    expect(tab(wrapper, '今日').attributes('data-variant')).toBe('tertiary');
+    expect(tab(wrapper, '今週').attributes('aria-pressed')).toBe('true');
+    expect(tab(wrapper, '今日').attributes('aria-pressed')).toBe('false');
   });
 
   it('タブを押すと URL に tab が載り、今日へ戻すと消える。履歴は積まない', async () => {
@@ -112,9 +113,71 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
 
     await tab(wrapper, 'もっと見る').trigger('click');
     await flushPromises();
-    expect(queries().at(-1)).toMatchObject({ limit: 50, offset: 100 });
+    expect(queries().at(-1)).toMatchObject({ limit: 150, offset: 0 });
     expect(wrapper.findAll('a').length).toBe(150);
     expect(urlParams().get('shown')).toBe('150');
+  });
+
+  it('一覧のキャッシュを invalidate すると表示中の件数分を先頭から取り直す', async () => {
+    respondWith(300);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    pageContext.value!.urlParsed.search = { shown: '100' };
+    const wrapper = mount(Page, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
+    await flushPromises();
+    await tab(wrapper, 'もっと見る').trigger('click');
+    await flushPromises();
+    const before = queries().length;
+
+    await queryClient.invalidateQueries({
+      queryKey: ['get', '/v1/tenants/{tenant_id}/users/me/tasks'],
+    });
+    await flushPromises();
+
+    expect(queries().slice(before)).toEqual([expect.objectContaining({ limit: 150, offset: 0 })]);
+    expect(wrapper.findAll('a').length).toBe(150);
+  });
+
+  it('200 件を超えても「もっと見る」で続きを読み、invalidate で表示中の件数を全部取り直す', async () => {
+    respondWith(300);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    pageContext.value!.urlParsed.search = { shown: '200' };
+    const wrapper = mount(Page, { global: { plugins: [[VueQueryPlugin, { queryClient }]] } });
+    await flushPromises();
+    expect(wrapper.findAll('a').length).toBe(200);
+
+    await tab(wrapper, 'もっと見る').trigger('click');
+    await flushPromises();
+    expect(wrapper.findAll('a').length).toBe(250);
+    expect(wrapper.text()).toContain('タスク250');
+    expect(queries().slice(-2)).toEqual([
+      expect.objectContaining({ limit: 200, offset: 0 }),
+      expect.objectContaining({ limit: 50, offset: 200 }),
+    ]);
+    expect(urlParams().get('shown')).toBe('250');
+
+    const before = queries().length;
+    await queryClient.invalidateQueries({
+      queryKey: ['get', '/v1/tenants/{tenant_id}/users/me/tasks'],
+    });
+    await flushPromises();
+    expect(queries().slice(before)).toEqual([
+      expect.objectContaining({ limit: 200, offset: 0 }),
+      expect.objectContaining({ limit: 50, offset: 200 }),
+    ]);
+    expect(wrapper.findAll('a').length).toBe(250);
+  });
+
+  it('200 件を超える件数は URL から復元する', async () => {
+    respondWith(300);
+    const wrapper = mountPage({ shown: '250' });
+    await flushPromises();
+
+    expect(queries()).toEqual([
+      expect.objectContaining({ limit: 200, offset: 0 }),
+      expect.objectContaining({ limit: 50, offset: 200 }),
+    ]);
+    expect(wrapper.findAll('a').length).toBe(250);
+    expect(wrapper.text()).toContain('タスク250');
   });
 
   it('テナント一覧が後から届いても（再読み込み・共有リンク）?shown= を 50 件に戻さない', async () => {
@@ -149,7 +212,7 @@ describe('My Tasks のタブと件数を URL に持つ（TASK-474）', () => {
     await flushPromises();
     pageContext.value!.urlParsed = { search: {} };
     await flushPromises();
-    expect(tab(wrapper, '今日').attributes('data-variant')).toBe('primary');
+    expect(tab(wrapper, '今日').attributes('aria-pressed')).toBe('true');
     expect(queries().at(-1)).toMatchObject({ filter: 'today', limit: 50, offset: 0 });
   });
 });

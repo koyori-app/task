@@ -62,7 +62,7 @@ function onSelectStatus(statusId: string) {
 <template>
   <div data-task-row :data-task-seq-key="seqKey">
     <div
-      class="-mx-2 flex min-h-12 items-center gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-muted/40"
+      class="-mx-2 flex min-h-12 items-center gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-accent"
       :class="{ 'text-muted-foreground': status?.is_done_state }"
     >
       <!-- ホバーで名前。状態はアイコンで出し、名前は読み上げ名に持たせる -->
@@ -98,7 +98,7 @@ function onSelectStatus(statusId: string) {
           <span
             v-for="label in task.labels"
             :key="label.id"
-            class="inline-flex min-w-0 items-center gap-1.5 rounded-md bg-muted px-1.5 text-xs"
+            class="inline-flex h-5 min-w-0 items-center gap-1.5 rounded-full bg-fill px-2 text-xs text-(--koyori-color-text-secondary)"
             data-task-row-label
           >
             <LabelMark :label="label" />

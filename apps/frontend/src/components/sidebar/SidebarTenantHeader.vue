@@ -27,7 +27,7 @@ function select(value: string) {
 </script>
 
 <template>
-  <div class="flex items-center gap-1 border-b pb-2" :class="rail ? 'justify-center' : ''">
+  <div class="flex items-center gap-1 pb-2" :class="rail ? 'justify-center' : ''">
     <!-- 切り替えは左のレールで行うので、見出しは押せない -->
     <h2 class="min-w-0 flex-1 truncate font-bold text-base" :class="rail ? 'sr-only' : ''">
       {{ label }}

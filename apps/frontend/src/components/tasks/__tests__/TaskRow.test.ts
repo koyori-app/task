@@ -180,7 +180,7 @@ describe('TaskRow', () => {
 
   it('枠と内側の余白を持たず、ホバーの背景だけを左右へはみ出させる', () => {
     const inner = mountRow().get('[data-task-row] > div');
-    expect(inner.classes()).toEqual(expect.arrayContaining(['-mx-2', 'px-2', 'rounded-md']));
+    expect(inner.classes()).toEqual(expect.arrayContaining(['-mx-2', 'px-2', 'rounded-xl']));
     expect(inner.classes().some((name) => name.startsWith('border'))).toBe(false);
   });
 });

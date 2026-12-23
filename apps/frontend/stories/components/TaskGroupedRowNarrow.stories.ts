@@ -119,7 +119,7 @@ const EXPECTED_SHOWN: Record<string, string> = {
   '358 d': 'progress',
   '358 e': '',
   '358 f': '',
-  '358 g': '',
+  '358 g': 'progress',
   '358 h': '',
   '448 a': '',
   '448 b': 'progress+label',
@@ -307,7 +307,8 @@ export const NarrowLayout: Story = {
       for (const target of [
         ...summary.querySelectorAll(':scope > span'),
         ...summary.querySelectorAll('[aria-label="BOT アカウント"]'),
-      ]) {
+        // 担当のいない行の右の群は幅 0 で、当たり判定の点を持たない
+      ].filter((el) => el.getBoundingClientRect().width > 0)) {
         await expect(
           hitAtCenter(target)?.closest('[data-task-title-open]'),
           `${where}: ${target.textContent} の上で詳細が開かない`,
@@ -344,6 +345,10 @@ export const Copied: Story = {
         .map((el) => ({ el, box: el.getBoundingClientRect() }))
         .filter(({ box }) => box.top < left.getBoundingClientRect().bottom - 0.5)
         .map(({ el, box }) => ({ part: el.textContent, left: box.left, width: box.width }));
+    // 字（tailwind.css の Web フォント、display=swap）が後から差し替わると幅が変わるので、揃ってから測る。
+    // 先に配置を確定させ、行の字の読み込みを始めさせてから待つ
+    layout();
+    await document.fonts.ready;
     const before = layout();
     const copy = left.querySelector<HTMLElement>('[data-task-id-copy]')!;
     const idle = copy.getAttribute('aria-label');

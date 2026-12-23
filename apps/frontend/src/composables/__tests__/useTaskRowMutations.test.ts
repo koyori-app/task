@@ -201,6 +201,17 @@ describe('useTaskRowMutations', () => {
     const postedIds = () =>
       assigneePosts().map((entry) => (entry.body as { user_id: string }).user_id);
 
+    it('担当者の変更で My Tasks の一覧も取り直す', async () => {
+      mountHost();
+      const spy = vi.spyOn(queryClient, 'invalidateQueries');
+
+      await mutations.toggleAssignee(task, 'user-1', true);
+
+      expect(spy).toHaveBeenCalledWith({
+        queryKey: ['get', '/v1/tenants/{tenant_id}/users/me/tasks'],
+      });
+    });
+
     it('同時に来た変更を落とさず、1 人ずつ順に送る', async () => {
       mountHost();
       control.holdPost = true;
@@ -466,6 +477,17 @@ describe('useTaskRowMutations', () => {
       expect(refetched(calls)).toEqual(
         Object.keys(lists).filter((name) => name !== 'otherProject'),
       );
+    });
+
+    it('ステータスの変更で My Tasks の一覧も取り直す', async () => {
+      mountHost();
+      const spy = vi.spyOn(queryClient, 'invalidateQueries');
+
+      await mutations.setStatus(task, 'status-b');
+
+      expect(spy).toHaveBeenCalledWith({
+        queryKey: ['get', '/v1/tenants/{tenant_id}/users/me/tasks'],
+      });
     });
 
     it('取り直しを待たずに行を戻し、応答で置き換えた行から次の編集を組み立てる', async () => {

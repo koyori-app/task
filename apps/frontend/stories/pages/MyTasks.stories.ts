@@ -224,8 +224,8 @@ export const EmptyWeekFromUrl: Story = {
       canvas.findByText('今週が期限の未完了タスクはありません'),
     ).resolves.toBeInTheDocument();
     await expect(canvas.getByRole('button', { name: '今週' })).toHaveAttribute(
-      'data-variant',
-      'primary',
+      'aria-pressed',
+      'true',
     );
     const taskUrls = (activeMock!.fetchSpy.mock.calls as [Request | string][])
       .map(([req]) => (typeof req === 'string' ? req : req.url))
@@ -269,8 +269,9 @@ export const FilterAndNavigate: Story = {
       ).toBe(true),
     );
 
+    // 広い画面では詳細ページへ移らず、オーバーレイで開いて選択を URL に持つ
     await userEvent.click(canvas.getByRole('link', { name: '仕様書のレビュー' }));
-    await expect(window.location.pathname).toBe('/tenant-123/projects/FE/tasks/FE-1');
+    await waitFor(() => expect(window.location.search).toContain('selected=FE-1'));
   },
 };
 
@@ -299,7 +300,7 @@ export const Paginated: Story = {
       (activeMock!.fetchSpy.mock.calls as [Request | string][])
         .map(([req]) => (typeof req === 'string' ? req : req.url))
         .filter((url) => url.includes('/users/me/tasks'));
-    await expect(taskRequestUrls().some((url) => url.includes('offset=50'))).toBe(true);
+    await expect(taskRequestUrls().some((url) => url.includes('limit=100'))).toBe(true);
 
     await userEvent.click(canvas.getByRole('button', { name: 'すべて' }));
     await waitFor(async () => {

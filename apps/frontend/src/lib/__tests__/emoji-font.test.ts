@@ -87,17 +87,21 @@ describe('絵文字の字の選び肢', () => {
 describe('字の並び（tailwind.css）', () => {
   const SLOT = `var(${EMOJI_FONT_VAR},) `;
   const NARROW_SLOT = `var(${EMOJI_NARROW_VAR},) `;
+  const TRIAL_FONTS = "'Google Sans Flex', 'Noto Sans JP', ";
 
-  it('--font-sans は二つの口を除けば Tailwind の既定と同じ（OS の既定で見た目が変わらない）', () => {
-    expect(themeValue(tailwindCss, '--font-sans')?.replace(NARROW_SLOT, '').replace(SLOT, '')).toBe(
-      themeValue(tailwindThemeCss, '--font-sans'),
-    );
+  it('--font-sans は二つの口と、頭に足した見た目の試作の字（Google Sans Flex・Noto Sans JP）を除けば Tailwind の既定と同じ', () => {
+    expect(
+      themeValue(tailwindCss, '--font-sans')
+        ?.replace(NARROW_SLOT, '')
+        .replace(SLOT, '')
+        .replace(TRIAL_FONTS, ''),
+    ).toBe(themeValue(tailwindThemeCss, '--font-sans'));
   });
 
   it('絵文字の範囲に絞った写しの口は、並びの頭、-apple-system の前にある（macOS の Safari で効かせる）', () => {
     // -apple-system は己の中の Apple Color Emoji で絵文字を描くので、その前に置かないと届かない
     expect(themeValue(tailwindCss, '--font-sans')).toMatch(
-      new RegExp(`^var\\(${EMOJI_NARROW_VAR},\\) -apple-system,`),
+      new RegExp(`^var\\(${EMOJI_NARROW_VAR},\\) ${TRIAL_FONTS}-apple-system,`),
     );
     expect(tailwindCss.match(/var\(--koyori-emoji-narrow,\)/g)).toHaveLength(1);
   });
@@ -126,9 +130,9 @@ describe('字の並び（tailwind.css）', () => {
 describe('既定の CSS（tailwind.css）', () => {
   const imports = [...tailwindCss.matchAll(/@import url\('([^']+)'\)/g)].map(([, url]) => url!);
 
-  it('Google Fonts の取り込みは一本だけで、本文の Noto Sans だけを引く（字の CSS を取りに行く回数を増やさない）', () => {
+  it('Google Fonts の取り込みは一本だけで、本文の字だけを引く（字の CSS を取りに行く回数を増やさない）', () => {
     expect(imports).toEqual([
-      'https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;500;600;700&display=swap',
+      'https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400..700&family=Noto+Sans+JP:wght@400..700&family=Noto+Sans:wght@400;500;600;700&display=swap',
     ]);
   });
 

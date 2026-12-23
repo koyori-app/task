@@ -255,9 +255,9 @@ export const MemberReadOnly: Story = {
     await expect(canvas.queryByRole('button', { name: '変更を保存' })).toBeNull();
     await expect(canvas.queryByLabelText('名前')).toBeNull();
     const nav = await canvas.findByRole('navigation', { name: '設定セクション' });
-    await expect(within(nav).queryByRole('button', { name: '削除' })).toBeNull();
+    await expect(within(nav).queryByRole('link', { name: '削除' })).toBeNull();
     // ワークフローなど、API が入れる人に許している節へは入れる
-    await user.click(within(nav).getByRole('button', { name: 'ワークフロー' }));
+    await user.click(within(nav).getByRole('link', { name: 'ワークフロー' }));
     await expect(canvas.findByLabelText('レビュー中の名前')).resolves.toHaveValue('レビュー中');
   },
 };
@@ -357,7 +357,7 @@ export const DeleteFlow: Story = {
     const user = userEvent.setup();
     // ナビで削除セクションへ
     const nav = await canvas.findByRole('navigation', { name: '設定セクション' });
-    await user.click(within(nav).getByRole('button', { name: '削除' }));
+    await user.click(within(nav).getByRole('link', { name: '削除' }));
     await expect(
       canvas.findByText('このプロジェクトとすべてのタスクを完全に削除します。'),
     ).resolves.toBeInTheDocument();
@@ -382,7 +382,7 @@ export const WorkflowListAndUuidResolution: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const user = userEvent.setup();
-    await user.click(await canvas.findByRole('button', { name: 'ワークフロー' }));
+    await user.click(await canvas.findByRole('link', { name: 'ワークフロー' }));
     await expect(canvas.findByLabelText('レビュー中の名前')).resolves.toHaveValue('レビュー中');
     await expect(canvas.getAllByRole('checkbox', { name: 'Default', checked: true })).toHaveLength(
       1,
@@ -407,7 +407,7 @@ export const WorkflowAddEditAndReorder: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const user = userEvent.setup();
-    await user.click(await canvas.findByRole('button', { name: 'ワークフロー' }));
+    await user.click(await canvas.findByRole('link', { name: 'ワークフロー' }));
     await canvas.findByLabelText('レビュー中の名前');
 
     await user.type(canvas.getByLabelText('新しいステータス名'), 'Blocked');
@@ -439,7 +439,7 @@ export const WorkflowUniqueFlagsAndDelete: Story = {
     const canvas = within(canvasElement);
     const page = within(canvasElement.ownerDocument.body);
     const user = userEvent.setup();
-    await user.click(await canvas.findByRole('button', { name: 'ワークフロー' }));
+    await user.click(await canvas.findByRole('link', { name: 'ワークフロー' }));
     await canvas.findByLabelText('レビュー中の名前');
 
     const getReviewRow = () => canvas.getByLabelText('レビュー中の名前').closest('li')!;
@@ -474,7 +474,7 @@ export const WorkflowEmpty: Story = {
   beforeEach: mockFetch({ statuses: [] }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole('button', { name: 'ワークフロー' }));
+    await userEvent.click(await canvas.findByRole('link', { name: 'ワークフロー' }));
     await expect(
       canvas.findByText('ステータスがありません。最初のステータスを追加してください。'),
     ).resolves.toBeInTheDocument();
@@ -486,7 +486,7 @@ export const WorkflowError: Story = {
   beforeEach: mockFetch({ rejectStatuses: true }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole('button', { name: 'ワークフロー' }));
+    await userEvent.click(await canvas.findByRole('link', { name: 'ワークフロー' }));
     await expect(
       canvas.findByText('ステータスを読み込めませんでした'),
     ).resolves.toBeInTheDocument();
@@ -498,7 +498,7 @@ export const WorkflowLoading: Story = {
   beforeEach: mockFetch({ hangStatuses: true }),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await userEvent.click(await canvas.findByRole('button', { name: 'ワークフロー' }));
+    await userEvent.click(await canvas.findByRole('link', { name: 'ワークフロー' }));
     await expect(canvas.findByText('ステータスを読み込み中…')).resolves.toBeInTheDocument();
   },
 };

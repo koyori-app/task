@@ -14,7 +14,7 @@ import {
 /**
  * タイムラインの履歴 1 件。同じ人の連続した操作を束ねて出す。
  *
- * コメント（14px）より小さい 12px にして、読む物と記録を見分けられるようにする。
+ * コメント（14px の吹き出し）より小さい 13px の地の文にして、読む物と記録を見分けられるようにする。
  * 利用者が選ぶ色は読めるとは限らないので、文字には使わず点とアイコンに載せる。
  */
 const props = defineProps<{
@@ -49,9 +49,9 @@ ValueLabel.props = ['value'];
 </script>
 
 <template>
-  <div class="flex items-start gap-2 px-2 py-1.5 text-xs" data-activity-history>
-    <!-- コメント（TaskCommentItem）と同じ 20px + 同じ gap。本文の開始位置がそろう -->
-    <span class="flex h-5 w-5 shrink-0 items-center justify-center">
+  <div class="flex items-start gap-2.5 px-2 py-1.5 text-[13px]" data-activity-history>
+    <!-- コメント（TaskCommentItem）と同じ 24px + 同じ gap。本文の開始位置がそろう -->
+    <span class="flex size-6 shrink-0 items-center justify-center">
       <UserAvatar
         :user="{ name: entry.actor, account_kind: entry.items[0]?.user?.account_kind }"
         size="sm"
@@ -59,16 +59,8 @@ ValueLabel.props = ['value'];
       />
     </span>
     <div class="min-w-0 flex-1">
-      <p class="flex h-5 items-center gap-1.5">
-        <span class="truncate font-medium text-(--koyori-color-text-secondary)">{{
-          entry.actor
-        }}</span>
-        <time
-          class="shrink-0 text-muted-foreground"
-          :datetime="entry.at"
-          :title="timelineDateTime(entry.at)"
-          >{{ timelineTime(entry.at) }}</time
-        >
+      <p class="flex min-h-6 items-center">
+        <span class="truncate font-medium text-foreground">{{ entry.actor }}</span>
       </p>
       <ul class="flex flex-col gap-0.5 text-(--koyori-color-text-secondary)">
         <li
@@ -120,6 +112,12 @@ ValueLabel.props = ['value'];
           </template>
         </li>
       </ul>
+      <time
+        class="text-xs text-muted-foreground"
+        :datetime="entry.at"
+        :title="timelineDateTime(entry.at)"
+        >{{ timelineTime(entry.at) }}</time
+      >
     </div>
   </div>
 </template>

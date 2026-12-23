@@ -269,9 +269,7 @@ describe('ProjectSettingsView', () => {
 
     // ナビの「削除」でセクション切替
     const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
-    const dangerNav = [...nav.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('削除'),
-    );
+    const dangerNav = [...nav.querySelectorAll('a')].find((b) => b.textContent?.includes('削除'));
     expect(dangerNav).toBeTruthy();
     dangerNav!.click();
     await flushPromises();
@@ -312,10 +310,33 @@ describe('ProjectSettingsView', () => {
     await flushPromises();
 
     const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
-    const activeNav = nav.querySelector('button[aria-current="true"]');
+    const activeNav = nav.querySelector('a[aria-current="page"]');
     expect(activeNav?.textContent).toContain('連携');
     // 一般セクションのフォームは表示されない
     expect(document.body.querySelector('#name')).toBeNull();
+  });
+
+  it('節のリンクは修飾キー付きクリックを止めず、通常クリックで節を切り替える', async () => {
+    mountView();
+    await flushPromises();
+    const link = document.body.querySelector<HTMLAnchorElement>(
+      'nav[aria-label="設定セクション"] a[href="?section=workflow"]',
+    )!;
+
+    const modified = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true });
+    link.dispatchEvent(modified);
+    await flushPromises();
+    expect(modified.defaultPrevented).toBe(false);
+    expect(link.getAttribute('aria-current')).toBeNull();
+
+    const plain = new MouseEvent('click', { bubbles: true, cancelable: true });
+    link.dispatchEvent(plain);
+    await flushPromises();
+    expect(plain.defaultPrevented).toBe(true);
+    expect(
+      document.body.querySelector('nav[aria-label="設定セクション"] a[aria-current="page"]')
+        ?.textContent,
+    ).toContain('ワークフロー');
   });
 
   it('?section が未知の値なら一般セクションを表示する', async () => {
@@ -323,7 +344,7 @@ describe('ProjectSettingsView', () => {
     await flushPromises();
 
     const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
-    const activeNav = nav.querySelector('button[aria-current="true"]');
+    const activeNav = nav.querySelector('a[aria-current="page"]');
     expect(activeNav?.textContent).toContain('一般');
   });
 
@@ -344,7 +365,7 @@ describe('ProjectSettingsView', () => {
   describe('プロジェクトを管理できない人（canManage: false）', () => {
     function navLabels() {
       const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
-      return [...nav.querySelectorAll('button')].map((b) => b.textContent?.trim());
+      return [...nav.querySelectorAll('a')].map((b) => b.textContent?.trim());
     }
 
     it('一般は読み取りだけで、保存の入力も保存ボタンも出さず、案内文を出す', async () => {
@@ -381,15 +402,13 @@ describe('ProjectSettingsView', () => {
       await flushPromises();
 
       const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
-      const workflow = [...nav.querySelectorAll('button')].find((b) =>
+      const workflow = [...nav.querySelectorAll('a')].find((b) =>
         b.textContent?.includes('ワークフロー'),
       );
       workflow!.click();
       await flushPromises();
 
-      expect(nav.querySelector('button[aria-current="true"]')?.textContent).toContain(
-        'ワークフロー',
-      );
+      expect(nav.querySelector('a[aria-current="page"]')?.textContent).toContain('ワークフロー');
     });
 
     it('?section=danger で来ても、削除ではなく一般を出す', async () => {
@@ -397,7 +416,7 @@ describe('ProjectSettingsView', () => {
       await flushPromises();
 
       const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
-      expect(nav.querySelector('button[aria-current="true"]')?.textContent).toContain('一般');
+      expect(nav.querySelector('a[aria-current="page"]')?.textContent).toContain('一般');
       expect(document.body.textContent).not.toContain(
         'このプロジェクトとすべてのタスクを完全に削除します',
       );
@@ -407,7 +426,7 @@ describe('ProjectSettingsView', () => {
       const wrapper = mountView({ canManage: true });
       await flushPromises();
       const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
-      [...nav.querySelectorAll('button')].find((b) => b.textContent?.includes('削除'))!.click();
+      [...nav.querySelectorAll('a')].find((b) => b.textContent?.includes('削除'))!.click();
       await flushPromises();
       expect(document.body.textContent).toContain(
         'このプロジェクトとすべてのタスクを完全に削除します',
@@ -416,7 +435,7 @@ describe('ProjectSettingsView', () => {
       await wrapper.setProps({ canManage: false });
       await flushPromises();
 
-      expect(nav.querySelector('button[aria-current="true"]')?.textContent).toContain('一般');
+      expect(nav.querySelector('a[aria-current="page"]')?.textContent).toContain('一般');
       expect(document.body.textContent).not.toContain(
         'このプロジェクトとすべてのタスクを完全に削除します',
       );

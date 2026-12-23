@@ -22,11 +22,12 @@ import {
   type HomeDashboardUrlState,
 } from '@/lib/home-dashboard-url-state';
 import { taskDetailHref, taskListHref, taskSeqKey, PRIORITY_CONFIG } from '@/lib/task-display';
+import { MY_TASKS_PATH } from '@/lib/task-query';
 import { activityActor, activityText, relativeTime } from '@/lib/task-activity';
 import { useNow } from '@/composables/useNow';
 import { useHydrated } from '@/composables/useHydrated';
 import { useKeyboardShortcuts } from '@/composables/useKeyboardShortcuts';
-import { Button } from '@koyori-app/ui-vue';
+import { Button, TabPanel, Tabs } from '@koyori-app/ui-vue';
 import UserAvatar from '@/components/UserAvatar.vue';
 import DashboardCreateTask from './DashboardCreateTask.vue';
 import DashboardProjectsEmpty from './DashboardProjectsEmpty.vue';
@@ -39,7 +40,6 @@ const props = defineProps<{
   initialUrlState?: HomeDashboardUrlState;
 }>();
 const DASHBOARD_PATH = '/v1/tenants/{tenant_id}/users/me/dashboard' as const;
-const MY_TASKS_PATH = '/v1/tenants/{tenant_id}/users/me/tasks' as const;
 const TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
 type DashboardTask = components['schemas']['DashboardTask'];
 const tabs: {
@@ -93,6 +93,9 @@ const query = useQuery({
   refetchInterval: 60_000,
 });
 const data = computed(() => query.data.value);
+const tabItems = computed(() =>
+  tabs.map((tab) => ({ value: tab.key, label: tab.label, count: data.value?.counts[tab.count] })),
+);
 const projects = computed(() => data.value?.projects.filter((p) => !p.project.is_personal) ?? []);
 const canCreate = computed(() => !!data.value?.projects.length && !query.isError.value);
 useKeyboardShortcuts({
@@ -257,7 +260,7 @@ async function complete(item: DashboardTask) {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-7xl px-1 pb-6 pt-2 sm:px-5 lg:px-7">
+  <div class="mx-auto w-full max-w-5xl py-6">
     <div class="mb-7 flex items-center justify-between gap-4">
       <div>
         <p class="mb-2 text-xs text-muted-foreground">{{ dateLabel }}</p>
@@ -334,140 +337,136 @@ async function complete(item: DashboardTask) {
               >My Tasks を開く<ChevronRight class="size-3.5"
             /></a>
           </div>
-          <div class="flex gap-5 overflow-x-auto border-b" aria-label="タスクの絞り込み">
-            <button
-              v-for="tab in tabs"
-              :key="tab.key"
-              :aria-pressed="filter === tab.key"
-              class="flex shrink-0 items-center gap-1.5 border-b-2 pb-3 text-xs"
-              :class="
-                filter === tab.key
-                  ? 'border-foreground font-medium'
-                  : 'border-transparent text-muted-foreground'
-              "
-              @click="filter = tab.key"
+          <div class="[&_[role=tabpanel]]:px-0 [&_[role=tabpanel]]:pt-4 [&_[role=tabpanel]]:pb-0">
+            <Tabs
+              id="dashboard-task-filter"
+              label="タスクの絞り込み"
+              :items="tabItems"
+              :value="filter"
+              :on-value-change="(value: string) => (filter = value as HomeDashboardTab)"
             >
-              {{ tab.label
-              }}<span class="rounded bg-muted px-1.5 text-[10px] tabular-nums">{{
-                data.counts[tab.count]
-              }}</span>
-            </button>
-          </div>
-          <p v-if="mutationError" role="alert" class="mt-3 text-xs text-destructive">
-            {{ mutationError }}
-          </p>
-          <p v-if="createdTask" role="status" class="mt-3 text-xs text-muted-foreground">
-            <a :href="createdTask.href" class="font-medium text-foreground hover:underline">{{
-              createdTask.key
-            }}</a>
-            を作成しました
-          </p>
-          <p
-            v-if="query.isPlaceholderData.value"
-            role="status"
-            class="min-h-56 py-16 text-center text-sm text-muted-foreground"
-          >
-            タスクを読み込み中…
-          </p>
-          <ul v-else class="min-h-56">
-            <li
-              v-for="item in data.tasks"
-              :key="item.task.id"
-              class="flex items-center gap-3 border-b py-5"
-            >
-              <button
-                class="group shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-emerald-700 disabled:opacity-40"
-                :disabled="!item.done_status_id || pending.includes(item.task.id)"
-                :aria-label="`${item.task.title}を完了にする`"
-                :title="
-                  item.done_status_id
-                    ? '完了にする'
-                    : 'プロジェクト設定で既定の完了ステータスを選んでください'
-                "
-                @click="complete(item)"
-              >
-                <Loader2 v-if="pending.includes(item.task.id)" class="size-4 animate-spin" />
-                <template v-else
-                  ><Circle class="size-4 group-hover:hidden" /><Check
-                    class="hidden size-4 group-hover:block"
-                /></template>
-              </button>
-              <div class="min-w-0 flex-1">
-                <a
-                  :href="taskDetailHref(tenantSlug, item.task.project.key, item.task.seq_id)"
-                  class="block break-words text-sm hover:underline"
-                  >{{ item.task.title }}</a
+              <TabPanel :value="filter">
+                <p v-if="mutationError" role="alert" class="mt-3 text-xs text-destructive">
+                  {{ mutationError }}
+                </p>
+                <p v-if="createdTask" role="status" class="mt-3 text-xs text-muted-foreground">
+                  <a :href="createdTask.href" class="font-medium text-foreground hover:underline">{{
+                    createdTask.key
+                  }}</a>
+                  を作成しました
+                </p>
+                <p
+                  v-if="query.isPlaceholderData.value"
+                  role="status"
+                  class="min-h-56 py-16 text-center text-sm text-muted-foreground"
                 >
-                <div
-                  class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground"
-                >
-                  <span>{{ item.task.seq_key }}</span><span aria-hidden="true">·</span
-                  ><span>{{ item.task.project.name }}</span><span aria-hidden="true">·</span
-                  ><span class="flex items-center gap-1"
-                    ><span
-                      class="size-1.5 rounded-full"
-                      :style="{ backgroundColor: item.task.status.color }"
-                    />{{ item.task.status.name }}</span
+                  タスクを読み込み中…
+                </p>
+                <ul v-else class="min-h-56">
+                  <li
+                    v-for="item in data.tasks"
+                    :key="item.task.id"
+                    class="flex items-center gap-3 border-b py-5 last:border-b-0"
                   >
+                    <button
+                      class="group shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-emerald-700 disabled:opacity-40"
+                      :disabled="!item.done_status_id || pending.includes(item.task.id)"
+                      :aria-label="`${item.task.title}を完了にする`"
+                      :title="
+                        item.done_status_id
+                          ? '完了にする'
+                          : 'プロジェクト設定で既定の完了ステータスを選んでください'
+                      "
+                      @click="complete(item)"
+                    >
+                      <Loader2 v-if="pending.includes(item.task.id)" class="size-4 animate-spin" />
+                      <template v-else
+                        ><Circle class="size-4 group-hover:hidden" /><Check
+                          class="hidden size-4 group-hover:block"
+                      /></template>
+                    </button>
+                    <div class="min-w-0 flex-1">
+                      <a
+                        :href="taskDetailHref(tenantSlug, item.task.project.key, item.task.seq_id)"
+                        class="block break-words text-sm hover:underline"
+                        >{{ item.task.title }}</a
+                      >
+                      <div
+                        class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground"
+                      >
+                        <span>{{ item.task.seq_key }}</span><span aria-hidden="true">·</span
+                        ><span>{{ item.task.project.name }}</span><span aria-hidden="true">·</span
+                        ><span class="flex items-center gap-1"
+                          ><span
+                            class="size-1.5 rounded-full"
+                            :style="{ backgroundColor: item.task.status.color }"
+                          />{{ item.task.status.name }}</span
+                        >
+                      </div>
+                    </div>
+                    <div class="shrink-0 text-right text-[11px] text-muted-foreground">
+                      <span
+                        v-if="['High', 'Critical', 'CriticalFire'].includes(item.task.priority)"
+                        class="mb-1 block rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-950 dark:text-amber-300"
+                        >優先度 {{ PRIORITY_CONFIG[item.task.priority].label }}</span
+                      >
+                      <span :class="deadline(item.task).overdue && 'text-destructive'">{{
+                        deadline(item.task).text
+                      }}</span>
+                    </div>
+                  </li>
+                  <li
+                    v-if="!data.tasks.length"
+                    class="py-16 text-center text-sm text-muted-foreground"
+                  >
+                    {{
+                      filter === 'today'
+                        ? '今日が期限の未完了タスクはありません。'
+                        : 'この条件の未完了タスクはありません。'
+                    }}
+                  </li>
+                </ul>
+                <div class="mt-4 flex flex-wrap items-center justify-between gap-3">
+                  <Button
+                    variant="ghost"
+                    :disabled="!data.projects.length"
+                    label="タスクを追加"
+                    @click="createOpen = true"
+                  >
+                    <template #icon><Plus class="size-3.5" /></template>
+                  </Button>
+                  <div
+                    class="flex items-center gap-3 text-[11px] text-muted-foreground"
+                    aria-live="polite"
+                  >
+                    <span
+                      >{{ data.total ? offset + 1 : 0 }}–{{
+                        Math.min(offset + data.tasks.length, data.total)
+                      }}
+                      / {{ data.total }}件</span
+                    >
+                    <Button
+                      v-if="offset > 0"
+                      :disabled="query.isPlaceholderData.value"
+                      variant="tertiary"
+                      label="前へ"
+                      @click="offset = Math.max(0, offset - pageSize)"
+                    />
+                    <Button
+                      v-if="offset + pageSize < data.total"
+                      :disabled="query.isPlaceholderData.value"
+                      variant="tertiary"
+                      label="次へ"
+                      @click="offset += pageSize"
+                    />
+                  </div>
                 </div>
-              </div>
-              <div class="shrink-0 text-right text-[11px] text-muted-foreground">
-                <span
-                  v-if="['High', 'Critical', 'CriticalFire'].includes(item.task.priority)"
-                  class="mb-1 block rounded bg-amber-50 px-1.5 py-0.5 text-[10px] text-amber-800 dark:bg-amber-950 dark:text-amber-300"
-                  >優先度 {{ PRIORITY_CONFIG[item.task.priority].label }}</span
-                >
-                <span :class="deadline(item.task).overdue && 'text-destructive'">{{
-                  deadline(item.task).text
-                }}</span>
-              </div>
-            </li>
-            <li v-if="!data.tasks.length" class="py-16 text-center text-sm text-muted-foreground">
-              {{
-                filter === 'today'
-                  ? '今日が期限の未完了タスクはありません。'
-                  : 'この条件の未完了タスクはありません。'
-              }}
-            </li>
-          </ul>
-          <div class="mt-4 flex flex-wrap items-center justify-between gap-3">
-            <Button
-              variant="ghost"
-              :disabled="!data.projects.length"
-              label="タスクを追加"
-              @click="createOpen = true"
-            >
-              <template #icon><Plus class="size-3.5" /></template>
-            </Button>
-            <div
-              class="flex items-center gap-3 text-[11px] text-muted-foreground"
-              aria-live="polite"
-            >
-              <span
-                >{{ data.total ? offset + 1 : 0 }}–{{
-                  Math.min(offset + data.tasks.length, data.total)
-                }}
-                / {{ data.total }}件</span
-              >
-              <Button
-                v-if="offset > 0"
-                :disabled="query.isPlaceholderData.value"
-                variant="tertiary"
-                label="前へ"
-                @click="offset = Math.max(0, offset - pageSize)"
-              />
-              <Button
-                v-if="offset + pageSize < data.total"
-                :disabled="query.isPlaceholderData.value"
-                variant="tertiary"
-                label="次へ"
-                @click="offset += pageSize"
-              />
-            </div>
+                <p class="mt-3 text-[11px] text-muted-foreground">
+                  期限が近い順。期限が未設定の場合は最終期限を使います。
+                </p>
+              </TabPanel>
+            </Tabs>
           </div>
-          <p class="mt-3 text-[11px] text-muted-foreground">
-            期限が近い順。期限が未設定の場合は最終期限を使います。
-          </p>
         </section>
         <div class="grid gap-7 md:grid-cols-2 xl:grid-cols-1">
           <section
