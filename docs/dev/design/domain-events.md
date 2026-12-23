@@ -1,7 +1,7 @@
 ---
 title: ドメインイベント
 description: タスクに起きた出来事を 1 つの型で表し、アクティビティと通知への振り分けを 1 箇所で行う仕組みと、トランザクションの内外の分け方
-updated: 2026-12-19
+updated: 2026-12-23
 sidebar:
   order: 11
 ---
@@ -123,8 +123,8 @@ PR のリンクの解除は手の操作なので、外すたびに 1 行記録�
 
 | 領域 | 出来事 | 副作用 |
 |---|---|---|
-| レビューのラウンドの起票と引き継ぎ | `ReviewRoundCreated` | 関係者と `review_round_any` の購読者（操作者を除く）へ `review_round_created` を通知し、`review.round_created` の Webhook を積む。payload は 1 回だけ組み、通知と Webhook で共有する |
-| レビュー指摘の状態の遷移 | `ReviewFindingChanged` | 関係者（操作者を除く）へ `review_finding_changed` を通知し、`review.finding_changed` の Webhook を積む。payload は `review_finding_payload` から共有するが、`actor` は通知がユーザー名の文字列、Webhook は共通フィールド優先で `{ id, username }` のオブジェクトになる |
+| レビューのラウンドの起票と引き継ぎ | `ReviewRoundCreated` | 関係者と `review_round_any` の購読者（操作者を除く）へ `review_round_created` を通知し、`review.round_created` の Webhook を積む。payload は 1 回だけ組み、通知と Webhook で共有する。Webhook を積む前に、下の遷移と同じ PR 単位のロックを取る |
+| レビュー指摘の状態の遷移 | `ReviewFindingChanged` | 関係者（操作者を除く）へ `review_finding_changed` を通知し、`review.finding_changed` の Webhook を積む。payload は `review_finding_payload` から共有するが、`actor` は通知がユーザー名の文字列、Webhook は共通フィールド優先で `{ id, username }` のオブジェクトになる。配信を積む前に PR 単位のロックを取り、未対応（`open` / `fixing`）から抜けた遷移なら同じ PR の全ラウンドの指摘を数える。未対応が 0 件で `fixed` が残れば `review.ready_for_recheck` も候補に加える。送信先は 1 回だけ読み、購読している方を 1 行だけ積む |
 | 起票の後で PR の作者が分かった（要約のジョブ） | `ReviewAuthorResolved` | 作者 1 人へ `review_round_created` を通知する。同じラウンドを通知済みなら何もしない。Webhook は出さない |
 | PR のマージ | `Merged` | `pr_merged` を 1 人 1 通で通知する。候補はリンク先の生存タスクの担当者とウォッチャーを先、レビュアーを後に並べ、可視性と通知設定を通った最初の候補のプロジェクトとタスクに結ぶ。落ちた候補は通知済みにしない |
 

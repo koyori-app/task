@@ -8,6 +8,7 @@ import { Button, Checkbox, Dialog, Field, Input, Picker } from '@koyori-app/ui-v
 import {
   WEBHOOK_EVENTS,
   WEBHOOK_FORMATS,
+  webhookEventLabel,
   webhookErrorMessage,
   type WebhookFormat,
 } from '@/components/projects/webhook-events';
@@ -24,6 +25,14 @@ const WEBHOOK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/webhooks/{id
 const SECRET_MIN_LENGTH = 16;
 
 const FORMAT_ITEMS = [...WEBHOOK_FORMATS];
+const FINDING_CHANGED = 'review.finding_changed';
+const FINDING_TIMING_ITEMS = [
+  { value: FINDING_CHANGED, label: '状態が変わるたび' },
+  { value: 'review.ready_for_recheck', label: 'すべての指摘に対応し、再レビューを待つとき' },
+];
+const isFindingEvent = (event: string) => FINDING_TIMING_ITEMS.some((t) => t.value === event);
+/** 指摘の 2 つの値は 1 つのチェックと「通知のタイミング」で選ぶので、並べるチェックから除く */
+const PLAIN_EVENTS = WEBHOOK_EVENTS.filter((e) => !isFindingEvent(e.value));
 /** 一覧 API が送信先 URL の代わりに返す値 */
 const REDACTED_URL = '[redacted]';
 
@@ -124,6 +133,12 @@ const form = useForm({
 
 function toggleEvent(events: string[], event: string, checked: boolean) {
   return checked ? [...events, event] : events.filter((e) => e !== event);
+}
+
+/** 指摘の 2 つの値は同時に購読できない（backend が 400）ので、両方を外してから選んだ方を足す */
+function setFindingEvent(events: string[], selected: string | null): string[] {
+  const others = events.filter((e) => !isFindingEvent(e));
+  return selected ? [...others, selected] : others;
 }
 
 async function copySecret() {
@@ -256,7 +271,7 @@ function onClose() {
               </p>
               <div class="mt-2 flex flex-col gap-2">
                 <Checkbox
-                  v-for="event in WEBHOOK_EVENTS"
+                  v-for="event in PLAIN_EVENTS"
                   :key="event.value"
                   :label="event.label"
                   :checked="field.state.value.includes(event.value)"
@@ -266,6 +281,34 @@ function onClose() {
                       field.handleChange(toggleEvent(field.state.value, event.value, checked))
                   "
                 />
+                <Checkbox
+                  :label="webhookEventLabel(FINDING_CHANGED)"
+                  :checked="field.state.value.some(isFindingEvent)"
+                  ariaDescribedBy="webhook-events-error"
+                  :on-checked-change="
+                    (checked: boolean) =>
+                      field.handleChange(
+                        setFindingEvent(field.state.value, checked ? FINDING_CHANGED : null),
+                      )
+                  "
+                />
+                <Field
+                  v-if="field.state.value.some(isFindingEvent)"
+                  id="webhook-finding-timing"
+                  label="通知のタイミング"
+                >
+                  <Picker
+                    top-layer
+                    label="通知のタイミング"
+                    :searchable="false"
+                    :items="FINDING_TIMING_ITEMS"
+                    :selected-values="field.state.value.filter(isFindingEvent)"
+                    :on-selection-change="
+                      (values: string[]) =>
+                        field.handleChange(setFindingEvent(field.state.value, values[0]))
+                    "
+                  />
+                </Field>
               </div>
             </fieldset>
           </template>

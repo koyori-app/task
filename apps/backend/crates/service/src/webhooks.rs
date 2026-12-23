@@ -27,6 +27,9 @@ pub const EVENT_TASK_CREATED: &str = "task.created";
 pub const EVENT_COMMENT_CREATED: &str = "comment.created";
 pub const EVENT_REVIEW_ROUND_CREATED: &str = "review.round_created";
 pub const EVENT_REVIEW_FINDING_CHANGED: &str = "review.finding_changed";
+/// 同じ PR の未対応の指摘がなくなり、修正済みの確認待ちが残った。`review.finding_changed` とは
+/// 同時に購読できない（通知のタイミングの選択）
+pub const EVENT_REVIEW_READY_FOR_RECHECK: &str = "review.ready_for_recheck";
 
 /// 購読できるイベント。仕様 §3 の残り（task.updated など）は未実装。
 pub const EVENTS: &[&str] = &[
@@ -34,6 +37,7 @@ pub const EVENTS: &[&str] = &[
     EVENT_COMMENT_CREATED,
     EVENT_REVIEW_ROUND_CREATED,
     EVENT_REVIEW_FINDING_CHANGED,
+    EVENT_REVIEW_READY_FOR_RECHECK,
 ];
 
 /// secret の最短長。短い secret は署名を推測されやすい
@@ -162,6 +166,12 @@ pub fn validate_events(events: &[String]) -> Result<(), AppError> {
             EVENTS.join(", ")
         )));
     }
+    let has = |event: &str| events.iter().any(|e| e == event);
+    if has(EVENT_REVIEW_FINDING_CHANGED) && has(EVENT_REVIEW_READY_FOR_RECHECK) {
+        return Err(AppError::BadRequestDetail(format!(
+            "{EVENT_REVIEW_FINDING_CHANGED} と {EVENT_REVIEW_READY_FOR_RECHECK} は同時に指定できません"
+        )));
+    }
     Ok(())
 }
 
@@ -232,6 +242,7 @@ fn discord_style(event: &str) -> (&'static str, u32) {
         EVENT_COMMENT_CREATED => ("コメントの追加", 0x3498db),
         EVENT_REVIEW_ROUND_CREATED => ("レビューの投稿", 0x9b59b6),
         EVENT_REVIEW_FINDING_CHANGED => ("レビュー指摘の更新", 0xe67e22),
+        EVENT_REVIEW_READY_FOR_RECHECK => ("再レビュー待ち", 0x1abc9c),
         _ => ("Koyori の通知", 0x95a5a6),
     }
 }
@@ -261,7 +272,7 @@ pub async fn review_discord_mentions<C: ConnectionTrait>(
 ) -> Result<Vec<String>, AppError> {
     let include_round_subscribers = match event {
         EVENT_REVIEW_ROUND_CREATED => true,
-        EVENT_REVIEW_FINDING_CHANGED => false,
+        EVENT_REVIEW_FINDING_CHANGED | EVENT_REVIEW_READY_FOR_RECHECK => false,
         _ => return Ok(Vec::new()),
     };
     let Some(review_id) = payload
@@ -312,6 +323,14 @@ pub fn discord_message_with_mentions(event: &str, payload: &Json, mentions: &[St
                 TYPE_REVIEW_FINDING_CHANGED
             };
             crate::notification_email::subject_and_line(notification_type, &flat, None)
+        }
+        EVENT_REVIEW_READY_FOR_RECHECK => {
+            let number = payload.get("pr_number").cloned().unwrap_or_default();
+            let fixed = payload.get("fixed_count").cloned().unwrap_or_default();
+            (
+                format!("[Koyori] PR #{number} が再レビュー待ちです"),
+                format!("未対応の指摘がなくなりました。修正済みの {fixed} 件を確認してください。"),
+            )
         }
         EVENT_TASK_CREATED => {
             let seq = payload.pointer("/task/seq_id").cloned().unwrap_or_default();
@@ -745,5 +764,38 @@ mod tests {
         assert!(validate_events(&[]).is_err());
         assert!(validate_events(&["task.updated".into()]).is_err());
         assert!(validate_events(&["task.created".into(), "review.round_created".into()]).is_ok());
+    }
+
+    #[test]
+    fn finding_events_are_mutually_exclusive() {
+        let events = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        for alone in [EVENT_REVIEW_FINDING_CHANGED, EVENT_REVIEW_READY_FOR_RECHECK] {
+            assert!(validate_events(&events(&[EVENT_TASK_CREATED, alone])).is_ok());
+        }
+        let Err(AppError::BadRequestDetail(message)) = validate_events(&events(&[
+            EVENT_REVIEW_READY_FOR_RECHECK,
+            EVENT_TASK_CREATED,
+            EVENT_REVIEW_FINDING_CHANGED,
+        ])) else {
+            panic!("両方式の同時指定は 400");
+        };
+        assert_eq!(
+            message,
+            "review.finding_changed と review.ready_for_recheck は同時に指定できません"
+        );
+    }
+
+    #[test]
+    fn discord_message_for_ready_for_recheck_names_the_pr_and_the_fixed_count() {
+        let payload = serde_json::json!({"pr_number": 618, "fixed_count": 3});
+        let message = discord_message(EVENT_REVIEW_READY_FOR_RECHECK, &payload);
+        assert_eq!(message["content"], "[Koyori] PR #618 が再レビュー待ちです");
+        let embed = &message["embeds"][0];
+        assert_eq!(embed["title"], "再レビュー待ち");
+        assert_eq!(embed["color"], 0x1abc9c);
+        assert_eq!(
+            embed["description"],
+            "未対応の指摘がなくなりました。修正済みの 3 件を確認してください。"
+        );
     }
 }
