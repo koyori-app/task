@@ -22,7 +22,7 @@ use crate::AppState;
 use crate::auth_helpers::require_tenant_admin;
 use crate::client_ip::ClientIp;
 use crate::error::{AppError, ServerError};
-use crate::extractors::{AuthUser, OptionalAuthUser};
+use crate::extractors::{AuthUser, ReadCredentials};
 use crate::handlers::admin_audit::audit_origin;
 use crate::openapi::{CrudErrors, InvalidInputError};
 use entity::{drive_files, scopes::Scope};
@@ -44,25 +44,11 @@ pub(crate) async fn load_tenant_file(
     file_service::find_in_tenant(&state.db, tenant_id, file_id).await
 }
 
-async fn can_access_file_content(
+async fn authorize_authenticated_file_content(
     state: &AppState,
     file: &drive_files::Model,
-    auth: &OptionalAuthUser,
-    share_token: Option<&str>,
+    auth_user: &AuthUser,
 ) -> Result<(), AppError> {
-    // 共有トークンはフォルダ単位で判定する。テナントレベルファイルも同じ経路に載せる。
-    if let Some(token) = share_token.filter(|t| !t.is_empty()) {
-        if let Some(folder_id) = file.folder_id
-            && folder_service::has_token_share(&state.db, folder_id, token).await?
-        {
-            return Ok(());
-        }
-        return Err(AppError::Forbidden);
-    }
-
-    let Some(auth_user) = &auth.0 else {
-        return Err(AppError::Forbidden);
-    };
     auth_user.require_scope(Scope::ReadDrive)?;
     // プロジェクトファイルの枝は所属判定（ensure_tenant_access）を通らずに通すので、2FA 強制をここで見る
     auth_user.ensure_tenant_2fa(state, file.tenant_id).await?;
@@ -80,8 +66,19 @@ async fn can_access_file_content(
     // 足すと、テナント外の受信者にも効くユーザー指定共有の経路が塞がる。
     auth_user.ensure_token_binding(file.tenant_id, Some(project_id))?;
 
-    // オーナー・プロジェクトに入れる人・フォルダ共有の受信者の順に見る
-    file_service::authorize_read(&state.db, file, auth_user.user_id).await
+    // オーナー・プロジェクトに入れる人・フォルダ共有の受信者の順に見る。
+    // 権限が無くても、公開添付として読めるなら許可する（元の 403 は保ったまま追加判定）
+    match file_service::authorize_read(&state.db, file, auth_user.user_id).await {
+        Ok(()) => Ok(()),
+        Err(AppError::Forbidden) => {
+            if service::task_attachments::is_public_attachment(&state.db, file).await? {
+                Ok(())
+            } else {
+                Err(AppError::Forbidden)
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// プロジェクトファイルのメタデータ読み取り権限を確認する（drive_revisions.rs が使う）。
@@ -684,20 +681,45 @@ pub async fn delete_file(
 )]
 pub async fn get_file_content(
     State(state): State<AppState>,
-    auth: OptionalAuthUser,
+    credentials: ReadCredentials,
     Path(id): Path<Uuid>,
     Query(query): Query<ContentQuery>,
     headers: HeaderMap,
     client_ip: ClientIp,
 ) -> Result<Response, AppError> {
-    // 共有トークンの枝（can_access_file_content と同じ判定）だけ数える。認証済みの経路は対象外
-    if let Some(token) = query.token.as_deref().filter(|t| !t.is_empty()) {
+    let file = if let Some(token) = query.token.as_deref().filter(|t| !t.is_empty()) {
+        // 共有トークンの枝は既存の共有専用の枠だけを数える
         try_acquire_public_share_request(&state.redis_client, &client_ip.rate_limit_key(), token)
             .await?;
-    }
-    let file = file_service::find(&state.db, id).await?;
-
-    can_access_file_content(&state, &file, &auth, query.token.as_deref()).await?;
+        let file = file_service::find(&state.db, id).await?;
+        let allowed = match file.folder_id {
+            Some(folder_id) => folder_service::has_token_share(&state.db, folder_id, token).await?,
+            None => false,
+        };
+        if !allowed {
+            return Err(AppError::Forbidden);
+        }
+        file
+    } else {
+        match &credentials {
+            ReadCredentials::Failed(_) => return Err(AppError::Unauthorized),
+            ReadCredentials::Anonymous { client_key } => {
+                service::public_access::try_acquire_public_read(&state.redis_client, client_key)
+                    .await?;
+                let file = file_service::find(&state.db, id).await?;
+                if service::task_attachments::is_public_attachment(&state.db, &file).await? {
+                    file
+                } else {
+                    return Err(AppError::NotFound);
+                }
+            }
+            ReadCredentials::Authenticated(auth) => {
+                let file = file_service::find(&state.db, id).await?;
+                authorize_authenticated_file_content(&state, &file, auth).await?;
+                file
+            }
+        }
+    };
 
     let etag = file_etag(&file);
     let last_modified = file

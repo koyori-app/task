@@ -104,6 +104,9 @@ pub async fn create_project(
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
             default_done_status_id: Set(None),
+            is_public: Set(false),
+            public_attachments: Set(false),
+            public_reviews: Set(false),
         };
         match project.insert(&txn).await {
             Ok(model) => break (txn, model),

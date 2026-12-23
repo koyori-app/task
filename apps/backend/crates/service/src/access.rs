@@ -519,6 +519,255 @@ impl ProjectAccess {
     }
 }
 
+/// 公開読み取りの追加設定。公開が効いているときだけ返る。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PublicOptions {
+    pub attachments: bool,
+    pub reviews: bool,
+}
+
+/// 公開読み取りを求める入口の種類。失敗時の応答と追加設定の要否が変わる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadKind {
+    /// 通常の公開対象 GET。匿名で実在する非公開は 401。
+    Standard,
+    /// 添付一覧・詳細・content。公開時は `public_attachments` が要る。
+    Attachments,
+    /// レビューの読み取り。公開時は `public_reviews` が要る。
+    Reviews,
+    /// `/public` の逆引き。所属者にも公開必須で、非公開は 404。
+    Lookup,
+}
+
+/// 要求 1 回分の読み取り権限。所属で通ったか、公開で通ったかを区別する。
+#[derive(Debug, Clone)]
+pub struct ProjectRead {
+    tenant_id: TenantId,
+    project_id: ProjectId,
+    viewer: ProjectReadViewer,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ProjectReadViewer {
+    Member { user_id: Uuid },
+    Public { options: PublicOptions },
+}
+
+impl ProjectRead {
+    pub fn tenant_id(&self) -> TenantId {
+        self.tenant_id
+    }
+
+    pub fn project_id(&self) -> ProjectId {
+        self.project_id
+    }
+
+    /// 所属で通ったときだけ利用者 ID を返す。公開で通ったときは `None`。
+    pub fn user_id(&self) -> Option<Uuid> {
+        match self.viewer {
+            ProjectReadViewer::Member { user_id } => Some(user_id),
+            ProjectReadViewer::Public { .. } => None,
+        }
+    }
+
+    pub fn is_public(&self) -> bool {
+        matches!(self.viewer, ProjectReadViewer::Public { .. })
+    }
+
+    pub fn public_options(&self) -> Option<PublicOptions> {
+        match self.viewer {
+            ProjectReadViewer::Public { options } => Some(options),
+            ProjectReadViewer::Member { .. } => None,
+        }
+    }
+
+    /// 添付のメタデータ・本文を読めるか。所属なら常に可、公開なら `public_attachments` が要る。
+    pub fn can_read_attachments(&self) -> bool {
+        match self.viewer {
+            ProjectReadViewer::Member { .. } => true,
+            ProjectReadViewer::Public { options } => options.attachments,
+        }
+    }
+
+    /// レビューを読めるか。所属なら常に可、公開なら `public_reviews` が要る。
+    pub fn can_read_reviews(&self) -> bool {
+        match self.viewer {
+            ProjectReadViewer::Member { .. } => true,
+            ProjectReadViewer::Public { options } => options.reviews,
+        }
+    }
+}
+
+struct ProjectPublicRow {
+    is_personal: bool,
+    is_public: bool,
+    public_attachments: bool,
+    public_reviews: bool,
+}
+
+async fn project_public_row<C: DbConn>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+) -> Result<Option<ProjectPublicRow>, AppError> {
+    use sea_orm::{DbBackend, Statement};
+    let row = db
+        .conn()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"SELECT p.personal_owner_id IS NOT NULL AS is_personal,
+                (t.allow_public_projects AND p.is_public AND p.personal_owner_id IS NULL)
+                    AS is_public,
+                p.public_attachments, p.public_reviews
+            FROM projects p JOIN tenants t ON t.id = p.tenant_id
+            WHERE p.id = $1 AND p.tenant_id = $2"#,
+            [project_id.into(), tenant_id.into()],
+        ))
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(ProjectPublicRow {
+        is_personal: row.try_get("", "is_personal")?,
+        is_public: row.try_get("", "is_public")?,
+        public_attachments: row.try_get("", "public_attachments")?,
+        public_reviews: row.try_get("", "public_reviews")?,
+    }))
+}
+
+/// そのプロジェクトが公開されているか。公開が効いていれば [`PublicOptions`] を返す。
+/// 実在する非公開（個人プロジェクトを含む）は `None`、存在しない・別テナントは `NotFound`。
+pub async fn project_is_public<C: DbConn>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+) -> Result<Option<PublicOptions>, AppError> {
+    let row = project_public_row(db, tenant_id, project_id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    Ok(row.is_public.then_some(PublicOptions {
+        attachments: row.public_attachments,
+        reviews: row.public_reviews,
+    }))
+}
+
+fn public_read(tenant_id: Uuid, project_id: Uuid, options: PublicOptions) -> ProjectRead {
+    ProjectRead {
+        tenant_id: tenant_id.into(),
+        project_id: project_id.into(),
+        viewer: ProjectReadViewer::Public { options },
+    }
+}
+
+async fn public_project_read<C: DbConn>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    kind: ReadKind,
+) -> Result<Option<ProjectRead>, AppError> {
+    let Some(row) = project_public_row(db, tenant_id, project_id).await? else {
+        return Ok(None);
+    };
+    if !row.is_public {
+        return Ok(None);
+    }
+    let options = PublicOptions {
+        attachments: row.public_attachments,
+        reviews: row.public_reviews,
+    };
+    let allowed = match kind {
+        ReadKind::Standard | ReadKind::Lookup => true,
+        ReadKind::Attachments => options.attachments,
+        ReadKind::Reviews => options.reviews,
+    };
+    Ok(allowed.then(|| public_read(tenant_id, project_id, options)))
+}
+
+/// 読み取りの認可。所属（`authorize_tenant` と同じ判定）を先に見て、所属判定だけで
+/// 拒否された人と匿名だけ公開を調べる。認証・スコープ・束縛・2FA の拒否は公開で覆さない。
+///
+/// - 匿名相当: 通常 GET は実在する共有プロジェクトの非公開なら 401、存在しない・個人は 404。
+///   添付・レビュー・逆引きは非公開なら 404。
+/// - 認証済み: 所属で通れば従来どおり。所属拒否は公開が効いていれば公開で通し、
+///   効いていなければ元の 403 を返す（逆引きは 404）。
+/// - `/public`（[`ReadKind::Lookup`]）は所属者にも公開必須。追加設定は見ない。
+pub async fn authorize_project_read<C: DbConn>(
+    db: &C,
+    subject: Option<AccessSubject>,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    kind: ReadKind,
+) -> Result<ProjectRead, AppError> {
+    let db = db.conn();
+    match subject {
+        Some(subject) => {
+            let snapshot = tenant_access_snapshot(
+                db,
+                subject.user_id,
+                tenant_id,
+                Some(project_id),
+                subject.totp_enabled,
+            )
+            .await?
+            .ok_or(AppError::NotFound)?;
+            match check_tenant_membership(&snapshot, subject.user_id, Some(project_id)) {
+                Ok(()) => {
+                    if snapshot.require_2fa && !subject.is_bot && !snapshot.satisfies_2fa {
+                        return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
+                    }
+                    if kind == ReadKind::Lookup {
+                        return public_project_read(db, tenant_id, project_id, ReadKind::Lookup)
+                            .await?
+                            .ok_or(AppError::NotFound);
+                    }
+                    Ok(ProjectRead {
+                        tenant_id: tenant_id.into(),
+                        project_id: project_id.into(),
+                        viewer: ProjectReadViewer::Member {
+                            user_id: subject.user_id,
+                        },
+                    })
+                }
+                Err(err @ (AppError::Forbidden | AppError::ForbiddenDetail(_))) => {
+                    if snapshot.require_2fa && !subject.is_bot && !snapshot.satisfies_2fa {
+                        return Err(AppError::ForbiddenDetail("2fa-setup-required".into()));
+                    }
+                    match public_project_read(db, tenant_id, project_id, kind).await? {
+                        Some(read) => Ok(read),
+                        None if kind == ReadKind::Lookup => Err(AppError::NotFound),
+                        None => Err(err),
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        None => {
+            let Some(row) = project_public_row(db, tenant_id, project_id).await? else {
+                return Err(AppError::NotFound);
+            };
+            if kind == ReadKind::Standard {
+                if row.is_personal {
+                    return Err(AppError::NotFound);
+                }
+                if !row.is_public {
+                    return Err(AppError::Unauthorized);
+                }
+                return Ok(public_read(
+                    tenant_id,
+                    project_id,
+                    PublicOptions {
+                        attachments: row.public_attachments,
+                        reviews: row.public_reviews,
+                    },
+                ));
+            }
+            public_project_read(db, tenant_id, project_id, kind)
+                .await?
+                .ok_or(AppError::NotFound)
+        }
+    }
+}
+
 /// 単一プロジェクトの所属と 2FA の判定を、横断一覧に必要な集合へ適用する。
 /// トークンの束縛は認証情報を持つ呼び出し側で適用する。
 pub async fn accessible_projects_across_tenants<C: DbConn>(

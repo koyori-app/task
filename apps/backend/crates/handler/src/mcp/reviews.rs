@@ -467,7 +467,12 @@ impl TaskMcp {
             "reviews",
         ];
         segments.extend_from_slice(tail);
-        api.get(&segments, &query).await
+        if tail.is_empty() {
+            // ラウンド一覧はカーソルで続く
+            api.get_all_pages(&segments, &query).await
+        } else {
+            api.get(&segments, &query).await
+        }
     }
 
     async fn run_submit_review(

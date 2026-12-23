@@ -5,7 +5,7 @@ import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue
 import TenantIconPicker from '@/components/tenants/TenantIconPicker.vue';
 import { Button, Field, Input, Picker, Textarea } from '@koyori-app/ui-vue';
 import DeleteTenantDialog from '@/components/tenants/DeleteTenantDialog.vue';
-import { apiClient } from '@/lib/api-vue-query';
+import { apiClient, fetchClient } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
 import { isTenantAdmin, isTenantOwner } from '@/lib/tenant-permissions';
 import { useTenantStore } from '@/stores/tenant';
@@ -208,7 +208,6 @@ const DEFAULT_FIELDS = [
 
 const flags = reactive({
   openJoin: true,
-  guestLinks: false,
   requireVerify: true,
 });
 
@@ -219,16 +218,44 @@ const ACCESS_FLAGS = [
     desc: '同じドメインのアドレスを持つ人が、招待なしで参加できます。',
   },
   {
-    key: 'guestLinks',
-    label: 'ゲスト用の共有リンクを許す',
-    desc: 'メンバーが読み取り専用のリンクをテナントの外へ共有できます。',
-  },
-  {
     key: 'requireVerify',
     label: 'メールの確認を必須にする',
     desc: 'アドレスを確認するまでタスクを開けません。',
   },
 ] as const;
+
+// インターネットへの公開の許可。オーナーだけが切り替えられる
+const allowPublic = ref(props.tenant.allow_public_projects ?? false);
+const publicSaving = ref(false);
+const publicError = ref<string | null>(null);
+watch(
+  () => [props.tenant.id, props.tenant.allow_public_projects] as const,
+  ([, value]) => {
+    allowPublic.value = value ?? false;
+    publicError.value = null;
+  },
+);
+
+async function setAllowPublic(next: boolean) {
+  if (!isOwner.value || publicSaving.value) return;
+  const previous = allowPublic.value;
+  publicSaving.value = true;
+  publicError.value = null;
+  try {
+    const { data, error } = await fetchClient.PUT('/v1/tenants/{id}/public-projects', {
+      params: { path: { id: props.tenant.id } },
+      body: { allow_public_projects: next },
+    });
+    if (error || !data) throw error ?? new Error('failed');
+    allowPublic.value = data.allow_public_projects;
+    void queryClient.invalidateQueries({ queryKey: ['get', LIST_TENANTS_PATH] });
+  } catch {
+    allowPublic.value = previous;
+    publicError.value = '保存できませんでした。';
+  } finally {
+    publicSaving.value = false;
+  }
+}
 </script>
 
 <template>
@@ -325,8 +352,34 @@ const ACCESS_FLAGS = [
         <!-- Access -->
         <section class="mb-5 rounded-[10px] border">
           <h2 class="px-4 pt-4 text-sm font-semibold">アクセス</h2>
-          <p class="px-4 pt-1 text-xs text-muted-foreground">
-            この設定は API 未実装のため、現在は表示のみです。変更は保存されません。
+          <div v-if="isOwner" class="px-4 pb-1.5 pt-2.5">
+            <div class="flex items-start gap-3 border-b py-2.5">
+              <span class="min-w-0 flex-1 leading-snug">
+                <span class="block text-sm font-medium">インターネットへの公開を許可</span>
+                <span class="block text-xs text-muted-foreground">
+                  公開されたプロジェクトのタスク・コメントを、アカウントの無い閲覧者も読めるようにします。オフにすると配下の公開がすべて止まります（プロジェクト側の設定は残ります）。オンに戻すと、残っているプロジェクト側の設定に従ってそのまま再公開されます。
+                </span>
+              </span>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="allowPublic"
+                aria-label="インターネットへの公開を許可"
+                :disabled="publicSaving"
+                class="relative mt-0.5 h-5 w-9 shrink-0 rounded-full border transition-colors disabled:opacity-50"
+                :class="allowPublic ? 'border-primary bg-primary' : 'border-input bg-secondary'"
+                @click="setAllowPublic(!allowPublic)"
+              >
+                <span
+                  class="absolute top-px size-4 rounded-full bg-white transition-[left]"
+                  :class="allowPublic ? 'left-[17px]' : 'left-px'"
+                />
+              </button>
+            </div>
+            <p v-if="publicError" class="pt-1.5 text-xs text-destructive">{{ publicError }}</p>
+          </div>
+          <p class="px-4 pt-2 text-xs text-muted-foreground">
+            下の設定は API 未実装のため、現在は表示のみです。変更は保存されません。
           </p>
           <div class="px-4 pb-1.5 pt-2.5">
             <div

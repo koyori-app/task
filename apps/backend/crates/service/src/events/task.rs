@@ -743,6 +743,7 @@ mod tests {
             created_at: at_fixed,
             updated_at: at_fixed,
             deleted_at: None,
+            members_only: false,
         };
         let task = tasks::Model {
             id,
@@ -768,6 +769,7 @@ mod tests {
             updated_at: at_fixed,
             completed_at: None,
             deleted_at: None,
+            members_only: false,
             search_vector: None,
         };
         let comment_cases = [

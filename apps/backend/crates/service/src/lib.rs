@@ -57,6 +57,7 @@ pub mod project_icon;
 pub mod project_members;
 pub mod project_responses;
 pub mod projects;
+pub mod public_access;
 pub mod random;
 pub mod reactions;
 pub mod reauth;

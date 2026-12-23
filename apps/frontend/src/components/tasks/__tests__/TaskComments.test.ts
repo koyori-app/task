@@ -249,7 +249,7 @@ describe('TaskComments', () => {
     await wrapper.get('form').trigger('submit');
     await flushPromises();
 
-    expect(onSubmit).toHaveBeenCalledWith('新しいコメント');
+    expect(onSubmit).toHaveBeenCalledWith('新しいコメント', undefined, false);
     expect((textarea.element as HTMLTextAreaElement).value).toBe('');
   });
 
@@ -276,7 +276,7 @@ describe('TaskComments', () => {
       expect(send.attributes('disabled')).toBeUndefined();
       await wrapper.get('form').trigger('submit');
       await flushPromises();
-      expect(onSubmit).toHaveBeenCalledWith('画像つきのコメント');
+      expect(onSubmit).toHaveBeenCalledWith('画像つきのコメント', undefined, false);
     });
 
     it('編集の入力欄が上げている間は保存を止め、終われば保存できる', async () => {
@@ -326,7 +326,7 @@ describe('TaskComments', () => {
       await nextTick();
       composer().vm.$emit('submit');
       await flushPromises();
-      expect(onSubmit).toHaveBeenCalledWith('キーで送る');
+      expect(onSubmit).toHaveBeenCalledWith('キーで送る', undefined, false);
     });
 
     it('編集の入力欄の submit（Ctrl+Enter）で保存し、アップロード中と保存中は保存しない', async () => {
@@ -413,7 +413,7 @@ describe('TaskComments', () => {
     await wrapper.get('form').trigger('submit');
     await flushPromises();
 
-    expect(onSubmit).toHaveBeenCalledWith('返信します', 'c-1');
+    expect(onSubmit).toHaveBeenCalledWith('返信します', 'c-1', false);
     // 成功で下書きは消える（スレッド表示は続けて返信できるよう開いたまま）
     expect(
       wrapper.get<HTMLTextAreaElement>('textarea[aria-label="返信を入力"]').element.value,

@@ -10,11 +10,12 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::auth_helpers::{require_tenant_admin, require_tenant_owner};
 use crate::error::{AppError, ServerError};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ReadCredentials};
 use crate::handlers::tenants::{icon_response, read_icon_file};
 use crate::openapi::CrudErrors;
 use entity::{projects, scopes::Scope};
 use payload::projects::*;
+use service::access::ReadKind;
 use service::project_icon;
 use service::projects::find_project;
 
@@ -105,15 +106,90 @@ pub async fn list_projects(
 )]
 pub async fn get_project(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ProjectResponse>, AppError> {
-    auth.require_scope(Scope::ReadProject)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(id))
+    credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            id,
+            Scope::ReadProject,
+            ReadKind::Standard,
+        )
         .await?;
     let project = find_project(&state.db, tenant_id, id).await?;
     Ok(Json(
         service::project_responses::build_project_response(&state.db, project).await?,
+    ))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    get,
+    path = "/{id}/public-access",
+    tag = "Projects",
+    summary = "プロジェクトの公開設定を取得",
+    description = "プロジェクトの Admin 以上が読める。テナントが公開を許可しているかを `allow_public_projects` で返す。",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("id" = Uuid, Path, description = "プロジェクトID"),
+    ),
+    responses(
+        (status = 200, description = "公開設定", body = ProjectPublicAccessResponse),
+        CrudErrors,
+    )
+)]
+pub async fn get_project_public_access(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<ProjectPublicAccessResponse>, AppError> {
+    auth.require_scope(Scope::ReadProject)?;
+    auth.ensure_tenant_access(&state, tenant_id, Some(id))
+        .await?;
+    Ok(Json(
+        service::public_access::get_project_public_access(&state.db, auth.user_id, tenant_id, id)
+            .await?,
+    ))
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    put,
+    path = "/{id}/public-access",
+    tag = "Projects",
+    summary = "プロジェクトの公開設定を更新",
+    description = "プロジェクトの Admin 以上が切り替えられる。テナントの公開許可が切れていても値を保存し、有効かどうかは応答の `allow_public_projects` で返す。個人プロジェクトを公開する要求は 400。",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("id" = Uuid, Path, description = "プロジェクトID"),
+    ),
+    request_body = ProjectPublicAccessRequest,
+    responses(
+        (status = 200, description = "更新後の公開設定", body = ProjectPublicAccessResponse),
+        (status = 400, description = "個人プロジェクトを公開しようとした", body = ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn set_project_public_access(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+    Json(payload): Json<ProjectPublicAccessRequest>,
+) -> Result<Json<ProjectPublicAccessResponse>, AppError> {
+    auth.require_scope(Scope::WriteProject)?;
+    auth.ensure_tenant_access(&state, tenant_id, Some(id))
+        .await?;
+    Ok(Json(
+        service::public_access::set_project_public_access(
+            &state.db,
+            auth.access_subject(),
+            tenant_id,
+            id,
+            payload,
+        )
+        .await?,
     ))
 }
 

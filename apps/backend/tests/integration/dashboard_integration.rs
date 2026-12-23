@@ -86,6 +86,7 @@ async fn seed(
             deleted_at: Set(None),
             sprint_id: Set(None),
             completed_at: Set(None),
+            members_only: Set(false),
         }
     }))
     .exec(&app.state.db)
@@ -447,6 +448,9 @@ async fn task_statuses_are_read_only_for_the_shown_page() {
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
             default_done_status_id: Set(None),
+            is_public: Set(false),
+            public_attachments: Set(false),
+            public_reviews: Set(false),
         }
         .insert(&app.state.db)
         .await
@@ -470,6 +474,9 @@ async fn task_statuses_are_read_only_for_the_shown_page() {
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        is_public: Set(false),
+        public_attachments: Set(false),
+        public_reviews: Set(false),
     }
     .insert(&app.state.db)
     .await

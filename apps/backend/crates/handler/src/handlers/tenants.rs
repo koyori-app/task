@@ -279,6 +279,40 @@ pub async fn delete_tenant(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[axum::debug_handler]
+#[utoipa::path(
+    put,
+    path = "/{id}/public-projects",
+    tag = "Tenants",
+    summary = "プロジェクトの公開読み取りを許可",
+    description = "テナントのオーナーだけが切り替えられる。false にすると配下の公開をすべて止める（プロジェクト側の設定は残す）。",
+    params(("id" = Uuid, Path, description = "テナントID")),
+    request_body = TenantPublicProjects,
+    responses(
+        (status = 200, description = "更新後の設定", body = TenantPublicProjects),
+        CrudErrors,
+    )
+)]
+pub async fn set_tenant_public_projects(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<TenantPublicProjects>,
+) -> Result<Json<TenantPublicProjects>, AppError> {
+    auth.require_session()?;
+    auth.require_scope(Scope::WriteTenant)?;
+    auth.ensure_tenant_owner(&state, id).await?;
+    Ok(Json(
+        service::public_access::set_tenant_public_projects(
+            &state.db,
+            auth.access_subject(),
+            id,
+            payload.allow_public_projects,
+        )
+        .await?,
+    ))
+}
+
 /// アイコン画像の multipart から `file` を読む。枠や終端の後に続くデータも本文上限に含める。
 pub(crate) async fn read_icon_file(state: &AppState, request: Request) -> Result<Bytes, AppError> {
     let (parts, body) = request.into_parts();

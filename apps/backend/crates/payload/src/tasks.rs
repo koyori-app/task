@@ -72,6 +72,15 @@ pub struct TaskResponse {
     pub completed_at: Option<DateTime<Utc>>,
     #[schema(value_type = Option<String>, format = "date-time", nullable)]
     pub deleted_at: Option<DateTime<Utc>>,
+    /// メンバーだけに表示するか。古いサーバーの応答には無いので、無ければ false
+    #[serde(default)]
+    pub members_only: bool,
+}
+
+/// タスク・コメントの表示制限（メンバーのみ）。
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct Visibility {
+    pub members_only: bool,
 }
 
 /// 一覧の行に出す blocker の参照。表示名は一覧側のプロジェクトキーと `seq_id` から作る
@@ -130,6 +139,7 @@ impl TaskResponse {
             updated_at: model.updated_at.with_timezone(&Utc),
             completed_at: model.completed_at.map(|dt| dt.with_timezone(&Utc)),
             deleted_at: model.deleted_at.map(|dt| dt.with_timezone(&Utc)),
+            members_only: model.members_only,
         }
     }
 }
@@ -186,6 +196,9 @@ pub struct CreateTaskRequest {
     /// 担当者全員の完了を必須にする。true で完了ステータスを指定すると 409
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_all_assignees_done: bool,
+    /// メンバーだけに表示する。省略は false
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub members_only: bool,
     #[serde(default)]
     pub assignees: Vec<AssigneeInput>,
     #[serde(default)]
@@ -370,6 +383,10 @@ pub struct TaskDetailResponse {
     #[serde(default)]
     #[schema(required)]
     pub attachments: Vec<crate::task_extensions::TaskAttachmentResponse>,
+    /// 表示制限を変えられるか。所属でのタスク取得の時だけ返す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable)]
+    pub can_manage_visibility: Option<bool>,
 }
 
 /// 一括作成の 1 リクエストあたりの上限件数（handler の `BULK_MAX_TASKS` と同じ値）。

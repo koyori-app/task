@@ -178,6 +178,57 @@ impl InnerApi {
         })
     }
 
+    /// `X-Next-Cursor` で続く一覧を最後まで読み、1 つの値へまとめる。
+    /// 累計の本文も上限を超えさせず、反復・不正なカーソルと後続の失敗は成功にしない。
+    pub(super) async fn get_all_pages(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<Value, ToolFailure> {
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        let mut merged: Option<Value> = None;
+        let mut total_bytes = 0usize;
+        loop {
+            let mut q = query.to_vec();
+            if let Some(cursor) = &cursor {
+                q.push(("cursor", cursor.clone()));
+            }
+            let response = self
+                .dispatch(Method::GET, segments, &q, "application/json", None)
+                .await?;
+            let status = response.status();
+            let next = response
+                .headers()
+                .get("x-next-cursor")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let bytes = read_body(response).await?;
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_RESPONSE_BYTES {
+                return Err(ToolFailure {
+                    status: Some(status),
+                    message: format!("The response is larger than {MAX_RESPONSE_BYTES} bytes"),
+                });
+            }
+            let page: Value = serde_json::from_slice(&bytes).map_err(|error| ToolFailure {
+                status: Some(status),
+                message: format!("The response is not JSON: {error}"),
+            })?;
+            merge_page(&mut merged, page)?;
+            match next {
+                Some(next) => {
+                    if cursor.as_deref() == Some(next.as_str()) || !seen.insert(next.clone()) {
+                        return Err(ToolFailure::new("The server returned a repeated cursor"));
+                    }
+                    cursor = Some(next);
+                }
+                None => break,
+            }
+        }
+        Ok(merged.unwrap_or(Value::Null))
+    }
+
     /// 要求を送り、成功の応答を本文を読まずに返す。失敗の状態は本文を読んで [`ToolFailure`] に直す。
     ///
     /// 渡すヘッダーは `Authorization`・`Accept`・（本文があれば）`Content-Type` だけ。
@@ -221,6 +272,40 @@ impl InnerApi {
             status: Some(status),
             message: error_message(&bytes),
         })
+    }
+}
+
+/// ページごとの応答をまとめる。配列は連結し、オブジェクトは配列の欄を連結して
+/// オブジェクトの欄（`mentions` など）を合併する。
+fn merge_page(merged: &mut Option<Value>, page: Value) -> Result<(), ToolFailure> {
+    let Some(current) = merged else {
+        *merged = Some(page);
+        return Ok(());
+    };
+    match (current, page) {
+        (Value::Array(a), Value::Array(b)) => {
+            a.extend(b);
+            Ok(())
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            for (key, value) in b {
+                match (a.get_mut(&key), value) {
+                    (Some(Value::Array(existing)), Value::Array(more)) => existing.extend(more),
+                    (Some(Value::Object(existing)), Value::Object(more)) => {
+                        for (k, v) in more {
+                            existing.insert(k, v);
+                        }
+                    }
+                    (_, value) => {
+                        a.insert(key, value);
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(ToolFailure::new(
+            "The server returned pages of different shapes",
+        )),
     }
 }
 

@@ -4,6 +4,7 @@ import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
 import { useInfiniteQuery, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
+import { collectPages } from '@/lib/cursor-pages';
 
 /** Session /me cache duration — auth source of truth refresh interval. */
 export const AUTH_ME_STALE_TIME_MS = 60_000;
@@ -463,18 +464,28 @@ export function useReviewRoundsQuery(
   return useQuery(
     computed(() => {
       const prNumber = toValue(pr);
+      const path = { tenant_id: tenantId, project_id: projectId };
       return {
         ...apiClient.queryOptions(
           'get',
           REVIEWS_PATH,
-          {
-            params: {
-              path: { tenant_id: tenantId, project_id: projectId },
-              query: { pr: prNumber ?? 0 },
-            },
-          },
+          { params: { path, query: { pr: prNumber ?? 0 } } },
           { retry: false },
         ),
+        queryFn: async ({ signal }: { signal: AbortSignal }) => {
+          const pages = await collectPages(async (cursor) => {
+            const { data, error, response } = await fetchClient.GET(REVIEWS_PATH, {
+              params: {
+                path,
+                query: cursor ? { pr: prNumber ?? 0, cursor } : { pr: prNumber ?? 0 },
+              },
+              signal,
+            });
+            if (error) throw error;
+            return { data: data!, response };
+          }, signal);
+          return pages.flat();
+        },
         enabled: prNumber !== null,
       };
     }),

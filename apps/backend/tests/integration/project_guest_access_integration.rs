@@ -36,6 +36,9 @@ async fn insert_second_project(db: &DatabaseConnection, tenant_id: Uuid) -> Uuid
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        is_public: Set(false),
+        public_attachments: Set(false),
+        public_reviews: Set(false),
     }
     .insert(db)
     .await

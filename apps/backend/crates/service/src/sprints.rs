@@ -130,13 +130,16 @@ fn build_burndown(
 async fn build_sprint_detail<C: ConnectionTrait>(
     db: &C,
     sprint: sprints::Model,
+    public: bool,
 ) -> Result<SprintDetail, AppError> {
     let done_statuses = done_status_ids(db, sprint.project_id).await?;
-    let sprint_tasks = tasks::Entity::find()
+    let mut query = tasks::Entity::find()
         .filter(tasks::Column::SprintId.eq(sprint.id))
-        .filter(tasks::Column::DeletedAt.is_null())
-        .all(db)
-        .await?;
+        .filter(tasks::Column::DeletedAt.is_null());
+    if public {
+        query = query.filter(tasks::Column::MembersOnly.eq(false));
+    }
+    let sprint_tasks = query.all(db).await?;
 
     let total = sprint_tasks.len();
     let done = sprint_tasks
@@ -204,10 +207,11 @@ pub async fn get_sprint_detail<C: DbConn>(
     db: &C,
     project_id: Uuid,
     id: Uuid,
+    read: &crate::access::ProjectRead,
 ) -> Result<SprintDetail, AppError> {
     let db = db.conn();
     let sprint = load_sprint(db, project_id, id).await?;
-    build_sprint_detail(db, sprint).await
+    build_sprint_detail(db, sprint, read.is_public()).await
 }
 
 /// planning のスプリントを更新する

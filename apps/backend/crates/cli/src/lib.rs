@@ -23,8 +23,8 @@ use std::rc::Rc;
 
 use api::ApiClient;
 use cli::{Cli, Command};
-use config::{ConfigStore, RuntimeConfig, Source, TaskConfig};
-use error::Result;
+use config::{ConfigStore, ResolvedToken, RuntimeConfig, Source, TaskConfig};
+use error::{CliError, Result};
 use output::OutputOptions;
 use repo_config::RepoConfig;
 
@@ -152,7 +152,7 @@ impl Context {
     /// `--project` を省ける口のプロジェクト。明示 > `.koyori-task.yaml` > エラー。
     pub(crate) fn project(&self, explicit: Option<String>) -> Result<String> {
         self.project_or_default(explicit)?.ok_or_else(|| {
-            error::CliError::validation(format!(
+            CliError::validation(format!(
                 "--project is required: pass --project <key or UUID>, or put `project: <key or UUID>` in {} at the repository root",
                 repo_config::FILE_NAME
             ))
@@ -224,17 +224,22 @@ impl Context {
         ))
     }
 
-    /// 接続の設定。`with_tenant` が偽ならテナントを見ない（テナントを含まないパスだけを叩く口）。
-    fn runtime(&self, with_tenant: bool) -> Result<RuntimeConfig> {
+    /// 接続の設定とトークン解決の結果。`with_tenant` が偽ならテナントを見ない
+    /// （テナントを含まないパスだけを叩く口）。
+    fn runtime_parts(&self, with_tenant: bool) -> Result<(RuntimeConfig, ResolvedToken, Source)> {
         let (api_url, config) = self.api_url()?;
         let (api_url, api_url_source) = api_url.ok_or_else(config::no_api_url_error)?;
-        let (token, _) = config::resolve_token(
+        let resolved = config::resolve_token(
             &api_url,
             &api_url_source,
             &|key| (self.env)(key),
             &config,
             &self.store.path(),
-        )?;
+        );
+        let token = match &resolved {
+            ResolvedToken::Token { token, .. } => Some(token.clone()),
+            _ => None,
+        };
         let tenant = if with_tenant {
             self.tenant(&api_url, &config)?
         } else {
@@ -253,11 +258,22 @@ impl Context {
                 eprintln!("tenant: {tenant} (from {source})");
             }
         }
-        Ok(RuntimeConfig {
-            api_url,
-            token,
-            tenant,
-        })
+        Ok((
+            RuntimeConfig {
+                api_url,
+                token,
+                tenant,
+            },
+            resolved,
+            api_url_source,
+        ))
+    }
+
+    /// 接続の設定。トークンが無ければエラー（認証必須の口）。
+    fn runtime(&self, with_tenant: bool) -> Result<RuntimeConfig> {
+        let (runtime, resolved, _) = self.runtime_parts(with_tenant)?;
+        resolved.into_result(&runtime.api_url)?;
+        Ok(runtime)
     }
 
     /// テナント付きのパスを叩く API クライアントを作る。テナントの明示が無ければ
@@ -265,6 +281,58 @@ impl Context {
     /// 報告しないよう呼ぶのは各コマンドが実際に送る直前にする。
     pub(crate) async fn connect(&self) -> Result<ApiClient> {
         ApiClient::new(self.runtime(true)?)?.resolve_tenant().await
+    }
+
+    /// 公開読み取り用の接続。トークンがあれば `connect` と同じ経路を使い、無ければ
+    /// 行き先を明示（`--api-url` / `TASK_API_URL`）したときだけ匿名でつなぐ。
+    /// 匿名ではテナントに display_id を要求する。
+    pub(crate) async fn connect_read_project(&self) -> Result<ApiClient> {
+        let (mut runtime, resolved, api_url_source) = self.runtime_parts(true)?;
+        match resolved {
+            ResolvedToken::Token { .. } => ApiClient::new(runtime)?.resolve_tenant().await,
+            ResolvedToken::NotSendable(err) => Err(err),
+            ResolvedToken::Missing => {
+                if !matches!(api_url_source, Source::Flag(_) | Source::Env(_)) {
+                    return Err(CliError::validation(format!(
+                        "Not logged in to {}; run `task auth login --api-url {}`",
+                        runtime.api_url, runtime.api_url
+                    )));
+                }
+                let Some((tenant, _)) = runtime.tenant.take() else {
+                    return Err(CliError::validation(
+                        "Anonymous mode needs a tenant display_id: pass --tenant <display_id>, set TASK_TENANT, or put `tenant` in .koyori-task.yaml",
+                    ));
+                };
+                if tenant.trim().is_empty() {
+                    return Err(CliError::validation(
+                        "Anonymous mode needs a tenant display_id",
+                    ));
+                }
+                runtime.tenant = Some((tenant, Source::Flag("--tenant")));
+                ApiClient::new(runtime)?.resolve_tenant().await
+            }
+        }
+    }
+
+    /// この実行が匿名（行き先の明示があり、使えるトークンが無い）か。
+    pub(crate) fn is_anonymous(&self) -> Result<bool> {
+        let (api_url, config) = self.api_url()?;
+        let Some((api_url, api_url_source)) = api_url else {
+            return Ok(false);
+        };
+        if !matches!(api_url_source, Source::Flag(_) | Source::Env(_)) {
+            return Ok(false);
+        }
+        Ok(matches!(
+            config::resolve_token(
+                &api_url,
+                &api_url_source,
+                &|key| (self.env)(key),
+                &config,
+                &self.store.path(),
+            ),
+            ResolvedToken::Missing
+        ))
     }
 
     /// テナントを含まないパスだけを叩く口（`auth whoami` と通知）。テナントを引かない。
@@ -284,20 +352,28 @@ pub async fn run(cli: Cli, context: &Context) -> Result<i32> {
         Command::Tasks { command } if matches!(**command, cli::TasksCommand::List { .. })
     );
     if fields.is_some() && !is_task_list {
-        return Err(error::CliError::validation(
+        return Err(CliError::validation(
             "--json <fields> is supported only by `tasks list`; use --json without fields here",
         ));
     }
 
     // 廃止したプロファイルを選んだつもりの実行を、別の接続先へ送る前に止める
     if (context.env)("TASK_PROFILE").is_some_and(|value| !value.is_empty()) {
-        return Err(error::CliError::validation(
+        return Err(CliError::validation(
             "TASK_PROFILE is no longer supported: unset it. Put api_url (and tenant) in .koyori-task.yaml, or pass --api-url / --tenant",
         ));
     }
     let base = context;
     // フラグはこの実行の Context にだけ持たせる（使い回す Context に前の実行の値を残さない）
     let context = &base.for_run(cli.api_url.clone(), cli.tenant.clone());
+
+    // 匿名（トークン無し）で読めるのは公開 API の読み取りだけ。書き込みや一覧の解決を
+    // 要する口は、入力を読んだり API を叩いたりする前に 2 で止める
+    if context.is_anonymous()? && !anonymous_allowed(&cli.command) {
+        return Err(CliError::validation(
+            "This command requires authentication. Run `task auth login --api-url <url>`; anonymous mode only reads public projects.",
+        ));
+    }
 
     // 設定を要らないコマンド（`config` と `auth login` / `logout`）を、設定不足で落とさない。
     // 落とすと、トークンを保存する前に何もできなくなる
@@ -320,6 +396,44 @@ pub async fn run(cli: Cli, context: &Context) -> Result<i32> {
                 "self-update is not available in this build",
             )),
         },
+    }
+}
+
+/// 匿名モードで許すコマンドか（公開 API で読める範囲）。
+fn anonymous_allowed(command: &Command) -> bool {
+    match command {
+        Command::Tasks { command } => match command.as_ref() {
+            cli::TasksCommand::List { .. }
+            | cli::TasksCommand::Search { .. }
+            | cli::TasksCommand::Show { .. }
+            | cli::TasksCommand::Comments { .. } => true,
+            cli::TasksCommand::Pr { command } => matches!(command, cli::TaskPrCommand::List { .. }),
+            cli::TasksCommand::Relations { command } => {
+                matches!(command, cli::TaskRelationsCommand::List { .. })
+            }
+            _ => false,
+        },
+        Command::Projects { command } => matches!(
+            command,
+            cli::ProjectsCommand::Show { .. }
+                | cli::ProjectsCommand::Statuses { .. }
+                | cli::ProjectsCommand::Labels { .. }
+        ),
+        Command::Sprints { command } => matches!(
+            command,
+            cli::SprintsCommand::List { .. }
+                | cli::SprintsCommand::Show { .. }
+                | cli::SprintsCommand::Burndown { .. }
+        ),
+        Command::Review { command } => match command {
+            cli::ReviewCommand::List { .. }
+            | cli::ReviewCommand::Rounds { .. }
+            | cli::ReviewCommand::Summary { .. } => true,
+            // 横断の PR 一覧は匿名では明示 --project のときだけ
+            cli::ReviewCommand::PullRequests { project, .. } => project.is_some(),
+            _ => false,
+        },
+        _ => false,
     }
 }
 

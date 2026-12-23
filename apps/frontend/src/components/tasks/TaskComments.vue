@@ -74,6 +74,14 @@ const props = defineProps<{
   mentionTenant?: string;
   /** 絵文字リアクションの操作。渡さなければリアクションの UI を出さない */
   reactionController?: ReactionController;
+  /** タスクの表示制限を変えられる人か（詳細の can_manage_visibility） */
+  canManageVisibility?: boolean;
+  /** 表示制限の変更が進行中のコメント ID */
+  visibilityPendingId?: string | null;
+  /** 表示制限の変更の失敗メッセージ */
+  visibilityError?: string | null;
+  /** コメントの表示制限の変更（useTaskComments.setCommentVisibility） */
+  onSetCommentVisibility?: (commentId: string, membersOnly: boolean) => Promise<boolean>;
   /** 投稿（新規・返信共通）の進行中 */
   submitPending?: boolean;
   /** 新規投稿の失敗。新規投稿フォームの直下に出す */
@@ -100,7 +108,7 @@ const props = defineProps<{
    * 投稿の確定（useTaskComments.submitComment）。成功で true を返したら
    * 下書きを消す。失敗時は下書きを残し、submitError が拒否理由を表示する。
    */
-  onSubmit: (body: string, parentCommentId?: string | null) => Promise<boolean>;
+  onSubmit: (body: string, parentCommentId?: string | null, membersOnly?: boolean) => Promise<boolean>;
   /** 編集の確定（useTaskComments.updateComment） */
   onUpdate: (commentId: string, body: string) => Promise<boolean>;
   /** 削除の確定（useTaskComments.deleteComment） */
@@ -261,6 +269,8 @@ onMounted(() => {
 });
 onBeforeUnmount(() => resizeObserver?.disconnect());
 
+/** 新規投稿・返信をメンバーのみにするか（送信中は変えられない） */
+const newMembersOnly = ref(false);
 /** 入力欄はふだん 1 行にして一覧の場所を空ける。書いている間と下書きがある間は広げる */
 const composerFocused = ref(false);
 const composerExpanded = computed(() => composerFocused.value || !!newDraft.value.trim());
@@ -286,11 +296,18 @@ async function submitDraft() {
   pinnedToBottom = true;
   let posted = false;
   try {
-    posted = threadId ? await props.onSubmit(body, threadId) : await props.onSubmit(body);
+    posted = threadId
+      ? await props.onSubmit(body, threadId, newMembersOnly.value)
+      : await props.onSubmit(body, undefined, newMembersOnly.value);
+    if (posted) newMembersOnly.value = false;
   } finally {
     // 送信中の解除と下書きの消去は同じ呼び出しで行う（下書きが残ったまま打てる瞬間を作らない）
     finishSend(posted);
   }
+}
+
+function setThreadVisibility(commentId: string, membersOnly: boolean): Promise<boolean> {
+  return props.onSetCommentVisibility?.(commentId, membersOnly) ?? Promise.resolve(false);
 }
 
 function showThread(threadId: string) {
@@ -358,6 +375,9 @@ async function deleteThread(threadId: string) {
             :on-delete="() => deleteThread(openThread!.id)"
             :on-clear-update-error="onClearUpdateError"
             :on-clear-delete-error="onClearDeleteError"
+            :can-manage-visibility="canManageVisibility"
+            :visibility-pending="visibilityPendingId === openThread.id"
+            :on-set-visibility="(membersOnly: boolean) => setThreadVisibility(openThread!.id, membersOnly)"
           />
 
           <div v-if="openThread.replies.length" class="flex items-center gap-2 px-2 pt-2 pb-1">
@@ -388,6 +408,9 @@ async function deleteThread(threadId: string) {
             :on-delete="() => onDelete(reply.id)"
             :on-clear-update-error="onClearUpdateError"
             :on-clear-delete-error="onClearDeleteError"
+            :can-manage-visibility="canManageVisibility"
+            :visibility-pending="visibilityPendingId === reply.id"
+            :on-set-visibility="(membersOnly: boolean) => setThreadVisibility(reply.id, membersOnly)"
           />
 
           <p
@@ -468,6 +491,11 @@ async function deleteThread(threadId: string) {
                   :mention-tenant="mentionTenant"
                   :tenant-id="tenantId"
                   :project-id="projectId"
+                  :can-manage-visibility="canManageVisibility"
+                  :visibility-pending="visibilityPendingId === entry.thread.id"
+                  :on-set-visibility="
+                    (membersOnly: boolean) => setThreadVisibility(entry.thread.id, membersOnly)
+                  "
                   :reaction-controller="reactionController"
                   :updating="updatingCommentId === entry.thread.id"
                   :deleting="deletingCommentId === entry.thread.id"
@@ -555,15 +583,26 @@ async function deleteThread(threadId: string) {
           @submit="submitDraft"
         />
         <div v-show="composerExpanded" class="flex items-center justify-between gap-1 p-0.5">
-          <Button
-            type="button"
-            variant="ghost"
-            ariaLabel="メンション"
-            :disabled="composerBusy"
-            @click="composer?.openMentionPicker()"
-          >
-            <template #icon><AtSign class="size-4" aria-hidden="true" /></template>
-          </Button>
+          <div class="flex items-center gap-1">
+            <Button
+              type="button"
+              variant="ghost"
+              ariaLabel="メンション"
+              :disabled="composerBusy"
+              @click="composer?.openMentionPicker()"
+            >
+              <template #icon><AtSign class="size-4" aria-hidden="true" /></template>
+            </Button>
+            <label class="flex items-center gap-1 text-xs text-muted-foreground">
+              <input
+                v-model="newMembersOnly"
+                type="checkbox"
+                :disabled="composerBusy"
+                aria-label="メンバーのみ"
+              />
+              メンバーのみ
+            </label>
+          </div>
           <Button
             type="submit"
             :ariaLabel="composerBusy ? '送信中' : openThread ? '返信する' : 'コメントする'"
@@ -584,6 +623,10 @@ async function deleteThread(threadId: string) {
       <p v-if="submitError && !openThread" class="mt-1 text-xs text-destructive">
         {{ submitError }}
       </p>
-    </form>
+
+      <p v-if="visibilityError" role="alert" class="pt-1 text-xs text-destructive">
+        {{ visibilityError }}
+      </p>
+</form>
   </section>
 </template>

@@ -72,6 +72,12 @@ pub fn create_routes() -> OpenApiRouter<AppState> {
                 .nest("/gitlab", crate::routes::gitlab::public_gitlab_routes())
                 .nest("/drive", crate::routes::drive::public_routes())
                 .nest(
+                    "/public",
+                    OpenApiRouter::new()
+                        .routes(routes!(crate::handlers::public::get_public_project))
+                        .routes(routes!(crate::handlers::public::get_public_task)),
+                )
+                .nest(
                     "/avatars",
                     OpenApiRouter::new().routes(routes!(crate::handlers::avatars::get_avatar)),
                 )
@@ -96,6 +102,9 @@ pub fn create_routes() -> OpenApiRouter<AppState> {
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
+        ))
+        .layer(axum::middleware::from_fn(
+            crate::middlewares::no_store_public_reads::no_store_public_reads,
         ))
 }
 

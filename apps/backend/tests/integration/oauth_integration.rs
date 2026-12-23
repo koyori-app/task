@@ -674,6 +674,7 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
             icon_storage_key: Set(None),
             drive_quota_bytes: Set(None),
             require_2fa: Set(true),
+            allow_public_projects: Set(false),
         }
         .insert(&app.state.db)
         .await
@@ -701,6 +702,9 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
                 inherit_tenant_members: Set(true),
                 default_status_id: Set(None),
                 default_done_status_id: Set(None),
+                is_public: Set(false),
+                public_attachments: Set(false),
+                public_reviews: Set(false),
             }
             .insert(&app.state.db)
             .await

@@ -12,8 +12,10 @@ use common::forge_repo::{OwnerShape, split_repo};
 use entity::review_findings::{FindingSeverity, FindingState};
 use payload::reviews::{
     CarryOverReviewRequest, CarryOverReviewResponse, CreateFindingInput, CreateReviewRequest,
-    CrossTenantReviewedPullRequestsResponse, FindingResponse, ReviewDetailResponse, ReviewResponse,
-    ReviewSummaryResponse, ReviewedPrState, UpdateFindingContentRequest, UpdateFindingStateRequest,
+    CrossTenantReviewedPullRequest, CrossTenantReviewedPullRequestsResponse, FindingResponse,
+    ReviewDetailResponse, ReviewProjectSummary, ReviewResponse, ReviewSummaryResponse,
+    ReviewTenantSummary, ReviewedPrState, ReviewedPullRequest, UpdateFindingContentRequest,
+    UpdateFindingStateRequest,
 };
 use sea_orm::Iterable;
 use serde::Serialize;
@@ -47,7 +49,82 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             let tenant = context.tenant_flag().map(str::to_owned);
             let (api, tenant_id, project_id) = match (tenant, project) {
                 (None, Some(key)) if !is_uuid(&key) => {
-                    let api = context.connect().await?;
+                    let api = context.connect_read_project().await?;
+                    if api.is_anonymous() {
+                        let project = resolve_project(&api, &key).await?;
+                        let mut query =
+                            vec![("limit", limit.to_string()), ("offset", offset.to_string())];
+                        query.extend(
+                            [
+                                ("state", state),
+                                ("unresolved", unresolved.map(|value| value.to_string())),
+                                ("author", author),
+                            ]
+                            .into_iter()
+                            .filter_map(|(key, value)| Some((key, value?))),
+                        );
+                        let rows: Vec<ReviewedPullRequest> = api
+                            .get(
+                                &[
+                                    "v1",
+                                    "tenants",
+                                    api.tenant_id(),
+                                    "projects",
+                                    &project.id.to_string(),
+                                    "reviews",
+                                    "pull-requests",
+                                ],
+                                &query,
+                            )
+                            .await?;
+                        if output.json {
+                            let response = CrossTenantReviewedPullRequestsResponse {
+                                total: rows.len() as u64,
+                                pull_requests: rows
+                                    .into_iter()
+                                    .map(|pull_request| CrossTenantReviewedPullRequest {
+                                        tenant: ReviewTenantSummary {
+                                            id: project.tenant_id,
+                                            display_id: api.display_tenant().to_string(),
+                                            name: String::new(),
+                                        },
+                                        project: ReviewProjectSummary {
+                                            id: project.id,
+                                            key: project.key.clone(),
+                                            name: project.name.clone(),
+                                        },
+                                        latest_head_sha: None,
+                                        pull_request,
+                                    })
+                                    .collect(),
+                            };
+                            print(&response, output);
+                        } else {
+                            for pr in rows {
+                                let rounds = if pr.rounds == 0 {
+                                    "-".to_string()
+                                } else {
+                                    format!("R{}", pr.rounds)
+                                };
+                                let title = pr
+                                    .pr_title
+                                    .unwrap_or_default()
+                                    .replace(['\r', '\n', '\t'], " ");
+                                println!(
+                                    "{}/{}\tPR #{}\t{}\t{rounds}\tunresolved={}\tblocking={}\tfixed={}\t{}\t{title}",
+                                    api.display_tenant(),
+                                    project.key,
+                                    pr.pr_number,
+                                    pr.state,
+                                    pr.unresolved,
+                                    pr.blocking,
+                                    pr.unresolved_fixed,
+                                    pr.repository.as_deref().unwrap_or("-"),
+                                );
+                            }
+                        }
+                        return Ok(0);
+                    }
                     let project = resolve_project(&api, &key).await?;
                     let tenant_id = api.tenant_id().to_owned();
                     (api, Some(tenant_id), Some(project.id.to_string()))
@@ -213,7 +290,7 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             )?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
 
             let mut query = vec![("pr", pr.to_string())];
@@ -255,27 +332,39 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
 
-            let mut query = vec![("pr", pr.to_string())];
-            push_optional(&mut query, "repo", repo);
-            push_optional(&mut query, "host", host);
-            push_optional(&mut query, "host_url", host_url);
-
-            let rounds: Vec<ReviewResponse> = api
-                .get(
-                    &[
-                        "v1",
-                        "tenants",
-                        api.tenant_id(),
-                        "projects",
-                        &project.id.to_string(),
-                        "reviews",
-                    ],
-                    &query,
-                )
-                .await?;
+            let base_query = {
+                let mut query = vec![("pr", pr.to_string())];
+                push_optional(&mut query, "repo", repo);
+                push_optional(&mut query, "host", host);
+                push_optional(&mut query, "host_url", host_url);
+                query
+            };
+            let segments = [
+                "v1",
+                "tenants",
+                api.tenant_id(),
+                "projects",
+                &project.id.to_string(),
+                "reviews",
+            ];
+            let mut cursor: Option<String> = None;
+            let mut rounds: Vec<ReviewResponse> = Vec::new();
+            loop {
+                let mut query = base_query.clone();
+                if let Some(cursor) = &cursor {
+                    query.push(("cursor", cursor.clone()));
+                }
+                let (page, next): (Vec<ReviewResponse>, Option<String>) =
+                    api.get_page(&segments, &query).await?;
+                rounds.extend(page);
+                match next {
+                    Some(next) if cursor.as_deref() != Some(next.as_str()) => cursor = Some(next),
+                    _ => break,
+                }
+            }
             if output.json {
                 print(&rounds, output);
             } else {
@@ -377,7 +466,7 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
 
             let mut query = vec![("pr", pr.to_string())];

@@ -50,6 +50,7 @@ pub(crate) async fn insert_task(
         updated_at: Set(chrono::Utc::now().into()),
         completed_at: Set(None),
         deleted_at: Set(None),
+        members_only: Set(false),
     }
     .insert(&app.state.db)
     .await

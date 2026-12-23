@@ -529,6 +529,9 @@ async fn insert_project_in_tenant(app: &TestApp, tenant_id: Uuid) -> TestTenantP
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        is_public: Set(false),
+        public_attachments: Set(false),
+        public_reviews: Set(false),
     }
     .insert(&app.state.db)
     .await
@@ -1991,6 +1994,9 @@ async fn github_http_integration_suite() {
             inherit_tenant_members: sea_orm::ActiveValue::Set(true),
             default_status_id: sea_orm::ActiveValue::Set(None),
             default_done_status_id: sea_orm::ActiveValue::Set(None),
+            is_public: Set(false),
+            public_attachments: Set(false),
+            public_reviews: Set(false),
         }
         .insert(&app.state.db)
         .await
@@ -3150,6 +3156,9 @@ async fn insert_personal_project(
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        is_public: Set(false),
+        public_attachments: Set(false),
+        public_reviews: Set(false),
     }
     .insert(&app.state.db)
     .await

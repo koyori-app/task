@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 pub struct ResolveContext {
     pub project_id: Uuid,
-    pub viewer_id: Uuid,
+    /// 公開読み取りでは閲覧者が居ない（`@me` は未知の値として 400 の候補になる）
+    pub viewer_id: Option<Uuid>,
 }
 pub struct ResolvedText {
     pub text: String,
@@ -103,7 +104,7 @@ pub async fn resolve<C: ConnectionTrait>(
                     && name.eq_ignore_ascii_case("me")
                     && value.starts_with('@')
                 {
-                    Some(vec![ctx.viewer_id])
+                    ctx.viewer_id.map(|id| vec![id])
                 } else {
                     let map = match f.key {
                         Key::Status => &statuses,

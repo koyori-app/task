@@ -2,6 +2,7 @@ import { computed, ref, type MaybeRefOrGetter, toValue } from 'vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
 import { fetchClient, apiClient, queryErrorStatus } from '@/lib/api-vue-query';
+import { collectPages } from '@/lib/cursor-pages';
 import type { components } from '@/generated/api';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 
@@ -9,6 +10,8 @@ export const LIST_COMMENTS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments' as const;
 const COMMENT_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments/{cid}' as const;
+const COMMENT_VISIBILITY_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments/{cid}/visibility' as const;
 
 export type CommentThread = components['schemas']['CommentThread'];
 export type CommentReply = components['schemas']['CommentReply'];
@@ -96,18 +99,27 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   const commentsQuery = useQuery({
     queryKey: commentsQueryKey,
     queryFn: async ({ signal }) => {
-      const { data, error } = await fetchClient.GET(LIST_COMMENTS_PATH, {
-        params: {
-          path: {
-            tenant_id: tenantId.value!,
-            project_id: projectId.value!,
-            id: taskId.value,
+      const pages = await collectPages(async (cursor) => {
+        const { data, error, response } = await fetchClient.GET(LIST_COMMENTS_PATH, {
+          params: {
+            path: {
+              tenant_id: tenantId.value!,
+              project_id: projectId.value!,
+              id: taskId.value,
+            },
+            query: cursor ? { cursor } : {},
           },
-        },
-        signal,
-      });
-      if (error) throw error;
-      return data;
+          signal,
+        });
+        if (error) throw error;
+        return { data: data!, response };
+      }, signal);
+      const comments = pages.flatMap((page) => page.comments);
+      const mentions: Record<string, MentionedUser> = {};
+      for (const page of pages) {
+        for (const [id, user] of Object.entries(page.mentions ?? {})) mentions[id] = user;
+      }
+      return { comments, mentions };
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value && !!taskId.value),
   });
@@ -124,6 +136,11 @@ export function useTaskComments(params: UseTaskCommentsParams) {
   const deleteCommentMutation = apiClient.useMutation('delete', COMMENT_PATH, {
     networkMode: 'always',
   });
+  const setCommentVisibilityMutation = apiClient.useMutation('put', COMMENT_VISIBILITY_PATH, {
+    networkMode: 'always',
+  });
+  const visibilityError = ref<string | null>(null);
+  const visibilityCommentId = ref<string | null>(null);
 
   function taskPathParams() {
     return {
@@ -155,7 +172,11 @@ export function useTaskComments(params: UseTaskCommentsParams) {
    * 投稿。parentCommentId を渡すとそのスレッドへの返信になる。
    * 成功で true（呼び出し側が下書きを消してよい）、失敗で false（下書きを残す）。
    */
-  async function submitComment(body: string, parentCommentId?: string | null): Promise<boolean> {
+  async function submitComment(
+    body: string,
+    parentCommentId?: string | null,
+    membersOnly?: boolean,
+  ): Promise<boolean> {
     if (!tenantId.value || !projectId.value || !taskId.value) return false;
     submitError.value = null;
     replyError.value = null;
@@ -166,7 +187,11 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     try {
       await createCommentMutation.mutateAsync({
         params: { path: taskPathParams() },
-        body: { body, parent_comment_id: parentCommentId ?? null },
+        body: {
+          body,
+          parent_comment_id: parentCommentId ?? null,
+          members_only: membersOnly ?? false,
+        },
       });
       // 作成レスポンス（TaskCommentResponse）は一覧のスレッド形と型が違い
       // user 情報も含まないため、一覧を invalidate して取り直す。
@@ -198,6 +223,27 @@ export function useTaskComments(params: UseTaskCommentsParams) {
       queryClient.invalidateQueries({ queryKey }),
       queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
     ]);
+  }
+
+  /** コメントの表示制限を切り替える。成功で true、失敗で false。 */
+  async function setCommentVisibility(commentId: string, membersOnly: boolean): Promise<boolean> {
+    if (!tenantId.value || !projectId.value || !taskId.value) return false;
+    visibilityError.value = null;
+    visibilityCommentId.value = commentId;
+    const queryKey = commentsQueryKey.value;
+    try {
+      await setCommentVisibilityMutation.mutateAsync({
+        params: { path: { ...taskPathParams(), cid: commentId } },
+        body: { members_only: membersOnly },
+      });
+      await invalidateAfterCommentMutation(queryKey);
+      return true;
+    } catch (error) {
+      visibilityError.value = apiErrorMessage(error, '表示制限を変更できませんでした');
+      return false;
+    } finally {
+      if (visibilityCommentId.value === commentId) visibilityCommentId.value = null;
+    }
   }
 
   /** 編集。成功で true（呼び出し側が編集 UI を閉じてよい）、失敗で false。 */
@@ -276,5 +322,8 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     submitComment,
     updateComment,
     deleteComment,
+    setCommentVisibility,
+    visibilityError,
+    visibilityCommentId,
   };
 }

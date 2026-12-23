@@ -26,6 +26,10 @@ import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 export { GET_TASK_PATH } from '@/lib/task-query';
 import { GET_TASK_PATH, fetchTask } from '@/lib/task-query';
 export const LIST_STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
+const TASK_VISIBILITY_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/visibility' as const;
+const TASK_COMMENTS_PATH =
+  '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments' as const;
 const LIST_LABELS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/labels' as const;
 const LIST_TASK_TYPES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/task-types' as const;
 // カレンダー（オーバーレイで詳細を開いたまま裏に残る）の帯も同じタスクを持つ
@@ -364,6 +368,38 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   }
 
   const deleteTaskMutation = apiClient.useMutation('delete', GET_TASK_PATH);
+  const setTaskVisibilityMutation = apiClient.useMutation('put', TASK_VISIBILITY_PATH, {
+    networkMode: 'always',
+  });
+  const visibilityError = ref<string | null>(null);
+  const visibilityPending = computed(() => setTaskVisibilityMutation.isPending.value);
+
+  /** タスクの表示制限を切り替える。成功で true、失敗で false。 */
+  async function setTaskVisibility(membersOnly: boolean): Promise<boolean> {
+    if (!tenantId.value || !projectId.value || !taskId.value) return false;
+    visibilityError.value = null;
+    const path = { tenant_id: tenantId.value, project_id: projectId.value, id: taskId.value };
+    try {
+      await setTaskVisibilityMutation.mutateAsync({
+        params: { path },
+        body: { members_only: membersOnly },
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
+        queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
+        queryClient.invalidateQueries({ queryKey: ['get', TASK_COMMENTS_PATH] }),
+        invalidateTaskLists(queryClient, { tenantId: tenantId.value, projectId: projectId.value }, { kind: 'project' }),
+      ]);
+      return true;
+    } catch (error) {
+      const status = (error as { response?: Response } | null)?.response?.status;
+      visibilityError.value =
+        status === 403
+          ? '表示制限を変えられるのは作成者とプロジェクトの Admin 以上だけです。'
+          : '表示制限を変更できませんでした。';
+      return false;
+    }
+  }
 
   function rollbackOptimistic(field: MutatingField, revision: number, error: unknown) {
     if (pendingFieldRevisions.value[field] !== revision) return;
@@ -782,6 +818,11 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     onSaveHardDeadline,
     onSaveLabels,
     onChangeParent,
+    // 表示制限（メンバーのみ）
+    canManageVisibility: computed(() => taskQuery.data.value?.can_manage_visibility === true),
+    visibilityPending,
+    visibilityError,
+    setTaskVisibility,
     // 削除
     deleteError,
     deletePending: computed(() => deleteTaskMutation.isPending.value),

@@ -11,6 +11,8 @@ import type { components } from '@/generated/api';
 import { renderDescription } from '@/lib/markup-renderer';
 
 type TaskByDisplayIds = components['schemas']['TaskByDisplayIdsResponse'];
+type TaskDetail = components['schemas']['TaskDetailResponse'];
+type ProjectResponse = components['schemas']['ProjectResponse'];
 
 /**
  * SSR が表示用 ID から解いた UUID。client はこれでタスクの取得をすぐ始め、テナント一覧・
@@ -24,103 +26,259 @@ export type ResolvedTaskIds = {
   projectId: string;
 };
 
-export type Data = {
+export type TaskRoute = {
+  tenant: string;
+  projectKey: string;
+  taskId: string;
+};
+
+export type PublicAccess = {
+  attachments: boolean;
+  reviews: boolean;
+};
+
+type DataBase = {
+  route: TaskRoute;
   /**
    * renderDescription (サーバ) の出力。説明が無い・取得に失敗した・本文が
    * MAX_DESCRIPTION_LENGTH を超える場合は null で、
    * 表示側はプレーンテキスト表示へフォールバックする (v-html には入らない)。
    */
   descriptionHtml: string | null;
-  /**
-   * renderDescription へ渡した入力そのもの。表示側 (TaskDetailHub) は最新の
-   * task.description と厳密一致するときだけ descriptionHtml を v-html へ流す
-   * （保存直後・reload 失敗・他者更新で古い HTML が出る経路を塞ぐ照合キー）。
-   * ハッシュではなく原文を載せるのは照合を同期・厳密 (衝突なし) にするため。
-   * payload に説明文が二重に載る分は、説明がタスク単位の短文であることから許容する。
-   */
+  /** renderDescription へ渡した入力そのもの（最新の task.description と照合するキー）。 */
   descriptionSource: string | null;
   /** 解けなかった（入れない・見えない・取得の失敗・時間切れ）ときは null */
   resolved: ResolvedTaskIds | null;
 };
 
-const EMPTY: Data = { descriptionHtml: null, descriptionSource: null, resolved: null };
+export type MemberData = DataBase & { mode: 'member' };
+export type PublicTaskData = DataBase & {
+  mode: 'public';
+  task: TaskDetail;
+  publicAccess: PublicAccess;
+};
+export type ErrorData = DataBase & {
+  mode: 'error';
+  status: number;
+  message: string;
+};
+export type Data = MemberData | PublicTaskData | ErrorData;
 
-// 本文長の上限: 超過分は KFM 描画せず EMPTY (プレーンテキスト表示) へ倒す。
-// renderDescription の CPU も L1 キャッシュ (full-text キー) のメモリも本文長に
-// 比例するため、SSR に非有界の入力を入れない。値は backend の保存上限
-// payload::tasks::MAX_DESCRIPTION_LEN に手で合わせる (生成型には出ない)。
-// backend が上限を持つ前に保存された長大な本文への守りとして残す。
-// shortcut: backend は code point で、ここは UTF-16 単位で数えるため、上限間際で
-// 絵文字などを含む本文はプレーン表示になる。問題になったら code point で数える。
 const MAX_DESCRIPTION_LENGTH = 100_000;
-
-// 遅い backend の取得を有界にする: data() 開始時点から SSR_FETCH_BUDGET_MS の AbortSignal を渡す。
 const SSR_FETCH_BUDGET_MS = 3000;
 
-async function fetchJson<T>(
-  url: string,
-  cookie: string | undefined,
-  signal: AbortSignal,
-): Promise<T | null> {
-  const response = await fetch(url, {
-    headers: cookie ? { cookie } : undefined,
-    signal,
-  });
-  if (!response.ok) return null;
-  return (await response.json()) as T;
+const MESSAGES: Record<number, string> = {
+  401: 'このタスクは閲覧できません。',
+  403: 'このタスクは閲覧できません。',
+  404: 'このタスクは閲覧できません。',
+  429: 'アクセスが集中しています。しばらくしてから再試行してください。',
+};
+
+function isUuid(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
+/** 空・ドットセグメント・区切り文字を含むパス要素を拒否する。 */
+function validSegment(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value !== '.' &&
+    value !== '..' &&
+    !/[\/\\?#%\u0000-\u001f]/.test(value)
+  );
+}
+
+function header(headers: Record<string, string> | null | undefined, name: string) {
+  if (!headers) return undefined;
+  const key = Object.keys(headers).find((k) => k.toLowerCase() === name);
+  return key ? headers[key] : undefined;
+}
+
+function requestHeaders(pageContext: PageContextServer): Record<string, string> {
+  const result: Record<string, string> = {};
+  const cookie = header(pageContext.headers, 'cookie');
+  if (cookie) result.cookie = cookie;
+  const authorization = header(pageContext.headers, 'authorization');
+  if (authorization) result.authorization = authorization;
+  const forwarded = header(pageContext.headers, 'x-forwarded-for');
+  if (forwarded) result['x-forwarded-for'] = forwarded;
+  return result;
+}
+
+async function fetchRaw(url: string, headers: Record<string, string>, signal: AbortSignal) {
+  return fetch(url, { headers, signal, redirect: 'manual' });
+}
+
+function emptyData(route: TaskRoute, mode: 'member'): MemberData {
+  return { mode, route, descriptionHtml: null, descriptionSource: null, resolved: null };
+}
+
+function errorData(route: TaskRoute, status: number): ErrorData {
+  return {
+    mode: 'error',
+    route,
+    descriptionHtml: null,
+    descriptionSource: null,
+    resolved: null,
+    status,
+    message: MESSAGES[status] ?? 'タスクを読み込めませんでした。',
+  };
+}
+
+async function renderDescriptionFor(
+  description: string,
+  task: TaskDetail,
+  tenantDisplayId: string,
+): Promise<{ descriptionHtml: string | null; descriptionSource: string | null }> {
+  if (!description || description.length > MAX_DESCRIPTION_LENGTH) {
+    return { descriptionHtml: null, descriptionSource: null };
+  }
+  try {
+    return {
+      descriptionHtml: await renderDescription(description, {
+        scope: `task-${task.id}`,
+        taskRef: { tenant: tenantDisplayId },
+        mentions: task.mentions ?? {},
+        mentionTenant: tenantDisplayId,
+      }),
+      descriptionSource: description,
+    };
+  } catch (error) {
+    // 描画だけの失敗は原文のプレーンテキスト表示へ倒す（v-html には入れない）
+    console.error('[task-description-data] render failed', error);
+    return { descriptionHtml: null, descriptionSource: description };
+  }
 }
 
 export async function data(pageContext: PageContextServer): Promise<Data> {
   const tenantDisplayId = String(pageContext.routeParams?.tenant ?? '');
   const projectKey = String(pageContext.routeParams?.projectKey ?? '');
   const taskId = String(pageContext.routeParams?.taskId ?? '');
-  const cookie = pageContext.headers?.cookie;
+  const route: TaskRoute = { tenant: tenantDisplayId, projectKey, taskId };
 
-  if (!tenantDisplayId || !projectKey || !taskId) return EMPTY;
+  if (!validSegment(tenantDisplayId) || !validSegment(projectKey) || !validSegment(taskId)) {
+    return errorData(route, 404);
+  }
+  // 経路キーと連番キーの不一致を拒否する（ENG-42 を別のプロジェクトの URL で開かない）
+  if (!isUuid(taskId)) {
+    const dash = taskId.lastIndexOf('-');
+    if (dash <= 0 || taskId.slice(0, dash) !== projectKey) {
+      return errorData(route, 404);
+    }
+    if (!/^\d+$/.test(taskId.slice(dash + 1))) {
+      return errorData(route, 404);
+    }
+  }
 
-  // 取得失敗・タイムアウトは throw せず null へ倒す: 説明の KFM 表示は付加価値であり、
-  // ここで 500 にするとページ本体 (クライアント側の取得・編集) まで巻き添えになる。
-  //
-  // URL は表示用 id (tenant display_id / project key / seq key) しか持たないので、表示用 id で
-  // 一度に引く口を使う（テナント一覧 → プロジェクト一覧 → タスクの直列を撃たない）。
-  // 入れない・見えない・在らぬは、どれも 404 で返る。時間切れ後はプレーン表示へ倒れる
-  // (KFM 表示は次の再読み込みで回復する)。
-  const fetchBudget = AbortSignal.timeout(SSR_FETCH_BUDGET_MS);
+  const headers = requestHeaders(pageContext);
+  const signal = AbortSignal.timeout(SSR_FETCH_BUDGET_MS);
+
+  // 1. 認証済みなら既存の逆引きを先に使う
+  let meStatus: number | null = null;
   try {
+    const me = await fetchRaw(`${API_BASE}/v1/auth/me`, headers, signal);
+    meStatus = me.status;
+  } catch (error) {
+    console.error('[task-description-data] SSR auth check failed', error);
+    return errorData(route, 0);
+  }
+
+  if (meStatus >= 200 && meStatus < 300) {
     const path = [tenantDisplayId, projectKey, taskId].map(encodeURIComponent);
-    const task = await fetchJson<TaskByDisplayIds>(
-      `${API_BASE}/v1/tenants/by-display-id/${path[0]}/projects/by-key/${path[1]}/tasks/${path[2]}`,
-      cookie,
-      fetchBudget,
+    try {
+      const response = await fetchRaw(
+        `${API_BASE}/v1/tenants/by-display-id/${path[0]}/projects/by-key/${path[1]}/tasks/${path[2]}`,
+        headers,
+        signal,
+      );
+      if (response.ok) {
+        const task = (await response.json()) as TaskByDisplayIds;
+        const resolved: ResolvedTaskIds = {
+          tenantDisplayId,
+          projectKey,
+          tenantId: task.tenant_id,
+          projectId: task.project_id,
+        };
+        const rendered = await renderDescriptionFor(task.description ?? '', task, tenantDisplayId);
+        return { mode: 'member', route, resolved, ...rendered };
+      }
+      // 404 だけ公開へ倒す。scope 拒否などの 403 は匿名で再試行しない
+      if (response.status !== 404) {
+        return emptyData(route, 'member');
+      }
+    } catch (error) {
+      console.error('[task-description-data] SSR data failed', error);
+      return emptyData(route, 'member');
+    }
+  } else if (meStatus !== 401 && meStatus !== 403) {
+    // 通信失敗・5xx・429 は公開へ倒さずエラーとして見せる
+    return errorData(route, meStatus);
+  }
+
+  // 2. 公開の逆引きへ（同じ資格情報で）
+  if (!isUuid(taskId)) {
+    try {
+      const response = await fetchRaw(
+        `${API_BASE}/v1/public/${encodeURIComponent(tenantDisplayId)}/tasks/${encodeURIComponent(taskId)}`,
+        headers,
+        signal,
+      );
+      if (!response.ok) {
+        return errorData(route, response.status);
+      }
+      const publicAccess: PublicAccess = {
+        attachments: response.headers.get('x-public-attachments') === 'true',
+        reviews: response.headers.get('x-public-reviews') === 'true',
+      };
+      const body = (await response.json()) as TaskByDisplayIds;
+      const resolved: ResolvedTaskIds = {
+        tenantDisplayId,
+        projectKey,
+        tenantId: body.tenant_id,
+        projectId: body.project_id,
+      };
+      const rendered = await renderDescriptionFor(body.description ?? '', body, tenantDisplayId);
+      return { mode: 'public', route, resolved, task: body, publicAccess, ...rendered };
+    } catch (error) {
+      console.error('[task-description-data] SSR public task failed', error);
+      return errorData(route, 0);
+    }
+  }
+
+  // UUID の URL は /public のプロジェクトで解決してから既存の get_task を使う
+  try {
+    const projectResponse = await fetchRaw(
+      `${API_BASE}/v1/public/${encodeURIComponent(tenantDisplayId)}/projects/${encodeURIComponent(projectKey)}`,
+      headers,
+      signal,
     );
-    if (!task) return EMPTY;
+    if (!projectResponse.ok) {
+      return errorData(route, projectResponse.status);
+    }
+    const publicAccess: PublicAccess = {
+      attachments: projectResponse.headers.get('x-public-attachments') === 'true',
+      reviews: projectResponse.headers.get('x-public-reviews') === 'true',
+    };
+    const project = (await projectResponse.json()) as ProjectResponse;
+    const taskResponse = await fetchRaw(
+      `${API_BASE}/v1/tenants/${project.tenant_id}/projects/${project.id}/tasks/${encodeURIComponent(taskId)}`,
+      headers,
+      signal,
+    );
+    if (!taskResponse.ok) {
+      return errorData(route, taskResponse.status);
+    }
+    const task = (await taskResponse.json()) as TaskDetail;
     const resolved: ResolvedTaskIds = {
       tenantDisplayId,
       projectKey,
-      tenantId: task.tenant_id,
-      projectId: task.project_id,
+      tenantId: project.tenant_id,
+      projectId: project.id,
     };
-    if (!task.description || task.description.length > MAX_DESCRIPTION_LENGTH) {
-      return { descriptionHtml: null, descriptionSource: null, resolved };
-    }
-
-    // scope はタスク UUID で決定的 (同一入力 → 同一 HTML)。URL の seq key (例 "ENG-42")
-    // ではなく UUID を使うのは、scope の文字集合制約 [A-Za-z0-9_-]+ を常に満たすため。
-    // taskRef: 本文中の KEY-N を同じテナントのタスク詳細へのリンクにする。
-    return {
-      descriptionHtml: await renderDescription(task.description, {
-        scope: `task-${task.id}`,
-        taskRef: { tenant: tenantDisplayId },
-        // 説明文のメンションの印（`<@利用者ID>`）を札にする表。名前は backend が返す表から取る
-        mentions: task.mentions ?? {},
-        // いま入れる者の札をプロフィールへの link にする（道は利用者の id とテナントだけで組む）
-        mentionTenant: tenantDisplayId,
-      }),
-      descriptionSource: task.description,
-      resolved,
-    };
+    const rendered = await renderDescriptionFor(task.description ?? '', task, tenantDisplayId);
+    return { mode: 'public', route, resolved, task, publicAccess, ...rendered };
   } catch (error) {
-    console.error('[task-description-data] SSR data failed', error);
-    return EMPTY;
+    console.error('[task-description-data] SSR public project failed', error);
+    return errorData(route, 0);
   }
 }

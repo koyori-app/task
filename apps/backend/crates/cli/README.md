@@ -469,3 +469,16 @@ task projects types --project TASK        # --type に渡せる名前（並び�
 多くのコマンドの前段で読む応答（`/personal_tokens/me` のテナントなど）は、使う項目だけの型を
 `payload` に置いて読む。使わない項目が増減しても、その応答を使うコマンドだけが失敗し、ほかは止まらない。
 元の応答を直列化したものが読めることは `payload` のテストで固定している。
+
+## 匿名で公開プロジェクトを読む
+
+トークンが無く、行き先を `--api-url` か `TASK_API_URL` で明示したときだけ、公開 API の読み取りだけを匿名で使える。テナントは `--tenant`・`TASK_TENANT`・`.koyori-task.yaml` の `tenant`・ホストの `default_tenant` の順で決め、テナントの display_id を指定する。入力が足りないときは終了コード 2 で止まる。
+
+```bash
+TASK_API_URL=https://task.example.com TASK_TENANT=acme task tasks show ENG-42 --json
+TASK_API_URL=https://task.example.com TASK_TENANT=acme task tasks list --project ENG
+```
+
+匿名で読めるのは、`tasks show` / `list` / `search` / `comments` / `pr list` / `relations list`、`projects show` / `statuses` / `labels`、`sprints list` / `show` / `burndown`、`review list` / `rounds` / `summary`、明示 `--project` 付きの `review pull-requests` である。`tasks show` は `KEY-N` なら公開の逆引きを直接読む。UUID のタスクにはプロジェクトのキーが要る。一覧の絞り込みのうち担当者名と種別名の解決は認証が要るため、匿名では送信前に終了コード 2 で止める。
+
+書き込みと、公開で読めないコマンドは、入力を読んだり API を呼んだりする前に終了コード 2 で止める。匿名で非公開・対象なしの応答は終了コード 5、認証に失敗した応答は終了コード 3、通信やサーバーの失敗は 1 である。トークンがあるときの挙動は変わらない。

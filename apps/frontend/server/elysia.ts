@@ -5,6 +5,7 @@ import { pwaManifestPlugin } from '#/pwa';
 import { prehydrationQueryGuard } from '#/middlewares/prehydration-query-guard';
 import { renderDescriptionPlugin } from '#/middlewares/render-description';
 import { settingInjector } from '#/middlewares/setting-injector';
+import { taskNoStore } from '#/middlewares/task-no-store';
 import { staticPlugin } from '@elysiajs/static';
 import vike from '@vikejs/elysia';
 import { ZxcvbnFactory } from '@zxcvbn-ts/core';
@@ -31,7 +32,7 @@ function scoreToStrength(score: number): PasswordStrength {
 export function getApp() {
   const app = new Elysia();
 
-  vike(app, [prehydrationQueryGuard, frameGuard, settingInjector]);
+  vike(app, [prehydrationQueryGuard, frameGuard, settingInjector, taskNoStore]);
 
   app.use(staticPlugin({ assets: 'server/public', prefix: '/static-assets' }));
 

@@ -172,6 +172,7 @@ pub async fn create_task_in_txn<C: ConnectionTrait>(
         hard_deadline: Set(hard_deadline),
         planned_start_on: Set(planned_start_on),
         require_all_assignees_done: Set(payload.require_all_assignees_done),
+        members_only: Set(payload.members_only),
         estimated_minutes: Set(payload.estimated_minutes),
         is_archived: Set(false),
         created_by: Set(ctx.actor_id),
@@ -352,6 +353,75 @@ pub async fn resolve_task<C: DbConn>(
     Err(AppError::NotFound)
 }
 
+/// 公開の逆引きで `KEY-N` からタスクを引く。最後のハイフンで分けたキーがプロジェクトのキーと
+/// 一致し、連番が正の i32 のときだけ返す。UUID・範囲外・不一致は 404。
+pub async fn resolve_public_task_by_key<C: DbConn>(
+    db: &C,
+    project_id: Uuid,
+    project_key: &str,
+    task_ref: &str,
+) -> Result<tasks::Model, AppError> {
+    let Some((key, num)) = task_ref.rsplit_once('-') else {
+        return Err(AppError::NotFound);
+    };
+    if key.is_empty() || key != project_key {
+        return Err(AppError::NotFound);
+    }
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::NotFound);
+    }
+    let seq: i32 = num.parse().map_err(|_| AppError::NotFound)?;
+    if seq <= 0 {
+        return Err(AppError::NotFound);
+    }
+    let db = db.conn();
+    tasks::Entity::find()
+        .filter(tasks::Column::ProjectId.eq(project_id))
+        .filter(tasks::Column::SeqId.eq(seq))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .filter(tasks::Column::MembersOnly.eq(false))
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+/// 読み取り権限つきでタスクを引く。公開時は `members_only` のタスクを 404 にする。
+pub async fn resolve_read_task<C: DbConn>(
+    db: &C,
+    read: &crate::access::ProjectRead,
+    id_str: &str,
+) -> Result<tasks::Model, AppError> {
+    let task = resolve_task(
+        db,
+        read.tenant_id().into(),
+        read.project_id().into(),
+        id_str,
+    )
+    .await?;
+    if read.is_public() && task.members_only {
+        return Err(AppError::NotFound);
+    }
+    Ok(task)
+}
+
+/// その利用者がタスクの表示制限を変えられるか。作成者かプロジェクト Admin 以上。
+pub async fn can_manage_task_visibility<C: DbConn>(
+    db: &C,
+    tenant_id: Uuid,
+    project_id: Uuid,
+    task: &tasks::Model,
+    user_id: Uuid,
+) -> Result<bool, AppError> {
+    if task.created_by == user_id {
+        return Ok(true);
+    }
+    Ok(
+        crate::project_members::project_admin_ground(db, tenant_id, project_id, user_id)
+            .await?
+            .is_some(),
+    )
+}
+
 /// タスクを 1 件、1 トランザクションで作る。
 pub async fn create_task(
     db: &impl DbConn<Conn = DatabaseConnection>,
@@ -509,6 +579,7 @@ mod tests {
             updated_at: dt("2026-11-01T00:00:00Z"),
             completed_at: None,
             deleted_at: None,
+            members_only: false,
             search_vector: None,
         }
     }

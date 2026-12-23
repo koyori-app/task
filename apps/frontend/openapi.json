@@ -5842,7 +5842,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/drive/share/{token}": {
@@ -8658,6 +8664,298 @@
         }
       }
     },
+    "/v1/public/{display_id}/projects/{key}": {
+      "get": {
+        "tags": ["Public"],
+        "summary": "表示用 ID で公開プロジェクトを取得",
+        "description": "テナントの表示用 ID とプロジェクトのキーから公開プロジェクトを返す。公開が無効なら 404。認証済みなら read:tenant と read:project が要る。",
+        "operationId": "get_public_project",
+        "parameters": [
+          {
+            "name": "display_id",
+            "in": "path",
+            "description": "テナントの表示用 ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "description": "プロジェクトのキー",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "公開プロジェクト",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
+    "/v1/public/{display_id}/tasks/{task_ref}": {
+      "get": {
+        "tags": ["Public"],
+        "summary": "表示用 ID で公開タスクを取得",
+        "description": "テナントの表示用 ID と `KEY-N` から公開タスクを返す。公開が無効、表示制限付き、UUID の指定は 404。認証済みなら read:tenant・read:project・read:task が要る。",
+        "operationId": "get_public_task",
+        "parameters": [
+          {
+            "name": "display_id",
+            "in": "path",
+            "description": "テナントの表示用 ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task_ref",
+            "in": "path",
+            "description": "タスク参照（KEY-N）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "公開タスク",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskByDisplayIdsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
+      }
+    },
     "/v1/tenant-icons/{key}": {
       "get": {
         "tags": ["Tenants"],
@@ -9511,6 +9809,140 @@
           },
           "413": {
             "description": "ファイルまたはリクエストが上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tenants/{id}/public-projects": {
+      "put": {
+        "tags": ["Tenants"],
+        "summary": "プロジェクトの公開読み取りを許可",
+        "description": "テナントのオーナーだけが切り替えられる。false にすると配下の公開をすべて止める（プロジェクト側の設定は残す）。",
+        "operationId": "set_tenant_public_projects",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TenantPublicProjects"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "更新後の設定",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantPublicProjects"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
             "content": {
               "application/json": {
                 "schema": {
@@ -15559,6 +15991,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -15577,7 +16027,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "put": {
         "tags": ["Projects"],
@@ -15987,6 +16443,272 @@
         }
       }
     },
+    "/v1/tenants/{tenant_id}/projects/{id}/public-access": {
+      "get": {
+        "tags": ["Projects"],
+        "summary": "プロジェクトの公開設定を取得",
+        "description": "プロジェクトの Admin 以上が読める。テナントが公開を許可しているかを `allow_public_projects` で返す。",
+        "operationId": "get_project_public_access",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "プロジェクトID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "公開設定",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPublicAccessResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": ["Projects"],
+        "summary": "プロジェクトの公開設定を更新",
+        "description": "プロジェクトの Admin 以上が切り替えられる。テナントの公開許可が切れていても値を保存し、有効かどうかは応答の `allow_public_projects` で返す。個人プロジェクトを公開する要求は 400。",
+        "operationId": "set_project_public_access",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "プロジェクトID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectPublicAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "更新後の公開設定",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPublicAccessResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "個人プロジェクトを公開しようとした",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tenants/{tenant_id}/projects/{project_id}/assignable-users": {
       "get": {
         "tags": ["Project Members"],
@@ -16234,6 +16956,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -16252,7 +16992,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Custom Fields"],
@@ -20525,6 +21271,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -20543,7 +21307,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Labels"],
@@ -21956,6 +22726,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -21974,7 +22762,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Milestones"],
@@ -22238,6 +23032,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -22256,7 +23068,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "put": {
         "tags": ["Milestones"],
@@ -22712,6 +23530,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -22730,7 +23566,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/tenants/{tenant_id}/projects/{project_id}/review-findings/{id}": {
@@ -23228,6 +24070,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -23246,7 +24106,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Reviews"],
@@ -23667,6 +24533,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -23685,7 +24569,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/tenants/{tenant_id}/projects/{project_id}/reviews/summary": {
@@ -23837,6 +24727,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -23855,7 +24763,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/tenants/{tenant_id}/projects/{project_id}/reviews/{id}": {
@@ -23970,6 +24884,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -23988,7 +24920,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/tenants/{tenant_id}/projects/{project_id}/sprints": {
@@ -24104,6 +25042,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -24122,7 +25078,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Sprints"],
@@ -24386,6 +25348,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -24404,7 +25384,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "put": {
         "tags": ["Sprints"],
@@ -25295,6 +26281,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -25313,7 +26317,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Statuses"],
@@ -26757,6 +27767,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -26775,7 +27803,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["TaskViews"],
@@ -27507,6 +28541,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -27525,7 +28577,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Tasks"],
@@ -28241,6 +29299,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -28259,7 +29335,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/tenants/{tenant_id}/projects/{project_id}/tasks/similar": {
@@ -28527,6 +29609,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -28545,7 +29645,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "put": {
         "tags": ["Tasks"],
@@ -28969,6 +30075,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -28987,7 +30111,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/archive": {
@@ -29236,6 +30366,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -29254,7 +30402,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Tasks"],
@@ -30145,6 +31299,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -30163,7 +31335,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Tasks"],
@@ -30515,11 +31693,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "前のページの `X-Next-Cursor`。先頭ページでは付けない。",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "コメント一覧",
+            "description": "コメント一覧（続きは X-Next-Cursor）",
             "content": {
               "application/json": {
                 "schema": {
@@ -30529,7 +31716,7 @@
             }
           },
           "400": {
-            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "description": "cursor が不正",
             "content": {
               "application/json": {
                 "schema": {
@@ -30592,6 +31779,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -30610,7 +31815,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Tasks"],
@@ -31525,6 +32736,169 @@
         }
       }
     },
+    "/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/comments/{cid}/visibility": {
+      "put": {
+        "tags": ["Tasks"],
+        "summary": "コメントの表示制限を切り替える",
+        "description": "コメントの投稿者かプロジェクトの Admin 以上が切り替えられる。メンバーのみにすると、公開読み取りのゲストには親の制限と合わせて見えなくなる。",
+        "operationId": "set_comment_visibility",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "プロジェクトID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "タスクID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cid",
+            "in": "path",
+            "description": "コメントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Visibility"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "更新後の表示制限",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Visibility"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/description-revisions": {
       "get": {
         "tags": ["Tasks"],
@@ -32053,6 +33427,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -32071,7 +33463,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       }
     },
     "/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge/branches/{link_id}": {
@@ -33211,6 +34609,24 @@
               }
             }
           },
+          "429": {
+            "description": "未認証の要求が多すぎます（接続元ごとに 60 秒 60 回）",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer"
+                },
+                "description": "再試行できるまでの秒数"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -33229,7 +34645,13 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {},
+          {
+            "bearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": ["Tasks"],
@@ -34778,6 +36200,159 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/visibility": {
+      "put": {
+        "tags": ["Tasks"],
+        "summary": "タスクの表示制限を切り替える",
+        "description": "タスクの作成者かプロジェクトの Admin 以上が切り替えられる。メンバーのみにすると、公開読み取りのゲストには 404 になる。",
+        "operationId": "set_task_visibility",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "テナントID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "project_id",
+            "in": "path",
+            "description": "プロジェクトID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "タスクID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Visibility"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "更新後の表示制限",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Visibility"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "ログインまたはセッションが必要です",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "この操作は許可されていません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "リソースが見つかりません",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "本文が上限を超えています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -39926,6 +41501,10 @@
           "is_deleted": {
             "type": "boolean"
           },
+          "members_only": {
+            "type": "boolean",
+            "description": "メンバーだけに表示するか"
+          },
           "reactions": {
             "type": "array",
             "items": {
@@ -39967,6 +41546,10 @@
           },
           "is_deleted": {
             "type": "boolean"
+          },
+          "members_only": {
+            "type": "boolean",
+            "description": "メンバーだけに表示するか"
           },
           "reactions": {
             "type": "array",
@@ -40098,6 +41681,10 @@
         "properties": {
           "body": {
             "type": "string"
+          },
+          "members_only": {
+            "type": "boolean",
+            "description": "メンバーだけに表示する。省略は false"
           },
           "parent_comment_id": {
             "type": ["string", "null"],
@@ -40448,6 +42035,10 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          "members_only": {
+            "type": "boolean",
+            "description": "メンバーだけに表示する。省略は false"
           },
           "milestone_id": {
             "type": ["string", "null"],
@@ -43226,6 +44817,41 @@
           }
         }
       },
+      "ProjectPublicAccessRequest": {
+        "type": "object",
+        "required": ["is_public", "public_attachments", "public_reviews"],
+        "properties": {
+          "is_public": {
+            "type": "boolean"
+          },
+          "public_attachments": {
+            "type": "boolean"
+          },
+          "public_reviews": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ProjectPublicAccessResponse": {
+        "type": "object",
+        "description": "プロジェクトの公開設定（管理用の取得と更新）。",
+        "required": ["is_public", "public_attachments", "public_reviews", "allow_public_projects"],
+        "properties": {
+          "allow_public_projects": {
+            "type": "boolean",
+            "description": "テナントが公開を許可しているか。false の間は上の 3 つが true でも公開されない"
+          },
+          "is_public": {
+            "type": "boolean"
+          },
+          "public_attachments": {
+            "type": "boolean"
+          },
+          "public_reviews": {
+            "type": "boolean"
+          }
+        }
+      },
       "ProjectResponse": {
         "type": "object",
         "required": [
@@ -44896,6 +46522,10 @@
             "type": "string",
             "format": "uuid"
           },
+          "members_only": {
+            "type": "boolean",
+            "description": "メンバーだけに表示するか。古いサーバーの応答には無いので、無ければ false"
+          },
           "mentions": {
             "type": "object",
             "description": "本文の印の id から引ける表示情報（名前・アイコン・退会や対象外かの印）。\n描く時に API を叩き直さずに済むよう、本文と並べて返す。",
@@ -45025,6 +46655,10 @@
                   "$ref": "#/components/schemas/TaskAttachmentResponse"
                 },
                 "description": "添付ファイル（`GET /tasks/{id}/attachments` と同じ要素。新しい順）。\nタスク一覧（`GET /tasks`）には載せない。"
+              },
+              "can_manage_visibility": {
+                "type": ["boolean", "null"],
+                "description": "表示制限を変えられるか。所属でのタスク取得の時だけ返す"
               },
               "custom_field_values": {
                 "type": "array",
@@ -45712,6 +47346,10 @@
               "$ref": "#/components/schemas/LabelResponse"
             }
           },
+          "members_only": {
+            "type": "boolean",
+            "description": "メンバーだけに表示するか。古いサーバーの応答には無いので、無ければ false"
+          },
           "milestone_id": {
             "type": ["string", "null"],
             "format": "uuid"
@@ -45939,6 +47577,10 @@
         "description": "`GET /v1/tenants` 専用のレスポンス。テナントの欄に `membership` の印を加えたもの。\n\n客分（membership=Guest）のテナントは一覧に出る。客分に開く tenant-wide の口は\nプロジェクト一覧・My Tasks（いずれも己の分に絞る）だけで、テナント取得などは\n開かないため、クライアントはこの印で開ける口を見分ける。\n取得・作成・更新は従来どおり `TenantResponse`。",
         "required": ["id", "display_id", "name", "description", "membership"],
         "properties": {
+          "allow_public_projects": {
+            "type": ["boolean", "null"],
+            "description": "テナントがプロジェクトの公開読み取りを許可しているか。オーナーにだけ返す"
+          },
           "description": {
             "type": "string"
           },
@@ -46030,6 +47672,16 @@
         "type": "string",
         "description": "テナントとの関わり方（オーナー・メンバー・ゲスト）。テナント一覧では閲覧者の、プロフィールでは対象の利用者の関わり方を表す。\n`TenantRole` と同じ流儀（PascalCase の文字列）で返す。",
         "enum": ["Owner", "Member", "Guest"]
+      },
+      "TenantPublicProjects": {
+        "type": "object",
+        "description": "テナントの公開許可の設定（`PUT /v1/tenants/{tenant_id}/public-projects`）。",
+        "required": ["allow_public_projects"],
+        "properties": {
+          "allow_public_projects": {
+            "type": "boolean"
+          }
+        }
       },
       "TenantResponse": {
         "type": "object",
@@ -46991,6 +48643,16 @@
         "type": "string",
         "description": "ビューの種類",
         "enum": ["board", "list", "table"]
+      },
+      "Visibility": {
+        "type": "object",
+        "description": "タスク・コメントの表示制限（メンバーのみ）。",
+        "required": ["members_only"],
+        "properties": {
+          "members_only": {
+            "type": "boolean"
+          }
+        }
       },
       "WatcherListResponse": {
         "type": "object",

@@ -1793,7 +1793,7 @@ async fn access_requires_a_session_and_tenant_membership() {
             .get_with_session(&format!("{}?pr=707", fx.reviews_path()))
             .await
             .status(),
-        StatusCode::UNAUTHORIZED
+        StatusCode::NOT_FOUND
     );
 
     let outsider = fx.app.insert_user_default().await;

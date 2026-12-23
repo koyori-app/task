@@ -8,9 +8,10 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::extractors::ProjectAccess;
+use crate::extractors::{ProjectAccess, ReadCredentials};
 use crate::openapi::{CrudErrors, InvalidInputError};
 use payload::milestones::*;
+use service::access::ReadKind;
 #[axum::debug_handler]
 #[utoipa::path(
     get,
@@ -28,12 +29,19 @@ use payload::milestones::*;
 )]
 pub async fn list_milestones(
     State(state): State<AppState>,
-    access: ProjectAccess,
+    credentials: ReadCredentials,
+    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<MilestoneResponse>>, AppError> {
-    access
-        .auth
-        .require_scope(entity::scopes::Scope::ReadMilestone)?;
-    let list = service::milestones::list_milestones(&state.db, access.project_id()).await?;
+    credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadMilestone,
+            ReadKind::Standard,
+        )
+        .await?;
+    let list = service::milestones::list_milestones(&state.db, project_id.into()).await?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 
@@ -90,14 +98,20 @@ pub async fn create_milestone(
 )]
 pub async fn get_milestone(
     State(state): State<AppState>,
-    access: ProjectAccess,
-    Path((_, _, id)): Path<(Uuid, Uuid, Uuid)>,
+    credentials: ReadCredentials,
+    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<MilestoneDetail>, AppError> {
-    access
-        .auth
-        .require_scope(entity::scopes::Scope::ReadMilestone)?;
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadMilestone,
+            ReadKind::Standard,
+        )
+        .await?;
     Ok(Json(
-        service::milestones::get_milestone(&state.db, access.project_id(), id).await?,
+        service::milestones::get_milestone(&state.db, project_id.into(), id, &read).await?,
     ))
 }
 

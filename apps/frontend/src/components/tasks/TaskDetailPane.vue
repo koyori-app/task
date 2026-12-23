@@ -117,6 +117,10 @@ const {
   deleteError,
   deletePending,
   confirmDelete,
+  canManageVisibility,
+  visibilityPending,
+  visibilityError,
+  setTaskVisibility,
 } = useTaskDetail({
   tenantDisplayId: () => props.tenantDisplayId,
   projectKey: () => props.projectKey,
@@ -163,6 +167,9 @@ const {
   submitComment,
   updateComment,
   deleteComment,
+  setCommentVisibility,
+  visibilityError: commentVisibilityError,
+  visibilityCommentId,
 } = useTaskComments({
   tenantId,
   projectId,
@@ -460,6 +467,27 @@ function onDeleteDialogCancel(event: Event) {
           />
         </template>
         <template #sidebar-actions>
+          <label
+            v-if="canManageVisibility"
+            class="flex items-center gap-1 text-xs text-muted-foreground"
+          >
+            <input
+              type="checkbox"
+              :checked="displayTask?.members_only ?? false"
+              :disabled="visibilityPending"
+              aria-label="このタスクをメンバーのみにする"
+              @change="setTaskVisibility(!(displayTask?.members_only ?? false))"
+            />
+            メンバーのみ
+          </label>
+          <span
+            v-else-if="displayTask?.members_only"
+            class="rounded border px-1 text-xs text-muted-foreground"
+            >メンバーのみ</span
+          >
+          <p v-if="visibilityError" role="alert" class="text-xs text-destructive">
+            {{ visibilityError }}
+          </p>
           <TaskActivityFilter v-if="!activityThreadId" v-model="activityFilter" />
         </template>
         <template #sidebar>
@@ -498,6 +526,10 @@ function onDeleteDialogCancel(event: Event) {
             :deleting-comment-id="deletingCommentId"
             :delete-error="commentDeleteError"
             :delete-error-comment-id="deleteErrorCommentId"
+            :can-manage-visibility="canManageVisibility"
+            :visibility-pending-id="visibilityCommentId"
+            :visibility-error="commentVisibilityError"
+            :on-set-comment-visibility="setCommentVisibility"
             :on-submit="submitComment"
             :on-update="updateComment"
             :on-delete="deleteComment"

@@ -37,21 +37,87 @@ fn comment_body(model: &task_comments::Model) -> Option<String> {
     }
 }
 
+/// コメント一覧のカーソル。可視の親コメントの並び（`created_at DESC, id DESC`）のキーを持つ。
+#[derive(Serialize, Deserialize)]
+struct CommentCursor {
+    created_at: DateTime<Utc>,
+    id: Uuid,
+}
+
+/// 1 ページの親コメントの件数。
+const COMMENTS_PAGE_SIZE: usize = 100;
+
+/// コメント一覧をスレッド構造で返す。公開時は `members_only` の親と返信を除き、
+/// 隠れた親の返信も出さない。親は `(created_at, id)` の降順で 100 件ずつ返し、
+/// 続きがあるときだけ次のカーソルを返す。
 pub async fn list_comments<C: DbConn>(
     db: &C,
     project_id: Uuid,
     task_id: Uuid,
-    viewer_id: Uuid,
-) -> Result<CommentListResponse, AppError> {
+    read: &crate::access::ProjectRead,
+    cursor: Option<&str>,
+) -> Result<(CommentListResponse, Option<String>), AppError> {
     let db = db.conn();
-    let all = task_comments::Entity::find()
+    let public = read.is_public();
+    let mut base = task_comments::Entity::find()
         .filter(task_comments::Column::TaskId.eq(task_id))
-        .order_by_asc(task_comments::Column::CreatedAt)
+        .filter(task_comments::Column::ParentCommentId.is_null());
+    if public {
+        base = base.filter(task_comments::Column::MembersOnly.eq(false));
+    }
+    if let Some(raw) = cursor {
+        let c: CommentCursor = decode_cursor(raw)?;
+        let at: DateTimeWithTimeZone = c.created_at.into();
+        base = base.filter(
+            Condition::any()
+                .add(task_comments::Column::CreatedAt.lt(at))
+                .add(
+                    Condition::all()
+                        .add(task_comments::Column::CreatedAt.eq(at))
+                        .add(task_comments::Column::Id.lt(c.id)),
+                ),
+        );
+    }
+    let mut top_level = base
+        .order_by_desc(task_comments::Column::CreatedAt)
+        .order_by_desc(task_comments::Column::Id)
+        .limit(COMMENTS_PAGE_SIZE as u64 + 1)
         .all(db)
         .await?;
+    let has_more = top_level.len() > COMMENTS_PAGE_SIZE;
+    top_level.truncate(COMMENTS_PAGE_SIZE);
+    let next_cursor = if has_more {
+        top_level.last().map(|row| {
+            encode_cursor(&CommentCursor {
+                created_at: row.created_at.with_timezone(&Utc),
+                id: row.id,
+            })
+        })
+    } else {
+        None
+    };
+
+    let parent_ids: Vec<Uuid> = top_level.iter().map(|c| c.id).collect();
+    let replies = if parent_ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut q = task_comments::Entity::find()
+            .filter(task_comments::Column::TaskId.eq(task_id))
+            .filter(task_comments::Column::ParentCommentId.is_in(parent_ids));
+        if public {
+            q = q.filter(task_comments::Column::MembersOnly.eq(false));
+        }
+        q.order_by_asc(task_comments::Column::CreatedAt)
+            .order_by_asc(task_comments::Column::Id)
+            .all(db)
+            .await?
+    };
+
+    let mut all: Vec<task_comments::Model> = Vec::with_capacity(top_level.len() + replies.len());
+    all.extend(top_level);
+    all.extend(replies);
 
     let user_ids: Vec<Uuid> = all.iter().map(|c| c.user_id).collect();
-    // 名前とアイコンをまとめて引く（コメント一覧が両方を出す）
     let users_map: HashMap<Uuid, (String, Option<String>, entity::users::AccountKind)> =
         if user_ids.is_empty() {
             HashMap::new()
@@ -77,8 +143,8 @@ pub async fn list_comments<C: DbConn>(
     .await?;
 
     // リアクションもタスク単位で一度に引く（コメントごとに引くと N+1 になる）
-    let mut reactions = crate::reactions::summaries_for_comments(db, task_id, viewer_id).await?;
-    // 削除済みコメントのリアクションは見せない（本文と同じ扱い）
+    let mut reactions =
+        crate::reactions::summaries_for_comments(db, task_id, read.user_id()).await?;
     let mut reactions_of = |comment: &task_comments::Model| {
         reactions
             .remove(&comment.id)
@@ -88,7 +154,6 @@ pub async fn list_comments<C: DbConn>(
 
     let mut top_level: Vec<task_comments::Model> = Vec::new();
     let mut replies_by_parent: HashMap<Uuid, Vec<task_comments::Model>> = HashMap::new();
-
     for comment in all {
         if let Some(parent_id) = comment.parent_comment_id {
             replies_by_parent
@@ -100,14 +165,11 @@ pub async fn list_comments<C: DbConn>(
         }
     }
 
-    // トップレベル: 新しい順、リプライ: 古い順（スレッド内時系列）
-    top_level.sort_by_key(|c| std::cmp::Reverse(c.created_at));
-
     let comments = top_level
         .into_iter()
         .map(|parent| {
             let mut thread_replies = replies_by_parent.remove(&parent.id).unwrap_or_default();
-            thread_replies.sort_by_key(|a| a.created_at);
+            thread_replies.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
             let replies = thread_replies
                 .into_iter()
                 .map(|reply| CommentReply {
@@ -118,6 +180,7 @@ pub async fn list_comments<C: DbConn>(
                     updated_at: reply.updated_at.with_timezone(&Utc),
                     is_deleted: reply.deleted_at.is_some(),
                     reactions: reactions_of(&reply),
+                    members_only: reply.members_only,
                 })
                 .collect();
             CommentThread {
@@ -129,11 +192,12 @@ pub async fn list_comments<C: DbConn>(
                 updated_at: parent.updated_at.with_timezone(&Utc),
                 is_deleted: parent.deleted_at.is_some(),
                 reactions: reactions_of(&parent),
+                members_only: parent.members_only,
             }
         })
         .collect();
 
-    Ok(CommentListResponse { comments, mentions })
+    Ok((CommentListResponse { comments, mentions }, next_cursor))
 }
 
 pub async fn create_comment(
@@ -177,6 +241,7 @@ pub async fn create_comment(
         created_at: Set(now),
         updated_at: Set(now),
         deleted_at: Set(None),
+        members_only: Set(payload.members_only),
     }
     .insert(&txn)
     .await?;
@@ -323,13 +388,28 @@ pub async fn delete_comment(
 
 pub async fn list_activities<C: DbConn>(
     db: &C,
+    project_id: Uuid,
     task_id: Uuid,
     q: &ListActivitiesQuery,
+    read: &crate::access::ProjectRead,
 ) -> Result<ActivityListResponse, AppError> {
     let db = db.conn();
     // 履歴は操作のたびに増えるので、全件返さず範囲を切る
     let limit = q.limit.clamp(1, MAX_ACTIVITIES_LIMIT);
-    let base = task_activities::Entity::find().filter(task_activities::Column::TaskId.eq(task_id));
+    let mut base =
+        task_activities::Entity::find().filter(task_activities::Column::TaskId.eq(task_id));
+    if read.is_public() {
+        // 隠れたコメント・タスクを指す履歴は、件数とページ境界を数える前に除く
+        base = base
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                "(NOT (payload ? 'comment_id') OR EXISTS (SELECT 1 FROM task_comments c WHERE c.id::text = payload->>'comment_id' AND c.task_id = $1 AND c.members_only = false))",
+                [task_id],
+            ))
+            .filter(sea_orm::sea_query::Expr::cust_with_values(
+                "(NOT (payload ? 'target_seq_id') OR EXISTS (SELECT 1 FROM tasks t WHERE t.project_id = $1 AND t.seq_id::text = payload->>'target_seq_id' AND t.deleted_at IS NULL AND t.members_only = false))",
+                [project_id],
+            ));
+    }
     let total = base.clone().count(db).await?;
 
     // 続きは offset ではなくカーソルで継ぐ。履歴は先頭（新しい側）に積まれるので、

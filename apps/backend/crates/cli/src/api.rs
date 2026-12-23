@@ -16,6 +16,11 @@ pub struct ApiClient {
     http: reqwest::Client,
     base: Url,
     tenant_id: String,
+    /// 公開 API で解決したテナント UUID。匿名では最初の `tenant_id` が display_id なので、
+    /// プロジェクトを引いた後に差し替える
+    resolved_tenant_id: std::sync::OnceLock<String>,
+    /// トークン無しの匿名クライアントか（GET だけを許す）
+    anonymous: bool,
     /// 明示した tenant の由来。自動解決・tenant 無しの口では `None`
     tenant_source: Option<Source>,
     /// テナントを名前（slug）で指したときの、その slug。ID に直した結果と並べて持つ
@@ -31,12 +36,15 @@ impl ApiClient {
             CliError::validation(format!("Invalid api_url {}: {err}", config.api_url))
         })?;
         let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", config.token).parse().map_err(|_| {
-                CliError::validation("The configured token is not a valid header value")
-            })?,
-        );
+        let anonymous = config.token.is_none();
+        if let Some(token) = &config.token {
+            headers.insert(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().map_err(|_| {
+                    CliError::validation("The configured token is not a valid header value")
+                })?,
+            );
+        }
         headers.insert(reqwest::header::ACCEPT, "application/json".parse().unwrap());
         let http = reqwest::Client::builder()
             .default_headers(headers)
@@ -47,6 +55,8 @@ impl ApiClient {
             http,
             base,
             tenant_id: tenant_id.unwrap_or_default(),
+            resolved_tenant_id: std::sync::OnceLock::new(),
+            anonymous,
             tenant_source,
             tenant_slug: None,
             project_restricted: false,
@@ -62,6 +72,11 @@ impl ApiClient {
     ///
     /// 設定には書かない。トークンを替えたときに古いテナントが残るため
     pub(crate) async fn resolve_tenant(mut self) -> Result<Self> {
+        if self.anonymous {
+            // 匿名では display_id のまま公開 API のパスに使う（一覧の解決はトークンが要る）
+            self.tenant_id = self.tenant_id.trim().to_string();
+            return Ok(self);
+        }
         if self.tenant_source.is_some() {
             self.tenant_id = self.tenant_id.trim().to_string();
             if crate::resolve::is_uuid(&self.tenant_id) {
@@ -168,7 +183,24 @@ impl ApiClient {
     }
 
     pub fn tenant_id(&self) -> &str {
+        self.resolved_tenant_id
+            .get()
+            .map(String::as_str)
+            .unwrap_or(&self.tenant_id)
+    }
+
+    /// 匿名の表示用テナント ID（display_id）。
+    pub(crate) fn display_tenant(&self) -> &str {
         &self.tenant_id
+    }
+
+    pub(crate) fn is_anonymous(&self) -> bool {
+        self.anonymous
+    }
+
+    /// 公開 API で引いたテナント UUID に差し替える（匿名の読み取りで使う）。
+    pub(crate) fn set_resolved_tenant_id(&self, tenant_id: String) {
+        let _ = self.resolved_tenant_id.set(tenant_id);
     }
 
     pub async fn get<T: DeserializeOwned>(
@@ -177,6 +209,23 @@ impl ApiClient {
         query: &[(&str, String)],
     ) -> Result<T> {
         self.send(Method::GET, segments, query, None::<&()>).await
+    }
+
+    /// 1 ページ分を読み、続きのカーソル（`X-Next-Cursor`）も返す。
+    pub async fn get_page<T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        query: &[(&str, String)],
+    ) -> Result<(T, Option<String>)> {
+        let (text, headers) = self
+            .send_raw(Method::GET, segments, query, None::<&()>)
+            .await?;
+        let next_cursor = headers
+            .get("x-next-cursor")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let data = Self::parse_response(&text, self.url(segments, query)?.path())?;
+        Ok((data, next_cursor))
     }
 
     pub async fn post<B: Serialize, T: DeserializeOwned>(
@@ -214,6 +263,7 @@ impl ApiClient {
     }
 
     async fn send_no_content(&self, method: Method, segments: &[&str]) -> Result<()> {
+        self.reject_anonymous_write(&method)?;
         let url = self.url(segments, &[])?;
         let response = self.http.request(method, url).send().await?;
         let status = response.status();
@@ -225,30 +275,43 @@ impl ApiClient {
         }
     }
 
-    async fn send<B: Serialize, T: DeserializeOwned>(
+    fn reject_anonymous_write(&self, method: &Method) -> Result<()> {
+        if self.anonymous && *method != Method::GET {
+            return Err(CliError::validation(
+                "This operation requires authentication; anonymous mode only reads public projects",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn send_raw<B: Serialize>(
         &self,
         method: Method,
         segments: &[&str],
         query: &[(&str, String)],
         body: Option<&B>,
-    ) -> Result<T> {
+    ) -> Result<(String, reqwest::header::HeaderMap)> {
+        self.reject_anonymous_write(&method)?;
         let url = self.url(segments, query)?;
-        let path = url.path().to_string();
         let mut request = self.http.request(method, url);
         if let Some(body) = body {
             request = request.json(body);
         }
         let response = request.send().await?;
         let status = response.status();
+        let headers = response.headers().clone();
         let text = response.text().await.unwrap_or_default();
-
         if !status.is_success() {
             return Err(self.http_error(status, &text));
         }
-        if status == StatusCode::NO_CONTENT || text.trim().is_empty() {
+        Ok((text, headers))
+    }
+
+    fn parse_response<T: DeserializeOwned>(text: &str, path: &str) -> Result<T> {
+        if text.trim().is_empty() {
             return Err(CliError::new("API returned empty response"));
         }
-        serde_json::from_str(&text).map_err(|err| {
+        serde_json::from_str(text).map_err(|err| {
             // 応答の形が型と合わないのは、たいてい API 側の変更に追いついていない状態。
             // 握り潰すと「なぜか空」に見えるので、どこで何が合わないかを出す
             CliError::new(format!(
@@ -256,6 +319,18 @@ impl ApiClient {
                  The CLI may be older than the server; update to the latest release."
             ))
         })
+    }
+
+    async fn send<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, String)],
+        body: Option<&B>,
+    ) -> Result<T> {
+        let (text, _headers) = self.send_raw(method, segments, query, body).await?;
+        let path = self.url(segments, query)?.path().to_string();
+        Self::parse_response(&text, &path)
     }
 
     /// 明示 tenant で 403 を受けたら、tenant を外す案内を 1 行添える。
@@ -374,7 +449,7 @@ mod tests {
     fn client(api_url: &str) -> ApiClient {
         ApiClient::new(RuntimeConfig {
             api_url: api_url.into(),
-            token: "token-1".into(),
+            token: Some("token-1".into()),
             tenant: Some((
                 "tenant-1".into(),
                 Source::HomeConfig("/home/me/.config/task/config.yaml".into()),

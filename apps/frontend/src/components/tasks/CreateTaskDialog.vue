@@ -129,6 +129,7 @@ const emit = defineEmits<{
 
 const queryClient = useQueryClient();
 const title = ref('');
+const membersOnly = ref(false);
 const statusId = ref('');
 const description = ref('');
 // 説明に貼り付けたファイルは、開いているプロジェクトの Drive へ上げる。タスクはまだ無いので
@@ -503,6 +504,7 @@ async function submit(event: SubmitEvent) {
     title: normalizedTitle,
     status_id: statusId.value,
     priority: priority.value,
+    members_only: membersOnly.value,
   };
   const normalizedDescription = description.value.trim();
   if (normalizedDescription) body.description = normalizedDescription;
@@ -929,6 +931,12 @@ async function submit(event: SubmitEvent) {
         <div class="flex shrink-0 items-center gap-2 border-t px-4 py-2.5 md:px-5 md:py-3">
           <span class="hidden text-xs text-muted-foreground md:inline">Esc で閉じる</span>
           <div class="ml-auto flex items-center gap-2">
+            <Checkbox
+              label="メンバーのみ"
+              :checked="membersOnly"
+              :disabled="createMutation.isPending.value"
+              :on-checked-change="(checked: boolean) => (membersOnly = checked)"
+            />
             <Checkbox
               label="続けて作成"
               :checked="keepOpenSetting"

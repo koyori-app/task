@@ -145,7 +145,7 @@ pub(crate) async fn login(
     // 確かめた URL にだけトークンを送る。200 が返るまで保存しない
     let api = ApiClient::new(RuntimeConfig {
         api_url: api_url.clone(),
-        token: token.clone(),
+        token: Some(token.clone()),
         tenant: None,
     })?;
     let identity: PersonalTokenIdentityResponse =
@@ -214,11 +214,12 @@ async fn status(context: &Context, output: OutputOptions) -> Result<()> {
         &|key| context.env_var(key),
         &config,
         &context.store().path(),
-    )?;
+    )
+    .into_result(&api_url)?;
     let tenant = context.tenant(&api_url, &config)?;
     let identity: PersonalTokenIdentityResponse = ApiClient::new(RuntimeConfig {
         api_url: api_url.clone(),
-        token,
+        token: Some(token),
         tenant: None,
     })?
     .get(&["v1", "personal_tokens", "me"], &[])

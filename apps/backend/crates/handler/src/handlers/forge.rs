@@ -10,13 +10,14 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ReadCredentials};
 use crate::handlers::tasks::resolve_task;
 use crate::openapi::{CrudErrors, InvalidInputError};
 use payload::forge::{
     LinkTaskPullRequestRequest, SetTaskPullRequestRoleRequest, TaskForgePullRequest,
     TaskForgeResponse,
 };
+use service::access::ReadKind;
 use service::forge::task_forge;
 
 #[axum::debug_handler]
@@ -37,19 +38,38 @@ use service::forge::task_forge;
 )]
 pub async fn get_task_forge(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, String)>,
 ) -> Result<Json<TaskForgeResponse>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
         .await?;
     // PR 行のプロジェクトはタスクのプロジェクトと限らない（KEY-N はテナント内で解決する）が、
     // 返すのはこのタスクに結ばれたものだけなので、タスクの閲覧権限で足りる
-    let task = resolve_task(&state, tenant_id, project_id, &id).await?;
+    let task = service::tasks::resolve_read_task(&state.db, &read, &id).await?;
 
-    let can_read_review = auth
-        .require_scope(entity::scopes::Scope::ReadReview)
-        .is_ok();
+    let can_read_review = if read.is_public() {
+        read.can_read_reviews()
+            && match &credentials {
+                ReadCredentials::Authenticated(auth) => auth
+                    .require_scope(entity::scopes::Scope::ReadReview)
+                    .is_ok(),
+                _ => true,
+            }
+    } else {
+        match &credentials {
+            ReadCredentials::Authenticated(auth) => auth
+                .require_scope(entity::scopes::Scope::ReadReview)
+                .is_ok(),
+            _ => false,
+        }
+    };
     Ok(Json(
         task_forge::get(&state.db, &task, project_id, can_read_review).await?,
     ))

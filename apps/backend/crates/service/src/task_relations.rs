@@ -22,7 +22,7 @@ fn event_ctx(project_id: Uuid, task_id: Uuid, actor_id: Uuid) -> TaskEventContex
         notify: true,
     }
 }
-use crate::task_responses::{build_task_response, build_task_responses};
+use crate::task_responses::build_task_response;
 use crate::tasks::resolve_task;
 
 /// `blocker → blocked` を足すと循環になるか（`blocked` から依存を辿って `blocker` に届くか）。
@@ -58,21 +58,29 @@ pub async fn list<C: DbConn>(
     db: &C,
     project_id: Uuid,
     task: &tasks::Model,
+    read: &crate::access::ProjectRead,
 ) -> Result<TaskRelationsResponse, AppError> {
     let db = db.conn();
+    let public = read.is_public();
     let parent = if let Some(parent_id) = task.parent_task_id {
-        tasks::Entity::find_by_id(parent_id)
+        let mut q = tasks::Entity::find_by_id(parent_id)
             .filter(tasks::Column::ProjectId.eq(project_id))
-            .filter(tasks::Column::DeletedAt.is_null())
-            .one(db)
-            .await?
+            .filter(tasks::Column::DeletedAt.is_null());
+        if public {
+            q = q.filter(tasks::Column::MembersOnly.eq(false));
+        }
+        q.one(db).await?
     } else {
         None
     };
 
-    let subtasks = tasks::Entity::find()
+    let mut subtask_query = tasks::Entity::find()
         .filter(tasks::Column::ParentTaskId.eq(task.id))
-        .filter(tasks::Column::DeletedAt.is_null())
+        .filter(tasks::Column::DeletedAt.is_null());
+    if public {
+        subtask_query = subtask_query.filter(tasks::Column::MembersOnly.eq(false));
+    }
+    let subtasks = subtask_query
         .order_by_asc(tasks::Column::CreatedAt)
         .order_by_asc(tasks::Column::Id)
         .all(db)
@@ -86,18 +94,21 @@ pub async fn list<C: DbConn>(
     let blocked_models = if blocked_ids.is_empty() {
         vec![]
     } else {
-        tasks::Entity::find()
+        let mut q = tasks::Entity::find()
             .filter(tasks::Column::Id.is_in(blocked_ids))
             .filter(tasks::Column::ProjectId.eq(project_id))
-            .filter(tasks::Column::DeletedAt.is_null())
-            .all(db)
-            .await?
+            .filter(tasks::Column::DeletedAt.is_null());
+        if public {
+            q = q.filter(tasks::Column::MembersOnly.eq(false));
+        }
+        q.all(db).await?
     };
-    let blocked_tasks: HashMap<Uuid, TaskResponse> = build_task_responses(db, blocked_models)
-        .await?
-        .into_iter()
-        .map(|t| (t.id, t))
-        .collect();
+    let blocked_tasks: HashMap<Uuid, TaskResponse> =
+        crate::task_responses::build_task_responses_read(db, blocked_models, read)
+            .await?
+            .into_iter()
+            .map(|t| (t.id, t))
+            .collect();
     let mut blocks: Vec<RelationEntry> = blocks_rels
         .into_iter()
         .filter_map(|rel| {
@@ -118,18 +129,21 @@ pub async fn list<C: DbConn>(
     let blocker_models = if blocker_ids.is_empty() {
         vec![]
     } else {
-        tasks::Entity::find()
+        let mut q = tasks::Entity::find()
             .filter(tasks::Column::Id.is_in(blocker_ids))
             .filter(tasks::Column::ProjectId.eq(project_id))
-            .filter(tasks::Column::DeletedAt.is_null())
-            .all(db)
-            .await?
+            .filter(tasks::Column::DeletedAt.is_null());
+        if public {
+            q = q.filter(tasks::Column::MembersOnly.eq(false));
+        }
+        q.all(db).await?
     };
-    let blocker_tasks: HashMap<Uuid, TaskResponse> = build_task_responses(db, blocker_models)
-        .await?
-        .into_iter()
-        .map(|t| (t.id, t))
-        .collect();
+    let blocker_tasks: HashMap<Uuid, TaskResponse> =
+        crate::task_responses::build_task_responses_read(db, blocker_models, read)
+            .await?
+            .into_iter()
+            .map(|t| (t.id, t))
+            .collect();
     let mut blocked_by: Vec<RelationEntry> = blocked_rels
         .into_iter()
         .filter_map(|rel| {
@@ -157,7 +171,7 @@ pub async fn list<C: DbConn>(
             Some(parent) => Some(build_task_response(db, parent).await?),
             None => None,
         },
-        subtasks: build_task_responses(db, subtasks).await?,
+        subtasks: crate::task_responses::build_task_responses_read(db, subtasks, read).await?,
         blocks,
         blocked_by,
     })

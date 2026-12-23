@@ -20,6 +20,7 @@ pub struct Model {
     pub icon_storage_key: Option<String>,
     pub drive_quota_bytes: Option<i64>,
     pub require_2fa: bool,
+    pub allow_public_projects: bool,
     #[sea_orm(has_many)]
     pub audit_logs: HasMany<super::audit_logs::Entity>,
     #[sea_orm(has_many)]

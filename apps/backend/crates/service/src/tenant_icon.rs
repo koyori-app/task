@@ -209,6 +209,7 @@ mod tests {
             icon_storage_key: None,
             drive_quota_bytes: None,
             require_2fa: false,
+            allow_public_projects: false,
         }
     }
 
