@@ -1713,7 +1713,9 @@ async fn re_approval_skips_only_the_disabled_reviewer() {
 
         let posted = approvals(&mock_server).await;
         assert!(
-            posted.iter().all(|(b, _)| b["event"] == "APPROVE"),
+            posted
+                .iter()
+                .all(|(b, _)| b["event"] == "APPROVE" && b["commit_id"] == REVIEWED_HEAD),
             "{case}"
         );
         let tokens: Vec<String> = posted.into_iter().map(|(_, t)| t).collect();
