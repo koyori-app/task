@@ -16,7 +16,7 @@ import {
 import { navigate } from 'vike/client/router';
 import { usePageContext } from 'vike-vue/usePageContext';
 import { computed, onBeforeUnmount, ref, shallowRef, watch, type Component } from 'vue';
-import { Button, Field, Input, NavList, SidebarLink, Textarea } from '@koyori-app/ui-vue';
+import { Button, Field, Input, NavList, SidebarLink, Switch, Textarea } from '@koyori-app/ui-vue';
 import DeleteProjectDialog from '@/components/sidebar/DeleteProjectDialog.vue';
 import CustomFieldsSection from '@/components/projects/CustomFieldsSection.vue';
 import EmojiIconPicker from '@/components/projects/EmojiIconPicker.vue';
@@ -68,6 +68,14 @@ const iconUrl = ref<string | null>(props.project.icon_url ?? null);
 const image = shallowRef<{ file: File; preview: string } | null>(null);
 const imageError = ref<string>();
 const uploading = ref(false);
+/** 「完了時に進捗を100%にする」の入力。最後に分かった保存済みの値と違うときだけ PUT で送る */
+const autoProgress = ref(props.project.auto_progress_on_done);
+const savedAutoProgress = ref(props.project.auto_progress_on_done);
+
+function resetAutoProgress(value: boolean) {
+  autoProgress.value = value;
+  savedAutoProgress.value = value;
+}
 
 function releaseImage() {
   if (image.value) URL.revokeObjectURL(image.value.preview);
@@ -173,14 +181,19 @@ const form = useForm({
           ...(!iconUrl.value && props.project.icon_url ? { clear_icon_url: true } : {}),
         };
     try {
-      await updateMutation.mutateAsync({
+      const saved = await updateMutation.mutateAsync({
         params: { path: { tenant_id: props.tenantId, id } },
         body: {
           name: value.name.trim(),
           description: value.description.trim(),
           ...iconChanges,
+          ...(autoProgress.value !== savedAutoProgress.value
+            ? { auto_progress_on_done: autoProgress.value }
+            : {}),
         },
       });
+      // 一覧の取り直しが props に届くのを待たずに、保存できた値へ揃える
+      if (id === props.project.id) resetAutoProgress(saved.auto_progress_on_done);
       if (file) {
         uploading.value = true;
         const form = new FormData();
@@ -202,8 +215,11 @@ const form = useForm({
         iconUrl.value = updated.icon_url ?? null;
         icon.value = updated.icon_emoji ?? null;
       }
+      // 保存の間に別のプロジェクトへ切り替わったら、結果をそちらへ出さない
+      if (id !== props.project.id) return;
       saveDone.value = true;
     } catch (error) {
+      if (id !== props.project.id) return;
       submitError.value =
         queryErrorStatus(error) === 403
           ? 'プロジェクトの設定を変更できるのは、テナントのオーナーと Admin だけです。'
@@ -230,12 +246,22 @@ watch(
     submitError.value = null;
     saveDone.value = false;
     icon.value = props.project.icon_emoji ?? null;
+    resetAutoProgress(props.project.auto_progress_on_done);
     iconUrl.value = props.project.icon_url ?? null;
     releaseImage();
     form.reset({
       name: props.project.name,
       description: props.project.description,
     });
+  },
+);
+
+// 保存済みの値が外から変わったら追従する。編集中の入力は残す
+watch(
+  () => props.project.auto_progress_on_done,
+  (value) => {
+    if (autoProgress.value === savedAutoProgress.value) autoProgress.value = value;
+    savedAutoProgress.value = value;
   },
 );
 
@@ -319,9 +345,16 @@ function onSectionClick(section: SettingsSection, event: MouseEvent) {
               <dt class="mb-1 text-xs font-medium text-muted-foreground">説明</dt>
               <dd class="whitespace-pre-wrap">{{ project.description || '説明はありません' }}</dd>
             </div>
+            <div>
+              <dt class="mb-1 text-xs font-medium text-muted-foreground">
+                完了時に進捗を100%にする
+              </dt>
+              <dd>{{ project.auto_progress_on_done ? 'オン' : 'オフ' }}</dd>
+            </div>
           </dl>
           <p role="status" class="text-sm text-muted-foreground">
-            名前・説明・アイコンを変更できるのは、テナントのオーナーと Admin だけです。
+            名前・説明・アイコン・完了時の進捗を変更できるのは、テナントのオーナーと Admin
+            だけです。
           </p>
         </div>
 
@@ -393,6 +426,27 @@ function onSectionClick(section: SettingsSection, event: MouseEvent) {
                 </Field>
               </template>
             </form.Field>
+          </div>
+
+          <div class="mb-5 flex items-start justify-between gap-4">
+            <div class="flex min-w-0 flex-col gap-1">
+              <label for="auto-progress-on-done" class="text-sm font-medium"
+                >完了時に進捗を100%にする</label
+              >
+              <p id="auto-progress-on-done-description" class="text-sm text-muted-foreground">
+                タスクを完了にしたとき、進捗を100%にします。未完了に戻すと、完了する前の進捗に戻ります。既に完了しているタスクの進捗は変わりません。
+              </p>
+            </div>
+            <Switch
+              id="auto-progress-on-done"
+              label="完了時に進捗を100%にする"
+              hideLabel
+              :checked="autoProgress"
+              :disabled="isPending"
+              ariaDescribedBy="auto-progress-on-done-description"
+              class="mt-0.5"
+              :on-checked-change="(value: boolean) => (autoProgress = value)"
+            />
           </div>
 
           <p v-if="submitError" role="alert" class="mb-4 text-sm text-destructive">
