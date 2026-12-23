@@ -791,6 +791,11 @@ async fn anonymous_assignee_filters_do_not_reveal_unknown_names() {
     // 存在しない名前でも公開では 400 にせず 0 件。所属者には従来どおり 400。
     let anon: Value = anon_json(&app, &format!("{}/tasks?q=assignee:nobody-here", base(&fx))).await;
     assert_eq!(anon["tasks"].as_array().expect("tasks").len(), 0);
+    // `@me` は閲覧者が居ないので未知の値として 400（0 件や全件に倒さない）
+    for query in ["assignee:@me", "-assignee:@me", "author:@me"] {
+        let res = anon_get(&app, &format!("{}/tasks?q={query}", base(&fx))).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "anonymous {query}");
+    }
     let owner = app
         .get(&format!("{}/tasks?q=assignee:nobody-here", base(&fx)))
         .await;

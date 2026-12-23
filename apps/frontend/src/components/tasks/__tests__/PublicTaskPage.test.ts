@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
+import { createSSRApp } from 'vue';
+import { renderToString } from 'vue/server-renderer';
 import PublicTaskPage from '../PublicTaskPage.vue';
 import type {
   ErrorData,
@@ -135,6 +137,46 @@ function stubBackend(options: Backend) {
           issue: null,
         });
       }
+      if (path === `${BASE}/reviews`) {
+        return jsonResponse([
+          {
+            id: 'r1',
+            project_id: PROJECT_ID,
+            pr_number: 7,
+            round: 1,
+            head_sha: 'abc',
+            reviewer: { id: 'u1', username: 'alice' },
+            reviewer_left_tenant: false,
+            summary: '総評その1',
+            pr_title: 'PR 題',
+            pr_author: 'alice',
+            created_at: '2026-01-01T00:00:00Z',
+            finding_count: 1,
+          },
+        ]);
+      }
+      if (path === `${BASE}/review-findings`) {
+        return jsonResponse([
+          {
+            id: 'f1',
+            review_id: 'r1',
+            pr_number: 7,
+            round: 1,
+            severity: 'high',
+            title: '指摘タイトル',
+            body: '指摘の本文',
+            file: null,
+            line: null,
+            state: 'open',
+            deferred_task_id: null,
+            fixed_by: null,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+            transitions: [],
+            available_actions: [],
+          },
+        ]);
+      }
       if (path === `${BASE}/reviews/pull-requests`) {
         return jsonResponse([
           {
@@ -187,6 +229,16 @@ afterEach(() => {
 });
 
 describe('PublicTaskPage', () => {
+  it('does not fetch or show the loading text during SSR', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ message: 'not found' }, 404));
+    vi.stubGlobal('fetch', fetchMock);
+    const app = createSSRApp(PublicTaskPage, { data: taskData() });
+    const html = await renderToString(app);
+    expect(html).toContain('公開タスク');
+    expect(html).not.toContain('読み込み中');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('renders the error state with a retry button', async () => {
     const wrapper = mount(PublicTaskPage, { props: { data: errorData() } });
     expect(wrapper.text()).toContain('このタスクは閲覧できません。');
@@ -236,9 +288,17 @@ describe('PublicTaskPage', () => {
     expect(wrapper.find('a').attributes('href')).toBe('/api/v1/drive/files/file-1/content');
     expect(wrapper.text()).toContain('PR #7');
     expect(wrapper.text()).toContain('R2');
+    expect(wrapper.text()).toContain('総評その1');
+    expect(wrapper.text()).toContain('指摘タイトル');
+    expect(wrapper.text()).toContain('指摘の本文');
     expect(wrapper.text()).not.toContain('別タスクの PR');
     expect(requests.some((r) => r.includes('/attachments'))).toBe(true);
     expect(requests.some((r) => r.includes('/reviews/pull-requests'))).toBe(true);
+    const roundsRequest = requests.find((r) => r.startsWith(`${BASE}/reviews?`));
+    expect(roundsRequest).toContain('pr=7');
+    expect(roundsRequest).toContain('repo=acme%2Fapp');
+    expect(roundsRequest).toContain('host=github');
+    expect(requests.some((r) => r.startsWith(`${BASE}/review-findings?`))).toBe(true);
   });
 
   it('renders mentions as names and marks deleted comments', async () => {
@@ -300,6 +360,12 @@ describe('PublicTaskPage', () => {
       props: { data: { ...errorData(), status: 401, message: 'サインインが必要です。' } },
     });
     expect(wrapper.find('a').attributes('href')).toContain('/signin?redirect_after=');
+    // 未認証で非公開タスクが 404 になった場合もサインインの導線を出す
+    const hidden = mount(PublicTaskPage, {
+      props: { data: { ...errorData(), unauthenticated: true } },
+    });
+    expect(hidden.text()).toContain('このタスクは閲覧できません。');
+    expect(hidden.find('a').attributes('href')).toContain('/signin?redirect_after=');
     const suspended = mount(PublicTaskPage, {
       props: {
         data: { ...errorData(), status: 403, message: 'このアカウントは停止されています。' },

@@ -9,7 +9,7 @@ use crate::common::{
     upload_drive_file,
 };
 use axum::http::StatusCode;
-use entity::{drive_folders, projects, scopes::Scope, tenants, users};
+use entity::{drive_folder_shares, drive_folders, projects, scopes::Scope, tenants, users};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -722,6 +722,21 @@ async fn non_members_are_not_blocked_by_2fa_when_reading_public_content() {
         .status(),
         StatusCode::CREATED
     );
+    // 共有だけで通る非所属者（2FA 未設定）にも公開添付は読める
+    let recipient = app.insert_user(false, false).await;
+    drive_folder_shares::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        folder_id: Set(root_folder.id),
+        shared_with_user_id: Set(Some(recipient.id)),
+        share_token: Set(None),
+        permission: Set(drive_folder_shares::SharePermission::Viewer),
+        created_by: Set(fx.owner.id),
+        expires_at: Set(None),
+        created_at: Set(chrono::Utc::now().into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert user share");
     set_public(&mut app, &fx.owner, &fx.tp, true, true, true, false).await;
     execute_sql(
         &app.state.db,
@@ -748,6 +763,12 @@ async fn non_members_are_not_blocked_by_2fa_when_reading_public_content() {
     assert_eq!(stranger_ok.status(), StatusCode::OK);
     let stranger_file = app.get(&format!("/v1/drive/files/{file_id}/content")).await;
     assert_eq!(stranger_file.status(), StatusCode::OK);
+    // フォルダ共有を受けた非所属者（共有だけで通る人）も公開添付なら読める
+    app.reset_session_client();
+    app.login_session_no_content(&recipient.email, &recipient.password)
+        .await;
+    let shared_file = app.get(&format!("/v1/drive/files/{file_id}/content")).await;
+    assert_eq!(shared_file.status(), StatusCode::OK);
     let lookup = app
         .get(&format!(
             "/v1/public/{}/tasks/{}-{}",

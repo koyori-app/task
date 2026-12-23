@@ -246,6 +246,42 @@ describe('ProjectSettingsView', () => {
       await vi.waitFor(() => expect(hasPublicTab()).toBe(true));
     });
 
+    it('公開設定の取得に失敗して再試行しても公開の節に留まる', async () => {
+      let fail = true;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          if (new URL(url, 'http://localhost').pathname.endsWith('/public-access')) {
+            if (fail) {
+              return new Response(JSON.stringify({ message: 'failed' }), {
+                status: 500,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }
+            return new Response(JSON.stringify({ ...baseAccess, allow_public_projects: true }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+        }),
+      );
+      mountView({ searchSection: 'public' });
+      await flushPromises();
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain('公開設定を読み込めませんでした。'),
+      );
+      fail = false;
+      const retry = [...document.body.querySelectorAll('button')].find(
+        (b) => b.textContent?.trim() === '再試行',
+      )!;
+      retry.click();
+      await flushPromises();
+      await vi.waitFor(() => expect(switches()).toHaveLength(3));
+      expect(document.body.textContent).toContain('添付も公開');
+    });
+
     it('403 のときは公開セクションを出さない', async () => {
       stubPublicApi(baseAccess, { getStatus: 403 });
       mountView({ searchSection: 'public' });

@@ -102,10 +102,10 @@ pub async fn resolve<C: ConnectionTrait>(
                 } else {
                     &value
                 };
-                let found = if matches!(f.key, Key::Assignee | Key::Author)
+                let is_me = matches!(f.key, Key::Assignee | Key::Author)
                     && name.eq_ignore_ascii_case("me")
-                    && value.starts_with('@')
-                {
+                    && value.starts_with('@');
+                let found = if is_me {
                     ctx.viewer_id.map(|id| vec![id])
                 } else {
                     let map = match f.key {
@@ -117,7 +117,7 @@ pub async fn resolve<C: ConnectionTrait>(
                 };
                 if let Some(found) = found {
                     ids.extend(found);
-                } else if ctx.public && matches!(f.key, Key::Assignee | Key::Author) {
+                } else if !is_me && ctx.public && matches!(f.key, Key::Assignee | Key::Author) {
                     // 公開では所属者名の存在を探れないよう、未知の名前は 0 件にする
                 } else {
                     errors.push(parse::error(

@@ -34,6 +34,7 @@ function stubBackend(
     meStatus?: number;
     taskStatus?: number;
     publicStatus?: number;
+    publicMessage?: string;
     description?: string | null;
     publicHeaders?: Record<string, string>;
   } = {},
@@ -63,7 +64,11 @@ function stubBackend(
         });
       }
       if (path === PUBLIC_TASK_PATH) {
-        if (overrides.publicStatus) return jsonResponse({}, overrides.publicStatus);
+        if (overrides.publicStatus)
+          return jsonResponse(
+            overrides.publicMessage ? { message: overrides.publicMessage } : {},
+            overrides.publicStatus,
+          );
         return jsonResponse(
           {
             id: TASK_UUID,
@@ -193,6 +198,33 @@ describe('task description +data', () => {
     const result = await data(pageContext());
     expect(result.mode).toBe('error');
     if (result.mode === 'error') expect(result.status).toBe(429);
+  });
+
+  it('未認証で非公開タスクが 404 でもサインインの導線を出すため unauthenticated を付ける', async () => {
+    stubBackend({ meStatus: 401, publicStatus: 404 });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('error');
+    if (result.mode !== 'error') return;
+    expect(result.status).toBe(404);
+    expect(result.message).toBe('このタスクは閲覧できません。');
+    expect(result.unauthenticated).toBe(true);
+  });
+
+  it('停止中のアカウントにはサインインの導線を付けない', async () => {
+    stubBackend({ meStatus: 403, publicStatus: 403, publicMessage: 'account-suspended' });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('error');
+    if (result.mode !== 'error') return;
+    expect(result.message).toBe('このアカウントは停止されています。');
+    expect(result.unauthenticated).toBeUndefined();
+  });
+
+  it('認証済みの 403 には unauthenticated を付けない', async () => {
+    stubBackend({ taskStatus: 404, publicStatus: 403 });
+    const result = await data(pageContext());
+    expect(result.mode).toBe('error');
+    if (result.mode !== 'error') return;
+    expect(result.unauthenticated).toBeUndefined();
   });
 
   it('本文長上限: 100000 文字ちょうどは描画し、超過は null', async () => {

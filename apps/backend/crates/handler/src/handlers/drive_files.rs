@@ -68,8 +68,28 @@ async fn authorize_authenticated_file_content(
     // 権限が無くても、公開添付として読めるなら許可する（元の 403 は保ったまま追加判定）
     match file_service::authorize_read(&state.db, file, auth_user.user_id).await {
         Ok(()) => {
-            // プロジェクトファイルの枝は所属判定（ensure_tenant_access）を通らずに通すので、2FA 強制をここで見る
-            auth_user.ensure_tenant_2fa(state, file.tenant_id).await
+            // プロジェクトファイルの枝は所属判定（ensure_tenant_access）を通らずに通すので、2FA 強制をここで見る。
+            // 所属が無く共有だけで通った人には、公開添付なら 2FA 未設定でも読めるようにする（匿名と同じ範囲）
+            let member = service::access::can_access_project(
+                &state.db,
+                file.tenant_id,
+                project_id,
+                auth_user.user_id,
+            )
+            .await?;
+            if member {
+                auth_user.ensure_tenant_2fa(state, file.tenant_id).await
+            } else {
+                match auth_user.ensure_tenant_2fa(state, file.tenant_id).await {
+                    Err(_)
+                        if service::task_attachments::is_public_attachment(&state.db, file)
+                            .await? =>
+                    {
+                        Ok(())
+                    }
+                    other => other,
+                }
+            }
         }
         Err(AppError::Forbidden) => {
             if service::task_attachments::is_public_attachment(&state.db, file).await? {

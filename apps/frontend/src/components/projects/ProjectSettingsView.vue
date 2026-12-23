@@ -185,14 +185,17 @@ onMounted(() => {
   if (props.project.is_personal) publicAccessState.value = 'hidden';
 });
 
+const activeSection = ref<SettingsSection>('general');
+
 const sections = computed(() => {
   let list = props.canManage
     ? allSections
     : allSections.filter((section) => section.key !== 'danger');
   if (
     props.project.is_personal ||
-    publicAccessState.value === 'loading' ||
-    publicAccessState.value === 'hidden'
+    publicAccessState.value === 'hidden' ||
+    // 最初の読み込み中は公開タブを出さない。公開の節を開いている間（?section=public・再試行）は残す
+    (publicAccessState.value === 'loading' && activeSection.value !== 'public')
   ) {
     list = list.filter((section) => section.key !== 'public');
   }
@@ -211,7 +214,7 @@ function initialSection(): SettingsSection {
     : 'general';
 }
 
-const activeSection = ref<SettingsSection>(initialSection());
+activeSection.value = initialSection();
 
 // 削除の節を開いたまま管理できなくなったら（権限の変更を取り込んだとき）一般へ戻す
 watch(sections, (next) => {

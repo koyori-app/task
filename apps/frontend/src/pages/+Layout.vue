@@ -1,11 +1,11 @@
 <!-- https://vike.dev/Layout -->
 
 <script setup lang="ts">
-import { computed, watch } from 'vue';
+import { computed, onBeforeUnmount, watch } from 'vue';
 import { usePageContext } from 'vike-vue/usePageContext';
 import AppLayout from '@/components/AppLayout.vue';
 import PublicTaskPage from '@/components/tasks/PublicTaskPage.vue';
-import { cancelSessionExpiredRedirect } from '@/lib/api-vue-query';
+import { cancelSessionExpiredRedirect, publicViewActive } from '@/lib/api-vue-query';
 
 const pageContext = usePageContext();
 
@@ -24,10 +24,15 @@ const publicData = computed(() => {
 watch(
   publicData,
   (data) => {
+    publicViewActive.value = !!data;
     if (data) cancelSessionExpiredRedirect();
   },
   { immediate: true },
 );
+
+onBeforeUnmount(() => {
+  publicViewActive.value = false;
+});
 </script>
 
 <template>

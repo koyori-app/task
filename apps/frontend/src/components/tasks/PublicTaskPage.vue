@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Alert } from '@koyori-app/ui-vue';
 import type { components } from '@/generated/api';
 import { publicClient } from '@/lib/api';
@@ -14,6 +14,8 @@ import type {
 type CommentThread = components['schemas']['CommentThread'];
 type Attachment = components['schemas']['TaskAttachmentResponse'];
 type ReviewedPullRequest = components['schemas']['ReviewedPullRequest'];
+type ReviewRound = components['schemas']['ReviewResponse'];
+type ReviewFinding = components['schemas']['FindingResponse'];
 type TaskForge = components['schemas']['TaskForgeResponse'];
 type TaskRelations = components['schemas']['TaskRelationsResponse'];
 
@@ -41,6 +43,8 @@ const activities = ref<{ id: string; event_type: string; created_at: string }[]>
 const relations = ref<TaskRelations | null>(null);
 const attachments = ref<Attachment[]>([]);
 const reviews = ref<ReviewedPullRequest[]>([]);
+const reviewRounds = ref<Record<string, ReviewRound[]>>({});
+const reviewFindings = ref<Record<string, ReviewFinding[]>>({});
 const forge = ref<TaskForge | null>(null);
 const loadError = ref<string | null>(null);
 const loadErrorStatus = ref<number | null>(null);
@@ -56,6 +60,51 @@ const taskReviews = computed(() => {
     ),
   );
 });
+
+function reviewKey(review: ReviewedPullRequest): string {
+  return `${review.repository}-${review.pr_number}`;
+}
+
+/** 対象 PR のラウンド（総評）と指摘を読み取り専用で取る。 */
+async function loadReviewDetails(
+  tenantId: string,
+  projectId: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const path = { tenant_id: tenantId, project_id: projectId };
+  await Promise.all(
+    taskReviews.value.map(async (review) => {
+      if (!review.repository) return;
+      const query = {
+        pr: review.pr_number,
+        repo: review.repository,
+        ...(review.host ? { host: review.host } : {}),
+        ...(review.host_url ? { host_url: review.host_url } : {}),
+      };
+      const key = reviewKey(review);
+      const rounds = await collectPages(async (cursor) => {
+        const res = await publicClient.GET(
+          '/v1/tenants/{tenant_id}/projects/{project_id}/reviews',
+          {
+            params: { path, query: cursor ? { ...query, cursor } : query },
+            signal,
+          },
+        );
+        throwOnError(res);
+        return { data: res.data!, response: res.response };
+      }, signal);
+      const findingsRes = await publicClient.GET(
+        '/v1/tenants/{tenant_id}/projects/{project_id}/review-findings',
+        { params: { path, query }, signal },
+      );
+      if (signal.aborted) return;
+      reviewRounds.value = { ...reviewRounds.value, [key]: rounds.flat() };
+      if (!findingsRes.error) {
+        reviewFindings.value = { ...reviewFindings.value, [key]: findingsRes.data ?? [] };
+      }
+    }),
+  );
+}
 
 const signInHref = computed(() =>
   signInUrl(
@@ -90,8 +139,6 @@ function throwOnError(res: { error?: unknown; response?: Response }) {
 }
 
 async function load() {
-  // SSR 中は Node 側から匿名 API を叩かない（補足はクライアントでだけ読む）
-  if (import.meta.env.SSR) return;
   if (props.data.mode !== 'public') return;
   const current = ++generation;
   controller?.abort();
@@ -160,7 +207,10 @@ async function load() {
         { params: { path: { tenant_id: tenantId, project_id: projectId } }, signal },
       );
       if (current !== generation) return;
-      if (!reviewsRes.error) reviews.value = reviewsRes.data ?? [];
+      if (!reviewsRes.error) {
+        reviews.value = reviewsRes.data ?? [];
+        await loadReviewDetails(tenantId, projectId, signal);
+      }
     }
   } catch (error) {
     if (current !== generation || signal.aborted) return;
@@ -189,14 +239,20 @@ watch(
     relations.value = null;
     attachments.value = [];
     reviews.value = [];
+    reviewRounds.value = {};
+    reviewFindings.value = {};
     forge.value = null;
     statusName.value = null;
     loadError.value = null;
     loadErrorStatus.value = null;
     void load();
   },
-  { immediate: true },
 );
+
+// 最初の取得はマウント後に行う（SSR では走らせず、初期描画の loading も SSR と揃える）
+onMounted(() => {
+  void load();
+});
 
 onBeforeUnmount(() => {
   generation++;
@@ -213,7 +269,12 @@ function retry() {
     <Alert :message="data.message" />
     <div class="flex items-center gap-2">
       <button type="button" class="rounded border px-2 py-1 text-sm" @click="retry">再試行</button>
-      <a v-if="data.status === 401" class="text-sm underline" :href="signInHref">サインイン</a>
+      <a
+        v-if="data.status === 401 || data.unauthenticated"
+        class="text-sm underline"
+        :href="signInHref"
+        >サインイン</a
+      >
     </div>
   </div>
   <div v-else-if="task" class="mx-auto flex min-h-svh max-w-3xl flex-col gap-4 p-6">
@@ -287,11 +348,26 @@ function retry() {
 
     <section v-if="publicAccess.reviews && taskReviews.length" class="flex flex-col gap-2">
       <h2 class="font-medium">レビュー</h2>
-      <ul class="flex flex-col gap-1 text-sm">
-        <li v-for="review in taskReviews" :key="`${review.repository}-${review.pr_number}`">
-          PR #{{ review.pr_number }}
-          {{ review.rounds > 0 ? `R${review.rounds}` : '-' }}
-          {{ review.pr_title ?? '' }}
+      <ul class="flex flex-col gap-2 text-sm">
+        <li v-for="review in taskReviews" :key="reviewKey(review)">
+          <div>
+            PR #{{ review.pr_number }}
+            {{ review.rounds > 0 ? `R${review.rounds}` : '-' }}
+            {{ review.pr_title ?? '' }}
+          </div>
+          <ul class="ml-4 flex flex-col gap-1 border-l pl-3">
+            <li v-for="round in reviewRounds[reviewKey(review)] ?? []" :key="round.id">
+              <strong>R{{ round.round }}</strong> {{ round.reviewer.username }}
+              <p v-if="round.summary" class="whitespace-pre-wrap">{{ round.summary }}</p>
+            </li>
+          </ul>
+          <ul class="ml-4 flex flex-col gap-1 border-l pl-3">
+            <li v-for="finding in reviewFindings[reviewKey(review)] ?? []" :key="finding.id">
+              <strong>[{{ finding.severity }} / {{ finding.state }}]</strong>
+              {{ finding.title }}
+              <p v-if="finding.body" class="whitespace-pre-wrap">{{ finding.body }}</p>
+            </li>
+          </ul>
         </li>
       </ul>
     </section>

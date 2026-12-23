@@ -35,6 +35,9 @@ export const SESSION_EXPIRED_REDIRECT_DELAY_MS = 2_000;
 /** 操作中の 401 でセッション切れを検知したか。レイアウトが「セッションが切れました」を出す。 */
 export const sessionExpired = ref(false);
 
+/** 公開タスクの画面を表示中か。旧画面の遅れた 401 で転送を予約しないために見る。 */
+export const publicViewActive = ref(false);
+
 let sessionExpiredRedirect: ReturnType<typeof setTimeout> | null = null;
 
 /** 予約済みのサインイン画面への転送と表示を解除する（公開画面へ移ったとき）。 */
@@ -60,7 +63,8 @@ export const sessionExpiredMiddleware: Middleware = {
       .json()
       .catch(() => null)) as { message?: unknown } | null;
     if (body?.message !== 'unauthorized') return undefined;
-    if (typeof window === 'undefined' || sessionExpired.value) return undefined;
+    if (typeof window === 'undefined' || sessionExpired.value || publicViewActive.value)
+      return undefined;
     // /auth/2fa は 401 を自分で「セッション切れ」として見せる
     if (['/signin', '/signup', '/auth/2fa'].includes(window.location.pathname)) return undefined;
     sessionExpired.value = true;
