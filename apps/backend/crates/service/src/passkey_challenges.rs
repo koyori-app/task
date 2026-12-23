@@ -17,6 +17,42 @@ const KEY_REG_LOCK: &str = "webauthn:reg:lock:";
 const KEY_AUTH: &str = "webauthn:auth:";
 const KEY_AUTH_DISC: &str = "webauthn:auth:disc:";
 const KEY_REAUTH: &str = "webauthn:reauth:";
+const KEY_AUTH_START_RL: &str = "webauthn:auth:rl:";
+
+/// 認証チャレンジ発行の、接続元ごとの回数制限（窓の長さは [`AUTH_START_RATE_WINDOW_SECS`]）。
+pub const AUTH_START_RATE_LIMIT: i64 = 30;
+pub const AUTH_START_RATE_WINDOW_SECS: u64 = 60;
+
+/// 認証チャレンジ発行の回数制限のキー。
+pub fn auth_start_rate_limit_key(client_key: &str) -> String {
+    format!("{KEY_AUTH_START_RL}{client_key}")
+}
+
+/// 接続元ごとの認証チャレンジ発行の枠を 1 つ取る。上限を超えていたら `false`。
+/// INCR と初回の EXPIRE を原子的なパイプラインで行う（固定窓）。
+pub async fn try_acquire_authentication_start(
+    redis: &RedisConnection,
+    client_key: &str,
+) -> Result<bool, anyhow::Error> {
+    let mut conn = redis
+        .conn
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
+    let key = auth_start_rate_limit_key(client_key);
+    let (count, _): (i64, i64) = redis::pipe()
+        .atomic()
+        .cmd("INCR")
+        .arg(&key)
+        .cmd("EXPIRE")
+        .arg(&key)
+        .arg(AUTH_START_RATE_WINDOW_SECS)
+        .arg("NX")
+        .query_async(&mut conn)
+        .await
+        .map_err(|e| anyhow::anyhow!("redis passkey auth start rate limit: {e}"))?;
+    Ok(count <= AUTH_START_RATE_LIMIT)
+}
 
 /// 登録フロー排他ロックを取得する（`SET key 1 NX EX REGISTRATION_LOCK_TTL_SECS`）。成功時のみ `true`。
 pub async fn acquire_registration_lock(

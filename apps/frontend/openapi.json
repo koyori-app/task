@@ -3823,6 +3823,16 @@
               }
             }
           },
+          "429": {
+            "description": "試行が多すぎます。時間をおいて再度お試しください",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -5207,7 +5217,7 @@
         },
         "responses": {
           "200": {
-            "description": "認証メールを送信しました",
+            "description": "リクエストを受け付けました。登録の有無や確認済みかに関わらず同一の応答を返します（列挙対策）",
             "content": {
               "text/plain": {
                 "schema": {
@@ -5218,42 +5228,6 @@
           },
           "400": {
             "description": "入力が検証の規則を満たしていません",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "入力されたメールアドレスのアカウントが見つかりませんでした",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "このアカウントではメール認証はもう完了しています",
             "content": {
               "application/json": {
                 "schema": {

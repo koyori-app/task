@@ -141,8 +141,7 @@ pub async fn password_change(
     let user_id = user.id;
     let password_hash = create_password_hash_async(payload.new_password).await?;
     password_reset::change_password(&state.db, user.0, password_hash).await?;
-    session.remove("user_id");
-    session.remove("issued_at_ms");
+    service::login_session::clear_login_session(&session);
     password_reset_log::password_changed(user_id);
     Ok(Json(MessageResponse {
         message: "パスワードを変更しました。再度ログインしてください。".into(),

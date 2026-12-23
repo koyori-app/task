@@ -12,6 +12,7 @@ pub struct Model {
     pub secret_enc: String,
     pub is_verified: bool,
     pub created_at: DateTimeWithTimeZone,
+    pub last_used_step: Option<i64>,
     #[sea_orm(
         belongs_to,
         from = "user_id",

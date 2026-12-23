@@ -67,7 +67,7 @@ async fn stale_secret_cannot_enable_totp() {
 
     let db = &app.state.db;
     assert!(
-        !mark_totp_verified(db, user.id, &first.secret_enc)
+        !mark_totp_verified(db, user.id, &first.secret_enc, 0)
             .await
             .expect("mark stale"),
         "入れ替わった秘密では検証済みにしない"
@@ -76,13 +76,13 @@ async fn stale_secret_cannot_enable_totp() {
 
     // 対照: 今の秘密なら 1 度だけ検証済みにできる
     assert!(
-        mark_totp_verified(db, user.id, &second.secret_enc)
+        mark_totp_verified(db, user.id, &second.secret_enc, 0)
             .await
             .expect("mark current")
     );
     assert!(credential(&app, user.id).await.expect("row").is_verified);
     assert!(
-        !mark_totp_verified(db, user.id, &second.secret_enc)
+        !mark_totp_verified(db, user.id, &second.secret_enc, 0)
             .await
             .expect("mark twice")
     );

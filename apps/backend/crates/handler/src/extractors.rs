@@ -129,7 +129,7 @@ impl AuthUser {
     ) -> Result<(), AppError> {
         self.require_session()?;
         // 失敗は `AuthError::ReauthRequired` の 1 種類だけ
-        require_recent_auth(session, state.settings.reauth_window_secs)
+        require_recent_auth(session, self.user_id, state.settings.reauth_window_secs)
             .map_err(|_| AppError::ForbiddenDetail("reauth-required".into()))
     }
 

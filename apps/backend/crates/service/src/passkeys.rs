@@ -80,34 +80,43 @@ pub fn verify_sign_counter(
 }
 
 /// 認証成功後に DB 上のパスキー行を更新する（通常認証・discoverable 認証共通）。
+/// 行を `FOR UPDATE` でロックしてからカウンターを検査・更新し、同時の認証で検査と更新が
+/// 分かれないようにする（ロックした最新の行に対して `update_credential` も行う）。
 pub async fn update_passkey_after_authentication(
     db: &impl DbConn<Conn = DatabaseConnection>,
-    stored: passkeys::Model,
-    passkey: &mut Passkey,
+    passkey_id: Uuid,
     auth_result: &AuthenticationResult,
 ) -> Result<(), AuthError> {
-    let db = db.conn();
+    let txn = db.conn().begin().await?;
+    let stored = PasskeyEntity::find_by_id(passkey_id)
+        .lock_exclusive()
+        .one(&txn)
+        .await?
+        .ok_or(AuthError::InvalidCredentials)?;
+
     verify_sign_counter(auth_result, stored.sign_count)?;
 
+    let mut passkey = model_to_passkey(&stored).map_err(AuthError::Internal)?;
     let now = Utc::now();
 
     if let Some(true) = passkey.update_credential(auth_result) {
         let (credential_id, public_key, aaguid, sign_count) =
-            passkey_to_model_fields(passkey).map_err(AuthError::Internal)?;
+            passkey_to_model_fields(&passkey).map_err(AuthError::Internal)?;
         let mut active: passkeys::ActiveModel = stored.into();
         active.credential_id = Set(credential_id);
         active.public_key = Set(public_key);
         active.aaguid = Set(aaguid);
         active.sign_count = Set(sign_count);
         active.last_used_at = Set(Some(now.into()));
-        active.update(db).await?;
+        active.update(&txn).await?;
     } else {
         let mut active: passkeys::ActiveModel = stored.into();
         active.sign_count = Set(auth_result.counter() as i64);
         active.last_used_at = Set(Some(now.into()));
-        active.update(db).await?;
+        active.update(&txn).await?;
     }
 
+    txn.commit().await?;
     Ok(())
 }
 

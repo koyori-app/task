@@ -34,7 +34,7 @@ use service::avatar::{
 };
 use service::email::normalize_email;
 use service::email_verification;
-use service::login_session::establish_login_session;
+use service::login_session::{clear_login_session, establish_login_session};
 use service::password_attempts;
 use service::reauth::mark_reauthed;
 use service::storage::StorageError;
@@ -86,7 +86,7 @@ pub async fn login(
         return Ok((StatusCode::OK, Json(response)).into_response());
     }
     // パスワードで本人と確かめたので、パスキーの追加と削除の再認証を満たす
-    mark_reauthed(&session);
+    mark_reauthed(&session, user.id);
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -205,7 +205,11 @@ pub async fn verify_email(
     summary = "認証メールの再送",
     request_body = ResendVerificationRequest,
     responses(
-        (status = 200, description = "認証メールを送信しました", body = String),
+        (
+            status = 200,
+            description = "リクエストを受け付けました。登録の有無や確認済みかに関わらず同一の応答を返します（列挙対策）",
+            body = String
+        ),
         ResendVerificationErrors,
         InvalidInputError,
     )
@@ -223,23 +227,20 @@ pub async fn resend_verification_email(
         return Err(AuthError::TooManyRequests);
     }
 
-    let user = account::find_user_by_email(&state.db, &email)
-        .await?
-        .ok_or(AuthError::UserNotFound)?;
-
-    if user.is_bot() {
-        return Err(AuthError::Forbidden);
+    // 列挙対策: 未登録・確認済み・BOT・停止中でも同じ 200 と同じ文言を返す。
+    // 確認メールを送るのは、稼働中で未確認の利用者だけにする
+    if let Some(user) = account::find_user_by_email(&state.db, &email).await?
+        && !user.is_bot()
+        && !user.is_suspended
+        && !user.email_verified
+    {
+        verification_email::enqueue(
+            state.verification_email_storage.as_ref(),
+            VerificationEmailJob::new(user.id, email.clone()),
+        )
+        .await
+        .map_err(AuthError::VerificationEmailEnqueueFailed)?;
     }
-    if user.email_verified {
-        return Err(AuthError::EmailAlreadyVerified);
-    }
-
-    verification_email::enqueue(
-        state.verification_email_storage.as_ref(),
-        VerificationEmailJob::new(user.id, email.clone()),
-    )
-    .await
-    .map_err(AuthError::VerificationEmailEnqueueFailed)?;
 
     Ok(Json(format!(
         "確認メールを再送しました（同一メールアドレスへの再送は{}秒に1回までです）。",
@@ -426,7 +427,6 @@ pub async fn logout(
     // 半認証のまま離れるセッションも終えられるように、半認証も受ける
     _user: LoggedInUser,
 ) -> Result<StatusCode, AuthError> {
-    session.remove("user_id");
-    session.remove("half_authed");
+    clear_login_session(&session);
     Ok(StatusCode::NO_CONTENT)
 }
