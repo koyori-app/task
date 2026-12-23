@@ -432,11 +432,10 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     savingProgress.set(key, saving);
     saving.pending += 1;
     saving.fields.add(field);
-    // 保存より前に始めた取得は、保存の応答より後に古い値を書きうる
-    if (queryClient.isFetching({ queryKey }) > 0) saving.refetch = true;
     return (uncertain: boolean) => {
       saving.pending -= 1;
-      if (uncertain) saving.refetch = true;
+      // 保存が終わったときに続いている取得は、確定前に読んだ古い値を後から書きうる
+      if (uncertain || queryClient.isFetching({ queryKey }) > 0) saving.refetch = true;
       if (saving.pending > 0) return;
       savingProgress.delete(key);
       if (saving.refetch || saving.fields.size > 1) {

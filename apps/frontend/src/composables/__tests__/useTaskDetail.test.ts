@@ -81,7 +81,12 @@ const {
   // 種別一覧 GET の応答。タスクの種別を選ぶ候補になる
   const typesControl: { data: unknown[] } = { data: [] };
   // タスクの GET を返さずに止め、渡された signal を控える（移ったら中断されるかを見る）
-  const taskGetControl: { hold: boolean; signals: AbortSignal[] } = { hold: false, signals: [] };
+  // releases は、止めた GET へ後から応答を返す
+  const taskGetControl: {
+    hold: boolean;
+    signals: AbortSignal[];
+    releases: ((task: Record<string, unknown>) => void)[];
+  } = { hold: false, signals: [], releases: [] };
   // 書き込みに付いた変更の ID（X-Task-Mutation-Id）。DELETE は hold で応答を止められる
   const writeControl: {
     ids: { method: string; id: string | null }[];
@@ -102,7 +107,9 @@ const {
     if (method === 'GET' && url.endsWith(`/tasks/${TASK_SEQ_KEY}`)) {
       if (taskGetControl.hold) {
         taskGetControl.signals.push(input.signal);
-        return new Promise<Response>(() => {});
+        return new Promise<Response>((resolve) => {
+          taskGetControl.releases.push((task) => resolve(jsonResponse(task)));
+        });
       }
       return jsonResponse(baseTask);
     }
@@ -283,6 +290,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
     baseTask.progress_pct = 0;
     taskGetControl.hold = false;
     taskGetControl.signals = [];
+    taskGetControl.releases = [];
     writeControl.ids = [];
     writeControl.holdDelete = false;
     resetMutationIds();
@@ -527,6 +535,51 @@ describe('useTaskDetail のキャッシュ同期', () => {
       expect(cached()?.progress_pct).toBe(100);
       expect(taskGetControl.signals[0]!.aborted).toBe(true);
       expect(taskGetControl.signals).toHaveLength(2);
+    });
+
+    const startStaleFetch = async () => {
+      const stale = { ...baseTask };
+      taskGetControl.hold = true;
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey });
+      await flushPromises();
+      expect(taskGetControl.releases).toHaveLength(1);
+      taskGetControl.hold = false;
+      return () => taskGetControl.releases[0]!(stale);
+    };
+
+    it.each([
+      ['状態', () => startStatus('status-done'), { status_id: 'status-done', progress_pct: 100 }],
+      ['進捗', () => startProgress(60), { status_id: 'status-1', progress_pct: 60 }],
+    ])('%sの保存中に始まった取得の古い値で、確定値を戻さない', async (_name, start, saved) => {
+      mountHost();
+      await flushPromises();
+      const saving = await start();
+      const releaseStale = await startStaleFetch();
+
+      Object.assign(baseTask, saved);
+      saving.resolve({ ...baseTask });
+      await flushPromises();
+      releaseStale();
+      await flushPromises();
+      expect(cached()).toMatchObject(saved);
+    });
+
+    it('重なった状態の保存の間に古い取得が届いても、全部終わったら確定値に揃える', async () => {
+      mountHost();
+      await flushPromises();
+      const first = await startStatus('status-review');
+      const last = await startStatus('status-done');
+      const releaseStale = await startStaleFetch();
+
+      const saved = { status_id: 'status-done', progress_pct: 100 };
+      Object.assign(baseTask, saved);
+      last.resolve({ ...baseTask });
+      await flushPromises();
+      releaseStale();
+      await flushPromises();
+      first.resolve({ ...baseTask, status_id: 'status-review', progress_pct: 37 });
+      await flushPromises();
+      expect(cached()).toMatchObject(saved);
     });
 
     it.each([
