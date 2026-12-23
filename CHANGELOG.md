@@ -2,6 +2,31 @@
 
 このファイルは git-cliff（cliff.toml）が生成する。手で編集しない。
 
+## [0.1.76](https://github.com/koyori-app/task/compare/v0.1.75...v0.1.76) - 2026-12-24
+
+画面の組みを新しいデザインに合わせて更新し、MCP の update_task で担当者を足し外しできるようにするとともに、認証・ログインまわりの抜けと API のエラー応答・Webhook・監査ログの不具合を直す
+
+### 機能追加
+
+- **mcp**: update_task で既存タスクの担当者を足し外しできるようにする ([TASK-818](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-818)) ([#1525](https://github.com/koyori-app/task/pull/1525))
+- MCP の親タスク変更・CLI 設定の原子的保存・担当者のまとめ引き・My Tasks の表示共通化 ([TASK-850](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-850))（[TASK-851](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-851) を解決） ([#1539](https://github.com/koyori-app/task/pull/1539))
+- **frontend**: 新しいデザインに合わせて画面の組みを更新する ([#1540](https://github.com/koyori-app/task/pull/1540))
+
+### 修正
+
+- **backend**: Webhook の受信記録を 30 日で掃除する ([TASK-427](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-427)) ([#1527](https://github.com/koyori-app/task/pull/1527))
+- **backend**: Device Token で連携解除と初回パスワード設定を呼んだときに 403 を返す ([TASK-425](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-425)) ([#1528](https://github.com/koyori-app/task/pull/1528))
+- **backend**: 一意制約違反の 409 への変換を SQLSTATE で判定する ([TASK-790](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-790)) ([#1529](https://github.com/koyori-app/task/pull/1529))
+- **github**: GitHub App が未設定のときに 503 feature-disabled を返す ([TASK-30](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-30)) ([#1530](https://github.com/koyori-app/task/pull/1530))
+- **backend**: review.finding_changed の Webhook の actor をほかのイベントと同じオブジェクトにする ([TASK-426](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-426)) ([#1532](https://github.com/koyori-app/task/pull/1532))
+- **backend**: 監査ログの action 絞り込みで % と _ を字義どおりに扱う ([TASK-773](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-773)) ([#1533](https://github.com/koyori-app/task/pull/1533))
+- **backend**: 本文が変わらないコメントの編集で編集済みにしない ([TASK-817](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-817)) ([#1534](https://github.com/koyori-app/task/pull/1534))
+- **backend**: タスク作成の担当者で空の role を 400 にし、重複は最初の指定を採用する ([TASK-815](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-815)) ([#1531](https://github.com/koyori-app/task/pull/1531))
+- **backend**: 認証・ログインまわりの抜けを直す ([TASK-844](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-844)) ([#1538](https://github.com/koyori-app/task/pull/1538))
+
+### リファクタリング
+
+- **backend**: handler から DB を直接操作できないようにする ([TASK-828](https://task.koyori.app/koyori/projects/TASK/tasks/TASK-828)) ([#1535](https://github.com/koyori-app/task/pull/1535))
 ## [0.1.75](https://github.com/koyori-app/task/compare/v0.1.74...v0.1.75) - 2026-12-22
 
 ラベル操作が重なったときのデッドロックと競合を修正し、GitHub App 連携の失敗の伝え方と API のエラー応答を整えるとともに、MCP の既定の許可リストに Hermes Agent を足す
