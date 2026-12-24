@@ -55,8 +55,6 @@ pub enum AuthError {
     InvalidVerificationToken,
     #[error("no such user")]
     UserNotFound,
-    #[error("email already verified")]
-    EmailAlreadyVerified,
     #[error("duplicate email")]
     DuplicateEmail,
     #[error("too many requests")]
@@ -150,13 +148,6 @@ impl IntoResponse for AuthError {
                 StatusCode::NOT_FOUND,
                 Json(ServerError {
                     message: "not-found".into(),
-                }),
-            )
-                .into_response(),
-            AuthError::EmailAlreadyVerified => (
-                StatusCode::CONFLICT,
-                Json(ServerError {
-                    message: "email-already-verified".into(),
                 }),
             )
                 .into_response(),

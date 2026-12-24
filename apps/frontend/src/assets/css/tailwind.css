@@ -1,4 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Google+Sans+Flex:wght@400..700&family=Noto+Sans+JP:wght@400..700&family=Noto+Sans:wght@400;500;600;700&display=swap');
 
 @import 'tailwindcss';
 @import '@koyori-app/ui-vue/style.css' layer(components);
@@ -28,12 +28,20 @@
  */
 @theme {
   --font-sans:
-    var(--koyori-emoji-narrow,) -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
-    'Helvetica Neue', 'Noto Sans', Arial, var(--koyori-emoji-font,) sans-serif, 'Apple Color Emoji',
-    'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji';
+    var(--koyori-emoji-narrow,) 'Google Sans Flex', 'Noto Sans JP', -apple-system,
+    BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', 'Noto Sans', Arial,
+    var(--koyori-emoji-font,) sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol',
+    'Noto Color Emoji';
 }
 
 @theme inline {
+  /* 見た目の試作（design trial）の面と色。値は下の :root と [data-theme='light'] に置く */
+  --color-pane: var(--pane);
+  --color-tonal: var(--tonal);
+  --color-soft: var(--soft);
+  --color-fill: var(--fill);
+  --color-fill-strong: var(--fill-strong);
+  --color-lead: var(--lead);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
   --color-sidebar-accent: var(--sidebar-accent);
   --color-sidebar: var(--sidebar);
@@ -93,6 +101,23 @@
   --priority-medium: #eab308;
   --priority-low: #6b7280;
   --priority-trivial: #9ca3af;
+
+  /*
+   * task の面と塗りの名前。色・角丸・部品の形は koyori-app/ui が持ち、ここは名前を当てるだけにする。
+   * 面の重なりは 3 段。外枠（レール・サイドバー）= surface、本文の面 = pane、その上の札・ダイアログ = surface。
+   */
+  /* 本文の面（外枠より一段沈む） */
+  --pane: var(--koyori-color-surface-sunken);
+  /* 入力欄など、面の上で一段だけ色を変える塗り */
+  --tonal: var(--koyori-color-accent-soft);
+  /* 選択中の塗り */
+  --soft: var(--koyori-color-selection);
+  /* 札・チップ・行の塗り（不透明。下の光が透けない） */
+  --fill: var(--koyori-color-fill);
+  /* fill の上に重ねるチップの塗り */
+  --fill-strong: var(--koyori-color-fill-strong);
+  /* 目を引く 1 色（選択中の線、進捗、リンク） */
+  --lead: var(--koyori-color-selection-indicator);
 }
 
 /*
@@ -102,7 +127,7 @@
 [data-theme='light'] {
   --priority-high: #ea580c;
   --priority-medium: #a16207;
-  --priority-trivial: #858b98;
+  --priority-trivial: #818794;
 }
 
 @layer base {

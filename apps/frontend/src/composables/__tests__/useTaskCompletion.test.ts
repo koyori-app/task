@@ -129,6 +129,16 @@ describe('useTaskCompletion', () => {
     ]);
   });
 
+  it('完了にすると My Tasks の一覧も取り直す', async () => {
+    const spy = vi.spyOn(queryClient, 'invalidateQueries');
+
+    await completion.completeMine(task, 'user-alpha');
+
+    expect(spy).toHaveBeenCalledWith({
+      queryKey: ['get', '/v1/tenants/{tenant_id}/users/me/tasks'],
+    });
+  });
+
   it.each([
     [409, 'task-already-done', 'タスクが完了済みです。ステータスを戻してから取り消してください'],
     [400, 'bad-request', '完了へ移せません。必須のカスタムフィールドを確認してください'],

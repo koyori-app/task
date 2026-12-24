@@ -98,6 +98,14 @@ function changeParent(parentTaskId: string | null) {
   emit('change-parent', parentTaskId);
 }
 
+/** 見出しの横の注記。完了の数は状態の is_done_state で数える */
+const countNote = computed(() => {
+  const list = subtasks.subtasks.value;
+  if (!list.length) return 'なし';
+  const doneIds = new Set(props.statuses.filter((s) => s.is_done_state).map((s) => s.id));
+  return `${list.filter((task) => doneIds.has(task.status_id)).length} / ${list.length} 完了`;
+});
+
 function openComposer() {
   if (props.parentTaskId || composerBlocked.value) return;
   adding.value = true;
@@ -115,17 +123,40 @@ function createSubtask(title: string) {
 </script>
 
 <template>
-  <div class="border-t pt-5" data-task-subtasks>
-    <div class="mb-4 flex flex-wrap items-center gap-x-2 gap-y-1" data-task-parent>
+  <section data-task-subtasks>
+    <div class="mb-1.5 flex min-h-8 items-center justify-between gap-2">
+      <div class="flex min-w-0 items-baseline gap-2">
+        <h2 class="text-sm font-semibold">サブタスク</h2>
+        <span
+          v-if="!subtasks.loading.value && !subtasks.error.value"
+          class="text-xs text-muted-foreground"
+        >
+          {{ countNote }}
+        </span>
+      </div>
+      <Button
+        v-if="!parentTaskId && !adding && !subtasks.loading.value && !subtasks.error.value"
+        type="button"
+        variant="ghost"
+        :disabled="composerBlocked"
+        label="サブタスクを追加"
+        @click="openComposer"
+      >
+        <template #icon><Plus class="size-4" aria-hidden="true" /></template>
+      </Button>
+    </div>
+
+    <!-- 親タスク。節の見出しの下に、小さな文字の行として置く -->
+    <div class="mb-2 flex flex-wrap items-center gap-x-1 gap-y-1" data-task-parent>
       <button
         v-if="parentTask"
         type="button"
-        class="flex max-w-full min-w-0 items-center gap-2 rounded px-1 py-1 text-sm text-muted-foreground transition-colors hover:bg-muted/40 hover:text-foreground"
+        class="-ml-2 flex max-w-full min-w-0 items-center gap-2 rounded-xl px-2 py-1 text-sm text-muted-foreground transition-colors hover:bg-tonal hover:text-foreground"
         @click="emit('open', parentTask!)"
       >
         <ArrowUpLeft class="size-4 shrink-0" aria-hidden="true" />
         <span class="shrink-0">親タスク</span>
-        <span class="font-mono text-xs">
+        <span class="text-xs">
           {{ taskSeqKey(projectKey, parentTask.seq_id) }}
         </span>
         <span class="truncate">{{ parentTask.title }}</span>
@@ -133,6 +164,7 @@ function createSubtask(title: string) {
       <Button
         type="button"
         variant="ghost"
+        :class="parentTask ? '' : '-ml-3'"
         :disabled="parentChangeBlocked"
         :label="parentTaskId ? '親を変更' : '親を設定'"
         @click="pickingParent = !pickingParent"
@@ -146,8 +178,8 @@ function createSubtask(title: string) {
         @click="changeParent(null)"
       />
     </div>
-    <p v-if="parentError" class="mb-4 text-xs text-destructive" role="alert">{{ parentError }}</p>
-    <p v-else-if="parentSaved" class="mb-4 text-xs text-muted-foreground" role="status">
+    <p v-if="parentError" class="mb-2 text-xs text-destructive" role="alert">{{ parentError }}</p>
+    <p v-else-if="parentSaved" class="mb-2 text-xs text-muted-foreground" role="status">
       保存しました
     </p>
     <TaskParentPicker
@@ -160,20 +192,6 @@ function createSubtask(title: string) {
       @select="changeParent"
       @cancel="pickingParent = false"
     />
-
-    <div class="mb-1 flex min-h-8 items-center justify-between gap-2">
-      <h2 class="text-sm font-medium text-muted-foreground">サブタスク</h2>
-      <Button
-        v-if="!parentTaskId && !adding && !subtasks.loading.value && !subtasks.error.value"
-        type="button"
-        variant="tertiary"
-        :disabled="composerBlocked"
-        label="サブタスクを追加"
-        @click="openComposer"
-      >
-        <template #icon><Plus class="size-4" aria-hidden="true" /></template>
-      </Button>
-    </div>
 
     <div
       v-if="subtasks.loading.value"
@@ -191,11 +209,11 @@ function createSubtask(title: string) {
     </div>
 
     <template v-else>
-      <!-- 行の区切りは行の間だけ。最後の行の下に引くと、次の節の区切りと二重になる -->
+      <!-- 行は 1 つずつ不透明な面にし、まとまりの外側の角だけ大きく丸める -->
       <ul
         v-if="subtasks.subtasks.value.length"
         ref="list"
-        class="@container divide-y divide-border/60"
+        class="detail-rows @container grid gap-0.5"
         data-task-subtask-list
       >
         <li v-for="subtask in subtasks.subtasks.value" :key="subtask.id">
@@ -222,6 +240,7 @@ function createSubtask(title: string) {
 
       <TaskSubtaskComposer
         v-if="adding"
+        class="mt-2"
         :pending="subtasks.createPending.value"
         :disabled="composerBlocked"
         :error="subtasks.createError.value"
@@ -229,5 +248,40 @@ function createSubtask(title: string) {
         @cancel="cancelComposer"
       />
     </template>
-  </div>
+  </section>
 </template>
+
+<style scoped>
+/*
+ * 詳細の中の行は、一覧と同じ行（TaskRow）を静かにしたもの。行ごとに不透明な塗りを敷き、
+ * ラベルはチップにせず色の点と文字で並べる（塗りの上に塗りを重ねない）
+ */
+.detail-rows > li {
+  border-radius: 6px;
+  background: var(--fill);
+}
+.detail-rows > li:first-child {
+  border-top-left-radius: 16px;
+  border-top-right-radius: 16px;
+}
+.detail-rows > li:last-child {
+  border-bottom-left-radius: 16px;
+  border-bottom-right-radius: 16px;
+}
+.detail-rows :deep([data-task-row]),
+.detail-rows :deep([data-task-row] > div:first-child) {
+  margin-inline: 0;
+  border-radius: inherit;
+}
+.detail-rows :deep([data-task-row] > div:first-child),
+.detail-rows :deep([data-task-row] > p) {
+  padding-inline: 14px;
+}
+.detail-rows :deep([data-task-row-label]) {
+  padding: 0;
+  background: none;
+}
+.detail-rows :deep([data-task-row-assignees] > *) {
+  border-color: var(--fill);
+}
+</style>

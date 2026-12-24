@@ -17,7 +17,7 @@ import {
   state as dndState,
 } from '@formkit/drag-and-drop';
 import { dragAndDrop } from '@formkit/drag-and-drop/vue';
-import { useEventListener } from '@vueuse/core';
+import { defaultWindow, useEventListener } from '@vueuse/core';
 import { canStartRowDrag, statusIdAt } from '@/components/tasks/task-grouped-dnd';
 import { PhCaretDown, PhPlus } from '@phosphor-icons/vue';
 import { CornerDownLeft } from '@lucide/vue';
@@ -25,6 +25,7 @@ import { PhCalendarPlus, PhFlag, PhTag } from '@phosphor-icons/vue';
 
 import { Button, Dropdown, Input, type DropdownItem } from '@koyori-app/ui-vue';
 import TaskGroupedRow from '@/components/tasks/TaskGroupedRow.vue';
+import TaskListSkeleton from '@/components/tasks/TaskListSkeleton.vue';
 import TaskSubtaskBranch from '@/components/tasks/TaskSubtaskBranch.vue';
 import type { components } from '@/generated/api';
 import type { CreateTaskInput, TaskRowField } from '@/composables/useTaskRowMutations';
@@ -392,6 +393,33 @@ onMounted(() => {
 });
 onBeforeUnmount(() => rowObserver?.disconnect());
 
+// ---- 貼り付いた見出し ----
+// 群と列の見出しは、上に貼り付いている間だけ面の色を敷く（常に敷くと、下端の光の上で四角く見える）。
+// iPad の Safari は scroll-state のクエリを持たないので、スクロールのたびに位置で測る。
+// class は Vue が描き直しで上書きするので、印は描画に使わない data 属性に付ける
+const stickyScroller = shallowRef<HTMLElement | null>(null);
+function updateStuck() {
+  const scroller = stickyScroller.value;
+  if (!scroller || !listRoot.value) return;
+  const top = scroller.getBoundingClientRect().top;
+  for (const head of listRoot.value.querySelectorAll<HTMLElement>('[data-sticky-head]')) {
+    const offset = Number.parseFloat(getComputedStyle(head).top) || 0;
+    head.toggleAttribute(
+      'data-stuck',
+      scroller.scrollTop > 0 && head.getBoundingClientRect().top <= top + offset + 0.5,
+    );
+  }
+}
+// スクロールする箱は画面の幅で替わる（狭い画面はページ全体、広い画面は一覧の中）。幅が変わるたびに探し直さないと、
+// 古い箱の scroll を待ち続けて、貼り付いた見出しに地が付かない
+function findStickyScroller() {
+  stickyScroller.value = scrollParentOf(listRoot.value);
+  updateStuck();
+}
+onMounted(findStickyScroller);
+useEventListener(defaultWindow, 'resize', findStickyScroller, { passive: true });
+useEventListener(stickyScroller, 'scroll', updateStuck, { passive: true });
+
 /**
  * 枝を mount するか。閉じたグループの中では mount しない（開閉のアニメーションは外側の枠が持つ）。
  * 明示的に開いた枝はすぐ、暗黙の枝は行が画面に入ってから
@@ -601,26 +629,34 @@ async function commitAdding(statusId: string) {
 <template>
   <div ref="listRoot" class="@container flex flex-col">
     <!-- 行の 2 段と列の切り替えは、この根の幅で決める（task-grouped-columns.ts） -->
-    <!-- 群どうしの余白も落とし先に含めるので、gap ではなく群の padding で空ける -->
+    <!--
+      群は 1 つずつ、地（pane）より一段明るい角丸の面にする。線で区切らず、面の切れ目でどこまでがどのステータスかを示す。
+      貼り付く見出しの地も、この面と同じ色にする
+    -->
     <section
       v-for="group in groups.filter(
         (g) => !hideEmptyGroups || g.isLoading || g.isError || g.total > 0,
       )"
       :key="group.status.id"
       :data-dnd-status-id="group.status.id"
-      class="pb-4 last:pb-0"
+      class="mb-3 rounded-[20px] px-2 py-1 last:mb-0"
       :class="
-        dropTargetStatusId === group.status.id &&
-        'rounded-md bg-muted/40 ring-2 ring-ring/50 ring-inset'
+        dropTargetStatusId === group.status.id
+          ? 'bg-fill ring-2 ring-ring/50 ring-inset'
+          : 'bg-background'
       "
     >
-      <div class="flex h-8 items-center gap-2">
+      <div
+        class="sticky top-0 z-20 -mx-2 flex h-8 items-center gap-2 px-2 data-stuck:bg-background"
+        data-sticky-head
+      >
         <Button
           type="button"
           variant="ghost"
           :ariaLabel="`${group.status.name} を折りたたむ`"
           :ariaExpanded="!collapsed[group.status.id]"
           :ariaControls="`task-group-${group.status.id}`"
+          class="-outline-offset-2"
           @click="toggle(group.status.id)"
         >
           <template #icon>
@@ -631,19 +667,23 @@ async function commitAdding(statusId: string) {
             />
           </template>
         </Button>
+        <!-- 名前と件数を押しても開閉する（ポインター用の広い的）。キーボードと読み上げは左のボタンが受け持つ -->
         <span
-          class="inline-flex h-5 items-center gap-1.5 rounded-md border px-2 text-[11px] font-semibold uppercase tracking-wide"
-          :style="group.status.color ? { borderColor: group.status.color } : undefined"
+          class="inline-flex h-8 cursor-pointer items-center gap-2 pr-2"
+          data-task-group-label
+          @click="toggle(group.status.id)"
         >
-          <span
-            v-if="group.status.color"
-            class="inline-block size-2 rounded-full"
-            :style="{ backgroundColor: group.status.color }"
-            aria-hidden="true"
-          />
-          {{ group.status.name }}
+          <span class="inline-flex items-center gap-2 text-sm font-semibold">
+            <span
+              v-if="group.status.color"
+              class="inline-block size-2 rounded-full"
+              :style="{ backgroundColor: group.status.color }"
+              aria-hidden="true"
+            />
+            {{ group.status.name }}
+          </span>
+          <span class="text-xs tabular-nums text-muted-foreground">{{ group.total }}</span>
         </span>
-        <span class="text-xs tabular-nums text-muted-foreground">{{ group.total }}</span>
       </div>
 
       <!--
@@ -659,9 +699,23 @@ async function commitAdding(statusId: string) {
           開閉の枠が、行の Dropdown / 担当者の一覧を切り取る。
           中の Dropdown と担当者の選択は top-layer で一覧をトップレイヤーに出す。
         -->
-        <div class="overflow-hidden">
+        <!--
+          縦だけ切る（clip）。hidden にするとスクロール領域になり、中の列の見出しが貼り付かない。
+          横を切ると、行の丸から広がる完了の波が欠ける。
+          clip はスクロール領域を作らないので、高さと幅の下限が中身のままになる。min-h-0 が無いと 0fr でも畳まれず、
+          min-w-0 が無いと、中の入力欄（縮む前の幅を持つ）に押されて行が面の右へはみ出す
+        -->
+        <div class="min-h-0 min-w-0 overflow-x-visible overflow-y-clip">
           <div :inert="collapsed[group.status.id] || undefined">
-            <div :class="[TASK_HEADER_GRID, 'border-b text-xs text-muted-foreground']">
+            <!-- 群の見出し（高さ 32px）のすぐ下に貼り付く。1px 重ねて隙間を出さない -->
+            <div
+              :class="[
+                TASK_HEADER_GRID,
+                'sticky top-[31px] z-[15] h-7 text-xs text-muted-foreground data-stuck:bg-background',
+              ]"
+              data-sticky-head
+              data-task-column-head
+            >
               <TaskListSortHeader
                 v-for="column in TASK_HEADER_COLUMNS"
                 :key="column.id"
@@ -775,12 +829,7 @@ async function commitAdding(statusId: string) {
                 @click="group.retry()"
               />
             </div>
-            <p
-              v-else-if="group.isLoading && !group.tasks.length"
-              class="px-3 py-2 text-sm text-muted-foreground"
-            >
-              読み込み中…
-            </p>
+            <TaskListSkeleton v-else-if="group.isLoading && !group.tasks.length" :rows="2" />
             <p v-else-if="!group.tasks.length" class="px-3 py-2 text-sm text-muted-foreground">
               タスクはありません
             </p>
@@ -792,10 +841,10 @@ async function commitAdding(statusId: string) {
               -->
               <div
                 v-if="addingStatusId === group.status.id"
-                class="flex flex-wrap items-center gap-2 border-b border-border/60 px-2 py-1.5"
+                class="flex flex-wrap items-center gap-2 px-2 py-1.5"
               >
                 <span
-                  class="size-4 shrink-0 rounded-full border-2 border-dashed"
+                  class="size-5 shrink-0 rounded-full border-2 border-dashed"
                   :style="group.status.color ? { borderColor: group.status.color } : undefined"
                   aria-hidden="true"
                 />

@@ -5,11 +5,11 @@
 // 連携の追加と初回のパスワードの設定は、再認証の手段を足す操作なので、それ自体が直近の本人確認を要する。
 
 use crate::common::{
-    MockGitLabUser, TestApp, current_totp_code, is_redirect, secret_from_otpauth_uri,
+    MockGitLabUser, TestApp, TestUser, current_totp_code, is_redirect, secret_from_otpauth_uri,
 };
 use crate::webauthn_integration::{soft_register_finish, webauthn_origin};
 use axum::http::StatusCode;
-use entity::users;
+use entity::{tenants, users};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait};
 use std::time::Duration;
 use webauthn_authenticator_rs::prelude::WebauthnAuthenticator;
@@ -775,4 +775,139 @@ async fn linking_the_github_app_does_not_need_a_recent_authentication() {
     assert_reauth_required(link, "sign-in provider link start after the window").await;
 
     app.cleanup_user(user.id).await;
+}
+
+/// テナントの 2FA 強制だけがあり、TOTP 未設定の利用者。ログインは半認証で止まり、
+/// TOTP の登録の完了で完全認証になる（再認証の記録は立てない経路）。
+async fn user_requiring_2fa_setup(app: &mut TestApp) -> TestUser {
+    let user = app.insert_user_default().await;
+    let tenant = app.insert_tenant_project(user.id).await;
+    let row = tenants::Entity::find_by_id(tenant.tenant_id)
+        .one(&app.state.db)
+        .await
+        .expect("load tenant")
+        .expect("tenant");
+    let mut active: tenants::ActiveModel = row.into();
+    active.require_2fa = Set(true);
+    active.update(&app.state.db).await.expect("require 2fa");
+    user
+}
+
+async fn login_and_complete_totp_setup(app: &mut TestApp, user: &TestUser) {
+    let login = app
+        .client()
+        .post(format!("{}/v1/auth/login", app.base_url))
+        .json(&serde_json::json!({ "email": user.email, "password": user.password }))
+        .send()
+        .await
+        .expect("login");
+    assert_eq!(login.status(), StatusCode::OK, "2fa setup login");
+    let body: serde_json::Value = login.json().await.expect("login json");
+    assert_eq!(body["requires_2fa_setup"], serde_json::json!(true));
+
+    let setup = app
+        .post_json_with_session("/v1/auth/2fa/totp/setup", serde_json::json!({}))
+        .await;
+    assert_eq!(setup.status(), StatusCode::OK);
+    let body: serde_json::Value = setup.json().await.expect("setup json");
+    let secret = secret_from_otpauth_uri(body["otpauth_uri"].as_str().expect("otpauth_uri"));
+    let code = current_totp_code(&secret, &app.state.settings.totp_issuer, &user.email);
+    let verify = app
+        .post_json_with_session(
+            "/v1/auth/2fa/totp/verify-setup",
+            serde_json::json!({ "code": code }),
+        )
+        .await;
+    assert_eq!(verify.status(), StatusCode::OK, "verify-setup");
+}
+
+// TASK-838: ログアウトの後に同じ cookie で別の利用者が TOTP 登録の完了でログインしても、
+// 前の利用者の再認証の記録を引き継がない。
+#[tokio::test]
+async fn logout_does_not_leave_recent_auth_for_the_next_user() {
+    let mut app = TestApp::new_with_reauth_window(WINDOW_SECS).await;
+    let user_a = app.insert_user_default().await;
+    app.login_session_no_content(&user_a.email, &user_a.password)
+        .await;
+    assert_eq!(reauth_status(&app).await["fresh"], serde_json::json!(true));
+
+    let logout = app
+        .post_json_with_session("/v1/auth/logout", serde_json::json!({}))
+        .await;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+
+    let user_b = user_requiring_2fa_setup(&mut app).await;
+    login_and_complete_totp_setup(&mut app, &user_b).await;
+
+    assert_eq!(reauth_status(&app).await["fresh"], serde_json::json!(false));
+    let start = app
+        .post_json_with_session(
+            "/v1/auth/passkeys/registration/start",
+            serde_json::json!({}),
+        )
+        .await;
+    assert_reauth_required(start, "registration start after another user's TOTP setup").await;
+
+    app.cleanup_user(user_b.id).await;
+    app.cleanup_user(user_a.id).await;
+}
+
+// TASK-838: パスワード変更と、ログアウトせずに同じ cookie で上書きログインした場合も引き継がない。
+#[tokio::test]
+async fn password_change_and_overwrite_login_do_not_leave_recent_auth() {
+    // パスワード変更
+    {
+        let mut app = TestApp::new_with_reauth_window(WINDOW_SECS).await;
+        let user_a = app.insert_user_default().await;
+        app.login_session_no_content(&user_a.email, &user_a.password)
+            .await;
+        let change = app
+            .post_json_with_session(
+                "/v1/auth/password/change",
+                serde_json::json!({
+                    "current_password": user_a.password,
+                    "new_password": "NewPassword123!",
+                }),
+            )
+            .await;
+        assert_eq!(change.status(), StatusCode::OK);
+
+        let user_b = user_requiring_2fa_setup(&mut app).await;
+        login_and_complete_totp_setup(&mut app, &user_b).await;
+
+        assert_eq!(reauth_status(&app).await["fresh"], serde_json::json!(false));
+        let start = app
+            .post_json_with_session(
+                "/v1/auth/passkeys/registration/start",
+                serde_json::json!({}),
+            )
+            .await;
+        assert_reauth_required(start, "registration start after password change").await;
+
+        app.cleanup_user(user_b.id).await;
+        app.cleanup_user(user_a.id).await;
+    }
+
+    // ログアウトせずに同じ cookie で別の利用者がログインし直す
+    {
+        let mut app = TestApp::new_with_reauth_window(WINDOW_SECS).await;
+        let user_a = app.insert_user_default().await;
+        app.login_session_no_content(&user_a.email, &user_a.password)
+            .await;
+
+        let user_b = user_requiring_2fa_setup(&mut app).await;
+        login_and_complete_totp_setup(&mut app, &user_b).await;
+
+        assert_eq!(reauth_status(&app).await["fresh"], serde_json::json!(false));
+        let start = app
+            .post_json_with_session(
+                "/v1/auth/passkeys/registration/start",
+                serde_json::json!({}),
+            )
+            .await;
+        assert_reauth_required(start, "registration start after overwrite login").await;
+
+        app.cleanup_user(user_b.id).await;
+        app.cleanup_user(user_a.id).await;
+    }
 }

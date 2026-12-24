@@ -1055,6 +1055,7 @@ dependencies = [
  "uuid",
  "webauthn-authenticator-rs",
  "webauthn-rs",
+ "webauthn-rs-proto",
  "wiremock",
  "workspace-hack",
  "yrs",

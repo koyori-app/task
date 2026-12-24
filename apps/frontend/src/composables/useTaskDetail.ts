@@ -24,7 +24,7 @@ import { trackMutation } from '@/lib/task-mutation-ids';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
 export { GET_TASK_PATH } from '@/lib/task-query';
-import { GET_TASK_PATH, fetchTask } from '@/lib/task-query';
+import { GET_TASK_PATH, MY_TASKS_PATH, fetchTask } from '@/lib/task-query';
 export const LIST_STATUSES_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/statuses' as const;
 const TASK_VISIBILITY_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/visibility' as const;
@@ -37,6 +37,7 @@ const SCHEDULE_PATH = '/v1/tenants/{tenant_id}/schedule' as const;
 /** 更新のあと、一覧のほかに自分で取り直すもの（`invalidateAfterTaskMutation`） */
 const TASK_MUTATION_PATHS = [
   TASK_SEARCH_PATH,
+  MY_TASKS_PATH,
   ACTIVITIES_PATH,
   TASK_RELATIONS_PATH,
   SCHEDULE_PATH,
@@ -46,6 +47,7 @@ const TASK_MUTATION_PATHS = [
 /** 削除のあと、一覧のほかに自分で取り直すもの（`invalidateAfterTaskDelete`） */
 const TASK_DELETE_PATHS = [
   TASK_SEARCH_PATH,
+  MY_TASKS_PATH,
   TASK_RELATIONS_PATH,
   SCHEDULE_PATH,
   UNSCHEDULED_PATH,
@@ -336,6 +338,8 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     return Promise.all([
       invalidateTaskLists(queryClient, scope, { kind: 'project' }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
+      // My Tasks は詳細をオーバーレイで開くので、閉じても一覧が古いまま残らないよう取り直す
+      queryClient.invalidateQueries({ queryKey: ['get', MY_TASKS_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', ACTIVITIES_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_PATH] }),
@@ -364,6 +368,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     return Promise.all([
       invalidateTaskLists(queryClient, scope, { kind: 'project' }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
+      queryClient.invalidateQueries({ queryKey: ['get', MY_TASKS_PATH] }),
     ]);
   }
 

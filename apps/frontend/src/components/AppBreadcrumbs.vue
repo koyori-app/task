@@ -16,7 +16,7 @@ const items = computed(() =>
 </script>
 
 <template>
-  <div class="flex h-6 min-w-0 flex-1 items-center" data-app-breadcrumbs>
+  <div class="flex h-8 min-w-0 flex-1 items-center" data-app-breadcrumbs>
     <div
       v-if="loading"
       role="status"
@@ -32,7 +32,7 @@ const items = computed(() =>
     </div>
     <!--
       koyori は折り返すが、ヘッダーの高さを保つため一列に並べ、狭い画面では横にスクロールさせる。
-      段が縮んで字が重ならぬよう、段は縮めない。
+      段が縮んで字が重ならぬよう、段は縮めない。段は同じ大きさに揃え、今の段は太字だけで示す（koyori の既定）。
     -->
     <Breadcrumb
       v-else-if="segments.length"

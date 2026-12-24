@@ -129,8 +129,8 @@ function onRequire2faChange(enabled: boolean) {
 </script>
 
 <template>
-  <div class="min-h-0 flex-1 overflow-auto">
-    <div class="mx-auto max-w-[760px] px-6 pb-14 pt-8">
+  <div class="-mx-2 min-h-0 flex-1 overflow-auto px-2">
+    <div class="mx-auto w-full max-w-5xl py-6">
       <h1 class="m-0 mb-6 text-2xl font-bold tracking-tight">セキュリティ</h1>
 
       <p

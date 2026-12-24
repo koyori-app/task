@@ -22,7 +22,7 @@ const canCreate = computed(() => isTenantAdmin(resolvedTenant.value));
 </script>
 
 <template>
-  <div class="flex flex-col gap-6 px-4 pb-10 pt-2">
+  <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 py-6">
     <div v-if="isTenantResolving" class="flex justify-center py-16">
       <Loader2 class="h-8 w-8 animate-spin text-muted-foreground" />
     </div>

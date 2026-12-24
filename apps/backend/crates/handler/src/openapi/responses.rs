@@ -244,16 +244,8 @@ pub enum OAuthErrors {
 
 #[derive(IntoResponses)]
 pub enum ResendVerificationErrors {
-    #[response(
-        status = 404,
-        description = "入力されたメールアドレスのアカウントが見つかりませんでした"
-    )]
-    NotFound(#[to_schema] ServerError),
-    #[response(
-        status = 409,
-        description = "このアカウントではメール認証はもう完了しています"
-    )]
-    Conflict(#[to_schema] ServerError),
+    // #26: メールアドレス列挙対策のため、未登録・確認済み・BOT・停止中でも同一の 200 を返す
+    // （NotFound 404 と Conflict 409 は意図的に定義しない）。
     #[response(status = 429, description = "しばらくしてから再度お試しください")]
     TooManyRequests(#[to_schema] ServerError),
     #[response(

@@ -383,12 +383,9 @@ async function deleteThread(threadId: string) {
             "
           />
 
-          <div v-if="openThread.replies.length" class="flex items-center gap-2 px-2 pt-2 pb-1">
-            <span class="shrink-0 text-xs text-muted-foreground">
-              {{ openThread.replies.length }}件の返信
-            </span>
-            <span class="h-px flex-1 bg-border" aria-hidden="true" />
-          </div>
+          <p v-if="openThread.replies.length" class="px-2 pt-2 pb-1 text-xs text-muted-foreground">
+            {{ openThread.replies.length }}件の返信
+          </p>
 
           <TaskCommentItem
             v-for="reply in openThread.replies"
@@ -470,12 +467,9 @@ async function deleteThread(threadId: string) {
             :aria-label="section.label"
             data-activity-section
           >
-            <div class="flex items-center gap-2 px-2 pt-3 pb-1">
-              <h3 class="shrink-0 text-xs font-normal text-muted-foreground">
-                {{ section.label }}
-              </h3>
-              <span class="h-px flex-1 bg-border" aria-hidden="true" />
-            </div>
+            <h3 class="px-2 pt-3 pb-1 text-xs font-normal text-muted-foreground">
+              {{ section.label }}
+            </h3>
             <ol class="flex flex-col gap-0.5">
               <li v-for="entry in section.entries" :key="entry.id">
                 <TaskActivityEntry
@@ -553,22 +547,25 @@ async function deleteThread(threadId: string) {
       </div>
     </div>
 
-    <!-- 入力欄。下端に貼り付ける。押せない操作は置かない -->
+    <!--
+      入力欄。下端に貼り付ける。押せない操作は置かない。
+      列の面と線で仕切らず、入力欄だけを浮かせる。入力欄の境界は 3:1 を保つため線を残す
+    -->
     <p
       v-if="openThread?.is_deleted"
-      class="-mx-4 mt-auto shrink-0 border-t bg-background px-4 py-3 text-sm text-muted-foreground"
+      class="-mx-4 mt-auto shrink-0 px-4 pt-3 pb-4 text-sm text-muted-foreground"
     >
       削除されたコメントには返信できません
     </p>
     <form
       v-else
-      class="-mx-4 mt-auto shrink-0 border-t bg-background px-4 py-3"
+      class="-mx-4 mt-auto shrink-0 px-4 pt-3 pb-4"
       @submit.prevent="submitDraft"
       @focusin="composerFocused = true"
       @focusout="onComposerFocusOut"
     >
       <div
-        class="rounded-lg border border-input bg-background focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring"
+        class="rounded-2xl border border-input bg-background focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ring"
       >
         <CommentEditor
           ref="composer"

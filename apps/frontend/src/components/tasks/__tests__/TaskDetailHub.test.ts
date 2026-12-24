@@ -149,11 +149,11 @@ describe('TaskDetailHub の種別', () => {
     expect(trigger.get('span[style*="background-color"]').attributes('style')).toContain('#ef4444');
   });
 
-  it('種別が無ければ「種別」と出す', () => {
+  it('種別が無ければ「未設定」と出す（名前は行の左に出ている）', () => {
     const wrapper = mountWithTaskType({ task });
 
     const trigger = wrapper.get('button[aria-label="種別"]');
-    expect(trigger.text()).toBe('種別');
+    expect(trigger.text()).toBe('未設定');
     expect(trigger.find('span[style*="background-color"]').exists()).toBe(false);
   });
 
@@ -522,6 +522,23 @@ describe('TaskDetailHub', () => {
     await deadlineInput.trigger('blur');
 
     expect(wrapper.emitted('save:soft_deadline')).toEqual([['2026-08-23']]);
+  });
+
+  // 日付の 3 行は v-for の中にあるので、文字列 ref だと配列が入りフォーカスが効かなくなる
+  it('日付の編集を開くと入力欄にフォーカスが移る', async () => {
+    const wrapper = mount(TaskDetailHub, {
+      props: {
+        task,
+        projectKey: 'TEST',
+        statuses: [],
+        statusId: task.status_id,
+      },
+      attachTo: document.body,
+    });
+
+    await wrapper.get('button[aria-label="ハード期限を編集"]').trigger('click');
+    const input = wrapper.get<HTMLInputElement>('input[aria-label="ハード期限"]');
+    expect(document.activeElement).toBe(input.element);
   });
 
   it('開始予定日は日付文字列のまま送り、期限より後なら送らずに警告する', async () => {
@@ -1405,13 +1422,15 @@ describe('TaskDetailHub の上部バーとスロット', () => {
     });
   }
 
-  it('前後のタスクへ移る矢印と ★ は無く、ID のコピー・共有・⋮ が残る', () => {
-    const topbar = mountHub().get('[data-task-detail-topbar]');
+  it('前後のタスクへ移る矢印と ★ は無く、共有・⋮ が残る。ID のコピーは題の上の行にある', () => {
+    const wrapper = mountHub();
+    const topbar = wrapper.get('[data-task-detail-topbar]');
 
     for (const label of ['前のタスク', '次のタスク', 'スター']) {
       expect(topbar.find(`button[aria-label="${label}"]`).exists()).toBe(false);
     }
-    expect(topbar.text()).toContain('TEST-1');
+    expect(topbar.text()).not.toContain('TEST-1');
+    expect(wrapper.get('[data-task-meta]').text()).toContain('TEST-1');
     expect(topbar.text()).toContain('共有');
     expect(topbar.find('button[aria-label="タスク操作"]').exists()).toBe(true);
   });
@@ -1435,7 +1454,7 @@ describe('TaskDetailHub の上部バーとスロット', () => {
     );
   });
 
-  it('meta のスロットは種別のチップと同じ行（題の上）に並ぶ', () => {
+  it('meta のスロットはタスク ID と同じ行（題の上）に並ぶ', () => {
     const wrapper = mountHub(
       { task: { ...task, task_type: taskTypes[1] } },
       { meta: '<span data-slot-meta>#231</span>' },
@@ -1444,7 +1463,7 @@ describe('TaskDetailHub の上部バーとスロット', () => {
     const meta = wrapper.get('[data-slot-meta]');
     const line = meta.element.parentElement!;
     expect(line.classList.contains('flex-wrap')).toBe(true);
-    expect(line.textContent).toContain('バグ');
+    expect(line.textContent).toContain('TEST-1');
     // 題より前にある
     const title = wrapper.get('h1').element;
     expect(

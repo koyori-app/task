@@ -7,23 +7,15 @@ import { useProjectFileUpload } from '@/composables/useProjectFileUpload';
 import type { ReactionController } from '@/composables/useReactions';
 import { useQueryClient } from '@tanstack/vue-query';
 import {
-  CalendarDays,
   Check,
   Copy,
   EllipsisVertical,
   Flag,
   Loader2,
   Pencil,
-  Percent,
-  Shapes,
-  Plus,
   ListChecks,
   SquarePen,
-  Tag,
-  Timer,
-  User,
   UserPlus,
-  Workflow,
   X,
 } from '@lucide/vue';
 import { computed, nextTick, ref, watch } from 'vue';
@@ -291,6 +283,11 @@ const uploadFile = useProjectFileUpload(
 /** 説明の入力欄が貼り付けたファイルを上げている最中か。その間は保存を止める（途中の本文を保存しない） */
 const descriptionUploading = ref(false);
 const editingControlRef = ref<HTMLElement | ComponentPublicInstance | null>(null);
+/** 日付は v-for の中にあるので、文字列 ref だと配列になる。編集中の欄だけを単体で持つ */
+function setDateControl(el: Element | ComponentPublicInstance | null, field: EditableField) {
+  if (el) editingControlRef.value = el as HTMLElement | ComponentPublicInstance;
+  else if (editingField.value === field) editingControlRef.value = null;
+}
 /** 編集に入った時点で読み込み中だった編集器。ref が付いたらフォーカスする */
 let focusWhenReady: EditableField | null = null;
 watch(editingControlRef, (control) => {
@@ -483,6 +480,7 @@ async function startEditing(field: EditableField) {
     return;
   }
   editingField.value = field;
+  editingControlRef.value = null;
   focusWhenReady = null;
   switch (field) {
     case 'title':
@@ -529,6 +527,7 @@ function focusEditingControl() {
 
 function cancelEditing() {
   editingField.value = null;
+  editingControlRef.value = null;
   draftValue.value = '';
 }
 
@@ -684,6 +683,25 @@ const PENDING_ACTIONS = [
   { label: 'チェックリストを作成', icon: ListChecks },
 ];
 
+/** 押して編集に入る値（日付・進捗）。値そのものを押し口にし、ホバーで一段だけ塗る */
+const VALUE_BUTTON =
+  '-mx-2 inline-flex min-h-8 items-center rounded-2xl px-2 font-medium transition-colors hover:bg-tonal disabled:cursor-default';
+
+type DateField = 'planned_start_on' | 'soft_deadline' | 'hard_deadline';
+
+/** 日付の 3 行。name は入力欄・編集・消去の読み上げ名に使う */
+const DATE_ROWS: { field: DateField; label: string; name: string }[] = [
+  { field: 'planned_start_on', label: '開始', name: '開始予定日' },
+  { field: 'soft_deadline', label: '目標', name: 'ソフト期限' },
+  { field: 'hard_deadline', label: '締切', name: 'ハード期限' },
+];
+
+/** 期限の残りの日数（30 日以内・過ぎた分）。開始の行には出さない */
+function dateRemaining(field: DateField) {
+  if (field === 'planned_start_on' || !props.task) return null;
+  return remainingLabel(props.task[field], today, taskDone.value);
+}
+
 const plannedStartAfterSoft = computed(() => {
   if (editingField.value !== 'planned_start_on' || !props.task?.soft_deadline) return false;
   const draft = draftValue.value.trim();
@@ -733,17 +751,13 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
       @retry="retryFailed"
     />
 
-    <div v-else-if="notFound" class="rounded-lg border p-6 text-sm text-muted-foreground">
+    <div v-else-if="notFound" class="m-6 rounded-xl bg-fill p-6 text-sm text-muted-foreground">
       タスクが見つかりません
     </div>
 
     <template v-else-if="task">
-      <!-- 上部バー: パンくず（消費側）／タスク ID ／操作 -->
       <!--
-        参照どおり、最上部から左右に割る。上部バーを全幅にすると
-        真ん中の縦線が上部バーの下からしか引けず、列が途中から始まって見える。
-      -->
-      <!--
+        参照どおり、最上部から左右に割る（左に本文、右にアクティビティの列）。
         スクロールする器はこの div。左右 2 列に割るのは lg 以上だけで、そこでは
         本文と履歴がそれぞれ内側でスクロールする（親は lg:overflow-hidden で止める）。
         lg 未満は 1 列に積むので、ここが唯一のスクロール容器になる。
@@ -758,30 +772,16 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
       >
         <div class="flex min-w-0 flex-col lg:min-h-0 lg:flex-1">
           <!--
-          上部バー。共有は対応する機能がまだ無いので disabled で置く（押せるのに何も起きない状態にはしない）。
-          右端は本文の右端にそろえる。器が閉じるボタンを重ねる間は、1 列に積む幅（lg 未満）でだけ
-          その分を空ける。2 列では閉じるボタンは右の列の上にある。
-        -->
+            上部バーは右端の操作だけ。共有は対応する機能がまだ無いので disabled で置く（押せるのに何も起きない状態にはしない）。
+            右端は本文の右端にそろえる。器が閉じるボタンを重ねる間は、1 列に積む幅（lg 未満）でだけ
+            その分を空ける。2 列では閉じるボタンは右の列の上にある。
+          -->
           <header
-            class="flex h-12 shrink-0 items-center gap-1 border-b px-3 lg:px-6"
+            class="flex h-12 shrink-0 items-center gap-1 px-3 lg:px-6"
             :class="reserveClose ? 'pr-12 lg:pr-6' : ''"
             data-task-detail-topbar
           >
             <div class="ml-auto flex items-center gap-1">
-              <Button
-                type="button"
-                variant="ghost"
-                class="mr-1"
-                :label="taskSeqKey(projectKey, task.seq_id)"
-                :ariaLabel="copyTaskIdLabel(copyState, taskSeqKey(projectKey, task.seq_id))"
-                @click="copyTaskId(taskSeqKey(projectKey, task.seq_id))"
-              >
-                <template #icon>
-                  <Check v-if="copyState === 'copied'" class="size-3.5" aria-hidden="true" />
-                  <X v-else-if="copyState === 'error'" class="size-3.5" aria-hidden="true" />
-                  <Copy v-else class="size-3.5" aria-hidden="true" />
-                </template>
-              </Button>
               <Button type="button" variant="tertiary" disabled label="共有">
                 <template #icon><UserPlus class="size-4" aria-hidden="true" /></template>
               </Button>
@@ -800,64 +800,28 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
           </header>
 
           <main
-            class="flex min-w-0 flex-col gap-5 lg:relative lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:px-6 lg:py-5"
+            class="flex min-w-0 flex-col gap-8 px-4 pt-3 pb-6 lg:relative lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:px-6"
           >
             <!--
-              題の上の行。種別のチップと、消費側が足す札（実装の PR のピル）を 1 行に並べる。
-              種別は、候補（1 件以上）を渡された消費側では選び直せる。渡されなければ名前だけを表示する。
+              題の上の小さな行。タスク ID（押すとコピー）と、消費側が足す札（実装の PR）。
+              チップにせず、題に付く文字として出す。下の余白は題に寄せる（main の gap を打ち消す）
             -->
-            <div class="flex flex-col gap-1" data-task-meta>
-              <div class="flex flex-wrap items-center gap-2 empty:hidden">
-                <Dropdown
-                  v-if="projectTaskTypes?.length"
-                  top-layer
-                  variant="tertiary"
-                  label="種別"
-                  :icon="null"
-                  :disabled="taskTypeUpdating"
-                  :items="taskTypeItems"
-                  :on-select="
-                    (value: string) =>
-                      emit('change:task_type', value === NO_TASK_TYPE ? null : value)
-                  "
-                >
-                  <template #trigger>
-                    <span
-                      class="flex items-center gap-1.5 text-xs"
-                      :class="task.task_type ? '' : 'text-muted-foreground'"
-                    >
-                      <span
-                        v-if="task.task_type"
-                        class="size-2 shrink-0 rounded-full"
-                        :style="{ backgroundColor: task.task_type.color }"
-                        aria-hidden="true"
-                      />
-                      <Shapes v-else class="size-3.5" aria-hidden="true" />
-                      <span class="truncate">{{ task.task_type?.name ?? '種別' }}</span>
-                    </span>
-                  </template>
-                </Dropdown>
-                <span
-                  v-else-if="task.task_type"
-                  class="inline-flex h-7 w-fit items-center gap-1.5 rounded-md border px-2 text-xs"
-                >
-                  <span
-                    class="size-2 shrink-0 rounded-full"
-                    :style="{ backgroundColor: task.task_type.color }"
-                    aria-hidden="true"
-                  />
-                  {{ task.task_type.name }}
-                </span>
-                <slot name="meta" />
-              </div>
-              <p v-if="taskTypeError" class="text-xs text-destructive">{{ taskTypeError }}</p>
-              <p
-                v-else-if="savedField === 'task_type'"
-                role="status"
-                class="text-xs text-muted-foreground"
+            <div
+              class="-mb-6 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-muted-foreground"
+              data-task-meta
+            >
+              <button
+                type="button"
+                class="inline-flex min-h-8 items-center gap-1.5 rounded-md font-medium transition-colors hover:text-foreground"
+                :aria-label="copyTaskIdLabel(copyState, taskSeqKey(projectKey, task.seq_id))"
+                @click="copyTaskId(taskSeqKey(projectKey, task.seq_id))"
               >
-                保存しました
-              </p>
+                {{ taskSeqKey(projectKey, task.seq_id) }}
+                <Check v-if="copyState === 'copied'" class="size-3.5" aria-hidden="true" />
+                <X v-else-if="copyState === 'error'" class="size-3.5" aria-hidden="true" />
+                <Copy v-else class="size-3.5" aria-hidden="true" />
+              </button>
+              <slot name="meta" />
             </div>
 
             <div>
@@ -865,7 +829,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                 <Input
                   ref="editingControlRef"
                   data-editing="title"
-                  class="font-semibold [--koyori-font-size-sm:1.5rem]"
+                  class="[--koyori-font-size-sm:2rem]"
                   :disabled="isFieldUpdating('title')"
                   aria-label="タイトル"
                   :value="draftValue"
@@ -877,16 +841,16 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
               <button
                 v-else
                 type="button"
-                class="group -mx-1 flex w-full items-start gap-2 rounded px-1 py-1 text-left transition-colors hover:bg-muted/40"
+                class="group -mx-2 flex w-full items-start gap-2 rounded-2xl px-2 text-left transition-colors hover:bg-tonal"
                 :disabled="isFieldUpdating('title')"
                 @click="startEditing('title')"
               >
                 <!-- flex の子は min-w-0 が無いと縮まず、スペースのない URL が折り返さない -->
-                <h1 class="min-w-0 text-2xl font-semibold tracking-tight break-words">
+                <h1 class="min-w-0 text-[32px] leading-[1.3] font-normal break-words">
                   {{ task.title }}
                 </h1>
                 <Pencil
-                  class="mt-1.5 size-4 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100"
+                  class="mt-3.5 size-4 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100"
                   aria-hidden="true"
                 />
               </button>
@@ -911,226 +875,281 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
             </div>
 
             <!--
-            プロパティ。参照どおり左右の列を固定する（DOM 順で折り返すと並びが崩れる）。
-            値は枠で囲わず、押せるところだけホバーで反応させる。
-          -->
-            <div class="grid grid-cols-1 gap-x-12 sm:grid-cols-2">
+              プロパティは 2 列。左に「何を・誰が」、右に「いつ・どれだけ」。列ごとに縦に積むので、
+              担当者の欄が伸びても隣の列の行は動かない（DOM 順で折り返すと並びが崩れる）。
+              塗りはステータスとラベルだけにして、ほかは文字で出す。押せる値は値そのものがボタン。
+            -->
+            <div class="-mt-3 grid grid-cols-1 items-start gap-x-8 sm:grid-cols-2">
               <div class="flex flex-col">
-                <!-- ラベルのアイコンは円にしない（値の側の「円の埋まり方」と並ぶと Backlog に見える） -->
-                <TaskPropertyRow label="ステータス" :icon="Workflow">
-                  <TaskStatusButton
-                    :statuses="statuses"
-                    :status-id="statusId"
-                    :updating="statusUpdating"
-                    :done-blocked="doneBlocked"
-                    :remaining-assignees="remainingAssignees"
-                    @update:status-id="(id) => emit('update:statusId', id)"
-                  />
-                  <p v-if="statusError" class="mt-1 text-xs text-destructive">{{ statusError }}</p>
+                <TaskPropertyRow label="ステータス">
+                  <div class="flex min-h-9 items-center">
+                    <TaskStatusButton
+                      :statuses="statuses"
+                      :status-id="statusId"
+                      :updating="statusUpdating"
+                      :done-blocked="doneBlocked"
+                      :remaining-assignees="remainingAssignees"
+                      @update:status-id="(id) => emit('update:statusId', id)"
+                    />
+                  </div>
+                  <p v-if="statusError" class="mb-1 text-xs text-destructive">{{ statusError }}</p>
                   <p
                     v-else-if="savedField === 'status_id'"
                     role="status"
-                    class="mt-1 text-xs text-muted-foreground"
+                    class="mb-1 text-xs text-muted-foreground"
                   >
                     保存しました
                   </p>
                 </TaskPropertyRow>
 
                 <!--
-                  日付は縦に 3 行（開始 / 目標 = ソフト期限 / 締切 = ハード期限）。大きさの違う文字
-                  （名前 12px・日付 14px・残り 12px）を並べるので、ベースラインでそろえる。
+                  担当者と完了条件は 1 つの欄。メンバーを渡された消費側では選び直せる。
+                  渡されなければ表示だけ。
+                -->
+                <TaskPropertyRow label="担当者">
+                  <TaskCompletionRule
+                    :task="task"
+                    :current-user-id="currentUserId"
+                    :task-done="taskDone"
+                    :updating="completionUpdating"
+                    :error="completionError"
+                    :members="members"
+                    :members-state="membersState"
+                    :assignee-updating="assigneeUpdating"
+                    :profile-href="profileHref"
+                    @toggle:assignee="(userId, checked) => emit('toggle:assignee', userId, checked)"
+                    @update:require-all="(value) => emit('update:require-all', value)"
+                    @complete="emit('complete:mine')"
+                    @reopen="emit('reopen:mine')"
+                  />
+                  <p v-if="assigneeError" class="mb-1 text-xs text-destructive">
+                    {{ assigneeError }}
+                  </p>
+                </TaskPropertyRow>
+
+                <TaskPropertyRow label="優先度">
+                  <!-- 優先度の色は旗だけに載せる。文字に載せると「中」や「高」が読めない -->
+                  <div class="flex min-h-9 items-center">
+                    <Dropdown
+                      top-layer
+                      class="-ml-3"
+                      label="優先度"
+                      :icon="null"
+                      :disabled="priorityUpdating"
+                      :items="priorityItems"
+                      :on-select="
+                        (value: string) => emit('change:priority', value as TaskDetail['priority'])
+                      "
+                    >
+                      <template #trigger>
+                        <span class="flex items-center gap-2 font-medium text-foreground">
+                          <Flag
+                            class="size-4"
+                            :style="{ color: PRIORITY_CONFIG[task.priority].color }"
+                            aria-hidden="true"
+                          />
+                          <span class="truncate">{{ PRIORITY_CONFIG[task.priority].label }}</span>
+                        </span>
+                      </template>
+                    </Dropdown>
+                  </div>
+                  <p v-if="priorityError" class="mb-1 text-xs text-destructive">
+                    {{ priorityError }}
+                  </p>
+                  <p
+                    v-else-if="savedField === 'priority'"
+                    role="status"
+                    class="mb-1 text-xs text-muted-foreground"
+                  >
+                    保存しました
+                  </p>
+                </TaskPropertyRow>
+
+                <!-- 種別は、候補（1 件以上）を渡された消費側では選び直せる。渡されなければ名前だけを表示する -->
+                <TaskPropertyRow label="種別">
+                  <div class="flex min-h-9 items-center">
+                    <Dropdown
+                      v-if="projectTaskTypes?.length"
+                      top-layer
+                      class="-ml-3"
+                      label="種別"
+                      :icon="null"
+                      :disabled="taskTypeUpdating"
+                      :items="taskTypeItems"
+                      :on-select="
+                        (value: string) =>
+                          emit('change:task_type', value === NO_TASK_TYPE ? null : value)
+                      "
+                    >
+                      <template #trigger>
+                        <span
+                          class="flex items-center gap-2"
+                          :class="task.task_type ? 'font-medium text-foreground' : ''"
+                        >
+                          <span
+                            v-if="task.task_type"
+                            class="size-2 shrink-0 rounded-full"
+                            :style="{ backgroundColor: task.task_type.color }"
+                            aria-hidden="true"
+                          />
+                          <span class="truncate">{{ task.task_type?.name ?? '未設定' }}</span>
+                        </span>
+                      </template>
+                    </Dropdown>
+                    <span v-else-if="task.task_type" class="flex items-center gap-2 font-medium">
+                      <span
+                        class="size-2 shrink-0 rounded-full"
+                        :style="{ backgroundColor: task.task_type.color }"
+                        aria-hidden="true"
+                      />
+                      {{ task.task_type.name }}
+                    </span>
+                    <span v-else class="text-muted-foreground">未設定</span>
+                  </div>
+                  <p v-if="taskTypeError" class="mb-1 text-xs text-destructive">
+                    {{ taskTypeError }}
+                  </p>
+                  <p
+                    v-else-if="savedField === 'task_type'"
+                    role="status"
+                    class="mb-1 text-xs text-muted-foreground"
+                  >
+                    保存しました
+                  </p>
+                </TaskPropertyRow>
+
+                <!--
+                  値の欄そのものを押して開く（参照）。選択済みは欄の中にチップで並べ、
+                  右の × でまとめて外す。個別に外すのはメニューの中から。
+                -->
+                <TaskPropertyRow label="ラベル" data-task-labels>
+                  <div class="flex min-h-9 items-center gap-1">
+                    <!-- 更新中は項目だけを止める。Dropdown ごと disabled にすると一覧が閉じる -->
+                    <Dropdown
+                      top-layer
+                      class="-ml-3 min-w-0 flex-1 [&>button]:w-full"
+                      label="ラベルを編集"
+                      :icon="null"
+                      :disabled="projectLabelsLoading"
+                      :items="labelSections"
+                      :empty-message="
+                        projectLabelsError ? 'ラベルを読み込めませんでした' : 'ラベルがありません'
+                      "
+                      :on-select="(id: string) => toggleLabel(id, !hasLabel(id))"
+                    >
+                      <template #trigger>
+                        <span class="flex min-w-0 flex-wrap items-center gap-1.5 text-left">
+                          <span v-if="!task.labels.length">未設定</span>
+                          <span
+                            v-for="label in task.labels"
+                            :key="label.id"
+                            class="inline-flex h-6 items-center gap-1.5 rounded-full bg-fill px-2.5 text-[13px] font-normal text-foreground"
+                          >
+                            <LabelMark :label="label" />
+                            {{ label.name }}
+                          </span>
+                        </span>
+                      </template>
+                    </Dropdown>
+
+                    <Button
+                      v-if="task.labels.length"
+                      type="button"
+                      variant="ghost"
+                      class="shrink-0"
+                      ariaLabel="ラベルをすべて外す"
+                      :disabled="labelsUpdating"
+                      @click="emit('save:label_ids', [])"
+                    >
+                      <template #icon><X class="size-4" aria-hidden="true" /></template>
+                    </Button>
+                  </div>
+                  <p v-if="labelsError" class="mb-1 text-xs text-destructive">
+                    {{ labelsError }}
+                  </p>
+                  <p
+                    v-else-if="savedField === 'labels'"
+                    role="status"
+                    class="mb-1 text-xs text-muted-foreground"
+                  >
+                    保存しました
+                  </p>
+                </TaskPropertyRow>
+              </div>
+
+              <div class="flex flex-col">
+                <!--
+                  日付は 3 行（開始 / 目標 = ソフト期限 / 締切 = ハード期限）。目標と締切は残りの日数を横に添える。
                   koyori の Input は date に max / aria-invalid を付けない。順序の食い違いは保存時に止め、
                   下の alert で知らせる。
                 -->
-                <TaskPropertyRow label="日付" :icon="CalendarDays">
-                  <div class="flex flex-col">
-                    <div
-                      class="flex min-h-8 items-baseline gap-2"
-                      data-task-date-row="planned_start_on"
+                <TaskPropertyRow
+                  v-for="row in DATE_ROWS"
+                  :key="row.field"
+                  :label="row.label"
+                  :data-task-date-row="row.field"
+                >
+                  <div v-if="editingField === row.field" class="flex min-h-9 items-center gap-1">
+                    <Input
+                      :ref="(el) => setDateControl(el, row.field)"
+                      :data-editing="row.field"
+                      type="date"
+                      class="max-w-40"
+                      :disabled="isFieldUpdating(row.field)"
+                      :aria-label="row.name"
+                      :value="draftValue"
+                      :on-value-change="(v: string) => (draftValue = v)"
+                      :on-blur="() => commitEditing(row.field)"
+                      @keydown="onEditKeydown($event, row.field)"
+                    />
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      class="shrink-0"
+                      :ariaLabel="`${row.name}を消す`"
+                      :disabled="isFieldUpdating(row.field)"
+                      @mousedown.prevent
+                      @click="clearDeadline(row.field)"
                     >
-                      <span class="w-7 shrink-0 text-xs text-muted-foreground">開始</span>
-                      <div
-                        v-if="editingField === 'planned_start_on'"
-                        class="flex items-center gap-1"
-                      >
-                        <Input
-                          ref="editingControlRef"
-                          data-editing="planned_start_on"
-                          type="date"
-                          class="max-w-40"
-                          :disabled="isFieldUpdating('planned_start_on')"
-                          aria-label="開始予定日"
-                          :value="draftValue"
-                          :on-value-change="(v: string) => (draftValue = v)"
-                          :on-blur="() => commitEditing('planned_start_on')"
-                          @keydown="onEditKeydown($event, 'planned_start_on')"
-                        />
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          class="shrink-0"
-                          ariaLabel="開始予定日を消す"
-                          :disabled="isFieldUpdating('planned_start_on')"
-                          @mousedown.prevent
-                          @click="clearDeadline('planned_start_on')"
-                        >
-                          <template #icon><X class="size-4" aria-hidden="true" /></template>
-                        </Button>
-                      </div>
-                      <template v-else>
-                        <button
-                          type="button"
-                          class="-mx-1 rounded px-1 text-sm leading-8 hover:bg-muted"
-                          :class="
-                            false
-                              ? 'text-destructive'
-                              : task.planned_start_on
-                                ? ''
-                                : 'text-muted-foreground'
-                          "
-                          aria-label="開始予定日を編集"
-                          :disabled="isFieldUpdating('planned_start_on')"
-                          @click="startEditing('planned_start_on')"
-                        >
-                          {{ formatDetailDate(task.planned_start_on, today) }}
-                        </button>
-                      </template>
-                    </div>
-                    <div
-                      class="flex min-h-8 items-baseline gap-2"
-                      data-task-date-row="soft_deadline"
-                    >
-                      <span class="w-7 shrink-0 text-xs text-muted-foreground">目標</span>
-                      <div v-if="editingField === 'soft_deadline'" class="flex items-center gap-1">
-                        <Input
-                          ref="editingControlRef"
-                          data-editing="soft_deadline"
-                          type="date"
-                          class="max-w-40"
-                          :disabled="isFieldUpdating('soft_deadline')"
-                          aria-label="ソフト期限"
-                          :value="draftValue"
-                          :on-value-change="(v: string) => (draftValue = v)"
-                          :on-blur="() => commitEditing('soft_deadline')"
-                          @keydown="onEditKeydown($event, 'soft_deadline')"
-                        />
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          class="shrink-0"
-                          ariaLabel="ソフト期限を消す"
-                          :disabled="isFieldUpdating('soft_deadline')"
-                          @mousedown.prevent
-                          @click="clearDeadline('soft_deadline')"
-                        >
-                          <template #icon><X class="size-4" aria-hidden="true" /></template>
-                        </Button>
-                      </div>
-                      <template v-else>
-                        <button
-                          type="button"
-                          class="-mx-1 rounded px-1 text-sm leading-8 hover:bg-muted"
-                          :class="
-                            remainingLabel(task.soft_deadline, today, taskDone)?.overdue
-                              ? 'text-destructive'
-                              : task.soft_deadline
-                                ? ''
-                                : 'text-muted-foreground'
-                          "
-                          aria-label="ソフト期限を編集"
-                          :disabled="isFieldUpdating('soft_deadline')"
-                          @click="startEditing('soft_deadline')"
-                        >
-                          {{ formatDetailDate(task.soft_deadline, today) }}
-                        </button>
-                        <span
-                          v-if="remainingLabel(task.soft_deadline, today, taskDone)"
-                          class="text-xs"
-                          :class="
-                            remainingLabel(task.soft_deadline, today, taskDone)?.overdue
-                              ? 'text-destructive'
-                              : 'text-muted-foreground'
-                          "
-                          data-task-date-remaining
-                        >
-                          {{ remainingLabel(task.soft_deadline, today, taskDone)?.text }}
-                        </span>
-                      </template>
-                    </div>
-                    <div
-                      class="flex min-h-8 items-baseline gap-2"
-                      data-task-date-row="hard_deadline"
-                    >
-                      <span class="w-7 shrink-0 text-xs text-muted-foreground">締切</span>
-                      <div v-if="editingField === 'hard_deadline'" class="flex items-center gap-1">
-                        <Input
-                          ref="editingControlRef"
-                          data-editing="hard_deadline"
-                          type="date"
-                          class="max-w-40"
-                          :disabled="isFieldUpdating('hard_deadline')"
-                          aria-label="ハード期限"
-                          :value="draftValue"
-                          :on-value-change="(v: string) => (draftValue = v)"
-                          :on-blur="() => commitEditing('hard_deadline')"
-                          @keydown="onEditKeydown($event, 'hard_deadline')"
-                        />
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          class="shrink-0"
-                          ariaLabel="ハード期限を消す"
-                          :disabled="isFieldUpdating('hard_deadline')"
-                          @mousedown.prevent
-                          @click="clearDeadline('hard_deadline')"
-                        >
-                          <template #icon><X class="size-4" aria-hidden="true" /></template>
-                        </Button>
-                      </div>
-                      <template v-else>
-                        <button
-                          type="button"
-                          class="-mx-1 rounded px-1 text-sm leading-8 hover:bg-muted"
-                          :class="
-                            remainingLabel(task.hard_deadline, today, taskDone)?.overdue
-                              ? 'text-destructive'
-                              : task.hard_deadline
-                                ? ''
-                                : 'text-muted-foreground'
-                          "
-                          aria-label="ハード期限を編集"
-                          :disabled="isFieldUpdating('hard_deadline')"
-                          @click="startEditing('hard_deadline')"
-                        >
-                          {{ formatDetailDate(task.hard_deadline, today) }}
-                        </button>
-                        <span
-                          v-if="remainingLabel(task.hard_deadline, today, taskDone)"
-                          class="text-xs"
-                          :class="
-                            remainingLabel(task.hard_deadline, today, taskDone)?.overdue
-                              ? 'text-destructive'
-                              : 'text-muted-foreground'
-                          "
-                          data-task-date-remaining
-                        >
-                          {{ remainingLabel(task.hard_deadline, today, taskDone)?.text }}
-                        </span>
-                      </template>
-                    </div>
+                      <template #icon><X class="size-4" aria-hidden="true" /></template>
+                    </Button>
                   </div>
-                  <p
-                    v-if="plannedStartAfterSoft"
-                    class="mt-1 text-xs text-destructive"
-                    role="alert"
-                  >
+                  <div v-else class="flex min-h-9 flex-wrap items-center gap-x-3">
+                    <button
+                      type="button"
+                      :class="[
+                        VALUE_BUTTON,
+                        dateRemaining(row.field)?.overdue
+                          ? 'text-destructive'
+                          : task[row.field]
+                            ? ''
+                            : 'font-normal text-muted-foreground',
+                      ]"
+                      :aria-label="`${row.name}を編集`"
+                      :disabled="isFieldUpdating(row.field)"
+                      @click="startEditing(row.field)"
+                    >
+                      {{ formatDetailDate(task[row.field], today) }}
+                    </button>
+                    <span
+                      v-if="dateRemaining(row.field)"
+                      class="text-xs"
+                      :class="
+                        dateRemaining(row.field)?.overdue
+                          ? 'text-destructive'
+                          : 'text-muted-foreground'
+                      "
+                      data-task-date-remaining
+                    >
+                      {{ dateRemaining(row.field)?.text }}
+                    </span>
+                  </div>
+                </TaskPropertyRow>
+                <div class="text-xs empty:hidden sm:pl-[88px]">
+                  <p v-if="plannedStartAfterSoft" class="mb-1 text-destructive" role="alert">
                     開始予定日が期限より後になっています
                   </p>
-                  <p
-                    v-else-if="deadlineOrderInvalid"
-                    class="mt-1 text-xs text-destructive"
-                    role="alert"
-                  >
+                  <p v-else-if="deadlineOrderInvalid" class="mb-1 text-destructive" role="alert">
                     {{ DEADLINE_ORDER_MESSAGE }}
                   </p>
                   <p
@@ -1139,7 +1158,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                       fieldError('soft_deadline') ||
                       fieldError('hard_deadline')
                     "
-                    class="mt-1 text-xs text-destructive"
+                    class="mb-1 text-destructive"
                   >
                     {{
                       fieldError('planned_start_on') ??
@@ -1162,157 +1181,25 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                       savedField === 'hard_deadline'
                     "
                     role="status"
-                    class="mt-1 text-xs text-muted-foreground"
+                    class="mb-1 text-muted-foreground"
                   >
                     保存しました
                   </p>
-                </TaskPropertyRow>
-
-                <TaskPropertyRow
-                  label="見積"
-                  :icon="Timer"
-                  :filled="task.estimated_minutes != null"
-                  empty-text="未設定"
-                >
-                  <span v-if="task.estimated_minutes != null" class="leading-8">
-                    {{ task.estimated_minutes }} 分
-                  </span>
-                </TaskPropertyRow>
-
-                <div data-task-labels>
-                  <TaskPropertyRow label="ラベル" :icon="Tag">
-                    <!--
-                      値の欄そのものを押して開く（参照）。選択済みは欄の中にチップで並べ、
-                      右の × でまとめて外す。個別に外すのはメニューの中から。
-                    -->
-                    <div class="flex min-h-8 items-center gap-1 rounded hover:bg-muted">
-                      <!-- 更新中は項目だけを止める。Dropdown ごと disabled にすると一覧が閉じる -->
-                      <Dropdown
-                        top-layer
-                        class="min-w-0 flex-1 [&>button]:w-full"
-                        label="ラベルを編集"
-                        :icon="null"
-                        :disabled="projectLabelsLoading"
-                        :items="labelSections"
-                        :empty-message="
-                          projectLabelsError ? 'ラベルを読み込めませんでした' : 'ラベルがありません'
-                        "
-                        :on-select="(id: string) => toggleLabel(id, !hasLabel(id))"
-                      >
-                        <template #trigger>
-                          <span
-                            class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-left"
-                          >
-                            <span v-if="!task.labels.length" class="text-muted-foreground">
-                              未設定
-                            </span>
-                            <span
-                              v-for="label in task.labels"
-                              :key="label.id"
-                              class="inline-flex items-center gap-1.5 rounded-md bg-muted px-2 py-0.5 text-xs"
-                            >
-                              <LabelMark :label="label" />
-                              {{ label.name }}
-                            </span>
-                          </span>
-                        </template>
-                      </Dropdown>
-
-                      <Button
-                        v-if="task.labels.length"
-                        type="button"
-                        variant="ghost"
-                        class="shrink-0"
-                        ariaLabel="ラベルをすべて外す"
-                        :disabled="labelsUpdating"
-                        @click="emit('save:label_ids', [])"
-                      >
-                        <template #icon><X class="size-4" aria-hidden="true" /></template>
-                      </Button>
-                    </div>
-                    <p v-if="labelsError" class="mt-1 text-xs text-destructive">
-                      {{ labelsError }}
-                    </p>
-                    <p
-                      v-else-if="savedField === 'labels'"
-                      role="status"
-                      class="mt-1 text-xs text-muted-foreground"
-                    >
-                      保存しました
-                    </p>
-                  </TaskPropertyRow>
                 </div>
-              </div>
 
-              <div class="flex flex-col">
-                <!--
-                  担当者と完了条件は 1 つの欄。メンバーを渡された消費側では選び直せる。
-                  渡されなければ表示だけ。
-                -->
-                <TaskPropertyRow label="担当者" :icon="User">
-                  <TaskCompletionRule
-                    :task="task"
-                    :current-user-id="currentUserId"
-                    :task-done="taskDone"
-                    :updating="completionUpdating"
-                    :error="completionError"
-                    :members="members"
-                    :members-state="membersState"
-                    :assignee-updating="assigneeUpdating"
-                    :profile-href="profileHref"
-                    @toggle:assignee="(userId, checked) => emit('toggle:assignee', userId, checked)"
-                    @update:require-all="(value) => emit('update:require-all', value)"
-                    @complete="emit('complete:mine')"
-                    @reopen="emit('reopen:mine')"
-                  />
-                  <p v-if="assigneeError" class="mt-1 text-xs text-destructive">
-                    {{ assigneeError }}
-                  </p>
-                </TaskPropertyRow>
-
-                <TaskPropertyRow label="優先度" :icon="Flag">
-                  <!--
-                    ステータスと同じピル + メニューで変える（#665 の native select から
-                    参照デザインへ載せ替え）。優先度の色は旗だけに載せる。文字に載せると
-                    「中」や「高」が読めない。
-                  -->
-                  <div class="flex min-h-8 items-center">
-                    <Dropdown
-                      top-layer
-                      label="優先度"
-                      :icon="null"
-                      :disabled="priorityUpdating"
-                      :items="priorityItems"
-                      :on-select="
-                        (value: string) => emit('change:priority', value as TaskDetail['priority'])
-                      "
-                    >
-                      <template #trigger>
-                        <span class="flex items-center gap-1.5">
-                          <Flag
-                            class="size-4"
-                            :style="{ color: PRIORITY_CONFIG[task.priority].color }"
-                            aria-hidden="true"
-                          />
-                          <span class="truncate">{{ PRIORITY_CONFIG[task.priority].label }}</span>
-                        </span>
-                      </template>
-                    </Dropdown>
-                  </div>
-                  <p v-if="priorityError" class="mt-1 text-xs text-destructive">
-                    {{ priorityError }}
-                  </p>
-                  <p
-                    v-else-if="savedField === 'priority'"
-                    role="status"
-                    class="mt-1 text-xs text-muted-foreground"
+                <TaskPropertyRow label="見積">
+                  <div
+                    class="flex min-h-9 items-center"
+                    :class="
+                      task.estimated_minutes == null ? 'text-muted-foreground' : 'font-medium'
+                    "
                   >
-                    保存しました
-                  </p>
+                    {{ task.estimated_minutes == null ? '未設定' : `${task.estimated_minutes} 分` }}
+                  </div>
                 </TaskPropertyRow>
 
-                <TaskPropertyRow label="進捗" :icon="Percent">
-                  <div class="flex min-h-8 items-center">
+                <TaskPropertyRow label="進捗">
+                  <div class="flex min-h-9 items-center">
                     <Input
                       v-if="editingField === 'progress_pct'"
                       ref="editingControlRef"
@@ -1331,14 +1218,24 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                     <button
                       v-else
                       type="button"
-                      class="inline-flex h-7 items-center rounded px-1.5 hover:bg-muted"
+                      :class="[VALUE_BUTTON, 'gap-2']"
+                      :aria-label="`進捗 ${formatProgressPct(task.progress_pct)} を編集`"
                       :disabled="isFieldUpdating('progress_pct')"
                       @click="startEditing('progress_pct')"
                     >
+                      <span
+                        class="relative h-1 w-14 overflow-hidden rounded-full bg-input"
+                        aria-hidden="true"
+                      >
+                        <span
+                          class="absolute inset-y-0 left-0 bg-lead"
+                          :style="{ width: `${clampProgressPct(task.progress_pct)}%` }"
+                        />
+                      </span>
                       {{ formatProgressPct(task.progress_pct) }}
                     </button>
                   </div>
-                  <p v-if="fieldError('progress_pct')" class="mt-1 text-xs text-destructive">
+                  <p v-if="fieldError('progress_pct')" class="mb-1 text-xs text-destructive">
                     {{ fieldError('progress_pct') }}
                     <Button
                       v-if="canResume('progress_pct')"
@@ -1352,7 +1249,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                   <p
                     v-else-if="savedField === 'progress_pct'"
                     role="status"
-                    class="mt-1 text-xs text-muted-foreground"
+                    class="mb-1 text-xs text-muted-foreground"
                   >
                     保存しました
                   </p>
@@ -1361,10 +1258,10 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
             </div>
 
             <!-- 説明 -->
-            <div class="border-t pt-5">
-              <div class="mb-2 flex items-center justify-between gap-2">
+            <section>
+              <div class="mb-1.5 flex min-h-8 items-center justify-between gap-2">
                 <div class="flex min-w-0 items-center gap-2">
-                  <h2 class="text-sm font-medium text-muted-foreground">説明</h2>
+                  <h2 class="text-sm font-semibold">説明</h2>
                   <TaskChecklistProgress
                     v-if="checklist"
                     :done="checklist.done"
@@ -1372,7 +1269,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                   />
                 </div>
                 <!-- 消費側の操作（ファイルを添付）を ✏ の左に並べる -->
-                <div class="flex shrink-0 items-center gap-1">
+                <div class="flex shrink-0 items-center gap-0.5">
                   <slot name="description-actions" />
                   <Button
                     v-if="editingField !== 'description' && freshDescriptionHtml"
@@ -1404,12 +1301,12 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
                 @submit="commitEditing('description')"
               />
               <!--
-              KFM 表示は非対話の div にする: 描画 HTML はリンク等の対話要素を含みうるため、
-              プレーン表示のような button で包むと入れ子の対話要素になる。編集導線は
-              上の鉛筆ボタン。freshDescriptionHtml は task.description との厳密一致を
-              照合済みで、説明が空・不一致 (stale) のときは null になり
-              下のプレーン分岐へ倒れる。
-            -->
+                KFM 表示は非対話の div にする: 描画 HTML はリンク等の対話要素を含みうるため、
+                プレーン表示のような button で包むと入れ子の対話要素になる。編集導線は
+                上の鉛筆ボタン。freshDescriptionHtml は task.description との厳密一致を
+                照合済みで、説明が空・不一致 (stale) のときは null になり
+                下のプレーン分岐へ倒れる。
+              -->
               <div
                 v-else-if="freshDescriptionHtml"
                 :class="KFM_CONTENT_CLASS"
@@ -1422,7 +1319,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
               <button
                 v-else
                 type="button"
-                class="group w-full rounded-md text-left transition-colors hover:bg-muted/40"
+                class="group -mx-2 w-[calc(100%+1rem)] rounded-xl px-2 py-1 text-left transition-colors hover:bg-tonal"
                 :disabled="isFieldUpdating('description')"
                 @click="startEditing('description')"
               >
@@ -1482,7 +1379,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
               <!-- 概要へのリアクション。説明が空の間と編集中は出さない -->
               <ReactionBar
                 v-if="reactionController && task.description && editingField !== 'description'"
-                class="mt-2"
+                class="mt-3"
                 :reactions="task.reactions"
                 can-react
                 always-show-add
@@ -1512,32 +1409,37 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
               >
                 保存しました
               </p>
-            </div>
-
-            <!-- モックのうち未対応のアクション。サブタスクは直後の main slot で実装済み -->
-            <ul class="flex flex-col gap-1">
-              <li v-for="action in PENDING_ACTIONS" :key="action.label">
-                <Button type="button" variant="ghost" class="w-full" :label="action.label" disabled>
-                  <template #icon>
-                    <component :is="action.icon" class="size-4" aria-hidden="true" />
-                  </template>
-                </Button>
-              </li>
-            </ul>
+            </section>
 
             <slot name="main" />
 
-            <p class="pb-2 text-xs text-muted-foreground">
+            <!-- モックのうち未対応のアクション。押せないので、節の下に小さく並べるだけにする -->
+            <ul class="-mt-4 flex flex-wrap gap-2">
+              <li v-for="action in PENDING_ACTIONS" :key="action.label">
+                <button
+                  type="button"
+                  class="inline-flex h-8 items-center gap-1.5 rounded-full bg-fill px-3 text-sm text-(--koyori-color-text-secondary) disabled:opacity-50"
+                  disabled
+                >
+                  <component :is="action.icon" class="size-4" aria-hidden="true" />
+                  {{ action.label }}
+                </button>
+              </li>
+            </ul>
+
+            <p class="text-xs text-muted-foreground">
               作成 {{ formatTaskDate(task.created_at) }} / 更新
               {{ formatTaskDate(task.updated_at) }}
             </p>
           </main>
         </div>
 
-        <aside class="flex min-w-0 flex-col lg:min-h-0 lg:w-[19rem] lg:shrink-0 lg:border-l">
+        <!-- 右の列は線で仕切らず、一段沈んだ面にする。面は器の縁まで広げる（内側に余白を取って札にすると、
+             閉じるボタンや見出しが二重の余白で内へ寄って窮屈に見える） -->
+        <aside class="flex min-w-0 flex-col bg-pane lg:min-h-0 lg:w-[20rem] lg:shrink-0">
           <!-- 列の見出し。左の上部バーと高さを揃える。器が閉じるボタンを重ねる間だけ、右端をその分空ける -->
           <div
-            class="flex h-12 shrink-0 items-center gap-1 border-b px-4"
+            class="flex h-12 shrink-0 items-center gap-1 px-4"
             :class="reserveClose ? 'pr-12' : ''"
             data-task-activity-heading
           >
@@ -1547,7 +1449,7 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
             </div>
           </div>
 
-          <div class="flex min-h-0 flex-1 flex-col lg:px-4 lg:pt-3">
+          <div class="flex min-h-0 flex-1 flex-col px-4">
             <slot name="sidebar" />
           </div>
         </aside>

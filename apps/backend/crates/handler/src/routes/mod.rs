@@ -230,7 +230,6 @@ mod tests {
             "remove_project_member",
             "reopen_assignee",
             "resend_invitation",
-            "resend_verification_email",
             "select_authorized_github_installation",
             "set_initial_password",
             "start_sprint",

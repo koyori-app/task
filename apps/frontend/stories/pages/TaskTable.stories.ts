@@ -1128,17 +1128,27 @@ export const ListViewRowBorders: Story = {
   decorators: [storyDecorator(listContext)],
   beforeEach: mockFetch,
   play: async ({ canvasElement }) => {
-    // 行を DnD の container で包んだとき、群の最後の行がその container の :last-child
-    // になり、行の根の last:border-b-0 の対象になって下の線が消えた。どの群の最後の
-    // 行も、ほかの行と同じく下に線を持つ。
+    // 行は区切り線を持たず、ホバーの角丸の塗りで 1 行を示す。群の最後の行だけ形が変わらないよう、
+    // どの行も同じく下に線を持たない
     const rows = () => [...canvasElement.querySelectorAll<HTMLElement>('[data-dnd-task]')];
     await waitFor(() => expect(rows().length).toBe(6));
     const widths = rows().map(
       (row) => `${row.textContent?.trim().slice(0, 8)}: ${getComputedStyle(row).borderBottomWidth}`,
     );
     await expect(widths).toEqual(
-      rows().map((row) => `${row.textContent?.trim().slice(0, 8)}: 1px`),
+      rows().map((row) => `${row.textContent?.trim().slice(0, 8)}: 0px`),
     );
+  },
+};
+
+export const ListViewEmpty: Story = {
+  name: 'List 表示のタスクなし',
+  decorators: [storyDecorator(listContext)],
+  beforeEach: () => createMockFetch({ tasks: { tasks: [], total: 0 } }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.findByText('タスクはまだありません')).resolves.toBeInTheDocument();
+    await expect(canvas.getByRole('button', { name: 'タスクを作る' })).toBeInTheDocument();
   },
 };
 

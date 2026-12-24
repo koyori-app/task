@@ -100,10 +100,9 @@ describe('TaskImplementationPullRequests', () => {
     expect(pills(wrapper)).toHaveLength(2);
     const triggers = pills(wrapper).map((pill) => pill.get('button[aria-label$="の操作"]'));
     expect(triggers.map((trigger) => trigger.text().replace(/\s+/g, ''))).toEqual([
-      'Open#231',
-      'Merged#240',
+      '#231Open',
+      '#240Merged',
     ]);
-    expect(triggers[0].get('.sr-only').text()).toBe('Open');
     expect(wrapper.text()).not.toContain('#87');
   });
 

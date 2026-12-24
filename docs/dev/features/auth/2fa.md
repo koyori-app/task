@@ -2,7 +2,7 @@
 title: 2 段階認証
 description: TOTP・リカバリーコード・テナントによる 2FA の強制。ログイン後の入力とセットアップ、テナントの強制の切り替えの画面
 status: implemented
-updated: 2026-12-16
+updated: 2026-12-22
 sidebar:
   order: 1
 ---
@@ -116,6 +116,8 @@ stateDiagram-v2
 
 試行の回数は Redis のカウンター `2fa_attempts:{user_id}` で数える。コードを検証する前に Lua スクリプトで試行を予約するので、同時リクエストでも 6 回目以降は検証まで進まず `429` になる。5 回目の失敗も `429` を返す。検証に成功するとカウンターを消す。`verify-setup`・`verify`・無効化・再生成は TOTP の検証を伴い、同じカウンターを共有する。
 
+受け付けたコードの時間ステップは、`totp_credentials.last_used_step` に記録する。許容窓のうち一致したステップを求め、`last_used_step IS NULL OR last_used_step < step` を条件にした単一の UPDATE で消費し、1 行更新できたときだけ成功とする。同じコードや過去のステップのコードは、同時に送られても 1 本しか通らず、残りは検証の失敗として `401`（`invalid-2fa-code`、5 回目の失敗は `429`）になり試行回数も増える。初回の有効化（`verify-setup`）でも、そのとき使ったステップを記録する。
+
 ### リカバリーコード
 
 リカバリーコードの規則は次のとおりである。
@@ -201,7 +203,8 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 | リカバリーコードの漏洩 | HMAC-SHA256 のハッシュのみを保存する。平文は生成時の応答でのみ返す |
 | TOTP シークレットの漏洩 | AES-256-GCM で暗号化して保存する。`otpauth` URI を返すのは `setup` の応答だけである |
 | 半認証のセッションの悪用 | `AuthUser` と `CurrentUser` と `AdminUser` が `half_authed: true` のセッションを `403` で拒否する（[認可](#認可)の節） |
-| タイミング攻撃 | リカバリーコードのハッシュの比較に `subtle` の定数時間比較を使う |
+| タイミング攻撃 | リカバリーコードのハッシュと TOTP コードの比較に `subtle` の定数時間比較を使う |
+| TOTP コードの再利用 | 受け付けた時間ステップを `totp_credentials.last_used_step` に記録し、同じか過去のステップのコードを条件付き UPDATE で 1 回だけ消費する。同時のリクエストでも 1 本しか通らない |
 
 ## データ
 
@@ -213,6 +216,7 @@ project にだけ参加しテナントに参加しないゲスト（project-only
 | `secret_enc` | TEXT | NOT NULL | AES-256-GCM で暗号化した TOTP シークレット（Base32）。形式は `base64(nonce 12 バイト + 暗号文)` |
 | `is_verified` | BOOLEAN | NOT NULL DEFAULT false | 初回コード入力で `true` になるまで有効扱いしない |
 | `created_at` | TIMESTAMPTZ | NOT NULL DEFAULT now() | |
+| `last_used_step` | BIGINT | NULL 可 | 最後に受け付けた TOTP の時間ステップ（Unix 秒を 30 で割った値）。NULL は未使用。再セットアップで秘密を置き換えると NULL に戻る |
 
 `recovery_codes` の列は次のとおりである。
 

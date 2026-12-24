@@ -114,7 +114,7 @@ pub async fn verify_2fa(
     session.set("half_authed", false);
     session.renew();
     // TOTP かリカバリーコードで本人と確かめた。登録の完了（totp_verify_setup）では立てない
-    mark_reauthed(&session);
+    mark_reauthed(&session, user.user_id);
     Ok(StatusCode::NO_CONTENT)
 }
 

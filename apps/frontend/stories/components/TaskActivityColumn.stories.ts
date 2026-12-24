@@ -129,9 +129,9 @@ export const AlignedAvatars: Story = {
     const avatarOf = (root: HTMLElement) => root.querySelector<HTMLElement>(':scope > span')!;
     const historyAvatar = avatarOf(history).getBoundingClientRect();
     const commentAvatar = avatarOf(commentEl).getBoundingClientRect();
-    // アバターの幅は 20px で、左端も同じ
-    await expect(historyAvatar.width).toBe(20);
-    await expect(commentAvatar.width).toBe(20);
+    // アバターの幅は 24px で、左端も同じ
+    await expect(historyAvatar.width).toBe(24);
+    await expect(commentAvatar.width).toBe(24);
     await expect(commentAvatar.left).toBe(historyAvatar.left);
     // 本文（アバターの隣の箱）の開始位置がそろう
     const bodyLeft = (root: HTMLElement) =>

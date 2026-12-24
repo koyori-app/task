@@ -14,7 +14,7 @@ const links = [
 </script>
 
 <template>
-  <div class="mx-auto flex w-full max-w-4xl flex-col gap-6 py-6">
+  <div class="mx-auto flex w-full max-w-5xl flex-col gap-6 py-6">
     <!-- 親レイアウトが /me の成功後だけ描画する。管理者でなければ中身は描かない（API も 403 で拒否する）。 -->
     <p v-if="!meQuery.data.value?.is_admin" role="alert" class="text-destructive text-sm">
       このページは管理者だけが利用できます。

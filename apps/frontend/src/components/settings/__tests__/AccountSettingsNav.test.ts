@@ -25,7 +25,7 @@ function mountNav(currentPath = '/settings/profile') {
 }
 
 const linkTitles = (wrapper: ReturnType<typeof mountNav>['wrapper']) =>
-  wrapper.findAll('nav > a, nav > span').map((n) => n.text());
+  wrapper.findAll('nav [data-hover-item]').map((n) => n.text());
 
 describe('AccountSettingsNav の環境設定と実験的機能', () => {
   it('「環境設定」は /settings/preferences への link になる', async () => {
@@ -67,7 +67,7 @@ describe('AccountSettingsNav の環境設定と実験的機能', () => {
     const { wrapper } = mountNav();
     await flushPromises();
 
-    const item = wrapper.findAll('nav > a').find((a) => a.text() === '通知');
+    const item = wrapper.findAll('nav a').find((a) => a.text() === '通知');
     expect(item?.attributes('href')).toBeUndefined();
     expect(item?.attributes('aria-disabled')).toBe('true');
     expect(item?.attributes('title')).toBe('未実装です');
@@ -92,7 +92,7 @@ describe('AccountSettingsNav の環境設定と実験的機能', () => {
     expect(link.text()).toBe('実験的機能');
     expect(link.find('svg').exists()).toBe(true);
     // 並びの最後で、その直前が区切り線、さらにその前が「セッション」
-    const children = [...wrapper.get('nav').element.children];
+    const children = [...wrapper.get('[data-hover-group]').element.children];
     expect(children.at(-1)).toBe(link.element);
     expect(children.at(-2)?.getAttribute('data-nav-separator')).toBe('');
     expect(children.at(-3)?.textContent?.trim()).toBe('セッション');

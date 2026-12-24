@@ -72,7 +72,7 @@ const scrollable = computed(() => others.value.length > VISIBLE_ROWS);
   <div class="flex flex-col gap-1" data-completion-rule>
     <!-- オフ: 重ねたアバター。メンバーを渡された消費側では押して選び直せる -->
     <template v-if="!requireAll">
-      <div class="flex min-h-8 items-center">
+      <div class="flex min-h-9 items-center">
         <TaskAssigneePicker
           v-if="members"
           top-layer
@@ -115,7 +115,7 @@ const scrollable = computed(() => others.value.length > VISIBLE_ROWS);
 
     <!-- オン: 1 人 1 行 -->
     <template v-else>
-      <p v-if="!task.assignees.length" class="text-xs leading-8 text-muted-foreground">
+      <p v-if="!task.assignees.length" class="text-xs leading-9 text-muted-foreground">
         担当者を設定すると、全員の完了が必要になります
       </p>
       <div v-else data-completion-assignees>
@@ -199,7 +199,7 @@ const scrollable = computed(() => others.value.length > VISIBLE_ROWS);
       </div>
     </template>
 
-    <div class="flex min-h-8 items-center justify-between gap-2">
+    <div class="flex min-h-9 items-center justify-between gap-2">
       <Switch
         label="全員の完了が必要"
         :checked="requireAll"
@@ -238,6 +238,9 @@ const scrollable = computed(() => others.value.length > VISIBLE_ROWS);
   overflow-y: auto;
   scrollbar-gutter: stable;
   mask-image: linear-gradient(to bottom, black calc(100% - 24px), transparent);
+  /* ui の共通 CSS のスクロールバーの指定（細く・色付き）を戻して、下の 8px の幅を使う */
+  scrollbar-width: auto;
+  scrollbar-color: auto;
 }
 .assignee-list.scrollable::-webkit-scrollbar {
   width: 8px;

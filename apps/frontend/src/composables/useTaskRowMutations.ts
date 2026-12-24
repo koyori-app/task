@@ -8,6 +8,7 @@ import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
+import { MY_TASKS_PATH } from '@/lib/task-query';
 import {
   invalidateTaskLists,
   LIST_TASKS_PATH,
@@ -29,6 +30,8 @@ const COMMENTS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/
 /** 1 行の更新のあと、一覧のほかに全部落とすもの */
 const ROW_EDIT_PATHS = [
   TASK_SEARCH_PATH,
+  // My Tasks は詳細をオーバーレイで開くので、担当者やサブタスクの変更も裏の一覧に反映する
+  MY_TASKS_PATH,
   GET_TASK_PATH,
   TASK_RELATIONS_PATH,
   SIMILAR_TASKS_PATH,
@@ -132,6 +135,7 @@ export function useTaskRowMutations(params: TaskRowMutationsParams) {
     return Promise.all([
       queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
+      queryClient.invalidateQueries({ queryKey: ['get', MY_TASKS_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
       queryClient.invalidateQueries({ queryKey: ['get', TASK_RELATIONS_PATH] }),
       // 詳細の「似ているタスク」の行もステータスを持つ

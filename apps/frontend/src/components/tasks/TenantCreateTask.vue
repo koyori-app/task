@@ -9,13 +9,13 @@ import { useResolvedTenantId } from '@/composables/useResolvedTenantId';
 import type { components } from '@/generated/api';
 import { useProjectsQuery } from '@/lib/api-vue-query';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
+import { MY_TASKS_PATH } from '@/lib/task-query';
 
 /**
  * テナント配下のどのページからも T でプロジェクトを選んでタスクを作る入口。
  * 画面が自前の T を持つとき（ホーム・タスク一覧・ドキュメント詳細）はそちらが優先される。
  * 選べるのはサイドバーと同じ共有プロジェクトだけ。作ったあとはその場に留まる
  */
-const MY_TASKS_PATH = '/v1/tenants/{tenant_id}/users/me/tasks' as const;
 const SCHEDULE_PATH = '/v1/tenants/{tenant_id}/schedule' as const;
 
 const pageContext = usePageContext();

@@ -524,7 +524,7 @@ async fn insert_project_in_tenant(app: &TestApp, tenant_id: Uuid) -> TestTenantP
         icon_emoji: Set(None),
         icon_url: Set(None),
         icon_storage_key: Set(None),
-        key: Set(format!("R{}", &project_id.to_string()[..8].to_uppercase())),
+        key: Set(format!("R{}", project_id.to_string()[..8].to_uppercase())),
         personal_owner_id: Set(None),
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
@@ -1988,7 +1988,7 @@ async fn github_http_integration_suite() {
             icon_storage_key: sea_orm::ActiveValue::Set(None),
             key: sea_orm::ActiveValue::Set(format!(
                 "Q{}",
-                &second_project_id.to_string()[..8].to_uppercase()
+                second_project_id.to_string()[..8].to_uppercase()
             )),
             personal_owner_id: sea_orm::ActiveValue::Set(None),
             inherit_tenant_members: sea_orm::ActiveValue::Set(true),
@@ -3151,7 +3151,7 @@ async fn insert_personal_project(
         icon_emoji: Set(None),
         icon_url: Set(None),
         icon_storage_key: Set(None),
-        key: Set(format!("ME{}", &project_id.to_string()[..8].to_uppercase())),
+        key: Set(format!("ME{}", project_id.to_string()[..8].to_uppercase())),
         personal_owner_id: Set(Some(owner_id)),
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),

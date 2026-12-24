@@ -160,7 +160,7 @@ describe('共通パンくず', () => {
       'パンくずを読み込み中',
     );
     expect(view.wrapper.text()).not.toContain(task.title);
-    expect(view.wrapper.get('[data-app-breadcrumbs]').classes()).toContain('h-6');
+    expect(view.wrapper.get('[data-app-breadcrumbs]').classes()).toContain('h-8');
     view.client.setQueryData(queryKey(GET_TASK_PATH, 'ENG-4'), {
       ...task,
       id: 'task-4',
@@ -169,7 +169,7 @@ describe('共通パンくず', () => {
     });
     await nextTick();
     expect(view.wrapper.get('[aria-current="page"]').text()).toBe('次の仕事');
-    expect(view.wrapper.get('[data-app-breadcrumbs]').classes()).toContain('h-6');
+    expect(view.wrapper.get('[data-app-breadcrumbs]').classes()).toContain('h-8');
   });
 
   it('親を待つ間は骨組み、失敗時は親の段だけを落とす', async () => {

@@ -190,7 +190,7 @@ function story(mode: Mode, light = false): Story {
       }
       // 幅は 320px。取得できたカードは全体が起点と同じ行き先へのリンクになる。「Esc で閉じる」の行は持たない
       await expect(dialog.getBoundingClientRect().width).toBe(320);
-      await expect(getComputedStyle(dialog).borderRadius).toBe('6px');
+      await expect(getComputedStyle(dialog).borderRadius).toBe('12px');
       if (mode === 'failed') await expect(card.queryByRole('link')).toBeNull();
       else await expect(card.getByRole('link')).toHaveAttribute('href', link.getAttribute('href'));
       await expect(card.queryByText(/Esc/)).toBeNull();

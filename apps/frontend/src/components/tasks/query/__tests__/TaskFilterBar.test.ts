@@ -28,9 +28,11 @@ describe('filter buttons edit the expression', () => {
   it('shows exclusions and gray active buttons', () => {
     const w = setup('-label:保留');
     expect(w.text()).toContain('ラベル: 保留以外');
-    expect(w.findAll('*').some((node) => node.classes().includes('[&>button]:bg-muted'))).toBe(
-      true,
-    );
+    expect(
+      w
+        .findAll('*')
+        .some((node) => node.classes().includes('[&>button]:[--button-background:var(--soft)]')),
+    ).toBe(true);
     w.unmount();
   });
   it('uses one due value and separate archived/subtask flags', async () => {

@@ -1118,7 +1118,7 @@ async fn assignee_operations() {
     );
 }
 
-/// 作成。担当者のうち本人には通知せず、Webhook の `assignees` は要求の順
+/// 作成。担当者の重複は初出を採用し、本人には通知せず、Webhook の `assignees` は初出の順
 #[tokio::test]
 async fn creating_a_task() {
     let fx = Fx::new().await;
@@ -1134,13 +1134,26 @@ async fn creating_a_task() {
                 "hard_deadline": "2026-12-01T09:30:00Z",
                 "label_ids": [label],
                 "assignees": [
-                    { "user_id": fx.owner.id, "role": "assignee" },
                     { "user_id": alice.id, "role": "reviewer" },
+                    { "user_id": fx.owner.id, "role": "assignee" },
+                    { "user_id": alice.id, "role": "primary" },
                 ],
             }),
             StatusCode::CREATED,
         )
         .await;
+    let created_assignees = created["assignees"].as_array().expect("assignees array");
+    assert_eq!(created_assignees.len(), 2);
+    let alice_assignee = created_assignees
+        .iter()
+        .find(|a| a["user"]["id"] == alice.id.to_string())
+        .expect("alice assignee");
+    assert_eq!(alice_assignee["role"], "reviewer");
+    let owner_assignee = created_assignees
+        .iter()
+        .find(|a| a["user"]["id"] == fx.owner.id.to_string())
+        .expect("owner assignee");
+    assert_eq!(owner_assignee["role"], "assignee");
     let task = uuid_of(&created["id"]);
     // `take` は表ごとに分けて返すので、表をまたぐ順はここで見る
     let order: Vec<String> = fx
@@ -1196,8 +1209,8 @@ async fn creating_a_task() {
                             "priority": "medium",
                             "status": "Todo",
                             "assignees": [
-                                { "user_id": fx.owner.id, "role": "assignee" },
                                 { "user_id": alice.id, "role": "reviewer" },
+                                { "user_id": fx.owner.id, "role": "assignee" },
                             ],
                             "hard_deadline": "2026-12-01T09:30:00Z",
                             "created_by": fx.owner.id,

@@ -65,7 +65,7 @@ function complete() {
       Dropdown のトリガーは自分の文字色を持つので、色は名前の要素に直に当てる。
     -->
     <div
-      class="inline-flex h-7 max-w-48 min-w-0 items-center rounded-md text-foreground"
+      class="inline-flex h-7 max-w-48 min-w-0 items-center rounded-full text-foreground"
       :style="{
         backgroundColor: current
           ? `color-mix(in srgb, ${current.color} 16%, transparent)`
@@ -101,7 +101,7 @@ function complete() {
       <Tooltip v-if="doneBlocked" :id="tooltipId" :content="blockedReason">
         <button
           type="button"
-          class="inline-flex size-8 shrink-0 cursor-not-allowed items-center justify-center rounded-md border text-muted-foreground opacity-50"
+          class="inline-flex size-8 shrink-0 cursor-not-allowed items-center justify-center rounded-full border text-muted-foreground opacity-50"
           :aria-label="`${doneStatus.name} にする（完了）`"
           aria-disabled="true"
           data-task-status-done
@@ -113,7 +113,7 @@ function complete() {
       <button
         v-else
         type="button"
-        class="inline-flex size-8 shrink-0 items-center justify-center rounded-md border text-muted-foreground transition-colors hover:border-transparent hover:bg-[var(--koyori-color-success)] hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50"
+        class="inline-flex size-8 shrink-0 items-center justify-center rounded-full border text-muted-foreground transition-colors hover:border-transparent hover:bg-[var(--koyori-color-success)] hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50"
         :aria-label="`${doneStatus.name} にする（完了）`"
         :disabled="updating"
         data-task-status-done

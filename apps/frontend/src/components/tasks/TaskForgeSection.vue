@@ -124,12 +124,17 @@ const now = useNow();
 </script>
 
 <template>
-  <section class="border-t pt-5" aria-label="リポジトリ" data-task-forge-section>
-    <div class="mb-1 flex min-h-8 items-center justify-between gap-2">
-      <h2 class="text-sm font-semibold">リポジトリ</h2>
+  <section aria-label="リポジトリ" data-task-forge-section>
+    <div class="mb-1.5 flex min-h-8 items-center justify-between gap-2">
+      <div class="flex min-w-0 items-baseline gap-2">
+        <h2 class="text-sm font-semibold">リポジトリ</h2>
+        <span v-if="forgeQuery.isSuccess.value" class="text-xs text-muted-foreground">
+          {{ pullRequests.length ? `PR ${pullRequests.length} 件` : 'なし' }}
+        </span>
+      </div>
       <Button
         type="button"
-        variant="tertiary"
+        variant="ghost"
         :disabled="notConnected"
         :aria-describedby="notConnected ? 'forge-link-disabled-reason' : undefined"
         label="PR をリンク"
@@ -178,11 +183,12 @@ const now = useNow();
         />
 
         <TabPanel value="pull_requests">
-          <ul v-if="pullRequests.length" class="divide-y divide-border/60">
+          <!-- 行は 1 つずつ不透明な面にし、まとまりの外側の角だけ大きく丸める -->
+          <ul v-if="pullRequests.length" class="grid gap-0.5">
             <li
               v-for="pr in pullRequests"
               :key="pr.id"
-              class="flex min-h-12 items-center gap-2 py-1.5 text-sm"
+              class="flex min-h-14 items-center gap-3 rounded-[6px] bg-fill px-3.5 py-1.5 text-sm first:rounded-t-2xl last:rounded-b-2xl"
               data-forge-pull-request
             >
               <component
@@ -249,11 +255,11 @@ const now = useNow();
         </TabPanel>
 
         <TabPanel value="commits">
-          <ul v-if="commits.length" class="divide-y divide-border/60">
+          <ul v-if="commits.length" class="grid gap-0.5">
             <li
               v-for="commit in commits"
               :key="commit.id"
-              class="flex min-h-12 items-center gap-2 py-1.5 text-sm"
+              class="flex min-h-14 items-center gap-3 rounded-[6px] bg-fill px-3.5 py-1.5 text-sm first:rounded-t-2xl last:rounded-b-2xl"
               data-forge-commit
             >
               <GitCommitHorizontal

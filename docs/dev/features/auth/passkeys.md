@@ -2,7 +2,7 @@
 title: パスキー認証
 description: WebAuthn/FIDO2 によるパスワードなしのログインと、認証手段の追加
 status: partial
-updated: 2026-12-16
+updated: 2026-12-22
 sidebar:
   order: 3
 ---
@@ -57,6 +57,8 @@ sequenceDiagram
 
 セッションなしでパスキーだけでログインできる。`start` が発行した `challenge_id` を `finish` に渡して、Redis のチャレンジの状態と対応づける。
 
+`authentication/start` は認証なしで呼べるので、接続元（クライアント IP）ごとに 60 秒あたり 30 回の回数制限をかける。利用者の検索と Redis へのチャレンジ保存より前に判定し、超えたら登録の有無によらず `429`（`too-many-requests`）を返してチャレンジを保存しない。
+
 ```mermaid
 sequenceDiagram
     participant F as ブラウザ
@@ -70,9 +72,9 @@ sequenceDiagram
     F->>F: navigator.credentials.get
     F->>B: POST /v1/auth/passkeys/authentication/finish
     B->>R: チャレンジの状態を取り出して削除
-    B->>D: credential_id で passkeys と利用者を取得
-    B->>B: 署名と sign_count を検証
-    B->>D: sign_count と last_used_at を更新
+    B->>D: credential_id で passkeys を取得
+    B->>B: 署名を検証し、行ロックの下で sign_count と last_used_at を検査・更新
+    B->>D: 利用者を取得してメール確認・停止・BOT を判定
     B->>B: セッションを発行（2FA なし）
     B-->>F: 204
 ```
@@ -87,6 +89,10 @@ sequenceDiagram
 | カウンターが非ゼロからゼロに戻った | `401`（`possible-credential-clone`） |
 | 凍結済みの利用者 | `403`（`account-suspended`） |
 | 署名の検証に失敗 | `400`（`webauthn-error`） |
+
+`authentication/finish` は、メール指定の経路も discoverable の経路も、WebAuthn の署名の検証と `sign_count` の検査・更新を通った後に、利用者のメール確認・停止・BOT の状態を判定する。そのため、署名の検証に失敗した応答は利用者の状態によらず `400`（`webauthn-error`）になり、停止中かどうかは秘密鍵を持つ本人が正しく署名して初めて `403` として分かる。
+
+`sign_count` の検査と更新は、`passkeys` の行を `FOR UPDATE` でロックした同一トランザクション内で行う。同じ credential で同時に認証が来ても直列になり、カウンターが同値または逆行する側は `401` で拒否される。
 
 ### Conditional UI
 
@@ -124,7 +130,7 @@ sequenceDiagram
 
 有効期間は 300 秒で、環境変数 `REAUTH_WINDOW_SECS` で変える。満たさなければ `403`（`reauth-required`）を返す。`registration/finish` は、start の後に期間が過ぎたら同じ `403` を返し、登録のロックを放す。
 
-本人確認をした時刻は、セッションの `reauthed_at_ms` に持つ。時刻を立てるのは、資格情報で本人と確かめた次の場合だけである。
+本人確認をした時刻は、セッションの `reauthed_at_ms` に、その利用者の ID `reauthed_user_id` と組にして持つ。判定では、セッションの `user_id` と `reauthed_user_id` が一致するときだけ有効とする。ログインのセッションを確立するとき（`establish_login_session`・`establish_full_session`）は前のログインの再認証の記録を必ず消し、ログアウトとパスワード変更ではセッションの全データを消す（OAuth の開始待ちも含む）。時刻を立てるのは、資格情報で本人と確かめた次の場合だけである。
 
 | 立てる | 立てない |
 |---|---|

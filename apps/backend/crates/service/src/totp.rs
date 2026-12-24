@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
@@ -12,7 +13,9 @@ use image::Luma;
 use qrcode::QrCode;
 use redis::Script;
 use sea_orm::prelude::{Expr, Uuid};
+use sea_orm::sea_query::Condition;
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter};
+use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, Secret, TOTP};
 
 use crate::auth::{AuthError, create_personal_token_hash};
@@ -104,14 +107,76 @@ pub fn build_totp(secret_base32: &str, issuer: &str, account: &str) -> Result<TO
     .map_err(|e| AuthError::Internal(anyhow::anyhow!("totp init: {e}")))
 }
 
+/// 許容窓（現在 ± `skew` ステップ）のうち、`code` に一致した時間ステップを返す。
+/// 窓の全候補を定数時間で比べる（一致した位置で早期に抜けない）。
+pub fn matched_totp_step_at(
+    secret_base32: &str,
+    issuer: &str,
+    account: &str,
+    code: &str,
+    now_secs: u64,
+) -> Result<Option<i64>, AuthError> {
+    let totp = build_totp(secret_base32, issuer, account)?;
+    let current_step = (now_secs / totp.step) as i64;
+    let skew = totp.skew as i64;
+    let mut matched = None;
+    for step in (current_step - skew).max(0)..=(current_step + skew) {
+        let candidate = totp.generate((step as u64) * totp.step);
+        let eq: bool = code.as_bytes().ct_eq(candidate.as_bytes()).into();
+        if eq {
+            matched = Some(step);
+        }
+    }
+    Ok(matched)
+}
+
+/// [`matched_totp_step_at`] の現在時刻版。
+pub fn matched_totp_step(
+    secret_base32: &str,
+    issuer: &str,
+    account: &str,
+    code: &str,
+) -> Result<Option<i64>, AuthError> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    matched_totp_step_at(secret_base32, issuer, account, code, now_secs)
+}
+
 pub fn verify_totp_code(
     secret_base32: &str,
     issuer: &str,
     account: &str,
     code: &str,
 ) -> Result<bool, AuthError> {
-    let totp = build_totp(secret_base32, issuer, account)?;
-    Ok(totp.check_current(code).unwrap_or(false))
+    Ok(matched_totp_step(secret_base32, issuer, account, code)?.is_some())
+}
+
+/// 検証済みの行の使用済みステップを `step` に進める（`last_used_step` が NULL か `step` より小さいときだけ）。
+/// 1 行更新できたときだけ `true`（同時リクエストでも同じステップは 1 回だけ消費される）。
+pub async fn consume_totp_step<C: ConnectionTrait>(
+    db: &C,
+    user_id: Uuid,
+    secret_enc: &str,
+    step: i64,
+) -> Result<bool, DbErr> {
+    let result = totp_credentials::Entity::update_many()
+        .col_expr(
+            totp_credentials::Column::LastUsedStep,
+            Expr::value(Some(step)),
+        )
+        .filter(totp_credentials::Column::UserId.eq(user_id))
+        .filter(totp_credentials::Column::SecretEnc.eq(secret_enc))
+        .filter(totp_credentials::Column::IsVerified.eq(true))
+        .filter(
+            Condition::any()
+                .add(totp_credentials::Column::LastUsedStep.is_null())
+                .add(totp_credentials::Column::LastUsedStep.lt(step)),
+        )
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected == 1)
 }
 
 pub fn otpauth_uri(secret_base32: &str, issuer: &str, account: &str) -> Result<String, AuthError> {
@@ -229,7 +294,8 @@ pub async fn replace_unverified_totp_secret<C: ConnectionTrait>(
         "INSERT INTO totp_credentials (user_id, secret_enc, is_verified, created_at) \
          VALUES (?, ?, false, ?) \
          ON CONFLICT (user_id) DO UPDATE \
-         SET secret_enc = EXCLUDED.secret_enc, created_at = EXCLUDED.created_at \
+         SET secret_enc = EXCLUDED.secret_enc, created_at = EXCLUDED.created_at, \
+             last_used_step = NULL \
          WHERE totp_credentials.is_verified = false",
         vec![
             user_id.into(),
@@ -246,9 +312,14 @@ pub async fn mark_totp_verified<C: ConnectionTrait>(
     db: &C,
     user_id: Uuid,
     secret_enc: &str,
+    last_used_step: i64,
 ) -> Result<bool, DbErr> {
     let result = totp_credentials::Entity::update_many()
         .col_expr(totp_credentials::Column::IsVerified, Expr::value(true))
+        .col_expr(
+            totp_credentials::Column::LastUsedStep,
+            Expr::value(Some(last_used_step)),
+        )
         .filter(totp_credentials::Column::UserId.eq(user_id))
         .filter(totp_credentials::Column::SecretEnc.eq(secret_enc))
         .filter(totp_credentials::Column::IsVerified.eq(false))
@@ -294,6 +365,37 @@ mod tests {
         let valid = totp.generate_current().expect("current code");
         assert!(verify_totp_code(&secret, "TaskApp", "user@example.com", &valid).unwrap());
         assert!(!verify_totp_code(&secret, "TaskApp", "user@example.com", "000000").unwrap());
+    }
+
+    #[test]
+    fn matched_totp_step_at_accepts_only_the_skew_window() {
+        let secret = generate_totp_secret_base32().expect("secret");
+        let totp = build_totp(&secret, "TaskApp", "user@example.com").expect("totp");
+        let now_secs = 1_800_000_000u64;
+        let current = (now_secs / totp.step) as i64;
+        for offset in [-1i64, 0, 1] {
+            let step = current + offset;
+            let code = totp.generate((step as u64) * totp.step);
+            assert_eq!(
+                matched_totp_step_at(&secret, "TaskApp", "user@example.com", &code, now_secs)
+                    .unwrap(),
+                Some(step)
+            );
+        }
+        for offset in [-2i64, 2] {
+            let step = current + offset;
+            let code = totp.generate((step as u64) * totp.step);
+            assert_eq!(
+                matched_totp_step_at(&secret, "TaskApp", "user@example.com", &code, now_secs)
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            matched_totp_step_at(&secret, "TaskApp", "user@example.com", "000000", now_secs)
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
