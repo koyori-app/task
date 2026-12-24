@@ -21,7 +21,7 @@ use entity::webhooks::WebhookFormat;
 use entity::{webhook_deliveries, webhooks};
 use service::webhooks::{
     MAX_ATTEMPTS, MAX_FAILURE_STREAK, backoff, decrypt_secret, discord_message_with_mentions,
-    resolve_url, review_discord_mentions, sign,
+    resolve_url, review_discord_mentions, sign, sign_delivery,
 };
 
 use crate::JobState;
@@ -200,11 +200,12 @@ async fn send(
     let client = delivery_client(&url, &addresses)
         .map_err(|e| format!("build client: {}", e.without_url()))?;
 
+    let delivery_id = delivery.id.to_string();
     let mut request = client
         .post(url)
         .header("Content-Type", "application/json")
         .header("X-Task-Event", &delivery.event)
-        .header("X-Task-Delivery", delivery.id.to_string());
+        .header("X-Task-Delivery", &delivery_id);
     let body = if webhook.format == WebhookFormat::Discord {
         let mentions = review_discord_mentions(
             &state.db,
@@ -228,7 +229,15 @@ async fn send(
     if webhook.format != WebhookFormat::Discord {
         let secret = decrypt_secret(&state.settings, &webhook.secret_enc)
             .map_err(|e| format!("decrypt secret: {e}"))?;
-        request = request.header("X-Task-Signature", sign(&secret, &body));
+        // 再試行を受け手が「古い」と捨てないよう、送るたびに取り直す
+        let timestamp = chrono::Utc::now().timestamp();
+        request = request
+            .header("X-Task-Timestamp", timestamp)
+            .header("X-Task-Signature", sign(&secret, &body))
+            .header(
+                "X-Task-Signature-V2",
+                sign_delivery(&secret, &delivery_id, timestamp, &body),
+            );
     }
 
     let response = request

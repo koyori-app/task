@@ -520,6 +520,8 @@ mod tests {
             "https://10.0.0.1/",
             "https://169.254.169.254/",
             "https://[::1]/",
+            "https://[64:ff9b:1::a9fe:a9fe]/",
+            "https://[2002:a00:1::]/",
             // 443 以外のポートは名前解決の前に拒否する（リダイレクト先でポートを探らせない）
             "https://example.com:8443/favicon.ico",
             "https://example.com:80/",
