@@ -5,13 +5,14 @@ use std::collections::HashMap;
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter,
+    QueryFilter, TransactionTrait,
 };
 use uuid::Uuid;
 
 use crate::audit::AuditOrigin;
 use crate::auth::AuthError;
-use crate::avatar::lock_user;
+use crate::avatar::{delete_avatar_object, lock_user};
+use crate::storage::StorageBackend;
 use common::db::{is_postgres_unique_violation, with_transaction};
 use common::error::AppError;
 use entity::{system_settings, users};
@@ -228,46 +229,63 @@ pub async fn update_profile(
     .await
 }
 
-/// アップロード済みの画像をアバターにする。戻り値の 2 つ目は、呼び出し側が消す古い画像のキー。
+/// アップロード済みの画像をアバターにし、使われなくなった画像を消す。
 pub async fn set_avatar(
     db: &impl DbConn<Conn = DatabaseConnection>,
+    storage: &dyn StorageBackend,
     user_id: Uuid,
     new_url: String,
     new_key: String,
     origin: AuditOrigin,
-) -> Result<(users::Model, Option<String>), AppError> {
+) -> Result<users::Model, AppError> {
     let db = db.conn();
-    with_transaction::<_, AppError, _>(db, move |txn| {
-        Box::pin(async move {
-            // 同時の書き込みの確定を待ってから読み、その時点のキーを古いキーとして消す
-            let current = lock_user(txn, user_id).await?.ok_or(AppError::NotFound)?;
-            let old_key = current.avatar_storage_key.clone();
-            let mut active: users::ActiveModel = current.into();
-            active.avatar_url = Set(Some(new_url));
-            active.avatar_storage_key = Set(Some(new_key));
-            let updated = active.update(txn).await?;
-            // update_me と同じ形にして、監査ログの読み手が経路で分岐しなくて済むようにする
-            crate::audit::record(
-                txn,
-                user_id,
-                "user.profile.update",
-                "user",
-                &user_id.to_string(),
-                None,
-                Some(serde_json::json!({
-                    "changed_fields": ["avatar_url"],
-                    "username": {
-                        "before": updated.username.clone(),
-                        "after": updated.username.clone(),
-                    },
-                })),
-                origin,
-            )
-            .await?;
-            Ok((updated, old_key))
-        })
-    })
-    .await
+    let staged = async {
+        let txn = db.begin().await?;
+        // 同時の書き込みの確定を待ってから読み、その時点のキーを古いキーとして消す
+        let current = lock_user(&txn, user_id).await?.ok_or(AppError::NotFound)?;
+        // 認証の後に停止・強制削除された利用者の行に、画像を付け直さない
+        if current.is_suspended {
+            return Err(AppError::Forbidden);
+        }
+        let old_key = current.avatar_storage_key.clone();
+        let mut active: users::ActiveModel = current.into();
+        active.avatar_url = Set(Some(new_url));
+        active.avatar_storage_key = Set(Some(new_key.clone()));
+        let updated = active.update(&txn).await?;
+        // update_me と同じ形にして、監査ログの読み手が経路で分岐しなくて済むようにする
+        crate::audit::record(
+            &txn,
+            user_id,
+            "user.profile.update",
+            "user",
+            &user_id.to_string(),
+            None,
+            Some(serde_json::json!({
+                "changed_fields": ["avatar_url"],
+                "username": {
+                    "before": updated.username.clone(),
+                    "after": updated.username.clone(),
+                },
+            })),
+            origin,
+        )
+        .await?;
+        Ok::<_, AppError>((txn, updated, old_key))
+    }
+    .await;
+    let (txn, updated, old_key) = match staged {
+        Ok(staged) => staged,
+        Err(error) => {
+            delete_avatar_object(storage, &new_key).await;
+            return Err(error);
+        }
+    };
+    // COMMIT の結果が不明な場合、新旧どちらの画像が現用か判定できない。
+    txn.commit().await?;
+    if let Some(key) = old_key {
+        delete_avatar_object(storage, &key).await;
+    }
+    Ok(updated)
 }
 
 /// 編集者の ID を利用者の概要にする。消えた利用者は落とす

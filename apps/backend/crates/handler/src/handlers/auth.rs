@@ -372,7 +372,7 @@ pub async fn upload_avatar(
 
     let key = new_avatar_key(ext);
     let len = bytes.len() as u64;
-    state
+    if let Err(e) = state
         .storage
         .upload(
             &key,
@@ -381,31 +381,22 @@ pub async fn upload_avatar(
             mime,
         )
         .await
-        .map_err(|e| AppError::Internal(e.into()))?;
+    {
+        // 途中まで書かれた画像を残さない
+        delete_avatar_object(state.storage.as_ref(), &key).await;
+        return Err(AppError::Internal(e.into()));
+    }
 
-    let user_id = user.0.id;
     let new_url = avatar_public_url(&state.oauth_settings.app_base_url, &key);
-    let new_key = key.clone();
-
-    let result = account::set_avatar(
+    let updated = account::set_avatar(
         &state.db,
-        user_id,
+        state.storage.as_ref(),
+        user.0.id,
         new_url,
-        new_key,
+        key,
         audit_origin(&headers, &client_ip),
     )
-    .await;
-    let (updated, old_key) = match result {
-        Ok(done) => done,
-        Err(e) => {
-            delete_avatar_object(state.storage.as_ref(), &key).await;
-            return Err(e);
-        }
-    };
-
-    if let Some(old_key) = old_key {
-        delete_avatar_object(state.storage.as_ref(), &old_key).await;
-    }
+    .await?;
 
     Ok(Json(updated.into()))
 }

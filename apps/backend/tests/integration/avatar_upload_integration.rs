@@ -3,6 +3,7 @@
 // - 2 MiB ちょうどは通り超えると 413、画像でない・空のバイト列の 400
 // - 再アップロード・`clear_avatar_url`・外部 URL への変更・管理者の利用者削除で旧画像が 404 になること（アバター以外の更新では残る対照込み）
 // - アップロードと同時の `PATCH /v1/auth/me` が書き終わりを待って 500 にならないこと、同時の 2 アップロードで残る画像が最後の 1 枚だけのこと
+// - COMMIT の失敗では新旧の画像を残し、トランザクションの中の失敗と停止中の利用者では新しい画像を消すこと
 // - Bearer 拒否、不正なキー形式・存在しないキーの 404
 //
 //! アバター画像のアップロード（POST /v1/auth/me/avatar）と配信（GET /v1/avatars/{key}）。
@@ -12,7 +13,7 @@ use axum::http::{StatusCode, header};
 use entity::scopes::Scope;
 use entity::{audit_logs, users};
 use reqwest::multipart::{Form, Part};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 
 const PNG_HEADER: &[u8] = b"\x89PNG\r\n\x1a\n";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -238,6 +239,12 @@ async fn admin_delete_user_removes_uploaded_object() {
         .await;
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert_eq!(get_public(&app, &key).await.status(), StatusCode::NOT_FOUND);
+    let row = users::Entity::find_by_id(user.id)
+        .one(&app.state.db)
+        .await
+        .expect("find user")
+        .expect("tombstone row");
+    assert_eq!((row.avatar_url, row.avatar_storage_key), (None, None));
 
     app.cleanup_user(admin.id).await;
 }
@@ -291,7 +298,7 @@ async fn malformed_key_is_not_found() {
 
 #[tokio::test]
 async fn profile_update_waits_for_a_concurrent_avatar_write() {
-    use sea_orm::{ActiveModelTrait, ConnectionTrait, QuerySelect, Set, TransactionTrait};
+    use sea_orm::{ActiveModelTrait, QuerySelect, Set, TransactionTrait};
 
     let mut app = TestApp::new().await;
     let user = login(&mut app).await;
@@ -425,6 +432,152 @@ async fn upload_records_the_whole_audit_row() {
     );
     assert_eq!(log.ip_address.as_deref(), Some("203.0.113.42"));
     assert_eq!(log.user_agent.as_deref(), Some("ProfileAuditTest/1.0"));
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 他のテストと重ならない中身の PNG。保存先のファイルを中身で探すのに使う。
+fn unique_png() -> Vec<u8> {
+    [PNG_HEADER, uuid::Uuid::new_v4().as_bytes()].concat()
+}
+
+/// ローカルストレージにある、中身が `bytes` と一致するアバターのファイル。
+fn stored_objects(bytes: &[u8]) -> Vec<std::path::PathBuf> {
+    let dir = std::env::var("LOCAL_UPLOAD_DIR").unwrap_or_else(|_| "./uploads".into());
+    std::fs::read_dir(dir)
+        .expect("upload dir")
+        .map(|entry| entry.expect("dir entry"))
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("avatar-"))
+        .map(|entry| entry.path())
+        // 並列の試験が消したファイルは読めないので飛ばす
+        .filter(|path| std::fs::read(path).is_ok_and(|content| content == bytes))
+        .collect()
+}
+
+/// `users` の更新を失敗させるトリガーを置いてアップロードし、トリガーを消してから応答を返す。
+/// `timing` でトランザクションの中（`TRIGGER … BEFORE`）か COMMIT（遅延制約）かを選ぶ。
+async fn upload_with_failing_update(
+    app: &TestApp,
+    user: &TestUser,
+    create: &str,
+    timing: &str,
+    bytes: Vec<u8>,
+) -> reqwest::Response {
+    let trigger = format!("fail_avatar_{}", user.id.simple());
+    app.state
+        .db
+        .execute_unprepared(&format!(
+            "CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'injected avatar failure'; END $$;
+             CREATE {create} {trigger} {timing} FOR EACH ROW
+             WHEN (NEW.id = '{}'::uuid) EXECUTE FUNCTION {trigger}();",
+            user.id
+        ))
+        .await
+        .expect("create trigger");
+    let response = upload(app, bytes).await;
+    app.state
+        .db
+        .execute_unprepared(&format!(
+            "DROP TRIGGER {trigger} ON users; DROP FUNCTION {trigger}();"
+        ))
+        .await
+        .expect("drop trigger");
+    response
+}
+
+/// COMMIT の失敗では、どちらの画像が現用か分からないので新旧どちらも消さない。
+#[tokio::test]
+async fn commit_failure_keeps_both_objects() {
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+    assert_eq!(upload(&app, png_of_size(32)).await.status(), StatusCode::OK);
+    let old = stored_key(&app, &user).await.expect("old key");
+
+    let bytes = unique_png();
+    let res = upload_with_failing_update(
+        &app,
+        &user,
+        "CONSTRAINT TRIGGER",
+        "AFTER UPDATE ON users DEFERRABLE INITIALLY DEFERRED",
+        bytes.clone(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let kept = stored_objects(&bytes);
+    for path in &kept {
+        std::fs::remove_file(path).expect("remove orphan");
+    }
+    assert_eq!(kept.len(), 1, "新しい画像を消さない");
+    assert_eq!(stored_key(&app, &user).await.as_ref(), Some(&old));
+    assert_eq!(get_public(&app, &old).await.status(), StatusCode::OK);
+
+    app.cleanup_user(user.id).await;
+}
+
+/// トランザクションの中の失敗では、反映されないと分かるので新しい画像を消す。
+#[tokio::test]
+async fn update_failure_removes_the_new_object() {
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+    assert_eq!(upload(&app, png_of_size(32)).await.status(), StatusCode::OK);
+    let old = stored_key(&app, &user).await.expect("old key");
+
+    let bytes = unique_png();
+    let res = upload_with_failing_update(
+        &app,
+        &user,
+        "TRIGGER",
+        "BEFORE UPDATE ON users",
+        bytes.clone(),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(stored_objects(&bytes).is_empty());
+    assert_eq!(stored_key(&app, &user).await.as_ref(), Some(&old));
+    assert_eq!(get_public(&app, &old).await.status(), StatusCode::OK);
+
+    app.cleanup_user(user.id).await;
+}
+
+/// 認証の後に停止・強制削除された利用者には付けない。HTTP では認証で止まるので、service を直接呼ぶ。
+#[tokio::test]
+async fn suspended_user_cannot_receive_an_avatar() {
+    let app = TestApp::new().await;
+    let user = app.insert_user(false, true).await;
+    let key = service::avatar::new_avatar_key("png");
+    let bytes = axum::body::Bytes::from(unique_png());
+    let len = bytes.len() as u64;
+    app.state
+        .storage
+        .upload(
+            &key,
+            Box::pin(futures::stream::iter([Ok(bytes)])),
+            Some(len),
+            "image/png",
+        )
+        .await
+        .expect("store object");
+    assert_eq!(get_public(&app, &key).await.status(), StatusCode::OK);
+
+    let result = service::account::set_avatar(
+        &app.state.db,
+        app.state.storage.as_ref(),
+        user.id,
+        service::avatar::avatar_url(app.base_url(), &key),
+        key.clone(),
+        service::audit::AuditOrigin {
+            ip_address: None,
+            user_agent: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(backend::error::AppError::Forbidden)),
+        "{result:?}"
+    );
+    assert_eq!(stored_key(&app, &user).await, None);
+    assert_eq!(get_public(&app, &key).await.status(), StatusCode::NOT_FOUND);
 
     app.cleanup_user(user.id).await;
 }

@@ -6,7 +6,7 @@ use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 
 use crate::auth::{AuthError, create_password_hash_async};
@@ -65,7 +65,33 @@ async fn reset_2fa_for_user<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result
     Ok(())
 }
 
-/// 最後の1人の管理者を削除/降格できないようにするガード。
+/// システム管理者を減らす操作を直列にする advisory lock のクラス番号。
+const SYSTEM_ADMIN_LOCK_CLASS: i32 = 835;
+
+/// 管理者の降格・停止・削除を直列にし、判定から確定までに他の操作で管理者が減らないようにする。
+/// トランザクションの**最初の文**として呼び、利用者の行はこの後にロックする。
+async fn lock_system_admins(txn: &DatabaseTransaction) -> Result<(), AppError> {
+    execute_bound(
+        txn,
+        "SELECT pg_advisory_xact_lock(?, 0)",
+        vec![SYSTEM_ADMIN_LOCK_CLASS.into()],
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`find_human_user`] と同じ規則で、利用者の行を `FOR UPDATE` で読む。
+async fn lock_human_user(txn: &DatabaseTransaction, id: Uuid) -> Result<users::Model, AppError> {
+    let user = crate::avatar::lock_user(txn, id)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if user.is_bot() {
+        return Err(AppError::Forbidden);
+    }
+    Ok(user)
+}
+
+/// 使える管理者（停止中でない管理者）が、対象を除いて 1 人以上残ることを確かめるガード。
 pub async fn ensure_not_last_admin<C: ConnectionTrait>(
     db: &C,
     target_id: Uuid,
@@ -74,38 +100,41 @@ pub async fn ensure_not_last_admin<C: ConnectionTrait>(
         .one(db)
         .await?
         .ok_or(AppError::NotFound)?;
-    if !target.is_admin {
+    if !target.is_admin || target.is_suspended {
         return Ok(());
     }
-    let admin_count = users::Entity::find()
+    let remaining = users::Entity::find()
         .filter(users::Column::IsAdmin.eq(true))
+        .filter(users::Column::IsSuspended.eq(false))
+        .filter(users::Column::Id.ne(target_id))
         .count(db)
         .await?;
-    if admin_count <= 1 {
+    if remaining == 0 {
         return Err(AppError::Forbidden);
     }
     Ok(())
 }
 
-async fn delete_user_cascade(db: &DatabaseConnection, user_id: Uuid) -> Result<(), AppError> {
-    if table_exists(db, "tasks").await? && column_exists(db, "tasks", "deleted_at").await? {
-        let owned = tasks::Entity::find()
+/// 強制削除の全部の段。呼び出し側は、`user` の行をロックしたトランザクションで呼ぶ。
+async fn delete_user_cascade(
+    txn: &DatabaseTransaction,
+    user: users::Model,
+) -> Result<(), AppError> {
+    let user_id = user.id;
+    if table_exists(txn, "tasks").await? && column_exists(txn, "tasks", "deleted_at").await? {
+        let now = Utc::now();
+        tasks::Entity::update_many()
+            .col_expr(tasks::Column::DeletedAt, Expr::value(Some(now)))
+            .col_expr(tasks::Column::UpdatedAt, Expr::value(now))
             .filter(tasks::Column::CreatedBy.eq(user_id))
             .filter(tasks::Column::DeletedAt.is_null())
-            .all(db)
+            .exec(txn)
             .await?;
-        let now = Utc::now();
-        for task in owned {
-            let mut active: tasks::ActiveModel = task.into();
-            active.deleted_at = Set(Some(now.into()));
-            active.updated_at = Set(now.into());
-            active.update(db).await?;
-        }
     }
 
-    if table_exists(db, "task_assignees").await? {
+    if table_exists(txn, "task_assignees").await? {
         execute_bound(
-            db,
+            txn,
             "DELETE FROM task_assignees WHERE user_id = ?",
             vec![user_id.into()],
         )
@@ -120,53 +149,47 @@ async fn delete_user_cascade(db: &DatabaseConnection, user_id: Uuid) -> Result<(
     // （客分の定めは docs/dev/design/tenant-project-authz.md の「継承と明示」）。
     // users の行は墓標として残す方式なので、FK の ON DELETE CASCADE は発火しない。
     // オーナーの行は残す（テナントの持ち主を失わせない）
-    if table_exists(db, "tenant_members").await? {
+    if table_exists(txn, "tenant_members").await? {
         tenant_members::Entity::delete_many()
             .filter(tenant_members::Column::UserId.eq(user_id))
             .filter(tenant_members::Column::Role.ne(TenantRole::Owner))
-            .exec(db)
+            .exec(txn)
             .await?;
     }
 
-    if table_exists(db, "personal_tokens").await?
-        && column_exists(db, "personal_tokens", "revoked").await?
+    if table_exists(txn, "personal_tokens").await?
+        && column_exists(txn, "personal_tokens", "revoked").await?
     {
-        crate::auth::revoke_user_personal_tokens(db, user_id).await?;
+        crate::auth::revoke_user_personal_tokens(txn, user_id).await?;
     }
 
-    if column_exists(db, "users", "sessions_revoked_at").await? {
-        revoke_user_sessions(db, user_id).await?;
+    if column_exists(txn, "users", "sessions_revoked_at").await? {
+        revoke_user_sessions(txn, user_id).await?;
     }
 
-    if table_exists(db, "totp_credentials").await? || table_exists(db, "recovery_codes").await? {
-        reset_2fa_for_user(db, user_id).await?;
+    if table_exists(txn, "totp_credentials").await? || table_exists(txn, "recovery_codes").await? {
+        reset_2fa_for_user(txn, user_id).await?;
     }
 
-    if table_exists(db, "passkeys").await? {
+    if table_exists(txn, "passkeys").await? {
         execute_bound(
-            db,
+            txn,
             "DELETE FROM passkeys WHERE user_id = ?",
             vec![user_id.into()],
         )
         .await?;
     }
-    if table_exists(db, "oauth_connections").await? {
+    if table_exists(txn, "oauth_connections").await? {
         execute_bound(
-            db,
+            txn,
             "DELETE FROM oauth_connections WHERE user_id = ?",
             vec![user_id.into()],
         )
         .await?;
     }
 
-    let txn = db.begin().await?;
-
     let tombstone_email = format!("deleted+{user_id}@invalid.local");
     let tombstone_username = format!("deleted-{user_id}");
-    let user = users::Entity::find_by_id(user_id)
-        .one(&txn)
-        .await?
-        .ok_or(AppError::NotFound)?;
     let mut active: users::ActiveModel = user.into();
     active.email = Set(tombstone_email);
     active.username = Set(tombstone_username);
@@ -174,8 +197,9 @@ async fn delete_user_cascade(db: &DatabaseConnection, user_id: Uuid) -> Result<(
     active.is_suspended = Set(true);
     active.is_admin = Set(false);
     active.email_verified = Set(false);
-    active.update(&txn).await?;
-    txn.commit().await?;
+    active.avatar_url = Set(None);
+    active.avatar_storage_key = Set(None);
+    active.update(txn).await?;
     Ok(())
 }
 
@@ -234,34 +258,33 @@ pub struct UpdatedUser {
 }
 
 /// 管理者権限・停止を変える。停止にするときはセッションと PAT を失効させる。
-pub async fn update_user<C: DbConn>(
-    db: &C,
+pub async fn update_user(
+    db: &impl DbConn<Conn = DatabaseConnection>,
     actor_id: Uuid,
     id: Uuid,
     is_admin: Option<bool>,
     is_suspended: Option<bool>,
 ) -> Result<UpdatedUser, AppError> {
     let db = db.conn();
-    if is_admin == Some(false) && actor_id == id {
+    let removes_admin = is_admin == Some(false) || is_suspended == Some(true);
+    if removes_admin && actor_id == id {
         return Err(AppError::Forbidden);
     }
 
-    let user = find_human_user(db, id).await?;
+    let txn = db.begin().await?;
+    lock_system_admins(&txn).await?;
+    let user = lock_human_user(&txn, id).await?;
 
-    if is_admin == Some(false) && user.is_admin {
-        ensure_not_last_admin(db, id).await?;
-    }
-
-    if is_suspended == Some(true) && user.is_admin {
-        ensure_not_last_admin(db, id).await?;
+    if removes_admin {
+        ensure_not_last_admin(&txn, id).await?;
     }
 
     let before_admin = user.is_admin;
     let before_suspended = user.is_suspended;
 
     if !before_suspended && is_suspended == Some(true) {
-        revoke_user_sessions(db, id).await?;
-        crate::auth::revoke_user_personal_tokens(db, id).await?;
+        revoke_user_sessions(&txn, id).await?;
+        crate::auth::revoke_user_personal_tokens(&txn, id).await?;
     }
 
     let mut active: users::ActiveModel = user.into();
@@ -271,7 +294,8 @@ pub async fn update_user<C: DbConn>(
     if let Some(v) = is_suspended {
         active.is_suspended = Set(v);
     }
-    let model = active.update(db).await?;
+    let model = active.update(&txn).await?;
+    txn.commit().await?;
     Ok(UpdatedUser {
         model,
         before_admin,
@@ -279,7 +303,7 @@ pub async fn update_user<C: DbConn>(
     })
 }
 
-/// 利用者を強制削除（墓標化）する。返すのは削除前の行。
+/// 利用者を強制削除（墓標化）する。返すのは、ロックして読んだ削除前の行。
 pub async fn delete_user(
     db: &impl DbConn<Conn = DatabaseConnection>,
     actor_id: Uuid,
@@ -290,13 +314,12 @@ pub async fn delete_user(
         return Err(AppError::Forbidden);
     }
 
-    let user = find_human_user(db, id).await?;
-
-    if user.is_admin {
-        ensure_not_last_admin(db, id).await?;
-    }
-
-    delete_user_cascade(db, id).await?;
+    let txn = db.begin().await?;
+    lock_system_admins(&txn).await?;
+    let user = lock_human_user(&txn, id).await?;
+    ensure_not_last_admin(&txn, id).await?;
+    delete_user_cascade(&txn, user.clone()).await?;
+    txn.commit().await?;
     Ok(user)
 }
 

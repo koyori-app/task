@@ -10,7 +10,7 @@ use regex::Regex;
 use sea_orm::prelude::Uuid;
 use sea_orm::{DatabaseTransaction, DbErr, EntityTrait, QuerySelect};
 
-use crate::storage::StorageBackend;
+use crate::storage::{StorageBackend, StorageError};
 
 /// アバター画像ファイルの上限（multipart の枠は含まない）。
 pub const AVATAR_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -75,11 +75,12 @@ pub async fn lock_user(txn: &DatabaseTransaction, id: Uuid) -> Result<Option<use
         .await
 }
 
-/// 使われなくなったアバター画像を消す。DB はコミット済みなので、失敗しても
-/// 応答は成功のままにして孤児 object として記録だけ残す。
+/// 使われなくなった、または使われずに終わったアバター画像を消す。失敗しても
+/// 応答は変えず、孤児 object として記録だけ残す。保存に失敗した画像は元から無いことがある。
 pub async fn delete_avatar_object(storage: &dyn StorageBackend, key: &str) {
-    if let Err(e) = storage.delete(key).await {
-        tracing::warn!(key, error = %e, "failed to delete avatar object");
+    match storage.delete(key).await {
+        Ok(()) | Err(StorageError::NotFound) => {}
+        Err(e) => tracing::warn!(key, error = %e, "failed to delete avatar object"),
     }
 }
 
