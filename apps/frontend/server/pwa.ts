@@ -35,6 +35,11 @@ type Next = () => Response | Promise<Response>;
  * service worker の更新の確かめが、間の cache（proxy など）で古い版を掴まぬように。
  * 応答が HTML の時（/sw.js が無く SSR が返した時）は触らない。HTML を JavaScript と
  * 偽ると、壊れた service worker を据えることになる。
+ *
+ * header は応答に直に書き足し、body は包み直さぬ。静的な応答の body を `new Response(body)` で
+ * 包み直すと、本番の server（undici）が「ReadableStream is already closed」の例外を log に
+ * 残す（取得のたびに出る。応答の中身は無事）。header が書き換えられぬ応答（fetch の返した物など）の
+ * 時だけ、包み直す。
  */
 export async function pwaStaticHeaders(request: Request, next: Next): Promise<Response> {
   const response = await next();
@@ -43,12 +48,18 @@ export async function pwaStaticHeaders(request: Request, next: Next): Promise<Re
   const notModified = response.status === 304;
   const type = response.headers.get('Content-Type') ?? '';
   if (!notModified && !type.includes('javascript')) return response;
-  const headers = new Headers(response.headers);
-  if (!notModified) headers.set('Content-Type', 'text/javascript; charset=utf-8');
-  headers.set('Cache-Control', 'no-cache');
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
+  const entries: [string, string][] = [['Cache-Control', 'no-cache']];
+  if (!notModified) entries.push(['Content-Type', 'text/javascript; charset=utf-8']);
+  try {
+    for (const [name, value] of entries) response.headers.set(name, value);
+    return response;
+  } catch {
+    const headers = new Headers(response.headers);
+    for (const [name, value] of entries) headers.set(name, value);
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
 }
