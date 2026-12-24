@@ -451,6 +451,9 @@ pub async fn discard<C: ConnectionTrait>(txn: &C, file_id: Uuid) -> Result<bool,
     Ok(res.rows_affected > 0)
 }
 
+/// このモジュールのチャンネルの型。[`crate::sse::SseHub`] がこの型で購読する。
+pub const CHANNEL_PATTERN: &str = "drive-collab:*";
+
 fn channel(file_id: Uuid) -> String {
     format!("drive-collab:{file_id}")
 }
@@ -474,20 +477,16 @@ pub async fn publish(
 }
 
 /// 購読を済ませてから返す。返った後の発行は取りこぼさない。
+/// Redis の購読は process で共有する（[`crate::sse::SseHub`]）。
 /// Redis との接続が切れるとストリームは終わる（再購読はしない）。
 pub async fn subscribe(
-    redis: &RedisConnection,
+    hub: &crate::sse::SseHub,
     file_id: Uuid,
 ) -> anyhow::Result<impl Stream<Item = CollabEvent> + Send + use<>> {
-    let mut pubsub = redis.conn.factory().get_async_pubsub().await?;
-    pubsub.subscribe(channel(file_id)).await?;
-    Ok(pubsub.into_on_message().filter_map(|msg| {
-        ready(
-            msg.get_payload::<String>()
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok()),
-        )
-    }))
+    Ok(hub
+        .subscribe(channel(file_id))
+        .await?
+        .filter_map(|payload| ready(serde_json::from_str(&payload).ok())))
 }
 
 #[cfg(test)]
