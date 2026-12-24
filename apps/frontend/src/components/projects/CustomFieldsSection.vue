@@ -9,6 +9,7 @@ import {
   CUSTOM_FIELD_TYPES,
   customFieldTypeMeta,
   parseSelectOptions,
+  selectOptionsLimitError,
   serializeSelectOptions,
   type CustomFieldType,
 } from '@/components/projects/custom-field-types';
@@ -86,6 +87,11 @@ const form = useForm({
               formError.value = '選択肢を1行に1つ以上入力してください';
               return;
             }
+            const limitError = selectOptionsLimitError(options);
+            if (limitError) {
+              formError.value = limitError;
+              return;
+            }
             body.options = options;
           }
         }
@@ -99,6 +105,11 @@ const form = useForm({
         const options = parseSelectOptions(value.optionsText);
         if (value.fieldType === 'select' && options.length === 0) {
           formError.value = '選択肢を1行に1つ以上入力してください';
+          return;
+        }
+        const limitError = value.fieldType === 'select' ? selectOptionsLimitError(options) : null;
+        if (limitError) {
+          formError.value = limitError;
           return;
         }
         await createMutation.mutateAsync({

@@ -3,6 +3,7 @@ import {
   CUSTOM_FIELD_TYPES,
   customFieldTypeMeta,
   parseSelectOptions,
+  selectOptionsLimitError,
   serializeSelectOptions,
 } from '../custom-field-types';
 
@@ -107,5 +108,36 @@ describe('serializeSelectOptions', () => {
     expect(serializeSelectOptions(undefined)).toBe('');
     expect(serializeSelectOptions('高')).toBe('');
     expect(serializeSelectOptions([{ label: '高' }, { value: '中' }])).toBe('中');
+  });
+});
+
+describe('selectOptionsLimitError', () => {
+  const numbered = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ label: `L${i}`, value: `v${i}` }));
+
+  it('200 件までは通し、201 件は件数の文言を返す', () => {
+    expect(selectOptionsLimitError(numbered(200))).toBeNull();
+    expect(selectOptionsLimitError(numbered(201))).toBe('選択肢は200件までです');
+  });
+
+  it('100 文字までは通し、101 文字は該当する選択肢の先頭を添えて返す', () => {
+    expect(selectOptionsLimitError(parseSelectOptions('あ'.repeat(100)))).toBeNull();
+    expect(selectOptionsLimitError(parseSelectOptions(`高\n${'あ'.repeat(101)}`))).toBe(
+      `選択肢は1つ100文字までです（「${'あ'.repeat(20)}…」）`,
+    );
+  });
+
+  it('文字数はコードポイントで数える（絵文字を 2 と数えない）', () => {
+    expect(selectOptionsLimitError(parseSelectOptions('😀'.repeat(100)))).toBeNull();
+    expect(selectOptionsLimitError(parseSelectOptions('😀'.repeat(101)))).toBe(
+      `選択肢は1つ100文字までです（「${'😀'.repeat(20)}…」）`,
+    );
+  });
+
+  it('既存から引き継いだ label が 101 文字なら、行に見えている value を添えて返す', () => {
+    const existing = [{ label: 'あ'.repeat(101), value: 'high' }];
+    expect(selectOptionsLimitError(parseSelectOptions('high\nlow', existing))).toBe(
+      '選択肢は1つ100文字までです（「high」の表示名）',
+    );
   });
 });

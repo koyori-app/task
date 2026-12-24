@@ -13,6 +13,10 @@ export type CustomFieldType = components['schemas']['CustomFieldType'];
 
 export type CustomFieldSelectOption = { label: string; value: string };
 
+// backend の SELECT_OPTIONS_MAX / SELECT_OPTION_TEXT_MAX（payload/src/custom_fields.rs）と同じ値
+const SELECT_OPTIONS_MAX = 200;
+const SELECT_OPTION_TEXT_MAX = 100;
+
 type FieldTypeMeta = { label: string; icon: Component };
 
 /**
@@ -67,6 +71,26 @@ export function parseSelectOptions(text: string, existing?: unknown): CustomFiel
     options.push({ label: labelByValue.get(value) ?? value, value });
   }
   return options;
+}
+
+/**
+ * 選択肢が backend の上限を超えていれば、画面に出す文言を返す。
+ * 文字数は backend と同じコードポイント単位（Array.from）で数える。
+ */
+export function selectOptionsLimitError(options: CustomFieldSelectOption[]): string | null {
+  if (options.length > SELECT_OPTIONS_MAX) {
+    return `選択肢は${SELECT_OPTIONS_MAX}件までです`;
+  }
+  for (const { label, value } of options) {
+    const valueChars = Array.from(value);
+    if (valueChars.length > SELECT_OPTION_TEXT_MAX) {
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${valueChars.slice(0, 20).join('')}…」）`;
+    }
+    if (Array.from(label).length > SELECT_OPTION_TEXT_MAX) {
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${value}」の表示名）`;
+    }
+  }
+  return null;
 }
 
 /**

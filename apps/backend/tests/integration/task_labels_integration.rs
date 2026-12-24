@@ -784,3 +784,111 @@ async fn adding_a_label_deleted_mid_request_is_bad_request() {
     let task: Value = task.json().await.expect("task json");
     assert_eq!(task["labels"].as_array().expect("labels").len(), 0);
 }
+
+/// ラベルの `icon_url` は `<img src>` に入るので、短い `https://` の URL だけを受け付ける（TASK-872）。
+#[tokio::test]
+async fn label_icon_url_accepts_only_short_https_urls() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let labels_path = format!(
+        "/v1/tenants/{}/projects/{}/labels",
+        tp.tenant_id, tp.project_id
+    );
+    let https_url = |len: usize| {
+        let prefix = "https://example.com/";
+        format!("{prefix}{}", "a".repeat(len - prefix.len()))
+    };
+    let at_limit = https_url(2048);
+    let over_limit = https_url(2049);
+
+    // 対照: https の URL は上限ちょうどまで通る
+    let mut first_id = None;
+    for (i, url) in [
+        "https://example.com/a.png",
+        "HTTPS://example.com/a.png",
+        at_limit.as_str(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let resp = app
+            .post_json_with_session(
+                &labels_path,
+                serde_json::json!({ "name": format!("ok-{i}"), "color": "#000000", "icon_url": url }),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "icon_url={url}");
+        let label: Value = resp.json().await.expect("label json");
+        assert_eq!(label["icon_url"], *url);
+        first_id.get_or_insert_with(|| label["id"].as_str().expect("id").to_string());
+    }
+
+    let label_id = first_id.expect("first label");
+    let label_path = format!("{labels_path}/{label_id}");
+    for (i, url) in [
+        "http://example.com/a.png",
+        "data:image/png;base64,AAAA",
+        "javascript:alert(1)",
+        "/label.png",
+        "",
+        over_limit.as_str(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let created = app
+            .post_json_with_session(
+                &labels_path,
+                serde_json::json!({ "name": format!("bad-{i}"), "color": "#000000", "icon_url": url }),
+            )
+            .await;
+        assert_eq!(
+            created.status(),
+            StatusCode::BAD_REQUEST,
+            "create icon_url={url}"
+        );
+        let updated = app
+            .put_json_with_session(&label_path, serde_json::json!({ "icon_url": url }))
+            .await;
+        assert_eq!(
+            updated.status(),
+            StatusCode::BAD_REQUEST,
+            "update icon_url={url}"
+        );
+    }
+
+    // 拒否した更新は保存されない
+    let list: Value = app
+        .get_with_session(&labels_path)
+        .await
+        .json()
+        .await
+        .expect("list json");
+    let labels = list.as_array().expect("labels array");
+    assert_eq!(labels.len(), 3);
+    let kept = labels
+        .iter()
+        .find(|l| l["id"] == label_id.as_str())
+        .expect("label in list");
+    assert_eq!(kept["icon_url"], "https://example.com/a.png");
+
+    let updated = app
+        .put_json_with_session(
+            &label_path,
+            serde_json::json!({ "icon_url": "https://example.com/b.png" }),
+        )
+        .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated: Value = updated.json().await.expect("label json");
+    assert_eq!(updated["icon_url"], "https://example.com/b.png");
+
+    let cleared = app
+        .put_json_with_session(&label_path, serde_json::json!({ "clear_icon_url": true }))
+        .await;
+    assert_eq!(cleared.status(), StatusCode::OK);
+    let cleared: Value = cleared.json().await.expect("label json");
+    assert!(cleared["icon_url"].is_null());
+}

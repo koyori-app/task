@@ -299,3 +299,108 @@ async fn custom_fields_integration_suite() {
         "削除済みフィールドは返らない"
     );
 }
+
+/// `select` の選択肢は件数と長さに上限があり、`label` / `value` だけを保存する（TASK-872）。
+#[tokio::test]
+async fn select_options_are_bounded_and_keep_only_label_and_value() {
+    use serde_json::json;
+
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let fields_base = format!(
+        "/v1/tenants/{}/projects/{}/custom-fields",
+        tp.tenant_id, tp.project_id
+    );
+    let numbered = |count: usize| -> Value {
+        (0..count)
+            .map(|i| json!({ "label": format!("L{i}"), "value": format!("v{i}") }))
+            .collect()
+    };
+    let create = |field_type: &str, options: &Value| {
+        app.post_json_with_session(
+            &fields_base,
+            // 名前はプロジェクト内で一意なので毎回変える
+            json!({ "name": uuid::Uuid::new_v4(), "field_type": field_type, "options": options }),
+        )
+    };
+
+    // 対照: 上限ちょうど（200 件・100 文字）は通る。長さはバイト数でなく文字数で数える
+    let mut at_limit = numbered(200);
+    at_limit[0] = json!({ "label": "あ".repeat(100), "value": "a".repeat(100) });
+    at_limit[1] = json!({ "label": "😀".repeat(100), "value": "😀".repeat(100) });
+    let created = create("select", &at_limit).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.expect("json");
+    assert_eq!(created["options"], at_limit);
+    let field_path = format!("{fields_base}/{}", created["id"].as_str().expect("id"));
+
+    // 拒否: 作成と更新の両方で 400
+    for (case, options) in [
+        ("201 件", numbered(201)),
+        (
+            "101 文字の label",
+            json!([{ "label": "あ".repeat(101), "value": "s" }]),
+        ),
+        (
+            "101 文字の value",
+            json!([{ "label": "S", "value": "a".repeat(101) }]),
+        ),
+        ("空の配列", json!([])),
+        ("空白だけの label", json!([{ "label": " ", "value": "s" }])),
+        (
+            "前後に空白のある value",
+            json!([{ "label": "S", "value": " s" }]),
+        ),
+        (
+            "value の重複",
+            json!([{ "label": "S", "value": "s" }, { "label": "T", "value": "s" }]),
+        ),
+        ("配列でない", json!({ "label": "S", "value": "s" })),
+        ("label が数値", json!([{ "label": 1, "value": "s" }])),
+    ] {
+        let created = create("select", &options).await;
+        assert_eq!(created.status(), StatusCode::BAD_REQUEST, "作成: {case}");
+        let updated = app
+            .patch_json_with_session(&field_path, json!({ "options": options }))
+            .await;
+        assert_eq!(updated.status(), StatusCode::BAD_REQUEST, "更新: {case}");
+    }
+    let not_select = create("text", &numbered(1)).await;
+    assert_eq!(not_select.status(), StatusCode::BAD_REQUEST);
+
+    // 拒否した更新は保存されない
+    let list: Value = app
+        .get_with_session(&fields_base)
+        .await
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(list["fields"].as_array().expect("fields").len(), 1);
+    assert_eq!(list["fields"][0]["options"], at_limit);
+
+    // label / value 以外のキーは、作成でも更新でも保存しない
+    let extra = json!([{ "label": "S", "value": "s", "color": "#fff", "extra": { "a": 1 } }]);
+    let stripped = json!([{ "label": "S", "value": "s" }]);
+    let created = create("select", &extra).await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: Value = created.json().await.expect("json");
+    assert_eq!(created["options"], stripped);
+    let updated = app
+        .patch_json_with_session(&field_path, json!({ "options": extra }))
+        .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let updated: Value = updated.json().await.expect("json");
+    assert_eq!(updated["options"], stripped);
+    let list: Value = app
+        .get_with_session(&fields_base)
+        .await
+        .json()
+        .await
+        .expect("json");
+    for field in list["fields"].as_array().expect("fields") {
+        assert_eq!(field["options"], stripped);
+    }
+}

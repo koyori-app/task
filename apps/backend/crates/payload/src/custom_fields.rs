@@ -8,6 +8,11 @@ use validator::Validate;
 use crate::or_unknown::OrUnknown;
 use entity::project_custom_fields;
 
+/// `select` 型の選択肢の件数の上限
+pub const SELECT_OPTIONS_MAX: u64 = 200;
+/// 選択肢の `label` / `value` それぞれの上限（文字数）
+pub const SELECT_OPTION_TEXT_MAX: u64 = 100;
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ProjectCustomFieldResponse {
     #[schema(value_type = String, format = "uuid")]
@@ -39,12 +44,27 @@ impl From<project_custom_fields::Model> for ProjectCustomFieldResponse {
     }
 }
 
+/// `select` 型の選択肢。`label` / `value` 以外のキーは読み捨てる
+#[derive(Debug, Clone, Validate, Serialize, Deserialize, ToSchema)]
+pub struct SelectOption {
+    // utoipa はリテラルしか受けない。SELECT_OPTION_TEXT_MAX と同じ値
+    #[validate(length(min = 1, max = SELECT_OPTION_TEXT_MAX))]
+    #[schema(min_length = 1, max_length = 100)]
+    pub label: String,
+    #[validate(length(min = 1, max = SELECT_OPTION_TEXT_MAX))]
+    #[schema(min_length = 1, max_length = 100)]
+    pub value: String,
+}
+
 #[derive(Validate, Deserialize, ToSchema)]
 pub struct CreateCustomFieldRequest {
     #[validate(length(min = 1, max = 100))]
     pub name: String,
     pub field_type: project_custom_fields::CustomFieldType,
-    pub options: Option<Value>,
+    #[validate(length(min = 1, max = SELECT_OPTIONS_MAX), nested)]
+    #[schema(min_items = 1, max_items = 200)]
+    // SELECT_OPTIONS_MAX と同じ値
+    pub options: Option<Vec<SelectOption>>,
     #[serde(default)]
     pub is_required: bool,
     pub position: Option<i16>,
@@ -54,7 +74,10 @@ pub struct CreateCustomFieldRequest {
 pub struct UpdateCustomFieldRequest {
     #[validate(length(min = 1, max = 100))]
     pub name: Option<String>,
-    pub options: Option<Value>,
+    #[validate(length(min = 1, max = SELECT_OPTIONS_MAX), nested)]
+    #[schema(min_items = 1, max_items = 200)]
+    // SELECT_OPTIONS_MAX と同じ値
+    pub options: Option<Vec<SelectOption>>,
     pub is_required: Option<bool>,
     pub position: Option<i16>,
 }

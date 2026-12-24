@@ -37,7 +37,7 @@ sidebar:
 
 ### アバターの URL
 
-`avatar_url` はフロントエンドで `<img src>` に流し込むので、`https://` 以外を保存段階で弾く（`payload::users::validate_avatar_url`）。`javascript:`、`data:`、HTTP、相対パスは受け付けない。画面（`ProfileForm.vue`）は URL を入力させないので、この判定は API 側にだけある。
+`avatar_url` はフロントエンドで `<img src>` に流し込むので、`https://` 以外を保存段階で弾く（`payload::users::validate_https_url`）。`javascript:`、`data:`、HTTP、相対パスは受け付けない。画面（`ProfileForm.vue`）は URL を入力させないので、この判定は API 側にだけある。
 
 `avatar_url` は本人以外の画面でも `<img src>` に載る（担当者一覧の `AvatarGroup` など）。指定された外部 URL は閲覧者のブラウザが直接取りに行くので、その URL を用意した側はアバターを見た人の IP アドレスと User-Agent を知り得る。アップロードしたアバターは自サーバーから配信するので、この問題は無い。そのため画面からは URL を指定できなくした。この問題は、既に外部 URL を保存している利用者と API からの指定には残る。
 
