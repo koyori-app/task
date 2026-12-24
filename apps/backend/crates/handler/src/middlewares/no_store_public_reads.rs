@@ -2,7 +2,8 @@
 //!
 //! 公開範囲は解除するとすぐ変わるので、304 やクライアント・プロキシのキャッシュで旧い内容を
 //! 復元させない。登録済みのパステンプレート（`MatchedPath`）で対象を判定し、生 URL の
-//! 部分一致では判定しない。抽出エラーの応答にも掛ける。
+//! 部分一致では判定しない。抽出エラーの応答にも掛ける。ハンドラーが `Cache-Control` を
+//! 決めた応答（Drive の本体の配信）は、その値を残す。
 
 use axum::{
     extract::{MatchedPath, Request},
@@ -55,7 +56,8 @@ pub async fn no_store_public_reads(request: Request, next: Next) -> Response {
     {
         response
             .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
     }
     response
 }

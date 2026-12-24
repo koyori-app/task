@@ -721,7 +721,8 @@ pub async fn get_file_content(
         let file = file_service::find(&state.db, id).await?;
         let allowed = match file.folder_id {
             Some(folder_id) => {
-                folder_service::has_token_share(&state.db, folder_id, token, file.project_id).await?
+                folder_service::has_token_share(&state.db, folder_id, token, file.project_id)
+                    .await?
             }
             None => false,
         };
@@ -759,9 +760,12 @@ pub async fn get_file_content(
     // 共有トークン（公開リンク）で取った本体は、どこにも残させない。トークンは URL に載るので、
     // 取り消した後に中継やブラウザのキャッシュから読めてはならない。
     // 権限で取った本体は、ブラウザにだけ保存させ（private）、使う前に必ず再検証させる（no-cache）。
-    // 認可は ETag の判定より先に通るので、権限を外された後の再検証は 403 で止まる
+    // 認可は ETag の判定より先に通るので、権限を外された後の再検証は 403 で止まる。
+    // 匿名の公開読み取りは、公開を解除した後に写しで復元させない（no_store_public_reads と同じ）
     let cache_control = if query.token.as_deref().is_some_and(|t| !t.is_empty()) {
         CACHE_CONTROL_SHARE_TOKEN
+    } else if matches!(credentials, ReadCredentials::Anonymous { .. }) {
+        CACHE_CONTROL_PUBLIC_READ
     } else {
         CACHE_CONTROL_AUTHORIZED
     };
@@ -863,6 +867,8 @@ pub async fn update_drive_quota(
 const CACHE_CONTROL_AUTHORIZED: &str = "private, no-cache";
 /// 共有トークン（公開リンク）で取った本体の `Cache-Control`。
 const CACHE_CONTROL_SHARE_TOKEN: &str = "private, no-store";
+/// 匿名の公開読み取りで取った本体の `Cache-Control`。
+const CACHE_CONTROL_PUBLIC_READ: &str = "no-store";
 
 /// 本体の配信の `Content-Disposition`。
 ///

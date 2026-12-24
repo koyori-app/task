@@ -658,6 +658,14 @@ async fn public_attachments_follow_flags_and_task_visibility() {
     assert!(!lookup.to_string().contains(&common_id.to_string()));
     let content = anon_get(&app, &content_path).await;
     assert_eq!(content.status(), StatusCode::OK);
+    assert_eq!(
+        content
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "匿名の公開読み取りで取った本体は保存させない"
+    );
     assert_eq!(content.text().await.expect("body"), "public spec");
 
     // 制限タスクの一覧は 404。ファイルは可視タスクにも付いているので content は読める。
