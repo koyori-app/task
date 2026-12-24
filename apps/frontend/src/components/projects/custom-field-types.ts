@@ -84,10 +84,10 @@ export function selectOptionsLimitError(options: CustomFieldSelectOption[]): str
   for (const { label, value } of options) {
     const valueChars = Array.from(value);
     if (valueChars.length > SELECT_OPTION_TEXT_MAX) {
-      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${valueChars.slice(0, 20).join('')}…」）`;
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${valueChars.slice(0, SELECT_OPTION_TEXT_MAX).join('')}…」）`;
     }
     if (Array.from(label).length > SELECT_OPTION_TEXT_MAX) {
-      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${value}」の表示名）`;
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${value}」の表示名）。この選択肢を一度消して保存し、足し直してください`;
     }
   }
   return null;

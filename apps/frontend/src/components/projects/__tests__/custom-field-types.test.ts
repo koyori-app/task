@@ -120,24 +120,27 @@ describe('selectOptionsLimitError', () => {
     expect(selectOptionsLimitError(numbered(201))).toBe('選択肢は200件までです');
   });
 
-  it('100 文字までは通し、101 文字は該当する選択肢の先頭を添えて返す', () => {
-    expect(selectOptionsLimitError(parseSelectOptions('あ'.repeat(100)))).toBeNull();
-    expect(selectOptionsLimitError(parseSelectOptions(`高\n${'あ'.repeat(101)}`))).toBe(
-      `選択肢は1つ100文字までです（「${'あ'.repeat(20)}…」）`,
+  it('100 文字までは通し、101 文字は該当する選択肢の先頭 100 文字を添えて返す', () => {
+    // 21 文字目以降だけが違う 2 行を、文言で見分けられる
+    const atLimit = `${'あ'.repeat(20)}${'い'.repeat(80)}`;
+    const tooLong = `${'あ'.repeat(20)}${'う'.repeat(81)}`;
+    expect(selectOptionsLimitError(parseSelectOptions(atLimit))).toBeNull();
+    expect(selectOptionsLimitError(parseSelectOptions(`${atLimit}\n${tooLong}`))).toBe(
+      `選択肢は1つ100文字までです（「${'あ'.repeat(20)}${'う'.repeat(80)}…」）`,
     );
   });
 
   it('文字数はコードポイントで数える（絵文字を 2 と数えない）', () => {
     expect(selectOptionsLimitError(parseSelectOptions('😀'.repeat(100)))).toBeNull();
     expect(selectOptionsLimitError(parseSelectOptions('😀'.repeat(101)))).toBe(
-      `選択肢は1つ100文字までです（「${'😀'.repeat(20)}…」）`,
+      `選択肢は1つ100文字までです（「${'😀'.repeat(100)}…」）`,
     );
   });
 
   it('既存から引き継いだ label が 101 文字なら、行に見えている value を添えて返す', () => {
     const existing = [{ label: 'あ'.repeat(101), value: 'high' }];
     expect(selectOptionsLimitError(parseSelectOptions('high\nlow', existing))).toBe(
-      '選択肢は1つ100文字までです（「high」の表示名）',
+      '選択肢は1つ100文字までです（「high」の表示名）。この選択肢を一度消して保存し、足し直してください',
     );
   });
 });

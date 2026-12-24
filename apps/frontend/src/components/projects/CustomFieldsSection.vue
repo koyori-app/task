@@ -321,7 +321,9 @@ async function confirmDelete() {
           </template>
         </form.Field>
 
-        <p v-if="formError" role="alert" class="text-sm text-destructive">{{ formError }}</p>
+        <p v-if="formError" role="alert" class="text-sm break-words text-destructive">
+          {{ formError }}
+        </p>
       </form>
       <template #actions>
         <Button

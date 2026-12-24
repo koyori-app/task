@@ -45,7 +45,9 @@ impl From<project_custom_fields::Model> for ProjectCustomFieldResponse {
 }
 
 /// `select` 型の選択肢。`label` / `value` 以外のキーは読み捨てる
+// 構造体の派生のままだと、`["High", "high"]` のような配列も宣言順に読んでしまう
 #[derive(Debug, Clone, Validate, Serialize, Deserialize, ToSchema)]
+#[serde(try_from = "serde_json::Map<String, Value>")]
 pub struct SelectOption {
     // utoipa はリテラルしか受けない。SELECT_OPTION_TEXT_MAX と同じ値
     #[validate(length(min = 1, max = SELECT_OPTION_TEXT_MAX))]
@@ -54,6 +56,17 @@ pub struct SelectOption {
     #[validate(length(min = 1, max = SELECT_OPTION_TEXT_MAX))]
     #[schema(min_length = 1, max_length = 100)]
     pub value: String,
+}
+
+impl TryFrom<serde_json::Map<String, Value>> for SelectOption {
+    type Error = &'static str;
+
+    fn try_from(mut map: serde_json::Map<String, Value>) -> Result<Self, Self::Error> {
+        match (map.remove("label"), map.remove("value")) {
+            (Some(Value::String(label)), Some(Value::String(value))) => Ok(Self { label, value }),
+            _ => Err("label and value must be strings"),
+        }
+    }
 }
 
 #[derive(Validate, Deserialize, ToSchema)]

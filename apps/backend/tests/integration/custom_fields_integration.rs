@@ -360,6 +360,8 @@ async fn select_options_are_bounded_and_keep_only_label_and_value() {
         ),
         ("配列でない", json!({ "label": "S", "value": "s" })),
         ("label が数値", json!([{ "label": 1, "value": "s" }])),
+        ("value が無い", json!([{ "label": "S" }])),
+        ("要素が配列", json!([["S", "s"]])),
     ] {
         let created = create("select", &options).await;
         assert_eq!(created.status(), StatusCode::BAD_REQUEST, "作成: {case}");
