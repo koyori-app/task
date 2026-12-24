@@ -143,6 +143,9 @@ pub fn validate_addresses(allow_loopback: bool, addresses: &[SocketAddr]) -> Res
                     // 6to4 と Teredo。どちらも内部の IPv4 を埋め込める
                     || s[0] == 0x2002
                     || (s[0] == 0x2001 && s[1] == 0)
+                    // IPv4 互換（::/96）と IPv4-translated（::ffff:0:0:0/96）
+                    || s[..6] == [0; 6]
+                    || s[..6] == [0, 0, 0, 0, 0xffff, 0]
                     || (s[0] & 0xffc0) == 0xfec0
             }
         };
@@ -603,6 +606,8 @@ mod tests {
             "[2002:a00:1::]:443",
             "[2002:a9fe:a9fe::1]:443",
             "[2001:0:4136:e378:8000:63bf:3fff:fdd2]:443",
+            "[::a9fe:a9fe]:443",
+            "[::ffff:0:a9fe:a9fe]:443",
             "[fec0::1]:443",
             "[::]:443",
         ] {
