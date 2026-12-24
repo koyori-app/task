@@ -12,10 +12,11 @@ use utoipa::{PartialSchema, ToSchema};
 pub use crate::error::ServerError;
 pub use responses::{
     BadInputErrors, CredentialErrors, CrudErrors, DesktopAuthTokenErrors, DriveFolderErrors,
-    GithubAppDisabled, InternalOnlyError, InvalidInputError, OAuthErrors, PasswordChangeErrors,
-    PasswordResetCompleteErrors, PasswordResetRequestErrors, PasswordResetVerifyErrors,
-    PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors, ResendVerificationErrors,
-    SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors, VerifyEmailErrors,
+    DriveFolderUpdateErrors, GithubAppDisabled, InternalOnlyError, InvalidInputError, OAuthErrors,
+    PasswordChangeErrors, PasswordResetCompleteErrors, PasswordResetRequestErrors,
+    PasswordResetVerifyErrors, PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors,
+    ResendVerificationErrors, SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors,
+    VerifyEmailErrors,
 };
 
 /// スキーマのうち、ハンドラだけでは OpenAPI に載らないものを登録する。
@@ -26,6 +27,9 @@ pub fn register_schemas(openapi: &mut OpenApi) {
 
     register_schema::<ServerError>(components);
     register_schema::<payload::auth_2fa::Login2faResponse>(components);
+    // 移動の 409 の本文（`responses.rs` では入れ子の型を登録しない）
+    register_schema::<payload::drive_folders::FolderMoveShares>(components);
+    register_schema::<payload::drive_folders::FolderMoveShareFolder>(components);
     register_schema::<payload::auth_2fa::TotpSetupResponse>(components);
     register_schema::<payload::auth_2fa::VerifySetupResponse>(components);
     // 説明の付いた `OrUnknown` の欄（`payload::or_unknown::described_schema`）は中身の型を

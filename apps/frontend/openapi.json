@@ -13153,17 +13153,21 @@
             }
           },
           "409": {
-            "description": "フォルダ内にファイルまたはサブフォルダが存在します",
+            "description": "移動でプロジェクトが変わり、フォルダか配下に共有がある（本文に数と置き場。`revoke_shares: true` で共有を消して移せる）、またはプロジェクトルートの移動",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
+                  "description": "`PATCH` の移動が、共有があるために断られたときの `409` の本文。",
+                  "required": ["message", "shares"],
                   "properties": {
                     "message": {
                       "type": "string",
-                      "example": "internal-error"
+                      "description": "`folder-has-shares`",
+                      "example": "folder-has-shares"
+                    },
+                    "shares": {
+                      "$ref": "#/components/schemas/FolderMoveShares"
                     }
                   }
                 }
@@ -41465,6 +41469,55 @@
           }
         }
       },
+      "FolderMoveShareFolder": {
+        "type": "object",
+        "description": "移動で消えることになる共有の、フォルダごとの数。",
+        "required": ["id", "name", "user_count", "public_link_count"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "public_link_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "公開リンクの数",
+            "minimum": 0
+          },
+          "user_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "利用者指定の共有の数",
+            "minimum": 0
+          }
+        }
+      },
+      "FolderMoveShares": {
+        "type": "object",
+        "description": "移動で消えることになる共有。宛先の利用者やリンクのトークンは載せない（数と置き場だけ）。",
+        "required": ["user_count", "public_link_count", "folders"],
+        "properties": {
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderMoveShareFolder"
+            }
+          },
+          "public_link_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "user_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ForgejoAuthorizeUrlResponse": {
         "type": "object",
         "required": ["url"],
@@ -46297,6 +46350,10 @@
             "type": ["string", "null"],
             "format": "uuid",
             "description": "`null` でルートへ移動。フィールド省略時は変更なし。"
+          },
+          "revoke_shares": {
+            "type": "boolean",
+            "description": "`true` で、移動でプロジェクトが変わるとき、フォルダと配下の共有（利用者指定・公開リンク）を\n消してから移す。省略（`false`）で、共有があれば `409`（`FolderMoveConflict`）で断る。"
           }
         }
       },

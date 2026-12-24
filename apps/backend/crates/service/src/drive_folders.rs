@@ -95,54 +95,122 @@ pub async fn require_project_write<C: DbConn>(
     Err(AppError::Forbidden)
 }
 
+/// 共有を探す相手。
+enum ShareKey<'a> {
+    User(Uuid),
+    Token(&'a str),
+}
+
+/// 祖先の列にある共有のうち、読みの根拠になりうるもの（有効期限の内）が付いたフォルダの所属。
+struct ShareGrant {
+    tenant_id: Uuid,
+    project_id: Option<Uuid>,
+    created_by: Uuid,
+}
+
+/// フォルダと、その祖先に付いた有効な共有を、再帰 CTE の 1 文で集める。
+///
+/// 祖先を段ごとに読むと、深い木ほど往復が増える。共有の行が付いたフォルダの
+/// `project_id`・`tenant_id` も同じ文で取り、あとで引き直さずに済ませる。循環が混ざっても
+/// 止まるよう、`UNION`（`UNION ALL` でなく）で既に出た行を捨てる。
+async fn live_shares_on_path<C: ConnectionTrait>(
+    conn: &C,
+    folder_id: Uuid,
+    key: ShareKey<'_>,
+) -> Result<Vec<ShareGrant>, AppError> {
+    use sea_orm::{DbBackend, Statement};
+    let (target, value): (&str, sea_orm::Value) = match key {
+        ShareKey::User(user_id) => ("s.shared_with_user_id = $2", user_id.into()),
+        ShareKey::Token(token) => ("s.share_token = $2", token.into()),
+    };
+    let sql = format!(
+        r#"WITH RECURSIVE ancestors(id, parent_id) AS (
+            SELECT id, parent_id FROM drive_folders WHERE id = $1
+            UNION
+            SELECT parent.id, parent.parent_id
+            FROM drive_folders AS parent
+            JOIN ancestors ON parent.id = ancestors.parent_id
+        )
+        SELECT f.tenant_id, f.project_id, s.created_by
+        FROM ancestors
+        JOIN drive_folder_shares AS s ON s.folder_id = ancestors.id
+        JOIN drive_folders AS f ON f.id = s.folder_id
+        WHERE {target} AND (s.expires_at IS NULL OR s.expires_at > now())"#
+    );
+    let rows = conn
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            [folder_id.into(), value],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(ShareGrant {
+                tenant_id: row.try_get("", "tenant_id")?,
+                project_id: row.try_get("", "project_id")?,
+                created_by: row.try_get("", "created_by")?,
+            })
+        })
+        .collect()
+}
+
+/// 共有の作成者が、共有が付いたフォルダのプロジェクトに今も入れるか。
+///
+/// 共有を作れたのは、そのときフォルダが属していたプロジェクト（無ければテナント）に
+/// 入れる人だけである（`require_share_admin`）。フォルダは後から別のプロジェクトの下へ
+/// 移されうるので、作成の時の確認だけでは足りず、読むたびに今の `project_id` に対して
+/// 見直す。一般フォルダ（`project_id` なし）の共有は、これまでどおりテナント所属で足りる。
+async fn any_share_creator_can_still_enter<C: ConnectionTrait>(
+    conn: &C,
+    grants: Vec<ShareGrant>,
+) -> Result<bool, AppError> {
+    if grants.iter().any(|grant| grant.project_id.is_none()) {
+        return Ok(true);
+    }
+    // 同じ作成者・同じプロジェクトを何度も引かない（問い合わせの数は共有の数でなく、組の数で決まる）
+    let mut denied: Vec<(Uuid, Uuid, Uuid)> = Vec::new();
+    for grant in grants {
+        let Some(project_id) = grant.project_id else {
+            continue;
+        };
+        let pair = (grant.tenant_id, project_id, grant.created_by);
+        if denied.contains(&pair) {
+            continue;
+        }
+        if crate::access::can_access_project(conn, grant.tenant_id, project_id, grant.created_by)
+            .await?
+        {
+            return Ok(true);
+        }
+        denied.push(pair);
+    }
+    Ok(false)
+}
+
 /// フォルダかその祖先に、利用者あての有効な共有があるか。
+///
+/// プロジェクトフォルダに付いた共有は、作成者が今そのプロジェクトに入れるときだけ効く。
 pub async fn has_user_share<C: ConnectionTrait>(
     conn: &C,
     folder_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, AppError> {
-    let mut current = Some(folder_id);
-    while let Some(fid) = current {
-        let share = drive_folder_shares::Entity::find()
-            .filter(drive_folder_shares::Column::FolderId.eq(fid))
-            .filter(drive_folder_shares::Column::SharedWithUserId.eq(user_id))
-            .one(conn)
-            .await?;
-        if let Some(share) = share
-            && share.expires_at.map(|e| e > Utc::now()).unwrap_or(true)
-        {
-            return Ok(true);
-        }
-        let folder = drive_folders::Entity::find_by_id(fid).one(conn).await?;
-        current = folder.and_then(|f| f.parent_id);
-    }
-    Ok(false)
+    let grants = live_shares_on_path(conn, folder_id, ShareKey::User(user_id)).await?;
+    any_share_creator_can_still_enter(conn, grants).await
 }
 
 /// フォルダかその祖先に、このトークンの有効な公開リンクがあるか。
+///
+/// プロジェクトフォルダに付いた共有は、作成者が今そのプロジェクトに入れるときだけ効く。
 pub async fn has_token_share<C: DbConn>(
     conn: &C,
     folder_id: Uuid,
     token: &str,
 ) -> Result<bool, AppError> {
     let conn = conn.conn();
-    let mut current = Some(folder_id);
-    while let Some(fid) = current {
-        let share = drive_folder_shares::Entity::find()
-            .filter(drive_folder_shares::Column::FolderId.eq(fid))
-            .filter(drive_folder_shares::Column::ShareToken.eq(token))
-            .one(conn)
-            .await?;
-        if let Some(share) = share {
-            if share.expires_at.map(|e| e > Utc::now()).unwrap_or(true) {
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        let folder = drive_folders::Entity::find_by_id(fid).one(conn).await?;
-        current = folder.and_then(|f| f.parent_id);
-    }
-    Ok(false)
+    let grants = live_shares_on_path(conn, folder_id, ShareKey::Token(token)).await?;
+    any_share_creator_can_still_enter(conn, grants).await
 }
 
 async fn validate_parent<C: ConnectionTrait>(
@@ -188,10 +256,15 @@ async fn share_in_folder<C: ConnectionTrait>(
         .ok_or(AppError::NotFound)
 }
 
+/// トークンの共有と、それが付いたフォルダを引く。
+///
+/// 期限切れは `Gone`。プロジェクトフォルダに付いた共有は、作成者が今そのプロジェクトに
+/// 入れるときだけ効く（入れなければ `Forbidden`）。後から一般フォルダがプロジェクトの下へ
+/// 移されても、プロジェクトに入れない人が前もって作った公開リンクは効かない。
 async fn active_share_by_token<C: ConnectionTrait>(
     conn: &C,
     token: &str,
-) -> Result<drive_folder_shares::Model, AppError> {
+) -> Result<(drive_folder_shares::Model, drive_folders::Model), AppError> {
     let share = drive_folder_shares::Entity::find()
         .filter(drive_folder_shares::Column::ShareToken.eq(token))
         .one(conn)
@@ -200,7 +273,19 @@ async fn active_share_by_token<C: ConnectionTrait>(
     if is_share_expired(share.expires_at.as_ref()) {
         return Err(AppError::Gone);
     }
-    Ok(share)
+    let folder = drive_folders::Entity::find_by_id(share.folder_id)
+        .one(conn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let grants = vec![ShareGrant {
+        tenant_id: folder.tenant_id,
+        project_id: folder.project_id,
+        created_by: share.created_by,
+    }];
+    if !any_share_creator_can_still_enter(conn, grants).await? {
+        return Err(AppError::Forbidden);
+    }
+    Ok((share, folder))
 }
 
 fn parse_share_permission(permission: &str) -> Result<SharePermission, AppError> {
@@ -301,6 +386,7 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     // 移動元の ACL。プロジェクトフォルダを動かせるのはそのプロジェクトに入れる人だけ
     require_project_write(&txn, tenant_id, folder.project_id, user_id).await?;
 
+    let revoke_shares = payload.revoke_shares;
     let is_move = payload
         .parent_id
         .is_some_and(|parent_id| parent_id != folder.parent_id);
@@ -322,6 +408,12 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     };
 
     let previous_project_id = folder.project_id;
+    // プロジェクトが変わる移動は、フォルダと配下についた共有を持ち込む／持ち出す。共有は作った人が
+    // 元のプロジェクトで入れたことを前提にしたものなので、黙って引き継がず、断るか、同意を得て消す。
+    // 権限の確認（上）が先なので、権限の無い人には共有の有無を見せない
+    if is_move && destination_project_id != previous_project_id {
+        settle_shares_for_project_change(&txn, folder.id, revoke_shares).await?;
+    }
     let mut active: drive_folders::ActiveModel = folder.into();
     if let Some(name) = payload.name {
         active.name = Set(name);
@@ -347,6 +439,87 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     let refreshed = find_in_tenant(&txn, tenant_id, model.id).await?;
     txn.commit().await?;
     Ok(refreshed)
+}
+
+/// プロジェクトが変わる移動の前に、フォルダと配下の共有を片付ける。
+///
+/// 共有（期限内のもの）があるとき、`revoke_shares` が無ければ 409 で断り、あれば同じ
+/// トランザクションで消す（期限切れの行も一緒に消す）。共有が無ければ何もしない。
+async fn settle_shares_for_project_change<C: ConnectionTrait>(
+    txn: &C,
+    folder_id: Uuid,
+    revoke_shares: bool,
+) -> Result<(), AppError> {
+    let mut folder_ids = vec![folder_id];
+    folder_ids.extend(crate::drive::descendant_folder_ids(txn, folder_id).await?);
+    let shares = drive_folder_shares::Entity::find()
+        .filter(drive_folder_shares::Column::FolderId.is_in(folder_ids.clone()))
+        .all(txn)
+        .await?;
+    let live: Vec<&drive_folder_shares::Model> = shares
+        .iter()
+        .filter(|share| !is_share_expired(share.expires_at.as_ref()))
+        .collect();
+    if live.is_empty() && !revoke_shares {
+        return Ok(());
+    }
+    if !revoke_shares {
+        let mut per_folder: Vec<(Uuid, u64, u64)> = Vec::new();
+        for share in &live {
+            let index = match per_folder
+                .iter()
+                .position(|(id, _, _)| *id == share.folder_id)
+            {
+                Some(index) => index,
+                None => {
+                    per_folder.push((share.folder_id, 0, 0));
+                    per_folder.len() - 1
+                }
+            };
+            if share.shared_with_user_id.is_some() {
+                per_folder[index].1 += 1;
+            } else {
+                per_folder[index].2 += 1;
+            }
+        }
+        let names: std::collections::HashMap<Uuid, String> = drive_folders::Entity::find()
+            .filter(
+                drive_folders::Column::Id
+                    .is_in(per_folder.iter().map(|(id, _, _)| *id).collect::<Vec<_>>()),
+            )
+            .all(txn)
+            .await?
+            .into_iter()
+            .map(|folder| (folder.id, folder.name))
+            .collect();
+        let folders = per_folder
+            .iter()
+            .map(|(id, user_count, public_link_count)| {
+                payload::drive_folders::FolderMoveShareFolder {
+                    id: *id,
+                    name: names.get(id).cloned().unwrap_or_default(),
+                    user_count: *user_count,
+                    public_link_count: *public_link_count,
+                }
+            })
+            .collect::<Vec<_>>();
+        let conflict = payload::drive_folders::FolderMoveConflict {
+            message: "folder-has-shares".into(),
+            shares: payload::drive_folders::FolderMoveShares {
+                user_count: folders.iter().map(|f| f.user_count).sum(),
+                public_link_count: folders.iter().map(|f| f.public_link_count).sum(),
+                folders,
+            },
+        };
+        return Err(AppError::ConflictBody(
+            serde_json::to_value(conflict).map_err(|e| AppError::Internal(e.into()))?,
+        ));
+    }
+    drive_folder_shares::Entity::delete_many()
+        .filter(drive_folder_shares::Column::FolderId.is_in(folder_ids))
+        .exec(txn)
+        .await?;
+    Ok(())
 }
 
 pub async fn delete<C: DbConn<Conn: TransactionTrait>>(
@@ -461,11 +634,7 @@ pub async fn public_folder<C: DbConn>(
     token: &str,
 ) -> Result<PublicFolderResponse, AppError> {
     let conn = conn.conn();
-    let share = active_share_by_token(conn, token).await?;
-    let folder = drive_folders::Entity::find_by_id(share.folder_id)
-        .one(conn)
-        .await?
-        .ok_or(AppError::NotFound)?;
+    let (_, folder) = active_share_by_token(conn, token).await?;
     let created_by_name = users::Entity::find_by_id(folder.created_by)
         .one(conn)
         .await?
@@ -487,7 +656,7 @@ pub async fn public_files<C: DbConn>(
     token: &str,
 ) -> Result<Vec<drive_files::Model>, AppError> {
     let conn = conn.conn();
-    let share = active_share_by_token(conn, token).await?;
+    let (share, _) = active_share_by_token(conn, token).await?;
     Ok(drive_files::Entity::find()
         .filter(drive_files::Column::FolderId.eq(share.folder_id))
         .all(conn)

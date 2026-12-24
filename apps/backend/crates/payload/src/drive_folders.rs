@@ -35,6 +35,39 @@ pub struct UpdateFolderRequest {
     #[serde(default, deserialize_with = "crate::nullable::deserialize_some")]
     #[schema(value_type = String, format = "uuid", nullable)]
     pub parent_id: Option<Option<Uuid>>,
+    /// `true` で、移動でプロジェクトが変わるとき、フォルダと配下の共有（利用者指定・公開リンク）を
+    /// 消してから移す。省略（`false`）で、共有があれば `409`（`FolderMoveConflict`）で断る。
+    #[serde(default)]
+    pub revoke_shares: bool,
+}
+
+/// 移動で消えることになる共有の、フォルダごとの数。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FolderMoveShareFolder {
+    #[schema(value_type = String, format = "uuid")]
+    pub id: Uuid,
+    pub name: String,
+    /// 利用者指定の共有の数
+    pub user_count: u64,
+    /// 公開リンクの数
+    pub public_link_count: u64,
+}
+
+/// 移動で消えることになる共有。宛先の利用者やリンクのトークンは載せない（数と置き場だけ）。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FolderMoveShares {
+    pub user_count: u64,
+    pub public_link_count: u64,
+    pub folders: Vec<FolderMoveShareFolder>,
+}
+
+/// `PATCH` の移動が、共有があるために断られたときの `409` の本文。
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct FolderMoveConflict {
+    /// `folder-has-shares`
+    #[schema(example = "folder-has-shares")]
+    pub message: String,
+    pub shares: FolderMoveShares,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
