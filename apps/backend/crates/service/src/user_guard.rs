@@ -13,13 +13,20 @@
 //!   通常の停止中の利用者は、メンバーや担当にでき、パスワードの再設定もできる
 //!
 //! ロックは、`users` を書くなら [`lock_user`]、参照する行を足すだけなら外部キーの検査と同じ強さの
-//! [`lock_user_ref`]。[`lock_user`] は他の行を持たない先頭で取り、[`lock_user_ref`] は先頭か、
-//! 外部キーの検査が同じ行を取る位置で取る。どちらでもない位置に置くと、ロックの循環が増える。
+//! [`lock_user_ref`]・[`lock_user_refs`]。どれも、掃除する集合の表（`tasks`・`task_assignees` など）の
+//! 既存の行を取る前に呼ぶ。強制削除は利用者の行 → それらの行の順に取るので、外部キーの検査と同じ位置
+//! （タスクの行の後）で取ると互いを待つ。外部キーの検査そのものが取るロック（記録の操作者・通知の宛先）は、
+//! この決まりの対象ではない。
+
+use std::collections::HashMap;
 
 use entity::users;
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::LockType;
-use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QuerySelect};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbErr, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+};
 
 /// 利用者の行を `FOR UPDATE` で読む。`users` を書く経路が、トランザクションの最初に呼ぶ。
 pub(crate) async fn lock_user(
@@ -41,4 +48,21 @@ pub(crate) async fn lock_user_ref<C: ConnectionTrait>(
         .lock(LockType::KeyShare)
         .one(txn)
         .await
+}
+
+/// [`lock_user_ref`] の複数版。id の昇順に取り、居た利用者の行を id で引けるようにして返す。
+pub(crate) async fn lock_user_refs<C: ConnectionTrait>(
+    txn: &C,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, users::Model>, DbErr> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = users::Entity::find()
+        .filter(users::Column::Id.is_in(ids.iter().copied()))
+        .order_by_asc(users::Column::Id)
+        .lock(LockType::KeyShare)
+        .all(txn)
+        .await?;
+    Ok(rows.into_iter().map(|user| (user.id, user)).collect())
 }

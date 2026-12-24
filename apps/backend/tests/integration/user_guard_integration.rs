@@ -630,15 +630,11 @@ async fn deleted_user_is_not_assigned_on_add() {
     assert_not_assigned_after_deletion(Assign::Add).await;
 }
 
-/// 更新が最初に読んだ時点では担当だった人を、更新の途中で強制削除する。担当は復活しない。
-#[tokio::test]
-async fn kept_assignee_deleted_during_update_is_not_restored() {
-    let f = setup_owned_by_target().await;
+/// 対象を担当に書いた単体更新がタスクの行を取った後に、対象の強制削除を投げる。どちらも成功し、
+/// 担当は残らない。
+async fn assert_update_then_deletion(f: &Fixture, task_id: Uuid) {
     let db = &f.app.state.db;
-    let task = f
-        .create_task(f.admin.id, &[f.target.id])
-        .await
-        .expect("task");
+    let actor = f.app.insert_user(false, false).await;
     let label = labels::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set("label".into()),
@@ -652,7 +648,7 @@ async fn kept_assignee_deleted_during_update_is_not_restored() {
     .await
     .expect("insert label");
     // ラベルを付けるときの外部キーの検査で、タスクの行を取った後の更新を止める
-    let (blocker, pid) = f
+    let held = f
         .hold(
             "SELECT pg_backend_pid() AS pid FROM labels WHERE id = $1 FOR UPDATE",
             label.id,
@@ -663,39 +659,67 @@ async fn kept_assignee_deleted_during_update_is_not_restored() {
         "assignees": [{ "user_id": f.target.id, "role": "assignee" }],
     }))
     .expect("payload");
-    let (result, ()) = tokio::join!(
-        service::task_update::update_task(
-            db,
-            f.tp.tenant_id,
-            f.tp.project_id,
-            task.id,
-            f.admin.id,
-            &payload,
-        ),
-        async {
-            wait_blocked(&f.app, pid, 1).await;
-            f.delete().await.expect("delete user");
-            blocker.commit().await.expect("release blocker");
-        },
-    );
-    assert!(
-        matches!(result, Err(AppError::Forbidden)),
-        "{:?}",
-        result.map(|_| ())
-    );
+    let (updated, deleted) = f
+        .race(
+            held,
+            service::task_update::update_task(
+                db,
+                f.tp.tenant_id,
+                f.tp.project_id,
+                task_id,
+                actor.id,
+                &payload,
+            ),
+            f.delete(),
+        )
+        .await;
+    updated.expect("update task");
+    deleted.expect("delete user");
     assert_eq!(f.assignments().await, 0);
 }
 
-/// 既に担当している人を指定した一括更新は、その人の行を待たないので、強制削除とデッドロックしない。
+/// 担当に残した人を更新の途中で強制削除しても、削除が更新の確定を待ってから担当を消す。
+#[tokio::test]
+async fn kept_assignee_is_removed_by_deletion_after_update() {
+    let f = setup_owned_by_target().await;
+    let task = f
+        .create_task(f.admin.id, &[f.target.id])
+        .await
+        .expect("task");
+    assert_update_then_deletion(&f, task.id).await;
+}
+
+/// 作成者を担当に足す更新は、作成者の行をタスクの行より先に取るので、強制削除とデッドロックしない。
+#[tokio::test]
+async fn update_adding_the_creator_does_not_deadlock_with_deletion() {
+    let f = setup_owned_by_target().await;
+    let task = f.create_task(f.target.id, &[]).await.expect("task");
+    assert_update_then_deletion(&f, task.id).await;
+}
+
+/// 既に担当している人を指定した一括更新は、その人の行を先に取るので、強制削除とデッドロックしない。
 #[tokio::test]
 async fn bulk_update_with_current_assignee_does_not_deadlock_with_deletion() {
     let f = setup_owned_by_target().await;
-    let db = &f.app.state.db;
-    let actor = f.app.insert_user(false, false).await;
     let task = f
         .create_task(f.target.id, &[f.target.id])
         .await
         .expect("task");
+    assert_bulk_update_then_deletion(&f, task.id).await;
+}
+
+/// 一括更新で作成者を担当に足す場合も同じ。
+#[tokio::test]
+async fn bulk_update_adding_the_creator_does_not_deadlock_with_deletion() {
+    let f = setup_owned_by_target().await;
+    let task = f.create_task(f.target.id, &[]).await.expect("task");
+    assert_bulk_update_then_deletion(&f, task.id).await;
+}
+
+/// [`assert_update_then_deletion`] の一括更新版。
+async fn assert_bulk_update_then_deletion(f: &Fixture, task_id: Uuid) {
+    let db = &f.app.state.db;
+    let actor = f.app.insert_user(false, false).await;
     let doing = Uuid::new_v4();
     insert_status(
         db,
@@ -726,7 +750,7 @@ async fn bulk_update_with_current_assignee_does_not_deadlock_with_deletion() {
                 db,
                 f.tp.tenant_id,
                 f.tp.project_id,
-                task.id,
+                task_id,
                 actor.id,
                 &update,
             ),

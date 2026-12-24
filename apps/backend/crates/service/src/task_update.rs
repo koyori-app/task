@@ -17,11 +17,12 @@ use entity::{
 use payload::task_extensions::BulkUpdateFields;
 use payload::tasks::UpdateTaskRequest;
 
-use crate::access::{require_assignable, require_project_access};
+use crate::access::require_assignable_locked;
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch, dispatch_label_diff};
 use crate::task_activities::{extract_mentions, priority_label, status_name, task_label_entries};
 use crate::task_types;
+use crate::user_guard::{lock_user_ref, lock_user_refs};
 
 async fn record_task_field_activities<C: ConnectionTrait>(
     db: &C,
@@ -210,6 +211,15 @@ async fn update_task_once(
         actor_id: Some(actor_id),
         notify: true,
     };
+
+    // 担当に書かれた利用者の行は、タスク行より先に取る（強制削除の「利用者の行 → タスク行」と同じ向き）
+    let assignee_ids: Vec<Uuid> = payload
+        .assignees
+        .iter()
+        .flatten()
+        .map(|a| a.user_id)
+        .collect();
+    let locked_users = lock_user_refs(&txn, &assignee_ids).await?;
 
     // 付ける種別・マイルストーンの行はタスク行より先に `FOR KEY SHARE` で取る（削除の「消す行 → タスク行」と
     // 同じ向き。service::task_types の方針）。親を変える SERIALIZABLE の更新では、待った後に 40001 になり、
@@ -469,10 +479,10 @@ async fn update_task_once(
             {
                 continue;
             }
-            // 残る担当者の行には触れないので、確かめるのは新しく足す人だけ。プロジェクトに入れなく
-            // なった人が残っていても、ほかの人を足し外しできる。足すかどうかを決めた読み取りの後に
-            // 確かめる（前に確かめると、その間に強制削除が消した担当を付け直す）
-            require_assignable(&txn, tenant_id, project_id, assignee.user_id).await?;
+            // 新しく足す人だけを、先頭で取った行で確かめる。残る担当者は確かめないので、プロジェクトに
+            // 入れなくなった人が残っていても、ほかの人を足し外しできる
+            let user = locked_users.get(&assignee.user_id);
+            require_assignable_locked(&txn, tenant_id, project_id, user).await?;
             task_assignees::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 task_id: Set(task_id),
@@ -595,6 +605,11 @@ pub async fn bulk_update_one(
         // 一括更新は通知しない（docs/dev/features/tasks/7.extensions.md）
         notify: false,
     };
+    // 担当に足す利用者の行は、タスク行より先に取る（強制削除の「利用者の行 → タスク行」と同じ向き）
+    let assignee = match update.assignee_id {
+        Some(id) => lock_user_ref(&txn, id).await?,
+        None => None,
+    };
     // スプリント行はタスク行より先に取る（スプリントの完了・割り当てと同じ向き）。外部キーの検査と同じ強さで、
     // 完了済みのスプリントへの割り当ても今と同じく通す
     if !update.clear_sprint_id
@@ -655,11 +670,8 @@ pub async fn bulk_update_one(
             .one(&txn)
             .await?
             .is_some();
-        if exists {
-            // 行を足さないので、利用者の行はロックしない（強制削除とデッドロックする）
-            require_project_access(&txn, tenant_id, project_id, assignee_id).await?;
-        } else {
-            require_assignable(&txn, tenant_id, project_id, assignee_id).await?;
+        require_assignable_locked(&txn, tenant_id, project_id, assignee.as_ref()).await?;
+        if !exists {
             task_assignees::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 task_id: Set(task_id),
