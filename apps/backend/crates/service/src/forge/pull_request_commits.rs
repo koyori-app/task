@@ -15,6 +15,7 @@ use entity::{forge_pull_request_commits, forge_pull_requests};
 
 use super::commits::{apply_push, upsert_commit};
 use super::events::{ForgeCommit, ForgeRepo};
+use super::pull_requests::{head_is_in_repo, row_head_repo};
 
 /// ホストのコミット一覧の 1 ページ。
 #[derive(Debug)]
@@ -86,8 +87,11 @@ where
         }
     };
 
-    // 1〜2: コミット実体とタスクへのリンク・アクティビティ（Push と同じ。リンク先タスクのプロジェクトに置く）
-    apply_push(&txn, project_id, repo, &commits).await?;
+    // 1〜2: コミット実体とタスクへのリンク・アクティビティ（Push と同じ。リンク先タスクのプロジェクトに置く）。
+    // フォークの PR のコミットは誰でも書けるので、タスクへは結ばない。後から push で届けばその経路で結ぶ
+    if head_is_in_repo(row_head_repo(&pull_request).as_ref(), repo) {
+        apply_push(&txn, project_id, repo, &commits).await?;
+    }
     // 3: 中間表は PR 行と同じプロジェクトのコミット行に結ぶ（タスクに結ばないコミットもここで実体ができる）
     let mut commit_ids = Vec::with_capacity(commits.len());
     for commit in &commits {

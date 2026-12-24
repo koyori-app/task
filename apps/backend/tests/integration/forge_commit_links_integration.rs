@@ -1372,3 +1372,35 @@ async fn forge_webhook_delivery_retention_sweeper_lifecycle_and_db_error() {
         .await
         .expect("shared pool remains usable");
 }
+
+/// 1 つのコミットメッセージから拾う参照は 50 件までで、51 件目のタスクにはリンクも履歴も付かない（TASK-875）。
+#[tokio::test]
+async fn commit_message_references_stop_at_the_limit() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mut tasks = Vec::new();
+    for seq in 1..=51 {
+        tasks.push(insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await);
+    }
+    let message: String = (1..=51).map(|seq| format!("{}-{seq} ", fx.key)).collect();
+    apply_push(
+        &app.state.db,
+        fx.tp.project_id,
+        &repo(),
+        &[commit(&message)],
+    )
+    .await
+    .expect("apply push");
+
+    for (index, task) in tasks.iter().enumerate() {
+        let expected = u64::from(index < 50);
+        assert_eq!(link_rows(&app, *task).await, expected, "{} 件目", index + 1);
+        assert_eq!(
+            commit_activities(&app, *task).await.len() as u64,
+            expected,
+            "{} 件目",
+            index + 1
+        );
+    }
+    app.cleanup_user(fx.owner_id).await;
+}

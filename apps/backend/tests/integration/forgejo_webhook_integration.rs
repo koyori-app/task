@@ -198,7 +198,7 @@ impl Fx {
                 "draft": draft,
                 "merged": merged,
                 "merged_at": merged.then_some("2026-12-01T00:10:00Z"),
-                "head": { "ref": "feat", "sha": sha(0x11), "repo": null },
+                "head": { "ref": "feat", "sha": sha(0x11), "repo": self.repository(OWNER, NAME) },
                 "base": { "ref": "main", "sha": sha(0x22), "repo": null },
                 "html_url": html_url,
                 "updated_at": chrono::Utc::now(),

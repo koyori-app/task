@@ -572,3 +572,95 @@ async fn delete_branch_link_requires_the_task_and_write_scope() {
 
     app.cleanup_user(fx.owner_id).await;
 }
+
+/// フォークの PR と head のリポジトリが分からない PR のコミットは、実体と中間表だけを作り、
+/// タスクへ結ばない（TASK-875）。同じコミットが後から push で届けば結ぶ。同じリポジトリの PR では結ぶ。
+// serial: GITHUB_API_BASE_URL を差し替えるため、他の GitHub テストと並列に走らせない。
+#[serial_test::serial]
+#[tokio::test]
+async fn fork_pull_request_commits_are_stored_without_task_links() {
+    let mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let message = format!("fix: {}-1", fx.key);
+    let link_count = || async {
+        forge_commit_links::Entity::find()
+            .filter(forge_commit_links::Column::TaskId.eq(task))
+            .count(&app.state.db)
+            .await
+            .expect("count links")
+    };
+
+    for (number, prefix, head_repo) in [
+        (
+            875,
+            'a',
+            serde_json::json!({ "name": REPO_NAME, "owner": { "login": "outsider" } }),
+        ),
+        (876, 'b', serde_json::Value::Null),
+    ] {
+        let listed = vec![api_commit(&sha(prefix, 1), &message)];
+        mount_pr_commits(&mock_server, number, &listed).await;
+        let mut opened = pr_payload(
+            fx.installation_id,
+            "opened",
+            number,
+            "feat",
+            None,
+            "2026-10-01T00:00:00Z",
+        );
+        opened["pull_request"]["head"]["repo"] = head_repo;
+        deliver(&app, &fx, &opened).await.expect("opened");
+        let pr = pr_row(&app, fx.tp.project_id, number).await;
+        assert!(pr.commits_complete, "#{number}");
+        assert_eq!(pr_commit_shas(&app, pr.id).await, shas(&listed));
+        assert_eq!(link_count().await, 0, "#{number}");
+        assert_eq!(
+            task_activity_count(&app, task, Some(COMMIT_LINKED_EVENT)).await,
+            0,
+            "#{number}"
+        );
+    }
+
+    // マージ後の push で同じコミットが届く
+    service::forge::commits::apply_push(
+        &app.state.db,
+        fx.tp.project_id,
+        &repo(),
+        &[service::forge::events::ForgeCommit {
+            sha: sha('a', 1),
+            message: message.clone(),
+            author_handle: "yupix".into(),
+            author_name: "Yupix".into(),
+            committed_at: chrono::Utc::now(),
+            html_url: format!(
+                "https://github.com/{REPO_OWNER}/{REPO_NAME}/commit/{}",
+                sha('a', 1)
+            ),
+        }],
+    )
+    .await
+    .expect("apply push");
+    assert_eq!(link_count().await, 1, "push で届けば結ぶ");
+
+    // 対照: 同じリポジトリの PR
+    mount_pr_commits(&mock_server, 877, &[api_commit(&sha('c', 1), &message)]).await;
+    let opened = pr_payload(
+        fx.installation_id,
+        "opened",
+        877,
+        "feat",
+        None,
+        "2026-10-01T00:00:00Z",
+    );
+    deliver(&app, &fx, &opened).await.expect("opened");
+    assert_eq!(link_count().await, 2);
+    assert_eq!(
+        task_activity_count(&app, task, Some(COMMIT_LINKED_EVENT)).await,
+        2
+    );
+
+    remove_github_base();
+    app.cleanup_user(fx.owner_id).await;
+}

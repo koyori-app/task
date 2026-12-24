@@ -84,6 +84,16 @@ pub struct HeadRepo {
     pub name: String,
 }
 
+/// head のブランチが送り先のリポジトリにある PR は、そこへ push できる人が開いている。
+/// フォークからの PR と、head のリポジトリが分からない PR は、ステータスを動かす根拠にも、
+/// コミットをタスクへ結ぶ根拠にもしない。
+pub(super) fn head_is_in_repo(head: Option<&HeadRepo>, repo: &ForgeRepo) -> bool {
+    head.is_some_and(|head| {
+        head.owner.eq_ignore_ascii_case(&repo.repo_owner)
+            && head.name.eq_ignore_ascii_case(&repo.repo_name)
+    })
+}
+
 /// PR イベントを現在状態へ反映する。適用したら `true`、古いイベントで何もしなかったら `false`。
 ///
 /// `project_id` は webhook を受けた連携のプロジェクト（PR 行の持ち主）。`KEY-N` はそのテナント内で解決する。
@@ -207,8 +217,16 @@ where
         (LinkSource::Body, &snapshot.body),
         (LinkSource::Branch, &snapshot.head_branch),
     ] {
-        let targets =
-            task_refs::resolve(&txn, project.tenant_id, &task_refs::extract(text)).await?;
+        let refs = task_refs::extract_from_host(
+            text,
+            &format_args!(
+                "{}/{}#{number} {}",
+                repo.repo_owner,
+                repo.repo_name,
+                source.to_value()
+            ),
+        );
+        let targets = task_refs::resolve(&txn, project.tenant_id, &refs).await?;
         forge_pull_request_links::Entity::delete_many()
             .filter(forge_pull_request_links::Column::PullRequestId.eq(pull_request_id))
             .filter(forge_pull_request_links::Column::Source.eq(source))
@@ -303,14 +321,24 @@ where
     if state == PullRequestState::Open
         && let Some(target_status) = target_status
     {
-        super::review_effects::advance_implementation_tasks(
-            &txn,
-            pull_request_id,
-            project.tenant_id,
-            &snapshot.title,
-            target_status,
-        )
-        .await?;
+        if head_is_in_repo(snapshot.head_repo.as_ref(), repo) {
+            super::review_effects::advance_implementation_tasks(
+                &txn,
+                pull_request_id,
+                project.tenant_id,
+                &snapshot.title,
+                target_status,
+            )
+            .await?;
+        } else {
+            tracing::info!(
+                %project_id,
+                repo_owner = %repo.repo_owner,
+                repo_name = %repo.repo_name,
+                number,
+                "task statuses were not advanced: the pull request head is outside the repository"
+            );
+        }
     }
     txn.commit().await?;
     Ok(true)
@@ -353,12 +381,14 @@ pub async fn stored_head_repo<C: DbConn>(
         .filter(forge_pull_requests::Column::Number.eq(number))
         .one(db)
         .await?;
-    Ok(row.and_then(|row| {
-        Some(HeadRepo {
-            owner: row.head_repo_owner?,
-            name: row.head_repo_name?,
-        })
-    }))
+    Ok(row.as_ref().and_then(row_head_repo))
+}
+
+pub(super) fn row_head_repo(row: &forge_pull_requests::Model) -> Option<HeadRepo> {
+    Some(HeadRepo {
+        owner: row.head_repo_owner.clone()?,
+        name: row.head_repo_name.clone()?,
+    })
 }
 
 /// 手で PR をタスクにリンクする（§8）。PR 行が無ければ `state = unknown` で作り、`source = manual` の行を
@@ -542,6 +572,25 @@ pub async fn set_role(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn head_is_in_repo_only_for_the_same_owner_and_name() {
+        let repo = ForgeRepo {
+            host: "github".into(),
+            host_url: "https://github.com".into(),
+            repo_owner: "acme".into(),
+            repo_name: "backend".into(),
+        };
+        let head = |owner: &str, name: &str| HeadRepo {
+            owner: owner.into(),
+            name: name.into(),
+        };
+        assert!(head_is_in_repo(Some(&head("acme", "backend")), &repo));
+        assert!(head_is_in_repo(Some(&head("Acme", "Backend")), &repo));
+        assert!(!head_is_in_repo(Some(&head("outsider", "backend")), &repo));
+        assert!(!head_is_in_repo(Some(&head("acme", "backend-fork")), &repo));
+        assert!(!head_is_in_repo(None, &repo));
+    }
 
     #[test]
     fn pull_request_role_prefers_the_override_then_closes_then_the_title_tail() {

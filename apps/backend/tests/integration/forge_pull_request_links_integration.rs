@@ -819,3 +819,70 @@ async fn task_forge_requires_access_to_the_task() {
     }
     app.cleanup_user(fx.owner_id).await;
 }
+
+/// 1 つの本文から拾う参照は 50 件までで、51 件目はリンクもステータスの移動もしない（TASK-875）。
+// serial: GITHUB_API_BASE_URL を差し替えるため、他の GitHub テストと並列に走らせない。
+#[serial_test::serial]
+#[tokio::test]
+async fn pull_request_body_references_stop_at_the_limit() {
+    let _mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let review = crate::common::insert_status(
+        &app.state.db,
+        Uuid::new_v4(),
+        fx.tp.project_id,
+        "Review",
+        "#a855f7",
+        1,
+        entity::project_statuses::StatusCategory::Review,
+        false,
+        false,
+    )
+    .await
+    .expect("insert review status")
+    .id;
+    let mut tasks = Vec::new();
+    for seq in 1..=51 {
+        tasks.push(insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await);
+    }
+    let body: String = (1..=51)
+        .map(|seq| format!("Closes {}-{seq}\n", fx.key))
+        .collect();
+    let mut opened = pr_payload(
+        fx.installation_id,
+        "opened",
+        875,
+        "feat",
+        Some(&body),
+        "2026-10-01T00:00:00Z",
+    );
+    opened["pull_request"]["draft"] = false.into();
+    deliver(&app, &fx, &opened).await.expect("opened");
+
+    for (index, task) in tasks.iter().enumerate() {
+        let (expected_links, expected_status) = if index < 50 {
+            (vec![("body".to_owned(), true)], review)
+        } else {
+            (vec![], fx.status_id)
+        };
+        assert_eq!(
+            links(&app, *task).await,
+            expected_links,
+            "{} 件目",
+            index + 1
+        );
+        let row = entity::tasks::Entity::find_by_id(*task)
+            .one(&app.state.db)
+            .await
+            .expect("query task")
+            .expect("task row");
+        assert_eq!(row.status_id, expected_status, "{} 件目", index + 1);
+    }
+
+    // SAFETY: serial アトリビュートにより他テストとの並列実行を防いでいる。
+    unsafe {
+        std::env::remove_var("GITHUB_API_BASE_URL");
+    }
+    app.cleanup_user(fx.owner_id).await;
+}

@@ -1,7 +1,9 @@
 //! TASK-611: レビュー可能な PR は実装対象のみを前方へ移す。古いイベント・再送・完了・言及は移さない。
 use crate::common::TestApp;
 use crate::forge_commit_links_integration::{insert_project, insert_status, insert_task, setup};
-use crate::forge_pull_request_links_integration::{deliver, github_mock, pr_payload, pr_row};
+use crate::forge_pull_request_links_integration::{
+    deliver, github_mock, links, pr_payload, pr_row,
+};
 use entity::{forge_pull_request_roles, project_statuses, task_activities, tasks};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
 use uuid::Uuid;
@@ -592,6 +594,58 @@ async fn ready_for_review_holding_task_rows_does_not_block_foreign_key_checks() 
     delivered.unwrap();
     assert_eq!(status(&app, low).await, review);
     assert_eq!(status(&app, high).await, review);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// フォークの PR と head のリポジトリが分からない PR は、リンクだけを付けてステータスを動かさない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn fork_pull_request_links_but_does_not_move_tasks() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Progress", 1, false).await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let body = format!("Closes {}-1", fx.key);
+    let fork = serde_json::json!({ "name": "backend", "owner": { "login": "outsider" } });
+    let mut linked = 0;
+    for (number, head_repo, draft) in [
+        (875, fork.clone(), false),
+        (876, fork, true),
+        // フォークが消えた PR
+        (877, serde_json::Value::Null, false),
+        (878, serde_json::Value::Null, true),
+    ] {
+        let mut event = pr_payload(
+            fx.installation_id,
+            "opened",
+            number,
+            "from a fork",
+            Some(&body),
+            "2026-12-01T10:00:00Z",
+        );
+        event["pull_request"]["head"]["repo"] = head_repo;
+        event["pull_request"]["draft"] = draft.into();
+        deliver(&app, &fx, &event).await.unwrap();
+        linked += 1;
+        assert_eq!(
+            links(&app, task).await,
+            vec![("body".to_owned(), true); linked],
+            "#{number} のリンクは付く"
+        );
+        assert_eq!(status(&app, task).await, fx.status_id, "#{number} opened");
+        event["action"] = "ready_for_review".into();
+        event["pull_request"]["draft"] = false.into();
+        event["pull_request"]["updated_at"] = "2026-12-01T10:00:01Z".into();
+        deliver(&app, &fx, &event).await.unwrap();
+        assert_eq!(
+            status(&app, task).await,
+            fx.status_id,
+            "#{number} ready_for_review"
+        );
+    }
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }

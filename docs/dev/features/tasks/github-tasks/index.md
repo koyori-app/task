@@ -75,6 +75,8 @@ PR タイトル・PR 本文・コミットメッセージ・ブランチ名か�
 
 クローズキーワードは `Close` / `Closes` / `Closed` / `Fix` / `Fixes` / `Fixed` / `Resolve` / `Resolves` / `Resolved` / `Implement` / `Implements` / `Implemented` である。大小文字を問わない。GitHub と GitLab の集合の和である。キーワードと `KEY-N` の間には空白が必要で、`Closes: ENG-42` のようにコロンを挟んでもよい。PR タイトルと PR 本文の両方が対象である。ホスト自身の `Closes #N`（Issue クローズ）とは構文が異なるので衝突しない。
 
+1 つの本文（PR タイトル、PR 本文、ブランチ名、コミットメッセージのそれぞれ）から拾う参照は、現れた順で 50 件までである。超えた分はリンクにも自動クローズにも使わない。
+
 ### PR の役割
 
 リンクされた PR は、タスクごとに実装か言及のどちらかの役割を持つ。画面は実装の PR を題の上に、言及の PR をリポジトリセクションに分けて出す（TASK-525）。本文でタスクに触れただけの PR が、そのタスクの PR と見分けられなかったためである。
@@ -675,3 +677,4 @@ PR 詳細 API の設計は次のとおりである。
 | 2026-12-09 | GitHub の webhook（push・pull_request）の 64 桁の SHA を、長さで判じずにそのまま取り込む（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。push の `before` のゼロ SHA も 64 桁になる（GitHub Docs「About repositories」）。ゼロ SHA は長さでなく「全部が 0」で見る |
 | 2026-12-11 | リポジトリの 4 列を `forge_repositories` に寄せ、PR・コミット・ブランチの行と連携行は FK で指す。行は書き換えず、連携先の切り替え・解除・改名の後も残す（TASK-700） | 4 つの表が同じ 4 列を持ち、UNIQUE が `project_id` を含む 6 列の複合になっていた。残せば、過去の連携先の PR 行をタスクとレビューから辿れる。書き換えないと、同時実行で守るものが行の作成の競合だけになる |
 | 2026-12-11 | `reviews` を `pull_request_id` で PR 行へ結び、PR を値で指す列・ラウンドに保存した題と作者と head・`integration_id` を消す。FK は `ON DELETE NO ACTION`、連携の無いラウンドにも空のリポジトリの行の PR 行を作る（TASK-701） | プロジェクトの削除では `reviews` と PR 行の CASCADE が 1 文で走るので、文の終わりに検査する NO ACTION にする。FK を NULL 可にすると、連携の無いラウンドだけ採番の UNIQUE と読み出しが別の形になる |
+| 2026-12-24 | PR がタスクのステータスを動かす根拠と、PR のコミットをタスクへリンクする根拠を、head のブランチが送り先のリポジトリにあることにする。拾う参照は 1 つの本文につき 50 件までにする（TASK-875） | 公開リポジトリではフォークから誰でも PR を開けるので、関係のないプロジェクトのタスクまで動かせた。head のリポジトリは 3 ホストとも同じ形で取れるが、GitHub の `author_association` に当たる欄は GitLab と Forgejo の配信に無い |
