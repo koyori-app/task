@@ -6,8 +6,8 @@ use std::future::Future;
 
 use entity::tenant_members::TenantRole;
 use entity::{
-    personal_tokens, project_statuses, recovery_codes, task_assignees, tasks, tenant_invitations,
-    tenant_members, totp_credentials, users,
+    labels, personal_tokens, project_statuses, recovery_codes, task_assignees, tasks,
+    tenant_invitations, tenant_members, totp_credentials, users,
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
@@ -628,6 +628,114 @@ async fn deleted_user_is_not_assigned_on_bulk_update() {
 #[tokio::test]
 async fn deleted_user_is_not_assigned_on_add() {
     assert_not_assigned_after_deletion(Assign::Add).await;
+}
+
+/// 更新が最初に読んだ時点では担当だった人を、更新の途中で強制削除する。担当は復活しない。
+#[tokio::test]
+async fn kept_assignee_deleted_during_update_is_not_restored() {
+    let f = setup_owned_by_target().await;
+    let db = &f.app.state.db;
+    let task = f
+        .create_task(f.admin.id, &[f.target.id])
+        .await
+        .expect("task");
+    let label = labels::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set("label".into()),
+        description: Set(String::new()),
+        color: Set("#111111".into()),
+        icon_url: Set(None),
+        project_id: Set(Some(f.tp.project_id)),
+        icon_emoji: Set(None),
+    }
+    .insert(db)
+    .await
+    .expect("insert label");
+    // ラベルを付けるときの外部キーの検査で、タスクの行を取った後の更新を止める
+    let (blocker, pid) = f
+        .hold(
+            "SELECT pg_backend_pid() AS pid FROM labels WHERE id = $1 FOR UPDATE",
+            label.id,
+        )
+        .await;
+    let payload = serde_json::from_value(json!({
+        "add_label_ids": [label.id],
+        "assignees": [{ "user_id": f.target.id, "role": "assignee" }],
+    }))
+    .expect("payload");
+    let (result, ()) = tokio::join!(
+        service::task_update::update_task(
+            db,
+            f.tp.tenant_id,
+            f.tp.project_id,
+            task.id,
+            f.admin.id,
+            &payload,
+        ),
+        async {
+            wait_blocked(&f.app, pid, 1).await;
+            f.delete().await.expect("delete user");
+            blocker.commit().await.expect("release blocker");
+        },
+    );
+    assert!(
+        matches!(result, Err(AppError::Forbidden)),
+        "{:?}",
+        result.map(|_| ())
+    );
+    assert_eq!(f.assignments().await, 0);
+}
+
+/// 既に担当している人を指定した一括更新は、その人の行を待たないので、強制削除とデッドロックしない。
+#[tokio::test]
+async fn bulk_update_with_current_assignee_does_not_deadlock_with_deletion() {
+    let f = setup_owned_by_target().await;
+    let db = &f.app.state.db;
+    let actor = f.app.insert_user(false, false).await;
+    let task = f
+        .create_task(f.target.id, &[f.target.id])
+        .await
+        .expect("task");
+    let doing = Uuid::new_v4();
+    insert_status(
+        db,
+        doing,
+        f.tp.project_id,
+        "Doing",
+        "#336699",
+        1,
+        project_statuses::StatusCategory::InProgress,
+        false,
+        false,
+    )
+    .await
+    .expect("insert status");
+    // ステータスの変更の記録が操作者を参照するので、タスクの行を取った後の更新がここで止まる
+    let held = f
+        .hold(
+            "SELECT pg_backend_pid() AS pid FROM users WHERE id = $1 FOR UPDATE",
+            actor.id,
+        )
+        .await;
+    let update = serde_json::from_value(json!({ "status_id": doing, "assignee_id": f.target.id }))
+        .expect("payload");
+    let (updated, deleted) = f
+        .race(
+            held,
+            service::task_update::bulk_update_one(
+                db,
+                f.tp.tenant_id,
+                f.tp.project_id,
+                task.id,
+                actor.id,
+                &update,
+            ),
+            f.delete(),
+        )
+        .await;
+    updated.expect("bulk update");
+    deleted.expect("delete user");
+    assert_eq!(f.assignments().await, 0);
 }
 
 /// 対照: 通常の停止中の利用者は、名指しとメールのトークンの操作を拒否されない。

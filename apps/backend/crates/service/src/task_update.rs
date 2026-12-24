@@ -17,7 +17,7 @@ use entity::{
 use payload::task_extensions::BulkUpdateFields;
 use payload::tasks::UpdateTaskRequest;
 
-use crate::access::require_assignable;
+use crate::access::{require_assignable, require_project_access};
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch, dispatch_label_diff};
 use crate::task_activities::{extract_mentions, priority_label, status_name, task_label_entries};
@@ -267,21 +267,10 @@ async fn update_task_once(
     let task_snapshot = task.clone();
     let existing_soft = task.soft_deadline.map(|dt| dt.with_timezone(&Utc));
     let existing_hard = task.hard_deadline.map(|dt| dt.with_timezone(&Utc));
-    if let Some(ref assignees) = payload.assignees {
-        let current = task_assignees::Entity::find()
-            .filter(task_assignees::Column::TaskId.eq(task_id))
-            .all(&txn)
-            .await?;
-        for assignee in assignees {
-            if assignee.role.is_empty() {
-                return Err(AppError::BadRequest);
-            }
-            // 残る担当者の行には触れないので、確かめるのは新しく足す人だけ。プロジェクトに入れなく
-            // なった人が残っていても、ほかの人を足し外しできる
-            if !current.iter().any(|old| old.user_id == assignee.user_id) {
-                require_assignable(&txn, tenant_id, project_id, assignee.user_id).await?;
-            }
-        }
+    if let Some(ref assignees) = payload.assignees
+        && assignees.iter().any(|assignee| assignee.role.is_empty())
+    {
+        return Err(AppError::BadRequest);
     }
 
     let mut active: tasks::ActiveModel = task.into();
@@ -480,6 +469,10 @@ async fn update_task_once(
             {
                 continue;
             }
+            // 残る担当者の行には触れないので、確かめるのは新しく足す人だけ。プロジェクトに入れなく
+            // なった人が残っていても、ほかの人を足し外しできる。足すかどうかを決めた読み取りの後に
+            // 確かめる（前に確かめると、その間に強制削除が消した担当を付け直す）
+            require_assignable(&txn, tenant_id, project_id, assignee.user_id).await?;
             task_assignees::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 task_id: Set(task_id),
@@ -656,14 +649,17 @@ pub async fn bulk_update_one(
     let updated = active.update(&txn).await?;
 
     if let Some(assignee_id) = update.assignee_id {
-        require_assignable(&txn, tenant_id, project_id, assignee_id).await?;
         let exists = task_assignees::Entity::find()
             .filter(task_assignees::Column::TaskId.eq(task_id))
             .filter(task_assignees::Column::UserId.eq(assignee_id))
             .one(&txn)
             .await?
             .is_some();
-        if !exists {
+        if exists {
+            // 行を足さないので、利用者の行はロックしない（強制削除とデッドロックする）
+            require_project_access(&txn, tenant_id, project_id, assignee_id).await?;
+        } else {
+            require_assignable(&txn, tenant_id, project_id, assignee_id).await?;
             task_assignees::ActiveModel {
                 id: Set(Uuid::new_v4()),
                 task_id: Set(task_id),
