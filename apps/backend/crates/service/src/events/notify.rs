@@ -17,7 +17,7 @@ use entity::{
 use crate::notifications::{
     BATCH_ROWS, PAYLOAD_SOURCE_TASK_DESCRIPTION, TYPE_PR_MERGED, TYPE_REVIEW_ROUND_CREATED,
     email_allows, email_enabled, ensure_watcher, in_app_allows, in_app_enabled,
-    notifiable_user_ids, review_recipients, settings_for, username,
+    notifiable_user_ids, review_recipients, settings_for, username, users_who_can_log_in,
 };
 use common::notifications::TYPE_DEADLINE_SOON;
 // job クレートは payload に依存しないので、期限の通知の中身はここから渡す
@@ -43,22 +43,32 @@ async fn insert_notifications<C: ConnectionTrait>(
 ) -> Result<(), AppError> {
     let (notification_type, payload) = event.into_row();
     let now = chrono::Utc::now();
-    let models: Vec<notifications::ActiveModel> = rows
-        .into_iter()
-        .map(|row| notifications::ActiveModel {
-            id: Set(Uuid::new_v4()),
-            user_id: Set(row.user_id),
-            task_id: Set(row.task_id),
-            project_id: Set(Some(row.project_id)),
-            notification_type: Set(notification_type.clone()),
-            payload: Set(payload.clone()),
-            read_at: Set(None),
-            created_at: Set(now.into()),
-            email_queued_at: Set(row.email.then(|| now.into())),
-            emailed_at: Set(None),
-            email_attempts: Set(0),
-        })
+    // ログインできない利用者（停止中・削除済みの墓標・BOT）はメールの outbox に積まない。
+    // 通知そのものは作る。積んだ後に停止された場合は、送る側（掃き出し）が止める
+    let email_ids: Vec<Uuid> = rows
+        .iter()
+        .filter(|row| row.email)
+        .map(|row| row.user_id)
         .collect();
+    let mailable = users_who_can_log_in(db, &email_ids).await?;
+    let models: Vec<notifications::ActiveModel> =
+        rows.into_iter()
+            .map(|row| notifications::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                user_id: Set(row.user_id),
+                task_id: Set(row.task_id),
+                project_id: Set(Some(row.project_id)),
+                notification_type: Set(notification_type.clone()),
+                payload: Set(payload.clone()),
+                read_at: Set(None),
+                created_at: Set(now.into()),
+                email_queued_at: Set(
+                    (row.email && mailable.contains(&row.user_id)).then(|| now.into())
+                ),
+                emailed_at: Set(None),
+                email_attempts: Set(0),
+            })
+            .collect();
     for chunk in models.chunks(BATCH_ROWS) {
         notifications::Entity::insert_many(chunk.to_vec())
             .exec_without_returning(db)
@@ -93,6 +103,8 @@ pub async fn notify_deadline_soon<C: ConnectionTrait>(
     user_ids.sort();
     user_ids.dedup();
     let settings = settings_for(db, project_id, &user_ids).await?;
+    // ログインできない利用者はメールの outbox に積まない（通知そのものは作る）
+    let mailable = users_who_can_log_in(db, &user_ids).await?;
     let now = chrono::Utc::now();
     let models: Vec<notifications::ActiveModel> = items
         .into_iter()
@@ -107,7 +119,9 @@ pub async fn notify_deadline_soon<C: ConnectionTrait>(
                 payload: Set(NotificationEvent::DeadlineSoon(item.payload).into_row().1),
                 read_at: Set(None),
                 created_at: Set(now.into()),
-                email_queued_at: Set(email_allows(row, notification_type).then(|| now.into())),
+                email_queued_at: Set((email_allows(row, notification_type)
+                    && mailable.contains(&item.user_id))
+                .then(|| now.into())),
                 emailed_at: Set(None),
                 email_attempts: Set(0),
             })
@@ -168,7 +182,12 @@ pub(super) async fn create_notification<C: ConnectionTrait>(
     let now = chrono::Utc::now();
     let (notification_type, payload) = event.into_row();
     let email_queued_at = match project_id {
-        Some(project_id) if email_enabled(db, user_id, project_id, &notification_type).await? => {
+        Some(project_id)
+            if email_enabled(db, user_id, project_id, &notification_type).await?
+                && users_who_can_log_in(db, &[user_id])
+                    .await?
+                    .contains(&user_id) =>
+        {
             Some(now.into())
         }
         _ => None,

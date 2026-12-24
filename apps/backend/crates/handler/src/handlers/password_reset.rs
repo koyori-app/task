@@ -36,7 +36,7 @@ pub async fn password_reset_request(
         return Err(AuthError::TooManyRequests);
     }
     if let Some(user) = account::find_user_by_email(&state.db, &email).await? {
-        if user.is_bot() || user.is_suspended {
+        if !user.can_log_in() {
             return Ok(Json(MessageResponse {
                 message: "入力されたメールアドレスにリセットリンクを送信しました（登録済みの場合）"
                     .into(),
