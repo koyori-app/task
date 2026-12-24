@@ -767,8 +767,18 @@ async fn temporary_permission_failure_keeps_the_first_observation_for_the_retry(
     let fx = setup(&app).await;
     let mock = github_mock().await;
     let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
-    let limited = || ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
-    for (seq, failure) in [(1, ResponseTemplate::new(503)), (2, limited())] {
+    let limited = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+    // 二次レート制限は、ヘッダーに印を付けず本文だけで知らせることがある
+    let secondary = ResponseTemplate::new(403)
+        .insert_header("x-ratelimit-remaining", "4000")
+        .set_body_json(serde_json::json!({
+            "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
+        }));
+    for (seq, failure) in [
+        (1, ResponseTemplate::new(503)),
+        (2, limited),
+        (3, secondary),
+    ] {
         let number = 884 + seq;
         let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await;
         let mut event = pr_payload(

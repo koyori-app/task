@@ -198,11 +198,12 @@ fn permission_allows_write(
     struct Permission {
         permission: String,
     }
-    // GitHub はレート制限を 403 でも返す
+    // GitHub はレート制限を 403 でも返す。二次の制限は本文だけで知らせることがある
     let rate_limited = headers.contains_key("retry-after")
         || headers
             .get("x-ratelimit-remaining")
-            .is_some_and(|remaining| remaining == "0");
+            .is_some_and(|remaining| remaining == "0")
+        || super::snippets::is_rate_limit_body(body.as_bytes());
     match status.as_u16() {
         // maintain は write、triage は read に写って返る
         200 => Ok(matches!(
@@ -269,6 +270,20 @@ mod tests {
                 "{status} {header:?} {permission}"
             );
         }
+        // ヘッダーの無い 403 は、本文でレート制限と拒否を見分ける
+        let forbidden = |message: &str| {
+            permission_allows_write(
+                reqwest::StatusCode::FORBIDDEN,
+                &Default::default(),
+                &serde_json::json!({ "message": message }).to_string(),
+            )
+            .ok()
+        };
+        assert_eq!(forbidden("You have exceeded a secondary rate limit."), None);
+        assert_eq!(
+            forbidden("Resource not accessible by integration"),
+            Some(false)
+        );
         // 読めない 200 は「権限が無い」と決めない
         assert!(
             permission_allows_write(reqwest::StatusCode::OK, &Default::default(), "{}").is_err()

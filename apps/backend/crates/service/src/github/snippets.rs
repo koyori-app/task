@@ -440,7 +440,7 @@ const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// 返ることがある（本文の `message` は `You have exceeded a secondary rate limit…`）。
 /// これを「その要求に固有の拒否」と読むと、実在する抜粋を「無い」と覚え、制限中も
 /// 取りに行き続ける。
-fn is_rate_limit_body(body: &[u8]) -> bool {
+pub(super) fn is_rate_limit_body(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|json| {
