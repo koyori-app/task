@@ -232,7 +232,7 @@ pub async fn post_collab_awareness(
         (status = 200, description = "今のファイルと書き済みの番号", body = CollabFlushResponse),
         (status = 400, description = "`seq` が受け付けた更新より先です", body = crate::error::ServerError),
         (status = 409, description = "状態が無い・作り直された、またはエディタの版が古い", body = crate::error::ServerError),
-        (status = 413, description = "本文が大きすぎる、またはクォータを超えます", body = crate::error::ServerError),
+        (status = 413, description = "Markdown が 1 MiB を超える（`document-too-large`）、またはクォータか要求の大きさの上限を超えます（`content-too-large`）", body = crate::error::ServerError),
         CrudErrors,
     )
 )]
@@ -247,7 +247,9 @@ pub async fn flush_collab(
     // 更新が畳まれずに溜まり続ける
     drive_collab::compact(&state.db, id, payload.epoch).await?;
     if payload.markdown.len() > MAX_DOC_BYTES {
-        return Err(AppError::ContentTooLarge);
+        return Err(AppError::ContentTooLargeDetail(
+            DOCUMENT_TOO_LARGE.to_string(),
+        ));
     }
 
     let hash = hex::encode(Sha256::digest(payload.markdown.as_bytes()));

@@ -42,7 +42,7 @@ type CollabStatus =
   | 'gone'
   | 'too-large'
   | 'outdated';
-type SaveState = 'saved' | 'saving' | 'unsaved' | 'quota';
+type SaveState = 'saved' | 'saving' | 'unsaved' | 'quota' | 'body-too-large';
 export type CollabUser = { name: string; color: string };
 type Participant = CollabUser & { clientId: number; self: boolean };
 export type CollabCodec = {
@@ -218,7 +218,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     doc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === REMOTE) return;
       pending.push(update);
-      if (snapshot.saveState !== 'quota') set({ saveState: 'saving' });
+      if (!['quota', 'body-too-large'].includes(snapshot.saveState)) set({ saveState: 'saving' });
       void pump();
     });
     awareness.on(
@@ -538,7 +538,8 @@ export function createCollabSession(options: CollabSessionOptions) {
       return;
     }
     if (status === 413) {
-      set({ saveState: 'quota' });
+      const message = (result.error as { message?: unknown } | undefined)?.message;
+      set({ saveState: message === 'document-too-large' ? 'body-too-large' : 'quota' });
       return;
     }
     fail(status);

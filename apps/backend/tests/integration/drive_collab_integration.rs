@@ -973,11 +973,15 @@ async fn limits_reject_oversized_payloads() {
     // 1 回の更新（512 KiB）
     let res = a.update(&epoch, 1, &update_of_size(512 * KIB + 1)).await;
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["message"], "content-too-large");
     let seq = a.update_ok(&epoch, &update_of_size(512 * KIB)).await;
 
-    // flush の Markdown（1 MiB）
+    // flush の Markdown（1 MiB）。クォータの超過と分けられる message を返す
     let res = a.flush(&epoch, 1, seq, &"a".repeat(MIB + 1)).await;
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["message"], "document-too-large");
     a.flush_ok(&epoch, seq, &"a".repeat(MIB)).await;
 
     // awareness（16 KiB）
@@ -1074,6 +1078,8 @@ async fn flush_over_quota_is_rejected_then_recovers() {
 
     let res = a.flush(&epoch, 1, seq, &"x".repeat(1000)).await;
     assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["message"], "content-too-large");
     assert_eq!(a.content().await, "base\n");
     a.flush_ok(&epoch, seq, "base\n\nA\n").await;
     assert_eq!(a.content().await, "base\n\nA\n");

@@ -375,6 +375,11 @@ describe('DocumentDetail 共同編集', () => {
     setCollab({ saveState: 'quota' });
     await flushPromises();
     expect(wrapper.get('[data-save-state]').text()).toBe('保存容量の上限を超えています');
+    setCollab({ saveState: 'body-too-large' });
+    await flushPromises();
+    expect(wrapper.get('[data-save-state]').text()).toBe(
+      'このドキュメントは大きすぎて本文に保存できません（共同編集の内容は保たれています）',
+    );
   });
 
   it.each([

@@ -67,8 +67,8 @@ class FakeServer {
   body = 'hello\n';
   sources: FakeEventSource[] = [];
   calls: { route: Route; body: unknown }[] = [];
-  /** 次の要求の応答を差し替える（null は通信の失敗） */
-  overrides = new Map<Route, (number | null)[]>();
+  /** 次の要求の応答を差し替える（null は通信の失敗。message を見る試験は物で渡す） */
+  overrides = new Map<Route, (number | null | { status: number; message: string })[]>();
   /** 経路ごとの応答までの時間（ms）。待った後で overrides と epoch を見る */
   latency = new Map<Route, number>();
 
@@ -117,9 +117,10 @@ class FakeServer {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     const override = this.overrides.get(route);
     if (override?.length) {
-      const status = override.shift()!;
-      if (status === null) throw new TypeError('Failed to fetch');
-      return Response.json({ message: 'x' }, { status });
+      const next = override.shift()!;
+      if (next === null) throw new TypeError('Failed to fetch');
+      const { status, message } = typeof next === 'number' ? { status: next, message: 'x' } : next;
+      return Response.json({ message }, { status });
     }
     switch (route) {
       case 'content':
@@ -564,6 +565,39 @@ describe('createCollabSession', () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(session.snapshot.saveState).toBe('quota');
     expect(session.snapshot.status).toBe('synced');
+  });
+
+  it('flush の 413 content-too-large は保存容量の超過として出す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'content-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('quota');
+  });
+
+  it('flush の 413 document-too-large は本文に保存できない大きさとして出し、編集は続けられる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+    expect(session.snapshot.status).toBe('synced');
+
+    // 入力しても表示は「保存中」に戻らず、更新は送る
+    const sent = server.routes('updates').length;
+    type(session, 'y');
+    expect(session.snapshot.saveState).toBe('body-too-large');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('updates').length).toBeGreaterThan(sent);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+
+    // 次の flush が通れば保存済みに戻る
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('saved');
   });
 
   it('seq の欠番が埋まらなければ状態を取り直す', async () => {

@@ -212,6 +212,8 @@ const SAVE_LABELS = {
   saving: '保存中…',
   unsaved: '未保存の変更があります',
   quota: '保存容量の上限を超えています',
+  'body-too-large':
+    'このドキュメントは大きすぎて本文に保存できません（共同編集の内容は保たれています）',
 } as const;
 const STATUS_MESSAGES: Partial<Record<string, string>> = {
   offline: '接続が切れています。つながり次第保存します',
