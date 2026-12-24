@@ -399,6 +399,17 @@ describe('DocumentDetail 共同編集', () => {
     expect(editorOf(wrapper).isEditable).toBe(false);
   });
 
+  it('一度つながった後の connecting では、エディタを残して編集を止め、切れたとは出さない', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    setCollab({ status: 'connecting' });
+    await flushPromises();
+    expect(editorOf(wrapper).isEditable).toBe(false);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('接続が切れています');
+  });
+
   it('大きすぎる本文は閲覧の描画のまま知らせる', async () => {
     const wrapper = mountDetail();
     await flushPromises();
