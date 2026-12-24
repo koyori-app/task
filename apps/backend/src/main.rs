@@ -78,7 +78,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend::utils::bootstrap_admin::bootstrap_admin_email(&db, email).await?;
     }
 
-    let sse_hub = service::sse::SseHub::new(redis_client.clone());
+    let sse_hub = service::sse::SseHub::new(
+        redis_client.clone(),
+        service::sse::SseHubConfig::from_secs(
+            settings.sse_pubsub_ping_interval_secs,
+            settings.sse_pubsub_ping_timeout_secs,
+        ),
+    );
     let sse_limiter = service::sse::SseLimiter::new(settings.sse_max_connections_per_user);
     let state = AppState {
         settings,

@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::cache::redis::RedisConnection;
 use futures::{Stream, StreamExt};
@@ -22,6 +23,24 @@ const PATTERNS: [&str; 2] = [
     crate::drive_collab::CHANNEL_PATTERN,
 ];
 
+/// hub の pub/sub の接続の見張り。
+#[derive(Clone, Copy, Debug)]
+pub struct SseHubConfig {
+    /// 接続へ PING を送る間隔（`SSE_PUBSUB_PING_INTERVAL_SECS`）
+    pub ping_interval: Duration,
+    /// PING の応答を待つ長さ（`SSE_PUBSUB_PING_TIMEOUT_SECS`）。超えたら切断として扱う
+    pub ping_timeout: Duration,
+}
+
+impl SseHubConfig {
+    pub fn from_secs(ping_interval_secs: u64, ping_timeout_secs: u64) -> Self {
+        Self {
+            ping_interval: Duration::from_secs(ping_interval_secs),
+            ping_timeout: Duration::from_secs(ping_timeout_secs),
+        }
+    }
+}
+
 #[derive(Default)]
 struct HubState {
     /// Redis との接続の世代。つなぎ直すたびに増える
@@ -32,8 +51,29 @@ struct HubState {
     channels: HashMap<String, (u64, broadcast::Sender<String>)>,
 }
 
+impl HubState {
+    /// `generation` の接続で届いたチャンネルの配る口。登録が無い、または古い世代なら `None`。
+    fn sender_for(&self, channel: &str, generation: u64) -> Option<broadcast::Sender<String>> {
+        match self.channels.get(channel) {
+            Some((registered, sender)) if *registered == generation => Some(sender.clone()),
+            _ => None,
+        }
+    }
+
+    /// `generation` の接続が切れた。その世代の購読だけを終わらせる。
+    /// 既に次の世代でつなぎ直していれば、新しい世代の状態と購読には触れない。
+    fn end(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.up = false;
+        }
+        self.channels
+            .retain(|_, (registered, _)| *registered != generation);
+    }
+}
+
 struct HubInner {
     redis: RedisConnection,
+    config: SseHubConfig,
     state: Mutex<HubState>,
     /// つなぎ直しを 1 つにまとめる
     connecting: tokio::sync::Mutex<()>,
@@ -46,10 +86,11 @@ pub struct SseHub {
 }
 
 impl SseHub {
-    pub fn new(redis: RedisConnection) -> Self {
+    pub fn new(redis: RedisConnection, config: SseHubConfig) -> Self {
         Self {
             inner: Arc::new(HubInner {
                 redis,
+                config,
                 state: Mutex::new(HubState::default()),
                 connecting: tokio::sync::Mutex::new(()),
             }),
@@ -109,9 +150,16 @@ impl SseHub {
         if self.inner.state.lock().expect("sse hub state").up {
             return Ok(());
         }
-        let mut pubsub = self.inner.redis.conn.factory().get_async_pubsub().await?;
+        let (mut sink, mut messages) = self
+            .inner
+            .redis
+            .conn
+            .factory()
+            .get_async_pubsub()
+            .await?
+            .split();
         for pattern in PATTERNS {
-            pubsub.psubscribe(pattern).await?;
+            sink.psubscribe(pattern).await?;
         }
         let generation = {
             let mut state = self.inner.state.lock().expect("sse hub state");
@@ -120,31 +168,61 @@ impl SseHub {
             state.generation
         };
         let inner = self.inner.clone();
+        let config = self.inner.config;
         tokio::spawn(async move {
-            let mut messages = pubsub.into_on_message();
-            while let Some(message) = messages.next().await {
-                let Ok(payload) = message.get_payload::<String>() else {
-                    continue;
-                };
-                let channel = message.get_channel_name();
-                let mut state = inner.state.lock().expect("sse hub state");
-                if let Some((registered, sender)) = state.channels.get(channel)
-                    && *registered == generation
-                    && sender.send(payload).is_err()
-                {
-                    // 受け手が 1 人も居ない
-                    state.channels.remove(channel);
+            let mut ping = tokio::time::interval_at(
+                tokio::time::Instant::now() + config.ping_interval,
+                config.ping_interval,
+            );
+            loop {
+                tokio::select! {
+                    message = messages.next() => {
+                        let Some(message) = message else {
+                            tracing::warn!(generation, "SSE の Redis の購読が切れた");
+                            break;
+                        };
+                        // 本文は登録のあるチャンネルだけ取り出す。この接続は型に合う全ての発行を
+                        // 受ける（共同編集の update は 1 件で最大 512 KiB）
+                        let channel = message.get_channel_name();
+                        let sender = inner
+                            .state
+                            .lock()
+                            .expect("sse hub state")
+                            .sender_for(channel, generation);
+                        let Some(sender) = sender else {
+                            continue;
+                        };
+                        let Ok(payload) = message.get_payload::<String>() else {
+                            continue;
+                        };
+                        if sender.send(payload).is_err() {
+                            // 受け手が 1 人も居ない
+                            let mut state = inner.state.lock().expect("sse hub state");
+                            if state
+                                .sender_for(channel, generation)
+                                .is_some_and(|sender| sender.receiver_count() == 0)
+                            {
+                                state.channels.remove(channel);
+                            }
+                        }
+                    }
+                    _ = ping.tick() => {
+                        // 半開きの接続は、発行が届かないまま切れたことにも気づけない。
+                        // 応答が来なければ切断として扱い、全ての SSE につなぎ直させる
+                        let alive = tokio::time::timeout(
+                            config.ping_timeout,
+                            sink.ping::<redis::Value>(),
+                        )
+                        .await;
+                        if !matches!(alive, Ok(Ok(_))) {
+                            tracing::warn!(generation, "SSE の Redis の購読が PING に応えない");
+                            break;
+                        }
+                    }
                 }
             }
-            // 接続が切れた。この世代の購読を終わらせ、次の購読でつなぎ直す
-            tracing::warn!(generation, "SSE の Redis の購読が切れた");
-            let mut state = inner.state.lock().expect("sse hub state");
-            if state.generation == generation {
-                state.up = false;
-            }
-            state
-                .channels
-                .retain(|_, (registered, _)| *registered != generation);
+            // この世代の購読を終わらせ、次の購読でつなぎ直す
+            inner.state.lock().expect("sse hub state").end(generation);
         });
         Ok(())
     }
@@ -253,6 +331,30 @@ impl Drop for SsePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ending_an_old_generation_keeps_the_new_one() {
+        let (old, _old_rx) = broadcast::channel::<String>(1);
+        let (new, _new_rx) = broadcast::channel::<String>(1);
+        let mut state = HubState {
+            generation: 2,
+            up: true,
+            channels: HashMap::from([("a".to_string(), (1, old)), ("b".to_string(), (2, new))]),
+        };
+        // 古い世代の後始末が、つなぎ直した後に走っても、新しい世代を消さない
+        state.end(1);
+        assert!(state.up, "新しい世代の接続は生きている");
+        assert!(state.sender_for("a", 1).is_none());
+        assert!(state.sender_for("b", 2).is_some());
+        assert!(
+            state.sender_for("b", 1).is_none(),
+            "古い世代の発行は配らない"
+        );
+        // 今の世代が切れれば、全て終わる
+        state.end(2);
+        assert!(!state.up);
+        assert!(state.channels.is_empty());
+    }
 
     #[test]
     fn limiter_refuses_past_the_limit_and_frees_on_drop() {
