@@ -73,10 +73,13 @@ export function toSelectOptionRows(options: unknown): SelectOptionRow[] {
 /**
  * 編集フォームの行を options へ変換する。タスクは `value` を持つので、既存の行の `value` は変えない。
  * backend は空の label と重複 value を本文なしの 400 にするため、送る前にここで止める。
+ * label は前後の空白を除く。ただし `originalRows` から変わっていない行は、空白も含めて元のまま残す。
  */
 export function buildSelectOptions(
   rows: SelectOptionRow[],
+  originalRows: SelectOptionRow[] = [],
 ): { options: CustomFieldSelectOption[] } | { error: string } {
+  const originalLabels = new Map(originalRows.map((row) => [row.value, row.label]));
   const labelByValue = new Map<string, string>();
   for (const row of rows) {
     if (row.value === null) continue;
@@ -89,7 +92,8 @@ export function buildSelectOptions(
   for (const row of rows) {
     const label = row.label.trim();
     if (row.value !== null) {
-      options.push({ label, value: row.value });
+      const untouched = originalLabels.get(row.value) === row.label;
+      options.push({ label: untouched ? row.label : label, value: row.value });
       continue;
     }
     if (!label) continue;

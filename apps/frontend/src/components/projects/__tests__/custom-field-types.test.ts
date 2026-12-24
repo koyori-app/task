@@ -90,6 +90,19 @@ describe('buildSelectOptions', () => {
     });
   });
 
+  it('変わっていない既存の行は、表示名の前後の空白も元のまま残す', () => {
+    const original = [
+      { value: 'm', label: ' M ' },
+      { value: 'l', label: ' L ' },
+    ];
+    expect(buildSelectOptions([{ value: 'l', label: 'L' }, original[0]], original)).toEqual({
+      options: [
+        { label: 'L', value: 'l' },
+        { label: ' M ', value: 'm' },
+      ],
+    });
+  });
+
   it('新しい行は value = label になり、空の新しい行は捨てる', () => {
     expect(
       buildSelectOptions([
