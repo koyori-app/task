@@ -243,10 +243,12 @@ pub async fn flush_collab(
     Json(payload): Json<CollabFlushRequest>,
 ) -> Result<Json<CollabFlushResponse>, AppError> {
     authorize(&state, &auth, tenant_id, id).await?;
+    // 状態は、本文へ書き出せるかに関わらず畳む。先に長さで断ると、1 MiB を超えた文書の
+    // 更新が畳まれずに溜まり続ける
+    drive_collab::compact(&state.db, id, payload.epoch).await?;
     if payload.markdown.len() > MAX_DOC_BYTES {
         return Err(AppError::ContentTooLarge);
     }
-    drive_collab::compact(&state.db, id, payload.epoch).await?;
 
     let hash = hex::encode(Sha256::digest(payload.markdown.as_bytes()));
     // 本文が同じなら番号だけ進める（ファイルも版も変えない）
