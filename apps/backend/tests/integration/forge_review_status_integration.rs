@@ -1234,6 +1234,22 @@ async fn a_missing_installation_links_without_waiting_or_moving_tasks() {
         assert_eq!(links(&app, task).await.len(), seq + 1, "{code}");
         assert_eq!(status(&app, task).await, fx.status_id, "{code}");
     }
+
+    // `opened` は PR 行とリンクを確定した後、コミット一覧のトークンも取れずに失敗する。
+    // キューが同じジョブをもう一度走らせても、結果は変わらない
+    mock.reset().await;
+    mount_token_failure(&mock, ResponseTemplate::new(404)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 913))
+        .await
+        .expect_err("the commit list needs the token too");
+    let job = queued(&app, fx.tp.project_id, 913).await[0].0.clone();
+    process(&app, &job)
+        .await
+        .expect_err("the retry needs the token too");
+    assert_eq!(queued(&app, fx.tp.project_id, 913).await.len(), 1);
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 913).await, 1);
+    assert_eq!(links(&app, task).await.len(), 4);
+    assert_eq!(status(&app, task).await, fx.status_id);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }
