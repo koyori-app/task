@@ -10,6 +10,8 @@ use entity::{personal_tokens, scopes::Scope, scopes::ScopeList};
 
 /// 1 本の PAT を結び付けられるテナント数の上限。作成時にテナントごとの権限判定が走る。
 pub const MAX_TOKEN_TENANTS: usize = 20;
+/// 1 本の PAT（BOT のものも）を絞り込めるプロジェクト数の上限（重複をまとめる前の件数）
+pub const MAX_TOKEN_PROJECTS: u64 = 100;
 
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct CreatePersonalTokenRequest {
@@ -19,7 +21,9 @@ pub struct CreatePersonalTokenRequest {
     #[validate(length(min = 1, max = 20))]
     #[schema(value_type = Vec<String>, format = "uuid", min_items = 1, max_items = 20)]
     pub tenant_ids: Vec<Uuid>,
-    #[schema(value_type = Vec<String>, format = "uuid", nullable)]
+    #[validate(length(min = 1, max = MAX_TOKEN_PROJECTS))]
+    #[schema(value_type = Vec<String>, format = "uuid", nullable, min_items = 1, max_items = 100)]
+    // utoipa はリテラルしか受けない。MAX_TOKEN_PROJECTS と同じ値
     pub project_ids: Option<Vec<Uuid>>,
     #[validate(length(min = 1))]
     #[schema(min_items = 1)]

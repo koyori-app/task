@@ -40,8 +40,9 @@ const props = defineProps<{
 
 /**
  * 描画する本文の長さの上限（説明文の +data.ts の MAX_DESCRIPTION_LENGTH と同値。GitHub issue 本文の上限）。
- * 描画の CPU もキャッシュのメモリも本文長に比例する。backend はコメントの長さを制限せぬので、
- * 超える本文は描かず素の文字へ倒す（保存は無傷）。
+ * 描画の CPU もキャッシュのメモリも本文長に比例する。backend の `payload::task_comments::MAX_COMMENT_LEN`
+ * と同じ値。backend が上限を持つ前の長い本文と、UTF-16 では上限を超える本文（backend は code point で
+ * 数える）への守りとして残し、超える本文は描かず素の文字へ倒す（保存は無傷）。
  */
 const MAX_RENDER_LENGTH = 65_536;
 

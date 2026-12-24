@@ -2,7 +2,7 @@
 title: アカウント設定
 description: ログイン中の利用者が自分のプロフィール・アクセストークン・認証方法を管理する画面と API、他の利用者のプロフィール
 status: implemented
-updated: 2026-12-10
+updated: 2026-12-24
 sidebar:
   order: 3
 ---
@@ -93,7 +93,7 @@ sidebar:
 
 PAT 自体の認可設計の定義元は[個人アクセストークンの認可](/dev/design/personal-access-tokens-authz)である。`GET /v1/personal_tokens` は自分（`user_id`）のトークンのうち `revoked = false` で、結び付いたテナントが 1 件以上あるものを、名前の昇順（同名は `id` 順）で `PersonalTokenResponse` の配列として返す。テナントが尽きたトークン（結び付け先のテナントがすべて削除されたもの）は、認証にも通らないので出さない。`GET /v1/personal_tokens/{id}` も同じ条件で、尽きたトークンは 404 を返す。平文トークン・ハッシュは含まず、1 件も持たない場合は空配列を返す。
 
-`POST /v1/personal_tokens` の `tenant_ids` は、重複を含めて 20 件までである。件数の検査は重複をまとめる前に行うので、同じ id を並べて 21 件にすると、まとめれば 20 件以下でも 400 になる。
+`POST /v1/personal_tokens` の `tenant_ids` は、重複を含めて 20 件までである。件数の検査は重複をまとめる前に行うので、同じ id を並べて 21 件にすると、まとめれば 20 件以下でも 400 になる。`project_ids` を渡すときは、同じく重複を含めて 1〜100 件で、外れると 400 になる。
 
 平文トークンは発行直後の応答でしか取得できない。`DELETE /v1/personal_tokens/{id}` は行を消さず `revoked` フラグを立て、冪等である。取り消したトークンは一覧に出なくなる。
 

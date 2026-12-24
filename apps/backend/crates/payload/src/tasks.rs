@@ -194,6 +194,7 @@ pub struct CreateTaskRequest {
     #[serde(default)]
     pub label_ids: Vec<Uuid>,
     #[serde(default)]
+    #[validate(nested)]
     pub custom_field_values: Vec<CustomFieldValueInput>,
 }
 
@@ -261,6 +262,7 @@ pub struct UpdateTaskRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub assignees: Option<Vec<AssigneeInput>>,
+    #[validate(nested)]
     pub custom_field_values: Option<Vec<CustomFieldValueInput>>,
 }
 

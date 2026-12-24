@@ -6,6 +6,7 @@ use utoipa::ToSchema;
 use validator::Validate;
 
 use crate::or_unknown::OrUnknown;
+use crate::personal_tokens::MAX_TOKEN_PROJECTS;
 
 #[derive(Debug, Deserialize, ToSchema, Validate)]
 pub struct CreateBotRequest {
@@ -38,6 +39,9 @@ pub struct CreateBotTokenRequest {
     pub name: String,
     #[validate(length(min = 1))]
     pub scopes: Vec<Scope>,
+    #[validate(length(min = 1, max = MAX_TOKEN_PROJECTS))]
+    #[schema(min_items = 1, max_items = 100)]
+    // utoipa はリテラルしか受けない。MAX_TOKEN_PROJECTS と同じ値
     pub project_ids: Option<Vec<Uuid>>,
     /// 期限は必須。最長 365 日。
     pub expires_at: DateTime<Utc>,

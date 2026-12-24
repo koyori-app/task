@@ -3,7 +3,7 @@ use sea_orm::prelude::Uuid;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use utoipa::ToSchema;
-use validator::Validate;
+use validator::{Validate, ValidationError};
 
 use entity::task_comments;
 use entity::users::AccountKind;
@@ -192,9 +192,25 @@ pub struct ActivityListResponse {
     pub next_cursor: Option<String>,
 }
 
+/// コメント本文の上限（文字数）。フロントエンドの `CommentBody.vue` の `MAX_RENDER_LENGTH` と
+/// 同じ値に手で合わせる
+pub const MAX_COMMENT_LEN: u64 = 65_536;
+
+fn validate_not_blank(body: &str) -> Result<(), ValidationError> {
+    if body.trim().is_empty() {
+        return Err(ValidationError::new("blank"));
+    }
+    Ok(())
+}
+
 #[derive(Validate, Deserialize, ToSchema, serde::Serialize)]
 pub struct CreateCommentRequest {
-    #[validate(length(min = 1))]
+    #[validate(
+        length(min = 1, max = MAX_COMMENT_LEN),
+        custom(function = "validate_not_blank")
+    )]
+    #[schema(min_length = 1, max_length = 65_536)]
+    // utoipa はリテラルしか受けない。MAX_COMMENT_LEN と同じ値
     pub body: String,
     #[schema(value_type = Option<String>, format = "uuid")]
     pub parent_comment_id: Option<Uuid>,
@@ -202,7 +218,11 @@ pub struct CreateCommentRequest {
 
 #[derive(Validate, Deserialize, ToSchema)]
 pub struct UpdateCommentRequest {
-    #[validate(length(min = 1))]
+    #[validate(
+        length(min = 1, max = MAX_COMMENT_LEN),
+        custom(function = "validate_not_blank")
+    )]
+    #[schema(min_length = 1, max_length = 65_536)]
     pub body: String,
 }
 

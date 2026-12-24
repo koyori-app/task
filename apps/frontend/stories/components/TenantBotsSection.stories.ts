@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from '@storybook/vue3-vite';
 import { QueryClient, VUE_QUERY_CLIENT } from '@tanstack/vue-query';
-import { provide } from 'vue';
+import { nextTick, provide } from 'vue';
 import { expect, userEvent, within } from 'storybook/test';
 import TenantBotsSection from '@/components/tenants/TenantBotsSection.vue';
 
@@ -8,7 +8,7 @@ const TENANT = '11111111-1111-4111-8111-111111111111';
 const BOT = '22222222-2222-4222-8222-222222222222';
 const response = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
-function mockApi() {
+function mockApi(projects = [{ id: 'project-1', name: 'Release', key: 'REL' }]) {
   const original = globalThis.fetch;
   let suspended = false;
   let tokens = [
@@ -35,8 +35,7 @@ function mockApi() {
           is_suspended: suspended,
         },
       ]);
-    if (path.endsWith('/projects'))
-      return response([{ id: 'project-1', name: 'Release', key: 'REL' }]);
+    if (path.endsWith('/projects')) return response(projects);
     if (path.endsWith('/members')) return response([]);
     if (path.endsWith(`/bots/${BOT}`) && req.method === 'PATCH') {
       suspended = (await req.json()).is_suspended;
@@ -61,7 +60,7 @@ const meta = {
   component: TenantBotsSection,
   args: { tenantId: TENANT },
   parameters: { layout: 'padded' },
-  beforeEach: mockApi,
+  beforeEach: () => mockApi(),
   decorators: [
     () => ({
       setup() {
@@ -96,5 +95,33 @@ export const IssueToken: Story = {
     await expect(await canvas.findByTestId('created-bot-token')).toHaveTextContent(
       'pat_story-only-example-secret',
     );
+  },
+};
+
+/** 限定するプロジェクトが上限の 100 件を超えると、理由を出して発行を止める */
+export const TooManyProjects: Story = {
+  beforeEach: () =>
+    mockApi(
+      Array.from({ length: 101 }, (_, i) => ({
+        id: `project-${i}`,
+        name: `Project ${i}`,
+        key: `P${i}`,
+      })),
+    ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await userEvent.click(await canvas.findByRole('button', { name: 'PAT を管理' }));
+    await userEvent.type(await canvas.findByLabelText('トークン名'), 'nightly-sync');
+    await userEvent.click(canvas.getByRole('checkbox', { name: 'プロジェクトを限定する' }));
+    await userEvent.click(canvasElement.querySelector('#bot-token-projects')!);
+    const options = await canvas.findAllByRole('option', { name: /^Project / });
+    await expect(options).toHaveLength(101);
+    for (const option of options) {
+      option.click();
+      await nextTick();
+    }
+    await userEvent.keyboard('{Escape}');
+    await expect(await canvas.findByText('プロジェクトは 100 件まで選べます')).toBeVisible();
+    await expect(canvas.getByRole('button', { name: 'PAT を発行' })).toBeDisabled();
   },
 };

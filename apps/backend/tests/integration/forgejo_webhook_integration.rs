@@ -209,6 +209,17 @@ impl Fx {
     }
 
     async fn post(&self, event: &str, body: &Value, secret: Option<&str>) -> u16 {
+        self.post_as(event, &Uuid::new_v4().to_string(), body, secret)
+            .await
+    }
+
+    async fn post_as(
+        &self,
+        event: &str,
+        delivery: &str,
+        body: &Value,
+        secret: Option<&str>,
+    ) -> u16 {
         let body = serde_json::to_vec(body).expect("serialize");
         let mut req = self
             .app
@@ -216,7 +227,7 @@ impl Fx {
             .post(format!("{}/v1/forgejo/webhook", self.app.base_url()))
             .header("content-type", "application/json")
             .header("X-Forgejo-Event", event)
-            .header("X-Forgejo-Delivery", Uuid::new_v4().to_string());
+            .header("X-Forgejo-Delivery", delivery.as_bytes());
         if let Some(secret) = secret {
             req = req.header("X-Forgejo-Signature", sign(secret, &body));
         }
@@ -795,4 +806,39 @@ async fn a_manual_link_reads_the_pull_request_with_the_bot() {
         pr.html_url,
         format!("{}/{OWNER}/{NAME}/pulls/5", fx.mock.url)
     );
+}
+
+/// 署名は本文だけにかかるので、配信 ID とイベント名のヘッダーは署名が合っていても検査する
+#[tokio::test]
+async fn the_delivery_id_and_event_headers_are_checked_after_the_signature() {
+    let fx = setup().await;
+    let body = fx.push(&sha(1), &[(&sha(2), "chore")], 1);
+    let unique = || Uuid::new_v4().simple().to_string();
+
+    for bad in [
+        unique().repeat(4) + "a",
+        String::new(),
+        unique().repeat(94),
+        "配信".to_owned(),
+    ] {
+        let len = bad.len();
+        let status = fx.post_as("push", &bad, &body, Some(SECRET)).await;
+        assert_eq!(status, 400, "{len} バイト");
+        let status = fx.post_as("push", &bad, &body, Some("wrong-secret")).await;
+        assert_eq!(status, 403, "{len} バイト");
+    }
+    // 長すぎるイベント名は、処理しない event と同じく 200 で捨てる
+    let status = fx
+        .post_as(&"e".repeat(65), &unique(), &body, Some(SECRET))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(fx.deliveries().await, 0);
+    assert!(queued_jobs(&fx.app, fx.tp.project_id).await.is_empty());
+
+    // 対照: 上限ちょうどの配信 ID は積む
+    let longest = unique().repeat(4);
+    let status = fx.post_as("push", &longest, &body, Some(SECRET)).await;
+    assert_eq!(status, 200);
+    assert_eq!(fx.deliveries().await, 1);
+    assert_eq!(queued_jobs(&fx.app, fx.tp.project_id).await.len(), 1);
 }

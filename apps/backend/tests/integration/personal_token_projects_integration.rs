@@ -152,11 +152,14 @@ async fn issuing_dedups_sorts_and_rejects_without_leaving_rows() {
     assert_eq!(json_body(me).await["allowed_project_ids"], expected);
     assert_eq!(f.token_count().await, 1);
 
-    // 空は 400、別テナントのプロジェクトは 403。どちらもトークンは残らない
-    assert_eq!(
-        f.create_token(Some(json!([]))).await.status(),
-        StatusCode::BAD_REQUEST
-    );
+    // 空と 101 件は 400、別テナントのプロジェクトは 403。どれもトークンは残らない
+    let too_many: Vec<Uuid> = (0..101).map(|_| Uuid::new_v4()).collect();
+    for project_ids in [json!([]), json!(too_many)] {
+        assert_eq!(
+            f.create_token(Some(project_ids)).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
     let other = f.app.insert_tenant_project(f.owner.id).await;
     assert_eq!(
         f.create_token(Some(json!([f.project_a, other.project_id])))
@@ -165,6 +168,16 @@ async fn issuing_dedups_sorts_and_rejects_without_leaving_rows() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(f.token_count().await, 1);
+
+    // 対照: 上限ちょうどの 100 件は通る（件数は重複をまとめる前に数える）
+    let created = f.issue(Some(json!(vec![f.project_a; 100]))).await;
+    assert_eq!(created["project_ids"], json!([f.project_a]));
+    assert_eq!(
+        f.create_token(Some(json!(vec![f.project_a; 101])))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]

@@ -3,6 +3,7 @@ import { flushPromises, mount, enableAutoUnmount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  projects: { value: [{ id: 'project-1', name: 'release' }] },
   post: vi.fn(),
   patch: vi.fn(),
   remove: vi.fn(),
@@ -42,7 +43,7 @@ vi.mock('@/lib/api-vue-query', () => ({
         ? mocks.bots
         : path.endsWith('/tokens')
           ? mocks.tokens
-          : { value: [{ id: 'project-1', name: 'release' }] },
+          : mocks.projects,
       isPending: { value: false },
       isError: { value: false },
       refetch: vi.fn(),
@@ -51,7 +52,12 @@ vi.mock('@/lib/api-vue-query', () => ({
   fetchClient: { POST: mocks.post, PATCH: mocks.patch, DELETE: mocks.remove },
 }));
 import TenantBotsSection from '../TenantBotsSection.vue';
-import { accessibleText, pickerOptions, pickerTrigger } from '@/components/__tests__/picker';
+import {
+  accessibleText,
+  pickerOption,
+  pickerOptions,
+  pickerTrigger,
+} from '@/components/__tests__/picker';
 
 enableAutoUnmount(afterEach);
 
@@ -167,6 +173,34 @@ describe('テナントの BOT 管理', () => {
     await openTokens();
     await wrapper.get('#bot-token-name').setValue('build');
     expect(bodyButton('PAT を発行').disabled).toBe(true);
+  });
+
+  it('限定するプロジェクトは 100 件まで選べ、101 件では発行できず理由を出す', async () => {
+    const release = mocks.projects.value;
+    mocks.projects.value = Array.from({ length: 101 }, (_, i) => ({
+      id: `project-${i}`,
+      name: `P${i}`,
+    }));
+    try {
+      const { wrapper } = render();
+      await openTokens();
+      await wrapper.get('#bot-token-name').setValue('build');
+      await wrapper.get('input[name="bot-restrict-projects"]').setValue(true);
+      const trigger = wrapper.get('#bot-token-projects').element;
+      for (const option of pickerOptions(trigger).slice(0, 100)) {
+        option.click();
+        await flushPromises();
+      }
+      expect(bodyButton('PAT を発行').disabled).toBe(false);
+      expect(wrapper.text()).not.toContain('プロジェクトは 100 件まで選べます');
+
+      pickerOption(trigger, 'P100').click();
+      await flushPromises();
+      expect(bodyButton('PAT を発行').disabled).toBe(true);
+      expect(wrapper.text()).toContain('プロジェクトは 100 件まで選べます');
+    } finally {
+      mocks.projects.value = release;
+    }
   });
 
   it('失敗時に成功した表示へ進まない', async () => {

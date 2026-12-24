@@ -6,7 +6,7 @@ use common::ids::ProjectId;
 use entity::{project_custom_fields, task_custom_field_values};
 use payload::custom_fields::{
     CreateCustomFieldRequest, CustomFieldDefinitionSummary, CustomFieldValueInput,
-    TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
+    MAX_CUSTOM_FIELD_URL_LEN, TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
@@ -80,6 +80,9 @@ pub fn validate_custom_field_value(
                 .map_err(|_| AppError::BadRequest)
         }
         project_custom_fields::CustomFieldType::Url => {
+            if value.chars().count() > MAX_CUSTOM_FIELD_URL_LEN {
+                return Err(AppError::BadRequest);
+            }
             let parsed = url::Url::parse(value).map_err(|_| AppError::BadRequest)?;
             if matches!(parsed.scheme(), "http" | "https") {
                 Ok(())

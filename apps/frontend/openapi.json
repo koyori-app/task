@@ -6373,7 +6373,7 @@
             "description": "受信成功"
           },
           "400": {
-            "description": "本文が読めない",
+            "description": "配信 ID のヘッダーか本文が不正",
             "content": {
               "application/json": {
                 "schema": {
@@ -6687,7 +6687,7 @@
             "description": "受信成功"
           },
           "400": {
-            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "description": "配信 ID のヘッダーか本文が不正",
             "content": {
               "application/json": {
                 "schema": {
@@ -39242,7 +39242,9 @@
             "items": {
               "type": "string",
               "format": "uuid"
-            }
+            },
+            "maxItems": 100,
+            "minItems": 1
           }
         }
       },
@@ -40057,7 +40059,9 @@
             "items": {
               "type": "string",
               "format": "uuid"
-            }
+            },
+            "maxItems": 100,
+            "minItems": 1
           },
           "scopes": {
             "type": "array",
@@ -40072,7 +40076,9 @@
         "required": ["body"],
         "properties": {
           "body": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 65536,
+            "minLength": 1
           },
           "parent_comment_id": {
             "type": ["string", "null"],
@@ -40188,7 +40194,9 @@
             "items": {
               "type": "string",
               "format": "uuid"
-            }
+            },
+            "maxItems": 100,
+            "minItems": 1
           },
           "scopes": {
             "type": "array",
@@ -40695,7 +40703,8 @@
             "format": "uuid"
           },
           "value": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           }
         }
       },
@@ -46209,7 +46218,9 @@
         "required": ["body"],
         "properties": {
           "body": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 65536,
+            "minLength": 1
           }
         }
       },

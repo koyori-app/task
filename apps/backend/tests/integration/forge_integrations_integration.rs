@@ -8,6 +8,8 @@ use crate::common::{TestApp, insert_forgejo_integration, insert_gitlab_integrati
 use crate::forge_commit_links_integration::{
     REPO_NAME, REPO_OWNER, insert_integration, queued_jobs, sign, unique_installation_id,
 };
+use entity::forge_webhook_deliveries;
+use sea_orm::{ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter};
 use uuid::Uuid;
 
 const FORGEJO_URL: &str = "https://code.example.org";
@@ -261,4 +263,71 @@ async fn same_gitlab_repo_on_two_instances_is_ambiguous_without_the_host_url() {
     .await;
     let repo = resolve(None, None).await.expect("current integration");
     assert_eq!(repo.host_url, GITLAB_SELF_HOSTED);
+}
+
+/// 署名は本文だけにかかるので、配信 ID とイベント名のヘッダーは署名が合っていても検査する
+#[tokio::test]
+async fn github_webhook_checks_the_delivery_id_and_event_headers() {
+    let app = TestApp::new_with_github().await;
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let installation_id = unique_installation_id();
+    insert_integration(&app, tp.project_id, installation_id, owner.id).await;
+    let body = serde_json::to_vec(&payload("issues", installation_id, REPO_OWNER, REPO_NAME))
+        .expect("serialize body");
+    let post = |event: String, delivery: Vec<u8>, signature: String| {
+        app.client()
+            .post(format!("{}/v1/github/webhook", app.base_url()))
+            .header("content-type", "application/json")
+            .header("X-GitHub-Event", event)
+            .header("X-GitHub-Delivery", delivery)
+            .header("X-Hub-Signature-256", signature)
+            .body(body.clone())
+            .send()
+    };
+    let unique = || Uuid::new_v4().simple().to_string();
+    let issues = || "issues".to_owned();
+
+    for bad in [
+        unique().repeat(4) + "a",
+        String::new(),
+        unique().repeat(94),
+        "配信".to_owned(),
+    ] {
+        let bad = bad.into_bytes();
+        let res = post(issues(), bad.clone(), sign(&body))
+            .await
+            .expect("post");
+        assert_eq!(res.status(), 400, "{} バイト", bad.len());
+        // 署名を先に見る
+        let res = post(issues(), bad.clone(), format!("sha256={}", "0".repeat(64)))
+            .await
+            .expect("post");
+        assert_eq!(res.status(), 403, "{} バイト", bad.len());
+        let rows = forge_webhook_deliveries::Entity::find()
+            .filter(
+                forge_webhook_deliveries::Column::DeliveryId
+                    .eq(String::from_utf8(bad).expect("utf8")),
+            )
+            .count(&app.state.db)
+            .await
+            .expect("count deliveries");
+        assert_eq!(rows, 0);
+    }
+    assert!(queued_jobs(&app, tp.project_id).await.is_empty());
+
+    // 対照: 上限ちょうどの配信 ID は積む。長すぎるイベント名は unknown として積む
+    let longest = unique().repeat(4).into_bytes();
+    let res = post(issues(), longest, sign(&body)).await.expect("post");
+    assert_eq!(res.status(), 200);
+    let res = post("e".repeat(65), unique().into_bytes(), sign(&body))
+        .await
+        .expect("post");
+    assert_eq!(res.status(), 200);
+    let events: Vec<String> = queued_jobs(&app, tp.project_id)
+        .await
+        .into_iter()
+        .map(|job| job.event)
+        .collect();
+    assert_eq!(events, ["issues", "unknown"]);
 }

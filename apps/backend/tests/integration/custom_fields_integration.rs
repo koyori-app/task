@@ -299,3 +299,66 @@ async fn custom_fields_integration_suite() {
         "削除済みフィールドは返らない"
     );
 }
+
+/// 値の長さの上限（全型 10,000 文字、url は 2,048 文字）。上限はバイトでなく文字で数える
+#[tokio::test]
+async fn custom_field_values_are_limited_in_length() {
+    let mut app = TestApp::new().await;
+    let user = app.insert_user(true, false).await;
+    app.login_session_no_content(&user.email, &user.password)
+        .await;
+    let tp = app.insert_tenant_project(user.id).await;
+    let status_id = crate::common::create_status(&app, &tp, "Todo", false).await;
+    let base = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
+    let tasks_base = format!("{base}/tasks");
+
+    let url_of = |len: usize| {
+        let prefix = "https://example.com/";
+        format!("{prefix}{}", "a".repeat(len - prefix.len()))
+    };
+    let number_of = |len: usize| format!("{}1", "0".repeat(len - 1));
+    for (field_type, longest, too_long) in [
+        ("text", "あ".repeat(10_000), "あ".repeat(10_001)),
+        ("url", url_of(2_048), url_of(2_049)),
+        ("number", number_of(10_000), number_of(10_001)),
+    ] {
+        let field = app
+            .post_json_with_session(
+                &format!("{base}/custom-fields"),
+                serde_json::json!({ "name": field_type, "field_type": field_type }),
+            )
+            .await;
+        assert_eq!(field.status(), StatusCode::CREATED);
+        let field_id = field.json::<Value>().await.expect("json")["id"].clone();
+        let values = |value: &str| serde_json::json!([{ "field_id": field_id, "value": value }]);
+        let create = |value: &str| {
+            serde_json::json!({
+                "title": field_type, "status_id": status_id, "custom_field_values": values(value)
+            })
+        };
+
+        let rejected = app
+            .post_json_with_session(&tasks_base, create(&too_long))
+            .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "{field_type}");
+        let created = app
+            .post_json_with_session(&tasks_base, create(&longest))
+            .await;
+        assert_eq!(created.status(), StatusCode::CREATED, "{field_type}");
+        let task = created.json::<Value>().await.expect("json");
+        let task_path = format!("{tasks_base}/{}", task["id"].as_str().expect("task id"));
+
+        for (value, expected) in [
+            (&too_long, StatusCode::BAD_REQUEST),
+            (&longest, StatusCode::OK),
+        ] {
+            let updated = app
+                .put_json_with_session(
+                    &task_path,
+                    serde_json::json!({ "custom_field_values": values(value) }),
+                )
+                .await;
+            assert_eq!(updated.status(), expected, "{field_type}");
+        }
+    }
+}
