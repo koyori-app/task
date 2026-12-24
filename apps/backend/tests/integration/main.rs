@@ -183,3 +183,5 @@ mod forge_review_status_integration;
 mod auth_state_transitions_integration;
 
 mod client_ip_integration;
+
+mod user_guard_integration;
