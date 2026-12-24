@@ -18,6 +18,24 @@ vi.mock('../PdfPreview.vue', async () => {
   };
 });
 
+// Office の文書を描く部品は ibisOffice（別の host の iframe）を繋ぐので、受け取ったバイト数と名を出すだけの物に替える
+vi.mock('../OfficePreview.vue', async () => {
+  const { defineComponent, h } = await import('vue');
+  return {
+    default: defineComponent({
+      name: 'OfficePreview',
+      props: { data: { type: ArrayBuffer, required: true }, name: { type: String, default: '' } },
+      setup(props) {
+        return () =>
+          h('div', {
+            'data-office-preview': String(props.data.byteLength),
+            'data-name': props.name,
+          });
+      },
+    }),
+  };
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -187,6 +205,60 @@ describe('TaskAttachments', () => {
     await openPdf();
     expect(wrapper.find('dialog [data-pdf-preview]').exists()).toBe(true);
     expectNotOpenedAsDocument();
+  });
+
+  it('opens Office documents from their bytes in the Office preview, and keeps the download link', async () => {
+    vi.stubGlobal('fetch', async (request: Request | string) => {
+      const url = typeof request === 'string' ? request : request.url;
+      if (url.endsWith('/attachments')) {
+        return Response.json({
+          attachments: [
+            {
+              id: 'attachment-1',
+              drive_file_id: 'file-1',
+              name: '報告.docx',
+              mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+              size: 4,
+              url: '/v1/drive/files/file-1/content',
+              created_at: '2026-10-01T00:00:00Z',
+            },
+            {
+              id: 'attachment-2',
+              drive_file_id: 'file-2',
+              name: 'notes.odt',
+              mime_type: 'application/vnd.oasis.opendocument.text',
+              size: 4,
+              url: '/v1/drive/files/file-2/content',
+              created_at: '2026-10-01T00:00:00Z',
+            },
+          ],
+        });
+      }
+      return new Response('PK\u0003\u0004');
+    });
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:preview');
+    const wrapper = mount(TaskAttachments, {
+      props: { tenantId: 'tenant-1', projectId: 'project-1', taskId: 'TASK-1' },
+      global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] },
+    });
+    await flushPromises();
+    const dialog = wrapper.get('dialog').element as HTMLDialogElement;
+    dialog.showModal = vi.fn();
+    dialog.close = vi.fn();
+
+    await wrapper.get('button[title="報告.docx をプレビュー"]').trigger('click');
+    await flushPromises();
+    const preview = wrapper.get('dialog [data-office-preview]');
+    expect(preview.attributes('data-office-preview')).toBe('4');
+    expect(preview.attributes('data-name')).toBe('報告.docx');
+    // 文書として開かず、blob の URL も作らぬ
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(wrapper.get('dialog a[href$="/v1/drive/files/file-1/content"]').text()).toBe(
+      'ダウンロード',
+    );
+
+    // 様子見の形式（odt）はプレビューの対象にせず、ダウンロードの link のまま
+    expect(wrapper.find('button[title="notes.odt をプレビュー"]').exists()).toBe(false);
   });
 
   it('does not upload without the matching project folder', async () => {

@@ -13,4 +13,9 @@ interface ImportMetaEnv {
   readonly PUBLIC_ENV__SENTRY_TRACES_SAMPLE_RATE?: string;
   /** 未設定ならビルドの mode（本番ビルドは production）。vike build でバンドルへ埋め込まれる */
   readonly PUBLIC_ENV__SENTRY_ENVIRONMENT?: string;
+  /**
+   * Office の文書のプレビュー（ibisOffice）を配る host の origin（例: `https://office-viewer.example.com`）。
+   * 未設定なら、頁の host の前に `office-viewer.` を付けた物。vike build でバンドルへ埋め込まれる
+   */
+  readonly VITE_OFFICE_VIEWER_ORIGIN?: string;
 }

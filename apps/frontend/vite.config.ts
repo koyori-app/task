@@ -19,6 +19,7 @@ import { zstdCompressSync } from 'node:zlib';
 import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
 import { playwright } from '@vitest/browser-playwright';
 import { buildEnv } from './buildSrc/env';
+import { officeViewerAssets } from './buildSrc/office-viewer';
 import { pdfViewerAssets } from './buildSrc/pdf-viewer';
 import { probeViewer } from './buildSrc/pdf-viewer-test-commands';
 const dirname =
@@ -164,6 +165,8 @@ export default defineConfig(({ command }) => ({
     vue(),
     // 添付の PDF の viewer（public/pdf-viewer/）が使う pdf.js の file を配る
     pdfViewerAssets(),
+    // Office の文書のプレビュー（ibisOffice）を、別の host（office-viewer.<host>）から配る
+    officeViewerAssets(),
   ],
   resolve: {
     alias: {
@@ -198,7 +201,13 @@ export default defineConfig(({ command }) => ({
         // './src/pages/index/+Page.vue'
       ],
     },
-    allowedHosts: ['localhost', '127.0.0.1', ...(coderAllowedHost ? [coderAllowedHost] : [])],
+    // office-viewer.localhost: Office の文書のプレビューを配る別の host（開発の手元）
+    allowedHosts: [
+      'localhost',
+      '127.0.0.1',
+      'office-viewer.localhost',
+      ...(coderAllowedHost ? [coderAllowedHost] : []),
+    ],
   },
   ssr: {
     // SSR の依存を dist/server に同梱し、配布イメージに node_modules を積まずに済ませる

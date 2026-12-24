@@ -9,6 +9,9 @@ catalogs:
     '@floating-ui/dom':
       specifier: 1.8.0
       version: 1.8.0
+    '@ibisjp/ibis-office':
+      specifier: 0.8.13
+      version: 0.8.13
     '@koyori-app/arc':
       specifier: 0.1.0-alpha.9
       version: 0.1.0-alpha.9
@@ -135,6 +138,9 @@ importers:
       '@formkit/drag-and-drop':
         specifier: 0.7.0
         version: 0.7.0
+      '@ibisjp/ibis-office':
+        specifier: 'catalog:'
+        version: 0.8.13
       '@koyori-app/arc':
         specifier: 'catalog:'
         version: 0.1.0-alpha.9
@@ -1178,6 +1184,11 @@ packages:
 
   '@hapi/topo@5.1.0':
     resolution: {integrity: sha512-foQZKJig7Ob0BMAYBfcJk8d77QtOe7Wo4ox7ff1lQYoNNAb6jwcY1ncdoy2e9wQZzvNy7ODZCYJkK8kzmcAnAg==}
+
+  '@ibisjp/ibis-office@0.8.13':
+    resolution: {integrity: sha512-Q0v0ZnJYcmcKjQqELt1Px684Iv5r+sSUPz7h7so7QSIvsMvlrC55zSlZTqJNmufVO9exxpD1REfVybGp9EE/ag==}
+    engines: {node: '>=18'}
+    hasBin: true
 
   '@iconify/types@2.0.0':
     resolution: {integrity: sha512-+wluvCrRhXrhyOmRDJ3q8mux9JkKy5SJ/v8ol2tu4FVjyYvtEzkc/3pK15ET6RKg4b4w4BmTk1+gsCUhf21Ykg==}
@@ -9351,6 +9362,8 @@ snapshots:
   '@hapi/topo@5.1.0':
     dependencies:
       '@hapi/hoek': 9.3.0
+
+  '@ibisjp/ibis-office@0.8.13': {}
 
   '@iconify/types@2.0.0': {}
 

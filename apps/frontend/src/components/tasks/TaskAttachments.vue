@@ -5,9 +5,11 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 
 import { Button, Dialog } from '@koyori-app/ui-vue';
 import UserAvatar from '@/components/UserAvatar.vue';
+import OfficePreview from './OfficePreview.vue';
 import PdfPreview from './PdfPreview.vue';
 import type { components } from '@/generated/api';
 import { fetchClient } from '@/lib/api-vue-query';
+import { isOfficeFile } from '@/lib/office-viewer';
 
 const ATTACHMENTS_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/attachments' as const;
@@ -21,7 +23,7 @@ const MAX_TEXT_PREVIEW_BYTES = 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
 
 type Attachment = components['schemas']['TaskAttachmentResponse'];
-type PreviewMode = 'image' | 'pdf' | 'text';
+type PreviewMode = 'image' | 'pdf' | 'office' | 'text';
 
 const props = defineProps<{
   tenantId: string | null;
@@ -94,6 +96,8 @@ const previewMode = ref<PreviewMode | null>(null);
 const previewUrl = ref<string | null>(null);
 // PDF は URL にせず、中身のバイト列だけを持つ（文書として開かぬ）
 const previewPdf = shallowRef<ArrayBuffer | null>(null);
+// Office の文書も URL にせず、中身のバイト列だけを別の host の ibisOffice へ渡す
+const previewOffice = shallowRef<ArrayBuffer | null>(null);
 const previewText = ref('');
 const previewLoading = ref(false);
 const previewError = ref<string | null>(null);
@@ -104,6 +108,7 @@ function previewType(file: Attachment): PreviewMode | null {
   if (file.size > MAX_PREVIEW_BYTES) return null;
   if (mime && IMAGE_TYPES.has(mime)) return 'image';
   if (mime === 'application/pdf') return 'pdf';
+  if (isOfficeFile(file)) return 'office';
   if (
     file.size <= MAX_TEXT_PREVIEW_BYTES &&
     (mime?.startsWith('text/') || mime === 'application/json')
@@ -119,6 +124,7 @@ function clearPreview() {
   if (previewUrl.value) URL.revokeObjectURL(previewUrl.value);
   previewUrl.value = null;
   previewPdf.value = null;
+  previewOffice.value = null;
   previewFile.value = null;
   previewMode.value = null;
   previewText.value = '';
@@ -187,6 +193,10 @@ async function openPreview(file: Attachment) {
       const data = await blob.arrayBuffer();
       if (controller.signal.aborted) return;
       previewPdf.value = data;
+    } else if (mode === 'office') {
+      const data = await blob.arrayBuffer();
+      if (controller.signal.aborted) return;
+      previewOffice.value = data;
     } else {
       previewUrl.value = imageBlobUrl(file, blob);
     }
@@ -588,6 +598,11 @@ async function removeAttachment(attachmentId: string) {
         v-else-if="previewMode === 'pdf' && previewPdf"
         :data="previewPdf"
         :name="previewFile?.name"
+      />
+      <OfficePreview
+        v-else-if="previewMode === 'office' && previewOffice && previewFile"
+        :data="previewOffice"
+        :name="previewFile.name"
       />
       <pre
         v-else-if="previewMode === 'text'"

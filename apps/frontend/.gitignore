@@ -261,3 +261,6 @@ yarn-error.log
 screenshots/
 node_modules/
 src/generated/
+
+# Office の文書のプレビューで自前で配る字体と効果音（上流の script で取る。README を見よ）
+.office-viewer-resources/

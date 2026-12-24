@@ -31,6 +31,7 @@
     "@elysiajs/static": "1.4.12",
     "@floating-ui/dom": "catalog:",
     "@formkit/drag-and-drop": "0.7.0",
+    "@ibisjp/ibis-office": "catalog:",
     "@koyori-app/arc": "catalog:",
     "@koyori-app/arc-vue": "catalog:",
     "@koyori-app/openapi-vue-query": "0.1.4",
