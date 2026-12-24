@@ -11,8 +11,9 @@ use uuid::Uuid;
 
 use crate::audit::AuditOrigin;
 use crate::auth::AuthError;
-use crate::avatar::{delete_avatar_object, lock_user};
+use crate::avatar::delete_avatar_object;
 use crate::storage::StorageBackend;
+use crate::user_guard::lock_user;
 use common::db::{is_postgres_unique_violation, with_transaction};
 use common::error::AppError;
 use entity::{system_settings, users};
@@ -110,18 +111,19 @@ pub async fn insert_user(
 }
 
 /// メールを確認済みにする。今回確認したら `true`、既に確認済みなら `false`。
-pub async fn mark_email_verified<C: DbConn>(db: &C, user_id: Uuid) -> Result<bool, AuthError> {
+pub async fn mark_email_verified(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+    user_id: Uuid,
+) -> Result<bool, AuthError> {
     let db = db.conn();
-    let user = users::Entity::find_by_id(user_id)
-        .one(db)
-        .await?
-        .ok_or_else(|| {
-            AuthError::Internal(anyhow::anyhow!(
-                "email verification token referenced missing user"
-            ))
-        })?;
+    let txn = db.begin().await?;
+    let user = lock_user(&txn, user_id).await?.ok_or_else(|| {
+        AuthError::Internal(anyhow::anyhow!(
+            "email verification token referenced missing user"
+        ))
+    })?;
 
-    if user.is_bot() {
+    if user.is_bot() || user.is_tombstone() {
         return Err(AuthError::Forbidden);
     }
     if user.email_verified {
@@ -130,7 +132,8 @@ pub async fn mark_email_verified<C: DbConn>(db: &C, user_id: Uuid) -> Result<boo
 
     let mut active: users::ActiveModel = user.into();
     active.email_verified = Set(true);
-    active.update(db).await?;
+    active.update(&txn).await?;
+    txn.commit().await?;
 
     Ok(true)
 }
@@ -158,6 +161,10 @@ pub async fn update_profile(
             let current = lock_user(txn, user_id)
                 .await?
                 .ok_or(AuthError::UserNotFound)?;
+            // 認証の後に停止・強制削除された利用者の行を書き換えない
+            if current.is_suspended {
+                return Err(AuthError::Suspended);
+            }
             let before_username = current.username.clone();
             let mut active: users::ActiveModel = current.clone().into();
             let mut changed_fields = Vec::new();

@@ -581,3 +581,47 @@ async fn suspended_user_cannot_receive_an_avatar() {
 
     app.cleanup_user(user.id).await;
 }
+
+/// 認証の後に強制削除された利用者の行に、`PATCH /v1/auth/me` が名前と画像を書き戻さない。
+#[tokio::test]
+async fn deleted_user_cannot_update_the_profile() {
+    let app = TestApp::new().await;
+    let admin = app.insert_user(true, false).await;
+    let user = app.insert_user(false, false).await;
+    service::admin_users::delete_user(&app.state.db, admin.id, user.id)
+        .await
+        .expect("delete user");
+    let load = async || {
+        users::Entity::find_by_id(user.id)
+            .one(&app.state.db)
+            .await
+            .expect("find user")
+            .expect("user row")
+    };
+    let before = load().await;
+
+    let result = service::account::update_profile(
+        &app.state.db,
+        user.id,
+        service::account::ProfileChanges {
+            username: Some("restored".into()),
+            bio: None,
+            avatar_url: Some("https://example.com/avatar.png".into()),
+            clear_avatar_url: false,
+            developer_mode: None,
+        },
+        service::audit::AuditOrigin {
+            ip_address: None,
+            user_agent: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(service::auth::AuthError::Suspended)),
+        "{result:?}"
+    );
+    assert_eq!(load().await, before);
+
+    app.cleanup_user(user.id).await;
+    app.cleanup_user(admin.id).await;
+}

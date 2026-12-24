@@ -160,7 +160,7 @@ pub async fn send_pending_once(state: &JobState) -> Result<usize, anyhow::Error>
     Ok(sent)
 }
 
-/// 送信対象から外す（`email_queued_at` を戻す）。メール未認証の利用者、プロジェクトに
+/// 送信対象から外す（`email_queued_at` を戻す）。ログインできない利用者、メール未認証の利用者、プロジェクトに
 /// 入れなくなった利用者、宛先を組み立てられない通知は送れないので待ち行列から落とす。
 async fn abandon(
     db: &DatabaseConnection,
@@ -203,8 +203,14 @@ async fn send_one(
         abandon(db, notification, generation, "user not found").await?;
         return Ok(false);
     };
+    // ログインできない利用者（停止中・削除済みの墓標・BOT）へは送らない。積んだ後に停止された
+    // 場合も、ここ（送る直前）で今の行を見て止める。判定はログインを止めるのと同じ関数
+    if !user.can_log_in() {
+        abandon(db, notification, generation, "user cannot log in").await?;
+        return Ok(false);
+    }
     // 未認証のアドレスへは送らない（本人のものか確かめられていない）
-    if user.is_bot() || !user.email_verified {
+    if !user.email_verified {
         abandon(db, notification, generation, "email not verified").await?;
         return Ok(false);
     }

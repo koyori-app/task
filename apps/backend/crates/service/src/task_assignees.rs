@@ -11,7 +11,7 @@ use common::error::AppError;
 use entity::{task_assignees, tasks};
 use payload::tasks::AddAssigneeRequest;
 
-use crate::access::require_project_access;
+use crate::access::require_assignable;
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
 use crate::task_completion;
 
@@ -36,9 +36,9 @@ pub async fn add(
     payload: &AddAssigneeRequest,
 ) -> Result<task_assignees::Model, AppError> {
     let db = db.conn();
-    require_project_access(db, tenant_id, project_id, payload.user_id).await?;
     let role = payload.role.clone();
     let txn = db.begin().await?;
+    require_assignable(&txn, tenant_id, project_id, payload.user_id).await?;
     // 「自分の分の完了」と重なっても判定がずれないよう、先にタスク行をロックする
     crate::task_completion::lock_task(&txn, project_id, task_id).await?;
     let duplicate = task_assignees::Entity::find()

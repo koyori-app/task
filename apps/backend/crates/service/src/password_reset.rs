@@ -14,6 +14,7 @@ use uuid::Uuid;
 use super::email::normalize_email;
 use crate::auth::AuthError;
 use crate::oauth::settings::OAuthSettings;
+use crate::user_guard::lock_user;
 use common::cache::redis::RedisConnection;
 use entity::{oauth_connections, users};
 
@@ -211,13 +212,16 @@ pub async fn complete_reset(
         .begin()
         .await
         .map_err(|e| AuthError::Internal(e.into()))?;
-    let user = users::Entity::find_by_id(user_id)
-        .one(&txn)
+    let user = lock_user(&txn, user_id)
         .await?
         .ok_or_else(|| AuthError::Internal(anyhow::anyhow!("user missing for token")))?;
 
     if user.is_bot() {
         return Err(AuthError::Forbidden);
+    }
+    // トークンの確認の後に強制削除された利用者に、パスワードを付け直さない
+    if user.is_tombstone() {
+        return Err(AuthError::InvalidPasswordResetToken);
     }
     let email_verified = user.email_verified;
     let mut active: users::ActiveModel = user.into();
@@ -293,14 +297,20 @@ pub async fn change_password(
 ) -> Result<(), AuthError> {
     let db = db.conn();
     let user_id = user.id;
-    let mut active: users::ActiveModel = user.into();
-    active.password_hash = Set(Some(password_hash));
-    active.sessions_revoked_at = Set(Some(Utc::now().into()));
-
     let txn = db
         .begin()
         .await
         .map_err(|e| AuthError::Internal(e.into()))?;
+    let user = lock_user(&txn, user_id)
+        .await?
+        .ok_or(AuthError::Unauthorized)?;
+    // 認証の後に停止・強制削除された利用者に、パスワードを付け直さない
+    if user.is_suspended {
+        return Err(AuthError::Suspended);
+    }
+    let mut active: users::ActiveModel = user.into();
+    active.password_hash = Set(Some(password_hash));
+    active.sessions_revoked_at = Set(Some(Utc::now().into()));
     active.update(&txn).await?;
     crate::auth::revoke_user_personal_tokens(&txn, user_id).await?;
     txn.commit()

@@ -8,7 +8,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::auth;
+use crate::{auth, user_guard};
 use common::error::AppError;
 use entity::personal_tokens;
 use entity::scopes::ScopeList;
@@ -77,6 +77,13 @@ pub async fn create(
 ) -> Result<(personal_tokens::Model, Vec<Uuid>), AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
+    // 認証の後に停止・強制削除された利用者に、PAT を発行しない
+    let user = user_guard::lock_user_ref(&txn, user_id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if user.is_suspended {
+        return Err(AppError::Forbidden);
+    }
     let model = personal_tokens::ActiveModel {
         id: Set(Uuid::new_v4()),
         name: Set(name),

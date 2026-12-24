@@ -582,6 +582,39 @@ async fn deferring_creates_a_task_and_reverting_closes_it() {
     fx.app.cleanup_user(fx.developer.id).await;
 }
 
+/// 認証の後に強制削除された利用者は、繰り延べ先タスクの作成者にならない（`service::user_guard`）。
+#[tokio::test]
+async fn deleted_user_cannot_defer_into_a_new_task() {
+    let mut fx = setup().await;
+    let admin = fx.app.insert_user(true, false).await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding_id) = submit_round(&fx, 713, "nit", "削除の後の繰り延べ").await;
+    let db = &fx.app.state.db;
+    service::admin_users::delete_user(db, admin.id, fx.developer.id)
+        .await
+        .expect("delete developer");
+
+    let result = service::review_rounds::transition_finding(
+        db,
+        fx.project_id,
+        finding_id.parse().expect("uuid"),
+        fx.developer.id,
+        review_findings::FindingState::Deferred,
+        None,
+    )
+    .await;
+
+    assert!(matches!(result, Err(service::error::AppError::Forbidden)));
+    let finding = finding_row(&fx, &finding_id).await;
+    assert_eq!(finding.state, review_findings::FindingState::Open);
+    let created = tasks::Entity::find()
+        .filter(tasks::Column::CreatedBy.eq(fx.developer.id))
+        .all(db)
+        .await
+        .expect("query tasks");
+    assert!(created.is_empty());
+}
+
 /// 指摘ゼロのラウンドを作っても、他人が出した指摘を取り下げる権利は得られない。
 ///
 /// ラウンドは指摘ゼロでも確定できる。取り下げまで「より新しいラウンドの作成者」に

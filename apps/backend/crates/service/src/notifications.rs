@@ -180,6 +180,26 @@ pub async fn is_notifiable_user<C: ConnectionTrait>(
     }))
 }
 
+/// `user_ids` のうち、ログインできる利用者（[`users::Model::can_log_in`]）だけを返す。
+///
+/// 通知メールの宛先から、停止中・削除済みの墓標・BOT を外すのに使う。1 本の SELECT で足りる。
+pub async fn users_who_can_log_in<C: ConnectionTrait>(
+    db: &C,
+    user_ids: &[Uuid],
+) -> Result<std::collections::HashSet<Uuid>, AppError> {
+    if user_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    Ok(users::Entity::find()
+        .filter(users::Column::Id.is_in(user_ids.to_vec()))
+        .all(db)
+        .await?
+        .into_iter()
+        .filter(users::Model::can_log_in)
+        .map(|user| user.id)
+        .collect())
+}
+
 /// メンション通知の `payload.source` が説明文のものであることを示す値。
 pub const PAYLOAD_SOURCE_TASK_DESCRIPTION: &str = "task_description";
 

@@ -521,6 +521,13 @@ pub async fn accept(
     }
 
     let txn = db.begin().await?;
+    // 認証の後に停止・強制削除された利用者を、メンバーに入れない
+    let current = crate::user_guard::lock_user_ref(&txn, user.id)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if current.is_suspended {
+        return Err(AppError::Forbidden);
+    }
     // 確かめた後に招待者が外されていないか、書き込みと同じトランザクションで見直す。
     // 権限の行を FOR SHARE で押さえるので、ここから確定までの降格・除名は承諾を待つ
     if !lock_and_check_inviter(&txn, &invitation).await? {
