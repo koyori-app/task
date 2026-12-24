@@ -1430,6 +1430,19 @@ async fn permanent_push_failures_drop_the_request(
             true,
         ),
         (
+            "422 + 連続した書き込みの制限",
+            ResponseTemplate::new(422).set_body_json(serde_json::json!({
+                "message": "Validation Failed",
+                "errors": [{
+                    "resource": "Issue",
+                    "code": "custom",
+                    "field": "body",
+                    "message": "was submitted too quickly"
+                }]
+            })),
+            false,
+        ),
+        (
             "403 + retry-after",
             message(403, "Forbidden").insert_header("retry-after", "60"),
             false,

@@ -437,7 +437,8 @@ const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// 403 の本文がレート制限を知らせているか。
 ///
 /// GitHub の二次レート制限は、`Retry-After` も `x-ratelimit-remaining: 0` も付けない 403 で
-/// 返ることがある（本文の `message` は `You have exceeded a secondary rate limit…`）。
+/// 返ることがある（本文の `message` は `You have exceeded a secondary rate limit…`。古い文言は
+/// `You have triggered an abuse detection mechanism…`）。
 /// これを「その要求に固有の拒否」と読むと、実在する抜粋を「無い」と覚え、制限中も
 /// 取りに行き続ける。
 pub(super) fn is_rate_limit_body(body: &[u8]) -> bool {
@@ -446,7 +447,10 @@ pub(super) fn is_rate_limit_body(body: &[u8]) -> bool {
         .and_then(|json| {
             json.get("message")
                 .and_then(|message| message.as_str())
-                .map(|message| message.to_ascii_lowercase().contains("rate limit"))
+                .map(|message| {
+                    let message = message.to_ascii_lowercase();
+                    message.contains("rate limit") || message.contains("abuse detection")
+                })
         })
         .unwrap_or(false)
 }
@@ -1141,6 +1145,9 @@ mod tests {
         ));
         assert!(is_rate_limit_body(
             br#"{"message":"API rate limit exceeded for installation ID 1."}"#
+        ));
+        assert!(is_rate_limit_body(
+            br#"{"message":"You have triggered an abuse detection mechanism. Please wait a few minutes before you try again."}"#
         ));
         // レート制限でない拒否・本文なし・JSON でない本文は止めない
         assert!(!is_rate_limit_body(
