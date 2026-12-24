@@ -28,6 +28,7 @@ pub fn register_schemas(openapi: &mut OpenApi) {
     register_schema::<ServerError>(components);
     register_schema::<payload::auth_2fa::Login2faResponse>(components);
     // 移動の 409 の本文（`responses.rs` では入れ子の型を登録しない）
+    register_schema::<payload::drive_folders::FolderMoveConflictKind>(components);
     register_schema::<payload::drive_folders::FolderMoveShares>(components);
     register_schema::<payload::drive_folders::FolderMoveShareFolder>(components);
     register_schema::<payload::auth_2fa::TotpSetupResponse>(components);

@@ -218,7 +218,7 @@ pub enum DriveFolderUpdateErrors {
     NotFound(#[to_schema] ServerError),
     #[response(
         status = 409,
-        description = "移動でプロジェクトが変わり、フォルダか配下に共有がある（本文に数と置き場。`revoke_shares: true` で共有を消して移せる）、またはプロジェクトルートの移動"
+        description = "移動でプロジェクトが変わり、フォルダか配下に共有がある（本文の `kind` に種類、数と置き場。動かす側は `revoke_shares: true` で共有を消して移し、移し先は `accept_destination_shares: true` で共有を消さずに移せる）、またはプロジェクトルートの移動"
     )]
     Conflict(#[to_schema] payload::drive_folders::FolderMoveConflict),
     #[response(

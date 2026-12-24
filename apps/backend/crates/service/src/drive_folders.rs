@@ -155,62 +155,80 @@ async fn live_shares_on_path<C: ConnectionTrait>(
         .collect()
 }
 
-/// 共有の作成者が、共有が付いたフォルダのプロジェクトに今も入れるか。
+/// 共有を根拠に読んでよいか。共有の作成者が、関わるプロジェクトのすべてに今も入れるかで決める。
 ///
-/// 共有を作れたのは、そのときフォルダが属していたプロジェクト（無ければテナント）に
-/// 入れる人だけである（`require_share_admin`）。フォルダは後から別のプロジェクトの下へ
-/// 移されうるので、作成の時の確認だけでは足りず、読むたびに今の `project_id` に対して
-/// 見直す。一般フォルダ（`project_id` なし）の共有は、これまでどおりテナント所属で足りる。
+/// 関わるプロジェクトは 2 つある。
+/// - 共有の付いたフォルダの `project_id`: 共有を作れたのは、そのときフォルダが属していた
+///   プロジェクト（無ければテナント）に入れる人だけである（`require_share_admin`）。
+///   一般フォルダが後からプロジェクトの下へ移されても、前もって作られた共有は引き継がせない。
+/// - **読まれる物**（ファイルかフォルダ）の今の `project_id`（`read_project_id`）: 共有の付いた
+///   フォルダの側でなく、読まれる物の側を軸にする。共有の付いた一般フォルダの下へ
+///   プロジェクトの物が置かれた形（向きが逆）でも、祖先の共有はその物を渡さない。
+///
+/// どちらも `None`（一般フォルダの共有で一般の物を読む）なら、これまでどおりテナント所属で足りる。
+/// 問い合わせの数は共有の数でなく、（テナント・プロジェクト・作成者）の組の数で決まる。
 async fn any_share_creator_can_still_enter<C: ConnectionTrait>(
     conn: &C,
     grants: Vec<ShareGrant>,
+    read_project_id: Option<Uuid>,
 ) -> Result<bool, AppError> {
-    if grants.iter().any(|grant| grant.project_id.is_none()) {
-        return Ok(true);
-    }
-    // 同じ作成者・同じプロジェクトを何度も引かない（問い合わせの数は共有の数でなく、組の数で決まる）
+    let mut allowed: Vec<(Uuid, Uuid, Uuid)> = Vec::new();
     let mut denied: Vec<(Uuid, Uuid, Uuid)> = Vec::new();
-    for grant in grants {
-        let Some(project_id) = grant.project_id else {
-            continue;
-        };
-        let pair = (grant.tenant_id, project_id, grant.created_by);
-        if denied.contains(&pair) {
-            continue;
-        }
-        if crate::access::can_access_project(conn, grant.tenant_id, project_id, grant.created_by)
+    'grants: for grant in grants {
+        for project_id in [grant.project_id, read_project_id].into_iter().flatten() {
+            let pair = (grant.tenant_id, project_id, grant.created_by);
+            if allowed.contains(&pair) {
+                continue;
+            }
+            if denied.contains(&pair) {
+                continue 'grants;
+            }
+            if crate::access::can_access_project(
+                conn,
+                grant.tenant_id,
+                project_id,
+                grant.created_by,
+            )
             .await?
-        {
-            return Ok(true);
+            {
+                allowed.push(pair);
+            } else {
+                denied.push(pair);
+                continue 'grants;
+            }
         }
-        denied.push(pair);
+        return Ok(true);
     }
     Ok(false)
 }
 
 /// フォルダかその祖先に、利用者あての有効な共有があるか。
 ///
-/// プロジェクトフォルダに付いた共有は、作成者が今そのプロジェクトに入れるときだけ効く。
+/// 共有の作成者が、共有の付いたフォルダと読まれる物（`read_project_id`）のプロジェクトに
+/// 今入れるときだけ効く（[`any_share_creator_can_still_enter`]）。
 pub async fn has_user_share<C: ConnectionTrait>(
     conn: &C,
     folder_id: Uuid,
     user_id: Uuid,
+    read_project_id: Option<Uuid>,
 ) -> Result<bool, AppError> {
     let grants = live_shares_on_path(conn, folder_id, ShareKey::User(user_id)).await?;
-    any_share_creator_can_still_enter(conn, grants).await
+    any_share_creator_can_still_enter(conn, grants, read_project_id).await
 }
 
 /// フォルダかその祖先に、このトークンの有効な公開リンクがあるか。
 ///
-/// プロジェクトフォルダに付いた共有は、作成者が今そのプロジェクトに入れるときだけ効く。
+/// 共有の作成者が、共有の付いたフォルダと読まれる物（`read_project_id`）のプロジェクトに
+/// 今入れるときだけ効く（[`any_share_creator_can_still_enter`]）。
 pub async fn has_token_share<C: DbConn>(
     conn: &C,
     folder_id: Uuid,
     token: &str,
+    read_project_id: Option<Uuid>,
 ) -> Result<bool, AppError> {
     let conn = conn.conn();
     let grants = live_shares_on_path(conn, folder_id, ShareKey::Token(token)).await?;
-    any_share_creator_can_still_enter(conn, grants).await
+    any_share_creator_can_still_enter(conn, grants, read_project_id).await
 }
 
 async fn validate_parent<C: ConnectionTrait>(
@@ -282,7 +300,7 @@ async fn active_share_by_token<C: ConnectionTrait>(
         project_id: folder.project_id,
         created_by: share.created_by,
     }];
-    if !any_share_creator_can_still_enter(conn, grants).await? {
+    if !any_share_creator_can_still_enter(conn, grants, folder.project_id).await? {
         return Err(AppError::Forbidden);
     }
     Ok((share, folder))
@@ -387,6 +405,8 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     require_project_write(&txn, tenant_id, folder.project_id, user_id).await?;
 
     let revoke_shares = payload.revoke_shares;
+    let accept_destination_shares = payload.accept_destination_shares;
+    let destination_parent = payload.parent_id.flatten();
     let is_move = payload
         .parent_id
         .is_some_and(|parent_id| parent_id != folder.parent_id);
@@ -412,7 +432,14 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     // 元のプロジェクトで入れたことを前提にしたものなので、黙って引き継がず、断るか、同意を得て消す。
     // 権限の確認（上）が先なので、権限の無い人には共有の有無を見せない
     if is_move && destination_project_id != previous_project_id {
-        settle_shares_for_project_change(&txn, folder.id, revoke_shares).await?;
+        settle_shares_for_project_change(
+            &txn,
+            folder.id,
+            destination_parent,
+            revoke_shares,
+            accept_destination_shares,
+        )
+        .await?;
     }
     let mut active: drive_folders::ActiveModel = folder.into();
     if let Some(name) = payload.name {
@@ -441,84 +468,155 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     Ok(refreshed)
 }
 
-/// プロジェクトが変わる移動の前に、フォルダと配下の共有を片付ける。
+/// 共有の数を、置き場のフォルダごとに数えた物。
+async fn summarize_shares<C: ConnectionTrait>(
+    txn: &C,
+    shares: &[&drive_folder_shares::Model],
+) -> Result<Option<payload::drive_folders::FolderMoveShares>, AppError> {
+    if shares.is_empty() {
+        return Ok(None);
+    }
+    let mut per_folder: Vec<(Uuid, u64, u64)> = Vec::new();
+    for share in shares {
+        let index = match per_folder
+            .iter()
+            .position(|(id, _, _)| *id == share.folder_id)
+        {
+            Some(index) => index,
+            None => {
+                per_folder.push((share.folder_id, 0, 0));
+                per_folder.len() - 1
+            }
+        };
+        if share.shared_with_user_id.is_some() {
+            per_folder[index].1 += 1;
+        } else {
+            per_folder[index].2 += 1;
+        }
+    }
+    let names: std::collections::HashMap<Uuid, String> = drive_folders::Entity::find()
+        .filter(
+            drive_folders::Column::Id
+                .is_in(per_folder.iter().map(|(id, _, _)| *id).collect::<Vec<_>>()),
+        )
+        .all(txn)
+        .await?
+        .into_iter()
+        .map(|folder| (folder.id, folder.name))
+        .collect();
+    let folders = per_folder
+        .iter()
+        .map(
+            |(id, user_count, public_link_count)| payload::drive_folders::FolderMoveShareFolder {
+                id: *id,
+                name: names.get(id).cloned().unwrap_or_default(),
+                user_count: *user_count,
+                public_link_count: *public_link_count,
+            },
+        )
+        .collect::<Vec<_>>();
+    Ok(Some(payload::drive_folders::FolderMoveShares {
+        user_count: folders.iter().map(|f| f.user_count).sum(),
+        public_link_count: folders.iter().map(|f| f.public_link_count).sum(),
+        folders,
+    }))
+}
+
+/// フォルダとその祖先（`folder_id` 自身を含む）に付いた、期限内の共有の行。
+async fn live_shares_on_ancestors<C: ConnectionTrait>(
+    txn: &C,
+    folder_id: Uuid,
+) -> Result<Vec<drive_folder_shares::Model>, AppError> {
+    use sea_orm::{DbBackend, FromQueryResult, Statement};
+    // 祖先を再帰 CTE の 1 文で集める（`live_shares_on_path` と同じ形。循環でも止まる）
+    let rows = drive_folder_shares::Model::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        r#"WITH RECURSIVE ancestors(id, parent_id) AS (
+            SELECT id, parent_id FROM drive_folders WHERE id = $1
+            UNION
+            SELECT parent.id, parent.parent_id
+            FROM drive_folders AS parent
+            JOIN ancestors ON parent.id = ancestors.parent_id
+        )
+        SELECT s.*
+        FROM drive_folder_shares AS s
+        JOIN ancestors ON s.folder_id = ancestors.id
+        WHERE s.expires_at IS NULL OR s.expires_at > now()"#,
+        [folder_id.into()],
+    ))
+    .all(txn)
+    .await?;
+    Ok(rows)
+}
+
+/// プロジェクトが変わる移動の前に、共有を片付ける。
 ///
-/// 共有（期限内のもの）があるとき、`revoke_shares` が無ければ 409 で断り、あれば同じ
-/// トランザクションで消す（期限切れの行も一緒に消す）。共有が無ければ何もしない。
+/// 動かす側（フォルダと配下）と、移し先（`destination_parent` とその祖先）の両方を見る。
+/// - 動かす側の共有（期限内）は、`revoke_shares` が無ければ断り、あれば同じトランザクションで
+///   消す（期限切れの行も一緒に消す）。作った人が元のプロジェクトで入れたことを前提にした共有を、
+///   黙って持ち込まないため。
+/// - 移し先の共有（期限内）は、`accept_destination_shares` が無ければ断り、あれば消さずに移す。
+///   移した物がその共有から見えるようになるので、移す人の同意を取る。
+///
+/// 同意の要る種類が 1 つでも残れば 409 で、残った種類の共有だけを本文に載せる。共有が
+/// 無ければ何もしない。
 async fn settle_shares_for_project_change<C: ConnectionTrait>(
     txn: &C,
     folder_id: Uuid,
+    destination_parent: Option<Uuid>,
     revoke_shares: bool,
+    accept_destination_shares: bool,
 ) -> Result<(), AppError> {
+    use payload::drive_folders::{FolderMoveConflict, FolderMoveConflictKind};
     let mut folder_ids = vec![folder_id];
     folder_ids.extend(crate::drive::descendant_folder_ids(txn, folder_id).await?);
-    let shares = drive_folder_shares::Entity::find()
+    let source_rows = drive_folder_shares::Entity::find()
         .filter(drive_folder_shares::Column::FolderId.is_in(folder_ids.clone()))
         .all(txn)
         .await?;
-    let live: Vec<&drive_folder_shares::Model> = shares
+    let source_live: Vec<&drive_folder_shares::Model> = source_rows
         .iter()
         .filter(|share| !is_share_expired(share.expires_at.as_ref()))
         .collect();
-    if live.is_empty() && !revoke_shares {
-        return Ok(());
-    }
-    if !revoke_shares {
-        let mut per_folder: Vec<(Uuid, u64, u64)> = Vec::new();
-        for share in &live {
-            let index = match per_folder
-                .iter()
-                .position(|(id, _, _)| *id == share.folder_id)
-            {
-                Some(index) => index,
-                None => {
-                    per_folder.push((share.folder_id, 0, 0));
-                    per_folder.len() - 1
-                }
-            };
-            if share.shared_with_user_id.is_some() {
-                per_folder[index].1 += 1;
-            } else {
-                per_folder[index].2 += 1;
-            }
-        }
-        let names: std::collections::HashMap<Uuid, String> = drive_folders::Entity::find()
-            .filter(
-                drive_folders::Column::Id
-                    .is_in(per_folder.iter().map(|(id, _, _)| *id).collect::<Vec<_>>()),
-            )
-            .all(txn)
-            .await?
-            .into_iter()
-            .map(|folder| (folder.id, folder.name))
-            .collect();
-        let folders = per_folder
-            .iter()
-            .map(|(id, user_count, public_link_count)| {
-                payload::drive_folders::FolderMoveShareFolder {
-                    id: *id,
-                    name: names.get(id).cloned().unwrap_or_default(),
-                    user_count: *user_count,
-                    public_link_count: *public_link_count,
-                }
-            })
-            .collect::<Vec<_>>();
-        let conflict = payload::drive_folders::FolderMoveConflict {
+    let destination_rows = match destination_parent {
+        Some(parent) => live_shares_on_ancestors(txn, parent).await?,
+        None => Vec::new(),
+    };
+    let destination_live: Vec<&drive_folder_shares::Model> = destination_rows.iter().collect();
+
+    let pending_source = if revoke_shares {
+        None
+    } else {
+        summarize_shares(txn, &source_live).await?
+    };
+    let pending_destination = if accept_destination_shares {
+        None
+    } else {
+        summarize_shares(txn, &destination_live).await?
+    };
+    let kind = match (&pending_source, &pending_destination) {
+        (Some(_), Some(_)) => Some(FolderMoveConflictKind::Both),
+        (Some(_), None) => Some(FolderMoveConflictKind::SourceShares),
+        (None, Some(_)) => Some(FolderMoveConflictKind::DestinationShares),
+        (None, None) => None,
+    };
+    if let Some(kind) = kind {
+        let conflict = FolderMoveConflict {
             message: "folder-has-shares".into(),
-            shares: payload::drive_folders::FolderMoveShares {
-                user_count: folders.iter().map(|f| f.user_count).sum(),
-                public_link_count: folders.iter().map(|f| f.public_link_count).sum(),
-                folders,
-            },
+            kind,
+            source_shares: pending_source,
+            destination_shares: pending_destination,
         };
         return Err(AppError::ConflictBody(
             serde_json::to_value(conflict).map_err(|e| AppError::Internal(e.into()))?,
         ));
     }
-    drive_folder_shares::Entity::delete_many()
-        .filter(drive_folder_shares::Column::FolderId.is_in(folder_ids))
-        .exec(txn)
-        .await?;
+    if revoke_shares {
+        drive_folder_shares::Entity::delete_many()
+            .filter(drive_folder_shares::Column::FolderId.is_in(folder_ids))
+            .exec(txn)
+            .await?;
+    }
     Ok(())
 }
 

@@ -13153,21 +13153,43 @@
             }
           },
           "409": {
-            "description": "移動でプロジェクトが変わり、フォルダか配下に共有がある（本文に数と置き場。`revoke_shares: true` で共有を消して移せる）、またはプロジェクトルートの移動",
+            "description": "移動でプロジェクトが変わり、フォルダか配下に共有がある（本文の `kind` に種類、数と置き場。動かす側は `revoke_shares: true` で共有を消して移し、移し先は `accept_destination_shares: true` で共有を消さずに移せる）、またはプロジェクトルートの移動",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "`PATCH` の移動が、共有があるために断られたときの `409` の本文。",
-                  "required": ["message", "shares"],
+                  "description": "`PATCH` の移動が、共有があるために断られたときの `409` の本文。\n\nまだ同意を得ていない種類の共有だけを載せる（同意の済んだ側は載せない）。",
+                  "required": ["message", "kind"],
                   "properties": {
+                    "destination_shares": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/FolderMoveShares",
+                          "description": "移し先のフォルダとその祖先の共有（`kind` が `destination_shares` か `both` のとき）"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "kind": {
+                      "$ref": "#/components/schemas/FolderMoveConflictKind"
+                    },
                     "message": {
                       "type": "string",
                       "description": "`folder-has-shares`",
                       "example": "folder-has-shares"
                     },
-                    "shares": {
-                      "$ref": "#/components/schemas/FolderMoveShares"
+                    "source_shares": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/FolderMoveShares",
+                          "description": "動かすフォルダと配下の共有（`kind` が `source_shares` か `both` のとき）"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   }
                 }
@@ -41469,6 +41491,11 @@
           }
         }
       },
+      "FolderMoveConflictKind": {
+        "type": "string",
+        "description": "移動が、どの共有のために断られたか。",
+        "enum": ["source_shares", "destination_shares", "both"]
+      },
       "FolderMoveShareFolder": {
         "type": "object",
         "description": "移動で消えることになる共有の、フォルダごとの数。",
@@ -46343,6 +46370,10 @@
       "UpdateFolderRequest": {
         "type": "object",
         "properties": {
+          "accept_destination_shares": {
+            "type": "boolean",
+            "description": "`true` で、移し先のフォルダかその祖先に共有があるとき、共有は消さずに移す（移した物が\nその共有から見えるようになる）。省略（`false`）で、共有があれば `409`（`FolderMoveConflict`）\nで断る。`revoke_shares` とは別の同意で、両方に当たるときは両方が要る。"
+          },
           "name": {
             "type": ["string", "null"]
           },

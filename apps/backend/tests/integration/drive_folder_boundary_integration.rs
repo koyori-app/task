@@ -1916,9 +1916,11 @@ async fn moving_a_shared_folder_into_another_project_is_refused_by_default() {
         assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
         let json: serde_json::Value = response.json().await.expect("conflict json");
         assert_eq!(json["message"], "folder-has-shares");
-        assert_eq!(json["shares"]["user_count"], 2);
-        assert_eq!(json["shares"]["public_link_count"], 1);
-        let mut listed: Vec<(String, u64, u64)> = json["shares"]["folders"]
+        assert_eq!(json["kind"], "source_shares");
+        assert!(json.get("destination_shares").is_none(), "{json}");
+        assert_eq!(json["source_shares"]["user_count"], 2);
+        assert_eq!(json["source_shares"]["public_link_count"], 1);
+        let mut listed: Vec<(String, u64, u64)> = json["source_shares"]["folders"]
             .as_array()
             .expect("folders")
             .iter()
@@ -2081,4 +2083,327 @@ async fn moves_without_live_shares_or_without_a_project_change_still_work() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(share_rows_under(&app, &[inside]).await, 1);
+}
+
+// --- 逆向き: 共有の付いた一般フォルダの下にプロジェクトの物が置かれる（TASK-867） ---
+
+/// プロジェクトに入れない X が、一般フォルダ G に自分あての共有と公開リンクを作った状態。
+struct SharedGeneralFolder {
+    tenant_id: Uuid,
+    project_id: Uuid,
+    root: Uuid,
+    general: Uuid,
+    member: crate::common::TestUser,
+    outsider: crate::common::TestUser,
+    token: String,
+}
+
+async fn setup_shared_general_target(app: &mut TestApp) -> SharedGeneralFolder {
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let root = insert_project_root_folder(app, tp.tenant_id, tp.project_id, owner.id).await;
+    let member = app.insert_user(false, false).await;
+    add_member(app, tp.project_id, member.id).await;
+    let outsider = app.insert_user(false, false).await;
+    crate::common::ensure_tenant_member_for_project(&app.state.db, tp.project_id, outsider.id)
+        .await;
+    let general = insert_plain_folder(app, tp.tenant_id, outsider.id).await;
+    login_as(app, &outsider).await;
+    create_share_via_api(
+        app,
+        tp.tenant_id,
+        general,
+        serde_json::json!({ "type": "user", "user_id": outsider.id, "permission": "viewer" }),
+    )
+    .await;
+    let link = create_share_via_api(
+        app,
+        tp.tenant_id,
+        general,
+        serde_json::json!({ "type": "public_link", "permission": "viewer" }),
+    )
+    .await;
+    let token = link["share_token"].as_str().expect("token").to_string();
+    SharedGeneralFolder {
+        tenant_id: tp.tenant_id,
+        project_id: tp.project_id,
+        root,
+        general,
+        member,
+        outsider,
+        token,
+    }
+}
+
+/// 祖先に共有の付いた一般フォルダがあっても、`project_id` を持つ物（プロジェクトのフォルダと
+/// ファイル）は、共有の作成者がそのプロジェクトに入れなければ読めない。守りの軸は共有の付いた
+/// フォルダでなく、読まれる物の今の `project_id` である（向きが逆でも塞がる）。
+/// 一般フォルダの中身を一般フォルダの共有で読むのは、これまでどおり。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn a_share_on_a_general_folder_does_not_reach_project_items_beneath_it() {
+    let mut app = TestApp::new().await;
+    let s = setup_shared_general_target(&mut app).await;
+
+    // 一般フォルダ G の下に、project_id を持つフォルダ H とファイルがある不規則な行
+    // （今の移動 API は配下の project_id を同期するので、直にこの形を作る）
+    let nested =
+        insert_project_child_folder(&app, s.tenant_id, s.general, s.project_id, s.member.id).await;
+    let project_file = insert_file(&app, s.tenant_id, nested, s.member.id).await;
+    assert_eq!(
+        file_project_id(&app, project_file).await,
+        Some(s.project_id)
+    );
+    // 対照: G 直下の一般ファイルは、G の共有で読める
+    let general_file = insert_file(&app, s.tenant_id, s.general, s.outsider.id).await;
+    assert_eq!(file_project_id(&app, general_file).await, None);
+
+    login_as(&mut app, &s.outsider).await;
+    let statuses = share_read_statuses(&app, s.tenant_id, nested, project_file, &s.token).await;
+    for (label, status) in &statuses {
+        if label.starts_with("公開リンク") {
+            // 公開リンクのフォルダと一覧は、共有の付いた一般フォルダ G 自身を引く
+            assert_eq!(*status, StatusCode::OK, "{label}");
+        } else {
+            assert!(
+                *status == StatusCode::FORBIDDEN || *status == StatusCode::NOT_FOUND,
+                "{label}: プロジェクトの物が一般フォルダの共有で読めてはならない（{status}）"
+            );
+        }
+    }
+    let general_read =
+        share_read_statuses(&app, s.tenant_id, s.general, general_file, &s.token).await;
+    for (label, status) in &general_read {
+        if *label == "本体" || *label == "トークンの本体" {
+            // 実体を置かぬ試験なので、認可を通った先の保存の欠け（500）で返る
+            assert!(
+                *status != StatusCode::FORBIDDEN && *status != StatusCode::NOT_FOUND,
+                "{label}: 一般フォルダの共有は一般の物にこれまでどおり効く（{status}）"
+            );
+        } else {
+            assert_eq!(*status, StatusCode::OK, "{label}");
+        }
+    }
+}
+
+/// プロジェクトのフォルダを、共有の付いた一般フォルダの下へ移すと、配下の `project_id` は
+/// すべて NULL になる（移動先が一般フォルダなら `sync_subtree_project_id` が NULL に揃える）。
+/// 移した物は一般の物になり、一般フォルダの共有がこれまでどおり効く。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn moving_a_project_folder_under_a_shared_general_folder_makes_everything_general() {
+    let mut app = TestApp::new().await;
+    let s = setup_shared_general_target(&mut app).await;
+
+    login_as(&mut app, &s.member).await;
+    let folder = create_child_folder(&app, s.tenant_id, s.root, "moving-out").await;
+    let child = create_child_folder(&app, s.tenant_id, folder, "inner").await;
+    let file = insert_file(&app, s.tenant_id, child, s.member.id).await;
+    assert_eq!(file_project_id(&app, file).await, Some(s.project_id));
+
+    let response = move_with_body(
+        &app,
+        s.tenant_id,
+        folder,
+        serde_json::json!({ "parent_id": s.general, "accept_destination_shares": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(folder_project_id(&app, folder).await, None);
+    assert_eq!(folder_project_id(&app, child).await, None);
+    assert_eq!(file_project_id(&app, file).await, None);
+}
+
+// --- 逆向きの移動: 移し先の祖先に共有がある（TASK-867） ---
+
+/// P のメンバー Y が作った、子とファイルのあるプロジェクトのフォルダ。
+async fn project_folder_with_content(app: &TestApp, s: &SharedGeneralFolder) -> (Uuid, Uuid, Uuid) {
+    let folder = create_child_folder(app, s.tenant_id, s.root, "moving-out").await;
+    let child = create_child_folder(app, s.tenant_id, folder, "inner").await;
+    let file = insert_file(app, s.tenant_id, child, s.member.id).await;
+    (folder, child, file)
+}
+
+/// 移し先（共有の付いた一般フォルダ）の祖先の共有のために、既定で 409 で断る。
+/// 本文は種別 `destination_shares` で、共有の数と置き場の id・名前だけを載せる。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn moving_into_a_folder_with_shares_is_refused_by_default() {
+    let mut app = TestApp::new().await;
+    let s = setup_shared_general_target(&mut app).await;
+    login_as(&mut app, &s.member).await;
+    let (folder, child, file) = project_folder_with_content(&app, &s).await;
+
+    for body in [
+        serde_json::json!({ "parent_id": s.general }),
+        // 動かす側の旗は、移し先の共有への同意にならない
+        serde_json::json!({ "parent_id": s.general, "revoke_shares": true }),
+        serde_json::json!({ "parent_id": s.general, "accept_destination_shares": false }),
+    ] {
+        let response = move_with_body(&app, s.tenant_id, folder, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+        let json: serde_json::Value = response.json().await.expect("conflict json");
+        assert_eq!(json["message"], "folder-has-shares");
+        assert_eq!(json["kind"], "destination_shares");
+        assert!(json.get("source_shares").is_none(), "{json}");
+        assert_eq!(json["destination_shares"]["user_count"], 1);
+        assert_eq!(json["destination_shares"]["public_link_count"], 1);
+        let folders = json["destination_shares"]["folders"]
+            .as_array()
+            .expect("folders");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0]["id"], s.general.to_string());
+        assert!(
+            !json.to_string().contains(&s.token) && !json.to_string().contains(&s.outsider.email),
+            "リンクのトークンも宛先も本文に載せない"
+        );
+    }
+    assert_eq!(folder_project_id(&app, folder).await, Some(s.project_id));
+    assert_eq!(file_project_id(&app, file).await, Some(s.project_id));
+    let _ = child;
+}
+
+/// 同意の旗（`accept_destination_shares: true`）があれば、共有は消さずに移す。
+/// 移した物は一般の物になり、移し先の共有から見える（その同意を取っている）。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn moving_into_a_folder_with_shares_with_consent_keeps_the_shares() {
+    let mut app = TestApp::new().await;
+    let s = setup_shared_general_target(&mut app).await;
+    login_as(&mut app, &s.member).await;
+    let (folder, child, file) = project_folder_with_content(&app, &s).await;
+
+    let response = move_with_body(
+        &app,
+        s.tenant_id,
+        folder,
+        serde_json::json!({ "parent_id": s.general, "accept_destination_shares": true }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(folder_project_id(&app, folder).await, None);
+    assert_eq!(folder_project_id(&app, child).await, None);
+    assert_eq!(file_project_id(&app, file).await, None);
+    assert_eq!(
+        share_rows_under(&app, &[s.general]).await,
+        2,
+        "移し先の共有は消えない"
+    );
+}
+
+/// 旗があっても、移す権限の無い人は断られる（共有の有無も見せない）。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn the_destination_consent_flag_does_not_bypass_the_move_permission() {
+    let mut app = TestApp::new().await;
+    let s = setup_shared_general_target(&mut app).await;
+    login_as(&mut app, &s.member).await;
+    let (folder, _, _) = project_folder_with_content(&app, &s).await;
+
+    // X は P に入れないので、P のフォルダを動かせない
+    login_as(&mut app, &s.outsider).await;
+    for body in [
+        serde_json::json!({ "parent_id": s.general, "accept_destination_shares": true }),
+        serde_json::json!({ "parent_id": s.general }),
+    ] {
+        let response = move_with_body(&app, s.tenant_id, folder, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{body}");
+    }
+    assert_eq!(folder_project_id(&app, folder).await, Some(s.project_id));
+}
+
+/// 移し先に共有が無ければ、これまでどおり旗なしで通る。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn moving_out_to_a_folder_without_shares_still_works() {
+    let mut app = TestApp::new().await;
+    let s = setup_shared_general_target(&mut app).await;
+    login_as(&mut app, &s.member).await;
+    let (folder, _, file) = project_folder_with_content(&app, &s).await;
+    let plain = insert_plain_folder(&app, s.tenant_id, s.member.id).await;
+
+    let response = move_with_body(
+        &app,
+        s.tenant_id,
+        folder,
+        serde_json::json!({ "parent_id": plain }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(file_project_id(&app, file).await, None);
+}
+
+/// 動かす側と移し先の両方に共有があるときは、両方の旗が要る。片方だけでは、残る側の
+/// 種別で 409 になる。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn both_directions_need_both_flags() {
+    let mut app = TestApp::new().await;
+    let s = setup_shared_general_target(&mut app).await;
+    login_as(&mut app, &s.member).await;
+    let (folder, _, _) = project_folder_with_content(&app, &s).await;
+    // 動かす側にも、メンバー Y が共有（公開リンク）を作っておく
+    create_share_via_api(
+        &app,
+        s.tenant_id,
+        folder,
+        serde_json::json!({ "type": "public_link", "permission": "viewer" }),
+    )
+    .await;
+
+    let cases = [
+        (serde_json::json!({ "parent_id": s.general }), "both"),
+        (
+            serde_json::json!({ "parent_id": s.general, "revoke_shares": true }),
+            "destination_shares",
+        ),
+        (
+            serde_json::json!({ "parent_id": s.general, "accept_destination_shares": true }),
+            "source_shares",
+        ),
+    ];
+    for (body, kind) in cases {
+        let response = move_with_body(&app, s.tenant_id, folder, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{body}");
+        let json: serde_json::Value = response.json().await.expect("conflict json");
+        assert_eq!(json["kind"], kind, "{body}");
+        assert_eq!(
+            json.get("source_shares").is_some(),
+            kind != "destination_shares"
+        );
+        assert_eq!(
+            json.get("destination_shares").is_some(),
+            kind != "source_shares"
+        );
+        assert_eq!(
+            share_rows_under(&app, &[folder]).await,
+            1,
+            "何も消えていない"
+        );
+    }
+    assert_eq!(folder_project_id(&app, folder).await, Some(s.project_id));
+
+    let response = move_with_body(
+        &app,
+        s.tenant_id,
+        folder,
+        serde_json::json!({
+            "parent_id": s.general,
+            "revoke_shares": true,
+            "accept_destination_shares": true
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(folder_project_id(&app, folder).await, None);
+    assert_eq!(
+        share_rows_under(&app, &[folder]).await,
+        0,
+        "動かす側の共有は消える"
+    );
+    assert_eq!(
+        share_rows_under(&app, &[s.general]).await,
+        2,
+        "移し先の共有は残る"
+    );
 }

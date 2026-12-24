@@ -53,7 +53,7 @@ async fn can_access_file_content(
     // 共有トークンはフォルダ単位で判定する。テナントレベルファイルも同じ経路に載せる。
     if let Some(token) = share_token.filter(|t| !t.is_empty()) {
         if let Some(folder_id) = file.folder_id
-            && folder_service::has_token_share(&state.db, folder_id, token).await?
+            && folder_service::has_token_share(&state.db, folder_id, token, file.project_id).await?
         {
             return Ok(());
         }
