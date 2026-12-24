@@ -236,9 +236,9 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   const needsFlush = () =>
     !inFlight() &&
-    // 切れている間は、他の人の更新を見落としているかもしれない
-    source?.readyState === 1 &&
-    // 取り直しの前の文書を書かない。取り直しの最後に settle が予約し直す
+    // 取り直しの前の文書を書かない。取り直しの最後に settle が予約し直す。
+    // SSE が切れているだけなら書く。見落とした更新は大きい seq で後から書かれ、本文は戻らない。
+    // 書かずに待つと ETag が変わらず、古い本文に基づく外部の PUT が受理済みの入力を消す
     verified() &&
     contiguous > flushedSeq &&
     !(rejected && rejected.seq >= contiguous) &&
@@ -306,7 +306,7 @@ export function createCollabSession(options: CollabSessionOptions) {
   }
 
   const retryFlush = () => {
-    // 今は送れない（欠番・送信待ち・切断）なら再送を残す。外すと、保存できないまま編集を再開する
+    // 今は送れない（欠番・送信待ち・取り直し待ち）なら再送を残す。外すと、保存できないまま編集を再開する
     if (!flushing && !needsFlush()) offline(retryFlush);
     // 同期で flushing を立てる。タイマーを挟むと、結果を待つ間に編集を再開する
     else void flush();

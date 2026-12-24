@@ -1553,7 +1553,7 @@ describe('createCollabSession', () => {
   );
 
   it.each(['error', 'bfcache'] as const)(
-    'SSE がつながる前（%s）に古い取り直しの応答が届いても、つないで取り直すまで flush しない',
+    'SSE がつながる前（%s）に古い取り直しの応答が届いたら、手元の分を flush し、つないだ後に残りを書く',
     async (cause) => {
       const { session } = open();
       await session.start();
@@ -1567,16 +1567,44 @@ describe('createCollabSession', () => {
       else session.reconnect();
       typeAsOther('from B', false);
       reply();
-      await vi.advanceTimersByTimeAsync(10_000);
-      session.flushNow();
       await vi.advanceTimersByTimeAsync(0);
-      expect(server.routes('flush')).toHaveLength(0);
+      expect(server.body).toContain('mine');
+      expect(server.flushedSeq).toBe(1);
+      expect(session.snapshot.status).not.toBe('synced');
       await connectLast();
-      expect(server.routes('flush')).toHaveLength(1);
+      expect(server.routes('flush')).toHaveLength(2);
       expect(server.body).toContain('from B');
       expect(session.snapshot.saveState).toBe('saved');
     },
   );
+
+  // 書かないと本文の ETag が変わらず、古い本文に基づく外部の PUT が If-Match を通って入力を消す
+  it('SSE だけが切れている間も、受理済みの入力を flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'mine');
+    await vi.advanceTimersByTimeAsync(0);
+    server.sources[0]!.drop();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.body).toContain('mine');
+    expect(session.snapshot.status).toBe('offline');
+  });
+
+  it('隠れたタブの SSE を閉じる直前に受け取った他の人の更新も flush する', async () => {
+    const visibility = new FakeVisibility();
+    const { session } = open({ visibility });
+    await session.start();
+    await connectLast();
+    visibility.set('hidden');
+    await vi.advanceTimersByTimeAsync(59_000);
+    typeAsOther('from B');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.sources).toHaveLength(0);
+    expect(server.routes('flush')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.body).toContain('from B');
+  });
 
   it.each(['get', 'init'] as const)(
     '最初の %s の応答を待つ間に届いた他の人の更新も、文書に入る',
@@ -1594,7 +1622,7 @@ describe('createCollabSession', () => {
     },
   );
 
-  it.each(['欠番', '送信待ち', '切断'] as const)(
+  it.each(['欠番', '送信待ち', '取り直し待ち'] as const)(
     'flush の再送の時刻に%sで送れなくても、保存できるまで編集を再開しない',
     async (cause) => {
       const { session } = open();
@@ -1612,10 +1640,9 @@ describe('createCollabSession', () => {
         type(session, 'y');
       } else {
         server.sources[0]!.drop();
+        server.sources[0]!.open();
       }
       await vi.advanceTimersByTimeAsync(1500);
-      if (cause === '切断') server.sources[0]!.open();
-      await vi.advanceTimersByTimeAsync(0);
       expect(server.routes('flush')).toHaveLength(1);
       expect(session.snapshot.status).toBe('offline');
       const flush = server.hold('flush');
