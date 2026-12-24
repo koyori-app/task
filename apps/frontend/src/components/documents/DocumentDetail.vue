@@ -163,9 +163,13 @@ const bodyUploading = ref(false);
 function onFlushed(file: DriveFile, markdown: string | null) {
   queryClient.setQueryData(metaKey.value, file);
   const { queryKey } = driveFileContentQueryOptions(props.fileId);
-  if (markdown === null) {
-    // 次に使うときに取り直す。今取りに行くと、失敗したときに編集中の画面がエラーの表示に替わる
-    void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
+  if (markdown === null || !showEditor.value) {
+    // エディタが出ている間は古い印だけ付ける。今取りに行くと、失敗したときに編集中の画面がエラーの
+    // 表示に替わる。閲覧に替わった後なら、替わるときに始めた取得が flush の前の本文を返し得るので取り直す
+    void queryClient.invalidateQueries({
+      queryKey,
+      refetchType: showEditor.value ? 'none' : 'active',
+    });
   } else {
     queryClient.setQueryData(queryKey, { body: markdown, etag: file.etag });
   }
@@ -200,6 +204,10 @@ const showEditor = computed(
     status.value !== 'readonly' &&
     status.value !== 'too-large',
 );
+// 自分の flush の後に他の人が書いたことは知らされないので、閲覧へ替わるときは必ず取り直す
+watch(showEditor, (shown) => {
+  if (!shown) void contentQuery.refetch();
+});
 const canWrite = computed(() => showEditor.value);
 const editorRef = ref<EditorHandle | null>(null);
 const selfUser = computed(() => {

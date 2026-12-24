@@ -58,6 +58,7 @@ const meta = {
 
 let patches: unknown[];
 let taskFetches: number;
+let contentFetches: number;
 let queryClient: QueryClient;
 let content: string;
 
@@ -65,6 +66,7 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/acme/projects/ENG/docs/file-1');
   patches = [];
   taskFetches = 0;
+  contentFetches = 0;
   queryClient = new QueryClient();
   content = '旧い本文';
   collab.unsaved = false;
@@ -130,6 +132,7 @@ beforeEach(() => {
       });
     }
     if (path === '/api/v1/drive/files/file-1/content') {
+      contentFetches += 1;
       return new Response(content, { headers: { ETag: ETAG } });
     }
     if (path.endsWith('/drive/files/file-1') && input.method === 'PATCH') {
@@ -457,6 +460,48 @@ describe('DocumentDetail 共同編集', () => {
       .find(({ state }) => (state.data as { body?: string } | undefined)?.body !== undefined)!;
     expect((query.state.data as { body: string }).body).toBe('旧い本文');
     expect(query.state.isInvalidated).toBe(true);
+  });
+
+  it.each([
+    ['他の人が新しい本文を書いていた', null],
+    ['自分の flush が通った', '自分の本文'],
+  ] as const)('%s後に大きすぎて閲覧へ替わったら、本文を取り直して描く', async (_name, markdown) => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, markdown);
+    await flushPromises();
+    // エディタが出ている間は取り直さない
+    expect(contentFetches).toBe(1);
+    content = '他の人の本文';
+    setCollab({ status: 'too-large' });
+    await flushPromises();
+    expect(contentFetches).toBe(2);
+    expect(wrapper.get('[data-document-body] .kfm-content').text()).toBe('他の人の本文');
+  });
+
+  it.each([null, '自分の本文'])(
+    '閲覧へ替わった後に flush の応答（%s）が届いたら、本文を取り直す',
+    async (markdown) => {
+      const wrapper = mountDetail();
+      await flushPromises();
+      await synced();
+      setCollab({ status: 'too-large' });
+      await flushPromises();
+      content = '他の人の本文';
+      collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, markdown);
+      await flushPromises();
+      expect(wrapper.get('[data-document-body] .kfm-content').text()).toBe('他の人の本文');
+    },
+  );
+
+  it.each(['readonly', 'synced'] as const)('%s のままなら、本文を取り直さない', async (status) => {
+    mountDetail();
+    await flushPromises();
+    if (status === 'synced') await synced();
+    else setCollab({ status });
+    await flushPromises();
+    expect(contentFetches).toBe(1);
   });
 
   it('未保存の変更がある間は、離脱とリンクの移動を確認する', async () => {
