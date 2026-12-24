@@ -273,10 +273,8 @@ async fn finish_callback(
     {
         Ok(token) => token,
         Err(error) => {
-            // 応答の `error_description` は相手の自由記述なので出さず、通信の誤りだけを残す
-            let error = error
-                .downcast_ref::<reqwest::Error>()
-                .map(tracing::field::display);
+            // 応答の `error_description` と理由句は相手の自由記述なので、分類だけを残す
+            let error = service::http::failure_kind(&error);
             tracing::warn!(error, instance_url = %instance.url, "gitlab token exchange failed");
             return fail("gitlab_unavailable");
         }
