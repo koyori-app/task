@@ -2,15 +2,20 @@
 import { useForm } from '@tanstack/vue-form';
 import { type } from 'arktype';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
-import { PhPencilSimple, PhPlus, PhTrash } from '@phosphor-icons/vue';
+import { PhArrowDown, PhArrowUp, PhPencilSimple, PhPlus, PhTrash } from '@phosphor-icons/vue';
 import { computed, ref, useId } from 'vue';
 import { Button, Dialog, Field, Input, Picker, Textarea } from '@koyori-app/ui-vue';
 import {
+  buildSelectOptions,
   CUSTOM_FIELD_TYPES,
   customFieldTypeMeta,
+  moveSelectOptionRow,
+  OPTION_IN_USE_PREFIX,
   parseSelectOptions,
-  serializeSelectOptions,
+  toSelectOptionRows,
+  type CustomFieldSelectOption,
   type CustomFieldType,
+  type SelectOptionRow,
 } from '@/components/projects/custom-field-types';
 import { apiClient } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
@@ -48,6 +53,10 @@ const deleteMutation = apiClient.useMutation('delete', FIELD_PATH);
 const isFormOpen = ref(false);
 const editingField = ref<CustomFieldResponse | null>(null);
 const formError = ref<string | null>(null);
+// 編集中の選択肢。新しい行は value が無く、添字は入れ替えでずれるので、v-for の key は連番で持つ
+let nextRowKey = 0;
+const withRowKey = (row: SelectOptionRow) => ({ ...row, key: nextRowKey++ });
+const optionRows = ref<ReturnType<typeof withRowKey>[]>([]);
 const deleteTarget = ref<CustomFieldResponse | null>(null);
 const deleteError = ref<string | null>(null);
 
@@ -74,19 +83,19 @@ const form = useForm({
     try {
       if (target) {
         // field_type は PATCH で変更できないが、select 型は選択肢を更新できる
-        const body: { name: string; options?: ReturnType<typeof parseSelectOptions> } = {
+        const body: { name: string; options?: CustomFieldSelectOption[] } = {
           name: value.name.trim(),
         };
         if (target.field_type === 'select') {
-          // 選択肢に触れていなければ options を送らない（backend は未指定なら既存値を保持する）。
-          // 送る場合も既存 options を渡し、value 一致の label を引き継ぐ（表示名の破壊を防ぐ）。
-          if (value.optionsText !== serializeSelectOptions(target.options)) {
-            const options = parseSelectOptions(value.optionsText, target.options);
-            if (options.length === 0) {
-              formError.value = '選択肢を1行に1つ以上入力してください';
+          // 選択肢に触れていなければ options を送らない（backend は未指定なら既存値を保持する）
+          const built = buildSelectOptions(optionRows.value);
+          const original = buildSelectOptions(toSelectOptionRows(target.options));
+          if (JSON.stringify(built) !== JSON.stringify(original)) {
+            if ('error' in built) {
+              formError.value = built.error;
               return;
             }
-            body.options = options;
+            body.options = built.options;
           }
         }
         await updateMutation.mutateAsync({
@@ -113,7 +122,15 @@ const form = useForm({
       }
       await queryClient.invalidateQueries({ queryKey: ['get', FIELDS_PATH] });
       isFormOpen.value = false;
-    } catch {
+    } catch (error) {
+      // useMutation は OpenApiVueQueryError を投げ、サーバーの本文は `.error` に入る
+      const message = (error as { error?: { message?: unknown } }).error?.message;
+      if (target && typeof message === 'string' && message.startsWith(OPTION_IN_USE_PREFIX)) {
+        formError.value = message;
+        // 別の人が足した選択肢が理由のことがあるので、開き直したときに最新の行が出るようにする
+        void queryClient.invalidateQueries({ queryKey: ['get', FIELDS_PATH] });
+        return;
+      }
       formError.value = target
         ? 'カスタムフィールドを更新できませんでした'
         : 'カスタムフィールドを追加できませんでした';
@@ -143,11 +160,13 @@ function openEdit(field: CustomFieldResponse) {
   form.reset();
   form.setFieldValue('name', field.name);
   form.setFieldValue('fieldType', field.field_type);
-  // select 型は既存の選択肢を復元して編集できるようにする
-  if (field.field_type === 'select') {
-    form.setFieldValue('optionsText', serializeSelectOptions(field.options));
-  }
+  optionRows.value = toSelectOptionRows(field.options).map(withRowKey);
   isFormOpen.value = true;
+}
+
+function optionRowName(row: SelectOptionRow, index: number) {
+  const label = row.label.trim();
+  return label ? `選択肢「${label}」` : `選択肢 ${index + 1} `;
 }
 
 function onFormClose() {
@@ -296,8 +315,66 @@ async function confirmDelete() {
           </template>
         </form.Field>
 
-        <!-- 選択肢は select 型なら作成・編集とも表示・更新できる -->
-        <form.Field v-if="formFieldType === 'select'" name="optionsText">
+        <!-- 編集は行ごと。表示名を書き換えても、タスクが持つ value は変わらない -->
+        <fieldset v-if="editingField?.field_type === 'select'" class="min-w-0">
+          <legend class="mb-2 text-sm font-medium">選択肢</legend>
+          <ul v-if="optionRows.length > 0" class="mb-2 flex flex-col gap-2">
+            <li v-for="(row, index) in optionRows" :key="row.key" class="flex items-center gap-2">
+              <div class="min-w-0 flex-1">
+                <Input
+                  :aria-label="`選択肢 ${index + 1} の表示名`"
+                  :value="row.label"
+                  :on-value-change="(label: string) => (row.label = label)"
+                />
+              </div>
+              <span class="w-14 shrink-0 truncate text-xs text-muted-foreground sm:w-20">
+                <span
+                  v-if="row.value !== null && row.value !== row.label"
+                  :title="`値: ${row.value}`"
+                  ><span class="sr-only">値: </span>{{ row.value }}</span
+                >
+              </span>
+              <div class="flex shrink-0">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  :disabled="index === 0"
+                  :ariaLabel="`${optionRowName(row, index)}を上へ`"
+                  @click="optionRows = moveSelectOptionRow(optionRows, index, -1)"
+                >
+                  <template #icon><PhArrowUp class="size-4" /></template>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  :disabled="index === optionRows.length - 1"
+                  :ariaLabel="`${optionRowName(row, index)}を下へ`"
+                  @click="optionRows = moveSelectOptionRow(optionRows, index, 1)"
+                >
+                  <template #icon><PhArrowDown class="size-4" /></template>
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  :ariaLabel="`${optionRowName(row, index)}を外す`"
+                  @click="optionRows.splice(index, 1)"
+                >
+                  <template #icon><PhTrash class="size-4" /></template>
+                </Button>
+              </div>
+            </li>
+          </ul>
+          <Button
+            type="button"
+            variant="tertiary"
+            label="選択肢を追加"
+            @click="optionRows.push(withRowKey({ value: null, label: '' }))"
+          >
+            <template #icon><PhPlus class="size-4" /></template>
+          </Button>
+        </fieldset>
+
+        <form.Field v-else-if="formFieldType === 'select'" name="optionsText">
           <template #default="{ field }">
             <Field :id="field.name" label="選択肢（1行に1つ）">
               <Textarea

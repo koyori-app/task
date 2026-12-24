@@ -47,7 +47,7 @@ const jsonResponse = (data: unknown, status = 200) =>
     headers: { 'Content-Type': 'application/json' },
   });
 
-type MockOptions = { fields?: unknown[]; rejectWrite?: number };
+type MockOptions = { fields?: unknown[]; rejectWrite?: number; rejectMessage?: string };
 
 let fetchSpy: ReturnType<typeof fn> | null = null;
 
@@ -83,7 +83,10 @@ function mockFetch(overrides: MockOptions = {}) {
           return jsonResponse({ fields: overrides.fields ?? sampleFields });
         }
         if (overrides.rejectWrite) {
-          return jsonResponse({ message: 'error' }, overrides.rejectWrite);
+          return jsonResponse(
+            { message: overrides.rejectMessage ?? 'error' },
+            overrides.rejectWrite,
+          );
         }
         if (method === 'DELETE') return new Response(null, { status: 204 });
         const body = await (req as Request).clone().json();
@@ -274,6 +277,69 @@ export const EditFlow: Story = {
     await expect(patch!.url).toContain(`/custom-fields/${sampleFields[0].id}`);
     const body = await patch!.clone().json();
     await expect(body).toEqual({ name: 'ポイント' });
+  },
+};
+
+export const EditSelectFlow: Story = {
+  name: '編集（選択肢の表示名の変更・並べ替え・追加 → value を保って PATCH）',
+  beforeEach: mockFetch({
+    fields: [
+      {
+        ...sampleFields[1],
+        options: [
+          { label: '高', value: 'high' },
+          { label: '低', value: '低' },
+        ],
+      },
+    ],
+  }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+
+    await user.click(await canvas.findByRole('button', { name: '優先度 を編集' }));
+    const label = await page.findByLabelText('選択肢 1 の表示名');
+    await expect(label).toHaveValue('高');
+    await user.clear(label);
+    await user.type(label, '最優先');
+    await user.click(page.getByRole('button', { name: '選択肢「最優先」を下へ' }));
+    await user.click(page.getByRole('button', { name: '選択肢を追加' }));
+    await user.type(page.getByLabelText('選択肢 3 の表示名'), '中');
+    await user.click(page.getByRole('button', { name: '保存する' }));
+
+    const patch = requestByMethod('PATCH');
+    await expect(patch).toBeTruthy();
+    await expect(await patch!.clone().json()).toEqual({
+      name: '優先度',
+      options: [
+        { label: '低', value: '低' },
+        { label: '最優先', value: 'high' },
+        { label: '中', value: '中' },
+      ],
+    });
+  },
+};
+
+export const EditSelectInUse: Story = {
+  name: '編集（使用中の選択肢を外す → 件数つきのエラー）',
+  beforeEach: mockFetch({
+    rejectWrite: 409,
+    rejectMessage: '使用中の選択肢は外せません（高: 2 件）',
+  }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+
+    await user.click(await canvas.findByRole('button', { name: '優先度 を編集' }));
+    await user.click(await page.findByRole('button', { name: '選択肢「高」を外す' }));
+    await user.click(page.getByRole('button', { name: '保存する' }));
+
+    await expect(page.findByRole('alert')).resolves.toHaveTextContent(
+      '使用中の選択肢は外せません（高: 2 件）',
+    );
+    await expect(page.getByLabelText('選択肢 1 の表示名')).toHaveValue('低');
   },
 };
 
