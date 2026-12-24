@@ -456,9 +456,64 @@ pub async fn try_acquire_public_share_request(
     ))
 }
 
+/// ファイル名・フォルダ名の長さの上限（Unicode の字の数）。
+///
+/// 多くの OS のファイル名の上限（255）に合わせる。ダウンロードやデスクトップ同期で、
+/// そのまま名前に使える長さに留める。
+pub const MAX_ENTRY_NAME_CHARS: usize = 255;
+
+/// ファイル名・フォルダ名を検める。アップロード・ファイルの改名・フォルダの作成と改名の
+/// 全ての口がこの関数を通す。
+///
+/// - 空は `400`
+/// - [`MAX_ENTRY_NAME_CHARS`] 字を超えると `400`
+/// - 制御の字（`char::is_control`。C0 の改行とタブ、DEL、C1）を含むと `400`。
+///   ヘッダーにも一覧にも、そのままでは出せない
+pub fn validate_entry_name(name: &str) -> Result<(), AppError> {
+    if name.is_empty()
+        || name.chars().count() > MAX_ENTRY_NAME_CHARS
+        || name.chars().any(char::is_control)
+    {
+        return Err(AppError::BadRequest);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_name_accepts_ordinary_names_up_to_the_limit() {
+        for name in [
+            "a.txt",
+            "仕様書.md",
+            "名前 に 空白.pdf",
+            "back\\slash \"quote\".txt",
+            "\u{1F4C4} 資料.md",
+        ] {
+            assert!(validate_entry_name(name).is_ok(), "{name}");
+        }
+        let at_limit = "あ".repeat(MAX_ENTRY_NAME_CHARS);
+        assert!(validate_entry_name(&at_limit).is_ok());
+    }
+
+    #[test]
+    fn entry_name_rejects_empty_too_long_and_control_characters() {
+        assert!(validate_entry_name("").is_err());
+        let over = "あ".repeat(MAX_ENTRY_NAME_CHARS + 1);
+        assert!(validate_entry_name(&over).is_err());
+        for c in [
+            '\u{0000}', '\u{0001}', '\t', '\n', '\r', '\u{001F}', '\u{007F}', '\u{0085}',
+            '\u{009F}',
+        ] {
+            assert!(
+                validate_entry_name(&format!("a{c}b.txt")).is_err(),
+                "{:?}",
+                c
+            );
+        }
+    }
 
     fn legacy(pairs: &[(&str, &str)]) -> Option<String> {
         legacy_quota_env_error(|key| {

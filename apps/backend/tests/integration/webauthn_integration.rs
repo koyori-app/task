@@ -1164,3 +1164,44 @@ async fn authentication_start_is_rate_limited_per_client() {
 
     app.cleanup_user(user.id).await;
 }
+
+/// 認証の後に停止・強制削除された利用者に、パスキーと OAuth 連携を足さない。
+#[tokio::test]
+async fn suspended_user_cannot_gain_credentials() {
+    let app = TestApp::new().await;
+    let user = app.insert_user(false, true).await;
+
+    let passkey =
+        insert_passkey_under_user_lock(&app.state.db, user.id, dummy_passkey_model(1)).await;
+    let link = service::oauth::connections::resolve_user_and_connection(
+        &app.state.db,
+        &app.state.oauth_settings,
+        "gitlab",
+        "gitlab",
+        None,
+        &auth_core::provider::ProviderUserInfo {
+            provider_user_id: Uuid::new_v4().to_string(),
+            email: None,
+            email_verified: None,
+            username: "late-link".into(),
+            avatar_url: None,
+        },
+        &auth_core::client::TokenResponse {
+            access_token: "token".into(),
+            refresh_token: None,
+            expires_at: None,
+        },
+        Some(user.id),
+    )
+    .await
+    .map(|_| ());
+
+    assert!(matches!(passkey, Err(AuthError::Suspended)), "{passkey:?}");
+    assert!(
+        matches!(link, Err(service::oauth::OAuthError::AccountSuspended)),
+        "{link:?}"
+    );
+    assert_eq!(app.count_connections_for_user(user.id).await, 0);
+
+    app.cleanup_user(user.id).await;
+}

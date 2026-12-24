@@ -268,7 +268,7 @@ fn grant_expiry(now: DateTime<Utc>, allow_refresh: bool) -> DateTime<Utc> {
 
 /// 交換の時点で使える利用者か。
 fn user_can_hold_grants(user: &users::Model) -> bool {
-    !user.is_bot() && !user.is_suspended
+    user.can_log_in()
 }
 
 /// 許可の行と最初のトークンの組を作る（コードの交換）。
