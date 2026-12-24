@@ -24,18 +24,14 @@ const FORGEJO_IMPORT_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/forge
 /** 202 は「ジョブを積んだ」だけなので、成功後はしばらくボタンを塞ぐ（GitHub と同じ） */
 const IMPORT_COOLDOWN_MS = 60_000;
 
-const CALLBACK_ERRORS: Record<string, string> = {
-  authorization_denied: 'Forgejo での確認を完了できませんでした。もう一度お試しください。',
-  forgejo_unavailable: 'Forgejo と通信できませんでした。時間をおいて、もう一度お試しください。',
-  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
-};
-
 const props = defineProps<{
   tenantId: string;
   projectId: string;
   integration: components['schemas']['ForgejoIntegrationResponse'];
   /** GitHub と連携中なら、こちらは繋げない（連携は 1 プロジェクトに 1 つ） */
   githubConnected: boolean;
+  /** 認可の callback が付けた失敗の理由の文言 */
+  callbackError: string | null;
 }>();
 
 const queryClient = useQueryClient();
@@ -53,7 +49,6 @@ const instanceItems = computed(() => instances.value.map((url) => ({ value: url,
 
 const authorizePending = ref(false);
 const authorizeError = ref<string | null>(null);
-const callbackError = ref<string | null>(null);
 const selectToken = ref<string | null>(null);
 const repositories = ref<{ owner: string; name: string }[]>([]);
 const repositoryFilter = ref('');
@@ -100,21 +95,10 @@ function forgetSelectToken() {
   forgetForgejoSelectToken(props.projectId);
 }
 
-/** callback が付けたエラー理由を URL から落とす（リロードでエラーが蘇らない） */
-function clearCallbackQuery() {
-  const url = new URL(window.location.href);
-  if (!url.searchParams.has('forgejo_error')) return;
-  url.searchParams.delete('forgejo_error');
-  window.history.replaceState(window.history.state, '', url);
-}
-
 onMounted(() => {
   // 通常は client entry が退避済み。セクションだけが立ち上がる経路の保険
   stashSelectTokenFromUrl();
   selectToken.value = takeForgejoSelectToken(props.projectId);
-  callbackError.value =
-    CALLBACK_ERRORS[new URLSearchParams(window.location.search).get('forgejo_error') ?? ''] ?? null;
-  clearCallbackQuery();
   void loadRepositories();
 });
 

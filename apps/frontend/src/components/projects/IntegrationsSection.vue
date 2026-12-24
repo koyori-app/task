@@ -73,6 +73,19 @@ const CALLBACK_ERRORS: Record<string, string> = {
     'GitHub からインストールの情報が届きませんでした。「別の GitHub アカウント・組織を追加」から、もう一度インストールしてください。',
   internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
 };
+const FORGEJO_CALLBACK_ERRORS: Record<string, string> = {
+  authorization_denied: 'Forgejo での確認を完了できませんでした。もう一度お試しください。',
+  forgejo_unavailable: 'Forgejo と通信できませんでした。時間をおいて、もう一度お試しください。',
+  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
+};
+const GITLAB_CALLBACK_ERRORS: Record<string, string> = {
+  authorization_denied: 'GitLab での確認を完了できませんでした。もう一度お試しください。',
+  gitlab_unavailable: 'GitLab と通信できませんでした。時間をおいて、もう一度お試しください。',
+  webhook_not_removed:
+    'GitLab の Webhook を消せませんでした。別の GitLab のアカウントでログインしていないか、そのプロジェクトで Maintainer 以上かを確かめるか、GitLab のプロジェクトの設定から消してください。',
+  forbidden: 'この操作を行う権限がありません。プロジェクトの管理者に確認してください。',
+  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
+};
 
 // callback が付けた値は、読んだらすぐ URL から落とす（下の clearCallbackQuery）。
 // 選択トークンはフラグメントで渡ってくる（クエリだと frontend / CDN のアクセスログと
@@ -82,6 +95,9 @@ const selectToken = ref<string | null>(null);
 const repositories = ref<{ owner: string; name: string }[]>([]);
 const repositoryFilter = ref('');
 const callbackError = ref<string | null>(null);
+// カードは連携状態を取得できたときだけ出る。取得に失敗しても理由を出せるよう、ここで読む
+const forgejoCallbackError = ref<string | null>(null);
+const gitlabCallbackError = ref<string | null>(null);
 const selectError = ref<string | null>(null);
 const selectPending = ref(false);
 const isDisconnectOpen = ref(false);
@@ -225,8 +241,9 @@ function isSelectTokenDead(status: number) {
  * 選択トークンのフラグメントは stashSelectTokenFromUrl が落とす。 */
 function clearCallbackQuery() {
   const url = new URL(window.location.href);
-  if (!url.searchParams.has('github_error')) return;
-  url.searchParams.delete('github_error');
+  const keys = ['github_error', 'forgejo_error', 'gitlab_error'];
+  if (!keys.some((key) => url.searchParams.has(key))) return;
+  for (const key of keys) url.searchParams.delete(key);
   window.history.replaceState(window.history.state, '', url);
 }
 
@@ -291,6 +308,8 @@ onMounted(() => {
   selectToken.value = takeSelectToken(props.projectId);
   authorizeToken.value = takeAuthorizeToken(props.projectId);
   callbackError.value = CALLBACK_ERRORS[search.get('github_error') ?? ''] ?? null;
+  forgejoCallbackError.value = FORGEJO_CALLBACK_ERRORS[search.get('forgejo_error') ?? ''] ?? null;
+  gitlabCallbackError.value = GITLAB_CALLBACK_ERRORS[search.get('gitlab_error') ?? ''] ?? null;
   clearCallbackQuery();
   void loadRepositories();
   void loadAuthorizedInstallations();
@@ -682,14 +701,19 @@ async function confirmDisconnect() {
     <!-- GitHub App を設定していない環境は 503（feature-disabled、旧 404）。GitHub の欄ごと出さない -->
     <template v-else-if="isGithubAppDisabled(integrationQuery.error.value)" />
 
-    <div v-else-if="integrationQuery.isError.value" class="flex items-center gap-3">
-      <p role="alert" class="text-sm text-destructive">連携状態を取得できませんでした</p>
-      <Button
-        type="button"
-        variant="tertiary"
-        label="再試行"
-        @click="() => integrationQuery.refetch()"
-      />
+    <div v-else-if="integrationQuery.isError.value">
+      <p v-if="callbackError" role="alert" class="mb-3 text-sm text-destructive">
+        {{ callbackError }}
+      </p>
+      <div class="flex items-center gap-3">
+        <p role="alert" class="text-sm text-destructive">連携状態を取得できませんでした</p>
+        <Button
+          type="button"
+          variant="tertiary"
+          label="再試行"
+          @click="() => integrationQuery.refetch()"
+        />
+      </div>
     </div>
 
     <div v-else class="flex flex-col gap-3">
@@ -978,18 +1002,26 @@ async function confirmDisconnect() {
       :project-id="projectId"
       :integration="forgejoIntegration"
       :github-connected="integration?.connected === true"
+      :callback-error="forgejoCallbackError"
     />
     <div
       v-else-if="forgejoQuery.isError.value && !isNotFound(forgejoQuery.error.value)"
-      class="mt-3 flex items-center gap-3"
+      class="mt-3"
     >
-      <p role="alert" class="text-sm text-destructive">Forgejo の連携状態を取得できませんでした</p>
-      <Button
-        type="button"
-        variant="tertiary"
-        label="再試行"
-        @click="() => forgejoQuery.refetch()"
-      />
+      <p v-if="forgejoCallbackError" role="alert" class="mb-3 text-sm text-destructive">
+        {{ forgejoCallbackError }}
+      </p>
+      <div class="flex items-center gap-3">
+        <p role="alert" class="text-sm text-destructive">
+          Forgejo の連携状態を取得できませんでした
+        </p>
+        <Button
+          type="button"
+          variant="tertiary"
+          label="再試行"
+          @click="() => forgejoQuery.refetch()"
+        />
+      </div>
     </div>
 
     <GitlabIntegrationCard
@@ -999,18 +1031,21 @@ async function confirmDisconnect() {
       :project-id="projectId"
       :integration="gitlabIntegration"
       :other-host-connected="integration?.connected === true || forgejoConnected"
+      :callback-error="gitlabCallbackError"
     />
-    <div
-      v-else-if="gitlabQuery.isError.value && !isNotFound(gitlabQuery.error.value)"
-      class="mt-3 flex items-center gap-3"
-    >
-      <p role="alert" class="text-sm text-destructive">GitLab の連携状態を取得できませんでした</p>
-      <Button
-        type="button"
-        variant="tertiary"
-        label="再試行"
-        @click="() => gitlabQuery.refetch()"
-      />
+    <div v-else-if="gitlabQuery.isError.value && !isNotFound(gitlabQuery.error.value)" class="mt-3">
+      <p v-if="gitlabCallbackError" role="alert" class="mb-3 text-sm text-destructive">
+        {{ gitlabCallbackError }}
+      </p>
+      <div class="flex items-center gap-3">
+        <p role="alert" class="text-sm text-destructive">GitLab の連携状態を取得できませんでした</p>
+        <Button
+          type="button"
+          variant="tertiary"
+          label="再試行"
+          @click="() => gitlabQuery.refetch()"
+        />
+      </div>
     </div>
 
     <Dialog

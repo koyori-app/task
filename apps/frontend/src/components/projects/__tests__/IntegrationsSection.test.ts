@@ -74,6 +74,8 @@ type MockState = {
 
 type ForgejoMock = {
   connected: boolean;
+  /** 400 以上を設定すると GET /forgejo/integration が失敗する */
+  integrationStatus?: number;
   instances?: string[];
   canManage?: boolean;
   /** POST /forgejo/connect の失敗（status と本文の message） */
@@ -86,6 +88,8 @@ type ForgejoMock = {
 
 type GitlabMock = {
   connected: boolean;
+  /** 400 以上を設定すると GET /gitlab/integration が失敗する */
+  integrationStatus?: number;
   instances?: string[];
   canManage?: boolean;
   /** POST /gitlab/connect の失敗（status と本文の message） */
@@ -237,6 +241,8 @@ function stubFetch(state: MockState) {
     }
     const forgejo = state.forgejo;
     if (forgejo && method === 'GET' && pathname.endsWith('/forgejo/integration')) {
+      if (forgejo.integrationStatus)
+        return jsonResponse({ message: 'error' }, forgejo.integrationStatus);
       return jsonResponse({
         connected: forgejo.connected,
         host_url: forgejo.connected ? (forgejo.hostUrl ?? FORGEJO_URL) : null,
@@ -271,6 +277,8 @@ function stubFetch(state: MockState) {
     }
     const gitlab = state.gitlab;
     if (gitlab && method === 'GET' && pathname.endsWith('/gitlab/integration')) {
+      if (gitlab.integrationStatus)
+        return jsonResponse({ message: 'error' }, gitlab.integrationStatus);
       return jsonResponse({
         connected: gitlab.connected,
         host_url: gitlab.connected ? GITLAB_URL : null,
@@ -1286,6 +1294,55 @@ describe('IntegrationsSection', () => {
 
     expect(openDialog()?.textContent).toContain('GitHub 連携を解除しますか？');
   });
+
+  it.each([
+    {
+      host: 'GitHub',
+      state: { integrationStatus: 500 },
+      callback: { callbackError: 'internal_error' },
+      statusError: '連携状態を取得できませんでした',
+      message: '連携の処理中にエラーが発生しました',
+    },
+    {
+      host: 'Forgejo',
+      state: { forgejo: { connected: false, integrationStatus: 500 } },
+      callback: { forgejoCallbackError: 'internal_error' },
+      statusError: 'Forgejo の連携状態を取得できませんでした',
+      message: '連携の処理中にエラーが発生しました',
+    },
+    {
+      host: 'GitLab',
+      state: { gitlab: { connected: false, integrationStatus: 500 } },
+      callback: { gitlabCallbackError: 'authorization_denied' },
+      statusError: 'GitLab の連携状態を取得できませんでした',
+      message: 'GitLab での確認を完了できませんでした',
+    },
+  ])(
+    '$host の状態取得に失敗しても callback の理由を出し、再試行の後も残す',
+    async ({ state, callback, statusError, message }) => {
+      const mock: MockState = { connected: false, ...state };
+      stubFetch(mock);
+      vi.useFakeTimers();
+      mountSection(callback);
+      // Forgejo・GitLab の状態取得は 3 回やり直してから失敗になる（1 + 2 + 4 秒）
+      await vi.advanceTimersByTimeAsync(8_000);
+      vi.useRealTimers();
+      await flushPromises();
+
+      expect(document.body.textContent).toContain(statusError);
+      expect(document.body.textContent).toContain(message);
+      expect(window.location.search).not.toContain('_error');
+
+      mock.integrationStatus = undefined;
+      if (mock.forgejo) mock.forgejo.integrationStatus = undefined;
+      if (mock.gitlab) mock.gitlab.integrationStatus = undefined;
+      clickBodyButton('再試行');
+      await flushPromises();
+
+      expect(document.body.textContent).not.toContain(statusError);
+      expect(document.body.textContent).toContain(message);
+    },
+  );
 
   it('状態取得に失敗したらエラーと「再試行」を表示し、再試行で回復する', async () => {
     const state: MockState = { connected: false, integrationStatus: 500 };
