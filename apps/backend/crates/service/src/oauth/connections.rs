@@ -250,11 +250,15 @@ pub async fn resolve_user_and_connection(
     if let Some(link_user_id) = link_user_id {
         // 別々のアカウントを同時に結んでも 1 件になるよう、利用者の行で直列にする
         let txn = db.begin().await?;
-        users::Entity::find_by_id(link_user_id)
+        let user = users::Entity::find_by_id(link_user_id)
             .lock_exclusive()
             .one(&txn)
             .await?
             .ok_or(OAuthError::Unauthorized)?;
+        // 認証の後に停止・強制削除された利用者に、認証情報を足さない
+        if user.is_suspended {
+            return Err(OAuthError::AccountSuspended);
+        }
         ensure_no_provider_conflict(
             &txn,
             link_user_id,

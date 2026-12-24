@@ -80,6 +80,24 @@ async fn lock_system_admins(txn: &DatabaseTransaction) -> Result<(), AppError> {
     Ok(())
 }
 
+/// ロックを待つ間に停止・降格された操作者を拒否する。[`lock_system_admins`] の後に呼ぶ。
+async fn ensure_active_admin(txn: &DatabaseTransaction, actor_id: Uuid) -> Result<(), AppError> {
+    let actor = users::Entity::find_by_id(actor_id)
+        .one(txn)
+        .await?
+        .ok_or(AppError::Forbidden)?;
+    if !actor.is_admin || actor.is_suspended {
+        return Err(AppError::Forbidden);
+    }
+    Ok(())
+}
+
+/// 強制削除した行のメールアドレス。墓標かどうかもこの値で見分ける。
+/// 形を変えるときは [`ensure_not_last_admin`] の SQL もそろえる。
+fn tombstone_email(user_id: Uuid) -> String {
+    format!("deleted+{user_id}@invalid.local")
+}
+
 /// [`find_human_user`] と同じ規則で、利用者の行を `FOR UPDATE` で読む。
 async fn lock_human_user(txn: &DatabaseTransaction, id: Uuid) -> Result<users::Model, AppError> {
     let user = crate::avatar::lock_user(txn, id)
@@ -92,6 +110,7 @@ async fn lock_human_user(txn: &DatabaseTransaction, id: Uuid) -> Result<users::M
 }
 
 /// 使える管理者（停止中でない管理者）が、対象を除いて 1 人以上残ることを確かめるガード。
+/// 強制削除した行はログインできないので、停止を解かれていても数えない。
 pub async fn ensure_not_last_admin<C: ConnectionTrait>(
     db: &C,
     target_id: Uuid,
@@ -107,6 +126,9 @@ pub async fn ensure_not_last_admin<C: ConnectionTrait>(
         .filter(users::Column::IsAdmin.eq(true))
         .filter(users::Column::IsSuspended.eq(false))
         .filter(users::Column::Id.ne(target_id))
+        .filter(Expr::cust(
+            "users.email <> 'deleted+' || users.id::text || '@invalid.local'",
+        ))
         .count(db)
         .await?;
     if remaining == 0 {
@@ -188,10 +210,9 @@ async fn delete_user_cascade(
         .await?;
     }
 
-    let tombstone_email = format!("deleted+{user_id}@invalid.local");
     let tombstone_username = format!("deleted-{user_id}");
     let mut active: users::ActiveModel = user.into();
-    active.email = Set(tombstone_email);
+    active.email = Set(tombstone_email(user_id));
     active.username = Set(tombstone_username);
     active.password_hash = Set(None);
     active.is_suspended = Set(true);
@@ -273,7 +294,14 @@ pub async fn update_user(
 
     let txn = db.begin().await?;
     lock_system_admins(&txn).await?;
+    ensure_active_admin(&txn, actor_id).await?;
     let user = lock_human_user(&txn, id).await?;
+
+    // 強制削除した行は、停止を解いても昇格してもログインできない
+    let revives = is_admin == Some(true) || is_suspended == Some(false);
+    if revives && user.email == tombstone_email(id) {
+        return Err(AppError::Forbidden);
+    }
 
     if removes_admin {
         ensure_not_last_admin(&txn, id).await?;
@@ -316,6 +344,7 @@ pub async fn delete_user(
 
     let txn = db.begin().await?;
     lock_system_admins(&txn).await?;
+    ensure_active_admin(&txn, actor_id).await?;
     let user = lock_human_user(&txn, id).await?;
     ensure_not_last_admin(&txn, id).await?;
     delete_user_cascade(&txn, user.clone()).await?;

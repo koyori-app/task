@@ -384,45 +384,106 @@ async fn admin_cannot_suspend_self() {
     app.cleanup_user(b.id).await;
 }
 
-/// 停止中の管理者は「残っている管理者」に数えない。HTTP の操作者は必ず使える管理者なので、service を直接呼ぶ。
+/// 停止中の管理者と、停止を解かれた墓標は「残っている管理者」に数えない。
+/// 操作者の判定に隠れないよう、判定の関数を直接呼ぶ。
 #[tokio::test]
-async fn suspended_admins_do_not_count_as_remaining_admins() {
+async fn unusable_admins_do_not_count_as_remaining_admins() {
     let app = TestApp::new().await;
     let a = app.insert_user(true, false).await;
-    let b = app.insert_user(true, true).await;
-    let others = demote_other_admins(&app, &[a.id, b.id]).await;
-    let before = load_user(&app, a.id).await;
+    let suspended = app.insert_user(true, true).await;
+    let revived = app.insert_user(true, false).await;
+    let mut active: users::ActiveModel = load_user(&app, revived.id).await.into();
+    active.email = Set(format!("deleted+{}@invalid.local", revived.id));
+    active.update(&app.state.db).await.expect("make tombstone");
+    let keep = [a.id, suspended.id, revived.id];
+    let others = demote_other_admins(&app, &keep).await;
 
-    let db = &app.state.db;
-    let demote = service::admin_users::update_user(db, b.id, a.id, Some(false), None)
-        .await
-        .map(|_| ());
-    let after_demote = load_user(&app, a.id).await;
-    set_admin(&app, &[a.id], true).await;
-    let suspend = service::admin_users::update_user(db, b.id, a.id, None, Some(true))
-        .await
-        .map(|_| ());
-    let after_suspend = load_user(&app, a.id).await;
-    let delete = service::admin_users::delete_user(db, b.id, a.id)
-        .await
-        .map(|_| ());
-    let after_delete = load_user(&app, a.id).await;
+    let alone = ensure_not_last_admin(&app.state.db, a.id).await;
+    // 対照: 使える管理者がもう 1 人いれば通る
+    let other = app.insert_user(true, false).await;
+    let accompanied = ensure_not_last_admin(&app.state.db, a.id).await;
     set_admin(&app, &others, true).await;
 
-    for (name, result, after) in [
-        ("demote", demote, after_demote),
-        ("suspend", suspend, after_suspend),
-        ("delete", delete, after_delete),
+    assert!(matches!(alone, Err(AppError::Forbidden)), "{alone:?}");
+    assert!(accompanied.is_ok(), "{accompanied:?}");
+
+    for id in [a.id, suspended.id, revived.id, other.id] {
+        app.cleanup_user(id).await;
+    }
+}
+
+/// 認証の後に停止・降格された操作者の要求は通さない。HTTP では認証で止まるので、service を直接呼ぶ。
+#[tokio::test]
+async fn actor_must_still_be_an_active_admin() {
+    let app = TestApp::new().await;
+    let active = app.insert_user(true, false).await;
+    let suspended = app.insert_user(true, true).await;
+    let demoted = app.insert_user(false, false).await;
+    let target = app.insert_user(false, false).await;
+    let before = load_user(&app, target.id).await;
+    let db = &app.state.db;
+
+    for actor in [suspended.id, demoted.id] {
+        let update = service::admin_users::update_user(db, actor, target.id, Some(true), None)
+            .await
+            .map(|_| ());
+        assert!(matches!(update, Err(AppError::Forbidden)), "{update:?}");
+        let delete = service::admin_users::delete_user(db, actor, target.id)
+            .await
+            .map(|_| ());
+        assert!(matches!(delete, Err(AppError::Forbidden)), "{delete:?}");
+        assert_eq!(load_user(&app, target.id).await, before);
+    }
+    // 降格された本人が、待っていた要求で自分を昇格し直せない
+    let regain = service::admin_users::update_user(db, demoted.id, demoted.id, Some(true), None)
+        .await
+        .map(|_| ());
+    assert!(matches!(regain, Err(AppError::Forbidden)), "{regain:?}");
+
+    // 対照: 使える管理者の操作は通る
+    service::admin_users::update_user(db, active.id, target.id, Some(true), None)
+        .await
+        .expect("promote");
+    service::admin_users::delete_user(db, active.id, target.id)
+        .await
+        .expect("delete");
+
+    for id in [active.id, suspended.id, demoted.id, target.id] {
+        app.cleanup_user(id).await;
+    }
+}
+
+#[tokio::test]
+async fn deleted_user_cannot_be_unsuspended_or_promoted() {
+    let mut app = TestApp::new().await;
+    let admin = app.insert_user(true, false).await;
+    let deleted = app.insert_user(false, false).await;
+    let suspended = app.insert_user(false, true).await;
+    let client = login_as(&mut app, &admin).await;
+    service::admin_users::delete_user(&app.state.db, admin.id, deleted.id)
+        .await
+        .expect("delete");
+    let before = load_user(&app, deleted.id).await;
+
+    for body in [
+        serde_json::json!({ "is_suspended": false }),
+        serde_json::json!({ "is_admin": true }),
     ] {
-        assert!(
-            matches!(result, Err(AppError::Forbidden)),
-            "{name}: {result:?}"
+        assert_eq!(
+            patch_user(&app, &client, deleted.id, body.clone()).await,
+            StatusCode::FORBIDDEN
         );
-        assert_eq!(after, before, "{name}");
+        assert_eq!(load_user(&app, deleted.id).await, before);
+        // 対照: 通常の停止中の利用者は、停止解除も昇格もできる
+        assert_eq!(
+            patch_user(&app, &client, suspended.id, body).await,
+            StatusCode::OK
+        );
     }
 
-    app.cleanup_user(a.id).await;
-    app.cleanup_user(b.id).await;
+    for id in [admin.id, deleted.id, suspended.id] {
+        app.cleanup_user(id).await;
+    }
 }
 
 #[tokio::test]

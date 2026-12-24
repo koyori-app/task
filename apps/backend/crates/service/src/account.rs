@@ -158,6 +158,10 @@ pub async fn update_profile(
             let current = lock_user(txn, user_id)
                 .await?
                 .ok_or(AuthError::UserNotFound)?;
+            // 認証の後に停止・強制削除された利用者の行を書き換えない
+            if current.is_suspended {
+                return Err(AuthError::Suspended);
+            }
             let before_username = current.username.clone();
             let mut active: users::ActiveModel = current.clone().into();
             let mut changed_fields = Vec::new();

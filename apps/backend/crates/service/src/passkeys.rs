@@ -177,11 +177,15 @@ pub async fn insert_passkey_under_user_lock(
     use entity::users;
 
     let txn = db.begin().await?;
-    users::Entity::find_by_id(user_id)
+    let user = users::Entity::find_by_id(user_id)
         .lock_exclusive()
         .one(&txn)
         .await?
         .ok_or(AuthError::Unauthorized)?;
+    // 認証の後に停止・強制削除された利用者に、認証情報を足さない
+    if user.is_suspended {
+        return Err(AuthError::Suspended);
+    }
 
     let count = count_user_passkeys(&txn, user_id).await?;
     if count >= MAX_PASSKEYS_PER_USER {
