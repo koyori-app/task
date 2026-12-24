@@ -151,21 +151,49 @@ async fn concurrent_takes_of_one_select_token_let_only_one_through() {
         .filter_map(|r| r.expect("take"))
         .collect();
     assert_eq!(taken.len(), 1, "権利を取れるのは 1 本だけ");
-    let (payload, ttl) = taken.remove(0);
+    let (payload, expires_at) = taken.remove(0);
     assert_eq!(payload.project_id, s.tp.project_id);
-    assert!(ttl > 500_000, "残り TTL はミリ秒で返す: {ttl}");
+    let ttl = expires_at - chrono::Utc::now().timestamp_millis();
+    assert!(
+        (500_000..=600_000).contains(&ttl),
+        "失効時刻は Unix ミリ秒で返す: {expires_at}"
+    );
 
-    // 戻しても有効期限は延びない
-    restore_select_token(redis, &token, &payload, 2_000)
+    // 時間を置いて戻しても、失効時刻は元のまま
+    let key = format!("gitlab_select:{token}");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    restore_select_token(redis, &token, &payload, expires_at)
         .await
         .expect("restore");
     let mut conn = redis.conn.acquire().await.unwrap();
-    let pttl: i64 = redis::cmd("PTTL")
-        .arg(format!("gitlab_select:{token}"))
+    let restored: i64 = redis::cmd("PEXPIRETIME")
+        .arg(&key)
         .query_async(&mut conn)
         .await
         .unwrap();
-    assert!((1..=2_000).contains(&pttl), "{pttl}");
+    assert_eq!(restored, expires_at);
+
+    // 確定の処理中に失効時刻を過ぎたら、戻してもキーは残らない
+    let _: () = redis::cmd("PEXPIRE")
+        .arg(&key)
+        .arg(300)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let (payload, expires_at) = take_select_token(redis, &token)
+        .await
+        .expect("take")
+        .expect("期限の前なら取れる");
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    restore_select_token(redis, &token, &payload, expires_at)
+        .await
+        .expect("restore");
+    let exists: bool = redis::cmd("EXISTS")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(!exists, "元の期限を過ぎたトークンは戻さない");
 }
 
 async fn list_projects(s: &Setup, token: &str) -> reqwest::Response {

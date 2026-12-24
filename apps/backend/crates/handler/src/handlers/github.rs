@@ -1034,7 +1034,7 @@ pub async fn connect_github_repository(
     // 検証を通った 1 リクエストだけを DB 更新へ通す（再利用防止）。
     // ここまで消さないので、検証で弾かれたユーザーは選び直せる。
     // 同じトークンでの POST が同時に来ても、取れなかった側はここで止まる。
-    let Some((claimed, select_token_ttl)) =
+    let Some((claimed, select_token_expires_at)) =
         install_state::take_select_token(&state.redis_client, &body.select_token)
             .await
             .map_err(AppError::Internal)?
@@ -1067,7 +1067,7 @@ pub async fn connect_github_repository(
             &state.redis_client,
             &body.select_token,
             &claimed,
-            select_token_ttl,
+            select_token_expires_at,
         )
         .await
         {

@@ -225,7 +225,11 @@ async fn finish_callback(
     {
         Ok(token) => token,
         Err(error) => {
-            tracing::warn!(error = %error, instance_url = %instance.url, "forgejo token exchange failed");
+            // 応答の `error_description` は相手の自由記述なので出さず、通信の誤りだけを残す
+            let error = error
+                .downcast_ref::<reqwest::Error>()
+                .map(tracing::field::display);
+            tracing::warn!(error, instance_url = %instance.url, "forgejo token exchange failed");
             return fail("forgejo_unavailable");
         }
     };
@@ -400,21 +404,20 @@ pub async fn connect_forgejo_repository(
     }
 
     // 同じトークンでの POST が同時に来ても、取れた 1 本だけが先へ進む
-    let Some((taken, ttl)) =
+    let Some((taken, expires_at)) =
         install_state::take_select_token(&state.redis_client, &body.select_token)
             .await
             .map_err(AppError::Internal)?
     else {
         return Err(AppError::BadRequest);
     };
-    let taken_at = std::time::Instant::now();
-    // 戻すときは、取り上げてからの経過時間を引いた残りにする（有効期限を延ばさない）
+    // 戻すときは、元の失効時刻のままにする（有効期限を延ばさない）
     let restore = || async {
         if let Err(error) = install_state::restore_select_token(
             &state.redis_client,
             &body.select_token,
             &taken,
-            ttl - taken_at.elapsed().as_millis() as i64,
+            expires_at,
         )
         .await
         {

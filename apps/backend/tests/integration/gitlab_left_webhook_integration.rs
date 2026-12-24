@@ -311,6 +311,59 @@ async fn the_users_own_403_keeps_the_note_and_404_counts_as_removed() {
     assert!(s.integration().await.get("left_webhook").is_none());
 }
 
+/// Webhook を消せても控えを外せなければ、消せたとは言わない（控えが残ると画面は残っていると出す）
+#[tokio::test]
+async fn a_note_that_cannot_be_cleared_is_not_reported_as_removed() {
+    let s = setup().await;
+    s.link(REPO_ID).await;
+    s.mount_delete(HOOK_ID, 403, 204).await;
+    s.disconnect().await;
+    let state = s.removal_state().await;
+    // 控えのキーを別の型に替え、外す操作を Redis の誤り（WRONGTYPE）にする
+    let key = format!("gitlab_left_hook:{}", s.tp.project_id);
+    let mut conn = s.app.state.redis_client.conn.acquire().await.unwrap();
+    let _: () = redis::pipe()
+        .del(&key)
+        .ignore()
+        .lpush(&key, "x")
+        .ignore()
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    drop(conn);
+    let location = s.callback(&state).await.expect("設定画面へ戻す");
+    assert!(
+        location.ends_with("&gitlab_error=internal_error"),
+        "{location}"
+    );
+    assert_eq!(s.deletes(HOOK_ID).await, vec!["bot", "user"]);
+}
+
+/// 認可の間にテナントから外れた人と、2FA の強制に満たなくなった人も、障害ではなく権限なしで戻す
+#[tokio::test]
+async fn losing_tenant_access_during_authorization_is_forbidden_not_an_internal_error() {
+    for sql in [
+        "DELETE FROM tenant_members WHERE user_id = $1",
+        "UPDATE tenants SET require_2fa = true \
+         WHERE id IN (SELECT tenant_id FROM tenant_members WHERE user_id = $1)",
+    ] {
+        let mut s = setup().await;
+        s.link(REPO_ID).await;
+        s.mount_delete(HOOK_ID, 403, 204).await;
+        s.disconnect().await;
+        let admin = s.add_member(TenantRole::Admin).await;
+        s.login(&admin).await;
+        let state = s.removal_state().await;
+        crate::common::execute_sql(&s.app.state.db, sql, vec![admin.id.into()]).await;
+        let location = s.callback(&state).await.expect("設定画面へ戻す");
+        assert!(
+            location.ends_with("&gitlab_error=forbidden"),
+            "{sql}: {location}"
+        );
+        assert_eq!(s.deletes(HOOK_ID).await, vec!["bot"]);
+    }
+}
+
 #[tokio::test]
 async fn an_expired_note_cannot_start_a_removal() {
     let s = setup().await;

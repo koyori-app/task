@@ -95,7 +95,7 @@ pub async fn peek_select_token(
     select_token::peek(redis, SELECT_PREFIX, token).await
 }
 
-/// 連携を確定させる 1 リクエストだけを通す。戻り値は payload と残り TTL（ミリ秒）。
+/// 連携を確定させる 1 リクエストだけを通す。戻り値は payload と失効時刻（Unix ミリ秒）。
 pub async fn take_select_token(
     redis: &RedisConnection,
     token: &str,
@@ -103,12 +103,12 @@ pub async fn take_select_token(
     select_token::take(redis, SELECT_PREFIX, token).await
 }
 
-/// 取り上げたトークンを残り TTL のまま戻す（有効期限は延ばさない）。
+/// 取り上げたトークンを、元の失効時刻のまま戻す（有効期限は延ばさない）。
 pub async fn restore_select_token(
     redis: &RedisConnection,
     token: &str,
     payload: &ForgejoSelectPayload,
-    ttl_millis: i64,
+    expires_at_millis: i64,
 ) -> Result<(), anyhow::Error> {
-    select_token::restore(redis, SELECT_PREFIX, token, payload, ttl_millis).await
+    select_token::restore(redis, SELECT_PREFIX, token, payload, expires_at_millis).await
 }

@@ -46,7 +46,8 @@ pub async fn peek<T: DeserializeOwned>(
         .transpose()
 }
 
-/// GET + PTTL + DEL を 1 回で行う。
+/// GET + PEXPIRETIME + DEL を 1 回で行う。残り TTL ではなく失効時刻を取るのは、戻すまでに
+/// かかった時間のぶん有効期限が延びるのを防ぐため。
 static TAKE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r#"
@@ -54,18 +55,18 @@ static TAKE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
         if not value then
             return nil
         end
-        local pttl = redis.call('PTTL', KEYS[1])
+        local expires_at = redis.call('PEXPIRETIME', KEYS[1])
         redis.call('DEL', KEYS[1])
-        return { value, tostring(pttl) }
+        return { value, tostring(expires_at) }
         "#,
     )
 });
 
-/// 連携を確定させる 1 リクエストだけを通す。戻り値は payload と残り TTL（ミリ秒）。
+/// 連携を確定させる 1 リクエストだけを通す。戻り値は payload と失効時刻（Unix ミリ秒）。
 ///
 /// [`peek`] は消さずに読むので、同じトークンでの POST が同時に走ると、どちらも検証を
 /// 通り抜けて別々のリポジトリを書き込める。DB を触る直前にこれで権利を取り、取れなかった
-/// 側は弾く。残り TTL は、後の処理が失敗したときに [`restore`] で戻すために返す。
+/// 側は弾く。失効時刻は、後の処理が失敗したときに [`restore`] で戻すために返す。
 pub async fn take<T: DeserializeOwned>(
     redis: &RedisConnection,
     prefix: &str,
@@ -81,31 +82,30 @@ pub async fn take<T: DeserializeOwned>(
         .invoke_async(&mut conn)
         .await
         .map_err(|e| anyhow::anyhow!("redis take {prefix}: {e}"))?;
-    let Some((raw, pttl)) = taken else {
+    let Some((raw, expires_at)) = taken else {
         return Ok(None);
     };
     Ok(Some((
         serde_json::from_str(&raw).with_context(|| format!("deserialize {prefix}"))?,
-        pttl.parse()
-            .with_context(|| format!("parse pttl {prefix}"))?,
+        expires_at
+            .parse()
+            .with_context(|| format!("parse expiry {prefix}"))?,
     )))
 }
 
-/// 取り上げたトークンを残り TTL のまま戻す。[`store`] を呼ぶと有効期限が延びてしまう。
+/// 取り上げたトークンを元の失効時刻のまま戻す。[`store`] を呼ぶと有効期限が延びてしまう。
+/// 失効時刻を過ぎていれば、Redis がキーを残さない。
 pub async fn restore<T: Serialize>(
     redis: &RedisConnection,
     prefix: &str,
     token: &str,
     payload: &T,
-    ttl_millis: i64,
+    expires_at_millis: i64,
 ) -> Result<(), anyhow::Error> {
-    if ttl_millis < 0 {
-        // PTTL が負を返すのは「キーはあるが期限が無い」ときで、この経路の書き方では起きない。
-        // 起きたら戻せていないので痕跡を残す（0 は普通に期限切れなので黙って返す）。
-        tracing::warn!(ttl_millis, prefix, "select token has no ttl; not restored");
-        return Ok(());
-    }
-    if ttl_millis == 0 {
+    if expires_at_millis < 0 {
+        // PEXPIRETIME が負を返すのは「キーはあるが期限が無い」ときで、この経路の書き方では
+        // 起きない。起きたら戻せていないので痕跡を残す。
+        tracing::warn!(prefix, "select token has no expiry; not restored");
         return Ok(());
     }
     let value = serde_json::to_string(payload).with_context(|| format!("serialize {prefix}"))?;
@@ -117,8 +117,8 @@ pub async fn restore<T: Serialize>(
     let _: () = redis::cmd("SET")
         .arg(format!("{prefix}{token}"))
         .arg(value)
-        .arg("PX")
-        .arg(ttl_millis)
+        .arg("PXAT")
+        .arg(expires_at_millis)
         .query_async(&mut conn)
         .await
         .map_err(|e| anyhow::anyhow!("redis restore {prefix}: {e}"))?;

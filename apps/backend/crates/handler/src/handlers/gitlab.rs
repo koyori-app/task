@@ -273,7 +273,11 @@ async fn finish_callback(
     {
         Ok(token) => token,
         Err(error) => {
-            tracing::warn!(error = %error, instance_url = %instance.url, "gitlab token exchange failed");
+            // 応答の `error_description` は相手の自由記述なので出さず、通信の誤りだけを残す
+            let error = error
+                .downcast_ref::<reqwest::Error>()
+                .map(tracing::field::display);
+            tracing::warn!(error, instance_url = %instance.url, "gitlab token exchange failed");
             return fail("gitlab_unavailable");
         }
     };
@@ -284,10 +288,13 @@ async fn finish_callback(
         match require_integration_manager(state, auth, payload.tenant_id, payload.project_id).await
         {
             Ok(_) => {}
-            Err(AppError::Forbidden) => return fail("forbidden"),
+            // テナントから外れた人は NotFound、2FA の強制に満たない人は ForbiddenDetail になる
+            Err(AppError::Forbidden | AppError::ForbiddenDetail(_) | AppError::NotFound) => {
+                return fail("forbidden");
+            }
             Err(e) => return Err(e),
         }
-        return Ok(remove_left_hook(
+        return remove_left_hook(
             state,
             gitlab,
             payload.project_id,
@@ -295,7 +302,7 @@ async fn finish_callback(
             &token.access_token,
             redirect_to,
         )
-        .await);
+        .await;
     }
 
     let select_token = install_state::new_state_token();
@@ -327,7 +334,7 @@ async fn remove_left_hook(
     hook: &LeftHook,
     access_token: &str,
     redirect_to: &str,
-) -> Response {
+) -> Result<Response, AppError> {
     let removed = match user_client(gitlab, &hook.instance_url, access_token) {
         Ok(client) => match client
             .delete_hook(&ProjectRef::Id(hook.repo_id), hook.webhook_id)
@@ -356,15 +363,17 @@ async fn remove_left_hook(
         Err(_) => false,
     };
     if !removed {
-        return Redirect::temporary(&format!("{redirect_to}&gitlab_error=webhook_not_removed"))
-            .into_response();
+        return Ok(
+            Redirect::temporary(&format!("{redirect_to}&gitlab_error=webhook_not_removed"))
+                .into_response(),
+        );
     }
-    if let Err(error) = install_state::clear_left_hook(&state.redis_client, project_id, hook).await
-    {
-        // 消せたのに控えが残るだけ。次に開いたときの案内が古いままになる
-        tracing::warn!(error = %error, "gitlab left hook note could not be cleared");
-    }
-    Redirect::temporary(&format!("{redirect_to}&gitlab_webhook=removed")).into_response()
+    // 控えが残ると画面は「Webhook が残っている」と出し続けるので、外せるまで removed と言わない。
+    // もう一度通せば、削除は 404（もう無い）になり、控えだけを外せる
+    install_state::clear_left_hook(&state.redis_client, project_id, hook)
+        .await
+        .map_err(AppError::Internal)?;
+    Ok(Redirect::temporary(&format!("{redirect_to}&gitlab_webhook=removed")).into_response())
 }
 
 /// 選択トークンを経路と本人に照らして確かめ、利用者のトークンを取り出す。
@@ -545,21 +554,20 @@ pub async fn connect_gitlab_project(
     };
 
     // 同じトークンでの POST が同時に来ても、取れた 1 本だけが先へ進む
-    let Some((taken, ttl)) =
+    let Some((taken, expires_at)) =
         install_state::take_select_token(&state.redis_client, &body.select_token)
             .await
             .map_err(AppError::Internal)?
     else {
         return Err(AppError::BadRequest);
     };
-    let taken_at = std::time::Instant::now();
-    // 戻すときは、取り上げてからの経過時間を引いた残りにする（有効期限を延ばさない）
+    // 戻すときは、元の失効時刻のままにする（有効期限を延ばさない）
     let restore = || async {
         if let Err(error) = install_state::restore_select_token(
             &state.redis_client,
             &body.select_token,
             &taken,
-            ttl - taken_at.elapsed().as_millis() as i64,
+            expires_at,
         )
         .await
         {
