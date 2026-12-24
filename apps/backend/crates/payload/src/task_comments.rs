@@ -198,15 +198,23 @@ pub const MAX_COMMENT_LEN: u64 = 65_536;
 
 fn validate_not_blank(body: &str) -> Result<(), ValidationError> {
     if body.trim().is_empty() {
-        return Err(ValidationError::new("blank"));
+        return Err(
+            ValidationError::new("blank").with_message("空白だけの本文は指定できません".into())
+        );
     }
     Ok(())
 }
 
 #[derive(Validate, Deserialize, ToSchema, serde::Serialize)]
 pub struct CreateCommentRequest {
+    /// 本文。空白だけの本文は 400 になる
+    // message が無いと、validator は送られた本文をエラーの文に入れる
     #[validate(
-        length(min = 1, max = MAX_COMMENT_LEN),
+        length(
+            min = 1,
+            max = MAX_COMMENT_LEN,
+            message = "1〜65,536 文字で指定してください"
+        ),
         custom(function = "validate_not_blank")
     )]
     #[schema(min_length = 1, max_length = 65_536)]
@@ -218,8 +226,13 @@ pub struct CreateCommentRequest {
 
 #[derive(Validate, Deserialize, ToSchema)]
 pub struct UpdateCommentRequest {
+    /// 本文。空白だけの本文は 400 になる
     #[validate(
-        length(min = 1, max = MAX_COMMENT_LEN),
+        length(
+            min = 1,
+            max = MAX_COMMENT_LEN,
+            message = "1〜65,536 文字で指定してください"
+        ),
         custom(function = "validate_not_blank")
     )]
     #[schema(min_length = 1, max_length = 65_536)]

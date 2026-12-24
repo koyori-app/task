@@ -701,6 +701,8 @@ async fn assign_accepts_at_most_100_tasks() {
         .post_json_with_session(&path, serde_json::json!({ "task_ids": ids }))
         .await;
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected: serde_json::Value = rejected.json().await.expect("error json");
+    assert_eq!(rejected["message"], "task_ids: 1〜100 件で指定してください");
     assert_eq!(sprint_of(&app, ids[0]).await, None);
     assert_eq!(sprint_of(&app, ids[100]).await, None);
 

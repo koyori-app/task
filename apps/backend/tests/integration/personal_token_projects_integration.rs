@@ -155,9 +155,12 @@ async fn issuing_dedups_sorts_and_rejects_without_leaving_rows() {
     // 空と 101 件は 400、別テナントのプロジェクトは 403。どれもトークンは残らない
     let too_many: Vec<Uuid> = (0..101).map(|_| Uuid::new_v4()).collect();
     for project_ids in [json!([]), json!(too_many)] {
+        let res = f.create_token(Some(project_ids)).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        // 送った ID を並べず、件数の上限を示す
         assert_eq!(
-            f.create_token(Some(project_ids)).await.status(),
-            StatusCode::BAD_REQUEST
+            json_body(res).await["message"],
+            "project_ids: 1〜100 件で指定してください"
         );
     }
     let other = f.app.insert_tenant_project(f.owner.id).await;

@@ -21,7 +21,11 @@ pub struct CreatePersonalTokenRequest {
     #[validate(length(min = 1, max = 20))]
     #[schema(value_type = Vec<String>, format = "uuid", min_items = 1, max_items = 20)]
     pub tenant_ids: Vec<Uuid>,
-    #[validate(length(min = 1, max = MAX_TOKEN_PROJECTS))]
+    #[validate(length(
+        min = 1,
+        max = MAX_TOKEN_PROJECTS,
+        message = "1〜100 件で指定してください"
+    ))]
     #[schema(value_type = Vec<String>, format = "uuid", nullable, min_items = 1, max_items = 100)]
     // utoipa はリテラルしか受けない。MAX_TOKEN_PROJECTS と同じ値
     pub project_ids: Option<Vec<Uuid>>,

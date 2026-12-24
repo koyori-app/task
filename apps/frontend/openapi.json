@@ -40077,6 +40077,7 @@
         "properties": {
           "body": {
             "type": "string",
+            "description": "本文。空白だけの本文は 400 になる",
             "maxLength": 65536,
             "minLength": 1
           },
@@ -40704,6 +40705,7 @@
           },
           "value": {
             "type": ["string", "null"],
+            "description": "値。`url` 型のフィールドでは 2,048 文字までで、超えると 400 になる",
             "maxLength": 10000
           }
         }
@@ -46219,6 +46221,7 @@
         "properties": {
           "body": {
             "type": "string",
+            "description": "本文。空白だけの本文は 400 になる",
             "maxLength": 65536,
             "minLength": 1
           }

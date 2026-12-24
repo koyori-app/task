@@ -856,16 +856,31 @@ async fn comment_body_is_limited_and_not_blank() {
     let created: Value = created.json().await.expect("comment json");
     let comment = format!("{comments}/{}", created["id"].as_str().expect("id"));
 
-    for body in ["あ".repeat(65_537), " ".to_owned(), "\n\t ".to_owned()] {
+    // 理由には送った本文を入れず、上限を示す（本文が長くても `bad-request` に置き換わらない）
+    let too_long = "body: 1〜65,536 文字で指定してください";
+    let blank = "body: 空白だけの本文は指定できません";
+    for (body, message) in [
+        ("あ".repeat(65_537), too_long),
+        (" ".to_owned(), blank),
+        ("\n\t ".to_owned(), blank),
+    ] {
         let len = body.chars().count();
         let payload = serde_json::json!({ "body": body });
         let post = app.post_json_with_session(&comments, payload.clone()).await;
         assert_eq!(post.status(), StatusCode::BAD_REQUEST, "作成 {len} 文字");
+        let post: Value = post.json().await.expect("error json");
+        assert_eq!(post["message"], message);
         let put = app.put_json_with_session(&comment, payload).await;
         assert_eq!(put.status(), StatusCode::BAD_REQUEST, "編集 {len} 文字");
+        let put: Value = put.json().await.expect("error json");
+        assert_eq!(put["message"], message);
     }
 
-    for body in ["あ".repeat(65_536), "  前後に空白\n".to_owned()] {
+    for body in [
+        "あ".repeat(65_536),
+        "😀".repeat(65_536),
+        "  前後に空白\n".to_owned(),
+    ] {
         let payload = serde_json::json!({ "body": body });
         let post = app.post_json_with_session(&comments, payload.clone()).await;
         assert_eq!(post.status(), StatusCode::CREATED);

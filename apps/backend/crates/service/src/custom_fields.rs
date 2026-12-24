@@ -6,7 +6,8 @@ use common::ids::ProjectId;
 use entity::{project_custom_fields, task_custom_field_values};
 use payload::custom_fields::{
     CreateCustomFieldRequest, CustomFieldDefinitionSummary, CustomFieldValueInput,
-    MAX_CUSTOM_FIELD_URL_LEN, TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
+    MAX_CUSTOM_FIELD_URL_LEN, MAX_CUSTOM_FIELD_VALUE_LEN, TaskCustomFieldValueResponse,
+    UpdateCustomFieldRequest,
 };
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
@@ -36,6 +37,12 @@ pub fn validate_select_options(options: &Option<Value>) -> Result<(), AppError> 
         // value に前後の空白があると lookup 時に不一致が起きるため拒否
         if value.map(|s| s != s.trim()).unwrap_or(false) {
             return Err(AppError::BadRequest);
+        }
+        // タスクの値の上限を超える選択肢は、定義できてもタスクに設定できない
+        if value.is_some_and(|s| s.chars().count() as u64 > MAX_CUSTOM_FIELD_VALUE_LEN) {
+            return Err(AppError::BadRequestDetail(
+                "options: 選択肢の value は 10,000 文字以内で指定してください".into(),
+            ));
         }
         if !seen_values.insert(value.unwrap()) {
             return Err(AppError::BadRequest);
@@ -81,7 +88,9 @@ pub fn validate_custom_field_value(
         }
         project_custom_fields::CustomFieldType::Url => {
             if value.chars().count() > MAX_CUSTOM_FIELD_URL_LEN {
-                return Err(AppError::BadRequest);
+                return Err(AppError::BadRequestDetail(
+                    "custom_field_values: url 型の値は 2,048 文字以内で指定してください".into(),
+                ));
             }
             let parsed = url::Url::parse(value).map_err(|_| AppError::BadRequest)?;
             if matches!(parsed.scheme(), "http" | "https") {

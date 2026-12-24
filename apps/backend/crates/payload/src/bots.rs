@@ -39,7 +39,11 @@ pub struct CreateBotTokenRequest {
     pub name: String,
     #[validate(length(min = 1))]
     pub scopes: Vec<Scope>,
-    #[validate(length(min = 1, max = MAX_TOKEN_PROJECTS))]
+    #[validate(length(
+        min = 1,
+        max = MAX_TOKEN_PROJECTS,
+        message = "1〜100 件で指定してください"
+    ))]
     #[schema(min_items = 1, max_items = 100)]
     // utoipa はリテラルしか受けない。MAX_TOKEN_PROJECTS と同じ値
     pub project_ids: Option<Vec<Uuid>>,

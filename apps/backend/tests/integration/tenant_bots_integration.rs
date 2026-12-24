@@ -179,6 +179,8 @@ async fn tenant_bots_token_expiry_projects_suspension_and_audits() {
             )
             .await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = res.json().await.expect("error json");
+        assert_eq!(body["message"], "project_ids: 1〜100 件で指定してください");
     }
     let token = issue(
         &app,
