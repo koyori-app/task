@@ -46,6 +46,8 @@ pub enum AppError {
     UnprocessableEntity,
     #[error("content too large")]
     ContentTooLarge,
+    #[error("content too large: {0}")]
+    ContentTooLargeDetail(String),
     #[error("precondition failed")]
     PreconditionFailed,
     #[error("too many requests")]
@@ -130,6 +132,11 @@ impl IntoResponse for AppError {
                 Json(ServerError {
                     message: "content-too-large".into(),
                 }),
+            )
+                .into_response(),
+            AppError::ContentTooLargeDetail(msg) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(ServerError { message: msg }),
             )
                 .into_response(),
             AppError::PreconditionFailed => (
@@ -217,6 +224,21 @@ mod tests {
     fn capture_without_client_is_a_no_op() {
         let response = AppError::Internal(anyhow::anyhow!("boom")).into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn content_too_large_detail_returns_413_with_its_message() {
+        use std::task::{Context, Poll, Waker};
+
+        let response = AppError::ContentTooLargeDetail("x".into()).into_response();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // 本文はメモリーにあるので 1 回の poll で読める（このクレートは非同期の実行環境を持たない）
+        let body = std::pin::pin!(axum::body::to_bytes(response.into_body(), 1024));
+        let Poll::Ready(Ok(bytes)) = body.poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("the body should be ready");
+        };
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["message"], "x");
     }
 
     #[test]

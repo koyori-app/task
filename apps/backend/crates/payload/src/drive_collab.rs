@@ -7,6 +7,10 @@ use utoipa::ToSchema;
 
 use crate::drive_files::DriveFileResponse;
 
+/// flush の Markdown が 1 MiB を超えて本文に書けないときの 413 の message。
+/// クォータの超過（`content-too-large`）と分ける
+pub const DOCUMENT_TOO_LARGE: &str = "document-too-large";
+
 /// 共同編集の状態。`state` は「状態 + まだ畳んでいない更新」を 1 つに合わせた Yjs の更新
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CollabStateResponse {
