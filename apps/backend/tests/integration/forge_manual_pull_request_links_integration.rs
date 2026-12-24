@@ -655,7 +655,8 @@ async fn a_gitlab_link_asks_only_gitlab_when_every_forge_is_configured() {
         .and(path(fx.merge_request_path(7)))
         .and(header("private-token", GITLAB_BOT_TOKEN))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": 9007, "iid": 7, "project_id": GITLAB_REPO_ID, "title": "GitLab の題",
+            "id": 9007, "iid": 7, "project_id": GITLAB_REPO_ID,
+            "source_project_id": 99, "target_project_id": GITLAB_REPO_ID, "title": "GitLab の題",
             "description": null, "state": "opened", "draft": false,
             "sha": "a3f92c1e7b81d4000000000000000000000000aa",
             "source_branch": "feat/x", "target_branch": "main",
@@ -691,4 +692,124 @@ async fn a_gitlab_link_asks_only_gitlab_when_every_forge_is_configured() {
     assert!(github.received_requests().await.unwrap().is_empty());
     assert!(forgejo.received_requests().await.unwrap().is_empty());
     forget_github_mock();
+}
+
+async fn task_status(app: &TestApp, task_id: Uuid) -> Uuid {
+    entity::tasks::Entity::find_by_id(task_id)
+        .one(&app.state.db)
+        .await
+        .expect("query task")
+        .expect("task")
+        .status_id
+}
+
+/// 手動リンクでも、作者に write 権限のある PR だけがタスクを動かす。権限の答えが一時的に取れなければ、
+/// PR の取得の失敗と同じく手動リンクだけを作る（TASK-875）。
+#[tokio::test]
+async fn a_manual_link_moves_tasks_only_for_authors_with_write_permission() {
+    let mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let review =
+        crate::forgejo_webhook_integration::insert_state_status(&app, fx.tp.project_id, true).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let token = app
+        .insert_pat(fx.owner_id, fx.tp.tenant_id, vec![Scope::WriteTask], None)
+        .await;
+    for (number, login, response) in [
+        (
+            92,
+            "reader",
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "permission": "read" })),
+        ),
+        (93, "flaky", ResponseTemplate::new(503)),
+        (
+            94,
+            "writer",
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "permission": "write" })),
+        ),
+    ] {
+        let mut pr = api_pull_request(
+            number,
+            "feat",
+            &format!("Closes {}-1", fx.key),
+            "2026-10-01T00:00:00Z",
+        );
+        pr["draft"] = false.into();
+        pr["user"]["login"] = login.into();
+        pr["head"]["repo"] =
+            serde_json::json!({ "name": REPO_NAME, "owner": { "login": REPO_OWNER } });
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/{REPO_OWNER}/{REPO_NAME}/pulls/{number}"
+            )))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pr))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/repos/{REPO_OWNER}/{REPO_NAME}/collaborators/{login}/permission"
+            )))
+            .respond_with(response)
+            .mount(&mock_server)
+            .await;
+        let (status, linked) = link(
+            &app,
+            fx.tp.tenant_id,
+            fx.tp.project_id,
+            task,
+            serde_json::json!({ "number": number }),
+            &token,
+        )
+        .await;
+        assert_eq!(status, 201, "{linked}");
+        let (state, sources, expected) = match login {
+            "reader" => ("open", serde_json::json!(["body", "manual"]), fx.status_id),
+            "flaky" => ("unknown", serde_json::json!(["manual"]), fx.status_id),
+            _ => ("open", serde_json::json!(["body", "manual"]), review),
+        };
+        assert_eq!(linked["state"], state, "{login}");
+        assert_eq!(linked["sources"], sources, "{login}");
+        assert_eq!(task_status(&app, task).await, expected, "{login}");
+    }
+    forget_github_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 配信を一度も受けていない GitLab の MR でも、同じプロジェクトの MR なら手動リンクで動く（TASK-875）。
+#[tokio::test]
+async fn a_manual_link_moves_the_task_for_an_unseen_merge_request_of_the_same_project() {
+    let gitlab = GitlabMock::start().await;
+    let app = TestApp::new_with_gitlab(&gitlab.url).await;
+    let fx = gitlab_fx(app, gitlab).await;
+    let review =
+        crate::forgejo_webhook_integration::insert_state_status(&fx.app, fx.tp.project_id, true)
+            .await;
+    let todo = task_status(&fx.app, fx.task).await;
+    let key = entity::projects::Entity::find_by_id(fx.tp.project_id)
+        .one(&fx.app.state.db)
+        .await
+        .expect("query project")
+        .expect("project")
+        .key;
+    for (number, source_project_id, expected) in [(8, 99, todo), (9, GITLAB_REPO_ID, review)] {
+        Mock::given(method("GET"))
+            .and(path(fx.merge_request_path(number)))
+            .and(header("private-token", GITLAB_BOT_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 9000 + number, "iid": number, "project_id": GITLAB_REPO_ID,
+                "source_project_id": source_project_id, "target_project_id": GITLAB_REPO_ID,
+                "title": "feat", "description": format!("Closes {key}-1"),
+                "state": "opened", "draft": false,
+                "sha": "a3f92c1e7b81d4000000000000000000000000aa",
+                "source_branch": "feat/x", "target_branch": "main",
+                "web_url": fx.expected_url(number),
+                "author": { "id": 1, "username": "alice", "name": "Alice" },
+                "updated_at": "2026-10-01T00:00:00Z", "merged_at": null,
+            })))
+            .mount(&fx.gitlab.server)
+            .await;
+        fx.link(number).await;
+        assert_eq!(task_status(&fx.app, fx.task).await, expected, "!{number}");
+    }
 }

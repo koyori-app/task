@@ -1821,6 +1821,7 @@ async fn pull_request_operations() {
             requests_review,
             None,
             || async { anyhow::bail!("取り直しは要らない") },
+            |_| async { Ok(true) },
         )
     };
     apply(opened.clone(), true).await.expect("opened");
@@ -2059,6 +2060,7 @@ async fn a_merge_notifies_through_the_first_candidate_that_passes() {
             false,
             None,
             || async { anyhow::bail!("取り直しは要らない") },
+            |_| async { Ok(true) },
         )
     };
     apply(opened.clone()).await.expect("opened");
@@ -2212,6 +2214,7 @@ async fn a_merge_binds_the_notification_to_the_lowest_task_id() {
             false,
             None,
             || async { anyhow::bail!("取り直しは要らない") },
+            |_| async { Ok(true) },
         )
     };
     apply(opened.clone()).await.expect("opened");

@@ -629,6 +629,7 @@ async fn jobs_of_a_replaced_generation_write_nothing() {
         true,
         Some(fx.row.id),
         || async { Err(anyhow::anyhow!("取り直さない")) },
+        |_| async { Ok(true) },
     )
     .await
     .expect("apply");
@@ -653,6 +654,7 @@ async fn jobs_of_a_replaced_generation_write_nothing() {
             false,
             Some(current.id),
             || async { Err(anyhow::anyhow!("取り直さない")) },
+            |_| async { Ok(true) },
         )
         .await
         .expect("apply current")
@@ -795,4 +797,57 @@ async fn a_manual_link_reads_the_pull_request_with_the_bot() {
         pr.html_url,
         format!("{}/{OWNER}/{NAME}/pulls/5", fx.mock.url)
     );
+}
+
+/// 作者の権限が write 以上の PR だけがタスクを動かす。Bot が admin でないリポジトリ（403）でも動かさない（TASK-875）。
+#[tokio::test]
+async fn only_authors_with_write_permission_move_tasks() {
+    let fx = setup().await;
+    fx.mount_pull_request_commits(json!([])).await;
+    let permission_path = |login: &str| {
+        fx.mock.api(&format!(
+            "/repos/{OWNER}/{NAME}/collaborators/{login}/permission"
+        ))
+    };
+    for (login, response) in [
+        (
+            "reader",
+            ResponseTemplate::new(200).set_body_json(json!({ "permission": "read" })),
+        ),
+        ("hidden", ResponseTemplate::new(403)),
+        ("missing", ResponseTemplate::new(404)),
+        (
+            "writer",
+            ResponseTemplate::new(200).set_body_json(json!({ "permission": "write" })),
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(permission_path(login)))
+            .and(header("authorization", bot_auth().as_str()))
+            .respond_with(response)
+            .mount(&fx.mock.server)
+            .await;
+        // 前の作者の PR 行を消し、同じ番号の最初の観測としてやり直す
+        forge_pull_requests::Entity::delete_many()
+            .filter(forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
+            .exec(&fx.app.state.db)
+            .await
+            .expect("delete pull requests");
+        let mut event = fx.pull_request("opened", "feat", false, false);
+        event["pull_request"]["user"]["login"] = json!(login);
+        assert_eq!(fx.post("pull_request", &event, Some(SECRET)).await, 200);
+        fx.run_jobs().await;
+        assert_eq!(fx.pull_requests().await.len(), 1, "{login}");
+        let expected = if login == "writer" {
+            fx.review
+        } else {
+            fx.todo
+        };
+        assert_eq!(fx.task_status().await, expected, "{login}");
+        assert_eq!(
+            fx.mock.requests("GET", &permission_path(login)).await.len(),
+            1,
+            "{login}"
+        );
+    }
 }

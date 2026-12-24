@@ -17,7 +17,11 @@ use payload::forge::{
     LinkTaskPullRequestRequest, SetTaskPullRequestRoleRequest, TaskForgePullRequest,
     TaskForgeResponse,
 };
-use service::forge::task_forge;
+use service::forge::{
+    events::ForgeRepo,
+    pull_requests::{PullRequestSnapshot, needs_author_permission},
+    task_forge,
+};
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -93,36 +97,18 @@ pub async fn link_task_pull_request(
 
     // 取れなくても（App 未設定・404・通信断）リンクは作る。中身は次の webhook で埋まる
     let fetched = if repo.host == service::forge::integration::FORGEJO_HOST {
-        match state.settings.require_forgejo() {
-            Ok(forgejo) => match service::forgejo::client::bot_client(forgejo, &repo.host_url) {
-                Ok(client) => {
-                    service::forgejo::commits::fetch_pull_request(&client, &repo, body.number).await
-                }
-                Err(e) => Err(e),
-            },
-            Err(e) => Err(anyhow::anyhow!("forgejo settings are required: {e}")),
-        }
+        fetch_forgejo_pull_request(&state, &repo, body.number).await
     } else if repo.host == service::forge::integration::GITLAB_HOST {
-        fetch_gitlab_merge_request(&state, project_id, &repo, body.number).await
+        // 同じプロジェクトの MR を作れるのは Developer 以上なので、作者の権限は聞かなくてよい
+        fetch_gitlab_merge_request(&state, project_id, &repo, body.number)
+            .await
+            .map(|snapshot| (snapshot, true))
     } else {
-        match state.settings.require_github_app() {
-            Ok(github) => {
-                service::github::client::fetch_pull_request(
-                    &state.db,
-                    &state.http_client,
-                    github,
-                    project_id,
-                    &repo,
-                    body.number,
-                )
-                .await
-            }
-            Err(e) => Err(anyhow::anyhow!("github app settings are required: {e}")),
-        }
+        fetch_github_pull_request(&state, project_id, &repo, body.number).await
     };
     match fetched {
         // webhook と同じ共通処理を通し、PR 行と title / body / branch 由来のリンクを同じ世代に揃える
-        Ok(snapshot) => {
+        Ok((snapshot, author_can_write)) => {
             service::forge::pull_requests::apply_pull_request(
                 &state.db,
                 project_id,
@@ -132,6 +118,7 @@ pub async fn link_task_pull_request(
                 false,
                 None,
                 || async { Ok(snapshot) },
+                |_| async move { Ok(author_can_write) },
             )
             .await?;
         }
@@ -181,14 +168,65 @@ pub async fn link_task_pull_request(
     Ok((StatusCode::CREATED, Json(pull_request)))
 }
 
+/// GitHub の PR と、作者がリポジトリへ write 以上か（タスクを動かし得る PR でだけ聞く）。
+async fn fetch_github_pull_request(
+    state: &AppState,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+    number: i32,
+) -> Result<(PullRequestSnapshot, bool), anyhow::Error> {
+    let github = state
+        .settings
+        .require_github_app()
+        .map_err(|e| anyhow::anyhow!("github app settings are required: {e}"))?;
+    let snapshot = service::github::client::fetch_pull_request(
+        &state.db,
+        &state.http_client,
+        github,
+        project_id,
+        repo,
+        number,
+    )
+    .await?;
+    let can_write = needs_author_permission(&snapshot, repo)
+        && service::github::client::author_can_write(
+            &state.db,
+            &state.http_client,
+            github,
+            project_id,
+            repo,
+            &snapshot.author_handle,
+        )
+        .await?;
+    Ok((snapshot, can_write))
+}
+
+/// Forgejo の PR と、作者がリポジトリへ write 以上か（タスクを動かし得る PR でだけ聞く）。
+async fn fetch_forgejo_pull_request(
+    state: &AppState,
+    repo: &ForgeRepo,
+    number: i32,
+) -> Result<(PullRequestSnapshot, bool), anyhow::Error> {
+    let forgejo = state
+        .settings
+        .require_forgejo()
+        .map_err(|e| anyhow::anyhow!("forgejo settings are required: {e}"))?;
+    let client = service::forgejo::client::bot_client(forgejo, &repo.host_url)?;
+    let snapshot = service::forgejo::commits::fetch_pull_request(&client, repo, number).await?;
+    let can_write = needs_author_permission(&snapshot, repo)
+        && service::forgejo::repositories::author_can_write(&client, repo, &snapshot.author_handle)
+            .await?;
+    Ok((snapshot, can_write))
+}
+
 /// GitLab の MR を bot で取る。API の応答は head のリポジトリの path を持たないので、
-/// 配信で控えた値があれば引き継ぐ（引き継がないと、取り直しで消える）。
+/// フォークの名前は配信で控えた値があれば引き継ぐ（引き継がないと、取り直しで消える）。
 async fn fetch_gitlab_merge_request(
     state: &AppState,
     project_id: Uuid,
-    repo: &service::forge::events::ForgeRepo,
+    repo: &ForgeRepo,
     number: i32,
-) -> Result<service::forge::pull_requests::PullRequestSnapshot, anyhow::Error> {
+) -> Result<PullRequestSnapshot, anyhow::Error> {
     let gitlab = state
         .settings
         .require_gitlab()
@@ -203,10 +241,9 @@ async fn fetch_gitlab_merge_request(
             i64::from(number),
         )
         .await?;
-    let head_repo =
-        service::forge::pull_requests::stored_head_repo(&state.db, project_id, repo, number)
-            .await?;
-    service::gitlab::webhook_events::snapshot(merge_request, head_repo)
+    let fork = service::forge::pull_requests::stored_head_repo(&state.db, project_id, repo, number)
+        .await?;
+    service::gitlab::webhook_events::snapshot(merge_request, repo, integration.repo_id, fork)
         .ok_or_else(|| anyhow::anyhow!("gitlab merge request {number} has an unreadable shape"))
 }
 

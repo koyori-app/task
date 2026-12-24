@@ -87,6 +87,14 @@ where
         }
     };
 
+    // ロックを待つ間や一覧を読む間に別のイベントが head を更新していることがあるので、行を読み直して決める
+    let Some(pull_request) = forge_pull_requests::Entity::find_by_id(pull_request.id)
+        .one(&txn)
+        .await?
+    else {
+        return Ok(());
+    };
+
     // 1〜2: コミット実体とタスクへのリンク・アクティビティ（Push と同じ。リンク先タスクのプロジェクトに置く）。
     // フォークの PR のコミットは誰でも書けるので、タスクへは結ばない。後から push で届けばその経路で結ぶ
     if head_is_in_repo(row_head_repo(&pull_request).as_ref(), repo) {

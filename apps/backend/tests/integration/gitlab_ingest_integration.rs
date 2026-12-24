@@ -305,7 +305,7 @@ async fn deliveries_with_the_same_update_time_are_resolved_by_fetching_the_merge
         ))
         .and(header("private-token", GITLAB_BOT_TOKEN))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": 9001, "iid": 12, "project_id": REPO_ID, "title": "API の題",
+            "id": 9001, "iid": 12, "project_id": REPO_ID, "source_project_id": REPO_ID, "target_project_id": REPO_ID, "title": "API の題",
             "description": null, "state": "opened", "draft": false, "sha": SHA,
             "source_branch": "feat/login", "target_branch": "main",
             "web_url": "https://gitlab.example.org/x", "author": { "id": 1, "username": "alice", "name": "A" },
@@ -690,4 +690,97 @@ impl TapPath for Value {
         self["project"]["path_with_namespace"] = json!(path_with_namespace);
         self
     }
+}
+
+impl Fx {
+    async fn task_status(&self) -> Uuid {
+        entity::tasks::Entity::find_by_id(self.task_id)
+            .one(&self.app.state.db)
+            .await
+            .expect("query task")
+            .expect("task")
+            .status_id
+    }
+
+    async fn review_status(&self) -> Uuid {
+        crate::forgejo_webhook_integration::insert_state_status(&self.app, self.tp.project_id, true)
+            .await
+    }
+}
+
+/// 同じ更新時刻の配信では、取り直した応答のプロジェクトの ID で head のリポジトリを決める（TASK-875）。
+#[tokio::test]
+async fn a_refetched_merge_request_moves_the_task_only_for_the_same_project() {
+    for (source_project_id, moves) in [
+        (json!(REPO_ID), true),
+        (json!(99), false),
+        (json!(null), false),
+    ] {
+        let fx = setup().await;
+        let review = fx.review_status().await;
+        let todo = fx.task_status().await;
+        // 配信からは head のリポジトリが分からない
+        let mut draft = fx.mr("open");
+        draft["object_attributes"]["draft"] = json!(true);
+        draft["object_attributes"]["source_project_id"] = json!(null);
+        fx.deliver_and_run(&draft).await;
+        assert_eq!(fx.task_status().await, todo);
+        Mock::given(method("GET"))
+            .and(path(
+                fx.gitlab
+                    .api(&format!("/projects/{REPO_ID}/merge_requests/12")),
+            ))
+            .and(header("private-token", GITLAB_BOT_TOKEN))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": 9001, "iid": 12, "project_id": REPO_ID,
+                "source_project_id": source_project_id, "target_project_id": REPO_ID,
+                "title": format!("feat: ログイン ({}-1)", fx.key),
+                "description": null, "state": "opened", "draft": false, "sha": SHA,
+                "source_branch": "feat/login", "target_branch": "main",
+                "web_url": "https://gitlab.example.org/x",
+                "author": { "id": 1, "username": "alice", "name": "A" },
+                "updated_at": "2026-01-16T05:56:25.000Z", "merged_at": null,
+            })))
+            .expect(1)
+            .mount(&fx.gitlab.server)
+            .await;
+        let mut ready = draft.clone();
+        ready["object_attributes"]["action"] = json!("update");
+        ready["object_attributes"]["draft"] = json!(false);
+        ready["changes"] = json!({ "draft": { "previous": true, "current": false } });
+        fx.deliver_and_run(&ready).await;
+        assert_eq!(
+            fx.task_status().await,
+            if moves { review } else { todo },
+            "source_project_id {source_project_id}"
+        );
+    }
+}
+
+/// パスが送り先と同じでも、プロジェクトの ID が違う配信では動かさない（TASK-875）。
+/// 対照の同じプロジェクトの MR は、作者でない人の操作（作者の login が分からない）でも動く。
+#[tokio::test]
+async fn a_merge_request_moves_the_task_by_project_id_and_not_by_path() {
+    let fx = setup().await;
+    let review = fx.review_status().await;
+    let todo = fx.task_status().await;
+    let mut other = fx.mr("open");
+    other["object_attributes"]["source_project_id"] = json!(99);
+    other["object_attributes"]["source"] = json!({ "path_with_namespace": "group/sub/app" });
+    fx.deliver_and_run(&other).await;
+    assert_eq!(fx.pull_requests().await[0].head_repo_owner, None);
+    assert_eq!(fx.task_status().await, todo);
+
+    let mut same = fx.mr("open");
+    same["user"] = json!({ "id": 2, "username": "bob" });
+    same["object_attributes"]["iid"] = json!(13);
+    Mock::given(method("GET"))
+        .and(path(fx.gitlab.api(&format!(
+            "/projects/{REPO_ID}/merge_requests/13/commits"
+        ))))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&fx.gitlab.server)
+        .await;
+    fx.deliver_and_run(&same).await;
+    assert_eq!(fx.task_status().await, review);
 }

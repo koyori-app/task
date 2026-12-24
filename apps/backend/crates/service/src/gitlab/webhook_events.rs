@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::forge::events::{ForgeCommit, ForgeEvent, ForgeRepo, PrAction};
-use crate::forge::pull_requests::{HeadRepo, PullRequestSnapshot};
+use crate::forge::pull_requests::{HeadRepo, PullRequestSnapshot, head_is_in_repo};
 use crate::gitlab::client::MergeRequest;
 use crate::gitlab::projects::split_path_with_namespace;
 
@@ -241,6 +241,25 @@ struct DraftChange {
     current: bool,
 }
 
+/// head のリポジトリ。送り先と同じ名前になるのは、プロジェクトの ID が一致したときだけ。
+///
+/// パスは改名の後に別のプロジェクトへ割り当てられるので、`fork`（配信か控えの値。表示に使う）が
+/// 送り先と同名でも ID が違えば分からない扱いにする。
+fn head_repo(
+    repo: &ForgeRepo,
+    repo_id: i64,
+    source_project_id: Option<i64>,
+    fork: Option<HeadRepo>,
+) -> Option<HeadRepo> {
+    if source_project_id == Some(repo_id) {
+        return Some(HeadRepo {
+            owner: repo.repo_owner.clone(),
+            name: repo.repo_name.clone(),
+        });
+    }
+    fork.filter(|fork| !head_is_in_repo(Some(fork), repo))
+}
+
 fn merge_request(repo: &ForgeRepo, repo_id: i64, body: &Value) -> Result<Vec<ForgeEvent>, Dropped> {
     let attributes = body.get("object_attributes");
     let action = attributes
@@ -275,17 +294,12 @@ fn merge_request(repo: &ForgeRepo, repo_id: i64, body: &Value) -> Result<Vec<For
     } else {
         None
     };
-    let head_repo = if mr.source_project_id == Some(repo_id) {
-        Some(HeadRepo {
-            owner: repo.repo_owner.clone(),
-            name: repo.repo_name.clone(),
-        })
-    } else {
-        mr.source
-            .as_ref()
-            .and_then(|source| split_path_with_namespace(&source.path_with_namespace))
-            .map(|(owner, name)| HeadRepo { owner, name })
-    };
+    let fork = mr
+        .source
+        .as_ref()
+        .and_then(|source| split_path_with_namespace(&source.path_with_namespace))
+        .map(|(owner, name)| HeadRepo { owner, name });
+    let head_repo = head_repo(repo, repo_id, mr.source_project_id, fork);
     let number = number(mr.iid)?;
     Ok(vec![ForgeEvent::PullRequest {
         repo: repo.clone(),
@@ -364,8 +378,13 @@ fn issue(repo: &ForgeRepo, body: &Value) -> Result<Vec<ForgeEvent>, Dropped> {
 }
 
 /// API で取り直した MR を、PR の共通処理に渡す形にする。API の応答は head の repo の path を
-/// 持たないので、`head_repo` は配信で読んだ値を引き継ぐ。
-pub fn snapshot(mr: MergeRequest, head_repo: Option<HeadRepo>) -> Option<PullRequestSnapshot> {
+/// 持たないので、フォークの名前（`fork`）は配信か控えの値を引き継ぐ。送り先と同じかは ID で決める。
+pub fn snapshot(
+    mr: MergeRequest,
+    repo: &ForgeRepo,
+    repo_id: i64,
+    fork: Option<HeadRepo>,
+) -> Option<PullRequestSnapshot> {
     let state = match mr.state.as_str() {
         "opened" | "locked" => "open",
         "closed" | "merged" => "closed",
@@ -380,7 +399,7 @@ pub fn snapshot(mr: MergeRequest, head_repo: Option<HeadRepo>) -> Option<PullReq
         merged_at: (mr.state == "merged").then(|| mr.merged_at.unwrap_or(mr.updated_at)),
         head_sha: mr.sha?.to_ascii_lowercase(),
         head_branch: mr.source_branch,
-        head_repo,
+        head_repo: head_repo(repo, repo_id, mr.source_project_id, fork),
         html_url: mr.web_url,
         updated_at: mr.updated_at,
     })
@@ -687,6 +706,35 @@ mod tests {
     }
 
     #[test]
+    fn head_repo_is_the_target_only_when_the_project_id_matches() {
+        let named = |owner: &str, name: &str| {
+            Some(HeadRepo {
+                owner: owner.into(),
+                name: name.into(),
+            })
+        };
+        let target = named("group/sub", "app");
+        let fork = named("forker", "app");
+        // 改名で空いたパスを使う別のプロジェクト
+        let same_name = named("Group/Sub", "App");
+        for (id, given, expected) in [
+            (Some(REPO_ID), None, target.clone()),
+            (Some(REPO_ID), fork.clone(), target.clone()),
+            (Some(99), fork.clone(), fork.clone()),
+            (Some(99), same_name.clone(), None),
+            (Some(99), None, None),
+            (None, fork.clone(), fork.clone()),
+            (None, same_name, None),
+        ] {
+            assert_eq!(
+                head_repo(&repo(), REPO_ID, id, given.clone()),
+                expected,
+                "{id:?} {given:?}"
+            );
+        }
+    }
+
+    #[test]
     fn approvals_notes_issues_and_tags_are_ignored() {
         for action in ["approval", "approved", "unapproval", "unapproved", "label"] {
             assert_eq!(run(mr(action)), Ok(Vec::new()), "{action}");
@@ -778,14 +826,15 @@ mod tests {
     #[test]
     fn api_snapshot_follows_the_merge_request() {
         let mr: MergeRequest = serde_json::from_value(json!({
-            "id": 93, "iid": 16, "project_id": REPO_ID, "title": "t", "description": null,
+            "id": 93, "iid": 16, "project_id": REPO_ID,
+            "source_project_id": 99, "target_project_id": REPO_ID, "title": "t", "description": null,
             "state": "merged", "draft": false, "sha": SHA256, "source_branch": "feat",
             "target_branch": "main", "web_url": "https://gitlab.example.org/gl/x",
             "author": { "id": 1, "username": "alice", "name": "A" },
             "updated_at": "2026-01-16T05:56:25.000Z", "merged_at": null,
         }))
         .unwrap();
-        let snapshot = snapshot(mr, None).unwrap();
+        let snapshot = snapshot(mr, &repo(), REPO_ID, None).unwrap();
         assert_eq!(snapshot.state, "closed");
         assert_eq!(snapshot.merged_at, Some(snapshot.updated_at));
         assert_eq!(snapshot.head_sha, SHA256.to_ascii_lowercase());

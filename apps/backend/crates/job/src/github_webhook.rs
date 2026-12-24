@@ -252,7 +252,8 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                         .await;
                 }
                 if let Some(row) = &gitlab {
-                    return fetch_merge_request(&state, row, *number, head_repo.clone()).await;
+                    return fetch_merge_request(&state, row, repo, *number, head_repo.clone())
+                        .await;
                 }
                 let github = state
                     .settings
@@ -267,6 +268,35 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                     *number,
                 )
                 .await
+            },
+            |login| {
+                let (state, forgejo, gitlab) = (&state, &forgejo, &gitlab);
+                async move {
+                    if let Some(row) = forgejo {
+                        let client = forgejo_client(state, row)?;
+                        return Ok(service::forgejo::repositories::author_can_write(
+                            &client, repo, &login,
+                        )
+                        .await?);
+                    }
+                    if gitlab.is_some() {
+                        // 同じプロジェクトの MR を作れるのは Developer 以上なので、聞かなくてよい
+                        return Ok(true);
+                    }
+                    let github = state
+                        .settings
+                        .require_github_app()
+                        .map_err(|e| anyhow::anyhow!("github app settings are required: {e}"))?;
+                    service::github::client::author_can_write(
+                        &state.db,
+                        &state.http_client,
+                        github,
+                        job.project_id,
+                        repo,
+                        &login,
+                    )
+                    .await
+                }
             },
         )
         .await?;
@@ -675,8 +705,9 @@ async fn sync_merge_request_commits(
 async fn fetch_merge_request(
     state: &JobState,
     row: &GitlabIntegration,
+    repo: &ForgeRepo,
     number: i32,
-    head_repo: Option<service::forge::pull_requests::HeadRepo>,
+    fork: Option<service::forge::pull_requests::HeadRepo>,
 ) -> Result<PullRequestSnapshot, anyhow::Error> {
     let client = gitlab_client(state, row)?;
     let merge_request = client
@@ -685,7 +716,7 @@ async fn fetch_merge_request(
             i64::from(number),
         )
         .await?;
-    service::gitlab::webhook_events::snapshot(merge_request, head_repo)
+    service::gitlab::webhook_events::snapshot(merge_request, repo, row.repo_id, fork)
         .ok_or_else(|| anyhow::anyhow!("gitlab merge request {number} has an unreadable shape"))
 }
 

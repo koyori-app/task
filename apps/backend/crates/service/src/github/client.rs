@@ -138,9 +138,142 @@ pub async fn fetch_pull_request(
     Ok(pr.into_snapshot())
 }
 
+/// PR の作者がリポジトリへ write 以上か
+/// （`GET /repos/{owner}/{repo}/collaborators/{username}/permission`。要る権限は Metadata の read だけ）。
+///
+/// 権限が無い・聞けない設定なら `Ok(false)`、一時の失敗なら `Err`。
+pub async fn author_can_write(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+    http: &Client,
+    settings: &GithubAppSettings,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+    login: &str,
+) -> Result<bool, anyhow::Error> {
+    // 消えた利用者の PR は作者が分からない
+    if login.is_empty() {
+        return Ok(false);
+    }
+    let db = db.conn();
+    let integration = crate::forge::integration::find_github_for_project(db, project_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))?;
+    let token =
+        super::sync::installation_token(http, settings, integration.installation_id).await?;
+    // login は `dependabot[bot]` のような字を含むので、1 区切りとして符号化する
+    let url = format!(
+        "{}/repos/{}/{}/collaborators/{}/permission",
+        api_base(),
+        repo.repo_owner,
+        repo.repo_name,
+        urlencoding::encode(login)
+    );
+    let res = super::commits::request(http, reqwest::Method::GET, &url, &token)
+        .send()
+        .await?;
+    let status = res.status();
+    let headers = res.headers().clone();
+    let can_write = permission_allows_write(status, &headers, &res.text().await?)?;
+    if !can_write {
+        if status.is_success() {
+            tracing::info!(%project_id, login, "pull request author has no write permission");
+        } else {
+            tracing::warn!(
+                %project_id,
+                login,
+                status = status.as_u16(),
+                "pull request author permission is not available"
+            );
+        }
+    }
+    Ok(can_write)
+}
+
+fn permission_allows_write(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> Result<bool, anyhow::Error> {
+    #[derive(serde::Deserialize)]
+    struct Permission {
+        permission: String,
+    }
+    // GitHub はレート制限を 403 でも返す
+    let rate_limited = headers.contains_key("retry-after")
+        || headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|remaining| remaining == "0");
+    match status.as_u16() {
+        // maintain は write、triage は read に写って返る
+        200 => Ok(matches!(
+            serde_json::from_str::<Permission>(body)?
+                .permission
+                .as_str(),
+            "admin" | "write"
+        )),
+        404 => Ok(false),
+        403 if !rate_limited => Ok(false),
+        _ => Err(anyhow::anyhow!(
+            "get collaborator permission failed: {status}: {body}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{api_base, loopback_base};
+    use super::{api_base, loopback_base, permission_allows_write};
+
+    #[test]
+    fn collaborator_permission_separates_refusals_from_temporary_failures() {
+        let judge = |status: u16, header: Option<(&'static str, &str)>, permission: &str| {
+            let headers = header
+                .into_iter()
+                .map(|(name, value)| {
+                    (
+                        reqwest::header::HeaderName::from_static(name),
+                        value.parse().unwrap(),
+                    )
+                })
+                .collect();
+            permission_allows_write(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                &headers,
+                &serde_json::json!({ "permission": permission }).to_string(),
+            )
+            .ok()
+        };
+        for (status, header, permission, expected) in [
+            (200, None, "admin", Some(true)),
+            (200, None, "write", Some(true)),
+            (200, None, "read", Some(false)),
+            (200, None, "none", Some(false)),
+            // 上限の最後の 1 回で取れた答えは、そのまま使う
+            (
+                200,
+                Some(("x-ratelimit-remaining", "0")),
+                "write",
+                Some(true),
+            ),
+            (404, None, "", Some(false)),
+            (403, None, "", Some(false)),
+            (403, Some(("x-ratelimit-remaining", "12")), "", Some(false)),
+            (403, Some(("x-ratelimit-remaining", "0")), "", None),
+            (403, Some(("retry-after", "60")), "", None),
+            (401, None, "", None),
+            (429, None, "", None),
+            (500, None, "", None),
+        ] {
+            assert_eq!(
+                judge(status, header, permission),
+                expected,
+                "{status} {header:?} {permission}"
+            );
+        }
+        // 読めない 200 は「権限が無い」と決めない
+        assert!(
+            permission_allows_write(reqwest::StatusCode::OK, &Default::default(), "{}").is_err()
+        );
+    }
 
     /// `api_base` は非ループバックの上書きを無視して既定へ落ちる。
     ///

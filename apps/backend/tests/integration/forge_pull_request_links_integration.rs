@@ -50,7 +50,7 @@ pub(crate) async fn github_mock() -> MockServer {
     mock_server
 }
 
-/// installation token と、空のコミット一覧（個別のモックより優先度を下げる）
+/// installation token と、空のコミット一覧と、作者の write 権限（個別のモックより優先度を下げる）
 pub(crate) async fn mount_github_defaults(mock_server: &MockServer) {
     Mock::given(method("POST"))
         .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
@@ -63,6 +63,16 @@ pub(crate) async fn mount_github_defaults(mock_server: &MockServer) {
     Mock::given(method("GET"))
         .and(path_regex(r"^/repos/[^/]+/[^/]+/pulls/\d+/commits$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .with_priority(10)
+        .mount(mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(
+            r"^/repos/[^/]+/[^/]+/collaborators/[^/]+/permission$",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "permission": "write" })),
+        )
         .with_priority(10)
         .mount(mock_server)
         .await;
@@ -718,6 +728,7 @@ async fn a_sha_256_pull_request_head_is_stored_whole() {
         false,
         None,
         || async { Err(anyhow::anyhow!("取り直さない")) },
+        |_| async { Ok(true) },
     )
     .await
     .expect("apply pull request");

@@ -649,3 +649,154 @@ async fn fork_pull_request_links_but_does_not_move_tasks() {
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }
+
+/// 作者の権限の API の応答を差し替える（既定の `write` より優先する）。`login` は符号化した形で渡す
+async fn mount_permission(
+    server: &wiremock::MockServer,
+    login: &str,
+    response: wiremock::ResponseTemplate,
+) {
+    use wiremock::matchers::{method, path};
+    wiremock::Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/acme/backend/collaborators/{login}/permission"
+        )))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+async fn permission_requests(server: &wiremock::MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .filter(|path| path.ends_with("/permission"))
+        .collect()
+}
+
+/// 同じリポジトリの PR でも、作者に write 権限が無い・聞けないときは、リンクだけを付けて動かさない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn author_without_write_permission_links_but_does_not_move_tasks() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let progress = review_status(&app, fx.tp.project_id, "Progress", 1, false).await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let body = format!("Closes {}-1", fx.key);
+    let read = ResponseTemplate::new(200)
+        .set_body_json(serde_json::json!({ "permission": "read", "role_name": "triage" }));
+    mount_permission(&mock, "reader", read).await;
+    mount_permission(&mock, "dependabot%5Bbot%5D", ResponseTemplate::new(404)).await;
+    mount_permission(&mock, "hidden", ResponseTemplate::new(403)).await;
+    let mut asked = Vec::new();
+    for (number, login, encoded) in [
+        (880, "reader", "reader"),
+        (881, "dependabot[bot]", "dependabot%5Bbot%5D"),
+        (882, "hidden", "hidden"),
+    ] {
+        let mut event = pr_payload(
+            fx.installation_id,
+            "opened",
+            number,
+            "existing branches",
+            Some(&body),
+            "2026-12-01T10:00:00Z",
+        );
+        event["pull_request"]["draft"] = false.into();
+        event["pull_request"]["user"]["login"] = login.into();
+        deliver(&app, &fx, &event).await.unwrap();
+        asked.push(format!(
+            "/repos/acme/backend/collaborators/{encoded}/permission"
+        ));
+        assert_eq!(links(&app, task).await.len(), asked.len(), "{login}");
+        assert_eq!(status(&app, task).await, fx.status_id, "{login}");
+        assert_eq!(permission_requests(&mock).await, asked, "{login}");
+    }
+    // 動かす場面でないイベントと、フォークの PR では権限を聞かない
+    let mut edited = pr_payload(
+        fx.installation_id,
+        "edited",
+        880,
+        "existing branches",
+        Some(&body),
+        "2026-12-01T10:00:01Z",
+    );
+    edited["pull_request"]["draft"] = false.into();
+    deliver(&app, &fx, &edited).await.unwrap();
+    let mut fork = pr_payload(
+        fx.installation_id,
+        "opened",
+        883,
+        "from a fork",
+        Some(&body),
+        "2026-12-01T10:00:00Z",
+    );
+    fork["pull_request"]["draft"] = false.into();
+    fork["pull_request"]["head"]["repo"]["owner"]["login"] = "outsider".into();
+    deliver(&app, &fx, &fork).await.unwrap();
+    assert_eq!(permission_requests(&mock).await, asked);
+    assert_eq!(status(&app, task).await, fx.status_id);
+    // 対照: write の作者の PR は動かす
+    let mut trusted = pr_payload(
+        fx.installation_id,
+        "opened",
+        884,
+        "trusted",
+        Some(&body),
+        "2026-12-01T10:00:00Z",
+    );
+    trusted["pull_request"]["draft"] = true.into();
+    deliver(&app, &fx, &trusted).await.unwrap();
+    assert_eq!(status(&app, task).await, progress);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 権限の答えが一時的に取れないときは何も書かずに失敗し、再試行でタスクを動かす（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn temporary_permission_failure_keeps_the_first_observation_for_the_retry() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let limited = || ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+    for (seq, failure) in [(1, ResponseTemplate::new(503)), (2, limited())] {
+        let number = 884 + seq;
+        let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await;
+        let mut event = pr_payload(
+            fx.installation_id,
+            "opened",
+            number,
+            "feat",
+            Some(&format!("Closes {}-{seq}", fx.key)),
+            "2026-12-01T10:00:00Z",
+        );
+        event["pull_request"]["draft"] = false.into();
+        mount_permission(&mock, "yupix", failure).await;
+        assert!(deliver(&app, &fx, &event).await.is_err(), "#{number}");
+        let rows = entity::forge_pull_requests::Entity::find()
+            .filter(entity::forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
+            .filter(entity::forge_pull_requests::Column::Number.eq(number))
+            .all(&app.state.db)
+            .await
+            .unwrap();
+        assert!(rows.is_empty(), "#{number} は PR 行を残さない");
+        assert!(links(&app, task).await.is_empty());
+        assert_eq!(status(&app, task).await, fx.status_id);
+
+        mock.reset().await;
+        crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+        deliver(&app, &fx, &event).await.unwrap();
+        assert_eq!(status(&app, task).await, review, "#{number}");
+    }
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
