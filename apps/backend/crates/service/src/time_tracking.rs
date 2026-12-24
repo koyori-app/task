@@ -9,7 +9,7 @@ use entity::{task_timers, tasks, time_logs, users};
 use payload::time_tracking::*;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr,
-    EntityTrait, FromQueryResult, QueryFilter, QueryOrder, Statement, prelude::Uuid,
+    EntityTrait, FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, prelude::Uuid,
 };
 
 #[derive(Debug, FromQueryResult)]
@@ -17,9 +17,21 @@ struct DeletedTimerRow {
     started_at: chrono::DateTime<Utc>,
 }
 
+#[derive(Debug, FromQueryResult)]
+struct UserMinutesRow {
+    user_id: Uuid,
+    minutes: i64,
+}
+
+/// 1 日を超えて動いていたタイマーは、ログ 1 件の上限で頭打ちにする（超えると DB の CHECK で止められなくなる）
 fn elapsed_minutes_from_start(started_at: chrono::DateTime<Utc>) -> i32 {
     let secs = (Utc::now() - started_at).num_seconds();
-    ((secs + 59) / 60).max(1) as i32
+    ((secs + 59) / 60).clamp(1, i64::from(MAX_LOGGED_MINUTES)) as i32
+}
+
+/// 合計を応答の `i32` に収める。頭打ちの値は `schedule::LOGGED_MINUTES` と同じ
+fn saturate_minutes(total: i64) -> i32 {
+    i32::try_from(total).unwrap_or(i32::MAX)
 }
 
 async fn require_log_owner_or_tenant_admin<C: ConnectionTrait>(
@@ -129,19 +141,18 @@ pub async fn time_summary<C: DbConn>(
     task: &tasks::Model,
 ) -> Result<TimeLogSummaryResponse, AppError> {
     let db = db.conn();
-    let logs = time_logs::Entity::find()
+    let totals = time_logs::Entity::find()
+        .select_only()
+        .column(time_logs::Column::UserId)
+        .column_as(time_logs::Column::LoggedMinutes.sum(), "minutes")
         .filter(time_logs::Column::TaskId.eq(task.id))
+        .group_by(time_logs::Column::UserId)
+        .into_model::<UserMinutesRow>()
         .all(db)
         .await?;
+    let actual_minutes = saturate_minutes(totals.iter().map(|t| t.minutes).sum());
 
-    let mut by_user_map: std::collections::HashMap<Uuid, i32> = std::collections::HashMap::new();
-    let mut actual_minutes = 0i32;
-    for log in &logs {
-        actual_minutes += log.logged_minutes;
-        *by_user_map.entry(log.user_id).or_insert(0) += log.logged_minutes;
-    }
-
-    let user_ids: Vec<Uuid> = by_user_map.keys().copied().collect();
+    let user_ids: Vec<Uuid> = totals.iter().map(|t| t.user_id).collect();
     let user_rows = if user_ids.is_empty() {
         vec![]
     } else {
@@ -153,15 +164,15 @@ pub async fn time_summary<C: DbConn>(
     let user_names: std::collections::HashMap<Uuid, String> =
         user_rows.into_iter().map(|u| (u.id, u.username)).collect();
 
-    let by_user = by_user_map
+    let by_user = totals
         .into_iter()
-        .map(|(user_id, minutes)| UserTimeSummary {
+        .map(|t| UserTimeSummary {
             name: user_names
-                .get(&user_id)
+                .get(&t.user_id)
                 .cloned()
                 .unwrap_or_else(|| "unknown".into()),
-            user_id,
-            minutes,
+            user_id: t.user_id,
+            minutes: saturate_minutes(t.minutes),
         })
         .collect();
 
@@ -281,10 +292,19 @@ mod tests {
     use super::*;
     use chrono::Duration;
 
-    /// 端数は切り上げ、開始直後や未来の開始時刻でも 0 分にはしない。
+    /// 端数は切り上げ、開始直後や未来の開始時刻でも 0 分にはしない。1 日を超えたら 1440 分で止める。
     #[test]
-    fn elapsed_minutes_from_start_rounds_up_and_never_returns_zero() {
-        for (seconds, expected) in [(0, 1), (59, 1), (60, 1), (61, 2), (-30, 1)] {
+    fn elapsed_minutes_from_start_rounds_up_and_stays_in_the_loggable_range() {
+        for (seconds, expected) in [
+            (0, 1),
+            (59, 1),
+            (60, 1),
+            (61, 2),
+            (-30, 1),
+            (86_400, 1440),
+            (86_401, 1440),
+            (259_200, 1440),
+        ] {
             assert_eq!(
                 elapsed_minutes_from_start(Utc::now() - Duration::seconds(seconds)),
                 expected,

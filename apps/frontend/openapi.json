@@ -40547,10 +40547,13 @@
           },
           "logged_minutes": {
             "type": "integer",
-            "format": "int32"
+            "format": "int32",
+            "maximum": 1440,
+            "minimum": 1
           },
           "note": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 2000
           }
         }
       },
@@ -46733,10 +46736,13 @@
           },
           "logged_minutes": {
             "type": ["integer", "null"],
-            "format": "int32"
+            "format": "int32",
+            "maximum": 1440,
+            "minimum": 1
           },
           "note": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 2000
           }
         }
       },

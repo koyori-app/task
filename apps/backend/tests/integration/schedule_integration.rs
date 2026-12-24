@@ -339,6 +339,37 @@ async fn logged_minutes_sums_every_time_log_of_the_task() {
     assert_eq!(second["tasks"][0]["logged_minutes"], 0);
 }
 
+/// 合計が int4 を超えても、schedule とサマリーは同じ値で頭打ちにして返す。
+#[tokio::test]
+async fn logged_minutes_saturates_when_the_sum_exceeds_int4() {
+    let mut app = TestApp::new().await;
+    let (owner, tp, todo, _) = setup(&mut app).await;
+    let id = task(&app, tp.project_id, todo, owner.id, Some(d(13)), None, None).await;
+    // 1 件は 1440 分までなので、int4 を超えるには ⌈2147483648 / 1440⌉ = 1,491,309 件要る
+    execute_sql(
+        &app.state.db,
+        "INSERT INTO time_logs (id, task_id, user_id, logged_minutes, logged_at)
+         SELECT gen_random_uuid(), $1, $2, 1440, $3 FROM generate_series(1, 1491309)",
+        vec![id.into(), owner.id.into(), d(13).into()],
+    )
+    .await;
+
+    let body = get(&app, tp.tenant_id, RANGE).await;
+    assert_eq!(body["tasks"][0]["logged_minutes"], i32::MAX);
+
+    let res = app
+        .get_with_session(&format!(
+            "/v1/tenants/{}/projects/{}/tasks/{id}/time-logs/summary",
+            tp.tenant_id, tp.project_id
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let summary: Value = res.json().await.unwrap();
+    assert_eq!(summary["actual_minutes"], i32::MAX);
+    assert_eq!(summary["by_user"][0]["minutes"], i32::MAX);
+    assert_eq!(summary["is_over"], false);
+}
+
 #[tokio::test]
 async fn include_overdue_adds_unfinished_tasks_whose_soft_deadline_has_passed() {
     let mut app = TestApp::new().await;
