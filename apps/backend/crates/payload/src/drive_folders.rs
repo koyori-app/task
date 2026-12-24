@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use sea_orm::prelude::Uuid;
 
+use crate::or_unknown::OrUnknown;
 use entity::drive_folders;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -87,7 +88,8 @@ pub struct FolderMoveConflict {
     /// `folder-has-shares`
     #[schema(example = "folder-has-shares")]
     pub message: String,
-    pub kind: FolderMoveConflictKind,
+    #[schema(inline)]
+    pub kind: OrUnknown<FolderMoveConflictKind>,
     /// 動かすフォルダと配下の共有（`kind` が `source_shares` か `both` のとき）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_shares: Option<FolderMoveShares>,

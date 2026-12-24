@@ -74,6 +74,16 @@ describe('moveFolder', () => {
     });
   });
 
+  it('知らない kind の値でも、共有の本文があれば needs-consent で返す', async () => {
+    patch.mockResolvedValue(
+      conflict({ message: 'folder-has-shares', kind: 'future_kind', source_shares: sourceShares }),
+    );
+    expect(await moveFolder(target)).toEqual({
+      kind: 'needs-consent',
+      consent: { sourceShares, destinationShares: undefined },
+    });
+  });
+
   it('共有の本文が無い 409（プロジェクトルートなど）は失敗として返す', async () => {
     patch.mockResolvedValue(conflict({ message: 'conflict' }));
     expect(await moveFolder(target)).toEqual({ kind: 'failed', status: 409 });

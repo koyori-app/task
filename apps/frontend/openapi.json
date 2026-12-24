@@ -5856,6 +5856,24 @@
               }
             }
           },
+          "403": {
+            "description": "共有の作成者が、そのフォルダのプロジェクトに入れなくなっています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "404": {
             "description": "共有リンクが見つかりません",
             "content": {
@@ -5969,6 +5987,24 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "共有の作成者が、そのフォルダのプロジェクトに入れなくなっています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -13157,41 +13193,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "`PATCH` の移動が、共有があるために断られたときの `409` の本文。\n\nまだ同意を得ていない種類の共有だけを載せる（同意の済んだ側は載せない）。",
-                  "required": ["message", "kind"],
-                  "properties": {
-                    "destination_shares": {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/FolderMoveShares",
-                          "description": "移し先のフォルダとその祖先の共有（`kind` が `destination_shares` か `both` のとき）"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/FolderMoveConflict"
                     },
-                    "kind": {
-                      "$ref": "#/components/schemas/FolderMoveConflictKind"
-                    },
-                    "message": {
-                      "type": "string",
-                      "description": "`folder-has-shares`",
-                      "example": "folder-has-shares"
-                    },
-                    "source_shares": {
-                      "oneOf": [
-                        {
-                          "$ref": "#/components/schemas/FolderMoveShares",
-                          "description": "動かすフォルダと配下の共有（`kind` が `source_shares` か `both` のとき）"
-                        },
-                        {
-                          "type": "null"
-                        }
-                      ]
+                    {
+                      "$ref": "#/components/schemas/ServerError"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -41488,6 +41497,48 @@
               }
             ],
             "x-or-unknown": true
+          }
+        }
+      },
+      "FolderMoveConflict": {
+        "type": "object",
+        "description": "`PATCH` の移動が、共有があるために断られたときの `409` の本文。\n\nまだ同意を得ていない種類の共有だけを載せる（同意の済んだ側は載せない）。",
+        "required": ["message", "kind"],
+        "properties": {
+          "destination_shares": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FolderMoveShares",
+                "description": "移し先のフォルダとその祖先の共有（`kind` が `destination_shares` か `both` のとき）"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FolderMoveConflictKind"
+              }
+            ],
+            "x-or-unknown": true
+          },
+          "message": {
+            "type": "string",
+            "description": "`folder-has-shares`",
+            "example": "folder-has-shares"
+          },
+          "source_shares": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FolderMoveShares",
+                "description": "動かすフォルダと配下の共有（`kind` が `source_shares` か `both` のとき）"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

@@ -235,6 +235,11 @@ pub enum DriveFolderUpdateErrors {
 
 #[derive(IntoResponses)]
 pub enum PublicShareErrors {
+    #[response(
+        status = 403,
+        description = "共有の作成者が、そのフォルダのプロジェクトに入れなくなっています"
+    )]
+    Forbidden(#[to_schema] ServerError),
     #[response(status = 404, description = "共有リンクが見つかりません")]
     NotFound(#[to_schema] ServerError),
     #[response(status = 410, description = "共有リンクの有効期限が切れています")]

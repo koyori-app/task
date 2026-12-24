@@ -603,7 +603,7 @@ async fn settle_shares_for_project_change<C: ConnectionTrait>(
     if let Some(kind) = kind {
         let conflict = FolderMoveConflict {
             message: "folder-has-shares".into(),
-            kind,
+            kind: kind.into(),
             source_shares: pending_source,
             destination_shares: pending_destination,
         };
