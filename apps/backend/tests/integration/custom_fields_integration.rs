@@ -546,6 +546,27 @@ async fn rejection_lists_every_used_option_in_the_previous_order() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// 外す選択肢の数が、Postgres の 1 文の束縛値の上限（65535）を越えても数えられ、外せる
+#[tokio::test]
+async fn more_options_than_the_bind_limit_can_be_removed_at_once() {
+    let fx = SizeFixture::new().await;
+    let many: Value = (0..65_536)
+        .map(|i| json!({"label": "x", "value": i.to_string()}))
+        .collect();
+    let (status, _) = fx.patch_options(many).await;
+    assert_eq!(status, StatusCode::OK);
+    let task = fx.task("65535").await;
+
+    let (status, body) = fx.patch_options(size_options("0")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["message"], "使用中の選択肢は外せません（x: 1 件）");
+
+    assert_eq!(fx.set_value(task, Value::Null).await, StatusCode::OK);
+    let (status, _) = fx.patch_options(size_options("0")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fx.stored_options().await, size_options("0"));
+}
+
 #[tokio::test]
 async fn duplicate_name_conflict_is_distinct_from_option_in_use() {
     let fx = SizeFixture::new().await;

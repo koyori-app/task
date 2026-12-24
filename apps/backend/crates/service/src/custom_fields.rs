@@ -8,7 +8,7 @@ use payload::custom_fields::{
     CreateCustomFieldRequest, CustomFieldDefinitionSummary, CustomFieldValueInput,
     TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
 };
-use sea_orm::sea_query::{LockType, Query};
+use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
     DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
@@ -354,11 +354,11 @@ async fn ensure_removed_options_unused<C: ConnectionTrait>(
     field_id: Uuid,
     removed: &[(&str, &str)],
 ) -> Result<(), AppError> {
+    let values: Vec<String> = removed.iter().map(|(value, _)| value.to_string()).collect();
+    // 選択肢の数に上限が無く、is_in では Postgres の 1 文の束縛値の上限（65535）を越えうる
     let holds_removed = Condition::all()
         .add(task_custom_field_values::Column::FieldId.eq(field_id))
-        .add(
-            task_custom_field_values::Column::Value.is_in(removed.iter().map(|(value, _)| *value)),
-        );
+        .add(Expr::cust_with_values("value = ANY($1)", [values]));
     let counts: HashMap<String, i64> = task_custom_field_values::Entity::find()
         .filter(holds_removed.clone())
         .filter(
