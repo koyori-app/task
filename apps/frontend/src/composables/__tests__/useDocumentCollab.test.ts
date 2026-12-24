@@ -600,6 +600,112 @@ describe('createCollabSession', () => {
     expect(session.snapshot.saveState).toBe('saved');
   });
 
+  it.each([
+    ['document-too-large', 'body-too-large'],
+    ['content-too-large', 'quota'],
+  ] as const)(
+    'flush の 413 %s の後に外部の本文更新で作り直したら、保存済みに戻る',
+    async (message, state) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set('flush', [{ status: 413, message }]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(session.snapshot.saveState).toBe(state);
+      server.externalUpdate('short\n');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(paragraphText(session)).toBe('short\n');
+      expect(session.snapshot.saveState).toBe('saved');
+    },
+  );
+
+  it('flush の 413 の後に他の人が本文を保存していたら、つなぎ直して保存済みに戻る', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+    server.flushedSeq = server.seq;
+    session.reconnect();
+    await connectLast();
+    expect(session.snapshot.saveState).toBe('saved');
+    expect(session.hasUnsaved()).toBe(false);
+    expect(server.routes('flush')).toHaveLength(1);
+  });
+
+  it('flush の 413 の後に他の人の更新が届いたら、入力しなくても flush し直す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+    const other = new Y.Doc();
+    Y.applyUpdate(other, server.merged());
+    const update = Y.encodeStateAsUpdate(other);
+    server.updates.push(update);
+    server.seq += 1;
+    server.sources[0]!.emit('update', {
+      epoch: server.epoch,
+      seq: server.seq,
+      data: toBase64(update),
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.routes('flush')).toHaveLength(2);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it.each(['document-too-large', 'content-too-large'])(
+    'flush の 413 %s が遅れても、応答を待つ間に受理された入力を flush する',
+    async (message) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.latency.set('flush', 5000);
+      server.overrides.set('flush', [{ status: 413, message }]);
+      type(session, 'first');
+      await vi.advanceTimersByTimeAsync(2000);
+      type(session, 'second');
+      // 413 が届き（7 秒）、予約し直した flush が終わる（14 秒）まで、何も入力しない
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(server.routes('flush')).toHaveLength(2);
+      expect(server.body).toContain('second');
+      expect(session.snapshot.saveState).toBe('saved');
+    },
+  );
+
+  it('更新を送れていない間に flush の 413 が届いても、未保存の表示を保つ', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.latency.set('flush', 500);
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'first');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.overrides.set('updates', [null]);
+    type(session, 'second');
+    await vi.advanceTimersByTimeAsync(600);
+    expect(session.snapshot.saveState).toBe('unsaved');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(server.body).toContain('second');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('flush の 413 の後に新しい更新が無ければ、同じ本文を送り直さない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+  });
+
   it('seq の欠番が埋まらなければ状態を取り直す', async () => {
     const { session } = open();
     await session.start();
