@@ -41,7 +41,7 @@ async fn require_admin<C: ConnectionTrait>(
         .one(db)
         .await?
         .ok_or(AppError::Forbidden)?;
-    if actor.is_bot() || actor.is_suspended {
+    if !actor.can_log_in() {
         return Err(AppError::Forbidden);
     }
     tenants::Entity::find_by_id(tenant_id)

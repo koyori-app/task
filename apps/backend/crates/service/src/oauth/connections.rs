@@ -83,7 +83,7 @@ pub async fn reauth_with_connection(
         .one(db)
         .await?
         .ok_or(OAuthError::Unauthorized)?;
-    if user.is_bot() || user.is_suspended {
+    if !user.can_log_in() {
         return Err(OAuthError::AccountSuspended);
     }
     update_connection_tokens(db, settings, connection, provider_info, token).await

@@ -29,6 +29,7 @@ use entity::{drive_files, scopes::Scope};
 use payload::drive_files::*;
 use service::drive::{
     guess_mime, is_editable_mime, source_mime_override, try_acquire_public_share_request,
+    validate_entry_name,
 };
 pub(crate) use service::drive_files::ContentGuard;
 use service::drive_files::{ContentWriter, UploadedFile, storage_to_app_error};
@@ -184,6 +185,10 @@ pub async fn upload_file(
                         return Err(AppError::BadRequest); // 'file' は 1 つだけ
                     }
                     let original_filename = field.file_name().map(str::to_string);
+                    // 元のファイル名も、保存する名前と同じ規則で検める（本文を流す前に落とす）
+                    if let Some(original) = &original_filename {
+                        validate_entry_name(original)?;
+                    }
                     let content_type = field.content_type().map(str::to_string);
 
                     // ファイル名が無ければ、ここまでに届いた 'name' で推定する
@@ -705,9 +710,19 @@ pub async fn get_file_content(
         .with_timezone(&Utc)
         .format("%a, %d %b %Y %H:%M:%S GMT")
         .to_string();
+    // 共有トークン（公開リンク）で取った本体は、どこにも残させない。トークンは URL に載るので、
+    // 取り消した後に中継やブラウザのキャッシュから読めてはならない。
+    // 権限で取った本体は、ブラウザにだけ保存させ（private）、使う前に必ず再検証させる（no-cache）。
+    // 認可は ETag の判定より先に通るので、権限を外された後の再検証は 403 で止まる
+    let cache_control = if query.token.as_deref().is_some_and(|t| !t.is_empty()) {
+        CACHE_CONTROL_SHARE_TOKEN
+    } else {
+        CACHE_CONTROL_AUTHORIZED
+    };
     let response = Response::builder()
         .header(header::ETAG, etag.as_str())
-        .header(header::LAST_MODIFIED, last_modified);
+        .header(header::LAST_MODIFIED, last_modified)
+        .header(header::CACHE_CONTROL, cache_control);
 
     if header_matches(&headers, header::IF_NONE_MATCH, &etag) == Some(true) {
         return response
@@ -725,7 +740,7 @@ pub async fn get_file_content(
     let body = Body::from_stream(stream);
     // mime_type はアップロード時のクライアント申告に由来しうる（text/html も保存できる）。
     // inline で返すとブラウザが API と同一オリジンで内容を実行してしまうため、常に attachment で配信する。
-    let disposition = format!("attachment; filename=\"{}\"", sanitize_filename(&file.name));
+    let disposition = content_disposition(&file.name);
 
     response
         .status(StatusCode::OK)
@@ -798,16 +813,48 @@ pub async fn update_drive_quota(
     ))
 }
 
-fn sanitize_filename(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c == '"' || c == '\r' || c == '\n' {
-                '_'
-            } else {
-                c
+/// 権限（セッション・PAT）で取った本体の `Cache-Control`。
+const CACHE_CONTROL_AUTHORIZED: &str = "private, no-cache";
+/// 共有トークン（公開リンク）で取った本体の `Cache-Control`。
+const CACHE_CONTROL_SHARE_TOKEN: &str = "private, no-store";
+
+/// 本体の配信の `Content-Disposition`。
+///
+/// RFC 6266 §4.1 の形で、`filename` と `filename*` の両方を付ける。§4.3 のとおり、
+/// `filename*` を解する受け手はそちらを使い、解さない受け手は `filename` を使う。
+///
+/// - `filename`: ASCII に落とした名前の quoted-string。非 ASCII は `_`。`\` と `"` は
+///   quoted-pair（RFC 9110 §5.6.4）で前に `\` を付ける
+/// - `filename*`: RFC 8187 §3.2（RFC 5987 §3.2 を置き換えた物）の ext-value。
+///   `UTF-8''` に続け、attr-char 以外の byte を `%XX` にする
+///
+/// どちらも、制御の字は `_` に置き換える。名前の検めの前に保存された行に制御の字が
+/// あっても、ヘッダーの値として正しく出せる（値はいつも ASCII の可視の字と空白だけになる）。
+fn content_disposition(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    let mut fallback = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '\\' | '"' => {
+                fallback.push('\\');
+                fallback.push(c);
             }
-        })
-        .collect()
+            ' '..='~' => fallback.push(c),
+            _ => fallback.push('_'),
+        }
+    }
+    let mut encoded = String::with_capacity(name.len() * 3);
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 /// 条件付きリクエストのヘッダーを評価する。ヘッダーが無ければ `None`、
@@ -855,6 +902,47 @@ fn resolve_upload_mime(source: &str, content_type: Option<String>) -> String {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    #[test]
+    fn content_disposition_carries_an_ascii_fallback_and_a_utf8_name() {
+        assert_eq!(
+            content_disposition("仕様.md"),
+            "attachment; filename=\"__.md\"; filename*=UTF-8''%E4%BB%95%E6%A7%98.md"
+        );
+        assert_eq!(
+            content_disposition("report 2026.pdf"),
+            "attachment; filename=\"report 2026.pdf\"; filename*=UTF-8''report%202026.pdf"
+        );
+    }
+
+    #[test]
+    fn content_disposition_escapes_backslash_and_quote() {
+        // `\` で終わる名前でも、閉じの `"` が escape されたように読まれない
+        assert_eq!(
+            content_disposition("foo\\"),
+            "attachment; filename=\"foo\\\\\"; filename*=UTF-8''foo%5C"
+        );
+        assert_eq!(
+            content_disposition("a\"b.txt"),
+            "attachment; filename=\"a\\\"b.txt\"; filename*=UTF-8''a%22b.txt"
+        );
+    }
+
+    #[test]
+    fn content_disposition_replaces_control_characters_and_is_a_valid_header() {
+        let value = content_disposition("a\u{1}b\tc\r\nd\u{7F}.txt");
+        assert_eq!(
+            value,
+            "attachment; filename=\"a_b_c__d_.txt\"; filename*=UTF-8''a_b_c__d_.txt"
+        );
+        assert!(HeaderValue::from_str(&value).is_ok());
+        for name in ["仕様.md", "foo\\", "a\"b", "\u{0}\u{1F}\u{85}"] {
+            assert!(
+                HeaderValue::from_str(&content_disposition(name)).is_ok(),
+                "{name:?}"
+            );
+        }
+    }
 
     #[test]
     fn if_match_values_is_none_without_header() {

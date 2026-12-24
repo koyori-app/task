@@ -325,7 +325,7 @@ pub async fn load_passkey_login_user<C: DbConn>(
         return Err(AuthError::InvalidCredentials);
     }
 
-    if user.is_bot() || user.is_suspended {
+    if !user.can_log_in() {
         return Err(AuthError::Suspended);
     }
 
