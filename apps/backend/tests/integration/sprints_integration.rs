@@ -1,6 +1,8 @@
 use crate::common::{TestApp, TestTenantProject, TestUser, create_status};
 use axum::http::StatusCode;
-use sea_orm::{ConnectionTrait, EntityTrait, Statement};
+use chrono::{Duration, NaiveDate, Utc};
+use entity::sprints;
+use sea_orm::{ActiveModelTrait, ActiveValue::Set, ConnectionTrait, EntityTrait, Statement};
 use uuid::Uuid;
 
 fn sprints_base(tp: &TestTenantProject) -> String {
@@ -682,4 +684,122 @@ async fn sprint_operations_keep_their_results() {
     assert_eq!(r.status(), StatusCode::OK);
     let r = app.delete_with_session(&format!("{base}/{active}")).await;
     assert_eq!(r.status(), StatusCode::CONFLICT);
+}
+
+/// 期間は 92 日まで。上限より長い既存のスプリントは、バーンダウンを直近の 93 点だけ返す
+#[tokio::test]
+async fn sprint_period_is_capped() {
+    let mut app = TestApp::new().await;
+    let (user, tp) = setup_project(&mut app).await;
+    let base = sprints_base(&tp);
+    let date = |s: &str| s.parse::<NaiveDate>().expect("date");
+
+    for (start, end, expected) in [
+        ("0001-01-01", "2026-06-14", StatusCode::BAD_REQUEST),
+        ("2026-06-01", "2026-09-01", StatusCode::CREATED),
+        ("2026-06-01", "2026-09-02", StatusCode::BAD_REQUEST),
+    ] {
+        let r = app
+            .post_json_with_session(
+                &base,
+                serde_json::json!({ "name": "period", "start_date": start, "end_date": end }),
+            )
+            .await;
+        assert_eq!(r.status(), expected, "create {start}..{end}");
+    }
+
+    // 更新は、保存済みの日付（2026-06-01 開始）と合わせた期間で見る
+    let sprint = create_sprint(&app, &tp, "Sprint").await;
+    // 上限を入れる前に作られた長いスプリント
+    let insert = async |start: NaiveDate, end: NaiveDate| {
+        sprints::ActiveModel {
+            id: Set(Uuid::new_v4()),
+            project_id: Set(tp.project_id),
+            name: Set("Long".into()),
+            goal: Set(None),
+            start_date: Set(start),
+            end_date: Set(end),
+            status: Set(sprints::SprintStatus::Planning),
+            created_by: Set(user.id),
+            created_at: Set(Utc::now().into()),
+            updated_at: Set(Utc::now().into()),
+        }
+        .insert(&app.state.db)
+        .await
+        .expect("insert long sprint")
+        .id
+    };
+    let long = insert(date("0001-01-01"), date("2999-12-31")).await;
+    for (id, body, expected) in [
+        (
+            sprint,
+            serde_json::json!({ "end_date": "2026-09-02" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            sprint,
+            serde_json::json!({ "end_date": "2026-09-01" }),
+            StatusCode::OK,
+        ),
+        (
+            sprint,
+            serde_json::json!({ "start_date": "0001-01-01" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        // 日付を送らない更新は、長いスプリントでも通る
+        (
+            long,
+            serde_json::json!({ "name": "renamed" }),
+            StatusCode::OK,
+        ),
+        (
+            long,
+            serde_json::json!({ "end_date": "2999-12-30" }),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let r = app
+            .client()
+            .put(format!("{}{base}/{id}", app.base_url()))
+            .json(&body)
+            .send()
+            .await
+            .expect("put sprint");
+        assert_eq!(r.status(), expected, "update {body}");
+    }
+
+    let burndown = async |id: Uuid| {
+        let r = app.get_with_session(&format!("{base}/{id}")).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: serde_json::Value = r.json().await.expect("detail json");
+        body["burndown"].as_array().expect("burndown").clone()
+    };
+
+    let before = Utc::now().date_naive();
+    let points = burndown(long).await;
+    let after = Utc::now().date_naive();
+    assert_eq!(points.len(), 93);
+    let last = date(points[92]["date"].as_str().expect("last date"));
+    // 日付を跨いでも落ちないよう、応答の前後どちらかの今日と比べる
+    assert!(last == before || last == after, "last point is {last}");
+    let first = date(points[0]["date"].as_str().expect("first date"));
+    assert_eq!(first, last - Duration::days(92));
+
+    // 理想線は、切った先頭ではなく元の開始日から引く（直近の先頭を起点にすると最後が 1 になる）
+    let ideal = insert(before - Duration::days(240), before + Duration::days(160)).await;
+    let todo = create_status(&app, &tp, "Todo", false).await;
+    let task = create_task(&app, &tp, todo, "old").await;
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            app.state.db.get_database_backend(),
+            "UPDATE tasks SET sprint_id = $1, created_at = now() - interval '300 days' WHERE id = $2",
+            [ideal.into(), task.into()],
+        ))
+        .await
+        .expect("put old task into sprint");
+    let points = burndown(ideal).await;
+    assert_eq!(points.len(), 93);
+    assert_eq!(points[0]["ideal_remaining"].as_i64(), Some(1));
+    assert_eq!(points[92]["ideal_remaining"].as_i64(), Some(0));
 }
