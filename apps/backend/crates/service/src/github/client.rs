@@ -1,5 +1,7 @@
 //! アプリ設定から GitHub App クライアントを組み立てる。
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use crate::db_handle::DbConn;
 use common::settings::GithubAppSettings;
 use forge_github::{GithubApp, GithubAppCredentials, GithubAppOAuthCredentials};
@@ -7,7 +9,7 @@ use reqwest::Client;
 use sea_orm::{DatabaseConnection, prelude::Uuid};
 
 use crate::forge::events::ForgeRepo;
-use crate::forge::pull_requests::PullRequestSnapshot;
+use crate::forge::pull_requests::{PullRequestSnapshot, RetryAfter};
 
 /// GitHub API に送る User-Agent。
 const USER_AGENT: &str = "task-backend";
@@ -141,7 +143,8 @@ pub async fn fetch_pull_request(
 /// PR の作者がリポジトリへ write 以上か
 /// （`GET /repos/{owner}/{repo}/collaborators/{username}/permission`。要る権限は Metadata の read だけ）。
 ///
-/// 権限が無い・聞けない設定なら `Ok(false)`、一時の失敗なら `Err`。
+/// 権限が無い・聞けない設定なら `Ok(false)`、一時の失敗なら `Err`
+/// （GitHub が待つ時間を示したら、連鎖に [`RetryAfter`] を入れる）。
 pub async fn author_can_write(
     db: &impl DbConn<Conn = DatabaseConnection>,
     http: &Client,
@@ -173,7 +176,9 @@ pub async fn author_can_write(
         .await?;
     let status = res.status();
     let headers = res.headers().clone();
-    let can_write = permission_allows_write(status, &headers, &res.text().await?)?;
+    let body = res.text().await?;
+    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let can_write = permission_allows_write(status, &headers, &body, now_unix)?;
     if !can_write {
         if status.is_success() {
             tracing::info!(%project_id, login, "pull request author has no write permission");
@@ -193,6 +198,7 @@ fn permission_allows_write(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     body: &str,
+    now_unix: u64,
 ) -> Result<bool, anyhow::Error> {
     #[derive(serde::Deserialize)]
     struct Permission {
@@ -214,15 +220,26 @@ fn permission_allows_write(
         )),
         404 => Ok(false),
         403 if !rate_limited => Ok(false),
-        _ => Err(anyhow::anyhow!(
-            "get collaborator permission failed: {status}: {body}"
-        )),
+        _ => {
+            let message = format!("get collaborator permission failed: {status}: {body}");
+            Err(
+                match super::snippets::pause_for_status(status, headers, now_unix) {
+                    Some(Some(secs)) => {
+                        let secs = secs.min(super::snippets::MAX_PAUSE_SECS);
+                        anyhow::Error::new(RetryAfter(Duration::from_secs(secs))).context(message)
+                    }
+                    _ => anyhow::anyhow!(message),
+                },
+            )
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{api_base, loopback_base, permission_allows_write};
+    use super::{RetryAfter, api_base, loopback_base, permission_allows_write};
+
+    const NOW: u64 = 1_800_000_000;
 
     #[test]
     fn collaborator_permission_separates_refusals_from_temporary_failures() {
@@ -240,6 +257,7 @@ mod tests {
                 reqwest::StatusCode::from_u16(status).unwrap(),
                 &headers,
                 &serde_json::json!({ "permission": permission }).to_string(),
+                NOW,
             )
             .ok()
         };
@@ -276,6 +294,7 @@ mod tests {
                 reqwest::StatusCode::FORBIDDEN,
                 &Default::default(),
                 &serde_json::json!({ "message": message }).to_string(),
+                NOW,
             )
             .ok()
         };
@@ -286,8 +305,58 @@ mod tests {
         );
         // 読めない 200 は「権限が無い」と決めない
         assert!(
-            permission_allows_write(reqwest::StatusCode::OK, &Default::default(), "{}").is_err()
+            permission_allows_write(reqwest::StatusCode::OK, &Default::default(), "{}", NOW)
+                .is_err()
         );
+    }
+
+    #[test]
+    fn collaborator_permission_failures_carry_the_wait_github_asked_for() {
+        let reset = (NOW + 120).to_string();
+        let secondary = r#"{"message":"You have exceeded a secondary rate limit."}"#;
+        for (status, headers, body, expected) in [
+            (403, vec![("retry-after", "60")], "", Some(60)),
+            (429, vec![("retry-after", "60")], "", Some(60)),
+            (
+                403,
+                vec![
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-reset", reset.as_str()),
+                ],
+                "",
+                Some(120),
+            ),
+            (429, vec![("retry-after", "3600")], "", Some(3600)),
+            (429, vec![("retry-after", "3601")], "", Some(3600)),
+            (403, vec![("retry-after", "7200")], "", Some(3600)),
+            (403, vec![], secondary, None),
+            (503, vec![], "", None),
+        ] {
+            let map = headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        reqwest::header::HeaderName::from_static(name),
+                        value.parse().unwrap(),
+                    )
+                })
+                .collect();
+            let error = permission_allows_write(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                &map,
+                body,
+                NOW,
+            )
+            .expect_err("temporary failure");
+            assert_eq!(
+                error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<RetryAfter>())
+                    .map(|wait| wait.0.as_secs()),
+                expected,
+                "{status} {headers:?}"
+            );
+        }
     }
 
     /// `api_base` は非ループバックの上書きを無視して既定へ落ちる。

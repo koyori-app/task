@@ -102,6 +102,11 @@ fn needs_author_permission(snapshot: &PullRequestSnapshot, repo: &ForgeRepo) -> 
         && head_is_in_repo(snapshot.head_repo.as_ref(), repo)
 }
 
+/// ホストが示した、次に聞いてよくなるまでの時間。一時の失敗のエラーの連鎖に入れて運ぶ。
+#[derive(Debug, thiserror::Error)]
+#[error("the host asked to retry after {0:?}")]
+pub struct RetryAfter(pub std::time::Duration);
+
 /// PR イベントを現在状態へ反映する。適用したら `true`、古いイベントで何もしなかったら `false`。
 ///
 /// `project_id` は webhook を受けた連携のプロジェクト（PR 行の持ち主）。`KEY-N` はそのテナント内で解決する。
@@ -111,6 +116,7 @@ fn needs_author_permission(snapshot: &PullRequestSnapshot, repo: &ForgeRepo) -> 
 /// `author_can_write` は、作者（login を渡す）がリポジトリへ write 以上かをホストに聞く。タスクの
 /// ステータスを動かす場面でだけ呼ぶ。`Ok(false)` は権限が無い・聞けない設定で、動かさずに確定する。
 /// `Err` は一時の失敗で、最初の観測を使い切らないよう何も書かずに失敗する。
+/// ホストが待つ時間を示したら、エラーの連鎖に [`RetryAfter`] を入れる。
 ///
 /// `generation` は接続の世代（`integration::hold_generation`）。その連携行がもう無ければ何も書かずに
 /// `false` を返す。世代を持たない経路（GitHub・手動リンク）は `None`。

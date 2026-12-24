@@ -115,6 +115,7 @@ fn webhook_job() -> GithubWebhookJob {
         payload: serde_json::Value::Null,
         forge_event: None,
         backfill_page: None,
+        host_retry: 0,
     }
 }
 

@@ -851,3 +851,63 @@ async fn only_authors_with_write_permission_move_tasks() {
         );
     }
 }
+
+/// 権限の API が一時的に答えないときは、何も書かずに 1 分後へ積み直す（TASK-875）。
+#[tokio::test]
+async fn a_temporary_permission_failure_defers_the_job() {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let fx = setup().await;
+    fx.mount_pull_request_commits(json!([])).await;
+    let permission = fx.mock.api(&format!(
+        "/repos/{OWNER}/{NAME}/collaborators/yupix/permission"
+    ));
+    Mock::given(method("GET"))
+        .and(path(permission.clone()))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fx.mock.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(permission))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "permission": "write" })))
+        .with_priority(2)
+        .mount(&fx.mock.server)
+        .await;
+    let event = fx.pull_request("opened", "feat", false, false);
+    assert_eq!(fx.post("pull_request", &event, Some(SECRET)).await, 200);
+    let job = queued_jobs(&fx.app, fx.tp.project_id).await.remove(0);
+    job::github_webhook::process(job, Data::new(job_state(&fx.app)))
+        .await
+        .expect("the job is deferred");
+    assert!(fx.pull_requests().await.is_empty());
+    assert_eq!(fx.task_status().await, fx.todo);
+
+    let rows = fx
+        .app
+        .state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT convert_from(job, 'UTF8') AS job, \
+                    EXTRACT(EPOCH FROM run_at - now())::float8 AS wait \
+             FROM apalis.jobs WHERE convert_from(job, 'UTF8') LIKE $1 AND run_at > now()",
+            [format!("%{}%", fx.tp.project_id).into()],
+        ))
+        .await
+        .expect("query jobs");
+    assert_eq!(rows.len(), 1);
+    let wait: f64 = rows[0].try_get("", "wait").expect("wait");
+    assert!((30.0..65.0).contains(&wait), "{wait}");
+    let deferred: String = rows[0].try_get("", "job").expect("job");
+    let deferred: Value = serde_json::from_str(&deferred).expect("decode job");
+    assert_eq!(deferred["host_retry"], 1);
+
+    job::github_webhook::process(
+        serde_json::from_value(deferred).expect("job"),
+        Data::new(job_state(&fx.app)),
+    )
+    .await
+    .expect("process deferred job");
+    assert_eq!(fx.task_status().await, fx.review);
+}

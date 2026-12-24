@@ -1,11 +1,16 @@
 //! TASK-611: レビュー可能な PR は実装対象のみを前方へ移す。古いイベント・再送・完了・言及は移さない。
 use crate::common::TestApp;
-use crate::forge_commit_links_integration::{insert_project, insert_status, insert_task, setup};
+use crate::forge_commit_links_integration::{
+    insert_project, insert_status, insert_task, job_state, setup,
+};
 use crate::forge_pull_request_links_integration::{
     deliver, github_mock, links, pr_payload, pr_row,
 };
 use entity::{forge_pull_request_roles, project_statuses, task_activities, tasks};
-use sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
+    PaginatorTrait, QueryFilter, Statement,
+};
 use uuid::Uuid;
 
 async fn review_status(
@@ -758,7 +763,78 @@ async fn author_without_write_permission_links_but_does_not_move_tasks() {
     app.cleanup_user(fx.owner_id).await;
 }
 
-/// 権限の答えが一時的に取れないときは何も書かずに失敗し、再試行でタスクを動かす（TASK-875）。
+/// この PR の webhook のジョブ（ペイロード, 実行までの秒数）。積み直した回数の昇順。
+/// 欄の有無も見るので、型にせず JSON のまま返す。
+async fn queued(app: &TestApp, project_id: Uuid, number: i32) -> Vec<(serde_json::Value, f64)> {
+    let mut jobs: Vec<(serde_json::Value, f64)> = app
+        .state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT convert_from(job, 'UTF8') AS job, \
+                    EXTRACT(EPOCH FROM run_at - now())::float8 AS wait \
+             FROM apalis.jobs WHERE job_type = $1 AND convert_from(job, 'UTF8') LIKE $2",
+            [
+                job::github_webhook::QUEUE_NAME.into(),
+                format!("%{project_id}%").into(),
+            ],
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let job: String = row.try_get("", "job").unwrap();
+            (
+                serde_json::from_str(&job).unwrap(),
+                row.try_get("", "wait").unwrap(),
+            )
+        })
+        .filter(|(job, _): &(serde_json::Value, f64)| job["forge_event"]["number"] == number)
+        .collect();
+    jobs.sort_by_key(|(job, _)| job["host_retry"].as_u64());
+    jobs
+}
+
+/// ジョブをワーカーと同じ関数で処理する。
+async fn process(
+    app: &TestApp,
+    job: &serde_json::Value,
+) -> Result<(), apalis::prelude::BoxDynError> {
+    job::github_webhook::process(
+        serde_json::from_value(job.clone()).unwrap(),
+        apalis::prelude::Data::new(job_state(app)),
+    )
+    .await
+}
+
+async fn pull_request_count(app: &TestApp, project_id: Uuid, number: i32) -> u64 {
+    entity::forge_pull_requests::Entity::find()
+        .filter(entity::forge_pull_requests::Column::ProjectId.eq(project_id))
+        .filter(entity::forge_pull_requests::Column::Number.eq(number))
+        .count(&app.state.db)
+        .await
+        .unwrap()
+}
+
+/// `KEY-1` をクローズする、ドラフトでない PR の `opened`
+fn ready_pull_request(
+    fx: &crate::forge_commit_links_integration::Fixture,
+    number: i32,
+) -> serde_json::Value {
+    let mut event = pr_payload(
+        fx.installation_id,
+        "opened",
+        number,
+        "feat",
+        Some(&format!("Closes {}-1", fx.key)),
+        "2026-12-01T10:00:00Z",
+    );
+    event["pull_request"]["draft"] = false.into();
+    event
+}
+
+/// 権限の API が一時的に答えないときは、何も書かずに同じジョブを遅らせて積み直し、
+/// 答えが取れたときに最初の観測として動かす（TASK-875）。
 #[tokio::test]
 #[serial_test::serial]
 async fn temporary_permission_failure_keeps_the_first_observation_for_the_retry() {
@@ -774,39 +850,194 @@ async fn temporary_permission_failure_keeps_the_first_observation_for_the_retry(
         .set_body_json(serde_json::json!({
             "message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."
         }));
-    for (seq, failure) in [
-        (1, ResponseTemplate::new(503)),
-        (2, limited),
-        (3, secondary),
+    let retry_after = ResponseTemplate::new(403).insert_header("retry-after", "600");
+    for (seq, failure, wait) in [
+        (1, ResponseTemplate::new(503), 60.0),
+        (2, limited, 60.0),
+        (3, secondary, 60.0),
+        (4, retry_after, 600.0),
     ] {
         let number = 884 + seq;
         let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await;
-        let mut event = pr_payload(
-            fx.installation_id,
-            "opened",
-            number,
-            "feat",
-            Some(&format!("Closes {}-{seq}", fx.key)),
-            "2026-12-01T10:00:00Z",
-        );
-        event["pull_request"]["draft"] = false.into();
+        let mut event = ready_pull_request(&fx, number);
+        event["pull_request"]["body"] = format!("Closes {}-{seq}", fx.key).into();
         mount_permission(&mock, "yupix", failure).await;
-        assert!(deliver(&app, &fx, &event).await.is_err(), "#{number}");
-        let rows = entity::forge_pull_requests::Entity::find()
-            .filter(entity::forge_pull_requests::Column::ProjectId.eq(fx.tp.project_id))
-            .filter(entity::forge_pull_requests::Column::Number.eq(number))
-            .all(&app.state.db)
+        deliver(&app, &fx, &event)
             .await
-            .unwrap();
-        assert!(rows.is_empty(), "#{number} は PR 行を残さない");
+            .unwrap_or_else(|e| panic!("#{number}: {e}"));
+        assert_eq!(
+            pull_request_count(&app, fx.tp.project_id, number).await,
+            0,
+            "#{number} は PR 行を残さない"
+        );
         assert!(links(&app, task).await.is_empty());
         assert_eq!(status(&app, task).await, fx.status_id);
 
+        // 積んだ後に落ちて同じ試行が 2 度走っても、続きは 1 つ
+        let original = queued(&app, fx.tp.project_id, number).await[0].0.clone();
+        process(&app, &original).await.unwrap();
+        let jobs = queued(&app, fx.tp.project_id, number).await;
+        assert_eq!(jobs.len(), 2, "#{number}");
+        let (deferred, waits) = &jobs[1];
+        assert_eq!(deferred["host_retry"], 1);
+        assert!(
+            (wait - 30.0..wait + 5.0).contains(waits),
+            "#{number}: {waits}"
+        );
+
         mock.reset().await;
         crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
-        deliver(&app, &fx, &event).await.unwrap();
+        process(&app, deferred).await.unwrap();
         assert_eq!(status(&app, task).await, review, "#{number}");
     }
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 積み直しは 6 回まで。使い切ったら、PR 行とリンクを確定して動かさない。
+/// 配信 ID の無いジョブも積み直す（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn exhausted_permission_retries_link_without_moving_tasks() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 890))
+        .await
+        .unwrap();
+    let mut job = queued(&app, fx.tp.project_id, 890).await[0].0.clone();
+    assert_eq!(queued(&app, fx.tp.project_id, 890).await.len(), 2);
+
+    job["host_retry"] = 5.into();
+    process(&app, &job).await.unwrap();
+    let jobs = queued(&app, fx.tp.project_id, 890).await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].0["host_retry"], 6);
+    assert!((1890.0..1925.0).contains(&jobs[2].1), "{}", jobs[2].1);
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 890).await, 0);
+
+    process(&app, &jobs[2].0).await.unwrap();
+    assert_eq!(queued(&app, fx.tp.project_id, 890).await.len(), 3);
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 890).await, 1);
+    assert_eq!(links(&app, task).await, [("body".to_owned(), true)]);
+    assert_eq!(status(&app, task).await, fx.status_id);
+
+    job["host_retry"] = 0.into();
+    job["delivery_id"] = serde_json::Value::Null;
+    job["forge_event"]["number"] = 891.into();
+    process(&app, &job).await.unwrap();
+    let jobs = queued(&app, fx.tp.project_id, 891).await;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].0["host_retry"], 1);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 待っている間に次のイベントが先に動かしたら、遅れて走る元のジョブは二度動かさない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_later_event_moves_the_task_once_while_the_first_one_waits() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    let mut event = ready_pull_request(&fx, 892);
+    deliver(&app, &fx, &event).await.unwrap();
+    let deferred = queued(&app, fx.tp.project_id, 892).await[1].0.clone();
+
+    mock.reset().await;
+    crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+    event["action"] = "synchronize".into();
+    event["pull_request"]["updated_at"] = "2026-12-01T10:00:30Z".into();
+    deliver(&app, &fx, &event).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
+    process(&app, &deferred).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
+    let moves = task_activities::Entity::find()
+        .filter(task_activities::Column::TaskId.eq(task))
+        .filter(task_activities::Column::EventType.eq("status_changed"))
+        .count(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(moves, 1);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 待っている間に連携先のリポジトリを切り替えたか、連携を解除して繋ぎ直したら、何も書かない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_deferred_job_of_a_replaced_github_integration_writes_nothing() {
+    use service::forge::integration::{find_github_for_project, insert_github, update_github};
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 893))
+        .await
+        .unwrap();
+    let deferred = queued(&app, fx.tp.project_id, 893).await[1].0.clone();
+    mock.reset().await;
+    crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+
+    let db = &app.state.db;
+    let row = find_github_for_project(db, fx.tp.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // 切り替えは行の id を変えない
+    let switch = async |name: &str| {
+        let written = update_github(
+            db,
+            row.id,
+            row.project_id,
+            row.installation_id,
+            &row.repo_owner,
+            name,
+            row.access_token_enc.clone(),
+            row.token_expires_at,
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, 1);
+    };
+    switch("another").await;
+    process(&app, &deferred).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 0);
+    switch(&row.repo_name).await;
+
+    entity::forge_integrations::Entity::delete_by_id(row.id)
+        .exec(db)
+        .await
+        .unwrap();
+    process(&app, &deferred).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 0);
+    let again = insert_github(
+        db,
+        row.project_id,
+        row.installation_id,
+        &row.repo_owner,
+        &row.repo_name,
+        row.access_token_enc.clone(),
+        row.token_expires_at,
+        row.created_by,
+        row.created_at,
+    )
+    .await
+    .unwrap();
+    process(&app, &deferred).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 0);
+
+    // 対照: 今の連携行のジョブなら書く
+    let mut current = deferred;
+    current["integration_id"] = again.id.to_string().into();
+    process(&app, &current).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 1);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }

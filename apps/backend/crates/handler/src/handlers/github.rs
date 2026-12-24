@@ -1573,6 +1573,7 @@ pub async fn github_webhook(
                 forge_event: forge_event.clone(),
                 // 取り直しの続きはワーカーが自分で積む
                 backfill_page: None,
+                host_retry: 0,
             })
             .collect();
 

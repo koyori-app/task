@@ -14,7 +14,7 @@ use service::forge::events::{ForgeEvent, ForgeRepo, PrAction};
 use service::forge::integration::{
     self, FORGEJO_HOST, ForgejoIntegration, GITLAB_HOST, GitlabIntegration,
 };
-use service::forge::pull_requests::PullRequestSnapshot;
+use service::forge::pull_requests::{PullRequestSnapshot, RetryAfter};
 
 use service::gitlab::commits::PushCommits;
 
@@ -37,6 +37,29 @@ pub struct GithubWebhookJob {
     /// ホストからの配信では常に `None`（このジョブが自分で積む）
     #[serde(default)]
     pub backfill_page: Option<u32>,
+    /// ホストが一時的に答えなかったために、遅らせて積み直した回数。
+    /// ホストからの配信では常に 0（このジョブが自分で積む）
+    #[serde(default)]
+    pub host_retry: u8,
+}
+
+/// ホストが答えないときに積み直すまでの待ち。合計は 63 分で、GitHub の一次レート制限の
+/// 窓（1 時間）より長い。使い切ったら、権限を聞けないものとして確定する。
+const HOST_RETRY_DELAYS: [Duration; 6] = [
+    Duration::from_secs(60),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(4 * 60),
+    Duration::from_secs(8 * 60),
+    Duration::from_secs(16 * 60),
+    Duration::from_secs(32 * 60),
+];
+
+/// `retry` 回積み直したジョブが、次に積み直すまでの待ち。使い切っていれば `None`。
+/// ホストが示した時間（`hinted`）の方が長ければ、それに従う（上限 1 時間）。
+fn host_retry_delay(retry: u8, hinted: Option<Duration>) -> Option<Duration> {
+    let delay = *HOST_RETRY_DELAYS.get(usize::from(retry))?;
+    let max = Duration::from_secs(service::github::snippets::MAX_PAUSE_SECS);
+    Some(delay.max(hinted.unwrap_or_default()).min(max))
 }
 
 pub type GithubWebhookStorage = crate::JobStorage<GithubWebhookJob>;
@@ -86,26 +109,57 @@ pub async fn enqueue_delivery(
     delivery_id: &str,
     jobs: Vec<GithubWebhookJob>,
 ) -> Result<bool, anyhow::Error> {
-    let mut tx = pool.0.begin().await?;
-    let recorded = sqlx::query(
-        "INSERT INTO forge_webhook_deliveries (id, host, host_url, delivery_id, created_at)
-         VALUES (gen_random_uuid(), $1, $2, $3, now())
-         ON CONFLICT (host, host_url, delivery_id) DO NOTHING",
+    enqueue_keyed(
+        pool,
+        host,
+        host_url,
+        Some(delivery_id),
+        jobs,
+        Duration::ZERO,
     )
-    .bind(host)
-    .bind(host_url)
-    .bind(delivery_id)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        == 1;
-    if !recorded {
-        return Ok(false);
+    .await
+}
+
+/// [`enqueue_delivery`] の中身。`key` が無ければ台帳を使わずに積む。
+/// `delay` が 0 でなければ、実行をその分だけ後ろへずらす。
+async fn enqueue_keyed(
+    pool: &crate::JobPool,
+    host: &str,
+    host_url: &str,
+    key: Option<&str>,
+    jobs: Vec<GithubWebhookJob>,
+    delay: Duration,
+) -> Result<bool, anyhow::Error> {
+    let mut tx = pool.0.begin().await?;
+    if let Some(key) = key {
+        let recorded = sqlx::query(
+            "INSERT INTO forge_webhook_deliveries (id, host, host_url, delivery_id, created_at)
+             VALUES (gen_random_uuid(), $1, $2, $3, now())
+             ON CONFLICT (host, host_url, delivery_id) DO NOTHING",
+        )
+        .bind(host)
+        .bind(host_url)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if !recorded {
+            return Ok(false);
+        }
     }
 
     let tasks = jobs
         .iter()
-        .map(|job| serde_json::to_vec(job).map(crate::new_task))
+        .map(|job| {
+            serde_json::to_vec(job).map(|job| {
+                if delay.is_zero() {
+                    crate::new_task(job)
+                } else {
+                    crate::new_task_after(job, delay)
+                }
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
     if !tasks.is_empty() {
         // storage.push はプールから別接続を取るので、同じトランザクションに入れるには直接流す
@@ -143,6 +197,47 @@ fn backfill_schedule_key(job: &GithubWebhookJob, after: &str, page: u32) -> Stri
         "backfill:{delivery}:{}:{}:{after}:{page}",
         job.integration_id, job.project_id
     )
+}
+
+/// ホストが答えなかった PR のジョブを、回数を 1 つ進めて遅らせて積み直す。
+///
+/// 積んだ後、完了の記録の前にワーカーが落ちると同じ試行がもう一度走るので、続きは台帳の鍵で
+/// 1 つに保つ。配信 ID の無いジョブは見分けられないので、鍵を使わずに積む。
+async fn defer_pull_request(
+    state: &JobState,
+    job: &GithubWebhookJob,
+    repo: &ForgeRepo,
+    delay: Duration,
+) -> Result<(), anyhow::Error> {
+    let mut next = job.clone();
+    next.host_retry += 1;
+    let host_retry = next.host_retry;
+    let key = job.delivery_id.as_deref().map(|delivery| {
+        format!(
+            "host-retry:{delivery}:{}:{}:{host_retry}",
+            job.integration_id, job.project_id
+        )
+    });
+    let scheduled = enqueue_keyed(
+        &state.pg_pool,
+        &repo.host,
+        &repo.host_url,
+        key.as_deref(),
+        vec![next],
+        // 実行時刻は秒に切り捨てて入るので、ホストが示した時刻より早くならないよう 1 秒足す
+        delay + Duration::from_secs(1),
+    )
+    .await?;
+    tracing::info!(
+        integration_id = %job.integration_id,
+        project_id = %job.project_id,
+        delivery_id = ?job.delivery_id,
+        host_retry,
+        delay_secs = delay.as_secs(),
+        scheduled,
+        "forge pull request job deferred: the host did not answer the author permission"
+    );
+    Ok(())
 }
 
 /// GitLab の受け口が積んだ配信か（`event` の前置きで見分ける。GitHub の event 名とは混ざらない）。
@@ -224,6 +319,29 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         updated_at,
     }) = &job.forge_event
     {
+        // GitHub の連携は世代を持たず、リポジトリの切り替えでは行の id も変わらない。待っている間に
+        // 解除・切り替えされていたら何も書かないよう、積み直した回では行とリポジトリを確かめる
+        if job.host_retry > 0 && generation.is_none() {
+            let connected = integration::find_github_for_project(&state.db, job.project_id)
+                .await?
+                .is_some_and(|row| {
+                    row.id == job.integration_id
+                        && row.repo_owner == repo.repo_owner
+                        && row.repo_name == repo.repo_name
+                });
+            if !connected {
+                tracing::info!(
+                    integration_id = %job.integration_id,
+                    project_id = %job.project_id,
+                    delivery_id = ?job.delivery_id,
+                    "github webhook job skipped: the integration was disconnected or replaced"
+                );
+                return Ok(());
+            }
+        }
+        let last = host_retry_delay(job.host_retry, None).is_none();
+        // 権限を聞けなかったら `Some`。中身はホストが示した待ち時間
+        let mut unavailable: Option<Option<Duration>> = None;
         let event = PullRequestSnapshot {
             title: title.clone(),
             body: body.clone(),
@@ -270,36 +388,51 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                 .await
             },
             |login| {
-                let (state, forgejo, gitlab) = (&state, &forgejo, &gitlab);
+                let (state, job, unavailable) = (&state, &job, &mut unavailable);
+                let (forgejo, gitlab) = (forgejo.as_ref(), gitlab.as_ref());
                 async move {
-                    if let Some(row) = forgejo {
-                        let client = forgejo_client(state, row)?;
-                        return Ok(service::forgejo::repositories::author_can_write(
-                            &client, repo, &login,
-                        )
-                        .await?);
+                    match author_can_write(state, job, forgejo, gitlab, repo, &login).await {
+                        Err(e) if last => {
+                            tracing::warn!(
+                                error = %e,
+                                project_id = %job.project_id,
+                                repo_owner = %repo.repo_owner,
+                                repo_name = %repo.repo_name,
+                                number = *number,
+                                login,
+                                host_retry = job.host_retry,
+                                "author permission is still unavailable after all retries; the pull request does not move tasks"
+                            );
+                            Ok(false)
+                        }
+                        Err(e) => {
+                            let hinted = e.chain().find_map(|c| c.downcast_ref::<RetryAfter>());
+                            *unavailable = Some(hinted.map(|wait| wait.0));
+                            Err(e)
+                        }
+                        answer => answer,
                     }
-                    if gitlab.is_some() {
-                        // 同じプロジェクトの MR を作れるのは Developer 以上なので、聞かなくてよい
-                        return Ok(true);
-                    }
-                    let github = state
-                        .settings
-                        .require_github_app()
-                        .map_err(|e| anyhow::anyhow!("github app settings are required: {e}"))?;
-                    service::github::client::author_can_write(
-                        &state.db,
-                        &state.http_client,
-                        github,
-                        job.project_id,
-                        repo,
-                        &login,
-                    )
-                    .await
                 }
             },
         )
-        .await?;
+        .await;
+        let applied = match applied {
+            Ok(applied) => applied,
+            Err(e) => {
+                let delay = unavailable.and_then(|hint| host_retry_delay(job.host_retry, hint));
+                let Some(delay) = delay else {
+                    return Err(e.into());
+                };
+                tracing::warn!(
+                    error = %e,
+                    project_id = %job.project_id,
+                    number,
+                    "author permission is temporarily unavailable"
+                );
+                defer_pull_request(&state, &job, repo, delay).await?;
+                return Ok(());
+            }
+        };
         // 古いイベントで共通処理を飛ばしたときも、コミット集合は現在の一覧へ同期する
         if matches!(action, PrAction::Opened | PrAction::Synchronize) {
             match &gitlab {
@@ -671,6 +804,38 @@ fn gitlab_client(
     service::gitlab::client::bot_client(settings, &row.host_url)
 }
 
+/// PR の作者がリポジトリへ write 以上かをホストに聞く。
+async fn author_can_write(
+    state: &JobState,
+    job: &GithubWebhookJob,
+    forgejo: Option<&ForgejoIntegration>,
+    gitlab: Option<&GitlabIntegration>,
+    repo: &ForgeRepo,
+    login: &str,
+) -> Result<bool, anyhow::Error> {
+    if let Some(row) = forgejo {
+        let client = forgejo_client(state, row)?;
+        return Ok(service::forgejo::repositories::author_can_write(&client, repo, login).await?);
+    }
+    if gitlab.is_some() {
+        // 同じプロジェクトの MR を作れるのは Developer 以上なので、聞かなくてよい
+        return Ok(true);
+    }
+    let github = state
+        .settings
+        .require_github_app()
+        .map_err(|e| anyhow::anyhow!("github app settings are required: {e}"))?;
+    service::github::client::author_can_write(
+        &state.db,
+        &state.http_client,
+        github,
+        job.project_id,
+        repo,
+        login,
+    )
+    .await
+}
+
 /// MR のコミット一覧を全ページ読み、中間表を一致させる。
 async fn sync_merge_request_commits(
     job: &GithubWebhookJob,
@@ -805,6 +970,7 @@ mod tests {
             delivery_id: Some("delivery".into()),
             payload: serde_json::Value::Null,
             backfill_page: None,
+            host_retry: 0,
             forge_event: Some(ForgeEvent::Push {
                 repo: ForgeRepo {
                     host: "github".into(),
@@ -835,6 +1001,7 @@ mod tests {
                 "delivery_id",
                 "event",
                 "forge_event",
+                "host_retry",
                 "integration_id",
                 "payload",
                 "project_id"
@@ -881,6 +1048,7 @@ mod tests {
             delivery_id: Some("delivery".into()),
             payload: serde_json::Value::Null,
             backfill_page: None,
+            host_retry: 0,
             forge_event: Some(ForgeEvent::PullRequest {
                 repo: ForgeRepo {
                     host: "github".into(),
@@ -951,6 +1119,7 @@ mod tests {
             delivery_id: Some("delivery".into()),
             payload: serde_json::Value::Null,
             backfill_page: None,
+            host_retry: 0,
             forge_event: Some(ForgeEvent::BranchCreated {
                 repo: ForgeRepo {
                     host: "github".into(),
@@ -980,6 +1149,7 @@ mod tests {
             delivery_id: Some("delivery".into()),
             payload: serde_json::Value::Null,
             backfill_page: None,
+            host_retry: 0,
             forge_event: Some(ForgeEvent::Issue {
                 repo: ForgeRepo {
                     host: "forgejo".into(),
@@ -1007,6 +1177,7 @@ mod tests {
             delivery_id: Some("delivery".into()),
             payload: serde_json::Value::Null,
             backfill_page: None,
+            host_retry: 0,
             forge_event: Some(ForgeEvent::Push {
                 repo: ForgeRepo {
                     host: "github".into(),
@@ -1029,6 +1200,22 @@ mod tests {
                 }],
             }),
         }
+    }
+
+    #[test]
+    fn host_retry_waits_double_and_follow_a_longer_hint_up_to_an_hour() {
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+        for (retry, wait) in [1, 2, 4, 8, 16, 32].into_iter().enumerate() {
+            assert_eq!(host_retry_delay(retry as u8, None), Some(minutes(wait)));
+        }
+        let secs = Duration::from_secs;
+        assert_eq!(host_retry_delay(6, None), None);
+        assert_eq!(host_retry_delay(6, Some(secs(60))), None);
+        assert_eq!(host_retry_delay(0, Some(secs(59))), Some(secs(60)));
+        assert_eq!(host_retry_delay(0, Some(secs(61))), Some(secs(61)));
+        assert_eq!(host_retry_delay(5, Some(secs(3600))), Some(secs(3600)));
+        assert_eq!(host_retry_delay(5, Some(secs(3601))), Some(secs(3600)));
+        assert_eq!(host_retry_delay(0, Some(secs(7200))), Some(secs(3600)));
     }
 
     /// 続きのジョブは自分が読まないコミットを運ばない。運ぶと、切り詰めが起きた push
@@ -1076,6 +1263,7 @@ mod tests {
             payload: serde_json::Value::Null,
             forge_event: None,
             backfill_page: None,
+            host_retry: 0,
         };
         assert!(is_gitlab_delivery(&job));
         for github_event in [
@@ -1103,6 +1291,7 @@ mod tests {
         }))
         .expect("deserialize legacy job");
         assert!(job.forge_event.is_none());
+        assert_eq!(job.host_retry, 0);
         assert_eq!(job.payload["action"], "opened");
     }
 }
