@@ -818,7 +818,8 @@ async fn the_delivery_id_and_event_headers_are_checked_after_the_signature() {
     for bad in [
         unique().repeat(4) + "a",
         String::new(),
-        unique().repeat(94),
+        // 繰り返しだと圧縮されて索引の行の上限（約 2.7 KB）を超えないので、乱数を並べる
+        (0..94).map(|_| unique()).collect(),
         "配信".to_owned(),
     ] {
         let len = bad.len();
