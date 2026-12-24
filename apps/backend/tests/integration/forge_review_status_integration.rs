@@ -1017,14 +1017,38 @@ async fn a_later_event_moves_the_task_once_while_the_first_one_waits() {
     app.cleanup_user(fx.owner_id).await;
 }
 
-/// 待っている間に連携先のリポジトリを切り替えたか、連携を解除して繋ぎ直したら、何も書かない（TASK-875）。
+/// 連携先を選び直す（設定画面の接続と同じ処理）。
+async fn connect_repository(
+    app: &TestApp,
+    fx: &crate::forge_commit_links_integration::Fixture,
+    repo_name: &str,
+) {
+    service::github::connection::upsert(
+        &app.state.db,
+        &app.state.http_client,
+        app.state.settings.github_app.as_ref().unwrap(),
+        fx.tp.project_id,
+        fx.owner_id,
+        fx.installation_id,
+        "acme",
+        repo_name,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+/// 待っている間に連携先のリポジトリを切り替えたか、連携を解除して繋ぎ直したら、何も書かない。
+/// 切り替えて元のリポジトリへ戻しても同じ（TASK-875）。
 #[tokio::test]
 #[serial_test::serial]
 async fn a_deferred_job_of_a_replaced_github_integration_writes_nothing() {
-    use service::forge::integration::{find_github_for_project, insert_github, update_github};
+    use service::forge::integration::find_github_for_project;
     let app = TestApp::new_with_github().await;
     let fx = setup(&app).await;
     let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
     mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
     deliver(&app, &fx, &ready_pull_request(&fx, 893))
         .await
@@ -1033,59 +1057,97 @@ async fn a_deferred_job_of_a_replaced_github_integration_writes_nothing() {
     mock.reset().await;
     crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
 
+    let writes_nothing = async |after: &str| {
+        process(&app, &deferred).await.unwrap();
+        assert_eq!(
+            pull_request_count(&app, fx.tp.project_id, 893).await,
+            0,
+            "{after}"
+        );
+        assert!(links(&app, task).await.is_empty(), "{after}");
+        assert_eq!(status(&app, task).await, fx.status_id, "{after}");
+    };
+    connect_repository(&app, &fx, "another").await;
+    writes_nothing("A→B").await;
+    connect_repository(&app, &fx, "backend").await;
+    writes_nothing("A→B→A").await;
+
     let db = &app.state.db;
     let row = find_github_for_project(db, fx.tp.project_id)
         .await
         .unwrap()
         .unwrap();
-    // 切り替えは行の id を変えない
-    let switch = async |name: &str| {
-        let written = update_github(
-            db,
-            row.id,
-            row.project_id,
-            row.installation_id,
-            &row.repo_owner,
-            name,
-            row.access_token_enc.clone(),
-            row.token_expires_at,
-        )
+    service::forge::integration::delete(db, row.id)
         .await
         .unwrap();
-        assert_eq!(written, 1);
-    };
-    switch("another").await;
-    process(&app, &deferred).await.unwrap();
-    assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 0);
-    switch(&row.repo_name).await;
-
-    entity::forge_integrations::Entity::delete_by_id(row.id)
-        .exec(db)
-        .await
-        .unwrap();
-    process(&app, &deferred).await.unwrap();
-    assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 0);
-    let again = insert_github(
-        db,
-        row.project_id,
-        row.installation_id,
-        &row.repo_owner,
-        &row.repo_name,
-        row.access_token_enc.clone(),
-        row.token_expires_at,
-        row.created_by,
-        row.created_at,
-    )
-    .await
-    .unwrap();
-    process(&app, &deferred).await.unwrap();
-    assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 0);
+    writes_nothing("解除").await;
+    connect_repository(&app, &fx, "backend").await;
+    writes_nothing("繋ぎ直し").await;
 
     // 対照: 今の連携行のジョブなら書く
-    let mut current = deferred;
+    let again = find_github_for_project(db, fx.tp.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut current = deferred.clone();
     current["integration_id"] = again.id.to_string().into();
     process(&app, &current).await.unwrap();
     assert_eq!(pull_request_count(&app, fx.tp.project_id, 893).await, 1);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 積み直していない PR のジョブも、積まれた後に連携先が切り替わっていれば、元のリポジトリへ
+/// 戻した後でも何も書かない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_queued_job_of_a_switched_github_integration_writes_nothing() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    // 受信口を通して積むだけで、まだ処理しない
+    let delivery = Uuid::new_v4().to_string();
+    let event = ready_pull_request(&fx, 895);
+    assert_eq!(
+        crate::forge_pull_request_links_integration::post_event(&app, &delivery, &event).await,
+        200
+    );
+    let job = queued(&app, fx.tp.project_id, 895).await[0].0.clone();
+    assert!(job["host_retry"].as_u64().unwrap_or(0) == 0);
+
+    connect_repository(&app, &fx, "another").await;
+    connect_repository(&app, &fx, "backend").await;
+    process(&app, &job).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 895).await, 0);
+    assert!(links(&app, task).await.is_empty());
+    assert_eq!(status(&app, task).await, fx.status_id);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 対照: 待っている間に同じリポジトリを選び直しただけなら、続きのジョブは書いて動かす（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_deferred_job_survives_reselecting_the_same_repository() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 896))
+        .await
+        .unwrap();
+    let deferred = queued(&app, fx.tp.project_id, 896).await[1].0.clone();
+    mock.reset().await;
+    crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+
+    connect_repository(&app, &fx, "backend").await;
+    process(&app, &deferred).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 896).await, 1);
+    assert_eq!(status(&app, task).await, review);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }

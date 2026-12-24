@@ -357,26 +357,22 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             );
             return Ok(());
         }
-        // GitHub の連携は世代を持たず、リポジトリの切り替えでは行の id も変わらない。待っている間に
-        // 解除・切り替えされていたら何も書かないよう、積み直した回では行とリポジトリを確かめる
-        if job.host_retry > 0 && generation.is_none() {
-            let connected = integration::find_github_for_project(&state.db, job.project_id)
-                .await?
-                .is_some_and(|row| {
-                    row.id == job.integration_id
-                        && row.repo_owner == repo.repo_owner
-                        && row.repo_name == repo.repo_name
-                });
-            if !connected {
-                tracing::info!(
-                    integration_id = %job.integration_id,
-                    project_id = %job.project_id,
-                    delivery_id = ?job.delivery_id,
-                    "github webhook job skipped: the integration was disconnected or replaced"
-                );
-                return Ok(());
-            }
-        }
+        // GitHub の連携も、解除と別のリポジトリへの切り替えで行の id（世代）が変わる
+        let generation = match generation {
+            Some(id) => id,
+            None => match integration::find_github_by_id(&state.db, job.integration_id).await? {
+                Some(row) if row.project_id == job.project_id => row.id,
+                _ => {
+                    tracing::info!(
+                        integration_id = %job.integration_id,
+                        project_id = %job.project_id,
+                        delivery_id = ?job.delivery_id,
+                        "github webhook job skipped: the integration was disconnected or replaced"
+                    );
+                    return Ok(());
+                }
+            },
+        };
         let last = host_retry_delay(job.host_retry, None).is_none();
         let event = PullRequestSnapshot {
             title: title.clone(),
@@ -398,7 +394,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             *number,
             event.clone(),
             matches!(action, PrAction::ReadyForReview | PrAction::Opened),
-            generation,
+            Some(generation),
             || async {
                 if let Some(row) = &forgejo {
                     let client = forgejo_client(&state, row)?;
@@ -472,7 +468,15 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             match &gitlab {
                 Some(row) => sync_merge_request_commits(&job, &state, row, repo, *number).await?,
                 None => {
-                    sync_pull_request_commits(&job, &state, forgejo.as_ref(), repo, *number).await?
+                    sync_pull_request_commits(
+                        &job,
+                        &state,
+                        generation,
+                        forgejo.as_ref(),
+                        repo,
+                        *number,
+                    )
+                    .await?
                 }
             }
         }
@@ -484,7 +488,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                 repo,
                 *number,
                 &event,
-                generation,
+                Some(generation),
             )
             .await?
         } else {
@@ -761,6 +765,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
 async fn sync_pull_request_commits(
     job: &GithubWebhookJob,
     state: &JobState,
+    generation: Uuid,
     forgejo: Option<&ForgejoIntegration>,
     repo: &ForgeRepo,
     number: i32,
@@ -772,7 +777,7 @@ async fn sync_pull_request_commits(
             job.project_id,
             repo,
             number,
-            Some(row.id),
+            Some(generation),
             |page| {
                 service::forgejo::commits::fetch_pull_request_commits_page(
                     &client, repo, number, page,
@@ -790,7 +795,7 @@ async fn sync_pull_request_commits(
         job.project_id,
         repo,
         number,
-        None,
+        Some(generation),
         |page| {
             service::github::commits::fetch_pull_request_commits_page(
                 &state.db,

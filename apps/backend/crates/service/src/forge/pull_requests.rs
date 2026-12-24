@@ -123,7 +123,7 @@ pub struct HostUnavailable {
 /// [`HostUnavailable`] を返し、DB や設定の失敗と見分けられるようにする。
 ///
 /// `generation` は接続の世代（`integration::hold_generation`）。その連携行がもう無ければ何も書かずに
-/// `false` を返す。世代を持たない経路（GitHub・手動リンク）は `None`。
+/// `false` を返す。世代を照合しない経路（手動リンク）は `None`。
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_pull_request<F, Fut, G, GFut>(
     db: &impl DbConn<Conn = DatabaseConnection>,

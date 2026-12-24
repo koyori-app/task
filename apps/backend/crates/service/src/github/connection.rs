@@ -13,7 +13,7 @@ use sea_orm::{
 
 use crate::forge::integration::{self, GithubIntegration, Integration};
 use crate::github::github_app;
-use entity::{forge_integrations, github_issue_links, projects, tenants};
+use entity::{forge_integrations, projects, tenants};
 
 /// インストール完了後に戻す frontend の設定ページ URL。
 /// frontend のルートは display_id / プロジェクトキー基準（`/{display_id}/projects/{key}/settings`）
@@ -41,6 +41,9 @@ pub async fn settings_redirect_url<C: DbConn>(
 }
 
 /// 連携行を作る、または付け替える。
+///
+/// 同じリポジトリの選び直しと、インストールだけの付け替えは行を書き換える。別のリポジトリへの
+/// 切り替えは行を作り直し、`created_by` / `created_at` だけを引き継ぐ。
 ///
 /// 解除（[`disconnect`]）と同じ installation_id キーの advisory lock を
 /// 取ってから書き込む。解除側が「共有判定 → アンインストール → 行削除」を行う間に
@@ -124,24 +127,10 @@ pub async fn upsert<C: DbConn<Conn: TransactionTrait>>(
             auth_core::crypto::encrypt_token(&github.github_token_encryption_key, &access.token)
                 .map_err(AppError::Internal)?;
 
-        if let Some(model) = existing {
-            // 再連携: created_by / created_at は変更しない
-            let repo_changed = model.repo_owner != repo_owner || model.repo_name != repo_name;
-            if repo_changed {
-                // 旧リポジトリの Issue に紐づくリンクを残すと、書き戻しや再インポートが
-                // 新リポジトリの同番号 Issue を上書きする。連携先変更と同一トランザクションで消す。
-                // 消す前に ID 順で取る（書き戻しの一括の要求と取る順を揃え、デッドロックしないため）。
-                common::db::execute_bound(
-                    &txn,
-                    "SELECT id FROM github_issue_links WHERE project_id = $1 ORDER BY id FOR UPDATE",
-                    vec![project_id.into()],
-                )
-                .await?;
-                github_issue_links::Entity::delete_many()
-                    .filter(github_issue_links::Column::ProjectId.eq(project_id))
-                    .exec(&txn)
-                    .await?;
-            }
+        let same_repo = existing
+            .as_ref()
+            .is_some_and(|row| row.repo_owner == repo_owner && row.repo_name == repo_name);
+        if let Some(model) = existing.as_ref().filter(|_| same_repo) {
             integration::update_github(
                 &txn,
                 model.id,
@@ -154,6 +143,16 @@ pub async fn upsert<C: DbConn<Conn: TransactionTrait>>(
             )
             .await?;
         } else {
+            // 別のリポジトリへの切り替えは行を作り直し、`id`（接続の世代）を変える。前に積まれた
+            // ジョブは世代の行が無いので何も書かない。旧リポジトリの Issue のリンクも行と一緒に消える
+            // （残すと、書き戻しや再インポートが新リポジトリの同番号 Issue を上書きする）。
+            let (created_by, created_at) = match &existing {
+                Some(previous) => {
+                    integration::delete(&txn, previous.id).await?;
+                    (previous.created_by, previous.created_at)
+                }
+                None => (user_id, now.into()),
+            };
             // 同時の接続（ほかのホストを含む）とは project_id の UNIQUE で 1 本だけが通る
             integration::insert_github(
                 &txn,
@@ -163,8 +162,8 @@ pub async fn upsert<C: DbConn<Conn: TransactionTrait>>(
                 repo_name,
                 token_enc,
                 access.expires_at,
-                user_id,
-                now.into(),
+                created_by,
+                created_at,
             )
             .await
             .map_err(|e| {

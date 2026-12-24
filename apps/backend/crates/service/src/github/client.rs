@@ -164,15 +164,13 @@ pub async fn author_can_write(
     let app = github_app(http, settings);
     // 秘密鍵の設定の誤りを、トークンの取得の失敗（ホストの失敗）と混ぜない
     app.app_jwt()?;
-    let token = app
+    let token = match app
         .installation_access_token(integration.installation_id)
         .await
-        .map_err(|e| HostUnavailable {
-            reason: format!("{e:#}"),
-            // forge-github は失敗の応答のヘッダーを渡さないので、待つ時間は分からない
-            retry_after: None,
-        })?
-        .token;
+    {
+        Ok(access) => access.token,
+        Err(e) => return token_failure(e),
+    };
     // login は `dependabot[bot]` のような字を含むので、1 区切りとして符号化する
     let url = format!(
         "{}/repos/{}/{}/collaborators/{}/permission",
@@ -203,6 +201,18 @@ pub async fn author_can_write(
         }
     }
     Ok(can_write)
+}
+
+/// インストールのトークンを取れなかったときの、[`author_can_write`] の答え。
+///
+/// shortcut: forge-github は失敗の応答のステータスとヘッダーを渡さないので、全部をホストの一時の
+/// 失敗とし、待つ時間も分からない。`StatusError` を持つ版に上げたら、ここで分ける
+fn token_failure(e: anyhow::Error) -> Result<bool, anyhow::Error> {
+    Err(HostUnavailable {
+        reason: format!("{e:#}"),
+        retry_after: None,
+    }
+    .into())
 }
 
 async fn read_permission(res: reqwest::Response) -> Result<bool, anyhow::Error> {
