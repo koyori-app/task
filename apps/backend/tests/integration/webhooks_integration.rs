@@ -785,16 +785,13 @@ async fn concurrent_success_and_fifth_failure_keep_webhook_active() {
         .and(header("x-task-delivery", success.id.to_string()))
         .respond_with(move |_: &wiremock::Request| {
             signal.notify_one();
-            ResponseTemplate::new(200).set_delay(Duration::from_millis(300))
+            ResponseTemplate::new(200).set_delay(Duration::from_millis(500))
         })
         .mount(&server)
         .await;
-    // 送信の間は行ロックを持たないので、二つの配信は本当に並んで送られ、結果は終わった順に書かれる。
-    // 成功が先に終わり（連続失敗数を 0 に戻す）、その後に失敗が 5 回目の打ち止めになる順を、
-    // 遅らせる長さで決める
     Mock::given(method("POST"))
         .and(header("x-task-delivery", failure.id.to_string()))
-        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_millis(1000)))
+        .respond_with(ResponseTemplate::new(500))
         .mount(&server)
         .await;
 
@@ -1566,12 +1563,9 @@ async fn a_delivery_interrupted_mid_send_is_resent_after_the_lease() {
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // 期限が来たら再び拾って再送する
-    set_next_attempt(
-        &fx,
-        row.id,
-        chrono::Utc::now() - chrono::Duration::seconds(1),
-    )
-    .await;
+    let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+    set_webhook_lease(&fx, id, Some(past)).await;
+    set_next_attempt(&fx, row.id, past).await;
     assert_eq!(
         job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
             .await
@@ -1609,4 +1603,244 @@ async fn a_result_after_the_lease_changed_hands_is_not_written() {
     assert_eq!(row.attempt, 0);
     assert!(row.next_attempt_at.is_some());
     assert_eq!(fx.webhook(id).await.failure_streak, 0);
+}
+
+// --- 同じ Webhook の配信は 1 件ずつ、別の Webhook の配信は並んで送る（TASK-783） ---
+
+/// 呼ばれた順（0 から）に `delays` だけ応答を遅らせる偽の送信先。要求が来るたびに `started` に知らせる。
+async fn delayed_target(
+    delays: Vec<Duration>,
+) -> (MockServer, Arc<Notify>, Arc<std::sync::atomic::AtomicUsize>) {
+    let server = MockServer::start().await;
+    let started = Arc::new(Notify::new());
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (signal, seen) = (started.clone(), count.clone());
+    Mock::given(method("POST"))
+        .respond_with(move |_: &wiremock::Request| {
+            let nth = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            signal.notify_one();
+            match delays.get(nth) {
+                Some(delay) => ResponseTemplate::new(200).set_delay(*delay),
+                None => ResponseTemplate::new(200),
+            }
+        })
+        .mount(&server)
+        .await;
+    (server, started, count)
+}
+
+async fn set_webhook_lease(
+    fx: &Fixture,
+    webhook_id: Uuid,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    webhooks::Entity::update_many()
+        .col_expr(
+            webhooks::Column::SendingUntil,
+            sea_orm::sea_query::Expr::value(at.map(|t| t.fixed_offset())),
+        )
+        .filter(webhooks::Column::Id.eq(webhook_id))
+        .exec(&fx.app.state.db)
+        .await
+        .expect("set webhook lease");
+}
+
+/// 同じ Webhook の二つの配信は、二つの掃き出しから同時に送られない。後から来た掃き出しは、
+/// 相手が送っている間は取らず、相手が終わった後の周回で送る。
+#[tokio::test]
+async fn deliveries_of_one_webhook_are_not_sent_at_the_same_time() {
+    let fx = setup().await;
+    let (server, started, count) = delayed_target(vec![Duration::from_secs(2)]).await;
+    let id = fx
+        .create_webhook(&server.uri(), &["task.created"], "json")
+        .await;
+    fx.create_task("一つ目").await;
+    fx.create_task("二つ目").await;
+
+    let first = spawn_sweep(&fx);
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("first delivery started");
+    let second = spawn_sweep(&fx);
+    assert_eq!(
+        second.await.expect("second task").expect("second sweep"),
+        0,
+        "同じ Webhook の別の配信は、相手のリースが切れるまで取らない"
+    );
+    assert_eq!(
+        count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "送られている配信は 1 件だけ"
+    );
+    assert!(
+        webhook_lease(&fx, id).await.is_some(),
+        "Webhook のリースが残っている"
+    );
+
+    // 先の掃き出しは、自分の周回で続けて二つ目も送る。結果は取り出した順に書かれる
+    assert_eq!(first.await.expect("first task").expect("first sweep"), 2);
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        fx.deliveries(id)
+            .await
+            .iter()
+            .all(|row| row.delivered_at.is_some())
+    );
+    assert!(
+        webhook_lease(&fx, id).await.is_none(),
+        "終われば Webhook のリースは空く"
+    );
+}
+
+async fn webhook_lease(fx: &Fixture, id: Uuid) -> Option<chrono::DateTime<chrono::Utc>> {
+    fx.webhook(id)
+        .await
+        .sending_until
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
+/// 別の Webhook の配信は、並んで送れる（一方の送信中に、もう一方が取れる）。
+#[tokio::test]
+async fn deliveries_of_different_webhooks_are_sent_in_parallel() {
+    let fx = setup().await;
+    let (server_a, started_a, _) = delayed_target(vec![Duration::from_secs(3)]).await;
+    let (server_b, started_b, _) = delayed_target(vec![Duration::from_secs(3)]).await;
+    let a = fx
+        .create_webhook(&server_a.uri(), &["task.created"], "json")
+        .await;
+    let b = fx
+        .create_webhook(&server_b.uri(), &["task.created"], "json")
+        .await;
+    fx.create_task("並んで送る").await;
+
+    let first = spawn_sweep(&fx);
+    // 先の掃き出しが、どちらの Webhook を先に取るかは決まっていない。どちらかの要求が出るのを待つ
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            _ = started_a.notified() => {}
+            _ = started_b.notified() => {}
+        }
+    })
+    .await
+    .expect("first send started");
+    let second = spawn_sweep(&fx);
+    // 二つの要求が、どちらの応答（3 秒後）も返る前に出揃えばよい。1 件ずつ直列なら、二つ目は
+    // 一つ目が済んだ後になる
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let at_start = (
+        server_a.received_requests().await.expect("requests").len(),
+        server_b.received_requests().await.expect("requests").len(),
+    );
+    assert_eq!(at_start, (1, 1), "別の Webhook の配信は並んで送られる");
+    assert!(
+        !first.is_finished() && !second.is_finished(),
+        "どちらもまだ送信の途中"
+    );
+    let (x, y) = (
+        first.await.expect("first task").expect("first sweep"),
+        second.await.expect("second task").expect("second sweep"),
+    );
+    assert_eq!(x + y, 2);
+    assert!(fx.deliveries(a).await[0].delivered_at.is_some());
+    assert!(fx.deliveries(b).await[0].delivered_at.is_some());
+}
+
+/// 落ちた配信の Webhook のリースは、期限が来れば切れて、次の掃き出しが取れる。
+#[tokio::test]
+async fn the_webhook_lease_of_a_crashed_sweep_expires() {
+    let fx = setup().await;
+    let (server, started, count) = delayed_target(vec![Duration::from_secs(8)]).await;
+    let id = fx
+        .create_webhook(&server.uri(), &["task.created"], "json")
+        .await;
+    fx.create_task("落ちる").await;
+    fx.create_task("後ろの配信").await;
+
+    let sweep = spawn_sweep(&fx);
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("delivery started");
+    sweep.abort(); // 送信の途中で落ちる
+    let _ = sweep.await;
+
+    let lease = webhook_lease(&fx, id)
+        .await
+        .expect("Webhook のリースが残っている");
+    assert!(lease > chrono::Utc::now() + chrono::Duration::seconds(60));
+    // リースの間は、同じ Webhook の配信を（別の配信も）取らない
+    assert_eq!(
+        job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+            .await
+            .expect("sweep"),
+        0
+    );
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 期限が来たら、次の掃き出しが取れて、二つとも送る
+    let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+    set_webhook_lease(&fx, id, Some(past)).await;
+    for row in fx.deliveries(id).await {
+        set_next_attempt(&fx, row.id, past).await;
+    }
+    assert_eq!(
+        job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+            .await
+            .expect("sweep"),
+        2
+    );
+    assert!(
+        fx.deliveries(id)
+            .await
+            .iter()
+            .all(|row| row.delivered_at.is_some())
+    );
+    assert!(webhook_lease(&fx, id).await.is_none());
+}
+
+/// リースが切れた後に遅れて戻った結果は、新しく取り出した側のリースを壊さない。
+#[tokio::test]
+async fn a_late_result_does_not_clear_a_newer_webhook_lease() {
+    let fx = setup().await;
+    let (server, started, _) =
+        delayed_target(vec![Duration::from_secs(2), Duration::from_secs(5)]).await;
+    let id = fx
+        .create_webhook(&server.uri(), &["task.created"], "json")
+        .await;
+    fx.create_task("遅れて戻る").await;
+    let delivery_id = fx.deliveries(id).await[0].id;
+
+    let old = spawn_sweep(&fx);
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("first send started");
+    // リースが切れたことにして、別の掃き出しが取り直す（2 回目の送信は 5 秒かかる）
+    let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+    set_webhook_lease(&fx, id, Some(past)).await;
+    set_next_attempt(&fx, delivery_id, past).await;
+    let newer = spawn_sweep(&fx);
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("second send started");
+    let newer_lease = webhook_lease(&fx, id).await.expect("新しいリース");
+
+    // 古い側の結果が戻る（2 秒後）。世代が違うので何も書かず、新しいリースも壊さない
+    assert_eq!(old.await.expect("old task").expect("old sweep"), 0);
+    assert_eq!(
+        webhook_lease(&fx, id).await,
+        Some(newer_lease),
+        "新しいリースは残る"
+    );
+    let row = fx.deliveries(id).await.remove(0);
+    assert!(row.delivered_at.is_none());
+    // 新しいリースが続く間は、同じ Webhook の配信は取れない
+    assert_eq!(
+        job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+            .await
+            .expect("sweep"),
+        0
+    );
+
+    assert_eq!(newer.await.expect("newer task").expect("newer sweep"), 1);
+    assert!(fx.deliveries(id).await[0].delivered_at.is_some());
+    assert!(webhook_lease(&fx, id).await.is_none());
 }

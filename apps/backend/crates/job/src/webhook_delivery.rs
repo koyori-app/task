@@ -6,11 +6,14 @@
 //! 1 件の配信は 3 つに分けて行い、HTTP の送信（DNS 解決を含む）の間は行ロックもトランザクションも
 //! 持たない。形は `job::notification_email` と同じ（リースを書いて外で送り、結果を短いトランザクションで確定する）。
 //!
-//! 1. 取り出す（短いトランザクション）: 配信の行を `FOR UPDATE SKIP LOCKED` で掴み、
-//!    `next_attempt_at` を [`LEASE`] 先へ進めて commit する。この値が送信権（リース）の世代になる。
-//!    期限の来た行だけが対象なので、リース中の行は他の掃き出しが拾わず、同じ配信を二重に送らない
+//! 1. 取り出す（短いトランザクション）: 配信の行と親の Webhook の行を `FOR UPDATE SKIP LOCKED` で掴み、
+//!    配信の `next_attempt_at` と Webhook の `sending_until` を同じ値（[`LEASE`] 先）へ進めて commit する。
+//!    この値が送信権（リース）の世代になる。期限の来た行だけが対象なので、リース中の配信は
+//!    他の掃き出しが拾わず、同じ配信を二重に送らない。Webhook の側にもリースがあるので、
+//!    同じ Webhook の配信は 1 件ずつしか送らない（別の Webhook の配信は並んで送る）
 //! 2. 送る（トランザクションの外）
-//! 3. 結果を書く（短いトランザクション）: 世代が取り出した時のままの間だけ書く。
+//! 3. 結果を書く（短いトランザクション）: 世代が取り出した時のままの間だけ書き、Webhook のリースも
+//!    同じ世代の時だけ空に戻す（期限が切れた後に遅れて戻った結果が、新しく取り出した側のリースを壊さない）。
 //!    送る途中でプロセスが落ちても、リースの期限が来れば再び拾われて再送される（配信は失われない）
 
 use std::net::SocketAddr;
@@ -111,7 +114,18 @@ async fn send_due(state: &JobState, project_id: Option<Uuid>) -> Result<usize, a
             ),
         );
     }
+    // 別の掃き出しが送っている最中の Webhook（リース中）の配信は、先頭の BATCH_SIZE 件を埋めて他の
+    // Webhook の配信を押し出さないよう、ここで外す（取り出しでも確かめる）
     let ids: Vec<Uuid> = pending
+        .filter(
+            webhook_deliveries::Column::WebhookId.not_in_subquery(
+                webhooks::Entity::find()
+                    .select_only()
+                    .column(webhooks::Column::Id)
+                    .filter(webhooks::Column::SendingUntil.gt(chrono::Utc::now()))
+                    .into_query(),
+            ),
+        )
         .select_only()
         .column(webhook_deliveries::Column::Id)
         .order_by_asc(webhook_deliveries::Column::NextAttemptAt)
@@ -176,19 +190,31 @@ async fn claim(state: &JobState, id: Uuid) -> Result<Option<Claim>, anyhow::Erro
         txn.commit().await?;
         return Ok(None);
     }
-    // リースは DB の時計で書き、書いた値を世代として受け取る（時刻の精度の違いで一致が外れない）
-    let row = txn
+    // 同じ Webhook を別の掃き出しが送っている間（リース中）は取らない。配信は期限のまま残り、
+    // リースが空くか切れた後の周回で拾う。リースは DB の時計で書き、書いた値を世代として受け取る
+    // （時刻の精度の違いで一致が外れない）。Webhook と配信に同じ値を書くので、世代は 1 つで足りる
+    let Some(row) = txn
         .query_one_raw(sea_orm::Statement::from_sql_and_values(
             sea_orm::DbBackend::Postgres,
-            "UPDATE webhook_deliveries
-             SET next_attempt_at = now() + make_interval(secs => $2)
-             WHERE id = $1
-             RETURNING next_attempt_at",
-            [delivery.id.into(), (LEASE.as_secs() as f64).into()],
+            "UPDATE webhooks
+             SET sending_until = now() + make_interval(secs => $2)
+             WHERE id = $1 AND (sending_until IS NULL OR sending_until <= now())
+             RETURNING sending_until",
+            [webhook.id.into(), (LEASE.as_secs() as f64).into()],
         ))
         .await?
-        .ok_or_else(|| anyhow::anyhow!("claim returned no row"))?;
-    let generation = row.try_get("", "next_attempt_at")?;
+    else {
+        return Ok(None);
+    };
+    let generation: sea_orm::prelude::DateTimeWithTimeZone = row.try_get("", "sending_until")?;
+    webhook_deliveries::Entity::update_many()
+        .col_expr(
+            webhook_deliveries::Column::NextAttemptAt,
+            Expr::value(Some(generation)),
+        )
+        .filter(webhook_deliveries::Column::Id.eq(delivery.id))
+        .exec(&txn)
+        .await?;
     txn.commit().await?;
     Ok(Some(Claim {
         delivery,
@@ -268,6 +294,17 @@ async fn finish(state: &JobState, claim: &Claim, outcome: Outcome) -> Result<boo
         warn!(delivery_id = %delivery.id, "webhook delivery lease lost; result not written");
         return Ok(false);
     }
+    // この Webhook のリースを、同じ世代の時だけ空に戻す。切れた後に別の掃き出しが取り直していれば
+    // 世代が違うので、その新しいリースは壊さない
+    webhooks::Entity::update_many()
+        .col_expr(
+            webhooks::Column::SendingUntil,
+            Expr::value(None::<chrono::DateTime<chrono::FixedOffset>>),
+        )
+        .filter(webhooks::Column::Id.eq(webhook.id))
+        .filter(webhooks::Column::SendingUntil.eq(claim.generation))
+        .exec(&txn)
+        .await?;
     if delivered {
         if webhook.failure_streak != 0 {
             webhooks::Entity::update_many()
