@@ -217,6 +217,8 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   const needsFlush = () =>
     !inFlight() &&
+    // 取り直しの前の文書を書かない。取り直しの最後に settle が予約し直す
+    !resyncing &&
     contiguous > flushedSeq &&
     !(rejected && rejected.seq >= contiguous) &&
     !!epoch &&
@@ -401,8 +403,8 @@ export function createCollabSession(options: CollabSessionOptions) {
   /** 操作がサーバーに届いた。SSE の切断・未送信の更新・状態の取り直しが残っていなければ、編集を再開する */
   function recovered(retry: () => unknown) {
     forgetRetry(retry);
-    if (snapshot.status !== 'offline' || source?.readyState !== 1) return;
-    if (pending.length > 0 || retries.has(resync)) return;
+    if (stopped() || source?.readyState !== 1) return;
+    if (pending.length > 0 || resyncing || retries.has(resync)) return;
     set({ status: 'synced' });
   }
 
@@ -480,10 +482,13 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   let resyncing: Promise<void> | null = null;
   function resync(): Promise<void> {
-    resyncing ??= doResync().finally(() => {
-      resyncing = null;
+    if (resyncing) return resyncing;
+    const run = doResync().finally(() => {
+      // 成功した doResync は自分で外す。その後に始まった取り直しを消さない
+      if (resyncing === run) resyncing = null;
     });
-    return resyncing;
+    resyncing = run;
+    return run;
   }
 
   async function doResync() {
@@ -520,8 +525,9 @@ export function createCollabSession(options: CollabSessionOptions) {
     epoch = collab.epoch;
     applyState(collab);
     retryDelay = 1000;
-    forgetRetry(resync);
-    set({ status: 'synced' });
+    // ここから先は同期で進む。取り直しは済んだので、編集の再開と flush の予約を止めない
+    resyncing = null;
+    recovered(resync);
     refreshParticipants();
     // 自分の awareness を出し直す（つなぎ直した相手に見えるように）
     awarenessDirty.add(snapshot.doc.clientID);
@@ -599,7 +605,8 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     if (disposed || snapshot.generation !== generation) return;
     if (!result) {
-      offline(retryFlush);
+      // 待つ間に保存済みと分かっていれば再送が残らないので、offline にすると戻せない
+      if (contiguous > flushedSeq) offline(retryFlush);
       return;
     }
     if (result.data) {
