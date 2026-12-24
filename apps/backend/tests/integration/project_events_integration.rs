@@ -587,3 +587,151 @@ async fn hub_ends_subscriptions_when_ping_goes_unanswered() {
         .expect("PING に応えない接続の購読は終わる");
     assert!(ended.is_none(), "{ended:?}");
 }
+
+/// 最初の接続で Redis が PSUBSCRIBE の確認を返さなくても、その SSE は期限で誤りになり、
+/// 待っていた SSE も期限 1 回分で終わる。後から来た SSE は改めてつなぎ、発行も届く。
+/// 確認を返さない Redis は、試験の内に立てる中継で作る（最初の接続だけ、PSUBSCRIBE を
+/// 送った後の応答を hub へ渡さない）。
+#[tokio::test]
+async fn hub_gives_up_when_psubscribe_is_not_confirmed_and_retries_later() {
+    use futures::StreamExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let app = TestApp::new().await;
+    let mut redis_url = reqwest::Url::parse(&app.state.settings.redis_url).expect("redis url");
+    let upstream = format!(
+        "{}:{}",
+        redis_url.host_str().expect("redis host"),
+        redis_url.port().unwrap_or(6379)
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy = listener.local_addr().expect("proxy addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_in_proxy = accepted.clone();
+    // 中継はこの試験の runtime の task で、試験が終われば消える
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let first = accepted_in_proxy.fetch_add(1, Ordering::SeqCst) == 0;
+            let server = tokio::net::TcpStream::connect(&upstream)
+                .await
+                .expect("connect redis");
+            let (mut client_read, mut client_write) = client.into_split();
+            let (mut server_read, mut server_write) = server.into_split();
+            let subscribed = Arc::new(AtomicBool::new(false));
+            let subscribed_up = subscribed.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let Ok(n) = client_read.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    if first
+                        && String::from_utf8_lossy(&buf[..n])
+                            .to_ascii_uppercase()
+                            .contains("PSUBSCRIBE")
+                    {
+                        subscribed_up.store(true, Ordering::SeqCst);
+                    }
+                    if server_write.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let Ok(n) = server_read.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    if subscribed.load(Ordering::SeqCst) {
+                        // 購読の確認を返さず、ソケットは保ったまま
+                        std::future::pending::<()>().await;
+                    }
+                    if client_write.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    redis_url.set_ip_host(proxy.ip()).expect("set host");
+    redis_url.set_port(Some(proxy.port())).expect("set port");
+    let hub = service::sse::SseHub::new(
+        common::cache::redis::RedisConnection::new(redis_url.as_str()),
+        service::sse::SseHubConfig {
+            ping_interval: Duration::from_secs(30),
+            ping_timeout: Duration::from_millis(500),
+        },
+    );
+    let project_id = Uuid::new_v4();
+
+    // 最初の SSE は確認を待ち、その間に 2 本目が錠を待つ
+    let started = std::time::Instant::now();
+    let first = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            service::project_events::subscribe(&hub, project_id)
+                .await
+                .map(|_| ())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let second = {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            service::project_events::subscribe(&hub, project_id)
+                .await
+                .map(|_| ())
+        })
+    };
+    let first = tokio::time::timeout(Duration::from_secs(3), first)
+        .await
+        .expect("確認を返さない Redis でも、期限で終わる")
+        .expect("join");
+    assert!(first.is_err(), "確認が返らなければ誤り");
+    let second = tokio::time::timeout(Duration::from_secs(3), second)
+        .await
+        .expect("錠を待っていた SSE も、期限 1 回分で終わる")
+        .expect("join");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "期限（500 ms）を重ねて待たない: {:?}",
+        started.elapsed()
+    );
+    // 錠を待っていた間に試みが失敗したので、試み直さずに誤りで終わる
+    assert!(second.is_err());
+    assert_eq!(hub.connection_generation(), 0, "まだ購読はつながっていない");
+
+    // 後から来た SSE は改めてつなぎ（中継は 2 本目の接続から素通し）、発行が届く
+    let mut stream = Box::pin(
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            service::project_events::subscribe(&hub, project_id),
+        )
+        .await
+        .expect("つなぎ直しも期限の内")
+        .expect("正しい Redis へはつながる"),
+    );
+    assert_eq!(hub.connection_generation(), 1);
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 2,
+        "新しい接続でつなぎ直した"
+    );
+    service::project_events::publish_tasks_changed(&app.state.redis_client, project_id, None)
+        .await
+        .expect("publish");
+    let event = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("発行が届く");
+    assert!(event.is_some());
+}

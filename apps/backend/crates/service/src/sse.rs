@@ -28,7 +28,8 @@ const PATTERNS: [&str; 2] = [
 pub struct SseHubConfig {
     /// 接続へ PING を送る間隔（`SSE_PUBSUB_PING_INTERVAL_SECS`）
     pub ping_interval: Duration,
-    /// PING の応答を待つ長さ（`SSE_PUBSUB_PING_TIMEOUT_SECS`）。超えたら切断として扱う
+    /// Redis の応答を待つ長さ（`SSE_PUBSUB_PING_TIMEOUT_SECS`）。PING の応答と、
+    /// 接続と購読（PSUBSCRIBE）の確認の両方に使う。超えたら切断・失敗として扱う
     pub ping_timeout: Duration,
 }
 
@@ -47,6 +48,8 @@ struct HubState {
     generation: u64,
     /// 今の世代の接続が生きているか
     up: bool,
+    /// 接続の試みが失敗した回数。錠を待つ間に他の試みが失敗したかを見分ける
+    failed_attempts: u64,
     /// チャンネルの名 → (登録した世代, 配る口)
     channels: HashMap<String, (u64, broadcast::Sender<String>)>,
 }
@@ -146,21 +149,60 @@ impl SseHub {
 
     /// Redis へつなぎ、チャンネルの型を購読し、配る役を起こす。既に生きていれば何もしない。
     async fn connect(&self) -> anyhow::Result<()> {
-        let _connecting = self.inner.connecting.lock().await;
-        if self.inner.state.lock().expect("sse hub state").up {
-            return Ok(());
-        }
-        let (mut sink, mut messages) = self
+        let failed_before = self
             .inner
-            .redis
-            .conn
-            .factory()
-            .get_async_pubsub()
-            .await?
-            .split();
-        for pattern in PATTERNS {
-            sink.psubscribe(pattern).await?;
+            .state
+            .lock()
+            .expect("sse hub state")
+            .failed_attempts;
+        let _connecting = self.inner.connecting.lock().await;
+        {
+            let state = self.inner.state.lock().expect("sse hub state");
+            if state.up {
+                return Ok(());
+            }
+            // 錠を待つ間に他の試みが期限で失敗していれば、続けて試み直さずに誤りで終わる。
+            // 試みは期限で必ず終わるので、待つのはその 1 回分までになる。後から来た要求は改めて試す
+            if state.failed_attempts != failed_before {
+                anyhow::bail!("SSE の Redis の購読をつなげなかった");
+            }
         }
+        // 接続と購読の確認に期限を設ける。Redis が確認を返さずにソケットを保つと、PSUBSCRIBE は
+        // 応答を待ち続ける（redis 1.8.4 の aio::PubSub に期限は無い）。この錠を持ったまま待つと、
+        // 後続の全ての SSE が詰まる。錠は、期限で抜けた時に放れる
+        let limit = self.inner.config.ping_timeout;
+        let established = tokio::time::timeout(limit, async {
+            let (mut sink, messages) = self
+                .inner
+                .redis
+                .conn
+                .factory()
+                .get_async_pubsub()
+                .await?
+                .split();
+            for pattern in PATTERNS {
+                sink.psubscribe(pattern).await?;
+            }
+            anyhow::Ok((sink, messages))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "SSE の Redis の購読が {limit:?} の内に確かめられなかった"
+            ))
+        });
+        let (mut sink, mut messages) = match established {
+            Ok(parts) => parts,
+            Err(error) => {
+                self.inner
+                    .state
+                    .lock()
+                    .expect("sse hub state")
+                    .failed_attempts += 1;
+                tracing::warn!(%error, "SSE の Redis の購読をつなげなかった");
+                return Err(error);
+            }
+        };
         let generation = {
             let mut state = self.inner.state.lock().expect("sse hub state");
             state.generation += 1;
@@ -339,6 +381,7 @@ mod tests {
         let mut state = HubState {
             generation: 2,
             up: true,
+            failed_attempts: 0,
             channels: HashMap::from([("a".to_string(), (1, old)), ("b".to_string(), (2, new))]),
         };
         // 古い世代の後始末が、つなぎ直した後に走っても、新しい世代を消さない
