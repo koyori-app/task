@@ -1,6 +1,14 @@
+use std::time::Duration;
+
 use crate::common::TestApp;
 use axum::http::StatusCode;
-use serde_json::Value;
+use entity::{project_custom_fields, task_custom_field_values};
+use sea_orm::sea_query::{Expr, LockType};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
 
 #[tokio::test]
 async fn custom_fields_integration_suite() {
@@ -298,4 +306,398 @@ async fn custom_fields_integration_suite() {
         !values2.iter().any(|v| v["field"]["id"] == text_id),
         "削除済みフィールドは返らない"
     );
+}
+
+/// S・M・L の select フィールドを 1 つ持つプロジェクト
+struct SizeFixture {
+    app: TestApp,
+    fields_base: String,
+    tasks_base: String,
+    status_id: String,
+    field_id: Uuid,
+}
+
+impl SizeFixture {
+    async fn new() -> Self {
+        let mut app = TestApp::new().await;
+        let user = app.insert_user(true, false).await;
+        app.login_session_no_content(&user.email, &user.password)
+            .await;
+        let tp = app.insert_tenant_project(user.id).await;
+        let base = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, tp.project_id);
+        let status = app
+            .post_json_with_session(
+                &format!("{base}/statuses"),
+                json!({"name": "Todo", "color": "#336699", "position": 0, "is_default": true}),
+            )
+            .await;
+        assert_eq!(status.status(), StatusCode::CREATED);
+        let status_id = status.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let fields_base = format!("{base}/custom-fields");
+        let field = app
+            .post_json_with_session(
+                &fields_base,
+                json!({"name": "Size", "field_type": "select", "options": size_options("sml")}),
+            )
+            .await;
+        assert_eq!(field.status(), StatusCode::CREATED);
+        let field_id = field.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        Self {
+            app,
+            fields_base,
+            tasks_base: format!("{base}/tasks"),
+            status_id,
+            field_id,
+        }
+    }
+
+    /// Size に `value` を持つタスクを作る
+    async fn task(&self, value: &str) -> Uuid {
+        let response = self
+            .app
+            .post_json_with_session(
+                &self.tasks_base,
+                json!({
+                    "title": format!("size {value}"), "status_id": self.status_id,
+                    "custom_field_values": [{"field_id": self.field_id, "value": value}]
+                }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        response.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    async fn set_value(&self, task_id: Uuid, value: Value) -> StatusCode {
+        self.app
+            .put_json_with_session(
+                &format!("{}/{task_id}", self.tasks_base),
+                json!({"custom_field_values": [{"field_id": self.field_id, "value": value}]}),
+            )
+            .await
+            .status()
+    }
+
+    async fn delete_task(&self, task_id: Uuid) {
+        let response = self
+            .app
+            .delete_with_session(&format!("{}/{task_id}", self.tasks_base))
+            .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+
+    fn field_path(&self) -> String {
+        format!("{}/{}", self.fields_base, self.field_id)
+    }
+
+    async fn patch_options(&self, options: Value) -> (StatusCode, Value) {
+        let response = self
+            .app
+            .patch_json_with_session(&self.field_path(), json!({ "options": options }))
+            .await;
+        (response.status(), response.json().await.unwrap())
+    }
+
+    async fn stored_options(&self) -> Value {
+        project_custom_fields::Entity::find_by_id(self.field_id)
+            .one(&self.app.state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .options
+            .unwrap()
+    }
+
+    /// `task_custom_field_values` の行の値（行が無ければ `None`）
+    async fn stored_value(&self, task_id: Uuid) -> Option<String> {
+        task_custom_field_values::Entity::find_by_id((task_id, self.field_id))
+            .one(&self.app.state.db)
+            .await
+            .unwrap()
+            .and_then(|row| row.value)
+    }
+}
+
+/// `"sm"` → `[{"label":"S","value":"s"},{"label":"M","value":"m"}]`
+fn size_options(values: &str) -> Value {
+    values
+        .chars()
+        .map(|c| json!({"label": c.to_uppercase().to_string(), "value": c.to_string()}))
+        .collect()
+}
+
+#[tokio::test]
+async fn removing_a_used_select_option_is_rejected_with_counts() {
+    let fx = SizeFixture::new().await;
+    let task = fx.task("m").await;
+
+    let (status, body) = fx.patch_options(size_options("sl")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["message"], "使用中の選択肢は外せません（M: 1 件）");
+    assert_eq!(fx.stored_options().await, size_options("sml"));
+    assert_eq!(fx.stored_value(task).await.as_deref(), Some("m"));
+
+    // 同じ要求のほかの変更も書かれない
+    let response = fx
+        .app
+        .patch_json_with_session(
+            &fx.field_path(),
+            json!({"name": "Renamed", "options": size_options("sl")}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let field = project_custom_fields::Entity::find_by_id(fx.field_id)
+        .one(&fx.app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(field.name, "Size");
+}
+
+#[tokio::test]
+async fn unused_options_labels_and_order_can_change_while_another_option_is_used() {
+    let fx = SizeFixture::new().await;
+    let task = fx.task("m").await;
+
+    // 使われていない s を外し、x を足す
+    let (status, _) = fx.patch_options(size_options("mlx")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fx.stored_options().await, size_options("mlx"));
+
+    // 並べ替え
+    let (status, _) = fx.patch_options(size_options("xlm")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fx.stored_options().await, size_options("xlm"));
+
+    // 使用中の選択肢の label だけの変更
+    let (status, _) = fx
+        .patch_options(json!([{"label": "Medium", "value": "m"}]))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let task: Value = fx
+        .app
+        .get_with_session(&format!("{}/{task}", fx.tasks_base))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(task["custom_field_values"][0]["value"], "m");
+    assert_eq!(task["custom_field_values"][0]["display_value"], "Medium");
+}
+
+#[tokio::test]
+async fn option_can_be_removed_after_the_value_is_cleared() {
+    let fx = SizeFixture::new().await;
+    let task = fx.task("m").await;
+    assert_eq!(fx.set_value(task, Value::Null).await, StatusCode::OK);
+
+    let (status, _) = fx.patch_options(size_options("sl")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fx.set_value(task, json!("m")).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(fx.stored_value(task).await, None);
+}
+
+#[tokio::test]
+async fn removing_an_option_purges_values_of_deleted_tasks_only() {
+    let fx = SizeFixture::new().await;
+    let deleted_m = fx.task("m").await;
+    let deleted_l = fx.task("l").await;
+    let live_s = fx.task("s").await;
+    fx.delete_task(deleted_m).await;
+    fx.delete_task(deleted_l).await;
+    assert_eq!(fx.stored_value(deleted_m).await.as_deref(), Some("m"));
+
+    let (status, _) = fx.patch_options(size_options("sl")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fx.stored_value(deleted_m).await, None);
+    assert_eq!(fx.stored_value(deleted_l).await.as_deref(), Some("l"));
+    assert_eq!(fx.stored_value(live_s).await.as_deref(), Some("s"));
+}
+
+#[tokio::test]
+async fn rejection_lists_every_used_option_in_the_previous_order() {
+    let fx = SizeFixture::new().await;
+    fx.task("l").await;
+    fx.task("m").await;
+    fx.task("m").await;
+
+    let (status, body) = fx.patch_options(size_options("s")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        body["message"],
+        "使用中の選択肢は外せません（M: 2 件、L: 1 件）"
+    );
+
+    // 使用中の選択肢を残せば、未使用の s は外せる
+    let (status, _) = fx.patch_options(size_options("ml")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn duplicate_name_conflict_is_distinct_from_option_in_use() {
+    let fx = SizeFixture::new().await;
+    let other = fx
+        .app
+        .post_json_with_session(
+            &fx.fields_base,
+            json!({"name": "Note", "field_type": "text"}),
+        )
+        .await;
+    assert_eq!(other.status(), StatusCode::CREATED);
+
+    let response = fx
+        .app
+        .patch_json_with_session(&fx.field_path(), json!({"name": "Note"}))
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = response.json().await.unwrap();
+    assert!(
+        !body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("使用中の選択肢は外せません")
+    );
+}
+
+async fn backend_pid<C: ConnectionTrait>(conn: &C) -> i32 {
+    conn.query_one_raw(sea_orm::Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT pg_backend_pid() AS pid",
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get::<i32>("", "pid")
+    .unwrap()
+}
+
+/// `pid` の接続を待っているセッションが現れるまで待つ
+async fn wait_blocked_by(app: &TestApp, pid: i32) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = app
+                .state
+                .db
+                .query_one_raw(sea_orm::Statement::from_sql_and_values(
+                    sea_orm::DatabaseBackend::Postgres,
+                    "SELECT COUNT(*)::bigint AS n FROM pg_stat_activity \
+                     WHERE $1 = ANY(pg_blocking_pids(pid))",
+                    [pid.into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            if row.try_get::<i64>("", "n").unwrap() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("blocked on the custom field row");
+}
+
+/// 値の書き込みが定義の行を持つ間、選択肢を外す更新は待ち、書かれた値を見て 409 になる
+#[tokio::test]
+async fn removing_an_option_waits_for_a_concurrent_value_write() {
+    let fx = SizeFixture::new().await;
+    let task = fx.task("s").await;
+    let holder = fx.app.state.db.begin().await.unwrap();
+    project_custom_fields::Entity::find_by_id(fx.field_id)
+        .lock(LockType::Share)
+        .one(&holder)
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = backend_pid(&holder).await;
+    let request = fx
+        .app
+        .session_client()
+        .patch(format!("{}{}", fx.app.base_url(), fx.field_path()))
+        .json(&json!({"options": size_options("sl")}));
+    let removing = tokio::spawn(async move { request.send().await.unwrap() });
+    wait_blocked_by(&fx.app, pid).await;
+
+    task_custom_field_values::Entity::update_many()
+        .col_expr(task_custom_field_values::Column::Value, Expr::value("m"))
+        .filter(task_custom_field_values::Column::TaskId.eq(task))
+        .exec(&holder)
+        .await
+        .unwrap();
+    holder.commit().await.unwrap();
+
+    let response = tokio::time::timeout(Duration::from_secs(10), removing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(fx.stored_options().await, size_options("sml"));
+    assert_eq!(fx.stored_value(task).await.as_deref(), Some("m"));
+}
+
+/// 定義の更新が行を持つ間、値の書き込みは待ち、外された選択肢なら 400 になる。
+/// `clear_parent` は SERIALIZABLE の経路（40001 のやり直し）を通す
+async fn value_write_waits_for_a_concurrent_option_removal(clear_parent: bool) {
+    let fx = SizeFixture::new().await;
+    let task = fx.task("s").await;
+    assert_eq!(fx.set_value(task, Value::Null).await, StatusCode::OK);
+    let holder = fx.app.state.db.begin().await.unwrap();
+    project_custom_fields::Entity::find_by_id(fx.field_id)
+        .lock(LockType::Update)
+        .one(&holder)
+        .await
+        .unwrap()
+        .unwrap();
+    let pid = backend_pid(&holder).await;
+    let request = fx
+        .app
+        .session_client()
+        .put(format!("{}{}/{task}", fx.app.base_url(), fx.tasks_base))
+        .json(&json!({
+            "clear_parent_task_id": clear_parent,
+            "custom_field_values": [{"field_id": fx.field_id, "value": "m"}]
+        }));
+    let writing = tokio::spawn(async move { request.send().await.unwrap() });
+    wait_blocked_by(&fx.app, pid).await;
+
+    project_custom_fields::Entity::update_many()
+        .col_expr(
+            project_custom_fields::Column::Options,
+            Expr::value(size_options("sl")),
+        )
+        .filter(project_custom_fields::Column::Id.eq(fx.field_id))
+        .exec(&holder)
+        .await
+        .unwrap();
+    holder.commit().await.unwrap();
+
+    let response = tokio::time::timeout(Duration::from_secs(10), writing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(fx.stored_value(task).await, None);
+}
+
+#[tokio::test]
+async fn value_write_waits_for_a_concurrent_option_removal_read_committed() {
+    value_write_waits_for_a_concurrent_option_removal(false).await;
+}
+
+#[tokio::test]
+async fn value_write_waits_for_a_concurrent_option_removal_serializable() {
+    value_write_waits_for_a_concurrent_option_removal(true).await;
 }

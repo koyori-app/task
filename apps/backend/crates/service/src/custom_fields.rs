@@ -3,17 +3,23 @@ use crate::error::AppError;
 // DTO 型（CustomFieldDefinitionSummary 等）は payload 側へ移動済み。ここはロジックのみ。
 use chrono::NaiveDate;
 use common::ids::ProjectId;
-use entity::{project_custom_fields, task_custom_field_values};
+use entity::{project_custom_fields, task_custom_field_values, tasks};
 use payload::custom_fields::{
     CreateCustomFieldRequest, CustomFieldDefinitionSummary, CustomFieldValueInput,
     TaskCustomFieldValueResponse, UpdateCustomFieldRequest,
 };
+use sea_orm::sea_query::{LockType, Query};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, prelude::Uuid,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait,
+    DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    prelude::Uuid,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+
+/// 使用中の選択肢を外す更新の 409 の文言の先頭。画面が名前の重複の 409 と見分けるのに使う
+/// （`custom-field-types.ts` の `OPTION_IN_USE_PREFIX`）
+const OPTION_IN_USE_MESSAGE: &str = "使用中の選択肢は外せません";
 
 pub fn validate_select_options(options: &Option<Value>) -> Result<(), AppError> {
     let Some(options) = options else {
@@ -184,6 +190,7 @@ pub async fn load_tasks_custom_field_values<C: ConnectionTrait>(
 /// カスタムフィールド値を upsert する。
 /// **必ずトランザクション内で呼ぶこと。** 複数行を個別に INSERT/UPDATE/DELETE するため、
 /// トランザクション外で呼ぶと並行リクエストで中途半端な状態が残るリスクがある。
+/// 定義の行は `FOR SHARE` で持つ。検証してから書き終えるまでに選択肢が外されないようにする。
 pub async fn upsert_task_custom_field_values<C: ConnectionTrait>(
     db: &C,
     project_id: Uuid,
@@ -201,6 +208,7 @@ pub async fn upsert_task_custom_field_values<C: ConnectionTrait>(
     let fields = project_custom_fields::Entity::find()
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))
         .filter(project_custom_fields::Column::Id.is_in(field_ids))
+        .lock(LockType::Share)
         .all(db)
         .await?;
     if fields.len() != unique_ids.len() {
@@ -339,21 +347,94 @@ pub async fn create_custom_field<C: DbConn>(
     .await?)
 }
 
-pub async fn update_custom_field<C: DbConn>(
+/// 外す選択肢（`removed`）を生きているタスクが使っていれば 409 にする。使われていなければ、
+/// 削除済みのタスクに残る値を消す。定義の行を `FOR UPDATE` で持ったトランザクションで呼ぶ
+async fn ensure_removed_options_unused<C: ConnectionTrait>(
     db: &C,
+    field_id: Uuid,
+    removed: &[(&str, &str)],
+) -> Result<(), AppError> {
+    let holds_removed = Condition::all()
+        .add(task_custom_field_values::Column::FieldId.eq(field_id))
+        .add(
+            task_custom_field_values::Column::Value.is_in(removed.iter().map(|(value, _)| *value)),
+        );
+    let counts: HashMap<String, i64> = task_custom_field_values::Entity::find()
+        .filter(holds_removed.clone())
+        .filter(
+            task_custom_field_values::Column::TaskId.in_subquery(
+                Query::select()
+                    .column(tasks::Column::Id)
+                    .from(tasks::Entity)
+                    .and_where(tasks::Column::DeletedAt.is_null())
+                    .to_owned(),
+            ),
+        )
+        .select_only()
+        .column(task_custom_field_values::Column::Value)
+        .column_as(task_custom_field_values::Column::TaskId.count(), "count")
+        .group_by(task_custom_field_values::Column::Value)
+        .into_tuple()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect();
+    if !counts.is_empty() {
+        let used: Vec<String> = removed
+            .iter()
+            .filter_map(|(value, label)| Some(format!("{label}: {} 件", counts.get(*value)?)))
+            .collect();
+        return Err(AppError::ConflictDetail(format!(
+            "{OPTION_IN_USE_MESSAGE}（{}）",
+            used.join("、")
+        )));
+    }
+    task_custom_field_values::Entity::delete_many()
+        .filter(holds_removed)
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+/// `options` の `(value, label)` を並び順に返す
+fn option_pairs(options: Option<&Value>) -> Vec<(&str, &str)> {
+    options
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|option| {
+            let value = option.get("value")?.as_str()?;
+            let label = option.get("label").and_then(Value::as_str);
+            Some((value, label.unwrap_or(value)))
+        })
+        .collect()
+}
+
+pub async fn update_custom_field(
+    db: &impl DbConn<Conn = DatabaseConnection>,
     project_id: ProjectId,
     field_id: Uuid,
     payload: UpdateCustomFieldRequest,
 ) -> Result<project_custom_fields::Model, AppError> {
-    let db = db.conn();
+    let txn = db.conn().begin().await?;
     let field = project_custom_fields::Entity::find_by_id(field_id)
         .filter(project_custom_fields::Column::ProjectId.eq(project_id))
-        .one(db)
+        .lock(LockType::Update)
+        .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
     if let Some(ref options) = payload.options {
         if field.field_type == project_custom_fields::CustomFieldType::Select {
             validate_select_options(&Some(options.clone()))?;
+            let kept: HashSet<&str> = option_pairs(Some(options))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect();
+            let mut removed = option_pairs(field.options.as_ref());
+            removed.retain(|(value, _)| !kept.contains(value));
+            if !removed.is_empty() {
+                ensure_removed_options_unused(&txn, field.id, &removed).await?;
+            }
         } else {
             return Err(AppError::BadRequest);
         }
@@ -371,7 +452,9 @@ pub async fn update_custom_field<C: DbConn>(
     if let Some(position) = payload.position {
         active.position = Set(position);
     }
-    Ok(active.update(db).await?)
+    let updated = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(updated)
 }
 
 pub async fn delete_custom_field<C: DbConn>(
