@@ -36,7 +36,7 @@ sidebar:
 | フィールド | 必須 | 内容 |
 |---|---|---|
 | `file` | 必須 | ファイルのバイナリ |
-| `name` | 任意 | 表示名。省略時は元ファイル名で、どちらも無ければ `400` |
+| `name` | 任意 | 表示名。省略時は元ファイル名で、どちらも無ければ `400`。[名前の決まり](#名前の決まり)に合わなければ `400` |
 | `folder_id` | 任意 | アップロード先フォルダの UUID |
 
 処理と制限の規則は次のとおりである。
@@ -48,6 +48,7 @@ sidebar:
 - リクエスト本文全体には、multipart の境界とヘッダーの分として 64 KiB を足した上限を掛ける
 - MIME タイプは全種類を許可する
 - 空ファイル、`file` パートなし、`file` パートが 2 つ以上は `400 Bad Request` を返す
+- `name` と元ファイル名は、どちらも[名前の決まり](#名前の決まり)で検める。`name` を付けても、元ファイル名が決まりに合わなければ `400` を返す
 
 S3 では次の順に処理する。
 
@@ -60,6 +61,17 @@ S3 では次の順に処理する。
 ### 名前の変更と移動
 
 `PATCH /v1/tenants/{tenant_id}/drive/files/{id}` は `name` で名前を変更し、`folder_id` に UUID を渡すとそのフォルダへ移動する。`folder_id` の省略は配置を維持し、明示的な `null` はドライブ直下へ移動する。移動元・移動先の権限が必要で、移動に合わせて `project_id` も更新する。
+`name` が[名前の決まり](#名前の決まり)に合わなければ `400` を返す。
+
+### 名前の決まり
+
+ファイル名とフォルダ名は、アップロード・ファイルの名前の変更・フォルダの作成と名前の変更で、同じ規則で検める。合わなければ `400` を返す。
+
+- 空ではない
+- 255 字（Unicode の字の数）以下である。多くの OS のファイル名の上限に合わせ、ダウンロードやデスクトップ同期でもそのまま使える長さに留める
+- 制御の字（C0 の改行とタブ、DEL、C1）を含まない
+
+この決まりより前に保存された名前は書き換えない。配信の `Content-Disposition` で制御の字を置き換えるので、そのまま取得できる。名前を変えるときは決まりに合う名前にする。
 
 ### 本文の更新
 
@@ -99,6 +111,14 @@ S3 では次の順に処理する。
 
 - `Content-Type` を `mime_type` から設定する
 - `Content-Disposition: attachment` を常に設定し、ブラウザ上で同一オリジンのコンテンツとして実行させない
+- `Content-Disposition` の名前は、[RFC 6266 の Disposition Parameter: 'Filename'](https://www.rfc-editor.org/rfc/rfc6266#section-4.3) の形で `filename` と `filename*` の両方に入れる。`filename*` を解する受け手はそちらを使い、解さない受け手は `filename` を使う
+  - `filename` は ASCII に落とした名前の quoted-string である。非 ASCII の字は `_` に、`\` と `"` は前に `\` を付けて入れる
+  - `filename*` は [RFC 8187 の Parameter Value Character Encoding and Language Information](https://www.rfc-editor.org/rfc/rfc8187#section-3.2)（RFC 5987 を置き換えた物）の `UTF-8''` の形で、attr-char 以外の byte を `%XX` にする
+  - 例は `attachment; filename="__.md"; filename*=UTF-8''%E4%BB%95%E6%A7%98.md`（名前は `仕様.md`）
+  - 制御の字は、どちらでも `_` に置き換える。名前の決まりより前に保存された行も配信できる
+- `Cache-Control` を、`200` と `304` の両方に付ける
+  - 共有トークン（`?token=`）で取った本体は `private, no-store` である。トークンは URL に載るので、取り消した後に中継やブラウザのキャッシュから読めないようにする
+  - それ以外（セッション・PAT）で取った本体は `private, no-cache` である。共有キャッシュには保存させず、ブラウザには保存を許すが、使う前に必ず `ETag` で再検証させる。認可は `ETag` の判定より先に行うので、権限を外された後の再検証は `403` になる
 - API 共通ミドルウェアが `X-Content-Type-Options: nosniff` を全応答に設定し、宣言した `Content-Type` 以外への MIME sniffing を禁止する
 - ストレージバックエンドの `get_stream()` でストリーミング配信し、メモリに全展開しない
 - `ETag`（`DriveFile.etag` と同じ値）と `Last-Modified`（`updated_at` を RFC 7231 の HTTP-date で秒精度）を付ける

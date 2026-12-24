@@ -358,6 +358,7 @@ pub async fn create_uploaded<C: DbConn<Conn: TransactionTrait>>(
     {
         return Err(AppError::ContentTooLarge);
     }
+    crate::drive::validate_entry_name(&name)?;
     let model = drive_files::ActiveModel {
         id: Set(file_id),
         name: Set(name),
@@ -408,6 +409,7 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     let mut active: drive_files::ActiveModel = file.into();
 
     if let Some(name) = payload.name {
+        crate::drive::validate_entry_name(&name)?;
         active.name = Set(name);
     }
 

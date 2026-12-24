@@ -239,6 +239,7 @@ pub async fn create<C: DbConn<Conn: TransactionTrait>>(
     user_id: Uuid,
     payload: CreateFolderRequest,
 ) -> Result<drive_folders::Model, AppError> {
+    crate::drive::validate_entry_name(&payload.name)?;
     let db = db.conn();
     // 親の project_id を継承する。継承しないと、プロジェクトフォルダの下に作った
     // フォルダとその中のファイルがテナント一般ファイル扱いになり、プロジェクトの
@@ -283,10 +284,8 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
         // 変更が無いなら読むだけ。ロックを取る必要も無い
         return find_in_tenant(db, tenant_id, folder_id).await;
     }
-    if let Some(name) = &payload.name
-        && name.is_empty()
-    {
-        return Err(AppError::BadRequest);
+    if let Some(name) = &payload.name {
+        crate::drive::validate_entry_name(name)?;
     }
 
     // 読みも ACL 検査も書き込みと同じトランザクションに入れ、テナントの Drive を
