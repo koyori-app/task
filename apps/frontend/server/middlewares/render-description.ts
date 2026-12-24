@@ -39,6 +39,8 @@
  */
 import { Elysia, t } from 'elysia';
 
+import { codePointLength } from '@/lib/code-points';
+
 import { API_BASE } from '../api-base';
 import { renderBatch, renderOne, SCOPE_RE, type RenderInput } from './render-batch';
 
@@ -147,7 +149,8 @@ export const renderDescriptionPlugin = new Elysia()
     PATH,
     async ({ body, status }) => {
       if (body.items) {
-        const total = body.items.reduce((sum, item) => sum + item.description.length, 0);
+        // backend のコメントの上限（MAX_COMMENT_LEN）と同じく code point で数える
+        const total = body.items.reduce((sum, item) => sum + codePointLength(item.description), 0);
         if (total > MAX_DESCRIPTION_LENGTH) return status(413, 'Payload Too Large');
         return { items: await renderBatch(body.items as RenderInput[]) };
       }
@@ -183,11 +186,12 @@ export const renderDescriptionPlugin = new Elysia()
         // 説明文の印から札の字を引く表（API の `mentions`）。札は表の名前を text として描くだけで、
         // 権限の境は動かない（表は呼び出し側が既に API から受け取った物）。件数と名前の長さは有界にする
         mentions: t.Optional(mentionsSchema(false)),
-        // まとめて描く形。各要素も単発と同じ字種・長さで縛る
+        // まとめて描く形。各要素も単発と同じ字種で縛る
         items: t.Optional(
           t.Array(
             t.Object({
-              description: t.String({ maxLength: MAX_DESCRIPTION_LENGTH }),
+              // 長さは handler が合計で見る（スキーマの maxLength は UTF-16 単位で数える）
+              description: t.String(),
               // 字種と長さは handler で見る（不正な要素だけをプレーン表示にする）
               scope: t.String(),
               profile: t.Optional(t.Literal('comment')),

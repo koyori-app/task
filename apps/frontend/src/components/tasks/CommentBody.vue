@@ -4,6 +4,7 @@ import { computed, ref } from 'vue';
 import TaskRefHoverCard from '@/components/tasks/TaskRefHoverCard.vue';
 import { hasTaskRefCards } from '@/lib/task-ref-card';
 import MentionHoverCard from '@/components/tasks/MentionHoverCard.vue';
+import { codePointLength } from '@/lib/code-points';
 import type { MentionTable } from '@/lib/comment-mention';
 import { lookup, toPlainText } from '@/lib/comment-mention';
 import { hasMentionCards } from '@/lib/mention-card';
@@ -41,8 +42,8 @@ const props = defineProps<{
 /**
  * 描画する本文の長さの上限（説明文の +data.ts の MAX_DESCRIPTION_LENGTH と同値。GitHub issue 本文の上限）。
  * 描画の CPU もキャッシュのメモリも本文長に比例する。backend の `payload::task_comments::MAX_COMMENT_LEN`
- * と同じ値。backend が上限を持つ前の長い本文と、UTF-16 では上限を超える本文（backend は code point で
- * 数える）への守りとして残し、超える本文は描かず素の文字へ倒す（保存は無傷）。
+ * と同じ値で、同じく code point で数える。backend が上限を持つ前の長い本文への守りとして残し、
+ * 超える本文は描かず素の文字へ倒す（保存は無傷）。
  */
 const MAX_RENDER_LENGTH = 65_536;
 
@@ -51,7 +52,7 @@ const bodyEl = ref<HTMLElement | null>(null);
 const plainBody = computed(() => toPlainText(props.body, (id) => lookup(props.mentions ?? {}, id)));
 
 const html = useRenderedComment(() => {
-  if (props.body.length > MAX_RENDER_LENGTH) return null;
+  if (codePointLength(props.body) > MAX_RENDER_LENGTH) return null;
   return {
     description: props.body,
     scope: `comment-${props.commentId}`,

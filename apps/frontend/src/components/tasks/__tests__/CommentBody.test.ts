@@ -130,6 +130,14 @@ describe('CommentBody', () => {
     expect(wrapper.get('[data-comment-body]').text().startsWith('# 長い')).toBe(true);
   });
 
+  it('UTF-16 では 65536 を超えても、65536 文字以内の絵文字の本文は描く', async () => {
+    const body = `**${'😀'.repeat(32_768)}**`;
+    const wrapper = mount(CommentBody, { props: { body, commentId: 'comment-7' } });
+    await waitForKfm(wrapper);
+
+    expect(wrapper.find('strong').exists()).toBe(true);
+  }, 30_000);
+
   it('札にアバターを置かず、字は label の span に入る', async () => {
     const wrapper = mount(CommentBody, {
       props: {
