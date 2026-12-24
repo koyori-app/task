@@ -17,6 +17,8 @@ export const MY_INVITATIONS_PATH = '/v1/invitations' as const;
 const MY_INVITATIONS_PAGE_SIZE = 20;
 const TENANT_AUDIT_LOGS_PATH = '/v1/tenants/{tenant_id}/audit-logs' as const;
 const TENANT_AUDIT_LOGS_PAGE_SIZE = 50;
+export const TENANT_INVITATIONS_PATH = '/v1/tenants/{tenant_id}/invitations' as const;
+const TENANT_INVITATIONS_PAGE_SIZE = 20;
 
 export const LIST_PROJECTS_PATH = '/v1/tenants/{tenant_id}/projects' as const;
 export const TASK_SEARCH_PATH =
@@ -284,6 +286,35 @@ export function useTenantAuditLogsQuery(
       });
       if (!response.ok || !data) {
         throw Object.assign(new Error(error?.message ?? 'Audit logs unavailable'), {
+          status: response.status,
+        });
+      }
+      return data;
+    },
+    getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
+    retry: false,
+    enabled: () => toValue(options?.enabled) ?? true,
+  });
+}
+
+export function useTenantInvitationsQuery(
+  tenantId: string,
+  options?: { enabled?: MaybeRefOrGetter<boolean> },
+) {
+  const path = { tenant_id: tenantId };
+  return useInfiniteQuery({
+    queryKey: ['get', TENANT_INVITATIONS_PATH, { params: { path } }],
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam, signal }) => {
+      const { data, error, response } = await fetchClient.GET(TENANT_INVITATIONS_PATH, {
+        params: {
+          path,
+          query: { limit: TENANT_INVITATIONS_PAGE_SIZE, cursor: pageParam ?? undefined },
+        },
+        signal,
+      });
+      if (!response.ok || !data) {
+        throw Object.assign(new Error(error?.message ?? 'Tenant invitations unavailable'), {
           status: response.status,
         });
       }
