@@ -65,6 +65,7 @@ flush はクライアントが自分の文書を Markdown にして、手元の�
 - Markdown が今の本文と同じなら、ファイルを書かずに `flushed_seq` だけを進める
 - flush のたびに畳んでいない更新を状態に畳む。Markdown の長さを確かめる前に畳むので、1 MiB を超えて 413 で書けない文書でも畳まれる
 - Markdown が 1 MiB を超えた 413 は `message` が `document-too-large`、クォータの超過の 413 は `content-too-large` である。クライアントは前者を「本文に保存できない」、後者を「保存容量の上限」と出し分ける
+- 413 を受けたクライアントは同じ `seq` を自動では送り直さない。自分か他の人の新しい更新があれば flush し直す。取り直した状態が本文に書き込み済みなら、表示を保存済みに戻す
 - 書かずに終わるとき（409、認可、クォータ、追い越し）は、上げた新しいストレージキーを消す
 - サーバーは Markdown が状態と合っているかを確かめない。flush できるのは `PUT .../content` で同じファイルを書ける人だけなので、権限は広がらない。食い違った Markdown は次の編集の flush で直る
 
@@ -104,7 +105,7 @@ SSE は接続時に加えて 30 秒ごとに検査し直し、通らなければ
 
 ## 上限
 
-越えたら 413 を返し、何も保存しない。`message` は `content-too-large` で、flush の Markdown の超過だけ `document-too-large` になる。
+越えたら 413 を返し、上限を超えた更新や本文は書き込まない。flush の Markdown が超えたときも、受理済みの更新は状態に畳んで残す。`message` は `content-too-large` で、flush の Markdown の超過だけ `document-too-large` になる。
 
 | 対象 | 上限 |
 |---|---|

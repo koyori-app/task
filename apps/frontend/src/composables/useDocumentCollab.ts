@@ -210,6 +210,9 @@ export function createCollabSession(options: CollabSessionOptions) {
     set({ participants });
   }
 
+  /** flush が 413 で断られたまま（入力しても、次の flush の結果が出るまで表示を変えない） */
+  const bodyRejected = () => ['quota', 'body-too-large'].includes(snapshot.saveState);
+
   function newDoc() {
     snapshot.awareness?.destroy();
     snapshot.doc.destroy();
@@ -218,7 +221,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     doc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === REMOTE) return;
       pending.push(update);
-      if (!['quota', 'body-too-large'].includes(snapshot.saveState)) set({ saveState: 'saving' });
+      if (!bodyRejected()) set({ saveState: 'saving' });
       void pump();
     });
     awareness.on(
@@ -245,7 +248,12 @@ export function createCollabSession(options: CollabSessionOptions) {
     lastOwnSeq = 0;
     unflushedSince = null;
     clearTimeout(timers.flush);
-    Object.assign(snapshot, { doc, awareness, generation: snapshot.generation + 1 });
+    Object.assign(snapshot, {
+      doc,
+      awareness,
+      generation: snapshot.generation + 1,
+      saveState: 'saved',
+    });
     awareness.setLocalStateField('user', user);
   }
 
@@ -426,8 +434,8 @@ export function createCollabSession(options: CollabSessionOptions) {
     awarenessDirty.add(snapshot.doc.clientID);
     scheduleAwareness();
     void pump();
-    // 前の人が flush せずに閉じた分
-    if (contiguous > flushedSeq) scheduleFlush(0);
+    // 前の人が flush せずに閉じた分を書く。全部書かれていれば、残った保存の失敗の表示を戻す
+    scheduleFlush(0);
   }
 
   // ---- 送信 ----
@@ -493,7 +501,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     const seq = contiguous;
     if (seq <= flushedSeq) {
       unflushedSince = null;
-      if (snapshot.saveState === 'saving') set({ saveState: 'saved' });
+      if (snapshot.saveState !== 'saved') set({ saveState: 'saved' });
       return;
     }
     flushing = true;
@@ -538,8 +546,15 @@ export function createCollabSession(options: CollabSessionOptions) {
       return;
     }
     if (status === 413) {
-      const message = (result.error as { message?: unknown } | undefined)?.message;
-      set({ saveState: message === 'document-too-large' ? 'body-too-large' : 'quota' });
+      // 次の flush までの間隔をここから数え直す（未 flush の自分の更新が無ければ null のまま）
+      if (unflushedSince !== null) unflushedSince = performance.now();
+      // 送信待ちがあれば表示を変えない。受理の応答を見た pump が次の flush を予約する
+      if (pending.length === 0) {
+        const message = (result.error as { message?: unknown } | undefined)?.message;
+        set({ saveState: message === 'document-too-large' ? 'body-too-large' : 'quota' });
+      }
+      // 待つ間に受け取った更新のタイマーは、flushing で空振りしている。同じ seq は送り直さない
+      if (contiguous > seq || flushedSeq >= seq) scheduleFlush();
       return;
     }
     fail(status);
@@ -582,6 +597,8 @@ export function createCollabSession(options: CollabSessionOptions) {
         Y.applyUpdate(snapshot.doc, fromBase64(data), REMOTE);
       }
       markSeen(seq);
+      // 他の人が文書を縮めたかもしれない
+      if (bodyRejected()) scheduleFlush();
     });
     events.addEventListener('awareness', (event) => {
       const { data } = JSON.parse((event as MessageEvent<string>).data) as { data: string };
