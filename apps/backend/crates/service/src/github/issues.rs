@@ -79,26 +79,50 @@ pub async fn list_issues(
 pub enum Pushed {
     /// 書き込めた。応答が読めなかったときは `None`（ウォーターマークを据え置く）
     At(Option<chrono::DateTime<chrono::Utc>>),
-    /// `404` / `410` / `422` と、レート制限でない `403`。再試行しても直らない
+    /// `404` / `410`、入力の誤りと分かる `422`、レート制限でない `403`。再試行しても直らない
     Rejected(u16),
 }
 
-/// 再試行しても直らない応答か。GitHub は `403` をレート制限にも使うので、その印があれば除く。
+/// 再試行しても直らない応答か。GitHub は `403` と `422` を書き込みの制限にも使うので、
+/// その印があれば除く。
 fn is_permanent_rejection(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> bool {
+    // 秒数は使わないので、日付の形の `Retry-After` も印とみなす
+    let limited = || {
+        headers.contains_key(RETRY_AFTER)
+            || rate_limit_exhausted(headers)
+            || is_rate_limit_body(body)
+    };
     match status {
-        StatusCode::NOT_FOUND | StatusCode::GONE | StatusCode::UNPROCESSABLE_ENTITY => true,
-        StatusCode::FORBIDDEN => {
-            // 秒数は使わないので、日付の形の `Retry-After` も印とみなす
-            !(headers.contains_key(RETRY_AFTER)
-                || rate_limit_exhausted(headers)
-                || is_rate_limit_body(body))
-        }
+        StatusCode::NOT_FOUND | StatusCode::GONE => true,
+        StatusCode::FORBIDDEN => !limited(),
+        StatusCode::UNPROCESSABLE_ENTITY => !limited() && is_invalid_input_body(body),
         _ => false,
     }
 }
 
+/// `422` の本文が、入力を直さない限り通らない誤りを示すか。
+///
+/// 連続した書き込みの制限も `code: custom`（`message` は `was submitted too quickly`）の `422` で
+/// 返るので、`custom` は長さの超過だけを入力の誤りとみなし、分からないものは再試行に倒す。
+fn is_invalid_input_body(body: &[u8]) -> bool {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    json["errors"].as_array().is_some_and(|errors| {
+        errors.iter().any(|error| match error["code"].as_str() {
+            Some("missing" | "missing_field" | "invalid" | "already_exists" | "unprocessable") => {
+                true
+            }
+            Some("custom") => error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("too long")),
+            _ => false,
+        })
+    })
+}
+
 /// Issue のタイトル・本文・開閉状態を書き戻す。
-/// 恒久エラーは [`Pushed::Rejected`]、`429`・`5xx`・レート制限の `403`・通信の失敗は `Err`
+/// 恒久エラーは [`Pushed::Rejected`]、`429`・`5xx`・制限の `403` / `422`・通信の失敗は `Err`
 /// （ジョブが再試行する）。
 ///
 /// [`Pushed::At`] は書き戻し後の `updated_at`。PATCH で GitHub 側の時刻が進むため、これを
@@ -128,7 +152,7 @@ pub async fn update_issue(
     let status = res.status();
     if !status.is_success() {
         let headers = res.headers().clone();
-        // 本文を読めないまま判別すると、レート制限の 403 を恒久エラーと取り違える
+        // 本文を読めないまま判別すると、制限の 403 / 422 を恒久エラーと取り違える
         let body = res
             .bytes()
             .await
@@ -182,11 +206,21 @@ mod tests {
     fn permanent_rejections_exclude_rate_limits() {
         let archived = r#"{"message":"Repository was archived so is read-only."}"#;
         let secondary = r#"{"message":"You have exceeded a secondary rate limit."}"#;
+        let too_long = r#"{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"body","message":"body is too long (maximum is 65536 characters)"}]}"#;
+        let invalid = r#"{"message":"Validation Failed","errors":[{"resource":"Issue","code":"invalid","field":"title"}]}"#;
+        let too_quickly = r#"{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"body","message":"was submitted too quickly"}]}"#;
+        let spammed = r#"{"message":"Validation Failed, or the endpoint has been spammed."}"#;
         let retry_date = Some(("retry-after", "Wed, 21 Oct 2026 07:28:00 GMT"));
         let cases = [
             (404, None, "", true),
             (410, None, "", true),
-            (422, None, "", true),
+            (422, None, too_long, true),
+            (422, None, invalid, true),
+            (422, None, too_quickly, false),
+            (422, None, spammed, false),
+            (422, None, secondary, false),
+            (422, None, "", false),
+            (422, Some(("retry-after", "60")), too_long, false),
             (403, None, archived, true),
             (403, None, "<html>forbidden</html>", true),
             (403, Some(("x-ratelimit-remaining", "12")), archived, true),
