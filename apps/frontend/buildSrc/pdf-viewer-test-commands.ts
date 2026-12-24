@@ -126,6 +126,10 @@ type ViewerPages = {
   frames?: number;
   /** 頁ごとの「表示できませんでした」の数 */
   pageErrors?: number;
+  /** 寸法を持つ canvas がある頁の番号 */
+  drawnPages?: number[];
+  /** 断りが出ておる頁の番号 */
+  errorPages?: number[];
 };
 
 function viewerFrame(context: Parameters<BrowserCommand<[]>>[0]) {
@@ -149,6 +153,14 @@ export const inspectViewer: BrowserCommand<[]> = async (context) => {
       pixels: canvases.reduce((sum, canvas) => sum + canvas.width * canvas.height, 0),
       frames: document.querySelectorAll('.page').length,
       pageErrors: document.querySelectorAll('.page-error').length,
+      drawnPages: canvases
+        .map((canvas) => Number((canvas.closest('.page') as HTMLElement | null)?.dataset.page))
+        .filter((n) => n > 0)
+        .sort((a, b) => a - b),
+      errorPages: Array.from(document.querySelectorAll('.page-error'))
+        .map((note) => Number((note.closest('.page') as HTMLElement | null)?.dataset.page))
+        .filter((n) => n > 0)
+        .sort((a, b) => a - b),
     };
   });
   return { found: true, ...inside } satisfies ViewerPages;

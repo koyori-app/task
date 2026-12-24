@@ -12,9 +12,9 @@
  *     rendered: 一度でも描けた頁の数。failed: 描けなかった頁の数。
  *     live: いま canvas を持っておる頁の数。maxLive: その山。
  *     'done' は、見えておる頁の描きが一巡して止まった時（頁を送れば、また 'rendering' から始まる）。
- *     'error' は、文書を開けぬ時と、一頁も描けなかった時だけ。
+ *     'error' は、文書を開けぬ時と、全ての頁を試して一頁も描けなかった時だけ。
  *
- * 描き方: 頁ごとに寸法だけの枠を先に並べ、見えておる頁と前後だけに canvas を作って描く。
+ * 描き方: 頁ごとに寸法だけの枠を先に並べ、画面に入っておる頁（必ず）と前後の先読みの頁に canvas を作って描く。
  * 離れた頁の canvas は放す（寸法を 0 にして外し、pdf.js の頁の資源も cleanup する）。
  * 同時に持つ canvas の数と、一枚の canvas の画素の数に上限を置く。
  *
@@ -27,7 +27,10 @@ import * as pdfjs from './pdfjs/pdf.min.mjs';
 const MAX_PAGES = 100;
 /** 受け取る PDF の大きさの上限（親の 25 MiB の上限と同じ） */
 const MAX_BYTES = 25 * 1024 * 1024;
-/** 同時に canvas を持つ頁の数の上限。見えておる頁と前後の数頁だけを描く */
+/**
+ * 同時に canvas を持つ頁の数の上限。画面に入っておる頁は必ず描き、残りを前後の先読みの頁で埋める。
+ * 画面に入る頁がこれより多い時は、画面の頁の数まで広げる（choose の注釈）
+ */
 export const MAX_LIVE_CANVASES = 6;
 /** 一枚の canvas の画素の数の上限（4096 × 4096）。超える頁は倍率を下げて描く */
 const MAX_CANVAS_PIXELS = 4096 * 4096;
@@ -240,11 +243,45 @@ async function render(data, name) {
     }
   }
 
-  const visible = new Set();
+  /** 実際に画面に入っておる頁（先読みの幅を含まぬ） */
+  const onScreen = new Set();
+  /** 先読みの幅（PRELOAD_MARGIN）を含めて近い頁 */
+  const nearby = new Set();
   let running = false;
   let again = false;
 
-  /** 見えておる頁に近い順に、上限の数まで描き、それより離れた頁は放す */
+  /**
+   * 描く頁を選ぶ。画面に入っておる頁は必ず描き、残りの枠を、画面の中ほどに近い先読みの頁で埋める。
+   * 枠の数は MAX_LIVE_CANVASES だが、画面に入る頁がそれより多い時は、画面の頁の数まで広げる
+   * （その時は先読みをせぬ）。画面に入る頁の canvas の画素の和は、画面の面積でおおよそ抑えられる
+   * （頁が小さいほど一枚の canvas も小さい）ので、広げてもメモリの上限の意味は損なわぬ。
+   */
+  function choose() {
+    const shown = slots.filter((slot) => onScreen.has(slot.n) && slot.state !== 'failed');
+    const anchor = [...(onScreen.size ? onScreen : nearby)].sort((a, b) => a - b);
+    const center = anchor.length ? anchor[Math.floor(anchor.length / 2)] : 1;
+    const byDistance = (a, b) => Math.abs(a.n - center) - Math.abs(b.n - center);
+    const limit = Math.max(MAX_LIVE_CANVASES, shown.length);
+    const ahead = slots
+      .filter((slot) => nearby.has(slot.n) && !onScreen.has(slot.n) && slot.state !== 'failed')
+      .sort(byDistance);
+    return [...shown.sort(byDistance), ...ahead].slice(0, limit);
+  }
+
+  /**
+   * まだ一頁も描けておらぬ時に、範囲の外の頁を頭から順に一頁ずつ試す（描けた頁は次の選びで放す）。
+   * 画面の寸法で、同じ PDF の結果（error か否か）が変わらぬように
+   * @returns {Promise<boolean>} 試した頁があれば true
+   */
+  async function probeUntried() {
+    if (drawnOnce.size > 0) return false;
+    const next = slots.find((slot) => slot.state === 'idle');
+    if (!next) return false;
+    await draw(next);
+    return true;
+  }
+
+  /** 選んだ頁を、画面に入っておる頁から順に描き、選ばれなかった頁は放す */
   async function update() {
     if (running) {
       again = true;
@@ -254,58 +291,55 @@ async function render(data, name) {
     try {
       do {
         again = false;
-        const seen = [...visible].sort((a, b) => a - b);
-        const center = seen.length ? seen[Math.floor(seen.length / 2)] : 1;
-        const wanted = new Set(
-          slots
-            .filter((slot) => visible.has(slot.n) && slot.state !== 'failed')
-            .sort((a, b) => Math.abs(a.n - center) - Math.abs(b.n - center))
-            .slice(0, MAX_LIVE_CANVASES)
-            .map((slot) => slot.n),
-        );
+        const wanted = choose();
+        const keep = new Set(wanted.map((slot) => slot.n));
         for (const slot of slots) {
-          if (!wanted.has(slot.n) && slot.canvas) release(slot);
+          if (!keep.has(slot.n) && slot.canvas) release(slot);
         }
         report('rendering');
-        for (const n of [...wanted].sort((a, b) => Math.abs(a - center) - Math.abs(b - center))) {
-          const slot = slots[n - 1];
-          if (slot && slot.state === 'idle') await draw(slot);
+        for (const slot of wanted) {
+          if (slot.state === 'idle') await draw(slot);
           if (again) break;
         }
+        // 選んだ頁が一頁も描けておらぬなら、範囲の外の頁を試し、選び直す
+        if (!again && (await probeUntried())) again = true;
       } while (again);
     } finally {
       running = false;
     }
     if (
       drawnOnce.size === 0 &&
-      failed.size > 0 &&
-      slots.every((slot) => slot.state !== 'drawing')
+      slots.length > 0 &&
+      slots.every((slot) => slot.state === 'failed')
     ) {
-      // 見えておる頁が一頁も描けなかった。文書そのものを描けぬと見て、親に知らせる
-      const anyLeft = slots.some((slot) => slot.state === 'idle' && visible.has(slot.n));
-      if (!anyLeft) {
-        message.textContent = 'PDF を表示できませんでした';
-        report('error');
-        return;
-      }
+      // 全ての頁を試して、一頁も描けなかった。文書そのものを描けぬと見て、親に知らせる
+      message.textContent = 'PDF を表示できませんでした';
+      report('error');
+      return;
     }
     report('done');
   }
 
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        const n = Number(/** @type {HTMLElement} */ (entry.target).dataset.page);
-        if (entry.isIntersecting) visible.add(n);
-        else visible.delete(n);
-      }
-      void update();
-    },
-    // 根をこの文書（iframe の中の画面）に名指す。省くと最上位の画面が根になり、この iframe は
-    // 別の origin（null）ゆえ、前後に先に描く幅（rootMargin）が効かぬ
-    { root: document, rootMargin: PRELOAD_MARGIN },
-  );
-  for (const slot of slots) observer.observe(slot.frame);
+  /** @param {Set<number>} into */
+  const track = (into) => (/** @type {IntersectionObserverEntry[]} */ entries) => {
+    for (const entry of entries) {
+      const n = Number(/** @type {HTMLElement} */ (entry.target).dataset.page);
+      if (entry.isIntersecting) into.add(n);
+      else into.delete(n);
+    }
+    void update();
+  };
+  // 根はこの文書（iframe の中の画面）に名指す。省くと最上位の画面が根になり、この iframe は
+  // 別の origin（null）ゆえ、前後に先に描く幅（rootMargin）が効かぬ
+  const screenObserver = new IntersectionObserver(track(onScreen), { root: document });
+  const nearbyObserver = new IntersectionObserver(track(nearby), {
+    root: document,
+    rootMargin: PRELOAD_MARGIN,
+  });
+  for (const slot of slots) {
+    screenObserver.observe(slot.frame);
+    nearbyObserver.observe(slot.frame);
+  }
 }
 
 // 読み込めたことを親へ知らせる。親が先に listener を付けていないと取りこぼすので、

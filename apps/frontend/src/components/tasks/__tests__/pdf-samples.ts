@@ -99,6 +99,47 @@ export function brokenMiddlePagePdf(): Uint8Array {
   ]);
 }
 
+/**
+ * 横長（16:9、960 × 540）の頁を並べた PDF（既定は 30 頁）。各頁に「SLIDE <番号>」と書く。
+ * スマホの縦の画面では、頁の背が低く、一つの画面に何頁も入る
+ */
+export function widePagesPdf(count = 30): Uint8Array {
+  const objects: PdfObject[] = [
+    { dict: '<< /Type /Catalog /Pages 2 0 R >>' },
+    {
+      dict: `<< /Type /Pages /Kids [${Array.from({ length: count }, (_, i) => `${4 + i * 2} 0 R`).join(' ')}] /Count ${count} >>`,
+    },
+    { dict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>' },
+  ];
+  for (let n = 1; n <= count; n += 1) {
+    const page = 4 + (n - 1) * 2;
+    objects.push({
+      dict: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 960 540] /Contents ${page + 1} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`,
+    });
+    objects.push({ dict: '', stream: text(`BT /F1 96 Tf 60 220 Td (SLIDE ${n}) Tj ET`) });
+  }
+  return buildPdf(objects);
+}
+
+/**
+ * 3 頁（A4 縦）のうち 1 頁目だけが描けない PDF。壊し方は brokenMiddlePagePdf と同じ
+ * （1 頁目の枠が、自分を子に持つ頁の木を名乗る）。横に広く背の低い画面では、初めの範囲に 1 頁目しか入らぬ
+ */
+export function firstPageBrokenPdf(): Uint8Array {
+  const pageDict = (contents: number) =>
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents ${contents} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`;
+  return buildPdf([
+    { dict: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { dict: '<< /Type /Pages /Kids [4 0 R 5 0 R 7 0 R] /Count 3 >>' },
+    { dict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>' },
+    { dict: '<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 1 >>' },
+    { dict: pageDict(6) },
+    { dict: '', stream: text('BT /F1 72 Tf 60 700 Td (PAGE 2) Tj ET') },
+    { dict: pageDict(8) },
+    { dict: '', stream: text('BT /F1 72 Tf 60 700 Td (PAGE 3) Tj ET') },
+  ]);
+}
+
 /** 先頭だけ %PDF- で、中身は script を持つ HTML */
 export function fakePdf(): Uint8Array {
   return text(

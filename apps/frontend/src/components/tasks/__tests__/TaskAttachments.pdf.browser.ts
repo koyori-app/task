@@ -8,10 +8,12 @@ import {
   asciiPdf,
   brokenMiddlePagePdf,
   fakePdf,
+  firstPageBrokenPdf,
   japaneseCMapPdf,
   japaneseEmbeddedPdf,
   jpxPdf,
   manyPagesPdf,
+  widePagesPdf,
 } from './pdf-samples';
 
 /** buildSrc/pdf-viewer-test-commands.ts の probeViewer が返す物（project が別なので型は写す） */
@@ -38,6 +40,8 @@ type ViewerPages = {
   pixels?: number;
   frames?: number;
   pageErrors?: number;
+  drawnPages?: number[];
+  errorPages?: number[];
 };
 
 declare module 'vitest/browser' {
@@ -63,7 +67,23 @@ const MAX_LIVE_CANVASES = 6;
 
 let wrapper: VueWrapper | null = null;
 
-afterEach(() => {
+/** 試験の頁には tailwind が無く、iframe が既定の 300 × 150 のままになる。画面の寸法の試験では、
+ * プレビューの枠（ダイアログの幅と iframe の h-[75vh] w-full）を style でまねる */
+let layoutStyle: HTMLStyleElement | null = null;
+async function layoutLikeApp(width: number, height: number) {
+  await page.viewport(width, height);
+  layoutStyle = document.createElement('style');
+  layoutStyle.textContent =
+    'dialog { width: 90vw; max-width: 90vw; padding: 0; } dialog iframe { width: 100%; height: 75vh; }';
+  document.head.append(layoutStyle);
+}
+
+afterEach(async () => {
+  if (layoutStyle) {
+    layoutStyle.remove();
+    layoutStyle = null;
+    await page.viewport(414, 896);
+  }
   wrapper?.unmount();
   wrapper = null;
   vi.unstubAllGlobals();
@@ -267,6 +287,53 @@ describe('添付の PDF のプレビュー（実ブラウザ）', () => {
     expect(inside.pageErrors).toBeGreaterThanOrEqual(1);
     expect(inside.canvases).toBeGreaterThanOrEqual(1);
     expect(await inkInViewer(view)).toBeGreaterThan(300);
+    expect(view.get('dialog').text()).toContain('表示できなかったページがあります');
+  });
+
+  it('頁の背が低い PDF をスマホの縦で開いても、先頭で 1 頁目、末尾で最後の頁が描かれる', async () => {
+    await layoutLikeApp(412, 915);
+    const view = await openPreview(widePagesPdf(30));
+    await waitForDone(view);
+    expect(stateOf(view)).toBe('ready');
+    const top = await commands.inspectViewer();
+    // 画面に入っておる頁は必ず描く（先読みの範囲の中ほどに寄せて、端の頁を落とさぬ）
+    expect(top.drawnPages).toContain(1);
+    expect(top.canvases).toBeLessThanOrEqual(MAX_LIVE_CANVASES);
+
+    expect(await commands.scrollViewer(1)).toBe(true);
+    await vi.waitFor(
+      async () => {
+        const end = await commands.inspectViewer();
+        expect(end.drawnPages).toContain(30);
+        expect(finished(view)).toBe('done-ready');
+      },
+      { timeout: 10_000 },
+    );
+    const end = await commands.inspectViewer();
+    expect(end.canvases).toBeLessThanOrEqual(MAX_LIVE_CANVASES);
+    expect(numberOf(view, 'data-pdf-failed')).toBe(0);
+  });
+
+  it('1 頁目だけ描けない PDF を、初めの範囲に 1 頁目しか入らぬ画面で開いても、他の頁が見られる', async () => {
+    await layoutLikeApp(1280, 800);
+    const view = await openPreview(firstPageBrokenPdf());
+    await waitForDone(view);
+    // 範囲の外の頁も試すので、文書ごとの失敗にはならぬ
+    expect(stateOf(view)).toBe('ready');
+    expect(numberOf(view, 'data-pdf-failed')).toBeGreaterThanOrEqual(1);
+    expect(numberOf(view, 'data-pdf-rendered')).toBeGreaterThanOrEqual(1);
+    const top = await commands.inspectViewer();
+    expect(top.errorPages).toContain(1);
+
+    // 送れば 2 頁目から後が描かれる
+    expect(await commands.scrollViewer(1)).toBe(true);
+    await vi.waitFor(
+      async () => {
+        const end = await commands.inspectViewer();
+        expect((end.drawnPages ?? []).some((n) => n >= 2)).toBe(true);
+      },
+      { timeout: 10_000 },
+    );
     expect(view.get('dialog').text()).toContain('表示できなかったページがあります');
   });
 
