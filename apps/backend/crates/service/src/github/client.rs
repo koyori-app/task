@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::db_handle::DbConn;
 use common::settings::GithubAppSettings;
-use forge_github::{GithubApp, GithubAppCredentials, GithubAppOAuthCredentials};
+use forge_github::{GithubApp, GithubAppCredentials, GithubAppOAuthCredentials, StatusError};
 use reqwest::Client;
 use sea_orm::{DatabaseConnection, prelude::Uuid};
 
@@ -205,12 +205,31 @@ pub async fn author_can_write(
 
 /// インストールのトークンを取れなかったときの、[`author_can_write`] の答え。
 ///
-/// shortcut: forge-github は失敗の応答のステータスとヘッダーを渡さないので、全部をホストの一時の
-/// 失敗とし、待つ時間も分からない。`StatusError` を持つ版に上げたら、ここで分ける
+/// インストールが無い・止められているなら権限の API の拒否と同じく `Ok(false)`、App の ID や鍵の
+/// 食い違い（401）は設定の失敗としてそのまま返し、残りは [`HostUnavailable`] にする。
 fn token_failure(e: anyhow::Error) -> Result<bool, anyhow::Error> {
+    let mut wait = None;
+    if let Some(failed) = e.downcast_ref::<StatusError>() {
+        // 本文を読めなかった 403 は、レート制限かもしれないので拒否と決めない
+        let refused = match failed.status.as_u16() {
+            401 => return Err(e),
+            404 | 410 => true,
+            403 => failed
+                .body
+                .as_ref()
+                .is_ok_and(|body| !is_rate_limited(&failed.headers, body)),
+            _ => false,
+        };
+        if refused {
+            tracing::warn!(error = %e, "github installation is not available");
+            return Ok(false);
+        }
+        let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        wait = retry_after(failed.status, &failed.headers, now_unix);
+    }
     Err(HostUnavailable {
         reason: format!("{e:#}"),
-        retry_after: None,
+        retry_after: wait,
     }
     .into())
 }
@@ -239,6 +258,15 @@ fn retry_after(
     ))
 }
 
+/// 403 がレート制限によるものか。GitHub の二次の制限は本文だけで知らせることがある。
+fn is_rate_limited(headers: &reqwest::header::HeaderMap, body: &str) -> bool {
+    headers.contains_key("retry-after")
+        || headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|remaining| remaining == "0")
+        || super::snippets::is_rate_limit_body(body.as_bytes())
+}
+
 fn permission_allows_write(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
@@ -249,12 +277,6 @@ fn permission_allows_write(
     struct Permission {
         permission: String,
     }
-    // GitHub はレート制限を 403 でも返す。二次の制限は本文だけで知らせることがある
-    let rate_limited = headers.contains_key("retry-after")
-        || headers
-            .get("x-ratelimit-remaining")
-            .is_some_and(|remaining| remaining == "0")
-        || super::snippets::is_rate_limit_body(body.as_bytes());
     match status.as_u16() {
         // maintain は write、triage は read に写って返る
         200 => match serde_json::from_str::<Permission>(body) {
@@ -265,7 +287,7 @@ fn permission_allows_write(
             }),
         },
         404 => Ok(false),
-        403 if !rate_limited => Ok(false),
+        403 if !is_rate_limited(headers, body) => Ok(false),
         _ => Err(HostUnavailable {
             reason: format!("get collaborator permission failed: {status}: {body}"),
             retry_after: retry_after(status, headers, now_unix),
@@ -278,7 +300,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        HostUnavailable, api_base, loopback_base, permission_allows_write, read_permission,
+        HostUnavailable, StatusError, api_base, loopback_base, permission_allows_write,
+        read_permission, token_failure,
     };
 
     const NOW: u64 = 1_800_000_000;
@@ -398,9 +421,8 @@ mod tests {
         }
     }
 
-    /// 失敗の応答の本文が途中で切れても、ヘッダーで示された待つ時間に従う。
-    #[tokio::test]
-    async fn truncated_permission_failure_keeps_the_wait_github_asked_for() {
+    /// `head`（ステータス行とヘッダー）の後、本文の途中で接続を切る応答。
+    async fn truncated_response(head: &'static str) -> reqwest::Response {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -410,14 +432,18 @@ mod tests {
                 request.push(stream.read_u8().await.unwrap());
             }
             stream
-                .write_all(
-                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 100\r\n\r\n{",
-                )
+                .write_all(format!("HTTP/1.1 {head}\r\nContent-Length: 100\r\n\r\n{{").as_bytes())
                 .await
                 .unwrap();
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let res = client.get(url).send().await.unwrap();
+        client.get(url).send().await.unwrap()
+    }
+
+    /// 失敗の応答の本文が途中で切れても、ヘッダーで示された待つ時間に従う。
+    #[tokio::test]
+    async fn truncated_permission_failure_keeps_the_wait_github_asked_for() {
+        let res = truncated_response("429 Too Many Requests\r\nRetry-After: 600").await;
         let error = read_permission(res).await.expect_err("truncated body");
         assert_eq!(
             error
@@ -427,6 +453,26 @@ mod tests {
                 .map(|wait| wait.as_secs()),
             Some(600)
         );
+    }
+
+    /// トークンの取得の 403 は、本文を読めたときだけ「止められている」と決める。
+    #[tokio::test]
+    async fn token_refusal_is_not_decided_from_a_truncated_body() {
+        let failed = |body| {
+            token_failure(
+                StatusError {
+                    context: "github installation token".into(),
+                    status: reqwest::StatusCode::FORBIDDEN,
+                    headers: Default::default(),
+                    body,
+                }
+                .into(),
+            )
+        };
+        let cut = truncated_response("403 Forbidden").await.text().await;
+        assert!(cut.is_err());
+        assert!(failed(cut).expect_err("temporary").is::<HostUnavailable>());
+        assert!(!failed(Ok(String::new())).expect("suspended"));
     }
 
     /// `api_base` は非ループバックの上書きを無視して既定へ落ちる。

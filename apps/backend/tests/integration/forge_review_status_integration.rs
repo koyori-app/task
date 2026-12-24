@@ -1151,3 +1151,107 @@ async fn a_deferred_job_survives_reselecting_the_same_repository() {
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }
+
+/// インストールのトークンの取得の応答を差し替える（既定より優先する）。
+async fn mount_token_failure(server: &wiremock::MockServer, response: wiremock::ResponseTemplate) {
+    use wiremock::matchers::{method, path_regex};
+    wiremock::Mock::given(method("POST"))
+        .and(path_regex(r"^/app/installations/\d+/access_tokens$"))
+        .respond_with(response)
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+/// トークンの取得が一時的に答えないときも、GitHub が示した時間まで聞き直さない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_token_failure_defers_the_job_for_the_wait_github_asked_for() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let secondary = ResponseTemplate::new(403).set_body_json(serde_json::json!({
+        "message": "You have exceeded a secondary rate limit."
+    }));
+    let limited = |secs: &str| ResponseTemplate::new(429).insert_header("retry-after", secs);
+    for (number, failure, wait) in [
+        (900, limited("600"), 601.0),
+        // 表の 60 秒の方が長い
+        (901, limited("59"), 61.0),
+        (902, secondary, 61.0),
+        (903, ResponseTemplate::new(503), 61.0),
+    ] {
+        mock.reset().await;
+        crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+        mount_token_failure(&mock, failure).await;
+        deliver(&app, &fx, &ready_pull_request(&fx, number))
+            .await
+            .unwrap_or_else(|e| panic!("#{number}: {e}"));
+        let jobs = queued(&app, fx.tp.project_id, number).await;
+        assert_eq!(jobs.len(), 2, "#{number}");
+        assert!(
+            (wait - 30.0..wait + 5.0).contains(&jobs[1].1),
+            "#{number}: {}",
+            jobs[1].1
+        );
+        assert_eq!(
+            pull_request_count(&app, fx.tp.project_id, number).await,
+            0,
+            "#{number}"
+        );
+    }
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// インストールが無い・止められているなら、待たずにリンクだけを付けて確定する（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_missing_installation_links_without_waiting_or_moving_tasks() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    for (seq, code) in [404, 410, 403].into_iter().enumerate() {
+        let number = 910 + seq as i32;
+        mock.reset().await;
+        mount_token_failure(&mock, ResponseTemplate::new(code)).await;
+        // `opened` は続けてコミット一覧を引き、そこでもトークンが要る。ここでは権限の扱いだけを見る
+        let mut event = ready_pull_request(&fx, number);
+        event["action"] = "ready_for_review".into();
+        deliver(&app, &fx, &event)
+            .await
+            .unwrap_or_else(|e| panic!("{code}: {e}"));
+        assert_eq!(
+            queued(&app, fx.tp.project_id, number).await.len(),
+            1,
+            "{code}"
+        );
+        assert_eq!(links(&app, task).await.len(), seq + 1, "{code}");
+        assert_eq!(status(&app, task).await, fx.status_id, "{code}");
+    }
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// App の ID や鍵の食い違い（401）は設定の失敗なので、積み直しも確定もしない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn an_unauthorized_app_is_neither_deferred_nor_settled() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    mount_token_failure(&mock, wiremock::ResponseTemplate::new(401)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 920))
+        .await
+        .expect_err("the queue retries the job");
+    assert_eq!(queued(&app, fx.tp.project_id, 920).await.len(), 1);
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 920).await, 0);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
