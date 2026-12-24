@@ -444,7 +444,8 @@ describe('DocumentDetail 共同編集', () => {
       .findAll()
       .map((query) => query.state.data)
       .find((data) => (data as { body?: string } | undefined)?.body !== undefined);
-    expect(cached).toEqual({ body: '新しい本文\n', etag: '"sha256:new"' });
+    // 応答の ETag は、同じ seq で先に書かれた別の本文のものかもしれない
+    expect(cached).toEqual({ body: '新しい本文\n', etag: null });
     expect(taskFetches).toBe(before + 1);
   });
 
