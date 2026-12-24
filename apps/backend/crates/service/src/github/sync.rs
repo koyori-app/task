@@ -586,7 +586,7 @@ pub async fn push_task(
                 return Ok(());
             };
             let token = installation_token(http, github, row.installation_id).await?;
-            issues::update_issue(
+            match issues::update_issue(
                 http,
                 &token,
                 &row.repo_owner,
@@ -595,6 +595,22 @@ pub async fn push_task(
                 &content,
             )
             .await?
+            {
+                issues::Pushed::At(updated_at) => updated_at,
+                issues::Pushed::Rejected(status) => {
+                    // Issue が消えた・リポジトリが読み取り専用・本文が長すぎるなど。
+                    // 再試行しても直らないので要求を下ろす
+                    tracing::warn!(
+                        project_id = %link.project_id,
+                        %task_id,
+                        status,
+                        "github rejected the issue push; dropping the pending push"
+                    );
+                    clear_pending_push(&txn, &link).await?;
+                    txn.commit().await?;
+                    return Ok(());
+                }
+            }
         }
         Integration::Forgejo(row) => {
             let Some(forgejo) = settings.forgejo.as_ref() else {

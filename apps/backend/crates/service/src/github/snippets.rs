@@ -390,7 +390,7 @@ fn header_number(headers: &reqwest::header::HeaderMap, name: &str) -> Option<u64
 
 /// 一次レート制限を使い切った応答か。GitHub は一次制限に `Retry-After` を付けず、
 /// `x-ratelimit-remaining: 0` と `x-ratelimit-reset`（Unix 秒）で知らせる。
-fn rate_limit_exhausted(headers: &reqwest::header::HeaderMap) -> bool {
+pub(super) fn rate_limit_exhausted(headers: &reqwest::header::HeaderMap) -> bool {
     header_number(headers, "x-ratelimit-remaining") == Some(0)
 }
 
@@ -440,7 +440,7 @@ const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 /// 返ることがある（本文の `message` は `You have exceeded a secondary rate limit…`）。
 /// これを「その要求に固有の拒否」と読むと、実在する抜粋を「無い」と覚え、制限中も
 /// 取りに行き続ける。
-fn is_rate_limit_body(body: &[u8]) -> bool {
+pub(super) fn is_rate_limit_body(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
         .and_then(|json| {
