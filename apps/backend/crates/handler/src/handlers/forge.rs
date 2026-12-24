@@ -17,11 +17,7 @@ use payload::forge::{
     LinkTaskPullRequestRequest, SetTaskPullRequestRoleRequest, TaskForgePullRequest,
     TaskForgeResponse,
 };
-use service::forge::{
-    events::ForgeRepo,
-    pull_requests::{PullRequestSnapshot, needs_author_permission},
-    task_forge,
-};
+use service::forge::{events::ForgeRepo, pull_requests::PullRequestSnapshot, task_forge};
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -99,28 +95,42 @@ pub async fn link_task_pull_request(
     let fetched = if repo.host == service::forge::integration::FORGEJO_HOST {
         fetch_forgejo_pull_request(&state, &repo, body.number).await
     } else if repo.host == service::forge::integration::GITLAB_HOST {
-        // 同じプロジェクトの MR を作れるのは Developer 以上なので、作者の権限は聞かなくてよい
-        fetch_gitlab_merge_request(&state, project_id, &repo, body.number)
-            .await
-            .map(|snapshot| (snapshot, true))
+        fetch_gitlab_merge_request(&state, project_id, &repo, body.number).await
     } else {
         fetch_github_pull_request(&state, project_id, &repo, body.number).await
     };
     match fetched {
         // webhook と同じ共通処理を通し、PR 行と title / body / branch 由来のリンクを同じ世代に揃える
-        Ok((snapshot, author_can_write)) => {
-            service::forge::pull_requests::apply_pull_request(
+        Ok(snapshot) => {
+            let mut permission_unavailable = false;
+            let (state, repo, unavailable) = (&state, &repo, &mut permission_unavailable);
+            let applied = service::forge::pull_requests::apply_pull_request(
                 &state.db,
                 project_id,
-                &repo,
+                repo,
                 body.number,
                 snapshot.clone(),
                 false,
                 None,
                 || async { Ok(snapshot) },
-                |_| async move { Ok(author_can_write) },
+                |login| async move {
+                    author_can_write(state, project_id, repo, &login)
+                        .await
+                        .inspect_err(|_| *unavailable = true)
+                },
             )
-            .await?;
+            .await;
+            match applied {
+                Ok(_) => {}
+                // 権限を一時的に聞けないときは、PR を取れなかったときと同じく手動リンクだけを作る
+                Err(e) if permission_unavailable => tracing::warn!(
+                    error = %e,
+                    %project_id,
+                    number = body.number,
+                    "check pull request author permission for manual link failed"
+                ),
+                Err(e) => return Err(e.into()),
+            }
         }
         Err(e) => tracing::warn!(
             error = %e,
@@ -168,55 +178,76 @@ pub async fn link_task_pull_request(
     Ok((StatusCode::CREATED, Json(pull_request)))
 }
 
-/// GitHub の PR と、作者がリポジトリへ write 以上か（タスクを動かし得る PR でだけ聞く）。
+/// PR の作者がリポジトリへ write 以上かをホストに聞く。
+async fn author_can_write(
+    state: &AppState,
+    project_id: Uuid,
+    repo: &ForgeRepo,
+    login: &str,
+) -> Result<bool, anyhow::Error> {
+    if repo.host == service::forge::integration::FORGEJO_HOST {
+        let client = forgejo_client(state, repo)?;
+        return Ok(service::forgejo::repositories::author_can_write(&client, repo, login).await?);
+    }
+    if repo.host == service::forge::integration::GITLAB_HOST {
+        // 同じプロジェクトの MR を作れるのは Developer 以上なので、聞かなくてよい
+        return Ok(true);
+    }
+    service::github::client::author_can_write(
+        &state.db,
+        &state.http_client,
+        github_settings(state)?,
+        project_id,
+        repo,
+        login,
+    )
+    .await
+}
+
+fn github_settings(
+    state: &AppState,
+) -> Result<&common::settings::GithubAppSettings, anyhow::Error> {
+    state
+        .settings
+        .require_github_app()
+        .map_err(|e| anyhow::anyhow!("github app settings are required: {e}"))
+}
+
+fn forgejo_client(
+    state: &AppState,
+    repo: &ForgeRepo,
+) -> Result<service::forgejo::client::ForgejoClient, anyhow::Error> {
+    let forgejo = state
+        .settings
+        .require_forgejo()
+        .map_err(|e| anyhow::anyhow!("forgejo settings are required: {e}"))?;
+    service::forgejo::client::bot_client(forgejo, &repo.host_url)
+}
+
 async fn fetch_github_pull_request(
     state: &AppState,
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
-) -> Result<(PullRequestSnapshot, bool), anyhow::Error> {
-    let github = state
-        .settings
-        .require_github_app()
-        .map_err(|e| anyhow::anyhow!("github app settings are required: {e}"))?;
-    let snapshot = service::github::client::fetch_pull_request(
+) -> Result<PullRequestSnapshot, anyhow::Error> {
+    service::github::client::fetch_pull_request(
         &state.db,
         &state.http_client,
-        github,
+        github_settings(state)?,
         project_id,
         repo,
         number,
     )
-    .await?;
-    let can_write = needs_author_permission(&snapshot, repo)
-        && service::github::client::author_can_write(
-            &state.db,
-            &state.http_client,
-            github,
-            project_id,
-            repo,
-            &snapshot.author_handle,
-        )
-        .await?;
-    Ok((snapshot, can_write))
+    .await
 }
 
-/// Forgejo の PR と、作者がリポジトリへ write 以上か（タスクを動かし得る PR でだけ聞く）。
 async fn fetch_forgejo_pull_request(
     state: &AppState,
     repo: &ForgeRepo,
     number: i32,
-) -> Result<(PullRequestSnapshot, bool), anyhow::Error> {
-    let forgejo = state
-        .settings
-        .require_forgejo()
-        .map_err(|e| anyhow::anyhow!("forgejo settings are required: {e}"))?;
-    let client = service::forgejo::client::bot_client(forgejo, &repo.host_url)?;
-    let snapshot = service::forgejo::commits::fetch_pull_request(&client, repo, number).await?;
-    let can_write = needs_author_permission(&snapshot, repo)
-        && service::forgejo::repositories::author_can_write(&client, repo, &snapshot.author_handle)
-            .await?;
-    Ok((snapshot, can_write))
+) -> Result<PullRequestSnapshot, anyhow::Error> {
+    let client = forgejo_client(state, repo)?;
+    service::forgejo::commits::fetch_pull_request(&client, repo, number).await
 }
 
 /// GitLab の MR を bot で取る。API の応答は head のリポジトリの path を持たないので、

@@ -776,6 +776,69 @@ async fn a_manual_link_moves_tasks_only_for_authors_with_write_permission() {
     app.cleanup_user(fx.owner_id).await;
 }
 
+/// 観測済みの PR の手動リンクはタスクを動かさないので権限を聞かず、権限の API が落ちていても
+/// 本文のリンクを今の内容に揃える（TASK-875）。
+#[tokio::test]
+async fn a_manual_link_of_an_observed_pull_request_does_not_need_the_permission() {
+    let mock_server = github_mock().await;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let first = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let second = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 2).await;
+    let third = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 3).await;
+    let mut opened = pr_payload(
+        fx.installation_id,
+        "opened",
+        95,
+        "feat",
+        Some(&format!("{}-1", fx.key)),
+        "2026-10-01T00:00:00Z",
+    );
+    opened["pull_request"]["draft"] = false.into();
+    deliver(&app, &fx, &opened).await.expect("opened");
+    assert_eq!(links(&app, first).await, vec![("body".to_string(), false)]);
+
+    // 作者が本文の参照先を変えたが、その webhook はまだ届いていない
+    let mut pr = api_pull_request(95, "feat", &format!("{}-2", fx.key), "2026-10-01T00:10:00Z");
+    pr["draft"] = false.into();
+    pr["head"]["repo"] = serde_json::json!({ "name": REPO_NAME, "owner": { "login": REPO_OWNER } });
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/{REPO_OWNER}/{REPO_NAME}/pulls/95")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pr))
+        .mount(&mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/repos/{REPO_OWNER}/{REPO_NAME}/collaborators/octocat/permission"
+        )))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+    let token = app
+        .insert_pat(fx.owner_id, fx.tp.tenant_id, vec![Scope::WriteTask], None)
+        .await;
+    let (status, linked) = link(
+        &app,
+        fx.tp.tenant_id,
+        fx.tp.project_id,
+        third,
+        serde_json::json!({ "number": 95 }),
+        &token,
+    )
+    .await;
+    assert_eq!(status, 201, "{linked}");
+    assert!(links(&app, first).await.is_empty(), "外れた参照先");
+    assert_eq!(links(&app, second).await, vec![("body".to_string(), false)]);
+    assert_eq!(
+        links(&app, third).await,
+        vec![("manual".to_string(), false)]
+    );
+    mock_server.verify().await;
+    forget_github_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
 /// 配信を一度も受けていない GitLab の MR でも、同じプロジェクトの MR なら手動リンクで動く（TASK-875）。
 #[tokio::test]
 async fn a_manual_link_moves_the_task_for_an_unseen_merge_request_of_the_same_project() {

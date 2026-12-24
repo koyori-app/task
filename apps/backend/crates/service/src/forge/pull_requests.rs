@@ -96,7 +96,7 @@ pub(crate) fn head_is_in_repo(head: Option<&HeadRepo>, repo: &ForgeRepo) -> bool
 }
 
 /// 作者の権限をホストに聞く価値のある PR か（open で、head が送り先のリポジトリにある）。
-pub fn needs_author_permission(snapshot: &PullRequestSnapshot, repo: &ForgeRepo) -> bool {
+fn needs_author_permission(snapshot: &PullRequestSnapshot, repo: &ForgeRepo) -> bool {
     snapshot.merged_at.is_none()
         && PullRequestState::from_host(&snapshot.state) == PullRequestState::Open
         && head_is_in_repo(snapshot.head_repo.as_ref(), repo)
