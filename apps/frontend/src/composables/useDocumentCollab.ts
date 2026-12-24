@@ -51,10 +51,17 @@ export type CollabCodec = {
 };
 
 const COLLAB_TIMING = {
-  /** 自分の更新が受理されてから flush するまで */
+  /** 自分か他の人の更新を受け取ってから flush するまで */
   flushDelay: 2000,
-  /** 入力が続いても、この間隔で 1 回は flush する */
+  /** 更新が続いても、この間隔で 1 回は flush する */
   flushMax: 10_000,
+  /**
+   * 他の人の更新だけを flush するときに足す待ち。書いた人の flush が先に済めば、サーバーは本文を
+   * 書かずに番号だけを進める。同時に送ると、人数ぶんストレージへ書いてロックを取り合う
+   */
+  followDelay: 1000,
+  /** followDelay に足す揺らぎの幅（受け取った人どうしをずらす） */
+  followSpread: 3000,
   /** awareness を送る最短の間隔 */
   awarenessThrottle: 250,
   /** タブが隠れてから SSE を閉じるまで */
@@ -159,7 +166,14 @@ export function createCollabSession(options: CollabSessionOptions) {
   let pending: Uint8Array[] = [];
   let sending = false;
   let flushing = false;
+  /** 本文に書かれていない分を受け取った時刻。flush の応答が来たら数え直す */
   let unflushedSince: number | null = null;
+  /** 最後に 413 で断られた flush。seq 以上が本文に書かれるか、文書を作り直すまで残る */
+  let rejected: { seq: number; state: 'quota' | 'body-too-large' } | null = null;
+  /** flush のタイマーを張ったときの contiguous（進んだら張り直す） */
+  let scheduledSeq = 0;
+  // 更新のたびに引き直すと、他の人の入力が続く間の flush の間隔が定まらないので、開いたときに決める
+  const followWait = timing.followDelay + Math.random() * timing.followSpread;
   let retryDelay = 1000;
 
   const timers = {
@@ -196,6 +210,64 @@ export function createCollabSession(options: CollabSessionOptions) {
     disposed ||
     ['readonly', 'forbidden', 'gone', 'too-large', 'outdated'].includes(snapshot.status);
 
+  // ---- 保存の状態 ----
+
+  /** 送信待ちか欠番がある。このときの文書は、手元の seq と食い違うので flush できない */
+  const inFlight = () => pending.length > 0 || sending || ahead.size > 0;
+
+  const needsFlush = () =>
+    !inFlight() &&
+    contiguous > flushedSeq &&
+    !(rejected && rejected.seq >= contiguous) &&
+    !!epoch &&
+    !!codec &&
+    !stopped();
+
+  /**
+   * 今の事実から、保存の状態と flush の予約を決め直す。saveState と flush のタイマーを書くのは
+   * ここだけで、出来事の届く順序に依らない。事実（送信待ち・seq・413・再送待ち）を変えた所は必ず呼ぶ:
+   * 手元の入力、pump と flush の応答、SSE の更新、doResync の最後、offline と再送の発火、newDoc、flushNow
+   */
+  function settle(delay?: number) {
+    if (rejected && flushedSeq >= rejected.seq) rejected = null;
+
+    let saveState: SaveState = 'saving';
+    if (!inFlight() && contiguous <= flushedSeq) saveState = 'saved';
+    else if (timers.retry !== undefined) saveState = 'unsaved';
+    else if (rejected) saveState = rejected.state;
+    if (snapshot.saveState !== saveState) set({ saveState });
+
+    if (contiguous <= flushedSeq) unflushedSince = null;
+    else unflushedSince ??= performance.now();
+
+    if (!needsFlush()) {
+      clearTimeout(timers.flush);
+      timers.flush = undefined;
+      return;
+    }
+    // flush の終わりがもう一度呼ぶ
+    if (flushing) return;
+    if (delay === undefined) {
+      // flush か取り直しの再送を待つ間に予約すると、再送の間隔を空けずに送り続ける
+      if (retries.has(retryFlush) || retries.has(resync)) return;
+      if (timers.flush !== undefined && scheduledSeq === contiguous) return;
+    }
+    clearTimeout(timers.flush);
+    scheduledSeq = contiguous;
+    const elapsed = performance.now() - (unflushedSince ?? performance.now());
+    const follow = lastOwnSeq > flushedSeq ? 0 : followWait;
+    timers.flush = setTimeout(
+      () => {
+        timers.flush = undefined;
+        void flush();
+      },
+      delay ??
+        Math.min(timing.flushDelay + follow, Math.max(0, timing.flushMax + follow - elapsed)),
+    );
+  }
+
+  const retryFlush = () => settle(0);
+
   // ---- 文書と awareness ----
 
   function refreshParticipants() {
@@ -210,9 +282,6 @@ export function createCollabSession(options: CollabSessionOptions) {
     set({ participants });
   }
 
-  /** flush が 413 で断られたまま（入力しても、次の flush の結果が出るまで表示を変えない） */
-  const bodyRejected = () => ['quota', 'body-too-large'].includes(snapshot.saveState);
-
   function newDoc() {
     snapshot.awareness?.destroy();
     snapshot.doc.destroy();
@@ -221,7 +290,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     doc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === REMOTE) return;
       pending.push(update);
-      if (!bodyRejected()) set({ saveState: 'saving' });
+      settle();
       void pump();
     });
     awareness.on(
@@ -246,14 +315,13 @@ export function createCollabSession(options: CollabSessionOptions) {
     ahead.clear();
     flushedSeq = 0;
     lastOwnSeq = 0;
-    unflushedSince = null;
-    clearTimeout(timers.flush);
+    rejected = null;
     Object.assign(snapshot, {
       doc,
       awareness,
       generation: snapshot.generation + 1,
-      saveState: 'saved',
     });
+    settle();
     awareness.setLocalStateField('user', user);
   }
 
@@ -318,19 +386,19 @@ export function createCollabSession(options: CollabSessionOptions) {
   const retries = new Set<() => unknown>();
 
   function offline(retry: () => unknown) {
-    set({
-      status: snapshot.status === 'connecting' ? 'connecting' : 'offline',
-      saveState: 'unsaved',
-    });
+    set({ status: snapshot.status === 'connecting' ? 'connecting' : 'offline' });
     retries.add(retry);
-    if (timers.retry !== undefined) return;
-    timers.retry = setTimeout(() => {
-      timers.retry = undefined;
-      const due = [...retries];
-      retries.clear();
-      for (const run of due) void run();
-    }, retryDelay);
-    retryDelay = Math.min(retryDelay * 2, timing.retryMax);
+    if (timers.retry === undefined) {
+      timers.retry = setTimeout(() => {
+        timers.retry = undefined;
+        const due = [...retries];
+        retries.clear();
+        for (const run of due) void run();
+        settle();
+      }, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, timing.retryMax);
+    }
+    settle();
   }
 
   /** サーバーの一時的な失敗（5xx・429）は、通信の失敗と同じく null にして送り直させる */
@@ -434,8 +502,8 @@ export function createCollabSession(options: CollabSessionOptions) {
     awarenessDirty.add(snapshot.doc.clientID);
     scheduleAwareness();
     void pump();
-    // 前の人が flush せずに閉じた分を書く。全部書かれていれば、残った保存の失敗の表示を戻す
-    scheduleFlush(0);
+    // 前の人が flush せずに閉じた分を書く
+    settle(0);
   }
 
   // ---- 送信 ----
@@ -468,10 +536,9 @@ export function createCollabSession(options: CollabSessionOptions) {
       pending.splice(0, count);
       lastOwnSeq = Math.max(lastOwnSeq, result.data.seq);
       markSeen(result.data.seq);
-      unflushedSince ??= performance.now();
       retryDelay = 1000;
       if (snapshot.status === 'offline') set({ status: 'synced' });
-      scheduleFlush();
+      settle();
       void pump();
       return;
     }
@@ -482,28 +549,9 @@ export function createCollabSession(options: CollabSessionOptions) {
     fail(result.response.status);
   }
 
-  function scheduleFlush(delay?: number) {
-    clearTimeout(timers.flush);
-    const since = unflushedSince ?? performance.now();
-    const wait =
-      delay ??
-      Math.min(timing.flushDelay, Math.max(0, timing.flushMax - (performance.now() - since)));
-    timers.flush = setTimeout(() => void flush(), wait);
-  }
-
   async function flush() {
-    if (flushing || !epoch || !codec || stopped()) return;
-    // 送信待ちがある・欠番があるときの文書は、送った seq と食い違う
-    if (pending.length > 0 || sending || ahead.size > 0) {
-      scheduleFlush();
-      return;
-    }
+    if (flushing || !needsFlush() || !epoch || !codec) return;
     const seq = contiguous;
-    if (seq <= flushedSeq) {
-      unflushedSince = null;
-      if (snapshot.saveState !== 'saved') set({ saveState: 'saved' });
-      return;
-    }
     flushing = true;
     const generation = snapshot.generation;
     const markdown = codec.toMarkdown(snapshot.doc);
@@ -526,20 +574,15 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     if (disposed || snapshot.generation !== generation) return;
     if (!result) {
-      offline(flush);
+      offline(retryFlush);
       return;
     }
     if (result.data) {
       flushedSeq = Math.max(flushedSeq, result.data.flushed_seq);
       options.onFlushed?.(result.data.file, result.data.flushed_seq > seq ? null : markdown);
-      const ownDone = pending.length === 0 && flushedSeq >= lastOwnSeq;
-      if (ownDone) unflushedSince = null;
-      // 他の人の更新も、受け取った分が書かれるまでは保存済みにしない（次の flush が 413 になり得る）
-      const done = ownDone && ahead.size === 0 && flushedSeq >= contiguous;
-      // flush の間に受け取った更新のタイマーは、flushing で空振りしている
-      if (!done) scheduleFlush();
-      if (snapshot.status === 'offline') snapshot.status = 'synced';
-      set({ saveState: done ? 'saved' : 'saving' });
+      if (snapshot.status === 'offline') set({ status: 'synced' });
+      unflushedSince = performance.now();
+      settle();
       return;
     }
     const status = result.response.status;
@@ -548,15 +591,10 @@ export function createCollabSession(options: CollabSessionOptions) {
       return;
     }
     if (status === 413) {
-      // 次の flush までの間隔をここから数え直す（未 flush の自分の更新が無ければ null のまま）
-      if (unflushedSince !== null) unflushedSince = performance.now();
-      // 送信待ちがあれば表示を変えない。受理の応答を見た pump が次の flush を予約する
-      if (pending.length === 0) {
-        const message = (result.error as { message?: unknown } | undefined)?.message;
-        set({ saveState: message === 'document-too-large' ? 'body-too-large' : 'quota' });
-      }
-      // 待つ間に受け取った更新のタイマーは、flushing で空振りしている。同じ seq は送り直さない
-      if (contiguous > seq || flushedSeq >= seq) scheduleFlush();
+      const message = (result.error as { message?: unknown } | undefined)?.message;
+      rejected = { seq, state: message === 'document-too-large' ? 'body-too-large' : 'quota' };
+      unflushedSince = performance.now();
+      settle();
       return;
     }
     fail(status);
@@ -598,10 +636,8 @@ export function createCollabSession(options: CollabSessionOptions) {
       if (seq > contiguous && !ahead.has(seq)) {
         Y.applyUpdate(snapshot.doc, fromBase64(data), REMOTE);
       }
-      const before = contiguous;
       markSeen(seq);
-      // 他の人が文書を縮めたかもしれない。処理済みの更新が遅れて届いただけなら送り直さない
-      if (bodyRejected() && contiguous > before) scheduleFlush();
+      settle();
     });
     events.addEventListener('awareness', (event) => {
       const { data } = JSON.parse((event as MessageEvent<string>).data) as { data: string };
@@ -625,8 +661,8 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   // ---- タブの可視 ----
 
-  const hasUnsaved = () =>
-    pending.length > 0 || sending || flushing || lastOwnSeq > flushedSeq || unflushedSince !== null;
+  /** 自分の入力が本文に書かれていない（他の人の更新は、その人が送り終えているので数えない） */
+  const hasUnsaved = () => pending.length > 0 || sending || lastOwnSeq > flushedSeq;
 
   function pause() {
     if (hasUnsaved()) {
@@ -746,8 +782,13 @@ export function createCollabSession(options: CollabSessionOptions) {
       if (!paused) connect();
     },
     hasUnsaved,
-    /** ⌘S。送信待ちを送り切ってから flush する */
-    flushNow: () => scheduleFlush(0),
+    /** ⌘S。413 で断られた本文も送り直す。送信待ちがあれば、受理されてから flush する */
+    flushNow: () => {
+      // 止まった後は結果が出ないので、表示を変えない
+      if (stopped()) return;
+      rejected = null;
+      settle(0);
+    },
     dismissReset: () => set({ reset: false }),
   };
 }
