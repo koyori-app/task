@@ -70,6 +70,8 @@ const COLLAB_TIMING = {
   retryMax: 30_000,
   /** seq の欠番が埋まらないとき、状態を取り直すまで */
   gapResync: 1000,
+  /** 状態の取り直しの通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
+  resyncTimeout: 30_000,
 };
 
 /** 8 色。利用者 ID のハッシュで選ぶ（同じ人はどの画面でも同じ色） */
@@ -176,6 +178,20 @@ export function createCollabSession(options: CollabSessionOptions) {
   const followWait = timing.followDelay + Math.random() * timing.followSpread;
   let retryDelay = 1000;
 
+  /** 状態の取り直しの要求の番号。要求のたびに増える */
+  let wanted = 0;
+  /** 最後に当てた GET を始めたときの wanted */
+  let applied = 0;
+  /** 編集を止めている要求の番号。applied がここに届くまで、編集も通常の flush も再開しない */
+  let hold = 0;
+  let resyncing = false;
+  /** SSE が error を出し、まだ open していない */
+  let lost = false;
+  /** 通信が失敗し、再送がまだ済んでいない */
+  let recovering = false;
+  /** 一度でも synced になった */
+  let everSynced = false;
+
   const timers = {
     flush: undefined as ReturnType<typeof setTimeout> | undefined,
     retry: undefined as ReturnType<typeof setTimeout> | undefined,
@@ -215,25 +231,43 @@ export function createCollabSession(options: CollabSessionOptions) {
   /** 送信待ちか欠番がある。このときの文書は、手元の seq と食い違うので flush できない */
   const inFlight = () => pending.length > 0 || sending || ahead.size > 0;
 
+  /** 編集を止めた要求より後に始めた GET の応答を当てた */
+  const verified = () => applied >= hold;
+
   const needsFlush = () =>
     !inFlight() &&
     // 取り直しの前の文書を書かない。取り直しの最後に settle が予約し直す
-    !resyncing &&
+    verified() &&
     contiguous > flushedSeq &&
     !(rejected && rejected.seq >= contiguous) &&
     !!epoch &&
     !!codec &&
     !stopped();
 
+  /** 編集できるか（connecting・synced・offline）を今の事実から決める。止まった状態は変えない */
+  function settleStatus() {
+    if (stopped()) return;
+    // 待つ相手（再送のタイマーか実行中の通信）が無いのに、止め続けない
+    if (timers.retry === undefined && !sending && !flushing && !resyncing) recovering = false;
+    let status: CollabStatus = 'connecting';
+    if (source?.readyState === 1 && verified() && !recovering) status = 'synced';
+    else if (everSynced && (lost || recovering)) status = 'offline';
+    if (status === 'synced') everSynced = true;
+    if (snapshot.status !== status) set({ status });
+  }
+
   /**
-   * 今の事実から、保存の状態と flush の予約を決め直す。saveState と flush のタイマーを書くのは
-   * ここだけで、出来事の届く順序に依らない。事実（送信待ち・seq・413・再送待ち）を変えた所は必ず呼ぶ:
-   * 手元の入力、pump と flush の応答、SSE の更新、doResync の最後、offline と再送の発火、newDoc、flushNow
+   * 今の事実から、編集できるか・保存の状態・flush の予約を決め直す。connecting・synced・offline と
+   * saveState と flush のタイマーを書くのはここだけで、出来事の届く順序に依らない。
+   * 事実（送信待ち・seq・413・再送待ち・取り直しの番号・SSE の接続）を変えた所は必ず呼ぶ:
+   * 手元の入力、pump と flush の応答、SSE の更新・切断・開閉、取り直しの要求と終わり、
+   * offline と再送の発火、newDoc、flushNow
    */
   function settle(delay?: number) {
     if (rejected && flushedSeq >= rejected.seq) rejected = null;
-    // 書くものが無いか、今から送るなら、flush の再送は待たない
-    if (delay !== undefined || contiguous <= flushedSeq) forgetRetry(retryFlush);
+    // 書くものが無いなら、flush の再送は待たない
+    if (contiguous <= flushedSeq) forgetRetry(retryFlush);
+    settleStatus();
 
     let saveState: SaveState = 'saving';
     if (!inFlight() && contiguous <= flushedSeq) saveState = 'saved';
@@ -246,7 +280,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     else unflushedSince ??= performance.now();
 
     // flush か取り直しの再送を待つ間に予約すると、再送の間隔を空けずに送り続ける
-    const retrying = delay === undefined && (retries.has(retryFlush) || retries.has(resync));
+    const retrying = delay === undefined && (retries.has(retryFlush) || retries.has(runResync));
     if (!needsFlush() || retrying) {
       clearTimeout(timers.flush);
       timers.flush = undefined;
@@ -269,7 +303,8 @@ export function createCollabSession(options: CollabSessionOptions) {
     );
   }
 
-  const retryFlush = () => settle(0);
+  // 同期で flushing を立てる。タイマーを挟むと、結果を待つ間に編集を再開する
+  const retryFlush = () => void flush();
 
   // ---- 文書と awareness ----
 
@@ -365,7 +400,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     if (ahead.size > 0 && timers.gap === undefined) {
       timers.gap = setTimeout(() => {
         timers.gap = undefined;
-        if (ahead.size > 0) void resync();
+        if (ahead.size > 0) resync(false);
       }, timing.gapResync);
     }
   }
@@ -400,18 +435,10 @@ export function createCollabSession(options: CollabSessionOptions) {
     timers.retry = undefined;
   }
 
-  /** 操作がサーバーに届いた。SSE の切断・未送信の更新・状態の取り直しが残っていなければ、編集を再開する */
-  function recovered(retry: () => unknown) {
-    forgetRetry(retry);
-    if (stopped() || source?.readyState !== 1) return;
-    if (pending.length > 0 || resyncing || retries.has(resync)) return;
-    set({ status: 'synced' });
-  }
-
   function offline(retry: () => unknown) {
     // 止まった後に届いた失敗で、エディタを出し直さない
     if (stopped()) return;
-    set({ status: snapshot.status === 'connecting' ? 'connecting' : 'offline' });
+    recovering = true;
     retries.add(retry);
     if (timers.retry === undefined) {
       timers.retry = setTimeout(() => {
@@ -434,9 +461,17 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   // ---- 状態の取得・作成 ----
 
+  /** 時間切れなら通信を打ち切る（呼び出し側では通信の失敗になり、遅れて来た応答は捨てられる） */
+  function withTimeout<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), timing.resyncTimeout);
+    return run(abort.signal).finally(() => clearTimeout(timer));
+  }
+
   async function fetchCollab() {
-    return fetchClient
-      .GET(DRIVE_FILE_COLLAB_PATH, { params: { path } })
+    return withTimeout((signal) =>
+      fetchClient.GET(DRIVE_FILE_COLLAB_PATH, { params: { path }, signal }),
+    )
       .then(unavailable)
       .catch(() => null);
   }
@@ -447,67 +482,93 @@ export function createCollabSession(options: CollabSessionOptions) {
    * 弱めたり消したりしても変わらず、本文がその後に変わればサーバーが 409 にする
    */
   async function initialize(etag: string): Promise<CollabState | null> {
-    const content = await driveFileContentQueryOptions(options.fileId)
-      .queryFn({ signal: new AbortController().signal })
-      .catch(() => null);
+    const content = await withTimeout((signal) =>
+      driveFileContentQueryOptions(options.fileId).queryFn({ signal }),
+    ).catch(() => null);
     if (!content || !codec) {
-      offline(resync);
+      offline(runResync);
       return null;
     }
     const state = codec.toInitialState(content.body);
-    const result = await fetchClient
-      .POST(DRIVE_FILE_COLLAB_PATH, {
+    const result = await withTimeout((signal) =>
+      fetchClient.POST(DRIVE_FILE_COLLAB_PATH, {
         params: { path },
         body: {
           state: toBase64(state),
           schema: options.schemaVersion,
           etag,
         },
-      })
+        signal,
+      }),
+    )
       .then(unavailable)
       .catch(() => null);
     if (!result) {
-      offline(resync);
+      offline(runResync);
       return null;
     }
     if (result.data) return result.data;
     // 409: 本文が変わった・版が古い。取り直して見分ける
     if (result.response.status === 409) {
-      offline(resync);
+      offline(runResync);
       return null;
     }
     fail(result.response.status);
     return null;
   }
 
-  let resyncing: Promise<void> | null = null;
-  function resync(): Promise<void> {
-    if (resyncing) return resyncing;
-    const run = doResync().finally(() => {
-      // 成功した doResync は自分で外す。その後に始まった取り直しを消さない
-      if (resyncing === run) resyncing = null;
-    });
-    resyncing = run;
-    return run;
+  /**
+   * 手元が古いかもしれないので、この後に始める GET で状態を取り直す。実行中の GET は要求より前の
+   * 状態を返し得るので、終わった後にもう 1 回取る。suspend が偽なのは欠番だけ
+   * （同じ epoch の中の出来事で、入力は失われない）
+   */
+  function resync(suspend = true) {
+    wanted += 1;
+    if (suspend) hold = wanted;
+    settle();
+    void runResync();
   }
 
-  async function doResync() {
-    if (stopped()) return;
+  async function runResync() {
+    if (resyncing) return;
+    resyncing = true;
+    try {
+      while (applied < wanted && !stopped()) {
+        const target = wanted;
+        if (!(await doResync())) break;
+        applied = target;
+        forgetRetry(runResync);
+        retryDelay = 1000;
+        refreshParticipants();
+        // 自分の awareness を出し直す（つなぎ直した相手に見えるように）
+        awarenessDirty.add(snapshot.doc.clientID);
+        scheduleAwareness();
+        void pump();
+      }
+    } finally {
+      resyncing = false;
+      // 前の人が flush せずに閉じた分は、取り直せたらすぐ書く
+      settle(applied === wanted ? 0 : undefined);
+    }
+  }
+
+  /** 状態を 1 回取り直して当てる。当てずに終わったら偽（送り直しの予約か、止まる理由は中で決める） */
+  async function doResync(): Promise<boolean> {
     const result = await fetchCollab();
-    if (stopped()) return;
+    if (stopped()) return false;
     if (!result) {
-      offline(resync);
-      return;
+      offline(runResync);
+      return false;
     }
     if (!result.data) {
       fail(result.response.status);
-      return;
+      return false;
     }
     let collab = result.data.collab ?? null;
     if (collab && collab.schema > options.schemaVersion) {
       closeSource();
       set({ status: 'outdated' });
-      return;
+      return false;
     }
     // 状態が無い・作り直された: 手元を捨てる（送信待ちは古い epoch のもの）
     if (epoch !== null && (!collab || collab.epoch !== epoch)) {
@@ -516,7 +577,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     if (!collab) {
       collab = await initialize(result.data.file.etag);
-      if (!collab || stopped()) return;
+      if (!collab || stopped()) return false;
     }
     if (epoch !== null && collab.epoch !== epoch) {
       newDoc();
@@ -524,17 +585,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     epoch = collab.epoch;
     applyState(collab);
-    retryDelay = 1000;
-    // ここから先は同期で進む。取り直しは済んだので、編集の再開と flush の予約を止めない
-    resyncing = null;
-    recovered(resync);
-    refreshParticipants();
-    // 自分の awareness を出し直す（つなぎ直した相手に見えるように）
-    awarenessDirty.add(snapshot.doc.clientID);
-    scheduleAwareness();
-    void pump();
-    // 前の人が flush せずに閉じた分を書く
-    settle(0);
+    return true;
   }
 
   // ---- 送信 ----
@@ -568,13 +619,14 @@ export function createCollabSession(options: CollabSessionOptions) {
       lastOwnSeq = Math.max(lastOwnSeq, result.data.seq);
       markSeen(result.data.seq);
       retryDelay = 1000;
-      recovered(pump);
-      settle();
+      forgetRetry(pump);
+      // 送信待ちが残っていれば、先に送り始める。settle が先だと、受理される前に編集を再開する
       void pump();
+      settle();
       return;
     }
     if (result.response.status === 409) {
-      await resync();
+      resync();
       return;
     }
     fail(result.response.status);
@@ -605,27 +657,26 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     if (disposed || snapshot.generation !== generation) return;
     if (!result) {
-      // 待つ間に保存済みと分かっていれば再送が残らないので、offline にすると戻せない
-      if (contiguous > flushedSeq) offline(retryFlush);
+      offline(retryFlush);
       return;
     }
     if (result.data) {
       flushedSeq = Math.max(flushedSeq, result.data.flushed_seq);
       options.onFlushed?.(result.data.file, result.data.flushed_seq > seq ? null : markdown);
-      recovered(retryFlush);
+      forgetRetry(retryFlush);
       unflushedSince = performance.now();
       settle();
       return;
     }
     const status = result.response.status;
     if (status === 409 || status === 400) {
-      await resync();
+      resync();
       return;
     }
     if (status === 413) {
       const message = (result.error as { message?: unknown } | undefined)?.message;
       rejected = { seq, state: message === 'document-too-large' ? 'body-too-large' : 'quota' };
-      recovered(retryFlush);
+      forgetRetry(retryFlush);
       unflushedSince = performance.now();
       settle();
       return;
@@ -650,7 +701,10 @@ export function createCollabSession(options: CollabSessionOptions) {
     const events = create(url);
     source = events;
     // 購読が成立する前の更新は届かないので、つなぐたびに状態を取り直す
-    events.addEventListener('open', () => void resync());
+    events.addEventListener('open', () => {
+      lost = false;
+      resync();
+    });
     events.addEventListener('update', (event) => {
       const {
         epoch: eventEpoch,
@@ -663,7 +717,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       };
       // 別の世代の更新は当てない（reset の後に古い世代の発行が届き得る）。手元が古ければ取り直す
       if (eventEpoch !== epoch) {
-        if (epoch !== null) void resync();
+        if (epoch !== null) resync();
         return;
       }
       if (seq > contiguous && !ahead.has(seq)) {
@@ -680,16 +734,18 @@ export function createCollabSession(options: CollabSessionOptions) {
         // 壊れた awareness は表示にしか使わないので捨てる
       }
     });
-    events.addEventListener('reset', () => void resync());
+    events.addEventListener('reset', () => resync());
     events.addEventListener('error', () => {
       if (source !== events) return;
-      if (snapshot.status === 'synced') set({ status: 'offline' });
+      lost = true;
+      settle();
       // ブラウザが再接続を諦めたら開き直す
       if (events.readyState === 2) {
         timers.reconnect = setTimeout(connect, retryDelay);
         retryDelay = Math.min(retryDelay * 2, timing.retryMax);
       }
     });
+    settle();
   }
 
   // ---- タブの可視 ----
@@ -704,6 +760,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     paused = true;
     closeSource();
+    settle();
     removeAwarenessStates(snapshot.awareness, [snapshot.doc.clientID], 'local');
   }
 
