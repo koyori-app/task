@@ -119,8 +119,8 @@ export type CollabSessionOptions = {
   createEventSource?: (url: string) => EventSource;
   /** 状態が変わるたびに呼ぶ */
   onChange?: () => void;
-  /** flush が本文を書いた（または書き済みを確かめた）ときに呼ぶ */
-  onFlushed?: (file: DriveFile, markdown: string) => void;
+  /** flush が本文を書いた（または書き済みを確かめた）ときに呼ぶ。markdown は、より新しい本文が書かれていれば null */
+  onFlushed?: (file: DriveFile, markdown: string | null) => void;
   timing?: Partial<typeof COLLAB_TIMING>;
   visibility?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>;
 };
@@ -531,11 +531,13 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     if (result.data) {
       flushedSeq = Math.max(flushedSeq, result.data.flushed_seq);
-      options.onFlushed?.(result.data.file, markdown);
-      const done = pending.length === 0 && flushedSeq >= lastOwnSeq;
-      if (done) unflushedSince = null;
-      // flush の間に受理された更新のタイマーは、flushing で空振りしている
-      else scheduleFlush();
+      options.onFlushed?.(result.data.file, result.data.flushed_seq > seq ? null : markdown);
+      const ownDone = pending.length === 0 && flushedSeq >= lastOwnSeq;
+      if (ownDone) unflushedSince = null;
+      // 他の人の更新も、受け取った分が書かれるまでは保存済みにしない（次の flush が 413 になり得る）
+      const done = ownDone && ahead.size === 0 && flushedSeq >= contiguous;
+      // flush の間に受け取った更新のタイマーは、flushing で空振りしている
+      if (!done) scheduleFlush();
       if (snapshot.status === 'offline') snapshot.status = 'synced';
       set({ saveState: done ? 'saved' : 'saving' });
       return;
@@ -596,9 +598,10 @@ export function createCollabSession(options: CollabSessionOptions) {
       if (seq > contiguous && !ahead.has(seq)) {
         Y.applyUpdate(snapshot.doc, fromBase64(data), REMOTE);
       }
+      const before = contiguous;
       markSeen(seq);
-      // 他の人が文書を縮めたかもしれない
-      if (bodyRejected()) scheduleFlush();
+      // 他の人が文書を縮めたかもしれない。処理済みの更新が遅れて届いただけなら送り直さない
+      if (bodyRejected() && contiguous > before) scheduleFlush();
     });
     events.addEventListener('awareness', (event) => {
       const { data } = JSON.parse((event as MessageEvent<string>).data) as { data: string };
@@ -761,7 +764,7 @@ export function useDocumentCollab(options: {
   user: MaybeRefOrGetter<{ id: string; name: string } | null>;
   schemaVersion: number;
   loadCodec: () => Promise<CollabCodec>;
-  onFlushed?: (file: DriveFile, markdown: string) => void;
+  onFlushed?: (file: DriveFile, markdown: string | null) => void;
 }) {
   const state = shallowRef<CollabSnapshot | null>(null);
   let session: CollabSession | null = null;

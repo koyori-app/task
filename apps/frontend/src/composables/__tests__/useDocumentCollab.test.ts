@@ -184,7 +184,7 @@ let server: FakeServer;
 const sessions: CollabSession[] = [];
 
 function open(options: { visibility?: FakeVisibility; id?: string } = {}) {
-  const flushed: unknown[] = [];
+  const flushed: (string | null)[] = [];
   const session = createCollabSession({
     tenantId: 'tenant-1',
     fileId: 'file-1',
@@ -194,7 +194,7 @@ function open(options: { visibility?: FakeVisibility; id?: string } = {}) {
     apiBase: '/api',
     createEventSource: (url) => new FakeEventSource(url, server) as unknown as EventSource,
     visibility: options.visibility as unknown as Document,
-    onFlushed: (file) => flushed.push(file),
+    onFlushed: (_file, markdown) => flushed.push(markdown),
   });
   sessions.push(session);
   return { session, flushed };
@@ -217,6 +217,22 @@ function type(session: CollabSession, text: string) {
   const paragraph = new Y.XmlElement('paragraph');
   paragraph.insert(0, [new Y.XmlText(text)]);
   fragment.push([paragraph]);
+}
+
+/** 他の人が段落を足した更新を、サーバーが受理して流す */
+function typeAsOther(text: string) {
+  const other = new Y.Doc();
+  Y.applyUpdate(other, server.merged());
+  const before = Y.encodeStateVector(other);
+  const paragraph = new Y.XmlElement('paragraph');
+  paragraph.insert(0, [new Y.XmlText(text)]);
+  other.getXmlFragment('default').push([paragraph]);
+  const update = Y.encodeStateAsUpdate(other, before);
+  server.updates.push(update);
+  server.seq += 1;
+  for (const source of [...server.sources]) {
+    source.emit('update', { epoch: server.epoch, seq: server.seq, data: toBase64(update) });
+  }
 }
 
 beforeEach(() => {
@@ -644,19 +660,73 @@ describe('createCollabSession', () => {
     type(session, 'x');
     await vi.advanceTimersByTimeAsync(2000);
     expect(session.snapshot.saveState).toBe('body-too-large');
-    const other = new Y.Doc();
-    Y.applyUpdate(other, server.merged());
-    const update = Y.encodeStateAsUpdate(other);
-    server.updates.push(update);
-    server.seq += 1;
+    typeAsOther('from B');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.routes('flush')).toHaveLength(2);
+    expect(server.body).toContain('from B');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it.each([
+    ['document-too-large', 'body-too-large'],
+    ['content-too-large', 'quota'],
+  ] as const)(
+    'flush の間に他の人の更新が届いたら、古い flush が通っても保存済みにせず、次の 413 %s を出す',
+    async (message, state) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set('flush', [{ status: 413, message }]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(session.snapshot.saveState).toBe(state);
+
+      server.latency.set('flush', 3000);
+      typeAsOther('shrink');
+      // 2 秒で flush が始まり、応答を待つ間に次の更新が届く。そのタイマーは応答より先に発火する
+      await vi.advanceTimersByTimeAsync(2500);
+      typeAsOther('grow');
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(server.flushedSeq).toBe(2);
+      expect(session.snapshot.saveState).toBe('saving');
+
+      server.overrides.set('flush', [{ status: 413, message }]);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(server.routes('flush').at(-1)!.body).toMatchObject({ seq: 3 });
+      expect(session.snapshot.saveState).toBe(state);
+    },
+  );
+
+  it('flush の間に他の人が新しい本文を書いていたら、送った Markdown を書かれた本文として渡さない', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    server.latency.set('flush', 1000);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2500);
+    typeAsOther('from B');
+    server.flushedSeq = server.seq;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(flushed).toEqual([null]);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('flush の 413 の後に処理済みの更新が遅れて届いても、同じ本文を送り直さない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
     server.sources[0]!.emit('update', {
       epoch: server.epoch,
       seq: server.seq,
-      data: toBase64(update),
+      data: toBase64(server.updates.at(-1)!),
     });
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(server.routes('flush')).toHaveLength(2);
-    expect(session.snapshot.saveState).toBe('saved');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('body-too-large');
   });
 
   it.each(['document-too-large', 'content-too-large'])(

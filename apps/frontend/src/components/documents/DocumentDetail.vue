@@ -160,12 +160,15 @@ const uploadFile = useProjectFileUpload(
 const bodyUploading = ref(false);
 
 /** flush が本文を書いた。本文とメタデータのキャッシュを置き換え、関連タスクと版を取り直す */
-function onFlushed(file: DriveFile, markdown: string) {
+function onFlushed(file: DriveFile, markdown: string | null) {
   queryClient.setQueryData(metaKey.value, file);
-  queryClient.setQueryData(driveFileContentQueryOptions(props.fileId).queryKey, {
-    body: markdown,
-    etag: file.etag,
-  });
+  const { queryKey } = driveFileContentQueryOptions(props.fileId);
+  if (markdown === null) {
+    // 次に使うときに取り直す。今取りに行くと、失敗したときに編集中の画面がエラーの表示に替わる
+    void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
+  } else {
+    queryClient.setQueryData(queryKey, { body: markdown, etag: file.etag });
+  }
   void queryClient.invalidateQueries({ queryKey: tasksKey.value });
   void queryClient.invalidateQueries({
     queryKey: driveFileRevisionsQueryOptions(props.tenantId, props.fileId).queryKey,

@@ -18,7 +18,7 @@ const collab = vi.hoisted(() => ({
   state: null as unknown as ShallowRef<CollabSnapshot | null>,
   options: null as unknown as {
     enabled: () => boolean;
-    onFlushed?: (file: unknown, markdown: string) => void;
+    onFlushed?: (file: unknown, markdown: string | null) => void;
   },
   unsaved: false,
   flushNow: vi.fn(),
@@ -443,6 +443,20 @@ describe('DocumentDetail 共同編集', () => {
       .find((data) => (data as { body?: string } | undefined)?.body !== undefined);
     expect(cached).toEqual({ body: '新しい本文\n', etag: '"sha256:new"' });
     expect(taskFetches).toBe(before + 1);
+  });
+
+  it('他の人の新しい本文が書かれていたら、本文のキャッシュは置き換えずに古いものとして扱う', async () => {
+    mountDetail();
+    await flushPromises();
+    await synced();
+    collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, null);
+    await flushPromises();
+    const query = queryClient
+      .getQueryCache()
+      .findAll()
+      .find(({ state }) => (state.data as { body?: string } | undefined)?.body !== undefined)!;
+    expect((query.state.data as { body: string }).body).toBe('旧い本文');
+    expect(query.state.isInvalidated).toBe(true);
   });
 
   it('未保存の変更がある間は、離脱とリンクの移動を確認する', async () => {
