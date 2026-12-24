@@ -240,7 +240,9 @@ describe('ProjectSettingsView', () => {
       mountView();
       await flushPromises();
       const hasPublicTab = () =>
-        [...document.body.querySelectorAll('button')].some((b) => b.textContent?.trim() === '公開');
+        [...document.body.querySelectorAll('nav[aria-label="設定セクション"] a')].some(
+          (b) => b.textContent?.trim() === '公開',
+        );
       expect(hasPublicTab()).toBe(false);
       release();
       await vi.waitFor(() => expect(hasPublicTab()).toBe(true));
@@ -288,7 +290,9 @@ describe('ProjectSettingsView', () => {
       await flushPromises();
       await vi.waitFor(() => expect(document.body.textContent).not.toContain('公開設定を読み込め'));
       expect(
-        [...document.body.querySelectorAll('button')].some((b) => b.textContent?.trim() === '公開'),
+        [...document.body.querySelectorAll('nav[aria-label="設定セクション"] a')].some(
+          (b) => b.textContent?.trim() === '公開',
+        ),
       ).toBe(false);
     });
 
@@ -301,7 +305,9 @@ describe('ProjectSettingsView', () => {
       await flushPromises();
       expect(calls).toHaveLength(0);
       expect(
-        [...document.body.querySelectorAll('button')].some((b) => b.textContent?.trim() === '公開'),
+        [...document.body.querySelectorAll('nav[aria-label="設定セクション"] a')].some(
+          (b) => b.textContent?.trim() === '公開',
+        ),
       ).toBe(false);
     });
   });

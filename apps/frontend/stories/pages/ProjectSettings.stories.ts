@@ -543,7 +543,7 @@ export const PublicSection: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const user = userEvent.setup();
-    await user.click(await canvas.findByRole('button', { name: '公開' }));
+    await user.click(await canvas.findByRole('link', { name: '公開' }));
     await expect(canvas.findByRole('heading', { name: '公開' })).resolves.toBeInTheDocument();
     await expect(
       canvas.findByText(
