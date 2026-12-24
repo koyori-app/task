@@ -6,7 +6,7 @@ use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 
 use crate::auth::{AuthError, create_password_hash_async};
@@ -92,15 +92,9 @@ async fn ensure_active_admin(txn: &DatabaseTransaction, actor_id: Uuid) -> Resul
     Ok(())
 }
 
-/// 強制削除した行のメールアドレス。墓標かどうかもこの値で見分ける。
-/// 形を変えるときは [`ensure_not_last_admin`] の SQL もそろえる。
-fn tombstone_email(user_id: Uuid) -> String {
-    format!("deleted+{user_id}@invalid.local")
-}
-
 /// [`find_human_user`] と同じ規則で、利用者の行を `FOR UPDATE` で読む。
 async fn lock_human_user(txn: &DatabaseTransaction, id: Uuid) -> Result<users::Model, AppError> {
-    let user = crate::avatar::lock_user(txn, id)
+    let user = crate::user_guard::lock_user(txn, id)
         .await?
         .ok_or(AppError::NotFound)?;
     if user.is_bot() {
@@ -122,16 +116,13 @@ pub async fn ensure_not_last_admin<C: ConnectionTrait>(
     if !target.is_admin || target.is_suspended {
         return Ok(());
     }
-    let remaining = users::Entity::find()
+    let others = users::Entity::find()
         .filter(users::Column::IsAdmin.eq(true))
         .filter(users::Column::IsSuspended.eq(false))
         .filter(users::Column::Id.ne(target_id))
-        .filter(Expr::cust(
-            "users.email <> 'deleted+' || users.id::text || '@invalid.local'",
-        ))
-        .count(db)
+        .all(db)
         .await?;
-    if remaining == 0 {
+    if others.iter().all(users::Model::is_tombstone) {
         return Err(AppError::Forbidden);
     }
     Ok(())
@@ -212,7 +203,7 @@ async fn delete_user_cascade(
 
     let tombstone_username = format!("deleted-{user_id}");
     let mut active: users::ActiveModel = user.into();
-    active.email = Set(tombstone_email(user_id));
+    active.email = Set(users::tombstone_email(user_id));
     active.username = Set(tombstone_username);
     active.password_hash = Set(None);
     active.is_suspended = Set(true);
@@ -299,7 +290,7 @@ pub async fn update_user(
 
     // 強制削除した行は、停止を解いても昇格してもログインできない
     let revives = is_admin == Some(true) || is_suspended == Some(false);
-    if revives && user.email == tombstone_email(id) {
+    if revives && user.is_tombstone() {
         return Err(AppError::Forbidden);
     }
 

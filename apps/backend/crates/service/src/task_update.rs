@@ -17,7 +17,7 @@ use entity::{
 use payload::task_extensions::BulkUpdateFields;
 use payload::tasks::UpdateTaskRequest;
 
-use crate::access::require_project_access;
+use crate::access::require_assignable;
 use crate::custom_fields::{ensure_required_custom_fields, upsert_task_custom_field_values};
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch, dispatch_label_diff};
 use crate::task_activities::{extract_mentions, priority_label, status_name, task_label_entries};
@@ -279,7 +279,7 @@ async fn update_task_once(
             // 残る担当者の行には触れないので、確かめるのは新しく足す人だけ。プロジェクトに入れなく
             // なった人が残っていても、ほかの人を足し外しできる
             if !current.iter().any(|old| old.user_id == assignee.user_id) {
-                require_project_access(&txn, tenant_id, project_id, assignee.user_id).await?;
+                require_assignable(&txn, tenant_id, project_id, assignee.user_id).await?;
             }
         }
     }
@@ -656,7 +656,7 @@ pub async fn bulk_update_one(
     let updated = active.update(&txn).await?;
 
     if let Some(assignee_id) = update.assignee_id {
-        require_project_access(&txn, tenant_id, project_id, assignee_id).await?;
+        require_assignable(&txn, tenant_id, project_id, assignee_id).await?;
         let exists = task_assignees::Entity::find()
             .filter(task_assignees::Column::TaskId.eq(task_id))
             .filter(task_assignees::Column::UserId.eq(assignee_id))
