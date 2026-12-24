@@ -114,3 +114,53 @@ export const probeViewer: BrowserCommand<[]> = async (context) => {
     await page.unroute('https://probe.invalid/**');
   }
 };
+
+/** viewer の中の描きの様子（canvas の数とメモリの目安を、外から数える） */
+type ViewerPages = {
+  found: boolean;
+  /** 寸法を持つ（放されておらぬ）canvas の数 */
+  canvases?: number;
+  /** その canvas の画素の和（RGBA なら × 4 byte がメモリの目安） */
+  pixels?: number;
+  /** 頁の枠の数 */
+  frames?: number;
+  /** 頁ごとの「表示できませんでした」の数 */
+  pageErrors?: number;
+};
+
+function viewerFrame(context: Parameters<BrowserCommand<[]>>[0]) {
+  if (context.provider.name !== 'playwright') {
+    throw new Error(`provider ${context.provider.name} is not supported`);
+  }
+  const page = (context as unknown as { page: Page }).page;
+  return page.frames().find((f) => f.url().endsWith('/pdf-viewer/viewer.html')) ?? null;
+}
+
+/** viewer の中の canvas を数える。viewer は origin が null で、試験の頁からは中を読めぬので、playwright の frame で読む */
+export const inspectViewer: BrowserCommand<[]> = async (context) => {
+  const frame = viewerFrame(context);
+  if (!frame) return { found: false } satisfies ViewerPages;
+  const inside = await frame.evaluate(() => {
+    const canvases = Array.from(document.querySelectorAll('canvas')).filter(
+      (canvas) => canvas.width > 0 && canvas.height > 0,
+    );
+    return {
+      canvases: canvases.length,
+      pixels: canvases.reduce((sum, canvas) => sum + canvas.width * canvas.height, 0),
+      frames: document.querySelectorAll('.page').length,
+      pageErrors: document.querySelectorAll('.page-error').length,
+    };
+  });
+  return { found: true, ...inside } satisfies ViewerPages;
+};
+
+/** viewer の中を、文書の高さに対する割合（0 は先頭、1 は末尾）の所まで送る */
+export const scrollViewer: BrowserCommand<[fraction: number]> = async (context, fraction) => {
+  const frame = viewerFrame(context);
+  if (!frame) return false;
+  await frame.evaluate((at) => {
+    const max = document.documentElement.scrollHeight - window.innerHeight;
+    window.scrollTo(0, Math.max(0, Math.round(max * at)));
+  }, fraction);
+  return true;
+};

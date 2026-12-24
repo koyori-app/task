@@ -4,7 +4,15 @@ import { mount, type VueWrapper } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 
 import TaskAttachments from '../TaskAttachments.vue';
-import { asciiPdf, fakePdf, japaneseCMapPdf, japaneseEmbeddedPdf, jpxPdf } from './pdf-samples';
+import {
+  asciiPdf,
+  brokenMiddlePagePdf,
+  fakePdf,
+  japaneseCMapPdf,
+  japaneseEmbeddedPdf,
+  jpxPdf,
+  manyPagesPdf,
+} from './pdf-samples';
 
 /** buildSrc/pdf-viewer-test-commands.ts の probeViewer が返す物（project が別なので型は写す） */
 type ViewerProbe = {
@@ -23,11 +31,25 @@ type ViewerProbe = {
   dataScript?: string;
 };
 
+/** buildSrc/pdf-viewer-test-commands.ts の inspectViewer が返す物 */
+type ViewerPages = {
+  found: boolean;
+  canvases?: number;
+  pixels?: number;
+  frames?: number;
+  pageErrors?: number;
+};
+
 declare module 'vitest/browser' {
   interface BrowserCommands {
     probeViewer: () => Promise<ViewerProbe>;
+    inspectViewer: () => Promise<ViewerPages>;
+    scrollViewer: (fraction: number) => Promise<boolean>;
   }
 }
+
+/** viewer が同時に canvas を持つ頁の数の上限（public/pdf-viewer/viewer.js の MAX_LIVE_CANVASES と同じ） */
+const MAX_LIVE_CANVASES = 6;
 
 /**
  * 実際のブラウザで、添付の PDF のプレビューを検める（`vp test --project pdf-browser --run`）。
@@ -104,14 +126,24 @@ async function waitForDone(view: VueWrapper) {
   });
 }
 
+/**
+ * viewer は見えておる頁と前後だけを描く。描きが一巡して止まった（phase が done）と、一頁でも
+ * 描けたか描けなかったかが揃えば、描き終わりと見る
+ */
 function finished(view: VueWrapper): string {
   const root = view.find('dialog [data-pdf-state]');
   if (!root.exists()) return 'none';
   if (root.attributes('data-pdf-state') === 'error') return 'error';
   const pages = Number(root.attributes('data-pdf-pages'));
   const rendered = Number(root.attributes('data-pdf-rendered'));
-  return pages > 0 && rendered >= Math.min(pages, 100) ? 'done-ready' : 'pending';
+  const failed = Number(root.attributes('data-pdf-failed'));
+  return root.attributes('data-pdf-phase') === 'done' && pages > 0 && rendered + failed > 0
+    ? 'done-ready'
+    : 'pending';
 }
+
+const numberOf = (view: VueWrapper, name: string) =>
+  Number(view.get('dialog [data-pdf-state]').attributes(name));
 
 /** iframe の範囲の画面に、背景（明るい色）でない画素がどれだけあるか。viewer の canvas の中身は、画面で見る */
 async function inkInViewer(view: VueWrapper): Promise<number> {
@@ -180,6 +212,62 @@ describe('添付の PDF のプレビュー（実ブラウザ）', () => {
     expect(assets.failed, JSON.stringify(assets)).toBe(0);
     expect(assets.wasm).toBeGreaterThan(0);
     expect(await inkInViewer(view)).toBeGreaterThan(5000);
+  });
+
+  it('頁の多い PDF（100 頁）でも、同時に持つ canvas は上限の内に収まる', async () => {
+    const view = await openPreview(manyPagesPdf(100));
+    await waitForDone(view);
+    expect(stateOf(view)).toBe('ready');
+    expect(numberOf(view, 'data-pdf-pages')).toBe(100);
+    const first = await commands.inspectViewer();
+    expect(first.found).toBe(true);
+    // canvas は見えておる頁と前後の分だけ（頁の枠は 100 頁ぶん並ぶ）
+    expect(first.canvases).toBeGreaterThan(0);
+    expect(first.canvases).toBeLessThanOrEqual(MAX_LIVE_CANVASES);
+    expect(first.frames).toBe(100);
+    expect(await inkInViewer(view)).toBeGreaterThan(300);
+    const renderedAtTop = numberOf(view, 'data-pdf-rendered');
+
+    // 中ほどと末尾へ送っても、canvas は上限の内のまま。送った先の頁が描かれる
+    for (const fraction of [0.5, 1]) {
+      expect(await commands.scrollViewer(fraction)).toBe(true);
+      await vi.waitFor(
+        async () => {
+          const now = await commands.inspectViewer();
+          expect(now.canvases).toBeGreaterThan(0);
+          expect(finished(view)).toBe('done-ready');
+        },
+        { timeout: 30_000 },
+      );
+      const moved = await commands.inspectViewer();
+      expect(moved.canvases).toBeLessThanOrEqual(MAX_LIVE_CANVASES);
+    }
+    expect(numberOf(view, 'data-pdf-rendered')).toBeGreaterThan(renderedAtTop);
+    expect(numberOf(view, 'data-pdf-max-live')).toBeLessThanOrEqual(MAX_LIVE_CANVASES);
+    expect(numberOf(view, 'data-pdf-failed')).toBe(0);
+  });
+
+  it('途中の頁が描けなくても、他の頁は残り、その頁だけに断りが出る', async () => {
+    const view = await openPreview(brokenMiddlePagePdf());
+    await waitForDone(view);
+    // 見えておる頁から描くので、末尾まで送って 2 頁目と 3 頁目にも手を付けさせる
+    expect(await commands.scrollViewer(1)).toBe(true);
+    await vi.waitFor(
+      () => {
+        expect(numberOf(view, 'data-pdf-failed')).toBeGreaterThanOrEqual(1);
+        expect(numberOf(view, 'data-pdf-rendered')).toBeGreaterThanOrEqual(2);
+      },
+      { timeout: 30_000 },
+    );
+    // 文書ごとの失敗にはせぬ（iframe を隠さぬ）
+    expect(stateOf(view)).toBe('ready');
+    // 描けなかった頁の枠に断りが出て、見えておる頁（末尾の 3 頁目）は描かれておる。
+    // 離れた 1 頁目は放されうるので、canvas は一枚以上とだけ見る（描けた頁の数は上の rendered で見た）
+    const inside = await commands.inspectViewer();
+    expect(inside.pageErrors).toBeGreaterThanOrEqual(1);
+    expect(inside.canvases).toBeGreaterThanOrEqual(1);
+    expect(await inkInViewer(view)).toBeGreaterThan(300);
+    expect(view.get('dialog').text()).toContain('表示できなかったページがあります');
   });
 
   it('PDF を名乗る HTML は、文書として開かれず script も走らぬ', async () => {

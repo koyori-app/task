@@ -57,6 +57,48 @@ export function asciiPdf(): Uint8Array {
   ]);
 }
 
+/**
+ * 頁の多い PDF（既定は 100 頁）。各頁に「PAGE <番号>」と大きく書く。A4 縦（595 × 842）。
+ * 物の番号: 1 Catalog、2 Pages、3 Font、4 から頁と中身が二つずつ並ぶ
+ */
+export function manyPagesPdf(count = 100): Uint8Array {
+  const objects: PdfObject[] = [
+    { dict: '<< /Type /Catalog /Pages 2 0 R >>' },
+    {
+      dict: `<< /Type /Pages /Kids [${Array.from({ length: count }, (_, i) => `${4 + i * 2} 0 R`).join(' ')}] /Count ${count} >>`,
+    },
+    { dict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>' },
+  ];
+  for (let n = 1; n <= count; n += 1) {
+    const page = 4 + (n - 1) * 2;
+    objects.push({
+      dict: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents ${page + 1} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`,
+    });
+    objects.push({ dict: '', stream: text(`BT /F1 72 Tf 60 700 Td (PAGE ${n}) Tj ET`) });
+  }
+  return buildPdf(objects);
+}
+
+/**
+ * 3 頁のうち 2 頁目だけが描けない PDF。2 頁目の枠が、自分を子に持つ頁の木（Pages）を名乗る。
+ * pdf.js は頁の数を 3 と読み、1 頁目と 3 頁目は描けるが、2 頁目の getPage は
+ * 「Pages tree contains circular reference.」で断る（pdfjs-dist 6.5.438 で確かめた形）。
+ */
+export function brokenMiddlePagePdf(): Uint8Array {
+  const pageDict = (contents: number) =>
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents ${contents} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`;
+  return buildPdf([
+    { dict: '<< /Type /Catalog /Pages 2 0 R >>' },
+    { dict: '<< /Type /Pages /Kids [4 0 R 6 0 R 7 0 R] /Count 3 >>' },
+    { dict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>' },
+    { dict: pageDict(5) },
+    { dict: '', stream: text('BT /F1 36 Tf 30 100 Td (PAGE 1) Tj ET') },
+    { dict: '<< /Type /Pages /Parent 2 0 R /Kids [6 0 R] /Count 1 >>' },
+    { dict: pageDict(8) },
+    { dict: '', stream: text('BT /F1 36 Tf 30 100 Td (PAGE 3) Tj ET') },
+  ]);
+}
+
 /** 先頭だけ %PDF- で、中身は script を持つ HTML */
 export function fakePdf(): Uint8Array {
   return text(
