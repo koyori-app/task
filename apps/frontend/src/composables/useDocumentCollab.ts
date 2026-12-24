@@ -236,6 +236,8 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   const needsFlush = () =>
     !inFlight() &&
+    // 切れている間は、他の人の更新を見落としているかもしれない
+    source?.readyState === 1 &&
     // 取り直しの前の文書を書かない。取り直しの最後に settle が予約し直す
     verified() &&
     contiguous > flushedSeq &&
@@ -303,8 +305,12 @@ export function createCollabSession(options: CollabSessionOptions) {
     );
   }
 
-  // 同期で flushing を立てる。タイマーを挟むと、結果を待つ間に編集を再開する
-  const retryFlush = () => void flush();
+  const retryFlush = () => {
+    // 今は送れない（欠番・送信待ち・切断）なら再送を残す。外すと、保存できないまま編集を再開する
+    if (!flushing && !needsFlush()) offline(retryFlush);
+    // 同期で flushing を立てる。タイマーを挟むと、結果を待つ間に編集を再開する
+    else void flush();
+  };
 
   // ---- 文書と awareness ----
 
@@ -538,6 +544,8 @@ export function createCollabSession(options: CollabSessionOptions) {
         if (!(await doResync())) break;
         applied = target;
         forgetRetry(runResync);
+        // 欠番の要求が残っていてもう 1 回取る間も、編集は再開する
+        settleStatus();
         retryDelay = 1000;
         refreshParticipants();
         // 自分の awareness を出し直す（つなぎ直した相手に見えるように）
@@ -622,7 +630,8 @@ export function createCollabSession(options: CollabSessionOptions) {
       forgetRetry(pump);
       // 送信待ちが残っていれば、先に送り始める。settle が先だと、受理される前に編集を再開する
       void pump();
-      settle();
+      // この更新を待って見送った flush の再送は、つながったのですぐ送る
+      settle(retries.has(retryFlush) ? 0 : undefined);
       return;
     }
     if (result.response.status === 409) {
@@ -703,6 +712,9 @@ export function createCollabSession(options: CollabSessionOptions) {
     // 購読が成立する前の更新は届かないので、つなぐたびに状態を取り直す
     events.addEventListener('open', () => {
       lost = false;
+      // 前の取り直しの失敗は、この後の GET が引き受ける。他に再送が無ければ、切れているとは出さない
+      forgetRetry(runResync);
+      if (retries.size === 0 && !sending && !flushing) recovering = false;
       resync();
     });
     events.addEventListener('update', (event) => {
@@ -715,9 +727,10 @@ export function createCollabSession(options: CollabSessionOptions) {
         seq: number;
         data: string;
       };
-      // 別の世代の更新は当てない（reset の後に古い世代の発行が届き得る）。手元が古ければ取り直す
+      // 別の世代の更新は当てない（reset の後に古い世代の発行が届き得る）。手元が古ければ取り直す。
+      // 世代がまだ無いときは、実行中の取得・作成の応答に入っていないかもしれない
       if (eventEpoch !== epoch) {
-        if (epoch !== null) resync();
+        if (epoch !== null || resyncing) resync();
         return;
       }
       if (seq > contiguous && !ahead.has(seq)) {
