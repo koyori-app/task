@@ -323,6 +323,8 @@ function mountSection(
     callbackError?: string;
     /** GitLab の callback が付けた失敗の理由（`gitlab_error`） */
     gitlabCallbackError?: string;
+    /** Forgejo の callback が付けた失敗の理由（`forgejo_error`） */
+    forgejoCallbackError?: string;
     /** GitLab の callback が Webhook を消して戻った印（`gitlab_webhook`） */
     gitlabWebhook?: string;
     stashedToken?: string;
@@ -336,6 +338,8 @@ function mountSection(
   if (options.callbackError !== undefined) search.set('github_error', options.callbackError);
   if (options.gitlabCallbackError !== undefined)
     search.set('gitlab_error', options.gitlabCallbackError);
+  if (options.forgejoCallbackError !== undefined)
+    search.set('forgejo_error', options.forgejoCallbackError);
   if (options.gitlabWebhook !== undefined) search.set('gitlab_webhook', options.gitlabWebhook);
   const hash = new URLSearchParams();
   if (options.selectToken !== undefined) hash.set('github_select', options.selectToken);
@@ -2043,6 +2047,15 @@ describe('Forgejo の連携カード', () => {
     expect(document.body.textContent).toContain('org/app');
   });
 
+  it('callback の内部の失敗を文言にし、URL から落とす', async () => {
+    stubFetch({ connected: false, forgejo: { connected: false } });
+    mountSection({ forgejoCallbackError: 'internal_error' });
+    await flushPromises();
+
+    expect(document.body.textContent).toContain('連携の処理中にエラーが発生しました');
+    expect(window.location.search).not.toContain('forgejo_error');
+  });
+
   it('片方と連携中なら、もう片方の「連携する」を押せず理由を出す', async () => {
     stubFetch({ connected: true, forgejo: { connected: false } });
     mountSection();
@@ -2239,6 +2252,17 @@ describe('GitLab の連携カード', () => {
 
     expect(document.body.textContent).toContain('GitLab と通信できませんでした');
     expect(window.location.search).not.toContain('gitlab_error');
+  });
+
+  it.each([
+    ['internal_error', '連携の処理中にエラーが発生しました'],
+    ['forbidden', 'この操作を行う権限がありません'],
+  ])('callback の理由 %s を文言にする', async (reason, message) => {
+    stubFetch({ connected: false, gitlab: { connected: false } });
+    mountSection({ gitlabCallbackError: reason });
+    await flushPromises();
+
+    expect(document.body.textContent).toContain(message);
   });
 
   it('ほかのホストと連携中なら GitLab の「連携する」を押せず理由を出す', async () => {

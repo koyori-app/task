@@ -2304,10 +2304,10 @@ async fn github_http_integration_suite() {
             .expect("store select token");
 
         let (a, b, c, d) = tokio::join!(
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
+            github_oauth_state::take_select_token(&app.state.redis_client, &token),
         );
         let claimed = [a, b, c, d]
             .into_iter()
@@ -2336,7 +2336,7 @@ async fn github_http_integration_suite() {
         .await
         .expect("restore select token");
         let (_, ttl_after_restore) =
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token)
+            github_oauth_state::take_select_token(&app.state.redis_client, &token)
                 .await
                 .expect("claim restored token")
                 .expect("restored token is usable again");
@@ -2596,11 +2596,10 @@ async fn github_http_integration_suite() {
 
         // 有効期限は 600 秒。期限の直前は使え、到達後は拒否される
         // （600 秒待つ代わりに、取り上げた残り TTL を縮めて戻す）
-        let (payload, ttl) =
-            github_oauth_state::claim_select_token(&app.state.redis_client, &token)
-                .await
-                .expect("claim select token")
-                .expect("select token exists");
+        let (payload, ttl) = github_oauth_state::take_select_token(&app.state.redis_client, &token)
+            .await
+            .expect("claim select token")
+            .expect("select token exists");
         assert!((590_000..=600_000).contains(&ttl), "TTL は 600 秒: {ttl}");
         github_oauth_state::restore_select_token(&app.state.redis_client, &token, &payload, 2_000)
             .await

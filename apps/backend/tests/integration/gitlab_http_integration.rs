@@ -62,6 +62,17 @@ async fn select_token(s: &Setup) -> String {
 }
 
 async fn select_token_for(s: &Setup, tp: &TestTenantProject) -> String {
+    let state = authorize_state(s, tp).await;
+    let location = callback_location(s, &format!("state={state}&code=the-code")).await;
+    let (_, token) = location
+        .split_once("#gitlab_select=")
+        .unwrap_or_else(|| panic!("選択トークンはフラグメントで渡す: {location}"));
+    assert!(!location.contains(GITLAB_USER_TOKEN));
+    token.to_string()
+}
+
+/// 認可を始めて、認可画面へ渡した state を返す。
+async fn authorize_state(s: &Setup, tp: &TestTenantProject) -> String {
     let res = s
         .app
         .get(&format!(
@@ -93,24 +104,68 @@ async fn select_token_for(s: &Setup, tp: &TestTenantProject) -> String {
             .expect("redirect_uri")
             .ends_with("/v1/gitlab/callback")
     );
-    let state = query("state").expect("state");
+    query("state").expect("state")
+}
 
-    let callback = s
-        .app
-        .get(&format!("/v1/gitlab/callback?state={state}&code=the-code"))
-        .await;
-    assert!(crate::common::is_redirect(callback.status()));
-    let location = callback
+/// callback を叩き、戻り先の URL を返す。
+async fn callback_location(s: &Setup, query: &str) -> String {
+    let callback = s.app.get(&format!("/v1/gitlab/callback?{query}")).await;
+    assert_eq!(callback.status(), StatusCode::TEMPORARY_REDIRECT);
+    callback
         .headers()
         .get("location")
         .and_then(|v| v.to_str().ok())
         .expect("callback location")
-        .to_string();
-    let (_, token) = location
-        .split_once("#gitlab_select=")
-        .unwrap_or_else(|| panic!("選択トークンはフラグメントで渡す: {location}"));
-    assert!(!location.contains(GITLAB_USER_TOKEN));
-    token.to_string()
+        .to_string()
+}
+
+/// 戻り先が決まった後の失敗は、JSON ではなく設定画面へ理由付きで戻す。
+#[tokio::test]
+async fn a_callback_without_code_returns_to_the_settings() {
+    let s = setup().await;
+    let state = authorize_state(&s, &s.tp).await;
+    let location = callback_location(&s, &format!("state={state}")).await;
+    assert!(
+        location.ends_with("&gitlab_error=authorization_denied"),
+        "{location}"
+    );
+    // 対照: 新しい state と code なら選択トークンを返す
+    assert!(!select_token(&s).await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_takes_of_one_select_token_let_only_one_through() {
+    use service::gitlab::install_state::{restore_select_token, take_select_token};
+
+    let s = setup().await;
+    let token = select_token(&s).await;
+    let redis = &s.app.state.redis_client;
+    let (a, b, c, d) = tokio::join!(
+        take_select_token(redis, &token),
+        take_select_token(redis, &token),
+        take_select_token(redis, &token),
+        take_select_token(redis, &token),
+    );
+    let mut taken: Vec<_> = [a, b, c, d]
+        .into_iter()
+        .filter_map(|r| r.expect("take"))
+        .collect();
+    assert_eq!(taken.len(), 1, "権利を取れるのは 1 本だけ");
+    let (payload, ttl) = taken.remove(0);
+    assert_eq!(payload.project_id, s.tp.project_id);
+    assert!(ttl > 500_000, "残り TTL はミリ秒で返す: {ttl}");
+
+    // 戻しても有効期限は延びない
+    restore_select_token(redis, &token, &payload, 2_000)
+        .await
+        .expect("restore");
+    let mut conn = redis.conn.acquire().await.unwrap();
+    let pttl: i64 = redis::cmd("PTTL")
+        .arg(format!("gitlab_select:{token}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!((1..=2_000).contains(&pttl), "{pttl}");
 }
 
 async fn list_projects(s: &Setup, token: &str) -> reqwest::Response {

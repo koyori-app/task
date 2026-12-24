@@ -3,15 +3,13 @@
 //! 選択トークンは利用者の OAuth2 のアクセストークンを暗号化して持つ。Redis の外
 //! （URL のクエリ・ログ・API の応答・`apalis.jobs`）へは出さない。
 
-use std::sync::LazyLock;
-
 use anyhow::Context;
 use auth_core::state::StateStore;
 use common::cache::redis::RedisConnection;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::forge::select_token;
 use crate::oauth::state::RedisStateStore;
 
 const STATE_PREFIX: &str = "forgejo_oauth_state:";
@@ -86,14 +84,7 @@ pub async fn store_select_token(
     token: &str,
     payload: &ForgejoSelectPayload,
 ) -> Result<(), anyhow::Error> {
-    let value = serde_json::to_string(payload).context("serialize forgejo select payload")?;
-    RedisStateStore::new(redis)
-        .store(&format!("{SELECT_PREFIX}{token}"), &value, TTL_SECS)
-        .await
-}
-
-fn decode<T: DeserializeOwned>(raw: &str) -> Result<T, anyhow::Error> {
-    serde_json::from_str(raw).context("deserialize forgejo select payload")
+    select_token::store(redis, SELECT_PREFIX, token, payload, TTL_SECS).await
 }
 
 /// 一覧の取得用。消さずに読む（確定するまで何度でも開ける）。
@@ -101,56 +92,15 @@ pub async fn peek_select_token(
     redis: &RedisConnection,
     token: &str,
 ) -> Result<Option<ForgejoSelectPayload>, anyhow::Error> {
-    let mut conn = redis
-        .conn
-        .acquire()
-        .await
-        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
-    let raw: Option<String> = redis::cmd("GET")
-        .arg(format!("{SELECT_PREFIX}{token}"))
-        .query_async(&mut conn)
-        .await
-        .map_err(|e| anyhow::anyhow!("redis GET forgejo select: {e}"))?;
-    raw.as_deref().map(decode).transpose()
+    select_token::peek(redis, SELECT_PREFIX, token).await
 }
-
-/// GET + PTTL + DEL を 1 回で行う。
-static TAKE_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
-        r#"
-        local value = redis.call('GET', KEYS[1])
-        if not value then
-            return nil
-        end
-        local pttl = redis.call('PTTL', KEYS[1])
-        redis.call('DEL', KEYS[1])
-        return { value, tostring(pttl) }
-        "#,
-    )
-});
 
 /// 連携を確定させる 1 リクエストだけを通す。戻り値は payload と残り TTL（ミリ秒）。
 pub async fn take_select_token(
     redis: &RedisConnection,
     token: &str,
 ) -> Result<Option<(ForgejoSelectPayload, i64)>, anyhow::Error> {
-    let mut conn = redis
-        .conn
-        .acquire()
-        .await
-        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
-    let taken: Option<(String, String)> = TAKE_SCRIPT
-        .key(format!("{SELECT_PREFIX}{token}"))
-        .invoke_async(&mut conn)
-        .await
-        .map_err(|e| anyhow::anyhow!("redis take forgejo select: {e}"))?;
-    let Some((raw, pttl)) = taken else {
-        return Ok(None);
-    };
-    Ok(Some((
-        decode(&raw)?,
-        pttl.parse().context("parse forgejo select pttl")?,
-    )))
+    select_token::take(redis, SELECT_PREFIX, token).await
 }
 
 /// 取り上げたトークンを残り TTL のまま戻す（有効期限は延ばさない）。
@@ -160,22 +110,5 @@ pub async fn restore_select_token(
     payload: &ForgejoSelectPayload,
     ttl_millis: i64,
 ) -> Result<(), anyhow::Error> {
-    if ttl_millis <= 0 {
-        return Ok(());
-    }
-    let value = serde_json::to_string(payload).context("serialize forgejo select payload")?;
-    let mut conn = redis
-        .conn
-        .acquire()
-        .await
-        .map_err(|e| anyhow::anyhow!("redis acquire: {e}"))?;
-    let _: () = redis::cmd("SET")
-        .arg(format!("{SELECT_PREFIX}{token}"))
-        .arg(value)
-        .arg("PX")
-        .arg(ttl_millis)
-        .query_async(&mut conn)
-        .await
-        .map_err(|e| anyhow::anyhow!("redis restore forgejo select: {e}"))?;
-    Ok(())
+    select_token::restore(redis, SELECT_PREFIX, token, payload, ttl_millis).await
 }

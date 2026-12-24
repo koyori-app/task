@@ -39,6 +39,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::error::AppError;
 use crate::extractors::AuthUser;
+use crate::handlers::forge::token_from_headers;
 use crate::handlers::github::{
     enqueue_import, integration_already_connected, require_integration_manager,
     settings_redirect_url,
@@ -213,6 +214,36 @@ pub async fn gitlab_callback(
         payload.project_id,
     )
     .await?;
+    let (tenant_id, project_id) = (payload.tenant_id, payload.project_id);
+
+    // 理由を付けていない失敗（Redis・DB の障害など）も、JSON ではなく設定画面へ戻す。
+    // 障害を隠さないよう、ここで error として残す。
+    match finish_callback(&state, gitlab, &auth, payload, &query, &redirect_to).await {
+        Ok(response) => Ok(response),
+        Err(e) => {
+            tracing::error!(
+                error = ?e,
+                %tenant_id,
+                %project_id,
+                "gitlab callback: failed after the redirect target was resolved"
+            );
+            Ok(
+                Redirect::temporary(&format!("{redirect_to}&gitlab_error=internal_error"))
+                    .into_response(),
+            )
+        }
+    }
+}
+
+/// 戻り先が決まった後の callback。`Err` は呼び出し側が `internal_error` で設定画面へ戻す。
+async fn finish_callback(
+    state: &AppState,
+    gitlab: &GitlabIntegrationSettings,
+    auth: &AuthUser,
+    payload: GitlabOAuthState,
+    query: &GitlabCallbackQuery,
+    redirect_to: &str,
+) -> Result<Response, AppError> {
     let fail = |reason: &str| -> Result<Response, AppError> {
         Ok(Redirect::temporary(&format!("{redirect_to}&gitlab_error={reason}")).into_response())
     };
@@ -220,7 +251,9 @@ pub async fn gitlab_callback(
     if query.error.is_some() {
         return fail("authorization_denied");
     }
-    let code = query.code.as_deref().ok_or(AppError::BadRequest)?;
+    let Some(code) = query.code.as_deref() else {
+        return fail("authorization_denied");
+    };
     let Some(instance) = gitlab.instance(&payload.instance_url) else {
         // 運用者が許可の一覧から外した。外へは通信しない
         return fail("gitlab_unavailable");
@@ -233,7 +266,7 @@ pub async fn gitlab_callback(
             client_secret: instance.client_secret.clone(),
         },
         code,
-        &callback_url(&state),
+        &callback_url(state),
         &payload.code_verifier,
     )
     .await
@@ -248,14 +281,19 @@ pub async fn gitlab_callback(
     // 消せなかった Webhook を消すための認可なら、選択トークンを作らずに消して戻る
     if let Some(hook) = payload.remove_hook {
         // 認可の間に権限を外されていないか、もう一度確かめる
-        require_integration_manager(&state, &auth, payload.tenant_id, payload.project_id).await?;
+        match require_integration_manager(state, auth, payload.tenant_id, payload.project_id).await
+        {
+            Ok(_) => {}
+            Err(AppError::Forbidden) => return fail("forbidden"),
+            Err(e) => return Err(e),
+        }
         return Ok(remove_left_hook(
-            &state,
+            state,
             gitlab,
             payload.project_id,
             &hook,
             &token.access_token,
-            &redirect_to,
+            redirect_to,
         )
         .await);
     }
@@ -329,14 +367,6 @@ async fn remove_left_hook(
     Redirect::temporary(&format!("{redirect_to}&gitlab_webhook=removed")).into_response()
 }
 
-fn select_token_from_headers(headers: &HeaderMap) -> Result<&str, AppError> {
-    headers
-        .get(SELECT_TOKEN_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .ok_or(AppError::BadRequest)
-}
-
 /// 選択トークンを経路と本人に照らして確かめ、利用者のトークンを取り出す。
 fn check_select_payload(
     gitlab: &GitlabIntegrationSettings,
@@ -386,7 +416,7 @@ pub async fn list_gitlab_projects(
     let gitlab = state.settings.require_gitlab()?;
     require_integration_manager(&state, &auth, tenant_id, project_id).await?;
 
-    let select_token = select_token_from_headers(&headers)?;
+    let select_token = token_from_headers(&headers, SELECT_TOKEN_HEADER)?;
     // 一覧は何度でも開けるようトークンを消費しない（確定は POST /connect）
     let stored = install_state::peek_select_token(&state.redis_client, select_token)
         .await

@@ -363,7 +363,8 @@ async fn only_people_who_can_unlink_can_remove_and_states_are_personal() {
         vec![admin.id.into()],
     )
     .await;
-    assert_eq!(s.callback(&state).await, Err(StatusCode::FORBIDDEN));
+    let location = s.callback(&state).await.expect("設定画面へ戻す");
+    assert!(location.ends_with("&gitlab_error=forbidden"), "{location}");
     assert_eq!(s.deletes(HOOK_ID).await, vec!["bot"]);
     // state は一度きり
     assert_eq!(s.callback(&state).await, Err(StatusCode::BAD_REQUEST));

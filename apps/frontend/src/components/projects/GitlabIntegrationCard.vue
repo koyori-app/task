@@ -30,6 +30,8 @@ const CALLBACK_ERRORS: Record<string, string> = {
   gitlab_unavailable: 'GitLab と通信できませんでした。時間をおいて、もう一度お試しください。',
   webhook_not_removed:
     'GitLab の Webhook を消せませんでした。別の GitLab のアカウントでログインしていないか、そのプロジェクトで Maintainer 以上かを確かめるか、GitLab のプロジェクトの設定から消してください。',
+  forbidden: 'この操作を行う権限がありません。プロジェクトの管理者に確認してください。',
+  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
 };
 
 const props = defineProps<{

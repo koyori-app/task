@@ -3,7 +3,7 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use axum_valid::Valid;
 use uuid::Uuid;
@@ -18,6 +18,18 @@ use payload::forge::{
     TaskForgeResponse,
 };
 use service::forge::task_forge;
+
+/// 選択トークン・認可トークンをリクエストヘッダーから読む（クエリに載せるとアクセスログに残る）。
+pub(crate) fn token_from_headers<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<&'a str, AppError> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .ok_or(AppError::BadRequest)
+}
 
 #[axum::debug_handler]
 #[utoipa::path(

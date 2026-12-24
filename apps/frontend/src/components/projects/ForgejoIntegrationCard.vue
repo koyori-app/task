@@ -27,6 +27,7 @@ const IMPORT_COOLDOWN_MS = 60_000;
 const CALLBACK_ERRORS: Record<string, string> = {
   authorization_denied: 'Forgejo での確認を完了できませんでした。もう一度お試しください。',
   forgejo_unavailable: 'Forgejo と通信できませんでした。時間をおいて、もう一度お試しください。',
+  internal_error: '連携の処理中にエラーが発生しました。時間をおいて、もう一度お試しください。',
 };
 
 const props = defineProps<{
