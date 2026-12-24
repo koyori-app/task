@@ -49,4 +49,8 @@ pub struct AppState {
     pub oauth_settings: OAuthSettings,
     pub http_client: reqwest::Client,
     pub webauthn: Arc<Webauthn>,
+    /// SSE の Redis の購読を process で共有する口
+    pub sse_hub: service::sse::SseHub,
+    /// 利用者ごとの SSE の同時接続の上限
+    pub sse_limiter: service::sse::SseLimiter,
 }

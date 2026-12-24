@@ -5856,6 +5856,24 @@
               }
             }
           },
+          "403": {
+            "description": "共有の作成者が、そのフォルダのプロジェクトに入れなくなっています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
+                }
+              }
+            }
+          },
           "404": {
             "description": "共有リンクが見つかりません",
             "content": {
@@ -5969,6 +5987,24 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "共有の作成者が、そのフォルダのプロジェクトに入れなくなっています",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "API 共通のエラー応答ボディ。",
+                  "required": ["message"],
+                  "properties": {
+                    "message": {
+                      "type": "string",
+                      "example": "internal-error"
+                    }
+                  }
                 }
               }
             }
@@ -11619,6 +11655,16 @@
               }
             }
           },
+          "429": {
+            "description": "利用者の SSE の同時接続が上限（`SSE_MAX_CONNECTIONS_PER_USER`）に達している",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -13153,19 +13199,18 @@
             }
           },
           "409": {
-            "description": "フォルダ内にファイルまたはサブフォルダが存在します",
+            "description": "移動でプロジェクトが変わり、フォルダか配下に共有がある（本文の `kind` に種類、数と置き場。動かす側は `revoke_shares: true` で共有を消して移し、移し先は `accept_destination_shares: true` で共有を消さずに移せる）、またはプロジェクトルートの移動",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/FolderMoveConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ServerError"
                     }
-                  }
+                  ]
                 }
               }
             }
@@ -16933,6 +16978,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "利用者の SSE の同時接続が上限（`SSE_MAX_CONNECTIONS_PER_USER`）に達している",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -41468,6 +41523,102 @@
           }
         }
       },
+      "FolderMoveConflict": {
+        "type": "object",
+        "description": "`PATCH` の移動が、共有があるために断られたときの `409` の本文。\n\nまだ同意を得ていない種類の共有だけを載せる（同意の済んだ側は載せない）。",
+        "required": ["message", "kind"],
+        "properties": {
+          "destination_shares": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FolderMoveShares",
+                "description": "移し先のフォルダとその祖先の共有（`kind` が `destination_shares` か `both` のとき）"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/FolderMoveConflictKind"
+              }
+            ],
+            "x-or-unknown": true
+          },
+          "message": {
+            "type": "string",
+            "description": "`folder-has-shares`",
+            "example": "folder-has-shares"
+          },
+          "source_shares": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FolderMoveShares",
+                "description": "動かすフォルダと配下の共有（`kind` が `source_shares` か `both` のとき）"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "FolderMoveConflictKind": {
+        "type": "string",
+        "description": "移動が、どの共有のために断られたか。",
+        "enum": ["source_shares", "destination_shares", "both"]
+      },
+      "FolderMoveShareFolder": {
+        "type": "object",
+        "description": "移動で消えることになる共有の、フォルダごとの数。",
+        "required": ["id", "name", "user_count", "public_link_count"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "public_link_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "公開リンクの数",
+            "minimum": 0
+          },
+          "user_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "利用者指定の共有の数",
+            "minimum": 0
+          }
+        }
+      },
+      "FolderMoveShares": {
+        "type": "object",
+        "description": "移動で消えることになる共有。宛先の利用者やリンクのトークンは載せない（数と置き場だけ）。",
+        "required": ["user_count", "public_link_count", "folders"],
+        "properties": {
+          "folders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FolderMoveShareFolder"
+            }
+          },
+          "public_link_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "user_count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ForgejoAuthorizeUrlResponse": {
         "type": "object",
         "required": ["url"],
@@ -46293,6 +46444,10 @@
       "UpdateFolderRequest": {
         "type": "object",
         "properties": {
+          "accept_destination_shares": {
+            "type": "boolean",
+            "description": "`true` で、移し先のフォルダかその祖先に共有があるとき、共有は消さずに移す（移した物が\nその共有から見えるようになる）。省略（`false`）で、共有があれば `409`（`FolderMoveConflict`）\nで断る。`revoke_shares` とは別の同意で、両方に当たるときは両方が要る。"
+          },
           "name": {
             "type": ["string", "null"]
           },
@@ -46300,6 +46455,10 @@
             "type": ["string", "null"],
             "format": "uuid",
             "description": "`null` でルートへ移動。フィールド省略時は変更なし。"
+          },
+          "revoke_shares": {
+            "type": "boolean",
+            "description": "`true` で、移動でプロジェクトが変わるとき、フォルダと配下の共有（利用者指定・公開リンク）を\n消してから移す。省略（`false`）で、共有があれば `409`（`FolderMoveConflict`）で断る。"
           }
         }
       },
