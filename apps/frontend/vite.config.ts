@@ -19,10 +19,21 @@ import { zstdCompressSync } from 'node:zlib';
 import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
 import { playwright } from '@vitest/browser-playwright';
 import { buildEnv } from './buildSrc/env';
+import { pdfViewerAssets } from './buildSrc/pdf-viewer';
+import { probeViewer } from './buildSrc/pdf-viewer-test-commands';
 const dirname =
   typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 
 dotenv.config({ path: path.resolve(dirname, '.env'), quiet: true });
+
+// 添付の PDF のプレビューを実ブラウザで撃つ project（pdf-browser）の対象。コンマ区切りで選ぶ。
+// 例: PDF_PREVIEW_BROWSERS=chromium,firefox,webkit
+const pdfPreviewBrowsers = (process.env.PDF_PREVIEW_BROWSERS ?? 'chromium')
+  .split(',')
+  .map((name) => name.trim())
+  .filter((name): name is 'chromium' | 'firefox' | 'webkit' =>
+    ['chromium', 'firefox', 'webkit'].includes(name),
+  );
 
 const coderAllowedHost = buildEnv.CODER_AGENT_URL
   ? `.${new URL(buildEnv.CODER_AGENT_URL).hostname}`
@@ -151,6 +162,8 @@ export default defineConfig(({ command }) => ({
     ...(sentryPlugin ? [sentryPlugin] : []),
     tailwindcss(),
     vue(),
+    // 添付の PDF の viewer（public/pdf-viewer/）が使う pdf.js の file を配る
+    pdfViewerAssets(),
   ],
   resolve: {
     alias: {
@@ -251,6 +264,31 @@ export default defineConfig(({ command }) => ({
             '../../.github/scripts/**/*.{test,spec}.mts',
           ],
           globals: true,
+        },
+      },
+      {
+        // 実ブラウザで、添付の PDF が描かれることと、PDF を名乗る別の物が文書として開かれぬことを検める。
+        // unit と同じく、root の vike や tailwind の plugin は持ち込まず、自前の plugin と alias だけで組む
+        extends: false,
+        plugins: [vue(), pdfViewerAssets()],
+        resolve: {
+          alias: {
+            '@/sentry.browser.config': path.resolve(dirname, 'sentry.browser.config.ts'),
+            '#': path.resolve(dirname, 'server'),
+            '@': path.resolve(dirname, 'src'),
+          },
+        },
+        test: {
+          name: 'pdf-browser',
+          include: ['src/**/*.browser.ts'],
+          browser: {
+            enabled: true,
+            headless: true,
+            provider: playwright({}),
+            // viewer の frame の中から、外へ届く道を試す（届かぬ事を縛る）
+            commands: { probeViewer },
+            instances: pdfPreviewBrowsers.map((browser) => ({ browser })),
+          },
         },
       },
       {

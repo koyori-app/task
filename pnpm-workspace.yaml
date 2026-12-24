@@ -36,6 +36,7 @@ catalog:
   '@tiptap/vue-3': 3.35.1
   '@tiptap/y-tiptap': 3.3.1
   lowlight: 3.3.0
+  pdfjs-dist: 6.5.438
   prosemirror-changeset: 2.4.6
   remark-breaks: 4.0.0
   remark-stringify: 11.0.0
@@ -50,6 +51,8 @@ minimumReleaseAgeExclude:
   - '@koyori-app/arc-vue@0.1.0-alpha.9'
 overrides:
   vite: 'catalog:'
+  # pdfjs-dist の任意の依存。Node 向けの native 部品で、ブラウザで動かす物には要らぬので入れぬ
+  '@napi-rs/canvas': '-'
 peerDependencyRules:
   allowAny:
     - '@vitest/coverage-v8'
