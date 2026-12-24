@@ -313,7 +313,9 @@ export const SelectOptionTooLong: Story = {
     await user.click(page.getByRole('button', { name: '保存する' }));
 
     await expect(
-      page.findByText(`選択肢は1つ100文字までです（「${'あ'.repeat(100)}…」）`),
+      page.findByText(
+        `選択肢は1つ100文字までです（空行と重複を除いて3件目の「${'あ'.repeat(100)}…」）`,
+      ),
     ).resolves.toBeInTheDocument();
     await expect(requestByMethod('PATCH')).toBeFalsy();
   },

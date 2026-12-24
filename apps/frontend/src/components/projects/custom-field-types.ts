@@ -81,13 +81,13 @@ export function selectOptionsLimitError(options: CustomFieldSelectOption[]): str
   if (options.length > SELECT_OPTIONS_MAX) {
     return `選択肢は${SELECT_OPTIONS_MAX}件までです`;
   }
-  for (const { label, value } of options) {
+  for (const [index, { label, value }] of options.entries()) {
     const valueChars = Array.from(value);
     if (valueChars.length > SELECT_OPTION_TEXT_MAX) {
-      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${valueChars.slice(0, SELECT_OPTION_TEXT_MAX).join('')}…」）`;
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（空行と重複を除いて${index + 1}件目の「${valueChars.slice(0, SELECT_OPTION_TEXT_MAX).join('')}…」）`;
     }
     if (Array.from(label).length > SELECT_OPTION_TEXT_MAX) {
-      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${value}」の表示名）。この選択肢を一度消して保存し、足し直してください`;
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${value}」の表示名）。同じエラーが出る選択肢をすべて消し、ほかの選択肢が1件以上ある状態で保存してから、足し直してください`;
     }
   }
   return null;
