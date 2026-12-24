@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, flushPromises, DOMWrapper, enableAutoUnmount } from '@vue/test-utils';
-import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
+import { VueQueryPlugin, QueryClient, onlineManager } from '@tanstack/vue-query';
 import { OpenApiVueQueryError } from '@koyori-app/openapi-vue-query';
 
 // 一覧は queryOptions を差し替えて本物の useQuery に流す（WorkflowStatusesEditor.test.ts と同じ形）。
@@ -42,6 +42,7 @@ import type { components } from '@/generated/api';
 type CustomFieldResponse = components['schemas']['ProjectCustomFieldResponse'];
 
 enableAutoUnmount(afterEach);
+afterEach(() => onlineManager.setOnline(true));
 
 const TENANT_UUID = '11111111-1111-1111-1111-111111111111';
 const PROJECT_UUID = '00000000-0000-4000-8000-000000000010';
@@ -462,6 +463,36 @@ describe('CustomFieldsSection', () => {
     ];
     resolve({ fields: [{ ...sampleFields[1], options }] });
     await flushPromises();
+    ariaButton('優先度 を編集').click();
+    await flushPromises();
+    expect(optionInputs().map((input) => input.value)).toEqual(['高', '中']);
+  });
+
+  it('編集(select): 409 の後の取り直しが通信断で止まっている間も編集を開けない', async () => {
+    updateMutateAsync.mockImplementation(async () => {
+      onlineManager.setOnline(false);
+      throw new OpenApiVueQueryError(
+        { message: '使用中の選択肢は外せません（中: 1 件）' },
+        new Response(null, { status: 409 }),
+      );
+    });
+    await openEditDialog('優先度');
+    const options = [
+      { label: '高', value: '高' },
+      { label: '中', value: '中' },
+    ];
+    listQueryFn.mockResolvedValue({ fields: [{ ...sampleFields[1], options }] });
+
+    await setOptionLabel(0, '最優先');
+    await submitDialog();
+    bodyButton('キャンセル').click();
+    await flushPromises();
+    expect(listQueryFn).toHaveBeenCalledTimes(1);
+    expect(ariaButton('優先度 を編集').disabled).toBe(true);
+
+    onlineManager.setOnline(true);
+    await flushPromises();
+    expect(listQueryFn).toHaveBeenCalledTimes(2);
     ariaButton('優先度 を編集').click();
     await flushPromises();
     expect(optionInputs().map((input) => input.value)).toEqual(['高', '中']);

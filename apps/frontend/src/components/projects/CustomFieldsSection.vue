@@ -246,11 +246,11 @@ async function confirmDelete() {
         >
           {{ customFieldTypeMeta(field.field_type).label }}
         </span>
-        <!-- 編集は押した時点の行を写すので、一覧の取り直し中は古い選択肢で開かせない -->
+        <!-- 編集は押した時点の行を写すので、一覧の取り直し中（通信断での一時停止も含む）は古い選択肢で開かせない -->
         <button
           type="button"
           class="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
-          :disabled="listQuery.isFetching.value"
+          :disabled="listQuery.fetchStatus.value !== 'idle'"
           :aria-label="`${field.name} を編集`"
           @click="openEdit(field)"
         >
