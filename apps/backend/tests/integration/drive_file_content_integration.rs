@@ -1694,3 +1694,360 @@ async fn legacy_row_without_hash_uses_timestamp_etag() {
 
     app.cleanup_user(owner.id).await;
 }
+
+// ---- 配信のヘッダー（Cache-Control・Content-Disposition）と名前の検め ----
+
+fn header_of(response: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+async fn rename_file(
+    app: &TestApp,
+    tenant_id: Uuid,
+    file_id: Uuid,
+    name: &str,
+) -> reqwest::Response {
+    app.patch_json_with_session(
+        &format!("/v1/tenants/{tenant_id}/drive/files/{file_id}"),
+        serde_json::json!({ "name": name }),
+    )
+    .await
+}
+
+/// `name` を付けてアップロードする。状態の確かめは呼ぶ側で行う。
+async fn upload_named(
+    app: &TestApp,
+    tenant_id: Uuid,
+    file_name: &str,
+    name: Option<&str>,
+) -> reqwest::Response {
+    let mut form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(b"body".to_vec())
+            .file_name(file_name.to_string())
+            .mime_str("text/plain")
+            .expect("mime"),
+    );
+    if let Some(name) = name {
+        form = form.text("name", name.to_string());
+    }
+    app.client()
+        .post(format!(
+            "{}/v1/tenants/{tenant_id}/drive/files",
+            app.base_url()
+        ))
+        .multipart(form)
+        .send()
+        .await
+        .expect("upload request")
+}
+
+/// 本体の応答は、権限で取れば `private, no-cache`、共有トークンで取れば `private, no-store`。
+/// 304 にも同じ値が付く。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn content_responses_carry_cache_control_for_each_route() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let folder_id = insert_tenant_folder(&app, tp.tenant_id, owner.id).await;
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let uploaded = upload_file(
+        &app,
+        tp.tenant_id,
+        Some(folder_id),
+        "c.txt",
+        "text/plain",
+        b"cache",
+    )
+    .await;
+    let file_id = file_id_of(&uploaded);
+    let path = format!("/v1/drive/files/{file_id}/content");
+
+    let session = app.get_with_session(&path).await;
+    assert_eq!(session.status(), StatusCode::OK);
+    assert_eq!(
+        header_of(&session, reqwest::header::CACHE_CONTROL).as_deref(),
+        Some("private, no-cache"),
+        "cookie で取った本体"
+    );
+    let etag = header_of(&session, reqwest::header::ETAG).expect("ETag");
+    let not_modified = get_content_if_none_match(&app, file_id, &etag).await;
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        header_of(&not_modified, reqwest::header::CACHE_CONTROL).as_deref(),
+        Some("private, no-cache"),
+        "304 にも付く"
+    );
+
+    let pat = app
+        .insert_pat(owner.id, tp.tenant_id, vec![Scope::ReadDrive], None)
+        .await;
+    let by_pat = app.get_with_bearer(&path, &pat).await;
+    assert_eq!(by_pat.status(), StatusCode::OK);
+    assert_eq!(
+        header_of(&by_pat, reqwest::header::CACHE_CONTROL).as_deref(),
+        Some("private, no-cache"),
+        "PAT で取った本体"
+    );
+
+    let token = "cache-control-share";
+    insert_token_share(&app, folder_id, owner.id, token, None).await;
+    app.reset_session_client();
+    let shared = app.get(&format!("{path}?token={token}")).await;
+    assert_eq!(shared.status(), StatusCode::OK);
+    assert_eq!(
+        header_of(&shared, reqwest::header::CACHE_CONTROL).as_deref(),
+        Some("private, no-store"),
+        "共有トークンで取った本体は保存させない"
+    );
+
+    app.cleanup_user(owner.id).await;
+}
+
+/// 共有を取り消した後は、手元の ETag で再検証しても 304 ではなく 403 になる。
+/// `no-cache` の本体は使う前に必ず再検証されるので、古い本体は使われない。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn revoked_share_is_not_revalidated_from_a_cached_etag() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let reader = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let folder_id = insert_project_folder(&app, tp.tenant_id, tp.project_id, owner.id).await;
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let uploaded = upload_file(
+        &app,
+        tp.tenant_id,
+        Some(folder_id),
+        "s.txt",
+        "text/plain",
+        b"shared",
+    )
+    .await;
+    let file_id = file_id_of(&uploaded);
+    let path = format!("/v1/drive/files/{file_id}/content");
+
+    let share_id = Uuid::new_v4();
+    drive_folder_shares::ActiveModel {
+        id: Set(share_id),
+        folder_id: Set(folder_id),
+        shared_with_user_id: Set(Some(reader.id)),
+        share_token: Set(None),
+        permission: Set(drive_folder_shares::SharePermission::Viewer),
+        created_by: Set(owner.id),
+        expires_at: Set(None),
+        created_at: Set(Utc::now().into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert user share");
+
+    app.reset_session_client();
+    app.login_session_no_content(&reader.email, &reader.password)
+        .await;
+    let first = app.get_with_session(&path).await;
+    assert_eq!(first.status(), StatusCode::OK, "共有の受信者は読める");
+    assert_eq!(
+        header_of(&first, reqwest::header::CACHE_CONTROL).as_deref(),
+        Some("private, no-cache")
+    );
+    let etag = header_of(&first, reqwest::header::ETAG).expect("ETag");
+
+    drive_folder_shares::Entity::delete_by_id(share_id)
+        .exec(&app.state.db)
+        .await
+        .expect("revoke share");
+
+    let after = get_content_if_none_match(&app, file_id, &etag).await;
+    assert_eq!(
+        after.status(),
+        StatusCode::FORBIDDEN,
+        "取り消した後の再検証は 304 で古い本体を使わせない"
+    );
+
+    app.cleanup_user(reader.id).await;
+    app.cleanup_user(owner.id).await;
+}
+
+/// `Content-Disposition` は RFC 6266 の形で、`filename*` に UTF-8 の名前を、
+/// `filename` に ASCII に落とした名前を入れる。`\` と `"` は escape する。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn content_disposition_encodes_japanese_backslash_and_quote() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let uploaded = upload_file(&app, tp.tenant_id, None, "d.txt", "text/plain", b"d").await;
+    let file_id = file_id_of(&uploaded);
+    let path = format!("/v1/drive/files/{file_id}/content");
+
+    for (name, expected) in [
+        (
+            "仕様.md",
+            "attachment; filename=\"__.md\"; filename*=UTF-8''%E4%BB%95%E6%A7%98.md",
+        ),
+        (
+            "foo\\",
+            "attachment; filename=\"foo\\\\\"; filename*=UTF-8''foo%5C",
+        ),
+        (
+            "a\"b.txt",
+            "attachment; filename=\"a\\\"b.txt\"; filename*=UTF-8''a%22b.txt",
+        ),
+    ] {
+        let renamed = rename_file(&app, tp.tenant_id, file_id, name).await;
+        assert_eq!(renamed.status(), StatusCode::OK, "{name}");
+        let response = app.get_with_session(&path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        assert_eq!(
+            header_of(&response, reqwest::header::CONTENT_DISPOSITION).as_deref(),
+            Some(expected),
+            "{name}"
+        );
+    }
+
+    app.cleanup_user(owner.id).await;
+}
+
+/// 名前の検めの前に保存された、制御の字を含む名前の行も、本体は 200 で取れる。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn legacy_row_with_control_characters_is_still_served() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let uploaded = upload_file(&app, tp.tenant_id, None, "e.txt", "text/plain", b"legacy").await;
+    let file_id = file_id_of(&uploaded);
+
+    let file = drive_files::Entity::find_by_id(file_id)
+        .one(&app.state.db)
+        .await
+        .expect("load file")
+        .expect("file exists");
+    let mut active: drive_files::ActiveModel = file.into();
+    active.name = Set("a\u{1}b\tc.txt".into());
+    active.update(&app.state.db).await.expect("set legacy name");
+
+    let response = app
+        .get_with_session(&format!("/v1/drive/files/{file_id}/content"))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "500 にならない");
+    assert_eq!(
+        header_of(&response, reqwest::header::CONTENT_DISPOSITION).as_deref(),
+        Some("attachment; filename=\"a_b_c.txt\"; filename*=UTF-8''a_b_c.txt")
+    );
+    assert_eq!(response.text().await.expect("body"), "legacy");
+
+    app.cleanup_user(owner.id).await;
+}
+
+/// アップロード・ファイルの改名・フォルダの作成と改名は、同じ規則で名前を検める。
+/// 制御の字を含む名前と 255 字を超える名前は 400 で、255 字ちょうどは通る。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn every_entry_point_rejects_control_characters_and_too_long_names() {
+    let mut app = TestApp::new().await;
+
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    app.reset_session_client();
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let tenant_id = tp.tenant_id;
+    let at_limit = "あ".repeat(255);
+    let over = "あ".repeat(256);
+    let control = "a\u{1}b.txt";
+    // multipart の part のヘッダーに載る元のファイル名は、ヘッダーとして正しく届く制御の字
+    // （タブと C1）で縛る。生の C0 はクライアントがヘッダーに入れた時点で multipart として壊れ、
+    // 名前の検めに届かない（ブラウザは escape して送る）
+    let control_in_header = ["a\tb.txt", "a\u{85}b.txt"];
+
+    // アップロード: name の欄も、元のファイル名も
+    for (file_name, name, label) in [
+        ("ok.txt", Some(control), "name に制御の字"),
+        ("ok.txt", Some(over.as_str()), "name が長すぎる"),
+        (control_in_header[0], None, "元のファイル名にタブ"),
+        (control_in_header[1], None, "元のファイル名に C1"),
+        (over.as_str(), None, "元のファイル名が長すぎる"),
+        (
+            control_in_header[0],
+            Some("ok.txt"),
+            "name があっても元のファイル名を検める",
+        ),
+    ] {
+        let response = upload_named(&app, tenant_id, file_name, name).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{label}");
+    }
+    let accepted = upload_named(&app, tenant_id, "ok.txt", Some(&at_limit)).await;
+    assert_eq!(
+        accepted.status(),
+        StatusCode::CREATED,
+        "255 字ちょうどは通る"
+    );
+
+    // ファイルの改名
+    let uploaded = upload_file(&app, tenant_id, None, "r.txt", "text/plain", b"r").await;
+    let file_id = file_id_of(&uploaded);
+    for name in [control, over.as_str(), "a\nb.txt"] {
+        let response = rename_file(&app, tenant_id, file_id, name).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{name:?}");
+    }
+    assert_eq!(
+        rename_file(&app, tenant_id, file_id, &at_limit)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    // フォルダの作成と改名
+    let folders = format!("/v1/tenants/{tenant_id}/drive/folders");
+    for name in [control, over.as_str()] {
+        let response = app
+            .post_json_with_session(&folders, serde_json::json!({ "name": name }))
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "作成 {name:?}");
+    }
+    let created = app
+        .post_json_with_session(&folders, serde_json::json!({ "name": at_limit }))
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let folder: serde_json::Value = created.json().await.expect("folder json");
+    let folder_id = folder["id"].as_str().expect("folder id");
+    for name in [control, over.as_str()] {
+        let response = app
+            .patch_json_with_session(
+                &format!("{folders}/{folder_id}"),
+                serde_json::json!({ "name": name }),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "改名 {name:?}");
+    }
+    let renamed = app
+        .patch_json_with_session(
+            &format!("{folders}/{folder_id}"),
+            serde_json::json!({ "name": "仕様の置き場" }),
+        )
+        .await;
+    assert_eq!(renamed.status(), StatusCode::OK);
+
+    app.cleanup_user(owner.id).await;
+}

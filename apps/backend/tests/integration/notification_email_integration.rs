@@ -689,3 +689,188 @@ async fn expired_lease_is_picked_up_again() {
     );
     assert_eq!(fx.app.sent_mails().len(), 1);
 }
+
+// --- 停止中の利用者へは通知メールを送らない（TASK-855） ---
+
+async fn subscribe_to_assigned_mail(fx: &mut Fixture, user: &crate::common::TestUser) {
+    fx.login(user).await;
+    let res = fx
+        .app
+        .put_json_with_session(
+            &fx.settings_path(),
+            serde_json::json!({
+                "email_events": ["assigned"],
+                "in_app_events": ["assigned"],
+            }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+async fn set_suspended(fx: &Fixture, user_id: Uuid, suspended: bool) {
+    entity::users::Entity::update_many()
+        .col_expr(
+            entity::users::Column::IsSuspended,
+            sea_orm::sea_query::Expr::value(suspended),
+        )
+        .filter(entity::users::Column::Id.eq(user_id))
+        .exec(&fx.app.state.db)
+        .await
+        .expect("set suspended");
+}
+
+/// 通知を積んだ後に停止された利用者へは、掃き出しがメールを送らず、待ち行列から落とす。
+/// 通知そのもの（アプリ内）は残る。
+#[tokio::test]
+async fn user_suspended_after_queueing_gets_no_mail() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    subscribe_to_assigned_mail(&mut fx, &member).await;
+
+    fx.login(&owner).await;
+    assign_task(&fx, "停止される宛先").await;
+    assert!(
+        fx.notifications_of(member.id).await[0]
+            .email_queued_at
+            .is_some(),
+        "作成時点では送信待ち"
+    );
+
+    set_suspended(&fx, member.id, true).await;
+
+    let state = job_state(&fx.app);
+    assert_eq!(
+        job::notification_email::send_pending_once(&state)
+            .await
+            .expect("sweep"),
+        0
+    );
+    assert!(fx.app.sent_mails().is_empty(), "停止中の利用者へは送らない");
+    let after = fx.notifications_of(member.id).await;
+    assert_eq!(after.len(), 1, "通知そのものは残る");
+    assert!(after[0].email_queued_at.is_none(), "待ち行列から落とす");
+    assert!(after[0].emailed_at.is_none());
+}
+
+/// 停止中の利用者への通知は、作る時点でメールの待ち行列に積まない（停止を解いた後に、
+/// 古い通知がまとめて届かない）。対照: 停止の無い利用者には送られる。
+#[tokio::test]
+async fn notification_for_a_suspended_user_is_not_queued_for_mail() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    subscribe_to_assigned_mail(&mut fx, &member).await;
+    set_suspended(&fx, member.id, true).await;
+
+    fx.login(&owner).await;
+    assign_task(&fx, "停止中の宛先").await;
+    let created = fx.notifications_of(member.id).await;
+    assert_eq!(created.len(), 1, "通知そのものは作る");
+    assert!(created[0].email_queued_at.is_none(), "メールは積まない");
+
+    // 停止を解いても、積まれなかった通知は後から届かない
+    set_suspended(&fx, member.id, false).await;
+    let state = job_state(&fx.app);
+    assert_eq!(
+        job::notification_email::send_pending_once(&state)
+            .await
+            .expect("sweep"),
+        0
+    );
+    assert!(fx.app.sent_mails().is_empty());
+
+    // 対照: 停止の無い利用者への通知は、これまでどおり積まれ、送られる
+    assign_task(&fx, "普通の宛先").await;
+    let notifications = fx.notifications_of(member.id).await;
+    assert_eq!(
+        notifications
+            .iter()
+            .filter(|n| n.email_queued_at.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(
+        job::notification_email::send_pending_once(&state)
+            .await
+            .expect("sweep"),
+        1
+    );
+    assert_eq!(fx.app.sent_mails().len(), 1);
+    assert_eq!(fx.app.sent_mails()[0].to, member.email);
+}
+
+/// 停止がかかる前に積まれた通知でも、掃き出しの時点で停止が解けていれば送る
+/// （判定は送る直前の今の行で行う）。
+#[tokio::test]
+async fn suspension_is_checked_against_the_current_row_at_send_time() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    subscribe_to_assigned_mail(&mut fx, &member).await;
+
+    fx.login(&owner).await;
+    assign_task(&fx, "停止して解く").await;
+    set_suspended(&fx, member.id, true).await;
+    set_suspended(&fx, member.id, false).await;
+
+    let state = job_state(&fx.app);
+    assert_eq!(
+        job::notification_email::send_pending_once(&state)
+            .await
+            .expect("sweep"),
+        1
+    );
+    assert_eq!(fx.app.sent_mails().len(), 1);
+}
+
+/// まとめて作る期限の通知（`notify_deadline_soon`）も、停止中の宛先にはメールを積まない。
+#[tokio::test]
+async fn deadline_soon_batch_does_not_queue_mail_for_a_suspended_user() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    for user in [&owner, &member] {
+        fx.login(user).await;
+        let res = fx
+            .app
+            .put_json_with_session(
+                &fx.settings_path(),
+                serde_json::json!({
+                    "email_events": ["deadline_soon"],
+                    "in_app_events": ["deadline_soon"],
+                }),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    set_suspended(&fx, member.id, true).await;
+
+    let item = |user_id: Uuid| service::events::notify::BatchNotification {
+        user_id,
+        task_id: None,
+        payload: service::events::notify::DeadlineSoonNotification {
+            task_id: Uuid::new_v4(),
+            seq_key: "T-1".into(),
+            title: "期限".into(),
+            kind: "soft".into(),
+            deadline: "2026-12-25T00:00:00Z".into(),
+        },
+    };
+    let created = service::events::notify::notify_deadline_soon(
+        &fx.app.state.db,
+        fx.project_id,
+        vec![item(owner.id), item(member.id)],
+    )
+    .await
+    .expect("notify");
+    assert_eq!(created, 2, "通知そのものは両方に作る");
+    assert!(
+        fx.notifications_of(owner.id).await[0]
+            .email_queued_at
+            .is_some(),
+        "対照: 停止の無い利用者にはメールを積む"
+    );
+    assert!(
+        fx.notifications_of(member.id).await[0]
+            .email_queued_at
+            .is_none(),
+        "停止中の利用者にはメールを積まない"
+    );
+}

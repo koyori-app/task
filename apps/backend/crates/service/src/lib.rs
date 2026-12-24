@@ -66,6 +66,7 @@ pub mod reviews;
 pub mod schedule;
 pub mod smtp;
 pub mod sprints;
+pub mod sse;
 pub mod statuses;
 pub mod storage;
 pub mod task_activities;

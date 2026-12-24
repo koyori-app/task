@@ -80,7 +80,7 @@ pub async fn authorize_read<C: DbConn>(
         return Ok(());
     }
     if let Some(folder_id) = file.folder_id
-        && drive_folders::has_user_share(conn, folder_id, user_id).await?
+        && drive_folders::has_user_share(conn, folder_id, user_id, file.project_id).await?
     {
         return Ok(());
     }
@@ -122,7 +122,7 @@ pub async fn list<C: DbConn>(
         let folder = drive_folders::find_in_tenant(conn, tenant_id, folder_id).await?;
         if let Some(project_id) = folder.project_id
             && !can_access_project(conn, tenant_id, project_id, user_id).await?
-            && !drive_folders::has_user_share(conn, folder_id, user_id).await?
+            && !drive_folders::has_user_share(conn, folder_id, user_id, folder.project_id).await?
         {
             return Err(AppError::Forbidden);
         }
@@ -358,6 +358,7 @@ pub async fn create_uploaded<C: DbConn<Conn: TransactionTrait>>(
     {
         return Err(AppError::ContentTooLarge);
     }
+    crate::drive::validate_entry_name(&name)?;
     let model = drive_files::ActiveModel {
         id: Set(file_id),
         name: Set(name),
@@ -408,6 +409,7 @@ pub async fn update<C: DbConn<Conn: TransactionTrait>>(
     let mut active: drive_files::ActiveModel = file.into();
 
     if let Some(name) = payload.name {
+        crate::drive::validate_entry_name(&name)?;
         active.name = Set(name);
     }
 

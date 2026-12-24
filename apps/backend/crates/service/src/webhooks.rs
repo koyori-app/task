@@ -449,6 +449,7 @@ pub async fn create_webhook<C: DbConn>(
         failure_streak: Set(0),
         created_by: Set(created_by),
         created_at: Set(chrono::Utc::now().into()),
+        sending_until: Set(None),
     }
     .insert(db)
     .await?)

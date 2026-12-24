@@ -720,7 +720,7 @@ async fn authenticate(parts: &mut Parts, state: &AppState) -> Result<AuthUser, A
             return Err(AuthError::Forbidden);
         }
         let user = user_from_session(&session, state).await?;
-        if user.is_bot() || user.is_suspended {
+        if !user.can_log_in() {
             return Err(AuthError::Suspended);
         }
         Ok(AuthUser {
@@ -786,7 +786,7 @@ async fn device_token_user(state: &AppState, token: &str) -> Result<AuthUser, Au
     let user = service::account::find_user(&state.db, record.user_id)
         .await?
         .ok_or(AuthError::Unauthorized)?;
-    if user.is_bot() || user.is_suspended {
+    if !user.can_log_in() {
         return Err(AuthError::Suspended);
     }
     // 交換中に全失効された場合も、コードの承認時刻を基準に端末を落とす。
@@ -834,7 +834,7 @@ impl FromRequestParts<AppState> for HalfAuthedUser {
             .await?
             .ok_or(AuthError::Unauthorized)?;
         // Suspend before session-revocation so admin suspend still returns 403 on 2FA verify.
-        if user.is_bot() || user.is_suspended {
+        if !user.can_log_in() {
             return Err(AuthError::Suspended);
         }
         if let Some(revoked_at) = user.sessions_revoked_at
@@ -864,7 +864,7 @@ impl FromRequestParts<AppState> for LoggedInUser {
         }
         let session = session_from_parts(parts, state).await?;
         let user = user_from_session(&session, state).await?;
-        if user.is_bot() || user.is_suspended {
+        if !user.can_log_in() {
             return Err(AuthError::Suspended);
         }
         sentry_context::set_user(user.id);
@@ -896,7 +896,7 @@ impl FromRequestParts<AppState> for AdminUser {
             return Err(AuthError::Forbidden);
         }
         let user = user_from_session(&session, state).await?;
-        if user.is_bot() || user.is_suspended {
+        if !user.can_log_in() {
             return Err(AuthError::Suspended);
         }
         if !user.is_admin {
@@ -937,7 +937,7 @@ impl FromRequestParts<AppState> for CurrentUser {
             return Err(AuthError::Forbidden);
         }
         let user = user_from_session(&session, state).await?;
-        if user.is_bot() || user.is_suspended {
+        if !user.can_log_in() {
             return Err(AuthError::Suspended);
         }
         sentry_context::set_user(user.id);

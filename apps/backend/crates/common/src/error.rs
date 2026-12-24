@@ -38,6 +38,9 @@ pub enum AppError {
     Conflict,
     #[error("conflict: {0}")]
     ConflictDetail(String),
+    /// 409 に、機械が読む本文（JSON）を載せる。何が衝突したかを数や一覧で返したいときに使う。
+    #[error("conflict")]
+    ConflictBody(serde_json::Value),
     #[error("bad request")]
     BadRequest,
     #[error("bad request: {0}")]
@@ -110,6 +113,7 @@ impl IntoResponse for AppError {
             AppError::ConflictDetail(msg) => {
                 (StatusCode::CONFLICT, Json(ServerError { message: msg })).into_response()
             }
+            AppError::ConflictBody(body) => (StatusCode::CONFLICT, Json(body)).into_response(),
             AppError::BadRequest => (
                 StatusCode::BAD_REQUEST,
                 Json(ServerError {
