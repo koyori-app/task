@@ -1127,6 +1127,68 @@ async fn a_queued_job_of_a_switched_github_integration_writes_nothing() {
     app.cleanup_user(fx.owner_id).await;
 }
 
+/// 切り替えで行の `id` を変えなかった旧版で連携先が変わっていても、前のリポジトリの PR のジョブは
+/// 何も書かない。受信口が積む今のリポジトリのジョブは書く（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_queued_job_of_a_github_integration_rewritten_in_place_writes_nothing() {
+    use service::forge::integration::{find_github_for_project, update_github};
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let _mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let event = ready_pull_request(&fx, 897);
+    let post = async |event: &serde_json::Value| {
+        let delivery = Uuid::new_v4().to_string();
+        assert_eq!(
+            crate::forge_pull_request_links_integration::post_event(&app, &delivery, event).await,
+            200
+        );
+    };
+    post(&event).await;
+    let job = queued(&app, fx.tp.project_id, 897).await[0].0.clone();
+
+    // 旧版の切り替えと同じく、id を保ったまま行を書き換える
+    let row = find_github_for_project(&app.state.db, fx.tp.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let rewrite = async |owner: &str, name: &str| {
+        update_github(
+            &app.state.db,
+            row.id,
+            row.project_id,
+            row.installation_id,
+            owner,
+            name,
+            row.access_token_enc.clone(),
+            row.token_expires_at,
+        )
+        .await
+        .unwrap();
+    };
+    // name だけ・owner だけの違いも見分ける
+    for (owner, name) in [("acme", "another"), ("other", "backend")] {
+        rewrite(owner, name).await;
+        process(&app, &job).await.unwrap();
+        assert_eq!(pull_request_count(&app, fx.tp.project_id, 897).await, 0);
+        assert!(links(&app, task).await.is_empty());
+        assert_eq!(status(&app, task).await, fx.status_id);
+    }
+
+    // 対照: 受信口を通った今のリポジトリのジョブは落ちない
+    rewrite("acme", "backend").await;
+    post(&ready_pull_request(&fx, 898)).await;
+    let job = queued(&app, fx.tp.project_id, 898).await[0].0.clone();
+    assert_eq!(job["integration_id"], row.id.to_string());
+    process(&app, &job).await.unwrap();
+    assert_eq!(pull_request_count(&app, fx.tp.project_id, 898).await, 1);
+    assert_eq!(status(&app, task).await, review);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
 /// 対照: 待っている間に同じリポジトリを選び直しただけなら、続きのジョブは書いて動かす（TASK-875）。
 #[tokio::test]
 #[serial_test::serial]

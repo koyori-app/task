@@ -358,10 +358,17 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             return Ok(());
         }
         // GitHub の連携も、解除と別のリポジトリへの切り替えで行の id（世代）が変わる
+        // shortcut: owner・name の照合は、切り替えで id を変えなかった旧版（TASK-875 より前）の行に向けた補助。旧版で積まれた GitHub の PR のジョブが無くなったら外す
         let generation = match generation {
             Some(id) => id,
             None => match integration::find_github_by_id(&state.db, job.integration_id).await? {
-                Some(row) if row.project_id == job.project_id => row.id,
+                Some(row)
+                    if row.project_id == job.project_id
+                        && row.repo_owner == repo.repo_owner
+                        && row.repo_name == repo.repo_name =>
+                {
+                    row.id
+                }
                 _ => {
                     tracing::info!(
                         integration_id = %job.integration_id,
