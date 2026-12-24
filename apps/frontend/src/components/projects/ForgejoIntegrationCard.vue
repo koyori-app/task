@@ -30,8 +30,6 @@ const props = defineProps<{
   integration: components['schemas']['ForgejoIntegrationResponse'];
   /** GitHub と連携中なら、こちらは繋げない（連携は 1 プロジェクトに 1 つ） */
   githubConnected: boolean;
-  /** 認可の callback が付けた失敗の理由の文言 */
-  callbackError: string | null;
 }>();
 
 const queryClient = useQueryClient();
@@ -318,7 +316,6 @@ async function confirmDisconnect() {
     <p v-if="authorizeError" role="alert" class="text-sm text-destructive">
       {{ authorizeError }}
     </p>
-    <p v-if="callbackError" role="alert" class="text-sm text-destructive">{{ callbackError }}</p>
     <p
       v-if="integration.connected && importStarted"
       role="status"
