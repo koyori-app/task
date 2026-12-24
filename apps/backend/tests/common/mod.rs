@@ -919,6 +919,17 @@ impl TestApp {
         Self::build(settings).await
     }
 
+    /// 利用者ごとの SSE の同時接続の上限（`SSE_MAX_CONNECTIONS_PER_USER`）を差し替えて起こす。
+    pub async fn new_with_sse_limit(per_user: usize) -> Self {
+        init_tracing();
+        let endpoints = ensure_test_env();
+        let mut settings = settings::load_settings().expect("load settings");
+        pin_test_endpoints(&mut settings, endpoints);
+        settings.email_verification_app_url = "http://localhost:3000".to_string();
+        settings.sse_max_connections_per_user = per_user;
+        Self::build(settings).await
+    }
+
     /// 信用するプロキシの段数（`TRUSTED_PROXY_HOPS`）を差し替えて起こす。
     pub async fn new_with_trusted_proxy_hops(hops: u8) -> Self {
         init_tracing();
@@ -1207,6 +1218,8 @@ impl TestApp {
             }),
         };
 
+        let sse_hub = service::sse::SseHub::new(redis_client.clone());
+        let sse_limiter = service::sse::SseLimiter::new(settings.sse_max_connections_per_user);
         let state = AppState {
             settings,
             db: db.clone().into(),
@@ -1225,6 +1238,8 @@ impl TestApp {
             oauth_settings,
             http_client,
             webauthn,
+            sse_hub,
+            sse_limiter,
         };
 
         let session_store = SessionStore::<SessionRedisPool>::new(

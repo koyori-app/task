@@ -197,6 +197,10 @@ pub struct Settings {
     /// 0 はヘッダーを見ず TCP の接続元を使う。実際より大きくすると接続元を偽装できる。
     #[serde(default)]
     pub trusted_proxy_hops: u8,
+    /// 利用者ごとの SSE（プロジェクトのイベントと共同編集）の同時接続の上限
+    /// （`SSE_MAX_CONNECTIONS_PER_USER`、process ごと）。0 は上限なし。
+    #[serde(default = "default_sse_max_connections_per_user")]
+    pub sse_max_connections_per_user: usize,
     /// 登録済みメールアドレス通知（#26）Apalis ワーカーの並列度
     #[validate(range(
         min = 1,
@@ -403,6 +407,10 @@ fn default_notification_retention_days() -> i64 {
 
 fn default_allow_origin() -> String {
     "http://localhost:3000".to_string()
+}
+
+fn default_sse_max_connections_per_user() -> usize {
+    32
 }
 
 fn default_listen_addr() -> String {
@@ -849,6 +857,7 @@ mod tests {
             github_webhook_worker_concurrency: 1,
             webhook_allow_loopback: false,
             trusted_proxy_hops: 0,
+            sse_max_connections_per_user: default_sse_max_connections_per_user(),
             already_registered_email_worker_concurrency: 1,
             notification_retention_days: 90,
             personal_token_secret: "a".repeat(32),

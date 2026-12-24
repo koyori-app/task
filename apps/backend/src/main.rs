@@ -78,6 +78,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend::utils::bootstrap_admin::bootstrap_admin_email(&db, email).await?;
     }
 
+    let sse_hub = service::sse::SseHub::new(redis_client.clone());
+    let sse_limiter = service::sse::SseLimiter::new(settings.sse_max_connections_per_user);
     let state = AppState {
         settings,
         db: db.clone().into(),
@@ -96,6 +98,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         oauth_settings,
         http_client,
         webauthn,
+        sse_hub,
+        sse_limiter,
     };
     run(state, db, pg_pool).await?;
 

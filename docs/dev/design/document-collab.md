@@ -110,7 +110,7 @@ SSE は接続時に加えて 30 秒ごとに検査し直し、通らなければ
 
 ## Redis
 
-チャンネルは `drive-collab:{file_id}` で、`update`・`awareness`・`reset` を流す。pub/sub なので保存されず、切断中の更新はクライアントが状態を取り直して埋める。`/collab/events` の接続ごとに Redis の接続を 1 本使う。
+チャンネルは `drive-collab:{file_id}` で、`update`・`awareness`・`reset` を流す。pub/sub なので保存されず、切断中の更新はクライアントが状態を取り直して埋める。購読は process で共有する 1 本の Redis の接続から配り、利用者ごとの同時接続の上限で数える。規則は[プロジェクトのイベント](/dev/design/project-events)の Redis と同時接続の上限の節に書く。
 
 ## フロントエンド
 

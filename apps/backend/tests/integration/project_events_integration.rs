@@ -267,3 +267,127 @@ async fn mutation_id_header_is_carried_into_the_event() {
         "event: tasks\ndata: {\"kind\":\"tasks_changed\"}\n\n"
     );
 }
+
+// ---- SSE の同時接続の上限と、Redis の購読の共有（TASK-863） ----
+
+/// 試験の DB 番号の Redis にいる pub/sub の接続の数（`CLIENT LIST TYPE pubsub` の `db=`）。
+async fn pubsub_clients_in_test_db(app: &TestApp) -> usize {
+    let db = app
+        .state
+        .settings
+        .redis_url
+        .rsplit('/')
+        .next()
+        .and_then(|tail| tail.parse::<u32>().ok())
+        .unwrap_or(0);
+    let mut conn = app
+        .state
+        .redis_client
+        .conn
+        .acquire()
+        .await
+        .expect("redis acquire");
+    let list: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .arg("TYPE")
+        .arg("pubsub")
+        .query_async(&mut conn)
+        .await
+        .expect("client list");
+    let needle = format!(" db={db} ");
+    list.lines().filter(|line| line.contains(&needle)).count()
+}
+
+/// 上限まで開けて、超えた新しい接続は 429。閉じると数が戻り、また開ける。
+#[tokio::test]
+async fn sse_connections_past_the_per_user_limit_are_refused_and_freed_on_close() {
+    let mut app = TestApp::new_with_sse_limit(2).await;
+    let owner = app.insert_user_default().await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    let path = project_path(&tp);
+    let events = format!("{path}/events");
+
+    let first = connect(&app, &path).await;
+    let second = connect(&app, &path).await;
+    assert_eq!(app.state.sse_limiter.active(owner.id), 2);
+    let refused = app.get_with_session(&events).await;
+    assert_eq!(
+        refused.status(),
+        StatusCode::TOO_MANY_REQUESTS,
+        "上限を超えた新しい接続は断る"
+    );
+    assert_eq!(
+        app.state.sse_limiter.active(owner.id),
+        2,
+        "断った分は数えない"
+    );
+
+    // 閉じた接続は、サーバーが次に書く時（キープアライブ）に落ちて数が戻る
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while app.state.sse_limiter.active(owner.id) != 1 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("切断の後に数が戻る");
+    let reopened = connect(&app, &path).await;
+    assert_eq!(app.state.sse_limiter.active(owner.id), 2);
+
+    drop(second);
+    drop(reopened);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while app.state.sse_limiter.active(owner.id) != 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("全て閉じれば 0 に戻る");
+
+    app.cleanup_user(owner.id).await;
+}
+
+/// SSE をいくつ開いても、Redis の pub/sub の接続は process で 1 本に留まり、
+/// 合図はどの SSE にも届く。
+#[tokio::test]
+async fn many_sse_connections_share_one_redis_subscription() {
+    let (app, owner, tp) = setup().await;
+    let path = project_path(&tp);
+    let status = create_status(&app, &path).await;
+    let other = insert_extra_project(&app, tp.tenant_id).await;
+    let other_path = format!("/v1/tenants/{}/projects/{}", tp.tenant_id, other);
+
+    let before = pubsub_clients_in_test_db(&app).await;
+    let mut streams = Vec::new();
+    for _ in 0..6 {
+        streams.push(connect(&app, &path).await);
+    }
+    let mut other_streams = Vec::new();
+    for _ in 0..2 {
+        other_streams.push(connect(&app, &other_path).await);
+    }
+    let after = pubsub_clients_in_test_db(&app).await;
+    assert!(
+        after <= before + 1,
+        "8 本の SSE で Redis の pub/sub の接続が {before} から {after} に増えた"
+    );
+    assert_eq!(
+        app.state.sse_hub.connection_generation(),
+        1,
+        "接続は 1 回だけ張る"
+    );
+
+    create_task(&app, &path, &status).await;
+    for stream in &mut streams {
+        let event = next_event(stream).await;
+        assert!(event.contains("tasks_changed"), "{event}");
+    }
+    // 別のプロジェクトの購読には届かない
+    for stream in &mut other_streams {
+        assert_silent(stream).await;
+    }
+
+    app.cleanup_user(owner.id).await;
+}

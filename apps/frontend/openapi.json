@@ -11619,6 +11619,16 @@
               }
             }
           },
+          "429": {
+            "description": "利用者の SSE の同時接続が上限（`SSE_MAX_CONNECTIONS_PER_USER`）に達している",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
+                }
+              }
+            }
+          },
           "500": {
             "description": "サーバー側で問題が発生しました。時間をおいて再度お試しください",
             "content": {
@@ -16933,6 +16943,16 @@
                       "example": "internal-error"
                     }
                   }
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "利用者の SSE の同時接続が上限（`SSE_MAX_CONNECTIONS_PER_USER`）に達している",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
