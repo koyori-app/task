@@ -171,7 +171,9 @@ function onFlushed(file: DriveFile, markdown: string | null) {
       refetchType: showEditor.value ? 'none' : 'active',
     });
   } else {
-    queryClient.setQueryData(queryKey, { body: markdown, etag: file.etag });
+    // 同じ seq が先に書かれていれば、サーバーは書かずにその本文の ETag を返す。送った Markdown の
+    // ETag とは限らないので入れない（本文は次に使うときに取り直す）
+    queryClient.setQueryData(queryKey, { body: markdown, etag: null });
   }
   void queryClient.invalidateQueries({ queryKey: tasksKey.value });
   void queryClient.invalidateQueries({
