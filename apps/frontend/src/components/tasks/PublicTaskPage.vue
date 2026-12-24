@@ -98,10 +98,9 @@ async function loadReviewDetails(
         { params: { path, query }, signal },
       );
       if (signal.aborted) return;
+      throwOnError(findingsRes);
       reviewRounds.value = { ...reviewRounds.value, [key]: rounds.flat() };
-      if (!findingsRes.error) {
-        reviewFindings.value = { ...reviewFindings.value, [key]: findingsRes.data ?? [] };
-      }
+      reviewFindings.value = { ...reviewFindings.value, [key]: findingsRes.data ?? [] };
     }),
   );
 }

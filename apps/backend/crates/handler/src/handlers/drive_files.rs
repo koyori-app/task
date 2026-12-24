@@ -81,11 +81,12 @@ async fn authorize_authenticated_file_content(
                 auth_user.ensure_tenant_2fa(state, file.tenant_id).await
             } else {
                 match auth_user.ensure_tenant_2fa(state, file.tenant_id).await {
-                    Err(_)
-                        if service::task_attachments::is_public_attachment(&state.db, file)
-                            .await? =>
-                    {
-                        Ok(())
+                    Err(AppError::ForbiddenDetail(detail)) if detail == "2fa-setup-required" => {
+                        if service::task_attachments::is_public_attachment(&state.db, file).await? {
+                            Ok(())
+                        } else {
+                            Err(AppError::ForbiddenDetail(detail))
+                        }
                     }
                     other => other,
                 }

@@ -66,6 +66,7 @@ type Backend = {
   requests: string[];
   statusesStatus?: number;
   commentsPages?: unknown[][];
+  findingsStatus?: number;
 };
 
 function stubBackend(options: Backend) {
@@ -156,6 +157,9 @@ function stubBackend(options: Backend) {
         ]);
       }
       if (path === `${BASE}/review-findings`) {
+        if (options.findingsStatus && options.findingsStatus >= 400) {
+          return jsonResponse({ message: 'error' }, options.findingsStatus);
+        }
         return jsonResponse([
           {
             id: 'f1',
@@ -299,6 +303,24 @@ describe('PublicTaskPage', () => {
     expect(roundsRequest).toContain('repo=acme%2Fapp');
     expect(roundsRequest).toContain('host=github');
     expect(requests.some((r) => r.startsWith(`${BASE}/review-findings?`))).toBe(true);
+  });
+
+  it('shows an error with retry when the review findings request fails', async () => {
+    const requests: string[] = [];
+    stubBackend({ requests, findingsStatus: 429 });
+    const wrapper = mount(PublicTaskPage, {
+      props: {
+        data: taskData({ publicAccess: { attachments: true, reviews: true } }),
+      },
+    });
+    await flushPromises();
+    await vi.waitFor(() =>
+      expect(wrapper.text()).toContain(
+        'アクセスが集中しています。しばらくしてから再試行してください。',
+      ),
+    );
+    expect(wrapper.text()).not.toContain('総評その1');
+    expect(wrapper.find('button').text()).toBe('再試行');
   });
 
   it('renders mentions as names and marks deleted comments', async () => {

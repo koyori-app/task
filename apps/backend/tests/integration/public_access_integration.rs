@@ -797,4 +797,12 @@ async fn non_members_are_not_blocked_by_2fa_when_reading_public_content() {
             .status(),
         StatusCode::FORBIDDEN
     );
+    // 共有受信者も非公開なら 2FA 拒否のまま
+    app.reset_session_client();
+    app.login_session_no_content(&recipient.email, &recipient.password)
+        .await;
+    let shared_denied = app.get(&format!("/v1/drive/files/{file_id}/content")).await;
+    assert_eq!(shared_denied.status(), StatusCode::FORBIDDEN);
+    let shared_body: Value = shared_denied.json().await.expect("body");
+    assert_eq!(shared_body["message"], "2fa-setup-required");
 }
