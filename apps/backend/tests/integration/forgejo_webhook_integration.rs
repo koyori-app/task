@@ -903,6 +903,16 @@ async fn a_temporary_permission_failure_defers_the_job() {
     let deferred: Value = serde_json::from_str(&deferred).expect("decode job");
     assert_eq!(deferred["host_retry"], 1);
 
+    // Bot の設定の失敗はホストの失敗ではないので、使い切りの回でも確定しない
+    let mut last = deferred.clone();
+    last["host_retry"] = 6.into();
+    let mut state = job_state(&fx.app);
+    state.settings.forgejo = None;
+    job::github_webhook::process(serde_json::from_value(last).expect("job"), Data::new(state))
+        .await
+        .expect_err("the queue retries the job");
+    assert!(fx.pull_requests().await.is_empty());
+
     job::github_webhook::process(
         serde_json::from_value(deferred).expect("job"),
         Data::new(job_state(&fx.app)),

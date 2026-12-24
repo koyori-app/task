@@ -873,9 +873,15 @@ async fn temporary_permission_failure_keeps_the_first_observation_for_the_retry(
         assert!(links(&app, task).await.is_empty());
         assert_eq!(status(&app, task).await, fx.status_id);
 
-        // 積んだ後に落ちて同じ試行が 2 度走っても、続きは 1 つ
+        // 積んだ後に落ちて同じ試行が 2 度走っても、続きは 1 つで、待つ時刻より早くホストに聞かない
         let original = queued(&app, fx.tp.project_id, number).await[0].0.clone();
+        let asked = mock.received_requests().await.unwrap().len();
         process(&app, &original).await.unwrap();
+        assert_eq!(
+            mock.received_requests().await.unwrap().len(),
+            asked,
+            "#{number}"
+        );
         let jobs = queued(&app, fx.tp.project_id, number).await;
         assert_eq!(jobs.len(), 2, "#{number}");
         let (deferred, waits) = &jobs[1];
@@ -932,6 +938,48 @@ async fn exhausted_permission_retries_link_without_moving_tasks() {
     let jobs = queued(&app, fx.tp.project_id, 891).await;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].0["host_retry"], 1);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 権限を聞く前の設定の失敗はホストの失敗ではないので、積み直しも、使い切りの確定もしない（TASK-875）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_settings_failure_is_neither_deferred_nor_settled() {
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    mount_permission(&mock, "yupix", wiremock::ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 894))
+        .await
+        .unwrap();
+    let mut job = queued(&app, fx.tp.project_id, 894).await[1].0.clone();
+    mock.reset().await;
+    crate::forge_pull_request_links_integration::mount_github_defaults(&mock).await;
+
+    for host_retry in [1, 6] {
+        job["host_retry"] = host_retry.into();
+        let mut state = job_state(&app);
+        state
+            .settings
+            .github_app
+            .as_mut()
+            .unwrap()
+            .github_app_private_key = "broken".into();
+        job::github_webhook::process(
+            serde_json::from_value(job.clone()).unwrap(),
+            apalis::prelude::Data::new(state),
+        )
+        .await
+        .expect_err("the queue retries the job");
+        assert_eq!(queued(&app, fx.tp.project_id, 894).await.len(), 2);
+        assert_eq!(pull_request_count(&app, fx.tp.project_id, 894).await, 0);
+    }
+    // 設定が直れば、最初の観測として動かす
+    process(&app, &job).await.unwrap();
+    assert_eq!(status(&app, task).await, review);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }

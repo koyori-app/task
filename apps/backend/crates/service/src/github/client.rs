@@ -9,7 +9,7 @@ use reqwest::Client;
 use sea_orm::{DatabaseConnection, prelude::Uuid};
 
 use crate::forge::events::ForgeRepo;
-use crate::forge::pull_requests::{PullRequestSnapshot, RetryAfter};
+use crate::forge::pull_requests::{HostUnavailable, PullRequestSnapshot};
 
 /// GitHub API に送る User-Agent。
 const USER_AGENT: &str = "task-backend";
@@ -143,8 +143,8 @@ pub async fn fetch_pull_request(
 /// PR の作者がリポジトリへ write 以上か
 /// （`GET /repos/{owner}/{repo}/collaborators/{username}/permission`。要る権限は Metadata の read だけ）。
 ///
-/// 権限が無い・聞けない設定なら `Ok(false)`、一時の失敗なら `Err`
-/// （GitHub が待つ時間を示したら、連鎖に [`RetryAfter`] を入れる）。
+/// 権限が無い・聞けない設定なら `Ok(false)`、GitHub が一時的に答えなければ [`HostUnavailable`]、
+/// DB や App の設定の失敗ならそれ以外の `Err`。
 pub async fn author_can_write(
     db: &impl DbConn<Conn = DatabaseConnection>,
     http: &Client,
@@ -161,8 +161,18 @@ pub async fn author_can_write(
     let integration = crate::forge::integration::find_github_for_project(db, project_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))?;
-    let token =
-        super::sync::installation_token(http, settings, integration.installation_id).await?;
+    let app = github_app(http, settings);
+    // 秘密鍵の設定の誤りを、トークンの取得の失敗（ホストの失敗）と混ぜない
+    app.app_jwt()?;
+    let token = app
+        .installation_access_token(integration.installation_id)
+        .await
+        .map_err(|e| HostUnavailable {
+            reason: format!("{e:#}"),
+            // forge-github は失敗の応答のヘッダーを渡さないので、待つ時間は分からない
+            retry_after: None,
+        })?
+        .token;
     // login は `dependabot[bot]` のような字を含むので、1 区切りとして符号化する
     let url = format!(
         "{}/repos/{}/{}/collaborators/{}/permission",
@@ -173,12 +183,13 @@ pub async fn author_can_write(
     );
     let res = super::commits::request(http, reqwest::Method::GET, &url, &token)
         .send()
-        .await?;
+        .await
+        .map_err(|e| HostUnavailable {
+            reason: e.to_string(),
+            retry_after: None,
+        })?;
     let status = res.status();
-    let headers = res.headers().clone();
-    let body = res.text().await?;
-    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let can_write = permission_allows_write(status, &headers, &body, now_unix)?;
+    let can_write = read_permission(res).await?;
     if !can_write {
         if status.is_success() {
             tracing::info!(%project_id, login, "pull request author has no write permission");
@@ -194,12 +205,36 @@ pub async fn author_can_write(
     Ok(can_write)
 }
 
+async fn read_permission(res: reqwest::Response) -> Result<bool, anyhow::Error> {
+    let status = res.status();
+    let headers = res.headers().clone();
+    let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    // 本文が途中で切れても、ヘッダーで示された待つ時間は捨てない
+    let body = res.text().await.map_err(|e| HostUnavailable {
+        reason: format!("read collaborator permission failed: {status}: {e}"),
+        retry_after: retry_after(status, &headers, now_unix),
+    })?;
+    Ok(permission_allows_write(status, &headers, &body, now_unix)?)
+}
+
+/// 失敗の応答のヘッダーで GitHub が示した、次に聞いてよくなるまでの時間。
+fn retry_after(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    now_unix: u64,
+) -> Option<Duration> {
+    let secs = super::snippets::pause_for_status(status, headers, now_unix)??;
+    Some(Duration::from_secs(
+        secs.min(super::snippets::MAX_PAUSE_SECS),
+    ))
+}
+
 fn permission_allows_write(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     body: &str,
     now_unix: u64,
-) -> Result<bool, anyhow::Error> {
+) -> Result<bool, HostUnavailable> {
     #[derive(serde::Deserialize)]
     struct Permission {
         permission: String,
@@ -212,32 +247,29 @@ fn permission_allows_write(
         || super::snippets::is_rate_limit_body(body.as_bytes());
     match status.as_u16() {
         // maintain は write、triage は read に写って返る
-        200 => Ok(matches!(
-            serde_json::from_str::<Permission>(body)?
-                .permission
-                .as_str(),
-            "admin" | "write"
-        )),
+        200 => match serde_json::from_str::<Permission>(body) {
+            Ok(got) => Ok(matches!(got.permission.as_str(), "admin" | "write")),
+            Err(e) => Err(HostUnavailable {
+                reason: format!("decode collaborator permission failed: {e}"),
+                retry_after: None,
+            }),
+        },
         404 => Ok(false),
         403 if !rate_limited => Ok(false),
-        _ => {
-            let message = format!("get collaborator permission failed: {status}: {body}");
-            Err(
-                match super::snippets::pause_for_status(status, headers, now_unix) {
-                    Some(Some(secs)) => {
-                        let secs = secs.min(super::snippets::MAX_PAUSE_SECS);
-                        anyhow::Error::new(RetryAfter(Duration::from_secs(secs))).context(message)
-                    }
-                    _ => anyhow::anyhow!(message),
-                },
-            )
-        }
+        _ => Err(HostUnavailable {
+            reason: format!("get collaborator permission failed: {status}: {body}"),
+            retry_after: retry_after(status, headers, now_unix),
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{RetryAfter, api_base, loopback_base, permission_allows_write};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{
+        HostUnavailable, api_base, loopback_base, permission_allows_write, read_permission,
+    };
 
     const NOW: u64 = 1_800_000_000;
 
@@ -349,14 +381,42 @@ mod tests {
             )
             .expect_err("temporary failure");
             assert_eq!(
-                error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<RetryAfter>())
-                    .map(|wait| wait.0.as_secs()),
+                error.retry_after.map(|wait| wait.as_secs()),
                 expected,
                 "{status} {headers:?}"
             );
         }
+    }
+
+    /// 失敗の応答の本文が途中で切れても、ヘッダーで示された待つ時間に従う。
+    #[tokio::test]
+    async fn truncated_permission_failure_keeps_the_wait_github_asked_for() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 100\r\n\r\n{",
+                )
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let res = client.get(url).send().await.unwrap();
+        let error = read_permission(res).await.expect_err("truncated body");
+        assert_eq!(
+            error
+                .downcast_ref::<HostUnavailable>()
+                .expect("host failure")
+                .retry_after
+                .map(|wait| wait.as_secs()),
+            Some(600)
+        );
     }
 
     /// `api_base` は非ループバックの上書きを無視して既定へ落ちる。

@@ -17,7 +17,11 @@ use payload::forge::{
     LinkTaskPullRequestRequest, SetTaskPullRequestRoleRequest, TaskForgePullRequest,
     TaskForgeResponse,
 };
-use service::forge::{events::ForgeRepo, pull_requests::PullRequestSnapshot, task_forge};
+use service::forge::{
+    events::ForgeRepo,
+    pull_requests::{HostUnavailable, PullRequestSnapshot},
+    task_forge,
+};
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -102,8 +106,7 @@ pub async fn link_task_pull_request(
     match fetched {
         // webhook と同じ共通処理を通し、PR 行と title / body / branch 由来のリンクを同じ世代に揃える
         Ok(snapshot) => {
-            let mut permission_unavailable = false;
-            let (state, repo, unavailable) = (&state, &repo, &mut permission_unavailable);
+            let (state, repo) = (&state, &repo);
             let applied = service::forge::pull_requests::apply_pull_request(
                 &state.db,
                 project_id,
@@ -113,17 +116,13 @@ pub async fn link_task_pull_request(
                 false,
                 None,
                 || async { Ok(snapshot) },
-                |login| async move {
-                    author_can_write(state, project_id, repo, &login)
-                        .await
-                        .inspect_err(|_| *unavailable = true)
-                },
+                |login| async move { author_can_write(state, project_id, repo, &login).await },
             )
             .await;
             match applied {
                 Ok(_) => {}
                 // 権限を一時的に聞けないときは、PR を取れなかったときと同じく手動リンクだけを作る
-                Err(e) if permission_unavailable => tracing::warn!(
+                Err(e) if e.is::<HostUnavailable>() => tracing::warn!(
                     error = %e,
                     %project_id,
                     number = body.number,

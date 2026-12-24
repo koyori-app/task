@@ -14,7 +14,7 @@ use service::forge::events::{ForgeEvent, ForgeRepo, PrAction};
 use service::forge::integration::{
     self, FORGEJO_HOST, ForgejoIntegration, GITLAB_HOST, GitlabIntegration,
 };
-use service::forge::pull_requests::{PullRequestSnapshot, RetryAfter};
+use service::forge::pull_requests::{HostUnavailable, PullRequestSnapshot};
 
 use service::gitlab::commits::PushCommits;
 
@@ -199,6 +199,39 @@ fn backfill_schedule_key(job: &GithubWebhookJob, after: &str, page: u32) -> Stri
     )
 }
 
+/// `host_retry` 回目の積み直しを一度だけ積むための台帳の鍵。配信 ID の無いジョブは
+/// 見分けられないので `None`。
+fn host_retry_key(job: &GithubWebhookJob, host_retry: u8) -> Option<String> {
+    let delivery = job.delivery_id.as_deref()?;
+    Some(format!(
+        "host-retry:{delivery}:{}:{}:{host_retry}",
+        job.integration_id, job.project_id
+    ))
+}
+
+/// このジョブの続きがもう積まれているか。
+///
+/// 続きを積んだ後、完了の記録の前にワーカーが落ちると、同じ試行がすぐにもう一度走る。
+/// そのままホストに聞くと、続きを待たせている時刻より早く聞くことになる。
+async fn already_deferred(
+    state: &JobState,
+    job: &GithubWebhookJob,
+    repo: &ForgeRepo,
+) -> Result<bool, anyhow::Error> {
+    let Some(key) = host_retry_key(job, job.host_retry.saturating_add(1)) else {
+        return Ok(false);
+    };
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM forge_webhook_deliveries
+         WHERE host = $1 AND host_url = $2 AND delivery_id = $3)",
+    )
+    .bind(&repo.host)
+    .bind(&repo.host_url)
+    .bind(key)
+    .fetch_one(&state.pg_pool.0)
+    .await?)
+}
+
 /// ホストが答えなかった PR のジョブを、回数を 1 つ進めて遅らせて積み直す。
 ///
 /// 積んだ後、完了の記録の前にワーカーが落ちると同じ試行がもう一度走るので、続きは台帳の鍵で
@@ -212,12 +245,7 @@ async fn defer_pull_request(
     let mut next = job.clone();
     next.host_retry += 1;
     let host_retry = next.host_retry;
-    let key = job.delivery_id.as_deref().map(|delivery| {
-        format!(
-            "host-retry:{delivery}:{}:{}:{host_retry}",
-            job.integration_id, job.project_id
-        )
-    });
+    let key = host_retry_key(job, host_retry);
     let scheduled = enqueue_keyed(
         &state.pg_pool,
         &repo.host,
@@ -319,6 +347,16 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         updated_at,
     }) = &job.forge_event
     {
+        if already_deferred(&state, &job, repo).await? {
+            tracing::info!(
+                integration_id = %job.integration_id,
+                project_id = %job.project_id,
+                delivery_id = ?job.delivery_id,
+                host_retry = job.host_retry,
+                "forge pull request job skipped: its retry is already scheduled"
+            );
+            return Ok(());
+        }
         // GitHub の連携は世代を持たず、リポジトリの切り替えでは行の id も変わらない。待っている間に
         // 解除・切り替えされていたら何も書かないよう、積み直した回では行とリポジトリを確かめる
         if job.host_retry > 0 && generation.is_none() {
@@ -340,8 +378,6 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             }
         }
         let last = host_retry_delay(job.host_retry, None).is_none();
-        // 権限を聞けなかったら `Some`。中身はホストが示した待ち時間
-        let mut unavailable: Option<Option<Duration>> = None;
         let event = PullRequestSnapshot {
             title: title.clone(),
             body: body.clone(),
@@ -388,11 +424,11 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                 .await
             },
             |login| {
-                let (state, job, unavailable) = (&state, &job, &mut unavailable);
+                let (state, job) = (&state, &job);
                 let (forgejo, gitlab) = (forgejo.as_ref(), gitlab.as_ref());
                 async move {
                     match author_can_write(state, job, forgejo, gitlab, repo, &login).await {
-                        Err(e) if last => {
+                        Err(e) if last && e.is::<HostUnavailable>() => {
                             tracing::warn!(
                                 error = %e,
                                 project_id = %job.project_id,
@@ -405,11 +441,6 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                             );
                             Ok(false)
                         }
-                        Err(e) => {
-                            let hinted = e.chain().find_map(|c| c.downcast_ref::<RetryAfter>());
-                            *unavailable = Some(hinted.map(|wait| wait.0));
-                            Err(e)
-                        }
                         answer => answer,
                     }
                 }
@@ -419,7 +450,10 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         let applied = match applied {
             Ok(applied) => applied,
             Err(e) => {
-                let delay = unavailable.and_then(|hint| host_retry_delay(job.host_retry, hint));
+                // DB や設定の失敗は積み直さず、キューの再試行に任せる
+                let delay = e
+                    .downcast_ref::<HostUnavailable>()
+                    .and_then(|host| host_retry_delay(job.host_retry, host.retry_after));
                 let Some(delay) = delay else {
                     return Err(e.into());
                 };

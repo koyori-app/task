@@ -5,6 +5,7 @@ use forge_core::Repository;
 use forge_forgejo::{ForgejoClient, ForgejoError, RepositoryInfo};
 
 use crate::forge::events::ForgeRepo;
+use crate::forge::pull_requests::HostUnavailable;
 
 /// 一覧の 1 ページの件数（Forgejo の既定の上限）。
 const PAGE_LIMIT: u32 = 50;
@@ -66,7 +67,7 @@ pub async fn author_can_write(
     client: &ForgejoClient,
     repo: &ForgeRepo,
     login: &str,
-) -> Result<bool, ForgejoError> {
+) -> Result<bool, HostUnavailable> {
     // 消えた利用者の PR は作者が分からない
     if login.is_empty() {
         return Ok(false);
@@ -95,7 +96,11 @@ pub async fn author_can_write(
             );
             Ok(false)
         }
-        Err(e) => Err(e),
+        // Forgejo のクライアントは応答のヘッダーを渡さないので、待つ時間は分からない
+        Err(e) => Err(HostUnavailable {
+            reason: e.to_string(),
+            retry_after: None,
+        }),
     }
 }
 
