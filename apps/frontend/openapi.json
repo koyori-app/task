@@ -44186,7 +44186,7 @@
           "blocking": {
             "type": "integer",
             "format": "int64",
-            "description": "マージ判定を塞いでいる指摘の件数（High / Medium かつ open / fixed）",
+            "description": "マージ判定を塞いでいる指摘の件数（High / Medium かつ open / fixing / help_wanted / fixed）",
             "minimum": 0
           },
           "cached_pr_head_sha": {

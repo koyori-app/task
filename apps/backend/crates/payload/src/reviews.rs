@@ -396,7 +396,7 @@ pub struct ReviewSummaryResponse {
     pub rounds: i32,
     /// 重大度 × 状態の件数
     pub counts: Vec<SeverityStateCount>,
-    /// マージ判定を塞いでいる指摘の件数（High / Medium かつ open / fixed）
+    /// マージ判定を塞いでいる指摘の件数（High / Medium かつ open / fixing / help_wanted / fixed）
     pub blocking: u64,
     /// 最新ラウンドがレビューした commit。呼び出し側が現在の HEAD と突き合わせる
     #[schema(nullable)]
@@ -443,7 +443,7 @@ pub enum ReviewGate {
     Unlinked,
     /// ラウンドが 0 件
     Unreviewed,
-    /// open / fixed の High・Medium がある
+    /// open / fixing / help_wanted / fixed の High・Medium がある
     Blocked,
     /// 現在の HEAD を確認できていない（`cached_pr_head_sha` が無い）
     StaleUnknown,

@@ -1736,7 +1736,7 @@ pub async fn project_blocks_at_head<C: ConnectionTrait>(
     Ok(blocking_count(&counts) > 0)
 }
 
-/// マージを塞いでいる指摘の件数（High / Medium かつ open / fixed）。
+/// マージを塞いでいる指摘の件数（High / Medium かつ open / fixing / help_wanted / fixed）。
 pub fn blocking_count(counts: &[(FindingSeverity, FindingState, u64)]) -> u64 {
     counts
         .iter()
