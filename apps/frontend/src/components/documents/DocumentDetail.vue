@@ -69,7 +69,6 @@ const DocumentEditor = defineAsyncComponent(() => import('./DocumentEditor.vue')
 const DocumentHistory = defineAsyncComponent(() => import('./DocumentHistory.vue'));
 
 type CreatedTask = components['schemas']['TaskDetailResponse'];
-type DriveFile = components['schemas']['DriveFileResponse'];
 type FileRevision = components['schemas']['FileRevisionSummary'];
 type EditorHandle = {
   getMarkdown: () => string;
@@ -123,11 +122,16 @@ const linkedTasks = computed(() => tasksQuery.data.value?.tasks ?? []);
 const isLoading = computed(
   () => rootQuery.isPending.value || metaQuery.isPending.value || contentQuery.isPending.value,
 );
-const isError = computed(
-  () => rootQuery.isError.value || metaQuery.isError.value || contentQuery.isError.value,
-);
 // 404 だけを「見つかりません」にし、5xx・通信断は失敗（再試行つき）として分ける
 const isMetaNotFound = computed(() => isNotFoundError(metaQuery.error.value));
+// メタデータは編集中にも取り直す。その失敗では、手元の値を残して編集中の画面を替えない
+const isError = computed(
+  () =>
+    rootQuery.isError.value ||
+    metaQuery.isLoadingError.value ||
+    isMetaNotFound.value ||
+    contentQuery.isError.value,
+);
 function retryFailed() {
   if (rootQuery.isError.value) void rootQuery.refetch();
   if (metaQuery.isError.value) void metaQuery.refetch();
@@ -160,9 +164,9 @@ const uploadFile = useProjectFileUpload(
 );
 const bodyUploading = ref(false);
 
-/** flush が本文を書いた。本文とメタデータのキャッシュを置き換え、関連タスクと版を取り直す */
-function onFlushed(file: DriveFile, markdown: string | null) {
-  queryClient.setQueryData(metaKey.value, file);
+/** flush が本文を書いた。本文のキャッシュを置き換え、メタデータ・関連タスク・版を取り直す */
+function onFlushed(markdown: string | null) {
+  void queryClient.invalidateQueries({ queryKey: metaKey.value });
   const { queryKey } = driveFileContentQueryOptions(props.fileId);
   if (markdown === null || !showEditor.value) {
     // エディタが出ている間は古い印だけ付ける。今取りに行くと、失敗したときに編集中の画面がエラーの
@@ -209,7 +213,9 @@ const showEditor = computed(
 );
 // 自分の flush の後に他の人が書いたことは知らされないので、閲覧へ替わるときは必ず取り直す
 watch(showEditor, (shown) => {
-  if (!shown) void contentQuery.refetch();
+  if (shown) return;
+  void contentQuery.refetch();
+  void metaQuery.refetch();
 });
 const canWrite = computed(() => showEditor.value);
 const editorRef = ref<EditorHandle | null>(null);
@@ -279,6 +285,8 @@ async function commitTitle() {
     return;
   }
   queryClient.setQueryData(metaKey.value, result.data);
+  // flush の後の取り直しが改名の前の値を持って遅れて届くと、タイトルが戻る。打ち切って取り直す
+  void queryClient.invalidateQueries({ queryKey: metaKey.value });
   void queryClient.invalidateQueries({ queryKey: ['get', DRIVE_FILES_PATH] });
 }
 

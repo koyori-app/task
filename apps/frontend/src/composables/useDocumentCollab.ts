@@ -32,7 +32,6 @@ import {
   sessionRestored,
 } from '@/lib/api-vue-query';
 
-type DriveFile = components['schemas']['DriveFileResponse'];
 type CollabState = components['schemas']['CollabStateResponse'];
 
 type CollabStatus =
@@ -73,7 +72,7 @@ const COLLAB_TIMING = {
   retryMax: 30_000,
   /** seq の欠番が埋まらないとき、状態を取り直すまで */
   gapResync: 1000,
-  /** 状態の取り直し・更新・flush の通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
+  /** 状態の取り直しと flush の通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
   requestTimeout: 30_000,
 };
 
@@ -131,8 +130,11 @@ export type CollabSessionOptions = {
   createEventSource?: (url: string) => EventSource;
   /** 状態が変わるたびに呼ぶ */
   onChange?: () => void;
-  /** flush が本文を書いた（または書き済みを確かめた）ときに呼ぶ。markdown は、より新しい本文が書かれていれば null */
-  onFlushed?: (file: DriveFile, markdown: string | null) => void;
+  /**
+   * flush が本文を書いた（または書き済みを確かめた）ときに呼ぶ。markdown は、より新しい本文が書かれていれば null。
+   * 応答のファイル情報は、番号より先に読んだ古い値のことがあるので渡さない（受け手が取り直す）
+   */
+  onFlushed?: (markdown: string | null) => void;
   timing?: Partial<typeof COLLAB_TIMING>;
   visibility?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>;
 };
@@ -616,7 +618,14 @@ export function createCollabSession(options: CollabSessionOptions) {
       snapshot.reset = true;
     }
     epoch = collab.epoch;
+    const waiting = awaitingFlush() || retries.has(retryFlush);
+    const before = flushedSeq;
     applyState(collab);
+    // 待っていた flush が書かれていた。応答はもう来ないかもしれないので、ここで知らせる。
+    // 書いたのが他の人のこともあるので、本文は渡さない
+    if (waiting && flushedSeq > before && !awaitingFlush()) {
+      options.onFlushed?.(null);
+    }
     return true;
   }
 
@@ -628,17 +637,13 @@ export function createCollabSession(options: CollabSessionOptions) {
     const generation = snapshot.generation;
     const count = pending.length;
     const update = count === 1 ? pending[0]! : Y.mergeUpdates(pending.slice(0, count));
-    const body = { epoch, schema: options.schemaVersion, update: toBase64(update) };
     let result;
     try {
-      // 打ち切った更新が受理されていても、送り直しは重ねて当たるだけで文書は変わらない
-      result = await withTimeout((signal) =>
-        fetchClient.POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
+      result = await fetchClient
+        .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
           params: { path },
-          body,
-          signal,
-        }),
-      )
+          body: { epoch, schema: options.schemaVersion, update: toBase64(update) },
+        })
         .then(unavailable)
         .catch(() => null);
     } finally {
@@ -698,8 +703,11 @@ export function createCollabSession(options: CollabSessionOptions) {
       return;
     }
     if (result.data) {
-      flushedSeq = Math.max(flushedSeq, result.data.flushed_seq);
-      options.onFlushed?.(result.data.file, result.data.flushed_seq > seq ? null : markdown);
+      // 取り直しで先に分かっていた保存は、知らせてある
+      if (result.data.flushed_seq > flushedSeq) {
+        flushedSeq = result.data.flushed_seq;
+        options.onFlushed?.(flushedSeq > seq ? null : markdown);
+      }
       forgetRetry(retryFlush);
       unflushedSince = performance.now();
       settle();
@@ -938,7 +946,7 @@ export function useDocumentCollab(options: {
   user: MaybeRefOrGetter<{ id: string; name: string } | null>;
   schemaVersion: number;
   loadCodec: () => Promise<CollabCodec>;
-  onFlushed?: (file: DriveFile, markdown: string | null) => void;
+  onFlushed?: (markdown: string | null) => void;
 }) {
   const state = shallowRef<CollabSnapshot | null>(null);
   let session: CollabSession | null = null;
