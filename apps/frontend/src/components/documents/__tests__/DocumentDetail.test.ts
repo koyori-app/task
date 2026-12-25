@@ -18,7 +18,7 @@ const collab = vi.hoisted(() => ({
   state: null as unknown as ShallowRef<CollabSnapshot | null>,
   options: null as unknown as {
     enabled: () => boolean;
-    onFlushed?: (file: unknown, markdown: string | null) => void;
+    onFlushed?: (markdown: string | null) => void;
   },
   unsaved: false,
   flushNow: vi.fn(),
@@ -61,6 +61,10 @@ let taskFetches: number;
 let contentFetches: number;
 let queryClient: QueryClient;
 let content: string;
+/** メタデータの GET が返す値と状態。metaReply があれば、その時点の値を持ったまま待つ */
+let serverMeta: typeof meta;
+let metaStatus: number;
+let metaReply: Promise<void> | undefined;
 
 beforeEach(() => {
   window.history.replaceState(null, '', '/acme/projects/ENG/docs/file-1');
@@ -69,6 +73,9 @@ beforeEach(() => {
   contentFetches = 0;
   queryClient = new QueryClient();
   content = '旧い本文';
+  serverMeta = meta;
+  metaStatus = 200;
+  metaReply = undefined;
   collab.unsaved = false;
   collab.flushNow.mockReset();
   collab.dismissReset.mockReset();
@@ -138,9 +145,14 @@ beforeEach(() => {
     if (path.endsWith('/drive/files/file-1') && input.method === 'PATCH') {
       const body = (await input.json()) as { name: string };
       patches.push(body);
-      return Response.json({ ...meta, name: body.name });
+      serverMeta = { ...serverMeta, name: body.name };
+      return Response.json(serverMeta);
     }
-    if (path.endsWith('/drive/files/file-1')) return Response.json(meta);
+    if (path.endsWith('/drive/files/file-1')) {
+      const response = Response.json(serverMeta, { status: metaStatus });
+      await metaReply;
+      return response;
+    }
     return Response.json({ message: 'not found' }, { status: 404 });
   });
 });
@@ -168,6 +180,9 @@ function mountDetail() {
     attachTo: document.body,
   });
 }
+
+const titleInput = (wrapper: ReturnType<typeof mountDetail>) =>
+  wrapper.get<HTMLInputElement>('#document-title');
 
 const collabEnabled = () => collab.options?.enabled() ?? false;
 
@@ -443,12 +458,12 @@ describe('DocumentDetail 共同編集', () => {
     wrapper.unmount();
   });
 
-  it('flush が本文を書いたら、本文とメタデータを置き換え、関連タスクを取り直す', async () => {
+  it('flush が本文を書いたら、本文を置き換え、関連タスクを取り直す', async () => {
     mountDetail();
     await flushPromises();
     await synced();
     const before = taskFetches;
-    collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, '新しい本文\n');
+    collab.options.onFlushed?.('新しい本文\n');
     await flushPromises();
     const cached = queryClient
       .getQueryCache()
@@ -460,39 +475,59 @@ describe('DocumentDetail 共同編集', () => {
     expect(taskFetches).toBe(before + 1);
   });
 
-  it('ファイル情報なしで保存を知らされたら、変えたタイトルを残し、メタデータを古いものとして扱う', async () => {
+  it.each([null, '新しい本文\n'])(
+    '保存（%s）を知らされたら、編集中でもメタデータを取り直して更新日時に出す',
+    async (markdown) => {
+      const wrapper = mountDetail();
+      await flushPromises();
+      await synced();
+      serverMeta = { ...meta, name: '新しい題.md', updated_at: '2026-10-05T00:00:00Z' };
+      collab.options.onFlushed?.(markdown);
+      await flushPromises();
+      expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+      expect(titleInput(wrapper).element.value).toBe('新しい題');
+    },
+  );
+
+  it('編集中のメタデータの取り直しに失敗しても、エディタを残す。閲覧へ替わるときに取り直す', async () => {
     const wrapper = mountDetail();
     await flushPromises();
     await synced();
-    const metaKey = queryClient
-      .getQueryCache()
-      .findAll()
-      .find(
-        (query) => (query.state.data as { name?: string } | undefined)?.name === meta.name,
-      )!.queryKey;
-    const state = () => queryClient.getQueryState<typeof meta>(metaKey)!;
-    queryClient.setQueryData(metaKey, { ...meta, name: '新しい題.md' });
-    collab.options.onFlushed?.(null, null);
+    metaStatus = 500;
+    collab.options.onFlushed?.(null);
     await flushPromises();
-    expect(state().data!.name).toBe('新しい題.md');
-    expect(state().isInvalidated).toBe(true);
-    // エディタが出ている間に取りに行くと、失敗したときに画面がエラーに替わる
     expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="load-error"]').exists()).toBe(false);
 
-    // 閲覧に替わった後なら、その場で取り直す
+    metaStatus = 200;
+    serverMeta = { ...meta, updated_at: '2026-10-05T00:00:00Z' };
     setCollab({ status: 'too-large' });
     await flushPromises();
-    collab.options.onFlushed?.(null, null);
+    expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+  });
+
+  it('保存の後の取り直しが改名をまたいで遅れても、タイトルを戻さない', async () => {
+    const wrapper = mountDetail();
     await flushPromises();
-    expect(state().data!.name).toBe(meta.name);
-    expect(state().isInvalidated).toBe(false);
+    await synced();
+    let release!: () => void;
+    metaReply = new Promise((resolve) => (release = resolve));
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    metaReply = undefined;
+    await titleInput(wrapper).setValue('新しい題');
+    await titleInput(wrapper).trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    release();
+    await flushPromises();
+    expect(titleInput(wrapper).element.value).toBe('新しい題');
   });
 
   it('他の人の新しい本文が書かれていたら、本文のキャッシュは置き換えずに古いものとして扱う', async () => {
     mountDetail();
     await flushPromises();
     await synced();
-    collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, null);
+    collab.options.onFlushed?.(null);
     await flushPromises();
     const query = queryClient
       .getQueryCache()
@@ -509,7 +544,7 @@ describe('DocumentDetail 共同編集', () => {
     const wrapper = mountDetail();
     await flushPromises();
     await synced();
-    collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, markdown);
+    collab.options.onFlushed?.(markdown);
     await flushPromises();
     // エディタが出ている間は取り直さない
     expect(contentFetches).toBe(1);
@@ -529,7 +564,7 @@ describe('DocumentDetail 共同編集', () => {
       setCollab({ status: 'too-large' });
       await flushPromises();
       content = '他の人の本文';
-      collab.options.onFlushed?.({ ...meta, etag: '"sha256:new"' }, markdown);
+      collab.options.onFlushed?.(markdown);
       await flushPromises();
       expect(wrapper.get('[data-document-body] .kfm-content').text()).toBe('他の人の本文');
     },
