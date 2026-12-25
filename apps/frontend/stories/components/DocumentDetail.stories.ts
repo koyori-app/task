@@ -33,8 +33,12 @@ class OpenEventSource extends EventTarget {
   }
 }
 
-/** 共同編集のサーバーの代わり。flush だけは `flushError` の 413 を返す */
-function mock(flushError: string) {
+/**
+ * 共同編集のサーバーの代わり。flush だけは `flushError` の 413 を返す。
+ * `signedOut` なら更新を 401 にする（本文の message は、共通の「セッションが切れました」と
+ * /signin への移動を動かさないよう、`unauthorized` にしない）
+ */
+function mock(flushError: string, signedOut = false) {
   return () => {
     const originalFetch = globalThis.fetch;
     const originalEventSource = globalThis.EventSource;
@@ -58,7 +62,10 @@ function mock(flushError: string) {
       if (path.endsWith('/collab/flush')) {
         return Response.json({ message: flushError }, { status: 413 });
       }
-      if (path.endsWith('/collab/updates')) return Response.json({ seq: ++seq });
+      if (path.endsWith('/collab/updates')) {
+        if (signedOut) return Response.json({ message: 'story-signed-out' }, { status: 401 });
+        return Response.json({ seq: ++seq });
+      }
       if (path.endsWith('/collab/awareness')) return new Response(null, { status: 204 });
       if (path.endsWith('/collab')) {
         if (request.method === 'GET') return Response.json({ collab, file: FILE });
@@ -125,4 +132,16 @@ export const BodyTooLarge: Story = {
 export const QuotaExceeded: Story = {
   beforeEach: mock('content-too-large'),
   play: typeAndExpect('保存容量の上限を超えています'),
+};
+
+/** 入力した後にセッションが切れた。削除されたとは出さず、送信待ちを残して送り直す */
+export const SignedOut: Story = {
+  beforeEach: mock('content-too-large', true),
+  play: async (context) => {
+    await typeAndExpect('未保存の変更があります')!(context);
+    await expect(context.canvasElement).toHaveTextContent(
+      'セッションが切れています。サインインし直すと保存します',
+    );
+    await expect(context.canvasElement).not.toHaveTextContent('このドキュメントは削除されました');
+  },
 };
