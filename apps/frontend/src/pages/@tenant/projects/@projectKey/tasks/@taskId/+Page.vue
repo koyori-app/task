@@ -15,7 +15,7 @@ import TaskImplementationPullRequests from '@/components/tasks/TaskImplementatio
 import TaskSimilarRows from '@/components/tasks/TaskSimilarRows.vue';
 import TaskBlockingPanel from '@/components/tasks/TaskBlockingPanel.vue';
 import TaskSubtaskPanel from '@/components/tasks/TaskSubtaskPanel.vue';
-import { Button } from '@koyori-app/ui-vue';
+import { Alert, Button } from '@koyori-app/ui-vue';
 import type { ActivityFilter, ActivityLookups } from '@/lib/activity-timeline';
 import { useAssignableUsersQuery } from '@/lib/api-vue-query';
 import { useTaskCompletion } from '@/composables/useTaskCompletion';
@@ -52,6 +52,12 @@ const projectKey = computed(() => String(pageContext.routeParams.projectKey ?? '
 const taskId = computed(() => String(pageContext.routeParams.taskId ?? ''));
 
 const deleteDialogRef = ref<HTMLDialogElement | null>(null);
+/** 確認を開いている間は、削除の失敗を確認の中だけに出す */
+const deleteDialogOpen = ref(false);
+// 開いたまま詳細の描画が替わると、dialog は close を発火せずに消える
+watch(deleteDialogRef, (dialog) => {
+  if (!dialog) deleteDialogOpen.value = false;
+});
 
 function closeDeleteDialog() {
   deleteDialogRef.value?.close();
@@ -100,6 +106,7 @@ const {
   onSaveLabels,
   onChangeParent,
   deleteError,
+  dismissDeleteError,
   deletePending,
   confirmDelete,
 } = useTaskDetail({
@@ -150,15 +157,15 @@ const {
   refetchComments,
   submitPending,
   submitError,
-  replyError,
-  replyErrorThreadId,
+  replyErrors,
   updatingCommentId,
   updateError,
   updateErrorCommentId,
   deletingCommentId,
   deleteError: commentDeleteError,
   deleteErrorCommentId,
-  clearReplyError,
+  dismissSubmitError,
+  dismissReplyError,
   clearUpdateError,
   clearDeleteError,
   submitComment,
@@ -274,14 +281,20 @@ const reactionController = useReactions({
 });
 
 function openDeleteDialog() {
-  deleteError.value = null;
   deleteDialogRef.value?.showModal();
+  deleteDialogOpen.value = true;
+}
+
+/** 利用者が確認を閉じる。中に出ていた失敗は見終えたので消す（移ったときの closeDeleteDialog では消さない） */
+function cancelDelete() {
+  dismissDeleteError();
+  closeDeleteDialog();
 }
 
 function onDeleteDialogCancel(event: Event) {
   event.preventDefault();
   if (deletePending.value) return;
-  closeDeleteDialog();
+  cancelDelete();
 }
 
 function openRelatedTask(task: TaskResponse) {
@@ -448,6 +461,7 @@ const similarQuery = useSimilarTasks({
         class="fixed top-1/2 left-1/2 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-lg border border-(--koyori-color-border-raised) bg-background p-6 shadow-lg backdrop:bg-black/50 open:flex open:flex-col open:gap-4"
         aria-labelledby="delete-task-dialog-title"
         @cancel="onDeleteDialogCancel"
+        @close="deleteDialogOpen = false"
       >
         <h2 id="delete-task-dialog-title" class="text-lg font-semibold">タスクを削除しますか？</h2>
         <p class="text-sm text-muted-foreground">
@@ -460,7 +474,7 @@ const similarQuery = useSimilarTasks({
             variant="tertiary"
             :disabled="deletePending"
             label="キャンセル"
-            @click="closeDeleteDialog"
+            @click="cancelDelete"
           />
           <Button
             type="button"
@@ -471,6 +485,14 @@ const similarQuery = useSimilarTasks({
           />
         </div>
       </dialog>
+    </template>
+    <template #notice>
+      <Alert
+        v-if="deleteError && !deleteDialogOpen"
+        class="mx-4 lg:mx-6"
+        :message="deleteError"
+        :on-dismiss="dismissDeleteError"
+      />
     </template>
     <!-- モックに合わせ、コメント（アクティビティ）は右の欄に置く -->
     <template #sidebar-actions>
@@ -504,8 +526,7 @@ const similarQuery = useSimilarTasks({
         :mention-tenant="tenantDisplayId"
         :submit-pending="submitPending"
         :submit-error="submitError"
-        :reply-error="replyError"
-        :reply-error-thread-id="replyErrorThreadId"
+        :reply-errors="replyErrors"
         :updating-comment-id="updatingCommentId"
         :update-error="updateError"
         :update-error-comment-id="updateErrorCommentId"
@@ -515,7 +536,8 @@ const similarQuery = useSimilarTasks({
         :on-submit="submitComment"
         :on-update="updateComment"
         :on-delete="deleteComment"
-        :on-clear-reply-error="clearReplyError"
+        :on-dismiss-submit-error="dismissSubmitError"
+        :on-dismiss-reply-error="dismissReplyError"
         :on-clear-update-error="clearUpdateError"
         :on-clear-delete-error="clearDeleteError"
       >

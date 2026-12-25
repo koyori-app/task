@@ -743,8 +743,7 @@ describe('TaskComments', () => {
     const replyOpenButton = wrapper.findAll('button').find((button) => button.text() === '返信');
     await replyOpenButton!.trigger('click');
     await wrapper.setProps({
-      replyError: '返信を投稿できませんでした（bad-request）',
-      replyErrorThreadId: 'c-1',
+      replyErrors: { 'c-1': '返信を投稿できませんでした（bad-request）' },
     });
 
     // スレッド表示のまま、その場に拒否理由を出す
@@ -752,23 +751,31 @@ describe('TaskComments', () => {
     expect(wrapper.text()).toContain('返信を投稿できませんでした（bad-request）');
   });
 
-  it('スレッドの開閉で前回の失敗表示を消す', async () => {
-    const onClearReplyError = vi.fn();
+  // 別のタスクへ移って戻るとスレッドは閉じているので、一覧にも出す
+  it('返信の失敗は一覧にも出し、そこからスレッドを開いても閉じるまで残す', async () => {
+    const onDismissReplyError = vi.fn();
+    const onSubmit = vi.fn(async () => true);
     const wrapper = mountComments({
-      threads: [thread('c-1', '親コメント')],
-      onClearReplyError,
-      replyError: '返信を投稿できませんでした（bad-request）',
-      replyErrorThreadId: 'c-1',
+      threads: [thread('c-1', '親1'), thread('c-2', '親2')],
+      onDismissReplyError,
+      onSubmit,
+      replyErrors: { 'c-1': '返信を投稿できませんでした（bad-request）' },
     });
+    const button = (text: string) => wrapper.findAll('button').find((b) => b.text() === text);
+    expect(wrapper.get('form').text()).toContain('返信を投稿できませんでした（bad-request）');
 
-    const replyOpenButton = wrapper.findAll('button').find((button) => button.text() === '返信');
-    await replyOpenButton!.trigger('click');
-    expect(onClearReplyError).toHaveBeenCalledTimes(1);
-
-    // 一覧へ戻るときにも消す（次に開いたスレッドへ前の失敗を持ち越さない）
-    await wrapper.setProps({ replyError: null, replyErrorThreadId: null });
+    await button('スレッドを開く')!.trigger('click');
+    expect(wrapper.text()).toContain('親1');
+    expect(wrapper.text()).not.toContain('親2');
+    expect(wrapper.findAll('[role="alert"]')).toHaveLength(1);
+    expect(wrapper.text()).toContain('返信を投稿できませんでした（bad-request）');
     await wrapper.get('button[aria-label="コメント一覧へ戻る"]').trigger('click');
-    expect(onClearReplyError).toHaveBeenCalledTimes(2);
+    expect(wrapper.text()).toContain('返信を投稿できませんでした（bad-request）');
+    expect(onDismissReplyError).not.toHaveBeenCalled();
+
+    await wrapper.get('form button[aria-label="閉じる"]').trigger('click');
+    expect(onDismissReplyError).toHaveBeenCalledExactlyOnceWith('c-1');
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 
   // 消費側はコメントと履歴を別の query で取っていて「片方が落ちてももう片方は読める」形。
@@ -1102,9 +1109,11 @@ describe('TaskComments', () => {
   // スレッドを開いた瞬間「まだ送っていない返信が失敗した」ように見える
   it('新規投稿の失敗を返信の入力欄へ持ち越さない', async () => {
     const threads = [thread('c-1', '親1')];
+    const onDismissSubmitError = vi.fn();
     const wrapper = mountComments({
       threads,
       submitError: 'コメントを投稿できませんでした（403）',
+      onDismissSubmitError,
     });
 
     expect(wrapper.text()).toContain('コメントを投稿できませんでした（403）');
@@ -1117,18 +1126,17 @@ describe('TaskComments', () => {
     // 一覧へ戻ると、下書きと同じでまた読める（消してはいない）
     await wrapper.get('button[aria-label="コメント一覧へ戻る"]').trigger('click');
     expect(wrapper.text()).toContain('コメントを投稿できませんでした（403）');
+    expect(onDismissSubmitError).not.toHaveBeenCalled();
+    await wrapper.get('form button[aria-label="閉じる"]').trigger('click');
+    expect(onDismissSubmitError).toHaveBeenCalledTimes(1);
   });
 
-  it('返信の失敗はそのスレッドの中だけに出す', async () => {
+  it('返信の失敗は別のスレッドの中には出さない', async () => {
     const threads = [thread('c-1', '親1'), thread('c-2', '親2')];
     const wrapper = mountComments({
       threads,
-      replyError: '返信を投稿できませんでした',
-      replyErrorThreadId: 'c-1',
+      replyErrors: { 'c-1': '返信を投稿できませんでした' },
     });
-
-    // 一覧では出さない
-    expect(wrapper.text()).not.toContain('返信を投稿できませんでした');
 
     const replies = wrapper.findAll('button').filter((b) => b.text() === '返信');
     await replies[1].trigger('click');

@@ -5,6 +5,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import { createTestApiClient } from '@/lib/api-vue-query';
 import { resetCommentDrafts } from '@/composables/useCommentDrafts';
+import { useOperationStates } from '@/composables/useOperationStates';
 import { useAuthSession } from '../useAuthSession';
 import { useAuthStore } from '@/stores/auth';
 
@@ -132,11 +133,13 @@ describe('useAuthSession', () => {
   it('logout clears store and redirects to /signin', async () => {
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
     let logoutFn!: () => Promise<void>;
+    let operations!: ReturnType<typeof useOperationStates>;
 
     mount(
       defineComponent({
         setup() {
           ({ logout: logoutFn } = useAuthSession());
+          operations = useOperationStates();
           return {};
         },
         template: '<div />',
@@ -149,10 +152,21 @@ describe('useAuthSession', () => {
     );
 
     await flushPromises();
+    await operations.run('tenant-1/failed/', () => Promise.reject(new Error('失敗')));
+    let reject!: (error: Error) => void;
+    const running = operations.run(
+      'tenant-1/pending/',
+      () => new Promise<void>((_, r) => (reject = r)),
+    );
     await logoutFn();
     await flushPromises();
 
     expect(assignSpy).toHaveBeenCalledWith('/signin');
+    // 操作の失敗を消し、応答待ちだったものが後から失敗しても載せない
+    reject(new Error('遅れた失敗'));
+    await running;
+    expect(operations.state('tenant-1/failed/')).toBeUndefined();
+    expect(operations.state('tenant-1/pending/')).toBeUndefined();
     assignSpy.mockRestore();
   });
 

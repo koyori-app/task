@@ -16,7 +16,9 @@ import { isTenantAdmin as isAdminOf } from '@/lib/tenant-permissions';
 import { clampProgressPct, localDateInputToIso, taskListHref } from '@/lib/task-display';
 import type { components } from '@/generated/api';
 import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
+import { useOperationStates } from '@/composables/useOperationStates';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
@@ -173,7 +175,18 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   const labelsError = ref<string | null>(null);
   const taskTypeError = ref<string | null>(null);
   const parentError = ref<string | null>(null);
-  const deleteError = ref<string | null>(null);
+  // 削除の失敗は宛先ごとに持つ。応答までに移っても、画面を作り直しても、そのタスクを開けば出る
+  const operations = useOperationStates();
+  const deleteKey = computed(
+    () => `${forgeOperationScope(tenantId.value, projectId.value, taskId.value)}delete/`,
+  );
+  const deleteError = computed(() =>
+    operations.state(deleteKey.value)?.status === 'failed' ? 'タスクの削除に失敗しました' : null,
+  );
+  /** 利用者が削除の失敗を確認したときに消す */
+  function dismissDeleteError() {
+    operations.dismiss(deleteKey.value);
+  }
   const fieldErrors = ref<Partial<Record<EditableField, string>>>({});
   /** 直近に保存が確定したフィールド。一定時間で消える（Hub が「保存しました」を出す） */
   const savedField = ref<MutatingField | null>(null);
@@ -209,7 +222,6 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     fieldErrors.value = {};
     parentError.value = null;
     taskTypeError.value = null;
-    deleteError.value = null;
   });
 
   const taskQueryKey = computed(
@@ -692,7 +704,6 @@ export function useTaskDetail(params: UseTaskDetailParams) {
 
   function confirmDelete() {
     if (!tenantId.value || !projectId.value || !taskId.value) return;
-    deleteError.value = null;
     // 要求の時点のタスクのキー。応答までに別のタスクを開いても、そちらを消さない
     const scope = { tenantId: tenantId.value, projectId: projectId.value };
     const queryKey = taskQueryKey.value;
@@ -702,36 +713,40 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       tenantId.value === deletedPath.tenant_id &&
       projectId.value === deletedPath.project_id &&
       taskId.value === deletedPath.id;
-    // 消したタスク自身の詳細は合図で読み直さない（他のタスクの詳細は合図で取り直す）
-    const tracked = trackMutation(
-      scope.projectId,
-      selfCovers(TASK_DELETE_PATHS, (key) => {
-        const path = (key[2] as (typeof queryKey)[2] | undefined)?.params?.path;
-        return (
-          key[1] === GET_TASK_PATH &&
-          path?.tenant_id === deletedPath.tenant_id &&
-          path.project_id === deletedPath.project_id &&
-          path.id === deletedPath.id
-        );
-      }),
-    );
-    deleteTaskMutation
-      .mutateAsync({ params: { path: { ...deletedPath } }, headers: tracked.next() })
-      .then(
-        async () => {
-          if (isCurrentTask()) deleteError.value = null;
-          queryClient.removeQueries({ queryKey, exact: true });
-          const refresh = invalidateAfterTaskDelete(scope);
-          tracked.done();
-          await refresh;
-          if (isCurrentTask()) onAfterDelete(listHref.value);
-        },
-        (error: unknown) => {
-          tracked.fail();
-          if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskDelete(scope);
-          if (isCurrentTask()) deleteError.value = 'タスクの削除に失敗しました';
-        },
+    void operations.run(deleteKey.value, async () => {
+      // 消したタスク自身の詳細は合図で読み直さない（他のタスクの詳細は合図で取り直す）
+      const tracked = trackMutation(
+        scope.projectId,
+        selfCovers(TASK_DELETE_PATHS, (key) => {
+          const path = (key[2] as (typeof queryKey)[2] | undefined)?.params?.path;
+          return (
+            key[1] === GET_TASK_PATH &&
+            path?.tenant_id === deletedPath.tenant_id &&
+            path.project_id === deletedPath.project_id &&
+            path.id === deletedPath.id
+          );
+        }),
       );
+      const finish = async () => {
+        queryClient.removeQueries({ queryKey, exact: true });
+        const refresh = invalidateAfterTaskDelete(scope);
+        tracked.done();
+        await refresh;
+        if (isCurrentTask()) onAfterDelete(listHref.value);
+      };
+      try {
+        await deleteTaskMutation.mutateAsync({
+          params: { path: { ...deletedPath } },
+          headers: tracked.next(),
+        });
+      } catch (error) {
+        tracked.fail();
+        if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskDelete(scope);
+        throw error;
+      }
+      // 待たない。削除の後の取り直しや移動の例外を、削除の失敗として出さない
+      void finish();
+    });
   }
 
   const isLoading = computed(
@@ -802,6 +817,7 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     onChangeParent,
     // 削除
     deleteError,
+    dismissDeleteError,
     deletePending: useMutationPendingFor(
       ['delete', GET_TASK_PATH],
       () => taskQueryKey.value[2].params.path,
