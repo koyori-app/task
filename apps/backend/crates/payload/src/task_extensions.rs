@@ -59,9 +59,14 @@ impl From<project_task_views::Model> for ProjectTaskViewResponse {
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SearchTasksQuery {
+    /// 検索語。trim 後に空、255 文字を超える、NUL を含む、空白で分けた語が 30 を超える、
+    /// `@名` の語が 10 を超える、のどれかで 400
+    #[param(max_length = 255)]
     pub q: String,
+    /// 最大件数。100 を超える値は 100 に丸める
     #[serde(default = "default_search_limit")]
     pub limit: u64,
+    /// 読み飛ばす件数
     #[serde(default)]
     pub offset: u64,
 }
@@ -89,7 +94,7 @@ pub struct SearchTasksResponse {
 #[derive(Deserialize, Serialize, ToSchema, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SimilarTasksQuery {
-    /// 比較するタイトル。trim 後に空、または 255 文字を超えると 400
+    /// 比較するタイトル。trim 後に空、255 文字を超える、NUL を含む、のどれかで 400
     pub title: String,
     /// 候補から除くタスク（タスク詳細で自分自身を除く）
     #[serde(default)]

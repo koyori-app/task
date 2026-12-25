@@ -43,10 +43,7 @@ pub async fn search_tasks(
     auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
         .await?;
 
-    let query = q.q.trim();
-    if query.is_empty() {
-        return Err(AppError::BadRequest);
-    }
+    let query = service::task_search::normalize_query(&q.q)?;
 
     Ok(Json(
         service::task_search::search(&state.db, project_id, query, q.limit.min(100), q.offset)
@@ -57,7 +54,8 @@ pub async fn search_tasks(
 // CreateTaskRequest の title と同じ上限。長い入力の trigram 比較コストも抑える
 fn normalize_similar_title(raw: &str) -> Result<&str, AppError> {
     let title = raw.trim();
-    if title.is_empty() || title.chars().count() > 255 {
+    // NUL は Postgres の text に束縛できず、DB のエラー（500）になる
+    if title.is_empty() || title.chars().count() > 255 || title.contains('\0') {
         return Err(AppError::BadRequest);
     }
     Ok(title)
@@ -460,6 +458,10 @@ mod tests {
         assert!(matches!(normalize_similar_title(&max), Ok(t) if t == max));
         assert!(matches!(
             normalize_similar_title(&"あ".repeat(256)),
+            Err(AppError::BadRequest)
+        ));
+        assert!(matches!(
+            normalize_similar_title("a\0b"),
             Err(AppError::BadRequest)
         ));
     }
