@@ -214,12 +214,17 @@ fn token_failure(e: anyhow::Error) -> Result<bool, anyhow::Error> {
             Ok(false)
         }
         TokenFailure::Config(e) => Err(e),
+        TokenFailure::Unexpected(e) => Err(HostUnavailable {
+            reason: format!("{e:#}"),
+            retry_after: None,
+        }
+        .into()),
         TokenFailure::Unavailable(host) => Err(host.into()),
     }
 }
 
 /// インストールのトークンを取る。GitHub が一時的に答えなければ [`HostUnavailable`]、
-/// インストールが無い・止められている・App の設定の誤りなら、それ以外の `Err`。
+/// インストールが無い・止められている・App の設定の誤り・直らない応答なら、それ以外の `Err`。
 pub(super) async fn installation_token_for_host_call(
     http: &Client,
     settings: &GithubAppSettings,
@@ -231,7 +236,7 @@ pub(super) async fn installation_token_for_host_call(
     match app.installation_access_token(installation_id).await {
         Ok(access) => Ok(access.token),
         Err(e) => Err(match classify_token_failure(e)? {
-            TokenFailure::Refused(e) | TokenFailure::Config(e) => e,
+            TokenFailure::Refused(e) | TokenFailure::Config(e) | TokenFailure::Unexpected(e) => e,
             TokenFailure::Unavailable(host) => host.into(),
         }),
     }
@@ -243,6 +248,8 @@ enum TokenFailure {
     Refused(anyhow::Error),
     /// App の ID や鍵の食い違い
     Config(anyhow::Error),
+    /// 待っても直ると言えない応答（ほかの 4xx と、読み切れたが型に合わない本文）
+    Unexpected(anyhow::Error),
     /// GitHub が一時的に答えない
     Unavailable(HostUnavailable),
 }
@@ -253,18 +260,22 @@ fn classify_token_failure(e: anyhow::Error) -> Result<TokenFailure, anyhow::Erro
         // 本文を読めなかった 403 は、レート制限かもしれないので拒否と決めない
         let refused = match failed.status.as_u16() {
             401 => return Ok(TokenFailure::Config(e)),
+            429 | 500.. => false,
             404 | 410 => true,
             403 => failed
                 .body
                 .as_ref()
                 .is_ok_and(|body| !is_rate_limited(&failed.headers, body)),
-            _ => false,
+            _ => return Ok(TokenFailure::Unexpected(e)),
         };
         if refused {
             return Ok(TokenFailure::Refused(e));
         }
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         wait = retry_after(failed.status, &failed.headers, now_unix);
+    } else if e.chain().any(|cause| cause.is::<serde_json::Error>()) {
+        // reqwest は途中で切れた本文も `is_decode()` にするので、原因の型で見分ける
+        return Ok(TokenFailure::Unexpected(e));
     }
     Ok(TokenFailure::Unavailable(HostUnavailable {
         reason: format!("{e:#}"),
@@ -338,8 +349,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        HostUnavailable, StatusError, TokenFailure, api_base, classify_token_failure,
-        loopback_base, permission_allows_write, read_permission, token_failure,
+        GithubApp, GithubAppCredentials, HostUnavailable, StatusError, TokenFailure, api_base,
+        classify_token_failure, loopback_base, permission_allows_write, read_permission,
+        token_failure,
     };
 
     const NOW: u64 = 1_800_000_000;
@@ -521,6 +533,9 @@ mod tests {
         for status in [403, 404, 410] {
             assert!(matches!(classify(status, ""), TokenFailure::Refused(_)));
         }
+        for status in [400, 422] {
+            assert!(matches!(classify(status, ""), TokenFailure::Unexpected(_)));
+        }
         for (status, body) in [
             (
                 403,
@@ -538,6 +553,39 @@ mod tests {
             classify_token_failure(anyhow::anyhow!("connection reset")).unwrap(),
             TokenFailure::Unavailable(_)
         ));
+    }
+
+    /// トークンの成功の応答も、途中で切れたら一時の失敗、読み切れて型に合わなければ直らない失敗。
+    #[tokio::test]
+    async fn an_unreadable_token_is_temporary_only_when_truncated() {
+        for (head, temporary) in [
+            ("201 Created", true),
+            (
+                "201 Created\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"token\":\"t\"}",
+                false,
+            ),
+        ] {
+            let app = GithubApp::new(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                GithubAppCredentials::new(
+                    "1",
+                    include_str!("../../../../tests/fixtures/github_test_rsa.pem"),
+                ),
+            )
+            .with_api_base(truncated_server(head).await);
+            let error = app.installation_access_token(1).await.unwrap_err();
+            let failure = classify_token_failure(error).unwrap();
+            assert_eq!(
+                matches!(failure, TokenFailure::Unavailable(_)),
+                temporary,
+                "{head}"
+            );
+            assert_eq!(
+                matches!(failure, TokenFailure::Unexpected(_)),
+                !temporary,
+                "{head}"
+            );
+        }
     }
 
     /// 失敗の応答の本文が途中で切れても、ヘッダーで示された待つ時間に従う。

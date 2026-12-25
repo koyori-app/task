@@ -1555,6 +1555,29 @@ async fn exhausted_or_lasting_host_failures_fail_the_job() {
             "#{number} は続きを積まない"
         );
     }
+
+    // トークンの応答が読み切れて型に合わないのも、待っても直らない（権限を聞かない `edited` で見る）
+    let mut edited = ready_pull_request(&fx, 935);
+    edited["action"] = "edited".into();
+    let delivery = Uuid::new_v4().to_string();
+    crate::forge_pull_request_links_integration::post_event(&app, &delivery, &edited).await;
+    let job = queued(&app, fx.tp.project_id, 935)
+        .await
+        .into_iter()
+        .find(|(job, _)| job["delivery_id"] == delivery)
+        .unwrap()
+        .0;
+    mock.reset().await;
+    wiremock::Mock::given(wiremock::matchers::path_regex(
+        r"^/app/installations/\d+/access_tokens$",
+    ))
+    .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "token": "t" })))
+    .mount(&mock)
+    .await;
+    process(&app, &job)
+        .await
+        .expect_err("the malformed token fails the job");
+    assert_eq!(queued(&app, fx.tp.project_id, 935).await.len(), 3);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }
