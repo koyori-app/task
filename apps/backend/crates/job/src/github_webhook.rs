@@ -44,7 +44,8 @@ pub struct GithubWebhookJob {
 }
 
 /// ホストが答えないときに積み直すまでの待ち。合計は 63 分で、GitHub の一次レート制限の
-/// 窓（1 時間）より長い。使い切ったら、権限を聞けないものとして確定する。
+/// 窓（1 時間）より長い。使い切ったら、作者の権限は聞けないものとして確定し、PR の取り直しと
+/// コミット一覧はジョブを失敗にする。
 const HOST_RETRY_DELAYS: [Duration; 6] = [
     Duration::from_secs(60),
     Duration::from_secs(2 * 60),
@@ -263,8 +264,33 @@ async fn defer_pull_request(
         host_retry,
         delay_secs = delay.as_secs(),
         scheduled,
-        "forge pull request job deferred: the host did not answer the author permission"
+        "forge pull request job deferred: the host did not answer"
     );
+    Ok(())
+}
+
+/// PR の処理の失敗のうち、ホストの一時の失敗を遅らせて積み直し、このジョブは済ませる。
+/// 積み直しを使い切ったものと、DB・設定・直らない応答の失敗は、そのまま返してキューの再試行に任せる。
+async fn defer_host_failure(
+    state: &JobState,
+    job: &GithubWebhookJob,
+    repo: &ForgeRepo,
+    number: i32,
+    e: anyhow::Error,
+) -> Result<(), BoxDynError> {
+    let delay = e
+        .downcast_ref::<HostUnavailable>()
+        .and_then(|host| host_retry_delay(job.host_retry, host.retry_after));
+    let Some(delay) = delay else {
+        return Err(e.into());
+    };
+    tracing::warn!(
+        error = %e,
+        project_id = %job.project_id,
+        number,
+        "the host is temporarily unavailable"
+    );
+    defer_pull_request(state, job, repo, delay).await?;
     Ok(())
 }
 
@@ -452,28 +478,12 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
         .await;
         let applied = match applied {
             Ok(applied) => applied,
-            Err(e) => {
-                // DB や設定の失敗は積み直さず、キューの再試行に任せる
-                let delay = e
-                    .downcast_ref::<HostUnavailable>()
-                    .and_then(|host| host_retry_delay(job.host_retry, host.retry_after));
-                let Some(delay) = delay else {
-                    return Err(e.into());
-                };
-                tracing::warn!(
-                    error = %e,
-                    project_id = %job.project_id,
-                    number,
-                    "author permission is temporarily unavailable"
-                );
-                defer_pull_request(&state, &job, repo, delay).await?;
-                return Ok(());
-            }
+            Err(e) => return defer_host_failure(&state, &job, repo, *number, e).await,
         };
         // 古いイベントで共通処理を飛ばしたときも、コミット集合は現在の一覧へ同期する
         if matches!(action, PrAction::Opened | PrAction::Synchronize) {
-            match &gitlab {
-                Some(row) => sync_merge_request_commits(&job, &state, row, repo, *number).await?,
+            let synced = match &gitlab {
+                Some(row) => sync_merge_request_commits(&job, &state, row, repo, *number).await,
                 None => {
                     sync_pull_request_commits(
                         &job,
@@ -483,8 +493,12 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                         repo,
                         *number,
                     )
-                    .await?
+                    .await
                 }
+            };
+            // 読めた分と「一部のみ」の印は確定している。続きは PR 行を書き直さずに一覧を読み直す
+            if let Err(e) = synced {
+                return defer_host_failure(&state, &job, repo, *number, e).await;
             }
         }
         // 共通処理とは独立に、古いイベントでも未処理なら一度だけ行う（§5「マージ時副作用の独立処理」）
@@ -916,7 +930,7 @@ async fn sync_merge_request_commits(
                 page,
             )
             .await
-            .map_err(anyhow::Error::from)
+            .map_err(service::gitlab::commits::host_failure)
         },
     )
     .await
@@ -936,7 +950,8 @@ async fn fetch_merge_request(
             &service::gitlab::client::ProjectRef::Id(row.repo_id),
             i64::from(number),
         )
-        .await?;
+        .await
+        .map_err(service::gitlab::commits::host_failure)?;
     service::gitlab::webhook_events::snapshot(merge_request, repo, row.repo_id, fork)
         .ok_or_else(|| anyhow::anyhow!("gitlab merge request {number} has an unreadable shape"))
 }

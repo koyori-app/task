@@ -32,7 +32,7 @@ fn sha(prefix: char, n: usize) -> String {
 }
 
 /// コミット一覧 API の `n` 件。メッセージに KEY-N は含まない
-fn api_commits(prefix: char, range: std::ops::Range<usize>) -> Vec<serde_json::Value> {
+pub(crate) fn api_commits(prefix: char, range: std::ops::Range<usize>) -> Vec<serde_json::Value> {
     range
         .map(|n| api_commit(&sha(prefix, n), &format!("chore: {prefix}{n}")))
         .collect()
@@ -59,7 +59,12 @@ async fn mount_pr_commits(server: &MockServer, number: i32, commits: &[serde_jso
     }
 }
 
-async fn mount_page(server: &MockServer, number: i32, page: u32, response: ResponseTemplate) {
+pub(crate) async fn mount_page(
+    server: &MockServer,
+    number: i32,
+    page: u32,
+    response: ResponseTemplate,
+) {
     Mock::given(method("GET"))
         .and(path(format!(
             "/repos/{REPO_OWNER}/{REPO_NAME}/pulls/{number}/commits"
@@ -264,10 +269,9 @@ async fn failed_page_keeps_rows_until_the_next_complete_sync() {
         None,
         "2026-10-01T00:10:00Z",
     );
-    assert!(
-        deliver(&app, &fx, &synchronize).await.is_err(),
-        "読み切れなければジョブを失敗させて再試行させる"
-    );
+    deliver(&app, &fx, &synchronize)
+        .await
+        .expect("読み切れなければ、読めた分を確定してから遅らせて積み直す");
     let pr = pr_row(&app, fx.tp.project_id, 41).await;
     assert!(!pr.commits_complete);
     assert_eq!(
