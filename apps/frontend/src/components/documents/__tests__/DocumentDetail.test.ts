@@ -61,6 +61,7 @@ const meta = {
 
 let patches: unknown[];
 let taskFetches: number;
+let meFetches: number;
 let contentFetches: number;
 let queryClient: QueryClient;
 let content: string;
@@ -73,6 +74,7 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/acme/projects/ENG/docs/file-1');
   patches = [];
   taskFetches = 0;
+  meFetches = 0;
   contentFetches = 0;
   queryClient = new QueryClient();
   content = '旧い本文';
@@ -94,7 +96,10 @@ beforeEach(() => {
     }
     const url = new URL(input.url);
     const path = url.pathname;
-    if (path.endsWith('/auth/me')) return Response.json({ id: 'user-1', username: 'hanako' });
+    if (path.endsWith('/auth/me')) {
+      meFetches += 1;
+      return Response.json({ id: 'user-1', username: 'hanako' });
+    }
     if (path.endsWith('/drive/folders')) return Response.json([{ id: 'root-1' }]);
     if (path.endsWith('/drive/files/file-1/tasks')) {
       taskFetches += 1;
@@ -420,6 +425,21 @@ describe('DocumentDetail 共同編集', () => {
       expect(wrapper.text()).not.toContain('このドキュメントは削除されました');
     }
     expect(editorOf(wrapper).isEditable).toBe(false);
+  });
+
+  it('other-account ではエディタを残して編集を止め、知らせて /me を取り直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const before = meFetches;
+    setCollab({ status: 'other-account' });
+    await flushPromises();
+    expect(wrapper.text()).toContain(
+      '別のアカウントでサインインしています。この文書を開いたときのアカウントでサインインし直すと、未保存の変更を保存します',
+    );
+    expect(editorOf(wrapper).isEditable).toBe(false);
+    // 401 を挟まずに利用者が替わると /me が古いままなので、取り直す
+    expect(meFetches).toBe(before + 1);
   });
 
   it('保存できる未保存がある間だけ、セッション切れの /signin への移動を止める', async () => {

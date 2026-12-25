@@ -204,6 +204,9 @@ const status = computed(() => session.value?.status ?? 'connecting');
 const everSynced = ref(false);
 watch(status, (value) => {
   if (value === 'synced') everSynced.value = true;
+  // 401 を挟まずに利用者が替わると /me が古いままなので、取り直す。未保存が無ければ、
+  // 替わった利用者で共同編集を開き直す
+  if (value === 'other-account') void meQuery.refetch();
 });
 const showEditor = computed(
   () =>
@@ -239,6 +242,8 @@ const SAVE_LABELS = {
 const STATUS_MESSAGES: Partial<Record<string, string>> = {
   offline: '接続が切れています。つながり次第保存します',
   'signed-out': 'セッションが切れています。サインインし直すと保存します',
+  'other-account':
+    '別のアカウントでサインインしています。この文書を開いたときのアカウントでサインインし直すと、未保存の変更を保存します',
   forbidden: 'このドキュメントを編集できなくなりました',
   gone: 'このドキュメントは削除されました',
   'too-large': 'このドキュメントは大きすぎて共同編集できません',

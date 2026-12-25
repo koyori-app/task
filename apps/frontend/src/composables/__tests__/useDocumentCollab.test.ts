@@ -1,4 +1,6 @@
+import { mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent, ref } from 'vue';
 import * as Y from 'yjs';
 
 import { toInitialState, toMarkdown } from '@/lib/documents/editor/codec';
@@ -15,6 +17,7 @@ import {
   fitsKeepalive,
   fromBase64,
   toBase64,
+  useDocumentCollab,
   type CollabSession,
 } from '../useDocumentCollab';
 
@@ -89,7 +92,13 @@ class FakeServer {
   flushedSeq = 0;
   body = 'hello\n';
   sources: FakeEventSource[] = [];
-  calls: { route: Route; body: unknown }[] = [];
+  calls: { route: Route; body: unknown; user: string | null }[] = [];
+  /** 今の Cookie の利用者。null なら比べない（セッションごとに別のブラウザとして扱う） */
+  cookie: string | null = null;
+  /** 文書を書けない利用者 */
+  forbidden = new Set<string>();
+  /** `X-Collab-User` を付けずに届いた共同編集の要求（付け忘れの回帰ガード。afterEach で見る） */
+  unclaimed: Route[] = [];
   /** 次の要求の応答を差し替える（null は通信の失敗。message を見る試験は物で渡す） */
   overrides = new Map<Route, (number | null | { status: number; message: string })[]>();
   /** 経路ごとの応答までの時間（ms）。待った後で overrides と epoch を見る */
@@ -161,7 +170,10 @@ class FakeServer {
 
   private async respond(request: Request, route: Route): Promise<Response> {
     const body = request.method === 'POST' ? await request.json() : null;
-    this.calls.push({ route, body });
+    const user = request.headers.get('X-Collab-User');
+    const collab = route !== 'me' && route !== 'content';
+    if (collab && !user) this.unclaimed.push(route);
+    this.calls.push({ route, body, user });
     const delay = this.latency.get(route);
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     const held = this.held.get(route);
@@ -178,9 +190,18 @@ class FakeServer {
         return Response.json({ message }, { status });
       }
     }
+    if (collab && this.cookie) {
+      // 本物と同じく、利用者の照合は認可より先
+      if (user && user !== this.cookie) {
+        return Response.json({ message: 'collab-user-mismatch' }, { status: 403 });
+      }
+      if (this.forbidden.has(this.cookie)) {
+        return Response.json({ message: 'forbidden' }, { status: 403 });
+      }
+    }
     switch (route) {
       case 'me':
-        return Response.json({ id: 'user-1' });
+        return Response.json({ id: this.cookie ?? 'user-1' });
       case 'content':
         // 本番の Cloudflare は圧縮時に ETag を弱める。init はこれでなく GET の JSON の etag を送る
         return new Response(this.body, { headers: { ETag: 'W/"e0"' } });
@@ -314,6 +335,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const session of sessions.splice(0)) session.dispose();
+  expect(server.unclaimed).toEqual([]);
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -810,6 +832,132 @@ describe('createCollabSession', () => {
       expect(session.awaitingSave()).toBe(false);
       await vi.advanceTimersByTimeAsync(2000);
       expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/signin');
+    });
+  });
+
+  describe('別のアカウントでサインインし直した', () => {
+    let assignSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      sessionRestored();
+      assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      sessionRestored();
+      assignSpy.mockRestore();
+    });
+
+    function expectWaiting(session: CollabSession) {
+      expect(session.snapshot.status).toBe('other-account');
+      expect(session.snapshot.saveState).toBe('unsaved');
+      expect(session.hasUnsaved()).toBe(true);
+      expect(session.awaitingSave()).toBe(true);
+      expect(server.body).not.toContain('x');
+    }
+
+    it.each(['updates', 'flush', 'get'] as const)(
+      '401 の後に別のアカウントになると、%s を送らず other-account で待ち、元のアカウントに戻ると送る',
+      async (route) => {
+        const { session } = open();
+        const release = holdSessionRedirect(() => session.awaitingSave());
+        await session.start();
+        await connectLast();
+        server.overrides.set(route, [{ status: 401, message: 'unauthorized' }]);
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+        if (route === 'get') {
+          server.sources[0]!.drop();
+          server.sources[0]!.open();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(session.snapshot.status).toBe('signed-out');
+        expect(sessionExpired.value).toBe(true);
+        const accepted = server.seq;
+
+        // 別のタブで、別のアカウントでサインインした
+        server.cookie = 'user-b';
+        await vi.advanceTimersByTimeAsync(5000);
+        expectWaiting(session);
+        expect(server.seq).toBe(accepted);
+        expect(server.flushedSeq).toBe(0);
+        // 認証は通っているので、セッション切れの帯と /signin への移動の予約は取り消す
+        expect(sessionExpired.value).toBe(false);
+        expect(sessionRedirectOnHold.value).toBe(false);
+
+        server.cookie = 'user-a';
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(session.snapshot.status).toBe('synced');
+        expect(session.snapshot.saveState).toBe('saved');
+        expect(server.body).toContain('x');
+        expect(assignSpy).not.toHaveBeenCalled();
+        release();
+      },
+    );
+
+    // 別のタブでログアウトして別のアカウントでログインすると、このタブは 401 を 1 回も見ない
+    it('401 を挟まずにアカウントが替わっても、送信待ちを送らない', async () => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.cookie = 'user-b';
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(5000);
+      expectWaiting(session);
+      expect(server.routes('updates').length).toBeGreaterThan(1);
+      expect(server.updates).toHaveLength(0);
+
+      server.cookie = 'user-a';
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(server.body).toContain('x');
+    });
+
+    it('別のアカウントの間に離れても、送信待ちは受理されない', async () => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.cookie = 'user-b';
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      const sent = server.routes('updates').length;
+      session.leave();
+      await vi.advanceTimersByTimeAsync(0);
+      // 離脱時の送信にも、セッションを作った利用者が付く
+      expect(server.routes('updates')).toHaveLength(sent + 1);
+      expect(server.routes('updates').at(-1)!.user).toBe('user-a');
+      expect(server.updates).toHaveLength(0);
+      expect(server.seq).toBe(0);
+      expectWaiting(session);
+    });
+
+    it('替わった先のアカウントが文書を書けなくても、終わりの状態にならない', async () => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.cookie = 'user-b';
+      server.forbidden.add('user-b');
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(5000);
+      expectWaiting(session);
+
+      server.cookie = 'user-a';
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(server.body).toContain('x');
+    });
+
+    // 対照: 利用者が合っている 403 は、今までどおり権限の喪失
+    it('同じアカウントが文書を書けなくなったら forbidden で止まる', async () => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.cookie = 'user-a';
+      server.forbidden.add('user-a');
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('forbidden');
+      expect(session.awaitingSave()).toBe(false);
     });
   });
 
@@ -2073,5 +2221,80 @@ describe('createCollabSession', () => {
     expect(paragraphText(a)).toContain('from B');
     await vi.advanceTimersByTimeAsync(200);
     expect(a.snapshot.participants.map((p) => p.name).sort()).toEqual(['user-a', 'user-b']);
+  });
+});
+
+describe('useDocumentCollab', () => {
+  async function mountCollab() {
+    vi.stubGlobal(
+      'EventSource',
+      class extends FakeEventSource {
+        constructor(url: string) {
+          super(url, server);
+        }
+      },
+    );
+    const user = ref({ id: 'user-a', name: 'A' });
+    let collab!: ReturnType<typeof useDocumentCollab>;
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          collab = useDocumentCollab({
+            tenantId: 'tenant-1',
+            fileId: 'file-1',
+            enabled: true,
+            user,
+            schemaVersion: SCHEMA_VERSION,
+            loadCodec: async () => codec,
+          });
+          return () => null;
+        },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await connectLast();
+    expect(collab.state.value!.status).toBe('synced');
+    return { user, collab, wrapper };
+  }
+
+  it('利用者が替わったとき、未保存が無ければ新しい利用者で開き直す', async () => {
+    const { user, collab, wrapper } = await mountCollab();
+    const before = collab.state.value!.doc;
+    server.cookie = 'user-b';
+    user.value = { id: 'user-b', name: 'B' };
+    await vi.advanceTimersByTimeAsync(0);
+    await connectLast();
+    expect(collab.state.value!.doc).not.toBe(before);
+    expect(collab.state.value!.status).toBe('synced');
+    expect(server.routes('get').at(-1)!.user).toBe('user-b');
+    wrapper.unmount();
+  });
+
+  it('利用者が替わったとき、未保存があれば元の利用者のまま待つ', async () => {
+    const { user, collab, wrapper } = await mountCollab();
+    const doc = collab.state.value!.doc;
+    server.cookie = 'user-b';
+    const paragraph = new Y.XmlElement('paragraph');
+    paragraph.insert(0, [new Y.XmlText('x')]);
+    doc.getXmlFragment('default').push([paragraph]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(collab.state.value!.status).toBe('other-account');
+
+    user.value = { id: 'user-b', name: 'B' };
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(collab.state.value!.doc).toBe(doc);
+    expect(collab.state.value!.status).toBe('other-account');
+    expect(collab.hasUnsaved()).toBe(true);
+    expect(server.calls.every((call) => call.user !== 'user-b')).toBe(true);
+    expect(server.updates).toHaveLength(0);
+
+    // 元の利用者に戻れば送り切る
+    server.cookie = 'user-a';
+    user.value = { id: 'user-a', name: 'A' };
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(collab.state.value!.doc).toBe(doc);
+    expect(collab.state.value!.status).toBe('synced');
+    expect(server.body).toContain('x');
+    wrapper.unmount();
   });
 });
