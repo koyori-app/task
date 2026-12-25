@@ -411,14 +411,14 @@ describe('TaskDetailPane', () => {
       const { history } = await openHistory();
       history.vm.$emit('restore', '  前の本文\n');
       await nextTick();
-      expect(onSaveDescription).toHaveBeenCalledWith('  前の本文\n', { preserveWhitespace: true });
+      expect(onSaveDescription).toHaveBeenCalledWith('  前の本文\n');
       expect(history.props('open')).toBe(false);
     });
 
     it('空の版に戻すと説明を消す（clear_description になる null で保存する）', async () => {
       const { history } = await openHistory();
       history.vm.$emit('restore', '');
-      expect(onSaveDescription).toHaveBeenCalledWith(null, { preserveWhitespace: true });
+      expect(onSaveDescription).toHaveBeenCalledWith(null);
     });
   });
 

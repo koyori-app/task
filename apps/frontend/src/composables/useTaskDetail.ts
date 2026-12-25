@@ -578,14 +578,11 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     mutateTask({ title: value }, { title: value }, 'title');
   }
 
-  /**
-   * 説明の保存。前後の空白は削る。ただし `preserveWhitespace` では削らない
-   * （チェックボックスの切り替えは 1 字だけを替える操作で、先頭の字下げを削るとリストの入れ子が変わる）
-   */
-  function onSaveDescription(value: string | null, options?: { preserveWhitespace?: boolean }) {
+  /** 説明の保存。受けた値を 1 字も削らずに送る（先頭の字下げを削るとリストの入れ子が変わる） */
+  function onSaveDescription(value: string | null) {
     const current = taskQuery.data.value;
     if (!current) return;
-    const normalized = options?.preserveWhitespace ? (value ?? '') : (value?.trim() ?? '');
+    const normalized = value ?? '';
     const currentDescription = current.description ?? '';
     if (normalized === currentDescription) return;
 

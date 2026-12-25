@@ -36,7 +36,7 @@ const {
     id: '00000000-0000-0000-0000-000000000010',
     seq_key: TASK_SEQ_KEY,
     title: '元のタイトル',
-    description: null,
+    description: null as string | null,
     status_id: 'status-1',
     priority: 'Medium',
     progress_pct: 0,
@@ -276,6 +276,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
     baseTask.labels = [];
     delete (baseTask as Record<string, unknown>).task_type;
     baseTask.parent_task_id = null;
+    baseTask.description = null;
     taskGetControl.hold = false;
     taskGetControl.signals = [];
     writeControl.ids = [];
@@ -923,22 +924,25 @@ describe('useTaskDetail のキャッシュ同期', () => {
       );
     });
 
-    it('説明の保存は前後の空白を削る。preserveWhitespace では 1 字も削らない（字下げでリストの入れ子が変わるため）', async () => {
+    it('説明の保存は 1 字も削らない（字下げでリストの入れ子が変わるため）', async () => {
       mountHost();
       await flushPromises();
       const indented = '   - [x] a\n   - [ ] b\n';
 
       detail.onSaveDescription(indented);
       await flushPromises();
-      expect(await putControl.body).toEqual({ description: '- [x] a\n   - [ ] b' });
-
-      putControl.body = undefined;
-      putControl.resolve!({ ...baseTask, description: '- [x] a\n   - [ ] b' });
-      await flushPromises();
-
-      detail.onSaveDescription(indented, { preserveWhitespace: true });
-      await flushPromises();
       expect(await putControl.body).toEqual({ description: indented });
+    });
+
+    it('前後に空白のある説明を、同じ文字列で保存しても送らない', async () => {
+      baseTask.description = '  字下げ\n';
+      mountHost();
+      await flushPromises();
+      putControl.body = undefined;
+
+      detail.onSaveDescription('  字下げ\n');
+      await flushPromises();
+      expect(putControl.body).toBeUndefined();
     });
 
     it('同じ説明の保存は、Issue へ反映できなかったタスクでも送らない', async () => {
@@ -1322,6 +1326,7 @@ describe('useTaskDetail の種別', () => {
     typesControl.data = [bug, feature];
     baseTask.labels = [];
     baseTask.parent_task_id = null;
+    baseTask.description = null;
     delete (baseTask as Record<string, unknown>).task_type;
   });
 
