@@ -642,16 +642,26 @@ describe('TaskForgeSection', () => {
       });
       return deletes;
     }
-    function mountSection(queryClient = new QueryClient()) {
-      return mount(TaskForgeSection, {
+    /**
+     * 先に TASK-2 を開いて `/forge` をキャッシュに入れておく。取得中はブランチが 0 本になって
+     * ブランチの欄が作り直され、同じ欄のままタスクが替わる経路を通らないため
+     */
+    async function mountSection(queryClient = new QueryClient()) {
+      const wrapper = mount(TaskForgeSection, {
         props: sectionProps,
         global: { plugins: [[VueQueryPlugin, { queryClient }]] },
       });
+      for (const taskId of ['TASK-2', 'TASK-1']) {
+        await flushPromises();
+        await wrapper.setProps({ taskId });
+      }
+      await flushPromises();
+      return wrapper;
     }
 
     it('応答待ちの間に別のタスクへ移っても、移った先のブランチは解除できる', async () => {
       const deletes = stubBranches();
-      const wrapper = mountSection();
+      const wrapper = await mountSection();
       await flushPromises();
       await unlinkButton(wrapper, 'TASK-1').trigger('click');
       await flushPromises();
@@ -671,13 +681,13 @@ describe('TaskForgeSection', () => {
     it('欄を作り直しても、応答待ちのブランチは解除を止めたままにする', async () => {
       const deletes = stubBranches();
       const queryClient = new QueryClient();
-      const before = mountSection(queryClient);
+      const before = await mountSection(queryClient);
       await flushPromises();
       await unlinkButton(before, 'TASK-1').trigger('click');
       await flushPromises();
       before.unmount();
 
-      const wrapper = mountSection(queryClient);
+      const wrapper = await mountSection(queryClient);
       await flushPromises();
       expect(unlinkButton(wrapper, 'TASK-1').attributes('disabled')).toBeDefined();
       await unlinkButton(wrapper, 'TASK-1').trigger('click');
@@ -698,7 +708,7 @@ describe('TaskForgeSection', () => {
         },
         { global: { plugins: [[VueQueryPlugin, { queryClient }]] } },
       );
-      const wrapper = mountSection(queryClient);
+      const wrapper = await mountSection(queryClient);
       await flushPromises();
       await unlinkButton(wrapper, 'TASK-1').trigger('click');
       await flushPromises();
@@ -723,7 +733,7 @@ describe('TaskForgeSection', () => {
       ['戻った後', ['TASK-2', 'TASK-1']],
     ])('移る前に送った解除の失敗を、%sに出さない', async (_, moves) => {
       const deletes = stubBranches();
-      const wrapper = mountSection();
+      const wrapper = await mountSection();
       await flushPromises();
       await unlinkButton(wrapper, 'TASK-1').trigger('click');
       await flushPromises();
