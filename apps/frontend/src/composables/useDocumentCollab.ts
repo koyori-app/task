@@ -133,7 +133,8 @@ export type CollabSessionOptions = {
   /** 状態が変わるたびに呼ぶ */
   onChange?: () => void;
   /**
-   * flush が本文を書いた（または書き済みを確かめた）ときに呼ぶ。markdown は、より新しい本文が書かれていれば null。
+   * 開いた後に本文が書かれたと分かったときに呼ぶ（自分の flush の応答か、状態の取り直しで知る）。
+   * markdown は自分の flush が書いた本文。他の人の本文かもしれなければ null。
    * 応答のファイル情報は、番号より先に読んだ古い値のことがあるので渡さない（受け手が取り直す）
    */
   onFlushed?: (markdown: string | null) => void;
@@ -649,15 +650,13 @@ export function createCollabSession(options: CollabSessionOptions) {
       newDoc();
       snapshot.reset = true;
     }
+    const renewed = collab.epoch !== epoch;
     epoch = collab.epoch;
-    const waiting = awaitingFlush() || retries.has(retryFlush);
     const before = flushedSeq;
     applyState(collab);
-    // 待っていた flush が書かれていた。応答はもう来ないかもしれないので、ここで知らせる。
-    // 書いたのが他の人のこともあるので、本文は渡さない
-    if (waiting && flushedSeq > before && !awaitingFlush()) {
-      options.onFlushed?.(null);
-    }
+    // 開いた後に、本文が書かれていた（自分の flush の応答が来ない、切れている間に他の人が書いた）か、
+    // 外部の更新で替わっていた。書いたのが他の人のこともあるので、本文は渡さない
+    if (applied > 0 && (renewed || flushedSeq > before)) options.onFlushed?.(null);
     return true;
   }
 

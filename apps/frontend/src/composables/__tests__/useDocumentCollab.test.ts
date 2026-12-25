@@ -1970,6 +1970,59 @@ describe('createCollabSession', () => {
     expect(session.snapshot.saveState).toBe('saved');
   });
 
+  it('切れている間に他の人が本文を書いていたら、待っている flush が無くても 1 回知らせる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    server.sources[0]!.drop();
+    typeAsOther('from B', false);
+    server.flushedSeq = server.seq;
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.saveState).toBe('saved');
+    expect(flushed).toEqual([null]);
+    // 保存済みの番号が変わらない取り直しでは知らせない
+    server.sources[0]!.drop();
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null]);
+  });
+
+  it('取り直しで実行中の flush より前の保存だけが分かったときも知らせる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    typeAsOther('from B');
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    const release = server.hold('flush');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(server.routes('flush')).toHaveLength(1);
+    server.flushedSeq = server.seq - 1;
+    server.sources[0]!.drop();
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null]);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null, expect.stringContaining('x')]);
+  });
+
+  it('外部の更新で本文が替わったら知らせる。開いたときは知らせない', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    expect(flushed).toEqual([]);
+    // 作り直しの途中で失敗しても、済んだときに知らせる
+    server.overrides.set('init', [null]);
+    server.externalUpdate('external\n');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(paragraphText(session)).toBe('external\n');
+    expect(flushed).toEqual([null]);
+  });
+
   it('欠番の取り直しを待つ間は、編集を止めない', async () => {
     const { session } = open();
     await session.start();
