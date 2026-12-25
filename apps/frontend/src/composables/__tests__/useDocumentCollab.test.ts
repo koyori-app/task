@@ -1538,6 +1538,37 @@ describe('createCollabSession', () => {
     expect(session.snapshot.saveState).toBe('saved');
   });
 
+  it.each(['届いていない', '受理済み'] as const)(
+    '更新の再送の応答が来なければ（%s）、30 秒で失敗として送り直し、文字は 1 回だけ入る',
+    async (cause) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set('updates', [null]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      const reply = cause === '受理済み' ? server.holdReply('updates') : server.hold('updates');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(server.routes('updates')).toHaveLength(2);
+      // 取り直しで受理済みの更新が見えても、送信待ちは受理の応答を見るまで残す
+      server.sources[0]!.drop();
+      server.sources[0]!.open();
+      await vi.advanceTimersByTimeAsync(29_900);
+      expect(session.snapshot.status).toBe('offline');
+      expect(server.routes('updates')).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(server.routes('updates')).toHaveLength(3);
+      expect(session.snapshot.status).toBe('synced');
+      expect(session.snapshot.saveState).toBe('saved');
+      expect(server.body).toBe('hello\n\nx\n');
+      reply();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('synced');
+      expect(paragraphText(session)).toBe('hello\n\nx\n');
+      expect(session.hasUnsaved()).toBe(false);
+    },
+  );
+
   it('切断中の flush の再送の応答が来なくても、つないだ後に保存済みと分かれば編集を再開する', async () => {
     const { session } = open();
     await session.start();

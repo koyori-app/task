@@ -70,7 +70,7 @@ const COLLAB_TIMING = {
   retryMax: 30_000,
   /** seq の欠番が埋まらないとき、状態を取り直すまで */
   gapResync: 1000,
-  /** 状態の取り直しと flush の通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
+  /** 状態の取り直し・更新・flush の通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
   requestTimeout: 30_000,
 };
 
@@ -609,13 +609,17 @@ export function createCollabSession(options: CollabSessionOptions) {
     const generation = snapshot.generation;
     const count = pending.length;
     const update = count === 1 ? pending[0]! : Y.mergeUpdates(pending.slice(0, count));
+    const body = { epoch, schema: options.schemaVersion, update: toBase64(update) };
     let result;
     try {
-      result = await fetchClient
-        .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
+      // 打ち切った更新が受理されていても、送り直しは重ねて当たるだけで文書は変わらない
+      result = await withTimeout((signal) =>
+        fetchClient.POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
           params: { path },
-          body: { epoch, schema: options.schemaVersion, update: toBase64(update) },
-        })
+          body,
+          signal,
+        }),
+      )
         .then(unavailable)
         .catch(() => null);
     } finally {
