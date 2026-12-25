@@ -56,6 +56,9 @@ const deleteDialogRef = ref<HTMLDialogElement | null>(null);
 function closeDeleteDialog() {
   deleteDialogRef.value?.close();
 }
+// 開いたまま移ると確認の対象が移った先のタスクに替わり、別のタスクを消してしまう
+// （vike-vue はタスクのページどうしの移動でページを作り直さない）
+watch(taskId, closeDeleteDialog);
 
 const {
   tenantId,

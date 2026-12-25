@@ -422,6 +422,17 @@ describe('TaskDetailPane', () => {
     });
   });
 
+  it('別のタスクへ移ったら、開いていた削除の確認ダイアログを閉じる', async () => {
+    const wrapper = mountPane();
+    const dialog = wrapper.get<HTMLDialogElement>(
+      'dialog[aria-labelledby="delete-task-pane-dialog-title"]',
+    ).element;
+    dialog.open = true;
+
+    await wrapper.setProps({ taskId: 'ENG-43' });
+    expect(dialog.open).toBe(false);
+  });
+
   it('削除成功（onAfterDelete）でペインを閉じる', async () => {
     const wrapper = mountPane();
     expect(typeof capturedParams!.onAfterDelete).toBe('function');

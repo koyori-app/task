@@ -75,6 +75,8 @@ const deleteDialogRef = ref<HTMLDialogElement | null>(null);
 function closeDeleteDialog() {
   deleteDialogRef.value?.close();
 }
+// 開いたまま移ると確認の対象が移った先のタスクに替わり、別のタスクを消してしまう
+watch(() => props.taskId, closeDeleteDialog);
 
 const {
   tenantId,

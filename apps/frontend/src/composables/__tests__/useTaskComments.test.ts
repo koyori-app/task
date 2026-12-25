@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { defineComponent } from 'vue';
+import { defineComponent, ref, type MaybeRefOrGetter } from 'vue';
 import { mount, flushPromises } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient, onlineManager } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
@@ -7,6 +7,7 @@ import { useTaskComments } from '../useTaskComments';
 import { useTaskActivities } from '../useTaskActivities';
 
 const TASK_SEQ_KEY = 'ENG-1';
+const OTHER_TASK_SEQ_KEY = 'ENG-2';
 
 // vi.mock の factory から参照するため hoisted に置く
 const { control, requestLog, fetchMock } = vi.hoisted(() => {
@@ -28,6 +29,8 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
     rejectDelete?: { status: number; message: string };
     /** 在る間は一覧の GET の応答をこれの解決まで待たせる */
     listGate?: Promise<void>;
+    /** 在る間は POST の応答をこれの解決まで待たせる */
+    postGate?: Promise<void>;
     /** true の間はどの要求も通信エラー（オフライン）で落とす */
     networkDown?: boolean;
     /** POST の応答を返す直前に呼ぶ */
@@ -52,7 +55,12 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
       if (control.listMode === 'error') return jsonResponse({ message: 'boom' }, 500);
       return jsonResponse({ comments: control.threads });
     }
+    // 移った先のタスクのコメントは空
+    if (method === 'GET' && url.endsWith('/tasks/ENG-2/comments')) {
+      return jsonResponse({ comments: [] });
+    }
     if (method === 'POST' && url.endsWith(`/tasks/${TASK_SEQ_KEY}/comments`)) {
+      if (control.postGate) await control.postGate;
       if (control.rejectPost) {
         return jsonResponse({ message: control.rejectPost.message }, control.rejectPost.status);
       }
@@ -146,13 +154,13 @@ describe('useTaskComments', () => {
   let queryClient: QueryClient;
   let comments: ReturnType<typeof useTaskComments>;
 
-  function mountHost() {
+  function mountHost(taskId: MaybeRefOrGetter<string> = TASK_SEQ_KEY) {
     const Host = defineComponent({
       setup() {
         comments = useTaskComments({
           tenantId: 'tenant-1',
           projectId: 'project-1',
-          taskId: TASK_SEQ_KEY,
+          taskId,
         });
         // 履歴も一緒に開く。invalidate は表示中のクエリしか取り直さないので、
         // 「コメントを操作したら履歴も取り直す」の配線はこの形でしか確かめられない
@@ -179,6 +187,7 @@ describe('useTaskComments', () => {
     control.rejectPut = undefined;
     control.rejectDelete = undefined;
     control.listGate = undefined;
+    control.postGate = undefined;
     control.networkDown = undefined;
     control.onPost = undefined;
     requestLog.length = 0;
@@ -366,6 +375,61 @@ describe('useTaskComments', () => {
     expect(comments.replyError.value).toBe('返信を投稿できませんでした（thread deleted）');
     expect(comments.replyErrorThreadId.value).toBe('c-1');
     expect(comments.submitError.value).toBe(null);
+  });
+
+  describe.each([
+    ['新規投稿', undefined],
+    ['返信', 'c-1'],
+  ])('%sの失敗と別のタスクへの移動', (_, parentId) => {
+    /** 失敗の表示先をまとめて見る */
+    const errors = () => ({
+      submit: comments.submitError.value,
+      reply: comments.replyError.value,
+      threadId: comments.replyErrorThreadId.value,
+    });
+    const noErrors = { submit: null, reply: null, threadId: null };
+    const failed = parentId
+      ? { submit: null, reply: '返信を投稿できませんでした（boom）', threadId: parentId }
+      : { submit: 'コメントを投稿できませんでした（boom）', reply: null, threadId: null };
+
+    beforeEach(() => {
+      control.threads = [sampleThread('c-1', '親コメント')];
+      control.rejectPost = { status: 500, message: 'boom' };
+    });
+
+    it('失敗してから移ったら、エラーを残さない', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      await comments.submitComment('本文', parentId);
+      expect(errors()).toEqual(failed);
+
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      expect(errors()).toEqual(noErrors);
+    });
+
+    it.each([
+      ['移った先にはエラーを出さない', [OTHER_TASK_SEQ_KEY], noErrors],
+      ['元のタスクへ戻っていればエラーを出す', [OTHER_TASK_SEQ_KEY, TASK_SEQ_KEY], failed],
+    ])('移ってから失敗したとき、%s', async (_name, moves, expected) => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      let release!: () => void;
+      control.postGate = new Promise<void>((resolve) => (release = resolve));
+      const posting = comments.submitComment('本文', parentId);
+      await flushPromises();
+      for (const id of moves) {
+        taskId.value = id;
+        await flushPromises();
+      }
+
+      release();
+      // 下書きを元の宛先に残すため、戻り値は失敗のまま
+      await expect(posting).resolves.toBe(false);
+      expect(errors()).toEqual(expected);
+    });
   });
 
   it('clearReplyError は返信失敗の表示を消す', async () => {

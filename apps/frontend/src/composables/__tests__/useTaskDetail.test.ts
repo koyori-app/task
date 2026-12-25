@@ -84,8 +84,9 @@ const {
   const writeControl: {
     ids: { method: string; id: string | null }[];
     holdDelete: boolean;
+    rejectDelete: boolean;
     releaseDelete?: () => void;
-  } = { ids: [], holdDelete: false };
+  } = { ids: [], holdDelete: false, rejectDelete: false };
 
   const fetchMock = async (input: Request) => {
     const url = input.url;
@@ -131,6 +132,7 @@ const {
       });
     }
     if (method === 'DELETE' && url.endsWith(`/tasks/${TASK_SEQ_KEY}`)) {
+      if (writeControl.rejectDelete) return jsonResponse({ message: 'boom' }, 500);
       return new Response(null, { status: 204 });
     }
     return jsonResponse({ message: 'not found' }, 404);
@@ -280,6 +282,7 @@ describe('useTaskDetail のキャッシュ同期', () => {
     taskGetControl.signals = [];
     writeControl.ids = [];
     writeControl.holdDelete = false;
+    writeControl.rejectDelete = false;
     resetMutationIds();
   });
 
@@ -1037,6 +1040,30 @@ describe('useTaskDetail のキャッシュ同期', () => {
     });
   });
 
+  it.each<[string, () => void, () => unknown]>([
+    ['ステータス', () => detail.onStatusChange('status-2'), () => detail.statusError.value],
+    ['優先度', () => detail.onPriorityChange('High'), () => detail.priorityError.value],
+    ['ラベル', () => detail.onSaveLabels(['label-1']), () => detail.labelsError.value],
+    [
+      'タイトル',
+      () => detail.onSaveTitle('新しいタイトル'),
+      () => detail.fieldErrors.value.title ?? null,
+    ],
+  ])('%sの保存に失敗してから別のタスクへ移ったら、エラーを残さない', async (_, save, error) => {
+    const taskId = ref(TASK_SEQ_KEY);
+    mountHost(taskId);
+    await flushPromises();
+    save();
+    await flushPromises();
+    putControl.fail!(500);
+    await flushPromises();
+    expect(error()).not.toBeNull();
+
+    taskId.value = OTHER_TASK_SEQ_KEY;
+    await flushPromises();
+    expect(error()).toBeNull();
+  });
+
   // 担当者全員の完了が必要なタスクを、未完了の担当者が残るまま完了へ移すと backend が 409 で止める
   it.each([
     [409, 'assignees-not-done', '担当者全員が完了にするまで完了へ移せません'],
@@ -1190,6 +1217,64 @@ describe('useTaskDetail のキャッシュ同期', () => {
 
       expect(queryClient.getQueryState(taskQueryKey)).toBeUndefined();
       expect(queryClient.getQueryData(otherTaskQueryKey)).toBeDefined();
+      // 移った先の画面を閉じたり、一覧へ飛ばしたりしない
+      expect(onAfterDelete).not.toHaveBeenCalled();
+    });
+
+    it('削除に失敗してから別のタスクへ移ったら、エラーを残さない', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.deleteError.value).toBeNull();
+    });
+
+    it.each([
+      ['移った先のタスク', [OTHER_TASK_SEQ_KEY], null],
+      ['戻ってきた元のタスク', [OTHER_TASK_SEQ_KEY, TASK_SEQ_KEY], 'タスクの削除に失敗しました'],
+    ])('移った後に削除が失敗したとき、%sでの deleteError', async (_, moves, expected) => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      writeControl.rejectDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      for (const id of moves) {
+        taskId.value = id;
+        await flushPromises();
+      }
+
+      writeControl.releaseDelete!();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe(expected);
+    });
+
+    it('移る前の削除が後から成功しても、移った先の削除のエラーを消さない', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      const releaseFirst = writeControl.releaseDelete!;
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      writeControl.holdDelete = false;
+      // 移った先の DELETE はモックが 404 で拒む
+      detail.confirmDelete();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
+
+      releaseFirst();
+      await flushPromises();
+      expect(detail.deleteError.value).toBe('タスクの削除に失敗しました');
     });
   });
 

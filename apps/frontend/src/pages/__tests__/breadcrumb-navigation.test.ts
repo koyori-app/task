@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { h, type Component } from 'vue';
+import { h, nextTick, shallowReactive, type Component } from 'vue';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import { createPinia } from 'pinia';
@@ -140,7 +140,14 @@ function mountPage(pathname: string) {
   const isHome = segments.length === 1;
   const taskId = segments[4];
   const Page: Component = isHome ? HomePage : taskId ? TaskPage : ProjectPage;
-  return mount(Layout, {
+  // vike-vue と同じく、ページを替えずに中身だけを差し替えられるようにする
+  const pageContext = shallowReactive({
+    urlPathname: pathname,
+    urlOriginal: pathname,
+    urlParsed: { search: {} },
+    routeParams: { tenant: segments[0], projectKey: segments[2], taskId },
+  });
+  const wrapper = mount(Layout, {
     slots: { default: () => h(Page) },
     global: {
       plugins: [
@@ -153,18 +160,28 @@ function mountPage(pathname: string) {
         ],
       ],
       provide: {
-        'vike-vue:usePageContext': {
-          urlPathname: pathname,
-          urlOriginal: pathname,
-          urlParsed: { search: {} },
-          routeParams: { tenant: segments[0], projectKey: segments[2], taskId },
-        },
+        'vike-vue:usePageContext': pageContext,
         'vike-vue:useData': { descriptionHtml: null, descriptionSource: null },
       },
       stubs: { ClientOnly: true, AppTenantRail: true, AppSidebar: true, AppSidebarSkeleton: true },
     },
   });
+  return Object.assign(wrapper, { pageContext });
 }
+
+// vike-vue は同じページの間の移動でページを作り直さない
+it('タスクのページから別のタスクのページへ移ったら、削除の確認ダイアログを閉じる', async () => {
+  const wrapper = mountPage('/acme/projects/ENG/tasks/ENG-3');
+  await vi.waitFor(() => expect(wrapper.get('h1').text()).toBe(child.title));
+  const dialog = wrapper.get<HTMLDialogElement>(
+    'dialog[aria-labelledby="delete-task-dialog-title"]',
+  ).element;
+  dialog.open = true;
+
+  wrapper.pageContext.routeParams = { ...wrapper.pageContext.routeParams, taskId: 'ENG-2' };
+  await nextTick();
+  expect(dialog.open).toBe(false);
+});
 
 describe('パンくずから実際のページへ', () => {
   it.each([
