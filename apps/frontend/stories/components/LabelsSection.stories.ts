@@ -265,3 +265,23 @@ export const CreateWithEmoji: Story = {
     await expect(requestsOf('POST')).toHaveLength(1);
   },
 };
+
+export const DescriptionTooLong: Story = {
+  name: '説明が上限を超える（送らずに理由を出す）',
+  beforeEach: mockFetch(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const page = within(canvasElement.ownerDocument.body);
+    const user = userEvent.setup();
+    await canvas.findByText('bug');
+    await user.click(canvas.getByRole('button', { name: '新しいラベル' }));
+    await user.type(await page.findByLabelText('名前'), 'design');
+    await user.click(page.getByLabelText('説明'));
+    await user.paste('あ'.repeat(1_001));
+    await user.click(page.getByRole('button', { name: 'ラベルを作成' }));
+    await expect(
+      page.findByText('説明は 1,000 文字以内で入力してください'),
+    ).resolves.toBeInTheDocument();
+    await expect(requestsOf('POST')).toHaveLength(0);
+  },
+};

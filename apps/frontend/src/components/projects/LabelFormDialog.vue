@@ -55,10 +55,15 @@ const nonBlankName = type('string').narrow((name) => {
   return length >= 1 && length <= 100;
 });
 
+// 説明の上限も同じ DTO（length(max=1000)）に合わせる
+const limitedDescription = type('string').narrow(
+  (description) => Array.from(description.trim()).length <= 1_000,
+);
+
 const schema = type({
   name: nonBlankName,
   color: COLOR_PATTERN,
-  description: 'string',
+  description: limitedDescription,
   icon_emoji: 'string | null',
 });
 
@@ -252,7 +257,11 @@ function onClose() {
 
       <form.Field name="description">
         <template #default="{ field }">
-          <Field id="label-description" label="説明">
+          <Field
+            id="label-description"
+            label="説明"
+            :error="field.state.meta.errors.length ? '説明は 1,000 文字以内で入力してください' : ''"
+          >
             <Textarea
               :rows="2"
               placeholder="このラベルの用途（任意）"

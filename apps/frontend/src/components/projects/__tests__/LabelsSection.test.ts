@@ -284,6 +284,28 @@ describe('LabelsSection', () => {
     expect(createMutateAsync.mock.calls[0][0].body.name).toBe('😀'.repeat(100));
   });
 
+  it('説明 1,000 文字は送信でき、1,001 文字は送信せずエラーを表示する', async () => {
+    createMutateAsync.mockResolvedValue(bugLabel);
+    mountView();
+    await flushPromises();
+    clickBodyButton('新しいラベル');
+    await flushPromises();
+    await input('label-name').setValue('bug');
+
+    await input('label-description').setValue('😀'.repeat(1_001));
+    await formEl().trigger('submit');
+    await flushPromises();
+    expect(createMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('説明は 1,000 文字以内で入力してください');
+
+    // 送る値（trim 後）で数え、絵文字は 1 字を 1 文字と数える
+    await input('label-description').setValue(` ${'😀'.repeat(1_000)} `);
+    await formEl().trigger('submit');
+    await flushPromises();
+    expect(createMutateAsync).toHaveBeenCalledTimes(1);
+    expect(createMutateAsync.mock.calls[0][0].body.description).toBe('😀'.repeat(1_000));
+  });
+
   it('保存リクエスト進行中はフォームダイアログのクローズ要求を無視する', async () => {
     mutationPending.post.value = true;
     mountView();

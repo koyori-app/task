@@ -112,8 +112,25 @@ const changes = computed<components['schemas']['UpdateTenantRequest']>(() => {
 });
 const isDirty = computed(() => !!image.value || Object.keys(changes.value).length > 0);
 
+// backend の UpdateTenantRequest と同じ上限（文字数）。
+// validator crate はコードポイント単位で数えるので、String.length ではなく Array.from で数える
+const NAME_MAX = 255;
+const DESCRIPTION_MAX = 10_000;
+
+// 送る値（変えた欄だけ）で数える。上限を超えた既存の値があっても、ほかの欄は保存できる
+const nameTooLong = computed(() => Array.from(changes.value.name ?? '').length > NAME_MAX);
+const descriptionTooLong = computed(
+  () => Array.from(changes.value.description ?? '').length > DESCRIPTION_MAX,
+);
+
 const canSave = computed(
-  () => canEditGeneral.value && !saving.value && isDirty.value && draft.name.trim().length > 0,
+  () =>
+    canEditGeneral.value &&
+    !saving.value &&
+    isDirty.value &&
+    draft.name.trim().length > 0 &&
+    !nameTooLong.value &&
+    !descriptionTooLong.value,
 );
 
 const updateMutation = apiClient.useMutation('put', TENANT_PATH);
@@ -254,7 +271,12 @@ const ACCESS_FLAGS = [
                 :on-image-remove="removeImage"
               />
             </div>
-            <Field id="tenant-name" label="テナント名" class="min-w-0 flex-1">
+            <Field
+              id="tenant-name"
+              label="テナント名"
+              class="min-w-0 flex-1"
+              :error="nameTooLong ? `テナント名は ${NAME_MAX} 文字以内で入力してください` : ''"
+            >
               <Input
                 placeholder="Acme Inc"
                 :disabled="!canEditGeneral || saving"
@@ -278,7 +300,15 @@ const ACCESS_FLAGS = [
             </Input>
           </Field>
 
-          <Field id="tenant-description" label="説明">
+          <Field
+            id="tenant-description"
+            label="説明"
+            :error="
+              descriptionTooLong
+                ? `説明は ${DESCRIPTION_MAX.toLocaleString('ja-JP')} 文字以内で入力してください`
+                : ''
+            "
+          >
             <Textarea
               :rows="2"
               placeholder="このテナントの用途"

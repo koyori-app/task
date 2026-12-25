@@ -449,3 +449,22 @@ export const NotFound: Story = {
     await expect(canvas.findByText('テナントが見つかりません')).resolves.toBeInTheDocument();
   },
 };
+
+/** 上限を超えた欄の下に理由を出し、保存できないようにする */
+export const TooLongBlocksSave: Story = {
+  name: '名前と説明が上限を超えると保存できない',
+  beforeEach: mockFetch(),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const user = userEvent.setup();
+    await user.click(await canvas.findByLabelText('テナント名'));
+    await user.paste('a'.repeat(256));
+    await user.click(canvas.getByLabelText('説明'));
+    await user.paste('あ'.repeat(10_001));
+    await expect(
+      canvas.findByText('テナント名は 255 文字以内で入力してください'),
+    ).resolves.toBeInTheDocument();
+    await expect(canvas.getByText('説明は 10,000 文字以内で入力してください')).toBeInTheDocument();
+    await expect(canvas.getByRole('button', { name: '変更を保存' })).toBeDisabled();
+  },
+};
