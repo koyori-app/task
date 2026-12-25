@@ -114,7 +114,7 @@ pub fn github_app(http: &Client, settings: &GithubAppSettings) -> GithubApp {
 /// PR の現在のスナップショットを取り直す（`GET /repos/{owner}/{repo}/pulls/{number}`）。
 ///
 /// 更新時刻が同じ webhook のどちらが後か決められないときに使う。取れなければエラーを返し、
-/// 呼び出し側（ジョブ）は推測で確定せずに再試行する。
+/// 呼び出し側（ジョブ）は推測で確定せずに再試行する。一時の失敗は [`HostUnavailable`]。
 pub async fn fetch_pull_request(
     db: &impl DbConn<Conn = DatabaseConnection>,
     http: &Client,
@@ -128,7 +128,7 @@ pub async fn fetch_pull_request(
         .await?
         .ok_or_else(|| anyhow::anyhow!("project {project_id} has no github integration"))?;
     let token =
-        super::sync::installation_token(http, settings, integration.installation_id).await?;
+        installation_token_for_host_call(http, settings, integration.installation_id).await?;
     let url = format!(
         "{}/repos/{}/{}/pulls/{number}",
         api_base(),
@@ -208,11 +208,51 @@ pub async fn author_can_write(
 /// インストールが無い・止められているなら権限の API の拒否と同じく `Ok(false)`、App の ID や鍵の
 /// 食い違い（401）は設定の失敗としてそのまま返し、残りは [`HostUnavailable`] にする。
 fn token_failure(e: anyhow::Error) -> Result<bool, anyhow::Error> {
+    match classify_token_failure(e)? {
+        TokenFailure::Refused(e) => {
+            tracing::warn!(error = %e, "github installation is not available");
+            Ok(false)
+        }
+        TokenFailure::Config(e) => Err(e),
+        TokenFailure::Unavailable(host) => Err(host.into()),
+    }
+}
+
+/// インストールのトークンを取る。GitHub が一時的に答えなければ [`HostUnavailable`]、
+/// インストールが無い・止められている・App の設定の誤りなら、それ以外の `Err`。
+pub(super) async fn installation_token_for_host_call(
+    http: &Client,
+    settings: &GithubAppSettings,
+    installation_id: i64,
+) -> Result<String, anyhow::Error> {
+    let app = github_app(http, settings);
+    // 秘密鍵の設定の誤りを、トークンの取得の失敗（ホストの失敗）と混ぜない
+    app.app_jwt()?;
+    match app.installation_access_token(installation_id).await {
+        Ok(access) => Ok(access.token),
+        Err(e) => Err(match classify_token_failure(e)? {
+            TokenFailure::Refused(e) | TokenFailure::Config(e) => e,
+            TokenFailure::Unavailable(host) => host.into(),
+        }),
+    }
+}
+
+/// インストールのトークンを取れなかった理由。
+enum TokenFailure {
+    /// インストールが無い・止められている
+    Refused(anyhow::Error),
+    /// App の ID や鍵の食い違い
+    Config(anyhow::Error),
+    /// GitHub が一時的に答えない
+    Unavailable(HostUnavailable),
+}
+
+fn classify_token_failure(e: anyhow::Error) -> Result<TokenFailure, anyhow::Error> {
     let mut wait = None;
     if let Some(failed) = e.downcast_ref::<StatusError>() {
         // 本文を読めなかった 403 は、レート制限かもしれないので拒否と決めない
         let refused = match failed.status.as_u16() {
-            401 => return Err(e),
+            401 => return Ok(TokenFailure::Config(e)),
             404 | 410 => true,
             403 => failed
                 .body
@@ -221,17 +261,15 @@ fn token_failure(e: anyhow::Error) -> Result<bool, anyhow::Error> {
             _ => false,
         };
         if refused {
-            tracing::warn!(error = %e, "github installation is not available");
-            return Ok(false);
+            return Ok(TokenFailure::Refused(e));
         }
         let now_unix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         wait = retry_after(failed.status, &failed.headers, now_unix);
     }
-    Err(HostUnavailable {
+    Ok(TokenFailure::Unavailable(HostUnavailable {
         reason: format!("{e:#}"),
         retry_after: wait,
-    }
-    .into())
+    }))
 }
 
 async fn read_permission(res: reqwest::Response) -> Result<bool, anyhow::Error> {
@@ -247,7 +285,7 @@ async fn read_permission(res: reqwest::Response) -> Result<bool, anyhow::Error> 
 }
 
 /// 失敗の応答のヘッダーで GitHub が示した、次に聞いてよくなるまでの時間。
-fn retry_after(
+pub(super) fn retry_after(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     now_unix: u64,
@@ -259,7 +297,7 @@ fn retry_after(
 }
 
 /// 403 がレート制限によるものか。GitHub の二次の制限は本文だけで知らせることがある。
-fn is_rate_limited(headers: &reqwest::header::HeaderMap, body: &str) -> bool {
+pub(super) fn is_rate_limited(headers: &reqwest::header::HeaderMap, body: &str) -> bool {
     headers.contains_key("retry-after")
         || headers
             .get("x-ratelimit-remaining")
@@ -300,8 +338,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        HostUnavailable, StatusError, api_base, loopback_base, permission_allows_write,
-        read_permission, token_failure,
+        HostUnavailable, StatusError, TokenFailure, api_base, classify_token_failure,
+        loopback_base, permission_allows_write, read_permission, token_failure,
     };
 
     const NOW: u64 = 1_800_000_000;
@@ -423,6 +461,12 @@ mod tests {
 
     /// `head`（ステータス行とヘッダー）の後、本文の途中で接続を切る応答。
     async fn truncated_response(head: &'static str) -> reqwest::Response {
+        let url = truncated_server(head).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        client.get(url).send().await.unwrap()
+    }
+
+    async fn truncated_server(head: &'static str) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -436,8 +480,64 @@ mod tests {
                 .await
                 .unwrap();
         });
+        url
+    }
+
+    /// 成功の応答が途中で切れたのは通信の失敗、最後まで読めて型に合わないのは直らない失敗。
+    #[tokio::test]
+    async fn a_truncated_json_response_is_a_temporary_failure() {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        client.get(url).send().await.unwrap()
+        for (head, temporary) in [
+            ("200 OK", true),
+            (
+                "200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{",
+                false,
+            ),
+        ] {
+            let url = truncated_server(head).await;
+            let error =
+                super::super::commits::get_json::<serde_json::Value>(&client, "token", &url, "get")
+                    .await
+                    .expect_err("unreadable body");
+            assert_eq!(error.is::<HostUnavailable>(), temporary, "{head}: {error}");
+        }
+    }
+
+    #[test]
+    fn token_failures_are_split_by_what_can_fix_them() {
+        let classify = |status: u16, body: &str| {
+            classify_token_failure(
+                StatusError {
+                    context: "github installation token".into(),
+                    status: reqwest::StatusCode::from_u16(status).unwrap(),
+                    headers: Default::default(),
+                    body: Ok(body.into()),
+                }
+                .into(),
+            )
+            .unwrap()
+        };
+        assert!(matches!(classify(401, ""), TokenFailure::Config(_)));
+        for status in [403, 404, 410] {
+            assert!(matches!(classify(status, ""), TokenFailure::Refused(_)));
+        }
+        for (status, body) in [
+            (
+                403,
+                r#"{"message":"You have exceeded a secondary rate limit."}"#,
+            ),
+            (429, ""),
+            (503, ""),
+        ] {
+            assert!(
+                matches!(classify(status, body), TokenFailure::Unavailable(_)),
+                "{status}"
+            );
+        }
+        assert!(matches!(
+            classify_token_failure(anyhow::anyhow!("connection reset")).unwrap(),
+            TokenFailure::Unavailable(_)
+        ));
     }
 
     /// 失敗の応答の本文が途中で切れても、ヘッダーで示された待つ時間に従う。

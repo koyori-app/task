@@ -6,7 +6,7 @@
 // - `Closed { merged: true }` の初回観測: `Opened` を受信していない open PR に対し、最初に届いた `Closed` だけで PR 実体（`state` / `merged_at`）とタイトル由来のリンクが作成される
 // - 共通スナップショット: 各 action を `Opened` なしの最初のイベントとして受信しても、PR 行が作成または最新スナップショットで更新され、タイトルの `KEY-N` が直ちにリンクされる（`Synchronize` / `Closed { merged: false }` を含む）
 // - 配送順の逆転: `Closed { merged: true }` を処理した後に古い `updated_at` の `Edited` が届いても、`state` が `merged` のまま・`title` が巻き戻らない・リンクが再構築されない。対照として、新しい `updated_at` のイベントはペイロードどおり適用される
-// - 同じ秒のイベント: 同一 `updated_at` の `Edited` は PR 取得 API の現在のスナップショットと一致する。同値のときだけ PR 取得 API（GitHub は `GET /repos/{owner}/{repo}/pulls/{number}`）が呼ばれ、`>` と `<` では呼ばれない。PR 取得 API が 5xx を返したときは PR 行が変わらずジョブが再試行される
+// - 同じ秒のイベント: 同一 `updated_at` の `Edited` は PR 取得 API の現在のスナップショットと一致する。同値のときだけ PR 取得 API（GitHub は `GET /repos/{owner}/{repo}/pulls/{number}`）が呼ばれ、`>` と `<` では呼ばれない。PR 取得 API が 5xx を返したときは PR 行が変わらずジョブが遅らせて積み直される
 // - `Edited`: 本文から `KEY-N` を消すと `body` 由来のリンクが消え、`manual` は残る
 // - 複数参照元: タイトルと本文の両方に同じ `KEY-N` があると `source` 違いの 2 行になり、本文から消しても `title` 由来が残る
 // - 手動リンクの共存: `manual` の行があるタスクが本文にも書かれ、その後本文から消えても `manual` は残る
@@ -647,18 +647,20 @@ async fn pull_request_generations_do_not_roll_back() {
         .into_iter()
         .find(|job| job.delivery_id.as_deref() == Some(delivery.as_str()))
         .expect("queued job");
-    assert!(
-        job::github_webhook::process(job.clone(), Data::new(job_state(&app)))
-            .await
-            .is_err(),
-        "取り直せなければ推測で確定せず再試行させる"
-    );
+    job::github_webhook::process(job.clone(), Data::new(job_state(&app)))
+        .await
+        .expect("取り直せなければ推測で確定せず、遅らせて積み直す");
     assert_eq!(
         pr_row(&app, fx.tp.project_id, 20).await.title,
         "merged title"
     );
 
-    job::github_webhook::process(job, Data::new(job_state(&app)))
+    let retry = queued_jobs(&app, fx.tp.project_id)
+        .await
+        .into_iter()
+        .find(|queued| queued.delivery_id == job.delivery_id && queued.host_retry == 1)
+        .expect("deferred job");
+    job::github_webhook::process(retry, Data::new(job_state(&app)))
         .await
         .expect("retry same second");
     let row = pr_row(&app, fx.tp.project_id, 20).await;
