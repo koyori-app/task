@@ -297,8 +297,19 @@ pub async fn apply_issue_in(
         // ハッシュの一致だけのときは、Issue の本文が動いていないだけで、揃っているとは限らない
         let (plain, outgoing) = outgoing_content(txn, integration, &task, was_done).await?;
         let same_text = outgoing.body == content.body || plain.body == content.body;
-        let keep_description =
-            same_text || link.synced_body_hash.as_deref() == Some(body_hash.as_str());
+        let same_issue_body = match link.synced_body_hash.as_deref() {
+            Some(synced) => synced == body_hash,
+            // 列追加前の行。前の題と届いた本文で直前の同期のハッシュを再現できれば、本文は同じ
+            None => [false, true].into_iter().any(|closed| {
+                let before = SyncedContent {
+                    title: outgoing.title.clone(),
+                    body: content.body.clone(),
+                    closed,
+                };
+                before.hash() == link.synced_hash
+            }),
+        };
+        let keep_description = same_text || same_issue_body;
 
         let linked_task_id = task.id;
         let before_description = task.description.clone();

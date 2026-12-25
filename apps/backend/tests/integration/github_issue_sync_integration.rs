@@ -1582,6 +1582,7 @@ struct Imported {
     app: TestApp,
     server: MockServer,
     owner_id: Uuid,
+    tenant_id: Uuid,
     project_id: Uuid,
     task_id: Uuid,
 }
@@ -1595,10 +1596,14 @@ impl Imported {
             std::env::set_var("GITHUB_API_BASE_URL", server.uri());
         }
         mount_mocks(&server).await;
-        let app = TestApp::new_with_github().await;
+        let mut app = TestApp::new_with_github().await;
         let github = app.state.settings.github_app.clone().expect("github app");
-        let owner_id = app.insert_user(false, false).await.id;
-        let project_id = app.insert_tenant_project(owner_id).await.project_id;
+        let owner = app.insert_user(false, false).await;
+        app.login_session_no_content(&owner.email, &owner.password)
+            .await;
+        let owner_id = owner.id;
+        let tp = app.insert_tenant_project(owner_id).await;
+        let (tenant_id, project_id) = (tp.tenant_id, tp.project_id);
         seed_statuses(&app, project_id).await;
         insert_integration(&app, project_id, owner_id).await;
         import_project(&app.state.db, &app.state.http_client, &github, project_id)
@@ -1609,6 +1614,7 @@ impl Imported {
             app,
             server,
             owner_id,
+            tenant_id,
             project_id,
             task_id,
         }
@@ -1645,6 +1651,25 @@ impl Imported {
                 .await
                 .expect("mark pending")
         );
+    }
+
+    /// 所有者の表示名を変える
+    async fn rename_owner(&self, name: &str) {
+        let user = entity::users::Entity::find_by_id(self.owner_id)
+            .one(&self.app.state.db)
+            .await
+            .expect("query user")
+            .expect("user");
+        let mut user: entity::users::ActiveModel = user.into();
+        user.username = Set(format!("{name}-{}", &self.owner_id.to_string()[..8]));
+        user.update(&self.app.state.db).await.expect("rename");
+    }
+
+    /// 本文のハッシュの列を足す前に同期した行にする
+    async fn clear_body_hash(&self) {
+        let mut link: github_issue_links::ActiveModel = self.link().await.into();
+        link.synced_body_hash = Set(None);
+        link.update(&self.app.state.db).await.expect("clear hash");
     }
 
     async fn push(&self) {
@@ -1707,13 +1732,17 @@ impl Imported {
 
     /// 書き戻しの `PATCH` が届いてから応答が返るまでの間に、説明文を保存する
     async fn push_while_saving(&self, response: ResponseTemplate, saved: &str) {
-        self.next_patch(response.set_delay(std::time::Duration::from_millis(1500)))
+        self.next_patch(response.set_delay(std::time::Duration::from_secs(3)))
             .await;
         let before = patch_count(&self.server).await;
         tokio::join!(self.push(), async {
-            while patch_count(&self.server).await == before {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while patch_count(&self.server).await == before {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("PATCH が届かない");
             self.save(saved).await;
         });
         assert!(self.link().await.pending_push, "後の保存の要求は残る");
@@ -1799,14 +1828,7 @@ async fn unedited_body_keeps_description_mentions() {
     fx.save(&mention).await;
     fx.push().await;
     let body = fx.sent_body().await;
-    let user = entity::users::Entity::find_by_id(fx.owner_id)
-        .one(&fx.app.state.db)
-        .await
-        .expect("query user")
-        .expect("user");
-    let mut user: entity::users::ActiveModel = user.into();
-    user.username = Set(format!("renamed-{}", &fx.owner_id.to_string()[..8]));
-    user.update(&fx.app.state.db).await.expect("rename");
+    fx.rename_owner("renamed").await;
     fx.apply("直した題", &body, "open", 4).await;
     assert_eq!(description().await.as_ref(), Some(&mention));
 
@@ -1815,12 +1837,33 @@ async fn unedited_body_keeps_description_mentions() {
     fx.push().await;
     let renamed = fx.sent_body().await;
     assert_ne!(renamed, body);
-    let mut link: github_issue_links::ActiveModel = fx.link().await.into();
-    link.synced_body_hash = Set(None);
-    link.update(&fx.app.state.db).await.expect("clear hash");
+    fx.clear_body_hash().await;
     fx.apply("直した題", &renamed, "closed", 5).await;
     assert_eq!(description().await.as_ref(), Some(&mention));
     assert_eq!(fx.link().await.synced_body_hash, body_hash(&renamed));
+
+    // 列を足す前の行で、名前の変更が先に入っていても、直前の同期のハッシュから本文が同じと分かる
+    for (name, title, state, day) in [
+        ("again", "直した題", "open", 6),
+        ("once-more", "さらに直した題", "closed", 7),
+    ] {
+        fx.save(&mention).await;
+        fx.push().await;
+        let body = fx.sent_body().await;
+        fx.rename_owner(name).await;
+        fx.clear_body_hash().await;
+        fx.apply(title, &body, state, day).await;
+        assert_eq!(description().await.as_ref(), Some(&mention), "{name}");
+        assert_eq!(fx.link().await.synced_body_hash, body_hash(&body));
+    }
+    // 本文が変わっていれば、列を足す前の行でも置き換える
+    fx.clear_body_hash().await;
+    fx.apply("さらに直した題", "列の無い行の新しい本文", "closed", 8)
+        .await;
+    assert_eq!(
+        description().await.as_deref(),
+        Some("列の無い行の新しい本文")
+    );
 
     fx.app.cleanup_user(fx.owner_id).await;
 }
@@ -1871,6 +1914,43 @@ async fn a_dropped_push_stays_recorded_until_the_description_matches() {
     fx.push().await;
     assert_eq!(patch_count(&fx.server).await, patches);
     assert!(!failed().await);
+
+    fx.app.cleanup_user(fx.owner_id).await;
+}
+
+/// 権限を直した後は、内容を変えない保存だけで書き戻しをもう一度試みる（TASK-879）
+#[serial_test::serial]
+#[tokio::test]
+async fn an_unchanged_save_retries_a_dropped_push() {
+    let fx = Imported::new().await;
+    fx.save("権限が無くて送れない説明文").await;
+    fx.next_patch(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+        "message": "Resource not accessible by integration"
+    })))
+    .await;
+    fx.push().await;
+    let link = fx.link().await;
+    assert_eq!(link.push_failure_status, Some(403));
+    assert!(!link.pending_push);
+
+    let response = fx
+        .app
+        .put_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{}/tasks/{}",
+                fx.tenant_id, fx.project_id, fx.task_id
+            ),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(fx.link().await.pending_push);
+
+    fx.push().await;
+    assert_eq!(fx.sent_body().await, "権限が無くて送れない説明文");
+    let link = fx.link().await;
+    assert_eq!(link.push_failed_at, None);
+    assert!(!link.pending_push);
 
     fx.app.cleanup_user(fx.owner_id).await;
 }
