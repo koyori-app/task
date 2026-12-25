@@ -242,8 +242,32 @@ describe('LabelsSection', () => {
       params: {
         path: { tenant_id: TENANT_UUID, project_id: PROJECT_UUID, id: bugLabel.id },
       },
-      body: { name: 'defect', color: '#ef4444', description: '不具合の報告' },
+      body: { name: 'defect' },
     });
+  });
+
+  it('説明が上限を超える既存のラベルも、色だけの変更は色だけを送って保存できる', async () => {
+    const longLabel = { ...bugLabel, description: 'あ'.repeat(1_001) };
+    updateMutateAsync.mockResolvedValue(longLabel);
+    queryState.labels = [longLabel];
+    mountView();
+    await flushPromises();
+    clickByAriaLabel('ラベル「bug」を編集');
+    await flushPromises();
+
+    // 説明を変えたら上限で止める
+    await input('label-description').setValue('い'.repeat(1_001));
+    await formEl().trigger('submit');
+    await flushPromises();
+    expect(updateMutateAsync).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain('説明は 1,000 文字以内で入力してください');
+
+    await input('label-description').setValue(longLabel.description);
+    await input('label-color').setValue('#123456');
+    await formEl().trigger('submit');
+    await flushPromises();
+    expect(updateMutateAsync).toHaveBeenCalledTimes(1);
+    expect(updateMutateAsync.mock.calls[0][0].body).toEqual({ color: '#123456' });
   });
 
   it('名前が空・色が不正なら送信せずエラーを表示する', async () => {
@@ -507,7 +531,7 @@ describe('LabelsSection', () => {
       params: {
         path: { tenant_id: TENANT_UUID, project_id: PROJECT_UUID, id: designLabel.id },
       },
-      body: { name: 'デザイン', color: '#8b5cf6', description: '', clear_icon_emoji: true },
+      body: { clear_icon_emoji: true },
     });
   });
 
@@ -523,12 +547,7 @@ describe('LabelsSection', () => {
     await formEl().trigger('submit');
     await flushPromises();
 
-    expect(updateMutateAsync.mock.calls[0][0].body).toEqual({
-      name: 'bug',
-      color: '#ef4444',
-      description: '不具合の報告',
-      icon_emoji: '🐞',
-    });
+    expect(updateMutateAsync.mock.calls[0][0].body).toEqual({ icon_emoji: '🐞' });
   });
 
   it('絵文字に触れない編集は icon_emoji も clear_icon_emoji も送らない', async () => {
@@ -543,10 +562,6 @@ describe('LabelsSection', () => {
     await formEl().trigger('submit');
     await flushPromises();
 
-    expect(updateMutateAsync.mock.calls[0][0].body).toEqual({
-      name: 'design',
-      color: '#8b5cf6',
-      description: '',
-    });
+    expect(updateMutateAsync.mock.calls[0][0].body).toEqual({ name: 'design' });
   });
 });
