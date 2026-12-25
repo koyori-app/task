@@ -842,6 +842,42 @@ describe('DocumentDetail タイトル', () => {
     expect(wrapper.get('h1').text()).toBe('B');
   });
 
+  it.each([200, 500])(
+    '応答を待つ間に確定した後で打ち足しても、確定した入力を送り、打ち足した分を残す（1 つ目の応答: %s）',
+    async (status) => {
+      const { input, enter, blur } = await openTitle();
+      const release = holdPatch();
+      patchStatus = status;
+      await input.setValue('A');
+      await enter();
+      await input.setValue('B');
+      await blur();
+      await input.setValue('C');
+      await release();
+      expect(patches).toEqual([{ name: 'A.md' }, { name: 'B.md' }]);
+      expect(input.element.value).toBe('C');
+      patchStatus = 200;
+      await enter();
+      expect(patches.at(-1)).toEqual({ name: 'C.md' });
+      expect(patches).toHaveLength(3);
+    },
+  );
+
+  it('元のタイトルへの打ち直しを確定した後で打ち足しても、打ち直しを送る', async () => {
+    const { input, enter } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('仕様案');
+    await enter();
+    await input.setValue('仕様');
+    await enter();
+    await input.setValue('仕様案');
+    await release();
+    expect(patches).toEqual([{ name: '仕様案.md' }, { name: '仕様.md' }]);
+    expect(input.element.value).toBe('仕様案');
+    await enter();
+    expect(patches.at(-1)).toEqual({ name: '仕様案.md' });
+  });
+
   it('Enter の直後に欄から移っても、同じ改名を 2 度送らない', async () => {
     const { input, enter, blur } = await openTitle();
     const release = holdPatch();
@@ -860,6 +896,21 @@ describe('DocumentDetail タイトル', () => {
     await blur();
     expect(patches).toEqual([]);
     expect(input.element.value).toBe('B の題');
+  });
+
+  it('末尾に空白のあるタイトルでも、打って消しただけなら送らず、空白を消したら送る', async () => {
+    serverMeta = { ...serverMeta, name: '仕様 .md' };
+    const { input, blur } = await openTitle();
+    await input.setValue('仕様 x');
+    await input.setValue('仕様 ');
+    await renamedByOther('確定版 ');
+    await blur();
+    expect(patches).toEqual([]);
+    expect(input.element.value).toBe('確定版 ');
+
+    await input.setValue('確定版');
+    await blur();
+    expect(patches).toEqual([{ name: '確定版.md' }]);
   });
 
   it('改名に失敗したら知らせて入力を残し、次の確定で送り直す', async () => {

@@ -257,36 +257,39 @@ function renderMarkdown(markdown: string) {
 }
 
 // ---- タイトル ----
-/** 確定前の入力。無ければ null で、欄はサーバーのタイトルを出す。base は入力を始めたときのタイトル */
-const titleDraft = shallowRef<{ text: string; base: string } | null>(null);
+/**
+ * 確定前の入力。無ければ null で、欄はサーバーのタイトルを出す。base は入力を始めたときのタイトルで、
+ * 改名が済んだら確定した値にする。続けて打った入力と送信待ちの入力は同じ base を見る
+ */
+type TitleDraft = { text: string; base: { title: string } };
+const titleDraft = shallowRef<TitleDraft | null>(null);
 const titleField = computed(() => titleDraft.value?.text ?? title.value);
 const titleError = ref<string | null>(null);
 
 // 入力のたびに新しいオブジェクトを作る。送信の後に入力があったかは、同じオブジェクトかどうかで分かる
 function onTitleInput(event: Event) {
   const text = (event.target as HTMLInputElement).value;
-  titleDraft.value = { text, base: titleDraft.value?.base ?? title.value };
+  titleDraft.value = { text, base: titleDraft.value?.base ?? { title: title.value } };
 }
 
-// 改名は 1 つずつ送る。前の応答を処理してから、その時点の入力を見て次を送る
+// 改名は 1 つずつ送る。前の応答を処理してから、確定したときの入力を送る
 let titleSend: Promise<void> = Promise.resolve();
 function commitTitle() {
-  titleSend = titleSend.then(sendTitle);
-  return titleSend;
+  const sent = titleDraft.value;
+  if (sent) titleSend = titleSend.then(() => sendTitle(sent));
 }
 
 /** reject しない（後の改名が送れなくなるため） */
-async function sendTitle() {
-  const sent = titleDraft.value;
-  if (!sent) return;
+async function sendTitle(sent: TitleDraft) {
   const next = sent.text.trim();
   titleError.value = null;
   const key = metaKey.value;
   // 画面を離れた後は title が更新されないので、今のタイトルはキャッシュから読む
   const current = documentTitle(queryClient.getQueryData(key)?.name ?? '');
-  // 入力を始めたときのタイトルに戻しただけなら、その間の他の人の改名を巻き戻さない
-  if (next === sent.base || next === current) {
-    titleDraft.value = null;
+  // 入力を始めたときのタイトルに戻しただけなら、その間の他の人の改名を巻き戻さない。
+  // 端に空白のあるタイトルもあるので、空白を落とす前の入力とも比べる
+  if ([sent.base.title, current].some((name) => name === next || name === sent.text)) {
+    if (titleDraft.value === sent) titleDraft.value = null;
     return;
   }
   if (!next) {
@@ -309,8 +312,8 @@ async function sendTitle() {
   }
   queryClient.setQueryData(key, result.data);
   // 応答を待つ間に入力していたら残す。次の確定では、改名した後のタイトルから変えたかを見る
-  const now = titleDraft.value;
-  titleDraft.value = now === sent ? null : now && { ...now, base: documentTitle(result.data.name) };
+  sent.base.title = documentTitle(result.data.name);
+  if (titleDraft.value === sent) titleDraft.value = null;
   // flush の後の取り直しが改名の前の値を持って遅れて届くと、タイトルが戻る。打ち切って取り直す
   void queryClient.invalidateQueries({ queryKey: key });
   void queryClient.invalidateQueries({ queryKey: ['get', DRIVE_FILES_PATH] });
@@ -319,7 +322,7 @@ async function sendTitle() {
 function onTitleKeydown(event: KeyboardEvent) {
   if (event.key !== 'Enter' || event.isComposing) return;
   event.preventDefault();
-  void commitTitle();
+  commitTitle();
 }
 
 // ---- 保存と離脱の確認 ----
@@ -605,7 +608,7 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
               class="doc-title w-full bg-transparent outline-none placeholder:text-muted-foreground/50"
               :value="titleField"
               @input="onTitleInput"
-              @blur="void commitTitle()"
+              @blur="commitTitle"
               @keydown="onTitleKeydown"
             />
             <h1 v-else class="doc-title break-words">{{ title }}</h1>
