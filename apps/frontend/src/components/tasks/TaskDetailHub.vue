@@ -548,9 +548,8 @@ function commitEditing(field: EditableField) {
     }
     case 'description': {
       if (!descriptionDirty.value) break;
-      // 空白だけの下書きは「説明なし」として扱う。もともと説明が無ければ送らない
+      // 空白だけの下書きは「説明なし」として扱う
       const next = draftValue.value.trim() ? draftValue.value : null;
-      if (next === (props.task.description || null)) break;
       emit('save:description', keepDraft('description', next));
       break;
     }
@@ -607,7 +606,11 @@ watch(
   },
 );
 
-const descriptionDirty = computed(() => draftValue.value !== (props.task?.description ?? ''));
+/** 保存と破棄の確認で共通の「変えたか」。もともと説明が無ければ、空白だけの下書きは変更とみなさない */
+const descriptionDirty = computed(() => {
+  const current = props.task?.description ?? '';
+  return draftValue.value !== current && (current !== '' || draftValue.value.trim() !== '');
+});
 
 /** 変更があれば確認を出し、無ければそのまま閉じる（Esc と「キャンセル」共通） */
 function requestCancelDescription() {
