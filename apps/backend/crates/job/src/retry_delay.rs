@@ -2,7 +2,8 @@
 //!
 //! ワーカーの中では待たない。失敗した行の `run_at` を先へずらし、その時刻を過ぎた poll で取り直させる。
 //! 待つ間はワーカーの枠を占めず、待ちはプロセスの再起動をまたいで残る。試行の回数の上限は、apalis が
-//! 行を取り直す条件（`attempts < max_attempts`）が守る。
+//! 行を取り直す条件（`attempts < max_attempts`）が守る。その条件を通らない回収済みの行は、
+//! [`crate::failure_report`] の層が止める。
 
 use std::future::Future;
 use std::pin::Pin;

@@ -9,6 +9,9 @@
 //! 通らないが、結果を記録する前にプロセスが落ちると、同じタスクが再び通りうる。
 //! 報告済みのタスク ID を覚えて 1 タスク 1 件に絞る（プロセスとワーカーの世代をまたぐ重複は除かない）。
 //!
+//! ワーカーが結果を記録する前に落ちた行は、apalis の回収が試行の番号を 1 つ進めて `Pending` に戻し、
+//! 上限に達していても取り直される。上限を越える試行を始めないのも、ここで守る。
+//!
 //! 送るのはキュー名・タスク ID・試行回数だけで、ジョブの引数もエラー文も載せない。
 //! 原因はタスク ID を手掛かりに、ログの `task.failed` と `apalis.jobs.last_result` で追う。
 //! Issue への書き戻しの行は、スイープが積み直す前に消すので、`last_result` は直近の 1 行にしか残らない。
@@ -19,7 +22,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use apalis::prelude::Task;
+use apalis::prelude::{BoxDynError, Status, Task};
 use tower::{Layer, Service};
 
 /// ワーカーの組み立てで [`crate::RetryDelayLayer`] の後に `.layer(..)` する（後に足したものが内側になる）。
@@ -87,7 +90,7 @@ where
     S: Service<Task<Args>>,
     S::Future: Send + 'static,
     S::Response: 'static,
-    S::Error: 'static,
+    S::Error: From<BoxDynError> + 'static,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -106,9 +109,21 @@ where
             .ctx()
             .max_attempts()
             .unwrap_or(crate::DEFAULT_MAX_ATTEMPTS);
-        let future = self.inner.call(task);
+        // 番号は走り始めてから 1 つ進むので、ここではこれまでの試行の数を指す
+        let exhausted = is_final_attempt(attempt.current(), max_attempts);
+        if exhausted {
+            // 状態を進める apalis の層は内側にある。呼ばずに終えるので、ここで失敗にする
+            task.raw_status().store(Status::Failed);
+        }
+        let future = (!exhausted).then(|| self.inner.call(task));
         Box::pin(async move {
-            let result = future.await;
+            let result = match future {
+                Some(future) => future.await,
+                None => Err(BoxDynError::from(
+                    "the last attempt was interrupted; no attempts are left",
+                )
+                .into()),
+            };
             if result.is_err()
                 && is_final_attempt(attempt.current(), max_attempts)
                 && task_id.as_deref().is_none_or(|id| reported.insert(id))
