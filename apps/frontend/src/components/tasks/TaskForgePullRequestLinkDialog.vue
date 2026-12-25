@@ -6,6 +6,7 @@ import { type } from 'arktype';
 import { ref, useId } from 'vue';
 
 import { Button, Checkbox, Dialog, Field, Input } from '@koyori-app/ui-vue';
+import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import { apiClient } from '@/lib/api-vue-query';
 
@@ -33,6 +34,12 @@ const formId = useId();
 const queryClient = useQueryClient();
 const submitError = ref<string | null>(null);
 const linkMutation = apiClient.useMutation('post', LINK_PATH);
+// 送信中に別のタスクへ移って戻ると、前のダイアログの送信がまだ終わっていないことがある
+const linkPending = useMutationPendingFor(['post', LINK_PATH], () => ({
+  tenant_id: props.tenantId,
+  project_id: props.projectId,
+  id: props.taskId,
+}));
 
 const schema = type({
   number: /^\s*[1-9]\d{0,8}\s*$/,
@@ -43,6 +50,7 @@ const form = useForm({
   defaultValues: { number: '', closes: false },
   validators: { onSubmit: schema },
   onSubmit: async ({ value }) => {
+    if (linkPending.value) return;
     submitError.value = null;
     try {
       await linkMutation.mutateAsync({
@@ -66,7 +74,7 @@ const form = useForm({
 });
 
 function onClose() {
-  // 送信中は閉じない（結果の見逃し防止）
+  // 自分の送信中は閉じない（結果の見逃し防止）。前のダイアログの送信中は閉じられる
   if (linkMutation.isPending.value) return;
   emit('close');
 }
@@ -129,8 +137,8 @@ function onClose() {
           <Button
             type="submit"
             :form="formId"
-            :disabled="!canSubmit || isSubmitting || linkMutation.isPending.value"
-            :label="isSubmitting || linkMutation.isPending.value ? 'リンク中…' : 'リンクする'"
+            :disabled="!canSubmit || isSubmitting || linkPending"
+            :label="isSubmitting || linkPending ? 'リンク中…' : 'リンクする'"
           />
         </template>
       </form.Subscribe>

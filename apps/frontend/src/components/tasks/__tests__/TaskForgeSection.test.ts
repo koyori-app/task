@@ -284,6 +284,53 @@ describe('TaskForgeSection', () => {
     expect(wrapper.find('form').exists()).toBe(false);
   });
 
+  it('PR のリンクの応答を待つ間に移って戻っても、同じタスクへ二重に送らない', async () => {
+    const wrapper = await mountWith({ repository });
+    const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+    const sent: string[] = [];
+    let respond!: (response: Response) => void;
+    vi.stubGlobal('fetch', (request: Request) => {
+      if (request.method !== 'POST') return base(request);
+      sent.push(new URL(request.url).pathname);
+      return new Promise<Response>((resolve) => (respond ??= resolve));
+    });
+    const button = (text: string) => wrapper.findAll('button').find((b) => b.text() === text);
+    const open = async () => {
+      await wrapper
+        .findAll('button')
+        .find((b) => b.text().includes('PR をリンク'))!
+        .trigger('click');
+      await flushPromises();
+    };
+    const submit = async () => {
+      await wrapper.get('#forge-pr-number').setValue('87');
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+    };
+    const pathOf = (task: string) =>
+      `/api/v1/tenants/tenant-1/projects/project-1/tasks/${task}/forge/pull-requests`;
+    await open();
+    await submit();
+    expect(sent).toEqual([pathOf('TASK-1')]);
+
+    await wrapper.setProps({ taskId: 'TASK-2' });
+    await open();
+    expect(button('リンクする')!.attributes('disabled')).toBeUndefined();
+    await submit();
+    expect(sent).toEqual([pathOf('TASK-1'), pathOf('TASK-2')]);
+
+    await wrapper.setProps({ taskId: 'TASK-1' });
+    await open();
+    expect(button('リンク中…')!.attributes('disabled')).toBeDefined();
+    expect(button('キャンセル')!.attributes('disabled')).toBeUndefined();
+    await submit();
+    expect(sent).toHaveLength(2);
+
+    respond(Response.json({}));
+    await flushPromises();
+    expect(button('リンクする')!.attributes('disabled')).toBeUndefined();
+  });
+
   it('PR の行の操作メニューに「実装 PR にする」と「リンクを外す」を出す', async () => {
     const wrapper = await mountWith({ pull_requests: [pullRequest], repository });
     const row = wrapper.get('[data-forge-pull-request]');
