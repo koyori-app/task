@@ -94,6 +94,11 @@ class FakeServer {
   overrides = new Map<Route, (number | null | { status: number; message: string })[]>();
   /** 経路ごとの応答までの時間（ms）。待った後で overrides と epoch を見る */
   latency = new Map<Route, number>();
+  /** 受理した要求の ID と、そのとき振った seq。同じ ID の再送は預からず、中継せず、この seq を返す */
+  requests = new Map<string, number>();
+  /** 1 回の更新と、状態 + 更新の合計の上限（バイト）。超えたら 413。記録に当たった再送では数えない */
+  maxUpdateBytes = Infinity;
+  maxStateBytes = Infinity;
   private held = new Map<Route, Promise<void>>();
   private heldReplies = new Map<Route, Promise<void>>();
 
@@ -115,6 +120,11 @@ class FakeServer {
     return Y.mergeUpdates([this.state!, ...this.updates]);
   }
 
+  /** 状態と、預かった更新の合計（サーバーは重複した更新の長さもそのまま足す） */
+  bytes() {
+    return this.updates.reduce((sum, update) => sum + update.length, this.state?.length ?? 0);
+  }
+
   collab() {
     return this.state
       ? {
@@ -132,6 +142,7 @@ class FakeServer {
     this.body = body;
     this.state = null;
     this.updates = [];
+    this.requests.clear();
     this.seq = 0;
     this.flushedSeq = 0;
     this.epoch = `epoch-${Math.random()}`;
@@ -192,11 +203,25 @@ class FakeServer {
         return Response.json(this.collab());
       }
       case 'updates': {
-        const { epoch, update } = body as { epoch: string; update: string };
+        const { epoch, update, request_id } = body as {
+          epoch: string;
+          update: string;
+          request_id?: string;
+        };
         if (epoch !== this.epoch || !this.state) return Response.json({}, { status: 409 });
-        this.updates.push(fromBase64(update));
+        const done = request_id === undefined ? undefined : this.requests.get(request_id);
+        if (done !== undefined) return Response.json({ seq: done });
+        const bytes = fromBase64(update);
+        if (
+          bytes.length > this.maxUpdateBytes ||
+          this.bytes() + bytes.length > this.maxStateBytes
+        ) {
+          return Response.json({ message: 'content-too-large' }, { status: 413 });
+        }
+        this.updates.push(bytes);
         this.seq += 1;
         const seq = this.seq;
+        if (request_id !== undefined) this.requests.set(request_id, seq);
         for (const source of [...this.sources]) {
           source.emit('update', { epoch: this.epoch, seq, data: update });
         }
@@ -446,9 +471,62 @@ describe('createCollabSession', () => {
     expect(server.updates).toHaveLength(1);
     expect(session.hasUnsaved()).toBe(true);
     await vi.advanceTimersByTimeAsync(5000);
-    expect(server.updates).toHaveLength(2);
+    // 再送は同じ要求 ID なので、サーバーは預かり直さない
+    expect(server.routes('updates')).toHaveLength(3);
+    expect(server.updates).toHaveLength(1);
     expect(server.body).toBe('hello\n\nx\n');
     expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('画面を離れるときは、送信中の範囲と後の範囲を別の要求で、通常の送信と同じ ID で送る', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    const release = server.hold('updates');
+    type(session, 'A');
+    await vi.advanceTimersByTimeAsync(0);
+    type(session, 'B');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('updates')).toHaveLength(1);
+    session.leave();
+    await vi.advanceTimersByTimeAsync(0);
+    const sent = () =>
+      server
+        .routes('updates')
+        .map((call) => call.body as { request_id: string; client_id: string });
+    expect(sent()).toHaveLength(3);
+    expect(sent()[1]!.request_id).toBe(sent()[0]!.request_id);
+    expect(sent()[2]!.request_id).not.toBe(sent()[0]!.request_id);
+    expect(new Set(sent().map((body) => body.client_id)).size).toBe(1);
+    expect(server.updates).toHaveLength(2);
+    expect(session.hasUnsaved()).toBe(true);
+    // ページが残った: pump が A の応答を受け取り、B を離脱時と同じ ID で送る
+    release();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sent()).toHaveLength(4);
+    expect(sent()[3]!.request_id).toBe(sent()[2]!.request_id);
+    expect(server.updates).toHaveLength(2);
+    expect(server.body).toBe('hello\n\nA\n\nB\n');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('画面を離れるときの keepalive の枠は、同時に送る要求の全部で分け合う', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.hold('updates');
+    type(session, 'a'.repeat(30 * 1024));
+    await vi.advanceTimersByTimeAsync(0);
+    type(session, 'b'.repeat(30 * 1024));
+    const keepalive: boolean[] = [];
+    vi.stubGlobal('fetch', (request: Request) => {
+      keepalive.push(request.keepalive);
+      return server.fetch(request);
+    });
+    session.leave();
+    await vi.advanceTimersByTimeAsync(0);
+    // どちらも単独なら 60 KiB に収まるが、合わせると超える
+    expect(keepalive).toEqual([true, false]);
   });
 
   it.each([
@@ -562,6 +640,9 @@ describe('createCollabSession', () => {
     expect(fitsKeepalive({ update: 'a'.repeat(64 * 1024) })).toBe(false);
     // 文字数ではなく UTF-8 のバイト数で見る
     expect(fitsKeepalive({ markdown: 'あ'.repeat(30 * 1024) })).toBe(false);
+    // 残りの枠を渡せば、それに収まるかを見る
+    expect(fitsKeepalive({ update: 'a'.repeat(1024) }, 2000)).toBe(true);
+    expect(fitsKeepalive({ update: 'a'.repeat(1024) }, 1000)).toBe(false);
   });
 
   it('reset を受けたら文書を捨てて作り直し、送信待ちも捨てる', async () => {
@@ -1684,6 +1765,70 @@ describe('createCollabSession', () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(server.routes('flush')).toHaveLength(3);
     expect(session.snapshot.status).toBe('synced');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('更新の応答が来なければ、30 秒で失敗として送り直す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.hold('updates');
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(29_900);
+    expect(session.snapshot.status).toBe('synced');
+    expect(session.snapshot.saveState).toBe('saving');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(session.snapshot.status).toBe('offline');
+    expect(session.snapshot.saveState).toBe('unsaved');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.routes('updates')).toHaveLength(2);
+    expect(server.updates).toHaveLength(1);
+    expect(session.snapshot.status).toBe('synced');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('受理済みの更新の再送は、状態の上限に近くても 413 にならない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.holdReply('updates');
+    type(session, 'x'.repeat(200));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.updates).toHaveLength(1);
+    // もう一度預かれば上限を超える
+    server.maxStateBytes = server.bytes() + 10;
+    await vi.advanceTimersByTimeAsync(31_000);
+    const sent = server.routes('updates').map((call) => call.body);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(session.snapshot.status).toBe('synced');
+    expect(server.updates).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('応答待ちの間に溜まった更新は、送信中の更新と結合しない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.holdReply('updates');
+    type(session, 'a'.repeat(200));
+    await vi.advanceTimersByTimeAsync(0);
+    type(session, 'b'.repeat(200));
+    // それぞれは通り、結合すると超える
+    server.maxUpdateBytes = 350;
+    await vi.advanceTimersByTimeAsync(31_000);
+    const sent = server
+      .routes('updates')
+      .map((call) => call.body as { update: string; request_id: string });
+    expect(sent).toHaveLength(3);
+    expect(sent[1]).toEqual(sent[0]);
+    expect(sent[2]!.request_id).not.toBe(sent[0]!.request_id);
+    expect(session.snapshot.status).toBe('synced');
+    expect(server.updates).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.body).toBe(`hello\n\n${'a'.repeat(200)}\n\n${'b'.repeat(200)}\n`);
     expect(session.snapshot.saveState).toBe('saved');
   });
 

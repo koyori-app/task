@@ -72,7 +72,7 @@ const COLLAB_TIMING = {
   retryMax: 30_000,
   /** seq の欠番が埋まらないとき、状態を取り直すまで */
   gapResync: 1000,
-  /** 状態の取り直しと flush の通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
+  /** 状態の取り直し・更新・flush の通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
   requestTimeout: 30_000,
 };
 
@@ -113,9 +113,18 @@ export function fromBase64(value: string): Uint8Array {
  * keepalive の本文は同時に送るもの全部で 64 KiB まで（awareness の分を残す）。超えると送る前に
  * reject されるので、超える本文は keepalive を付けずに送る（画面内の遷移なら届く）
  */
-export function fitsKeepalive(body: unknown): boolean {
-  return new TextEncoder().encode(JSON.stringify(body)).length <= 60 * 1024;
+export function fitsKeepalive(body: unknown, budget = KEEPALIVE_BUDGET): boolean {
+  return bodyBytes(body) <= budget;
 }
+
+const KEEPALIVE_BUDGET = 60 * 1024;
+const bodyBytes = (body: unknown) => new TextEncoder().encode(JSON.stringify(body)).length;
+
+/**
+ * 応答を待つ要求（要求 ID を付けた範囲）の上限。サーバーはクライアントごとに新しい 16 個の記録
+ * （`MAX_CLIENT_REQUESTS`、この値の 2 倍）を残すので、待っている要求の記録は消えない
+ */
+const MAX_OUTBOX = 8;
 
 /** 手元の変更が自分のものでないことの印（送信待ちに入れない） */
 const REMOTE = Symbol('remote');
@@ -170,7 +179,15 @@ export function createCollabSession(options: CollabSessionOptions) {
   const ahead = new Set<number>();
   let flushedSeq = 0;
   let lastOwnSeq = 0;
+  /** まだ要求 ID を付けていない更新 */
   let pending: Uint8Array[] = [];
+  /** サーバーが要求の記録を残す単位（セッションごとに 1 つ） */
+  const clientId = crypto.randomUUID();
+  /**
+   * 要求 ID を付けた範囲で、受理の応答を見ていないもの。先頭が送信中か再送待ち。
+   * ID を付けた後は更新を足さず、結合もし直さない（同じ ID には同じバイト列だけを結ぶ）
+   */
+  let outbox: { id: string; update: Uint8Array }[] = [];
   let sending = false;
   /** 応答を待っている flush の seq（1 以上）。無ければ 0 */
   let flushing = 0;
@@ -235,7 +252,7 @@ export function createCollabSession(options: CollabSessionOptions) {
   // ---- 保存の状態 ----
 
   /** 送信待ちか欠番がある。このときの文書は、手元の seq と食い違うので flush できない */
-  const inFlight = () => pending.length > 0 || sending || ahead.size > 0;
+  const inFlight = () => pending.length > 0 || outbox.length > 0 || sending || ahead.size > 0;
 
   /** 編集を止めた要求より後に始めた GET の応答を当てた */
   const verified = () => applied >= hold;
@@ -361,6 +378,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     );
     awareness.on('change', refreshParticipants);
     pending = [];
+    outbox = [];
     // 旧世代の応答は待たない（応答は世代の番号で見分けて捨てる）
     sending = false;
     flushing = 0;
@@ -631,19 +649,40 @@ export function createCollabSession(options: CollabSessionOptions) {
 
   // ---- 送信 ----
 
+  /** 送信待ちを 1 つの範囲にまとめ、要求 ID を付ける */
+  function seal() {
+    if (pending.length === 0 || outbox.length >= MAX_OUTBOX) return;
+    const update = pending.length === 1 ? pending[0]! : Y.mergeUpdates(pending);
+    outbox.push({ id: crypto.randomUUID(), update });
+    pending = [];
+  }
+
+  const updateBody = (batch: { id: string; update: Uint8Array }) => ({
+    epoch: epoch!,
+    schema: options.schemaVersion,
+    update: toBase64(batch.update),
+    request_id: batch.id,
+    client_id: clientId,
+  });
+
   async function pump() {
-    if (sending || !epoch || stopped() || pending.length === 0) return;
+    if (sending || !epoch || stopped()) return;
+    // 応答待ちが無いときだけ封をするので、通常は応答待ちが 1 つ
+    if (outbox.length === 0) seal();
+    const batch = outbox[0];
+    if (!batch) return;
     sending = true;
     const generation = snapshot.generation;
-    const count = pending.length;
-    const update = count === 1 ? pending[0]! : Y.mergeUpdates(pending.slice(0, count));
     let result;
     try {
-      result = await fetchClient
-        .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
+      // 失敗と時間切れの後は、同じ範囲を同じ要求 ID で送り直す。サーバーは 1 回だけ預かる
+      result = await withTimeout((signal) =>
+        fetchClient.POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
           params: { path },
-          body: { epoch, schema: options.schemaVersion, update: toBase64(update) },
-        })
+          body: updateBody(batch),
+          signal,
+        }),
+      )
         .then(unavailable)
         .catch(() => null);
     } finally {
@@ -656,7 +695,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       return;
     }
     if (result.data) {
-      pending.splice(0, count);
+      if (outbox[0] === batch) outbox.shift();
       lastOwnSeq = Math.max(lastOwnSeq, result.data.seq);
       markSeen(result.data.seq);
       retryDelay = 1000;
@@ -800,7 +839,8 @@ export function createCollabSession(options: CollabSessionOptions) {
   // ---- タブの可視 ----
 
   /** 自分の入力が本文に書かれていない（他の人の更新は、その人が送り終えているので数えない） */
-  const hasUnsaved = () => pending.length > 0 || sending || lastOwnSeq > flushedSeq;
+  const hasUnsaved = () =>
+    pending.length > 0 || outbox.length > 0 || sending || lastOwnSeq > flushedSeq;
 
   function pause() {
     if (hasUnsaved()) {
@@ -858,27 +898,26 @@ export function createCollabSession(options: CollabSessionOptions) {
   }
 
   /**
-   * 画面を離れる。送信待ちの写しを送り、無くて未 flush なら flush する。
-   * 状態を読むだけで書かず、応答も見ない（送信待ちを消すのは受理の応答を見た pump だけ）
+   * 画面を離れる。送信待ちに要求 ID を付け、応答を見ていない範囲を全部送る。無くて未 flush なら flush する。
+   * 応答は見ない（送信待ちを消すのは受理の応答を見た pump だけ）
    */
   function leave() {
     if (!epoch || !codec || stopped()) return;
-    if (pending.length > 0) {
+    seal();
+    if (outbox.length > 0) {
       // flush は送った更新の seq が要るので、ここでは送るだけ（次に開いた人が flush する）。
-      // ページが残れば pump が同じ更新をもう一度送り、重複は収束する
-      const body = {
-        epoch,
-        schema: options.schemaVersion,
-        update: toBase64(Y.mergeUpdates(pending)),
-      };
-      void fetchClient
-        .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
-          params: { path },
-          body,
-          keepalive: fitsKeepalive(body),
-        })
-        .catch(() => undefined);
-    } else if (!sending && ahead.size === 0 && contiguous > flushedSeq) {
+      // ページが残れば pump が同じ要求 ID で送り、サーバーは 1 回だけ預かる
+      let budget = KEEPALIVE_BUDGET;
+      for (const batch of outbox) {
+        const body = updateBody(batch);
+        // keepalive の枠は同時に送る要求の全部で分け合う
+        const keepalive = fitsKeepalive(body, budget);
+        if (keepalive) budget -= bodyBytes(body);
+        void fetchClient
+          .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, { params: { path }, body, keepalive })
+          .catch(() => undefined);
+      }
+    } else if (pending.length === 0 && !sending && ahead.size === 0 && contiguous > flushedSeq) {
       const body = {
         epoch,
         schema: options.schemaVersion,

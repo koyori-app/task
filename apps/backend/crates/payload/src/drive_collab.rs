@@ -49,6 +49,14 @@ pub struct CollabUpdateRequest {
     pub schema: i32,
     /// Yjs の更新（base64）
     pub update: String,
+    /// この更新の要求 ID。同じ ID の再送には、預からずに最初に振った `seq` を返す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = "uuid")]
+    pub request_id: Option<Uuid>,
+    /// 送り手のセッションの ID。サーバーはこの単位で新しい 16 個の要求の記録を残す
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = "uuid")]
+    pub client_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

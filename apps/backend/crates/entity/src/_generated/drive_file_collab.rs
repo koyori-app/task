@@ -21,6 +21,8 @@ pub struct Model {
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
     #[sea_orm(has_many)]
+    pub drive_file_collab_requests: HasMany<super::drive_file_collab_requests::Entity>,
+    #[sea_orm(has_many)]
     pub drive_file_collab_updates: HasMany<super::drive_file_collab_updates::Entity>,
     #[sea_orm(
         belongs_to,

@@ -144,7 +144,7 @@ pub async fn init_collab(
     ),
     request_body = CollabUpdateRequest,
     responses(
-        (status = 200, description = "振った番号", body = CollabUpdateResponse),
+        (status = 200, description = "振った番号（同じ `request_id` の再送には、最初に振った番号）", body = CollabUpdateResponse),
         (status = 400, description = "Yjs の更新として読めません", body = crate::error::ServerError),
         (status = 409, description = "状態が無い・作り直された、またはエディタの版が古い", body = crate::error::ServerError),
         (status = 413, description = "更新か状態が大きすぎます", body = crate::error::ServerError),
@@ -159,7 +159,14 @@ pub async fn post_collab_update(
 ) -> Result<Json<CollabUpdateResponse>, AppError> {
     authorize(&state, &auth, tenant_id, id).await?;
     let update = decode(&payload.update)?;
-    let seq = drive_collab::append_update_locked(
+    let request = payload
+        .request_id
+        .zip(payload.client_id)
+        .map(|(request_id, client_id)| drive_collab::UpdateRequest {
+            request_id,
+            client_id,
+        });
+    let (seq, appended) = drive_collab::append_update_locked(
         &state.db,
         tenant_id,
         id,
@@ -167,8 +174,13 @@ pub async fn post_collab_update(
         payload.epoch,
         payload.schema,
         update,
+        request,
     )
     .await?;
+    if !appended {
+        // 最初の受理が中継済み。中継に失敗していても、受け手は欠番で取り直す
+        return Ok(Json(CollabUpdateResponse { seq }));
+    }
     let event = CollabEvent::Update {
         epoch: payload.epoch,
         seq,
