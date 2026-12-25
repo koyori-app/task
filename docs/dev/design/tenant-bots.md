@@ -31,8 +31,7 @@ BOT のメールは UUID から作る `@bots.task.invalid` のアドレスとす
 | メールの本人確認 | `handlers::auth::verify_email` | BOT のトークンを受け付けず、認証済みに変更しない |
 | 登録済みアドレスへの案内 | `job::already_registered_email`、`service::already_registered_email_delivery` | SMTP の直前で除外 |
 | パスワードの再設定 | `handlers::password_reset`、`job::password_reset_email` | BOT は要求時に送信を予約せず、トークン検証と完了も拒否 |
-| システム管理者の再設定と宛先の上書き | `handlers::admin_users::password_reset`、`service::password_reset_delivery` | BOT はメールの予約前に拒否。宛先を人の実アドレスへ変えた場合も拒否 |
-| 再設定の本文生成の二系統 | `service::{password_reset_delivery,password_reset_email_delivery}` | 両方とも共通の SMTP 判定で除外 |
+| システム管理者の再設定と宛先の上書き | `handlers::admin_users::password_reset`、`service::password_reset_email_delivery` | BOT はメールの予約前に拒否。宛先を人の実アドレスへ変えた場合も拒否 |
 | テナントへの招待と再送 | `handlers::tenant_invitations`、`job::tenant_invitation_email`、`service::tenant_invitations::send_invitation_email` | BOT のアドレスへの招待を拒否し、古いジョブも SMTP の直前で除外 |
 | OAuth 初回登録時の確認 | `handlers::oauth::create_oauth_user_and_connection`、`job::verification_email` | BOT 専用ドメインは人として保存できず、SMTP でも除外 |
 | デスクトップ通知 | 端末トークンと通知 API | メール送信ではない。BOT の端末認証は拒否 |

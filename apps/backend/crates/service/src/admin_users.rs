@@ -3,10 +3,10 @@
 use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 
 use crate::auth::{AuthError, create_password_hash_async};
@@ -335,10 +335,24 @@ pub async fn find_human_user<C: DbConn>(db: &C, id: Uuid) -> Result<users::Model
     Ok(user)
 }
 
-pub async fn reset_2fa<C: DbConn>(db: &C, id: Uuid) -> Result<(), AppError> {
-    let db = db.conn();
-    find_human_user(db, id).await?;
-    reset_2fa_for_user(db, id).await
+/// 2FA の状態とセッションの失効を 1 つのトランザクションで書く。途中で失敗すれば、どれも変わらない。
+pub async fn reset_2fa(
+    db: &impl DbConn<Conn = DatabaseConnection>,
+    id: Uuid,
+) -> Result<(), AppError> {
+    let txn = db.conn().begin().await?;
+    let user = users::Entity::find_by_id(id)
+        // FOR UPDATE にしない。recovery_codes の INSERT の外部キーの検査（FOR KEY SHARE）を待たせると、リカバリーコードの再生成と待ち合う
+        .lock(LockType::NoKeyUpdate)
+        .one(&txn)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if user.is_bot() {
+        return Err(AppError::Forbidden);
+    }
+    reset_2fa_for_user(&txn, id).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 pub async fn delete_passkey<C: DbConn>(db: &C, id: Uuid, passkey_id: Uuid) -> Result<(), AppError> {

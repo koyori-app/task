@@ -147,8 +147,6 @@ POST /v1/auth/password-reset/complete   { "token": "...", "new_password": "..." 
 
 ## 未実装と既知の制限
 
-- 管理者が送るリセットメールは別の経路で、`crates/service/src/password_reset_delivery.rs` の `build_reset_url` が `{app_url}/password-reset?token={token}` を組み立てる。フロントエンドにこのパスのページは無く、ページがあるのは `/auth/reset-password` だけである
-
 より強いクライアント側秘匿が必要になった場合の候補は次のとおりである。いずれも未実装である。
 
 | 方式 | 概要 | トレードオフ |
