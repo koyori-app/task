@@ -160,6 +160,13 @@ const openMenuId = ref<string | null>(null);
   >
     PR の役割を変えられませんでした
   </p>
+  <p
+    v-if="pullRequests.some(actions.unlinkFailed)"
+    role="alert"
+    class="basis-full text-xs text-destructive"
+  >
+    PR のリンクを外せませんでした
+  </p>
   <TaskForgeUnlinkDialog
     :target="actions.unlinkTarget.value"
     :pending="actions.unlinkPending.value"

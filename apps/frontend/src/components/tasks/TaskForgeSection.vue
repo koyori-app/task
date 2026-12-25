@@ -261,6 +261,13 @@ const now = useNow();
           >
             PR の役割を変えられませんでした
           </p>
+          <p
+            v-if="pullRequests.some(actions.unlinkFailed)"
+            role="alert"
+            class="mt-1 text-sm text-destructive"
+          >
+            PR のリンクを外せませんでした
+          </p>
         </TabPanel>
 
         <TabPanel value="commits">

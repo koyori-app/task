@@ -83,6 +83,8 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
     ),
   );
   const roleKey = (pullRequest: TaskForgePullRequest) => `${scope.value}role/${pullRequest.id}/`;
+  const unlinkKey = (pullRequest: TaskForgePullRequest) =>
+    `${scope.value}unlink/${pullRequest.id}/`;
 
   function path(pullRequest: TaskForgePullRequest) {
     const tenantId = toValue(params.tenantId);
@@ -144,8 +146,17 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
   function requestUnlink(pullRequest: TaskForgePullRequest) {
     const target = path(pullRequest);
     if (!target) return;
-    unlinkRequest.value = { key: `${scope.value}unlink/${pullRequest.id}/`, path: target };
+    // 見ていない間に届いた前回の失敗を、送る前の確認の中に出さない
+    operations.dismiss(unlinkKey(pullRequest));
+    unlinkRequest.value = { key: unlinkKey(pullRequest), path: target };
   }
+  /**
+   * 確認を閉じた後（別のタスクへ移っている間）に届いた解除の失敗か。
+   * 確認が開いている PR の失敗は確認の中に出すので、ここでは偽にする
+   */
+  const unlinkFailed = (pullRequest: TaskForgePullRequest) =>
+    unlinkKey(pullRequest) !== unlinkRequest.value?.key &&
+    operations.state(unlinkKey(pullRequest))?.status === 'failed';
   function closeUnlink() {
     if (unlinkRequest.value) operations.dismiss(unlinkRequest.value.key);
     unlinkRequest.value = null;
@@ -202,6 +213,7 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
     unlinkTarget,
     unlinkError,
     unlinkPending,
+    unlinkFailed,
     requestUnlink,
     cancelUnlink,
     confirmUnlink,

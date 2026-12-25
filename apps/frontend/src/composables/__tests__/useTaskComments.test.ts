@@ -31,6 +31,8 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
     listGate?: Promise<void>;
     /** 在る間は POST の応答をこれの解決まで待たせる */
     postGate?: Promise<void>;
+    /** 在る間は PUT・DELETE の応答をこれの解決まで待たせる */
+    writeGate?: Promise<void>;
     /** true の間はどの要求も通信エラー（オフライン）で落とす */
     networkDown?: boolean;
     /** POST の応答を返す直前に呼ぶ */
@@ -80,6 +82,7 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
       );
     }
     if (method === 'PUT' && /\/comments\/[^/]+$/.test(url)) {
+      if (control.writeGate) await control.writeGate;
       if (control.rejectPut) {
         return jsonResponse({ message: control.rejectPut.message }, control.rejectPut.status);
       }
@@ -94,6 +97,7 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
       });
     }
     if (method === 'DELETE' && /\/comments\/[^/]+$/.test(url)) {
+      if (control.writeGate) await control.writeGate;
       if (control.rejectDelete) {
         return jsonResponse({ message: control.rejectDelete.message }, control.rejectDelete.status);
       }
@@ -188,6 +192,7 @@ describe('useTaskComments', () => {
     control.rejectDelete = undefined;
     control.listGate = undefined;
     control.postGate = undefined;
+    control.writeGate = undefined;
     control.networkDown = undefined;
     control.onPost = undefined;
     requestLog.length = 0;
@@ -309,30 +314,42 @@ describe('useTaskComments', () => {
       expect(comments.submitPending.value).toBe(false);
     });
 
-    it('編集は false を返し、updateError を出す', async () => {
-      control.threads = [sampleThread('c-1', '元の本文')];
+    /** 一覧を読み終えてから回線を切る。失敗は一覧にあるコメントの中に出すので、一覧が要る */
+    async function mountLoadedThenOffline() {
+      onlineManager.setOnline(true);
+      control.networkDown = false;
       mountHost();
       await flushPromises();
+      onlineManager.setOnline(false);
+      control.networkDown = true;
+    }
+
+    it('編集は false を返し、updateError を出す', async () => {
+      control.threads = [sampleThread('c-1', '元の本文')];
+      await mountLoadedThenOffline();
 
       const saving = track(comments.updateComment('c-1', '直した本文'));
       await flushPromises();
 
       expect(saving).toEqual({ settled: true, value: false });
-      expect(comments.updateError.value).toContain('コメントを更新できませんでした');
-      expect(comments.updatingCommentId.value).toBe(null);
+      expect(comments.commentOperations.value['c-1'].updateError).toContain(
+        'コメントを更新できませんでした',
+      );
+      expect(comments.commentOperations.value['c-1'].updating).toBe(false);
     });
 
     it('削除は false を返し、deleteError を出す', async () => {
       control.threads = [sampleThread('c-1', '消すコメント')];
-      mountHost();
-      await flushPromises();
+      await mountLoadedThenOffline();
 
       const deleting = track(comments.deleteComment('c-1'));
       await flushPromises();
 
       expect(deleting).toEqual({ settled: true, value: false });
-      expect(comments.deleteError.value).toContain('コメントを削除できませんでした');
-      expect(comments.deletingCommentId.value).toBe(null);
+      expect(comments.commentOperations.value['c-1'].deleteError).toContain(
+        'コメントを削除できませんでした',
+      );
+      expect(comments.commentOperations.value['c-1'].deleting).toBe(false);
     });
   });
 
@@ -525,7 +542,8 @@ describe('useTaskComments', () => {
     await flushPromises();
 
     expect(saved).toBe(true);
-    expect(comments.updatingCommentId.value).toBe(null);
+    // 成功の後は、処理中も失敗も残さない
+    expect(comments.commentOperations.value).toEqual({});
     const put = requestLog.find((r) => r.method === 'PUT');
     expect(put?.url.endsWith('/comments/c-1')).toBe(true);
     expect(put?.body).toEqual({ body: '直した本文' });
@@ -541,10 +559,15 @@ describe('useTaskComments', () => {
     const saved = await comments.updateComment('c-1', '直した本文');
 
     expect(saved).toBe(false);
-    expect(comments.updateError.value).toBe('コメントを更新できませんでした（not your comment）');
-    // 進行中 ID は消えるが、エラーの対象 ID は表示のために残る
-    expect(comments.updatingCommentId.value).toBe(null);
-    expect(comments.updateErrorCommentId.value).toBe('c-1');
+    // 処理中は消えるが、失敗は対象のコメントの分として残る
+    expect(comments.commentOperations.value).toEqual({
+      'c-1': {
+        updating: false,
+        deleting: false,
+        updateError: 'コメントを更新できませんでした（not your comment）',
+        deleteError: null,
+      },
+    });
   });
 
   it('削除は DELETE を送り、成功で true を返して一覧を取り直す（soft-delete の形で残る）', async () => {
@@ -556,7 +579,7 @@ describe('useTaskComments', () => {
     await flushPromises();
 
     expect(deleted).toBe(true);
-    expect(comments.deletingCommentId.value).toBe(null);
+    expect(comments.commentOperations.value).toEqual({});
     const del = requestLog.find((r) => r.method === 'DELETE');
     expect(del?.url.endsWith('/comments/c-1')).toBe(true);
     // 本番は行を消さず soft-delete するため、取り直した一覧にも
@@ -591,9 +614,14 @@ describe('useTaskComments', () => {
     const deleted = await comments.deleteComment('c-1');
 
     expect(deleted).toBe(false);
-    expect(comments.deleteError.value).toBe('コメントを削除できませんでした（conflict）');
-    expect(comments.deletingCommentId.value).toBe(null);
-    expect(comments.deleteErrorCommentId.value).toBe('c-1');
+    expect(comments.commentOperations.value).toEqual({
+      'c-1': {
+        updating: false,
+        deleting: false,
+        updateError: null,
+        deleteError: 'コメントを削除できませんでした（conflict）',
+      },
+    });
   });
 
   it('削除の 403 は、投稿者とテナントのオーナー・Admin だけと明記する', async () => {
@@ -604,7 +632,7 @@ describe('useTaskComments', () => {
 
     await comments.deleteComment('c-1');
 
-    expect(comments.deleteError.value).toBe(
+    expect(comments.commentOperations.value['c-1'].deleteError).toBe(
       'コメントを削除できるのは、投稿者とテナントのオーナー・Admin だけです。',
     );
   });
@@ -617,6 +645,133 @@ describe('useTaskComments', () => {
 
     await comments.deleteComment('c-1');
 
-    expect(comments.deleteError.value).toBe('コメントを削除できませんでした（boom）');
+    expect(comments.commentOperations.value['c-1'].deleteError).toBe(
+      'コメントを削除できませんでした（boom）',
+    );
+  });
+
+  describe.each([
+    {
+      name: '編集',
+      send: () => comments.updateComment('c-1', '直した本文'),
+      reject: () => (control.rejectPut = { status: 500, message: 'boom' }),
+      message: () => comments.commentOperations.value['c-1']?.updateError ?? null,
+      expected: 'コメントを更新できませんでした（boom）',
+    },
+    {
+      name: '削除',
+      send: () => comments.deleteComment('c-1'),
+      reject: () => (control.rejectDelete = { status: 500, message: 'boom' }),
+      message: () => comments.commentOperations.value['c-1']?.deleteError ?? null,
+      expected: 'コメントを削除できませんでした（boom）',
+    },
+    {
+      name: '削除（403）',
+      send: () => comments.deleteComment('c-1'),
+      reject: () => (control.rejectDelete = { status: 403, message: 'forbidden' }),
+      message: () => comments.commentOperations.value['c-1']?.deleteError ?? null,
+      expected: 'コメントを削除できるのは、投稿者とテナントのオーナー・Admin だけです。',
+    },
+  ])('$name の失敗をタスクごとに持つ', ({ send, reject, message, expected }) => {
+    /** 応答を止めて送る。戻り値を呼ぶと失敗が届く */
+    async function sendHeld() {
+      let release!: () => void;
+      control.writeGate = new Promise<void>((resolve) => (release = resolve));
+      const sending = send();
+      await flushPromises();
+      return async () => {
+        release();
+        await expect(sending).resolves.toBe(false);
+        await flushPromises();
+      };
+    }
+
+    beforeEach(() => {
+      control.threads = [sampleThread('c-1', '元の本文')];
+      reject();
+    });
+
+    it('移った先で失敗が届いたら移った先には出さず、元のタスクへ戻ると出す', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      const fail = await sendHeld();
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      await fail();
+      expect(comments.commentOperations.value).toEqual({});
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(message()).toBe(expected);
+    });
+
+    it('画面を閉じた後に失敗が届いても、同じタスクを開き直すと出す', async () => {
+      const host = mountHost();
+      await flushPromises();
+      const fail = await sendHeld();
+      host.unmount();
+      await fail();
+
+      mountHost();
+      await flushPromises();
+      expect(message()).toBe(expected);
+    });
+
+    it('別のタスクで別のコメントを編集・削除しても、元のタスクの失敗は消えない', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      await send();
+      expect(message()).toBe(expected);
+
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      await comments.updateComment('c-9', '別のタスクのコメント');
+      await comments.deleteComment('c-9');
+
+      taskId.value = TASK_SEQ_KEY;
+      await flushPromises();
+      expect(message()).toBe(expected);
+    });
+  });
+
+  it('同じコメントの編集の応答待ちの間は、2 回目を送らず false を返す', async () => {
+    control.threads = [sampleThread('c-1', '元の本文')];
+    mountHost();
+    await flushPromises();
+    let release!: () => void;
+    control.writeGate = new Promise<void>((resolve) => (release = resolve));
+
+    const first = comments.updateComment('c-1', '1 回目');
+    await flushPromises();
+    expect(comments.commentOperations.value['c-1'].updating).toBe(true);
+    await expect(comments.updateComment('c-1', '2 回目')).resolves.toBe(false);
+    // 別のコメントは止めない
+    expect(comments.commentOperations.value['c-2']).toBeUndefined();
+
+    release();
+    await expect(first).resolves.toBe(true);
+    expect(requestLog.filter((r) => r.method === 'PUT')).toHaveLength(1);
+  });
+
+  it('編集・削除の失敗は、そのコメントの分だけ閉じられる', async () => {
+    control.threads = [sampleThread('c-1', '元の本文', [sampleThread('r-1', '返信')])];
+    control.rejectPut = { status: 500, message: 'boom' };
+    control.rejectDelete = { status: 500, message: 'boom' };
+    mountHost();
+    await flushPromises();
+    await comments.updateComment('c-1', '直した本文');
+    await comments.deleteComment('c-1');
+    await comments.updateComment('r-1', '直した返信');
+
+    comments.clearUpdateError('c-1');
+    expect(comments.commentOperations.value['c-1'].updateError).toBeNull();
+    expect(comments.commentOperations.value['c-1'].deleteError).not.toBeNull();
+    // スレッドの中の返信の分も出す
+    expect(comments.commentOperations.value['r-1'].updateError).not.toBeNull();
+
+    comments.clearDeleteError('c-1');
+    expect(comments.commentOperations.value['c-1']).toBeUndefined();
   });
 });

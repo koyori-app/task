@@ -127,6 +127,8 @@ const {
   dismissDeleteError,
   deletePending,
   confirmDelete,
+  saveFailures,
+  dismissSaveFailure,
 } = useTaskDetail({
   tenantDisplayId: () => props.tenantDisplayId,
   projectKey: () => props.projectKey,
@@ -160,12 +162,7 @@ const {
   submitPending,
   submitError,
   replyErrors,
-  updatingCommentId,
-  updateError,
-  updateErrorCommentId,
-  deletingCommentId,
-  deleteError: commentDeleteError,
-  deleteErrorCommentId,
+  commentOperations,
   dismissSubmitError,
   dismissReplyError,
   clearUpdateError,
@@ -507,12 +504,7 @@ function onDeleteDialogCancel(event: Event) {
             :submit-pending="submitPending"
             :submit-error="submitError"
             :reply-errors="replyErrors"
-            :updating-comment-id="updatingCommentId"
-            :update-error="updateError"
-            :update-error-comment-id="updateErrorCommentId"
-            :deleting-comment-id="deletingCommentId"
-            :delete-error="commentDeleteError"
-            :delete-error-comment-id="deleteErrorCommentId"
+            :comment-operations="commentOperations"
             :on-submit="submitComment"
             :on-update="updateComment"
             :on-delete="deleteComment"
@@ -563,6 +555,14 @@ function onDeleteDialogCancel(event: Event) {
             :message="deleteError"
             dismiss-label="削除の失敗を閉じる"
             :on-dismiss="dismissDeleteError"
+          />
+          <Alert
+            v-for="failure in saveFailures"
+            :key="failure.field"
+            class="mx-4 lg:mx-6"
+            :message="failure.message"
+            dismiss-label="保存の失敗を閉じる"
+            :on-dismiss="() => dismissSaveFailure(failure.field)"
           />
         </template>
       </TaskDetailHub>

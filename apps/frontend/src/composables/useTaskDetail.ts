@@ -98,6 +98,39 @@ function parentErrorMessage(error: unknown) {
   return '親タスクの更新に失敗しました';
 }
 
+/** 欄の名前。上部の帯では、どの欄の保存が失敗したかを文言に付ける */
+const EDITABLE_FIELD_NAMES: Record<EditableField, string> = {
+  title: 'タイトル',
+  description: '説明',
+  progress_pct: '進捗',
+  planned_start_on: '開始予定日',
+  soft_deadline: 'ソフト期限',
+  hard_deadline: 'ハード期限',
+};
+
+/** 欄の保存の失敗の文言。欄の横に出す形で返す */
+function saveFailureMessage(field: MutatingField, error: unknown) {
+  if (field === 'status_id') {
+    // 409 には別の理由もありうるので、本文の message で担当者の未完了だけを判定する
+    const notDone =
+      error instanceof OpenApiVueQueryError &&
+      (error.error as { message?: unknown } | null)?.message === 'assignees-not-done';
+    return notDone
+      ? '担当者全員が完了にするまで完了へ移せません'
+      : 'ステータスの更新に失敗しました';
+  }
+  if (field === 'priority') return '優先度の更新に失敗しました';
+  if (field === 'labels') return 'ラベルの更新に失敗しました';
+  if (field === 'task_type') return '種別の更新に失敗しました';
+  if (field === 'parent_task_id') return parentErrorMessage(error);
+  return '更新に失敗しました';
+}
+
+// 欄の保存の宛先のキーに入れる通し番号。画面を作り直しても、前の画面の応答待ちと重ならない
+let nextSaveSerial = 0;
+/** 欄（宛先の接頭辞）ごとの、応答待ちのうち最後に始めた保存の通し番号 */
+const latestSaveSerials = new Map<string, number>();
+
 export interface UseTaskDetailParams {
   /** ルートの tenant セグメント（表示ID）。テナント UUID 解決に使う */
   tenantDisplayId: MaybeRefOrGetter<string>;
@@ -187,6 +220,25 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   function dismissDeleteError() {
     operations.dismiss(deleteKey.value);
   }
+  // 欄の保存の失敗のうち、見ていない間に届いたもの。そのタスクを次に開いたときに上部の帯で出す
+  const saveScope = computed(
+    () => `${forgeOperationScope(tenantId.value, projectId.value, taskId.value)}save/`,
+  );
+  const saveFailures = computed(() => {
+    const byField = new Map<MutatingField, string>();
+    for (const { key, error } of operations.failures(saveScope.value)) {
+      const field = key.slice(saveScope.value.length).split('/')[0] as MutatingField;
+      // 同じ欄は後から入った方を採る
+      byField.delete(field);
+      const name = EDITABLE_FIELD_NAMES[field as EditableField];
+      byField.set(field, `${name ? `${name}の` : ''}${saveFailureMessage(field, error)}`);
+    }
+    return [...byField].map(([field, message]) => ({ field, message }));
+  });
+  /** 利用者が保存の失敗を確認したときに消す */
+  function dismissSaveFailure(field: MutatingField) {
+    operations.dismiss(`${saveScope.value}${field}/`);
+  }
   const fieldErrors = ref<Partial<Record<EditableField, string>>>({});
   /** 直近に保存が確定したフィールド。一定時間で消える（Hub が「保存しました」を出す） */
   const savedField = ref<MutatingField | null>(null);
@@ -212,7 +264,13 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   // 移る前の mutation はリビジョンが pendingFieldRevisions と一致しなくなり、移った先に作用しない。
   // この一致を保つため nextMutationRevision は戻さない
   // taskId は表示用の ID で、別のテナントに同じ値がありうるので 3 つで見る
+  // 見ていない間（移った後・画面を閉じた後）に届いた保存の失敗を見分けるため、表示の世代を数える
+  let viewGeneration = 0;
+  onScopeDispose(() => {
+    viewGeneration += 1;
+  });
   watch([tenantDisplayId, projectKey, taskId], () => {
+    viewGeneration += 1;
     clearSavedNotice();
     optimisticTask.value = {};
     pendingFieldRevisions.value = {};
@@ -399,38 +457,16 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     delete nextPending[field];
     pendingFieldRevisions.value = nextPending;
 
+    const message = saveFailureMessage(field, error);
     if (field === 'status_id') {
-      // 409 には別の理由もありうるので、本文の message で担当者の未完了だけを判定する
-      const notDone =
-        error instanceof OpenApiVueQueryError &&
-        (error.error as { message?: unknown } | null)?.message === 'assignees-not-done';
-      statusError.value = notDone
-        ? '担当者全員が完了にするまで完了へ移せません'
-        : 'ステータスの更新に失敗しました';
+      statusError.value = message;
       const currentStatusId = taskQuery.data.value?.status_id;
       if (currentStatusId) selectedStatusId.value = currentStatusId;
-      return;
-    }
-    if (field === 'priority') {
-      priorityError.value = '優先度の更新に失敗しました';
-      return;
-    }
-    if (field === 'labels') {
-      labelsError.value = 'ラベルの更新に失敗しました';
-      return;
-    }
-    if (field === 'task_type') {
-      taskTypeError.value = '種別の更新に失敗しました';
-      return;
-    }
-    if (field === 'parent_task_id') {
-      parentError.value = parentErrorMessage(error);
-      return;
-    }
-    fieldErrors.value = {
-      ...fieldErrors.value,
-      [field]: '更新に失敗しました',
-    };
+    } else if (field === 'priority') priorityError.value = message;
+    else if (field === 'labels') labelsError.value = message;
+    else if (field === 'task_type') taskTypeError.value = message;
+    else if (field === 'parent_task_id') parentError.value = message;
+    else fieldErrors.value = { ...fieldErrors.value, [field]: message };
   }
 
   function applyMutationSuccess(
@@ -519,18 +555,39 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       field === 'status_id'
         ? trackMutation(scope.projectId, selfCovers(TASK_MUTATION_PATHS))
         : null;
-    updateTaskMutation
-      .mutateAsync({
-        params: {
-          path: {
-            tenant_id: scope.tenantId,
-            project_id: scope.projectId,
-            id: taskId.value,
-          },
+    const generation = viewGeneration;
+    const savePrefix = `${saveScope.value}${field}/`;
+    const serial = ++nextSaveSerial;
+    // 保存し直したら、その欄の古い失敗は消す
+    operations.dismiss(savePrefix);
+    latestSaveSerials.set(savePrefix, serial);
+    const request = updateTaskMutation.mutateAsync({
+      params: {
+        path: {
+          tenant_id: scope.tenantId,
+          project_id: scope.projectId,
+          id: taskId.value,
         },
-        body,
-        ...(tracked && { headers: tracked.next() }),
-      })
+      },
+      body,
+      ...(tracked && { headers: tracked.next() }),
+    });
+    // 見ていない間に届いた失敗だけを置き場に残す。見ている間の失敗は欄の横に出る。
+    // 渡すのは要求だけ。成功した後の取り直しの例外を、保存の失敗として出さない
+    void operations.run(`${savePrefix}${serial}/`, () =>
+      request.then(
+        () => {
+          if (latestSaveSerials.get(savePrefix) === serial) latestSaveSerials.delete(savePrefix);
+        },
+        (error: unknown) => {
+          // 同じ欄でより新しい保存が始まっていれば（成功していても）、古い保存の失敗は出さない
+          if (latestSaveSerials.get(savePrefix) !== serial) return;
+          latestSaveSerials.delete(savePrefix);
+          if (generation !== viewGeneration) throw error;
+        },
+      ),
+    );
+    request
       .then((data: TaskDetail) => {
         applyMutationSuccess(field, revision, data, queryKey);
         // 古い revision の成功でも一覧は取り直す（revision は表示の更新だけを決める）
@@ -818,6 +875,9 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // 削除
     deleteError,
     dismissDeleteError,
+    // 見ていない間に届いた保存の失敗
+    saveFailures,
+    dismissSaveFailure,
     deletePending: useMutationPendingFor(
       ['delete', GET_TASK_PATH],
       () => taskQueryKey.value[2].params.path,
