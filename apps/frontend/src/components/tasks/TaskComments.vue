@@ -243,14 +243,11 @@ watch([sections, openThread], () => void nextTick(syncScroll));
 watch([() => props.filter, openThreadId], () => {
   pinnedToBottom = true;
 });
-watch(
-  () => props.taskId,
-  () => {
-    pinnedToBottom = true;
-    distanceFromBottom = null;
-    void nextTick(syncScroll);
-  },
-);
+watch([() => props.tenantId, () => props.projectId, () => props.taskId], () => {
+  pinnedToBottom = true;
+  distanceFromBottom = null;
+  void nextTick(syncScroll);
+});
 
 let resizeObserver: ResizeObserver | undefined;
 onMounted(() => {

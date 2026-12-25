@@ -197,7 +197,8 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   // 別のタスクへ移ったら前のタスクの通知・楽観更新・進行中フラグ・エラーを残さない。
   // 移る前の mutation はリビジョンが pendingFieldRevisions と一致しなくなり、移った先に作用しない。
   // この一致を保つため nextMutationRevision は戻さない
-  watch(taskId, () => {
+  // taskId は表示用の ID で、別のテナントに同じ値がありうるので 3 つで見る
+  watch([tenantDisplayId, projectKey, taskId], () => {
     clearSavedNotice();
     optimisticTask.value = {};
     pendingFieldRevisions.value = {};
@@ -426,7 +427,8 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // mutation 開始時点の key。ペイン切替後の完了でも対象タスクのキャッシュに書くための固定値
     queryKey: typeof taskQueryKey.value,
   ) {
-    const appliedKey = `${queryKey[2].params.path.id}:${field}`;
+    const { project_id, id } = queryKey[2].params.path;
+    const appliedKey = `${project_id}/${id}:${field}`;
     if (revision > (appliedFieldRevisions.get(appliedKey) ?? 0)) {
       appliedFieldRevisions.set(appliedKey, revision);
       // 状態を変えると backend が completed_at も書き換える（完了へ移れば入り、出れば空になる）。

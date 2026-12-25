@@ -170,7 +170,10 @@ function mountPage(pathname: string) {
 }
 
 // vike-vue は同じページの間の移動でページを作り直さない
-it('タスクのページから別のタスクのページへ移ったら、削除の確認ダイアログを閉じる', async () => {
+it.each([
+  ['別のタスク', { taskId: 'ENG-2' }],
+  ['別のテナントの同じ表示 ID のタスク', { tenant: 'other' }],
+])('タスクのページから%sのページへ移ったら、削除の確認ダイアログを閉じる', async (_, moved) => {
   const wrapper = mountPage('/acme/projects/ENG/tasks/ENG-3');
   await vi.waitFor(() => expect(wrapper.get('h1').text()).toBe(child.title));
   const dialog = wrapper.get<HTMLDialogElement>(
@@ -178,7 +181,7 @@ it('タスクのページから別のタスクのページへ移ったら、削�
   ).element;
   dialog.open = true;
 
-  wrapper.pageContext.routeParams = { ...wrapper.pageContext.routeParams, taskId: 'ENG-2' };
+  wrapper.pageContext.routeParams = { ...wrapper.pageContext.routeParams, ...moved };
   await nextTick();
   expect(dialog.open).toBe(false);
 });

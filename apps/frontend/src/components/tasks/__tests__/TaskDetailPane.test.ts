@@ -422,14 +422,17 @@ describe('TaskDetailPane', () => {
     });
   });
 
-  it('別のタスクへ移ったら、開いていた削除の確認ダイアログを閉じる', async () => {
+  it.each([
+    ['別のタスク', { taskId: 'ENG-43' }],
+    ['別のテナントの同じ表示 ID のタスク', { tenantDisplayId: 'other' }],
+  ])('%sへ移ったら、開いていた削除の確認ダイアログを閉じる', async (_, moved) => {
     const wrapper = mountPane();
     const dialog = wrapper.get<HTMLDialogElement>(
       'dialog[aria-labelledby="delete-task-pane-dialog-title"]',
     ).element;
     dialog.open = true;
 
-    await wrapper.setProps({ taskId: 'ENG-43' });
+    await wrapper.setProps(moved);
     expect(dialog.open).toBe(false);
   });
 

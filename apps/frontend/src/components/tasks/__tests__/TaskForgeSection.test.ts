@@ -231,6 +231,20 @@ describe('TaskForgeSection', () => {
       await flushPromises();
       expect(selectedTab(wrapper)).toBe('ブランチ 0');
     });
+
+    it('別のテナントの同じ表示 ID のタスクへ移ったら、選んだタブを残さない', async () => {
+      const wrapper = await mountWith({ commits: [commit] });
+      await tabs(wrapper)[2].trigger('click');
+      expect(selectedTab(wrapper)).toBe('ブランチ 0');
+
+      await wrapper.setProps({
+        tenantId: 'tenant-2',
+        projectId: 'project-2',
+        tenantDisplayId: 'other',
+      });
+      await flushPromises();
+      expect(selectedTab(wrapper)).toBe('コミット 1');
+    });
   });
 
   it('コミットのタブは先頭行・短縮 SHA・作者（無ければ git の author 名）を出す', async () => {

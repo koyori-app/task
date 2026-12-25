@@ -99,12 +99,9 @@ const defaultTab = computed<TabValue>(() => {
 const selectedTab = ref<TabValue | null>(null);
 const tab = computed(() => selectedTab.value ?? defaultTab.value);
 // オーバーレイと右ペインは別のタスクへ移っても同じインスタンス
-watch(
-  () => props.taskId,
-  () => {
-    selectedTab.value = null;
-  },
-);
+watch([() => props.tenantDisplayId, () => props.projectKey, () => props.taskId], () => {
+  selectedTab.value = null;
+});
 
 const PR_ACTION_ITEMS = computed<DropdownItem[]>(() => [
   { value: 'implementation', label: '実装 PR にする', disabled: actions.rolePending.value },

@@ -76,7 +76,8 @@ function closeDeleteDialog() {
   deleteDialogRef.value?.close();
 }
 // 開いたまま移ると確認の対象が移った先のタスクに替わり、別のタスクを消してしまう
-watch(() => props.taskId, closeDeleteDialog);
+// taskId は別のテナントに同じ値がありうるので 3 つで見る
+watch([() => props.tenantDisplayId, () => props.projectKey, () => props.taskId], closeDeleteDialog);
 
 const {
   tenantId,
