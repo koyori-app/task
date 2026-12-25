@@ -80,11 +80,21 @@ export function useTaskForge(params: TaskForgeParams, options?: { poll?: boolean
  * Issue へ反映できなかったタスクの書き戻しをもう一度要求する操作。内容は送らず、タスクの
  * キャッシュにも触らない。
  */
-export function useTaskForgeIssueRetry(params: TaskForgeParams) {
+export function useTaskForgeIssueRetry(
+  params: TaskForgeParams & {
+    /** 表示中の失敗の時刻（`issue.push_failed_at`）。書き戻しの結果が出るたびに変わる */
+    failedAt: MaybeRefOrGetter<string | null | undefined>;
+  },
+) {
   const queryClient = useQueryClient();
   const mutation = apiClient.useMutation('post', ISSUE_PUSH_PATH);
   // オーバーレイと右ペインは別のタスクへ移っても同じインスタンスなので、どのタスクの結果かを持つ
-  const attempt = ref<{ taskId: string; pending: boolean; error: string | null } | null>(null);
+  const attempt = ref<{
+    taskId: string;
+    failedAt: string | null | undefined;
+    pending: boolean;
+    error: string | null;
+  } | null>(null);
   const current = computed(() =>
     attempt.value?.taskId === toValue(params.taskId) ? attempt.value : null,
   );
@@ -94,7 +104,7 @@ export function useTaskForgeIssueRetry(params: TaskForgeParams) {
     const projectId = toValue(params.projectId);
     const taskId = toValue(params.taskId);
     if (!tenantId || !projectId || current.value?.pending) return;
-    attempt.value = { taskId, pending: true, error: null };
+    attempt.value = { taskId, failedAt: toValue(params.failedAt), pending: true, error: null };
     const mine = attempt.value;
     try {
       await mutation.mutateAsync({
@@ -111,7 +121,10 @@ export function useTaskForgeIssueRetry(params: TaskForgeParams) {
   return {
     retry,
     pending: computed(() => current.value?.pending ?? false),
-    error: computed(() => current.value?.error ?? null),
+    // 押したときの失敗にだけ添える。後の別の失敗の横には出さない
+    error: computed(() =>
+      current.value?.failedAt === toValue(params.failedAt) ? (current.value?.error ?? null) : null,
+    ),
   };
 }
 

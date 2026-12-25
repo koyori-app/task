@@ -594,6 +594,39 @@ describe('TaskForgeSection', () => {
       expect(retryButton(wrapper)).toBeDefined();
       expect(wrapper.find('[role="alert"]').exists()).toBe(false);
     });
+
+    const failedAgain = { ...failed, push_failed_at: '2026-10-03T00:00:00Z' };
+    it.each([
+      ['反映待ち', { ...failed, pending_push: true }],
+      ['成功', synced],
+      ['次の失敗', failedAgain],
+    ])('断られた再試行の文は、%sへ進んだ後の別の失敗の横に出さない', async (_name, next) => {
+      let current: unknown = failed;
+      const { wrapper } = await mountPolling(
+        () => forgeOf(current),
+        () => Response.json({ message: 'unavailable' }, { status: 503 }),
+      );
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+      // 状態が変わらない取り直しでは消さない
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+
+      current = next;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+      current = failedAgain;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(source(wrapper)).toContain('GitHub へ反映できませんでした');
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeUndefined();
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+
+      // 新しい失敗でも、押して断られたら出す
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+    });
   });
 
   it('取り込み元が無ければ行を出さない', async () => {

@@ -60,7 +60,11 @@ const target = {
 };
 const forgeQuery = useTaskForge(target, { poll: true });
 const actions = useTaskForgePullRequestActions(target);
-const issueRetry = useTaskForgeIssueRetry(target);
+const issue = computed(() => forgeQuery.data.value?.issue);
+const issueRetry = useTaskForgeIssueRetry({
+  ...target,
+  failedAt: () => issue.value?.push_failed_at,
+});
 
 watch(
   () => [props.taskId, props.taskUpdatedAt] as const,
@@ -76,7 +80,6 @@ const loadFailed = computed(() => {
   return !data.value || !forgeRefetchInterval({ data: data.value, error: error.value });
 });
 
-const issue = computed(() => forgeQuery.data.value?.issue);
 /** 再試行のボタンと失敗の文が並ぶ間は、タブの横に収まらないので下に置く */
 const issueSourceClass = computed(() =>
   issue.value?.push_failed_at && !issue.value.pending_push
