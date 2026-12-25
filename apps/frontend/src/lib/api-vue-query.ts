@@ -40,6 +40,7 @@ export const sessionRedirectOnHold = ref(false);
 const sessionRedirectHolds = new Set<() => boolean>();
 // 移動の予約はこの 1 つだけ。ミドルウェアも useAuthSession も redirectToSignIn を通す
 let sessionRedirectTimer: ReturnType<typeof setTimeout> | undefined;
+let sessionRedirectUrl: () => string = () => '/signin';
 
 /**
  * セッション切れの /signin への自動の移動を、`hold` が真を返す間は止める。返り値で登録を外す。
@@ -59,11 +60,13 @@ export function sessionRedirectHeld(): boolean {
 
 /**
  * セッション切れを表示し、`delay` ms 後に `url()` へ移動する。止める画面がある間は
- * 移動せずに見直しを続ける。予約が既にあれば足さない（行き先は先の予約のもの）。
+ * 移動せずに見直しを続ける。予約が既にあれば足さず、行き先だけを後の呼び出しのものに替える
+ * （共同編集の 401 の後で /me が半認証と分かれば、/signin でなく 2FA の画面へ送る）。
  */
 export function redirectToSignIn(url: () => string, delay: number): void {
   sessionExpired.value = true;
   sessionRedirectOnHold.value = sessionRedirectHeld();
+  sessionRedirectUrl = url;
   if (sessionRedirectTimer !== undefined) return;
   const check = () => {
     sessionRedirectTimer = undefined;
@@ -73,7 +76,7 @@ export function redirectToSignIn(url: () => string, delay: number): void {
       sessionRedirectTimer = setTimeout(check, SESSION_EXPIRED_REDIRECT_DELAY_MS);
       return;
     }
-    window.location.assign(url());
+    window.location.assign(sessionRedirectUrl());
   };
   sessionRedirectTimer = setTimeout(check, delay);
 }

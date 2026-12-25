@@ -66,7 +66,7 @@ class FakeEventSource {
   }
 }
 
-type Route = 'get' | 'init' | 'updates' | 'awareness' | 'flush' | 'content';
+type Route = 'get' | 'init' | 'updates' | 'awareness' | 'flush' | 'content' | 'me';
 
 /** 通信を打ち切られたら、本物の fetch と同じく失敗にする */
 function abortable(held: Promise<void> | undefined, signal: AbortSignal) {
@@ -141,6 +141,7 @@ class FakeServer {
 
   route(request: Request): Route {
     const path = new URL(request.url).pathname;
+    if (path.endsWith('/auth/me')) return 'me';
     if (path.endsWith('/content')) return 'content';
     if (path.endsWith('/collab/updates')) return 'updates';
     if (path.endsWith('/collab/awareness')) return 'awareness';
@@ -178,6 +179,8 @@ class FakeServer {
       }
     }
     switch (route) {
+      case 'me':
+        return Response.json({ id: 'user-1' });
       case 'content':
         // 本番の Cloudflare は圧縮時に ETag を弱める。init はこれでなく GET の JSON の etag を送る
         return new Response(this.body, { headers: { ETag: 'W/"e0"' } });
@@ -700,6 +703,36 @@ describe('createCollabSession', () => {
         expect(sessionExpired.value).toBe(false);
         expect(sessionRedirectOnHold.value).toBe(false);
         await vi.advanceTimersByTimeAsync(10_000);
+        expect(assignSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    // 別のタブでパスワードまで入れると、2FA のコードを入れるまで Cookie は半認証で、どの API も 403 を返す
+    it.each(['updates', 'flush'] as const)(
+      '2FA の途中の %s の 403（/me も 403）では止まらず、2FA が済んだら送る',
+      async (route) => {
+        const { session } = open();
+        hold(session);
+        await session.start();
+        await connectLast();
+        server.overrides.set(route, [UNAUTHORIZED, 403, 403]);
+        server.overrides.set('me', [403, 403]);
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+        expect(session.snapshot.status).toBe('signed-out');
+
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(session.snapshot.status).toBe('signed-out');
+        expect(session.awaitingSave()).toBe(true);
+        expect(sessionExpired.value).toBe(true);
+        expect(server.body).not.toContain('x');
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(server.routes('me')).toHaveLength(2);
+        expect(session.snapshot.status).toBe('synced');
+        expect(session.snapshot.saveState).toBe('saved');
+        expect(server.body).toContain('x');
+        expect(sessionExpired.value).toBe(false);
         expect(assignSpy).not.toHaveBeenCalled();
       },
     );

@@ -34,8 +34,9 @@ const {
   <div v-if="isTenantResolving || isProjectResolving" class="flex justify-center py-16">
     <Loader2 class="size-8 animate-spin text-muted-foreground" />
   </div>
+  <!-- 解決済みの ID があれば、一覧の取り直しの失敗（セッション切れの 401 など）で編集中の画面を外さない -->
   <p
-    v-else-if="isTenantResolveError || isProjectError"
+    v-else-if="(isTenantResolveError && !tenantId) || (isProjectError && !projectId)"
     class="py-16 text-center text-sm text-destructive"
   >
     ページの読み込みに失敗しました

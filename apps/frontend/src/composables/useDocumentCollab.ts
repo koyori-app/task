@@ -479,13 +479,29 @@ export function createCollabSession(options: CollabSessionOptions) {
    * 送り直させる。それ以外の応答は認証が通った証拠なので、共通の「セッションが切れました」も戻す
    * （他の API が先に 401 を受けていても、ここで /signin への移動の予約を取り消す）
    */
-  function unavailable<T extends { response: Response }>(result: T): T | null {
+  function unavailable<T extends { response: Response }>(result: T): T | null | Promise<T | null> {
     const status = result.response.status;
     if (status === 401) {
       expired = true;
       return null;
     }
     if (status >= 500 || status === 429) return null;
+    // 2FA の途中（半認証）のセッションも 403 を返す。/me が通るときだけ、権限を失った 403 として扱う。
+    // /me も拒否なら 401 と同じく送り直しを続け、2FA が済んだ後に送り切る
+    if (status === 403) {
+      return fetchClient.GET('/v1/auth/me').then(
+        (me) => {
+          if (me.response.ok) return authenticated(result);
+          if (me.response.status === 401 || me.response.status === 403) expired = true;
+          return null;
+        },
+        () => null,
+      );
+    }
+    return authenticated(result);
+  }
+
+  function authenticated<T>(result: T): T {
     expired = false;
     sessionRestored();
     return result;

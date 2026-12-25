@@ -124,13 +124,13 @@ const isLoading = computed(
 );
 // 404 だけを「見つかりません」にし、5xx・通信断は失敗（再試行つき）として分ける
 const isMetaNotFound = computed(() => isNotFoundError(metaQuery.error.value));
-// メタデータは編集中にも取り直す。その失敗では、手元の値を残して編集中の画面を替えない
+// どれも編集中に取り直す（セッション切れの間は 401 になる）。その失敗では、手元の値を残して編集中の画面を替えない
 const isError = computed(
   () =>
-    rootQuery.isError.value ||
+    rootQuery.isLoadingError.value ||
     metaQuery.isLoadingError.value ||
     isMetaNotFound.value ||
-    contentQuery.isError.value,
+    contentQuery.isLoadingError.value,
 );
 function retryFailed() {
   if (rootQuery.isError.value) void rootQuery.refetch();
@@ -144,7 +144,8 @@ const rootId = computed(() => rootQuery.data.value?.[0]?.id ?? null);
 const isNotFound = computed(
   () =>
     !!meta.value &&
-    rootQuery.isSuccess.value &&
+    // 取り直しに失敗しても、手元の一覧で判定を続ける
+    rootQuery.data.value !== undefined &&
     (!rootId.value || meta.value.folder_id !== rootId.value || !isDocumentFile(meta.value)),
 );
 

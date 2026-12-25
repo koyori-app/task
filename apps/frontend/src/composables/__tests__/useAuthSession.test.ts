@@ -298,7 +298,18 @@ describe('useAuthSession', () => {
       },
     );
 
-    it('ガードの無い呼び出しは、今までどおり利用者をすぐ消し、移動も予約もしない', async () => {
+    // サイドバーはガード無しで同じ store を使う。レイアウトが待つ間に消すと、名前とアバターが消える
+    it('ガードの無い呼び出しも、止まっている間は利用者を消さず、移動も予約もしない', async () => {
+      rejectMe(401);
+      const store = mountSignedIn();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(store.user).not.toBeNull();
+      expect(sessionExpired.value).toBe(false);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('止める画面が無ければ、ガードの無い呼び出しは利用者をすぐ消し、移動も予約もしない', async () => {
+      held = false;
       rejectMe(401);
       const store = mountSignedIn();
       await vi.advanceTimersByTimeAsync(10_000);
