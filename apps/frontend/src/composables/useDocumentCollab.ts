@@ -597,7 +597,14 @@ export function createCollabSession(options: CollabSessionOptions) {
       snapshot.reset = true;
     }
     epoch = collab.epoch;
+    const waiting = awaitingFlush() || retries.has(retryFlush);
+    const before = flushedSeq;
     applyState(collab);
+    // 待っていた flush が書かれていた。応答はもう来ないかもしれないので、ここで知らせる。
+    // 書いたのが他の人のこともあるので、本文は渡さない
+    if (waiting && flushedSeq > before && !awaitingFlush()) {
+      options.onFlushed?.(result.data.file, null);
+    }
     return true;
   }
 
@@ -676,7 +683,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     }
     if (result.data) {
       flushedSeq = Math.max(flushedSeq, result.data.flushed_seq);
-      options.onFlushed?.(result.data.file, result.data.flushed_seq > seq ? null : markdown);
+      options.onFlushed?.(result.data.file, flushedSeq > seq ? null : markdown);
       forgetRetry(retryFlush);
       unflushedSince = performance.now();
       settle();
