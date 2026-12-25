@@ -130,6 +130,8 @@ type ViewerPages = {
   drawnPages?: number[];
   /** 断りが出ておる頁の番号 */
   errorPages?: number[];
+  /** viewer の画面に実際に入っておる頁の番号 */
+  onScreenPages?: number[];
 };
 
 function viewerFrame(context: Parameters<BrowserCommand<[]>>[0]) {
@@ -156,6 +158,13 @@ export const inspectViewer: BrowserCommand<[]> = async (context) => {
       drawnPages: canvases
         .map((canvas) => Number((canvas.closest('.page') as HTMLElement | null)?.dataset.page))
         .filter((n) => n > 0)
+        .sort((a, b) => a - b),
+      onScreenPages: Array.from(document.querySelectorAll<HTMLElement>('.page'))
+        .filter((frame) => {
+          const rect = frame.getBoundingClientRect();
+          return rect.bottom > 0 && rect.top < window.innerHeight;
+        })
+        .map((frame) => Number(frame.dataset.page))
         .sort((a, b) => a - b),
       errorPages: Array.from(document.querySelectorAll('.page-error'))
         .map((note) => Number((note.closest('.page') as HTMLElement | null)?.dataset.page))

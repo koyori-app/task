@@ -8,9 +8,9 @@
  *   viewer → 親  { type: 'ready' }                  読み込めた。PDF を送ってよい
  *   親 → viewer  { type: 'open', data: ArrayBuffer, name?: string }
  *   viewer → 親  { type: 'state', state: 'loading' | 'rendering' | 'done' | 'error',
- *                  pages, rendered, failed, live, maxLive, truncatedAt, assets }
+ *                  pages, rendered, failed, live, maxLive, pixels, budget, truncatedAt, assets }
  *     rendered: 一度でも描けた頁の数。failed: 描けなかった頁の数。
- *     live: いま canvas を持っておる頁の数。maxLive: その山。
+ *     live: いま canvas を持っておる頁の数。maxLive: その山。pixels: 持つ canvas の画素の和。budget: その上限。
  *     'done' は、見えておる頁の描きが一巡して止まった時（頁を送れば、また 'rendering' から始まる）。
  *     'error' は、文書を開けぬ時と、全ての頁を試して一頁も描けなかった時だけ。
  *
@@ -34,6 +34,10 @@ const MAX_BYTES = 25 * 1024 * 1024;
 export const MAX_LIVE_CANVASES = 6;
 /** 一枚の canvas の画素の数の上限（4096 × 4096）。超える頁は倍率を下げて描く */
 const MAX_CANVAS_PIXELS = 4096 * 4096;
+/** 窓の大きさが変わってから、描きの幅を取り直すまで待つ時間（変化が落ち着くのを待ち、描き直しを暴走させぬ） */
+const RESIZE_SETTLE_MS = 150;
+/** 画素の和が上限を超える時に下げる倍率の刻み（細かく揺れて描き直しが続かぬよう、丸めて下げる） */
+const SHRINK_STEP = 0.05;
 /** 見えておる範囲の上下に、先に描いておく幅（iframe の高さに対する割合） */
 const PRELOAD_MARGIN = '100% 0px';
 
@@ -116,7 +120,11 @@ window.addEventListener('message', (event) => {
  *   task: { cancel: () => void, promise: Promise<void> } | null,
  *   page: { cleanup: () => void } | null,
  *   state: 'idle' | 'drawing' | 'drawn' | 'failed',
+ *   aspect: number,
+ *   key: string,
  * }} PageSlot
+ * aspect: 頁の縦横の比（高さ / 幅。描くまでは 1 頁目の比を目安にする）。
+ * key: canvas を描いた時の解像度（描きの幅と縮めの倍率）。今の解像度と違えば放して描き直す。
  */
 
 /** @param {ArrayBuffer} data @param {string} name */
@@ -145,8 +153,13 @@ async function render(data, name) {
 
   const total = Math.min(doc.numPages, MAX_PAGES);
   const truncatedAt = doc.numPages > MAX_PAGES ? MAX_PAGES : null;
-  const width = document.documentElement.clientWidth - 16 || 800;
+  const measureWidth = () => document.documentElement.clientWidth - 16 || 800;
+  /** 描きの幅（CSS の px）。窓の大きさが変われば取り直す */
+  let width = measureWidth();
   const ratio = Math.min(globalThis.devicePixelRatio || 1, 2);
+  /** 画素の和が上限を超える時に、画面の頁を描く倍率に掛ける数（1 は下げぬ） */
+  let shrink = 1;
+  const resolutionKey = () => `${width}:${shrink}`;
   /** 一度でも描けた頁と、描けなかった頁 */
   const drawnOnce = new Set();
   const failed = new Set();
@@ -172,8 +185,18 @@ async function render(data, name) {
     frame.setAttribute('role', 'img');
     frame.setAttribute('aria-label', `${name} ${n} / ${doc.numPages} ページ`);
     pages.append(frame);
-    slots.push({ n, frame, canvas: null, task: null, page: null, state: 'idle' });
+    slots.push({ n, frame, canvas: null, task: null, page: null, state: 'idle', aspect, key: '' });
   }
+
+  /** 頁を今の幅で描いた時の canvas の画素の数（一枚の上限の内） @param {number} pageAspect */
+  const estimatePixels = (pageAspect) =>
+    Math.min(MAX_CANVAS_PIXELS, width * ratio * (width * ratio * pageAspect));
+  /**
+   * 持つ canvas の画素の和の上限。開いた時の幅で、1 頁目の比の頁を MAX_LIVE_CANVASES 枚描いた分。
+   * 窓を縮めて画面に入る頁が増えても、広げて一枚が大きくなっても、canvas のメモリはこの内に収める
+   * （画面に入る頁の数の上限を、数ではなく画素で保つ）
+   */
+  const pixelBudget = MAX_LIVE_CANVASES * estimatePixels(aspect);
 
   const liveCount = () => slots.filter((slot) => slot.canvas !== null).length;
   const report = (state) =>
@@ -183,6 +206,11 @@ async function render(data, name) {
       failed: failed.size,
       live: liveCount(),
       maxLive,
+      pixels: slots.reduce(
+        (sum, slot) => sum + (slot.canvas ? slot.canvas.width * slot.canvas.height : 0),
+        0,
+      ),
+      budget: Math.round(pixelBudget),
       truncatedAt,
     });
 
@@ -209,8 +237,10 @@ async function render(data, name) {
       if (slot.state !== 'drawing') return;
       slot.page = page;
       const base = page.getViewport({ scale: 1 });
+      slot.aspect = base.height / base.width;
       slot.frame.style.aspectRatio = `${base.width} / ${base.height}`;
-      let scale = (width / base.width) * ratio;
+      slot.key = resolutionKey();
+      let scale = (width / base.width) * ratio * shrink;
       // 一枚の canvas の画素を上限の内に収める（縦に長い頁・大きな頁）
       const pixels = base.width * base.height * scale * scale;
       if (pixels > MAX_CANVAS_PIXELS) scale *= Math.sqrt(MAX_CANVAS_PIXELS / pixels);
@@ -252,20 +282,36 @@ async function render(data, name) {
 
   /**
    * 描く頁を選ぶ。画面に入っておる頁は必ず描き、残りの枠を、画面の中ほどに近い先読みの頁で埋める。
-   * 枠の数は MAX_LIVE_CANVASES だが、画面に入る頁がそれより多い時は、画面の頁の数まで広げる
-   * （その時は先読みをせぬ）。画面に入る頁の canvas の画素の和は、画面の面積でおおよそ抑えられる
-   * （頁が小さいほど一枚の canvas も小さい）ので、広げてもメモリの上限の意味は損なわぬ。
+   * - 先読みの頁は、数（MAX_LIVE_CANVASES）と画素の和（pixelBudget）の両方の内に収まる分だけ。
+   * - 画面に入る頁だけで画素の和が上限を超える時は、画面の頁を全て描いたまま倍率を下げて（shrink）、
+   *   和を上限の内に収める。その時は先読みをせぬ。
    */
   function choose() {
     const shown = slots.filter((slot) => onScreen.has(slot.n) && slot.state !== 'failed');
     const anchor = [...(onScreen.size ? onScreen : nearby)].sort((a, b) => a - b);
     const center = anchor.length ? anchor[Math.floor(anchor.length / 2)] : 1;
     const byDistance = (a, b) => Math.abs(a.n - center) - Math.abs(b.n - center);
-    const limit = Math.max(MAX_LIVE_CANVASES, shown.length);
+    const shownPixels = shown.reduce((sum, slot) => sum + estimatePixels(slot.aspect), 0);
+    shrink =
+      shownPixels > pixelBudget
+        ? Math.max(
+            SHRINK_STEP,
+            Math.floor(Math.sqrt(pixelBudget / shownPixels) / SHRINK_STEP) * SHRINK_STEP,
+          )
+        : 1;
+    let total = shownPixels * shrink * shrink;
+    const picked = shown.sort(byDistance);
     const ahead = slots
       .filter((slot) => nearby.has(slot.n) && !onScreen.has(slot.n) && slot.state !== 'failed')
       .sort(byDistance);
-    return [...shown.sort(byDistance), ...ahead].slice(0, limit);
+    for (const slot of ahead) {
+      if (picked.length >= MAX_LIVE_CANVASES) break;
+      const pixels = estimatePixels(slot.aspect) * shrink * shrink;
+      if (total + pixels > pixelBudget) break;
+      total += pixels;
+      picked.push(slot);
+    }
+    return picked;
   }
 
   /**
@@ -293,8 +339,11 @@ async function render(data, name) {
         again = false;
         const wanted = choose();
         const keep = new Set(wanted.map((slot) => slot.n));
+        const key = resolutionKey();
         for (const slot of slots) {
-          if (!keep.has(slot.n) && slot.canvas) release(slot);
+          // 選ばれなかった頁と、今と違う解像度（窓の幅・縮めの倍率）で描いた頁は放す。
+          // 選ばれた頁は、放した後にこの回の描きで今の解像度に描き直す
+          if (slot.canvas && (!keep.has(slot.n) || slot.key !== key)) release(slot);
         }
         report('rendering');
         for (const slot of wanted) {
@@ -340,6 +389,20 @@ async function render(data, name) {
     screenObserver.observe(slot.frame);
     nearbyObserver.observe(slot.frame);
   }
+
+  // 窓の大きさが変われば、描きの幅を取り直す。変化が落ち着くのを待ってから一度だけ選び直し、
+  // 違う解像度の canvas を放して今の幅で描き直す（描きの競合と取り消しは update の仕掛けに乗る）
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let resizeTimer;
+  new ResizeObserver(() => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      const next = measureWidth();
+      if (Math.abs(next - width) < 1) return;
+      width = next;
+      void update();
+    }, RESIZE_SETTLE_MS);
+  }).observe(document.documentElement);
 }
 
 // 読み込めたことを親へ知らせる。親が先に listener を付けていないと取りこぼすので、

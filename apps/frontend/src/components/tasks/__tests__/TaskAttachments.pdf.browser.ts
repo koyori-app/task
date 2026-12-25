@@ -42,6 +42,7 @@ type ViewerPages = {
   pageErrors?: number;
   drawnPages?: number[];
   errorPages?: number[];
+  onScreenPages?: number[];
 };
 
 declare module 'vitest/browser' {
@@ -336,6 +337,41 @@ describe('添付の PDF のプレビュー（実ブラウザ）', () => {
     );
     expect(view.get('dialog').text()).toContain('表示できなかったページがあります');
   });
+
+  it('窓の幅を縮めて画面に入る頁が増えても、canvas の画素の和は上限の内で、画面の頁は描かれる', async () => {
+    await layoutLikeApp(1280, 1400);
+    const view = await openPreview(widePagesPdf(30));
+    await waitForDone(view);
+    // 上限は、viewer の報せに頼らず、開いた時の描きの幅から求める（viewer の MAX_LIVE_CANVASES 枚分。
+    // 16:9 の頁、一枚の canvas は 4096 × 4096 まで）
+    const iframe = view.get('dialog iframe').element as HTMLIFrameElement;
+    const drawWidth = (iframe.clientWidth - 16) * Math.min(window.devicePixelRatio || 1, 2);
+    const budget = MAX_LIVE_CANVASES * Math.min(4096 * 4096, drawWidth * drawWidth * (540 / 960));
+    expect((await commands.inspectViewer()).pixels).toBeLessThanOrEqual(budget * 1.01);
+
+    // 幅を縮めて画面に入る頁を増やし、また広げ直す
+    for (const [width, height] of [
+      [300, 1400],
+      [1280, 1400],
+    ] as const) {
+      await page.viewport(width, height);
+      await vi.waitFor(
+        async () => {
+          const now = await commands.inspectViewer();
+          const shown = now.onScreenPages ?? [];
+          expect(shown.length).toBeGreaterThan(0);
+          // 画面に入っておる頁は、全て描かれておる
+          for (const n of shown) expect(now.drawnPages).toContain(n);
+          expect(finished(view)).toBe('done-ready');
+        },
+        { timeout: 15_000 },
+      );
+      const now = await commands.inspectViewer();
+      if (width === 300) expect(now.onScreenPages!.length).toBeGreaterThanOrEqual(7);
+      // 持つ canvas の画素の和は、上限の内
+      expect(now.pixels).toBeLessThanOrEqual(budget * 1.01);
+    }
+  }, 60_000);
 
   it('PDF を名乗る HTML は、文書として開かれず script も走らぬ', async () => {
     const createObjectURL = vi.spyOn(URL, 'createObjectURL');

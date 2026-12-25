@@ -36,6 +36,9 @@ const failedPages = ref(0);
 /** viewer がいま canvas を持っておる頁の数と、その山（見えておる頁と前後だけを描く） */
 const live = ref(0);
 const maxLive = ref(0);
+/** viewer が持つ canvas の画素の和と、その上限 */
+const pixels = ref(0);
+const budget = ref(0);
 /** viewer の段（'loading' | 'rendering' | 'done' | 'error'）。描きが一巡したかを試験が見る */
 const phase = ref('loading');
 const truncatedAt = ref<number | null>(null);
@@ -91,6 +94,8 @@ function onMessage(event: MessageEvent) {
   failedPages.value = count(body.failed);
   live.value = count(body.live);
   maxLive.value = count(body.maxLive);
+  pixels.value = count(body.pixels);
+  budget.value = count(body.budget);
   truncatedAt.value = body.truncatedAt === null ? null : count(body.truncatedAt) || null;
   if (isRecord(body.assets)) {
     assets.value = {
@@ -131,6 +136,8 @@ onBeforeUnmount(() => {
     :data-pdf-failed="failedPages"
     :data-pdf-live="live"
     :data-pdf-max-live="maxLive"
+    :data-pdf-pixels="pixels"
+    :data-pdf-budget="budget"
     :data-pdf-phase="phase"
     :data-pdf-assets="JSON.stringify(assets)"
   >
