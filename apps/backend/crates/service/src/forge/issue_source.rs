@@ -45,5 +45,7 @@ pub async fn find_for_task<C: ConnectionTrait>(
         state: link.github_state.into(),
         last_synced_at: link.last_synced_at.map(|at| at.with_timezone(&chrono::Utc)),
         pending_push: link.pending_push,
+        push_failed_at: link.push_failed_at.map(|at| at.with_timezone(&chrono::Utc)),
+        push_failure_status: link.push_failure_status,
     }))
 }

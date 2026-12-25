@@ -322,6 +322,35 @@ export const NarrowTabs: Story = {
   },
 };
 
+/** どの幅でも、取り込み元がタブに重ならず、同期の状態（縮まない文字）がはみ出さない */
+async function expectSourceBesideTabs(canvasElement: HTMLElement, label: string) {
+  const canvas = within(canvasElement);
+  const tablist = await canvas.findByRole('tablist');
+  const source = canvasElement.querySelector<HTMLElement>('[data-forge-issue-source]')!;
+  const section = canvasElement.querySelector<HTMLElement>('[data-forge-tabs]')!;
+  // 右ペインの最小（280）から、横に並ぶ幅の前後、広い幅まで
+  for (const width of [280, 400, 520, 575, 576, 640, 960]) {
+    canvasElement.style.width = `${width}px`;
+    await waitFor(() => expect(section.getBoundingClientRect().width).toBeLessThanOrEqual(width));
+    const tabs = tablist.getBoundingClientRect();
+    const rect = source.getBoundingClientRect();
+    const beside = rect.top < tabs.bottom && rect.bottom > tabs.top;
+    // 横に並ぶならタブの右、並ばないならタブの下
+    if (beside) await expect(rect.left, `幅 ${width}`).toBeGreaterThanOrEqual(tabs.right);
+    else await expect(rect.top, `幅 ${width}`).toBeGreaterThanOrEqual(tabs.bottom);
+    // 中身が取り込み元の枠からも、セクションからもはみ出さない
+    await expect(source.scrollWidth, `幅 ${width}`).toBeLessThanOrEqual(source.clientWidth);
+    await expect(rect.right, `幅 ${width}`).toBeLessThanOrEqual(
+      section.getBoundingClientRect().right + 0.5,
+    );
+    // 行の中の同期の状態（ホバーカードの中のものではない）
+    const status = source.querySelector<HTMLElement>(':scope > .shrink-0')!;
+    await expect(status).toHaveTextContent(label);
+    await expect(status).toBeVisible();
+  }
+  canvasElement.style.width = '';
+}
+
 export const SourceBesideTabsAtAnyWidth: Story = {
   name: '取り込み元は、セクションがどの幅でもタブに重ならない',
   beforeEach: mockFetch({
@@ -342,31 +371,39 @@ export const SourceBesideTabsAtAnyWidth: Story = {
     },
   }),
   play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const tablist = await canvas.findByRole('tablist');
+    await expectSourceBesideTabs(canvasElement, 'Forgejo への反映待ち');
+  },
+};
+
+export const SourcePushFailed: Story = {
+  name: 'Issue へ反映できなかったことを取り込み元の行に出し、理由と案内をカードに出す',
+  beforeEach: mockFetch({
+    pullRequests: Array.from({ length: 12 }, (_, i) => pullRequest(40 + i)),
+    commits: Array.from({ length: 12 }, (_, i) => commit(`a3f92c${i}`, 'fix: 期限の比較')),
+    branches: [branch],
+    issue: {
+      ...issue,
+      host: 'forgejo',
+      html_url: 'https://code.example.org/acme/backend/issues/12',
+      pending_push: false,
+      push_failed_at: '2026-10-02T00:00:00Z',
+      push_failure_status: 422,
+    },
+  }),
+  play: async ({ canvasElement }) => {
+    await expectSourceBesideTabs(canvasElement, 'Forgejo へ反映できませんでした');
     const source = canvasElement.querySelector<HTMLElement>('[data-forge-issue-source]')!;
-    const section = canvasElement.querySelector<HTMLElement>('[data-forge-tabs]')!;
-    // 右ペインの最小（280）から、横に並ぶ幅の前後、広い幅まで
-    for (const width of [280, 400, 520, 575, 576, 640, 960]) {
-      canvasElement.style.width = `${width}px`;
-      await waitFor(() => expect(section.getBoundingClientRect().width).toBeLessThanOrEqual(width));
-      const tabs = tablist.getBoundingClientRect();
-      const rect = source.getBoundingClientRect();
-      const beside = rect.top < tabs.bottom && rect.bottom > tabs.top;
-      // 横に並ぶならタブの右、並ばないならタブの下
-      if (beside) await expect(rect.left, `幅 ${width}`).toBeGreaterThanOrEqual(tabs.right);
-      else await expect(rect.top, `幅 ${width}`).toBeGreaterThanOrEqual(tabs.bottom);
-      // 中身が取り込み元の枠からも、セクションからもはみ出さない
-      await expect(source.scrollWidth, `幅 ${width}`).toBeLessThanOrEqual(source.clientWidth);
-      await expect(rect.right, `幅 ${width}`).toBeLessThanOrEqual(
-        section.getBoundingClientRect().right + 0.5,
-      );
-      // 行の中の反映待ち（ホバーカードの中のものではない）
-      const pending = source.querySelector<HTMLElement>(':scope > .shrink-0')!;
-      await expect(pending).toHaveTextContent('Forgejo への反映待ち');
-      await expect(pending).toBeVisible();
-    }
-    canvasElement.style.width = '';
+    await userEvent.hover(within(source).getByRole('link'));
+    const page = within(canvasElement.ownerDocument.body);
+    const card = await page.findByRole('dialog', { name: 'acme/backend#12 の Issue' });
+    await waitFor(() =>
+      expect(
+        within(card).getByText('タスクを直して保存すると、もう一度反映します。'),
+      ).toBeVisible(),
+    );
+    await expect(
+      within(card).getByText('内容が受け付けられませんでした（本文が長すぎるなど）'),
+    ).toBeVisible();
   },
 };
 

@@ -66,6 +66,9 @@ const now = useNow();
     <span v-if="issue.pending_push" class="shrink-0 text-[var(--koyori-color-warning)]"
       >{{ forgeHost(issue.host)?.label ?? 'GitHub' }} への反映待ち</span
     >
+    <span v-else-if="issue.push_failed_at" class="shrink-0 text-[var(--koyori-color-danger)]"
+      >{{ forgeHost(issue.host)?.label ?? 'GitHub' }} へ反映できませんでした</span
+    >
     <!-- 同期の時刻を控える前の行は null。版の時刻で埋めると同期していないのに新しく見える -->
     <span v-else-if="issue.last_synced_at" class="shrink-0 text-muted-foreground"
       >最終同期 {{ relativeTime(issue.last_synced_at, now) }}</span
