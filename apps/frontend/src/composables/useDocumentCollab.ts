@@ -142,6 +142,9 @@ export type CollabSessionOptions = {
   visibility?: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>;
 };
 
+/** セッションを作り直しても同じ値に戻らないよう、全部のセッションで通して数える */
+let generations = 0;
+
 export type CollabSnapshot = {
   status: CollabStatus;
   saveState: SaveState;
@@ -270,6 +273,8 @@ export function createCollabSession(options: CollabSessionOptions) {
       recovering = false;
     let status: CollabStatus = 'connecting';
     if (source?.readyState === 1 && verified() && !recovering) status = 'synced';
+    // 別のアカウントは、最初の GET で断られても知らせる（画面が /me を取り直して開き直す）
+    else if (blocked === 'other-account') status = 'other-account';
     else if (everSynced && (lost || recovering)) status = blocked ?? 'offline';
     if (status === 'synced') everSynced = true;
     if (snapshot.status !== status) set({ status });
@@ -381,7 +386,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     Object.assign(snapshot, {
       doc,
       awareness,
-      generation: snapshot.generation + 1,
+      generation: ++generations,
     });
     // 前の世代の更新の再送は要らない（flush の再送は settle が外す）
     forgetRetry(pump);
