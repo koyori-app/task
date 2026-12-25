@@ -65,7 +65,6 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
     id: toValue(params.taskId),
   });
   const rolePending = useMutationPendingFor(['put', ROLE_PATH], currentTask);
-  const unlinkPending = useMutationPendingFor(['delete', UNLINK_PATH], currentTask);
 
   function path(pullRequest: TaskForgePullRequest) {
     const tenantId = toValue(params.tenantId);
@@ -109,6 +108,11 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
   // リンクを外すのは確認してから。確認待ちの PR を持つ
   const unlinkTarget = ref<TaskForgePullRequest | null>(null);
   const unlinkError = ref<string | null>(null);
+  // 同じタスクの別の PR を外している間も、確認中の PR は操作できる
+  const unlinkPending = useMutationPendingFor(['delete', UNLINK_PATH], () => ({
+    ...currentTask(),
+    pull_request_id: unlinkTarget.value?.id,
+  }));
   function requestUnlink(pullRequest: TaskForgePullRequest) {
     unlinkError.value = null;
     unlinkTarget.value = pullRequest;
@@ -121,7 +125,7 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
   async function confirmUnlink() {
     const pullRequest = unlinkTarget.value;
     const target = pullRequest && path(pullRequest);
-    if (!target) return;
+    if (!target || unlinkPending.value) return;
     unlinkError.value = null;
     try {
       await unlinkMutation.mutateAsync({ params: { path: target } });

@@ -340,6 +340,46 @@ describe('TaskImplementationPullRequests', () => {
       },
     );
 
+    it('解除の応答を待つ間に移って戻っても、別の PR の解除は止めず、同じ PR には二重に送らない', async () => {
+      const sent: string[] = [];
+      stubForge(() => [pullRequest(), pullRequest({ id: 'pr-87', number: 87 })]);
+      const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+      vi.stubGlobal('fetch', (request: Request) => {
+        if (request.method === 'GET') return base(request);
+        sent.push(new URL(request.url).pathname.split('/').at(-1)!);
+        return new Promise<Response>(() => {});
+      });
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      const requestUnlink = async (index: number) => {
+        await menuItem(pills(wrapper)[index], 'リンクを外す').trigger('click');
+        await flushPromises();
+      };
+      await requestUnlink(0);
+      await confirmButton(wrapper).trigger('click');
+      await flushPromises();
+      expect(sent).toEqual(['pr-231']);
+
+      current.taskId = 'TASK-2';
+      await flushPromises();
+      current.taskId = 'TASK-1';
+      await flushPromises();
+      await requestUnlink(1);
+      expect(confirmButton(wrapper).text()).toBe('リンクを外す');
+      const cancel = wrapper.findAll('button').find((b) => b.text() === 'キャンセル')!;
+      await cancel.trigger('click');
+      expect(wrapper.text()).not.toContain('#87 とこのタスクのリンクをすべて外します');
+
+      await requestUnlink(0);
+      expect(confirmButton(wrapper).text()).toBe('外しています…');
+      await confirmButton(wrapper).trigger('click');
+      expect(sent).toEqual(['pr-231']);
+      await requestUnlink(1);
+      await confirmButton(wrapper).trigger('click');
+      await flushPromises();
+      expect(sent).toEqual(['pr-231', 'pr-87']);
+    });
+
     it.each([
       ['失敗してから移った', false],
       ['移った後に失敗した', true],
