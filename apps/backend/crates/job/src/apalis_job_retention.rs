@@ -18,19 +18,44 @@ use crate::JobState;
 /// 掃除の間隔。最初の 1 回は起動直後に走る（`tokio::time::interval` の初回 tick は即時）
 const PURGE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// 保持期間を過ぎた、終わったジョブの行を 1 回消す。消した件数を返す。
+/// DELETE 1 回で消す件数の上限。溜まった行を 1 つのトランザクションで消して、長くロックしない
+const BATCH_SIZE: u64 = 1_000;
+
+/// 保持期間を過ぎた、終わったジョブの行を、無くなるまで [`purge_batch`] で消す。消した件数を返す。
 pub async fn purge_once<C: ConnectionTrait>(db: &C) -> Result<u64, DbErr> {
+    let mut total = 0;
+    loop {
+        let purged = purge_batch(db).await?;
+        total += purged;
+        if purged < BATCH_SIZE {
+            return Ok(total);
+        }
+    }
+}
+
+/// 保持期間を過ぎた、終わったジョブの行を最大 [`BATCH_SIZE`] 件消す。消した件数を返す。
+pub async fn purge_batch<C: ConnectionTrait>(db: &C) -> Result<u64, DbErr> {
     let res = db
         .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
-            // done_at が埋まらずに終わった行も残さないよう、lock_at・run_at で補う
-            "DELETE FROM apalis.jobs \
-             WHERE (status = 'Done' \
-                    AND COALESCE(done_at, lock_at, run_at) \
-                        < CURRENT_TIMESTAMP - INTERVAL '168 hours') \
-                OR ((status = 'Killed' OR (status = 'Failed' AND attempts >= max_attempts)) \
-                    AND COALESCE(done_at, lock_at, run_at) \
-                        < CURRENT_TIMESTAMP - INTERVAL '720 hours')",
+            // done_at が埋まらずに終わった行も残さないよう、lock_at・run_at で補う。
+            // done_at を COALESCE に入れると、apalis の索引（status, done_at, …）が使われない。
+            // 他のインスタンスや github_issue_sync の DELETE が掴んでいる行は、待たずに飛ばす
+            format!(
+                "WITH batch AS MATERIALIZED ( \
+                   SELECT id FROM apalis.jobs \
+                   WHERE (status = 'Done' \
+                          AND (done_at < CURRENT_TIMESTAMP - INTERVAL '168 hours' \
+                               OR (done_at IS NULL AND COALESCE(lock_at, run_at) \
+                                   < CURRENT_TIMESTAMP - INTERVAL '168 hours'))) \
+                      OR (status IN ('Killed', 'Failed') \
+                          AND (status = 'Killed' OR attempts >= max_attempts) \
+                          AND (done_at < CURRENT_TIMESTAMP - INTERVAL '720 hours' \
+                               OR (done_at IS NULL AND COALESCE(lock_at, run_at) \
+                                   < CURRENT_TIMESTAMP - INTERVAL '720 hours'))) \
+                   LIMIT {BATCH_SIZE} FOR UPDATE SKIP LOCKED) \
+                 DELETE FROM apalis.jobs USING batch WHERE apalis.jobs.id = batch.id"
+            ),
         ))
         .await?;
     Ok(res.rows_affected())

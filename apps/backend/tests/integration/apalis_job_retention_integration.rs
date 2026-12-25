@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use job::apalis_job_retention::purge_once;
+use job::apalis_job_retention::{purge_batch, purge_once};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
 use uuid::Uuid;
 
@@ -105,5 +105,30 @@ async fn purges_only_ended_jobs_past_their_retention() {
     assert_eq!(left, expected_left);
 
     assert_eq!(purge_once(&tx).await.expect("second purge"), 0);
+    tx.rollback().await.expect("rollback");
+}
+
+/// 1 回の DELETE は 1,000 件で止まり、`purge_once` は残りが無くなるまで続ける
+#[tokio::test]
+async fn purges_backlog_beyond_the_batch_limit() {
+    let app = TestApp::new().await;
+    // コミットしない
+    let tx = app.state.db.begin().await.expect("begin tx");
+    purge_once(&tx).await.expect("baseline purge");
+
+    tx.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO apalis.jobs (job, id, job_type, status, done_at) \
+         SELECT '{}'::bytea, $1 || '-' || n, 'retention-test', 'Done', \
+                CURRENT_TIMESTAMP - INTERVAL '365 days' \
+         FROM generate_series(1, 2001) AS n",
+        [Uuid::new_v4().to_string().into()],
+    ))
+    .await
+    .expect("insert backlog");
+
+    assert_eq!(purge_batch(&tx).await.expect("one batch"), 1_000);
+    // 残りは上限 + 1 件
+    assert_eq!(purge_once(&tx).await.expect("purge the rest"), 1_001);
     tx.rollback().await.expect("rollback");
 }
