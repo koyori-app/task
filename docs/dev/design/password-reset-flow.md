@@ -66,9 +66,12 @@ sequenceDiagram
 |---|---|---|
 | `pw_reset:t:{token}` | `user_id` | 30 分 |
 | `pw_reset:u:{user_id}` | `token` | 30 分 |
+| `pw_reset:gen:{user_id}` | トークンの世代（ジョブを積んだ時刻とタスク ID） | 30 分 |
 | `pw_reset:rl:{email}` | `1`（存在のみ） | 60 秒 |
 
 メールアドレスは `normalize_email` 後の値を `rl:` に使用する。
+
+世代はジョブを積んだ時刻で、新しい世代が保存された後の古いジョブの試行は送らない（[認証メールの保証](/dev/design/email-verification-flow#保証)と同じ）。管理者の発行は、常に前のトークンを置き換える。
 
 ## メールリンクの `?token=` 形式とクライアント側露出
 
@@ -139,7 +142,7 @@ POST /v1/auth/password-reset/complete   { "token": "...", "new_password": "..." 
 | ログ / 条件 | 意味 | 対応 |
 |---|---|---|
 | `password reset email enqueue failed`（`warn!`, `user_id` 付き） | DB 上は利用者が存在するがメールキュー投入失敗 | 外部応答は 200 のまま。キュー・DB 接続を確認し手動再送、または利用者に時間をおいて再試行を案内 |
-| ジョブの処理失敗 | ワーカーの処理が異常終了 | Apalis リトライ（最大 8 回）後の failed を確認 |
+| ジョブの処理失敗 | ワーカーの処理が異常終了 | 間隔を空けた再試行（試行は最大 5 回）を使い切った Failed の行を確認 |
 | `auth.password_reset.completed` が急増 | 大量リセット完了 | 不正利用・クレデンシャルスタッフィングを調査 |
 
 ## 未実装と既知の制限

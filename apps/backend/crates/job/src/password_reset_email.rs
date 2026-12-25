@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apalis::prelude::{BoxDynError, Data, TaskSink};
+use apalis::prelude::{BoxDynError, Data, TaskId, TaskSink};
 use apalis_postgres::{Config, PgPool, PostgresStorage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -63,9 +63,27 @@ pub async fn enqueue(
         .map_err(|e| anyhow::anyhow!("push password reset job: {e}"))
 }
 
-pub async fn process(job: PasswordResetEmailJob, state: Data<JobState>) -> Result<(), BoxDynError> {
+/// リセットメールのジョブを処理する（トークン生成 → Redis に保存 → SMTP 送信）。
+///
+/// 世代はタスク ID から取る、ジョブを積んだ時刻（[`crate::verification_email::process`] と同じ）。
+/// より新しいジョブか管理者の発行のトークンが既にあれば、保存も送信もせずに成功で終える。
+pub async fn process(
+    job: PasswordResetEmailJob,
+    task_id: TaskId,
+    state: Data<JobState>,
+) -> Result<(), BoxDynError> {
     let token = generate_email_verification_token();
-    password_reset::store_token(&state.redis_client, job.user_id, &token).await?;
+    let stored = password_reset::store_token_at(
+        &state.redis_client,
+        job.user_id,
+        &token,
+        crate::enqueued_at_ms(&task_id)?,
+        &task_id.to_string(),
+    )
+    .await?;
+    if !stored {
+        return Ok(());
+    }
     password_reset_email_delivery::send_password_reset_email(
         &state.smtp_client,
         &job.email,

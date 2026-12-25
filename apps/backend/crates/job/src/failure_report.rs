@@ -2,11 +2,11 @@
 //!
 //! `.enable_tracing()` の `task.failed` は試行のたびに ERROR で出るうえ、エラー文に SMTP の
 //! 応答などジョブの宛先が混ざるので Sentry へ送らない（`backend::observability`）。
-//! 代わりにこのレイヤーが、ジョブが Killed になる試行の失敗を 1 件だけ送る。
+//! 代わりにこのレイヤーが、試行を使い切る最後の失敗を 1 件だけ送る。
 //!
-//! `.retry()` の外側には置けない。リトライを内側で回すので、外側には最後の結果しか戻らず、
-//! 途中の試行を見分けられない。リトライの方針は `job::retry_policy`（`max_attempts` で打ち切る）で、
-//! 打ち切った後は同じタスクが通らないが、プロセスの落ちや行の取り直しで同じタスクが再び通りうる。
+//! 失敗した行は `job::RetryDelayLayer` が `run_at` をずらし、`max_attempts` に達するまで取り直される。
+//! 試行のたびにこのレイヤーを通るので、試行の番号で最後の 1 回を見分ける。使い切った後は同じタスクが
+//! 通らないが、結果を記録する前にプロセスが落ちると、同じタスクが再び通りうる。
 //! 報告済みのタスク ID を覚えて 1 タスク 1 件に絞る（プロセスとワーカーの世代をまたぐ重複は除かない）。
 //!
 //! 送るのはキュー名・タスク ID・試行回数だけで、ジョブの引数もエラー文も載せない。
@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 use apalis::prelude::Task;
 use tower::{Layer, Service};
 
-/// ワーカーの組み立てで `.retry(..)` の後に `.layer(..)` する（後に足したものが内側になる）。
+/// ワーカーの組み立てで [`crate::RetryDelayLayer`] の後に `.layer(..)` する（後に足したものが内側になる）。
 #[derive(Clone, Debug)]
 pub struct JobFailureReportLayer {
     queue: &'static str,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use apalis::prelude::{BoxDynError, Data, TaskSink};
+use apalis::prelude::{BoxDynError, Data, TaskId, TaskSink};
 use apalis_postgres::{Config, PgPool, PostgresStorage};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -67,12 +67,13 @@ pub async fn enqueue(
 
 /// 認証メールジョブを処理する（トークン生成 → Redis に保存 → SMTP 送信）。
 ///
-/// トークンと発行世代（`issued_at`）はワーカー内で生成し、Redis のみに保持する。
-/// 再送などでより新しい `issued_at` が既に Redis にある場合はトークン保存と送信を
-/// スキップし、古いジョブの Apalis リトライが最新リンクを無効化しないようにする。
+/// トークンはワーカー内で生成し、Redis のみに保持する。世代はタスク ID（ULID）から取る、
+/// ジョブを積んだ時刻で、試行をまたいで変わらない。再送などでより新しい世代が既に Redis にある
+/// 場合はトークン保存と送信をスキップし、古いジョブの遅れた試行が最新リンクを無効化しないようにする。
 ///
 /// # Arguments
 /// * `job` - 送信対象のユーザー ID・メールアドレス
+/// * `task_id` - ジョブのタスク ID
 /// * `state` - DB / Redis / SMTP などを含むアプリ状態
 ///
 /// # Returns
@@ -80,14 +81,23 @@ pub async fn enqueue(
 ///
 /// # Errors
 /// * Redis・SMTP など下位処理の失敗（Apalis がリトライする）
-pub async fn process(job: VerificationEmailJob, state: Data<JobState>) -> Result<(), BoxDynError> {
+pub async fn process(
+    job: VerificationEmailJob,
+    task_id: TaskId,
+    state: Data<JobState>,
+) -> Result<(), BoxDynError> {
     let token = generate_email_verification_token();
-    let issued_at = chrono::Utc::now().timestamp_millis() as u64;
-    let stored =
-        email_verification::store_token(&state.redis_client, job.user_id, &token, issued_at)
-            .await?;
+    let issued_at = crate::enqueued_at_ms(&task_id)?;
+    let stored = email_verification::store_token(
+        &state.redis_client,
+        job.user_id,
+        &token,
+        issued_at,
+        &task_id.to_string(),
+    )
+    .await?;
     if !stored {
-        // 再送などでより新しい世代が既に Redis にある。旧ジョブのリトライは送信しない。
+        // 再送などでより新しい世代が既に Redis にある。旧ジョブの試行は送信しない。
         return Ok(());
     }
     verification_email_delivery::send_verification_email(

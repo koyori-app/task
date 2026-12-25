@@ -119,10 +119,11 @@ OAuth のみで登録した利用者（`password_hash IS NULL`）はこのエン
 |---|---|---|
 | `pw_reset:t:{token}` | `user_id` の文字列 | `TOKEN_TTL_SECS`（30 分） |
 | `pw_reset:u:{user_id}` | `token` の文字列 | `TOKEN_TTL_SECS`（30 分） |
+| `pw_reset:gen:{user_id}` | トークンの世代（ジョブを積んだ時刻とタスク ID） | `TOKEN_TTL_SECS`（30 分） |
 | `pw_reset:rl:{email}` | `"1"`。存在するだけで意味がある | `RATE_LIMIT_SECS`（60 秒） |
 
 - `t:` / `u:` の組はメール認証（`email_verify:`）と同じ双方向の対応付けである
-- 同じ利用者への二重発行では Lua スクリプトで旧トークンを原子的に無効化する
+- 同じ利用者への二重発行では Lua スクリプトで旧トークンを原子的に無効化する。`gen:` の世代が新しいトークンがあれば、古いジョブの試行は何も書かず、送らない
 - `rl:` のキーで送信レートをメールアドレス単位に制限する。メールアドレスは小文字変換と前後の空白の除去で正規化する
 
 `service::password_reset` の関数は次のとおりである。
@@ -136,7 +137,7 @@ OAuth のみで登録した利用者（`password_hash IS NULL`）はこのエン
 
 ### リセットメール
 
-メール認証の `VerificationEmailJob` と同じ Apalis のジョブキューの構造で、`PasswordResetEmailJob` を実装している。キュー名は `password_reset_email` で、最大 8 回再試行する。
+メール認証の `VerificationEmailJob` と同じ Apalis のジョブキューの構造で、`PasswordResetEmailJob` を実装している。キュー名は `password_reset_email` で、間隔を空けて最大 5 回試行する。
 
 メール本文のテキスト部分は次のとおりで、同じリンクを持つ HTML 部分も送る。リンクの基底は `EMAIL_VERIFICATION_APP_URL` である。
 
