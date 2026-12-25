@@ -7,6 +7,7 @@ import {
   isSessionRejected,
   meRetry,
   publicViewActive,
+  redirectToSignIn,
   sessionExpired,
   sessionExpiredMiddleware,
   sessionRedirectHeld,
@@ -67,6 +68,18 @@ describe('sessionExpiredMiddleware', () => {
     vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
     expect(sessionRedirectOnHold.value).toBe(false);
     expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/signin');
+    release();
+  });
+
+  it('予約が既にあれば、行き先だけを後の呼び出しのものに替える', async () => {
+    let held = true;
+    const release = holdSessionRedirect(() => held);
+    await clientReturning(401, 'unauthorized').GET('/v1/tenants');
+    // /me が半認証（403）と分かった後の useAuthSession の予約
+    redirectToSignIn(() => '/auth/2fa', 0);
+    held = false;
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/auth/2fa');
     release();
   });
 

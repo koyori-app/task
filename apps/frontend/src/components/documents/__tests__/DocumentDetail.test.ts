@@ -540,6 +540,27 @@ describe('DocumentDetail 共同編集', () => {
     expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
   });
 
+  // セッション切れの間にタブへ戻ると、本文とルートフォルダの取り直しが 401 になる
+  it('編集中の本文とルートフォルダの取り直しに失敗しても、エディタを残す', async () => {
+    queryClient.setDefaultOptions({ queries: { retry: false } });
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const original = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: Request | string, init?: RequestInit) => {
+      const path = typeof input === 'string' ? '' : new URL(input.url).pathname;
+      if (path.endsWith('/content') || path.endsWith('/drive/folders')) {
+        return Response.json({ message: 'x' }, { status: 401 });
+      }
+      return original(input, init);
+    });
+    await queryClient.refetchQueries();
+    await flushPromises();
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="load-error"]').exists()).toBe(false);
+    expect(wrapper.text()).not.toContain('ドキュメントが見つかりません');
+  });
+
   it('編集中のメタデータの取り直しに失敗したら知らせ、その場の再試行で更新日時を直す', async () => {
     const wrapper = mountDetail();
     await flushPromises();
