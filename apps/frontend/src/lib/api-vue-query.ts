@@ -34,8 +34,64 @@ export const SESSION_EXPIRED_REDIRECT_DELAY_MS = 2_000;
 /** 操作中の 401 でセッション切れを検知したか。レイアウトが「セッションが切れました」を出す。 */
 export const sessionExpired = ref(false);
 
+/** /signin への移動を、未保存を持つ画面が止めている間だけ真。レイアウトが文言を出し分ける。 */
+export const sessionRedirectOnHold = ref(false);
+
+const sessionRedirectHolds = new Set<() => boolean>();
+// 移動の予約はこの 1 つだけ。ミドルウェアも useAuthSession も redirectToSignIn を通す
+let sessionRedirectTimer: ReturnType<typeof setTimeout> | undefined;
+let sessionRedirectUrl: () => string = () => '/signin';
+
 /**
- * 操作中の API が「セッションが無い」401 を返したら、表示を出して /signin へ送る。
+ * セッション切れの /signin への自動の移動を、`hold` が真を返す間は止める。返り値で登録を外す。
+ * 未保存を持ち、サインインし直せば保存できる画面（共同編集）が、mount から unmount まで登録する。
+ */
+export function holdSessionRedirect(hold: () => boolean): () => void {
+  sessionRedirectHolds.add(hold);
+  return () => {
+    sessionRedirectHolds.delete(hold);
+  };
+}
+
+/** 移動を止める画面が今あるか。 */
+export function sessionRedirectHeld(): boolean {
+  return [...sessionRedirectHolds].some((hold) => hold());
+}
+
+/**
+ * セッション切れを表示し、`delay` ms 後に `url()` へ移動する。止める画面がある間は
+ * 移動せずに見直しを続ける。予約が既にあれば足さず、行き先だけを後の呼び出しのものに替える
+ * （共同編集の 401 の後で /me が半認証と分かれば、/signin でなく 2FA の画面へ送る）。
+ */
+export function redirectToSignIn(url: () => string, delay: number): void {
+  sessionExpired.value = true;
+  sessionRedirectOnHold.value = sessionRedirectHeld();
+  sessionRedirectUrl = url;
+  if (sessionRedirectTimer !== undefined) return;
+  const check = () => {
+    sessionRedirectTimer = undefined;
+    if (!sessionExpired.value) return;
+    sessionRedirectOnHold.value = sessionRedirectHeld();
+    if (sessionRedirectOnHold.value) {
+      sessionRedirectTimer = setTimeout(check, SESSION_EXPIRED_REDIRECT_DELAY_MS);
+      return;
+    }
+    window.location.assign(sessionRedirectUrl());
+  };
+  sessionRedirectTimer = setTimeout(check, delay);
+}
+
+/** 認証の通った応答を見た。セッション切れの表示を戻し、予約した移動を取り消す。 */
+export function sessionRestored(): void {
+  clearTimeout(sessionRedirectTimer);
+  sessionRedirectTimer = undefined;
+  sessionRedirectOnHold.value = false;
+  sessionExpired.value = false;
+}
+
+/**
+ * 操作中の API が「セッションが無い」401 を返したら、表示を出して /signin へ送る
+ * （未保存を持つ画面が止めている間は送らない）。
  * ログイン失敗（invalid-credentials / invalid-2fa-code）や、/me 自身（useAuthSession が扱う）は
  * 本文で区別して対象外にする。
  */
@@ -51,8 +107,7 @@ export const sessionExpiredMiddleware: Middleware = {
     if (typeof window === 'undefined' || sessionExpired.value) return undefined;
     // /auth/2fa は 401 を自分で「セッション切れ」として見せる
     if (['/signin', '/signup', '/auth/2fa'].includes(window.location.pathname)) return undefined;
-    sessionExpired.value = true;
-    setTimeout(() => window.location.assign('/signin'), SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    redirectToSignIn(() => '/signin', SESSION_EXPIRED_REDIRECT_DELAY_MS);
     return undefined;
   },
 };

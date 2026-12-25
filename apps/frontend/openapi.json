@@ -11110,6 +11110,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
@@ -11152,19 +11162,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11242,6 +11244,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -11294,19 +11306,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11395,6 +11399,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -11440,19 +11454,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11666,6 +11672,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -11718,19 +11734,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }
@@ -11819,6 +11827,16 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "X-Collab-User",
+            "in": "header",
+            "description": "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403",
+            "required": false,
+            "schema": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
           }
         ],
         "requestBody": {
@@ -11871,19 +11889,11 @@
             }
           },
           "403": {
-            "description": "この操作は許可されていません",
+            "description": "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "description": "API 共通のエラー応答ボディ。",
-                  "required": ["message"],
-                  "properties": {
-                    "message": {
-                      "type": "string",
-                      "example": "internal-error"
-                    }
-                  }
+                  "$ref": "#/components/schemas/ServerError"
                 }
               }
             }

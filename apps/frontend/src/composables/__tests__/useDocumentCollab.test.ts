@@ -1,13 +1,23 @@
+import { mount } from '@vue/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { defineComponent, ref } from 'vue';
 import * as Y from 'yjs';
 
 import { toInitialState, toMarkdown } from '@/lib/documents/editor/codec';
 import { SCHEMA_VERSION } from '@/lib/documents/editor/schema';
 import {
+  holdSessionRedirect,
+  redirectToSignIn,
+  sessionExpired,
+  sessionRedirectOnHold,
+  sessionRestored,
+} from '@/lib/api-vue-query';
+import {
   createCollabSession,
   fitsKeepalive,
   fromBase64,
   toBase64,
+  useDocumentCollab,
   type CollabSession,
 } from '../useDocumentCollab';
 
@@ -59,7 +69,7 @@ class FakeEventSource {
   }
 }
 
-type Route = 'get' | 'init' | 'updates' | 'awareness' | 'flush' | 'content';
+type Route = 'get' | 'init' | 'updates' | 'awareness' | 'flush' | 'content' | 'me';
 
 /** 通信を打ち切られたら、本物の fetch と同じく失敗にする */
 function abortable(held: Promise<void> | undefined, signal: AbortSignal) {
@@ -82,7 +92,13 @@ class FakeServer {
   flushedSeq = 0;
   body = 'hello\n';
   sources: FakeEventSource[] = [];
-  calls: { route: Route; body: unknown }[] = [];
+  calls: { route: Route; body: unknown; user: string | null }[] = [];
+  /** 今の Cookie の利用者。null なら比べない（セッションごとに別のブラウザとして扱う） */
+  cookie: string | null = null;
+  /** 文書を書けない利用者 */
+  forbidden = new Set<string>();
+  /** `X-Collab-User` を付けずに届いた共同編集の要求（付け忘れの回帰ガード。afterEach で見る） */
+  unclaimed: Route[] = [];
   /** 次の要求の応答を差し替える（null は通信の失敗。message を見る試験は物で渡す） */
   overrides = new Map<Route, (number | null | { status: number; message: string })[]>();
   /** 経路ごとの応答までの時間（ms）。待った後で overrides と epoch を見る */
@@ -134,6 +150,7 @@ class FakeServer {
 
   route(request: Request): Route {
     const path = new URL(request.url).pathname;
+    if (path.endsWith('/auth/me')) return 'me';
     if (path.endsWith('/content')) return 'content';
     if (path.endsWith('/collab/updates')) return 'updates';
     if (path.endsWith('/collab/awareness')) return 'awareness';
@@ -153,7 +170,10 @@ class FakeServer {
 
   private async respond(request: Request, route: Route): Promise<Response> {
     const body = request.method === 'POST' ? await request.json() : null;
-    this.calls.push({ route, body });
+    const user = request.headers.get('X-Collab-User');
+    const collab = route !== 'me' && route !== 'content';
+    if (collab && !user) this.unclaimed.push(route);
+    this.calls.push({ route, body, user });
     const delay = this.latency.get(route);
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
     const held = this.held.get(route);
@@ -170,7 +190,18 @@ class FakeServer {
         return Response.json({ message }, { status });
       }
     }
+    if (collab && this.cookie) {
+      // 本物と同じく、利用者の照合は認可より先
+      if (user && user !== this.cookie) {
+        return Response.json({ message: 'collab-user-mismatch' }, { status: 403 });
+      }
+      if (this.forbidden.has(this.cookie)) {
+        return Response.json({ message: 'forbidden' }, { status: 403 });
+      }
+    }
     switch (route) {
+      case 'me':
+        return Response.json({ id: this.cookie ?? 'user-1' });
       case 'content':
         // 本番の Cloudflare は圧縮時に ETag を弱める。init はこれでなく GET の JSON の etag を送る
         return new Response(this.body, { headers: { ETag: 'W/"e0"' } });
@@ -304,6 +335,7 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const session of sessions.splice(0)) session.dispose();
+  expect(server.unclaimed).toEqual([]);
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -631,6 +663,312 @@ describe('createCollabSession', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(session.snapshot.status).toBe(expected);
     expect(server.sources).toHaveLength(0);
+    // もう送らないので「保存中…」を出さず、/signin への移動も止めない
+    expect(session.snapshot.saveState).toBe('unsaved');
+    expect(session.hasUnsaved()).toBe(true);
+    expect(session.awaitingSave()).toBe(false);
+  });
+
+  describe('401（セッション切れ）', () => {
+    const UNAUTHORIZED = { status: 401, message: 'unauthorized' };
+    let assignSpy: ReturnType<typeof vi.spyOn>;
+    let release: (() => void) | undefined;
+
+    beforeEach(() => {
+      sessionRestored();
+      assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      release?.();
+      release = undefined;
+      sessionRestored();
+      assignSpy.mockRestore();
+    });
+
+    /** DocumentDetail と同じく、保存できる未保存がある間は /signin への移動を止める */
+    function hold(session: CollabSession) {
+      release = holdSessionRedirect(() => session.awaitingSave());
+    }
+
+    it.each(['updates', 'flush', 'get'] as const)(
+      '%s の 401 は signed-out にして送信待ちを残し、次に通ったら送る',
+      async (route) => {
+        const { session } = open();
+        hold(session);
+        await session.start();
+        await connectLast();
+        server.overrides.set(route, [UNAUTHORIZED]);
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+        if (route === 'get') {
+          // 更新は受理済みで、flush の前の状態の取り直し（SSE のつなぎ直し）が 401 になる
+          server.sources[0]!.drop();
+          server.sources[0]!.open();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+
+        expect(session.snapshot.status).toBe('signed-out');
+        expect(session.snapshot.saveState).toBe('unsaved');
+        expect(session.hasUnsaved()).toBe(true);
+        expect(session.awaitingSave()).toBe(true);
+        expect(server.sources).toHaveLength(1);
+        expect(sessionExpired.value).toBe(true);
+        expect(sessionRedirectOnHold.value).toBe(true);
+        expect(server.body).not.toContain('x');
+
+        // 別のタブでサインインし直した後の送り直しが通る
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(session.snapshot.status).toBe('synced');
+        expect(session.snapshot.saveState).toBe('saved');
+        expect(server.body).toContain('x');
+        expect(sessionExpired.value).toBe(false);
+        expect(sessionRedirectOnHold.value).toBe(false);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(assignSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    // 別のタブでパスワードまで入れると、2FA のコードを入れるまで Cookie は半認証で、どの API も 403 を返す
+    it.each(['updates', 'flush'] as const)(
+      '2FA の途中の %s の 403（/me も 403）では止まらず、2FA が済んだら送る',
+      async (route) => {
+        const { session } = open();
+        hold(session);
+        await session.start();
+        await connectLast();
+        server.overrides.set(route, [UNAUTHORIZED, 403, 403]);
+        server.overrides.set('me', [403, 403]);
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+        expect(session.snapshot.status).toBe('signed-out');
+
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(session.snapshot.status).toBe('signed-out');
+        expect(session.awaitingSave()).toBe(true);
+        expect(sessionExpired.value).toBe(true);
+        expect(server.body).not.toContain('x');
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(server.routes('me')).toHaveLength(2);
+        expect(session.snapshot.status).toBe('synced');
+        expect(session.snapshot.saveState).toBe('saved');
+        expect(server.body).toContain('x');
+        expect(sessionExpired.value).toBe(false);
+        expect(assignSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('401 が続く間は、間隔を空けて送り直し続け、/signin へ移動しない', async () => {
+      const { session } = open();
+      hold(session);
+      await session.start();
+      await connectLast();
+      server.overrides.set('updates', [UNAUTHORIZED, UNAUTHORIZED, UNAUTHORIZED]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(server.routes('updates')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(server.routes('updates')).toHaveLength(2);
+      expect(session.snapshot.status).toBe('signed-out');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(server.routes('updates')).toHaveLength(3);
+      expect(session.snapshot.status).toBe('signed-out');
+      expect(session.awaitingSave()).toBe(true);
+      expect(assignSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(server.routes('updates')).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(server.body).toContain('x');
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('通信の失敗に替わったら offline に戻し、401 に戻れば signed-out にする', async () => {
+      const { session } = open();
+      hold(session);
+      await session.start();
+      await connectLast();
+      server.overrides.set('updates', [UNAUTHORIZED, 503, UNAUTHORIZED]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('signed-out');
+      // 5xx はセッションの有無を示さないので、表示は変えない
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(session.snapshot.status).toBe('signed-out');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(session.snapshot.status).toBe('signed-out');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(session.snapshot.status).toBe('synced');
+    });
+
+    // /me などの別の API が先に 401 を受け、共同編集の次の通信の前にサインインが済んだ場合
+    it('共同編集が 401 を見ていなくても、通った応答で共通のセッション切れを戻す', async () => {
+      const { session } = open();
+      hold(session);
+      await session.start();
+      await connectLast();
+      type(session, 'x');
+      redirectToSignIn(() => '/signin', 2000);
+      expect(sessionExpired.value).toBe(true);
+      expect(sessionRedirectOnHold.value).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessionExpired.value).toBe(false);
+      // 未保存が無くなった後も、有効なセッションのまま /signin へ移らない
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(session.hasUnsaved()).toBe(false);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('最初の取得の 401 は未保存が無いので、/signin への移動を止めない', async () => {
+      server.overrides.set('get', [UNAUTHORIZED, UNAUTHORIZED, UNAUTHORIZED]);
+      const { session } = open();
+      hold(session);
+      void session.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('connecting');
+      expect(session.awaitingSave()).toBe(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/signin');
+    });
+  });
+
+  describe('別のアカウントでサインインし直した', () => {
+    let assignSpy: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+      sessionRestored();
+      assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      sessionRestored();
+      assignSpy.mockRestore();
+    });
+
+    function expectWaiting(session: CollabSession) {
+      expect(session.snapshot.status).toBe('other-account');
+      expect(session.snapshot.saveState).toBe('unsaved');
+      expect(session.hasUnsaved()).toBe(true);
+      expect(session.awaitingSave()).toBe(true);
+      expect(server.body).not.toContain('x');
+    }
+
+    it.each(['updates', 'flush', 'get'] as const)(
+      '401 の後に別のアカウントになると、%s を送らず other-account で待ち、元のアカウントに戻ると送る',
+      async (route) => {
+        const { session } = open();
+        const release = holdSessionRedirect(() => session.awaitingSave());
+        await session.start();
+        await connectLast();
+        server.overrides.set(route, [{ status: 401, message: 'unauthorized' }]);
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+        if (route === 'get') {
+          server.sources[0]!.drop();
+          server.sources[0]!.open();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(session.snapshot.status).toBe('signed-out');
+        expect(sessionExpired.value).toBe(true);
+        const accepted = server.seq;
+
+        // 別のタブで、別のアカウントでサインインした
+        server.cookie = 'user-b';
+        await vi.advanceTimersByTimeAsync(5000);
+        expectWaiting(session);
+        expect(server.seq).toBe(accepted);
+        expect(server.flushedSeq).toBe(0);
+        // 認証は通っているので、セッション切れの帯と /signin への移動の予約は取り消す
+        expect(sessionExpired.value).toBe(false);
+        expect(sessionRedirectOnHold.value).toBe(false);
+
+        server.cookie = 'user-a';
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(session.snapshot.status).toBe('synced');
+        expect(session.snapshot.saveState).toBe('saved');
+        expect(server.body).toContain('x');
+        expect(assignSpy).not.toHaveBeenCalled();
+        release();
+      },
+    );
+
+    // /me が古いまま開くと、最初の GET から断られる。知らせないと画面が /me を取り直せない
+    it('最初の取得で断られても other-account にする', async () => {
+      server.cookie = 'user-b';
+      const { session } = open();
+      void session.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('other-account');
+      expect(session.hasUnsaved()).toBe(false);
+    });
+
+    // 別のタブでログアウトして別のアカウントでログインすると、このタブは 401 を 1 回も見ない
+    it('401 を挟まずにアカウントが替わっても、送信待ちを送らない', async () => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.cookie = 'user-b';
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(5000);
+      expectWaiting(session);
+      expect(server.routes('updates').length).toBeGreaterThan(1);
+      expect(server.updates).toHaveLength(0);
+
+      server.cookie = 'user-a';
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(server.body).toContain('x');
+    });
+
+    it('別のアカウントの間に離れても、送信待ちは受理されない', async () => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.cookie = 'user-b';
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      const sent = server.routes('updates').length;
+      session.leave();
+      await vi.advanceTimersByTimeAsync(0);
+      // 離脱時の送信にも、セッションを作った利用者が付く
+      expect(server.routes('updates')).toHaveLength(sent + 1);
+      expect(server.routes('updates').at(-1)!.user).toBe('user-a');
+      expect(server.updates).toHaveLength(0);
+      expect(server.seq).toBe(0);
+      expectWaiting(session);
+    });
+
+    it('替わった先のアカウントが文書を書けなくても、終わりの状態にならない', async () => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.cookie = 'user-b';
+      server.forbidden.add('user-b');
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(5000);
+      expectWaiting(session);
+
+      server.cookie = 'user-a';
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(server.body).toContain('x');
+    });
+
+    // 対照: 利用者が合っている 403 は、今までどおり権限の喪失
+    it('同じアカウントが文書を書けなくなったら forbidden で止まる', async () => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.cookie = 'user-a';
+      server.forbidden.add('user-a');
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('forbidden');
+      expect(session.awaitingSave()).toBe(false);
+    });
   });
 
   it('flush の 413 は保存容量の超過として出し、編集は続けられる', async () => {
@@ -1946,5 +2284,83 @@ describe('createCollabSession', () => {
     expect(paragraphText(a)).toContain('from B');
     await vi.advanceTimersByTimeAsync(200);
     expect(a.snapshot.participants.map((p) => p.name).sort()).toEqual(['user-a', 'user-b']);
+  });
+});
+
+describe('useDocumentCollab', () => {
+  async function mountCollab() {
+    vi.stubGlobal(
+      'EventSource',
+      class extends FakeEventSource {
+        constructor(url: string) {
+          super(url, server);
+        }
+      },
+    );
+    const user = ref({ id: 'user-a', name: 'A' });
+    let collab!: ReturnType<typeof useDocumentCollab>;
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          collab = useDocumentCollab({
+            tenantId: 'tenant-1',
+            fileId: 'file-1',
+            enabled: true,
+            user,
+            schemaVersion: SCHEMA_VERSION,
+            loadCodec: async () => codec,
+          });
+          return () => null;
+        },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await connectLast();
+    expect(collab.state.value!.status).toBe('synced');
+    return { user, collab, wrapper };
+  }
+
+  it('利用者が替わったとき、未保存が無ければ新しい利用者で開き直す', async () => {
+    const { user, collab, wrapper } = await mountCollab();
+    const before = collab.state.value!.doc;
+    const generation = collab.state.value!.generation;
+    server.cookie = 'user-b';
+    user.value = { id: 'user-b', name: 'B' };
+    await vi.advanceTimersByTimeAsync(0);
+    await connectLast();
+    expect(collab.state.value!.doc).not.toBe(before);
+    // エディタは generation を key に作り直す。同じ値だと破棄済みの文書を掴んだまま残る
+    expect(collab.state.value!.generation).not.toBe(generation);
+    expect(collab.state.value!.status).toBe('synced');
+    expect(server.routes('get').at(-1)!.user).toBe('user-b');
+    wrapper.unmount();
+  });
+
+  it('利用者が替わったとき、未保存があれば元の利用者のまま待つ', async () => {
+    const { user, collab, wrapper } = await mountCollab();
+    const doc = collab.state.value!.doc;
+    server.cookie = 'user-b';
+    const paragraph = new Y.XmlElement('paragraph');
+    paragraph.insert(0, [new Y.XmlText('x')]);
+    doc.getXmlFragment('default').push([paragraph]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(collab.state.value!.status).toBe('other-account');
+
+    user.value = { id: 'user-b', name: 'B' };
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(collab.state.value!.doc).toBe(doc);
+    expect(collab.state.value!.status).toBe('other-account');
+    expect(collab.hasUnsaved()).toBe(true);
+    expect(server.calls.every((call) => call.user !== 'user-b')).toBe(true);
+    expect(server.updates).toHaveLength(0);
+
+    // 元の利用者に戻れば送り切る
+    server.cookie = 'user-a';
+    user.value = { id: 'user-a', name: 'A' };
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(collab.state.value!.doc).toBe(doc);
+    expect(collab.state.value!.status).toBe('synced');
+    expect(server.body).toContain('x');
+    wrapper.unmount();
   });
 });

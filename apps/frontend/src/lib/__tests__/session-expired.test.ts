@@ -2,10 +2,15 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import createFetchClient from 'openapi-fetch';
 import type { paths } from '@/generated/api';
 import {
+  holdSessionRedirect,
   isSessionRejected,
   meRetry,
+  redirectToSignIn,
   sessionExpired,
   sessionExpiredMiddleware,
+  sessionRedirectHeld,
+  sessionRedirectOnHold,
+  sessionRestored,
   SESSION_EXPIRED_REDIRECT_DELAY_MS,
 } from '../api-vue-query';
 
@@ -27,11 +32,12 @@ describe('sessionExpiredMiddleware', () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
-    sessionExpired.value = false;
+    sessionRestored();
     assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
   });
 
   afterEach(() => {
+    sessionRestored();
     vi.useRealTimers();
     assignSpy.mockRestore();
     window.history.replaceState(null, '', '/');
@@ -43,6 +49,73 @@ describe('sessionExpiredMiddleware', () => {
     expect(assignSpy).not.toHaveBeenCalled();
     vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
     expect(assignSpy).toHaveBeenCalledWith('/signin');
+  });
+
+  it('未保存を持つ画面が止めている間は移動せず、止めなくなった次の見直しで移動する', async () => {
+    let held = true;
+    const release = holdSessionRedirect(() => held);
+    await clientReturning(401, 'unauthorized').GET('/v1/tenants');
+    expect(sessionRedirectOnHold.value).toBe(true);
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS * 5);
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(sessionExpired.value).toBe(true);
+    expect(sessionRedirectOnHold.value).toBe(true);
+
+    held = false;
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    expect(sessionRedirectOnHold.value).toBe(false);
+    expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/signin');
+    release();
+  });
+
+  it('予約が既にあれば、行き先だけを後の呼び出しのものに替える', async () => {
+    let held = true;
+    const release = holdSessionRedirect(() => held);
+    await clientReturning(401, 'unauthorized').GET('/v1/tenants');
+    // /me が半認証（403）と分かった後の useAuthSession の予約
+    redirectToSignIn(() => '/auth/2fa', 0);
+    held = false;
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/auth/2fa');
+    release();
+  });
+
+  it('止めている間にセッションが戻ったら、表示を戻して移動しない。次の 401 でまた予約できる', async () => {
+    const release = holdSessionRedirect(() => true);
+    await clientReturning(401, 'unauthorized').GET('/v1/tenants');
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
+
+    sessionRestored();
+    expect(sessionExpired.value).toBe(false);
+    expect(sessionRedirectOnHold.value).toBe(false);
+    release();
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS * 5);
+    expect(assignSpy).not.toHaveBeenCalled();
+
+    await clientReturning(401, 'unauthorized').GET('/v1/tenants');
+    expect(sessionExpired.value).toBe(true);
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/signin');
+  });
+
+  it('外した後は止めない', async () => {
+    const release = holdSessionRedirect(() => true);
+    expect(sessionRedirectHeld()).toBe(true);
+    release();
+    expect(sessionRedirectHeld()).toBe(false);
+    await clientReturning(401, 'unauthorized').GET('/v1/tenants');
+    expect(sessionRedirectOnHold.value).toBe(false);
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    expect(assignSpy).toHaveBeenCalledWith('/signin');
+  });
+
+  it('401 が 2 回続いても、移動は 1 回', async () => {
+    const client = clientReturning(401, 'unauthorized');
+    await client.GET('/v1/tenants');
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS / 2);
+    await client.GET('/v1/tenants');
+    vi.advanceTimersByTime(SESSION_EXPIRED_REDIRECT_DELAY_MS * 5);
+    expect(assignSpy).toHaveBeenCalledTimes(1);
   });
 
   it.each(['invalid-credentials', 'invalid-2fa-code'])('ignores sign-in failure %s', async (m) => {

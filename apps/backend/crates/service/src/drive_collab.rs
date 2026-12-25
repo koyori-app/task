@@ -50,8 +50,11 @@ pub struct CollabState {
 /// flush でファイルへ書くと決まったときに、版へ移すもの
 #[derive(Debug, Clone)]
 pub struct FlushMark {
+    /// flush の seq までの更新を送った人
     pub editor_ids: Vec<Uuid>,
     pub revision_id: Option<Uuid>,
+    /// 版を作った後に行へ残す、seq より先の送り手（`editor_ids` の JSON）
+    pub rest: serde_json::Value,
 }
 
 /// SSE で流すイベント。`kind` がイベント名になる
@@ -100,8 +103,67 @@ fn merge(state: &[u8], updates: &[Vec<u8>]) -> Result<Vec<u8>, AppError> {
     Ok(txn.encode_state_as_update_v1(&StateVector::default()))
 }
 
-fn editor_ids(json: &serde_json::Value) -> Vec<Uuid> {
-    serde_json::from_value(json.clone()).unwrap_or_default()
+/// まだ版に移していない更新の送り手。`.1` から `.2` までの seq の更新が、すべて `.0` の人のもの
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct EditorRun(Uuid, i64, i64);
+
+// shortcut: flush が通らない文書で 64 回を超えて交互に書くと、まとめた後の部分 flush が
+// その人を実際より早い版にも載せる。厳密さが要るなら上限を上げる
+const MAX_EDITOR_RUNS: usize = 64;
+
+/// `editor_ids` の JSON を読む。古い形（UUID だけの配列）は、どの flush にも載る `(id, 0, 0)` にする
+fn parse_runs(json: &serde_json::Value) -> Vec<EditorRun> {
+    let Some(items) = json.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            serde_json::from_value::<EditorRun>(item.clone())
+                .ok()
+                .or_else(|| {
+                    serde_json::from_value::<Uuid>(item.clone())
+                        .ok()
+                        .map(|id| EditorRun(id, 0, 0))
+                })
+        })
+        .collect()
+}
+
+/// seq の更新の送り手を足す。同じ人の続きなら最後の run を伸ばす
+fn push_run(runs: &mut Vec<EditorRun>, user_id: Uuid, seq: i64) {
+    match runs.last_mut() {
+        Some(last) if last.0 == user_id && last.2 == seq - 1 => last.2 = seq,
+        _ => runs.push(EditorRun(user_id, seq, seq)),
+    }
+    if runs.len() > MAX_EDITOR_RUNS {
+        let mut merged: Vec<EditorRun> = Vec::new();
+        for run in runs.drain(..) {
+            match merged.iter_mut().find(|m| m.0 == run.0) {
+                Some(m) => {
+                    m.1 = m.1.min(run.1);
+                    m.2 = m.2.max(run.2);
+                }
+                None => merged.push(run),
+            }
+        }
+        *runs = merged;
+    }
+}
+
+/// seq までの本文に入っている送り手と、その先に残る run に分ける
+fn split_runs(runs: Vec<EditorRun>, seq: i64) -> (Vec<Uuid>, Vec<EditorRun>) {
+    let mut editors = Vec::new();
+    let mut rest = Vec::new();
+    for run in runs {
+        if run.1 <= seq && !editors.contains(&run.0) {
+            editors.push(run.0);
+        }
+        if run.2 > seq {
+            rest.push(EditorRun(run.0, run.1.max(seq + 1), run.2));
+        }
+    }
+    (editors, rest)
 }
 
 /// 版が低いクライアントは 409。高ければ行の版を上げる（返り値が真）
@@ -304,10 +366,8 @@ pub async fn append_update<C: ConnectionTrait>(
         return Err(AppError::ContentTooLarge);
     }
     let seq = row.seq + 1;
-    let mut editors = editor_ids(&row.editor_ids);
-    if !editors.contains(&user_id) {
-        editors.push(user_id);
-    }
+    let mut editors = parse_runs(&row.editor_ids);
+    push_run(&mut editors, user_id, seq);
     let pending = row.pending_bytes + update.len() as i64;
     drive_file_collab_updates::ActiveModel {
         file_id: Set(file_id),
@@ -361,9 +421,12 @@ pub async fn mark_flushed<C: ConnectionTrait>(
     if row.flushed_seq >= seq {
         return Ok(None);
     }
+    // 行の `editor_ids` はここでは書かない。版を作らない flush では編集者を残す
+    let (editor_ids, rest) = split_runs(parse_runs(&row.editor_ids), seq);
     let mark = FlushMark {
-        editor_ids: editor_ids(&row.editor_ids),
+        editor_ids,
         revision_id: row.revision_id,
+        rest: serde_json::json!(rest),
     };
     let mut active: drive_file_collab::ActiveModel = row.into();
     if raise {
@@ -473,15 +536,16 @@ pub async fn flushed_seq(
         .unwrap_or_default())
 }
 
-/// 版を作った・上書きした後に、貯めた編集者を空にして版を結ぶ
+/// 版を作った・上書きした後に、版へ移した編集者を外し（`rest` だけを残し）て版を結ぶ
 pub async fn after_revision<C: ConnectionTrait>(
     txn: &C,
     file_id: Uuid,
     revision_id: Uuid,
+    rest: serde_json::Value,
 ) -> Result<(), AppError> {
     drive_file_collab::ActiveModel {
         file_id: Set(file_id),
-        editor_ids: Set(serde_json::json!([])),
+        editor_ids: Set(rest),
         revision_id: Set(Some(revision_id)),
         ..Default::default()
     }
@@ -567,6 +631,70 @@ mod tests {
         );
         let back: CollabEvent = serde_json::from_str(r#"{"kind":"reset"}"#).unwrap();
         assert_eq!(back, CollabEvent::Reset);
+    }
+
+    #[test]
+    fn parse_runs_reads_the_old_shape_as_due_at_any_flush() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let runs = parse_runs(&serde_json::json!([a, b, 7, [a, 3, 4]]));
+        assert_eq!(
+            runs,
+            vec![EditorRun(a, 0, 0), EditorRun(b, 0, 0), EditorRun(a, 3, 4)]
+        );
+        for seq in [1, 100] {
+            let (editors, rest) = split_runs(parse_runs(&serde_json::json!([a, b])), seq);
+            assert_eq!(editors, vec![a, b]);
+            assert!(rest.is_empty());
+        }
+        assert!(parse_runs(&serde_json::json!(null)).is_empty());
+        // 書いた形をそのまま読み戻せる
+        let json = serde_json::json!(vec![EditorRun(a, 3, 4)]);
+        assert_eq!(json, serde_json::json!([[a, 3, 4]]));
+        assert_eq!(parse_runs(&json), vec![EditorRun(a, 3, 4)]);
+    }
+
+    #[test]
+    fn push_run_extends_the_same_sender_and_splits_on_another() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut runs = Vec::new();
+        push_run(&mut runs, a, 1);
+        push_run(&mut runs, a, 2);
+        push_run(&mut runs, b, 3);
+        push_run(&mut runs, a, 4);
+        assert_eq!(
+            runs,
+            vec![EditorRun(a, 1, 2), EditorRun(b, 3, 3), EditorRun(a, 4, 4)]
+        );
+    }
+
+    /// 上限ちょうどではまとめず、1 つ越えたときに人ごとの 1 つへまとめる
+    #[test]
+    fn push_run_merges_per_sender_past_the_limit() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut runs = Vec::new();
+        for seq in 1..=MAX_EDITOR_RUNS as i64 {
+            push_run(&mut runs, if seq % 2 == 1 { a } else { b }, seq);
+        }
+        assert_eq!(runs.len(), MAX_EDITOR_RUNS);
+        push_run(&mut runs, a, 65);
+        assert_eq!(runs, vec![EditorRun(a, 1, 65), EditorRun(b, 2, 64)]);
+    }
+
+    #[test]
+    fn split_runs_boundaries() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let runs = vec![EditorRun(a, 3, 5), EditorRun(b, 6, 6)];
+        let split = |seq| split_runs(runs.clone(), seq);
+        assert_eq!(split(2), (vec![], runs.clone()));
+        assert_eq!(
+            split(3),
+            (vec![a], vec![EditorRun(a, 4, 5), EditorRun(b, 6, 6)])
+        );
+        assert_eq!(split(5), (vec![a], vec![EditorRun(b, 6, 6)]));
+        assert_eq!(split(6), (vec![a, b], vec![]));
+        // 同じ人の run が 2 つ入っても 1 回だけ返す
+        let twice = vec![EditorRun(a, 1, 1), EditorRun(b, 2, 2), EditorRun(a, 3, 3)];
+        assert_eq!(split_runs(twice, 3), (vec![a, b], vec![]));
     }
 
     /// 入れて消した文字は畳んだ状態に残らない。残ると編集の総量で 8 MiB に届く

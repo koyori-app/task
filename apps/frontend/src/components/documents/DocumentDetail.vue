@@ -34,6 +34,7 @@ import {
   driveFileRevisionsQueryOptions,
   driveFileTasksQueryOptions,
   fetchClient,
+  holdSessionRedirect,
   projectRootFoldersQueryOptions,
   useAssignableUsersQuery,
   useMeQuery,
@@ -125,13 +126,13 @@ const isLoading = computed(
 );
 // 404 だけを「見つかりません」にし、5xx・通信断は失敗（再試行つき）として分ける
 const isMetaNotFound = computed(() => isNotFoundError(metaQuery.error.value));
-// メタデータは編集中にも取り直す。その失敗では、手元の値を残して編集中の画面を替えない
+// どれも編集中に取り直す（セッション切れの間は 401 になる）。その失敗では、手元の値を残して編集中の画面を替えない
 const isError = computed(
   () =>
-    rootQuery.isError.value ||
+    rootQuery.isLoadingError.value ||
     metaQuery.isLoadingError.value ||
     isMetaNotFound.value ||
-    contentQuery.isError.value,
+    contentQuery.isLoadingError.value,
 );
 function retryFailed() {
   if (rootQuery.isError.value) void rootQuery.refetch();
@@ -145,7 +146,8 @@ const rootId = computed(() => rootQuery.data.value?.[0]?.id ?? null);
 const isNotFound = computed(
   () =>
     !!meta.value &&
-    rootQuery.isSuccess.value &&
+    // 取り直しに失敗しても、手元の一覧で判定を続ける
+    rootQuery.data.value !== undefined &&
     (!rootId.value || meta.value.folder_id !== rootId.value || !isDocumentFile(meta.value)),
 );
 
@@ -202,8 +204,11 @@ const status = computed(() => session.value?.status ?? 'connecting');
 
 /** 一度 synced になったら、切れても（offline・forbidden など）エディタを残す */
 const everSynced = ref(false);
-watch(status, (value) => {
+watch(status, (value, previous) => {
   if (value === 'synced') everSynced.value = true;
+  // 401 を挟まずに利用者が替わると /me が古いままなので、取り直す。未保存が無ければ、
+  // 替わった利用者で共同編集を開き直す。元の利用者に戻った後も、取り直した /me を元に戻す
+  if (value === 'other-account' || previous === 'other-account') void meQuery.refetch();
 });
 const showEditor = computed(
   () =>
@@ -238,6 +243,9 @@ const SAVE_LABELS = {
 } as const;
 const STATUS_MESSAGES: Partial<Record<string, string>> = {
   offline: '接続が切れています。つながり次第保存します',
+  'signed-out': 'セッションが切れています。サインインし直すと保存します',
+  'other-account':
+    '別のアカウントでサインインしています。この文書を開いたときのアカウントでサインインし直すと、未保存の変更を保存します',
   forbidden: 'このドキュメントを編集できなくなりました',
   gone: 'このドキュメントは削除されました',
   'too-large': 'このドキュメントは大きすぎて共同編集できません',
@@ -345,11 +353,13 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
 // クライアント遷移（リンク）は beforeunload を通らないので、捕捉段階でリンクの
 // クリックを止める。shortcut: ブラウザの戻る（popstate）は止めない。必要になったら
 // vike の遷移フックで扱う。編集中の本文のリンク（タスク参照を除く）と本文の外部リンクは
-// 新しいタブで開くので聞かない
+// 新しいタブで開くので聞かない。`target="_blank"` のリンク（セッション切れの帯のサインイン）も
+// このタブを離れないので聞かない
 function onLinkClick(event: MouseEvent) {
   if (!hasUnsaved()) return;
   const anchor = (event.target as Element | null)?.closest?.<HTMLElement>('a[href]');
   if (!anchor) return;
+  if (anchor.getAttribute('target') === '_blank') return;
   if (anchor.isContentEditable && !anchor.classList.contains(EDITOR_TASK_REF_CLASS)) return;
   const external = classifyLink(anchor.getAttribute('href')!, location.href)?.kind === 'external';
   if (external && anchor.closest(`.${KFM_CONTENT_CLASS}`)) return;
@@ -358,12 +368,17 @@ function onLinkClick(event: MouseEvent) {
   event.stopPropagation();
 }
 
+// 未保存があり、まだ保存できる間は、セッション切れの /signin への自動の移動を止める。
+// 別のタブでサインインし直せば、送り直しがそのまま通る
+let releaseSessionRedirect: (() => void) | undefined;
 onMounted(() => {
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('beforeunload', onBeforeUnload);
   window.addEventListener('click', onLinkClick, true);
+  releaseSessionRedirect = holdSessionRedirect(() => bodyUploading.value || collab.awaitingSave());
 });
 onBeforeUnmount(() => {
+  releaseSessionRedirect?.();
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('beforeunload', onBeforeUnload);
   window.removeEventListener('click', onLinkClick, true);
