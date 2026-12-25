@@ -205,7 +205,9 @@ class FakeServer {
           this.flushedSeq = seq;
           this.body = markdown;
         }
-        return Response.json({ file: FILE, flushed_seq: this.flushedSeq });
+        // ファイルの行と番号は別々に読まれるので、GET の行と揃うとは限らない
+        const file = { ...FILE, name: 'flush.md', updated_at: '2026-12-02T00:00:00Z' };
+        return Response.json({ file, flushed_seq: this.flushedSeq });
       }
     }
   }
@@ -240,7 +242,6 @@ function open(
   } = {},
 ) {
   const flushed: (string | null)[] = [];
-  const files: unknown[] = [];
   const session = createCollabSession({
     tenantId: 'tenant-1',
     fileId: 'file-1',
@@ -251,15 +252,12 @@ function open(
     createEventSource: (url) => new FakeEventSource(url, server) as unknown as EventSource,
     visibility: options.visibility as unknown as Document,
     onChange: options.onChange,
-    onFlushed: (file, markdown) => {
-      files.push(file);
-      flushed.push(markdown);
-    },
+    onFlushed: (markdown) => flushed.push(markdown),
     // 他の人の更新は、揺らぎを除いて 3 秒後（2 秒 + 1 秒）に flush する
     timing: { followSpread: options.followSpread ?? 0 },
   });
   sessions.push(session);
-  return { session, flushed, files };
+  return { session, flushed };
 }
 
 /** 最後に開いた SSE をつなぐ */
@@ -1590,7 +1588,7 @@ describe('createCollabSession', () => {
   });
 
   it('flush が書かれて応答だけ来なければ、取り直しで分かった時点で本文と版の取り直しを 1 回知らせる', async () => {
-    const { session, flushed, files } = open();
+    const { session, flushed } = open();
     await session.start();
     await connectLast();
     type(session, 'x');
@@ -1603,8 +1601,6 @@ describe('createCollabSession', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(session.snapshot.status).toBe('synced');
     expect(flushed).toEqual([null]);
-    // GET のファイル情報は書く前のものかもしれないので渡さない
-    expect(files).toEqual([null]);
     // 時間切れになっても、もう一度は知らせず、送り直さない
     await vi.advanceTimersByTimeAsync(35_000);
     expect(flushed).toEqual([null]);
