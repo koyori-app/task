@@ -1517,6 +1517,74 @@ describe('createCollabSession', () => {
     },
   );
 
+  it('flush の応答が来なければ、30 秒で失敗として送り直す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.hold('flush');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.routes('flush')).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(29_900);
+    expect(session.snapshot.status).toBe('offline');
+    expect(session.snapshot.saveState).toBe('saving');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(session.snapshot.saveState).toBe('unsaved');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.routes('flush')).toHaveLength(3);
+    expect(session.snapshot.status).toBe('synced');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('切断中の flush の再送の応答が来なくても、つないだ後に保存済みと分かれば編集を再開する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.sources[0]!.drop();
+    server.hold('flush');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.routes('flush')).toHaveLength(2);
+    // 他の人が同じ seq を flush し、その後の更新はまだ書かれていない
+    server.flushedSeq = server.seq;
+    typeAsOther('from B', false);
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    type(session, 'y');
+    // 応答の無い flush が時間切れになっても編集は止まらず、残りが書かれる
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(server.routes('flush')).toHaveLength(2);
+    for (let i = 0; i < 40; i += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(session.snapshot.status).toBe('synced');
+    }
+    expect(server.body).toContain('from B');
+    expect(server.body).toContain('y');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('切断中の flush の再送の応答を待つ間に同じ seq が書かれたら、つないだ後に保存済みで編集できる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.sources[0]!.drop();
+    server.hold('flush');
+    await vi.advanceTimersByTimeAsync(1000);
+    server.flushedSeq = server.seq;
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.saveState).toBe('saved');
+    expect(session.snapshot.status).toBe('synced');
+  });
+
   it('欠番の取り直しを待つ間は、編集を止めない', async () => {
     const { session } = open();
     await session.start();
