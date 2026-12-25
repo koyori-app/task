@@ -396,6 +396,7 @@ const similarQuery = useSimilarTasks({
         :tenant-display-id="tenantDisplayId"
         :project-key="projectKey"
         :task-title="displayTask.title"
+        :task-updated-at="displayTask.updated_at"
       />
     </template>
     <!-- 題の上の行: このタスクを実装する PR（リポジトリ欄には出さない） -->

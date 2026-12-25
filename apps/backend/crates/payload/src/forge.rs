@@ -161,6 +161,11 @@ pub struct TaskForgeIssue {
     pub last_synced_at: Option<DateTime<Utc>>,
     /// タスク側の変更が GitHub へまだ反映されていない
     pub pending_push: bool,
+    /// タスク側の変更をホストが受け付けず、書き戻しをやめた時刻。書き戻しの成功か Issue の内容の取り込みで null に戻る
+    #[schema(value_type = Option<String>, format = "date-time")]
+    pub push_failed_at: Option<DateTime<Utc>>,
+    /// 書き戻しをやめたときのホストの HTTP 状態コード。GitLab で同期の対象でなくなった Issue（機密など）は null
+    pub push_failure_status: Option<i32>,
 }
 
 /// `role` の欄のスキーマ（説明は欄の doc と同じ文）。[`crate::or_unknown::described_schema`] を見よ。

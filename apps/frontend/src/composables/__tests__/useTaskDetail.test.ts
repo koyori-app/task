@@ -941,6 +941,24 @@ describe('useTaskDetail のキャッシュ同期', () => {
       expect(await putControl.body).toEqual({ description: indented });
     });
 
+    it('同じ説明の保存は、Issue へ反映できなかったタスクでも送らない', async () => {
+      queryClient.setQueryData(
+        [
+          'get',
+          '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge',
+          { tenantId: TENANT_ID, projectId: PROJECT_ID, taskId: TASK_SEQ_KEY },
+        ],
+        { issue: { push_failed_at: '2026-10-02T00:00:00Z' } },
+      );
+      mountHost();
+      await flushPromises();
+      putControl.body = undefined;
+
+      detail.onSaveDescription(null);
+      await flushPromises();
+      expect(putControl.body).toBeUndefined();
+    });
+
     it('親以外の保存ではタスク本体を取り直さない', async () => {
       mountHost();
       await flushPromises();

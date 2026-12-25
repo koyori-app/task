@@ -271,6 +271,9 @@ impl Fx {
             updated_at: Set(link_epoch().into()),
             github_state: Set(entity::github_issue_links::IssueState::Open),
             last_synced_at: Set(None),
+            push_failed_at: Set(None),
+            push_failure_status: Set(None),
+            synced_body_hash: Set(None),
         }
         .insert(&self.app.state.db)
         .await

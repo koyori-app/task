@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
+import { defineComponent, h } from 'vue';
 
 import TaskForgeSection from '../TaskForgeSection.vue';
+import TaskImplementationPullRequests from '../TaskImplementationPullRequests.vue';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -419,6 +421,212 @@ describe('TaskForgeSection', () => {
     expect(container.classList.contains('@container')).toBe(true);
     expect(source.classes()).toEqual(expect.arrayContaining(['@xl:absolute', '@xl:right-0']));
     expect(source.classes().some((name) => name.startsWith('sm:'))).toBe(false);
+  });
+
+  describe('取り込み元の取り直し', () => {
+    const FORGE = '/api/v1/tenants/tenant-1/projects/project-1/tasks/TASK-1/forge';
+    const props = {
+      tenantId: 'tenant-1',
+      projectId: 'project-1',
+      taskId: 'TASK-1',
+      tenantDisplayId: 'acme',
+      projectKey: 'TASK',
+    };
+    const synced = { ...issue, last_synced_at: '2026-10-01T00:00:00Z' };
+    const pending = { ...synced, pending_push: true };
+    const failed = {
+      ...synced,
+      push_failed_at: '2026-10-02T00:00:00Z',
+      push_failure_status: 403,
+    };
+    const forgeOf = (issue: unknown) =>
+      Response.json({ pull_requests: [], commits: [], branches: [], issue });
+
+    const mounted: { unmount: () => void }[] = [];
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      mounted.splice(0).forEach((wrapper) => wrapper.unmount());
+      vi.useRealTimers();
+    });
+
+    /** `/forge` の GET は respond、再試行の POST は push で答える */
+    async function mountPolling(
+      respond: () => Response,
+      push: () => Response | Promise<Response> = () => new Response(null, { status: 202 }),
+    ) {
+      const get = vi.fn(respond);
+      const posted: string[] = [];
+      vi.stubGlobal('fetch', async (request: Request) => {
+        const { pathname } = new URL(request.url);
+        if (request.method === 'GET' && pathname.endsWith('/forge')) return get();
+        posted.push(`${request.method} ${pathname} ${await request.clone().text()}`);
+        return push();
+      });
+      const queryClient = new QueryClient();
+      const Host = defineComponent({
+        props: { taskId: String, taskUpdatedAt: String },
+        setup: (hostProps) => () => [
+          h(TaskImplementationPullRequests, { ...props, taskId: hostProps.taskId! }),
+          h(TaskForgeSection, {
+            ...props,
+            taskId: hostProps.taskId!,
+            taskUpdatedAt: hostProps.taskUpdatedAt,
+          }),
+        ],
+      });
+      const wrapper = mount(Host, {
+        props: { taskId: 'TASK-1', taskUpdatedAt: 'v1' },
+        global: { plugins: [[VueQueryPlugin, { queryClient }]] },
+      });
+      mounted.push(wrapper);
+      await vi.advanceTimersByTimeAsync(100);
+      return { wrapper, get, posted, queryClient };
+    }
+    const source = (wrapper: { get: Wrapper['get'] }) =>
+      wrapper.get('[data-forge-issue-source]').text();
+    const retryButton = (wrapper: { findAll: Wrapper['findAll'] }) =>
+      wrapper.findAll('button').find((button) => button.text() === 'もう一度反映');
+
+    it('最終同期を表示した後でも、反映待ちと結果が周期で届く', async () => {
+      let current: unknown = synced;
+      const { wrapper, get } = await mountPolling(() => forgeOf(current));
+      expect(source(wrapper)).toContain('最終同期');
+      expect(get).toHaveBeenCalledTimes(1);
+
+      current = pending;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(source(wrapper)).toContain('GitHub への反映待ち');
+      // 題の上のピルと並べても、1 周期の要求は 1 回
+      expect(get).toHaveBeenCalledTimes(2);
+
+      current = failed;
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(source(wrapper)).toContain('GitHub へ反映できませんでした');
+      expect(get).toHaveBeenCalledTimes(3);
+    });
+
+    it('取り直しが 1 回失敗しても、前の内容を出したまま次の周期で追いつく', async () => {
+      const responses = [
+        () => forgeOf(synced),
+        () => Response.json({ message: 'bad gateway' }, { status: 502 }),
+        () => forgeOf(failed),
+      ];
+      const { wrapper } = await mountPolling(() => responses.shift()!());
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(responses).toHaveLength(1);
+      expect(source(wrapper)).toContain('最終同期');
+      expect(wrapper.text()).not.toContain('リポジトリの情報を読み込めませんでした');
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(source(wrapper)).toContain('GitHub へ反映できませんでした');
+    });
+
+    it('4xx が返ったら取り直しを止め、読み込めなかったと出す', async () => {
+      let respond = () => forgeOf(pending);
+      const { wrapper, get } = await mountPolling(() => respond());
+      respond = () => Response.json({ message: 'not-found' }, { status: 404 });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(wrapper.text()).toContain('リポジトリの情報を読み込めませんでした');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(get).toHaveBeenCalledTimes(2);
+    });
+
+    it('Issue と結び付いていないタスクは取り直さない', async () => {
+      const { get } = await mountPolling(() => forgeOf(null));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(get).toHaveBeenCalledTimes(1);
+    });
+
+    it('タスクの版が変わったら周期を待たずに 1 回取り直し、別のタスクへ移ったときは重ねない', async () => {
+      const { wrapper, get } = await mountPolling(() => forgeOf(null));
+      await wrapper.setProps({ taskUpdatedAt: 'v2' });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(get).toHaveBeenCalledTimes(2);
+
+      await wrapper.setProps({ taskId: 'TASK-2', taskUpdatedAt: 'v9' });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(get).toHaveBeenCalledTimes(3);
+    });
+
+    it('「もう一度反映」は内容を送らずに再試行を要求し、送信中は押せず、forge だけを取り直す', async () => {
+      let current: unknown = failed;
+      let respondPush!: (response: Response) => void;
+      const { wrapper, posted, queryClient } = await mountPolling(
+        () => forgeOf(current),
+        () => new Promise((resolve) => (respondPush = resolve)),
+      );
+      const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+      const write = vi.spyOn(queryClient, 'setQueryData');
+
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeDefined();
+      expect(posted).toEqual([`POST ${FORGE}/issue/push `]);
+
+      current = pending;
+      respondPush(new Response(null, { status: 202 }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(source(wrapper)).toContain('GitHub への反映待ち');
+      expect(retryButton(wrapper)).toBeUndefined();
+      expect(invalidate.mock.calls.map(([filters]) => filters)).toEqual([
+        { queryKey: ['get', '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge'] },
+      ]);
+      expect(write).not.toHaveBeenCalled();
+    });
+
+    it('再試行が失敗したら理由を出して、もう一度押せる。別のタスクへは持ち越さない', async () => {
+      const { wrapper, posted } = await mountPolling(
+        () => forgeOf(failed),
+        () => Response.json({ message: 'forbidden' }, { status: 403 }),
+      );
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(wrapper.get('[role="alert"]').text()).toBe('もう一度反映できませんでした');
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeUndefined();
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(posted).toHaveLength(2);
+
+      await wrapper.setProps({ taskId: 'TASK-2' });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(retryButton(wrapper)).toBeDefined();
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
+
+    const failedAgain = { ...failed, push_failed_at: '2026-10-03T00:00:00Z' };
+    it.each([
+      ['反映待ち', { ...failed, pending_push: true }],
+      ['成功', synced],
+      ['次の失敗', failedAgain],
+    ])('断られた再試行の文は、%sへ進んだ後の別の失敗の横に出さない', async (_name, next) => {
+      let current: unknown = failed;
+      const { wrapper } = await mountPolling(
+        () => forgeOf(current),
+        () => Response.json({ message: 'unavailable' }, { status: 503 }),
+      );
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+      // 状態が変わらない取り直しでは消さない
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+
+      current = next;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+      current = failedAgain;
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(source(wrapper)).toContain('GitHub へ反映できませんでした');
+      expect(retryButton(wrapper)!.attributes('disabled')).toBeUndefined();
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+
+      // 新しい失敗でも、押して断られたら出す
+      await retryButton(wrapper)!.trigger('click');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+    });
   });
 
   it('取り込み元が無ければ行を出さない', async () => {

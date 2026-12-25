@@ -505,7 +505,10 @@ async fn an_issue_that_became_confidential_is_left_alone_in_both_directions() {
         .await;
     fx.push(id).await.expect("push");
     assert!(fx.put_bodies().await.is_empty());
-    assert!(!fx.link().await.pending_push);
+    let link = fx.link().await;
+    assert!(!link.pending_push);
+    assert!(link.push_failed_at.is_some(), "書かずにやめたことを控える");
+    assert_eq!(link.push_failure_status, None, "ホストは断っていない");
 
     fx.gitlab.reset().await;
     fx.mount_issue(12, issue(12, "公開に戻した題", json!({})))
@@ -655,6 +658,56 @@ async fn text_read_from_gitlab_is_not_written_back_unchanged() {
     fx.push(id).await.expect("push");
     assert!(fx.put_bodies().await.is_empty());
     assert!(!fx.link().await.pending_push);
+
+    // 題の書き戻しをやめた後に題が Issue の内容へ戻れば、CRLF のままの説明文も揃っている
+    fx.gitlab.reset().await;
+    let crlf = |title| issue(12, title, json!({ "description": "一行目\r\n二行目\r\n" }));
+    fx.mount_issue(12, crlf("題")).await;
+    Mock::given(method("PUT"))
+        .and(path(fx.issue_path(12)))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&fx.gitlab.server)
+        .await;
+    fx.edit_task("断られる題", "一行目\r\n二行目\r\n", fx.open_status)
+        .await;
+    fx.push(id).await.expect("push");
+    assert_eq!(fx.link().await.push_failure_status, Some(403));
+    fx.gitlab.reset().await;
+    fx.mount_issue(12, crlf("Issue で直した題")).await;
+    fx.deliver(&event(12)).await.expect("process");
+    assert_eq!(fx.link().await.push_failed_at, None);
+}
+
+/// 本文に触らない開閉では、GitLab が字を整えて持っていても説明文の印を保つ（TASK-884）。
+#[tokio::test]
+async fn closing_the_issue_keeps_mentions_in_the_description() {
+    let fx = setup().await;
+    fx.mount_issue(12, issue(12, "題", json!({}))).await;
+    fx.deliver(&event(12)).await.expect("process");
+    let owner = fx.only_task().await.created_by;
+    let description = format!("<@{owner}> 確認  \r\n");
+    fx.mount_put(12, issue(12, "題", json!({}))).await;
+    let id = fx.edit_task("題", &description, fx.open_status).await;
+    fx.push(id).await.expect("push");
+    let sent = fx.put_bodies().await[0]["description"].clone();
+    assert!(!sent.as_str().expect("description").contains("<@"));
+
+    // 2 回目は、本文のハッシュの列を足す前の行と同じにして、整えた字との比較で決めさせる
+    for (state, status) in [("closed", fx.done_status), ("opened", fx.open_status)] {
+        fx.gitlab.reset().await;
+        fx.mount_issue(
+            12,
+            issue(12, "題", json!({ "description": sent, "state": state })),
+        )
+        .await;
+        fx.deliver(&event(12)).await.expect("process");
+        let task = fx.only_task().await;
+        assert_eq!(task.status_id, status, "{state}");
+        assert_eq!(task.description.as_ref(), Some(&description), "{state}");
+        let mut link: github_issue_links::ActiveModel = fx.link().await.into();
+        link.synced_body_hash = Set(None);
+        link.update(&fx.app.state.db).await.expect("clear hash");
+    }
 }
 
 #[tokio::test]
@@ -691,7 +744,10 @@ async fn rate_limits_are_retried_and_permanent_refusals_are_dropped() {
         .mount(&fx.gitlab.server)
         .await;
     fx.push(id).await.expect("403 は直らないので終える");
-    assert!(!fx.link().await.pending_push);
+    let link = fx.link().await;
+    assert!(!link.pending_push);
+    assert_eq!(link.push_failure_status, Some(403));
+    assert!(link.push_failed_at.is_some());
 }
 
 /// 連携を解除した後に処理される配信は、何も読まず何も書かない。

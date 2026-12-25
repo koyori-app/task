@@ -74,6 +74,11 @@ impl SyncedContent {
         hasher.update([u8::from(self.closed)]);
         hex::encode(hasher.finalize())
     }
+
+    /// 本文だけのハッシュ。開閉や題だけの変更で、説明文を触らないと決めるのに使う。
+    pub fn body_hash(&self) -> String {
+        hex::encode(Sha256::digest(self.body.as_bytes()))
+    }
 }
 
 /// 空本文はタスク側では NULL として持つ（GitHub の `null` と `""` を同一視する）。
@@ -199,6 +204,8 @@ pub async fn lock_issue(
 /// - 移す先のステータス行（KEY SHARE）→ タスク行 → リンク行の順に行ロックして並行適用を直列化する
 /// - `Snapshot` なら、Issue の `updated_at` が最後に適用した時刻以前のものを捨てる
 /// - 直前に同期した内容と同じなら、内容は触らず時刻と版だけ進める
+/// - Issue の本文が変わっていなければ（開閉・題だけの変更）、説明文と版は触らない。メンションの印を
+///   守るため。書き戻しに失敗した説明文が残るときは、失敗の控えも残す
 /// - 水位は後退させない
 pub async fn apply_issue_in(
     txn: &DatabaseTransaction,
@@ -209,6 +216,7 @@ pub async fn apply_issue_in(
     let project_id = integration.project_id();
     let content = &issue.content;
     let hash = content.hash();
+    let body_hash = content.body_hash();
 
     // ロック順は「タスク行 → リンク行」（ステータスの分類の変更と同じ）。リンクはロックせずに引き、
     // タスク行を取ってから読み直す。同じ Issue の反映と作成は `lock_issue` が直列にし、
@@ -254,6 +262,7 @@ pub async fn apply_issue_in(
             link_active.github_updated_at = Set(updated_at.into());
             // 列追加前に同期した行（unknown）も、ここで埋まる
             link_active.github_state = Set(content.github_state());
+            link_active.synced_body_hash = Set(Some(body_hash));
             link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
             // 内容は変わっていなくても版は進める。ここを据え置くと、書き戻し中の
             // push_task が「自分が読んだときのまま」と判断して条件付き更新を通し、
@@ -284,26 +293,36 @@ pub async fn apply_issue_in(
         // 完了済みのまま再同期されたときに完了日時を上書きしない。
         let completed_at = task.completed_at;
 
+        // 印を名前に直した字（GitLab は整えた字も）が Issue の本文と同じなら、説明文は揃っている。
+        // ハッシュの一致だけのときは、Issue の本文が動いていないだけで、揃っているとは限らない
+        let (plain, outgoing) = outgoing_content(txn, integration, &task, was_done).await?;
+        let same_text = outgoing.body == content.body || plain.body == content.body;
+        let keep_description = same_text || issue_body_unchanged(&link, content, &outgoing.title);
+
         let linked_task_id = task.id;
         let before_description = task.description.clone();
         let before_at = task.updated_at;
         let after_description = description_of(&content.body);
         let mut active: tasks::ActiveModel = task.into();
         active.title = Set(content.title.clone());
-        active.description = Set(after_description.clone());
+        if !keep_description {
+            active.description = Set(after_description.clone());
+        }
         active.status_id = Set(target.id);
         active.completed_at = Set(crate::statuses::completed_at_in(&target, completed_at));
         active.updated_at = Set(chrono::Utc::now().into());
         active.update(txn).await?;
-        crate::task_description_revisions::record(
-            txn,
-            linked_task_id,
-            before_description.as_deref(),
-            before_at,
-            after_description.as_deref(),
-            None,
-        )
-        .await?;
+        if !keep_description {
+            crate::task_description_revisions::record(
+                txn,
+                linked_task_id,
+                before_description.as_deref(),
+                before_at,
+                after_description.as_deref(),
+                None,
+            )
+            .await?;
+        }
         // ロック順は「タスク行 → 担当者行」。担当者の削除・取り消しがこの順で取るので、
         // 担当者行の更新はタスク行の更新より後に置く（逆順だとデッドロックする）
         if reopened {
@@ -313,6 +332,11 @@ pub async fn apply_issue_in(
         let task_id = link.task_id;
         let mut link_active: github_issue_links::ActiveModel = link.into();
         link_active.synced_hash = Set(hash);
+        link_active.synced_body_hash = Set(Some(body_hash));
+        if same_text || !keep_description {
+            link_active.push_failed_at = Set(None);
+            link_active.push_failure_status = Set(None);
+        }
         link_active.github_updated_at = Set(updated_at.into());
         link_active.github_state = Set(content.github_state());
         link_active.last_synced_at = Set(Some(chrono::Utc::now().into()));
@@ -363,6 +387,9 @@ pub async fn apply_issue_in(
             updated_at: Set(now.into()),
             github_state: Set(content.github_state()),
             last_synced_at: Set(Some(now.into())),
+            push_failed_at: Set(None),
+            push_failure_status: Set(None),
+            synced_body_hash: Set(Some(body_hash)),
         }
         .insert(txn)
         .await?;
@@ -469,14 +496,84 @@ pub async fn find_pending_push_tasks(db: &DatabaseConnection) -> Result<Vec<Uuid
         .collect())
 }
 
-/// 書き戻し要求（`pending_push`）を下ろす。読み取った後に版が進んでいれば（新しい要求が
-/// 立っていれば）触らない。
+/// 届いた本文が、直前に同期した本文と同じか。
+///
+/// 列を足す前の行は、観測できる題（届いた題、タスクの今の題）と開閉の両方で `synced_hash` を
+/// 再現できれば同じとする。一致すれば本文は必ず同じである。両方の題が変わっていると当たらない
+fn issue_body_unchanged(
+    link: &github_issue_links::Model,
+    incoming: &SyncedContent,
+    task_title: &str,
+) -> bool {
+    if let Some(synced) = link.synced_body_hash.as_deref() {
+        return synced == incoming.body_hash();
+    }
+    [incoming.title.as_str(), task_title]
+        .into_iter()
+        .any(|title| {
+            [false, true].into_iter().any(|closed| {
+                let before = SyncedContent {
+                    title: title.to_owned(),
+                    body: incoming.body.clone(),
+                    closed,
+                };
+                before.hash() == link.synced_hash
+            })
+        })
+}
+
+/// 書き戻しで送る内容。（整える前の内容, ホストが持つ形の内容）を返す。
+/// 反映で「説明文は揃っている」と判定するのにも同じ字を使う
+async fn outgoing_content<C: ConnectionTrait>(
+    db: &C,
+    integration: &Integration,
+    task: &tasks::Model,
+    closed: bool,
+) -> Result<(SyncedContent, SyncedContent), anyhow::Error> {
+    let mut content = SyncedContent::from_task(task, closed);
+    // 説明文のメンションの印（`<@利用者ID>`）は GitHub では読めぬ id になるので、
+    // 他の外へ出る口と同じく `@今の名` に戻してから書き戻す
+    content.body = crate::mentions::plain_body(db, task.project_id, &content.body)
+        .await
+        .map_err(|e| anyhow::anyhow!("resolving mentions for task {}: {e:?}", task.id))?;
+    // GitLab は受け取った字を整えて持つ。送る字と控える字をその形にしないと、跳ね返りが
+    // 相手の編集に見えて、送信中に保存したタスクを上書きする
+    let stored = match integration {
+        Integration::Gitlab(_) => crate::gitlab::sync::as_stored(&content),
+        Integration::Github(_) | Integration::Forgejo(_) => content.clone(),
+    };
+    Ok((content, stored))
+}
+
+/// 書き戻し要求を下ろす理由
+enum PushSettled {
+    /// 送るものが無い。前の失敗の控えも消す
+    Clean,
+    /// 直らない失敗。ホストの HTTP 状態コード（書く前にやめたときは `None`）を控える
+    Failed(Option<u16>),
+}
+
+/// 書き戻し要求（`pending_push`）を下ろし、同じ更新で失敗を控える（か消す）。読み取った後に
+/// 版が進んでいれば（新しい要求が立っていれば）どちらも触らない。
 async fn clear_pending_push<C: ConnectionTrait>(
     db: &C,
     link: &github_issue_links::Model,
+    settled: PushSettled,
 ) -> Result<(), sea_orm::DbErr> {
+    let (failed_at, status) = match settled {
+        PushSettled::Clean => (None, None),
+        PushSettled::Failed(status) => (Some(chrono::Utc::now()), status.map(i32::from)),
+    };
     github_issue_links::Entity::update_many()
         .col_expr(github_issue_links::Column::PendingPush, Expr::value(false))
+        .col_expr(
+            github_issue_links::Column::PushFailedAt,
+            Expr::value(failed_at),
+        )
+        .col_expr(
+            github_issue_links::Column::PushFailureStatus,
+            Expr::value(status),
+        )
         .col_expr(
             github_issue_links::Column::UpdatedAt,
             Expr::value(chrono::Utc::now()),
@@ -493,7 +590,8 @@ async fn clear_pending_push<C: ConnectionTrait>(
 /// 1 つのトランザクションで、連携行の共有ロック → Issue のロック（[`lock_issue`]）→ 読み直し →
 /// `PATCH` → リンクの条件付き更新を行う。解除・繋ぎ直しが先に確定していれば書かず、書き戻しが
 /// 先なら解除はこのコミットを待つ。同じ Issue の取り直しのジョブも、書き戻しの完了を待つ。
-/// タスクの保存（リンク行の `pending_push`）は待たせない
+/// タスクの保存（リンク行の `pending_push`）は待たせない。
+/// 直らない失敗では要求を下ろして失敗をリンクに控え、書き戻しの成功で控えを消す
 pub async fn push_task(
     db: &DatabaseConnection,
     http: &Client,
@@ -529,7 +627,7 @@ pub async fn push_task(
     else {
         // 削除したタスクは戻らない。要求を残すと、スイープが 5 分ごとに積み直し続ける
         if link.pending_push {
-            clear_pending_push(&txn, &link).await?;
+            clear_pending_push(&txn, &link, PushSettled::Clean).await?;
             txn.commit().await?;
         }
         return Ok(());
@@ -546,34 +644,19 @@ pub async fn push_task(
     else {
         // リンクの連携とプロジェクトの連携が違う。どちらの列も後から変わらないので解けない
         if link.pending_push {
-            clear_pending_push(&txn, &link).await?;
+            clear_pending_push(&txn, &link, PushSettled::Clean).await?;
             txn.commit().await?;
         }
         return Ok(());
     };
 
-    // 説明文のメンションの印（`<@利用者ID>`）は GitHub では読めぬ id になるので、
-    // 他の外へ出る口と同じく `@今の名` に戻してから書き戻す
-    let mut task = task;
-    if let Some(description) = task.description.take() {
-        task.description = Some(
-            crate::mentions::plain_body(&txn, task.project_id, &description)
-                .await
-                .map_err(|e| anyhow::anyhow!("resolving mentions for task {task_id}: {e:?}"))?,
-        );
-    }
-    let task_content = SyncedContent::from_task(&task, status.is_done());
-    // GitLab は受け取った字を整えて持つ。送る字と控える字をその形にしないと、跳ね返りが
-    // 相手の編集に見えて、送信中に保存したタスクを上書きする
-    let content = match &integration {
-        Integration::Gitlab(_) => crate::gitlab::sync::as_stored(&task_content),
-        Integration::Github(_) | Integration::Forgejo(_) => task_content.clone(),
-    };
+    let (task_content, content) =
+        outgoing_content(&txn, &integration, &task, status.is_done()).await?;
     let hash = content.hash();
     // 相手から読んだままのタスク（改行が CRLF など）は、整える前の字で一致する
     if link.synced_hash == hash || link.synced_hash == task_content.hash() {
         if link.pending_push {
-            clear_pending_push(&txn, &link).await?;
+            clear_pending_push(&txn, &link, PushSettled::Clean).await?;
             txn.commit().await?;
         }
         return Ok(());
@@ -606,7 +689,7 @@ pub async fn push_task(
                         status,
                         "github rejected the issue push; dropping the pending push"
                     );
-                    clear_pending_push(&txn, &link).await?;
+                    clear_pending_push(&txn, &link, PushSettled::Failed(Some(status))).await?;
                     txn.commit().await?;
                     return Ok(());
                 }
@@ -629,7 +712,7 @@ pub async fn push_task(
                         status,
                         "forgejo rejected the issue push; dropping the pending push"
                     );
-                    clear_pending_push(&txn, &link).await?;
+                    clear_pending_push(&txn, &link, PushSettled::Failed(Some(status))).await?;
                     txn.commit().await?;
                     return Ok(());
                 }
@@ -652,7 +735,11 @@ pub async fn push_task(
                         outcome = ?dropped,
                         "gitlab issue push was not written; dropping the pending push"
                     );
-                    clear_pending_push(&txn, &link).await?;
+                    let status = match dropped {
+                        Pushed::Rejected(status) => Some(status),
+                        _ => None,
+                    };
+                    clear_pending_push(&txn, &link, PushSettled::Failed(status)).await?;
                     txn.commit().await?;
                     return Ok(());
                 }
@@ -676,6 +763,18 @@ pub async fn push_task(
         .col_expr(
             github_issue_links::Column::SyncedHash,
             Expr::value(hash.clone()),
+        )
+        .col_expr(
+            github_issue_links::Column::SyncedBodyHash,
+            Expr::value(content.body_hash()),
+        )
+        .col_expr(
+            github_issue_links::Column::PushFailedAt,
+            Expr::value(None::<chrono::DateTime<chrono::Utc>>),
+        )
+        .col_expr(
+            github_issue_links::Column::PushFailureStatus,
+            Expr::value(None::<i32>),
         )
         // 書き戻した開閉状態がそのまま GitHub 側の状態になる。跳ね返りの webhook は
         // ウォーターマークで捨てられるので、ここで控えないと古い状態が残る
@@ -707,6 +806,18 @@ pub async fn push_task(
         // 反映が割り込んでいれば（控えの内容か時刻が動いていれば）触らない
         github_issue_links::Entity::update_many()
             .col_expr(github_issue_links::Column::SyncedHash, Expr::value(hash))
+            .col_expr(
+                github_issue_links::Column::SyncedBodyHash,
+                Expr::value(content.body_hash()),
+            )
+            .col_expr(
+                github_issue_links::Column::PushFailedAt,
+                Expr::value(None::<chrono::DateTime<chrono::Utc>>),
+            )
+            .col_expr(
+                github_issue_links::Column::PushFailureStatus,
+                Expr::value(None::<i32>),
+            )
             .col_expr(
                 github_issue_links::Column::GithubState,
                 Expr::value(content.github_state()),
@@ -776,6 +887,64 @@ mod tests {
         assert_ne!(base.hash(), content("t2", "b", false).hash());
         assert_ne!(base.hash(), content("t", "b2", false).hash());
         assert_ne!(base.hash(), content("t", "b", true).hash());
+    }
+
+    #[test]
+    fn body_hash_depends_only_on_the_body() {
+        let base = content("t", "b", false);
+        assert_eq!(base.body_hash(), content("t2", "b", true).body_hash());
+        assert_ne!(base.body_hash(), content("t", "b2", false).body_hash());
+    }
+
+    #[test]
+    fn issue_body_unchanged_tries_every_observable_title() {
+        let now: sea_orm::prelude::DateTimeWithTimeZone = chrono::Utc::now().into();
+        let link = |synced_body_hash: Option<String>| github_issue_links::Model {
+            id: Uuid::nil(),
+            project_id: Uuid::nil(),
+            integration_id: Uuid::nil(),
+            task_id: Uuid::nil(),
+            github_number: 1,
+            github_updated_at: now,
+            synced_hash: content("元の題", "本文", false).hash(),
+            pending_push: false,
+            updated_at: now,
+            github_state: entity::github_issue_links::IssueState::Open,
+            last_synced_at: None,
+            push_failed_at: None,
+            push_failure_status: None,
+            synced_body_hash,
+        };
+        let old = link(None);
+        // （届いた題, タスクの題, 変わっていないと分かるか）
+        for (incoming, task_title, expected) in [
+            ("元の題", "元の題", true),
+            ("元の題", "タスクで直した題", true),
+            ("Issue で直した題", "元の題", true),
+            ("Issue で直した題", "タスクで直した題", false),
+        ] {
+            for closed in [false, true] {
+                assert_eq!(
+                    issue_body_unchanged(&old, &content(incoming, "本文", closed), task_title),
+                    expected,
+                    "{incoming} / {task_title} / {closed}"
+                );
+                assert!(!issue_body_unchanged(
+                    &old,
+                    &content(incoming, "直した本文", closed),
+                    task_title
+                ));
+            }
+        }
+
+        // 列があれば、題によらず本文のハッシュだけで決める
+        let new = link(Some(content("", "本文", false).body_hash()));
+        assert!(issue_body_unchanged(&new, &content("x", "本文", true), "y"));
+        assert!(!issue_body_unchanged(
+            &new,
+            &content("元の題", "直した本文", false),
+            "元の題"
+        ));
     }
 
     /// タイトルと本文の境界が無いと "ab" + "" と "a" + "b" が同じハッシュになる。

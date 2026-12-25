@@ -361,6 +361,7 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 | メソッド | パス | 説明 |
 |---|---|---|
 | GET | `/tasks/{id}/forge` | タスクに紐付いた PR / コミット / ブランチ。`TaskForgeResponse` を返す |
+| POST | `/tasks/{id}/forge/issue/push` | 取り込み元 Issue への反映をもう一度要求する（202） |
 | POST | `/tasks/{id}/forge/pull-requests` | 手動で PR をリンクする（`source = manual`） |
 | DELETE | `/tasks/{id}/forge/pull-requests/{pull_request_id}` | PR のリンクを外す。PR 行自体は消さない |
 | PUT | `/tasks/{id}/forge/pull-requests/{pull_request_id}/role` | PR の役割を手で入れ替える |
@@ -405,8 +406,18 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 - `state` は同期で保存した `github_issue_links.github_state`（`open` / `closed` / `unknown`）である。タスクのステータスからは推定しない
 - `last_synced_at` は `github_issue_links.last_synced_at` である。取り込み・webhook の適用・書き戻しの成功でだけ進む。リンク行の `updated_at` は書き戻し要求（`pending_push` を立てる）でも進む版なので使わない。同期の時刻を保存する前の行では `null` である
 - `pending_push` はそのまま返す
+- `push_failed_at` は、直らない失敗で書き戻しをやめた時刻である。`push_failure_status` はそのときのホストの HTTP 状態コードで、GitLab で機密になった Issue など、書く前にやめたときは `null` になる。タスクと Issue の内容が揃うと両方とも `null` に戻る（[Issue の取り込みと同期](/dev/features/tasks/github-app#issue-の取り込みと同期)）
 - `host` と `html_url` は、リンクを作った連携行から決める。`html_url` はサーバーが `{host_url}/{owner}/{repo}/issues/{number}` を組む（Issue のリンク表は URL 列を持たない）
 - ラベル・担当者・マイルストーンは GitHub 側の値を保存していないので返さない
+
+### POST /tasks/{id}/forge/issue/push
+
+直らない失敗でやめた書き戻しを、もう一度要求する。リクエストボディは無い。`push_failed_at` があり `pending_push` でないリンクにだけ、1 文の条件付き更新で `pending_push` を立て、書き戻しのジョブを積んで 202 を返す。重なった要求は 1 件だけ通る。
+
+- タスクの行には触らず、`updated_at` も進めない。`push_failed_at` は書き戻しの結果が出るまで残す
+- 反映待ちなら 409（`issue-push-pending`）、反映に失敗していなければ 409（`issue-push-not-failed`）を返す
+- タスクが Issue と結び付いていなければ 404 を返す
+- GitLab で機密になった Issue のように、同期の対象から外れているかはホストに聞くまで分からない。要求は受け、外れたままなら書き戻しのジョブがもう一度失敗を保存する
 
 ### POST /tasks/{id}/forge/pull-requests
 
@@ -446,6 +457,7 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 | 操作 | 誰が | スコープ |
 |---|---|---|
 | `GET /tasks/{id}/forge` | パスのプロジェクトへのアクセス権 | `read:task` |
+| `POST /tasks/{id}/forge/issue/push` | パスのプロジェクトへのアクセス権 | `write:task` |
 | `POST` / `DELETE` の各リンク操作 | パスのプロジェクトへのアクセス権 | `write:task` |
 | `POST /forge/pull-requests/{id}/merge-effects/acknowledge` | パスのプロジェクトと、PR に今リンクされている全タスクのプロジェクトへのアクセス権。一つでも欠ければ 403 | `write:task` |
 
@@ -469,7 +481,8 @@ webhook 経由のリンクはシステムが行うので権限検査を経ない
 
 - 開いたときのタブは、Pull Requests、コミット、ブランチの順で最初に 1 件以上あるものである。3 つとも 0 件なら Pull Requests を開く。利用者が選んだ後は件数が変わっても動かさない
 - 見出しの「Pull Requests」は、リンクされた PR がすべて `host = gitlab` なら「Merge Requests」になる
-- タブの行の右端に取り込み元を置く。`issue` があるときだけ出し、状態のアイコン、`html_url` へリンクした `owner/repo#N`、最終同期（`last_synced_at` が `null` なら出さない）を並べる。`pending_push` の間は最終同期の代わりに「GitHub への反映待ち」（Forgejo の Issue なら「Forgejo への反映待ち」）を警告色で出す。狭い幅ではタブの下へ回す。横に並べるかは画面の幅ではなく欄の幅で決める
+- タブの行の右端に取り込み元を置く。`issue` があるときだけ出し、状態のアイコン、`html_url` へリンクした `owner/repo#N`、最終同期（`last_synced_at` が `null` なら出さない）を並べる。`pending_push` の間は最終同期の代わりに「GitHub への反映待ち」（Forgejo の Issue なら「Forgejo への反映待ち」）を警告色で出す。`pending_push` でなく `push_failed_at` があるときは「GitHub へ反映できませんでした」を最終同期の代わりに出し、ホバーカードに理由と、先に直すものがある場合の案内を出す。その隣に「もう一度反映」のボタンを置き、`POST .../forge/issue/push` を送る。送信中は押せず、失敗したら「もう一度反映できませんでした」をボタンの隣に出す。この文は、書き戻しの結果が出て `push_failed_at` が変わったら消す。ボタンが並ぶ間は、幅によらずタブの下に置く。狭い幅ではタブの下へ回す。横に並べるかは画面の幅ではなく欄の幅で決める
+- `issue` があるタスクの詳細を開いている間は、`GET /tasks/{id}/forge` を 15 秒ごと、`pending_push` の間は 3 秒ごとに取り直す。タスクの `updated_at` が変わったときは、周期を待たずに取り直す。1 回の失敗では前の内容を出したまま次の周期に任せ、`4xx` が返ったら止める。タブが裏にある間も止まる
 - PR の行は 2 段である。1 段目に状態のアイコンとタイトル、2 段目に番号と作者を出す。参照元と状態の名前、未解決の件数は行に出さない。タイトルにホバーすると実装の PR と同じカードを出す
 - PR の行のメニューには「実装 PR にする」と「リンクを外す」を置く。「実装 PR にする」は `PUT .../role` を送り、取り直した後はその PR が題の上のピルへ移る
 - 「リンクを外す」は確認ダイアログを挟み、タイトル・本文に `KEY-N` が残っていれば次の PR イベントで戻ることを添える
@@ -509,7 +522,7 @@ Pull Requests のタブが空のときは、リンクが 1 件も無ければ「
 | ブランチのタブの中身 | `components/tasks/TaskForgeBranches.vue` |
 | PR・コミット・ブランチ・Issue のカード | `components/tasks/ForgePullRequestCard.vue` / `ForgeCommitCard.vue` / `ForgeBranchCard.vue` / `ForgeIssueCard.vue` |
 | リンクを外す確認 | `components/tasks/TaskForgeUnlinkDialog.vue` |
-| forge の取得と、役割の入れ替え・リンクを外す操作 | `composables/useTaskForge.ts` |
+| forge の取得と、役割の入れ替え・リンクを外す操作・反映の再試行 | `composables/useTaskForge.ts` |
 | PR の手動リンク | `components/tasks/TaskForgePullRequestLinkDialog.vue` |
 | 自動完了の未適用バッジと確認済み操作 | `components/tasks/TaskForgeMergeEffectsBadge.vue` |
 
@@ -675,3 +688,5 @@ PR 詳細 API の設計は次のとおりである。
 | 2026-12-09 | GitHub の webhook（push・pull_request）の 64 桁の SHA を、長さで判じずにそのまま取り込む（TASK-129） | GitHub も SHA-256 の repo を preview で持つようになった（[GitHub Changelog 2026-12-03「SHA-256 Git repositories are now in public preview」](https://github.blog/changelog/2026-12-03-sha-256-git-repositories-are-now-in-public-preview/)）。push の `before` のゼロ SHA も 64 桁になる（GitHub Docs「About repositories」）。ゼロ SHA は長さでなく「全部が 0」で見る |
 | 2026-12-11 | リポジトリの 4 列を `forge_repositories` に寄せ、PR・コミット・ブランチの行と連携行は FK で指す。行は書き換えず、連携先の切り替え・解除・改名の後も残す（TASK-700） | 4 つの表が同じ 4 列を持ち、UNIQUE が `project_id` を含む 6 列の複合になっていた。残せば、過去の連携先の PR 行をタスクとレビューから辿れる。書き換えないと、同時実行で守るものが行の作成の競合だけになる |
 | 2026-12-11 | `reviews` を `pull_request_id` で PR 行へ結び、PR を値で指す列・ラウンドに保存した題と作者と head・`integration_id` を消す。FK は `ON DELETE NO ACTION`、連携の無いラウンドにも空のリポジトリの行の PR 行を作る（TASK-701） | プロジェクトの削除では `reviews` と PR 行の CASCADE が 1 文で走るので、文の終わりに検査する NO ACTION にする。FK を NULL 可にすると、連携の無いラウンドだけ採番の UNIQUE と読み出しが別の形になる |
+| 2026-12-25 | 取り込み元の状態は、詳細を開いている間の周期の取り直しで届ける（TASK-879） | リンク行は、別の人の変更、ジョブ、ホスト側の変更でも変わる。書き手ごとの合図では並べ切れず、合図の後の取得が 1 回失敗すると止まる |
+| 2026-12-25 | 取り込み元 Issue に `push_failed_at` と `push_failure_status` を足し、反映待ち・反映できませんでした・最終同期の順に優先して出す（TASK-879） | 書き戻しをやめた後に「最終同期」へ戻ると、タスクと Issue の食い違いに気づけない。反映待ちの間は次の結果がまだ出ていないので、前の失敗より優先する |
