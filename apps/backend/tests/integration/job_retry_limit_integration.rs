@@ -211,6 +211,69 @@ fn retries_follow_the_task_max_attempts() {
     assert_stopped_at(&outcome, 3);
 }
 
+/// 途中で落ちたワーカーの行も、回収の後に上限を越えて走らせない。残りがあれば続きを走らせる（TASK-880）。
+#[test]
+fn recovered_jobs_do_not_run_past_max_attempts() {
+    for (attempts, expected_runs) in [(4, 0), (3, 1)] {
+        let runs: Runs = Arc::default();
+        let (settled, events) = captured("回収した行の試行が止まること", async {
+            let app = TestApp::new().await;
+            let (queue, mut storage) = new_storage::<String>(&app);
+            storage
+                .push_task(job::new_task("victim@example.com".to_owned()))
+                .await
+                .expect("push");
+            // `attempts` 回失敗した後の試行の途中で落ちた形。ワーカーの登録が孤児として回収する
+            let dead = format!("{queue}-dead");
+            for sql in [
+                "INSERT INTO apalis.workers (id, worker_type, storage_name, layers, last_seen)
+                 VALUES ($2, $1, 'PgStorage', '', now() - interval '1 day')",
+                "UPDATE apalis.jobs SET status = 'Running', lock_by = $2, lock_at = now()
+                 WHERE job_type = $1",
+            ] {
+                app.state
+                    .db
+                    .execute_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        sql,
+                        [queue.clone().into(), dead.clone().into()],
+                    ))
+                    .await
+                    .expect("leave the row to a dead worker");
+            }
+            app.state
+                .db
+                .execute_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE apalis.jobs SET attempts = $2 WHERE job_type = $1",
+                    [queue.clone().into(), attempts.into()],
+                ))
+                .await
+                .expect("set attempts");
+            let handle = spawn_worker!(
+                app,
+                queue,
+                storage,
+                &SHORT,
+                fails_at_first,
+                runs.clone(),
+                usize::MAX
+            );
+            wait_until_settled(&app.state.db, &queue).await;
+            tokio::time::sleep(SETTLE).await;
+            handle.abort();
+            status_of(&app.state.db, &queue).await
+        });
+        assert_eq!(settled, ("Failed".to_owned(), 5, 5));
+        assert_eq!(
+            runs.lock().expect("runs lock").len(),
+            expected_runs,
+            "{attempts} 回失敗した後の中断"
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+    }
+}
+
 /// 着いたことを知らせ、解放されてから失敗する。
 async fn fails_when_released(
     _email: String,
