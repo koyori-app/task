@@ -48,6 +48,7 @@ import {
   MAX_DOCUMENT_TITLE_LENGTH,
 } from '@/lib/documents/name';
 import { type OutlineItem, outlineFromElement } from '@/lib/documents/outline';
+import { enqueueRename } from '@/lib/documents/renameQueue';
 import { selectionTitle } from '@/lib/documents/selection';
 import { decorateTaskRefs, EDITOR_TASK_REF_CLASS } from '@/lib/documents/task-ref-chip';
 import { formatTaskDate, taskSeqKey } from '@/lib/task-display';
@@ -273,10 +274,11 @@ function onTitleInput(event: Event) {
 }
 
 // 改名は 1 つずつ送る。前の応答を処理してから、確定したときの入力を送る
-let titleSend: Promise<void> = Promise.resolve();
 function commitTitle() {
   const sent = titleDraft.value;
-  if (sent) titleSend = titleSend.then(() => sendTitle(sent));
+  if (sent) {
+    enqueueRename(queryClient, `${props.tenantId}/${props.fileId}`, () => sendTitle(sent));
+  }
 }
 
 /** reject しない（後の改名が送れなくなるため） */

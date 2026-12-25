@@ -925,6 +925,62 @@ describe('DocumentDetail タイトル', () => {
     expect(patches).toEqual([{ name: 'A.md' }, { name: 'A.md' }]);
     expect(wrapper.find('[role="alert"]').exists()).toBe(false);
   });
+
+  it.each([200, 500])(
+    '同じ文書を開き直しても、前の画面で確定した改名の後に送る（1 つ目の応答: %s）',
+    async (status) => {
+      const before = await openTitle();
+      const release = holdPatch();
+      patchStatus = status;
+      await before.input.setValue('A');
+      await before.enter();
+      await before.input.setValue('B');
+      await before.enter();
+      before.wrapper.unmount();
+
+      const { wrapper, input, enter } = await openTitle();
+      await input.setValue('C');
+      await enter();
+      expect(patches).toEqual([{ name: 'A.md' }]);
+      patchStatus = 200;
+      await release();
+      expect(patches).toEqual([{ name: 'A.md' }, { name: 'B.md' }, { name: 'C.md' }]);
+      expect(serverMeta.name).toBe('C.md');
+      expect(input.element.value).toBe('C');
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+      setCollab({ status: 'too-large' });
+      await flushPromises();
+      expect(wrapper.get('h1').text()).toBe('C');
+    },
+  );
+
+  it('前の画面の改名が済んでいれば、開き直した画面の確定はすぐに送る', async () => {
+    const before = await openTitle();
+    await before.input.setValue('A');
+    await before.enter();
+    before.wrapper.unmount();
+
+    const { input, enter } = await openTitle();
+    holdPatch();
+    await input.setValue('C');
+    await enter();
+    expect(patches).toEqual([{ name: 'A.md' }, { name: 'C.md' }]);
+  });
+
+  it('開き直した画面で入力していなければ、前の画面の改名が済むと欄が追従する', async () => {
+    const before = await openTitle();
+    const release = holdPatch();
+    await before.input.setValue('A');
+    await before.enter();
+    before.wrapper.unmount();
+
+    // 開き直したときの取り直しは返さず、改名の応答だけで欄が変わることを見る
+    metaReply = new Promise(() => {});
+    const { input } = await openTitle();
+    expect(input.element.value).toBe('仕様');
+    await release();
+    expect(input.element.value).toBe('A');
+  });
 });
 
 describe('DocumentDetail タスクの札', () => {
