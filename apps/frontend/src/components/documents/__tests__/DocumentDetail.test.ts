@@ -65,6 +65,9 @@ let content: string;
 let serverMeta: typeof meta;
 let metaStatus: number;
 let metaReply: Promise<void> | undefined;
+/** 改名の PATCH の状態。patchReply があれば、その時点の応答を持ったまま待つ */
+let patchStatus: number;
+let patchReply: Promise<void> | undefined;
 
 beforeEach(() => {
   window.history.replaceState(null, '', '/acme/projects/ENG/docs/file-1');
@@ -76,6 +79,8 @@ beforeEach(() => {
   serverMeta = meta;
   metaStatus = 200;
   metaReply = undefined;
+  patchStatus = 200;
+  patchReply = undefined;
   collab.unsaved = false;
   collab.flushNow.mockReset();
   collab.dismissReset.mockReset();
@@ -145,8 +150,10 @@ beforeEach(() => {
     if (path.endsWith('/drive/files/file-1') && input.method === 'PATCH') {
       const body = (await input.json()) as { name: string };
       patches.push(body);
-      serverMeta = { ...serverMeta, name: body.name };
-      return Response.json(serverMeta);
+      if (patchStatus === 200) serverMeta = { ...serverMeta, name: body.name };
+      const response = Response.json(serverMeta, { status: patchStatus });
+      await patchReply;
+      return response;
     }
     if (path.endsWith('/drive/files/file-1')) {
       const response = Response.json(serverMeta, { status: metaStatus });
@@ -733,6 +740,139 @@ describe('DocumentDetail タイトル', () => {
     await flushPromises();
     expect(patches).toEqual([]);
     expect(wrapper.get('[role="alert"]').text()).toBe('タイトルを入力してください');
+  });
+
+  async function openTitle() {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const input = titleInput(wrapper);
+    return {
+      wrapper,
+      input,
+      enter: async () => {
+        await input.trigger('keydown', { key: 'Enter' });
+        await flushPromises();
+      },
+      blur: async () => {
+        await input.trigger('blur');
+        await flushPromises();
+      },
+    };
+  }
+
+  /** 他の人が改名した後に、メタデータを取り直す */
+  async function renamedByOther(title: string) {
+    serverMeta = { ...serverMeta, name: `${title}.md` };
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+  }
+
+  /** 改名の応答を止める。返す関数で流す */
+  function holdPatch() {
+    let release!: () => void;
+    patchReply = new Promise((resolve) => (release = resolve));
+    return async () => {
+      patchReply = undefined;
+      release();
+      await flushPromises();
+    };
+  }
+
+  it('入力と同じタイトルが届いた後に別のタイトルが届いても、入力を残す', async () => {
+    const { input, enter } = await openTitle();
+    await input.setValue('仕様案');
+    await renamedByOther('仕様案');
+    await renamedByOther('仕様案 v2');
+    expect(input.element.value).toBe('仕様案');
+    await enter();
+    expect(patches).toEqual([{ name: '仕様案.md' }]);
+  });
+
+  it('改名の応答を待つ間に元のタイトルへ打ち直したら、残して次の確定で送る', async () => {
+    const { input, enter, blur } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('仕様案');
+    await enter();
+    await input.setValue('仕様');
+    await release();
+    expect(input.element.value).toBe('仕様');
+    await blur();
+    expect(patches).toEqual([{ name: '仕様案.md' }, { name: '仕様.md' }]);
+  });
+
+  it.each([false, true])(
+    '元のタイトルへの打ち直しを応答の前に確定しても送る（画面を離れる: %s）',
+    async (leave) => {
+      const { wrapper, input, enter, blur } = await openTitle();
+      const release = holdPatch();
+      await input.setValue('仕様案');
+      await enter();
+      await input.setValue('仕様');
+      await blur();
+      if (leave) wrapper.unmount();
+      await release();
+      expect(patches).toEqual([{ name: '仕様案.md' }, { name: '仕様.md' }]);
+    },
+  );
+
+  it('改名の応答を待つ間に打った末尾の空白を残す', async () => {
+    const { input, enter } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('仕様案');
+    await enter();
+    await input.setValue('仕様案 ');
+    await release();
+    expect(input.element.value).toBe('仕様案 ');
+  });
+
+  it('改名は 1 つずつ送り、後の改名が残る', async () => {
+    const { wrapper, input, enter } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('A');
+    await enter();
+    await input.setValue('B');
+    await enter();
+    expect(patches).toEqual([{ name: 'A.md' }]);
+    await release();
+    expect(patches).toEqual([{ name: 'A.md' }, { name: 'B.md' }]);
+    expect(input.element.value).toBe('B');
+    setCollab({ status: 'too-large' });
+    await flushPromises();
+    expect(wrapper.get('h1').text()).toBe('B');
+  });
+
+  it('Enter の直後に欄から移っても、同じ改名を 2 度送らない', async () => {
+    const { input, enter, blur } = await openTitle();
+    const release = holdPatch();
+    await input.setValue('A');
+    await enter();
+    await blur();
+    await release();
+    expect(patches).toEqual([{ name: 'A.md' }]);
+  });
+
+  it('打って消しただけの入力は送らず、その間の他の人の改名を巻き戻さない', async () => {
+    const { input, blur } = await openTitle();
+    await input.setValue('仕様x');
+    await input.setValue('仕様');
+    await renamedByOther('B の題');
+    await blur();
+    expect(patches).toEqual([]);
+    expect(input.element.value).toBe('B の題');
+  });
+
+  it('改名に失敗したら知らせて入力を残し、次の確定で送り直す', async () => {
+    const { wrapper, input, enter } = await openTitle();
+    patchStatus = 500;
+    await input.setValue('A');
+    await enter();
+    expect(wrapper.get('[role="alert"]').text()).toBe('タイトルを変更できませんでした');
+    expect(input.element.value).toBe('A');
+    patchStatus = 200;
+    await enter();
+    expect(patches).toEqual([{ name: 'A.md' }, { name: 'A.md' }]);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
   });
 });
 
