@@ -7,6 +7,7 @@
  * - 入力は即時に手元の文書へ入り、送信待ちに貯めて 1 本ずつ送る。送れたら seq を受け取る
  * - 送信待ちが空で seq に欠番が無いときだけ、その瞬間の文書を Markdown にして flush する
  * - epoch が変わった（外部の本文更新）ら、文書を捨てて作り直す
+ * - 401（セッション切れ）では止まらない。送信待ちを残して送り直し、サインインし直した後に送り切る
  *
  * 変換（Markdown ⇄ Y の状態）は知らない。`loadCodec` がエディタのチャンクから読む。
  */
@@ -28,6 +29,7 @@ import {
   DRIVE_FILE_COLLAB_UPDATES_PATH,
   driveFileContentQueryOptions,
   fetchClient,
+  sessionRestored,
 } from '@/lib/api-vue-query';
 
 type DriveFile = components['schemas']['DriveFileResponse'];
@@ -38,6 +40,7 @@ type CollabStatus =
   | 'readonly'
   | 'synced'
   | 'offline'
+  | 'signed-out'
   | 'forbidden'
   | 'gone'
   | 'too-large'
@@ -258,13 +261,13 @@ export function createCollabSession(options: CollabSessionOptions) {
       recovering = false;
     let status: CollabStatus = 'connecting';
     if (source?.readyState === 1 && verified() && !recovering) status = 'synced';
-    else if (everSynced && (lost || recovering)) status = 'offline';
+    else if (everSynced && (lost || recovering)) status = expired ? 'signed-out' : 'offline';
     if (status === 'synced') everSynced = true;
     if (snapshot.status !== status) set({ status });
   }
 
   /**
-   * 今の事実から、編集できるか・保存の状態・flush の予約を決め直す。connecting・synced・offline と
+   * 今の事実から、編集できるか・保存の状態・flush の予約を決め直す。connecting・synced・offline・signed-out と
    * saveState と flush のタイマーを書くのはここだけで、出来事の届く順序に依らない。
    * 事実（送信待ち・seq・413・再送待ち・取り直しの番号・SSE の接続）を変えた所は必ず呼ぶ:
    * 手元の入力、pump と flush の応答、SSE の更新・切断・開閉、取り直しの要求と終わり、
@@ -278,7 +281,8 @@ export function createCollabSession(options: CollabSessionOptions) {
 
     let saveState: SaveState = 'saving';
     if (!inFlight() && contiguous <= flushedSeq) saveState = 'saved';
-    else if (timers.retry !== undefined) saveState = 'unsaved';
+    // 止まった後は送らないので「保存中…」を出さない。401 の送り直しを待つ間も再送待ちで unsaved
+    else if (timers.retry !== undefined || stopped()) saveState = 'unsaved';
     else if (rejected) saveState = rejected.state;
     if (snapshot.saveState !== saveState) set({ saveState });
 
@@ -433,6 +437,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       status === 403 || status === 400 ? 'forbidden' : status === 413 ? 'too-large' : 'gone';
     closeSource();
     set({ status: next });
+    settle();
   }
 
   /** 再送の予約。足すだけで、ある失敗の予約が別の失敗の予約を消さない */
@@ -464,10 +469,24 @@ export function createCollabSession(options: CollabSessionOptions) {
     settle();
   }
 
-  /** サーバーの一時的な失敗（5xx・429）は、通信の失敗と同じく null にして送り直させる */
+  /** 401 を受けてから、認証の通った応答を見るまで真。セッションの事実なので newDoc では戻さない */
+  let expired = false;
+
+  /**
+   * サーバーの一時的な失敗（5xx・429）と 401（セッション切れ）は、通信の失敗と同じく null にして
+   * 送り直させる。それ以外の応答は認証が通った証拠なので、共通の「セッションが切れました」も戻す
+   * （他の API が先に 401 を受けていても、ここで /signin への移動の予約を取り消す）
+   */
   function unavailable<T extends { response: Response }>(result: T): T | null {
     const status = result.response.status;
-    return status >= 500 || status === 429 ? null : result;
+    if (status === 401) {
+      expired = true;
+      return null;
+    }
+    if (status >= 500 || status === 429) return null;
+    expired = false;
+    sessionRestored();
+    return result;
   }
 
   // ---- 状態の取得・作成 ----
@@ -894,6 +913,8 @@ export function createCollabSession(options: CollabSessionOptions) {
       if (!paused) connect();
     },
     hasUnsaved,
+    /** 未保存があり、まだ保存できる見込みがある（止まった後は偽）。/signin への自動の移動を止める条件 */
+    awaitingSave: () => !stopped() && hasUnsaved(),
     /** ⌘S。413 で断られた本文も送り直す。送信待ちがあれば、受理されてから flush する */
     flushNow: () => {
       // 止まった後は結果が出ないので、表示を変えない
@@ -967,6 +988,7 @@ export function useDocumentCollab(options: {
   return {
     state,
     hasUnsaved: () => session?.hasUnsaved() ?? false,
+    awaitingSave: () => session?.awaitingSave() ?? false,
     flushNow: () => session?.flushNow(),
     dismissReset: () => session?.dismissReset(),
   };

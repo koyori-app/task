@@ -4,6 +4,12 @@ import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import { createPinia } from 'pinia';
 import { h } from 'vue';
 
+import {
+  holdSessionRedirect,
+  sessionExpired,
+  sessionRedirectOnHold,
+  sessionRestored,
+} from '@/lib/api-vue-query';
 import Layout from '../+Layout.vue';
 
 enableAutoUnmount(afterEach);
@@ -259,6 +265,58 @@ describe('+Layout', () => {
     expect(queryClient.getQueryState(['get', '/v1/auth/me'])?.status).toBe('error');
     expect(wrapper.text()).toContain(unverified.email);
     expect(wrapper.find('app-tenant-rail-stub').exists()).toBe(false);
+  });
+
+  it('セッション切れの帯は、移動を止めている間だけサインインを促す文言と新しいタブのリンクになる', async () => {
+    stubSignedIn();
+    const wrapper = mountLayout('/my-tasks');
+    await flushPromises();
+    sessionExpired.value = true;
+    sessionRedirectOnHold.value = true;
+    await flushPromises();
+    expect(wrapper.text()).toContain('別のタブでサインインし直すと、未保存の変更を保存します');
+    expect(wrapper.text()).not.toContain('サインイン画面へ移動します');
+    const link = wrapper.get('a[href="/signin"]');
+    expect(link.attributes('target')).toBe('_blank');
+    expect(link.text()).toBe('サインイン画面を開く');
+
+    sessionRedirectOnHold.value = false;
+    await flushPromises();
+    expect(wrapper.text()).toContain('セッションが切れました。サインイン画面へ移動します。');
+    expect(wrapper.find('a[href="/signin"]').exists()).toBe(false);
+    sessionRestored();
+  });
+
+  // 未保存の共同編集が止めている間は、/me の 401 でも移動しない（下の [401, '/signin'] の対照）
+  it('/me が 401 でも、移動を止める画面がある間は移動せず、止めなくなったら移動する', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    let held = true;
+    const release = holdSessionRedirect(() => held);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'rejected' }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    );
+
+    const wrapper = mountLayout('/my-tasks');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain('別のタブでサインインし直すと、未保存の変更を保存します');
+
+    held = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/signin');
+
+    release();
+    sessionRestored();
+    vi.useRealTimers();
+    assignSpy.mockRestore();
   });
 
   // 2FA の途中や停止中のセッションは /me が 403 を返す。接続エラーと誤認して留めない

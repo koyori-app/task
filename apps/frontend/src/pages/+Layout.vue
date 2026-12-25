@@ -14,9 +14,11 @@ import { Alert, Button, Drawer, Toaster } from '@koyori-app/ui-vue';
 import { PhSidebarSimple } from '@phosphor-icons/vue';
 import { defaultDocument, useEventListener, useMediaQuery } from '@vueuse/core';
 import EmailNotVerified from '@/components/auth/EmailNotVerified.vue';
+import SessionExpiredNotice from '@/components/auth/SessionExpiredNotice.vue';
 import ExternalLinkGuard from '@/components/ExternalLinkGuard.vue';
 import IdCopyMenu from '@/components/IdCopyMenu.vue';
 import { useAuthSession } from '@/composables/useAuthSession';
+import { sessionRedirectOnHold } from '@/lib/api-vue-query';
 import { AUTH_PAGE_PATHS } from '@/lib/auth-pages';
 import { ClientOnly } from 'vike-vue/ClientOnly';
 import { usePageContext } from 'vike-vue/usePageContext';
@@ -89,7 +91,7 @@ const AppSidebar = defineAsyncComponent(() => import('@/components/sidebar/AppSi
     v-if="!isAuthPage && (sessionExpired || isTransientError)"
     class="fixed inset-x-0 top-0 z-50 p-2"
   >
-    <Alert v-if="sessionExpired" message="セッションが切れました。サインイン画面へ移動します。" />
+    <SessionExpiredNotice v-if="sessionExpired" :on-hold="sessionRedirectOnHold" />
     <Alert v-else message="サーバーに接続できませんでした。" :onRetry="retryMe" />
   </div>
   <slot v-if="isAuthPage" />

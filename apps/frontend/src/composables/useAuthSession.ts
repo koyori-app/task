@@ -7,7 +7,9 @@ import {
   isSessionRejected,
   meQueryOptions,
   queryErrorStatus,
+  redirectToSignIn,
   sessionExpired,
+  sessionRedirectHeld,
   useLogoutMutation,
   useMeQuery,
 } from '@/lib/api-vue-query';
@@ -40,17 +42,25 @@ export function useAuthSession(options?: { guard?: MaybeRefOrGetter<boolean> }) 
   );
 
   function redirectToSignInIfNeeded() {
-    if (!toValue(options?.guard)) return;
-    const pathname = pageContext.urlPathname;
-    if (!['/signin', '/signup'].includes(pathname)) {
-      // 半認証（2FA 待ち）のセッションは /auth/me が 403 になる。サインインへ戻さず 2FA 画面へ進める。
-      // どちらも今のページを戻り先として持ち越す
-      window.location.assign(
-        queryErrorStatus(meQuery.error?.value) === 403
-          ? twoFactorPath(currentLocationPath())
-          : signInUrlForCurrentPage(),
-      );
+    const guarded =
+      !!toValue(options?.guard) && !['/signin', '/signup'].includes(pageContext.urlPathname);
+    // 半認証（2FA 待ち）のセッションは /auth/me が 403 になる。サインインへ戻さず 2FA 画面へ進める。
+    // どちらも今のページを戻り先として持ち越す
+    const destination = () =>
+      queryErrorStatus(meQuery.error?.value) === 403
+        ? twoFactorPath(currentLocationPath())
+        : signInUrlForCurrentPage();
+    // 未保存を持つ画面（共同編集）が止めている間は、利用者を消さず、移動もしない。
+    // 別のタブでサインインし直せば、そのまま保存できる。止める画面が無くなったら移動する
+    if (guarded && sessionRedirectHeld()) {
+      redirectToSignIn(() => {
+        authStore.clearUser();
+        return destination();
+      }, 0);
+      return;
     }
+    authStore.clearUser();
+    if (guarded) window.location.assign(destination());
   }
 
   const isSettledError = computed(() => meQuery.isError.value && !meQuery.isFetching.value);
@@ -64,11 +74,15 @@ export function useAuthSession(options?: { guard?: MaybeRefOrGetter<boolean> }) 
     isUnauthorized,
     (unauthorized) => {
       if (!unauthorized) return;
-      authStore.clearUser();
       redirectToSignInIfNeeded();
     },
     { immediate: true },
   );
+
+  // セッションが戻ったら（共同編集の通信が通ったら）/me を取り直し、拒否の状態を解く
+  watch(sessionExpired, (expired) => {
+    if (!expired && meQueryEnabled.value) void meQuery.refetch?.();
+  });
 
   async function logout() {
     try {

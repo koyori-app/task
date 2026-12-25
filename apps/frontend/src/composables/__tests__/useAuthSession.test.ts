@@ -3,7 +3,12 @@ import { defineComponent } from 'vue';
 import { mount, flushPromises } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
-import { createTestApiClient } from '@/lib/api-vue-query';
+import {
+  createTestApiClient,
+  holdSessionRedirect,
+  sessionExpired,
+  sessionRestored,
+} from '@/lib/api-vue-query';
 import { resetCommentDrafts } from '@/composables/useCommentDrafts';
 import { useAuthSession } from '../useAuthSession';
 import { useAuthStore } from '@/stores/auth';
@@ -226,6 +231,120 @@ describe('useAuthSession', () => {
     );
     return session;
   }
+
+  // 未保存を持つ画面（共同編集）が /signin への移動を止めている間の /me の拒否
+  describe('移動を止める画面がある間', () => {
+    let assignSpy: ReturnType<typeof vi.spyOn>;
+    let release: () => void;
+    let held: boolean;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      held = true;
+      release = holdSessionRedirect(() => held);
+      assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      release();
+      sessionRestored();
+      vi.useRealTimers();
+      assignSpy.mockRestore();
+      fetchMock.mockReset();
+    });
+
+    function rejectMe(status: number) {
+      meQueryMockState.controlled = true;
+      meQueryMockState.isError.value = true;
+      meQueryMockState.error.value = { response: { status } };
+    }
+
+    /** 利用者の入った store を、マウントするコンポーネントと共有する */
+    function mountSignedIn(opts?: { guard?: boolean }) {
+      const pinia = createPinia();
+      setActivePinia(pinia);
+      const store = useAuthStore();
+      store.setUser(mockUser as never);
+      mount(
+        defineComponent({
+          setup() {
+            useAuthSession(opts);
+            return {};
+          },
+          template: '<div />',
+        }),
+        { global: { plugins: [[VueQueryPlugin, { queryClient }], pinia] } },
+      );
+      return store;
+    }
+
+    it.each([
+      [401, '/signin'],
+      [403, expect.stringContaining('/auth/2fa')],
+    ])(
+      '/me が %i でも利用者を消さず、移動もしない。止めなくなったら消して移動する',
+      async (status, destination) => {
+        rejectMe(status);
+        const store = mountSignedIn({ guard: true });
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(assignSpy).not.toHaveBeenCalled();
+        expect(store.user).not.toBeNull();
+        expect(sessionExpired.value).toBe(true);
+
+        held = false;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(store.user).toBeNull();
+        expect(assignSpy).toHaveBeenCalledExactlyOnceWith(destination);
+      },
+    );
+
+    it('ガードの無い呼び出しは、今までどおり利用者をすぐ消し、移動も予約もしない', async () => {
+      rejectMe(401);
+      const store = mountSignedIn();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(store.user).toBeNull();
+      expect(sessionExpired.value).toBe(false);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('/signin の上では、今までどおり利用者をすぐ消し、移動も予約もしない', async () => {
+      mockPagePathname.value = '/signin';
+      rejectMe(401);
+      const store = mountSignedIn({ guard: true });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(store.user).toBeNull();
+      expect(sessionExpired.value).toBe(false);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('セッションが戻ったら /me を取り直し、利用者を保ったまま移動しない', async () => {
+      let signedIn = false;
+      fetchMock.mockImplementation(
+        async () =>
+          new Response(JSON.stringify(signedIn ? mockUser : { message: 'unauthorized' }), {
+            status: signedIn ? 200 : 401,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      );
+      const store = mountSignedIn({ guard: true });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(sessionExpired.value).toBe(true);
+      expect(assignSpy).not.toHaveBeenCalled();
+      const before = fetchMock.mock.calls.length;
+
+      signedIn = true;
+      sessionRestored();
+      await vi.advanceTimersByTimeAsync(0);
+      await flushPromises();
+      // 前の試験のコンポーネントも同じ sessionExpired を見て取り直すので、回数は固定しない
+      expect(fetchMock.mock.calls.length).toBeGreaterThan(before);
+      expect(store.user).not.toBeNull();
+
+      held = false;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+  });
 
   it('/me が 401 で clearUser が呼ばれてもコメントの下書きは残る', async () => {
     resetCommentDrafts();

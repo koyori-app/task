@@ -21,6 +21,7 @@ const collab = vi.hoisted(() => ({
     onFlushed?: (file: unknown, markdown: string | null) => void;
   },
   unsaved: false,
+  awaiting: false,
   flushNow: vi.fn(),
   dismissReset: vi.fn(),
 }));
@@ -31,6 +32,7 @@ vi.mock('@/composables/useDocumentCollab', () => ({
     return {
       state: collab.state,
       hasUnsaved: () => collab.unsaved,
+      awaitingSave: () => collab.awaiting,
       flushNow: collab.flushNow,
       dismissReset: collab.dismissReset,
     };
@@ -38,6 +40,7 @@ vi.mock('@/composables/useDocumentCollab', () => ({
 }));
 
 import DocumentDetail from '../DocumentDetail.vue';
+import { sessionRedirectHeld } from '@/lib/api-vue-query';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 
 // window にリスナー（Cmd+S・離脱確認）を張るので、テストごとに必ず外す
@@ -387,6 +390,7 @@ describe('DocumentDetail 共同編集', () => {
 
   it.each([
     ['offline', '接続が切れています。つながり次第保存します'],
+    ['signed-out', 'セッションが切れています。サインインし直すと保存します'],
     ['forbidden', 'このドキュメントを編集できなくなりました'],
     ['outdated', '画面が古くなりました。再読み込みしてください'],
   ] as const)('%s ではエディタを残して編集を止め、知らせる', async (status, message) => {
@@ -396,7 +400,30 @@ describe('DocumentDetail 共同編集', () => {
     setCollab({ status });
     await flushPromises();
     expect(wrapper.text()).toContain(message);
+    // セッション切れを「削除された」と出さない
+    if (status === 'signed-out') {
+      expect(wrapper.text()).not.toContain('このドキュメントは削除されました');
+    }
     expect(editorOf(wrapper).isEditable).toBe(false);
+  });
+
+  it('保存できる未保存がある間だけ、セッション切れの /signin への移動を止める', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    expect(sessionRedirectHeld()).toBe(false);
+    collab.awaiting = true;
+    expect(sessionRedirectHeld()).toBe(true);
+    // 止まった後（保存できる見込みが無い）は、未保存が残っていても止めない
+    collab.unsaved = true;
+    collab.awaiting = false;
+    expect(sessionRedirectHeld()).toBe(false);
+
+    collab.awaiting = true;
+    wrapper.unmount();
+    expect(sessionRedirectHeld()).toBe(false);
+    collab.unsaved = false;
+    collab.awaiting = false;
   });
 
   it('一度つながった後の connecting では、エディタを残して編集を止め、切れたとは出さない', async () => {
@@ -552,6 +579,13 @@ describe('DocumentDetail 共同編集', () => {
       .querySelector('a')!
       .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     expect(confirm).toHaveBeenCalledOnce();
+    // 新しいタブで開くリンク（セッション切れの帯のサインイン）は、このタブを離れないので聞かない
+    confirm.mockClear();
+    body.innerHTML = '<a href="/signin" target="_blank" rel="noopener">サインイン画面を開く</a>';
+    body
+      .querySelector('a')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(confirm).not.toHaveBeenCalled();
     body.remove();
 
     collab.unsaved = false;

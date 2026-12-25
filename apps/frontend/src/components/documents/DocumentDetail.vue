@@ -33,6 +33,7 @@ import {
   driveFileRevisionsQueryOptions,
   driveFileTasksQueryOptions,
   fetchClient,
+  holdSessionRedirect,
   projectRootFoldersQueryOptions,
   useAssignableUsersQuery,
   useMeQuery,
@@ -230,6 +231,7 @@ const SAVE_LABELS = {
 } as const;
 const STATUS_MESSAGES: Partial<Record<string, string>> = {
   offline: '接続が切れています。つながり次第保存します',
+  'signed-out': 'セッションが切れています。サインインし直すと保存します',
   forbidden: 'このドキュメントを編集できなくなりました',
   gone: 'このドキュメントは削除されました',
   'too-large': 'このドキュメントは大きすぎて共同編集できません',
@@ -304,11 +306,13 @@ function onBeforeUnload(event: BeforeUnloadEvent) {
 // クライアント遷移（リンク）は beforeunload を通らないので、捕捉段階でリンクの
 // クリックを止める。shortcut: ブラウザの戻る（popstate）は止めない。必要になったら
 // vike の遷移フックで扱う。編集中の本文のリンク（タスク参照を除く）と本文の外部リンクは
-// 新しいタブで開くので聞かない
+// 新しいタブで開くので聞かない。`target="_blank"` のリンク（セッション切れの帯のサインイン）も
+// このタブを離れないので聞かない
 function onLinkClick(event: MouseEvent) {
   if (!hasUnsaved()) return;
   const anchor = (event.target as Element | null)?.closest?.<HTMLElement>('a[href]');
   if (!anchor) return;
+  if (anchor.getAttribute('target') === '_blank') return;
   if (anchor.isContentEditable && !anchor.classList.contains(EDITOR_TASK_REF_CLASS)) return;
   const external = classifyLink(anchor.getAttribute('href')!, location.href)?.kind === 'external';
   if (external && anchor.closest(`.${KFM_CONTENT_CLASS}`)) return;
@@ -317,12 +321,17 @@ function onLinkClick(event: MouseEvent) {
   event.stopPropagation();
 }
 
+// 未保存があり、まだ保存できる間は、セッション切れの /signin への自動の移動を止める。
+// 別のタブでサインインし直せば、送り直しがそのまま通る
+let releaseSessionRedirect: (() => void) | undefined;
 onMounted(() => {
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('beforeunload', onBeforeUnload);
   window.addEventListener('click', onLinkClick, true);
+  releaseSessionRedirect = holdSessionRedirect(() => bodyUploading.value || collab.awaitingSave());
 });
 onBeforeUnmount(() => {
+  releaseSessionRedirect?.();
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('beforeunload', onBeforeUnload);
   window.removeEventListener('click', onLinkClick, true);

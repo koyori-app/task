@@ -4,6 +4,13 @@ import * as Y from 'yjs';
 import { toInitialState, toMarkdown } from '@/lib/documents/editor/codec';
 import { SCHEMA_VERSION } from '@/lib/documents/editor/schema';
 import {
+  holdSessionRedirect,
+  redirectToSignIn,
+  sessionExpired,
+  sessionRedirectOnHold,
+  sessionRestored,
+} from '@/lib/api-vue-query';
+import {
   createCollabSession,
   fitsKeepalive,
   fromBase64,
@@ -629,6 +636,146 @@ describe('createCollabSession', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(session.snapshot.status).toBe(expected);
     expect(server.sources).toHaveLength(0);
+    // もう送らないので「保存中…」を出さず、/signin への移動も止めない
+    expect(session.snapshot.saveState).toBe('unsaved');
+    expect(session.hasUnsaved()).toBe(true);
+    expect(session.awaitingSave()).toBe(false);
+  });
+
+  describe('401（セッション切れ）', () => {
+    const UNAUTHORIZED = { status: 401, message: 'unauthorized' };
+    let assignSpy: ReturnType<typeof vi.spyOn>;
+    let release: (() => void) | undefined;
+
+    beforeEach(() => {
+      sessionRestored();
+      assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      release?.();
+      release = undefined;
+      sessionRestored();
+      assignSpy.mockRestore();
+    });
+
+    /** DocumentDetail と同じく、保存できる未保存がある間は /signin への移動を止める */
+    function hold(session: CollabSession) {
+      release = holdSessionRedirect(() => session.awaitingSave());
+    }
+
+    it.each(['updates', 'flush', 'get'] as const)(
+      '%s の 401 は signed-out にして送信待ちを残し、次に通ったら送る',
+      async (route) => {
+        const { session } = open();
+        hold(session);
+        await session.start();
+        await connectLast();
+        server.overrides.set(route, [UNAUTHORIZED]);
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+        if (route === 'get') {
+          // 更新は受理済みで、flush の前の状態の取り直し（SSE のつなぎ直し）が 401 になる
+          server.sources[0]!.drop();
+          server.sources[0]!.open();
+          await vi.advanceTimersByTimeAsync(0);
+        }
+
+        expect(session.snapshot.status).toBe('signed-out');
+        expect(session.snapshot.saveState).toBe('unsaved');
+        expect(session.hasUnsaved()).toBe(true);
+        expect(session.awaitingSave()).toBe(true);
+        expect(server.sources).toHaveLength(1);
+        expect(sessionExpired.value).toBe(true);
+        expect(sessionRedirectOnHold.value).toBe(true);
+        expect(server.body).not.toContain('x');
+
+        // 別のタブでサインインし直した後の送り直しが通る
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(session.snapshot.status).toBe('synced');
+        expect(session.snapshot.saveState).toBe('saved');
+        expect(server.body).toContain('x');
+        expect(sessionExpired.value).toBe(false);
+        expect(sessionRedirectOnHold.value).toBe(false);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(assignSpy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('401 が続く間は、間隔を空けて送り直し続け、/signin へ移動しない', async () => {
+      const { session } = open();
+      hold(session);
+      await session.start();
+      await connectLast();
+      server.overrides.set('updates', [UNAUTHORIZED, UNAUTHORIZED, UNAUTHORIZED]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(server.routes('updates')).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(server.routes('updates')).toHaveLength(2);
+      expect(session.snapshot.status).toBe('signed-out');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(server.routes('updates')).toHaveLength(3);
+      expect(session.snapshot.status).toBe('signed-out');
+      expect(session.awaitingSave()).toBe(true);
+      expect(assignSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(server.routes('updates')).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(server.body).toContain('x');
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('通信の失敗に替わったら offline に戻し、401 に戻れば signed-out にする', async () => {
+      const { session } = open();
+      hold(session);
+      await session.start();
+      await connectLast();
+      server.overrides.set('updates', [UNAUTHORIZED, 503, UNAUTHORIZED]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('signed-out');
+      // 5xx はセッションの有無を示さないので、表示は変えない
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(session.snapshot.status).toBe('signed-out');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(session.snapshot.status).toBe('signed-out');
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(session.snapshot.status).toBe('synced');
+    });
+
+    // /me などの別の API が先に 401 を受け、共同編集の次の通信の前にサインインが済んだ場合
+    it('共同編集が 401 を見ていなくても、通った応答で共通のセッション切れを戻す', async () => {
+      const { session } = open();
+      hold(session);
+      await session.start();
+      await connectLast();
+      type(session, 'x');
+      redirectToSignIn(() => '/signin', 2000);
+      expect(sessionExpired.value).toBe(true);
+      expect(sessionRedirectOnHold.value).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sessionExpired.value).toBe(false);
+      // 未保存が無くなった後も、有効なセッションのまま /signin へ移らない
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(session.hasUnsaved()).toBe(false);
+      expect(assignSpy).not.toHaveBeenCalled();
+    });
+
+    it('最初の取得の 401 は未保存が無いので、/signin への移動を止めない', async () => {
+      server.overrides.set('get', [UNAUTHORIZED, UNAUTHORIZED, UNAUTHORIZED]);
+      const { session } = open();
+      hold(session);
+      void session.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('connecting');
+      expect(session.awaitingSave()).toBe(false);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(assignSpy).toHaveBeenCalledExactlyOnceWith('/signin');
+    });
   });
 
   it('flush の 413 は保存容量の超過として出し、編集は続けられる', async () => {
