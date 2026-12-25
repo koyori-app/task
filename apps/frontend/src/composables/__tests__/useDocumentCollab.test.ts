@@ -103,7 +103,10 @@ class FakeServer {
   overrides = new Map<Route, (number | null | { status: number; message: string })[]>();
   /** 経路ごとの応答までの時間（ms）。待った後で overrides と epoch を見る */
   latency = new Map<Route, number>();
-  /** 受理した要求の ID と、そのとき振った seq。同じ ID の再送は預からず、中継せず、この seq を返す */
+  /**
+   * 受理した要求の ID と、そのとき振った seq。`request_id` と `client_id` が揃った要求だけを記録する。
+   * 同じ ID の再送は預からず、この seq で中継し直して返す
+   */
   requests = new Map<string, number>();
   /** 1 回の更新と、状態 + 更新の合計の上限（バイト）。超えたら 413。記録に当たった再送では数えない */
   maxUpdateBytes = Infinity;
@@ -227,14 +230,22 @@ class FakeServer {
         return Response.json(this.collab());
       }
       case 'updates': {
-        const { epoch, update, request_id } = body as {
+        const { epoch, update, request_id, client_id } = body as {
           epoch: string;
           update: string;
           request_id?: string;
+          client_id?: string;
         };
         if (epoch !== this.epoch || !this.state) return Response.json({}, { status: 409 });
-        const done = request_id === undefined ? undefined : this.requests.get(request_id);
-        if (done !== undefined) return Response.json({ seq: done });
+        // 本物と同じく、両方が揃った要求だけを冪等にする
+        const key = typeof client_id === 'string' ? request_id : undefined;
+        const done = key === undefined ? undefined : this.requests.get(key);
+        if (done !== undefined) {
+          for (const source of [...this.sources]) {
+            source.emit('update', { epoch: this.epoch, seq: done, data: update });
+          }
+          return Response.json({ seq: done });
+        }
         const bytes = fromBase64(update);
         if (
           bytes.length > this.maxUpdateBytes ||
@@ -245,7 +256,7 @@ class FakeServer {
         this.updates.push(bytes);
         this.seq += 1;
         const seq = this.seq;
-        if (request_id !== undefined) this.requests.set(request_id, seq);
+        if (key !== undefined) this.requests.set(key, seq);
         for (const source of [...this.sources]) {
           source.emit('update', { epoch: this.epoch, seq, data: update });
         }
@@ -522,6 +533,7 @@ describe('createCollabSession', () => {
     expect(sent()).toHaveLength(3);
     expect(sent()[1]!.request_id).toBe(sent()[0]!.request_id);
     expect(sent()[2]!.request_id).not.toBe(sent()[0]!.request_id);
+    expect(sent()[0]!.client_id).toEqual(expect.stringMatching(/./));
     expect(new Set(sent().map((body) => body.client_id)).size).toBe(1);
     expect(server.updates).toHaveLength(2);
     expect(session.hasUnsaved()).toBe(true);
