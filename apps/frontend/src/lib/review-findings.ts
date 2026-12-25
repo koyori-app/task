@@ -12,6 +12,7 @@ export const SEVERITIES: FindingSeverity[] = ['high', 'medium', 'low', 'nit'];
 export const STATES: FindingState[] = [
   'open',
   'fixing',
+  'help_wanted',
   'fixed',
   'verified',
   'deferred',
@@ -28,6 +29,7 @@ export const SEVERITY_LABELS: Record<FindingSeverity, string> = {
 export const STATE_LABELS: Record<FindingState, string> = {
   open: 'Open',
   fixing: 'Fixing',
+  help_wanted: 'Help wanted',
   fixed: 'Fixed',
   verified: 'Verified',
   deferred: 'Deferred',
@@ -36,7 +38,7 @@ export const STATE_LABELS: Record<FindingState, string> = {
 
 /** マージ判定で「未解決」と数える状態（backend の `counts_as_unresolved` と対）。一覧の並びに使う。 */
 export function countsAsUnresolved(state: FindingState): boolean {
-  return state === 'open' || state === 'fixing' || state === 'fixed';
+  return state === 'open' || state === 'fixing' || state === 'help_wanted' || state === 'fixed';
 }
 
 /** 一覧の並び: 重大度が高い順 → 未解決を先に → 新しいラウンドを先に。 */
@@ -59,7 +61,7 @@ const RESOLVED_STATES: readonly string[] = ['verified', 'deferred', 'rejected'];
 
 /**
  * ファイルの件数（解決 / 全体）と色。解決は verified・deferred・rejected で、fixed は
- * 確認が済んでいないので数えない。open・fixing が残れば danger、残りが fixed だけなら
+ * 確認が済んでいないので数えない。open・fixing・help_wanted が残れば danger、残りが fixed だけなら
  * warning、全部解決なら success。知らない状態は未解決として danger に倒す。
  */
 export function fileProgress(findings: readonly Pick<ReviewFinding, 'state'>[]): FileProgress {
@@ -166,17 +168,17 @@ export type FindingActionButton = {
   to: FindingState;
   label: string;
   variant: 'secondary' | 'tertiary' | 'ghost';
-  icon: 'start' | 'check' | 'undo' | 'defer' | 'reject';
+  icon: 'start' | 'help' | 'check' | 'undo' | 'defer' | 'reject';
   danger: boolean;
-  /** 押すと理由の入力欄を開く（deferred / rejected） */
-  form: 'defer' | 'reject' | null;
+  /** 押すと理由の入力欄を開く（help_wanted / deferred / rejected） */
+  form: 'help' | 'defer' | 'reject' | null;
   /** 無効で出すときの理由。押せるボタンは null */
   disabledReason: string | null;
 };
 
 type ActionSpec = Pick<FindingActionButton, 'to' | 'label' | 'icon'> & {
   side: 'left' | 'right';
-  form?: 'defer' | 'reject';
+  form?: 'help' | 'defer' | 'reject';
 };
 
 /**
@@ -191,17 +193,27 @@ export function findingActionButtons(
   finding: ReviewFinding,
   viewerId: string,
 ): { left: FindingActionButton[]; right: FindingActionButton[] } {
+  const reopenLabels: Partial<Record<FindingState, string>> = {
+    fixing: '着手を取り消す',
+    help_wanted: '助けの要請を取り消す',
+  };
   const reopen: ActionSpec =
     finding.state === 'fixed'
       ? { to: 'open', label: 'レビューに戻す', icon: 'undo', side: 'right' }
       : {
           to: 'open',
-          label: finding.state === 'fixing' ? '着手を取り消す' : '再オープン',
+          label: reopenLabels[finding.state] ?? '再オープン',
           icon: 'undo',
           side: 'left',
         };
   const specs: ActionSpec[] = [
-    { to: 'fixing', label: '修正に着手する', icon: 'start', side: 'left' },
+    {
+      to: 'fixing',
+      label: finding.state === 'help_wanted' ? '修正を再開する' : '修正に着手する',
+      icon: 'start',
+      side: 'left',
+    },
+    { to: 'help_wanted', label: '助けを求める…', icon: 'help', side: 'left', form: 'help' },
     { to: 'fixed', label: '修正した', icon: 'check', side: 'left' },
     { to: 'verified', label: '確認した', icon: 'check', side: 'left' },
     reopen,

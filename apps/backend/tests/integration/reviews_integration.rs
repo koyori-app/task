@@ -337,7 +337,7 @@ async fn the_fixer_can_mark_a_finding_as_fixing() {
     assert!(body["fixed_by"].is_null(), "着手は修正の宣言ではない");
     assert_eq!(
         body["available_actions"],
-        serde_json::json!(["open", "fixed"])
+        serde_json::json!(["open", "help_wanted", "fixed"])
     );
 
     let summary = json(
@@ -371,6 +371,102 @@ async fn the_fixer_can_mark_a_finding_as_fixing() {
     let body = json(res).await;
     assert_eq!(body["state"], "fixed");
     assert_eq!(body["fixed_by"], fx.developer.id.to_string());
+
+    fx.app.cleanup_user(fx.reviewer.id).await;
+    fx.app.cleanup_user(fx.developer.id).await;
+}
+
+/// 直せない指摘は help_wanted（助けを求める）にして知らせられる（TASK-854）。
+/// マージ判定では未解決のまま数え、確認・取り下げへは直接進めない。
+#[tokio::test]
+async fn the_fixer_can_ask_for_help_on_a_finding() {
+    let mut fx = setup().await;
+    fx.login(&fx.reviewer.clone()).await;
+    let (_, finding_id) = submit_round(&fx, 854, "high", "直し方が分からない").await;
+
+    // レビュー側でない修正者が、理由を添えて助けを求める
+    fx.login(&fx.developer.clone()).await;
+    let res = fx
+        .app
+        .patch_json_with_session(
+            &format!("{}/{finding_id}", fx.findings_path()),
+            serde_json::json!({ "state": "help_wanted", "note": "再現できない" }),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json(res).await;
+    assert_eq!(body["state"], "help_wanted");
+    assert!(body["fixed_by"].is_null(), "助けの要請は修正の宣言ではない");
+    assert_eq!(
+        body["available_actions"],
+        serde_json::json!(["open", "fixing", "fixed"])
+    );
+    let last = body["transitions"]
+        .as_array()
+        .and_then(|rows| rows.last())
+        .expect("transition");
+    assert_eq!(last["from_state"], "open");
+    assert_eq!(last["to_state"], "help_wanted");
+    assert_eq!(last["note"], "再現できない");
+
+    let summary = json(
+        fx.app
+            .get_with_session(&format!("{}/summary?pr=854", fx.reviews_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(summary["blocking"], 1, "help_wanted は未解決として数える");
+    assert_eq!(summary["mergeable"], false);
+
+    // 一覧は help_wanted で絞り込める
+    let filtered = json(
+        fx.app
+            .get_with_session(&format!("{}?pr=854&state=help_wanted", fx.findings_path()))
+            .await,
+    )
+    .await;
+    assert_eq!(filtered.as_array().expect("findings").len(), 1);
+
+    // ラウンドの作成者へ 1 件届き、助けを求めた本人には届かない
+    let notifications = |body: serde_json::Value| -> Vec<serde_json::Value> {
+        body["notifications"]
+            .as_array()
+            .expect("notifications")
+            .iter()
+            .filter(|n| n["notification_type"] == "review_finding_changed")
+            .cloned()
+            .collect()
+    };
+    let own = json(fx.app.get_with_session("/v1/users/me/notifications").await).await;
+    assert!(notifications(own).is_empty(), "本人には届かない");
+    fx.login(&fx.reviewer.clone()).await;
+    let received =
+        notifications(json(fx.app.get_with_session("/v1/users/me/notifications").await).await);
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0]["payload"]["to"], "help_wanted");
+    assert_eq!(received[0]["payload"]["note"], "再現できない");
+
+    // 確認・取り下げへは、権限を持つレビュー側（指摘の作者）でも直接進めない
+    for state in ["verified", "rejected", "help_wanted"] {
+        assert_eq!(
+            transition(&fx, &finding_id, state).await.status(),
+            StatusCode::CONFLICT,
+            "help_wanted からは {state} へ遷移できない"
+        );
+    }
+
+    // 取り消しと、修正の再開・再要請・修正の宣言は修正側が行える
+    fx.login(&fx.developer.clone()).await;
+    for state in ["open", "help_wanted", "fixing", "help_wanted"] {
+        assert_eq!(
+            transition(&fx, &finding_id, state).await.status(),
+            StatusCode::OK,
+            "{state} へ遷移できる"
+        );
+    }
+    let res = transition(&fx, &finding_id, "fixed").await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json(res).await["fixed_by"], fx.developer.id.to_string());
 
     fx.app.cleanup_user(fx.reviewer.id).await;
     fx.app.cleanup_user(fx.developer.id).await;
@@ -505,7 +601,14 @@ async fn invalid_transitions_are_rejected() {
     );
 
     // verified は終端。どこへも戻せない
-    for state in ["open", "fixing", "fixed", "deferred", "rejected"] {
+    for state in [
+        "open",
+        "fixing",
+        "help_wanted",
+        "fixed",
+        "deferred",
+        "rejected",
+    ] {
         assert_eq!(
             transition(&fx, &finding_id, state).await.status(),
             StatusCode::CONFLICT,
@@ -1114,7 +1217,7 @@ async fn a_pull_request_without_any_round_is_not_mergeable() {
 }
 
 /// PR 一覧の `blocking_fixed` は High / Medium かつ fixed だけを数え、`blocking` /
-/// `unresolved` は従来どおり open / fixing / fixed を数える（TASK-302）。
+/// `unresolved` は従来どおり open / fixing / help_wanted / fixed を数える（TASK-302）。
 #[tokio::test]
 async fn pull_request_list_separates_fixed_blocking_findings() {
     let mut fx = setup().await;
@@ -1128,6 +1231,8 @@ async fn pull_request_list_separates_fixed_blocking_findings() {
     submit_round(&fx, 732, "medium", "open の Medium").await;
     // 733: 着手中（fixing）だけ
     let (_, fixing) = submit_round(&fx, 733, "high", "fixing の High").await;
+    // 734: 助けを求めている（help_wanted）だけ
+    let (_, help_wanted) = submit_round(&fx, 734, "high", "help_wanted の High").await;
 
     fx.login(&fx.developer.clone()).await;
     for id in [&high_fixed, &medium_fixed, &low_fixed, &mixed_fixed] {
@@ -1135,6 +1240,10 @@ async fn pull_request_list_separates_fixed_blocking_findings() {
     }
     assert_eq!(
         transition(&fx, &fixing, "fixing").await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        transition(&fx, &help_wanted, "help_wanted").await.status(),
         StatusCode::OK
     );
 
@@ -1152,10 +1261,14 @@ async fn pull_request_list_separates_fixed_blocking_findings() {
             .unwrap_or_else(|| panic!("PR {pr} が一覧にある: {prs}"))
             .clone()
     };
-    for (pr, unresolved, blocking, blocking_fixed) in
-        [(731, 3, 2, 2), (732, 2, 2, 1), (733, 1, 1, 0)]
-    {
+    for (pr, unresolved, unresolved_fixed, blocking, blocking_fixed) in [
+        (731, 3, 3, 2, 2),
+        (732, 2, 1, 2, 1),
+        (733, 1, 0, 1, 0),
+        (734, 1, 0, 1, 0),
+    ] {
         let row = row(pr);
+        assert_eq!(row["unresolved_fixed"], unresolved_fixed, "PR {pr}: {row}");
         assert_eq!(row["unresolved"], unresolved, "PR {pr}: {row}");
         assert_eq!(row["blocking"], blocking, "PR {pr}: {row}");
         assert_eq!(row["blocking_fixed"], blocking_fixed, "PR {pr}: {row}");
@@ -2007,27 +2120,27 @@ async fn available_actions_follow_the_role_rules() {
     // 指摘の作者: 修正・繰り延べ・取り下げ。High には繰り延べが出ない
     assert_eq!(
         actions_in_list(&fx, 801, &low).await,
-        actions(&["fixing", "fixed", "deferred", "rejected"])
+        actions(&["fixing", "help_wanted", "fixed", "deferred", "rejected"])
     );
     assert_eq!(
         actions_in_detail(&fx, &low_review).await,
-        actions(&["fixing", "fixed", "deferred", "rejected"]),
+        actions(&["fixing", "help_wanted", "fixed", "deferred", "rejected"]),
         "ラウンド詳細も同じ値"
     );
     assert_eq!(
         actions_in_list(&fx, 802, &high).await,
-        actions(&["fixing", "fixed", "rejected"])
+        actions(&["fixing", "help_wanted", "fixed", "rejected"])
     );
 
     // 作者でない修正者には取り下げが出ない
     fx.login(&fx.developer.clone()).await;
     assert_eq!(
         actions_in_list(&fx, 801, &low).await,
-        actions(&["fixing", "fixed", "deferred"])
+        actions(&["fixing", "help_wanted", "fixed", "deferred"])
     );
     assert_eq!(
         actions_in_list(&fx, 802, &high).await,
-        actions(&["fixing", "fixed"])
+        actions(&["fixing", "help_wanted", "fixed"])
     );
 
     // 修正者が fixed を宣言する。修正者はレビュー側でないので確認も差し戻しも出ない
@@ -2107,7 +2220,7 @@ async fn available_actions_require_write_review_scope() {
     assert_eq!(list[0]["id"], finding_id);
     assert_eq!(
         list[0]["available_actions"],
-        serde_json::json!(["fixing", "fixed", "deferred", "rejected"])
+        serde_json::json!(["fixing", "help_wanted", "fixed", "deferred", "rejected"])
     );
 
     fx.app.cleanup_user(fx.reviewer.id).await;
@@ -2124,7 +2237,7 @@ async fn available_actions_offer_the_owner_rejection_for_a_departed_reviewer() {
     fx.login(&fx.reviewer.clone()).await;
     assert_eq!(
         actions_in_list(&fx, 803, &finding).await,
-        serde_json::json!(["fixing", "fixed", "deferred"]),
+        serde_json::json!(["fixing", "help_wanted", "fixed", "deferred"]),
         "作者が在籍していればオーナーでも出ない"
     );
 
@@ -2137,7 +2250,7 @@ async fn available_actions_offer_the_owner_rejection_for_a_departed_reviewer() {
 
     assert_eq!(
         actions_in_list(&fx, 803, &finding).await,
-        serde_json::json!(["fixing", "fixed", "deferred", "rejected"])
+        serde_json::json!(["fixing", "help_wanted", "fixed", "deferred", "rejected"])
     );
 
     fx.app.cleanup_user(fx.reviewer.id).await;
@@ -2487,7 +2600,7 @@ async fn carry_over_copies_unresolved_findings_into_new_rounds() {
     link_repo(&fx, "acme", "app").await;
     fx.login(&fx.reviewer.clone()).await;
 
-    // 元 PR: R1 に 4 件（open / fixed / verified / rejected）、R2 は指摘なし
+    // 元 PR: R1 に 5 件（open / fixed / verified / rejected / help_wanted）、R2 は指摘なし
     let (review_1, ids) = submit_round_with(
         &fx,
         790,
@@ -2497,11 +2610,16 @@ async fn carry_over_copies_unresolved_findings_into_new_rounds() {
             ("medium", "fixed のまま"),
             ("low", "verified 済み"),
             ("nit", "rejected 済み"),
+            ("high", "help_wanted のまま"),
         ],
     )
     .await;
     submit_round_with(&fx, 790, NEW_HEAD, &[]).await;
     fx.login(&fx.developer.clone()).await;
+    assert_eq!(
+        transition(&fx, &ids[4], "help_wanted").await.status(),
+        StatusCode::OK
+    );
     assert_eq!(
         transition(&fx, &ids[1], "fixed").await.status(),
         StatusCode::OK
@@ -2563,10 +2681,17 @@ async fn carry_over_copies_unresolved_findings_into_new_rounds() {
     assert_eq!(copy["carried_from"]["review_id"], review_1);
     assert_eq!(copy["carried_from"]["pr_number"], 790);
     assert_eq!(copy["carried_from"]["round"], 1);
-    assert_eq!(copy["finding_count"], 2);
+    assert_eq!(copy["finding_count"], 3);
 
     let copied = copy["findings"].as_array().expect("findings");
-    assert_eq!(copied.len(), 2, "open と fixed だけ: {copied:?}");
+    assert_eq!(
+        copied.len(),
+        3,
+        "open と fixed と help_wanted だけ: {copied:?}"
+    );
+    let help_wanted = finding_titled(copied, "help_wanted のまま");
+    assert_eq!(help_wanted["state"], "help_wanted", "状態は元のまま");
+    assert_eq!(help_wanted["carried_from_finding_id"], ids[4]);
     let open = finding_titled(copied, "open のまま");
     assert_eq!(open["state"], "open");
     assert_eq!(open["severity"], "high");
@@ -2594,7 +2719,7 @@ async fn carry_over_copies_unresolved_findings_into_new_rounds() {
     );
 
     // 引き継ぎ先の一覧にも出る。元 PR は件数も状態も変わらない
-    assert_eq!(findings_of(&fx, 1119).await.len(), 2);
+    assert_eq!(findings_of(&fx, 1119).await.len(), 3);
     assert_eq!(source_state(findings_of(&fx, 790).await), source_before);
     assert!(
         findings_of(&fx, 790)
