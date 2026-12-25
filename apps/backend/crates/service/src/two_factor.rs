@@ -5,10 +5,10 @@
 use crate::db_handle::DbConn;
 use chrono::Utc;
 use sea_orm::prelude::Uuid;
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, LockType};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, TransactionTrait,
+    EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
 };
 
 use common::cache::redis::RedisConnection;
@@ -32,6 +32,19 @@ use crate::totp::{
 async fn load_user<C: ConnectionTrait>(db: &C, user_id: Uuid) -> Result<users::Model, AuthError> {
     users::Entity::find_by_id(user_id)
         .one(db)
+        .await?
+        .ok_or(AuthError::Unauthorized)
+}
+
+/// 2FA の状態を書くトランザクションは users の行を最初に掴む。`disable_totp` と管理者の強制リセットと順序を揃える。
+/// FOR UPDATE にしない（recovery_codes の INSERT の外部キーの検査を待たせないため）。
+async fn lock_user(
+    txn: &sea_orm::DatabaseTransaction,
+    user_id: Uuid,
+) -> Result<users::Model, AuthError> {
+    users::Entity::find_by_id(user_id)
+        .lock(LockType::NoKeyUpdate)
+        .one(txn)
         .await?
         .ok_or(AuthError::Unauthorized)
 }
@@ -207,6 +220,7 @@ pub async fn complete_totp_setup(
 
     let codes = generate_recovery_codes();
     let txn = db.begin().await?;
+    lock_user(&txn, user_id).await?;
 
     // 検証の間に setup が秘密を入れ替えたか、同時の verify-setup が先に通っていれば有効にしない
     if !mark_totp_verified(&txn, user_id, &cred.secret_enc, step).await? {
@@ -284,6 +298,10 @@ pub async fn regenerate_recovery_codes(
 
     let codes = generate_recovery_codes();
     let txn = db.begin().await?;
+    // コードの検証の後に 2FA が外されていれば、外れた 2FA にコードを残さない
+    if !lock_user(&txn, user_id).await?.totp_enabled {
+        return Err(AuthError::TwoFactorNotEnabled);
+    }
     recovery_codes::Entity::delete_many()
         .filter(recovery_codes::Column::UserId.eq(user_id))
         .exec(&txn)

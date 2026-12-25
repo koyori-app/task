@@ -566,14 +566,6 @@ async fn tenant_bots_all_mail_templates_are_suppressed_at_delivery() {
         )
         .await
         .unwrap();
-        service::password_reset_delivery::send_password_reset_email(
-            &smtp,
-            address,
-            &app.state.settings,
-            "reset",
-        )
-        .await
-        .unwrap();
         service::password_reset_email_delivery::send_password_reset_email(
             &smtp,
             address,
@@ -604,7 +596,7 @@ async fn tenant_bots_all_mail_templates_are_suppressed_at_delivery() {
         .unwrap();
     }
     let sent = sent.lock().unwrap();
-    assert_eq!(sent.len(), 5);
+    assert_eq!(sent.len(), 4);
     assert!(
         sent.iter()
             .all(|mail| mail.to == "human-control@example.com")

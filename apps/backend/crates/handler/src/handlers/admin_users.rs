@@ -17,7 +17,7 @@ use payload::users::UserResponse;
 use service::auth::generate_email_verification_token;
 use service::email::normalize_email;
 use service::password_reset;
-use service::password_reset_delivery;
+use service::password_reset_email_delivery;
 use uuid::Uuid;
 
 // 本体は service にある。統合テストがこのパスで使う
@@ -288,7 +288,7 @@ pub async fn password_reset(
         .await
         .map_err(AppError::Internal)?;
 
-    password_reset_delivery::send_password_reset_email(
+    password_reset_email_delivery::send_password_reset_email(
         &state.smtp_client,
         &send_to,
         &state.settings,
