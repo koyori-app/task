@@ -20,7 +20,9 @@ use yrs::updates::decoder::Decode;
 use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
 
 use crate::error::AppError;
-use entity::{drive_file_collab, drive_file_collab_updates, drive_files, tenants};
+use entity::{
+    drive_file_collab, drive_file_collab_requests, drive_file_collab_updates, drive_files, tenants,
+};
 use payload::drive_files::file_etag;
 
 /// 共同編集できる本文と、flush の Markdown の上限
@@ -36,6 +38,19 @@ pub const MAX_AWARENESS_BYTES: usize = 16 << 10;
 pub const MAX_PENDING_UPDATES: u64 = 256;
 /// 畳まずに預かる更新の大きさの上限（バイト）。超えそうなら、新しい更新を預かる前に畳む
 pub const MAX_PENDING_BYTES: i64 = 1 << 20;
+/// クライアント（`client_id`）ごとに残す、受理した要求の記録の数。クライアントが応答を待つ要求は
+/// 8 個までで、`leave()` が並べて送ると受理の順（seq）が送信待ちの順と入れ替わる。待っている 1 つより
+/// 新しい seq の記録は、先に並ぶ 7 個と後に並ぶ 7 個の 14 個までなので、16 個残せば消えない
+pub const MAX_CLIENT_REQUESTS: u64 = 16;
+// shortcut: 7 日より長く応答を待ったタブの再送は冪等にならない。必要になれば閉じたセッションを別の手段で見分ける
+const REQUEST_TTL_DAYS: i64 = 7;
+
+/// 更新の要求の識別。同じ `request_id` の再送は、同じファイル・epoch の中で 1 回だけ預かる
+#[derive(Debug, Clone, Copy)]
+pub struct UpdateRequest {
+    pub request_id: Uuid,
+    pub client_id: Uuid,
+}
 
 /// 「状態 + まだ畳んでいない更新」を 1 つに合わせたもの
 #[derive(Debug, Clone)]
@@ -212,6 +227,15 @@ async fn compact_locked<C: ConnectionTrait>(
         .filter(drive_file_collab_updates::Column::FileId.eq(row.file_id))
         .exec(txn)
         .await?;
+    // 閉じたセッションの記録の掃除。畳む時だけ走らせる
+    drive_file_collab_requests::Entity::delete_many()
+        .filter(drive_file_collab_requests::Column::FileId.eq(row.file_id))
+        .filter(
+            drive_file_collab_requests::Column::CreatedAt
+                .lt(Utc::now() - chrono::Duration::days(REQUEST_TTL_DAYS)),
+        )
+        .exec(txn)
+        .await?;
     let mut active: drive_file_collab::ActiveModel = row.into();
     active.state = Set(state);
     active.pending_bytes = Set(0);
@@ -333,8 +357,9 @@ async fn lock_row<C: ConnectionTrait>(
     Ok(row)
 }
 
-/// 更新を預かり、振った番号を返す。ファイル行のロックと認可のやり直しの後に、同じトランザクションで呼ぶ。
-/// コミットと発行は呼び出し側が行う
+/// 更新を預かり、振った番号と、新しく預かったか（真）を返す。`request` と同じ `request_id` を
+/// 受理済みなら、預からずに最初に振った番号と偽を返す。ファイル行のロックと認可のやり直しの後に、
+/// 同じトランザクションで呼ぶ。コミットと発行は呼び出し側が行う
 pub async fn append_update<C: ConnectionTrait>(
     txn: &C,
     file_id: Uuid,
@@ -342,12 +367,23 @@ pub async fn append_update<C: ConnectionTrait>(
     schema: i32,
     user_id: Uuid,
     update: Vec<u8>,
-) -> Result<i64, AppError> {
+    request: Option<UpdateRequest>,
+) -> Result<(i64, bool), AppError> {
     if update.len() > MAX_UPDATE_BYTES {
         return Err(AppError::ContentTooLarge);
     }
     validate_update(&update)?;
     let row = lock_row(txn, file_id, epoch).await?;
+    // 行のロックの内側で見るので、同じ要求が同時に届いても後の方は先のコミットを待つ。
+    // 受理済みの更新なので、スキーマと上限は見直さない
+    if let Some(request) = request
+        && let Some(done) =
+            drive_file_collab_requests::Entity::find_by_id((file_id, request.request_id))
+                .one(txn)
+                .await?
+    {
+        return Ok((done.seq, false));
+    }
     let raise = check_schema(&row, schema)?;
     // 畳まずに預かる件数か大きさが上限に届く、または合計の上限に届くなら、預かる前に畳む。
     // flush（Markdown への書き出し）が通らない大きな文書や、flush しない口からの更新でも溜まらない
@@ -385,7 +421,37 @@ pub async fn append_update<C: ConnectionTrait>(
     active.editor_ids = Set(serde_json::json!(editors));
     active.updated_at = Set(Utc::now().into());
     active.update(txn).await?;
-    Ok(seq)
+    if let Some(request) = request {
+        drive_file_collab_requests::ActiveModel {
+            file_id: Set(file_id),
+            request_id: Set(request.request_id),
+            client_id: Set(request.client_id),
+            seq: Set(seq),
+            created_at: Set(Utc::now().into()),
+        }
+        .insert(txn)
+        .await?;
+        let of_client = || {
+            drive_file_collab_requests::Entity::find()
+                .filter(drive_file_collab_requests::Column::FileId.eq(file_id))
+                .filter(drive_file_collab_requests::Column::ClientId.eq(request.client_id))
+        };
+        if let Some(oldest) = of_client()
+            .order_by_desc(drive_file_collab_requests::Column::Seq)
+            .offset(MAX_CLIENT_REQUESTS)
+            .limit(1)
+            .one(txn)
+            .await?
+        {
+            drive_file_collab_requests::Entity::delete_many()
+                .filter(drive_file_collab_requests::Column::FileId.eq(file_id))
+                .filter(drive_file_collab_requests::Column::ClientId.eq(request.client_id))
+                .filter(drive_file_collab_requests::Column::Seq.lte(oldest.seq))
+                .exec(txn)
+                .await?;
+        }
+    }
+    Ok((seq, true))
 }
 
 /// まだ畳んでいない更新を状態へ畳む
@@ -467,7 +533,8 @@ pub async fn init_locked(
     Ok(collab)
 }
 
-/// ファイル行の共有ロックの内側で認可をやり直して更新を預かり、振った番号を返す
+/// ファイル行の共有ロックの内側で認可をやり直して更新を預かり、振った番号と、新しく預かったかを返す
+#[allow(clippy::too_many_arguments)]
 pub async fn append_update_locked(
     db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
@@ -476,7 +543,8 @@ pub async fn append_update_locked(
     epoch: Uuid,
     schema: i32,
     update: Vec<u8>,
-) -> Result<i64, AppError> {
+    request: Option<UpdateRequest>,
+) -> Result<(i64, bool), AppError> {
     let db = db.conn();
     // 状態が本文の定義元なので、flush と同じくファイル行のロックの内側で認可をやり直す。
     // 共有ロックで、更新どうしは待たせずにファイルの移動とだけ順番をつける
@@ -488,9 +556,9 @@ pub async fn append_update_locked(
         .await?
         .ok_or(AppError::NotFound)?;
     crate::drive_files::authorize_write(&txn, &locked, user_id).await?;
-    let seq = append_update(&txn, file_id, epoch, schema, user_id, update).await?;
+    let appended = append_update(&txn, file_id, epoch, schema, user_id, update, request).await?;
     txn.commit().await?;
-    Ok(seq)
+    Ok(appended)
 }
 
 /// 本文が同じなら番号だけ進めて、ロックしたファイル行を返す（ファイルも版も変えない）。
