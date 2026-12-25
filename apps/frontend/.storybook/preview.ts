@@ -11,9 +11,11 @@ setRenderTransport(async (items) =>
   (await import('../server/middlewares/render-batch')).renderBatch(items),
 );
 
-// VRT 全体の並列描画による負荷に備え、全 story の findBy* / waitFor に適用する。
-// 既定の 1 秒では、個々の story が正常でも応答が間に合わないことがある。
-configure({ asyncUtilTimeout: 5000 });
+// VRT 全体の並列描画や、同じマシンで並ぶ Rust のビルドの負荷に備え、全 story の findBy* / waitFor に適用する。
+// 既定の 1 秒では、個々の story が正常でも応答が間に合わないことがある。5 秒でも、負荷 240 の下で
+// TaskTable.stories.ts の 2 件が時間切れになった（TASK-892）。条件が揃えばすぐ進むので、通る story の時間も
+// VRT の撮影の時間も延びない。長くなるのは落ちる story だけで、VRT の 1 story の上限（30 秒）より短くしてある。
+configure({ asyncUtilTimeout: 15_000 });
 
 // Date.now は意図的に凍結していない(経過時間は performance.now を使う)
 const MOCKED_NOW = '2026-07-15T12:00:00+09:00';
