@@ -240,6 +240,7 @@ function open(
   } = {},
 ) {
   const flushed: (string | null)[] = [];
+  const files: unknown[] = [];
   const session = createCollabSession({
     tenantId: 'tenant-1',
     fileId: 'file-1',
@@ -250,12 +251,15 @@ function open(
     createEventSource: (url) => new FakeEventSource(url, server) as unknown as EventSource,
     visibility: options.visibility as unknown as Document,
     onChange: options.onChange,
-    onFlushed: (_file, markdown) => flushed.push(markdown),
+    onFlushed: (file, markdown) => {
+      files.push(file);
+      flushed.push(markdown);
+    },
     // 他の人の更新は、揺らぎを除いて 3 秒後（2 秒 + 1 秒）に flush する
     timing: { followSpread: options.followSpread ?? 0 },
   });
   sessions.push(session);
-  return { session, flushed };
+  return { session, flushed, files };
 }
 
 /** 最後に開いた SSE をつなぐ */
@@ -1586,7 +1590,7 @@ describe('createCollabSession', () => {
   });
 
   it('flush が書かれて応答だけ来なければ、取り直しで分かった時点で本文と版の取り直しを 1 回知らせる', async () => {
-    const { session, flushed } = open();
+    const { session, flushed, files } = open();
     await session.start();
     await connectLast();
     type(session, 'x');
@@ -1599,6 +1603,8 @@ describe('createCollabSession', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(session.snapshot.status).toBe('synced');
     expect(flushed).toEqual([null]);
+    // GET のファイル情報は書く前のものかもしれないので渡さない
+    expect(files).toEqual([null]);
     // 時間切れになっても、もう一度は知らせず、送り直さない
     await vi.advanceTimersByTimeAsync(35_000);
     expect(flushed).toEqual([null]);
@@ -1621,7 +1627,7 @@ describe('createCollabSession', () => {
     expect(server.routes('flush')).toHaveLength(1);
   });
 
-  it('遅れて来た flush の応答より新しい本文が書かれていると取り直しで分かっていたら、送った Markdown を渡さない', async () => {
+  it('取り直しで保存済みと知らせた後に flush の応答が遅れて来ても、もう一度は知らせない', async () => {
     const { session, flushed } = open();
     await session.start();
     await connectLast();
@@ -1636,7 +1642,8 @@ describe('createCollabSession', () => {
     expect(flushed).toEqual([null]);
     reply();
     await vi.advanceTimersByTimeAsync(0);
-    expect(flushed).toEqual([null, null]);
+    expect(flushed).toEqual([null]);
+    expect(session.snapshot.saveState).toBe('saved');
   });
 
   it('欠番の取り直しを待つ間は、編集を止めない', async () => {

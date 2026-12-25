@@ -160,8 +160,15 @@ const uploadFile = useProjectFileUpload(
 const bodyUploading = ref(false);
 
 /** flush が本文を書いた。本文とメタデータのキャッシュを置き換え、関連タスクと版を取り直す */
-function onFlushed(file: DriveFile, markdown: string | null) {
-  queryClient.setQueryData(metaKey.value, file);
+function onFlushed(file: DriveFile | null, markdown: string | null) {
+  if (file) queryClient.setQueryData(metaKey.value, file);
+  else {
+    // 本文と同じ理由で、エディタが出ている間は古い印だけ付ける
+    void queryClient.invalidateQueries({
+      queryKey: metaKey.value,
+      refetchType: showEditor.value ? 'none' : 'active',
+    });
+  }
   const { queryKey } = driveFileContentQueryOptions(props.fileId);
   if (markdown === null || !showEditor.value) {
     // エディタが出ている間は古い印だけ付ける。今取りに行くと、失敗したときに編集中の画面がエラーの
