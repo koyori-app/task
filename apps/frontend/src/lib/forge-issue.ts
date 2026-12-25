@@ -22,7 +22,7 @@ export function pushFailureHint(status: number | null | undefined): string | nul
     case 422:
       return 'タスクを直して保存すると、もう一度反映します。';
     case 403:
-      return '権限を直してからタスクを保存すると、もう一度反映します。';
+      return '権限を直してからタスクの説明文を保存すると、もう一度反映します。';
     default:
       return null;
   }

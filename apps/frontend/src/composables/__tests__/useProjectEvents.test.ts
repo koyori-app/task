@@ -10,6 +10,7 @@ import { SCHEDULE_PATH, SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule'
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 import { resetMutationIds, trackMutation } from '@/lib/task-mutation-ids';
 import { useProjectEvents } from '../useProjectEvents';
+import { FORGE_PATH } from '../useTaskForge';
 
 class MockEventSource {
   static readonly CLOSED = 2;
@@ -157,6 +158,8 @@ describe('useProjectEvents', () => {
         // ガントの依存の矢印。他人が関係を足し外しした時も取り直す
         SCHEDULE_RELATIONS_PATH,
         ACTIVITIES_PATH,
+        // 取り込み元の反映待ち・反映できなかった表示
+        FORGE_PATH,
       ]),
     );
   });
