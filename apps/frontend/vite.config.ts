@@ -20,7 +20,13 @@ import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
 import { playwright } from '@vitest/browser-playwright';
 import { buildEnv } from './buildSrc/env';
 import { pdfViewerAssets } from './buildSrc/pdf-viewer';
-import { inspectViewer, probeViewer, scrollViewer } from './buildSrc/pdf-viewer-test-commands';
+import {
+  inspectViewer,
+  probeViewer,
+  scrollViewer,
+  stepViewer,
+  watchViewer,
+} from './buildSrc/pdf-viewer-test-commands';
 const dirname =
   typeof __dirname !== 'undefined' ? __dirname : path.dirname(fileURLToPath(import.meta.url));
 
@@ -286,7 +292,7 @@ export default defineConfig(({ command }) => ({
             headless: true,
             provider: playwright({}),
             // viewer の frame の中から、外へ届く道を試す（届かぬ事を縛る）。canvas を数え、中を送る
-            commands: { probeViewer, inspectViewer, scrollViewer },
+            commands: { probeViewer, inspectViewer, scrollViewer, watchViewer, stepViewer },
             instances: pdfPreviewBrowsers.map((browser) => ({ browser })),
           },
         },

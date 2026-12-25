@@ -185,3 +185,108 @@ export const scrollViewer: BrowserCommand<[fraction: number]> = async (context, 
   }, fraction);
   return true;
 };
+
+/** watchViewer が数えた物 */
+type ViewerWatch = {
+  /** 数えた画面の描き（requestAnimationFrame）の回数 */
+  samples: number;
+  /** 画面に入ったまま描けておった頁が、描けておらぬ（白い）姿で見えた回数 */
+  white: number;
+  /** 白く見えた頁の番号 */
+  whitePages: number[];
+  /** 画面に入ったまま描けておった頁の canvas が、別の canvas に替わった回数 */
+  replaced: number;
+};
+
+/**
+ * viewer の中で、画面の描きごとに頁を見張り始める（'start'）か、止めて数を返す（'stop'）。
+ * 頁が描けておるかは、canvas の左上の画素が白く塗られておるかで見る（pdf.js は頁を白で塗ってから描く。
+ * 作ったばかりの canvas は、透明か、不透明の context なら黒）。画面を出た頁は数え直す（遅れて描く頁を白と数えぬ）
+ */
+export const watchViewer: BrowserCommand<[action: 'start' | 'stop']> = async (context, action) => {
+  const frame = viewerFrame(context);
+  if (!frame) return null;
+  return frame.evaluate((what) => {
+    type Watch = ViewerWatch & { stop: () => void };
+    const holder = window as unknown as { __viewerWatch?: Watch };
+    if (what === 'stop') {
+      const watch = holder.__viewerWatch;
+      if (!watch) return null;
+      watch.stop();
+      delete holder.__viewerWatch;
+      return {
+        samples: watch.samples,
+        white: watch.white,
+        whitePages: watch.whitePages,
+        replaced: watch.replaced,
+      } satisfies ViewerWatch;
+    }
+    const drawnCanvas = (page: HTMLElement): HTMLCanvasElement | null => {
+      const canvas = Array.from(page.querySelectorAll('canvas'))
+        .filter((c) => c.width > 0 && c.height > 0)
+        .at(-1);
+      if (!canvas) return null;
+      const pixel = canvas.getContext('2d')?.getImageData(0, 0, 1, 1).data;
+      return pixel && pixel[0] > 200 && pixel[3] > 200 ? canvas : null;
+    };
+    const seen = new Map<number, HTMLCanvasElement>();
+    const whitePages = new Set<number>();
+    let running = true;
+    const watch: Watch = {
+      samples: 0,
+      white: 0,
+      whitePages: [],
+      replaced: 0,
+      stop: () => {
+        running = false;
+      },
+    };
+    const tick = () => {
+      if (!running) return;
+      watch.samples += 1;
+      let white = false;
+      for (const page of Array.from(document.querySelectorAll<HTMLElement>('.page'))) {
+        const n = Number(page.dataset.page);
+        const rect = page.getBoundingClientRect();
+        if (!(rect.bottom > 0 && rect.top < window.innerHeight)) {
+          seen.delete(n);
+          continue;
+        }
+        const canvas = drawnCanvas(page);
+        const before = seen.get(n);
+        if (canvas) {
+          if (before && before !== canvas) watch.replaced += 1;
+          seen.set(n, canvas);
+        } else if (before) {
+          white = true;
+          whitePages.add(n);
+        }
+      }
+      if (white) watch.white += 1;
+      watch.whitePages = [...whitePages].sort((a, b) => a - b);
+      requestAnimationFrame(tick);
+    };
+    holder.__viewerWatch = watch;
+    requestAnimationFrame(tick);
+    return { samples: 0, white: 0, whitePages: [], replaced: 0 } satisfies ViewerWatch;
+  }, action);
+};
+
+/** viewer の中を、先頭から末尾まで step px ずつ、画面の描きを二つ待ちながら送る。送った回数を返す */
+export const stepViewer: BrowserCommand<[step: number]> = async (context, step) => {
+  const frame = viewerFrame(context);
+  if (!frame) return 0;
+  return frame.evaluate(async (by) => {
+    const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+    window.scrollTo(0, 0);
+    let steps = 0;
+    while (window.scrollY < document.documentElement.scrollHeight - window.innerHeight - 1) {
+      window.scrollBy(0, by);
+      steps += 1;
+      await nextFrame();
+      await nextFrame();
+      if (steps > 2000) break;
+    }
+    return steps;
+  }, step);
+};

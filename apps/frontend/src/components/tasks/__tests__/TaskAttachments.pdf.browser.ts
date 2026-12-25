@@ -13,6 +13,8 @@ import {
   japaneseEmbeddedPdf,
   jpxPdf,
   manyPagesPdf,
+  wideThenPortraitPdf,
+  wideThenTallPdf,
   widePagesPdf,
 } from './pdf-samples';
 
@@ -50,8 +52,18 @@ declare module 'vitest/browser' {
     probeViewer: () => Promise<ViewerProbe>;
     inspectViewer: () => Promise<ViewerPages>;
     scrollViewer: (fraction: number) => Promise<boolean>;
+    watchViewer: (action: 'start' | 'stop') => Promise<ViewerWatch | null>;
+    stepViewer: (step: number) => Promise<number>;
   }
 }
+
+/** buildSrc/pdf-viewer-test-commands.ts の watchViewer が返す物 */
+type ViewerWatch = {
+  samples: number;
+  white: number;
+  whitePages: number[];
+  replaced: number;
+};
 
 /** viewer が同時に canvas を持つ頁の数の上限（public/pdf-viewer/viewer.js の MAX_LIVE_CANVASES と同じ） */
 const MAX_LIVE_CANVASES = 6;
@@ -371,6 +383,75 @@ describe('添付の PDF のプレビュー（実ブラウザ）', () => {
       // 持つ canvas の画素の和は、上限の内
       expect(now.pixels).toBeLessThanOrEqual(budget * 1.01);
     }
+  }, 60_000);
+
+  describe('1 頁目が横長で後ろが縦長の PDF を送っても、描けた画面の頁は白くならぬ', () => {
+    /** 画面に入っておる頁が全て描け、描きが落ち着くのを待つ */
+    async function settled(view: VueWrapper) {
+      await vi.waitFor(
+        async () => {
+          const now = await commands.inspectViewer();
+          const shown = now.onScreenPages ?? [];
+          expect(shown.length).toBeGreaterThan(0);
+          for (const n of shown) expect(now.drawnPages).toContain(n);
+          expect(finished(view)).toBe('done-ready');
+        },
+        { timeout: 15_000 },
+      );
+    }
+
+    for (const [label, open, then] of [
+      ['スマホの縦で開いたまま', [390, 844], null],
+      ['スマホの縦で開いて横に回す', [390, 844], [844, 390]],
+      ['狭い窓で開いて広げる', [700, 800], [1280, 800]],
+    ] as const) {
+      it(
+        label,
+        async () => {
+          await layoutLikeApp(open[0], open[1]);
+          const view = await openPreview(wideThenPortraitPdf());
+          await waitForDone(view);
+          await settled(view);
+          await commands.watchViewer('start');
+          if (then) {
+            await page.viewport(then[0], then[1]);
+            await settled(view);
+          }
+          const steps = await commands.stepViewer(40);
+          const watch = await commands.watchViewer('stop');
+          expect(steps).toBeGreaterThan(10);
+          expect(watch?.samples).toBeGreaterThan(steps);
+          // 描けておった画面の頁が、描き直しの間に白い枠で見えた事は一度も無い
+          expect(watch?.whitePages).toEqual([]);
+          expect(watch?.white).toBe(0);
+          await settled(view);
+        },
+        90_000,
+      );
+    }
+  });
+
+  it('極端に縦長の頁だけが見える時も、canvas の画素の和は上限の内', async () => {
+    await layoutLikeApp(2000, 900);
+    const view = await openPreview(wideThenTallPdf());
+    await waitForDone(view);
+    // 上限は、viewer の報せに頼らず、開いた時の描きの幅から求める（1 頁目は横 4 : 縦 1 の
+    // MAX_LIVE_CANVASES 枚分。一枚の canvas は 4096 × 4096 まで）
+    const iframe = view.get('dialog iframe').element as HTMLIFrameElement;
+    const drawWidth = (iframe.clientWidth - 16) * Math.min(window.devicePixelRatio || 1, 2);
+    const budget = MAX_LIVE_CANVASES * Math.min(4096 * 4096, drawWidth * drawWidth * (200 / 800));
+    // 2 頁目の中ほどへ送り、2 頁目だけを画面に入れる
+    expect(await commands.scrollViewer(0.5)).toBe(true);
+    await vi.waitFor(
+      async () => {
+        const now = await commands.inspectViewer();
+        expect(now.onScreenPages).toEqual([2]);
+        expect(now.drawnPages).toContain(2);
+        expect(finished(view)).toBe('done-ready');
+      },
+      { timeout: 15_000 },
+    );
+    expect((await commands.inspectViewer()).pixels).toBeLessThanOrEqual(budget);
   }, 60_000);
 
   it('PDF を名乗る HTML は、文書として開かれず script も走らぬ', async () => {

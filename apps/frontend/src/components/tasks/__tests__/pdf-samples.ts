@@ -491,3 +491,41 @@ export function jpxPdf(): Uint8Array {
     },
   ]);
 }
+
+/** 頁ごとに寸法（横・縦の pt）を名指した PDF。各頁に PAGE n の字を置く */
+function sizedPagesPdf(sizes: [number, number][]): Uint8Array {
+  const objects: PdfObject[] = [
+    { dict: '<< /Type /Catalog /Pages 2 0 R >>' },
+    {
+      dict: `<< /Type /Pages /Kids [${sizes.map((_, i) => `${4 + i * 2} 0 R`).join(' ')}] /Count ${sizes.length} >>`,
+    },
+    { dict: '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>' },
+  ];
+  sizes.forEach(([w, h], i) => {
+    const page = 4 + i * 2;
+    objects.push({
+      dict: `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Contents ${page + 1} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`,
+    });
+    objects.push({
+      dict: '',
+      stream: text(`BT /F1 48 Tf 40 ${Math.round(h / 2)} Td (PAGE ${i + 1}) Tj ET`),
+    });
+  });
+  return buildPdf(objects);
+}
+
+/** 1 頁目が 16:9 の横長（960 × 540）で、後ろの 12 頁が A4 縦の PDF。画面に入る頁の数で画素の和が大きく変わる */
+export function wideThenPortraitPdf(): Uint8Array {
+  return sizedPagesPdf([
+    [960, 540],
+    ...Array.from({ length: 12 }, () => [595, 842] as [number, number]),
+  ]);
+}
+
+/** 1 頁目が横 4 : 縦 1、2 頁目が横 1 : 縦 8 の PDF。2 頁目は一枚の canvas の上限に当たるほど縦に長い */
+export function wideThenTallPdf(): Uint8Array {
+  return sizedPagesPdf([
+    [800, 200],
+    [200, 1600],
+  ]);
+}
