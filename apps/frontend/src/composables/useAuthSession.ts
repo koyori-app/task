@@ -42,8 +42,8 @@ export function useAuthSession(options?: { guard?: MaybeRefOrGetter<boolean> }) 
   );
 
   function redirectToSignInIfNeeded() {
-    const guarded =
-      !!toValue(options?.guard) && !['/signin', '/signup'].includes(pageContext.urlPathname);
+    const onAuthPage = ['/signin', '/signup'].includes(pageContext.urlPathname);
+    const guarded = !!toValue(options?.guard) && !onAuthPage;
     // 半認証（2FA 待ち）のセッションは /auth/me が 403 になる。サインインへ戻さず 2FA 画面へ進める。
     // どちらも今のページを戻り先として持ち越す
     const destination = () =>
@@ -51,12 +51,15 @@ export function useAuthSession(options?: { guard?: MaybeRefOrGetter<boolean> }) 
         ? twoFactorPath(currentLocationPath())
         : signInUrlForCurrentPage();
     // 未保存を持つ画面（共同編集）が止めている間は、利用者を消さず、移動もしない。
-    // 別のタブでサインインし直せば、そのまま保存できる。止める画面が無くなったら移動する
-    if (guarded && sessionRedirectHeld()) {
-      redirectToSignIn(() => {
-        authStore.clearUser();
-        return destination();
-      }, 0);
+    // 別のタブでサインインし直せば、そのまま保存できる。止める画面が無くなったら移動する。
+    // ガードの無い呼び出し（サイドバー）も同じ store を使うので、止まっている間は消さない
+    if (!onAuthPage && sessionRedirectHeld()) {
+      if (guarded) {
+        redirectToSignIn(() => {
+          authStore.clearUser();
+          return destination();
+        }, 0);
+      }
       return;
     }
     authStore.clearUser();

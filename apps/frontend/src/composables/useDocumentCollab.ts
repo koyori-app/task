@@ -8,6 +8,7 @@
  * - 送信待ちが空で seq に欠番が無いときだけ、その瞬間の文書を Markdown にして flush する
  * - epoch が変わった（外部の本文更新）ら、文書を捨てて作り直す
  * - 401（セッション切れ）では止まらない。送信待ちを残して送り直し、サインインし直した後に送り切る
+ * - 別の利用者でサインインし直したかは、サーバーが `X-Collab-User` で見て 403 で断る。ここでは比べない
  *
  * 変換（Markdown ⇄ Y の状態）は知らない。`loadCodec` がエディタのチャンクから読む。
  */
@@ -40,6 +41,7 @@ type CollabStatus =
   | 'synced'
   | 'offline'
   | 'signed-out'
+  | 'other-account'
   | 'forbidden'
   | 'gone'
   | 'too-large'
@@ -140,7 +142,8 @@ export type CollabSessionOptions = {
   /** 状態が変わるたびに呼ぶ */
   onChange?: () => void;
   /**
-   * flush が本文を書いた（または書き済みを確かめた）ときに呼ぶ。markdown は、より新しい本文が書かれていれば null。
+   * 開いた後に本文が書かれたと分かったときに呼ぶ（自分の flush の応答か、状態の取り直しで知る）。
+   * markdown は自分の flush が書いた本文。他の人の本文かもしれなければ null。
    * 応答のファイル情報は、番号より先に読んだ古い値のことがあるので渡さない（受け手が取り直す）
    */
   onFlushed?: (markdown: string | null) => void;
@@ -162,7 +165,11 @@ export type CollabSnapshot = {
 
 export function createCollabSession(options: CollabSessionOptions) {
   const timing = { ...COLLAB_TIMING, ...options.timing };
-  const path = { tenant_id: options.tenantId, id: options.fileId };
+  // セッションを作った利用者を全部の要求に付ける。認証した利用者と違えば、サーバーが受けない
+  const params = {
+    path: { tenant_id: options.tenantId, id: options.fileId },
+    header: { 'X-Collab-User': options.user.id },
+  };
   const apiBase = (options.apiBase ?? import.meta.env.VITE_API_BASE ?? '/api').replace(/\/$/, '');
   const visibility = options.visibility ?? (typeof document === 'undefined' ? null : document);
   const user: CollabUser = { name: options.user.name, color: userColor(options.user.id) };
@@ -280,7 +287,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       recovering = false;
     let status: CollabStatus = 'connecting';
     if (source?.readyState === 1 && verified() && !recovering) status = 'synced';
-    else if (everSynced && (lost || recovering)) status = expired ? 'signed-out' : 'offline';
+    else if (everSynced && (lost || recovering)) status = blocked ?? 'offline';
     if (status === 'synced') everSynced = true;
     if (snapshot.status !== status) set({ status });
   }
@@ -419,7 +426,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     // 届かなくても受け手が 30 秒で消すので、失敗は捨てる
     await fetchClient
       .POST(DRIVE_FILE_COLLAB_AWARENESS_PATH, {
-        params: { path },
+        params,
         body: { update: toBase64(update) },
         keepalive,
       })
@@ -489,22 +496,50 @@ export function createCollabSession(options: CollabSessionOptions) {
     settle();
   }
 
-  /** 401 を受けてから、認証の通った応答を見るまで真。セッションの事実なので newDoc では戻さない */
-  let expired = false;
+  /**
+   * サーバーが受けない理由。401 か別の利用者の 403 を受けてから、受理される応答を見るまで残る。
+   * セッションの事実なので newDoc では戻さない
+   */
+  let blocked: 'signed-out' | 'other-account' | null = null;
 
   /**
    * サーバーの一時的な失敗（5xx・429）と 401（セッション切れ）は、通信の失敗と同じく null にして
    * 送り直させる。それ以外の応答は認証が通った証拠なので、共通の「セッションが切れました」も戻す
-   * （他の API が先に 401 を受けていても、ここで /signin への移動の予約を取り消す）
+   * （他の API が先に 401 を受けていても、ここで /signin への移動の予約を取り消す）。
+   * 別の利用者でサインインし直したかはサーバーが比べる（`collab-user-mismatch`）。送信待ちを残して
+   * 送り直し、元の利用者に戻れば送り切る
    */
-  function unavailable<T extends { response: Response }>(result: T): T | null {
+  function unavailable<T extends { response: Response }>(result: T): T | null | Promise<T | null> {
     const status = result.response.status;
     if (status === 401) {
-      expired = true;
+      blocked = 'signed-out';
       return null;
     }
     if (status >= 500 || status === 429) return null;
-    expired = false;
+    const message = (result as { error?: { message?: unknown } }).error?.message;
+    if (status === 403 && message === 'collab-user-mismatch') {
+      // 認証は通っているので、共通のセッション切れの帯と /signin への移動の予約は取り消す
+      blocked = 'other-account';
+      sessionRestored();
+      return null;
+    }
+    // 2FA の途中（半認証）のセッションも 403 を返す。/me が通るときだけ、権限を失った 403 として扱う。
+    // /me も拒否なら 401 と同じく送り直しを続け、2FA が済んだ後に送り切る
+    if (status === 403) {
+      return fetchClient.GET('/v1/auth/me').then(
+        (me) => {
+          if (me.response.ok) return authenticated(result);
+          if (me.response.status === 401 || me.response.status === 403) blocked = 'signed-out';
+          return null;
+        },
+        () => null,
+      );
+    }
+    return authenticated(result);
+  }
+
+  function authenticated<T>(result: T): T {
+    blocked = null;
     sessionRestored();
     return result;
   }
@@ -519,9 +554,7 @@ export function createCollabSession(options: CollabSessionOptions) {
   }
 
   async function fetchCollab() {
-    return withTimeout((signal) =>
-      fetchClient.GET(DRIVE_FILE_COLLAB_PATH, { params: { path }, signal }),
-    )
+    return withTimeout((signal) => fetchClient.GET(DRIVE_FILE_COLLAB_PATH, { params, signal }))
       .then(unavailable)
       .catch(() => null);
   }
@@ -542,7 +575,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     const state = codec.toInitialState(content.body);
     const result = await withTimeout((signal) =>
       fetchClient.POST(DRIVE_FILE_COLLAB_PATH, {
-        params: { path },
+        params,
         body: {
           state: toBase64(state),
           schema: options.schemaVersion,
@@ -635,15 +668,13 @@ export function createCollabSession(options: CollabSessionOptions) {
       newDoc();
       snapshot.reset = true;
     }
+    const renewed = collab.epoch !== epoch;
     epoch = collab.epoch;
-    const waiting = awaitingFlush() || retries.has(retryFlush);
     const before = flushedSeq;
     applyState(collab);
-    // 待っていた flush が書かれていた。応答はもう来ないかもしれないので、ここで知らせる。
-    // 書いたのが他の人のこともあるので、本文は渡さない
-    if (waiting && flushedSeq > before && !awaitingFlush()) {
-      options.onFlushed?.(null);
-    }
+    // 開いた後に、本文が書かれていた（自分の flush の応答が来ない、切れている間に他の人が書いた）か、
+    // 外部の更新で替わっていた。書いたのが他の人のこともあるので、本文は渡さない
+    if (applied > 0 && (renewed || flushedSeq > before)) options.onFlushed?.(null);
     return true;
   }
 
@@ -678,7 +709,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       // 失敗と時間切れの後は、同じ範囲を同じ要求 ID で送り直す。サーバーは 1 回だけ預かる
       result = await withTimeout((signal) =>
         fetchClient.POST(DRIVE_FILE_COLLAB_UPDATES_PATH, {
-          params: { path },
+          params,
           body: updateBody(batch),
           signal,
         }),
@@ -724,7 +755,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     try {
       result = await withTimeout((signal) =>
         fetchClient.POST(DRIVE_FILE_COLLAB_FLUSH_PATH, {
-          params: { path },
+          params,
           body,
           signal,
         }),
@@ -914,7 +945,7 @@ export function createCollabSession(options: CollabSessionOptions) {
         const keepalive = fitsKeepalive(body, budget);
         if (keepalive) budget -= bodyBytes(body);
         void fetchClient
-          .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, { params: { path }, body, keepalive })
+          .POST(DRIVE_FILE_COLLAB_UPDATES_PATH, { params, body, keepalive })
           .catch(() => undefined);
       }
     } else if (pending.length === 0 && !sending && ahead.size === 0 && contiguous > flushedSeq) {
@@ -926,7 +957,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       };
       void fetchClient
         .POST(DRIVE_FILE_COLLAB_FLUSH_PATH, {
-          params: { path },
+          params,
           body,
           keepalive: fitsKeepalive(body),
         })
@@ -989,10 +1020,17 @@ export function useDocumentCollab(options: {
 }) {
   const state = shallowRef<CollabSnapshot | null>(null);
   let session: CollabSession | null = null;
+  let sessionUser: string | null = null;
   let mounted = false;
 
   function begin() {
     const user = toValue(options.user);
+    // 利用者が替わった。失うものが無ければ新しい利用者で開き直す。未保存があれば、
+    // セッションは元の利用者のまま待つ（サーバーが別の利用者の送信を断る）
+    if (session && user && user.id !== sessionUser && !session.hasUnsaved()) {
+      session.dispose();
+      session = null;
+    }
     if (session || !mounted || !toValue(options.enabled) || !user) return;
     const current = createCollabSession({
       tenantId: toValue(options.tenantId),
@@ -1006,6 +1044,7 @@ export function useDocumentCollab(options: {
       },
     });
     session = current;
+    sessionUser = user.id;
     state.value = { ...current.snapshot };
     void current.start();
   }

@@ -7,7 +7,7 @@ use std::{convert::Infallible, time::Duration};
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::sse::{Event, KeepAlive, Sse},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -29,13 +29,31 @@ use service::drive_collab::{self, CollabEvent, CollabState, MAX_AWARENESS_BYTES,
 /// 本番の `/api` を中継する Bun は無通信 10 秒で接続を切るので、それより短くする。
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// 共同編集のセッションを作った利用者の ID。フロントエンドが全部の要求に付ける
+const COLLAB_USER_HEADER: &str = "x-collab-user";
+
+/// 403 の `message`。フロントエンドはこれで、権限の喪失と見分ける
+const COLLAB_USER_MISMATCH: &str = "collab-user-mismatch";
+
 /// 共同編集の入口の共通の認可（本文の更新と同じ検査）
+///
+/// `X-Collab-User` があれば、認可より先に認証した利用者と比べる。サインインし直して利用者が
+/// 替わった後に、前の利用者のセッションの送信待ちが別人の編集として入らないようにする。
+/// 書けない・見えない文書でも同じ応答にするので、先に比べる。ヘッダーの無い要求
+/// （トークン・Bot・古いフロントエンド）は比べない
 async fn authorize(
     state: &AppState,
     auth: &AuthUser,
+    headers: &HeaderMap,
     tenant_id: Uuid,
     id: Uuid,
 ) -> Result<drive_files::Model, AppError> {
+    if let Some(value) = headers.get(COLLAB_USER_HEADER) {
+        let user = value.to_str().ok().and_then(|v| v.parse::<Uuid>().ok());
+        if user != Some(auth.user_id) {
+            return Err(AppError::ForbiddenDetail(COLLAB_USER_MISMATCH.to_string()));
+        }
+    }
     auth.require_scope(Scope::WriteDrive)?;
     auth.ensure_tenant_access(state, tenant_id, None).await?;
     let file = load_tenant_file(state, tenant_id, id).await?;
@@ -73,19 +91,22 @@ fn state_response(state: CollabState) -> CollabStateResponse {
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("id" = Uuid, Path, description = "ファイルID"),
+        ("X-Collab-User" = Option<Uuid>, Header, description = "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403"),
     ),
     responses(
         (status = 200, description = "共同編集の状態（無ければ `collab: null`）とファイルのメタデータ", body = CollabOpenResponse),
         (status = 400, description = "テキストとして編集できない MIME タイプです", body = crate::error::ServerError),
         CrudErrors,
+        (status = 403, description = "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）", body = crate::error::ServerError),
     )
 )]
 pub async fn get_collab_state(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
 ) -> Result<Json<CollabOpenResponse>, AppError> {
-    let file = authorize(&state, &auth, tenant_id, id).await?;
+    let file = authorize(&state, &auth, &headers, tenant_id, id).await?;
     let collab = drive_collab::load(&state.db, id).await?;
     Ok(Json(CollabOpenResponse {
         collab: collab.map(state_response),
@@ -102,6 +123,7 @@ pub async fn get_collab_state(
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("id" = Uuid, Path, description = "ファイルID"),
+        ("X-Collab-User" = Option<Uuid>, Header, description = "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403"),
     ),
     request_body = CollabInitRequest,
     responses(
@@ -110,15 +132,17 @@ pub async fn get_collab_state(
         (status = 409, description = "本文の ETag が変わっている、またはエディタの版が古い", body = crate::error::ServerError),
         (status = 413, description = "本文か状態が大きすぎます", body = crate::error::ServerError),
         CrudErrors,
+        (status = 403, description = "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）", body = crate::error::ServerError),
     )
 )]
 pub async fn init_collab(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     Json(payload): Json<CollabInitRequest>,
 ) -> Result<Json<CollabStateResponse>, AppError> {
-    authorize(&state, &auth, tenant_id, id).await?;
+    authorize(&state, &auth, &headers, tenant_id, id).await?;
     let initial = decode(&payload.state)?;
     let collab = drive_collab::init_locked(
         &state.db,
@@ -141,6 +165,7 @@ pub async fn init_collab(
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("id" = Uuid, Path, description = "ファイルID"),
+        ("X-Collab-User" = Option<Uuid>, Header, description = "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403"),
     ),
     request_body = CollabUpdateRequest,
     responses(
@@ -149,15 +174,17 @@ pub async fn init_collab(
         (status = 409, description = "状態が無い・作り直された、またはエディタの版が古い", body = crate::error::ServerError),
         (status = 413, description = "更新か状態が大きすぎます", body = crate::error::ServerError),
         CrudErrors,
+        (status = 403, description = "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）", body = crate::error::ServerError),
     )
 )]
 pub async fn post_collab_update(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     Json(payload): Json<CollabUpdateRequest>,
 ) -> Result<Json<CollabUpdateResponse>, AppError> {
-    authorize(&state, &auth, tenant_id, id).await?;
+    authorize(&state, &auth, &headers, tenant_id, id).await?;
     let update = decode(&payload.update)?;
     let request = payload
         .request_id
@@ -201,6 +228,7 @@ pub async fn post_collab_update(
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("id" = Uuid, Path, description = "ファイルID"),
+        ("X-Collab-User" = Option<Uuid>, Header, description = "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403"),
     ),
     request_body = CollabAwarenessRequest,
     responses(
@@ -208,15 +236,17 @@ pub async fn post_collab_update(
         (status = 400, description = "base64 として読めません", body = crate::error::ServerError),
         (status = 413, description = "awareness が大きすぎます", body = crate::error::ServerError),
         CrudErrors,
+        (status = 403, description = "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）", body = crate::error::ServerError),
     )
 )]
 pub async fn post_collab_awareness(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     Json(payload): Json<CollabAwarenessRequest>,
 ) -> Result<StatusCode, AppError> {
-    authorize(&state, &auth, tenant_id, id).await?;
+    authorize(&state, &auth, &headers, tenant_id, id).await?;
     if decode(&payload.update)?.len() > MAX_AWARENESS_BYTES {
         return Err(AppError::ContentTooLarge);
     }
@@ -238,6 +268,7 @@ pub async fn post_collab_awareness(
     params(
         ("tenant_id" = Uuid, Path, description = "テナントID"),
         ("id" = Uuid, Path, description = "ファイルID"),
+        ("X-Collab-User" = Option<Uuid>, Header, description = "この要求を出した共同編集のセッションの利用者。認証した利用者と違えば 403"),
     ),
     request_body = CollabFlushRequest,
     responses(
@@ -246,15 +277,17 @@ pub async fn post_collab_awareness(
         (status = 409, description = "状態が無い・作り直された、またはエディタの版が古い", body = crate::error::ServerError),
         (status = 413, description = "Markdown が 1 MiB を超える（`document-too-large`）、またはクォータか要求の大きさの上限を超えます（`content-too-large`）", body = crate::error::ServerError),
         CrudErrors,
+        (status = 403, description = "この操作は許可されていません。`X-Collab-User` が認証した利用者と違う（`collab-user-mismatch`）", body = crate::error::ServerError),
     )
 )]
 pub async fn flush_collab(
     State(state): State<AppState>,
     auth: AuthUser,
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
     Json(payload): Json<CollabFlushRequest>,
 ) -> Result<Json<CollabFlushResponse>, AppError> {
-    authorize(&state, &auth, tenant_id, id).await?;
+    authorize(&state, &auth, &headers, tenant_id, id).await?;
     // 状態は、本文へ書き出せるかに関わらず畳む。先に長さで断ると、1 MiB を超えた文書の
     // 更新が畳まれずに溜まり続ける
     drive_collab::compact(&state.db, id, payload.epoch).await?;
@@ -328,26 +361,27 @@ pub async fn stream_collab_events(
     Extension(mut shutdown): Extension<watch::Receiver<bool>>,
     auth: AuthUser,
     Path((tenant_id, id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, AppError> {
-    authorize(&state, &auth, tenant_id, id).await?;
+    authorize(&state, &auth, &headers, tenant_id, id).await?;
     let messages = Box::pin(drive_collab::subscribe(&state.redis_client, id).await?);
     let period = state.drive_config.collab_reauth_interval;
     let interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
 
     // 内容を流すので、接続中も認可をやり直す（メンバーから外された・ファイルが移された）
     let events = futures::stream::unfold(
-        (messages, interval, state, auth),
-        move |(mut messages, mut interval, state, auth)| async move {
+        (messages, interval, state, auth, headers),
+        move |(mut messages, mut interval, state, auth, headers)| async move {
             loop {
                 tokio::select! {
                     message = messages.next() => {
                         let event = message?;
                         let data = serde_json::to_string(&event).ok()?;
                         let sse = Event::default().event(event.name()).data(data);
-                        return Some((Ok(sse), (messages, interval, state, auth)));
+                        return Some((Ok(sse), (messages, interval, state, auth, headers)));
                     }
                     _ = interval.tick() => {
-                        if authorize(&state, &auth, tenant_id, id).await.is_err() {
+                        if authorize(&state, &auth, &headers, tenant_id, id).await.is_err() {
                             return None;
                         }
                     }

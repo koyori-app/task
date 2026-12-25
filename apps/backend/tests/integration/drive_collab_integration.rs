@@ -115,6 +115,8 @@ pub(crate) struct Client {
     pub base: String,
     pub token: Option<String>,
     pub file: String,
+    /// `X-Collab-User` に付ける値（フロントエンドの共同編集のセッションを作った利用者）
+    pub collab_user: Option<String>,
 }
 
 impl Client {
@@ -122,9 +124,24 @@ impl Client {
         let req = self
             .http
             .request(method, format!("{}{}{path}", self.base, self.file));
+        let req = match &self.collab_user {
+            Some(user) => req.header("X-Collab-User", user),
+            None => req,
+        };
         match &self.token {
             Some(token) => req.bearer_auth(token),
             None => req,
+        }
+    }
+
+    /// 同じ認証のまま、`X-Collab-User` を付けて呼ぶ
+    pub fn claiming(&self, user: impl ToString) -> Client {
+        Client {
+            http: self.http.clone(),
+            base: self.base.clone(),
+            token: self.token.clone(),
+            file: self.file.clone(),
+            collab_user: Some(user.to_string()),
         }
     }
 
@@ -326,6 +343,7 @@ impl Fixture {
             base: self.app.base_url().to_string(),
             token,
             file: format!("/v1/tenants/{tenant_id}/drive/files/{file_id}"),
+            collab_user: None,
         }
     }
 
@@ -882,6 +900,116 @@ async fn collab_requires_write_access() {
     fx.cleanup(&[&member_user, &outsider_user]).await;
 }
 
+/// 共同編集の 5 つの入口を呼び、状態と `message` を返す
+async fn collab_calls(client: &Client, epoch: &str, base: &[u8]) -> Vec<(StatusCode, String)> {
+    let update = paragraph_update(base, 9, "from another account");
+    let responses = [
+        client.get("/collab").await,
+        client.init(base, 1, "\"x\"").await,
+        client.update(epoch, 1, &update).await,
+        client
+            .post("/collab/awareness", json!({ "update": b64(b"x") }))
+            .await,
+        client.flush(epoch, 1, 1, "another account\n").await,
+    ];
+    let mut out = Vec::new();
+    for res in responses {
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        out.push((status, body["message"].as_str().unwrap_or("").to_string()));
+    }
+    out
+}
+
+fn mismatch() -> (StatusCode, String) {
+    (StatusCode::FORBIDDEN, "collab-user-mismatch".to_string())
+}
+
+/// サインインし直して利用者が替わった後に、前の利用者のセッションの要求が届いても受けない。
+/// どちらも書ける文書でも、更新・flush・最初の状態・awareness が別人の編集として入らない。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn collab_request_as_another_user_is_rejected() {
+    let fx = Fixture::new("base\n").await;
+    let base = full_state(&base_doc());
+    let a = fx.owner().await;
+    let (user_b, b) = fx.member().await;
+    let epoch = a.open(&base).await;
+    assert_eq!(
+        a.update_ok(&epoch, &paragraph_update(&base, 2, "A")).await,
+        1
+    );
+
+    // A のセッションの要求が B の認証で届く
+    let stale = b.claiming(fx.owner.id);
+    assert_eq!(
+        collab_calls(&stale, &epoch, &base).await,
+        vec![mismatch(); 5]
+    );
+    // UUID として読めない値も通さない
+    assert_eq!(
+        collab_calls(&b.claiming("me"), &epoch, &base).await,
+        vec![mismatch(); 5]
+    );
+    let collab = a.collab().await["collab"].clone();
+    assert_eq!(collab["seq"], 1);
+    assert_eq!(collab["flushed_seq"], 0);
+    assert_eq!(a.content().await, "base\n");
+    let editors = serde_json::to_string(&a.revisions().await).unwrap();
+    assert!(!editors.contains(&user_b.id.to_string()), "{editors}");
+
+    // 対照: 自分の ID を付けた要求と、ヘッダーの無い要求（トークン・古いフロントエンド）は通る
+    let own = b.claiming(user_b.id);
+    assert_eq!(own.get("/collab").await.status(), StatusCode::OK);
+    assert_eq!(
+        own.update_ok(&epoch, &paragraph_update(&base, 3, "B"))
+            .await,
+        2
+    );
+    assert_eq!(
+        own.post("/collab/awareness", json!({ "update": b64(b"x") }))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        own.flush_ok(&epoch, 2, "base\n\nA\n\nB\n").await["flushed_seq"],
+        2
+    );
+    assert_eq!(
+        b.update_ok(&epoch, &paragraph_update(&base, 4, "B2")).await,
+        3
+    );
+
+    fx.cleanup(&[&user_b]).await;
+}
+
+/// 利用者の照合はファイルの認可より先。替わった先の利用者がその文書を書けなくても、
+/// 権限の喪失（`forbidden`）と同じ応答にしない（フロントエンドが送信待ちを捨てないため）。
+#[tokio::test]
+#[serial_test::serial(drive)]
+async fn collab_user_mismatch_precedes_file_authorization() {
+    let fx = Fixture::new("base\n").await;
+    let base = full_state(&base_doc());
+    let epoch = fx.owner().await.open(&base).await;
+
+    // プロジェクトを閉じ、テナントのメンバーなだけの人にする
+    let (outsider_user, outsider) = fx.member().await;
+    crate::common::stop_inheriting(&fx.app.state.db, fx.project_id).await;
+
+    assert_eq!(
+        collab_calls(&outsider.claiming(fx.owner.id), &epoch, &base).await,
+        vec![mismatch(); 5]
+    );
+    // 対照: ヘッダーが無ければ、今までどおり認可で断る
+    assert_eq!(
+        collab_calls(&outsider, &epoch, &base).await,
+        vec![(StatusCode::FORBIDDEN, "forbidden".to_string()); 5]
+    );
+
+    fx.cleanup(&[&outsider_user]).await;
+}
+
 /// 更新の保存を待っているあいだにファイルが入れないプロジェクトへ移ったら、更新は拒む。
 /// 入口の認可だけだと、古い認可のまま状態（本文の定義元）へ入り、移動先の人の flush で本文に出る。
 #[tokio::test]
@@ -922,6 +1050,7 @@ async fn update_re_authorizes_after_waiting_for_the_file_row() {
         base: member.base.clone(),
         token: member.token.clone(),
         file: member.file.clone(),
+        collab_user: None,
     };
     let update = paragraph_update(&base, 3, "B");
     let pending = tokio::spawn({
