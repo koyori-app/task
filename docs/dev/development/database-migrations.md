@@ -71,6 +71,8 @@ apalis-postgres 1.0.0-rc.9 から、その適用記録は `public._sqlx_migratio
 
 新しい版の apalis-postgres の移行は、`hstore` 拡張（`CREATE EXTENSION IF NOT EXISTS hstore`）を作る。DB の利用者に、その権限が要る。
 
+終わったジョブの行は、backend の起動直後とその後 24 時間ごとに掃除する（`job::apalis_job_retention`）。全キューを対象に、完了した行は終わってから 7 日（168 時間）、打ち切りの行と試行回数を使い切った失敗の行は 30 日（720 時間）を超えたら消す。待ち・実行中の行と、試行回数の残る失敗の行は消さない。失敗の原因（`last_result`）を追えるのもこの期間で、消えた行は管理画面（apalis board）の一覧と件数からも消える。
+
 ## エンティティの再生成
 
 スキーマを変更したら、対象テーブルのエンティティを再生成する。
@@ -268,6 +270,45 @@ PR の状態を直すときは次の SQL を流す。
 ```sql
 UPDATE forge_pull_requests SET state = 'unknown'
  WHERE state NOT IN ('open', 'closed', 'merged', 'unknown');
+```
+
+## 以前から enum で読む列に CHECK を足す版への上げ方
+
+TASK-849 の `m20261225000000_legacy_enum_value_checks` は、TASK-704 より前から enum で読んでいた 7 列に CHECK を足す。列の型と既存の行は変えない。
+
+| 表 | 列 | 値 |
+|---|---|---|
+| `tasks` | `priority` | `critical_fire` / `critical` / `high` / `medium` / `low` / `trivial` |
+| `review_findings` | `severity` | `high` / `medium` / `low` / `nit` |
+| `review_findings` | `state` | `open` / `fixing` / `help_wanted` / `fixed` / `verified` / `deferred` / `rejected` |
+| `review_finding_transitions` | `from_state` | `review_findings.state` と同じ（NULL も通す） |
+| `review_finding_transitions` | `to_state` | `review_findings.state` と同じ |
+| `drive_files` | `storage_type` | `s3` / `local` |
+| `drive_folder_shares` | `permission` | `viewer` |
+
+制約の名前は `<表>_<列>_check` である。enum に値を足すときは、同じ PR で CHECK も作り直す。
+
+- 値の外の文字列がある行があると、`up` は何も変えずにエラーで止まる。エラーは `<表>.<列>` と見つかった値を並べる。どの値が正しいかは移行では決められないので、行を正しい値へ直してから `up` を流し直す
+- 上げる間は backend を止める。止めずに流すと、検査と制約の追加の間に値の外の行が書かれたとき、`up` が制約違反で落ちる（同じトランザクションなので制約は 1 本も付かない）
+- 旧い版へ戻すときは、新しい版の CLI で `down -n 1` を流してから旧い版を起こす。`down` は 7 本の制約を消す
+
+上げる前に、次の SQL で値の外の行を確かめられる。0 行ならそのまま上げられる。
+
+```sql
+SELECT 'tasks.priority', priority FROM tasks
+ WHERE priority NOT IN ('critical_fire', 'critical', 'high', 'medium', 'low', 'trivial')
+UNION ALL SELECT 'review_findings.severity', severity FROM review_findings
+ WHERE severity NOT IN ('high', 'medium', 'low', 'nit')
+UNION ALL SELECT 'review_findings.state', state FROM review_findings
+ WHERE state NOT IN ('open', 'fixing', 'help_wanted', 'fixed', 'verified', 'deferred', 'rejected')
+UNION ALL SELECT 'review_finding_transitions.from_state', from_state FROM review_finding_transitions
+ WHERE from_state NOT IN ('open', 'fixing', 'help_wanted', 'fixed', 'verified', 'deferred', 'rejected')
+UNION ALL SELECT 'review_finding_transitions.to_state', to_state FROM review_finding_transitions
+ WHERE to_state NOT IN ('open', 'fixing', 'help_wanted', 'fixed', 'verified', 'deferred', 'rejected')
+UNION ALL SELECT 'drive_files.storage_type', storage_type FROM drive_files
+ WHERE storage_type NOT IN ('s3', 'local')
+UNION ALL SELECT 'drive_folder_shares.permission', permission FROM drive_folder_shares
+ WHERE permission NOT IN ('viewer');
 ```
 
 ## 個人プロジェクトを持ち主で判定する版への上げ方
