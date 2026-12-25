@@ -67,7 +67,7 @@ function summary(overrides: Partial<ReviewSummary> = {}): ReviewSummary {
 const states = (...list: FindingState[]) => list.map((state) => ({ state }));
 
 describe('マージ判定の材料', () => {
-  it('open と fixed を未解決に数える（fixed は確認が済んでいない）', () => {
+  it('open・fixing・help_wanted・fixed を未解決に数える（fixed は確認が済んでいない）', () => {
     expect(STATES.filter(countsAsUnresolved)).toEqual(['open', 'fixing', 'help_wanted', 'fixed']);
   });
 });
