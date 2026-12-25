@@ -19,7 +19,9 @@ import {
 } from '@koyori-app/ui-vue';
 import { useNow } from '@/composables/useNow';
 import {
+  forgeRefetchInterval,
   useTaskForge,
+  useTaskForgeIssueRetry,
   useTaskForgePullRequestActions,
   type TaskForgePullRequest,
 } from '@/composables/useTaskForge';
@@ -47,6 +49,8 @@ const props = defineProps<{
   projectKey: string;
   /** 取り込み元の Issue のホバーカードに出すタスクの題 */
   taskTitle?: string | null;
+  /** タスクの版。変わったら、周期を待たずに取り直す */
+  taskUpdatedAt?: string | null;
 }>();
 
 const target = {
@@ -54,8 +58,31 @@ const target = {
   projectId: () => props.projectId,
   taskId: () => props.taskId,
 };
-const forgeQuery = useTaskForge(target);
+const forgeQuery = useTaskForge(target, { poll: true });
 const actions = useTaskForgePullRequestActions(target);
+const issueRetry = useTaskForgeIssueRetry(target);
+
+watch(
+  () => [props.taskId, props.taskUpdatedAt] as const,
+  ([id, at], [previousId, previousAt]) => {
+    if (id === previousId && at !== previousAt) void forgeQuery.refetch();
+  },
+);
+
+// 周期の取り直しが 1 回失敗しただけなら、前の内容を出したまま次の周期に任せる
+const loadFailed = computed(() => {
+  const { data, error, isError } = forgeQuery;
+  if (!isError.value) return false;
+  return !data.value || !forgeRefetchInterval({ data: data.value, error: error.value });
+});
+
+const issue = computed(() => forgeQuery.data.value?.issue);
+/** 再試行のボタンと失敗の文が並ぶ間は、タブの横に収まらないので下に置く */
+const issueSourceClass = computed(() =>
+  issue.value?.push_failed_at && !issue.value.pending_push
+    ? 'flex-wrap'
+    : '@xl:absolute @xl:top-0 @xl:right-0 @xl:mt-0 @xl:h-9 @xl:max-w-[calc(100%-21rem)]',
+);
 
 // 連携先は forge と一緒に返る。null なら未連携（読み込み前・取得失敗はボタンを止めない）
 const repository = computed(() => forgeQuery.data.value?.repository);
@@ -152,10 +179,7 @@ const now = useNow();
     </p>
 
     <p v-if="forgeQuery.isLoading.value" class="text-sm text-muted-foreground">読み込み中…</p>
-    <div
-      v-else-if="forgeQuery.isError.value"
-      class="flex items-center gap-2 text-sm text-destructive"
-    >
+    <div v-else-if="loadFailed" class="flex items-center gap-2 text-sm text-destructive">
       リポジトリの情報を読み込めませんでした
       <Button type="button" variant="tertiary" label="再試行" @click="forgeQuery.refetch()" />
     </div>
@@ -176,10 +200,14 @@ const now = useNow();
         :on-value-change="(value: string) => (selectedTab = value as TabValue)"
       >
         <TaskIssueSourceRow
-          v-if="forgeQuery.data.value?.issue"
-          class="mt-2 @xl:absolute @xl:top-0 @xl:right-0 @xl:mt-0 @xl:h-9 @xl:max-w-[calc(100%-21rem)]"
-          :issue="forgeQuery.data.value.issue"
+          v-if="issue"
+          class="mt-2"
+          :class="issueSourceClass"
+          :issue="issue"
           :title="taskTitle"
+          :retry-pending="issueRetry.pending.value"
+          :retry-error="issueRetry.error.value"
+          @retry="issueRetry.retry"
         />
 
         <TabPanel value="pull_requests">

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { CircleCheck, CircleDashed, CircleDot } from '@lucide/vue';
-import { HoverCard } from '@koyori-app/ui-vue';
+import { Button, HoverCard } from '@koyori-app/ui-vue';
 import { computed } from 'vue';
 
 import ForgeIssueCard from '@/components/tasks/ForgeIssueCard.vue';
@@ -18,7 +18,11 @@ const props = defineProps<{
   issue: components['schemas']['TaskForgeIssue'];
   /** ホバーカードに出すタスクの題 */
   title?: string | null;
+  /** 再試行を送信中か */
+  retryPending?: boolean;
+  retryError?: string | null;
 }>();
+const emit = defineEmits<{ retry: [] }>();
 
 const ISSUE_STATES = {
   open: { icon: CircleDot, label: 'Open', class: 'text-green-700 dark:text-green-400' },
@@ -66,9 +70,22 @@ const now = useNow();
     <span v-if="issue.pending_push" class="shrink-0 text-[var(--koyori-color-warning)]"
       >{{ forgeHost(issue.host)?.label ?? 'GitHub' }} への反映待ち</span
     >
-    <span v-else-if="issue.push_failed_at" class="shrink-0 text-[var(--koyori-color-danger)]"
-      >{{ forgeHost(issue.host)?.label ?? 'GitHub' }} へ反映できませんでした</span
-    >
+    <template v-else-if="issue.push_failed_at">
+      <span class="shrink-0 text-[var(--koyori-color-danger)]"
+        >{{ forgeHost(issue.host)?.label ?? 'GitHub' }} へ反映できませんでした</span
+      >
+      <Button
+        type="button"
+        variant="ghost"
+        class="shrink-0"
+        label="もう一度反映"
+        :disabled="retryPending"
+        @click="emit('retry')"
+      />
+      <span v-if="retryError" role="alert" class="text-[var(--koyori-color-danger)]">{{
+        retryError
+      }}</span>
+    </template>
     <!-- 同期の時刻を控える前の行は null。版の時刻で埋めると同期していないのに新しく見える -->
     <span v-else-if="issue.last_synced_at" class="shrink-0 text-muted-foreground"
       >最終同期 {{ relativeTime(issue.last_synced_at, now) }}</span

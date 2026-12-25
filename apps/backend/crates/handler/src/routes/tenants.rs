@@ -157,6 +157,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
                             crate::handlers::reactions::list_comment_reaction_users
                         ))
                         .routes(routes!(crate::handlers::forge::get_task_forge))
+                        .routes(routes!(crate::handlers::forge::retry_task_issue_push))
                         .routes(routes!(crate::handlers::forge::link_task_pull_request))
                         .routes(routes!(crate::handlers::forge::unlink_task_pull_request))
                         .routes(routes!(crate::handlers::forge::set_task_pull_request_role))

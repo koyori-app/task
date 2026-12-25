@@ -1653,6 +1653,23 @@ impl Imported {
         );
     }
 
+    /// 題を保存し、その書き戻しを直らない `403` で失敗させる
+    async fn save_title_and_fail(&self, title: &str) {
+        let mut active: tasks::ActiveModel = self.task().await.into();
+        active.title = Set(title.into());
+        active.update(&self.app.state.db).await.expect("save title");
+        assert!(
+            mark_pending_push(&self.app.state.db, self.task_id)
+                .await
+                .expect("mark pending")
+        );
+        self.next_patch(forbidden()).await;
+        self.push().await;
+        let link = self.link().await;
+        assert_eq!(link.push_failure_status, Some(403));
+        assert!(!link.pending_push);
+    }
+
     /// 所有者の表示名を変える
     async fn rename_owner(&self, name: &str) {
         let user = entity::users::Entity::find_by_id(self.owner_id)
@@ -1747,6 +1764,12 @@ impl Imported {
         });
         assert!(self.link().await.pending_push, "後の保存の要求は残る");
     }
+}
+
+fn forbidden() -> ResponseTemplate {
+    ResponseTemplate::new(403).set_body_json(serde_json::json!({
+        "message": "Resource not accessible by integration"
+    }))
 }
 
 fn too_long() -> ResponseTemplate {
@@ -1868,6 +1891,44 @@ async fn unedited_body_keeps_description_mentions() {
     fx.app.cleanup_user(fx.owner_id).await;
 }
 
+/// 本文のハッシュの列を足す前の行では、タスクの題だけが変わっていても、届いた題から本文が同じと
+/// 分かれば説明文を残す。両方の題が変わっていると分からないので置き換える（TASK-884）
+#[serial_test::serial]
+#[tokio::test]
+async fn a_link_without_a_body_hash_keeps_mentions_after_a_failed_title_push() {
+    let fx = Imported::new().await;
+    let title = "ログインできない";
+    let mention = format!("<@{}> 確認お願いします", fx.owner_id);
+    fx.save(&mention).await;
+    fx.push().await;
+    let body = fx.sent_body().await;
+    fx.save_title_and_fail("書き戻せなかった題").await;
+    fx.clear_body_hash().await;
+    fx.rename_owner("renamed").await;
+
+    fx.apply(title, &body, "closed", 1).await;
+    let task = fx.task().await;
+    assert_eq!(task.description.as_ref(), Some(&mention));
+    assert_eq!(task.title, title);
+    assert!(task.completed_at.is_some(), "完了へ移る");
+    let link = fx.link().await;
+    assert!(link.push_failed_at.is_some(), "揃ったとは分からない");
+    assert_eq!(link.synced_body_hash, body_hash(&body));
+
+    // 限界: Issue の題も変わっていると、直前の同期を再現できない
+    fx.save(&mention).await;
+    fx.push().await;
+    let body = fx.sent_body().await;
+    fx.save_title_and_fail("また書き戻せなかった題").await;
+    fx.clear_body_hash().await;
+    fx.rename_owner("again").await;
+    fx.apply("Issue で直した題", &body, "closed", 2).await;
+    assert_eq!(fx.task().await.description.as_ref(), Some(&body));
+    assert_eq!(fx.link().await.push_failed_at, None);
+
+    fx.app.cleanup_user(fx.owner_id).await;
+}
+
 /// 書き戻しをやめた控えは、説明文がまだ食い違っている反映では残し、揃った反映で消す（TASK-879）
 #[serial_test::serial]
 #[tokio::test]
@@ -1924,10 +1985,7 @@ async fn a_dropped_push_stays_recorded_until_the_description_matches() {
 async fn an_unchanged_save_retries_a_dropped_push() {
     let fx = Imported::new().await;
     fx.save("権限が無くて送れない説明文").await;
-    fx.next_patch(ResponseTemplate::new(403).set_body_json(serde_json::json!({
-        "message": "Resource not accessible by integration"
-    })))
-    .await;
+    fx.next_patch(forbidden()).await;
     fx.push().await;
     let link = fx.link().await;
     assert_eq!(link.push_failure_status, Some(403));
@@ -1952,6 +2010,91 @@ async fn an_unchanged_save_retries_a_dropped_push() {
     assert_eq!(link.push_failed_at, None);
     assert!(!link.pending_push);
 
+    fx.app.cleanup_user(fx.owner_id).await;
+}
+
+/// 再試行の API は、失敗して待ちの無いリンクにだけ要求を立て、タスクには触らない（TASK-879）
+#[serial_test::serial]
+#[tokio::test]
+async fn the_retry_api_requests_only_a_dropped_push() {
+    use entity::scopes::Scope;
+
+    let fx = Imported::new().await;
+    let url = |task_id: Uuid| {
+        format!(
+            "/v1/tenants/{}/projects/{}/tasks/{task_id}/forge/issue/push",
+            fx.tenant_id, fx.project_id
+        )
+    };
+    let retry = |task_id: Uuid, token: String| {
+        let url = url(task_id);
+        let app = &fx.app;
+        async move {
+            let response = app
+                .post_json_with_bearer(&url, serde_json::json!({}), &token)
+                .await;
+            let status = response.status().as_u16();
+            let body: serde_json::Value = response.json().await.unwrap_or_default();
+            (status, body["message"].as_str().unwrap_or("").to_owned())
+        }
+    };
+    let pat = |user_id, scope| fx.app.insert_pat(user_id, fx.tenant_id, vec![scope], None);
+    let writer = pat(fx.owner_id, Scope::WriteTask).await;
+    let reader = pat(fx.owner_id, Scope::ReadTask).await;
+    let stranger = fx.app.insert_user(false, false).await;
+    let outsider = pat(stranger.id, Scope::WriteTask).await;
+
+    // 失敗していない
+    let (status, message) = retry(fx.task_id, writer.clone()).await;
+    assert_eq!((status, message.as_str()), (409, "issue-push-not-failed"));
+    assert!(!fx.link().await.pending_push);
+
+    fx.save("権限が無くて送れない説明文").await;
+    fx.next_patch(forbidden()).await;
+    fx.push().await;
+    let failed = fx.link().await;
+    assert_eq!(failed.push_failure_status, Some(403));
+
+    // 権限が無い
+    assert_eq!(retry(fx.task_id, reader).await.0, 403);
+    assert_eq!(retry(fx.task_id, outsider).await.0, 403);
+    // Issue と結び付いていない・別のプロジェクトのタスク
+    let mut unlinked: tasks::ActiveModel = fx.task().await.into();
+    unlinked.id = Set(Uuid::new_v4());
+    unlinked.seq_id = Set(9_999);
+    let unlinked = unlinked.insert(&fx.app.state.db).await.expect("unlinked");
+    assert_eq!(retry(unlinked.id, writer.clone()).await.0, 404);
+    assert_eq!(retry(Uuid::new_v4(), writer.clone()).await.0, 404);
+    assert_eq!(fx.link().await, failed, "断った要求は何も変えない");
+
+    // 重なった要求は 1 件だけ通す
+    let before = fx.task().await;
+    let queued = queued_import_jobs(&fx.app, fx.task_id).await;
+    let (first, second) = tokio::join!(
+        retry(fx.task_id, writer.clone()),
+        retry(fx.task_id, writer.clone())
+    );
+    let mut results = [first, second];
+    results.sort();
+    assert_eq!(results[0], (202, String::new()));
+    assert_eq!(results[1], (409, "issue-push-pending".to_owned()));
+    assert_eq!(
+        queued_import_jobs(&fx.app, fx.task_id).await,
+        queued + 1,
+        "書き戻しのジョブを 1 件積む"
+    );
+    let link = fx.link().await;
+    assert!(link.pending_push);
+    assert_eq!(link.push_failed_at, failed.push_failed_at);
+    assert_eq!(fx.task().await, before, "タスクの更新日時を進めない");
+
+    fx.push().await;
+    assert_eq!(fx.sent_body().await, "権限が無くて送れない説明文");
+    let link = fx.link().await;
+    assert_eq!(link.push_failed_at, None);
+    assert!(!link.pending_push);
+
+    fx.app.cleanup_user(stranger.id).await;
     fx.app.cleanup_user(fx.owner_id).await;
 }
 

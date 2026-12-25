@@ -16,13 +16,16 @@ export function pushFailureReason(status: number | null | undefined): string | n
   }
 }
 
-/** もう一度反映するための案内。保存し直しても反映できる見込みが無ければ null */
+/** もう一度反映するための案内。先に直せるものが無ければ null */
 export function pushFailureHint(status: number | null | undefined): string | null {
   switch (status) {
     case 422:
       return 'タスクを直して保存すると、もう一度反映します。';
     case 403:
-      return '権限を直してからタスクの説明文を保存すると、もう一度反映します。';
+      return '権限を直してから「もう一度反映」を押してください。';
+    case null:
+    case undefined:
+      return 'Issue を同期の対象に戻してから「もう一度反映」を押してください。';
     default:
       return null;
   }

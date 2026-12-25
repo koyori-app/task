@@ -297,19 +297,7 @@ pub async fn apply_issue_in(
         // ハッシュの一致だけのときは、Issue の本文が動いていないだけで、揃っているとは限らない
         let (plain, outgoing) = outgoing_content(txn, integration, &task, was_done).await?;
         let same_text = outgoing.body == content.body || plain.body == content.body;
-        let same_issue_body = match link.synced_body_hash.as_deref() {
-            Some(synced) => synced == body_hash,
-            // 列追加前の行。前の題と届いた本文で直前の同期のハッシュを再現できれば、本文は同じ
-            None => [false, true].into_iter().any(|closed| {
-                let before = SyncedContent {
-                    title: outgoing.title.clone(),
-                    body: content.body.clone(),
-                    closed,
-                };
-                before.hash() == link.synced_hash
-            }),
-        };
-        let keep_description = same_text || same_issue_body;
+        let keep_description = same_text || issue_body_unchanged(&link, content, &outgoing.title);
 
         let linked_task_id = task.id;
         let before_description = task.description.clone();
@@ -506,6 +494,32 @@ pub async fn find_pending_push_tasks(db: &DatabaseConnection) -> Result<Vec<Uuid
         .into_iter()
         .map(|link| link.task_id)
         .collect())
+}
+
+/// 届いた本文が、直前に同期した本文と同じか。
+///
+/// 列を足す前の行は、観測できる題（届いた題、タスクの今の題）と開閉の両方で `synced_hash` を
+/// 再現できれば同じとする。一致すれば本文は必ず同じである。両方の題が変わっていると当たらない
+fn issue_body_unchanged(
+    link: &github_issue_links::Model,
+    incoming: &SyncedContent,
+    task_title: &str,
+) -> bool {
+    if let Some(synced) = link.synced_body_hash.as_deref() {
+        return synced == incoming.body_hash();
+    }
+    [incoming.title.as_str(), task_title]
+        .into_iter()
+        .any(|title| {
+            [false, true].into_iter().any(|closed| {
+                let before = SyncedContent {
+                    title: title.to_owned(),
+                    body: incoming.body.clone(),
+                    closed,
+                };
+                before.hash() == link.synced_hash
+            })
+        })
 }
 
 /// 書き戻しで送る内容。（整える前の内容, ホストが持つ形の内容）を返す。
@@ -880,6 +894,57 @@ mod tests {
         let base = content("t", "b", false);
         assert_eq!(base.body_hash(), content("t2", "b", true).body_hash());
         assert_ne!(base.body_hash(), content("t", "b2", false).body_hash());
+    }
+
+    #[test]
+    fn issue_body_unchanged_tries_every_observable_title() {
+        let now: sea_orm::prelude::DateTimeWithTimeZone = chrono::Utc::now().into();
+        let link = |synced_body_hash: Option<String>| github_issue_links::Model {
+            id: Uuid::nil(),
+            project_id: Uuid::nil(),
+            integration_id: Uuid::nil(),
+            task_id: Uuid::nil(),
+            github_number: 1,
+            github_updated_at: now,
+            synced_hash: content("元の題", "本文", false).hash(),
+            pending_push: false,
+            updated_at: now,
+            github_state: entity::github_issue_links::IssueState::Open,
+            last_synced_at: None,
+            push_failed_at: None,
+            push_failure_status: None,
+            synced_body_hash,
+        };
+        let old = link(None);
+        // （届いた題, タスクの題, 変わっていないと分かるか）
+        for (incoming, task_title, expected) in [
+            ("元の題", "元の題", true),
+            ("元の題", "タスクで直した題", true),
+            ("Issue で直した題", "元の題", true),
+            ("Issue で直した題", "タスクで直した題", false),
+        ] {
+            for closed in [false, true] {
+                assert_eq!(
+                    issue_body_unchanged(&old, &content(incoming, "本文", closed), task_title),
+                    expected,
+                    "{incoming} / {task_title} / {closed}"
+                );
+                assert!(!issue_body_unchanged(
+                    &old,
+                    &content(incoming, "直した本文", closed),
+                    task_title
+                ));
+            }
+        }
+
+        // 列があれば、題によらず本文のハッシュだけで決める
+        let new = link(Some(content("", "本文", false).body_hash()));
+        assert!(issue_body_unchanged(&new, &content("x", "本文", true), "y"));
+        assert!(!issue_body_unchanged(
+            &new,
+            &content("元の題", "直した本文", false),
+            "元の題"
+        ));
     }
 
     /// タイトルと本文の境界が無いと "ab" + "" と "a" + "b" が同じハッシュになる。

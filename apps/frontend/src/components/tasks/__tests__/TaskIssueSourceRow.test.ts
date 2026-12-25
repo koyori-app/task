@@ -117,6 +117,19 @@ describe('TaskIssueSourceRow', () => {
     expect(wrapper.text()).not.toContain('反映できませんでした');
   });
 
+  it('「もう一度反映」は、反映できなかったときだけホバーカードの外に出す', async () => {
+    const failed = { push_failed_at: '2026-10-02T00:00:00Z', push_failure_status: 403 };
+    const retry = (wrapper: ReturnType<typeof mountWith>) =>
+      wrapper.findAll('button').find((button) => button.text() === 'もう一度反映');
+    expect(retry(mountWith())).toBeUndefined();
+    expect(retry(mountWith({ ...failed, pending_push: true }))).toBeUndefined();
+
+    const wrapper = mountWith(failed);
+    expect(retry(wrapper)!.element.closest('[data-forge-issue-card]')).toBeNull();
+    await retry(wrapper)!.trigger('click');
+    expect(wrapper.emitted('retry')).toHaveLength(1);
+  });
+
   it('ホバーカードに、反映できなかった理由と案内、最後に揃った時刻を出す', () => {
     const card = mountWith({
       push_failed_at: '2026-10-02T00:00:00Z',
@@ -130,11 +143,19 @@ describe('TaskIssueSourceRow', () => {
 
   it.each([
     [422, '内容が受け付けられませんでした', 'タスクを直して保存すると'],
-    [403, '書き込む権限がありません', '権限を直してからタスクの説明文を保存すると'],
+    [403, '書き込む権限がありません', '権限を直してから「もう一度反映」を押して'],
     [404, 'Issue が見つかりません', null],
     [410, 'Issue が見つかりません', null],
-    [null, 'この Issue は同期の対象でなくなりました', null],
-    [undefined, 'この Issue は同期の対象でなくなりました', null],
+    [
+      null,
+      'この Issue は同期の対象でなくなりました',
+      'Issue を同期の対象に戻してから「もう一度反映」を押して',
+    ],
+    [
+      undefined,
+      'この Issue は同期の対象でなくなりました',
+      'Issue を同期の対象に戻してから「もう一度反映」を押して',
+    ],
     [500, null, null],
   ])('状態コード %s の理由と案内', (status, reason, hint) => {
     if (reason) expect(pushFailureReason(status)).toContain(reason);
