@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
-import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
+import { computed, ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
 
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import type { components } from '@/generated/api';
@@ -78,17 +78,23 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
     ]);
   }
 
+  /** 今のタスク。taskId は別のテナントに同じ値がありうるので 3 つで見る */
+  const scope = computed(() =>
+    [toValue(params.tenantId), toValue(params.projectId), toValue(params.taskId)].join('/'),
+  );
+
   const roleError = ref<string | null>(null);
   /** 役割を変える。応答が返るまで表示は変えない */
   async function setRole(pullRequest: TaskForgePullRequest, role: PullRequestRole) {
     const target = path(pullRequest);
     if (!target || roleMutation.isPending.value) return;
     roleError.value = null;
+    const startedScope = scope.value;
     try {
       await roleMutation.mutateAsync({ params: { path: target }, body: { role } });
       await invalidate();
     } catch {
-      roleError.value = 'PR の役割を変えられませんでした';
+      if (startedScope === scope.value) roleError.value = 'PR の役割を変えられませんでした';
     }
   }
 
@@ -112,11 +118,19 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
     try {
       await unlinkMutation.mutateAsync({ params: { path: target } });
       await invalidate();
-      unlinkTarget.value = null;
+      // 応答までに別のタスクへ移って開いた確認には触らない
+      if (unlinkTarget.value === pullRequest) unlinkTarget.value = null;
     } catch {
-      unlinkError.value = 'リンクを外せませんでした';
+      if (unlinkTarget.value === pullRequest) unlinkError.value = 'リンクを外せませんでした';
     }
   }
+
+  // 開いたまま移ると、確認の対象が移った先のタスクのリンクに替わる。エラーも移った先に残さない
+  watch(scope, () => {
+    unlinkTarget.value = null;
+    unlinkError.value = null;
+    roleError.value = null;
+  });
 
   return {
     setRole,

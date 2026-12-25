@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
-import { defineComponent, h } from 'vue';
+import { defineComponent, h, shallowReactive } from 'vue';
 
 import TaskForgeSection from '../TaskForgeSection.vue';
 import TaskImplementationPullRequests from '../TaskImplementationPullRequests.vue';
@@ -65,10 +65,11 @@ function stubForge(
 async function mountPills(
   queryClient = new QueryClient(),
   component = TaskImplementationPullRequests,
+  hostProps = props,
 ) {
   // 複数の根を持つ（メタ行の flex にピルを直に並べる）ので、器で包んで引く
   const Host = defineComponent({
-    render: () => h('div', { 'data-host': '' }, [h(component, props)]),
+    render: () => h('div', { 'data-host': '' }, [h(component, { ...hostProps })]),
   });
   const wrapper = mount(Host, {
     global: { plugins: [[VueQueryPlugin, { queryClient }]] },
@@ -231,6 +232,91 @@ describe('TaskImplementationPullRequests', () => {
       '/api/v1/tenants/tenant-1/projects/project-1/tasks/TASK-1/forge/pull-requests/pr-231',
     ]);
     expect(pills(wrapper)).toHaveLength(0);
+  });
+
+  describe('別のタスクへ移ったとき', () => {
+    const confirmButton = (wrapper: Wrapper) =>
+      wrapper
+        .findAll('button')
+        .find(
+          (button) =>
+            /^(リンクを外す|外しています…)$/.test(button.text()) && !button.attributes('role'),
+        )!;
+    const dialogText = '#231 とこのタスクのリンクをすべて外します';
+
+    it.each([
+      ['別のタスク', { taskId: 'TASK-2' }],
+      ['別のテナントの同じ表示 ID のタスク', { tenantId: 'tenant-2', projectId: 'project-2' }],
+    ])('%sへ移ったら、リンクを外す確認を閉じる', async (_, moved) => {
+      const calls = stubForge(() => [pullRequest()]);
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      await menuItem(wrapper, 'リンクを外す').trigger('click');
+      expect(wrapper.text()).toContain(dialogText);
+
+      Object.assign(current, moved);
+      await flushPromises();
+      expect(wrapper.text()).not.toContain(dialogText);
+      await confirmButton(wrapper).trigger('click');
+      await flushPromises();
+      expect(calls.some((call) => call.method === 'DELETE')).toBe(false);
+    });
+
+    it.each([
+      ['成功', 204],
+      ['失敗', 500],
+    ])('移る前の解除が後から%sしても、移った先で開いた確認に触らない', async (_, status) => {
+      let respond!: () => void;
+      const gate = new Promise<void>((resolve) => (respond = resolve));
+      stubForge(() => [pullRequest()]);
+      const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+      vi.stubGlobal('fetch', async (request: Request) => {
+        if (request.method !== 'DELETE') return base(request);
+        await gate;
+        return status === 204 ? new Response(null, { status }) : Response.json({}, { status });
+      });
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      await menuItem(wrapper, 'リンクを外す').trigger('click');
+      await confirmButton(wrapper).trigger('click');
+      current.taskId = 'TASK-2';
+      await flushPromises();
+      await menuItem(wrapper, 'リンクを外す').trigger('click');
+
+      respond();
+      await flushPromises();
+      expect(wrapper.text()).toContain(dialogText);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
+
+    it.each([
+      ['失敗してから移った', false],
+      ['移った後に失敗した', true],
+    ])('役割の変更が%sとき、移った先にエラーを出さない', async (_, late) => {
+      let respond!: () => void;
+      const gate = new Promise<void>((resolve) => (respond = resolve));
+      stubForge(() => [pullRequest()]);
+      const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+      vi.stubGlobal('fetch', async (request: Request) => {
+        if (request.method !== 'PUT') return base(request);
+        await gate;
+        return Response.json({}, { status: 500 });
+      });
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      await menuItem(wrapper, '言及に戻す').trigger('click');
+      if (!late) {
+        respond();
+        await flushPromises();
+        expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+      }
+
+      current.taskId = 'TASK-2';
+      await flushPromises();
+      respond();
+      await flushPromises();
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
   });
 
   it('自動完了が未適用の PR はピルに点を付け、メニューから確認を開ける', async () => {
