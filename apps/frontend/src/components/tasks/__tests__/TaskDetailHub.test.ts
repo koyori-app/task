@@ -1675,6 +1675,15 @@ describe('TaskDetailHub 説明の編集', () => {
     expect(wrapper.find('textarea[aria-label="説明"]').exists()).toBe(false);
   });
 
+  it('説明が空のタスクで空白だけを入力しても変更とみなさず、Esc で確認を出さずに閉じる', async () => {
+    const wrapper = await startEdit(null);
+    const textarea = wrapper.get('textarea[aria-label="説明"]');
+    await textarea.setValue('   ');
+    await textarea.trigger('keydown', { key: 'Escape' });
+    expect(dialogs(wrapper)[0]!.props('open')).toBe(false);
+    expect(wrapper.find('textarea[aria-label="説明"]').exists()).toBe(false);
+  });
+
   it('空白だけの違いも変更として扱い、Esc で確認を出す', async () => {
     const wrapper = await startEdit('本文');
     const textarea = wrapper.get('textarea[aria-label="説明"]');
