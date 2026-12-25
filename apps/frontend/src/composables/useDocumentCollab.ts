@@ -70,8 +70,8 @@ const COLLAB_TIMING = {
   retryMax: 30_000,
   /** seq の欠番が埋まらないとき、状態を取り直すまで */
   gapResync: 1000,
-  /** 状態の取り直しの通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
-  resyncTimeout: 30_000,
+  /** 状態の取り直しと flush の通信を打ち切るまで。応答が来ないと、編集が止まったままになる */
+  requestTimeout: 30_000,
 };
 
 /** 8 色。利用者 ID のハッシュで選ぶ（同じ人はどの画面でも同じ色） */
@@ -167,7 +167,8 @@ export function createCollabSession(options: CollabSessionOptions) {
   let lastOwnSeq = 0;
   let pending: Uint8Array[] = [];
   let sending = false;
-  let flushing = false;
+  /** 応答を待っている flush の seq（1 以上）。無ければ 0 */
+  let flushing = 0;
   /** 本文に書かれていない分を受け取った時刻。flush の応答が来たら数え直す */
   let unflushedSince: number | null = null;
   /** 最後に 413 で断られた flush。seq 以上が本文に書かれるか、文書を作り直すまで残る */
@@ -246,11 +247,15 @@ export function createCollabSession(options: CollabSessionOptions) {
     !!codec &&
     !stopped();
 
+  /** 実行中の flush の結果を待たないと、保存できたか分からない（別の経路で書かれていれば待たない） */
+  const awaitingFlush = () => flushing > flushedSeq;
+
   /** 編集できるか（connecting・synced・offline）を今の事実から決める。止まった状態は変えない */
   function settleStatus() {
     if (stopped()) return;
     // 待つ相手（再送のタイマーか実行中の通信）が無いのに、止め続けない
-    if (timers.retry === undefined && !sending && !flushing && !resyncing) recovering = false;
+    if (timers.retry === undefined && !sending && !awaitingFlush() && !resyncing)
+      recovering = false;
     let status: CollabStatus = 'connecting';
     if (source?.readyState === 1 && verified() && !recovering) status = 'synced';
     else if (everSynced && (lost || recovering)) status = 'offline';
@@ -352,7 +357,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     pending = [];
     // 旧世代の応答は待たない（応答は世代の番号で見分けて捨てる）
     sending = false;
-    flushing = false;
+    flushing = 0;
     awarenessDirty = new Set();
     epoch = null;
     contiguous = 0;
@@ -470,7 +475,7 @@ export function createCollabSession(options: CollabSessionOptions) {
   /** 時間切れなら通信を打ち切る（呼び出し側では通信の失敗になり、遅れて来た応答は捨てられる） */
   function withTimeout<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), timing.resyncTimeout);
+    const timer = setTimeout(() => abort.abort(), timing.requestTimeout);
     return run(abort.signal).finally(() => clearTimeout(timer));
   }
 
@@ -644,29 +649,29 @@ export function createCollabSession(options: CollabSessionOptions) {
   async function flush() {
     if (flushing || !needsFlush() || !epoch || !codec) return;
     const seq = contiguous;
-    flushing = true;
+    flushing = seq;
     const generation = snapshot.generation;
     const markdown = codec.toMarkdown(snapshot.doc);
+    const body = { epoch, schema: options.schemaVersion, seq, markdown };
     let result;
     try {
-      result = await fetchClient
-        .POST(DRIVE_FILE_COLLAB_FLUSH_PATH, {
+      result = await withTimeout((signal) =>
+        fetchClient.POST(DRIVE_FILE_COLLAB_FLUSH_PATH, {
           params: { path },
-          body: {
-            epoch,
-            schema: options.schemaVersion,
-            seq,
-            markdown,
-          },
-        })
+          body,
+          signal,
+        }),
+      )
         .then(unavailable)
         .catch(() => null);
     } finally {
-      if (snapshot.generation === generation) flushing = false;
+      if (snapshot.generation === generation) flushing = 0;
     }
     if (disposed || snapshot.generation !== generation) return;
     if (!result) {
-      offline(retryFlush);
+      // 待つ間に別の経路で書かれていたら、失敗で編集を止めない。残りがあれば settle が予約する
+      if (seq <= flushedSeq) settle();
+      else offline(retryFlush);
       return;
     }
     if (result.data) {
@@ -714,7 +719,7 @@ export function createCollabSession(options: CollabSessionOptions) {
       lost = false;
       // 前の取り直しの失敗は、この後の GET が引き受ける。他に再送が無ければ、切れているとは出さない
       forgetRetry(runResync);
-      if (retries.size === 0 && !sending && !flushing) recovering = false;
+      if (retries.size === 0 && !sending && !awaitingFlush()) recovering = false;
       resync();
     });
     events.addEventListener('update', (event) => {
