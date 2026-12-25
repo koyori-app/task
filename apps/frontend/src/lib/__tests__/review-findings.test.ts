@@ -246,7 +246,7 @@ describe('filterLabel', () => {
 describe('findingActionButtons', () => {
   const labels = (list: { label: string }[]) => list.map((b) => b.label);
 
-  it('open は左に着手・助けを求める・修正した、右に繰り延べ・取り下げ', () => {
+  it('open は左に着手・修正した・助けを求める、右に繰り延べ・取り下げ', () => {
     const { left, right } = findingActionButtons(
       finding({
         severity: 'low',
@@ -254,7 +254,7 @@ describe('findingActionButtons', () => {
       }),
       VIEWER,
     );
-    expect(labels(left)).toEqual(['修正に着手する', '助けを求める…', '修正した']);
+    expect(labels(left)).toEqual(['修正に着手する', '修正した', '助けを求める…']);
     expect(labels(right)).toEqual(['繰り延べる…', '取り下げる…']);
     // 左の先頭だけ secondary、右は ghost
     expect(left.map((b) => b.variant)).toEqual(['secondary', 'tertiary', 'tertiary']);
@@ -262,7 +262,7 @@ describe('findingActionButtons', () => {
     // 取り下げだけ赤
     expect([...left, ...right].filter((b) => b.danger).map((b) => b.to)).toEqual(['rejected']);
     // 入力欄を開くのは助けの要請・繰り延べ・取り下げだけ
-    expect([...left, ...right].map((b) => b.form)).toEqual([null, 'help', null, 'defer', 'reject']);
+    expect([...left, ...right].map((b) => b.form)).toEqual([null, null, 'help', 'defer', 'reject']);
     expect([...left, ...right].every((b) => b.disabledReason === null)).toBe(true);
   });
 
@@ -274,12 +274,13 @@ describe('findingActionButtons', () => {
     expect(labels(right)).toEqual(['取り下げる…']);
   });
 
-  it('fixing は修正した・着手を取り消す', () => {
+  it('fixing は修正した（強調）・助けを求める・着手を取り消す', () => {
     const { left, right } = findingActionButtons(
-      finding({ state: 'fixing', available_actions: ['open', 'fixed'] }),
+      finding({ state: 'fixing', available_actions: ['open', 'help_wanted', 'fixed'] }),
       VIEWER,
     );
-    expect(labels(left)).toEqual(['修正した', '着手を取り消す']);
+    expect(labels(left)).toEqual(['修正した', '助けを求める…', '着手を取り消す']);
+    expect(left.map((b) => b.variant)).toEqual(['secondary', 'tertiary', 'tertiary']);
     expect(right).toEqual([]);
   });
 
