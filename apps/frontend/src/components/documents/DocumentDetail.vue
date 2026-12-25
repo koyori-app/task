@@ -204,11 +204,11 @@ const status = computed(() => session.value?.status ?? 'connecting');
 
 /** 一度 synced になったら、切れても（offline・forbidden など）エディタを残す */
 const everSynced = ref(false);
-watch(status, (value) => {
+watch(status, (value, previous) => {
   if (value === 'synced') everSynced.value = true;
   // 401 を挟まずに利用者が替わると /me が古いままなので、取り直す。未保存が無ければ、
-  // 替わった利用者で共同編集を開き直す
-  if (value === 'other-account') void meQuery.refetch();
+  // 替わった利用者で共同編集を開き直す。元の利用者に戻った後も、取り直した /me を元に戻す
+  if (value === 'other-account' || previous === 'other-account') void meQuery.refetch();
 });
 const showEditor = computed(
   () =>

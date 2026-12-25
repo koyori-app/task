@@ -447,6 +447,23 @@ describe('DocumentDetail 共同編集', () => {
     expect(editorOf(wrapper).isEditable).toBe(false);
     // 401 を挟まずに利用者が替わると /me が古いままなので、取り直す
     expect(meFetches).toBe(before + 1);
+    // 元のアカウントに戻った後も、取り直した /me（別のアカウント）を元に戻す
+    setCollab({ status: 'synced' });
+    await flushPromises();
+    expect(meFetches).toBe(before + 2);
+  });
+
+  it('世代が替わったら、エディタを新しい文書で作り直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const before = editorOf(wrapper);
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, toInitialState('作り直した本文\n'));
+    setCollab({ generation: 2, doc, awareness: new Awareness(doc) });
+    await flushPromises();
+    expect(editorOf(wrapper)).not.toBe(before);
+    expect(editorOf(wrapper).getText()).toContain('作り直した本文');
   });
 
   it('保存できる未保存がある間だけ、セッション切れの /signin への移動を止める', async () => {

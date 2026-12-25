@@ -976,6 +976,16 @@ describe('createCollabSession', () => {
       },
     );
 
+    // /me が古いまま開くと、最初の GET から断られる。知らせないと画面が /me を取り直せない
+    it('最初の取得で断られても other-account にする', async () => {
+      server.cookie = 'user-b';
+      const { session } = open();
+      void session.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('other-account');
+      expect(session.hasUnsaved()).toBe(false);
+    });
+
     // 別のタブでログアウトして別のアカウントでログインすると、このタブは 401 を 1 回も見ない
     it('401 を挟まずにアカウントが替わっても、送信待ちを送らない', async () => {
       const { session } = open();
@@ -2458,11 +2468,14 @@ describe('useDocumentCollab', () => {
   it('利用者が替わったとき、未保存が無ければ新しい利用者で開き直す', async () => {
     const { user, collab, wrapper } = await mountCollab();
     const before = collab.state.value!.doc;
+    const generation = collab.state.value!.generation;
     server.cookie = 'user-b';
     user.value = { id: 'user-b', name: 'B' };
     await vi.advanceTimersByTimeAsync(0);
     await connectLast();
     expect(collab.state.value!.doc).not.toBe(before);
+    // エディタは generation を key に作り直す。同じ値だと破棄済みの文書を掴んだまま残る
+    expect(collab.state.value!.generation).not.toBe(generation);
     expect(collab.state.value!.status).toBe('synced');
     expect(server.routes('get').at(-1)!.user).toBe('user-b');
     wrapper.unmount();
