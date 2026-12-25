@@ -551,9 +551,8 @@ function commitEditing(field: EditableField) {
     case 'description': {
       const trimmed = draftValue.value.trim();
       const current = props.task.description ?? '';
-      const next = trimmed.length ? trimmed : null;
-      // 同じ内容でも渡す。Issue へ反映できなかったタスクは、保存でもう一度反映する
-      emit('save:description', trimmed === current ? next : keepDraft('description', next));
+      if (trimmed === current) break;
+      emit('save:description', keepDraft('description', trimmed.length ? trimmed : null));
       break;
     }
     case 'progress_pct': {

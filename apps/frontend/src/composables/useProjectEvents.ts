@@ -2,7 +2,6 @@ import { useQueryClient, type Query } from '@tanstack/vue-query';
 import { onMounted, onScopeDispose, toValue, watch, type MaybeRefOrGetter } from 'vue';
 
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
-import { FORGE_PATH } from '@/composables/useTaskForge';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
 import { TASK_SEARCH_PATH } from '@/lib/api-vue-query';
 import { SCHEDULE_PATH, SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
@@ -30,7 +29,6 @@ const INVALIDATED_PATHS = [
   UNSCHEDULED_PATH,
   SCHEDULE_RELATIONS_PATH,
   ACTIVITIES_PATH,
-  FORGE_PATH,
 ];
 
 /** 一括更新などで続けて届く合図を 1 回の取り直しにまとめる幅。 */

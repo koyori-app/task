@@ -96,6 +96,7 @@ function mockFetch(
   return () => {
     const original = globalThis.fetch;
     postedBodies = [];
+    let issue = options.issue ?? null;
     let pullRequests = options.pullRequests ?? [
       pullRequest(87, { state: 'merged', sources: ['body', 'title'] }),
     ];
@@ -103,6 +104,12 @@ function mockFetch(
       const url = typeof req === 'string' ? req : req.url;
       const method = typeof req === 'string' ? 'GET' : req.method;
       const pathname = new URL(url, 'http://localhost').pathname;
+      if (method === 'POST' && pathname.endsWith('/forge/issue/push')) {
+        // 1 回目は失敗させ、2 回目で要求を受ける
+        if (requestsOf('POST').length === 1) return jsonResponse({ message: 'conflict' }, 409);
+        issue = { ...(issue as object), pending_push: true };
+        return new Response(null, { status: 202 });
+      }
       if (method === 'POST' && pathname.endsWith('/forge/pull-requests')) {
         const body = await (req as Request).json();
         postedBodies.push(body);
@@ -136,7 +143,7 @@ function mockFetch(
           pull_requests: pullRequests,
           commits: options.commits ?? [],
           branches: options.branches ?? [],
-          issue: options.issue ?? null,
+          issue,
           repository:
             options.connected === false
               ? null
@@ -376,7 +383,7 @@ export const SourceBesideTabsAtAnyWidth: Story = {
 };
 
 export const SourcePushFailed: Story = {
-  name: 'Issue へ反映できなかったことを取り込み元の行に出し、理由と案内をカードに出す',
+  name: 'Issue へ反映できなかったことを取り込み元の行に出し、もう一度反映できる',
   beforeEach: mockFetch({
     pullRequests: Array.from({ length: 12 }, (_, i) => pullRequest(40 + i)),
     commits: Array.from({ length: 12 }, (_, i) => commit(`a3f92c${i}`, 'fix: 期限の比較')),
@@ -404,6 +411,17 @@ export const SourcePushFailed: Story = {
     await expect(
       within(card).getByText('内容が受け付けられませんでした（本文が長すぎるなど）'),
     ).toBeVisible();
+
+    // 失敗の文が増えても、どの幅でもはみ出さない
+    const row = within(source);
+    await userEvent.click(row.getByRole('button', { name: 'もう一度反映' }));
+    await expect(row.findByRole('alert')).resolves.toHaveTextContent(
+      'もう一度反映できませんでした',
+    );
+    await expectSourceBesideTabs(canvasElement, 'Forgejo へ反映できませんでした');
+    await userEvent.click(row.getByRole('button', { name: 'もう一度反映' }));
+    await expectSourceBesideTabs(canvasElement, 'Forgejo への反映待ち');
+    await expect(row.queryByRole('button', { name: 'もう一度反映' })).toBeNull();
   },
 };
 

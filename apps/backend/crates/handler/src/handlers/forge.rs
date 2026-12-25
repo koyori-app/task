@@ -58,6 +58,45 @@ pub async fn get_task_forge(
 #[axum::debug_handler]
 #[utoipa::path(
     post,
+    path = "/{id}/forge/issue/push",
+    tag = "Tasks",
+    summary = "取り込み元 Issue への反映をもう一度要求",
+    description = "直らない失敗でやめた書き戻し（`issue.push_failed_at`）を、タスクを変えずにもう一度要求する。\
+                   結果は `GET .../forge` の `issue` に出る",
+    params(
+        ("tenant_id" = Uuid, Path, description = "テナントID"),
+        ("project_id" = Uuid, Path, description = "プロジェクトID"),
+        ("id" = String, Path, description = "タスクID"),
+    ),
+    responses(
+        (status = 202, description = "書き戻しを要求しました"),
+        (status = 409, description = "反映待ち（issue-push-pending）、または反映に失敗していない（issue-push-not-failed）", body = ServerError),
+        CrudErrors,
+    )
+)]
+pub async fn retry_task_issue_push(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, String)>,
+) -> Result<StatusCode, AppError> {
+    auth.require_scope(entity::scopes::Scope::WriteTask)?;
+    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+        .await?;
+    let task = resolve_task(&state, tenant_id, project_id, &id).await?;
+
+    service::forge::issue_source::request_push_retry(&state.db, task.id).await?;
+    job::github_issue_sync::enqueue_push_best_effort(
+        &state.github_issue_sync_storage,
+        &state.settings,
+        task.id,
+    )
+    .await;
+    Ok(StatusCode::ACCEPTED)
+}
+
+#[axum::debug_handler]
+#[utoipa::path(
+    post,
     path = "/{id}/forge/pull-requests",
     tag = "Tasks",
     summary = "PR を手動でタスクにリンク",
