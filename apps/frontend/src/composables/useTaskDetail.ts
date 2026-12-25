@@ -15,6 +15,7 @@ import {
 import { isTenantAdmin as isAdminOf } from '@/lib/tenant-permissions';
 import { clampProgressPct, localDateInputToIso, taskListHref } from '@/lib/task-display';
 import type { components } from '@/generated/api';
+import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
@@ -801,7 +802,10 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     onChangeParent,
     // 削除
     deleteError,
-    deletePending: computed(() => deleteTaskMutation.isPending.value),
+    deletePending: useMutationPendingFor(
+      ['delete', GET_TASK_PATH],
+      () => taskQueryKey.value[2].params.path,
+    ),
     confirmDelete,
     // ナビゲーション
     listHref,

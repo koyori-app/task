@@ -1307,6 +1307,32 @@ describe('useTaskDetail のキャッシュ同期', () => {
       expect(detail.deleteError.value).toBe(expected);
     });
 
+    it('削除の応答を待つ間に移ると、移った先では deletePending にせず、戻れば削除中のまま', async () => {
+      const tenant = ref('acme');
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId, tenant);
+      await flushPromises();
+      writeControl.holdDelete = true;
+      detail.confirmDelete();
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(true);
+
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(false);
+      taskId.value = TASK_SEQ_KEY;
+      tenant.value = 'other';
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(false);
+
+      tenant.value = 'acme';
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(true);
+      writeControl.releaseDelete!();
+      await flushPromises();
+      expect(detail.deletePending.value).toBe(false);
+    });
+
     it('移る前の削除が後から成功しても、移った先の削除のエラーを消さない', async () => {
       const taskId = ref(TASK_SEQ_KEY);
       mountHost(taskId);

@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 import { computed, ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
 
+import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import type { components } from '@/generated/api';
 import { apiClient, fetchClient } from '@/lib/api-vue-query';
@@ -58,6 +59,13 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
   const queryClient = useQueryClient();
   const roleMutation = apiClient.useMutation('put', ROLE_PATH);
   const unlinkMutation = apiClient.useMutation('delete', UNLINK_PATH);
+  const currentTask = () => ({
+    tenant_id: toValue(params.tenantId),
+    project_id: toValue(params.projectId),
+    id: toValue(params.taskId),
+  });
+  const rolePending = useMutationPendingFor(['put', ROLE_PATH], currentTask);
+  const unlinkPending = useMutationPendingFor(['delete', UNLINK_PATH], currentTask);
 
   function path(pullRequest: TaskForgePullRequest) {
     const tenantId = toValue(params.tenantId);
@@ -87,7 +95,7 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
   /** 役割を変える。応答が返るまで表示は変えない */
   async function setRole(pullRequest: TaskForgePullRequest, role: PullRequestRole) {
     const target = path(pullRequest);
-    if (!target || roleMutation.isPending.value) return;
+    if (!target || rolePending.value) return;
     roleError.value = null;
     const startedScope = scope.value;
     try {
@@ -107,7 +115,7 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
   }
   function cancelUnlink() {
     // 送信中に閉じると結果を見逃す
-    if (unlinkMutation.isPending.value) return;
+    if (unlinkPending.value) return;
     unlinkTarget.value = null;
   }
   async function confirmUnlink() {
@@ -134,11 +142,11 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
 
   return {
     setRole,
-    rolePending: roleMutation.isPending,
+    rolePending,
     roleError,
     unlinkTarget,
     unlinkError,
-    unlinkPending: unlinkMutation.isPending,
+    unlinkPending,
     requestUnlink,
     cancelUnlink,
     confirmUnlink,

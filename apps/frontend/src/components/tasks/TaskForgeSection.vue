@@ -101,6 +101,8 @@ const tab = computed(() => selectedTab.value ?? defaultTab.value);
 // オーバーレイと右ペインは別のタスクへ移っても同じインスタンス
 watch([() => props.tenantDisplayId, () => props.projectKey, () => props.taskId], () => {
   selectedTab.value = null;
+  // 開いたまま移ると、送信中の表示も結果も移った先のタスクのものに見える
+  isLinkOpen.value = false;
 });
 
 const PR_ACTION_ITEMS = computed<DropdownItem[]>(() => [

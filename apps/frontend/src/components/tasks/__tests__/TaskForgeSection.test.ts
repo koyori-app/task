@@ -272,6 +272,18 @@ describe('TaskForgeSection', () => {
     expect(wrapper.text()).not.toContain('リポジトリを連携してください');
   });
 
+  it('別のタスクへ移ったら、PR をリンクするダイアログを閉じる', async () => {
+    const wrapper = await mountWith({ repository });
+    await wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('PR をリンク'))!
+      .trigger('click');
+    expect(wrapper.find('form').exists()).toBe(true);
+
+    await wrapper.setProps({ taskId: 'TASK-2' });
+    expect(wrapper.find('form').exists()).toBe(false);
+  });
+
   it('PR の行の操作メニューに「実装 PR にする」と「リンクを外す」を出す', async () => {
     const wrapper = await mountWith({ pull_requests: [pullRequest], repository });
     const row = wrapper.get('[data-forge-pull-request]');

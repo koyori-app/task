@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
 import { fetchClient, apiClient, queryErrorStatus } from '@/lib/api-vue-query';
 import type { components } from '@/generated/api';
+import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 
 export const LIST_COMMENTS_PATH =
@@ -272,7 +273,7 @@ export function useTaskComments(params: UseTaskCommentsParams) {
     refetchComments: () => {
       void commentsQuery.refetch();
     },
-    submitPending: computed(() => createCommentMutation.isPending.value),
+    submitPending: useMutationPendingFor(['post', LIST_COMMENTS_PATH], taskPathParams),
     submitError,
     replyError,
     replyErrorThreadId,

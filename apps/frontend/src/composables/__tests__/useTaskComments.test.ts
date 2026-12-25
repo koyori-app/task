@@ -420,9 +420,12 @@ describe('useTaskComments', () => {
       control.postGate = new Promise<void>((resolve) => (release = resolve));
       const posting = comments.submitComment('本文', parentId);
       await flushPromises();
+      expect(comments.submitPending.value).toBe(true);
       for (const id of moves) {
         taskId.value = id;
         await flushPromises();
+        // 進行中なのは移る前のタスクへの投稿だけ
+        expect(comments.submitPending.value).toBe(id === TASK_SEQ_KEY);
       }
 
       release();

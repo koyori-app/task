@@ -290,6 +290,57 @@ describe('TaskImplementationPullRequests', () => {
     });
 
     it.each([
+      ['別のタスク', { taskId: 'TASK-2' }, 'tenant-1/projects/project-1/tasks/TASK-2'],
+      [
+        '別のテナントの同じ表示 ID のタスク',
+        { tenantId: 'tenant-2', projectId: 'project-2' },
+        'tenant-2/projects/project-2/tasks/TASK-1',
+      ],
+    ])(
+      '移る前の解除と役割の変更の応答を待つ間も、%sの操作を止めない',
+      async (_, moved, movedPath) => {
+        const sent: string[] = [];
+        stubForge(() => [pullRequest()]);
+        const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+        vi.stubGlobal('fetch', (request: Request) => {
+          if (request.method === 'GET') return base(request);
+          sent.push(`${request.method} ${new URL(request.url).pathname}`);
+          return new Promise<Response>(() => {});
+        });
+        const sentTo = (task: string) => [
+          `PUT /api/v1/tenants/${task}/forge/pull-requests/pr-231/role`,
+          `DELETE /api/v1/tenants/${task}/forge/pull-requests/pr-231`,
+        ];
+        const current = shallowReactive({ ...props });
+        const wrapper = await mountPills(undefined, undefined, current);
+        const operate = async () => {
+          await menuItem(wrapper, '言及に戻す').trigger('click');
+          await menuItem(wrapper, 'リンクを外す').trigger('click');
+          await confirmButton(wrapper).trigger('click');
+          await flushPromises();
+        };
+        await operate();
+        const before = sentTo('tenant-1/projects/project-1/tasks/TASK-1');
+        expect(sent).toEqual(before);
+        expect(confirmButton(wrapper).text()).toBe('外しています…');
+
+        Object.assign(current, moved);
+        await flushPromises();
+        await menuItem(wrapper, 'リンクを外す').trigger('click');
+        expect(confirmButton(wrapper).text()).toBe('リンクを外す');
+        await operate();
+        expect(sent).toEqual([...before, ...sentTo(movedPath)]);
+
+        // 元のタスクへ戻ると応答待ちのままなので、同じ宛先へ二重に送らない
+        Object.assign(current, props);
+        await flushPromises();
+        await operate();
+        expect(confirmButton(wrapper).text()).toBe('外しています…');
+        expect(sent).toHaveLength(4);
+      },
+    );
+
+    it.each([
       ['失敗してから移った', false],
       ['移った後に失敗した', true],
     ])('役割の変更が%sとき、移った先にエラーを出さない', async (_, late) => {
