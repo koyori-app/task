@@ -674,7 +674,10 @@ async fn task_updates_push_back_and_permanent_rejections_drop_the_request() {
     })
     .await
     .expect("a permanent rejection ends the job successfully");
-    assert!(!fx.link(2).await.expect("link 2").pending_push);
+    let link = fx.link(2).await.expect("link 2");
+    assert!(!link.pending_push);
+    assert_eq!(link.push_failure_status, Some(403));
+    assert!(link.push_failed_at.is_some());
     let pending = service::github::sync::find_pending_push_tasks(&fx.app.state.db)
         .await
         .expect("pending tasks");

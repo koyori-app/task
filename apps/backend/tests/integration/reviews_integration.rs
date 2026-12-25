@@ -3718,6 +3718,9 @@ async fn link_issue(fx: &Fixture, integration_id: Uuid, task_id: Uuid, number: i
         updated_at: Set(chrono::Utc::now().into()),
         github_state: Set(github_issue_links::IssueState::Open),
         last_synced_at: Set(None),
+        push_failed_at: Set(None),
+        push_failure_status: Set(None),
+        synced_body_hash: Set(None),
     }
     .insert(&fx.app.state.db)
     .await

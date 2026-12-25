@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { mount } from '@vue/test-utils';
 
 import type { components } from '@/generated/api';
+import { pushFailureHint, pushFailureReason } from '@/lib/forge-issue';
 
 import TaskIssueSourceRow from '../TaskIssueSourceRow.vue';
 
@@ -85,6 +86,61 @@ describe('TaskIssueSourceRow', () => {
     expect(row.textContent).toContain('GitHub への反映待ち');
     expect(row.textContent).not.toContain('最終同期');
     expect(wrapper.get('[data-forge-issue-card]').text()).toContain('GitHub への反映待ち');
+  });
+
+  /** ホバーカードを除いた、行の見える所の文字 */
+  function rowText(wrapper: ReturnType<typeof mountWith>) {
+    const row = wrapper.element.cloneNode(true) as HTMLElement;
+    for (const el of row.querySelectorAll('[data-forge-issue-card]')) el.remove();
+    return row.textContent;
+  }
+
+  it.each([
+    ['github', 'GitHub'],
+    ['forgejo', 'Forgejo'],
+    ['gitlab', 'GitLab'],
+  ])('書き戻しをやめたら、最終同期の所に %s へ反映できなかったと出す', (host, label) => {
+    const text = rowText(
+      mountWith({ host, push_failed_at: '2026-10-02T00:00:00Z', push_failure_status: 403 }),
+    );
+    expect(text).toContain(`${label} へ反映できませんでした`);
+    expect(text).not.toContain('最終同期');
+  });
+
+  it('反映待ちの間は、前の失敗が残っていても反映待ちを出す', () => {
+    const wrapper = mountWith({
+      pending_push: true,
+      push_failed_at: '2026-10-02T00:00:00Z',
+      push_failure_status: 422,
+    });
+    expect(wrapper.text()).toContain('GitHub への反映待ち');
+    expect(wrapper.text()).not.toContain('反映できませんでした');
+  });
+
+  it('ホバーカードに、反映できなかった理由と案内、最後に揃った時刻を出す', () => {
+    const card = mountWith({
+      push_failed_at: '2026-10-02T00:00:00Z',
+      push_failure_status: 422,
+    }).get('[data-forge-issue-card]');
+    expect(card.text()).toContain('GitHub へ反映できませんでした');
+    expect(card.text()).toContain('本文が長すぎるなど');
+    expect(card.text()).toContain('タスクを直して保存すると、もう一度反映します。');
+    expect(card.text()).toContain('最終同期');
+  });
+
+  it.each([
+    [422, '内容が受け付けられませんでした', 'タスクを直して保存すると'],
+    [403, '書き込む権限がありません', '権限を直してからタスクを保存すると'],
+    [404, 'Issue が見つかりません', null],
+    [410, 'Issue が見つかりません', null],
+    [null, 'この Issue は同期の対象でなくなりました', null],
+    [undefined, 'この Issue は同期の対象でなくなりました', null],
+    [500, null, null],
+  ])('状態コード %s の理由と案内', (status, reason, hint) => {
+    if (reason) expect(pushFailureReason(status)).toContain(reason);
+    else expect(pushFailureReason(status)).toBeNull();
+    if (hint) expect(pushFailureHint(status)).toContain(hint);
+    else expect(pushFailureHint(status)).toBeNull();
   });
 
   it('http(s) 以外の URL はリンクにしない', () => {

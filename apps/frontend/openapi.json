@@ -45235,6 +45235,16 @@
             "type": "boolean",
             "description": "タスク側の変更が GitHub へまだ反映されていない"
           },
+          "push_failed_at": {
+            "type": ["string", "null"],
+            "format": "date-time",
+            "description": "タスク側の変更をホストが受け付けず、書き戻しをやめた時刻。書き戻しの成功か Issue の内容の取り込みで null に戻る"
+          },
+          "push_failure_status": {
+            "type": ["integer", "null"],
+            "format": "int32",
+            "description": "書き戻しをやめたときのホストの HTTP 状態コード。GitLab で同期の対象でなくなった Issue（機密など）は null"
+          },
           "repo_name": {
             "type": "string"
           },

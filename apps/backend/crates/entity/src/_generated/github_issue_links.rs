@@ -21,6 +21,9 @@ pub struct Model {
     pub updated_at: DateTimeWithTimeZone,
     pub github_state: super::super::github_issue_links::IssueState,
     pub last_synced_at: Option<DateTimeWithTimeZone>,
+    pub push_failed_at: Option<DateTimeWithTimeZone>,
+    pub push_failure_status: Option<i32>,
+    pub synced_body_hash: Option<String>,
     #[sea_orm(
         belongs_to,
         from = "project_id",
