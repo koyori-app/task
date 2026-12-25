@@ -258,12 +258,22 @@ function renderMarkdown(markdown: string) {
 // ---- タイトル ----
 const titleDraft = ref('');
 const titleError = ref<string | null>(null);
-watch(title, (value) => (titleDraft.value = value), { immediate: true });
+// 編集中にもメタデータを取り直すので、確定していない入力は残す
+watch(
+  title,
+  (value, old = '') => {
+    if (titleDraft.value === old) titleDraft.value = value;
+  },
+  { immediate: true },
+);
 
 async function commitTitle() {
   const next = titleDraft.value.trim();
   titleError.value = null;
-  if (next === title.value) return;
+  if (next === title.value) {
+    titleDraft.value = next;
+    return;
+  }
   if (!next) {
     titleError.value = 'タイトルを入力してください';
     return;
@@ -283,6 +293,8 @@ async function commitTitle() {
     return;
   }
   queryClient.setQueryData(metaKey.value, result.data);
+  // 応答を待つ間に続きを入力していたら、その入力を残す
+  if (titleDraft.value.trim() === next) titleDraft.value = documentTitle(result.data.name);
   // flush の後の取り直しが改名の前の値を持って遅れて届くと、タイトルが戻る。打ち切って取り直す
   void queryClient.invalidateQueries({ queryKey: metaKey.value });
   void queryClient.invalidateQueries({ queryKey: ['get', DRIVE_FILES_PATH] });
@@ -619,6 +631,14 @@ function taskHref(task: { seq_key: string; project: { key: string } }) {
         <p v-if="linkError" role="alert" class="mb-2 text-sm text-destructive">{{ linkError }}</p>
         <p v-if="statusMessage" role="alert" class="mb-2 text-sm text-destructive">
           {{ statusMessage }}
+        </p>
+        <p
+          v-if="metaQuery.isRefetchError.value"
+          role="alert"
+          class="mb-2 flex flex-wrap items-center gap-2 text-sm text-destructive"
+        >
+          タイトルと更新日時を最新にできませんでした
+          <Button variant="tertiary" label="再試行" @click="retryFailed" />
         </p>
         <p
           v-if="session?.reset"

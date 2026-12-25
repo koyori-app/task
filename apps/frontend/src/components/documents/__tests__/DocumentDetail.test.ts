@@ -506,6 +506,83 @@ describe('DocumentDetail 共同編集', () => {
     expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
   });
 
+  it('編集中のメタデータの取り直しに失敗したら知らせ、その場の再試行で更新日時を直す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const retry = () => wrapper.findAll('button').find((button) => button.text() === '再試行');
+    expect(retry()).toBeUndefined();
+    metaStatus = 503;
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    expect(wrapper.get('[role="alert"]').text()).toContain('最新にできませんでした');
+
+    metaStatus = 200;
+    serverMeta = { ...meta, updated_at: '2026-10-05T00:00:00Z' };
+    await retry()!.trigger('click');
+    await flushPromises();
+    expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+    expect(retry()).toBeUndefined();
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+  });
+
+  it('入力中のタイトルは、取り直しで別のタイトルが届いても残り、Enter で送られる', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    await titleInput(wrapper).setValue('A の題');
+    serverMeta = { ...meta, name: 'B の題.md', updated_at: '2026-10-05T00:00:00Z' };
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    expect(wrapper.get('time').attributes('datetime')).toBe(serverMeta.updated_at);
+    expect(titleInput(wrapper).element.value).toBe('A の題');
+
+    await titleInput(wrapper).trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    expect(patches).toEqual([{ name: 'A の題.md' }]);
+
+    // 確定した後は、また他の人の改名に追従する
+    serverMeta = { ...serverMeta, name: 'C の題.md' };
+    collab.options.onFlushed?.(null);
+    await flushPromises();
+    expect(titleInput(wrapper).element.value).toBe('C の題');
+  });
+
+  it('改名の後の取り直しが別の人の改名を返しても、次の入力を残す', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    let release!: () => void;
+    metaReply = new Promise((resolve) => (release = resolve));
+    await titleInput(wrapper).setValue('A の題');
+    await titleInput(wrapper).trigger('keydown', { key: 'Enter' });
+    await flushPromises();
+    metaReply = undefined;
+    await titleInput(wrapper).setValue('A の題の続き');
+    serverMeta = { ...serverMeta, name: 'B の題.md' };
+    collab.options.onFlushed?.(null);
+    release();
+    await flushPromises();
+    expect(titleInput(wrapper).element.value).toBe('A の題の続き');
+  });
+
+  it.each([' 仕様 ', ' 新しい題 '])(
+    '前後に空白を付けて確定（%s）した後も、他の人の改名に追従する',
+    async (input) => {
+      const wrapper = mountDetail();
+      await flushPromises();
+      await synced();
+      await titleInput(wrapper).setValue(input);
+      await titleInput(wrapper).trigger('blur');
+      await flushPromises();
+      expect(titleInput(wrapper).element.value).toBe(input.trim());
+      serverMeta = { ...serverMeta, name: 'B の題.md' };
+      collab.options.onFlushed?.(null);
+      await flushPromises();
+      expect(titleInput(wrapper).element.value).toBe('B の題');
+    },
+  );
+
   it('保存の後の取り直しが改名をまたいで遅れても、タイトルを戻さない', async () => {
     const wrapper = mountDetail();
     await flushPromises();
