@@ -419,9 +419,12 @@ export const SourcePushFailed: Story = {
       'もう一度反映できませんでした',
     );
     await expectSourceBesideTabs(canvasElement, 'Forgejo へ反映できませんでした');
-    await userEvent.click(row.getByRole('button', { name: 'もう一度反映' }));
+    // 送信と取り直しが終わるまでボタンは押せず、文言も変わらない
+    const retry = row.getByRole('button', { name: 'もう一度反映' });
+    await waitFor(() => expect(retry).toBeEnabled());
+    await userEvent.click(retry);
+    await waitFor(() => expect(row.queryByRole('button', { name: 'もう一度反映' })).toBeNull());
     await expectSourceBesideTabs(canvasElement, 'Forgejo への反映待ち');
-    await expect(row.queryByRole('button', { name: 'もう一度反映' })).toBeNull();
   },
 };
 
