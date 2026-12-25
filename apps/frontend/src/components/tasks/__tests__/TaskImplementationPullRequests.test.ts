@@ -408,6 +408,175 @@ describe('TaskImplementationPullRequests', () => {
       await flushPromises();
       expect(wrapper.find('[role="alert"]').exists()).toBe(false);
     });
+
+    /** GET 以外の応答を保留する fetch。送った順に `writes` に並び、`respond` で返す */
+    function holdWrites() {
+      const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+      const writes: { target: string; respond: (status: number) => Promise<void> }[] = [];
+      vi.stubGlobal('fetch', (request: Request) => {
+        if (request.method === 'GET') return base(request);
+        return new Promise<Response>((resolve) => {
+          writes.push({
+            target: `${request.method} ${new URL(request.url).pathname.split('/pull-requests/')[1]}`,
+            respond: async (status) => {
+              resolve(
+                status === 204 ? new Response(null, { status }) : Response.json({}, { status }),
+              );
+              await flushPromises();
+            },
+          });
+        });
+      });
+      return writes;
+    }
+    async function unlink(wrapper: Wrapper, index: number) {
+      await menuItem(pills(wrapper)[index], 'リンクを外す').trigger('click');
+      await confirmButton(wrapper).trigger('click');
+      await flushPromises();
+    }
+    async function moveAndBack(current: { taskId: string }) {
+      current.taskId = 'TASK-2';
+      await flushPromises();
+      current.taskId = 'TASK-1';
+      await flushPromises();
+    }
+
+    it('2 つの解除が送った順と逆に成功しても、先に送った PR の確認は閉じ、再送できない', async () => {
+      let linked = [pullRequest({ id: 'pr-87', number: 87 }), pullRequest()];
+      stubForge(() => linked);
+      const writes = holdWrites();
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      await unlink(wrapper, 1);
+      await moveAndBack(current);
+      await unlink(wrapper, 0);
+      linked = [pullRequest()];
+      await writes[1].respond(204);
+
+      await menuItem(pills(wrapper)[0], 'リンクを外す').trigger('click');
+      expect(wrapper.text()).toContain(dialogText);
+      expect(confirmButton(wrapper).text()).toBe('外しています…');
+
+      linked = [];
+      await writes[0].respond(204);
+      expect(wrapper.text()).not.toContain(dialogText);
+      await confirmButton(wrapper).trigger('click');
+      await flushPromises();
+      expect(writes.map(({ target }) => target)).toEqual(['DELETE pr-231', 'DELETE pr-87']);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
+
+    it('解除の応答を待つ間に作り直された画面の確認にも、失敗を出す', async () => {
+      stubForge(() => [pullRequest()]);
+      const writes = holdWrites();
+      const queryClient = new QueryClient();
+      const before = await mountPills(queryClient);
+      await unlink(before, 0);
+      before.unmount();
+
+      const wrapper = await mountPills(queryClient);
+      await menuItem(wrapper, 'リンクを外す').trigger('click');
+      expect(confirmButton(wrapper).text()).toBe('外しています…');
+      await writes[0].respond(500);
+      expect(wrapper.get('[role="alert"]').text()).toBe('リンクを外せませんでした');
+      expect(confirmButton(wrapper).text()).toBe('リンクを外す');
+    });
+
+    it('別のタスクにいる間に解除が成功したら、戻って取り直しを待つ間も外した PR を出さない', async () => {
+      stubForge(() => [pullRequest()]);
+      const writes = holdWrites();
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      await unlink(wrapper, 0);
+      current.taskId = 'TASK-2';
+      await flushPromises();
+      await writes[0].respond(204);
+
+      const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+      vi.stubGlobal('fetch', (request: Request) =>
+        request.url.endsWith('/tasks/TASK-1/forge') ? new Promise(() => {}) : base(request),
+      );
+      expect(pills(wrapper)).toHaveLength(1);
+      current.taskId = 'TASK-1';
+      await flushPromises();
+      expect(pills(wrapper)).toHaveLength(0);
+    });
+
+    it('解除より前に始まった一覧の取得が後から届いても、外した PR を戻さない', async () => {
+      stubForge(() => [pullRequest()]);
+      const writes = holdWrites();
+      const base = globalThis.fetch as unknown as (request: Request) => Promise<Response>;
+      const queryClient = new QueryClient();
+      const wrapper = await mountPills(queryClient);
+      await unlink(wrapper, 0);
+
+      const reads: ((response: Response) => void)[] = [];
+      vi.stubGlobal('fetch', (request: Request) =>
+        request.url.endsWith('/forge')
+          ? new Promise<Response>((resolve) => reads.push(resolve))
+          : base(request),
+      );
+      void queryClient.invalidateQueries();
+      await flushPromises();
+      expect(reads).toHaveLength(1);
+      await writes[0].respond(204);
+      reads[0](Response.json({ pull_requests: [pullRequest()], commits: [], branches: [] }));
+      await flushPromises();
+      expect(pills(wrapper)).toHaveLength(0);
+    });
+
+    it('役割の変更の応答を待つ間も、同じタスクの別の PR の役割は変えられる', async () => {
+      stubForge(() => [pullRequest(), pullRequest({ id: 'pr-87', number: 87 })]);
+      const writes = holdWrites();
+      const wrapper = await mountPills();
+      const item = (index: number) => menuItem(pills(wrapper)[index], '言及に戻す');
+      await item(0).trigger('click');
+      await flushPromises();
+      expect(item(0).attributes('aria-disabled')).toBeDefined();
+      expect(item(1).attributes('aria-disabled')).toBeUndefined();
+
+      await item(1).trigger('click');
+      await flushPromises();
+      expect(writes.map(({ target }) => target)).toEqual(['PUT pr-231/role', 'PUT pr-87/role']);
+    });
+
+    it('移った後に役割の変更が失敗したら、元のタスクへ戻ったときに知らせ、見て離れたら消す', async () => {
+      stubForge(() => [pullRequest()]);
+      const writes = holdWrites();
+      const current = shallowReactive({ ...props });
+      const wrapper = await mountPills(undefined, undefined, current);
+      await menuItem(wrapper, '言及に戻す').trigger('click');
+      current.taskId = 'TASK-2';
+      await flushPromises();
+      await writes[0].respond(500);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+
+      current.taskId = 'TASK-1';
+      await flushPromises();
+      expect(wrapper.get('[role="alert"]').text()).toBe('PR の役割を変えられませんでした');
+      await moveAndBack(current);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    });
+
+    it('解除が失敗と返っても、取り直した一覧に PR が無ければ確認を閉じ、再びリンクされても開かない', async () => {
+      let linked = [pullRequest()];
+      stubForge(() => linked);
+      const writes = holdWrites();
+      const queryClient = new QueryClient();
+      const wrapper = await mountPills(queryClient);
+      await unlink(wrapper, 0);
+      linked = [];
+      await writes[0].respond(404);
+      expect(wrapper.text()).not.toContain(dialogText);
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+      expect(pills(wrapper)).toHaveLength(0);
+
+      linked = [pullRequest()];
+      await queryClient.invalidateQueries();
+      await flushPromises();
+      expect(pills(wrapper)).toHaveLength(1);
+      expect(wrapper.text()).not.toContain(dialogText);
+    });
   });
 
   it('自動完了が未適用の PR はピルに点を付け、メニューから確認を開ける', async () => {

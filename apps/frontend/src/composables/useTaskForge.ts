@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
-import { computed, ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
+import { computed, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
 
-import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
+import { useOperationStates } from '@/composables/useOperationStates';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import type { components } from '@/generated/api';
 import { apiClient, fetchClient } from '@/lib/api-vue-query';
@@ -13,6 +13,7 @@ const ROLE_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge/pull-requests/{pull_request_id}/role' as const;
 
 export type TaskForgePullRequest = components['schemas']['TaskForgePullRequest'];
+type TaskForgeResponse = components['schemas']['TaskForgeResponse'];
 export type PullRequestRole = 'implementation' | 'mention';
 
 type TaskForgeParams = {
@@ -21,6 +22,12 @@ type TaskForgeParams = {
   /** UUID または PROJECT-42 */
   taskId: MaybeRefOrGetter<string>;
 };
+
+const forgeQueryKey = (tenantId: string | null, projectId: string | null, taskId: string) => [
+  'get',
+  FORGE_PATH,
+  { tenantId, projectId, taskId },
+];
 
 /**
  * タスクに結ばれた PR・コミット・ブランチ。題の上の実装 PR のピルとリポジトリ欄が同じ
@@ -31,11 +38,7 @@ export function useTaskForge(params: TaskForgeParams) {
   const projectId = computed(() => toValue(params.projectId) ?? null);
   const taskId = computed(() => toValue(params.taskId));
   return useQuery({
-    queryKey: computed(() => [
-      'get',
-      FORGE_PATH,
-      { tenantId: tenantId.value, projectId: projectId.value, taskId: taskId.value },
-    ]),
+    queryKey: computed(() => forgeQueryKey(tenantId.value, projectId.value, taskId.value)),
     queryFn: async ({ signal }) => {
       const { data, error } = await fetchClient.GET(FORGE_PATH, {
         params: {
@@ -51,20 +54,35 @@ export function useTaskForge(params: TaskForgeParams) {
   });
 }
 
+/** タスクへの書き込みの宛先。taskId は別のテナントに同じ値がありうるので 3 つで見る */
+export function forgeOperationScope(
+  tenantId: string | null | undefined,
+  projectId: string | null | undefined,
+  taskId: string,
+): string {
+  return `${tenantId}/${projectId}/${taskId}/`;
+}
+
 /**
  * PR の役割の入れ替えと、リンクを外す操作。ピルとリポジトリ欄が同じ書き込みと同じ後始末を使う。
- * 書き込みの後は forge とアクティビティを取り直す（楽観更新はしない）。
+ * 処理中と失敗は宛先ごとに `useOperationStates` が持ち、画面はそれと PR の一覧から導く。
+ * 書き込みの後は、失敗しても forge とアクティビティを取り直す（応答だけが失われたときに一覧を合わせる）。
  */
 export function useTaskForgePullRequestActions(params: TaskForgeParams) {
   const queryClient = useQueryClient();
+  const operations = useOperationStates();
+  const forgeQuery = useTaskForge(params);
   const roleMutation = apiClient.useMutation('put', ROLE_PATH);
   const unlinkMutation = apiClient.useMutation('delete', UNLINK_PATH);
-  const currentTask = () => ({
-    tenant_id: toValue(params.tenantId),
-    project_id: toValue(params.projectId),
-    id: toValue(params.taskId),
-  });
-  const rolePending = useMutationPendingFor(['put', ROLE_PATH], currentTask);
+
+  const scope = computed(() =>
+    forgeOperationScope(
+      toValue(params.tenantId),
+      toValue(params.projectId),
+      toValue(params.taskId),
+    ),
+  );
+  const roleKey = (pullRequest: TaskForgePullRequest) => `${scope.value}role/${pullRequest.id}/`;
 
   function path(pullRequest: TaskForgePullRequest) {
     const tenantId = toValue(params.tenantId);
@@ -85,69 +103,102 @@ export function useTaskForgePullRequestActions(params: TaskForgeParams) {
     ]);
   }
 
-  /** 今のタスク。taskId は別のテナントに同じ値がありうるので 3 つで見る */
-  const scope = computed(() =>
-    [toValue(params.tenantId), toValue(params.projectId), toValue(params.taskId)].join('/'),
-  );
-
-  const roleError = ref<string | null>(null);
   /** 役割を変える。応答が返るまで表示は変えない */
   async function setRole(pullRequest: TaskForgePullRequest, role: PullRequestRole) {
     const target = path(pullRequest);
-    if (!target || rolePending.value) return;
-    roleError.value = null;
-    const startedScope = scope.value;
-    try {
-      await roleMutation.mutateAsync({ params: { path: target }, body: { role } });
+    if (!target) return;
+    operations.dismiss(`${scope.value}role/`);
+    await operations.run(roleKey(pullRequest), async () => {
+      try {
+        await roleMutation.mutateAsync({ params: { path: target }, body: { role } });
+      } catch (error) {
+        void invalidate();
+        throw error;
+      }
       await invalidate();
-    } catch {
-      if (startedScope === scope.value) roleError.value = 'PR の役割を変えられませんでした';
-    }
+    });
   }
+  const rolePending = (pullRequest: TaskForgePullRequest) =>
+    operations.state(roleKey(pullRequest))?.status === 'pending';
+  const roleFailed = (pullRequest: TaskForgePullRequest) =>
+    operations.state(roleKey(pullRequest))?.status === 'failed';
 
-  // リンクを外すのは確認してから。確認待ちの PR を持つ
-  const unlinkTarget = ref<TaskForgePullRequest | null>(null);
-  const unlinkError = ref<string | null>(null);
-  // 同じタスクの別の PR を外している間も、確認中の PR は操作できる
-  const unlinkPending = useMutationPendingFor(['delete', UNLINK_PATH], () => ({
-    ...currentTask(),
-    pull_request_id: unlinkTarget.value?.id,
-  }));
+  // リンクを外すのは確認してから。送る先は確認を開いた時点で決める
+  const unlinkRequest = ref<{ key: string; path: NonNullable<ReturnType<typeof path>> } | null>(
+    null,
+  );
+  /** 確認中の PR。一覧から消えたら null になり、確認が閉じる */
+  const unlinkTarget = computed(
+    () =>
+      (forgeQuery.data.value?.pull_requests ?? []).find(
+        (pr) => pr.id === unlinkRequest.value?.path.pull_request_id,
+      ) ?? null,
+  );
+  const unlinkState = computed(() =>
+    unlinkRequest.value ? operations.state(unlinkRequest.value.key) : undefined,
+  );
+  const unlinkPending = computed(() => unlinkState.value?.status === 'pending');
+  const unlinkError = computed(() =>
+    unlinkState.value?.status === 'failed' ? 'リンクを外せませんでした' : null,
+  );
   function requestUnlink(pullRequest: TaskForgePullRequest) {
-    unlinkError.value = null;
-    unlinkTarget.value = pullRequest;
+    const target = path(pullRequest);
+    if (!target) return;
+    unlinkRequest.value = { key: `${scope.value}unlink/${pullRequest.id}/`, path: target };
+  }
+  function closeUnlink() {
+    if (unlinkRequest.value) operations.dismiss(unlinkRequest.value.key);
+    unlinkRequest.value = null;
   }
   function cancelUnlink() {
     // 送信中に閉じると結果を見逃す
-    if (unlinkPending.value) return;
-    unlinkTarget.value = null;
+    if (!unlinkPending.value) closeUnlink();
   }
   async function confirmUnlink() {
-    const pullRequest = unlinkTarget.value;
-    const target = pullRequest && path(pullRequest);
-    if (!target || unlinkPending.value) return;
-    unlinkError.value = null;
-    try {
-      await unlinkMutation.mutateAsync({ params: { path: target } });
+    if (!unlinkRequest.value) return;
+    const { key, path: target } = unlinkRequest.value;
+    await operations.run(key, async () => {
+      try {
+        await unlinkMutation.mutateAsync({ params: { path: target } });
+      } catch (error) {
+        void invalidate();
+        throw error;
+      }
+      // 取り直しを待つ間も失敗したときも、外した PR を一覧に残さない（残ると再送できる）
+      const queryKey = forgeQueryKey(target.tenant_id, target.project_id, target.id);
+      // 解除の前に始まった取得が後から届くと、外した PR が戻る
+      await queryClient.cancelQueries({ queryKey });
+      queryClient.setQueryData<TaskForgeResponse>(
+        queryKey,
+        (forge) =>
+          forge && {
+            ...forge,
+            pull_requests: forge.pull_requests.filter((pr) => pr.id !== target.pull_request_id),
+          },
+      );
       await invalidate();
-      // 応答までに別のタスクへ移って開いた確認には触らない
-      if (unlinkTarget.value === pullRequest) unlinkTarget.value = null;
-    } catch {
-      if (unlinkTarget.value === pullRequest) unlinkError.value = 'リンクを外せませんでした';
-    }
+    });
   }
-
-  // 開いたまま移ると、確認の対象が移った先のタスクのリンクに替わる。エラーも移った先に残さない
-  watch(scope, () => {
-    unlinkTarget.value = null;
-    unlinkError.value = null;
-    roleError.value = null;
+  // 対象を残すと、同じ PR が再びリンクされたときに確認がひとりでに開く
+  watch(unlinkTarget, (pullRequest) => {
+    if (!pullRequest) closeUnlink();
   });
+
+  /** PR の操作の失敗だけを消す。同じタスクのほかの操作の失敗は、その操作の画面が持つ */
+  function dismissForgeFailures(left: string) {
+    for (const kind of ['role/', 'unlink/', 'link/']) operations.dismiss(`${left}${kind}`);
+  }
+  // 開いたまま移ると、戻ったときに確認が開き直す。見終えた失敗も残さない
+  watch(scope, (_, left) => {
+    unlinkRequest.value = null;
+    dismissForgeFailures(left);
+  });
+  onScopeDispose(() => dismissForgeFailures(scope.value));
 
   return {
     setRole,
     rolePending,
-    roleError,
+    roleFailed,
     unlinkTarget,
     unlinkError,
     unlinkPending,

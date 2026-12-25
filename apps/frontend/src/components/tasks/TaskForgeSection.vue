@@ -101,14 +101,20 @@ const tab = computed(() => selectedTab.value ?? defaultTab.value);
 // オーバーレイと右ペインは別のタスクへ移っても同じインスタンス
 watch([() => props.tenantDisplayId, () => props.projectKey, () => props.taskId], () => {
   selectedTab.value = null;
-  // 開いたまま移ると、送信中の表示も結果も移った先のタスクのものに見える
+  // 開いたまま移ると、移った先のタスクへ送るダイアログに替わる
   isLinkOpen.value = false;
 });
 
-const PR_ACTION_ITEMS = computed<DropdownItem[]>(() => [
-  { value: 'implementation', label: '実装 PR にする', disabled: actions.rolePending.value },
-  { value: 'unlink', label: 'リンクを外す', destructive: true },
-]);
+function pullRequestActionItems(pullRequest: TaskForgePullRequest): DropdownItem[] {
+  return [
+    {
+      value: 'implementation',
+      label: '実装 PR にする',
+      disabled: actions.rolePending(pullRequest),
+    },
+    { value: 'unlink', label: 'リンクを外す', destructive: true },
+  ];
+}
 
 function onPullRequestAction(pullRequest: TaskForgePullRequest, value: string) {
   if (value === 'implementation') void actions.setRole(pullRequest, 'implementation');
@@ -236,7 +242,7 @@ const now = useNow();
                 variant="ghost"
                 class="shrink-0"
                 :ariaLabel="`#${pr.number} の操作`"
-                :items="PR_ACTION_ITEMS"
+                :items="pullRequestActionItems(pr)"
                 :on-select="(value: string) => onPullRequestAction(pr, value)"
               >
                 <template #icon><MoreHorizontal class="size-4" aria-hidden="true" /></template>
@@ -248,8 +254,12 @@ const now = useNow();
               nothingLinked ? 'まだ PR もコミットもありません' : '触れているだけの PR はありません'
             }}
           </p>
-          <p v-if="actions.roleError.value" role="alert" class="mt-1 text-sm text-destructive">
-            {{ actions.roleError.value }}
+          <p
+            v-if="pullRequests.some(actions.roleFailed)"
+            role="alert"
+            class="mt-1 text-sm text-destructive"
+          >
+            PR の役割を変えられませんでした
           </p>
         </TabPanel>
 

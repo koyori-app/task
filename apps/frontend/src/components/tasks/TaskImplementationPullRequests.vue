@@ -59,7 +59,7 @@ function menuItems(pullRequest: TaskForgePullRequest): DropdownItem[] {
     ...(mergeEffectsPending(pullRequest)
       ? [{ value: 'merge-effects', label: '自動完了の未適用を確認' }]
       : []),
-    { value: 'mention', label: '言及に戻す', disabled: actions.rolePending.value },
+    { value: 'mention', label: '言及に戻す', disabled: actions.rolePending(pullRequest) },
     { value: 'unlink', label: 'リンクを外す', destructive: true },
   ];
 }
@@ -153,8 +153,12 @@ const openMenuId = ref<string | null>(null);
       :pull-request="pullRequest"
     />
   </span>
-  <p v-if="actions.roleError.value" role="alert" class="basis-full text-xs text-destructive">
-    {{ actions.roleError.value }}
+  <p
+    v-if="pullRequests.some(actions.roleFailed)"
+    role="alert"
+    class="basis-full text-xs text-destructive"
+  >
+    PR の役割を変えられませんでした
   </p>
   <TaskForgeUnlinkDialog
     :target="actions.unlinkTarget.value"
