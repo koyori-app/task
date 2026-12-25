@@ -626,10 +626,11 @@ pub async fn replace_content<C: DbConn<Conn: TransactionTrait>>(
             config.revision_roll_window,
         )
         .await?;
-        if flush.is_some()
+        // flush の seq より先の更新を送った人は、次の flush の版に残す
+        if let Some(mark) = &flush
             && let Some(revision) = revision
         {
-            drive_collab::after_revision(&txn, id, revision).await?;
+            drive_collab::after_revision(&txn, id, revision, mark.rest.clone()).await?;
         }
         txn.commit().await?;
         Ok(Some((saved, old_storage_key, discarded)))
