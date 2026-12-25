@@ -1585,6 +1585,60 @@ describe('createCollabSession', () => {
     expect(session.snapshot.status).toBe('synced');
   });
 
+  it('flush が書かれて応答だけ来なければ、取り直しで分かった時点で本文と版の取り直しを 1 回知らせる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'x');
+    server.holdReply('flush');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.body).toContain('x');
+    expect(flushed).toEqual([]);
+    server.sources[0]!.drop();
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    expect(flushed).toEqual([null]);
+    // 時間切れになっても、もう一度は知らせず、送り直さない
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(flushed).toEqual([null]);
+    expect(server.routes('flush')).toHaveLength(1);
+  });
+
+  it('flush の失敗の後、送り直す前に取り直しで保存済みと分かったときも知らせる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    // サーバーは書いていて、応答だけが届かなかった
+    server.flushedSeq = server.seq;
+    server.sources[0]!.drop();
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(flushed).toEqual([null]);
+    expect(server.routes('flush')).toHaveLength(1);
+  });
+
+  it('遅れて来た flush の応答より新しい本文が書かれていると取り直しで分かっていたら、送った Markdown を渡さない', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'x');
+    const reply = server.holdReply('flush');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.sources[0]!.drop();
+    typeAsOther('from B', false);
+    server.flushedSeq = server.seq;
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null]);
+    reply();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null, null]);
+  });
+
   it('欠番の取り直しを待つ間は、編集を止めない', async () => {
     const { session } = open();
     await session.start();
