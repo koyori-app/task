@@ -683,3 +683,35 @@ async fn sprint_operations_keep_their_results() {
     let r = app.delete_with_session(&format!("{base}/{active}")).await;
     assert_eq!(r.status(), StatusCode::CONFLICT);
 }
+
+/// ゴールは 10,000 文字まで（バイト数ではなく文字数）。修正前は上限が無く、超えても通る。
+#[tokio::test]
+async fn sprint_goal_is_limited() {
+    let mut app = TestApp::new().await;
+    let (_user, tp) = setup_project(&mut app).await;
+    let base = sprints_base(&tp);
+    let id = create_sprint(&app, &tp, "s0").await;
+
+    for (length, create, update) in [
+        (10_001, StatusCode::BAD_REQUEST, StatusCode::BAD_REQUEST),
+        (10_000, StatusCode::CREATED, StatusCode::OK),
+    ] {
+        let goal = "あ".repeat(length);
+        let created = app
+            .post_json_with_session(
+                &base,
+                serde_json::json!({
+                    "name": "s1",
+                    "goal": goal,
+                    "start_date": "2026-06-01",
+                    "end_date": "2026-06-14",
+                }),
+            )
+            .await;
+        assert_eq!(created.status(), create, "作成 {length}");
+        let updated = app
+            .put_json_with_session(&format!("{base}/{id}"), serde_json::json!({ "goal": goal }))
+            .await;
+        assert_eq!(updated.status(), update, "更新 {length}");
+    }
+}

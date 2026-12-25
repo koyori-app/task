@@ -45,9 +45,12 @@ impl TenantResponse {
 pub struct CreateTenantRequest {
     #[validate(length(min = 1))]
     pub display_id: String,
-    #[validate(length(min = 1))]
+    #[validate(length(min = 1, max = 255))]
+    #[schema(max_length = 255)]
     pub name: String,
     #[serde(default)]
+    #[validate(length(max = 10_000))]
+    #[schema(max_length = 10_000)]
     pub description: String,
     #[serde(default)]
     #[validate(length(max = 700_000))]
@@ -56,8 +59,11 @@ pub struct CreateTenantRequest {
 
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct UpdateTenantRequest {
-    #[validate(length(min = 1))]
+    #[validate(length(min = 1, max = 255))]
+    #[schema(max_length = 255)]
     pub name: Option<String>,
+    #[validate(length(max = 10_000))]
+    #[schema(max_length = 10_000)]
     pub description: Option<String>,
     /// data URL を受け付ける場合も DB 行と一覧レスポンスを膨らませない上限を設ける。
     #[validate(length(max = 700_000))]

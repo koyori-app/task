@@ -64,9 +64,12 @@ impl ProjectResponse {
 
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct CreateProjectRequest {
-    #[validate(length(min = 1))]
+    #[validate(length(min = 1, max = 255))]
+    #[schema(max_length = 255)]
     pub name: String,
     #[serde(default)]
+    #[validate(length(max = 10_000))]
+    #[schema(max_length = 10_000)]
     pub description: String,
     #[validate(length(max = 8))]
     pub icon_emoji: Option<String>,
@@ -84,8 +87,11 @@ pub struct ProjectIconUpload {
 
 #[derive(Validate, Debug, Deserialize, ToSchema)]
 pub struct UpdateProjectRequest {
-    #[validate(length(min = 1))]
+    #[validate(length(min = 1, max = 255))]
+    #[schema(max_length = 255)]
     pub name: Option<String>,
+    #[validate(length(max = 10_000))]
+    #[schema(max_length = 10_000)]
     pub description: Option<String>,
     #[validate(length(max = 8))]
     pub icon_emoji: Option<String>,

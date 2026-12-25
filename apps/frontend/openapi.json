@@ -28169,14 +28169,17 @@
           {
             "name": "q",
             "in": "query",
+            "description": "検索語。trim 後に空、255 文字を超える、NUL を含む、空白で分けた語が 30 を超える、\n`@名` の語が 10 を超える、のどれかで 400",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "maxLength": 255
             }
           },
           {
             "name": "limit",
             "in": "query",
+            "description": "最大件数。100 を超える値は 100 に丸める",
             "required": false,
             "schema": {
               "type": "integer",
@@ -28187,6 +28190,7 @@
           {
             "name": "offset",
             "in": "query",
+            "description": "読み飛ばす件数",
             "required": false,
             "schema": {
               "type": "integer",
@@ -28321,7 +28325,7 @@
           {
             "name": "title",
             "in": "query",
-            "description": "比較するタイトル。trim 後に空、または 255 文字を超えると 400",
+            "description": "比較するタイトル。trim 後に空、255 文字を超える、NUL を含む、のどれかで 400",
             "required": true,
             "schema": {
               "type": "string"
@@ -40198,7 +40202,8 @@
             "type": "string"
           },
           "description": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 1000
           },
           "icon_emoji": {
             "type": ["string", "null"]
@@ -40216,7 +40221,8 @@
         "required": ["name", "due_date"],
         "properties": {
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "due_date": {
             "type": "string",
@@ -40334,7 +40340,8 @@
         "required": ["name"],
         "properties": {
           "description": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 10000
           },
           "icon_emoji": {
             "type": ["string", "null"]
@@ -40346,7 +40353,8 @@
             "type": ["string", "null"]
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 255
           }
         }
       },
@@ -40408,7 +40416,8 @@
             "example": "2026-06-14"
           },
           "goal": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "name": {
             "type": "string"
@@ -40579,7 +40588,8 @@
         "required": ["display_id", "name"],
         "properties": {
           "description": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 10000
           },
           "display_id": {
             "type": "string"
@@ -40588,7 +40598,8 @@
             "type": "string"
           },
           "name": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 255
           }
         }
       },
@@ -42157,7 +42168,8 @@
             "type": "string"
           },
           "description": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 1000
           },
           "icon_emoji": {
             "type": ["string", "null"],
@@ -46473,7 +46485,8 @@
             "type": ["string", "null"]
           },
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 1000
           },
           "icon_emoji": {
             "type": ["string", "null"]
@@ -46502,7 +46515,8 @@
             "type": "boolean"
           },
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "due_date": {
             "type": ["string", "null"],
@@ -46568,7 +46582,8 @@
             "type": "boolean"
           },
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "icon_emoji": {
             "type": ["string", "null"]
@@ -46581,7 +46596,8 @@
             "description": "テナントのメンバーを継承するか。変えられるのはプロジェクトのメンバーを変えられる人\n（テナントのオーナー、プロジェクトの Admin、プロジェクトに入れるテナントの Admin）だけ"
           },
           "name": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 255
           }
         }
       },
@@ -46605,7 +46621,8 @@
             "example": "2026-06-14"
           },
           "goal": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "name": {
             "type": ["string", "null"]
@@ -46865,7 +46882,8 @@
             "description": "絵文字を外して未設定に戻す。`icon_emoji` より優先する"
           },
           "description": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 10000
           },
           "icon_emoji": {
             "type": ["string", "null"],
@@ -46876,7 +46894,8 @@
             "description": "data URL を受け付ける場合も DB 行と一覧レスポンスを膨らませない上限を設ける。"
           },
           "name": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 255
           }
         }
       },
