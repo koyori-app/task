@@ -460,6 +460,34 @@ describe('DocumentDetail 共同編集', () => {
     expect(taskFetches).toBe(before + 1);
   });
 
+  it('ファイル情報なしで保存を知らされたら、変えたタイトルを残し、メタデータを古いものとして扱う', async () => {
+    const wrapper = mountDetail();
+    await flushPromises();
+    await synced();
+    const metaKey = queryClient
+      .getQueryCache()
+      .findAll()
+      .find(
+        (query) => (query.state.data as { name?: string } | undefined)?.name === meta.name,
+      )!.queryKey;
+    const state = () => queryClient.getQueryState<typeof meta>(metaKey)!;
+    queryClient.setQueryData(metaKey, { ...meta, name: '新しい題.md' });
+    collab.options.onFlushed?.(null, null);
+    await flushPromises();
+    expect(state().data!.name).toBe('新しい題.md');
+    expect(state().isInvalidated).toBe(true);
+    // エディタが出ている間に取りに行くと、失敗したときに画面がエラーに替わる
+    expect(wrapper.find('[data-document-editor]').exists()).toBe(true);
+
+    // 閲覧に替わった後なら、その場で取り直す
+    setCollab({ status: 'too-large' });
+    await flushPromises();
+    collab.options.onFlushed?.(null, null);
+    await flushPromises();
+    expect(state().data!.name).toBe(meta.name);
+    expect(state().isInvalidated).toBe(false);
+  });
+
   it('他の人の新しい本文が書かれていたら、本文のキャッシュは置き換えずに古いものとして扱う', async () => {
     mountDetail();
     await flushPromises();
