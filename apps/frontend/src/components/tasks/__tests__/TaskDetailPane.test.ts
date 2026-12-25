@@ -474,7 +474,7 @@ describe('TaskDetailPane', () => {
       deleteErrorRef.value = message;
       await nextTick();
       expect(banner()).toBe(true);
-      await wrapper.get('button[aria-label="閉じる"]').trigger('click');
+      await wrapper.get('button[aria-label="削除の失敗を閉じる"]').trigger('click');
       expect(dismissDeleteError).toHaveBeenCalledTimes(1);
       expect(banner()).toBe(false);
     });

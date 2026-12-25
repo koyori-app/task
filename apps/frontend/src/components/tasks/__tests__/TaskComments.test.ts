@@ -769,13 +769,29 @@ describe('TaskComments', () => {
     expect(wrapper.text()).not.toContain('親2');
     expect(wrapper.findAll('[role="alert"]')).toHaveLength(1);
     expect(wrapper.text()).toContain('返信を投稿できませんでした（bad-request）');
+    expect(wrapper.find('button[aria-label="返信の失敗を閉じる"]').exists()).toBe(true);
     await wrapper.get('button[aria-label="コメント一覧へ戻る"]').trigger('click');
     expect(wrapper.text()).toContain('返信を投稿できませんでした（bad-request）');
     expect(onDismissReplyError).not.toHaveBeenCalled();
 
-    await wrapper.get('form button[aria-label="閉じる"]').trigger('click');
+    await wrapper.get('form button[aria-label="返信の失敗を閉じる"]').trigger('click');
     expect(onDismissReplyError).toHaveBeenCalledExactlyOnceWith('c-1');
     expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('返信の失敗を閉じる手段を渡さないときは、閉じるボタンを出さない', async () => {
+    const wrapper = mountComments({
+      threads: [thread('c-1', '親1')],
+      replyErrors: { 'c-1': '返信を投稿できませんでした' },
+    });
+    const dismissButton = () => wrapper.find('button[aria-label$="閉じる"]');
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+    expect(dismissButton().exists()).toBe(false);
+
+    const open = wrapper.findAll('button').find((b) => b.text() === 'スレッドを開く');
+    await open!.trigger('click');
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true);
+    expect(dismissButton().exists()).toBe(false);
   });
 
   // 消費側はコメントと履歴を別の query で取っていて「片方が落ちてももう片方は読める」形。
@@ -1127,7 +1143,7 @@ describe('TaskComments', () => {
     await wrapper.get('button[aria-label="コメント一覧へ戻る"]').trigger('click');
     expect(wrapper.text()).toContain('コメントを投稿できませんでした（403）');
     expect(onDismissSubmitError).not.toHaveBeenCalled();
-    await wrapper.get('form button[aria-label="閉じる"]').trigger('click');
+    await wrapper.get('form button[aria-label="投稿の失敗を閉じる"]').trigger('click');
     expect(onDismissSubmitError).toHaveBeenCalledTimes(1);
   });
 

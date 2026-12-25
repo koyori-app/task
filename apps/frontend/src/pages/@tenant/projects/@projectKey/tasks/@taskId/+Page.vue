@@ -491,6 +491,7 @@ const similarQuery = useSimilarTasks({
         v-if="deleteError && !deleteDialogOpen"
         class="mx-4 lg:mx-6"
         :message="deleteError"
+        dismiss-label="削除の失敗を閉じる"
         :on-dismiss="dismissDeleteError"
       />
     </template>

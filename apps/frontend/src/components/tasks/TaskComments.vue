@@ -382,7 +382,8 @@ async function deleteThread(threadId: string) {
             v-if="replyErrors?.[openThread.id]"
             class="mx-2"
             :message="replyErrors[openThread.id]"
-            :on-dismiss="() => onDismissReplyError?.(openThread!.id)"
+            dismiss-label="返信の失敗を閉じる"
+            :on-dismiss="onDismissReplyError && (() => onDismissReplyError?.(openThread!.id))"
           />
         </template>
 
@@ -575,6 +576,7 @@ async function deleteThread(threadId: string) {
           v-if="submitError"
           class="mt-1"
           :message="submitError"
+          dismiss-label="投稿の失敗を閉じる"
           :on-dismiss="onDismissSubmitError"
         />
         <Alert
@@ -584,7 +586,8 @@ async function deleteThread(threadId: string) {
           :message="message"
           retry-label="スレッドを開く"
           :on-retry="() => showThread(threadId)"
-          :on-dismiss="() => onDismissReplyError?.(threadId)"
+          dismiss-label="返信の失敗を閉じる"
+          :on-dismiss="onDismissReplyError && (() => onDismissReplyError?.(threadId))"
         />
       </template>
     </form>
