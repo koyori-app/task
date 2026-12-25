@@ -35,10 +35,11 @@ class OpenEventSource extends EventTarget {
 
 /**
  * 共同編集のサーバーの代わり。flush だけは `flushError` の 413 を返す。
- * `signedOut` なら更新を 401 にする（本文の message は、共通の「セッションが切れました」と
- * /signin への移動を動かさないよう、`unauthorized` にしない）
+ * `updates` が `signed-out` なら更新を 401 にする（本文の message は、共通の「セッションが切れました」と
+ * /signin への移動を動かさないよう、`unauthorized` にしない）。`other-account` なら 403 の
+ * `collab-user-mismatch` にする
  */
-function mock(flushError: string, signedOut = false) {
+function mock(flushError: string, updates?: 'signed-out' | 'other-account') {
   return () => {
     const originalFetch = globalThis.fetch;
     const originalEventSource = globalThis.EventSource;
@@ -63,7 +64,12 @@ function mock(flushError: string, signedOut = false) {
         return Response.json({ message: flushError }, { status: 413 });
       }
       if (path.endsWith('/collab/updates')) {
-        if (signedOut) return Response.json({ message: 'story-signed-out' }, { status: 401 });
+        if (updates === 'signed-out') {
+          return Response.json({ message: 'story-signed-out' }, { status: 401 });
+        }
+        if (updates === 'other-account') {
+          return Response.json({ message: 'collab-user-mismatch' }, { status: 403 });
+        }
         return Response.json({ seq: ++seq });
       }
       if (path.endsWith('/collab/awareness')) return new Response(null, { status: 204 });
@@ -136,12 +142,23 @@ export const QuotaExceeded: Story = {
 
 /** 入力した後にセッションが切れた。削除されたとは出さず、送信待ちを残して送り直す */
 export const SignedOut: Story = {
-  beforeEach: mock('content-too-large', true),
+  beforeEach: mock('content-too-large', 'signed-out'),
   play: async (context) => {
     await typeAndExpect('未保存の変更があります')!(context);
     await expect(context.canvasElement).toHaveTextContent(
       'セッションが切れています。サインインし直すと保存します',
     );
     await expect(context.canvasElement).not.toHaveTextContent('このドキュメントは削除されました');
+  },
+};
+
+/** 入力した後に別のアカウントでサインインし直した。送信待ちを残し、元のアカウントを待つ */
+export const OtherAccount: Story = {
+  beforeEach: mock('content-too-large', 'other-account'),
+  play: async (context) => {
+    await typeAndExpect('未保存の変更があります')!(context);
+    await expect(context.canvasElement).toHaveTextContent(
+      '別のアカウントでサインインしています。この文書を開いたときのアカウントでサインインし直すと、未保存の変更を保存します',
+    );
   },
 };
