@@ -421,6 +421,41 @@ describe('TaskForgeSection', () => {
     expect(source.classes().some((name) => name.startsWith('sm:'))).toBe(false);
   });
 
+  it('反映待ちの間だけ取り直し、書き戻しの結果を出したら止める', async () => {
+    vi.useFakeTimers();
+    try {
+      let current: Record<string, unknown> = { ...issue, pending_push: true };
+      const fetchForge = vi.fn(async () =>
+        Response.json({ pull_requests: [], commits: [], branches: [], issue: current }),
+      );
+      vi.stubGlobal('fetch', fetchForge);
+      const wrapper = mount(TaskForgeSection, {
+        props: {
+          tenantId: 'tenant-1',
+          projectId: 'project-1',
+          taskId: 'TASK-1',
+          tenantDisplayId: 'acme',
+          projectKey: 'TASK',
+        },
+        global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] },
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      const source = () => wrapper.get('[data-forge-issue-source]').text();
+      expect(source()).toContain('GitHub への反映待ち');
+
+      current = { ...issue, push_failed_at: '2026-10-02T00:00:00Z', push_failure_status: 422 };
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(source()).toContain('GitHub へ反映できませんでした');
+
+      const calls = fetchForge.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fetchForge).toHaveBeenCalledTimes(calls);
+      wrapper.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('取り込み元が無ければ行を出さない', async () => {
     const wrapper = await mountWith({ commits: [commit] });
     expect(wrapper.find('[data-forge-issue-source]').exists()).toBe(false);

@@ -5,14 +5,22 @@ import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
 import type { components } from '@/generated/api';
 import { apiClient, fetchClient } from '@/lib/api-vue-query';
 
-const FORGE_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge' as const;
+export const FORGE_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge' as const;
 const UNLINK_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge/pull-requests/{pull_request_id}' as const;
 const ROLE_PATH =
   '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}/forge/pull-requests/{pull_request_id}/role' as const;
 
+export type TaskForge = components['schemas']['TaskForgeResponse'];
 export type TaskForgePullRequest = components['schemas']['TaskForgePullRequest'];
 export type PullRequestRole = 'implementation' | 'mention';
+
+/** 書き戻しの結果を待つ間の取り直しの間隔 */
+const PENDING_PUSH_REFETCH_MS = 3000;
+
+export function taskForgeKey(tenantId: string | null, projectId: string | null, taskId: string) {
+  return ['get', FORGE_PATH, { tenantId, projectId, taskId }] as const;
+}
 
 type TaskForgeParams = {
   tenantId: MaybeRefOrGetter<string | null | undefined>;
@@ -30,11 +38,7 @@ export function useTaskForge(params: TaskForgeParams) {
   const projectId = computed(() => toValue(params.projectId) ?? null);
   const taskId = computed(() => toValue(params.taskId));
   return useQuery({
-    queryKey: computed(() => [
-      'get',
-      FORGE_PATH,
-      { tenantId: tenantId.value, projectId: projectId.value, taskId: taskId.value },
-    ]),
+    queryKey: computed(() => taskForgeKey(tenantId.value, projectId.value, taskId.value)),
     queryFn: async ({ signal }) => {
       const { data, error } = await fetchClient.GET(FORGE_PATH, {
         params: {
@@ -47,6 +51,9 @@ export function useTaskForge(params: TaskForgeParams) {
     },
     enabled: computed(() => !!tenantId.value && !!projectId.value && !!taskId.value),
     retry: false,
+    // 書き戻しのジョブは完了を通知しないので、反映待ちの間だけ取り直す
+    refetchInterval: (query) =>
+      query.state.data?.issue?.pending_push ? PENDING_PUSH_REFETCH_MS : false,
   });
 }
 

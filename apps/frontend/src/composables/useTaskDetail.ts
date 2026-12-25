@@ -16,6 +16,7 @@ import { isTenantAdmin as isAdminOf } from '@/lib/tenant-permissions';
 import { clampProgressPct, localDateInputToIso, taskListHref } from '@/lib/task-display';
 import type { components } from '@/generated/api';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
+import { FORGE_PATH, taskForgeKey, type TaskForge } from '@/composables/useTaskForge';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
@@ -39,6 +40,7 @@ const TASK_MUTATION_PATHS = [
   SCHEDULE_PATH,
   UNSCHEDULED_PATH,
   SCHEDULE_RELATIONS_PATH,
+  FORGE_PATH,
 ];
 /** 削除のあと、一覧のほかに自分で取り直すもの（`invalidateAfterTaskDelete`） */
 const TASK_DELETE_PATHS = [
@@ -343,6 +345,8 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       queryClient.invalidateQueries({ queryKey: ['get', UNSCHEDULED_PATH] }),
       // ガントの依存の矢印。完了や日付で辺の状態が変わり、関係の相手もここで変わりうる
       queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_RELATIONS_PATH] }),
+      // 保存は Issue への書き戻しを要求する。取り込み元の表示を反映待ちへ進める
+      queryClient.invalidateQueries({ queryKey: ['get', FORGE_PATH] }),
     ]);
   }
 
@@ -587,7 +591,15 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     if (!current) return;
     const normalized = options?.preserveWhitespace ? (value ?? '') : (value?.trim() ?? '');
     const currentDescription = current.description ?? '';
-    if (normalized === currentDescription) return;
+    if (normalized === currentDescription) {
+      // Issue へ反映できなかったタスクは、同じ内容の保存でもう一度反映する。
+      // 開いている間に他の人が直した説明文を戻さないよう、説明文は送らない
+      const forge = queryClient.getQueryData<TaskForge>(
+        taskForgeKey(tenantId.value, projectId.value, taskId.value),
+      );
+      if (forge?.issue?.push_failed_at) mutateTask({}, {}, 'description');
+      return;
+    }
 
     const body: UpdateTaskRequest = normalized
       ? { description: normalized }

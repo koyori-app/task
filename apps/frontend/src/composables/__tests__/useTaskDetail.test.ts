@@ -5,6 +5,7 @@ import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 import { coveredBy, resetMutationIds, type MutationCovers } from '@/lib/task-mutation-ids';
 import { useTaskDetail } from '../useTaskDetail';
+import { taskForgeKey } from '../useTaskForge';
 
 const GET_TASK_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks/{id}' as const;
 const LIST_TASKS_PATH = '/v1/tenants/{tenant_id}/projects/{project_id}/tasks' as const;
@@ -939,6 +940,30 @@ describe('useTaskDetail のキャッシュ同期', () => {
       detail.onSaveDescription(indented, { preserveWhitespace: true });
       await flushPromises();
       expect(await putControl.body).toEqual({ description: indented });
+    });
+
+    it('同じ説明の保存は、Issue へ反映できなかったタスクだけ、説明文を載せずに送る', async () => {
+      const forgeKey = taskForgeKey(TENANT_ID, PROJECT_ID, TASK_SEQ_KEY);
+      const seedForge = (push_failed_at: string | null) =>
+        queryClient.setQueryData(forgeKey, { issue: { push_failed_at } });
+      mountHost();
+      await flushPromises();
+      putControl.body = undefined;
+
+      seedForge(null);
+      detail.onSaveDescription(null);
+      await flushPromises();
+      expect(putControl.body).toBeUndefined();
+
+      seedForge('2026-10-02T00:00:00Z');
+      detail.onSaveDescription(null);
+      await flushPromises();
+      expect(await putControl.body).toEqual({});
+      expect(queryClient.getQueryState(forgeKey)?.isInvalidated).toBe(false);
+
+      putControl.resolve!({ ...baseTask });
+      await flushPromises();
+      expect(queryClient.getQueryState(forgeKey)?.isInvalidated).toBe(true);
     });
 
     it('親以外の保存ではタスク本体を取り直さない', async () => {
