@@ -1467,10 +1467,11 @@ async fn resent_request_survives_compaction() {
     fx.cleanup(&[]).await;
 }
 
-/// 再送は中継しない。受け手には seq 1 が 1 回だけ届き、次は seq 2 になる。
+/// 記録に当たった再送も、同じ seq と本文で中継する。最初の受理がコミットの後・中継の前に
+/// 打ち切られていても、受け手に届く。受け手は見た seq を当て直さないので、重なっても害は無い。
 #[tokio::test]
 #[serial_test::serial(drive)]
-async fn resent_request_is_not_relayed_twice() {
+async fn resent_request_is_relayed_again() {
     let fx = Fixture::new("base\n").await;
     let a = fx.owner().await;
     let (user_b, b) = fx.member().await;
@@ -1486,8 +1487,11 @@ async fn resent_request_is_not_relayed_twice() {
     assert_eq!(a.update_with_ok(&epoch, &ua, request, client).await, 1);
     assert_eq!(a.update_ok(&epoch, &ub).await, 2);
 
-    let event = next_event(&mut stream, &mut buf, "update").await;
-    assert_eq!(event["seq"], 1);
+    for _ in 0..2 {
+        let event = next_event(&mut stream, &mut buf, "update").await;
+        assert_eq!(event["seq"], 1);
+        assert_eq!(event["data"], b64(&ua));
+    }
     let event = next_event(&mut stream, &mut buf, "update").await;
     assert_eq!(event["seq"], 2);
     assert_eq!(event["data"], b64(&ub));

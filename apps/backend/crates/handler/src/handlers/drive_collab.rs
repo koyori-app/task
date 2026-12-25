@@ -193,7 +193,9 @@ pub async fn post_collab_update(
             request_id,
             client_id,
         });
-    let (seq, appended) = drive_collab::append_update_locked(
+    // 記録に当たった再送も中継する。最初の受理がコミットの後・中継の前に打ち切られていると、
+    // ここで送らない限りその seq は次の更新まで誰にも届かない。受け手は見た seq を当て直さない
+    let (seq, _) = drive_collab::append_update_locked(
         &state.db,
         tenant_id,
         id,
@@ -204,10 +206,6 @@ pub async fn post_collab_update(
         request,
     )
     .await?;
-    if !appended {
-        // 最初の受理が中継済み。中継に失敗していても、受け手は欠番で取り直す
-        return Ok(Json(CollabUpdateResponse { seq }));
-    }
     let event = CollabEvent::Update {
         epoch: payload.epoch,
         seq,
