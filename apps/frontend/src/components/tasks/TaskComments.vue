@@ -152,6 +152,13 @@ const replyOperationFailures = computed(() => {
 const composer = useTemplateRef<InstanceType<typeof CommentEditor>>('composer');
 
 const openThreadId = defineModel<string | null>('openThreadId', { default: null });
+/**
+ * 失敗を消す関数に、描画した時点のコメント ID を固定する。`TaskCommentItem` は保存の応答の後にも
+ * これを呼ぶので、呼ばれた時点の `openThread` を読むと、閉じた後や別のスレッドの ID になる
+ */
+const bindCommentId = (handler: ((commentId: string) => void) | undefined, commentId: string) =>
+  handler && (() => handler(commentId));
+
 const openThread = computed(() => props.threads.find((thread) => thread.id === openThreadId.value));
 
 /**
@@ -364,7 +371,9 @@ async function deleteThread(threadId: string) {
       <div ref="feedContent" class="mt-auto flex flex-col gap-0.5">
         <!-- スレッド表示。列ごと切り替える -->
         <template v-if="openThread">
+          <!-- key: 別のスレッドへ切り替えたら作り直す。応答待ちの編集が、切り替えた先のコメントの失敗を消さない -->
           <TaskCommentItem
+            :key="openThread.id"
             :comment="openThread"
             :current-user-id="currentUserId"
             :is-tenant-admin="isTenantAdmin"
@@ -381,12 +390,8 @@ async function deleteThread(threadId: string) {
             :delete-error="commentOperations?.[openThread.id]?.deleteError"
             :on-update="(body) => onUpdate(openThread!.id, body)"
             :on-delete="() => deleteThread(openThread!.id)"
-            :on-clear-update-error="
-              onClearUpdateError && (() => onClearUpdateError?.(openThread!.id))
-            "
-            :on-clear-delete-error="
-              onClearDeleteError && (() => onClearDeleteError?.(openThread!.id))
-            "
+            :on-clear-update-error="bindCommentId(onClearUpdateError, openThread.id)"
+            :on-clear-delete-error="bindCommentId(onClearDeleteError, openThread.id)"
           />
 
           <p v-if="openThread.replies.length" class="px-2 pt-2 pb-1 text-xs text-muted-foreground">

@@ -1200,6 +1200,40 @@ describe('TaskComments', () => {
   });
 
   it.each([
+    ['一覧へ戻る', null],
+    ['別のスレッドを開く', 'c-2'],
+  ])(
+    'スレッドの親コメントの保存の応答待ちに%sと、成功しても消すのは保存したコメントの失敗だけ',
+    async (_, nextThreadId) => {
+      let respond!: (saved: boolean) => void;
+      const onUpdate = vi.fn(() => new Promise<boolean>((resolve) => (respond = resolve)));
+      const onClearUpdateError = vi.fn();
+      const wrapper = mountComments({
+        threads: [thread('c-1', '親1'), thread('c-2', '親2')],
+        currentUserId: user.id,
+        openThreadId: 'c-1',
+        onUpdate,
+        onClearUpdateError,
+      });
+      await menuItems(wrapper, 'コメントを編集')[0]!.trigger('click');
+      await wrapper.get('textarea[aria-label="コメントを編集"]').setValue('直した本文');
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === '保存')!
+        .trigger('click');
+      onClearUpdateError.mockClear();
+
+      await wrapper.setProps({ openThreadId: nextThreadId });
+      respond(true);
+      await flushPromises();
+
+      expect(onClearUpdateError.mock.calls).toEqual([['c-1']]);
+      // 切り替えた先のコメントへ、編集中の入力欄を持ち越さない
+      expect(wrapper.find('textarea[aria-label="コメントを編集"]').exists()).toBe(false);
+    },
+  );
+
+  it.each([
     ['更新', 'updateError', 'onClearUpdateError'],
     ['削除', 'deleteError', 'onClearDeleteError'],
   ] as const)(
