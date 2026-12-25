@@ -9,6 +9,7 @@ import { GET_TASK_PATH, fetchTask } from '@/lib/task-query';
 import type { TenantUuid, ProjectUuid } from '@/lib/api-ids';
 import { taskSearchQueryOptions } from '@/lib/api-vue-query';
 import { taskSeqKey } from '@/lib/task-display';
+import { taskSearchLimitError } from '@/lib/task-search';
 
 const SEARCH_DEBOUNCE_MS = 300;
 const SEARCH_LIMIT = 20;
@@ -37,7 +38,14 @@ const emit = defineEmits<{
 const query = ref('');
 const trimmedQuery = computed(() => query.value.trim());
 const debouncedQuery = refDebounced(trimmedQuery, SEARCH_DEBOUNCE_MS);
-const canFetch = computed(() => !!props.tenantId && !!props.projectId && !!debouncedQuery.value);
+const limitError = computed(() => taskSearchLimitError(trimmedQuery.value));
+const canFetch = computed(
+  () =>
+    !!props.tenantId &&
+    !!props.projectId &&
+    !!debouncedQuery.value &&
+    !taskSearchLimitError(debouncedQuery.value),
+);
 
 const searchQuery = useQuery(
   computed(() => ({
@@ -144,6 +152,9 @@ onMounted(async () => {
         </button>
       </li>
     </ul>
+    <p v-else-if="limitError" class="py-1 text-sm text-destructive" role="alert">
+      {{ limitError }}
+    </p>
     <p v-else-if="loading" class="py-1 text-sm text-muted-foreground">検索中…</p>
     <p
       v-else-if="searchQuery.isError.value || keyQuery.isError.value"
