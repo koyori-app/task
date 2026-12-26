@@ -9,13 +9,31 @@ body {
   padding: 8px;
 }
 
-canvas {
-  display: block;
-  max-width: 100%;
-  height: auto;
+/* 頁の枠。描く前も頁の寸法を持ち、canvas は見えておる頁にだけ入る */
+.page {
+  position: relative;
+  width: 100%;
   margin: 0 auto 12px;
   background: #fff;
   box-shadow: 0 1px 3px rgb(0 0 0 / 25%);
+  overflow: hidden;
+}
+
+.page canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.page-error {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  color: #b91c1c;
 }
 
 #message {

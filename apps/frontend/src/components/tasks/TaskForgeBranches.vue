@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { GitBranch, X } from '@lucide/vue';
 import { useQueryClient } from '@tanstack/vue-query';
-import { ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 
 import { Button, HoverCard } from '@koyori-app/ui-vue';
 import ForgeBranchCard from '@/components/tasks/ForgeBranchCard.vue';
+import { useOperationStates } from '@/composables/useOperationStates';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import type { components } from '@/generated/api';
 import { fetchClient } from '@/lib/api-vue-query';
 import { httpUrl } from '@/lib/task-activity';
@@ -25,38 +27,50 @@ const props = defineProps<{
 }>();
 
 const queryClient = useQueryClient();
-const removingId = ref<string | null>(null);
+const operations = useOperationStates();
 const errorMessage = ref<string | null>(null);
 
-async function unlink(linkId: string) {
-  if (removingId.value) return;
-  removingId.value = linkId;
+const scope = computed(() => forgeOperationScope(props.tenantId, props.projectId, props.taskId));
+// PR の解除の `unlink/` とは前方一致しない名前にする（離れたときにまとめて消されない）
+const unlinkKey = (linkId: string) => `${scope.value}branch-unlink/${linkId}/`;
+const removing = (linkId: string) => operations.state(unlinkKey(linkId))?.status === 'pending';
+
+// 別のタスクへ移っても同じインスタンス。移る前に送った解除の失敗を移った先に出さない
+let viewGeneration = 0;
+watch(scope, () => {
+  viewGeneration += 1;
   errorMessage.value = null;
-  const path = { tenant_id: props.tenantId, project_id: props.projectId, id: props.taskId };
-  try {
-    const { error, response } = await fetchClient.DELETE(BRANCH_PATH, {
-      params: { path: { ...path, link_id: linkId } },
-    });
-    if (error) {
-      throw new Error(
-        response.status === 403
-          ? 'ブランチのリンクを外す権限がありません'
-          : 'ブランチのリンクを外せませんでした',
-      );
+});
+
+async function unlink(linkId: string) {
+  // 同じタスクの中では 1 件ずつ。別のタスクの応答待ちでは止めない
+  if (props.branches.some((branch) => removing(branch.id))) return;
+  const generation = viewGeneration;
+  const { tenantId, projectId, taskId } = props;
+  await operations.run(unlinkKey(linkId), async () => {
+    errorMessage.value = null;
+    try {
+      const { error, response } = await fetchClient.DELETE(BRANCH_PATH, {
+        params: {
+          path: { tenant_id: tenantId, project_id: projectId, id: taskId, link_id: linkId },
+        },
+      });
+      if (error) {
+        throw new Error(
+          response.status === 403
+            ? 'ブランチのリンクを外す権限がありません'
+            : 'ブランチのリンクを外せませんでした',
+        );
+      }
+      await queryClient.invalidateQueries({
+        queryKey: ['get', FORGE_PATH, { tenantId, projectId, taskId }],
+      });
+    } catch (error) {
+      if (generation !== viewGeneration) return;
+      errorMessage.value =
+        error instanceof Error ? error.message : 'ブランチのリンクを外せませんでした';
     }
-    await queryClient.invalidateQueries({
-      queryKey: [
-        'get',
-        FORGE_PATH,
-        { tenantId: props.tenantId, projectId: props.projectId, taskId: props.taskId },
-      ],
-    });
-  } catch (error) {
-    errorMessage.value =
-      error instanceof Error ? error.message : 'ブランチのリンクを外せませんでした';
-  } finally {
-    removingId.value = null;
-  }
+  });
 }
 </script>
 
@@ -91,7 +105,7 @@ async function unlink(linkId: string) {
           variant="ghost"
           class="ml-auto shrink-0"
           :ariaLabel="`${branch.branch} のリンクを外す`"
-          :disabled="removingId === branch.id"
+          :disabled="removing(branch.id)"
           @click="unlink(branch.id)"
         >
           <template #icon><X class="size-4" aria-hidden="true" /></template>

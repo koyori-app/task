@@ -15,7 +15,10 @@ import {
 import { isTenantAdmin as isAdminOf } from '@/lib/tenant-permissions';
 import { clampProgressPct, localDateInputToIso, taskListHref } from '@/lib/task-display';
 import type { components } from '@/generated/api';
+import { useMutationPendingFor } from '@/composables/useMutationPendingFor';
+import { useOperationStates } from '@/composables/useOperationStates';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
@@ -95,6 +98,39 @@ function parentErrorMessage(error: unknown) {
   return '親タスクの更新に失敗しました';
 }
 
+/** 欄の名前。上部の帯では、どの欄の保存が失敗したかを文言に付ける */
+const EDITABLE_FIELD_NAMES: Record<EditableField, string> = {
+  title: 'タイトル',
+  description: '説明',
+  progress_pct: '進捗',
+  planned_start_on: '開始予定日',
+  soft_deadline: 'ソフト期限',
+  hard_deadline: 'ハード期限',
+};
+
+/** 欄の保存の失敗の文言。欄の横に出す形で返す */
+function saveFailureMessage(field: MutatingField, error: unknown) {
+  if (field === 'status_id') {
+    // 409 には別の理由もありうるので、本文の message で担当者の未完了だけを判定する
+    const notDone =
+      error instanceof OpenApiVueQueryError &&
+      (error.error as { message?: unknown } | null)?.message === 'assignees-not-done';
+    return notDone
+      ? '担当者全員が完了にするまで完了へ移せません'
+      : 'ステータスの更新に失敗しました';
+  }
+  if (field === 'priority') return '優先度の更新に失敗しました';
+  if (field === 'labels') return 'ラベルの更新に失敗しました';
+  if (field === 'task_type') return '種別の更新に失敗しました';
+  if (field === 'parent_task_id') return parentErrorMessage(error);
+  return '更新に失敗しました';
+}
+
+// 欄の保存の宛先のキーに入れる通し番号。画面を作り直しても、前の画面の応答待ちと重ならない
+let nextSaveSerial = 0;
+/** 欄（宛先の接頭辞）ごとの、応答待ちのうち最後に始めた保存の通し番号 */
+const latestSaveSerials = new Map<string, number>();
+
 export interface UseTaskDetailParams {
   /** ルートの tenant セグメント（表示ID）。テナント UUID 解決に使う */
   tenantDisplayId: MaybeRefOrGetter<string>;
@@ -103,7 +139,7 @@ export interface UseTaskDetailParams {
   /** タスク識別子（URL と同じ seq key 形式。例: "ENG-42"）。空文字なら未取得 */
   taskId: MaybeRefOrGetter<string>;
   /**
-   * 削除成功後に呼ばれる。省略時は一覧へ遷移する。
+   * 削除成功後に呼ばれる（応答までに別のタスクへ移っていれば呼ばない）。省略時は一覧へ遷移する。
    * 分割ビューのペインでは「ペインを閉じる」を渡す。
    */
   onAfterDelete?: (listHref: string) => void;
@@ -172,7 +208,37 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   const labelsError = ref<string | null>(null);
   const taskTypeError = ref<string | null>(null);
   const parentError = ref<string | null>(null);
-  const deleteError = ref<string | null>(null);
+  // 削除の失敗は宛先ごとに持つ。応答までに移っても、画面を作り直しても、そのタスクを開けば出る
+  const operations = useOperationStates();
+  const deleteKey = computed(
+    () => `${forgeOperationScope(tenantId.value, projectId.value, taskId.value)}delete/`,
+  );
+  const deleteError = computed(() =>
+    operations.state(deleteKey.value)?.status === 'failed' ? 'タスクの削除に失敗しました' : null,
+  );
+  /** 利用者が削除の失敗を確認したときに消す */
+  function dismissDeleteError() {
+    operations.dismiss(deleteKey.value);
+  }
+  // 欄の保存の失敗のうち、見ていない間に届いたもの。そのタスクを次に開いたときに上部の帯で出す
+  const saveScope = computed(
+    () => `${forgeOperationScope(tenantId.value, projectId.value, taskId.value)}save/`,
+  );
+  const saveFailures = computed(() => {
+    const byField = new Map<MutatingField, string>();
+    for (const { key, error } of operations.failures(saveScope.value)) {
+      const field = key.slice(saveScope.value.length).split('/')[0] as MutatingField;
+      // 同じ欄は後から入った方を採る
+      byField.delete(field);
+      const name = EDITABLE_FIELD_NAMES[field as EditableField];
+      byField.set(field, `${name ? `${name}の` : ''}${saveFailureMessage(field, error)}`);
+    }
+    return [...byField].map(([field, message]) => ({ field, message }));
+  });
+  /** 利用者が保存の失敗を確認したときに消す */
+  function dismissSaveFailure(field: MutatingField) {
+    operations.dismiss(`${saveScope.value}${field}/`);
+  }
   const fieldErrors = ref<Partial<Record<EditableField, string>>>({});
   /** 直近に保存が確定したフィールド。一定時間で消える（Hub が「保存しました」を出す） */
   const savedField = ref<MutatingField | null>(null);
@@ -194,13 +260,24 @@ export function useTaskDetail(params: UseTaskDetailParams) {
   // 移動時に消すと古い保存で巻き戻してしまい、共有すると別のタスクのリビジョンと比べてしまう
   const appliedFieldRevisions = new Map<string, number>();
   let nextMutationRevision = 0;
-  // 別のタスクへ移ったら前のタスクの通知・楽観更新・進行中フラグを残さない。
+  // 別のタスクへ移ったら前のタスクの通知・楽観更新・進行中フラグ・エラーを残さない。
   // 移る前の mutation はリビジョンが pendingFieldRevisions と一致しなくなり、移った先に作用しない。
   // この一致を保つため nextMutationRevision は戻さない
-  watch(taskId, () => {
+  // taskId は表示用の ID で、別のテナントに同じ値がありうるので 3 つで見る
+  // 見ていない間（移った後・画面を閉じた後）に届いた保存の失敗を見分けるため、表示の世代を数える
+  let viewGeneration = 0;
+  onScopeDispose(() => {
+    viewGeneration += 1;
+  });
+  watch([tenantDisplayId, projectKey, taskId], () => {
+    viewGeneration += 1;
     clearSavedNotice();
     optimisticTask.value = {};
     pendingFieldRevisions.value = {};
+    statusError.value = null;
+    priorityError.value = null;
+    labelsError.value = null;
+    fieldErrors.value = {};
     parentError.value = null;
     taskTypeError.value = null;
   });
@@ -380,38 +457,16 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     delete nextPending[field];
     pendingFieldRevisions.value = nextPending;
 
+    const message = saveFailureMessage(field, error);
     if (field === 'status_id') {
-      // 409 には別の理由もありうるので、本文の message で担当者の未完了だけを判定する
-      const notDone =
-        error instanceof OpenApiVueQueryError &&
-        (error.error as { message?: unknown } | null)?.message === 'assignees-not-done';
-      statusError.value = notDone
-        ? '担当者全員が完了にするまで完了へ移せません'
-        : 'ステータスの更新に失敗しました';
+      statusError.value = message;
       const currentStatusId = taskQuery.data.value?.status_id;
       if (currentStatusId) selectedStatusId.value = currentStatusId;
-      return;
-    }
-    if (field === 'priority') {
-      priorityError.value = '優先度の更新に失敗しました';
-      return;
-    }
-    if (field === 'labels') {
-      labelsError.value = 'ラベルの更新に失敗しました';
-      return;
-    }
-    if (field === 'task_type') {
-      taskTypeError.value = '種別の更新に失敗しました';
-      return;
-    }
-    if (field === 'parent_task_id') {
-      parentError.value = parentErrorMessage(error);
-      return;
-    }
-    fieldErrors.value = {
-      ...fieldErrors.value,
-      [field]: '更新に失敗しました',
-    };
+    } else if (field === 'priority') priorityError.value = message;
+    else if (field === 'labels') labelsError.value = message;
+    else if (field === 'task_type') taskTypeError.value = message;
+    else if (field === 'parent_task_id') parentError.value = message;
+    else fieldErrors.value = { ...fieldErrors.value, [field]: message };
   }
 
   // 状態か進捗を保存中のタスク（開始時の query key ごと）。状態を変えると backend が進捗も
@@ -451,8 +506,9 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     // mutation 開始時点の key。ペイン切替後の完了でも対象タスクのキャッシュに書くための固定値
     queryKey: typeof taskQueryKey.value,
   ) {
+    const { project_id, id } = queryKey[2].params.path;
     const isNewer = (name: MutatingField) => {
-      const appliedKey = `${queryKey[2].params.path.id}:${name}`;
+      const appliedKey = `${project_id}/${id}:${name}`;
       if (revision <= (appliedFieldRevisions.get(appliedKey) ?? 0)) return false;
       appliedFieldRevisions.set(appliedKey, revision);
       return true;
@@ -537,19 +593,40 @@ export function useTaskDetail(params: UseTaskDetailParams) {
       field === 'status_id'
         ? trackMutation(scope.projectId, selfCovers(TASK_MUTATION_PATHS))
         : null;
+    const generation = viewGeneration;
     const progressSaved = trackProgressSave(field, queryKey);
-    updateTaskMutation
-      .mutateAsync({
-        params: {
-          path: {
-            tenant_id: scope.tenantId,
-            project_id: scope.projectId,
-            id: taskId.value,
-          },
+    const savePrefix = `${saveScope.value}${field}/`;
+    const serial = ++nextSaveSerial;
+    // 保存し直したら、その欄の古い失敗は消す
+    operations.dismiss(savePrefix);
+    latestSaveSerials.set(savePrefix, serial);
+    const request = updateTaskMutation.mutateAsync({
+      params: {
+        path: {
+          tenant_id: scope.tenantId,
+          project_id: scope.projectId,
+          id: taskId.value,
         },
-        body,
-        ...(tracked && { headers: tracked.next() }),
-      })
+      },
+      body,
+      ...(tracked && { headers: tracked.next() }),
+    });
+    // 見ていない間に届いた失敗だけを置き場に残す。見ている間の失敗は欄の横に出る。
+    // 渡すのは要求だけ。成功した後の取り直しの例外を、保存の失敗として出さない
+    void operations.run(`${savePrefix}${serial}/`, () =>
+      request.then(
+        () => {
+          if (latestSaveSerials.get(savePrefix) === serial) latestSaveSerials.delete(savePrefix);
+        },
+        (error: unknown) => {
+          // 同じ欄でより新しい保存が始まっていれば（成功していても）、古い保存の失敗は出さない
+          if (latestSaveSerials.get(savePrefix) !== serial) return;
+          latestSaveSerials.delete(savePrefix);
+          if (generation !== viewGeneration) throw error;
+        },
+      ),
+    );
+    request
       .then((data: TaskDetail) => {
         applyMutationSuccess(field, revision, data, queryKey);
         progressSaved?.(false);
@@ -725,41 +802,49 @@ export function useTaskDetail(params: UseTaskDetailParams) {
 
   function confirmDelete() {
     if (!tenantId.value || !projectId.value || !taskId.value) return;
-    deleteError.value = null;
     // 要求の時点のタスクのキー。応答までに別のタスクを開いても、そちらを消さない
     const scope = { tenantId: tenantId.value, projectId: projectId.value };
     const queryKey = taskQueryKey.value;
     const deletedPath = queryKey[2].params.path;
-    // 消したタスク自身の詳細は合図で読み直さない（他のタスクの詳細は合図で取り直す）
-    const tracked = trackMutation(
-      scope.projectId,
-      selfCovers(TASK_DELETE_PATHS, (key) => {
-        const path = (key[2] as (typeof queryKey)[2] | undefined)?.params?.path;
-        return (
-          key[1] === GET_TASK_PATH &&
-          path?.tenant_id === deletedPath.tenant_id &&
-          path.project_id === deletedPath.project_id &&
-          path.id === deletedPath.id
-        );
-      }),
-    );
-    deleteTaskMutation
-      .mutateAsync({ params: { path: { ...deletedPath } }, headers: tracked.next() })
-      .then(
-        async () => {
-          deleteError.value = null;
-          queryClient.removeQueries({ queryKey, exact: true });
-          const refresh = invalidateAfterTaskDelete(scope);
-          tracked.done();
-          await refresh;
-          onAfterDelete(listHref.value);
-        },
-        (error: unknown) => {
-          tracked.fail();
-          if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskDelete(scope);
-          deleteError.value = 'タスクの削除に失敗しました';
-        },
+    // 元のタスクへ戻っていれば同じとみなすため、キーの配列の同一性ではなく ID で比べる
+    const isCurrentTask = () =>
+      tenantId.value === deletedPath.tenant_id &&
+      projectId.value === deletedPath.project_id &&
+      taskId.value === deletedPath.id;
+    void operations.run(deleteKey.value, async () => {
+      // 消したタスク自身の詳細は合図で読み直さない（他のタスクの詳細は合図で取り直す）
+      const tracked = trackMutation(
+        scope.projectId,
+        selfCovers(TASK_DELETE_PATHS, (key) => {
+          const path = (key[2] as (typeof queryKey)[2] | undefined)?.params?.path;
+          return (
+            key[1] === GET_TASK_PATH &&
+            path?.tenant_id === deletedPath.tenant_id &&
+            path.project_id === deletedPath.project_id &&
+            path.id === deletedPath.id
+          );
+        }),
       );
+      const finish = async () => {
+        queryClient.removeQueries({ queryKey, exact: true });
+        const refresh = invalidateAfterTaskDelete(scope);
+        tracked.done();
+        await refresh;
+        if (isCurrentTask()) onAfterDelete(listHref.value);
+      };
+      try {
+        await deleteTaskMutation.mutateAsync({
+          params: { path: { ...deletedPath } },
+          headers: tracked.next(),
+        });
+      } catch (error) {
+        tracked.fail();
+        if (!(error instanceof OpenApiVueQueryError)) void invalidateAfterTaskDelete(scope);
+        throw error;
+      }
+      // 待たない。削除の後の取り直しや移動の例外を、削除の失敗として出さない
+      void finish();
+    });
   }
 
   const isLoading = computed(
@@ -830,7 +915,14 @@ export function useTaskDetail(params: UseTaskDetailParams) {
     onChangeParent,
     // 削除
     deleteError,
-    deletePending: computed(() => deleteTaskMutation.isPending.value),
+    dismissDeleteError,
+    // 見ていない間に届いた保存の失敗
+    saveFailures,
+    dismissSaveFailure,
+    deletePending: useMutationPendingFor(
+      ['delete', GET_TASK_PATH],
+      () => taskQueryKey.value[2].params.path,
+    ),
     confirmDelete,
     // ナビゲーション
     listHref,

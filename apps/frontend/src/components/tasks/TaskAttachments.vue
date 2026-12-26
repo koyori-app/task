@@ -6,6 +6,8 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
 import { Button, Dialog } from '@koyori-app/ui-vue';
 import UserAvatar from '@/components/UserAvatar.vue';
 import PdfPreview from './PdfPreview.vue';
+import { useOperationStates } from '@/composables/useOperationStates';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import type { components } from '@/generated/api';
 import { fetchClient } from '@/lib/api-vue-query';
 
@@ -37,7 +39,16 @@ const props = defineProps<{
 
 const queryClient = useQueryClient();
 const input = ref<HTMLInputElement | null>(null);
-const removingId = ref<string | null>(null);
+// 解除の処理中は宛先（タスクと添付）ごとに持つ。別のタスクの応答待ちは、今のタスクの解除を止めない
+const operations = useOperationStates();
+const detachKey = (attachmentId: string) =>
+  `${forgeOperationScope(props.tenantId, props.projectId, props.taskId)}detach/${attachmentId}/`;
+const detaching = (attachmentId: string) =>
+  operations.state(detachKey(attachmentId))?.status === 'pending';
+/** 今のタスクの添付のどれかが解除の応答待ちか。解除は同じタスクの中で 1 件ずつ */
+const detachingAny = computed(() =>
+  (attachmentsQuery.data.value ?? []).some((attachment) => detaching(attachment.id)),
+);
 // 解除の確認待ちの添付。確認で「解除する」を押すまで DELETE は送らない
 const detachTarget = ref<Attachment | null>(null);
 
@@ -49,11 +60,9 @@ function canDetach(attachment: Attachment) {
   );
 }
 
-// 解除の応答を待っているのが、いま確認している添付か。別の添付（切り替える前のタスクのもの）の
-// 応答待ちなら、この確認は閉じられる。解除は同時に 1 件だけなので、「解除する」は塞いだままにする
-const isDetachingTarget = computed(
-  () => !!removingId.value && removingId.value === detachTarget.value?.id,
-);
+// 解除の応答を待っているのが、いま確認している添付か。同じタスクの別の添付の応答待ちなら、
+// この確認は閉じられる。解除は同じタスクの中で 1 件ずつなので、「解除する」は塞いだままにする
+const isDetachingTarget = computed(() => !!detachTarget.value && detaching(detachTarget.value.id));
 
 function closeDetachConfirm() {
   // 解除リクエストの進行中は閉じない（結果の見逃し防止）
@@ -405,35 +414,31 @@ async function retryAttach() {
 }
 
 async function removeAttachment(attachmentId: string) {
-  if (!props.tenantId || !props.projectId || removingId.value) return;
-  removingId.value = attachmentId;
+  if (!props.tenantId || !props.projectId || detachingAny.value) return;
   const owner = currentKey.value;
-  setError(owner, null);
   const key = queryKey.value;
-  try {
-    const { error, response } = await fetchClient.DELETE(ATTACHMENT_PATH, {
-      params: {
-        path: {
-          tenant_id: props.tenantId,
-          project_id: props.projectId,
-          id: props.taskId,
-          attachment_id: attachmentId,
-        },
-      },
-    });
-    if (error) {
-      throw new Error(
-        response.status === 403
-          ? '添付を解除できるのは、添付した人とテナントのオーナー・Admin だけです。'
-          : '添付を解除できませんでした',
-      );
+  const path = {
+    tenant_id: props.tenantId,
+    project_id: props.projectId,
+    id: props.taskId,
+    attachment_id: attachmentId,
+  };
+  await operations.run(detachKey(attachmentId), async () => {
+    setError(owner, null);
+    try {
+      const { error, response } = await fetchClient.DELETE(ATTACHMENT_PATH, { params: { path } });
+      if (error) {
+        throw new Error(
+          response.status === 403
+            ? '添付を解除できるのは、添付した人とテナントのオーナー・Admin だけです。'
+            : '添付を解除できませんでした',
+        );
+      }
+      await queryClient.invalidateQueries({ queryKey: key });
+    } catch (error) {
+      setError(owner, error instanceof Error ? error.message : '添付を解除できませんでした');
     }
-    await queryClient.invalidateQueries({ queryKey: key });
-  } catch (error) {
-    setError(owner, error instanceof Error ? error.message : '添付を解除できませんでした');
-  } finally {
-    removingId.value = null;
-  }
+  });
 }
 </script>
 
@@ -538,7 +543,7 @@ async function removeAttachment(attachmentId: string) {
             variant="ghost"
             class="shrink-0"
             :ariaLabel="`${attachment.name} の添付を解除`"
-            :disabled="removingId === attachment.id"
+            :disabled="detaching(attachment.id)"
             @click="detachTarget = attachment"
           >
             <template #icon><X class="size-4" aria-hidden="true" /></template>
@@ -612,7 +617,7 @@ async function removeAttachment(attachmentId: string) {
         <Button
           type="button"
           variant="danger"
-          :disabled="!!removingId"
+          :disabled="detachingAny"
           :label="isDetachingTarget ? '解除中…' : '解除する'"
           @click="confirmDetach"
         />
