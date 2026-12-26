@@ -1371,7 +1371,11 @@ pub(crate) fn offset_for(page: u64, limit: u64) -> Result<u64> {
     if page == 0 {
         return Err(CliError::validation("--page starts at 1"));
     }
-    Ok((page - 1) * limit)
+    // API は i64 を越える offset を 400 にする。積が u64 で巻き戻ると先頭のページが返ってしまう
+    (page - 1)
+        .checked_mul(limit)
+        .filter(|offset| i64::try_from(*offset).is_ok())
+        .ok_or_else(|| CliError::validation(format!("--page is too large (got {page})")))
 }
 
 /// 人間向けの一覧。総件数を出さないと、既定の 50 件で切れていることに気付けない。
@@ -2067,6 +2071,26 @@ mod tests {
         assert_eq!(offset_for(2, 50).unwrap(), 50);
         assert_eq!(offset_for(3, 20).unwrap(), 40);
         assert_eq!(offset_for(0, 50).unwrap_err().exit_code, 2);
+    }
+
+    #[test]
+    fn rejects_pages_whose_offset_exceeds_i64() {
+        let max = i64::MAX as u64;
+        // 上限ちょうどは通す
+        assert_eq!(offset_for(max + 1, 1).unwrap(), max);
+        for (page, limit) in [
+            (max + 2, 1), // 上限の次
+            (max + 2, 2), // 積が 2^64 になり、検査しないと 0 へ巻き戻る
+            (u64::MAX, 200),
+        ] {
+            let err = offset_for(page, limit).unwrap_err();
+            assert_eq!(err.exit_code, 2, "{page} x {limit}");
+            assert!(
+                err.message.contains("--page is too large"),
+                "{}",
+                err.message
+            );
+        }
     }
 
     /// 総数が 0 でもカーソルが残っていれば続きがある。文言そのものは

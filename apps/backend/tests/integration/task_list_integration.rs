@@ -1319,3 +1319,27 @@ async fn task_responses_skip_empty_in_queries() {
         );
     }
 }
+
+/// TASK-861: i64 を越える `offset` は 400 にする（修正前は DB へ渡すところで panic し、応答が返らない）。
+#[tokio::test]
+async fn task_list_rejects_offset_beyond_i64() {
+    let mut app = TestApp::new().await;
+    let (_user, tp) = setup_project(&mut app).await;
+    let status_id = create_status(&app, &tp).await;
+    let base = tasks_base(&tp);
+    create_task(&app, &base, status_id, "飛ばされるタスク", None).await;
+
+    // 対照: i64 の上限ちょうどは受け付け、空のページを返す
+    let res = app
+        .get_with_session(&format!("{base}?offset=9223372036854775807"))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().await.expect("tasks json");
+    assert!(task_ids(&body).is_empty());
+    assert_eq!(body["total"], 1);
+
+    let res = app
+        .get_with_session(&format!("{base}?offset=9223372036854775808"))
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
