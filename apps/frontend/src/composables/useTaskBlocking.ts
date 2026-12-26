@@ -1,7 +1,9 @@
 import { computed, ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
+import { useOperationStates } from '@/composables/useOperationStates';
 import { ACTIVITIES_PATH } from '@/composables/useTaskActivities';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import { TASK_RELATIONS_PATH } from '@/composables/useTaskSubtasks';
 import { fetchClient } from '@/lib/api-vue-query';
 import { SCHEDULE_RELATIONS_PATH } from '@/lib/calendar/schedule';
@@ -87,7 +89,11 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
     enabled: canFetch,
   });
 
-  const pending = ref(false);
+  // 処理中は宛先（タスク）ごとに持つ。追加と解除は、タスクごとに合わせて 1 件ずつ
+  const operations = useOperationStates();
+  const operationKey = computed(
+    () => `${forgeOperationScope(tenantId.value, projectId.value, taskId.value)}blocking/`,
+  );
   const mutationError = ref<string | null>(null);
 
   // オーバーレイと右ペインは別のタスクへ移っても同じインスタンス。
@@ -142,46 +148,48 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
   }
 
   async function addRelation(type: BlockingRelationType, targetTaskId: string): Promise<boolean> {
-    if (!canFetch.value || !targetTaskId || targetTaskId === taskUuid.value || pending.value) {
-      return false;
-    }
+    if (!canFetch.value || !targetTaskId || targetTaskId === taskUuid.value) return false;
     const generation = viewGeneration;
-    pending.value = true;
-    mutationError.value = null;
-    try {
-      const { status, message } = await send((headers) =>
-        fetchClient.POST(TASK_RELATIONS_PATH, {
-          params: { path: path.value },
-          body: { type, target_task_id: targetTaskId },
-          headers,
-        }),
-      );
-      if (status !== null) {
-        reportError(generation, addErrorMessage(status, message));
-        return false;
+    const target = path.value;
+    let added = false;
+    // 同じ宛先が処理中なら run は何もしない。出ている失敗もそのまま残す
+    await operations.run(operationKey.value, async () => {
+      mutationError.value = null;
+      try {
+        const { status, message } = await send((headers) =>
+          fetchClient.POST(TASK_RELATIONS_PATH, {
+            params: { path: target },
+            body: { type, target_task_id: targetTaskId },
+            headers,
+          }),
+        );
+        if (status !== null) reportError(generation, addErrorMessage(status, message));
+        else added = true;
+      } catch {
+        reportError(generation, 'ブロック関係を更新できませんでした');
       }
-      return true;
-    } catch {
-      reportError(generation, 'ブロック関係を更新できませんでした');
-      return false;
-    } finally {
-      pending.value = false;
-    }
+    });
+    return added;
   }
 
   async function removeRelation(relationId: string): Promise<boolean> {
-    if (!canFetch.value || !relationId || pending.value) return false;
+    if (!canFetch.value || !relationId) return false;
     const generation = viewGeneration;
-    pending.value = true;
-    mutationError.value = null;
-    try {
-      const { scope, status } = await send((headers) =>
-        fetchClient.DELETE(TASK_RELATION_PATH, {
-          params: { path: { ...path.value, relation_id: relationId } },
-          headers,
-        }),
-      );
-      if (status !== null) {
+    const target = path.value;
+    let removed = false;
+    await operations.run(operationKey.value, async () => {
+      mutationError.value = null;
+      try {
+        const { scope, status } = await send((headers) =>
+          fetchClient.DELETE(TASK_RELATION_PATH, {
+            params: { path: { ...target, relation_id: relationId } },
+            headers,
+          }),
+        );
+        if (status === null) {
+          removed = true;
+          return;
+        }
         reportError(generation, removeErrorMessage(status));
         // 既に外されていた場合、手元の一覧には消えたはずの行が残っている。取り直して揃える
         if (status === 404) {
@@ -192,15 +200,11 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
             queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
           ]);
         }
-        return false;
+      } catch {
+        reportError(generation, 'ブロック関係を外せませんでした');
       }
-      return true;
-    } catch {
-      reportError(generation, 'ブロック関係を外せませんでした');
-      return false;
-    } finally {
-      pending.value = false;
-    }
+    });
+    return removed;
   }
 
   return {
@@ -209,7 +213,7 @@ export function useTaskBlocking(params: UseTaskBlockingParams) {
     loading: computed(() => relationsQuery.isLoading.value),
     error: computed(() => relationsQuery.isError.value),
     refetch: () => void relationsQuery.refetch(),
-    mutating: computed(() => pending.value),
+    mutating: computed(() => operations.state(operationKey.value)?.status === 'pending'),
     mutationError,
     addRelation,
     removeRelation,

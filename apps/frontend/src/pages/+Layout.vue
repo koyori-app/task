@@ -17,6 +17,7 @@ import EmailNotVerified from '@/components/auth/EmailNotVerified.vue';
 import ExternalLinkGuard from '@/components/ExternalLinkGuard.vue';
 import IdCopyMenu from '@/components/IdCopyMenu.vue';
 import { useAuthSession } from '@/composables/useAuthSession';
+import { useDiscardOperationsOnTenantSwitch } from '@/composables/useOperationStates';
 import { AUTH_PAGE_PATHS } from '@/lib/auth-pages';
 import { ClientOnly } from 'vike-vue/ClientOnly';
 import { usePageContext } from 'vike-vue/usePageContext';
@@ -68,6 +69,7 @@ useEventListener('keydown', (event: KeyboardEvent) => {
 
 // 狭い画面の本文の上の帯に出す今のテナント。文言はサイドバーの見出しと揃える
 const tenantStore = useTenantStore();
+useDiscardOperationsOnTenantSwitch(() => tenantStore.selectedTenantId);
 const currentTenantLabel = computed(() =>
   tenantStatusLabel({
     loading: tenantStore.isLoading,

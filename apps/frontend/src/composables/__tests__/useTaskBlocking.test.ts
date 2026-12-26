@@ -4,6 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 
+import { useOperationStates } from '../useOperationStates';
 import { useTaskBlocking } from '../useTaskBlocking';
 
 const { control, requestLog, fetchMock } = vi.hoisted(() => {
@@ -93,10 +94,12 @@ vi.mock('@/lib/api-vue-query', async (importOriginal) => {
 describe('useTaskBlocking', () => {
   let queryClient: QueryClient;
   let blocking: ReturnType<typeof useTaskBlocking>;
+  let operations: ReturnType<typeof useOperationStates>;
 
   function mountHost(task?: { id: Ref<string>; uuid: Ref<string> }) {
     const Host = defineComponent({
       setup() {
+        operations = useOperationStates();
         blocking = useTaskBlocking({
           tenantId: 'tenant-1',
           projectId: 'project-1',
@@ -358,5 +361,96 @@ describe('useTaskBlocking', () => {
 
     await expect(blocking.addRelation('blocks', 'other-1')).resolves.toBe(false);
     expect(blocking.mutationError.value).toBe('ブロック関係を更新できませんでした');
+  });
+
+  describe('処理中を宛先（タスク）ごとに持つ', () => {
+    it('応答待ちの間に別のタスクへ移ると、移った先では処理中にならず、追加を送れる', async () => {
+      const task = { id: ref('TASK-11'), uuid: ref('task-1') };
+      mountHost(task);
+      await flushPromises();
+      control.holdPost = true;
+      const first = blocking.addRelation('blocks', 'other-1');
+      await flushPromises();
+      const releaseFirst = control.releasePost;
+      expect(blocking.mutating.value).toBe(true);
+
+      task.id.value = 'TASK-12';
+      task.uuid.value = 'task-2';
+      await flushPromises();
+      expect(blocking.mutating.value).toBe(false);
+      control.holdPost = false;
+      await expect(blocking.addRelation('blocks', 'other-2')).resolves.toBe(true);
+      expect(posts().map((entry) => entry.url.includes('/tasks/TASK-12/'))).toEqual([false, true]);
+
+      // 元のタスクへ戻ると、まだ応答待ち
+      task.id.value = 'TASK-11';
+      task.uuid.value = 'task-1';
+      await flushPromises();
+      expect(blocking.mutating.value).toBe(true);
+      releaseFirst?.();
+      await expect(first).resolves.toBe(true);
+      expect(blocking.mutating.value).toBe(false);
+    });
+
+    it('同じタスクを見る別の画面でも処理中になり、応答までに二重に送らない', async () => {
+      mountHost();
+      const sender = blocking;
+      await flushPromises();
+      control.holdPost = true;
+      const first = sender.addRelation('blocks', 'other-1');
+      await flushPromises();
+
+      mountHost();
+      await flushPromises();
+      expect(blocking.mutating.value).toBe(true);
+      await expect(blocking.addRelation('blocks', 'other-1')).resolves.toBe(false);
+      await expect(blocking.removeRelation('rel-1')).resolves.toBe(false);
+
+      control.holdPost = false;
+      control.releasePost?.();
+      await expect(first).resolves.toBe(true);
+      expect(posts()).toHaveLength(1);
+      expect(blocking.mutating.value).toBe(false);
+    });
+
+    it('止められた 2 件目は、出ている失敗を消さない', async () => {
+      mountHost();
+      await flushPromises();
+      control.failStatus = 503;
+      await blocking.addRelation('blocks', 'other-1');
+      expect(blocking.mutationError.value).toBe('ブロック関係を更新できませんでした');
+      const failed = blocking;
+
+      // 別の画面が同じタスクへ送っている間
+      mountHost();
+      await flushPromises();
+      control.failStatus = null;
+      control.holdPost = true;
+      const held = blocking.addRelation('blocks', 'other-2');
+      await flushPromises();
+      await expect(failed.addRelation('blocks', 'other-3')).resolves.toBe(false);
+      expect(failed.mutationError.value).toBe('ブロック関係を更新できませんでした');
+
+      control.holdPost = false;
+      control.releasePost?.();
+      await held;
+    });
+
+    it.each([
+      ['成功', null, false],
+      ['拒否', 409, false],
+      ['通信の切断', null, true],
+    ] as const)('%sの後は処理中が戻り、表に失敗を残さない', async (_label, status, network) => {
+      mountHost();
+      await flushPromises();
+      control.failStatus = status;
+      control.networkError = network;
+
+      await blocking.addRelation('blocks', 'other-1');
+      await blocking.removeRelation('rel-1');
+
+      expect(blocking.mutating.value).toBe(false);
+      expect(operations.state('tenant-1/project-1/TASK-11/blocking/')).toBeUndefined();
+    });
   });
 });

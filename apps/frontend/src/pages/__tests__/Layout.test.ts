@@ -4,6 +4,8 @@ import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import { createPinia } from 'pinia';
 import { h } from 'vue';
 
+import { useOperationStates } from '@/composables/useOperationStates';
+import { useTenantStore } from '@/stores/tenant';
 import Layout from '../+Layout.vue';
 
 enableAutoUnmount(afterEach);
@@ -99,6 +101,30 @@ function stubSignedIn() {
 }
 
 describe('+Layout', () => {
+  it('テナントを切り替えたら、前のテナントの操作の失敗を捨てる', async () => {
+    const queryClient = newQueryClient();
+    mountLayout('/my-tasks', queryClient);
+    let operations!: ReturnType<typeof useOperationStates>;
+    mount(
+      {
+        setup() {
+          operations = useOperationStates();
+          return () => null;
+        },
+      },
+      { global: { plugins: [[VueQueryPlugin, { queryClient }]] } },
+    );
+    const tenantStore = useTenantStore();
+    tenantStore.selectedTenantId = 'tenant-1';
+    await flushPromises();
+    await operations.run('tenant-1/a/', () => Promise.reject(new Error('失敗')));
+    expect(operations.state('tenant-1/a/')?.status).toBe('failed');
+
+    tenantStore.selectedTenantId = 'tenant-2';
+    await flushPromises();
+    expect(operations.state('tenant-1/a/')).toBeUndefined();
+  });
+
   it.each(PRE_AUTH_PATHS)('%s は認証ガードを通さずページを描画する', async (path) => {
     const wrapper = mountLayout(path);
     await flushPromises();
