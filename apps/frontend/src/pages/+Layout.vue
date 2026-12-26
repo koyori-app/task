@@ -6,8 +6,14 @@ import { usePageContext } from 'vike-vue/usePageContext';
 import AppLayout from '@/components/AppLayout.vue';
 import PublicTaskPage from '@/components/tasks/PublicTaskPage.vue';
 import { cancelSessionExpiredRedirect, publicViewActive } from '@/lib/api-vue-query';
+import { useDiscardOperationsOnTenantSwitch } from '@/composables/useOperationStates';
+import { useTenantStore } from '@/stores/tenant';
 
 const pageContext = usePageContext();
+
+// 公開画面を挟んでも見張りを切らさないよう、通常のレイアウトではなくここで持つ
+const tenantStore = useTenantStore();
+useDiscardOperationsOnTenantSwitch(() => tenantStore.selectedTenantId);
 
 // タスク詳細の公開・拒否ページは通常のレイアウトを組まず、読み取り専用の画面を直接描画する。
 // 下位のレイアウトや通常の +Page.vue を起動しないよう、ルートと全パラメーターが一致するときだけ切り替える

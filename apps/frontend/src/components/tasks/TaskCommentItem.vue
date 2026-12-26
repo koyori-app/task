@@ -2,7 +2,7 @@
 import { Ellipsis, Loader2 } from '@lucide/vue';
 import { computed, nextTick, ref } from 'vue';
 
-import { Button, Dropdown } from '@koyori-app/ui-vue';
+import { Alert, Button, Dropdown } from '@koyori-app/ui-vue';
 import CommentBody from '@/components/tasks/CommentBody.vue';
 import CommentEditor from '@/components/tasks/CommentEditor.vue';
 import ReactionAddButton from '@/components/reactions/ReactionAddButton.vue';
@@ -61,6 +61,10 @@ const props = defineProps<{
   visibilityPending?: boolean;
   /** 表示制限の変更。成功で true */
   onSetVisibility?: (membersOnly: boolean) => Promise<boolean>;
+  /** このコメントの表示制限の変更の失敗メッセージ（対象コメントの中に出す） */
+  visibilityError?: string | null;
+  /** 閉じるボタンで、表示制限の変更の失敗表示を消す */
+  onClearVisibilityError?: () => void;
 }>();
 
 const editing = ref(false);
@@ -201,7 +205,7 @@ async function confirmDelete() {
         <span v-if="!comment.is_deleted && comment.updated_at !== comment.created_at">
           (編集済み)
         </span>
-        <span v-if="updating || deleting" class="inline-flex items-center">
+        <span v-if="updating || deleting || visibilityPending" class="inline-flex items-center">
           <Loader2 class="size-3 animate-spin" aria-hidden="true" />
         </span>
       </header>
@@ -221,7 +225,7 @@ async function confirmDelete() {
           top-layer
           variant="ghost"
           ariaLabel="コメントの操作"
-          :disabled="updating || deleting"
+          :disabled="updating || deleting || visibilityPending"
           :items="menuItems"
           :on-select="onMenuSelect"
         >
@@ -319,8 +323,24 @@ async function confirmDelete() {
 
       <!-- 失敗は失敗したコメントの中に出す。一覧末尾にまとめると、どの操作が
          失敗したのか分からない -->
-      <p v-if="updateError" class="text-xs text-destructive">{{ updateError }}</p>
-      <p v-if="deleteError" class="text-xs text-destructive">{{ deleteError }}</p>
+      <Alert
+        v-if="updateError"
+        :message="updateError"
+        dismiss-label="コメントの更新の失敗を閉じる"
+        :on-dismiss="onClearUpdateError"
+      />
+      <Alert
+        v-if="deleteError"
+        :message="deleteError"
+        dismiss-label="コメントの削除の失敗を閉じる"
+        :on-dismiss="onClearDeleteError"
+      />
+      <Alert
+        v-if="visibilityError"
+        :message="visibilityError"
+        dismiss-label="表示制限の変更の失敗を閉じる"
+        :on-dismiss="onClearVisibilityError"
+      />
 
       <slot name="footer" />
     </div>
