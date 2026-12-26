@@ -18,7 +18,7 @@ import SessionExpiredNotice from '@/components/auth/SessionExpiredNotice.vue';
 import ExternalLinkGuard from '@/components/ExternalLinkGuard.vue';
 import IdCopyMenu from '@/components/IdCopyMenu.vue';
 import { useAuthSession } from '@/composables/useAuthSession';
-import { sessionRedirectOnHold } from '@/lib/api-vue-query';
+import { sessionRedirectHeld, sessionRedirectOnHold } from '@/lib/api-vue-query';
 import { AUTH_PAGE_PATHS } from '@/lib/auth-pages';
 import { ClientOnly } from 'vike-vue/ClientOnly';
 import { usePageContext } from 'vike-vue/usePageContext';
@@ -39,6 +39,11 @@ const { meQuery, logout, isTransientError, retryMe, sessionExpired } = useAuthSe
 });
 
 const isEmailVerified = computed(() => meQuery.data.value?.email_verified ?? true);
+// 未保存を持つ画面（共同編集）が止めている間は、別のタブで替わった先のアカウントがメール未確認でも
+// 本文を差し替えない。差し替えると編集画面が外れ、元のアカウントを待つ送信待ちを失う
+const showEmailNotVerified = computed(
+  () => !!meQuery.data.value && !isEmailVerified.value && !sessionRedirectHeld(),
+);
 
 // ---- サイドバーの開閉 ----
 // 広い画面は常設で、サイドバーの下端のボタン（と Ctrl/⌘+B）がアイコンだけの表示（rail）を切り替える。
@@ -102,7 +107,7 @@ const AppSidebar = defineAsyncComponent(() => import('@/components/sidebar/AppSi
     読み込み中…
   </div>
   <EmailNotVerified
-    v-else-if="meQuery.data.value && !isEmailVerified"
+    v-else-if="showEmailNotVerified"
     :email="meQuery.data.value!.email"
     @logout="logout"
   />
