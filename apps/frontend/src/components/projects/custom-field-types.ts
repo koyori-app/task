@@ -8,6 +8,7 @@ import {
   PhTextAa,
 } from '@phosphor-icons/vue';
 import type { components } from '@/generated/api';
+import { codePointLength } from '@/lib/code-points';
 
 export type CustomFieldType = components['schemas']['CustomFieldType'];
 
@@ -74,20 +75,21 @@ export function parseSelectOptions(text: string, existing?: unknown): CustomFiel
 }
 
 /**
- * 選択肢が backend の上限を超えていれば、画面に出す文言を返す。
- * 文字数は backend と同じコードポイント単位（Array.from）で数える。
+ * 送る前に分かる選択肢の誤り（空・件数・長さ）。無ければ null。
+ * 文字数は backend と同じコードポイント単位で数える。
  */
-export function selectOptionsLimitError(options: CustomFieldSelectOption[]): string | null {
+export function selectOptionsError(options: CustomFieldSelectOption[]): string | null {
+  if (options.length === 0) return '選択肢を1行に1つ以上入力してください';
   if (options.length > SELECT_OPTIONS_MAX) {
     return `選択肢は${SELECT_OPTIONS_MAX}件までです`;
   }
   for (const [index, { label, value }] of options.entries()) {
-    const valueChars = Array.from(value);
-    if (valueChars.length > SELECT_OPTION_TEXT_MAX) {
-      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（空行と重複を除いて${index + 1}件目の「${valueChars.slice(0, SELECT_OPTION_TEXT_MAX).join('')}…」）`;
+    if (codePointLength(value) > SELECT_OPTION_TEXT_MAX) {
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（空行と重複を除いて${index + 1}件目の「${Array.from(value).slice(0, SELECT_OPTION_TEXT_MAX).join('')}…」）`;
     }
-    if (Array.from(label).length > SELECT_OPTION_TEXT_MAX) {
-      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（「${value}」の表示名）。同じエラーが出る選択肢をすべて消し、ほかの選択肢が1件以上ある状態で保存してから、足し直してください`;
+    // 表示名だけが長い選択肢は、value を保ったまま表示名を縮めれば直る。外させるとタスクの値が切れる
+    if (codePointLength(label) > SELECT_OPTION_TEXT_MAX) {
+      return `選択肢「${value}」の表示名が${SELECT_OPTION_TEXT_MAX}文字を超えています。値はそのままで、表示名を${SELECT_OPTION_TEXT_MAX}文字以内に縮めてください`;
     }
   }
   return null;

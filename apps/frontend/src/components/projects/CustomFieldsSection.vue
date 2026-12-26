@@ -9,7 +9,7 @@ import {
   CUSTOM_FIELD_TYPES,
   customFieldTypeMeta,
   parseSelectOptions,
-  selectOptionsLimitError,
+  selectOptionsError,
   serializeSelectOptions,
   type CustomFieldType,
 } from '@/components/projects/custom-field-types';
@@ -83,15 +83,8 @@ const form = useForm({
           // 送る場合も既存 options を渡し、value 一致の label を引き継ぐ（表示名の破壊を防ぐ）。
           if (value.optionsText !== serializeSelectOptions(target.options)) {
             const options = parseSelectOptions(value.optionsText, target.options);
-            if (options.length === 0) {
-              formError.value = '選択肢を1行に1つ以上入力してください';
-              return;
-            }
-            const limitError = selectOptionsLimitError(options);
-            if (limitError) {
-              formError.value = limitError;
-              return;
-            }
+            formError.value = selectOptionsError(options);
+            if (formError.value) return;
             body.options = options;
           }
         }
@@ -103,14 +96,9 @@ const form = useForm({
         });
       } else {
         const options = parseSelectOptions(value.optionsText);
-        if (value.fieldType === 'select' && options.length === 0) {
-          formError.value = '選択肢を1行に1つ以上入力してください';
-          return;
-        }
-        const limitError = value.fieldType === 'select' ? selectOptionsLimitError(options) : null;
-        if (limitError) {
-          formError.value = limitError;
-          return;
+        if (value.fieldType === 'select') {
+          formError.value = selectOptionsError(options);
+          if (formError.value) return;
         }
         await createMutation.mutateAsync({
           params: { path: { tenant_id: props.tenantId, project_id: props.projectId } },
