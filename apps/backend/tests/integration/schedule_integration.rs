@@ -392,6 +392,26 @@ async fn logged_minutes_saturates_when_the_sum_exceeds_int4() {
     assert_eq!(by_user, expected);
     assert_eq!(summary["is_over"], false);
 
+    // 一人の合計が int4 を超えたら、by_user の値も頭打ちにする
+    execute_sql(
+        &app.state.db,
+        "UPDATE time_logs SET user_id = $2 WHERE task_id = $1",
+        vec![id.into(), owner.id.into()],
+    )
+    .await;
+    let res = app
+        .get_with_session(&format!(
+            "/v1/tenants/{}/projects/{}/tasks/{id}/time-logs/summary",
+            tp.tenant_id, tp.project_id
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let summary: Value = res.json().await.unwrap();
+    let by_user = summary["by_user"].as_array().unwrap();
+    assert_eq!(by_user.len(), 1);
+    assert_eq!(by_user[0]["user_id"], owner.id.to_string());
+    assert_eq!(by_user[0]["minutes"], i32::MAX);
+
     // 予定日を外すと unscheduled の側に出て、同じ値で頭打ちになる
     execute_sql(
         &app.state.db,
