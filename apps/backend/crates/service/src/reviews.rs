@@ -14,9 +14,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sea_orm::sea_query::{Expr, LockType, Query};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DbErr, EntityTrait,
-    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, Statement, TransactionTrait,
-    prelude::Uuid,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect, Select, Statement, TransactionTrait,
+    prelude::{DateTimeWithTimeZone, Uuid},
 };
 
 use crate::events::task::{TaskEvent, TaskEventContext, dispatch};
@@ -1881,6 +1883,31 @@ pub async fn round_count<C: DbConn>(
     Ok(last.unwrap_or(0))
 }
 
+/// PR 一覧の集計が使う列だけ（総評 `summary` を読まない）。
+#[derive(Debug, Clone, FromQueryResult)]
+struct RoundRow {
+    id: Uuid,
+    project_id: Uuid,
+    pull_request_id: Uuid,
+    round: i32,
+    carried_by: Option<Uuid>,
+    created_at: DateTimeWithTimeZone,
+    head_sha: String,
+}
+
+/// [`RoundRow`] の列だけを引くクエリ。
+fn round_rows() -> Select<reviews::Entity> {
+    reviews::Entity::find()
+        .select_only()
+        .column(reviews::Column::Id)
+        .column(reviews::Column::ProjectId)
+        .column(reviews::Column::PullRequestId)
+        .column(reviews::Column::Round)
+        .column(reviews::Column::CarriedBy)
+        .column(reviews::Column::CreatedAt)
+        .column(reviews::Column::HeadSha)
+}
+
 /// レビューのある PR を、集計つきで新しい順に返す。
 ///
 /// 画面の PR 一覧が使う。ラウンドと指摘をそれぞれ 1 回ずつ引いてメモリで畳む
@@ -1893,9 +1920,10 @@ pub async fn reviewed_pull_requests<C: DbConn>(
     let db = db.conn();
     // 現在の連携先のラウンドだけを見る。連携を差し替えた後に旧リポジトリの
     // PR が一覧へ混ざらないようにする（仕様 §3）
-    let rounds = reviews::Entity::find()
+    let rounds = round_rows()
         .filter(repo.condition(project_id, None))
         .order_by_asc(reviews::Column::Round)
+        .into_model::<RoundRow>()
         .all(db)
         .await?;
     let targets = round_targets(db, rounds.iter().map(|round| round.pull_request_id)).await?;
@@ -1935,13 +1963,14 @@ pub async fn reviewed_pull_requests_for_projects<C: DbConn>(
         .iter()
         .map(|id| (*id, RepoRef::from_integration(integrations.get(id))))
         .collect();
-    let mut rounds = reviews::Entity::find()
+    let mut rounds = round_rows()
         .filter(Expr::cust_with_values(
             "project_id = ANY($1)",
             [project_ids.to_vec()],
         ))
         .order_by_asc(reviews::Column::ProjectId)
         .order_by_asc(reviews::Column::Round)
+        .into_model::<RoundRow>()
         .all(db)
         .await?;
     let targets = round_targets(db, rounds.iter().map(|round| round.pull_request_id)).await?;
@@ -1956,7 +1985,7 @@ pub async fn reviewed_pull_requests_for_projects<C: DbConn>(
 async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
     db: &C,
     targets: &HashMap<Uuid, RoundTarget>,
-    rounds: Vec<reviews::Model>,
+    rounds: Vec<RoundRow>,
 ) -> Result<Vec<ProjectReviewedPullRequest>, sea_orm::DbErr> {
     if rounds.is_empty() {
         return Ok(Vec::new());
@@ -1973,7 +2002,7 @@ async fn aggregate_reviewed_pull_requests<C: ConnectionTrait>(
         .all(db)
         .await?;
 
-    let target_of = |round: &reviews::Model| {
+    let target_of = |round: &RoundRow| {
         targets.get(&round.pull_request_id).ok_or_else(|| {
             sea_orm::DbErr::RecordNotFound(format!("forge_pull_requests {}", round.pull_request_id))
         })
@@ -2477,6 +2506,28 @@ pub async fn cache_summary_comment_id<C: ConnectionTrait>(
 mod tests {
     use super::*;
     use FindingState::*;
+    use sea_orm::{DbBackend, QueryTrait};
+
+    /// PR 一覧の集計は、使わない総評（最大 20,000 字）を DB から読まない。
+    #[test]
+    fn round_rows_do_not_read_summary() {
+        let sql = round_rows().build(DbBackend::Postgres).to_string();
+        assert!(!sql.contains(r#""summary""#), "{sql}");
+        for column in [
+            "id",
+            "project_id",
+            "pull_request_id",
+            "round",
+            "carried_by",
+            "created_at",
+            "head_sha",
+        ] {
+            assert!(
+                sql.contains(&format!(r#""{column}""#)),
+                "{column} が無い: {sql}"
+            );
+        }
+    }
 
     /// gate は上から順に最初に当たったもの（仕様 §5）。隣り合う条件が重なる境界を固定する。
     #[test]
