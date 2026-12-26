@@ -8,10 +8,15 @@ import {
   PhTextAa,
 } from '@phosphor-icons/vue';
 import type { components } from '@/generated/api';
+import { codePointLength } from '@/lib/code-points';
 
 export type CustomFieldType = components['schemas']['CustomFieldType'];
 
 export type CustomFieldSelectOption = { label: string; value: string };
+
+// backend の SELECT_OPTIONS_MAX / SELECT_OPTION_TEXT_MAX（payload/src/custom_fields.rs）と同じ値
+const SELECT_OPTIONS_MAX = 200;
+const SELECT_OPTION_TEXT_MAX = 100;
 
 type FieldTypeMeta = { label: string; icon: Component };
 
@@ -67,6 +72,27 @@ export function parseSelectOptions(text: string, existing?: unknown): CustomFiel
     options.push({ label: labelByValue.get(value) ?? value, value });
   }
   return options;
+}
+
+/**
+ * 送る前に分かる選択肢の誤り（空・件数・長さ）。無ければ null。
+ * 文字数は backend と同じコードポイント単位で数える。
+ */
+export function selectOptionsError(options: CustomFieldSelectOption[]): string | null {
+  if (options.length === 0) return '選択肢を1行に1つ以上入力してください';
+  if (options.length > SELECT_OPTIONS_MAX) {
+    return `選択肢は${SELECT_OPTIONS_MAX}件までです`;
+  }
+  for (const [index, { label, value }] of options.entries()) {
+    if (codePointLength(value) > SELECT_OPTION_TEXT_MAX) {
+      return `選択肢は1つ${SELECT_OPTION_TEXT_MAX}文字までです（空行と重複を除いて${index + 1}件目の「${Array.from(value).slice(0, SELECT_OPTION_TEXT_MAX).join('')}…」）`;
+    }
+    // 表示名だけが長い選択肢は、value を保ったまま表示名を縮めれば直る。外させるとタスクの値が切れる
+    if (codePointLength(label) > SELECT_OPTION_TEXT_MAX) {
+      return `選択肢「${value}」の表示名が${SELECT_OPTION_TEXT_MAX}文字を超えています。値はそのままで、表示名を${SELECT_OPTION_TEXT_MAX}文字以内に縮めてください`;
+    }
+  }
+  return null;
 }
 
 /**

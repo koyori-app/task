@@ -40148,7 +40148,14 @@
           "name": {
             "type": "string"
           },
-          "options": {},
+          "options": {
+            "type": ["array", "null"],
+            "items": {
+              "$ref": "#/components/schemas/SelectOption"
+            },
+            "maxItems": 200,
+            "minItems": 1
+          },
           "position": {
             "type": ["integer", "null"],
             "format": "int32"
@@ -40204,7 +40211,8 @@
             "type": ["string", "null"]
           },
           "icon_url": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 2048
           },
           "name": {
             "type": "string"
@@ -44634,6 +44642,23 @@
           }
         }
       },
+      "SelectOption": {
+        "type": "object",
+        "description": "`select` 型の選択肢。`label` / `value` 以外のキーは読み捨てる",
+        "required": ["label", "value"],
+        "properties": {
+          "label": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 100,
+            "minLength": 1
+          }
+        }
+      },
       "ServerError": {
         "type": "object",
         "description": "API 共通のエラー応答ボディ。",
@@ -46376,7 +46401,14 @@
           "name": {
             "type": ["string", "null"]
           },
-          "options": {},
+          "options": {
+            "type": ["array", "null"],
+            "items": {
+              "$ref": "#/components/schemas/SelectOption"
+            },
+            "maxItems": 200,
+            "minItems": 1
+          },
           "position": {
             "type": ["integer", "null"],
             "format": "int32"
@@ -46482,7 +46514,8 @@
             "type": ["string", "null"]
           },
           "icon_url": {
-            "type": ["string", "null"]
+            "type": ["string", "null"],
+            "maxLength": 2048
           },
           "name": {
             "type": ["string", "null"]

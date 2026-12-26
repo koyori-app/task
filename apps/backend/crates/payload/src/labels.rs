@@ -43,6 +43,12 @@ pub struct CreateLabelRequest {
     pub description: String,
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: String,
+    #[validate(
+        length(max = crate::users::IMAGE_URL_MAX_LEN),
+        custom(function = "crate::users::validate_https_url")
+    )]
+    #[schema(max_length = 2048)]
+    // utoipa はリテラルしか受けない。IMAGE_URL_MAX_LEN と同じ値
     pub icon_url: Option<String>,
     #[validate(custom(function = "crate::reactions::validate_emoji"))]
     pub icon_emoji: Option<String>,
@@ -55,6 +61,12 @@ pub struct UpdateLabelRequest {
     pub description: Option<String>,
     #[validate(regex(path = "common::validation::COLOR_REGEX"))]
     pub color: Option<String>,
+    #[validate(
+        length(max = crate::users::IMAGE_URL_MAX_LEN),
+        custom(function = "crate::users::validate_https_url")
+    )]
+    #[schema(max_length = 2048)]
+    // utoipa はリテラルしか受けない。IMAGE_URL_MAX_LEN と同じ値
     pub icon_url: Option<String>,
     #[serde(default)]
     pub clear_icon_url: bool,

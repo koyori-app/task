@@ -361,6 +361,48 @@ describe('CustomFieldsSection', () => {
     ]);
   });
 
+  it.each([
+    { mode: '追加', mutate: createMutateAsync },
+    { mode: '編集', mutate: updateMutateAsync },
+  ])(
+    '$mode(select): 201 件は送信せずエラーを表示し、200 件は送信する',
+    async ({ mode, mutate }) => {
+      const lines = (count: number) => Array.from({ length: count }, (_, i) => `v${i}`).join('\n');
+      mutate.mockResolvedValue({});
+      mountSection();
+      await flushPromises();
+
+      if (mode === '編集') {
+        ariaButton('優先度 を編集').click();
+        await flushPromises();
+      } else {
+        bodyButton('フィールドを追加').click();
+        await flushPromises();
+        await nameInput().setValue('担当');
+        document.body
+          .querySelector<HTMLButtonElement>('dialog[open] button[aria-label^="型"]')!
+          .click();
+        await flushPromises();
+        [...document.body.querySelectorAll<HTMLElement>('dialog[open] [role="option"]')]
+          .find((option) => option.textContent?.trim() === '選択')!
+          .click();
+        await flushPromises();
+      }
+
+      const optionsTextarea = document.body.querySelector<HTMLTextAreaElement>('#optionsText');
+      await new DOMWrapper(optionsTextarea!).setValue(lines(201));
+      await dialogForm().trigger('submit');
+      await flushPromises();
+      expect(mutate).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain('選択肢は200件までです');
+
+      await new DOMWrapper(optionsTextarea!).setValue(lines(200));
+      await dialogForm().trigger('submit');
+      await flushPromises();
+      expect(mutate.mock.calls[0][0].body.options).toHaveLength(200);
+    },
+  );
+
   it('削除: 確認ダイアログを経て DELETE を送る', async () => {
     deleteMutateAsync.mockResolvedValue(undefined);
     mountSection();

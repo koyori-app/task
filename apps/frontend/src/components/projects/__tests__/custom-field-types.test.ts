@@ -3,6 +3,7 @@ import {
   CUSTOM_FIELD_TYPES,
   customFieldTypeMeta,
   parseSelectOptions,
+  selectOptionsError,
   serializeSelectOptions,
 } from '../custom-field-types';
 
@@ -107,5 +108,50 @@ describe('serializeSelectOptions', () => {
     expect(serializeSelectOptions(undefined)).toBe('');
     expect(serializeSelectOptions('高')).toBe('');
     expect(serializeSelectOptions([{ label: '高' }, { value: '中' }])).toBe('中');
+  });
+});
+
+describe('selectOptionsError', () => {
+  const numbered = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ label: `L${i}`, value: `v${i}` }));
+
+  it('空なら入力を促す文言を返す', () => {
+    expect(selectOptionsError([])).toBe('選択肢を1行に1つ以上入力してください');
+  });
+
+  it('200 件までは通し、201 件は件数の文言を返す', () => {
+    expect(selectOptionsError(numbered(200))).toBeNull();
+    expect(selectOptionsError(numbered(201))).toBe('選択肢は200件までです');
+  });
+
+  it('100 文字までは通し、101 文字は該当する選択肢の先頭 100 文字を添えて返す', () => {
+    // 21 文字目以降だけが違う 2 行を、文言で見分けられる
+    const atLimit = `${'あ'.repeat(20)}${'い'.repeat(80)}`;
+    const tooLong = `${'あ'.repeat(20)}${'う'.repeat(81)}`;
+    expect(selectOptionsError(parseSelectOptions(atLimit))).toBeNull();
+    expect(selectOptionsError(parseSelectOptions(`${atLimit}\n${tooLong}`))).toBe(
+      `選択肢は1つ100文字までです（空行と重複を除いて2件目の「${'あ'.repeat(20)}${'う'.repeat(80)}…」）`,
+    );
+  });
+
+  it('先頭 100 文字が同じ長すぎる 2 行は、何件目かで見分けられる', () => {
+    const prefix = 'あ'.repeat(100);
+    const message = (text: string) => selectOptionsError(parseSelectOptions(text));
+    expect(message(`高\n\n高\n${prefix}A\n低\n${prefix}B`)).toContain('2件目の');
+    expect(message(`高\n\n高\n低\n${prefix}B\n${prefix}A`)).toContain('3件目の');
+  });
+
+  it('文字数はコードポイントで数える（絵文字を 2 と数えない）', () => {
+    expect(selectOptionsError(parseSelectOptions('😀'.repeat(100)))).toBeNull();
+    expect(selectOptionsError(parseSelectOptions('😀'.repeat(101)))).toBe(
+      `選択肢は1つ100文字までです（空行と重複を除いて1件目の「${'😀'.repeat(100)}…」）`,
+    );
+  });
+
+  it('既存から引き継いだ label が 101 文字なら、行に見えている value を添えて返す', () => {
+    const existing = [{ label: 'あ'.repeat(101), value: 'high' }];
+    expect(selectOptionsError(parseSelectOptions('high\nlow', existing))).toBe(
+      '選択肢「high」の表示名が100文字を超えています。値はそのままで、表示名を100文字以内に縮めてください',
+    );
   });
 });

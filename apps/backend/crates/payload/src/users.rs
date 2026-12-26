@@ -126,13 +126,16 @@ impl From<entity::users::Model> for UserResponse {
     }
 }
 
-/// アバター URL は `<img src>` に流し込むため、HTTPS だけ通す。
-fn validate_avatar_url(value: &str) -> Result<(), ValidationError> {
+/// `<img src>` に流し込む URL の上限（文字数）
+pub(crate) const IMAGE_URL_MAX_LEN: u64 = 2048;
+
+/// `<img src>` に流し込む URL は HTTPS だけ通す。
+pub(crate) fn validate_https_url(value: &str) -> Result<(), ValidationError> {
     let lowered = value.to_ascii_lowercase();
     if lowered.starts_with("https://") {
         Ok(())
     } else {
-        Err(ValidationError::new("avatar_url_scheme"))
+        Err(ValidationError::new("https_url_scheme"))
     }
 }
 
@@ -157,7 +160,7 @@ pub struct UpdateProfileRequest {
     pub username: Option<String>,
     #[validate(length(max = 1000))]
     pub bio: Option<String>,
-    #[validate(length(max = 2048), custom(function = "validate_avatar_url"))]
+    #[validate(length(max = IMAGE_URL_MAX_LEN), custom(function = "validate_https_url"))]
     pub avatar_url: Option<String>,
     #[serde(default)]
     pub clear_avatar_url: bool,
