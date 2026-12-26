@@ -1100,12 +1100,29 @@ async fn sweep_for_a_project_leaves_other_projects_deliveries() {
 }
 
 async fn link_discord(db: &sea_orm::DatabaseConnection, user_id: Uuid, discord_id: &str) {
+    link_account(
+        db,
+        user_id,
+        "discord",
+        discord_id,
+        &format!("u_{discord_id}"),
+    )
+    .await;
+}
+
+async fn link_account(
+    db: &sea_orm::DatabaseConnection,
+    user_id: Uuid,
+    provider: &str,
+    provider_user_id: &str,
+    login: &str,
+) {
     let now = chrono::Utc::now().into();
     entity::oauth_connections::ActiveModel {
         id: Set(Uuid::new_v4()),
         user_id: Set(user_id),
-        provider: Set("discord".into()),
-        provider_user_id: Set(discord_id.into()),
+        provider: Set(provider.into()),
+        provider_user_id: Set(provider_user_id.into()),
         provider_email: Set(None),
         instance_url: Set(None),
         access_token_enc: Set(None),
@@ -1113,11 +1130,11 @@ async fn link_discord(db: &sea_orm::DatabaseConnection, user_id: Uuid, discord_i
         token_expires_at: Set(None),
         created_at: Set(now),
         updated_at: Set(now),
-        provider_login: Set(Some(format!("u_{discord_id}"))),
+        provider_login: Set(Some(login.into())),
     }
     .insert(db)
     .await
-    .expect("insert discord connection");
+    .expect("insert oauth connection");
 }
 
 /// レビューイベントの Discord Webhook は、連携済みで通知設定の `discord_mention` が有効な
@@ -1843,4 +1860,831 @@ async fn a_late_result_does_not_clear_a_newer_webhook_lease() {
     assert_eq!(newer.await.expect("newer task").expect("newer sweep"), 1);
     assert!(fx.deliveries(id).await[0].delivered_at.is_some());
     assert!(webhook_lease(&fx, id).await.is_none());
+}
+
+/// レビュー待ちの通知（TASK-821）。基準版では未知の値として 400 になるよう、定数ではなく値で書く
+const READY: &str = "review.ready_for_recheck";
+const CHANGED: &str = "review.finding_changed";
+
+impl Fixture {
+    /// レビューを読み書きする PAT。操作者を切り替えるたびにログインし直さずに済ませる
+    async fn review_token(&self, user_id: Uuid) -> String {
+        self.app
+            .insert_pat(
+                user_id,
+                self.tenant_id,
+                vec![Scope::ReadReview, Scope::WriteReview, Scope::ReadProject],
+                None,
+            )
+            .await
+    }
+
+    async fn add_project_member(&self) -> crate::common::TestUser {
+        let user = self.app.insert_user_default().await;
+        crate::common::ensure_tenant_member_for_project(
+            &self.app.state.db,
+            self.project_id,
+            user.id,
+        )
+        .await;
+        let added = self
+            .app
+            .post_json_with_session(
+                &format!(
+                    "/v1/tenants/{}/projects/{}/members",
+                    self.tenant_id, self.project_id
+                ),
+                serde_json::json!({"user_id": user.id, "role": "Member"}),
+            )
+            .await;
+        assert_eq!(added.status(), StatusCode::CREATED);
+        user
+    }
+
+    async fn submit_round_in(
+        &self,
+        project_id: Uuid,
+        token: &str,
+        pr: i32,
+        severities: &[&str],
+    ) -> (Uuid, Vec<Uuid>) {
+        let findings: Vec<_> = severities
+            .iter()
+            .map(|s| serde_json::json!({"severity": s, "title": "指摘", "body": "根拠"}))
+            .collect();
+        let res = self
+            .app
+            .post_json_with_bearer(
+                &format!(
+                    "/v1/tenants/{}/projects/{project_id}/reviews",
+                    self.tenant_id
+                ),
+                serde_json::json!({
+                    "pr_number": pr,
+                    "head_sha": "60cdd7795f94fa4e4148ce996c2efb4c363e3f5e",
+                    "summary": "総評",
+                    "findings": findings,
+                }),
+                token,
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body: serde_json::Value = res.json().await.expect("json");
+        let review_id: Uuid = body["id"].as_str().expect("id").parse().expect("uuid");
+        // 応答の並びに頼らず、起票した重大度の順に ID を返す
+        let mut rows = body["findings"].as_array().expect("findings").clone();
+        let ids = severities
+            .iter()
+            .map(|severity| {
+                let at = rows
+                    .iter()
+                    .position(|f| f["severity"] == *severity)
+                    .expect("finding");
+                let id = rows.remove(at)["id"].as_str().expect("id").to_string();
+                id.parse().expect("uuid")
+            })
+            .collect();
+        (review_id, ids)
+    }
+
+    async fn submit_round(&self, token: &str, pr: i32, severities: &[&str]) -> (Uuid, Vec<Uuid>) {
+        self.submit_round_in(self.project_id, token, pr, severities)
+            .await
+    }
+
+    async fn patch_finding_in(
+        &self,
+        project_id: Uuid,
+        token: &str,
+        finding: Uuid,
+        state: &str,
+    ) -> StatusCode {
+        self.app
+            .patch_json_with_bearer(
+                &format!(
+                    "/v1/tenants/{}/projects/{project_id}/review-findings/{finding}",
+                    self.tenant_id
+                ),
+                serde_json::json!({"state": state}),
+                token,
+            )
+            .await
+            .status()
+    }
+
+    async fn patch_finding(&self, token: &str, finding: Uuid, state: &str) -> StatusCode {
+        self.patch_finding_in(self.project_id, token, finding, state)
+            .await
+    }
+
+    async fn set_finding(&self, token: &str, finding: Uuid, state: &str) {
+        assert_eq!(
+            self.patch_finding(token, finding, state).await,
+            StatusCode::OK,
+            "{state}"
+        );
+    }
+
+    /// 送信先に積まれた配信の `fixed_count`（積まれた順）
+    async fn fixed_counts(&self, webhook_id: Uuid) -> Vec<i64> {
+        self.deliveries(webhook_id)
+            .await
+            .iter()
+            .map(|d| {
+                assert_eq!(d.event, READY);
+                d.payload["fixed_count"].as_i64().expect("fixed_count")
+            })
+            .collect()
+    }
+}
+
+/// 通知のタイミングは送信先ごとに選べ、両方式の同時指定は拒む。変えられるのは管理者だけ。
+#[tokio::test]
+async fn ready_for_recheck_subscription_round_trips_and_excludes_finding_changed() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    let url = "https://203.0.113.10/hook";
+    let id = fx
+        .create_webhook(url, &["task.created", READY], "json")
+        .await;
+    let path = format!("{}/{id}", fx.webhooks_path());
+
+    let expect_events = async |fx: &Fixture, events: serde_json::Value| {
+        let listed: serde_json::Value = fx
+            .app
+            .get_with_session(&fx.webhooks_path())
+            .await
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(listed.as_array().expect("array").len(), 1);
+        assert_eq!(listed[0]["events"], events);
+    };
+    expect_events(&fx, serde_json::json!(["task.created", READY])).await;
+
+    // events を省いた更新では変わらない
+    let res = fx
+        .app
+        .put_json_with_session(&path, serde_json::json!({"is_active": false}))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    expect_events(&fx, serde_json::json!(["task.created", READY])).await;
+
+    for events in [
+        serde_json::json!([CHANGED, READY]),
+        serde_json::json!([]),
+        serde_json::json!(["review.unknown"]),
+    ] {
+        let res = fx
+            .app
+            .put_json_with_session(&path, serde_json::json!({"events": events}))
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{events}");
+        let res = fx
+            .app
+            .post_json_with_session(
+                &fx.webhooks_path(),
+                serde_json::json!({"url": url, "secret": SECRET, "events": events}),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{events}");
+        expect_events(&fx, serde_json::json!(["task.created", READY])).await;
+    }
+
+    let only_changed = serde_json::json!({"events": [CHANGED]});
+    fx.login(&member).await;
+    let res = fx
+        .app
+        .put_json_with_session(&path, only_changed.clone())
+        .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    expect_events(&fx, serde_json::json!(["task.created", READY])).await;
+
+    fx.login(&owner).await;
+    let res = fx.app.put_json_with_session(&path, only_changed).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    expect_events(&fx, serde_json::json!([CHANGED])).await;
+    let res = fx
+        .app
+        .put_json_with_session(&path, serde_json::json!({"events": [READY]}))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    expect_events(&fx, serde_json::json!([READY])).await;
+}
+
+/// 同じ PR の全ラウンドの未対応がなくなったときだけ 1 行積み、差し戻しの後は再び積む。
+/// 従来の購読とアプリ内通知は遷移ごとのまま。
+#[tokio::test]
+async fn ready_for_recheck_fires_once_when_no_finding_of_the_pr_is_left() {
+    let fx = setup().await;
+    let reviewer = fx.review_token(fx.owner.id).await;
+    let developer = fx.review_token(fx.member.id).await;
+    let url = "https://203.0.113.10/hook";
+    let changed = fx.create_webhook(url, &[CHANGED], "json").await;
+    let ready = fx.create_webhook(url, &[READY], "json").await;
+    let ready_discord = fx
+        .create_webhook(url, &["comment.created", READY], "discord")
+        .await;
+    let unrelated = fx.create_webhook(url, &["task.created"], "json").await;
+    let stopped = fx.create_webhook(url, &[READY], "json").await;
+    let res = fx
+        .app
+        .put_json_with_session(
+            &format!("{}/{stopped}", fx.webhooks_path()),
+            serde_json::json!({"is_active": false}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let (_, r1) = fx.submit_round(&reviewer, 618, &["high"]).await;
+    let (r2_id, r2) = fx.submit_round(&reviewer, 618, &["nit"]).await;
+    let (high, nit) = (r1[0], r2[0]);
+    assert!(fx.deliveries(ready).await.is_empty(), "起票では積まない");
+
+    let steps = [
+        (&developer, high, "fixing", 0),
+        (&developer, high, "fixed", 0),
+        (&developer, nit, "fixed", 1),
+        (&reviewer, high, "verified", 1),
+        (&reviewer, nit, "open", 1),
+        (&developer, nit, "fixed", 2),
+    ];
+    for (done, (token, finding, state, expected)) in steps.into_iter().enumerate() {
+        fx.set_finding(token, finding, state).await;
+        assert_eq!(fx.deliveries(ready).await.len(), expected, "{done} {state}");
+        assert_eq!(fx.deliveries(changed).await.len(), done + 1, "{state}");
+    }
+    assert_eq!(fx.fixed_counts(ready).await, [2, 1]);
+    assert_eq!(fx.fixed_counts(ready_discord).await, [2, 1]);
+    assert!(fx.deliveries(unrelated).await.is_empty());
+    assert!(fx.deliveries(stopped).await.is_empty());
+
+    let first = fx.deliveries(ready).await.remove(0);
+    assert_eq!(first.actor_id, Some(fx.member.id));
+    let mut payload = first.payload;
+    let common = payload.as_object_mut().expect("object");
+    assert!(common.remove("timestamp").is_some_and(|t| t.is_string()));
+    assert_eq!(common.remove("project").expect("project")["name"], {
+        entity::projects::Entity::find_by_id(fx.project_id)
+            .one(&fx.app.state.db)
+            .await
+            .expect("project")
+            .expect("project")
+            .name
+    });
+    assert_eq!(
+        common.remove("actor").expect("actor")["id"],
+        fx.member.id.to_string()
+    );
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "event": READY,
+            "project_id": fx.project_id,
+            "review_id": r2_id,
+            "round": 2,
+            "repo": "",
+            "pr_number": 618,
+            "fixed_count": 2,
+        }),
+        "指摘 1 件の中身は載せない"
+    );
+
+    let notified = entity::notifications::Entity::find()
+        .filter(entity::notifications::Column::UserId.eq(fx.owner.id))
+        .filter(entity::notifications::Column::NotificationType.eq("review_finding_changed"))
+        .all(&fx.app.state.db)
+        .await
+        .expect("notifications");
+    assert_eq!(
+        notified.len(),
+        4,
+        "アプリ内通知は修正側の遷移ごとに届いたまま"
+    );
+}
+
+/// 集計は同じ PR だけを見る。別の PR・同じ番号の別リポジトリ・別プロジェクトは混ざらず、
+/// 引き継いだ写しは引き継ぎ先に数える。
+#[tokio::test]
+async fn ready_for_recheck_counts_only_the_same_pull_request() {
+    let fx = setup().await;
+    let reviewer = fx.review_token(fx.owner.id).await;
+    let developer = fx.review_token(fx.member.id).await;
+    let url = "https://203.0.113.10/hook";
+    let ready = fx.create_webhook(url, &[READY], "json").await;
+    let other_project = crate::common::insert_extra_project(&fx.app, fx.tenant_id).await;
+    let res = fx
+        .app
+        .post_json_with_session(
+            &format!(
+                "/v1/tenants/{}/projects/{other_project}/webhooks",
+                fx.tenant_id
+            ),
+            serde_json::json!({"url": url, "secret": SECRET, "events": [READY]}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let other_hook: Uuid = res.json::<serde_json::Value>().await.expect("json")["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid");
+
+    // 別の PR と別プロジェクトの同じ番号に未対応が残っていても、この PR だけで決まる
+    let (_, target) = fx.submit_round(&reviewer, 700, &["high"]).await;
+    fx.submit_round(&reviewer, 701, &["high"]).await;
+    fx.submit_round_in(other_project, &reviewer, 700, &["high"])
+        .await;
+    fx.set_finding(&developer, target[0], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, [1]);
+    assert!(fx.deliveries(other_hook).await.is_empty());
+
+    // 引き継いだ写し（fixed 1 件・open 1 件）は、引き継ぎ先の集計に入る
+    let (_, source) = fx.submit_round(&reviewer, 710, &["high", "nit"]).await;
+    fx.set_finding(&developer, source[0], "fixed").await;
+    let carried = fx
+        .app
+        .post_json_with_bearer(
+            &format!(
+                "/v1/tenants/{}/projects/{}/reviews/carry-over",
+                fx.tenant_id, fx.project_id
+            ),
+            serde_json::json!({"from_pr_number": 710, "from_repo": null, "to_pr_number": 711}),
+            &reviewer,
+        )
+        .await;
+    assert_eq!(carried.status(), StatusCode::CREATED);
+    assert_eq!(
+        fx.fixed_counts(ready).await,
+        [1],
+        "引き継ぎだけでは積まない"
+    );
+    let copy = entity::review_findings::Entity::find()
+        .filter(entity::review_findings::Column::CarriedFromFindingId.eq(source[1]))
+        .one(&fx.app.state.db)
+        .await
+        .expect("copy")
+        .expect("copy");
+    fx.set_finding(&developer, copy.id, "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, [1, 2]);
+    assert_eq!(fx.deliveries(ready).await[1].payload["pr_number"], 711);
+
+    // 連携先を付けると同じ番号でも別の PR になる。連携前のラウンドの未対応は数えない
+    let (_, before_link) = fx.submit_round(&reviewer, 720, &["high"]).await;
+    crate::common::insert_github_integration(
+        &fx.app.state.db,
+        fx.project_id,
+        crate::common::unique_installation_id(),
+        "acme",
+        "app",
+        fx.owner.id,
+    )
+    .await;
+    let (_, after_link) = fx.submit_round(&reviewer, 720, &["high"]).await;
+    fx.set_finding(&developer, after_link[0], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, [1, 2, 1]);
+    assert_eq!(fx.deliveries(ready).await[2].payload["repo"], "acme/app");
+    fx.set_finding(&developer, before_link[0], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, [1, 2, 1, 1]);
+    assert_eq!(fx.deliveries(ready).await[3].payload["repo"], "");
+}
+
+/// 最後の未対応が繰り延べ・取り下げでも、確認待ちの修正が残るときだけ積む。
+/// 起票・内容の直し・拒まれた遷移では積まない。
+#[tokio::test]
+async fn ready_for_recheck_needs_a_fix_waiting_for_confirmation() {
+    let fx = setup().await;
+    let reviewer = fx.review_token(fx.owner.id).await;
+    let developer = fx.review_token(fx.member.id).await;
+    let ready = fx
+        .create_webhook("https://203.0.113.10/hook", &[READY], "json")
+        .await;
+
+    let mut expected = Vec::new();
+    for (pr, last) in [(800, "deferred"), (801, "rejected")] {
+        let (_, findings) = fx.submit_round(&reviewer, pr, &["high", "nit"]).await;
+        fx.set_finding(&developer, findings[0], "fixed").await;
+        assert_eq!(fx.fixed_counts(ready).await, expected);
+        fx.set_finding(&reviewer, findings[1], last).await;
+        expected.push(1);
+        assert_eq!(fx.fixed_counts(ready).await, expected, "{last}");
+    }
+
+    // 確認待ちの修正が 1 件も無ければ、再レビューするものが無い
+    for (pr, last) in [(810, "deferred"), (811, "rejected")] {
+        let (_, only) = fx.submit_round(&reviewer, pr, &["nit"]).await;
+        fx.set_finding(&reviewer, only[0], last).await;
+        let (_, findings) = fx.submit_round(&reviewer, pr + 10, &["high", "nit"]).await;
+        fx.set_finding(&developer, findings[0], "fixed").await;
+        fx.set_finding(&reviewer, findings[0], "verified").await;
+        fx.set_finding(&reviewer, findings[1], last).await;
+        assert_eq!(fx.fixed_counts(ready).await, expected, "{last}");
+    }
+
+    // 着手の取り消しは未対応のまま
+    let (_, findings) = fx.submit_round(&reviewer, 830, &["high", "low"]).await;
+    fx.set_finding(&developer, findings[0], "fixed").await;
+    fx.set_finding(&developer, findings[1], "fixing").await;
+    fx.set_finding(&developer, findings[1], "open").await;
+    fx.submit_round(&reviewer, 830, &[]).await;
+    let edited = fx
+        .app
+        .patch_json_with_bearer(
+            &format!(
+                "/v1/tenants/{}/projects/{}/review-findings/{}/content",
+                fx.tenant_id, fx.project_id, findings[1]
+            ),
+            serde_json::json!({"title": "直した題"}),
+            &reviewer,
+        )
+        .await;
+    assert_eq!(edited.status(), StatusCode::OK);
+    assert_eq!(fx.fixed_counts(ready).await, expected);
+
+    // 拒まれた遷移では積まない
+    let other = crate::common::insert_extra_project(&fx.app, fx.tenant_id).await;
+    assert_eq!(
+        fx.patch_finding(&developer, findings[0], "verified").await,
+        StatusCode::FORBIDDEN,
+        "修正した本人は確認できない"
+    );
+    assert_eq!(
+        fx.patch_finding(&developer, findings[1], "verified").await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fx.patch_finding_in(other, &reviewer, findings[1], "fixed")
+            .await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(fx.fixed_counts(ready).await, expected);
+
+    // 後から起票した未対応も含めて待つ
+    let (_, later) = fx.submit_round(&reviewer, 830, &["medium"]).await;
+    fx.set_finding(&developer, findings[1], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, expected);
+    fx.set_finding(&developer, later[0], "fixed").await;
+    expected.push(3);
+    assert_eq!(fx.fixed_counts(ready).await, expected);
+}
+
+/// 指摘の追加と遷移を PR 単位で直列にするロックを外から持つ
+async fn hold_review_lock(
+    db: &sea_orm::DatabaseConnection,
+    review_id: Uuid,
+) -> (sea_orm::DatabaseTransaction, String) {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    let pull_request_id = entity::reviews::Entity::find_by_id(review_id)
+        .one(db)
+        .await
+        .expect("review")
+        .expect("review")
+        .pull_request_id
+        .to_string();
+    let holder = db.begin().await.expect("begin");
+    holder
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(821, hashtext($1))",
+            [pull_request_id.clone().into()],
+        ))
+        .await
+        .expect("lock");
+    (holder, pull_request_id)
+}
+
+/// そのロックの待ち手が `expected` 本になるまで待つ
+async fn wait_for_review_lock_waiters(
+    db: &sea_orm::DatabaseConnection,
+    pull_request_id: &str,
+    expected: i64,
+) -> Result<(), tokio::time::error::Elapsed> {
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS n FROM pg_locks WHERE locktype = 'advisory' \
+                     AND NOT granted AND classid = 821 \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                     AND objid::bigint = (hashtext($1)::bigint & 4294967295)",
+                    [pull_request_id.into()],
+                ))
+                .await
+                .expect("pg_locks")
+                .expect("row")
+                .try_get("", "n")
+                .expect("n");
+            if waiting == expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+}
+
+/// 残り 2 件が同時に直っても、後から確定した側だけが 1 行積む。
+/// PR 単位のロックを外から持ち、両方が待っていることを確かめてから放す。
+#[tokio::test]
+async fn concurrent_last_fixes_enqueue_ready_for_recheck_once() {
+    let fx = setup().await;
+    let reviewer = fx.review_token(fx.owner.id).await;
+    let developer = fx.review_token(fx.member.id).await;
+    let ready = fx
+        .create_webhook("https://203.0.113.10/hook", &[READY], "json")
+        .await;
+    let (review_id, findings) = fx.submit_round(&reviewer, 900, &["high", "nit"]).await;
+    let db = &fx.app.state.db;
+
+    let (holder, pull_request_id) = hold_review_lock(db, review_id).await;
+    let (a, b, waited) = tokio::join!(
+        fx.patch_finding(&developer, findings[0], "fixed"),
+        fx.patch_finding(&developer, findings[1], "fixed"),
+        async {
+            let waited = wait_for_review_lock_waiters(db, &pull_request_id, 2).await;
+            holder.rollback().await.expect("release");
+            waited
+        }
+    );
+    waited.expect("2 件とも PR 単位のロックを待つ");
+    assert_eq!((a, b), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(fx.fixed_counts(ready).await, [2]);
+
+    // 同じ指摘への競合は、行のロックと遷移表で 1 件だけ通る
+    let (_, single) = fx.submit_round(&reviewer, 901, &["high"]).await;
+    let (a, b) = tokio::join!(
+        fx.patch_finding(&developer, single[0], "fixed"),
+        fx.patch_finding(&developer, single[0], "fixed")
+    );
+    let mut statuses = [a, b];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    assert_eq!(fx.fixed_counts(ready).await, [2, 1]);
+}
+
+/// 先に確定する起票の指摘は、重なった最後の修正の集計に入る（未対応が残るので積まない）。
+#[tokio::test]
+async fn round_submitted_before_the_last_fix_keeps_ready_for_recheck_waiting() {
+    let fx = setup().await;
+    let reviewer = fx.review_token(fx.owner.id).await;
+    let developer = fx.review_token(fx.member.id).await;
+    let ready = fx
+        .create_webhook("https://203.0.113.10/hook", &[READY], "json")
+        .await;
+    let (review_id, findings) = fx.submit_round(&reviewer, 902, &["high"]).await;
+    let db = &fx.app.state.db;
+
+    let (holder, pull_request_id) = hold_review_lock(db, review_id).await;
+    let ((_, later), fixed, waited) = tokio::join!(
+        fx.submit_round(&reviewer, 902, &["low"]),
+        async {
+            // 起票が先に待ち行列へ入ってから直す（ロックは待った順に渡る）
+            wait_for_review_lock_waiters(db, &pull_request_id, 1).await?;
+            Ok::<_, tokio::time::error::Elapsed>(
+                fx.patch_finding(&developer, findings[0], "fixed").await,
+            )
+        },
+        async {
+            let waited = wait_for_review_lock_waiters(db, &pull_request_id, 2).await;
+            holder.rollback().await.expect("release");
+            waited
+        }
+    );
+    waited.expect("起票と遷移が PR 単位のロックを待つ");
+    assert_eq!(fixed.expect("起票が先に待つ"), StatusCode::OK);
+    assert!(fx.deliveries(ready).await.is_empty());
+    fx.set_finding(&developer, later[0], "fixed").await;
+    assert_eq!(fx.fixed_counts(ready).await, [2]);
+}
+
+/// 配信の登録に失敗したら、指摘の状態・履歴・両方式の配信がまとめて巻き戻り、やり直せる。
+#[tokio::test]
+async fn ready_for_recheck_enqueue_failure_rolls_back_the_transition() {
+    use sea_orm::ConnectionTrait;
+    let fx = setup().await;
+    let reviewer = fx.review_token(fx.owner.id).await;
+    let developer = fx.review_token(fx.member.id).await;
+    let url = "https://203.0.113.10/hook";
+    let changed = fx.create_webhook(url, &[CHANGED], "json").await;
+    let ready = fx.create_webhook(url, &[READY], "json").await;
+    let (_, findings) = fx.submit_round(&reviewer, 910, &["high"]).await;
+    let db = &fx.app.state.db;
+    let history = async || {
+        entity::review_finding_transitions::Entity::find()
+            .filter(entity::review_finding_transitions::Column::FindingId.eq(findings[0]))
+            .all(db)
+            .await
+            .expect("transitions")
+            .len()
+    };
+    let before = history().await;
+
+    db.execute_unprepared(&format!(
+        "ALTER TABLE webhook_deliveries ADD CONSTRAINT tmp_task_821 \
+         CHECK (event <> 'review.ready_for_recheck' OR webhook_id <> '{ready}') NOT VALID"
+    ))
+    .await
+    .expect("add constraint");
+    let failed = fx.patch_finding(&developer, findings[0], "fixed").await;
+    db.execute_unprepared("ALTER TABLE webhook_deliveries DROP CONSTRAINT tmp_task_821")
+        .await
+        .expect("drop constraint");
+
+    assert_eq!(failed, StatusCode::INTERNAL_SERVER_ERROR);
+    let finding = entity::review_findings::Entity::find_by_id(findings[0])
+        .one(db)
+        .await
+        .expect("finding")
+        .expect("finding");
+    assert_eq!(finding.state, entity::review_findings::FindingState::Open);
+    assert_eq!(history().await, before);
+    assert!(fx.deliveries(changed).await.is_empty());
+    assert!(fx.deliveries(ready).await.is_empty());
+
+    fx.set_finding(&developer, findings[0], "fixed").await;
+    assert_eq!(history().await, before + 1);
+    assert_eq!(fx.deliveries(changed).await.len(), 1);
+    assert_eq!(fx.fixed_counts(ready).await, [1]);
+}
+
+/// Discord はラウンドの作成者だけをメンションする（操作者・途中の修正者・PR の作者・起票だけの
+/// 購読者・メンションを切った作成者には付けない）。JSON には Discord の ID を出さない。積んだ後に購読を変えても、再試行と手動再送は元の event で届く。
+#[tokio::test]
+async fn ready_for_recheck_is_delivered_to_discord_and_json() {
+    let mut fx = setup().await;
+    let (owner, member) = (fx.owner.clone(), fx.member.clone());
+    let subscriber = fx.add_project_member().await;
+    let muted = fx.add_project_member().await;
+    let fixer = fx.add_project_member().await;
+    let author = fx.add_project_member().await;
+    let discord_id =
+        |prefix: u32| format!("{prefix}{:08}", Uuid::new_v4().as_fields().0 % 100_000_000);
+    let owner_discord = discord_id(444_444_444);
+    let others = [&member, &subscriber, &muted, &fixer, &author]
+        .map(|user| (user.id, discord_id(555_555_555)));
+    link_discord(&fx.app.state.db, owner.id, &owner_discord).await;
+    for (user_id, id) in &others {
+        link_discord(&fx.app.state.db, *user_id, id).await;
+    }
+    let settings_path = format!("/v1/users/me/notification-settings/{}", fx.project_id);
+    for (user, events, mention) in [
+        (&subscriber, "review_round_any", true),
+        (&muted, "review_finding_changed", false),
+    ] {
+        fx.login(user).await;
+        let res = fx
+            .app
+            .put_json_with_session(
+                &settings_path,
+                serde_json::json!({
+                    "email_events": [],
+                    "in_app_events": [events],
+                    "discord_mention": mention,
+                }),
+            )
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+    fx.login(&owner).await;
+
+    let discord_server = mock_server(204).await;
+    let json_server = MockServer::start().await;
+    // 1 回目だけ失敗させ、再試行の本文も見る
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&json_server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .with_priority(10)
+        .mount(&json_server)
+        .await;
+    fx.create_webhook(&discord_server.uri(), &[READY], "discord")
+        .await;
+    let json_hook = fx
+        .create_webhook(&json_server.uri(), &[READY], "json")
+        .await;
+
+    let reviewer = fx.review_token(owner.id).await;
+    let muted_reviewer = fx.review_token(muted.id).await;
+    let developer = fx.review_token(member.id).await;
+    let (review_id, r1) = fx.submit_round(&reviewer, 618, &["high", "low"]).await;
+    let (_, r2) = fx.submit_round(&muted_reviewer, 618, &["nit"]).await;
+    let db = &fx.app.state.db;
+    let author_login = format!("author-{}", author.id.simple());
+    link_account(
+        db,
+        author.id,
+        "github",
+        &format!("gh-{}", author.id),
+        &author_login,
+    )
+    .await;
+    let review = entity::reviews::Entity::find_by_id(review_id)
+        .one(db)
+        .await
+        .expect("review")
+        .expect("review");
+    entity::forge_pull_requests::ActiveModel {
+        id: Set(review.pull_request_id),
+        author_handle: Set(author_login),
+        ..Default::default()
+    }
+    .update(db)
+    .await
+    .expect("set author");
+    // 対照: 指摘ごとの通知では、修正者も PR の作者も関係者に入る
+    fx.set_finding(&fx.review_token(fixer.id).await, r1[0], "fixed")
+        .await;
+    let participants = service::reviews::review_participants(db, &review)
+        .await
+        .expect("participants");
+    assert!(participants.contains(&fixer.id) && participants.contains(&author.id));
+    for finding in [r1[1], r2[0]] {
+        fx.set_finding(&developer, finding, "fixed").await;
+    }
+    let sweep = async |fx: &Fixture| {
+        job::webhook_delivery::send_pending_for_project(&job_state(&fx.app), fx.project_id)
+            .await
+            .expect("sweep")
+    };
+    sweep(&fx).await;
+
+    let requests = discord_server.received_requests().await.expect("discord");
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("json");
+    assert_eq!(
+        body["content"],
+        format!("<@{owner_discord}> [Koyori] PR #618 が再レビュー待ちです")
+    );
+    assert_eq!(
+        body["allowed_mentions"],
+        serde_json::json!({"parse": [], "users": [owner_discord]})
+    );
+    assert_eq!(body["embeds"][0]["title"], "再レビュー待ち");
+    assert_eq!(
+        body["embeds"][0]["description"],
+        "未対応の指摘がなくなりました。修正済みの 3 件を確認してください。"
+    );
+
+    // 積んだ後に購読を変えても、再試行は積んだときの event のまま
+    let res = fx
+        .app
+        .put_json_with_session(
+            &format!("{}/{json_hook}", fx.webhooks_path()),
+            serde_json::json!({"events": [CHANGED]}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let failed = fx.deliveries(json_hook).await.remove(0);
+    assert_eq!((failed.attempt, failed.status_code), (1, Some(500)));
+    let (delivery_id, stored) = (failed.id, failed.payload.clone());
+    let mut due: webhook_deliveries::ActiveModel = failed.into();
+    due.next_attempt_at = Set(Some(chrono::Utc::now().into()));
+    due.update(&fx.app.state.db).await.expect("make due");
+    sweep(&fx).await;
+    let res = fx
+        .app
+        .post_json_with_session(
+            &format!(
+                "{}/{json_hook}/deliveries/{delivery_id}/redeliver",
+                fx.webhooks_path()
+            ),
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::CREATED);
+    sweep(&fx).await;
+
+    let rows = fx.deliveries(json_hook).await;
+    assert_eq!(rows.len(), 2, "手動再送は別の行");
+    assert!(
+        rows.iter().all(|row| {
+            row.event == READY && row.payload == stored && row.delivered_at.is_some()
+        })
+    );
+    let requests = json_server.received_requests().await.expect("json");
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.headers["x-task-event"], READY);
+        assert_eq!(
+            request.headers["x-task-signature"],
+            service::webhooks::sign(SECRET, &request.body).as_str()
+        );
+        let body: serde_json::Value = serde_json::from_slice(&request.body).expect("json");
+        assert_eq!(body, stored);
+        assert_eq!(body["event"], READY);
+        assert_eq!(body["fixed_count"], 3);
+        assert_eq!(
+            body["actor"]["id"],
+            member.id.to_string(),
+            "共通の actor は id つきの object"
+        );
+        let raw = body.to_string();
+        assert!(!raw.contains(&owner_discord));
+        assert!(others.iter().all(|(_, id)| !raw.contains(id)));
+    }
 }

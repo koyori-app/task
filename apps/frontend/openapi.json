@@ -40618,7 +40618,7 @@
             "items": {
               "type": "string"
             },
-            "description": "購読するイベント（1 つ以上）"
+            "description": "購読するイベント（1 つ以上）: `task.created` / `comment.created` / `review.round_created` /\n`review.finding_changed`（指摘の状態が変わるたび）/ `review.ready_for_recheck`（同じ PR の\n未対応の指摘がなくなり、修正済みの確認を待つとき）。最後の 2 つは同時に指定できない"
           },
           "format": {
             "oneOf": [
@@ -46915,7 +46915,8 @@
             "type": ["array", "null"],
             "items": {
               "type": "string"
-            }
+            },
+            "description": "購読するイベント。使える値と、同時に指定できない組は作成と同じ"
           },
           "format": {
             "oneOf": [

@@ -397,7 +397,7 @@ PR 単位の読み取りの規則は次のとおりである。
 - PR 番号は 1 以上の整数として検証する。実在確認まではしない。要約コメントの投稿時に判明し、投稿失敗は起票を巻き戻さない
 - 状態遷移後も要約更新ジョブを投入する
 - 起票と状態遷移は in-app 通知を作る（起票・遷移と同じトランザクション）。受信者の規則は[通知・ウォッチャー](/dev/features/tasks/notifications)に書く
-- 起票と状態遷移は Webhook イベント（`review.round_created` / `review.finding_changed`）も同じトランザクションで積む
+- 起票と状態遷移は Webhook イベント（`review.round_created` / `review.finding_changed`）も同じトランザクションで積む。同じ PR の未対応（`open` / `fixing`）が 0 件になり `fixed` が残った遷移では、`review.ready_for_recheck` を選んだ送信先にも積む（[Webhook](/dev/features/tasks/webhooks)）
 - 起票の上限は、指摘が 1 ラウンド 200 件、`summary` が 20000 文字、`title` が 1〜200 文字、`body` が 1〜20000 文字、`file` が 1000 文字、`line` が 1 以上である。遷移の `note` は 2000 文字まで
 - 409 は理由を本文（`message`）に入れる。High / Medium の繰り延べ・規則にない遷移・既定ステータスが無いの 3 つと、引き継ぎの 2 つ（元の PR にラウンドが無い、引き継げる指摘が無い）と、`open` でない指摘の直しである。共通の `conflict` だけでは、CLI から使うレビュワーが「直すのか、取り下げるのか」を選べない
 
