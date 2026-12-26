@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
+use common::settings::GitlabIntegrationSettings;
 use forge_gitlab::{AccessLevel, GitlabClient, GitlabError, Project, ProjectRef};
+
+use crate::forge::pull_requests::HostUnavailable;
 
 /// 一覧の 1 ページの件数（GitLab の上限）。
 const PER_PAGE: u32 = 100;
@@ -66,6 +69,69 @@ pub async fn verify_bot_project_access(
     id: i64,
 ) -> Result<Option<Project>, GitlabError> {
     project_at_least(client, id, AccessLevel::DEVELOPER).await
+}
+
+/// MR の作者が今、送り先のプロジェクトで Developer 以上か（group から継いだ役と招待を含む）。
+///
+/// 作者は MR から取り直した利用者の ID で決める（配信は作者以外の操作だと login を持たない）。
+/// MR や作者が見えない・member でない・bot の資格が通らないなら `Ok(false)`、GitLab が一時的に
+/// 答えないなら [`HostUnavailable`]、instance が許可の一覧に無ければ設定の失敗として返す。
+pub async fn merge_request_author_can_write(
+    settings: &GitlabIntegrationSettings,
+    host_url: &str,
+    repo_id: i64,
+    iid: i64,
+) -> Result<bool, anyhow::Error> {
+    let client = super::client::bot_client(settings, host_url)?;
+    let instance = settings
+        .instance(host_url)
+        .ok_or_else(|| anyhow::anyhow!("gitlab instance {host_url} is not in the allowlist"))?;
+    let author_id = match client.merge_request(&ProjectRef::Id(repo_id), iid).await {
+        Ok(mr) => mr.author.id,
+        Err(e) if matches!(e.status(), Some(401 | 403 | 404)) => {
+            tracing::warn!(error = %e, repo_id, iid, "gitlab merge request author is not readable");
+            return Ok(false);
+        }
+        Err(e) => return Err(unavailable(e.to_string(), e.retry_after()).into()),
+    };
+    // shortcut: forge_gitlab のクライアントに member の口が無いので直に呼ぶ。口が足されたらそちらへ移す
+    let res = super::client::http()
+        .get(format!(
+            "{}/api/v4/projects/{repo_id}/members/all/{author_id}",
+            instance.url
+        ))
+        .header("PRIVATE-TOKEN", &instance.bot_token)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|e| unavailable(format!("get gitlab member failed: {e}"), None))?;
+    let status = res.status().as_u16();
+    let retry_after = res
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.trim().parse().ok());
+    match status {
+        200 => {
+            #[derive(serde::Deserialize)]
+            struct Member {
+                access_level: i64,
+            }
+            let member: Member = res
+                .json()
+                .await
+                .map_err(|e| unavailable(format!("decode gitlab member failed: {e}"), None))?;
+            Ok(member.access_level >= AccessLevel::DEVELOPER)
+        }
+        401 | 403 | 404 => Ok(false),
+        _ => Err(unavailable(format!("get gitlab member failed: {status}"), retry_after).into()),
+    }
+}
+
+fn unavailable(reason: String, retry_after_secs: Option<u64>) -> HostUnavailable {
+    HostUnavailable {
+        reason,
+        retry_after: retry_after_secs.map(Duration::from_secs),
+    }
 }
 
 /// 改名の確認で GitLab の答えを待つ上限。受け口の中で呼ぶので、GitLab が Webhook の応答を

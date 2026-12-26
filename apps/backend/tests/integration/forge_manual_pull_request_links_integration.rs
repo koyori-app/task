@@ -839,7 +839,8 @@ async fn a_manual_link_of_an_observed_pull_request_does_not_need_the_permission(
     app.cleanup_user(fx.owner_id).await;
 }
 
-/// 配信を一度も受けていない GitLab の MR でも、同じプロジェクトの MR なら手動リンクで動く（TASK-875）。
+/// 配信を一度も受けていない GitLab の MR でも、同じプロジェクトの MR で作者が今 Developer 以上なら
+/// 手動リンクで動く（TASK-875）。
 #[tokio::test]
 async fn a_manual_link_moves_the_task_for_an_unseen_merge_request_of_the_same_project() {
     let gitlab = GitlabMock::start().await;
@@ -855,7 +856,22 @@ async fn a_manual_link_moves_the_task_for_an_unseen_merge_request_of_the_same_pr
         .expect("query project")
         .expect("project")
         .key;
-    for (number, source_project_id, expected) in [(8, 99, todo), (9, GITLAB_REPO_ID, review)] {
+    // 作者 1 は Developer、作者 2 は Reporter
+    for (author, level) in [(1, 30), (2, 20)] {
+        fx.gitlab
+            .mount_member(
+                GITLAB_REPO_ID,
+                author,
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "access_level": level })),
+            )
+            .await;
+    }
+    for (number, source_project_id, author, expected) in [
+        (8, 99, 1, todo),
+        (10, GITLAB_REPO_ID, 2, todo),
+        (9, GITLAB_REPO_ID, 1, review),
+    ] {
         Mock::given(method("GET"))
             .and(path(fx.merge_request_path(number)))
             .and(header("private-token", GITLAB_BOT_TOKEN))
@@ -867,7 +883,7 @@ async fn a_manual_link_moves_the_task_for_an_unseen_merge_request_of_the_same_pr
                 "sha": "a3f92c1e7b81d4000000000000000000000000aa",
                 "source_branch": "feat/x", "target_branch": "main",
                 "web_url": fx.expected_url(number),
-                "author": { "id": 1, "username": "alice", "name": "Alice" },
+                "author": { "id": author, "username": "alice", "name": "Alice" },
                 "updated_at": "2026-10-01T00:00:00Z", "merged_at": null,
             })))
             .mount(&fx.gitlab.server)

@@ -50,6 +50,18 @@ impl GitlabMock {
         format!("/gitlab/api/v4{rest}")
     }
 
+    /// 利用者のプロジェクトでの今の役（`GET /projects/:id/members/all/:user_id`）を bot に答える。
+    pub async fn mount_member(&self, project_id: i64, user_id: i64, response: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path(self.api(&format!(
+                "/projects/{project_id}/members/all/{user_id}"
+            ))))
+            .and(header("private-token", GITLAB_BOT_TOKEN))
+            .respond_with(response)
+            .mount(&self.server)
+            .await;
+    }
+
     /// `access_level`: 30 = Developer、40 = Maintainer。
     pub fn project_json(&self, id: i64, path_with_namespace: &str, access_level: i64) -> Value {
         let name = path_with_namespace.rsplit('/').next().unwrap_or_default();

@@ -116,7 +116,9 @@ pub async fn link_task_pull_request(
                 false,
                 None,
                 || async { Ok(snapshot) },
-                |login| async move { author_can_write(state, project_id, repo, &login).await },
+                |login| async move {
+                    author_can_write(state, project_id, repo, body.number, &login).await
+                },
             )
             .await;
             match applied {
@@ -182,6 +184,7 @@ async fn author_can_write(
     state: &AppState,
     project_id: Uuid,
     repo: &ForgeRepo,
+    number: i32,
     login: &str,
 ) -> Result<bool, anyhow::Error> {
     if repo.host == service::forge::integration::FORGEJO_HOST {
@@ -189,8 +192,21 @@ async fn author_can_write(
         return Ok(service::forgejo::repositories::author_can_write(&client, repo, login).await?);
     }
     if repo.host == service::forge::integration::GITLAB_HOST {
-        // 同じプロジェクトの MR を作れるのは Developer 以上なので、聞かなくてよい
-        return Ok(true);
+        let gitlab = state
+            .settings
+            .require_gitlab()
+            .map_err(|e| anyhow::anyhow!("gitlab settings are required: {e}"))?;
+        let integration =
+            service::forge::integration::find_gitlab_for_project(&state.db, project_id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("project {project_id} has no gitlab integration"))?;
+        return service::gitlab::projects::merge_request_author_can_write(
+            gitlab,
+            &repo.host_url,
+            integration.repo_id,
+            i64::from(number),
+        )
+        .await;
     }
     service::github::client::author_can_write(
         &state.db,

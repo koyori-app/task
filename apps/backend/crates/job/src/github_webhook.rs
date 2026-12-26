@@ -430,7 +430,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                 let (state, job) = (&state, &job);
                 let (forgejo, gitlab) = (forgejo.as_ref(), gitlab.as_ref());
                 async move {
-                    match author_can_write(state, job, forgejo, gitlab, repo, &login).await {
+                    match author_can_write(state, job, forgejo, gitlab, repo, *number, &login).await {
                         Err(e) if last && e.is::<HostUnavailable>() => {
                             tracing::warn!(
                                 error = %e,
@@ -857,15 +857,25 @@ async fn author_can_write(
     forgejo: Option<&ForgejoIntegration>,
     gitlab: Option<&GitlabIntegration>,
     repo: &ForgeRepo,
+    number: i32,
     login: &str,
 ) -> Result<bool, anyhow::Error> {
     if let Some(row) = forgejo {
         let client = forgejo_client(state, row)?;
         return Ok(service::forgejo::repositories::author_can_write(&client, repo, login).await?);
     }
-    if gitlab.is_some() {
-        // 同じプロジェクトの MR を作れるのは Developer 以上なので、聞かなくてよい
-        return Ok(true);
+    if let Some(row) = gitlab {
+        let settings = state
+            .settings
+            .require_gitlab()
+            .map_err(|e| anyhow::anyhow!("gitlab settings are required: {e}"))?;
+        return service::gitlab::projects::merge_request_author_can_write(
+            settings,
+            &row.host_url,
+            row.repo_id,
+            i64::from(number),
+        )
+        .await;
     }
     let github = state
         .settings
