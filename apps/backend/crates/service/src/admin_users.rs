@@ -208,8 +208,9 @@ async fn delete_user_cascade(
         execute_bound(
             txn,
             "INSERT INTO retired_storage_keys (table_name, row_id, storage_key, url) \
-             VALUES ('users', ?, ?, ?) ON CONFLICT DO NOTHING",
+             VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
             vec![
+                DELETED_USER_STORAGE_TABLE.into(),
                 user_id.into(),
                 key.clone().into(),
                 user.avatar_url.clone().into(),
@@ -360,9 +361,14 @@ pub async fn delete_user(
     Ok(user)
 }
 
+/// 強制削除が削除待ちの表（`retired_storage_keys`）に書く `table_name`。
+/// 移行 `m20261210200000_icon_columns` が退避したキーは `table_name = 'users'` で入っており、
+/// それらは URL の参照を確かめてから消す決まり（database-migrations.md）なので、ここでは消さない。
+const DELETED_USER_STORAGE_TABLE: &str = "users_deleted";
+
 /// 強制削除した利用者の、削除待ちの表に残った画像をストレージから消し、消せた（元から無い）キーを表から外す。
 /// 消せないキーは表に残してエラーを返す。配信は行を引かずにキーで返すので、残る間は画像が公開されたままになる。
-/// 強制削除をやり直すと、残ったキーをもう一度消す。
+/// 強制削除をやり直すと、残ったキーをもう一度消す。対象は強制削除が書いた行（[DELETED_USER_STORAGE_TABLE]）だけ。
 pub async fn purge_deleted_avatars<C: DbConn>(
     db: &C,
     storage: &dyn StorageBackend,
@@ -372,8 +378,8 @@ pub async fn purge_deleted_avatars<C: DbConn>(
     let rows = db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT storage_key FROM retired_storage_keys WHERE table_name = 'users' AND row_id = $1",
-            [id.into()],
+            "SELECT storage_key FROM retired_storage_keys WHERE table_name = $1 AND row_id = $2",
+            [DELETED_USER_STORAGE_TABLE.into(), id.into()],
         ))
         .await?;
     let mut failed = Vec::new();
@@ -384,8 +390,8 @@ pub async fn purge_deleted_avatars<C: DbConn>(
                 execute_bound(
                     db,
                     "DELETE FROM retired_storage_keys \
-                     WHERE table_name = 'users' AND row_id = ? AND storage_key = ?",
-                    vec![id.into(), key.into()],
+                     WHERE table_name = ? AND row_id = ? AND storage_key = ?",
+                    vec![DELETED_USER_STORAGE_TABLE.into(), id.into(), key.into()],
                 )
                 .await?;
             }

@@ -249,13 +249,61 @@ async fn admin_delete_user_removes_uploaded_object() {
     app.cleanup_user(admin.id).await;
 }
 
+/// 強制削除は、移行が `table_name = 'users'` で退避したキーには触れない
+/// （移行のキーは URL の参照を確かめてから消す決まりで、強制削除はその確認をしない）。
+#[tokio::test]
+async fn admin_delete_user_leaves_migrated_retired_keys() {
+    let mut app = TestApp::new().await;
+    let user = login(&mut app).await;
+    upload(&app, png_of_size(32)).await;
+    let migrated_key = "migrated-key-that-another-row-points-at";
+    app.state
+        .db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO retired_storage_keys (table_name, row_id, storage_key, url)              VALUES ('users', $1, $2, $3)",
+            [
+                user.id.into(),
+                migrated_key.into(),
+                "/v1/avatars/migrated-key-that-another-row-points-at".into(),
+            ],
+        ))
+        .await
+        .expect("insert migrated key");
+
+    let admin = app.insert_user(true, false).await;
+    app.reset_session_client();
+    app.login_session_no_content(&admin.email, &admin.password)
+        .await;
+    let res = app
+        .delete_with_session(&format!("/v1/admin/users/{}", user.id))
+        .await;
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let remaining: Vec<String> = app
+        .state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT storage_key FROM retired_storage_keys WHERE table_name = 'users' AND row_id = $1",
+            [user.id.into()],
+        ))
+        .await
+        .expect("remaining keys")
+        .into_iter()
+        .map(|row| row.try_get("", "storage_key").expect("storage_key"))
+        .collect();
+    assert_eq!(remaining, vec![migrated_key.to_string()]);
+    app.cleanup_user(admin.id).await;
+}
+
 /// 削除待ちの表に残った、`user` のアバターのキー。
 async fn retired_avatar_keys(app: &TestApp, user: &TestUser) -> Vec<String> {
     app.state
         .db
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT storage_key FROM retired_storage_keys WHERE table_name = 'users' AND row_id = $1",
+            "SELECT storage_key FROM retired_storage_keys WHERE table_name = 'users_deleted' AND row_id = $1",
             [user.id.into()],
         ))
         .await
