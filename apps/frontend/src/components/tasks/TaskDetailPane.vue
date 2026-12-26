@@ -286,7 +286,7 @@ const renderedDescription = useRenderedDescription(
 
 /** 版の原文をそのまま保存する（空の版は clear_description になる） */
 function restoreDescription(body: string) {
-  onSaveDescription(body || null, { preserveWhitespace: true });
+  onSaveDescription(body || null);
 }
 
 const similarQuery = useSimilarTasks({

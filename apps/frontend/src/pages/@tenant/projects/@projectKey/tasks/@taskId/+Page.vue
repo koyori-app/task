@@ -189,7 +189,7 @@ function onRowStatusChange(task: TaskResponse, statusId: string) {
 }
 /** 版の原文をそのまま保存する（空の版は clear_description になる） */
 function restoreDescription(body: string) {
-  onSaveDescription(body || null, { preserveWhitespace: true });
+  onSaveDescription(body || null);
 }
 
 /** 添付ファイルの欄。説明の見出しの 📎 からファイルの選択を開く */

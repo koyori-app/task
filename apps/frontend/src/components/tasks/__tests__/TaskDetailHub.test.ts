@@ -1538,7 +1538,7 @@ describe('TaskDetailHub 説明の編集', () => {
     });
     const opener = wrapper
       .findAll('button')
-      .find((b) => b.text() === (description ?? '説明を追加'));
+      .find((b) => b.text() === (description ?? '説明を追加').trim());
     await opener!.trigger('click');
     return wrapper;
   }
@@ -1641,6 +1641,70 @@ describe('TaskDetailHub 説明の編集', () => {
     await wrapper.get('textarea[aria-label="説明"]').setValue('');
     await button(wrapper, '保存')!.trigger('click');
     expect(wrapper.emitted('save:description')).toEqual([[null]]);
+  });
+
+  it.each([
+    ['先頭に字下げ', '  字下げのある説明\n本文'],
+    ['末尾に改行', '本文\n'],
+  ])('%sのある説明を変えずに保存しても送らず、編集を閉じる', async (_, description) => {
+    const wrapper = await startEdit(description);
+    await button(wrapper, '保存')!.trigger('click');
+    expect(wrapper.emitted('save:description')).toBeUndefined();
+    expect(wrapper.find('textarea[aria-label="説明"]').exists()).toBe(false);
+  });
+
+  it('変えて保存すると、前後の空白と改行も入力したとおりに送る', async () => {
+    const wrapper = await startEdit('  字下げ');
+    await wrapper.get('textarea[aria-label="説明"]').setValue('  字下げ\n  追記\n');
+    await button(wrapper, '保存')!.trigger('click');
+    expect(wrapper.emitted('save:description')).toEqual([['  字下げ\n  追記\n']]);
+  });
+
+  it('空白だけにして保存すると、説明を消して保存する', async () => {
+    const wrapper = await startEdit();
+    await wrapper.get('textarea[aria-label="説明"]').setValue('   ');
+    await button(wrapper, '保存')!.trigger('click');
+    expect(wrapper.emitted('save:description')).toEqual([[null]]);
+  });
+
+  it('説明が空のタスクで空白だけを入力して保存しても送らず、編集を閉じる', async () => {
+    const wrapper = await startEdit(null);
+    await wrapper.get('textarea[aria-label="説明"]').setValue('   ');
+    await button(wrapper, '保存')!.trigger('click');
+    expect(wrapper.emitted('save:description')).toBeUndefined();
+    expect(wrapper.find('textarea[aria-label="説明"]').exists()).toBe(false);
+  });
+
+  it('説明が空のタスクで空白だけを入力しても変更とみなさず、Esc で確認を出さずに閉じる', async () => {
+    const wrapper = await startEdit(null);
+    const textarea = wrapper.get('textarea[aria-label="説明"]');
+    await textarea.setValue('   ');
+    await textarea.trigger('keydown', { key: 'Escape' });
+    expect(dialogs(wrapper)[0]!.props('open')).toBe(false);
+    expect(wrapper.find('textarea[aria-label="説明"]').exists()).toBe(false);
+  });
+
+  it('CRLF の説明を LF にそろえただけの下書きは変更とみなさず、Esc でも保存でも何も起こさない', async () => {
+    const wrapper = await startEdit('一行目\r\n二行目\r\n');
+    const textarea = wrapper.get('textarea[aria-label="説明"]');
+    await textarea.setValue('一行目\n二行目\n');
+    await textarea.trigger('keydown', { key: 'Escape' });
+    expect(dialogs(wrapper)[0]!.props('open')).toBe(false);
+    expect(wrapper.find('textarea[aria-label="説明"]').exists()).toBe(false);
+
+    const again = await startEdit('一行目\r\n二行目\r\n');
+    await again.get('textarea[aria-label="説明"]').setValue('一行目\n二行目\n');
+    await button(again, '保存')!.trigger('click');
+    expect(again.emitted('save:description')).toBeUndefined();
+    expect(again.find('textarea[aria-label="説明"]').exists()).toBe(false);
+  });
+
+  it('空白だけの違いも変更として扱い、Esc で確認を出す', async () => {
+    const wrapper = await startEdit('本文');
+    const textarea = wrapper.get('textarea[aria-label="説明"]');
+    await textarea.setValue('  本文');
+    await textarea.trigger('keydown', { key: 'Escape' });
+    expect(dialogs(wrapper)[0]!.props('open')).toBe(true);
   });
 });
 
@@ -1832,7 +1896,7 @@ describe('TaskDetailHub の説明のチェックボックスの切り替え', ()
 
     await boxes(wrapper)[1].setValue(true);
 
-    expect(wrapper.emitted('save:description')).toEqual([[TOGGLED, { preserveWhitespace: true }]]);
+    expect(wrapper.emitted('save:description')).toEqual([[TOGGLED]]);
   });
 
   it('チェックを外す操作は [x] を空白へ戻した本文を emit する', async () => {
@@ -1841,9 +1905,7 @@ describe('TaskDetailHub の説明のチェックボックスの切り替え', ()
 
     await boxes(wrapper)[0].setValue(false);
 
-    expect(wrapper.emitted('save:description')).toEqual([
-      ['- [ ] 済み\n- [ ] 未了\n- [ ] 最後', { preserveWhitespace: true }],
-    ]);
+    expect(wrapper.emitted('save:description')).toEqual([['- [ ] 済み\n- [ ] 未了\n- [ ] 最後']]);
   });
 
   it('押した後に task.description が新しい本文になっても (HTML は古いまま) プレーン表示へ落ちない', async () => {

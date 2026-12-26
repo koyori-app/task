@@ -160,9 +160,7 @@ const emit = defineEmits<{
   /** 種別を選ぶ。null は「種別なし」 */
   'change:task_type': [taskTypeId: string | null];
   'save:title': [value: string];
-  // preserveWhitespace: 保存で本文の前後の空白を削らない。チェックボックスの切り替えは 1 字だけを替える操作で、
-  // 先頭の字下げを削るとリストの入れ子が変わるため（編集器からの保存は従来どおり前後を削る）
-  'save:description': [value: string | null, options?: { preserveWhitespace?: boolean }];
+  'save:description': [value: string | null];
   'save:progress_pct': [value: number];
   'save:planned_start_on': [value: string | null];
   'save:soft_deadline': [value: string | null];
@@ -454,7 +452,7 @@ function onChecklistChange(event: Event) {
   // 押せるのは取り戻せる下書きが無いときだけ（checklistToggleable）。前に成功した編集の控えが
   // 残っていれば、切り替えの失敗表示に「編集を再開」を出さないよう捨てる
   discardDraft('description');
-  emit('save:description', next, { preserveWhitespace: true });
+  emit('save:description', next);
 }
 
 function fieldError(field: EditableField) {
@@ -549,10 +547,10 @@ function commitEditing(field: EditableField) {
       break;
     }
     case 'description': {
-      const trimmed = draftValue.value.trim();
-      const current = props.task.description ?? '';
-      if (trimmed === current) break;
-      emit('save:description', keepDraft('description', trimmed.length ? trimmed : null));
+      if (!descriptionDirty.value) break;
+      // 空白だけの下書きは「説明なし」として扱う
+      const next = draftValue.value.trim() ? draftValue.value : null;
+      emit('save:description', keepDraft('description', next));
       break;
     }
     case 'progress_pct': {
@@ -608,9 +606,16 @@ watch(
   },
 );
 
-const descriptionDirty = computed(
-  () => draftValue.value.trim() !== (props.task?.description ?? '').trim(),
-);
+/**
+ * 保存と破棄の確認で共通の「変えたか」。もともと説明が無ければ、空白だけの下書きは変更とみなさない。
+ * 編集器は改行を LF で返すので、CRLF の説明（GitHub の Issue から取り込んだものなど）と比べる前に改行をそろえる
+ */
+const descriptionDirty = computed(() => {
+  const lf = (s: string) => s.replace(/\r\n?/g, '\n');
+  const current = lf(props.task?.description ?? '');
+  const draft = lf(draftValue.value);
+  return draft !== current && (current !== '' || draft.trim() !== '');
+});
 
 /** 変更があれば確認を出し、無ければそのまま閉じる（Esc と「キャンセル」共通） */
 function requestCancelDescription() {
