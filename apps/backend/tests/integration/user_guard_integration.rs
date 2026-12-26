@@ -230,6 +230,40 @@ impl Fixture {
         (txn, row.try_get("", "pid").expect("pid"))
     }
 
+    /// `task_id` の活動を記録する文を、返すトランザクションが終わるまで止める（記録の前のトリガーが
+    /// 勧告ロックを待つ）。トリガーは [`Self::release_activities`] で消す。
+    async fn hold_activities(&self, task_id: Uuid) -> (DatabaseTransaction, i32) {
+        let name = format!("hold_activity_{}", task_id.simple());
+        self.app
+            .state
+            .db
+            .execute_unprepared(&format!(
+                "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN PERFORM pg_advisory_xact_lock_shared(hashtext('{task_id}')); RETURN NEW; END $$;
+                 CREATE TRIGGER {name} BEFORE INSERT ON task_activities FOR EACH ROW
+                 WHEN (NEW.task_id = '{task_id}'::uuid) EXECUTE FUNCTION {name}();"
+            ))
+            .await
+            .expect("create trigger");
+        self.hold(
+            "SELECT pg_backend_pid() AS pid FROM (SELECT pg_advisory_xact_lock(hashtext($1::text))) l",
+            task_id,
+        )
+        .await
+    }
+
+    async fn release_activities(&self, task_id: Uuid) {
+        let name = format!("hold_activity_{}", task_id.simple());
+        self.app
+            .state
+            .db
+            .execute_unprepared(&format!(
+                "DROP TRIGGER {name} ON task_activities; DROP FUNCTION {name}();"
+            ))
+            .await
+            .expect("drop trigger");
+    }
+
     /// `first` が持ち主の行で止まってから `second` を投げ、両方が待った後に行を放す。
     async fn race<A, B>(
         &self,
@@ -734,13 +768,8 @@ async fn assert_bulk_update_then_deletion(f: &Fixture, task_id: Uuid) {
     )
     .await
     .expect("insert status");
-    // ステータスの変更の記録が操作者を参照するので、タスクの行を取った後の更新がここで止まる
-    let held = f
-        .hold(
-            "SELECT pg_backend_pid() AS pid FROM users WHERE id = $1 FOR UPDATE",
-            actor.id,
-        )
-        .await;
+    // ステータスの変更の記録で、タスクの行を取った後（担当を足す前）の更新を止める
+    let held = f.hold_activities(task_id).await;
     let update = serde_json::from_value(json!({ "status_id": doing, "assignee_id": f.target.id }))
         .expect("payload");
     let (updated, deleted) = f
@@ -757,7 +786,110 @@ async fn assert_bulk_update_then_deletion(f: &Fixture, task_id: Uuid) {
             f.delete(),
         )
         .await;
+    f.release_activities(task_id).await;
     updated.expect("bulk update");
+    deleted.expect("delete user");
+    assert_eq!(f.assignments().await, 0);
+}
+
+/// 対象が自分の作ったタスクを担当を変えずに更新し、タスクの行を取った後に対象の強制削除を投げる。
+/// 更新は操作者の行をタスクの行より先に取るので、削除は更新の確定を待ち、デッドロックしない。
+#[tokio::test]
+async fn creator_updating_own_task_does_not_deadlock_with_deletion() {
+    let f = setup_owned_by_target().await;
+    let db = &f.app.state.db;
+    let task = f.create_task(f.target.id, &[]).await.expect("task");
+    let label = labels::ActiveModel {
+        id: Set(Uuid::new_v4()),
+        name: Set("label".into()),
+        description: Set(String::new()),
+        color: Set("#111111".into()),
+        icon_url: Set(None),
+        project_id: Set(Some(f.tp.project_id)),
+        icon_emoji: Set(None),
+    }
+    .insert(db)
+    .await
+    .expect("insert label");
+    // ラベルを付けるときの外部キーの検査で、タスクの行を取った後の更新を止める
+    let held = f
+        .hold(
+            "SELECT pg_backend_pid() AS pid FROM labels WHERE id = $1 FOR UPDATE",
+            label.id,
+        )
+        .await;
+    let payload = serde_json::from_value(json!({ "add_label_ids": [label.id] })).expect("payload");
+    let (updated, deleted) = f
+        .race(
+            held,
+            service::task_update::update_task(
+                db,
+                f.tp.tenant_id,
+                f.tp.project_id,
+                task.id,
+                f.target.id,
+                &payload,
+            ),
+            f.delete(),
+        )
+        .await;
+    updated.expect("update task");
+    deleted.expect("delete user");
+    let task = tasks::Entity::find_by_id(task.id)
+        .one(db)
+        .await
+        .expect("load task")
+        .expect("task row");
+    assert!(task.deleted_at.is_some());
+}
+
+/// 対象が自分の作ったタスクで自分の分を完了にし、タスクの行を取った後に対象の強制削除を投げる。
+/// 完了も操作者の行を先に取るので、デッドロックしない。
+#[tokio::test]
+async fn creator_completing_own_assignment_does_not_deadlock_with_deletion() {
+    let f = setup_owned_by_target().await;
+    let db = &f.app.state.db;
+    let task = f
+        .create_task(f.target.id, &[f.target.id])
+        .await
+        .expect("task");
+    insert_status(
+        db,
+        Uuid::new_v4(),
+        f.tp.project_id,
+        "Done",
+        "#336699",
+        1,
+        project_statuses::StatusCategory::Done,
+        false,
+        true,
+    )
+    .await
+    .expect("insert done status");
+    let mut active: tasks::ActiveModel = task.clone().into();
+    active.require_all_assignees_done = Set(true);
+    active.update(db).await.expect("require all assignees");
+    let assignee = task_assignees::Entity::find()
+        .filter(task_assignees::Column::TaskId.eq(task.id))
+        .one(db)
+        .await
+        .expect("load assignee")
+        .expect("assignee row");
+    // 担当者の行を取るところで、タスクの行を取った後の完了を止める
+    let held = f
+        .hold(
+            "SELECT pg_backend_pid() AS pid FROM task_assignees WHERE id = $1 FOR UPDATE",
+            assignee.id,
+        )
+        .await;
+    let (completed, deleted) = f
+        .race(
+            held,
+            service::task_assignees::complete(db, f.tp.project_id, task.id, f.target.id),
+            f.delete(),
+        )
+        .await;
+    completed.expect("complete assignment");
     deleted.expect("delete user");
     assert_eq!(f.assignments().await, 0);
 }

@@ -1095,7 +1095,7 @@ async fn create_deferred_task<C: ConnectionTrait>(
         location
     );
 
-    crate::tasks::ensure_active_creator(db, actor_id).await?;
+    crate::user_guard::ensure_active_actor(db, actor_id).await?;
     let task = tasks::ActiveModel {
         id: Set(Uuid::new_v4()),
         project_id: Set(project_id),

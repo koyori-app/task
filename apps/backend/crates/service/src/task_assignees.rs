@@ -38,6 +38,8 @@ pub async fn add(
     let db = db.conn();
     let role = payload.role.clone();
     let txn = db.begin().await?;
+    // 活動が参照する操作者の行は、タスクの行より先に取る（強制削除と同じ向き。service::user_guard）
+    crate::user_guard::ensure_active_actor(&txn, actor_id).await?;
     require_assignable(&txn, tenant_id, project_id, payload.user_id).await?;
     // 「自分の分の完了」と重なっても判定がずれないよう、先にタスク行をロックする
     crate::task_completion::lock_task(&txn, project_id, task_id).await?;
@@ -106,6 +108,8 @@ pub async fn remove(
 ) -> Result<(), AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
+    // 活動が参照する操作者の行は、タスクの行より先に取る（強制削除と同じ向き。service::user_guard）
+    crate::user_guard::ensure_active_actor(&txn, actor_id).await?;
     // 完了処理と同じ順（タスク行 → 担当者行）でロックする
     crate::task_completion::lock_task(&txn, project_id, task_id).await?;
     let assignee = task_assignees::Entity::find()
@@ -138,6 +142,8 @@ pub async fn complete(
 ) -> Result<task_completion::CompletionOutcome, AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
+    // 活動が参照する操作者の行は、タスクの行より先に取る（強制削除と同じ向き。service::user_guard）
+    crate::user_guard::ensure_active_actor(&txn, user_id).await?;
     let outcome = task_completion::complete_assignee(&txn, project_id, task_id, user_id).await?;
     txn.commit().await?;
     Ok(outcome)
@@ -152,6 +158,8 @@ pub async fn reopen(
 ) -> Result<tasks::Model, AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
+    // 活動が参照する操作者の行は、タスクの行より先に取る（強制削除と同じ向き。service::user_guard）
+    crate::user_guard::ensure_active_actor(&txn, user_id).await?;
     let task = task_completion::reopen_assignee(&txn, project_id, task_id, user_id).await?;
     txn.commit().await?;
     Ok(task)

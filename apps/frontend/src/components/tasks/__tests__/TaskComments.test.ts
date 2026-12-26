@@ -253,6 +253,67 @@ describe('TaskComments', () => {
     expect((textarea.element as HTMLTextAreaElement).value).toBe('');
   });
 
+  describe('本文の上限（65,536 字）', () => {
+    const limit = 'a'.repeat(65_536);
+    const message = '65,536文字以内で入力してください。';
+    const submitButton = (wrapper: VueWrapper) =>
+      wrapper.get('button[type="submit"]').element as HTMLButtonElement;
+
+    it('上限ちょうどの投稿は送り、1 字超えたら理由を出して送らない', async () => {
+      const onSubmit = vi.fn(async () => true);
+      const wrapper = mountComments({ onSubmit });
+      const textarea = wrapper.get('textarea[aria-label="コメントを入力"]');
+
+      await textarea.setValue(`${limit}b`);
+      expect(wrapper.text()).toContain(message);
+      expect(submitButton(wrapper).disabled).toBe(true);
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      expect(onSubmit).not.toHaveBeenCalled();
+
+      // 前後の空白は送らないので数えない
+      await textarea.setValue(`  ${limit}\n`);
+      expect(wrapper.text()).not.toContain(message);
+      expect(submitButton(wrapper).disabled).toBe(false);
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      expect(onSubmit).toHaveBeenCalledWith(limit);
+    });
+
+    it('編集も 1 字超えたら理由を出して保存しない', async () => {
+      const onUpdate = vi.fn(async () => true);
+      const wrapper = mountComments({
+        threads: [thread('c-1', '元の本文')],
+        currentUserId: user.id,
+        onUpdate,
+      });
+      await menuItems(wrapper, 'コメントを編集')[0]!.trigger('click');
+      const editArea = wrapper.get('textarea[aria-label="コメントを編集"]');
+      const saveButton = () =>
+        wrapper.findAll('button').find((button) => button.text() === '保存')!;
+
+      await editArea.setValue(`${limit}b`);
+      expect(wrapper.text()).toContain(message);
+      expect((saveButton().element as HTMLButtonElement).disabled).toBe(true);
+
+      await editArea.setValue(limit);
+      expect(wrapper.text()).not.toContain(message);
+      await saveButton().trigger('click');
+      await flushPromises();
+      expect(onUpdate).toHaveBeenCalledWith('c-1', limit);
+    });
+
+    it('U+0085 だけの本文は API と同じく空白だけとみなして送らない', async () => {
+      const onSubmit = vi.fn(async () => true);
+      const wrapper = mountComments({ onSubmit });
+      await wrapper.get('textarea[aria-label="コメントを入力"]').setValue('\u0085');
+      expect(submitButton(wrapper).disabled).toBe(true);
+      await wrapper.get('form').trigger('submit');
+      await flushPromises();
+      expect(onSubmit).not.toHaveBeenCalled();
+    });
+  });
+
   describe('貼り付けたファイルのアップロード中', () => {
     const editors = (w: VueWrapper) => w.findAllComponents({ name: 'CommentEditorStub' });
 

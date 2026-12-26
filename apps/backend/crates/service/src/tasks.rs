@@ -357,20 +357,6 @@ pub async fn resolve_task<C: DbConn>(
     Err(AppError::NotFound)
 }
 
-/// 認証の後に停止・強制削除された利用者に、タスクを作らせない。作成者を参照する行を足す前に呼ぶ。
-pub(crate) async fn ensure_active_creator<C: ConnectionTrait>(
-    txn: &C,
-    actor_id: Uuid,
-) -> Result<(), AppError> {
-    let actor = crate::user_guard::lock_user_ref(txn, actor_id)
-        .await?
-        .ok_or(AppError::Forbidden)?;
-    if actor.is_suspended {
-        return Err(AppError::Forbidden);
-    }
-    Ok(())
-}
-
 /// タスクを 1 件、1 トランザクションで作る。
 pub async fn create_task(
     db: &impl DbConn<Conn = DatabaseConnection>,
@@ -379,7 +365,7 @@ pub async fn create_task(
 ) -> Result<tasks::Model, AppError> {
     let db = db.conn();
     let txn = db.begin().await?;
-    ensure_active_creator(&txn, ctx.actor_id).await?;
+    crate::user_guard::ensure_active_actor(&txn, ctx.actor_id).await?;
     let model = create_task_in_txn(&txn, ctx, payload).await?;
     txn.commit().await?;
     Ok(model)
@@ -395,7 +381,7 @@ pub async fn bulk_create_tasks(
     let db = db.conn();
     let project_id = ctx.project_id;
     let txn = db.begin().await?;
-    ensure_active_creator(&txn, ctx.actor_id).await?;
+    crate::user_guard::ensure_active_actor(&txn, ctx.actor_id).await?;
     // ロック順は単体作成と同じ「カウンター → sprint」。sprint は UUID 昇順でまとめて取り、
     // スプリント完了処理（UUID 昇順）と逆順にならないようにする。
     lock_task_counter(&txn, project_id).await?;
@@ -474,6 +460,8 @@ pub async fn set_archived(
         notify: true,
     };
     let txn = db.begin().await?;
+    // 活動が参照する操作者の行は、タスクの行より先に取る（強制削除と同じ向き。service::user_guard）
+    crate::user_guard::ensure_active_actor(&txn, actor_id).await?;
     let task = crate::task_completion::lock_task(&txn, task.project_id, task.id).await?;
     if task.is_archived == archived {
         txn.commit().await?;

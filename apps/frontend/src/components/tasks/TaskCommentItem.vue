@@ -9,6 +9,7 @@ import ReactionAddButton from '@/components/reactions/ReactionAddButton.vue';
 import ReactionBar from '@/components/reactions/ReactionBar.vue';
 import UserAvatar from '@/components/UserAvatar.vue';
 import { timelineDateTime, timelineTime } from '@/lib/activity-timeline';
+import { commentBodyError, trimCommentBody } from '@/lib/comment-body';
 import type { MentionCandidate, MentionTable } from '@/lib/comment-mention';
 import { useProjectFileUpload } from '@/composables/useProjectFileUpload';
 import type { ReactionController } from '@/composables/useReactions';
@@ -128,10 +129,14 @@ function closeDeleteConfirm() {
   confirmingDelete.value = false;
 }
 
+/** 保存する本文。「空白だけ」の判定と上限は API と同じ規則で見る */
+const editBody = computed(() => trimCommentBody(editDraft.value));
+const editLengthError = computed(() => commentBodyError(editBody.value));
+
 async function commitEditing() {
   // キー（Ctrl+Enter）の経路は「保存」ボタンの disabled を通らないので、ここでも止める
-  if (props.updating || editUploading.value) return;
-  const next = editDraft.value.trim();
+  if (props.updating || editUploading.value || editLengthError.value) return;
+  const next = editBody.value;
   if (!next || next === (props.comment.body ?? '')) {
     cancelEditing();
     return;
@@ -224,6 +229,7 @@ async function confirmDelete() {
           @update:uploading="editUploading = $event"
           @submit="commitEditing"
         />
+        <p v-if="editLengthError" class="text-xs text-destructive">{{ editLengthError }}</p>
         <div class="flex justify-end gap-2">
           <Button
             type="button"
@@ -234,7 +240,7 @@ async function confirmDelete() {
           />
           <Button
             type="button"
-            :disabled="updating || editUploading || !editDraft.trim()"
+            :disabled="updating || editUploading || !editBody || !!editLengthError"
             :label="updating ? '保存中…' : '保存'"
             @click="commitEditing"
           />

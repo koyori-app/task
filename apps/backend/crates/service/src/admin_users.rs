@@ -5,12 +5,14 @@ use chrono::Utc;
 use sea_orm::prelude::Uuid;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseBackend,
+    DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, Statement,
+    TransactionTrait,
 };
 
 use crate::auth::{AuthError, create_password_hash_async};
 use crate::email::normalize_email;
+use crate::storage::{StorageBackend, StorageError};
 use common::db::{column_exists, execute_bound, is_postgres_unique_violation, table_exists};
 use common::error::AppError;
 use entity::tenant_members::TenantRole;
@@ -201,6 +203,21 @@ async fn delete_user_cascade(
         .await?;
     }
 
+    // 画像の実体は COMMIT の後に消す。消せるまでキーを削除待ちの表に残す（[`purge_deleted_avatars`]）
+    if let Some(key) = &user.avatar_storage_key {
+        execute_bound(
+            txn,
+            "INSERT INTO retired_storage_keys (table_name, row_id, storage_key, url) \
+             VALUES ('users', ?, ?, ?) ON CONFLICT DO NOTHING",
+            vec![
+                user_id.into(),
+                key.clone().into(),
+                user.avatar_url.clone().into(),
+            ],
+        )
+        .await?;
+    }
+
     let tombstone_username = format!("deleted-{user_id}");
     let mut active: users::ActiveModel = user.into();
     active.email = Set(users::tombstone_email(user_id));
@@ -341,6 +358,47 @@ pub async fn delete_user(
     delete_user_cascade(&txn, user.clone()).await?;
     txn.commit().await?;
     Ok(user)
+}
+
+/// 強制削除した利用者の、削除待ちの表に残った画像をストレージから消し、消せた（元から無い）キーを表から外す。
+/// 消せないキーは表に残してエラーを返す。配信は行を引かずにキーで返すので、残る間は画像が公開されたままになる。
+/// 強制削除をやり直すと、残ったキーをもう一度消す。
+pub async fn purge_deleted_avatars<C: DbConn>(
+    db: &C,
+    storage: &dyn StorageBackend,
+    id: Uuid,
+) -> Result<(), AppError> {
+    let db = db.conn();
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT storage_key FROM retired_storage_keys WHERE table_name = 'users' AND row_id = $1",
+            [id.into()],
+        ))
+        .await?;
+    let mut failed = Vec::new();
+    for row in rows {
+        let key: String = row.try_get("", "storage_key")?;
+        match storage.delete(&key).await {
+            Ok(()) | Err(StorageError::NotFound) => {
+                execute_bound(
+                    db,
+                    "DELETE FROM retired_storage_keys \
+                     WHERE table_name = 'users' AND row_id = ? AND storage_key = ?",
+                    vec![id.into(), key.into()],
+                )
+                .await?;
+            }
+            Err(e) => failed.push(format!("{key}: {e}")),
+        }
+    }
+    if !failed.is_empty() {
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "failed to delete avatar objects of deleted user {id}: {}",
+            failed.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// 利用者のパスキーと OAuth 連携（どちらも作成の古い順）。
