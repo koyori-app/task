@@ -2,7 +2,7 @@
 import { Ellipsis, Loader2 } from '@lucide/vue';
 import { computed, nextTick, ref } from 'vue';
 
-import { Button, Dropdown } from '@koyori-app/ui-vue';
+import { Alert, Button, Dropdown } from '@koyori-app/ui-vue';
 import CommentBody from '@/components/tasks/CommentBody.vue';
 import CommentEditor from '@/components/tasks/CommentEditor.vue';
 import ReactionAddButton from '@/components/reactions/ReactionAddButton.vue';
@@ -298,8 +298,18 @@ async function confirmDelete() {
 
       <!-- 失敗は失敗したコメントの中に出す。一覧末尾にまとめると、どの操作が
          失敗したのか分からない -->
-      <p v-if="updateError" class="text-xs text-destructive">{{ updateError }}</p>
-      <p v-if="deleteError" class="text-xs text-destructive">{{ deleteError }}</p>
+      <Alert
+        v-if="updateError"
+        :message="updateError"
+        dismiss-label="コメントの更新の失敗を閉じる"
+        :on-dismiss="onClearUpdateError"
+      />
+      <Alert
+        v-if="deleteError"
+        :message="deleteError"
+        dismiss-label="コメントの削除の失敗を閉じる"
+        :on-dismiss="onClearDeleteError"
+      />
 
       <slot name="footer" />
     </div>

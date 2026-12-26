@@ -32,6 +32,10 @@ const deleteErrorRef = ref<string | null>(null);
 const dismissDeleteError = vi.fn(() => {
   deleteErrorRef.value = null;
 });
+const saveFailuresRef = ref<{ field: string; message: string }[]>([]);
+const dismissSaveFailure = vi.fn((field: string) => {
+  saveFailuresRef.value = saveFailuresRef.value.filter((failure) => failure.field !== field);
+});
 const notFoundRef = ref(false);
 const onChangeParent = vi.fn();
 const onSaveDescription = vi.fn();
@@ -81,6 +85,8 @@ vi.mock('@/composables/useTaskDetail', () => ({
       onSaveLabels: vi.fn(),
       deleteError: deleteErrorRef,
       dismissDeleteError,
+      saveFailures: saveFailuresRef,
+      dismissSaveFailure,
       deletePending: computed(() => false),
       confirmDelete,
     };
@@ -129,6 +135,8 @@ describe('TaskDetailPane', () => {
     confirmDelete.mockReset();
     deleteErrorRef.value = null;
     dismissDeleteError.mockClear();
+    saveFailuresRef.value = [];
+    dismissSaveFailure.mockClear();
     notFoundRef.value = false;
     capturedParams = null;
     savedFieldRef.value = null;
@@ -537,6 +545,26 @@ describe('TaskDetailPane', () => {
       await flushPromises();
       expect(banner()).toBe(true);
     });
+  });
+
+  // 見ていない間に届いた保存の失敗（useTaskDetail の saveFailures）。置き場へ載せる流れは composable の試験が見る
+  it('見ていない間に届いた保存の失敗を欄ごとに帯で出し、閉じるとその欄の分を消す', async () => {
+    saveFailuresRef.value = [
+      { field: 'title', message: 'タイトルの更新に失敗しました' },
+      { field: 'priority', message: '優先度の更新に失敗しました' },
+    ];
+    const wrapper = mountPane();
+    await flushPromises();
+    const alerts = () => wrapper.findAll('[role="alert"]').map((alert) => alert.text());
+    // Alert は読み上げ用の「エラー」を頭に付ける
+    expect(alerts()).toEqual([
+      'エラータイトルの更新に失敗しました',
+      'エラー優先度の更新に失敗しました',
+    ]);
+
+    await wrapper.findAll('button[aria-label="保存の失敗を閉じる"]')[0].trigger('click');
+    expect(dismissSaveFailure).toHaveBeenCalledExactlyOnceWith('title');
+    expect(alerts()).toEqual(['エラー優先度の更新に失敗しました']);
   });
 
   it('削除成功（onAfterDelete）でペインを閉じる', async () => {

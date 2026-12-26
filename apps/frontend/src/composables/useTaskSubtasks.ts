@@ -1,6 +1,8 @@
-import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
+import { computed, ref, toValue, watch, type MaybeRefOrGetter } from 'vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 
+import { useOperationStates } from '@/composables/useOperationStates';
+import { forgeOperationScope } from '@/composables/useTaskForge';
 import { fetchClient } from '@/lib/api-vue-query';
 import type { components, paths } from '@/generated/api';
 import { UNSCHEDULED_PATH } from '@/lib/gantt/unscheduled';
@@ -132,8 +134,21 @@ export function useTaskSubtasks(params: UseTaskSubtasksParams) {
   );
   const activeQuery = computed(() => (filters.value ? filteredQuery : relationsQuery));
 
-  const createPending = ref(false);
+  // 処理中は宛先（親のタスク）ごとに持つ。別の親の応答待ちは、今の親の作成を止めない
+  const operations = useOperationStates();
+  const createKey = computed(
+    () => `${forgeOperationScope(tenantId.value, projectId.value, taskId.value)}subtask-create/`,
+  );
+  const createPending = computed(() => operations.state(createKey.value)?.status === 'pending');
   const createError = ref<string | null>(null);
+
+  // 詳細の画面は別のタスクへ移っても同じインスタンス。
+  // 移る前に送った作成の失敗を移った先に出さないよう、表示の世代を数える
+  let viewGeneration = 0;
+  watch(createKey, () => {
+    viewGeneration += 1;
+    createError.value = null;
+  });
 
   async function createSubtask(title: string, statusId: string): Promise<boolean> {
     const normalizedTitle = title.trim();
@@ -143,42 +158,42 @@ export function useTaskSubtasks(params: UseTaskSubtasksParams) {
       !tenantId.value ||
       !projectId.value ||
       !taskUuid.value ||
-      !statusId ||
-      createPending.value
+      !statusId
     ) {
       return false;
     }
 
-    createPending.value = true;
-    createError.value = null;
+    const generation = viewGeneration;
     const currentRelationsKey = queryKey.value;
-    try {
-      const { error } = await fetchClient.POST(LIST_TASKS_PATH, {
-        params: { path: { tenant_id: tenantId.value, project_id: projectId.value } },
-        body: {
-          title: normalizedTitle,
-          status_id: statusId,
-          parent_task_id: taskUuid.value,
-          ...(filters.value?.label_id ? { label_ids: [filters.value.label_id] } : {}),
-        },
-      });
-      if (error) throw error;
+    const path = { tenant_id: tenantId.value, project_id: projectId.value };
+    const body = {
+      title: normalizedTitle,
+      status_id: statusId,
+      parent_task_id: taskUuid.value,
+      ...(filters.value?.label_id ? { label_ids: [filters.value.label_id] } : {}),
+    };
+    let created = false;
+    // 同じ宛先が処理中なら run は何もしない。出ている失敗もそのまま残す
+    await operations.run(createKey.value, async () => {
+      createError.value = null;
+      try {
+        const { error } = await fetchClient.POST(LIST_TASKS_PATH, { params: { path }, body });
+        if (error) throw error;
 
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: currentRelationsKey, exact: true }),
-        queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
-        queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
-        queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
-        queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_PATH] }),
-        queryClient.invalidateQueries({ queryKey: ['get', UNSCHEDULED_PATH] }),
-      ]);
-      return true;
-    } catch {
-      createError.value = 'サブタスクを作成できませんでした';
-      return false;
-    } finally {
-      createPending.value = false;
-    }
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: currentRelationsKey, exact: true }),
+          queryClient.invalidateQueries({ queryKey: ['get', LIST_TASKS_PATH] }),
+          queryClient.invalidateQueries({ queryKey: ['get', GET_TASK_PATH] }),
+          queryClient.invalidateQueries({ queryKey: ['get', TASK_SEARCH_PATH] }),
+          queryClient.invalidateQueries({ queryKey: ['get', SCHEDULE_PATH] }),
+          queryClient.invalidateQueries({ queryKey: ['get', UNSCHEDULED_PATH] }),
+        ]);
+        created = true;
+      } catch {
+        if (generation === viewGeneration) createError.value = 'サブタスクを作成できませんでした';
+      }
+    });
+    return created;
   }
 
   return {

@@ -40,6 +40,16 @@ export function useOperationStates() {
         if (states.get(key) === pending) states.set(key, { status: 'failed', error });
       }
     },
+    /** キーが keyPrefix で始まる宛先の失敗を、表に入った順で返す */
+    failures(keyPrefix: string): { key: string; error: unknown }[] {
+      const found: { key: string; error: unknown }[] = [];
+      for (const [key, state] of states) {
+        if (state.status === 'failed' && key.startsWith(keyPrefix)) {
+          found.push({ key, error: state.error });
+        }
+      }
+      return found;
+    },
     /** キーが keyPrefix で始まる宛先の失敗を消す。処理中は消さない */
     dismiss(keyPrefix: string): void {
       for (const [key, { status }] of [...states]) {
