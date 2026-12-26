@@ -245,3 +245,97 @@ async fn time_tracking_integration_suite() {
     app.cleanup_user(member.id).await;
     app.cleanup_user(owner.id).await;
 }
+
+/// 1 件は 1440 分、メモは 2000 字（バイト数ではない）まで。
+#[tokio::test]
+async fn time_log_rejects_values_over_the_limits() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    let fixture = setup_task_fixture(&app, owner.id).await;
+    let logs = format!("{}/time-logs", task_base_path(&fixture.tp, fixture.task_id));
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+
+    let max_note = "あ".repeat(2000);
+    let long_note = "あ".repeat(2001);
+
+    let mut log_id = String::new();
+    for (minutes, note, expected) in [
+        (1441, "", StatusCode::BAD_REQUEST),
+        (1, long_note.as_str(), StatusCode::BAD_REQUEST),
+        (1440, max_note.as_str(), StatusCode::CREATED),
+    ] {
+        let res = app
+            .post_json_with_session(
+                &logs,
+                serde_json::json!({
+                    "logged_minutes": minutes,
+                    "logged_at": "2026-05-27",
+                    "note": note
+                }),
+            )
+            .await;
+        let chars = note.chars().count();
+        assert_eq!(res.status(), expected, "POST {minutes} 分 / {chars} 字");
+        if expected == StatusCode::CREATED {
+            let body: serde_json::Value = res.json().await.expect("create json");
+            log_id = body["id"].as_str().expect("log id").to_owned();
+        }
+    }
+
+    for (body, expected) in [
+        (
+            serde_json::json!({ "logged_minutes": 1441 }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "note": long_note }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "logged_minutes": 1440, "note": max_note }),
+            StatusCode::OK,
+        ),
+    ] {
+        let minutes = body["logged_minutes"].clone();
+        let res = app
+            .put_json_with_session(&format!("{logs}/{log_id}"), body)
+            .await;
+        assert_eq!(res.status(), expected, "PUT logged_minutes={minutes}");
+    }
+
+    app.cleanup_user(owner.id).await;
+}
+
+/// 止め忘れたタイマーも止められ、1 件の上限の 1440 分で記録される。
+#[tokio::test]
+async fn timer_left_running_for_days_is_capped_at_one_day() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user_default().await;
+    let fixture = setup_task_fixture(&app, owner.id).await;
+    let base = task_base_path(&fixture.tp, fixture.task_id);
+    app.login_session_no_content(&owner.email, &owner.password)
+        .await;
+    task_timers::ActiveModel {
+        task_id: Set(fixture.task_id),
+        user_id: Set(owner.id),
+        started_at: Set((chrono::Utc::now() - chrono::Duration::days(3)).into()),
+    }
+    .insert(&app.state.db)
+    .await
+    .expect("insert timer");
+
+    let status = app.get_with_session(&format!("{base}/timer/status")).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let status: serde_json::Value = status.json().await.expect("status json");
+    assert_eq!(status["elapsed_minutes"], 1440);
+
+    let stop = app
+        .post_json_with_session(&format!("{base}/timer/stop"), serde_json::json!({}))
+        .await;
+    assert_eq!(stop.status(), StatusCode::OK);
+    let stop: serde_json::Value = stop.json().await.expect("stop json");
+    assert_eq!(stop["logged_minutes"], 1440);
+
+    app.cleanup_user(owner.id).await;
+}

@@ -339,6 +339,71 @@ async fn logged_minutes_sums_every_time_log_of_the_task() {
     assert_eq!(second["tasks"][0]["logged_minutes"], 0);
 }
 
+/// 合計が int4 を超えても、schedule・unscheduled・サマリーは同じ値で頭打ちにして返す。
+/// 二人に分けて入れ、一人ずつは収まる（`by_user` は実の値）が、足すと超える場合を見る。
+#[tokio::test]
+async fn logged_minutes_saturates_when_the_sum_exceeds_int4() {
+    let mut app = TestApp::new().await;
+    let (owner, tp, todo, _) = setup(&mut app).await;
+    let alice = app.insert_user_default().await;
+    let id = task(&app, tp.project_id, todo, owner.id, Some(d(13)), None, None).await;
+    // 1 件は 1440 分までなので、int4 を超えるには ⌈2147483648 / 1440⌉ = 1,491,309 件要る。
+    // 一人 745,655 件（1,073,743,200 分）ずつにすると、一人ぶんは収まり、二人の合計だけが超える
+    const PER_USER: i64 = 745_655;
+    for user in [owner.id, alice.id] {
+        execute_sql(
+            &app.state.db,
+            "INSERT INTO time_logs (id, task_id, user_id, logged_minutes, logged_at)
+             SELECT gen_random_uuid(), $1, $2, 1440, $3 FROM generate_series(1, $4)",
+            vec![id.into(), user.into(), d(13).into(), PER_USER.into()],
+        )
+        .await;
+    }
+
+    let body = get(&app, tp.tenant_id, RANGE).await;
+    assert_eq!(body["tasks"][0]["logged_minutes"], i32::MAX);
+
+    let res = app
+        .get_with_session(&format!(
+            "/v1/tenants/{}/projects/{}/tasks/{id}/time-logs/summary",
+            tp.tenant_id, tp.project_id
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let summary: Value = res.json().await.unwrap();
+    assert_eq!(summary["actual_minutes"], i32::MAX);
+    let mut by_user: Vec<(String, i64)> = summary["by_user"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u["user_id"].as_str().unwrap().to_owned(),
+                u["minutes"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    by_user.sort();
+    let mut expected = vec![
+        (owner.id.to_string(), PER_USER * 1440),
+        (alice.id.to_string(), PER_USER * 1440),
+    ];
+    expected.sort();
+    assert_eq!(by_user, expected);
+    assert_eq!(summary["is_over"], false);
+
+    // 予定日を外すと unscheduled の側に出て、同じ値で頭打ちになる
+    execute_sql(
+        &app.state.db,
+        "UPDATE tasks SET planned_start_on = NULL WHERE id = $1",
+        vec![id.into()],
+    )
+    .await;
+    let unscheduled = get_unscheduled(&app, tp.tenant_id, "").await;
+    assert_eq!(ids(&unscheduled), vec![id.to_string()]);
+    assert_eq!(unscheduled["tasks"][0]["logged_minutes"], i32::MAX);
+}
+
 #[tokio::test]
 async fn include_overdue_adds_unfinished_tasks_whose_soft_deadline_has_passed() {
     let mut app = TestApp::new().await;
