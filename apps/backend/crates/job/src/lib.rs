@@ -13,6 +13,7 @@ pub mod password_reset_email;
 pub mod review_summary;
 pub mod supervise;
 pub mod tenant_invitation_email;
+pub mod tenant_invitation_retention;
 pub mod verification_email;
 pub mod webhook_delivery;
 

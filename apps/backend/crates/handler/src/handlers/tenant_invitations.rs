@@ -88,10 +88,11 @@ async fn release_on_error<T>(
     path = "/",
     tag = "Tenant Invitations",
     summary = "保留中の招待一覧",
-    description = "期限切れの招待も返す（再送で期限を延ばせるため）。新しい順。",
-    params(("tenant_id" = Uuid, Path, description = "テナントID")),
+    description = "期限切れの招待も返す（再送で期限を延ばせるため。最新の期限から 30 日を過ぎると掃除で消える）。作成日時と ID の降順。",
+    params(ListReceivedInvitationsQuery, ("tenant_id" = Uuid, Path, description = "テナントID")),
     responses(
-        (status = 200, description = "保留中の招待", body = [TenantInvitationResponse]),
+        (status = 200, description = "保留中の招待（既定 20 件・最大 100 件）", body = TenantInvitationListResponse),
+        (status = 400, description = "`cursor` か `limit` が正しくありません", body = ServerError),
         CrudErrors,
     )
 )]
@@ -99,10 +100,13 @@ pub async fn list_invitations(
     State(state): State<AppState>,
     auth: AuthUser,
     Path(tenant_id): Path<Uuid>,
-) -> Result<Json<Vec<TenantInvitationResponse>>, AppError> {
+    query: Result<Query<ListReceivedInvitationsQuery>, QueryRejection>,
+) -> Result<Json<TenantInvitationListResponse>, AppError> {
     require_invitation_admin(&state, &auth, tenant_id, Scope::ReadTenant).await?;
-    let invitations = tenant_invitations::list_pending(&state.db, tenant_id).await?;
-    Ok(Json(invitations.into_iter().map(Into::into).collect()))
+    let Query(query) = query.map_err(|_| AppError::BadRequest)?;
+    Ok(Json(
+        tenant_invitations::list_pending(&state.db, tenant_id, &query).await?,
+    ))
 }
 
 #[axum::debug_handler]

@@ -13,8 +13,10 @@ import { Button, Dialog, Field, Input, Picker } from '@koyori-app/ui-vue';
 import {
   ASSIGNABLE_USERS_PATH,
   LIST_PROJECTS_PATH,
+  TENANT_INVITATIONS_PATH,
   apiClient,
   useMeQuery,
+  useTenantInvitationsQuery,
 } from '@/lib/api-vue-query';
 import { userProfileHref } from '@/lib/task-display';
 import { MEMBER_AVATAR_COLORS } from '@/lib/user-avatar';
@@ -31,7 +33,6 @@ type TenantInvitationResponse = components['schemas']['TenantInvitationResponse'
 
 const MEMBERS_PATH = '/v1/tenants/{tenant_id}/members' as const;
 const MEMBER_PATH = '/v1/tenants/{tenant_id}/members/{user_id}' as const;
-const INVITATIONS_PATH = '/v1/tenants/{tenant_id}/invitations' as const;
 const INVITATION_PATH = '/v1/tenants/{tenant_id}/invitations/{invitation_id}' as const;
 const INVITATION_RESEND_PATH =
   '/v1/tenants/{tenant_id}/invitations/{invitation_id}/resend' as const;
@@ -113,25 +114,18 @@ async function invalidateMembers() {
 }
 
 // 招待の一覧は管理者にしか開かない（API も 403 を返す）
-const invitationsQuery = apiClient.useQuery(
-  'get',
-  INVITATIONS_PATH,
-  {
-    params: { path: { tenant_id: props.tenant.id } },
-  },
-  {
-    enabled: canManageMembers,
-    retry: false,
-  },
+const invitationsQuery = useTenantInvitationsQuery(props.tenant.id, { enabled: canManageMembers });
+const invitations = computed<TenantInvitationResponse[]>(
+  () => invitationsQuery.data.value?.pages.flatMap((page) => page.invitations) ?? [],
 );
-const invitations = computed<TenantInvitationResponse[]>(() => invitationsQuery.data.value ?? []);
+const invitationTotal = computed(() => invitationsQuery.data.value?.pages[0]?.total ?? 0);
 
-const createInvitationMutation = apiClient.useMutation('post', INVITATIONS_PATH);
+const createInvitationMutation = apiClient.useMutation('post', TENANT_INVITATIONS_PATH);
 const resendInvitationMutation = apiClient.useMutation('post', INVITATION_RESEND_PATH);
 const deleteInvitationMutation = apiClient.useMutation('delete', INVITATION_PATH);
 
 async function invalidateInvitations() {
-  await queryClient.invalidateQueries({ queryKey: ['get', INVITATIONS_PATH] });
+  await queryClient.invalidateQueries({ queryKey: ['get', TENANT_INVITATIONS_PATH] });
 }
 
 function errorStatus(e: unknown) {
@@ -543,14 +537,18 @@ async function confirmRemove() {
 
       <!-- 保留中の招待 -->
       <section
-        v-if="canManageMembers && (invitations.length > 0 || invitationsQuery.isError.value)"
+        v-if="canManageMembers && (invitationTotal > 0 || invitationsQuery.isError.value)"
         class="mb-7"
       >
         <div class="mb-2.5 flex items-baseline gap-2">
           <h2 class="text-sm font-semibold">保留中の招待</h2>
-          <span class="text-xs text-muted-foreground">{{ invitations.length }}</span>
+          <span class="text-xs text-muted-foreground">{{ invitationTotal }}</span>
         </div>
-        <p v-if="invitationsQuery.isError.value" role="alert" class="text-sm text-destructive">
+        <p
+          v-if="invitationsQuery.isError.value && !invitationsQuery.isFetchNextPageError.value"
+          role="alert"
+          class="text-sm text-destructive"
+        >
           招待を読み込めませんでした
         </p>
         <p v-if="invitationError" role="alert" class="mb-2 text-sm text-destructive">
@@ -601,6 +599,22 @@ async function confirmRemove() {
             </Button>
           </li>
         </ul>
+        <p
+          v-if="invitationsQuery.isFetchNextPageError.value"
+          role="alert"
+          class="mt-2 text-sm text-destructive"
+        >
+          続きを読み込めませんでした。
+        </p>
+        <Button
+          v-if="invitationsQuery.hasNextPage.value"
+          type="button"
+          variant="tertiary"
+          class="mt-2"
+          :label="invitationsQuery.isFetchingNextPage.value ? '読み込み中…' : 'もっと見る'"
+          :disabled="busy || invitationsQuery.isFetching.value"
+          @click="invitationsQuery.fetchNextPage({ cancelRefetch: false })"
+        />
       </section>
 
       <!-- メンバー -->

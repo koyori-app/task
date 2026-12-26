@@ -14045,9 +14045,28 @@
       "get": {
         "tags": ["Tenant Invitations"],
         "summary": "保留中の招待一覧",
-        "description": "期限切れの招待も返す（再送で期限を延ばせるため）。新しい順。",
+        "description": "期限切れの招待も返す（再送で期限を延ばせるため。最新の期限から 30 日を過ぎると掃除で消える）。作成日時と ID の降順。",
         "operationId": "list_invitations",
         "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 回で返す件数。既定は 20、範囲は 1〜100。",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "tenant_id",
             "in": "path",
@@ -14061,20 +14080,17 @@
         ],
         "responses": {
           "200": {
-            "description": "保留中の招待",
+            "description": "保留中の招待（既定 20 件・最大 100 件）",
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/TenantInvitationResponse"
-                  }
+                  "$ref": "#/components/schemas/TenantInvitationListResponse"
                 }
               }
             }
           },
           "400": {
-            "description": "入力を読めません（本文が JSON として読めない、型の違い・必須の欄の欠落、パスやクエリの形の違いなど）",
+            "description": "`cursor` か `limit` が正しくありません",
             "content": {
               "application/json": {
                 "schema": {
@@ -46029,6 +46045,27 @@
             }
           }
         ]
+      },
+      "TenantInvitationListResponse": {
+        "type": "object",
+        "required": ["invitations", "total", "next_cursor"],
+        "properties": {
+          "invitations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TenantInvitationResponse"
+            }
+          },
+          "next_cursor": {
+            "type": ["string", "null"]
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "カーソルの位置にかかわらず、テナントの招待の総数（期限切れを含む）。",
+            "minimum": 0
+          }
+        }
       },
       "TenantInvitationResponse": {
         "type": "object",

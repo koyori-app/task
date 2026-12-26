@@ -39,6 +39,7 @@ use job::{
     },
     supervise::supervise,
     tenant_invitation_email::{self, QUEUE_NAME as TENANT_INVITATION_QUEUE},
+    tenant_invitation_retention,
     verification_email::{self, QUEUE_NAME},
     webhook_delivery,
 };
@@ -343,6 +344,13 @@ pub async fn run(
     // 保持期間（30 日）を過ぎた Forge Webhook 受信記録の掃除（job::forge_webhook_retention）。
     // 1 日 1 回、起動直後にも走る
     tokio::spawn(forge_webhook_retention::run_sweeper(
+        job_state_for_sweeper.clone(),
+        shutdown_rx.clone(),
+    ));
+
+    // 期限切れから 30 日を過ぎた招待とメンバー宛ての招待の掃除（job::tenant_invitation_retention）。
+    // 1 日 1 回、起動直後にも走る
+    tokio::spawn(tenant_invitation_retention::run_sweeper(
         job_state_for_sweeper.clone(),
         shutdown_rx.clone(),
     ));

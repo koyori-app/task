@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const {
   membersData,
   invitationsData,
+  invitationsHasNextPage,
+  fetchNextInvitations,
   meData,
   updateMutateAsync,
   deleteMutateAsync,
@@ -16,7 +18,9 @@ const {
 } = vi.hoisted(() => ({
   getReauthStatus: vi.fn(),
   membersData: { value: [] as unknown[] },
-  invitationsData: { value: [] as unknown[] },
+  invitationsData: { value: undefined as unknown },
+  invitationsHasNextPage: { value: false },
+  fetchNextInvitations: vi.fn(),
   meData: { value: null as unknown },
   updateMutateAsync: vi.fn(),
   deleteMutateAsync: vi.fn(),
@@ -28,10 +32,11 @@ const {
 vi.mock('@/lib/api-vue-query', () => ({
   ASSIGNABLE_USERS_PATH: '/v1/tenants/{tenant_id}/projects/{project_id}/assignable-users',
   LIST_PROJECTS_PATH: '/v1/tenants/{tenant_id}/projects',
+  TENANT_INVITATIONS_PATH: '/v1/tenants/{tenant_id}/invitations',
   fetchClient: { GET: getReauthStatus },
   apiClient: {
-    useQuery: (_method: string, path: string) => ({
-      data: path.endsWith('/invitations') ? invitationsData : membersData,
+    useQuery: () => ({
+      data: membersData,
       isPending: { value: false },
       isError: { value: false },
     }),
@@ -46,6 +51,15 @@ vi.mock('@/lib/api-vue-query', () => ({
     }),
   },
   useMeQuery: () => ({ data: meData }),
+  useTenantInvitationsQuery: () => ({
+    data: invitationsData,
+    isError: { value: false },
+    isFetching: { value: false },
+    isFetchingNextPage: { value: false },
+    isFetchNextPageError: { value: false },
+    hasNextPage: invitationsHasNextPage,
+    fetchNextPage: fetchNextInvitations,
+  }),
 }));
 
 import { useReauthGate } from '@/composables/useReauthGate';
@@ -83,6 +97,11 @@ function member(
     position: null,
     team: null,
   };
+}
+
+/** 招待の一覧の 1 ページ目だけを読み込んだ状態にする。 */
+function setInvitations(invitations: unknown[], total = invitations.length) {
+  invitationsData.value = { pages: [{ invitations, total, next_cursor: null }] };
 }
 
 let wrapper: VueWrapper;
@@ -126,7 +145,9 @@ function actionButton(label: string) {
 
 describe('TenantSettingsMembers', () => {
   beforeEach(() => {
-    invitationsData.value = [];
+    setInvitations([]);
+    invitationsHasNextPage.value = false;
+    fetchNextInvitations.mockReset();
     updateMutateAsync.mockReset().mockResolvedValue(undefined);
     deleteMutateAsync.mockReset().mockResolvedValue(undefined);
     inviteMutateAsync.mockReset().mockResolvedValue(undefined);
@@ -203,14 +224,16 @@ describe('TenantSettingsMembers', () => {
     });
 
     it('Admin の招待の再送はオーナーにだけ出し、取り消しはどちらにも出す', () => {
-      invitationsData.value = (['Admin', 'Member'] as const).map((role) => ({
-        id: `invitation-${role}`,
-        tenant_id: TENANT_ID,
-        email: `${role}@example.com`,
-        role,
-        expires_at: '2999-01-08T00:00:00Z',
-        created_at: '2999-01-01T00:00:00Z',
-      }));
+      setInvitations(
+        (['Admin', 'Member'] as const).map((role) => ({
+          id: `invitation-${role}`,
+          tenant_id: TENANT_ID,
+          email: `${role}@example.com`,
+          role,
+          expires_at: '2999-01-08T00:00:00Z',
+          created_at: '2999-01-01T00:00:00Z',
+        })),
+      );
       for (const [userId, resendable] of [
         [ADMIN_ID, false],
         [OWNER_ID, true],
@@ -243,14 +266,16 @@ describe('TenantSettingsMembers', () => {
           methods: { password: true, passkey: false, oauth: [] },
         },
       });
-      invitationsData.value = (['Admin', 'Member'] as const).map((role) => ({
-        id: `invitation-${role}`,
-        tenant_id: TENANT_ID,
-        email: `${role}@example.com`,
-        role,
-        expires_at: '2999-01-08T00:00:00Z',
-        created_at: '2999-01-01T00:00:00Z',
-      }));
+      setInvitations(
+        (['Admin', 'Member'] as const).map((role) => ({
+          id: `invitation-${role}`,
+          tenant_id: TENANT_ID,
+          email: `${role}@example.com`,
+          role,
+          expires_at: '2999-01-08T00:00:00Z',
+          created_at: '2999-01-01T00:00:00Z',
+        })),
+      );
       mountMembers(OWNER_ID);
     });
 
@@ -548,7 +573,7 @@ describe('TenantSettingsMembers', () => {
   });
 
   it('保留中の招待を期限つきで並べ、再送と取り消しを対応する口へ送る', async () => {
-    invitationsData.value = [
+    setInvitations([
       {
         id: 'inv-live',
         tenant_id: TENANT_ID,
@@ -565,7 +590,7 @@ describe('TenantSettingsMembers', () => {
         expires_at: '2000-01-01T00:00:00Z',
         created_at: '2000-01-01T00:00:00Z',
       },
-    ];
+    ]);
     const wrapper = mountMembers();
 
     const rows = wrapper.findAll('li').filter((li) => li.text().includes('@example.com'));
@@ -584,6 +609,35 @@ describe('TenantSettingsMembers', () => {
     expect(revokeMutateAsync).toHaveBeenCalledWith({
       params: { path: { tenant_id: TENANT_ID, invitation_id: 'inv-live' } },
     });
+  });
+
+  it('続きのある招待の一覧は、総数と「もっと見る」を出して続きを読む', async () => {
+    const invitation = {
+      id: 'inv-1',
+      tenant_id: TENANT_ID,
+      email: 'first@example.com',
+      role: 'Member',
+      expires_at: '2999-01-01T00:00:00Z',
+      created_at: '2026-01-01T00:00:00Z',
+    };
+    const loadMore = () => wrapper.findAll('button').find((b) => b.text().trim() === 'もっと見る');
+    const section = () =>
+      wrapper.findAll('section').find((s) => s.find('h2').text() === '保留中の招待')!;
+
+    setInvitations([invitation], 21);
+    invitationsHasNextPage.value = true;
+    mountMembers();
+    expect(section().get('h2 + span').text()).toBe('21');
+    await loadMore()!.trigger('click');
+    expect(fetchNextInvitations).toHaveBeenCalledOnce();
+    wrapper.unmount();
+
+    // 対照: 続きが無ければボタンを出さない
+    setInvitations([invitation]);
+    invitationsHasNextPage.value = false;
+    mountMembers();
+    expect(section().get('h2 + span').text()).toBe('1');
+    expect(loadMore()).toBeUndefined();
   });
 
   it('管理者でなければ招待の欄を出さない', () => {
