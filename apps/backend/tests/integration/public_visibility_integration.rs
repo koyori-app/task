@@ -896,6 +896,9 @@ async fn public_task_forge_hides_links_from_private_project_repositories() {
         repo_owner: "acme".into(),
         repo_name: name.into(),
     };
+    // 同じ SHA のコミットを両方のリポジトリから届ける。行はリポジトリごとに分かれるので、
+    // SHA だけで見分けると非公開側の履歴も通ってしまう
+    let shared_sha = format!("{:x}", Uuid::new_v4().as_u128());
     for (project_id, name) in [
         (fx.tp.project_id, "public-repo"),
         (private_project, "secret-repo"),
@@ -909,14 +912,13 @@ async fn public_task_forge_hides_links_from_private_project_repositories() {
             fx.owner.id,
         )
         .await;
-        let sha = format!("{:x}", Uuid::new_v4().as_u128());
         service::forge::commits::apply_push(
             &app.state.db,
             project_id,
             &repo(name),
             &[ForgeCommit {
-                html_url: format!("https://github.com/acme/{name}/commit/{sha}"),
-                sha,
+                html_url: format!("https://github.com/acme/{name}/commit/{shared_sha}"),
+                sha: shared_sha.clone(),
                 message: format!("fix: commit-in-{name} {key}"),
                 author_handle: "yupix".into(),
                 author_name: "Yupix".into(),
