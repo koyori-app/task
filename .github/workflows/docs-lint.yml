@@ -25,3 +25,20 @@ jobs:
         run: node --test docs/scripts/lint-style.test.mjs
       - name: Mermaid 図の描く順の試験
         run: node --test docs/scripts/mermaid-schedule.test.mjs
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: docs/.node-version
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: docs/package.json
+      - name: 依存を入れる
+        run: pnpm install --frozen-lockfile
+        working-directory: docs
+      - name: 型を検査する（astro check）
+        run: pnpm typecheck
+        working-directory: docs
