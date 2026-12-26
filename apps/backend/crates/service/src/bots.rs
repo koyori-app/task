@@ -197,6 +197,7 @@ pub async fn create_bot(
     Ok(response(user, payload.role, tenant_id))
 }
 
+/// BOT を停止・再開する。状態が変わらなければ何もしない。
 pub async fn update_bot(
     db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
@@ -208,6 +209,10 @@ pub async fn update_bot(
     let txn = db.begin().await?;
     require_admin(&txn, tenant_id, actor_id).await?;
     let user = bot(&txn, tenant_id, bot_id).await?;
+    if user.is_suspended == payload.is_suspended {
+        txn.commit().await?;
+        return Ok(());
+    }
     let mut active: users::ActiveModel = user.into();
     active.is_suspended = Set(payload.is_suspended);
     active.update(&txn).await?;
@@ -321,6 +326,7 @@ pub async fn create_bot_token(
     ))
 }
 
+/// BOT の鍵を取り消す。取り消し済みなら何もしない。
 pub async fn revoke_bot_token(
     db: &impl DbConn<Conn = DatabaseConnection>,
     tenant_id: Uuid,
@@ -335,9 +341,15 @@ pub async fn revoke_bot_token(
     let token = personal_tokens::Entity::find_by_id(token_id)
         .filter(personal_tokens::Column::UserId.eq(bot_id))
         .filter(personal_tokens::Column::Id.in_subquery(token_ids_bound_to(tenant_id)))
+        // BOT 自身の取り消し（personal_tokens::revoke）は BOT 行をロックしないので、鍵の行も取る。
+        .lock_exclusive()
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
+    if token.revoked {
+        txn.commit().await?;
+        return Ok(());
+    }
     let mut active: personal_tokens::ActiveModel = token.into();
     active.revoked = Set(true);
     active.update(&txn).await?;
