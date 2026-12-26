@@ -12,6 +12,7 @@
 #           VERIFY_TEST_THREADS（統合テストの並列数の上限。既定はコア数）
 #           TEST_DATABASE_URL / TEST_REDIS_URL（統合テストの行き先。渡せばコンテナを起こさない）
 # 失敗した段があっても最後まで回し、最後に失敗した段のログの末尾を出して 1 で終える。
+# macOS の既定の bash 3.2 でも動かす。空の配列は ${a[@]+"${a[@]}"} で展開し、mapfile は使わない
 set -uo pipefail
 
 root=$(git rev-parse --show-toplevel)
@@ -56,7 +57,7 @@ stop_test_services() {
     # 無い名の rm -f は成功する。失敗は docker に届かないなどで、コンテナが残っているかもしれない
     docker rm -f -v "$name" >/dev/null 2>&1 || left+=("$name")
   done
-  verify_containers=("${left[@]}")
+  verify_containers=(${left[@]+"${left[@]}"})
   [ ${#left[@]} -eq 0 ] && return 0
   echo "verify: コンテナを消せなかった: ${left[*]}（docker rm -f -v ${left[*]}）" >&2
   return 1
@@ -231,7 +232,7 @@ targets=("$@")
 groups=()
 for t in "${targets[@]}"; do
   case $t in
-    changed) mapfile -t -O "${#groups[@]}" groups < <(changed_groups) ;;
+    changed) while IFS= read -r g; do groups+=("$g"); done < <(changed_groups) ;;
     all) groups+=(backend cli frontend docs) ;;
     backend | cli | frontend | docs) groups+=("$t") ;;
     -h | --help)
@@ -247,7 +248,7 @@ done
 
 seen=" "
 ran=0
-for g in "${groups[@]}"; do
+for g in ${groups[@]+"${groups[@]}"}; do
   case $seen in *" $g "*) continue ;; esac
   seen+="$g "
   ran=1

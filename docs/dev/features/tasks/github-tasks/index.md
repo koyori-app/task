@@ -383,7 +383,7 @@ webhook の受信記録である。`UNIQUE (host, host_url, delivery_id)` を張
 - `merge_effects_processed_at` を含み、`state = merged` かつ NULL の状態を通常のマージ済みと区別できる。レビュー画面の PR 一覧が使う `ReviewedPullRequest` も同じである
 - `commits_complete` は[データ](#forge_pull_requests)の同名の列である
 
-`pull_requests[].unresolved` はマージを塞いでいるレビュー指摘の件数である。`reviews/summary` のゲートと同じ集計で、High / Medium の open / fixing / fixed を数える。PR 行とラウンドは自然キーで結ぶ。次の場合は `null` を返す。
+`pull_requests[].unresolved` はマージを塞いでいるレビュー指摘の件数である。`reviews/summary` のゲートと同じ集計で、High / Medium の open / fixing / help_wanted / fixed を数える。PR 行とラウンドは自然キーで結ぶ。次の場合は `null` を返す。
 
 - レビューの無い PR
 - PR 行の `project_id` がタスクのプロジェクトと違う

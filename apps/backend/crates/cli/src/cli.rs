@@ -812,7 +812,7 @@ pub enum ReviewCommand {
         /// URL of the host (e.g. https://github.com). Needs --repo
         #[arg(long, value_name = "url", requires = "repo")]
         host_url: Option<String>,
-        /// Filter by state (open,fixing,fixed,verified,deferred,rejected)
+        /// Filter by state (open,fixing,help_wanted,fixed,verified,deferred,rejected)
         #[arg(long, value_name = "states")]
         state: Option<String>,
         /// Filter by severity (high,medium,low,nit)
@@ -844,10 +844,10 @@ pub enum ReviewCommand {
         /// Project key or UUID (default: `project` in .koyori-task.yaml)
         #[arg(long)]
         project: Option<String>,
-        /// New state (open,fixing,fixed,verified,deferred,rejected)
+        /// New state (open,fixing,help_wanted,fixed,verified,deferred,rejected)
         #[arg(long)]
         state: String,
-        /// Why the state changed (kept in the history)
+        /// Why the state changed (kept in the history). Recommended for help_wanted: say where you are stuck
         #[arg(long, value_name = "text")]
         note: Option<String>,
     },

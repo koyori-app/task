@@ -459,10 +459,13 @@ describe('TaskAttachments', () => {
       });
       return deletes;
     }
-    function mountAttachments(extra: { currentUserId?: string | null; isTenantAdmin?: boolean }) {
+    function mountAttachments(
+      extra: { currentUserId?: string | null; isTenantAdmin?: boolean },
+      queryClient = new QueryClient(),
+    ) {
       return mount(TaskAttachments, {
         props: { tenantId: 'tenant-1', projectId: 'project-1', taskId: 'TASK-1', ...extra },
-        global: { plugins: [[VueQueryPlugin, { queryClient: new QueryClient() }]] },
+        global: { plugins: [[VueQueryPlugin, { queryClient }]] },
       });
     }
     const detachSelector = (name: string) => `button[aria-label="${name} の添付を解除"]`;
@@ -539,11 +542,11 @@ describe('TaskAttachments', () => {
       expect(wrapper.text()).toContain('mine.txt');
     });
 
-    it('解除の応答を待つ間に別のタスクで開いた確認は、応答が届いても閉じない', async () => {
-      let finishDelete!: (response: Response) => void;
-      stubApi(
+    it('解除の応答を待つ間に別のタスクへ移っても、移った先の添付は解除でき、先の応答が届いても確認は閉じない', async () => {
+      const finishDelete: ((response: Response) => void)[] = [];
+      const deletes = stubApi(
         [row('1', 'first.txt', ME), row('2', 'second.txt', ME)],
-        () => new Promise<Response>((resolve) => (finishDelete = resolve)),
+        () => new Promise<Response>((resolve) => finishDelete.push(resolve)),
       );
       const wrapper = mountAttachments({ currentUserId: ME });
       await flushPromises();
@@ -558,13 +561,59 @@ describe('TaskAttachments', () => {
       await wrapper.get(detachSelector('second.txt')).trigger('click');
       await flushPromises();
       expect(wrapper.text()).toContain('「second.txt」をこのタスクから外します');
-      // 応答を待っているのは別の添付なので、この確認は「解除中…」にせず、キャンセルで閉じられる
-      expect(confirmButton(wrapper, '解除する').attributes('disabled')).toBeDefined();
+      // 応答を待っているのは別のタスクの添付なので、この確認の「解除する」は止めない
+      expect(confirmButton(wrapper, '解除する').attributes('disabled')).toBeUndefined();
       expect(confirmButton(wrapper, 'キャンセル').attributes('disabled')).toBeUndefined();
 
-      finishDelete(new Response(null, { status: 204 }));
+      finishDelete[0](new Response(null, { status: 204 }));
       await flushPromises();
       expect(wrapper.text()).toContain('「second.txt」をこのタスクから外します');
+
+      await confirmButton(wrapper, '解除する').trigger('click');
+      await flushPromises();
+      expect(deletes.map((path) => path.split('/tasks/')[1])).toEqual([
+        'TASK-1/attachments/1',
+        'TASK-2/attachments/2',
+      ]);
+    });
+
+    it('同じタスクの別の添付の応答待ちの間は、確認の「解除する」を止める', async () => {
+      const deletes = stubApi(
+        [row('1', 'first.txt', ME), row('2', 'second.txt', ME)],
+        () => new Promise<Response>(() => {}),
+      );
+      const wrapper = mountAttachments({ currentUserId: ME });
+      await flushPromises();
+      await wrapper.get(detachSelector('first.txt')).trigger('click');
+      await flushPromises();
+      await confirmButton(wrapper, '解除する').trigger('click');
+      await flushPromises();
+
+      // 応答待ちの確認は閉じられないので、別の添付の確認は行のボタンから開く
+      await wrapper.get(detachSelector('second.txt')).trigger('click');
+      await flushPromises();
+      expect(wrapper.text()).toContain('「second.txt」をこのタスクから外します');
+      expect(confirmButton(wrapper, '解除する').attributes('disabled')).toBeDefined();
+      await confirmButton(wrapper, '解除する').trigger('click');
+      await flushPromises();
+      expect(deletes).toHaveLength(1);
+    });
+
+    it('欄を作り直しても、応答待ちの添付は解除を止めたままにする', async () => {
+      const deletes = stubApi([row('1', 'first.txt', ME)], () => new Promise<Response>(() => {}));
+      const queryClient = new QueryClient();
+      const before = mountAttachments({ currentUserId: ME }, queryClient);
+      await flushPromises();
+      await before.get(detachSelector('first.txt')).trigger('click');
+      await flushPromises();
+      await confirmButton(before, '解除する').trigger('click');
+      await flushPromises();
+      before.unmount();
+
+      const wrapper = mountAttachments({ currentUserId: ME }, queryClient);
+      await flushPromises();
+      expect(wrapper.get(detachSelector('first.txt')).attributes('disabled')).toBeDefined();
+      expect(deletes).toHaveLength(1);
     });
 
     it('API が 403 を返したら、解除できる人を明記する', async () => {

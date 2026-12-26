@@ -73,7 +73,7 @@ sidebar:
 
 head が新しく、High / Medium の未解決指摘があるとき、指摘を出した本人の名義で PR に変更要求（`REQUEST_CHANGES`）を出す。Approve と対になる操作で、画面・API・CLI に入口は無く、要約ジョブが自動で行う。
 
-- 条件は PR が open で、最新ラウンドの `head_sha` が今の PR head と同じで、High / Medium の未解決（`open` / `fixing` / `fixed`）が 1 件以上あること。Approve の条件の裏返しで、`fixed`（確認待ち）は `verified` になるまで未解決に数える
+- 条件は PR が open で、最新ラウンドの `head_sha` が今の PR head と同じで、High / Medium の未解決（`open` / `fixing` / `help_wanted` / `fixed`）が 1 件以上あること。Approve の条件の裏返しで、`fixed`（確認待ち）は `verified` になるまで未解決に数える
 - 出す人は、今の head にラウンドを出した人のうち、自分のラウンド（head を問わない）に High / Medium の未解決指摘がある人である。指摘を出していない人や、今の head を見ていない人には出さない。`github_app` の連携が無い人は飛ばす
 - 本人の同じ commit への最後の決定（`APPROVED` / `CHANGES_REQUESTED` / `DISMISSED`。`COMMENTED` は無視する）が `APPROVED` なら、次節の承認の取り消しとして出す。決定が無いときは新しく出す
 - 同じ commit に変更要求（目印の有無を問わない）か `DISMISSED` があれば出さない。前の head の変更要求が本人の最後の決定として残っているときも、GitHub 上は既に変更要求なので重ねて出さない。人の判断と争わず、ラウンドごとに同じレビューが増えるのも避ける

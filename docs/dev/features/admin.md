@@ -197,10 +197,10 @@ flowchart TD
 { "changed_fields": ["username"], "username": { "before": "alice", "after": "alice2" } }
 
 // task.description_revision.delete（版の本文は載せない）
-{ "task_id": "uuid", "project_id": "uuid", "revision_created_at": "...", "revision_editor_id": "uuid" }
+{ "tenant_id": "uuid", "task_id": "uuid", "project_id": "uuid", "revision_created_at": "...", "revision_editor_id": "uuid" }
 ```
 
-メンバー・招待・BOT の記録は `resource_id` がテナントの ID ではないので、テナントの削除で `tenant_id` の列が NULL になっても追えるよう、`metadata` に `tenant_id` を載せる。
+メンバー・招待・BOT・タスクの説明の版の削除の記録は `resource_id` がテナントの ID ではないので、テナントの削除で `tenant_id` の列が NULL になっても追えるよう、`metadata` に `tenant_id` を載せる。
 
 `tenant.update` の `icon_url` は `changed_fields` に名前だけを載せ、値は載せない。`description` の前後の値は先頭の 1,000 文字までである。PAT と招待のトークンは、ハッシュや末尾の文字も含めて載せない。
 

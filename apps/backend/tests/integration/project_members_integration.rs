@@ -1019,3 +1019,87 @@ async fn add_member_while_locked(demoted: bool, expected: StatusCode, rows: i64)
         app.cleanup_user(u.id).await;
     }
 }
+
+/// タスクが Postgres のバインド引数の上限（65,535 個）より多いプロジェクトからも、メンバーを外せる。
+/// 外した人のウォッチャー行は、そのプロジェクトの分だけ消える（TASK-865）。
+#[tokio::test]
+async fn removing_a_member_clears_their_watchers_past_the_bind_limit() {
+    let mut app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let alice = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let other = app.insert_tenant_project(owner.id).await;
+    seed_project_members(&mut app, &tp, &owner, &[&alice], &[(&alice, "Member")]).await;
+
+    for (project_id, tasks) in [(tp.project_id, 65_536_i32), (other.project_id, 1)] {
+        let status_id = Uuid::new_v4();
+        crate::common::insert_status(
+            &app.state.db,
+            status_id,
+            project_id,
+            "Todo",
+            "#000000",
+            0,
+            entity::project_statuses::StatusCategory::Todo,
+            false,
+            false,
+        )
+        .await
+        .expect("insert status");
+        app.state
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO tasks (id, project_id, seq_id, title, status_id, priority, progress_pct,
+                   is_archived, created_by, created_at, updated_at, require_all_assignees_done)
+                 SELECT gen_random_uuid(), $1, g, 't', $2, 'Medium', 0, false, $3, now(), now(), false
+                 FROM generate_series(1, $4) AS g",
+                [
+                    project_id.into(),
+                    status_id.into(),
+                    owner.id.into(),
+                    tasks.into(),
+                ],
+            ))
+            .await
+            .expect("insert tasks");
+        app.state
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO task_watchers (task_id, user_id, created_at)
+                 SELECT id, $2, now() FROM tasks WHERE project_id = $1 AND seq_id = 1",
+                [project_id.into(), alice.id.into()],
+            ))
+            .await
+            .expect("insert watcher");
+    }
+
+    let removed = app
+        .delete_with_session(&format!("{}/{}", members_path(&tp), alice.id))
+        .await;
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+
+    let watched: Vec<Uuid> = app
+        .state
+        .db
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT t.project_id FROM task_watchers w JOIN tasks t ON t.id = w.task_id
+             WHERE w.user_id = $1",
+            [alice.id.into()],
+        ))
+        .await
+        .expect("list watchers")
+        .iter()
+        .map(|row| row.try_get("", "project_id").expect("project_id"))
+        .collect();
+    assert_eq!(
+        watched,
+        [other.project_id],
+        "対象のプロジェクトの行だけが消え、別のプロジェクトの行は残る"
+    );
+
+    app.cleanup_user(owner.id).await;
+    app.cleanup_user(alice.id).await;
+}

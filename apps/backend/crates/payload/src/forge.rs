@@ -63,7 +63,7 @@ pub struct TaskForgePullRequest {
     pub role: OrUnknown<PullRequestRole>,
     /// head のブランチ名。この列を足す前に受けた PR は、次の PR イベントまで null
     pub head_branch: Option<String>,
-    /// マージを塞いでいるレビュー指摘（High / Medium の open / fixing / fixed）の件数。
+    /// マージを塞いでいるレビュー指摘（High / Medium の open / fixing / help_wanted / fixed）の件数。
     /// レビューの無い PR、タスクと別プロジェクトの PR 行、`read:review` を持たない PAT では null
     pub unresolved: Option<i64>,
 }

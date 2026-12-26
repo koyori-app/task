@@ -219,6 +219,7 @@ pub async fn delete_revision(
         &revision.id.to_string(),
         Some(tenant_id),
         Some(serde_json::json!({
+            "tenant_id": tenant_id,
             "task_id": task.id,
             "project_id": project_id,
             "revision_created_at": revision.created_at,
