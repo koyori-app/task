@@ -1,9 +1,12 @@
 //! 切り詰められた push のコミットと、MR のコミット一覧を GitLab から取る。
 
+use std::time::Duration;
+
 use forge_gitlab::{Commit, GitlabClient, GitlabError, ProjectRef};
 
 use crate::forge::events::ForgeCommit;
 use crate::forge::pull_request_commits::PullRequestCommitsPage;
+use crate::forge::pull_requests::HostUnavailable;
 
 /// 取り直しで使うコミットの上限（超えれば新しい方を残す）。GitHub の push の上限と同じ。
 const MAX_PUSH_COMMITS: usize = 2048;
@@ -22,6 +25,18 @@ fn forge_commit(commit: Commit) -> ForgeCommit {
         committed_at: commit.authored_date,
         html_url: commit.web_url,
     }
+}
+
+/// `429`・`5xx`・通信の失敗を [`HostUnavailable`] にする。
+pub fn host_failure(e: GitlabError) -> anyhow::Error {
+    if !e.is_transient() {
+        return e.into();
+    }
+    HostUnavailable {
+        reason: e.to_string(),
+        retry_after: e.retry_after().map(Duration::from_secs),
+    }
+    .into()
 }
 
 /// 取り直しの結果。
@@ -100,4 +115,30 @@ pub async fn fetch_merge_request_commits_page(
         commits: fetched.items.into_iter().map(forge_commit).collect(),
         host_limit_reached: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_failure_marks_only_the_temporary_ones() {
+        for (status, temporary) in [
+            (500, true),
+            (503, true),
+            (429, true),
+            (401, false),
+            (404, false),
+        ] {
+            let error = host_failure(GitlabError::Status {
+                status,
+                body: String::new(),
+                retry_after: Some(600),
+            });
+            assert_eq!(error.is::<HostUnavailable>(), temporary, "{status}");
+            if let Some(host) = error.downcast_ref::<HostUnavailable>() {
+                assert_eq!(host.retry_after, Some(Duration::from_secs(600)));
+            }
+        }
+    }
 }

@@ -3,7 +3,7 @@
 //! `user->token` と `token->user` は Lua で原子的に更新し、再送時の旧トークン無効化と
 //! 消費時の逆マッピング削除が同時リクエストでも崩れないようにする。
 //!
-//! ジョブごとの `issued_at`（世代）を Redis に保持し、Apalis リトライで古いジョブが
+//! トークンを出したジョブの世代（積んだ時刻とタスク ID）を Redis に保持し、古いジョブの遅れた試行が
 //! 新しいトークンを上書きしないようにする。
 
 use std::sync::LazyLock;
@@ -14,28 +14,30 @@ use super::email::normalize_email;
 use common::cache::redis::RedisConnection;
 
 /// 世代チェック後、旧 token キー削除 → 新 token/user/gen キー SET を一括実行。
-/// 返却: 1 = 反映した, 0 = より新しい世代、または同世代で別トークンのためスキップ。
-static STORE_TOKEN_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
+/// 世代の値は `{issued_at}:{task_id}`。`task_id` が空なら世代を比べずに反映する。
+/// 返却: 1 = 反映した, 0 = より新しい世代、または同時刻の別のジョブがあるためスキップ。
+pub(crate) static STORE_TOKEN_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
     redis::Script::new(
         r#"
         local user_key = KEYS[1]
         local gen_key = KEYS[2]
         local token_key = KEYS[3]
-        local new_token = ARGV[3]
-        local issued_at = tonumber(ARGV[5])
         local ttl = tonumber(ARGV[4])
+        local issued_at = ARGV[5]
+        local task_id = ARGV[6]
 
         local current_gen = redis.call('GET', gen_key)
         if current_gen then
-            local current_gen_num = tonumber(current_gen)
-            if current_gen_num > issued_at then
-                return 0
-            end
-            if current_gen_num == issued_at then
-                local current_token = redis.call('GET', user_key)
-                if current_token ~= new_token then
+            local current_at, current_task = string.match(current_gen, '^(%d+):(.*)$')
+            if tonumber(current_at) > tonumber(issued_at) then
+                if task_id ~= '' then
                     return 0
                 end
+                -- 比べずに反映するときも、世代は戻さない
+                issued_at = current_at
+            elseif tonumber(current_at) == tonumber(issued_at)
+                and task_id ~= '' and current_task ~= task_id then
+                return 0
             end
         end
 
@@ -45,7 +47,7 @@ static STORE_TOKEN_SCRIPT: LazyLock<redis::Script> = LazyLock::new(|| {
         end
         redis.call('SET', token_key, ARGV[2], 'EX', ttl)
         redis.call('SET', user_key, ARGV[3], 'EX', ttl)
-        redis.call('SET', gen_key, tostring(issued_at), 'EX', ttl)
+        redis.call('SET', gen_key, issued_at .. ':' .. task_id, 'EX', ttl)
         return 1
         "#,
     )
@@ -77,25 +79,28 @@ pub const REGISTER_COOLDOWN_SECS: u64 = 60;
 
 const KEY_TOKEN: &str = "email_verify:t:";
 const KEY_USER: &str = "email_verify:u:";
-const KEY_GEN: &str = "email_verify:gen:";
+/// `email_verify:gen:` は、試行の時刻を世代にしていた旧版の鍵。比べると新しい版のジョブが送らずに
+/// 終わるので、名前を分ける
+const KEY_GEN: &str = "email_verify:gen2:";
 const KEY_RESEND: &str = "email_verify:resend:e:";
 const KEY_REGISTER: &str = "email_verify:register:e:";
 
 /// 認証トークンを Redis に保存する（Lua で原子的に user/token/世代を更新）。
 ///
-/// Redis の現世代より `issued_at` が小さい場合は更新せず、Apalis リトライによる
-/// 古いジョブの上書きを防ぐ。同じ `issued_at` かつ同じ `token` のときだけ冪等に再反映する
-/// （同一ミリ秒で別トークンが発行された場合はスキップ）。
+/// Redis の現世代より `issued_at` が小さい場合は更新せず、古いジョブの遅れた試行による
+/// 上書きを防ぐ。同じ `issued_at` なら、同じ `task_id`（同じジョブの再試行）のときだけ
+/// 前のトークンを置き換える。
 ///
 /// # Arguments
 /// * `redis` - トークン・世代キーを保持する Redis 接続
 /// * `user_id` - 認証対象ユーザー ID
 /// * `token` - 保存する認証トークン文字列
-/// * `issued_at` - ジョブの発行世代（Unix ミリ秒。大きいほど新しい）
+/// * `issued_at` - ジョブを積んだ時刻（Unix ミリ秒。大きいほど新しい）
+/// * `task_id` - ジョブのタスク ID（空にしない）
 ///
 /// # Returns
 /// * `Ok(true)` - トークンと世代を反映した
-/// * `Ok(false)` - より新しい世代、または同世代の別トークンが既にあるためスキップした
+/// * `Ok(false)` - より新しい世代、または同時刻の別のジョブのトークンが既にあるためスキップした
 ///
 /// # Errors
 /// * Redis 接続・Lua スクリプト実行に失敗した場合
@@ -104,6 +109,7 @@ pub async fn store_token(
     user_id: Uuid,
     token: &str,
     issued_at: u64,
+    task_id: &str,
 ) -> Result<bool, anyhow::Error> {
     let mut conn = redis
         .conn
@@ -125,6 +131,7 @@ pub async fn store_token(
         .arg(token)
         .arg(&ttl)
         .arg(issued_at.to_string())
+        .arg(task_id)
         .invoke_async(&mut conn)
         .await
         .map_err(|e| anyhow::anyhow!("redis store_token script: {e}"))?;

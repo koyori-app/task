@@ -1,10 +1,11 @@
 //! TASK-611: レビュー可能な PR は実装対象のみを前方へ移す。古いイベント・再送・完了・言及は移さない。
 use crate::common::TestApp;
+use crate::forge_branches_commit_sync_integration::{api_commits, mount_page};
 use crate::forge_commit_links_integration::{
     insert_project, insert_status, insert_task, job_state, setup,
 };
 use crate::forge_pull_request_links_integration::{
-    deliver, github_mock, links, pr_payload, pr_row,
+    deliver, github_mock, links, mount_github_defaults, pr_payload, pr_row,
 };
 use entity::{forge_pull_request_roles, project_statuses, task_activities, tasks};
 use sea_orm::{
@@ -1330,6 +1331,248 @@ async fn an_unauthorized_app_is_neither_deferred_nor_settled() {
         .expect_err("the queue retries the job");
     assert_eq!(queued(&app, fx.tp.project_id, 920).await.len(), 1);
     assert_eq!(pull_request_count(&app, fx.tp.project_id, 920).await, 0);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// PR 取得 API（同じ更新時刻のときの取り直し）の応答を置く。
+async fn mount_pull_request(
+    server: &wiremock::MockServer,
+    number: i32,
+    response: wiremock::ResponseTemplate,
+) {
+    use wiremock::matchers::{method, path};
+    wiremock::Mock::given(method("GET"))
+        .and(path(format!("/repos/acme/backend/pulls/{number}")))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+/// コミット一覧が制限に当たったら、PR 行と読めた分を確定してから、示された時間だけ遅らせて
+/// 積み直す（TASK-881）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_limited_commit_list_defers_the_job_after_the_row_is_written() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let commits = api_commits('a', 0..130);
+    let list = |commits: &[serde_json::Value]| ResponseTemplate::new(200).set_body_json(commits);
+    // 1 ページ目で当たる形と、1 ページ目を読めて 2 ページ目で当たる形
+    for (seq, failed_page) in [(1, 1), (2, 2)] {
+        let number = 929 + seq;
+        let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, seq).await;
+        let mut event = ready_pull_request(&fx, number);
+        event["pull_request"]["body"] = format!("Closes {}-{seq}", fx.key).into();
+        if failed_page == 2 {
+            mount_page(&mock, number, 1, list(&commits[..100])).await;
+        }
+        let limited = ResponseTemplate::new(429).insert_header("retry-after", "600");
+        mount_page(&mock, number, failed_page, limited).await;
+        deliver(&app, &fx, &event)
+            .await
+            .unwrap_or_else(|e| panic!("#{number}: {e}"));
+        let read = || async {
+            let row = pr_row(&app, fx.tp.project_id, number).await;
+            let stored = entity::forge_pull_request_commits::Entity::find()
+                .filter(entity::forge_pull_request_commits::Column::PullRequestId.eq(row.id))
+                .count(&app.state.db)
+                .await
+                .unwrap();
+            (row.commits_complete, stored)
+        };
+        assert_eq!(
+            read().await,
+            (false, if failed_page == 2 { 100 } else { 0 }),
+            "#{number}"
+        );
+        assert_eq!(status(&app, task).await, review, "#{number}");
+
+        // 積んだ後に落ちて同じ試行が 2 度走っても、続きは 1 つで、待つ時刻より早くホストに聞かない
+        let original = queued(&app, fx.tp.project_id, number).await[0].0.clone();
+        let asked = mock.received_requests().await.unwrap().len();
+        process(&app, &original).await.unwrap();
+        assert_eq!(mock.received_requests().await.unwrap().len(), asked);
+        let jobs = queued(&app, fx.tp.project_id, number).await;
+        assert_eq!(jobs.len(), 2, "#{number}");
+        assert_eq!(jobs[1].0["host_retry"], 1);
+        assert!((570.0..605.0).contains(&jobs[1].1), "{}", jobs[1].1);
+
+        mock.reset().await;
+        mount_github_defaults(&mock).await;
+        // 続きは PR 行を確定済みなので PR を取り直さず、PR の取得が失敗していても同期を終える
+        mount_pull_request(&mock, number, ResponseTemplate::new(503)).await;
+        mount_page(&mock, number, 1, list(&commits[..100])).await;
+        mount_page(&mock, number, 2, list(&commits[100..])).await;
+        process(&app, &jobs[1].0).await.unwrap();
+        assert_eq!(read().await, (true, 130), "#{number}");
+        assert_eq!(status(&app, task).await, review, "#{number}");
+        assert_eq!(queued(&app, fx.tp.project_id, number).await.len(), 2);
+    }
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 権限の待ちが明けた直後にコミット一覧が制限に当たっても、回数を進めてもう一度待つ（TASK-881）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_commit_list_limited_right_after_the_permission_wait_is_deferred_again() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    let review = review_status(&app, fx.tp.project_id, "Review", 2, false).await;
+    let task = insert_task(&app, fx.tp.project_id, fx.status_id, fx.owner_id, 1).await;
+    let event = ready_pull_request(&fx, 932);
+    mount_permission(&mock, "yupix", ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &event).await.unwrap();
+    let first = queued(&app, fx.tp.project_id, 932).await[1].0.clone();
+
+    mock.reset().await;
+    mount_github_defaults(&mock).await;
+    let limited = ResponseTemplate::new(403).insert_header("x-ratelimit-remaining", "0");
+    mount_page(&mock, 932, 1, limited).await;
+    process(&app, &first).await.unwrap();
+    assert!(!pr_row(&app, fx.tp.project_id, 932).await.commits_complete);
+    assert_eq!(links(&app, task).await, [("body".to_owned(), true)]);
+    assert_eq!(status(&app, task).await, review);
+    let jobs = queued(&app, fx.tp.project_id, 932).await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].0["host_retry"], 2);
+    assert!((90.0..125.0).contains(&jobs[2].1), "{}", jobs[2].1);
+
+    mock.reset().await;
+    mount_github_defaults(&mock).await;
+    mount_pull_request(
+        &mock,
+        932,
+        ResponseTemplate::new(200).set_body_json(&event["pull_request"]),
+    )
+    .await;
+    process(&app, &jobs[2].0).await.unwrap();
+    assert!(pr_row(&app, fx.tp.project_id, 932).await.commits_complete);
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 同じ更新時刻の取り直しにホストが答えなければ、何も書かずに積み直す（TASK-881）。
+#[tokio::test]
+#[serial_test::serial]
+async fn a_same_second_refetch_failure_defers_without_writing() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    deliver(&app, &fx, &ready_pull_request(&fx, 933))
+        .await
+        .unwrap();
+    let mut edited = ready_pull_request(&fx, 933);
+    edited["action"] = "edited".into();
+    edited["pull_request"]["title"] = "payload title".into();
+    mount_pull_request(&mock, 933, ResponseTemplate::new(503)).await;
+    deliver(&app, &fx, &edited).await.unwrap();
+    assert_eq!(pr_row(&app, fx.tp.project_id, 933).await.title, "feat");
+    let jobs = queued(&app, fx.tp.project_id, 933).await;
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[2].0["host_retry"], 1);
+    assert!((30.0..65.0).contains(&jobs[2].1), "{}", jobs[2].1);
+
+    mock.reset().await;
+    mount_github_defaults(&mock).await;
+    edited["pull_request"]["title"] = "api title".into();
+    mount_pull_request(
+        &mock,
+        933,
+        ResponseTemplate::new(200).set_body_json(&edited["pull_request"]),
+    )
+    .await;
+    process(&app, &jobs[2].0).await.unwrap();
+    assert_eq!(pr_row(&app, fx.tp.project_id, 933).await.title, "api title");
+    clear_mock();
+    app.cleanup_user(fx.owner_id).await;
+}
+
+/// 取り直しとコミット一覧は、積み直しを使い切っても（`host_retry = 6`）、直らない応答（404）でも、
+/// 積み直さずにジョブを失敗にする（TASK-881）。
+#[tokio::test]
+#[serial_test::serial]
+async fn exhausted_or_lasting_host_failures_fail_the_job() {
+    use wiremock::ResponseTemplate;
+    let app = TestApp::new_with_github().await;
+    let fx = setup(&app).await;
+    let mock = github_mock().await;
+    for (number, host_retry, code) in [(934, 6, 503), (935, 0, 404)] {
+        mock.reset().await;
+        mount_github_defaults(&mock).await;
+        // 受信口を通して積むだけで、まだ処理しない
+        let post = async |event: &serde_json::Value| {
+            let delivery = Uuid::new_v4().to_string();
+            let status =
+                crate::forge_pull_request_links_integration::post_event(&app, &delivery, event)
+                    .await;
+            assert_eq!(status, 200);
+            let jobs = queued(&app, fx.tp.project_id, number).await;
+            let mut job = jobs
+                .into_iter()
+                .find(|(job, _)| job["delivery_id"] == delivery)
+                .unwrap()
+                .0;
+            job["host_retry"] = host_retry.into();
+            job
+        };
+        let opened = post(&ready_pull_request(&fx, number)).await;
+        mount_page(&mock, number, 1, ResponseTemplate::new(code)).await;
+        process(&app, &opened)
+            .await
+            .expect_err("the commit list failure fails the job");
+        assert!(
+            !pr_row(&app, fx.tp.project_id, number)
+                .await
+                .commits_complete,
+            "#{number}"
+        );
+
+        let mut edited = ready_pull_request(&fx, number);
+        edited["action"] = "edited".into();
+        edited["pull_request"]["title"] = "payload title".into();
+        let edited = post(&edited).await;
+        mount_pull_request(&mock, number, ResponseTemplate::new(code)).await;
+        process(&app, &edited)
+            .await
+            .expect_err("the refetch failure fails the job");
+        assert_eq!(pr_row(&app, fx.tp.project_id, number).await.title, "feat");
+        assert_eq!(
+            queued(&app, fx.tp.project_id, number).await.len(),
+            2,
+            "#{number} は続きを積まない"
+        );
+    }
+
+    // トークンの応答が読み切れて型に合わないのも、待っても直らない（権限を聞かない `edited` で見る）
+    let mut edited = ready_pull_request(&fx, 935);
+    edited["action"] = "edited".into();
+    let delivery = Uuid::new_v4().to_string();
+    crate::forge_pull_request_links_integration::post_event(&app, &delivery, &edited).await;
+    let job = queued(&app, fx.tp.project_id, 935)
+        .await
+        .into_iter()
+        .find(|(job, _)| job["delivery_id"] == delivery)
+        .unwrap()
+        .0;
+    mock.reset().await;
+    wiremock::Mock::given(wiremock::matchers::path_regex(
+        r"^/app/installations/\d+/access_tokens$",
+    ))
+    .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({ "token": "t" })))
+    .mount(&mock)
+    .await;
+    process(&app, &job)
+        .await
+        .expect_err("the malformed token fails the job");
+    assert_eq!(queued(&app, fx.tp.project_id, 935).await.len(), 3);
     clear_mock();
     app.cleanup_user(fx.owner_id).await;
 }

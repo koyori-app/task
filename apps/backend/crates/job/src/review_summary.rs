@@ -42,7 +42,6 @@ use service::github::pr_comments::{
 use crate::JobState;
 
 pub const QUEUE_NAME: &str = "review_summary";
-pub const MAX_RETRIES: usize = 3;
 
 /// キューを見に行く間隔。「更新待ち」フラグの TTL は、この刻みで待たされる時間より
 /// 十分に長くないと、ジョブが走り出す前にフラグが切れて合流が効かなくなる。
@@ -419,10 +418,10 @@ pub async fn process_with_limits(
     )
     .await?
     else {
-        // 自分の番ではないだけで、失敗ではない。ジョブの再試行に任せると
-        // バックオフが無いぶん数ミリ秒で試行回数を使い切り、「更新待ち」の印だけが
-        // 残って生きたジョブが 1 本も無い状態になる（印の TTL のあいだ、以降の
-        // 遷移は合流で捨てられる）。印を落として積み直し、待つのはキューに任せる
+        // 自分の番ではないだけで、失敗ではない。失敗にして再試行に任せると、
+        // 試行の回数を使い、使い切れば Sentry に出る。待つ間も「更新待ち」の印が
+        // 残るので、以降の遷移は合流で捨てられる。印を落として積み直し、
+        // 待つのはキューに任せる
         tracing::info!(
             project_id = %job.project_id,
             pr = job.pr_number,

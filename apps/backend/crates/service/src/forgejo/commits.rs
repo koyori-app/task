@@ -1,11 +1,11 @@
 //! push で切り詰められたコミット・PR のコミット一覧・PR の現在の状態を Forgejo から取る。
 
 use forge_core::Repository;
-use forge_forgejo::{Commit, ForgejoClient};
+use forge_forgejo::{Commit, ForgejoClient, ForgejoError};
 
 use crate::forge::events::{ForgeCommit, ForgeRepo};
 use crate::forge::pull_request_commits::PullRequestCommitsPage;
-use crate::forge::pull_requests::PullRequestSnapshot;
+use crate::forge::pull_requests::{HostUnavailable, PullRequestSnapshot};
 
 /// 1 ページの件数（Forgejo の既定の上限）。
 const PAGE_LIMIT: u32 = 50;
@@ -23,6 +23,22 @@ fn forge_commit(commit: Commit) -> ForgeCommit {
         committed_at: commit.commit.author.date,
         html_url: commit.html_url,
     }
+}
+
+/// `429`・`5xx`・通信の失敗を [`HostUnavailable`] にする。
+fn host_failure(e: ForgejoError) -> anyhow::Error {
+    let temporary = matches!(e, ForgejoError::Transport(_))
+        || e.status()
+            .is_some_and(|status| status == 429 || status >= 500);
+    if !temporary {
+        return e.into();
+    }
+    // Forgejo のクライアントは応答のヘッダーを渡さないので、待つ時間は分からない
+    HostUnavailable {
+        reason: e.to_string(),
+        retry_after: None,
+    }
+    .into()
 }
 
 /// 取り直しの 1 ページ分。
@@ -90,7 +106,8 @@ pub async fn fetch_pull_request_commits_page(
 ) -> Result<PullRequestCommitsPage, anyhow::Error> {
     let fetched = client
         .list_pull_request_commits(&repository(repo), i64::from(number), page, PAGE_LIMIT)
-        .await?;
+        .await
+        .map_err(host_failure)?;
     Ok(PullRequestCommitsPage {
         next_page: (fetched.has_next && !fetched.items.is_empty()).then_some(page + 1),
         commits: fetched.items.into_iter().map(forge_commit).collect(),
@@ -106,6 +123,29 @@ pub async fn fetch_pull_request(
 ) -> Result<PullRequestSnapshot, anyhow::Error> {
     let pr = client
         .pull_request(&repository(repo), i64::from(number))
-        .await?;
+        .await
+        .map_err(host_failure)?;
     Ok(super::webhook_events::snapshot(pr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_failure_marks_only_the_temporary_ones() {
+        for (status, temporary) in [
+            (500, true),
+            (503, true),
+            (429, true),
+            (401, false),
+            (404, false),
+        ] {
+            let error = host_failure(ForgejoError::Status {
+                status,
+                body: String::new(),
+            });
+            assert_eq!(error.is::<HostUnavailable>(), temporary, "{status}");
+        }
+    }
 }

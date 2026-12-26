@@ -102,7 +102,7 @@ fn needs_author_permission(snapshot: &PullRequestSnapshot, repo: &ForgeRepo) -> 
         && head_is_in_repo(snapshot.head_repo.as_ref(), repo)
 }
 
-/// 作者の権限を聞いたが、ホストが一時的に答えなかった。DB や設定の失敗はこの型にしない。
+/// ホストに聞いたが、一時的に答えなかった。DB や設定の失敗、直らない応答はこの型にしない。
 #[derive(Debug, thiserror::Error)]
 #[error("{reason}")]
 pub struct HostUnavailable {
