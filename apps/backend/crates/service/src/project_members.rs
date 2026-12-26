@@ -4,7 +4,7 @@ use crate::db_handle::DbConn;
 use std::collections::{HashMap, HashSet};
 
 use sea_orm::prelude::Uuid;
-use sea_orm::sea_query::LockType;
+use sea_orm::sea_query::{LockType, Query};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
     EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
@@ -402,20 +402,19 @@ pub async fn remove_member(
         return Err(AppError::Conflict);
     }
     // プロジェクト配下タスクの watcher を削除してから member を削除
-    let task_ids: Vec<Uuid> = tasks::Entity::find()
-        .select_only()
-        .column(tasks::Column::Id)
-        .filter(tasks::Column::ProjectId.eq(project_id))
-        .into_tuple::<Uuid>()
-        .all(&txn)
+    task_watchers::Entity::delete_many()
+        .filter(task_watchers::Column::UserId.eq(member_user_id))
+        .filter(
+            task_watchers::Column::TaskId.in_subquery(
+                Query::select()
+                    .column(tasks::Column::Id)
+                    .from(tasks::Entity)
+                    .and_where(tasks::Column::ProjectId.eq(project_id))
+                    .to_owned(),
+            ),
+        )
+        .exec(&txn)
         .await?;
-    if !task_ids.is_empty() {
-        task_watchers::Entity::delete_many()
-            .filter(task_watchers::Column::UserId.eq(member_user_id))
-            .filter(task_watchers::Column::TaskId.is_in(task_ids))
-            .exec(&txn)
-            .await?;
-    }
     project_members::Entity::delete_by_id(member.id)
         .exec(&txn)
         .await?;
