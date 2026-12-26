@@ -11,8 +11,11 @@ use payload::sprints::*;
 use payload::tasks::TaskResponse;
 use sea_orm::sea_query::LockType;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait, prelude::Uuid,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect, Select, TransactionTrait,
+    prelude::{DateTimeWithTimeZone, Uuid},
 };
 
 fn validate_date_range(start: NaiveDate, end: NaiveDate) -> Result<(), AppError> {
@@ -64,9 +67,30 @@ async fn done_status_ids<C: ConnectionTrait>(
         .collect())
 }
 
+/// 件数とバーンダウンに要る列
+#[derive(FromQueryResult)]
+struct SprintTaskRow {
+    status_id: Uuid,
+    created_at: DateTimeWithTimeZone,
+    completed_at: Option<DateTimeWithTimeZone>,
+}
+
+/// スプリントのタスクから `SprintTaskRow` の列だけを選ぶ（説明文などは読まない）
+fn sprint_task_select(sprint_id: Uuid) -> Select<tasks::Entity> {
+    tasks::Entity::find()
+        .select_only()
+        .columns([
+            tasks::Column::StatusId,
+            tasks::Column::CreatedAt,
+            tasks::Column::CompletedAt,
+        ])
+        .filter(tasks::Column::SprintId.eq(sprint_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+}
+
 fn build_burndown(
     sprint: &sprints::Model,
-    sprint_tasks: &[tasks::Model],
+    sprint_tasks: &[SprintTaskRow],
     done_statuses: &HashSet<Uuid>,
 ) -> Vec<BurndownPoint> {
     let today = chrono::Utc::now().date_naive();
@@ -132,9 +156,8 @@ async fn build_sprint_detail<C: ConnectionTrait>(
     sprint: sprints::Model,
 ) -> Result<SprintDetail, AppError> {
     let done_statuses = done_status_ids(db, sprint.project_id).await?;
-    let sprint_tasks = tasks::Entity::find()
-        .filter(tasks::Column::SprintId.eq(sprint.id))
-        .filter(tasks::Column::DeletedAt.is_null())
+    let sprint_tasks = sprint_task_select(sprint.id)
+        .into_model::<SprintTaskRow>()
         .all(db)
         .await?;
 
@@ -468,4 +491,23 @@ pub async fn assign_tasks_to_sprint(
 
     txn.commit().await?;
     crate::task_responses::build_task_responses(db, updated).await
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{DbBackend, QueryTrait};
+
+    use super::*;
+
+    #[test]
+    fn sprint_task_select_reads_only_the_columns_for_counts_and_burndown() {
+        let sql = sprint_task_select(Uuid::new_v4())
+            .build(DbBackend::Postgres)
+            .sql;
+        for column in [r#""status_id""#, r#""created_at""#, r#""completed_at""#] {
+            assert!(sql.contains(column), "{sql}");
+        }
+        assert!(!sql.contains(r#""description""#), "{sql}");
+        assert!(!sql.contains(r#""title""#), "{sql}");
+    }
 }

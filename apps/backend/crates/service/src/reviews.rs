@@ -116,7 +116,7 @@ impl From<ReviewError> for common::error::AppError {
                 "PR #{pr} にレビューラウンドがありません（PR 番号と from_repo を確かめてください）"
             )),
             ReviewError::NothingToCarryOver { from_pr, to_pr } => Self::ConflictDetail(format!(
-                "PR #{from_pr} に引き継げる指摘がありません（未解決（open / fixing / fixed）で、PR #{to_pr} へまだ引き継いでいないものが対象です）"
+                "PR #{from_pr} に引き継げる指摘がありません（未解決（open / fixing / help_wanted / fixed）で、PR #{to_pr} へまだ引き継いでいないものが対象です）"
             )),
             ReviewError::AmbiguousPullRequestHost => {
                 Self::ConflictDetail("ambiguous-pull-request-host".into())
@@ -525,7 +525,7 @@ fn carry_origin_label(
     }
 }
 
-/// 別の PR の未解決（open / fixing / fixed）の指摘を、`to_pr` の新しいラウンドへ写す。
+/// 別の PR の未解決（open / fixing / help_wanted / fixed）の指摘を、`to_pr` の新しいラウンドへ写す。
 ///
 /// 元の記録には触れない。未解決の指摘を持つ元ラウンド 1 本につき、写しのラウンドを
 /// 1 本作る（`carried_by` を持ち、[`review_rounds`] には数えない）。写しの作成者と
@@ -720,6 +720,8 @@ pub fn can_transition(from: FindingState, to: FindingState) -> bool {
         (Open, Fixed) | (Fixed, Verified) => true,
         // 修正への着手と、その取り消し（着手を経ずに fixed を宣言してもよい）
         (Open, Fixing) | (Fixing, Open) | (Fixing, Fixed) => true,
+        // 助けの要請と、その取り消し・修正の再開・修正の宣言
+        (Open | Fixing, HelpWanted) | (HelpWanted, Open | Fixing | Fixed) => true,
         // 繰り延べと取り消し（繰り延べられる重大度は [`FindingSeverity::can_defer`] で見る）
         (Open, Deferred) | (Deferred, Open) => true,
         // 指摘自体の棄却と再オープン
@@ -1756,7 +1758,7 @@ pub async fn project_blocks_at_head<C: ConnectionTrait>(
     Ok(blocking_count(&counts) > 0)
 }
 
-/// マージを塞いでいる指摘の件数（High / Medium かつ open / fixed）。
+/// マージを塞いでいる指摘の件数（High / Medium かつ open / fixing / help_wanted / fixed）。
 pub fn blocking_count(counts: &[(FindingSeverity, FindingState, u64)]) -> u64 {
     counts
         .iter()
@@ -2402,6 +2404,7 @@ pub fn render_summary_comment(
             for state in [
                 FindingState::Open,
                 FindingState::Fixing,
+                FindingState::HelpWanted,
                 FindingState::Fixed,
                 FindingState::Verified,
                 FindingState::Deferred,
@@ -2562,6 +2565,11 @@ mod tests {
             (Open, Fixing),
             (Fixing, Open),
             (Fixing, Fixed),
+            (Open, HelpWanted),
+            (Fixing, HelpWanted),
+            (HelpWanted, Open),
+            (HelpWanted, Fixing),
+            (HelpWanted, Fixed),
             (Fixed, Open),
             (Open, Deferred),
             (Deferred, Open),
@@ -2573,7 +2581,7 @@ mod tests {
         }
 
         // verified は終端。誤りは新しいラウンドで出し直す
-        for to in [Open, Fixing, Fixed, Deferred, Rejected] {
+        for to in [Open, Fixing, HelpWanted, Fixed, Deferred, Rejected] {
             assert!(
                 !can_transition(Verified, to),
                 "verified -> {to:?} は許されない"
@@ -2586,9 +2594,22 @@ mod tests {
         // 着手中のものは確認・繰り延べ・棄却へ直接進めない（fixed か open を経る）
         for to in [Verified, Deferred, Rejected] {
             assert!(!can_transition(Fixing, to), "fixing -> {to:?} は許されない");
+            assert!(
+                !can_transition(HelpWanted, to),
+                "help_wanted -> {to:?} は許されない"
+            );
+        }
+        // 助けを求められるのは open と fixing からだけ
+        for from in [Fixed, Verified, Deferred, Rejected] {
+            assert!(
+                !can_transition(from, HelpWanted),
+                "{from:?} -> help_wanted は許されない"
+            );
         }
         // 同じ状態への遷移は不可（履歴だけが増えるのを防ぐ）
-        for state in [Open, Fixing, Fixed, Verified, Deferred, Rejected] {
+        for state in [
+            Open, Fixing, HelpWanted, Fixed, Verified, Deferred, Rejected,
+        ] {
             assert!(!can_transition(state, state), "{state:?} -> 自分自身");
         }
     }
@@ -2722,6 +2743,11 @@ mod tests {
             (Open, Fixing),
             (Fixing, Open),
             (Fixing, Fixed),
+            (Open, HelpWanted),
+            (Fixing, HelpWanted),
+            (HelpWanted, Open),
+            (HelpWanted, Fixing),
+            (HelpWanted, Fixed),
             (Open, Deferred),
             (Deferred, Open),
         ] {
@@ -2920,6 +2946,18 @@ mod tests {
         assert!(!reviewed.contains("未レビュー"), "{reviewed}");
     }
 
+    /// 助けを求めている指摘も表に出し、未解決としてマージを塞ぐ。
+    #[test]
+    fn summary_comment_lists_help_wanted_as_blocking() {
+        let body = render_summary_comment(
+            &snapshot(vec![(FindingSeverity::High, HelpWanted, 1)]),
+            MARKER,
+            "2026-08-26 10:00",
+        );
+        assert!(body.contains("| High | HelpWanted | 1 |"), "{body}");
+        assert!(body.contains("マージ不可"), "{body}");
+    }
+
     #[test]
     fn summary_comment_without_findings_says_so() {
         let body = render_summary_comment(&snapshot(vec![]), MARKER, "2026-08-26 10:00");
@@ -2934,6 +2972,8 @@ mod tests {
             (FindingSeverity::Medium, Fixed, 2),
             // 着手しただけでは解消していない
             (FindingSeverity::High, Fixing, 17),
+            // 助けを求めているだけでも解消していない
+            (FindingSeverity::High, HelpWanted, 1),
             // 確認済み・繰り延べ・棄却はマージを塞がない
             (FindingSeverity::High, Verified, 5),
             (FindingSeverity::Medium, Rejected, 7),
@@ -2941,7 +2981,7 @@ mod tests {
             (FindingSeverity::Low, Open, 11),
             (FindingSeverity::Nit, Fixed, 13),
         ];
-        assert_eq!(blocking_count(&counts), 20);
+        assert_eq!(blocking_count(&counts), 21);
     }
 }
 
@@ -3000,6 +3040,7 @@ mod edit_tests {
         ));
         for state in [
             FindingState::Fixing,
+            FindingState::HelpWanted,
             FindingState::Fixed,
             FindingState::Verified,
             FindingState::Deferred,

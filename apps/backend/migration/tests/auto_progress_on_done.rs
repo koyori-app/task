@@ -1,4 +1,4 @@
-//! m20261223120000_auto_progress_on_done。設定と進捗の退避先を足し、今ある行は変えない。
+//! m20261225050000_auto_progress_on_done。設定と進捗の退避先を足し、今ある行は変えない。
 mod support;
 
 use migration::Migrator;
@@ -6,7 +6,7 @@ use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::{ConnectionTrait, DatabaseConnection};
 use support::{position, rows, scratch_db, steps_down_to};
 
-const TARGET: &str = "m20261223120000_auto_progress_on_done";
+const TARGET: &str = "m20261225050000_auto_progress_on_done";
 const COLUMNS: &str = "SELECT table_name || '.' || column_name || ' ' || data_type || ' '
          || is_nullable || ' ' || coalesce(column_default, '-')
      FROM information_schema.columns

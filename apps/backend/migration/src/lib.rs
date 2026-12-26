@@ -14,9 +14,10 @@ mod m20261210210000_drive_quota_bytes;
 mod m20261210220000_personal_token_projects;
 mod m20261213000000_notification_discord_mention;
 mod m20261222000000_totp_last_used_step;
-mod m20261223060000_user_review_automation;
-mod m20261223120000_auto_progress_on_done;
 mod m20261224000000_webhook_sending_until;
+mod m20261225000000_legacy_enum_value_checks;
+mod m20261225030000_user_review_automation;
+mod m20261225050000_auto_progress_on_done;
 pub mod squash;
 
 pub use squash::adopt_squashed_history;
@@ -42,8 +43,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261213000000_notification_discord_mention::Migration),
             Box::new(m20261222000000_totp_last_used_step::Migration),
             Box::new(m20261224000000_webhook_sending_until::Migration),
-            Box::new(m20261223060000_user_review_automation::Migration),
-            Box::new(m20261223120000_auto_progress_on_done::Migration),
+            Box::new(m20261225000000_legacy_enum_value_checks::Migration),
+            Box::new(m20261225030000_user_review_automation::Migration),
+            Box::new(m20261225050000_auto_progress_on_done::Migration),
         ]
     }
 }
