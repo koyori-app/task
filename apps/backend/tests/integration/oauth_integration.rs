@@ -701,6 +701,7 @@ async fn oauth_callback_requires_2fa_setup_for_every_membership_form() {
                 inherit_tenant_members: Set(true),
                 default_status_id: Set(None),
                 default_done_status_id: Set(None),
+                auto_progress_on_done: Set(false),
             }
             .insert(&app.state.db)
             .await

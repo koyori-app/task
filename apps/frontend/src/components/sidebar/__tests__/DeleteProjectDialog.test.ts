@@ -40,6 +40,7 @@ const sampleProject: ProjectResponse = {
   key: 'ALPHA',
   is_personal: false,
   inherit_tenant_members: true,
+  auto_progress_on_done: false,
   icon_emoji: null,
   icon_url: null,
   personal_owner_id: null,

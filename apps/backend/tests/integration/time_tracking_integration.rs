@@ -38,6 +38,7 @@ async fn setup_task_fixture(app: &TestApp, owner_id: Uuid) -> TaskFixture {
         status_id: Set(status_id),
         priority: Set(entity::tasks::TaskPriority::Medium),
         progress_pct: Set(0),
+        progress_before_done: Set(None),
         parent_task_id: Set(None),
         milestone_id: Set(None),
         soft_deadline: Set(None),

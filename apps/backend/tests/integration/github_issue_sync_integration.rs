@@ -1,4 +1,7 @@
-use crate::common::{TestApp, TestTenantProject, unique_installation_id};
+use crate::common::{
+    TestApp, TestTenantProject, progress_of, set_auto_progress, set_progress,
+    unique_installation_id,
+};
 use axum::http::StatusCode;
 use backend::utils::github::sync::{apply_issue_event, import_project, push_task};
 use entity::{
@@ -549,6 +552,73 @@ async fn github_issue_sync_suite() {
             ],
         )
         .await;
+
+        app.cleanup_user(owner.id).await;
+    }
+
+    // 4a. 完了時に進捗を 100% にする設定（TASK-686）— 取り込み・close・reopen で同じ規則になる
+    {
+        let owner = app.insert_user(false, false).await;
+        let tp = app.insert_tenant_project(owner.id).await;
+        seed_statuses(&app, tp.project_id).await;
+        insert_integration(&app, tp.project_id, owner.id).await;
+        set_auto_progress(&app.state.db, tp.project_id, true).await;
+        import_project(
+            &app.state.db,
+            &app.state.http_client,
+            &github,
+            tp.project_id,
+        )
+        .await
+        .expect("import");
+        let rows = project_tasks(&app, tp.project_id).await;
+        let (open, closed) = (rows[0].id, rows[1].id);
+        assert_eq!(progress_of(&app.state.db, open).await, (0, None));
+        assert_eq!(progress_of(&app.state.db, closed).await, (100, Some(0)));
+
+        set_progress(&app.state.db, open, 37, None).await;
+        for (action, title, state, at, expected) in [
+            (
+                "closed",
+                "ログインできない",
+                "closed",
+                T_EVENT,
+                (100, Some(37)),
+            ),
+            // 古い再送は捨てる
+            (
+                "reopened",
+                "ログインできない",
+                "open",
+                T_STALE,
+                (100, Some(37)),
+            ),
+            // 閉じたままの編集では退避し直さない
+            ("edited", "題を変えた", "closed", T_PUSH, (100, Some(37))),
+            ("reopened", "題を変えた", "open", T_ECHO, (37, None)),
+        ] {
+            let event = serde_json::json!({
+                "action": action,
+                "issue": issue_json(1, title, Some("再現手順"), state, at),
+            });
+            apply_issue_event(&app.state.db, tp.project_id, &event)
+                .await
+                .expect("apply issue event");
+            assert_eq!(
+                progress_of(&app.state.db, open).await,
+                expected,
+                "{action} {at}"
+            );
+        }
+        // 閉じた状態で取り込んだタスクは、再開で 0 に戻る
+        let event = serde_json::json!({
+            "action": "reopened",
+            "issue": issue_json(2, "古いバグ", None, "open", T_EVENT),
+        });
+        apply_issue_event(&app.state.db, tp.project_id, &event)
+            .await
+            .expect("reopen imported issue");
+        assert_eq!(progress_of(&app.state.db, closed).await, (0, None));
 
         app.cleanup_user(owner.id).await;
     }

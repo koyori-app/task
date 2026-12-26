@@ -35,6 +35,7 @@ pub(crate) async fn insert_task(
         status_id: Set(status_id),
         priority: Set(tasks::TaskPriority::Medium),
         progress_pct: Set(0),
+        progress_before_done: Set(None),
         parent_task_id: Set(None),
         milestone_id: Set(None),
         sprint_id: Set(None),

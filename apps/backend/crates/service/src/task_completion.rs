@@ -192,6 +192,8 @@ pub async fn complete_assignee<C: ConnectionTrait>(
     let mut active: tasks::ActiveModel = task.into();
     active.status_id = Set(done.id);
     active.completed_at = Set(crate::statuses::completed_at_in(&done, completed_at));
+    let auto_progress = crate::task_progress::enabled(txn, project_id).await?;
+    crate::task_progress::apply(&mut active, Some((false, true)), auto_progress, None);
     active.updated_at = Set(now.into());
     let task = active.update(txn).await?;
     dispatch(

@@ -249,7 +249,7 @@ export const MemberReadOnly: Story = {
     await expect(canvas.findByRole('heading', { name: '一般' })).resolves.toBeInTheDocument();
     await expect(
       canvas.findByText(
-        '名前・説明・アイコンを変更できるのは、テナントのオーナーと Admin だけです。',
+        '名前・説明・アイコン・完了時の進捗を変更できるのは、テナントのオーナーと Admin だけです。',
       ),
     ).resolves.toBeInTheDocument();
     await expect(canvas.queryByRole('button', { name: '変更を保存' })).toBeNull();

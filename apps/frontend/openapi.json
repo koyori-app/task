@@ -43361,9 +43361,14 @@
           "tenant_id",
           "key",
           "is_personal",
-          "inherit_tenant_members"
+          "inherit_tenant_members",
+          "auto_progress_on_done"
         ],
         "properties": {
+          "auto_progress_on_done": {
+            "type": "boolean",
+            "description": "タスクが完了へ入ったときに進捗を 100% にし、再開したときに元へ戻すか。\nこの欄を返さない旧いサーバーの応答は「しない」として読む"
+          },
           "description": {
             "type": "string"
           },
@@ -46569,6 +46574,10 @@
       "UpdateProjectRequest": {
         "type": "object",
         "properties": {
+          "auto_progress_on_done": {
+            "type": ["boolean", "null"],
+            "description": "タスクが完了へ入ったときに進捗を 100% にし、再開したときに元へ戻すか。\n切り替えても、今あるタスクの進捗は変えない。省略か `null` なら変えない"
+          },
           "clear_icon_emoji": {
             "type": "boolean"
           },

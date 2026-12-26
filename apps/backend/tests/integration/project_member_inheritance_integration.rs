@@ -506,3 +506,55 @@ async fn inheritance_cannot_be_stopped_while_no_one_is_listed() {
         .await;
     assert_eq!(res.status(), StatusCode::OK);
 }
+
+/// 「完了時に進捗を 100% にする」はプロジェクト本体の設定なので、メンバーを変えられるだけの
+/// プロジェクトの Admin には許さない。継承と一緒に送っても、両方とも変わらない（TASK-686）
+#[tokio::test]
+async fn auto_progress_needs_the_project_manager_even_with_inheritance() {
+    let f = fixture().await;
+    let settings = async || {
+        let res = f
+            .app
+            .get_with_bearer(&f.project_path(), &f.listed_token)
+            .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        (
+            body["inherit_tenant_members"].as_bool().unwrap(),
+            body["auto_progress_on_done"].as_bool().unwrap(),
+        )
+    };
+    assert_eq!(settings().await, (true, false));
+
+    for body in [
+        json!({"auto_progress_on_done": true}),
+        json!({"auto_progress_on_done": true, "inherit_tenant_members": false}),
+    ] {
+        let res = f
+            .app
+            .put_json_with_bearer(&f.project_path(), body, &f.listed_token)
+            .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert_eq!(settings().await, (true, false));
+    }
+    // 継承だけなら変えられる
+    let res = f
+        .app
+        .put_json_with_bearer(
+            &f.project_path(),
+            json!({"inherit_tenant_members": false}),
+            &f.listed_token,
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    // テナントのオーナーは一緒に変えられる
+    let res = f
+        .app
+        .put_json_with_session(
+            &f.project_path(),
+            json!({"auto_progress_on_done": true, "inherit_tenant_members": true}),
+        )
+        .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(settings().await, (true, true));
+}

@@ -104,6 +104,7 @@ pub async fn create_project(
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
             default_done_status_id: Set(None),
+            auto_progress_on_done: Set(false),
         };
         match project.insert(&txn).await {
             Ok(model) => break (txn, model),
@@ -260,6 +261,9 @@ pub async fn update_project(
     let mut active: projects::ActiveModel = project.into();
     if let Some(inherit) = payload.inherit_tenant_members {
         active.inherit_tenant_members = Set(inherit);
+    }
+    if let Some(auto_progress) = payload.auto_progress_on_done {
+        active.auto_progress_on_done = Set(auto_progress);
     }
     if let Some(name) = payload.name {
         active.name = Set(name);

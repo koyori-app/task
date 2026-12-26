@@ -44,6 +44,7 @@ const sampleProject: ProjectResponse = {
   key: 'ALPHA',
   is_personal: false,
   inherit_tenant_members: true,
+  auto_progress_on_done: false,
   icon_emoji: '🎨',
   icon_url: null,
   personal_owner_id: null,
@@ -362,6 +363,112 @@ describe('ProjectSettingsView', () => {
     expect(document.body.textContent).not.toContain('プロジェクトを更新できませんでした');
   });
 
+  describe('完了時に進捗を100%にする', () => {
+    const on: ProjectResponse = { ...sampleProject, auto_progress_on_done: true };
+    const body = { name: 'Team Alpha', description: 'Shared project' };
+
+    function toggle() {
+      const el = document.body.querySelector<HTMLElement>('#auto-progress-on-done');
+      if (!el) throw new Error('switch not found');
+      return el;
+    }
+    const checked = () => toggle().getAttribute('aria-checked');
+    async function submit() {
+      await formEl().trigger('submit');
+      await flushPromises();
+    }
+    const sentBody = () => updateMutateAsync.mock.lastCall![0].body;
+
+    it('保存済みの値を出し、変えたときだけ PUT に載せる', async () => {
+      const wrapper = mountView();
+      await flushPromises();
+      expect(checked()).toBe('false');
+
+      // オンにして保存
+      updateMutateAsync.mockResolvedValue(on);
+      toggle().click();
+      await flushPromises();
+      await submit();
+      expect(sentBody()).toEqual({ ...body, auto_progress_on_done: true });
+      // 一覧の取り直しが届く前でも保存した値を出し、もう一度保存しても送らない
+      expect(checked()).toBe('true');
+      await submit();
+      expect(sentBody()).toEqual(body);
+
+      // 解除
+      await wrapper.setProps({ project: on });
+      expect(checked()).toBe('true');
+      updateMutateAsync.mockResolvedValue(sampleProject);
+      toggle().click();
+      await flushPromises();
+      await submit();
+      expect(sentBody()).toEqual({ ...body, auto_progress_on_done: false });
+      expect(checked()).toBe('false');
+    });
+
+    it('保存していない間に外で変わった値へ追従し、名前の保存で巻き戻さない', async () => {
+      updateMutateAsync.mockResolvedValue(sampleProject);
+      const wrapper = mountView();
+      await flushPromises();
+      await submit();
+      await wrapper.setProps({ project: on });
+      expect(checked()).toBe('true');
+      await submit();
+      expect(sentBody()).toEqual(body);
+    });
+
+    it('失敗したら入力を残し、もう一度保存できる', async () => {
+      updateMutateAsync.mockRejectedValueOnce(new Error('offline'));
+      mountView();
+      await flushPromises();
+      toggle().click();
+      await flushPromises();
+      await submit();
+      expect(document.body.textContent).toContain('プロジェクトを更新できませんでした');
+      expect(checked()).toBe('true');
+
+      updateMutateAsync.mockResolvedValue(on);
+      await submit();
+      expect(sentBody()).toEqual({ ...body, auto_progress_on_done: true });
+    });
+
+    it('プロジェクトを切り替えると入力を捨て、前の保存の遅い応答も反映しない', async () => {
+      const other: ProjectResponse = {
+        ...sampleProject,
+        id: '00000000-0000-4000-8000-000000000020',
+        name: 'Team Beta',
+      };
+      let finish!: (project: ProjectResponse) => void;
+      updateMutateAsync.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+      const wrapper = mountView();
+      await flushPromises();
+      toggle().click();
+      await flushPromises();
+      await submit();
+
+      await wrapper.setProps({ project: other });
+      await flushPromises();
+      expect(checked()).toBe('false');
+      finish(on);
+      await flushPromises();
+      expect(checked()).toBe('false');
+      expect(document.body.textContent).not.toContain('変更を保存しました');
+    });
+
+    it.each([
+      [on, 'オン'],
+      [sampleProject, 'オフ'],
+    ])('管理できない人には値だけを出す', async (project, text) => {
+      mountView({ canManage: false, project });
+      await flushPromises();
+      expect(document.body.querySelector('#auto-progress-on-done')).toBeNull();
+      const term = [...document.body.querySelectorAll('dt')].find((dt) =>
+        dt.textContent?.includes('完了時に進捗を100%にする'),
+      );
+      expect(term?.nextElementSibling?.textContent).toBe(text);
+    });
+  });
+
   describe('プロジェクトを管理できない人（canManage: false）', () => {
     function navLabels() {
       const nav = document.body.querySelector('nav[aria-label="設定セクション"]')!;
@@ -384,7 +491,7 @@ describe('ProjectSettingsView', () => {
       expect(main).toContain('Shared project');
       expect(main).toContain('ALPHA');
       expect(document.body.querySelector('[role="status"]')?.textContent).toContain(
-        '名前・説明・アイコンを変更できるのは、テナントのオーナーと Admin だけです。',
+        '名前・説明・アイコン・完了時の進捗を変更できるのは、テナントのオーナーと Admin だけです。',
       );
     });
 

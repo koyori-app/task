@@ -67,6 +67,8 @@ const {
   const putControl: {
     resolve?: (task: Record<string, unknown>) => void;
     fail?: (status?: number, message?: string) => void;
+    // 応答が届かずに切れる（確定したか分からない）
+    drop?: () => void;
     body?: Promise<unknown>;
   } = {};
 
@@ -79,7 +81,12 @@ const {
   // 種別一覧 GET の応答。タスクの種別を選ぶ候補になる
   const typesControl: { data: unknown[] } = { data: [] };
   // タスクの GET を返さずに止め、渡された signal を控える（移ったら中断されるかを見る）
-  const taskGetControl: { hold: boolean; signals: AbortSignal[] } = { hold: false, signals: [] };
+  // releases は、止めた GET へ後から応答を返す
+  const taskGetControl: {
+    hold: boolean;
+    signals: AbortSignal[];
+    releases: ((task: Record<string, unknown>) => void)[];
+  } = { hold: false, signals: [], releases: [] };
   // 書き込みに付いた変更の ID（X-Task-Mutation-Id）。DELETE は hold で応答を止められる
   const writeControl: {
     ids: { method: string; id: string | null }[];
@@ -100,7 +107,9 @@ const {
     if (method === 'GET' && url.endsWith(`/tasks/${TASK_SEQ_KEY}`)) {
       if (taskGetControl.hold) {
         taskGetControl.signals.push(input.signal);
-        return new Promise<Response>(() => {});
+        return new Promise<Response>((resolve) => {
+          taskGetControl.releases.push((task) => resolve(jsonResponse(task)));
+        });
       }
       return jsonResponse(baseTask);
     }
@@ -124,8 +133,9 @@ const {
     ) {
       // await すると putControl.resolve の代入が遅れるので、Promise のまま持つ
       putControl.body = input.clone().json();
-      return new Promise<Response>((resolve) => {
+      return new Promise<Response>((resolve, reject) => {
         putControl.resolve = (task) => resolve(jsonResponse(task));
+        putControl.drop = () => reject(new TypeError('Failed to fetch'));
         putControl.fail = (status = 400, message = 'invalid') =>
           resolve(jsonResponse({ message }, status));
       });
@@ -276,8 +286,11 @@ describe('useTaskDetail のキャッシュ同期', () => {
     baseTask.labels = [];
     delete (baseTask as Record<string, unknown>).task_type;
     baseTask.parent_task_id = null;
+    baseTask.status_id = 'status-1';
+    baseTask.progress_pct = 0;
     taskGetControl.hold = false;
     taskGetControl.signals = [];
+    taskGetControl.releases = [];
     writeControl.ids = [];
     writeControl.holdDelete = false;
     resetMutationIds();
@@ -416,6 +429,198 @@ describe('useTaskDetail のキャッシュ同期', () => {
     expect(queryClient.getQueryData(taskQueryKey)).toMatchObject({
       status_id: 'status-done',
       completed_at: '2026-07-14T09:00:00Z',
+    });
+  });
+
+  describe('完了に合わせて変わる進捗（TASK-686）', () => {
+    const cached = () =>
+      queryClient.getQueryData<{ status_id: string; progress_pct: number }>(taskQueryKey);
+    const startStatus = async (statusId: string) => {
+      detail.onStatusChange(statusId);
+      await flushPromises();
+      return { resolve: putControl.resolve!, drop: putControl.drop! };
+    };
+    const startProgress = async (value: number) => {
+      detail.onSaveProgressPct(value);
+      await flushPromises();
+      return { resolve: putControl.resolve!, drop: putControl.drop! };
+    };
+
+    beforeEach(() => {
+      baseTask.progress_pct = 37;
+    });
+
+    it('完了と再開の応答の進捗を、取り直さずに反映する', async () => {
+      mountHost();
+      await flushPromises();
+      taskGetControl.hold = true;
+
+      const done = await startStatus('status-done');
+      done.resolve({ ...baseTask, status_id: 'status-done', progress_pct: 100 });
+      await flushPromises();
+      expect(detail.displayTask.value?.progress_pct).toBe(100);
+
+      const reopened = await startStatus('status-1');
+      reopened.resolve({ ...baseTask, status_id: 'status-1', progress_pct: 37 });
+      await flushPromises();
+      expect(detail.displayTask.value?.progress_pct).toBe(37);
+      expect(taskGetControl.signals).toHaveLength(0);
+    });
+
+    it('完了の失敗では、進捗を変えない', async () => {
+      mountHost();
+      await flushPromises();
+      await startStatus('status-done');
+      putControl.fail!(409, 'assignees-not-done');
+      await flushPromises();
+      expect(cached()).toMatchObject({ status_id: 'status-1', progress_pct: 37 });
+    });
+
+    // 送った順は 進捗 → 完了。応答は逆に届く
+    it('完了より前に送った進捗の遅い応答で上書きせず、両方が終わってから確定値を取り直す', async () => {
+      mountHost();
+      await flushPromises();
+      const progress = await startProgress(60);
+      const done = await startStatus('status-done');
+      taskGetControl.hold = true;
+
+      done.resolve({ ...baseTask, status_id: 'status-done', progress_pct: 100 });
+      await flushPromises();
+      expect(cached()).toMatchObject({ status_id: 'status-done', progress_pct: 100 });
+      // 入力した値は、その保存が終わるまで表示に残す
+      expect(detail.displayTask.value?.progress_pct).toBe(60);
+      expect(taskGetControl.signals).toHaveLength(0);
+
+      progress.resolve({ ...baseTask, progress_pct: 60 });
+      await flushPromises();
+      expect(cached()?.progress_pct).toBe(100);
+      expect(taskGetControl.signals).toHaveLength(1);
+    });
+
+    // 送った順は 完了 → 進捗。DB では 進捗 → 完了 の順に確定した
+    it('後から送った進捗を完了の遅い応答で上書きせず、確定した順の値へ揃える', async () => {
+      mountHost();
+      await flushPromises();
+      const done = await startStatus('status-done');
+      const progress = await startProgress(60);
+
+      progress.resolve({ ...baseTask, progress_pct: 60 });
+      await flushPromises();
+      expect(cached()?.progress_pct).toBe(60);
+
+      baseTask.status_id = 'status-done';
+      baseTask.progress_pct = 100;
+      const seen: (number | undefined)[] = [];
+      const unsubscribe = queryClient
+        .getQueryCache()
+        .subscribe(() => seen.push(cached()?.progress_pct));
+      done.resolve({ ...baseTask, status_id: 'status-done', progress_pct: 100 });
+      await flushPromises();
+      unsubscribe();
+      expect(seen[0]).toBe(60);
+      expect(cached()).toMatchObject({ status_id: 'status-done', progress_pct: 100 });
+    });
+
+    it('保存より前に始まっていた取得の古い値は残さない', async () => {
+      mountHost();
+      await flushPromises();
+      taskGetControl.hold = true;
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey });
+      await flushPromises();
+      expect(taskGetControl.signals).toHaveLength(1);
+
+      const done = await startStatus('status-done');
+      done.resolve({ ...baseTask, status_id: 'status-done', progress_pct: 100 });
+      await flushPromises();
+      expect(cached()?.progress_pct).toBe(100);
+      expect(taskGetControl.signals[0]!.aborted).toBe(true);
+      expect(taskGetControl.signals).toHaveLength(2);
+    });
+
+    const startStaleFetch = async () => {
+      const stale = { ...baseTask };
+      taskGetControl.hold = true;
+      void queryClient.invalidateQueries({ queryKey: taskQueryKey });
+      await flushPromises();
+      expect(taskGetControl.releases).toHaveLength(1);
+      taskGetControl.hold = false;
+      return () => taskGetControl.releases[0]!(stale);
+    };
+
+    it.each([
+      ['状態', () => startStatus('status-done'), { status_id: 'status-done', progress_pct: 100 }],
+      ['進捗', () => startProgress(60), { status_id: 'status-1', progress_pct: 60 }],
+    ])('%sの保存中に始まった取得の古い値で、確定値を戻さない', async (_name, start, saved) => {
+      mountHost();
+      await flushPromises();
+      const saving = await start();
+      const releaseStale = await startStaleFetch();
+
+      Object.assign(baseTask, saved);
+      saving.resolve({ ...baseTask });
+      await flushPromises();
+      releaseStale();
+      await flushPromises();
+      expect(cached()).toMatchObject(saved);
+    });
+
+    it('重なった状態の保存の間に古い取得が届いても、全部終わったら確定値に揃える', async () => {
+      mountHost();
+      await flushPromises();
+      const first = await startStatus('status-review');
+      const last = await startStatus('status-done');
+      const releaseStale = await startStaleFetch();
+
+      const saved = { status_id: 'status-done', progress_pct: 100 };
+      Object.assign(baseTask, saved);
+      last.resolve({ ...baseTask });
+      await flushPromises();
+      releaseStale();
+      await flushPromises();
+      first.resolve({ ...baseTask, status_id: 'status-review', progress_pct: 37 });
+      await flushPromises();
+      expect(cached()).toMatchObject(saved);
+    });
+
+    it.each([
+      ['状態', () => startStatus('status-done')],
+      ['進捗', () => startProgress(60)],
+    ])('%sの保存が通信断で終わったら、詳細を取り直す', async (_name, start) => {
+      mountHost();
+      await flushPromises();
+      const saving = await start();
+      // サーバーでは確定していた
+      baseTask.status_id = 'status-done';
+      baseTask.progress_pct = 100;
+      saving.drop();
+      await flushPromises();
+      expect(detail.displayTask.value).toMatchObject({
+        status_id: 'status-done',
+        progress_pct: 100,
+      });
+    });
+
+    it('別のタスクへ移った後の完了は、前のタスクのキャッシュだけに進捗を書く', async () => {
+      const taskId = ref(TASK_SEQ_KEY);
+      mountHost(taskId);
+      await flushPromises();
+      const progress = await startProgress(60);
+      const done = await startStatus('status-done');
+      taskId.value = OTHER_TASK_SEQ_KEY;
+      await flushPromises();
+
+      done.resolve({ ...baseTask, status_id: 'status-done', progress_pct: 100 });
+      progress.resolve({ ...baseTask, progress_pct: 60 });
+      await flushPromises();
+
+      expect(cached()).toMatchObject({ status_id: 'status-done', progress_pct: 100 });
+      // 表示していないので、次に開いたときに取り直す
+      expect(queryClient.getQueryState(taskQueryKey)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(otherTaskQueryKey)?.isInvalidated).toBe(false);
+      expect(detail.displayTask.value).toMatchObject({
+        status_id: otherTask.status_id,
+        progress_pct: otherTask.progress_pct,
+      });
     });
   });
 

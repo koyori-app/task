@@ -149,7 +149,8 @@ pub async fn update_project(
         || payload.icon_emoji.is_some()
         || payload.icon_url.is_some()
         || payload.clear_icon_emoji
-        || payload.clear_icon_url;
+        || payload.clear_icon_url
+        || payload.auto_progress_on_done.is_some();
     // 継承の切り替えだけの更新は、プロジェクトのメンバーを変えられる人に許す（下で検める）
     if changes_profile || payload.inherit_tenant_members.is_none() {
         require_project_manager(&state.db, &project, auth.user_id).await?;
