@@ -47,6 +47,11 @@ class FakeEventSource {
     this.readyState = 1;
     this.emit('open');
   }
+  /** 切れて、ブラウザが再接続を待っている */
+  drop() {
+    this.readyState = 0;
+    this.emit('error');
+  }
   close() {
     this.closed = true;
     this.readyState = 2;
@@ -55,6 +60,17 @@ class FakeEventSource {
 }
 
 type Route = 'get' | 'init' | 'updates' | 'awareness' | 'flush' | 'content';
+
+/** 通信を打ち切られたら、本物の fetch と同じく失敗にする */
+function abortable(held: Promise<void> | undefined, signal: AbortSignal) {
+  if (!held) return;
+  return Promise.race([
+    held,
+    new Promise<never>((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason as Error)),
+    ),
+  ]);
+}
 
 /** サーバーの代役。seq を振って全員の SSE へ流す */
 class FakeServer {
@@ -67,10 +83,26 @@ class FakeServer {
   body = 'hello\n';
   sources: FakeEventSource[] = [];
   calls: { route: Route; body: unknown }[] = [];
-  /** 次の要求の応答を差し替える（null は通信の失敗） */
-  overrides = new Map<Route, (number | null)[]>();
+  /** 次の要求の応答を差し替える（null は通信の失敗。message を見る試験は物で渡す） */
+  overrides = new Map<Route, (number | null | { status: number; message: string })[]>();
   /** 経路ごとの応答までの時間（ms）。待った後で overrides と epoch を見る */
   latency = new Map<Route, number>();
+  private held = new Map<Route, Promise<void>>();
+  private heldReplies = new Map<Route, Promise<void>>();
+
+  /** 次の要求の応答を、戻り値を呼ぶまで止める。離した後で overrides と epoch を見る */
+  hold(route: Route) {
+    let release!: () => void;
+    this.held.set(route, new Promise((resolve) => (release = resolve)));
+    return release;
+  }
+
+  /** 次の要求の応答を届いた時点の状態で作り、返すのだけを戻り値を呼ぶまで止める（古い応答を作る） */
+  holdReply(route: Route) {
+    let release!: () => void;
+    this.heldReplies.set(route, new Promise((resolve) => (release = resolve)));
+    return release;
+  }
 
   merged() {
     return Y.mergeUpdates([this.state!, ...this.updates]);
@@ -88,14 +120,15 @@ class FakeServer {
       : null;
   }
 
-  /** 外部の本文更新（状態を消して reset を流す） */
-  externalUpdate(body: string) {
+  /** 外部の本文更新（状態を消して reset を流す）。deliver が偽なら、SSE が切れていて届かない */
+  externalUpdate(body: string, deliver = true) {
     this.body = body;
     this.state = null;
     this.updates = [];
     this.seq = 0;
     this.flushedSeq = 0;
     this.epoch = `epoch-${Math.random()}`;
+    if (!deliver) return;
     for (const source of [...this.sources]) source.emit('reset', { kind: 'reset' });
   }
 
@@ -111,15 +144,31 @@ class FakeServer {
   fetch = async (input: Request | string): Promise<Response> => {
     const request = input as Request;
     const route = this.route(request);
+    const heldReply = this.heldReplies.get(route);
+    this.heldReplies.delete(route);
+    const response = await this.respond(request, route);
+    await abortable(heldReply, request.signal);
+    return response;
+  };
+
+  private async respond(request: Request, route: Route): Promise<Response> {
     const body = request.method === 'POST' ? await request.json() : null;
     this.calls.push({ route, body });
     const delay = this.latency.get(route);
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    const held = this.held.get(route);
+    this.held.delete(route);
+    await abortable(held, request.signal);
+    // 200 は差し替えずに通す
     const override = this.overrides.get(route);
     if (override?.length) {
-      const status = override.shift()!;
-      if (status === null) throw new TypeError('Failed to fetch');
-      return Response.json({ message: 'x' }, { status });
+      const next = override.shift()!;
+      if (next === null) throw new TypeError('Failed to fetch');
+      if (next !== 200) {
+        const { status, message } =
+          typeof next === 'number' ? { status: next, message: 'x' } : next;
+        return Response.json({ message }, { status });
+      }
     }
     switch (route) {
       case 'content':
@@ -156,10 +205,12 @@ class FakeServer {
           this.flushedSeq = seq;
           this.body = markdown;
         }
-        return Response.json({ file: FILE, flushed_seq: this.flushedSeq });
+        // ファイルの行と番号は別々に読まれるので、GET の行と揃うとは限らない
+        const file = { ...FILE, name: 'flush.md', updated_at: '2026-12-02T00:00:00Z' };
+        return Response.json({ file, flushed_seq: this.flushedSeq });
       }
     }
-  };
+  }
 
   routes(route: Route) {
     return this.calls.filter((call) => call.route === route);
@@ -182,8 +233,15 @@ class FakeVisibility {
 let server: FakeServer;
 const sessions: CollabSession[] = [];
 
-function open(options: { visibility?: FakeVisibility; id?: string } = {}) {
-  const flushed: unknown[] = [];
+function open(
+  options: {
+    visibility?: FakeVisibility;
+    id?: string;
+    followSpread?: number;
+    onChange?: () => void;
+  } = {},
+) {
+  const flushed: (string | null)[] = [];
   const session = createCollabSession({
     tenantId: 'tenant-1',
     fileId: 'file-1',
@@ -193,7 +251,10 @@ function open(options: { visibility?: FakeVisibility; id?: string } = {}) {
     apiBase: '/api',
     createEventSource: (url) => new FakeEventSource(url, server) as unknown as EventSource,
     visibility: options.visibility as unknown as Document,
-    onFlushed: (file) => flushed.push(file),
+    onChange: options.onChange,
+    onFlushed: (markdown) => flushed.push(markdown),
+    // 他の人の更新は、揺らぎを除いて 3 秒後（2 秒 + 1 秒）に flush する
+    timing: { followSpread: options.followSpread ?? 0 },
   });
   sessions.push(session);
   return { session, flushed };
@@ -216,6 +277,23 @@ function type(session: CollabSession, text: string) {
   const paragraph = new Y.XmlElement('paragraph');
   paragraph.insert(0, [new Y.XmlText(text)]);
   fragment.push([paragraph]);
+}
+
+/** 他の人が段落を足した更新を、サーバーが受理して流す。deliver が偽なら、SSE が切れていて届かない */
+function typeAsOther(text: string, deliver = true) {
+  const other = new Y.Doc();
+  Y.applyUpdate(other, server.merged());
+  const before = Y.encodeStateVector(other);
+  const paragraph = new Y.XmlElement('paragraph');
+  paragraph.insert(0, [new Y.XmlText(text)]);
+  other.getXmlFragment('default').push([paragraph]);
+  const update = Y.encodeStateAsUpdate(other, before);
+  server.updates.push(update);
+  server.seq += 1;
+  if (!deliver) return;
+  for (const source of [...server.sources]) {
+    source.emit('update', { epoch: server.epoch, seq: server.seq, data: toBase64(update) });
+  }
 }
 
 beforeEach(() => {
@@ -563,6 +641,1256 @@ describe('createCollabSession', () => {
     type(session, 'x');
     await vi.advanceTimersByTimeAsync(2000);
     expect(session.snapshot.saveState).toBe('quota');
+    expect(session.snapshot.status).toBe('synced');
+  });
+
+  it('flush の 413 content-too-large は保存容量の超過として出す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'content-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('quota');
+  });
+
+  it('flush の 413 document-too-large は本文に保存できない大きさとして出し、編集は続けられる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+    expect(session.snapshot.status).toBe('synced');
+
+    // 入力しても表示は「保存中」に戻らず、更新は送る
+    const sent = server.routes('updates').length;
+    type(session, 'y');
+    expect(session.snapshot.saveState).toBe('body-too-large');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('updates').length).toBeGreaterThan(sent);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+
+    // 次の flush が通れば保存済みに戻る
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it.each([
+    ['document-too-large', 'body-too-large'],
+    ['content-too-large', 'quota'],
+  ] as const)(
+    'flush の 413 %s の後に外部の本文更新で作り直したら、保存済みに戻る',
+    async (message, state) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set('flush', [{ status: 413, message }]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(session.snapshot.saveState).toBe(state);
+      server.externalUpdate('short\n');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(paragraphText(session)).toBe('short\n');
+      expect(session.snapshot.saveState).toBe('saved');
+    },
+  );
+
+  it('flush の 413 の後に他の人が本文を保存していたら、つなぎ直して保存済みに戻る', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+    server.flushedSeq = server.seq;
+    session.reconnect();
+    await connectLast();
+    expect(session.snapshot.saveState).toBe('saved');
+    expect(session.hasUnsaved()).toBe(false);
+    expect(server.routes('flush')).toHaveLength(1);
+  });
+
+  it('flush の 413 の後に他の人の更新が届いたら、入力しなくても flush し直す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+    typeAsOther('from B');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.routes('flush')).toHaveLength(2);
+    expect(server.body).toContain('from B');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it.each([
+    ['document-too-large', 'body-too-large'],
+    ['content-too-large', 'quota'],
+  ] as const)(
+    'flush の間に他の人の更新が届いたら、古い flush が通っても保存済みにせず、次の 413 %s を出す',
+    async (message, state) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set('flush', [{ status: 413, message }]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(session.snapshot.saveState).toBe(state);
+
+      server.latency.set('flush', 3000);
+      typeAsOther('shrink');
+      // 2 秒で flush が始まり、応答を待つ間に次の更新が届く。そのタイマーは応答より先に発火する
+      await vi.advanceTimersByTimeAsync(2500);
+      typeAsOther('grow');
+      await vi.advanceTimersByTimeAsync(2600);
+      expect(server.flushedSeq).toBe(2);
+      expect(session.snapshot.saveState).toBe('saving');
+
+      server.overrides.set('flush', [{ status: 413, message }]);
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(server.routes('flush').at(-1)!.body).toMatchObject({ seq: 3 });
+      expect(session.snapshot.saveState).toBe(state);
+    },
+  );
+
+  it('flush の間に他の人が新しい本文を書いていたら、送った Markdown を書かれた本文として渡さない', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    server.latency.set('flush', 1000);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2500);
+    typeAsOther('from B');
+    server.flushedSeq = server.seq;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(flushed).toEqual([null]);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('flush の 413 の後に処理済みの更新が遅れて届いても、同じ本文を送り直さない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.sources[0]!.emit('update', {
+      epoch: server.epoch,
+      seq: server.seq,
+      data: toBase64(server.updates.at(-1)!),
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+  });
+
+  it.each(['document-too-large', 'content-too-large'])(
+    'flush の 413 %s が遅れても、応答を待つ間に受理された入力を flush する',
+    async (message) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.latency.set('flush', 5000);
+      server.overrides.set('flush', [{ status: 413, message }]);
+      type(session, 'first');
+      await vi.advanceTimersByTimeAsync(2000);
+      type(session, 'second');
+      // 413 が届き（7 秒）、予約し直した flush が終わる（14 秒）まで、何も入力しない
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(server.routes('flush')).toHaveLength(2);
+      expect(server.body).toContain('second');
+      expect(session.snapshot.saveState).toBe('saved');
+    },
+  );
+
+  it('更新を送れていない間に flush の 413 が届いても、未保存の表示を保つ', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.latency.set('flush', 500);
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'first');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.overrides.set('updates', [null]);
+    type(session, 'second');
+    await vi.advanceTimersByTimeAsync(600);
+    expect(session.snapshot.saveState).toBe('unsaved');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(server.body).toContain('second');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('flush の 413 の後に新しい更新が無ければ、同じ本文を送り直さない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [{ status: 413, message: 'document-too-large' }]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+  });
+
+  it.each([
+    ['document-too-large', 'body-too-large'],
+    ['content-too-large', 'quota'],
+  ] as const)(
+    'flush が通った後に他の人の更新が届いたら、入力しなくても flush し、413 %s を出す',
+    async (message, state) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(session.snapshot.saveState).toBe('saved');
+      server.overrides.set('flush', [{ status: 413, message }]);
+      typeAsOther('grow');
+      expect(session.snapshot.saveState).toBe('saving');
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(server.routes('flush')).toHaveLength(2);
+      expect(session.snapshot.saveState).toBe(state);
+    },
+  );
+
+  it('何も入力していない人も、他の人の更新を受け取ったら flush して保存済みに戻る', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    typeAsOther('from B');
+    expect(session.snapshot.saveState).toBe('saving');
+    // 自分の入力ではないので、離脱は確認しない
+    expect(session.hasUnsaved()).toBe(false);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(server.body).toContain('from B');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('書いた人が先に flush し、受け取っただけの人は互いにずらして送る', async () => {
+    const random = vi.spyOn(Math, 'random');
+    const people = [];
+    for (const value of [0.9, 0, 0.5]) {
+      random.mockReturnValueOnce(value);
+      const { session } = open({ id: `user-${value}`, followSpread: 3000 });
+      await session.start();
+      await connectLast();
+      people.push(session);
+    }
+    random.mockRestore();
+    type(people[0]!, 'x');
+    const counts = [];
+    // 書いた人は 2 秒後、ほかは 3 秒後と 4.5 秒後
+    for (const wait of [2000, 900, 100, 1400, 100]) {
+      await vi.advanceTimersByTimeAsync(wait);
+      counts.push(server.routes('flush').length);
+    }
+    expect(counts).toEqual([1, 1, 2, 2, 3]);
+    expect(people.map((session) => session.snapshot.saveState)).toEqual(Array(3).fill('saved'));
+  });
+
+  it('他の人の入力が続いても、間隔を空けて flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    for (let i = 0; i < 24; i += 1) {
+      typeAsOther(`t${i}`);
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    // 10 秒 + 1 秒ごと
+    expect(server.routes('flush')).toHaveLength(2);
+  });
+
+  it('413 で断られた seq は、つなぎ直しても送り直さず、⌘S では送る', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    const tooLarge = { status: 413, message: 'document-too-large' };
+    server.overrides.set('flush', [tooLarge]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    session.reconnect();
+    await connectLast();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+
+    server.overrides.set('flush', [tooLarge]);
+    session.flushNow();
+    expect(session.snapshot.saveState).toBe('saving');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('flush')).toHaveLength(2);
+    expect(session.snapshot.saveState).toBe('body-too-large');
+  });
+
+  it('flush の再送を待つ間に他の人の保存を知ったら、保存済みに戻して送り直さない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.saveState).toBe('unsaved');
+    server.flushedSeq = server.seq;
+    session.reconnect();
+    await connectLast();
+    expect(session.snapshot.saveState).toBe('saved');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('flush の再送を待つ間に別の経路で保存済みになったら、次の更新は再送を待たずに flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', Array(1000).fill(null));
+    type(session, 'x');
+    // 6 回目の失敗（33 秒）の後、次の再送は 30 秒先
+    await vi.advanceTimersByTimeAsync(34_000);
+    server.overrides.delete('flush');
+    server.flushedSeq = server.seq;
+    session.reconnect();
+    await connectLast();
+    expect(session.snapshot.saveState).toBe('saved');
+    const sent = server.routes('flush').length;
+    typeAsOther('from B');
+    expect(session.snapshot.saveState).toBe('saving');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(server.routes('flush')).toHaveLength(sent + 1);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('状態の取り直しが別の経路で済んだら、次の更新は再送を待たずに flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('get', Array(6).fill(null));
+    server.sources[0]!.emit('reset');
+    // 6 回目の失敗（31 秒）の後、次の再送は 30 秒先
+    await vi.advanceTimersByTimeAsync(32_000);
+    expect(session.snapshot.status).toBe('offline');
+    server.sources[0]!.emit('reset');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    typeAsOther('from B');
+    expect(session.snapshot.saveState).toBe('saving');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('flush を予約した後に状態の取り直しが失敗したら、取り直せるまで flush しない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    typeAsOther('from B');
+    server.overrides.set('get', [null, null]);
+    server.sources[0]!.emit('reset');
+    // 取り直しの再送は 1 秒後（失敗）と 3 秒後
+    await vi.advanceTimersByTimeAsync(2900);
+    server.latency.set('get', 1000);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(server.routes('flush')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.routes('flush')).toHaveLength(1);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it.each([
+    ['document-too-large', 'body-too-large'],
+    ['content-too-large', 'quota'],
+  ] as const)(
+    'flush の一時障害の後に 413 %s が返ったら、編集を再開し、次の入力を保存できる',
+    async (message, state) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set('flush', [503, { status: 413, message }]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(session.snapshot.status).toBe('offline');
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(session.snapshot.saveState).toBe(state);
+      expect(session.snapshot.status).toBe('synced');
+      type(session, 'y');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(server.body).toContain('y');
+      expect(session.snapshot.saveState).toBe('saved');
+    },
+  );
+
+  it.each([200, 413])(
+    '更新の再送か SSE の再接続を待つ間に flush の %i が届いても、編集を再開しない',
+    async (status) => {
+      for (const cause of ['updates', 'sse']) {
+        server = new FakeServer();
+        vi.stubGlobal('fetch', server.fetch);
+        const { session } = open();
+        await session.start();
+        await connectLast();
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(0);
+        const release = server.hold('flush');
+        server.overrides.set('flush', [status]);
+        await vi.advanceTimersByTimeAsync(2000);
+        if (cause === 'updates') {
+          server.overrides.set('updates', [null]);
+          type(session, 'y');
+        } else {
+          server.sources[0]!.readyState = 0;
+          server.sources[0]!.emit('error');
+        }
+        await vi.advanceTimersByTimeAsync(0);
+        release();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(session.snapshot.status, cause).toBe('offline');
+        // 原因が解消したら再開する
+        if (cause === 'sse') server.sources[0]!.open();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(session.snapshot.status, cause).toBe('synced');
+      }
+    },
+  );
+
+  it.each([
+    ['updates', 200],
+    ['flush', 200],
+    ['flush', 413],
+  ] as const)(
+    'SSE を開き直した後の取り直しが済む前に %s の %i が届いても、編集を再開しない',
+    async (route, status) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      const release = server.hold(route);
+      server.overrides.set(route, [status]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+      const get = server.hold('get');
+      server.sources[0]!.readyState = 0;
+      server.sources[0]!.emit('error');
+      server.sources[0]!.open();
+      await vi.advanceTimersByTimeAsync(0);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      // SSE はつながっているので、切れているとは出さない
+      expect(session.snapshot.status).toBe('connecting');
+      get();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('synced');
+    },
+  );
+
+  it('取り直しを待つ間に SSE が切れたら、つなぎ直すまで編集を再開しない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    const get = server.hold('get');
+    server.sources[0]!.emit('reset');
+    await vi.advanceTimersByTimeAsync(0);
+    server.sources[0]!.readyState = 0;
+    server.sources[0]!.emit('error');
+    get();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('offline');
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+  });
+
+  it('取り直しが済んでも、未送信の更新が受理されるまで編集を再開しない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('updates', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('offline');
+    const updates = server.hold('updates');
+    server.sources[0]!.emit('reset');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('offline');
+    updates();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+  });
+
+  it.each([false, true])(
+    '取り直しの再送の応答が遅い間は flush しない（flush の再送も待っている: %s）',
+    async (both) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      if (both) server.overrides.set('flush', [null]);
+      typeAsOther('from B');
+      await vi.advanceTimersByTimeAsync(both ? 3000 : 0);
+      const sent = server.routes('flush').length;
+      server.overrides.set('get', [null]);
+      server.sources[0]!.emit('reset');
+      await vi.advanceTimersByTimeAsync(0);
+      const get = server.hold('get');
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(server.routes('flush')).toHaveLength(sent);
+      get();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(server.routes('flush')).toHaveLength(sent + 1);
+      expect(session.snapshot.saveState).toBe('saved');
+    },
+  );
+
+  it('flush の応答を待つ間に保存済みと分かったら、その flush が失敗しても編集を続けられる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'x');
+    const flush = server.hold('flush');
+    server.overrides.set('flush', [null]);
+    await vi.advanceTimersByTimeAsync(2000);
+    server.flushedSeq = server.seq;
+    server.sources[0]!.emit('reset');
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it.each([
+    ['flush', 503],
+    ['flush', 403],
+    ['get', 503],
+    ['get', 200],
+  ] as const)(
+    '更新の 413 で止まった後に %s の %i が届いても、止まったまま',
+    async (route, late) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(0);
+      const release = server.hold(route);
+      server.overrides.set(route, [late]);
+      if (route === 'get') server.sources[0]!.emit('reset');
+      await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+      server.overrides.set('updates', [413]);
+      type(session, 'big');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('too-large');
+      release();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(session.snapshot.status).toBe('too-large');
+    },
+  );
+
+  it('flush で止まった後に更新の一時障害が届いても、止まったまま', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    const flush = server.hold('flush');
+    server.overrides.set('flush', [403]);
+    await vi.advanceTimersByTimeAsync(2000);
+    const updates = server.hold('updates');
+    server.overrides.set('updates', [503]);
+    type(session, 'y');
+    await vi.advanceTimersByTimeAsync(0);
+    flush();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('forbidden');
+    const sent = server.routes('updates').length;
+    updates();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(session.snapshot.status).toBe('forbidden');
+    expect(server.routes('updates')).toHaveLength(sent);
+  });
+
+  it('413 の表示中に間が空いた後の更新も、待ちの時間を置いて flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [413]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(60_000);
+    typeAsOther('from B');
+    await vi.advanceTimersByTimeAsync(1900);
+    expect(server.routes('flush')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(server.routes('flush')).toHaveLength(2);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('flush の失敗が続く間は、再送の間隔を空ける', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', Array(1000).fill(null));
+    type(session, 'x');
+    // 2 秒で 1 回目、その後は 1・2・4・8・16・30 秒の間隔で送り直す
+    await vi.advanceTimersByTimeAsync(64_000);
+    expect(server.routes('flush')).toHaveLength(7);
+    expect(session.snapshot.saveState).toBe('unsaved');
+    server.overrides.delete('flush');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('flush の応答を待つ間に更新が届き続けても、次の flush まで間隔を空ける', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.latency.set('flush', 1500);
+    for (let i = 0; i < 60; i += 1) {
+      type(session, `t${i}`);
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    // 10 秒の間隔と 1.5 秒の応答待ちなので、60 秒で 5 回
+    expect(server.routes('flush')).toHaveLength(5);
+  });
+
+  /** 3 つの出来事の届く順序を全部並べる */
+  const ORDERS = [
+    ['flush', 'other', 'own'],
+    ['flush', 'own', 'other'],
+    ['other', 'flush', 'own'],
+    ['other', 'own', 'flush'],
+    ['own', 'flush', 'other'],
+    ['own', 'other', 'flush'],
+  ] as const;
+  it.each(
+    ORDERS.flatMap((order) =>
+      ([200, 413] as const).flatMap((first) =>
+        ([200, 413] as const).flatMap((last) =>
+          // 続けて届く場合と、間の flush が終わってから届く場合
+          [0, 3000].map((gap) => ({ name: order.join(' → '), order, first, last, gap })),
+        ),
+      ),
+    ),
+  )(
+    '$name の順に $gap ms おきに届いても（flush は $first、以後は $last）、表示は最後の結果に落ち着く',
+    async ({ order, first, last, gap }) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      type(session, 'first');
+      await vi.advanceTimersByTimeAsync(0);
+      const flush = server.hold('flush');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(server.routes('flush')).toHaveLength(1);
+      const own = server.hold('updates');
+      type(session, 'second');
+      await vi.advanceTimersByTimeAsync(0);
+
+      const tooLarge = { status: 413, message: 'document-too-large' };
+      server.overrides.set('flush', [
+        first === 413 ? tooLarge : 200,
+        ...(last === 413 ? Array(20).fill(tooLarge) : []),
+      ]);
+      const events = { flush, own, other: () => typeAsOther('from B') };
+      for (const event of order) {
+        events[event]();
+        await vi.advanceTimersByTimeAsync(gap);
+      }
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(server.seq).toBe(3);
+      expect(server.routes('flush').at(-1)!.body).toMatchObject({ seq: 3 });
+      expect(server.flushedSeq === server.seq).toBe(last === 200);
+      expect(session.snapshot.saveState).toBe(last === 200 ? 'saved' : 'body-too-large');
+    },
+  );
+
+  it('取り直しを待つ間につなぎ直し、その前に本文が復元されていたら、取り直してから編集を再開する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    const reply = server.holdReply('get');
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    const gets = server.routes('get').length;
+    server.sources[0]!.drop();
+    server.externalUpdate('restored\n', false);
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    const next = server.hold('get');
+    reply();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.routes('get')).toHaveLength(gets + 1);
+    expect(session.snapshot.status).toBe('connecting');
+    next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    expect(paragraphText(session)).toBe('restored\n');
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.body).toBe('restored\n\nx\n');
+  });
+
+  it.each(['reset', 'update'] as const)(
+    '取り直しを待つ間に本文の復元を %s で知ったら、もう 1 回取り直す',
+    async (notice) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      const reply = server.holdReply('get');
+      server.sources[0]!.emit('reset');
+      await vi.advanceTimersByTimeAsync(0);
+      const gets = server.routes('get').length;
+      server.externalUpdate('restored\n', false);
+      server.sources[0]!.emit(notice, { epoch: server.epoch, seq: 1, data: '' });
+      reply();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(server.routes('get')).toHaveLength(gets + 1);
+      expect(session.snapshot.status).toBe('synced');
+      expect(paragraphText(session)).toBe('restored\n');
+    },
+  );
+
+  it.each(['タブの再表示', 'bfcache'] as const)(
+    '%s で SSE を開き直したら、つながった後の取り直しが済むまで編集を再開しない',
+    async (entry) => {
+      const visibility = new FakeVisibility();
+      const { session } = open({ visibility });
+      await session.start();
+      await connectLast();
+      if (entry === 'bfcache') {
+        server.externalUpdate('restored\n', false);
+        session.reconnect();
+      } else {
+        visibility.set('hidden');
+        await vi.advanceTimersByTimeAsync(60_000);
+        server.externalUpdate('restored\n', false);
+        visibility.set('visible');
+      }
+      expect(session.snapshot.status).toBe('connecting');
+      const get = server.hold('get');
+      await connectLast();
+      expect(session.snapshot.status).toBe('connecting');
+      get();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('synced');
+      expect(paragraphText(session)).toBe('restored\n');
+    },
+  );
+
+  it('取り直しを待つ間につなぎ直したら、切れている間の他の人の更新も入ってから flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'mine');
+    await vi.advanceTimersByTimeAsync(0);
+    const reply = server.holdReply('get');
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    server.sources[0]!.drop();
+    typeAsOther('from B', false);
+    server.sources[0]!.open();
+    const next = server.hold('get');
+    reply();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(server.routes('flush')).toHaveLength(0);
+    next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    expect(paragraphText(session)).toContain('from B');
+    expect(server.body).toContain('from B');
+  });
+
+  it.each(['reset', 'updates', 'flush'] as const)(
+    '%s で手元が古いと分かったら、取り直すまで編集を止める',
+    async (cause) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      const get = server.hold('get');
+      if (cause === 'reset') {
+        server.sources[0]!.emit('reset');
+      } else {
+        server.overrides.set(cause, [409]);
+        type(session, 'x');
+      }
+      await vi.advanceTimersByTimeAsync(cause === 'flush' ? 2000 : 0);
+      expect(session.snapshot.status).toBe('connecting');
+      get();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('synced');
+    },
+  );
+
+  it('更新と flush の 200 で状態が変わらなければ、onChange を呼ばない', async () => {
+    const onChange = vi.fn();
+    const { session } = open({ onChange });
+    await session.start();
+    await connectLast();
+    await vi.advanceTimersByTimeAsync(1000);
+    type(session, 'x');
+    onChange.mockClear();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.updates).toHaveLength(1);
+    expect(onChange).not.toHaveBeenCalled();
+
+    const flush = server.hold('flush');
+    await vi.advanceTimersByTimeAsync(2000);
+    // flush の後に受理された更新があるので、flush の 200 の後も保存中のまま
+    type(session, 'y');
+    await vi.advanceTimersByTimeAsync(0);
+    onChange.mockClear();
+    flush();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(server.flushedSeq).toBe(1);
+    expect(session.snapshot.saveState).toBe('saving');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  /** 復元の後に reset が流れ、切断の後につながる、という決まりの中で、届く順序を全部並べる */
+  type Step = 'reply' | 'drop' | 'open' | 'restore' | 'reset';
+  const permute = (steps: Step[]): Step[][] =>
+    steps.length === 0
+      ? [[]]
+      : steps.flatMap((step) =>
+          permute(steps.filter((other) => other !== step)).map((rest) => [step, ...rest]),
+        );
+  const RESYNC_ORDERS = permute(['reply', 'drop', 'open', 'restore', 'reset']).filter(
+    (order) =>
+      order.indexOf('drop') < order.indexOf('open') &&
+      order.indexOf('restore') < order.indexOf('reset'),
+  );
+  it.each(RESYNC_ORDERS.map((order) => ({ name: order.join(' → '), order })))(
+    '取り直しの最中に $name の順に届いても、サーバーの文書に追い付いて編集を再開する',
+    async ({ order }) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      const source = server.sources[0]!;
+      const reply = server.holdReply('get');
+      source.emit('reset');
+      await vi.advanceTimersByTimeAsync(0);
+      const steps: Record<Step, () => void> = {
+        reply,
+        drop: () => source.drop(),
+        open: () => source.open(),
+        restore: () => server.externalUpdate('restored\n', false),
+        // 切れている間の reset は届かない
+        reset: () => {
+          if (source.readyState === 1) source.emit('reset');
+        },
+      };
+      for (const step of order) {
+        steps[step]();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(paragraphText(session)).toBe('restored\n');
+    },
+  );
+
+  it.each(['get', 'content', 'init'] as const)(
+    '取り直しの %s の応答が来なければ、30 秒で失敗として送り直し、遅れて来た応答は捨てる',
+    async (route) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      const reply = server.holdReply(route);
+      if (route === 'get') {
+        server.sources[0]!.emit('reset');
+        await vi.advanceTimersByTimeAsync(0);
+        server.externalUpdate('restored\n', false);
+      } else {
+        server.externalUpdate('restored\n');
+      }
+      await vi.advanceTimersByTimeAsync(29_900);
+      expect(session.snapshot.status).toBe('connecting');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(session.snapshot.status).toBe('offline');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(session.snapshot.status).toBe('synced');
+      expect(paragraphText(session)).toBe('restored\n');
+      const { generation } = session.snapshot;
+      reply();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('synced');
+      expect(session.snapshot.generation).toBe(generation);
+      expect(paragraphText(session)).toBe('restored\n');
+    },
+  );
+
+  it('flush の応答が来なければ、30 秒で失敗として送り直す', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.hold('flush');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.routes('flush')).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(29_900);
+    expect(session.snapshot.status).toBe('offline');
+    expect(session.snapshot.saveState).toBe('saving');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(session.snapshot.saveState).toBe('unsaved');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.routes('flush')).toHaveLength(3);
+    expect(session.snapshot.status).toBe('synced');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('切断中の flush の再送の応答が来なくても、つないだ後に保存済みと分かれば編集を再開する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.sources[0]!.drop();
+    server.hold('flush');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.routes('flush')).toHaveLength(2);
+    // 他の人が同じ seq を flush し、その後の更新はまだ書かれていない
+    server.flushedSeq = server.seq;
+    typeAsOther('from B', false);
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    type(session, 'y');
+    // 応答の無い flush が時間切れになっても編集は止まらず、残りが書かれる
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(server.routes('flush')).toHaveLength(2);
+    for (let i = 0; i < 40; i += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+      expect(session.snapshot.status).toBe('synced');
+    }
+    expect(server.body).toContain('from B');
+    expect(server.body).toContain('y');
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('切断中の flush の再送の応答を待つ間に同じ seq が書かれたら、つないだ後に保存済みで編集できる', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.sources[0]!.drop();
+    server.hold('flush');
+    await vi.advanceTimersByTimeAsync(1000);
+    server.flushedSeq = server.seq;
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.saveState).toBe('saved');
+    expect(session.snapshot.status).toBe('synced');
+  });
+
+  it('flush が書かれて応答だけ来なければ、取り直しで分かった時点で本文と版の取り直しを 1 回知らせる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'x');
+    server.holdReply('flush');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.body).toContain('x');
+    expect(flushed).toEqual([]);
+    server.sources[0]!.drop();
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    expect(flushed).toEqual([null]);
+    // 時間切れになっても、もう一度は知らせず、送り直さない
+    await vi.advanceTimersByTimeAsync(35_000);
+    expect(flushed).toEqual([null]);
+    expect(server.routes('flush')).toHaveLength(1);
+  });
+
+  it('flush の失敗の後、送り直す前に取り直しで保存済みと分かったときも知らせる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', [null]);
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(2000);
+    // サーバーは書いていて、応答だけが届かなかった
+    server.flushedSeq = server.seq;
+    server.sources[0]!.drop();
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(flushed).toEqual([null]);
+    expect(server.routes('flush')).toHaveLength(1);
+  });
+
+  it('取り直しで保存済みと知らせた後に flush の応答が遅れて来ても、もう一度は知らせない', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'x');
+    const reply = server.holdReply('flush');
+    await vi.advanceTimersByTimeAsync(2000);
+    server.sources[0]!.drop();
+    typeAsOther('from B', false);
+    server.flushedSeq = server.seq;
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null]);
+    reply();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null]);
+    expect(session.snapshot.saveState).toBe('saved');
+  });
+
+  it('切れている間に他の人が本文を書いていたら、待っている flush が無くても 1 回知らせる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    server.sources[0]!.drop();
+    typeAsOther('from B', false);
+    server.flushedSeq = server.seq;
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.saveState).toBe('saved');
+    expect(flushed).toEqual([null]);
+    // 保存済みの番号が変わらない取り直しでは知らせない
+    server.sources[0]!.drop();
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null]);
+  });
+
+  it('取り直しで実行中の flush より前の保存だけが分かったときも知らせる', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    typeAsOther('from B');
+    type(session, 'x');
+    await vi.advanceTimersByTimeAsync(0);
+    const release = server.hold('flush');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(server.routes('flush')).toHaveLength(1);
+    server.flushedSeq = server.seq - 1;
+    server.sources[0]!.drop();
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null]);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([null, expect.stringContaining('x')]);
+  });
+
+  it('外部の更新で本文が替わったら知らせる。開いたときは知らせない', async () => {
+    const { session, flushed } = open();
+    await session.start();
+    await connectLast();
+    expect(flushed).toEqual([]);
+    // 作り直しの途中で失敗しても、済んだときに知らせる
+    server.overrides.set('init', [null]);
+    server.externalUpdate('external\n');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(flushed).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(paragraphText(session)).toBe('external\n');
+    expect(flushed).toEqual([null]);
+  });
+
+  it('欠番の取り直しを待つ間は、編集を止めない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    typeAsOther('missed', false);
+    typeAsOther('from B');
+    const get = server.hold('get');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(session.snapshot.status).toBe('synced');
+    expect(server.routes('flush')).toHaveLength(0);
+    get();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(paragraphText(session)).toContain('missed');
+  });
+
+  it.each(['updates', 'flush'] as const)(
+    '%s の再送の応答を待つ間は、編集を再開しない',
+    async (route) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set(route, [null]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(route === 'flush' ? 2000 : 0);
+      expect(session.snapshot.status).toBe('offline');
+      const retry = server.hold(route);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(server.routes(route)).toHaveLength(2);
+      expect(session.snapshot.status).toBe('offline');
+      retry();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('synced');
+    },
+  );
+
+  it.each(['error', 'bfcache'] as const)(
+    'SSE がつながる前（%s）に古い取り直しの応答が届いたら、手元の分を flush し、つないだ後に残りを書く',
+    async (cause) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      type(session, 'mine');
+      await vi.advanceTimersByTimeAsync(0);
+      const reply = server.holdReply('get');
+      server.sources[0]!.emit('reset');
+      await vi.advanceTimersByTimeAsync(0);
+      if (cause === 'error') server.sources[0]!.drop();
+      else session.reconnect();
+      typeAsOther('from B', false);
+      reply();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(server.body).toContain('mine');
+      expect(server.flushedSeq).toBe(1);
+      expect(session.snapshot.status).not.toBe('synced');
+      await connectLast();
+      expect(server.routes('flush')).toHaveLength(2);
+      expect(server.body).toContain('from B');
+      expect(session.snapshot.saveState).toBe('saved');
+    },
+  );
+
+  // 書かないと本文の ETag が変わらず、古い本文に基づく外部の PUT が If-Match を通って入力を消す
+  it('SSE だけが切れている間も、受理済みの入力を flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    type(session, 'mine');
+    await vi.advanceTimersByTimeAsync(0);
+    server.sources[0]!.drop();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.body).toContain('mine');
+    expect(session.snapshot.status).toBe('offline');
+  });
+
+  it('隠れたタブの SSE を閉じる直前に受け取った他の人の更新も flush する', async () => {
+    const visibility = new FakeVisibility();
+    const { session } = open({ visibility });
+    await session.start();
+    await connectLast();
+    visibility.set('hidden');
+    await vi.advanceTimersByTimeAsync(59_000);
+    typeAsOther('from B');
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(server.sources).toHaveLength(0);
+    expect(server.routes('flush')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(server.body).toContain('from B');
+  });
+
+  it.each(['get', 'init'] as const)(
+    '最初の %s の応答を待つ間に届いた他の人の更新も、文書に入る',
+    async (route) => {
+      if (route === 'get') server.state = toInitialState('hello\n');
+      const { session } = open();
+      await session.start();
+      const reply = server.holdReply(route);
+      await connectLast();
+      typeAsOther('from B');
+      reply();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('synced');
+      expect(paragraphText(session)).toContain('from B');
+    },
+  );
+
+  it.each(['欠番', '送信待ち', '取り直し待ち'] as const)(
+    'flush の再送の時刻に%sで送れなくても、保存できるまで編集を再開しない',
+    async (cause) => {
+      const { session } = open();
+      await session.start();
+      await connectLast();
+      server.overrides.set('flush', [null]);
+      type(session, 'x');
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(session.snapshot.status).toBe('offline');
+      const release = server.hold(cause === '送信待ち' ? 'updates' : 'get');
+      if (cause === '欠番') {
+        typeAsOther('missed', false);
+        typeAsOther('from B');
+      } else if (cause === '送信待ち') {
+        type(session, 'y');
+      } else {
+        server.sources[0]!.drop();
+        server.sources[0]!.open();
+      }
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(server.routes('flush')).toHaveLength(1);
+      expect(session.snapshot.status).toBe('offline');
+      const flush = server.hold('flush');
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(server.routes('flush')).toHaveLength(2);
+      expect(session.snapshot.status).toBe('offline');
+      flush();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(session.snapshot.status).toBe('synced');
+      expect(session.snapshot.saveState).toBe('saved');
+    },
+  );
+
+  it('切れている間に取り直しが失敗しても、つながった後の取り直しを待つ間は切れていると出さない', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    const first = server.hold('get');
+    server.overrides.set('get', [null, null]);
+    server.sources[0]!.emit('reset');
+    await vi.advanceTimersByTimeAsync(0);
+    server.sources[0]!.drop();
+    first();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('offline');
+    const second = server.hold('get');
+    server.sources[0]!.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('connecting');
+    // つながった後の取り直しも失敗したら、切れていると出して送り直す
+    second();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('offline');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(session.snapshot.status).toBe('synced');
+  });
+
+  it('編集を止めた取り直しが済めば、欠番の取り直しが続いていても編集を再開する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    const reply = server.holdReply('get');
+    server.sources[0]!.emit('reset');
+    await vi.advanceTimersByTimeAsync(0);
+    typeAsOther('missed', false);
+    typeAsOther('from B');
+    await vi.advanceTimersByTimeAsync(1000);
+    const next = server.hold('get');
+    reply();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.status).toBe('synced');
+    expect(paragraphText(session)).not.toContain('missed');
+    next();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(paragraphText(session)).toContain('missed');
+  });
+
+  it('flush の再送を待つ間に状態を取り直したら、再送を待たずに flush する', async () => {
+    const { session } = open();
+    await session.start();
+    await connectLast();
+    server.overrides.set('flush', Array(6).fill(null));
+    type(session, 'x');
+    // 6 回目の失敗（33 秒）の後、次の再送は 30 秒先
+    await vi.advanceTimersByTimeAsync(34_000);
+    expect(session.snapshot.status).toBe('offline');
+    server.sources[0]!.emit('reset');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.snapshot.saveState).toBe('saved');
     expect(session.snapshot.status).toBe('synced');
   });
 

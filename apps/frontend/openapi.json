@@ -11810,7 +11810,7 @@
             }
           },
           "413": {
-            "description": "本文が大きすぎる、またはクォータを超えます",
+            "description": "Markdown が 1 MiB を超える（`document-too-large`）、またはクォータか要求の大きさの上限を超えます（`content-too-large`）",
             "content": {
               "application/json": {
                 "schema": {
