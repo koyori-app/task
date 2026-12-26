@@ -49,8 +49,8 @@ use cookie::Key;
 use http_body_util::BodyExt;
 use reqwest::{Client, Response, redirect::Policy};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, QueryFilter, sea_query::Expr,
+    ActiveModelTrait, ActiveValue::NotSet, ActiveValue::Set, ColumnTrait, ConnectionTrait,
+    DatabaseConnection, EntityTrait, QueryFilter, sea_query::Expr,
 };
 use serde::{Deserialize, Serialize};
 use testcontainers_modules::{
@@ -1389,6 +1389,8 @@ impl TestApp {
             sessions_revoked_at: Set(None),
             totp_enabled: Set(false),
             developer_mode: Set(false),
+            review_auto_approve: NotSet,
+            review_auto_request_changes: NotSet,
         }
         .insert(&self.state.db)
         .await
@@ -1910,6 +1912,8 @@ pub async fn insert_user(db: &DatabaseConnection, is_admin: bool, is_suspended: 
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
         developer_mode: Set(false),
+        review_auto_approve: NotSet,
+        review_auto_request_changes: NotSet,
     }
     .insert(db)
     .await
@@ -1953,6 +1957,8 @@ pub async fn insert_passkey_user(
         }),
         totp_enabled: Set(false),
         developer_mode: Set(false),
+        review_auto_approve: NotSet,
+        review_auto_request_changes: NotSet,
         is_admin: Set(false),
         is_suspended: Set(false),
         sessions_revoked_at: Set(None),

@@ -27,6 +27,8 @@ pub struct Model {
     #[sea_orm(column_type = "Text", nullable)]
     pub avatar_storage_key: Option<String>,
     pub developer_mode: bool,
+    pub review_auto_approve: bool,
+    pub review_auto_request_changes: bool,
     #[sea_orm(has_many)]
     pub audit_logs: HasMany<super::audit_logs::Entity>,
     #[sea_orm(has_many)]

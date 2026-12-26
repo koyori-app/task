@@ -4,8 +4,8 @@ use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter,
+    ActiveModelTrait, ActiveValue::NotSet, ActiveValue::Set, ColumnTrait, DatabaseConnection,
+    DbErr, EntityTrait, QueryFilter,
 };
 use uuid::Uuid;
 
@@ -24,6 +24,8 @@ pub struct ProfileChanges {
     pub avatar_url: Option<String>,
     pub clear_avatar_url: bool,
     pub developer_mode: Option<bool>,
+    pub review_auto_approve: Option<bool>,
+    pub review_auto_request_changes: Option<bool>,
 }
 
 pub async fn find_user_by_email<C: DbConn>(
@@ -87,6 +89,8 @@ pub async fn insert_user(
         sessions_revoked_at: Set(None),
         totp_enabled: Set(false),
         developer_mode: Set(false),
+        review_auto_approve: NotSet,
+        review_auto_request_changes: NotSet,
     };
 
     with_transaction::<Uuid, AuthError, _>(db, |txn| {
@@ -148,6 +152,8 @@ pub async fn update_profile(
         avatar_url,
         clear_avatar_url,
         developer_mode,
+        review_auto_approve,
+        review_auto_request_changes,
     } = changes;
 
     // 更新と監査ログを同一トランザクションに載せ、片方だけ残る状態を作らない。
@@ -187,6 +193,18 @@ pub async fn update_profile(
             {
                 active.developer_mode = Set(value);
                 changed_fields.push("developer_mode");
+            }
+            if let Some(value) = review_auto_approve
+                && value != current.review_auto_approve
+            {
+                active.review_auto_approve = Set(value);
+                changed_fields.push("review_auto_approve");
+            }
+            if let Some(value) = review_auto_request_changes
+                && value != current.review_auto_request_changes
+            {
+                active.review_auto_request_changes = Set(value);
+                changed_fields.push("review_auto_request_changes");
             }
 
             // 指定の有無ではなく現在値との差を見て、同じ値の UPDATE と空の監査ログを残さない。

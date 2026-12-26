@@ -53,6 +53,86 @@ describe('/settings/preferences の画面', () => {
 
     expect(wrapper.find('a[href="/settings/experiments"]').exists()).toBe(true);
   });
+
+  it('レビューの欄を環境設定の後・開発者向けの前に置く', async () => {
+    const wrapper = await mountPage(PreferencesPage, '/settings/preferences');
+
+    expect(wrapper.find('[data-preferences-section]').exists()).toBe(true);
+    expect(wrapper.find('[data-review-settings-section]').exists()).toBe(true);
+    expect(wrapper.find('[data-developer-mode-section]').exists()).toBe(true);
+    const review = wrapper.get('[data-review-settings-section]').element;
+    const preferences = wrapper.get('[data-preferences-section]').element;
+    const developer = wrapper.get('[data-developer-mode-section]').element;
+    expect(
+      preferences.compareDocumentPosition(review) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      review.compareDocumentPosition(developer) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('レビューの欄の保存中は、開発者向けの欄も送信できない', async () => {
+    const user = {
+      id: '00000000-0000-0000-0000-000000000001',
+      username: 'tester',
+      email: 'tester@example.com',
+      email_verified: true,
+      is_admin: false,
+      is_suspended: false,
+      totp_enabled: false,
+      has_password: true,
+      bio: null,
+      avatar_url: null,
+      developer_mode: false,
+      review_auto_approve: true,
+      review_auto_request_changes: true,
+    };
+    const bodies: unknown[] = [];
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (req: Request) => {
+        if (req.method === 'PATCH') {
+          const body = await req.clone().json();
+          bodies.push(body);
+          await gate;
+          return new Response(JSON.stringify({ ...user, ...body }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify(user), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+
+    pageContext.urlPathname = '/settings/preferences';
+    const wrapper = mount(PreferencesPage, {
+      global: { plugins: [persistedPinia(), [VueQueryPlugin, { queryClient: new QueryClient() }]] },
+    });
+    await flushPromises();
+
+    const reviewToggle = wrapper.get(
+      '[data-review-settings-section] [data-setting="review_auto_approve"] [role="switch"]',
+    );
+    const developerToggle = wrapper.get(
+      '[data-developer-mode-section] [data-setting="developerMode"] [role="switch"]',
+    );
+    expect(reviewToggle.attributes('disabled')).toBeUndefined();
+    await reviewToggle.trigger('click');
+    await flushPromises();
+    expect(developerToggle.attributes('disabled')).toBeDefined();
+    await developerToggle.trigger('click');
+    await flushPromises();
+    expect(bodies).toEqual([{ review_auto_approve: false }]);
+
+    release();
+    await flushPromises();
+    expect(bodies).toEqual([{ review_auto_approve: false }]);
+  });
 });
 
 describe('/settings/experiments の画面', () => {
