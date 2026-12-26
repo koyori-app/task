@@ -567,6 +567,10 @@ pub async fn list_tasks<C: DbConn>(
     let limit = q.limit.clamp(1, 200);
     let total = query.clone().count(db);
 
+    // sea-query の Postgres バインダーは u64 を i64 へ unwrap で変換するので、越える値は先に弾く
+    if i64::try_from(q.offset).is_err() {
+        return Err(AppError::BadRequest);
+    }
     // カーソルは並びのキーを持ち回るので、`offset` と混ぜると起点が二重になる。
     // 黙って片方を捨てると呼び出し側の間違いが表に出ないので弾く
     if q.cursor.is_some() && q.offset != 0 {

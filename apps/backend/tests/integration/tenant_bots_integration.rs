@@ -551,6 +551,88 @@ async fn tenant_bots_are_assignable_mentionable_comment_authors_and_scoped() {
     );
 }
 
+async fn audit_count(app: &TestApp, bot: Uuid, action: &str) -> u64 {
+    audit_logs::Entity::find()
+        .filter(audit_logs::Column::ResourceId.eq(bot.to_string()))
+        .filter(audit_logs::Column::Action.eq(action))
+        .count(&app.state.db)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn tenant_bots_repeated_suspend_and_resume_audit_once() {
+    let (app, _, tenant, bot) = fixture().await;
+    let path = format!("/v1/tenants/{}/bots/{bot}", tenant.tenant_id);
+    // (送る値, 送った後の bot.suspended の行数, bot.resumed の行数)
+    for (is_suspended, suspended, resumed) in [
+        (false, 0, 0), // 作成直後は稼働中
+        (true, 1, 0),
+        (true, 1, 0),
+        (false, 1, 1),
+        (false, 1, 1),
+        (true, 2, 1), // 状態が変われば再び記録する
+    ] {
+        let res = app
+            .patch_json_with_session(&path, json!({"is_suspended": is_suspended}))
+            .await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(audit_count(&app, bot, "bot.suspended").await, suspended);
+        assert_eq!(audit_count(&app, bot, "bot.resumed").await, resumed);
+        let user = users::Entity::find_by_id(bot)
+            .one(&app.state.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(user.is_suspended, is_suspended);
+    }
+}
+
+#[tokio::test]
+async fn tenant_bots_repeated_token_revoke_audits_once() {
+    let (app, _, tenant, bot) = fixture().await;
+    issue(&app, tenant.tenant_id, bot, vec!["read:task"], None).await;
+    let token = personal_tokens::Entity::find()
+        .filter(personal_tokens::Column::UserId.eq(bot))
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let bots = format!("/v1/tenants/{}/bots", tenant.tenant_id);
+    let path = format!("{bots}/{bot}/tokens/{}", token.id);
+    for _ in 0..2 {
+        assert_eq!(
+            app.delete_with_session(&path).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(audit_count(&app, bot, "bot.token_revoked").await, 1);
+    }
+    let token = personal_tokens::Entity::find_by_id(token.id)
+        .one(&app.state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(token.revoked);
+
+    // 無い鍵と、別の BOT の鍵は、取り消し済みでも 404 のまま。
+    let other = app
+        .post_json_with_session(&bots, json!({"username": "other-bot", "role": "Member"}))
+        .await;
+    assert_eq!(other.status(), StatusCode::CREATED);
+    let other = Uuid::parse_str(json_body(other).await["id"].as_str().unwrap()).unwrap();
+    for missing in [
+        format!("{bots}/{bot}/tokens/{}", Uuid::new_v4()),
+        format!("{bots}/{other}/tokens/{}", token.id),
+    ] {
+        assert_eq!(
+            app.delete_with_session(&missing).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(audit_count(&app, bot, "bot.token_revoked").await, 1);
+    assert_eq!(audit_count(&app, other, "bot.token_revoked").await, 0);
+}
+
 #[tokio::test]
 async fn tenant_bots_all_mail_templates_are_suppressed_at_delivery() {
     let (app, _, _, bot) = fixture().await;

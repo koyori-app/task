@@ -798,6 +798,8 @@ function clearDeadline(field: 'planned_start_on' | 'soft_deadline' | 'hard_deadl
               <slot name="header-actions" />
             </div>
           </header>
+          <!-- 消費側が出す、タスク全体に関わる失敗の帯。スクロールする main の外に置き、閉じるボタンの下に潜らせない -->
+          <slot name="notice" />
 
           <main
             class="flex min-w-0 flex-col gap-8 px-4 pt-3 pb-6 lg:relative lg:min-h-0 lg:flex-1 lg:overflow-y-auto lg:px-6"

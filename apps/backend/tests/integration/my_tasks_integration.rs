@@ -538,3 +538,25 @@ async fn open_tasks_page_past_the_default_limit() {
     let expected: Vec<String> = (0..51).map(|n| format!("todo {n:02}")).collect();
     assert_eq!(paged, expected, "完了済みが混ざらず、51 件ちょうど");
 }
+
+/// TASK-861: i64 を越える `offset` は 400 にする（修正前は DB へ渡すところで panic し、応答が返らない）。
+#[tokio::test]
+async fn list_rejects_offset_beyond_i64() {
+    let mut app = TestApp::new().await;
+    let (user, tp) = setup(&mut app).await;
+    let todo = create_status(&app, &tp, "Todo", false).await;
+    add_task(&app, &user, &tp, todo, "飛ばされるタスク", None, None).await;
+
+    // 対照: i64 の上限ちょうどは受け付け、空のページを返す
+    let body = list(&app, &tp, "offset=9223372036854775807").await;
+    assert!(titles_of(&body).is_empty());
+    assert_eq!(body["total"], 1);
+
+    let res = app
+        .get_with_session(&format!(
+            "{}/tasks?offset=9223372036854775808",
+            my_tasks_base(tp.tenant_id)
+        ))
+        .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}

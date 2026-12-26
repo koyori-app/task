@@ -570,8 +570,9 @@ async fn ready_for_review_holding_task_rows_does_not_block_foreign_key_checks() 
     event["pull_request"]["updated_at"] = "2026-12-01T10:00:01Z".into();
 
     let (holder, pid) = hold(&app, "SELECT id FROM tasks WHERE id = $1 FOR UPDATE", high).await;
-    let (delivered, (key_share, no_key_update)) =
-        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+    let (delivered, (key_share, no_key_update)) = tokio::time::timeout(
+        crate::task_update_concurrency_integration::FINISH_TIMEOUT,
+        async {
             tokio::join!(deliver(&app, &fx, &event), async {
                 crate::task_update_concurrency_integration::wait_blocked(&app, pid, 1).await;
                 let probes = (
@@ -581,9 +582,10 @@ async fn ready_for_review_holding_task_rows_does_not_block_foreign_key_checks() 
                 holder.commit().await.expect("release");
                 probes
             })
-        })
-        .await
-        .expect("delivery finishes");
+        },
+    )
+    .await
+    .expect("delivery finishes");
     assert!(
         key_share,
         "外部キーの検査はレビュー待ちへの移動が持つ行を待たない"
