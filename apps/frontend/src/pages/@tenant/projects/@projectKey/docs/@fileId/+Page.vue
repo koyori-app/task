@@ -30,11 +30,12 @@ const {
   isError: isProjectError,
 } = useResolvedProjectId(tenantId, projectKey);
 
-// 最後に解決できた ID。別のアカウントへ替わると一覧の取り直しで解決できなくなる（not found）が、
+// 最後に解決できた ID（解決したときの文書に限る）。別のアカウントへ替わると一覧の取り直しで解決できなくなる（not found）が、
 // 共同編集が未保存を残して元のアカウントを待つ間は、この ID で編集中の画面を外さない
 const lastResolved = shallowRef<{
   tenant: string;
   projectKey: string;
+  fileId: string;
   tenantId: NonNullable<typeof tenantId.value>;
   projectId: NonNullable<typeof projectId.value>;
 } | null>(null);
@@ -43,6 +44,7 @@ watchEffect(() => {
     lastResolved.value = {
       tenant: tenantDisplayId.value,
       projectKey: projectKey.value,
+      fileId: fileId.value,
       tenantId: tenantId.value,
       projectId: projectId.value,
     };
@@ -53,7 +55,12 @@ const ids = computed(() => {
     return { tenantId: tenantId.value, projectId: projectId.value };
   }
   const last = lastResolved.value;
-  if (!last || last.tenant !== tenantDisplayId.value || last.projectKey !== projectKey.value) {
+  if (
+    !last ||
+    last.tenant !== tenantDisplayId.value ||
+    last.projectKey !== projectKey.value ||
+    last.fileId !== fileId.value
+  ) {
     return null;
   }
   return sessionRedirectHeld() ? last : null;
