@@ -912,10 +912,12 @@ async fn a_temporary_member_failure_defers_the_merge_request_job() {
 }
 
 /// コミット一覧が制限に当たったら、GitLab が示した時間だけ遅らせて積み直し、続きが同期を終える
-/// （TASK-881）。
+/// （TASK-881）。続きは PR 行を確定済みなので MR を取り直さず、MR の取得が失敗し続けても
+/// コミットの同期を終える。
 #[tokio::test]
 async fn a_limited_commit_list_defers_the_job() {
     let fx = setup().await;
+    let review = fx.review_status().await;
     let api = |path: &str| {
         fx.gitlab
             .api(&format!("/projects/{REPO_ID}/merge_requests/12{path}"))
@@ -932,14 +934,7 @@ async fn a_limited_commit_list_defers_the_job() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([fx.commit(SHA256, 1)])))
         .mount(&fx.gitlab.server)
         .await;
-    // 続きは同じ更新時刻なので、MR も取り直す。1 回目は通信が切れる
-    Mock::given(method("GET"))
-        .and(path(api("")))
-        .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(1)
-        .with_priority(1)
-        .mount(&fx.gitlab.server)
-        .await;
+    // 最初のジョブは作者を知るために MR を 1 回取る。その後の MR の取得は全て失敗する
     Mock::given(method("GET"))
         .and(path(api("")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -951,6 +946,14 @@ async fn a_limited_commit_list_defers_the_job() {
             "author": { "id": 1, "username": "alice", "name": "A" },
             "updated_at": "2026-01-16T05:56:25.000Z", "merged_at": null,
         })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fx.gitlab.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(api("")))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(2)
         .mount(&fx.gitlab.server)
         .await;
 
@@ -965,10 +968,10 @@ async fn a_limited_commit_list_defers_the_job() {
             .await
             .into_iter()
             .find(|job| job.host_retry == host_retry)
-            .expect("deferred job")
     };
-    run(deferred(0).await).await;
+    run(deferred(0).await.expect("first job")).await;
     assert!(!fx.pull_requests().await[0].commits_complete);
+    assert_eq!(fx.task_status().await, review);
     let row = fx
         .app
         .state
@@ -985,12 +988,22 @@ async fn a_limited_commit_list_defers_the_job() {
     let wait: f64 = row.try_get("", "wait").expect("wait");
     assert!((570.0..605.0).contains(&wait), "{wait}");
 
-    // 取り直しの一時の失敗でも、もう一度積み直す
-    run(deferred(1).await).await;
-    assert_ne!(fx.pull_requests().await[0].title, "API の題");
-    run(deferred(2).await).await;
+    let next = deferred(1).await.expect("deferred job");
+    assert!(next.resume_commit_sync);
+    run(next).await;
     let rows = fx.pull_requests().await;
-    assert_eq!(rows[0].title, "API の題");
     assert!(rows[0].commits_complete);
+    assert_ne!(rows[0].title, "API の題");
     assert_eq!(fx.commit_shas().await, [SHA256.to_string()].into());
+    assert!(deferred(2).await.is_none(), "MR の取得の失敗で積み直さない");
+    let fetched = fx
+        .gitlab
+        .server
+        .received_requests()
+        .await
+        .expect("requests")
+        .iter()
+        .filter(|r| r.url.path() == api(""))
+        .count();
+    assert_eq!(fetched, 1, "続きは MR を取り直さない");
 }

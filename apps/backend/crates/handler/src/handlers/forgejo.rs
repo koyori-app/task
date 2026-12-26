@@ -745,6 +745,7 @@ pub async fn forgejo_webhook(
             forge_event: Some(forge_event.clone()),
             backfill_page: None,
             host_retry: 0,
+            resume_commit_sync: false,
         };
         match delivery_id.as_deref() {
             // 同じリポジトリを複数のプロジェクトが別の hook で連携していても互いの配信を潰さない

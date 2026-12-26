@@ -1403,13 +1403,8 @@ async fn a_limited_commit_list_defers_the_job_after_the_row_is_written() {
 
         mock.reset().await;
         mount_github_defaults(&mock).await;
-        // 同じ更新時刻なので、続きは PR も取り直す
-        mount_pull_request(
-            &mock,
-            number,
-            ResponseTemplate::new(200).set_body_json(&event["pull_request"]),
-        )
-        .await;
+        // 続きは PR 行を確定済みなので PR を取り直さず、PR の取得が失敗していても同期を終える
+        mount_pull_request(&mock, number, ResponseTemplate::new(503)).await;
         mount_page(&mock, number, 1, list(&commits[..100])).await;
         mount_page(&mock, number, 2, list(&commits[100..])).await;
         process(&app, &jobs[1].0).await.unwrap();

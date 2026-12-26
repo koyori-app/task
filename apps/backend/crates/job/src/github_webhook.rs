@@ -41,6 +41,11 @@ pub struct GithubWebhookJob {
     /// ホストからの配信では常に 0（このジョブが自分で積む）
     #[serde(default)]
     pub host_retry: u8,
+    /// コミット一覧の一時の失敗から積み直した PR の続きか。PR 行は最初のジョブで確定しているので、
+    /// 共通処理（PR の取り直しを含む）を飛ばしてコミットの同期から再開する。これを足す前に積まれた
+    /// 続きには無く、PR の処理からやり直す
+    #[serde(default)]
+    pub resume_commit_sync: bool,
 }
 
 /// ホストが答えないときに積み直すまでの待ち。合計は 63 分で、GitHub の一次レート制限の
@@ -242,9 +247,11 @@ async fn defer_pull_request(
     job: &GithubWebhookJob,
     repo: &ForgeRepo,
     delay: Duration,
+    resume_commit_sync: bool,
 ) -> Result<(), anyhow::Error> {
     let mut next = job.clone();
     next.host_retry += 1;
+    next.resume_commit_sync = resume_commit_sync;
     let host_retry = next.host_retry;
     let key = host_retry_key(job, host_retry);
     let scheduled = enqueue_keyed(
@@ -277,6 +284,7 @@ async fn defer_host_failure(
     repo: &ForgeRepo,
     number: i32,
     e: anyhow::Error,
+    resume_commit_sync: bool,
 ) -> Result<(), BoxDynError> {
     let delay = e
         .downcast_ref::<HostUnavailable>()
@@ -290,7 +298,7 @@ async fn defer_host_failure(
         number,
         "the host is temporarily unavailable"
     );
-    defer_pull_request(state, job, repo, delay).await?;
+    defer_pull_request(state, job, repo, delay, resume_commit_sync).await?;
     Ok(())
 }
 
@@ -420,7 +428,11 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             html_url: html_url.clone(),
             updated_at: *updated_at,
         };
-        let applied = service::forge::pull_requests::apply_pull_request(
+        // コミット一覧の失敗から積み直した続きは、世代を照合した後、共通処理を飛ばしてコミットの同期へ進む
+        let applied = if job.resume_commit_sync {
+            Ok(false)
+        } else {
+            service::forge::pull_requests::apply_pull_request(
             &state.db,
             job.project_id,
             repo,
@@ -475,10 +487,11 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
                 }
             },
         )
-        .await;
+        .await
+        };
         let applied = match applied {
             Ok(applied) => applied,
-            Err(e) => return defer_host_failure(&state, &job, repo, *number, e).await,
+            Err(e) => return defer_host_failure(&state, &job, repo, *number, e, false).await,
         };
         // 古いイベントで共通処理を飛ばしたときも、コミット集合は現在の一覧へ同期する
         if matches!(action, PrAction::Opened | PrAction::Synchronize) {
@@ -498,7 +511,7 @@ pub async fn process(job: GithubWebhookJob, state: Data<JobState>) -> Result<(),
             };
             // 読めた分と「一部のみ」の印は確定している。続きは PR 行を書き直さずに一覧を読み直す
             if let Err(e) = synced {
-                return defer_host_failure(&state, &job, repo, *number, e).await;
+                return defer_host_failure(&state, &job, repo, *number, e, true).await;
             }
         }
         // 共通処理とは独立に、古いイベントでも未処理なら一度だけ行う（§5「マージ時副作用の独立処理」）
@@ -1042,6 +1055,7 @@ mod tests {
             payload: serde_json::Value::Null,
             backfill_page: None,
             host_retry: 0,
+            resume_commit_sync: false,
             forge_event: Some(ForgeEvent::Push {
                 repo: ForgeRepo {
                     host: "github".into(),
@@ -1075,7 +1089,8 @@ mod tests {
                 "host_retry",
                 "integration_id",
                 "payload",
-                "project_id"
+                "project_id",
+                "resume_commit_sync"
             ]
         );
         let event = &value["forge_event"];
@@ -1120,6 +1135,7 @@ mod tests {
             payload: serde_json::Value::Null,
             backfill_page: None,
             host_retry: 0,
+            resume_commit_sync: false,
             forge_event: Some(ForgeEvent::PullRequest {
                 repo: ForgeRepo {
                     host: "github".into(),
@@ -1191,6 +1207,7 @@ mod tests {
             payload: serde_json::Value::Null,
             backfill_page: None,
             host_retry: 0,
+            resume_commit_sync: false,
             forge_event: Some(ForgeEvent::BranchCreated {
                 repo: ForgeRepo {
                     host: "github".into(),
@@ -1221,6 +1238,7 @@ mod tests {
             payload: serde_json::Value::Null,
             backfill_page: None,
             host_retry: 0,
+            resume_commit_sync: false,
             forge_event: Some(ForgeEvent::Issue {
                 repo: ForgeRepo {
                     host: "forgejo".into(),
@@ -1249,6 +1267,7 @@ mod tests {
             payload: serde_json::Value::Null,
             backfill_page: None,
             host_retry: 0,
+            resume_commit_sync: false,
             forge_event: Some(ForgeEvent::Push {
                 repo: ForgeRepo {
                     host: "github".into(),
@@ -1335,6 +1354,7 @@ mod tests {
             forge_event: None,
             backfill_page: None,
             host_retry: 0,
+            resume_commit_sync: false,
         };
         assert!(is_gitlab_delivery(&job));
         for github_event in [
@@ -1363,6 +1383,7 @@ mod tests {
         .expect("deserialize legacy job");
         assert!(job.forge_event.is_none());
         assert_eq!(job.host_retry, 0);
+        assert!(!job.resume_commit_sync);
         assert_eq!(job.payload["action"], "opened");
     }
 }
