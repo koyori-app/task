@@ -606,10 +606,15 @@ watch(
   },
 );
 
-/** 保存と破棄の確認で共通の「変えたか」。もともと説明が無ければ、空白だけの下書きは変更とみなさない */
+/**
+ * 保存と破棄の確認で共通の「変えたか」。もともと説明が無ければ、空白だけの下書きは変更とみなさない。
+ * 編集器は改行を LF で返すので、CRLF の説明（GitHub の Issue から取り込んだものなど）と比べる前に改行をそろえる
+ */
 const descriptionDirty = computed(() => {
-  const current = props.task?.description ?? '';
-  return draftValue.value !== current && (current !== '' || draftValue.value.trim() !== '');
+  const lf = (s: string) => s.replace(/\r\n?/g, '\n');
+  const current = lf(props.task?.description ?? '');
+  const draft = lf(draftValue.value);
+  return draft !== current && (current !== '' || draft.trim() !== '');
 });
 
 /** 変更があれば確認を出し、無ければそのまま閉じる（Esc と「キャンセル」共通） */

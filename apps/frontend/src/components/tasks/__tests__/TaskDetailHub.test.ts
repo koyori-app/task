@@ -1684,6 +1684,21 @@ describe('TaskDetailHub 説明の編集', () => {
     expect(wrapper.find('textarea[aria-label="説明"]').exists()).toBe(false);
   });
 
+  it('CRLF の説明を LF にそろえただけの下書きは変更とみなさず、Esc でも保存でも何も起こさない', async () => {
+    const wrapper = await startEdit('一行目\r\n二行目\r\n');
+    const textarea = wrapper.get('textarea[aria-label="説明"]');
+    await textarea.setValue('一行目\n二行目\n');
+    await textarea.trigger('keydown', { key: 'Escape' });
+    expect(dialogs(wrapper)[0]!.props('open')).toBe(false);
+    expect(wrapper.find('textarea[aria-label="説明"]').exists()).toBe(false);
+
+    const again = await startEdit('一行目\r\n二行目\r\n');
+    await again.get('textarea[aria-label="説明"]').setValue('一行目\n二行目\n');
+    await button(again, '保存')!.trigger('click');
+    expect(again.emitted('save:description')).toBeUndefined();
+    expect(again.find('textarea[aria-label="説明"]').exists()).toBe(false);
+  });
+
   it('空白だけの違いも変更として扱い、Esc で確認を出す', async () => {
     const wrapper = await startEdit('本文');
     const textarea = wrapper.get('textarea[aria-label="説明"]');
