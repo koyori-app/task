@@ -802,4 +802,18 @@ async fn sprint_period_is_capped() {
     assert_eq!(points.len(), 93);
     assert_eq!(points[0]["ideal_remaining"].as_i64(), Some(1));
     assert_eq!(points[92]["ideal_remaining"].as_i64(), Some(0));
+
+    // 終わった長いスプリントは、今日ではなく終了日までの 93 日を返す
+    let ended_on = before - Duration::days(10);
+    let ended = insert(before - Duration::days(400), ended_on).await;
+    let points = burndown(ended).await;
+    assert_eq!(points.len(), 93);
+    assert_eq!(
+        date(points[92]["date"].as_str().expect("last date")),
+        ended_on
+    );
+    assert_eq!(
+        date(points[0]["date"].as_str().expect("first date")),
+        ended_on - Duration::days(92)
+    );
 }
