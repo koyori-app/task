@@ -1010,3 +1010,114 @@ async fn public_task_forge_hides_links_from_private_project_repositories() {
 
     app.cleanup_user(stranger.id).await;
 }
+
+/// 公開の履歴のコミットの照合は、(repository_id, sha) の一意索引で一点を引く。dedupe_key の
+/// コミット ID だけで照合すると索引が repository_id の範囲を全部なめる
+#[tokio::test]
+async fn public_forge_activity_commit_lookup_uses_repo_sha_index() {
+    use sea_orm::{
+        ColumnTrait, ConnectionTrait, DbBackend, QueryFilter, QueryTrait, Statement,
+        TransactionTrait,
+    };
+
+    let app = TestApp::new().await;
+    let owner = app.insert_user(false, false).await;
+    let tp = app.insert_tenant_project(owner.id).await;
+    let repository_id = Uuid::new_v4();
+    let mut stmt = entity::task_activities::Entity::find()
+        .filter(entity::task_activities::Column::TaskId.eq(Uuid::new_v4()))
+        .filter(service::task_comments::public_forge_activity_condition(
+            Some(repository_id),
+            tp.project_id,
+        ))
+        .build(DbBackend::Postgres);
+    stmt.sql = format!("EXPLAIN (FORMAT JSON) {}", stmt.sql);
+
+    let txn = app.state.db.begin().await.expect("begin");
+    // コミットの多いリポジトリを作り、統計を取り直す（行が少ないと範囲を全部読む方が安くなる）。
+    // 作った行は最後の rollback で消える
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO forge_repositories (id, project_id, host, host_url, owner, name) VALUES ($1, $2, 'github', 'https://github.com', 'acme', 'many-commits')",
+        [repository_id.into(), tp.project_id.into()],
+    ))
+    .await
+    .expect("insert repository");
+    txn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO forge_commits (id, project_id, repository_id, sha, message, author_name, committed_at, html_url) SELECT gen_random_uuid(), $2, $1, md5(i::text), 'm', 'a', now(), 'u' FROM generate_series(1, 20000) i",
+        [repository_id.into(), tp.project_id.into()],
+    ))
+    .await
+    .expect("insert commits");
+    txn.execute_unprepared("ANALYZE forge_commits")
+        .await
+        .expect("analyze");
+    let row = txn
+        .query_one_raw(stmt)
+        .await
+        .expect("explain")
+        .expect("plan row");
+    let plan: Value = row.try_get("", "QUERY PLAN").expect("plan json");
+    txn.rollback().await.expect("rollback");
+    app.cleanup_user(owner.id).await;
+
+    fn index_conds(node: &Value, found: &mut Vec<String>) {
+        if node["Relation Name"] == "forge_commits" {
+            found.push(node["Index Cond"].as_str().unwrap_or_default().to_string());
+        }
+        for child in node["Plans"].as_array().into_iter().flatten() {
+            index_conds(child, found);
+        }
+    }
+    let mut found = Vec::new();
+    index_conds(&plan[0]["Plan"], &mut found);
+    assert!(
+        !found.is_empty() && found.iter().all(|cond| cond.contains("sha")),
+        "forge_commits を (repository_id, sha) で引いていない: {found:?} / {plan}"
+    );
+}
+
+/// 匿名で読むマイルストーンの件数には、メンバー限定のタスクを数えない（所属者には数える）
+#[tokio::test]
+async fn public_milestone_counts_exclude_members_only_tasks() {
+    let mut app = TestApp::new().await;
+    let fx = setup(&mut app).await;
+    login(&mut app, &fx.owner).await;
+    let resp = app
+        .post_json_with_session(
+            &format!("{}/milestones", base(&fx)),
+            json!({ "name": "v1", "due_date": "2026-07-01" }),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let milestone: Value = resp.json().await.expect("milestone json");
+    let milestone_id = milestone["id"].as_str().expect("milestone id").to_string();
+    for members_only in [true, false] {
+        create_task(
+            &mut app,
+            &fx,
+            json!({
+                "title": "マイルストーンのタスク",
+                "status_id": fx.status_id,
+                "milestone_id": milestone_id,
+                "members_only": members_only
+            }),
+        )
+        .await;
+    }
+    enable_public(&mut app, &fx, false).await;
+    let path = format!("{}/milestones/{milestone_id}", base(&fx));
+
+    login(&mut app, &fx.owner).await;
+    let res = app.get_with_session(&path).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let detail: Value = res.json().await.expect("detail json");
+    assert_eq!(detail["task_counts"]["total"], 2, "所属者は両方を数える");
+
+    let detail = anon_json(&app, &path).await;
+    assert_eq!(
+        detail["task_counts"]["total"], 1,
+        "匿名にメンバー限定タスクの件数が漏れた: {detail}"
+    );
+}

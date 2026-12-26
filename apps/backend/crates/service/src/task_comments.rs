@@ -403,6 +403,23 @@ pub async fn delete_comment(
     Ok(())
 }
 
+/// 公開読み取りの履歴に残す Forge の履歴の条件（`task_activities` に掛ける）。
+///
+/// KEY-N はテナントの中で解決するので、Forge の履歴は他のプロジェクトのリポジトリのものも
+/// 指しうる。このプロジェクトのリポジトリの PR・コミットを指すものだけを残す
+/// （見分け方は forge::task_forge::get と同じ）。コミットは同じ SHA の行がリポジトリごとに
+/// あるので、(repository_id, sha) の一意索引で行を一点で引き、その行が dedupe_key の
+/// コミットと同じかで見る
+pub fn public_forge_activity_condition(
+    own_repository_id: Option<Uuid>,
+    project_id: Uuid,
+) -> sea_orm::sea_query::SimpleExpr {
+    sea_orm::sea_query::Expr::cust_with_values(
+        "(NOT starts_with(event_type, 'forge_') OR (event_type = 'forge_commit_linked' AND EXISTS (SELECT 1 FROM forge_commits c WHERE c.repository_id = $1 AND c.sha = payload->>'sha' AND c.id::text = split_part(dedupe_key, ':', 2))) OR (event_type <> 'forge_commit_linked' AND EXISTS (SELECT 1 FROM forge_pull_requests p WHERE p.project_id = $2 AND p.number::text = payload->>'number' AND p.html_url = payload->>'html_url')))",
+        [sea_orm::Value::from(own_repository_id), project_id.into()],
+    )
+}
+
 pub async fn list_activities<C: DbConn>(
     db: &C,
     project_id: Uuid,
@@ -426,19 +443,9 @@ pub async fn list_activities<C: DbConn>(
                 "(NOT (payload ? 'target_seq_id') OR EXISTS (SELECT 1 FROM tasks t WHERE t.project_id = $1 AND t.seq_id::text = payload->>'target_seq_id' AND t.deleted_at IS NULL AND t.members_only = false))",
                 [project_id],
             ))
-            // KEY-N はテナントの中で解決するので、Forge の履歴は他のプロジェクトのリポジトリのものも
-            // 指しうる。このプロジェクトのリポジトリの PR・コミットを指すものだけを残す
-            // （見分け方は forge::task_forge::get と同じ）。コミットは同じ SHA の行が
-            // リポジトリごとにあるので、SHA ではなく dedupe_key から行を引き、その行の
-            // リポジトリがこのプロジェクトのものかで見る
-            .filter(sea_orm::sea_query::Expr::cust_with_values(
-                "(NOT starts_with(event_type, 'forge_') OR (event_type = 'forge_commit_linked' AND EXISTS (SELECT 1 FROM forge_commits c WHERE c.repository_id = $1 AND c.id::text = split_part(dedupe_key, ':', 2))) OR (event_type <> 'forge_commit_linked' AND EXISTS (SELECT 1 FROM forge_pull_requests p WHERE p.project_id = $2 AND p.number::text = payload->>'number' AND p.html_url = payload->>'html_url')))",
-                [
-                    sea_orm::Value::from(
-                        crate::forge::task_forge::own_repository_id(db, project_id).await?,
-                    ),
-                    project_id.into(),
-                ],
+            .filter(public_forge_activity_condition(
+                crate::forge::task_forge::own_repository_id(db, project_id).await?,
+                project_id,
             ));
     }
     let total = base.clone().count(db).await?;
