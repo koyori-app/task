@@ -172,7 +172,7 @@ export function detailFindings(): Finding[] {
       line: 42,
       title: 'URL の絞り込みを読むときに未知の値で落ちる',
       body: 'status= に未知の値が来ると find が undefined を返し、その先で .id を読んで例外になる。未知の値は捨てて警告に回すこと。',
-      available_actions: ['fixing', 'fixed', 'rejected'],
+      available_actions: ['fixing', 'help_wanted', 'fixed', 'rejected'],
     }),
     finding({
       id: 'f-assignee',
@@ -198,7 +198,7 @@ export function detailFindings(): Finding[] {
       file: `${LIB}/task-list-url.ts`,
       line: 57,
       title: '並び替えの既定値が URL に毎回載る',
-      available_actions: ['fixing', 'fixed', 'rejected'],
+      available_actions: ['fixing', 'help_wanted', 'fixed', 'rejected'],
     }),
     finding({
       id: 'f-query-order',
@@ -208,7 +208,7 @@ export function detailFindings(): Finding[] {
       file: `${LIB}/task-list-url.ts`,
       line: 30,
       title: 'クエリの並び順が保存のたびに変わる',
-      available_actions: ['fixing', 'fixed', 'deferred', 'rejected'],
+      available_actions: ['fixing', 'help_wanted', 'fixed', 'deferred', 'rejected'],
     }),
     finding({
       id: 'f-split',
@@ -248,17 +248,17 @@ export function detailFindings(): Finding[] {
       file: 'apps/frontend/src/pages/@tenant/projects/@projectKey/tasks/+Page.vue',
       line: 318,
       title: 'ページ番号が URL に残る',
-      available_actions: ['fixed', 'open'],
+      available_actions: ['open', 'help_wanted', 'fixed'],
     }),
     finding({
       id: 'f-query-field',
       severity: 'low',
-      state: 'open',
+      state: 'help_wanted',
       round: 3,
       file: 'apps/frontend/src/components/tasks/query/TaskQueryField.vue',
       line: 88,
       title: '入力のたびに URL を書き直している',
-      available_actions: ['fixing', 'fixed', 'deferred', 'rejected'],
+      available_actions: ['open', 'fixing', 'fixed'],
     }),
   ];
 }
@@ -302,7 +302,7 @@ const jsonResponse = (data: unknown, status = 200) =>
 
 const blocks = (f: Finding) =>
   (f.severity === 'high' || f.severity === 'medium') &&
-  (f.state === 'open' || f.state === 'fixing' || f.state === 'fixed');
+  (f.state === 'open' || f.state === 'fixing' || f.state === 'help_wanted' || f.state === 'fixed');
 
 /** レビュー系 API をインメモリの配列で応答する fetch のモック（story の beforeEach に渡す） */
 export function mockReviewFetch(options: ReviewMockOptions = {}) {

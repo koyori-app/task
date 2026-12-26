@@ -60,6 +60,7 @@ impl SeverityArg {
 enum StateArg {
     Open,
     Fixing,
+    HelpWanted,
     Fixed,
     Verified,
     Deferred,
@@ -71,6 +72,7 @@ impl From<StateArg> for FindingState {
         match state {
             StateArg::Open => Self::Open,
             StateArg::Fixing => Self::Fixing,
+            StateArg::HelpWanted => Self::HelpWanted,
             StateArg::Fixed => Self::Fixed,
             StateArg::Verified => Self::Verified,
             StateArg::Deferred => Self::Deferred,
@@ -162,7 +164,7 @@ struct ListReviewFindingsArgs {
     /// URL of the host (e.g. https://github.com). Use with repo
     #[serde(default, deserialize_with = "blank_as_none")]
     host_url: Option<String>,
-    /// Filter by state (open, fixing, fixed, verified, deferred, rejected)
+    /// Filter by state (open, fixing, help_wanted, fixed, verified, deferred, rejected)
     state: Option<Vec<StateArg>>,
     /// Filter by severity (high, medium, low, nit)
     severity: Option<Vec<SeverityArg>>,
@@ -209,9 +211,9 @@ struct UpdateReviewFindingArgs {
     project: String,
     /// Finding UUID
     finding_id: String,
-    /// New state (open, fixing, fixed, verified, deferred, rejected)
+    /// New state (open, fixing, help_wanted, fixed, verified, deferred, rejected)
     state: StateArg,
-    /// Why the state changed (kept in the history)
+    /// Why the state changed (kept in the history). Recommended for help_wanted: say where you are stuck
     note: Option<String>,
     /// Tenant name or UUID. Only needed when the token is bound to more than one tenant
     #[serde(default, deserialize_with = "blank_as_none")]
@@ -702,6 +704,7 @@ mod tests {
         let states = [
             StateArg::Open,
             StateArg::Fixing,
+            StateArg::HelpWanted,
             StateArg::Fixed,
             StateArg::Verified,
             StateArg::Deferred,

@@ -436,7 +436,7 @@ describe('ReviewPullRequestDetail', () => {
     await flushPromises();
     expect(urlState()).toEqual({
       q: '',
-      states: ['open', 'fixing', 'fixed'],
+      states: ['open', 'fixing', 'help_wanted', 'fixed'],
       severities: ['high', 'medium'],
       round: null,
       reviewer: null,

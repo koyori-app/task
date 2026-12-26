@@ -1629,6 +1629,10 @@ mod tests {
         );
         assert_eq!(err.exit_code, 2);
         assert_eq!(parse_state("deferred").unwrap(), FindingState::Deferred);
+        assert_eq!(
+            parse_state("help_wanted").unwrap(),
+            FindingState::HelpWanted
+        );
     }
 
     #[test]
@@ -1640,7 +1644,7 @@ mod tests {
         );
         assert_eq!(
             join(&FindingState::iter().collect::<Vec<_>>()),
-            "open, fixing, fixed, verified, deferred, rejected"
+            "open, fixing, help_wanted, fixed, verified, deferred, rejected"
         );
     }
 }

@@ -7,6 +7,7 @@ mod admin_audit_logs_integration;
 mod admin_auth_methods_integration;
 mod admin_tenants_integration;
 mod admin_users_integration;
+mod apalis_job_retention_integration;
 mod apalis_supervise_integration;
 mod auth_2fa_integration;
 mod auth_deps_compat_integration;
