@@ -48,12 +48,18 @@ function newQueryClient() {
   });
 }
 
-function mountLayout(urlPathname: string, queryClient = newQueryClient()) {
+function mountLayout(
+  urlPathname: string,
+  queryClient = newQueryClient(),
+  pageContext: Record<string, unknown> = {},
+) {
   return mount(Layout, {
     slots: { default: () => h('div', 'ページ本体') },
     global: {
       plugins: [createPinia(), [VueQueryPlugin, { queryClient }]],
-      provide: { 'vike-vue:usePageContext': { urlPathname, urlParsed: { search: {} } } },
+      provide: {
+        'vike-vue:usePageContext': { urlPathname, urlParsed: { search: {} }, ...pageContext },
+      },
       // vike のランタイム前提のコンポーネントは単体マウントできない
       stubs: {
         ClientOnly: true,
@@ -285,5 +291,98 @@ describe('+Layout', () => {
     expect(assignSpy).toHaveBeenCalledWith(destination);
     expect(wrapper.text()).not.toContain('サーバーに接続できませんでした');
     assignSpy.mockRestore();
+  });
+
+  describe('公開タスクの画面', () => {
+    const route = { tenant: 'acme', projectKey: 'ENG', taskId: 'ENG-42' };
+    const publicTaskData = {
+      mode: 'public',
+      route,
+      descriptionHtml: '<p>公開の説明</p>',
+      descriptionSource: '公開の説明',
+      resolved: {
+        tenantDisplayId: 'acme',
+        projectKey: 'ENG',
+        tenantId: '11111111-2222-3333-4444-555555555555',
+        projectId: '66666666-7777-8888-9999-aaaaaaaaaaaa',
+      },
+      publicAccess: { attachments: false, reviews: false },
+      task: {
+        id: 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff',
+        seq_id: 42,
+        title: '公開タスク',
+        description: '公開の説明',
+        status_id: 's1',
+        members_only: false,
+      },
+    };
+
+    function stubPublicBackend() {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = input instanceof Request ? input.url : input.toString();
+          const path = new URL(url, 'http://localhost').pathname;
+          let body: unknown = {};
+          if (path.endsWith('/statuses')) body = [{ id: 's1', name: '進行中' }];
+          else if (path.endsWith('/comments')) body = { comments: [], mentions: {} };
+          else if (path.endsWith('/activities'))
+            body = { activities: [], total: 0, next_cursor: null };
+          else if (path.endsWith('/relations'))
+            body = { parent: null, subtasks: [], blocks: [], blocked_by: [] };
+          else if (path.endsWith('/forge')) body = { pull_requests: [] };
+          else return new Response(JSON.stringify({ message: 'not found' }), { status: 404 });
+          return new Response(JSON.stringify(body), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }),
+      );
+    }
+
+    it('ルートと全パラメーターが一致するときだけ公開画面を直接描画し、通常レイアウトを組まない', async () => {
+      stubPublicBackend();
+      const wrapper = mountLayout('/acme/projects/ENG/tasks/ENG-42', newQueryClient(), {
+        data: publicTaskData,
+        routeParams: { tenant: 'acme', projectKey: 'ENG', taskId: 'ENG-42' },
+      });
+      await flushPromises();
+      await vi.waitFor(() => expect(wrapper.text()).toContain('公開タスク'));
+      expect(wrapper.text()).toContain('進行中');
+      expect(wrapper.html()).toContain('<p>公開の説明</p>');
+      expect(wrapper.find('app-tenant-rail-stub').exists()).toBe(false);
+      expect(wrapper.text()).not.toContain('ページ本体');
+    });
+
+    it('拒否・障害の data も公開画面でメッセージと再試行を出す', async () => {
+      const wrapper = mountLayout('/acme/projects/ENG/tasks/ENG-42', newQueryClient(), {
+        data: {
+          mode: 'error',
+          route,
+          descriptionHtml: null,
+          descriptionSource: null,
+          resolved: null,
+          status: 404,
+          message: 'このタスクは閲覧できません。',
+        },
+        routeParams: { tenant: 'acme', projectKey: 'ENG', taskId: 'ENG-42' },
+      });
+      await flushPromises();
+      expect(wrapper.text()).toContain('このタスクは閲覧できません。');
+      expect(wrapper.text()).toContain('再試行');
+      expect(wrapper.find('app-tenant-rail-stub').exists()).toBe(false);
+    });
+
+    it('ルートのパラメーターが食い違うときは公開画面に切り替えない', async () => {
+      stubSignedIn();
+      const wrapper = mountLayout('/acme/projects/ENG/tasks/ENG-42', newQueryClient(), {
+        data: publicTaskData,
+        routeParams: { tenant: 'acme', projectKey: 'ENG', taskId: 'ENG-99' },
+      });
+      await flushPromises();
+      expect(wrapper.text()).toContain('ページ本体');
+      expect(wrapper.text()).not.toContain('公開タスク');
+      expect(wrapper.find('app-tenant-rail-stub').exists()).toBe(true);
+    });
   });
 });

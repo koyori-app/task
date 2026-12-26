@@ -8,10 +8,11 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ReadCredentials};
 use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use payload::sprints::*;
 use payload::tasks::TaskResponse;
+use service::access::ReadKind;
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -31,12 +32,18 @@ use payload::tasks::TaskResponse;
 )]
 pub async fn list_sprints(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<ListSprintsQuery>,
 ) -> Result<Json<Vec<SprintResponse>>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadSprint)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadSprint,
+            ReadKind::Standard,
+        )
         .await?;
     Ok(Json(
         service::sprints::list_sprints(&state.db, project_id, q.status.as_deref())
@@ -96,14 +103,20 @@ pub async fn create_sprint(
 )]
 pub async fn get_sprint(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<SprintDetail>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadSprint)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    let read = credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadSprint,
+            ReadKind::Standard,
+        )
         .await?;
     Ok(Json(
-        service::sprints::get_sprint_detail(&state.db, project_id, id).await?,
+        service::sprints::get_sprint_detail(&state.db, project_id, id, &read).await?,
     ))
 }
 

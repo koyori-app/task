@@ -24,6 +24,9 @@ pub struct Model {
     pub inherit_tenant_members: bool,
     pub default_status_id: Option<Uuid>,
     pub default_done_status_id: Option<Uuid>,
+    pub is_public: bool,
+    pub public_attachments: bool,
+    pub public_reviews: bool,
     #[sea_orm(has_many)]
     pub drive_files: HasMany<super::drive_files::Entity>,
     #[sea_orm(has_many)]

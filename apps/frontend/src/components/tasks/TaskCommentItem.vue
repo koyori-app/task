@@ -57,6 +57,10 @@ const props = defineProps<{
   profileHref?: (userId: string) => string;
   /** 絵文字リアクションの操作。渡さなければリアクションの UI を出さない */
   reactionController?: ReactionController;
+  /** 表示制限の変更が進行中 */
+  visibilityPending?: boolean;
+  /** 表示制限の変更。成功で true */
+  onSetVisibility?: (membersOnly: boolean) => Promise<boolean>;
 }>();
 
 const editing = ref(false);
@@ -88,9 +92,19 @@ const isAuthor = computed(
 );
 const canDelete = computed(() => isAuthor.value || !!props.isTenantAdmin);
 
+// コメントの表示制限を変えられるのは投稿者本人かプロジェクト Admin 以上（API が判定して返す）
+const canManageVisibility = computed(() => props.comment.can_manage_visibility === true);
 const menuItems = computed(() => [
   ...(hasReactions.value ? [{ value: 'reactions', label: 'リアクションを見る' }] : []),
   ...(isAuthor.value ? [{ value: 'edit', label: 'コメントを編集' }] : []),
+  ...(canManageVisibility.value && props.onSetVisibility && !confirmingDelete.value
+    ? [
+        {
+          value: 'visibility',
+          label: props.comment.members_only ? 'メンバーのみを解除' : 'メンバーのみにする',
+        },
+      ]
+    : []),
   ...(canDelete.value && !confirmingDelete.value
     ? [{ value: 'delete', label: 'コメントを削除', destructive: true }]
     : []),
@@ -99,6 +113,7 @@ const menuItems = computed(() => [
 function onMenuSelect(value: string) {
   if (value === 'edit') void startEditing();
   else if (value === 'reactions') reactionBarRef.value?.openPeople();
+  else if (value === 'visibility') void props.onSetVisibility?.(!props.comment.members_only);
   else openDeleteConfirm();
 }
 
@@ -171,6 +186,12 @@ async function confirmDelete() {
           :class="profileHref && 'hover:underline'"
           data-comment-author
           >{{ comment.user.name }}</component
+        >
+        <span
+          v-if="comment.members_only"
+          class="rounded border px-1 text-xs text-muted-foreground"
+          data-comment-members-only
+          >メンバーのみ</span
         >
         <time :datetime="comment.created_at" :title="timelineDateTime(comment.created_at)">{{
           timeOnly ? timelineTime(comment.created_at) : timelineDateTime(comment.created_at)

@@ -7,6 +7,7 @@
 use crate::db_handle::DbConn;
 use std::collections::HashMap;
 
+use common::cursor::{decode_cursor, encode_cursor};
 use common::error::AppError;
 use common::forge_repo::{OwnerShape, split_repo};
 use sea_orm::sea_query::LockType;
@@ -18,7 +19,9 @@ use sea_orm::{
 use crate::events::pull_request::{self, PullRequestEvent};
 use crate::reviews::{CarriedRound, FindingEdit, RepoRef, RoundTarget};
 use entity::review_findings::{FindingSeverity, FindingState};
-use entity::{forge_pull_requests, review_finding_transitions, review_findings, reviews, users};
+use entity::{
+    forge_pull_requests, review_finding_transitions, review_findings, reviews, tasks, users,
+};
 use payload::reviews::*;
 use payload::users::UserSummary;
 
@@ -477,19 +480,55 @@ pub async fn carried_rounds_detail<C: DbConn>(
 }
 
 /// PR のラウンド一覧（新しい順）。
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RoundCursor {
+    round: i32,
+    id: Uuid,
+}
+
+const ROUNDS_PAGE_SIZE: usize = 100;
+
+/// ラウンド一覧。`(round, id)` の降順で 100 件ずつ返し、続きがあるときだけカーソルを返す。
 pub async fn list_rounds<C: DbConn>(
     db: &C,
     tenant_id: Uuid,
     project_id: Uuid,
     repo: &RepoRef,
     pr_number: i32,
-) -> Result<Vec<ReviewResponse>, AppError> {
+    cursor: Option<&str>,
+) -> Result<(Vec<ReviewResponse>, Option<String>), AppError> {
     let db = db.conn();
-    let rounds = reviews::Entity::find()
-        .filter(repo.condition(project_id, Some(pr_number)))
+    let mut query = reviews::Entity::find().filter(repo.condition(project_id, Some(pr_number)));
+    if let Some(raw) = cursor {
+        let c: RoundCursor = decode_cursor(raw)?;
+        query = query.filter(
+            sea_orm::Condition::any()
+                .add(reviews::Column::Round.lt(c.round))
+                .add(
+                    sea_orm::Condition::all()
+                        .add(reviews::Column::Round.eq(c.round))
+                        .add(reviews::Column::Id.lt(c.id)),
+                ),
+        );
+    }
+    let mut rounds = query
         .order_by_desc(reviews::Column::Round)
+        .order_by_desc(reviews::Column::Id)
+        .limit(ROUNDS_PAGE_SIZE as u64 + 1)
         .all(db)
         .await?;
+    let has_more = rounds.len() > ROUNDS_PAGE_SIZE;
+    rounds.truncate(ROUNDS_PAGE_SIZE);
+    let next_cursor = if has_more {
+        rounds.last().map(|row| {
+            encode_cursor(&RoundCursor {
+                round: row.round,
+                id: row.id,
+            })
+        })
+    } else {
+        None
+    };
 
     let reviewer_ids: Vec<Uuid> = rounds.iter().map(|r| r.reviewer_id).collect();
     let reviewers = load_users(db, &reviewer_ids).await?;
@@ -520,7 +559,39 @@ pub async fn list_rounds<C: DbConn>(
                 .with_carry(carried_from, carried_by),
         );
     }
-    Ok(out)
+    Ok((out, next_cursor))
+}
+
+/// 公開読み取りでは、制限付き・削除済み・他プロジェクトのタスクを指す `deferred_task_id` を
+/// 隠す。同じプロジェクトの未削除かつ可視のタスクだけを残す。
+async fn mask_deferred_tasks<C: ConnectionTrait>(
+    db: &C,
+    project_id: Uuid,
+    mut findings: Vec<review_findings::Model>,
+) -> Result<Vec<review_findings::Model>, AppError> {
+    let ids: Vec<Uuid> = findings.iter().filter_map(|f| f.deferred_task_id).collect();
+    if ids.is_empty() {
+        return Ok(findings);
+    }
+    let visible: std::collections::HashSet<Uuid> = tasks::Entity::find()
+        .filter(tasks::Column::Id.is_in(ids))
+        .filter(tasks::Column::ProjectId.eq(project_id))
+        .filter(tasks::Column::DeletedAt.is_null())
+        .filter(tasks::Column::MembersOnly.eq(false))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    for finding in &mut findings {
+        if finding
+            .deferred_task_id
+            .is_some_and(|id| !visible.contains(&id))
+        {
+            finding.deferred_task_id = None;
+        }
+    }
+    Ok(findings)
 }
 
 /// ラウンドの詳細（指摘つき）。`can_write` が偽なら、行える操作は読まずに空で返す。
@@ -529,7 +600,7 @@ pub async fn round_detail<C: DbConn>(
     tenant_id: Uuid,
     project_id: Uuid,
     review_id: Uuid,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     can_write: bool,
 ) -> Result<ReviewDetailResponse, AppError> {
     let db = db.conn();
@@ -540,6 +611,11 @@ pub async fn round_detail<C: DbConn>(
         .order_by_asc(review_findings::Column::Id)
         .all(db)
         .await?;
+    let findings = if user_id.is_none() {
+        mask_deferred_tasks(db, project_id, findings).await?
+    } else {
+        findings
+    };
 
     let reviewer = users::Entity::find_by_id(review.reviewer_id)
         .one(db)
@@ -548,17 +624,18 @@ pub async fn round_detail<C: DbConn>(
 
     let finding_ids: Vec<Uuid> = findings.iter().map(|f| f.id).collect();
     let mut transitions = load_transitions(db, &finding_ids).await?;
-    let mut actions = if can_write {
-        crate::reviews::available_actions(
-            db,
-            tenant_id,
-            std::slice::from_ref(&review),
-            &findings,
-            user_id,
-        )
-        .await?
-    } else {
-        HashMap::new()
+    let mut actions = match (can_write, user_id) {
+        (true, Some(user_id)) => {
+            crate::reviews::available_actions(
+                db,
+                tenant_id,
+                std::slice::from_ref(&review),
+                &findings,
+                user_id,
+            )
+            .await?
+        }
+        _ => HashMap::new(),
     };
     let pull_request = crate::reviews::round_target(db, &review)
         .await?
@@ -599,7 +676,7 @@ pub async fn list_findings<C: DbConn>(
     pr_number: i32,
     states: Option<Vec<FindingState>>,
     severities: Option<Vec<FindingSeverity>>,
-    user_id: Uuid,
+    user_id: Option<Uuid>,
     can_write: bool,
 ) -> Result<Vec<FindingResponse>, AppError> {
     let db = db.conn();
@@ -630,13 +707,19 @@ pub async fn list_findings<C: DbConn>(
         .order_by_asc(review_findings::Column::Id)
         .all(db)
         .await?;
+    let findings = if user_id.is_none() {
+        mask_deferred_tasks(db, project_id, findings).await?
+    } else {
+        findings
+    };
 
     let finding_ids: Vec<Uuid> = findings.iter().map(|f| f.id).collect();
     let mut transitions = load_transitions(db, &finding_ids).await?;
-    let mut actions = if can_write {
-        crate::reviews::available_actions(db, tenant_id, &rounds, &findings, user_id).await?
-    } else {
-        HashMap::new()
+    let mut actions = match (can_write, user_id) {
+        (true, Some(user_id)) => {
+            crate::reviews::available_actions(db, tenant_id, &rounds, &findings, user_id).await?
+        }
+        _ => HashMap::new(),
     };
 
     Ok(findings

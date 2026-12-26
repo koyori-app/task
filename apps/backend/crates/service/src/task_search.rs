@@ -29,16 +29,36 @@ pub async fn search<C: DbConn>(
     query: &str,
     limit: u64,
     offset: u64,
+    read: &crate::access::ProjectRead,
 ) -> Result<SearchTasksResponse, AppError> {
     let db = db.conn();
+    let public = read.is_public();
     let mentions = mention_search_terms(db, project_id, query).await?;
 
     // pg_bigm は LIKE + gin_bigm_ops で使う拡張であり tsvector 設定名ではない。
     // USE_PG_BIGM=true の場合は ILIKE + gin_bigm_ops index 経路を使う。
     if use_pg_bigm_search() {
-        search_tasks_ilike(db, project_id, query, mentions.as_ref(), limit, offset).await
+        search_tasks_ilike(
+            db,
+            project_id,
+            query,
+            mentions.as_ref(),
+            limit,
+            offset,
+            public,
+        )
+        .await
     } else {
-        search_tasks_tsvector(db, project_id, query, mentions.as_ref(), limit, offset).await
+        search_tasks_tsvector(
+            db,
+            project_id,
+            query,
+            mentions.as_ref(),
+            limit,
+            offset,
+            public,
+        )
+        .await
     }
 }
 
@@ -158,6 +178,7 @@ async fn search_tasks_ilike<C: ConnectionTrait>(
     mentions: Option<&MentionSearch>,
     limit: u64,
     offset: u64,
+    public: bool,
 ) -> Result<SearchTasksResponse, AppError> {
     // 今どおりの「検索語の全体を一続きの文字として含む」に、`@名` を印にも当てる形を OR で足す
     let mut matched = Condition::any().add(ilike_text(query));
@@ -178,10 +199,13 @@ async fn search_tasks_ilike<C: ConnectionTrait>(
         }
         matched = matched.add(all);
     }
-    let base = tasks::Entity::find()
+    let mut base = tasks::Entity::find()
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null())
         .filter(matched);
+    if public {
+        base = base.filter(tasks::Column::MembersOnly.eq(false));
+    }
 
     let total = base.clone().count(db).await?;
     let rows = base
@@ -360,8 +384,14 @@ async fn search_tasks_tsvector<C: ConnectionTrait>(
     mentions: Option<&MentionSearch>,
     limit: u64,
     offset: u64,
+    public: bool,
 ) -> Result<SearchTasksResponse, AppError> {
     let (where_clause, values) = tsvector_match(project_id, query, mentions);
+    let where_clause = if public {
+        format!("{where_clause} AND members_only = false")
+    } else {
+        where_clause
+    };
     let count_sql = format!("SELECT COUNT(*)::bigint AS cnt {TSVECTOR_FROM} WHERE {where_clause}");
     let count_result = db
         .query_one_raw(Statement::from_sql_and_values(

@@ -596,12 +596,12 @@ async fn tenant_level_file_content_requires_tenant_access() {
         "内容が欠けずに取得できる"
     );
 
-    // 未認証では読めない。
+    // 未認証では読めない（公開添付でなければ 404）。
     app.reset_session_client();
     let anonymous = app.get(&path).await;
     assert_eq!(
         anonymous.status(),
-        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
         "未認証では読めない"
     );
 

@@ -51,6 +51,7 @@ pub async fn get_milestone<C: DbConn>(
     db: &C,
     project_id: ProjectId,
     id: Uuid,
+    read: &crate::access::ProjectRead,
 ) -> Result<MilestoneDetail, AppError> {
     let db = db.conn();
     let milestone = milestones::Entity::find_by_id(id)
@@ -59,11 +60,13 @@ pub async fn get_milestone<C: DbConn>(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let all_tasks = tasks::Entity::find()
+    let mut task_query = tasks::Entity::find()
         .filter(tasks::Column::MilestoneId.eq(id))
-        .filter(tasks::Column::DeletedAt.is_null())
-        .all(db)
-        .await?;
+        .filter(tasks::Column::DeletedAt.is_null());
+    if read.is_public() {
+        task_query = task_query.filter(tasks::Column::MembersOnly.eq(false));
+    }
+    let all_tasks = task_query.all(db).await?;
 
     let total = all_tasks.len();
     let done = if total > 0 {

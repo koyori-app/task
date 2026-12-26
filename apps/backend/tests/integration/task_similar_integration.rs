@@ -122,6 +122,9 @@ async fn returns_similar_titles_in_score_order_within_project() {
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        is_public: Set(false),
+        public_attachments: Set(false),
+        public_reviews: Set(false),
     }
     .insert(&app.state.db)
     .await

@@ -7,7 +7,7 @@ use apalis_board::axum::{
 };
 use axum::{
     Extension, Router,
-    http::{HeaderValue, Method},
+    http::{HeaderName, HeaderValue, Method},
     middleware,
     response::Redirect,
     routing::get,
@@ -114,6 +114,12 @@ pub async fn run(
             Method::DELETE,
         ])
         .allow_headers(AllowHeaders::mirror_request())
+        .expose_headers([
+            HeaderName::from_static("x-next-cursor"),
+            HeaderName::from_static("x-public-attachments"),
+            HeaderName::from_static("x-public-reviews"),
+            HeaderName::from_static("retry-after"),
+        ])
         .allow_credentials(true);
 
     let email_storage = verification_email::build_storage(&pg_pool, settings);

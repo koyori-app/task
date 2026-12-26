@@ -12,8 +12,10 @@ use common::forge_repo::{OwnerShape, split_repo};
 use entity::review_findings::{FindingSeverity, FindingState};
 use payload::reviews::{
     CarryOverReviewRequest, CarryOverReviewResponse, CreateFindingInput, CreateReviewRequest,
-    CrossTenantReviewedPullRequestsResponse, FindingResponse, ReviewDetailResponse, ReviewResponse,
-    ReviewSummaryResponse, ReviewedPrState, UpdateFindingContentRequest, UpdateFindingStateRequest,
+    CrossTenantReviewedPullRequest, CrossTenantReviewedPullRequestsResponse, FindingResponse,
+    ReviewDetailResponse, ReviewProjectSummary, ReviewResponse, ReviewSummaryResponse,
+    ReviewTenantSummary, ReviewedPrState, ReviewedPullRequest, UpdateFindingContentRequest,
+    UpdateFindingStateRequest,
 };
 use sea_orm::Iterable;
 use serde::Serialize;
@@ -42,12 +44,106 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             let state = validate_csv(state.as_deref(), &ReviewedPrState::ALL, "state")?;
             let limit = check_limit(limit, 200)?;
             let offset = offset_for(page, limit)?;
+            // 匿名は明示 --project のときだけプロジェクト内の一覧を読み、絞り込みと
+            // ページ指定は CLI 側で行う（プロジェクト内の API はクエリを受け取らない）
+            if context.anonymous_api_url()?.is_some() {
+                let Some(key) = project.as_deref() else {
+                    return Err(CliError::validation(
+                        "Anonymous mode needs --project <KEY> for `review pull-requests`",
+                    ));
+                };
+                let api = context.connect_read_project().await?;
+                let project = resolve_project(&api, key).await?;
+                let all: Vec<ReviewedPullRequest> = api
+                    .get(
+                        &[
+                            "v1",
+                            "tenants",
+                            api.tenant_id(),
+                            "projects",
+                            &project.id.to_string(),
+                            "reviews",
+                            "pull-requests",
+                        ],
+                        &[],
+                    )
+                    .await?;
+                let filtered = filter_reviewed_pull_requests(
+                    all,
+                    state.as_deref(),
+                    unresolved,
+                    author.as_deref(),
+                );
+                let total = filtered.len() as u64;
+                let rows: Vec<ReviewedPullRequest> = filtered
+                    .into_iter()
+                    .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                    .take(limit as usize)
+                    .collect();
+                if output.json {
+                    let response = CrossTenantReviewedPullRequestsResponse {
+                        total,
+                        pull_requests: rows
+                            .into_iter()
+                            .map(|pull_request| CrossTenantReviewedPullRequest {
+                                tenant: ReviewTenantSummary {
+                                    id: project.tenant_id,
+                                    display_id: api.display_tenant().to_string(),
+                                    name: String::new(),
+                                },
+                                project: ReviewProjectSummary {
+                                    id: project.id,
+                                    key: project.key.clone(),
+                                    name: project.name.clone(),
+                                },
+                                latest_head_sha: None,
+                                pull_request,
+                            })
+                            .collect(),
+                    };
+                    print(&response, output);
+                } else {
+                    let shown = rows.len();
+                    for pr in rows {
+                        let rounds = if pr.rounds == 0 {
+                            "-".to_string()
+                        } else {
+                            format!("R{}", pr.rounds)
+                        };
+                        let title = pr
+                            .pr_title
+                            .unwrap_or_default()
+                            .replace(['\r', '\n', '\t'], " ");
+                        println!(
+                            "{}/{}\tPR #{}\t{}\t{rounds}\tunresolved={}\tblocking={}\tfixed={}\t{}\t{title}",
+                            api.display_tenant(),
+                            project.key,
+                            pr.pr_number,
+                            pr.state,
+                            pr.unresolved,
+                            pr.blocking,
+                            pr.unresolved_fixed,
+                            pr.repository.as_deref().unwrap_or("-"),
+                        );
+                    }
+                    println!(
+                        "{}",
+                        page_summary(
+                            shown,
+                            total,
+                            page,
+                            offset.saturating_add(shown as u64) < total
+                        )
+                    );
+                }
+                return Ok(0);
+            }
             // テナント横断の一覧なので、絞り込みは明示の `--tenant` だけ（TASK_TENANT と
             // `.koyori-task.yaml` の `tenant` は使わない）
             let tenant = context.tenant_flag().map(str::to_owned);
             let (api, tenant_id, project_id) = match (tenant, project) {
                 (None, Some(key)) if !is_uuid(&key) => {
-                    let api = context.connect().await?;
+                    let api = context.connect_read_project().await?;
                     let project = resolve_project(&api, &key).await?;
                     let tenant_id = api.tenant_id().to_owned();
                     (api, Some(tenant_id), Some(project.id.to_string()))
@@ -213,7 +309,7 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             )?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
 
             let mut query = vec![("pr", pr.to_string())];
@@ -255,27 +351,45 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
 
-            let mut query = vec![("pr", pr.to_string())];
-            push_optional(&mut query, "repo", repo);
-            push_optional(&mut query, "host", host);
-            push_optional(&mut query, "host_url", host_url);
-
-            let rounds: Vec<ReviewResponse> = api
-                .get(
-                    &[
-                        "v1",
-                        "tenants",
-                        api.tenant_id(),
-                        "projects",
-                        &project.id.to_string(),
-                        "reviews",
-                    ],
-                    &query,
-                )
-                .await?;
+            let base_query = {
+                let mut query = vec![("pr", pr.to_string())];
+                push_optional(&mut query, "repo", repo);
+                push_optional(&mut query, "host", host);
+                push_optional(&mut query, "host_url", host_url);
+                query
+            };
+            let segments = [
+                "v1",
+                "tenants",
+                api.tenant_id(),
+                "projects",
+                &project.id.to_string(),
+                "reviews",
+            ];
+            let mut cursor: Option<String> = None;
+            let mut seen = std::collections::HashSet::new();
+            let mut rounds: Vec<ReviewResponse> = Vec::new();
+            loop {
+                let mut query = base_query.clone();
+                if let Some(cursor) = &cursor {
+                    query.push(("cursor", cursor.clone()));
+                }
+                let (page, next): (Vec<ReviewResponse>, Option<String>) =
+                    api.get_page(&segments, &query).await?;
+                rounds.extend(page);
+                match next {
+                    Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+                    Some(_) => {
+                        return Err(CliError::new(
+                            "API returned a repeated cursor; aborting to avoid an infinite loop",
+                        ));
+                    }
+                    None => break,
+                }
+            }
             if output.json {
                 print(&rounds, output);
             } else {
@@ -377,7 +491,7 @@ pub async fn run(context: &Context, command: ReviewCommand, output: OutputOption
             let repo = validate_repo(repo.as_deref(), host.as_deref())?;
             // 検証を終えてから接続する。設定不足で、直せる誤りの指摘を隠さない
             let project = context.project(project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
 
             let mut query = vec![("pr", pr.to_string())];
@@ -901,6 +1015,30 @@ fn join<T: Spelled>(values: &[T]) -> String {
         .map(Spelled::spelling)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// 匿名の `review pull-requests` 用。プロジェクト内 API が受け取らない絞り込みを CLI 側で行う。
+fn filter_reviewed_pull_requests(
+    rows: Vec<ReviewedPullRequest>,
+    state: Option<&str>,
+    unresolved: Option<bool>,
+    author: Option<&str>,
+) -> Vec<ReviewedPullRequest> {
+    let states: Option<Vec<&str>> = state.map(|raw| raw.split(',').collect());
+    let author = author.map(str::trim).filter(|a| !a.is_empty());
+    rows.into_iter()
+        .filter(|pr| {
+            states.as_ref().is_none_or(|states| {
+                let pr_state = pr.state.to_string();
+                states.iter().any(|state| *state == pr_state)
+            }) && unresolved.is_none_or(|u| u == (pr.unresolved > 0))
+                && author.is_none_or(|author| {
+                    pr.pr_author
+                        .as_deref()
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(author))
+                })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1507,6 +1645,63 @@ mod tests {
         assert_eq!(
             join(&FindingState::iter().collect::<Vec<_>>()),
             "open, fixing, help_wanted, fixed, verified, deferred, rejected"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reviewed_pull_request_filter_tests {
+    use super::*;
+    use entity::forge_pull_requests::PullRequestState;
+
+    fn pr(
+        number: i32,
+        state: PullRequestState,
+        unresolved: u64,
+        author: Option<&str>,
+    ) -> ReviewedPullRequest {
+        ReviewedPullRequest {
+            pr_number: number,
+            rounds: 1,
+            pr_title: None,
+            pr_author: author.map(str::to_owned),
+            unresolved,
+            blocking: 0,
+            blocking_fixed: 0,
+            unresolved_fixed: 0,
+            repository: None,
+            host: None,
+            host_url: None,
+            html_url: None,
+            last_reviewed_at: None,
+            state: state.into(),
+            merged_at: None,
+            merge_effects_processed_at: None,
+            pull_request_id: None,
+        }
+    }
+
+    #[test]
+    fn filters_by_state_unresolved_and_author_case_insensitively() {
+        let rows = vec![
+            pr(1, PullRequestState::Open, 2, Some("Alice")),
+            pr(2, PullRequestState::Merged, 0, Some("Alice")),
+            pr(3, PullRequestState::Open, 0, Some("Bob")),
+            pr(4, PullRequestState::Closed, 1, None),
+        ];
+        let filtered =
+            filter_reviewed_pull_requests(rows.clone(), Some("open"), Some(true), Some("alice"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].pr_number, 1);
+        let merged = filter_reviewed_pull_requests(rows.clone(), Some("merged,closed"), None, None);
+        assert_eq!(
+            merged.iter().map(|p| p.pr_number).collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        let resolved = filter_reviewed_pull_requests(rows, None, Some(false), None);
+        assert_eq!(
+            resolved.iter().map(|p| p.pr_number).collect::<Vec<_>>(),
+            vec![2, 3]
         );
     }
 }

@@ -8,9 +8,10 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::error::{AppError, ServerError};
-use crate::extractors::AuthUser;
+use crate::extractors::{AuthUser, ReadCredentials};
 use crate::openapi::{BadInputErrors, CrudErrors};
 use payload::statuses::*;
+use service::access::ReadKind;
 
 #[axum::debug_handler]
 #[utoipa::path(
@@ -29,11 +30,17 @@ use payload::statuses::*;
 )]
 pub async fn list_statuses(
     State(state): State<AppState>,
-    auth: AuthUser,
+    credentials: ReadCredentials,
     Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<ProjectStatusResponse>>, AppError> {
-    auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    auth.ensure_tenant_access(&state, tenant_id, Some(project_id))
+    credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
         .await?;
     let (project, statuses) = service::statuses::list_statuses(&state.db, project_id).await?;
     Ok(Json(

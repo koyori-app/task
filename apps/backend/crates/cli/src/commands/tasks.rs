@@ -43,7 +43,7 @@ use crate::text_input::{read_stdin, resolve_body};
 
 /// `--json <項目>` で選べる、一覧の項目の名前。CLI が足す 3 つ（`key`・`url`・`status`）に、
 /// `TaskResponse` の直列化の順を続ける。型が増減したら下のテストが落ちる。
-const TASK_LIST_FIELDS: [&str; 30] = [
+const TASK_LIST_FIELDS: [&str; 31] = [
     "key",
     "url",
     "status",
@@ -62,6 +62,7 @@ const TASK_LIST_FIELDS: [&str; 30] = [
     "hard_deadline",
     "planned_start_on",
     "require_all_assignees_done",
+    "members_only",
     "estimated_minutes",
     "is_archived",
     "created_by",
@@ -113,7 +114,12 @@ pub async fn run(
 
             let project = context.project(project)?;
 
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
+            if api.is_anonymous() && (task_type.is_some() || assignee.is_some()) {
+                return Err(CliError::validation(
+                    "--type and --assignee filters need authentication (they resolve names through project-only APIs)",
+                ));
+            }
             let project = resolve_project(api, &project).await?;
             // 状態の一覧は 1 回だけ取る。`--status` の名前の解決と、表と `status` 項目の表示に使う
             let wants_status = json_fields
@@ -214,7 +220,7 @@ pub async fn run(
 
             let project = context.project(project)?;
 
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let project = resolve_project(api, &project).await?;
             let mut segments = tasks_path(api, project.id);
             segments.push("search".into());
@@ -278,6 +284,7 @@ pub async fn run(
                 sprint_id: resolved.sprint_id,
                 soft_deadline: resolved.soft_deadline,
                 hard_deadline: resolved.hard_deadline,
+                members_only: false,
                 planned_start_on: resolved.planned_start_on,
                 estimated_minutes: resolved.estimated_minutes,
                 require_all_assignees_done: false,
@@ -341,7 +348,18 @@ pub async fn run(
             raw,
         } => {
             let target = check_task_target(context, &task_ref, project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
+            if api.is_anonymous() && !crate::resolve::is_uuid(&target.1) {
+                // KEY-N は公開の逆引きで直接読む（プロジェクトの指定もいらない）
+                let public: payload::tasks::TaskByDisplayIdsResponse = api
+                    .get(
+                        &["v1", "public", api.display_tenant(), "tasks", &target.1],
+                        &[],
+                    )
+                    .await?;
+                print(&task_for_show(public.task, raw), output);
+                return Ok(0);
+            }
             let (project, task_id) = resolve_task_target(api, target).await?;
             let task: TaskDetailResponse = api
                 .get(&borrow(&task_path(api, project.id, &task_id)), &[])
@@ -436,6 +454,7 @@ pub async fn run(
                     &CreateCommentRequest {
                         body,
                         parent_comment_id: None,
+                        members_only: false,
                     },
                 )
                 .await?;
@@ -443,7 +462,7 @@ pub async fn run(
         }
         TasksCommand::Comments { task_ref, project } => {
             let target = check_task_target(context, &task_ref, project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let list = comments_for_display(fetch_comments(api, project.id, &task_id).await?);
             if output.json {
@@ -481,7 +500,7 @@ async fn run_pull_requests(
     match command {
         TaskPrCommand::List { task_ref, project } => {
             let target = check_task_target(context, &task_ref, project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let forge = task_forge(api, project.id, &task_id).await?;
             if output.json {
@@ -546,7 +565,7 @@ async fn run_relations(
     match command {
         TaskRelationsCommand::List { task_ref, project } => {
             let target = check_task_target(context, &task_ref, project)?;
-            let api = &context.connect().await?;
+            let api = &context.connect_read_project().await?;
             let (project, task_id) = resolve_task_target(api, target).await?;
             let relations: TaskRelationsResponse = api
                 .get(&borrow(&relations_path(api, project.id, &task_id)), &[])
@@ -1004,6 +1023,7 @@ async fn resolve_bulk_item(
         planned_start_on: resolved.planned_start_on,
         estimated_minutes: resolved.estimated_minutes,
         require_all_assignees_done: false,
+        members_only: false,
         assignees: resolved.assignees.take().unwrap_or_default(),
         label_ids: resolved.set_label_ids.take().unwrap_or_default(),
         custom_field_values: vec![],
@@ -1730,7 +1750,30 @@ async fn fetch_comments(
 ) -> Result<CommentListResponse> {
     let mut segments = task_path(api, project_id, task_id);
     segments.push("comments".into());
-    api.get(&borrow(&segments), &[]).await
+    let mut cursor: Option<String> = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut comments = Vec::new();
+    let mut mentions = payload::mentions::MentionMap::new();
+    loop {
+        let query: Vec<(&str, String)> = cursor
+            .iter()
+            .map(|cursor| ("cursor", cursor.clone()))
+            .collect();
+        let (page, next): (CommentListResponse, Option<String>) =
+            api.get_page(&borrow(&segments), &query).await?;
+        comments.extend(page.comments);
+        mentions.extend(page.mentions);
+        match next {
+            Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+            Some(_) => {
+                return Err(CliError::new(
+                    "API returned a repeated cursor; aborting to avoid an infinite loop",
+                ));
+            }
+            None => break,
+        }
+    }
+    Ok(CommentListResponse { comments, mentions })
 }
 
 /// コメント一覧を人に見せる形にする。親と返信の本文のメンション印は `@今の名` に戻す
@@ -2273,6 +2316,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             deleted_at: None,
+            members_only: false,
         };
 
         let shown = comment_for_display(comment);

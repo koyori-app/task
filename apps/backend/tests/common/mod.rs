@@ -1424,6 +1424,7 @@ impl TestApp {
             icon_storage_key: Set(None),
             drive_quota_bytes: Set(None),
             require_2fa: Set(false),
+            allow_public_projects: Set(false),
         }
         .insert(&self.state.db)
         .await
@@ -1445,6 +1446,9 @@ impl TestApp {
             inherit_tenant_members: Set(true),
             default_status_id: Set(None),
             default_done_status_id: Set(None),
+            is_public: Set(false),
+            public_attachments: Set(false),
+            public_reviews: Set(false),
         }
         .insert(&self.state.db)
         .await
@@ -2082,6 +2086,7 @@ pub async fn insert_tenant(db: &DatabaseConnection, owner_id: Uuid) -> Uuid {
         icon_storage_key: Set(None),
         drive_quota_bytes: Set(None),
         require_2fa: Set(false),
+        allow_public_projects: Set(false),
     }
     .insert(db)
     .await
@@ -2177,6 +2182,9 @@ pub async fn insert_extra_project(app: &TestApp, tenant_id: Uuid) -> Uuid {
         inherit_tenant_members: Set(true),
         default_status_id: Set(None),
         default_done_status_id: Set(None),
+        is_public: Set(false),
+        public_attachments: Set(false),
+        public_reviews: Set(false),
     }
     .insert(&app.state.db)
     .await

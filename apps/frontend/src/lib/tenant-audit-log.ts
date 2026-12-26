@@ -10,6 +10,8 @@ const ACTION_LABELS = new Map([
   ['tenant.update', 'テナントの設定を変更'],
   ['tenant.require_2fa.update', '2 段階認証の必須化を変更'],
   ['tenant.drive_quota.update', 'Drive の容量を変更'],
+  ['tenant.public_projects.update', 'プロジェクトの公開の許可を変更'],
+  ['tenant.project.public_access.update', 'プロジェクトの公開設定を変更'],
   ['tenant.pat.revoke_all', 'API トークンを一括失効'],
   ['tenant.member.add', 'メンバーを追加'],
   ['tenant.member.role.change', 'ロールを変更'],

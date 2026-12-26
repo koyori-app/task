@@ -26,6 +26,8 @@ pub struct ServerError {
 pub enum AppError {
     #[error("internal error")]
     Internal(#[from] anyhow::Error),
+    #[error("unauthorized")]
+    Unauthorized,
     #[error("not found")]
     NotFound,
     #[error("forbidden")]
@@ -77,6 +79,13 @@ impl IntoResponse for AppError {
                 error!(target: SENTRY_CAPTURED_LOG_TARGET, "app error: {:#?}", e);
                 internal_server_error().into_response()
             }
+            AppError::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                Json(ServerError {
+                    message: "unauthorized".into(),
+                }),
+            )
+                .into_response(),
             AppError::NotFound => (
                 StatusCode::NOT_FOUND,
                 Json(ServerError {

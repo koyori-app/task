@@ -4,6 +4,7 @@ import { computed, ref, toValue, type MaybeRefOrGetter } from 'vue';
 import { useInfiniteQuery, useQuery } from '@tanstack/vue-query';
 import type { paths } from '@/generated/api';
 import type { ProjectUuid, TenantUuid } from '@/lib/api-ids';
+import { collectPages } from '@/lib/cursor-pages';
 
 /** Session /me cache duration — auth source of truth refresh interval. */
 export const AUTH_ME_STALE_TIME_MS = 60_000;
@@ -34,6 +35,20 @@ export const SESSION_EXPIRED_REDIRECT_DELAY_MS = 2_000;
 /** 操作中の 401 でセッション切れを検知したか。レイアウトが「セッションが切れました」を出す。 */
 export const sessionExpired = ref(false);
 
+/** 公開タスクの画面を表示中か。旧画面の遅れた 401 で転送を予約しないために見る。 */
+export const publicViewActive = ref(false);
+
+let sessionExpiredRedirect: ReturnType<typeof setTimeout> | null = null;
+
+/** 予約済みのサインイン画面への転送と表示を解除する（公開画面へ移ったとき）。 */
+export function cancelSessionExpiredRedirect() {
+  if (sessionExpiredRedirect !== null) {
+    clearTimeout(sessionExpiredRedirect);
+    sessionExpiredRedirect = null;
+  }
+  sessionExpired.value = false;
+}
+
 /**
  * 操作中の API が「セッションが無い」401 を返したら、表示を出して /signin へ送る。
  * ログイン失敗（invalid-credentials / invalid-2fa-code）や、/me 自身（useAuthSession が扱う）は
@@ -48,11 +63,15 @@ export const sessionExpiredMiddleware: Middleware = {
       .json()
       .catch(() => null)) as { message?: unknown } | null;
     if (body?.message !== 'unauthorized') return undefined;
-    if (typeof window === 'undefined' || sessionExpired.value) return undefined;
+    if (typeof window === 'undefined' || sessionExpired.value || publicViewActive.value)
+      return undefined;
     // /auth/2fa は 401 を自分で「セッション切れ」として見せる
     if (['/signin', '/signup', '/auth/2fa'].includes(window.location.pathname)) return undefined;
     sessionExpired.value = true;
-    setTimeout(() => window.location.assign('/signin'), SESSION_EXPIRED_REDIRECT_DELAY_MS);
+    sessionExpiredRedirect = setTimeout(
+      () => window.location.assign('/signin'),
+      SESSION_EXPIRED_REDIRECT_DELAY_MS,
+    );
     return undefined;
   },
 };
@@ -463,18 +482,28 @@ export function useReviewRoundsQuery(
   return useQuery(
     computed(() => {
       const prNumber = toValue(pr);
+      const path = { tenant_id: tenantId, project_id: projectId };
       return {
         ...apiClient.queryOptions(
           'get',
           REVIEWS_PATH,
-          {
-            params: {
-              path: { tenant_id: tenantId, project_id: projectId },
-              query: { pr: prNumber ?? 0 },
-            },
-          },
+          { params: { path, query: { pr: prNumber ?? 0 } } },
           { retry: false },
         ),
+        queryFn: async ({ signal }: { signal: AbortSignal }) => {
+          const pages = await collectPages(async (cursor) => {
+            const { data, error, response } = await fetchClient.GET(REVIEWS_PATH, {
+              params: {
+                path,
+                query: cursor ? { pr: prNumber ?? 0, cursor } : { pr: prNumber ?? 0 },
+              },
+              signal,
+            });
+            if (error) throw error;
+            return { data: data!, response };
+          }, signal);
+          return pages.flat();
+        },
         enabled: prNumber !== null,
       };
     }),

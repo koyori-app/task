@@ -218,7 +218,11 @@ describe('useTaskComments', () => {
 
     expect(posted).toBe(true);
     const post = requestLog.find((r) => r.method === 'POST');
-    expect(post?.body).toEqual({ body: '新しいコメント', parent_comment_id: null });
+    expect(post?.body).toEqual({
+      body: '新しいコメント',
+      parent_comment_id: null,
+      members_only: false,
+    });
     // invalidate による取り直しで新しい一覧が threads へ反映される
     expect(comments.threads.value.map((t) => t.id)).toEqual(['c-new']);
   });
@@ -337,7 +341,7 @@ describe('useTaskComments', () => {
 
     expect(posted).toBe(true);
     const post = requestLog.find((r) => r.method === 'POST');
-    expect(post?.body).toEqual({ body: '返信です', parent_comment_id: 'c-1' });
+    expect(post?.body).toEqual({ body: '返信です', parent_comment_id: 'c-1', members_only: false });
   });
 
   it('投稿が API に拒否されたら false を返し、サーバの message を拒まれた通りに見せる', async () => {

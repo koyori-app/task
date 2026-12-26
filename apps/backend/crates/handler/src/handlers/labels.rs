@@ -1,6 +1,6 @@
 use crate::AppState;
 use crate::error::{AppError, ServerError};
-use crate::extractors::ProjectAccess;
+use crate::extractors::{ProjectAccess, ReadCredentials};
 use crate::openapi::{BadInputErrors, CrudErrors, InvalidInputError};
 use axum::{
     Json,
@@ -9,6 +9,7 @@ use axum::{
 };
 use axum_valid::Valid;
 use payload::labels::*;
+use service::access::ReadKind;
 use uuid::Uuid;
 
 #[axum::debug_handler]
@@ -28,10 +29,19 @@ use uuid::Uuid;
 )]
 pub async fn list_labels(
     State(state): State<AppState>,
-    access: ProjectAccess,
+    credentials: ReadCredentials,
+    Path((tenant_id, project_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<LabelResponse>>, AppError> {
-    access.auth.require_scope(entity::scopes::Scope::ReadTask)?;
-    let list = service::labels::list_labels(&state.db, access.project_id()).await?;
+    credentials
+        .authorize_read(
+            &state,
+            tenant_id,
+            project_id,
+            entity::scopes::Scope::ReadTask,
+            ReadKind::Standard,
+        )
+        .await?;
+    let list = service::labels::list_labels(&state.db, project_id.into()).await?;
     Ok(Json(list.into_iter().map(Into::into).collect()))
 }
 

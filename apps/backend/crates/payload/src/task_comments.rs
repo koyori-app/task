@@ -38,6 +38,9 @@ pub struct TaskCommentResponse {
     pub updated_at: DateTime<Utc>,
     #[schema(value_type = Option<String>, format = "date-time", nullable)]
     pub deleted_at: Option<DateTime<Utc>>,
+    /// メンバーだけに表示するか。古いサーバーの応答には無いので、無ければ false
+    #[serde(default)]
+    pub members_only: bool,
 }
 
 impl From<task_comments::Model> for TaskCommentResponse {
@@ -52,6 +55,7 @@ impl From<task_comments::Model> for TaskCommentResponse {
             created_at: model.created_at.with_timezone(&Utc),
             updated_at: model.updated_at.with_timezone(&Utc),
             deleted_at: model.deleted_at.map(|dt| dt.with_timezone(&Utc)),
+            members_only: model.members_only,
         }
     }
 }
@@ -105,6 +109,12 @@ pub struct CommentReply {
     #[serde(default)]
     #[schema(required)]
     pub reactions: Vec<ReactionSummary>,
+    /// メンバーだけに表示するか
+    #[serde(default)]
+    pub members_only: bool,
+    /// この返信の表示制限を変えられるか（投稿者本人かプロジェクト Admin 以上）
+    #[serde(default)]
+    pub can_manage_visibility: bool,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -125,6 +135,12 @@ pub struct CommentThread {
     #[serde(default)]
     #[schema(required)]
     pub reactions: Vec<ReactionSummary>,
+    /// メンバーだけに表示するか
+    #[serde(default)]
+    pub members_only: bool,
+    /// このコメントの表示制限を変えられるか（投稿者本人かプロジェクト Admin 以上）
+    #[serde(default)]
+    pub can_manage_visibility: bool,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -156,6 +172,14 @@ pub struct ActivityItem {
     pub user: Option<ActivityUser>,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// コメント一覧の取得範囲（`GET .../comments`）。
+#[derive(Deserialize, ToSchema, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListCommentsQuery {
+    /// 前のページの `X-Next-Cursor`。先頭ページでは付けない。
+    pub cursor: Option<String>,
 }
 
 /// 履歴の取得範囲。
@@ -198,6 +222,9 @@ pub struct CreateCommentRequest {
     pub body: String,
     #[schema(value_type = Option<String>, format = "uuid")]
     pub parent_comment_id: Option<Uuid>,
+    /// メンバーだけに表示する。省略は false
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub members_only: bool,
 }
 
 #[derive(Validate, Deserialize, ToSchema)]
@@ -236,11 +263,15 @@ mod tests {
                     updated_at: now,
                     is_deleted: true,
                     reactions: vec![],
+                    members_only: false,
+                    can_manage_visibility: false,
                 }],
                 created_at: now,
                 updated_at: now,
                 is_deleted: false,
                 reactions: vec![],
+                members_only: false,
+                can_manage_visibility: false,
             }],
             mentions: MentionMap::new(),
         };

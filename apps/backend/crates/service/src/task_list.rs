@@ -16,7 +16,6 @@ use payload::task_query::*;
 use payload::tasks::*;
 
 use crate::task_query::{filter, matches, parse, resolve};
-use crate::task_responses::build_task_responses;
 
 fn parse_task_priority(value: &str) -> Result<tasks::TaskPriority, AppError> {
     match value {
@@ -443,10 +442,11 @@ fn nullable_datetime_keyset_after(
 pub async fn list_tasks<C: DbConn>(
     db: &C,
     project_id: Uuid,
-    viewer_id: Uuid,
+    read: &crate::access::ProjectRead,
     q: ListTasksQuery,
 ) -> Result<Result<TaskListResponse, Vec<TaskQueryError>>, AppError> {
     let db = db.conn();
+    let public = read.is_public();
     let timezone = q.timezone.as_deref().unwrap_or("UTC");
     if timezone.len() > 100 || !crate::timezone::exists(db, timezone).await? {
         return Err(AppError::BadRequest);
@@ -459,7 +459,8 @@ pub async fn list_tasks<C: DbConn>(
         db,
         &resolve::ResolveContext {
             project_id,
-            viewer_id,
+            viewer_id: read.user_id(),
+            public,
         },
         parsed,
     )
@@ -479,6 +480,9 @@ pub async fn list_tasks<C: DbConn>(
     let mut query = tasks::Entity::find()
         .filter(tasks::Column::ProjectId.eq(project_id))
         .filter(tasks::Column::DeletedAt.is_null());
+    if public {
+        query = query.filter(tasks::Column::MembersOnly.eq(false));
+    }
     // `is:archived` / `-is:archived` は書かれた分すべてを AND で満たす（互いに矛盾すれば 0 件）。
     // 式に無いときだけ従来の `is_archived` パラメーターに従う。
     if resolved.archived.is_empty() {
@@ -506,6 +510,13 @@ pub async fn list_tasks<C: DbConn>(
     }
     if let Some(pid) = q.parent_task_id {
         query = query.filter(tasks::Column::ParentTaskId.eq(pid));
+        if public {
+            // 隠れた親の UUID を指定しても子が返らないよう、親の可視性も照合する
+            query = query.filter(Expr::cust_with_values(
+                "EXISTS (SELECT 1 FROM tasks parent WHERE parent.id = tasks.parent_task_id AND parent.id = $1 AND parent.project_id = tasks.project_id AND parent.deleted_at IS NULL AND parent.members_only = false)",
+                vec![sea_orm::Value::from(pid)],
+            ));
+        }
     }
     if let Some(uid) = q.created_by {
         query = query.filter(tasks::Column::CreatedBy.eq(uid));
@@ -544,7 +555,7 @@ pub async fn list_tasks<C: DbConn>(
         ));
     }
 
-    query = query.filter(filter::condition(&resolved, timezone));
+    query = query.filter(filter::condition(&resolved, timezone, public));
     if q.root_only {
         // ページング前の同じ絞り込み条件を満たす親だけを存在扱いにする。
         // 親が条件外で子だけが条件内なら、その子をルートとして返す。
@@ -570,6 +581,11 @@ pub async fn list_tasks<C: DbConn>(
     // カーソルは並びのキーを持ち回るので、`offset` と混ぜると起点が二重になる。
     // 黙って片方を捨てると呼び出し側の間違いが表に出ないので弾く
     if q.cursor.is_some() && q.offset != 0 {
+        return Err(AppError::BadRequest);
+    }
+    // 公開読み取りは匿名でも届くので、深い offset で重い走査を繰り返させない（search_tasks と同じ上限）。
+    // 深いページは cursor で読む
+    if public && q.offset > 10_000 {
         return Err(AppError::BadRequest);
     }
     if let Some(raw) = &q.cursor {
@@ -612,7 +628,7 @@ pub async fn list_tasks<C: DbConn>(
     let (total, mut rows) = tokio::try_join!(total, page)?;
     let has_more = rows.len() > limit as usize;
     rows.truncate(limit as usize);
-    let tasks = build_task_responses(db, rows).await?;
+    let tasks = crate::task_responses::build_task_responses_read(db, rows, read).await?;
     let next_cursor = if has_more {
         match tasks.last() {
             Some(task) => Some(sort.cursor_of(db, task).await?),
@@ -622,7 +638,7 @@ pub async fn list_tasks<C: DbConn>(
         None
     };
     let matches = if resolved.has_positive_text() {
-        matches::for_tasks(db, project_id, &resolved, &tasks).await?
+        matches::for_tasks(db, project_id, &resolved, &tasks, public).await?
     } else {
         HashMap::new()
     };
