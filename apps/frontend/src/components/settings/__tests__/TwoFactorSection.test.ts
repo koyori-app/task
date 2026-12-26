@@ -119,7 +119,7 @@ describe('TwoFactorSection 有効化', () => {
     await w.find('input[type="checkbox"], [role="checkbox"]').trigger('click');
     await click(w, '続ける');
     expect(w.text()).not.toContain(CODES[0]);
-    expect(mutationCacheHolds(CODES[0])).toBe(false);
+    await vi.waitFor(() => expect(mutationCacheHolds(CODES[0])).toBe(false));
   });
 
   it('不正なコードは誤り表示のみで、リカバリーコードも状態変更も出さない', async () => {
@@ -266,10 +266,11 @@ describe('TwoFactorSection 再生成', () => {
     expect(w.find('[data-testid="recovery-codes"]').text()).toContain(CODES[1]);
     expect(setItem).not.toHaveBeenCalled();
     expect(meCalls(calls)).toBe(1);
-    expect(mutationCacheHolds(CODES[1])).toBe(false);
+    // gcTime: 0 の mutation は 0 ミリ秒のタイマーで消える。flushPromises（setImmediate）より後になることがある
+    await vi.waitFor(() => expect(mutationCacheHolds(CODES[1])).toBe(false));
     w.unmount();
     await flushPromises();
-    expect(mutationCacheHolds(CODES[1])).toBe(false);
+    await vi.waitFor(() => expect(mutationCacheHolds(CODES[1])).toBe(false));
   });
 
   it('不正な TOTP ではコードを表示しない', async () => {

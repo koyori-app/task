@@ -163,7 +163,7 @@ Device Token の規則の定義元は [Bearer 認証・認可の「Desktop 認�
 | `review_auto_approve` | 本人名義で自動承認するか（`boolean`、既定 `true`） |
 | `review_auto_request_changes` | 本人名義で自動で変更を要求し、承認を取り消すか（`boolean`、既定 `true`） |
 
-`username` / `bio` / `avatar_url` / `avatar_storage_key` / `developer_mode`、部署・役職・チームの列、Device Token の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。`review_auto_approve` と `review_auto_request_changes` は [m20261223060000_user_review_automation.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261223060000_user_review_automation.rs) で足した。
+`username` / `bio` / `avatar_url` / `avatar_storage_key` / `developer_mode`、部署・役職・チームの列、Device Token の定義は [m20261210120000_initial_schema.sql](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261210120000_initial_schema.sql) にある。`review_auto_approve` と `review_auto_request_changes` は [m20261225030000_user_review_automation.rs](https://github.com/koyori-app/task/blob/main/apps/backend/migration/src/m20261225030000_user_review_automation.rs) で足した。
 
 ## API
 

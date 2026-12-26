@@ -48,65 +48,81 @@ fn in_list(values: &[&str]) -> String {
         .join(", ")
 }
 
+/// 値の外の行が無いことを確かめてから、`checks` の列に CHECK を足す
+pub(crate) async fn add_checks(
+    manager: &SchemaManager<'_>,
+    checks: &[(&str, &str, &[&str])],
+) -> Result<(), DbErr> {
+    let db = manager.get_connection();
+
+    // 検査が先。止まるときに何も書いていない状態にする
+    let mut found = Vec::new();
+    for (table, column, values) in checks {
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                manager.get_database_backend(),
+                format!(
+                    "SELECT DISTINCT {column}::text AS value FROM {table}
+                      WHERE {column} NOT IN ({}) ORDER BY 1 LIMIT 20",
+                    in_list(values)
+                ),
+            ))
+            .await?;
+        if rows.is_empty() {
+            continue;
+        }
+        let values = rows
+            .into_iter()
+            .map(|row| row.try_get::<String>("", "value"))
+            .collect::<Result<Vec<_>, _>>()?;
+        found.push(format!("{table}.{column}: {}", values.join(", ")));
+    }
+    if !found.is_empty() {
+        return Err(DbErr::Custom(format!(
+            "値の決まっている列に、決めた値の外の文字列がある（{}）。行を直してから up を流し直す",
+            found.join("; ")
+        )));
+    }
+
+    let sql = checks
+        .iter()
+        .map(|(table, column, values)| {
+            format!(
+                "ALTER TABLE {table} ADD CONSTRAINT {table}_{column}_check \
+                 CHECK ({column} IN ({}));",
+                in_list(values)
+            )
+        })
+        .collect::<String>();
+    db.execute_unprepared(&sql).await?;
+    Ok(())
+}
+
+/// [`add_checks`] が足した CHECK を消す
+pub(crate) async fn drop_checks(
+    manager: &SchemaManager<'_>,
+    checks: &[(&str, &str, &[&str])],
+) -> Result<(), DbErr> {
+    let sql = checks
+        .iter()
+        .map(|(table, column, _)| {
+            format!("ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_{column}_check;")
+        })
+        .collect::<String>();
+    manager.get_connection().execute_unprepared(&sql).await?;
+    Ok(())
+}
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let db = manager.get_connection();
-
-        // 検査が先。止まるときに何も書いていない状態にする
-        let mut found = Vec::new();
-        for (table, column, values) in CHECKS {
-            let rows = db
-                .query_all_raw(Statement::from_string(
-                    manager.get_database_backend(),
-                    format!(
-                        "SELECT DISTINCT {column}::text AS value FROM {table}
-                          WHERE {column} NOT IN ({}) ORDER BY 1 LIMIT 20",
-                        in_list(values)
-                    ),
-                ))
-                .await?;
-            if rows.is_empty() {
-                continue;
-            }
-            let values = rows
-                .into_iter()
-                .map(|row| row.try_get::<String>("", "value"))
-                .collect::<Result<Vec<_>, _>>()?;
-            found.push(format!("{table}.{column}: {}", values.join(", ")));
-        }
-        if !found.is_empty() {
-            return Err(DbErr::Custom(format!(
-                "値の決まっている列に、決めた値の外の文字列がある（{}）。行を直してから up を流し直す",
-                found.join("; ")
-            )));
-        }
-
-        let sql = CHECKS
-            .iter()
-            .map(|(table, column, values)| {
-                format!(
-                    "ALTER TABLE {table} ADD CONSTRAINT {table}_{column}_check \
-                     CHECK ({column} IN ({}));",
-                    in_list(values)
-                )
-            })
-            .collect::<String>();
-        db.execute_unprepared(&sql).await?;
-        Ok(())
+        add_checks(manager, &CHECKS).await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        let sql = CHECKS
-            .iter()
-            .map(|(table, column, _)| {
-                format!("ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_{column}_check;")
-            })
-            .collect::<String>();
-        manager.get_connection().execute_unprepared(&sql).await?;
-        Ok(())
+        drop_checks(manager, &CHECKS).await
     }
 }

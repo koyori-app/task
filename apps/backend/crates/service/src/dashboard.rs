@@ -10,7 +10,7 @@ use sea_orm::{
 };
 
 use common::error::AppError;
-use entity::{project_statuses, projects, tasks};
+use entity::{project_statuses, projects};
 use payload::{
     dashboard::*,
     task_activities::RawActivity,
@@ -18,12 +18,16 @@ use payload::{
 };
 
 use crate::access::visible_among_projects;
+use crate::my_tasks::{MyTaskRow, build_my_task_item};
 
 // Every aggregate and preview uses the same authorized project set. Counts are independent
 // of the task page size; no full task/history list is loaded to calculate the dashboard.
+// `scoped` lists its columns (`MyTaskRow` + completed_at) so that task descriptions are not read.
 const SCOPED: &str = r#"
 WITH scoped AS (
-    SELECT t.*, (s.category = 'done') AS is_done_state,
+    SELECT t.id, t.project_id, t.seq_id, t.title, t.status_id, t.priority,
+           t.soft_deadline, t.hard_deadline, t.planned_start_on, t.completed_at,
+           (s.category = 'done') AS is_done_state,
            (COALESCE(t.soft_deadline, t.hard_deadline) AT TIME ZONE 'UTC')::date AS due_date
     FROM tasks t JOIN project_statuses s ON s.id = t.status_id
     WHERE t.project_id = ANY($1) AND t.deleted_at IS NULL AND NOT t.is_archived
@@ -31,7 +35,7 @@ WITH scoped AS (
     SELECT (now() AT TIME ZONE $3)::date AS today,
            date_trunc('week', now() AT TIME ZONE $3)::date AS week_start
 ), mine AS (
-    SELECT t.* FROM scoped t
+    SELECT * FROM scoped t
     WHERE EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id = t.id AND a.user_id = $2)
 )
 "#;
@@ -41,7 +45,7 @@ WITH scoped AS (
 /// 返すのは id から行への索引と、プロジェクトから既定の完了状態の id への索引。
 async fn page_statuses<C: ConnectionTrait>(
     db: &C,
-    page: &[tasks::Model],
+    page: &[MyTaskRow],
 ) -> Result<(HashMap<Uuid, project_statuses::Model>, HashMap<Uuid, Uuid>), sea_orm::DbErr> {
     if page.is_empty() {
         return Ok((HashMap::new(), HashMap::new()));
@@ -143,7 +147,7 @@ GROUP BY c.week_start, d.day ORDER BY d.day
     let rows = db.query_all_raw(Statement::from_sql_and_values(DatabaseBackend::Postgres, format!("{SCOPED} SELECT t.* FROM mine t CROSS JOIN calendar c WHERE NOT is_done_state AND {predicate} ORDER BY due_date ASC NULLS LAST, id ASC LIMIT $4 OFFSET $5"), page_values)).await?;
     let page = rows
         .iter()
-        .map(|row| tasks::Model::from_query_result(row, ""))
+        .map(|row| MyTaskRow::from_query_result(row, ""))
         .collect::<Result<Vec<_>, _>>()?;
     let (statuses, done_status_ids) = page_statuses(db, &page).await?;
     let mut task_items = Vec::with_capacity(page.len());
@@ -154,7 +158,7 @@ GROUP BY c.week_start, d.day ORDER BY d.day
         let status = statuses.get(&task.status_id).ok_or(AppError::NotFound)?;
         let done_status_id = done_status_ids.get(&task.project_id).copied();
         task_items.push(DashboardTask {
-            task: crate::my_tasks::build_my_task_item(task, project, status),
+            task: build_my_task_item(task, project, status),
             done_status_id,
         });
     }
@@ -235,4 +239,31 @@ ORDER BY a.created_at DESC, a.id DESC LIMIT 3
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_lists_only_the_columns_the_dashboard_uses() {
+        assert!(!SCOPED.contains("t.*"));
+        let (columns, _) = SCOPED.split_once("FROM tasks t").unwrap();
+        assert!(!columns.contains('*'), "{columns}");
+        assert!(!columns.contains("description"), "{columns}");
+        for column in [
+            "id",
+            "project_id",
+            "seq_id",
+            "title",
+            "status_id",
+            "priority",
+            "soft_deadline",
+            "hard_deadline",
+            "planned_start_on",
+            "completed_at",
+        ] {
+            assert!(columns.contains(&format!("t.{column},")), "{column}");
+        }
+    }
 }
