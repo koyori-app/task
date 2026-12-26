@@ -863,7 +863,7 @@ async fn a_manual_link_moves_the_task_for_an_unseen_merge_request_of_the_same_pr
                 GITLAB_REPO_ID,
                 author,
                 ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "access_level": level })),
+                    .set_body_json(serde_json::json!({ "access_level": level, "state": "active" })),
             )
             .await;
     }

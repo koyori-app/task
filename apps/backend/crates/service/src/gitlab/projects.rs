@@ -83,9 +83,6 @@ pub async fn merge_request_author_can_write(
     iid: i64,
 ) -> Result<bool, anyhow::Error> {
     let client = super::client::bot_client(settings, host_url)?;
-    let instance = settings
-        .instance(host_url)
-        .ok_or_else(|| anyhow::anyhow!("gitlab instance {host_url} is not in the allowlist"))?;
     let author_id = match client.merge_request(&ProjectRef::Id(repo_id), iid).await {
         Ok(mr) => mr.author.id,
         Err(e) if matches!(e.status(), Some(401 | 403 | 404)) => {
@@ -94,6 +91,22 @@ pub async fn merge_request_author_can_write(
         }
         Err(e) => return Err(unavailable(e.to_string(), e.retry_after()).into()),
     };
+    merge_request_author_id_can_write(settings, host_url, repo_id, author_id, iid).await
+}
+
+/// MR の作者の ID を指定して、その人が今、送り先のプロジェクトで Developer 以上か。
+/// MR を取った側が `repo_id` と作者の ID を持っているときに使う（連携先を引き直さず、
+/// 取った MR と同じ連携先・同じ作者で判定する）。
+pub async fn merge_request_author_id_can_write(
+    settings: &GitlabIntegrationSettings,
+    host_url: &str,
+    repo_id: i64,
+    author_id: i64,
+    iid: i64,
+) -> Result<bool, anyhow::Error> {
+    let instance = settings
+        .instance(host_url)
+        .ok_or_else(|| anyhow::anyhow!("gitlab instance {host_url} is not in the allowlist"))?;
     // shortcut: forge_gitlab のクライアントに member の口が無いので直に呼ぶ。口が足されたらそちらへ移す
     let res = super::client::http()
         .get(format!(
@@ -115,14 +128,26 @@ pub async fn merge_request_author_can_write(
             #[derive(serde::Deserialize)]
             struct Member {
                 access_level: i64,
+                /// 席の承認待ち（`awaiting`）や停止（`blocked`）の人は、役が高くても実の権限が無い
+                #[serde(default)]
+                state: String,
             }
             let member: Member = res
                 .json()
                 .await
                 .map_err(|e| unavailable(format!("decode gitlab member failed: {e}"), None))?;
-            Ok(member.access_level >= AccessLevel::DEVELOPER)
+            Ok(member.state == "active" && member.access_level >= AccessLevel::DEVELOPER)
         }
-        401 | 403 | 404 => Ok(false),
+        401 | 403 => {
+            tracing::warn!(
+                repo_id,
+                iid,
+                status,
+                "gitlab member lookup was rejected; the bot credential may be invalid"
+            );
+            Ok(false)
+        }
+        404 => Ok(false),
         _ => Err(unavailable(format!("get gitlab member failed: {status}"), retry_after).into()),
     }
 }

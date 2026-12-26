@@ -91,7 +91,8 @@ async fn setup() -> Fx {
         ))
         .and(header("private-token", GITLAB_BOT_TOKEN))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "id": 1, "access_level": 30 })),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": 1, "access_level": 30, "state": "active" })),
         )
         .with_priority(200)
         .mount(&gitlab.server)
@@ -842,11 +843,19 @@ async fn a_merge_request_moves_the_task_by_project_id_and_not_by_path() {
 async fn a_merge_request_moves_the_task_only_while_the_author_is_a_developer() {
     for (response, moves) in [
         (
-            ResponseTemplate::new(200).set_body_json(json!({ "id": 1, "access_level": 40 })),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": 1, "access_level": 40, "state": "active" })),
             true,
         ),
         (
-            ResponseTemplate::new(200).set_body_json(json!({ "id": 1, "access_level": 20 })),
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": 1, "access_level": 20, "state": "active" })),
+            false,
+        ),
+        // 席の承認待ち。役は Maintainer でも実の権限が無い
+        (
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": 1, "access_level": 40, "state": "awaiting" })),
             false,
         ),
         // member から外された

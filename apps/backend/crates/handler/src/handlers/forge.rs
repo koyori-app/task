@@ -96,10 +96,19 @@ pub async fn link_task_pull_request(
         .ok_or_else(|| AppError::ConflictDetail("github-integration-missing".into()))?;
 
     // 取れなくても（App 未設定・404・通信断）リンクは作る。中身は次の webhook で埋まる
+    // GitLab は MR を取った時の連携先と作者の ID を権限の判定まで引き継ぐ（途中で連携先が
+    // 切り替わっても、取った MR と同じ連携先・同じ作者で判定する）
+    let mut gitlab_author = None;
     let fetched = if repo.host == service::forge::integration::FORGEJO_HOST {
         fetch_forgejo_pull_request(&state, &repo, body.number).await
     } else if repo.host == service::forge::integration::GITLAB_HOST {
-        fetch_gitlab_merge_request(&state, project_id, &repo, body.number).await
+        match fetch_gitlab_merge_request(&state, project_id, &repo, body.number).await {
+            Ok((snapshot, author)) => {
+                gitlab_author = Some(author);
+                Ok(snapshot)
+            }
+            Err(e) => Err(e),
+        }
     } else {
         fetch_github_pull_request(&state, project_id, &repo, body.number).await
     };
@@ -117,7 +126,15 @@ pub async fn link_task_pull_request(
                 None,
                 || async { Ok(snapshot) },
                 |login| async move {
-                    author_can_write(state, project_id, repo, body.number, &login).await
+                    author_can_write(
+                        state,
+                        project_id,
+                        repo,
+                        body.number,
+                        &login,
+                        gitlab_author.as_ref(),
+                    )
+                    .await
                 },
             )
             .await;
@@ -179,6 +196,13 @@ pub async fn link_task_pull_request(
     Ok((StatusCode::CREATED, Json(pull_request)))
 }
 
+/// 手動リンクで GitLab の MR を取った時に、権限の判定まで引き継ぐ値。
+/// 取った後に同じ instance の別プロジェクトへ連携が切り替わっても、取った MR の連携先と作者で判定する。
+struct GitlabAuthor {
+    repo_id: i64,
+    author_id: i64,
+}
+
 /// PR の作者がリポジトリへ write 以上かをホストに聞く。
 async fn author_can_write(
     state: &AppState,
@@ -186,6 +210,7 @@ async fn author_can_write(
     repo: &ForgeRepo,
     number: i32,
     login: &str,
+    gitlab_author: Option<&GitlabAuthor>,
 ) -> Result<bool, anyhow::Error> {
     if repo.host == service::forge::integration::FORGEJO_HOST {
         let client = forgejo_client(state, repo)?;
@@ -196,6 +221,16 @@ async fn author_can_write(
             .settings
             .require_gitlab()
             .map_err(|e| anyhow::anyhow!("gitlab settings are required: {e}"))?;
+        if let Some(author) = gitlab_author {
+            return service::gitlab::projects::merge_request_author_id_can_write(
+                gitlab,
+                &repo.host_url,
+                author.repo_id,
+                author.author_id,
+                i64::from(number),
+            )
+            .await;
+        }
         let integration =
             service::forge::integration::find_gitlab_for_project(&state.db, project_id)
                 .await?
@@ -272,7 +307,7 @@ async fn fetch_gitlab_merge_request(
     project_id: Uuid,
     repo: &ForgeRepo,
     number: i32,
-) -> Result<PullRequestSnapshot, anyhow::Error> {
+) -> Result<(PullRequestSnapshot, GitlabAuthor), anyhow::Error> {
     let gitlab = state
         .settings
         .require_gitlab()
@@ -289,8 +324,18 @@ async fn fetch_gitlab_merge_request(
         .await?;
     let fork = service::forge::pull_requests::stored_head_repo(&state.db, project_id, repo, number)
         .await?;
-    service::gitlab::webhook_events::snapshot(merge_request, repo, integration.repo_id, fork)
-        .ok_or_else(|| anyhow::anyhow!("gitlab merge request {number} has an unreadable shape"))
+    let author = GitlabAuthor {
+        repo_id: integration.repo_id,
+        author_id: merge_request.author.id,
+    };
+    let snapshot = service::gitlab::webhook_events::snapshot(
+        merge_request,
+        repo,
+        integration.repo_id,
+        fork,
+    )
+    .ok_or_else(|| anyhow::anyhow!("gitlab merge request {number} has an unreadable shape"))?;
+    Ok((snapshot, author))
 }
 
 #[axum::debug_handler]
