@@ -812,6 +812,33 @@ describe('createCollabSession', () => {
       },
     );
 
+    it.each(['dispose', 'reset'] as const)(
+      '更新の 403 の後の /me を待つ間に %s されたら、/me が通っても古い更新を送り直さない',
+      async (change) => {
+        const { session } = open();
+        hold(session);
+        await session.start();
+        await connectLast();
+        server.overrides.set('updates', [403]);
+        const releaseMe = server.hold('me');
+        type(session, 'x');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(server.routes('me')).toHaveLength(1);
+        if (change === 'dispose') session.dispose();
+        else server.externalUpdate('external\n');
+        await vi.advanceTimersByTimeAsync(0);
+        // dispose の離脱送信と、reset の後の取り直しでの送信は数えない（古い世代の送り直しだけを見る）
+        const before = server.routes('updates').length;
+        releaseMe();
+        await vi.advanceTimersByTimeAsync(0);
+        const resent = server
+          .routes('updates')
+          .slice(before)
+          .filter((call) => (call.body as { epoch: string }).epoch === 'epoch-1');
+        expect(resent).toHaveLength(0);
+      },
+    );
+
     it('401 が続く間は、間隔を空けて送り直し続け、/signin へ移動しない', async () => {
       const { session } = open();
       hold(session);

@@ -524,6 +524,7 @@ export function createCollabSession(options: CollabSessionOptions) {
     run: (signal: AbortSignal) => Promise<T>,
     verified = false,
   ): Promise<T | null> {
+    const generation = snapshot.generation;
     const result = await withTimeout(run).catch(() => null);
     if (!result) return null;
     const message = (result.error as { message?: unknown } | undefined)?.message;
@@ -535,6 +536,8 @@ export function createCollabSession(options: CollabSessionOptions) {
       () => null,
     );
     if (!me) return null;
+    // 待つ間に破棄された・世代が替わったなら、古い本文を送り直さない（呼び出し側は旧世代の結果を捨てる）
+    if (disposed || snapshot.generation !== generation) return null;
     if (me.response.ok) return verified ? authenticated(result) : request(run, true);
     if (me.response.status === 401 || me.response.status === 403) blocked = 'signed-out';
     return null;
