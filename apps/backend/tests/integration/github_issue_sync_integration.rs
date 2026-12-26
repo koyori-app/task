@@ -1081,6 +1081,9 @@ async fn github_issue_sync_suite() {
         let mut active: tasks::ActiveModel = task.clone().into();
         active.title = Set("ローカルで直した".into());
         active.update(&app.state.db).await.expect("update task");
+        mark_pending_push(&app.state.db, task.id)
+            .await
+            .expect("mark pending");
         push_task(
             &app.state.db,
             &app.state.http_client,
@@ -1529,6 +1532,16 @@ async fn permanent_push_failures_drop_the_request(
             .await
             .expect("find pending");
         assert_eq!(swept.contains(&task_id), !dropped, "{name}: スイープの対象");
+        if dropped {
+            // 同じ保存で積まれていた後のジョブは、下りた要求を PATCH し直さない
+            let before_patches = patch_count(mock_server).await;
+            push().await.expect("a later job after a dropped request");
+            assert_eq!(
+                patch_count(mock_server).await,
+                before_patches,
+                "{name}: 下りた要求は送り直さない"
+            );
+        }
     }
 
     // 下りた後でも、保存し直せば書き戻す
