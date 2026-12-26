@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils';
 import { VueQueryPlugin, QueryClient } from '@tanstack/vue-query';
 import { createPinia } from 'pinia';
-import { h } from 'vue';
+import { h, ref } from 'vue';
 
 import { useOperationStates } from '@/composables/useOperationStates';
 import {
@@ -329,6 +329,32 @@ describe('+Layout', () => {
     await flushPromises();
     expect(wrapper.text()).not.toContain('ページ本体');
     expect(wrapper.text()).toContain('other@example.com');
+  });
+
+  // 登録したままの画面の hold が偽に替わる（共同編集が送り直せない終わりの状態に入った）
+  it('移動を止める画面の hold が偽に替われば、登録が残っていてもメール未確認の案内に替える', async () => {
+    const user = { ...mockUser, email: 'other@example.com', email_verified: false };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify(user), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+      ),
+    );
+    const held = ref(true);
+    const release = holdSessionRedirect(() => held.value);
+    const wrapper = mountLayout('/my-tasks');
+    await flushPromises();
+    expect(wrapper.text()).toContain('ページ本体');
+
+    held.value = false;
+    await flushPromises();
+    expect(wrapper.text()).not.toContain('ページ本体');
+    expect(wrapper.text()).toContain('other@example.com');
+    release();
   });
 
   it('セッション切れの帯は、移動を止めている間だけサインインを促す文言と新しいタブのリンクになる', async () => {
