@@ -128,4 +128,14 @@ describe('プロジェクト設定に戻った連携の callback の理由', () 
     expect(alerts(wrapper)).toHaveLength(0);
     expect(window.location.search).toBe('?section=integrations');
   });
+
+  it.each([
+    ['github_error', 'toString'],
+    ['gitlab_error', 'constructor'],
+    ['forgejo_error', '__proto__'],
+  ])('%s=%s のような prototype の上の名前も知らない理由として出さない', async (key, reason) => {
+    const wrapper = await openSettings(`&${key}=${reason}`);
+    expect(alerts(wrapper)).toHaveLength(0);
+    expect(window.location.search).toBe('?section=integrations');
+  });
 });

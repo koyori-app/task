@@ -51,9 +51,12 @@ onMounted(() => {
   const url = new URL(window.location.href);
   const keys = Object.keys(CALLBACK_ERRORS).filter((key) => url.searchParams.has(key));
   if (!keys.length) return;
-  messages.value = keys.flatMap(
-    (key) => CALLBACK_ERRORS[key]![url.searchParams.get(key) ?? ''] ?? [],
-  );
+  messages.value = keys.flatMap((key) => {
+    const table = CALLBACK_ERRORS[key]!;
+    const reason = url.searchParams.get(key) ?? '';
+    // `toString` などの prototype の上の名前を表の理由として拾わない
+    return Object.hasOwn(table, reason) ? [table[reason]!] : [];
+  });
   // リロードで蘇らないよう、読んだらすぐ URL から落とす
   for (const key of keys) url.searchParams.delete(key);
   window.history.replaceState(window.history.state, '', url);
