@@ -1278,11 +1278,17 @@ describe('TaskComments', () => {
   });
 
   it.each([
-    ['更新', 'updateError', 'onClearUpdateError'],
-    ['削除', 'deleteError', 'onClearDeleteError'],
+    ['更新', 'updateError', 'onClearUpdateError', 'コメントを更新できませんでした（boom）'],
+    ['削除', 'deleteError', 'onClearDeleteError', 'コメントを削除できませんでした（boom）'],
+    [
+      '表示制限の変更',
+      'visibilityError',
+      'onClearVisibilityError',
+      '表示制限を変更できませんでした（boom）',
+    ],
   ] as const)(
     '返信の%sの失敗は一覧にも出し、スレッドを開けて、閉じるとその返信の分を消す',
-    async (name, errorKey, handlerKey) => {
+    async (name, errorKey, handlerKey, message) => {
       const handler = vi.fn();
       const reply = { ...thread('r-1', '返信'), replies: undefined };
       const wrapper = mountComments({
@@ -1296,12 +1302,15 @@ describe('TaskComments', () => {
             visibilityError: null,
             updateError: null,
             deleteError: null,
-            [errorKey]: `コメントを${name}できませんでした（boom）`,
+            [errorKey]: message,
           },
         },
       });
-      const label = `コメントの${name}の失敗を閉じる`;
-      expect(wrapper.get('form').text()).toContain(`コメントを${name}できませんでした（boom）`);
+      const label =
+        errorKey === 'visibilityError'
+          ? '表示制限の変更の失敗を閉じる'
+          : `コメントの${name}の失敗を閉じる`;
+      expect(wrapper.get('form').text()).toContain(message);
 
       // 一覧の帯を閉じる
       await wrapper.get(`form button[aria-label="${label}"]`).trigger('click');
@@ -1311,9 +1320,9 @@ describe('TaskComments', () => {
       const open = wrapper.findAll('button').find((b) => b.text() === 'スレッドを開く');
       await open!.trigger('click');
       expect(wrapper.text()).not.toContain('親2');
-      expect(wrapper.get('form').text()).not.toContain(`コメントを${name}できませんでした`);
+      expect(wrapper.get('form').text()).not.toContain(message);
       const replyItem = wrapper.findAll('[data-task-comment]')[1];
-      expect(replyItem.text()).toContain(`コメントを${name}できませんでした（boom）`);
+      expect(replyItem.text()).toContain(message);
       await replyItem.get(`button[aria-label="${label}"]`).trigger('click');
       expect(handler).toHaveBeenCalledTimes(2);
       expect(handler).toHaveBeenLastCalledWith('r-1');

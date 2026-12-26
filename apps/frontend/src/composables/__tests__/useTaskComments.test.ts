@@ -81,6 +81,13 @@ const { control, requestLog, fetchMock } = vi.hoisted(() => {
         201,
       );
     }
+    if (method === 'PUT' && /\/comments\/[^/]+\/visibility$/.test(url)) {
+      if (control.writeGate) await control.writeGate;
+      if (control.rejectPut) {
+        return jsonResponse({ message: control.rejectPut.message }, control.rejectPut.status);
+      }
+      return jsonResponse({ members_only: (entry.body as { members_only: boolean }).members_only });
+    }
     if (method === 'PUT' && /\/comments\/[^/]+$/.test(url)) {
       if (control.writeGate) await control.writeGate;
       if (control.rejectPut) {
@@ -672,6 +679,13 @@ describe('useTaskComments', () => {
       reject: () => (control.rejectDelete = { status: 500, message: 'boom' }),
       message: () => comments.commentOperations.value['c-1']?.deleteError ?? null,
       expected: 'コメントを削除できませんでした（boom）',
+    },
+    {
+      name: '表示制限の変更',
+      send: () => comments.setCommentVisibility('c-1', true),
+      reject: () => (control.rejectPut = { status: 500, message: 'boom' }),
+      message: () => comments.commentOperations.value['c-1']?.visibilityError ?? null,
+      expected: '表示制限を変更できませんでした（boom）',
     },
     {
       name: '削除（403）',
