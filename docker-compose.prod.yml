@@ -101,6 +101,12 @@ services:
       # 手前に CDN を置いて 2 にするのは、Traefik へ CDN を通らずに届く経路を閉じたときだけ
       # （閉じないと、その経路ではクライアントが書いた値を接続元として信用する）
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      # 利用者ごとの SSE（プロジェクトのイベントと共同編集）の同時接続の上限（process ごと）。
+      # 超えた新しい接続は 429。0 は上限なし
+      SSE_MAX_CONNECTIONS_PER_USER: ${SSE_MAX_CONNECTIONS_PER_USER:-32}
+      # SSE の Redis の購読の接続へ PING を送る間隔と、Redis の応答（PING・接続と購読の確認）を待つ秒
+      SSE_PUBSUB_PING_INTERVAL_SECS: ${SSE_PUBSUB_PING_INTERVAL_SECS:-30}
+      SSE_PUBSUB_PING_TIMEOUT_SECS: ${SSE_PUBSUB_PING_TIMEOUT_SECS:-10}
       # MCP の OAuth で受けるクライアントの client_id（カンマ区切り）。空なら既定の 6 つ
       # （claude.ai・Claude Code・ChatGPT・Codex・Hermes Agent の新旧の 2 つ）。* で任意、none で全部拒否
       OAUTH_ALLOWED_CLIENT_IDS: ${OAUTH_ALLOWED_CLIENT_IDS:-}

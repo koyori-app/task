@@ -1,9 +1,7 @@
 //! プロジェクトのイベント（Redis pub/sub）。規則は docs/dev/design/project-events.md。
 
-use std::future::ready;
-
 use common::cache::redis::RedisConnection;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use uuid::Uuid;
 
 /// 「タスクが変わった」の合図。内容は載せず、受け手が権限のある API で取り直す。
@@ -15,6 +13,9 @@ fn tasks_changed(mutation_id: Option<Uuid>) -> String {
         None => r#"{"kind":"tasks_changed"}"#.to_string(),
     }
 }
+
+/// このモジュールのチャンネルの型。[`crate::sse::SseHub`] がこの型で購読する。
+pub const CHANNEL_PATTERN: &str = "project-events:*";
 
 fn channel(project_id: Uuid) -> String {
     format!("project-events:{project_id}")
@@ -39,16 +40,13 @@ pub async fn publish_tasks_changed(
 }
 
 /// 購読を済ませてから返す。返った後の発行は取りこぼさない。
+/// Redis の購読は process で共有する（[`crate::sse::SseHub`]）。
 /// Redis との接続が切れるとストリームは終わる（再購読はしない）。
 pub async fn subscribe(
-    redis: &RedisConnection,
+    hub: &crate::sse::SseHub,
     project_id: Uuid,
 ) -> anyhow::Result<impl Stream<Item = String> + Send + use<>> {
-    let mut pubsub = redis.conn.factory().get_async_pubsub().await?;
-    pubsub.subscribe(channel(project_id)).await?;
-    Ok(pubsub
-        .into_on_message()
-        .filter_map(|msg| ready(msg.get_payload::<String>().ok())))
+    hub.subscribe(channel(project_id)).await
 }
 
 #[cfg(test)]

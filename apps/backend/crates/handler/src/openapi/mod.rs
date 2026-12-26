@@ -12,10 +12,11 @@ use utoipa::{PartialSchema, ToSchema};
 pub use crate::error::ServerError;
 pub use responses::{
     BadInputErrors, CredentialErrors, CrudErrors, DesktopAuthTokenErrors, DriveFolderErrors,
-    GithubAppDisabled, InternalOnlyError, InvalidInputError, OAuthErrors, PasswordChangeErrors,
-    PasswordResetCompleteErrors, PasswordResetRequestErrors, PasswordResetVerifyErrors,
-    PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors, ResendVerificationErrors,
-    SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors, VerifyEmailErrors,
+    DriveFolderUpdateErrors, GithubAppDisabled, InternalOnlyError, InvalidInputError, OAuthErrors,
+    PasswordChangeErrors, PasswordResetCompleteErrors, PasswordResetRequestErrors,
+    PasswordResetVerifyErrors, PersonalTokenAuthErrors, PublicShareErrors, RegisterErrors,
+    ResendVerificationErrors, SessionAuthErrors, TenantCreateErrors, UnauthorizedErrors,
+    VerifyEmailErrors,
 };
 
 /// スキーマのうち、ハンドラだけでは OpenAPI に載らないものを登録する。
@@ -26,6 +27,11 @@ pub fn register_schemas(openapi: &mut OpenApi) {
 
     register_schema::<ServerError>(components);
     register_schema::<payload::auth_2fa::Login2faResponse>(components);
+    // 移動の 409 の本文（`responses.rs` では入れ子の型を登録しない）
+    register_schema::<payload::drive_folders::FolderMoveConflict>(components);
+    register_schema::<payload::drive_folders::FolderMoveConflictKind>(components);
+    register_schema::<payload::drive_folders::FolderMoveShares>(components);
+    register_schema::<payload::drive_folders::FolderMoveShareFolder>(components);
     register_schema::<payload::auth_2fa::TotpSetupResponse>(components);
     register_schema::<payload::auth_2fa::VerifySetupResponse>(components);
     // 説明の付いた `OrUnknown` の欄（`payload::or_unknown::described_schema`）は中身の型を
@@ -40,7 +46,38 @@ pub fn register_schemas(openapi: &mut OpenApi) {
     register_security_schemes(components);
     register_tags(openapi);
     register_info(openapi);
+    register_folder_move_conflict(openapi);
     register_input_rejection(openapi);
+}
+
+/// フォルダの移動（PATCH）の 409 は、本文が二通りある。共有があって断るとき（`FolderMoveConflict`。
+/// `kind` を必ず持つ）と、プロジェクトルートの移動を断るとき（`ServerError`。`message` だけ）。
+/// `FolderMoveConflict` だけを宣言すると、後者の本文が仕様に合わなくなる。400 の宣言と同じく、
+/// `ServerError` との anyOf にする（`message` を持つ本文は両方に合うので oneOf にはしない）。
+fn register_folder_move_conflict(openapi: &mut OpenApi) {
+    let Some(item) = openapi
+        .paths
+        .paths
+        .get_mut("/v1/tenants/{tenant_id}/drive/folders/{folder_id}")
+    else {
+        return;
+    };
+    let Some(RefOr::T(response)) = item
+        .patch
+        .as_mut()
+        .and_then(|op| op.responses.responses.get_mut("409"))
+    else {
+        return;
+    };
+    let any_of = AnyOfBuilder::new()
+        .item(Ref::from_schema_name(
+            payload::drive_folders::FolderMoveConflict::name(),
+        ))
+        .item(Ref::from_schema_name(ServerError::name()));
+    response.content.insert(
+        "application/json".to_string(),
+        RefOr::T(Content::new(Some(any_of))),
+    );
 }
 
 /// 本文・パス・クエリを読む操作は、読めない入力に 400 を返す。拒否は
@@ -435,6 +472,42 @@ mod tests {
             "info.contact に utoipa-axum の作者が残っています: {:?}",
             openapi.info.contact.as_ref().map(|c| &c.name)
         );
+    }
+
+    /// フォルダの移動の 409 は、共有の衝突（`FolderMoveConflict`）とプロジェクトルートの移動
+    /// （`ServerError`）の両方の本文を受ける。公開共有の二つの API は、共有の作成者が入れなく
+    /// なったときの 403 を宣言する。
+    #[test]
+    fn folder_move_conflict_and_public_share_forbidden_are_declared() {
+        let (_, mut openapi) = OpenApiRouter::<crate::AppState>::new()
+            .merge(crate::routes::create_routes())
+            .split_for_parts();
+        super::register_schemas(&mut openapi);
+        let doc = serde_json::to_value(&openapi).expect("serialize openapi");
+
+        let schema = &doc["paths"]["/v1/tenants/{tenant_id}/drive/folders/{folder_id}"]["patch"]["responses"]
+            ["409"]["content"]["application/json"]["schema"];
+        let refs: BTreeSet<&str> = schema["anyOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("409 が anyOf でない: {schema}"))
+            .iter()
+            .filter_map(|item| item["$ref"].as_str())
+            .collect();
+        assert_eq!(
+            refs,
+            BTreeSet::from([
+                "#/components/schemas/FolderMoveConflict",
+                "#/components/schemas/ServerError",
+            ])
+        );
+        assert!(doc["components"]["schemas"]["FolderMoveConflict"].is_object());
+
+        for path in ["/v1/drive/share/{token}", "/v1/drive/share/{token}/files"] {
+            assert!(
+                doc["paths"][path]["get"]["responses"]["403"].is_object(),
+                "{path} に 403 が無い"
+            );
+        }
     }
 
     /// 応答の列挙欄は `OrUnknown<T>` で受ける。素の列挙だと、サーバーが値を足したとき

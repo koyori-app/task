@@ -3,11 +3,14 @@
 use crate::db_handle::DbConn;
 use std::collections::HashSet;
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
-    prelude::Uuid, sea_query::Expr,
+    ActiveModelTrait,
+    ActiveValue::Set,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, PaginatorTrait,
+    QueryFilter, QueryOrder, QuerySelect, Select, TransactionTrait,
+    prelude::{DateTimeWithTimeZone, Uuid},
+    sea_query::Expr,
 };
 
 use crate::access::visible_among_projects;
@@ -222,8 +225,37 @@ fn apply_my_tasks_filter(
     }
 }
 
+/// My Tasks とホームの 1 行に要る列
+#[derive(FromQueryResult)]
+pub struct MyTaskRow {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub seq_id: i32,
+    pub title: String,
+    pub status_id: Uuid,
+    pub priority: tasks::TaskPriority,
+    pub soft_deadline: Option<DateTimeWithTimeZone>,
+    pub hard_deadline: Option<DateTimeWithTimeZone>,
+    pub planned_start_on: Option<NaiveDate>,
+}
+
+/// `MyTaskRow` の列だけを選ぶ（説明文と検索用の列は読まない）
+fn my_task_select() -> Select<tasks::Entity> {
+    tasks::Entity::find().select_only().columns([
+        tasks::Column::Id,
+        tasks::Column::ProjectId,
+        tasks::Column::SeqId,
+        tasks::Column::Title,
+        tasks::Column::StatusId,
+        tasks::Column::Priority,
+        tasks::Column::SoftDeadline,
+        tasks::Column::HardDeadline,
+        tasks::Column::PlannedStartOn,
+    ])
+}
+
 pub fn build_my_task_item(
-    task: tasks::Model,
+    task: MyTaskRow,
     project: &projects::Model,
     status: &project_statuses::Model,
 ) -> MyTaskItem {
@@ -274,7 +306,7 @@ pub async fn list_my_tasks<C: DbConn>(
         }
     };
 
-    let mut query = tasks::Entity::find()
+    let mut query = my_task_select()
         .filter(tasks::Column::DeletedAt.is_null())
         .filter(tasks::Column::IsArchived.eq(false))
         .filter(Expr::cust_with_values(
@@ -333,6 +365,7 @@ pub async fn list_my_tasks<C: DbConn>(
         .order_by_asc(tasks::Column::Id)
         .offset(q.offset)
         .limit(limit)
+        .into_model::<MyTaskRow>()
         .all(db)
         .await?;
 
@@ -379,4 +412,19 @@ pub async fn list_my_tasks<C: DbConn>(
         tasks: items,
         total,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{DbBackend, QueryTrait};
+
+    use super::*;
+
+    #[test]
+    fn my_task_select_does_not_read_description() {
+        let sql = my_task_select().build(DbBackend::Postgres).sql;
+        assert!(sql.contains(r#""title""#), "{sql}");
+        assert!(!sql.contains(r#""description""#), "{sql}");
+        assert!(!sql.contains(r#""search_vector""#), "{sql}");
+    }
 }

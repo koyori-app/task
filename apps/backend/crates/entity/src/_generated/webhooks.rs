@@ -17,6 +17,7 @@ pub struct Model {
     pub failure_streak: i16,
     pub created_by: Uuid,
     pub created_at: DateTimeWithTimeZone,
+    pub sending_until: Option<DateTimeWithTimeZone>,
     #[sea_orm(
         belongs_to,
         from = "project_id",
